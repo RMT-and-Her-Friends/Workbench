@@ -1,6 +1,6 @@
 # Workbench TypeScript 后台 SDK
 
-`@rmt/workbench-sdk` 让扩展后台用 TypeScript/JavaScript 实现 Workbench 扩展协议 v2，而无需引用 Rust SDK 或工作台内部代码。界面桥仍是独立的 [sdk/workbench.js](../sdk/workbench.js) 与 [ui/shell.d.ts](../ui/shell.d.ts)。
+`@rmt/workbench-sdk` 让扩展后台用 TypeScript/JavaScript 实现 Workbench 扩展协议 v2，而无需引用 Rust SDK 或工作台内部代码。界面桥仍是独立的 [sdk/workbench.js](../sdk/workbench.js) 与 [ui/shell.d.ts](../ui/shell.d.ts)；编辑型界面可使用配套的草稿 SDK [@rmt/workbench-ui](../sdk-ui/README.md)。
 
 ## 最小后台
 
@@ -28,7 +28,7 @@ extension.run().catch(error => {
 - `new Extension().on(method, handler)`：监听确切方法或带前缀的方法名；`command(id, handler)`、`service(id, handler)` 是便捷封装。
 - 处理器签名为 `(ctx, params) => value | Promise<value>`，可并发执行；`params.args` 是界面/其他扩展传入的参数，`params.caller` 是调用方包 ID。
 - `ctx.call(method, params)`：原始宿主调用。调用 `command.execute` / `service.*` 时会自动携带流令牌 `_context`，调用 `task.*` 时会自动携带 `operationId`，无需手动拼接。
-- 封装：`ctx.get/set/remove`（私有存储，需要 `storage.private` 授权）、`ctx.points(point)`、`ctx.service/subscribe/unsubscribe/publish`、`ctx.acceptTask/progress/finish`、`ctx.update(surface, data)`、`ctx.setting`、`ctx.platform`。
+- 封装：`ctx.get/set/remove`（私有存储，需要 `storage.private` 授权）、`ctx.points(point)`、`ctx.service/subscribe/unsubscribe/publish`、`ctx.acceptTask/progress/finish`、`ctx.update(surface, data)`、`ctx.broadcast(data, view?)`（向本扩展所有已挂载界面推送更新，可按视图过滤）、`ctx.setting`、`ctx.platform`。
 - 取消：宿主发来 `$/cancelRequest` 时，SDK 会中止对应请求的 `ctx.signal`；长任务处理器应监听它，或检查 `ctx.cancelled`。
 - 错误：`throw new RpcError('invalid')` 等使用稳定错误码；未识别的异常统一返回 `extensionError`，堆栈只写 stderr。预期业务错误也可以像宏引擎一样作为结果对象返回，避免丢失业务信息。
 - 并发上限取自主机 `initialize.queue`。超出的请求返回 `stateBusy`；后台调用宿主使用 `initialize.timeout` 的超时时间。

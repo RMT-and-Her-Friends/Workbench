@@ -68,7 +68,7 @@ export class Snapshots {
           const def=[...item?.manifest.pages||[],...item?.manifest.views||[]].find(d=>d.id===id)
           if (def?.backend) {
             const {surface}=await packages.invoke(item,'surface.open',{view:id,data})
-            try {await packages.invoke(item,'surface.save',{view:id,surface,data,revision})}
+            try {await packages.invoke(item,'surface.save',{view:id,surface,data,snapshotRevision:revision})}
             finally {await request('surface.close',{surface})}
           } else if (!def) throw new Failure('extensionMissing',id)
         }

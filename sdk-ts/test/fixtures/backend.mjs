@@ -36,6 +36,11 @@ const extension = new Extension()
     })
   })
   .command('test.seen', async () => ({ seen }))
+  .command('test.broadcast', async ctx => {
+    await ctx.broadcast({ x: 1 })
+    await ctx.broadcast({ x: 2 }, 'author.view')
+    return { sent: true }
+  })
   .on('registry.changed', async (_ctx, p) => {
     seen.push(p.revision)
   })

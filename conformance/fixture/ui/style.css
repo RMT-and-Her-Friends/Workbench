@@ -1,0 +1,23 @@
+:root { color-scheme: dark; }
+html[data-theme="light"] { color-scheme: light; }
+body {
+  margin: 0;
+  padding: 20px;
+  font: 13px/1.5 var(--font, "Segoe UI", "Microsoft YaHei UI", sans-serif);
+  color: var(--text, #dbe0e9);
+  background: var(--bg, #191c21);
+}
+main { max-width: 560px; display: flex; flex-direction: column; gap: 12px; }
+label { display: flex; gap: 10px; align-items: center; }
+input {
+  flex: 1;
+  min-height: 30px;
+  padding: 4px 8px;
+  color: var(--text, #dbe0e9);
+  background: var(--input, #191c23);
+  border: 1px solid var(--line, #30343b);
+  border-radius: 5px;
+  font: inherit;
+}
+p { margin: 0; }
+#status { color: var(--muted, #9ca6b6); min-height: 1.5em; }

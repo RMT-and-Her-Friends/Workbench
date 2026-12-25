@@ -354,6 +354,28 @@ impl Hub {
                         .notify(method, p)?;
                     return Ok(Value::Null);
                 }
+                "surface.broadcast" => {
+                    let wanted = match p.get("view") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(view)) if !view.is_empty() => Some(view.as_str()),
+                        _ => return Err("invalid".into()),
+                    };
+                    let data = p.get("data").cloned().unwrap_or(Value::Null);
+                    let surfaces = self.surfaces.borrow();
+                    let windows = self.windows.borrow();
+                    for (token, (owner, window, view, mount)) in surfaces.iter() {
+                        if owner != id || wanted.is_some_and(|wanted| wanted != view) {
+                            continue;
+                        }
+                        if let Some(peer) = windows.get(window) {
+                            let _ = peer.peer.notify(
+                                "surface.update",
+                                json!({"surface":token,"view":view,"mount":mount,"data":data}),
+                            );
+                        }
+                    }
+                    return Ok(Value::Null);
+                }
                 "task.accept" | "task.progress" | "task.finish" => {
                     return self.task_event(id, generation, method, &p);
                 }

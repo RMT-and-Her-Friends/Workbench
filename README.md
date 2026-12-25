@@ -54,7 +54,7 @@ Windows 使用 WebView2，macOS 使用系统 WebKit，Linux 需要 GTK、WebKitG
 
 扩展使用 V2 清单，按需要交付声明、静态界面和独立的原生后台。工作台与后台使用同一套双向协议。扩展不需要引用工作台内部代码。旧包保持原样，运行入口已移除。**工作台核心不包含宏或其他业务功能**；当前实际的业务实现是独立目录 `extensions/macro/` 下的 `rmt.macro` 与 `rmt.macro.basic` 扩展包，不随 `cargo build` 打包，需按扩展包安装启用。
 
-[安装与开发](docs/本地扩展.md) · [通信协议](docs/扩展协议-v2.md) · [扩展平台完整方案](docs/扩展平台完整方案.md) · [架构方案](docs/扩展系统架构设计.md) · [P0 至 P8 实施和验收](docs/扩展系统-P0-P8.md) · [TypeScript 后台 SDK](sdk-ts/README.md) · [宏业务扩展](extensions/macro/README.md)
+[安装与开发](docs/本地扩展.md) · [通信协议](docs/扩展协议-v2.md) · [扩展平台完整方案](docs/扩展平台完整方案.md) · [架构方案](docs/扩展系统架构设计.md) · [历史记录归档](docs/archive/README.md) · [TypeScript 后台 SDK](sdk-ts/README.md) · [宏业务扩展](extensions/macro/README.md)
 
 ### TypeScript 扩展工具链
 
@@ -62,11 +62,20 @@ TypeScript 后台 SDK 与宏扩展使用根目录的 npm 工程构建，工作�
 
 ```sh
 npm install
-npm run test          # TS SDK 协议测试与宏扩展测试
+npm run test          # TS 后端/UI SDK、宏扩展测试（会构建测试用扩展）
 npm run release:macro # 构建并打包宏扩展
+npm run verify        # 完整本地验证（含 Rust/Clippy、真实宏 E2E、平台一致性 E2E）
 ```
 
 扩展分发的唯一正式格式是 `.rmtpkg`（确定性 ZIP 容器，根目录为 `extension.json`）；官方与第三方扩展共用 `workbench-pack`、安装界面、完整性校验和授权流程。`cargo test --locked --workspace` 包含该容器的往返、确定性与非法包测试。
+
+平台层 SDK 与测试：
+
+- [TypeScript 后台 SDK](sdk-ts/README.md)
+- [TypeScript UI 草稿 SDK](sdk-ui/README.md)：`@rmt/workbench-ui`，把草稿接入 `api.snapshot(..., true)` 与关闭保存契约。
+- [平台一致性测试夹具](conformance/fixture/README.md)：非产品扩展，仅用于真实宿主验证草稿/关闭保存/跨窗口广播等通用契约（`npm run test:conformance:e2e`）。
+- [性能基线](docs/性能基线.md)：空工作台 release 冷/热启动与进程树内存基线及测量脚本。
+- [GitHub CI](.github/workflows/ci.yml) 运行单测、Clippy 与构建；真实窗口 E2E 在独立的自托管 Windows 工作流中手动触发。
 
 自定义扩展界面支持 ES module 静态资源；界面在沙箱的不透明来源中运行，不能读取工作台 DOM 或直接调用宿主 IPC。真实宿主验收（Windows）见 [宏业务扩展](extensions/macro/README.md#真实宿主端到端验证)。
 
@@ -78,4 +87,4 @@ npm run release:macro # 构建并打包宏扩展
 
 若另一窗口已经修改偏好，先确认本窗口的未保存修改，再选择「重新加载设置」。宿主未能及时确认写入时，状态栏保留失败提示，重试会核对当前磁盘版本。
 
-[模块接入与布局](docs/模块接入与布局.md) · [此前 P0 到 P5 记录](docs/工作台完善-P0-P5.md)
+[模块接入与布局](docs/模块接入与布局.md) · [此前 P0 到 P5 记录](docs/archive/工作台完善-P0-P5.md)

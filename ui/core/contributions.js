@@ -72,9 +72,11 @@ function validate(app,items,manifest=false,replacing) {
       || (!manifest && typeof (kind==='command'?run:render)!=='function')) throw new Failure('invalid',id)
     ids.add(id)
   }
-  for (const {actions,id} of items) if (!Array.isArray(actions) ||
+    for (const {actions,id} of items) if (!Array.isArray(actions) ||
       actions.some(key => typeof key!=='string' || (!ids.has(key) && !exists(key)))) throw new Failure('invalid',id)
-}
+    for (const {kind,id,hidden,key} of items) if (kind==='command' && hidden===true && typeof key==='string' && key!=='')
+      throw new Failure('invalid',id)
+  }
 
 function forgetPages(app,ids) {
   const remove = groups => groups.removeMany(groups.all.flatMap(group =>

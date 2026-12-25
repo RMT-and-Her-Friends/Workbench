@@ -65,7 +65,7 @@ export async function mountSurface(app,item,view,root,{signal,state,failed}) {
   const invoke = (method,data)=>packages.invoke(item,method,{surface,mount,view:view.id,data})
   const send = (event,data)=>port?.postMessage({event,data})
   const save = async(data,revision)=>{
-    if (view.backend) await packages.invoke(item,'surface.save',{surface,view:view.id,data,revision})
+    if (view.backend) await packages.invoke(item,'surface.save',{surface,view:view.id,data,snapshotRevision:revision})
   }
   const cleanup = () => {
     if (timer) clearTimeout(timer)

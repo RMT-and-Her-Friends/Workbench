@@ -197,6 +197,12 @@ pub fn validate(mut m: Value, files: &Files) -> Result<Value> {
                             .map_err(|_| "invalid")?;
                     ensure(icons.get(glyph.as_str().ok_or("packageInvalid")?).is_some())?;
                 }
+                if kind == "commands" {
+                    ensure(
+                        !(def["hidden"] == true
+                            && def["key"].as_str().is_some_and(|key| !key.is_empty())),
+                    )?;
+                }
             }
             match kind {
                 "commands" => ensure(native)?,
@@ -353,5 +359,50 @@ pub fn conforms(v: &Value, s: &Value) -> bool {
         "null" => v.is_null(),
         "boolean" => v.is_boolean(),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn package(command: Value) -> Result<Value> {
+        let manifest = json!({
+            "protocol": 2,
+            "hostApi": "^1.0.0",
+            "id": "test.sample",
+            "version": "1.0.0",
+            "titleKey": "title",
+            "runtime": {"entries": {"test-x86_64": "bin/run"}},
+            "commands": [command]
+        });
+        let mut files = Files::new();
+        files.insert("bin/run".into(), vec![1]);
+        files.insert(
+            "i18n/zh-CN.json".into(),
+            r#"{"title":"测试","run":"运行"}"#.as_bytes().to_vec(),
+        );
+        files.insert(
+            "i18n/en.json".into(),
+            r#"{"title":"Test","run":"Run"}"#.as_bytes().to_vec(),
+        );
+        validate(manifest, &files)
+    }
+
+    #[test]
+    fn hidden_commands_cannot_declare_shortcuts() {
+        let invalid = package(json!({
+            "id": "test.sample.hidden",
+            "titleKey": "run",
+            "hidden": true,
+            "key": "Ctrl+Alt+T"
+        }));
+        assert_eq!(invalid.unwrap_err().code, "packageInvalid");
+        let valid = package(json!({
+            "id": "test.sample.hidden",
+            "titleKey": "run",
+            "hidden": true
+        }));
+        assert!(valid.is_ok());
     }
 }

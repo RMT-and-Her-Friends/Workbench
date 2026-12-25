@@ -42,6 +42,8 @@ export interface Context {
   unsubscribe(service: string): Promise<JsonValue>
   publish(service: string, data: JsonValue): Promise<void>
   update(surface: string, data: JsonValue): Promise<void>
+  /** Push data to every mounted surface of this extension; optionally filter by view id. */
+  broadcast(data: JsonValue, view?: string): Promise<void>
   /** Acknowledge a long-running task before producing side effects. */
   acceptTask(taskId: string, name: string, background?: boolean): Promise<JsonValue>
   progress(taskId: string, data: JsonValue): Promise<void>

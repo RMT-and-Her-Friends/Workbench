@@ -127,9 +127,11 @@ export class Packages {
   }
   invoke(item,method,extra) {
     if (this.frozen.has(item.manifest.id)) return Promise.reject(new Failure('stateBusy'))
+    // Identity and package revision come from the package manager, never from callers.
+    const payload={...extra,id:item.manifest.id,revision:item.revision}
     if (method==='command.execute') {
       const operationId=newId('op')
-      return request(method,{id:item.manifest.id,revision:item.revision,...extra,operationId}).catch(async error=>{
+      return request(method,{...payload,operationId}).catch(async error=>{
         if (!['hostTimeout','disconnected','resultUnknown'].includes(error.code)) throw error
         const status=await request('task.query',{operationId}).catch(()=>null)
         if (status?.state==='running') return {taskId:operationId,operationId}
@@ -137,7 +139,7 @@ export class Packages {
         throw new Failure('resultUnknown',operationId)
       })
     }
-    return request(method,{id:item.manifest.id,revision:item.revision,...extra})
+    return request(method,payload)
   }
   pick(directory,expected) {
     const input = document.createElement('input')

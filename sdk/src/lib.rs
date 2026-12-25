@@ -88,6 +88,15 @@ impl Context {
     pub fn update(&self, surface: &str, data: Value) -> Reply {
         self.call("surface.update", json!({"surface":surface,"data":data}))
     }
+    /// Push `data` to every mounted surface of this extension, optionally only
+    /// those mounted for `view`. The host resolves current mounts and windows.
+    pub fn broadcast(&self, data: Value, view: Option<&str>) -> Reply {
+        let mut p = json!({"data":data});
+        if let Some(view) = view {
+            p["view"] = json!(view);
+        }
+        self.call("surface.broadcast", p)
+    }
     /// Wait for acknowledgement before starting a long-running side effect.
     pub fn accept_task(&self, task: &str, name: &str, background: bool) -> Reply {
         self.call(

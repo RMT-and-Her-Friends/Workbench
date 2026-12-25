@@ -1,0 +1,31 @@
+{
+  "protocol": 2,
+  "hostApi": "^1.0.0",
+  "id": "test.conformance",
+  "version": "1.0.0",
+  "titleKey": "title",
+  "runtime": {
+    "entries": {
+      "windows-x86_64": "bin/windows-x86_64/conformance-backend.exe"
+    }
+  },
+  "permissions": [
+    "storage.private"
+  ],
+  "commands": [
+    {
+      "id": "test.conformance.set",
+      "titleKey": "command.set",
+      "hidden": true
+    }
+  ],
+  "pages": [
+    {
+      "id": "test.conformance.page",
+      "titleKey": "page.title",
+      "ui": "ui/index.html",
+      "backend": true,
+      "glyph": "blocks"
+    }
+  ]
+}

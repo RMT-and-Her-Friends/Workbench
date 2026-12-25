@@ -60,6 +60,7 @@ export class Commands {
     }
   }
   binding(id) {
+    if (this.catalog[id]?.hidden) return ''
     const key = this.prefs.bindings[id]
     return typeof key === 'string' ? key : this.catalog[id].key
   }

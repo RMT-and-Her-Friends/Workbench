@@ -1,0 +1,25 @@
+name: E2E Windows
+
+# Real-window verification needs an interactive Windows desktop session. It is
+# intentionally separate from the hosted unit job and runs on a self-hosted
+# runner labelled rmt-workbench.
+on:
+  workflow_dispatch:
+
+jobs:
+  e2e:
+    runs-on: [self-hosted, windows, rmt-workbench]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - run: npm ci
+      - run: cargo build --locked
+      - run: npm run release:macro
+      - run: npm run test:macro:e2e
+      - run: npm run build:conformance
+      - run: npm run test:conformance:e2e

@@ -177,6 +177,18 @@ test('queue limit rejects excess requests without closing the pipe', async () =>
   }
 })
 
+test('ctx.broadcast forwards optional view filter to every host mount', async () => {
+  const peer = new Peer()
+  try {
+    await peer.initialize()
+    assert.deepEqual(await peer.call('command.execute', { command: 'test.broadcast', args: {} }).promise, { sent: true })
+    const broadcasts = peer.hostRequests.filter(message => message.id && message.method === 'surface.broadcast').map(message => message.params)
+    assert.deepEqual(broadcasts, [{ data: { x: 1 } }, { data: { x: 2 }, view: 'author.view' }])
+  } finally {
+    await peer.close()
+  }
+})
+
 test('notifications are ordered, unknown notifications ignored and deactivate closes cleanly', async () => {
   const peer = new Peer()
   try {

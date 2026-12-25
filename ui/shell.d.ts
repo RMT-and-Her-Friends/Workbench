@@ -9,7 +9,7 @@ interface Entry extends Titled {
   key?: string
   keyScope?: 'main' | 'aux' | 'bottom' | 'page'
   menu?: 'workbench' | 'view' | 'page'
-  /** Command only: callable through the bridge and extension points, but omitted from the command palette and shortcut settings. */
+  /** Command only: callable through the bridge and extension points, but omitted from the command palette and shortcut settings. It must not declare a shortcut key. */
   hidden?: boolean
 }
 type Control = {titleKey:string} & (

@@ -295,6 +295,9 @@ export class Extension {
       async unsubscribe(service) { return call('service.unsubscribe', { service }) },
       async publish(service, data) { await call('service.publish', { service, data }) },
       async update(surface, data) { await call('surface.update', { surface, data }) },
+      async broadcast(data, view) {
+        await call('surface.broadcast', view === undefined ? { data } : { data, view })
+      },
       async acceptTask(taskId, name, background = false) {
         return call('task.accept', { taskId, name, background })
       },
