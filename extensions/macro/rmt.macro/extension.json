@@ -1,0 +1,49 @@
+{
+  "protocol": 2,
+  "hostApi": "^1.0.0",
+  "id": "rmt.macro",
+  "version": "0.1.0",
+  "titleKey": "title",
+  "runtime": {
+    "entries": {
+      "windows-x86_64": "bin/windows-x86_64/rmt-macro.exe"
+    }
+  },
+  "permissions": [
+    "storage.private"
+  ],
+  "commands": [
+    {
+      "id": "rmt.macro.snapshot",
+      "titleKey": "command.snapshot"
+    },
+    {
+      "id": "rmt.macro.save",
+      "titleKey": "command.save"
+    },
+    {
+      "id": "rmt.macro.delete",
+      "titleKey": "command.delete"
+    },
+    {
+      "id": "rmt.macro.run",
+      "titleKey": "command.run"
+    }
+  ],
+  "pages": [
+    {
+      "id": "rmt.macro.workspace",
+      "titleKey": "page.title",
+      "ui": "ui/index.html",
+      "backend": true,
+      "glyph": "blocks"
+    }
+  ],
+  "extensionPoints": [
+    {
+      "id": "rmt.macro.actions",
+      "version": "1.0.0",
+      "schema": "schema/action.json"
+    }
+  ]
+}

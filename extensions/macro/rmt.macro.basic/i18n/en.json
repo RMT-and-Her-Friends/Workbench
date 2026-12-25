@@ -1,0 +1,13 @@
+{
+  "title": "Basic text actions",
+  "command.uppercase": "Uppercase",
+  "command.lowercase": "Lowercase",
+  "command.trim": "Trim whitespace",
+  "command.reverse": "Reverse characters",
+  "command.collapse": "Collapse whitespace",
+  "action.uppercase": "Uppercase",
+  "action.lowercase": "Lowercase",
+  "action.trim": "Trim whitespace",
+  "action.collapse": "Collapse whitespace",
+  "action.reverse": "Reverse characters"
+}

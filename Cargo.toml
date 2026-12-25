@@ -1,0 +1,61 @@
+[package]
+name = "rmt-workbench"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+build = "assets.rs"
+default-run = "rmt-workbench"
+
+[workspace]
+members = ["sdk"]
+resolver = "3"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:tao", "dep:wry", "dep:dirs", "dep:tray-icon", "dep:gtk", "dep:objc2-app-kit", "dep:objc2-foundation", "windows/Win32_UI_WindowsAndMessaging"]
+
+[[bin]]
+name = "rmt-workbench"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+dunce = "1"
+base64 = "0.23"
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+getrandom = "0.3"
+semver = "1"
+tokio = { version = "1", features = ["rt","time","net","sync","process","macros","io-util"] }
+workbench-sdk = { path = "sdk" }
+tao = { version = "0.38", optional = true, default-features = false, features = ["rwh_06", "x11"] }
+wry = { version = "0.58", optional = true }
+dirs = { version = "7", optional = true }
+tray-icon = { version = "0.27", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Graphics_Gdi", "Win32_Security_Authorization", "Win32_System_JobObjects", "Win32_System_Threading",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "0.19", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", optional = true, default-features = false, features = ["NSAlert", "NSButton"] }
+objc2-foundation = { version = "0.3", optional = true, default-features = false, features = ["NSString"] }
+
+[build-dependencies]
+png = "0.18"
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

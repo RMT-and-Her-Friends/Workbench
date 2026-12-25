@@ -1,0 +1,185 @@
+{
+  "installPackage": {"glyph": "add", "key": ""},
+  "installFolder": {"glyph": "blocks", "key": ""},
+  "refreshPackages": {"glyph": "refresh", "key": ""},
+  "close": {
+    "glyph": "close",
+    "key": "Ctrl+W"
+  },
+  "closeOthers": {
+    "glyph": "close",
+    "key": ""
+  },
+  "closeAll": {
+    "glyph": "close",
+    "key": "Ctrl+Shift+W"
+  },
+  "palette": {
+    "glyph": "palette",
+    "key": "Ctrl+P"
+  },
+  "settings": {
+    "glyph": "settings",
+    "key": "Ctrl+,"
+  },
+  "shortcuts": {
+    "glyph": "keyboard",
+    "key": "Ctrl+Alt+K"
+  },
+  "toggleSide": {
+    "glyph": "sidebar",
+    "key": "Ctrl+B"
+  },
+  "togglePanel": {
+    "glyph": "panel",
+    "key": "Ctrl+J"
+  },
+  "splitRight": {
+    "glyph": "splitRight",
+    "key": "Ctrl+\\"
+  },
+  "splitDown": {
+    "glyph": "splitDown",
+    "key": "Ctrl+Shift+\\"
+  },
+  "merge": {
+    "glyph": "merge",
+    "key": ""
+  },
+  "nextGroup": {
+    "glyph": "right",
+    "key": "Ctrl+Alt+ArrowRight"
+  },
+  "prevGroup": {
+    "glyph": "left",
+    "key": "Ctrl+Alt+ArrowLeft"
+  },
+  "nextTab": {
+    "glyph": "right",
+    "key": "Ctrl+Tab"
+  },
+  "prevTab": {
+    "glyph": "left",
+    "key": "Ctrl+Shift+Tab"
+  },
+  "reset": {
+    "glyph": "reload",
+    "key": ""
+  },
+  "focus": {
+    "glyph": "focus",
+    "key": ""
+  },
+  "output": {
+    "glyph": "output",
+    "key": "Ctrl+Shift+U"
+  },
+  "notifications": {
+    "glyph": "bell",
+    "key": ""
+  },
+  "sideRight": {
+    "glyph": "sidebar",
+    "key": ""
+  },
+  "panelBottom": {
+    "glyph": "panel",
+    "key": ""
+  },
+  "panelRight": {
+    "glyph": "dockRight",
+    "key": ""
+  },
+  "panelLeft": {
+    "glyph": "sidebar",
+    "key": ""
+  },
+  "reloadSettings": {
+    "glyph": "sync",
+    "key": ""
+  },
+  "resetSettings": {
+    "glyph": "reload",
+    "key": ""
+  },
+  "resetShortcuts": {
+    "glyph": "keyboard",
+    "key": ""
+  },
+  "pin": {
+    "glyph": "pin",
+    "key": ""
+  },
+  "clearOutput": {
+    "glyph": "trash",
+    "key": ""
+  },
+  "language": {
+    "glyph": "language",
+    "key": ""
+  },
+  "theme": {
+    "glyph": "theme",
+    "key": ""
+  },
+  "closeGroup": {
+    "glyph": "close",
+    "key": ""
+  },
+  "moveTab": {
+    "glyph": "move",
+    "key": ""
+  },
+  "quit": {
+    "glyph": "close",
+    "key": ""
+  },
+  "density": {
+    "glyph": "list",
+    "key": ""
+  },
+  "toggleAux": {
+    "glyph": "dockRight",
+    "key": "Ctrl+Alt+B"
+  },
+  "zen": {
+    "glyph": "focus",
+    "key": ""
+  },
+  "extensions": {
+    "glyph": "blocks",
+    "key": ""
+  },
+  "layoutMenu": {
+    "glyph": "layout",
+    "key": ""
+  },
+  "toggleTheme": {
+    "glyph": "theme",
+    "key": ""
+  },
+  "saveLayout": {
+    "glyph": "save",
+    "key": ""
+  },
+  "restoreLayout": {
+    "glyph": "history",
+    "key": ""
+  },
+  "toggleRail": {
+    "glyph": "sidebar",
+    "key": ""
+  },
+  "welcome": {
+    "glyph": "home",
+    "key": ""
+  },
+  "hideToTray": {
+    "glyph": "tray",
+    "key": ""
+  },
+  "retrySave": {
+    "key": "",
+    "glyph": "save"
+  }
+}

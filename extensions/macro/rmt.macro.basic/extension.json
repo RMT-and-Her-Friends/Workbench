@@ -1,0 +1,77 @@
+{
+  "protocol": 2,
+  "hostApi": "^1.0.0",
+  "id": "rmt.macro.basic",
+  "version": "0.1.0",
+  "titleKey": "title",
+  "runtime": {
+    "entries": {
+      "windows-x86_64": "bin/windows-x86_64/rmt-macro-basic.exe"
+    }
+  },
+  "commands": [
+    {
+      "id": "rmt.macro.basic.uppercase",
+      "titleKey": "command.uppercase",
+      "hidden": true
+    },
+    {
+      "id": "rmt.macro.basic.lowercase",
+      "titleKey": "command.lowercase",
+      "hidden": true
+    },
+    {
+      "id": "rmt.macro.basic.trim",
+      "titleKey": "command.trim",
+      "hidden": true
+    },
+    {
+      "id": "rmt.macro.basic.reverse",
+      "titleKey": "command.reverse",
+      "hidden": true
+    },
+    {
+      "id": "rmt.macro.basic.collapse",
+      "titleKey": "command.collapse",
+      "hidden": true
+    }
+  ],
+  "contributes": [
+    {
+      "point": "rmt.macro.actions",
+      "range": "^1.0.0",
+      "items": [
+        {
+          "id": "rmt.macro.basic.action.uppercase",
+          "titleKey": "action.uppercase",
+          "command": "rmt.macro.basic.uppercase",
+          "order": 10
+        },
+        {
+          "id": "rmt.macro.basic.action.lowercase",
+          "titleKey": "action.lowercase",
+          "command": "rmt.macro.basic.lowercase",
+          "order": 20
+        },
+        {
+          "id": "rmt.macro.basic.action.trim",
+          "titleKey": "action.trim",
+          "command": "rmt.macro.basic.trim",
+          "order": 30
+        },
+        {
+          "id": "rmt.macro.basic.action.collapse",
+          "titleKey": "action.collapse",
+          "command": "rmt.macro.basic.collapse",
+          "order": 40
+        },
+        {
+          "id": "rmt.macro.basic.action.reverse",
+          "titleKey": "action.reverse",
+          "command": "rmt.macro.basic.reverse",
+          "order": 50
+        }
+      ]
+    }
+  ]
+}

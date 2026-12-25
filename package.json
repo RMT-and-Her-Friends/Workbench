@@ -1,0 +1,26 @@
+{
+  "name": "rmt-workbench-ts",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "sdk-ts"
+  ],
+  "scripts": {
+    "build:sdk": "tsc -p sdk-ts/tsconfig.json",
+    "typecheck:macro": "tsc -p extensions/macro/tsconfig.json --noEmit",
+    "build:macro": "npm run build:sdk && tsc -p extensions/macro/tsconfig.json --noEmit && node extensions/macro/build.mjs",
+    "pack:macro": "node extensions/macro/pack.mjs",
+    "release:macro": "npm run build:macro && npm run pack:macro",
+    "build": "npm run build:macro",
+    "test:sdk": "npm run build:sdk && node --test sdk-ts/test/sdk.test.mjs",
+    "test:macro": "node --test --test-timeout=20000 extensions/macro/test/macro.test.mjs",
+    "test:macro:e2e": "node extensions/macro/test/e2e-windows.mjs",
+    "test": "npm run test:sdk && npm run test:macro"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "esbuild": "0.28.2",
+    "lexe": "0.1.19",
+    "typescript": "7.1.2"
+  }
+}

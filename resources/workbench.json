@@ -1,0 +1,179 @@
+{
+  "name": "RMT",
+  "extensionProtocol": 2,
+  "packages": {
+    "manifest": "extension.json",
+    "manifestKiB": 128,
+    "sourceMiB": 64,
+    "maxFiles": 256,
+    "maxInstalled": 128
+  },
+  "runtime": {
+    "permissions": ["platform.info", "storage.private", "startup", "resident"],
+    "storageKiB": 1024,
+    "messageKiB": 256,
+    "snapshotKiB": 32,
+    "snapshotOwnerKiB": 512,
+    "snapshotTotalKiB": 3584,
+    "historySize": 256,
+    "historySeconds": 900,
+    "themeTokens": ["--bg","--surface","--line","--text","--muted","--accent","--input","--hover","--active","--select"],
+    "uploadKiB": 192,
+    "assetCacheMiB": 16,
+    "queue": 32,
+    "timeout": 4000,
+    "maxWorkers": 16,
+    "idle": 60000,
+    "poll": 900,
+    "progress": 80,
+    "stop": 1800,
+    "backoff": 2000,
+    "failures": 3,
+    "maxTasks": 128,
+    "maxDepth": 12
+  },
+  "window": {
+    "width": 1240,
+    "height": 800,
+    "minWidth": 760,
+    "minHeight": 500,
+    "background": [
+      24,
+      27,
+      33,
+      255
+    ]
+  },
+  "layout": {
+    "side": 224,
+    "height": 192,
+    "panelWidth": 330,
+    "hidden": true,
+    "panel": false,
+    "dock": "bottom",
+    "activity": [
+      "extensions",
+      "output",
+      "notifications"
+    ],
+    "auxWidth": 236,
+    "aux": false,
+    "pinned": true,
+    "sections": {
+      "main": [
+        {
+          "id": "workbench.extensions",
+          "active": "extensions",
+          "tabs": [
+            "extensions"
+          ]
+        }
+      ],
+      "aux": [
+        {
+          "id": "workbench.notifications",
+          "active": "notifications",
+          "tabs": [
+            "notifications"
+          ]
+        }
+      ],
+      "bottom": [
+        {
+          "id": "workbench.output",
+          "active": "output",
+          "tabs": [
+            "output"
+          ]
+        }
+      ]
+    },
+    "rail": true,
+    "hiddenViews": []
+  },
+  "pages": ["welcome", "settings", "shortcuts"],
+  "limits": {
+    "minSide": 180,
+    "viewTitleMin": 80,
+    "maxSideRatio": 0.48,
+    "minPanel": 110,
+    "maxPanelRatio": 0.54,
+    "logRows": 300,
+    "picker": 100,
+    "minPanelWidth": 180,
+    "maxPanelWidthRatio": 0.52,
+    "tabDrag": 5,
+    "maxGroups": 12,
+    "maxProfiles": 32,
+    "notificationRows": 60,
+    "resizeStep": 12,
+    "auxMin": 190,
+    "maxAuxRatio": 0.4,
+    "dropEdgeRatio": 0.24,
+    "windowDrag": 4,
+    "viewMinHeight": 96,
+    "viewPreload": 96,
+    "dividerWidth": 1,
+    "pageMinWidth": 205,
+    "pageMinHeight": 110,
+    "groupIdLength": 16,
+    "hostQueue": 32
+  },
+  "timing": {
+    "persist": 350,
+    "toast": 5000,
+    "startup": 12000,
+    "request": 6000,
+    "write": 10000,
+    "lock": 1400,
+    "lockRetry": 35,
+    "windowWake": 400,
+    "wakePoll": 50,
+    "wakeTimeout": 3000,
+    "closeTimeout": 14000
+  },
+  "locales": [
+    "zh-CN",
+    "en"
+  ],
+  "fallback": "zh-CN",
+  "stateLimitMiB": 4,
+  "split": {
+    "initial": 0.5,
+    "min": 0.15,
+    "max": 0.85
+  },
+  "platforms": {
+    "macos": "Meta",
+    "linux": "Ctrl",
+    "windows": "Ctrl"
+  },
+  "keys": {
+    "reserved": [
+      "Ctrl+R",
+      "Ctrl+Shift+R",
+      "Ctrl+Shift+F5",
+      "Ctrl+F5"
+    ],
+    "forms": [
+      "palette",
+      "settings"
+    ]
+  },
+  "appearance": [
+    "theme",
+    "density",
+    "lang"
+  ],
+  "topMenus": [
+    "workbench",
+    "view",
+    "page"
+  ],
+  "viewActions": {
+    "extensions": ["refreshPackages"],
+    "output": [
+      "clearOutput"
+    ]
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "lang": {
+    "kind": "enum",
+    "values": [
+      "zh-CN",
+      "en"
+    ],
+    "default": "zh-CN",
+    "icon": "language"
+  },
+  "theme": {
+    "kind": "enum",
+    "values": [
+      "dark",
+      "light",
+      "system"
+    ],
+    "default": "dark",
+    "icon": "theme"
+  },
+  "density": {
+    "kind": "enum",
+    "values": [
+      "compact",
+      "standard",
+      "roomy"
+    ],
+    "default": "standard",
+    "icon": "list"
+  },
+  "closeToTray": {
+    "kind": "boolean",
+    "default": false,
+    "icon": "tray"
+  }
+}

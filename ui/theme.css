@@ -1,0 +1,82 @@
+:root {
+  --dark-bg: #191c21;
+  --dark-rail: #11151b;
+  --dark-soft: #363e4a;
+  --dark-muted: #9ca6b6;
+  --dark-active: #304f76;
+  --light-bg: #ffffff;
+  --light-rail: #e4eaf2;
+  --light-soft: #cdd3dd;
+  --light-muted: #606b7b;
+  --light-active: #c8dffb;
+  color-scheme: dark;
+  --bg: var(--dark-bg);
+  --surface: #21262f;
+  --bar: #1d2026;
+  --rail: var(--dark-rail);
+  --line: #30343b;
+  --soft: var(--dark-soft);
+  --hover: #303643;
+  --text: #dbe0e9;
+  --muted: var(--dark-muted);
+  --strong: #f1f4fa;
+  --accent: #85b8ff;
+  --select: #2c4361;
+  --active: var(--dark-active);
+  --input: #191c23;
+  --ok: #6fd4b2;
+  --error: #ff9696;
+  --yellow: #e9bf86;
+  --window-close:#c42b39;
+  --brand: #2268b1;
+  --on-brand: #fff;
+  --shadow: 0 9px 34px #0005;
+  --shade: #0003;
+  --font: "Segoe UI Variable", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  --mono: "Cascadia Mono", Consolas, "SFMono-Regular", "Liberation Mono", monospace;
+  --body-size: 13px;
+  --small: 12px;
+  --micro: 11px;
+  --spacing: 4px;
+  --gap: 8px;
+  --pad: 12px;
+  --radius: 5px;
+  --control: 28px;
+  --icon: 16px;
+  --top-height: calc(var(--toolbar-height) + 5px);
+  --rail-width: 49px;
+  --toolbar-height: calc(var(--control) + 12px);
+  --status-height: var(--control);
+  --handle: 11px;
+  --motion: 110ms;
+  --float-radius: 8px;
+}
+html:has([data-theme=light]) {
+  color-scheme: light;
+  --bg: var(--light-bg);
+  --surface: #f3f6fa;
+  --bar: #f7f8fa;
+  --rail: var(--light-rail);
+  --line: #dce1e9;
+  --soft: var(--light-soft);
+  --hover: #e5eaf1;
+  --text: #2b3241;
+  --muted: var(--light-muted);
+  --strong: #101723;
+  --accent: #145fac;
+  --select: #d8e7fc;
+  --active: var(--light-active);
+  --input: #fff;
+  --ok: #007859;
+  --error: #b82438;
+  --yellow: #96600c;
+  --shadow: 0 9px 34px #192a4428;
+  --shade: #28364e1a;
+}
+:root[data-density=compact] {
+  --control:25px;--body-size:12.5px;--pad:10px;--gap:6px;
+}
+:root[data-density=roomy] {
+  --control:33px;--body-size:13.5px;--pad:14px;--gap:10px;
+}
+@media (prefers-reduced-motion:reduce){:root{--motion:0ms}}
