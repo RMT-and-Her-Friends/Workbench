@@ -189,6 +189,22 @@ test('ctx.broadcast forwards optional view filter to every host mount', async ()
   }
 })
 
+test('ctx.finish sends explicit failed and cancelled terminal flags', async () => {
+  const peer = new Peer()
+  try {
+    await peer.initialize()
+    assert.deepEqual(await peer.call('command.execute', { command: 'test.outcomes', args: {} }).promise, { sent: true })
+    const finishes = peer.hostRequests.filter(message => message.id && message.method === 'task.finish').map(message => message.params)
+    assert.deepEqual(finishes.map(item => [item.taskId, item.failed === true, item.cancelled === true]), [
+      ['local-done', false, false],
+      ['local-failed', true, false],
+      ['local-cancelled', false, true],
+    ])
+  } finally {
+    await peer.close()
+  }
+})
+
 test('notifications are ordered, unknown notifications ignored and deactivate closes cleanly', async () => {
   const peer = new Peer()
   try {

@@ -21,6 +21,9 @@ const drafts = createDraftSession(api, {
   create: () => ({ name: '', steps: [] as string[] }),
   restore: state => readDraftSnapshot(state, value => value as { name: string; steps: string[] }),
   encode: draft => ({ name: draft.name, steps: draft.steps }),
+  // If a restored snapshot may contain unsaved edits, provide the saved
+  // baseline explicitly; otherwise the restored value itself would look clean.
+  baseline: draft => ({ name: draft.name.trim(), steps: draft.steps }),
 })
 
 // 每次编辑后立即同步 dirty：
@@ -34,6 +37,10 @@ await drafts.reset(savedValue)
 ```
 
 `update()` 会立即调用 `api.snapshot(payload, true)`。不要等防抖计时器再报告 dirty，否则用户输入后立刻关闭窗口时，工作台可能还认为页面是干净的。快照写入失败（如超过配额）会从 `update` / `markSaved` / `reset` 返回的 Promise 抛出，界面必须提示且不能假装保存成功。
+
+### 恢复的脏草稿与基线
+
+宿主可能在重新打开页面时恢复上次快照。如果快照来自未保存的编辑，而 `baseline` 未提供，构造函数会默认把恢复值当作基线，导致 `dirty` 错误地变成 `false`。有服务端模型时请传入 `baseline(draft, state)`，返回与草稿对应的已保存内容（或空草稿）；`DraftSession` 只把可编辑内容参与 dirty 比较。`id`、`revision` 等传输元数据可保留在草稿中用于保存命令，但不应让“内容相同、修订号暂未同步”的恢复状态被误判为未保存。
 
 ## 架构约束
 

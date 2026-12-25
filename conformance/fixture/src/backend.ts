@@ -53,6 +53,17 @@ const extension = new Extension()
     await ctx.broadcast({ kind: 'state', value }, PAGE_ID)
     return { ok: true, value }
   })
+  // Test-only macro action used by the real-host task/cancel E2E. It never
+  // touches product data and is compiled only into the conformance fixture.
+  .command('test.conformance.slow', async (_ctx, params) => {
+    const args = params.args
+    if (!isRecord(args) || typeof args.input !== 'string') throw new RpcError('invalid')
+    const config = isRecord(args.config) ? args.config : {}
+    const requested = typeof config.delayMs === 'number' && Number.isFinite(config.delayMs) ? config.delayMs : 1200
+    const delayMs = Math.max(0, Math.min(3000, requested))
+    await new Promise(resolve => setTimeout(resolve, delayMs))
+    return { output: args.input }
+  })
 
 extension.run().catch(error => {
   console.error('[test.conformance]', error instanceof Error ? error.message : String(error))

@@ -45,6 +45,13 @@ export interface DraftSessionOptions<T> {
   encode?(draft: T): unknown
   /** Deep copy drafts when the caller wants isolation. Defaults to a JSON clone. */
   clone?(draft: T): T
+  /**
+   * Authoritative saved value used as the dirty baseline. Without this, a
+   * restored snapshot is treated as the baseline, so a dirty draft restored
+   * after a reload would lose its dirty state. Callers with a saved model
+   * should return the saved value matching the draft.
+   */
+  baseline?(draft: T, state: unknown): T
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -85,7 +92,7 @@ export class DraftSession<T> {
     this.clone = options.clone ?? jsonClone
     const restored = options.restore?.(api.state)
     this.value = this.clone(restored === undefined ? options.create(api.state) : restored)
-    this.baseline = this.fingerprint(this.value)
+    this.baseline = this.fingerprint(options.baseline ? options.baseline(this.value, api.state) : this.value)
   }
 
   /** Current editing value. Treat as read-only; use update()/reset()/markSaved(). */

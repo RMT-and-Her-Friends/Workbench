@@ -17,6 +17,25 @@
       "id": "test.conformance.set",
       "titleKey": "command.set",
       "hidden": true
+    },
+    {
+      "id": "test.conformance.slow",
+      "titleKey": "command.slow",
+      "hidden": true
+    }
+  ],
+  "contributes": [
+    {
+      "point": "rmt.macro.actions",
+      "range": "^1.0.0",
+      "items": [
+        {
+          "id": "test.conformance.action.slow",
+          "titleKey": "action.slow",
+          "command": "test.conformance.slow",
+          "order": 90
+        }
+      ]
     }
   ],
   "pages": [

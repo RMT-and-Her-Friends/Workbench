@@ -24,6 +24,7 @@ pub(super) struct Task {
     name: String,
     phase: &'static str,
     data: Value,
+    flow: Option<String>,
 }
 impl Task {
     pub fn visible(&self, win: &str) -> bool {
@@ -94,6 +95,7 @@ impl Hub {
                 name: string(p, "command")?.to_owned(),
                 phase: "accepted",
                 data: Value::Null,
+                flow: None,
             },
         );
         p["operationId"] = json!(key);
@@ -103,6 +105,9 @@ impl Hub {
         let Some(mut t) = self.tasks.borrow_mut().remove(key) else {
             return;
         };
+        if let Some(token) = t.flow.take() {
+            self.flows.borrow_mut().remove(&token);
+        }
         t.phase = phase;
         if t.local.is_some() || phase == "unknown" {
             for (win, w) in self.windows.borrow().iter() {
@@ -192,14 +197,14 @@ impl Hub {
             self.tasks.borrow_mut().get_mut(&key).unwrap().data = p["data"].clone();
         }
         if method == "task.finish" {
-            self.end_task(
-                &key,
-                if p["failed"] == true {
-                    "failed"
-                } else {
-                    "completed"
-                },
-            )
+            let phase = if p["failed"] == true {
+                "failed"
+            } else if p["cancelled"] == true {
+                "cancelled"
+            } else {
+                "completed"
+            };
+            self.end_task(&key, phase)
         }
         if method == "task.progress" {
             self.report_progress(id)
@@ -275,11 +280,18 @@ impl Hub {
         flow.generation = worker.generation.clone();
         p["_context"] = json!(token);
         self.flows.borrow_mut().insert(token.clone(), flow);
+        if let Some(key) = &key
+            && let Some(t) = self.tasks.borrow_mut().get_mut(key)
+        {
+            t.flow = Some(token.clone());
+        }
         let reply = worker.request(method, p).await;
-        self.flows.borrow_mut().remove(&token);
-        let Some(key) = key else { return reply };
+        let Some(key) = key else {
+            self.flows.borrow_mut().remove(&token);
+            return reply;
+        };
         let active = self.tasks.borrow().get(&key).map(|t| t.local.is_some());
-        let mut result = match reply {
+        let result = match reply {
             Ok(v) => v,
             Err(e) => {
                 if active == Some(false) {
@@ -292,6 +304,9 @@ impl Hub {
                         },
                     );
                     self.report_progress(target)
+                } else if active.is_none() {
+                    // No task was accepted and none is bound: the flow is over.
+                    self.flows.borrow_mut().remove(&token);
                 }
                 return Err(Fault {
                     code: e.code,
@@ -299,13 +314,16 @@ impl Hub {
                 });
             }
         };
+        let keep_flow = active == Some(true) || result["taskId"].is_string();
+        if !keep_flow {
+            self.flows.borrow_mut().remove(&token);
+        }
+        let mut result = result;
         if let Some(local) = result["taskId"].as_str() {
             if active.is_some()
                 && let Err(e) = self.bind_task(&key, local, &result)
             {
-                if active == Some(false) {
-                    self.end_task(&key, "unknown")
-                }
+                self.end_task(&key, "unknown");
                 self.report();
                 return Err(e);
             }

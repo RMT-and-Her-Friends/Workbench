@@ -2,7 +2,7 @@
   "protocol": 2,
   "hostApi": "^1.0.0",
   "id": "rmt.macro",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "titleKey": "title",
   "runtime": {
     "entries": {
@@ -15,19 +15,28 @@
   "commands": [
     {
       "id": "rmt.macro.snapshot",
-      "titleKey": "command.snapshot"
+      "titleKey": "command.snapshot",
+      "hidden": true
     },
     {
       "id": "rmt.macro.save",
-      "titleKey": "command.save"
+      "titleKey": "command.save",
+      "hidden": true
     },
     {
       "id": "rmt.macro.delete",
-      "titleKey": "command.delete"
+      "titleKey": "command.delete",
+      "hidden": true
     },
     {
       "id": "rmt.macro.run",
-      "titleKey": "command.run"
+      "titleKey": "command.run",
+      "hidden": true
+    },
+    {
+      "id": "rmt.macro.cancel",
+      "titleKey": "command.cancel",
+      "hidden": true
     }
   ],
   "pages": [

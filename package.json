@@ -10,7 +10,7 @@
     "build:sdk": "tsc -p sdk-ts/tsconfig.json",
     "build:ui": "tsc -p sdk-ui/tsconfig.json",
     "typecheck:macro": "tsc -p extensions/macro/tsconfig.json --noEmit",
-    "build:macro": "npm run build:sdk && tsc -p extensions/macro/tsconfig.json --noEmit && node extensions/macro/build.mjs",
+    "build:macro": "npm run build:sdk && npm run build:ui && tsc -p extensions/macro/tsconfig.json --noEmit && node extensions/macro/build.mjs",
     "build:conformance": "npm run build:sdk && npm run build:ui && tsc -p conformance/tsconfig.json --noEmit && node conformance/build.mjs",
     "pack:macro": "node extensions/macro/pack.mjs",
     "release:macro": "npm run build:macro && npm run pack:macro",
@@ -18,7 +18,7 @@
     "test:sdk": "npm run build:sdk && node --test sdk-ts/test/sdk.test.mjs",
     "test:ui": "npm run build:ui && node --test sdk-ui/test/draft.test.mjs",
     "test:macro": "npm run build:macro && node --test --test-timeout=20000 extensions/macro/test/macro.test.mjs",
-    "test:macro:e2e": "node extensions/macro/test/e2e-windows.mjs",
+    "test:macro:e2e": "npm run build:conformance && node extensions/macro/test/e2e-windows.mjs",
     "test:conformance:e2e": "node conformance/e2e.mjs",
     "test": "npm run test:sdk && npm run test:ui && npm run test:macro",
     "verify": "node tools/verify.mjs"

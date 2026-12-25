@@ -47,7 +47,8 @@ export interface Context {
   /** Acknowledge a long-running task before producing side effects. */
   acceptTask(taskId: string, name: string, background?: boolean): Promise<JsonValue>
   progress(taskId: string, data: JsonValue): Promise<void>
-  finish(taskId: string, data: JsonValue): Promise<void>
+  /** Finish a task with an explicit terminal state (defaults to completed). */
+  finish(taskId: string, data: JsonValue, outcome?: 'completed' | 'failed' | 'cancelled'): Promise<void>
 }
 
 export const PROTOCOL = 2

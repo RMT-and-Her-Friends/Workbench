@@ -302,7 +302,12 @@ export class Extension {
         return call('task.accept', { taskId, name, background })
       },
       async progress(taskId, data) { await call('task.progress', { taskId, data }) },
-      async finish(taskId, data) { await call('task.finish', { taskId, data }) },
+      async finish(taskId, data, outcome = 'completed') {
+        const params: JsonObject = { taskId, data }
+        if (outcome === 'failed') params.failed = true
+        else if (outcome === 'cancelled') params.cancelled = true
+        await call('task.finish', params)
+      },
     }
     return context
   }

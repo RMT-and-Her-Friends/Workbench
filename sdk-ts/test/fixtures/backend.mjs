@@ -41,6 +41,12 @@ const extension = new Extension()
     await ctx.broadcast({ x: 2 }, 'author.view')
     return { sent: true }
   })
+  .command('test.outcomes', async ctx => {
+    await ctx.finish('local-done', { done: true })
+    await ctx.finish('local-failed', { reason: 'bad' }, 'failed')
+    await ctx.finish('local-cancelled', { stopped: true }, 'cancelled')
+    return { sent: true }
+  })
   .on('registry.changed', async (_ctx, p) => {
     seen.push(p.revision)
   })

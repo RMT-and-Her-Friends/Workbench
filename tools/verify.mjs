@@ -33,7 +33,6 @@ run('Build desktop debug binary', cargo, ['build', '--locked'])
 if (!quick) {
   run('Build and pack macro packages', npm, ['run', 'release:macro'])
   run('Real Workbench macro E2E', npm, ['run', 'test:macro:e2e'])
-  run('Build platform conformance fixture', npm, ['run', 'build:conformance'])
   run('Real Workbench platform conformance E2E', npm, ['run', 'test:conformance:e2e'])
 }
 process.stdout.write('\nverify: ok\n')

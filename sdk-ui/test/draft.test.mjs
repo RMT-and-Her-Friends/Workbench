@@ -129,3 +129,22 @@ test('a newer edit made while markSaved is in flight stays dirty', async () => {
   assert.deepEqual(drafts.draft, { value: 2 })
   assert.deepEqual(calls.map(call => call.dirty), [true, false, true])
 })
+
+test('a restored dirty snapshot keeps dirty against the authoritative baseline', async () => {
+  const api = fakeApi({
+    state: { v: DRAFT_SNAPSHOT_VERSION, draft: { id: 'm1', name: 'local edit', saved: 'remote' } },
+  })
+  api.dirty = true
+  const drafts = createDraftSession(api, {
+    create: () => ({ id: 'm1', name: '', saved: 'remote' }),
+    restore: state => readDraftSnapshot(state, encoded => encoded),
+    baseline: draft => ({ ...draft, name: draft.saved }),
+  })
+  assert.equal(drafts.draft.name, 'local edit')
+  assert.equal(drafts.dirty, true)
+  await drafts.update({ id: 'm1', name: 'remote', saved: 'remote' })
+  assert.equal(drafts.dirty, false)
+  assert.equal(api.calls.at(-1).dirty, false)
+  await drafts.reset({ id: 'm1', name: 'remote', saved: 'remote' })
+  assert.equal(drafts.dirty, false)
+})

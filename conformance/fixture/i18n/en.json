@@ -1,5 +1,7 @@
 {
   "title": "Platform conformance",
   "page.title": "Conformance",
-  "command.set": "Set conformance value"
+  "command.set": "Set conformance value",
+  "command.slow": "Slow test action",
+  "action.slow": "Slow test action"
 }

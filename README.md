@@ -62,7 +62,7 @@ TypeScript 后台 SDK 与宏扩展使用根目录的 npm 工程构建，工作�
 
 ```sh
 npm install
-npm run test          # TS 后端/UI SDK、宏扩展测试（会构建测试用扩展）
+npm run test          # TS 后端/UI SDK、宏扩展单测（会构建测试用扩展）
 npm run release:macro # 构建并打包宏扩展
 npm run verify        # 完整本地验证（含 Rust/Clippy、真实宏 E2E、平台一致性 E2E）
 ```
@@ -73,11 +73,11 @@ npm run verify        # 完整本地验证（含 Rust/Clippy、真实宏 E2E、�
 
 - [TypeScript 后台 SDK](sdk-ts/README.md)
 - [TypeScript UI 草稿 SDK](sdk-ui/README.md)：`@rmt/workbench-ui`，把草稿接入 `api.snapshot(..., true)` 与关闭保存契约。
-- [平台一致性测试夹具](conformance/fixture/README.md)：非产品扩展，仅用于真实宿主验证草稿/关闭保存/跨窗口广播等通用契约（`npm run test:conformance:e2e`）。
+- [平台一致性测试夹具](conformance/fixture/README.md)：非产品扩展，仅用于真实宿主验证草稿/关闭保存/跨窗口广播等通用契约，并提供一个仅测试用的慢速动作（`npm run test:conformance:e2e`）。
 - [性能基线](docs/性能基线.md)：空工作台 release 冷/热启动与进程树内存基线及测量脚本。
 - [GitHub CI](.github/workflows/ci.yml) 运行单测、Clippy 与构建；真实窗口 E2E 在独立的自托管 Windows 工作流中手动触发。
 
-自定义扩展界面支持 ES module 静态资源；界面在沙箱的不透明来源中运行，不能读取工作台 DOM 或直接调用宿主 IPC。真实宿主验收（Windows）见 [宏业务扩展](extensions/macro/README.md#真实宿主端到端验证)。
+自定义扩展界面支持 ES module 静态资源；界面在沙箱的不透明来源中运行，不能读取工作台 DOM 或直接调用宿主 IPC。宏工作区已接入草稿保护/关闭保存、修订冲突、多窗口广播、撤销重做与可取消任务；真实宿主验收（Windows）见 [宏业务扩展](extensions/macro/README.md#真实宿主端到端验证)。
 
 ## 数据
 

@@ -21,5 +21,4 @@ jobs:
       - run: cargo build --locked
       - run: npm run release:macro
       - run: npm run test:macro:e2e
-      - run: npm run build:conformance
       - run: npm run test:conformance:e2e

@@ -134,6 +134,8 @@ export class TestHost {
     this.operation = 0
     this.points = { items: [], invalid: [], revision: 'rev-1' }
     this.routed = []
+    this.broadcasts = []
+    this.taskEvents = []
   }
 
   async startMacro(options = {}) {
@@ -192,6 +194,19 @@ export class TestHost {
     await new Promise(resolve => setTimeout(resolve, 120))
   }
 
+  async waitForRun(runId, timeout = 8000) {
+    const started = Date.now()
+    while (Date.now() - started < timeout) {
+      const events = this.broadcasts
+        .filter(item => item.from === 'rmt.macro' && item.data?.kind === 'run' && item.data.runId === runId)
+        .map(item => item.data)
+      const final = events.find(event => ['completed', 'failed', 'cancelled'].includes(event.state))
+      if (final) return { final, events }
+      await new Promise(resolve => setTimeout(resolve, 15))
+    }
+    throw new Error(`timed out waiting for run ${runId}; events=${JSON.stringify(this.broadcasts.map(item => item.data))}`)
+  }
+
   async stopAll() {
     await Promise.all([...this.workers.values()].map(async worker => {
       try { await worker.close() } catch { worker.child.kill() }
@@ -232,6 +247,10 @@ export class TestHost {
           worker.updates.push({ surface: params.surface, data: params.data })
           return reply(null)
         }
+        case 'surface.broadcast': {
+          this.broadcasts.push({ from: worker.id, data: params.data, view: params.view })
+          return reply(null)
+        }
         case 'command.execute': {
           this.routed.push({ from: worker.id, params })
           if (!this.basic) return fail('extensionMissing')
@@ -252,6 +271,7 @@ export class TestHost {
         case 'task.accept':
         case 'task.progress':
         case 'task.finish':
+          this.taskEvents.push({ from: worker.id, method: message.method, params })
           return reply({ operationId: 'test-operation' })
         default:
           return fail('permissionDenied')
