@@ -15,5 +15,11 @@
       "category": "基础工具",
       "icon": "clock"
     }
+  },
+  "flows": {
+    "basic/repeat_count": {
+      "branches": { "body": "重复执行" },
+      "icon": "branch"
+    }
   }
 }

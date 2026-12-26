@@ -11,7 +11,7 @@ const profile = process.argv.includes('--debug') ? 'debug' : 'release'
 const windows = process.platform === 'win32'
 const protocolVersion = '2025-11-25'
 const packs = {
-  basic: ['calculate','get_current_time','wait'],
+  basic: ['calculate','get_current_time','wait','repeat_count'],
   conversation: ['update_plan','ask_user'],
   files: ['list_directory','read_file','write_file','edit_file','search_files','view_image']
 }
@@ -101,6 +101,23 @@ async function verify(pack, names) {
     }
 
     if (pack === 'basic') {
+      const repeat = tools.find(t=>t.name==='repeat_count')
+      assert.equal(repeat.title,'次数循环')
+      assert.equal(repeat.annotations.readOnlyHint,true)
+      assert.equal(repeat.inputSchema.properties.count.default,3)
+      assert.deepEqual(repeat.inputSchema.required,['_flow'])
+      const macro = manifest.extensions['local.rmt.workbench']
+      assert.deepEqual(macro.flows['basic/repeat_count'],{branches:{body:'重复执行'},icon:'branch'})
+      assert(!Object.hasOwn(macro.tools,'basic/repeat_count'))
+      let flow = {state:null,previous:null,result:null}
+      await call('repeat_count',{count:2},true)
+      await call('repeat_count',{count:0,_flow:flow},true)
+      for (let i=1;i<=2;i++) {
+        const step = await call('repeat_count',{count:2,_flow:flow})
+        assert.deepEqual(step,{op:'run',branch:'body',value:i,state:i})
+        flow = {state:step.state,previous:step.branch,result:{round:i}}
+      }
+      assert.deepEqual(await call('repeat_count',{count:2,_flow:flow}),{op:'done',value:2})
       await call('calculate',{expression:'1/0'},true)
       const requestId = send('tools/call',{name:'wait',arguments:{milliseconds:10000}},++sequence)
       await request('ping')

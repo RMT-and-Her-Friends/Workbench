@@ -227,7 +227,14 @@ pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
                 policies.clear();
                 store.load().map(|mut data| {
                     let mut catalog = registry.snapshot();
-                    for key in ["tools", "servers", "plugins", "pluginWarnings", "pluginDir"] {
+                    for key in [
+                        "tools",
+                        "flows",
+                        "servers",
+                        "plugins",
+                        "pluginWarnings",
+                        "pluginDir",
+                    ] {
                         data[key] = catalog[key].take();
                     }
                     data

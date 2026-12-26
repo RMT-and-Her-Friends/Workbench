@@ -8,6 +8,7 @@ const labels = {
   denied:'已拒绝', error:'失败', stopped:'已停止',
 }
 const catalog = new Map()
+let macroFlows = []
 const pluginsByName = new Map()
 const preferences = new WeakMap()
 const expanded = new WeakSet()
@@ -105,7 +106,9 @@ export function macroPolicies(steps) {
     for (const n of nodes) {
       if (n.disabled) continue
       if (n.kind === 'if') { visit(n.then); visit(n.else); continue }
-      const spec = tools.find(t => t.plugin === n.plugin && t.server === n.server && t.rawName === n.rawName)
+      if (n.kind === 'flow') Object.values(n.branches).forEach(visit)
+      const candidates = n.kind === 'flow' ? macroFlows : tools
+      const spec = candidates.find(t => t.plugin === n.plugin && t.server === n.server && t.rawName === n.rawName)
       if (!spec || spec.group === 'skill' || spec.group === 'conversation') continue
       if (n.args.window_id?.$window && spec.group !== 'external' && catalog.has('list_windows'))
         used.add(catalog.get('list_windows'))
@@ -123,8 +126,9 @@ export function macroPolicies(steps) {
   })
 }
 
-export function initTools({tools,servers:services,plugins,pluginWarnings,pluginDir}) {
-  runtimeEvents.dispatchEvent(new CustomEvent('catalog',{detail:{tools,plugins}}))
+export function initTools({tools,flows=[],servers:services,plugins,pluginWarnings,pluginDir}) {
+  macroFlows = flows
+  runtimeEvents.dispatchEvent(new CustomEvent('catalog',{detail:{tools,flows,plugins}}))
   catalog.clear()
   for (const item of tools) catalog.set(item.name,item)
   pluginsByName.clear()

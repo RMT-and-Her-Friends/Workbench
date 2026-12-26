@@ -5,7 +5,9 @@ use crate::{
     mcp::Entry,
     tool_executor::{Approval, Grants, Origin, Step, ToolSession},
 };
+mod flow;
 pub mod worker;
+use flow::Flow;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
@@ -31,19 +33,8 @@ struct Node {
     rename_all_fields = "camelCase"
 )]
 enum Action {
-    Tool {
-        plugin: String,
-        server: String,
-        raw_name: String,
-        definition: Option<String>,
-        #[serde(default)]
-        args: Map<String, Value>,
-        #[serde(default)]
-        save_as: String,
-        // Set only from the native catalogue during preflight.
-        #[serde(skip)]
-        slot: usize,
-    },
+    Tool(Call),
+    Flow(Flow),
     If {
         left: String,
         op: Comparison,
@@ -53,6 +44,22 @@ enum Action {
         #[serde(default, rename = "else")]
         otherwise: Vec<Node>,
     },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Call {
+    plugin: String,
+    server: String,
+    raw_name: String,
+    definition: Option<String>,
+    #[serde(default)]
+    args: Map<String, Value>,
+    #[serde(default)]
+    save_as: String,
+    // Set only from the native catalogue during preflight.
+    #[serde(skip)]
+    slot: usize,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -179,7 +186,7 @@ impl Detector {
         let mut step = node.clone();
         step["saveAs"] = json!("sample");
         let engine = Engine::new(&json!([step]), entries)?;
-        let Action::Tool { slot, args, .. } = &engine.nodes[0].action else {
+        let Action::Tool(Call { slot, args, .. }) = &engine.nodes[0].action else {
             return Err("检测动作无效。".into());
         };
         let spec = &engine.entries[*slot].spec;
@@ -307,14 +314,7 @@ fn preflight(
         if !node.drafts.is_empty() {
             return Err("请先修正未完成的参数编辑。".into());
         }
-        let check = |path: &str| {
-            if !variables.contains(path.split('.').next().unwrap_or_default())
-                || path.split('.').any(|part| part.trim().is_empty())
-            {
-                return Err(format!("找不到变量「{path}」，请先在前序步骤中保存结果。"));
-            }
-            Ok(None)
-        };
+        let check = |path: &str| check_path(variables, path);
         match &mut node.action {
             Action::If {
                 left,
@@ -331,80 +331,126 @@ fn preflight(
                 // Only outputs available on both paths are safe after a branch.
                 variables.retain(|name| alternate.contains(name));
             }
-            Action::Tool {
-                plugin,
-                server,
-                raw_name,
-                definition,
-                args,
-                save_as,
-                slot,
-            } => {
-                let matches = |s: &Value| {
-                    s["plugin"] == *plugin
-                        && s["server"] == *server
-                        && s["rawName"] == *raw_name
-                        && s["blocked"] != true
-                        && !matches!(s["group"].as_str(), Some("skill" | "conversation"))
-                };
-                let mut candidates = entries.iter().enumerate().filter(|(_, e)| matches(&e.spec));
-                let (index, entry) = candidates.next().ok_or_else(|| {
-                    format!("动作 {plugin} / {raw_name} 不可用，请检查插件和工具授权。")
-                })?;
-                let spec = &entry.spec;
-                if candidates.next().is_some()
-                    || definition
-                        .as_ref()
-                        .is_some_and(|d| spec["definition"] != *d)
-                {
-                    return Err(format!(
-                        "动作 {raw_name} 的定义已变化，请检查参数并重新选择。"
-                    ));
-                }
-                if !save_as.is_empty()
-                    && (save_as.trim() != save_as
-                        || save_as.contains('.')
-                        || save_as.chars().any(char::is_control))
-                {
-                    return Err(format!(
-                        "动作 {raw_name} 的变量名不能包含点号、控制字符或首尾空格。"
-                    ));
-                }
-                let implicit = use_foreground(spec, args)?.then_some("window_id");
-                ai_tools::check_fields(&spec["parameters"], args, implicit)
-                    .map_err(|_| format!("请检查动作 {raw_name} 的必填参数和参数名称。"))?;
-                check_values(&spec["parameters"], args, true)
-                    .map_err(|message| format!("动作 {raw_name} 的{message}"))?;
-                for value in args.values_mut() {
-                    bindings(value, &check)?;
-                }
-                if let Some(selector) = window_selector(args) {
-                    if !matches!(
-                        spec["group"].as_str(),
-                        Some("input" | "desktop" | "vision" | "ocr")
-                    ) || spec["parameters"]["properties"]["window_id"].is_null()
-                        || selector.as_str().is_none_or(|s| s.trim().is_empty())
-                    {
-                        return Err(format!("请检查动作 {raw_name} 的窗口标题。"));
-                    }
-                    if list.is_none() {
-                        return Err("列出窗口工具不可用，请检查插件和工具授权。".into());
-                    }
-                }
-                if !save_as.is_empty() {
-                    variables.insert(save_as.clone());
-                }
-                *slot = index;
+            Action::Tool(call) => {
+                call.validate(entries, list, variables, false)?;
+                call.publish(variables);
+            }
+            Action::Flow(flow) => {
+                flow.call.validate(entries, list, variables, true)?;
+                flow.validate(&entries[flow.call.slot].spec, entries, list, ids, variables)?;
+                flow.call.publish(variables);
             }
         }
     }
     Ok(())
 }
 
-type Variables = HashMap<String, Value>;
+impl Call {
+    fn publish(&self, variables: &mut HashSet<String>) {
+        if !self.save_as.is_empty() {
+            variables.insert(self.save_as.clone());
+        }
+    }
+
+    fn validate(
+        &mut self,
+        entries: &[Entry],
+        list: Option<usize>,
+        variables: &HashSet<String>,
+        is_flow: bool,
+    ) -> Result<(), String> {
+        let check = |path: &str| check_path(variables, path);
+        let Call {
+            plugin,
+            server,
+            raw_name,
+            definition,
+            args,
+            save_as,
+            slot,
+        } = self;
+        let matches = |s: &Value| {
+            s["plugin"] == *plugin
+                && s["server"] == *server
+                && s["rawName"] == *raw_name
+                && s.get("flow").is_some() == is_flow
+                && s["blocked"] != true
+                && !matches!(s["group"].as_str(), Some("skill" | "conversation"))
+        };
+        let mut candidates = entries.iter().enumerate().filter(|(_, e)| matches(&e.spec));
+        let (index, entry) = candidates
+            .next()
+            .ok_or_else(|| format!("动作 {plugin} / {raw_name} 不可用，请检查插件和工具授权。"))?;
+        let spec = &entry.spec;
+        if candidates.next().is_some()
+            || (is_flow && definition.as_deref().is_none_or(str::is_empty))
+            || definition
+                .as_ref()
+                .is_some_and(|d| spec["definition"] != *d)
+        {
+            return Err(format!(
+                "动作 {raw_name} 的定义已变化，请检查参数并重新选择。"
+            ));
+        }
+        if !valid_variable(save_as) {
+            return Err(format!(
+                "动作 {raw_name} 的变量名不能包含点号、控制字符或首尾空格。"
+            ));
+        }
+        let implicit = if is_flow {
+            if args.contains_key("_flow") {
+                return Err("请移除流程参数中的保留字段 _flow。".into());
+            }
+            Some("_flow")
+        } else {
+            use_foreground(spec, args)?.then_some("window_id")
+        };
+        ai_tools::check_fields(&spec["parameters"], args, implicit)
+            .map_err(|_| format!("请检查动作 {raw_name} 的必填参数和参数名称。"))?;
+        check_values(&spec["parameters"], args, true)
+            .map_err(|message| format!("动作 {raw_name} 的{message}"))?;
+        for value in args.values_mut() {
+            bindings(value, &check)?;
+        }
+        if let Some(selector) = window_selector(args) {
+            if !matches!(
+                spec["group"].as_str(),
+                Some("input" | "desktop" | "vision" | "ocr")
+            ) || spec["parameters"]["properties"]["window_id"].is_null()
+                || selector.as_str().is_none_or(|s| s.trim().is_empty())
+            {
+                return Err(format!("请检查动作 {raw_name} 的窗口标题。"));
+            }
+            if list.is_none() {
+                return Err("列出窗口工具不可用，请检查插件和工具授权。".into());
+            }
+        }
+        *slot = index;
+
+        Ok(())
+    }
+}
+
+fn valid_variable(name: &str) -> bool {
+    name.trim() == name && !name.contains('.') && !name.chars().any(char::is_control)
+}
+
+fn check_path(variables: &HashSet<String>, path: &str) -> Result<Option<Value>, String> {
+    if !variables.contains(path.split('.').next().unwrap_or_default())
+        || path.split('.').any(|part| part.trim().is_empty())
+    {
+        return Err(format!("找不到变量「{path}」，请先在前序步骤中保存结果。"));
+    }
+    Ok(None)
+}
+
+// Branches get a private scope without copying large tool results each turn.
+type Variables = HashMap<String, Arc<Value>>;
 fn lookup<'a>(variables: &'a Variables, path: &str) -> Result<&'a Value, String> {
     let mut parts = path.split('.');
-    let value = variables.get(parts.next().unwrap_or_default());
+    let value = variables
+        .get(parts.next().unwrap_or_default())
+        .map(Arc::as_ref);
     parts
         .fold(value, |value, key| {
             let parent = value?;
@@ -502,7 +548,8 @@ fn walk(
                 dispatch(node, StepData::Branch(result))?;
                 walk(if matched { then } else { otherwise }, variables, dispatch)?;
             }
-            Action::Tool { args, save_as, .. } => {
+            Action::Flow(flow) => flow.drive(node, variables, dispatch)?,
+            Action::Tool(Call { args, save_as, .. }) => {
                 let mut actual = args.clone();
                 let result = actual
                     .values_mut()
@@ -510,7 +557,7 @@ fn walk(
                     .map(|()| actual);
                 let value = dispatch(node, StepData::Tool(result))?;
                 if !save_as.is_empty() {
-                    variables.insert(save_as.clone(), value);
+                    variables.insert(save_as.clone(), Arc::new(value));
                 }
             }
         }
@@ -549,13 +596,14 @@ impl Run<'_> {
                 )?;
                 Ok(Value::Null)
             }
+            (Action::Flow(flow), StepData::Tool(args)) => flow.invoke(self, args, &emit),
             (
-                Action::Tool {
+                Action::Tool(Call {
                     slot,
                     args,
                     save_as,
                     ..
-                },
+                }),
                 StepData::Tool(actual),
             ) => {
                 let title = window_selector(args).and_then(Value::as_str);
@@ -654,6 +702,129 @@ mod tests {
                 "parameters":{"type":"object"}}),
             invoke: Arc::new(move |args, _| Ok(f(args))),
             remember: None,
+        }
+    }
+
+    fn controller(f: impl Fn(Value) -> Value + Send + Sync + 'static) -> Entry {
+        let mut e = entry("decide", move |mut args| {
+            assert_eq!(args.len(), 1);
+            f(args.remove("_flow").unwrap())
+        });
+        e.spec["parameters"] = json!({"type":"object","properties":{"_flow":{"type":"object"}},
+            "required":["_flow"],"additionalProperties":false});
+        e.spec["flow"] = json!({"branches":{"body":"执行"}});
+        e
+    }
+
+    fn flow_node(id: &str, body: Value) -> Value {
+        let mut node = action(id, "decide", json!({}));
+        node["kind"] = json!("flow");
+        node["branches"] = json!({"body":body});
+        node
+    }
+
+    #[test]
+    fn nested_flows_have_private_turns_and_report_only_selected_feedback() {
+        let mut record = action(
+            "record",
+            "record",
+            json!({"outer":{"$var":"i"},"inner":{"$var":"j"}}),
+        );
+        record["saveAs"] = json!("private");
+        let mut inner = flow_node("inner", json!([record]));
+        inner["itemAs"] = json!("j");
+        inner["saveAs"] = json!("inner_result");
+        inner["feedback"] = json!({"body":"private.value"});
+        let mut outer = flow_node("outer", json!([inner]));
+        outer["itemAs"] = json!("i");
+        outer["saveAs"] = json!("total");
+        let visits = Arc::new(AtomicUsize::new(0));
+        let tally = visits.clone();
+        let record = entry("record", move |args| {
+            let index = tally.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(args["outer"], index / 2 + 1);
+            assert_eq!(args["inner"], index % 2 + 1);
+            json!({"value":42,"other":"local"})
+        });
+        let decide = controller(|ctx| {
+            let n = ctx["state"].as_u64().unwrap_or(0);
+            assert!(ctx["result"].is_null() || ctx["result"] == 42);
+            if n < 2 {
+                json!({"op":"run","branch":"body","value":n+1,"state":n+1})
+            } else {
+                json!({"op":"done","value":n})
+            }
+        });
+        let vars = Engine::new(&json!([outer]), vec![record, decide])
+            .unwrap()
+            .execute(|_| true)
+            .unwrap();
+        assert_eq!(visits.load(Ordering::SeqCst), 4);
+        assert_eq!(vars.len(), 1);
+        assert_eq!(lookup(&vars, "total").unwrap(), 2);
+    }
+
+    #[test]
+    fn flow_preflight_rejects_forged_calls_and_inaccessible_results() {
+        let make = || flow_node("f", json!([]));
+        for (key, value) in [
+            ("kind", json!("tool")),
+            ("definition", Value::Null),
+            ("definition", json!("old")),
+            ("args", json!({"_flow":{"state":1}})),
+            ("feedback", json!({"body":"unknown"})),
+            ("branches", json!({"body":[],"other":[]})),
+            (
+                "branches",
+                json!({"body":[action("x","missing",json!({}))]}),
+            ),
+        ] {
+            let mut node = make();
+            node[key] = value;
+            assert!(
+                Engine::new(&json!([node]), vec![controller(|_| panic!())]).is_err(),
+                "{key}"
+            );
+        }
+        let mut node = make();
+        node["itemAs"] = json!("local");
+        let read = action("read", "read", json!({"x":{"$var":"local"}}));
+        assert!(
+            Engine::new(
+                &json!([node, read]),
+                vec![controller(|_| panic!()), entry("read", |_| panic!())]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn wait_resumes_with_state_and_invalid_commands_stop() {
+        let steps = json!([flow_node("f", json!([]))]);
+        let decide = controller(|ctx| {
+            if ctx["state"].is_null() {
+                json!({"op":"wait","milliseconds":1,"state":"ready"})
+            } else {
+                assert_eq!(ctx, json!({"state":"ready","previous":null,"result":null}));
+                json!({"op":"done"})
+            }
+        });
+        Engine::new(&steps, vec![decide])
+            .unwrap()
+            .run(|_| true)
+            .unwrap();
+        for reply in [
+            json!({"op":"wait","milliseconds":0}),
+            json!({"op":"run","branch":"other"}),
+            json!({"op":"call","tool":"run_command"}),
+        ] {
+            let entry = controller(move |_| reply.clone());
+            assert!(
+                Engine::new(&steps, vec![entry])
+                    .unwrap()
+                    .run(|_| true)
+                    .is_err()
+            );
         }
     }
 

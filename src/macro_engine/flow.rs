@@ -1,0 +1,185 @@
+//! An MCP flow chooses one of the user's branches. Its private state and
+//! explicitly selected feedback are the only data carried to the next call.
+use super::{
+    Call, Entry, HashMap, HashSet, Map, Node, Run, Step, StepData, Value, Variables, bindings,
+    check_path, json, lookup, preflight, valid_variable, walk,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Flow {
+    #[serde(flatten)]
+    pub(super) call: Call,
+    pub(super) branches: BTreeMap<String, Vec<Node>>,
+    #[serde(default)]
+    item_as: String,
+    #[serde(default)]
+    feedback: HashMap<String, String>,
+}
+
+impl Flow {
+    pub(super) fn validate(
+        &mut self,
+        spec: &Value,
+        entries: &[Entry],
+        list: Option<usize>,
+        ids: &mut HashSet<String>,
+        variables: &HashSet<String>,
+    ) -> Result<(), String> {
+        let labels = spec["flow"]["branches"]
+            .as_object()
+            .ok_or("流程定义不可用。")?;
+        if labels.len() != self.branches.len()
+            || self.branches.keys().any(|name| !labels.contains_key(name))
+            || self.feedback.keys().any(|name| !labels.contains_key(name))
+        {
+            return Err("流程分支与插件声明不一致，请重新选择流程。".into());
+        }
+        if !valid_variable(&self.item_as) {
+            return Err("请检查本轮变量名。".into());
+        }
+        for (name, nodes) in &mut self.branches {
+            let mut local = variables.clone();
+            if !self.item_as.is_empty() {
+                local.insert(self.item_as.clone());
+            }
+            preflight(nodes, entries, list, ids, &mut local)?;
+            if let Some(path) = self.feedback.get(name).filter(|s| !s.is_empty()) {
+                check_path(&local, path)?;
+            }
+        }
+        Ok(())
+    }
+
+    // Executed by the interpreter. A branch gets a fresh scope even when the
+    // controller selects the same branch twice in succession.
+    pub(super) fn drive(
+        &self,
+        node: &Node,
+        variables: &mut Variables,
+        dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, String>,
+    ) -> Result<(), String> {
+        let mut args = self.call.args.clone();
+        let mut context = json!({"state":null,"previous":null,"result":null});
+        let mut prepared = args.values_mut().try_for_each(|field| {
+            bindings(field, &|path| {
+                lookup(variables, path).map(|v| Some(v.clone()))
+            })
+        });
+        loop {
+            let input = prepared.map(|()| {
+                let mut request = args.clone();
+                request.insert("_flow".into(), context.take());
+                request
+            });
+            let mut next = dispatch(node, StepData::Tool(input))?;
+            context = json!({"state":next["state"].take(),"previous":null,"result":null});
+            prepared = Ok(());
+            match next["op"].as_str() {
+                Some("run") => {
+                    let branch = next["branch"]
+                        .as_str()
+                        .ok_or("插件没有指定流程分支。")?
+                        .to_owned();
+                    let body = self
+                        .branches
+                        .get(&branch)
+                        .ok_or("插件指定了未声明的流程分支。")?;
+                    let mut local = variables.clone();
+                    if !self.item_as.is_empty() {
+                        local.insert(self.item_as.clone(), Arc::new(next["value"].take()));
+                    }
+                    walk(body, &mut local, dispatch)?;
+                    if let Some(path) = self.feedback.get(&branch).filter(|s| !s.is_empty()) {
+                        prepared = lookup(&local, path).map(|v| context["result"] = v.clone());
+                    }
+                    context["previous"] = Value::String(branch);
+                }
+                Some("wait") => {}
+                Some("done") => {
+                    if !self.call.save_as.is_empty() {
+                        variables.insert(self.call.save_as.clone(), Arc::new(next["value"].take()));
+                    }
+                    return Ok(());
+                }
+                _ => return Err("插件返回了无效的流程指令。".into()),
+            }
+        }
+    }
+
+    // The host checks grants on every decision, including calls after waits.
+    // Replace the raw state preview with the actual progress of this node.
+    pub(super) fn invoke(
+        &self,
+        run: &mut Run<'_>,
+        args: Result<Map<String, Value>, String>,
+        report: &dyn Fn(Value) -> bool,
+    ) -> Result<Value, String> {
+        let slot = self.call.slot;
+        let reply = run.call(slot, args, None, &|event| {
+            event["step"]["state"] == "success" || report(event)
+        })?;
+        let spec = &run.entries[slot].spec;
+        let step = Step::new(
+            run.seq,
+            1,
+            spec["name"].as_str().ok_or("无效的流程工具。")?,
+            report,
+        );
+        let label = match self.decision(&reply, &spec["flow"]["branches"], run, &step) {
+            Ok(text) => text,
+            Err(message) => {
+                step.show("error", &message)?;
+                return Err(message);
+            }
+        };
+        step.show("success", &label)?;
+        Ok(reply)
+    }
+
+    fn decision(
+        &self,
+        reply: &Value,
+        labels: &Value,
+        run: &Run<'_>,
+        step: &Step<'_>,
+    ) -> Result<String, String> {
+        match reply["op"].as_str() {
+            Some("run") => {
+                let key = reply["branch"].as_str().ok_or("插件没有指定流程分支。")?;
+                let label = labels[key].as_str().ok_or("插件指定了未声明的流程分支。")?;
+                Ok(format!("执行「{label}」"))
+            }
+            Some("wait") => {
+                let ms = reply["milliseconds"]
+                    .as_u64()
+                    .filter(|&n| n > 0)
+                    .ok_or("流程等待时间应为正整数毫秒。")?;
+                let label = format!("等待 {ms} 毫秒");
+                step.show("running", &label)?;
+                let start = Instant::now();
+                while let Some(left) = Duration::from_millis(ms).checked_sub(start.elapsed()) {
+                    run.tools.check()?;
+                    thread::sleep(left.min(Duration::from_millis(15)));
+                }
+                Ok(label)
+            }
+            Some("done") => Ok("流程完成".into()),
+            Some("error") => Err(reply["message"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("插件报告流程执行失败。")
+                .chars()
+                .take(500)
+                .collect()),
+            _ => Err("插件返回了无效的流程指令。".into()),
+        }
+    }
+}

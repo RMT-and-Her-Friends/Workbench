@@ -1,0 +1,196 @@
+// Exercise the real editor, worker and MCP services using only arithmetic and
+// an isolated test plugin. No AI endpoint, real input or user profile.
+import assert from 'node:assert/strict'
+import {existsSync} from 'node:fs'
+import {copyFile,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import {getTargets,launch,root,setValue,sleep,until} from './windows.mjs'
+
+const port=9384
+const home=await mkdtemp(path.join(os.tmpdir(),'rmt-flows-'))
+const plugin=path.join(home,'plugins','probe')
+const trace=path.join(home,'plugin-data','p-probe','calls.jsonl')
+const library=path.join(home,'macros','library.json')
+const calls=async()=>existsSync(trace)?(await readFile(trace,'utf8')).trim().split('\n').map(s=>JSON.parse(s)):[]
+const role=name=>'[data-role="'+name+'"]'
+const card=name=>'[data-action="'+name+'"]'
+const branch=name=>'[data-branch="'+name+'"]'
+const el=selector=>'document.querySelector('+JSON.stringify(selector)+')'
+const status=el(role('macro-status'))
+const scenario=card('decide')+' [data-param="scenario"]'
+let app
+const ui=expr=>app.main.eval(expr)
+const wait=expr=>app.main.wait(expr)
+async function click(name,selector=role(name)){
+  const target=el(selector)
+  await wait(target+'?.getClientRects().length && !'+target+'.disabled && !'+target+'.closest("[inert]")')
+  await ui(target+'.click();true')
+}
+async function fill(selector,value){
+  await wait(el(selector)+'?.getClientRects().length')
+  assert.equal(await setValue(app.main,selector,value),value)
+}
+async function save(){
+  const id=await ui(el('[data-macro-id][aria-current=true]')+'.dataset.macroId')
+  await ui(el(role('macro-save'))+'.click();true')
+  await wait(el(role('macro-save'))+'.textContent.includes("已保存")')
+  const {items}=JSON.parse(await readFile(library,'utf8'))
+  return items.find(item=>item.id===id)
+}
+async function finish(expected,timeout=15000){
+  const state=await app.main.wait('["success","error","stopped"].includes('+status+'.dataset.state) && '+status+'.dataset.state',{timeout})
+  assert.equal(state,expected,await ui(status+'.textContent'))
+}
+async function calculations(expected){
+  const values=await ui(`[...document.querySelectorAll('.mc-log [data-state=success]')]
+    .filter(row=>row.querySelector('span').textContent.endsWith('计算'))
+    .map(row=>JSON.parse(row.querySelector('[data-role=macro-result]').textContent).value)`)
+  assert.deepEqual(values,expected)
+}
+async function prepare(){
+  await mkdir(plugin,{recursive:true})
+  await copyFile(path.join(root,'conformance','fixtures','flows.mjs'),path.join(plugin,'flows.mjs'))
+  const schema='https://agent-plugins.org/schemas/1.1.0/'
+  await writeFile(path.join(plugin,'plugin.json'),JSON.stringify({
+    $schema:schema+'plugin.schema.json',name:'probe',version:'1.0.0',
+    extensions:{'local.rmt.workbench':{
+      flows:{'worker/decide':{branches:{a:'分支一',b:'分支二'}}}
+    }}
+  }))
+  await writeFile(path.join(plugin,'mcp.json'),JSON.stringify({
+    $schema:schema+'mcp.schema.json',
+    mcpServers:{worker:{type:'stdio',command:'node',args:['flows.mjs']}}
+  }))
+  assert.equal((await getTargets(port)).length,0,'test port occupied')
+  app=await launch({home,port})
+  await click('tool-manage')
+  await ui(el('details'+role('plugins'))+'.open=true')
+  await click('enable fixture','button[data-plugin="probe"]'+role('plugin-enable'))
+  await wait('!!'+el('button[data-plugin="probe"]'+role('plugin-disable')))
+  assert.equal(await ui(el('input[data-tool$="__decide"],input[data-tool="repeat_count"]')),null,
+    'flow controllers should not be exposed as chat tools')
+  await ui('document.querySelector("#tool-menu").hidePopover();true')
+}
+
+async function addCalculation(key,expression,variable){
+  if(key)await click('add to '+key,branch(key)+' > .mc-list > '+role('macro-branch-add'))
+  else await click('macro-add')
+  await click('calculate','[data-macro-tool="calculate"]')
+  const scope=(key?branch(key)+' ':'.mc-steps > .mc-list > .mc-group > ')+card('calculate')+' '
+  if(expression.$var)await click('bind expression',scope+'[data-bind="expression"]')
+  await fill(scope+'[data-param="expression"]',expression.$var||expression)
+  if(variable)await fill(scope+role('macro-variable'),variable)
+}
+async function repeat(){
+  await click('macro-new')
+  await click('macro-add')
+  await click('repeat','[data-macro-tool="repeat_count"]')
+  const loop=card('repeat_count')
+  assert.equal(await ui(el(loop+' strong')+'.textContent'),'次数循环')
+  assert.equal(await ui(el(loop+' [data-param="count"]')+'.value'),'3')
+  assert.equal(await ui(el('[data-param="_flow"]')),null)
+  await addCalculation('body','23 * 17')
+  const saved=await save()
+  assert.equal(saved.steps.length,1)
+  const [node]=saved.steps
+  assert.equal(node.kind,'flow')
+  assert.ok(node.definition)
+  assert.deepEqual(node.args,{count:3})
+  assert.equal(node.branches.body[0].rawName,'calculate')
+  await app.close()
+  app=undefined
+  app=await launch({home,port})
+  await click('reopen repeat','[data-macro-id="'+saved.id+'"]')
+  await wait('!!'+el('[data-macro-tool="repeat_count"]')+' && !!'+el('[data-macro-tool="calculate"]'))
+  await wait('!!'+el(branch('body')+' '+card('calculate')))
+  await click('macro-run')
+  await finish('success')
+  await calculations([391,391,391])
+  console.log('PASS saved and reopened UI repeat_count, three child calculations without approval')
+}
+
+async function buildExternal(){
+  await click('macro-new')
+  await click('macro-add')
+  await click('external flow','[data-macro-tool$="decide"]')
+  assert.equal(await ui(el('[data-param="_flow"]')),null)
+  await fill(scenario,'pair')
+  await click('macro-flow-advanced')
+  await fill(role('macro-item-as'),'本轮')
+  await fill(card('decide')+' '+role('macro-variable'),'最终')
+  await fill('[data-feedback="a"]','中间.value')
+  for(const [key,label] of [['a','分支一'],['b','分支二']]){
+    assert.ok(await ui(el(branch(key))+'.textContent.includes("'+label+'")'))
+    await addCalculation(key,{$var:'本轮.expr'},key==='a'?'中间':'另一结果')
+  }
+  await addCalculation(null,{$var:'最终.expr'})
+  const saved=await save()
+  assert.equal(saved.steps.length,2)
+  const [node]=saved.steps
+  assert.equal(node.kind,'flow')
+  assert.equal(node.plugin,'probe')
+  assert.ok(node.definition)
+  assert.deepEqual(node.args,{scenario:'pair'})
+  assert.equal(node.feedback.a,'中间.value')
+  assert.equal(node.itemAs,'本轮')
+  assert.equal(node.saveAs,'最终')
+  for(const key of ['a','b'])assert.equal(node.branches[key][0].rawName,'calculate')
+}
+async function startExternal(mode,decision='macro-allow'){
+  await fill(scenario,mode)
+  await click('macro-run')
+  await wait('!!'+el('.mc-prompt pre'))
+  const prompt=await ui(el('.mc-prompt pre')+'.textContent')
+  assert.ok(prompt.includes('decide')&&prompt.includes(mode),prompt)
+  await click(decision)
+}
+const initial={state:null,previous:null,result:null}
+async function external(){
+  await buildExternal()
+  await startExternal('pair','macro-deny')
+  await finish('error')
+  assert.deepEqual(await calls(),[],'plugin invoked despite refusal')
+  await startExternal('pair')
+  await finish('success')
+  await calculations([57,84,39])
+  assert.deepEqual(await calls(),[
+    {scenario:'pair',_flow:initial},
+    {scenario:'pair',_flow:{state:{index:1},previous:'a',result:57}},
+    {scenario:'pair',_flow:{state:{index:2},previous:'b',result:null}}
+  ])
+  console.log('PASS external approval, branch order, controller state, explicit feedback, item and final values')
+
+  for(const mode of ['error','unknown']){
+    await startExternal(mode)
+    await finish('error')
+    if(mode==='error')assert.match(await ui(status+'.textContent'),/测试插件主动终止/)
+    await calculations([])
+  }
+  console.log('PASS controller error and undeclared branch stop the macro')
+
+  await startExternal('wait')
+  await until('wait requested',async()=>(await calls()).at(-1)?.scenario==='wait')
+  await sleep(250)
+  assert.equal(await ui(status+'.dataset.state'),'running')
+  await click('macro-stop')
+  await finish('stopped',2500)
+  await calculations([])
+  assert.deepEqual((await calls()).slice(3),['error','unknown','wait'].map(scenario=>({scenario,_flow:initial})))
+  console.log('PASS interrupted an 8-second host wait without resuming the flow')
+}
+
+try{
+  await prepare()
+  await repeat()
+  await external()
+}catch(error){
+  if(app)console.error('Macro status:',await ui('['+status+'?.textContent,document.querySelector(".toast")?.textContent,document.querySelector(".mc-steps")?.innerText?.slice(0,350)]').catch(()=>null))
+  throw error
+}finally{
+  try{await app?.close()}finally{
+    assert.equal(path.dirname(home),path.resolve(os.tmpdir()))
+    assert.ok(path.basename(home).startsWith('rmt-flows-'))
+    await rm(home,{recursive:true,force:true,maxRetries:10,retryDelay:300})
+  }
+}

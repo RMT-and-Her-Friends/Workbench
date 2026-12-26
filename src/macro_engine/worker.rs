@@ -40,15 +40,25 @@ pub fn serve() -> Result<(), String> {
     send(&mut out, &Value::Null)
 }
 
-fn index<'a>(nodes: &'a [Node], by_id: &mut HashMap<&'a str, &'a Node>) {
+fn index<'a>(nodes: &'a [Node], repeated: bool, by_id: &mut HashMap<&'a str, (&'a Node, bool)>) {
     for node in nodes.iter().filter(|n| !n.disabled) {
-        by_id.insert(&node.id, node);
-        if let Action::If {
-            then, otherwise, ..
-        } = &node.action
-        {
-            index(then, by_id);
-            index(otherwise, by_id);
+        by_id.insert(
+            &node.id,
+            (node, repeated || matches!(node.action, Action::Flow(_))),
+        );
+        match &node.action {
+            Action::If {
+                then, otherwise, ..
+            } => {
+                index(then, repeated, by_id);
+                index(otherwise, repeated, by_id);
+            }
+            Action::Flow(flow) => {
+                for branch in flow.branches.values() {
+                    index(branch, true, by_id);
+                }
+            }
+            Action::Tool(_) => {}
         }
     }
 }
@@ -125,7 +135,7 @@ impl Engine {
         let grants = Grants::default();
         let mut run = self.session(&report, &grants, &self.cancelled);
         let mut by_id = HashMap::new();
-        index(&self.nodes, &mut by_id);
+        index(&self.nodes, false, &mut by_id);
         thread::scope(|scope| {
             let (finish, done) = mpsc::channel();
             let cancelled = &self.cancelled;
@@ -138,7 +148,10 @@ impl Engine {
                     if cancelled.load(Ordering::Acquire) {
                         return Err("已取消".into());
                     }
-                    let node = by_id.remove(id.as_str()).ok_or(FAILED)?;
+                    let &(node, repeated) = by_id.get(id.as_str()).ok_or(FAILED)?;
+                    if !repeated {
+                        by_id.remove(id.as_str());
+                    }
                     let reply = run.dispatch(node, data)?;
                     send(&mut out, &reply)?;
                 }

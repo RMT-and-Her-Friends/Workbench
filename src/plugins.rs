@@ -106,6 +106,7 @@ pub struct Plugin {
     pub launches: Vec<(String, Launch)>,
     pub skills: Vec<Arc<Skill>>,
     macro_tools: Map<String, Value>,
+    flows: Map<String, Value>,
     root: PathBuf,
     display_name: String,
     description: String,
@@ -320,6 +321,21 @@ impl Plugin {
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
+        let flows = settings
+            .get("flows")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if settings.get("flows").is_some_and(|v| !v.is_object()) {
+            warnings.push("flows 必须按 服务名/工具名 声明。".into());
+        }
+        for id in flows.keys() {
+            if !id.split_once('/').is_some_and(|(service, tool)| {
+                !tool.is_empty() && launches.iter().any(|(name, _)| name == service)
+            }) {
+                warnings.push(format!("流程「{id}」未引用有效的服务和工具。"));
+            }
+        }
         let mut skills = vec![];
         let dir = root.join("skills");
         if dir.exists() {
@@ -361,7 +377,17 @@ impl Plugin {
             launches,
             skills,
             macro_tools,
+            flows,
         })
+    }
+    pub fn flows_for(&self, server: &str) -> Map<String, Value> {
+        self.flows
+            .iter()
+            .filter_map(|(key, hint)| {
+                let (name, raw) = key.split_once('/')?;
+                (name == server).then(|| (raw.into(), hint.clone()))
+            })
+            .collect()
     }
     pub fn macro_hint(&self, server: &str, raw: &str) -> Option<&Value> {
         let key = if self.bundled || server == self.name {

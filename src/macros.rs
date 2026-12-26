@@ -36,11 +36,18 @@ fn steps_valid(steps: &Value, ids: &mut std::collections::HashSet<String>) -> Re
             return Err(DAMAGED.into());
         }
         match node["kind"].as_str() {
-            Some("tool")
+            Some("tool" | "flow")
                 if node["args"].is_object()
                     && ["plugin", "server", "rawName"]
                         .iter()
-                        .all(|k| node[*k].is_string()) => {}
+                        .all(|k| node[*k].is_string()) =>
+            {
+                if node["kind"] == "flow" {
+                    for branch in node["branches"].as_object().ok_or(DAMAGED)?.values() {
+                        steps_valid(branch, ids)?;
+                    }
+                }
+            }
             Some("if") => {
                 steps_valid(&node["then"], ids)?;
                 steps_valid(&node["else"], ids)?;
@@ -285,7 +292,7 @@ impl Manager {
                 {
                     return Err("触发已取消或过期。".into());
                 }
-                let entries = registry.entries();
+                let entries = registry.macro_entries();
                 let steps = if picker {
                     let spec = &entries
                         .iter()

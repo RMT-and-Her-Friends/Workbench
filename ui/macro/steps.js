@@ -1,5 +1,5 @@
 import {h,icon} from '../dom.js'
-import {tool} from '../ai/controls.js'
+import {tool,notify} from '../ai/controls.js'
 import {defaults,fields,suggestions,validateArgs} from './fields.js'
 import {macroSidebar} from './sidebar.js'
 
@@ -20,14 +20,20 @@ export function dialog(title,...contents){
 }
 const identity=s=>JSON.stringify([s.plugin,s.server,s.rawName])
 const lookup=new Map(),categories=new Map()
-export const macroTools=()=>[...categories.values()].flat()
+export const macroTools=()=>[...categories.values()].flat().filter(s=>s.macro&&!s.flow)
 const groupNames={basic:'基础工具',input:'键鼠输入',vision:'图像识别',desktop:'窗口与取色',ocr:'文字识别',files:'文件',terminal:'终端'}
 const symbols=new Set(['macro','folder','tools','code','scan','image-search','keyboard','screen','clock','layers','idea','pen','branch','search','clip'])
-const symbol=s=>s?.kind==='if'?'branch':symbols.has(s?.macro?.icon)?s.macro.icon:
-  s?.rawName==='wait'?'clock':({input:'keyboard',desktop:'screen',basic:'tools',vision:'image-search',ocr:'scan',files:'folder',terminal:'code'})[s?.group]||'layers'
-export function setCatalog({tools,plugins}){
+function symbol(s){
+  if(s?.flow)return symbols.has(s.flow.icon)?s.flow.icon:'branch'
+  if(s?.kind==='if')return 'branch'
+  if(symbols.has(s?.macro?.icon))return s.macro.icon
+  return s?.rawName==='wait'?'clock':({input:'keyboard',desktop:'screen',basic:'tools',vision:'image-search',ocr:'scan',files:'folder',terminal:'code'})[s?.group]||'layers'
+}
+export function setCatalog({tools,flows=[],plugins}){
   lookup.clear()
   categories.clear()
+  categories.set('流程控制',[{kind:'if',title:'条件判断',description:'根据变量值执行不同分支'},...flows])
+  for(const spec of flows)lookup.set(identity(spec),spec)
   for(const label of Object.values(groupNames))categories.set(label,[])
   const names=new Map(plugins.map(p=>[p.name,p.displayName]))
   for(const spec of tools){
@@ -42,7 +48,23 @@ export function setCatalog({tools,plugins}){
     categories.get(label).push(spec)
   }
 }
-const get=step=>lookup.get(identity(step))
+function get(step){
+  const spec=lookup.get(identity(step))
+  if(!!spec?.flow===(step.kind==='flow'))return spec
+}
+// Always traverse the saved tree, even when the plugin is offline or changed.
+function branches(n){
+  if(n.kind==='if')return [
+    {key:'then',label:'满足条件',steps:n.then,suffix:'.A'},
+    {key:'else',label:'否则',steps:n.else,suffix:'.B'}
+  ]
+  if(n.kind!=='flow')return []
+  const labels=get(n)?.flow.branches
+  return Object.entries(n.branches).map(([key,steps],i)=>({
+    key,steps,label:labels&&Object.hasOwn(labels,key)?labels[key]:key,
+    suffix:'.'+(i<26?String.fromCharCode(65+i):(i+1)+'.')
+  }))
+}
 const condition=spec=>{
   const c=spec?.macro?.condition
   return typeof c?.field==='string' && c.field && ['string','boolean','number'].includes(typeof c.equals)?c:null
@@ -52,7 +74,12 @@ function check(step,spec){
   if(!spec)return '工具不可用，请检查插件是否已启用'
   if(spec.blocked)return '此工具已被禁止，请检查插件授权'
   if(step.definition && step.definition!==spec.definition)return '工具定义已变更，请核对参数'
-  if(step.saveAs && /[.\u0000-\u001f]/.test(step.saveAs))return '变量名不能包含点号或控制字符'
+  if([step.saveAs,step.itemAs].some(name=>name&&/[.\u0000-\u001f]/.test(name)))return '变量名不能包含点号或控制字符'
+  if(step.kind==='flow'){
+    if(Object.values(step.feedback||{}).some(path=>typeof path!=='string'||(path&&path.split('.').some(s=>!s.trim()))))return '请检查分支回传的变量路径'
+    if(Object.keys(step.branches).some(key=>!Object.hasOwn(spec.flow.branches,key))||
+      Object.keys(spec.flow.branches).some(key=>!Object.hasOwn(step.branches,key)))return '流程分支已变更，请核对参数'
+  }
   return validateArgs(step,spec)
 }
 export function validate(nodes){
@@ -60,8 +87,8 @@ export function validate(nodes){
     if(n.disabled)continue
     const msg=check(n,get(n))
     if(msg)return {node:n,msg}
-    if(n.kind==='if'){
-      const bad=validate(n.then)||validate(n.else)
+    for(const {steps} of branches(n)){
+      const bad=validate(steps)
       if(bad)return bad
     }
   }
@@ -106,14 +133,74 @@ function conditionEditor(n,changed){
   op.onchange=left.oninput=right.oninput=update
   return h('div','mc-if',h('label','','变量或字段',left),h('label','','比较方式',op),h('label','','比较值',right),suggest)
 }
-function output(n){
+function output(n,item=false){
   const spec=get(n)
+  if(n.kind==='flow')return {name:item?n.itemAs:n.saveAs,schema:spec?.outputSchema?.properties?.value}
   return {name:n.saveAs,schema:spec?.outputSchema,condition:condition(spec)}
+}
+function variables(sources){
+  const vars=new Map()
+  for(const {node,item} of sources){
+    if(node.disabled)continue
+    if(node.kind==='if'){
+      // A branch-local result is available afterwards only on both paths.
+      const then=variables(node.then.map(node=>({node})))
+      const other=new Set(variables(node.else.map(node=>({node}))).map(v=>v.name))
+      for(const v of then)if(other.has(v.name))vars.set(v.name,v)
+    }else{
+      const v=output(node,item)
+      if(v.name)vars.set(v.name,v)
+    }
+  }
+  return [...vars.values()]
+}
+function flowOptions(n,result,edit,refresh){
+  const summary=h('summary','',icon('down'),'变量与回传')
+  summary.dataset.role='macro-flow-advanced'
+  const item=h('input')
+  item.dataset.role='macro-item-as'
+  item.placeholder='仅在本轮分支内可用'
+  item.value=n.itemAs||''
+  item.oninput=()=>{n.itemAs=item.value.trim();edit();refresh()}
+  const options=h('details','mc-flow-options',summary,h('label','mc-output','本轮变量',item),result)
+  options.open=!!(n.itemAs||n.saveAs||Object.values(n.feedback||{}).some(Boolean))
+  for(const [i,{key,label}] of branches(n).entries()){
+    const path=h('input'),list=h('datalist')
+    list.id='mc-feedback-'+n.id+'-'+i
+    path.setAttribute('list',list.id)
+    path.dataset.feedback=key
+    path.placeholder='变量名.字段，留空不回传'
+    path.value=Object.hasOwn(n.feedback||{},key)?n.feedback[key]:''
+    path.oninput=()=>{
+      const value=path.value.trim()
+      if(value)n.feedback={...n.feedback,[key]:value}
+      else if(n.feedback)delete n.feedback[key]
+      edit()
+    }
+    options.append(h('label','mc-output',h('span','',label+'回传'),path),list)
+  }
+  return options
+}
+function reviewDefinition(n,spec,accept){
+  return button('','已核对参数，采用新定义',()=>{
+    if(n.kind==='flow'){
+      const keys=Object.keys(spec.flow.branches)
+      for(const [key,steps] of Object.entries(n.branches)){
+        if(!keys.includes(key)&&(steps.length||Object.hasOwn(n.feedback||{},key)&&n.feedback[key])){
+          return notify('插件已移除分支「'+key+'」，请先移出其中的动作并清空回传。')
+        }
+      }
+      n.branches=Object.fromEntries(keys.map(key=>[key,Object.hasOwn(n.branches,key)?n.branches[key]:[]]))
+      n.feedback=Object.fromEntries(Object.entries(n.feedback||{}).filter(([key])=>keys.includes(key)))
+    }
+    n.definition=spec.definition
+    accept()
+  })
 }
 export function editor({uuid,change,render,pickers}){
   const opened=new Set()
   let drag
-  const sidebar=macroSidebar({categories,symbol,output})
+  const sidebar=macroSidebar({categories,symbol,output,branches})
   function reveal(n){
     opened.add(n.id)
     render()
@@ -122,7 +209,7 @@ export function editor({uuid,change,render,pickers}){
   }
   function fresh(node){
     node.id=uuid()
-    if(node.kind==='if')[...node.then,...node.else].forEach(fresh)
+    for(const {steps} of branches(node))steps.forEach(fresh)
   }
   function create(list,vars,s){
     let n
@@ -139,29 +226,34 @@ export function editor({uuid,change,render,pickers}){
       }
       n={id,kind:'tool',title:s.title||s.rawName,plugin:s.plugin,server:s.server,rawName:s.rawName,
         definition:s.definition,disabled:false,args:defaults(s),saveAs:name}
+      if(s.flow){
+        n.kind='flow'
+        n.branches=Object.fromEntries(Object.keys(s.flow.branches).map(key=>[key,[]]))
+        n.itemAs=''
+        n.feedback={}
+      }
     }
     list.push(n)
     change()
     reveal(n)
   }
-  function section(list,prior=[],prefix=''){
+  function section(list,prior=[],prefix='',target=''){
     const area=h('div','mc-list')
     const sources=prior.slice()
-    const variables=()=>sources.filter(n=>n.saveAs&&!n.disabled).map(output)
-    const insert=spec=>create(list,variables(),spec)
+    const insert=spec=>create(list,variables(sources),spec)
     if(!prefix)sidebar.bind(insert,list)
-    const add=button(prefix?'macro-branch-add':'macro-add','添加动作',()=>sidebar.pick(insert,prefix),'plus')
+    const add=button(prefix?'macro-branch-add':'macro-add','添加动作',()=>sidebar.pick(insert,target),'plus')
     if(!prefix&&!list.length)area.append(h('div','mc-empty',icon('layers'),h('h3','','添加第一个动作'),h('p','','从已启用的工具中选择，按步骤顺序执行。')))
     for(const [index,n] of list.entries()){
-      const group=h('div','mc-group'),spec=get(n),branch=n.kind==='if'
-      const title=branch?'条件判断':spec?.title||n.title||n.rawName
+      const group=h('div','mc-group'),spec=get(n),isIf=n.kind==='if'
+      const title=isIf?'条件判断':spec?.title||n.title||n.rawName
       const head=h('div','mc-head')
       const tag=h('span','mc-summary'),warning=h('span','mc-warning')
       const toggle=button('macro-expand',h('strong','',title),()=>{
         if(opened.has(n.id))opened.delete(n.id)
         else opened.add(n.id)
         render()
-      },symbol(branch?n:spec))
+      },symbol(isIf?n:spec))
       toggle.ariaExpanded=String(opened.has(n.id))
       const order=prefix+(index+1)
       const seq=h('span','mc-seq',order)
@@ -222,11 +314,16 @@ export function editor({uuid,change,render,pickers}){
         body.addEventListener('focusin',e=>{
           const list=e.target.list
           if(!list)return
-          const vars=sources.slice(0,before).filter(s=>s.saveAs&&!s.disabled).map(output)
+          const available=sources.slice(0,before)
+          const key=e.target.dataset.feedback
+          if(key!==undefined){
+            available.push({node:n,item:true})
+            for(const node of n.branches[key])available.push({node})
+          }
           list.replaceChildren()
-          for(const path of suggestions(vars))list.append(new Option(path,path))
+          for(const path of suggestions(variables(available)))list.append(new Option(path,path))
         })
-        if(branch)body.append(conditionEditor(n,edit))
+        if(isIf)body.append(conditionEditor(n,edit))
         else if(spec){
           const data=fields(n,spec,edit,pickers)
           const save=h('input')
@@ -235,17 +332,18 @@ export function editor({uuid,change,render,pickers}){
           save.value=n.saveAs||''
           save.oninput=()=>{n.saveAs=save.value.trim();edit();sidebar.refreshVariables()}
           const row=h('label','mc-output','保存结果到',save,h('small','',spec.plugin+' / '+spec.rawName))
-          if(n.definition && n.definition!==spec.definition)body.append(button('','已核对参数，采用新定义',()=>{n.definition=spec.definition;change();render()}))
-          body.append(data,row)
+          if(n.definition && n.definition!==spec.definition)body.append(reviewDefinition(n,spec,()=>{change();render()}))
+          body.append(data,n.kind==='flow'?flowOptions(n,row,edit,sidebar.refreshVariables):row)
         } else body.append(h('p','',n.plugin+' / '+n.rawName+' · 原参数已保留'),h('pre','',JSON.stringify(n.args,null,2)))
       }
-      if(branch){
-        for(const [key,label] of [['then','满足条件'],['else','否则']]){
-          const sub=section(n[key],sources,order+(key==='then'?'.A':'.B'))
-          group.append(h('div','mc-branch',h('div','mc-caption',label),sub))
-        }
+      for(const {key,label,steps,suffix} of branches(n)){
+        const prior=n.kind==='flow'?[...sources,{node:n,item:true}]:sources
+        const sub=section(steps,prior,order+suffix,order+' · '+label)
+        const branch=h('div','mc-branch',h('div','mc-caption',label),sub)
+        branch.dataset.branch=key
+        group.append(branch)
       }
-      if(!branch)sources.push(n)
+      sources.push({node:n})
       area.append(group)
     }
     area.append(add)

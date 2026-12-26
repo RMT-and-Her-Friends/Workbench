@@ -61,6 +61,17 @@ fn valid_id(name: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
+fn valid_flow(spec: &Value) -> bool {
+    spec["parameters"]["properties"]["_flow"]["type"] == "object"
+        && spec["flow"]["branches"]
+            .as_object()
+            .is_some_and(|branches| {
+                !branches.is_empty()
+                    && branches.iter().all(|(id, label)| {
+                        valid_id(id) && label.as_str().is_some_and(|s| !s.trim().is_empty())
+                    })
+            })
+}
 fn external_name(id: &str, raw: &str) -> String {
     let name = format!("{id}__{raw}");
     if valid_id(&name) && !id.contains("__") && !raw.contains("__") && id != "skill" {
@@ -109,6 +120,7 @@ struct State {
 }
 struct Server {
     id: String,
+    flows: Map<String, Value>,
     plugin: String,
     stamp: String,
     instance: String,
@@ -248,7 +260,7 @@ impl Server {
         let local_only = hints.is_some_and(|a| a.open_world_hint == Some(false));
         let confirm = match (self.id.as_str(), raw) {
             _ if self.external => "once",
-            ("basic", "calculate" | "get_current_time" | "wait")
+            ("basic", "calculate" | "get_current_time" | "wait" | "repeat_count")
             | ("conversation", "update_plan") => "none",
             ("conversation", "ask_user") => "question",
             ("files", "read_file" | "list_directory") => "chat",
@@ -269,6 +281,9 @@ impl Server {
             "title":title,"description":description,"parameters":tool.input_schema.as_ref(),
             "outputSchema":tool.output_schema.as_deref(),"confirm":confirm,
             "approval":matches!(confirm,"once"|"chat")});
+        if let Some(flow) = self.flows.get(raw) {
+            spec["flow"] = flow.clone();
+        }
         spec["definition"] = json!(plugins::digest(&serde_json::to_vec(&spec).unwrap()));
         Ok(spec)
     }
@@ -601,6 +616,7 @@ impl Registry {
                 } else {
                     servers.push(Arc::new(Server {
                         id,
+                        flows: plugin.flows_for(server),
                         plugin: plugin.name.clone(),
                         stamp: plugin.stamp.clone(),
                         instance: rmt_workbench::storage::unique(),
@@ -672,6 +688,8 @@ impl Registry {
     pub fn snapshot(&self) -> Value {
         let active = self.active.lock().unwrap();
         let mut tools = vec![];
+        let mut flows = vec![];
+        let mut warnings = active.catalog.warnings.clone();
         let mut servers = vec![];
         for (server, state) in active.tools() {
             let policy = server.launch.policy;
@@ -691,6 +709,11 @@ impl Registry {
                 "instance":policy.instance,"concurrency":policy.concurrency,
                 "online":online,"error":state.error}),
             );
+            for raw in server.flows.keys() {
+                if online && !state.tools.iter().any(|s| s["rawName"] == *raw) {
+                    warnings.push(format!("找不到流程工具「{}/{raw}」。", server.id));
+                }
+            }
             for mut spec in state.tools {
                 if let Some(hint) = active.macro_hint(server, &spec) {
                     spec["macro"] = hint.clone();
@@ -699,16 +722,34 @@ impl Registry {
                     .rules
                     .access(&server.plugin, &server.stamp, &spec)
                     .decorate(&mut spec);
-                tools.push(spec);
+                if spec.get("flow").is_some() {
+                    if !valid_flow(&spec) {
+                        warnings.push(format!(
+                            "流程「{}/{}」不可用，请检查分支和 _flow 参数。",
+                            server.id,
+                            spec["rawName"].as_str().unwrap_or_default()
+                        ));
+                        continue;
+                    }
+                    // Protocol state is injected at runtime, never editable.
+                    if let Some(fields) = spec["parameters"]["properties"].as_object_mut() {
+                        fields.remove("_flow");
+                    }
+                    if let Some(required) = spec["parameters"]["required"].as_array_mut() {
+                        required.retain(|k| k != "_flow");
+                    }
+                    flows.push(spec);
+                } else {
+                    tools.push(spec);
+                }
             }
         }
         let catalog = &active.catalog;
         tools.extend(catalog.skills().filter_map(|s| s.tool()));
-        let mut warnings = catalog.warnings.clone();
         if let Some(w) = active.rules.warning() {
             warnings.push(w.into());
         }
-        json!({"tools":tools,"servers":servers,"pluginWarnings":warnings,"pluginDir":catalog.dir,
+        json!({"tools":tools,"flows":flows,"servers":servers,"pluginWarnings":warnings,"pluginDir":catalog.dir,
             "plugins":catalog.plugins.iter().map(|p|active.rules.view(p)).collect::<Vec<_>>()})
     }
 
@@ -717,24 +758,32 @@ impl Registry {
     }
 
     pub fn entries(self: &Arc<Self>) -> Vec<Entry> {
-        self.collect_entries(None)
+        self.collect_entries(None, false)
+    }
+
+    pub fn macro_entries(self: &Arc<Self>) -> Vec<Entry> {
+        self.collect_entries(None, true)
     }
 
     // Only offer the selected detector and its optional window resolver. The
     // server binding stays identical to the one used by chat and manual runs.
     pub fn monitor_entries(self: &Arc<Self>, node: &Value, monitor: &mut Monitor) -> Vec<Entry> {
-        self.collect_entries(Some((node, monitor)))
+        self.collect_entries(Some((node, monitor)), false)
     }
 
     fn collect_entries(
         self: &Arc<Self>,
         mut monitor: Option<(&Value, &mut Monitor)>,
+        include_flows: bool,
     ) -> Vec<Entry> {
         let active = self.active.lock().unwrap();
         let mut entries = vec![];
         for (server, state) in active.tools() {
             let mut scope = None;
             for mut spec in state.tools {
+                if spec.get("flow").is_some() && (!include_flows || !valid_flow(&spec)) {
+                    continue;
+                }
                 if let Some((node, _)) = &monitor
                     && !(spec["group"] == "desktop" && spec["name"] == "list_windows")
                     && !["plugin", "server", "rawName"]

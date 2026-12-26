@@ -1,4 +1,4 @@
-//! Local time, cancellable delay and bounded decimal arithmetic.
+//! Local time, cancellable delay, decimal arithmetic and counted loops.
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -8,6 +8,7 @@ use std::{
 
 const MAX_EXPRESSION: usize = 512;
 const MAX_WAIT_MS: u64 = 10_000;
+const DEFAULT_COUNT: u64 = 3;
 const BAD_ARGS: &str = "工具参数格式不正确。";
 const BAD_EXPRESSION: &str = "请输入有效的四则运算表达式。";
 
@@ -44,6 +45,25 @@ fn catalog() -> Vec<Value> {
                 "properties":{"milliseconds":{"type":"integer","minimum":1,"maximum":MAX_WAIT_MS}}
             }
         }),
+        json!({
+            "name":"repeat_count", "title":"次数循环", "group":"basic",
+            "description":"按指定次数执行循环体，返回从 1 开始的当前轮次。由宿主传入上轮状态。",
+            "approval":false, "parameters":{
+                "type":"object","additionalProperties":false,"required":["_flow"],
+                "properties":{
+                    "count":{"type":"integer","title":"次数","minimum":1,"default":DEFAULT_COUNT},
+                    "_flow":{
+                        "type":"object","additionalProperties":false,
+                        "required":["state","previous","result"],
+                        "properties":{
+                            "state":{"type":["integer","null"],"minimum":1},
+                            "previous":{"enum":[null,"body"]},
+                            "result":{}
+                        }
+                    }
+                }
+            }
+        }),
     ]
 }
 
@@ -57,6 +77,42 @@ struct Calculation {
 #[serde(deny_unknown_fields)]
 struct Delay {
     milliseconds: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Repeat {
+    #[serde(default = "default_count")]
+    count: u64,
+    #[serde(rename = "_flow")]
+    flow: serde_json::Map<String, Value>,
+}
+
+fn default_count() -> u64 {
+    DEFAULT_COUNT
+}
+
+fn repeat_count(arguments: &str) -> Result<Value, String> {
+    let Repeat { count, flow } = serde_json::from_str(arguments).map_err(|_| BAD_ARGS)?;
+    if count == 0 {
+        return Err("循环次数应为正整数。".into());
+    }
+    if flow.len() != 3 || !flow.contains_key("result") {
+        return Err(BAD_ARGS.into());
+    }
+    let completed = match (flow.get("state"), flow.get("previous")) {
+        (Some(Value::Null), Some(Value::Null)) => 0,
+        (Some(state), Some(previous)) if previous == "body" => state
+            .as_u64()
+            .filter(|n| (1..=count).contains(n))
+            .ok_or(BAD_ARGS)?,
+        _ => return Err(BAD_ARGS.into()),
+    };
+    if completed == count {
+        return Ok(json!({"op":"done","value":count}));
+    }
+    let next = completed + 1;
+    Ok(json!({"op":"run","branch":"body","value":next,"state":next}))
 }
 
 #[derive(Deserialize)]
@@ -78,6 +134,7 @@ fn execute(name: &str, arguments: &str, cancelled: &AtomicBool) -> Result<Value,
         return Err(BAD_ARGS.into());
     }
     let value = match name {
+        "repeat_count" => repeat_count(arguments)?,
         "wait" => {
             let Delay { milliseconds } = serde_json::from_str(arguments).map_err(|_| BAD_ARGS)?;
             if !(1..=MAX_WAIT_MS).contains(&milliseconds) {
@@ -229,13 +286,17 @@ mod tests {
     #[test]
     fn catalog_has_strict_schemas_and_no_approvals() {
         let tools = catalog();
-        assert_eq!(tools.len(), 3);
+        assert_eq!(tools.len(), 4);
         assert_eq!(tools[0]["outputSchema"]["required"], json!(["value"]));
         assert_eq!(
             tools[0]["outputSchema"]["properties"]["value"]["type"],
             "number"
         );
-        for (item, name) in tools.iter().zip(["calculate", "get_current_time", "wait"]) {
+        for (item, name) in
+            tools
+                .iter()
+                .zip(["calculate", "get_current_time", "wait", "repeat_count"])
+        {
             assert_eq!(item["name"], name);
             assert_eq!(item["group"], "basic");
             assert_eq!(item["approval"], false);
@@ -248,6 +309,49 @@ mod tests {
         assert!(run("unknown", "{}").is_err());
         assert!(run("calculate", r#"{"expression":"1","expression":"2"}"#).is_err());
         assert!(run("calculate", r#"{"expression":3}"#).is_err());
+    }
+
+    #[test]
+    fn repeat_returns_one_branch_per_call_then_finishes() {
+        let mut flow = json!({"state":null,"previous":null,"result":null});
+        for i in 1..=3 {
+            let step = run("repeat_count", &json!({"_flow":flow}).to_string()).unwrap();
+            assert_eq!(
+                step,
+                json!({"op":"run","branch":"body","value":i,"state":i})
+            );
+            flow = json!({"state":step["state"],"previous":step["branch"],"result":{"x":i}});
+        }
+        assert_eq!(
+            run("repeat_count", &json!({"_flow":flow}).to_string()).unwrap(),
+            json!({"op":"done","value":3})
+        );
+        let last =
+            json!({"count":u64::MAX,"_flow":{"state":u64::MAX,"previous":"body","result":null}});
+        assert_eq!(
+            run("repeat_count", &last.to_string()).unwrap(),
+            json!({"op":"done","value":u64::MAX})
+        );
+    }
+
+    #[test]
+    fn repeat_rejects_invalid_counts_and_inconsistent_state() {
+        for count in [json!(0), json!(-1), json!(1.5), json!("2"), json!(null)] {
+            let args = json!({"count":count,"_flow":{"state":null,"previous":null,"result":null}});
+            assert!(run("repeat_count", &args.to_string()).is_err());
+        }
+        for args in [
+            json!({}),
+            json!({"_flow":[null,null,null]}),
+            json!({"_flow":{"state":null,"previous":null}}),
+            json!({"_flow":{"state":0,"previous":"body","result":null}}),
+            json!({"_flow":{"state":4,"previous":"body","result":null}}),
+            json!({"_flow":{"state":1,"previous":null,"result":null}}),
+            json!({"_flow":{"state":null,"previous":"body","result":null}}),
+            json!({"_flow":{"state":1,"previous":"other","result":null}}),
+        ] {
+            assert!(run("repeat_count", &args.to_string()).is_err(), "{args}");
+        }
     }
 
     #[test]

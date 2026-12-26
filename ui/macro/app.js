@@ -10,6 +10,7 @@ const status=role('macro-status'),prompt=find('.mc-prompt'),log=find('.mc-log')
 const visible=()=>document.body.classList.contains('macro-mode')
 let uuid,edit,library,revision,active,picker,isClosing
 const folded=new Set(),jobs=new Map(),records=new WeakMap(),rowsByItem=new Map()
+const logLimit=256
 let version=0,saved=0,writing,timer,saveError=''
 let monitoring={errors:{},pending:[]}
 
@@ -474,6 +475,12 @@ function update(data){
   }
   if(job.pick)return
   job.events.set(step.seq,{nodeId,step,result})
+  // Each iteration has its own sequence number, even for the same card.
+  if(job.events.size>logLimit){
+    job.events.delete(job.events.keys().next().value)
+    if(job.item===active)log.firstElementChild?.remove()
+    job.truncated=true
+  }
   if(job.item===active){
     showStatus(job,showStep(data,true))
     log.scrollTop=log.scrollHeight
@@ -495,7 +502,7 @@ function complete(job,error,stopped=false,ms){
     }
     job.expanded=!!job.events.size
     job.state=stopped?'stopped':error?'error':'success'
-    job.message=stopped?'已停止':error||'运行完成 · '+ms+' ms'
+    job.message=(stopped?'已停止':error||'运行完成 · '+ms+' ms')+(job.truncated?' · 仅保留最近 '+logLimit+' 条记录':'')
     if(job.trigger&&error&&!stopped&&(!visible()||job.item!==active))notify(job.item.name+' · '+error)
     job.resolve()
   }

@@ -3,7 +3,7 @@ import {find,role,notify} from '../ai/controls.js'
 import {suggestions} from './fields.js'
 import {side,openSide,dismissOverlay,insideSide,selectPanel} from '../views/sidebars.js'
 
-export function macroSidebar({categories,symbol,output}){
+export function macroSidebar({categories,symbol,output,branches}){
   const actions=find('#ms-actions'),vars=find('#ms-vars'),search=role('macro-search')
   const results=find('.ms-results'),target=find('.ms-target')
   const folded=new Set()
@@ -29,14 +29,13 @@ export function macroSidebar({categories,symbol,output}){
     if(insideSide(e.target))return
     if(field&&field!==e.target){field=null;refreshVariables()}
   })
-  function pick(insert,prefix){
+  function pick(insert,destination){
     openSide()
     selectPanel('ms-actions')
     cancel()
-    if(prefix){
+    if(destination){
       branch=insert
-      const label=prefix.endsWith('.A')?'满足条件':'否则'
-      target.firstChild.textContent='添加到 '+prefix.slice(0,-2)+' · '+label
+      target.firstChild.textContent='添加到 '+destination
       target.hidden=false
     }
     search.focus()
@@ -55,9 +54,8 @@ export function macroSidebar({categories,symbol,output}){
   }
   function catalog(){
     const query=search.value.trim().toLowerCase()
-    const flow={kind:'if',title:'条件判断',description:'根据变量值执行不同分支'}
     const groups=document.createDocumentFragment()
-    for(const [label,items] of [['流程控制',[flow]],...categories]){
+    for(const [label,items] of categories){
       const rows=[]
       for(const spec of items){
         const title=spec.title||spec.rawName
@@ -116,28 +114,29 @@ export function macroSidebar({categories,symbol,output}){
     if(vars.hidden)return
     const allowed=field?.isConnected?new Set([...field.list.options].map(o=>o.value)):null
     const groups=document.createDocumentFragment()
+    function source(title,value){
+      const block=h('div','ms-source',h('h3','',title))
+      const nested=[]
+      for(const path of suggestions([value])){
+        if(allowed&&!allowed.has(path))continue
+        const b=h('button','ms-var',h('span','',path),icon(allowed?'plus':'copy'))
+        b.dataset.varPath=path
+        b.title=(allowed?'填入 ':'复制 ')+path
+        b.onclick=()=>usePath(path,b)
+        if(path.split('.').length>2)nested.push(b)
+        else block.append(b)
+      }
+      if(nested.length)block.append(h('details','ms-nested',h('summary','',icon('down'),'嵌套字段 · '+nested.length),...nested))
+      if(block.children.length>1)groups.append(block)
+    }
     function visit(list,prefix=''){
       for(const [index,step] of list.entries()){
         if(step.disabled)continue
         const order=prefix+(index+1)
-        if(step.kind==='if'){
-          visit(step.then,order+'.A')
-          visit(step.else,order+'.B')
-        }else if(step.saveAs){
-          const block=h('div','ms-source',h('h3','',order+' · '+(step.title||step.rawName)))
-          const nested=[]
-          for(const path of suggestions([output(step)])){
-            if(allowed&&!allowed.has(path))continue
-            const b=h('button','ms-var',h('span','',path),icon(allowed?'plus':'copy'))
-            b.dataset.varPath=path
-            b.title=(allowed?'填入 ':'复制 ')+path
-            b.onclick=()=>usePath(path,b)
-            if(path.split('.').length>2)nested.push(b)
-            else block.append(b)
-          }
-          if(nested.length)block.append(h('details','ms-nested',h('summary','',icon('down'),'嵌套字段 · '+nested.length),...nested))
-          if(block.children.length>1)groups.append(block)
-        }
+        const title=order+' · '+(step.title||step.rawName)
+        if(step.itemAs)source(title+' · 本轮',output(step,true))
+        for(const {steps,suffix} of branches(step))visit(steps,order+suffix)
+        if(step.saveAs)source(title,output(step))
       }
     }
     if(steps)visit(steps)
