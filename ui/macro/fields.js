@@ -20,7 +20,7 @@ const options = {
 }
 
 const record = v => !!v && typeof v === 'object' && !Array.isArray(v)
-const binding = v => record(v) && typeof v.$var === 'string' && Object.keys(v).length === 1
+export const binding = v => record(v) && typeof v.$var === 'string' && Object.keys(v).length === 1
 const selectable = enumeration => Array.isArray(enumeration) &&
   enumeration.every(v => v === null || typeof v !== 'object')
 const has = (object, key) => Object.hasOwn(object, key)
@@ -129,16 +129,23 @@ export function validateArgs(step, spec) {
 // referenced as a whole or by a manually entered path verified at run time.
 export function suggestions(variables) {
   const paths = new Set()
-  function walk(name, schema, depth) {
+  function walk(name, schema, depth, literal) {
     paths.add(name)
-    if (!depth || !record(schema)) return
+    if (!depth) return
+    if (Array.isArray(literal) && literal.length) walk(name+'.0',null,depth-1,literal[0])
+    if (record(literal) && !binding(literal)) {
+      for (const [key,value] of Object.entries(literal)) {
+        if (key.trim() && !key.includes('.')) walk(name+'.'+key,null,depth-1,value)
+      }
+    }
+    if (!record(schema)) return
     for (const [key,child] of Object.entries(schema.properties ?? {})) {
       if (!key.includes('.')) walk(name+'.'+key,child,depth-1)
     }
     if (schema.items) walk(name+'.0',schema.items,depth-1)
   }
-  for (const {name,schema,condition} of variables) {
-    walk(name,schema,3)
+  for (const {name,schema,condition,literal} of variables) {
+    walk(name,schema,3,literal)
     if (condition?.field) paths.add(name+'.'+condition.field)
   }
   return paths

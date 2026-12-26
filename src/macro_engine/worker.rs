@@ -65,7 +65,7 @@ fn index<'a>(nodes: &'a [Node], repeated: bool, by_id: &mut HashMap<&'a str, (&'
                     index(branch, true, by_id);
                 }
             }
-            Action::Tool(_) => {}
+            Action::Tool(_) | Action::Variable(_) => {}
         }
     }
 }
@@ -168,13 +168,13 @@ impl Engine {
                     }
                     let &(node, repeated) = by_id.get(id.as_str()).ok_or(FAILED)?;
                     if let StepData::Inspect(snapshot, internal) = data {
-                        debug
+                        let edits = debug
                             .ok_or(FAILED)?
                             .inspect(node, snapshot, internal, cancelled, &notify)?;
-                        send(&mut out, &Value::Null)?;
+                        send(&mut out, &edits)?;
                         continue;
                     }
-                    if !repeated {
+                    if !repeated && !matches!(data, StepData::Load) {
                         by_id.remove(id.as_str());
                     }
                     let reply = run.dispatch(node, data)?;

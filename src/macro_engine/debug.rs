@@ -4,7 +4,7 @@ use super::{Node, StepData, Variables};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -88,12 +88,19 @@ impl Clock {
     pub(super) fn inspect(
         &mut self,
         node: &Node,
-        scope: &Variables,
+        scope: &mut Variables,
         internal: bool,
         dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, String>,
     ) -> Result<(), String> {
         let start = Instant::now();
-        dispatch(node, StepData::Inspect(Snapshot::new(scope), internal))?;
+        let changes = dispatch(node, StepData::Inspect(Snapshot::new(scope), internal))?;
+        if let Value::Object(edits) = changes {
+            for (path, value) in edits {
+                if let Some(slot) = scope.get_mut(&path) {
+                    *slot = std::sync::Arc::new(value);
+                }
+            }
+        }
         self.0 += start.elapsed();
         Ok(())
     }
@@ -103,7 +110,13 @@ impl Clock {
 struct State {
     pause_id: u64,
     pending: Option<&'static str>,
-    resume: Option<mpsc::Sender<()>>,
+    resume: Option<mpsc::Sender<Command>>,
+    editable: HashSet<String>,
+}
+
+enum Command {
+    Set(String, Value),
+    Resume,
 }
 
 #[derive(Default)]
@@ -114,10 +127,24 @@ impl Debugger {
         let mut state = self.0.lock().map_err(|_| STALE)?;
         match params["action"].as_str() {
             Some("pause") if state.resume.is_none() => state.pending = Some("pause"),
+            Some("set") if params["pauseId"] == state.pause_id => {
+                let path = params["path"].as_str().ok_or(STALE)?;
+                if !state.editable.contains(path) {
+                    return Err("只能修改当前可见的局部变量和宏变量。".into());
+                }
+                let value = params.get("value").ok_or("请填写变量值。")?;
+                state
+                    .resume
+                    .as_ref()
+                    .ok_or(STALE)?
+                    .send(Command::Set(path.to_owned(), value.clone()))
+                    .map_err(|_| STALE)?;
+            }
             Some(command @ ("continue" | "step")) if params["pauseId"] == state.pause_id => {
                 let resume = state.resume.take().ok_or(STALE)?;
+                state.editable.clear();
                 state.pending = (command == "step").then_some("step");
-                resume.send(()).map_err(|_| STALE)?;
+                resume.send(Command::Resume).map_err(|_| STALE)?;
             }
             _ => return Err(STALE.into()),
         }
@@ -132,11 +159,12 @@ impl Debugger {
     pub(super) fn inspect(
         &self,
         node: &Node,
-        snapshot: Snapshot,
+        mut snapshot: Snapshot,
         internal: bool,
         cancelled: &AtomicBool,
         notify: &impl Fn(Value) -> bool,
-    ) -> Result<(), String> {
+    ) -> Result<Value, String> {
+        let mut edits = Value::Null;
         let mut state = self.0.lock().map_err(|_| STALE)?;
         // Controller calls and probes are not separate cards. They only
         // interrupt a polling loop when the user explicitly asks to pause.
@@ -151,6 +179,12 @@ impl Debugger {
         if let Some(reason) = reason {
             let (tx, rx) = mpsc::channel();
             state.resume = Some(tx);
+            state.editable = snapshot
+                .variables
+                .keys()
+                .filter(|key| key.starts_with("局部.") || key.starts_with("宏."))
+                .cloned()
+                .collect();
             state.pause_id += 1;
             let pause_id = state.pause_id;
             drop(state);
@@ -162,7 +196,14 @@ impl Debugger {
                     return Err("已取消".into());
                 }
                 match rx.recv_timeout(Duration::from_millis(25)) {
-                    Ok(()) => break,
+                    Ok(Command::Resume) => break,
+                    Ok(Command::Set(path, value)) => {
+                        snapshot.variables.insert(path.clone(), preview(&value));
+                        edits[path] = value;
+                        if !notify(snapshot.event(&node.id, "paused", pause_id, reason)) {
+                            return Err("已取消".into());
+                        }
+                    }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(_) => return Err(STALE.into()),
                 }
@@ -174,7 +215,7 @@ impl Debugger {
         {
             return Err("已取消".into());
         }
-        Ok(())
+        Ok(edits)
     }
 }
 

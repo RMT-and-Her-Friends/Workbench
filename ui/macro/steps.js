@@ -2,6 +2,7 @@ import {h,icon} from '../dom.js'
 import {tool,notify} from '../ai/controls.js'
 import {defaults,fields,suggestions,validateArgs} from './fields.js'
 import {macroSidebar} from './sidebar.js'
+import {variableSpec,variableEditor,variableIssue,variablePath,variableSummary} from './variables.js'
 
 export const button=(role,label,action,glyph)=>{
   const b=h('button','',glyph?icon(glyph):null,label)
@@ -24,9 +25,9 @@ export const macroTools=()=>[...categories.values()].flat().filter(s=>s.macro&&!
 export const canProbe=s=>s?.readOnly&&s.macro?.trigger?.mode==='poll'&&s.macro.condition&&!s.flow
 export const toolNode=(s,id)=>({id,kind:'tool',title:s.title||s.rawName,plugin:s.plugin,server:s.server,
   rawName:s.rawName,definition:s.definition,args:defaults(s)})
-function availableName(vars,base){
+function availableName(vars,base,prefix=''){
   let name=base,i=1
-  while(vars.some(v=>v.name===name))name=base+(++i)
+  while(vars.some(v=>v.name===prefix+name))name=base+(++i)
   return name
 }
 const groupNames={basic:'基础工具',input:'键鼠输入',vision:'图像识别',desktop:'窗口与取色',ocr:'文字识别',files:'文件',terminal:'终端'}
@@ -34,13 +35,14 @@ const symbols=new Set(['macro','folder','tools','code','scan','image-search','ke
 function symbol(s){
   if(s?.flow)return symbols.has(s.flow.icon)?s.flow.icon:'branch'
   if(s?.kind==='if')return 'branch'
+  if(s?.kind==='variable')return 'code'
   if(symbols.has(s?.macro?.icon))return s.macro.icon
   return s?.rawName==='wait'?'clock':({input:'keyboard',desktop:'screen',basic:'tools',vision:'image-search',ocr:'scan',files:'folder',terminal:'code'})[s?.group]||'layers'
 }
 export function setCatalog({tools,flows=[],plugins}){
   lookup.clear()
   categories.clear()
-  categories.set('流程控制',[{kind:'if',title:'条件判断',description:'根据变量值执行不同分支'},...flows])
+  categories.set('流程控制',[{kind:'if',title:'条件判断',description:'根据变量值执行不同分支'},variableSpec,...flows])
   for(const spec of flows)lookup.set(identity(spec),spec)
   for(const label of Object.values(groupNames))categories.set(label,[])
   const names=new Map(plugins.map(p=>[p.name,p.displayName]))
@@ -57,6 +59,7 @@ export function setCatalog({tools,flows=[],plugins}){
   }
 }
 function get(step){
+  if(step.kind==='variable')return variableSpec
   const spec=lookup.get(identity(step))
   if(!!spec?.flow===(step.kind==='flow'))return spec
 }
@@ -79,6 +82,7 @@ const condition=spec=>{
 }
 function check(step,spec){
   if(step.kind==='if')return step.left?.trim()?'':'请填写要判断的变量'
+  if(step.kind==='variable')return variableIssue(step)
   if(!spec)return '工具不可用，请检查插件是否已启用'
   if(spec.blocked)return '此工具已被禁止，请检查插件授权'
   if(step.definition && step.definition!==spec.definition)return '工具定义已变更，请核对参数'
@@ -113,6 +117,7 @@ export function validate(nodes){
 const summary=v=>v?.$window|| (v?.$var?'$'+v.$var:typeof v==='object'?JSON.stringify(v):String(v))
 function describe(n){
   if(n.kind==='if')return [n.left,ops[n.op],summary(n.right)].join(' ')
+  if(n.kind==='variable')return variableSummary(n)
   const args=n.args
   if(n.kind==='flow'&&n.probe){
     const when=args.when==='matched'?'满足':args.when==='unmatched'?'不满足':args.when&&summary(args.when)
@@ -155,6 +160,7 @@ function conditionEditor(n,changed){
   return h('div','mc-if',h('label','','变量或字段',left),h('label','','比较方式',op),h('label','','比较值',right),suggest)
 }
 function output(n,item=false){
+  if(n.kind==='variable')return {name:variablePath(n),scope:n.scope,literal:n.value}
   const spec=get(n)
   if(n.kind==='flow'){
     const name=item?n.itemAs:n.saveAs
@@ -167,15 +173,25 @@ function variables(sources){
   const vars=new Map()
   for(const {node,item} of sources){
     if(node.disabled)continue
-    if(node.kind==='if'){
-      // A branch-local result is available afterwards only on both paths.
-      const then=variables(node.then.map(node=>({node})))
-      const other=new Set(variables(node.else.map(node=>({node}))).map(v=>v.name))
-      for(const v of then)if(other.has(v.name))vars.set(v.name,v)
-    }else{
-      const v=output(node,item)
-      if(v.name)vars.set(v.name,v)
+    if(!item&&(node.kind==='if'||node.kind==='flow')){
+      const paths=branches(node).map(({steps})=>variables(steps.map(node=>({node}))))
+      // Local writes stay in their branch. Macro and shared writes can be
+      // referenced after a branch, while ordinary results must be definite.
+      for(const path of paths)for(const v of path){
+        if(v.scope==='macro'||v.scope==='shared')vars.set(v.name,v)
+      }
+      if(node.kind==='if'){
+        const other=new Set(paths[1].map(v=>v.name))
+        for(const v of paths[0])if(!v.scope&&other.has(v.name))vars.set(v.name,v)
+        continue
+      }
     }
+    const v=output(node,item)
+    if(v.name){
+      if(node.kind==='variable'&&node.op==='delete')vars.delete(v.name)
+      else vars.set(v.name,v)
+    }
+    if(node.kind==='variable'&&node.saveAs)vars.set(node.saveAs,{name:node.saveAs})
   }
   return [...vars.values()]
 }
@@ -280,6 +296,9 @@ export function editor({uuid,change,render,pickers}){
     if(s.kind==='if'){
       const v=vars.at(-1)
       n={id,kind:'if',disabled:false,left:v?v.name+(v.condition?'.'+v.condition.field:''):'',op:'eq',right:v?.condition?.equals??true,then:[],else:[]}
+    }else if(s.kind==='variable'){
+      const name=availableName(vars,'计数','宏.')
+      n={id,kind:'variable',scope:'macro',name,op:'set',value:0,saveAs:''}
     }else{
       n={...toolNode(s,id),disabled:false,saveAs:condition(s)?availableName(vars,'匹配'):''}
       if(s.flow){
@@ -328,7 +347,7 @@ export function editor({uuid,change,render,pickers}){
       updateBreakpoint()
       const card=h('div','mc-card',head)
       card.dataset.nodeId=n.id
-      card.dataset.action=n.rawName||'if'
+      card.dataset.action=n.rawName||n.kind
       if(n.probe){
         const detector=get(n.probe)
         card.dataset.probeName=detector?.name||n.probe.rawName
@@ -399,13 +418,14 @@ export function editor({uuid,change,render,pickers}){
         })
         if(isIf)body.append(conditionEditor(n,edit))
         else if(spec){
-          const data=fields(n,spec,edit,pickers)
+          const variable=n.kind==='variable'
+          const data=variable?variableEditor(n,edit,sidebar.refreshVariables):fields(n,spec,edit,pickers)
           const save=h('input')
           save.dataset.role='macro-variable'
           save.placeholder='可选，填写变量名'
           save.value=n.saveAs||''
           save.oninput=()=>{n.saveAs=save.value.trim();edit();sidebar.refreshVariables()}
-          const row=h('label','mc-output','保存结果到',save,h('small','',spec.plugin+' / '+spec.rawName))
+          const row=h('label','mc-output','保存结果到',save,variable?null:h('small','',spec.plugin+' / '+spec.rawName))
           const removed=n.probe&&spec.flow?.probe!==true
           if(removed||n.definition&&n.definition!==spec.definition)body.append(reviewDefinition(n,spec,()=>{change();render()}))
           body.append(data)

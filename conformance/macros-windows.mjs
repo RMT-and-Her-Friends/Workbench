@@ -179,7 +179,7 @@ async function addCalculation() {
   const actions=await ui('[...document.querySelectorAll("[data-macro-tool]")].map(b=>b.dataset.macroTool)')
   for(const name of ['calculate','wait','click_window','find_color','find_image','find_text','repeat_count','wait_condition','while_condition'])assert.ok(actions.includes(name),name)
   for(const name of ['run_command','read_file','list_windows','list_ocr_languages'])assert.ok(!actions.includes(name),name)
-  assert.equal(actions.length,24,'20 declared MCP tools plus the built-in condition and three flows')
+  assert.equal(actions.length,25,'20 declared MCP tools plus condition, variable and three flows')
   assert.ok(await ui(visible(role('macro-add'))+'.getBoundingClientRect().right <= '+search+'.getBoundingClientRect().left'),
     'actions should appear to the right of the editor')
   await shot('actions')

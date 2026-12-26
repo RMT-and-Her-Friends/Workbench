@@ -19,14 +19,14 @@ pub(super) struct Flow {
     pub(super) call: Call,
     pub(super) branches: BTreeMap<String, Vec<Node>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    probe: Option<Box<Node>>,
+    pub(super) probe: Option<Box<Node>>,
     // Only the host interprets the condition supplied by the live catalog.
     #[serde(skip)]
     condition: Option<Condition>,
     #[serde(default)]
     item_as: String,
     #[serde(default)]
-    feedback: HashMap<String, String>,
+    pub(super) feedback: HashMap<String, String>,
 }
 
 impl Flow {
@@ -118,6 +118,7 @@ impl Flow {
         dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, String>,
     ) -> Result<(), String> {
         let args = self.call.resolve(variables);
+        node.clear_shared(variables);
         let mut context = json!({"state":null,"previous":null,"result":null});
         let mut prepared = Ok(());
         let mut started: Option<Instant> = None;
@@ -149,7 +150,9 @@ impl Flow {
             match next["op"].as_str() {
                 Some("check") => {
                     let probe = self.probe_call()?;
+                    node.load_shared(variables, dispatch)?;
                     let mut response = dispatch(node, StepData::Probe(probe.resolve(variables)))?;
+                    node.clear_shared(variables);
                     started.get_or_insert_with(|| {
                         debug
                             .as_ref()
@@ -173,8 +176,12 @@ impl Flow {
                     }
                     walk(body, &mut local, debug.as_deref_mut(), dispatch)?;
                     if let Some(path) = self.feedback.get(&branch).filter(|s| !s.is_empty()) {
+                        node.load_shared(&mut local, dispatch)?;
                         prepared = lookup(&local, path).map(|v| context["result"] = v.clone());
                     }
+                    // Only explicitly macro-scoped writes escape this turn.
+                    variables.retain(|k, _| !k.starts_with("宏."));
+                    variables.extend(local.into_iter().filter(|(k, _)| k.starts_with("宏.")));
                     context["previous"] = Value::String(branch);
                 }
                 Some("wait") => {}

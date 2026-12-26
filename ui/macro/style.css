@@ -143,14 +143,26 @@ body:not(.macro-mode) #macro-workspace,
 .ms-nested:not([open]) .i-down {transform:rotate(-90deg)}
 #ms-actions[inert] {opacity:.55}
 .ms-hint,.ms-empty {font-size:12px;color:var(--muted);margin:13px 8px}
-.ms-values {padding:0 8px 10px;user-select:text}
-.ms-values .ms-hint {margin:13px 0 6px}
-.ms-value {padding:8px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.ms-scope {border-top:1px solid var(--line);padding:6px 0}
+.ms-scope>h3 {display:flex;align-items:center;justify-content:space-between;margin:0 8px;min-height:30px;font-size:13px;font-weight:500}
+.ms-scope>.ms-hint {margin:2px 8px 6px}
+.ms-values {user-select:text}
+.ms-value {padding:2px 8px;overflow-wrap:anywhere}
+.ms-value-head {display:flex;align-items:center;gap:2px}
+.ms-value-head .ms-var {height:30px;flex:1;padding:0}
+.ms-value-head button:not(.ms-var),.ms-scope>h3 button {width:28px;height:28px;padding:0;color:var(--soft)}
+.ms-scope>h3 button {color:var(--accent)}
+.ms-value-head button .icon,.ms-scope>h3 button .icon {width:15px}
+.ms-value-head .ms-var,.ms-scope>.ms-var {color:var(--accent)}
+.ms-value-head [data-role=shared-delete]:hover {color:#ffa49c}
 .ms-value strong {font-size:13px;color:var(--accent);font-weight:500}
-.ms-value pre {font:12px/1.6 Consolas,"Microsoft YaHei UI",monospace;white-space:pre-wrap;color:var(--text);margin:4px 0}
+.ms-value pre {font:12px/1.6 Consolas,"Microsoft YaHei UI",monospace;white-space:pre-wrap;color:var(--text);margin:2px 0 6px;max-height:140px;overflow:auto}
+#ms-editor label {margin-top:12px}
+#ms-editor :is(input,textarea) {margin:6px 0 0}
+#ms-editor textarea {width:100%;font:14px/1.6 Consolas,"Microsoft YaHei UI",monospace;border:1px solid var(--line);background:var(--field);border-radius:9px;padding:9px 12px;resize:vertical}
+#ms-editor textarea:focus {border-color:var(--accent)}
+#ms-editor small {color:var(--accent)}
 .ms-empty {text-align:center;padding:40px 10px}
-.ms-empty strong {display:block;margin:9px 0;color:var(--soft);font-size:14px;font-weight:500}
-.ms-empty .icon {width:27px;height:27px;color:var(--accent)}
 .mc-choices button .icon {color:var(--soft)}
 .mc-console {border-top:1px solid var(--line);min-width:0;max-height:54vh;display:flex;flex-direction:column;background:var(--bg)}
 [data-role=macro-status] {flex:none;display:flex;justify-content:start;height:50px;padding:0;font-size:13px;color:var(--soft);border-radius:0}

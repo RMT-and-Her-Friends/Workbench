@@ -2,7 +2,7 @@
 mod hotkeys;
 mod triggers;
 use crate::{
-    macro_engine::{Debugger, Engine},
+    macro_engine::{Debugger, Engine, Shared},
     mcp::Registry,
     plugins::digest,
     tool_executor::Approval,
@@ -48,6 +48,8 @@ fn step_valid(node: &Value, ids: &mut std::collections::HashSet<String>) -> Resu
         return Err(DAMAGED.into());
     }
     match node["kind"].as_str() {
+        Some("variable")
+            if node["name"].is_string() && node["scope"].is_string() && node["op"].is_string() => {}
         Some("tool" | "flow")
             if node["args"].is_object()
                 && ["plugin", "server", "rawName"]
@@ -236,8 +238,15 @@ impl Runs {
 pub struct Manager {
     runs: Runs,
     triggers: triggers::Scheduler,
+    shared: Arc<Shared>,
 }
 impl Manager {
+    // A WebView reload replaces jobs and hotkeys, not the workbench session.
+    pub fn reload(&mut self) {
+        self.runs = Runs::default();
+        self.triggers = triggers::Scheduler::default();
+    }
+
     pub fn receive(
         &mut self,
         requests: &std::sync::mpsc::Receiver<String>,
@@ -246,6 +255,9 @@ impl Manager {
     ) -> Option<String> {
         use std::sync::mpsc::RecvTimeoutError;
         loop {
+            if let Some(snapshot) = self.shared.update() {
+                emit("macro.shared", snapshot);
+            }
             if !self.triggers.active() && self.runs.by_id.is_empty() {
                 return requests.recv().ok();
             }
@@ -280,6 +292,7 @@ impl Manager {
     ) -> Result<Value, String> {
         self.reap();
         match method {
+            "macro.shared" => self.shared.handle(params),
             "macro.open" | "macro.put" => {
                 let mut data = if method == "macro.open" {
                     access(root, None, None)?
@@ -339,7 +352,8 @@ impl Manager {
                         .ok_or("宏不存在，请检查宏库。")?;
                     item["steps"].take()
                 };
-                let engine = Engine::new(&steps, entries)?;
+                let mut engine = Engine::new(&steps, entries)?;
+                engine.shared = self.shared.clone();
                 let debug = (!picker && params.get("trigger").is_none() && params["debug"] == true)
                     .then(Arc::<Debugger>::default);
                 let controller = debug.clone();

@@ -1,7 +1,80 @@
 import {h,icon} from '../dom.js'
-import {find,role,notify} from '../ai/controls.js'
+import {find,role,notify,detail,tool} from '../ai/controls.js'
+import {request} from '../protocol.js'
 import {suggestions} from './fields.js'
 import {side,openSide,dismissOverlay,insideSide,selectPanel} from '../views/sidebars.js'
+
+// Clipped previews and omitted images are not JSON. Never write them back.
+function literal(preview){
+  try{return JSON.parse(preview)}catch{return undefined}
+}
+
+// Runtime edits never touch the saved macro or its drafts.
+function editValue(title,path,preview,apply,remove=false){
+  const d=h('dialog'),form=h('form'),error=h('p','mc-warning')
+  d.id='ms-editor'
+  d.ariaLabel=title
+  const name=h('input'),input=h('textarea'),type=h('small')
+  name.dataset.role='var-editor-name'
+  input.dataset.role='var-editor-value'
+  name.autocomplete=input.autocomplete='off'
+  name.spellcheck=input.spellcheck=false
+  input.rows=4
+  input.value=preview??''
+  name.placeholder='例如 计数'
+  input.placeholder='例如 0、true、"文本" 或 {"次数":1}'
+  let value,invalidNumber
+  input.oninput=()=>{
+    invalidNumber=false
+    try{
+      value=JSON.parse(input.value,(_,v)=>{
+        if(typeof v==='number'&&(!Number.isFinite(v)||Number.isInteger(v)&&!Number.isSafeInteger(v)))invalidNumber=true
+        return v
+      })
+    }catch{value=input.value;invalidNumber=false}
+    type.textContent=value===null?'空值':Array.isArray(value)?'数组':
+      ({string:'文本',boolean:'布尔值',number:'数字',object:'对象'})[typeof value]
+  }
+  input.oninput()
+  form.append(h('h2','',title))
+  if(path)form.append(h('p','',path))
+  else form.append(h('label','','变量名',name))
+  if(remove)form.append(h('p','','删除后，所有宏都将无法再读取这个值。'))
+  else form.append(h('label','','变量值',type,input),h('p','','按 JSON 解析，其他内容按原文保存。数字文本请加双引号。'))
+  const cancel=h('button','','取消'),save=h('button',remove?'danger':'primary',remove?'删除':'保存')
+  save.dataset.role=remove?'shared-delete-ok':'var-editor-save'
+  cancel.type='button'
+  cancel.onclick=()=>d.close()
+  error.setAttribute('role','alert')
+  form.append(error,h('footer','',cancel,save))
+  form.onsubmit=async event=>{
+    event.preventDefault()
+    if(save.disabled)return
+    const key=name.value.trim()
+    if(!path&&(!key||/[.\p{Cc}]/u.test(key))){
+      error.textContent='请填写变量名，不能含点号或控制字符。'
+      name.focus()
+      return
+    }
+    if(!remove&&invalidNumber){
+      error.textContent='数字超出安全范围，若是编号可用双引号保存为文本。'
+      return
+    }
+    form.inert=save.disabled=true
+    try{
+      const message=await apply(key,value)
+      if(!message)d.close()
+      else error.textContent=message
+    }catch(e){error.textContent=detail(e)}
+    finally{form.inert=save.disabled=false}
+  }
+  d.oncancel=e=>{if(save.disabled)e.preventDefault()}
+  d.onclose=()=>d.remove()
+  d.append(form)
+  side.append(d)
+  d.showModal()
+  if(path&&!remove)input.select()
+}
 
 export function macroSidebar({categories,symbol,output,branches}){
   const actions=find('#ms-actions'),vars=find('#ms-vars'),search=role('macro-search')
@@ -10,6 +83,9 @@ export function macroSidebar({categories,symbol,output,branches}){
   let append,branch,steps,field,snapshot,finished
   const values=h('div','ms-values')
   values.dataset.role='macro-debug-vars'
+  let shared,sharedPaths=[]
+  const live=h('div','ms-values')
+  live.dataset.role='macro-shared-vars'
 
   function cancel(){
     branch=null
@@ -93,12 +169,25 @@ export function macroSidebar({categories,symbol,output,branches}){
   document.addEventListener('focusin',e=>{
     if(insideSide(e.target))return
     const next=e.target.matches('.mc-steps input[list]')?e.target:null
-    if(field===next)return
+    if(!field&&!next)return
     field=next
+    sharedOptions()
     refreshVariables()
   })
+  function sharedOptions(){
+    if(!field?.isConnected||!field.list)return
+    const list=field.list
+    for(const option of list.querySelectorAll('[data-shared]'))option.remove()
+    const paths=new Set([...list.options].map(o=>o.value))
+    for(const path of sharedPaths){
+      if(paths.has(path))continue
+      const option=new Option(path,path)
+      option.dataset.shared=''
+      list.append(option)
+    }
+  }
   async function usePath(path,b){
-    if(field?.isConnected&&!field.closest('[inert]')){
+    if(field?.isConnected&&field.list&&!field.closest('[inert]')){
       const input=field
       input.value=path
       input.dispatchEvent(new Event('input',{bubbles:true}))
@@ -112,61 +201,162 @@ export function macroSidebar({categories,symbol,output,branches}){
       notify('已选中变量路径，按 Ctrl+C 复制')
     }
   }
+  function pathButton(path,bind){
+    const b=h('button','ms-var',h('span','',path),icon(bind?'plus':'copy'))
+    b.dataset.varPath=path
+    b.title=(bind?'填入 ':'复制 ')+path
+    b.onclick=()=>usePath(path,b)
+    return b
+  }
+  function editShared(name,remove=false){
+    const previous=shared.variables[name]
+    const title=!name?'新建共享变量':remove?'删除共享变量？':'修改共享变量'
+    editValue(title,name?'共享.'+name:'',previous,async(key,value)=>{
+      if(name){
+        if(!Object.hasOwn(shared.variables,name)||shared.variables[name]!==previous)return '变量已变化，请重新打开。'
+      }else{
+        if(Object.hasOwn(shared.variables,key))return '已存在同名共享变量，请直接修改。'
+      }
+      const params=remove?{op:'delete',name,previous}:{op:'set',name:name||key,value,previous,create:!name}
+      sharedVariables(await request('macro.shared',params))
+    },remove)
+  }
+  function editPrivate(path){
+    const current=snapshot
+    editValue('修改调试变量',path,current.variables[path],async(_,value)=>{
+      if(current!==snapshot||finished)return '调试状态已变化，请重新打开。'
+      await request('macro.debug',{id:current.id,action:'set',pauseId:current.pauseId,path,value})
+    })
+  }
+  function valueRow(path,preview,scope,bind){
+    const heading=h('div','ms-value-head',pathButton(path,bind))
+    if(scope==='shared'||!finished&&snapshot.state==='paused'){
+      const name=path.slice('共享.'.length)
+      const edit=tool('pen','修改 '+path,()=>scope==='shared'?editShared(name):editPrivate(path))
+      edit.dataset.role=scope==='shared'?'shared-edit':'debug-edit'
+      heading.append(edit)
+      if(scope==='shared'){
+        const remove=tool('trash','删除 '+path,()=>editShared(name,true))
+        remove.dataset.role='shared-delete'
+        heading.append(remove)
+      }
+    }
+    const row=h('div','ms-value',heading,h('pre'))
+    updatePreview(row,preview)
+    return row
+  }
+  function updatePreview(row,preview){
+    row.lastChild.textContent=preview
+    const edit=row.querySelector('[data-role=shared-edit],[data-role=debug-edit]')
+    if(!edit)return
+    edit.disabled=literal(preview)===undefined
+    edit.title=edit.disabled?'仅显示预览，无法直接修改':edit.ariaLabel
+  }
+  function sharedVariables(data){
+    if(shared&&shared.version>=data.version)return
+    const before=shared
+    shared=data
+    const entries=Object.entries(data.variables)
+    const paths=[...suggestions(entries.map(([name,preview])=>({name:'共享.'+name,literal:literal(preview)})))]
+    if(!before||before.truncated!==data.truncated||paths.length!==sharedPaths.length||paths.some((p,i)=>p!==sharedPaths[i])){
+      sharedPaths=paths
+      sharedOptions()
+      refreshVariables()
+    }else if(!vars.hidden){
+      // A counter can change frequently. Keep focus and the scroll position.
+      entries.forEach(([name,value],index)=>{
+        if(value!==before.variables[name])updatePreview(live.children[index],value)
+      })
+    }
+  }
   function debugVariables(data,done=false){
     if(snapshot===data&&finished===done)return
     snapshot=data
     finished=done
-    if(data){
-      const entries=Object.entries(data.variables||{})
-      const rows=entries.map(([name,value])=>h('div','ms-value',h('strong','',name),h('pre','',value)))
-      values.replaceChildren(h('p','ms-hint',done?'调试结束时的变量':'当前变量'),...rows)
-      if(!rows.length)values.append(h('p','ms-hint','暂无变量'))
-      if(data.truncated)values.append(h('p','ms-hint','内容较长，仅显示部分变量或值。'))
-    }else values.replaceChildren()
-    if(!data||done||!values.isConnected)refreshVariables()
+    // Finishing a run can restore the actions tab before the final snapshot.
+    if(!vars.hidden||values.isConnected)renderVariables()
   }
   function refreshVariables(){
-    if(vars.hidden)return
-    if(snapshot&&!finished){
-      vars.replaceChildren(values)
-      return
-    }
-    const allowed=field?.isConnected?new Set([...field.list.options].map(o=>o.value)):null
+    if(!vars.hidden)renderVariables()
+  }
+  function renderVariables(){
+    const debugging=snapshot&&!finished
+    const allowed=field?.isConnected&&field.list?new Set([...field.list.options].map(o=>o.value)):null
     const groups=document.createDocumentFragment()
-    function source(title,value){
-      const block=h('div','ms-source',h('h3','',title))
+    const named={local:new Set(),macro:new Set(),shared:new Set(sharedPaths)}
+    function appendPaths(block,paths){
       const nested=[]
-      for(const path of suggestions([value])){
+      for(const path of paths){
         if(allowed&&!allowed.has(path))continue
-        const b=h('button','ms-var',h('span','',path),icon(allowed?'plus':'copy'))
-        b.dataset.varPath=path
-        b.title=(allowed?'填入 ':'复制 ')+path
-        b.onclick=()=>usePath(path,b)
+        const b=pathButton(path,allowed)
         if(path.split('.').length>2)nested.push(b)
         else block.append(b)
       }
       if(nested.length)block.append(h('details','ms-nested',h('summary','',icon('down'),'嵌套字段 · '+nested.length),...nested))
+    }
+    function source(title,value){
+      const block=h('div','ms-source',h('h3','',title))
+      appendPaths(block,suggestions([value]))
       if(block.children.length>1)groups.append(block)
     }
     function visit(list,prefix=''){
       for(const [index,step] of list.entries()){
         if(step.disabled)continue
         const order=prefix+(index+1)
-        const title=order+' · '+(step.title||step.rawName)
+        const variable=step.kind==='variable'
+        const title=order+' · '+(variable?'变量操作':step.title||step.rawName)
+        if(variable&&step.op!=='delete'){
+          const value=output(step)
+          if(value.name)for(const path of suggestions([value]))named[step.scope].add(path)
+        }
         if(step.itemAs)source(title+' · 本轮',output(step,true))
         for(const {steps,suffix} of branches(step))visit(steps,order+suffix)
-        if(step.saveAs)source(title,output(step))
+        if(step.saveAs)source(title,variable?{name:step.saveAs}:output(step))
       }
     }
-    if(steps)visit(steps)
-    vars.replaceChildren(groups)
-    if(vars.children.length)vars.prepend(h('p','ms-hint',allowed?'点击路径填入当前参数':'点击路径复制，或先选中变量输入框'))
-    else vars.append(h('div','ms-empty',icon('layers'),h('strong','',allowed?'此处没有可用变量':'还没有变量'),
-      h('p','','在前面的动作中填写「保存结果到」，就能在这里引用结果。')))
-    if(snapshot)vars.prepend(values)
+    if(steps&&!debugging)visit(steps)
+    const panel=document.createDocumentFragment()
+    if(!debugging)panel.append(h('p','ms-hint',allowed?'点击路径填入当前参数':'点击路径复制，或先选中变量输入框'))
+    const section=(title,...nodes)=>h('div','ms-scope',h('h3','',title),...nodes)
+    const local=section('局部变量'),macro=section('宏变量'),results=section('动作结果')
+    if(snapshot&&!allowed){
+      values.replaceChildren(h('p','ms-hint',finished?'调试结束时的变量':'当前变量'),local,macro)
+      for(const [path,preview] of Object.entries(snapshot.variables||{})){
+        const scope=path.startsWith('局部.')?'local':path.startsWith('宏.')?'macro':null
+        if(!scope)results.append(h('div','ms-value',h('strong','',path),h('pre','',preview)))
+        else{
+          named[scope].delete(path)
+          ;(scope==='local'?local:macro).append(valueRow(path,preview,scope,false))
+        }
+      }
+      if(results.childElementCount>1)values.append(results)
+      if(snapshot.truncated)values.append(h('p','ms-hint','内容较长，仅显示部分变量。'))
+      panel.append(values)
+    }else panel.append(local,macro)
+    for(const [scope,block,tip] of [['local',local,'仅在当前分支或本轮循环内有效'],['macro',macro,'本次宏运行期间有效']]){
+      appendPaths(block,named[scope])
+      if(block.childElementCount===1&&!allowed)block.append(h('p','ms-hint',debugging?'暂无变量':tip))
+    }
+    const add=tool('plus','新建共享变量',()=>editShared(''))
+    add.dataset.role='shared-add'
+    add.disabled=!shared
+    const common=section('共享变量',h('p','ms-hint','所有宏可用，退出工作台后清空。'),live)
+    common.firstChild.append(add)
+    live.replaceChildren()
+    for(const [name,preview] of Object.entries(shared?.variables||{})){
+      const path='共享.'+name
+      named.shared.delete(path)
+      live.append(valueRow(path,preview,'shared',allowed))
+    }
+    if(shared?.truncated)common.append(h('p','ms-hint','内容较长，仅显示部分共享变量。'))
+    appendPaths(common,named.shared)
+    panel.append(common)
+    if(groups.children.length)panel.append(section('可引用的动作结果',groups))
+    else if(!snapshot&&!allowed)panel.append(h('p','ms-hint','在动作中填写「保存结果到」，即可引用动作结果。'))
+    vars.replaceChildren(panel)
   }
   return {
-    catalog,pick,dismiss,refreshVariables,debugVariables,
+    catalog,pick,dismiss,refreshVariables,debugVariables,sharedVariables,
     bind(insert,list){
       cancel()
       append=insert

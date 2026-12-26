@@ -198,7 +198,7 @@ pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
         if matches!(request.method.as_str(), "macro.open" | "ai.open") {
             let mut current = epoch.lock().unwrap();
             if *current != request.epoch {
-                macros = crate::macros::Manager::default();
+                macros.reload();
                 *current = request.epoch.clone();
             }
         }

@@ -1,0 +1,164 @@
+import {h,icon} from '../dom.js'
+import {binding} from './fields.js'
+
+export const variableSpec={
+  kind:'variable',name:'variable',title:'变量操作',
+  description:'设置、读取、增加、减少、追加文本、删除、比较并设置或等待共享变量',
+}
+const scopes={local:'局部',macro:'宏',shared:'共享'}
+const scopeHints={local:'当前分支或本轮循环内有效，写入不影响外层同名变量',macro:'本次宏运行内有效',shared:'多个宏可共同读写'}
+const ops={set:'设置',read:'读取',add:'增加',subtract:'减少',append:'追加文本',delete:'删除',compareSet:'比较并设置',wait:'等待相等'}
+const opHints={
+  add:'未设置的变量从 0 开始',subtract:'未设置的变量从 0 开始',
+  compareSet:'当前值等于期望值时写入新值，操作结果表示是否写入成功',
+  delete:'操作结果表示是否删除了变量',
+}
+const numeric=op=>op==='add'||op==='subtract'
+const usesValue=op=>op!=='read'&&op!=='delete'
+const validName=name=>typeof name==='string'&&name.trim()===name&&!/[.\p{Cc}]/u.test(name)
+export function variablePath(n){
+  return Object.hasOwn(scopes,n.scope)&&n.name&&validName(n.name)?scopes[n.scope]+'.'+n.name:''
+}
+export function variableIssue(n){
+  if(!Object.hasOwn(scopes,n.scope))return '请选择变量范围'
+  if(!Object.hasOwn(ops,n.op))return '请选择变量操作'
+  if(!n.name)return '请填写变量名'
+  if(!validName(n.name)||!validName(n.saveAs??''))return '变量名不能包含点号、控制字符或首尾空格'
+  if(n.op==='wait'){
+    if(n.scope!=='shared')return '仅共享变量支持等待'
+    const timeout=n.timeoutMs??10000
+    if(!Number.isSafeInteger(timeout)||timeout<1)return '超时时间必须是正整数（毫秒）'
+  }
+  if(!usesValue(n.op))return ''
+  for(const key of n.op==='compareSet'?['expected','value']:['value']){
+    const v=n[key]
+    if(v===undefined)return key==='expected'?'请填写期望值':'请填写变量值'
+    if(binding(v)){
+      if(v.$var.split('.').some(part=>!part.trim()))return '请填写变量名或字段路径'
+    }else if(numeric(n.op)&&!Number.isFinite(v))return '请输入有效数字'
+    else if(n.op==='append'&&typeof v!=='string')return '请输入要追加的文本'
+  }
+  return ''
+}
+const display=v=>binding(v)?'$'+v.$var:JSON.stringify(v)
+export function variableSummary(n){
+  const parts=[variablePath(n),ops[n.op]]
+  if(n.op==='compareSet')parts.push(display(n.expected),'→')
+  if(usesValue(n.op))parts.push(display(n.value))
+  if(n.op==='wait')parts.push('·',(n.timeoutMs??10000)+' ms')
+  if(n.saveAs)parts.push('→',n.saveAs)
+  return parts.join(' ').slice(0,120)
+}
+
+let serial=0
+function field(key,title,input,hint){
+  input.dataset.role='variable-'+key
+  input.id='mc-variable-'+(++serial)
+  const head=h('label','mf-heading',h('span','mf-label',title))
+  head.htmlFor=input.id
+  if(hint){
+    const help=h('span','mf-hint','?')
+    help.title=hint
+    head.append(help)
+  }
+  return h('div','mf-field',head,h('span','mf-control',input))
+}
+function literal(text){
+  try{return JSON.parse(text)}catch{return text}
+}
+function valueField(n,key,title,edit,list){
+  const input=h('input'),toggle=h('button','mf-bind',icon('code'))
+  const text=n.op==='append'
+  const hint=text?'按原文追加':numeric(n.op)?'输入数字或绑定数值变量':'可输入数字、true、false、null、JSON 或普通文本。用双引号保留数字形式的文本。'
+  const row=field(key,title,input,hint)
+  toggle.type='button'
+  toggle.dataset.role=key==='value'?'variable-bind':'variable-expected-bind'
+  toggle.dataset.bind=key
+  row.append(toggle)
+  let bound=binding(n[key])
+  let fixed=bound?(text?'':0):n[key]
+  let reference=bound?n[key].$var:''
+  function render(){
+    toggle.ariaPressed=String(bound)
+    toggle.title=bound?'改用固定值':'绑定变量'
+    toggle.ariaLabel=title+' · '+toggle.title
+    if(bound){
+      input.setAttribute('list',list.id)
+      input.placeholder='选择或输入变量路径'
+      input.value=reference
+    }else{
+      input.removeAttribute('list')
+      input.placeholder=text?'输入文本':numeric(n.op)?'输入数字':'文本、数字或 JSON'
+      input.value=text?fixed??'':JSON.stringify(fixed)??''
+    }
+  }
+  input.oninput=()=>{
+    if(bound)reference=input.value.trim()
+    else fixed=text?input.value:literal(input.value)
+    n[key]=bound?{$var:reference}:fixed
+    edit()
+  }
+  toggle.onclick=()=>{
+    bound=!bound
+    n[key]=bound?{$var:reference}:fixed
+    render()
+    edit()
+    input.focus()
+  }
+  render()
+  return row
+}
+
+export function variableEditor(n,edit,refresh){
+  const grid=h('div','mf-grid'),name=h('input'),scope=h('select'),op=h('select'),list=h('datalist')
+  list.id='mc-vars-'+n.id
+  for(const [key,label] of Object.entries(scopes))scope.add(new Option(label,key))
+  for(const [key,label] of Object.entries(ops))op.add(new Option(label,key))
+  scope.value=n.scope
+  op.value=n.op
+  name.value=n.name??''
+  name.placeholder='如 计数'
+  name.oninput=()=>{n.name=name.value.trim();edit();refresh()}
+  function render(){
+    const wait=op.querySelector('[value=wait]')
+    wait.disabled=n.scope!=='shared'
+    wait.textContent=wait.disabled?'等待相等（仅共享）':ops.wait
+    grid.replaceChildren(list,field('scope','作用范围',scope,scopeHints[n.scope]),
+      field('name','变量名',name),field('op','操作',op,opHints[n.op]))
+    if(n.op==='compareSet')grid.append(valueField(n,'expected','期望值',edit,list))
+    if(usesValue(n.op)){
+      const label={compareSet:'新值',wait:'等待值',append:'追加文本',add:'增加量',subtract:'减少量'}[n.op]||'值'
+      grid.append(valueField(n,'value',label,edit,list))
+    }
+    if(n.op==='wait'){
+      const timeout=h('input')
+      timeout.type='number'
+      timeout.min=1
+      timeout.value=n.timeoutMs??10000
+      timeout.oninput=()=>{n.timeoutMs=timeout.valueAsNumber||0;edit()}
+      grid.append(field('timeout','超时 (ms)',timeout,'共享变量等于等待值后继续，超时报错'))
+    }
+  }
+  scope.oninput=scope.onchange=op.oninput=op.onchange=()=>{
+    if(scope.value===n.scope&&op.value===n.op)return
+    n.scope=scope.value
+    if(n.op!==op.value){
+      n.op=op.value
+      if(!usesValue(n.op))delete n.value
+      else if(!binding(n.value)){
+        if(n.op==='append'&&typeof n.value!=='string')n.value=''
+        else if(numeric(n.op)&&(!Number.isFinite(n.value)||n.value===0))n.value=1
+        else if(n.value===undefined)n.value=0
+      }
+      if(n.op==='compareSet')n.expected=0
+      else delete n.expected
+      if(n.op==='wait')n.timeoutMs=10000
+      else delete n.timeoutMs
+    }
+    render()
+    edit()
+    refresh()
+  }
+  render()
+  return grid
+}

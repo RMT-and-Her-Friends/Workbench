@@ -7,6 +7,7 @@ use crate::{
 };
 mod debug;
 mod flow;
+mod variables;
 pub mod worker;
 pub use debug::Debugger;
 use flow::Flow;
@@ -16,6 +17,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, atomic::AtomicBool},
 };
+pub use variables::Shared;
 
 #[derive(Deserialize, Serialize)]
 struct Node {
@@ -24,6 +26,9 @@ struct Node {
     disabled: bool,
     #[serde(default)]
     breakpoint: bool,
+    // Recomputed from the user's bindings at preflight, never trusted from disk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    shared_inputs: Vec<String>,
     #[serde(default)]
     drafts: Map<String, Value>,
     #[serde(flatten)]
@@ -39,6 +44,7 @@ struct Node {
 enum Action {
     Tool(Call),
     Flow(Flow),
+    Variable(variables::Variable),
     If {
         left: String,
         op: Comparison,
@@ -108,6 +114,7 @@ impl Comparison {
 pub struct Engine {
     pub approval: Arc<Approval>,
     pub cancelled: Arc<AtomicBool>,
+    pub shared: Arc<Shared>,
     nodes: Vec<Node>,
     entries: Vec<Entry>,
     list: Option<usize>,
@@ -135,6 +142,7 @@ impl Engine {
         Ok(Self {
             approval: Arc::default(),
             cancelled: Arc::default(),
+            shared: Arc::default(),
             nodes,
             entries,
             list,
@@ -169,6 +177,8 @@ impl Engine {
             seq: 0,
             windows: None,
             debugging: false,
+            shared: &self.shared,
+            stop,
         }
     }
 }
@@ -341,7 +351,9 @@ fn preflight(
             return Err("请先修正未完成的参数编辑。".into());
         }
         let check = |path: &str| check_path(variables, path);
+        node.shared_inputs = node.action.shared_inputs();
         match &mut node.action {
+            Action::Variable(variable) => variable.validate(variables)?,
             Action::If {
                 left,
                 right,
@@ -351,11 +363,16 @@ fn preflight(
             } => {
                 check(left)?;
                 bindings(right, &check)?;
+                let mut primary = variables.clone();
                 let mut alternate = variables.clone();
-                preflight(then, entries, list, ids, variables)?;
+                preflight(then, entries, list, ids, &mut primary)?;
                 preflight(otherwise, entries, list, ids, &mut alternate)?;
-                // Only outputs available on both paths are safe after a branch.
-                variables.retain(|name| alternate.contains(name));
+                // Only ordinary outputs available on both paths escape an if.
+                variables.extend(
+                    primary
+                        .into_iter()
+                        .filter(|key| !key.starts_with("局部.") && alternate.contains(key)),
+                );
             }
             Action::Tool(call) => {
                 call.validate(entries, list, variables, false)?;
@@ -471,7 +488,13 @@ fn valid_variable(name: &str) -> bool {
 }
 
 fn check_path(variables: &HashSet<String>, path: &str) -> Result<Option<Value>, String> {
-    if !variables.contains(path.split('.').next().unwrap_or_default())
+    let scoped = variables::scoped(path).is_some_and(|key| {
+        (!key.starts_with("局部.") || variables.contains(key))
+            && key
+                .split_once('.')
+                .is_some_and(|(_, name)| valid_variable(name))
+    });
+    if (!scoped && !variables.contains(path.split('.').next().unwrap_or_default()))
         || path.split('.').any(|part| part.trim().is_empty())
     {
         return Err(format!("找不到变量「{path}」，请先在前序步骤中保存结果。"));
@@ -483,9 +506,17 @@ fn check_path(variables: &HashSet<String>, path: &str) -> Result<Option<Value>, 
 type Variables = HashMap<String, Arc<Value>>;
 fn lookup<'a>(variables: &'a Variables, path: &str) -> Result<&'a Value, String> {
     let mut parts = path.split('.');
-    let value = variables
-        .get(parts.next().unwrap_or_default())
-        .map(Arc::as_ref);
+    let root = parts.next().unwrap_or_default();
+    // Existing output names such as "共享" keep their original field paths.
+    let key = if !variables.contains_key(root)
+        && let Some(key) = variables::scoped(path)
+    {
+        parts.next();
+        key
+    } else {
+        root
+    };
+    let value = variables.get(key).map(Arc::as_ref);
     value
         .and_then(|root| descend(root, parts))
         .ok_or_else(|| format!("变量或字段「{path}」不存在，请检查前序步骤的输出。"))
@@ -555,11 +586,15 @@ struct Run<'a> {
     seq: usize,
     windows: Option<Value>,
     debugging: bool,
+    shared: &'a Shared,
+    stop: &'a AtomicBool,
 }
 
 #[derive(Serialize, Deserialize)]
 enum StepData {
     Inspect(debug::Snapshot, bool),
+    Load,
+    Variable(Result<variables::Operands, String>, Option<String>),
     Branch(Result<bool, String>, Option<String>),
     Probe(Result<Map<String, Value>, String>),
     Tool(Result<Map<String, Value>, String>),
@@ -577,8 +612,10 @@ fn walk(
         if let Some(clock) = debug.as_deref_mut() {
             clock.inspect(node, variables, false, dispatch)?;
         }
+        node.load_shared(variables, dispatch)?;
         let resolve = |path: &str| lookup(variables, path).map(|v| Some(v.clone()));
         match &node.action {
+            Action::Variable(action) => action.execute(node, variables, dispatch)?,
             Action::If {
                 left,
                 op,
@@ -597,12 +634,21 @@ fn walk(
                 });
                 let matched = result == Ok(true);
                 dispatch(node, StepData::Branch(result, arguments))?;
+                node.clear_shared(variables);
+                let mut branch = variables.clone();
                 walk(
                     if matched { then } else { otherwise },
-                    variables,
+                    &mut branch,
                     debug.as_deref_mut(),
                     dispatch,
                 )?;
+                // Ordinary action outputs retain their original if semantics.
+                variables.retain(|key, _| key.starts_with("局部."));
+                variables.extend(
+                    branch
+                        .into_iter()
+                        .filter(|(key, _)| !key.starts_with("局部.")),
+                );
             }
             Action::Flow(flow) => flow.drive(node, variables, debug.as_deref_mut(), dispatch)?,
             Action::Tool(call) => {
@@ -612,6 +658,7 @@ fn walk(
                 }
             }
         }
+        node.clear_shared(variables);
     }
     Ok(())
 }
@@ -619,10 +666,14 @@ fn walk(
 impl Run<'_> {
     fn dispatch(&mut self, node: &Node, data: StepData) -> Result<Value, String> {
         self.tools.check()?;
+        if matches!(data, StepData::Load) {
+            return self.shared.load(&node.shared_inputs);
+        }
         let report = self.report;
         let arguments = if self.debugging {
             match (&node.action, &data) {
-                (Action::If { .. }, StepData::Branch(_, args)) => args.clone(),
+                (Action::If { .. }, StepData::Branch(_, args))
+                | (Action::Variable(_), StepData::Variable(_, args)) => args.clone(),
                 (Action::Flow(_), StepData::Tool(Ok(args))) => {
                     // A controller's private state isn't a user argument.
                     let visible: std::collections::BTreeMap<_, _> =
@@ -658,6 +709,9 @@ impl Run<'_> {
             report(event)
         };
         match (&node.action, data) {
+            (Action::Variable(action), StepData::Variable(data, _)) => {
+                action.report(self, data, &emit)
+            }
             (Action::If { .. }, StepData::Branch(result, _)) => {
                 self.seq += 1;
                 let step = Step::new(self.seq, 1, "if", &emit);

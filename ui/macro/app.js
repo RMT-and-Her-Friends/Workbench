@@ -476,7 +476,7 @@ function showStep({nodeId,step,result},scroll,debug){
     log.append(row)
   }
   row.dataset.state=step.state
-  const title=step.name==='list_windows'?'列出窗口':
+  const title=target?.dataset.action==='variable'&&step.output&&['running','success'].includes(step.state)?step.output:step.name==='list_windows'?'列出窗口':
     target&&step.name===target.dataset.probeName?target.dataset.probeTitle:target?.querySelector('strong')?.textContent||step.name
   const text=({approval:'等待授权',running:'执行中',success:'已完成',denied:'已拒绝',error:'失败',stopped:'已停止'})[step.state]||'准备执行'
   const elapsed=debug&&step.elapsedMs!=null?' · '+step.elapsedMs+' ms':''
@@ -743,6 +743,8 @@ export function initMacros(config){
     if(library&&!running())render()
   })
   loadLibrary()
+  runtimeEvents.addEventListener('macro.shared',({detail})=>edit.sidebar.sharedVariables(detail))
+  request('macro.shared',{op:'list'}).then(edit.sidebar.sharedVariables).catch(error=>notify(detail(error)))
   runtimeEvents.addEventListener('macro.triggers',({detail})=>{if(library)applyMonitoring(detail)})
   runtimeEvents.addEventListener('macro.trigger',({detail})=>{if(!config.isClosing())autoRun(detail)})
   runtimeEvents.addEventListener('macro.hotkey',({detail})=>{

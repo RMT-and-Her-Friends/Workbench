@@ -104,7 +104,7 @@ export function macroPolicies(steps) {
   const tools = [...catalog.values()]
   function visit(nodes) {
     for (const n of nodes) {
-      if (n.disabled) continue
+      if (n.disabled || n.kind === 'variable') continue
       if (n.kind === 'if') { visit(n.then); visit(n.else); continue }
       if (n.kind === 'flow') {
         if (n.probe) visit([n.probe])

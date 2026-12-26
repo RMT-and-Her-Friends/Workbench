@@ -1,0 +1,638 @@
+//! Named values are separate from tool outputs. Only the session store is
+//! shared. A read-modify-write holds its lock for the entire operation.
+use super::{
+    Action, Comparison, Node, Run, Step, StepData, Variables, bindings, check_path, debug, lookup,
+    valid_variable,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Scope {
+    Local,
+    Macro,
+    Shared,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+enum Op {
+    Set,
+    Read,
+    Add,
+    Subtract,
+    Append,
+    Delete,
+    CompareSet,
+    Wait,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Variable {
+    scope: Scope,
+    name: String,
+    op: Op,
+    #[serde(default)]
+    value: Value,
+    #[serde(default)]
+    expected: Value,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    save_as: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Operands {
+    value: Value,
+    expected: Value,
+}
+
+fn check_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || !valid_variable(name) {
+        return Err("请填写变量名，不能包含点号、控制字符或首尾空格。".into());
+    }
+    Ok(())
+}
+
+// Keep user-selected names and nested JSON fields distinct.
+pub(super) fn scoped(path: &str) -> Option<&str> {
+    let (scope, rest) = path.split_once('.')?;
+    if !matches!(scope, "局部" | "宏" | "共享") {
+        return None;
+    }
+    let name = rest.split('.').next()?;
+    Some(&path[..scope.len() + 1 + name.len()])
+}
+
+fn collect(value: &Value, names: &mut HashSet<String>) {
+    match value {
+        Value::Object(map) if map.len() == 1 && map.contains_key("$var") => {
+            if let Some(path) = map["$var"].as_str() {
+                collect_path(path, names);
+            }
+        }
+        Value::Object(map) => map.values().for_each(|v| collect(v, names)),
+        Value::Array(list) => list.iter().for_each(|v| collect(v, names)),
+        _ => {}
+    }
+}
+
+fn collect_path(path: &str, names: &mut HashSet<String>) {
+    if let Some(key) = scoped(path).and_then(|key| key.strip_prefix("共享.")) {
+        names.insert(key.to_owned());
+    }
+}
+
+impl Action {
+    pub(super) fn shared_inputs(&self) -> Vec<String> {
+        let mut names = HashSet::new();
+        match self {
+            Action::Tool(call) => call.args.values().for_each(|v| collect(v, &mut names)),
+            Action::Variable(v) => {
+                if !matches!(v.op, Op::Read | Op::Delete) {
+                    collect(&v.value, &mut names);
+                }
+                if v.op == Op::CompareSet {
+                    collect(&v.expected, &mut names);
+                }
+            }
+            Action::If { left, right, .. } => {
+                collect_path(left, &mut names);
+                collect(right, &mut names);
+            }
+            Action::Flow(flow) => {
+                flow.call.args.values().for_each(|v| collect(v, &mut names));
+                if let Some(probe) = &flow.probe
+                    && let Action::Tool(call) = &probe.action
+                {
+                    call.args.values().for_each(|v| collect(v, &mut names));
+                }
+                for path in flow.feedback.values() {
+                    collect_path(path, &mut names);
+                }
+            }
+        }
+        names.into_iter().collect()
+    }
+}
+
+impl Node {
+    // Load only the names declared in this step, as a consistent snapshot.
+    // Worker messages cannot nominate additional shared variables.
+    pub(super) fn load_shared(
+        &self,
+        vars: &mut Variables,
+        dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, String>,
+    ) -> Result<(), String> {
+        if self.shared_inputs.is_empty() {
+            return Ok(());
+        }
+        let Value::Object(values) = dispatch(self, StepData::Load)? else {
+            return Err(BUSY.into());
+        };
+        for (name, value) in values {
+            vars.insert(format!("共享.{name}"), Arc::new(value));
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_shared(&self, vars: &mut Variables) {
+        for name in &self.shared_inputs {
+            vars.remove(&format!("共享.{name}"));
+        }
+    }
+}
+
+fn sum(before: Option<&Value>, delta: &Value, subtract: bool) -> Result<Value, String> {
+    const INVALID: &str = "加减操作需要数字。";
+    const OVERFLOW: &str = "变量运算结果超出数值范围。";
+    let zero = json!(0);
+    let left = before.unwrap_or(&zero);
+    let integer = |x: &Value| {
+        x.as_i64()
+            .map(i128::from)
+            .or_else(|| x.as_u64().map(i128::from))
+    };
+    if let (Some(a), Some(b)) = (integer(left), integer(delta)) {
+        let n = if subtract { a - b } else { a + b };
+        return serde_json::Number::from_i128(n)
+            .map(Value::Number)
+            .ok_or(OVERFLOW.into());
+    }
+    let a = left.as_f64().ok_or(INVALID)?;
+    let b = delta.as_f64().ok_or(INVALID)?;
+    serde_json::Number::from_f64(if subtract { a - b } else { a + b })
+        .map(Value::Number)
+        .ok_or(OVERFLOW.into())
+}
+
+// Returns the value visible to saveAs, and whether a write occurred.
+fn apply(
+    values: &mut Variables,
+    key: &str,
+    op: Op,
+    args: Operands,
+) -> Result<(Value, bool), String> {
+    let before = values.get(key).map(Arc::as_ref);
+    let value = match op {
+        Op::Read => {
+            return Ok((
+                before
+                    .ok_or_else(|| format!("变量「{key}」尚未设置。"))?
+                    .clone(),
+                false,
+            ));
+        }
+        Op::Delete => {
+            let deleted = values.remove(key).is_some();
+            return Ok((json!(deleted), deleted));
+        }
+        Op::CompareSet => {
+            if let Some(current) = before
+                && Comparison::Eq.test(current, &args.expected)?
+            {
+                values.insert(key.to_owned(), Arc::new(args.value));
+                return Ok((json!(true), true));
+            }
+            return Ok((json!(false), false));
+        }
+        Op::Set => args.value,
+        Op::Add | Op::Subtract => sum(before, &args.value, op == Op::Subtract)?,
+        Op::Append => {
+            let prefix = match before {
+                None => "",
+                Some(v) => v.as_str().ok_or("只能向文本变量追加内容。")?,
+            };
+            let suffix = match &args.value {
+                Value::String(s) => s.clone(),
+                Value::Number(_) | Value::Bool(_) => args.value.to_string(),
+                _ => return Err("请追加文本、数字或布尔值。".into()),
+            };
+            Value::String(format!("{prefix}{suffix}"))
+        }
+        Op::Wait => return Err("等待仅适用于共享变量。".into()),
+    };
+    values.insert(key.to_owned(), Arc::new(value.clone()));
+    Ok((value, true))
+}
+
+impl Variable {
+    fn path(&self) -> String {
+        let prefix = match self.scope {
+            Scope::Local => "局部",
+            Scope::Macro => "宏",
+            Scope::Shared => "共享",
+        };
+        format!("{prefix}.{}", self.name)
+    }
+
+    fn operands(
+        &self,
+        resolve: &impl Fn(&str) -> Result<Option<Value>, String>,
+    ) -> Result<Operands, String> {
+        let mut value = Value::Null;
+        let mut expected = Value::Null;
+        if !matches!(self.op, Op::Delete | Op::Read) {
+            value = self.value.clone();
+            bindings(&mut value, resolve)?;
+        }
+        if self.op == Op::CompareSet {
+            expected = self.expected.clone();
+            bindings(&mut expected, resolve)?;
+        }
+        Ok(Operands { value, expected })
+    }
+
+    pub(super) fn validate(&self, available: &mut HashSet<String>) -> Result<(), String> {
+        check_name(&self.name)?;
+        if !self.save_as.is_empty() {
+            check_name(&self.save_as)?;
+        }
+        if self.op == Op::Wait {
+            if self.scope != Scope::Shared {
+                return Err("等待仅适用于共享变量。".into());
+            }
+            if !(1..=9_007_199_254_740_991).contains(&self.timeout_ms.unwrap_or(10000)) {
+                return Err("等待超时必须为正整数毫秒。".into());
+            }
+        }
+        self.operands(&|path| check_path(available, path))?;
+        if self.scope == Scope::Local {
+            let key = self.path();
+            match self.op {
+                Op::Delete => {
+                    available.remove(&key);
+                }
+                Op::Read => {
+                    check_path(available, &key)?;
+                }
+                Op::CompareSet | Op::Wait => {}
+                _ => {
+                    available.insert(key);
+                }
+            }
+        }
+        if !self.save_as.is_empty() {
+            available.insert(self.save_as.clone());
+        }
+        Ok(())
+    }
+
+    pub(super) fn execute(
+        &self,
+        node: &Node,
+        vars: &mut Variables,
+        dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, String>,
+    ) -> Result<(), String> {
+        let args = self.operands(&|path| lookup(vars, path).map(|v| Some(v.clone())));
+        let mut details = None;
+        let data = args.and_then(|mut args| {
+            if !matches!(self.op, Op::Read | Op::Delete) {
+                details = Some(if self.op == Op::CompareSet {
+                    debug::preview(&(&args.expected, &args.value))
+                } else {
+                    debug::preview(&args.value)
+                });
+            }
+            if self.scope != Scope::Shared {
+                let (value, _) = apply(vars, &self.path(), self.op, args)?;
+                args = Operands {
+                    value,
+                    expected: Value::Null,
+                };
+            }
+            Ok(args)
+        });
+        let value = dispatch(node, StepData::Variable(data, details))?;
+        if !self.save_as.is_empty() {
+            vars.insert(self.save_as.clone(), Arc::new(value));
+        }
+        Ok(())
+    }
+
+    pub(super) fn report(
+        &self,
+        run: &mut Run<'_>,
+        data: Result<Operands, String>,
+        emit: &dyn Fn(Value) -> bool,
+    ) -> Result<Value, String> {
+        run.seq += 1;
+        let step = Step::new(run.seq, 1, "variable", emit);
+        step.show("running", &self.path())?;
+        let result = data.and_then(|args| {
+            run.tools.check()?;
+            if self.scope == Scope::Shared {
+                run.shared.execute(self, args, run.stop)
+            } else {
+                Ok(args.value)
+            }
+        });
+        match result {
+            Ok(value) => {
+                step.emit(
+                    "success",
+                    &self.path(),
+                    json!({"result":debug::preview(&value)}),
+                )?;
+                Ok(if self.save_as.is_empty() {
+                    Value::Null
+                } else {
+                    value
+                })
+            }
+            Err(message) => {
+                step.show("error", &message)?;
+                Err(message)
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    values: Variables,
+    version: u64,
+}
+
+#[derive(Default)]
+pub struct Shared {
+    state: Mutex<State>,
+    changed: Condvar,
+    dirty: AtomicBool,
+}
+
+const BUSY: &str = "共享变量暂时不可用。";
+
+impl Shared {
+    fn change(
+        &self,
+        state: &mut State,
+        key: &str,
+        op: Op,
+        args: Operands,
+    ) -> Result<Value, String> {
+        let (result, changed) = apply(&mut state.values, key, op, args)?;
+        if changed {
+            state.version += 1;
+            self.dirty.store(true, Ordering::Release);
+            self.changed.notify_all();
+        }
+        Ok(result)
+    }
+
+    pub(super) fn load(&self, names: &[String]) -> Result<Value, String> {
+        let state = self.state.lock().map_err(|_| BUSY)?;
+        let mut out = Map::new();
+        for name in names {
+            if let Some(v) = state.values.get(name) {
+                out.insert(name.clone(), v.as_ref().clone());
+            }
+        }
+        Ok(Value::Object(out))
+    }
+    fn execute(
+        &self,
+        variable: &Variable,
+        args: Operands,
+        stop: &AtomicBool,
+    ) -> Result<Value, String> {
+        let mut state = self.state.lock().map_err(|_| BUSY)?;
+        let key = &variable.name;
+        if variable.op == Op::Wait {
+            let timeout = Duration::from_millis(variable.timeout_ms.unwrap_or(10000));
+            let start = Instant::now();
+            loop {
+                if stop.load(Ordering::Acquire) {
+                    return Err("已取消".into());
+                }
+                let left = timeout.saturating_sub(start.elapsed());
+                if left.is_zero() {
+                    return Err(format!("等待共享变量「{key}」超时。"));
+                }
+                if let Some(value) = state.values.get(key)
+                    && Comparison::Eq.test(value, &args.value)?
+                {
+                    return Ok(value.as_ref().clone());
+                }
+                (state, _) = self
+                    .changed
+                    .wait_timeout(state, left.min(Duration::from_millis(30)))
+                    .map_err(|_| BUSY)?;
+            }
+        }
+        if stop.load(Ordering::Acquire) {
+            return Err("已取消".into());
+        }
+        self.change(&mut state, key, variable.op, args)
+    }
+
+    fn snapshot(&self) -> Result<Value, String> {
+        let (version, values) = {
+            let state = self.state.lock().map_err(|_| BUSY)?;
+            (state.version, state.values.clone())
+        };
+        let mut result = json!(debug::Snapshot::new(&values));
+        result["version"] = json!(version);
+        Ok(result)
+    }
+
+    pub fn update(&self) -> Option<Value> {
+        self.dirty
+            .swap(false, Ordering::AcqRel)
+            .then(|| self.snapshot().ok())
+            .flatten()
+    }
+
+    pub fn handle(&self, params: &Value) -> Result<Value, String> {
+        if params["op"] != "list" {
+            let name = params["name"].as_str().ok_or("请填写变量名。")?;
+            check_name(name)?;
+            let op = match params["op"].as_str() {
+                Some("set") if params.get("value").is_some() => Op::Set,
+                Some("delete") => Op::Delete,
+                _ => return Err("无效的共享变量操作。".into()),
+            };
+            let mut state = self.state.lock().map_err(|_| BUSY)?;
+            // Compare inside the critical section, including the time between
+            // opening an editor and submitting it while another macro runs.
+            if params["create"] == true && state.values.contains_key(name) {
+                return Err("已存在同名共享变量，请直接修改。".into());
+            }
+            if let Some(previous) = params["previous"].as_str()
+                && !state
+                    .values
+                    .get(name)
+                    .is_some_and(|v| debug::preview(v.as_ref()) == previous)
+            {
+                return Err("共享变量已变化，请重新打开。".into());
+            }
+            self.change(
+                &mut state,
+                name,
+                op,
+                Operands {
+                    value: params["value"].clone(),
+                    expected: Value::Null,
+                },
+            )?;
+        }
+        self.snapshot()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::macro_engine::Engine;
+
+    fn action(id: &str, scope: &str, name: &str, op: &str, value: Value) -> Value {
+        json!({"kind":"variable","id":id,"scope":scope,"name":name,"op":op,"value":value})
+    }
+
+    fn run(shared: &Arc<Shared>, steps: Value) -> Result<Variables, String> {
+        let mut engine = Engine::new(&steps, vec![])?;
+        engine.shared = shared.clone();
+        engine.execute(|_| true)
+    }
+
+    #[test]
+    fn simultaneous_increments_and_single_compare_set_winner() {
+        let store = Arc::new(Shared::default());
+        let mut cas = action("claim", "shared", "owner", "compareSet", json!(1));
+        store
+            .handle(&json!({"op":"set","name":"owner","value":0}))
+            .unwrap();
+        cas["expected"] = json!(0);
+        cas["saveAs"] = json!("won");
+        let barrier = std::sync::Barrier::new(8);
+        let winners = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut steps = vec![cas.clone()];
+                        for i in 0..125 {
+                            steps.push(action(
+                                &format!("inc{i}"),
+                                "shared",
+                                "hits",
+                                "add",
+                                json!(1),
+                            ));
+                        }
+                        let mut engine = Engine::new(&Value::Array(steps), vec![]).unwrap();
+                        engine.shared = store.clone();
+                        barrier.wait();
+                        let vars = engine.execute(|_| true).unwrap();
+                        assert_eq!(vars.len(), 1);
+                        vars["won"].as_bool().unwrap()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .filter(|won| *won)
+                .count()
+        });
+        assert_eq!(winners, 1);
+        assert_eq!(store.load(&["hits".into()]).unwrap()["hits"], 1000);
+        assert!(
+            store
+                .handle(&json!({"op":"delete","name":"hits","previous":"999"}))
+                .is_err()
+        );
+        assert!(
+            store
+                .handle(&json!({"op":"set","name":"hits","value":99,"create":true}))
+                .is_err()
+        );
+        assert_eq!(store.update().unwrap()["variables"]["hits"], "1000");
+        assert!(store.update().is_none());
+    }
+
+    #[test]
+    fn scopes_bind_typed_fields_and_never_reuse_a_deleted_shared_value() {
+        let store = Arc::new(Shared::default());
+        let mut read = action("read", "macro", "info", "read", Value::Null);
+        read["saveAs"] = json!("copy");
+        let mut steps = json!([
+            action("first","shared","info","set",json!({"parts":[7,true]})),
+            action("second","macro","info","set",json!({"$var":"共享.info.parts.0"})),
+            action("local","local","info","set",json!("n=")),
+            action("minus","macro","info","subtract",json!(2)),
+            read,
+            action("append","local","info","append",json!({"$var":"copy"})),
+            {"id":"if","kind":"if","left":"共享.info.parts.1","op":"eq","right":true,
+             "then":[action("del","shared","info","delete",Value::Null)], "else":[]}
+        ]);
+        let vars = run(&store, steps.clone()).unwrap();
+        assert_eq!(*vars["局部.info"], "n=5");
+        assert_eq!(*vars["宏.info"], 5);
+        assert!(!vars.contains_key("共享.info"));
+        steps[6]["then"].as_array_mut().unwrap().push(action(
+            "after",
+            "macro",
+            "gone",
+            "set",
+            json!({"$var":"共享.info.parts.0"}),
+        ));
+        assert!(
+            run(&store, steps)
+                .unwrap_err()
+                .contains("共享.info.parts.0")
+        );
+        assert!(
+            run(
+                &store,
+                json!([action("check", "macro", "info", "read", Value::Null)])
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn invalid_updates_do_not_mutate_values_and_wait_is_cancellable() {
+        let store = Arc::new(Shared::default());
+        for (before, delta) in [
+            (json!(true), json!(1)),
+            (json!(u64::MAX), json!(1)),
+            (json!(1), json!("2")),
+        ] {
+            store
+                .handle(&json!({"op":"set","name":"n","value":before}))
+                .unwrap();
+            assert!(run(&store, json!([action("a", "shared", "n", "add", delta)])).is_err());
+            assert_eq!(store.load(&["n".into()]).unwrap()["n"], before);
+        }
+        let mut engine = Engine::new(
+            &json!([action("wait", "shared", "n", "wait", json!(22))]),
+            vec![],
+        )
+        .unwrap();
+        engine.shared = store;
+        let cancelled = engine.cancelled.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            engine.run(|event| {
+                if event["step"]["state"] == "running" {
+                    tx.send(()).unwrap();
+                }
+                true
+            })
+        });
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        cancelled.store(true, Ordering::Release);
+        assert_eq!(thread.join().unwrap().unwrap_err(), "已取消");
+    }
+}
