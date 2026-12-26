@@ -19,13 +19,19 @@ npm run build
 
 `npm run build` 会编译工作台和预装工具，并在 `target\debug\plugins\` 下组装插件。发布构建用 `npm run build:release`，输出在 `target\release\`。
 
+## 用户数据
+
+工作台默认把数据保存在用户主目录下的 `~/.rmt`。Windows 用户可以在资源管理器地址栏输入 `%USERPROFILE%\.rmt` 打开。下文用 `<home>` 表示数据目录。设置环境变量 `RMT_WORKBENCH_HOME` 后，工作台直接使用指定目录，跳过自动迁移。
+
+升级后首次启动时，如果 `.rmt` 尚不存在，工作台会从旧目录 `%LOCALAPPDATA%\RMT\Workbench` 一次性复制宏库、对话、模型设置、社区插件、插件数据和相关配置。旧数据保留，两个目录不会同步。已有的 `.rmt` 不会被合并或覆盖。社区插件的位置发生变化后，需要在「插件」中重新确认信任。窗口单实例锁仍在旧位置，以便不同版本能唤醒同一个工作台。
+
 ## 安装和管理插件
 
 点击输入框下方「工具」右侧的箭头，展开「插件」，可查看安装路径、版本、服务和技能，或停用插件。工作台只读取 [Agent Plugins 1.1.0](https://agent-plugins.org/specification) 目录。插件根目录须有 `plugin.json`，可提供 `skills/<技能名>/SKILL.md`、`mcp.json` 或两者。工作台仅启动本地 stdio 服务，忽略 HTTP 服务和 hooks。
 
 **预装插件** 位于程序旁的 `plugins\rmt-<名称>\`，默认启用。Windows 整包预装八个独立的 MCP 服务，合并窗口枚举后共 31 项工具。基础 3 项、任务协作 2 项、文件 6 项、终端 1 项、窗口与取色 5 项、键鼠输入 8 项、图像识别 3 项、文字识别 3 项。各插件可[独立更新](packs/README.md#独立构建与更新)。
 
-**社区插件** 放在用户数据目录下。Windows 的数据目录 `<home>` 默认为 `%LOCALAPPDATA%\RMT\Workbench`，也可用 `RMT_WORKBENCH_HOME` 指定。
+**社区插件** 放在用户数据目录的 `plugins` 文件夹内。
 
 1. 将插件完整解压到 `<home>\plugins\<文件夹>\`，确保该层直接包含 `plugin.json`。插件名称不能与预装或其他社区插件重名。菜单中的「插件」会显示实际安装路径。
 2. 点击「刷新列表」，检查插件来源、路径、内容以及声明的服务和技能。确认可信后，点击「信任并启用」。
@@ -70,7 +76,7 @@ description: 概括一段文字并提取待办事项
 
 八个动作共用一个 `rmt-input` 服务。默认使用前台 `sendinput`，会操作真实键鼠。要求后台执行时，指定 `mode: "background"`，服务只向目标窗口投递消息，不主动切换窗口或移动系统指针。应用可能忽略消息或自行激活，执行记录会区分消息投递与应用响应。后台不支持组合键。
 
-工作台在批准前显示模式和输入方式。整段序列使用同一方式，失败不会自动换驱动重发。默认值和可选驱动在 `%LOCALAPPDATA%\RMT\Workbench\rmt-input.json` 设置，有自定义 `RMT_WORKBENCH_HOME` 时放在该目录。修改后重启工作台。参见[前后台与驱动配置](packs/README.md#前后台与驱动配置)。
+工作台在批准前显示模式和输入方式。整段序列使用同一方式，失败不会自动换驱动重发。默认值和可选驱动在 `%USERPROFILE%\.rmt\rmt-input.json` 设置，有自定义 `RMT_WORKBENCH_HOME` 时放在该目录。修改后重启工作台。参见[前后台与驱动配置](packs/README.md#前后台与驱动配置)。
 
 ## 开始对话
 
@@ -83,7 +89,7 @@ description: 概括一段文字并提取待办事项
 
 使用 DeepSeek 官方接口时，服务地址可填 `https://api.deepseek.com`，模型可选 `deepseek-flash`。工作台只保留公开对话，向该接口的 `deepseek-flash`、`deepseek-v4-flash` 和 `deepseek-v4-pro` 发送工具请求时使用[非思考模式](https://api-docs.deepseek.com/guides/thinking_mode/)，无需在多轮调用中保存或回传推理内容。普通聊天沿用服务端默认设置。
 
-Windows 默认将每条对话独立保存为 `%LOCALAPPDATA%\RMT\Workbench\ai\chats\<id>.json`。对话正文是明文。服务配置位于 `ai/settings.json`，密钥用 Windows DPAPI 按当前系统用户和服务地址保护。切换服务地址不会沿用旧密钥。尚未保存配置时也可用 `RMT_AI_BASE_URL`、`RMT_AI_MODEL` 和可选的 `RMT_AI_API_KEY` 提供初始连接信息。
+Windows 默认将每条对话独立保存为 `%USERPROFILE%\.rmt\ai\chats\<id>.json`。对话正文是明文。服务配置位于 `ai/settings.json`，密钥用 Windows DPAPI 按当前系统用户和服务地址保护。切换服务地址不会沿用旧密钥。尚未保存配置时也可用 `RMT_AI_BASE_URL`、`RMT_AI_MODEL` 和可选的 `RMT_AI_API_KEY` 提供初始连接信息。
 
 ## 使用工具
 

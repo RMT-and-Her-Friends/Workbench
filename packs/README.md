@@ -17,7 +17,7 @@ Windows 整包在工作台程序旁的 `plugins\` 下预装八个独立插件。
 
 ## 接入本地 MCP 服务
 
-将社区插件解压到 `<home>\plugins\<文件夹>\`。Windows 的 `<home>` 默认为 `%LOCALAPPDATA%\RMT\Workbench`，可通过 `RMT_WORKBENCH_HOME` 指定。工作台只支持 Agent Plugins 1.1.0。插件名不能与预装或其他社区插件重名，`version` 表示插件自己的版本。
+将社区插件解压到 `<home>\plugins\<文件夹>\`。Windows 的 `<home>` 默认为 `%USERPROFILE%\.rmt`，可通过 `RMT_WORKBENCH_HOME` 指定。工作台只支持 Agent Plugins 1.1.0。插件名不能与预装或其他社区插件重名，`version` 表示插件自己的版本。
 
 例如，已有本地 MCP 服务 `bin\translate.exe` 时，在插件根目录创建 `plugin.json`。
 
@@ -135,7 +135,7 @@ Windows 整包在工作台程序旁的 `plugins\` 下预装八个独立插件。
 
 后台目标可以被遮挡，必须可见且未最小化。工具不主动激活目标，也不移动系统指针。部分应用可能忽略消息或自行激活，检测到后台目标切到前台后会停止后续操作。结果会返回 `mode`、实际 `backend` 和 `verified: false`。后台的 `delivery: "posted"` 仅说明消息已投递。判断业务是否成功还需要检查目标应用的状态。
 
-工作台读取 `%LOCALAPPDATA%\RMT\Workbench\rmt-input.json`，自定义数据目录时读取 `RMT_WORKBENCH_HOME` 下的同名文件。独立客户端可将键鼠服务的环境变量 `RMT_INPUT_CONFIG` 指向配置文件的绝对路径。配置文件使用 UTF-8，修改后重启键鼠服务或工作台。缺少文件时使用以下默认值，文件格式或设备编号错误时拒绝输入。
+工作台读取 `%USERPROFILE%\.rmt\rmt-input.json`，自定义数据目录时读取 `RMT_WORKBENCH_HOME` 下的同名文件。独立客户端可将键鼠服务的环境变量 `RMT_INPUT_CONFIG` 指向配置文件的绝对路径。配置文件使用 UTF-8，修改后重启键鼠服务或工作台。缺少文件时使用以下默认值，文件格式或设备编号错误时拒绝输入。
 
 ```json
 {
