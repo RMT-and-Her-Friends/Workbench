@@ -1,5 +1,6 @@
 //! Local macro library and independently cancellable runs.
 mod hotkeys;
+pub(crate) mod tasks;
 mod triggers;
 use crate::{
     macro_engine::{Debugger, Engine, Shared},
@@ -50,6 +51,7 @@ fn step_valid(node: &Value, ids: &mut std::collections::HashSet<String>) -> Resu
     match node["kind"].as_str() {
         Some("break" | "continue" | "return") => {}
         Some("call") if node["macroId"].is_string() && node["args"].is_object() => {}
+        Some("task") if node["op"].is_string() && node.get("taskId").is_some() => {}
         Some("variable")
             if node["name"].is_string() && node["scope"].is_string() && node["op"].is_string() => {}
         Some("tool" | "flow")
@@ -175,11 +177,17 @@ impl Drop for Run {
 #[derive(Default)]
 struct Runs {
     by_id: HashMap<String, Run>,
+    tasks: Arc<tasks::Pool>,
+}
+impl Drop for Runs {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
 }
 
 impl Runs {
     fn running(&self) -> bool {
-        self.by_id.values().any(|run| run.owner.is_some())
+        self.by_id.values().any(|run| run.owner.is_some()) || self.tasks.running()
     }
 
     fn busy(&self, owner: Option<&str>) -> bool {
@@ -205,15 +213,17 @@ impl Runs {
         for run in self.by_id.values() {
             run.stop();
         }
+        self.tasks.stop_all();
     }
 
     fn control(&self, method: &str, params: &Value) -> Result<Value, String> {
-        let run = params["id"]
-            .as_str()
-            .and_then(|id| self.by_id.get(id))
-            .ok_or("本次运行已结束。")?;
+        let id = params["id"].as_str().ok_or("本次运行已结束。")?;
+        let Some(run) = self.by_id.get(id) else {
+            return self.tasks.control(id, method, params);
+        };
         if method == "macro.stop" {
             run.stop();
+            self.tasks.stop_descendants(id);
         } else {
             if run.cancelled.load(Ordering::Acquire) {
                 return Err("本次运行已停止。".into());
@@ -225,15 +235,68 @@ impl Runs {
                     .control(params)?;
                 return Ok(Value::Null);
             }
-            let decision = params["decision"].as_str().unwrap_or_default();
-            if !matches!(decision, "once" | "chat" | "deny") {
-                return Err("无效的运行授权。".into());
-            }
-            run.approval
-                .decide(params["ticket"].as_str().unwrap_or_default(), decision)?;
+            return decide(&run.approval, params);
         }
         Ok(Value::Null)
     }
+}
+
+fn decide(approval: &Approval, params: &Value) -> Result<Value, String> {
+    let decision = params["decision"].as_str().unwrap_or_default();
+    if !matches!(decision, "once" | "chat" | "deny") {
+        return Err("无效的运行授权。".into());
+    }
+    approval.decide(params["ticket"].as_str().unwrap_or_default(), decision)?;
+    Ok(Value::Null)
+}
+
+fn execute(
+    engine: Engine,
+    job: &str,
+    picker: bool,
+    controller: Option<&Debugger>,
+    emit: &tasks::Emit,
+) -> Result<Option<Value>, String> {
+    let report = |mut update: Value| {
+        update["id"] = json!(job);
+        if !picker && let Some(obj) = update.as_object_mut() {
+            obj.remove("windows");
+        }
+        emit("macro.step", update)
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if picker {
+            engine.run(report)
+        } else {
+            engine.run_in_worker(controller, report, |mut event| {
+                event["id"] = json!(job);
+                emit("macro.debug", event)
+            })
+        }
+    }))
+    .unwrap_or_else(|_| Err("执行中断，请检查目标程序的实际状态。".into()))
+}
+
+fn done(
+    emit: &tasks::Emit,
+    job: &str,
+    result: &Result<Option<Value>, String>,
+    stopped: bool,
+    start: std::time::Instant,
+) {
+    let returned = result
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .filter(|_| !stopped);
+    emit(
+        "macro.done",
+        json!({
+            "id":job,"error":result.as_ref().err(),"cancelled":stopped,
+            "returned":returned.is_some(),"returnValue":returned.map(crate::macro_engine::return_preview),
+            "ms":start.elapsed().as_millis()
+        }),
+    );
 }
 
 #[derive(Default)]
@@ -260,7 +323,8 @@ impl Manager {
             if let Some(snapshot) = self.shared.update() {
                 emit("macro.shared", snapshot);
             }
-            if !self.triggers.active() && self.runs.by_id.is_empty() {
+            if !self.triggers.active() && self.runs.by_id.is_empty() && !self.runs.tasks.running() {
+                self.triggers.arm(false);
                 return requests.recv().ok();
             }
             // Drain hotkeys before handling even a ready request. Emergency
@@ -290,7 +354,7 @@ impl Manager {
         registry: &Arc<Registry>,
         method: &str,
         params: &Value,
-        emit: impl Fn(&str, Value) -> bool + Send + 'static,
+        emit: impl Fn(&str, Value) -> bool + Send + Sync + 'static,
     ) -> Result<Value, String> {
         self.reap();
         match method {
@@ -333,7 +397,9 @@ impl Manager {
                     return Err("触发已取消或过期。".into());
                 }
                 let entries = registry.macro_entries();
-                let mut engine = if picker {
+                let emit: tasks::Emit = Arc::new(emit);
+                let pool = self.runs.tasks.clone();
+                let engine = if picker {
                     let spec = &entries
                         .iter()
                         .find(|e| e.spec["name"] == "list_windows" && e.spec["group"] == "desktop")
@@ -342,14 +408,25 @@ impl Manager {
                     let steps = json!([{"kind":"tool","id":"windows","plugin":spec["plugin"],"server":spec["server"],"rawName":"list_windows","definition":spec["definition"],"args":{},"title":"列出窗口"}]);
                     Engine::new(&steps, entries)?
                 } else {
-                    let data = access(
+                    let mut data = access(
                         root,
                         Some(params["revision"].as_str().ok_or(CONFLICT)?),
                         None,
                     )?;
-                    Engine::from_library(&data["library"], key(&params["macroId"])?, entries)?
+                    let macro_id = key(&params["macroId"])?;
+                    let mut engine = Engine::from_library(&data["library"], macro_id, entries)?;
+                    engine.shared = self.shared.clone();
+                    engine.tasks = Some(tasks::Context::root(
+                        pool.clone(),
+                        data["library"].take(),
+                        registry.clone(),
+                        &engine,
+                        emit.clone(),
+                        &id,
+                        macro_id,
+                    )?);
+                    engine
                 };
-                engine.shared = self.shared.clone();
                 let debug = (!picker && params.get("trigger").is_none() && params["debug"] == true)
                     .then(Arc::<Debugger>::default);
                 let controller = debug.clone();
@@ -366,31 +443,12 @@ impl Manager {
                         if !picker && cfg!(windows) {
                             emit("macro.hotkey", json!({"id":job,"enabled":armed}));
                         }
-                        let report = |mut update: Value| {
-                            update["id"] = json!(job);
-                            if !picker && let Some(obj) = update.as_object_mut() {
-                                obj.remove("windows");
-                            }
-                            emit("macro.step",update)
-                        };
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            if picker {
-                                engine.run(report)
-                            } else {
-                                engine.run_in_worker(controller.as_deref(), report, |mut event| {
-                                    event["id"] = json!(job);
-                                    emit("macro.debug",event)
-                                })
-                            }
-                        }))
-                            .unwrap_or_else(|_| Err("执行中断，请检查目标程序的实际状态。".into()));
+                        let result = execute(engine, &job, picker, controller.as_deref(), &emit);
                         let stopped = flag.load(Ordering::Acquire);
-                        let returned = result.as_ref().ok().and_then(Option::as_ref).filter(|_| !stopped);
-                        emit("macro.done",json!({
-                            "id":job,"error":result.as_ref().err(),"cancelled":stopped,
-                            "returned":returned.is_some(),"returnValue":returned.map(crate::macro_engine::return_preview),
-                            "ms":start.elapsed().as_millis()
-                        }));
+                        if stopped || result.is_err() {
+                            pool.stop_descendants(&job);
+                        }
+                        done(&emit, &job, &result, stopped, start);
                     })
                     .map_err(|_| {
                         self.triggers.arm(self.runs.running());

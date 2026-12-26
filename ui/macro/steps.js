@@ -2,7 +2,10 @@ import {h,icon} from '../dom.js'
 import {tool,notify} from '../ai/controls.js'
 import {defaults,fields,suggestions,validateArgs} from './fields.js'
 import {macroSidebar} from './sidebar.js'
-import {variableSpec,variableEditor,variableIssue,variablePath,variableSummary,returnEditor,valueIssue,valueSummary,callEditor,callIssue} from './variables.js'
+import {
+  variableSpec,variableEditor,variableIssue,variablePath,variableSummary,returnEditor,
+  valueIssue,valueSummary,callEditor,callIssue,taskEditor,taskIssue,
+} from './variables.js'
 
 export const button=(role,label,action,glyph)=>{
   const b=h('button','',glyph?icon(glyph):null,label)
@@ -22,7 +25,11 @@ export function dialog(title,...contents){
 const identity=s=>JSON.stringify([s.plugin,s.server,s.rawName])
 const lookup=new Map(),categories=new Map()
 const controlSpecs=[
-  {kind:'call',title:'调用宏',glyph:'macro',description:'传入参数，等待子宏结束后继续执行，可保存返回值。'},
+  {kind:'call',title:'调用宏',glyph:'macro',description:'同步等待子宏返回，或异步启动子宏并保存任务 ID。'},
+  {kind:'task',op:'wait',name:'task-wait',title:'等待任务',glyph:'clock',description:'等待异步子宏返回。超时、任务失败或任务被停止时会报错。'},
+  {kind:'task',op:'query',name:'task-query',title:'查询任务',glyph:'search',description:'读取任务 ID、状态、返回值和错误信息，无需等待任务结束。',
+    outputSchema:{properties:{id:{},status:{},result:{},error:{}}}},
+  {kind:'task',op:'stop',name:'task-stop',title:'停止任务',glyph:'stop',description:'请求停止正在运行的异步子宏，返回是否发出了停止请求。'},
   {kind:'break',title:'跳出循环',glyph:'branch',loopOnly:true,description:'退出最内层循环，执行循环后的动作。'},
   {kind:'continue',title:'继续循环',glyph:'refresh',loopOnly:true,description:'跳过本轮剩余动作，进入最内层循环的下一轮。'},
   {kind:'return',title:'结束宏',glyph:'check',description:'结束当前宏，可向调用方返回固定值或变量。'},
@@ -67,6 +74,7 @@ export function setCatalog({tools,flows=[],plugins}){
 }
 function get(step){
   if(step.kind==='variable')return variableSpec
+  if(step.kind==='task')return controlSpecs.find(s=>s.kind==='task'&&s.op===step.op)
   if(step.kind!=='tool'&&step.kind!=='flow')return controlSpecs.find(s=>s.kind===step.kind)
   const spec=lookup.get(identity(step))
   if(!!spec?.flow===(step.kind==='flow'))return spec
@@ -92,6 +100,7 @@ function check(step,spec,inLoop=false,targets){
   if(step.kind==='if')return step.left?.trim()?'':'请填写要判断的变量'
   if(step.kind==='variable')return variableIssue(step)
   if(step.kind==='return')return valueIssue(step.value)
+  if(step.kind==='task')return spec?taskIssue(step):'无法识别任务操作'
   if(spec?.loopOnly)return inLoop?'':'「'+spec.title+'」只能放在循环内'
   if(!spec)return '工具不可用，请检查插件是否已启用'
   if(spec.blocked)return '此工具已被禁止，请检查插件授权'
@@ -128,7 +137,15 @@ export function validate(nodes,targets,inLoop=false){
 }
 const summary=v=>v?.$window|| (v?.$var?'$'+v.$var:typeof v==='object'?JSON.stringify(v):String(v))
 function describe(n,targets){
-  if(n.kind==='call')return [targets.get(n.macroId),n.saveAs].filter(Boolean).join(' → ')
+  if(n.kind==='call'){
+    const mode=n.mode==='async'?(n.detached?'异步 · 独立运行 · ':'异步 · '):''
+    return mode+[targets.get(n.macroId),n.saveAs].filter(Boolean).join(' → ')
+  }
+  if(n.kind==='task'){
+    const id=n.taskId&&n.taskId.$var!==''?summary(n.taskId):''
+    const timeout=n.op==='wait'&&n.timeoutMs?' · '+n.timeoutMs+' ms':''
+    return [id+timeout,n.saveAs].filter(Boolean).join(' → ')
+  }
   if(n.kind==='if')return [n.left,ops[n.op],summary(n.right)].join(' ')
   if(n.kind==='variable')return variableSummary(n)
   if(n.kind==='return')return '返回 '+valueSummary(n.value??null).slice(0,120)
@@ -153,7 +170,8 @@ function describe(n,targets){
   return Object.entries(args).filter(([,v])=>v!=null&&v!=='').slice(0,3).map(([,v])=>summary(v)).join(' · ').slice(0,120)
 }
 const ops={eq:'等于',ne:'不等于',gt:'大于',ge:'大于等于',lt:'小于',le:'小于等于'}
-const stepTitle=n=>n.kind==='if'?'条件判断':get(n)?.title||n.title||n.rawName
+const stepTitle=n=>n.kind==='if'?'条件判断':get(n)?.title||n.title||n.rawName||'未知动作'
+const stepAction=n=>n.kind==='task'?'task-'+n.op:n.rawName||n.kind
 
 // Child editors remain independent during a run. Keep just the display
 // information for reachable steps, indexed by both macro ID and node ID.
@@ -164,7 +182,8 @@ export function callSnapshot(root,lookupMacro,targets){
       if(n.disabled)continue
       const order=prefix+(i+1)
       if(steps)steps.set(n.id,{order,kind:n.kind,title:stepTitle(n),summary:describe(n,targets),
-        action:n.rawName||n.kind,probeName:getProbeName(n),probeTitle:n.probe&&get(n.probe)?.title})
+        mode:n.kind==='call'?n.mode??'sync':undefined,
+        action:stepAction(n),probeName:getProbeName(n),probeTitle:n.probe&&get(n.probe)?.title})
       if(n.kind==='call'&&n.macroId!==root.id&&!children.has(n.macroId)){
         const child=lookupMacro(n.macroId)
         if(child?.kind==='macro')children.set(child.id,new Map())
@@ -201,7 +220,9 @@ function conditionEditor(n,changed){
 }
 function output(n,item=false){
   if(n.kind==='variable')return {name:variablePath(n),scope:n.scope,literal:n.value}
+  if(n.kind==='call'&&n.mode==='async')return {name:n.saveAs,taskId:true}
   const spec=get(n)
+  if(n.kind==='task'&&n.op==='query')return {name:n.saveAs,schema:spec.outputSchema,condition:{field:'status',equals:'success'}}
   if(n.kind==='flow'){
     const name=item?n.itemAs:n.saveAs
     if(n.probe)return {...output(n.probe),name}
@@ -349,7 +370,12 @@ export function editor({uuid,change,render,pickers}){
     }else if(controlSpecs.includes(s)){
       n={id,kind:s.kind}
       if(s.kind==='return')n.value=null
-      if(s.kind==='call')Object.assign(n,{macroId:'',args:{},saveAs:''})
+      if(s.kind==='call')Object.assign(n,{macroId:'',mode:'sync',args:{},saveAs:''})
+      if(s.kind==='task'){
+        const name=vars.findLast(v=>v.taskId)?.name||''
+        Object.assign(n,{op:s.op,taskId:{$var:name},saveAs:s.op==='query'?availableName(vars,'任务信息'):''})
+        if(s.op==='wait')n.timeoutMs=0
+      }
     }else{
       n={...toolNode(s,id),disabled:false,saveAs:condition(s)?availableName(vars,'匹配'):''}
       if(s.flow){
@@ -399,7 +425,8 @@ export function editor({uuid,change,render,pickers}){
       const card=h('div','mc-card',head)
       card.dataset.nodeId=n.id
       card.dataset.kind=n.kind
-      card.dataset.action=n.rawName||n.kind
+      card.dataset.action=stepAction(n)
+      if(n.kind==='call')card.dataset.mode=n.mode??'sync'
       if(n.probe){
         const detector=get(n.probe)
         card.dataset.probeName=getProbeName(n)
@@ -466,7 +493,9 @@ export function editor({uuid,change,render,pickers}){
             for(const node of n.branches[key])available.push({node})
           }
           list.replaceChildren()
-          for(const path of suggestions(variables(available)))list.append(new Option(path,path))
+          const vars=variables(available)
+          if(e.target.dataset.role==='task-id')vars.sort((a,b)=>Number(!!b.taskId)-Number(!!a.taskId))
+          for(const path of suggestions(vars))list.append(new Option(path,path))
         })
         if(isIf)body.append(conditionEditor(n,edit))
         else if(n.kind==='return')body.append(returnEditor(n,edit))
@@ -474,13 +503,22 @@ export function editor({uuid,change,render,pickers}){
         else if(spec){
           const variable=n.kind==='variable'
           const call=n.kind==='call'
-          const data=call?callEditor(n,targets,edit):variable?variableEditor(n,edit,sidebar.refreshVariables):fields(n,spec,edit,pickers)
+          const task=n.kind==='task'
+          let data
+          if(call)data=callEditor(n,targets,edit,()=>{
+            if(n.mode==='async'&&!n.saveAs)n.saveAs=availableName(variables(sources.slice(0,before)),'任务')
+            change();render()
+          })
+          else if(task)data=taskEditor(n,spec,edit)
+          else if(variable)data=variableEditor(n,edit,sidebar.refreshVariables)
+          else data=fields(n,spec,edit,pickers)
           const save=h('input')
           save.dataset.role='macro-variable'
           save.placeholder='可选，填写变量名'
           save.value=n.saveAs||''
           save.oninput=()=>{n.saveAs=save.value.trim();edit();sidebar.refreshVariables()}
-          const row=h('label','mc-output',call?'保存返回值到':'保存结果到',save,variable||call?null:h('small','',spec.plugin+' / '+spec.rawName))
+          const label=call?(n.mode==='async'?'保存任务 ID 到':'保存返回值到'):task&&n.op==='wait'?'保存返回值到':'保存结果到'
+          const row=h('label','mc-output',label,save,variable||call||task?null:h('small','',spec.plugin+' / '+spec.rawName))
           const removed=n.probe&&spec.flow?.probe!==true
           if(removed||n.definition&&n.definition!==spec.definition)body.append(reviewDefinition(n,spec,()=>{change();render()}))
           body.append(data)

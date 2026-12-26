@@ -73,11 +73,13 @@ function literal(text){
 function valueField(n,key,title,edit,list,kind=n.kind){
   const input=h('input'),toggle=h('button','mf-bind',icon('code'))
   const returning=n.kind==='return'
-  const text=n.op==='append'
-  const hint=text?'按原文追加':numeric(n.op)?'输入数字或绑定数值变量':'可输入数字、true、false、null、JSON 或普通文本。用双引号保留数字形式的文本。'
-  const row=field(key,title,input,hint,kind)
+  const task=kind==='task'
+  const text=task||n.op==='append'
+  const hint=task?'绑定异步调用保存的任务 ID，或切换到固定值粘贴 ID。':
+    text?'按原文追加':numeric(n.op)?'输入数字或绑定数值变量':'可输入数字、true、false、null、JSON 或普通文本。用双引号保留数字形式的文本。'
+  const row=field(task?'id':key,title,input,hint,kind)
   toggle.type='button'
-  toggle.dataset.role=key==='value'?kind+'-bind':'variable-expected-bind'
+  toggle.dataset.role=key==='expected'?'variable-expected-bind':kind+'-bind'
   toggle.dataset.bind=key
   row.append(toggle)
   let bound=binding(n[key])
@@ -89,16 +91,17 @@ function valueField(n,key,title,edit,list,kind=n.kind){
     toggle.ariaLabel=title+' · '+toggle.title
     if(bound){
       input.setAttribute('list',list.id)
-      input.placeholder='变量路径，如 参数.次数'
+      input.placeholder=task?'变量路径，如 任务':'变量路径，如 参数.次数'
       input.value=reference
     }else{
       input.removeAttribute('list')
-      input.placeholder=returning?'留空返回 null':text?'输入文本':numeric(n.op)?'输入数字':'文本、数字或 JSON'
+      input.placeholder=task?'输入任务 ID':returning?'留空返回 null':text?'输入文本':numeric(n.op)?'输入数字':'文本、数字或 JSON'
       input.value=text?fixed??'':JSON.stringify(fixed)??''
     }
   }
   input.oninput=()=>{
     if(bound)reference=input.value.trim()
+    else if(task)fixed=input.value.trim()
     else fixed=returning&&input.value===''?null:text?input.value:literal(input.value)
     n[key]=bound?{$var:reference}:fixed
     edit()
@@ -120,6 +123,38 @@ export function returnEditor(n,edit){
   return h('div','mf-grid',list,valueField(n,'value','返回值',edit,list))
 }
 
+export function taskIssue(n){
+  if(!validName(n.saveAs??''))return '请检查任务结果的变量名'
+  if(binding(n.taskId)){
+    if(valueIssue(n.taskId))return '请填写任务 ID 的变量路径'
+  }else if(typeof n.taskId!=='string'||!n.taskId.trim())return '请填写任务 ID'
+  if(n.op==='wait'&&n.timeoutMs!==undefined&&(!Number.isSafeInteger(n.timeoutMs)||n.timeoutMs<0)){
+    return '超时时间必须是非负整数（毫秒）'
+  }
+  return ''
+}
+
+export function taskEditor(n,spec,edit){
+  const list=h('datalist')
+  list.id='mc-vars-'+n.id
+  const grid=h('div','mf-grid',list,valueField(n,'taskId','任务 ID',edit,list))
+  if(n.op==='wait'){
+    const timeout=h('input')
+    timeout.type='number'
+    timeout.min=0
+    timeout.value=n.timeoutMs??0
+    timeout.placeholder='0 表示不限时'
+    timeout.oninput=()=>{
+      n.timeoutMs=timeout.value===''&&!timeout.validity.badInput?0:timeout.valueAsNumber
+      edit()
+    }
+    grid.append(field('timeout','超时 (ms)',timeout,'0 或留空表示不限时','task'))
+  }
+  const hint=n.op==='query'?'可引用 id、status、result、error。status 为 running（运行中）、success（成功）、error（失败）或 stopped（已停止）。':
+    n.op==='wait'?'超时填 0 表示不限时。'+spec.description:spec.description
+  return h('div','mc-task',grid,h('small','',hint))
+}
+
 // Duplicate or empty keys cannot be represented in a JSON object. Keep the
 // in-progress rows across editor redraws and only commit unambiguous names.
 function callRows(n){
@@ -137,6 +172,9 @@ function argumentIssue(rows){
   return ''
 }
 export function callIssue(n,targets){
+  if(n.mode!==undefined&&!['sync','async'].includes(n.mode))return '请选择调用方式'
+  if(n.detached!==undefined&&typeof n.detached!=='boolean')return '请检查独立运行选项'
+  if(!validName(n.saveAs??''))return '请检查调用结果的变量名'
   if(!n.macroId)return targets.size?'请选择要调用的宏':'请先创建另一个宏'
   if(!targets.has(n.macroId))return '目标宏不可用，请重新选择'
   const rows=callRows(n)
@@ -149,7 +187,7 @@ export function callIssue(n,targets){
   return ''
 }
 
-export function callEditor(n,targets,edit){
+export function callEditor(n,targets,edit,changeMode){
   const target=h('select'),list=h('datalist'),args=h('div','mc-call-args')
   const add=h('button','',icon('plus'),'添加参数'),error=h('div','mf-error')
   list.id='mc-vars-'+n.id
@@ -167,6 +205,27 @@ export function callEditor(n,targets,edit){
     n.macroId=target.value
     target.title=targets.get(n.macroId)
     edit()
+  }
+  const mode=h('select')
+  mode.add(new Option('同步 · 等待子宏结束','sync'))
+  mode.add(new Option('异步 · 启动后继续','async'))
+  mode.value=n.mode??'sync'
+  mode.oninput=mode.onchange=()=>{
+    if(mode.value===n.mode)return
+    n.mode=mode.value
+    if(n.mode==='async')n.detached=false
+    else delete n.detached
+    changeMode()
+  }
+  let independent
+  if(n.mode==='async'){
+    const detached=h('input')
+    detached.type='checkbox'
+    detached.dataset.role='call-detached'
+    detached.checked=!!n.detached
+    detached.onchange=()=>{n.detached=detached.checked;edit()}
+    independent=h('div','mc-independent',h('label','',detached,'独立运行'),
+      h('small','','父宏正常结束后，子宏可继续运行。父宏停止或失败时，只有勾选此项的子宏会继续。'))
   }
   const rows=callRows(n)
   function update(){
@@ -211,8 +270,9 @@ export function callEditor(n,targets,edit){
     append(row).select()
     update()
   }
-  const hint=h('small','','子宏结束后继续执行。传入「次数」时，在子宏中绑定「参数.次数」即可读取。')
-  return h('div','mc-call',field('target','目标宏',target,null,'call'),list,args,error,add,hint)
+  const hint=h('small','','传入「次数」时，在子宏中绑定「参数.次数」即可读取。')
+  return h('div','mc-call',field('target','目标宏',target,null,'call'),field('mode','调用方式',mode,null,'call'),
+    independent,list,args,error,add,hint)
 }
 
 export function variableEditor(n,edit,refresh){

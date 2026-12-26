@@ -307,9 +307,11 @@ export function macroSidebar({categories,symbol,output,branches,stepTitle}){
       if(nested.length)block.append(h('details','ms-nested',h('summary','',icon('down'),'嵌套字段 · '+nested.length),...nested))
     }
     function source(title,value){
-      const block=h('div','ms-source',h('h3','',title))
+      const block=h('div','ms-source',h('h3','',value.taskId?title+' · 任务 ID':title))
       appendPaths(block,suggestions([value]))
-      if(block.children.length>1)groups.append(block)
+      if(block.children.length===1)return
+      if(value.taskId&&field?.dataset.role==='task-id')groups.prepend(block)
+      else groups.append(block)
     }
     function visit(list,prefix=''){
       for(const [index,step] of list.entries()){
@@ -365,7 +367,11 @@ export function macroSidebar({categories,symbol,output,branches,stepTitle}){
     if(shared?.truncated)common.append(h('p','ms-hint','内容较长，仅显示部分共享变量。'))
     appendPaths(common,named.shared)
     panel.append(common)
-    if(groups.children.length)panel.append(section('可引用的动作结果',groups))
+    if(groups.children.length){
+      const outputs=section('可引用的动作结果',groups)
+      if(allowed&&field.dataset.role==='task-id')panel.firstChild.after(outputs)
+      else panel.append(outputs)
+    }
     else if(!snapshot&&!allowed)panel.append(h('p','ms-hint','在动作中填写「保存结果到」，即可引用动作结果。'))
     vars.replaceChildren(panel)
   }

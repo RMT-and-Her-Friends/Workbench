@@ -1,5 +1,5 @@
-//! Synchronous calls share the root job and its tool session. Only named
-//! arguments and one return value cross the boundary between variable scopes.
+//! Synchronous calls share the root job. Async calls start a separate
+//! interpreter with explicitly resolved arguments and a fresh tool session.
 use super::{
     Action, Engine, Entry, HashMap, HashSet, Map, Node, Run, Step, StepData, Value, Variables,
     bindings, check_path, checked_steps, debug, json, lookup, valid_variable, walk,
@@ -11,9 +11,21 @@ use std::{sync::Arc, time::Instant};
 #[serde(rename_all = "camelCase")]
 pub(super) struct Invocation {
     pub(super) macro_id: String,
+    #[serde(default)]
+    mode: Mode,
+    #[serde(default)]
+    pub(super) detached: bool,
     pub(super) args: Map<String, Value>,
     #[serde(default)]
-    save_as: String,
+    pub(super) save_as: String,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Mode {
+    #[default]
+    Sync,
+    Async,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -61,6 +73,14 @@ pub(super) fn visit<'a>(
 
 impl Engine {
     pub fn from_library(library: &Value, root: &str, entries: Vec<Entry>) -> Result<Self, String> {
+        Self::from_target(library, root, entries, None)
+    }
+    pub fn from_target(
+        library: &Value,
+        root: &str,
+        entries: Vec<Entry>,
+        parameters: Option<Value>,
+    ) -> Result<Self, String> {
         let items: HashMap<_, _> = library["items"]
             .as_array()
             .ok_or("宏库无效。")?
@@ -69,10 +89,25 @@ impl Engine {
             .filter_map(|item| Some((item["id"].as_str()?, item)))
             .collect();
         let item = items.get(root).ok_or("宏不存在，请检查宏库。")?;
-        let mut engine = Self::new(&item["steps"], entries)?;
+        let mut engine = Self::with_parameters(&item["steps"], entries, parameters)?;
         let mut path = HashSet::from([root.to_owned()]);
         let mut children = Children::new();
         engine.prepare_calls(&engine.nodes, &items, &mut children, &mut path, 0)?;
+        // A breakpoint in a separately scheduled task must not suppress
+        // the initial pause of this job. Only ship synchronous callees.
+        let mut synchronous = HashSet::new();
+        let mut pending = vec![engine.nodes.as_slice()];
+        while let Some(nodes) = pending.pop() {
+            visit(nodes, 1, false, &mut |node, _, _| {
+                if let Action::Call(call) = &node.action
+                    && !call.asynchronous()
+                    && synchronous.insert(call.macro_id.clone())
+                {
+                    pending.push(&children[&call.macro_id].nodes);
+                }
+            });
+        }
+        children.retain(|id, _| synchronous.contains(id));
         engine.children = children;
         Ok(engine)
     }
@@ -129,6 +164,10 @@ impl Engine {
 }
 
 impl Invocation {
+    pub(super) fn asynchronous(&self) -> bool {
+        matches!(self.mode, Mode::Async)
+    }
+
     pub(super) fn validate(&mut self, available: &mut HashSet<String>) -> Result<(), String> {
         if self.macro_id.is_empty() {
             return Err("请选择要调用的宏。".into());
@@ -156,7 +195,6 @@ impl Invocation {
         debug: Option<&mut debug::Clock>,
         dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, String>,
     ) -> Result<(), String> {
-        let target = children.get(&self.macro_id).ok_or("找不到被调用的宏。")?;
         let mut args = self.args.clone();
         let resolved = args.values_mut().try_for_each(|value| {
             bindings(value, &|path| {
@@ -164,13 +202,18 @@ impl Invocation {
             })
         });
         node.clear_shared(variables);
-        dispatch(
-            node,
-            StepData::Enter(resolved.map(|()| debug.is_some().then(|| debug::preview(&args)))),
-        )?;
-        let mut scope = Variables::from([("参数".into(), Arc::new(Value::Object(args)))]);
-        walk(&target.nodes, children, &mut scope, debug, dispatch)?;
-        let result = dispatch(node, StepData::Leave)?;
+        let result = if self.asynchronous() {
+            dispatch(node, StepData::Spawn(resolved.map(|()| args)))?
+        } else {
+            let target = children.get(&self.macro_id).ok_or("找不到被调用的宏。")?;
+            dispatch(
+                node,
+                StepData::Enter(resolved.map(|()| debug.is_some().then(|| debug::preview(&args)))),
+            )?;
+            let mut scope = super::initial_scope(Some(Value::Object(args)));
+            walk(&target.nodes, children, &mut scope, debug, dispatch)?;
+            dispatch(node, StepData::Leave)?
+        };
         if !self.save_as.is_empty() {
             variables.insert(self.save_as.clone(), Arc::new(result));
         }
@@ -293,6 +336,30 @@ mod tests {
     }
     fn prepare(items: Value) -> Result<Engine, String> {
         Engine::from_library(&json!({"items":items}), "root", vec![])
+    }
+
+    #[test]
+    fn async_targets_are_checked_but_do_not_share_the_callers_debugger() {
+        let mut launch = call("child");
+        launch["mode"] = json!("async");
+        let mut join = json!({"id":"join","kind":"task","op":"wait","taskId":{"$var":"result"},"saveAs":"answer"});
+        let root = item("root", json!([launch, join]));
+        let child = item(
+            "child",
+            json!([{"id":"ret","kind":"return","value":{"$var":"参数.x"},"breakpoint":true}]),
+        );
+        assert!(prepare(json!([root, child])).unwrap().children.is_empty());
+        let cycle = item("child", json!([call("root")]));
+        assert!(
+            prepare(json!([root, cycle]))
+                .err()
+                .unwrap()
+                .contains("循环调用")
+        );
+        join["taskId"] = json!("");
+        assert!(prepare(json!([item("root", json!([launch, join])), child])).is_err());
+        launch["mode"] = json!("invalid");
+        assert!(prepare(json!([item("root", json!([launch])), child])).is_err());
     }
 
     #[test]

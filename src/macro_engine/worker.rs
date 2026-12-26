@@ -2,7 +2,7 @@
 //! executable or model credentials are needed by the interpreter.
 use super::calls::{Children, stack_value, visit};
 use super::debug::{Clock, Debugger, Snapshot};
-use super::{Action, Engine, Grants, HashMap, Node, StepData, Variables, walk};
+use super::{Action, Engine, Grants, HashMap, Node, StepData, initial_scope, walk};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
@@ -34,8 +34,9 @@ fn receive<T: DeserializeOwned>(input: &mut impl BufRead) -> Result<T, String> {
 
 pub fn serve() -> Result<(), String> {
     let (mut input, mut out) = (io::stdin().lock(), io::stdout().lock());
-    let (nodes, children, debugging): (Vec<Node>, Children, bool) = receive(&mut input)?;
-    let mut scope = Variables::new();
+    let (nodes, children, parameters, debugging): (Vec<Node>, Children, Option<Value>, bool) =
+        receive(&mut input)?;
+    let mut scope = initial_scope(parameters);
     let mut clock = debugging.then(Clock::default);
     walk(
         &nodes,
@@ -160,7 +161,15 @@ impl Engine {
                 .spawn_scoped(scope, move || worker.watch(cancelled, done))
                 .map_err(|e| format!("无法监控宏执行进程。{e}"))?;
             let result = (|| {
-                send(&mut out, &(&self.nodes, &self.children, debug.is_some()))?;
+                send(
+                    &mut out,
+                    &(
+                        &self.nodes,
+                        &self.children,
+                        &self.parameters,
+                        debug.is_some(),
+                    ),
+                )?;
                 // Node IDs are unique only within one macro. The host selects
                 // the target from its own checked call node, never from the pipe.
                 let mut scopes = vec![root];

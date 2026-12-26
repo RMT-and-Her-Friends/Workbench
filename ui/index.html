@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="./macro/style.css">
   <link rel="stylesheet" href="./macro/fields.css">
   <link rel="stylesheet" href="./macro/triggers.css">
+  <link rel="stylesheet" href="./macro/tasks.css">
   <script type="module" src="./ai/app.js"></script>
 </head>
 <body>
@@ -24,6 +25,7 @@
     <button data-role="macro-pause" data-icon="clock" title="暂停全部触发器，当前宏继续运行" hidden>暂停触发</button>
     <button data-role="macro-resume" data-icon="play" title="触发器已暂停，点击恢复" hidden>恢复触发</button>
     <button data-role="macro-live" data-icon="macro" hidden>宏运行中</button>
+    <button data-role="macro-tasks" data-icon="layers" aria-haspopup="dialog" aria-controls="macro-tasks" title="查看宏任务和最近记录">任务</button>
     <button data-role="macro-stop-all" data-icon="stop" title="停止所有正在运行的宏，保留触发器" hidden>全部停止</button>
     <button data-role="delete-chat" data-icon="trash" title="删除对话" aria-label="删除对话" hidden></button>
     <button data-role="right-sidebar-toggle" data-icon="sidebar" aria-controls="workbench-side" aria-label="展开右侧栏" title="展开右侧栏"></button>
@@ -133,6 +135,22 @@
     <div id="ms-vars" hidden></div>
   </section>
   <dialog id="macro-pop" aria-labelledby="mc-heading"></dialog>
+  <dialog id="macro-tasks" data-role="macro-task-panel" aria-labelledby="task-heading">
+    <div class="dialog-title">
+      <h2 id="task-heading">宏任务</h2>
+      <span role="status"></span>
+      <button data-role="task-stop-all" data-icon="stop" title="停止所有宏和独立任务，保留触发器">全部停止</button>
+      <button data-role="task-close" data-icon="close" data-dismiss aria-label="关闭" autofocus></button>
+    </div>
+    <p role="alert"></p>
+    <div class="task-list">
+      <div class="task-active"></div>
+      <section hidden>
+        <h3>最近结束</h3>
+        <div class="task-history"></div>
+      </section>
+    </div>
+  </dialog>
   <div popover class="tool-menu" id="tool-menu">
     <div class="tool-heading">
       <h2>对话工具</h2>

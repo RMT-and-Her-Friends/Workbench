@@ -8,6 +8,7 @@ use crate::{
 mod calls;
 mod debug;
 mod flow;
+mod tasks;
 mod variables;
 pub mod worker;
 pub use debug::Debugger;
@@ -44,6 +45,7 @@ struct Node {
 )]
 enum Action {
     Call(calls::Invocation),
+    Task(tasks::Action),
     Break,
     Continue,
     Return {
@@ -123,6 +125,8 @@ pub struct Engine {
     pub approval: Arc<Approval>,
     pub cancelled: Arc<AtomicBool>,
     pub shared: Arc<Shared>,
+    pub tasks: Option<crate::macros::tasks::Context>,
+    parameters: Option<Value>,
     nodes: Vec<Node>,
     children: calls::Children,
     entries: Vec<Entry>,
@@ -131,16 +135,25 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(steps: &Value, entries: Vec<Entry>) -> Result<Self, String> {
+        Self::with_parameters(steps, entries, None)
+    }
+    fn with_parameters(
+        steps: &Value,
+        entries: Vec<Entry>,
+        parameters: Option<Value>,
+    ) -> Result<Self, String> {
         let list = entries.iter().position(|e| {
             e.spec["group"] == "desktop"
                 && e.spec["name"] == "list_windows"
                 && e.spec["blocked"] != true
         });
-        let nodes = checked_steps(steps, &entries, list, false)?;
+        let nodes = checked_steps(steps, &entries, list, parameters.is_some())?;
         Ok(Self {
             approval: Arc::default(),
             cancelled: Arc::default(),
             shared: Arc::default(),
+            tasks: None,
+            parameters,
             nodes,
             children: HashMap::new(),
             entries,
@@ -154,7 +167,7 @@ impl Engine {
     fn execute(self, report: impl Fn(Value) -> bool) -> Result<(Variables, Option<Value>), String> {
         let grants = Grants::default();
         let mut run = self.session(&report, &grants, &self.cancelled);
-        let mut variables = Variables::new();
+        let mut variables = initial_scope(self.parameters.clone());
         walk(
             &self.nodes,
             &self.children,
@@ -183,11 +196,20 @@ impl Engine {
             debugging: false,
             returned: None,
             children: &self.children,
+            tasks: self.tasks.as_ref(),
             stack: Vec::new(),
             shared: &self.shared,
             stop,
         }
     }
+}
+
+fn initial_scope(parameters: Option<Value>) -> Variables {
+    let mut scope = Variables::new();
+    if let Some(value) = parameters {
+        scope.insert("参数".into(), Arc::new(value));
+    }
+    scope
 }
 
 fn checked_steps(
@@ -389,6 +411,7 @@ fn preflight(
         node.shared_inputs = node.action.shared_inputs();
         match &mut node.action {
             Action::Call(call) => call.validate(variables)?,
+            Action::Task(task) => task.validate(variables)?,
             Action::Break | Action::Continue => {
                 if !in_loop {
                     return Err("「跳出循环」和「继续循环」只能放在循环内部。".into());
@@ -638,6 +661,7 @@ fn select_window(list: &Value, title: &str) -> Result<Value, String> {
 }
 
 struct Run<'a> {
+    tasks: Option<&'a crate::macros::tasks::Context>,
     children: &'a calls::Children,
     stack: Vec<calls::Frame>,
     tools: ToolSession<'a>,
@@ -654,6 +678,8 @@ struct Run<'a> {
 
 #[derive(Serialize, Deserialize)]
 enum StepData {
+    Spawn(Result<Map<String, Value>, String>),
+    Task(Result<String, String>),
     Enter(Result<Option<String>, String>),
     Leave,
     Jump,
@@ -694,6 +720,7 @@ fn walk(
         node.load_shared(variables, dispatch)?;
         let resolve = |path: &str| lookup(variables, path).map(|v| Some(v.clone()));
         match &node.action {
+            Action::Task(task) => task.execute(node, variables, dispatch)?,
             Action::Call(call) => {
                 call.execute(node, children, variables, debug.as_deref_mut(), dispatch)?
             }
@@ -779,13 +806,17 @@ impl Run<'_> {
         if matches!(data, StepData::Load) {
             return self.shared.load(&node.shared_inputs);
         }
-        if let Action::Call(call) = &node.action {
+        if let Action::Call(call) = &node.action
+            && !call.asynchronous()
+        {
             return self.invoke_child(node, call, data);
         }
         let report = self.report;
         let stack = calls::stack_value(&self.stack);
         let arguments = if self.debugging {
             match (&node.action, &data) {
+                (_, StepData::Spawn(Ok(args))) => Some(debug::preview(args)),
+                (_, StepData::Task(Ok(id))) => Some(debug::preview(id)),
                 (Action::If { .. }, StepData::Branch(_, args))
                 | (Action::Variable(_), StepData::Variable(_, args)) => args.clone(),
                 (Action::Flow(_), StepData::Tool(Ok(args))) => {
@@ -826,6 +857,24 @@ impl Run<'_> {
             report(event)
         };
         match (&node.action, data) {
+            (Action::Call(call), StepData::Spawn(args)) if call.asynchronous() => {
+                self.seq += 1;
+                let step = Step::new(self.seq, 1, "spawn", &emit);
+                let tasks = self.tasks.ok_or("任务管理器不可用。")?;
+                let name = tasks.name(&call.macro_id)?;
+                step.show("running", name)?;
+                let result = args.and_then(|args| {
+                    tasks.spawn(
+                        &call.macro_id,
+                        args,
+                        &call.save_as,
+                        call.detached,
+                        self.stop,
+                    )
+                });
+                tasks::report(step, name, result, !call.save_as.is_empty())
+            }
+            (Action::Task(task), StepData::Task(id)) => task.run(self, id, &emit),
             (Action::Break | Action::Continue, StepData::Jump) => {
                 self.seq += 1;
                 let (name, label) = if matches!(node.action, Action::Break) {

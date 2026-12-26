@@ -3,14 +3,19 @@ import {request,runtimeEvents} from '../protocol.js'
 import {role,find,detail,confirmAction,notify,tool} from '../ai/controls.js'
 import {editor,button,dialog,setCatalog,validate,macroTools,callSnapshot} from './steps.js'
 import {editTriggers} from './triggers.js'
+import {taskPanel} from './tasks.js'
 import {side,openSide,sideContext,selectPanel,revealGroup,dismissOverlay} from '../views/sidebars.js'
 
 const tree=find('.ml-tree'),canvas=find('.mc-canvas'),steps=find('.mc-steps')
 const status=role('macro-status'),prompt=find('.mc-prompt'),log=find('.mc-log')
 const stackBar=role('macro-debug-stack')
 const visible=()=>document.body.classList.contains('macro-mode')
-let uuid,edit,library,revision,active,picker,isClosing
+let uuid,edit,library,revision,active,picker,isClosing,tasks
 const folded=new Set(),jobs=new Map(),records=new WeakMap(),rowsByItem=new Map()
+// Independent runs can share a macro ID with each other and with the editor.
+const background=new Map()
+const allJobs=()=>[...jobs.values(),...background.values()]
+const byId=id=>jobs.get(id)||background.get(id)
 const logLimit=256
 let version=0,saved=0,writing,timer,saveError=''
 let monitoring={errors:{},pending:[]}
@@ -168,8 +173,8 @@ function changed(item=active){
   if(!running(item)&&records.delete(item)&&item===active)showRecord()
 }
 export async function flushMacros(){
-  if(jobs.size){
-    const done=Promise.all([...jobs.values()].map(job=>job.done))
+  if(jobs.size||background.size){
+    const done=Promise.all(allJobs().map(job=>job.done))
     stopAll()
     await Promise.race([done,new Promise(resolve=>setTimeout(resolve,3500))])
   }
@@ -213,8 +218,9 @@ function actions(){
   const blocked=!run?.debug||run.stopping||run.approval||run.pending
   role('macro-debug-pause').hidden=!run?.debug||paused(run)
   role('macro-debug-pause').disabled=!!blocked||run.debug.state!=='running'
-  const calling=paused(run)&&(run.debug.stack?.length?childStep(run,run.debug)?.kind:
-    steps.querySelector('[data-debug-paused]')?.dataset.kind)==='call'
+  const currentStep=paused(run)&&(run.debug.stack?.length?childStep(run,run.debug):
+    steps.querySelector('[data-debug-paused]')?.dataset)
+  const calling=currentStep?.kind==='call'&&currentStep.mode!=='async'
   role('macro-debug-step').lastChild.textContent=calling?'单步进入':'单步'
   for(const name of ['macro-debug-continue','macro-debug-step','macro-debug-over']){
     role(name).hidden=!paused(run)||name==='macro-debug-over'&&!calling
@@ -418,11 +424,10 @@ function render(){
 }
 
 function liveButton(){
-  const live=role('macro-live'),all=role('macro-stop-all')
+  const live=role('macro-live')
   const list=[...jobs.values()]
-  live.hidden=all.hidden=!list.length
+  live.hidden=!list.length
   if(!list.length)return
-  all.disabled=list.every(job=>job.stopping)
   // Cycle through running macros, starting with any pending decisions.
   list.sort((a,b)=>Number(!!b.approval)-Number(!!a.approval))
   const current=visible()?running():null
@@ -436,8 +441,10 @@ function liveButton(){
   live.onclick=()=>select(next.item,true)
 }
 function refreshJobs(...changed){
-  for(const job of changed)markRun(job.item)
-  actions()
+  tasks.update(...changed)
+  const roots=changed.filter(job=>job.item)
+  for(const job of roots)markRun(job.item)
+  if(roots.length)actions()
 }
 function setState(state,text){
   status.dataset.state=state
@@ -449,6 +456,9 @@ function setState(state,text){
 function permission(job){
   prompt.replaceChildren()
   if(!job?.approval||job.stopping)return
+  prompt.append(...consent(job,'macro'))
+}
+function consent(job,prefix){
   const data=job.approval
   const {id,ticket,preview,step}=data
   const buttons=h('div','mc-consent')
@@ -457,24 +467,27 @@ function permission(job){
     if(job.approval!==data||job.stopping||job.deciding)return
     job.deciding=true
     buttons.inert=true
+    if(job.item&&job.item===active)permission(job)
+    tasks.update(job)
     try{await request('macro.decide',{id,ticket,decision})}
     catch(error){
       if(job.approval!==data)return
       job.deciding=false
-      if(job.item===active)permission(job)
-      notify(detail(error))
+      if(job.item&&job.item===active)permission(job)
+      tasks.update(job)
+      tasks.warn(detail(error))
     }
   }
-  buttons.append(button('macro-deny','拒绝',()=>decide('deny')))
-  if(data.rememberable&&!job.pick)buttons.append(button('macro-allow','本次运行允许此工具',()=>decide('chat')))
-  const once=button('macro-once','允许一次',()=>decide('once'))
+  buttons.append(button(prefix+'-deny','拒绝',()=>decide('deny')))
+  if(data.rememberable&&!job.pick)buttons.append(button(prefix+'-allow','本次运行允许此工具',()=>decide('chat')))
+  const once=button(prefix+'-once','允许一次',()=>decide('once'))
   once.className='primary'
   buttons.append(once)
-  prompt.replaceChildren(h('strong','',stackPath(job,data.stack)+' · 请确认操作 · '+step.name),
-    h('pre','',[step.input,preview].filter(Boolean).join('\n')),buttons)
+  return [h('strong','',stackPath(job,data.stack)+' · 请确认操作 · '+step.name),
+    h('pre','',[step.input,preview].filter(Boolean).join('\n')),buttons]
 }
 function stackPath(job,stack=[]){
-  return [job.item.name,...stack.map(frame=>frame.name)].join(' › ')
+  return [job.item?.name??job.name,...stack.map(frame=>frame.name)].join(' › ')
 }
 function childStep(job,{stack,nodeId}){
   return job.children?.get(stack?.at(-1)?.macroId)?.get(nodeId)
@@ -516,7 +529,7 @@ function showStep({nodeId,step,result,stack,child},scroll,debug){
   row.dataset.state=step.state
   const name=info?.action==='variable'&&step.output&&['running','success'].includes(step.state)?step.output:step.name==='list_windows'?'列出窗口':
     info&&step.name===info.probeName?info.probeTitle:(nested?child?.title:target?.querySelector('strong')?.textContent)||step.name
-  const call=step.name==='call'&&['running','success'].includes(step.state)
+  const call=['call','spawn'].includes(step.name)&&['running','success'].includes(step.state)
   const label=call?name+' · '+step.output:name
   const title=nested?[...stack.map(frame=>frame.name),label].join(' › '):label
   const text=({approval:'等待授权',running:'执行中',success:'已完成',denied:'已拒绝',error:'失败',stopped:'已停止'})[step.state]||'准备执行'
@@ -534,7 +547,8 @@ function showStep({nodeId,step,result,stack,child},scroll,debug){
     const value=h('span','',String(output))
     value.dataset.role='macro-result'
     const returned=(call||step.name==='return')&&step.state==='success'
-    row.append(h('pre','',returned?h('span','','返回值　'):debug?h('span','','结果　'):null,value))
+    const prefix=returned?(step.name==='spawn'?'任务 ID':'返回值'):debug?'结果':''
+    row.append(h('pre','',prefix?h('span','',prefix+'　'):null,value))
   }
   return title+' · '+text
 }
@@ -614,7 +628,7 @@ function showRecord(){
   log.scrollTop=log.scrollHeight
 }
 function update(data){
-  const job=jobs.get(data.id)
+  const job=byId(data.id)
   if(!job)return
   const {nodeId,step,result,ticket}=data
   if(data.windows&&job.pick){
@@ -624,10 +638,11 @@ function update(data){
   if(ticket||job.approval){
     job.approval=ticket?data:null
     job.deciding=false
-    if(job.item===active)permission(job)
+    if(job.item&&job.item===active)permission(job)
+    if(ticket&&job.parentId&&!job.stopping)tasks.alert(job)
     refreshJobs(job)
   }
-  if(job.pick)return
+  if(job.pick||job.parentId)return
   const event={nodeId,step,result,stack:data.stack,child:childStep(job,data)}
   job.current=event
   job.events.set(step.seq,event)
@@ -645,7 +660,8 @@ function update(data){
   }
 }
 function complete(job,error,stopped=false,{ms,returned,returnValue}={}){
-  if(!jobs.delete(job.id))return
+  const runs=job.parentId?background:jobs
+  if(!runs.delete(job.id))return
   job.approval=null
   job.stopping=false
   if(job.pick){
@@ -653,29 +669,31 @@ function complete(job,error,stopped=false,{ms,returned,returnValue}={}){
     job.resolve(error||stopped?null:job.windows)
     if(error&&!stopped)notify(error)
   }else{
+    job.state=stopped?'stopped':error?'error':'success'
+    tasks.finish(job,{error,ms,returned,returnValue})
+    job.resolve()
+    if(job.parentId)return refreshJobs(job)
     if(stopped||error){
       for(const event of job.events.values()){
         if(['running','approval','queued'].includes(event.step.state))event.step={...event.step,state:stopped?'stopped':'error'}
       }
     }
     job.expanded=!!job.events.size
-    job.state=stopped?'stopped':error?'error':'success'
     delete job.children
     delete job.current
     const result=returned?'已返回 '+returnValue+' · ':''
     job.message=(stopped?'已停止':error||'运行完成 · '+result+ms+' ms')+(job.truncated?' · 仅保留最近 '+logLimit+' 条记录':'')
     if(job.trigger&&error&&!stopped&&(!visible()||job.item!==active))notify(job.item.name+' · '+error)
-    job.resolve()
   }
   if(job.item===active)showRecord()
   refreshJobs(job)
 }
 function stop(job){
-  if(!job||job.stopping)return
+  if(!job||job.stopping||!byId(job.id))return
   cancel([job],'macro.stop',{id:job.id})
 }
 function stopAll(){
-  cancel([...jobs.values()].filter(job=>!job.stopping),'macro.stopAll',{})
+  cancel(allJobs().filter(job=>!job.stopping),'macro.stopAll',{})
 }
 function cancel(targets,method,params){
   if(!targets.length)return
@@ -684,13 +702,22 @@ function cancel(targets,method,params){
   refreshJobs(...targets)
   if(!targets.some(job=>job.started))return
   request(method,params).catch(error=>{
-    const remaining=targets.filter(job=>jobs.has(job.id))
+    const remaining=targets.filter(job=>byId(job.id))
     if(!remaining.length)return
     for(const job of remaining)job.stopping=false
     if(remaining.includes(running()))showRecord()
     refreshJobs(...remaining)
-    notify(detail(error))
+    tasks.warn(detail(error))
   })
+}
+function startedTask(data){
+  if(byId(data.id))return
+  let resolve
+  const done=new Promise(r=>resolve=r)
+  const job={...data,started:true,done,resolve}
+  background.set(job.id,job)
+  refreshJobs(job)
+  if(isClosing())stop(job)
 }
 function start(pick=false,item=active,trigger=null,debug=false){
   if(isClosing()||running(item)||(pick&&picker))return
@@ -747,6 +774,7 @@ export function initMacros(config){
   const pickers={pickWindow}
   if(navigator.platform.startsWith('Win'))pickers.pickImage=()=>request('macro.image').catch(error=>{notify(detail(error))})
   edit=editor({uuid,change:changed,render,pickers})
+  tasks=taskPanel({allJobs,stop,stopAll,consent})
   role('macro-stop-all').onclick=stopAll
   role('macro-pause').onclick=()=>setPaused(true)
   role('macro-resume').onclick=()=>setPaused(false)
@@ -802,10 +830,11 @@ export function initMacros(config){
     const job=jobs.get(detail.id)
     if(job)job.shortcut=detail.enabled?'Esc 停止当前 · Ctrl + Alt + End 全部急停':'全局快捷键不可用 · 返回工作台按 Esc'
   })
+  runtimeEvents.addEventListener('macro.task',({detail})=>startedTask(detail))
   runtimeEvents.addEventListener('macro.step',({detail})=>update(detail))
   runtimeEvents.addEventListener('macro.debug',({detail})=>debugUpdate(detail))
   runtimeEvents.addEventListener('macro.done',({detail})=>{
-    const job=jobs.get(detail.id)
+    const job=byId(detail.id)
     if(job)complete(job,detail.error,detail.cancelled,detail)
   })
 }
