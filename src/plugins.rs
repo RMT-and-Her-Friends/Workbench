@@ -14,6 +14,63 @@ use std::{
     sync::Arc,
 };
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, serde::Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Instance {
+    #[default]
+    Shared,
+    Isolated,
+    Exclusive,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ServicePolicy {
+    #[serde(default)]
+    pub instance: Instance,
+    pub concurrency: Option<std::num::NonZeroUsize>,
+}
+
+fn service_policies(
+    settings: &Value,
+    launches: &mut Vec<(String, Launch)>,
+    warnings: &mut Vec<String>,
+) {
+    let Some(services) = settings.get("services") else {
+        return;
+    };
+    let Some(map) = services.as_object() else {
+        warnings.push("services 应按 MCP 服务名声明实例策略，已停用此插件的服务。".into());
+        launches.clear();
+        return;
+    };
+    for key in map.keys() {
+        if !launches.iter().any(|(name, _)| name == key) {
+            warnings.push(format!("实例策略引用了不可用的服务「{key}」。"));
+        }
+    }
+    launches.retain_mut(|(name, launch)| {
+        let Some(value) = map.get(name) else {
+            return true;
+        };
+        // Never silently share a service whose isolation declaration is invalid.
+        if value.is_object()
+            && !value.get("concurrency").is_some_and(Value::is_null)
+            && let Ok(policy) = serde_json::from_value::<ServicePolicy>(value.clone())
+            && policy
+                .concurrency
+                .is_none_or(|n| n.get() <= tokio::sync::Semaphore::MAX_PERMITS)
+        {
+            launch.policy = policy;
+            return true;
+        }
+        warnings.push(format!(
+            "服务「{name}」实例策略无效，已停用。请检查 instance 和 concurrency。"
+        ));
+        false
+    });
+}
+
 const SCHEMA: &str = "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json";
 const BUNDLED: &[&str] = &[
     "rmt-basic",
@@ -253,10 +310,13 @@ impl Plugin {
                 warnings.push("预装工具包的服务或程序路径不匹配。".into());
             }
         }
-        let macro_tools = doc
+        let settings = doc
             .get("extensions")
             .and_then(|v| v.get("local.rmt.workbench"))
-            .and_then(|v| v.get("tools"))
+            .unwrap_or(&Value::Null);
+        service_policies(settings, &mut launches, &mut warnings);
+        let macro_tools = settings
+            .get("tools")
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
@@ -460,6 +520,44 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_settings_are_local_to_each_mcp_key_and_fail_closed() {
+        let mut launches = ["a", "b", "c", "d", "e", "f", "g", "h"]
+            .into_iter()
+            .map(|name| {
+                (
+                    name.to_owned(),
+                    serde_json::from_value::<Launch>(json!({"command":"test"})).unwrap(),
+                )
+            })
+            .collect();
+        let mut warnings = vec![];
+        service_policies(
+            &json!({"services":{
+                "a":{"instance":"isolated","concurrency":3},
+                "b":{"instance":"exclusive"},
+                "c":{"concurrency":1},
+                "e":{"instance":"private"},
+                "f":{"concurrency":0},
+                "g":{"concurrency":null},
+                "h":{"concurency":3},
+                "missing":{"instance":"shared"}
+            }}),
+            &mut launches,
+            &mut warnings,
+        );
+        assert_eq!(warnings.len(), 5);
+        assert_eq!(launches.len(), 4);
+        assert_eq!(launches[0].1.policy.instance, Instance::Isolated);
+        assert_eq!(launches[0].1.policy.concurrency.unwrap().get(), 3);
+        assert_eq!(launches[1].1.policy.instance, Instance::Exclusive);
+        assert_eq!(launches[2].1.policy.instance, Instance::Shared);
+        assert_eq!(launches[2].1.policy.concurrency.unwrap().get(), 1);
+        assert_eq!(launches[3].1.policy, ServicePolicy::default());
+        service_policies(&json!({"services":[]}), &mut launches, &mut warnings);
+        assert!(launches.is_empty());
+    }
 
     #[test]
     fn standard_manifest_only() {

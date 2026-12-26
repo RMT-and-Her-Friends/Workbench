@@ -211,6 +211,11 @@ sideSearch.oninput = filterSideTools
 sideManage.onclick = () => { dismissOverlay(); manage.click() }
 sideRefresh.onclick = () => refresh.click()
 
+function servicePolicy(s) {
+  const mode = s.instance === 'isolated' ? '独立 · 按需启动' : s.instance === 'exclusive' ? '独占' : '共享'
+  return s.concurrency ? mode + ' · 并发上限 ' + s.concurrency : mode
+}
+
 function renderSidePlugins(plugins,warnings) {
   const list = find('#side-plugin-list')
   const opened = new Set([...list.querySelectorAll('details[open]')].map(el=>el.dataset.name))
@@ -225,7 +230,7 @@ function renderSidePlugins(plugins,warnings) {
     const header = h('summary','',icon('down'),h('span','',p.displayName || p.name),status)
     const info = h('div','side-info',h('div','',[p.name,p.version].filter(Boolean).join(' · ')))
     if (p.description) info.append(h('div','',p.description))
-    for (const s of services) info.append(h('div','',s.id+' · '+(s.online ? s.count+' 个工具' : s.error || '离线')))
+    for (const s of services) info.append(h('div','',s.id+' · '+servicePolicy(s)+' · '+(s.online ? s.count+' 个工具' : s.error || '离线')))
     for (const detail of p.warnings) info.append(h('div','',detail))
     if (p.skills.length) info.append(h('div','',p.skills.map(s=>s.command).join('、')))
     const group = h('details','',header,info)
@@ -258,11 +263,11 @@ function serverList() {
   const online = servers.filter(s => s.online).length
   const offline = online < servers.length
   serversView.dataset.offline = String(offline)
-  serversView.querySelector('summary span').textContent = servers.length ? online + '/' + servers.length + ' 在线' : '暂无服务'
+  serversView.querySelector('summary span').textContent = servers.length ? online + '/' + servers.length + ' 可用' : '暂无服务'
   refresh.querySelector('span').textContent = refresh.disabled ? '正在刷新…' : offline ? '刷新并重连' : '刷新列表'
   find('.server-list').replaceChildren(...servers.map(s => {
     const name = h('bdi','',s.name || s.id)
-    const meta = [s.external ? '外部' : '', s.id !== name.textContent ? s.id : '', s.version].filter(Boolean)
+    const meta = [s.external ? '外部' : '', s.id !== name.textContent ? s.id : '', s.version, servicePolicy(s)].filter(Boolean)
     const row = h('div','server-row',name,h('span','',meta.join(' · ')),h('small','',s.online ? s.count + ' 个工具' : '离线'))
     row.dataset.role = 'tool-server'
     row.dataset.server = s.id

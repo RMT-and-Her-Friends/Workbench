@@ -1,7 +1,10 @@
 //! Native scheduling stays on the IPC thread, including the Windows message
 //! queue. Only detection runs on a worker. Never queue input behind a busy run.
 use super::{hotkeys::Hotkeys, key};
-use crate::{macro_engine::Detector, mcp::Registry};
+use crate::{
+    macro_engine::Detector,
+    mcp::{Monitor, Registry},
+};
 use rmt_workbench::storage;
 use serde_json::{Value, json};
 use std::{
@@ -141,6 +144,7 @@ pub(super) fn bindings(lib: &Value) -> Result<Vec<Binding>, String> {
 }
 
 struct Watch {
+    monitor: Monitor,
     binding: Binding,
     next: Instant,
     last_day: Option<u32>,
@@ -163,6 +167,7 @@ impl Watch {
             _ => {}
         }
         Self {
+            monitor: Monitor::default(),
             binding,
             next,
             last_day,
@@ -210,6 +215,7 @@ impl Watch {
         self.next = Instant::now() + interval;
         match result {
             Err(message) => {
+                self.monitor = Monitor::default();
                 self.error = Some(message);
                 self.baseline = None;
                 false
@@ -234,8 +240,13 @@ struct Sample {
 }
 
 impl Sample {
-    fn start(id: String, node: &Value, registry: &Arc<Registry>) -> Result<Self, String> {
-        let detector = Detector::new(node, registry.monitor_entries(node))?;
+    fn start(
+        id: String,
+        node: &Value,
+        registry: &Arc<Registry>,
+        monitor: &mut Monitor,
+    ) -> Result<Self, String> {
+        let detector = Detector::new(node, registry.monitor_entries(node, monitor))?;
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         let worker = thread::Builder::new()
@@ -332,6 +343,7 @@ impl Scheduler {
         self.offer = None;
         self.cancel_sample();
         for watch in &mut self.watches {
+            watch.monitor = Monitor::default();
             watch.error = None;
             watch.baseline = None;
             if let Source::Hotkey(name) = &watch.binding.source {
@@ -440,7 +452,8 @@ impl Scheduler {
                     let Source::Poll { node, .. } = &w.binding.source else {
                         return Err(INVALID.into());
                     };
-                    let current = Detector::new(node, registry.monitor_entries(node))?;
+                    let current =
+                        Detector::new(node, registry.monitor_entries(node, &mut w.monitor))?;
                     if source != current.source {
                         return Err("服务连接已变化，正在重新检测。".into());
                     }
@@ -464,7 +477,7 @@ impl Scheduler {
                 .min_by_key(|w| w.next)
             && let Source::Poll { node, .. } = &w.binding.source
         {
-            match Sample::start(w.binding.id.clone(), node, registry) {
+            match Sample::start(w.binding.id.clone(), node, registry, &mut w.monitor) {
                 Ok(s) => self.sample = Some(s),
                 Err(message) => {
                     let changed = w.error.as_ref() != Some(&message);

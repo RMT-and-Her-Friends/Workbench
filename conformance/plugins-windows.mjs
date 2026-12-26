@@ -1,7 +1,7 @@
 // Full local plugin lifecycle with a real WebView, a loopback model and a disposable stdio service.
 import assert from 'node:assert/strict'
 import {once} from 'node:events'
-import {readFileSync} from 'node:fs'
+import {existsSync, readFileSync} from 'node:fs'
 import {mkdir, mkdtemp, readdir, rm, writeFile} from 'node:fs/promises'
 import {createServer} from 'node:http'
 import os from 'node:os'
@@ -13,7 +13,9 @@ async function fixture() {
   const {createInterface} = await import('node:readline')
   const {LOG, PLUGIN_ROOT, PLUGIN_DATA} = process.env
   const log = record => appendFileSync(LOG, JSON.stringify(record) + '\n')
-  log({cwd:process.cwd(), root:PLUGIN_ROOT, data:PLUGIN_DATA, arg:process.argv[2], env:process.env.PROBE})
+  const instance = process.env.TRACE_INSTANCE ? process.env.PLUGIN_INSTANCE_ID : undefined
+  log({cwd:process.cwd(), root:PLUGIN_ROOT, data:PLUGIN_DATA, arg:process.argv[2], env:process.env.PROBE,
+    instance, dir:instance && process.env.PLUGIN_INSTANCE_DATA})
   if (!statSync(PLUGIN_DATA).isDirectory()) throw Error('Missing PLUGIN_DATA')
   for await (const line of createInterface({input:process.stdin})) {
     const {id, method, params} = JSON.parse(line)
@@ -27,7 +29,7 @@ async function fixture() {
       inputSchema:{type:'object',properties:{text:{type:'string'}},required:['text'],additionalProperties:false}
     }))
     if (method === 'tools/call') {
-      log({name:params.name, args:params.arguments})
+      log({name:params.name, args:params.arguments, instance})
       result = {content:[{type:'text',text:params.arguments.text}],structuredContent:params.arguments}
     }
     process.stdout.write(JSON.stringify({jsonrpc:'2.0',id,result})+'\n')
@@ -274,6 +276,48 @@ try {
   assert.equal((await app.close()).code,0)
   app = undefined
   console.log('PASS compact history, remembered plugin, stable data path, live disable without replay')
+
+  // Switch to a separate service key so the previous explicit denial remains intact.
+  await writeFile(path.join(root,'plugin.json'),JSON.stringify({
+    $schema:schema+'plugin.schema.json',name:'demo',version:'1.2.0',
+    extensions:{'local.rmt.workbench':{
+      services:{separate:{instance:'isolated',concurrency:1}},
+      tools:{'separate/echo':{macro:true}}
+    }}
+  }))
+  await writeFile(path.join(root,'mcp.json'),JSON.stringify({$schema:schema+'mcp.schema.json',mcpServers:{
+    separate:{type:'stdio',command:'node',args:['server.mjs'],env:{LOG:journal,TRACE_INSTANCE:'1'}}
+  }}))
+  const steps = ['第一步','第二步'].map((text,i)=>({
+    id:'step'+i,kind:'tool',plugin:'demo',server:'demo/separate',rawName:'echo',args:{text}
+  }))
+  await mkdir(path.join(home,'macros'),{recursive:true})
+  await writeFile(path.join(home,'macros','library.json'),JSON.stringify({version:1,items:[
+    {id:'separate',kind:'macro',parent:null,name:'独立实例',steps}
+  ]}))
+  app = await launch({home,port})
+  await plugins()
+  await click('trust isolated service',plugin('enable'))
+  await wait('isolated service policy visible',`${element('[data-server="demo/separate"]')}?.textContent.includes('独立 · 按需启动 · 并发上限 1')`)
+  await click('external',echoBox)
+  await hide()
+  await send('独立对话')
+  await click('allow-once')
+  await complete('已回显独立对话')
+  await click('open isolated macro','[data-macro-id="separate"]')
+  for (let i=0;i<2;i++) {
+    await click('macro-run')
+    await click('macro-allow')
+    await wait('macro completed',element(role('macro-status'))+'.dataset.state==="success"')
+  }
+  const trace = events().filter(e=>e.instance)
+  const starts = trace.filter(e=>e.dir)
+  assert.equal(starts.length,4,'one discovery, one AI turn and two macro runs')
+  assert.equal(new Set(starts.map(e=>e.instance)).size,4)
+  const calls = trace.filter(e=>e.name)
+  assert.deepEqual(calls.map(e=>e.instance),[1,2,2,3,3].map(i=>starts[i].instance))
+  await until('isolated services released',()=>starts.every(e=>!existsSync(e.dir)))
+  console.log('PASS isolated MCP service discovery, AI turn, two macro runs and instance cleanup')
 } finally {
   provider.close()
   provider.closeAllConnections()

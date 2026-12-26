@@ -403,6 +403,10 @@ fn spawn(job: &OwnedHandle, action: &Action) -> io::Result<(OwnedHandle, PipeRea
 mod tests {
     use super::*;
 
+    // The runner's TEMP may contain an 8.3 alias. These commands only need a
+    // readable local directory, so use the package's absolute source path.
+    const TEST_CWD: &str = env!("CARGO_MANIFEST_DIR");
+
     fn args(cwd: &str, command: &str) -> String {
         json!({"cwd":cwd,"command":command}).to_string()
     }
@@ -435,6 +439,7 @@ mod tests {
             r"\\?\C:\temp",
             r"C:\Work\..",
             r"C:\Work\.ssh",
+            r"C:\Users\RUNNER~1\AppData\Local\Temp",
         ] {
             assert!(prepare("run_command", &args(path, "pwd")).is_err());
         }
@@ -463,11 +468,10 @@ mod tests {
 
     #[test]
     fn powershell_captures_utf8_and_nonzero_exit_without_merging_streams() {
-        let cwd = env::temp_dir();
         let action = prepare(
             "run_command",
             &args(
-                &cwd.to_string_lossy(),
+                TEST_CWD,
                 "[Console]::Out.Write('中文'); [Console]::Error.Write('提示'); exit 7",
             ),
         )
@@ -483,12 +487,7 @@ mod tests {
 
     #[test]
     fn cancellation_interrupts_a_silent_command() {
-        let cwd = env::temp_dir();
-        let action = prepare(
-            "run_command",
-            &args(&cwd.to_string_lossy(), "Start-Sleep -Seconds 30"),
-        )
-        .unwrap();
+        let action = prepare("run_command", &args(TEST_CWD, "Start-Sleep -Seconds 30")).unwrap();
         let cancel = AtomicBool::new(false);
         let start = Instant::now();
         std::thread::scope(|scope| {
@@ -508,11 +507,10 @@ mod tests {
             System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE},
         };
 
-        let cwd = env::temp_dir();
         let command = r#"$child = Start-Process -FilePath "$PSHOME\powershell.exe" -NoNewWindow -PassThru -ArgumentList '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 30'
 [Console]::Error.Write(('x' * 65536))
 [Console]::Out.Write($child.Id)"#;
-        let action = prepare("run_command", &args(&cwd.to_string_lossy(), command)).unwrap();
+        let action = prepare("run_command", &args(TEST_CWD, command)).unwrap();
         let result = action.execute(&AtomicBool::new(false)).unwrap();
         assert_eq!(result["exit_code"], 0);
         assert_eq!(result["stderr_bytes"], 65536);

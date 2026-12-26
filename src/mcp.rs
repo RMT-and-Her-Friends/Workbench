@@ -1,6 +1,11 @@
 //! Workbench MCP client. Only the host decides what a selected tool may do.
+#[cfg(test)]
+mod instance_tests;
+mod instances;
 use crate::permissions::{self, Book};
-use crate::plugins::{self, Catalog, Change};
+use crate::plugins::{self, Catalog, Change, Instance, ServicePolicy};
+pub(crate) use instances::Monitor;
+use instances::{Binding, Endpoint, InstanceData};
 use rmcp::{
     ClientHandler, RoleClient, ServiceExt,
     model::{CallToolRequestParams, CallToolResult, PaginatedRequestParams, Tool},
@@ -46,6 +51,8 @@ pub(crate) struct Launch {
     pub(crate) env: BTreeMap<String, String>,
     #[serde(skip)]
     pub(crate) cwd: Option<PathBuf>,
+    #[serde(skip)]
+    pub(crate) policy: ServicePolicy,
 }
 fn valid_id(name: &str) -> bool {
     !name.is_empty()
@@ -71,12 +78,15 @@ fn external_name(id: &str, raw: &str) -> String {
 
 struct Observer {
     dirty: Arc<AtomicBool>,
-    wake: mpsc::SyncSender<()>,
+    wake: Option<mpsc::SyncSender<()>>,
+    _data: InstanceData,
 }
 impl ClientHandler for Observer {
     async fn on_tool_list_changed(&self, _: NotificationContext<RoleClient>) {
         self.dirty.store(true, Ordering::Release);
-        let _ = self.wake.try_send(());
+        if let Some(wake) = &self.wake {
+            let _ = wake.try_send(());
+        }
     }
 }
 struct Connection {
@@ -93,6 +103,7 @@ impl Connection {
 #[derive(Default, Clone)]
 struct State {
     connection: Option<Arc<Connection>>,
+    version: Option<String>,
     tools: Vec<Value>,
     error: String,
 }
@@ -104,8 +115,11 @@ struct Server {
     external: bool,
     launch: Launch,
     wake: mpsc::SyncSender<()>,
-    sync: tokio::sync::Mutex<()>,
-    state: Mutex<State>,
+    runtime: PathBuf,
+    catalog: Arc<Endpoint>,
+    private: Mutex<BTreeMap<String, Arc<Endpoint>>>,
+    owners: Arc<tokio::sync::Semaphore>,
+    retired: AtomicBool,
 }
 pub(crate) fn window_session() -> Result<&'static str, String> {
     static SESSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
@@ -117,7 +131,10 @@ pub(crate) fn window_session() -> Result<&'static str, String> {
 
 impl Server {
     fn state(&self) -> State {
-        self.state.lock().unwrap().clone()
+        self.catalog.state.lock().unwrap().clone()
+    }
+    fn has_tool(&self, expected: &Value) -> bool {
+        self.catalog.state.lock().unwrap().tools.contains(expected)
     }
     async fn connect(&self) -> Result<Arc<Connection>, String> {
         let launch = &self.launch;
@@ -157,6 +174,9 @@ impl Server {
             }
         }
         cmd.envs(&launch.env);
+        let data = InstanceData::create(&self.runtime)?;
+        cmd.env("PLUGIN_INSTANCE_ID", &data.id)
+            .env("PLUGIN_INSTANCE_DATA", &data.dir);
         if !self.external && matches!(self.id.as_str(), "desktop" | "input" | "vision" | "ocr") {
             // Share opaque window IDs across our preinstalled packages only.
             // No handles, window titles or pixel buffers travel via the environment.
@@ -184,7 +204,8 @@ impl Server {
         let dirty = Arc::new(AtomicBool::new(false));
         let service = Observer {
             dirty: dirty.clone(),
-            wake: self.wake.clone(),
+            wake: (launch.policy.instance != Instance::Isolated).then(|| self.wake.clone()),
+            _data: data,
         }
         .serve(transport)
         .await
@@ -279,10 +300,26 @@ impl Server {
         }
         Err("工具列表分页过多。".into())
     }
-    async fn refresh(&self, force: bool) -> Result<State, String> {
-        let _guard = self.sync.lock().await;
-        let current = self.state();
+    async fn refresh(&self, endpoint: &Endpoint, force: bool) -> Result<State, String> {
+        let _guard = endpoint.sync.lock().await;
+        if self.retired.load(Ordering::Acquire) {
+            return Err(CHANGED.into());
+        }
+        let current = endpoint.state.lock().unwrap().clone();
+        let isolated = self.launch.policy.instance == Instance::Isolated;
+        let discovery = isolated && std::ptr::eq(endpoint, self.catalog.as_ref());
+        // Discovery never pins a second, idle process for isolated services.
+        if discovery && !force && current.version.is_some() {
+            return Ok(current);
+        }
         let live = current.connection.as_ref().filter(|c| !c.closed());
+        if isolated
+            && !discovery
+            && live.is_none()
+            && (current.connection.is_some() || !current.error.is_empty())
+        {
+            return Err("独立服务已断开，本次运行的状态已失效。".into());
+        }
         if !force && live.is_some_and(|c| !c.dirty.load(Ordering::Acquire)) {
             return Ok(current);
         }
@@ -293,14 +330,15 @@ impl Server {
             };
             let tools = self.list(&connection).await?;
             Ok::<State, String>(State {
-                connection: Some(connection),
+                version: Some(connection.version.clone()),
+                connection: (!discovery).then_some(connection),
                 tools,
                 error: String::new(),
             })
         })
         .await
         .unwrap_or_else(|_| Err("连接工具包超时。".into()));
-        *self.state.lock().unwrap() = match &result {
+        *endpoint.state.lock().unwrap() = match &result {
             Ok(state) => state.clone(),
             Err(error) => State {
                 error: error.clone(),
@@ -311,14 +349,53 @@ impl Server {
     }
     async fn invoke(
         &self,
+        binding: &Binding,
         expected: &Value,
         args: Arguments,
         cancelled: &AtomicBool,
-        check: impl FnOnce() -> Result<(), String>,
+        check: impl Fn() -> Result<(), String>,
     ) -> Result<Value, String> {
+        // Keep the pending acquire pinned across cancellation checks so the
+        // semaphore's FIFO order survives polling. Never dispatch stale work.
+        let mut poll = tokio::time::interval(Duration::from_millis(25));
+        let mut stop = std::pin::pin!(async {
+            loop {
+                if cancelled.load(Ordering::Acquire) {
+                    break "已取消";
+                }
+                if self.retired.load(Ordering::Acquire) {
+                    break CHANGED;
+                }
+                poll.tick().await;
+            }
+        });
+        let endpoint = tokio::select! {
+            biased;
+            error = &mut stop => return Err(error.into()),
+            result = timeout(CALL_LIMIT, binding.endpoint(self)) =>
+                result.map_err(|_| "等待独占服务超时。")??,
+        };
+        let prepare = async {
+            let permit = match &endpoint.calls {
+                Some(calls) => Some(
+                    timeout(CALL_LIMIT, calls.acquire())
+                        .await
+                        .map_err(|_| "等待服务并发空位超时。")?
+                        .map_err(|_| CHANGED)?,
+                ),
+                None => None,
+            };
+            check()?;
+            let snapshot = self.refresh(&endpoint, false).await?;
+            Ok::<_, String>((permit, snapshot))
+        };
         // Reconnect only before a call. A broken response never causes the
         // corresponding write, command or physical input to be repeated.
-        let snapshot = self.refresh(false).await?;
+        let (_permit, snapshot) = tokio::select! {
+            biased;
+            error = &mut stop => return Err(error.into()),
+            result = prepare => result?,
+        };
         if !snapshot.tools.contains(expected) {
             return Err(CHANGED.into());
         }
@@ -354,21 +431,21 @@ impl Server {
             None
         };
         let params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
-        let call = session.service.call_tool(params);
-        tokio::pin!(call);
-        let mut poll = tokio::time::interval(Duration::from_millis(25));
-        // Dropping the SDK request issues notifications/cancelled.
-        let result = timeout(CALL_LIMIT, async {
-            loop {
-                tokio::select! {
-                    result=&mut call =>break result.map_err(|_|DISCONNECTED.to_string()),
-                    _=poll.tick()=> if cancelled.load(Ordering::Acquire){break Err("已取消".into())}
-                }
-            }
-        })
-        .await
-        .map_err(|_| "工具调用超时，已请求取消。")??;
-        decode(result, self.external, name)
+        // The SDK cancels the request when dropped. An exclusive device may
+        // ignore that notification, so don't hand that same connection to the
+        // next owner after an interrupted call. Never tear down other callers'
+        // shared connections on cancellation.
+        let result = tokio::select! {
+            biased;
+            error = &mut stop => Err(error),
+            result = timeout(CALL_LIMIT, session.service.call_tool(params)) =>
+                result.map_err(|_| "工具调用超时，已请求取消。")
+                    .and_then(|response| response.map_err(|_| DISCONNECTED)),
+        };
+        if result.is_err() && self.launch.policy.instance == Instance::Exclusive {
+            session.service.cancellation_token().cancel();
+        }
+        decode(result?, self.external, name)
     }
 }
 
@@ -521,12 +598,21 @@ impl Registry {
                         stamp: plugin.stamp.clone(),
                         instance: rmt_workbench::storage::unique(),
                         external,
+                        catalog: Arc::new(Endpoint::new(launch.policy)),
+                        runtime: self.root.join("runtime"),
+                        private: Default::default(),
+                        owners: Arc::new(tokio::sync::Semaphore::new(1)),
+                        retired: AtomicBool::new(false),
                         launch,
                         wake: self.wake.clone(),
-                        sync: Default::default(),
-                        state: Default::default(),
                     }));
                 }
+            }
+        }
+        for old in &active.servers {
+            if !servers.iter().any(|live| Arc::ptr_eq(old, live)) {
+                old.retired.store(true, Ordering::Release);
+                old.owners.close();
             }
         }
         active.catalog = catalog;
@@ -542,7 +628,7 @@ impl Registry {
             let mut tasks = tokio::task::JoinSet::new();
             for server in servers {
                 tasks.spawn(async move {
-                    let _ = server.refresh(force).await;
+                    let _ = server.refresh(&server.catalog, force).await;
                 });
             }
             while tasks.join_next().await.is_some() {}
@@ -581,7 +667,12 @@ impl Registry {
         let mut tools = vec![];
         let mut servers = vec![];
         for (server, state) in active.tools() {
-            let online = state.connection.as_ref().is_some_and(|s| !s.closed());
+            let policy = server.launch.policy;
+            let online = if policy.instance == Instance::Isolated {
+                state.version.is_some()
+            } else {
+                state.connection.as_ref().is_some_and(|s| !s.closed())
+            };
             let name = if server.external {
                 server.id.clone()
             } else {
@@ -589,7 +680,8 @@ impl Registry {
             };
             servers.push(
                 json!({"id":server.id,"name":name,"external":server.external,
-                "version":state.connection.as_ref().map(|s|&s.version),"count":state.tools.len(),
+                "version":state.version,"count":state.tools.len(),
+                "instance":policy.instance,"concurrency":policy.concurrency,
                 "online":online,"error":state.error}),
             );
             for mut spec in state.tools {
@@ -623,16 +715,20 @@ impl Registry {
 
     // Only offer the selected detector and its optional window resolver. The
     // server binding stays identical to the one used by chat and manual runs.
-    pub fn monitor_entries(self: &Arc<Self>, node: &Value) -> Vec<Entry> {
-        self.collect_entries(Some(node))
+    pub fn monitor_entries(self: &Arc<Self>, node: &Value, monitor: &mut Monitor) -> Vec<Entry> {
+        self.collect_entries(Some((node, monitor)))
     }
 
-    fn collect_entries(self: &Arc<Self>, monitor: Option<&Value>) -> Vec<Entry> {
+    fn collect_entries(
+        self: &Arc<Self>,
+        mut monitor: Option<(&Value, &mut Monitor)>,
+    ) -> Vec<Entry> {
         let active = self.active.lock().unwrap();
         let mut entries = vec![];
         for (server, state) in active.tools() {
+            let mut scope = None;
             for mut spec in state.tools {
-                if let Some(node) = monitor
+                if let Some((node, _)) = &monitor
                     && !(spec["group"] == "desktop" && spec["name"] == "list_windows")
                     && !["plugin", "server", "rawName"]
                         .iter()
@@ -664,7 +760,7 @@ impl Registry {
                         let server = server.upgrade().ok_or(CHANGED)?;
                         let mut active = registry.active.lock().unwrap();
                         if !active.servers.iter().any(|s| Arc::ptr_eq(&server, s))
-                            || !server.state().tools.contains(&expected)
+                            || !server.has_tool(&expected)
                             || active
                                 .rules
                                 .access(&server.plugin, &server.stamp, &expected)
@@ -689,6 +785,12 @@ impl Registry {
                     None
                 };
                 let registry = self.clone();
+                let scope = scope
+                    .get_or_insert_with(|| match monitor.as_mut() {
+                        Some((_, m)) => m.binding(server),
+                        None => Binding::new(server),
+                    })
+                    .clone();
                 let server = Arc::downgrade(server);
                 let invoke = Arc::new(move |args: Arguments, cancelled: &AtomicBool| {
                     let server = server.upgrade().ok_or(CHANGED)?;
@@ -697,6 +799,7 @@ impl Registry {
                         let active = registry.active.lock().unwrap();
                         let current = active.rules.access(&server.plugin, &server.stamp, &binding);
                         if !active.servers.iter().any(|s| Arc::ptr_eq(&server, s))
+                            || !server.has_tool(&binding)
                             || current.blocked
                             || (current.ask && current.revision != access.revision)
                         {
@@ -707,7 +810,7 @@ impl Registry {
                     check()?;
                     registry
                         .rt
-                        .block_on(server.invoke(&binding, args, cancelled, check))
+                        .block_on(server.invoke(&scope, &binding, args, cancelled, check))
                 });
                 entries.push(Entry {
                     spec,

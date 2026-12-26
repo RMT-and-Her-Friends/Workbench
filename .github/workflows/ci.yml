@@ -6,10 +6,21 @@ on:
 
 jobs:
   unit:
-    runs-on: windows-latest
-    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -20,5 +31,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: npm ci
       - run: npm test
-      - run: cargo build --locked
+      - run: npm run build
+      - run: npm run test:mcp -- --debug
 

@@ -95,7 +95,10 @@ fn launch(mut value: Value, root: &Path, data: &Path) -> Result<Launch, &'static
         if key.is_empty()
             || key.contains(['\0', '='])
             || val.contains('\0')
-            || matches!(native, ROOT | DATA)
+            || matches!(
+                native,
+                ROOT | DATA | "PLUGIN_INSTANCE_ID" | "PLUGIN_INSTANCE_DATA"
+            )
             || upper.starts_with("RMT_")
         {
             return Err("环境变量无效或使用了保留名称。");
@@ -236,6 +239,8 @@ mod tests {
                 "mixed":{"type":"stdio","command":cmd,"url":"https://example.com"},
                 "remote":{"type":"streamable-http","url":"https://example.com"},
                 "reserved":{"type":"stdio","command":cmd,"env":{"PLUGIN_DATA":"other"}},
+                "fakeId":{"type":"stdio","command":cmd,"env":{"PLUGIN_INSTANCE_ID":"other"}},
+                "fakeDir":{"type":"stdio","command":cmd,"env":{"PLUGIN_INSTANCE_DATA":"other"}},
                 "outside":{"type":"stdio","command":cmd,"cwd":"./.."},
                 "absolute":{"type":"stdio","command":env::current_exe().unwrap()},
                 "shell":{"type":"stdio","command":"node server.js"}
@@ -244,7 +249,7 @@ mod tests {
         .to_string();
         let mut warnings = Vec::new();
         let servers = parse(config.as_bytes(), &root, &data, &mut warnings);
-        assert_eq!(warnings.len(), 7);
+        assert_eq!(warnings.len(), 9);
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].0, "ok");
         assert_eq!(servers[0].1.cwd.as_ref(), Some(&root));
