@@ -48,6 +48,7 @@ fn step_valid(node: &Value, ids: &mut std::collections::HashSet<String>) -> Resu
         return Err(DAMAGED.into());
     }
     match node["kind"].as_str() {
+        Some("break" | "continue" | "return") => {}
         Some("variable")
             if node["name"].is_string() && node["scope"].is_string() && node["op"].is_string() => {}
         Some("tool" | "flow")
@@ -388,8 +389,11 @@ impl Manager {
                             }
                         }))
                             .unwrap_or_else(|_| Err("执行中断，请检查目标程序的实际状态。".into()));
+                        let stopped = flag.load(Ordering::Acquire);
+                        let returned = result.as_ref().ok().and_then(Option::as_ref).filter(|_| !stopped);
                         emit("macro.done",json!({
-                            "id":job,"error":result.err(),"cancelled":flag.load(Ordering::Acquire),
+                            "id":job,"error":result.as_ref().err(),"cancelled":stopped,
+                            "returned":returned.is_some(),"returnValue":returned.map(crate::macro_engine::return_preview),
                             "ms":start.elapsed().as_millis()
                         }));
                     })

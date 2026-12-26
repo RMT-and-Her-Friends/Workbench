@@ -64,6 +64,7 @@ fn valid_id(name: &str) -> bool {
 fn valid_flow(spec: &Value) -> bool {
     spec["parameters"]["properties"]["_flow"]["type"] == "object"
         && spec["flow"].get("probe").is_none_or(Value::is_boolean)
+        && spec["flow"].get("loop").is_none_or(Value::is_boolean)
         && spec["flow"]["branches"]
             .as_object()
             .is_some_and(|branches| {
@@ -289,7 +290,17 @@ impl Server {
         if let Some(flow) = self.flows.get(raw) {
             spec["flow"] = flow.clone();
         }
+        // For the bundled loops this adds a host capability only. Keep the
+        // previous tool signature for saved macros. External definitions still
+        // include the entire flow declaration in their approval boundary.
+        let builtin_loop = !self.external && spec["flow"]["loop"] == true;
+        if builtin_loop {
+            spec["flow"].as_object_mut().unwrap().remove("loop");
+        }
         spec["definition"] = json!(plugins::digest(&serde_json::to_vec(&spec).unwrap()));
+        if builtin_loop {
+            spec["flow"]["loop"] = json!(true);
+        }
         Ok(spec)
     }
     async fn list(&self, connection: &Connection) -> Result<Vec<Value>, String> {

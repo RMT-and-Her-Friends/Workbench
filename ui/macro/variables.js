@@ -19,6 +19,12 @@ const validName=name=>typeof name==='string'&&name.trim()===name&&!/[.\p{Cc}]/u.
 export function variablePath(n){
   return Object.hasOwn(scopes,n.scope)&&n.name&&validName(n.name)?scopes[n.scope]+'.'+n.name:''
 }
+export function valueIssue(value,op){
+  if(binding(value))return value.$var.split('.').some(part=>!part.trim())?'请填写变量名或字段路径':''
+  if(numeric(op)&&!Number.isFinite(value))return '请输入有效数字'
+  if(op==='append'&&typeof value!=='string')return '请输入要追加的文本'
+  return ''
+}
 export function variableIssue(n){
   if(!Object.hasOwn(scopes,n.scope))return '请选择变量范围'
   if(!Object.hasOwn(ops,n.op))return '请选择变量操作'
@@ -33,26 +39,24 @@ export function variableIssue(n){
   for(const key of n.op==='compareSet'?['expected','value']:['value']){
     const v=n[key]
     if(v===undefined)return key==='expected'?'请填写期望值':'请填写变量值'
-    if(binding(v)){
-      if(v.$var.split('.').some(part=>!part.trim()))return '请填写变量名或字段路径'
-    }else if(numeric(n.op)&&!Number.isFinite(v))return '请输入有效数字'
-    else if(n.op==='append'&&typeof v!=='string')return '请输入要追加的文本'
+    const issue=valueIssue(v,n.op)
+    if(issue)return issue
   }
   return ''
 }
-const display=v=>binding(v)?'$'+v.$var:JSON.stringify(v)
+export const valueSummary=v=>binding(v)?'$'+v.$var:JSON.stringify(v)
 export function variableSummary(n){
   const parts=[variablePath(n),ops[n.op]]
-  if(n.op==='compareSet')parts.push(display(n.expected),'→')
-  if(usesValue(n.op))parts.push(display(n.value))
+  if(n.op==='compareSet')parts.push(valueSummary(n.expected),'→')
+  if(usesValue(n.op))parts.push(valueSummary(n.value))
   if(n.op==='wait')parts.push('·',(n.timeoutMs??10000)+' ms')
   if(n.saveAs)parts.push('→',n.saveAs)
   return parts.join(' ').slice(0,120)
 }
 
 let serial=0
-function field(key,title,input,hint){
-  input.dataset.role='variable-'+key
+function field(key,title,input,hint,kind='variable'){
+  input.dataset.role=kind+'-'+key
   input.id='mc-variable-'+(++serial)
   const head=h('label','mf-heading',h('span','mf-label',title))
   head.htmlFor=input.id
@@ -68,15 +72,16 @@ function literal(text){
 }
 function valueField(n,key,title,edit,list){
   const input=h('input'),toggle=h('button','mf-bind',icon('code'))
+  const returning=n.kind==='return'
   const text=n.op==='append'
   const hint=text?'按原文追加':numeric(n.op)?'输入数字或绑定数值变量':'可输入数字、true、false、null、JSON 或普通文本。用双引号保留数字形式的文本。'
-  const row=field(key,title,input,hint)
+  const row=field(key,title,input,hint,n.kind)
   toggle.type='button'
-  toggle.dataset.role=key==='value'?'variable-bind':'variable-expected-bind'
+  toggle.dataset.role=key==='value'?n.kind+'-bind':'variable-expected-bind'
   toggle.dataset.bind=key
   row.append(toggle)
   let bound=binding(n[key])
-  let fixed=bound?(text?'':0):n[key]
+  let fixed=bound?(returning?null:text?'':0):n[key]
   let reference=bound?n[key].$var:''
   function render(){
     toggle.ariaPressed=String(bound)
@@ -88,13 +93,13 @@ function valueField(n,key,title,edit,list){
       input.value=reference
     }else{
       input.removeAttribute('list')
-      input.placeholder=text?'输入文本':numeric(n.op)?'输入数字':'文本、数字或 JSON'
+      input.placeholder=returning?'留空返回 null':text?'输入文本':numeric(n.op)?'输入数字':'文本、数字或 JSON'
       input.value=text?fixed??'':JSON.stringify(fixed)??''
     }
   }
   input.oninput=()=>{
     if(bound)reference=input.value.trim()
-    else fixed=text?input.value:literal(input.value)
+    else fixed=returning&&input.value===''?null:text?input.value:literal(input.value)
     n[key]=bound?{$var:reference}:fixed
     edit()
   }
@@ -107,6 +112,12 @@ function valueField(n,key,title,edit,list){
   }
   render()
   return row
+}
+
+export function returnEditor(n,edit){
+  const list=h('datalist')
+  list.id='mc-vars-'+n.id
+  return h('div','mf-grid',list,valueField(n,'value','返回值',edit,list))
 }
 
 export function variableEditor(n,edit,refresh){

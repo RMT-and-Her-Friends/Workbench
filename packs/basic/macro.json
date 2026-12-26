@@ -19,7 +19,8 @@
   "flows": {
     "basic/repeat_count": {
       "branches": { "body": "重复执行" },
-      "icon": "branch"
+      "icon": "branch",
+      "loop": true
     },
     "basic/wait_condition": {
       "branches": { "matched": "条件成立", "timeout": "等待超时" },
@@ -29,7 +30,8 @@
     "basic/while_condition": {
       "branches": { "body": "重复执行" },
       "probe": true,
-      "icon": "branch"
+      "icon": "branch",
+      "loop": true
     }
   }
 }

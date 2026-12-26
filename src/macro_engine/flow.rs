@@ -1,8 +1,8 @@
 //! An MCP flow chooses one of the user's branches. Its private state and
 //! explicitly selected feedback are the only data carried to the next call.
 use super::{
-    Action, Call, Condition, Entry, HashMap, HashSet, Map, Node, Run, Step, StepData, Value,
-    Variables, check_path, json, lookup, preflight, valid_variable, walk,
+    Action, Call, Condition, Control, Entry, HashMap, HashSet, Map, Node, Run, Step, StepData,
+    Value, Variables, check_path, json, lookup, preflight, valid_variable, walk,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -23,6 +23,9 @@ pub(super) struct Flow {
     // Only the host interprets the condition supplied by the live catalog.
     #[serde(skip)]
     condition: Option<Condition>,
+    // Recomputed by the host from the live manifest before sending to the worker.
+    #[serde(default)]
+    is_loop: bool,
     #[serde(default)]
     item_as: String,
     #[serde(default)]
@@ -37,7 +40,9 @@ impl Flow {
         list: Option<usize>,
         ids: &mut HashSet<String>,
         variables: &HashSet<String>,
+        in_loop: bool,
     ) -> Result<(), String> {
+        self.is_loop = spec["flow"]["loop"] == true;
         let labels = spec["flow"]["branches"]
             .as_object()
             .ok_or("流程定义不可用。")?;
@@ -76,8 +81,15 @@ impl Flow {
             if !self.item_as.is_empty() {
                 local.insert(self.item_as.clone());
             }
-            preflight(nodes, entries, list, ids, &mut local)?;
-            if let Some(path) = self.feedback.get(name).filter(|s| !s.is_empty()) {
+            let reaches_end = preflight(
+                nodes,
+                entries,
+                list,
+                ids,
+                &mut local,
+                in_loop || self.is_loop,
+            )?;
+            if reaches_end && let Some(path) = self.feedback.get(name).filter(|s| !s.is_empty()) {
                 check_path(&local, path)?;
             }
         }
@@ -116,7 +128,7 @@ impl Flow {
         variables: &mut Variables,
         mut debug: Option<&mut super::debug::Clock>,
         dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, String>,
-    ) -> Result<(), String> {
+    ) -> Result<Control, String> {
         let args = self.call.resolve(variables);
         node.clear_shared(variables);
         let mut context = json!({"state":null,"previous":null,"result":null});
@@ -174,14 +186,27 @@ impl Flow {
                     if !self.item_as.is_empty() {
                         local.insert(self.item_as.clone(), value);
                     }
-                    walk(body, &mut local, debug.as_deref_mut(), dispatch)?;
-                    if let Some(path) = self.feedback.get(&branch).filter(|s| !s.is_empty()) {
+                    let control = walk(body, &mut local, debug.as_deref_mut(), dispatch)?;
+                    if control == Control::Next
+                        && let Some(path) = self.feedback.get(&branch).filter(|s| !s.is_empty())
+                    {
                         node.load_shared(&mut local, dispatch)?;
                         prepared = lookup(&local, path).map(|v| context["result"] = v.clone());
                     }
                     // Only explicitly macro-scoped writes escape this turn.
                     variables.retain(|k, _| !k.starts_with("宏."));
                     variables.extend(local.into_iter().filter(|(k, _)| k.starts_with("宏.")));
+                    match control {
+                        Control::Break if self.is_loop => {
+                            if !self.call.save_as.is_empty() {
+                                variables.insert(self.call.save_as.clone(), Arc::new(Value::Null));
+                            }
+                            return Ok(Control::Next);
+                        }
+                        Control::Continue if self.is_loop => {}
+                        Control::Next => {}
+                        signal => return Ok(signal),
+                    }
                     context["previous"] = Value::String(branch);
                 }
                 Some("wait") => {}
@@ -189,7 +214,7 @@ impl Flow {
                     if !self.call.save_as.is_empty() {
                         variables.insert(self.call.save_as.clone(), value);
                     }
-                    return Ok(());
+                    return Ok(Control::Next);
                 }
                 _ => return Err("插件返回了无效的流程指令。".into()),
             }

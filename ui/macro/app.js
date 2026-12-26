@@ -492,7 +492,8 @@ function showStep({nodeId,step,result},scroll,debug){
   if(output!=null && output!==''){
     const value=h('span','',String(output))
     value.dataset.role='macro-result'
-    row.append(h('pre','',debug?h('span','','结果　'):null,value))
+    const returned=step.name==='return'&&step.state==='success'
+    row.append(h('pre','',returned?h('span','','返回值　'):debug?h('span','','结果　'):null,value))
   }
   return title+' · '+text
 }
@@ -597,7 +598,7 @@ function update(data){
     log.scrollTop=log.scrollHeight
   }
 }
-function complete(job,error,stopped=false,ms){
+function complete(job,error,stopped=false,{ms,returned,returnValue}={}){
   if(!jobs.delete(job.id))return
   job.approval=null
   job.stopping=false
@@ -613,7 +614,8 @@ function complete(job,error,stopped=false,ms){
     }
     job.expanded=!!job.events.size
     job.state=stopped?'stopped':error?'error':'success'
-    job.message=(stopped?'已停止':error||'运行完成 · '+ms+' ms')+(job.truncated?' · 仅保留最近 '+logLimit+' 条记录':'')
+    const result=returned?'已返回 '+returnValue+' · ':''
+    job.message=(stopped?'已停止':error||'运行完成 · '+result+ms+' ms')+(job.truncated?' · 仅保留最近 '+logLimit+' 条记录':'')
     if(job.trigger&&error&&!stopped&&(!visible()||job.item!==active))notify(job.item.name+' · '+error)
     job.resolve()
   }
@@ -755,6 +757,6 @@ export function initMacros(config){
   runtimeEvents.addEventListener('macro.debug',({detail})=>debugUpdate(detail))
   runtimeEvents.addEventListener('macro.done',({detail})=>{
     const job=jobs.get(detail.id)
-    if(job)complete(job,detail.error,detail.cancelled,detail.ms)
+    if(job)complete(job,detail.error,detail.cancelled,detail)
   })
 }

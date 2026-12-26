@@ -42,6 +42,12 @@ struct Node {
     rename_all_fields = "camelCase"
 )]
 enum Action {
+    Break,
+    Continue,
+    Return {
+        #[serde(default)]
+        value: Value,
+    },
     Tool(Call),
     Flow(Flow),
     Variable(variables::Variable),
@@ -138,6 +144,7 @@ impl Engine {
             list,
             &mut HashSet::new(),
             &mut HashSet::new(),
+            false,
         )?;
         Ok(Self {
             approval: Arc::default(),
@@ -148,11 +155,11 @@ impl Engine {
             list,
         })
     }
-    pub fn run(self, report: impl Fn(Value) -> bool) -> Result<(), String> {
-        self.execute(report).map(|_| ())
+    pub fn run(self, report: impl Fn(Value) -> bool) -> Result<Option<Value>, String> {
+        self.execute(report).map(|(_, returned)| returned)
     }
 
-    fn execute(self, report: impl Fn(Value) -> bool) -> Result<Variables, String> {
+    fn execute(self, report: impl Fn(Value) -> bool) -> Result<(Variables, Option<Value>), String> {
         let grants = Grants::default();
         let mut run = self.session(&report, &grants, &self.cancelled);
         let mut variables = Variables::new();
@@ -160,7 +167,7 @@ impl Engine {
             run.dispatch(node, step)
         })?;
         run.tools.check()?;
-        Ok(variables)
+        Ok((variables, run.returned))
     }
 
     fn session<'a>(
@@ -177,6 +184,7 @@ impl Engine {
             seq: 0,
             windows: None,
             debugging: false,
+            returned: None,
             shared: &self.shared,
             stop,
         }
@@ -231,7 +239,7 @@ impl Detector {
 
     pub fn sample(mut self, cancelled: Arc<AtomicBool>) -> Result<bool, String> {
         self.engine.cancelled = cancelled;
-        let vars = self.engine.execute(|_| true)?;
+        let (vars, _) = self.engine.execute(|_| true)?;
         self.condition.matches(lookup(&vars, "sample")?)
     }
 }
@@ -342,7 +350,9 @@ fn preflight(
     list: Option<usize>,
     ids: &mut HashSet<String>,
     variables: &mut HashSet<String>,
-) -> Result<(), String> {
+    in_loop: bool,
+) -> Result<bool, String> {
+    let mut falls_through = true;
     for node in nodes.iter_mut().filter(|n| !n.disabled) {
         if node.id.trim().is_empty() || !ids.insert(node.id.clone()) {
             return Err("步骤编号为空或重复，请重新添加该步骤。".into());
@@ -353,6 +363,16 @@ fn preflight(
         let check = |path: &str| check_path(variables, path);
         node.shared_inputs = node.action.shared_inputs();
         match &mut node.action {
+            Action::Break | Action::Continue => {
+                if !in_loop {
+                    return Err("「跳出循环」和「继续循环」只能放在循环内部。".into());
+                }
+                falls_through = false;
+            }
+            Action::Return { value } => {
+                bindings(value, &check)?;
+                falls_through = false;
+            }
             Action::Variable(variable) => variable.validate(variables)?,
             Action::If {
                 left,
@@ -365,14 +385,20 @@ fn preflight(
                 bindings(right, &check)?;
                 let mut primary = variables.clone();
                 let mut alternate = variables.clone();
-                preflight(then, entries, list, ids, &mut primary)?;
-                preflight(otherwise, entries, list, ids, &mut alternate)?;
-                // Only ordinary outputs available on both paths escape an if.
-                variables.extend(
-                    primary
-                        .into_iter()
-                        .filter(|key| !key.starts_with("局部.") && alternate.contains(key)),
-                );
+                let then_reaches = preflight(then, entries, list, ids, &mut primary, in_loop)?;
+                let else_reaches =
+                    preflight(otherwise, entries, list, ids, &mut alternate, in_loop)?;
+                // Only paths that reach the next step need to supply its inputs.
+                match (then_reaches, else_reaches) {
+                    (true, true) => primary.retain(|key| alternate.contains(key)),
+                    (false, true) => primary = alternate,
+                    (true, false) => {}
+                    (false, false) => {
+                        falls_through = false;
+                        continue;
+                    }
+                }
+                variables.extend(primary.into_iter().filter(|key| !key.starts_with("局部.")));
             }
             Action::Tool(call) => {
                 call.validate(entries, list, variables, false)?;
@@ -380,12 +406,19 @@ fn preflight(
             }
             Action::Flow(flow) => {
                 flow.call.validate(entries, list, variables, true)?;
-                flow.validate(&entries[flow.call.slot].spec, entries, list, ids, variables)?;
+                flow.validate(
+                    &entries[flow.call.slot].spec,
+                    entries,
+                    list,
+                    ids,
+                    variables,
+                    in_loop,
+                )?;
                 flow.call.publish(variables);
             }
         }
     }
-    Ok(())
+    Ok(falls_through)
 }
 
 impl Call {
@@ -586,18 +619,33 @@ struct Run<'a> {
     seq: usize,
     windows: Option<Value>,
     debugging: bool,
+    returned: Option<Value>,
     shared: &'a Shared,
     stop: &'a AtomicBool,
 }
 
 #[derive(Serialize, Deserialize)]
 enum StepData {
+    Jump,
+    Return(Result<Value, String>),
     Inspect(debug::Snapshot, bool),
     Load,
     Variable(Result<variables::Operands, String>, Option<String>),
     Branch(Result<bool, String>, Option<String>),
     Probe(Result<Map<String, Value>, String>),
     Tool(Result<Map<String, Value>, String>),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Control {
+    Next,
+    Break,
+    Continue,
+    Return,
+}
+
+pub fn return_preview(value: &Value) -> String {
+    debug::preview(value)
 }
 
 // The worker owns the control flow and variables. Only the host can resolve
@@ -607,7 +655,7 @@ fn walk(
     variables: &mut Variables,
     mut debug: Option<&mut debug::Clock>,
     dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, String>,
-) -> Result<(), String> {
+) -> Result<Control, String> {
     for node in nodes.iter().filter(|n| !n.disabled) {
         if let Some(clock) = debug.as_deref_mut() {
             clock.inspect(node, variables, false, dispatch)?;
@@ -615,6 +663,21 @@ fn walk(
         node.load_shared(variables, dispatch)?;
         let resolve = |path: &str| lookup(variables, path).map(|v| Some(v.clone()));
         match &node.action {
+            Action::Break | Action::Continue => {
+                dispatch(node, StepData::Jump)?;
+                return Ok(if matches!(node.action, Action::Break) {
+                    Control::Break
+                } else {
+                    Control::Continue
+                });
+            }
+            Action::Return { value } => {
+                let mut output = value.clone();
+                let result = bindings(&mut output, &resolve).map(|()| output);
+                node.clear_shared(variables);
+                dispatch(node, StepData::Return(result))?;
+                return Ok(Control::Return);
+            }
             Action::Variable(action) => action.execute(node, variables, dispatch)?,
             Action::If {
                 left,
@@ -636,7 +699,7 @@ fn walk(
                 dispatch(node, StepData::Branch(result, arguments))?;
                 node.clear_shared(variables);
                 let mut branch = variables.clone();
-                walk(
+                let control = walk(
                     if matched { then } else { otherwise },
                     &mut branch,
                     debug.as_deref_mut(),
@@ -649,8 +712,16 @@ fn walk(
                         .into_iter()
                         .filter(|(key, _)| !key.starts_with("局部.")),
                 );
+                if control != Control::Next {
+                    return Ok(control);
+                }
             }
-            Action::Flow(flow) => flow.drive(node, variables, debug.as_deref_mut(), dispatch)?,
+            Action::Flow(flow) => {
+                let control = flow.drive(node, variables, debug.as_deref_mut(), dispatch)?;
+                if control != Control::Next {
+                    return Ok(control);
+                }
+            }
             Action::Tool(call) => {
                 let value = dispatch(node, StepData::Tool(call.resolve(variables)))?;
                 if !call.save_as.is_empty() {
@@ -660,7 +731,7 @@ fn walk(
         }
         node.clear_shared(variables);
     }
-    Ok(())
+    Ok(Control::Next)
 }
 
 impl Run<'_> {
@@ -709,6 +780,37 @@ impl Run<'_> {
             report(event)
         };
         match (&node.action, data) {
+            (Action::Break | Action::Continue, StepData::Jump) => {
+                self.seq += 1;
+                let (name, label) = if matches!(node.action, Action::Break) {
+                    ("break", "跳出循环")
+                } else {
+                    ("continue", "继续循环")
+                };
+                let step = Step::new(self.seq, 1, name, &emit);
+                step.show("running", "")?;
+                step.show("success", label)?;
+                Ok(Value::Null)
+            }
+            (Action::Return { .. }, StepData::Return(result)) => {
+                self.seq += 1;
+                let step = Step::new(self.seq, 1, "return", &emit);
+                step.show("running", "")?;
+                let value = match result {
+                    Ok(value) => value,
+                    Err(message) => {
+                        step.show("error", &message)?;
+                        return Err(message);
+                    }
+                };
+                step.emit(
+                    "success",
+                    "结束宏",
+                    json!({"result":return_preview(&value)}),
+                )?;
+                self.returned = Some(value);
+                Ok(Value::Null)
+            }
             (Action::Variable(action), StepData::Variable(data, _)) => {
                 action.report(self, data, &emit)
             }
@@ -870,6 +972,104 @@ mod tests {
         node
     }
 
+    #[test]
+    fn jump_targets_come_from_the_live_catalog_only() {
+        for kind in ["break", "continue"] {
+            let jump = json!({"id":"jump","kind":kind});
+            let mut forged = flow_node("f", json!([jump]));
+            forged["isLoop"] = json!(true);
+            for node in [jump, forged] {
+                let steps = json!([action("first", "edit", json!({})), node]);
+                let err = Engine::new(
+                    &steps,
+                    vec![entry("edit", |_| panic!()), controller(|_| panic!())],
+                )
+                .err()
+                .unwrap();
+                assert!(err.contains("循环内部"), "{err}");
+            }
+        }
+        let returned = Engine::new(
+            &json!([{"kind":"break","id":"skip","disabled":true},
+            {"kind":"return","id":"done"}]),
+            vec![],
+        )
+        .unwrap()
+        .run(|_| true)
+        .unwrap();
+        assert_eq!(returned, Some(Value::Null));
+    }
+
+    #[test]
+    fn jumps_cross_ordinary_flows_and_skip_their_feedback() {
+        let mut inner = flow_node(
+            "nested",
+            json!([
+                {"id":"inc","kind":"variable","scope":"macro","name":"n","op":"add","value":1},
+                {"id":"test","kind":"if","left":"宏.n","op":"eq","right":1,
+                    "then":[{"id":"next","kind":"continue"}],"else":[{"id":"exit","kind":"break"}]}
+            ]),
+        );
+        inner["rawName"] = json!("branch");
+        inner["feedback"] = json!({"body":"never"});
+        let mut branch = controller(|ctx| {
+            assert_eq!(ctx["state"], Value::Null);
+            json!({"op":"run","branch":"body","state":true})
+        });
+        branch.spec["rawName"] = json!("branch");
+        let mut outer = flow_node("loop", json!([inner, action("skipped", "bad", json!({}))]));
+        outer["saveAs"] = json!("output");
+        outer["feedback"] = json!({"body":"共享.missing"});
+        let mut driver = controller(|ctx| {
+            if !ctx["state"].is_null() {
+                assert_eq!(ctx, json!({"state":1,"previous":"body","result":null}));
+            }
+            json!({"op":"run","branch":"body","state":ctx["state"].as_u64().unwrap_or(0)+1})
+        });
+        driver.spec["flow"]["loop"] = json!(true);
+        let (vars, returned) = Engine::new(
+            &json!([outer]),
+            vec![driver, branch, entry("bad", |_| panic!())],
+        )
+        .unwrap()
+        .execute(|_| true)
+        .unwrap();
+        assert_eq!(*vars["宏.n"], 2);
+        assert!(returned.is_none());
+        assert!(vars["output"].is_null());
+    }
+
+    #[test]
+    fn return_resolves_typed_values_before_leaving_the_branch() {
+        let mut read = action("read", "get", json!({}));
+        read["saveAs"] = json!("record");
+        let node = flow_node(
+            "flow",
+            json!([
+                {"id":"init","kind":"variable","scope":"local","name":"n","op":"set","value":42},
+                {"id":"test","kind":"if","left":"局部.n","op":"eq","right":0,
+                    "then":[{"id":"empty","kind":"return"}],"else":[read]},
+                {"id":"done","kind":"return","value":[{"$var":"局部.n"},{"$var":"record.ok"},{"$var":"共享.data"}]}
+            ]),
+        );
+        let driver = controller(|_| json!({"op":"run","branch":"body"}));
+        let engine = Engine::new(
+            &json!([node, action("skipped", "bad", json!({}))]),
+            vec![
+                driver,
+                entry("get", |_| json!({"ok":true})),
+                entry("bad", |_| panic!()),
+            ],
+        )
+        .unwrap();
+        engine
+            .shared
+            .handle(&json!({"op":"set","name":"data","value":{"a":1}}))
+            .unwrap();
+        let returned = engine.run(|_| true).unwrap();
+        assert_eq!(returned, Some(json!([42,true,{"a":1}])));
+    }
+
     fn probing_flow(body: Value) -> Value {
         let mut node = flow_node("flow", body);
         node["probe"] = action("probe", "detect", json!({}));
@@ -919,7 +1119,7 @@ mod tests {
             vec![record, probing_controller(), probe_entry(sample.clone())],
         )
         .unwrap();
-        let vars = engine.execute(|_| true).unwrap();
+        let (vars, _) = engine.execute(|_| true).unwrap();
         assert_eq!(lookup(&vars, "saved").unwrap(), &sample);
         assert!(!vars.contains_key("item"));
     }
@@ -1005,7 +1205,7 @@ mod tests {
                 json!({"op":"done","value":n})
             }
         });
-        let vars = Engine::new(&json!([outer]), vec![record, decide])
+        let (vars, _) = Engine::new(&json!([outer]), vec![record, decide])
             .unwrap()
             .execute(|_| true)
             .unwrap();

@@ -107,7 +107,7 @@ async function verify(pack, names) {
       assert.equal(repeat.inputSchema.properties.count.default,3)
       assert.deepEqual(repeat.inputSchema.required,['_flow'])
       const macro = manifest.extensions['local.rmt.workbench']
-      assert.deepEqual(macro.flows['basic/repeat_count'],{branches:{body:'重复执行'},icon:'branch'})
+      assert.deepEqual(macro.flows['basic/repeat_count'],{branches:{body:'重复执行'},icon:'branch',loop:true})
       assert(!Object.hasOwn(macro.tools,'basic/repeat_count'))
       let flow = {state:null,previous:null,result:null}
       await call('repeat_count',{count:2},true)
@@ -119,7 +119,7 @@ async function verify(pack, names) {
       }
       assert.deepEqual(await call('repeat_count',{count:2,_flow:flow}),{op:'done',value:2})
       assert.deepEqual(macro.flows['basic/wait_condition'],{branches:{matched:'条件成立',timeout:'等待超时'},probe:true,icon:'clock'})
-      assert.deepEqual(macro.flows['basic/while_condition'],{branches:{body:'重复执行'},probe:true,icon:'branch'})
+      assert.deepEqual(macro.flows['basic/while_condition'],{branches:{body:'重复执行'},probe:true,icon:'branch',loop:true})
       const start = {state:null,previous:null,result:null,matched:null,elapsedMs:0}
       for (const [tool,title] of [['wait_condition','等待条件'],['while_condition','条件循环']]) {
         const item = tools.find(t=>t.name===tool)

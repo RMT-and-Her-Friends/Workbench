@@ -65,7 +65,11 @@ fn index<'a>(nodes: &'a [Node], repeated: bool, by_id: &mut HashMap<&'a str, (&'
                     index(branch, true, by_id);
                 }
             }
-            Action::Tool(_) | Action::Variable(_) => {}
+            Action::Tool(_)
+            | Action::Variable(_)
+            | Action::Break
+            | Action::Continue
+            | Action::Return { .. } => {}
         }
     }
 }
@@ -120,7 +124,7 @@ impl Engine {
         debug: Option<&Debugger>,
         report: impl Fn(Value) -> bool,
         notify: impl Fn(Value) -> bool,
-    ) -> Result<(), String> {
+    ) -> Result<Option<Value>, String> {
         if self.cancelled.load(Ordering::Acquire) {
             return Err("已取消".into());
         }
@@ -163,6 +167,9 @@ impl Engine {
             let result = (|| {
                 send(&mut out, &(&self.nodes, debug.is_some()))?;
                 while let Some((id, data)) = receive::<Option<(String, StepData)>>(&mut input)? {
+                    if run.returned.is_some() {
+                        return Err(FAILED.into());
+                    }
                     if cancelled.load(Ordering::Acquire) {
                         return Err("已取消".into());
                     }
@@ -185,7 +192,7 @@ impl Engine {
                     notify(snapshot.event("", "finished", 0, ""));
                 }
                 let _ = finish.send(());
-                Ok(())
+                Ok(run.returned.take())
             })();
             drop(finish);
             watcher.join().map_err(|_| FAILED)??;

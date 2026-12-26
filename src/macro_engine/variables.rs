@@ -98,6 +98,8 @@ impl Action {
     pub(super) fn shared_inputs(&self) -> Vec<String> {
         let mut names = HashSet::new();
         match self {
+            Action::Break | Action::Continue => {}
+            Action::Return { value } => collect(value, &mut names),
             Action::Tool(call) => call.args.values().for_each(|v| collect(v, &mut names)),
             Action::Variable(v) => {
                 if !matches!(v.op, Op::Read | Op::Delete) {
@@ -503,7 +505,7 @@ mod tests {
     fn run(shared: &Arc<Shared>, steps: Value) -> Result<Variables, String> {
         let mut engine = Engine::new(&steps, vec![])?;
         engine.shared = shared.clone();
-        engine.execute(|_| true)
+        engine.execute(|_| true).map(|(vars, _)| vars)
     }
 
     #[test]
@@ -533,7 +535,7 @@ mod tests {
                         let mut engine = Engine::new(&Value::Array(steps), vec![]).unwrap();
                         engine.shared = store.clone();
                         barrier.wait();
-                        let vars = engine.execute(|_| true).unwrap();
+                        let (vars, _) = engine.execute(|_| true).unwrap();
                         assert_eq!(vars.len(), 1);
                         vars["won"].as_bool().unwrap()
                     })

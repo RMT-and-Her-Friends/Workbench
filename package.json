@@ -17,6 +17,7 @@
     "test:conditions:e2e": "node conformance/conditions-windows.mjs",
     "test:debug:e2e": "node conformance/debug-windows.mjs",
     "test:variables:e2e": "node conformance/variables-windows.mjs",
+    "test:control:e2e": "node conformance/control-windows.mjs",
     "test:macros:e2e": "node conformance/macros-windows.mjs",
     "test:triggers:e2e": "node conformance/triggers-windows.mjs",
     "test:automation:e2e": "node conformance/automation-windows.mjs",

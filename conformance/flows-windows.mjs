@@ -55,7 +55,7 @@ async function prepare(){
   await writeFile(path.join(plugin,'plugin.json'),JSON.stringify({
     $schema:schema+'plugin.schema.json',name:'probe',version:'1.0.0',
     extensions:{'local.rmt.workbench':{
-      flows:{'worker/decide':{branches:{a:'分支一',b:'分支二'}}}
+      flows:{'worker/decide':{loop:true,branches:{a:'分支一',b:'分支二'}}}
     }}
   }))
   await writeFile(path.join(plugin,'mcp.json'),JSON.stringify({
@@ -202,6 +202,27 @@ async function external(){
   const log=await ui('document.querySelector(".mc-log").textContent')
   assert.ok(log.includes('19 * 3')&&!log.includes('_flow'),log)
   console.log('PASS external flow stepping respects approval, scopes and explicit feedback')
+
+  const offset=(await calls()).length
+  await click('macro-new')
+  await click('macro-add')
+  await click('external flow','[data-macro-tool$="decide"]')
+  await click('macro-flow-advanced')
+  await fill('[data-feedback="a"]','跳过.value')
+  for(const [key,kind] of [['a','continue'],['b','break']]){
+    await click('add to '+key,branch(key)+' > .mc-list > '+role('macro-branch-add'))
+    await click(kind,'[data-macro-tool="'+kind+'"]')
+    await addCalculation(key,'1 + 2','跳过')
+  }
+  await addCalculation(null,'13 * 3')
+  await startExternal('pair')
+  await finish('success')
+  await calculations([39])
+  assert.deepEqual((await calls()).slice(offset),[
+    {scenario:'pair',_flow:initial},
+    {scenario:'pair',_flow:{state:{index:1},previous:'a',result:null}}
+  ])
+  console.log('PASS external loop skips feedback on continue and exits without a final call on break')
 }
 
 try{

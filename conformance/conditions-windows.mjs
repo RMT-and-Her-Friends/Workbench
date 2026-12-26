@@ -166,6 +166,18 @@ async function looping(){
   assert.ok(values.every(value=>value===442))
   assert.deepEqual(probes,[...values.map(()=>true),false])
   console.log('PASS one calculation per match, exit normally when image disappears')
+
+  await display(hit)
+  await add('if','body')
+  await fill(role('macro-condition-left'),'检测结果.found')
+  await fill(role('macro-condition-right'),'true')
+  await add('break','then')
+  await add('return')
+  await fill(role('return-value'),'已命中')
+  await run()
+  assert.deepEqual(await finish(),{probes:[true],values:[442]})
+  assert.ok(await ui(status+'.textContent.includes("已命中")'))
+  console.log('PASS condition loop breaks on the first match and returns text without another probe')
 }
 
 try{

@@ -81,15 +81,23 @@ export function macroSidebar({categories,symbol,output,branches}){
   const results=find('.ms-results'),target=find('.ms-target')
   const folded=new Set()
   let append,branch,steps,field,snapshot,finished
+  const loopButtons=new Map()
   const values=h('div','ms-values')
   values.dataset.role='macro-debug-vars'
   let shared,sharedPaths=[]
   const live=h('div','ms-values')
   live.dataset.role='macro-shared-vars'
 
+  function updateLoopButtons(){
+    for(const [button,spec] of loopButtons){
+      button.disabled=!branch?.inLoop
+      button.title=button.disabled?'请先点击循环内的「添加动作」。\n'+spec.description:spec.description
+    }
+  }
   function cancel(){
     branch=null
     target.hidden=true
+    updateLoopButtons()
   }
   function dismiss(){
     const handled=!!branch
@@ -107,20 +115,21 @@ export function macroSidebar({categories,symbol,output,branches}){
     if(insideSide(e.target))return
     if(field&&field!==e.target){field=null;refreshVariables()}
   })
-  function pick(insert,destination){
+  function pick(insert,destination,inLoop){
     openSide()
     selectPanel('ms-actions')
-    cancel()
+    branch=null
+    target.hidden=!destination
     if(destination){
-      branch=insert
+      branch={insert,inLoop}
       target.firstChild.textContent='添加到 '+destination
-      target.hidden=false
     }
+    updateLoopButtons()
     search.focus()
     search.select()
   }
   function choose(spec){
-    const insert=branch||append
+    const insert=branch?.insert||append
     if(!insert||actions.inert)return
     cancel()
     if(search.value){
@@ -133,15 +142,17 @@ export function macroSidebar({categories,symbol,output,branches}){
   function catalog(){
     const query=search.value.trim().toLowerCase()
     const groups=document.createDocumentFragment()
+    loopButtons.clear()
     for(const [label,items] of categories){
       const rows=[]
       for(const spec of items){
         const title=spec.title||spec.rawName
         if(query&&![title,spec.description,spec.rawName,label,spec.plugin].some(s=>s?.toLowerCase().includes(query)))continue
         const b=h('button','ms-action',icon(symbol(spec)),h('span','',title),spec.blocked?h('small','','已禁止'):icon('plus'))
-        b.dataset.macroTool=spec.name||'if'
+        b.dataset.macroTool=spec.name||spec.kind
         b.title=[spec.description||title,spec.rawName].filter(Boolean).join('\n')
         b.disabled=!!spec.blocked
+        if(spec.loopOnly)loopButtons.set(b,spec)
         b.onclick=()=>choose(spec)
         rows.push(b)
       }
@@ -156,6 +167,7 @@ export function macroSidebar({categories,symbol,output,branches}){
       }
       groups.append(group)
     }
+    updateLoopButtons()
     results.replaceChildren(groups)
     if(!results.children.length)results.append(h('p','ms-empty','没有找到匹配的动作'))
     results.scrollTop=0
