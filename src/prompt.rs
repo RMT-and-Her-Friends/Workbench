@@ -2,6 +2,33 @@
 use tao::window::Window;
 
 #[cfg(windows)]
+pub fn image(window: &Window) -> Option<String> {
+    use tao::platform::windows::WindowExtWindows;
+    use windows::{
+        Win32::{Foundation::HWND, UI::Controls::Dialogs::*},
+        core::{PCWSTR, PWSTR},
+    };
+    let mut path = vec![0u16; 32768];
+    let filter: Vec<u16> = "图片 (*.png, *.jpg, *.jpeg)\0*.png;*.jpg;*.jpeg\0\0"
+        .encode_utf16()
+        .collect();
+    let mut info = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: HWND(window.hwnd() as _),
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(path.as_mut_ptr()),
+        nMaxFile: path.len() as u32,
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
+        ..Default::default()
+    };
+    // Both buffers and the parent window live through the modal call.
+    if !unsafe { GetOpenFileNameW(&mut info) }.as_bool() {
+        return None;
+    }
+    String::from_utf16(&path[..path.iter().position(|&c| c == 0)?]).ok()
+}
+
+#[cfg(windows)]
 pub fn confirm(window: &Window, title: &str, [message, ..]: [&str; 3]) -> bool {
     use tao::platform::windows::WindowExtWindows;
     use windows::{

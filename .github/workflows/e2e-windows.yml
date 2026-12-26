@@ -17,8 +17,7 @@ jobs:
           node-version: 24
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
       - run: npm ci
-      - run: cargo build --locked
-      - run: npm run release:macro
-      - run: npm run test:macro:e2e
-      - run: npm run test:conformance:e2e
+      - run: npm run verify -- --release

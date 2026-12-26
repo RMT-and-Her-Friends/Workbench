@@ -1,4 +1,4 @@
-//! Local-only transport. The endpoint name and challenge rotate at every election.
+//! Local, same-user channel for a second launch to activate the running window.
 use std::{io, path::Path};
 
 #[cfg(windows)]
@@ -9,7 +9,6 @@ mod os {
         Win32::{
             Foundation::{HLOCAL, LocalFree},
             Security::{Authorization::*, *},
-            System::JobObjects::*,
         },
         core::w,
     };
@@ -59,32 +58,6 @@ mod os {
     pub async fn connect(_: &Path, name: &str) -> io::Result<NamedPipeClient> {
         ClientOptions::new().open(address(name))
     }
-    pub struct Tree(windows::Win32::Foundation::HANDLE);
-    impl Drop for Tree {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = windows::Win32::Foundation::CloseHandle(self.0);
-            }
-        }
-    }
-    pub fn protect(child: &tokio::process::Child) -> io::Result<Tree> {
-        use windows::Win32::Foundation::HANDLE;
-        let handle = child.raw_handle().ok_or(io::ErrorKind::BrokenPipe)?;
-        unsafe {
-            let job = Tree(CreateJobObjectW(None, None).map_err(io::Error::other)?);
-            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            SetInformationJobObject(
-                job.0,
-                JobObjectExtendedLimitInformation,
-                (&raw const limits).cast(),
-                size_of_val(&limits) as u32,
-            )
-            .map_err(io::Error::other)?;
-            AssignProcessToJobObject(job.0, HANDLE(handle)).map_err(io::Error::other)?;
-            Ok(job)
-        }
-    }
 }
 #[cfg(unix)]
 mod os {
@@ -120,16 +93,34 @@ mod os {
     pub async fn connect(root: &Path, name: &str) -> io::Result<UnixStream> {
         same(UnixStream::connect(path(root, name)).await?)
     }
-    pub struct Tree(u32);
-    pub fn protect(child: &tokio::process::Child) -> io::Result<Tree> {
-        Ok(Tree(child.id().ok_or(io::ErrorKind::BrokenPipe)?))
-    }
-    impl Drop for Tree {
-        fn drop(&mut self) {
-            unsafe {
-                libc::kill(-(self.0 as i32), libc::SIGKILL);
-            }
-        }
-    }
 }
 pub use os::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        time::timeout,
+    };
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn successive_launches_can_reach_the_same_listener() {
+        let root = std::env::temp_dir();
+        let name = crate::token().unwrap();
+        let mut listener = Listener::bind(&root, &name).unwrap();
+        timeout(Duration::from_secs(5), async {
+            for byte in [1, 2] {
+                let (mut client, mut server) =
+                    tokio::try_join!(connect(&root, &name), listener.accept()).unwrap();
+                client.write_u8(byte).await.unwrap();
+                assert_eq!(server.read_u8().await.unwrap(), byte);
+                server.write_u8(1).await.unwrap();
+                assert_eq!(client.read_u8().await.unwrap(), 1);
+            }
+        })
+        .await
+        .unwrap();
+    }
+}

@@ -1,0 +1,41 @@
+{
+  "tools": {
+    "desktop/focus_window": {
+      "macro": true,
+      "category": "窗口与取色",
+      "icon": "screen",
+      "editors": {
+        "window_id": "window-picker"
+      }
+    },
+    "desktop/capture_window": {
+      "macro": true,
+      "category": "窗口与取色",
+      "icon": "screen",
+      "editors": {
+        "window_id": "window-picker"
+      }
+    },
+    "desktop/get_pixel_color": {
+      "macro": true,
+      "category": "窗口与取色",
+      "icon": "screen",
+      "editors": {
+        "window_id": "window-picker"
+      }
+    },
+    "desktop/find_color": {
+      "macro": true,
+      "category": "窗口与取色",
+      "icon": "screen",
+      "editors": {
+        "window_id": "window-picker"
+      },
+      "trigger": { "mode": "poll", "interval": 500, "edge": "rising" },
+      "condition": {
+        "field": "found",
+        "equals": true
+      }
+    }
+  }
+}

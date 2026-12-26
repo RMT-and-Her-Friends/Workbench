@@ -1,0 +1,868 @@
+//! Deterministic, local execution of a saved macro snapshot. A run owns its
+//! variables, window list and temporary permissions. It never enters the chat loop.
+use crate::{
+    ai_tools,
+    mcp::Entry,
+    tool_executor::{Approval, Grants, Origin, Step, ToolSession},
+};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, atomic::AtomicBool},
+};
+
+#[derive(Deserialize)]
+struct Node {
+    id: String,
+    #[serde(default)]
+    disabled: bool,
+    #[serde(default)]
+    drafts: Map<String, Value>,
+    #[serde(flatten)]
+    action: Action,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase"
+)]
+enum Action {
+    Tool {
+        plugin: String,
+        server: String,
+        raw_name: String,
+        definition: Option<String>,
+        #[serde(default)]
+        args: Map<String, Value>,
+        #[serde(default)]
+        save_as: String,
+        // Set only from the native catalogue during preflight.
+        #[serde(skip)]
+        slot: usize,
+    },
+    If {
+        left: String,
+        op: Comparison,
+        right: Value,
+        #[serde(default)]
+        then: Vec<Node>,
+        #[serde(default, rename = "else")]
+        otherwise: Vec<Node>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Comparison {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl Comparison {
+    fn test(&self, left: &Value, right: &Value) -> Result<bool, String> {
+        let order = match (left.as_i64(), right.as_i64(), left.as_u64(), right.as_u64()) {
+            (Some(a), Some(b), _, _) => Some(a.cmp(&b)),
+            (_, _, Some(a), Some(b)) => Some(a.cmp(&b)),
+            _ => left
+                .as_f64()
+                .zip(right.as_f64())
+                .and_then(|(a, b)| a.partial_cmp(&b)),
+        };
+        let equal = order.map_or(left == right, |o| o.is_eq());
+        match self {
+            Self::Eq => Ok(equal),
+            Self::Ne => Ok(!equal),
+            _ => {
+                let order = order.ok_or("大小比较只支持数值，请检查两侧的数据类型。")?;
+                Ok(match self {
+                    Self::Lt => order.is_lt(),
+                    Self::Le => order.is_le(),
+                    Self::Gt => order.is_gt(),
+                    Self::Ge => order.is_ge(),
+                    _ => unreachable!(),
+                })
+            }
+        }
+    }
+}
+
+pub struct Engine {
+    pub approval: Arc<Approval>,
+    pub cancelled: Arc<AtomicBool>,
+    nodes: Vec<Node>,
+    entries: Vec<Entry>,
+    list: Option<usize>,
+}
+
+impl Engine {
+    pub fn new(steps: &Value, entries: Vec<Entry>) -> Result<Self, String> {
+        let mut nodes: Vec<Node> =
+            serde_json::from_value(steps.clone()).map_err(|e| format!("宏步骤格式无效。{e}"))?;
+        if !nodes.iter().any(|n| !n.disabled) {
+            return Err("请先添加并启用步骤。".into());
+        }
+        let list = entries.iter().position(|e| {
+            e.spec["group"] == "desktop"
+                && e.spec["name"] == "list_windows"
+                && e.spec["blocked"] != true
+        });
+        preflight(
+            &mut nodes,
+            &entries,
+            list,
+            &mut HashSet::new(),
+            &mut HashSet::new(),
+        )?;
+        Ok(Self {
+            approval: Arc::default(),
+            cancelled: Arc::default(),
+            nodes,
+            entries,
+            list,
+        })
+    }
+    pub fn run(self, report: impl Fn(Value) -> bool) -> Result<(), String> {
+        self.execute(report).map(|_| ())
+    }
+
+    fn execute(self, report: impl Fn(Value) -> bool) -> Result<Variables, String> {
+        let grants = Grants::default();
+        let mut run = Run {
+            tools: ToolSession::new(&self.approval, &self.cancelled, &grants, Origin::Macro),
+            report: &report,
+            entries: &self.entries,
+            list: self.list,
+            seq: 0,
+            variables: HashMap::new(),
+            windows: None,
+        };
+        run.block(&self.nodes)?;
+        run.tools.check()?;
+        Ok(run.variables)
+    }
+}
+
+// A monitor is exactly one explicitly offered read-only tool. Use the same
+// typed arguments, window resolution, permission checks and cancellation as a
+// normal step, but never open an approval prompt from the sampling loop.
+pub struct Detector {
+    engine: Engine,
+    field: String,
+    expected: Value,
+    pub source: String,
+}
+
+impl Detector {
+    pub fn new(node: &Value, entries: Vec<Entry>) -> Result<Self, String> {
+        if node["kind"] != "tool" || node["definition"].as_str().is_none_or(str::is_empty) {
+            return Err("请重新选择检测动作。".into());
+        }
+        let mut step = node.clone();
+        step["saveAs"] = json!("sample");
+        let engine = Engine::new(&json!([step]), entries)?;
+        let Action::Tool { slot, args, .. } = &engine.nodes[0].action else {
+            return Err("检测动作无效。".into());
+        };
+        let spec = &engine.entries[*slot].spec;
+        let hint = &spec["macro"];
+        if hint["trigger"]["mode"] != "poll" || hint["macro"] != true {
+            return Err("此工具未声明支持条件监测。".into());
+        }
+        let field = hint["condition"]["field"]
+            .as_str()
+            .filter(|s| !s.is_empty());
+        let expected = &hint["condition"]["equals"];
+        if !matches!(
+            expected,
+            Value::Bool(_) | Value::Number(_) | Value::String(_)
+        ) {
+            return Err("检测工具的条件值无效。".into());
+        }
+        let field = field.ok_or("检测工具缺少条件字段。")?.to_owned();
+        let mut sources = vec![spec];
+        if window_selector(args).is_some() {
+            sources.push(&engine.entries[engine.list.ok_or("无法列出窗口。")?].spec);
+        }
+        let mut source = String::new();
+        for item in sources {
+            if item["readOnly"] != true
+                || item["approval"] != false
+                || item["confirm"] == "question"
+            {
+                let name = item["title"].as_str().unwrap_or("检测工具");
+                return Err(format!(
+                    "监测需要已授权的只读工具「{name}」，请检查插件授权。"
+                ));
+            }
+            source.push_str(&format!("{}:{};", item["grantId"], item["connection"]));
+        }
+        Ok(Self {
+            field,
+            expected: expected.clone(),
+            source,
+            engine,
+        })
+    }
+
+    pub fn sample(mut self, cancelled: Arc<AtomicBool>) -> Result<bool, String> {
+        self.engine.cancelled = cancelled;
+        let vars = self.engine.execute(|_| true)?;
+        let actual = lookup(&vars, &format!("sample.{}", self.field))?;
+        if std::mem::discriminant(actual) != std::mem::discriminant(&self.expected) {
+            return Err(format!("检测结果「{}」类型不符。", self.field));
+        }
+        Comparison::Eq.test(actual, &self.expected)
+    }
+}
+
+fn window_selector(args: &Map<String, Value>) -> Option<&Value> {
+    let selector = args.get("window_id")?.as_object()?;
+    if selector.len() != 1 {
+        return None;
+    }
+    selector.get("$window")
+}
+
+// A bound mode is checked again after variable substitution. Only the built-in
+// input actions can use the active window in place of an explicit selector.
+fn use_foreground(spec: &Value, args: &Map<String, Value>) -> Result<bool, String> {
+    if spec["group"] != "input" || spec["plugin"] != "rmt-input" || args.contains_key("window_id") {
+        return Ok(false);
+    }
+    let mode = args
+        .get("mode")
+        .unwrap_or(&spec["parameters"]["properties"]["mode"]["default"]);
+    if mode == "background" {
+        return Err("后台输入需要指定目标窗口。".into());
+    }
+    Ok(true)
+}
+
+// Type-check bound fields again after substitution. The service still owns
+// full JSON Schema validation and any domain-specific constraints.
+fn check_values(schema: &Value, args: &Map<String, Value>, unbound: bool) -> Result<(), String> {
+    for (key, value) in args {
+        if unbound
+            && value.as_object().is_some_and(|m| {
+                m.len() == 1
+                    && (m.contains_key("$var") || (key == "window_id" && m.contains_key("$window")))
+            })
+        {
+            continue;
+        }
+        let field = &schema["properties"][key];
+        let valid = match field["type"].as_str() {
+            Some("string") => value.is_string(),
+            Some("boolean") => value.is_boolean(),
+            Some("number") => value.is_number(),
+            Some("integer") => value.is_i64() || value.is_u64(),
+            Some("array") => value.is_array(),
+            Some("object") => value.is_object(),
+            Some("null") => value.is_null(),
+            _ => true,
+        };
+        if !valid
+            || field["enum"]
+                .as_array()
+                .is_some_and(|allowed| !allowed.contains(value))
+        {
+            return Err(format!("参数「{key}」的类型或选项无效。"));
+        }
+    }
+    Ok(())
+}
+
+// Validate both branches before the first operation. Never resolve by title or
+// an adapted chat function name, and never copy access flags from saved data.
+fn preflight(
+    nodes: &mut [Node],
+    entries: &[Entry],
+    list: Option<usize>,
+    ids: &mut HashSet<String>,
+    variables: &mut HashSet<String>,
+) -> Result<(), String> {
+    for node in nodes.iter_mut().filter(|n| !n.disabled) {
+        if node.id.trim().is_empty() || !ids.insert(node.id.clone()) {
+            return Err("步骤编号为空或重复，请重新添加该步骤。".into());
+        }
+        if !node.drafts.is_empty() {
+            return Err("请先修正未完成的参数编辑。".into());
+        }
+        let check = |path: &str| {
+            if !variables.contains(path.split('.').next().unwrap_or_default())
+                || path.split('.').any(|part| part.trim().is_empty())
+            {
+                return Err(format!("找不到变量「{path}」，请先在前序步骤中保存结果。"));
+            }
+            Ok(None)
+        };
+        match &mut node.action {
+            Action::If {
+                left,
+                right,
+                then,
+                otherwise,
+                ..
+            } => {
+                check(left)?;
+                bindings(right, &check)?;
+                let mut alternate = variables.clone();
+                preflight(then, entries, list, ids, variables)?;
+                preflight(otherwise, entries, list, ids, &mut alternate)?;
+                // Only outputs available on both paths are safe after a branch.
+                variables.retain(|name| alternate.contains(name));
+            }
+            Action::Tool {
+                plugin,
+                server,
+                raw_name,
+                definition,
+                args,
+                save_as,
+                slot,
+            } => {
+                let matches = |s: &Value| {
+                    s["plugin"] == *plugin
+                        && s["server"] == *server
+                        && s["rawName"] == *raw_name
+                        && s["blocked"] != true
+                        && !matches!(s["group"].as_str(), Some("skill" | "conversation"))
+                };
+                let mut candidates = entries.iter().enumerate().filter(|(_, e)| matches(&e.spec));
+                let (index, entry) = candidates.next().ok_or_else(|| {
+                    format!("动作 {plugin} / {raw_name} 不可用，请检查插件和工具授权。")
+                })?;
+                let spec = &entry.spec;
+                if candidates.next().is_some()
+                    || definition
+                        .as_ref()
+                        .is_some_and(|d| spec["definition"] != *d)
+                {
+                    return Err(format!(
+                        "动作 {raw_name} 的定义已变化，请检查参数并重新选择。"
+                    ));
+                }
+                if !save_as.is_empty()
+                    && (save_as.trim() != save_as
+                        || save_as.contains('.')
+                        || save_as.chars().any(char::is_control))
+                {
+                    return Err(format!(
+                        "动作 {raw_name} 的变量名不能包含点号、控制字符或首尾空格。"
+                    ));
+                }
+                let implicit = use_foreground(spec, args)?.then_some("window_id");
+                ai_tools::check_fields(&spec["parameters"], args, implicit)
+                    .map_err(|_| format!("请检查动作 {raw_name} 的必填参数和参数名称。"))?;
+                check_values(&spec["parameters"], args, true)
+                    .map_err(|message| format!("动作 {raw_name} 的{message}"))?;
+                for value in args.values_mut() {
+                    bindings(value, &check)?;
+                }
+                if let Some(selector) = window_selector(args) {
+                    if !matches!(
+                        spec["group"].as_str(),
+                        Some("input" | "desktop" | "vision" | "ocr")
+                    ) || spec["parameters"]["properties"]["window_id"].is_null()
+                        || selector.as_str().is_none_or(|s| s.trim().is_empty())
+                    {
+                        return Err(format!("请检查动作 {raw_name} 的窗口标题。"));
+                    }
+                    if list.is_none() {
+                        return Err("列出窗口工具不可用，请检查插件和工具授权。".into());
+                    }
+                }
+                if !save_as.is_empty() {
+                    variables.insert(save_as.clone());
+                }
+                *slot = index;
+            }
+        }
+    }
+    Ok(())
+}
+
+type Variables = HashMap<String, Value>;
+fn lookup<'a>(variables: &'a Variables, path: &str) -> Result<&'a Value, String> {
+    let mut parts = path.split('.');
+    let value = variables.get(parts.next().unwrap_or_default());
+    parts
+        .fold(value, |value, key| {
+            let parent = value?;
+            if parent.is_array() {
+                parent.get(key.parse::<usize>().ok()?)
+            } else {
+                parent.get(key)
+            }
+        })
+        .ok_or_else(|| format!("变量或字段「{path}」不存在，请检查前序步骤的输出。"))
+}
+
+// A reference preserves its JSON type. Its result is data, never another
+// expression, even if an external server returned an object named "$var".
+fn bindings(
+    value: &mut Value,
+    resolve: &impl Fn(&str) -> Result<Option<Value>, String>,
+) -> Result<(), String> {
+    match value {
+        Value::Object(fields) if fields.len() == 1 && fields.contains_key("$var") => {
+            let path = fields["$var"].as_str().ok_or("请填写变量路径。")?;
+            if let Some(data) = resolve(path)? {
+                *value = data;
+            }
+        }
+        Value::Object(fields) => {
+            for field in fields.values_mut() {
+                bindings(field, resolve)?;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                bindings(item, resolve)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn select_window(list: &Value, title: &str) -> Result<Value, String> {
+    if list["truncated"] == true {
+        return Err("窗口列表已截断，无法确认标题唯一。请减少打开的窗口后重试。".into());
+    }
+    let mut matches = list["windows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|w| w["title"] == title);
+    let window = matches
+        .next()
+        .ok_or_else(|| format!("找不到标题完全匹配「{title}」的窗口。"))?;
+    if matches.next().is_some() {
+        return Err(format!("存在多个标题为「{title}」的窗口，已停止操作。"));
+    }
+    Ok(window["window_id"].clone())
+}
+
+struct Run<'a> {
+    tools: ToolSession<'a>,
+    entries: &'a [Entry],
+    list: Option<usize>,
+    report: &'a dyn Fn(Value) -> bool,
+    seq: usize,
+    variables: Variables,
+    windows: Option<Value>,
+}
+
+impl Run<'_> {
+    fn substitute(&self, value: &mut Value) -> Result<(), String> {
+        bindings(value, &|path| {
+            lookup(&self.variables, path).map(|v| Some(v.clone()))
+        })
+    }
+    fn block(&mut self, nodes: &[Node]) -> Result<(), String> {
+        for node in nodes.iter().filter(|n| !n.disabled) {
+            self.tools.check()?;
+            let report = self.report;
+            let emit = |mut event: Value| {
+                event["nodeId"] = json!(node.id);
+                report(event)
+            };
+            match &node.action {
+                Action::If {
+                    left,
+                    op,
+                    right,
+                    then,
+                    otherwise,
+                } => {
+                    self.seq += 1;
+                    let step = Step::new(self.seq, 1, "if", &emit);
+                    step.show("running", "")?;
+                    let check = || {
+                        let mut value = right.clone();
+                        self.substitute(&mut value)?;
+                        op.test(lookup(&self.variables, left)?, &value)
+                    };
+                    let matched = match check() {
+                        Ok(ok) => ok,
+                        Err(message) => {
+                            step.show("error", &message)?;
+                            return Err(message);
+                        }
+                    };
+                    step.emit(
+                        "success",
+                        if matched {
+                            "条件成立"
+                        } else {
+                            "条件不成立"
+                        },
+                        json!({"result":matched.to_string()}),
+                    )?;
+                    self.block(if matched { then } else { otherwise })?;
+                }
+                Action::Tool {
+                    slot,
+                    args,
+                    save_as,
+                    ..
+                } => {
+                    if window_selector(args).is_some() && self.windows.is_none() {
+                        self.call(
+                            self.list.ok_or("无法列出窗口。")?,
+                            &Map::new(),
+                            &|mut event| {
+                                // Implicit resolution should not expose unrelated window names.
+                                if let Some(object) = event.as_object_mut() {
+                                    object.remove("windows");
+                                    object.remove("result");
+                                }
+                                emit(event)
+                            },
+                        )?;
+                    }
+                    let value = self.call(*slot, args, &emit)?;
+                    if !save_as.is_empty() {
+                        self.variables.insert(save_as.clone(), value);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn arguments(&self, entry: &Entry, args: &Map<String, Value>) -> Result<String, String> {
+        let mut actual = args.clone();
+        for field in actual.values_mut() {
+            self.substitute(field)?;
+        }
+        if let Some(title) = window_selector(args).and_then(Value::as_str) {
+            let list = self.windows.as_ref().ok_or("无法读取窗口列表。")?;
+            actual.insert("window_id".into(), select_window(list, title)?);
+        } else if use_foreground(&entry.spec, &actual)? {
+            actual.insert("window_id".into(), json!(self.tools.foreground_window()?));
+        }
+        check_values(&entry.spec["parameters"], &actual, false)?;
+        serde_json::to_string(&actual).map_err(|_| "工具参数无效。".into())
+    }
+
+    fn call(
+        &mut self,
+        index: usize,
+        args: &Map<String, Value>,
+        report: &dyn Fn(Value) -> bool,
+    ) -> Result<Value, String> {
+        self.seq += 1;
+        let entry = &self.entries[index];
+        let name = entry.spec["name"].as_str().ok_or("无效的工具。")?;
+        let step = Step::new(self.seq, 1, name, report);
+        let arguments = match self.arguments(entry, args) {
+            Ok(value) => value,
+            Err(message) => {
+                step.show("error", &message)?;
+                return Err(message);
+            }
+        };
+        let mut reply = self.tools.execute(entry, &arguments, step)?;
+        if reply["ok"] != true {
+            return Err(reply["error"]
+                .as_str()
+                .unwrap_or("工具调用失败。")
+                .to_owned());
+        }
+        let value = reply["result"].take();
+        if self.list == Some(index) {
+            self.windows = Some(value.clone());
+        }
+        Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        cell::{Cell, RefCell},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    fn action(id: &str, raw: &str, args: Value) -> Value {
+        json!({"kind":"tool","id":id,"plugin":"demo","server":"demo","rawName":raw,
+            "definition":"version1","args":args})
+    }
+
+    fn entry(name: &str, f: impl Fn(Map<String, Value>) -> Value + Send + Sync + 'static) -> Entry {
+        Entry {
+            spec: json!({"name":name,"plugin":"demo","server":"demo","rawName":name,
+                "definition":"version1","group":"external","approval":false,
+                "parameters":{"type":"object"}}),
+            invoke: Arc::new(move |args, _| Ok(f(args))),
+            remember: None,
+        }
+    }
+
+    #[test]
+    fn only_declared_read_only_authorized_detectors_are_sampled() {
+        let node = action("t", "detect", json!({}));
+        let detector = |value: Value| {
+            let mut e = entry("detect", move |_| value.clone());
+            e.spec["readOnly"] = json!(true);
+            e.spec["macro"] = json!({"macro":true,"trigger":{"mode":"poll"},"condition":{"field":"found","equals":true}});
+            e
+        };
+        let run = |value| {
+            Detector::new(&node, vec![detector(value)])
+                .unwrap()
+                .sample(Arc::default())
+        };
+        assert_eq!(run(json!({"found":true})), Ok(true));
+        assert_eq!(run(json!({"found":false})), Ok(false));
+        assert!(run(json!({"found":"false"})).is_err());
+        assert!(run(json!({})).is_err());
+        for (field, value) in [
+            ("readOnly", json!(false)),
+            ("approval", json!(true)),
+            ("macro", json!({"macro":true})),
+            ("blocked", json!(true)),
+            ("definition", json!("v2")),
+        ] {
+            let mut e = detector(json!({}));
+            e.spec[field] = value;
+            assert!(Detector::new(&node, vec![e]).is_err());
+        }
+        let mut invalid = node.clone();
+        invalid["kind"] = json!("if");
+        assert!(Detector::new(&invalid, vec![]).is_err());
+        let mut bound = node;
+        bound["args"] = json!({"path":{"$var":"earlier"}});
+        assert!(Detector::new(&bound, vec![detector(json!({}))]).is_err());
+    }
+
+    #[test]
+    fn variables_are_typed_and_only_the_selected_branch_executes() {
+        for found in [true, false] {
+            let search = entry(
+                "find",
+                move |_| json!({"found":found,"matches":[{"x":27}],"meta":{"$var":"do.not.evaluate"}}),
+            );
+            let mut click = entry("click", |args| {
+                assert_eq!(args["x"], 27);
+                assert_eq!(args["data"][0], json!({"$var":"do.not.evaluate"}));
+                json!({"ok":true})
+            });
+            click.spec["parameters"]["properties"] = json!({"x":{"type":"integer"}});
+            let fail = entry("missing", |_| json!({"text":"未命中"}));
+            let mut first = action("a", "find", json!({}));
+            first["saveAs"] = json!("结果");
+            let steps = json!([first,{"id":"b","kind":"if","left":"结果.found","op":"eq","right":true,
+                "then":[action("c","click",json!({"x":{"$var":"结果.matches.0.x"},"data":[{"$var":"结果.meta"}]}))],
+                "else":[action("d","missing",json!({}))]}]);
+            let seen = RefCell::new(vec![]);
+            Engine::new(&steps, vec![search, click, fail])
+                .unwrap()
+                .run(|event| {
+                    if event["step"]["state"] == "success" {
+                        seen.borrow_mut()
+                            .push(event["nodeId"].as_str().unwrap().to_owned());
+                    }
+                    true
+                })
+                .unwrap();
+            assert_eq!(seen.into_inner(), ["a", "b", if found { "c" } else { "d" }]);
+        }
+    }
+
+    #[test]
+    fn only_foreground_macro_input_can_omit_the_window() {
+        let mut input = entry("press_key", |_| panic!("unexpected input"));
+        input.spec["plugin"] = json!("rmt-input");
+        input.spec["group"] = json!("input");
+        input.spec["parameters"] = json!({
+            "properties":{"window_id":{"type":"string"},"key":{"type":"string"},
+                "mode":{"type":"string","default":"foreground","enum":["foreground","background"]}},
+            "required":["key","window_id"],"additionalProperties":false
+        });
+        let press = |args| {
+            let mut node = action("key", "press_key", args);
+            node["plugin"] = json!("rmt-input");
+            node
+        };
+        let compile = |args, tool| Engine::new(&json!([press(args)]), vec![tool]);
+        let simple = json!({"key":"A"});
+        assert!(compile(simple.clone(), input.clone()).is_ok());
+        assert!(compile(json!({"key":"A","mode":"foreground"}), input.clone()).is_ok());
+        assert!(compile(json!({"key":"A","mode":"background"}), input.clone()).is_err());
+        assert!(compile(json!({"mode":"foreground"}), input.clone()).is_err());
+        // A named target still requires list_windows. Direct MCP calls still require an ID.
+        assert!(
+            compile(
+                json!({"key":"A","window_id":{"$window":"Title"}}),
+                input.clone()
+            )
+            .is_err()
+        );
+        assert!(ai_tools::prepare(&input, &simple.to_string(), &HashMap::new()).is_err());
+        let mut other = input.clone();
+        other.spec["group"] = json!("external");
+        assert!(compile(simple.clone(), other).is_err());
+        let mut default_background = input.clone();
+        default_background.spec["parameters"]["properties"]["mode"]["default"] =
+            json!("background");
+        assert!(compile(simple, default_background).is_err());
+
+        let mut seed = action("before", "read", json!({}));
+        seed["saveAs"] = json!("data");
+        let read = entry("read", |_| json!({"mode":"background"}));
+        let steps = json!([seed, press(json!({"key":"A","mode":{"$var":"data.mode"}}))]);
+        let result = Engine::new(&steps, vec![read, input])
+            .unwrap()
+            .run(|_| true);
+        assert_eq!(result.unwrap_err(), "后台输入需要指定目标窗口。");
+    }
+
+    #[test]
+    fn preflight_rejects_stale_or_unauthorized_dependencies_and_invalid_drafts() {
+        let valid = action("x", "work", json!({}));
+        let tool = entry("work", |_| panic!("must not execute during preflight"));
+        for (key, value) in [
+            ("plugin", json!("other")),
+            ("server", json!("other")),
+            ("definition", json!("old")),
+            ("drafts", json!({"nested":"{"})),
+        ] {
+            let mut bad = valid.clone();
+            bad[key] = value;
+            let mut seed = action("before", "work", json!({}));
+            seed["saveAs"] = json!("x");
+            let mut steps = json!([seed,{"id":"cond","kind":"if","left":"x","op":"eq","right":1,"then":[bad],"else":[]}]);
+            assert!(Engine::new(&steps, vec![tool.clone()]).is_err());
+            steps[1]["then"][0]["disabled"] = json!(true);
+            assert!(Engine::new(&steps, vec![tool.clone()]).is_ok());
+        }
+        for (key, value) in [
+            ("group", json!("skill")),
+            ("group", json!("conversation")),
+            ("blocked", json!(true)),
+            ("parameters", json!({"required":["key"]})),
+        ] {
+            let mut bad = tool.clone();
+            bad.spec[key] = value;
+            assert!(Engine::new(&json!([valid]), vec![bad]).is_err());
+        }
+    }
+
+    #[test]
+    fn an_invalid_binding_stops_before_invocation() {
+        for path in ["data.missing", "data.text"] {
+            let first = entry("read", |_| json!({"text":"27"}));
+            let mut second = entry("write", |_| panic!("missing or wrongly typed value"));
+            second.spec["parameters"]["properties"] = json!({"x":{"type":"integer"}});
+            let mut read = action("1", "read", json!({}));
+            read["saveAs"] = json!("data");
+            let steps = json!([read, action("2", "write", json!({"x":{"$var":path}}))]);
+            let error = Cell::new(false);
+            assert!(
+                Engine::new(&steps, vec![first, second])
+                    .unwrap()
+                    .run(|event| {
+                        if event["step"]["state"] == "error" {
+                            assert_eq!(event["nodeId"], "2");
+                            error.set(true);
+                        }
+                        true
+                    })
+                    .is_err()
+            );
+            assert!(error.get());
+        }
+    }
+
+    #[test]
+    fn window_titles_resolve_once_per_run_and_must_be_unique() {
+        let mut listing = entry("list_windows", |_| {
+            json!({
+                "windows":[{"title":"测试窗口","window_id":"id-1"}],"truncated":false
+            })
+        });
+        listing.spec["group"] = json!("desktop");
+        let mut pixel = entry("get_pixel_color", |args| {
+            assert_eq!(args["window_id"], "id-1");
+            json!({"x":1,"y":2,"color":"#012345"})
+        });
+        pixel.spec["group"] = json!("desktop");
+        pixel.spec["parameters"]["properties"] = json!({"window_id":{"type":"string"}});
+        let args = json!({"window_id":{"$window":"测试窗口"},"x":1,"y":2});
+        let steps = json!([
+            action("1", "get_pixel_color", args.clone()),
+            action("2", "get_pixel_color", args)
+        ]);
+        let lists = Cell::new(0);
+        Engine::new(&steps, vec![listing, pixel])
+            .unwrap()
+            .run(|event| {
+                if event["step"]["name"] == "list_windows" && event["step"]["state"] == "success" {
+                    assert!(event.get("windows").is_none());
+                    assert!(event.get("result").is_none());
+                    lists.set(lists.get() + 1);
+                }
+                true
+            })
+            .unwrap();
+        assert_eq!(lists.get(), 1);
+        for windows in [
+            json!({"windows":[{"title":"测试窗口 A"}]}),
+            json!({"windows":[{"title":"测试窗口"},{"title":"测试窗口"}]}),
+            json!({"windows":[{"title":"测试窗口"}],"truncated":true}),
+        ] {
+            assert!(select_window(&windows, "测试窗口").is_err());
+        }
+    }
+
+    #[test]
+    fn grants_are_local_to_a_run_and_no_model_round_limit_applies() {
+        let executed = Arc::new(AtomicUsize::new(0));
+        let count = executed.clone();
+        let mut tool = entry("action", move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            json!({})
+        });
+        tool.spec["approval"] = json!(true);
+        tool.remember = Some(Arc::new(|| panic!("must never grant persistently")));
+        let steps = Value::Array(
+            (0..30)
+                .map(|i| action(&format!("n{i}"), "action", json!({})))
+                .collect(),
+        );
+        for mode in ["chat", "deny", "stop"] {
+            let engine = Engine::new(&steps, vec![tool.clone()]).unwrap();
+            let approval = engine.approval.clone();
+            let cancelled = engine.cancelled.clone();
+            let asked = Cell::new(0);
+            let result = engine.run(|event| {
+                if event["step"]["state"] == "approval" {
+                    asked.set(asked.get() + 1);
+                    let ticket = event["ticket"].as_str().unwrap();
+                    assert_eq!(event["canSave"], false);
+                    assert!(approval.decide(ticket, "always").is_err());
+                    assert!(approval.decide(ticket, "chat-plugin").is_err());
+                    if mode == "stop" {
+                        cancelled.store(true, Ordering::Release);
+                    } else {
+                        approval.decide(ticket, mode).unwrap();
+                    }
+                }
+                true
+            });
+            assert_eq!(asked.get(), 1);
+            assert_eq!(result.is_ok(), mode == "chat");
+            assert_eq!(executed.load(Ordering::SeqCst), 30);
+        }
+    }
+}

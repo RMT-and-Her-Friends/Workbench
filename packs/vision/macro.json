@@ -1,0 +1,47 @@
+{
+  "tools": {
+    "vision/find_image": {
+      "macro": true,
+      "category": "图像识别",
+      "icon": "image-search",
+      "editors": {
+        "window_id": "window-picker",
+        "path": "image-picker",
+        "template_path": "image-picker"
+      },
+      "trigger": { "mode": "poll", "interval": 500, "edge": "rising" },
+      "condition": {
+        "field": "found",
+        "equals": true
+      }
+    },
+    "vision/find_images": {
+      "macro": true,
+      "category": "图像识别",
+      "icon": "image-search",
+      "editors": {
+        "window_id": "window-picker",
+        "path": "image-picker"
+      },
+      "trigger": { "mode": "poll", "interval": 500, "edge": "rising" },
+      "condition": {
+        "field": "found",
+        "equals": true
+      }
+    },
+    "vision/find_color_pattern": {
+      "macro": true,
+      "category": "图像识别",
+      "icon": "image-search",
+      "editors": {
+        "window_id": "window-picker",
+        "path": "image-picker"
+      },
+      "trigger": { "mode": "poll", "interval": 500, "edge": "rising" },
+      "condition": {
+        "field": "found",
+        "equals": true
+      }
+    }
+  }
+}

@@ -1,0 +1,598 @@
+import {h,icon} from '../dom.js'
+import {request,runtimeEvents} from '../protocol.js'
+import {find,role,notify,detail} from './controls.js'
+import {dismissOverlay} from '../views/sidebars.js'
+
+const labels = {
+  queued:'排队中', approval:'等待确认', running:'执行中', success:'已完成',
+  denied:'已拒绝', error:'失败', stopped:'已停止',
+}
+const catalog = new Map()
+const pluginsByName = new Map()
+const preferences = new WeakMap()
+const expanded = new WeakSet()
+// Keep raw results out of conversation JSON and future prompts.
+const receipts = new WeakMap()
+const groups = {basic:'基础', files:'文件', terminal:'终端', desktop:'窗口与取色', input:'键鼠输入', vision:'图像识别', ocr:'文字识别 · OCR', conversation:'任务协作', skill:'技能 · 模型可按需读取正文，工具需单独授权', external:'外部工具 · 手动选择'}
+const impact = {
+  calculate:'将在本机计算表达式并发送结果',
+  get_current_time:'将把当前时间发送给模型',
+  wait:'将等待指定时间后继续',
+  update_plan:'将更新本次对话的任务计划',
+  read_file:'将发送文件正文',
+  view_image:'选择「读取并发送」会将本机图片发送给支持视觉的模型',
+  list_directory:'将发送当前目录中的名称和类型',
+  write_file:'将在本机新建文件，不覆盖已有文件。将发送创建结果',
+  edit_file:'将在原文件中替换唯一匹配的文本。将发送修改结果',
+  search_files:'将搜索此目录及子目录，发送匹配路径、行号和文本片段',
+  run_command:'将以当前用户权限运行 Windows PowerShell 并发送输出和退出码。命令可以修改文件和访问网络，停止无法撤销已生效的更改',
+  list_windows:'将发送可见窗口的标题、标识和尺寸',
+  focus_window:'将切换到目标窗口并发送切换结果',
+  get_pixel_color:'在本机读取目标窗口像素，仅发送坐标和颜色',
+  find_color:'在本机搜索目标窗口画面，仅发送匹配结果，不发送图片',
+  capture_window:'仅截取目标窗口的客户区。选择「截图并发送」会将图片发送给支持视觉的模型',
+  click_window:'向目标窗口发送点击操作，默认为左键单击',
+  press_key:'向目标窗口发送按键并释放',
+  key_chord:'将向当前焦点控件发送组合键，可能触发快捷操作',
+  type_text:'向目标窗口输入文字，请核对目标和内容',
+  move_mouse:'向目标窗口发送鼠标移动操作',
+  scroll_mouse:'将在指定位置滚动鼠标滚轮',
+  drag_mouse:'将按住鼠标键从起点拖至终点，再释放',
+  input_sequence:'将按顺序执行以上全部步骤。停止时会尝试释放按键，已经生效的操作无法撤销',
+  find_image:'将在本机比对模板，只发送匹配位置和分数',
+  find_images:'将用同一帧画面比对多个模板，只发送各模板的匹配结果',
+  find_color_pattern:'将在本机搜索多点颜色，只发送匹配结果',
+  list_ocr_languages:'将发送本机可用的 OCR 语言和默认语言',
+  read_text:'在本机识别。选择「识别并发送」会把文字与行框发送给模型，图片留在本机',
+  find_text:'在本机识别。选择「查找并发送」会把匹配文字和位置发送给模型，图片留在本机',
+}
+const menu = find('#tool-menu'), toggle = role('tool-toggle'), manage = role('tool-manage')
+const refresh = role('tool-refresh'), serversView = role('tool-servers')
+const pluginsView = role('plugins'), pluginList = find('.plugin-list')
+const toolList = find('.tool-list')
+const sideTools = find('#chat-tool-list'), sideSearch = role('chat-tool-search')
+const sideManage = role('side-tool-manage'), sideRefresh = role('side-refresh')
+const sideChecks = new Map()
+const composer = role('composer'), hints = role('skill-hints')
+let manualSkills = [], lastQuery
+let servers = [], changed = false, currentChat, currentBusy
+let draft = {enabled:false, names:[]}
+
+function options(chat) {
+  if (!chat) return draft
+  if (!preferences.has(chat)) preferences.set(chat,{enabled:false, names:[]})
+  return preferences.get(chat)
+}
+
+const policies = {
+  auto:'自动判断', prompt:'每次询问', writes:'仅写入询问', approve:'始终允许', deny:'禁止使用',
+}
+
+function policySelect(plugin,item) {
+  const select = h('select')
+  const current = item ? item.policy : plugin.policy
+  select.dataset.role = item ? 'tool-policy' : 'plugin-policy'
+  select.ariaLabel = item ? item.title+' 的授权策略' : plugin.name+' 的默认授权策略'
+  if (item) {
+    select.dataset.tool = item.name
+    const result = item.blocked ? '禁用' : item.confirm === 'question' ? '选择' : item.approval ? '询问' : '允许'
+    select.add(new Option(current === 'inherit' ? '继承 · '+result : '继承插件默认','inherit'))
+    select.title = '选择「继承」可恢复插件的「'+policies[plugin.policy]+'」策略。'
+    if (item.confirm === 'question') select.title += '此工具始终需要你回答问题。'
+    if (plugin.policy === 'deny') select.title = '插件已禁止使用。更改插件默认授权后，单项设置才会生效。'
+  } else {
+    select.dataset.plugin = plugin.name
+    select.title = plugin.enabled ? '单个工具的设置优先。禁止使用会停用此插件的所有工具。' : '启用插件后可设置授权。'
+  }
+  for (const [mode,label] of Object.entries(policies)) select.add(new Option(label,mode))
+  select.value = current
+  select.disabled = !plugin.enabled
+  select.onchange = async () => {
+    const mode = select.value
+    if (mode === current) return
+    await reloadTools('ai.policy',{plugin:plugin.name,stamp:plugin.stamp,mode,tool:item?.policyKey,definition:item?.definition})
+    if (select.isConnected) select.value = current
+  }
+  return select
+}
+
+// A macro uses the same persistent tool policies without changing which
+// tools are selected for chat. Only show dependencies of its actual steps.
+export function macroPolicies(steps) {
+  const used = new Set()
+  const tools = [...catalog.values()]
+  function visit(nodes) {
+    for (const n of nodes) {
+      if (n.disabled) continue
+      if (n.kind === 'if') { visit(n.then); visit(n.else); continue }
+      const spec = tools.find(t => t.plugin === n.plugin && t.server === n.server && t.rawName === n.rawName)
+      if (!spec || spec.group === 'skill' || spec.group === 'conversation') continue
+      if (n.args.window_id?.$window && spec.group !== 'external' && catalog.has('list_windows'))
+        used.add(catalog.get('list_windows'))
+      used.add(spec)
+    }
+  }
+  visit(steps)
+  return [...used].map(item => {
+    const select = policySelect(pluginsByName.get(item.plugin),item)
+    select.dataset.role = 'trigger-policy'
+    const status = item.blocked ? '已禁止' : item.approval ? '需确认' : '已允许'
+    const row = h('label','mt-policy',h('span','',item.title),h('small','',status),select)
+    row.title = item.plugin+' / '+item.rawName
+    return row
+  })
+}
+
+export function initTools({tools,servers:services,plugins,pluginWarnings,pluginDir}) {
+  runtimeEvents.dispatchEvent(new CustomEvent('catalog',{detail:{tools,plugins}}))
+  catalog.clear()
+  for (const item of tools) catalog.set(item.name,item)
+  pluginsByName.clear()
+  for (const p of plugins) pluginsByName.set(p.name,p)
+  servers = services
+  const active = plugins.filter(p => p.enabled)
+  manualSkills = active.flatMap(p => p.skills).filter(skill => skill.manual)
+  lastQuery = undefined
+  const warn = text => h('div','server-error',text)
+  const summary = pluginsView.querySelector('summary span')
+  const warnings = pluginWarnings.length > 0 || plugins.some(p => p.warnings.length)
+  summary.textContent = active.length+'/'+plugins.length+' 已启用' + (warnings ? ' · 有提示' : '')
+  pluginsView.dataset.warning = String(warnings)
+  pluginList.replaceChildren(
+    h('div','', '将插件文件夹放入以下目录后刷新列表。',h('code','',pluginDir)),
+    manualSkills.length ? h('div','', '在输入框键入 / 选择技能，发送时加载正文。') : null,
+    ...pluginWarnings.map(warn),
+    ...plugins.toSorted((a,b) => a.bundled-b.bundled).map(p => {
+      const action = h('button','',p.enabled ? '停用' : p.bundled ? '启用' : '信任并启用')
+      action.dataset.role = p.enabled ? 'plugin-disable' : 'plugin-enable'
+      action.dataset.plugin = p.name
+      action.ariaLabel = action.textContent+' '+p.name
+      action.onclick = () => reloadTools('ai.plugin',{name:p.name,stamp:p.stamp,enabled:!p.enabled})
+      const meta = [p.bundled && '预装', p.displayName && p.displayName !== p.name && p.name, p.version].filter(Boolean)
+      return h('div','plugin-row',
+        h('div','plugin-title',h('bdi','',p.displayName || p.name),h('span','',meta.join(' · ')),p.enabled ? action : null),
+        p.description ? h('div','',p.description) : null,
+        h('code','',p.path),
+        p.servers.length ? h('div','plugin-policy',h('bdi','', 'MCP 服务　'+p.servers.join('、')),
+          h('span','', '默认授权'),policySelect(p)) : null,
+        p.skills.length ? h('div','', '技能　',h('bdi','',p.skills.map(s => s.command).join('、'))) : null,
+        ...p.warnings.map(warn),
+        p.enabled ? null : h('div','plugin-title',p.servers.length ? warn('启用后，插件会以当前用户权限运行本地程序。') : null,action))
+    }))
+  renderSideTools()
+  renderSidePlugins(plugins,pluginWarnings)
+  changed = true
+}
+
+function renderSideTools() {
+  const groupsByName = new Map()
+  sideChecks.clear()
+  for (const item of catalog.values()) {
+    const label = item.group === 'external' ? pluginsByName.get(item.plugin)?.displayName || item.plugin
+      : item.group === 'skill' ? '技能' : groups[item.group] || item.group
+    const check = h('input')
+    check.type = 'checkbox'
+    check.dataset.sideTool = item.name
+    sideChecks.set(item.name,check)
+    const row = h('label','side-tool',check,h('span','',item.title))
+    row.title = [item.description,item.rawName].filter(Boolean).join('\n')
+    if (item.blocked) row.append(h('small','','已禁止'))
+    if (!groupsByName.has(label)) groupsByName.set(label,[])
+    groupsByName.get(label).push(row)
+  }
+  sideTools.replaceChildren(...Array.from(groupsByName,([name,rows]) => {
+    const details = h('details','',h('summary','',icon('down'),h('span','',name),h('small','',rows.length)),...rows)
+    details.open = true
+    return details
+  }),h('p','','没有匹配的工具'))
+  filterSideTools()
+}
+
+function filterSideTools() {
+  if (!sideTools.lastElementChild) return
+  const query = sideSearch.value.trim().toLowerCase()
+  let total = 0
+  for (const group of sideTools.querySelectorAll('details')) {
+    const title = group.querySelector('span').textContent
+    let count = 0
+    for (const row of group.querySelectorAll('label')) {
+      row.hidden = ![title,row.textContent,row.title].some(s => s.toLowerCase().includes(query))
+      if (!row.hidden) count++
+    }
+    group.querySelector('small').textContent = count
+    group.hidden = !count
+    if (query && count) group.open = true
+    total += count
+  }
+  sideTools.lastElementChild.hidden = total > 0
+  sideTools.scrollTop = 0
+}
+sideSearch.oninput = filterSideTools
+sideManage.onclick = () => { dismissOverlay(); manage.click() }
+sideRefresh.onclick = () => refresh.click()
+
+function renderSidePlugins(plugins,warnings) {
+  const list = find('#side-plugin-list')
+  const opened = new Set([...list.querySelectorAll('details[open]')].map(el=>el.dataset.name))
+  find('.side-overview span').textContent = plugins.filter(p=>p.enabled).length+' / '+plugins.length+' 已启用'
+  list.replaceChildren(...warnings.map(text=>h('p','',text)))
+  for (const p of plugins) {
+    const ids = p.servers.map(id => p.bundled || id === p.name ? id : p.name+'/'+id)
+    const services = servers.filter(s => ids.includes(s.id))
+    const offline = services.some(s=>!s.online)
+    const status = h('small','',!p.enabled ? '已停用' : offline ? '离线' : p.warnings.length ? '有提示' : '已启用')
+    status.dataset.status = !p.enabled ? 'off' : offline || p.warnings.length ? 'warning' : 'online'
+    const header = h('summary','',icon('down'),h('span','',p.displayName || p.name),status)
+    const info = h('div','side-info',h('div','',[p.name,p.version].filter(Boolean).join(' · ')))
+    if (p.description) info.append(h('div','',p.description))
+    for (const s of services) info.append(h('div','',s.id+' · '+(s.online ? s.count+' 个工具' : s.error || '离线')))
+    for (const detail of p.warnings) info.append(h('div','',detail))
+    if (p.skills.length) info.append(h('div','',p.skills.map(s=>s.command).join('、')))
+    const group = h('details','',header,info)
+    group.dataset.name = p.name
+    group.open = opened.has(p.name)
+    list.append(group)
+  }
+}
+
+function skillHints() {
+  const query = /^\/\S*$/.test(composer.value) ? composer.value.slice(1).toLowerCase() : null
+  if (query === lastQuery) return
+  lastQuery = query
+  const matches = query === null ? [] : manualSkills.filter(s =>
+    s.command.toLowerCase().includes(query) || s.description.toLowerCase().includes(query))
+  hints.replaceChildren(...matches.map(({command,description}) => {
+    const button = h('button','',h('span','',command),h('span','',description))
+    button.dataset.skill = command
+    button.title = description
+    button.onclick = () => {
+      composer.value = command+' '
+      composer.focus()
+      composer.dispatchEvent(new Event('input'))
+    }
+    return button
+  }))
+}
+
+function serverList() {
+  const online = servers.filter(s => s.online).length
+  const offline = online < servers.length
+  serversView.dataset.offline = String(offline)
+  serversView.querySelector('summary span').textContent = servers.length ? online + '/' + servers.length + ' 在线' : '暂无服务'
+  refresh.querySelector('span').textContent = refresh.disabled ? '正在刷新…' : offline ? '刷新并重连' : '刷新列表'
+  find('.server-list').replaceChildren(...servers.map(s => {
+    const name = h('bdi','',s.name || s.id)
+    const meta = [s.external ? '外部' : '', s.id !== name.textContent ? s.id : '', s.version].filter(Boolean)
+    const row = h('div','server-row',name,h('span','',meta.join(' · ')),h('small','',s.online ? s.count + ' 个工具' : '离线'))
+    row.dataset.role = 'tool-server'
+    row.dataset.server = s.id
+    row.dataset.online = String(s.online)
+    if (!s.online && s.error) row.append(h('div','server-error',s.error))
+    return row
+  }))
+}
+
+refresh.onclick = () => reloadTools()
+async function reloadTools(method='ai.refresh',params={}) {
+  if (refresh.disabled) return
+  refresh.disabled = sideRefresh.disabled = true
+  pluginList.inert = toolList.inert = sideTools.inert = true
+  refresh.querySelector('span').textContent = method === 'ai.policy' ? '正在保存…' : '正在刷新…'
+  try {
+    initTools(await request(method,params))
+    toolControls(currentChat,currentBusy)
+    if (method !== 'ai.policy' && (!catalog.size || servers.some(s => !s.online))) serversView.open = true
+  } catch (error) {
+    notify(detail(error))
+  } finally {
+    refresh.disabled = sideRefresh.disabled = false
+    pluginList.inert = toolList.inert = sideTools.inert = false
+    serverList()
+  }
+}
+
+export function startTools(chat) {
+  preferences.set(chat,draft)
+  draft = {enabled:false,names:[]}
+}
+
+function selectable(name) {
+  const item = catalog.get(name)
+  return item && !item.blocked
+}
+
+export function selectedTools(chat) {
+  const {enabled,names} = options(chat)
+  return enabled ? names.filter(selectable) : []
+}
+
+export function toolControls(chat,busy) {
+  currentChat = chat
+  currentBusy = busy
+  skillHints()
+  const prefs = options(chat)
+  const revoke = () => {
+    if (chat) request('ai.revoke',{id:chat.id}).catch(error => notify(detail(error)))
+  }
+  // Revocation cancels the current reply. Reconcile selection once it ends.
+  // The host still checks each tool definition immediately before execution.
+  if (!busy && prefs.names.some(name => !selectable(name))) {
+    if (prefs.enabled && prefs.names.some(name => !catalog.has(name))) revoke()
+    prefs.names = prefs.names.filter(selectable)
+    if (!prefs.names.length) prefs.enabled = false
+  }
+  if (busy && menu.matches(':popover-open')) menu.hidePopover()
+  toggle.disabled = busy || !catalog.size
+  manage.disabled = sideManage.disabled = busy
+  const selected = new Set(selectedTools(chat))
+  for (const [name,check] of sideChecks) {
+    check.checked = selected.has(name)
+    check.disabled = busy || !selectable(name)
+  }
+  // Both selectors update the same chat-scoped choice, including filtered rows.
+  const choose = (name,checked) => {
+    if (busy || refresh.disabled || !selectable(name)) return
+    if (checked) selected.add(name)
+    else selected.delete(name)
+    prefs.names = [...selected]
+    prefs.enabled = selected.size > 0
+    revoke()
+    toolControls(chat,false)
+  }
+  sideTools.onchange = e => choose(e.target.dataset.sideTool,e.target.checked)
+  toggle.ariaPressed = String(prefs.enabled)
+  toggle.replaceChildren(icon('tools'),prefs.enabled ? '工具 · '+prefs.names.length : '工具')
+  toggle.title = busy ? '生成结束后可以更改工具' : prefs.enabled ?
+    '已开启 ' + prefs.names.length + ' 个工具，点击关闭并清除本对话的临时授权' : '启用对话工具'
+  toggle.parentElement.classList.toggle('enabled',prefs.enabled)
+  toggle.onclick = () => {
+    if (!prefs.names.length) prefs.names = [...catalog.values()].filter(t => !t.blocked && t.group !== 'external' && t.group !== 'skill').map(t => t.name)
+    if (!prefs.names.length) return manage.click()
+    prefs.enabled = !prefs.enabled
+    if (!prefs.enabled) revoke()
+    toolControls(chat,false)
+    composer.focus()
+  }
+  const renderMenu = () => {
+    changed = false
+    serverList()
+    const sections = new Map()
+    for (const item of catalog.values()) {
+      if (!sections.has(item.group)) sections.set(item.group,h('section','',h('h3','',groups[item.group])))
+      const name = h('span','tool-name',h('bdi','',item.title))
+      if (item.group === 'external') {
+        const hint = item.readOnly ? item.localOnly ? ' · 声明本地只读' : ' · 声明只读' : ''
+        name.append(h('code','',item.server+' / '+item.rawName+hint))
+      }
+      const plugin = pluginsByName.get(item.plugin)
+      if (plugin?.policy === 'deny') name.append(h('small','', '插件已禁止'))
+      const check = h('input')
+      check.type = 'checkbox'
+      check.disabled = !!item.blocked
+      check.checked = !check.disabled && prefs.enabled && prefs.names.includes(item.name)
+      check.dataset.tool = item.name
+      check.onchange = () => choose(item.name,check.checked)
+      const label = h('label','',check,name)
+      label.title = item.description
+      const policy = item.group === 'skill' ? h('small','', '无需确认') : policySelect(plugin,item)
+      sections.get(item.group).append(h('div','tool-row',label,policy))
+    }
+    const column = (...keys) => h('div','',...keys.map(key => sections.get(key)))
+    const builtins = [column('basic','terminal','files','vision','ocr'),column('conversation','desktop','input')]
+    const rows = builtins.filter(el => el.childElementCount)
+    for (const key of ['skill','external']) {
+      const section = sections.get(key)
+      if (!section) continue
+      section.className = 'external-tools'
+      rows.push(section)
+    }
+    toolList.replaceChildren(...rows)
+  }
+  if (changed && menu.matches(':popover-open')) renderMenu()
+  manage.onclick = () => {
+    renderMenu()
+    if (!catalog.size || servers.some(s => !s.online)) serversView.open = true
+    const anchor = toggle.getBoundingClientRect()
+    menu.style.left = Math.max(6,Math.min(anchor.left,window.innerWidth-520))+'px'
+    menu.style.bottom = (window.innerHeight-anchor.top+9)+'px'
+    menu.style.maxHeight = Math.max(120,anchor.top-18)+'px'
+    menu.showPopover()
+    menu.scrollTop = 0
+  }
+}
+
+// History can reference a disconnected server that no longer appears in the catalog.
+function externalTool(name) {
+  const item = catalog.get(name)
+  if (item?.group === 'external') return item
+  const separator = name.indexOf('__')
+  if (!item && separator > 0) return {server:name.slice(0,separator),rawName:name.slice(separator+2)}
+}
+
+export function updateStep(job,step,ticket,{rememberable,canSave,chatPlugin,groupTools,preview,receipt,question}) {
+  const reply = job.reply
+  reply.steps ??= []
+  // Only the final response goes into later turns. A model may stream an
+  // interim introduction before it decides to request a tool.
+  if (step.round !== job.round) {
+    job.round = step.round
+    reply.content = ''
+  }
+  reply.steps[step.seq-1] = step
+  const external = externalTool(step.name)
+  if (receipt && !external) {
+    receipts.set(step,receipt)
+    if (receipt.image || receipt.steps || receipt.lines) expanded.add(step)
+    if (receipt.steps) {
+      for (const previous of reply.steps) if (previous !== step && previous.name === 'update_plan') expanded.delete(previous)
+    }
+  }
+  if (ticket) job.approval = {seq:step.seq,ticket,rememberable,canSave,chatPlugin,groupTools,preview,question,external}
+  else if (job.approval?.seq === step.seq) job.approval = null
+}
+
+export function interruptSteps(message) {
+  for (const step of message.steps ?? []) {
+    if (['queued','running','approval'].includes(step.state)) step.state = 'stopped'
+  }
+}
+
+function approvalView(step,job) {
+  const card = h('div','permission')
+  const actions = h('div','permit-actions')
+  const {ticket,rememberable,canSave,chatPlugin,groupTools,preview,question,external} = job.approval
+  const group = external && chatPlugin ? h('input') : null
+  const sendPreview = {capture_window:'截图并发送',view_image:'读取并发送',read_text:'识别并发送',find_text:'查找并发送'}[step.name]
+  const buttons = []
+  if (question) {
+    actions.classList.add('question-options')
+    question.options.forEach((text,i) => buttons.push(['choice-'+i,text,'choice-'+i]))
+    buttons.push(['deny-tool','跳过问题','deny'])
+  } else {
+    buttons.push(['deny-tool','拒绝','deny'])
+    if (rememberable || canSave || group) buttons.push(['allow-chat','本次对话允许','chat'])
+    if (canSave) buttons.push(['allow-always','始终允许','always'])
+    if (sendPreview) buttons.push(['allow-local','仅在本机预览','local'])
+    buttons.push(['allow-once',sendPreview ?? '允许一次','once'])
+  }
+  for (const [key,label,decision] of buttons) {
+    const btn = h('button',decision === 'once' ? 'primary' : '',label)
+    btn.dataset.role = key
+    btn.onclick = async () => {
+      if (job.approval?.ticket !== ticket || btn.hidden) return
+      const choice = decision === 'chat' && group?.checked ? 'chat-plugin' : decision
+      for (const button of actions.children) button.disabled = true
+      if (group) group.disabled = true
+      try {
+        await request('ai.decide',{id:job.id,ticket,decision:choice})
+      } catch (error) {
+        if (job.approval?.ticket !== ticket) return
+        notify(detail(error))
+        for (const button of actions.children) button.disabled = false
+        if (group) group.disabled = false
+      }
+    }
+    actions.append(btn)
+  }
+  if (question) {
+    card.append(h('strong','',question.question),
+      h('p','', '你的选择会发送至 ',h('bdi','',job.base),'。后续操作仍需单独确认。'),actions)
+    return card
+  }
+  if (external) {
+    const code = h('pre','tool-preview')
+    code.textContent = typeof preview === 'string' ? preview : JSON.stringify(preview,null,2)
+    card.append(
+      h('strong','',icon('lock'),'允许调用外部工具吗？'),
+      h('code','path','插件　',h('bdi','',external.plugin),'\n服务　',h('bdi','',external.server),'\n工具　',h('bdi','',external.rawName)),
+      h('p','', '以下参数将交给本地服务 ',h('bdi','',external.server),' 执行。执行结果将发送至模型服务 ',h('bdi','',job.base),'。'),
+      code,
+    )
+  } else {
+    card.append(
+      h('strong','',icon('lock'),'允许'+(catalog.get(step.name)?.title ?? step.name)+'吗？'),
+      h('code','path',step.input),
+    )
+    if (preview) card.append(h('pre','tool-preview',preview))
+    card.append(
+      h('p','',(impact[step.name] ?? '将执行此工具并发送结果')+'。'),
+      h('p','', '模型服务　',h('bdi','',job.base)),
+    )
+  }
+  if (rememberable) card.append(h('p','', '「本次对话允许」仅限此工具访问当前路径，重启后失效。'))
+  if (canSave) {
+    const scope = catalog.get(step.name)?.group === 'files' ? '所有路径和参数' : '所有参数'
+    card.append(h('p','',rememberable ? '「始终允许」对所有对话生效，允许此工具访问所有路径。' :
+      '「本次对话允许」和「始终允许」默认适用于此工具的'+scope+'。「始终允许」对所有对话生效。'))
+  }
+  if (group) {
+    group.type = 'checkbox'
+    group.dataset.role = 'approval-group'
+    const always = actions.querySelector('[data-role=allow-always]')
+    const list = h('pre','tool-preview',groupTools.join('\n'))
+    list.hidden = true
+    const scope = card.lastElementChild
+    group.onchange = () => {
+      if (always) always.hidden = group.checked
+      scope.hidden = group.checked
+      list.hidden = !group.checked
+      // Keep the approval buttons above the composer as the list expands.
+      actions.scrollIntoView({block:'nearest'})
+    }
+    card.append(h('label','approval-group',group,'本次对话一并允许该插件的 '+groupTools.length+' 个已选工具（所有参数）'),list)
+  }
+  card.append(actions)
+  return card
+}
+
+function showReceipt(info,value) {
+  if (!value) return
+  if (value.image?.startsWith('data:image/png;base64,')) {
+    const image = h('img','window-shot')
+    image.alt = '工具返回的图片'
+    image.src = value.image
+    info.append(image)
+  }
+  if (value.choice) info.append(h('div','',value.question),h('div','', '已选择　',value.choice))
+  for (const item of value.steps ?? []) {
+    const mark = {pending:'○',in_progress:'◉',completed:'✓'}[item.status]
+    info.append(h('div','plan-item '+item.status,h('span','',mark),item.text))
+  }
+  for (const text of [value.stdout,value.stderr]) {
+    if (text) info.append(h('pre','tool-preview',text))
+  }
+  if (value.lines && typeof value.text === 'string') info.append(h('pre','tool-preview',value.text || '没有识别出文字'))
+  for (const lang of value.languages ?? []) {
+    info.append(h('div','',lang.name,' · ',lang.tag,lang.tag===value.default_language?' · 默认':''))
+  }
+  const position = (match) => {
+    const score = typeof match.score==='number' ? ' · '+(match.score*100).toFixed(1)+'%' : ''
+    return (match.text ? match.text+'　' : '') + '中心 ('+match.center_x+', '+match.center_y+')'+score
+  }
+  for (const target of value.targets ?? []) {
+    info.append(h('div','', '模板 '+(target.index+1)+'　',target.found ? target.matches.map(position).join('、') : '未命中'))
+  }
+  for (const match of value.matches ?? []) {
+    info.append(h('code','',match.path ? match.path+(match.line ? ' · 第 '+match.line+' 行' : '') : position(match)))
+    if (match.snippet) info.append(h('pre','tool-preview',match.snippet))
+  }
+  for (const item of value.windows ?? []) {
+    info.append(h('div','',item.title,' · ',item.width+' × '+item.height))
+  }
+}
+
+export function toolTrace(message,job) {
+  if (!message.steps?.length) return null
+  const trace = h('div','tool-trace')
+  for (const step of message.steps) {
+    const {name,input,output,state} = step
+    const el = h('div','tool-step')
+    el.dataset.role = 'tool-call'
+    el.dataset.state = state
+    if (state === 'approval' && job?.approval?.seq === step.seq && job.reply === message) {
+      el.append(approvalView(step,job))
+    } else {
+      const external = externalTool(name)
+      const title = external?.rawName || catalog.get(name)?.title || name
+      const short = external ? external.server : input.startsWith('「') ? input.split('」 · ')[0].replace(/^「/,'') :
+        name === 'calculate' ? input : input.split(/[\\/]/).at(-1)
+      const glyph = {success:'check',denied:'lock',error:'close',stopped:'stop'}[state] ?? 'reload'
+      const summary = h('summary','',icon(glyph),h('span','step-name',title),
+        h('span','step-subject',short),h('span','step-result',!external && state === 'success' ? output : labels[state]),icon('down'))
+      const receipt = receipts.get(step)
+      const info = h('div','step-info')
+      if (!receipt?.steps && !receipt?.image) info.append(h('div','',`第 ${step.round} 轮 · ${name} · ${labels[state]}`))
+      if (!external) {
+        if (input && !receipt?.image) info.append(h('code','',input))
+        if (output && !receipt?.steps && !receipt?.image) info.append(h('div','',output))
+        showReceipt(info,receipt)
+      }
+      const details = h('details','',summary,info)
+      details.open = expanded.has(step)
+      details.ontoggle = () => details.open ? expanded.add(step) : expanded.delete(step)
+      el.append(details)
+    }
+    trace.append(el)
+  }
+  return trace
+}

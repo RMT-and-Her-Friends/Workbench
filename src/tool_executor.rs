@@ -1,0 +1,526 @@
+//! Shared, host-managed consent and dispatch for a chat generation or a local macro run.
+//! The caller resolves an entry from the native registry. Tool data never supplies code.
+use crate::{ai_tools, mcp::Entry};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError, Sender},
+    },
+    time::{Duration, Instant},
+};
+
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(180);
+pub const CANCELLED: &str = "已取消";
+const STALE: &str = "这次授权请求已失效。";
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Decision {
+    Once,
+    Remember,
+    RememberPlugin,
+    Always,
+    LocalPreview,
+    Choice(usize),
+    Deny,
+}
+
+#[derive(Clone, Copy)]
+enum Prompt {
+    Tool {
+        chat: bool,
+        save: bool,
+        group: bool,
+        preview: bool,
+    },
+    Question(usize),
+}
+
+struct Pending {
+    ticket: String,
+    tx: Sender<Decision>,
+    prompt: Prompt,
+}
+
+// Each job can wait on one user decision. The unguessable, one-use
+// ticket belongs to the pending action, not to a model-controlled call ID.
+#[derive(Default)]
+pub struct Approval(Mutex<Option<Pending>>);
+
+impl Approval {
+    pub fn decide(&self, ticket: &str, decision: &str) -> Result<(), String> {
+        let mut pending = self.0.lock().map_err(|_| STALE)?;
+        let request = pending.as_ref().ok_or(STALE)?;
+        if request.ticket != ticket {
+            return Err(STALE.into());
+        }
+        let decision = match (request.prompt, decision) {
+            (_, "deny") => Decision::Deny,
+            (Prompt::Question(count), answer) => {
+                let index = answer
+                    .strip_prefix("choice-")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|i| *i < count)
+                    .ok_or("请选择有效选项。")?;
+                Decision::Choice(index)
+            }
+            (Prompt::Tool { .. }, "once") => Decision::Once,
+            (Prompt::Tool { chat: true, .. }, "chat") => Decision::Remember,
+            (Prompt::Tool { group: true, .. }, "chat-plugin") => Decision::RememberPlugin,
+            (Prompt::Tool { save: true, .. }, "always") => Decision::Always,
+            (Prompt::Tool { preview: true, .. }, "local") => Decision::LocalPreview,
+            _ => return Err("无效的授权选择。".into()),
+        };
+        pending
+            .take()
+            .ok_or(STALE)?
+            .tx
+            .send(decision)
+            .map_err(|_| STALE.into())
+    }
+
+    fn ask(
+        &self,
+        cancelled: &AtomicBool,
+        prompt: Prompt,
+        show: impl FnOnce(String) -> Result<(), String>,
+    ) -> Result<Option<Decision>, String> {
+        let ticket = rmt_workbench::token().map_err(|_| "无法创建授权请求。")?;
+        let (tx, rx) = mpsc::channel();
+        *self.0.lock().map_err(|_| STALE)? = Some(Pending {
+            ticket: ticket.clone(),
+            tx,
+            prompt,
+        });
+        let start = Instant::now();
+        if let Err(error) = show(ticket) {
+            *self.0.lock().map_err(|_| STALE)? = None;
+            return Err(error);
+        }
+        let result = loop {
+            if cancelled.load(Ordering::Acquire) {
+                break Err(CANCELLED.into());
+            }
+            if start.elapsed() >= APPROVAL_TIMEOUT {
+                break Ok(None);
+            }
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(choice) => break Ok(Some(choice)),
+                Err(RecvTimeoutError::Disconnected) => break Err(STALE.into()),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        };
+        *self.0.lock().map_err(|_| STALE)? = None;
+        result
+    }
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct Permission {
+    name: String,
+    resource: String,
+}
+
+impl Permission {
+    fn for_tool(entry: &Entry, input: &str) -> Self {
+        let name = entry.spec["grantId"]
+            .as_str()
+            .or_else(|| entry.spec["name"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        // The existing file/directory session approval is scoped to one path.
+        let resource = if entry.spec["confirm"] == "chat" {
+            input.to_owned()
+        } else {
+            String::new()
+        };
+        Self { name, resource }
+    }
+}
+
+// One instance per conversation or per macro execution. Never shared between them.
+#[derive(Default)]
+pub struct Grants(Mutex<HashSet<Permission>>, Mutex<HashMap<String, String>>);
+
+impl Grants {
+    fn permits(&self, key: &Permission) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|permissions| permissions.contains(key))
+    }
+    fn allow(&self, key: Permission) -> Result<(), String> {
+        self.0.lock().map_err(|_| STALE)?.insert(key);
+        Ok(())
+    }
+}
+
+pub enum Origin<'a> {
+    Chat(&'a [Entry]),
+    Macro,
+}
+
+pub struct ToolSession<'a> {
+    approval: &'a Approval,
+    cancelled: &'a AtomicBool,
+    grants: &'a Grants,
+    origin: Origin<'a>,
+    denied: HashSet<Permission>,
+}
+
+impl<'a> ToolSession<'a> {
+    pub fn new(
+        approval: &'a Approval,
+        cancelled: &'a AtomicBool,
+        grants: &'a Grants,
+        origin: Origin<'a>,
+    ) -> Self {
+        Self {
+            approval,
+            cancelled,
+            grants,
+            origin,
+            denied: HashSet::new(),
+        }
+    }
+    pub fn check(&self) -> Result<(), String> {
+        if self.cancelled.load(Ordering::Acquire) {
+            Err(CANCELLED.into())
+        } else {
+            Ok(())
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn foreground_window(&self) -> Result<String, String> {
+        self.check()?;
+        let (id, title) = rmt_window::foreground_window(crate::mcp::window_session()?)?;
+        self.grants
+            .1
+            .lock()
+            .map_err(|_| STALE)?
+            .insert(id.clone(), title);
+        Ok(id)
+    }
+
+    #[cfg(not(windows))]
+    pub fn foreground_window(&self) -> Result<String, String> {
+        Err("当前平台不支持前台输入。".into())
+    }
+
+    pub fn execute(
+        &mut self,
+        entry: &Entry,
+        arguments: &str,
+        mut step: Step<'_>,
+    ) -> Result<Value, String> {
+        let name = step.name;
+        let local = matches!(self.origin, Origin::Macro);
+        self.check()?;
+        let action =
+            match ai_tools::prepare(entry, arguments, &*self.grants.1.lock().map_err(|_| STALE)?) {
+                Ok(action) => action,
+                Err(message) => return step.error("invalid_arguments", &message),
+            };
+        step.input = action.input;
+        let mut local_preview = false;
+        if entry.spec["approval"] == true {
+            let key = Permission::for_tool(entry, &step.input);
+            if self.denied.contains(&key) {
+                return step.error("denied", "本次任务中已拒绝该请求。");
+            }
+            let rememberable = entry.spec["confirm"] == "chat";
+            let can_save = !local && entry.remember.is_some();
+            if !self.grants.permits(&key)
+                && !(rememberable && self.grants.permits(&Permission::for_tool(entry, "")))
+            {
+                let preview = !local
+                    && matches!(
+                        name,
+                        "capture_window" | "view_image" | "read_text" | "find_text"
+                    );
+                let peers = match self.origin {
+                    Origin::Chat(entries) => entries,
+                    Origin::Macro => &[],
+                };
+                let siblings: Vec<_> = peers
+                    .iter()
+                    .filter(|other| {
+                        can_save
+                            && entry.spec["group"] == "external"
+                            && other.spec["group"] == "external"
+                            && entry.spec["plugin"] == other.spec["plugin"]
+                            && other.remember.is_some()
+                    })
+                    .collect();
+                let group = siblings.len() > 1;
+                let group_tools: Vec<_> = siblings
+                    .iter()
+                    .map(|e| {
+                        format!(
+                            "{} / {}",
+                            e.spec["server"].as_str().unwrap_or_default(),
+                            e.spec["rawName"].as_str().unwrap_or_default()
+                        )
+                    })
+                    .collect();
+                let prompt = Prompt::Tool {
+                    chat: local || can_save || rememberable,
+                    save: can_save,
+                    preview,
+                    group,
+                };
+                let decision = self.approval.ask(self.cancelled, prompt, |ticket| {
+                    step.emit(
+                        "approval",
+                        "",
+                        json!({"ticket":ticket,"rememberable":local || rememberable,"canSave":can_save,
+                        "chatPlugin":group,"groupTools":group_tools,"preview":action.preview}),
+                    )
+                })?;
+                self.check()?;
+                match decision {
+                    Some(Decision::Once) => {}
+                    Some(Decision::Remember) => self.grants.allow(key)?,
+                    Some(Decision::RememberPlugin) => {
+                        for sibling in siblings {
+                            self.grants.allow(Permission::for_tool(sibling, ""))?;
+                        }
+                    }
+                    Some(Decision::Always) => {
+                        if let Err(message) = entry.remember.as_ref().ok_or(STALE)?() {
+                            return step.error("permission_error", &message);
+                        }
+                        // The current generation still holds the earlier catalog snapshot.
+                        self.grants.allow(Permission::for_tool(entry, ""))?;
+                    }
+                    Some(Decision::LocalPreview) if preview => local_preview = true,
+                    other => {
+                        self.denied.insert(key);
+                        return step.error(
+                            "denied",
+                            if other.is_none() {
+                                "等待确认超时，未执行。"
+                            } else {
+                                "用户已拒绝，未执行。"
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        self.check()?;
+        step.show("running", "")?;
+        self.check()?;
+        let result = (entry.invoke)(action.args, self.cancelled);
+        self.check()?;
+        match result {
+            Ok(mut value) => {
+                if name == "list_windows" {
+                    let mut windows = self.grants.1.lock().map_err(|_| STALE)?;
+                    windows.clear();
+                    for window in value["windows"].as_array().into_iter().flatten() {
+                        if let (Some(id), Some(title)) =
+                            (window["window_id"].as_str(), window["title"].as_str())
+                        {
+                            windows.insert(id.to_owned(), title.to_owned());
+                        }
+                    }
+                }
+                if entry.spec["confirm"] == "question" {
+                    let count = value["options"].as_array().ok_or(STALE)?.len();
+                    if !(2..=5).contains(&count) {
+                        return step.error("execution_error", "问题选项无效。");
+                    }
+                    let answer =
+                        self.approval
+                            .ask(self.cancelled, Prompt::Question(count), |ticket| {
+                                step.emit("approval", "", json!({"ticket":ticket,"question":value}))
+                            })?;
+                    match answer {
+                        Some(Decision::Choice(index)) => {
+                            value["choice"] = value["options"][index].clone()
+                        }
+                        None => return step.error("denied", "等待选择超时。"),
+                        _ => return step.error("denied", "用户跳过了这个问题。"),
+                    }
+                }
+                let mut summary = ai_tools::summary(name, &value);
+                if entry.spec["group"] == "input"
+                    && value["mode"] == "foreground"
+                    && let Some(backend) = value["backend"].as_str()
+                {
+                    summary.push_str(&format!(" · 前台 {backend}"));
+                }
+                if local_preview {
+                    summary.push_str(" · 仅本机");
+                }
+                if local {
+                    // Only a short preview reaches the macro UI. Bindings retain the native value.
+                    let text = if matches!(name, "capture_window" | "view_image") {
+                        summary.clone()
+                    } else {
+                        let value = value.to_string();
+                        let mut chars = value.chars();
+                        let mut text: String = chars.by_ref().take(4096).collect();
+                        if chars.next().is_some() {
+                            text.push('…');
+                        }
+                        text
+                    };
+                    let mut details = json!({"result":text});
+                    if name == "list_windows" {
+                        details["windows"] = value["windows"].clone();
+                        details["truncated"] = value["truncated"].clone();
+                    }
+                    step.emit("success", &summary, details)?;
+                } else if matches!(
+                    name,
+                    "search_files"
+                        | "run_command"
+                        | "capture_window"
+                        | "view_image"
+                        | "list_windows"
+                        | "find_image"
+                        | "find_images"
+                        | "find_color_pattern"
+                        | "list_ocr_languages"
+                        | "read_text"
+                        | "find_text"
+                        | "update_plan"
+                        | "ask_user"
+                ) {
+                    step.emit("success", &summary, json!({"receipt":value}))?;
+                } else {
+                    step.show("success", &summary)?;
+                }
+                if local_preview {
+                    value = json!({"local_preview_only":true});
+                }
+                Ok(json!({"ok":true,"result":value}))
+            }
+            Err(message) => step.error("execution_error", &message),
+        }
+    }
+}
+
+pub struct Step<'a> {
+    seq: usize,
+    round: usize,
+    name: &'a str,
+    input: String,
+    report: &'a dyn Fn(Value) -> bool,
+}
+
+impl<'a> Step<'a> {
+    pub fn new(seq: usize, round: usize, name: &'a str, report: &'a dyn Fn(Value) -> bool) -> Self {
+        Self {
+            seq,
+            round,
+            name,
+            input: String::new(),
+            report,
+        }
+    }
+
+    pub fn show(&self, state: &str, output: &str) -> Result<(), String> {
+        self.emit(state, output, json!({}))
+    }
+
+    pub fn emit(&self, state: &str, output: &str, mut update: Value) -> Result<(), String> {
+        update["step"] = json!({
+            "seq":self.seq,"round":self.round,"name":self.name,"state":state,
+            "input":self.input,"output":output
+        });
+        if (self.report)(update) {
+            Ok(())
+        } else {
+            Err(CANCELLED.into())
+        }
+    }
+
+    pub fn error(&self, code: &str, message: &str) -> Result<Value, String> {
+        self.show(if code == "denied" { "denied" } else { "error" }, message)?;
+        Ok(json!({"ok":false,"code":code,"error":message}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn approval_is_single_use_and_cannot_be_replayed_across_jobs() {
+        let first = Approval::default();
+        let second = Approval::default();
+        let choice = first
+            .ask(
+                &AtomicBool::new(false),
+                Prompt::Tool {
+                    chat: false,
+                    save: false,
+                    group: false,
+                    preview: false,
+                },
+                |ticket| {
+                    assert!(first.decide(&ticket, "chat").is_err());
+                    assert!(first.decide(&ticket, "chat-plugin").is_err());
+                    assert!(first.decide(&ticket, "always").is_err());
+                    assert!(first.decide(&ticket, "local").is_err());
+                    assert!(second.decide(&ticket, "once").is_err());
+                    assert!(first.decide("forged", "once").is_err());
+                    assert!(first.decide(&ticket, "invalid").is_err());
+                    first.decide(&ticket, "deny")?;
+                    assert!(first.decide(&ticket, "chat").is_err());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(choice, Some(Decision::Deny));
+    }
+
+    #[test]
+    fn answering_a_question_cannot_grant_a_permission_and_vice_versa() {
+        let approval = Approval::default();
+        let cancelled = AtomicBool::new(false);
+        let answer = approval
+            .ask(&cancelled, Prompt::Question(2), |ticket| {
+                for invalid in [
+                    "once",
+                    "chat",
+                    "chat-plugin",
+                    "always",
+                    "local",
+                    "choice-2",
+                    "choice--1",
+                    "choice-",
+                ] {
+                    assert!(approval.decide(&ticket, invalid).is_err());
+                }
+                approval.decide(&ticket, "choice-1")
+            })
+            .unwrap();
+        assert_eq!(answer, Some(Decision::Choice(1)));
+        for prompt in [
+            Prompt::Tool {
+                chat: true,
+                save: true,
+                group: false,
+                preview: true,
+            },
+            Prompt::Tool {
+                chat: true,
+                save: true,
+                group: true,
+                preview: false,
+            },
+        ] {
+            let decision = approval
+                .ask(&cancelled, prompt, |ticket| {
+                    assert!(approval.decide(&ticket, "choice-0").is_err());
+                    approval.decide(&ticket, "deny")
+                })
+                .unwrap();
+            assert_eq!(decision, Some(Decision::Deny));
+        }
+    }
+}

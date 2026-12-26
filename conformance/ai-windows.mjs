@@ -1,0 +1,290 @@
+// Standalone workbench, one real Windows process at a time. No external provider or user key.
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import { getTargets, launch, root, setValue, sleep, until } from './windows.mjs'
+
+const model = 'local-chat'
+const key = 'sk-test-' + randomUUID()
+const privateDetail = 'private-provider-detail-' + randomUUID()
+const first = '用 JavaScript 给数组去重'
+const follow = '会保留原来的顺序吗？'
+const second = '周末徒步清单'
+const restored = '再写一个测试用例'
+const intro = '可以用 `Set` 去掉重复项，再把结果展开成数组。'
+const code = 'const unique = values => [...new Set(values)]'
+const example = '\n\n```javascript\n' + code + '\n\nunique([3, 1, 3, 2]) // [3, 1, 2]\n```'
+const interrupted = '正在检查示例'
+const answer = '会。重复出现的数字只保留第一次出现的位置，所以结果是 `[3, 1, 2]`。'
+const checklist = '带上饮用水、地图和雨衣。'
+const testCase = '重复值输入两次，结果中应该只保留一项。'
+const history = [first, intro + example, follow]
+const requests = [
+  { context: [first], gated: true },
+  { context: history, stop: true },
+  { context: history, text: answer },
+  { context: [second], error: true },
+  { context: [second], text: checklist },
+  { context: [...history, answer, restored], text: testCase },
+]
+let modelRequests = 0
+let completions = 0
+let finishFirst
+let cancelled = false
+let serverError
+
+// Wait for visible partial text before sending the rest. A buffered response
+// cannot pass this test. The interrupted request never sends a finish marker.
+function stream(res, step) {
+  res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache' })
+  const chunk = content => res.write('data: ' + JSON.stringify({
+    id: 'chatcmpl-local', object: 'chat.completion.chunk', model,
+    choices: [{ index: 0, delta: { content }, finish_reason: null }],
+  }) + '\r\n\r\n')
+  const finish = text => {
+    chunk(text)
+    res.end('data: [DONE]\r\n\r\n')
+  }
+  if (step.gated) {
+    chunk(intro)
+    finishFirst = () => finish(example)
+  } else if (step.stop) {
+    // Stop must also interrupt a blocked read with no further deltas.
+    chunk(interrupted)
+    res.on('close', () => { cancelled = true })
+  } else finish(step.text)
+}
+
+const server = createServer(async (req, res) => {
+  try {
+    assert.ok(req.headers.authorization === 'Bearer ' + key, 'expected the isolated test credential')
+    if (req.url === '/v1/models') {
+      assert.equal(req.method, 'GET')
+      modelRequests++
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ object: 'list', data: [{ id: model, object: 'model' }, { id: 'other-model', object: 'model' }] }))
+      return
+    }
+    assert.equal(req.url, '/v1/chat/completions')
+    assert.equal(req.method, 'POST')
+    assert.match(req.headers['content-type'] ?? '', /^application\/json/i)
+    const body = []
+    for await (const part of req) body.push(part)
+    const { model: selected, stream: streaming, messages } = JSON.parse(Buffer.concat(body).toString())
+    assert.equal(selected, model)
+    assert.equal(streaming, true)
+    const step = requests[completions]
+    assert.ok(step, 'unexpected extra completion')
+    const turns = messages.filter(m => m.role !== 'system').map(m => [m.role, m.content])
+    assert.deepEqual(turns, step.context.map((text, i) => [i % 2 ? 'assistant' : 'user', text]),
+      'request ' + (completions + 1) + ' must contain only this chat and no stale retry text')
+    completions++
+    if (step.error) {
+      res.writeHead(401, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: { message: privateDetail, type: 'authentication_error' } }))
+      return
+    }
+    stream(res, step)
+  } catch (error) {
+    serverError ??= error
+    if (!res.headersSent) res.writeHead(400)
+    res.end()
+  }
+})
+
+const shots = path.join(root, 'dist', 'screenshots')
+const home = await mkdtemp(path.join(os.tmpdir(), 'rmt-ai-e2e-'))
+let app
+const selector = role => '[data-role="' + role + '"]'
+const visible = role => `[...document.querySelectorAll('${selector(role)}')].filter(el => el.getClientRects().length)`
+const controls = role => `${visible(role)}.find(el => !el.disabled)`
+const field = role => `document.querySelector('${selector(role)}')`
+const wait = (label, expression) => app.main.wait(expression, { label })
+const fill = (role, value) => setValue(app.main, selector(role), value)
+async function click(role) {
+  const find = controls(role)
+  await wait(role + ' ready', `!!${find}`)
+  await app.main.eval(`${find}.click(); true`)
+}
+async function selectModel(id) {
+  await click('model-picker')
+  const name = JSON.stringify(id)
+  const choice = `${visible('model-choice')}.find(el => !el.disabled && el.textContent.includes(${name}))`
+  await wait('model choice ' + id, `!!${choice}`)
+  await app.main.eval(`${choice}.click(); true`)
+  await wait('selected model ' + id, `${field('model-picker')}.textContent.includes(${name})`)
+}
+async function shot(name) {
+  await sleep(220)
+  const { result } = await app.main.send('Page.captureScreenshot', { format: 'png' })
+  assert.ok(result?.data, 'missing screenshot ' + name)
+  await writeFile(path.join(shots, name + '.png'), Buffer.from(result.data, 'base64'))
+}
+async function start(port) {
+  assert.equal((await getTargets(port)).length, 0, 'debug port is occupied')
+  app = await launch({ home, port })
+  assert.equal(app.child.exitCode, null)
+  await wait('empty conversation ready', `!!${field('composer')} && !${visible('message')}.length`)
+}
+async function close() {
+  await app.main.eval('window.rmtRequestClose(); true').catch(() => {})
+  const result = await app.close(false)
+  app = undefined
+  assert.equal(result?.code, 0, 'workbench must exit cleanly before restarting')
+}
+async function checkStorage() {
+  const json = (await readdir(home, { recursive: true, withFileTypes: true }))
+    .filter(file => file.isFile() && /\.json$/i.test(file.name))
+    .map(file => path.join(file.parentPath, file.name))
+  assert.ok(json.includes(path.join(home, 'ai', 'settings.json')), 'settings persisted in the isolated profile')
+  assert.ok(json.some(file => path.dirname(file) === path.join(home, 'ai', 'chats')), 'chat persisted')
+  for (const file of json) {
+    const bytes = await readFile(file)
+    assert.ok(!bytes.includes(key) && !bytes.includes(Buffer.from(key, 'utf16le')),
+      'plaintext API key in ' + path.relative(home, file))
+    assert.ok(!bytes.includes(privateDetail), 'raw provider error in ' + path.relative(home, file))
+  }
+}
+
+async function submit(prompt) {
+  const before = completions
+  if (prompt) {
+    await fill('composer', prompt)
+    await click('send')
+  } else await click('retry')
+  await until('completion request ' + (before + 1), () => serverError || completions > before)
+  if (serverError) throw serverError
+}
+const assistant = `${visible('message')}.filter(el => el.dataset.author === 'assistant').at(-1)`
+const users = `${visible('message')}.filter(el => el.dataset.author === 'user').map(el => el.textContent)`
+const lastStatus = `${visible('message-status')}.at(-1)?.textContent`
+async function reply(text) {
+  await wait('assistant text ' + text, `${assistant}?.textContent.includes(${JSON.stringify(text)})`)
+}
+async function done() {
+  await wait('stream finished', `!${visible('stop')}.length && !!${controls('retry')}`)
+}
+async function selectChat(label) {
+  const item = `${visible('chat-item')}.find(el => el.textContent.includes(${JSON.stringify(label)}))`
+  await wait('chat listed ' + label, `!!${item}`)
+  await app.main.eval(`${item}.click(); true`)
+  await wait('chat loaded ' + label, `${users}[0]?.includes(${JSON.stringify(label)})`)
+}
+async function deleteChat() {
+  await click('delete-chat')
+  await click('confirm-delete')
+}
+
+try {
+  await mkdir(shots, { recursive: true })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const base = 'http://127.0.0.1:' + server.address().port + '/v1'
+
+  await start(9371)
+  await shot('ai-home')
+  await fill('composer', first)
+  await click('send')
+  await wait('unconfigured send opens settings', `!!${controls('base')}`)
+  await app.main.eval(`document.querySelector('#settings[open] footer [data-dismiss]').click(); true`)
+  await wait('cancel returns to draft', `!${visible('save-settings')}.length`)
+  assert.equal(await app.main.eval(`${field('composer')}.value`), first)
+  assert.equal(await app.main.eval(`${visible('message')}.length`), 0, 'unconfigured draft must not become a message')
+  assert.equal(completions, 0, 'unconfigured send must not start a completion')
+  await fill('composer', '')
+  console.log('PASS unconfigured send opens settings and cancelling retains the unsent draft')
+
+  await click('settings')
+  await wait('settings inputs', `!!${controls('base')} && ${field('key')}?.type === 'password'`)
+  await fill('base', base)
+  await fill('key', key)
+  await click('fetch-models')
+  await until('model discovery', () => serverError || modelRequests)
+  if (serverError) throw serverError
+  await wait('first model selected', `${field('model')}?.value === ${JSON.stringify(model)}`)
+  await shot('ai-settings')
+  await click('save-settings')
+  await wait('settings closed', `!${visible('save-settings')}.length`)
+  console.log('PASS initial empty page, local authenticated model discovery and settings')
+
+  await selectModel('other-model')
+  await selectModel(model)
+  await submit(first)
+  await reply('去掉重复项')
+  console.log('PASS model switching retains the credential for the original model')
+  assert.ok(await app.main.eval(`!!${controls('stop')}`), 'partial text must render during streaming')
+  finishFirst()
+  await done()
+  await wait('Markdown code block', `[...${assistant}.querySelectorAll('pre code')].some(el => el.textContent.includes(${JSON.stringify(code)}))`)
+  await shot('ai-chat')
+
+  await submit(follow)
+  await reply(interrupted)
+  await click('stop')
+  await wait('stopped status', `${lastStatus}?.includes('已停止')`)
+  await until('stopping closes the provider stream', () => cancelled)
+  await submit()
+  await reply('第一次出现的位置')
+  await done()
+  assert.equal(await app.main.eval(`${users}.length`), 2, 'retry must not duplicate the user turn')
+  assert.ok(!await app.main.eval(`${visible('message')}.some(el => el.textContent.includes(${JSON.stringify(interrupted)}))`))
+  console.log('PASS visible Chinese stream, Markdown, context, cancellation and clean retry')
+
+  await click('new-chat')
+  await wait('new chat is blank', `!${visible('message')}.length && !${field('composer')}.value`)
+  await submit(second)
+  await done()
+  await wait('sanitized provider error', `/密钥|拒绝访问|401/.test(${lastStatus})`)
+  assert.ok(!await app.main.eval(`document.body.textContent.includes(${JSON.stringify(privateDetail)})`),
+    'the raw provider response must not be shown')
+  await submit()
+  await reply(checklist)
+  await done()
+  assert.equal(await app.main.eval(`${users}.length`), 1)
+  console.log('PASS isolated new chat, sanitized HTTP failure and retry')
+
+  if (!await app.main.eval(`!!${controls('search')}`)) await click('sidebar-toggle')
+  await wait('two conversations', `${visible('chat-item')}.length === 2`)
+  await fill('search', '去重')
+  await wait('matching conversation only', `${visible('chat-item')}.length === 1 && ${visible('chat-item')}[0].textContent.includes('去重')`)
+  await selectChat(first)
+  await reply('第一次出现的位置')
+  await fill('search', '')
+  await selectChat(second)
+  await reply(checklist)
+  await deleteChat()
+  await wait('only first chat survives deletion', `${visible('chat-item')}.length === 1 && ${visible('chat-item')}[0].textContent.includes('去重')`)
+  await close()
+  await checkStorage()
+  console.log('PASS conversation search, switching, deletion and no plaintext key in JSON')
+
+  await start(9372)
+  if (!await app.main.eval(`!!${controls('search')}`)) await click('sidebar-toggle')
+  await wait('deleted conversation stays deleted', `${visible('chat-item')}.length === 1`)
+  await selectChat(first)
+  await reply('第一次出现的位置')
+  await submit(restored)
+  await reply(testCase)
+  await done()
+  await close()
+  await checkStorage()
+  if (serverError) throw serverError
+  assert.equal(completions, requests.length)
+  console.log('PASS clean restart restores settings, credential and exact conversation context')
+} catch (error) {
+  if (app && !app.main.closed) {
+    const roles = await app.main.eval(`[...document.querySelectorAll('[data-role]')].filter(el => el.getClientRects().length).map(el => el.dataset.role)`).catch(() => [])
+    console.error('Visible controls:', roles)
+  }
+  throw serverError ?? error
+} finally {
+  server.close()
+  server.closeAllConnections()
+  try { await app?.close(false) } finally {
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 })
+  }
+}

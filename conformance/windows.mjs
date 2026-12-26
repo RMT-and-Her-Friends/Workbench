@@ -1,0 +1,289 @@
+// Helpers shared by isolated Windows WebView2 tests.
+import assert from 'node:assert/strict'
+import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
+import { existsSync } from 'node:fs'
+import { mkdir } from 'node:fs/promises'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { checkDesktopAvailable } from '../tools/windows-session.mjs'
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+if (process.platform !== 'win32') {
+  console.log('SKIP: conformance E2E currently targets Windows only.')
+  process.exit(0)
+}
+const exe = process.env.RMT_WORKBENCH_EXE || path.join(root, 'target', 'debug', 'rmt-workbench.exe')
+const windowEndpoint = checkDesktopAvailable()
+if (!existsSync(exe)) throw new Error(`Missing ${exe}. Build Workbench first.`)
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+async function getTargets(port) {
+  try {
+    return await (await fetch(`http://127.0.0.1:${port}/json`)).json()
+  } catch {
+    return []
+  }
+}
+async function waitTarget(port, predicate, timeout = 15000) {
+  const started = Date.now()
+  while (Date.now() - started < timeout) {
+    const target = (await getTargets(port)).find(predicate)
+    if (target) return target
+    await sleep(150)
+  }
+  throw new Error(`Timed out waiting for WebView2 target on ${port}`)
+}
+
+class Cdp {
+  static async open(wsUrl) {
+    const client = new Cdp(wsUrl)
+    await client.connect()
+    return client
+  }
+  constructor(wsUrl) {
+    this.wsUrl = wsUrl
+    this.serial = 0
+    this.pending = new Map()
+    this.closed = false
+  }
+  async connect() {
+    this.ws = new WebSocket(this.wsUrl)
+    await new Promise((resolve, reject) => {
+      this.ws.onopen = resolve
+      this.ws.onerror = () => reject(new Error('WebSocket connection failed'))
+    })
+    this.ws.onmessage = event => {
+      const message = JSON.parse(event.data)
+      if (message.id === undefined) return
+      const waiter = this.pending.get(message.id)
+      if (waiter) {
+        this.pending.delete(message.id)
+        waiter(message)
+      }
+    }
+    this.ws.onclose = () => {
+      this.closed = true
+      for (const waiter of this.pending.values()) waiter({ error: { message: 'connection closed' } })
+      this.pending.clear()
+    }
+  }
+  send(method, params = {}) {
+    if (this.closed) return Promise.reject(new Error('CDP connection closed'))
+    const id = ++this.serial
+    const promise = new Promise(resolve => this.pending.set(id, resolve))
+    this.ws.send(JSON.stringify({ id, method, params }))
+    return promise
+  }
+  async eval(expression) {
+    const response = await this.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
+    const details = response.result?.exceptionDetails
+    if (details) {
+      const message = details.exception?.description ?? details.text ?? 'evaluation failed'
+      throw new Error(message)
+    }
+    return response.result?.result?.value
+  }
+  async wait(expression, { timeout = 15000, label = expression } = {}) {
+    const started = Date.now()
+    let last
+    while (Date.now() - started < timeout) {
+      try {
+        last = await this.eval(expression)
+        if (last) return last
+      } catch (error) {
+        last = error.message
+      }
+      await sleep(120)
+    }
+    throw new Error(`Timed out waiting for ${label}; last=${JSON.stringify(last)}`)
+  }
+  close() {
+    try { this.ws?.close() } catch {}
+    this.closed = true
+  }
+}
+
+// Checking titles alone misses Windows Terminal tabs. A DETACHED_PROCESS
+// process has no console to attach to, even when conhost would be hidden.
+export function assertBackgroundServices(app, external = false) {
+  const script=String.raw`
+    $ErrorActionPreference='Stop'
+    Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class McpConsoleCheck {
+  [DllImport("kernel32.dll")] public static extern bool FreeConsole();
+  [DllImport("kernel32.dll",SetLastError=true)] static extern bool AttachConsole(uint pid);
+  public static int Probe(uint pid) {
+    if (!AttachConsole(pid)) return Marshal.GetLastWin32Error();
+    FreeConsole();
+    return 0;
+  }
+}
+'@
+    $children=Get-CimInstance Win32_Process -Filter "ParentProcessId=$env:RMT_TEST_PID" |
+      Where-Object { $_.Name -match '^(rmt-.+|node)\.exe$' }
+    [void][McpConsoleCheck]::FreeConsole()
+    foreach ($child in $children) {
+      $result=[McpConsoleCheck]::Probe($child.ProcessId)
+      if ($result -ne 6) {throw "$($child.Name) expected ERROR_INVALID_HANDLE (no console), got $result"}
+      [Console]::WriteLine($child.Name)
+    }
+  `
+  const result=spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',script],
+    {env:{...process.env,RMT_TEST_PID:String(app.child.pid)},windowsHide:true,encoding:'utf8',timeout:12000})
+  if (result.status!==0) throw result.error ?? new Error(result.stderr)
+  const expected=['basic','conversation','files','terminal','desktop','input','vision','ocr'].map(n=>'rmt-'+n+'.exe')
+  if (external) expected.push(path.basename(process.execPath))
+  assert.deepEqual(result.stdout.trim().split(/\r?\n/).sort(),expected.sort())
+  console.log('PASS '+expected.length+' MCP processes running without consoles')
+}
+
+// The duplicate-launch tests must be able to pass an unused data path
+// without this helper creating it before the desktop elects an owner.
+function startProcess({ home, port, args = [] }) {
+  const env = { ...process.env }
+  for (const name of Object.keys(env)) if (/^(RMT_AI_|WEBVIEW2_USER_DATA_FOLDER$)/i.test(name)) delete env[name]
+  const child = spawn(exe, args, {
+    cwd: root,
+    env: {
+      ...env,
+      RMT_WORKBENCH_HOME: home,
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  const logs = { stdout: '', stderr: '' }
+  child.stdout.on('data', chunk => { logs.stdout += chunk })
+  child.stderr.on('data', chunk => { logs.stderr += chunk })
+  const exit = new Promise(resolve => {
+    child.once('error', error => {
+      logs.stderr += error.message
+      resolve({ code: null, signal: null })
+    })
+    child.once('exit', (code, signal) => resolve({ code, signal }))
+  })
+  return { child, logs, port, home, exit }
+}
+
+async function launch({ home, port }) {
+  await mkdir(home, { recursive: true })
+  const run = startProcess({ home, port })
+  const { child, logs, exit } = run
+  let main
+  try {
+    const target = await waitTarget(port, item => item.type === 'page' && item.url.includes('rmt.localhost'))
+    main = await Cdp.open(target.webSocketDebuggerUrl)
+    await main.wait(`document.documentElement.dataset.ready === 'true' && !!document.querySelector('[data-role="composer"]')`,
+      { timeout: 20000, label: 'AI workbench ready' })
+  } catch (error) {
+    main?.close()
+    if (child.exitCode === null && !child.killed) child.kill()
+    throw new Error(`${error.message}\nlogs=${JSON.stringify(logs)}`)
+  }
+  return {
+    ...run, main,
+    async close(graceful = true) {
+      try {
+        if (graceful && !main.closed) await Promise.race([main.eval('window.rmtRequestClose(); true'), sleep(1500)])
+      } catch {}
+      const ended = await Promise.race([exit, sleep(4000).then(() => null)])
+      if (ended === null && child.pid) {
+        spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
+        await Promise.race([exit, sleep(3000)])
+      }
+      main.close()
+      return ended
+    },
+  }
+}
+
+async function setValue(client, selector, value, kind = 'input') {
+  return client.eval(`(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) throw new Error('missing element ${selector.replaceAll("'", "")}');
+    const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype
+      : el.tagName === 'SELECT' ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, ${JSON.stringify(value)});
+    el.dispatchEvent(new Event(${JSON.stringify(kind)}, { bubbles: true }));
+    return el.value;
+  })()`)
+}
+
+async function until(label,fn,timeout=15000) {
+  let reason
+  const start=Date.now()
+  while (Date.now()-start < timeout) {
+    try {
+      const value = await fn()
+      if (value) return value
+    } catch (error) { reason=error.message }
+    await sleep(100)
+  }
+  throw new Error(`timeout: ${label} (${reason ?? 'condition not met'})`)
+}
+
+async function withBlockedEndpoint(fn) {
+  // Hold only the test owner's activation endpoint, never a user profile.
+  const handle = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    "$ErrorActionPreference='Stop'; $f=[System.IO.File]::Open($env:RMT_TEST_ENDPOINT,'Open','Read','None'); try { [Console]::WriteLine('ready'); [void][Console]::ReadLine() } finally { $f.Dispose() }"],
+    { windowsHide: true, env: { ...process.env, RMT_TEST_ENDPOINT: windowEndpoint }, stdio: ['pipe','pipe','inherit'] })
+  const closed = once(handle, 'exit')
+  try {
+    const ready = await Promise.race([once(handle.stdout, 'data'), closed])
+    assert.equal(String(ready[0]).trim(), 'ready')
+    await fn()
+  } finally {
+    handle.stdin.end('\n')
+    await closed
+  }
+}
+
+function nativeWindow(app) {
+  // Query only frames belonging to this test process. Count duplicate frames
+  // even if they share the first process and only one happens to be visible.
+  const script = `
+    $ErrorActionPreference='Stop'
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class TestWindow {
+    delegate bool Callback(IntPtr h, IntPtr arg);
+    [DllImport("user32.dll")] static extern bool EnumWindows(Callback fn, IntPtr arg);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int len);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+    public static string Find(uint pid) {
+        var result = "missing";
+        EnumWindows(delegate(IntPtr h, IntPtr arg) {
+            uint owner;
+            GetWindowThreadProcessId(h, out owner);
+            if (owner != pid) return true;
+            var title = new StringBuilder(120);
+            GetWindowText(h, title, title.Capacity);
+            if (title.ToString() != "若梦兔 AI") return true;
+            if (result != "missing") { result = "multiple"; return false; }
+            result = !IsWindowVisible(h) ? "hidden" : IsIconic(h) ? "minimized" : "visible";
+            return true;
+        }, IntPtr.Zero);
+        return result;
+    }
+}
+'@
+    [TestWindow]::Find([uint32]$env:RMT_TEST_PID)
+  `
+  const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    env: { ...process.env, RMT_TEST_PID: String(app.child.pid) }, windowsHide: true, encoding: 'utf8', timeout: 8000,
+  })
+  if (result.status !== 0) throw result.error ?? new Error(result.stderr)
+  return result.stdout.trim()
+}
+
+export {
+  root, getTargets, waitTarget, Cdp, launch, setValue, sleep, until,
+  startProcess, nativeWindow, windowEndpoint, withBlockedEndpoint,
+}

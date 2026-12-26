@@ -1,0 +1,19 @@
+{
+  "tools": {
+    "basic/calculate": {
+      "macro": true,
+      "category": "基础工具",
+      "icon": "tools"
+    },
+    "basic/get_current_time": {
+      "macro": true,
+      "category": "基础工具",
+      "icon": "clock"
+    },
+    "basic/wait": {
+      "macro": true,
+      "category": "基础工具",
+      "icon": "clock"
+    }
+  }
+}

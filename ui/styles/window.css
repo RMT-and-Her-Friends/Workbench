@@ -1,5 +1,4 @@
-.top {padding-right:0;grid-template-columns:minmax(0,1fr) min(32vw,440px) minmax(0,1fr);touch-action:none}
-.top-actions {height:100%}
+.top {touch-action:none}
 .window-controls {display:flex;align-self:stretch;margin-left:var(--gap)}
 .window-controls button {height:100%;border-radius:0;width:42px;color:var(--text)}
 .window-controls .icon {width:15px;height:15px;stroke-width:1.5}
@@ -14,7 +13,4 @@
 .window-edge:is(.sw,.se,.s){bottom:0}
 .window-edge:is(.nw,.sw,.w){left:0}
 .window-edge:is(.ne,.se,.e){right:0}
-@media(max-width:1110px){.top {grid-template-columns:1fr 28vw 1fr}.top-actions>button{padding-inline:4px}.window-controls button{width:36px}}
-@media(max-width:960px){.top{grid-template-columns:1fr minmax(160px,26vw) 1fr}.top-actions>.separator,.top-actions>button:not([data-command]):not(:first-child){display:none}.brand .menu-title:last-child{display:none}}
-@media(max-width:850px){.top{grid-template-columns:minmax(0,1fr) 25vw auto}.brand .menu-title{display:none}.brand .menu-title:nth-child(2),.brand .menu-title:nth-child(3){display:inline-flex}.top-actions{padding-left:var(--pad)}}
-@media(max-width:690px){.brand .menu-title:nth-child(n){display:none}.top-actions>button[data-command=zen]{display:none}.command-center kbd{display:none}}
+@media(max-width:1110px){.window-controls button{width:36px}}

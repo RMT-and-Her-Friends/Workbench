@@ -1,0 +1,11 @@
+[package]
+name = "rmt-image"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+
+[dependencies]
+rmt-local-path = { path = "../local-path" }
+png = "0.18"
+zune-jpeg = { version = "0.5.15", default-features = false, features = ["std"] }

@@ -1,0 +1,17 @@
+[package]
+name = "rmt-input"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+rmt-mcp-server = { path = "../server" }
+rmt-window = { path = "../window" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi",
+    "Win32_System_LibraryLoader", "Win32_System_SystemServices",
+    "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
+] }

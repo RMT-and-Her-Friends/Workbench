@@ -1,15 +1,10 @@
 use crate::{Fault, Result};
-use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{Read, Write},
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
 };
-
-pub fn revision(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
 
 pub fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     if !fs::symlink_metadata(path)?.is_file() {
@@ -24,7 +19,8 @@ pub fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
         return Err("stateTooLarge".into());
     }
     let mut data = Vec::with_capacity(meta.len() as usize);
-    file.take(limit as u64 + 1).read_to_end(&mut data)?;
+    file.take((limit as u64).saturating_add(1))
+        .read_to_end(&mut data)?;
     if data.len() > limit {
         return Err("stateTooLarge".into());
     }
@@ -45,7 +41,7 @@ pub fn unique() -> String {
     )
 }
 
-/// Atomically publish an app-owned settings or layout record.
+/// Publish a complete record by renaming a synced file in the same directory.
 pub fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     let temp = path.with_file_name(format!(".rmt-{}.tmp", unique()));
     let mut options = File::options();
@@ -67,4 +63,25 @@ pub fn write(path: &Path, bytes: &[u8]) -> Result<()> {
         let _ = fs::remove_file(temp);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacing_a_file_respects_read_bounds_and_leaves_no_temporary_files() {
+        let root = std::env::temp_dir().join(format!("rmt-storage-{}", unique()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("record.json");
+        write(&path, b"first").unwrap();
+        write(&path, b"next").unwrap();
+        assert_eq!(read(&path, 4).unwrap(), b"next");
+        assert_eq!(read(&path, 3).unwrap_err().code, "stateTooLarge");
+        let directory = root.join("directory");
+        fs::create_dir(&directory).unwrap();
+        assert!(write(&directory, b"invalid").is_err());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

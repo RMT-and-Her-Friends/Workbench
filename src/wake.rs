@@ -1,124 +1,209 @@
-//! Hidden windows advertise a live lease. A second launch can request a restore
-//! without a listening socket, a global hotkey or a permanently running worker.
+//! A per-user lock elects the only UI owner before touching the selected
+//! data directory, which still has its own writer guard. A second launch can only
+//! ask its native event loop to show the existing window.
+use crate::host::Event;
 use rmt_workbench::{
-    config::{PROFILES, WAKE_MS, WAKE_POLL_MS, WAKE_TIMEOUT_MS},
+    config::{HOST_QUEUE, WAKE_POLL_MS, WAKE_TIMEOUT_MS},
+    platform::transport,
     storage,
 };
 use std::{
     fs::{self, File, TryLockError},
     io,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    sync::Arc,
+    thread,
+    time::Duration,
+};
+use tao::event_loop::EventLoopProxy;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    runtime::Builder,
+    sync::{Semaphore, oneshot},
+    time::{sleep, timeout},
 };
 
-const LEASE: &str = "hidden.lock";
-const REQUEST: &str = "show.request";
-const ACK: &str = "show.ack";
+const ENDPOINT: &str = "window.endpoint";
 const TIMEOUT: Duration = Duration::from_millis(WAKE_TIMEOUT_MS as u64);
+const RETRY: Duration = Duration::from_millis(WAKE_POLL_MS as u64);
 
-pub enum Launch {
-    New,
-    Restored,
-    Unconfirmed,
+fn fault(e: rmt_workbench::Fault) -> io::Error {
+    io::Error::other(e.code)
 }
 
-pub fn request(root: &Path) -> Launch {
-    for n in 1..=PROFILES {
-        let slot = if n == 1 {
-            root.to_owned()
-        } else {
-            root.join(format!("window-{n}"))
-        };
-        let Ok(lease) = File::options()
-            .read(true)
-            .write(true)
-            .open(slot.join(LEASE))
-        else {
-            continue;
-        };
-        if matches!(lease.try_lock(), Err(TryLockError::WouldBlock)) {
-            // Concurrent launches can share the same restore. Only the hidden
-            // owner can acknowledge it, after its WebView has answered.
-            if let Err(e) = File::create_new(slot.join(REQUEST))
-                && e.kind() != io::ErrorKind::AlreadyExists
-            {
-                return Launch::Unconfirmed;
-            }
-            let ack = slot.join(ACK);
-            let until = Instant::now() + TIMEOUT;
-            loop {
-                if ack.is_file() {
-                    return Launch::Restored;
+pub struct Owner {
+    directory: PathBuf,
+    _lease: File,
+}
+
+pub fn acquire(root: PathBuf) -> io::Result<Option<Owner>> {
+    fs::create_dir_all(&root)?;
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(root.join("owner.lock"))?;
+    let attempt = || match lock.try_lock() {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(e)) => Err(e),
+    };
+    if !attempt()? {
+        let runtime = Builder::new_current_thread().enable_all().build()?;
+        let elected = runtime.block_on(async {
+            timeout(TIMEOUT, async {
+                loop {
+                    // During startup the endpoint may not exist yet. On exit
+                    // another process can take over only once the lock is free.
+                    if activate(&root).await.is_ok() {
+                        return Ok::<_, io::Error>(false);
+                    }
+                    if attempt()? {
+                        return Ok(true);
+                    }
+                    sleep(RETRY).await;
                 }
-                if Instant::now() >= until {
-                    return Launch::Unconfirmed;
-                }
-                std::thread::sleep(Duration::from_millis(WAKE_POLL_MS as u64));
-            }
+            })
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Workbench is already running and did not respond",
+                )
+            })?
+        })?;
+        if !elected {
+            return Ok(None);
         }
     }
-    Launch::New
+    Ok(Some(Owner {
+        directory: root,
+        _lease: lock,
+    }))
 }
 
-pub struct Hidden {
-    _lease: File,
-    request: PathBuf,
-    ack: PathBuf,
-    token: Option<String>,
-    pub deadline: Instant,
+async fn activate(root: &Path) -> io::Result<()> {
+    let bytes = storage::read(&root.join(ENDPOINT), 64).map_err(fault)?;
+    let name = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+    if name.len() != 32
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut stream = transport::connect(root, name).await?;
+    let pid = stream.read_u32_le().await?;
+    #[cfg(windows)]
+    unsafe {
+        // Windows normally grants foreground activation to the foreground
+        // launcher. Pass that opportunity to the existing window owner.
+        let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid);
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
+    // Signal that the foreground grant is ready before the owner takes focus.
+    stream.write_u8(0).await?;
+    if stream.read_u8().await? != 1 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
 }
 
-impl Hidden {
-    const INTERVAL: Duration = Duration::from_millis(WAKE_MS as u64);
-    pub fn begin(slot: &Path) -> io::Result<Self> {
-        let request = slot.join(REQUEST);
-        let ack = slot.join(ACK);
-        for marker in [&request, &ack] {
-            if marker.try_exists()? {
-                fs::remove_file(marker)?
-            }
-        }
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(slot.join(LEASE))?;
-        file.try_lock()?;
-        Ok(Self {
-            _lease: file,
-            request,
-            ack,
-            token: None,
-            deadline: Instant::now() + Self::INTERVAL,
+pub struct Endpoint {
+    owner: Owner,
+    stop: Option<oneshot::Sender<()>>,
+}
+impl Owner {
+    pub fn listen(self, proxy: EventLoopProxy<Event>) -> io::Result<Endpoint> {
+        let file = self.directory.join(ENDPOINT);
+        let name = rmt_workbench::token().map_err(fault)?;
+        let runtime = Builder::new_current_thread().enable_all().build()?;
+        let mut listener = {
+            let _entered = runtime.enter();
+            transport::Listener::bind(&self.directory, &name)?
+        };
+        let (stop, mut closed) = oneshot::channel();
+        thread::Builder::new()
+            .name("rmt-wake".into())
+            .spawn(move || {
+                runtime.block_on(async move {
+                    let slots = Arc::new(Semaphore::new(HOST_QUEUE));
+                    loop {
+                        let mut stream = tokio::select! {
+                            _ = &mut closed => break,
+                            result = listener.accept() => match result {
+                                Ok(stream) => stream,
+                                Err(_) => { sleep(RETRY).await; continue; }
+                            }
+                        };
+                        let Ok(slot) = slots.clone().try_acquire_owned() else {
+                            continue;
+                        };
+                        let proxy = proxy.clone();
+                        tokio::spawn(async move {
+                            let _slot = slot;
+                            let _ = timeout(TIMEOUT, async move {
+                                stream.write_u32_le(std::process::id()).await?;
+                                if stream.read_u8().await? != 0 {
+                                    return Err(io::ErrorKind::InvalidData.into());
+                                }
+                                let (shown, done) = oneshot::channel();
+                                proxy
+                                    .send_event(Event::Activate(shown))
+                                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                                done.await.map_err(|_| io::ErrorKind::BrokenPipe)?;
+                                stream.write_u8(1).await
+                            })
+                            .await;
+                        });
+                    }
+                });
+            })?;
+        storage::write(&file, name.as_bytes()).map_err(fault)?;
+        Ok(Endpoint {
+            owner: self,
+            stop: Some(stop),
         })
     }
-    pub fn requested(&mut self) -> bool {
-        let now = Instant::now();
-        if self.token.is_some() || now < self.deadline {
-            return false;
+}
+
+impl Endpoint {
+    pub fn close(&mut self) {
+        // Retire the address first, but hold the account lock through native
+        // teardown. A launcher racing with quit must not enter a second UI.
+        if let Some(stop) = self.stop.take() {
+            let _ = fs::remove_file(self.owner.directory.join(ENDPOINT));
+            let _ = stop.send(());
         }
-        self.deadline = now + Self::INTERVAL;
-        self.request.try_exists().unwrap_or(true)
-    }
-    pub fn restoring(&self) -> bool {
-        self.token.is_some()
-    }
-    pub fn challenge(&mut self) -> String {
-        let token = storage::unique();
-        let script = format!(
-            "if (document.documentElement.dataset.ready==='true') window.rmtPost('wake:{token}')"
-        );
-        self.token = Some(token);
-        self.deadline = Instant::now() + TIMEOUT;
-        script
-    }
-    pub fn confirm(&self, token: &str) -> bool {
-        self.token.as_deref() == Some(token) && File::create_new(&self.ack).is_ok()
     }
 }
-impl Drop for Hidden {
+
+impl Drop for Endpoint {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.request);
+        self.close()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launcher_waiting_for_a_closing_owner_can_take_over_only_after_release() {
+        let root = std::env::temp_dir().join(format!("rmt-election-{}", storage::unique()));
+        let owner = acquire(root.clone()).unwrap().unwrap();
+        // A stale or missing endpoint never grants an extra lease.
+        fs::write(root.join(ENDPOINT), b"stale").unwrap();
+        let waiting = root.clone();
+        let contender = thread::spawn(move || acquire(waiting).unwrap().unwrap());
+        thread::sleep(RETRY * 2);
+        assert!(!contender.is_finished());
+        drop(owner);
+        let successor = contender.join().unwrap();
+        assert_eq!(successor.directory, root);
+        drop(successor);
+        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -1,7 +1,3 @@
 /target/
-/Test/
 /dist/
 /node_modules/
-/.tools/
-/sdk-ts/dist/
-/sdk-ui/dist/

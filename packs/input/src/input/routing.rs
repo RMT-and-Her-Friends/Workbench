@@ -1,0 +1,322 @@
+//! The effective route is fixed before the first action. A requested backend
+//! is never retried through a different device or a more intrusive mode.
+use super::*;
+use serde::Serialize;
+use serde_json::Map;
+use std::{fs, path::Path, sync::LazyLock};
+
+const INVALID: &str = "请检查 rmt-input.json 中的前后台设置、默认输入方式和设备编号。";
+const MISMATCH: &str = "前后台模式与输入后端不兼容。后台仅支持 window_message，不会切换到前台。";
+
+#[derive(Debug, Default, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Mode {
+    #[default]
+    Foreground,
+    Background,
+}
+
+#[derive(Debug, Default, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Backend {
+    Auto,
+    #[default]
+    #[serde(rename = "sendinput")]
+    SendInput,
+    WindowsEvent,
+    WindowMessage,
+    Ahi,
+    Viiper,
+}
+
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Devices {
+    keyboard: Option<i32>,
+    mouse: Option<i32>,
+}
+
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct Settings {
+    mode: Mode,
+    foreground_backend: Backend,
+    ahi: Option<Devices>,
+    viiper: bool,
+}
+
+fn load(path: &Path) -> Result<Settings, String> {
+    if !path.is_absolute() {
+        return Err(INVALID.into());
+    }
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Settings::default()),
+        _ => return Err(INVALID.into()),
+    };
+    if !meta.is_file() || meta.len() > 16 * 1024 {
+        return Err(INVALID.into());
+    }
+    let data = fs::read(path).map_err(|_| INVALID)?;
+    let cfg: Settings = serde_json::from_slice(&data).map_err(|_| INVALID)?;
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+pub(super) fn settings() -> Result<Settings, String> {
+    static CONFIG: LazyLock<Result<Settings, String>> =
+        LazyLock::new(|| match std::env::var_os("RMT_INPUT_CONFIG") {
+            Some(p) => load(Path::new(&p)),
+            None => Ok(Settings::default()),
+        });
+    CONFIG.clone()
+}
+
+impl Settings {
+    fn validate(self) -> Result<(), String> {
+        if let Some(d) = self.ahi
+            && ((d.keyboard.is_none() && d.mouse.is_none())
+                || d.keyboard.is_some_and(|n| !(1..=10).contains(&n))
+                || d.mouse.is_some_and(|n| !(11..=20).contains(&n)))
+        {
+            return Err(INVALID.into());
+        }
+        if matches!(
+            self.foreground_backend,
+            Backend::Auto | Backend::WindowMessage
+        ) || !self.allowed(self.foreground_backend)
+        {
+            return Err(INVALID.into());
+        }
+        Ok(())
+    }
+
+    fn allowed(self, b: Backend) -> bool {
+        match b {
+            Backend::Ahi => self.ahi.is_some(),
+            Backend::Viiper => self.viiper,
+            _ => true,
+        }
+    }
+
+    pub(super) fn resolve(self, args: &mut Map<String, Value>) -> Result<Route, String> {
+        let mode = args
+            .remove("mode")
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| BAD)?
+            .unwrap_or(self.mode);
+        let requested = args
+            .remove("backend")
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| BAD)?
+            .unwrap_or(Backend::Auto);
+        let backend = match (mode, requested) {
+            (Mode::Foreground, Backend::Auto) => self.foreground_backend,
+            (Mode::Background, Backend::Auto | Backend::WindowMessage) => Backend::WindowMessage,
+            (Mode::Background, _) | (Mode::Foreground, Backend::WindowMessage) => {
+                return Err(MISMATCH.into());
+            }
+            (Mode::Foreground, b) => b,
+        };
+        if !self.allowed(backend) {
+            return Err("可选驱动未在本机 rmt-input.json 中启用。".into());
+        }
+        Ok(Route {
+            backend,
+            devices: self.ahi,
+        })
+    }
+}
+
+pub(super) fn describe(schema: &mut Value, name: &str) {
+    let cfg = match settings() {
+        Ok(cfg) => cfg,
+        Err(reason) => {
+            schema["description"] = json!(reason);
+            return;
+        }
+    };
+    let mut backends = vec![Backend::Auto, Backend::SendInput];
+    if name != "key_chord" {
+        backends.push(Backend::WindowMessage);
+    }
+    if name != "type_text" {
+        backends.push(Backend::WindowsEvent);
+        if cfg.ahi.is_some_and(|d| match name {
+            "press_key" | "key_chord" => d.keyboard.is_some(),
+            "input_sequence" => true,
+            _ => d.mouse.is_some(),
+        }) {
+            backends.push(Backend::Ahi);
+        }
+        if cfg.viiper {
+            backends.push(Backend::Viiper);
+        }
+    }
+    let default = serde_json::to_value(cfg.foreground_backend).unwrap();
+    let mut hint = format!(
+        "自动选择时前台使用 {}，后台使用 window_message。失败时不会切换输入方式。",
+        default.as_str().unwrap()
+    );
+    if name == "type_text" || name == "input_sequence" {
+        hint.push_str("前台输入文本仅支持 sendinput。");
+    }
+    if name == "key_chord" {
+        hint = format!(
+            "前台组合键自动选择 {}，失败时不会切换输入方式。",
+            default.as_str().unwrap()
+        );
+    }
+    if backends.contains(&Backend::Ahi)
+        && let Some(d) = cfg.ahi
+    {
+        if let Some(id) = d.keyboard {
+            hint.push_str(&format!(" AHI 键盘 {id}。"));
+        }
+        if let Some(id) = d.mouse {
+            hint.push_str(&format!(" AHI 鼠标 {id}。"));
+        }
+    }
+    schema["properties"]["mode"] = json!({
+        "type":"string","enum":["foreground","background"],"default":cfg.mode,
+        "description":"foreground 操作真实键鼠。background 仅投递窗口消息，不能保证目标处理，不支持组合键。后台相对或平滑移动需先在同一序列中指定起点。"});
+    if name == "key_chord" {
+        schema["properties"]["mode"] = json!({
+            "type":"string","enum":["foreground"],"description":"组合键仅支持前台操作。"});
+        if cfg.mode == Mode::Background {
+            // Requiring an explicit mode prevents clients applying a default
+            // that would take focus against the operator's preference.
+            schema["required"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("mode"));
+        } else {
+            schema["properties"]["mode"]["default"] = json!(cfg.mode);
+        }
+    }
+    schema["properties"]["backend"] = json!({
+        "type":"string","default":"auto","enum":backends,"description":hint});
+}
+
+// Presence of these settings is a local operator decision. A tool call
+// cannot select a DLL path, service endpoint or device id.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Route {
+    backend: Backend,
+    devices: Option<Devices>,
+}
+
+impl Route {
+    pub(super) fn foreground(self) -> bool {
+        self.backend != Backend::WindowMessage
+    }
+
+    pub(super) fn validate(self, steps: &[Step]) -> Result<(), String> {
+        if !self.foreground() {
+            return background::validate(steps);
+        }
+        if self.backend != Backend::SendInput
+            && steps
+                .iter()
+                .any(|step| matches!(step, Step::TypeText { .. }))
+        {
+            return Err("前台 Unicode 文本仅支持 sendinput，请明确指定该后端。".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn open(self, steps: &[Step], c: &AtomicBool) -> Result<Session, String> {
+        use native::Output;
+        let output = match self.backend {
+            Backend::WindowMessage => return Ok(Session::Background(background::Session::new())),
+            Backend::SendInput => Output::SendInput,
+            Backend::WindowsEvent => Output::WindowsEvent,
+            Backend::Ahi => {
+                let d = self.devices.ok_or(INVALID)?;
+                Output::Ahi(ahi::Ahi::open(steps, d.keyboard, d.mouse)?)
+            }
+            Backend::Viiper => Output::Viiper(Box::new(viiper::Viiper::open(steps, c)?)),
+            Backend::Auto => unreachable!("resolved before execution"),
+        };
+        Ok(Session::Foreground(output))
+    }
+
+    pub(super) fn receipt(self, value: &mut Value) {
+        value["mode"] = json!(if self.foreground() {
+            Mode::Foreground
+        } else {
+            Mode::Background
+        });
+        value["backend"] = json!(self.backend);
+        value["verified"] = json!(false);
+        if !self.foreground() {
+            value["delivery"] = json!("posted");
+        }
+    }
+}
+
+pub(super) enum Session {
+    Foreground(native::Output),
+    Background(background::Session),
+}
+impl Session {
+    pub(super) fn run(&mut self, t: &Target, step: &Step, c: &AtomicBool) -> Result<Value, String> {
+        match self {
+            Self::Foreground(driver) => native::run(driver, t, step, c),
+            Self::Background(window) => window.run(t, step, c),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mode_limits_driver_selection() {
+        let cfg: Settings = serde_json::from_value(
+            json!({"mode":"background","foreground_backend":"windows_event"}),
+        )
+        .unwrap();
+        let resolve = |args: Value| {
+            cfg.resolve(&mut args.as_object().unwrap().clone())
+                .map(|r| r.backend)
+        };
+        assert_eq!(resolve(json!({})).unwrap(), Backend::WindowMessage);
+        assert_eq!(
+            resolve(json!({"mode":"foreground","backend":"auto"})).unwrap(),
+            Backend::WindowsEvent
+        );
+        assert_eq!(
+            resolve(json!({"mode":"foreground","backend":"sendinput"})).unwrap(),
+            Backend::SendInput
+        );
+        for args in [
+            json!({"mode":null}),
+            json!({"backend":"sendinput"}),
+            json!({"mode":"foreground","backend":"window_message"}),
+            json!({"mode":"foreground","backend":"viiper"}),
+            json!({"mode":"foreground","backend":"ahi"}),
+        ] {
+            assert!(resolve(args).is_err());
+        }
+    }
+    #[test]
+    fn invalid_driver_configuration_never_defaults_to_physical_input() {
+        for value in [
+            json!({"foreground_backend":"window_message"}),
+            json!({"foreground_backend":"ahi"}),
+            json!({"ahi":{"keyboard":12}}),
+            json!({"ahi":{"mouse":10}}),
+            json!({"foreground_backend":"viiper"}),
+        ] {
+            assert!(
+                serde_json::from_value::<Settings>(value)
+                    .unwrap()
+                    .validate()
+                    .is_err()
+            );
+        }
+    }
+}

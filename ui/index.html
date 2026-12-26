@@ -1,15 +1,187 @@
 <!doctype html>
-<html>
+<html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <link rel="stylesheet" href="./theme.css">
-  <link rel="stylesheet" href="./workbench.css">
-  <link rel="stylesheet" href="./styles/docks.css">
-  <link rel="stylesheet" href="./styles/pages.css">
-  <link rel="stylesheet" href="./styles/overlays.css">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>若梦兔 AI</title>
   <link rel="stylesheet" href="./styles/window.css">
-  <script type="module" src="./shell.js"></script>
+  <link rel="stylesheet" href="./ai/style.css">
+  <link rel="stylesheet" href="./styles/sidebars.css">
+  <link rel="stylesheet" href="./macro/style.css">
+  <link rel="stylesheet" href="./macro/fields.css">
+  <link rel="stylesheet" href="./macro/triggers.css">
+  <script type="module" src="./ai/app.js"></script>
 </head>
-<body><main id="workbench"></main><dialog id="overlay"></dialog></body>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="wordmark" data-icon="logo">若梦兔</span>
+      <button data-role="sidebar-toggle" data-icon="sidebar" aria-label="收起侧栏" title="收起侧栏"></button>
+    </div>
+    <button data-role="new-chat-compact" data-icon="compose" aria-label="新对话" title="新对话 (Ctrl+N)"></button>
+    <button data-role="rename" title="重命名对话" hidden><span></span></button>
+    <div class="drag"></div>
+    <button data-role="macro-pause" data-icon="clock" title="暂停全部触发器，当前宏继续运行" hidden>暂停触发</button>
+    <button data-role="macro-resume" data-icon="play" title="触发器已暂停，点击恢复" hidden>恢复触发</button>
+    <button data-role="macro-live" data-icon="macro" hidden>宏运行中</button>
+    <button data-role="delete-chat" data-icon="trash" title="删除对话" aria-label="删除对话" hidden></button>
+    <button data-role="right-sidebar-toggle" data-icon="sidebar" aria-controls="workbench-side" aria-label="展开右侧栏" title="展开右侧栏"></button>
+  </header>
+  <aside>
+    <button data-role="new-chat" data-icon="compose">新对话<kbd>Ctrl N</kbd></button>
+    <label class="search" data-icon="search">
+      <input data-role="search" type="search" placeholder="搜索对话" aria-label="搜索对话" autocomplete="off">
+      <kbd>Ctrl K</kbd>
+    </label>
+    <button data-role="macro-new" data-icon="macro" disabled>新建宏</button>
+    <div class="nav-groups">
+      <div id="macro-library" class="nav-group">
+        <div class="nav-heading">
+          <button data-role="macro-library-toggle" data-icon="down" aria-expanded="true" aria-controls="macro-tree">宏库</button>
+          <button data-role="macro-folder" data-icon="folder-plus" title="新建文件夹" aria-label="新建文件夹" disabled></button>
+        </div>
+        <div id="macro-tree" class="ml-tree"></div>
+      </div>
+      <div class="nav-group">
+        <div class="nav-heading">
+          <button data-role="recent-toggle" data-icon="down" aria-expanded="true" aria-controls="recent-chats">最近</button>
+        </div>
+        <nav id="recent-chats" aria-label="对话历史"></nav>
+      </div>
+    </div>
+    <button data-role="settings" data-icon="settings">模型设置</button>
+  </aside>
+  <main class="empty">
+    <section class="thread" aria-label="当前对话"><div class="messages"></div></section>
+    <div class="dock">
+      <div class="welcome">
+        <span class="mark" data-icon="logo"></span>
+        <h1>今天想聊些什么？</h1>
+      </div>
+      <button data-role="scroll" data-icon="arrow" title="回到最新消息" aria-label="回到最新消息" hidden></button>
+      <div class="composer">
+        <textarea data-role="composer" placeholder="输入消息，向 AI 提问" rows="1" aria-label="输入消息" disabled></textarea>
+        <div data-role="skill-hints" role="group" aria-label="选择技能"></div>
+        <div class="tools">
+          <button data-role="insert" data-icon="clip" title="插入文本文件" aria-label="插入文本文件"></button>
+          <input type="file" hidden accept=".txt,.md,.csv,.json,.js,.ts,.py,.rs,.html,.css,.xml,.log,.yaml,.toml,.sql">
+          <button data-role="model-picker" data-icon="layers"><span>选择模型</span></button>
+          <div class="tool-group">
+            <button data-role="tool-toggle" data-icon="tools" aria-pressed="false" disabled>工具</button>
+            <button data-role="tool-manage" data-icon="down" aria-label="选择工具和管理插件" title="选择工具和管理插件" aria-controls="tool-menu" disabled></button>
+          </div>
+          <button data-role="send" data-icon="arrow" title="发送 (Enter)" aria-label="发送" disabled></button>
+          <button data-role="stop" data-icon="stop" title="停止生成 (Esc)" aria-label="停止生成" hidden></button>
+        </div>
+      </div>
+      <div class="suggestions">
+        <button data-icon="pen" data-prompt="帮我写一份">帮我写作</button>
+        <button data-icon="idea" data-prompt="请帮我梳理下面的想法，找出关键问题和下一步行动。">整理思路</button>
+        <button data-icon="code" data-prompt="请分析以下代码，解释它的作用并指出可以改进的地方。">分析代码</button>
+      </div>
+    </div>
+  </main>
+  <section id="macro-workspace" aria-label="宏编辑器">
+    <div class="mc-toolbar">
+      <div class="mc-title"></div>
+      <button data-role="macro-triggers" data-icon="clock" hidden>触发器</button>
+      <button data-role="macro-save" data-icon="check">已保存</button>
+      <button data-role="macro-run" data-icon="play" class="primary">运行</button>
+      <button data-role="macro-stop" data-icon="stop" class="danger" hidden>停止</button>
+    </div>
+    <div class="mc-canvas"><div class="mc-steps"></div></div>
+    <section class="mc-console" aria-label="运行记录">
+      <div class="mc-prompt"></div>
+      <button data-role="macro-status" data-state="idle" aria-expanded="false"></button>
+      <div class="mc-log" hidden></div>
+    </section>
+  </section>
+  <section id="workbench-side" aria-label="工作台右侧栏" hidden>
+    <div class="side-tabs" role="group" aria-label="右侧栏内容">
+      <button data-role="chat-tools-tab" data-side-for="chat" aria-controls="side-chat-tools">对话工具</button>
+      <button data-role="macro-actions-tab" data-side-for="macro" aria-controls="ms-actions">动作库</button>
+      <button data-role="macro-vars-tab" data-side-for="macro" aria-controls="ms-vars">变量</button>
+      <button data-role="side-plugins-tab" aria-controls="side-plugins">插件</button>
+    </div>
+    <div id="side-chat-tools" class="side-catalog" hidden>
+      <label class="side-search" data-icon="search">
+        <input type="search" data-role="chat-tool-search" placeholder="搜索对话工具" aria-label="搜索对话工具" autocomplete="off">
+      </label>
+      <div class="side-results" id="chat-tool-list"></div>
+      <button data-role="side-tool-manage" data-icon="tools">管理工具与权限</button>
+    </div>
+    <div id="side-plugins" class="side-catalog" hidden>
+      <div class="side-overview"><span></span><button data-role="side-refresh" data-icon="refresh" title="刷新插件与工具" aria-label="刷新插件与工具"></button></div>
+      <div class="side-results" id="side-plugin-list"></div>
+    </div>
+    <div id="ms-actions" class="side-catalog" hidden>
+      <label class="side-search" data-icon="search">
+        <input type="search" data-role="macro-search" placeholder="搜索动作或工具名" aria-label="搜索动作或工具名" autocomplete="off">
+      </label>
+      <div class="ms-target" hidden><span></span><button data-icon="close" title="取消添加到分支" aria-label="取消添加到分支"></button></div>
+      <div class="ms-results side-results"></div>
+    </div>
+    <div id="ms-vars" hidden></div>
+  </section>
+  <dialog id="macro-pop" aria-labelledby="mc-heading"></dialog>
+  <div popover class="tool-menu" id="tool-menu">
+    <div class="tool-heading">
+      <h2>对话工具</h2>
+      <button data-role="tool-refresh" data-icon="refresh" title="扫描插件、刷新工具列表并重连离线服务"><span>刷新列表</span></button>
+    </div>
+    <details data-role="plugins">
+      <summary data-icon="down">插件<span role="status"></span></summary>
+      <div class="plugin-list"></div>
+    </details>
+    <details data-role="tool-servers">
+      <summary data-icon="down">MCP 工具包<span role="status"></span></summary>
+      <div class="server-list"></div>
+    </details>
+    <div class="policy-help">
+      「自动判断」沿用预装工具的默认规则。外部工具仅在插件声明只读且不访问外部时自动运行。「仅写入询问」会自动把读取结果发给模型。
+    </div>
+    <div class="tool-list"></div>
+    <p>授权策略对所有对话生效。关闭工具或调整勾选会清除本次对话的临时授权。</p>
+  </div>
+  <dialog id="settings" aria-labelledby="settings-title">
+    <form autocomplete="off">
+      <div class="dialog-title">
+        <h2 id="settings-title">模型设置</h2>
+        <button type="button" data-icon="close" aria-label="关闭" data-dismiss></button>
+      </div>
+      <p>连接本地模型服务或兼容 OpenAI 的接口。</p>
+      <label for="base">服务地址</label>
+      <input id="base" data-role="base" required placeholder="http://127.0.0.1:11434/v1" spellcheck="false">
+      <div class="key-heading">
+        <label for="key">API 密钥 <small>可选</small></label>
+        <button type="button" data-role="clear-key" hidden>清除已存密钥</button>
+      </div>
+      <input id="key" data-role="key" type="password" autocomplete="new-password" spellcheck="false">
+      <label for="model">模型名称</label>
+      <div class="model-row">
+        <input id="model" data-role="model" placeholder="输入模型 ID 或从列表选择" spellcheck="false" required>
+        <button type="button" data-role="fetch-models" class="secondary">获取模型</button>
+      </div>
+      <p class="feedback" role="status"></p>
+      <div id="models" class="options"></div>
+      <p class="privacy">发送时，所选服务会收到当前对话的上下文。历史记录保存在本机。</p>
+      <footer>
+        <button type="button" data-dismiss>取消</button>
+        <button data-role="save-settings" class="primary">保存</button>
+      </footer>
+    </form>
+  </dialog>
+  <dialog id="action" aria-labelledby="action-title">
+    <form>
+      <h2 id="action-title"></h2>
+      <p></p>
+      <input aria-label="对话名称" autocomplete="off" required>
+      <footer>
+        <button type="button" data-dismiss>取消</button>
+        <button class="primary"></button>
+      </footer>
+    </form>
+  </dialog>
+  <div class="toast" role="status" hidden></div>
+</body>
 </html>

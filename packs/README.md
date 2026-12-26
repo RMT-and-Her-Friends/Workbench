@@ -1,0 +1,173 @@
+# 若梦兔预装插件与 MCP 工具包
+
+Windows 整包在工作台程序旁的 `plugins\` 下预装八个独立插件。每个目录都是 [Agent Plugins 1.1.0](https://agent-plugins.org/specification) 格式，包含根目录的 `plugin.json`、`mcp.json` 和 `bin\` 下的服务程序。预装服务默认启用，可从「工具」右侧箭头打开「插件」管理。其他支持 MCP stdio 的客户端也能直接启动这些程序，无需运行若梦兔或安装专用 SDK。
+
+| 插件内的程序（位于 `bin\`） | 提供的工具 |
+| --- | --- |
+| `rmt-basic.exe` | 计算、本机时间、等待 |
+| `rmt-conversation.exe` | 校验并返回计划、问题与选项 |
+| `rmt-files.exe` | 列目录、读写文本、精确替换、搜索、查看图片 |
+| `rmt-terminal.exe` | 在 Windows PowerShell 中执行命令 |
+| `rmt-desktop.exe` | 窗口列表、激活、截图、取色、找色 |
+| `rmt-input.exe` | 点击、按键、组合键、输入文字、移动、滚轮、拖动、键鼠序列 |
+| `rmt-vision.exe` | 模板找图、单帧多模板查找、多点找色 |
+| `rmt-ocr.exe` | 可用语言、文字识别、文字查找 |
+
+独立使用时，每个涉及窗口的包都提供 `list_windows`，请从本包获取窗口编号。工作台会将这四个入口合并，在同一对话中复用编号。
+
+## 接入本地 MCP 服务
+
+将社区插件解压到 `<home>\plugins\<文件夹>\`。Windows 的 `<home>` 默认为 `%LOCALAPPDATA%\RMT\Workbench`，可通过 `RMT_WORKBENCH_HOME` 指定。工作台只支持 Agent Plugins 1.1.0。插件名不能与预装或其他社区插件重名，`version` 表示插件自己的版本。
+
+例如，已有本地 MCP 服务 `bin\translate.exe` 时，在插件根目录创建 `plugin.json`。
+
+```json
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "translator",
+  "displayName": "翻译",
+  "version": "1.0.0"
+}
+```
+
+同一目录下的 `mcp.json` 声明如何启动服务。
+
+```json
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json",
+  "mcpServers": {
+    "translate": {
+      "type": "stdio",
+      "command": "./bin/translate.exe"
+    }
+  }
+}
+```
+
+- 仅连接 `stdio` 服务，跳过 HTTP 服务和 hooks。可选的 `skills/<技能名>/SKILL.md` 提供技能说明。只有技能的插件可省略 `mcp.json`。
+- `command` 使用 `./` 开头的插件内路径或系统 `PATH` 中的单个程序名。Windows 可直接启动 `.exe` 和 `.com`。运行 Node.js 脚本时可写 `"command": "node", "args": ["${PLUGIN_ROOT}/server.mjs"]`。脚本和运行环境需自行准备。
+- 默认工作目录为插件根目录。服务通过环境变量 `PLUGIN_ROOT` 和 `PLUGIN_DATA` 获取插件根目录及持久化数据目录 `<home>\plugin-data\p-<插件名>`。在 `args` 和 `env` 的值中可使用 `${PLUGIN_ROOT}` 和 `${PLUGIN_DATA}`。可设置 `"cwd": "${PLUGIN_DATA}"` 让服务在数据目录中工作。配置文件是明文，请勿写入密钥。
+
+点击「工具」右侧箭头，选择「刷新列表」，展开「插件」。核对来源、路径和内容后点击「信任并启用」。此选择保存在 `<home>\plugins.enabled.json`。启用会立即以当前用户权限运行服务，关闭对话工具也不会阻止服务启动。**工作台信任整个插件目录，不提供进程沙箱，也不逐一校验脚本和依赖。** 更新前请先停用插件。修改 `plugin.json`、`mcp.json` 或 `SKILL.md` 后，刷新并重新信任。
+
+在「外部工具 · 手动选择」中勾选要提供给模型的工具。插件默认授权和单项授权均由宿主保存，插件无需修改标准清单。外部服务的 `tools/list` 可提供 MCP `annotations`。在自动判断模式下，工作台只对已信任、已勾选、声明 `readOnlyHint: true` 且 `openWorldHint: false` 的外部工具免确认。仅写入询问模式只要求明确只读。若同时声明 `destructiveHint: true`，两种模式都会询问。工具定义变化会使原有单项允许失效。
+
+手动使用技能时，在输入框开头键入 `/插件名:技能名`，也可以在「技能 · 模型可按需读取正文，工具需单独授权」中勾选技能。读取技能无需再次确认，不会给工具授权。
+
+## 声明宏动作
+
+标准 MCP 工具照常出现在对话工具列表中。要让某个工具也出现在宏动作库，在插件根目录的 `plugin.json` 中增加以下字段。示例使用 `mcp.json` 中的服务键 `translate` 和该服务返回的工具原名 `translate_text`。
+
+```json
+{
+  "extensions": {
+    "local.rmt.workbench": {
+      "tools": {
+        "translate/translate_text": {
+          "macro": true,
+          "category": "翻译",
+          "fieldOrder": ["text", "language"]
+        }
+      }
+    }
+  }
+}
+```
+
+只需布尔值 `"macro": true` 即可加入。分类、图标、`fieldOrder` 和 `editors` 均可省略。列出的输入字段按指定顺序排列，其余字段仍会显示。用途和编辑提示留在清单里，不发给 MCP 服务，也不授予执行权限。宏动作库的可见性不改变对话中的选择或已有宏的绑定。修改后刷新插件列表，核对内容并重新信任。
+
+### 声明条件监测
+
+适合反复调用的只读工具可同时声明监测用途。下面的条目放在 `extensions.local.rmt.workbench.tools` 对象中。MCP 工具需声明只读，成功时返回含有对应字段的结构化结果。
+
+```json
+{
+  "vision/find_image": {
+    "macro": true,
+    "condition": { "field": "found", "equals": true },
+    "trigger": { "mode": "poll", "interval": 500, "edge": "rising" }
+  }
+}
+```
+
+`interval` 为默认检测间隔，单位毫秒。`rising` 表示条件从不成立变为成立，`falling` 表示从成立变为不成立。用户选择并启用后才会监听。监测复用正常调用检查，需要确认或已被禁止的工具不会自动执行。返回字段缺失或类型错误时中断本次比较，恢复后的第一份有效结果只记录状态。
+
+## 定位与输入
+
+找图和 OCR 支持 `window_id` 或 `path` 任选其一。图片路径须为本机 PNG 或 JPEG 的绝对路径。可传入 `region` 限定识别范围，返回值仍使用原图或窗口客户区坐标。窗口编号绑定进程、标题、尺寸等信息。若窗口变动导致编号失效，请重新列出窗口并定位。
+
+- `find_image` 使用 `template_path` 指定原尺寸模板。`tolerance` 控制每个颜色分量的容差，默认 8。`similarity` 是满足容差的像素比例下限，默认 1。忽略完全透明的模板像素。`max_results` 控制结果上限，默认 1，最多 32。`find_images` 接受 `template_paths` 数组，返回的 `targets` 按模板顺序排列，`index` 从 0 开始。
+- `find_color_pattern` 使用相对锚点的偏移和颜色。例如 `{"points":[{"dx":0,"dy":0,"color":"#FFD700"},{"dx":-1,"dy":0,"color":"#FF4500"}],"window_id":"替换为实际编号"}`。
+- `list_ocr_languages` 列出可用语言。`read_text` 返回文字和行框。`find_text` 按 `text` 逐行查找，`regex` 和 `case_sensitive` 默认关闭。指定 `language` 时需有对应系统 OCR 语言组件。无语言组件时其他服务仍可用。
+- 已命中的图像或文字可从 `matches` 中读取 `center_x`、`center_y`。先核对位置，再将其作为 `click_window` 的 `x`、`y`。未命中时没有可用的点击位置。
+
+`input_sequence` 可将同一窗口内的多个操作合并成一次调用。每步的 `action` 使用键鼠工具名，另支持 `wait`。下面的示例将鼠标移动到目标位置，点击后输入文字。
+
+```json
+{
+  "window_id": "替换为实际编号",
+  "steps": [
+    {"action": "click_window", "x": 80, "y": 80},
+    {"action": "wait", "milliseconds": 100},
+    {"action": "type_text", "text": "若梦兔"}
+  ]
+}
+```
+
+每次序列最多 64 步，最多 1024 次操作，指定等待和动作时长之和不超过 10 秒。按住和释放在同一次调用中完成。前台失焦、出错或收到取消请求时会尝试通过原输入方式释放已按下的键和鼠标按钮，强行结束进程无法保证释放。
+
+### 前后台与驱动配置
+
+`rmt-input` 的八项输入工具共用可选参数 `mode` 和 `backend`。`input_sequence` 只在最外层设置一次，不能在中途切换目标、模式或驱动。下例在后台向指定窗口发送一次 A 键。
+
+```json
+{"window_id":"替换为实际编号","mode":"background","key":"A"}
+```
+
+| `mode` | `backend` | 行为和限制 |
+| --- | --- | --- |
+| `foreground` | `sendinput` | 默认前台方式，支持组合键和单行 Unicode 文本 |
+| `foreground` | `windows_event` | 使用 Windows 的 `keybd_event` 和 `mouse_event`，支持按键、组合键和鼠标，不支持 `type_text` |
+| `foreground` | `ahi`、`viiper` | 需本机手动配置，支持设备按键、组合键和鼠标，不支持 `type_text` |
+| `background` | `window_message` | 通过 `PostMessageW` 投递按键、文本和鼠标消息，不支持组合键。相对或平滑移动要在同一序列中先指定起点 |
+
+省略 `mode` 时使用本机默认值。省略 `backend` 或传入 `auto` 时，前台使用本机的 `foreground_backend`，后台固定为 `window_message`。组合不兼容、设备不可用或执行失败都会报错，不会改用其他方式或重发动作。前台输入文本时，若默认驱动不支持，请明确指定 `backend` 为 `sendinput`。除 AHI 通过设备定位外，前台指针定位使用 `SetCursorPos`，包括 VIIPER 的纯移动操作。
+
+后台目标可以被遮挡，必须可见且未最小化。工具不主动激活目标，也不移动系统指针。部分应用可能忽略消息或自行激活，检测到后台目标切到前台后会停止后续操作。结果会返回 `mode`、实际 `backend` 和 `verified: false`。后台的 `delivery: "posted"` 仅说明消息已投递。判断业务是否成功还需要检查目标应用的状态。
+
+工作台读取 `%LOCALAPPDATA%\RMT\Workbench\rmt-input.json`，自定义数据目录时读取 `RMT_WORKBENCH_HOME` 下的同名文件。独立客户端可将键鼠服务的环境变量 `RMT_INPUT_CONFIG` 指向配置文件的绝对路径。配置文件使用 UTF-8，修改后重启键鼠服务或工作台。缺少文件时使用以下默认值，文件格式或设备编号错误时拒绝输入。
+
+```json
+{
+  "mode": "foreground",
+  "foreground_backend": "sendinput"
+}
+```
+
+可选驱动默认关闭。程序不会安装驱动、启动外部服务或从工具参数加载 DLL。只在已准备好依赖的机器上添加对应字段。
+
+- **AHI** 使用 Interception 的输出接口。需另行安装驱动，把与程序架构匹配的 DLL 放在键鼠插件的 `bin\drivers\ahi\interception.dll`。整包中的完整相对路径为 `plugins\rmt-input\bin\drivers\ahi\interception.dll`。例如添加 `"ahi": {"keyboard": 1, "mouse": 11}`，使用前请换成本机实际设备编号。键盘范围 1–10，鼠标范围 11–20，可只配置其中一项。重新插拔后需复核编号。
+- **VIIPER** 需本机已运行 VIIPER 服务并具备 USB/IP 挂载环境。添加 `"viiper": true` 后可选择此方式。服务地址固定为 `127.0.0.1:3242`。需要虚拟设备时按次创建专用总线，结束时尝试清理。若中途断线或无法确认归属，可能留下未清理的总线。
+
+## 在其他客户端中使用
+
+例如将基础插件解压到 `C:\Tools\RMT\rmt-basic\` 后，在其他客户端中添加 stdio 服务，将启动程序设为 `C:\Tools\RMT\rmt-basic\bin\rmt-basic.exe`，参数留空。
+
+连接后通过 `tools/list` 获取当前参数定义。调用 `calculate` 时可传入 `{"expression":"(2+3)*4"}`，`structuredContent` 返回 `{"value":20}`。工具也提供文本结果，图片使用独立的 PNG 内容块。找色结果 `found=false` 表示已完成搜索，执行失败则检查 `isError` 或协议错误。
+
+工具服务以客户端账户权限运行。**请在客户端设置调用授权，尤其是文件、终端和真实键鼠输入。** PowerShell 可访问当前账户有权访问的文件与网络。取消无法撤销已发生的操作。其他客户端需要自行显示计划、收集用户对 `ask_user` 的回答，并控制结果是否发送给模型。桌面操作先调用 `list_windows`，使用当前连接返回的临时窗口编号。其他客户端使用前台输入前请手动将目标置于前台，窗口变化后请重新定位。
+
+## 独立构建与更新
+
+在源码仓库根目录执行 `npm run build` 或 `npm run build:release`，分别在 `target\debug\plugins\` 或 `target\release\plugins\` 组装预装插件。版本来自各自的 `Cargo.toml`。已有完整构建时，可单独编译某项服务再重新组装，例如更新发布版文件插件。
+
+```powershell
+cargo build --locked --release -p rmt-files
+node tools/stage-plugins.mjs --release
+```
+
+`npm run package:windows` 在 `dist\` 下生成整包，在 `dist\plugins\` 下为每个预装插件生成独立 ZIP。独立 ZIP 根目录包含 `plugin.json`、`mcp.json`、`bin\<程序名>.exe` 和本说明。打包仅收录指定文件，不包含第三方插件、可选驱动和本机数据。
+
+单独更新预装插件时，请确认来源、系统和架构匹配，退出使用它的客户端，将原插件目录备份到 `plugins\` 以外。将新 ZIP 解压到工作台的同名插件目录，例如 `plugins\rmt-input\`，确保 `plugin.json` 就在这一层。使用 AHI 时需另行放回已核对的 DLL。重启后检查「插件」中的版本和「MCP 工具包」中的连接状态。需要回退时退出工作台并还原备份目录。
+
+服务使用 [MCP 工具协议](https://modelcontextprotocol.io/specification/latest/server/tools)，第三方服务可自行选择实现语言和 SDK。

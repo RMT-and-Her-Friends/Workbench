@@ -1,0 +1,17 @@
+[package]
+name = "rmt-terminal"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+rmt-mcp-server = { path = "../server", version = "0.1.0" }
+rmt-local-path = { path = "../local-path", version = "0.1.0" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.23"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_System_JobObjects",
+    "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_Threading",
+] }

@@ -1,5 +1,3 @@
-import {config} from './resources.js'
-
 const pending = new Map()
 let serial = 0
 const epoch = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-')
@@ -36,9 +34,8 @@ window.addEventListener('pagehide',window.rmtDisconnect)
 export function request(method,params=null) {
   return new Promise((resolve,reject) => {
     const id = ++serial
-    const write = method==='snapshots' || method==='persist' || method==='configure' || method==='changePackage'
-    const timeout = method==='changePackage' ? config.timing.closeTimeout*3 :
-      config.timing[write?'write':method==='start'?'startup':'request'] + config.runtime.timeout*3
+    const write = ['ai.put','ai.delete','ai.configure','macro.put'].includes(method)
+    const timeout = method === 'macro.image' ? 600000 : method === 'ai.models' ? 45000 : 20000
     const timer = setTimeout(() => window.rmtReceive({id,error:{code:write?'writeUnknown':'hostTimeout'}}),timeout)
     pending.set(id,{resolve,reject,timer,write})
     try { window.rmtPost(JSON.stringify({epoch,id,method,params})) }

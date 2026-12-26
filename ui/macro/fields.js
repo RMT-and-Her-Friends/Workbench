@@ -1,0 +1,340 @@
+import {h, icon} from '../dom.js'
+
+// Labels are presentation only. MCP still receives the original property names
+// and types, including arbitrary property names from third-party schemas.
+const labels = {
+  expression:'表达式', milliseconds:'等待时长 (ms)', window_id:'目标窗口', template_path:'模板图片',
+  template_paths:'模板图片列表', region:'搜索区域', text:'文本', path:'文件路径', cwd:'工作目录',
+  command:'命令', query:'搜索内容', content:'内容', old_text:'原文', new_text:'替换为',
+  x:'横坐标 X', y:'纵坐标 Y', from_x:'起点 X', from_y:'起点 Y', to_x:'终点 X', to_y:'终点 Y',
+  mode:'输入模式', backend:'输入方式', count:'次数', key:'按键', button:'鼠标键', modifiers:'修饰键',
+  hold_ms:'按住时长 (ms)', interval_ms:'间隔 (ms)', duration_ms:'持续时间 (ms)', steps:'步骤',
+  relative:'相对移动', axis:'滚动方向', color:'颜色', tolerance:'色差容许值', similarity:'最低匹配比例',
+  grayscale:'灰度匹配', max_results:'最多返回条数', language:'语言', regex:'正则表达式',
+  case_sensitive:'区分大小写', points:'颜色点',
+}
+const options = {
+  foreground:'前台', background:'后台', auto:'自动', window_message:'窗口消息', sendinput:'SendInput',
+  windows_event:'Windows Event', ahi:'AHI', viiper:'VIIPER', left:'左键', right:'右键', middle:'中键',
+  vertical:'垂直', horizontal:'水平',
+}
+
+const record = v => !!v && typeof v === 'object' && !Array.isArray(v)
+const binding = v => record(v) && typeof v.$var === 'string' && Object.keys(v).length === 1
+const selectable = enumeration => Array.isArray(enumeration) &&
+  enumeration.every(v => v === null || typeof v !== 'object')
+const has = (object, key) => Object.hasOwn(object, key)
+const own = (object, key) => has(object, key) ? object[key] : undefined
+const systemWindow = (spec, key) => key === 'window_id' && ['desktop','input','vision','ocr'].includes(spec.group)
+const inputWindow = (spec,key) => key === 'window_id' && spec.group === 'input' && spec.plugin === 'rmt-input'
+const background = (spec,args) => (args.mode ?? spec.parameters.properties.mode?.default) === 'background'
+function title(spec,key,rule) {
+  if (rule.title) return String(rule.title)
+  if (spec.group === 'external') return key
+  if (key === 'path' && ['ocr','vision'].includes(spec.group)) return '图片路径'
+  if (key === 'steps' && rule.type === 'integer') return '滚动格数'
+  return own(labels,key) ?? key
+}
+
+export function defaults(spec) {
+  const values = []
+  for (const [key, rule] of Object.entries(spec.parameters?.properties ?? {})) {
+    if (!record(rule)) continue
+    const value = has(rule, 'const') ? rule.const : rule.default
+    if (value !== undefined && !systemWindow(spec,key)) values.push([key,structuredClone(value)])
+  }
+  return Object.fromEntries(values)
+}
+
+function problem(value, rule, required, windowTitle) {
+  if (value === undefined) return required ? '请填写必填参数' : ''
+  if (binding(value)) return value.$var.split('.').every(s => s.trim()) ? '' : '请填写变量名或字段路径'
+  if (windowTitle) return typeof value?.$window === 'string' && value.$window.trim() ? '' : '请输入完整的窗口标题'
+  if (selectable(rule.enum) && !rule.enum.includes(value)) return '请重新选择有效选项'
+  if (value === null && Array.isArray(rule.type) && rule.type.includes('null')) return ''
+  if (rule.type === 'string') {
+    if (typeof value !== 'string') return '请输入文本'
+    const length = [...value].length
+    if (length < rule.minLength) return '至少需要 ' + rule.minLength + ' 个字符'
+    if (length > rule.maxLength) return '最多允许 ' + rule.maxLength + ' 个字符'
+  }
+  if (rule.type === 'number' || rule.type === 'integer') {
+    if (!Number.isFinite(value)) return '请输入有效数字'
+    if (rule.type === 'integer' && !Number.isInteger(value)) return '请输入整数'
+    if (value < rule.minimum) return '不能小于 ' + rule.minimum
+    if (value > rule.maximum) return '不能大于 ' + rule.maximum
+    if (typeof rule.exclusiveMinimum === 'number' && value <= rule.exclusiveMinimum) return '必须大于 ' + rule.exclusiveMinimum
+    if (typeof rule.exclusiveMaximum === 'number' && value >= rule.exclusiveMaximum) return '必须小于 ' + rule.exclusiveMaximum
+  }
+  if (rule.type === 'boolean' && typeof value !== 'boolean') return '请选择开关状态'
+  if (rule.type === 'object' && !record(value)) return '请输入 JSON 对象'
+  if (rule.type === 'array') {
+    if (!Array.isArray(value)) return '请输入 JSON 数组'
+    if (value.length < rule.minItems) return '至少需要 ' + rule.minItems + ' 项'
+    if (value.length > rule.maxItems) return '最多允许 ' + rule.maxItems + ' 项'
+  }
+  return ''
+}
+
+function properties(spec) {
+  const schema = spec.parameters ?? {}
+  const required = new Set(Array.isArray(schema.required) ? schema.required : [])
+  const order = Array.isArray(spec.macro?.fieldOrder) ? spec.macro.fieldOrder : []
+  const rank = key => order.includes(key) ? order.indexOf(key) : order.length
+  return Object.entries(schema.properties ?? {}).map(([key, value]) => ({
+    key, rule:record(value) ? value : {}, required:required.has(key),
+    windowTitle:systemWindow(spec,key),
+  })).sort((a,b) => rank(a.key)-rank(b.key) ||
+    Number(b.windowTitle)-Number(a.windowTitle) || Number(b.required)-Number(a.required))
+}
+
+function imagePath(spec,key) {
+  return key === 'template_path' && spec.group === 'vision' ||
+    key === 'path' && ['ocr','vision'].includes(spec.group)
+}
+
+function fieldProblem(spec,key,value,rule,required,windowTitle) {
+  if (imagePath(spec,key) && typeof value === 'string' && !/^(?:[a-z]:[\\/]|\\\\|\/)/i.test(value)) {
+    return '请填写图片的绝对路径'
+  }
+  return problem(value,rule,required,windowTitle)
+}
+
+function jsonHint(rule) {
+  const array = rule.type === 'array'
+  const shape = array ? rule.items : rule
+  const keys = Object.keys(shape?.properties ?? {})
+  if (keys.length) return (array ? 'JSON 数组，每项字段为 ' : 'JSON 对象，字段为 ') + keys.join('、')
+  return array ? '输入 JSON 数组，例如 []' : '输入 JSON，例如 {}'
+}
+
+// Only parsed values belong in args. Pending edits have to survive folding
+// a step or reopening the library, and must prevent execution of stale data.
+export function validateArgs(step, spec) {
+  const fields = properties(spec)
+  const args = step.args
+  if (!record(args)) return '参数需要是 JSON 对象'
+  if (step.drafts && Object.keys(step.drafts).length) return '请修正参数中的 JSON 格式'
+  for (const {key,rule,required,windowTitle} of fields) {
+    const needed = inputWindow(spec,key) ? background(spec,args) : required
+    const error = fieldProblem(spec,key,own(args,key),rule,needed,windowTitle)
+    if (error) return title(spec,key,rule) + ' · ' + error
+  }
+  if (fields.some(f => f.windowTitle) && fields.some(f => f.key === 'path') &&
+      !!args.window_id === !!args.path) return '目标窗口和图片路径需二选一'
+  return ''
+}
+
+// The list is only a convenience. A tool without outputSchema can still be
+// referenced as a whole or by a manually entered path verified at run time.
+export function suggestions(variables) {
+  const paths = new Set()
+  function walk(name, schema, depth) {
+    paths.add(name)
+    if (!depth || !record(schema)) return
+    for (const [key,child] of Object.entries(schema.properties ?? {})) {
+      if (!key.includes('.')) walk(name+'.'+key,child,depth-1)
+    }
+    if (schema.items) walk(name+'.0',schema.items,depth-1)
+  }
+  for (const {name,schema,condition} of variables) {
+    walk(name,schema,3)
+    if (condition?.field) paths.add(name+'.'+condition.field)
+  }
+  return paths
+}
+
+let serial = 0
+export function fields(step, spec, onChange, pickers={}) {
+  const grid = h('div','mf-grid')
+  const args = step.args ??= {}
+  const props = properties(spec)
+  const drafts = new Map(Object.entries(step.drafts ?? {}))
+  let refreshWindow
+  function changed() {
+    if (drafts.size) step.drafts = Object.fromEntries(drafts)
+    else delete step.drafts
+    onChange()
+  }
+  const list = h('datalist')
+  list.id = 'mf-vars-'+(++serial)
+  grid.append(list)
+  if (!props.length && spec.parameters?.additionalProperties === false) {
+    grid.append(h('span','mf-none','此动作无需参数'))
+    return grid
+  }
+
+  // Tools with a free-form object schema expose one JSON editor.
+  if (!props.length) props.push({key:'',rule:{type:'object', title:'参数'},whole:true})
+  for (const {key,rule,required:mandatory,windowTitle,whole} of props) {
+    let required = mandatory
+    const name = title(spec,key,rule)
+    const editor = spec.macro?.editors?.[key]
+    const photo = editor === 'image-picker' || imagePath(spec,key)
+    // Only the built-in window-aware services can resolve a $window selector.
+    // Third-party tools opting in to this picker get a plain title string.
+    const pickTitle = windowTitle || (editor === 'window-picker' && rule.type === 'string')
+    const label = h('label','mf-label',name)
+    const toggle = h('button','mf-bind',icon('code'))
+    toggle.type = 'button'
+    toggle.dataset.bind = key
+    const help = typeof rule.description === 'string' && !windowTitle ? rule.description : ''
+    const heading = h('div','mf-heading',label)
+    const star = required ? h('span','mf-required','*') : null
+    if (star) heading.append(star)
+    if (help) {
+      const hint = h('span','mf-hint','?')
+      hint.title = help
+      hint.setAttribute('aria-label',help)
+      heading.append(hint)
+    }
+    const row = h('div','mf-control')
+    const feedback = h('div','mf-error')
+    const field = h('div','mf-field',heading,row,feedback)
+    if (!pickers.noBindings && !whole && !has(rule,'const')) field.append(toggle)
+    grid.append(field)
+    let bound = binding(own(args,key))
+    let fixed = bound ? undefined : own(args,key)
+    let reference = bound ? args[key].$var : ''
+    const choices = selectable(rule.enum) ? rule.enum : null
+    const complex = !choices && !['string','number','integer','boolean'].includes(rule.type)
+    const long = rule.type === 'string' && ['content','old_text','new_text','command'].includes(key)
+    field.classList.toggle('mf-wide',whole || complex || long || photo || pickTitle || key === 'path')
+
+    function put(value) {
+      if (whole) {
+        if (record(value)) step.args = value
+      } else if (value === undefined) delete args[key]
+      else Object.defineProperty(args,key,{value,enumerable:true,writable:true,configurable:true})
+      if (key === 'mode') refreshWindow?.()
+      changed()
+    }
+
+    function render() {
+      row.replaceChildren()
+      toggle.setAttribute('aria-pressed',String(bound))
+      toggle.title = bound ? '改用固定值' : '绑定变量'
+      toggle.setAttribute('aria-label',name+' · '+toggle.title)
+      const control = bound ? h('input') : choices || rule.type === 'boolean' ? h('select')
+        : complex || long ? h('textarea') : h('input')
+      control.id = 'mf-field-'+(++serial)
+      label.htmlFor = control.id
+      label.title = name === key ? name : name+' · '+key
+      control.dataset.param = key
+      control.autocomplete = 'off'
+      control.spellcheck = false
+      control.disabled = has(rule,'const')
+      control.setAttribute('aria-required',String(!!required))
+      row.append(control)
+      const check = (value,error='',reveal=true) => {
+        const message = error || fieldProblem(spec,key,value,rule,required,windowTitle)
+        control.setCustomValidity(message)
+        feedback.textContent = reveal ? message : ''
+        control.setAttribute('aria-invalid',String(!!feedback.textContent))
+      }
+      const initial = whole ? step.args : own(args,key)
+      if (bound) {
+        control.setAttribute('list',list.id)
+        control.value = reference
+        control.placeholder = '选择变量或输入 变量名.字段'
+      } else if (control.tagName === 'SELECT') {
+        const items = choices ?? [true,false]
+        control.add(new Option(required ? '请选择' : '使用默认值',''))
+        for (const item of items) {
+          const text = typeof item === 'boolean' ? (item ? '开启' : '关闭')
+            : spec.group === 'external' ? String(item) : own(options,item) ?? String(item)
+          control.add(new Option(text,String(item)))
+        }
+        control.selectedIndex = items.indexOf(initial)+1
+        control.oninput = control.onchange = () => {
+          fixed = items[control.selectedIndex-1]
+          if (fixed === own(args,key)) return
+          put(fixed)
+          check(fixed)
+        }
+      } else if (complex) {
+        control.rows = 3
+        control.className = 'mf-json'
+        control.placeholder = jsonHint(rule)
+        control.value = drafts.get(key) ?? JSON.stringify(initial,null,2) ?? ''
+      } else {
+        control.value = windowTitle ? initial?.$window ?? '' : initial ?? ''
+        if (rule.type === 'number' || rule.type === 'integer') {
+          control.type = 'number'
+          control.step = rule.type === 'integer' ? '1' : 'any'
+          if (Number.isFinite(rule.minimum)) control.min = rule.minimum
+          if (Number.isFinite(rule.maximum)) control.max = rule.maximum
+        }
+        if (long) control.rows = 2
+        const placeholder = windowTitle ? '输入完整窗口标题，运行时定位'
+          : pickTitle ? '输入窗口标题，按原文传给插件'
+          : key === 'path' && props.some(f => f.windowTitle) ? '图片绝对路径，与目标窗口二选一'
+          : photo ? '粘贴图片的绝对路径'
+          : required ? '填写'+name : '选填'
+        control.placeholder = placeholder
+        const pick = pickTitle ? pickers.pickWindow : photo ? pickers.pickImage : null
+        if (pick && rule.type === 'string' && !control.disabled) {
+          const button = h('button','mf-pick','选择')
+          button.type = 'button'
+          button.onclick = async () => {
+            try {
+              const result = await pick()
+              if (!result || !control.isConnected) return
+              control.value = result
+              control.dispatchEvent(new Event('input',{bubbles:true}))
+            } catch (error) {
+              feedback.textContent = error?.detail || '无法打开选择器，请手动输入'
+            }
+          }
+          row.append(button)
+        }
+      }
+      if (inputWindow(spec,key)) {
+        refreshWindow = () => {
+          required = background(spec,args)
+          if (star) star.hidden = !required
+          control.setAttribute('aria-required',String(required))
+          if (!bound) control.placeholder = required ? '输入完整窗口标题，运行时定位' : '留空使用当前前台窗口'
+          check(own(args,key))
+        }
+        refreshWindow()
+      } else {
+        check(initial,drafts.has(key) ? '请输入有效 JSON' : '',initial !== undefined || drafts.has(key))
+      }
+      if (control.tagName === 'SELECT') return
+      control.oninput = () => {
+        const text = control.value
+        drafts.delete(key)
+        let value
+        if (bound) {
+          reference = text.trim()
+          value = {$var:reference}
+        } else if (complex) {
+          try {
+            value = text.trim() ? JSON.parse(text) : whole ? {} : undefined
+            if (whole && !record(value)) throw new Error()
+          } catch {
+            drafts.set(key,text)
+            check(undefined,whole ? '请输入有效的 JSON 对象' : '请输入有效 JSON')
+            changed()
+            return
+          }
+        } else if (windowTitle) value = text.trim() ? {$window:text} : undefined
+        else if (control.type === 'number') value = text ? control.valueAsNumber : undefined
+        else value = text || required ? text : undefined
+        if (!bound) fixed = value
+        put(value)
+        check(value)
+      }
+    }
+    toggle.onclick = () => {
+      bound = !bound
+      drafts.delete(key)
+      put(bound ? {$var:reference} : fixed)
+      render()
+      row.firstElementChild.focus()
+    }
+    render()
+  }
+  return grid
+}

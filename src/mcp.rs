@@ -1,0 +1,739 @@
+//! Workbench MCP client. Only the host decides what a selected tool may do.
+use crate::permissions::{self, Book};
+use crate::plugins::{self, Catalog, Change};
+use rmcp::{
+    ClientHandler, RoleClient, ServiceExt,
+    model::{CallToolRequestParams, CallToolResult, PaginatedRequestParams, Tool},
+    service::{NotificationContext, RunningService},
+    transport::TokioChildProcess,
+};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
+use tokio::{process::Command, runtime::Runtime, time::timeout};
+
+const STARTUP: Duration = Duration::from_secs(6);
+const CALL_LIMIT: Duration = Duration::from_secs(35);
+const CHANGED: &str = "工具定义已变更，请刷新并重新确认。";
+const DISCONNECTED: &str = "工具服务断开，操作可能已经执行，未自动重试。";
+
+type Arguments = Map<String, Value>;
+type Invoke = dyn Fn(Arguments, &AtomicBool) -> Result<Value, String> + Send + Sync;
+#[derive(Clone)]
+pub struct Entry {
+    pub spec: Value,
+    pub invoke: Arc<Invoke>,
+    pub remember: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Launch {
+    pub(crate) command: PathBuf,
+    #[serde(default)]
+    pub(crate) args: Vec<String>,
+    #[serde(default)]
+    pub(crate) env: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub(crate) cwd: Option<PathBuf>,
+}
+fn valid_id(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+fn external_name(id: &str, raw: &str) -> String {
+    let name = format!("{id}__{raw}");
+    if valid_id(&name) && !id.contains("__") && !raw.contains("__") && id != "skill" {
+        return name;
+    }
+    // Preserve the raw name on tools/call. Adapt only the model's identifier.
+    let hash = plugins::digest(&serde_json::to_vec(&(id, raw)).unwrap());
+    let readable: String = raw
+        .chars()
+        .take(32)
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    format!("mcp_{}__{readable}", &hash[..24])
+}
+
+struct Observer {
+    dirty: Arc<AtomicBool>,
+    wake: mpsc::SyncSender<()>,
+}
+impl ClientHandler for Observer {
+    async fn on_tool_list_changed(&self, _: NotificationContext<RoleClient>) {
+        self.dirty.store(true, Ordering::Release);
+        let _ = self.wake.try_send(());
+    }
+}
+struct Connection {
+    service: RunningService<RoleClient, Observer>,
+    dirty: Arc<AtomicBool>,
+    pid: u32,
+    version: String,
+}
+impl Connection {
+    fn closed(&self) -> bool {
+        self.service.is_closed() || self.service.is_transport_closed()
+    }
+}
+#[derive(Default, Clone)]
+struct State {
+    connection: Option<Arc<Connection>>,
+    tools: Vec<Value>,
+    error: String,
+}
+struct Server {
+    id: String,
+    plugin: String,
+    stamp: String,
+    instance: String,
+    external: bool,
+    launch: Launch,
+    wake: mpsc::SyncSender<()>,
+    sync: tokio::sync::Mutex<()>,
+    state: Mutex<State>,
+}
+pub(crate) fn window_session() -> Result<&'static str, String> {
+    static SESSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SESSION
+        .get_or_init(|| rmt_workbench::token().ok())
+        .as_deref()
+        .ok_or_else(|| "无法初始化窗口会话。".into())
+}
+
+impl Server {
+    fn state(&self) -> State {
+        self.state.lock().unwrap().clone()
+    }
+    async fn connect(&self) -> Result<Arc<Connection>, String> {
+        let launch = &self.launch;
+        plugins::stdio::verify(launch)?;
+        let mut cmd = Command::new(&launch.command);
+        cmd.args(&launch.args).kill_on_drop(true).env_clear();
+        cmd.current_dir(launch.cwd.as_ref().ok_or("缺少插件工作目录。")?);
+        for key in [
+            "PATH",
+            "PATHEXT",
+            "SystemRoot",
+            "ComSpec",
+            "WINDIR",
+            "TEMP",
+            "TMP",
+            "TMPDIR",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "PROGRAMDATA",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "USERPROFILE",
+            "HOME",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "LANG",
+            "LC_ALL",
+            "SystemDrive",
+            "USERNAME",
+            "NUMBER_OF_PROCESSORS",
+            "PROCESSOR_ARCHITECTURE",
+            "OS",
+            "COMMONPROGRAMFILES",
+        ] {
+            if let Some(v) = std::env::var_os(key) {
+                cmd.env(key, v);
+            }
+        }
+        cmd.envs(&launch.env);
+        if !self.external && matches!(self.id.as_str(), "desktop" | "input" | "vision" | "ocr") {
+            // Share opaque window IDs across our preinstalled packages only.
+            // No handles, window titles or pixel buffers travel via the environment.
+            cmd.env("RMT_HOST_PID", std::process::id().to_string());
+            cmd.env("RMT_WINDOW_SESSION", window_session()?);
+        }
+        #[cfg(windows)]
+        let cmd = {
+            // rmcp adds a JobObject wrapper so the whole process tree exits.
+            // It replaces raw Command flags with CREATE_SUSPENDED, so supply
+            // DETACHED_PROCESS through the wrapper's merge-aware API. Stdio
+            // is carried by explicit pipes and needs no Windows console.
+            use rmcp::transport::child_process::process_wrap::tokio::{CommandWrap, CreationFlags};
+            let mut wrapped = CommandWrap::from(cmd);
+            const DETACHED_PROCESS: u32 = 0x00000008;
+            wrapped.wrap(CreationFlags(DETACHED_PROCESS));
+            wrapped
+        };
+        let (transport, _) = TokioChildProcess::builder(cmd)
+            .stderr(Stdio::null())
+            .max_line_length(8 * 1024 * 1024)
+            .spawn()
+            .map_err(|_| "启动失败，请检查程序路径。")?;
+        let pid = transport.id().ok_or("无法确定服务进程。")?;
+        let dirty = Arc::new(AtomicBool::new(false));
+        let service = Observer {
+            dirty: dirty.clone(),
+            wake: self.wake.clone(),
+        }
+        .serve(transport)
+        .await
+        .map_err(|_| "MCP 初始化失败。")?;
+        let peer = service.peer_info().ok_or("缺少服务器信息。")?;
+        if peer.capabilities.tools.is_none() {
+            return Err("服务没有声明工具能力。".into());
+        }
+        let implementation = peer.server_info.as_ref();
+        if !self.external && implementation.is_none_or(|s| s.name != format!("rmt-{}", self.id)) {
+            return Err("预装工具包标识不匹配。".into());
+        }
+        let version = implementation
+            .map(|i| i.version.chars().take(64).collect())
+            .unwrap_or_default();
+        Ok(Arc::new(Connection {
+            service,
+            dirty,
+            pid,
+            version,
+        }))
+    }
+    fn binding(&self, tool: Tool) -> Result<Value, String> {
+        let raw = tool.name.as_ref();
+        let name = if self.external {
+            external_name(&self.id, raw)
+        } else {
+            raw.to_owned()
+        };
+        if !valid_id(&name)
+            || raw.is_empty()
+            || tool.input_schema.get("type").and_then(Value::as_str) != Some("object")
+        {
+            return Err("工具名称或输入结构无法用于当前模型。".into());
+        }
+        // Preserve a positive declaration separately from the host's default policy.
+        let hints = tool.annotations.as_ref();
+        let read_only = hints
+            .is_some_and(|a| a.read_only_hint == Some(true) && a.destructive_hint != Some(true));
+        let local_only = hints.is_some_and(|a| a.open_world_hint == Some(false));
+        let confirm = match (self.id.as_str(), raw) {
+            _ if self.external => "once",
+            ("basic", "calculate" | "get_current_time" | "wait")
+            | ("conversation", "update_plan") => "none",
+            ("conversation", "ask_user") => "question",
+            ("files", "read_file" | "list_directory") => "chat",
+            _ => "once",
+        };
+        let group = if self.external {
+            "external"
+        } else if raw == "list_windows" {
+            "desktop"
+        } else {
+            self.id.as_str()
+        };
+        let description = tool.description.as_deref().unwrap_or(raw);
+        let title = tool.title.as_deref().unwrap_or(raw);
+        let policy_key = plugins::digest(&serde_json::to_vec(&(&self.id, raw)).unwrap());
+        let mut spec = json!({"name":name,"rawName":raw,"server":self.id,"group":group,
+            "plugin":self.plugin,"policyKey":policy_key,"readOnly":read_only,"localOnly":local_only,
+            "title":title,"description":description,"parameters":tool.input_schema.as_ref(),
+            "outputSchema":tool.output_schema.as_deref(),"confirm":confirm,
+            "approval":matches!(confirm,"once"|"chat")});
+        spec["definition"] = json!(plugins::digest(&serde_json::to_vec(&spec).unwrap()));
+        Ok(spec)
+    }
+    async fn list(&self, connection: &Connection) -> Result<Vec<Value>, String> {
+        connection.dirty.store(false, Ordering::Release);
+        let mut cursor = None;
+        let mut names = HashSet::new();
+        let mut tools = vec![];
+        for _ in 0..32 {
+            let args = cursor
+                .take()
+                .map(|c| PaginatedRequestParams::default().with_cursor(Some(c)));
+            let page = connection
+                .service
+                .list_tools(args)
+                .await
+                .map_err(|_| "获取工具列表失败。")?;
+            for tool in page.tools {
+                let spec = self.binding(tool)?;
+                if !names.insert(spec["name"].as_str().unwrap().to_owned()) || tools.len() >= 256 {
+                    return Err("工具名称冲突或数量过多。".into());
+                }
+                tools.push(spec);
+            }
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                return Ok(tools);
+            }
+        }
+        Err("工具列表分页过多。".into())
+    }
+    async fn refresh(&self, force: bool) -> Result<State, String> {
+        let _guard = self.sync.lock().await;
+        let current = self.state();
+        let live = current.connection.as_ref().filter(|c| !c.closed());
+        if !force && live.is_some_and(|c| !c.dirty.load(Ordering::Acquire)) {
+            return Ok(current);
+        }
+        let result = timeout(STARTUP, async {
+            let connection = match live {
+                Some(c) => c.clone(),
+                None => self.connect().await?,
+            };
+            let tools = self.list(&connection).await?;
+            Ok::<State, String>(State {
+                connection: Some(connection),
+                tools,
+                error: String::new(),
+            })
+        })
+        .await
+        .unwrap_or_else(|_| Err("连接工具包超时。".into()));
+        *self.state.lock().unwrap() = match &result {
+            Ok(state) => state.clone(),
+            Err(error) => State {
+                error: error.clone(),
+                ..Default::default()
+            },
+        };
+        result
+    }
+    async fn invoke(
+        &self,
+        expected: &Value,
+        args: Arguments,
+        cancelled: &AtomicBool,
+        check: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Value, String> {
+        // Reconnect only before a call. A broken response never causes the
+        // corresponding write, command or physical input to be repeated.
+        let snapshot = self.refresh(false).await?;
+        if !snapshot.tools.contains(expected) {
+            return Err(CHANGED.into());
+        }
+        let session = snapshot.connection.ok_or("服务不可用。")?;
+        if cancelled.load(Ordering::Acquire) {
+            return Err("已取消".into());
+        }
+        check()?;
+        let name = expected["rawName"].as_str().ok_or(CHANGED)?;
+        #[cfg(windows)]
+        let _foreground = if !self.external
+            && ((self.id == "desktop" && name == "focus_window")
+                || (self.id == "input"
+                    && name != "list_windows"
+                    && args
+                        .get("mode")
+                        .unwrap_or(&expected["parameters"]["properties"]["mode"]["default"])
+                        != "background"))
+        {
+            // Prevent a concurrent chat from changing focus during a sequence.
+            static FOREGROUND: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+            let guard = FOREGROUND
+                .try_lock()
+                .map_err(|_| "另一项窗口输入尚未完成。")?;
+            // The foreground workbench grants only this trusted child the
+            // ability to activate the already approved target.
+            unsafe {
+                let _ =
+                    windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(session.pid);
+            }
+            Some(guard)
+        } else {
+            None
+        };
+        let params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
+        let call = session.service.call_tool(params);
+        tokio::pin!(call);
+        let mut poll = tokio::time::interval(Duration::from_millis(25));
+        // Dropping the SDK request issues notifications/cancelled.
+        let result = timeout(CALL_LIMIT, async {
+            loop {
+                tokio::select! {
+                    result=&mut call =>break result.map_err(|_|DISCONNECTED.to_string()),
+                    _=poll.tick()=> if cancelled.load(Ordering::Acquire){break Err("已取消".into())}
+                }
+            }
+        })
+        .await
+        .map_err(|_| "工具调用超时，已请求取消。")??;
+        decode(result, self.external, name)
+    }
+}
+
+fn decode(result: CallToolResult, external: bool, name: &str) -> Result<Value, String> {
+    if result.is_error == Some(true) {
+        if external {
+            return Err("外部服务报告工具执行失败。".into());
+        }
+        return Err(result
+            .content
+            .iter()
+            .find_map(|b| b.as_text())
+            .map(|t| t.text.chars().take(500).collect())
+            .unwrap_or_else(|| "工具执行失败。".into()));
+    }
+    let mut value=result.structured_content.unwrap_or_else(||json!({
+        "text":result.content.iter().filter_map(|b|b.as_text()).map(|t|t.text.as_str()).collect::<Vec<_>>().join("\n")
+    }));
+    if !external
+        && matches!(name, "capture_window" | "view_image")
+        && let Some(image) = result.content.iter().find_map(|b| b.as_image())
+    {
+        if image.mime_type != "image/png" || image.data.len() > 4 * 1024 * 1024 {
+            return Err("图片格式或大小不受支持。".into());
+        }
+        value["image"] = Value::String(format!("data:image/png;base64,{}", image.data));
+    }
+    if external && value.to_string().len() > 256 * 1024 {
+        return Err("外部工具返回的数据过大。".into());
+    }
+    Ok(value)
+}
+
+struct Inventory {
+    catalog: Catalog,
+    rules: Book,
+    servers: Vec<Arc<Server>>,
+}
+impl Inventory {
+    fn macro_hint(&self, server: &Server, spec: &Value) -> Option<&Value> {
+        self.catalog
+            .plugins
+            .iter()
+            .find(|p| p.name == server.plugin)?
+            .macro_hint(&server.id, spec["rawName"].as_str()?)
+    }
+
+    // Several standalone packages provide list_windows. Prefer desktop.
+    fn tools(&self) -> impl Iterator<Item = (&Arc<Server>, State)> {
+        let mut listed = false;
+        self.servers.iter().map(move |server| {
+            let mut state = server.state();
+            state.tools.retain(|spec| {
+                spec["name"] != "list_windows" || !std::mem::replace(&mut listed, true)
+            });
+            (server, state)
+        })
+    }
+}
+
+pub struct Registry {
+    root: PathBuf,
+    bundled: PathBuf,
+    active: Mutex<Inventory>,
+    loading: Mutex<()>,
+    wake: mpsc::SyncSender<()>,
+    rt: Runtime,
+}
+impl Registry {
+    pub fn open(root: &Path, notify: impl Fn(Value) + Send + 'static) -> Arc<Self> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("mcp-stdio")
+            .build()
+            .expect("MCP runtime");
+        let (wake, events) = mpsc::sync_channel(1);
+        let exe = std::env::current_exe().expect("workbench path");
+        let this = Arc::new(Self {
+            root: root.to_owned(),
+            bundled: exe.with_file_name("plugins"),
+            active: Mutex::new(Inventory {
+                rules: Book::open(root),
+                catalog: Catalog {
+                    plugins: vec![],
+                    dir: root.join("plugins"),
+                    warnings: vec![],
+                },
+                servers: vec![],
+            }),
+            loading: Mutex::new(()),
+            wake,
+            rt,
+        });
+        let weak = Arc::downgrade(&this);
+        std::thread::spawn(move || {
+            while events.recv().is_ok() {
+                std::thread::sleep(Duration::from_millis(50));
+                let Some(registry) = weak.upgrade() else {
+                    break;
+                };
+                registry.refresh(false);
+                notify(registry.snapshot());
+            }
+        });
+        if let Err(e) = this.reload(None) {
+            this.active.lock().unwrap().catalog.warnings.push(e);
+        }
+        this
+    }
+
+    pub fn reload(&self, change: Option<Change>) -> Result<Value, String> {
+        let _loading = self
+            .loading
+            .try_lock()
+            .map_err(|_| "插件正在刷新，请稍后重试。")?;
+        let catalog = Catalog::load(&self.root, &self.bundled, change)?;
+        let mut active = self.active.lock().unwrap();
+        let mut servers = vec![];
+        for plugin in catalog.plugins.iter().filter(|p| p.enabled) {
+            for (server, launch) in &plugin.launches {
+                let mut launch = launch.clone();
+                let external = !plugin.bundled;
+                let id = if !external || *server == plugin.name {
+                    server.clone()
+                } else {
+                    format!("{}/{}", plugin.name, server)
+                };
+                if !external && server == "input" {
+                    launch.env.insert(
+                        "RMT_INPUT_CONFIG".into(),
+                        self.root
+                            .join("rmt-input.json")
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+                if let Some(live) = active.servers.iter().find(|s| {
+                    s.id == id
+                        && s.plugin == plugin.name
+                        && s.stamp == plugin.stamp
+                        && s.external == external
+                        && s.launch == launch
+                }) {
+                    servers.push(live.clone());
+                } else {
+                    servers.push(Arc::new(Server {
+                        id,
+                        plugin: plugin.name.clone(),
+                        stamp: plugin.stamp.clone(),
+                        instance: rmt_workbench::storage::unique(),
+                        external,
+                        launch,
+                        wake: self.wake.clone(),
+                        sync: Default::default(),
+                        state: Default::default(),
+                    }));
+                }
+            }
+        }
+        active.catalog = catalog;
+        active.servers = servers;
+        drop(active);
+        self.refresh(true);
+        Ok(self.snapshot())
+    }
+
+    fn refresh(&self, force: bool) {
+        let servers = self.active.lock().unwrap().servers.clone();
+        self.rt.block_on(async {
+            let mut tasks = tokio::task::JoinSet::new();
+            for server in servers {
+                tasks.spawn(async move {
+                    let _ = server.refresh(force).await;
+                });
+            }
+            while tasks.join_next().await.is_some() {}
+        });
+    }
+
+    pub fn set_policy(&self, change: permissions::Change) -> Result<Value, String> {
+        let mut active = self.active.lock().unwrap();
+        if !active
+            .catalog
+            .plugins
+            .iter()
+            .any(|p| p.enabled && p.name == change.plugin && p.stamp == change.stamp)
+        {
+            return Err(CHANGED.into());
+        }
+        if let Some(key) = change.tool.as_deref()
+            && !active
+                .tools()
+                .filter(|(s, _)| s.plugin == change.plugin)
+                .flat_map(|(_, state)| state.tools)
+                .any(|t| {
+                    t["policyKey"] == key
+                        && t["definition"].as_str() == change.definition.as_deref()
+                })
+        {
+            return Err(CHANGED.into());
+        }
+        active.rules.set(change)?;
+        drop(active);
+        Ok(self.snapshot())
+    }
+
+    pub fn snapshot(&self) -> Value {
+        let active = self.active.lock().unwrap();
+        let mut tools = vec![];
+        let mut servers = vec![];
+        for (server, state) in active.tools() {
+            let online = state.connection.as_ref().is_some_and(|s| !s.closed());
+            let name = if server.external {
+                server.id.clone()
+            } else {
+                format!("rmt-{}", server.id)
+            };
+            servers.push(
+                json!({"id":server.id,"name":name,"external":server.external,
+                "version":state.connection.as_ref().map(|s|&s.version),"count":state.tools.len(),
+                "online":online,"error":state.error}),
+            );
+            for mut spec in state.tools {
+                if let Some(hint) = active.macro_hint(server, &spec) {
+                    spec["macro"] = hint.clone();
+                }
+                active
+                    .rules
+                    .access(&server.plugin, &server.stamp, &spec)
+                    .decorate(&mut spec);
+                tools.push(spec);
+            }
+        }
+        let catalog = &active.catalog;
+        tools.extend(catalog.skills().filter_map(|s| s.tool()));
+        let mut warnings = catalog.warnings.clone();
+        if let Some(w) = active.rules.warning() {
+            warnings.push(w.into());
+        }
+        json!({"tools":tools,"servers":servers,"pluginWarnings":warnings,"pluginDir":catalog.dir,
+            "plugins":catalog.plugins.iter().map(|p|active.rules.view(p)).collect::<Vec<_>>()})
+    }
+
+    pub fn expand_skill(&self, messages: &mut [Value]) -> Result<(), String> {
+        self.active.lock().unwrap().catalog.expand_skill(messages)
+    }
+
+    pub fn entries(self: &Arc<Self>) -> Vec<Entry> {
+        self.collect_entries(None)
+    }
+
+    // Only offer the selected detector and its optional window resolver. The
+    // server binding stays identical to the one used by chat and manual runs.
+    pub fn monitor_entries(self: &Arc<Self>, node: &Value) -> Vec<Entry> {
+        self.collect_entries(Some(node))
+    }
+
+    fn collect_entries(self: &Arc<Self>, monitor: Option<&Value>) -> Vec<Entry> {
+        let active = self.active.lock().unwrap();
+        let mut entries = vec![];
+        for (server, state) in active.tools() {
+            for mut spec in state.tools {
+                if let Some(node) = monitor
+                    && !(spec["group"] == "desktop" && spec["name"] == "list_windows")
+                    && !["plugin", "server", "rawName"]
+                        .iter()
+                        .all(|key| spec[*key] == node[*key])
+                {
+                    continue;
+                }
+                let access = active.rules.access(&server.plugin, &server.stamp, &spec);
+                if access.blocked {
+                    continue;
+                }
+                let binding = spec.clone();
+                if monitor.is_some() {
+                    if let Some(hint) = active.macro_hint(server, &spec) {
+                        spec["macro"] = hint.clone();
+                    }
+                    spec["connection"] = json!(state.connection.as_ref().map(|c| c.pid));
+                }
+                access.decorate(&mut spec);
+                spec["grantId"] = json!(format!(
+                    "{}:{}:{}",
+                    server.instance, spec["definition"], access.revision
+                ));
+                let remember = if access.ask {
+                    let registry = self.clone();
+                    let server = Arc::downgrade(server);
+                    let expected = binding.clone();
+                    let save = move || {
+                        let server = server.upgrade().ok_or(CHANGED)?;
+                        let mut active = registry.active.lock().unwrap();
+                        if !active.servers.iter().any(|s| Arc::ptr_eq(&server, s))
+                            || !server.state().tools.contains(&expected)
+                            || active
+                                .rules
+                                .access(&server.plugin, &server.stamp, &expected)
+                                .revision
+                                != access.revision
+                        {
+                            return Err(CHANGED.into());
+                        }
+                        active.rules.set(permissions::Change {
+                            plugin: server.plugin.clone(),
+                            stamp: server.stamp.clone(),
+                            tool: Some(expected["policyKey"].as_str().ok_or(CHANGED)?.to_owned()),
+                            mode: "approve".into(),
+                            definition: expected["definition"].as_str().map(str::to_owned),
+                        })?;
+                        drop(active);
+                        let _ = registry.wake.try_send(());
+                        Ok(())
+                    };
+                    Some(Arc::new(save) as Arc<dyn Fn() -> Result<(), String> + Send + Sync>)
+                } else {
+                    None
+                };
+                let registry = self.clone();
+                let server = Arc::downgrade(server);
+                let invoke = Arc::new(move |args: Arguments, cancelled: &AtomicBool| {
+                    let server = server.upgrade().ok_or(CHANGED)?;
+                    // Recheck after any reconnect, including approvals pending in another conversation.
+                    let check = || {
+                        let active = registry.active.lock().unwrap();
+                        let current = active.rules.access(&server.plugin, &server.stamp, &binding);
+                        if !active.servers.iter().any(|s| Arc::ptr_eq(&server, s))
+                            || current.blocked
+                            || (current.ask && current.revision != access.revision)
+                        {
+                            return Err(CHANGED.into());
+                        }
+                        Ok(())
+                    };
+                    check()?;
+                    registry
+                        .rt
+                        .block_on(server.invoke(&binding, args, cancelled, check))
+                });
+                entries.push(Entry {
+                    spec,
+                    invoke,
+                    remember,
+                });
+            }
+        }
+        if monitor.is_some() {
+            return entries;
+        }
+        for skill in active.catalog.skills() {
+            let Some(spec) = skill.tool() else {
+                continue;
+            };
+            let skill = Arc::downgrade(skill);
+            let invoke = Arc::new(move |_: Arguments, _: &AtomicBool| {
+                let body = skill.upgrade().ok_or(CHANGED)?.instructions()?;
+                Ok(json!({"instructions":body}))
+            });
+            entries.push(Entry {
+                spec,
+                invoke,
+                remember: None,
+            });
+        }
+        entries
+    }
+}

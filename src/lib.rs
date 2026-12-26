@@ -1,25 +1,67 @@
 use serde::Serialize;
 use std::io;
 
-pub mod config {
-    include!(concat!(env!("OUT_DIR"), "/config.rs"));
-}
-#[cfg(feature = "desktop")]
-pub mod shell {
-    include!(concat!(env!("OUT_DIR"), "/bundled.rs"));
-}
-mod capabilities;
-pub mod client;
-mod layout_record;
-mod manifest;
-pub mod packages;
 pub mod platform;
-pub mod runtime;
 pub mod session;
 pub mod storage;
-mod upload;
 
-/// Codes are stable i18n keys. Keep OS diagnostics separate from user-facing messages.
+pub mod config {
+    pub const NAME: &str = "RMT";
+    pub const WIDTH: f64 = 1240.0;
+    pub const HEIGHT: f64 = 800.0;
+    pub const MIN_WIDTH: f64 = 760.0;
+    pub const MIN_HEIGHT: f64 = 500.0;
+    pub const BACKGROUND: [u8; 4] = [32, 33, 35, 255];
+    pub const STATE_LIMIT: usize = 64 * 1024;
+    pub const HOST_QUEUE: usize = 32;
+    pub const WAKE_POLL_MS: u32 = 50;
+    pub const WAKE_TIMEOUT_MS: u32 = 3000;
+    pub const CLOSE_TIMEOUT_MS: u32 = 14000;
+
+    pub fn close_labels(_: &str) -> [&'static str; 3] {
+        [
+            "工作台暂时没有响应。强制退出可能丢失未保存的消息，仍要退出吗？",
+            "继续等待",
+            "退出",
+        ]
+    }
+}
+
+pub mod shell {
+    pub fn asset(path: &str) -> Option<&'static [u8]> {
+        match path {
+            "/ui/index.html" => Some(include_bytes!("../ui/index.html")),
+            "/ui/dom.js" => Some(include_bytes!("../ui/dom.js")),
+            "/ui/protocol.js" => Some(include_bytes!("../ui/protocol.js")),
+            "/ui/views/window.js" => Some(include_bytes!("../ui/views/window.js")),
+            "/ui/views/sidebars.js" => Some(include_bytes!("../ui/views/sidebars.js")),
+            "/ui/styles/window.css" => Some(include_bytes!("../ui/styles/window.css")),
+            "/ui/styles/sidebars.css" => Some(include_bytes!("../ui/styles/sidebars.css")),
+            "/ui/ai/app.js" => Some(include_bytes!("../ui/ai/app.js")),
+            "/ui/ai/controls.js" => Some(include_bytes!("../ui/ai/controls.js")),
+            "/ui/ai/tools.js" => Some(include_bytes!("../ui/ai/tools.js")),
+            "/ui/ai/markdown.js" => Some(include_bytes!("../ui/ai/markdown.js")),
+            "/ui/ai/style.css" => Some(include_bytes!("../ui/ai/style.css")),
+            "/ui/macro/app.js" => Some(include_bytes!("../ui/macro/app.js")),
+            "/ui/macro/triggers.js" => Some(include_bytes!("../ui/macro/triggers.js")),
+            "/ui/macro/triggers.css" => Some(include_bytes!("../ui/macro/triggers.css")),
+            "/ui/macro/steps.js" => Some(include_bytes!("../ui/macro/steps.js")),
+            "/ui/macro/sidebar.js" => Some(include_bytes!("../ui/macro/sidebar.js")),
+            "/ui/macro/fields.js" => Some(include_bytes!("../ui/macro/fields.js")),
+            "/ui/macro/fields.css" => Some(include_bytes!("../ui/macro/fields.css")),
+            "/ui/macro/style.css" => Some(include_bytes!("../ui/macro/style.css")),
+            _ => None,
+        }
+    }
+}
+
+pub fn token() -> Result<String> {
+    use base64::prelude::*;
+    let mut bytes = [0; 24];
+    getrandom::fill(&mut bytes).map_err(|_| "ioError")?;
+    Ok(BASE64_URL_SAFE_NO_PAD.encode(bytes))
+}
+
 #[derive(Debug, Serialize, Clone)]
 pub struct Fault {
     pub code: &'static str,

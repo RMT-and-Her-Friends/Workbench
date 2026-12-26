@@ -1,0 +1,76 @@
+{
+  "tools": {
+    "input/press_key": {
+      "macro": true,
+      "fieldOrder": ["window_id", "key", "count", "mode", "backend", "hold_ms", "interval_ms"],
+      "category": "键鼠输入",
+      "icon": "keyboard",
+      "editors": {
+        "window_id": "window-picker"
+      }
+    },
+    "input/key_chord": {
+      "macro": true,
+      "fieldOrder": ["window_id", "modifiers", "key", "hold_ms", "mode", "backend"],
+      "category": "键鼠输入",
+      "icon": "keyboard",
+      "editors": {
+        "window_id": "window-picker"
+      }
+    },
+    "input/click_window": {
+      "macro": true,
+      "fieldOrder": ["window_id", "x", "y", "button", "count", "mode", "backend", "hold_ms", "interval_ms"],
+      "category": "键鼠输入",
+      "icon": "keyboard",
+      "editors": {
+        "window_id": "window-picker"
+      }
+    },
+    "input/type_text": {
+      "macro": true,
+      "fieldOrder": ["window_id", "text", "interval_ms", "mode", "backend"],
+      "category": "键鼠输入",
+      "icon": "keyboard",
+      "editors": {
+        "window_id": "window-picker"
+      }
+    },
+    "input/drag_mouse": {
+      "macro": true,
+      "fieldOrder": ["window_id", "from_x", "from_y", "to_x", "to_y", "button", "duration_ms", "mode", "backend"],
+      "category": "键鼠输入",
+      "icon": "keyboard",
+      "editors": {
+        "window_id": "window-picker"
+      }
+    },
+    "input/move_mouse": {
+      "macro": true,
+      "fieldOrder": ["window_id", "x", "y", "relative", "duration_ms", "mode", "backend"],
+      "category": "键鼠输入",
+      "icon": "keyboard",
+      "editors": {
+        "window_id": "window-picker"
+      }
+    },
+    "input/scroll_mouse": {
+      "macro": true,
+      "fieldOrder": ["window_id", "x", "y", "axis", "steps", "mode", "backend"],
+      "category": "键鼠输入",
+      "icon": "keyboard",
+      "editors": {
+        "window_id": "window-picker"
+      }
+    },
+    "input/input_sequence": {
+      "macro": true,
+      "fieldOrder": ["window_id", "steps", "mode", "backend"],
+      "category": "键鼠输入",
+      "icon": "keyboard",
+      "editors": {
+        "window_id": "window-picker"
+      }
+    }
+  }
+}
