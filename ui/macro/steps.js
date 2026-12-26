@@ -21,6 +21,14 @@ export function dialog(title,...contents){
 const identity=s=>JSON.stringify([s.plugin,s.server,s.rawName])
 const lookup=new Map(),categories=new Map()
 export const macroTools=()=>[...categories.values()].flat().filter(s=>s.macro&&!s.flow)
+export const canProbe=s=>s?.readOnly&&s.macro?.trigger?.mode==='poll'&&s.macro.condition&&!s.flow
+export const toolNode=(s,id)=>({id,kind:'tool',title:s.title||s.rawName,plugin:s.plugin,server:s.server,
+  rawName:s.rawName,definition:s.definition,args:defaults(s)})
+function availableName(vars,base){
+  let name=base,i=1
+  while(vars.some(v=>v.name===name))name=base+(++i)
+  return name
+}
 const groupNames={basic:'基础工具',input:'键鼠输入',vision:'图像识别',desktop:'窗口与取色',ocr:'文字识别',files:'文件',terminal:'终端'}
 const symbols=new Set(['macro','folder','tools','code','scan','image-search','keyboard','screen','clock','layers','idea','pen','branch','search','clip'])
 function symbol(s){
@@ -76,6 +84,15 @@ function check(step,spec){
   if(step.definition && step.definition!==spec.definition)return '工具定义已变更，请核对参数'
   if([step.saveAs,step.itemAs].some(name=>name&&/[.\u0000-\u001f]/.test(name)))return '变量名不能包含点号或控制字符'
   if(step.kind==='flow'){
+    if(spec.flow.probe===true){
+      const probe=step.probe
+      if(!probe)return '请选择检测动作'
+      const detector=get(probe)
+      if(!canProbe(detector))return '检测动作不可用，请检查插件或重新选择'
+      if(probe.definition!==detector.definition)return '检测动作定义已变更，请核对参数'
+      const issue=check(probe,detector)
+      if(issue)return '检测动作 · '+issue
+    }else if(step.probe)return '流程已不再使用检测动作，请核对参数'
     if(Object.values(step.feedback||{}).some(path=>typeof path!=='string'||(path&&path.split('.').some(s=>!s.trim()))))return '请检查分支回传的变量路径'
     if(Object.keys(step.branches).some(key=>!Object.hasOwn(spec.flow.branches,key))||
       Object.keys(spec.flow.branches).some(key=>!Object.hasOwn(step.branches,key)))return '流程分支已变更，请核对参数'
@@ -97,6 +114,10 @@ const summary=v=>v?.$window|| (v?.$var?'$'+v.$var:typeof v==='object'?JSON.strin
 function describe(n){
   if(n.kind==='if')return [n.left,ops[n.op],summary(n.right)].join(' ')
   const args=n.args
+  if(n.kind==='flow'&&n.probe){
+    const when=args.when==='matched'?'满足':args.when==='unmatched'?'不满足':args.when&&summary(args.when)
+    return [get(n.probe)?.title||n.probe.title||n.probe.rawName,when,describe(n.probe)].filter(Boolean).join(' · ')
+  }
   if(n.server==='basic'&&n.rawName==='wait'&&args.milliseconds!=null)return summary(args.milliseconds)+' ms'
   if(n.plugin==='rmt-input'){
     const location=args.x!=null&&args.y!=null?'('+summary(args.x)+', '+summary(args.y)+')':''
@@ -135,7 +156,11 @@ function conditionEditor(n,changed){
 }
 function output(n,item=false){
   const spec=get(n)
-  if(n.kind==='flow')return {name:item?n.itemAs:n.saveAs,schema:spec?.outputSchema?.properties?.value}
+  if(n.kind==='flow'){
+    const name=item?n.itemAs:n.saveAs
+    if(n.probe)return {...output(n.probe),name}
+    return {name,schema:spec?.outputSchema?.properties?.value}
+  }
   return {name:n.saveAs,schema:spec?.outputSchema,condition:condition(spec)}
 }
 function variables(sources){
@@ -155,7 +180,8 @@ function variables(sources){
   return [...vars.values()]
 }
 function flowOptions(n,result,edit,refresh){
-  const summary=h('summary','',icon('down'),'变量与回传')
+  const detection=n.plugin==='rmt-basic'&&['wait_condition','while_condition'].includes(n.rawName)
+  const summary=h('summary','',icon('down'),detection?'检测结果变量':'变量与回传')
   summary.dataset.role='macro-flow-advanced'
   const item=h('input')
   item.dataset.role='macro-item-as'
@@ -164,6 +190,7 @@ function flowOptions(n,result,edit,refresh){
   item.oninput=()=>{n.itemAs=item.value.trim();edit();refresh()}
   const options=h('details','mc-flow-options',summary,h('label','mc-output','本轮变量',item),result)
   options.open=!!(n.itemAs||n.saveAs||Object.values(n.feedback||{}).some(Boolean))
+  if(detection)return options
   for(const [i,{key,label}] of branches(n).entries()){
     const path=h('input'),list=h('datalist')
     list.id='mc-feedback-'+n.id+'-'+i
@@ -182,7 +209,8 @@ function flowOptions(n,result,edit,refresh){
   return options
 }
 function reviewDefinition(n,spec,accept){
-  return button('','已核对参数，采用新定义',()=>{
+  const removeProbe=n.probe&&spec.flow?.probe!==true
+  return button('',removeProbe?'移除检测动作并采用新定义':'已核对参数，采用新定义',()=>{
     if(n.kind==='flow'){
       const keys=Object.keys(spec.flow.branches)
       for(const [key,steps] of Object.entries(n.branches)){
@@ -192,6 +220,7 @@ function reviewDefinition(n,spec,accept){
       }
       n.branches=Object.fromEntries(keys.map(key=>[key,Object.hasOwn(n.branches,key)?n.branches[key]:[]]))
       n.feedback=Object.fromEntries(Object.entries(n.feedback||{}).filter(([key])=>keys.includes(key)))
+      if(removeProbe)delete n.probe
     }
     n.definition=spec.definition
     accept()
@@ -209,7 +238,41 @@ export function editor({uuid,change,render,pickers}){
   }
   function fresh(node){
     node.id=uuid()
+    if(node.probe)fresh(node.probe)
     for(const {steps} of branches(node))steps.forEach(fresh)
+  }
+  function probeEditor(n,data,edit){
+    const tools=macroTools().filter(canProbe)
+    const selected=n.probe&&tools.find(s=>identity(s)===identity(n.probe))
+    const choice=h('select')
+    choice.dataset.role='flow-probe'
+    if(!selected){
+      const hint=n.probe?(n.probe.title||n.probe.rawName)+'（不可用）':tools.length?'请选择检测动作':'暂无可用检测动作'
+      choice.add(new Option(hint,''))
+      choice.options[0].disabled=true
+    }
+    for(const s of tools)choice.add(new Option(s.title||s.rawName,s.name))
+    choice.value=selected?.name||''
+    choice.disabled=!tools.length
+    choice.oninput=choice.onchange=()=>{
+      const next=tools.find(s=>s.name===choice.value)
+      if(!next||next===selected||!choice.isConnected)return
+      n.probe=toolNode(next,uuid())
+      change();render()
+    }
+    data.prepend(h('label','mf-field',h('span','mf-heading',h('span','mf-label','检测动作'),
+      h('span','mf-required','*')),h('span','mf-control',choice)))
+    if(!n.probe)return
+    const panel=h('div','mc-probe')
+    panel.dataset.role='flow-probe-fields'
+    if(selected){
+      if(n.probe.definition!==selected.definition)panel.append(reviewDefinition(n.probe,selected,()=>{change();render()}))
+      panel.append(fields(n.probe,selected,edit,pickers))
+    }else panel.append(unavailable(n.probe))
+    return panel
+  }
+  function unavailable(n){
+    return h('div','',h('p','',n.plugin+' / '+n.rawName+' · 原参数已保留'),h('pre','',JSON.stringify(n.args,null,2)))
   }
   function create(list,vars,s){
     let n
@@ -218,18 +281,11 @@ export function editor({uuid,change,render,pickers}){
       const v=vars.at(-1)
       n={id,kind:'if',disabled:false,left:v?v.name+(v.condition?'.'+v.condition.field:''):'',op:'eq',right:v?.condition?.equals??true,then:[],else:[]}
     }else{
-      let name=''
-      if(condition(s)){
-        name='匹配'
-        let i=1
-        while(vars.some(v=>v.name===name))name='匹配'+(++i)
-      }
-      n={id,kind:'tool',title:s.title||s.rawName,plugin:s.plugin,server:s.server,rawName:s.rawName,
-        definition:s.definition,disabled:false,args:defaults(s),saveAs:name}
+      n={...toolNode(s,id),disabled:false,saveAs:condition(s)?availableName(vars,'匹配'):''}
       if(s.flow){
         n.kind='flow'
         n.branches=Object.fromEntries(Object.keys(s.flow.branches).map(key=>[key,[]]))
-        n.itemAs=''
+        n.itemAs=s.flow.probe===true?availableName(vars,'检测结果'):''
         n.feedback={}
       }
     }
@@ -260,6 +316,11 @@ export function editor({uuid,change,render,pickers}){
       const card=h('div','mc-card',head)
       card.dataset.nodeId=n.id
       card.dataset.action=n.rawName||'if'
+      if(n.probe){
+        const detector=get(n.probe)
+        card.dataset.probeName=detector?.name||n.probe.rawName
+        card.dataset.probeTitle=detector?.title||n.probe.title||n.probe.rawName
+      }
       card.classList.toggle('mc-disabled',!!n.disabled)
       const update=()=>{
         const error=check(n,spec)
@@ -332,9 +393,18 @@ export function editor({uuid,change,render,pickers}){
           save.value=n.saveAs||''
           save.oninput=()=>{n.saveAs=save.value.trim();edit();sidebar.refreshVariables()}
           const row=h('label','mc-output','保存结果到',save,h('small','',spec.plugin+' / '+spec.rawName))
-          if(n.definition && n.definition!==spec.definition)body.append(reviewDefinition(n,spec,()=>{change();render()}))
-          body.append(data,n.kind==='flow'?flowOptions(n,row,edit,sidebar.refreshVariables):row)
-        } else body.append(h('p','',n.plugin+' / '+n.rawName+' · 原参数已保留'),h('pre','',JSON.stringify(n.args,null,2)))
+          const removed=n.probe&&spec.flow?.probe!==true
+          if(removed||n.definition&&n.definition!==spec.definition)body.append(reviewDefinition(n,spec,()=>{change();render()}))
+          body.append(data)
+          if(spec.flow?.probe===true){
+            const panel=probeEditor(n,data,edit)
+            if(panel)body.append(panel)
+          }else if(removed)body.append(unavailable(n.probe))
+          body.append(n.kind==='flow'?flowOptions(n,row,edit,sidebar.refreshVariables):row)
+        }else{
+          body.append(unavailable(n))
+          if(n.probe)body.append(unavailable(n.probe))
+        }
       }
       for(const {key,label,steps,suffix} of branches(n)){
         const prior=n.kind==='flow'?[...sources,{node:n,item:true}]:sources

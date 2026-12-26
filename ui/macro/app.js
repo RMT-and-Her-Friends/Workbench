@@ -429,7 +429,8 @@ function showStep({nodeId,step,result},scroll){
     log.append(row)
   }
   row.dataset.state=step.state
-  const title=step.name==='list_windows'?'列出窗口':target?.querySelector('strong')?.textContent||step.name
+  const title=step.name==='list_windows'?'列出窗口':
+    target&&step.name===target.dataset.probeName?target.dataset.probeTitle:target?.querySelector('strong')?.textContent||step.name
   const text=({approval:'等待授权',running:'执行中',success:'已完成',denied:'已拒绝',error:'失败',stopped:'已停止'})[step.state]||'准备执行'
   row.replaceChildren(h('div','',h('span','',step.seq+'  '+title),h('small','',text)))
   const output=implicit?step.output:result??step.output

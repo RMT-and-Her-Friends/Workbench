@@ -63,6 +63,7 @@ fn valid_id(name: &str) -> bool {
 }
 fn valid_flow(spec: &Value) -> bool {
     spec["parameters"]["properties"]["_flow"]["type"] == "object"
+        && spec["flow"].get("probe").is_none_or(Value::is_boolean)
         && spec["flow"]["branches"]
             .as_object()
             .is_some_and(|branches| {
@@ -260,7 +261,11 @@ impl Server {
         let local_only = hints.is_some_and(|a| a.open_world_hint == Some(false));
         let confirm = match (self.id.as_str(), raw) {
             _ if self.external => "once",
-            ("basic", "calculate" | "get_current_time" | "wait" | "repeat_count")
+            (
+                "basic",
+                "calculate" | "get_current_time" | "wait" | "repeat_count" | "wait_condition"
+                | "while_condition",
+            )
             | ("conversation", "update_plan") => "none",
             ("conversation", "ask_user") => "question",
             ("files", "read_file" | "list_directory") => "chat",
@@ -797,10 +802,12 @@ impl Registry {
                     continue;
                 }
                 let binding = spec.clone();
+                if (include_flows || monitor.is_some())
+                    && let Some(hint) = active.macro_hint(server, &spec)
+                {
+                    spec["macro"] = hint.clone();
+                }
                 if monitor.is_some() {
-                    if let Some(hint) = active.macro_hint(server, &spec) {
-                        spec["macro"] = hint.clone();
-                    }
                     spec["connection"] = json!(state.connection.as_ref().map(|c| c.pid));
                 }
                 access.decorate(&mut spec);

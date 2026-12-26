@@ -1,8 +1,8 @@
 //! An MCP flow chooses one of the user's branches. Its private state and
 //! explicitly selected feedback are the only data carried to the next call.
 use super::{
-    Call, Entry, HashMap, HashSet, Map, Node, Run, Step, StepData, Value, Variables, bindings,
-    check_path, json, lookup, preflight, valid_variable, walk,
+    Action, Call, Condition, Entry, HashMap, HashSet, Map, Node, Run, Step, StepData, Value,
+    Variables, check_path, json, lookup, preflight, valid_variable, walk,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -18,6 +18,11 @@ pub(super) struct Flow {
     #[serde(flatten)]
     pub(super) call: Call,
     pub(super) branches: BTreeMap<String, Vec<Node>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    probe: Option<Box<Node>>,
+    // Only the host interprets the condition supplied by the live catalog.
+    #[serde(skip)]
+    condition: Option<Condition>,
     #[serde(default)]
     item_as: String,
     #[serde(default)]
@@ -45,6 +50,27 @@ impl Flow {
         if !valid_variable(&self.item_as) {
             return Err("请检查本轮变量名。".into());
         }
+        let needs_probe = spec["flow"]["probe"] == true;
+        if needs_probe != self.probe.is_some() {
+            return Err("请核对流程的检测动作。".into());
+        }
+        if let Some(probe) = self.probe.as_deref_mut() {
+            if probe.disabled
+                || !probe.drafts.is_empty()
+                || !ids.insert(probe.id.clone())
+                || probe.id.trim().is_empty()
+            {
+                return Err("请检查检测动作及其参数。".into());
+            }
+            let Action::Tool(call) = &mut probe.action else {
+                return Err("检测动作必须是只读工具。".into());
+            };
+            if call.definition.as_deref().is_none_or(str::is_empty) {
+                return Err("请重新选择检测动作。".into());
+            }
+            call.validate(entries, list, variables, false)?;
+            self.condition = Some(Condition::from_spec(&entries[call.slot].spec)?);
+        }
         for (name, nodes) in &mut self.branches {
             let mut local = variables.clone();
             if !self.item_as.is_empty() {
@@ -58,6 +84,30 @@ impl Flow {
         Ok(())
     }
 
+    fn probe_call(&self) -> Result<&Call, String> {
+        match self.probe.as_deref().map(|n| &n.action) {
+            Some(Action::Tool(call)) => Ok(call),
+            _ => Err("当前流程未配置检测动作。".into()),
+        }
+    }
+
+    // Use the normal tool session, including its window grants, approval
+    // prompts and cancellation. The controller never chooses this tool.
+    pub(super) fn sample(
+        &self,
+        run: &mut Run<'_>,
+        args: Result<Map<String, Value>, String>,
+        report: &dyn Fn(Value) -> bool,
+    ) -> Result<Value, String> {
+        let condition = self.condition.as_ref().ok_or("缺少检测条件。")?;
+        let call = self.probe_call()?;
+        let value = run.tool(call, args, report)?;
+        let matched = condition.matches(&value).inspect_err(|message| {
+            let _ = Step::new(run.seq, 1, &call.raw_name, report).show("error", message);
+        })?;
+        Ok(json!({"matched":matched,"sample":value}))
+    }
+
     // Executed by the interpreter. A branch gets a fresh scope even when the
     // controller selects the same branch twice in succession.
     pub(super) fn drive(
@@ -66,23 +116,39 @@ impl Flow {
         variables: &mut Variables,
         dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, String>,
     ) -> Result<(), String> {
-        let mut args = self.call.args.clone();
+        let args = self.call.resolve(variables);
         let mut context = json!({"state":null,"previous":null,"result":null});
-        let mut prepared = args.values_mut().try_for_each(|field| {
-            bindings(field, &|path| {
-                lookup(variables, path).map(|v| Some(v.clone()))
-            })
-        });
+        let mut prepared = Ok(());
+        let mut started: Option<Instant> = None;
+        let mut sample = None;
+        let mut matched = Value::Null;
         loop {
-            let input = prepared.map(|()| {
-                let mut request = args.clone();
+            if self.probe.is_some() {
+                // Start the clock after the first result so the initial
+                // approval dialog cannot consume the waiting period.
+                context["elapsedMs"] = json!(started.map_or(0, |t| t.elapsed().as_millis() as u64));
+                context["matched"] = matched.take();
+            }
+            let input = prepared.and_then(|()| args.clone()).map(|mut request| {
                 request.insert("_flow".into(), context.take());
                 request
             });
             let mut next = dispatch(node, StepData::Tool(input))?;
             context = json!({"state":next["state"].take(),"previous":null,"result":null});
             prepared = Ok(());
+            let value = if next["useSample"] == true {
+                sample.clone().ok_or("流程尚未取得检测结果。")?
+            } else {
+                Arc::new(next["value"].take())
+            };
             match next["op"].as_str() {
+                Some("check") => {
+                    let probe = self.probe_call()?;
+                    let mut response = dispatch(node, StepData::Probe(probe.resolve(variables)))?;
+                    started.get_or_insert_with(Instant::now);
+                    matched = response["matched"].take();
+                    sample = Some(Arc::new(response["sample"].take()));
+                }
                 Some("run") => {
                     let branch = next["branch"]
                         .as_str()
@@ -94,7 +160,7 @@ impl Flow {
                         .ok_or("插件指定了未声明的流程分支。")?;
                     let mut local = variables.clone();
                     if !self.item_as.is_empty() {
-                        local.insert(self.item_as.clone(), Arc::new(next["value"].take()));
+                        local.insert(self.item_as.clone(), value);
                     }
                     walk(body, &mut local, dispatch)?;
                     if let Some(path) = self.feedback.get(&branch).filter(|s| !s.is_empty()) {
@@ -105,7 +171,7 @@ impl Flow {
                 Some("wait") => {}
                 Some("done") => {
                     if !self.call.save_as.is_empty() {
-                        variables.insert(self.call.save_as.clone(), Arc::new(next["value"].take()));
+                        variables.insert(self.call.save_as.clone(), value);
                     }
                     return Ok(());
                 }
@@ -151,7 +217,13 @@ impl Flow {
         run: &Run<'_>,
         step: &Step<'_>,
     ) -> Result<String, String> {
+        if reply["useSample"] == true
+            && (self.probe.is_none() || !matches!(reply["op"].as_str(), Some("run" | "done")))
+        {
+            return Err("该流程指令不能使用检测结果。".into());
+        }
         match reply["op"].as_str() {
+            Some("check") if self.probe.is_some() => Ok("检测条件".into()),
             Some("run") => {
                 let key = reply["branch"].as_str().ok_or("插件没有指定流程分支。")?;
                 let label = labels[key].as_str().ok_or("插件指定了未声明的流程分支。")?;

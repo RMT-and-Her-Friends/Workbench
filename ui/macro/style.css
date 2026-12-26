@@ -80,6 +80,7 @@ body:not(.macro-mode) #macro-workspace,
 .mc-output input {width:100%}
 .mc-output small {margin-left:auto;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mc-output input:focus,.mc-if :is(input,select):focus {border-color:var(--accent)}
+.mc-probe {margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
 .mc-flow-options {margin-top:10px;border-top:1px solid var(--line);font-size:12px;color:var(--soft)}
 .mc-flow-options summary {display:flex;align-items:center;gap:6px;padding-top:9px;cursor:pointer}
 .mc-flow-options .icon {width:13px}

@@ -173,8 +173,7 @@ impl Engine {
 // normal step, but never open an approval prompt from the sampling loop.
 pub struct Detector {
     engine: Engine,
-    field: String,
-    expected: Value,
+    condition: Condition,
     pub source: String,
 }
 
@@ -190,21 +189,7 @@ impl Detector {
             return Err("检测动作无效。".into());
         };
         let spec = &engine.entries[*slot].spec;
-        let hint = &spec["macro"];
-        if hint["trigger"]["mode"] != "poll" || hint["macro"] != true {
-            return Err("此工具未声明支持条件监测。".into());
-        }
-        let field = hint["condition"]["field"]
-            .as_str()
-            .filter(|s| !s.is_empty());
-        let expected = &hint["condition"]["equals"];
-        if !matches!(
-            expected,
-            Value::Bool(_) | Value::Number(_) | Value::String(_)
-        ) {
-            return Err("检测工具的条件值无效。".into());
-        }
-        let field = field.ok_or("检测工具缺少条件字段。")?.to_owned();
+        let condition = Condition::from_spec(spec)?;
         let mut sources = vec![spec];
         if window_selector(args).is_some() {
             sources.push(&engine.entries[engine.list.ok_or("无法列出窗口。")?].spec);
@@ -223,8 +208,7 @@ impl Detector {
             source.push_str(&format!("{}:{};", item["grantId"], item["connection"]));
         }
         Ok(Self {
-            field,
-            expected: expected.clone(),
+            condition,
             source,
             engine,
         })
@@ -233,7 +217,44 @@ impl Detector {
     pub fn sample(mut self, cancelled: Arc<AtomicBool>) -> Result<bool, String> {
         self.engine.cancelled = cancelled;
         let vars = self.engine.execute(|_| true)?;
-        let actual = lookup(&vars, &format!("sample.{}", self.field))?;
+        self.condition.matches(lookup(&vars, "sample")?)
+    }
+}
+
+struct Condition {
+    field: String,
+    expected: Value,
+}
+impl Condition {
+    fn from_spec(spec: &Value) -> Result<Self, String> {
+        let hint = &spec["macro"];
+        if spec["readOnly"] != true
+            || spec["confirm"] == "question"
+            || hint["trigger"]["mode"] != "poll"
+            || hint["macro"] != true
+        {
+            return Err("请选择已声明支持轮询的只读检测动作。".into());
+        }
+        let field = hint["condition"]["field"]
+            .as_str()
+            .filter(|s| s.split('.').all(|p| !p.trim().is_empty()));
+        let expected = &hint["condition"]["equals"];
+        if !matches!(
+            expected,
+            Value::Bool(_) | Value::Number(_) | Value::String(_)
+        ) {
+            return Err("检测工具的条件值无效。".into());
+        }
+        let field = field.ok_or("检测工具缺少条件字段。")?.to_owned();
+
+        Ok(Self {
+            field,
+            expected: expected.clone(),
+        })
+    }
+    fn matches(&self, sample: &Value) -> Result<bool, String> {
+        let actual = descend(sample, self.field.split('.'))
+            .ok_or_else(|| format!("检测结果缺少字段「{}」。", self.field))?;
         if std::mem::discriminant(actual) != std::mem::discriminant(&self.expected) {
             return Err(format!("检测结果「{}」类型不符。", self.field));
         }
@@ -346,6 +367,15 @@ fn preflight(
 }
 
 impl Call {
+    fn resolve(&self, variables: &Variables) -> Result<Map<String, Value>, String> {
+        let mut actual = self.args.clone();
+        for field in actual.values_mut() {
+            bindings(field, &|path| {
+                lookup(variables, path).map(|v| Some(v.clone()))
+            })?;
+        }
+        Ok(actual)
+    }
     fn publish(&self, variables: &mut HashSet<String>) {
         if !self.save_as.is_empty() {
             variables.insert(self.save_as.clone());
@@ -451,16 +481,19 @@ fn lookup<'a>(variables: &'a Variables, path: &str) -> Result<&'a Value, String>
     let value = variables
         .get(parts.next().unwrap_or_default())
         .map(Arc::as_ref);
-    parts
-        .fold(value, |value, key| {
-            let parent = value?;
-            if parent.is_array() {
-                parent.get(key.parse::<usize>().ok()?)
-            } else {
-                parent.get(key)
-            }
-        })
+    value
+        .and_then(|root| descend(root, parts))
         .ok_or_else(|| format!("变量或字段「{path}」不存在，请检查前序步骤的输出。"))
+}
+
+fn descend<'a, 'b>(root: &'a Value, mut parts: impl Iterator<Item = &'b str>) -> Option<&'a Value> {
+    parts.try_fold(root, |parent, key| {
+        if parent.is_array() {
+            parent.get(key.parse::<usize>().ok()?)
+        } else {
+            parent.get(key)
+        }
+    })
 }
 
 // A reference preserves its JSON type. Its result is data, never another
@@ -521,6 +554,7 @@ struct Run<'a> {
 #[derive(Serialize, Deserialize)]
 enum StepData {
     Branch(Result<bool, String>),
+    Probe(Result<Map<String, Value>, String>),
     Tool(Result<Map<String, Value>, String>),
 }
 
@@ -549,15 +583,10 @@ fn walk(
                 walk(if matched { then } else { otherwise }, variables, dispatch)?;
             }
             Action::Flow(flow) => flow.drive(node, variables, dispatch)?,
-            Action::Tool(Call { args, save_as, .. }) => {
-                let mut actual = args.clone();
-                let result = actual
-                    .values_mut()
-                    .try_for_each(|v| bindings(v, &resolve))
-                    .map(|()| actual);
-                let value = dispatch(node, StepData::Tool(result))?;
-                if !save_as.is_empty() {
-                    variables.insert(save_as.clone(), Arc::new(value));
+            Action::Tool(call) => {
+                let value = dispatch(node, StepData::Tool(call.resolve(variables)))?;
+                if !call.save_as.is_empty() {
+                    variables.insert(call.save_as.clone(), Arc::new(value));
                 }
             }
         }
@@ -597,33 +626,10 @@ impl Run<'_> {
                 Ok(Value::Null)
             }
             (Action::Flow(flow), StepData::Tool(args)) => flow.invoke(self, args, &emit),
-            (
-                Action::Tool(Call {
-                    slot,
-                    args,
-                    save_as,
-                    ..
-                }),
-                StepData::Tool(actual),
-            ) => {
-                let title = window_selector(args).and_then(Value::as_str);
-                if title.is_some() && self.windows.is_none() {
-                    self.call(
-                        self.list.ok_or("无法列出窗口。")?,
-                        Ok(Map::new()),
-                        None,
-                        &|mut event| {
-                            // Implicit resolution should not expose unrelated window names.
-                            if let Some(object) = event.as_object_mut() {
-                                object.remove("windows");
-                                object.remove("result");
-                            }
-                            emit(event)
-                        },
-                    )?;
-                }
-                let value = self.call(*slot, actual, title, &emit)?;
-                Ok(if save_as.is_empty() {
+            (Action::Flow(flow), StepData::Probe(args)) => flow.sample(self, args, &emit),
+            (Action::Tool(call), StepData::Tool(actual)) => {
+                let value = self.tool(call, actual, &emit)?;
+                Ok(if call.save_as.is_empty() {
                     Value::Null
                 } else {
                     value
@@ -631,6 +637,32 @@ impl Run<'_> {
             }
             _ => Err("宏步骤类型不匹配。".into()),
         }
+    }
+
+    fn tool(
+        &mut self,
+        call: &Call,
+        actual: Result<Map<String, Value>, String>,
+        emit: &dyn Fn(Value) -> bool,
+    ) -> Result<Value, String> {
+        let title = window_selector(&call.args).and_then(Value::as_str);
+        if title.is_some() && self.windows.is_none() {
+            self.call(
+                self.list.ok_or("无法列出窗口。")?,
+                Ok(Map::new()),
+                None,
+                &|mut event| {
+                    // Implicit resolution should not expose unrelated window names.
+                    if let Some(object) = event.as_object_mut() {
+                        object.remove("windows");
+                        object.remove("result");
+                    }
+                    emit(event)
+                },
+            )?;
+        }
+
+        self.call(call.slot, actual, title, emit)
     }
 
     fn arguments(
@@ -721,6 +753,109 @@ mod tests {
         node["kind"] = json!("flow");
         node["branches"] = json!({"body":body});
         node
+    }
+
+    fn probing_flow(body: Value) -> Value {
+        let mut node = flow_node("flow", body);
+        node["probe"] = action("probe", "detect", json!({}));
+        node["itemAs"] = json!("item");
+        node["saveAs"] = json!("saved");
+        node
+    }
+
+    fn probing_controller() -> Entry {
+        let mut driver = controller(|ctx| {
+            assert_eq!(ctx.as_object().unwrap().len(), 5);
+            assert!(ctx["elapsedMs"].is_u64());
+            assert!(ctx["state"].is_null() && ctx["result"].is_null());
+            if ctx["previous"] == "body" {
+                assert!(ctx["matched"].is_null());
+                json!({"op":"done","useSample":true})
+            } else if ctx["matched"].is_null() {
+                json!({"op":"check"})
+            } else {
+                assert_eq!(ctx["matched"], true);
+                json!({"op":"run","branch":"body","useSample":true})
+            }
+        });
+        driver.spec["flow"]["probe"] = json!(true);
+        driver
+    }
+
+    fn probe_entry(sample: Value) -> Entry {
+        let mut e = entry("detect", move |_| sample.clone());
+        e.spec["readOnly"] = json!(true);
+        e.spec["macro"] = json!({"macro":true,"trigger":{"mode":"poll"},
+            "condition":{"field":"matches.0.present","equals":true}});
+        e
+    }
+
+    #[test]
+    fn flow_sees_only_the_condition_and_local_steps_can_read_the_sample() {
+        let read = action("read", "read", json!({"x":{"$var":"item.x"}}));
+        let steps = json!([probing_flow(json!([read]))]);
+        let record = entry("read", |args| {
+            assert_eq!(args["x"], 17);
+            json!({})
+        });
+        let sample = json!({"matches":[{"present":true}],"x":17,"private":"local only"});
+        let engine = Engine::new(
+            &steps,
+            vec![record, probing_controller(), probe_entry(sample.clone())],
+        )
+        .unwrap();
+        let vars = engine.execute(|_| true).unwrap();
+        assert_eq!(lookup(&vars, "saved").unwrap(), &sample);
+        assert!(!vars.contains_key("item"));
+    }
+
+    #[test]
+    fn condition_flows_require_a_valid_probe_and_never_treat_errors_as_misses() {
+        let node = probing_flow(json!([]));
+        for (key, value) in [
+            ("readOnly", json!(false)),
+            ("blocked", json!(true)),
+            ("macro", json!({"macro":true})),
+            ("definition", json!("changed")),
+        ] {
+            let mut entry = probe_entry(Value::Null);
+            entry.spec[key] = value;
+            assert!(Engine::new(&json!([node]), vec![probing_controller(), entry]).is_err());
+        }
+        for sample in [json!({}), json!({"matches":[{"present":0}]})] {
+            let engine = Engine::new(
+                &json!([node]),
+                vec![probing_controller(), probe_entry(sample)],
+            )
+            .unwrap();
+            assert!(
+                engine
+                    .run(|_| true)
+                    .unwrap_err()
+                    .contains("matches.0.present")
+            );
+        }
+        let ordinary = controller(|_| json!({"op":"check"}));
+        assert!(
+            Engine::new(&json!([flow_node("f", json!([]))]), vec![ordinary])
+                .unwrap()
+                .run(|_| true)
+                .is_err()
+        );
+        assert!(
+            Engine::new(
+                &json!([flow_node("f", json!([]))]),
+                vec![probing_controller()]
+            )
+            .is_err()
+        );
+        assert!(
+            Engine::new(
+                &json!([node]),
+                vec![controller(|_| panic!()), probe_entry(Value::Null)]
+            )
+            .is_err()
+        );
     }
 
     #[test]

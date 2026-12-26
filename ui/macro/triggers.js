@@ -2,8 +2,8 @@ import {h, icon} from '../dom.js'
 import {detail, tool} from '../ai/controls.js'
 import {macroPolicies} from '../ai/tools.js'
 import {runtimeEvents} from '../protocol.js'
-import {defaults, fields, validateArgs} from './fields.js'
-import {button} from './steps.js'
+import {fields, validateArgs} from './fields.js'
+import {button, canProbe, toolNode} from './steps.js'
 
 const types = {
   hotkey: ['全局热键','keyboard'],
@@ -60,10 +60,9 @@ function hasVariable(value) {
 // The window picker opens a second modal. Neither dialog edits the saved item.
 export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
   const draft = structuredClone(item.triggers ?? [])
-  const monitors = tools.filter(s => s.readOnly && s.macro?.trigger?.mode === 'poll' && s.macro.condition)
+  const monitors = tools.filter(canProbe)
   const lookup = n => monitors.find(s => s.plugin === n?.plugin && s.server === n.server && s.rawName === n.rawName)
-  const node = s => ({id:uuid(),kind:'tool',plugin:s.plugin,server:s.server,rawName:s.rawName,
-    title:s.title || s.rawName,definition:s.definition,args:defaults(s)})
+  const node = s => toolNode(s,uuid())
   const dialog = h('dialog'), list = h('div','mt-list'), add = h('div','mt-add')
   dialog.id = 'macro-triggers'
   dialog.ariaLabel = '触发器'

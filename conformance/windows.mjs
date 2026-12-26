@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync } from 'node:fs'
-import { mkdir } from 'node:fs/promises'
+import { mkdir, rename, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { checkDesktopAvailable } from '../tools/windows-session.mjs'
@@ -18,6 +18,21 @@ const windowEndpoint = checkDesktopAvailable()
 if (!existsSync(exe)) throw new Error(`Missing ${exe}. Build Workbench first.`)
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+// A Windows decoder can briefly hold the previous frame open. Replace it
+// atomically between polls so a reader never sees a half-written image.
+export async function replaceTestFrame(frame, image) {
+  const next = frame + '.tmp'
+  await writeFile(next, image, 'base64')
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await rename(next, frame)
+    } catch (error) {
+      if (attempt >= 20 || !['EPERM','EBUSY'].includes(error.code)) throw error
+      await sleep(25)
+    }
+  }
+}
 
 async function getTargets(port) {
   try {

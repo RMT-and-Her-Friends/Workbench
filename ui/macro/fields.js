@@ -16,7 +16,7 @@ const labels = {
 const options = {
   foreground:'前台', background:'后台', auto:'自动', window_message:'窗口消息', sendinput:'SendInput',
   windows_event:'Windows Event', ahi:'AHI', viiper:'VIIPER', left:'左键', right:'右键', middle:'中键',
-  vertical:'垂直', horizontal:'水平',
+  vertical:'垂直', horizontal:'水平', matched:'满足', unmatched:'不满足',
 }
 
 const record = v => !!v && typeof v === 'object' && !Array.isArray(v)

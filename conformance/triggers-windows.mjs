@@ -4,11 +4,11 @@ import assert from 'node:assert/strict'
 import {execFileSync,spawn} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
 import {once} from 'node:events'
-import {mkdir,mkdtemp,readFile,rename,rm,writeFile} from 'node:fs/promises'
+import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import {createInterface} from 'node:readline'
-import {getTargets,launch,nativeWindow,root,setValue,sleep,startProcess,until} from './windows.mjs'
+import {getTargets,launch,nativeWindow,replaceTestFrame,root,setValue,sleep,startProcess,until} from './windows.mjs'
 
 const temp=await mkdtemp(path.join(os.tmpdir(),'rmt-triggers-'))
 const home=path.join(temp,'profile'),library=path.join(home,'macros','library.json')
@@ -228,10 +228,7 @@ async function polling(){
     c.width=c.height=12;g.fillStyle=color;g.fillRect(0,0,12,12)
     return c.toDataURL().split(',')[1]
   })`)
-  async function display(image){
-    await writeFile(frame+'.tmp',image,'base64')
-    await rename(frame+'.tmp',frame)
-  }
+  const display=image=>replaceTestFrame(frame,image)
   await writeFile(template,hit,'base64')
   await display(hit)
   await edit('image')

@@ -1,4 +1,4 @@
-//! Local time, cancellable delay, decimal arithmetic and counted loops.
+//! Local time, cancellable delay, decimal arithmetic and macro control flow.
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -9,6 +9,8 @@ use std::{
 const MAX_EXPRESSION: usize = 512;
 const MAX_WAIT_MS: u64 = 10_000;
 const DEFAULT_COUNT: u64 = 3;
+const DEFAULT_INTERVAL_MS: u64 = 500;
+const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 const BAD_ARGS: &str = "工具参数格式不正确。";
 const BAD_EXPRESSION: &str = "请输入有效的四则运算表达式。";
 
@@ -64,7 +66,48 @@ fn catalog() -> Vec<Value> {
                 }
             }
         }),
+        condition_tool(
+            "wait_condition",
+            "等待条件",
+            "定期检测条件，达到目标状态或等待超时后执行对应分支。",
+        ),
+        condition_tool(
+            "while_condition",
+            "条件循环",
+            "每轮先检测条件，符合目标状态时执行循环体，间隔一段时间再检测。",
+        ),
     ]
+}
+
+fn condition_tool(name: &str, title: &str, description: &str) -> Value {
+    let waiting = name == "wait_condition";
+    let previous = if waiting {
+        json!([null, "matched", "timeout"])
+    } else {
+        json!([null, "body"])
+    };
+    let mut properties = json!({
+        "when":{"type":"string","title":"目标状态","enum":["matched","unmatched"],"default":"matched"},
+        "interval_ms":{"type":"integer","title":"检测间隔 (ms)","minimum":1,"default":DEFAULT_INTERVAL_MS},
+        "_flow":{
+            "type":"object","additionalProperties":false,
+            "required":["state","previous","result","matched","elapsedMs"],
+            "properties":{
+                "state":{"type":"null"},
+                "previous":{"enum":previous},
+                "result":{},
+                "matched":{"type":["boolean","null"]},
+                "elapsedMs":{"type":"integer","minimum":0}
+            }
+        }
+    });
+    if waiting {
+        properties["timeout_ms"] = json!({"type":"integer","title":"超时时间 (ms)","minimum":1,"default":DEFAULT_TIMEOUT_MS});
+    }
+    json!({
+        "name":name,"title":title,"group":"basic","description":description,"approval":false,
+        "parameters":{"type":"object","additionalProperties":false,"required":["_flow"],"properties":properties}
+    })
 }
 
 #[derive(Deserialize)]
@@ -115,6 +158,72 @@ fn repeat_count(arguments: &str) -> Result<Value, String> {
     Ok(json!({"op":"run","branch":"body","value":next,"state":next}))
 }
 
+fn condition_step(name: &str, arguments: &str) -> Result<Value, String> {
+    let mut args: serde_json::Map<String, Value> =
+        serde_json::from_str(arguments).map_err(|_| BAD_ARGS)?;
+    let target = match args.remove("when") {
+        None => true,
+        Some(v) if v == "matched" => true,
+        Some(v) if v == "unmatched" => false,
+        _ => return Err(BAD_ARGS.into()),
+    };
+    let positive = |value: Option<Value>, default| match value {
+        None => Ok(default),
+        Some(v) => v.as_u64().filter(|n| *n > 0).ok_or(BAD_ARGS),
+    };
+    let interval = positive(args.remove("interval_ms"), DEFAULT_INTERVAL_MS)?;
+    let timeout = if name == "wait_condition" {
+        Some(positive(args.remove("timeout_ms"), DEFAULT_TIMEOUT_MS)?)
+    } else {
+        None
+    };
+    let flow = args
+        .get("_flow")
+        .and_then(Value::as_object)
+        .ok_or(BAD_ARGS)?;
+    if args.len() != 1
+        || flow.len() != 5
+        || flow.get("state") != Some(&Value::Null)
+        || !flow.contains_key("result")
+    {
+        return Err(BAD_ARGS.into());
+    }
+    let elapsed = flow
+        .get("elapsedMs")
+        .and_then(Value::as_u64)
+        .ok_or(BAD_ARGS)?;
+    let matched = flow.get("matched").ok_or(BAD_ARGS)?;
+    let previous = flow.get("previous").ok_or(BAD_ARGS)?;
+    if !previous.is_null() {
+        if !matched.is_null() {
+            return Err(BAD_ARGS.into());
+        }
+        return match (timeout, previous.as_str()) {
+            (Some(_), Some("matched")) => Ok(json!({"op":"done","useSample":true})),
+            (Some(_), Some("timeout")) => Ok(json!({"op":"done"})),
+            (None, Some("body")) => Ok(json!({"op":"wait","milliseconds":interval})),
+            _ => Err(BAD_ARGS.into()),
+        };
+    }
+    // A probe that finishes after the deadline must not trigger a late
+    // action. A branch already selected above always finishes normally.
+    match (matched, timeout) {
+        (Value::Bool(_) | Value::Null, Some(limit)) if elapsed >= limit => {
+            Ok(json!({"op":"run","branch":"timeout"}))
+        }
+        (Value::Null, _) => Ok(json!({"op":"check"})),
+        (Value::Bool(value), _) if *value == target => {
+            let branch = if timeout.is_some() { "matched" } else { "body" };
+            Ok(json!({"op":"run","branch":branch,"useSample":true}))
+        }
+        (Value::Bool(_), Some(limit)) => {
+            Ok(json!({"op":"wait","milliseconds":interval.min(limit-elapsed)}))
+        }
+        (Value::Bool(_), None) => Ok(json!({"op":"done","useSample":true})),
+        _ => Err(BAD_ARGS.into()),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Empty {}
@@ -135,6 +244,7 @@ fn execute(name: &str, arguments: &str, cancelled: &AtomicBool) -> Result<Value,
     }
     let value = match name {
         "repeat_count" => repeat_count(arguments)?,
+        "wait_condition" | "while_condition" => condition_step(name, arguments)?,
         "wait" => {
             let Delay { milliseconds } = serde_json::from_str(arguments).map_err(|_| BAD_ARGS)?;
             if !(1..=MAX_WAIT_MS).contains(&milliseconds) {
@@ -286,17 +396,20 @@ mod tests {
     #[test]
     fn catalog_has_strict_schemas_and_no_approvals() {
         let tools = catalog();
-        assert_eq!(tools.len(), 4);
+        assert_eq!(tools.len(), 6);
         assert_eq!(tools[0]["outputSchema"]["required"], json!(["value"]));
         assert_eq!(
             tools[0]["outputSchema"]["properties"]["value"]["type"],
             "number"
         );
-        for (item, name) in
-            tools
-                .iter()
-                .zip(["calculate", "get_current_time", "wait", "repeat_count"])
-        {
+        for (item, name) in tools.iter().zip([
+            "calculate",
+            "get_current_time",
+            "wait",
+            "repeat_count",
+            "wait_condition",
+            "while_condition",
+        ]) {
             assert_eq!(item["name"], name);
             assert_eq!(item["group"], "basic");
             assert_eq!(item["approval"], false);
@@ -352,6 +465,113 @@ mod tests {
         ] {
             assert!(run("repeat_count", &args.to_string()).is_err(), "{args}");
         }
+    }
+
+    #[test]
+    fn waiting_checks_immediately_and_limits_delay_to_remaining_time() {
+        let step = |matched: Option<bool>, previous: Option<&str>, elapsed| {
+            run("wait_condition", &json!({"_flow":{"state":null,"previous":previous,"result":null,"matched":matched,"elapsedMs":elapsed}}).to_string()).unwrap()
+        };
+        assert_eq!(step(None, None, 0), json!({"op":"check"}));
+        assert_eq!(
+            step(Some(false), None, 0),
+            json!({"op":"wait","milliseconds":500})
+        );
+        assert_eq!(step(None, None, 500), json!({"op":"check"}));
+        assert_eq!(
+            step(Some(false), None, 9999),
+            json!({"op":"wait","milliseconds":1})
+        );
+        assert_eq!(
+            step(None, None, 10000),
+            json!({"op":"run","branch":"timeout"})
+        );
+        assert_eq!(
+            step(Some(false), None, 10001),
+            json!({"op":"run","branch":"timeout"})
+        );
+        assert_eq!(
+            step(Some(true), None, 10001),
+            json!({"op":"run","branch":"timeout"})
+        );
+        assert_eq!(step(None, Some("timeout"), 10002), json!({"op":"done"}));
+        assert_eq!(
+            step(Some(true), None, 9999),
+            json!({"op":"run","branch":"matched","useSample":true})
+        );
+        assert_eq!(
+            step(None, Some("matched"), 10002),
+            json!({"op":"done","useSample":true})
+        );
+    }
+
+    #[test]
+    fn loop_checks_before_each_run_and_waits_only_after_the_body() {
+        let step = |matched: Option<bool>, previous: Option<&str>| {
+            run("while_condition", &json!({"when":"unmatched","interval_ms":100001,"_flow":{"state":null,"previous":previous,"result":null,"matched":matched,"elapsedMs":20000}}).to_string()).unwrap()
+        };
+        assert_eq!(step(None, None), json!({"op":"check"}));
+        assert_eq!(
+            step(Some(false), None),
+            json!({"op":"run","branch":"body","useSample":true})
+        );
+        assert_eq!(
+            step(None, Some("body")),
+            json!({"op":"wait","milliseconds":100001})
+        );
+        assert_eq!(
+            step(Some(true), None),
+            json!({"op":"done","useSample":true})
+        );
+    }
+
+    #[test]
+    fn conditions_reject_invalid_parameters_and_inconsistent_feedback() {
+        let flow = json!({"state":null,"previous":null,"result":null,"matched":null,"elapsedMs":0});
+        for name in ["wait_condition", "while_condition"] {
+            for mut args in [
+                json!({"when":"other"}),
+                json!({"when":null}),
+                json!({"interval_ms":0}),
+                json!({"interval_ms":0.5}),
+                json!({"timeout_ms":0}),
+                json!({"extra":1}),
+            ] {
+                args["_flow"] = flow.clone();
+                assert!(run(name, &args.to_string()).is_err(), "{args}");
+            }
+            for (field, value) in [
+                ("matched", json!(1)),
+                ("state", json!(true)),
+                ("elapsedMs", json!(-1)),
+                ("previous", json!("other")),
+                ("extra", Value::Null),
+            ] {
+                let mut args = json!({"_flow":flow});
+                args["_flow"][field] = value;
+                assert!(run(name, &args.to_string()).is_err(), "{args}");
+            }
+            let mut args = json!({"_flow":flow});
+            args["_flow"]["previous"] = json!(if name == "wait_condition" {
+                "matched"
+            } else {
+                "body"
+            });
+            args["_flow"]["matched"] = json!(true);
+            assert!(run(name, &args.to_string()).is_err());
+            for key in flow.as_object().unwrap().keys() {
+                let mut incomplete = flow.clone();
+                incomplete.as_object_mut().unwrap().remove(key);
+                assert!(run(name, &json!({"_flow":incomplete}).to_string()).is_err());
+            }
+        }
+        assert!(
+            run(
+                "while_condition",
+                &json!({"_flow":flow,"timeout_ms":5}).to_string()
+            )
+            .is_err()
+        );
     }
 
     #[test]

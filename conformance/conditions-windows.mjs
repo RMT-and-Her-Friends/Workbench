@@ -1,0 +1,163 @@
+// Real editor, condition controllers and vision MCP in an isolated profile.
+// Only generated PNG files and arithmetic. No desktop capture or input.
+import assert from 'node:assert/strict'
+import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import {getTargets,launch,replaceTestFrame,setValue} from './windows.mjs'
+
+const port=9387
+const temp=await mkdtemp(path.join(os.tmpdir(),'rmt-conditions-'))
+const home=path.join(temp,'profile'),library=path.join(home,'macros','library.json')
+const frame=path.join(temp,'frame.png'),template=path.join(temp,'marker.png')
+const role=name=>'[data-role="'+name+'"]'
+const param=name=>'[data-param="'+name+'"]'
+const branch=key=>'[data-branch="'+key+'"]'
+const el=selector=>'document.querySelector('+JSON.stringify(selector)+')'
+const status=el(role('macro-status'))
+let app,hit,miss
+const ui=expr=>app.main.eval(expr)
+const wait=expr=>app.main.wait(expr)
+async function click(selector){
+  const target=el(selector)
+  await wait(target+'?.getClientRects().length && !'+target+'.disabled && !'+target+'.closest("[inert]")')
+  await ui(target+'.click();true')
+}
+async function fill(selector,value,event='input'){
+  await wait('!!'+el(selector))
+  assert.equal(await setValue(app.main,selector,value,event),value)
+}
+const display=image=>replaceTestFrame(frame,image)
+async function prepare(){
+  assert.equal((await getTargets(port)).length,0,'test port occupied')
+  app=await launch({home,port})
+  const [red,blue]=await ui(`['#ff0000','#0000ff'].map(color=>{
+    const c=document.createElement('canvas'),g=c.getContext('2d')
+    c.width=c.height=12;g.fillStyle=color;g.fillRect(0,0,12,12)
+    return c.toDataURL().split(',')[1]
+  })`)
+  hit=red
+  miss=blue
+  await writeFile(template,hit,'base64')
+  await display(miss)
+  await click(role('tool-manage'))
+  const policy=role('tool-policy')+'[data-tool="find_image"]'
+  await fill(policy,'approve','change')
+  await wait('!'+el(role('tool-refresh'))+'.disabled && '+el(policy)+'.value==="approve"')
+  await ui('document.querySelector("#tool-menu").hidePopover();true')
+  await ui(`import('./protocol.js').then(({runtimeEvents})=>{
+    runtimeEvents.addEventListener('macro.step',({detail:{step,result}})=>{
+      if(step.state!=='success')return
+      if(step.name==='find_image')sample.probes.push(JSON.parse(result).found)
+      if(step.name==='calculate')sample.values.push(JSON.parse(result).value)
+    })
+  })`)
+}
+async function add(tool,key){
+  await click(key?branch(key)+' > .mc-list > '+role('macro-branch-add'):role('macro-add'))
+  await click('[data-macro-tool="'+tool+'"]')
+}
+async function createFlow(name){
+  await click(role('macro-new'))
+  await add(name)
+  await fill(role('flow-probe'),'find_image','change')
+  for(const [key,value] of [['path',frame],['template_path',template]])
+    await fill(role('flow-probe-fields')+' '+param(key),value)
+}
+async function save(){
+  const id=await ui(el('[data-macro-id][aria-current=true]')+'.dataset.macroId')
+  await ui(el(role('macro-save'))+'.click();true')
+  await wait(el(role('macro-save'))+'.textContent.includes("已保存")')
+  const {items}=JSON.parse(await readFile(library,'utf8'))
+  const [flow]=items.find(item=>item.id===id).steps
+  assert.equal(flow.itemAs,'检测结果')
+  assert.equal(flow.args.when,'matched')
+  assert.equal(flow.args.interval_ms,500)
+  assert.equal(flow.probe.kind,'tool')
+  assert.equal(flow.probe.rawName,'find_image')
+  assert.ok(flow.probe.definition)
+  assert.equal(flow.probe.args.path,frame)
+  assert.equal(flow.probe.args.template_path,template)
+  return flow
+}
+async function run(){
+  await ui('window.sample={probes:[],values:[]};true')
+  await click(role('macro-run'))
+}
+async function finish(expected='success'){
+  const state=await app.main.wait('["success","error","stopped"].includes('+status+'.dataset.state) && '+status+'.dataset.state',
+    {timeout:expected==='stopped'?2500:15000})
+  assert.equal(state,expected,await ui(status+'.textContent'))
+  return ui('sample')
+}
+async function waiting(){
+  await createFlow('wait_condition')
+  await add('if','matched')
+  await fill(role('macro-condition-left'),'检测结果.center_x')
+  await fill(role('macro-condition-right'),'6')
+  await add('calculate','then')
+  await fill(branch('then')+' '+param('expression'),'23 * 17')
+  await add('calculate','timeout')
+  await fill(branch('timeout')+' '+param('expression'),'14 * 17')
+  const saved=await save()
+  assert.equal(saved.args.timeout_ms,10000)
+  await run()
+  await wait('sample.probes[0]===false')
+  assert.deepEqual(await ui('sample.values'),[])
+  await display(hit)
+  const matched=await finish()
+  assert.equal(matched.probes.at(-1),true)
+  assert.deepEqual(matched.values,[391])
+  console.log('PASS wait for image, read 检测结果.center_x and run only the matched calculation')
+
+  await display(miss)
+  await run()
+  await wait('sample.probes[0]===false')
+  await click(role('macro-stop'))
+  assert.deepEqual((await finish('stopped')).values,[])
+  console.log('PASS stop a pending image wait without executing either branch')
+
+  await fill(param('timeout_ms'),'1600')
+  const started=performance.now()
+  await run()
+  const timeout=await finish()
+  assert.ok(performance.now()-started>=1600,'timeout branch ran early')
+  assert.ok(timeout.probes.length>=2 && timeout.probes.every(found=>found===false))
+  assert.deepEqual(timeout.values,[238])
+  console.log('PASS repeated misses execute only the timeout calculation')
+
+  await fill(param('when'),'unmatched','change')
+  await fill(role('macro-condition-left'),'检测结果.found')
+  await fill(role('macro-condition-right'),'false')
+  await run()
+  assert.deepEqual(await finish(),{probes:[false],values:[391]})
+  console.log('PASS inverted condition matches on the first sample')
+}
+async function looping(){
+  await display(hit)
+  await createFlow('while_condition')
+  await add('calculate','body')
+  await fill(branch('body')+' '+param('expression'),'34 * 13')
+  await save()
+  await run()
+  await wait('sample.values.length>=2')
+  await display(miss)
+  const {probes,values}=await finish()
+  assert.ok(values.every(value=>value===442))
+  assert.deepEqual(probes,[...values.map(()=>true),false])
+  console.log('PASS one calculation per match, exit normally when image disappears')
+}
+
+try{
+  await prepare()
+  await waiting()
+  await looping()
+}catch(error){
+  if(app)console.error(await ui(`({sample:window.sample,status:${status}?.textContent,
+    toast:document.querySelector('.toast')?.textContent,prompt:document.querySelector('.mc-prompt')?.textContent})`).catch(()=>null))
+  throw error
+}finally{
+  try{await app?.close()}finally{
+    await rm(temp,{recursive:true,force:true,maxRetries:10,retryDelay:300})
+  }
+}

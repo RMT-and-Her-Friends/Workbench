@@ -106,7 +106,10 @@ export function macroPolicies(steps) {
     for (const n of nodes) {
       if (n.disabled) continue
       if (n.kind === 'if') { visit(n.then); visit(n.else); continue }
-      if (n.kind === 'flow') Object.values(n.branches).forEach(visit)
+      if (n.kind === 'flow') {
+        if (n.probe) visit([n.probe])
+        Object.values(n.branches).forEach(visit)
+      }
       const candidates = n.kind === 'flow' ? macroFlows : tools
       const spec = candidates.find(t => t.plugin === n.plugin && t.server === n.server && t.rawName === n.rawName)
       if (!spec || spec.group === 'skill' || spec.group === 'conversation') continue

@@ -11,7 +11,7 @@ const profile = process.argv.includes('--debug') ? 'debug' : 'release'
 const windows = process.platform === 'win32'
 const protocolVersion = '2025-11-25'
 const packs = {
-  basic: ['calculate','get_current_time','wait','repeat_count'],
+  basic: ['calculate','get_current_time','wait','repeat_count','wait_condition','while_condition'],
   conversation: ['update_plan','ask_user'],
   files: ['list_directory','read_file','write_file','edit_file','search_files','view_image']
 }
@@ -118,6 +118,39 @@ async function verify(pack, names) {
         flow = {state:step.state,previous:step.branch,result:{round:i}}
       }
       assert.deepEqual(await call('repeat_count',{count:2,_flow:flow}),{op:'done',value:2})
+      assert.deepEqual(macro.flows['basic/wait_condition'],{branches:{matched:'条件成立',timeout:'等待超时'},probe:true,icon:'clock'})
+      assert.deepEqual(macro.flows['basic/while_condition'],{branches:{body:'重复执行'},probe:true,icon:'branch'})
+      const start = {state:null,previous:null,result:null,matched:null,elapsedMs:0}
+      for (const [tool,title] of [['wait_condition','等待条件'],['while_condition','条件循环']]) {
+        const item = tools.find(t=>t.name===tool)
+        assert.equal(item.title,title)
+        assert.equal(item.annotations.readOnlyHint,true)
+        assert(!Object.hasOwn(macro.tools,'basic/'+tool))
+        assert.deepEqual(item.inputSchema.required,['_flow'])
+        const {when,interval_ms,timeout_ms,_flow} = item.inputSchema.properties
+        assert.deepEqual(when.enum,['matched','unmatched'])
+        assert.equal(when.default,'matched')
+        assert.equal(when.title,'目标状态')
+        assert.equal(interval_ms.default,500)
+        assert.equal(timeout_ms?.default,tool==='wait_condition' ? 10000 : undefined)
+        assert.deepEqual(_flow.required,Object.keys(start))
+        await call(tool,{_flow:{state:null,previous:null,result:null}},true)
+        await call(tool,{_flow:start,interval_ms:0},true)
+        assert.deepEqual(await call(tool,{_flow:start}),{op:'check'})
+      }
+      const waitFor = feedback => call('wait_condition',{when:'unmatched',timeout_ms:750,_flow:{...start,...feedback}})
+      assert.deepEqual(await waitFor({matched:true}),{op:'wait',milliseconds:500})
+      assert.deepEqual(await waitFor({elapsedMs:500}),{op:'check'})
+      assert.deepEqual(await waitFor({matched:true,elapsedMs:510}),{op:'wait',milliseconds:240})
+      assert.deepEqual(await waitFor({elapsedMs:750}),{op:'run',branch:'timeout'})
+      assert.deepEqual(await waitFor({previous:'timeout',elapsedMs:760}),{op:'done'})
+      assert.deepEqual(await waitFor({matched:false}),{op:'run',branch:'matched',useSample:true})
+      assert.deepEqual(await waitFor({previous:'matched',result:{ok:true}}),{op:'done',useSample:true})
+      const loop = feedback => call('while_condition',{interval_ms:125,_flow:{...start,...feedback}})
+      assert.deepEqual(await loop({matched:true}),{op:'run',branch:'body',useSample:true})
+      assert.deepEqual(await loop({previous:'body',result:{ok:true}}),{op:'wait',milliseconds:125})
+      assert.deepEqual(await loop({elapsedMs:125}),{op:'check'})
+      assert.deepEqual(await loop({matched:false,elapsedMs:130}),{op:'done',useSample:true})
       await call('calculate',{expression:'1/0'},true)
       const requestId = send('tools/call',{name:'wait',arguments:{milliseconds:10000}},++sequence)
       await request('ping')

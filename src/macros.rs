@@ -30,30 +30,41 @@ fn key(v: &Value) -> Result<&str, String> {
 }
 fn steps_valid(steps: &Value, ids: &mut std::collections::HashSet<String>) -> Result<(), String> {
     for node in steps.as_array().ok_or(DAMAGED)? {
-        if !ids.insert(key(&node["id"])?.into())
-            || node.get("disabled").is_some_and(|v| !v.is_boolean())
+        step_valid(node, ids)?;
+    }
+    Ok(())
+}
+
+fn step_valid(node: &Value, ids: &mut std::collections::HashSet<String>) -> Result<(), String> {
+    if !ids.insert(key(&node["id"])?.into())
+        || node.get("disabled").is_some_and(|v| !v.is_boolean())
+    {
+        return Err(DAMAGED.into());
+    }
+    match node["kind"].as_str() {
+        Some("tool" | "flow")
+            if node["args"].is_object()
+                && ["plugin", "server", "rawName"]
+                    .iter()
+                    .all(|k| node[*k].is_string()) =>
         {
-            return Err(DAMAGED.into());
-        }
-        match node["kind"].as_str() {
-            Some("tool" | "flow")
-                if node["args"].is_object()
-                    && ["plugin", "server", "rawName"]
-                        .iter()
-                        .all(|k| node[*k].is_string()) =>
-            {
-                if node["kind"] == "flow" {
-                    for branch in node["branches"].as_object().ok_or(DAMAGED)?.values() {
-                        steps_valid(branch, ids)?;
+            if node["kind"] == "flow" {
+                if let Some(probe) = node.get("probe").filter(|n| !n.is_null()) {
+                    if probe["kind"] != "tool" {
+                        return Err(DAMAGED.into());
                     }
+                    step_valid(probe, ids)?;
+                }
+                for branch in node["branches"].as_object().ok_or(DAMAGED)?.values() {
+                    steps_valid(branch, ids)?;
                 }
             }
-            Some("if") => {
-                steps_valid(&node["then"], ids)?;
-                steps_valid(&node["else"], ids)?;
-            }
-            _ => return Err(DAMAGED.into()),
         }
+        Some("if") => {
+            steps_valid(&node["then"], ids)?;
+            steps_valid(&node["else"], ids)?;
+        }
+        _ => return Err(DAMAGED.into()),
     }
     Ok(())
 }
