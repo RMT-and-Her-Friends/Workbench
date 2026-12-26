@@ -38,6 +38,7 @@ if (!process.argv.includes('--quick')) {
     run(process.execPath, 'conformance/debug-windows.mjs')
     run(process.execPath, 'conformance/variables-windows.mjs')
     run(process.execPath, 'conformance/control-windows.mjs')
+    run(process.execPath, 'conformance/calls-windows.mjs')
     // Real mouse and keyboard input is opt-in, even for a private fixture.
     if (process.argv.includes('--automation')) run(process.execPath, 'conformance/automation-windows.mjs')
     run(process.execPath, 'conformance/single-instance-windows.mjs')

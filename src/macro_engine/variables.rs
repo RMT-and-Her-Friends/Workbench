@@ -100,6 +100,7 @@ impl Action {
         match self {
             Action::Break | Action::Continue => {}
             Action::Return { value } => collect(value, &mut names),
+            Action::Call(call) => call.args.values().for_each(|v| collect(v, &mut names)),
             Action::Tool(call) => call.args.values().for_each(|v| collect(v, &mut names)),
             Action::Variable(v) => {
                 if !matches!(v.op, Op::Read | Op::Delete) {

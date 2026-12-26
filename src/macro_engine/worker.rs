@@ -1,5 +1,6 @@
 //! A private request/reply pipe for a single macro. No workspace, plugin
 //! executable or model credentials are needed by the interpreter.
+use super::calls::{Children, stack_value, visit};
 use super::debug::{Clock, Debugger, Snapshot};
 use super::{Action, Engine, Grants, HashMap, Node, StepData, Variables, walk};
 use serde::{Serialize, de::DeserializeOwned};
@@ -33,13 +34,19 @@ fn receive<T: DeserializeOwned>(input: &mut impl BufRead) -> Result<T, String> {
 
 pub fn serve() -> Result<(), String> {
     let (mut input, mut out) = (io::stdin().lock(), io::stdout().lock());
-    let (nodes, debugging): (Vec<Node>, bool) = receive(&mut input)?;
+    let (nodes, children, debugging): (Vec<Node>, Children, bool) = receive(&mut input)?;
     let mut scope = Variables::new();
     let mut clock = debugging.then(Clock::default);
-    walk(&nodes, &mut scope, clock.as_mut(), &mut |node, data| {
-        send(&mut out, &Some((&node.id, data)))?;
-        receive(&mut input)
-    })?;
+    walk(
+        &nodes,
+        &children,
+        &mut scope,
+        clock.as_mut(),
+        &mut |node, data| {
+            send(&mut out, &Some((&node.id, data)))?;
+            receive(&mut input)
+        },
+    )?;
     send(&mut out, &Value::Null)?;
     if debugging {
         send(&mut out, &Snapshot::new(&scope))?;
@@ -47,31 +54,12 @@ pub fn serve() -> Result<(), String> {
     Ok(())
 }
 
-fn index<'a>(nodes: &'a [Node], repeated: bool, by_id: &mut HashMap<&'a str, (&'a Node, bool)>) {
-    for node in nodes.iter().filter(|n| !n.disabled) {
-        by_id.insert(
-            &node.id,
-            (node, repeated || matches!(node.action, Action::Flow(_))),
-        );
-        match &node.action {
-            Action::If {
-                then, otherwise, ..
-            } => {
-                index(then, repeated, by_id);
-                index(otherwise, repeated, by_id);
-            }
-            Action::Flow(flow) => {
-                for branch in flow.branches.values() {
-                    index(branch, true, by_id);
-                }
-            }
-            Action::Tool(_)
-            | Action::Variable(_)
-            | Action::Break
-            | Action::Continue
-            | Action::Return { .. } => {}
-        }
-    }
+fn index(nodes: &[Node]) -> HashMap<&str, (&Node, bool)> {
+    let mut by_id = HashMap::new();
+    visit(nodes, 1, false, &mut |node, _, repeated| {
+        by_id.insert(node.id.as_str(), (node, repeated));
+    });
+    by_id
 }
 
 struct Worker(Child);
@@ -151,10 +139,17 @@ impl Engine {
         let grants = Grants::default();
         let mut run = self.session(&report, &grants, &self.cancelled);
         run.debugging = debug.is_some();
-        let mut by_id = HashMap::new();
-        index(&self.nodes, false, &mut by_id);
+        let root = index(&self.nodes);
+        let children: HashMap<_, _> = self
+            .children
+            .iter()
+            .map(|(id, child)| (id.as_str(), index(&child.nodes)))
+            .collect();
         if let Some(debug) = debug
-            && !by_id.values().any(|(node, _)| node.breakpoint)
+            && !root
+                .values()
+                .chain(children.values().flat_map(|map| map.values()))
+                .any(|(node, _)| node.breakpoint)
         {
             debug.enter()?;
         }
@@ -165,27 +160,49 @@ impl Engine {
                 .spawn_scoped(scope, move || worker.watch(cancelled, done))
                 .map_err(|e| format!("无法监控宏执行进程。{e}"))?;
             let result = (|| {
-                send(&mut out, &(&self.nodes, debug.is_some()))?;
+                send(&mut out, &(&self.nodes, &self.children, debug.is_some()))?;
+                // Node IDs are unique only within one macro. The host selects
+                // the target from its own checked call node, never from the pipe.
+                let mut scopes = vec![root];
                 while let Some((id, data)) = receive::<Option<(String, StepData)>>(&mut input)? {
-                    if run.returned.is_some() {
+                    if run.returned.is_some() && !matches!(data, StepData::Leave) {
                         return Err(FAILED.into());
                     }
                     if cancelled.load(Ordering::Acquire) {
                         return Err("已取消".into());
                     }
+                    if matches!(data, StepData::Leave) {
+                        scopes.pop().ok_or(FAILED)?;
+                    }
+                    let by_id = scopes.last_mut().ok_or(FAILED)?;
                     let &(node, repeated) = by_id.get(id.as_str()).ok_or(FAILED)?;
                     if let StepData::Inspect(snapshot, internal) = data {
-                        let edits = debug
-                            .ok_or(FAILED)?
-                            .inspect(node, snapshot, internal, cancelled, &notify)?;
+                        let edits = debug.ok_or(FAILED)?.inspect(
+                            node,
+                            snapshot,
+                            internal,
+                            run.stack.len(),
+                            cancelled,
+                            &|mut event| {
+                                if let Some(stack) = stack_value(&run.stack) {
+                                    event["stack"] = stack;
+                                }
+                                notify(event)
+                            },
+                        )?;
                         send(&mut out, &edits)?;
                         continue;
                     }
-                    if !repeated && !matches!(data, StepData::Load) {
+                    if let (Action::Call(call), StepData::Enter(_)) = (&node.action, &data) {
+                        scopes.push(children.get(call.macro_id.as_str()).ok_or(FAILED)?.clone());
+                    } else if !repeated && !matches!(data, StepData::Load) {
                         by_id.remove(id.as_str());
                     }
                     let reply = run.dispatch(node, data)?;
                     send(&mut out, &reply)?;
+                }
+                if !run.stack.is_empty() {
+                    return Err(FAILED.into());
                 }
                 if debug.is_some() {
                     let snapshot: Snapshot = receive(&mut input)?;
@@ -196,7 +213,7 @@ impl Engine {
             })();
             drop(finish);
             watcher.join().map_err(|_| FAILED)??;
-            result
+            result.map_err(|error| run.child_error(error))
         })
     }
 }

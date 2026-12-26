@@ -2,7 +2,7 @@ import {h,icon} from '../dom.js'
 import {tool,notify} from '../ai/controls.js'
 import {defaults,fields,suggestions,validateArgs} from './fields.js'
 import {macroSidebar} from './sidebar.js'
-import {variableSpec,variableEditor,variableIssue,variablePath,variableSummary,returnEditor,valueIssue,valueSummary} from './variables.js'
+import {variableSpec,variableEditor,variableIssue,variablePath,variableSummary,returnEditor,valueIssue,valueSummary,callEditor,callIssue} from './variables.js'
 
 export const button=(role,label,action,glyph)=>{
   const b=h('button','',glyph?icon(glyph):null,label)
@@ -22,9 +22,10 @@ export function dialog(title,...contents){
 const identity=s=>JSON.stringify([s.plugin,s.server,s.rawName])
 const lookup=new Map(),categories=new Map()
 const controlSpecs=[
+  {kind:'call',title:'调用宏',glyph:'macro',description:'传入参数，等待子宏结束后继续执行，可保存返回值。'},
   {kind:'break',title:'跳出循环',glyph:'branch',loopOnly:true,description:'退出最内层循环，执行循环后的动作。'},
   {kind:'continue',title:'继续循环',glyph:'refresh',loopOnly:true,description:'跳过本轮剩余动作，进入最内层循环的下一轮。'},
-  {kind:'return',title:'结束宏',glyph:'check',description:'立即结束本次宏运行，可返回固定值或变量。'},
+  {kind:'return',title:'结束宏',glyph:'check',description:'结束当前宏，可向调用方返回固定值或变量。'},
 ]
 export const macroTools=()=>[...categories.values()].flat().filter(s=>s.macro&&!s.flow)
 export const canProbe=s=>s?.readOnly&&s.macro?.trigger?.mode==='poll'&&s.macro.condition&&!s.flow
@@ -87,7 +88,7 @@ const condition=spec=>{
   const c=spec?.macro?.condition
   return typeof c?.field==='string' && c.field && ['string','boolean','number'].includes(typeof c.equals)?c:null
 }
-function check(step,spec,inLoop=false){
+function check(step,spec,inLoop=false,targets){
   if(step.kind==='if')return step.left?.trim()?'':'请填写要判断的变量'
   if(step.kind==='variable')return variableIssue(step)
   if(step.kind==='return')return valueIssue(step.value)
@@ -96,6 +97,7 @@ function check(step,spec,inLoop=false){
   if(spec.blocked)return '此工具已被禁止，请检查插件授权'
   if(step.definition && step.definition!==spec.definition)return '工具定义已变更，请核对参数'
   if([step.saveAs,step.itemAs].some(name=>name&&/[.\u0000-\u001f]/.test(name)))return '变量名不能包含点号或控制字符'
+  if(step.kind==='call')return callIssue(step,targets)
   if(step.kind==='flow'){
     if(spec.flow.probe===true){
       const probe=step.probe
@@ -112,20 +114,21 @@ function check(step,spec,inLoop=false){
   }
   return validateArgs(step,spec)
 }
-export function validate(nodes,inLoop=false){
+export function validate(nodes,targets,inLoop=false){
   for(const n of nodes){
     if(n.disabled)continue
     const spec=get(n)
-    const msg=check(n,spec,inLoop)
+    const msg=check(n,spec,inLoop,targets)
     if(msg)return {node:n,msg}
     for(const {steps} of branches(n)){
-      const bad=validate(steps,inLoop||spec?.flow?.loop===true)
+      const bad=validate(steps,targets,inLoop||spec?.flow?.loop===true)
       if(bad)return bad
     }
   }
 }
 const summary=v=>v?.$window|| (v?.$var?'$'+v.$var:typeof v==='object'?JSON.stringify(v):String(v))
-function describe(n){
+function describe(n,targets){
+  if(n.kind==='call')return [targets.get(n.macroId),n.saveAs].filter(Boolean).join(' → ')
   if(n.kind==='if')return [n.left,ops[n.op],summary(n.right)].join(' ')
   if(n.kind==='variable')return variableSummary(n)
   if(n.kind==='return')return '返回 '+valueSummary(n.value??null).slice(0,120)
@@ -150,12 +153,37 @@ function describe(n){
   return Object.entries(args).filter(([,v])=>v!=null&&v!=='').slice(0,3).map(([,v])=>summary(v)).join(' · ').slice(0,120)
 }
 const ops={eq:'等于',ne:'不等于',gt:'大于',ge:'大于等于',lt:'小于',le:'小于等于'}
+const stepTitle=n=>n.kind==='if'?'条件判断':get(n)?.title||n.title||n.rawName
+
+// Child editors remain independent during a run. Keep just the display
+// information for reachable steps, indexed by both macro ID and node ID.
+export function callSnapshot(root,lookupMacro,targets){
+  const children=new Map()
+  function visit(list,steps,prefix=''){
+    for(const [i,n] of list.entries()){
+      if(n.disabled)continue
+      const order=prefix+(i+1)
+      if(steps)steps.set(n.id,{order,kind:n.kind,title:stepTitle(n),summary:describe(n,targets),
+        action:n.rawName||n.kind,probeName:getProbeName(n),probeTitle:n.probe&&get(n.probe)?.title})
+      if(n.kind==='call'&&n.macroId!==root.id&&!children.has(n.macroId)){
+        const child=lookupMacro(n.macroId)
+        if(child?.kind==='macro')children.set(child.id,new Map())
+      }
+      for(const branch of branches(n))visit(branch.steps,steps,order+branch.suffix)
+    }
+  }
+  visit(root.steps)
+  // Map iteration includes new calls discovered while visiting each child.
+  for(const [id,steps] of children)visit(lookupMacro(id).steps,steps)
+  return children
+}
+const getProbeName=n=>n.probe&&(get(n.probe)?.name||n.probe.rawName)
 function conditionEditor(n,changed){
   const left=h('input'),right=h('input'),op=h('select'),suggest=h('datalist')
   left.dataset.role='macro-condition-left'
   right.dataset.role='macro-condition-right'
   left.value=n.left
-  left.placeholder='变量名.字段，如 匹配.found'
+  left.placeholder='变量路径，如 参数.次数'
   suggest.id='mc-options-'+n.id
   left.setAttribute('list',suggest.id)
   for(const [val,title] of Object.entries(ops))op.add(new Option(title,val))
@@ -264,7 +292,7 @@ function reviewDefinition(n,spec,accept){
 export function editor({uuid,change,render,pickers}){
   const opened=new Set()
   let drag
-  const sidebar=macroSidebar({categories,symbol,output,branches})
+  const sidebar=macroSidebar({categories,symbol,output,branches,stepTitle})
   function reveal(n){
     opened.add(n.id)
     render()
@@ -321,6 +349,7 @@ export function editor({uuid,change,render,pickers}){
     }else if(controlSpecs.includes(s)){
       n={id,kind:s.kind}
       if(s.kind==='return')n.value=null
+      if(s.kind==='call')Object.assign(n,{macroId:'',args:{},saveAs:''})
     }else{
       n={...toolNode(s,id),disabled:false,saveAs:condition(s)?availableName(vars,'匹配'):''}
       if(s.flow){
@@ -334,7 +363,7 @@ export function editor({uuid,change,render,pickers}){
     change()
     reveal(n)
   }
-  function section(list,prior=[],prefix='',target='',inLoop=false){
+  function section(list,targets,prior=[],prefix='',target='',inLoop=false){
     const area=h('div','mc-list')
     const sources=prior.slice()
     const insert=spec=>create(list,variables(sources),spec)
@@ -343,7 +372,7 @@ export function editor({uuid,change,render,pickers}){
     if(!prefix&&!list.length)area.append(h('div','mc-empty',icon('layers'),h('h3','','添加第一个动作'),h('p','','从已启用的工具中选择，按步骤顺序执行。')))
     for(const [index,n] of list.entries()){
       const group=h('div','mc-group'),spec=get(n),isIf=n.kind==='if'
-      const title=isIf?'条件判断':spec?.title||n.title||n.rawName
+      const title=stepTitle(n)
       const head=h('div','mc-head')
       const tag=h('span','mc-summary'),warning=h('span','mc-warning')
       const toggle=button('macro-expand',h('strong','',title),()=>{
@@ -369,16 +398,17 @@ export function editor({uuid,change,render,pickers}){
       updateBreakpoint()
       const card=h('div','mc-card',head)
       card.dataset.nodeId=n.id
+      card.dataset.kind=n.kind
       card.dataset.action=n.rawName||n.kind
       if(n.probe){
         const detector=get(n.probe)
-        card.dataset.probeName=detector?.name||n.probe.rawName
+        card.dataset.probeName=getProbeName(n)
         card.dataset.probeTitle=detector?.title||n.probe.title||n.probe.rawName
       }
       card.classList.toggle('mc-disabled',!!n.disabled)
       const update=()=>{
-        const error=check(n,spec,inLoop)
-        tag.textContent=n.disabled?'已禁用':describe(n)
+        const error=check(n,spec,inLoop,targets)
+        tag.textContent=n.disabled?'已禁用':describe(n,targets)
         tag.title=tag.textContent
         warning.textContent=error&&!n.disabled?error:''
         warning.title=warning.textContent
@@ -443,13 +473,14 @@ export function editor({uuid,change,render,pickers}){
         else if(spec?.loopOnly)body.append(h('div','mf-none',spec.description))
         else if(spec){
           const variable=n.kind==='variable'
-          const data=variable?variableEditor(n,edit,sidebar.refreshVariables):fields(n,spec,edit,pickers)
+          const call=n.kind==='call'
+          const data=call?callEditor(n,targets,edit):variable?variableEditor(n,edit,sidebar.refreshVariables):fields(n,spec,edit,pickers)
           const save=h('input')
           save.dataset.role='macro-variable'
           save.placeholder='可选，填写变量名'
           save.value=n.saveAs||''
           save.oninput=()=>{n.saveAs=save.value.trim();edit();sidebar.refreshVariables()}
-          const row=h('label','mc-output','保存结果到',save,variable?null:h('small','',spec.plugin+' / '+spec.rawName))
+          const row=h('label','mc-output',call?'保存返回值到':'保存结果到',save,variable||call?null:h('small','',spec.plugin+' / '+spec.rawName))
           const removed=n.probe&&spec.flow?.probe!==true
           if(removed||n.definition&&n.definition!==spec.definition)body.append(reviewDefinition(n,spec,()=>{change();render()}))
           body.append(data)
@@ -465,7 +496,7 @@ export function editor({uuid,change,render,pickers}){
       }
       for(const {key,label,steps,suffix} of branches(n)){
         const prior=n.kind==='flow'?[...sources,{node:n,item:true}]:sources
-        const sub=section(steps,prior,order+suffix,order+' · '+label,inLoop||spec?.flow?.loop===true)
+        const sub=section(steps,targets,prior,order+suffix,order+' · '+label,inLoop||spec?.flow?.loop===true)
         const branch=h('div','mc-branch',h('div','mc-caption',label),sub)
         branch.dataset.branch=key
         group.append(branch)

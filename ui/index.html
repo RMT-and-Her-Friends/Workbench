@@ -91,10 +91,14 @@
       <button data-role="macro-run" data-icon="play" class="primary">运行</button>
       <button data-role="macro-debug-pause" data-icon="pause" title="在下一步执行前暂停" hidden>暂停</button>
       <button data-role="macro-debug-continue" data-icon="play" class="primary" title="继续运行到下一个断点或结束" hidden>继续</button>
-      <button data-role="macro-debug-step" data-icon="step" title="执行当前步骤，在下一步前暂停" hidden>单步</button>
+      <button data-role="macro-debug-step" data-icon="step" title="执行当前步骤，遇到调用宏时进入子宏" hidden>单步</button>
+      <button data-role="macro-debug-over" data-icon="branch" title="单步跳过子宏，在下一步或子宏内的断点暂停" hidden>单步跳过</button>
       <button data-role="macro-stop" data-icon="stop" class="danger" hidden>停止</button>
     </div>
-    <div class="mc-canvas"><div class="mc-steps"></div></div>
+    <div class="mc-canvas">
+      <div data-role="macro-debug-stack" hidden></div>
+      <div class="mc-steps"></div>
+    </div>
     <section class="mc-console" aria-label="运行记录">
       <div class="mc-prompt"></div>
       <button data-role="macro-status" data-state="idle" aria-expanded="false"></button>

@@ -125,6 +125,7 @@ impl Flow {
     pub(super) fn drive(
         &self,
         node: &Node,
+        children: &super::calls::Children,
         variables: &mut Variables,
         mut debug: Option<&mut super::debug::Clock>,
         dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, String>,
@@ -186,7 +187,7 @@ impl Flow {
                     if !self.item_as.is_empty() {
                         local.insert(self.item_as.clone(), value);
                     }
-                    let control = walk(body, &mut local, debug.as_deref_mut(), dispatch)?;
+                    let control = walk(body, children, &mut local, debug.as_deref_mut(), dispatch)?;
                     if control == Control::Next
                         && let Some(path) = self.feedback.get(&branch).filter(|s| !s.is_empty())
                     {

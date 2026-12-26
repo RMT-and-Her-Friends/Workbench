@@ -70,18 +70,18 @@ function field(key,title,input,hint,kind='variable'){
 function literal(text){
   try{return JSON.parse(text)}catch{return text}
 }
-function valueField(n,key,title,edit,list){
+function valueField(n,key,title,edit,list,kind=n.kind){
   const input=h('input'),toggle=h('button','mf-bind',icon('code'))
   const returning=n.kind==='return'
   const text=n.op==='append'
   const hint=text?'按原文追加':numeric(n.op)?'输入数字或绑定数值变量':'可输入数字、true、false、null、JSON 或普通文本。用双引号保留数字形式的文本。'
-  const row=field(key,title,input,hint,n.kind)
+  const row=field(key,title,input,hint,kind)
   toggle.type='button'
-  toggle.dataset.role=key==='value'?n.kind+'-bind':'variable-expected-bind'
+  toggle.dataset.role=key==='value'?kind+'-bind':'variable-expected-bind'
   toggle.dataset.bind=key
   row.append(toggle)
   let bound=binding(n[key])
-  let fixed=bound?(returning?null:text?'':0):n[key]
+  let fixed=bound?(returning||kind==='call'?null:text?'':0):n[key]
   let reference=bound?n[key].$var:''
   function render(){
     toggle.ariaPressed=String(bound)
@@ -89,7 +89,7 @@ function valueField(n,key,title,edit,list){
     toggle.ariaLabel=title+' · '+toggle.title
     if(bound){
       input.setAttribute('list',list.id)
-      input.placeholder='选择或输入变量路径'
+      input.placeholder='变量路径，如 参数.次数'
       input.value=reference
     }else{
       input.removeAttribute('list')
@@ -118,6 +118,101 @@ export function returnEditor(n,edit){
   const list=h('datalist')
   list.id='mc-vars-'+n.id
   return h('div','mf-grid',list,valueField(n,'value','返回值',edit,list))
+}
+
+// Duplicate or empty keys cannot be represented in a JSON object. Keep the
+// in-progress rows across editor redraws and only commit unambiguous names.
+function callRows(n){
+  if(Array.isArray(n.drafts?.call))return n.drafts.call
+  return Object.entries(n.args).map(([name,value])=>({name,value}))
+}
+function argumentIssue(rows){
+  const seen=new Set()
+  for(const {name} of rows){
+    if(!name)return '请填写参数名'
+    if(!validName(name))return '参数名不能包含点号、控制字符或首尾空格'
+    if(seen.has(name))return '参数名重复 · '+name
+    seen.add(name)
+  }
+  return ''
+}
+export function callIssue(n,targets){
+  if(!n.macroId)return targets.size?'请选择要调用的宏':'请先创建另一个宏'
+  if(!targets.has(n.macroId))return '目标宏不可用，请重新选择'
+  const rows=callRows(n)
+  const error=argumentIssue(rows)
+  if(error)return error
+  for(const {name,value} of rows){
+    const issue=valueIssue(value)
+    if(issue)return name+' · '+issue
+  }
+  return ''
+}
+
+export function callEditor(n,targets,edit){
+  const target=h('select'),list=h('datalist'),args=h('div','mc-call-args')
+  const add=h('button','',icon('plus'),'添加参数'),error=h('div','mf-error')
+  list.id='mc-vars-'+n.id
+  if(!targets.has(n.macroId)){
+    const hint=n.macroId?'目标宏不可用':targets.size?'请选择要调用的宏':'请先创建另一个宏'
+    target.add(new Option(hint,''))
+    target.options[0].disabled=true
+  }
+  for(const [id,path] of targets)target.add(new Option(path,id))
+  target.value=targets.has(n.macroId)?n.macroId:''
+  target.disabled=!targets.size
+  target.title=targets.get(n.macroId)||n.macroId
+  target.oninput=target.onchange=()=>{
+    if(!target.value||target.value===n.macroId)return
+    n.macroId=target.value
+    target.title=targets.get(n.macroId)
+    edit()
+  }
+  const rows=callRows(n)
+  function update(){
+    error.textContent=argumentIssue(rows)
+    if(error.textContent)n.drafts={...n.drafts,call:rows}
+    else{
+      if(n.drafts){
+        delete n.drafts.call
+        if(!Object.keys(n.drafts).length)delete n.drafts
+      }
+      n.args=Object.fromEntries(rows.map(row=>[row.name,row.value]))
+    }
+    edit()
+  }
+  function append(row){
+    const name=h('input'),remove=h('button','',icon('trash'))
+    name.value=row.name
+    name.placeholder='如 次数'
+    name.oninput=()=>{row.name=name.value.trim();update()}
+    remove.type='button'
+    remove.dataset.role='call-remove'
+    remove.ariaLabel=remove.title='删除参数'
+    const line=h('div','mc-call-row',field('name','参数名',name,null,'call'),
+      valueField(row,'value','值',update,list,'call'),remove)
+    remove.onclick=()=>{
+      rows.splice(rows.indexOf(row),1)
+      line.remove()
+      update()
+    }
+    args.append(line)
+    return name
+  }
+  rows.forEach(append)
+  error.textContent=argumentIssue(rows)
+  add.type='button'
+  add.dataset.role='call-add'
+  add.onclick=()=>{
+    let i=1
+    while(rows.some(row=>row.name==='参数'+i))i++
+    const row={name:'参数'+i,value:null}
+    rows.push(row)
+    append(row).select()
+    update()
+  }
+  const hint=h('small','','子宏结束后继续执行。传入「次数」时，在子宏中绑定「参数.次数」即可读取。')
+  return h('div','mc-call',field('target','目标宏',target,null,'call'),list,args,error,add,hint)
 }
 
 export function variableEditor(n,edit,refresh){

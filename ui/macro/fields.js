@@ -243,7 +243,7 @@ export function fields(step, spec, onChange, pickers={}) {
       if (bound) {
         control.setAttribute('list',list.id)
         control.value = reference
-        control.placeholder = '选择变量或输入 变量名.字段'
+        control.placeholder = '变量路径，如 参数.次数'
       } else if (control.tagName === 'SELECT') {
         const items = choices ?? [true,false]
         control.add(new Option(required ? '请选择' : '使用默认值',''))

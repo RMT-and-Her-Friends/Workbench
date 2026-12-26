@@ -5,6 +5,7 @@ use crate::{
     mcp::Entry,
     tool_executor::{Approval, Grants, Origin, Step, ToolSession},
 };
+mod calls;
 mod debug;
 mod flow;
 mod variables;
@@ -42,6 +43,7 @@ struct Node {
     rename_all_fields = "camelCase"
 )]
 enum Action {
+    Call(calls::Invocation),
     Break,
     Continue,
     Return {
@@ -122,35 +124,25 @@ pub struct Engine {
     pub cancelled: Arc<AtomicBool>,
     pub shared: Arc<Shared>,
     nodes: Vec<Node>,
+    children: calls::Children,
     entries: Vec<Entry>,
     list: Option<usize>,
 }
 
 impl Engine {
     pub fn new(steps: &Value, entries: Vec<Entry>) -> Result<Self, String> {
-        let mut nodes: Vec<Node> =
-            serde_json::from_value(steps.clone()).map_err(|e| format!("宏步骤格式无效。{e}"))?;
-        if !nodes.iter().any(|n| !n.disabled) {
-            return Err("请先添加并启用步骤。".into());
-        }
         let list = entries.iter().position(|e| {
             e.spec["group"] == "desktop"
                 && e.spec["name"] == "list_windows"
                 && e.spec["blocked"] != true
         });
-        preflight(
-            &mut nodes,
-            &entries,
-            list,
-            &mut HashSet::new(),
-            &mut HashSet::new(),
-            false,
-        )?;
+        let nodes = checked_steps(steps, &entries, list, false)?;
         Ok(Self {
             approval: Arc::default(),
             cancelled: Arc::default(),
             shared: Arc::default(),
             nodes,
+            children: HashMap::new(),
             entries,
             list,
         })
@@ -163,9 +155,14 @@ impl Engine {
         let grants = Grants::default();
         let mut run = self.session(&report, &grants, &self.cancelled);
         let mut variables = Variables::new();
-        walk(&self.nodes, &mut variables, None, &mut |node, step| {
-            run.dispatch(node, step)
-        })?;
+        walk(
+            &self.nodes,
+            &self.children,
+            &mut variables,
+            None,
+            &mut |node, step| run.dispatch(node, step),
+        )
+        .map_err(|error| run.child_error(error))?;
         run.tools.check()?;
         Ok((variables, run.returned))
     }
@@ -185,10 +182,38 @@ impl Engine {
             windows: None,
             debugging: false,
             returned: None,
+            children: &self.children,
+            stack: Vec::new(),
             shared: &self.shared,
             stop,
         }
     }
+}
+
+fn checked_steps(
+    steps: &Value,
+    entries: &[Entry],
+    list: Option<usize>,
+    child: bool,
+) -> Result<Vec<Node>, String> {
+    let mut nodes: Vec<Node> =
+        serde_json::from_value(steps.clone()).map_err(|e| format!("宏步骤格式无效。{e}"))?;
+    if !nodes.iter().any(|n| !n.disabled) {
+        return Err("请先添加并启用步骤。".into());
+    }
+    let mut available = HashSet::new();
+    if child {
+        available.insert("参数".to_owned());
+    }
+    preflight(
+        &mut nodes,
+        entries,
+        list,
+        &mut HashSet::new(),
+        &mut available,
+        false,
+    )?;
+    Ok(nodes)
 }
 
 // A monitor is exactly one explicitly offered read-only tool. Use the same
@@ -363,6 +388,7 @@ fn preflight(
         let check = |path: &str| check_path(variables, path);
         node.shared_inputs = node.action.shared_inputs();
         match &mut node.action {
+            Action::Call(call) => call.validate(variables)?,
             Action::Break | Action::Continue => {
                 if !in_loop {
                     return Err("「跳出循环」和「继续循环」只能放在循环内部。".into());
@@ -612,6 +638,8 @@ fn select_window(list: &Value, title: &str) -> Result<Value, String> {
 }
 
 struct Run<'a> {
+    children: &'a calls::Children,
+    stack: Vec<calls::Frame>,
     tools: ToolSession<'a>,
     entries: &'a [Entry],
     list: Option<usize>,
@@ -626,6 +654,8 @@ struct Run<'a> {
 
 #[derive(Serialize, Deserialize)]
 enum StepData {
+    Enter(Result<Option<String>, String>),
+    Leave,
     Jump,
     Return(Result<Value, String>),
     Inspect(debug::Snapshot, bool),
@@ -652,6 +682,7 @@ pub fn return_preview(value: &Value) -> String {
 // window identities, grant permissions or call a preflighted tool.
 fn walk(
     nodes: &[Node],
+    children: &calls::Children,
     variables: &mut Variables,
     mut debug: Option<&mut debug::Clock>,
     dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, String>,
@@ -663,6 +694,9 @@ fn walk(
         node.load_shared(variables, dispatch)?;
         let resolve = |path: &str| lookup(variables, path).map(|v| Some(v.clone()));
         match &node.action {
+            Action::Call(call) => {
+                call.execute(node, children, variables, debug.as_deref_mut(), dispatch)?
+            }
             Action::Break | Action::Continue => {
                 dispatch(node, StepData::Jump)?;
                 return Ok(if matches!(node.action, Action::Break) {
@@ -701,6 +735,7 @@ fn walk(
                 let mut branch = variables.clone();
                 let control = walk(
                     if matched { then } else { otherwise },
+                    children,
                     &mut branch,
                     debug.as_deref_mut(),
                     dispatch,
@@ -717,7 +752,8 @@ fn walk(
                 }
             }
             Action::Flow(flow) => {
-                let control = flow.drive(node, variables, debug.as_deref_mut(), dispatch)?;
+                let control =
+                    flow.drive(node, children, variables, debug.as_deref_mut(), dispatch)?;
                 if control != Control::Next {
                     return Ok(control);
                 }
@@ -737,10 +773,17 @@ fn walk(
 impl Run<'_> {
     fn dispatch(&mut self, node: &Node, data: StepData) -> Result<Value, String> {
         self.tools.check()?;
+        if self.returned.is_some() && !matches!(data, StepData::Leave) {
+            return Err("宏已返回，不能继续执行步骤。".into());
+        }
         if matches!(data, StepData::Load) {
             return self.shared.load(&node.shared_inputs);
         }
+        if let Action::Call(call) = &node.action {
+            return self.invoke_child(node, call, data);
+        }
         let report = self.report;
+        let stack = calls::stack_value(&self.stack);
         let arguments = if self.debugging {
             match (&node.action, &data) {
                 (Action::If { .. }, StepData::Branch(_, args))
@@ -760,6 +803,9 @@ impl Run<'_> {
         let debugging = self.debugging;
         let emit = |mut event: Value| {
             event["nodeId"] = json!(node.id);
+            if let Some(stack) = &stack {
+                event["stack"] = stack.clone();
+            }
             if debugging {
                 // Start after approval. An implicit window lookup and the
                 // action itself have separate sequence numbers and timings.

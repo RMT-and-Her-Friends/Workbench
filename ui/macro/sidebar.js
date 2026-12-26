@@ -76,7 +76,7 @@ function editValue(title,path,preview,apply,remove=false){
   if(path&&!remove)input.select()
 }
 
-export function macroSidebar({categories,symbol,output,branches}){
+export function macroSidebar({categories,symbol,output,branches,stepTitle}){
   const actions=find('#ms-actions'),vars=find('#ms-vars'),search=role('macro-search')
   const results=find('.ms-results'),target=find('.ms-target')
   const folded=new Set()
@@ -316,7 +316,7 @@ export function macroSidebar({categories,symbol,output,branches}){
         if(step.disabled)continue
         const order=prefix+(index+1)
         const variable=step.kind==='variable'
-        const title=order+' · '+(variable?'变量操作':step.title||step.rawName)
+        const title=order+' · '+stepTitle(step)
         if(variable&&step.op!=='delete'){
           const value=output(step)
           if(value.name)for(const path of suggestions([value]))named[step.scope].add(path)
@@ -328,14 +328,16 @@ export function macroSidebar({categories,symbol,output,branches}){
     }
     if(steps&&!debugging)visit(steps)
     const panel=document.createDocumentFragment()
-    if(!debugging)panel.append(h('p','ms-hint',allowed?'点击路径填入当前参数':'点击路径复制，或先选中变量输入框'))
+    if(!debugging)panel.append(h('p','ms-hint',allowed?'点击路径填入，或手动输入「参数.名称」读取调用方传入的值。':'点击路径复制，或先选中变量输入框'))
     const section=(title,...nodes)=>h('div','ms-scope',h('h3','',title),...nodes)
     const local=section('局部变量'),macro=section('宏变量'),results=section('动作结果')
     if(snapshot&&!allowed){
-      values.replaceChildren(h('p','ms-hint',finished?'调试结束时的变量':'当前变量'),local,macro)
+      const owner=snapshot.stack?.at(-1)?.name
+      values.replaceChildren(h('p','ms-hint',(finished?'调试结束时的变量':'当前变量')+(owner?' · '+owner:'')),local,macro)
       for(const [path,preview] of Object.entries(snapshot.variables||{})){
         const scope=path.startsWith('局部.')?'local':path.startsWith('宏.')?'macro':null
-        if(!scope)results.append(h('div','ms-value',h('strong','',path),h('pre','',preview)))
+        if(path==='参数'&&owner)values.firstChild.after(section('传入参数',h('div','ms-value',h('pre','',preview))))
+        else if(!scope)results.append(h('div','ms-value',h('strong','',path),h('pre','',preview)))
         else{
           named[scope].delete(path)
           ;(scope==='local'?local:macro).append(valueRow(path,preview,scope,false))

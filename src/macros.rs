@@ -49,6 +49,7 @@ fn step_valid(node: &Value, ids: &mut std::collections::HashSet<String>) -> Resu
     }
     match node["kind"].as_str() {
         Some("break" | "continue" | "return") => {}
+        Some("call") if node["macroId"].is_string() && node["args"].is_object() => {}
         Some("variable")
             if node["name"].is_string() && node["scope"].is_string() && node["op"].is_string() => {}
         Some("tool" | "flow")
@@ -332,28 +333,22 @@ impl Manager {
                     return Err("触发已取消或过期。".into());
                 }
                 let entries = registry.macro_entries();
-                let steps = if picker {
+                let mut engine = if picker {
                     let spec = &entries
                         .iter()
                         .find(|e| e.spec["name"] == "list_windows" && e.spec["group"] == "desktop")
                         .ok_or("未找到可用的列出窗口工具。")?
                         .spec;
-                    json!([{"kind":"tool","id":"windows","plugin":spec["plugin"],"server":spec["server"],"rawName":"list_windows","definition":spec["definition"],"args":{},"title":"列出窗口"}])
+                    let steps = json!([{"kind":"tool","id":"windows","plugin":spec["plugin"],"server":spec["server"],"rawName":"list_windows","definition":spec["definition"],"args":{},"title":"列出窗口"}]);
+                    Engine::new(&steps, entries)?
                 } else {
-                    let mut data = access(
+                    let data = access(
                         root,
                         Some(params["revision"].as_str().ok_or(CONFLICT)?),
                         None,
                     )?;
-                    let item = data["library"]["items"]
-                        .as_array_mut()
-                        .unwrap()
-                        .iter_mut()
-                        .find(|it| it["kind"] == "macro" && it["id"] == params["macroId"])
-                        .ok_or("宏不存在，请检查宏库。")?;
-                    item["steps"].take()
+                    Engine::from_library(&data["library"], key(&params["macroId"])?, entries)?
                 };
-                let mut engine = Engine::new(&steps, entries)?;
                 engine.shared = self.shared.clone();
                 let debug = (!picker && params.get("trigger").is_none() && params["debug"] == true)
                     .then(Arc::<Debugger>::default);

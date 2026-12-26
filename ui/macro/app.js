@@ -1,12 +1,13 @@
 import {h,icon} from '../dom.js'
 import {request,runtimeEvents} from '../protocol.js'
 import {role,find,detail,confirmAction,notify,tool} from '../ai/controls.js'
-import {editor,button,dialog,setCatalog,validate,macroTools} from './steps.js'
+import {editor,button,dialog,setCatalog,validate,macroTools,callSnapshot} from './steps.js'
 import {editTriggers} from './triggers.js'
 import {side,openSide,sideContext,selectPanel,revealGroup,dismissOverlay} from '../views/sidebars.js'
 
 const tree=find('.ml-tree'),canvas=find('.mc-canvas'),steps=find('.mc-steps')
 const status=role('macro-status'),prompt=find('.mc-prompt'),log=find('.mc-log')
+const stackBar=role('macro-debug-stack')
 const visible=()=>document.body.classList.contains('macro-mode')
 let uuid,edit,library,revision,active,picker,isClosing
 const folded=new Set(),jobs=new Map(),records=new WeakMap(),rowsByItem=new Map()
@@ -118,7 +119,7 @@ function autoRun({id,macroId,triggerId}){
     notify('宏库尚未保存，已跳过本次触发。')
     return
   }
-  const invalid=validate(item.steps)
+  const invalid=validate(item.steps,callTargets(item))
   if(invalid){
     notify(item.name+' · '+invalid.msg)
     if(visible()&&active===item)edit.reveal(invalid.node)
@@ -212,8 +213,11 @@ function actions(){
   const blocked=!run?.debug||run.stopping||run.approval||run.pending
   role('macro-debug-pause').hidden=!run?.debug||paused(run)
   role('macro-debug-pause').disabled=!!blocked||run.debug.state!=='running'
-  for(const name of ['macro-debug-continue','macro-debug-step']){
-    role(name).hidden=!paused(run)
+  const calling=paused(run)&&(run.debug.stack?.length?childStep(run,run.debug)?.kind:
+    steps.querySelector('[data-debug-paused]')?.dataset.kind)==='call'
+  role('macro-debug-step').lastChild.textContent=calling?'单步进入':'单步'
+  for(const name of ['macro-debug-continue','macro-debug-step','macro-debug-over']){
+    role(name).hidden=!paused(run)||name==='macro-debug-over'&&!calling
     role(name).disabled=!!blocked
   }
   role('macro-stop').hidden=!busy
@@ -237,10 +241,17 @@ async function loadLibrary(){
 }
 
 function parent(id){return library.items.find(i=>i.id===id)}
-function path(item){
+function path(item,lookup=parent){
   const names=[]
-  for(let cur=item;cur;cur=parent(cur.parent))names.unshift(cur.name)
+  for(let cur=item;cur;cur=lookup(cur.parent))names.unshift(cur.name)
   return names
+}
+function callTargets(item){
+  const index=new Map(library.items.map(m=>[m.id,m])),targets=new Map()
+  for(const m of library.items){
+    if(m.kind==='macro'&&m!==item)targets.set(m.id,path(m,id=>index.get(id)).join(' / '))
+  }
+  return targets
 }
 const siblings=id=>library.items.filter(i=>(i.parent??null)===id)
 function select(item,open=false){
@@ -397,7 +408,7 @@ function render(){
     renameBtn.append(icon('pen'))
     title.append(h('small','',['宏库',...crumbs].join(' / ')),renameBtn)
   }else title.append(h('strong','','宏库'))
-  if(active?.kind==='macro')steps.replaceChildren(edit.section(active.steps))
+  if(active?.kind==='macro')steps.replaceChildren(edit.section(active.steps,callTargets(active)))
   else steps.replaceChildren(h('div','mc-empty',icon('macro'),
     h('h3','',active?'在此文件夹中创建宏':'创建第一个宏'),
     h('p','','把常用动作按顺序组合，随时在本机运行。'),
@@ -459,14 +470,41 @@ function permission(job){
   const once=button('macro-once','允许一次',()=>decide('once'))
   once.className='primary'
   buttons.append(once)
-  prompt.replaceChildren(h('strong','',job.item.name+' · 请确认操作 · '+step.name),
+  prompt.replaceChildren(h('strong','',stackPath(job,data.stack)+' · 请确认操作 · '+step.name),
     h('pre','',[step.input,preview].filter(Boolean).join('\n')),buttons)
 }
-function showStep({nodeId,step,result},scroll,debug){
-  const target=steps.querySelector('[data-node-id="'+nodeId+'"]')
-  const implicit=step.name==='list_windows'&&target&&target.dataset.action!=='list_windows'
+function stackPath(job,stack=[]){
+  return [job.item.name,...stack.map(frame=>frame.name)].join(' › ')
+}
+function childStep(job,{stack,nodeId}){
+  return job.children?.get(stack?.at(-1)?.macroId)?.get(nodeId)
+}
+function showStack(job){
+  const current=paused(job)?job.debug:job?.current
+  if(!current?.stack?.length||job.state){
+    if(!stackBar.hidden){
+      stackBar.hidden=true
+      stackBar.replaceChildren()
+      stackBar.title=''
+    }
+    return
+  }
+  stackBar.hidden=false
+  const path=stackPath(job,current.stack)
+  const child=childStep(job,current)
+  const label=child?[child.order,child.title,child.summary].filter(Boolean).join(' · '):current.step?.name
+  stackBar.title=[path,label].filter(Boolean).join('\n')
+  stackBar.replaceChildren(h('div','',path),h('div','',label))
+}
+function showStep({nodeId,step,result,stack,child},scroll,debug){
+  // A child can reuse any node ID in the parent. Only the outermost call
+  // has a corresponding card in this editor.
+  const nested=stack?.length
+  const target=steps.querySelector('[data-node-id="'+(nested?stack[0].callId:nodeId)+'"]')
+  const info=nested?child:target?.dataset
+  const implicit=step.name==='list_windows'&&info&&info.action!=='list_windows'
   if(target){
-    target.dataset.state=step.state
+    if(!nested)target.dataset.state=step.state
     if(scroll&&!['success','error','denied'].includes(step.state))target.scrollIntoView({block:'nearest'})
   }
   let row=log.querySelector('[data-seq="'+step.seq+'"]')
@@ -476,10 +514,13 @@ function showStep({nodeId,step,result},scroll,debug){
     log.append(row)
   }
   row.dataset.state=step.state
-  const title=target?.dataset.action==='variable'&&step.output&&['running','success'].includes(step.state)?step.output:step.name==='list_windows'?'列出窗口':
-    target&&step.name===target.dataset.probeName?target.dataset.probeTitle:target?.querySelector('strong')?.textContent||step.name
+  const name=info?.action==='variable'&&step.output&&['running','success'].includes(step.state)?step.output:step.name==='list_windows'?'列出窗口':
+    info&&step.name===info.probeName?info.probeTitle:(nested?child?.title:target?.querySelector('strong')?.textContent)||step.name
+  const call=step.name==='call'&&['running','success'].includes(step.state)
+  const label=call?name+' · '+step.output:name
+  const title=nested?[...stack.map(frame=>frame.name),label].join(' › '):label
   const text=({approval:'等待授权',running:'执行中',success:'已完成',denied:'已拒绝',error:'失败',stopped:'已停止'})[step.state]||'准备执行'
-  const elapsed=debug&&step.elapsedMs!=null?' · '+step.elapsedMs+' ms':''
+  const elapsed=debug&&step.state!=='running'&&step.elapsedMs!=null?' · '+step.elapsedMs+' ms':''
   row.replaceChildren(h('div','',h('span','',step.seq+'  '+title),h('small','',text+elapsed)))
   if(debug){
     if(step.arguments!=null)row.append(h('pre','',h('span','','参数　'),step.arguments))
@@ -488,20 +529,21 @@ function showStep({nodeId,step,result},scroll,debug){
       row.append(h('pre','',h('span','','分支　'),step.output+' → '+branch))
     }
   }
-  const output=implicit?step.output:result??step.output
+  const output=call?result:implicit?step.output:result??step.output
   if(output!=null && output!==''){
     const value=h('span','',String(output))
     value.dataset.role='macro-result'
-    const returned=step.name==='return'&&step.state==='success'
+    const returned=(call||step.name==='return')&&step.state==='success'
     row.append(h('pre','',returned?h('span','','返回值　'):debug?h('span','','结果　'):null,value))
   }
   return title+' · '+text
 }
 function highlight(job){
+  showStack(job)
   const old=steps.querySelector('[data-debug-paused]')
   if(old)delete old.dataset.debugPaused
   if(!paused(job))return
-  const target=steps.querySelector('[data-node-id="'+job.debug.nodeId+'"]')
+  const target=steps.querySelector('[data-node-id="'+(job.debug.stack?.[0]?.callId||job.debug.nodeId)+'"]')
   if(!target)return
   target.dataset.debugPaused='true'
   if(visible())target.querySelector('.mc-head').scrollIntoView({block:'nearest'})
@@ -514,7 +556,8 @@ function showStatus(job,summary){
   if(paused(job)){
     const reason=({entry:'调试开始',step:'单步完成',pause:'调试暂停',breakpoint:'命中断点'})[job.debug.reason]||'调试暂停'
     const card=steps.querySelector('[data-debug-paused]')
-    const next=card?card.querySelector('.mc-seq').textContent+' · '+card.querySelector('strong').textContent:'下一步'
+    const child=childStep(job,job.debug)
+    const next=child?child.order+' · '+child.title:card?card.querySelector('.mc-seq').textContent+' · '+card.querySelector('strong').textContent:'下一步'
     return setState('paused',reason+' · 待执行 '+next+'　'+job.shortcut)
   }
   if(!job.approval&&job.pending==='pause')return setState('running','将在下一步前暂停　'+job.shortcut)
@@ -585,7 +628,9 @@ function update(data){
     refreshJobs(job)
   }
   if(job.pick)return
-  job.events.set(step.seq,{nodeId,step,result})
+  const event={nodeId,step,result,stack:data.stack,child:childStep(job,data)}
+  job.current=event
+  job.events.set(step.seq,event)
   // Each iteration has its own sequence number, even for the same card.
   if(job.events.size>logLimit){
     job.events.delete(job.events.keys().next().value)
@@ -593,7 +638,8 @@ function update(data){
     job.truncated=true
   }
   if(job.item===active){
-    job.summary=showStep(data,true,job.debug)
+    showStack(job)
+    job.summary=showStep(event,true,job.debug)
     showStatus(job,job.summary)
     log.scrollTop=log.scrollHeight
   }
@@ -614,6 +660,8 @@ function complete(job,error,stopped=false,{ms,returned,returnValue}={}){
     }
     job.expanded=!!job.events.size
     job.state=stopped?'stopped':error?'error':'success'
+    delete job.children
+    delete job.current
     const result=returned?'已返回 '+returnValue+' · ':''
     job.message=(stopped?'已停止':error||'运行完成 · '+result+ms+' ms')+(job.truncated?' · 仅保留最近 '+logLimit+' 条记录':'')
     if(job.trigger&&error&&!stopped&&(!visible()||job.item!==active))notify(job.item.name+' · '+error)
@@ -664,6 +712,7 @@ function start(pick=false,item=active,trigger=null,debug=false){
     if(!pick){
       if(!await persist())return complete(job,saveError)
       if(job.stopping)return complete(job,null,true)
+      job.children=callSnapshot(item,parent,callTargets(item))
     }
     job.started=true
     await request(pick?'macro.windows':'macro.run',{id:job.id,revision,macroId:item?.id,trigger:trigger?.id,debug:debug||undefined})
@@ -720,7 +769,7 @@ export function initMacros(config){
   role('macro-folder').onclick=()=>create('folder')
   function run(debug){
     if(running()||active?.kind!=='macro')return
-    const error=validate(active.steps)
+    const error=validate(active.steps,callTargets(active))
     if(error){
       edit.reveal(error.node)
       notify(error.msg)
@@ -730,7 +779,7 @@ export function initMacros(config){
   }
   role('macro-run').onclick=()=>run(false)
   role('macro-debug').onclick=()=>run(true)
-  for(const action of ['pause','continue','step'])role('macro-debug-'+action).onclick=()=>debugControl(action)
+  for(const action of ['pause','continue','step','over'])role('macro-debug-'+action).onclick=()=>debugControl(action)
   role('macro-save').onclick=persist
   role('macro-stop').onclick=()=>stop(running())
   status.onclick=()=>{

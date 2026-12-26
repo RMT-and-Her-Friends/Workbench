@@ -24,7 +24,8 @@ body:not(.macro-mode) #macro-workspace,
 .mc-toolbar .i-pause,[data-role=macro-status] .i-pause {stroke-width:3}
 @media(max-width:880px),(min-width:1041px) and (max-width:1170px) {
   #macro-workspace .mc-toolbar {gap:4px}
-  .mc-toolbar :is([data-role=macro-save],[data-role=macro-triggers]) .icon {display:none}
+  .mc-toolbar :is([data-role=macro-save],[data-role=macro-triggers],[data-role^=macro-debug-]) .icon {display:none}
+  .mc-toolbar :is([data-role^=macro-debug-],[data-role=macro-stop]) {min-width:0;padding-inline:8px}
 }
 [data-role=macro-live] {color:var(--accent);background:#8bdbbf11;margin-right:12px}
 .ml-row {display:flex;align-items:center}
@@ -55,6 +56,10 @@ body:not(.macro-mode) #macro-workspace,
 [data-role=macro-save] {font-size:13px;color:var(--soft);gap:5px}
 [data-role=macro-save] .icon {width:15px}
 .mc-canvas {overflow:auto;min-height:0}
+.mc-canvas:has([data-role=macro-debug-stack]:not([hidden])) {scroll-padding-top:68px}
+[data-role=macro-debug-stack] {width:var(--mc-width);margin:auto;position:sticky;top:0;z-index:1;padding:9px 0;background:var(--bg);border-bottom:1px solid var(--line);font-size:13px;color:var(--accent);user-select:text}
+[data-role=macro-debug-stack] div {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+[data-role=macro-debug-stack] div+div {font-size:12px;color:var(--soft);margin-top:3px}
 .mc-steps {padding:22px 0 70px}
 .mc-list {display:flex;flex-direction:column;gap:8px;min-width:0}
 .mc-card {border:1px solid var(--line);background:#ffffff04;border-radius:12px;scroll-margin-block:16px}
@@ -92,6 +97,23 @@ body:not(.macro-mode) #macro-workspace,
 .mc-output input {width:100%}
 .mc-output small {margin-left:auto;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mc-output input:focus,.mc-if :is(input,select):focus {border-color:var(--accent)}
+.mc-call,.mc-call-args {display:grid;gap:7px;grid-template-columns:minmax(0,1fr)}
+.mc-call-args:empty {display:none}
+.mc-call .mf-error {grid-column:auto}
+.mc-call-row {display:grid;align-items:start;grid-template-columns:minmax(0,2fr) minmax(0,3fr) 26px;gap:8px}
+.mc-call .mf-field {grid-template-columns:86px minmax(0,1fr)}
+.mc-call-row .mf-field:first-child {grid-template-columns:45px minmax(0,1fr)}
+.mc-call-row .mf-field:nth-child(2) {grid-template-columns:33px minmax(0,1fr) 26px}
+.mc-call small {font-size:12px;color:var(--muted)}
+.mc-call [data-role^=call-]:is(button) {height:29px;padding:0 5px;font-size:12px;justify-self:start}
+.mc-call button .icon {width:15px}
+[data-role=call-add] {color:var(--accent)}
+[data-role=call-remove]:hover {color:#ffa49c}
+@container (max-width:420px) {
+  .mc-call-row {grid-template-columns:minmax(0,1fr) 26px}
+  .mc-call-row .mf-field:nth-child(2) {grid-template-columns:45px minmax(0,1fr) 26px;grid-column:1/-1}
+  .mc-call-row [data-role=call-remove] {grid-area:1/2}
+}
 .mc-probe {margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
 .mc-flow-options {margin-top:10px;border-top:1px solid var(--line);font-size:12px;color:var(--soft)}
 .mc-flow-options summary {display:flex;align-items:center;gap:6px;padding-top:9px;cursor:pointer}

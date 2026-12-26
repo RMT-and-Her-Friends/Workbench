@@ -99,12 +99,19 @@ function policySelect(plugin,item) {
 
 // A macro uses the same persistent tool policies without changing which
 // tools are selected for chat. Only show dependencies of its actual steps.
-export function macroPolicies(steps) {
+export function macroPolicies(steps,items) {
   const used = new Set()
+  const macros = new Map(items.filter(m=>m.kind==='macro').map(m=>[m.id,m.steps]))
+  const pending = new Set([steps])
   const tools = [...catalog.values()]
   function visit(nodes) {
     for (const n of nodes) {
       if (n.disabled || n.kind === 'variable') continue
+      if (n.kind === 'call') {
+        const child = macros.get(n.macroId)
+        if (child) pending.add(child)
+        continue
+      }
       if (n.kind === 'if') { visit(n.then); visit(n.else); continue }
       if (n.kind === 'flow') {
         if (n.probe) visit([n.probe])
@@ -118,7 +125,7 @@ export function macroPolicies(steps) {
       used.add(spec)
     }
   }
-  visit(steps)
+  for (const list of pending) visit(list)
   return [...used].map(item => {
     const select = policySelect(pluginsByName.get(item.plugin),item)
     select.dataset.role = 'trigger-policy'

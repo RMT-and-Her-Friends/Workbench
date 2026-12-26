@@ -78,7 +78,7 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
     h('p','','调整后立即生效，适用于所有宏和对话。取消编辑不会撤销授权更改。'),policyRows)
   function refreshPolicies() {
     const probes = draft.filter(t=>t.kind==='poll' && t.enabled).map(t=>t.node)
-    const rows = macroPolicies([...probes,...item.steps])
+    const rows = macroPolicies([...probes,...item.steps],library.items)
     policyRows.replaceChildren(...rows)
     policies.hidden = !rows.length
   }

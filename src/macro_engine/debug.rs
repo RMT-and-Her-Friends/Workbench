@@ -109,6 +109,8 @@ impl Clock {
 #[derive(Default)]
 struct State {
     pause_id: u64,
+    depth: usize,
+    over: Option<usize>,
     pending: Option<&'static str>,
     resume: Option<mpsc::Sender<Command>>,
     editable: HashSet<String>,
@@ -140,10 +142,13 @@ impl Debugger {
                     .send(Command::Set(path.to_owned(), value.clone()))
                     .map_err(|_| STALE)?;
             }
-            Some(command @ ("continue" | "step")) if params["pauseId"] == state.pause_id => {
+            Some(command @ ("continue" | "step" | "over"))
+                if params["pauseId"] == state.pause_id =>
+            {
                 let resume = state.resume.take().ok_or(STALE)?;
                 state.editable.clear();
                 state.pending = (command == "step").then_some("step");
+                state.over = (command == "over").then_some(state.depth);
                 resume.send(Command::Resume).map_err(|_| STALE)?;
             }
             _ => return Err(STALE.into()),
@@ -161,6 +166,7 @@ impl Debugger {
         node: &Node,
         mut snapshot: Snapshot,
         internal: bool,
+        depth: usize,
         cancelled: &AtomicBool,
         notify: &impl Fn(Value) -> bool,
     ) -> Result<Value, String> {
@@ -175,8 +181,11 @@ impl Debugger {
                 .pending
                 .take()
                 .or_else(|| node.breakpoint.then_some("breakpoint"))
+                .or_else(|| state.over.filter(|limit| depth <= *limit).map(|_| "step"))
         };
         if let Some(reason) = reason {
+            state.depth = depth;
+            state.over = None;
             let (tx, rx) = mpsc::channel();
             state.resume = Some(tx);
             state.editable = snapshot
@@ -261,6 +270,7 @@ mod tests {
                     &node,
                     Snapshot::new(&Variables::new()),
                     internal,
+                    0,
                     &stop,
                     &notify,
                 )
@@ -288,6 +298,7 @@ mod tests {
             &node(),
             Snapshot::new(&Variables::new()),
             false,
+            0,
             &stop,
             &|event| {
                 assert_eq!(event["state"], "paused");
