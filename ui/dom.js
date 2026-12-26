@@ -8,6 +8,9 @@ export function h(tag, cls, ...children) {
 const paths = {
   macro:'M5 8a3 3 0 1 0 0-6 3 3 0 1 0 0 6Zm14 14a3 3 0 1 0 0-6 3 3 0 1 0 0 6ZM5 8v7a4 4 0 0 0 4 4h7M8 5h11v7m-4-4 4 4 4-4',
   play:'M6 4v16l13-8Z',
+  debug:'M9 7V5a3 3 0 0 1 6 0v2M6 8h12v7a6 6 0 0 1-12 0zM6 9 3 6m15 3 3-3M6 13H2m16 0h4M7 18l-4 2m14-2 4 2m-9-7v8',
+  pause:'M8 5v14M16 5v14',
+  step:'M5 5v14l10-7zM19 5v14',
   folder:'M2 6a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z',
   'folder-plus':'M2 6a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2ZM9 13h6m-3-3v6',
   plus:'M5 12h14M12 5v14',

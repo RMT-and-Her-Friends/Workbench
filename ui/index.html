@@ -87,7 +87,11 @@
       <div class="mc-title"></div>
       <button data-role="macro-triggers" data-icon="clock" hidden>触发器</button>
       <button data-role="macro-save" data-icon="check">已保存</button>
+      <button data-role="macro-debug" data-icon="debug" title="调试会实际执行动作。点击步骤左侧圆点设置断点，没有断点时从第一步暂停。" hidden>调试</button>
       <button data-role="macro-run" data-icon="play" class="primary">运行</button>
+      <button data-role="macro-debug-pause" data-icon="pause" title="在下一步执行前暂停" hidden>暂停</button>
+      <button data-role="macro-debug-continue" data-icon="play" class="primary" title="继续运行到下一个断点或结束" hidden>继续</button>
+      <button data-role="macro-debug-step" data-icon="step" title="执行当前步骤，在下一步前暂停" hidden>单步</button>
       <button data-role="macro-stop" data-icon="stop" class="danger" hidden>停止</button>
     </div>
     <div class="mc-canvas"><div class="mc-steps"></div></div>

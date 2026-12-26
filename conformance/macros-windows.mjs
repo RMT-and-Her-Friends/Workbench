@@ -37,6 +37,7 @@ const typing=macro('后台输入与等待',[
   {...key('K'),disabled:true},key('Enter')
 ])
 const cancel=macro('停止时释放按键',[key('J',4800),key('K')])
+const debugInput=macro('调试暂停与释放',[key('H',1200),key('K')])
 const background=macro('后台计算',[
   tool('basic','wait','等待',{milliseconds:1700}),
   tool('basic','calculate','计算',{expression:'27 * 31'})
@@ -62,7 +63,7 @@ async function prepare() {
   const id=randomUUID(),now=Date.now()
   await put(path.join(chats,id+'.json'),{id,created:now,updated:now,title:'图像识别与窗口操作',
     messages:[{role:'user',content:'如何在窗口里查找图标？'}]})
-  await put(library,{version:1,items:[typing,miss,cancel,background]})
+  await put(library,{version:1,items:[typing,miss,cancel,background,debugInput]})
 }
 
 async function receiver() {
@@ -344,6 +345,27 @@ async function run(item,stop=false) {
   throw Error('Macro timeout '+item.name)
 }
 
+async function debugRelease(){
+  await click(debugInput.name,'[data-macro-id="'+debugInput.id+'"]')
+  await click('macro-debug')
+  await click('macro-debug-continue')
+  await click('macro-once') // Resolve the window.
+  await app.main.wait(el('.mc-prompt')+'.textContent.includes("后台 · window_message")')
+  assert.ok(await ui(el('.mc-prompt')+'.textContent.includes('+JSON.stringify(title)+')'))
+  await click('macro-once')
+  await until('H pressed',()=>signal(256,72))
+  await click('macro-debug-pause')
+  await app.main.wait(status+'.dataset.state==="paused"')
+  await until('H released before debugging the next step',()=>signal(257,72),1000)
+  assert.ok(!signal(256,75))
+  assert.equal(await ui('document.querySelector("[data-debug-paused=true]").dataset.nodeId'),debugInput.steps[1].id)
+  await shot('debug')
+  await click('macro-stop')
+  await app.main.wait(status+'.dataset.state==="stopped"')
+  assert.ok(!signal(256,75))
+  console.log('PASS debug approval and pause after background H release, stop before K')
+}
+
 try {
   await prepare()
   await start()
@@ -388,6 +410,7 @@ try {
   assert.ok(!existsSync(path.join(home,'ai','settings.json')))
   await shot('stopped')
   console.log('PASS Stop, key released within '+delay+'ms, no subsequent input or focus change')
+  await debugRelease()
 } catch (error) {
   if(app) {
     console.error('Macro status:',await ui(status+'?.textContent').catch(()=>null))

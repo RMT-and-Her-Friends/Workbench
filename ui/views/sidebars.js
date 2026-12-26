@@ -43,10 +43,11 @@ export function sideContext(next){
   for(const tab of tabs)tab.hidden=!!tab.dataset.sideFor&&tab.dataset.sideFor!==context
   selectPanel(controlled(tabs.find(tab=>!tab.hidden)).id)
 }
-export function openSide(open=true){
+export function openSide(open=true,temporary=false){
+  if(temporary&&narrow.matches)return
   if(side.hidden===!open && toggle.hasAttribute('aria-expanded'))return
   side.hidden=!open
-  if(!narrow.matches)remember('right',open)
+  if(!narrow.matches&&!temporary)remember('right',open)
   toggle.ariaExpanded=String(open)
   toggle.ariaLabel=toggle.title=open?'收起右侧栏':'展开右侧栏'
   if(!open)side.dispatchEvent(new Event('sideclose'))

@@ -178,6 +178,30 @@ async function external(){
   await calculations([])
   assert.deepEqual((await calls()).slice(3),['error','unknown','wait'].map(scenario=>({scenario,_flow:initial})))
   console.log('PASS interrupted an 8-second host wait without resuming the flow')
+
+  // Debugging uses the same permission and feedback protocol as a normal run.
+  await fill(scenario,'pair')
+  const before=await calls()
+  await click('macro-debug')
+  await click('macro-debug-step')
+  await wait('!!'+el('.mc-prompt pre'))
+  assert.deepEqual(await calls(),before)
+  await click('macro-allow')
+  const vars=el(role('macro-debug-vars'))
+  for(const [key,expr] of [['a','19 * 3'],['b','12 * 7']]){
+    await wait('!!'+el(branch(key)+' [data-debug-paused=true]'))
+    assert.ok(await ui(vars+'.textContent.includes('+JSON.stringify(expr)+')'))
+    await click('macro-debug-step')
+  }
+  await wait(status+'.dataset.state==="paused" && '+vars+'.textContent.includes("27 + 12")')
+  assert.ok(!(await ui(vars+'.textContent')).includes('本轮'))
+  await click('macro-debug-continue')
+  await finish('success')
+  await calculations([57,84,39])
+  assert.deepEqual((await calls()).slice(before.length),before.slice(0,3))
+  const log=await ui('document.querySelector(".mc-log").textContent')
+  assert.ok(log.includes('19 * 3')&&!log.includes('_flow'),log)
+  console.log('PASS external flow stepping respects approval, scopes and explicit feedback')
 }
 
 try{

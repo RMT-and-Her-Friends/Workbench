@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import {getTargets,launch,replaceTestFrame,setValue} from './windows.mjs'
+import {getTargets,launch,replaceTestFrame,setValue,sleep} from './windows.mjs'
 
 const port=9387
 const temp=await mkdtemp(path.join(os.tmpdir(),'rmt-conditions-'))
@@ -126,6 +126,26 @@ async function waiting(){
   assert.deepEqual(timeout.values,[238])
   console.log('PASS repeated misses execute only the timeout calculation')
 
+  await ui('window.sample={probes:[],values:[]};true')
+  await click(role('macro-debug'))
+  await click(role('macro-debug-continue'))
+  await wait('sample.probes[0]===false')
+  await click(role('macro-debug-pause'))
+  await wait(status+'.dataset.state==="paused"')
+  const count=await ui('sample.probes.length')
+  await display(hit)
+  await sleep(1800)
+  assert.equal(await ui('sample.probes.length'),count)
+  await click(role('macro-debug-step'))
+  await wait('document.querySelector("[data-action=if][data-debug-paused=true]")!==null')
+  assert.deepEqual(await ui('sample.values'),[])
+  await click(role('macro-debug-continue'))
+  assert.deepEqual((await finish()).values,[391])
+  const log=await ui('document.querySelector(".mc-log").textContent')
+  assert.ok(log.includes('条件成立') && log.includes('23 * 17') && log.includes(' ms') && !log.includes('_flow'),log)
+  console.log('PASS paused polling excludes debug time, step enters matched branch and shows resolved arguments')
+
+  await display(miss)
   await fill(param('when'),'unmatched','change')
   await fill(role('macro-condition-left'),'检测结果.found')
   await fill(role('macro-condition-right'),'false')

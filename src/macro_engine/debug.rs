@@ -1,0 +1,278 @@
+//! Only a manually debugged worker sends scope previews. It waits on its
+//! private pipe before resolving a node, outside any in-flight tool call.
+use super::{Node, StepData, Variables};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+
+const STALE: &str = "调试状态已变化，请检查当前步骤。";
+
+pub(super) fn clip(text: &str) -> String {
+    if text.contains("data:image/") {
+        return "（含图像，已省略）".into();
+    }
+    if text.len() <= 4096 {
+        text.to_owned()
+    } else {
+        format!("{}…", &text[..text.floor_char_boundary(4096)])
+    }
+}
+
+// Limit serialization itself. In particular, an image may be several MB.
+pub(super) fn preview(value: &impl Serialize) -> String {
+    let mut bytes = [0u8; 4096];
+    let mut dest = &mut bytes[..];
+    let complete = serde_json::to_writer(&mut dest, value).is_ok();
+    let len = 4096 - dest.len();
+    let text = std::str::from_utf8(&bytes[..len])
+        .unwrap_or_else(|err| std::str::from_utf8(&bytes[..err.valid_up_to()]).unwrap_or_default());
+    if text.contains("data:image/") {
+        return "（含图像，已省略）".into();
+    }
+    if complete {
+        text.to_owned()
+    } else {
+        format!("{text}…")
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Snapshot {
+    variables: BTreeMap<String, String>,
+    truncated: bool,
+}
+
+impl Snapshot {
+    pub(super) fn new(scope: &Variables) -> Self {
+        let mut variables = BTreeMap::new();
+        let mut remaining = 64 * 1024;
+        for (name, value) in scope.iter().collect::<BTreeMap<_, _>>() {
+            let text = preview(value.as_ref());
+            let size = text.len() + name.len();
+            if size > remaining {
+                break;
+            }
+            remaining -= size;
+            variables.insert(name.clone(), text);
+        }
+        Self {
+            truncated: variables.len() < scope.len(),
+            variables,
+        }
+    }
+
+    pub(super) fn event(&self, id: &str, state: &str, pause: u64, reason: &str) -> Value {
+        json!({"nodeId":id,"state":state,"pauseId":pause,"reason":reason,
+            "variables":self.variables,"truncated":self.truncated})
+    }
+}
+
+// Nested flows share one clock. Never charge a wait-condition timeout for
+// time the interpreter spent waiting for the user at a breakpoint.
+#[derive(Default)]
+pub(super) struct Clock(Duration);
+
+impl Clock {
+    pub(super) fn now(&self) -> Instant {
+        Instant::now() - self.0
+    }
+
+    pub(super) fn inspect(
+        &mut self,
+        node: &Node,
+        scope: &Variables,
+        internal: bool,
+        dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, String>,
+    ) -> Result<(), String> {
+        let start = Instant::now();
+        dispatch(node, StepData::Inspect(Snapshot::new(scope), internal))?;
+        self.0 += start.elapsed();
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct State {
+    pause_id: u64,
+    pending: Option<&'static str>,
+    resume: Option<mpsc::Sender<()>>,
+}
+
+#[derive(Default)]
+pub struct Debugger(Mutex<State>);
+
+impl Debugger {
+    pub fn control(&self, params: &Value) -> Result<(), String> {
+        let mut state = self.0.lock().map_err(|_| STALE)?;
+        match params["action"].as_str() {
+            Some("pause") if state.resume.is_none() => state.pending = Some("pause"),
+            Some(command @ ("continue" | "step")) if params["pauseId"] == state.pause_id => {
+                let resume = state.resume.take().ok_or(STALE)?;
+                state.pending = (command == "step").then_some("step");
+                resume.send(()).map_err(|_| STALE)?;
+            }
+            _ => return Err(STALE.into()),
+        }
+        Ok(())
+    }
+
+    pub(super) fn enter(&self) -> Result<(), String> {
+        self.0.lock().map_err(|_| STALE)?.pending = Some("entry");
+        Ok(())
+    }
+
+    pub(super) fn inspect(
+        &self,
+        node: &Node,
+        snapshot: Snapshot,
+        internal: bool,
+        cancelled: &AtomicBool,
+        notify: &impl Fn(Value) -> bool,
+    ) -> Result<(), String> {
+        let mut state = self.0.lock().map_err(|_| STALE)?;
+        // Controller calls and probes are not separate cards. They only
+        // interrupt a polling loop when the user explicitly asks to pause.
+        let reason = if internal && state.pending != Some("pause") {
+            None
+        } else {
+            state
+                .pending
+                .take()
+                .or_else(|| node.breakpoint.then_some("breakpoint"))
+        };
+        if let Some(reason) = reason {
+            let (tx, rx) = mpsc::channel();
+            state.resume = Some(tx);
+            state.pause_id += 1;
+            let pause_id = state.pause_id;
+            drop(state);
+            if !notify(snapshot.event(&node.id, "paused", pause_id, reason)) {
+                return Err("已取消".into());
+            }
+            loop {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err("已取消".into());
+                }
+                match rx.recv_timeout(Duration::from_millis(25)) {
+                    Ok(()) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(_) => return Err(STALE.into()),
+                }
+            }
+        } else {
+            drop(state);
+        }
+        if cancelled.load(Ordering::Acquire) || !notify(snapshot.event(&node.id, "running", 0, ""))
+        {
+            return Err("已取消".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::RefCell, sync::Arc};
+
+    fn node() -> Node {
+        serde_json::from_value(json!({"kind":"tool","id":"n","plugin":"demo",
+            "server":"srv","rawName":"step","breakpoint":true}))
+        .unwrap()
+    }
+
+    #[test]
+    fn step_skips_controller_calls_and_rejects_replayed_resume() {
+        let control = Debugger::default();
+        let other = Debugger::default();
+        let node = node();
+        let stop = AtomicBool::default();
+        let seen = RefCell::new(vec![]);
+        let notify = |event: Value| {
+            if event["state"] == "paused" {
+                let id = event["pauseId"].as_u64().unwrap();
+                let mut seen = seen.borrow_mut();
+                seen.push(event["reason"].as_str().unwrap().to_owned());
+                assert_eq!(id, seen.len() as u64);
+                let command = json!({"action":if id==1 {"step"} else {"continue"}, "pauseId":id});
+                assert!(other.control(&command).is_err());
+                assert!(
+                    control
+                        .control(&json!({"action":"continue","pauseId":id-1}))
+                        .is_err()
+                );
+                control.control(&command).unwrap();
+                assert!(control.control(&command).is_err());
+            }
+            true
+        };
+        let check = |internal| {
+            control
+                .inspect(
+                    &node,
+                    Snapshot::new(&Variables::new()),
+                    internal,
+                    &stop,
+                    &notify,
+                )
+                .unwrap();
+        };
+        check(false);
+        check(true);
+        assert_eq!(seen.borrow().len(), 1);
+        check(false);
+        check(false);
+        control.control(&json!({"action":"pause"})).unwrap();
+        check(true);
+        assert_eq!(
+            seen.into_inner(),
+            ["breakpoint", "step", "breakpoint", "pause"]
+        );
+    }
+
+    #[test]
+    fn cancellation_at_entry_cannot_dispatch_an_action() {
+        let debug = Debugger::default();
+        let stop = AtomicBool::default();
+        debug.enter().unwrap();
+        let result = debug.inspect(
+            &node(),
+            Snapshot::new(&Variables::new()),
+            false,
+            &stop,
+            &|event| {
+                assert_eq!(event["state"], "paused");
+                assert_eq!(event["reason"], "entry");
+                stop.store(true, Ordering::Release);
+                true
+            },
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn bounded_scope_previews_leave_original_values_intact() {
+        let mut vars = Variables::new();
+        let value = Arc::new(json!("图".repeat(5000)));
+        for i in 0..32 {
+            vars.insert(format!("v{i}"), value.clone());
+        }
+        vars.insert(
+            "image".into(),
+            Arc::new(json!({"data":"data:image/png;base64,xyz"})),
+        );
+        let snapshot = Snapshot::new(&vars);
+        assert!(snapshot.truncated);
+        assert!(!snapshot.variables["image"].contains("base64"));
+        assert!(snapshot.variables["v0"].ends_with('…'));
+        assert_eq!(vars["v0"].as_str().unwrap().len(), 15000);
+    }
+}

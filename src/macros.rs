@@ -1,7 +1,12 @@
 //! Local macro library and independently cancellable runs.
 mod hotkeys;
 mod triggers;
-use crate::{macro_engine::Engine, mcp::Registry, plugins::digest, tool_executor::Approval};
+use crate::{
+    macro_engine::{Debugger, Engine},
+    mcp::Registry,
+    plugins::digest,
+    tool_executor::Approval,
+};
 use rmt_workbench::storage;
 use serde_json::{Value, json};
 use std::{
@@ -38,6 +43,7 @@ fn steps_valid(steps: &Value, ids: &mut std::collections::HashSet<String>) -> Re
 fn step_valid(node: &Value, ids: &mut std::collections::HashSet<String>) -> Result<(), String> {
     if !ids.insert(key(&node["id"])?.into())
         || node.get("disabled").is_some_and(|v| !v.is_boolean())
+        || node.get("breakpoint").is_some_and(|v| !v.is_boolean())
     {
         return Err(DAMAGED.into());
     }
@@ -147,6 +153,7 @@ struct Run {
     requested: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
     approval: Arc<Approval>,
+    debug: Option<Arc<Debugger>>,
     thread: JoinHandle<()>,
 }
 impl Run {
@@ -206,6 +213,13 @@ impl Runs {
         } else {
             if run.cancelled.load(Ordering::Acquire) {
                 return Err("本次运行已停止。".into());
+            }
+            if method == "macro.debug" {
+                run.debug
+                    .as_ref()
+                    .ok_or("当前宏未以调试模式运行。")?
+                    .control(params)?;
+                return Ok(Value::Null);
             }
             let decision = params["decision"].as_str().unwrap_or_default();
             if !matches!(decision, "once" | "chat" | "deny") {
@@ -326,6 +340,9 @@ impl Manager {
                     item["steps"].take()
                 };
                 let engine = Engine::new(&steps, entries)?;
+                let debug = (!picker && params.get("trigger").is_none() && params["debug"] == true)
+                    .then(Arc::<Debugger>::default);
+                let controller = debug.clone();
                 let approval = engine.approval.clone();
                 let cancelled = engine.cancelled.clone();
                 let requested = Arc::new(AtomicBool::new(false));
@@ -350,7 +367,10 @@ impl Manager {
                             if picker {
                                 engine.run(report)
                             } else {
-                                engine.run_in_worker(report)
+                                engine.run_in_worker(controller.as_deref(), report, |mut event| {
+                                    event["id"] = json!(job);
+                                    emit("macro.debug",event)
+                                })
                             }
                         }))
                             .unwrap_or_else(|_| Err("执行中断，请检查目标程序的实际状态。".into()));
@@ -373,12 +393,13 @@ impl Manager {
                         requested,
                         cancelled,
                         approval,
+                        debug,
                         thread,
                     },
                 );
                 Ok(Value::Null)
             }
-            "macro.stop" | "macro.decide" => self.runs.control(method, params),
+            "macro.stop" | "macro.decide" | "macro.debug" => self.runs.control(method, params),
             "macro.stopAll" => {
                 self.runs.stop_all();
                 Ok(Value::Null)
@@ -404,6 +425,7 @@ mod tests {
                     requested: Arc::default(),
                     cancelled: cancelled.clone(),
                     approval: Arc::default(),
+                    debug: None,
                     thread: thread::spawn(|| ()),
                 },
             );

@@ -1,5 +1,6 @@
 //! A private request/reply pipe for a single macro. No workspace, plugin
 //! executable or model credentials are needed by the interpreter.
+use super::debug::{Clock, Debugger, Snapshot};
 use super::{Action, Engine, Grants, HashMap, Node, StepData, Variables, walk};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -32,12 +33,18 @@ fn receive<T: DeserializeOwned>(input: &mut impl BufRead) -> Result<T, String> {
 
 pub fn serve() -> Result<(), String> {
     let (mut input, mut out) = (io::stdin().lock(), io::stdout().lock());
-    let nodes: Vec<Node> = receive(&mut input)?;
-    walk(&nodes, &mut Variables::new(), &mut |node, data| {
+    let (nodes, debugging): (Vec<Node>, bool) = receive(&mut input)?;
+    let mut scope = Variables::new();
+    let mut clock = debugging.then(Clock::default);
+    walk(&nodes, &mut scope, clock.as_mut(), &mut |node, data| {
         send(&mut out, &Some((&node.id, data)))?;
         receive(&mut input)
     })?;
-    send(&mut out, &Value::Null)
+    send(&mut out, &Value::Null)?;
+    if debugging {
+        send(&mut out, &Snapshot::new(&scope))?;
+    }
+    Ok(())
 }
 
 fn index<'a>(nodes: &'a [Node], repeated: bool, by_id: &mut HashMap<&'a str, (&'a Node, bool)>) {
@@ -108,7 +115,12 @@ impl Worker {
 }
 
 impl Engine {
-    pub fn run_in_worker(self, report: impl Fn(Value) -> bool) -> Result<(), String> {
+    pub fn run_in_worker(
+        self,
+        debug: Option<&Debugger>,
+        report: impl Fn(Value) -> bool,
+        notify: impl Fn(Value) -> bool,
+    ) -> Result<(), String> {
         if self.cancelled.load(Ordering::Acquire) {
             return Err("已取消".into());
         }
@@ -134,8 +146,14 @@ impl Engine {
         let mut input = BufReader::new(worker.0.stdout.take().ok_or(FAILED)?);
         let grants = Grants::default();
         let mut run = self.session(&report, &grants, &self.cancelled);
+        run.debugging = debug.is_some();
         let mut by_id = HashMap::new();
         index(&self.nodes, false, &mut by_id);
+        if let Some(debug) = debug
+            && !by_id.values().any(|(node, _)| node.breakpoint)
+        {
+            debug.enter()?;
+        }
         thread::scope(|scope| {
             let (finish, done) = mpsc::channel();
             let cancelled = &self.cancelled;
@@ -143,17 +161,28 @@ impl Engine {
                 .spawn_scoped(scope, move || worker.watch(cancelled, done))
                 .map_err(|e| format!("无法监控宏执行进程。{e}"))?;
             let result = (|| {
-                send(&mut out, &self.nodes)?;
+                send(&mut out, &(&self.nodes, debug.is_some()))?;
                 while let Some((id, data)) = receive::<Option<(String, StepData)>>(&mut input)? {
                     if cancelled.load(Ordering::Acquire) {
                         return Err("已取消".into());
                     }
                     let &(node, repeated) = by_id.get(id.as_str()).ok_or(FAILED)?;
+                    if let StepData::Inspect(snapshot, internal) = data {
+                        debug
+                            .ok_or(FAILED)?
+                            .inspect(node, snapshot, internal, cancelled, &notify)?;
+                        send(&mut out, &Value::Null)?;
+                        continue;
+                    }
                     if !repeated {
                         by_id.remove(id.as_str());
                     }
                     let reply = run.dispatch(node, data)?;
                     send(&mut out, &reply)?;
+                }
+                if debug.is_some() {
+                    let snapshot: Snapshot = receive(&mut input)?;
+                    notify(snapshot.event("", "finished", 0, ""));
                 }
                 let _ = finish.send(());
                 Ok(())

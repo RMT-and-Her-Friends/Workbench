@@ -313,6 +313,19 @@ export function editor({uuid,change,render,pickers}){
       toggle.ariaExpanded=String(opened.has(n.id))
       const order=prefix+(index+1)
       const seq=h('span','mc-seq',order)
+      const breakpoint=button('macro-breakpoint',null,()=>{
+        if(breakpoint.closest('[inert]'))return
+        if(n.breakpoint)delete n.breakpoint
+        else n.breakpoint=true
+        updateBreakpoint()
+        change()
+      })
+      function updateBreakpoint(){
+        breakpoint.ariaPressed=String(!!n.breakpoint)
+        breakpoint.title=n.breakpoint?'移除断点':'设置断点，调试时在此步骤前暂停'
+        breakpoint.ariaLabel='步骤 '+order+' · '+breakpoint.title
+      }
+      updateBreakpoint()
       const card=h('div','mc-card',head)
       card.dataset.nodeId=n.id
       card.dataset.action=n.rawName||'if'
@@ -365,7 +378,7 @@ export function editor({uuid,change,render,pickers}){
         e.dataTransfer.setData('text/plain',n.id)
       }
       grip.ondragend=()=>{drag=null;area.querySelectorAll('.mc-over').forEach(el=>el.classList.remove('mc-over'))}
-      head.append(grip,seq,toggle,controls)
+      head.append(breakpoint,grip,seq,toggle,controls)
       group.append(card)
       if(opened.has(n.id)){
         const body=h('div','mc-body')

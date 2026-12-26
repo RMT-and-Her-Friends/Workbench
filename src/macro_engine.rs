@@ -5,8 +5,10 @@ use crate::{
     mcp::Entry,
     tool_executor::{Approval, Grants, Origin, Step, ToolSession},
 };
+mod debug;
 mod flow;
 pub mod worker;
+pub use debug::Debugger;
 use flow::Flow;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -20,6 +22,8 @@ struct Node {
     id: String,
     #[serde(default)]
     disabled: bool,
+    #[serde(default)]
+    breakpoint: bool,
     #[serde(default)]
     drafts: Map<String, Value>,
     #[serde(flatten)]
@@ -144,7 +148,7 @@ impl Engine {
         let grants = Grants::default();
         let mut run = self.session(&report, &grants, &self.cancelled);
         let mut variables = Variables::new();
-        walk(&self.nodes, &mut variables, &mut |node, step| {
+        walk(&self.nodes, &mut variables, None, &mut |node, step| {
             run.dispatch(node, step)
         })?;
         run.tools.check()?;
@@ -164,6 +168,7 @@ impl Engine {
             list: self.list,
             seq: 0,
             windows: None,
+            debugging: false,
         }
     }
 }
@@ -549,11 +554,13 @@ struct Run<'a> {
     report: &'a dyn Fn(Value) -> bool,
     seq: usize,
     windows: Option<Value>,
+    debugging: bool,
 }
 
 #[derive(Serialize, Deserialize)]
 enum StepData {
-    Branch(Result<bool, String>),
+    Inspect(debug::Snapshot, bool),
+    Branch(Result<bool, String>, Option<String>),
     Probe(Result<Map<String, Value>, String>),
     Tool(Result<Map<String, Value>, String>),
 }
@@ -563,9 +570,13 @@ enum StepData {
 fn walk(
     nodes: &[Node],
     variables: &mut Variables,
+    mut debug: Option<&mut debug::Clock>,
     dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, String>,
 ) -> Result<(), String> {
     for node in nodes.iter().filter(|n| !n.disabled) {
+        if let Some(clock) = debug.as_deref_mut() {
+            clock.inspect(node, variables, false, dispatch)?;
+        }
         let resolve = |path: &str| lookup(variables, path).map(|v| Some(v.clone()));
         match &node.action {
             Action::If {
@@ -576,13 +587,24 @@ fn walk(
                 otherwise,
             } => {
                 let mut value = right.clone();
-                let result = bindings(&mut value, &resolve)
-                    .and_then(|()| op.test(lookup(variables, left)?, &value));
+                let mut arguments = None;
+                let result = bindings(&mut value, &resolve).and_then(|()| {
+                    let lhs = lookup(variables, left)?;
+                    if debug.is_some() {
+                        arguments = Some(debug::preview(&(lhs, op, &value)));
+                    }
+                    op.test(lhs, &value)
+                });
                 let matched = result == Ok(true);
-                dispatch(node, StepData::Branch(result))?;
-                walk(if matched { then } else { otherwise }, variables, dispatch)?;
+                dispatch(node, StepData::Branch(result, arguments))?;
+                walk(
+                    if matched { then } else { otherwise },
+                    variables,
+                    debug.as_deref_mut(),
+                    dispatch,
+                )?;
             }
-            Action::Flow(flow) => flow.drive(node, variables, dispatch)?,
+            Action::Flow(flow) => flow.drive(node, variables, debug.as_deref_mut(), dispatch)?,
             Action::Tool(call) => {
                 let value = dispatch(node, StepData::Tool(call.resolve(variables)))?;
                 if !call.save_as.is_empty() {
@@ -598,12 +620,45 @@ impl Run<'_> {
     fn dispatch(&mut self, node: &Node, data: StepData) -> Result<Value, String> {
         self.tools.check()?;
         let report = self.report;
+        let arguments = if self.debugging {
+            match (&node.action, &data) {
+                (Action::If { .. }, StepData::Branch(_, args)) => args.clone(),
+                (Action::Flow(_), StepData::Tool(Ok(args))) => {
+                    // A controller's private state isn't a user argument.
+                    let visible: std::collections::BTreeMap<_, _> =
+                        args.iter().filter(|(k, _)| *k != "_flow").collect();
+                    Some(debug::preview(&visible))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let timer = std::cell::Cell::new(None);
+        let debugging = self.debugging;
         let emit = |mut event: Value| {
             event["nodeId"] = json!(node.id);
+            if debugging {
+                // Start after approval. An implicit window lookup and the
+                // action itself have separate sequence numbers and timings.
+                let step = &mut event["step"];
+                let seq = step["seq"].as_u64().unwrap_or_default();
+                if step["state"] == "running" && timer.get().is_none_or(|(id, _)| id != seq) {
+                    timer.set(Some((seq, std::time::Instant::now())));
+                }
+                if let Some((id, start)) = timer.get()
+                    && id == seq
+                {
+                    step["elapsedMs"] = json!(start.elapsed().as_millis());
+                }
+                if let Some(args) = &arguments {
+                    step["arguments"] = json!(args);
+                }
+            }
             report(event)
         };
         match (&node.action, data) {
-            (Action::If { .. }, StepData::Branch(result)) => {
+            (Action::If { .. }, StepData::Branch(result, _)) => {
                 self.seq += 1;
                 let step = Step::new(self.seq, 1, "if", &emit);
                 step.show("running", "")?;
@@ -691,14 +746,20 @@ impl Run<'_> {
         self.seq += 1;
         let entry = &self.entries[index];
         let name = entry.spec["name"].as_str().ok_or("无效的工具。")?;
-        let step = Step::new(self.seq, 1, name, report);
         let arguments = match args.and_then(|args| self.arguments(entry, args, title)) {
             Ok(value) => value,
             Err(message) => {
-                step.show("error", &message)?;
+                Step::new(self.seq, 1, name, report).show("error", &message)?;
                 return Err(message);
             }
         };
+        let emit = |mut event: Value| {
+            if self.debugging && entry.spec.get("flow").is_none() {
+                event["step"]["arguments"] = json!(debug::clip(&arguments));
+            }
+            report(event)
+        };
+        let step = Step::new(self.seq, 1, name, &emit);
         let mut reply = self.tools.execute(entry, &arguments, step)?;
         if reply["ok"] != true {
             return Err(reply["error"]

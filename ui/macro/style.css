@@ -15,11 +15,16 @@ body:not(.macro-mode) #macro-workspace,
 .ml-row .ml-trigger .icon {width:12px}
 .ml-row [data-trigger-state=paused] .ml-trigger {text-decoration:line-through}
 .ml-row .ml-running {color:var(--accent);font-size:11px;flex:none}
-.ml-row [data-run-state=approval] .ml-running {color:#ffd48b}
+.ml-row :is([data-run-state=approval],[data-run-state=paused]) .ml-running {color:#ffd48b}
 .mc-toolbar [data-role=macro-save] {flex:none}
-@media(max-width:880px),(min-width:1041px) and (max-width:1140px) {
+.mc-toolbar [data-role^=macro-debug] {flex:none;gap:6px;font-size:13px}
+.mc-toolbar [data-role^=macro-debug] .icon {width:16px}
+.mc-toolbar [data-role=macro-debug] {border:1px solid #ffffff24}
+.mc-toolbar [data-role=macro-debug-continue] {min-width:80px}
+.mc-toolbar .i-pause,[data-role=macro-status] .i-pause {stroke-width:3}
+@media(max-width:880px),(min-width:1041px) and (max-width:1170px) {
   #macro-workspace .mc-toolbar {gap:4px}
-  .mc-toolbar [data-role=macro-save] .icon {display:none}
+  .mc-toolbar :is([data-role=macro-save],[data-role=macro-triggers]) .icon {display:none}
 }
 [data-role=macro-live] {color:var(--accent);background:#8bdbbf11;margin-right:12px}
 .ml-row {display:flex;align-items:center}
@@ -57,6 +62,13 @@ body:not(.macro-mode) #macro-workspace,
 .mc-card.mc-over {border-top:2px solid var(--accent)}
 .mc-head,.mc-actions,.mc-head>[data-role=macro-expand],.mc-grip,.mc-output {display:flex;align-items:center}
 .mc-head {height:43px;gap:8px;padding:0 10px 0 8px}
+[data-role=macro-breakpoint] {width:24px;height:30px;margin-left:-5px;padding:0;flex:none}
+[data-role=macro-breakpoint]::before {content:"";width:9px;height:9px;border-radius:50%;border:1px solid #ffffff3d}
+[data-role=macro-breakpoint]:is(:hover:enabled,:focus-visible)::before {border-color:#ff9389;background:#ff938944}
+[data-role=macro-breakpoint][aria-pressed=true]::before {background:#ff8279;border-color:#ff9389}
+[data-role=macro-breakpoint][aria-pressed=true]:disabled {opacity:1}
+.mc-disabled [data-role=macro-breakpoint]::before {opacity:.45}
+.mc-steps[inert] .mc-actions {display:none}
 .mc-grip {cursor:grab;color:#73767d}
 .mc-grip .icon {width:15px}
 .mc-seq {font-size:12px;min-width:18px;color:var(--muted);text-align:center;font-variant-numeric:tabular-nums}
@@ -131,6 +143,11 @@ body:not(.macro-mode) #macro-workspace,
 .ms-nested:not([open]) .i-down {transform:rotate(-90deg)}
 #ms-actions[inert] {opacity:.55}
 .ms-hint,.ms-empty {font-size:12px;color:var(--muted);margin:13px 8px}
+.ms-values {padding:0 8px 10px;user-select:text}
+.ms-values .ms-hint {margin:13px 0 6px}
+.ms-value {padding:8px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.ms-value strong {font-size:13px;color:var(--accent);font-weight:500}
+.ms-value pre {font:12px/1.6 Consolas,"Microsoft YaHei UI",monospace;white-space:pre-wrap;color:var(--text);margin:4px 0}
 .ms-empty {text-align:center;padding:40px 10px}
 .ms-empty strong {display:block;margin:9px 0;color:var(--soft);font-size:14px;font-weight:500}
 .ms-empty .icon {width:27px;height:27px;color:var(--accent)}
@@ -145,9 +162,16 @@ body:not(.macro-mode) #macro-workspace,
 .mc-card:is([data-state=running],[data-state=approval]) {border-color:var(--accent);background:#8bdbbf0a}
 .mc-card[data-state=success] .mc-seq {color:var(--accent)}
 .mc-card:is([data-state=error],[data-state=denied]) {border-color:#d68a84}
+.mc-card[data-debug-paused=true] {border-color:#e0b468;background:#e0b4680d;box-shadow:inset 3px 0 #e0b468}
+.mc-card[data-debug-paused=true] .mc-head {scroll-margin-block:14px}
+.mc-card[data-debug-paused=true] .mc-seq,[data-role=macro-status][data-state=paused] {color:#ffd48b}
 .mc-log {max-height:23vh;overflow:auto;user-select:text;border-top:1px solid var(--line)}
 .mc-event {padding:9px 4px;border-bottom:1px solid var(--line);font-size:13px}
-.mc-event>div {display:flex;justify-content:space-between}
+.mc-event>div {display:flex;gap:10px;justify-content:space-between}
+.mc-event>div span {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mc-event small {flex:none;font-variant-numeric:tabular-nums}
+.mc-event pre span:first-child:not([data-role]) {color:var(--muted)}
+.mc-event pre,.ms-value pre {padding:0}
 .mc-event pre,.mc-prompt pre,.mc-body pre {font:12px/1.55 Consolas,"Microsoft YaHei UI",monospace;overflow-wrap:anywhere;white-space:pre-wrap;margin:4px 0 0;color:var(--soft)}
 .mc-prompt {padding-top:14px;min-height:0;overflow:auto;flex-shrink:0;max-height:40vh}
 .mc-prompt:empty {display:none}

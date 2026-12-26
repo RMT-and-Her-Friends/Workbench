@@ -7,7 +7,9 @@ export function macroSidebar({categories,symbol,output,branches}){
   const actions=find('#ms-actions'),vars=find('#ms-vars'),search=role('macro-search')
   const results=find('.ms-results'),target=find('.ms-target')
   const folded=new Set()
-  let append,branch,steps,field
+  let append,branch,steps,field,snapshot,finished
+  const values=h('div','ms-values')
+  values.dataset.role='macro-debug-vars'
 
   function cancel(){
     branch=null
@@ -110,8 +112,25 @@ export function macroSidebar({categories,symbol,output,branches}){
       notify('已选中变量路径，按 Ctrl+C 复制')
     }
   }
+  function debugVariables(data,done=false){
+    if(snapshot===data&&finished===done)return
+    snapshot=data
+    finished=done
+    if(data){
+      const entries=Object.entries(data.variables||{})
+      const rows=entries.map(([name,value])=>h('div','ms-value',h('strong','',name),h('pre','',value)))
+      values.replaceChildren(h('p','ms-hint',done?'调试结束时的变量':'当前变量'),...rows)
+      if(!rows.length)values.append(h('p','ms-hint','暂无变量'))
+      if(data.truncated)values.append(h('p','ms-hint','内容较长，仅显示部分变量或值。'))
+    }else values.replaceChildren()
+    if(!data||done||!values.isConnected)refreshVariables()
+  }
   function refreshVariables(){
     if(vars.hidden)return
+    if(snapshot&&!finished){
+      vars.replaceChildren(values)
+      return
+    }
     const allowed=field?.isConnected?new Set([...field.list.options].map(o=>o.value)):null
     const groups=document.createDocumentFragment()
     function source(title,value){
@@ -144,9 +163,10 @@ export function macroSidebar({categories,symbol,output,branches}){
     if(vars.children.length)vars.prepend(h('p','ms-hint',allowed?'点击路径填入当前参数':'点击路径复制，或先选中变量输入框'))
     else vars.append(h('div','ms-empty',icon('layers'),h('strong','',allowed?'此处没有可用变量':'还没有变量'),
       h('p','','在前面的动作中填写「保存结果到」，就能在这里引用结果。')))
+    if(snapshot)vars.prepend(values)
   }
   return {
-    catalog,pick,dismiss,refreshVariables,
+    catalog,pick,dismiss,refreshVariables,debugVariables,
     bind(insert,list){
       cancel()
       append=insert

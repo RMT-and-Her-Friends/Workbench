@@ -114,6 +114,7 @@ impl Flow {
         &self,
         node: &Node,
         variables: &mut Variables,
+        mut debug: Option<&mut super::debug::Clock>,
         dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, String>,
     ) -> Result<(), String> {
         let args = self.call.resolve(variables);
@@ -126,7 +127,11 @@ impl Flow {
             if self.probe.is_some() {
                 // Start the clock after the first result so the initial
                 // approval dialog cannot consume the waiting period.
-                context["elapsedMs"] = json!(started.map_or(0, |t| t.elapsed().as_millis() as u64));
+                let now = debug
+                    .as_ref()
+                    .map_or_else(Instant::now, |clock| clock.now());
+                context["elapsedMs"] =
+                    json!(started.map_or(0, |t| now.duration_since(t).as_millis() as u64));
                 context["matched"] = matched.take();
             }
             let input = prepared.and_then(|()| args.clone()).map(|mut request| {
@@ -145,7 +150,11 @@ impl Flow {
                 Some("check") => {
                     let probe = self.probe_call()?;
                     let mut response = dispatch(node, StepData::Probe(probe.resolve(variables)))?;
-                    started.get_or_insert_with(Instant::now);
+                    started.get_or_insert_with(|| {
+                        debug
+                            .as_ref()
+                            .map_or_else(Instant::now, |clock| clock.now())
+                    });
                     matched = response["matched"].take();
                     sample = Some(Arc::new(response["sample"].take()));
                 }
@@ -162,7 +171,7 @@ impl Flow {
                     if !self.item_as.is_empty() {
                         local.insert(self.item_as.clone(), value);
                     }
-                    walk(body, &mut local, dispatch)?;
+                    walk(body, &mut local, debug.as_deref_mut(), dispatch)?;
                     if let Some(path) = self.feedback.get(&branch).filter(|s| !s.is_empty()) {
                         prepared = lookup(&local, path).map(|v| context["result"] = v.clone());
                     }
@@ -176,6 +185,9 @@ impl Flow {
                     return Ok(());
                 }
                 _ => return Err("插件返回了无效的流程指令。".into()),
+            }
+            if let Some(clock) = debug.as_deref_mut() {
+                clock.inspect(node, variables, true, dispatch)?;
             }
         }
     }
