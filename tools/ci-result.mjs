@@ -5,7 +5,7 @@ import {appendFileSync} from 'node:fs'
 import {pathToFileURL} from 'node:url'
 
 const required=['npm ci','npm test','npm run build','npm run test:mcp -- --debug']
-const platforms=['windows-latest','ubuntu-24.04','macos-latest']
+const platforms=['windows-latest','ubuntu-24.04','macos-15-intel']
 
 export function classify(job,annotations) {
   if(job?.status!=='completed'||!Array.isArray(job.steps))return 'failure'
