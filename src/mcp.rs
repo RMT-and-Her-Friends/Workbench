@@ -417,9 +417,16 @@ impl Server {
         {
             // Prevent a concurrent chat from changing focus during a sequence.
             static FOREGROUND: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-            let guard = FOREGROUND
-                .try_lock()
-                .map_err(|_| "另一项窗口输入尚未完成。")?;
+            let guard = tokio::select! {
+                biased;
+                error = &mut stop => return Err(error.into()),
+                result = timeout(CALL_LIMIT, FOREGROUND.lock()) =>
+                    result.map_err(|_| "等待前台输入超时。")?,
+            };
+            if cancelled.load(Ordering::Acquire) {
+                return Err("已取消".into());
+            }
+            check()?;
             // The foreground workbench grants only this trusted child the
             // ability to activate the already approved target.
             unsafe {

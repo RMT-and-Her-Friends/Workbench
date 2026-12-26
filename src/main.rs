@@ -22,6 +22,9 @@ mod wake;
 mod window;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--macro-worker")) {
+        return macro_engine::worker::serve().map_err(Into::into);
+    }
     let account = dirs::data_local_dir()
         .map(|path| path.join(rmt_workbench::config::NAME).join("Workbench"))
         .ok_or("No application data directory")?;

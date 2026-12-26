@@ -5,14 +5,15 @@ use crate::{
     mcp::Entry,
     tool_executor::{Approval, Grants, Origin, Step, ToolSession},
 };
-use serde::Deserialize;
+pub mod worker;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, atomic::AtomicBool},
 };
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Node {
     id: String,
     #[serde(default)]
@@ -23,7 +24,7 @@ struct Node {
     action: Action,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(
     tag = "kind",
     rename_all = "lowercase",
@@ -54,7 +55,7 @@ enum Action {
     },
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Comparison {
     Eq,
@@ -134,18 +135,29 @@ impl Engine {
 
     fn execute(self, report: impl Fn(Value) -> bool) -> Result<Variables, String> {
         let grants = Grants::default();
-        let mut run = Run {
-            tools: ToolSession::new(&self.approval, &self.cancelled, &grants, Origin::Macro),
-            report: &report,
+        let mut run = self.session(&report, &grants, &self.cancelled);
+        let mut variables = Variables::new();
+        walk(&self.nodes, &mut variables, &mut |node, step| {
+            run.dispatch(node, step)
+        })?;
+        run.tools.check()?;
+        Ok(variables)
+    }
+
+    fn session<'a>(
+        &'a self,
+        report: &'a dyn Fn(Value) -> bool,
+        grants: &'a Grants,
+        stop: &'a AtomicBool,
+    ) -> Run<'a> {
+        Run {
+            tools: ToolSession::new(&self.approval, stop, grants, Origin::Macro),
+            report,
             entries: &self.entries,
             list: self.list,
             seq: 0,
-            variables: HashMap::new(),
             windows: None,
-        };
-        run.block(&self.nodes)?;
-        run.tools.check()?;
-        Ok(run.variables)
+        }
     }
 }
 
@@ -457,93 +469,129 @@ struct Run<'a> {
     list: Option<usize>,
     report: &'a dyn Fn(Value) -> bool,
     seq: usize,
-    variables: Variables,
     windows: Option<Value>,
 }
 
-impl Run<'_> {
-    fn substitute(&self, value: &mut Value) -> Result<(), String> {
-        bindings(value, &|path| {
-            lookup(&self.variables, path).map(|v| Some(v.clone()))
-        })
-    }
-    fn block(&mut self, nodes: &[Node]) -> Result<(), String> {
-        for node in nodes.iter().filter(|n| !n.disabled) {
-            self.tools.check()?;
-            let report = self.report;
-            let emit = |mut event: Value| {
-                event["nodeId"] = json!(node.id);
-                report(event)
-            };
-            match &node.action {
-                Action::If {
-                    left,
-                    op,
-                    right,
-                    then,
-                    otherwise,
-                } => {
-                    self.seq += 1;
-                    let step = Step::new(self.seq, 1, "if", &emit);
-                    step.show("running", "")?;
-                    let check = || {
-                        let mut value = right.clone();
-                        self.substitute(&mut value)?;
-                        op.test(lookup(&self.variables, left)?, &value)
-                    };
-                    let matched = match check() {
-                        Ok(ok) => ok,
-                        Err(message) => {
-                            step.show("error", &message)?;
-                            return Err(message);
-                        }
-                    };
-                    step.emit(
-                        "success",
-                        if matched {
-                            "条件成立"
-                        } else {
-                            "条件不成立"
-                        },
-                        json!({"result":matched.to_string()}),
-                    )?;
-                    self.block(if matched { then } else { otherwise })?;
+#[derive(Serialize, Deserialize)]
+enum StepData {
+    Branch(Result<bool, String>),
+    Tool(Result<Map<String, Value>, String>),
+}
+
+// The worker owns the control flow and variables. Only the host can resolve
+// window identities, grant permissions or call a preflighted tool.
+fn walk(
+    nodes: &[Node],
+    variables: &mut Variables,
+    dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, String>,
+) -> Result<(), String> {
+    for node in nodes.iter().filter(|n| !n.disabled) {
+        let resolve = |path: &str| lookup(variables, path).map(|v| Some(v.clone()));
+        match &node.action {
+            Action::If {
+                left,
+                op,
+                right,
+                then,
+                otherwise,
+            } => {
+                let mut value = right.clone();
+                let result = bindings(&mut value, &resolve)
+                    .and_then(|()| op.test(lookup(variables, left)?, &value));
+                let matched = result == Ok(true);
+                dispatch(node, StepData::Branch(result))?;
+                walk(if matched { then } else { otherwise }, variables, dispatch)?;
+            }
+            Action::Tool { args, save_as, .. } => {
+                let mut actual = args.clone();
+                let result = actual
+                    .values_mut()
+                    .try_for_each(|v| bindings(v, &resolve))
+                    .map(|()| actual);
+                let value = dispatch(node, StepData::Tool(result))?;
+                if !save_as.is_empty() {
+                    variables.insert(save_as.clone(), value);
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Run<'_> {
+    fn dispatch(&mut self, node: &Node, data: StepData) -> Result<Value, String> {
+        self.tools.check()?;
+        let report = self.report;
+        let emit = |mut event: Value| {
+            event["nodeId"] = json!(node.id);
+            report(event)
+        };
+        match (&node.action, data) {
+            (Action::If { .. }, StepData::Branch(result)) => {
+                self.seq += 1;
+                let step = Step::new(self.seq, 1, "if", &emit);
+                step.show("running", "")?;
+                let matched = match result {
+                    Ok(ok) => ok,
+                    Err(message) => {
+                        step.show("error", &message)?;
+                        return Err(message);
+                    }
+                };
+                step.emit(
+                    "success",
+                    if matched {
+                        "条件成立"
+                    } else {
+                        "条件不成立"
+                    },
+                    json!({"result":matched.to_string()}),
+                )?;
+                Ok(Value::Null)
+            }
+            (
                 Action::Tool {
                     slot,
                     args,
                     save_as,
                     ..
-                } => {
-                    if window_selector(args).is_some() && self.windows.is_none() {
-                        self.call(
-                            self.list.ok_or("无法列出窗口。")?,
-                            &Map::new(),
-                            &|mut event| {
-                                // Implicit resolution should not expose unrelated window names.
-                                if let Some(object) = event.as_object_mut() {
-                                    object.remove("windows");
-                                    object.remove("result");
-                                }
-                                emit(event)
-                            },
-                        )?;
-                    }
-                    let value = self.call(*slot, args, &emit)?;
-                    if !save_as.is_empty() {
-                        self.variables.insert(save_as.clone(), value);
-                    }
+                },
+                StepData::Tool(actual),
+            ) => {
+                let title = window_selector(args).and_then(Value::as_str);
+                if title.is_some() && self.windows.is_none() {
+                    self.call(
+                        self.list.ok_or("无法列出窗口。")?,
+                        Ok(Map::new()),
+                        None,
+                        &|mut event| {
+                            // Implicit resolution should not expose unrelated window names.
+                            if let Some(object) = event.as_object_mut() {
+                                object.remove("windows");
+                                object.remove("result");
+                            }
+                            emit(event)
+                        },
+                    )?;
                 }
+                let value = self.call(*slot, actual, title, &emit)?;
+                Ok(if save_as.is_empty() {
+                    Value::Null
+                } else {
+                    value
+                })
             }
+            _ => Err("宏步骤类型不匹配。".into()),
         }
-        Ok(())
     }
-    fn arguments(&self, entry: &Entry, args: &Map<String, Value>) -> Result<String, String> {
-        let mut actual = args.clone();
-        for field in actual.values_mut() {
-            self.substitute(field)?;
-        }
-        if let Some(title) = window_selector(args).and_then(Value::as_str) {
+
+    fn arguments(
+        &self,
+        entry: &Entry,
+        mut actual: Map<String, Value>,
+        title: Option<&str>,
+    ) -> Result<String, String> {
+        if let Some(title) = title {
             let list = self.windows.as_ref().ok_or("无法读取窗口列表。")?;
             actual.insert("window_id".into(), select_window(list, title)?);
         } else if use_foreground(&entry.spec, &actual)? {
@@ -556,14 +604,15 @@ impl Run<'_> {
     fn call(
         &mut self,
         index: usize,
-        args: &Map<String, Value>,
+        args: Result<Map<String, Value>, String>,
+        title: Option<&str>,
         report: &dyn Fn(Value) -> bool,
     ) -> Result<Value, String> {
         self.seq += 1;
         let entry = &self.entries[index];
         let name = entry.spec["name"].as_str().ok_or("无效的工具。")?;
         let step = Step::new(self.seq, 1, name, report);
-        let arguments = match self.arguments(entry, args) {
+        let arguments = match args.and_then(|args| self.arguments(entry, args, title)) {
             Ok(value) => value,
             Err(message) => {
                 step.show("error", &message)?;

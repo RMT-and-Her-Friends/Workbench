@@ -12,6 +12,7 @@
     "test:mcp": "node conformance/mcp-interop.mjs",
     "test:mcp:e2e": "node conformance/mcp-windows.mjs",
     "test:plugins:e2e": "node conformance/plugins-windows.mjs",
+    "test:parallel:e2e": "node conformance/parallel-macros-windows.mjs",
     "test:macros:e2e": "node conformance/macros-windows.mjs",
     "test:triggers:e2e": "node conformance/triggers-windows.mjs",
     "test:automation:e2e": "node conformance/automation-windows.mjs",

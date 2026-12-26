@@ -300,7 +300,9 @@ fn glide(
         } else {
             t.input_ready(None)?;
         }
-        if client_cursor(t)? != previous {
+        // Compare in the same screen coordinates used by place(). A DPI
+        // conversion to client coordinates can round to an adjacent pixel.
+        if screen(t, previous)? != cursor()? {
             return Err("检测到鼠标移离计划轨迹，已停止移动。".into());
         }
         place(output, t, current, c)?;

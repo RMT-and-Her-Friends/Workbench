@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::{
     mem::size_of,
     sync::{
-        LazyLock, Mutex,
+        Condvar, LazyLock, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -90,7 +90,37 @@ struct Identity {
     title: String,
 }
 
-static DESKTOP: Mutex<()> = Mutex::new(());
+// Tokens change on every enumeration. Coordinate by the actual HWND within
+// this service, so independent background windows can make progress together.
+static ACTIVE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static AVAILABLE: Condvar = Condvar::new();
+
+struct WindowGuard(usize);
+
+impl WindowGuard {
+    fn acquire(handle: usize, cancelled: &AtomicBool) -> Result<Self, String> {
+        let mut active = ACTIVE.lock().map_err(|_| BUSY)?;
+        while active.contains(&handle) {
+            check(cancelled)?;
+            active = AVAILABLE
+                .wait_timeout(active, Duration::from_millis(20))
+                .map_err(|_| BUSY)?
+                .0;
+        }
+        check(cancelled)?;
+        active.push(handle);
+        Ok(Self(handle))
+    }
+}
+
+impl Drop for WindowGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = ACTIVE.lock() {
+            active.retain(|&handle| handle != self.0);
+            AVAILABLE.notify_all();
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -342,7 +372,6 @@ pub fn list_windows(arguments: &str, cancelled: &AtomicBool) -> Result<Value, St
         return Err(BAD_ARGS.into());
     }
     let Empty {} = serde_json::from_str(arguments).map_err(|_| BAD_ARGS)?;
-    let _guard = DESKTOP.try_lock().map_err(|_| BUSY)?;
     let _dpi = PixelContext::enter()?;
     let random = rmt_mcp_server::token()?;
     let (items, truncated) = enumerate(&random.as_bytes()[..8], cancelled)?;
@@ -371,10 +400,10 @@ pub fn with_target<R>(
     if token.len() != 24 {
         return Err(STALE.into());
     }
-    let _guard = DESKTOP.try_lock().map_err(|_| BUSY)?;
     let _dpi = PixelContext::enter()?;
     let (targets, _) = enumerate(&token[..8], cancelled)?;
     let target = targets.into_iter().find(|t| t.id == id).ok_or(STALE)?;
+    let _guard = WindowGuard::acquire(target.handle, cancelled)?;
     target.verify()?;
     check(cancelled)?;
     f(&target)
@@ -450,9 +479,25 @@ impl Target {
             ..Default::default()
         };
         unsafe {
-            GetGUIThreadInfo(0, &mut gui).map_err(|_| NO_FOCUS)?;
+            // Mouse-up can still be in the target's queue after SendInput
+            // returns. Wait only for that same foreground window to release
+            // capture, never for a different window to return focus.
+            let deadline = Instant::now() + Duration::from_millis(50);
+            loop {
+                GetGUIThreadInfo(0, &mut gui).map_err(|_| NO_FOCUS)?;
+                if gui.hwndCapture.is_invalid() {
+                    break;
+                }
+                if gui.hwndActive != self.hwnd()
+                    || !self.owns_child(gui.hwndCapture)
+                    || Instant::now() >= deadline
+                {
+                    return Err(NO_FOCUS.into());
+                }
+                thread::sleep(Duration::from_millis(2));
+                self.verify()?;
+            }
             if gui.hwndActive != self.hwnd()
-                || !gui.hwndCapture.is_invalid()
                 || !gui.hwndMenuOwner.is_invalid()
                 || !gui.hwndMoveSize.is_invalid()
                 || (key.is_some() && !self.owns_child(gui.hwndFocus))
@@ -647,6 +692,20 @@ mod tests {
         let original = buffer;
         normalize_client(&mut buffer, (4, 2), (2, 1)).unwrap();
         assert_eq!(buffer, original);
+    }
+
+    #[test]
+    fn window_guards_allow_distinct_targets_and_cancel_waiters() {
+        let cancelled = AtomicBool::new(false);
+        let first = WindowGuard::acquire(1, &cancelled).unwrap();
+        let _second = WindowGuard::acquire(2, &cancelled).unwrap();
+        thread::scope(|scope| {
+            let waiter = scope.spawn(|| WindowGuard::acquire(1, &cancelled));
+            cancelled.store(true, Ordering::Release);
+            assert!(waiter.join().unwrap().is_err());
+        });
+        drop(first);
+        assert!(WindowGuard::acquire(1, &AtomicBool::new(false)).is_ok());
     }
 
     #[test]

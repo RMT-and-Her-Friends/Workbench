@@ -552,6 +552,20 @@ async function testInputRoutes() {
   if (!(Date.now()-fixture.activeAt<250)) {
     console.log('Waiting for foreground: '+title)
     await until('foreground belongs to the test',()=>Date.now()-fixture.activeAt<200,70000)
+    // Restoring a minimized receiver changes its window identity. Resolve
+    // the exact test window again before approving any physical input.
+    round(initial,[call('list_windows')])
+    round(messages=>{
+      const [list]=results(messages,['list_windows'])
+      const matches=list.windows.filter(w=>w.title===title)
+      assert.equal(matches.length,1,'missing or ambiguous front receiver')
+      const [receiver]=matches
+      assert.ok(!receiver.minimized && receiver.width>=300 && receiver.height>=140)
+      front=receiver.window_id
+    },'已重新定位前台测试窗口。')
+    await submit('重新定位刚激活的前台测试窗口。')
+    await confirm('windows','可见窗口列表')
+    await complete('已重新定位前台测试窗口')
   }
 
   await sleep(400)

@@ -507,12 +507,22 @@ mod tests {
             System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE},
         };
 
-        let command = r#"$child = Start-Process -FilePath "$PSHOME\powershell.exe" -NoNewWindow -PassThru -ArgumentList '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 30'
+        // Avoid Start-Process and Start-Sleep module discovery on cold CI hosts.
+        // The child itself writes its PID to inherited stdout before signalling.
+        // Only then may the parent exit, with the child still holding the pipes.
+        let command = r#"$ErrorActionPreference = 'Stop'
+$env:RMT_TEST_READY = [Guid]::NewGuid().ToString()
+$ready = [Threading.EventWaitHandle]::new($false, 'ManualReset', $env:RMT_TEST_READY)
+$start = [Diagnostics.ProcessStartInfo]::new("$PSHOME\powershell.exe")
+$start.UseShellExecute = $false
+$start.Arguments = '-NoLogo -NoProfile -NonInteractive -Command "[Console]::Out.Write($PID); [void][Threading.EventWaitHandle]::OpenExisting($env:RMT_TEST_READY).Set(); [Threading.Thread]::Sleep(30000)"'
+$child = [Diagnostics.Process]::Start($start)
+if (!$ready.WaitOne(10000)) { throw 'Child did not signal readiness' }
 [Console]::Error.Write(('x' * 65536))
-[Console]::Out.Write($child.Id)"#;
+if ($child.HasExited) { throw 'Child exited before the shell' }"#;
         let action = prepare("run_command", &args(TEST_CWD, command)).unwrap();
         let result = action.execute(&AtomicBool::new(false)).unwrap();
-        assert_eq!(result["exit_code"], 0);
+        assert_eq!(result["exit_code"], 0, "{result}");
         assert_eq!(result["stderr_bytes"], 65536);
         assert_eq!(result["stderr"].as_str().unwrap().len(), OUTPUT_LIMIT);
         assert_eq!(result["truncated"], true);

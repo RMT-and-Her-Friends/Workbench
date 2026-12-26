@@ -1,4 +1,4 @@
-//! Local macro library and one cancellable run, independent of model settings.
+//! Local macro library and independently cancellable runs.
 mod hotkeys;
 mod triggers;
 use crate::{macro_engine::Engine, mcp::Registry, plugins::digest, tool_executor::Approval};
@@ -122,20 +122,87 @@ fn access(root: &Path, expected: Option<&str>, update: Option<&Value>) -> Result
 }
 
 struct Run {
-    id: String,
+    // The window picker shares the event protocol but has no macro owner.
+    owner: Option<String>,
+    // Only explicit stops count as cancellation in the UI. An interpreter
+    // crash must interrupt pending tools too, but is reported as a failure.
+    requested: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
     approval: Arc<Approval>,
     thread: JoinHandle<()>,
 }
+impl Run {
+    fn stop(&self) {
+        self.requested.store(true, Ordering::Release);
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
 impl Drop for Run {
     fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
+        self.stop();
+    }
+}
+
+#[derive(Default)]
+struct Runs {
+    by_id: HashMap<String, Run>,
+}
+
+impl Runs {
+    fn running(&self) -> bool {
+        self.by_id.values().any(|run| run.owner.is_some())
+    }
+
+    fn busy(&self, owner: Option<&str>) -> bool {
+        self.by_id.values().any(|run| run.owner.as_deref() == owner)
+    }
+
+    fn check_start(&self, id: &str, owner: Option<&str>) -> Result<(), String> {
+        if self.by_id.contains_key(id) {
+            return Err("运行编号已被占用。".into());
+        }
+        if self.busy(owner) {
+            return Err(if owner.is_some() {
+                "此宏正在运行。"
+            } else {
+                "正在列出窗口。"
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    fn stop_all(&self) {
+        for run in self.by_id.values() {
+            run.stop();
+        }
+    }
+
+    fn control(&self, method: &str, params: &Value) -> Result<Value, String> {
+        let run = params["id"]
+            .as_str()
+            .and_then(|id| self.by_id.get(id))
+            .ok_or("本次运行已结束。")?;
+        if method == "macro.stop" {
+            run.stop();
+        } else {
+            if run.cancelled.load(Ordering::Acquire) {
+                return Err("本次运行已停止。".into());
+            }
+            let decision = params["decision"].as_str().unwrap_or_default();
+            if !matches!(decision, "once" | "chat" | "deny") {
+                return Err("无效的运行授权。".into());
+            }
+            run.approval
+                .decide(params["ticket"].as_str().unwrap_or_default(), decision)?;
+        }
+        Ok(Value::Null)
     }
 }
 
 #[derive(Default)]
 pub struct Manager {
-    run: Option<Run>,
+    runs: Runs,
     triggers: triggers::Scheduler,
 }
 impl Manager {
@@ -147,16 +214,15 @@ impl Manager {
     ) -> Option<String> {
         use std::sync::mpsc::RecvTimeoutError;
         loop {
-            if !self.triggers.active() && self.run.is_none() {
+            if !self.triggers.active() && self.runs.by_id.is_empty() {
                 return requests.recv().ok();
             }
-            self.triggers.tick(
-                registry,
-                self.run.as_ref().map(|r| r.cancelled.as_ref()),
-                &emit,
-            );
+            // Drain hotkeys before handling even a ready request. Emergency
+            // stop must invalidate tickets before a queued start can use them.
+            let request = requests.recv_timeout(Duration::from_millis(15));
+            self.triggers.tick(registry, &self.runs, &emit);
             self.reap();
-            match requests.recv_timeout(Duration::from_millis(15)) {
+            match request {
                 Ok(raw) => return Some(raw),
                 Err(RecvTimeoutError::Timeout) => (),
                 Err(RecvTimeoutError::Disconnected) => return None,
@@ -165,13 +231,10 @@ impl Manager {
     }
 
     fn reap(&mut self) {
-        if self
-            .run
-            .as_ref()
-            .is_some_and(|run| run.thread.is_finished())
-        {
-            self.run = None;
-            self.triggers.arm(false);
+        let before = self.runs.by_id.len();
+        self.runs.by_id.retain(|_, run| !run.thread.is_finished());
+        if self.runs.by_id.len() != before {
+            self.triggers.arm(self.runs.running());
         }
     }
 
@@ -197,27 +260,32 @@ impl Manager {
                 };
                 let library = data.get("library").unwrap_or(&params["library"]);
                 self.triggers
-                    .configure(triggers::bindings(library)?, self.run.is_some());
+                    .configure(triggers::bindings(library)?, self.runs.running());
                 data["triggers"] = self.triggers.status();
                 Ok(data)
             }
             "macro.pauseTriggers" => {
                 let paused = params["paused"].as_bool().ok_or("无效的触发状态。")?;
-                self.triggers.pause(paused, self.run.is_some());
+                self.triggers.pause(paused, self.runs.running());
                 Ok(self.triggers.status())
             }
             "macro.run" | "macro.windows" => {
-                if self.run.is_some() {
-                    return Err("宏正在运行，请先停止。".into());
-                }
                 let id = key(&params["id"])?.to_string();
+                let picker = method == "macro.windows";
+                let owner = if picker {
+                    None
+                } else {
+                    Some(key(&params["macroId"])?)
+                };
+                self.runs.check_start(&id, owner)?;
                 if let Some(ticket) = params.get("trigger")
-                    && !self.triggers.accept(key(ticket)?, key(&params["macroId"])?)
+                    && !self
+                        .triggers
+                        .accept(key(ticket)?, owner.ok_or("无效的触发方式。")?)
                 {
                     return Err("触发已取消或过期。".into());
                 }
                 let entries = registry.entries();
-                let picker = method == "macro.windows";
                 let steps = if picker {
                     let spec = &entries
                         .iter()
@@ -242,9 +310,10 @@ impl Manager {
                 let engine = Engine::new(&steps, entries)?;
                 let approval = engine.approval.clone();
                 let cancelled = engine.cancelled.clone();
-                let flag = cancelled.clone();
+                let requested = Arc::new(AtomicBool::new(false));
+                let flag = requested.clone();
                 let job = id.clone();
-                let armed = self.triggers.arm(!picker);
+                let armed = !picker && self.triggers.arm(true);
                 let thread = thread::Builder::new()
                     .name("macro".into())
                     .spawn(move || {
@@ -259,38 +328,41 @@ impl Manager {
                             }
                             emit("macro.step",update)
                         };
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.run(report)))
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            if picker {
+                                engine.run(report)
+                            } else {
+                                engine.run_in_worker(report)
+                            }
+                        }))
                             .unwrap_or_else(|_| Err("执行中断，请检查目标程序的实际状态。".into()));
                         emit("macro.done",json!({
                             "id":job,"error":result.err(),"cancelled":flag.load(Ordering::Acquire),
                             "ms":start.elapsed().as_millis()
                         }));
                     })
-                    .map_err(|_|"无法启动宏。")?;
-                self.run = Some(Run {
+                    .map_err(|_| {
+                        self.triggers.arm(self.runs.running());
+                        "无法启动宏。"
+                    })?;
+                if let Some(owner) = owner {
+                    self.triggers.started(owner);
+                }
+                self.runs.by_id.insert(
                     id,
-                    cancelled,
-                    approval,
-                    thread,
-                });
+                    Run {
+                        owner: owner.map(str::to_owned),
+                        requested,
+                        cancelled,
+                        approval,
+                        thread,
+                    },
+                );
                 Ok(Value::Null)
             }
-            "macro.stop" | "macro.decide" => {
-                let run = self
-                    .run
-                    .as_ref()
-                    .filter(|r| params["id"] == r.id)
-                    .ok_or("本次运行已结束。")?;
-                if method == "macro.stop" {
-                    run.cancelled.store(true, Ordering::Release);
-                } else {
-                    let decision = params["decision"].as_str().unwrap_or_default();
-                    if !matches!(decision, "once" | "chat" | "deny") {
-                        return Err("无效的运行授权。".into());
-                    }
-                    run.approval
-                        .decide(params["ticket"].as_str().unwrap_or_default(), decision)?;
-                }
+            "macro.stop" | "macro.decide" => self.runs.control(method, params),
+            "macro.stopAll" => {
+                self.runs.stop_all();
                 Ok(Value::Null)
             }
             _ => Err("无法识别此操作。".into()),
@@ -301,6 +373,94 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Runs {
+        // No MCP calls or desktop input. These runs stay tracked until reaped.
+        pub(super) fn track(&mut self, id: &str, owner: Option<&str>) -> Arc<AtomicBool> {
+            self.check_start(id, owner).unwrap();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            self.by_id.insert(
+                id.to_owned(),
+                Run {
+                    owner: owner.map(str::to_owned),
+                    requested: Arc::default(),
+                    cancelled: cancelled.clone(),
+                    approval: Arc::default(),
+                    thread: thread::spawn(|| ()),
+                },
+            );
+            cancelled
+        }
+    }
+
+    #[test]
+    fn concurrent_runs_and_picker_have_independent_ids_and_cancellation() {
+        let mut runs = Runs::default();
+        let picker = runs.track("windows", None);
+        assert!(!runs.running());
+        assert!(runs.check_start("second", None).is_err());
+        let first = runs.track("job1", Some("a"));
+        assert!(runs.check_start("job2", Some("a")).is_err());
+        assert!(runs.check_start("job1", Some("b")).is_err());
+        let second = runs.track("job2", Some("b"));
+        assert!(runs.running());
+        assert!(runs.control("macro.stop", &json!({"id":"a"})).is_err());
+        assert!(!first.load(Ordering::Acquire));
+        runs.control("macro.stop", &json!({"id":"job1"})).unwrap();
+        assert!(first.load(Ordering::Acquire));
+        assert!(!second.load(Ordering::Acquire));
+        assert!(!picker.load(Ordering::Acquire));
+        // Stopping still owns the slot until input cleanup completes.
+        assert!(runs.check_start("job3", Some("a")).is_err());
+        runs.by_id.remove("job1");
+        assert!(runs.check_start("job3", Some("a")).is_ok());
+        assert!(runs.running());
+        runs.stop_all();
+        assert!(second.load(Ordering::Acquire));
+        assert!(picker.load(Ordering::Acquire));
+        let last = runs.track("job3", Some("a"));
+        drop(runs);
+        assert!(last.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_decision_requires_the_matching_run_id_and_ticket() {
+        let entry = crate::mcp::Entry {
+            spec: json!({"name":"demo","rawName":"demo","plugin":"demo","server":"demo",
+                "definition":"v1","group":"external","approval":true,"parameters":{"type":"object"}}),
+            invoke: Arc::new(|_, _| Ok(json!({}))),
+            remember: None,
+        };
+        let steps = json!([{"kind":"tool","id":"step","plugin":"demo","server":"demo",
+            "rawName":"demo","definition":"v1","args":{}}]);
+        let engine = Engine::new(&steps, vec![entry]).unwrap();
+        let mut runs = Runs::default();
+        runs.track("job1", Some("a"));
+        runs.track("job2", Some("b"));
+        runs.by_id.get_mut("job1").unwrap().approval = engine.approval.clone();
+        let asked = std::cell::Cell::new(false);
+        engine
+            .run(|event| {
+                if event["step"]["state"] == "approval" {
+                    asked.set(true);
+                    let decide = |id: &str, ticket: &str| {
+                        runs.control(
+                            "macro.decide",
+                            &json!({"id":id,"ticket":ticket,"decision":"once"}),
+                        )
+                    };
+                    let ticket = event["ticket"].as_str().unwrap();
+                    assert!(decide("job2", ticket).is_err());
+                    assert!(decide("job1", "stale").is_err());
+                    decide("job1", ticket).unwrap();
+                    assert!(decide("job1", ticket).is_err());
+                }
+                true
+            })
+            .unwrap();
+        assert!(asked.get());
+    }
+
     #[test]
     fn library_preserves_conflicting_edits_and_invalid_files() {
         let dir = std::env::temp_dir().join(storage::unique());

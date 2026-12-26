@@ -1,7 +1,9 @@
 /* Macro workspace shares the desktop's navigation and window chrome. */
 body:not(.macro-mode) #macro-workspace,
 .macro-mode :is(body>main,[data-role=rename],[data-role=delete-chat],[data-role=macro-live]:not(.mc-other)) {display:none}
-.top :is([data-role=macro-pause],[data-role=macro-resume]) {font-size:12px;gap:5px;flex:none;margin-right:6px}
+.top :is([data-role=macro-pause],[data-role=macro-resume],[data-role=macro-stop-all]) {font-size:12px;gap:5px;flex:none;margin-right:6px}
+.top [data-role=macro-stop-all] {color:#ffa49c}
+.top [data-role=macro-stop-all] .icon {width:14px}
 .top [data-role=macro-resume] {color:var(--accent);background:#8bdbbf11}
 .top :is([data-role=macro-pause],[data-role=macro-resume]) .icon {width:15px}
 .top [data-role=macro-live] {max-width:26vw;overflow:hidden;justify-content:start;font-size:13px}
@@ -12,6 +14,8 @@ body:not(.macro-mode) #macro-workspace,
 .ml-row .ml-trigger {display:flex;align-items:center;gap:4px;color:var(--muted);margin-left:auto;font-size:11px;overflow:hidden;max-width:55%}
 .ml-row .ml-trigger .icon {width:12px}
 .ml-row [data-trigger-state=paused] .ml-trigger {text-decoration:line-through}
+.ml-row .ml-running {color:var(--accent);font-size:11px;flex:none}
+.ml-row [data-run-state=approval] .ml-running {color:#ffd48b}
 .mc-toolbar [data-role=macro-save] {flex:none}
 @media(max-width:880px),(min-width:1041px) and (max-width:1140px) {
   #macro-workspace .mc-toolbar {gap:4px}

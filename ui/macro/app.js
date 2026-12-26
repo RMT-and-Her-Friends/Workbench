@@ -5,13 +5,20 @@ import {editor,button,dialog,setCatalog,validate,macroTools} from './steps.js'
 import {editTriggers} from './triggers.js'
 import {sideContext,selectPanel,revealGroup,dismissOverlay} from '../views/sidebars.js'
 
-const panel=find('#macro-workspace'),tree=find('.ml-tree'),canvas=find('.mc-canvas'),steps=find('.mc-steps')
+const tree=find('.ml-tree'),canvas=find('.mc-canvas'),steps=find('.mc-steps')
 const status=role('macro-status'),prompt=find('.mc-prompt'),log=find('.mc-log')
 const visible=()=>document.body.classList.contains('macro-mode')
-let uuid,edit,library,revision,active,run
-const folded=new Set()
-let version=0,saved=0,writing,timer,saveError='',logRows=new Map()
-let monitoring={errors:{},pending:[]},logOwner
+let uuid,edit,library,revision,active,picker,isClosing
+const folded=new Set(),jobs=new Map(),records=new WeakMap(),rowsByItem=new Map()
+let version=0,saved=0,writing,timer,saveError=''
+let monitoring={errors:{},pending:[]}
+
+// Events belong to a run ID. Keep only the latest record for each macro,
+// separate from the saved library and from temporary window lookups.
+function running(item=active){
+  if(picker&&picker.item===item)return picker
+  return jobs.get(records.get(item)?.id)
+}
 
 function describeTrigger(t){
   if(t.kind==='hotkey')return t.key
@@ -39,7 +46,7 @@ function triggerState(item,el){
 function triggerButtons(){
   const b=role('macro-triggers')
   b.hidden=active?.kind!=='macro'
-  b.disabled=!!run
+  b.disabled=!!running()
   const count=enabled(active).length
   const info=triggerState(active,b)
   b.title=info||'设置启动方式'
@@ -47,7 +54,7 @@ function triggerButtons(){
   const any=library?.items.some(item=>enabled(item).length)
   role('macro-resume').hidden=!monitoring.paused
   role('macro-pause').hidden=!any||monitoring.paused
-  role('macro-pause').title=monitoring.emergency?'暂停全部触发器，当前宏继续运行。Ctrl+Alt+End 可紧急停止。':'暂停全部触发器。全局急停键不可用，请返回工作台停止。'
+  role('macro-pause').title=monitoring.emergency?'暂停全部触发器，已启动的宏继续运行。Ctrl+Alt+End 可紧急停止。':'暂停全部触发器。全局急停键不可用，请返回工作台停止。'
 }
 function applyMonitoring(next){
   const prev=monitoring
@@ -69,8 +76,9 @@ async function setPaused(paused){
 function autoRun({id,macroId,triggerId}){
   // A library dialog may rename, move or delete the selected macro. Its
   // completion must never replace an authorization prompt for a live run.
-  if(run||monitoring.paused||!library||find('#macro-triggers[open],#macro-pop[open],#action[open] [data-role^="macro-"]'))return
+  if(monitoring.paused||!library||find('#macro-pop[open],#action[open] [data-role^="macro-"]'))return
   const item=parent(macroId)
+  if(running(item)||(item===active&&find('#macro-triggers[open]')))return
   const t=enabled(item).find(t=>t.id===triggerId)
   if(!t)return
   if(saved!==version||writing){
@@ -91,7 +99,7 @@ function saveState(){
   b.lastChild.textContent=saveError?'重试保存':writing?'保存中':version===saved?'已保存':'保存'
   b.title=saveError||'保存宏库 (Ctrl+S)'
   b.classList.toggle('mc-failed',!!saveError)
-  b.disabled=!library||!!writing||version===saved||!!run
+  b.disabled=!library||!!writing||version===saved
 }
 function persist(){
   clearTimeout(timer)
@@ -117,32 +125,34 @@ function persist(){
   saveState()
   return writing
 }
-function changed(){
+function changed(item=active){
   if(!library)return
   version++
   clearTimeout(timer)
   timer=setTimeout(persist,240)
   saveState()
-  if(!run)resetLog()
+  if(!running(item)&&records.delete(item)&&item===active)showRecord()
 }
 export async function flushMacros(){
-  if(run){
-    const {done}=run
-    stop()
+  if(jobs.size){
+    const done=Promise.all([...jobs.values()].map(job=>job.done))
+    stopAll()
     await Promise.race([done,new Promise(resolve=>setTimeout(resolve,3500))])
   }
   return persist()
 }
 export function leaveMacros(){
   document.body.classList.remove('macro-mode')
+  liveButton()
   edit.sidebar.dismiss()
   sideContext('chat')
   tree.querySelector('[aria-current]')?.removeAttribute('aria-current')
   find('.chat-item.active')?.setAttribute('aria-current','true')
 }
 export function macroKeys(e){
-  if(e.key==='Escape'&&run){
-    stop()
+  const current=visible()?running():jobs.size===1?jobs.values().next().value:null
+  if(e.key==='Escape'&&current&&!find('dialog[open]')){
+    stop(current)
     return true
   }
   if(!visible()||find('dialog[open]'))return false
@@ -154,19 +164,18 @@ export function macroKeys(e){
   return e.key==='Escape'
 }
 function actions(){
+  const run=running()
   const busy=!!run
   const current=active?.kind==='macro'
   edit.sidebar.state(current,busy)
-  tree.inert=busy
   steps.inert=busy
   find('.mc-title').inert=busy
-  for(const name of ['macro-new','macro-folder'])role(name).disabled=busy||!library
+  for(const name of ['macro-new','macro-folder'])role(name).disabled=!library
   role('macro-run').hidden=busy||!current
   role('macro-run').disabled=!current||!active.steps.some(s=>!s.disabled)
   role('macro-stop').hidden=!busy
   role('macro-stop').disabled=!!run?.stopping
-  role('macro-live').hidden=!busy
-  role('macro-live').classList.toggle('mc-other',busy&&run.item!==active)
+  liveButton()
   triggerButtons()
   saveState()
 }
@@ -178,7 +187,6 @@ async function loadLibrary(){
     library=loaded.library
     revision=loaded.revision
     applyMonitoring(loaded.triggers)
-    resetLog()
     render()
   }catch(error){
     tree.replaceChildren(h('p','',detail(error)),button('','重新读取',loadLibrary,'reload'))
@@ -201,13 +209,15 @@ function select(item,open=false){
   if(visible())sideContext(item?.kind==='macro'?'macro':'folder')
   if(open&&item===active){
     libraryTree()
+    liveButton()
     return
   }
+  // Changing editors detaches the input that requested the window list.
+  if(picker&&picker.item===active)stop(picker)
   active=item
   if(visible()&&item?.kind==='macro')selectPanel('ms-actions')
   for(let p=parent(item?.parent);p;p=parent(p.parent))folded.delete(p.id)
   edit.reset()
-  if(logOwner!==item)resetLog()
   render()
   canvas.scrollTop=0
   tree.querySelector('[aria-current=true]')?.scrollIntoView({block:'nearest'})
@@ -220,13 +230,13 @@ function create(kind,dest=visible()?(active?.kind==='folder'?active.id:active?.p
   item.name=base
   for(let i=2;names.has(item.name);i++)item.name=base+' '+i
   library.items.push(item)
-  changed()
+  changed(item)
   select(item,true)
   if(kind==='folder')rename(item)
 }
 function rename(item){
   confirmAction({title:'重命名'+(item.kind==='macro'?'宏':'文件夹'),value:item.name,label:'保存',action:'macro-rename-ok',accept:name=>{
-    item.name=name;changed();render()
+    item.name=name;changed(item);render()
   }})
   find('#action input').ariaLabel='名称'
 }
@@ -250,7 +260,7 @@ function options(item){
       while(p&&p!==item)p=parent(p.parent)
       if(p)continue
       choices.append(button('',f?path(f).join(' / '):'宏库根目录',()=>{
-        dest.close();item.parent=f?.id??null;changed();select(active)
+        dest.close();item.parent=f?.id??null;changed(item);select(active)
       },'folder'))
     }
     if(!choices.children.length)choices.append(h('p','','没有其他可用文件夹。'))
@@ -259,12 +269,28 @@ function options(item){
     if(siblings(item.id).length)return notify('请先移出或删除文件夹中的内容。')
     confirmAction({title:'删除'+name+'？',description:'将从本机删除「'+item.name+'」，此操作无法恢复。',label:'删除',action:'macro-delete-ok',accept:()=>{
       library.items=library.items.filter(i=>i!==item)
-      changed()
+      changed(item)
       select(active===item?parent(item.parent)||library.items[0]:active)
     }})
   })
 }
+function markRun(item){
+  const entry=rowsByItem.get(item)
+  if(!entry)return
+  const {button,badge,more}=entry
+  const job=running(item)
+  more.disabled=!!job
+  badge.hidden=!job
+  if(!job){
+    delete button.dataset.runState
+    badge.textContent=''
+    return
+  }
+  button.dataset.runState=job.stopping?'stopping':job.approval?'approval':'running'
+  badge.textContent=job.stopping?'停止中':job.approval?'待确认':'运行中'
+}
 function libraryTree(){
+  rowsByItem.clear()
   const rows=document.createDocumentFragment()
   function visit(id,depth){
     for(const i of siblings(id)){
@@ -279,6 +305,7 @@ function libraryTree(){
         }
         select(i,true)
       },folder?'folder':'macro')
+      const more=tool('more','管理 '+i.name,()=>options(i))
       b.title=path(i).join(' / ')
       if(folder){
         b.ariaExpanded=String(!folded.has(i.id))
@@ -286,6 +313,10 @@ function libraryTree(){
         b.dataset.folderId=i.id
       }else{
         b.dataset.macroId=i.id
+        const badge=h('small','ml-running')
+        b.append(badge)
+        rowsByItem.set(i,{button:b,badge,more})
+        markRun(i)
         const info=triggerState(i,b)
         if(info){
           b.title+='\n'+info
@@ -295,7 +326,6 @@ function libraryTree(){
         }
       }
       if(i===active&&visible()){row.classList.add('selected');b.ariaCurrent='true'}
-      const more=tool('more','管理 '+i.name,()=>options(i))
       more.dataset.role='macro-menu'
       row.append(b,more)
       rows.append(row)
@@ -324,73 +354,82 @@ function render(){
     h('h3','',active?'在此文件夹中创建宏':'创建第一个宏'),
     h('p','','把常用动作按顺序组合，随时在本机运行。'),
     button('macro-first','新建宏',()=>create('macro'),'plus')))
+  showRecord()
   actions()
 }
 
+function liveButton(){
+  const live=role('macro-live'),all=role('macro-stop-all')
+  const list=[...jobs.values()]
+  live.hidden=all.hidden=!list.length
+  if(!list.length)return
+  all.disabled=list.every(job=>job.stopping)
+  // Cycle through running macros, starting with any pending decisions.
+  list.sort((a,b)=>Number(!!b.approval)-Number(!!a.approval))
+  const current=visible()?running():null
+  const index=list.indexOf(current)
+  const next=list[0].approval&&!current?.approval?list[0]:list[(index+1)%list.length]
+  live.classList.toggle('mc-other',list.length>1||next.item!==active)
+  const label=next.stopping?'正在停止':next.approval?'宏等待确认':next.pick?'选择窗口':'宏运行中'
+  const text=(list.length>1?list.length+' 项 · ':'')+label+' · '+next.item.name
+  live.lastChild.textContent=text
+  live.title='切换到「'+path(next.item).join(' / ')+'」'
+  live.onclick=()=>select(next.item,true)
+}
+function refreshJobs(...changed){
+  for(const job of changed)markRun(job.item)
+  actions()
+}
 function setState(state,text){
   status.dataset.state=state
   status.replaceChildren(icon(({success:'check',error:'close',running:'clock',stopped:'stop'})[state]||'layers'),h('span','',text))
   status.title=text
-  if(logRows.size)status.append(h('small','',log.hidden?'展开记录':'收起记录'),icon(log.hidden?'up':'down'))
+  if(log.childElementCount)status.append(h('small','',log.hidden?'展开记录':'收起记录'),icon(log.hidden?'up':'down'))
   status.ariaExpanded=String(!log.hidden)
 }
-function clearMarks(){
-  for(const c of steps.querySelectorAll('[data-state]'))delete c.dataset.state
-}
-function resetLog(){
-  logOwner=null
+function permission(job){
   prompt.replaceChildren()
-  logRows.clear()
-  log.replaceChildren()
-  log.hidden=true
-  clearMarks()
-  setState('idle','就绪')
-}
-function permission(data){
+  if(!job?.approval||job.stopping)return
+  const data=job.approval
   const {id,ticket,preview,step}=data
   const buttons=h('div','mc-consent')
+  buttons.inert=!!job.deciding
   const decide=async decision=>{
+    if(job.approval!==data||job.stopping||job.deciding)return
+    job.deciding=true
     buttons.inert=true
     try{await request('macro.decide',{id,ticket,decision})}
-    catch(error){notify(detail(error));buttons.inert=false}
+    catch(error){
+      if(job.approval!==data)return
+      job.deciding=false
+      if(job.item===active)permission(job)
+      notify(detail(error))
+    }
   }
   buttons.append(button('macro-deny','拒绝',()=>decide('deny')))
-  if(data.rememberable&&!run.pick)buttons.append(button('macro-allow','本次运行允许此工具',()=>decide('chat')))
+  if(data.rememberable&&!job.pick)buttons.append(button('macro-allow','本次运行允许此工具',()=>decide('chat')))
   const once=button('macro-once','允许一次',()=>decide('once'))
   once.className='primary'
   buttons.append(once)
-  prompt.replaceChildren(h('strong','',(run.trigger?run.item.name+' · ':'')+'请确认操作 · '+step.name),
+  prompt.replaceChildren(h('strong','',job.item.name+' · 请确认操作 · '+step.name),
     h('pre','',[step.input,preview].filter(Boolean).join('\n')),buttons)
-  role('macro-live').lastChild.textContent='宏等待确认 · '+run.item.name
 }
-function update(data){
-  if(!run||data.id!==run.id)return
-  const {nodeId,step,result,ticket}=data
-  const target=run.item===active?steps.querySelector('[data-node-id="'+nodeId+'"]'):null
+function showStep({nodeId,step,result},scroll){
+  const target=steps.querySelector('[data-node-id="'+nodeId+'"]')
   const implicit=step.name==='list_windows'&&target&&target.dataset.action!=='list_windows'
-  if(data.windows&&run.pick){
-    if(data.truncated)notify('窗口过多，无法确认标题唯一。请减少打开的窗口后再试。')
-    else run.windows=data.windows
-  }
-  if(ticket&&!run.stopping)permission(data)
-  else{
-    prompt.replaceChildren()
-    role('macro-live').lastChild.textContent='宏运行中 · '+run.item.name
-  }
-  if(run.pick)return
   if(target){
     target.dataset.state=step.state
-    if(!['success','error','denied'].includes(step.state))target.scrollIntoView({block:'nearest'})
+    if(scroll&&!['success','error','denied'].includes(step.state))target.scrollIntoView({block:'nearest'})
   }
-  if(!logRows.has(step.seq)){
-    const row=h('div','mc-event')
-    logRows.set(step.seq,row)
+  let row=log.querySelector('[data-seq="'+step.seq+'"]')
+  if(!row){
+    row=h('div','mc-event')
+    row.dataset.seq=step.seq
     log.append(row)
   }
-  const row=logRows.get(step.seq)
   row.dataset.state=step.state
   const title=step.name==='list_windows'?'列出窗口':target?.querySelector('strong')?.textContent||step.name
-  const text=({approval:'等待授权',running:'执行中',success:'已完成',denied:'已拒绝',error:'失败'})[step.state]||'准备执行'
+  const text=({approval:'等待授权',running:'执行中',success:'已完成',denied:'已拒绝',error:'失败',stopped:'已停止'})[step.state]||'准备执行'
   row.replaceChildren(h('div','',h('span','',step.seq+'  '+title),h('small','',text)))
   const output=implicit?step.output:result??step.output
   if(output!=null && output!==''){
@@ -398,50 +437,105 @@ function update(data){
     body.dataset.role='macro-result'
     row.append(body)
   }
+  return title+' · '+text
+}
+function showStatus(job,summary){
+  if(!job)return setState('idle','就绪')
+  if(job.stopping)return setState('running','正在停止…')
+  if(job.state)return setState(job.state,job.prefix+job.message)
+  if(job.pick)return setState('running','选择窗口')
+  setState('running',job.prefix+(summary?summary+'　'+job.shortcut:'正在启动…'))
+}
+function showRecord(){
+  const record=records.get(active)
+  const job=running()||record
+  permission(job)
+  for(const c of steps.querySelectorAll('[data-state]'))delete c.dataset.state
+  log.replaceChildren()
+  log.hidden=!record?.expanded
+  let summary
+  if(record)for(const event of record.events.values())summary=showStep(event,false)
+  showStatus(job,summary)
   log.scrollTop=log.scrollHeight
-  setState('running',run.prefix+title+' · '+text+'　'+run.shortcut)
+}
+function update(data){
+  const job=jobs.get(data.id)
+  if(!job)return
+  const {nodeId,step,result,ticket}=data
+  if(data.windows&&job.pick){
+    if(data.truncated)notify('窗口过多，无法确认标题唯一。请减少打开的窗口后再试。')
+    else job.windows=data.windows
+  }
+  if(ticket||job.approval){
+    job.approval=ticket?data:null
+    job.deciding=false
+    if(job.item===active)permission(job)
+    refreshJobs(job)
+  }
+  if(job.pick)return
+  job.events.set(step.seq,{nodeId,step,result})
+  if(job.item===active){
+    showStatus(job,showStep(data,true))
+    log.scrollTop=log.scrollHeight
+  }
 }
 function complete(job,error,stopped=false,ms){
-  if(job!==run)return
-  run=null
-  prompt.replaceChildren()
+  if(!jobs.delete(job.id))return
+  job.approval=null
+  job.stopping=false
   if(job.pick){
+    picker=null
     job.resolve(error||stopped?null:job.windows)
     if(error&&!stopped)notify(error)
   }else{
-    if(stopped){
-      for(const el of panel.querySelectorAll('[data-state=running],[data-state=approval]'))el.dataset.state='stopped'
-      for(const label of log.querySelectorAll('[data-state=stopped] small'))label.textContent='已停止'
+    if(stopped||error){
+      for(const event of job.events.values()){
+        if(['running','approval','queued'].includes(event.step.state))event.step={...event.step,state:stopped?'stopped':'error'}
+      }
     }
-    log.hidden=!logRows.size
-    setState(stopped?'stopped':error?'error':'success',job.prefix+(stopped?'已停止':error||'运行完成 · '+ms+' ms'))
-    if(job.trigger&&error&&!stopped&&!visible())notify(job.item.name+' · '+error)
+    job.expanded=!!job.events.size
+    job.state=stopped?'stopped':error?'error':'success'
+    job.message=stopped?'已停止':error||'运行完成 · '+ms+' ms'
+    if(job.trigger&&error&&!stopped&&(!visible()||job.item!==active))notify(job.item.name+' · '+error)
     job.resolve()
   }
-  actions()
+  if(job.item===active)showRecord()
+  refreshJobs(job)
 }
-function stop(){
-  const job=run
+function stop(job){
   if(!job||job.stopping)return
-  job.stopping=true
-  prompt.replaceChildren()
-  actions()
-  setState('running','正在停止…')
-  if(!job.started)return
-  request('macro.stop',{id:job.id}).catch(error=>{
-    if(run===job){job.stopping=false;actions();notify(detail(error))}
+  cancel([job],'macro.stop',{id:job.id})
+}
+function stopAll(){
+  cancel([...jobs.values()].filter(job=>!job.stopping),'macro.stopAll',{})
+}
+function cancel(targets,method,params){
+  if(!targets.length)return
+  for(const job of targets)job.stopping=true
+  if(targets.includes(running()))showRecord()
+  refreshJobs(...targets)
+  if(!targets.some(job=>job.started))return
+  request(method,params).catch(error=>{
+    const remaining=targets.filter(job=>jobs.has(job.id))
+    if(!remaining.length)return
+    for(const job of remaining)job.stopping=false
+    if(remaining.includes(running()))showRecord()
+    refreshJobs(...remaining)
+    notify(detail(error))
   })
 }
 function start(pick=false,item=active,trigger=null){
-  if(run)return
+  if(isClosing()||running(item)||(pick&&picker))return
   let resolve
   const done=new Promise(r=>resolve=r)
   const prefix=trigger?item.name+' · '+trigger.label+' · ':''
-  const job=run={id:uuid(),shortcut:'Esc 停止',pick,resolve,done,item,trigger,prefix}
+  const job={id:uuid(),shortcut:'Esc 停止',pick,resolve,done,item,trigger,prefix,events:new Map()}
+  jobs.set(job.id,job)
+  if(pick)picker=job
+  else records.set(item,job)
   if(!trigger)dismissOverlay()
-  role('macro-live').lastChild.textContent=pick?'选择窗口':'宏运行中 · '+item.name
-  actions()
-  if(!pick){resetLog();logOwner=item;setState('running',prefix+'正在启动…')}
+  if(item===active)showRecord()
+  refreshJobs(job)
   ;(async()=>{
     if(!pick){
       if(!await persist())return complete(job,saveError)
@@ -453,11 +547,13 @@ function start(pick=false,item=active,trigger=null){
   return done
 }
 async function pickWindow(){
+  if(picker)return notify('请先完成当前窗口选择。')
+  const item=active
   const slot=find('#macro-triggers[open] .mt-approval')
   if(slot)slot.append(prompt)
   const windows=await start(true)
   if(slot)status.before(prompt)
-  if(!windows)return
+  if(!windows||item!==active||isClosing())return
   const options=h('div','mc-choices')
   const d=dialog('选择目标窗口',h('p','','运行时按完整标题查找，重名的窗口需要先区分。'),options)
   return new Promise(resolve=>{
@@ -474,14 +570,15 @@ async function pickWindow(){
 
 export function initMacros(config){
   uuid=config.uuid
+  isClosing=config.isClosing
   const pickers={pickWindow}
   if(navigator.platform.startsWith('Win'))pickers.pickImage=()=>request('macro.image').catch(error=>{notify(detail(error))})
   edit=editor({uuid,change:changed,render,pickers})
-  role('macro-live').onclick=()=>{if(run)select(run.item,true)}
+  role('macro-stop-all').onclick=stopAll
   role('macro-pause').onclick=()=>setPaused(true)
   role('macro-resume').onclick=()=>setPaused(false)
   role('macro-triggers').onclick=()=>{
-    if(run||active?.kind!=='macro')return
+    if(running()||active?.kind!=='macro')return
     const item=active
     editTriggers({item,library,uuid,tools:macroTools(),pickers,errors:monitoring.errors,save:async triggers=>{
       if(!await persist())return false
@@ -498,7 +595,7 @@ export function initMacros(config){
   role('macro-new').onclick=()=>create('macro')
   role('macro-folder').onclick=()=>create('folder')
   role('macro-run').onclick=()=>{
-    if(run||active?.kind!=='macro')return
+    if(running()||active?.kind!=='macro')return
     const error=validate(active.steps)
     if(error){
       edit.reveal(error.node)
@@ -508,25 +605,28 @@ export function initMacros(config){
     start()
   }
   role('macro-save').onclick=persist
-  role('macro-stop').onclick=stop
+  role('macro-stop').onclick=()=>stop(running())
   status.onclick=()=>{
-    if(!logRows.size)return
+    if(!log.childElementCount)return
     log.hidden=!log.hidden
+    records.get(active).expanded=!log.hidden
     setState(status.dataset.state,status.title)
   }
   runtimeEvents.addEventListener('catalog',({detail})=>{
     setCatalog(detail)
     edit.sidebar.catalog()
-    if(library&&!run)render()
+    if(library&&!running())render()
   })
   loadLibrary()
   runtimeEvents.addEventListener('macro.triggers',({detail})=>{if(library)applyMonitoring(detail)})
   runtimeEvents.addEventListener('macro.trigger',({detail})=>{if(!config.isClosing())autoRun(detail)})
   runtimeEvents.addEventListener('macro.hotkey',({detail})=>{
-    if(run?.id===detail.id)run.shortcut=detail.enabled?'Ctrl + Alt + End 停止':'全局快捷键不可用 · 返回工作台按 Esc'
+    const job=jobs.get(detail.id)
+    if(job)job.shortcut=detail.enabled?'Esc 停止当前 · Ctrl + Alt + End 全部急停':'全局快捷键不可用 · 返回工作台按 Esc'
   })
   runtimeEvents.addEventListener('macro.step',({detail})=>update(detail))
   runtimeEvents.addEventListener('macro.done',({detail})=>{
-    if(run?.id===detail.id)complete(run,detail.error,detail.cancelled,detail.ms)
+    const job=jobs.get(detail.id)
+    if(job)complete(job,detail.error,detail.cancelled,detail.ms)
   })
 }

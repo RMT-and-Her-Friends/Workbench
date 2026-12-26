@@ -428,6 +428,17 @@ pub(super) fn execute(
     }
     let (id, steps, route) = parse(name, arguments)?;
     with_target(&id, cancelled, |target| {
+        // A cancelled MCP request can still be releasing pressed keys.
+        // Keep physical input exclusive through session teardown.
+        static PHYSICAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _physical = if route.foreground() {
+            Some(PHYSICAL.lock().map_err(|_| "前台输入服务异常。")?)
+        } else {
+            None
+        };
+        if cancelled.load(Ordering::Acquire) {
+            return Err("已取消".into());
+        }
         for step in &steps {
             step.check_bounds(target)?;
         }

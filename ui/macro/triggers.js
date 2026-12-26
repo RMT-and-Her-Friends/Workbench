@@ -85,7 +85,7 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
   }
   const refresh = () => queueMicrotask(refreshPolicies)
   runtimeEvents.addEventListener('catalog',refresh)
-  dialog.append(heading,h('p','','工作台在托盘时也能触发。已有宏运行时，忽略新的触发。'),add,list,
+  dialog.append(heading,h('p','','工作台在托盘时也能触发。不同宏可同时运行，同一宏在运行时忽略重复触发。'),add,list,
     policies,h('div','mt-approval'),message,footer)
 
   // Keep the approval buttons accessible while the window list is pending.
