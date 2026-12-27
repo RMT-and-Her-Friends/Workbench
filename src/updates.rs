@@ -1,0 +1,240 @@
+//! Only the workbench UI can submit an update. Nothing here is an MCP tool.
+//! A single worker owns a bounded upload and the exact bytes reviewed by the user.
+use crate::{
+    frontend::{self, Frontend},
+    mcp::Registry,
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+const EXPIRED: &str = "预览已过期，请重新选择文件。";
+const INVALID: &str = "安装包不完整，请重新选择。";
+const MAX_PACKAGE: usize = 128 * 1024 * 1024;
+const CHUNK: usize = 384 * 1024;
+pub(crate) const IDLE: Duration = Duration::from_secs(10 * 60);
+
+pub(crate) struct Interface {
+    page: Frontend,
+    pub(crate) confirmed: bool,
+    rescued: bool,
+}
+impl Interface {
+    pub(crate) fn open(root: &Path, builtin: bool) -> Self {
+        let page = frontend::load(root, builtin);
+        let confirmed = page.status()["builtin"] == true;
+        Self {
+            page,
+            confirmed,
+            rescued: false,
+        }
+    }
+    pub(crate) fn fallback(&mut self, root: &Path) {
+        if self.confirmed {
+            return;
+        }
+        let _ = self.page.failed(root);
+        self.page = frontend::load(root, true);
+        self.rescued = true;
+        self.confirmed = true;
+    }
+    pub(crate) fn asset(&self, path: &str) -> Option<std::borrow::Cow<'static, [u8]>> {
+        self.page.asset(path)
+    }
+    fn status(&self) -> Value {
+        let mut state = self.page.status();
+        if self.rescued {
+            state["warning"] =
+                json!("新版界面未能按时启动，已切回内置界面。请检查更新包或恢复内置版本。");
+        }
+        state
+    }
+    fn ready(&mut self, root: &Path) -> Result<Value, String> {
+        if !self.confirmed {
+            self.page.ready(root)?;
+            self.confirmed = true;
+        }
+        Ok(self.status())
+    }
+}
+
+struct Upload {
+    ticket: String,
+    epoch: String,
+    kind: String,
+    size: usize,
+    bytes: Vec<u8>,
+    preview: Option<Value>,
+    touched: Instant,
+}
+impl Upload {
+    fn begin(epoch: &str, params: &Value) -> Result<Self, String> {
+        let kind = params["kind"].as_str().ok_or(INVALID)?;
+        let max = match kind {
+            "frontend" => 16 * 1024 * 1024,
+            "plugin" => MAX_PACKAGE,
+            _ => return Err(INVALID.into()),
+        };
+        let size = params["size"]
+            .as_u64()
+            .filter(|v| *v > 0 && *v <= max as u64)
+            .ok_or("文件为空或超出安装包大小限制。")?;
+        Ok(Self {
+            ticket: rmt_workbench::token().map_err(|_| "无法创建预览。")?,
+            epoch: epoch.into(),
+            kind: kind.into(),
+            size: size as usize,
+            bytes: Vec::new(),
+            preview: None,
+            touched: Instant::now(),
+        })
+    }
+
+    fn append(&mut self, p: &Value) -> Result<Value, String> {
+        let data = p["data"].as_str().ok_or(INVALID)?;
+        if self.preview.is_some()
+            || p["offset"].as_u64() != Some(self.bytes.len() as u64)
+            || data.is_empty()
+            || data.len() > CHUNK * 4 / 3
+        {
+            return Err(INVALID.into());
+        }
+        let part = STANDARD.decode(data).map_err(|_| INVALID)?;
+        if self.bytes.len() + part.len() > self.size {
+            return Err(INVALID.into());
+        }
+        self.bytes.extend(part);
+        self.touched = Instant::now();
+        Ok(json!(self.bytes.len()))
+    }
+
+    fn plugin(&self) -> Result<(&[u8], bool), String> {
+        if self.bytes.starts_with(b"RMTPLUGIN1\n") {
+            Ok((frontend::plugin_payload(&self.bytes)?, true))
+        } else if self.bytes.starts_with(b"PK\x03\x04") {
+            Ok((&self.bytes, false))
+        } else {
+            Err("请选择插件 ZIP 或已签名的 .rmtplugin 包。".into())
+        }
+    }
+}
+
+pub(crate) struct Service {
+    home: PathBuf,
+    ui: Arc<Mutex<Interface>>,
+    registry: Arc<Registry>,
+    upload: Option<Upload>,
+}
+impl Service {
+    pub(crate) fn new(home: PathBuf, ui: Arc<Mutex<Interface>>, registry: Arc<Registry>) -> Self {
+        Self {
+            home,
+            ui,
+            registry,
+            upload: None,
+        }
+    }
+    pub(crate) fn expire(&mut self) {
+        if self
+            .upload
+            .as_ref()
+            .is_some_and(|u| u.touched.elapsed() >= IDLE)
+        {
+            self.upload = None
+        }
+    }
+    pub(crate) fn handle(&mut self, epoch: &str, method: &str, p: &Value) -> Result<Value, String> {
+        self.expire();
+        match method {
+            "updates.ready" => return self.ui.lock().unwrap().ready(&self.home),
+            "updates.status" => {
+                let ui = self.ui.lock().unwrap().status();
+                return Ok(json!({"ui":ui,
+                "frontend":frontend::status(&self.home),"plugins":self.registry.package_list()}));
+            }
+            "updates.begin" => {
+                let upload = Upload::begin(epoch, p)?;
+                let reply = json!({"ticket":upload.ticket,"chunk":CHUNK});
+                self.upload = Some(upload);
+                return Ok(reply);
+            }
+            "updates.rollbackPlugin" => {
+                let name = p["name"].as_str().ok_or(INVALID)?;
+                let stamp = p["stamp"].as_str().ok_or(INVALID)?;
+                return self.registry.change_package(name, stamp, None);
+            }
+            "updates.rollbackUI" => return frontend::rollback(&self.home),
+            "updates.resetUI" => return frontend::reset(&self.home),
+            _ => {}
+        }
+        let upload = self
+            .upload
+            .as_mut()
+            .filter(|u| u.epoch == epoch && p["ticket"] == u.ticket)
+            .ok_or(EXPIRED)?;
+        match method {
+            "updates.cancel" => {
+                self.upload = None;
+                Ok(Value::Null)
+            }
+            "updates.append" => upload.append(p),
+            "updates.preview" => {
+                if upload.bytes.len() != upload.size {
+                    return Err(INVALID.into());
+                }
+                let info = if upload.kind == "frontend" {
+                    frontend::inspect(&self.home, &upload.bytes)?
+                } else {
+                    let (bytes, signed) = upload.plugin()?;
+                    self.registry.inspect_plugin(bytes, signed)?
+                };
+                upload.preview = Some(info.clone());
+                upload.touched = Instant::now();
+                Ok(info)
+            }
+            "updates.install" => {
+                let upload = self.upload.take().ok_or(EXPIRED)?;
+                let info = upload.preview.as_ref().ok_or(EXPIRED)?;
+                if upload.kind == "frontend" {
+                    return frontend::install(&self.home, &upload.bytes, info);
+                }
+                let (bytes, signed) = upload.plugin()?;
+                let name = info["name"].as_str().ok_or(INVALID)?;
+                self.registry
+                    .change_package(name, "", Some((bytes, signed, info)))
+            }
+            _ => Err(INVALID.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn uploads_are_bounded_ordered_and_immutable_after_preview() {
+        for size in [0, MAX_PACKAGE + 1] {
+            assert!(Upload::begin("a", &json!({"kind":"plugin","size":size})).is_err());
+        }
+        let mut upload = Upload::begin("a", &json!({"kind":"plugin","size":4})).unwrap();
+        let first = json!({"offset":0,"data":STANDARD.encode(b"PK")});
+        assert!(upload.append(&json!({"offset":1,"data":"abc"})).is_err());
+        upload.append(&first).unwrap();
+        assert!(upload.append(&first).is_err());
+        assert!(
+            upload
+                .append(&json!({"offset":2,"data":STANDARD.encode(b"abc")}))
+                .is_err()
+        );
+        upload
+            .append(&json!({"offset":2,"data":STANDARD.encode([3,4])}))
+            .unwrap();
+        assert!(!upload.plugin().unwrap().1);
+        upload.preview = Some(json!({}));
+        assert!(upload.append(&first).is_err());
+    }
+}

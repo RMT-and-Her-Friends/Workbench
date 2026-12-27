@@ -1,0 +1,62 @@
+#macro-launcher {
+  position:fixed;top:60px;right:14px;z-index:5;
+  width:min(392px,100vw - 28px);max-height:calc(100vh - 76px);
+  display:flex;flex-direction:column;overflow:auto;overscroll-behavior:contain;
+  background:var(--panel);border:1px solid #ffffff21;border-radius:16px;
+  box-shadow:0 12px 36px #0005;font-size:13px;
+}
+#macro-launcher button {height:30px;padding:0 8px;border-radius:7px}
+#macro-launcher .icon {width:16px;height:16px}
+.launch-head,.launch-modes,.launch-foot,.launch-edit,.launch-center {display:flex;align-items:center;gap:4px}
+.launch-head {flex:none;flex-wrap:wrap;padding:12px;border-bottom:1px solid var(--line)}
+.launch-head strong {font-size:14px;margin:0 auto 0 4px}
+.launch-modes {border-radius:9px;background:var(--field);padding:3px;gap:2px}
+#macro-launcher .launch-modes button {height:25px;font-size:12px;color:var(--soft)}
+#macro-launcher .launch-modes [aria-pressed=true] {background:#8bdbbf24;color:var(--accent)}
+.launch-form {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;flex:none;padding:12px 14px}
+.launch-form select {
+  width:100%;height:32px;min-width:0;font:inherit;padding:0 8px;border-radius:7px;
+  background:var(--field);border:1px solid #ffffff21;color:var(--text);outline-color:var(--accent)
+}
+.launch-form select:first-child,.launch-form small {grid-column:1/-1}
+.launch-form small,.launch-foot small {font-size:12px;color:var(--soft)}
+#macro-launcher [data-role=launcher-add] {background:var(--accent);color:var(--ink);height:32px;padding:0 16px}
+.launch-body {overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;min-height:70px;padding:12px}
+.launch-body[data-layout=manage] {padding-top:0;min-height:0}
+.launch-edit {padding:6px 0;border-top:1px solid var(--line)}
+.launch-edit span,.launch-foot span {overflow:hidden;white-space:nowrap;text-overflow:ellipsis;display:block}
+.launch-edit span {flex:1}
+.launch-edit button,.launch-head>button {color:var(--soft)}
+.launch-body[data-layout=buttons],.launch-body[data-layout=list] {display:grid;gap:8px}
+.launch-body[data-layout=buttons] {grid-template-columns:repeat(2,minmax(0,1fr))}
+#macro-launcher [data-role=launcher-empty] {grid-column:1/-1;display:flex;margin:8px auto;color:var(--accent)}
+#macro-launcher .launch-tile {
+  flex-direction:column;gap:0;height:72px;line-height:1.4;max-width:100%;
+  background:var(--field);border:1px solid var(--line);border-radius:11px
+}
+#macro-launcher .launch-tile[aria-current],#macro-launcher .launch-tile:hover {
+  border-color:#8bdbbf80;background:#8bdbbf10
+}
+.launch-tile span {max-width:100%;font-weight:500}
+.launch-tile .launch-preset {font-size:12px;color:var(--soft);font-weight:400}
+.launch-tile small {color:var(--accent);font-size:12px}
+.launch-tile[data-state=stopped] small {color:var(--muted)}
+.launch-tile:is([data-state=error],[data-state=missing]) small,#macro-launcher [data-role=launcher-stop] {color:#ffa49c}
+.launch-tile:is([data-state=paused],[data-state=pausing],[data-state=approval],[data-state=repair]) small {color:#ffd48b}
+#macro-launcher [data-layout=list] .launch-tile {flex-direction:row;height:42px;padding:0 12px;gap:10px;justify-content:start}
+[data-layout=list] .launch-tile small {margin-left:auto}
+.launch-ring {position:relative;aspect-ratio:1.1;background:radial-gradient(ellipse closest-side,transparent 70%,#8bdbbf30 70.5%,transparent 71.5%)}
+#macro-launcher .launch-ring .launch-tile,.launch-center {position:absolute;transform:translate(-50%,-50%)}
+#macro-launcher .launch-ring .launch-tile {width:29%;height:22%;padding:0 6px;border-radius:18px}
+.launch-center {left:50%;top:50%;flex-direction:column;color:var(--soft);font-size:12px;font-variant-numeric:tabular-nums}
+#macro-launcher .launch-center>.icon {color:var(--accent);width:24px;height:24px}
+.launch-foot {flex:none;padding:10px 12px;border-top:1px solid var(--line)}
+.launch-foot>div {flex:1;min-width:0;margin-left:3px}
+.launch-foot button {background:var(--hover)}
+@media(max-width:360px) {
+  .launch-head strong {width:100%;margin-bottom:6px}
+  .launch-modes {margin-right:auto}
+  .launch-ring {aspect-ratio:.9}
+  .launch-foot {flex-wrap:wrap}
+  .launch-foot>div {flex-basis:100%}
+}

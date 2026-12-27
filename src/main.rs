@@ -7,6 +7,7 @@ mod ai_tools;
 mod ai_transport;
 mod chrome;
 mod data_home;
+mod frontend;
 mod geometry;
 mod host;
 mod journal;
@@ -20,6 +21,7 @@ mod tool_executor;
 mod trace;
 #[cfg(windows)]
 mod tray;
+mod updates;
 mod wake;
 mod window;
 

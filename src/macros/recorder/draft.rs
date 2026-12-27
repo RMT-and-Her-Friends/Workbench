@@ -12,7 +12,8 @@ pub(super) fn find<'a>(tools: &'a [Entry], group: &str, name: &str) -> Option<&'
 
 pub(super) fn variant(spec: &Value, args: Value, source: &str, label: &str) -> Value {
     let step = json!({"id":"draft","kind":"tool","title":spec["title"],"plugin":spec["plugin"],
-        "server":spec["server"],"rawName":spec["rawName"],"definition":spec["definition"],"args":args});
+        "server":spec["server"],"rawName":spec["rawName"],
+        "definition":spec.get("macroDefinition").unwrap_or(&spec["definition"]),"args":args});
     json!({"source":source,"label":label,"step":step})
 }
 

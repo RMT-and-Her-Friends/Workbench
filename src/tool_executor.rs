@@ -427,7 +427,11 @@ impl<'a> ToolSession<'a> {
             }
         }
         self.check()?;
-        step.show("running", "")?;
+        if let Some(id) = entry.spec["sessionPreview"].as_str() {
+            step.emit("running", "", json!({"sessionPreview":id}))?;
+        } else {
+            step.show("running", "")?;
+        }
         self.check()?;
         let trace = crate::trace::current();
         if crate::journal::enabled("mcp", "debug") {
@@ -548,7 +552,18 @@ impl<'a> ToolSession<'a> {
                 }
                 Ok(json!({"ok":true,"result":value}))
             }
-            Err(error) => step.error(error.code(), error.message()),
+            Err(error) => {
+                if let crate::mcp::CallError::PluginHint { display, .. } = &error {
+                    // The local macro can show the same diagnosis in its repair
+                    // panel. A chat model receives only the host's generic error.
+                    if local {
+                        return step.error(error.code(), display);
+                    }
+                    step.show("error", display)?;
+                    return Ok(json!({"ok":false,"code":error.code(),"error":error.message()}));
+                }
+                step.error(error.code(), error.message())
+            }
         }
     }
 }
@@ -613,6 +628,42 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(2));
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn session_preview_and_plugin_hints_do_not_enter_chat_results() {
+        let approval = Approval::default();
+        let grants = Grants::default();
+        let cancelled = AtomicBool::new(false);
+        let mut session = ToolSession::new(&approval, &cancelled, &grants, Origin::Chat(&[]));
+        let mut entry = tool(|_| unreachable!());
+        entry.spec["sessionPreview"] = json!("local-preview-id");
+        entry.invoke = Arc::new(|_, _| {
+            Err(crate::mcp::CallError::PluginHint {
+                display: "插件提示 · 页面加载失败。".into(),
+                timeout: true,
+            })
+        });
+        let states = std::cell::RefCell::new(Vec::new());
+        let report = |event: Value| {
+            let step = &event["step"];
+            assert!(!step.to_string().contains("local-preview-id"));
+            if step["state"] == "running" {
+                assert_eq!(event["sessionPreview"], "local-preview-id");
+            } else {
+                assert!(event.get("sessionPreview").is_none());
+                assert_eq!(step["output"], "插件提示 · 页面加载失败。");
+            }
+            states.borrow_mut().push(step["state"].clone());
+            true
+        };
+        let result = session
+            .execute(&entry, "{}", Step::new(1, 1, "demo", &report))
+            .unwrap();
+        assert_eq!(*states.borrow(), ["running", "error"]);
+        assert_eq!(result["code"], "timeout");
+        assert!(!result.to_string().contains("页面加载失败"));
+        assert!(!result.to_string().contains("local-preview-id"));
     }
 
     #[test]

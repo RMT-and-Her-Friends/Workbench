@@ -1,0 +1,238 @@
+use super::*;
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+
+struct Fixture {
+    home: PathBuf,
+    pair: Ed25519KeyPair,
+    key: Key,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let home = std::env::temp_dir().join(format!("rmt-ui-{}", storage::unique()));
+        fs::create_dir(&home).unwrap();
+        let pair = Ed25519KeyPair::generate().unwrap();
+        let key = pair.public_key().as_ref().try_into().unwrap();
+        Self {
+            home: dunce::canonicalize(home).unwrap(),
+            pair,
+            key,
+        }
+    }
+
+    fn sign(&self, marker: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut message = [marker, payload].concat();
+        message.extend_from_slice(self.pair.sign(&message).as_ref());
+        message
+    }
+
+    fn ui(&self, manifest: &Value) -> Vec<u8> {
+        self.sign(release::UI, manifest.to_string().as_bytes())
+    }
+
+    fn install(&self, version: &str) -> Value {
+        let bytes = self.ui(&manifest(version));
+        let info = preview(&State::read(&self.home).unwrap(), &bytes, self.key)
+            .unwrap()
+            .1;
+        install_with(&self.home, &bytes, &info, self.key).unwrap()
+    }
+
+    fn load(&self) -> Frontend {
+        load_with(&self.home, false, Ok(self.key))
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.home).unwrap();
+    }
+}
+
+fn manifest(version: &str) -> Value {
+    json!({"host":format!("={HOST}"),"api":1,"version":version,"files":[
+        {"path":"index.html","text":"<script type=\"module\" src=\"./main.js\"></script>"},
+        {"path":"main.js","text":"export const ok = true"}
+    ]})
+}
+
+#[test]
+fn signature_binds_kind_key_and_all_bytes() {
+    let f = Fixture::new();
+    let raw = b"PK\x03\x04archive";
+    let mut signed = f.sign(release::PLUGIN, raw);
+    assert_eq!(
+        release::verify(f.key, &signed, release::PLUGIN).unwrap(),
+        raw
+    );
+    assert!(release::verify(f.key, &signed, release::UI).is_err());
+    let changed = [release::UI, &signed[release::PLUGIN.len()..]].concat();
+    assert!(release::verify(f.key, &changed, release::UI).is_err());
+    let other = Fixture::new();
+    assert!(release::verify(other.key, &signed, release::PLUGIN).is_err());
+    signed[release::PLUGIN.len()] ^= 1;
+    assert!(release::verify(f.key, &signed, release::PLUGIN).is_err());
+    assert!(release::verify(f.key, &[], release::PLUGIN).is_err());
+}
+
+#[test]
+fn even_signed_files_must_match_the_host_and_asset_policy() {
+    let f = Fixture::new();
+    let valid = manifest("100.0.1");
+    for (path, value) in [
+        ("/version", json!(HOST)),
+        ("/version", json!(format!("{HOST}+metadata"))),
+        ("/version", json!("bad")),
+        ("/host", json!(">9999.0.0")),
+        ("/api", json!(2)),
+        ("/files/0/path", json!("extra.html")),
+        ("/files/1/text", json!("bad\0data")),
+        ("/files/0/text", json!("<script src='missing.js'></script>")),
+        (
+            "/files/0/text",
+            json!("<script src='./main.js'></script><link href='./missing.css'>"),
+        ),
+    ] {
+        let mut bad = valid.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        assert!(release::parse(f.key, &f.ui(&bad)).is_err(), "{path}");
+    }
+    for path in [
+        "main.js",
+        "../escape.js",
+        "/file.js",
+        "a\\b.js",
+        "file.exe",
+        "a//b.css",
+        "a%20b.js",
+    ] {
+        let mut bad = valid.clone();
+        bad["files"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"path":path,"text":"bad"}));
+        assert!(release::parse(f.key, &f.ui(&bad)).is_err(), "{path}");
+    }
+}
+
+#[test]
+fn install_rechecks_preview_and_never_mixes_resources() {
+    let f = Fixture::new();
+    let home = &f.home;
+    let bytes = f.ui(&manifest("100.0.1"));
+    let info = preview(&State::read(home).unwrap(), &bytes, f.key)
+        .unwrap()
+        .1;
+    assert!(!home.join("frontend").exists());
+    let mut changed = manifest("100.0.1");
+    changed["files"][1]["text"] = json!("export const ok = null");
+    assert!(install_with(home, &f.ui(&changed), &info, f.key).is_err());
+    assert_eq!(
+        install_with(home, &bytes, &info, f.key).unwrap()["pending"],
+        true
+    );
+    assert!(install_with(home, &bytes, &info, f.key).is_err());
+    assert!(
+        preview(
+            &State::read(home).unwrap(),
+            &f.ui(&manifest("100.0.0")),
+            f.key
+        )
+        .is_err()
+    );
+    assert!(load_with(home, true, Ok(f.key)).status()["builtin"] == true);
+    assert_eq!(
+        load_with(home, false, Err("no key")).status()["trust"],
+        false
+    );
+    let ui = f.load();
+    assert_eq!(ui.status()["activeVersion"], "100.0.1");
+    assert!(ui.asset("/ui/protocol.js").is_none());
+    assert!(ui.asset("/ui/index.html").is_some());
+    ui.ready(home).unwrap();
+    assert_eq!(status(home)["pending"], false);
+    let path = State::read(home).unwrap().installed.unwrap().path(home);
+    fs::write(path, f.ui(&changed)).unwrap();
+    assert_eq!(
+        ui.asset("/ui/main.js").unwrap().as_ref(),
+        b"export const ok = true"
+    );
+    let fallback = f.load();
+    assert_eq!(fallback.status()["builtin"], true);
+    assert!(fallback.status()["warning"].is_string());
+    assert!(fallback.asset("/ui/protocol.js").is_some());
+}
+
+#[test]
+fn watchdog_retires_only_the_page_that_failed() {
+    let f = Fixture::new();
+    f.install("100.0.1");
+    let old = f.load();
+    old.ready(&f.home).unwrap();
+    f.install("100.0.2");
+    old.failed(&f.home).unwrap();
+    let latest = f.load();
+    assert_eq!(latest.status()["activeVersion"], "100.0.2");
+    latest.ready(&f.home).unwrap();
+    latest.failed(&f.home).unwrap();
+    assert_eq!(f.load().status()["activeVersion"], "100.0.1");
+    old.failed(&f.home).unwrap();
+    assert_eq!(f.load().status()["builtin"], true);
+}
+
+#[test]
+fn failed_boot_returns_to_the_last_confirmed_package_or_builtin() {
+    let f = Fixture::new();
+    let home = &f.home;
+    f.install("100.0.1");
+    f.load().ready(home).unwrap();
+    f.install("100.0.2");
+    assert_eq!(f.install("100.0.3")["previousVersion"], "100.0.1");
+    let first = f.load();
+    assert_eq!(first.status()["activeVersion"], "100.0.3");
+    let recovered = f.load();
+    assert!(recovered.status()["warning"].is_string());
+    assert_eq!(recovered.status()["activeVersion"], "100.0.1");
+    assert_eq!(f.load().status()["activeVersion"], "100.0.1");
+    assert!(rollback(home).unwrap()["installedVersion"].is_null());
+    f.install("100.0.4");
+    let _failed = f.load();
+    first.ready(home).unwrap();
+    assert_eq!(f.load().status()["builtin"], true);
+    assert!(status(home)["installedVersion"].is_null());
+}
+
+#[test]
+fn manual_rollback_verifies_the_previous_snapshot_before_replacing_anything() {
+    let f = Fixture::new();
+    let home = &f.home;
+    f.install("100.0.1");
+    f.load().ready(home).unwrap();
+    f.install("100.0.2");
+    f.load().ready(home).unwrap();
+    let path = State::read(home).unwrap().previous.unwrap().path(home);
+    let original = fs::read(&path).unwrap();
+    fs::write(&path, b"broken").unwrap();
+    assert!(rollback_with(home, Ok(f.key)).is_err());
+    assert_eq!(f.load().status()["activeVersion"], "100.0.2");
+    fs::write(path, original).unwrap();
+    let result = rollback_with(home, Ok(f.key)).unwrap();
+    assert_eq!(result["installedVersion"], "100.0.1");
+    assert!(result["previousVersion"].is_null());
+    assert_eq!(f.load().status()["activeVersion"], "100.0.1");
+}
+
+#[test]
+fn malformed_state_cannot_select_external_paths_or_block_reset() {
+    let f = Fixture::new();
+    let home = &f.home;
+    f.install("100.0.1");
+    let mut state = State::read(home).unwrap();
+    state.installed.as_mut().unwrap().sha256 = "../outside".to_string();
+    state.save(home).unwrap();
+    fs::write(home.join("outside.rmtui"), b"keep").unwrap();
+    assert!(f.load().status()["warning"].is_string());
+    assert!(status(home)["stateWarning"].is_string());
+    assert!(reset(home).unwrap()["installedVersion"].is_null());
+    assert_eq!(fs::read(home.join("outside.rmtui")).unwrap(), b"keep");
+}

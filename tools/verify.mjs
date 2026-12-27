@@ -12,14 +12,21 @@ function run(command, ...args) {
   if (result.status !== 0) process.exit(result.status ?? 1)
 }
 
+for (const file of readdirSync(path.join(root,'optional/browser'))) {
+  if (file.endsWith('.mjs')) run(process.execPath,'--check',path.join('optional/browser',file))
+}
 for (const dir of ['ui','conformance','tools','examples']) {
   for (const file of readdirSync(path.join(root,dir), { recursive:true })) {
     if (file.endsWith('.js') || file.endsWith('.mjs')) run(process.execPath,'--check',path.join(dir,file))
   }
 }
 run(process.execPath,'--test','conformance/ci-result.test.mjs','conformance/organize-rules.test.mjs',
+  'conformance/tool-definition.test.mjs',
+  'conformance/contributions.test.mjs',
+  'conformance/widgets.test.mjs','conformance/text-utils.test.mjs','conformance/view-actions.test.mjs',
   'conformance/action-compose.test.mjs','conformance/action-links.test.mjs','conformance/palette.test.mjs',
   'conformance/expand.test.mjs','conformance/history.test.mjs','conformance/fields.test.mjs','conformance/window-binding.test.mjs','conformance/calendar.test.mjs',
+  'conformance/assist.test.mjs','conformance/launcher.test.mjs','optional/browser/runtime.test.mjs','optional/browser/records.test.mjs',
   'conformance/package-graph.test.mjs','conformance/package-resources.test.mjs',
   'conformance/legacy-import.test.mjs','conformance/legacy-steps.test.mjs',
   'conformance/timeline.test.mjs','conformance/playback.test.mjs',
@@ -50,6 +57,9 @@ if (!process.argv.includes('--quick')) {
     run(process.execPath, 'conformance/replace-windows.mjs')
     run(process.execPath, 'conformance/palette-windows.mjs')
     run(process.execPath, 'conformance/plugins-windows.mjs')
+    run(process.execPath, 'conformance/compatibility-windows.mjs')
+    run(process.execPath, 'conformance/updates-windows.mjs')
+    run(process.execPath, 'conformance/views-windows.mjs')
     run(process.execPath, 'conformance/parallel-macros-windows.mjs')
     run(process.execPath, 'conformance/flows-windows.mjs')
     run(process.execPath, 'conformance/conditions-windows.mjs')
@@ -64,6 +74,8 @@ if (!process.argv.includes('--quick')) {
     run(process.execPath, 'conformance/timeline-windows.mjs')
     run(process.execPath, 'conformance/versions-windows.mjs')
     run(process.execPath, 'conformance/packages-windows.mjs')
+    run(process.execPath, 'conformance/launcher-windows.mjs')
+    run(process.execPath, 'conformance/assist-windows.mjs')
     run(process.execPath, 'conformance/p1-desktop-windows.mjs')
     run(process.execPath, 'conformance/p1-services-windows.mjs')
     run(process.execPath, 'conformance/interaction-windows.mjs')

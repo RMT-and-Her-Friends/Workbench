@@ -1,5 +1,7 @@
 import {h,icon} from '../dom.js'
 import {request,runtimeEvents} from '../protocol.js'
+import {sessionButton} from '../session-view.js'
+import {setUIContributions,pluginViews} from '../contributions.js'
 import {find,role,notify,detail} from './controls.js'
 import {dismissOverlay} from '../views/sidebars.js'
 import {macroToolSteps} from '../macro/action-links.js'
@@ -161,9 +163,52 @@ export function macroPolicies(steps,items) {
 }
 
 let macroOnly=[]
-export function initTools({tools,flows=[],servers:services,plugins,pluginWarnings,pluginDir}) {
+function capabilityNames(value) {
+  return Array.isArray(value) ? value.filter(name => typeof name === 'string' && name.trim()) : []
+}
+
+function hostDetails(host) {
+  const version = typeof host?.version === 'string' ? host.version.trim() : ''
+  const names = capabilityNames(host?.capabilities)
+  const title = '工作台 '+(version || '版本未知')
+  if (!names.length) return h('div','',title)
+  const details = h('details','host-capabilities',
+    h('summary','',icon('down'),title,h('span','',names.length+' 项能力')),
+    ...names.map(name => h('code','',name)))
+  details.open = !!pluginList.querySelector('.host-capabilities[open]')
+  return details
+}
+
+function pluginRequirements(p,host) {
+  const version = typeof p.requires?.host === 'string' ? p.requires.host.trim() : ''
+  const names = capabilityNames(p.requires?.capabilities)
+  const lines = []
+  if (version) lines.push(h('div','','需要工作台 ',h('bdi','',version)))
+  if (names.length) lines.push(h('div','','所需能力　',h('bdi','',names.join('、'))))
+  if (p.compatible === false) {
+    const reason = typeof p.compatibilityError === 'string' ? p.compatibilityError.trim() : ''
+    const available = capabilityNames(host?.capabilities)
+    const missing = Array.isArray(host?.capabilities) ? names.filter(name => !available.includes(name)) : []
+    const fallback = missing.length ? '缺少能力　'+missing.join('、') : '当前工作台不满足插件要求。'
+    lines.push(h('div','server-error','不兼容，无法启用。',reason || fallback))
+  }
+  return lines
+}
+
+function renderPluginViews(plugin,target) {
+  return pluginViews(plugin.name,target).map(({title,description,steps})=>{
+    const section=h('section','plugin-guide',h('strong','',h('bdi','',title)),
+      description?h('div','',description):null,
+      steps.length?h('ol','',...steps.map(step=>h('li','',step))):null)
+    section.dataset.plugin=plugin.name
+    return section
+  })
+}
+
+export function initTools({tools,flows=[],servers:services,plugins,pluginWarnings,pluginDir,host}) {
   macroFlows = flows
-  runtimeEvents.dispatchEvent(new CustomEvent('catalog',{detail:{tools,flows,plugins}}))
+  setUIContributions(plugins)
+  runtimeEvents.dispatchEvent(new CustomEvent('catalog',{detail:{tools,flows,plugins,servers:services}}))
   catalog.clear()
   macroOnly=tools.filter(item=>item.macro?.macroOnly===true)
   for (const item of tools) if(item.macro?.macroOnly!==true) catalog.set(item.name,item)
@@ -175,32 +220,37 @@ export function initTools({tools,flows=[],servers:services,plugins,pluginWarning
   lastQuery = undefined
   const warn = text => h('div','server-error',text)
   const summary = pluginsView.querySelector('summary span')
-  const warnings = pluginWarnings.length > 0 || plugins.some(p => p.warnings.length)
+  const warnings = pluginWarnings.length > 0 || plugins.some(p => p.compatible === false || p.warnings.length)
   summary.textContent = active.length+'/'+plugins.length+' 已启用' + (warnings ? ' · 有提示' : '')
   pluginsView.dataset.warning = String(warnings)
   pluginList.replaceChildren(
+    hostDetails(host),
     h('div','', '将插件文件夹放入以下目录后刷新列表。',h('code','',pluginDir)),
-    manualSkills.length ? h('div','', '在输入框键入 / 选择技能，发送时加载正文。') : null,
+    ...(manualSkills.length ? [h('div','', '在输入框键入 / 选择技能，发送时加载正文。')] : []),
     ...pluginWarnings.map(warn),
     ...plugins.toSorted((a,b) => a.bundled-b.bundled).map(p => {
-      const action = h('button','',p.enabled ? '停用' : p.bundled ? '启用' : '信任并启用')
+      const blocked = !p.enabled && p.compatible === false
+      const action = h('button','',p.enabled ? '停用' : blocked ? '不可启用' : p.bundled ? '启用' : '信任并启用')
       action.dataset.role = p.enabled ? 'plugin-disable' : 'plugin-enable'
       action.dataset.plugin = p.name
       action.ariaLabel = action.textContent+' '+p.name
-      action.onclick = () => reloadTools('ai.plugin',{name:p.name,stamp:p.stamp,enabled:!p.enabled})
+      action.disabled = blocked
+      if (!blocked) action.onclick = () => reloadTools('ai.plugin',{name:p.name,stamp:p.stamp,enabled:!p.enabled})
       const meta = [p.bundled && '预装', p.displayName && p.displayName !== p.name && p.name, p.version].filter(Boolean)
       return h('div','plugin-row',
-        h('div','plugin-title',h('bdi','',p.displayName || p.name),h('span','',meta.join(' · ')),p.enabled ? action : null),
+        h('div','plugin-title',h('bdi','',p.displayName || p.name),h('span','',meta.join(' · ')),p.enabled || blocked ? action : null),
         p.description ? h('div','',p.description) : null,
+        ...pluginRequirements(p,host),
         h('code','',p.path),
         p.servers.length ? h('div','plugin-policy',h('bdi','', 'MCP 服务　'+p.servers.join('、')),
           h('span','', '默认授权'),policySelect(p)) : null,
         p.skills.length ? h('div','', '技能　',h('bdi','',p.skills.map(s => s.command).join('、'))) : null,
+        ...renderPluginViews(p,'plugin.details'),
         ...p.warnings.map(warn),
-        p.enabled ? null : h('div','plugin-title',p.servers.length ? warn('启用后，插件会以当前用户权限运行本地程序。') : null,action))
+        p.enabled || blocked ? null : h('div','plugin-title',p.servers.length ? warn('启用后，插件会以当前用户权限运行本地程序。') : null,action))
     }))
   renderSideTools()
-  renderSidePlugins(plugins,pluginWarnings)
+  renderSidePlugins(plugins,pluginWarnings,host)
   changed = true
 }
 
@@ -256,7 +306,7 @@ function servicePolicy(s) {
   return s.concurrency ? mode + ' · 并发上限 ' + s.concurrency : mode
 }
 
-function renderSidePlugins(plugins,warnings) {
+function renderSidePlugins(plugins,warnings,host) {
   const list = find('#side-plugin-list')
   const opened = new Set([...list.querySelectorAll('details[open]')].map(el=>el.dataset.name))
   find('.side-overview span').textContent = plugins.filter(p=>p.enabled).length+' / '+plugins.length+' 已启用'
@@ -265,14 +315,17 @@ function renderSidePlugins(plugins,warnings) {
     const ids = p.servers.map(id => p.bundled || id === p.name ? id : p.name+'/'+id)
     const services = servers.filter(s => ids.includes(s.id))
     const offline = services.some(s=>!s.online)
-    const status = h('small','',!p.enabled ? '已停用' : offline ? '离线' : p.warnings.length ? '有提示' : '已启用')
-    status.dataset.status = !p.enabled ? 'off' : offline || p.warnings.length ? 'warning' : 'online'
+    const incompatible = p.compatible === false
+    const status = h('small','',incompatible ? '不兼容' : !p.enabled ? '已停用' : offline ? '离线' : p.warnings.length ? '有提示' : '已启用')
+    status.dataset.status = incompatible ? 'warning' : !p.enabled ? 'off' : offline || p.warnings.length ? 'warning' : 'online'
     const header = h('summary','',icon('down'),h('span','',p.displayName || p.name),status)
     const info = h('div','side-info',h('div','',[p.name,p.version].filter(Boolean).join(' · ')))
     if (p.description) info.append(h('div','',p.description))
+    info.append(...pluginRequirements(p,host))
     for (const s of services) info.append(h('div','',s.id+' · '+servicePolicy(s)+' · '+(s.online ? s.count+' 个工具' : s.error || '离线')))
     for (const detail of p.warnings) info.append(h('div','',detail))
     if (p.skills.length) info.append(h('div','',p.skills.map(s=>s.command).join('、')))
+    info.append(...renderPluginViews(p,'plugin.sidebar'))
     const group = h('details','',header,info)
     group.dataset.name = p.name
     group.open = opened.has(p.name)
@@ -460,7 +513,8 @@ function externalTool(name) {
   if (!item && separator > 0) return {server:name.slice(0,separator),rawName:name.slice(separator+2)}
 }
 
-export function updateStep(job,step,ticket,{rememberable,canSave,chatPlugin,groupTools,sendPreview,preview,receipt,question}) {
+export function updateStep(job,step,ticket,{rememberable,canSave,chatPlugin,groupTools,sendPreview,preview,receipt,question,sessionPreview}) {
+  if (sessionPreview) job.sessionPreview = sessionPreview
   const reply = job.reply
   reply.steps ??= []
   // Only the final response goes into later turns. A model may stream an
@@ -652,8 +706,12 @@ export function toolTrace(message,job) {
       details.open = expanded.has(step)
       details.ontoggle = () => details.open ? expanded.add(step) : expanded.delete(step)
       el.append(details)
+      // Only host-produced error summaries are stored here. Tool results,
+      // argument previews and the external service's raw error stay hidden.
+      if (external && state === 'error' && output) el.append(h('div','step-hint',output))
     }
     trace.append(el)
   }
+  if (job?.reply === message && job.sessionPreview) trace.append(sessionButton(job))
   return trace
 }

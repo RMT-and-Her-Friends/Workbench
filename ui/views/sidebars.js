@@ -30,6 +30,8 @@ const tabs=[...side.querySelectorAll('.side-tabs button')]
 const narrow=matchMedia('(max-width: 1040px)')
 let context
 export function selectPanel(id){
+  if(!tabs.some(tab=>!tab.hidden&&controlled(tab).id===id))
+    id=controlled(tabs.find(tab=>!tab.hidden)).id
   for(const tab of tabs){
     const panel=controlled(tab)
     panel.hidden=panel.id!==id
@@ -40,7 +42,7 @@ export function selectPanel(id){
 export function sideContext(next){
   if(next===context)return
   context=next
-  for(const tab of tabs)tab.hidden=!!tab.dataset.sideFor&&tab.dataset.sideFor!==context
+  for(const tab of tabs)tab.hidden=tab.hasAttribute('data-unavailable')||!!tab.dataset.sideFor&&tab.dataset.sideFor!==context
   selectPanel(controlled(tabs.find(tab=>!tab.hidden)).id)
 }
 export function openSide(open=true,temporary=false){
@@ -62,6 +64,7 @@ export const insideSide=target=>side.contains(target)||toggle.contains(target)
 for(const tab of tabs)tab.onclick=()=>selectPanel(controlled(tab).id)
 toggle.onclick=()=>openSide(side.hidden)
 document.addEventListener('pointerdown',e=>{
+  if(e.target.closest('.ext-approval'))return
   if(!insideSide(e.target))dismissOverlay()
 })
 narrow.onchange=()=>openSide(!narrow.matches&&preference('right'))

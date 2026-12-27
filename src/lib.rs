@@ -33,10 +33,19 @@ pub mod shell {
             "/ui/index.html" => Some(include_bytes!("../ui/index.html")),
             "/ui/dom.js" => Some(include_bytes!("../ui/dom.js")),
             "/ui/protocol.js" => Some(include_bytes!("../ui/protocol.js")),
+            "/ui/updates.js" => Some(include_bytes!("../ui/updates.js")),
+            "/ui/styles/updates.css" => Some(include_bytes!("../ui/styles/updates.css")),
+            "/ui/contributions.js" => Some(include_bytes!("../ui/contributions.js")),
+            "/ui/session-view.js" => Some(include_bytes!("../ui/session-view.js")),
             "/ui/journal.js" => Some(include_bytes!("../ui/journal.js")),
             "/ui/styles/journal.css" => Some(include_bytes!("../ui/styles/journal.css")),
             "/ui/views/window.js" => Some(include_bytes!("../ui/views/window.js")),
             "/ui/views/sidebars.js" => Some(include_bytes!("../ui/views/sidebars.js")),
+            "/ui/views/extensions.js" => Some(include_bytes!("../ui/views/extensions.js")),
+            "/ui/views/widgets.js" => Some(include_bytes!("../ui/views/widgets.js")),
+            "/ui/views/view-actions.js" => Some(include_bytes!("../ui/views/view-actions.js")),
+            "/ui/styles/extensions.css" => Some(include_bytes!("../ui/styles/extensions.css")),
+            "/ui/styles/widgets.css" => Some(include_bytes!("../ui/styles/widgets.css")),
             "/ui/styles/window.css" => Some(include_bytes!("../ui/styles/window.css")),
             "/ui/styles/sidebars.css" => Some(include_bytes!("../ui/styles/sidebars.css")),
             "/ui/ai/app.js" => Some(include_bytes!("../ui/ai/app.js")),
@@ -45,6 +54,18 @@ pub mod shell {
             "/ui/ai/markdown.js" => Some(include_bytes!("../ui/ai/markdown.js")),
             "/ui/ai/style.css" => Some(include_bytes!("../ui/ai/style.css")),
             "/ui/macro/app.js" => Some(include_bytes!("../ui/macro/app.js")),
+            "/ui/macro/tool-definition.js" => {
+                Some(include_bytes!("../ui/macro/tool-definition.js"))
+            }
+            "/ui/macro/definition-migration.js" => {
+                Some(include_bytes!("../ui/macro/definition-migration.js"))
+            }
+            "/ui/macro/launcher.js" => Some(include_bytes!("../ui/macro/launcher.js")),
+            "/ui/macro/launcher-model.js" => Some(include_bytes!("../ui/macro/launcher-model.js")),
+            "/ui/macro/launcher.css" => Some(include_bytes!("../ui/macro/launcher.css")),
+            "/ui/macro/assist-plan.js" => Some(include_bytes!("../ui/macro/assist-plan.js")),
+            "/ui/macro/assist.js" => Some(include_bytes!("../ui/macro/assist.js")),
+            "/ui/macro/assist.css" => Some(include_bytes!("../ui/macro/assist.css")),
             "/ui/macro/record.js" => Some(include_bytes!("../ui/macro/record.js")),
             "/ui/macro/playback.js" => Some(include_bytes!("../ui/macro/playback.js")),
             "/ui/macro/timeline.js" => Some(include_bytes!("../ui/macro/timeline.js")),

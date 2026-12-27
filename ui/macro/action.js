@@ -322,11 +322,11 @@ function modal({id,title,item,pickers,accept,submit}) {
   return {dialog,body,options}
 }
 
-export function runArgs({item,pickers,debug}) {
+export function runArgs({item,pickers,debug,initialArgs}) {
   const action=item.action
   if(!action?.inputs.length)return Promise.resolve({})
   return new Promise(resolve=>{
-    const node={args:{}}
+    const node={args:structuredClone(initialArgs??{})}
     let result=null
     const {dialog,body,options}=modal({
       id:'macro-run-args',title:debug?'调试参数':'运行参数',item,pickers,accept:debug?'调试':'运行',

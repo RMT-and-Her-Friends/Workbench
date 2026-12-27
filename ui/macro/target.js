@@ -1,4 +1,5 @@
 import {h,icon} from '../dom.js'
+import {currentDefinition,savedDefinition} from './tool-definition.js'
 import {windowFields,windowIssue,windowLabel} from './window.js'
 import {controlPathIssue,controlPathLabel,defaults,fields,parseLiteral,scaleIssue,validateArgs} from './fields.js'
 
@@ -132,7 +133,7 @@ function locatorIssue(l,scope,tools){
       if(tools===null)return [l.plugin,l.server,l.rawName,l.definition].every(filled)?'':'定位插件信息不完整'
       const spec=plugins(tools,scope).find(s=>matches(s,l))
       if(!spec)return '定位插件不可用，请检查范围或插件授权'
-      if(l.definition!==spec.definition)return '定位插件定义已变更，请核对参数'
+      if(!currentDefinition(l,spec))return '定位插件定义已变更，请核对参数'
       return validateArgs(l,spec)
     }
     default:return '请选择定位方式'
@@ -246,8 +247,8 @@ export function targetEditor(n,tools,edit,pickers={}){
     const choice=select('plugin',options,spec?.name||'',name=>{
       const s=available.find(item=>item.name===name)
       if(!s)return
-      const {plugin,server,rawName,definition}=s
-      list[index]={type:'plugin',plugin,server,rawName,definition,args:defaults(s)}
+      const {plugin,server,rawName}=s
+      list[index]={type:'plugin',plugin,server,rawName,definition:savedDefinition(s),args:defaults(s)}
       refresh()
     })
     choice.options[0].disabled=true
@@ -258,8 +259,8 @@ export function targetEditor(n,tools,edit,pickers={}){
       return
     }
     row.append(fields(l,spec,changed,{...pickers,noBindings:true}))
-    if(spec.definition!==l.definition)row.append(action('accept','已核对参数，采用新定义',()=>{
-      l.definition=spec.definition
+    if(!currentDefinition(l,spec))row.append(action('accept','已核对参数，采用新定义',()=>{
+      l.definition=savedDefinition(spec)
       refresh()
     }))
   }

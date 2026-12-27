@@ -1,0 +1,81 @@
+//! Keep filesystem replacement and registry reload within a single loading lock.
+//! Plugin startup and grants still go through the normal discovery path.
+use super::{Registry, Value, json};
+use crate::plugins::install;
+
+impl Registry {
+    pub(crate) fn package_list(&self) -> Value {
+        let mut plugins = {
+            let active = self.active.lock().unwrap();
+            active
+                .catalog
+                .plugins
+                .iter()
+                .map(|p| p.package_view())
+                .collect::<Vec<_>>()
+        };
+        for plugin in &mut plugins {
+            let name = plugin["name"].as_str().unwrap_or_default();
+            let previous = install::previous(&self.root, &self.bundled, name);
+            plugin["previousVersion"] = json!(previous);
+        }
+        Value::Array(plugins)
+    }
+
+    pub(crate) fn inspect_plugin(&self, bytes: &[u8], signed: bool) -> Result<Value, String> {
+        let _loading = self
+            .loading
+            .try_lock()
+            .map_err(|_| "插件正在刷新，请稍后重试。")?;
+        let mut report = install::inspect(&self.root, &self.bundled, bytes, signed)?;
+        let active = self.active.lock().unwrap();
+        if active
+            .catalog
+            .plugins
+            .iter()
+            .any(|p| p.name == report["name"] && p.enabled)
+        {
+            report["enabled"] = json!(true);
+        }
+        Ok(report)
+    }
+
+    pub(crate) fn change_package(
+        &self,
+        name: &str,
+        stamp: &str,
+        package: Option<(&[u8], bool, &Value)>,
+    ) -> Result<Value, String> {
+        let _loading = self
+            .loading
+            .try_lock()
+            .map_err(|_| "插件正在刷新，请稍后重试。")?;
+        {
+            let active = self.active.lock().unwrap();
+            if *self.closing.borrow() {
+                return Err("工作台正在关闭。".into());
+            }
+            if active
+                .catalog
+                .plugins
+                .iter()
+                .any(|p| p.name == name && p.enabled)
+                || active.servers.iter().any(|s| s.plugin == name)
+            {
+                return Err("请先停用插件，再更新或回退。".into());
+            }
+        }
+        let result = match package {
+            Some((bytes, signed, report)) => {
+                install::install(&self.root, &self.bundled, bytes, signed, report)?
+            }
+            None => install::rollback(&self.root, &self.bundled, name, stamp)?,
+        };
+        match self.reload_locked(None) {
+            Ok(catalog) => Ok(json!({"result":result,"catalog":catalog})),
+            Err(error) => Ok(
+                json!({"result":result,"warning":format!("文件已更换，插件列表刷新失败。{error}")}),
+            ),
+        }
+    }
+}

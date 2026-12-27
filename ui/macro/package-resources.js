@@ -1,4 +1,5 @@
 import {walkSteps} from './action-links.js'
+import {currentDefinition,sameDefinition} from './tool-definition.js'
 
 // A package reference is only meaningful in an image slot. A matching string
 // in notes, scripts, variable values or arbitrary nested JSON stays literal.
@@ -7,7 +8,7 @@ const image=index=>prefix+(index+1)+'.png'
 const identity=t=>JSON.stringify([t.plugin,t.server,t.rawName])
 const builtIn=(server,rawName)=>({plugin:'rmt-'+server,server,rawName})
 
-export function inspectPackage(items,tools,compatible=(n,s)=>n.definition===s.definition){
+export function inspectPackage(items,tools,compatible=sameDefinition){
   const catalog=new Map(tools.map(t=>[identity(t),t]))
   const images=new Map(),dependencies=new Map()
   let dynamic=0,triggers=0,steps=0
@@ -21,7 +22,13 @@ export function inspectPackage(items,tools,compatible=(n,s)=>n.definition===s.de
   function need(tool){
     const name=identity(tool)
     const spec=catalog.get(name)
-    const issue=!spec?'未安装或未启用':spec.blocked?'不可用':tool.definition&&!compatible(tool,spec)?'定义已变更':''
+    // Built-in locator dependencies have no saved node or argument list.
+    let issue=!spec?'未安装或未启用':spec.blocked?'不可用':''
+    if(!issue){
+      const changed=tool.type==='plugin'?!currentDefinition(tool,spec):
+        (tool.definition||tool.args&&spec.previousFields)&&!compatible(tool,spec)
+      if(changed)issue='定义已变更'
+    }
     if(!dependencies.has(name)||issue)dependencies.set(name,{plugin:tool.plugin,server:tool.server,name:tool.rawName,issue})
     return spec
   }

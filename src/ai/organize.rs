@@ -21,11 +21,13 @@ const PROMPT: &str = r#"请根据录制的操作序列，简要推断用户想�
 pub(super) enum Purpose {
     Organize,
     Repair,
+    Edit,
 }
 
 impl Purpose {
     fn provider(self, spec: &Value) -> bool {
         let declared = match self {
+            Self::Edit => return false,
             Self::Organize => spec["macro"]["recording"]["mode"] == "organize",
             Self::Repair => spec["macro"]["repair"]["mode"] == "suggest",
         };
@@ -174,6 +176,7 @@ impl Purpose {
 
     fn bad_reply(self) -> &'static str {
         match self {
+            Self::Edit => super::macro_edit::BAD_REPLY,
             Self::Organize => BAD_REPLY,
             Self::Repair => "定位修复结果格式错误或含有无效候选项，未应用任何更改。",
         }
@@ -303,6 +306,9 @@ impl Purpose {
                     move |stop| provider.run(context, frames, stop),
                 )
             }
+            Self::Edit => Job::spawn(proxy, request, uses_model, "macro-edit", move |stop| {
+                super::macro_edit::run(provider, context, stop)
+            }),
             Self::Repair => {
                 let image = params["image"].take();
                 Job::spawn(proxy, request, uses_model, "target-repair", move |stop| {
@@ -342,6 +348,7 @@ impl Job {
         };
         let provider = if uses_model { "model" } else { "plugin" };
         let (operation, label, provider) = match name {
+            "macro-edit" => ("macro-edit", "宏辅助编辑", provider),
             "recording-review" => ("organize", "录制整理", provider),
             "target-repair" => ("repair", "定位修复", provider),
             _ => ("scene", "定位现场截图", "local"),

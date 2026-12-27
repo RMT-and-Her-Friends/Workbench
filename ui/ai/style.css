@@ -134,11 +134,15 @@ textarea {display: block; width: calc(100% - 16px); resize: none; font-size: 16p
 .plugin-list, .server-list:not(:empty) {padding: 4px 10px 7px; border-top: 1px solid var(--line)}
 .plugin-list {overflow-wrap: anywhere; padding-top: 8px}
 .plugin-list code {display: block; background: none; padding: 0; font-size: 12px; user-select: text; unicode-bidi: isolate}
+.plugin-list .host-capabilities {margin-top: 0; padding-bottom: 4px}
+.host-capabilities code {margin: 0 10px 2px; white-space: normal}
 .plugin-row {border-top: 1px solid var(--line); margin-top: 7px; padding-top: 6px}
 .plugin-title {display: flex; align-items: center; gap: 7px; color: var(--muted)}
 .plugin-title bdi {font-size: 13px; color: var(--text)}
 .plugin-title button {margin-left: auto; flex: none; height: 27px; color: var(--accent); background: var(--hover)}
 .plugin-title [data-role=plugin-disable] {color: var(--soft)}
+.plugin-title button:disabled {color: var(--muted); cursor: not-allowed}
+.macro-compatibility {padding: 4px 10px 8px; font-size: 12px}
 .plugin-policy {display: flex; align-items: center; gap: 6px; margin: 4px 0}
 .plugin-policy bdi {flex: 1; min-width: 0}
 .plugin-policy span {flex: none}
@@ -182,6 +186,7 @@ textarea {display: block; width: calc(100% - 16px); resize: none; font-size: 16p
 .tool-step details[open] .i-down {transform: rotate(180deg)}
 .tool-step .i-check {color: var(--accent); stroke-width: 2.2}
 .tool-step[data-state=error] :is(.i-close,.step-result) {color: #efa29c}
+.tool-step .step-hint {padding: 0 14px 12px 40px; line-height: 1.6; color: var(--text); overflow-wrap: anywhere; unicode-bidi: isolate; user-select: text}
 .tool-step[data-state=denied] :is(.i-lock,.step-result) {color: #e4c48b}
 .step-name {flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text)}
 .step-subject {font-size: 13px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--muted)}
@@ -263,6 +268,12 @@ dialog {
   width: min(448px,90vw); border: 1px solid #ffffff14; border-radius: 20px;
   background: #292a2d; color: var(--text); box-shadow: 0 22px 100px #0005; padding: 24px 26px;
 }
+.session-view {color:var(--accent);background:#8bdbbf10;flex:none;align-self:flex-start;margin:0 0 10px}
+.tool-trace .session-view {margin:6px 12px 12px}
+.session-picture {width:min(1332px,94vw)}
+.session-picture h2 {margin-right:auto}
+.session-picture img {display:block;width:100%;max-height:calc(90vh - 150px);object-fit:contain;background:#17181a}
+.session-picture img[hidden] {display:none}
 dialog::backdrop {background: #08090a8a}
 dialog h2 {margin: 0; font-weight: 600; font-size: 19px}
 dialog p {margin: 6px 0 16px; color: var(--soft); font-size: 13px; overflow-wrap: anywhere}

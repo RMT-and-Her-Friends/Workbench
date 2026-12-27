@@ -1,0 +1,14 @@
+[package]
+name = "rmt-reader"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+
+[dependencies]
+rmt-mcp-server = { path = "../server" }
+dom_query = "0.30"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
+url = "2"

@@ -1,3 +1,5 @@
+import {currentDefinition,savedDefinition} from './tool-definition.js'
+
 // The recorder owns all action arguments. Suggestions select local rewrites by
 // ID only, so an organizer never gets to supply a tool, argument or branch.
 const identity=s=>JSON.stringify([s.plugin,s.server,s.rawName])
@@ -12,7 +14,7 @@ function catalog(tools){
   const builtin=(server,rawName)=>all.get(identity({plugin:'rmt-'+server,server,rawName}))
   function current(step){
     const s=all.get(identity(step))
-    if(s&&!s.flow&&step.kind==='tool'&&s.definition===step.definition)return s
+    if(s&&!s.flow&&step.kind==='tool'&&currentDefinition(step,s))return s
   }
   return {current,wait:builtin('basic','wait'),repeat:builtin('basic','repeat_count'),
     until:builtin('basic','wait_condition'),find:builtin('uia','find_control')}
@@ -186,7 +188,7 @@ export function materialize(rows,accepted,tools,uuid,timing='keep'){
   const {wait,repeat,until,find}=catalog(tools)
   const output=[]
   const tool=(s,args)=>({id:uuid(),kind:'tool',plugin:s.plugin,server:s.server,rawName:s.rawName,
-    title:s.title||s.rawName,definition:s.definition,args:structuredClone(args)})
+    title:s.title||s.rawName,definition:savedDefinition(s),args:structuredClone(args)})
   const copy=step=>({...structuredClone(step),id:uuid()})
   const delay=i=>i?gap(rows[i],timing):0
   function waits(list,ms){

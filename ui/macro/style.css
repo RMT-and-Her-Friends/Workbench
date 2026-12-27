@@ -53,6 +53,12 @@ body:not(.macro-mode) #macro-workspace,
 .mc-title small {font-size:12px;color:var(--muted);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mc-title button,.mc-title strong {font-size:22px;line-height:1.25;font-weight:600;max-width:100%;padding:0 6px 0 0}
 .mc-title .icon {width:15px;color:var(--muted)}
+.mc-toolbar {container:macro-bar / inline-size;flex-wrap:wrap;row-gap:5px}
+@container macro-bar (max-width:710px) {
+  .mc-toolbar .mc-title {flex-basis:calc(100% - 82px)}
+  .mc-toolbar .mc-history {margin-left:auto}
+  .mc-toolbar > button {padding-inline:7px}
+}
 [data-role=macro-run],[data-role=macro-stop] {min-width:92px}
 [data-role=macro-run] .icon {fill:currentColor;width:15px}
 [data-role=macro-run]:hover:enabled,.mc-consent .primary:hover:enabled {color:var(--ink);background:#aaebd4}

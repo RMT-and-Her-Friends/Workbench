@@ -1,0 +1,145 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {currentDefinition,offerDefinition,sameDefinition,savedDefinition} from '../ui/macro/tool-definition.js'
+import {reviewContext,planReview} from '../ui/macro/assist-plan.js'
+import {convertSteps} from '../ui/macro/legacy-steps.js'
+import {candidates,materialize} from '../ui/macro/organize-rules.js'
+import {inspectPackage} from '../ui/macro/package-resources.js'
+import {backgroundVariant} from '../ui/macro/playback.js'
+import {targetIssue} from '../ui/macro/target.js'
+import {definitionMigration} from '../ui/macro/definition-migration.js'
+
+const tool=(server,rawName)=>({
+  plugin:'rmt-'+server,server,rawName,definition:'full-'+rawName,macroDefinition:'v2:'+rawName,
+  macro:{macro:true},parameters:{properties:{}}
+})
+const wait=tool('basic','wait')
+const prior={...wait,previousDefinition:'old',additionalPrevious:['older'],previousFields:['ms']}
+let serial=0
+const uuid=()=>String(++serial)
+
+test('migration is explicit, covers nested uses and skips ambiguous or unverified bindings',()=>{
+  const node=(definition=wait.definition,args={ms:3})=>({kind:'tool',plugin:wait.plugin,server:wait.server,rawName:wait.rawName,definition,args})
+  const flow={...tool('basic','repeat'),flow:{branches:{body:'循环'}}}
+  const raw={...node(),kind:'flow',definition:flow.definition,rawName:flow.rawName,
+    branches:{body:[{...node('old'),disabled:true},node('old',{ms:1,extra:true})]},probe:node()}
+  const target={kind:'target',locators:[{...node(),type:'plugin'},{...node('old'),type:'plugin'}]}
+  const literal={kind:'variable',value:node()}
+  const items=[{kind:'macro',triggers:[{enabled:false,node:node()}],steps:[
+    {kind:'group',body:[raw,target]},literal,node('unknown'),node(''),node(wait.macroDefinition)
+  ]}]
+  const original=structuredClone(items)
+  const plan=definitionMigration(items,[prior,flow])
+  assert.equal(plan.changes.length,5)
+  assert.equal(plan.issues.length,4)
+  assert.deepEqual(items,original)
+  assert.equal(definitionMigration(items,[prior,prior]).changes.length,0)
+  assert.equal(definitionMigration(items,[{...prior,blocked:true}]).changes.length,0)
+  plan.apply()
+  assert.equal(items[0].triggers[0].node.definition,wait.macroDefinition)
+  assert.equal(items[0].triggers[0].enabled,false)
+  assert.equal(raw.definition,flow.macroDefinition)
+  assert.equal(raw.probe.definition,wait.macroDefinition)
+  assert.equal(raw.branches.body[0].definition,wait.macroDefinition)
+  assert.equal(raw.branches.body[1].definition,'old')
+  assert.equal(target.locators[0].definition,wait.macroDefinition)
+  assert.equal(target.locators[1].definition,'old')
+  assert.equal(literal.value.definition,wait.definition)
+  assert.equal(definitionMigration(items,[prior,flow]).changes.length,0)
+})
+
+test('saved contracts survive changed display fingerprints without replacing permission data',()=>{
+  const original=Object.freeze({...wait,title:'等待'})
+  const saved={definition:savedDefinition(original)}
+  assert.equal(saved.definition,'v2:wait')
+  const renamed={...original,title:'延时',definition:'new-full'}
+  assert.equal(currentDefinition(saved,renamed),true)
+  assert.equal(currentDefinition({definition:original.definition},renamed),false)
+  assert.equal(currentDefinition(saved,{...renamed,macroDefinition:'v2:new'}),false)
+  assert.equal(currentDefinition({definition:'new-full'},renamed),true)
+  for(const macroDefinition of [null,undefined,'']){
+    const legacy={...original,macroDefinition}
+    assert.equal(savedDefinition(legacy),'full-wait')
+    assert.equal(currentDefinition({definition:macroDefinition},legacy),false)
+  }
+})
+
+test('only audited aliases accept legacy arguments and none opt in to new fields',()=>{
+  for(const definition of ['old','older',undefined,null]){
+    const node={definition,args:{ms:10}}
+    assert.equal(currentDefinition(node,prior),false)
+    assert.equal(sameDefinition(node,prior),true)
+    assert.equal(offerDefinition(node,prior),true)
+    for(const args of [{ms:10,extra:1},{desktop:false}]){
+      assert.equal(sameDefinition({definition,args},prior),false)
+    }
+  }
+  const alias={...prior,previousFields:undefined}
+  assert.equal(sameDefinition({args:{}},alias),false)
+  assert.equal(sameDefinition({definition:'old',args:{desktop:false}},alias),false)
+  assert.equal(offerDefinition({definition:'old',args:{}},alias),false)
+  assert.equal(sameDefinition({definition:'unknown',args:{}},prior),false)
+  for(const definition of [prior.definition,prior.macroDefinition]){
+    const node={definition,args:{desktop:true,extra:1}}
+    assert.equal(sameDefinition(node,prior),true)
+    assert.equal(offerDefinition(node,prior),false)
+  }
+})
+
+test('plugin locators require a current definition even in packages with compatible steps',()=>{
+  const spec={...prior,group:'external',readOnly:true,localOnly:true,macro:{locator:{space:'screen'}}}
+  const locator={type:'plugin',plugin:spec.plugin,server:spec.server,rawName:spec.rawName,args:{}}
+  const step={kind:'tool',plugin:spec.plugin,server:spec.server,rawName:spec.rawName,args:{},definition:'old'}
+  const target={kind:'target',scope:'desktop',locators:[locator]}
+  const inspect=steps=>inspectPackage([{kind:'macro',steps}],[spec],sameDefinition).dependencies[0].issue
+  assert.equal(inspect([step]),'')
+  assert.equal(inspect([{...step,definition:undefined,args:{extra:1}}]),'定义已变更')
+  for(const definition of [spec.macroDefinition,spec.definition]){
+    locator.definition=definition
+    assert.equal(targetIssue(target,[spec]),'')
+    assert.equal(inspect([target,step]),'')
+  }
+  for(const definition of ['old',undefined]){
+    locator.definition=definition
+    assert.match(targetIssue(target,[spec]),/定义已变更/)
+    assert.equal(inspect([step,target]),'定义已变更')
+  }
+})
+
+test('local conversion and AI drafts bind tools and nested flows from the host catalog',()=>{
+  const loop={...tool('basic','repeat_count'),flow:{branches:{body:'执行'}}}
+  const tools=[wait,loop]
+  const row={key:'Normal.Module1.Macro1',source:'间隔_100',meta:{LoopCount:2}}
+  const [converted]=convertSteps(row,{files:{},tools,uuid}).steps
+  const item={kind:'macro',steps:[]}
+  const review=reviewContext({mode:'draft',item,tools,instruction:'草稿'})
+  assert.doesNotMatch(JSON.stringify(review.context),/v2:|full-/)
+  const child={action:'rmt-basic/basic/wait',args:{}}
+  const parent={action:'rmt-basic/basic/repeat_count',args:{},branches:{body:[child]}}
+  const plan=steps=>planReview(review,{steps},uuid,()=>'')
+  assert.throws(()=>plan([{...child,macroDefinition:'v2:fake'}]))
+  plan([parent]).apply(item)
+  for(const node of [converted,item.steps[0]]){
+    assert.equal(node.definition,loop.macroDefinition)
+    assert.equal(node.branches.body[0].definition,wait.macroDefinition)
+    assert.ok(!Object.hasOwn(node,'macroDefinition'))
+  }
+})
+
+test('recording rewrites accept both current fingerprints and stamp new playback and gap actions',()=>{
+  const key={...tool('input','press_key'),parameters:{properties:{
+    mode:{enum:['background']},backend:{enum:['window_message']}
+  }}}
+  const tools=[wait,key]
+  const args={window_id:{$window:{process:'edit.exe',titleContains:'草稿'}},key:'A'}
+  const rows=[key.definition,key.macroDefinition].map((definition,index)=>({
+    source:'input',index,gapMs:100,variants:[],
+    step:{kind:'tool',plugin:key.plugin,server:key.server,rawName:key.rawName,definition,args}
+  }))
+  assert.equal(candidates(rows,tools)[0].kind,'key')
+  assert.equal(materialize(rows,[],tools,uuid)[1].definition,wait.macroDefinition)
+  for(const row of rows)assert.equal(backgroundVariant(row,tools).step.definition,key.macroDefinition)
+  rows[1].step.definition='v2:other'
+  assert.deepEqual(candidates(rows,tools),[])
+  assert.equal(backgroundVariant(rows[1],tools),undefined)
+})

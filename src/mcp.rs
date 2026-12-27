@@ -1,8 +1,13 @@
 //! Workbench MCP client. Only the host decides what a selected tool may do.
+mod definition;
 #[cfg(test)]
 mod instance_tests;
+pub(crate) use definition::current_definition;
 mod instances;
 mod logging;
+mod packages;
+mod preview;
+pub(crate) mod views;
 use crate::journal;
 use crate::permissions::{self, Book};
 use crate::plugins::{self, Catalog, Change, Instance, ServicePolicy};
@@ -40,6 +45,7 @@ const SHUTDOWN: Duration = Duration::from_secs(10);
 const CALL_LIMIT: Duration = Duration::from_secs(35);
 pub(crate) const CHANGED: &str = "工具定义已变更，请刷新并重新确认。";
 const DISCONNECTED: &str = "工具服务断开，操作可能已经执行，未自动重试。";
+const EXTERNAL_FAILURE: &str = "外部服务报告工具执行失败。";
 
 type Arguments = Map<String, Value>;
 type Invoke = dyn Fn(Arguments, &AtomicBool) -> Result<Value, CallError> + Send + Sync;
@@ -50,6 +56,7 @@ type Invoke = dyn Fn(Arguments, &AtomicBool) -> Result<Value, CallError> + Send 
 pub(crate) enum CallError {
     Execution(String),
     Timeout(String),
+    PluginHint { display: String, timeout: bool },
     Changed,
     Cancelled,
 }
@@ -57,8 +64,8 @@ pub(crate) enum CallError {
 impl CallError {
     pub(crate) fn code(&self) -> &'static str {
         match self {
-            Self::Execution(_) => "execution_error",
-            Self::Timeout(_) => "timeout",
+            Self::Execution(_) | Self::PluginHint { timeout: false, .. } => "execution_error",
+            Self::Timeout(_) | Self::PluginHint { timeout: true, .. } => "timeout",
             Self::Changed => "permission_error",
             Self::Cancelled => "cancelled",
         }
@@ -67,6 +74,7 @@ impl CallError {
     pub(crate) fn message(&self) -> &str {
         match self {
             Self::Execution(m) | Self::Timeout(m) => m,
+            Self::PluginHint { .. } => EXTERNAL_FAILURE,
             Self::Changed => CHANGED,
             Self::Cancelled => crate::tool_executor::CANCELLED,
         }
@@ -108,7 +116,7 @@ pub(crate) struct Launch {
     #[serde(skip)]
     pub(crate) policy: ServicePolicy,
 }
-fn valid_id(name: &str) -> bool {
+pub(crate) fn valid_id(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name
@@ -242,6 +250,7 @@ impl Connection {
 #[derive(Default, Clone)]
 struct State {
     connection: Option<Arc<Connection>>,
+    preview_definition: Option<String>,
     revision: u64,
     version: Option<String>,
     tools: Vec<Value>,
@@ -250,6 +259,8 @@ struct State {
 struct Server {
     id: String,
     flows: Map<String, Value>,
+    macro_tools: Map<String, Value>,
+    error_hints: Arc<BTreeMap<String, String>>,
     plugin: String,
     stamp: String,
     instance: String,
@@ -258,7 +269,7 @@ struct Server {
     wake: mpsc::SyncSender<()>,
     runtime: PathBuf,
     catalog: Arc<Endpoint>,
-    private: Mutex<BTreeMap<String, Arc<Endpoint>>>,
+    private: Mutex<BTreeMap<instances::PrivateId, Arc<Endpoint>>>,
     owners: Arc<Semaphore>,
     process_slot: Option<Arc<Semaphore>>,
     closing: watch::Sender<bool>,
@@ -347,6 +358,7 @@ impl Server {
             }
         }
         cmd.envs(&launch.env);
+        cmd.env("RMT_WORKBENCH_HOST", plugins::host_info().to_string());
         let data = InstanceData::create(&self.runtime)?;
         cmd.env("PLUGIN_INSTANCE_ID", &data.id)
             .env("PLUGIN_INSTANCE_DATA", &data.dir);
@@ -468,6 +480,8 @@ impl Server {
         if let Some(flow) = self.flows.get(raw) {
             spec["flow"] = flow.clone();
         }
+        // Compute this before applying historical exceptions to the v1 hash.
+        let saved = definition::contract(&spec, hints, self.macro_tools.get(raw));
         // For the bundled loops this adds a host capability only. Keep the
         // previous tool signature for saved macros. External definitions still
         // include the entire flow declaration in their approval boundary.
@@ -504,6 +518,7 @@ impl Server {
         if builtin_loop {
             spec["flow"]["loop"] = json!(true);
         }
+        spec["macroDefinition"] = Value::String(saved);
         Ok(spec)
     }
     async fn list(&self, connection: &Connection) -> Result<Vec<Value>, String> {
@@ -593,6 +608,7 @@ impl Server {
                 json!({"pid":connection.pid,"count":tools.len(),"revision":revision}));
             Ok::<State, CallError>(State {
                 revision,
+                preview_definition: None,
                 version: Some(connection.version.clone()),
                 connection: (!discovery).then_some(connection),
                 tools,
@@ -731,6 +747,12 @@ impl Server {
                 .unwrap_or(CALL_LIMIT)
         };
         let params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
+        if binding.preview_id().is_some() {
+            // Bind the resource to an actual approved dispatch, not just a
+            // successful handshake. A later denial also revokes this view.
+            endpoint.state.lock().unwrap().preview_definition =
+                expected["definition"].as_str().map(str::to_owned);
+        }
         let call = session.log.calling(&trace);
         // The SDK cancels the request when dropped. An exclusive device may
         // ignore that notification, so don't hand that same connection to the
@@ -750,16 +772,29 @@ impl Server {
             session.service.cancellation_token().cancel();
         }
         drop(call);
-        decode(result?, self.external, name)
+        decode(result?, self.external, name, &self.error_hints)
     }
 }
 
-fn decode(result: CallToolResult, external: bool, name: &str) -> Result<Value, CallError> {
+fn decode(
+    result: CallToolResult,
+    external: bool,
+    name: &str,
+    hints: &BTreeMap<String, String>,
+) -> Result<Value, CallError> {
     if result.is_error == Some(true) {
-        // The optional metadata conveys only a timeout. External messages
-        // remain private and can never report a host authorization failure.
+        // Error classification and display are independent. Neither metadata
+        // field can grant, revoke or cancel the user's authorization.
+        let meta = |key: &str| result.meta.as_ref()?.0.get(key)?.as_str();
+        let timeout = meta("local.rmt/errorCode") == Some("timeout");
+        if external && let Some(hint) = meta("local.rmt/errorHint").and_then(|key| hints.get(key)) {
+            return Err(CallError::PluginHint {
+                display: format!("插件提示 · {hint}"),
+                timeout,
+            });
+        }
         let message = if external {
-            "外部服务报告工具执行失败。".to_owned()
+            EXTERNAL_FAILURE.to_owned()
         } else {
             result
                 .content
@@ -768,18 +803,11 @@ fn decode(result: CallToolResult, external: bool, name: &str) -> Result<Value, C
                 .map(|t| t.text.chars().take(500).collect())
                 .unwrap_or_else(|| "工具执行失败。".into())
         };
-        return Err(
-            if result
-                .meta
-                .as_ref()
-                .and_then(|m| m.0.get("local.rmt/errorCode"))
-                .is_some_and(|v| v == "timeout")
-            {
-                CallError::Timeout(message)
-            } else {
-                CallError::Execution(message)
-            },
-        );
+        return Err(if timeout {
+            CallError::Timeout(message)
+        } else {
+            CallError::Execution(message)
+        });
     }
     let mut value=result.structured_content.unwrap_or_else(||json!({
         "text":result.content.iter().filter_map(|b|b.as_text()).map(|t|t.text.as_str()).collect::<Vec<_>>().join("\n")
@@ -806,14 +834,6 @@ struct Inventory {
     exclusive: BTreeMap<String, Arc<Semaphore>>,
 }
 impl Inventory {
-    fn macro_hint(&self, server: &Server, spec: &Value) -> Option<&Value> {
-        self.catalog
-            .plugins
-            .iter()
-            .find(|p| p.name == server.plugin)?
-            .macro_hint(&server.id, spec["rawName"].as_str()?)
-    }
-
     // Several standalone packages provide list_windows. Prefer desktop.
     fn tools(&self) -> impl Iterator<Item = (&Arc<Server>, State)> {
         let mut listed = false;
@@ -835,6 +855,7 @@ pub struct Registry {
     wake: mpsc::SyncSender<()>,
     closing: watch::Sender<bool>,
     policy_updates: watch::Sender<()>,
+    preview_slots: Arc<Semaphore>,
     rt: Runtime,
 }
 impl Registry {
@@ -864,6 +885,7 @@ impl Registry {
             wake,
             closing: watch::Sender::new(false),
             policy_updates: watch::Sender::new(()),
+            preview_slots: Arc::new(Semaphore::new(2)),
             rt,
         });
         let weak = Arc::downgrade(&this);
@@ -908,16 +930,24 @@ impl Registry {
             .loading
             .try_lock()
             .map_err(|_| "插件正在刷新，请稍后重试。")?;
+        self.reload_locked(change)
+    }
+    fn reload_locked(&self, change: Option<Change>) -> Result<Value, String> {
+        let recovery = plugins::install::recover(&self.root, &self.bundled).err();
         let trace = crate::trace::current();
-        let catalog = Catalog::load(&self.root, &self.bundled, change).inspect_err(|reason| {
-            journal::record(
-                "plugin",
-                "error",
-                &trace,
-                "插件列表刷新失败",
-                json!({"reason":reason}),
-            );
-        })?;
+        let mut catalog =
+            Catalog::load(&self.root, &self.bundled, change).inspect_err(|reason| {
+                journal::record(
+                    "plugin",
+                    "error",
+                    &trace,
+                    "插件列表刷新失败",
+                    json!({"reason":reason}),
+                );
+            })?;
+        if let Some(reason) = recovery {
+            catalog.warnings.push(format!("插件替换恢复失败。{reason}"));
+        }
         let mut active = self.active.lock().unwrap();
         if *self.closing.borrow() {
             return Err(CHANGED.into());
@@ -927,11 +957,7 @@ impl Registry {
             for (server, launch) in &plugin.launches {
                 let mut launch = launch.clone();
                 let external = !plugin.bundled;
-                let id = if !external || *server == plugin.name {
-                    server.clone()
-                } else {
-                    format!("{}/{}", plugin.name, server)
-                };
+                let id = plugin.server_id(server);
                 if !external && server == "input" {
                     launch.env.insert(
                         "RMT_INPUT_CONFIG".into(),
@@ -960,6 +986,8 @@ impl Registry {
                     servers.push(Arc::new(Server {
                         id,
                         flows: plugin.flows_for(server),
+                        macro_tools: plugin.macro_tools_for(server),
+                        error_hints: plugin.error_hints.clone(),
                         plugin: plugin.name.clone(),
                         stamp: plugin.stamp.clone(),
                         instance: rmt_workbench::storage::unique(),
@@ -1077,7 +1105,10 @@ impl Registry {
                 }
             }
             for mut spec in state.tools {
-                if let Some(hint) = active.macro_hint(server, &spec) {
+                if let Some(hint) = spec["rawName"]
+                    .as_str()
+                    .and_then(|raw| server.macro_tools.get(raw))
+                {
                     spec["macro"] = hint.clone();
                 }
                 active
@@ -1111,7 +1142,7 @@ impl Registry {
         if let Some(w) = active.rules.warning() {
             warnings.push(w.into());
         }
-        json!({"tools":tools,"flows":flows,"servers":servers,"pluginWarnings":warnings,"pluginDir":catalog.dir,
+        json!({"host":plugins::host_info(),"tools":tools,"flows":flows,"servers":servers,"pluginWarnings":warnings,"pluginDir":catalog.dir,
             "plugins":catalog.plugins.iter().map(|p|active.rules.view(p)).collect::<Vec<_>>()})
     }
 
@@ -1120,29 +1151,43 @@ impl Registry {
     }
 
     pub fn entries(self: &Arc<Self>) -> Vec<Entry> {
-        self.collect_entries(None, false)
+        self.collect_entries(None, false, None)
     }
 
     pub fn macro_entries(self: &Arc<Self>) -> Vec<Entry> {
-        self.collect_entries(None, true)
+        self.collect_entries(None, true, None)
     }
 
     // Only offer the selected detector and its optional window resolver. The
     // server binding stays identical to the one used by chat and manual runs.
     pub fn monitor_entries(self: &Arc<Self>, node: &Value, monitor: &mut Monitor) -> Vec<Entry> {
-        self.collect_entries(Some((node, monitor)), false)
+        self.collect_entries(Some((node, monitor)), false, None)
     }
 
     fn collect_entries(
         self: &Arc<Self>,
         mut monitor: Option<(&Value, &mut Monitor)>,
         include_flows: bool,
+        view: Option<&views::Request>,
     ) -> Vec<Entry> {
         let active = self.active.lock().unwrap();
         let mut entries = vec![];
+        let manual = view.is_some();
         for (server, state) in active.tools() {
+            let selected = match view {
+                Some(request) => match request.tool_for(&active.catalog, server) {
+                    Some(raw) => Some((raw, request.definition.as_str())),
+                    None => continue,
+                },
+                None => None,
+            };
             let mut scope = None;
             for mut spec in state.tools {
+                if selected.is_some_and(|(raw, definition)| {
+                    spec["rawName"] != raw || spec["definition"] != definition
+                }) {
+                    continue;
+                }
                 if spec.get("flow").is_some() && (!include_flows || !valid_flow(&spec)) {
                     continue;
                 }
@@ -1159,7 +1204,10 @@ impl Registry {
                     continue;
                 }
                 let binding = spec.clone();
-                if let Some(hint) = active.macro_hint(server, &spec) {
+                if let Some(hint) = spec["rawName"]
+                    .as_str()
+                    .and_then(|raw| server.macro_tools.get(raw))
+                {
                     if include_flows || monitor.is_some() {
                         spec["macro"] = hint.clone();
                     } else if hint["macroOnly"] == true {
@@ -1170,7 +1218,7 @@ impl Registry {
                 let connection = state
                     .connection
                     .as_ref()
-                    .filter(|_| monitoring)
+                    .filter(|_| monitoring || manual)
                     .map(|c| c.generation);
                 if monitoring {
                     spec["connection"] = json!(connection);
@@ -1180,7 +1228,7 @@ impl Registry {
                     "{}:{}:{}",
                     server.instance, spec["definition"], access.revision
                 ));
-                let remember = if access.ask {
+                let remember = if access.ask && !manual {
                     let registry = self.clone();
                     let server = Arc::downgrade(server);
                     let expected = binding.clone();
@@ -1224,9 +1272,12 @@ impl Registry {
                 let scope = scope
                     .get_or_insert_with(|| match monitor.as_mut() {
                         Some((_, m)) => m.binding(server),
-                        None => Binding::new(server),
+                        None => Binding::new(server, manual),
                     })
                     .clone();
+                if let Some(id) = scope.preview_id() {
+                    spec["sessionPreview"] = json!(id);
+                }
                 let server = Arc::downgrade(server);
                 let invoke = Arc::new(move |args: Arguments, cancelled: &AtomicBool| {
                     let server = server.upgrade().ok_or(CallError::Changed)?;
@@ -1237,7 +1288,8 @@ impl Registry {
                         if !active.servers.iter().any(|s| Arc::ptr_eq(&server, s))
                             || !server.has_tool(&binding, connection)
                             || current.blocked
-                            || ((current.ask || monitoring) && current.revision != access.revision)
+                            || ((current.ask || monitoring || manual)
+                                && current.revision != access.revision)
                         {
                             return Err(CallError::Changed);
                         }
@@ -1256,7 +1308,7 @@ impl Registry {
                 });
             }
         }
-        if monitor.is_some() {
+        if monitor.is_some() || manual {
             return entries;
         }
         for skill in active.catalog.skills() {

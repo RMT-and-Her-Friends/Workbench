@@ -13,6 +13,7 @@ pub enum Event {
     Reply(String),
     Activate(oneshot::Sender<()>),
     Closing(bool),
+    CheckInterface,
     Exit,
 }
 

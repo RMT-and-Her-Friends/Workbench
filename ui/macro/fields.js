@@ -1,6 +1,7 @@
 import {h, icon} from '../dom.js'
 import {windowFields,windowIssue} from './window.js'
 import {rowEditor,rowVariants} from './array-rows.js'
+import {fieldEditor,formView} from '../contributions.js'
 
 // Labels are presentation only. MCP still receives the original property names
 // and types, including arbitrary property names from third-party schemas.
@@ -342,6 +343,59 @@ export function suggestions(variables) {
   return paths
 }
 
+export function parameterView(spec,props=properties(spec)) {
+  return formView(spec,props,({key,rule},value)=>!fieldProblem(spec,key,value,rule,true,false))
+}
+
+export function presetIssue(step,spec,values) {
+  if (spec.blocked || step.disabled) return '此动作已禁用'
+  const next = {...step.args,...values}
+  for (const key of Object.keys(values)) {
+    const current = own(step.args,key)
+    if (binding(current)) return '先将已绑定的参数切换为固定值'
+    if (has(step.drafts??{},key)) return '先完成正在编辑的参数'
+    if (current !== null && typeof current === 'object') return '请先检查现有参数'
+  }
+  for (const key of Object.keys(spec.macro?.fieldWhen??{})) {
+    if (Array.isArray(spec.parameters?.required) && spec.parameters.required.includes(key)) continue
+    if (fieldMode(spec,key,next)==='unused' && (has(values,key) ||
+        fieldMode(spec,key,step.args)!=='unused' && (has(step.args,key) || has(step.drafts??{},key))))
+      return '预设与当前参数不兼容，请先检查条件选项'
+  }
+  return ''
+}
+
+// Keep a regular input as the source of truth. Native controls clamp or
+// normalize their values, so never write those values back when rendering.
+function addPicker(row,control,editor,name) {
+  const slider = editor.type==='slider'
+  const helper = h('input',slider?'mf-slider':'mf-color')
+  helper.dataset.editor = editor.type
+  helper.type = slider?'range':'color'
+  helper.ariaLabel = name+(slider?' · 滑块':' · 选择颜色')
+  if (slider) {
+    helper.min = editor.minimum
+    helper.max = editor.maximum
+    helper.step = editor.step
+    helper.title = editor.minimum+' – '+editor.maximum
+  }
+  const sync = () => {
+    const value = control.value
+    const valid = slider ? value.trim() && Number.isFinite(Number(value)) : /^#[0-9a-f]{6}$/i.test(value)
+    if (slider) helper.value = valid ? String(Number(value)) : ''
+    else helper.value = valid ? value : '#000000'
+    helper.classList.toggle('mf-unset',!valid)
+  }
+  control.addEventListener('input',sync)
+  helper.oninput = () => {
+    if (!helper.isConnected || helper.closest('[inert]')) return
+    control.value = helper.value
+    control.dispatchEvent(new Event('input',{bubbles:true}))
+  }
+  sync()
+  row.append(helper)
+}
+
 let serial = 0
 export function fields(step, spec, onChange, pickers={}) {
   const grid = h('div','mf-grid')
@@ -349,13 +403,15 @@ export function fields(step, spec, onChange, pickers={}) {
   const props = properties(spec)
   const drafts = new Map(Object.entries(step.drafts ?? {}))
   const conditions = []
+  const presets = [], setters = new Map()
   let refreshWindow
   function changed(key) {
     if (drafts.size) step.drafts = Object.fromEntries(drafts)
     else delete step.drafts
     for (const condition of conditions) {
-      if (condition.field === key || condition.selector === key) condition.refresh()
+      if (key===undefined || condition.field === key || condition.selector === key) condition.refresh()
     }
+    for (const update of presets) update()
     onChange()
   }
   const list = h('datalist')
@@ -368,11 +424,51 @@ export function fields(step, spec, onChange, pickers={}) {
 
   // Tools with a free-form object schema expose one JSON editor.
   if (!props.length) props.push({key:'',rule:{type:'object', title:'参数'},whole:true})
-  for (const {key,rule,required:mandatory,windowTitle,whole} of props) {
+  const view = parameterView(spec,props)
+  if (view.description) grid.append(h('div','mf-wide mf-view-description',view.description))
+  if (view.presets.length) {
+    const bar = h('div','mf-wide mf-presets',h('span','','填入预设'))
+    for (const {title,values} of view.presets) {
+      const button = h('button','',title)
+      button.type = 'button'
+      button.dataset.role = 'macro-preset'
+      const preview = Object.entries(values).map(([key,v])=>key+' = '+JSON.stringify(v)).join('\n')
+      const update = () => {
+        const issue = presetIssue(step,spec,values)
+        button.disabled = !!issue
+        button.title = issue || preview
+      }
+      button.onclick = () => {
+        if (!button.isConnected || button.closest('[inert]') || presetIssue(step,spec,values)) return
+        if (Object.entries(values).every(([key,v])=>own(args,key)===v)) return
+        Object.assign(args,values)
+        for (const [key,v] of Object.entries(values)) setters.get(key)(v)
+        refreshWindow?.()
+        changed()
+      }
+      presets.push(update)
+      update()
+      bar.append(button)
+    }
+    grid.append(bar)
+  }
+  for (const section of view.sections) {
+    let host = grid
+    if (section.title) {
+      host = h('div','mf-wide mf-grid mf-group',h('div','mf-wide mf-section',section.title))
+      if (section.description) host.append(h('div','mf-wide mf-view-description',section.description))
+      grid.append(host)
+    }
+    for (const prop of section.fields) addField(host,prop)
+  }
+  return grid
+
+  function addField(host,{key,rule,required:mandatory,windowTitle,whole}) {
     const conditional = !mandatory && !whole && !!spec.macro?.fieldWhen?.[key]
     let required = mandatory || fieldMode(spec,key,args) === 'required'
     const name = title(spec,key,rule)
-    const editor = spec.macro?.editors?.[key]
+    const ui = fieldEditor(spec,key,rule)
+    const editor = ui.type
     const bindings = editor === 'bindings' && rule.type === 'object' && !pickers.noBindings && !whole && !has(rule,'const')
     const photo = editor === 'image-picker' || imagePath(spec,key)
     // Only the built-in window-aware services can resolve a $window selector.
@@ -396,16 +492,16 @@ export function fields(step, spec, onChange, pickers={}) {
     const feedback = h('div','mf-error')
     const field = h('div','mf-field',heading,row,feedback)
     if (!pickers.noBindings && !whole && !has(rule,'const')) field.append(toggle)
-    grid.append(field)
+    host.append(field)
     let bound = !drafts.has(key) && binding(own(args,key))
     let fixed = bound ? undefined : own(args,key)
     let reference = bound ? args[key].$var : ''
     const choices = selectable(rule.enum) ? rule.enum : null
     const complex = !choices && !['string','number','integer','boolean'].includes(rule.type)
     const numeric = rule.type === 'number' || rule.type === 'integer'
-    const long = rule.type === 'string' && (editor === 'multiline' || ['content','old_text','new_text','command'].includes(key) ||
-      (spec.group === 'uia' && key === 'value'))
-    field.classList.toggle('mf-wide',whole || complex || long || photo || pickTitle || key === 'path')
+    const long = rule.type === 'string' && (editor === 'multiline' || !['text','color','path'].includes(editor) &&
+      (['content','old_text','new_text','command'].includes(key) || (spec.group === 'uia' && key === 'value')))
+    field.classList.toggle('mf-wide',whole || complex || long || photo || pickTitle || key === 'path' || editor==='path' || editor==='slider')
 
     function put(value) {
       if (whole) {
@@ -454,9 +550,9 @@ export function fields(step, spec, onChange, pickers={}) {
       } else if (control.tagName === 'SELECT') {
         const items = choices ?? [true,false]
         control.add(new Option(required ? '请选择' : '使用默认值',''))
-        for (const item of items) {
-          const text = typeof item === 'boolean' ? (item ? '开启' : '关闭')
-            : spec.group === 'external' ? String(item) : own(options,item) ?? String(item)
+        for (const [i,item] of items.entries()) {
+          const text = ui.labels?.[i] ?? (typeof item === 'boolean' ? (item ? '开启' : '关闭')
+            : spec.group === 'external' ? String(item) : own(options,item) ?? String(item))
           control.add(new Option(text,String(item)))
         }
         control.selectedIndex = items.indexOf(initial)+1
@@ -489,8 +585,10 @@ export function fields(step, spec, onChange, pickers={}) {
           : key === 'path' && props.some(f => f.windowTitle) ? '图片绝对路径，与目标窗口二选一'
           : photo ? '粘贴图片的绝对路径'
           : required ? '填写'+name : '选填'
-        control.placeholder = placeholder
-        const pick = pickTitle ? pickers.pickWindow : photo ? pickers.pickImage : null
+        control.placeholder = ui.placeholder || placeholder
+        const pick = pickTitle ? pickers.pickWindow : photo ? pickers.pickImage : editor==='path' ? pickers.pickFile : null
+        if (!windowTitle && !control.disabled && (editor==='slider' || editor==='color'))
+          addPicker(row,control,ui,name)
         if (windowTitle) {
           row.replaceChildren(windowFields(initial?.$window,selector=>{
             drafts.delete(key)
@@ -504,7 +602,7 @@ export function fields(step, spec, onChange, pickers={}) {
           button.onclick = async () => {
             try {
               const result = await pick()
-              if (!result || !control.isConnected) return
+              if (!result || !control.isConnected || control.closest('[inert]')) return
               control.value = result
               control.dispatchEvent(new Event('input',{bubbles:true}))
             } catch (error) {
@@ -548,7 +646,7 @@ export function fields(step, spec, onChange, pickers={}) {
           star.hidden = !required
           field.hidden = mode === 'unused' && !has(args,key) && !drafts.has(key)
           control.setAttribute('aria-required',String(required))
-          if (!bound && !complex && control.tagName !== 'SELECT') control.placeholder = required ? '填写'+name : '选填'
+          if (!bound && !complex && control.tagName !== 'SELECT') control.placeholder = ui.placeholder || (required ? '填写'+name : '选填')
           if (drafts.has(key)) check(undefined,parseLiteral(drafts.get(key),numeric?'number':'json').error)
           else check(own(args,key),'',has(args,key))
         }
@@ -596,8 +694,8 @@ export function fields(step, spec, onChange, pickers={}) {
       render()
       row.querySelector('input,textarea,select')?.focus()
     }
+    if (presets.length) setters.set(key,value=>{fixed=value;render()})
     render()
     if (conditional) conditions.push({field:key,selector:spec.macro.fieldWhen[key].field,refresh:()=>refreshCondition()})
   }
-  return grid
 }

@@ -54,4 +54,7 @@
 #side-plugin-list summary {font-size:13px;margin:0;color:var(--text);height:38px}
 #side-plugin-list [data-status=online] {color:var(--accent)}
 #side-plugin-list [data-status=warning] {color:#e4c48b}
+.plugin-guide {margin:6px 0;padding:8px 10px;background:var(--hover);border-radius:8px;overflow-wrap:anywhere;line-height:1.6}
+.plugin-guide strong {font-weight:500;color:var(--text)}
+.plugin-guide ol {margin:3px 0 0;padding-inline-start:18px}
 .side-info {margin:0 8px 9px 27px;font-size:12px;line-height:1.8;color:var(--muted);overflow-wrap:anywhere;user-select:text}

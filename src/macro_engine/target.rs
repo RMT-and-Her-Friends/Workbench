@@ -225,14 +225,13 @@ impl Locator {
                                 && s["macro"]["macro"] == true
                                 && s["macro"]["locator"]["space"] == space
                                 && s.get("flow").is_none()
-                                && [&s["plugin"], &s["server"], &s["rawName"], &s["definition"]]
+                                && self
+                                    .definition
+                                    .as_deref()
+                                    .is_some_and(|d| crate::mcp::current_definition(s, d))
+                                && [&s["plugin"], &s["server"], &s["rawName"]]
                                     .into_iter()
-                                    .zip([
-                                        &self.plugin,
-                                        &self.server,
-                                        &self.raw_name,
-                                        &self.definition,
-                                    ])
+                                    .zip([&self.plugin, &self.server, &self.raw_name])
                                     .all(|(actual, expected)| {
                                         expected.as_ref().is_some_and(|v| actual == v)
                                     })

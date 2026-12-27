@@ -1,9 +1,10 @@
 //! Chat IPC and lifetime management for in-flight generations.
+mod macro_edit;
 mod organize;
 mod repair;
 mod scene;
 
-use self::organize::Purpose::{Organize, Repair};
+use self::organize::Purpose::{Edit, Organize, Repair};
 use crate::{
     ai_agent::{Agent, Approval, Grants},
     ai_store::{Store, valid_id},
@@ -268,7 +269,12 @@ fn export_action(root: &std::path::Path, data: &Value) -> Result<Value, String> 
     Ok(json!({"path":path.to_string_lossy()}))
 }
 
-pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
+pub fn serve(
+    session: Session,
+    rx: Receiver<String>,
+    proxy: Proxy,
+    ui: Arc<Mutex<crate::updates::Interface>>,
+) {
     let _journal = crate::journal::start(&session.root);
     crate::journal::record(
         "app",
@@ -289,6 +295,59 @@ pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
         );
     });
     let (log_tx, log_rx) = std::sync::mpsc::sync_channel::<Request>(8);
+    // Keep archive validation, staging and rollback off the live macro/approval loop.
+    let (update_tx, update_rx) = std::sync::mpsc::sync_channel::<Request>(4);
+    // An idle or hidden WebView may not drive another window event. Wake the
+    // event loop explicitly when an independent interface misses its deadline.
+    let mut startup = (!ui.lock().unwrap().confirmed)
+        .then(|| Instant::now() + std::time::Duration::from_secs(30));
+    let mut service = crate::updates::Service::new(session.root.clone(), ui, registry.clone());
+    let update_proxy = proxy.clone();
+    let updater = thread::Builder::new()
+        .name("package-updates".into())
+        .spawn(move || {
+            loop {
+                if startup.is_some_and(|deadline| Instant::now() >= deadline) {
+                    startup = None;
+                    let _ = update_proxy.send_event(Event::CheckInterface);
+                }
+                let wait = startup.map_or(crate::updates::IDLE, |deadline| {
+                    deadline.saturating_duration_since(Instant::now())
+                });
+                let req = match update_rx.recv_timeout(wait) {
+                    Ok(req) => req,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        service.expire();
+                        continue;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+                let result = service.handle(&req.epoch, &req.method, &req.params);
+                if req.method == "updates.ready" && result.is_ok() {
+                    startup = None;
+                }
+                if matches!(
+                    req.method.as_str(),
+                    "updates.install"
+                        | "updates.rollbackPlugin"
+                        | "updates.rollbackUI"
+                        | "updates.resetUI"
+                ) {
+                    crate::journal::record(
+                        "app",
+                        if result.is_ok() { "info" } else { "error" },
+                        "",
+                        if result.is_ok() {
+                            "更新操作已完成"
+                        } else {
+                            "更新操作失败"
+                        },
+                        json!({"operation":req.method}),
+                    );
+                }
+                reply(&update_proxy, &req.epoch, req.id, result);
+            }
+        });
     // Keep history scans and exports off the host loop handling live approvals.
     let log_proxy = proxy.clone();
     let reader = thread::Builder::new()
@@ -302,6 +361,7 @@ pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
     let mut policies = Policies::new();
     let mut jobs: Vec<Generation> = Vec::new();
     let mut reviews = HashMap::<organize::Purpose, organize::Job>::new();
+    let mut views = crate::mcp::views::Calls::default();
     let mut macros = crate::macros::Manager::default();
     let mut discovery: Option<JoinHandle<()>> = None;
     let mut importer: Option<JoinHandle<()>> = None;
@@ -327,13 +387,19 @@ pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
             if *current != request.epoch {
                 macros.reload();
                 reviews.clear();
+                views.reset(&request.epoch);
                 *current = request.epoch.clone();
             }
         }
         let params = &request.params;
         let request_trace = matches!(
             request.method.as_str(),
-            "ai.generate" | "ai.organize" | "ai.repair" | "ai.repairScene" | "ai.models"
+            "ai.generate"
+                | "ai.editMacro"
+                | "ai.organize"
+                | "ai.repair"
+                | "ai.repairScene"
+                | "ai.models"
         )
         .then(|| {
             params["id"]
@@ -343,6 +409,37 @@ pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
                 .to_owned()
         });
         let result = match request.method.as_str() {
+            method if method.starts_with("views.") => {
+                let target = proxy.clone();
+                let origin = request.epoch.clone();
+                let id = request.id;
+                match views.handle(
+                    &registry,
+                    &request.epoch,
+                    method,
+                    request.params,
+                    move |result| reply(&target, &origin, id, result),
+                ) {
+                    Ok(None) => continue,
+                    Ok(Some(value)) => Ok(value),
+                    Err(error) => Err(error),
+                }
+            }
+            method if method.starts_with("updates.") => {
+                if let Err(error) = update_tx.try_send(request) {
+                    let req = match error {
+                        std::sync::mpsc::TrySendError::Full(req)
+                        | std::sync::mpsc::TrySendError::Disconnected(req) => req,
+                    };
+                    reply(
+                        &proxy,
+                        &req.epoch,
+                        req.id,
+                        Err("更新服务繁忙或不可用，请稍后再试。".into()),
+                    );
+                }
+                continue;
+            }
             "journal.status" => {
                 let (revision, errors) = crate::journal::revision();
                 Ok(json!({"revision":revision,"errors":errors}))
@@ -448,6 +545,7 @@ pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
                 store.load().map(|mut data| {
                     let mut catalog = registry.snapshot();
                     for key in [
+                        "host",
                         "tools",
                         "flows",
                         "servers",
@@ -463,6 +561,18 @@ pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
             "ai.policy" => serde_json::from_value(request.params)
                 .map_err(|_| "授权设置无效。".to_owned())
                 .and_then(|change| registry.set_policy(change)),
+            "ai.sessionPreview" => {
+                let target = proxy.clone();
+                let origin = request.epoch.clone();
+                let id = request.id;
+                match registry
+                    .session_preview(params["id"].as_str().unwrap_or_default(), move |result| {
+                        reply(&target, &origin, id, result)
+                    }) {
+                    Ok(()) => continue,
+                    Err(error) => Err(error),
+                }
+            }
             "ai.refresh" | "ai.plugin" => {
                 let registry = registry.clone();
                 let proxy = proxy.clone();
@@ -505,18 +615,19 @@ pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
                 policies.clear();
                 reviews.retain(|_, job| !job.uses_model);
             }),
+            "ai.macroEditor" => Ok(Edit.options(&store, &[])),
             "ai.organizers" => Ok(Organize.options(&store, &registry.macro_entries())),
             "ai.repairers" => Ok(Repair.options(&store, &registry.macro_entries())),
-            "ai.organize" | "ai.repair" | "ai.repairScene" => {
+            "ai.editMacro" | "ai.organize" | "ai.repair" | "ai.repairScene" => {
                 let _scope = params["runId"]
                     .as_str()
-                    .filter(|_| request.method != "ai.organize")
+                    .filter(|_| matches!(request.method.as_str(), "ai.repair" | "ai.repairScene"))
                     .and_then(|id| macros.repair_owner(id))
                     .map(crate::trace::enter_macro);
-                let purpose = if request.method == "ai.organize" {
-                    Organize
-                } else {
-                    Repair
+                let purpose = match request.method.as_str() {
+                    "ai.editMacro" => Edit,
+                    "ai.organize" => Organize,
+                    _ => Repair,
                 };
                 if let std::collections::hash_map::Entry::Vacant(slot) = reviews.entry(purpose) {
                     let job = if request.method == "ai.repairScene" {
@@ -541,17 +652,18 @@ pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
                     }
                 } else {
                     Err(match purpose {
+                        Edit => "正在分析宏，请稍后重试。",
                         Organize => "正在整理录制，请稍后重试。",
                         Repair => "正在处理定位修复，请稍后重试。",
                     }
                     .into())
                 }
             }
-            "ai.cancelOrganize" | "ai.cancelRepair" => {
-                let purpose = if request.method == "ai.cancelOrganize" {
-                    Organize
-                } else {
-                    Repair
+            "ai.cancelEditMacro" | "ai.cancelOrganize" | "ai.cancelRepair" => {
+                let purpose = match request.method.as_str() {
+                    "ai.cancelEditMacro" => Edit,
+                    "ai.cancelOrganize" => Organize,
+                    _ => Repair,
                 };
                 if reviews
                     .get(&purpose)
@@ -614,7 +726,8 @@ pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
             "ai.configure" if result.is_ok() => {
                 crate::journal::record("app", "info", "", "已更新模型设置", Value::Null)
             }
-            "ai.generate" | "ai.organize" | "ai.repair" | "ai.repairScene" | "ai.models"
+            "ai.generate" | "ai.editMacro" | "ai.organize" | "ai.repair" | "ai.repairScene"
+            | "ai.models"
                 if result.is_err() =>
             {
                 crate::journal::record(
@@ -629,9 +742,14 @@ pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
         }
         reply(&proxy, &request.epoch, request.id, result);
     }
+    drop(views);
     drop(macros);
     drop(jobs);
     drop(reviews);
+    drop(update_tx);
+    if let Ok(updater) = updater {
+        let _ = updater.join();
+    }
     registry.shutdown();
     drop(log_tx);
     if let Ok(reader) = reader {

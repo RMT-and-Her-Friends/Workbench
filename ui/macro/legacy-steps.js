@@ -1,4 +1,5 @@
 import {legacyWindow} from './legacy-trigger.js'
+import {savedDefinition} from './tool-definition.js'
 
 // Old macros store Chinese command names and references to JSON in UserSettings.
 // Only the fixed mappings below can select a tool. Never use a source-supplied
@@ -163,7 +164,7 @@ export function convertSteps(row,{files,tools,uuid,ids,rows}){
       !!spec.flow===['repeat_count','wait_duration'].includes(rawName),
       '预装动作不可用或已被禁止（'+server+'/'+rawName+'）')
     if(args.window_id)windowAction=true
-    return node(spec.flow?'flow':'tool',{plugin,server,rawName,args,title:spec.title||rawName,definition:spec.definition})
+    return node(spec.flow?'flow':'tool',{plugin,server,rawName,args,title:spec.title||rawName,definition:savedDefinition(spec)})
   }
   function repeat(count,body){
     return {...tool('basic','repeat_count',{count:integer(count,1)}),branches:{body}}

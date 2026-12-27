@@ -1,4 +1,5 @@
 import {windowIssue} from './window.js'
+import {currentDefinition,savedDefinition} from './tool-definition.js'
 
 // Only re-express fragments that an existing window-message action can
 // reproduce. In particular never flatten simultaneous keys or curved drags.
@@ -24,7 +25,7 @@ export function backgroundVariant(variant,tools){
   if(step.kind!=='tool'||windowIssue(args?.window_id?.$window))return
   const current=name=>tools.find(t=>!t.blocked&&t.plugin===plugin&&t.server===server&&t.rawName===name)
   const original=current(rawName)
-  if(!original||original.definition!==step.definition)return
+  if(!original||!currentDefinition(step,original))return
   if(plugin==='rmt-uia'&&server==='uia'&&
       (source==='control'&&rawName==='invoke_control'||source==='text'&&rawName==='set_control_value'))
     return variant
@@ -35,7 +36,7 @@ export function backgroundVariant(variant,tools){
   const spec=current(name)
   if(!spec?.parameters?.properties?.mode?.enum?.includes('background')||
      !spec.parameters.properties.backend?.enum?.includes('window_message'))return
-  const next={...step,rawName:name,title:spec.title,definition:spec.definition,
+  const next={...step,rawName:name,title:spec.title,definition:savedDefinition(spec),
     args:{...params,window_id:args.window_id,mode:'background',backend:'window_message'}}
   return {source,step:next,label:'后台 · '+spec.title}
 }

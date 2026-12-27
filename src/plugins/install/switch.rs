@@ -1,0 +1,260 @@
+//! Store packages and receipts outside both scan trees. A transaction only
+//! moves complete directories on one volume. Recovery never trusts absolute
+//! paths from disk, and the home journal cannot address the host plugin area.
+use super::*;
+
+const PENDING: &str = "上次插件替换未完成，请检查插件目录和备份后刷新。";
+const BUSY: &str = "另一个窗口正在更新插件，请稍后重试。";
+const USER_STATE: &str = ".rmt-plugin-install";
+const HOST_STATE: &str = ".rmt-bundled-install";
+
+pub(super) struct Area {
+    pub dir: PathBuf,
+    pub state: PathBuf,
+    pub bundled: bool,
+}
+
+#[derive(serde::Serialize, Deserialize)]
+pub(super) struct Receipt {
+    pub name: String,
+    pub folder: String,
+    pub revision: String,
+    pub current: String,
+    pub backup: Option<String>,
+    pub version: Option<String>,
+}
+
+fn state_dir(base: &Path, bundled: bool) -> PathBuf {
+    base.join(if bundled { HOST_STATE } else { USER_STATE })
+}
+
+// A new installation of identical manifests must not restore previous tool
+// approvals. Manual packages retain their original stamps until first managed.
+pub(in crate::plugins) fn revision(
+    root: &Path,
+    name: &str,
+    bundled: bool,
+    stamp: &mut Sha256,
+) -> Result<bool, String> {
+    let Some(base) = root.parent().and_then(Path::parent) else {
+        return Ok(false);
+    };
+    let state = state_dir(base, bundled);
+    let pending = state.join("pending");
+    if pending.exists()
+        && let Ok(raw) = read(&pending)
+        && let Ok(receipt) = serde_json::from_slice::<Receipt>(&raw)
+        && receipt.name == name
+    {
+        return Err(PENDING.into());
+    }
+    let receipt = state.join(format!("{name}.json"));
+    if !exists(&receipt)? {
+        return Ok(false);
+    }
+    let raw = read(&receipt)?;
+    let parsed: Receipt = serde_json::from_slice(&raw).map_err(|_| CORRUPT)?;
+    if parsed.name != name || !hash(&parsed.current) {
+        return Err(CORRUPT.into());
+    }
+    stamp.update(Sha256::digest(&raw));
+    Ok(true)
+}
+
+fn hash(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+impl Area {
+    pub fn new(home: &Path, bundled: &Path, official: bool) -> Result<Self, String> {
+        let user = home.join("plugins");
+        if user.starts_with(bundled) || bundled.starts_with(&user) || home.starts_with(bundled) {
+            return Err(CONFLICT.into());
+        }
+        let dir = if official { bundled.to_owned() } else { user };
+        let state = state_dir(dir.parent().ok_or(UNSAFE)?, official);
+        Ok(Self {
+            dir,
+            state,
+            bundled: official,
+        })
+    }
+
+    pub fn lock(&self) -> Result<fs::File, String> {
+        check_path(self.state.parent().ok_or(UNSAFE)?)?;
+        ensure_dir(&self.state)?;
+        let path = self.state.join("lock");
+        if exists(&path)? {
+            check_path(&path)?;
+        }
+        let lock = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|_| IO)?;
+        rmt_local_path::identity(&lock)?;
+        lock.try_lock().map_err(|_| BUSY)?;
+        self.recover()?;
+        Ok(lock)
+    }
+
+    fn parse(&self, path: &Path) -> Result<Receipt, String> {
+        check_path(&self.state)?;
+        let r: Receipt = serde_json::from_slice(&read(path)?).map_err(|_| CORRUPT)?;
+        if !component(&r.name)
+            || !component(&r.revision)
+            || !component(&r.folder)
+            || self.bundled != bundled_name(&r.name)
+            || self.bundled && r.name != r.folder
+            || !hash(&r.current)
+            || r.backup
+                .as_deref()
+                .is_some_and(|s| !hash(s) || s == r.current)
+            || r.backup.is_some() != r.version.is_some()
+        {
+            return Err(CORRUPT.into());
+        }
+        Ok(r)
+    }
+
+    pub fn receipt(&self, name: &str) -> Result<Option<Receipt>, String> {
+        let path = self.state.join(format!("{name}.json"));
+        if !exists(&path)? {
+            return Ok(None);
+        }
+        let receipt = self.parse(&path)?;
+        if receipt.name != name {
+            return Err(CORRUPT.into());
+        }
+        Ok(Some(receipt))
+    }
+
+    // A manual restore can make the active tree identical to an existing
+    // backup. Allocate per transaction, use the tree hash only for validation.
+    pub(super) fn slot(&self, r: &Receipt) -> PathBuf {
+        self.state.join(format!("backup-{}", r.revision))
+    }
+
+    pub fn backup(&self, r: &Receipt) -> Result<Option<PathBuf>, String> {
+        if r.backup.is_none() {
+            return Ok(None);
+        }
+        let path = self.slot(r).join(&r.name);
+        check_path(&path)?;
+        Ok(Some(path))
+    }
+
+    fn recover(&self) -> Result<(), String> {
+        let pending = self.state.join("pending");
+        if !exists(&pending)? {
+            return Ok(());
+        }
+        check_path(&self.dir)?;
+        let r = self.parse(&pending)?;
+        let target = self.dir.join(&r.folder);
+        if exists(&target)? {
+            let current = tree(&target)?;
+            if current == r.current {
+                // The new directory is already in place. Finish the receipt.
+                return fs::rename(&pending, self.state.join(format!("{}.json", r.name)))
+                    .map_err(|_| PENDING.into());
+            }
+            if r.backup.as_ref() != Some(&current) {
+                return Err(PENDING.into());
+            }
+        } else if let Some(hash) = &r.backup {
+            let old = self.backup(&r)?.ok_or(PENDING)?;
+            if tree(&old)? != *hash
+                || manifest(&read(&old.join("plugin.json"))?, &mut vec![])?["name"] != r.name
+            {
+                return Err(PENDING.into());
+            }
+            fs::rename(&old, &target).map_err(|_| PENDING)?;
+            let _ = fs::remove_dir(self.slot(&r));
+        }
+        fs::remove_file(pending).map_err(|_| PENDING.into())
+    }
+
+    pub fn publish(&self, home: &Path, incoming: &Path, r: &Receipt) -> Result<(), String> {
+        if !component(&r.folder) {
+            return Err(UNSAFE.into());
+        }
+        ensure_dir(&self.dir)?;
+        let target = self.dir.join(&r.folder);
+        let previous = self.receipt(&r.name)?;
+        let obsolete = if let Some(previous) = &previous
+            && let Some(dir) = self.backup(previous)?
+        {
+            if dir != incoming && previous.backup.as_ref() != Some(&tree(&dir)?) {
+                return Err(CORRUPT.into());
+            }
+            Some(dir)
+        } else {
+            None
+        };
+        let backup = if r.backup.is_some() {
+            let slot = self.slot(r);
+            ensure_dir(&slot)?;
+            let path = slot.join(&r.name);
+            if exists(&path)? {
+                return Err(CONFLICT.into());
+            }
+            Some(path)
+        } else {
+            if exists(&target)? {
+                return Err(CONFLICT.into());
+            }
+            None
+        };
+        // Never restore an old enable entry, even on an interrupted update.
+        // Keep unrelated preferences and refuse to overwrite unreadable data.
+        let mut settings = prefs(home)?;
+        settings.insert(r.name.clone(), "off".into());
+        let raw = serde_json::to_vec_pretty(&settings).unwrap();
+        if raw.len() > 1024 * 1024 {
+            return Err(TRUST.into());
+        }
+        storage::write(&home.join("plugins.enabled.json"), &raw).map_err(|_| TRUST)?;
+        let pending = self.state.join("pending");
+        storage::write(&pending, &serde_json::to_vec(r).unwrap()).map_err(|_| IO)?;
+        let publish = (|| {
+            if let Some(backup) = &backup {
+                fs::rename(&target, backup)?;
+            }
+            fs::rename(incoming, &target)
+        })();
+        if publish.is_err() {
+            self.recover()?;
+            return Err(IO.into());
+        }
+        if fs::rename(&pending, self.state.join(format!("{}.json", r.name))).is_err() {
+            // A locked receipt must not leave a half-published version. If the
+            // directory is now locked too, preserve the journal for recovery.
+            fs::rename(&target, incoming).map_err(|_| PENDING)?;
+            self.recover()?;
+            return Err(IO.into());
+        }
+        if let Some(old) = obsolete {
+            if old != incoming {
+                let _ = fs::remove_dir_all(&old);
+            }
+            if let Some(slot) = old.parent() {
+                let _ = fs::remove_dir(slot);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn recover(home: &Path, bundled: &Path) -> Result<(), String> {
+    let recover_area = |official| -> Result<(), String> {
+        let area = Area::new(home, bundled, official)?;
+        if exists(&area.state.join("pending"))? {
+            let _lock = area.lock()?;
+        }
+        Ok(())
+    };
+    recover_area(false).and(recover_area(true))
+}

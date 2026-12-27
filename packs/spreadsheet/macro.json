@@ -1,0 +1,22 @@
+{
+  "tools": {
+    "spreadsheet/list_sheets": {"macro": true, "category": "表格", "icon": "layers"},
+    "spreadsheet/read_range": {
+      "macro": true, "category": "表格", "icon": "layers",
+      "fieldOrder": ["path", "sheet", "row", "column", "rows", "columns", "order"]
+    },
+    "spreadsheet/write_range": {
+      "macro": true, "category": "表格", "icon": "pen",
+      "fieldOrder": ["path", "sheet", "row", "column", "order", "values"]
+    },
+    "spreadsheet/append_range": {
+      "macro": true, "category": "表格", "icon": "pen",
+      "fieldOrder": ["path", "sheet", "row", "column", "order", "values"]
+    },
+    "spreadsheet/find_cell": {
+      "macro": true, "category": "表格", "icon": "search",
+      "fieldOrder": ["path", "sheet", "query", "exact", "row", "column", "rows", "columns"],
+      "condition": {"field": "found", "equals": true}
+    }
+  }
+}

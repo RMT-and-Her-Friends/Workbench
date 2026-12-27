@@ -732,11 +732,14 @@ impl Call {
             args.keys()
                 .any(|key| !fields.iter().any(|field| field == key))
         });
+        let current = definition
+            .as_deref()
+            .is_some_and(|d| crate::mcp::current_definition(spec, d));
         if candidates.next().is_some()
             || (is_flow && definition.as_deref().is_none_or(str::is_empty))
-            || (newer_fields && definition.as_deref() != spec["definition"].as_str())
+            || (newer_fields && !current)
             || definition.as_ref().is_some_and(|d| {
-                spec["definition"] != *d
+                !current
                     && (args.contains_key("desktop")
                         || (spec["previousDefinition"] != *d
                             && !spec["additionalPrevious"]
@@ -1360,6 +1363,21 @@ mod tests {
             invoke: Arc::new(move |args, _| Ok(f(args))),
             remember: None,
         }
+    }
+
+    #[test]
+    fn migrated_steps_keep_current_runtime_identity_and_reject_changed_contracts() {
+        let mut tool = entry("test", |_| panic!("compile only"));
+        tool.spec["macroDefinition"] = json!("v2:stable");
+        let mut step = action("id", "test", json!({}));
+        let compile = |step: &Value, tool: &Entry| Engine::new(&json!([step]), vec![tool.clone()]);
+        assert!(compile(&step, &tool).is_ok());
+        step["definition"] = json!("v2:stable");
+        tool.spec["definition"] = json!("updated");
+        let engine = compile(&step, &tool).unwrap();
+        assert_eq!(engine.entries[0].spec["definition"], "updated");
+        tool.spec["macroDefinition"] = json!("v2:new");
+        assert!(compile(&step, &tool).is_err());
     }
 
     #[test]

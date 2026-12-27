@@ -1,15 +1,14 @@
 #[cfg(windows)]
 use crate::tray::{Action as TrayAction, Tray};
-use crate::{ai, chrome, geometry::Geometry, host, wake::Owner};
+use crate::{ai, chrome, geometry::Geometry, host, updates::Interface, wake::Owner};
 use rmt_workbench::{
     config::{BACKGROUND, CLOSE_TIMEOUT_MS, HOST_QUEUE, close_labels},
     session::Session,
-    shell::asset,
 };
 use std::{
     borrow::Cow,
     rc::Rc,
-    sync::mpsc,
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -25,21 +24,21 @@ const PAGE: &str = "rmt://localhost/ui/index.html";
 const WINDOWS_PAGE: &str = "http://rmt.localhost/ui/index.html";
 const POLICY: &str = "default-src 'none'; img-src data:; script-src 'self' rmt:; style-src 'self' rmt: 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-fn resource(path: &str) -> Response<Cow<'static, [u8]>> {
+fn resource(ui: &Interface, path: &str) -> Response<Cow<'static, [u8]>> {
     let mime = match path.rsplit('.').next() {
         Some("js" | "mjs") => "text/javascript; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
         Some("html") => "text/html; charset=utf-8",
         _ => "application/octet-stream",
     };
-    let bytes = asset(path);
+    let bytes = ui.asset(path);
     Response::builder()
         .status(if bytes.is_some() { 200 } else { 404 })
         .header("Content-Type", mime)
         .header("Cache-Control", "no-store")
         .header("X-Content-Type-Options", "nosniff")
         .header("Content-Security-Policy", POLICY)
-        .body(Cow::Borrowed(bytes.unwrap_or_default()))
+        .body(bytes.unwrap_or_default())
         .unwrap()
 }
 
@@ -61,6 +60,10 @@ fn request_quit(view: &wry::WebView, timeout: Duration) -> Instant {
 
 pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Error>> {
     let root = session.root.clone();
+    let builtin = std::env::args_os().skip(1).any(|v| v == "--builtin-ui");
+    let ui = Arc::new(Mutex::new(Interface::open(&root, builtin)));
+    let assets = ui.clone();
+    let updates = ui.clone();
     let lease = session.hold_lease();
     let mut geometry = Geometry::load(&root);
     let events = EventLoopBuilder::<host::Event>::with_user_event().build();
@@ -77,7 +80,7 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
     );
     let worker = thread::Builder::new()
         .name("rmt-ai".into())
-        .spawn(move || ai::serve(session, rx, worker_proxy))?;
+        .spawn(move || ai::serve(session, rx, worker_proxy, updates))?;
     let mut worker = Some((tx, worker));
     let window =
         chrome::frame(geometry.builder(events.available_monitors(), TITLE)).build(&events)?;
@@ -85,7 +88,9 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
     let [r, g, b, a] = BACKGROUND;
     let builder = WebViewBuilder::new_with_web_context(&mut context)
         .with_background_color((r, g, b, a))
-        .with_custom_protocol("rmt".into(), |_, request| resource(request.uri().path()))
+        .with_custom_protocol("rmt".into(), move |_, request| {
+            resource(&assets.lock().unwrap(), request.uri().path())
+        })
         .with_initialization_script(&init)
         .with_navigation_handler(|url| url == PAGE || url == WINDOWS_PAGE)
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
@@ -145,6 +150,14 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
             } | Event::UserEvent(host::Event::Window(_))
         );
         match event {
+            Event::UserEvent(host::Event::CheckInterface) if closing.is_none() => {
+                let mut active = ui.lock().unwrap();
+                if !active.confirmed {
+                    active.fallback(&root);
+                    drop(active);
+                    let _ = view.reload();
+                }
+            }
             #[cfg(windows)]
             Event::UserEvent(host::Event::FilePicker(epoch, id, image_only)) => {
                 let value = crate::prompt::pick_file(&window, image_only);

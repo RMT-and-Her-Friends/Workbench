@@ -2,15 +2,53 @@
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "file-events",
   "displayName": "文件事件示例",
-  "description": "文件新建或修改后触发宏。只检查文件状态，不读取正文。",
-  "version": "1.0.0",
+  "description": "文件新建或修改后触发宏，也可根据文件路径生成标签。不会读取文件正文。",
+  "version": "1.1.0",
   "extensions": {
     "local.rmt.workbench": {
+      "requires": {"capabilities": ["ui.editors", "ui.contributions"]},
+      "editors": {
+        "localFile": {"type": "path", "placeholder": "输入本机文件的完整路径，或选择已有文件"},
+        "nameFormat": {"type": "select", "labels": ["文件名", "不含扩展名"]},
+        "fontSize": {"type": "slider", "step": 1},
+        "ink": {"type": "color"},
+        "annotation": {"type": "multiline", "placeholder": "可选，输入标签下方的备注"}
+      },
+      "views": {
+        "setup": {
+          "target": "plugin.details",
+          "title": "监听文件变化",
+          "steps": ["打开一个宏，添加文件变化触发器。", "选择要监听的文件，保存并启用触发器。"]
+        },
+        "tip": {
+          "target": "plugin.sidebar",
+          "title": "文件标签",
+          "description": "在宏里添加文件标签动作，可以用「醒目」预设快速调整字号和颜色。"
+        },
+        "label": {
+          "description": "仅根据路径生成标签数据，不读取文件。可将结果保存到变量供后续步骤使用。",
+          "groups": [
+            {"title": "标签内容", "fields": ["file", "mode", "note"]},
+            {"title": "外观", "fields": ["size", "color"], "description": "字号以像素为单位，颜色使用 #RRGGBB。"}
+          ],
+          "presets": [
+            {"title": "醒目", "values": {"mode": "stem", "size": 24, "color": "#c85036"}},
+            {"title": "标准", "values": {"mode": "name", "size": 14, "color": "#5470c6"}}
+          ]
+        }
+      },
       "tools": {
         "local/file_updated": {
           "macro": true,
           "macroOnly": true,
+          "editors": {"file": "localFile"},
           "trigger": {"mode": "event", "interval": 1000}
+        },
+        "local/file_label": {
+          "macro": true,
+          "macroOnly": true,
+          "view": "label",
+          "editors": {"file": "localFile", "mode": "nameFormat", "size": "fontSize", "color": "ink", "note": "annotation"}
         }
       }
     }

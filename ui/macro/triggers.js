@@ -4,7 +4,8 @@ import {macroPolicies} from '../ai/tools.js'
 import {runtimeEvents} from '../protocol.js'
 import {fields, validateArgs} from './fields.js'
 import {actionFields, actionIssue} from './action.js'
-import {button, canProbe, toolNode, sameDefinition} from './steps.js'
+import {button, canProbe, toolNode} from './steps.js'
+import {offerDefinition, sameDefinition, savedDefinition} from './tool-definition.js'
 import {calendarIssue, calendarPreview, intervalIssue, localStamp, parseStamp, nextInterval, repeats, setRepeat, weekdays} from './calendar.js'
 import {keys,modifiers,hotkeyModes,sameScope} from './hotkeys.js'
 import {windowFields,windowIssue} from './window.js'
@@ -276,9 +277,9 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
     interval.max = 60000
     body.append(h('div','mt-line',choice,edge,h('label','','每隔',interval,'毫秒检测一次')))
     if (spec) {
-      if (t.node.definition !== spec.definition && (spec.previousFields || !sameDefinition(t.node,spec))) {
+      if (offerDefinition(t.node,spec)) {
         body.append(button('trigger-adopt','核对参数后采用新定义',() => {
-          t.node.definition = spec.definition
+          t.node.definition = savedDefinition(spec)
           changed()
           body.replaceWith(monitor(t,changed))
         }))

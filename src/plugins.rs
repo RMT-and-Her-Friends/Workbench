@@ -1,8 +1,11 @@
 //! Local Agent Plugins 1.1.0. Discovery never executes a plugin.
+mod compat;
+pub(crate) mod install;
 mod skill;
 pub(crate) mod stdio;
 
 use crate::mcp::Launch;
+pub(crate) use compat::host_info;
 use rmt_workbench::storage;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -29,6 +32,8 @@ pub struct ServicePolicy {
     #[serde(default)]
     pub instance: Instance,
     pub concurrency: Option<std::num::NonZeroUsize>,
+    #[serde(default, rename = "sessionPreview")]
+    pub session_preview: bool,
 }
 
 fn service_policies(
@@ -57,6 +62,7 @@ fn service_policies(
         if value.is_object()
             && !value.get("concurrency").is_some_and(Value::is_null)
             && let Ok(policy) = serde_json::from_value::<ServicePolicy>(value.clone())
+            && (!policy.session_preview || policy.instance == Instance::Isolated)
             && policy
                 .concurrency
                 .is_none_or(|n| n.get() <= tokio::sync::Semaphore::MAX_PERMITS)
@@ -65,7 +71,7 @@ fn service_policies(
             return true;
         }
         warnings.push(format!(
-            "服务「{name}」实例策略无效，已停用。请检查 instance 和 concurrency。"
+            "服务「{name}」实例策略无效，已停用。请检查 instance、concurrency 和 sessionPreview（仅限 isolated）。"
         ));
         false
     });
@@ -163,14 +169,20 @@ pub struct Plugin {
     pub name: String,
     pub enabled: bool,
     pub bundled: bool,
+    managed: bool,
     pub launches: Vec<(String, Launch)>,
     pub skills: Vec<Arc<Skill>>,
+    pub(crate) error_hints: Arc<BTreeMap<String, String>>,
     macro_tools: Map<String, Value>,
+    editors: Value,
+    views: Value,
     flows: Map<String, Value>,
     root: PathBuf,
     display_name: String,
     description: String,
     version: String,
+    requires: Option<Map<String, Value>>,
+    compatibility_error: Option<String>,
     pub stamp: String,
     warnings: Vec<String>,
 }
@@ -321,7 +333,44 @@ impl Skill {
     }
 }
 
+// Only text from the trusted manifest can be shown as a plugin's diagnosis.
+// An error response can select a key, never provide text or substitutions.
+fn error_hints(settings: &Value, warnings: &mut Vec<String>) -> BTreeMap<String, String> {
+    let Some(value) = settings.get("errorHints") else {
+        return BTreeMap::new();
+    };
+    if let Some(map) = value.as_object()
+        && map.len() <= 64
+        && let Some(labels) = map
+            .iter()
+            .map(|(key, value)| {
+                let text = value.as_str()?;
+                let invalid = |c: char| {
+                    c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                };
+                (crate::mcp::valid_id(key)
+                    && !text.trim().is_empty()
+                    && text.chars().count() <= 160
+                    && !text.chars().any(invalid))
+                .then(|| (key.clone(), text.to_owned()))
+            })
+            .collect::<Option<BTreeMap<_, _>>>()
+    {
+        return labels;
+    }
+    warnings.push("errorHints 格式无效，已忽略插件的错误提示。".into());
+    BTreeMap::new()
+}
+
 impl Plugin {
+    fn trusted(&self, setting: Option<&String>) -> bool {
+        if self.bundled && !self.managed {
+            setting.is_none_or(|s| s != "off")
+        } else {
+            setting == Some(&self.stamp)
+        }
+    }
+
     fn discover(root: PathBuf, bundled: bool, home: &Path) -> Result<Self, String> {
         check_path(&root)?;
         let raw = read(&root.join("plugin.json"))?;
@@ -342,6 +391,7 @@ impl Plugin {
         let mut stamp = Sha256::new();
         stamp.update(root.to_str().ok_or(UNSAFE)?.as_bytes());
         stamp.update(Sha256::digest(&raw));
+        let managed = install::revision(&root, &name, bundled, &mut stamp)?;
         let data = home.join("plugin-data").join(format!("p-{name}"));
         let config = root.join("mcp.json");
         let mut launches = vec![];
@@ -375,6 +425,7 @@ impl Plugin {
             .get("extensions")
             .and_then(|v| v.get("local.rmt.workbench"))
             .unwrap_or(&Value::Null);
+        let requires = settings.get("requires");
         service_policies(settings, &mut launches, &mut warnings);
         let macro_tools = settings
             .get("tools")
@@ -429,19 +480,33 @@ impl Plugin {
             root,
             display_name,
             version: field("version"),
+            requires: requires.and_then(Value::as_object).cloned(),
+            compatibility_error: requires.and_then(|value| compat::check(value).err()),
             description: field("description"),
             enabled: false,
             bundled,
+            managed,
             stamp: hex(&stamp.finalize()),
+            error_hints: Arc::new(error_hints(settings, &mut warnings)),
             warnings,
             launches,
             skills,
             macro_tools,
+            editors: settings
+                .get("editors")
+                .filter(|v| v.is_object())
+                .cloned()
+                .unwrap_or(Value::Null),
+            views: settings
+                .get("views")
+                .filter(|v| v.is_object())
+                .cloned()
+                .unwrap_or(Value::Null),
             flows,
         })
     }
-    pub fn flows_for(&self, server: &str) -> Map<String, Value> {
-        self.flows
+    fn for_server(metadata: &Map<String, Value>, server: &str) -> Map<String, Value> {
+        metadata
             .iter()
             .filter_map(|(key, hint)| {
                 let (name, raw) = key.split_once('/')?;
@@ -449,18 +514,73 @@ impl Plugin {
             })
             .collect()
     }
-    pub fn macro_hint(&self, server: &str, raw: &str) -> Option<&Value> {
-        let key = if self.bundled || server == self.name {
-            server
+    pub fn flows_for(&self, server: &str) -> Map<String, Value> {
+        Self::for_server(&self.flows, server)
+    }
+    pub fn macro_tools_for(&self, server: &str) -> Map<String, Value> {
+        let mut tools = Self::for_server(&self.macro_tools, server);
+        tools.retain(|_, hint| hint["macro"] == true);
+        tools
+    }
+    pub(crate) fn server_id(&self, server: &str) -> String {
+        if self.bundled || server == self.name {
+            server.to_owned()
         } else {
-            server.strip_prefix(&self.name)?.strip_prefix('/')?
-        };
-        self.macro_tools
-            .get(&format!("{key}/{raw}"))
-            .filter(|v| v.get("macro").and_then(Value::as_bool) == Some(true))
+            format!("{}/{server}", self.name)
+        }
+    }
+
+    // Only a declared tool block can name a service. Never infer a service
+    // from a qualified name, executable or tool alias supplied by the UI.
+    pub(crate) fn view_tool(&self, id: &str, index: usize) -> Option<(String, &str)> {
+        if !self.enabled
+            || self.bundled
+            || self.compatibility_error.is_some()
+            || !crate::mcp::valid_id(id)
+            || !id.as_bytes()[0].is_ascii_alphabetic()
+            || matches!(id, "constructor" | "prototype")
+            || index >= 32
+        {
+            return None;
+        }
+        let view = self.views.get(id)?;
+        let title = view["title"].as_str()?;
+        if !matches!(
+            view["target"].as_str()?,
+            "workbench.page" | "workbench.sidebar" | "workbench.panel"
+        ) || title.trim().is_empty()
+            || title.encode_utf16().count() > 60
+        {
+            return None;
+        }
+        let block = view["blocks"].get(index)?;
+        let tool = block["tool"].as_str()?;
+        let (server, raw) = tool.split_once('/')?;
+        if block["type"] != "tool"
+            || tool.encode_utf16().count() > 256
+            || [server, raw].iter().any(|v| v.is_empty() || v.trim() != *v)
+            || !self.launches.iter().any(|(id, _)| id == server)
+            || self.flows.contains_key(tool)
+            || self
+                .macro_tools
+                .get(tool)
+                .is_some_and(|hint| hint["macroOnly"] == true || hint["trigger"]["mode"] == "event")
+        {
+            return None;
+        }
+        Some((self.server_id(server), raw))
+    }
+
+    pub(crate) fn package_view(&self) -> Value {
+        json!({"name":self.name,"displayName":self.display_name,"version":self.version,
+            "compatible":self.compatibility_error.is_none(),"compatibilityError":self.compatibility_error,
+            "path":self.root,"enabled":self.enabled,"bundled":self.bundled,"stamp":self.stamp})
     }
     pub fn view(&self) -> Value {
         json!({"name":self.name,"displayName":self.display_name,"version":self.version,
+            "editors":self.enabled.then_some(&self.editors),"views":self.enabled.then_some(&self.views),
+            "compatible":self.compatibility_error.is_none(),"requires":self.requires,
+            "compatibilityError":self.compatibility_error,
             "description":self.description,"path":self.root,"enabled":self.enabled,"bundled":self.bundled,
             "stamp":self.stamp,"warnings":self.warnings,
             "servers":self.launches.iter().map(|(id,_)|id).collect::<Vec<_>>(),
@@ -501,13 +621,15 @@ impl Catalog {
                     "services":plugin.launches.len(),"skills":plugin.skills.len()}),
                 );
             }
-            if !plugin.warnings.is_empty() {
+            let warnings =
+                plugin.warnings.len() + usize::from(plugin.compatibility_error.is_some());
+            if warnings > 0 {
                 record(
                     "plugin",
                     "warn",
                     trace,
                     "插件配置有警告，请查看插件详情",
-                    json!({"plugin":plugin.name,"warnings":plugin.warnings.len()}),
+                    json!({"plugin":plugin.name,"warnings":warnings}),
                 );
             }
         }
@@ -596,14 +718,15 @@ impl Catalog {
                     continue;
                 }
                 let setting = prefs.get(&plugin.name);
-                plugin.enabled = if preinstalled {
-                    setting.is_none_or(|s| s != "off")
-                } else {
-                    setting == Some(&plugin.stamp)
-                };
+                plugin.enabled = plugin.trusted(setting);
                 if let Some(c) = change.as_ref().filter(|c| c.name == plugin.name) {
                     if c.stamp != plugin.stamp {
                         return Err(STALE.into());
+                    }
+                    if c.enabled
+                        && let Some(error) = &plugin.compatibility_error
+                    {
+                        return Err(error.clone());
                     }
                     plugin.enabled = c.enabled;
                     prefs.insert(
@@ -617,6 +740,9 @@ impl Catalog {
                 } else if !plugin.enabled && setting.is_some_and(|s| s != "off") {
                     plugin.warnings.push(STALE.into());
                 }
+                // Keep the trust record intact across host upgrades and downgrades.
+                // Both service launch and skill lookup use this effective state.
+                plugin.enabled &= plugin.compatibility_error.is_none();
                 if plugin.enabled && !plugin.launches.is_empty() {
                     let data = home.join("plugin-data");
                     if let Err(e) = ensure_dir(&data)
@@ -674,8 +800,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn error_hints_accept_only_local_bounded_labels_with_valid_keys() {
+        let mut warnings = vec![];
+        let labels = error_hints(
+            &json!({"errorHints":{"page_failed":"页面加载失败。"}}),
+            &mut warnings,
+        );
+        assert_eq!(labels["page_failed"], "页面加载失败。");
+        assert!(warnings.is_empty());
+        for invalid in [
+            json!({"bad key":"提示"}),
+            json!({"":"提示"}),
+            json!({"good":"bad\nline"}),
+            json!({"good":"\u{202e}"}),
+            json!({"good":" "}),
+            json!({"good":"a".repeat(161)}),
+            json!({"good":false}),
+            json!(["bad"]),
+        ] {
+            let mut warnings = vec![];
+            assert!(error_hints(&json!({"errorHints":invalid}), &mut warnings).is_empty());
+            assert_eq!(warnings.len(), 1);
+        }
+    }
+
+    #[test]
     fn service_settings_are_local_to_each_mcp_key_and_fail_closed() {
-        let mut launches = ["a", "b", "c", "d", "e", "f", "g", "h"]
+        let mut launches = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"]
             .into_iter()
             .map(|name| {
                 (
@@ -687,21 +838,25 @@ mod tests {
         let mut warnings = vec![];
         service_policies(
             &json!({"services":{
-                "a":{"instance":"isolated","concurrency":3},
+                "a":{"instance":"isolated","concurrency":3,"sessionPreview":true},
                 "b":{"instance":"exclusive"},
                 "c":{"concurrency":1},
                 "e":{"instance":"private"},
                 "f":{"concurrency":0},
                 "g":{"concurrency":null},
                 "h":{"concurency":3},
+                "i":{"sessionPreview":true},
+                "j":{"instance":"exclusive","sessionPreview":true},
+                "k":{"instance":"isolated","sessionPreview":"true"},
                 "missing":{"instance":"shared"}
             }}),
             &mut launches,
             &mut warnings,
         );
-        assert_eq!(warnings.len(), 5);
+        assert_eq!(warnings.len(), 8);
         assert_eq!(launches.len(), 4);
         assert_eq!(launches[0].1.policy.instance, Instance::Isolated);
+        assert!(launches[0].1.policy.session_preview);
         assert_eq!(launches[0].1.policy.concurrency.unwrap().get(), 3);
         assert_eq!(launches[1].1.policy.instance, Instance::Exclusive);
         assert_eq!(launches[2].1.policy.instance, Instance::Shared);
@@ -779,6 +934,70 @@ mod tests {
         doc["author"]["id"] = json!(1);
         assert!(manifest(doc.to_string().as_bytes(), &mut notes).is_err());
         assert!(manifest(br#"{"name":"abc"}"#, &mut notes).is_err());
+    }
+
+    #[test]
+    fn view_tools_require_a_valid_manual_block_in_an_enabled_external_plugin() {
+        let dir = dunce::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("rmt-view-{}", storage::unique()));
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join("plugin.json"),
+            json!({"$schema":SCHEMA,"name":"probe"}).to_string(),
+        )
+        .unwrap();
+        let mut plugin = Plugin::discover(dir.clone(), false, &dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        plugin.launches.push((
+            "probe".into(),
+            serde_json::from_value(json!({"command":"unused"})).unwrap(),
+        ));
+        let block = json!({"type":"tool","tool":"probe/read"});
+        let declaration =
+            json!({"target":"workbench.panel","title":"测试","blocks":vec![block;33]});
+        plugin.views = json!({"Start_1":declaration});
+        assert!(plugin.view_tool("Start_1", 0).is_none());
+        plugin.enabled = true;
+        for target in ["workbench.page", "workbench.sidebar", "workbench.panel"] {
+            plugin.views["Start_1"]["target"] = json!(target);
+            assert_eq!(
+                plugin.view_tool("Start_1", 31),
+                Some(("probe".to_owned(), "read"))
+            );
+            assert!(plugin.view_tool("Start_1", 32).is_none());
+        }
+        for id in [
+            "",
+            "_bad",
+            "1bad",
+            "a/b",
+            "constructor",
+            "prototype",
+            &"a".repeat(65),
+        ] {
+            plugin.views[id] = declaration.clone();
+            assert!(plugin.view_tool(id, 0).is_none());
+        }
+        plugin.views["Start_1"]["target"] = json!("macro.form");
+        assert!(plugin.view_tool("Start_1", 0).is_none());
+        plugin.views["Start_1"] = declaration.clone();
+        plugin.views["Start_1"]["title"] = json!("🐰".repeat(31));
+        assert!(plugin.view_tool("Start_1", 0).is_none());
+        plugin.views["Start_1"] = declaration;
+        plugin.bundled = true;
+        assert!(plugin.view_tool("Start_1", 0).is_none());
+        plugin.bundled = false;
+        plugin.compatibility_error = Some("unsupported".into());
+        assert!(plugin.view_tool("Start_1", 0).is_none());
+        plugin.compatibility_error = None;
+        plugin
+            .macro_tools
+            .insert("probe/read".into(), json!({"macro":true,"macroOnly":true}));
+        assert!(plugin.view_tool("Start_1", 0).is_none());
+        plugin.macro_tools.clear();
+        plugin.flows.insert("probe/read".into(), json!({}));
+        assert!(plugin.view_tool("Start_1", 0).is_none());
     }
 
     #[test]

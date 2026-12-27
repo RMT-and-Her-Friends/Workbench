@@ -35,19 +35,43 @@ impl Endpoint {
     }
 }
 
+// Keep internal identifiers out of the namespace accepted by the UI, even
+// when creating a cryptographically random preview identifier fails.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum PrivateId {
+    Internal(String),
+    Preview(String),
+}
+
 pub(super) struct Binding {
     server: Weak<Server>,
-    private_id: Option<String>,
+    private_id: Option<PrivateId>,
     owner: OnceCell<OwnedSemaphorePermit>,
 }
 
 impl Binding {
-    pub fn new(server: &Arc<Server>) -> Arc<Self> {
+    pub fn new(server: &Arc<Server>, monitoring: bool) -> Arc<Self> {
+        let policy = server.launch.policy;
         Arc::new(Self {
             server: Arc::downgrade(server),
-            private_id: (server.launch.policy.instance == Instance::Isolated).then(storage::unique),
+            private_id: (policy.instance == Instance::Isolated).then(|| {
+                if !monitoring
+                    && policy.session_preview
+                    && let Ok(id) = rmt_workbench::token()
+                {
+                    return PrivateId::Preview(id);
+                }
+                PrivateId::Internal(storage::unique())
+            }),
             owner: OnceCell::new(),
         })
+    }
+
+    pub fn preview_id(&self) -> Option<&str> {
+        match &self.private_id {
+            Some(PrivateId::Preview(id)) => Some(id),
+            _ => None,
+        }
     }
 
     // Exclusive ownership spans the caller's whole run, including gaps between
@@ -96,7 +120,7 @@ pub(crate) struct Monitor {
 impl Monitor {
     pub(super) fn binding(&mut self, server: &Arc<Server>) -> Arc<Binding> {
         if server.launch.policy.instance != Instance::Isolated {
-            return Binding::new(server);
+            return Binding::new(server, true);
         }
         self.bindings.retain(|b| b.server.strong_count() > 0);
         if let Some(b) = self
@@ -106,7 +130,7 @@ impl Monitor {
         {
             return b.clone();
         }
-        let binding = Binding::new(server);
+        let binding = Binding::new(server, true);
         self.bindings.push(binding.clone());
         binding
     }

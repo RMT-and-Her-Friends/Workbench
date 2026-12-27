@@ -14,7 +14,7 @@ use std::{
 
 const LIMIT: Duration = Duration::from_secs(5);
 
-struct Home(PathBuf);
+pub(super) struct Home(pub(super) PathBuf);
 
 impl Drop for Home {
     fn drop(&mut self) {
@@ -27,6 +27,17 @@ impl Drop for Home {
 }
 
 fn fixture(policy: Value) -> (Home, Arc<Registry>) {
+    fixture_with_script(
+        policy,
+        include_str!("../../conformance/fixtures/instances.mjs"),
+    )
+}
+
+fn fixture_with_script(policy: Value, script: &str) -> (Home, Arc<Registry>) {
+    fixture_with_settings(json!({"services":{"worker":policy}}), script)
+}
+
+pub(super) fn fixture_with_settings(settings: Value, script: &str) -> (Home, Arc<Registry>) {
     let home = Home(
         dunce::canonicalize(std::env::temp_dir())
             .unwrap()
@@ -37,7 +48,7 @@ fn fixture(policy: Value) -> (Home, Arc<Registry>) {
     let manifest = json!({
         "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
         "name": "probe",
-        "extensions": {"local.rmt.workbench": {"services": {"worker": policy}}}
+        "extensions": {"local.rmt.workbench": settings}
     });
     let mcp = json!({
         "$schema": "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json",
@@ -45,11 +56,7 @@ fn fixture(policy: Value) -> (Home, Arc<Registry>) {
     });
     fs::write(root.join("plugin.json"), manifest.to_string()).unwrap();
     fs::write(root.join("mcp.json"), mcp.to_string()).unwrap();
-    fs::write(
-        root.join("instances.mjs"),
-        include_bytes!("../../conformance/fixtures/instances.mjs"),
-    )
-    .unwrap();
+    fs::write(root.join("instances.mjs"), script).unwrap();
     let registry = Registry::open(&home.0, |_| {});
     let snapshot = registry.snapshot();
     let plugin = snapshot["plugins"]
@@ -79,7 +86,7 @@ fn call(tool: &Entry) -> Value {
     reply.recv_timeout(LIMIT).unwrap().unwrap()
 }
 
-fn until(mut ready: impl FnMut() -> bool) {
+pub(super) fn until(mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + LIMIT;
     while !ready() {
         assert!(Instant::now() < deadline, "fixture timed out");
@@ -88,6 +95,211 @@ fn until(mut ready: impl FnMut() -> bool) {
 }
 
 type Reply = Receiver<Result<Value, String>>;
+
+fn preview_fixture() -> (Home, Arc<Registry>) {
+    fixture_with_script(
+        json!({"instance":"isolated","sessionPreview":true,"concurrency":1}),
+        r#"
+        import {createInterface} from 'node:readline'
+        import {existsSync, writeFileSync} from 'node:fs'
+        import {join} from 'node:path'
+        const dir = process.env.PLUGIN_INSTANCE_DATA
+        const blob = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+        createInterface({input:process.stdin}).on('line', line => {
+          const {id, method, params} = JSON.parse(line)
+          if (id === undefined) return
+          let result = {}
+          if (method === 'initialize') result = {
+            protocolVersion:'2025-11-25', capabilities:{tools:{},resources:{}}, serverInfo:{name:'probe',version:'1'}
+          }
+          if (method === 'tools/list') result.tools = ['first','second'].map(name => ({name,inputSchema:{type:'object'}}))
+          if (method === 'tools/call') result = {content:[], structuredContent:{dir}}
+          if (method === 'resources/read') {
+            if (params.uri !== 'rmt://session/preview') process.exit(17)
+            writeFileSync(join(dir,'read'), '')
+            if (existsSync(join(dir,'hold'))) return
+            result = {contents:[{uri:params.uri, mimeType:'image/png', blob}],ttlMs:60000}
+          }
+          process.stdout.write(JSON.stringify({jsonrpc:'2.0',id,result}) + '\n')
+        })
+        "#,
+    )
+}
+
+fn preview(registry: &Registry, id: &str) -> Reply {
+    let (tx, rx) = mpsc::channel();
+    let sender = tx.clone();
+    if let Err(e) = registry.session_preview(id, move |reply| {
+        let _ = sender.send(reply);
+    }) {
+        tx.send(Err(e)).unwrap();
+    }
+    rx
+}
+
+#[test]
+fn presentation_update_preserves_macro_binding_but_not_tool_approval() {
+    let (home, registry) = fixture_with_script(
+        json!({"instance":"shared"}),
+        r#"
+        import {createInterface} from 'node:readline'
+        import {existsSync} from 'node:fs'
+        import {join} from 'node:path'
+        const host=JSON.parse(process.env.RMT_WORKBENCH_HOST)
+        const changed=key=>existsSync(join(process.env.PLUGIN_DATA,key))
+        createInterface({input:process.stdin}).on('line',line=>{
+          const {method,id}=JSON.parse(line)
+          if(id===undefined)return
+          let result={}
+          if(method==='initialize')result={protocolVersion:'2025-11-25',capabilities:{tools:{}},serverInfo:{name:'probe',version:'1'}}
+          if(method==='tools/list')result.tools=['first','second'].map(name=>({
+            name,title:changed('rename')?'renamed':name,
+            inputSchema:{type:'object',properties:{id:{type:changed('schema')?'number':'string'}}}
+          }))
+          if(method==='tools/call')result={content:[],structuredContent:host}
+          process.stdout.write(JSON.stringify({jsonrpc:'2.0',id,result})+'\n')
+        })
+        "#,
+    );
+    let snapshot = registry.snapshot();
+    let first = &run(&registry)[0];
+    assert_eq!(snapshot["host"], call(first));
+    assert_eq!(snapshot["host"], crate::plugins::host_info());
+    let stamp = &snapshot["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "probe")
+        .unwrap()["stamp"];
+    let allow = |definition: &Value| {
+        registry.set_policy(serde_json::from_value(json!({
+        "plugin":"probe","stamp":stamp,"tool":first.spec["policyKey"],"definition":definition,"mode":"approve"
+    })).unwrap())
+    };
+    let saved = &first.spec["macroDefinition"];
+    assert!(saved.as_str().unwrap().starts_with("v2:"));
+    assert!(allow(saved).is_err());
+    allow(&first.spec["definition"]).unwrap();
+    assert_eq!(run(&registry)[0].spec["approval"], false);
+    let change = |key: &str| {
+        fs::write(home.0.join("plugin-data/p-probe").join(key), []).unwrap();
+        registry.reload(None).unwrap();
+        run(&registry)[0].spec.clone()
+    };
+    let renamed = change("rename");
+    assert_ne!(renamed["definition"], first.spec["definition"]);
+    assert_ne!(renamed["grantId"], first.spec["grantId"]);
+    assert_eq!(renamed["approval"], true);
+    assert_eq!(renamed["macroDefinition"], *saved);
+    assert!(allow(&first.spec["definition"]).is_err());
+    assert_ne!(change("schema")["macroDefinition"], *saved);
+    registry.shutdown();
+}
+
+#[test]
+fn session_preview_is_bound_to_one_authorized_live_private_instance() {
+    let (_home, registry) = preview_fixture();
+    let a = run(&registry);
+    let b = run(&registry);
+    let id = a[0].spec["sessionPreview"].as_str().unwrap().to_owned();
+    assert_eq!(a[1].spec["sessionPreview"], id);
+    assert_ne!(b[0].spec["sessionPreview"], id);
+    assert!(!registry.snapshot().to_string().contains(&id));
+    let monitor = registry.monitor_entries(&a[0].spec, &mut super::Monitor::default());
+    assert!(
+        monitor
+            .iter()
+            .all(|entry| entry.spec.get("sessionPreview").is_none())
+    );
+    let read = |key| preview(&registry, key).recv_timeout(LIMIT).unwrap();
+    assert!(read(&id).is_err());
+    let server = registry
+        .active
+        .lock()
+        .unwrap()
+        .servers
+        .iter()
+        .find(|s| s.plugin == "probe")
+        .unwrap()
+        .clone();
+    assert!(
+        server.private.lock().unwrap().is_empty(),
+        "preview started a process"
+    );
+    let dir = PathBuf::from(call(&a[0])["dir"].as_str().unwrap());
+    let other = PathBuf::from(call(&b[0])["dir"].as_str().unwrap());
+    for invalid in ["", "invalid!", "00000000000000000000000000000000"] {
+        assert!(read(invalid).is_err());
+    }
+    let result = read(&id).unwrap();
+    assert!(result["image"].as_str().unwrap().starts_with("iVBOR"));
+    assert_eq!(result.as_object().unwrap().len(), 1);
+    assert!(dir.join("read").exists());
+    assert!(!other.join("read").exists());
+    registry
+        .set_policy(crate::permissions::Change {
+            plugin: "probe".into(),
+            stamp: server.stamp.clone(),
+            tool: Some(a[0].spec["policyKey"].as_str().unwrap().into()),
+            definition: Some(a[0].spec["definition"].as_str().unwrap().into()),
+            mode: "deny".into(),
+        })
+        .unwrap();
+    assert!(read(&id).is_err());
+    call(&a[1]);
+    assert!(read(&id).is_ok());
+    drop(a);
+    assert!(read(&id).is_err());
+    until(|| !dir.exists());
+    let key = b[0].spec["sessionPreview"].as_str().unwrap();
+    assert!(read(key).is_err());
+    call(&b[1]);
+    assert!(read(key).is_ok());
+    let change = json!({"name":"probe","stamp":server.stamp,"enabled":false});
+    registry
+        .reload(Some(serde_json::from_value(change).unwrap()))
+        .unwrap();
+    assert!(read(key).is_err());
+}
+
+#[test]
+fn session_preview_times_out_without_replaying_a_frame_or_retaining_the_service() {
+    let (_home, registry) = preview_fixture();
+    let a = run(&registry);
+    let id = a[0].spec["sessionPreview"].as_str().unwrap().to_owned();
+    let dir = PathBuf::from(call(&a[0])["dir"].as_str().unwrap());
+    assert!(preview(&registry, &id).recv_timeout(LIMIT).unwrap().is_ok());
+    fs::write(dir.join("hold"), "").unwrap();
+    let first = preview(&registry, &id);
+    let second = preview(&registry, &id);
+    assert!(
+        preview(&registry, &id)
+            .recv_timeout(Duration::from_millis(500))
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(call(&a[1])["dir"], dir.to_string_lossy().as_ref());
+    for reply in [first, second] {
+        assert!(
+            reply
+                .recv_timeout(LIMIT)
+                .unwrap()
+                .unwrap_err()
+                .contains("超时")
+        );
+    }
+    fs::remove_file(dir.join("read")).unwrap();
+    let pending = preview(&registry, &id);
+    until(|| dir.join("read").exists());
+    drop(a);
+    assert!(
+        pending
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_err()
+    );
+    until(|| !dir.exists());
+}
 
 fn start(tool: Entry, args: Value) -> (Arc<AtomicBool>, Reply) {
     let cancel = Arc::new(AtomicBool::new(false));
@@ -156,6 +368,7 @@ fn isolated_tools_share_only_their_own_run_and_release_the_child() {
     let (_home, registry) = fixture(json!({"instance":"isolated"}));
     let a = run(&registry);
     let b = run(&registry);
+    assert!(a[0].spec.get("sessionPreview").is_none());
     let first = call(&a[0])["identity"].clone();
     let second = call(&b[0])["identity"].clone();
     for key in ["instance", "dir", "pid"] {
@@ -430,7 +643,7 @@ fn only_timeout_is_accepted_from_plugin_metadata_and_external_text_stays_private
         let mut meta = MetaObject::new();
         meta.0.insert("local.rmt/errorCode".into(), json!(code));
         result.meta = Some(meta);
-        let error = super::decode(result, true, "future_action").unwrap_err();
+        let error = super::decode(result, true, "future_action", &Default::default()).unwrap_err();
         assert_eq!(
             error.code(),
             if code == "timeout" {
@@ -440,5 +653,39 @@ fn only_timeout_is_accepted_from_plugin_metadata_and_external_text_stays_private
             }
         );
         assert!(!error.message().contains("private"));
+    }
+}
+
+#[test]
+fn error_hints_only_select_an_exact_manifest_label_and_keep_the_host_code() {
+    use rmcp::model::{CallToolResult, ContentBlock, MetaObject};
+    let hints = std::collections::BTreeMap::from([("page_failed".into(), "页面出错。".into())]);
+    for (key, code) in [
+        ("page_failed", "timeout"),
+        ("page_failed", "cancelled"),
+        ("unknown", "timeout"),
+    ] {
+        let mut result = CallToolResult::error(vec![ContentBlock::text("secret")]);
+        let mut meta = MetaObject::new();
+        meta.0.insert("local.rmt/errorCode".into(), json!(code));
+        meta.0.insert("local.rmt/errorHint".into(), json!(key));
+        result.meta = Some(meta);
+        let error = super::decode(result, true, "action", &hints).unwrap_err();
+        assert_eq!(
+            error.code(),
+            if code == "timeout" {
+                "timeout"
+            } else {
+                "execution_error"
+            }
+        );
+        assert_eq!(error.message(), super::EXTERNAL_FAILURE);
+        if key == "page_failed" {
+            assert!(
+                matches!(error, super::CallError::PluginHint { display, .. } if display == "插件提示 · 页面出错。")
+            );
+        } else {
+            assert!(matches!(error, super::CallError::Timeout(_)));
+        }
     }
 }

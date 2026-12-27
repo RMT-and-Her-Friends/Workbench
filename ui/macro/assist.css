@@ -1,0 +1,18 @@
+#macro-pop:has(.mx-editor) {width:min(690px,94vw)}
+.mx-editor {display:grid;gap:12px;min-width:0;grid-template-columns:minmax(0,1fr);font-size:13px;line-height:1.55}
+.mx-line,.mx-editor footer,.mx-editor label {display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.mx-line small,.mx-editor p,.mx-editor label {color:var(--soft);overflow-wrap:anywhere;margin:0;white-space:pre-wrap}
+.mx-line small {flex:1;min-width:140px}
+.mx-line select,.mx-editor textarea {padding:8px 10px;background:var(--hover);border:1px solid var(--line);border-radius:8px;color:inherit}
+.mx-editor textarea {resize:vertical;width:100%;min-height:70px;max-height:22vh}
+.mx-editor summary {cursor:pointer;color:var(--accent)}
+.mx-editor pre,.mx-links {margin:4px 0 0;padding:10px;border-radius:8px;background:#8881;max-height:24vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;user-select:text}
+.mx-editor .mx-error {color:#ffa49c}
+.mx-editor .mx-result {max-height:34vh;overflow:auto}
+.mx-editor :is(section,p,div):empty {display:none}
+.mx-editor .mx-diff {padding:8px 0;border-top:1px solid var(--line)}
+.mx-editor .mx-minus {background:#df817119}
+.mx-editor .mx-plus {background:#8bdbbf13}
+.mx-editor footer {justify-content:end}
+.mx-editor [role=status] {user-select:text}
+.mc-toolbar [data-role=macro-assist] {font-size:13px;color:var(--accent);flex:none;padding:0 7px}

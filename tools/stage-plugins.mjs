@@ -12,7 +12,7 @@ const builtins = JSON.parse(readFileSync(path.join(root,'packs','bundled.json'),
   .sort((a,b) => a.stageOrder - b.stageOrder)
 
 // Only update known artifacts. Refuse links into another plugin or user data.
-function directory(parent, name) {
+export function directory(parent, name) {
   const dir = path.join(parent,name)
   const stat = lstatSync(dir,{throwIfNoEntry:false})
   if (!stat) mkdirSync(dir)
@@ -20,7 +20,7 @@ function directory(parent, name) {
   return dir
 }
 
-function destination(dir, name) {
+export function destination(dir, name) {
   const file = path.join(dir,name)
   const stat = lstatSync(file,{throwIfNoEntry:false})
   if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new Error('Unsafe output: ' + file)
@@ -28,6 +28,10 @@ function destination(dir, name) {
 }
 
 export function stagePlugins(profile) {
+  return stageNative(profile, 'plugins', builtins)
+}
+
+export function stageNative(profile, folder, packages) {
   const metadata = JSON.parse(execFileSync(process.env.CARGO || 'cargo',
     ['metadata','--format-version','1','--no-deps','--locked','--offline'],
     {cwd:root,encoding:'utf8',windowsHide:true}))
@@ -40,9 +44,9 @@ export function stagePlugins(profile) {
     if (!lstatSync(path.join(output,exe)).isFile()) throw new Error('Expected binary: ' + exe)
     return {name,version:pkg.version,exe}
   }
-  const host = binary('rmt-workbench')
-  const plugins = directory(output,'plugins')
-  const packs = builtins.map(({name:packageName,displayName}) => {
+  const host = folder === 'plugins' ? binary('rmt-workbench') : undefined
+  const plugins = directory(output,folder)
+  const packs = packages.map(({name:packageName,displayName}) => {
     const pack = binary(packageName)
     const {name,version,exe} = pack
     const id = name.slice('rmt-'.length)

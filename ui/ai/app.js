@@ -1,8 +1,10 @@
 import {h} from '../dom.js'
+import {initUpdates} from '../updates.js'
+import {initExtensions} from '../views/extensions.js'
 import {request, runtimeEvents, exit} from '../protocol.js'
 import {find, role, detail, tool, glyph, notify, editSettings, pickModel, confirmAction} from './controls.js'
 import {markdown} from './markdown.js'
-import {initMacros, leaveMacros, flushMacros, macroKeys} from '../macro/app.js'
+import {initMacros, leaveMacros, suspendMacros, flushMacros, macroKeys} from '../macro/app.js'
 import {side,revealGroup,dismissOverlay} from '../views/sidebars.js'
 import {initTools, startTools, selectedTools, toolControls, updateStep, interruptSteps, toolTrace} from './tools.js'
 
@@ -52,7 +54,7 @@ function historyList() {
     btn.onclick = () => show(chat)
     if (active === chat) {
       btn.classList.add('active')
-      if (!document.body.classList.contains('macro-mode')) btn.ariaCurrent = 'true'
+      if (!document.body.matches('.macro-mode,.extension-mode')) btn.ariaCurrent = 'true'
     }
     if (jobs.get(chat)?.approval) btn.append(h('small','approval-badge','待确认'))
     else if (jobs.has(chat)) btn.append(h('i','pulse'))
@@ -155,6 +157,7 @@ function render() {
 }
 
 function show(chat = null) {
+  runtimeEvents.dispatchEvent(new Event('workspace'))
   leaveMacros()
   if (active === chat && chat) { resize(); composer.focus(); return }
   if (composer.value) drafts.set(active,composer.value)
@@ -307,6 +310,8 @@ role('delete-chat').onclick = () => {
 
 const sidebar = role('sidebar-toggle')
 side.addEventListener('layoutchange',()=>{if(settings&&!document.body.classList.contains('macro-mode'))resize()})
+initUpdates()
+const extensions=initExtensions({suspendMacros,resize})
 initMacros({uuid,isClosing:()=>closing})
 function collapse(hidden) {
   document.body.classList.toggle('collapsed',hidden)
@@ -333,6 +338,7 @@ composer.onkeydown = e => {
   }
 }
 document.onkeydown = e => {
+  if(!e.isComposing&&extensions.key(e))return
   if (!e.isComposing && macroKeys(e)) return
   if (e.isComposing || find('dialog[open],.picker,#tool-menu:popover-open') || !settings) return
   if (e.key === 'Escape') {
@@ -377,6 +383,7 @@ window.rmtClose = window.rmtRequestClose = async () => {
   if (closing) return
   closing = true
   window.rmtPost('close:pending')
+  extensions.stop()
   for (const chat of jobs.keys()) stop(chat)
   const macrosSaved = await flushMacros()
   await Promise.all(writes.values())
@@ -406,6 +413,9 @@ async function open() {
     show()
     if (data.warning) notify(data.warning)
     document.documentElement.dataset.ready = 'true'
+    request('updates.ready').then(info=>{
+      if(info?.warning)notify(info.warning)
+    }).catch(e=>notify(detail(e)))
   } catch (error) {
     find('.welcome h1').textContent = '无法打开对话'
     find('.suggestions').replaceChildren(h('p','',detail(error)),tool('reload','重新加载',open))

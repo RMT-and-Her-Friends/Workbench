@@ -1,9 +1,12 @@
 import {h,icon} from '../dom.js'
 import {windowLabel,windowChoices} from './window.js'
 import {request,runtimeEvents} from '../protocol.js'
+import {sessionButton} from '../session-view.js'
 import {initJournal} from '../journal.js'
 import {role,find,detail,confirmAction,notify,tool} from '../ai/controls.js'
 import {editor,button,dialog,setCatalog,validate,replacementIssue,macroTools,contributions,callSnapshot,findStep,stepTitle,describe,branches} from './steps.js'
+import {assist} from './assist.js'
+import {launcherPanel} from './launcher.js'
 import {openTimeline} from './timeline.js'
 import {stepFinder} from './step-find.js'
 import {libraryFinder} from './library-find.js'
@@ -19,6 +22,7 @@ import {hotkeyName} from './hotkeys.js'
 import {runArgs,actionIssue,definitionIssue} from './action.js'
 import {actionLibrary} from './action-library.js'
 import {stepHistory} from './history.js'
+import {definitionMigration} from './definition-migration.js'
 import {showVersions} from './versions.js'
 import {hasExecutable} from './action-links.js'
 import {taskPanel} from './tasks.js'
@@ -32,7 +36,7 @@ const visible=()=>document.body.classList.contains('macro-mode')
 let uuid,edit,library,revision,active,picker,isClosing,tasks,journal,pickers,custom,finder,globalFind
 const folded=new Set(),jobs=new Map(),records=new WeakMap(),rowsByItem=new Map()
 const history=stepHistory()
-let links,linkedSave
+let links,linkedSave,launcher,catalogVersion=0
 // Keep only the last organized insertion in memory. Never undo later edits.
 const originals=new WeakMap()
 const repairs=new WeakMap()
@@ -308,6 +312,66 @@ function saveLinked(change,direction){
     render()
   })
 }
+function checkTools(){
+  if(!library||!catalogReady||linkedSave)return
+  find('#tool-menu:popover-open')?.hidePopover()
+  const stamp=version,catalog=catalogVersion,tools=contributions()
+  const plan=definitionMigration(library.items,tools)
+  const {changes,issues}=plan
+  const owners=new Set(changes.map(c=>c.item))
+  const stale=()=>stamp!==version||catalog!==catalogVersion
+  const obsolete='宏库或工具列表已变化，请重新核对。'
+  const content=h('div','ma-preview',h('p','',changes.length?
+    '可迁移 '+owners.size+' 个宏中的 '+changes.length+' 处旧定义。只更新兼容引用，不改参数、触发器开关或授权。迁移前会保存历史版本，相关步骤的撤销记录将重置。':
+    '没有可自动迁移的旧定义。'))
+  const d=dialog('核对宏工具',content)
+  function section(rows,label,open){
+    if(!rows.length)return
+    const list=h('div','ma-selection')
+    for(const {item,node,step,where,reason} of rows){
+      const line=h('div','',h('bdi','',path(item).join(' / ')+' · '+where+' · '+node.plugin+' / '+node.rawName))
+      if(reason){
+        const jump=button('macro-tool-review',reason+' ›',()=>{
+          d.close()
+          if(stale())return notify(obsolete)
+          select(item,true)
+          if(step)edit.reveal(step)
+          else if(running(item))notify('请先停止该宏再检查触发器。')
+          else role('macro-triggers').click()
+        })
+        line.append(jump)
+      }
+      list.append(line)
+    }
+    const part=h('details','mp-section',h('summary','',label+' · '+rows.length),list)
+    part.open=open
+    content.append(part)
+  }
+  section(issues,'需手动检查，保留原样',true)
+  section(changes,'兼容的旧定义',!issues.length)
+  const apply=button('macro-migrate-tools','迁移兼容引用',()=>{
+    d.close()
+    exclusively(async()=>{
+      if(stale())throw new Error(obsolete)
+      if(jobs.size||background.size||picker)throw new Error('请等宏和异步任务停止后再迁移。')
+      const draft=structuredClone(library)
+      definitionMigration(draft.items,tools).apply()
+      const result=await request('macro.put',{library:draft,revision,checkpoint:'bulk'})
+      plan.apply()
+      revision=result.revision
+      saved=++version
+      for(const item of owners){
+        history.synchronize(item)
+        records.delete(item)
+      }
+      globalFind.invalidate()
+      applyMonitoring(result.triggers)
+      render()
+      notify('已迁移 '+changes.length+' 处引用。可从「历史版本与回收站」恢复。')
+    }).catch(error=>notify(error.detail||error.message))
+  })
+  content.append(h('div','ma-buttons',button('','关闭',()=>d.close()),changes.length?apply:null))
+}
 function removeItem(item){
   return exclusively(async()=>{
     if(running(item)||!library.items.includes(item)||siblings(item.id).length)throw new Error('宏库状态已变化，请重新选择。')
@@ -374,6 +438,11 @@ export async function flushMacros(){
   }
   return persist()
 }
+export function suspendMacros(){
+  if(!visible())return
+  leaveMacros()
+  return ()=>select(active,true)
+}
 export function leaveMacros(){
   finder.close()
   discardRecording()
@@ -387,6 +456,11 @@ export function leaveMacros(){
 }
 export function macroKeys(e){
   if(find('dialog[open]'))return false
+  if((e.ctrlKey||e.metaKey)&&e.shiftKey&&!e.altKey&&e.key.toLowerCase()==='l'){
+    e.preventDefault()
+    if(!e.repeat&&library)launcher.toggle()
+    return true
+  }
   if(globalFind.key(e))return true
   if(!visible())return false
   const current=running()
@@ -430,11 +504,11 @@ function actions(){
   }
   for(const b of steps.querySelectorAll('[data-role=macro-breakpoint]'))b.disabled=busy
   find('.mc-title').inert=busy
-  for(const name of ['macro-new','macro-folder','macro-import'])role(name).disabled=!library
+  for(const name of ['macro-new','macro-folder','macro-import','macro-launcher'])role(name).disabled=!library
   role('macro-export-all').disabled=!library?.items.length
   role('macro-run').hidden=role('macro-debug').hidden=busy||!current
   role('macro-record').hidden=busy||!current||!navigator.platform.startsWith('Win')
-  role('macro-timeline').hidden=busy||!current
+  role('macro-assist').hidden=role('macro-timeline').hidden=busy||!current
   role('macro-timeline').disabled=!current||!active.steps.length
   role('macro-run').disabled=role('macro-debug').disabled=busy||!current||!hasExecutable(active.steps)
   role('macro-save').hidden=!!run?.debug
@@ -461,6 +535,7 @@ function actions(){
 }
 let catalogReady=false,announced=false
 function readyForStartup(){
+  role('macro-check-tools').disabled=!library||!catalogReady
   if(announced||!library||!catalogReady||isClosing())return
   announced=true
   if(library.items.some(item=>enabled(item).some(t=>t.kind==='startup')))
@@ -500,6 +575,7 @@ const siblings=id=>library.items.filter(i=>(i.parent??null)===id)
 function select(item,open=false){
   if(item!==active)inspect(null)
   if(open){
+    runtimeEvents.dispatchEvent(new Event('workspace'))
     document.body.classList.add('macro-mode')
     revealGroup('macro-library-toggle')
     find('.chat-item[aria-current]')?.removeAttribute('aria-current')
@@ -613,6 +689,7 @@ function markRun(item){
   badge.textContent=job.stopping?'停止中':job.approval?'待确认':job.repair?'待处理':paused(job)||job.pauseState==='paused'?'已暂停':job.pauseState?'暂停中':'运行中'
 }
 function libraryTree(){
+  launcher?.update()
   rowsByItem.clear()
   const rows=document.createDocumentFragment()
   function visit(id,depth){
@@ -706,6 +783,7 @@ function liveButton(){
   live.onclick=()=>select(next.item,true)
 }
 function refreshJobs(...changed){
+  launcher?.update()
   tasks.update(...changed)
   const roots=changed.filter(job=>job.item)
   for(const job of roots)markRun(job.item)
@@ -834,7 +912,15 @@ function highlight(job){
   target.dataset.debugPaused='true'
   if(visible())target.querySelector('.mc-head').scrollIntoView({block:'nearest'})
 }
+let previewJob=null,viewButton
 function showStatus(job,summary){
+  const preview=job?.sessionPreview&&!job.stopping&&!job.state?job:null
+  if(previewJob!==preview){
+    viewButton?.remove()
+    previewJob=preview
+    viewButton=preview&&sessionButton(preview)
+    if(viewButton)status.after(viewButton)
+  }
   if(!job)return setState('idle','就绪')
   if(job.stopping)return setState('running','正在停止…')
   if(job.state)return setState(job.state,job.prefix+job.message)
@@ -972,6 +1058,7 @@ function update(data){
   const job=byId(data.id)
   if(!job)return
   const {nodeId,step,result,ticket}=data
+  if(data.sessionPreview)job.sessionPreview=data.sessionPreview
   if(job.pick?.key==='locate'&&data.located)job.options='已定位 · '+data.located+'，未点击'
   if(job.pick&&Array.isArray(data[job.pick.key])){
     if(data.truncated)job.pick.warn(job.pick.key==='controls'
@@ -1018,6 +1105,7 @@ function complete(job,error,stopped=false,{ms,returned,returnValue,timedOut}={})
     job.resolve(error||stopped?null:job.options)
     if(error&&!stopped)job.pick.warn(error)
   }else{
+    delete job.sessionPreview
     job.state=stopped?'stopped':error?'error':'success'
     tasks.finish(job,{error,ms,returned,returnValue,timedOut})
     job.resolve()
@@ -1283,6 +1371,23 @@ export function initMacros(config){
         }})
     }
   }
+  role('macro-assist').onclick=()=>{
+    const item=active
+    if(item?.kind!=='macro'||running(item)||linkedSave||find('dialog[open]'))return
+    const stamp=version,catalog=catalogVersion,record=records.get(item)
+    assist({item,items:library.items,selected:edit.batch.selected(),targets:callTargets(item),uuid,
+      failure:record?.state==='error'?record.message:undefined,
+      current:()=>active===item&&parent(item.id)===item&&!running(item)&&!isClosing()&&!linkedSave&&
+        version===stamp&&catalogVersion===catalog,
+      commit(plan){
+        plan.apply(item)
+        edit.batch.clear()
+        edited(item)
+        const first=plan.rows[0]
+        edit.reveal(first.before||first.after)
+        persist()
+      }})
+  }
   role('macro-timeline').onclick=()=>{
     const item=active
     if(item?.kind!=='macro'||running(item)||find('dialog[open]'))return
@@ -1389,6 +1494,10 @@ export function initMacros(config){
     }
   })
   tasks=taskPanel({allJobs,pause,stop,stopAll,consent,journal:journal.related})
+  launcher=launcherPanel({items:()=>library?.items??[],active:()=>active,path,
+    record:item=>running(item)||records.get(item),pause,stop,open:item=>select(item,true),
+    run:(item,args)=>run(false,item,args)})
+  role('macro-launcher').onclick=()=>launcher.toggle()
   role('macro-stop-all').onclick=stopAll
   role('macro-pause').onclick=()=>setPaused(true)
   role('macro-resume').onclick=()=>setPaused(false)
@@ -1412,23 +1521,29 @@ export function initMacros(config){
     }})
   }
   role('macro-new').onclick=()=>create('macro')
+  role('macro-check-tools').onclick=checkTools
   role('macro-versions').onclick=async()=>{
     if(!linkedSave&&await persist())showVersions(library,revision,restoreVersion)
   }
   role('macro-folder').onclick=()=>create('folder')
-  async function run(debug){
-    if(running()||active?.kind!=='macro')return
-    const error=validate(active.steps,callTargets(active))
+  async function run(debug,item=active,initialArgs){
+    if(linkedSave||running(item)||item?.kind!=='macro')return
+    if(!hasExecutable(item.steps))return notify('请先在「'+item.name+'」中添加并启用可执行的步骤。')
+    const error=validate(item.steps,callTargets(item))
     if(error){
-      edit.reveal(error.node)
+      if(item===active)edit.reveal(error.node)
       notify(error.msg)
       return
     }
-    const item=active
     const issue=definitionIssue(item.action)
     if(issue)return notify(issue)
-    const args=item.action?.inputs.length?await runArgs({item,pickers,debug}):undefined
-    if(args!==null&&item===active)start(false,item,null,debug,args)
+    let args=initialArgs
+    if(item.action?.inputs.length&&(args===undefined||actionIssue(item.action,args))){
+      if(item!==active||!visible())select(item,true)
+      args=await runArgs({item,pickers,debug,initialArgs})
+      if(args===null||active!==item)return
+    }
+    if(!linkedSave&&parent(item.id)===item&&!running(item))start(false,item,null,debug,args)
   }
   role('macro-run').onclick=()=>run(false)
   role('macro-run-pause').onclick=()=>pause(running(),true)
@@ -1444,6 +1559,7 @@ export function initMacros(config){
     setState(status.dataset.state,status.title)
   }
   runtimeEvents.addEventListener('catalog',({detail})=>{
+    catalogVersion++
     setCatalog(detail)
     globalFind.invalidate()
     edit.sidebar.catalog()

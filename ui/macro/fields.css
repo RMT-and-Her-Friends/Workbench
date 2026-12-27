@@ -6,6 +6,17 @@
 }
 .mf-none, .mf-wide, .mf-field:only-of-type {grid-column: 1 / -1}
 .mf-field[hidden] {display:none}
+.mf-group:not(:has(.mf-field:not([hidden]))) {display:none}
+.mf-section {color:var(--text);font-size:12px;font-weight:600;padding-top:7px;border-top:1px solid var(--line)}
+.mf-section,.mf-view-description {overflow-wrap:anywhere}
+.mf-view-description {color:var(--soft);font-size:12px;line-height:1.6;white-space:pre-line}
+.mf-presets {display:flex;align-items:center;gap:6px;flex-wrap:wrap;color:var(--muted);font-size:12px}
+.mf-presets button {
+  min-width:0;max-width:100%;padding:4px 10px;border-radius:6px;overflow-wrap:anywhere;
+  border:1px solid var(--line);color:var(--soft);font:inherit
+}
+.mf-presets button:hover:enabled {color:var(--accent);border-color:var(--accent)}
+.mf-presets button:disabled {opacity:.6}
 .mf-none {font-size: 13px; color: var(--muted)}
 .mf-field {min-width:0;display:grid;grid-template-columns:86px minmax(0,1fr) 26px;align-items:start;column-gap:5px}
 .mf-heading, .mf-control {display:flex;align-items:center;gap:5px;min-width:0}
@@ -32,6 +43,11 @@
 }
 .mf-control select {cursor: pointer; height: 29px; padding-block: 0}
 .mf-control textarea {resize: vertical}
+.mf-control input.mf-slider {flex:3 1 100%;padding:0;accent-color:var(--accent);cursor:pointer;background:transparent;border:none}
+.mf-control:has(>.mf-slider)>input:first-child {flex:1 0 72px;width:72px}
+.mf-control input.mf-color {flex:none;width:40px;padding:0 3px;cursor:pointer}
+.mf-control .mf-unset {opacity:.55}
+.mf-control :is(.mf-color,.mf-slider):focus-visible {outline:1px solid var(--accent)}
 .mf-control .mf-json {font-family: Consolas, monospace; tab-size: 2}
 .mf-with-bindings {flex-direction:column;align-items:stretch}
 .mf-bindings:not([hidden]) {display:flex;flex-wrap:wrap;gap:5px}

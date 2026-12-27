@@ -183,7 +183,7 @@ function startProcess({ home, port, args = [] }) {
   return { child, logs, port, home, exit }
 }
 
-async function launch({ home, port }) {
+async function launch({ home, port, readyTimeout = 20000 }) {
   await mkdir(home, { recursive: true })
   const run = startProcess({ home, port })
   const { child, logs, exit } = run
@@ -192,7 +192,7 @@ async function launch({ home, port }) {
     const target = await waitTarget(port, item => item.type === 'page' && item.url.includes('rmt.localhost'))
     main = await Cdp.open(target.webSocketDebuggerUrl)
     await main.wait(`document.documentElement.dataset.ready === 'true' && !!document.querySelector('[data-role="composer"]')`,
-      { timeout: 20000, label: 'AI workbench ready' })
+      { timeout: readyTimeout, label: 'AI workbench ready' })
   } catch (error) {
     main?.close()
     if (child.exitCode === null && !child.killed) child.kill()

@@ -13,10 +13,15 @@
   <link rel="stylesheet" href="./macro/tasks.css">
   <link rel="stylesheet" href="./macro/record.css">
   <link rel="stylesheet" href="./macro/timeline.css">
+  <link rel="stylesheet" href="./macro/launcher.css">
+  <link rel="stylesheet" href="./macro/assist.css">
   <link rel="stylesheet" href="./macro/target.css">
   <link rel="stylesheet" href="./macro/repair.css">
   <link rel="stylesheet" href="./macro/action.css">
   <link rel="stylesheet" href="./styles/journal.css">
+  <link rel="stylesheet" href="./styles/updates.css">
+  <link rel="stylesheet" href="./styles/extensions.css">
+  <link rel="stylesheet" href="./styles/widgets.css">
   <script type="module" src="./ai/app.js"></script>
 </head>
 <body>
@@ -26,6 +31,7 @@
       <button data-role="sidebar-toggle" data-icon="sidebar" aria-label="收起侧栏" title="收起侧栏"></button>
     </div>
     <button data-role="new-chat-compact" data-icon="compose" aria-label="新对话" title="新对话 (Ctrl+N)"></button>
+    <button hidden data-role="extensions-compact" data-icon="layers" aria-haspopup="dialog" aria-label="插件视图" title="插件视图"></button>
     <button data-role="rename" title="重命名对话" hidden><span></span></button>
     <div class="drag"></div>
     <button data-role="macro-pause" data-icon="clock" title="暂停全部触发器，当前宏继续运行" hidden>暂停触发</button>
@@ -43,6 +49,8 @@
       <kbd>Ctrl K</kbd>
     </label>
     <button data-role="macro-new" data-icon="macro" disabled>新建宏</button>
+    <button data-role="macro-launcher" data-icon="layers" title="快捷启动 (Ctrl+Shift+L)" disabled>快捷启动<kbd>Ctrl Shift L</kbd></button>
+    <button hidden data-role="extensions" data-icon="tools" aria-haspopup="dialog">插件视图</button>
     <div class="nav-groups">
       <div id="macro-library" class="nav-group">
         <div class="nav-heading">
@@ -63,6 +71,7 @@
     </div>
     <div class="nav-bottom">
       <button data-role="settings" data-icon="settings">模型设置</button>
+      <button data-role="updates" data-icon="download" title="插件与界面更新">更新</button>
       <button data-role="journal-toggle" data-icon="journal" aria-controls="journal" aria-expanded="false" title="工作台日志 (Ctrl+J)">日志</button>
     </div>
   </aside>
@@ -105,6 +114,7 @@
       </div>
       <button data-role="macro-triggers" data-icon="clock" hidden>触发器</button>
       <button data-role="macro-save" data-icon="check">已保存</button>
+      <button data-role="macro-assist" aria-haspopup="dialog" title="生成草稿、修改选区或分析宏" hidden>AI 辅助</button>
       <button data-role="macro-timeline" data-icon="clock" aria-haspopup="dialog" title="查看时间轴并调整间隔和轨迹" hidden>时间轴</button>
       <button data-role="macro-record" aria-haspopup="dialog" title="录制窗口操作" hidden>录制</button>
       <button data-role="macro-debug" data-icon="debug" title="调试会实际执行动作。点击步骤左侧圆点设置断点，没有断点时从第一步暂停。" hidden>调试</button>
@@ -136,12 +146,14 @@
       <div class="mc-log" hidden></div>
     </section>
   </section>
+  <section id="extension-page" class="ext-surface" aria-label="插件页面" hidden></section>
   <section id="workbench-side" aria-label="工作台右侧栏" hidden>
     <div class="side-tabs" role="group" aria-label="右侧栏内容">
       <button data-role="chat-tools-tab" data-side-for="chat" aria-controls="side-chat-tools">对话工具</button>
       <button data-role="macro-actions-tab" data-side-for="macro" aria-controls="ms-actions">动作库</button>
       <button data-role="macro-vars-tab" data-side-for="macro" aria-controls="ms-vars">变量</button>
       <button data-role="side-plugins-tab" aria-controls="side-plugins">插件</button>
+      <button hidden data-unavailable data-role="extensions-tab" aria-controls="side-extension">扩展</button>
       <button data-role="library-find-tab" data-icon="search" aria-controls="ms-library-find" title="搜索宏库 (Ctrl+Shift+F)" aria-label="搜索宏库" aria-keyshortcuts="Control+Shift+F"></button>
     </div>
     <div id="side-chat-tools" class="side-catalog" hidden>
@@ -154,6 +166,10 @@
     <div id="side-plugins" class="side-catalog" hidden>
       <div class="side-overview"><span></span><button data-role="side-refresh" data-icon="refresh" title="刷新插件与工具" aria-label="刷新插件与工具"></button></div>
       <div class="side-results" id="side-plugin-list"></div>
+    </div>
+    <div id="side-extension" class="side-catalog" hidden>
+      <select data-role="extension-select" aria-label="选择插件侧栏"></select>
+      <section class="ext-surface" aria-label="插件侧栏"></section>
     </div>
     <div id="ms-actions" class="side-catalog" hidden>
       <label class="side-search" data-icon="search">
@@ -181,6 +197,28 @@
     </section>
   </section>
   <dialog id="macro-pop" aria-labelledby="mc-heading"></dialog>
+  <dialog id="extension-picker" aria-labelledby="extension-picker-title">
+    <div class="dialog-title">
+      <h2 id="extension-picker-title">插件视图</h2>
+      <button data-role="extensions-close" data-dismiss data-icon="close" aria-label="关闭"></button>
+    </div>
+    <input type="search" data-role="extension-search" aria-label="搜索插件视图" placeholder="搜索插件或视图" autocomplete="off">
+    <div data-role="extension-list"></div>
+  </dialog>
+  <dialog id="extension-panel" class="ext-surface" aria-label="插件面板"></dialog>
+  <dialog id="updates" aria-labelledby="updates-title">
+    <div class="dialog-title">
+      <h2 id="updates-title">安装与更新</h2>
+      <button data-role="updates-close" data-icon="close" aria-label="关闭"></button>
+    </div>
+    <div class="updates-tabs">
+      <button data-role="updates-plugin" aria-pressed="true">插件</button>
+      <button data-role="updates-frontend" aria-pressed="false">工作台界面</button>
+    </div>
+    <div class="updates-status" role="status" aria-live="polite"></div>
+    <div class="updates-body"></div>
+    <input hidden type="file" data-role="updates-file" aria-label="选择本地更新包">
+  </dialog>
   <input type="file" hidden accept=".json,.rmt,.toml,.ini" data-role="macro-bundle">
   <dialog id="macro-tasks" data-role="macro-task-panel" aria-labelledby="task-heading">
     <div class="dialog-title">
@@ -205,6 +243,14 @@
     </div>
     <details data-role="plugins">
       <summary data-icon="down">插件<span role="status"></span></summary>
+      <div class="plugin-title macro-compatibility">
+        从本地文件安装或回退
+        <button data-role="plugin-packages">安装与更新</button>
+      </div>
+      <div class="plugin-title macro-compatibility">
+        更新插件前后检查已有宏
+        <button data-role="macro-check-tools" disabled>核对宏工具</button>
+      </div>
       <div class="plugin-list"></div>
     </details>
     <details data-role="tool-servers">

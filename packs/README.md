@@ -19,6 +19,10 @@ Windows 整包在工作台程序旁的 `plugins\` 下预装 12 个独立插件�
 
 独立使用时，每个涉及窗口的包都提供 `list_windows`，请从本包获取窗口编号。工作台会将这五个入口合并，在同一对话中复用编号。
 
+### 可选插件
+
+[静态网页阅读](reader/README.md)、[浏览器自动化](../optional/browser/README.md)和[表格读写](spreadsheet/README.md)分别打包，按[外部插件方式安装和授权](../README.md#可选插件)，不计入预装清单。它们通过 MCP 提供工具，在清单中声明宏动作。两个网页插件都用 `instance: "isolated"` 隔离会话。
+
 ### 预装工具的宏用途
 
 Windows 默认提供 88 项对话工具。宏动作库共 106 项，含 84 项 MCP 动作、6 项插件流程和 16 项内置动作。列出窗口、查看本地图片、执行 PowerShell 命令等对话工具没有声明为宏动作。插件提供具体操作和流程决策，工作台负责解析变量、运行分支、检查授权和响应停止。
@@ -235,6 +239,141 @@ Windows 录制器支持动作映射、事件源和整理建议，可单独使用
 
 手动使用技能时，在输入框开头键入 `/插件名:技能名`，也可以在「技能 · 模型可按需读取正文，工具需单独授权」中勾选技能。读取技能无需再次确认，不会给工具授权。
 
+## 工作台版本与能力
+
+工作台 0.5.0 起支持以下可选声明。顶层 `version` 是插件自己的版本，`extensions.local.rmt.workbench.requires` 约束运行环境。只依赖某项能力时只写 `capabilities`，不必跟随工作台每次发版。
+
+```json
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "local-report",
+  "version": "1.3.0",
+  "extensions": {
+    "local.rmt.workbench": {
+      "requires": {
+        "host": ">=0.5.0, <1.0.0",
+        "capabilities": ["macro.actions", "plugin.instances"]
+      }
+    }
+  }
+}
+```
+
+- `host` 和 `capabilities` 均可省略，同时声明时需要全部满足。`host` 使用 Cargo 的 SemVer 范围语法，建议写明确的比较符，精确版本写 `=0.5.0`。能力名区分大小写。
+- 省略 `requires` 保持原加载方式。未知必需能力、未知要求字段、错误类型或版本不满足时，插件留在列表中，宿主会阻止服务启动和技能使用。原信任记录不被覆盖。满足要求后仍执行原有的来源和授权检查。
+- 运行时可读取宿主注入的环境变量 `RMT_WORKBENCH_HOST`，内容为 JSON 对象 `{ "version": "0.5.0", "capabilities": [...] }`。它与插件页使用同一份声明。可选功能按能力是否存在决定是否展示。旧工作台和其他 MCP 客户端可能没有该变量，也可能忽略 `requires`。依赖新宿主才能安全执行的服务应在自身启动时复查。
+
+| 能力 | 含义 |
+| --- | --- |
+| `mcp.tools`、`skills` | 本地 MCP 工具、技能 |
+| `macro.actions`、`macro.flows` | 普通动作、插件流程 |
+| `macro.triggers`、`macro.recording` | 触发来源、录制来源，录制仅 Windows |
+| `macro.locators`、`macro.repair` | 定位器、定位修复建议 |
+| `plugin.instances`、`session.preview` | 服务实例策略、独立会话本地预览 |
+| `macro.definition.v2` | 支持新版宏引用和旧定义迁移 |
+| `ui.editors`、`ui.contributions` | 0.6.0 起支持插件声明参数编辑器和动作表单 |
+| `ui.packages`、`plugin.packages` | 0.6.0 起支持本地界面与插件安装包 |
+| `ui.pages`、`ui.sidebars`、`ui.panels` | 0.7.0 起支持独立页面、右侧栏和弹出面板 |
+| `ui.toolActions` | 0.7.0 起支持用户在视图中手动调用本插件的普通外部 MCP 工具 |
+
+能力表示宿主理解相应协议，不保证某个具体插件已安装、启用或获准运行。
+
+### 工具定义与已有宏
+
+宿主根据实际工具目录生成两个标识。完整的 `definition` 用于授权、运行中变更检查及旧版匹配。新宏保存的 `definition` 取自目录中的 `macroDefinition`，带 `v2:` 前缀。标题、说明及参数和输出字段的展示文字可以变化，工具身份、输入输出结构、默认值、风险、流程定义、检测条件、触发模式和定位坐标系仍参与校验。宿主按已公布的规则判断，不接受插件自行声明旧指纹等价。
+
+[更新前的批量迁移](../README.md#升级插件与迁移已有宏)只处理完整定义一致或宿主已核实的历史绑定，保留历史参数限制。无旧指纹或有破坏性变化时需要逐处检查。发布不兼容的新动作时，可以保留旧工具名和旧接口，用新工具名提供新行为，方便用户分批升级。相同接口背后的业务行为变化无法仅靠指纹识别。
+
+### 参数编辑器和界面贡献
+
+把以下内容放在 `plugin.json` 的 `extensions` → `local.rmt.workbench` 内。工具本身仍由 MCP 提供，示例要求 `size` 是有上下限的整数，`color` 是字符串。完整可运行示例见 [file-events](../examples/file-events/plugin.json)。
+
+```json
+{
+  "requires": {"capabilities": ["ui.editors", "ui.contributions"]},
+  "editors": {
+    "fontSize": {"type": "slider", "step": 1},
+    "ink": {"type": "color"}
+  },
+  "views": {
+    "label": {
+      "description": "设置标签样式",
+      "groups": [{"title": "外观", "fields": ["size", "color"]}],
+      "presets": [{"title": "醒目", "values": {"size": 24, "color": "#c85036"}}]
+    }
+  },
+  "tools": {
+    "local/file_label": {
+      "macro": true, "macroOnly": true, "view": "label",
+      "editors": {"size": "fontSize", "color": "ink"}
+    }
+  }
+}
+```
+
+- 每个插件只引用自己清单内的编辑器与视图。启用且兼容时生效，停用或刷新后随目录一起重建。工作台只接收声明数据，插件不能向主界面插入脚本、HTML、样式或任意按钮回调。
+- 不提供宏动作的插件也可贡献界面。比如在 `views` 中加入 `"setup": {"target":"plugin.details","title":"开始使用","steps":["选择数据目录","打开工具列表"]}`。目标 `plugin.details` 对应插件详情，`plugin.sidebar` 对应插件侧栏。每处最多展示 4 项，每项可写 `title`、`description` 和最多 8 步纯文本说明。省略 `target` 或写 `macro.form` 的视图仅用于动作表单。
+- 字符串支持 `text`、`multiline`、`path`、`color`，可写 `placeholder`。数字滑块 `slider` 读取参数的 `minimum`、`maximum`，`step` 默认 1。枚举用 `select`，`labels` 按 `enum` 顺序逐项对应。编辑器与参数类型不匹配时使用默认输入框。请避开内置名称 `bindings`、`image-picker`、`window-picker`、`rows`、`multiline`。
+- 每个视图最多显示 32 个分组和 16 个预设。未分组字段仍会显示。预设可一次填入至多 32 个符合约束的简单值，不能覆盖变量绑定或未完成的输入。应用预设只修改参数，支持一次撤销，不运行工具。展示变化不改变宏的执行约束或授权规则。
+
+### 独立页面、侧栏和面板
+
+在 `extensions` → `local.rmt.workbench` 声明所需能力和 `views`。下面的示例使用 [离线文本工具](../examples/text-utils/plugin.json) 的 `local` 服务。插件可单独发布，无需注册宏动作，也无需为特定插件修改工作台。用到哪种视图就声明相应的能力，使用工具块时再声明 `ui.toolActions`。
+
+```json
+{
+  "requires": {"capabilities": ["ui.pages", "ui.sidebars", "ui.panels", "ui.toolActions"]},
+  "views": {
+    "overview": {
+      "target": "workbench.page",
+      "title": "文本统计",
+      "blocks": [
+        {"type": "tool", "tool": "local/text_stats"},
+        {"type": "open", "view": "clean", "title": "整理重复行"}
+      ]
+    },
+    "quick": {
+      "target": "workbench.sidebar",
+      "title": "文本工具",
+      "blocks": [
+        {"type": "text", "text": "请粘贴要处理的文本。"},
+        {"type": "open", "view": "overview"}
+      ]
+    },
+    "clean": {
+      "target": "workbench.panel",
+      "title": "整理重复行",
+      "blocks": [{"type": "tool", "tool": "local/duplicate_lines"}]
+    }
+  }
+}
+```
+
+- 视图 ID 以英文字母开头，只含英文字母、数字、下划线或短横线，最多 64 个字符。保留 `constructor` 和 `prototype`。同名视图在不同插件中独立。标题必填，最多 60 个 UTF-16 代码单元。可选的 `description` 最多 500 个。每个插件最多展示 24 个工作台视图，每个视图读取前 32 个块。
+- `text` 展示最多 2000 个代码单元的纯文本。`open` 只跳转到本插件的视图。`tool` 通过 `服务名/工具原名` 选择本插件的普通外部 MCP 工具。工作台使用工具输入结构生成表单，支持文本、数字、枚举、布尔值和 JSON。结构化对象、表格和文本结果由工作台显示。表格最多预览 12 列和 100 行，超出时可查看 JSON。
+- 插件声明不能插入 HTML、脚本、外部网页、样式、隐藏参数或自定义回调。不能通过工具块使用其他插件、预装特权工具、技能、流程、事件源或仅供宏使用的工具。工作台的「禁止」规则仍生效。视图不会继承对话和宏的免确认授权，也不会获得工作台的数据或会话句柄。
+- 用户点击运行后，宿主根据已启用的清单和当前工具目录生成单次确认请求，固定插件版本标识、工具定义和参数。确认有效期 3 分钟，每个窗口最多保留 4 个待确认或执行中的请求。提交时复核服务和权限。调用沿用 MCP 实例策略和并发限制，输入按序列化后的 JSON 计算，普通外部工具上限 16 KiB，返回值上限 256 KiB。插件进程仍按当前用户权限运行，只启用可信插件。
+- 视图随插件停用、替换或页面重载清理。工作台不会把视图操作写进对话、宏或模型上下文。独立功能应把持久状态放在插件自己的 `PLUGIN_DATA`。界面表现由官方前端包实现，增加宿主调用类型或改变授权规则仍需升级本体。
+
+Windows 可执行 `npm run test:views:e2e`。测试会将示例打成临时 ZIP，在独立数据目录验证安装、切换、权限变化和退出清理。
+
+### 独立更新包的制作与签名
+
+社区 ZIP 根目录直接放 `plugin.json` 和服务、技能等文件，清单填写非空 `version`，推荐使用 SemVer。支持存储和 Deflate 压缩，包上限 128 MiB，展开后上限 256 MiB、4096 项、32 层，不支持链接或加密包。插件持久数据放在 `PLUGIN_DATA`。打包和安装均不执行插件业务。预装插件保留名称只能通过签名包更新。安装器不会给新版本自动授予旧版的免确认权限。
+
+工作台界面包使用接口版本 1，包含完整 `ui` 目录的入口、脚本和样式，总包上限 16 MiB。界面版本须高于内置和当前已安装版本，`host` 范围必须匹配实际宿主。独立界面与内置界面使用相同的宿主权限，发布前需要同等审查。入口成功初始化后通过 `updates.ready` 通知宿主，否则宿主按启动失败处理。
+
+发布方使用自己保管的 Ed25519 PEM 私钥离线签名。私钥应存放在仓库和所有打包目录外。下列 PowerShell 示例中，`$key` 为私钥路径，`$zip` 为已构建的单个预装插件 ZIP 路径。
+
+```powershell
+$env:RMT_RELEASE_PUBLIC_KEY = node tools/sign-release.mjs public $key
+npm run package:windows
+node tools/sign-release.mjs ui ui 0.7.1 ">=0.7.0, <0.8.0" $key dist/workbench-0.7.1.rmtui
+node tools/sign-release.mjs plugin $zip $key dist/basic.rmtplugin
+```
+
+建议编译宿主时用 `RMT_RELEASE_PUBLIC_KEY` 固定公钥。仅在构建时未固定公钥的情况下，也可由维护者将 `public` 命令输出的单行 Base64 公钥以 ASCII 保存到可信程序目录中的 `rmt-release.pub`，再重启。不要从更新包中获取公钥，也不要在工作台数据目录中部署公钥。签名工具拒绝覆盖已有输出。Windows 开发构建可运行 `npm run test:updates:e2e`，测试使用临时密钥、程序副本和独立数据目录。
+
 ## 插件自定义日志
 
 本地 MCP 服务可以在初始化响应的 `capabilities` 中声明 `"logging": {}`，然后通过标准输出发送单行 JSON-RPC 通知。通知使用 `notifications/message`，省略 `id`，无需等待回复。例如，记录一次批处理进度。
@@ -274,6 +413,10 @@ Windows 录制器支持动作映射、事件源和整理建议，可单独使用
 | `exclusive` | 共用常驻进程。从首次取得使用权到本次宏或 AI 请求结束，其他调用方都需要等待，即使两步之间有空闲也不插入调用。 | 需要连续操作的设备 |
 
 `concurrency` 是单个进程同时接收的工具调用上限，填正整数。共享和独立模式省略时工作台不额外限流，独占模式默认每次一个调用。并发上限覆盖同一服务的所有工具。等待独占权或并发空位时均可取消，每项等待最多 35 秒。工作台派发前会再次核对工具定义和权限。独占只约束通过该服务发出的调用，无法阻止其他程序操作同一硬件。
+
+可选的 `sessionPreview: true` 仅用于 `isolated` 服务。用户点击「查看当前画面」时，工作台向当前已授权实例发送 MCP `resources/read`，固定读取 `rmt://session/preview`。服务需要声明 `resources` 能力，并在约 3 秒内返回同一 URI 的单个 `image/png` 资源，尺寸不超过 1920 × 1080，解码后不超过 4 MiB。服务需允许预览和正在执行的工具并行，读取不得触发其他操作。预览无模型工具入口，工作台不把画面写入聊天记录或日志。
+
+插件使用 `notifications/message` 写入工作台日志，避免包含参数、凭据或网页原文。若要在操作失败时展示明确的本地提示，在 `extensions["local.rmt.workbench"].errorHints` 声明键及单行文案，在工具错误结果的 `_meta["local.rmt/errorHint"]` 返回对应键。未声明的键只会显示通用错误。提示不发送给模型。
 
 工作台启用插件和手动刷新时，会短暂启动独立服务来读取工具列表，随后关闭。服务启动时不要直接执行有副作用的业务。真正运行时，工作台再次校验工具定义。独立进程意外退出后，本次运行不会用一个空白进程继续。条件监测中，每条规则复用自己的独立进程，暂停、停用或检测失败时释放，恢复后重新建立基线。独占服务只在单次采样期间占用。
 
@@ -530,6 +673,8 @@ node tools/stage-plugins.mjs --release
 
 `npm run package:windows` 在 `dist\` 下生成整包，在 `dist\plugins\` 下为每个预装插件生成独立 ZIP。独立 ZIP 根目录包含 `plugin.json`、`mcp.json`、`bin\<程序名>.exe` 和本说明。打包仅收录指定文件，不包含第三方插件、可选驱动和本机数据。
 
-单独更新预装插件时，请确认来源、系统和架构匹配，退出使用它的客户端，将原插件目录备份到 `plugins\` 以外。将新 ZIP 解压到工作台的同名插件目录，例如 `plugins\rmt-input\`，确保 `plugin.json` 就在这一层。使用 AHI 时需另行放回已核对的 DLL。重启后检查「插件」中的版本和「MCP 工具包」中的连接状态。需要回退时退出工作台并还原备份目录。
+工作台 0.6.0 起优先用[已签名的预装插件包](#独立更新包的制作与签名)，在「更新」里安装和回退。请确认来源、系统和架构匹配。使用 AHI 时需另行放回已核对的 DLL，回退前请移出。
+
+对于其他客户端或需要手动部署的开发环境，退出使用它的客户端，将原插件目录备份到 `plugins\` 以外。将新 ZIP 解压到同名插件目录，例如 `plugins\rmt-input\`，确保 `plugin.json` 就在这一层。重启后检查版本和连接状态。手动部署不经过工作台的签名验证和备份，回退时要自行还原备份目录。
 
 服务使用 [MCP 工具协议](https://modelcontextprotocol.io/specification/latest/server/tools)，第三方服务可自行选择实现语言和 SDK。

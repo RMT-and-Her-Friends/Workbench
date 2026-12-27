@@ -10,6 +10,7 @@ import {defaults,fields,suggestions,validateArgs,numberIssue} from './fields.js'
 import {macroSidebar} from './sidebar.js'
 import {customActions} from './palette.js'
 import {definitionIssue} from './action.js'
+import {offerDefinition,sameDefinition,savedDefinition} from './tool-definition.js'
 import {targetSpec,newTarget,targetIssue,targetSummary,targetEditor} from './target.js'
 import {caughtError,failureEditor,failureIssue,failureSummary} from './failure.js'
 import {
@@ -63,12 +64,7 @@ function editNote(node,save){
   text.focus()
 }
 const identity=s=>JSON.stringify([s.plugin,s.server,s.rawName])
-export function sameDefinition(n,s){
-  if(n.definition===s.definition)return true
-  if(!s.previousDefinition||n.definition!==s.previousDefinition&&!s.additionalPrevious?.includes(n.definition)&&!(n.definition==null&&s.previousFields))return false
-  return !Object.hasOwn(n.args,'desktop')&&(!s.previousFields||Object.keys(n.args).every(key=>s.previousFields.includes(key)))
-}
-const offerDefinition=(n,s)=>n.definition!==s.definition&&(s.previousFields||!sameDefinition(n,s))
+export {sameDefinition}
 const lookup=new Map(),categories=new Map()
 const definitions=new Map()
 export const isLoop=step=>step.kind==='while'||get(step)?.flow?.loop===true
@@ -108,7 +104,7 @@ export function recordingNames(steps){
 }
 export const canProbe=s=>s?.readOnly&&s.macro?.trigger?.mode==='poll'&&s.macro.condition&&!s.flow
 export const toolNode=(s,id)=>({id,kind:'tool',title:s.title||s.rawName,plugin:s.plugin,server:s.server,
-  rawName:s.rawName,definition:s.definition,args:defaults(s)})
+  rawName:s.rawName,definition:savedDefinition(s),args:defaults(s)})
 function availableName(vars,base,prefix=''){
   let name=base,i=1
   while(vars.some(v=>v.name===prefix+name))name=base+(++i)
@@ -463,7 +459,7 @@ function reviewDefinition(n,spec,accept){
       n.feedback=Object.fromEntries(Object.entries(n.feedback||{}).filter(([key])=>keys.includes(key)))
       if(removeProbe)delete n.probe
     }
-    n.definition=spec.definition
+    n.definition=savedDefinition(spec)
     accept()
   })
 }
@@ -730,7 +726,7 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro,extract
             data.append(h('div','mc-call-links',jump,expand))
           }
           const removed=n.probe&&spec.flow?.probe!==true
-          if(removed||(n.definition||spec.previousFields)&&offerDefinition(n,spec))body.append(reviewDefinition(n,spec,()=>{change();render()}))
+          if(removed||((n.kind==='tool'||n.kind==='flow')&&offerDefinition(n,spec)))body.append(reviewDefinition(n,spec,()=>{change();render()}))
           body.append(data)
           if(spec.flow?.probe===true){
             const panel=probeEditor(n,data,edit)
