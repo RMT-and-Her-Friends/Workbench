@@ -45,15 +45,41 @@ fn declarations_and_validation() {
             }
         );
         assert_eq!(spec["parameters"]["additionalProperties"], false);
+        let validation_error = |message: &str| {
+            let error = ToolError::from(message);
+            if spec["risk"] == "localWrite" {
+                error.with_effect(Effect::None)
+            } else {
+                error
+            }
+        };
         for args in ["{}", "[]", r#"{"other":1}"#, r#"{"path":"a","path":"b"}"#] {
             assert_eq!(
                 execute(name, args, &AtomicBool::new(false)).unwrap_err(),
-                ToolError::from(BAD_ARGS)
+                validation_error(BAD_ARGS)
             );
         }
         assert_eq!(
             execute(name, "{}", &AtomicBool::new(true)).unwrap_err(),
-            ToolError::from("已取消")
+            validation_error("已取消")
+        );
+    }
+}
+
+#[test]
+fn save_hint_keeps_the_publication_status() {
+    for (error, effect) in [
+        (SaveError::Unchanged("same".into()), Effect::None),
+        (SaveError::Unknown("same".into()), Effect::Unknown),
+        (SaveError::Applied("same".into()), Effect::Applied),
+    ] {
+        assert_eq!(
+            save_error(error),
+            ToolError::Hint {
+                message: "same".into(),
+                key: "save_failed"
+            }
+            .with_effect(effect)
         );
     }
 }
@@ -209,8 +235,17 @@ fn invalid_files_and_unsafe_destinations_stay_untouched() {
         let p = root.join("busy.csv");
         fs::write(&p, b"old").unwrap();
         let held = storage::Snapshot::open(&p, true, &AtomicBool::new(false)).unwrap();
-        assert!(call(&p, "append_range", json!({"values":"x"})).is_err());
-        assert!(held.save(b"new", &AtomicBool::new(true)).is_err());
+        assert!(matches!(
+            call(&p, "append_range", json!({"values":"x"})),
+            Err(ToolError::WithEffect {
+                effect: Effect::None,
+                ..
+            })
+        ));
+        assert_eq!(
+            held.save(b"new", &AtomicBool::new(true)).unwrap_err(),
+            SaveError::Unchanged("已取消".into())
+        );
         assert_eq!(fs::read(&p).unwrap(), b"old");
         let linked = root.join("linked.csv");
         fs::hard_link(&p, &linked).unwrap();
@@ -232,7 +267,14 @@ fn direct_clients_can_use_the_plugin_budget_independently_of_host_policy() {
         assert!(reply.to_string().len() <= MAX_BYTES);
         let too_large = json!({"values":["表".repeat(22000)]});
         let error = call(&path, "write_range", too_large).unwrap_err();
-        assert!(matches!(error, ToolError::Failure(ref message) if message.contains("64 KiB")));
+        let ToolError::WithEffect {
+            error,
+            effect: Effect::None,
+        } = error
+        else {
+            panic!("oversize write must not be published");
+        };
+        assert!(matches!(*error, ToolError::Failure(ref message) if message.contains("64 KiB")));
         assert_eq!(call(&path, "read_range", json!({})).unwrap(), reply);
     })
 }

@@ -2,30 +2,40 @@ use super::{
     Call, Condition, Control, Entry, HashSet, Map, Node, Run, Step, StepData, Value, Variables,
     calls::Children, debug, json, preflight, walk, window_selector,
 };
+use crate::mcp::Effect;
+use crate::tool_executor::Cancelled;
 use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 
-// Only recoverable failures cross the worker pipe. The host always terminates
-// the run on revoked permission, cancellation or loss of the pipe.
+// Set only by the host or the interpreter, never by a plugin's message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum Kind {
+    Execution,
+    Timeout,
+    Permission,
+    Cancelled,
+    Host,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Fault {
-    pub(super) message: String,
+pub(crate) struct Fault {
+    pub(crate) message: String,
     pub(super) node_id: String,
-    timeout: bool,
+    kind: Kind,
     attempts: u32,
-    #[serde(skip)]
-    pub(super) fatal: bool,
+    #[serde(default)]
+    pub(super) effect: Effect,
 }
 
 impl From<String> for Fault {
     fn from(message: String) -> Self {
         Self {
-            fatal: message == crate::tool_executor::CANCELLED,
-            timeout: false,
+            kind: Kind::Execution,
             message,
             node_id: String::new(),
             attempts: 1,
+            effect: Effect::None,
         }
     }
 }
@@ -36,29 +46,51 @@ impl From<&str> for Fault {
     }
 }
 
+impl From<Cancelled> for Fault {
+    fn from(_: Cancelled) -> Self {
+        Self {
+            kind: Kind::Cancelled,
+            ..Self::from(crate::tool_executor::CANCELLED)
+        }
+    }
+}
+
 impl Fault {
     pub(super) fn timeout(message: String) -> Self {
         Self {
-            timeout: true,
+            kind: Kind::Timeout,
             ..Self::from(message)
         }
     }
 
     pub(super) fn fatal(message: impl Into<String>) -> Self {
         Self {
-            fatal: true,
+            kind: Kind::Host,
             ..Self::from(message.into())
         }
     }
 
+    pub(super) fn is_fatal(&self) -> bool {
+        matches!(self.kind, Kind::Permission | Kind::Cancelled | Kind::Host)
+    }
+
+    fn binding(&self) -> Value {
+        json!({"message":self.message, "nodeId":self.node_id, "attempts":self.attempts,
+               "timeout":self.kind == Kind::Timeout, "effect":self.effect})
+    }
+
     pub(super) fn tool(reply: &Value) -> Self {
         let mut error = Self::from(reply["error"].as_str().unwrap_or("工具调用失败。"));
-        // Plugin text can coincide with a localized host diagnostic.
-        error.fatal = matches!(
-            reply["code"].as_str(),
-            Some("denied" | "permission_error" | "cancelled")
-        );
-        error.timeout = reply["code"] == "timeout";
+        // This is ToolSession's envelope, never the plugin's raw data.
+        error.kind = match reply["code"].as_str() {
+            Some("denied" | "permission_error") => Kind::Permission,
+            Some("cancelled") => Kind::Cancelled,
+            Some("timeout") => Kind::Timeout,
+            _ => Kind::Execution,
+        };
+        if let Some(effect) = reply.get("effect") {
+            error.effect = serde_json::from_value(effect.clone()).unwrap_or(Effect::Unknown);
+        }
         error
     }
 }
@@ -109,10 +141,17 @@ impl Run<'_> {
         manual_retry: bool,
         emit: &dyn Fn(Value) -> bool,
     ) -> Result<Value, Fault> {
+        let spec = &self.entries[call.slot].spec;
+        let mut foreground = None;
+        let actual = actual.and_then(|args| {
+            super::bind_foreground(spec, args, || {
+                let window = foreground.insert(self.tools.foreground_window()?);
+                Ok(window.id().to_owned())
+            })
+        });
         let Some(policy) = policy else {
             return self.tool(call, actual, 0, None, emit);
         };
-        let spec = &self.entries[call.slot].spec;
         let condition = policy
             .require_match
             .then(|| Condition::from_hint(&spec["macro"]))
@@ -130,11 +169,11 @@ impl Run<'_> {
             let mut fault =
                 match self.tool(call, current, policy.timeout_ms, condition.as_ref(), emit) {
                     Ok(value) => return Ok(value),
-                    Err(error) if error.fatal => return Err(error),
+                    Err(error) if error.is_fatal() => return Err(error),
                     Err(error) => error,
                 };
             self.tools.check()?;
-            if last {
+            if last || fault.effect != Effect::None {
                 fault.attempts = attempt;
                 if !policy.ignore {
                     return Err(fault);
@@ -238,7 +277,7 @@ impl Handler {
             dispatch(node, StepData::Handler(phase))?;
             let mut local = variables.clone();
             if let Some(error) = fault {
-                local.insert("错误".into(), Arc::new(json!(error)));
+                local.insert("错误".into(), Arc::new(error.binding()));
             }
             let signal = walk(steps, children, &mut local, debug.as_deref_mut(), dispatch);
             merge_macro(variables, local);
@@ -246,12 +285,13 @@ impl Handler {
         };
         let mut result = run(Phase::Body, &self.body, None);
         if let Err(error) = &result
-            && !error.fatal
+            && !error.is_fatal()
             && self.catch.iter().any(|n| !n.disabled)
         {
             result = run(Phase::Catch, &self.catch, Some(error));
         }
-        if result.as_ref().is_err_and(|e| e.fatal) || !self.finally.iter().any(|n| !n.disabled) {
+        if result.as_ref().is_err_and(Fault::is_fatal) || !self.finally.iter().any(|n| !n.disabled)
+        {
             return result;
         }
         let cleanup = run(Phase::Finally, &self.finally, None)?;

@@ -5,7 +5,7 @@ import {runtimeEvents} from '../protocol.js'
 import {fields, validateArgs} from './fields.js'
 import {actionFields, actionIssue} from './action.js'
 import {button, canProbe, toolNode} from './steps.js'
-import {offerDefinition, sameDefinition, savedDefinition} from './tool-definition.js'
+import {bindingIssue, offerDefinition, savedDefinition} from './tool-definition.js'
 import {calendarIssue, calendarPreview, intervalIssue, localStamp, parseStamp, nextInterval, repeats, setRepeat, weekdays} from './calendar.js'
 import {keys,modifiers,hotkeyModes,sameScope} from './hotkeys.js'
 import {windowFields,windowIssue} from './window.js'
@@ -360,7 +360,7 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
       const spec = lookup(t)
       if (t.kind==='event' && Object.hasOwn(t.node.args,'cursor')) return '请重新选择事件来源，游标由工作台自动管理。'
       if (!spec) return '检测动作不可用，请检查插件，或停用此触发器。'
-      if (!sameDefinition(t.node,spec)) return '检测动作的定义已变化，请核对参数。'
+      if (bindingIssue(t.node,spec,'probe')) return '检测动作的定义已变化，请核对参数。'
       if (hasVariable(t.node.args)) return '监测时宏还未启动，请使用固定参数。'
       return validateArgs(t.node,spec)
     }

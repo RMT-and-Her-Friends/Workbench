@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CAPABILITIES: &[&str] = &[
     "mcp.tools",
+    "mcp.errorEffect",
     "skills",
     "macro.actions",
     "macro.flows",

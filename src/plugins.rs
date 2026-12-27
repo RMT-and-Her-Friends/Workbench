@@ -186,6 +186,7 @@ pub struct Plugin {
     pub stamp: String,
     warnings: Vec<String>,
 }
+#[derive(PartialEq)]
 pub struct Skill {
     command: String,
     info: skill::Skill,
@@ -798,6 +799,26 @@ impl Catalog {
             dir,
             warnings,
         })
+    }
+
+    // Chat entries keep weak references. Preserve their identity across a
+    // no-op scan only while the same trusted package remains enabled.
+    pub(crate) fn reuse_skills(&mut self, previous: &Self) {
+        for plugin in self
+            .plugins
+            .iter_mut()
+            .filter(|p| p.enabled && !p.skills.is_empty())
+        {
+            if let Some(old) = previous.plugins.iter().find(|p| {
+                p.enabled
+                    && p.name == plugin.name
+                    && p.bundled == plugin.bundled
+                    && p.stamp == plugin.stamp
+                    && p.skills == plugin.skills
+            }) {
+                plugin.skills.clone_from(&old.skills);
+            }
+        }
     }
 
     pub fn skills(&self) -> impl Iterator<Item = &Arc<Skill>> {

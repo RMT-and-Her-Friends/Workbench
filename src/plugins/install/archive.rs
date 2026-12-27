@@ -61,8 +61,13 @@ fn register(
     Ok(())
 }
 
+// A stage may contain only the first few entries after an interruption.
+// Bind those entries to the original ZIP, including implicit directories.
+pub(super) type Layout = BTreeMap<PathBuf, Option<(u64, u32)>>;
+
 pub(super) struct Package<'a> {
     archive: ZipArchive<Cursor<&'a [u8]>>,
+    pub layout: Layout,
     pub doc: Map<String, Value>,
     pub size: u64,
     pub files: usize,
@@ -79,6 +84,7 @@ impl<'a> Package<'a> {
         }
         archive.validate_header_consistency().map_err(|_| BAD)?;
         let mut paths = BTreeMap::new();
+        let mut layout = Layout::new();
         let mut size = 0;
         let mut files = 0;
         for index in 0..archive.len() {
@@ -95,11 +101,22 @@ impl<'a> Package<'a> {
                 return Err(BAD.into());
             }
             register(&mut paths, &name, dir)?;
+            if !dir {
+                layout.insert(
+                    PathBuf::from(name.as_ref()),
+                    Some((entry.size(), entry.crc32())),
+                );
+            }
             if entry.size() > MAX - size {
                 return Err(LIMIT.into());
             }
             size += entry.size();
             files += usize::from(!dir);
+        }
+        for (name, dir) in paths.into_values() {
+            if dir {
+                layout.insert(name.into(), None);
+            }
         }
         let mut raw = vec![];
         archive
@@ -114,6 +131,7 @@ impl<'a> Package<'a> {
         let doc = manifest(&raw, &mut vec![])?;
         Ok(Self {
             archive,
+            layout,
             doc,
             size,
             files,
@@ -173,6 +191,10 @@ impl<'a> Package<'a> {
 // Bind the complete package, including executable contents and empty folders,
 // to the user's preview and to the independently stored rollback receipt.
 pub(super) fn tree(root: &Path) -> Result<String, String> {
+    inspect_tree(root, None)
+}
+
+pub(super) fn inspect_tree(root: &Path, stage: Option<&Layout>) -> Result<String, String> {
     check_path(root)?;
     let mut paths = vec![root.to_owned()];
     let mut total = 0;
@@ -190,6 +212,12 @@ pub(super) fn tree(root: &Path) -> Result<String, String> {
             if !rmt_local_path::ordinary(&meta) {
                 return Err(UNSAFE.into());
             }
+            let expected = stage
+                .map(|layout| layout.get(rel).ok_or(CORRUPT))
+                .transpose()?;
+            if expected.is_some_and(|file| file.is_none() != meta.is_dir()) {
+                return Err(CORRUPT.into());
+            }
             if meta.is_dir() {
                 entries.insert(name, None);
                 paths.push(path);
@@ -198,6 +226,7 @@ pub(super) fn tree(root: &Path) -> Result<String, String> {
                 rmt_local_path::identity(&file)?;
                 let mut input = file.take(MAX - total + 1);
                 let mut hash = Sha256::new();
+                let mut crc = flate2::Crc::new();
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -213,6 +242,14 @@ pub(super) fn tree(root: &Path) -> Result<String, String> {
                         return Err(LIMIT.into());
                     }
                     hash.update(&buf[..len]);
+                    if stage.is_some() {
+                        crc.update(&buf[..len]);
+                    }
+                }
+                if let Some(Some((size, checksum))) = expected
+                    && (*size != u64::from(crc.amount()) || *checksum != crc.sum())
+                {
+                    return Err(CORRUPT.into());
                 }
                 entries.insert(name, Some(hex(&hash.finalize())));
             }

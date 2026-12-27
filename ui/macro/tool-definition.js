@@ -3,18 +3,35 @@
 export const savedDefinition=spec=>spec.macroDefinition||spec.definition
 
 export function currentDefinition(node,spec){
-  return node.definition===spec.definition||
-    (typeof spec.macroDefinition==='string'&&spec.macroDefinition.length>0&&node.definition===spec.macroDefinition)
+  const saved=node.definition
+  if(typeof saved!=='string'||!saved)return false
+  if(saved===spec.definition||saved===spec.macroDefinition||saved===spec.equivalentMacroDefinition)return true
+  // v1 could not distinguish a normal write from a destructive one.
+  return saved===spec.legacyDefinition&&spec.localOnly===true&&
+    (spec.readOnly===true||(spec.group!=='external'&&typeof spec.previousDefinition==='string'))
 }
 
 export function sameDefinition(node,spec){
   if(currentDefinition(node,spec))return true
+  if(!node.definition&&(spec.group==='external'||node.kind==='flow'))return false
   // Host-audited aliases cover only the original argument surface.
   if(!spec.previousDefinition)return false
   const previous=node.definition===spec.previousDefinition||spec.additionalPrevious?.includes(node.definition)||
     (node.definition==null&&spec.previousFields)
   if(!previous||!node.args||Object.hasOwn(node.args,'desktop'))return false
   return !spec.previousFields||Object.keys(node.args).every(key=>spec.previousFields.includes(key))
+}
+
+// Ordinary bundled steps can predate fingerprints. Detectors, flows and
+// external plugins always need a verifiable binding, including on import.
+export function bindingIssue(node,spec,role='step'){
+  if(role==='implicit')return ''
+  if(!!spec.flow!==(node.kind==='flow'))return '定义已变更'
+  if(node.definition==null&&role==='step'&&node.kind==='tool'&&
+      spec.group!=='external'&&!spec.previousFields)return ''
+  if(role!=='step'&&!node.definition)return '定义已变更'
+  const compatible=role==='locator'?currentDefinition:sameDefinition
+  return compatible(node,spec)?'':'定义已变更'
 }
 
 export const offerDefinition=(node,spec)=>!currentDefinition(node,spec)&&

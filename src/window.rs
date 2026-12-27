@@ -58,6 +58,25 @@ fn request_quit(view: &wry::WebView, timeout: Duration) -> Instant {
     }
 }
 
+#[cfg(windows)]
+fn request_hide(tx: &mpsc::SyncSender<ai::inbox::Message>) -> bool {
+    // Never hide a potentially active recorder if the host cannot accept the stop.
+    tx.try_send("record:hide".into()).is_ok()
+}
+
+#[cfg(windows)]
+#[test]
+fn tray_hide_requires_a_queued_recording_stop() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    tx.try_send("pending".into()).unwrap();
+    assert!(!request_hide(&tx));
+    assert_eq!(rx.try_recv().unwrap().raw, "pending");
+    assert!(request_hide(&tx));
+    assert_eq!(rx.try_recv().unwrap().raw, "record:hide");
+    drop(rx);
+    assert!(!request_hide(&tx));
+}
+
 pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Error>> {
     let root = session.root.clone();
     let builtin = std::env::args_os().skip(1).any(|v| v == "--builtin-ui");
@@ -71,7 +90,8 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
     let ipc_proxy = proxy.clone();
     let worker_proxy = proxy.clone();
     let mut endpoint = owner.listen(proxy.clone())?;
-    let (tx, rx) = mpsc::sync_channel::<String>(HOST_QUEUE);
+    let (tx, rx) = mpsc::sync_channel(HOST_QUEUE);
+    let chats = ai::inbox::ChatStops::default();
     let tx = Rc::new(tx);
     let ipc = Rc::downgrade(&tx);
     let key = rmt_workbench::token().map_err(|e| std::io::Error::other(e.code))?;
@@ -109,12 +129,8 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
             } else if message == "close" {
                 host::Event::Exit
             } else {
-                let reply = match tx.try_send(message.to_owned()) {
-                    Ok(()) => return,
-                    Err(mpsc::TrySendError::Full(raw)) => host::failure(&raw, "stateBusy"),
-                    Err(mpsc::TrySendError::Disconnected(raw)) => {
-                        host::failure(&raw, "disconnected")
-                    }
+                let Some(reply) = chats.dispatch(&tx, message) else {
+                    return;
                 };
                 host::Event::Reply(reply)
             };
@@ -198,10 +214,13 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
                 #[cfg(windows)]
                 if let Some(icon) = &tray {
                     if icon.ensure_visible() {
-                        if let Some((tx, _)) = &worker {
-                            let _ = tx.try_send("record:hide".to_owned());
+                        if worker.as_ref().is_some_and(|(tx, _)| request_hide(tx)) {
+                            window.set_visible(false);
+                        } else {
+                            show(&window);
+                            let _ = view
+                                .evaluate_script("window.rmtWindowError?.('windowActionFailed')");
                         }
-                        window.set_visible(false);
                         return;
                     }
                     tray.take();

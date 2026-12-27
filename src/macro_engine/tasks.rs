@@ -95,7 +95,7 @@ impl Action {
             let ctx = run.tasks.ok_or("任务管理器不可用。")?;
             match self.op {
                 Operation::Wait => ctx
-                    .wait(&id, self.timeout_ms, || run.tools.checked_now())?
+                    .wait(&id, self.timeout_ms, || run.tools.check())?
                     .ok_or_else(|| {
                         Fault::timeout(format!("等待任务超时（{} 毫秒）。", self.timeout_ms))
                     }),

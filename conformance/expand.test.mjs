@@ -24,6 +24,16 @@ test('flatten applies fixed arguments and defaults without touching source or li
   assert.equal(override[1].args.data[0],null)
 })
 
+test('expansion visits only single-key bindings and defers all writes until they can all flatten',()=>{
+  const data={$var:'宏.普通文本',nested:[ref('参数.对象')]}
+  const src=source([tool('a',{data})],price.action.inputs)
+  assert.deepEqual(expandCall(call,src,uuid)[0].args.data,{$var:'宏.普通文本',nested:[{n:1}]})
+  data.nested.push(ref('局部.金额'))
+  const [block]=expandCall(call,src,uuid)
+  assert.equal(block.kind,'inline')
+  assert.deepEqual(block.body[0].args.data,data)
+})
+
 test('live arguments, outputs, breakpoints and asynchronous calls keep their own boundary',()=>{
   for(const flags of [{args:{算式:ref('宏.金额')}},{breakpoint:true},{note:'调用备注'},{disabled:true},{saveAs:'结果'},
     {mode:'async',detached:true,saveAs:'任务'},{args:{额外:[ref('值')]}}]){
@@ -42,6 +52,18 @@ test('live arguments, outputs, breakpoints and asynchronous calls keep their own
   const mixed=source([tool('a',{x:ref('参数.x')}),tool('b',{y:ref('宏.x')})])
   const [group]=expandCall({...call,args:{x:1}},mixed,uuid)
   assert.deepEqual(group.body[0].args.x,ref('参数.x'))
+})
+
+test('an expanded async task owns the target run limit, including an explicit zero',()=>{
+  const invoke={...call,mode:'async',detached:true}
+  for(const maxRunSeconds of [0,17,604800]){
+    const src={...price,maxRunSeconds}
+    const [block]=expandCall(invoke,src,uuid)
+    src.maxRunSeconds=3
+    assert.equal(block.maxRunSeconds,maxRunSeconds)
+  }
+  assert.ok(!Object.hasOwn(expandCall(invoke,price,uuid)[0],'maxRunSeconds'))
+  assert.throws(()=>expandCall(invoke,{...price,maxRunSeconds:604801},uuid),/最长运行时间/)
 })
 
 test('simple grouped steps keep their annotations and receive fresh IDs and fixed arguments',()=>{

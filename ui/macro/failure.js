@@ -1,6 +1,6 @@
 import {h,icon} from '../dom.js'
 
-export const caughtError={name:'错误',schema:{properties:{message:{},nodeId:{},timeout:{},attempts:{}}}}
+export const caughtError={name:'错误',schema:{properties:{message:{},nodeId:{},timeout:{},attempts:{},effect:{}}}}
 
 const defaults={retries:0,delayMs:500,timeoutMs:0,ignore:false,requireMatch:false}
 const numbers=[
@@ -36,7 +36,7 @@ export function failureEditor(n,canMatch,edit){
   summary.dataset.role='macro-failure'
   const grid=h('div','mc-failure-numbers'),options=h('div','mc-failure-options')
   const hint=h('div','mc-failure-hint','重试次数不含首次执行。超时填 0 沿用原限制，等待授权不计时。拒绝授权或停止后不会重试。')
-  const warning=h('div','mc-failure-risk','重试可能重复点击、输入或写入文件，已生效的操作无法撤销。')
+  const warning=h('div','mc-failure-risk','写操作仅在工具确认未生效时自动重试。结果不明或已生效时，请先核对再手动重试。')
   const error=h('div','mc-warning')
   const panel=h('details','mc-flow-options mc-failure',summary,grid,options,hint,warning,error)
   function refresh(){

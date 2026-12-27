@@ -14,6 +14,9 @@ const catalog = new Map()
 let macroFlows = []
 const pluginsByName = new Map()
 const preferences = new WeakMap()
+// A failed revoke must survive switching chats and toggling tools back on.
+// Each chat has at most one outstanding revoke, or null to retry on send.
+const revocations = new WeakMap()
 const expanded = new WeakSet()
 // Keep raw results out of conversation JSON and future prompts.
 const receipts = new WeakMap()
@@ -147,9 +150,6 @@ export function macroPolicies(steps,items) {
     const candidates = n.kind === 'flow' ? macroFlows : tools
     const spec = candidates.find(t => t.plugin === n.plugin && t.server === n.server && t.rawName === n.rawName)
     if (!spec || spec.group === 'skill' || spec.group === 'conversation') continue
-    if ((n.args.window_id?.$window || n.args.window_id?.$var) &&
-        ['desktop','input','vision','ocr','uia'].includes(spec.group) && catalog.has('list_windows'))
-      used.add(catalog.get('list_windows'))
     used.add(spec)
   }
   return [...used].map(item => {
@@ -410,18 +410,33 @@ export function selectedTools(chat) {
   return enabled ? names.filter(selectable) : []
 }
 
+function revoke(chat) {
+  if (!chat || revocations.get(chat)) return
+  const pending = request('ai.revoke',{id:chat.id}).then(() => {
+    revocations.delete(chat)
+    return true
+  }, error => {
+    revocations.set(chat,null)
+    notify('未能清除本对话的临时授权，发送前将重试。'+detail(error))
+    return false
+  })
+  revocations.set(chat,pending)
+}
+
+export function pendingRevocation(chat) {
+  if (revocations.get(chat) === null) revoke(chat)
+  return revocations.get(chat)
+}
+
 export function toolControls(chat,busy) {
   currentChat = chat
   currentBusy = busy
   skillHints()
   const prefs = options(chat)
-  const revoke = () => {
-    if (chat) request('ai.revoke',{id:chat.id}).catch(error => notify(detail(error)))
-  }
   // Revocation cancels the current reply. Reconcile selection once it ends.
   // The host still checks each tool definition immediately before execution.
   if (!busy && prefs.names.some(name => !selectable(name))) {
-    if (prefs.enabled && prefs.names.some(name => !catalog.has(name))) revoke()
+    if (prefs.enabled) revoke(chat)
     prefs.names = prefs.names.filter(selectable)
     if (!prefs.names.length) prefs.enabled = false
   }
@@ -440,7 +455,7 @@ export function toolControls(chat,busy) {
     else selected.delete(name)
     prefs.names = [...selected]
     prefs.enabled = selected.size > 0
-    revoke()
+    revoke(chat)
     toolControls(chat,false)
   }
   sideTools.onchange = e => choose(e.target.dataset.sideTool,e.target.checked)
@@ -453,7 +468,7 @@ export function toolControls(chat,busy) {
     if (!prefs.names.length) prefs.names = [...catalog.values()].filter(t => !t.blocked && t.group !== 'external' && t.group !== 'skill').map(t => t.name)
     if (!prefs.names.length) return manage.click()
     prefs.enabled = !prefs.enabled
-    if (!prefs.enabled) revoke()
+    if (!prefs.enabled) revoke(chat)
     toolControls(chat,false)
     composer.focus()
   }

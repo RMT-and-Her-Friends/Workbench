@@ -1,13 +1,9 @@
 import {actionIssue,definitionIssue} from './action.js'
-import {branches,hasExecutable} from './action-links.js'
+import {branches,hasBinding,hasExecutable,walkBindings} from './action-links.js'
+import {copyRunLimit} from './action-compose.js'
 
 // Substitution is safe only for fixed values. A live binding must be evaluated
 // once on entry, even when the body never uses it or uses it more than once.
-function hasBinding(value){
-  if(!value||typeof value!=='object')return false
-  return Object.hasOwn(value,'$var')&&Object.keys(value).length===1||Object.values(value).some(hasBinding)
-}
-
 function flatten(call,source,body){
   if(call.mode==='async'||call.disabled||call.breakpoint||call.note!==undefined||call.saveAs||source.action?.output||
     Object.keys(call.drafts??{}).length||actionIssue(source.action,call.args)||
@@ -18,24 +14,18 @@ function flatten(call,source,body){
       args.set(input.name,Object.hasOwn(input,'default')?input.default:null)
   }
   const writes=[]
-  function resolve(owner,key){
-    const value=owner[key]
-    if(!value||typeof value!=='object')return true
-    if(Object.hasOwn(value,'$var')&&Object.keys(value).length===1){
-      const path=value.$var
-      if(typeof path!=='string'||!path.startsWith('参数.'))return false
-      const name=path.slice('参数.'.length)
-      if(name.includes('.'))return false
-      if(!args.has(name)||hasBinding(args.get(name)))return false
-      writes.push(()=>{owner[key]=structuredClone(args.get(name))})
-      return true
-    }
-    return Object.keys(value).every(k=>resolve(value,k))
+  function resolve(ref,owner,key){
+    const path=ref.$var
+    if(typeof path!=='string'||!path.startsWith('参数.'))return false
+    const name=path.slice('参数.'.length)
+    if(name.includes('.')||!args.has(name)||hasBinding(args.get(name)))return false
+    writes.push(()=>{owner[key]=structuredClone(args.get(name))})
+    return true
   }
   function simple(n){
     if(n.saveAs||Object.keys(n.drafts??{}).length)return false
     if(n.kind==='group')return n.body.every(simple)
-    if(n.kind==='tool')return Object.keys(n.args).every(k=>resolve(n.args,k))
+    if(n.kind==='tool')return Object.keys(n.args).every(k=>walkBindings(n.args[k],resolve,n.args,k))
     return n.kind==='comment'||n.kind==='target'
   }
   if(!body.every(simple))return false
@@ -66,6 +56,8 @@ export function expandCall(call,source,uuid){
   // The editable body owns its definition. Only nested calls keep references.
   const block={...structuredClone(call),kind:'inline',title:source.name,body}
   delete block.macroId
+  delete block.maxRunSeconds
+  copyRunLimit(source,block)
   if(source.action)block.action=structuredClone(source.action)
   return [block]
 }
@@ -87,6 +79,7 @@ export function expansionHistory(){
     if(!saved)return
     const {added,node,snapshot}=saved
     const position=()=>{
+      if(entries.get(first)!==saved)return -1
       const start=list.indexOf(first)
       return start>=0&&added.every((step,i)=>list[start+i]===step)?start:-1
     }
@@ -102,5 +95,10 @@ export function expansionHistory(){
       }
     }
   }
-  return {expand,undoFor}
+  // The original call can be absent from both the editor and its undo stacks.
+  function invalidate(first,stale,own){
+    const saved=entries.get(first)
+    if(saved&&stale(saved.node,own))entries.delete(first)
+  }
+  return {expand,undoFor,invalidate}
 }

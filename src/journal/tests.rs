@@ -68,6 +68,13 @@ fn bounded_queue_filters_off_and_debug_before_enqueue_and_scrubs_payloads() {
     for msg in [
         "token=PRIVATE",
         "x-api-key: PRIVATE",
+        "密码=PRIVATE",
+        "密钥:PRIVATE",
+        "验证码：PRIVATE",
+        "登录口令 ＝ PRIVATE",
+        "用户PIN=PRIVATE",
+        "提示「令牌」：PRIVATE",
+        r#"{"账户密码":"PRIVATE"}"#,
         "sk-PRIVATE",
         "http://host/a?q=PRIVATE",
         r#"{"apiKey":"PRIVATE"}"#,
@@ -75,6 +82,7 @@ fn bounded_queue_filters_off_and_debug_before_enqueue_and_scrubs_payloads() {
         assert!(!redact::text(msg, 128).contains("PRIVATE"));
     }
     assert!(redact::text(&"文".repeat(2000), 1024).len() <= 1024);
+    assert_eq!(redact::text("monkey=2", 128), "monkey=2");
     for name in ["宏.短信验证码", "共享.pin", "局部.password"] {
         assert_eq!(
             redact::detail(&json!({"variable":name,"value":123456}))["value"],
@@ -86,6 +94,46 @@ fn bounded_queue_filters_off_and_debug_before_enqueue_and_scrubs_payloads() {
             .to_string()
             .len()
             <= 4096
+    );
+}
+
+#[test]
+fn old_and_new_localized_credentials_are_hidden_in_history_and_exports() {
+    let home = Home::new();
+    let mut store = home.open();
+    // A pre-upgrade entry stored before the free-text filter was fixed.
+    let mut old = event(1);
+    old.message = "密码=PRIVATE".into();
+    old.detail = json!({"body":"验证码：PRIVATE"});
+    store.write(old);
+    drop(store);
+    let mut store = home.open();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let client = Client {
+        tx,
+        state: store.state.clone(),
+    };
+    client.record(
+        "macro",
+        "error",
+        "令牌:PRIVATE",
+        "密钥:PRIVATE",
+        json!({"body":"验证码：PRIVATE"}),
+    );
+    let Command::Write(new) = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    assert!(!json!(new).to_string().contains("PRIVATE"));
+    store.write(new);
+    let page = store.query(&json!({}), false).unwrap();
+    assert_eq!(page["items"].as_array().unwrap().len(), 2);
+    assert!(!page.to_string().contains("PRIVATE"));
+    let export = store.query(&json!({}), true).unwrap();
+    assert_eq!(export["count"], 2);
+    assert!(
+        !fs::read_to_string(export["path"].as_str().unwrap())
+            .unwrap()
+            .contains("PRIVATE")
     );
 }
 

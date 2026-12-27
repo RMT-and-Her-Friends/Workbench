@@ -36,17 +36,35 @@ struct Record {
     sha256: String,
 }
 
+enum OpenError {
+    Unavailable,
+    Invalid(String),
+}
+
+impl OpenError {
+    fn message(self) -> String {
+        match self {
+            Self::Unavailable => "暂时无法读取已保存的界面包，请检查文件占用和权限。".into(),
+            Self::Invalid(reason) => reason,
+        }
+    }
+}
+
 impl Record {
     fn path(&self, home: &Path) -> PathBuf {
         home.join("frontend").join(format!("{}.rmtui", self.sha256))
     }
 
-    fn open(&self, home: &Path, key: Key) -> Result<Package, String> {
-        let bytes = storage::read(&self.path(home), release::MAX_UI)
-            .map_err(|_| "无法读取已保存的界面包。")?;
-        let package = release::parse(key, &bytes)?;
+    fn open(&self, home: &Path, key: Key) -> Result<Package, OpenError> {
+        let bytes = storage::read(&self.path(home), release::MAX_UI).map_err(|e| match e.code {
+            "notFound" | "invalid" | "stateTooLarge" => {
+                OpenError::Invalid("已保存的界面包缺失或无效。".into())
+            }
+            _ => OpenError::Unavailable,
+        })?;
+        let package = release::parse(key, &bytes).map_err(OpenError::Invalid)?;
         if self != &package.record {
-            return Err("界面包与安装记录不一致。".into());
+            return Err(OpenError::Invalid("界面包与安装记录不一致。".into()));
         }
         Ok(package)
     }
@@ -228,7 +246,7 @@ fn startup(home: &Path, key: Result<Key, &'static str>, ui: &mut Frontend) -> Re
     };
     let key = key?;
     let opened = if state.phase == Phase::Booting {
-        Err("上次启动新版界面未完成。".to_string())
+        Err(OpenError::Invalid("上次启动新版界面未完成。".into()))
     } else {
         installed.open(home, key)
     };
@@ -245,16 +263,27 @@ fn startup(home: &Path, key: Result<Key, &'static str>, ui: &mut Frontend) -> Re
                 .previous
                 .as_ref()
                 .filter(|r| *r != installed)
-                .and_then(|r| r.open(home, key).ok());
-            let next = State {
-                installed: previous.as_ref().map(|p| p.record.clone()),
-                ..State::default()
-            };
-            state.replace(home, &next)?;
+                .map(|r| r.open(home, key))
+                .transpose();
+            // A sharing violation proves nothing about either signed package.
+            // Keep the entire record, including the trial phase, for a retry.
+            let retry = matches!(error, OpenError::Unavailable)
+                || matches!(previous, Err(OpenError::Unavailable));
+            let previous = previous.unwrap_or_default();
             let target = previous
                 .as_ref()
                 .map_or("内置界面", |p| p.record.version.as_str());
-            ui.warning = Some(format!("{error}已回退到{target}。"));
+            let reason = error.message();
+            ui.warning = Some(if retry {
+                format!("{reason}本次使用{target}，下次启动时重试。")
+            } else {
+                let next = State {
+                    installed: previous.as_ref().map(|p| p.record.clone()),
+                    ..State::default()
+                };
+                state.replace(home, &next)?;
+                format!("{reason}已回退到{target}。")
+            });
             ui.package = previous;
         }
     }
@@ -315,7 +344,7 @@ pub(crate) fn rollback(home: &Path) -> Result<Value, String> {
 fn rollback_with(home: &Path, key: Result<Key, &'static str>) -> Result<Value, String> {
     let state = State::read(home)?;
     if let Some(previous) = &state.previous {
-        previous.open(home, key?)?;
+        previous.open(home, key?).map_err(OpenError::message)?;
     }
     state.replace(
         home,

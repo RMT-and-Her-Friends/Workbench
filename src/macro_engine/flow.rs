@@ -1,8 +1,8 @@
 //! An MCP flow chooses one of the user's branches. Its private state and
 //! explicitly selected feedback are the only data carried to the next call.
 use super::{
-    Action, Call, Condition, Control, Entry, HashMap, HashSet, Map, Node, Run, Step, StepData,
-    Value, Variables, check_path, json, lookup, preflight, valid_variable, walk,
+    Action, Call, Condition, Control, Entry, Fault, HashMap, HashSet, Map, Node, Run, Step,
+    StepData, Value, Variables, check_path, json, lookup, preflight, valid_variable, walk,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -147,10 +147,14 @@ impl Flow {
     ) -> Result<Value, super::Fault> {
         let condition = self.condition.as_ref().ok_or("缺少检测条件。")?;
         let call = self.probe_call()?;
-        let value = run.tool(call, args, 0, None, report)?;
-        let matched = condition.matches(&value).inspect_err(|message| {
-            let _ = Step::new(run.seq, 1, &call.raw_name, report).show("error", message);
-        })?;
+        let value = run.attempts(call, args, None, false, report)?;
+        let matched = match condition.matches(&value) {
+            Ok(matched) => matched,
+            Err(message) => {
+                Step::new(run.seq, 1, &call.raw_name, report).show("error", &message)?;
+                return Err(message.into());
+            }
+        };
         Ok(json!({"matched":matched,"sample":value}))
     }
 
@@ -298,9 +302,16 @@ impl Flow {
         );
         let label = match self.decision(&reply, &spec["flow"], run, &step) {
             Ok(text) => text,
-            Err(message) => {
-                step.show("error", &message)?;
-                return Err(message.into());
+            Err(mut fault) => {
+                if !fault.is_fatal() {
+                    // A controller has already run. An op:error is data, not
+                    // an MCP error envelope or proof of a side-effect-free call.
+                    if spec["readOnly"] != true {
+                        fault.effect = crate::mcp::Effect::Unknown;
+                    }
+                    step.show("error", &fault.message)?;
+                }
+                return Err(fault);
             }
         };
         step.show("success", &label)?;
@@ -313,7 +324,7 @@ impl Flow {
         flow: &Value,
         run: &Run<'_>,
         step: &Step<'_>,
-    ) -> Result<String, String> {
+    ) -> Result<String, Fault> {
         if reply["useSample"] == true
             && (self.probe.is_none() || !matches!(reply["op"].as_str(), Some("run" | "done")))
         {
@@ -332,7 +343,7 @@ impl Flow {
                 if op == Some("each") {
                     let items = reply["items"].as_array().ok_or("遍历数据必须是数组。")?;
                     if items.len() > MAX_EACH {
-                        return Err(format!("逐项遍历最多支持 {MAX_EACH} 项。"));
+                        return Err(format!("逐项遍历最多支持 {MAX_EACH} 项。").into());
                     }
                     return Ok(format!("「{label}」共 {} 项", items.len()));
                 }
@@ -349,13 +360,15 @@ impl Flow {
                 Ok(label)
             }
             Some("done") => Ok("流程完成".into()),
-            Some("error") => Err(reply["message"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("插件报告流程执行失败。")
-                .chars()
-                .take(500)
-                .collect()),
+            Some("error") => Err(Fault::from(
+                reply["message"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("插件报告流程执行失败。")
+                    .chars()
+                    .take(500)
+                    .collect::<String>(),
+            )),
             _ => Err("插件返回了无效的流程指令。".into()),
         }
     }

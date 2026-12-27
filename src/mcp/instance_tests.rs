@@ -58,6 +58,12 @@ pub(super) fn fixture_with_settings(settings: Value, script: &str) -> (Home, Arc
     fs::write(root.join("mcp.json"), mcp.to_string()).unwrap();
     fs::write(root.join("instances.mjs"), script).unwrap();
     let registry = Registry::open(&home.0, |_| {});
+    let enabled = toggle_probe(&registry, true);
+    assert_eq!(run(&registry).len(), 2, "{enabled}");
+    (home, registry)
+}
+
+fn toggle_probe(registry: &Registry, enabled: bool) -> Value {
     let snapshot = registry.snapshot();
     let plugin = snapshot["plugins"]
         .as_array()
@@ -65,12 +71,10 @@ pub(super) fn fixture_with_settings(settings: Value, script: &str) -> (Home, Arc
         .iter()
         .find(|p| p["name"] == "probe")
         .unwrap();
-    let change = json!({"name":"probe", "stamp":plugin["stamp"], "enabled":true});
-    let enabled = registry
+    let change = json!({"name":"probe", "stamp":plugin["stamp"], "enabled":enabled});
+    registry
         .reload(Some(serde_json::from_value(change).unwrap()))
-        .unwrap();
-    assert_eq!(run(&registry).len(), 2, "{enabled}");
-    (home, registry)
+        .unwrap()
 }
 
 fn run(registry: &Arc<Registry>) -> Vec<Entry> {
@@ -208,6 +212,101 @@ fn preview(registry: &Registry, id: &str) -> Reply {
 }
 
 #[test]
+fn chat_skill_survives_refresh_but_not_disable_reenable_or_change() {
+    let home =
+        Home(std::env::temp_dir().join(format!("rmt-skill-{}", rmt_workbench::storage::unique())));
+    let root = home.0.join("plugins/probe");
+    let dir = root.join("skills/test");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        root.join("plugin.json"),
+        json!({"$schema":"https://agent-plugins.org/schemas/1.1.0/plugin.schema.json","name":"probe"}).to_string(),
+    ).unwrap();
+    let file = dir.join("SKILL.md");
+    let text = "---\nname: test\ndescription: hello\n---\nbody";
+    fs::write(&file, text).unwrap();
+    let registry = Registry::open(&home.0, |_| {});
+    let entry = || {
+        registry
+            .entries()
+            .into_iter()
+            .find(|item| item.spec["title"] == "/probe:test")
+            .unwrap()
+    };
+    let invoke = |e: &Entry| e.call(Default::default(), &AtomicBool::new(false));
+    toggle_probe(&registry, true);
+    let original = entry();
+    registry.reload(None).unwrap();
+    assert_eq!(invoke(&original).unwrap()["instructions"], "body");
+    // Even a concurrent reader retaining the old Arc must not extend a grant.
+    let _retained = registry
+        .active
+        .lock()
+        .unwrap()
+        .catalog
+        .skills()
+        .find(|s| s.tool().is_some_and(|v| v["title"] == "/probe:test"))
+        .unwrap()
+        .clone();
+    toggle_probe(&registry, false);
+    assert_eq!(invoke(&original), Err(super::CallError::Changed));
+    toggle_probe(&registry, true);
+    assert_eq!(invoke(&original), Err(super::CallError::Changed));
+    let current = entry();
+    fs::write(&file, format!("{text} changed")).unwrap();
+    assert!(invoke(&current).is_err());
+    registry.reload(None).unwrap();
+    assert_eq!(invoke(&current), Err(super::CallError::Changed));
+    toggle_probe(&registry, true);
+    assert_eq!(invoke(&entry()).unwrap()["instructions"], "body changed");
+    registry.shutdown();
+}
+
+#[test]
+fn hiding_a_picker_action_keeps_empty_v2_bindings_but_not_new_execution_rules() {
+    let (home, registry) = fixture_with_settings(
+        json!({"tools":{"worker/first":{"macro":true}}}),
+        include_str!("../../conformance/fixtures/instances.mjs"),
+    );
+    let path = home.0.join("plugins/probe/plugin.json");
+    let update = |hint: Value| {
+        let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        manifest["extensions"]["local.rmt.workbench"]["tools"]["worker/first"] = hint;
+        fs::write(&path, manifest.to_string()).unwrap();
+        registry.reload(None).unwrap();
+        toggle_probe(&registry, true);
+    };
+    let first = || {
+        registry
+            .macro_entries()
+            .into_iter()
+            .find(|e| e.spec["plugin"] == "probe" && e.spec["rawName"] == "first")
+            .unwrap()
+            .spec
+    };
+    let visible = first();
+    assert_eq!(visible["macro"]["macro"], true);
+    let accepts = |key: &str| {
+        let step = json!({"kind":"tool","id":"saved","plugin":"probe","server":visible["server"],
+            "rawName":"first","args":{},"definition":visible[key]});
+        crate::macro_engine::Engine::new(&json!([step]), registry.macro_entries()).is_ok()
+    };
+    update(json!({"macro":false}));
+    let hidden = first();
+    assert!(hidden.get("macro").is_none());
+    assert_eq!(visible["definition"], hidden["definition"]);
+    for key in ["macroDefinition", "equivalentMacroDefinition"] {
+        assert!(visible[key].is_string());
+        assert_eq!(visible[key], hidden[key]);
+        assert!(accepts(key));
+    }
+    update(json!({"macro":true,"refreshWindows":true}));
+    assert!(!accepts("macroDefinition"));
+    assert!(!accepts("equivalentMacroDefinition"));
+    registry.shutdown();
+}
+
+#[test]
 fn presentation_update_preserves_macro_binding_but_not_tool_approval() {
     let (home, registry) = fixture_with_script(
         json!({"instance":"shared"}),
@@ -224,6 +323,7 @@ fn presentation_update_preserves_macro_binding_but_not_tool_approval() {
           if(method==='initialize')result={protocolVersion:'2025-11-25',capabilities:{tools:{}},serverInfo:{name:'probe',version:'1'}}
           if(method==='tools/list')result.tools=['first','second'].map(name=>({
             name,title:changed('rename')?'renamed':name,
+            annotations:{readOnlyHint:name==='second',openWorldHint:false,destructiveHint:name==='first'&&changed('destructive')},
             inputSchema:{type:'object',properties:{id:{type:changed('schema')?'number':'string'}}}
           }))
           if(method==='tools/call')result={content:[],structuredContent:host}
@@ -250,6 +350,12 @@ fn presentation_update_preserves_macro_binding_but_not_tool_approval() {
     let saved = &first.spec["macroDefinition"];
     assert!(saved.as_str().unwrap().starts_with("v2:"));
     assert!(allow(saved).is_err());
+    assert!(first.spec.get("legacyDefinition").is_none());
+    let local_read = &run(&registry)[1].spec;
+    assert!(super::current_definition(
+        local_read,
+        local_read["legacyDefinition"].as_str().unwrap()
+    ));
     allow(&first.spec["definition"]).unwrap();
     assert_eq!(run(&registry)[0].spec["approval"], false);
     let change = |key: &str| {
@@ -263,6 +369,38 @@ fn presentation_update_preserves_macro_binding_but_not_tool_approval() {
     assert_eq!(renamed["approval"], true);
     assert_eq!(renamed["macroDefinition"], *saved);
     assert!(allow(&first.spec["definition"]).is_err());
+    allow(&renamed["definition"]).unwrap();
+    let approved = run(&registry)[0].spec.clone();
+    let changed = change("destructive");
+    // Reconstruct the v1 catalog before policy decoration. Its hash is the
+    // same across these two writes, so neither can prove the original risk.
+    let v1 = |spec: &Value| {
+        let mut raw = spec.clone();
+        for key in [
+            "definition",
+            "macroDefinition",
+            "equivalentMacroDefinition",
+            "grantId",
+            "policy",
+            "blocked",
+            "argumentKiB",
+        ] {
+            raw.as_object_mut().unwrap().remove(key);
+        }
+        crate::plugins::digest(&serde_json::to_vec(&raw).unwrap())
+    };
+    let old = v1(&renamed);
+    assert_eq!(old, v1(&changed));
+    assert!(allow(&json!(old)).is_err());
+    for spec in [&renamed, &changed] {
+        assert!(spec.get("legacyDefinition").is_none());
+        assert!(!super::current_definition(spec, &old));
+    }
+    assert_ne!(changed["definition"], approved["definition"]);
+    assert_ne!(changed["grantId"], approved["grantId"]);
+    assert_eq!(changed["approval"], true);
+    assert!(allow(&approved["definition"]).is_err());
+    assert_ne!(changed["macroDefinition"], *saved);
     assert_ne!(change("schema")["macroDefinition"], *saved);
     registry.shutdown();
 }
@@ -373,13 +511,25 @@ fn session_preview_times_out_without_replaying_a_frame_or_retaining_the_service(
 }
 
 fn start(tool: Entry, args: Value) -> (Arc<AtomicBool>, Reply) {
+    start_traced(tool, args, "", "")
+}
+
+fn start_traced(
+    tool: Entry,
+    args: Value,
+    trace: &'static str,
+    owner: &'static str,
+) -> (Arc<AtomicBool>, Reply) {
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
     let (started, starting) = mpsc::sync_channel(0);
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         started.send(()).unwrap();
-        let result = tool.call(args.as_object().unwrap().clone(), &flag);
+        let _owner = crate::trace::enter_macro(owner);
+        let result = crate::trace::with(trace, || {
+            tool.call(args.as_object().unwrap().clone(), &flag)
+        });
         drop(tool);
         let _ = tx.send(result.map_err(String::from));
     });
@@ -410,6 +560,81 @@ fn cancel_queued(tool: Entry) {
             .unwrap_err()
             .contains("取消")
     );
+}
+
+#[test]
+fn direct_plugin_dispatch_checks_the_complete_utf8_object_before_sending() {
+    // Even a plugin using a bundled tool's raw name must keep the external
+    // limit. Direct callers (recording review and repair) pass a context map.
+    let script =
+        include_str!("../../conformance/fixtures/instances.mjs").replace("'first'", "'write_file'");
+    let (_home, registry) = fixture_with_script(json!({"instance":"shared"}), &script);
+    let tool = run(&registry)
+        .into_iter()
+        .find(|e| e.spec["rawName"] == "write_file")
+        .unwrap();
+    let stop = AtomicBool::new(false);
+    let mut text = "录制\n\"".repeat(1024);
+    let context = |s: &str| json!({"context":{"events":[{"label":s}]}});
+    text.push_str(&"x".repeat(16 * 1024 - context(&text).to_string().len()));
+    let invoke = |s: &str| tool.call(context(s).as_object().unwrap().clone(), &stop);
+    assert_eq!(invoke(&text).unwrap()["call"], 1);
+    text.push('x');
+    assert!(invoke(&text).unwrap_err().message().contains("16 KiB"));
+    assert_eq!(
+        call(&tool)["call"],
+        2,
+        "oversized arguments reached the plugin"
+    );
+    registry.shutdown();
+}
+
+#[test]
+fn cancelled_wire_call_keeps_shared_logs_ambiguous_until_its_reply() {
+    for policy in [
+        json!({"instance":"shared","concurrency":2}),
+        json!({"instance":"shared"}),
+    ] {
+        let (_home, registry) = fixture(policy);
+        let entries = run(&registry);
+        let first = call(&entries[0]);
+        let data = Path::new(first["identity"]["data"].as_str().unwrap());
+        let log = registry
+            .active
+            .lock()
+            .unwrap()
+            .servers
+            .iter()
+            .find(|s| s.plugin == "probe")
+            .unwrap()
+            .state()
+            .connection
+            .unwrap()
+            .log
+            .clone();
+        let (cancel, a) = start_traced(entries[0].clone(), json!({"hold":1}), "trace-a", "macro-a");
+        until(|| data.join("entered-1").exists());
+        assert_eq!(log.trace(), ("trace-a".into(), "macro-a".into()));
+        let (_, b) = start_traced(entries[1].clone(), json!({"hold":2}), "trace-b", "macro-b");
+        until(|| data.join("entered-2").exists());
+        assert_eq!(log.trace(), Default::default());
+        cancel.store(true, Ordering::Release);
+        assert_eq!(
+            a.recv_timeout(LIMIT).unwrap().unwrap_err(),
+            crate::tool_executor::CANCELLED
+        );
+        // The caller has stopped, but notifications from either RPC are possible.
+        assert_eq!(log.trace(), Default::default());
+        fs::write(data.join("release-1"), "").unwrap();
+        until(|| log.trace() == ("trace-b".into(), "macro-b".into()));
+        fs::write(data.join("release-2"), "").unwrap();
+        assert_eq!(
+            b.recv_timeout(LIMIT).unwrap().unwrap()["identity"],
+            first["identity"]
+        );
+        assert_eq!(log.trace(), Default::default());
+        registry.shutdown();
+    }
 }
 
 #[test]
@@ -533,6 +758,15 @@ fn disconnect_releases_the_interrupted_slot_without_retiring_the_new_connection(
     let (_home, registry) = fixture(json!({"instance":"shared","concurrency":2}));
     let entries = run(&registry);
     let first = call(&entries[0]);
+    let recorder = || {
+        registry
+            .recording_entries()
+            .into_iter()
+            .find(|e| e.spec["plugin"] == "probe")
+            .unwrap()
+    };
+    let source = recorder();
+    assert_eq!(call(&source)["identity"], first["identity"]);
     let data = Path::new(first["identity"]["data"].as_str().unwrap());
     let (cancel, busy) = start(entries[0].clone(), json!({"hold":1}));
     until(|| data.join("entered-1").exists());
@@ -542,6 +776,11 @@ fn disconnect_releases_the_interrupted_slot_without_retiring_the_new_connection(
     assert!(crash.recv_timeout(LIMIT).unwrap().is_err());
     let next = call(&entries[1]);
     assert_ne!(next["identity"]["instance"], first["identity"]["instance"]);
+    assert_eq!(
+        source.call(Default::default(), &AtomicBool::new(false)),
+        Err(super::CallError::Changed)
+    );
+    assert_eq!(call(&recorder())["call"], 2);
     let (_, a) = start(entries[0].clone(), json!({"hold":2}));
     let (_, b) = start(entries[1].clone(), json!({"hold":3}));
     until(|| data.join("entered-2").exists() && data.join("entered-3").exists());
@@ -858,6 +1097,30 @@ fn only_timeout_is_accepted_from_plugin_metadata_and_external_text_stays_private
 }
 
 #[test]
+fn error_effects_are_explicit_and_separate_from_permission_and_timeout_codes() {
+    use super::{CallError, Effect};
+    use rmcp::model::{CallToolResult, ContentBlock, MetaObject};
+    for (raw, expected) in [
+        (json!("none"), Effect::None),
+        (json!("applied"), Effect::Applied),
+        (json!("unknown"), Effect::Unknown),
+        (json!(false), Effect::Unknown),
+        (json!("allow"), Effect::Unknown),
+    ] {
+        let mut result = CallToolResult::error(vec![ContentBlock::text("private")]);
+        let mut meta = MetaObject::new();
+        meta.0.insert("local.rmt/effect".into(), raw);
+        meta.0
+            .insert("local.rmt/errorCode".into(), json!("timeout"));
+        result.meta = Some(meta);
+        let error = super::decode(result, true, "write", &Default::default()).unwrap_err();
+        assert_eq!(error.code(), "timeout");
+        assert_eq!(error.message(), super::EXTERNAL_FAILURE);
+        assert!(matches!(error,CallError::Reported{effect:Some(effect),..} if effect == expected));
+    }
+}
+
+#[test]
 fn error_hints_only_select_an_exact_manifest_label_and_keep_the_host_code() {
     use rmcp::model::{CallToolResult, ContentBlock, MetaObject};
     let hints = std::collections::BTreeMap::from([("page_failed".into(), "页面出错。".into())]);
@@ -883,10 +1146,17 @@ fn error_hints_only_select_an_exact_manifest_label_and_keep_the_host_code() {
         assert_eq!(error.message(), super::EXTERNAL_FAILURE);
         if key == "page_failed" {
             assert!(
-                matches!(error, super::CallError::PluginHint { display, .. } if display == "插件提示 · 页面出错。")
+                matches!(error, super::CallError::Reported { hint: Some(display), .. } if display == "插件提示 · 页面出错。")
             );
         } else {
-            assert!(matches!(error, super::CallError::Timeout(_)));
+            assert!(matches!(
+                error,
+                super::CallError::Reported {
+                    hint: None,
+                    timeout: true,
+                    ..
+                }
+            ));
         }
     }
 }

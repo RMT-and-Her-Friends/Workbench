@@ -8,7 +8,7 @@ use rmcp::{
     service::RxJsonRpcMessage,
 };
 use serde_json::{Value, json};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub(super) fn label(text: &str, limit: usize) -> String {
     text.chars()
@@ -23,18 +23,16 @@ pub(super) fn label(text: &str, limit: usize) -> String {
 
 pub(super) struct SessionLog {
     identity: Value,
-    calls: Mutex<Vec<(String, String)>>,
+    calls: Mutex<Vec<CallTrace>>,
 }
 
-pub(super) struct Call<'a>(&'a SessionLog, &'a str, String);
+pub(super) type CallTrace = Arc<(String, String)>;
+pub(super) struct Call(Arc<SessionLog>, CallTrace);
 
-impl Drop for Call<'_> {
+impl Drop for Call {
     fn drop(&mut self) {
         let mut calls = self.0.calls.lock().unwrap();
-        if let Some(index) = calls
-            .iter()
-            .position(|(trace, owner)| trace == self.1 && owner == &self.2)
-        {
+        if let Some(index) = calls.iter().position(|call| Arc::ptr_eq(call, &self.1)) {
             calls.swap_remove(index);
         }
     }
@@ -48,20 +46,16 @@ impl SessionLog {
         }
     }
 
-    pub fn calling<'a>(&'a self, trace: &'a str) -> Call<'a> {
-        let owner = crate::trace::macro_id();
-        self.calls
-            .lock()
-            .unwrap()
-            .push((trace.to_owned(), owner.clone()));
-        Call(self, trace, owner)
+    pub fn calling(self: &Arc<Self>, trace: &CallTrace) -> Call {
+        self.calls.lock().unwrap().push(trace.clone());
+        Call(self.clone(), trace.clone())
     }
 
-    fn trace(&self) -> (String, String) {
+    pub(super) fn trace(&self) -> (String, String) {
         // Notifications have no request ID. Never accept a plugin-supplied
         // trace or guess between concurrent callers of a shared service.
         match self.calls.lock().unwrap().as_slice() {
-            [trace] => trace.clone(),
+            [trace] => trace.as_ref().clone(),
             _ => Default::default(),
         }
     }
@@ -154,15 +148,14 @@ mod tests {
 
     #[test]
     fn notifications_only_link_to_an_unambiguous_active_call() {
-        let log = SessionLog::new("probe", "probe/worker", 42);
-        let _scope = crate::trace::enter_macro("macro-a");
+        let log = Arc::new(SessionLog::new("probe", "probe/worker", 42));
         assert_eq!(log.trace().0, "");
-        let first = log.calling("one");
+        let first = log.calling(&Arc::new(("one".into(), "macro-a".into())));
         assert_eq!(log.trace(), ("one".into(), "macro-a".into()));
-        let second = log.calling("two");
+        let second = log.calling(&Arc::new(("two".into(), "macro-b".into())));
         assert_eq!(log.trace().0, "");
         drop(first);
-        assert_eq!(log.trace().0, "two");
+        assert_eq!(log.trace(), ("two".into(), "macro-b".into()));
         drop(second);
         assert_eq!(log.trace().0, "");
     }

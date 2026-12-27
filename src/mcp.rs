@@ -70,14 +70,24 @@ impl Dispatch<'_> {
             return Ok(());
         };
         let version = bundled_input_version.ok_or(CallError::Changed)?;
-        if name != "screen_mouse" || args.get("action").and_then(Value::as_str) != Some("click") {
-            return Err(CallError::Changed);
-        }
-        if !semver::Version::parse(version).is_ok_and(|v| v >= semver::Version::new(0, 2, 1)) {
-            return Err(
-                "请将键鼠插件 rmt-input 更新至 0.2.1 或更高版本，再使用桌面定位点击。".into(),
-            );
-        }
+        let field = |key: &str| args.get(key).and_then(Value::as_str);
+        let window = match name {
+            "click_window" if field("mode") == Some("foreground") => {
+                Some(field("window_id").ok_or(CallError::Changed)?)
+            }
+            "screen_mouse" if field("action") == Some("click") => {
+                if !semver::Version::parse(version)
+                    .is_ok_and(|v| v >= semver::Version::new(0, 2, 1))
+                {
+                    return Err(
+                        "请将键鼠插件 rmt-input 更新至 0.2.1 或更高版本，再使用桌面定位点击。"
+                            .into(),
+                    );
+                }
+                None
+            }
+            _ => return Err(CallError::Changed),
+        };
         // The input slot and foreground lock are held. Only the original
         // read-only locator can run here. It never takes either lock and
         // never asks for approval. Its synchronous entry re-enters our
@@ -87,9 +97,57 @@ impl Dispatch<'_> {
             return Err(CallError::Cancelled);
         }
         check()?;
-        args.insert("_rmt_target".into(), Value::String(stamp));
+        if let Some(id) = window {
+            if id != stamp {
+                return Err(CallError::Changed);
+            }
+        } else {
+            args.insert("_rmt_target".into(), Value::String(stamp));
+        }
         Ok(())
     }
+}
+
+#[test]
+fn window_dispatch_requires_the_original_foreground_binding_and_live_permission() {
+    let stop = AtomicBool::new(false);
+    let dispatch = Dispatch {
+        cancelled: &stop,
+        before_click: Some(&|_| Ok("bound".to_owned())),
+        selector: None,
+    };
+    let original = json!({"window_id":"bound","mode":"foreground","x":4,"y":8});
+    let mut args = original.as_object().unwrap().clone();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let verify = |args: &mut Arguments, policy| {
+            dispatch.prepare_click(Some("0.2.0"), "click_window", args, || policy)
+        };
+        verify(&mut args, Ok(())).unwrap();
+        assert_eq!(json!(args), original);
+        assert_eq!(
+            verify(&mut args, Err(CallError::Changed)),
+            Err(CallError::Changed)
+        );
+        args.insert("window_id".into(), json!("other"));
+        assert_eq!(verify(&mut args, Ok(())), Err(CallError::Changed));
+        args.insert("window_id".into(), json!("bound"));
+        args.insert("mode".into(), json!("background"));
+        assert_eq!(verify(&mut args, Ok(())), Err(CallError::Changed));
+    });
+}
+
+/// Only an affirmative no-effect result permits replay of a write.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Effect {
+    #[default]
+    None,
+    Applied,
+    Unknown,
 }
 
 /// The host alone can invalidate a grant. Never derive this decision from
@@ -98,7 +156,12 @@ impl Dispatch<'_> {
 pub(crate) enum CallError {
     Execution(String),
     Timeout(String),
-    PluginHint { display: String, timeout: bool },
+    Reported {
+        message: String,
+        hint: Option<String>,
+        timeout: bool,
+        effect: Option<Effect>,
+    },
     Changed,
     Cancelled,
 }
@@ -106,8 +169,8 @@ pub(crate) enum CallError {
 impl CallError {
     pub(crate) fn code(&self) -> &'static str {
         match self {
-            Self::Execution(_) | Self::PluginHint { timeout: false, .. } => "execution_error",
-            Self::Timeout(_) | Self::PluginHint { timeout: true, .. } => "timeout",
+            Self::Execution(_) | Self::Reported { timeout: false, .. } => "execution_error",
+            Self::Timeout(_) | Self::Reported { timeout: true, .. } => "timeout",
             Self::Changed => "permission_error",
             Self::Cancelled => "cancelled",
         }
@@ -116,7 +179,7 @@ impl CallError {
     pub(crate) fn message(&self) -> &str {
         match self {
             Self::Execution(m) | Self::Timeout(m) => m,
-            Self::PluginHint { .. } => EXTERNAL_FAILURE,
+            Self::Reported { message, .. } => message,
             Self::Changed => CHANGED,
             Self::Cancelled => crate::tool_executor::CANCELLED,
         }
@@ -194,7 +257,7 @@ fn saved_macro_definition(
         .saved_macro
         .as_ref()?;
     let hints = hints?;
-    (spec["definition"] == policy.current
+    (spec["legacyDefinition"] == policy.current
         && hints.read_only_hint == spec["readOnly"].as_bool()
         && hints.open_world_hint == Some(false)
         && hints.destructive_hint == Some(policy.destructive))
@@ -223,7 +286,7 @@ fn saved_steps_only_accept_an_audited_builtin_definition_pair() {
         .destructive(false)
         .open_world(false);
     let check = |mut spec: Value, external, hints| {
-        spec["definition"] = json!(digest(&spec));
+        spec["legacyDefinition"] = json!(digest(&spec));
         saved_macro_definition(external, &spec, hints).map(|policy| policy.previous.as_str())
     };
     assert_eq!(check(spec.clone(), false, Some(&hints)), Some(old.as_str()));
@@ -289,7 +352,7 @@ impl ClientHandler for Observer {
 }
 struct Connection {
     service: RunningService<RoleClient, Observer>,
-    tracker: Option<CallTracker>,
+    tracker: CallTracker,
     log: Arc<SessionLog>,
     pid: u32,
     generation: u64,
@@ -453,10 +516,7 @@ impl Server {
             .map_err(|_| "启动失败，请检查程序路径。")?;
         let pid = transport.id().ok_or("无法确定服务进程。")?;
         let log = Arc::new(SessionLog::new(&self.plugin, &self.id, pid));
-        let (tracker, pending) = (launch.policy.concurrency.is_some()
-            && launch.policy.instance != Instance::Exclusive)
-            .then(CallTracker::pair)
-            .unzip();
+        let (tracker, pending) = CallTracker::pair();
         let service = Observer {
             changes: AtomicU64::new(0),
             wake: (launch.policy.instance != Instance::Isolated).then(|| self.wake.clone()),
@@ -542,8 +602,9 @@ impl Server {
         if let Some(flow) = self.flows.get(raw) {
             spec["flow"] = flow.clone();
         }
-        // Compute this before applying historical exceptions to the v1 hash.
-        let saved = definition::contract(&spec, hints, self.macro_tools.get(raw));
+        // Both current fingerprints precede historical exceptions to the v1 hash.
+        let approval = definition::approval(&spec, hints);
+        let (saved, equivalent) = definition::contract(&spec, hints, self.macro_tools.get(raw));
         // For the bundled loops this adds a host capability only. Keep the
         // previous tool signature for saved macros. External definitions still
         // include the entire flow declaration in their approval boundary.
@@ -553,7 +614,9 @@ impl Server {
         }
         // Do not invalidate saved window/file searches when the only change
         // was adding the optional desktop source. Grants always use the full spec.
-        let previous = if matches!(group, "ocr" | "vision")
+        let previous = if read_only
+            && local_only
+            && matches!(group, "ocr" | "vision")
             && spec["parameters"]["properties"]["desktop"]["type"] == "boolean"
         {
             let mut old = spec.clone();
@@ -565,7 +628,7 @@ impl Server {
         } else {
             None
         };
-        spec["definition"] = json!(plugins::digest(&serde_json::to_vec(&spec).unwrap()));
+        spec["legacyDefinition"] = json!(plugins::digest(&serde_json::to_vec(&spec).unwrap()));
         if let Some(previous) = previous {
             spec["previousDefinition"] = json!(previous);
         } else if let Some(policy) = saved_macro_definition(self.external, &spec, hints) {
@@ -580,7 +643,15 @@ impl Server {
         if builtin_loop {
             spec["flow"]["loop"] = json!(true);
         }
+        // Also keep older editor clients from migrating unverifiable v1 bindings.
+        if !definition::legacy_compatible(&spec) {
+            spec.as_object_mut().unwrap().remove("legacyDefinition");
+        }
+        spec["definition"] = Value::String(approval);
         spec["macroDefinition"] = Value::String(saved);
+        if let Some(equivalent) = equivalent {
+            spec["equivalentMacroDefinition"] = Value::String(equivalent);
+        }
         // Host policy is presentation metadata, outside both plugin fingerprints.
         if self.external {
             spec["argumentKiB"] = json!(plugins::argument_limit(&name) / 1024);
@@ -740,22 +811,23 @@ impl Server {
         };
         let trace = crate::trace::current();
         let prepare = async {
-            let (permit, busy) = match &endpoint.calls {
-                Some(calls) => timeout(CALL_LIMIT, async {
-                    let permit = calls
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .map_err(|_| CallError::Changed)?;
-                    // Keep an idle-connection retirement from racing refresh
-                    // or a dispatch on a different slot of the same service.
-                    let busy = endpoint.busy.read().await;
-                    Ok::<_, CallError>((Some(permit), Some(busy)))
-                })
-                .await
-                .map_err(|_| CallError::Timeout("等待服务并发空位超时。".into()))??,
-                None => (None, None),
-            };
+            let (permit, busy) = timeout(CALL_LIMIT, async {
+                let permit = match &endpoint.calls {
+                    Some(calls) => Some(
+                        calls
+                            .clone()
+                            .acquire_owned()
+                            .await
+                            .map_err(|_| CallError::Changed)?,
+                    ),
+                    None => None,
+                };
+                // A cancelled call can leave a pending request even without
+                // a concurrency limit. Never retire a busy connection.
+                Ok::<_, CallError>((permit, endpoint.busy.read().await))
+            })
+            .await
+            .map_err(|_| CallError::Timeout("等待服务并发空位超时。".into()))??;
             check()?;
             let snapshot = self.refresh(&endpoint, false, &trace).await?;
             Ok::<_, CallError>((permit, busy, snapshot))
@@ -804,8 +876,14 @@ impl Server {
         } else {
             None
         };
-        // A window may have opened during approval or while waiting for the
-        // service slot. Never replace the approved ID with another match.
+        dispatch.prepare_click(
+            (!self.external && self.id == "input").then_some(session.version.as_str()),
+            name,
+            &mut args,
+            &check,
+        )?;
+        // A window may have opened during approval, queuing or the second
+        // lookup. Never replace the approved ID with another match.
         if let Some(selector) = dispatch.selector {
             if self.external {
                 return Err(CallError::Changed);
@@ -825,11 +903,12 @@ impl Server {
                 return Err("当前平台不支持窗口定位。".into());
             }
         }
-        dispatch.prepare_click(
-            (!self.external && self.id == "input").then_some(session.version.as_str()),
-            name,
-            &mut args,
-            &check,
+        // Recorder and repair plugins can bypass chat's argument preparation.
+        // Check the final object using the host's qualified name, never a raw
+        // plugin name that could inherit a bundled tool's larger allowance.
+        crate::ai_tools::check_argument_size(
+            expected["name"].as_str().ok_or(CallError::Changed)?,
+            &serde_json::to_string(&args).map_err(|_| "工具参数格式不正确。")?,
         )?;
         #[cfg(windows)]
         if foreground.is_some() {
@@ -857,11 +936,7 @@ impl Server {
             endpoint.state.lock().unwrap().preview_definition =
                 expected["definition"].as_str().map(str::to_owned);
         }
-        let call = session.log.calling(&trace);
-        let tracked = session
-            .tracker
-            .as_ref()
-            .map(|tracker| (tracker, tracker.begin(&mut params)));
+        let key = session.tracker.begin(&mut params, trace);
         let result = tokio::select! {
             biased;
             error = &mut stop => Err(error),
@@ -875,10 +950,7 @@ impl Server {
                 .event("warn", "独占工具调用中断，正在关闭服务连接");
             session.service.cancellation_token().cancel();
         }
-        if let (Some((tracker, key)), Some(permit)) = (tracked, permit) {
-            tracker.finish(key, permit, &session, &endpoint);
-        }
-        drop(call);
+        session.tracker.finish(key, permit, &session, &endpoint);
         decode(result?, self.external, name, &self.error_hints)
     }
 }
@@ -894,12 +966,19 @@ fn decode(
         // field can grant, revoke or cancel the user's authorization.
         let meta = |key: &str| result.meta.as_ref()?.0.get(key)?.as_str();
         let timeout = meta("local.rmt/errorCode") == Some("timeout");
-        if external && let Some(hint) = meta("local.rmt/errorHint").and_then(|key| hints.get(key)) {
-            return Err(CallError::PluginHint {
-                display: format!("插件提示 · {hint}"),
-                timeout,
+        let hint = meta("local.rmt/errorHint")
+            .filter(|_| external)
+            .and_then(|key| hints.get(key))
+            .map(|hint| format!("插件提示 · {hint}"));
+        let effect = result
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.0.get("local.rmt/effect"))
+            .map(|value| match value.as_str() {
+                Some("none") => Effect::None,
+                Some("applied") => Effect::Applied,
+                _ => Effect::Unknown,
             });
-        }
         let message = if external {
             EXTERNAL_FAILURE.to_owned()
         } else {
@@ -910,10 +989,11 @@ fn decode(
                 .map(|t| t.text.chars().take(500).collect())
                 .unwrap_or_else(|| "工具执行失败。".into())
         };
-        return Err(if timeout {
-            CallError::Timeout(message)
-        } else {
-            CallError::Execution(message)
+        return Err(CallError::Reported {
+            message,
+            hint,
+            timeout,
+            effect,
         });
     }
     let mut value=result.structured_content.unwrap_or_else(||json!({
@@ -952,6 +1032,15 @@ impl Inventory {
             (server, state)
         })
     }
+}
+
+enum Selection<'a> {
+    Chat,
+    Macro,
+    #[cfg(any(windows, test))]
+    Recording,
+    Monitor(&'a Value, &'a mut Monitor),
+    View(&'a views::Request),
 }
 
 pub struct Registry {
@@ -1117,6 +1206,7 @@ impl Registry {
                 old.retire();
             }
         }
+        catalog.reuse_skills(&active.catalog);
         catalog.log_changes(&active.catalog, &trace);
         active.catalog = catalog;
         active.servers = servers;
@@ -1258,25 +1348,36 @@ impl Registry {
     }
 
     pub fn entries(self: &Arc<Self>) -> Vec<Entry> {
-        self.collect_entries(None, false, None)
+        self.collect_entries(Selection::Chat)
     }
 
     pub fn macro_entries(self: &Arc<Self>) -> Vec<Entry> {
-        self.collect_entries(None, true, None)
+        self.collect_entries(Selection::Macro)
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn recording_entries(self: &Arc<Self>) -> Vec<Entry> {
+        self.collect_entries(Selection::Recording)
     }
 
     // Only offer the selected detector and its optional window resolver. The
     // server binding stays identical to the one used by chat and manual runs.
     pub fn monitor_entries(self: &Arc<Self>, node: &Value, monitor: &mut Monitor) -> Vec<Entry> {
-        self.collect_entries(Some((node, monitor)), false, None)
+        self.collect_entries(Selection::Monitor(node, monitor))
     }
 
-    fn collect_entries(
-        self: &Arc<Self>,
-        mut monitor: Option<(&Value, &mut Monitor)>,
-        include_flows: bool,
-        view: Option<&views::Request>,
-    ) -> Vec<Entry> {
+    fn collect_entries(self: &Arc<Self>, selection: Selection<'_>) -> Vec<Entry> {
+        // Monitors, recorders and manual views must never carry state (in
+        // particular an opaque cursor) into a different shared connection.
+        let pin = !matches!(selection, Selection::Chat | Selection::Macro);
+        let (include_flows, mut monitor, view) = match selection {
+            Selection::Chat => (false, None, None),
+            Selection::Macro => (true, None, None),
+            #[cfg(any(windows, test))]
+            Selection::Recording => (true, None, None),
+            Selection::Monitor(node, monitor) => (false, Some((node, monitor)), None),
+            Selection::View(request) => (false, None, Some(request)),
+        };
         let active = self.active.lock().unwrap();
         let mut entries = vec![];
         let manual = view.is_some();
@@ -1325,7 +1426,7 @@ impl Registry {
                 let connection = state
                     .connection
                     .as_ref()
-                    .filter(|_| monitoring || manual)
+                    .filter(|_| pin)
                     .map(|c| c.generation);
                 if monitoring {
                     spec["connection"] = json!(connection);
@@ -1395,8 +1496,7 @@ impl Registry {
                         if !active.servers.iter().any(|s| Arc::ptr_eq(&server, s))
                             || !server.has_tool(&binding, connection)
                             || current.blocked
-                            || ((current.ask || monitoring || manual)
-                                && current.revision != access.revision)
+                            || ((current.ask || pin) && current.revision != access.revision)
                         {
                             return Err(CallError::Changed);
                         }
@@ -1423,8 +1523,21 @@ impl Registry {
                 continue;
             };
             let skill = Arc::downgrade(skill);
+            let registry = self.clone();
             let invoke = Arc::new(move |_: Arguments, _: Dispatch<'_>| {
-                let body = skill.upgrade().ok_or(CallError::Changed)?.instructions()?;
+                let skill = skill.upgrade().ok_or(CallError::Changed)?;
+                // An in-flight read may keep a retired skill alive.
+                if !registry
+                    .active
+                    .lock()
+                    .unwrap()
+                    .catalog
+                    .skills()
+                    .any(|s| Arc::ptr_eq(s, &skill))
+                {
+                    return Err(CallError::Changed);
+                }
+                let body = skill.instructions()?;
                 Ok(json!({"instructions":body}))
             });
             entries.push(Entry {

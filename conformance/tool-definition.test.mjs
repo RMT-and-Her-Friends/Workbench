@@ -57,11 +57,45 @@ test('saved contracts survive changed display fingerprints without replacing per
   assert.equal(currentDefinition({definition:original.definition},renamed),false)
   assert.equal(currentDefinition(saved,{...renamed,macroDefinition:'v2:new'}),false)
   assert.equal(currentDefinition({definition:'new-full'},renamed),true)
+  const upgraded={...renamed,legacyDefinition:'old-v1',readOnly:true,localOnly:true}
+  assert.equal(currentDefinition({definition:'old-v1'},upgraded),true)
+  assert.equal(savedDefinition(upgraded),'v2:wait')
   for(const macroDefinition of [null,undefined,'']){
     const legacy={...original,macroDefinition}
     assert.equal(savedDefinition(legacy),'full-wait')
     assert.equal(currentDefinition({definition:macroDefinition},legacy),false)
   }
+})
+
+test('migration and execution reject ambiguous v1 writes and accept verified local reads',()=>{
+  const tool={...wait,group:'external',legacyDefinition:'same-v1',localOnly:true,readOnly:false}
+  const node={kind:'tool',plugin:wait.plugin,server:wait.server,rawName:wait.rawName,definition:'same-v1',args:{}}
+  const items=[{kind:'macro',steps:[node]}]
+  for(const spec of [tool,{...tool,readOnly:true,localOnly:false},{...tool,previousDefinition:'old'}]){
+    assert.equal(sameDefinition(node,spec),false)
+    assert.equal(offerDefinition(node,spec),true)
+    const plan=definitionMigration(items,[spec])
+    assert.equal(plan.changes.length,0)
+    assert.equal(plan.issues.length,1)
+  }
+  for(const spec of [{...tool,readOnly:true},{...tool,group:'files',previousDefinition:'old'}]){
+    assert.equal(sameDefinition(node,spec),true)
+    assert.equal(definitionMigration(items,[spec]).changes.length,1)
+  }
+})
+
+test('both empty v2 hint encodings survive visibility changes without accepting a changed contract',()=>{
+  const spec={...wait,equivalentMacroDefinition:'v2:no-picker'}
+  const node={kind:'tool',plugin:wait.plugin,server:wait.server,rawName:wait.rawName,definition:'v2:no-picker',args:{}}
+  const items=[{kind:'macro',steps:[node]}]
+  for(const tool of [spec,{...spec,macro:undefined}]){
+    assert.equal(currentDefinition(node,tool),true)
+    assert.equal(offerDefinition(node,tool),false)
+    const plan=definitionMigration(items,[tool])
+    assert.equal(plan.changes.length,1)
+    assert.equal(plan.changes[0].next,wait.macroDefinition)
+  }
+  assert.equal(currentDefinition(node,{...wait,macroDefinition:'v2:changed'}),false)
 })
 
 test('only audited aliases accept legacy arguments and none opt in to new fields',()=>{
@@ -86,12 +120,29 @@ test('only audited aliases accept legacy arguments and none opt in to new fields
   }
 })
 
+test('external actions without a fingerprint require manual review in packages and migration',()=>{
+  const spec={...wait,group:'external'}
+  const step={kind:'tool',plugin:spec.plugin,server:spec.server,rawName:spec.rawName,args:{}}
+  const items=[{kind:'macro',steps:[step]}]
+  for(const d of [undefined,null,'']){
+    step.definition=d
+    assert.equal(sameDefinition(step,spec),false)
+    assert.equal(offerDefinition(step,spec),true)
+    assert.equal(inspectPackage(items,[spec]).dependencies[0].issue,'定义已变更')
+    assert.equal(definitionMigration(items,[spec]).issues[0].reason,'未记录原定义')
+  }
+  delete step.definition
+  assert.equal(inspectPackage(items,[wait]).dependencies[0].issue,'')
+  step.definition=spec.macroDefinition
+  assert.equal(inspectPackage(items,[spec]).dependencies[0].issue,'')
+})
+
 test('plugin locators require a current definition even in packages with compatible steps',()=>{
   const spec={...prior,group:'external',readOnly:true,localOnly:true,macro:{locator:{space:'screen'}}}
   const locator={type:'plugin',plugin:spec.plugin,server:spec.server,rawName:spec.rawName,args:{}}
   const step={kind:'tool',plugin:spec.plugin,server:spec.server,rawName:spec.rawName,args:{},definition:'old'}
   const target={kind:'target',scope:'desktop',locators:[locator]}
-  const inspect=steps=>inspectPackage([{kind:'macro',steps}],[spec],sameDefinition).dependencies[0].issue
+  const inspect=steps=>inspectPackage([{kind:'macro',steps}],[spec]).dependencies[0].issue
   assert.equal(inspect([step]),'')
   assert.equal(inspect([{...step,definition:undefined,args:{extra:1}}]),'定义已变更')
   for(const definition of [spec.macroDefinition,spec.definition]){

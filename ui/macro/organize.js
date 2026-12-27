@@ -1,5 +1,6 @@
 import {h} from '../dom.js'
 import {windowLabel} from './window.js'
+import {argumentSizeIssue} from './fields.js'
 import {request} from '../protocol.js'
 import {detail} from '../ai/controls.js'
 import {button,validate} from './steps.js'
@@ -128,6 +129,14 @@ export function organizer({list,rows,tools,names,uuid,submit,timeline,hint,inser
     controls.label.hidden=!events.some(e=>e.variants.some(v=>v.source==='control'||v.source==='text'))
     images.label.hidden=!ai||!events.some(e=>rows[e.index-1].frame)
     send.disabled=!valid||!(ai?options?.model:plugin)
+    if(valid&&plugin){
+      const context=contextFor(events,offers,timing,details.input.checked,controls.input.checked)
+      const issue=argumentSizeIssue(plugin,{context})
+      if(issue){
+        send.disabled=true
+        status.textContent=issue+'。请减少勾选项或关闭详情，也可以切换到本地整理。'
+      }
+    }
     send.textContent=ai?'发送并整理':'交给插件整理'
   }
   function show(suggestions,summary){

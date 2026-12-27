@@ -202,6 +202,64 @@ fn failed_boot_returns_to_the_last_confirmed_package_or_builtin() {
     assert!(status(home)["installedVersion"].is_null());
 }
 
+#[cfg(windows)]
+fn lock_package(home: &Path, record: &Record) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(record.path(home))
+        .unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn locked_package_only_falls_back_for_this_launch() {
+    let f = Fixture::new();
+    let home = &f.home;
+    f.install("100.0.1");
+    f.load().ready(home).unwrap();
+    f.install("100.0.2");
+    for pending in [true, false] {
+        let before = status(home);
+        assert_eq!(before["pending"], pending);
+        let state = State::read(home).unwrap();
+        let lock = lock_package(home, state.installed.as_ref().unwrap());
+        let fallback = f.load();
+        assert_eq!(fallback.status()["activeVersion"], "100.0.1");
+        assert!(fallback.status()["warning"].is_string());
+        fallback.ready(home).unwrap();
+        assert_eq!(status(home), before);
+        drop(lock);
+        let latest = f.load();
+        assert_eq!(latest.status()["activeVersion"], "100.0.2");
+        latest.ready(home).unwrap();
+    }
+    assert_eq!(
+        rollback_with(home, Ok(f.key)).unwrap()["installedVersion"],
+        "100.0.1"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_failed_trial_does_not_discard_a_locked_backup() {
+    let f = Fixture::new();
+    let home = &f.home;
+    f.install("100.0.1");
+    f.load().ready(home).unwrap();
+    f.install("100.0.2");
+    let _trial = f.load();
+    let state = State::read(home).unwrap();
+    let lock = lock_package(home, state.previous.as_ref().unwrap());
+    assert_eq!(f.load().status()["builtin"], true);
+    assert_eq!(status(home), state.status());
+    drop(lock);
+    assert_eq!(f.load().status()["activeVersion"], "100.0.1");
+    assert_eq!(status(home)["installedVersion"], "100.0.1");
+    assert!(!state.installed.unwrap().path(home).exists());
+}
+
 #[test]
 fn manual_rollback_verifies_the_previous_snapshot_before_replacing_anything() {
     let f = Fixture::new();

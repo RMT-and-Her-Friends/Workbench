@@ -1,5 +1,5 @@
 //! Foreground-only observations, with a fresh gesture state per window.
-use super::track::Precision;
+use super::track::{Precision, moved};
 use super::{Binding, Content, State};
 mod detail;
 use rmt_window::{PixelContext, Target};
@@ -151,6 +151,7 @@ struct Press {
     x: i32,
     y: i32,
     time: u32,
+    dragged: bool,
 }
 
 #[derive(Default)]
@@ -163,6 +164,10 @@ type Action = (&'static str, Value);
 
 impl Mouse {
     fn update(&mut self, (x, y): (i32, i32), flags: u32, delta: i32, time: u32) -> Option<Action> {
+        // Observe every packet even when free movement or drags are filtered out.
+        if let Some(press) = &mut self.press {
+            press.dragged |= moved((press.x, press.y), (x, y));
+        }
         for (button, down, up) in [
             ("left", RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP),
             (
@@ -180,7 +185,13 @@ impl Mouse {
                 if self.press.take().is_some() || flags & up != 0 {
                     return None;
                 }
-                self.press = Some(Press { button, x, y, time });
+                self.press = Some(Press {
+                    button,
+                    x,
+                    y,
+                    time,
+                    dragged: false,
+                });
                 return Some(("pointer_down", json!({"x":x,"y":y,"button":button})));
             }
             if flags & up != 0 {
@@ -189,7 +200,7 @@ impl Mouse {
                     return None;
                 }
                 let ms = time.wrapping_sub(start.time).min(5000);
-                if x.abs_diff(start.x) >= 4 || y.abs_diff(start.y) >= 4 {
+                if moved((start.x, start.y), (x, y)) {
                     return Some((
                         "drag_mouse",
                         json!({
@@ -197,6 +208,10 @@ impl Mouse {
                             "button":button,"duration_ms":ms.max(1)
                         }),
                     ));
+                }
+                if start.dragged {
+                    // A straight line back to the same point would replay as a click.
+                    return Some(("pointer_cancel", Value::Null));
                 }
                 return Some((
                     "click_window",
@@ -570,7 +585,7 @@ pub(super) fn watch(
                 }
                 if let Some((name, args)) = mouse.update(point, flags, delta, msg.time) {
                     let selected = match name {
-                        "pointer_down" => content.click || content.drag,
+                        "pointer_down" | "pointer_cancel" => content.click || content.drag,
                         "click_window" => content.click,
                         "drag_mouse" => content.drag,
                         "scroll_mouse" => content.wheel,
@@ -797,6 +812,30 @@ mod tests {
                 .update(point, RI_MOUSE_MIDDLE_BUTTON_UP, 0, 7020)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn smart_recording_never_turns_a_returning_drag_into_a_click() {
+        for far in [(-76, 90), (-80, 86)] {
+            let mut mouse = Mouse::default();
+            let origin = (-80, 90);
+            mouse.update(origin, RI_MOUSE_LEFT_BUTTON_DOWN, 0, 0);
+            assert!(mouse.update(far, 0, 0, 15).is_none());
+            assert!(mouse.update(origin, 0, 0, 20).is_none());
+            assert_eq!(
+                mouse.update((-79, 89), RI_MOUSE_LEFT_BUTTON_UP, 0, 30),
+                Some(("pointer_cancel", Value::Null))
+            );
+            mouse.update(origin, RI_MOUSE_LEFT_BUTTON_DOWN, 0, 31);
+            assert!(mouse.update((-77, 93), 0, 0, 32).is_none());
+            assert_eq!(
+                mouse
+                    .update(origin, RI_MOUSE_LEFT_BUTTON_UP, 0, 33)
+                    .unwrap()
+                    .0,
+                "click_window"
+            );
+        }
     }
 
     #[test]

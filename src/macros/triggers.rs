@@ -146,7 +146,7 @@ pub(super) fn bindings(lib: &Value) -> Result<Vec<Binding>, String> {
     Ok(result)
 }
 
-fn runtime_limit(rule: &Value) -> Result<Option<u64>, String> {
+pub(super) fn runtime_limit(rule: &Value) -> Result<Option<u64>, String> {
     rule.get("maxRunSeconds")
         .map(|value| {
             value

@@ -13,6 +13,20 @@ use std::{
 const LOCAL: &str = "http://127.0.0.1:11434/v1";
 const SETTINGS_LIMIT: usize = 128 * 1024;
 const CHAT_LIMIT: usize = 32 * 1024 * 1024;
+pub(crate) const STEP_INPUT_LIMIT: usize = 16 * 1024;
+const NOTICE_LIMIT: usize = 4096;
+
+// Bound host-generated summaries before they enter the WebView's chat copy.
+// The approval subject and tool arguments must never be silently truncated.
+pub(crate) fn bound_notice(notice: &mut Value) {
+    if let Value::String(text) = notice
+        && text.len() > NOTICE_LIMIT
+    {
+        text.truncate(text.floor_char_boundary(NOTICE_LIMIT - '…'.len_utf8()));
+        text.push('…');
+    }
+}
+
 const BAD_SETTINGS: &str =
     "无法读取模型设置，请备份并移走数据目录下的 ai/settings.json 后重新设置。";
 const BAD_KEY: &str =
@@ -301,8 +315,12 @@ fn valid_steps(value: &Value) -> bool {
                         && n.bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
                 })
-                && step["input"].as_str().is_some_and(|s| s.len() <= 16 * 1024)
-                && step["output"].as_str().is_some_and(|s| s.len() <= 4096)
+                && step["input"]
+                    .as_str()
+                    .is_some_and(|s| s.len() <= STEP_INPUT_LIMIT)
+                && step["output"]
+                    .as_str()
+                    .is_some_and(|s| s.len() <= NOTICE_LIMIT)
                 && matches!(
                     step["state"].as_str(),
                     Some(
@@ -338,7 +356,7 @@ fn valid_message(message: &Value) -> bool {
                 .is_none_or(|m| m.as_str().is_some_and(valid_model))
                 && fields
                     .get("error")
-                    .is_none_or(|e| e.as_str().is_some_and(|s| s.len() <= 4096))
+                    .is_none_or(|e| e.as_str().is_some_and(|s| s.len() <= NOTICE_LIMIT))
                 && fields.get("steps").is_none_or(valid_steps)
                 && fields.get("status").is_none_or(|s| {
                     matches!(s.as_str(), Some("streaming" | "stopped" | "error" | "done"))
@@ -461,6 +479,21 @@ mod tests {
             {"role": "user", "content": "你好"},
             {"role": "assistant", "content": "", "status": "error", "model": "local", "error": "已离线"}
         ]})
+    }
+
+    #[test]
+    fn bounded_notices_and_exact_approval_subject_fit_chat_history() {
+        let mut notice = json!("字".repeat(2000));
+        bound_notice(&mut notice);
+        assert!(notice.as_str().unwrap().ends_with('…'));
+        let mut chat = chat(A, 1);
+        let reply = &mut chat["messages"][1];
+        reply["error"] = notice.clone();
+        reply["steps"] = json!([{"round":1,"seq":1,"name":"write_file","state":"error",
+            "input":"x".repeat(STEP_INPUT_LIMIT),"output":notice}]);
+        assert!(valid_chat(&chat, A));
+        chat["messages"][1]["steps"][0]["input"] = json!("x".repeat(STEP_INPUT_LIMIT + 1));
+        assert!(!valid_chat(&chat, A));
     }
 
     #[test]

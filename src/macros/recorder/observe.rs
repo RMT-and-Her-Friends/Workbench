@@ -2,6 +2,7 @@
 //! session. The registry rechecks permissions on every call. No samples are
 //! passed to the model or to event providers.
 use super::{Data, Entry, Snapshot, State, draft};
+use crate::mcp::CallError;
 use base64::prelude::*;
 use serde_json::{Value, json};
 use std::{
@@ -201,6 +202,14 @@ pub(super) fn poll(state: &State, source: &Entry) {
         next = Instant::now() + interval;
         let args = serde_json::Map::from_iter([("cursor".into(), json!(cursor))]);
         let result = source.call(args, &state.stop);
+        if matches!(result, Err(CallError::Changed)) {
+            // The recording entry pins the issuing connection. A new focus
+            // or pause epoch cannot restore that binding.
+            state
+                .data()
+                .warn("插件事件源连接或权限已变化，已停止使用该来源。请重新开始录制。");
+            break;
+        }
         if source_epoch(state, &state.data()) != Some(epoch) {
             generation = None;
             continue;
@@ -268,12 +277,91 @@ mod tests {
     }
 
     #[test]
+    fn desktop_capture_keeps_a_cross_window_gesture_but_not_a_paused_one() {
+        let tools = ["screen_mouse", "screen_track"].map(|name| Entry {
+            spec: json!({"group":"input","rawName":name,"definition":"test"}),
+            invoke: Arc::new(|_, _| panic!("recording must not execute actions")),
+            remember: None,
+        });
+        for (name, args) in [
+            (
+                "drag_mouse",
+                json!({"from_x":-1,"from_y":10,"to_x":100,"to_y":12,"button":"left","duration_ms":100}),
+            ),
+            (
+                "screen_track",
+                json!({"events":[
+                {"action":"button_down","at_ms":0,"button":"left","x":-1,"y":10},
+                {"action":"move","at_ms":50,"x":40,"y":2},
+                {"action":"button_up","at_ms":100,"button":"left","x":100,"y":12}]}),
+            ),
+        ] {
+            let state = recorder(true, tools.to_vec());
+            let mut capture = state.capture();
+            assert!(capture("pointer_down", Value::Null));
+            state.lost_focus();
+            state.data().push(
+                json!({"variants":[{"source":"window"}],"selected":true}),
+                0,
+                0,
+                None,
+            );
+            assert!(capture(name, args.clone()));
+            assert!(capture("pointer_down", Value::Null));
+            state.pause(true);
+            state.pause(false);
+            assert!(capture(name, args.clone()));
+            let draft = state.data().draft();
+            let events = draft["events"].as_array().unwrap();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0]["variants"][0]["source"], "screen");
+            assert_eq!(events[0]["selected"], false);
+            assert_eq!(events[1]["variants"][0]["source"], "window");
+            if name == "screen_track" {
+                assert_eq!(events[0]["variants"][0]["step"]["args"], args);
+            }
+        }
+    }
+
+    #[test]
     fn window_sources_require_a_foreground_binding() {
         let state = recorder(false, vec![]);
         assert_eq!(source_epoch(&state, &state.data()), None);
         state.lost_focus();
         assert_eq!(state.data().generation, 1);
         assert_eq!(source_epoch(&state, &state.data()), None);
+    }
+
+    #[test]
+    fn a_changed_event_source_stops_even_across_a_pause() {
+        let state = Arc::new(recorder(true, vec![]));
+        let source = Entry {
+            spec: json!({"macro":{"recording":{"interval":200}}}),
+            invoke: Arc::new({
+                let state = state.clone();
+                let calls = AtomicUsize::new(0);
+                move |args, _| match calls.fetch_add(1, Ordering::Relaxed) {
+                    0 => {
+                        assert_eq!(args["cursor"], "");
+                        Ok(json!({"cursor":"first-connection"}))
+                    }
+                    1 => {
+                        assert_eq!(args["cursor"], "first-connection");
+                        state.pause(true);
+                        state.pause(false);
+                        Err(CallError::Changed)
+                    }
+                    _ => panic!("a stale source must not be retried"),
+                }
+            }),
+            remember: None,
+        };
+        poll(&state, &source);
+        assert!(state.running());
+        let data = state.data();
+        assert!(data.events.is_empty());
+        assert_eq!(data.warnings.len(), 1);
+        assert!(data.warnings[0].contains("连接或权限已变化"));
     }
 
     #[test]

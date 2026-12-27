@@ -2,7 +2,7 @@
 use crate::{MAX_TEXT, TOO_LONG, read::read_text};
 use rmt_local_path::{
     ACCESS, BAD_PATH, open_path,
-    save::{CREATE_ERROR, lock_source, save},
+    save::{CREATE_ERROR, SaveError, lock_source, save},
     validate_mutation,
 };
 use serde_json::{Value, json};
@@ -23,7 +23,7 @@ pub(super) fn validate_destination(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn create(path: &Path, text: &str, cancelled: &AtomicBool) -> Result<Value, String> {
+pub(super) fn create(path: &Path, text: &str, cancelled: &AtomicBool) -> Result<Value, SaveError> {
     let _parents = open_path(path.parent().ok_or(BAD_PATH)?, true, cancelled)?;
     // Refuse occupied paths, including dangling links. Publication
     // still enforces no-replace if a target appears after this check.
@@ -39,12 +39,12 @@ pub(super) fn edit(
     old: &str,
     new: &str,
     cancelled: &AtomicBool,
-) -> Result<Value, String> {
+) -> Result<Value, SaveError> {
     let bytes = update(path, cancelled, |before| replace_unique(before, old, new))?;
     Ok(json!({"replacements":1,"bytes":bytes}))
 }
 
-pub(super) fn append(path: &Path, text: &str, cancelled: &AtomicBool) -> Result<Value, String> {
+pub(super) fn append(path: &Path, text: &str, cancelled: &AtomicBool) -> Result<Value, SaveError> {
     let bytes = update(path, cancelled, |before| {
         if before.len() + text.len() > MAX_TEXT {
             return Err(TOO_LONG.into());
@@ -58,7 +58,7 @@ fn update(
     path: &Path,
     cancelled: &AtomicBool,
     change: impl FnOnce(&str) -> Result<String, String>,
-) -> Result<usize, String> {
+) -> Result<usize, SaveError> {
     let mut handles = open_path(path, false, cancelled)?;
     let source = lock_source(path, handles.pop().ok_or(ACCESS)?)?;
     let before = read_text(&source, cancelled)?;
@@ -103,7 +103,7 @@ mod tests {
             let source = lock_source(&path, pinned).unwrap();
             assert_eq!(
                 save(&path, b"after", Some((&source, b"stale")), &cancel).unwrap_err(),
-                CONFLICT
+                SaveError::Unchanged(CONFLICT.into())
             );
             assert!(
                 call(
@@ -116,7 +116,7 @@ mod tests {
             fs::write(&path, b"before").unwrap();
             assert_eq!(
                 save(&path, b"after", Some((&source, b"before")), &cancel).unwrap_err(),
-                CONFLICT
+                SaveError::Unchanged(CONFLICT.into())
             );
             drop(source);
             assert_eq!(fs::read_to_string(&path).unwrap(), "before");

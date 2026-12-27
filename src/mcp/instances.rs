@@ -1,6 +1,9 @@
 //! One service binding per caller. All tools in the same invocation of the
 //! macro engine or agent share it. Entries do not keep retired services alive.
-use super::{CallError, Connection, Server, State, logging::SessionLog};
+use super::{
+    CallError, Connection, Server, State,
+    logging::{Call, CallTrace, SessionLog},
+};
 use crate::plugins::{Instance, ServicePolicy};
 use rmcp::{
     RoleClient,
@@ -44,16 +47,19 @@ impl Endpoint {
 // rmcp's high-level call_tool handles multi-round replies, but hides the
 // request ID and stops waiting on cancellation. Pass a local key to our
 // transport only. It removes the key before writing to the plugin and binds
-// the slot to the actual JSON-RPC ID for each round.
+// the slot and log attribution to the actual JSON-RPC ID for each round.
 const CALL_KEY: &str = "local.rmt/internalCall";
-type ActiveCalls = HashMap<u64, Option<oneshot::Receiver<()>>>;
+struct ActiveCall {
+    trace: CallTrace,
+    reply: Option<oneshot::Receiver<()>>,
+}
 
 #[derive(Clone, Default)]
-pub(super) struct CallTracker(Arc<Mutex<ActiveCalls>>);
+pub(super) struct CallTracker(Arc<Mutex<HashMap<u64, ActiveCall>>>);
 
 pub(super) struct PendingCalls {
     tracker: CallTracker,
-    calls: HashMap<RequestId, oneshot::Sender<()>>,
+    calls: HashMap<RequestId, (oneshot::Sender<()>, Call)>,
 }
 
 impl CallTracker {
@@ -68,34 +74,45 @@ impl CallTracker {
         )
     }
 
-    pub fn begin(&self, params: &mut CallToolRequestParams) -> u64 {
+    pub fn begin(&self, params: &mut CallToolRequestParams, trace: String) -> u64 {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let key = NEXT.fetch_add(1, Ordering::Relaxed);
         params
             .meta
             .get_or_insert_default()
             .insert(CALL_KEY.into(), key.into());
-        self.0.lock().unwrap().insert(key, None);
+        // Transport callbacks run on a different thread. Capture both IDs
+        // from the dispatching task, never from plugin-supplied metadata.
+        self.0.lock().unwrap().insert(
+            key,
+            ActiveCall {
+                trace: Arc::new((trace, crate::trace::macro_id())),
+                reply: None,
+            },
+        );
         key
     }
 
     fn take_pending(&self, key: u64) -> Option<oneshot::Receiver<()>> {
         // Removal and prepare() use the same lock. If cancelled before the
         // transport claims it, this key can never be sent later.
-        let mut reply = self.0.lock().unwrap().remove(&key).flatten()?;
+        let mut reply = self.0.lock().unwrap().remove(&key)?.reply?;
         (reply.try_recv() == Err(oneshot::error::TryRecvError::Empty)).then_some(reply)
     }
 
     pub fn finish(
         &self,
         key: u64,
-        permit: OwnedSemaphorePermit,
+        permit: Option<OwnedSemaphorePermit>,
         session: &Arc<Connection>,
         endpoint: &Arc<Endpoint>,
     ) {
         let Some(reply) = self.take_pending(key) else {
             return;
         };
+        if session.closed() {
+            return;
+        }
         let endpoint = Arc::downgrade(endpoint);
         let session = Arc::downgrade(session);
         tokio::spawn(async move {
@@ -122,7 +139,11 @@ impl CallTracker {
 }
 
 impl PendingCalls {
-    fn prepare(&mut self, message: &mut TxJsonRpcMessage<RoleClient>) -> bool {
+    fn prepare(
+        &mut self,
+        message: &mut TxJsonRpcMessage<RoleClient>,
+        log: &Arc<SessionLog>,
+    ) -> bool {
         if let JsonRpcMessage::Request(r) = message
             && let ClientRequest::CallToolRequest(call) = &mut r.request
         {
@@ -140,8 +161,11 @@ impl PendingCalls {
                 return false;
             };
             let (done, reply) = oneshot::channel();
-            *slot = Some(reply);
-            self.calls.insert(r.id.clone(), done);
+            slot.reply = Some(reply);
+            // Hold the log guard in the transport, even when a caller stops
+            // waiting. Drop it in wire order on response, error or disconnect.
+            self.calls
+                .insert(r.id.clone(), (done, log.calling(&slot.trace)));
         }
         true
     }
@@ -172,21 +196,23 @@ fn only_the_active_wire_request_can_release_a_slot() {
             .meta
             .get_or_insert_default()
             .insert("progressToken".into(), json!(id));
-        let key = tracker.begin(&mut params);
+        let key = tracker.begin(&mut params, format!("trace-{id}"));
         let request = ClientRequest::CallToolRequest(CallToolRequest::new(params));
         (
             key,
             TxJsonRpcMessage::<RoleClient>::request(request, RequestId::Number(id)),
         )
     };
+    let log = Arc::new(SessionLog::new("probe", "probe/worker", 42));
     let (unsent, mut stale) = request(1);
     assert!(tracker.take_pending(unsent).is_none());
-    assert!(!pending.prepare(&mut stale));
+    assert!(!pending.prepare(&mut stale, &log));
 
     let (first, mut a) = request(2);
     let (second, mut b) = request(3);
-    assert!(pending.prepare(&mut a));
-    assert!(pending.prepare(&mut b));
+    assert!(pending.prepare(&mut a, &log));
+    assert!(pending.prepare(&mut b, &log));
+    assert_eq!(log.trace(), Default::default());
     assert_eq!(
         serde_json::to_value(a).unwrap()["params"],
         json!({"name":"probe","_meta":{"progressToken":2}})
@@ -201,6 +227,7 @@ fn only_the_active_wire_request_can_release_a_slot() {
     assert!(tracker.take_pending(second).is_none());
     let mut waiting = tracker.take_pending(first).unwrap();
     assert_eq!(waiting.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(log.trace().0, "trace-2");
     pending.received(
         &serde_json::from_value(json!({
             "jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"failed"}
@@ -208,7 +235,16 @@ fn only_the_active_wire_request_can_release_a_slot() {
         .unwrap(),
     );
     assert_eq!(waiting.try_recv(), Err(TryRecvError::Closed));
+    assert_eq!(log.trace(), Default::default());
     assert!(pending.calls.is_empty());
+
+    let (third, mut c) = request(4);
+    assert!(pending.prepare(&mut c, &log));
+    let mut waiting = tracker.take_pending(third).unwrap();
+    assert_eq!(log.trace().0, "trace-4");
+    drop(pending);
+    assert_eq!(waiting.try_recv(), Err(TryRecvError::Closed));
+    assert_eq!(log.trace(), Default::default());
 }
 
 // Keep internal identifiers out of the namespace accepted by the UI, even
@@ -316,7 +352,7 @@ impl Monitor {
 // while the child is still exiting, and an old snapshot may outlive the child.
 struct Child {
     transport: TokioChildProcess,
-    pending: Option<PendingCalls>,
+    pending: PendingCalls,
     log: Arc<SessionLog>,
     _data: InstanceData,
     slot: Option<OwnedSemaphorePermit>,
@@ -332,7 +368,7 @@ impl ManagedChild {
         slot: Option<OwnedSemaphorePermit>,
         closing: watch::Receiver<bool>,
         log: Arc<SessionLog>,
-        pending: Option<PendingCalls>,
+        pending: PendingCalls,
     ) -> Self {
         Self(Some(Child {
             transport,
@@ -353,10 +389,7 @@ impl Transport<RoleClient> for ManagedChild {
         mut item: TxJsonRpcMessage<RoleClient>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
         let child = self.0.as_mut().unwrap();
-        let ready = child
-            .pending
-            .as_mut()
-            .is_none_or(|pending| pending.prepare(&mut item));
+        let ready = child.pending.prepare(&mut item, &child.log);
         let send = ready.then(|| child.transport.send(item));
         async move { send.ok_or(std::io::ErrorKind::Interrupted)?.await }
     }
@@ -369,9 +402,7 @@ impl Transport<RoleClient> for ManagedChild {
             message = child.transport.receive() => {
                 match &message {
                     Some(message) => {
-                        if let Some(pending) = &mut child.pending {
-                            pending.received(message);
-                        }
+                        child.pending.received(message);
                         child.log.observe(message);
                     }
                     None => child.log.event("warn", "MCP 服务连接断开"),

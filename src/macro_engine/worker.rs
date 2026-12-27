@@ -228,7 +228,7 @@ impl Engine {
                     }
                     let reply = run.dispatch(node, data);
                     if let Err(error) = &reply
-                        && error.fatal
+                        && error.is_fatal()
                     {
                         return Err(error.message.clone());
                     }
@@ -255,5 +255,31 @@ impl Engine {
             watcher.join().map_err(|_| FAILED)??;
             result.map_err(|error| run.child_error(error))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::Effect;
+    use serde_json::json;
+
+    #[test]
+    fn worker_replies_keep_recoverable_error_metadata_even_for_cancellation_text() {
+        for code in ["execution_error", "timeout"] {
+            let fault = Fault::tool(&json!({"code":code,"error":"已取消","effect":"applied"}));
+            assert!(!fault.is_fatal());
+            let mut pipe = Vec::new();
+            send(&mut pipe, &(Duration::ZERO, Err::<Value, _>(&fault))).unwrap();
+            let (_, result): (Duration, Result<Value, Fault>) =
+                receive(&mut pipe.as_slice()).unwrap();
+            let decoded = result.unwrap_err();
+            assert!(!decoded.is_fatal());
+            assert_eq!(decoded.effect, Effect::Applied);
+            assert_eq!(json!(decoded), json!(fault));
+        }
+        for code in ["denied", "permission_error", "cancelled"] {
+            assert!(Fault::tool(&json!({"code":code,"error":"其他消息"})).is_fatal());
+        }
     }
 }

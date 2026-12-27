@@ -2,17 +2,11 @@ import {definitionIssue} from './action.js'
 import {predicateIssue} from './predicate.js'
 import {targetIssue} from './target.js'
 import {branches,hasExecutable,loopBody,references} from './action-links.js'
-import {isolateShared} from './variable-links.js'
+import {bindingRoot,isolateShared,resultShadows,scoped} from './variable-links.js'
 export {branches,references,portableSteps,definition}
 
 const object=v=>!!v&&typeof v==='object'&&!Array.isArray(v)
 const text=v=>typeof v==='string'&&!!v.trim()
-const scoped=n=>({local:'局部',macro:'宏',shared:'共享'})[n.scope]+'.'+n.name
-function root(path){
-  if(!text(path)||path.split('.').some(k=>!k.trim()))throw new Error('请先修正变量路径。')
-  const parts=path.split('.')
-  return parts.length>1&&['参数','局部','宏','共享'].includes(parts[0])?parts.slice(0,2).join('.'):parts[0]
-}
 
 // Inline arguments and saveAs belong to the caller. Its body is a separate
 // macro, even when the block itself is nested in a loop or another block.
@@ -30,19 +24,22 @@ function selectionScope(list,scope,nodes=scope.steps){
 // Locate by array identity. Ordinary results can pass out of an if, but a
 // loop turn or try/catch phase retains only writes to macro-scoped variables.
 function selectionContext(item,list,start,count,isLoop){
-  const needed=new Set(),outsideWrites=new Set(),reserved=new Set()
+  const needed=new Set(),outsideWrites=new Set()
   const available=new Set(),deleted=new Set()
   const end=start+count
   let repeated=false
-  function read(path,ordinary,local){
+  function read(path,ordinary,local,outputs){
     if(!text(path))return
-    const key=root(path)
+    const key=bindingRoot(path,outputs)
+    // A conditional result may hide a scoped variable on just one path.
+    // Preserve both dependencies until we can check the selected writes.
+    const label=path.split('.',1)[0]
+    if(ordinary&&outputs?.get(label)===false)needed.add(label)
     if(key.startsWith('宏.')||(key.startsWith('局部.')?local:ordinary))needed.add(key)
   }
   function scan(nodes,after=false,local=false,inLoop=false){
     if(nodes===list)repeated=inLoop
     for(const [index,n] of nodes.entries()){
-      for(const name of [n.saveAs,n.itemAs])if(['参数','局部','宏','共享'].includes(name))reserved.add(name)
       if(nodes===list&&index>=start&&index<end){
         after=local=true
         continue
@@ -54,18 +51,17 @@ function selectionContext(item,list,start,count,isLoop){
         local=inside.local
         continue
       }
-      const see=path=>read(path,after,local)
-      references(n,see)
+      references(n,path=>read(path,after,local,shadows.get(n)))
       if(n.kind==='inline')continue
       if(n.kind==='variable'){
-        if(n.op!=='set')see(scoped(n))
+        if(n.op!=='set')read(scoped(n),after,local)
         if(n.op!=='read')outsideWrites.add(scoped(n))
         if(n.op==='delete')deleted.add(scoped(n))
       }
       let escapes=false
       for(const [key,branch] of Object.entries(branches(n))){
         const child=scan(branch,after,local,inLoop||loopBody(n,isLoop))
-        if(n.feedback?.[key])read(n.feedback[key],child.after,child.local)
+        if(n.feedback?.[key])read(n.feedback[key],child.after,child.local,shadows.get(branch))
         if(child.after&&n.kind==='if')escapes=true
       }
       if(escapes)after=true
@@ -74,7 +70,9 @@ function selectionContext(item,list,start,count,isLoop){
   }
   const scope=selectionScope(list,item)
   if(!scope)throw new Error('所选步骤已变更，请重新选择。')
+  const shadows=resultShadows(scope),entry=shadows.get(list[start])??new Map()
   const {after,local}=scan(scope.steps)
+  for(const [key,bound] of entry)if(bound)available.add(key)
   // Declared inputs are always bound (possibly to JSON null). A preceding
   // assignment in this list also runs before entry, barring a later delete.
   for(const p of scope.action?.inputs??[])available.add('参数.'+p.name)
@@ -84,8 +82,8 @@ function selectionContext(item,list,start,count,isLoop){
     if(n.kind==='variable'&&!deleted.has(scoped(n))&&['set','add','subtract','append','read'].includes(n.op))
       available.add(scoped(n))
   }
-  if(scope.action?.output)read(scope.action.output,after,local)
-  return {needed,outsideWrites,reserved,repeated,available}
+  if(scope.action?.output)read(scope.action.output,after,local,shadows.get(scope.action))
+  return {needed,outsideWrites,entry,repeated,available}
 }
 
 export function extractAction({item,list,start,count,name,uuid,isLoop=()=>false}){
@@ -94,7 +92,7 @@ export function extractAction({item,list,start,count,name,uuid,isLoop=()=>false}
     throw new Error('请在同一分支中选择连续步骤。')
   const steps=structuredClone(list.slice(start,start+count))
   if(!hasExecutable(steps))throw new Error('请至少选择一个已启用的动作。')
-  const {needed,outsideWrites,reserved,repeated,available}=selectionContext(item,list,start,count,isLoop)
+  const {needed,outsideWrites,entry,repeated,available}=selectionContext(item,list,start,count,isLoop)
   const inputs=[],bindings=new Map(),initial=new Map()
   function input(key,guarded,optional=false){
     if(!bindings.has(key)){
@@ -118,10 +116,14 @@ export function extractAction({item,list,start,count,name,uuid,isLoop=()=>false}
     if(state.get(key)===false)throw new Error('变量「'+key+'」只在部分分支中赋值，请将初始化步骤一起封装。')
     return state.has(key)
   }
+  function conflict(label){
+    throw new Error('变量名与作用域冲突，请先重命名「'+label+'」。')
+  }
   function run(nodes,state,loop,top=false,feedback=null,branchKey=''){
     function bind(path,guarded=!top,optional=false){
-      const key=root(path)
-      if(reserved.has(path.split('.')[0]))throw new Error('变量名与作用域冲突，请先重命名「'+path.split('.')[0]+'」。')
+      const key=bindingRoot(path,entry),label=key.split('.',1)[0]
+      if(check(state,label))return path
+      if(entry.get(label)===false)conflict(label)
       if(key.startsWith('共享.')||check(state,key))return path
       return input(key,guarded,optional)+path.slice(key.length)
     }
@@ -143,6 +145,8 @@ export function extractAction({item,list,start,count,name,uuid,isLoop=()=>false}
         if(n.op!=='set'&&!check(state,key)){
           if(n.op==='read'){
             // A variable read takes a scope and name, not a binding expression.
+            const label=key.split('.',1)[0]
+            if(entry.has(label))conflict(label)
             initial.set(key,{kind:'variable',scope:n.scope,name:n.name,op:'set',value:{$var:input(key,!top)}})
           }else if(repeated&&n.scope==='macro'){
             throw new Error('「'+key+'」可能沿用上一轮的值，请连同循环一起封装。')
@@ -162,14 +166,15 @@ export function extractAction({item,list,start,count,name,uuid,isLoop=()=>false}
           if(!key.startsWith('局部.'))state.set(key,!!a.get(key)&&!!b.get(key))
       }
       if(['flow','while','try'].includes(n.kind)){
+        const repeats=loopBody(n,isLoop)
         for(const [key,branch] of Object.entries(branches(n))){
           const local=new Map(state)
           if(n.itemAs)local.set(n.itemAs,true)
           if(n.kind==='try'&&key==='catch')local.set('错误',true)
-          run(branch,local,loop||loopBody(n,isLoop),false,n.feedback,key)
+          run(branch,local,loop||repeats,false,n.feedback,key)
           for(const name of local.keys())if(name.startsWith('宏.')&&!state.has(name)){
             // Binding a loop-carried value as an input would freeze it at entry.
-            if(n.kind==='while'&&bindings.has(name))
+            if(repeats&&bindings.has(name))
               throw new Error('「'+name+'」可能沿用上一轮的值，请将初始化步骤一起封装。')
             state.set(name,false)
           }
@@ -181,6 +186,10 @@ export function extractAction({item,list,start,count,name,uuid,isLoop=()=>false}
     return state
   }
   const state=run(steps,new Map(),false,true)
+  // A new action frame is created on every turn of the enclosing loop.
+  // A value read before its first write must survive into the next frame.
+  if(repeated)for(const key of bindings.keys())if(key.startsWith('宏.')&&state.has(key))
+    throw new Error('「'+key+'」可能沿用上一轮的值，请连同初始化和循环一起封装。')
   const outputs=[...state.keys()].filter(key=>!key.includes('.')&&needed.has(key))
   if(outputs.length>1)throw new Error('后续步骤需要多个返回值（'+outputs.join('、')+'），请调整选择范围。')
   const output=outputs[0]
@@ -199,6 +208,12 @@ const format='rmt-workbench-action'
 const idValid=s=>text(s)&&/^[A-Za-z0-9_-]+$/.test(s)
 function requireValid(ok){
   if(!ok)throw new Error('动作包格式不正确，请检查宏、步骤及参数。')
+}
+export function copyRunLimit(source,out){
+  const seconds=source.maxRunSeconds
+  if(seconds===undefined)return
+  if(!Number.isInteger(seconds)||seconds<0||seconds>604800)throw new Error('最长运行时间应为 0 至 604800 秒。')
+  out.maxRunSeconds=seconds
 }
 function pick(from,keys){
   requireValid(object(from))
@@ -281,6 +296,7 @@ function portableSteps(nodes,dependency,newId){
         }else{
           requireValid(text(n.title)&&n.macroId===undefined&&(n.saveAs===undefined||typeof n.saveAs==='string'))
           copy('title')
+          copyRunLimit(n,out)
           if(n.action!==undefined)out.action=definition(n.action)
           out.body=list(n.body,depth+1)
         }
@@ -334,6 +350,7 @@ function bundle(rootId,source,newId=id=>id){
     if(!item)throw new Error('动作包缺少引用的宏「'+id+'」，请重新导出完整动作。')
     requireValid(visiting.size<64&&text(item.name))
     const copy={id:newId(id),kind:'macro',name:item.name,parent:null}
+    copyRunLimit(item,copy)
     if(item.action!==undefined)copy.action=definition(item.action)
     copies.set(id,copy)
     visiting.add(id)

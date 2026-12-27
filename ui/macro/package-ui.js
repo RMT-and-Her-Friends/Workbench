@@ -1,7 +1,7 @@
 import {h} from '../dom.js'
 import {request} from '../protocol.js'
 import {detail,notify} from '../ai/controls.js'
-import {contributions,sameDefinition,stepTitle,describe} from './steps.js'
+import {bindingTools,stepTitle,describe} from './steps.js'
 import {walkSteps} from './action-links.js'
 import {exportPackage,importPackage} from './package-graph.js'
 import {inspectPackage,packImages,checkImages,unpackImages} from './package-resources.js'
@@ -59,8 +59,8 @@ export function packageTools({items,uuid,preview,sharedNames,snapshot,appendPack
     try{
       const revision=await snapshot()
       const data=exportPackage({items:items(),root:item?.id??null})
-      const tools=contributions()
-      const info=inspectPackage(data.items,tools,sameDefinition)
+      const tools=bindingTools()
+      const info=inspectPackage(data.items,tools)
       const panel=overview(data.items,info)
       const boxes=[]
       if(info.images.size){
@@ -95,8 +95,8 @@ export function packageTools({items,uuid,preview,sharedNames,snapshot,appendPack
     const revision=await snapshot()
     const shared=await sharedNames()
     const plan=importPackage({data,items:items(),uuid,shared})
-    const tools=contributions()
-    const info=inspectPackage(plan.items,tools,sameDefinition)
+    const tools=bindingTools()
+    const info=inspectPackage(plan.items,tools)
     const resources=data.resources===undefined?[]:data.resources
     const external=checkImages(info.images,resources)
     const panel=overview(plan.items,info)

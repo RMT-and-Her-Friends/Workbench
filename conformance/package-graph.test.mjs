@@ -17,7 +17,7 @@ const load=(data,items=[],shared=[])=>importPackage({data,items,shared,uuid})
 function library(){
   const run=macro('run',[{kind:'group',id:'g',title:'折叠',collapsed:true,note:'分组说明',body:[
     {...call('direct','leaf'),mode:'async',detached:true},
-    {kind:'try',id:'t',body:[],catch:[{kind:'inline',id:'i',title:'展开',args:{},
+    {kind:'try',id:'t',body:[],catch:[{kind:'inline',id:'i',title:'展开',args:{},maxRunSeconds:17,
       body:[{...call('via','middle'),disabled:true}]}],finally:[]},
   ]}],'inner')
   const middle=macro('middle',[call('direct','leaf')],'other')
@@ -46,6 +46,7 @@ test('folder selection retains its tree and adds a closed dependency graph, incl
   assert.equal(group.note,'分组说明')
   assert.deepEqual([direct.mode,direct.detached,direct.macroId],['async',true,leaf.id])
   assert.equal(handler.catch[0].body[0].macroId,middle.id)
+  assert.equal(handler.catch[0].maxRunSeconds,17)
   assert.equal(handler.catch[0].body[0].disabled,true)
   assert.equal(middle.steps[0].macroId,leaf.id)
   assert.deepEqual(leaf.action,items[7].action)
@@ -56,6 +57,8 @@ test('folder selection retains its tree and adds a closed dependency graph, incl
   leaf.action.inputs[0].default='changed'
   assert.deepEqual(data,original)
   assert.deepEqual(items,before)
+  data.items[0].steps[0].body[1].catch[0].maxRunSeconds=-1
+  assert.throws(()=>load(data),/最长运行时间/)
 })
 
 test('single macro and full library round trips create independent copies; naming is per folder',()=>{

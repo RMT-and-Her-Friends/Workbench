@@ -2,7 +2,7 @@
 //! pause. The worker monitor remains live while the host is waiting for UI
 //! or a plugin, and cancellation still uses the plugin's original flag.
 use super::tasks::Emit;
-use crate::tool_executor::CANCELLED;
+use crate::tool_executor::{Cancelled, Checkpoint};
 use serde_json::{Value, json};
 use std::{
     sync::{
@@ -164,17 +164,17 @@ impl RunControl {
         true
     }
 
-    pub(crate) fn checkpoint(&self) -> Result<Duration, String> {
+    pub(crate) fn checkpoint(&self) -> Checkpoint {
         self.expire();
         let mut paused = None;
         let mut state = self.lock();
         loop {
             if self.cancelled() {
-                return Err(CANCELLED.into());
+                return Err(Cancelled);
             }
             match state.phase {
                 Phase::Running => {
-                    return Ok(paused.map_or(Duration::ZERO, |start: Instant| start.elapsed()));
+                    return Ok(paused.map(|start| start..Instant::now()));
                 }
                 Phase::Pausing => {
                     paused.get_or_insert_with(Instant::now);
@@ -188,7 +188,7 @@ impl RunControl {
                         .wait_timeout(state, Duration::from_millis(30))
                         .unwrap_or_else(|e| e.into_inner());
                 }
-                _ => return Err(CANCELLED.into()),
+                _ => return Err(Cancelled),
             }
         }
     }
@@ -236,7 +236,7 @@ mod tests {
         assert!(!join.is_finished());
         assert!(control.stop());
         assert!(!control.pause(false));
-        assert_eq!(join.join().unwrap().unwrap_err(), CANCELLED);
+        assert_eq!(join.join().unwrap().unwrap_err(), Cancelled);
         assert_eq!(control.finish(&mut Ok(None)), End::Stopped);
         assert!(!control.stop());
     }

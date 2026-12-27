@@ -87,7 +87,7 @@ impl Calls {
         }
         let request: Request = serde_json::from_value(params).map_err(|_| INVALID)?;
         let entry = registry
-            .collect_entries(None, false, Some(&request))
+            .collect_entries(super::Selection::View(&request))
             .pop()
             .ok_or("此视图的工具已变更、被禁止或不可用。")?;
         let args = ai_tools::prepare(

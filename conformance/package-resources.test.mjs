@@ -1,6 +1,26 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {inspectPackage,packImages,checkImages,unpackImages} from '../ui/macro/package-resources.js'
+import {macroToolSteps} from '../ui/macro/action-links.js'
+import {definitionMigration} from '../ui/macro/definition-migration.js'
+
+test('trigger policies and packages cover nested locator fallbacks without migrating implicit tools',()=>{
+  const locator={type:'plugin',plugin:'test',server:'test/detect',rawName:'locate',definition:'ok',args:{}}
+  const target={kind:'target',scope:'window',locators:[locator,{type:'control',args:{}},
+    {type:'image',args:{scales:[1]}},{type:'text',args:{}},{type:'color',args:{}},{type:'point',args:{}}]}
+  const steps=[{kind:'call',macroId:'child'}]
+  const items=[{kind:'macro',id:'child',steps:[{kind:'inline',body:[target]}]}]
+  const tools=macroToolSteps(steps,items)
+  const expected=new Set(['list_windows','locate','find_control','invoke_control','find_scaled_image',
+    'find_text','find_color_pattern','click_window'])
+  assert.deepEqual(new Set(tools.map(t=>t.rawName)),expected)
+  assert.deepEqual(new Set(inspectPackage(items,tools).dependencies.map(t=>t.name)),expected)
+  assert.deepEqual(definitionMigration(items,[locator]).issues,[])
+  target.disabled=true
+  assert.deepEqual(macroToolSteps(steps,items),[])
+  assert.deepEqual(macroToolSteps([{kind:'target',scope:'desktop',locators:[locator]}],[])
+    .map(t=>t.rawName),['locate','screen_mouse'])
+})
 
 const file='/tmp/logo.jpg',other='/tmp/b.png'
 const spec=(rawName,args)=>({kind:'tool',plugin:'rmt-vision',server:'vision',rawName,args})

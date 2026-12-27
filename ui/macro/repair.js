@@ -1,8 +1,9 @@
 import {h} from '../dom.js'
 import {request} from '../protocol.js'
+import {confirmAction} from '../ai/controls.js'
 import {button} from './steps.js'
 import {targetEditor,targetIssue,targetSummary} from './target.js'
-import {controlOptions} from './fields.js'
+import {argumentSizeIssue,controlOptions} from './fields.js'
 
 // Only called for actions the host can convert without dropping behavior.
 function initialTarget(node){
@@ -20,20 +21,27 @@ const action=(role,label,run)=>button('repair-'+role,label,run)
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms))
 
 export function repairPanel({data,path,node,tools,uuid,pickers,controls,decide}){
+  const warning=data.effect==='applied'?'操作已生效，重试会再次执行。':
+    data.effect==='unknown'?'无法确定操作是否已生效，重试可能造成重复操作。':''
   const feedback=h('div','mr-feedback'),content=h('div'),actions=buttons()
   const panel=h('section','mc-repair',path?h('strong','',path):null,h('div','mr-fault',data.message),
-    h('small','','仅重试当前步骤。如果动作已部分生效，请先核对结果。'),actions,content,feedback)
+    h('small','',warning||'仅重试当前步骤。如果动作已部分生效，请先核对结果。'),actions,content,feedback)
   panel.dataset.role='macro-repair'
   feedback.role='status'
   let review,disposed=false,busy=false,draft,mode
   const original=node&&data.canReplace&&initialTarget(node)
   const foreground=original?.scope==='foreground'||node?.plugin==='rmt-input'&&
     !node.args.window_id&&node.rawName!=='screen_mouse'&&node.args.mode!=='background'
-  async function submit(choice,target){
+  async function submit(choice,target,confirmed=false){
     if(disposed||busy)return
     if(target){
       const issue=targetIssue(target,tools)
       if(issue){feedback.textContent=issue;return}
+    }
+    if(choice==='retry'&&warning&&!confirmed){
+      confirmAction({title:'是否再次执行当前步骤？',description:warning+'请先核对结果。',
+        label:'已核对，重试',action:'repair-confirm',accept:()=>submit(choice,target,true)})
+      return
     }
     busy=true
     actions.inert=content.inert=true
@@ -136,6 +144,12 @@ function analysis({original,message,runId,controls,uuid,accept}){
   }
   function update(){
     preview.textContent=JSON.stringify(context,null,2)
+    const plugin=config.plugins.find(p=>p.id===provider.value)
+    const issue=argumentSizeIssue(plugin,{context})
+    info.textContent=plugin?issue||'插件只接收下方的文字信息。':
+      config.model?config.model+' · '+config.base:'请先在设置中配置模型，或手动重新定位。'
+    send.disabled=plugin?!!issue:!config.model
+    clear.hidden=!issue||!context.candidates.length
     result.replaceChildren()
     status.textContent=''
     scene.replaceChildren()
@@ -161,6 +175,11 @@ function analysis({original,message,runId,controls,uuid,accept}){
     status.textContent='已读取 '+selectors.size+' 个可调用控件。'
   }))
   read.hidden=scope!=='window'
+  const clear=action('clear-controls','移除候选控件',()=>{
+    selectors.clear()
+    context.candidates=[]
+    update()
+  })
   const capture=action('capture',scope==='desktop'?'截取整个桌面':'截取窗口画面',()=>{
     const wait=scope!=='window'
     run(wait?'请切到目标画面，3 秒后截图…':'正在截图…',async id=>{
@@ -185,8 +204,6 @@ function analysis({original,message,runId,controls,uuid,accept}){
   }))
   function select(){
     const ai=provider.value==='ai'
-    info.textContent=ai?config.model?config.model+' · '+config.base:'请先在设置中配置模型，或手动重新定位。':'插件只接收下方的文字信息。'
-    send.disabled=ai&&!config.model
     send.textContent=ai?'发送并分析':'交给插件分析'
     capture.hidden=!ai||!navigator.platform.startsWith('Win')
     image=null
@@ -201,7 +218,7 @@ function analysis({original,message,runId,controls,uuid,accept}){
     provider.onchange=select
     if(options.plugins.length)form.append(h('div','mf-control',provider))
     form.append(info,h('details','',h('summary','','查看将发送的错误、定位描述和可选控件'),preview),
-      scene,buttons(read,capture,send))
+      scene,buttons(read,clear,capture,send))
     select()
   }).catch(e=>{status.textContent=errorText(e)})
   return {root,cancel(){closed=true;cancel();image=null;scene.replaceChildren()}}

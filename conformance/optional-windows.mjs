@@ -7,7 +7,7 @@ import {cp,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import {launch,root} from './windows.mjs'
+import {launch,reviewFixtureTools,root} from './windows.mjs'
 
 const packages=path.resolve(process.env.RMT_OPTIONAL_ROOT||path.join(root,'target','debug','optional-plugins'))
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-optional-'))
@@ -170,7 +170,8 @@ try{
   site.listen(0,'127.0.0.1')
   await once(site,'listening')
   const origin='http://127.0.0.1:'+site.address().port
-  await writeFile(library,JSON.stringify({version:1,items:fixtures(origin)}))
+  const items=fixtures(origin)
+  await writeFile(library,JSON.stringify({version:1,items}))
   const probe=createServer()
   probe.listen(0,'127.0.0.1')
   await once(probe,'listening')
@@ -178,6 +179,11 @@ try{
   await new Promise(resolve=>probe.close(resolve))
   app=await launch({home,port})
   await enable()
+  for(const item of items){
+    await click(row(item.id))
+    await wait(el(row(item.id))+'.ariaCurrent==="true"')
+    await reviewFixtureTools(app.main,item.steps.filter(step=>step.kind==='tool'))
+  }
   await excel()
   await browsers(origin)
 }catch(error){

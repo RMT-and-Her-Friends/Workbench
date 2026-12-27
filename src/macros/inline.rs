@@ -48,8 +48,10 @@ fn append(
                 let fields = node.as_object_mut().ok_or(DAMAGED)?;
                 child["name"] = fields.remove("title").ok_or(DAMAGED)?;
                 child["steps"] = fields.remove("body").ok_or(DAMAGED)?;
-                if let Some(action) = fields.remove("action") {
-                    child["action"] = action;
+                for key in ["action", "maxRunSeconds"] {
+                    if let Some(value) = fields.remove(key) {
+                        child[key] = value;
+                    }
                 }
                 lower(&mut child["steps"], owner, children)?;
                 children.push(child);
@@ -88,7 +90,7 @@ fn append(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::macros::{Engine, validate};
+    use crate::macros::{Engine, control, validate};
 
     fn library(steps: Value) -> Value {
         json!({"version":1,"items":[{"kind":"macro","id":"root","name":"主宏","steps":steps}]})
@@ -204,6 +206,10 @@ mod tests {
         for (field, bad) in [
             ("title", json!("  ")),
             ("args", json!([])),
+            ("maxRunSeconds", json!(-1)),
+            ("maxRunSeconds", json!(604801)),
+            ("maxRunSeconds", json!(1.5)),
+            ("maxRunSeconds", json!(null)),
             ("body", json!({})),
             ("body", json!([{"kind":"return","id":"end"}])),
             (
@@ -287,7 +293,7 @@ mod tests {
     fn async_target_uses_the_same_snapshot_including_ordinary_calls() {
         let mut saved = library(json!([
             {"kind":"inline","id":"task","title":"任务","args":{},"mode":"async",
-             "saveAs":"job","detached":true,"breakpoint":true,"body":[
+             "saveAs":"job","detached":true,"maxRunSeconds":17,"breakpoint":true,"body":[
                 {"kind":"call","id":"invoke","macroId":"other","args":{},"saveAs":"result"},
                 {"kind":"return","id":"end","value":{"$var":"result"}}
              ]}
@@ -302,6 +308,7 @@ mod tests {
         validate(&saved).unwrap();
         let runtime = snapshot(saved).unwrap();
         let call = &runtime["items"][0]["steps"][0];
+        assert_eq!(control::limit(&runtime, "root:task", None), 17);
         assert_eq!(
             *call,
             json!({"kind":"call","id":"task","macroId":"root:task","args":{},

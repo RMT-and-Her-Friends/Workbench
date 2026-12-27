@@ -2,7 +2,7 @@
 //! The caller resolves an entry from the native registry. Tool data never supplies code.
 use crate::{
     ai_tools,
-    mcp::{ClickCheck, Dispatch, Entry},
+    mcp::{CallError, ClickCheck, Dispatch, Effect, Entry},
 };
 use serde_json::{Value, json};
 use std::{
@@ -19,6 +19,20 @@ use std::{
 
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(180);
 pub const CANCELLED: &str = "已取消";
+// A failed checkpoint or disconnected reporter aborts the host operation.
+// Keep this signal distinct from arbitrary text supplied by tools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Cancelled;
+
+// Only time actually spent paused is excluded from action deadlines.
+pub(crate) type Checkpoint = Result<Option<std::ops::Range<Instant>>, Cancelled>;
+
+impl From<Cancelled> for String {
+    fn from(_: Cancelled) -> Self {
+        CANCELLED.into()
+    }
+}
+
 const STALE: &str = "这次授权请求已失效。";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Decision {
@@ -148,7 +162,38 @@ impl Permission {
 #[derive(Default)]
 pub struct Grants(Mutex<HashSet<Permission>>, Mutex<HashMap<String, String>>);
 
+// One implicit ID lives for the whole action, including its automatic
+// retries. Explicit list_windows IDs retain their separate listing lifetime.
+pub(crate) struct ForegroundWindow<'a> {
+    grants: &'a Grants,
+    id: String,
+}
+
+impl ForegroundWindow<'_> {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl Drop for ForegroundWindow<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut windows) = self.grants.1.lock() {
+            windows.remove(&self.id);
+        }
+    }
+}
+
 impl Grants {
+    #[cfg(any(windows, test))]
+    fn bind_foreground(&self, id: String, title: String) -> Result<ForegroundWindow<'_>, String> {
+        let mut windows = self.1.lock().map_err(|_| STALE)?;
+        if windows.contains_key(&id) {
+            return Err(STALE.into());
+        }
+        windows.insert(id.clone(), title);
+        Ok(ForegroundWindow { grants: self, id })
+    }
+
     fn permits(&self, key: &Permission) -> bool {
         self.0
             .lock()
@@ -168,7 +213,7 @@ pub enum Origin<'a> {
 pub struct ToolSession<'a> {
     approval: &'a Approval,
     cancelled: &'a AtomicBool,
-    checkpoint: Option<&'a dyn Fn() -> Result<Duration, String>>,
+    checkpoint: Option<&'a dyn Fn() -> Checkpoint>,
     paused: Cell<Duration>,
     grants: &'a Grants,
     origin: Origin<'a>,
@@ -192,18 +237,22 @@ impl<'a> ToolSession<'a> {
             denied: HashSet::new(),
         }
     }
-    pub fn set_checkpoint(&mut self, checkpoint: &'a dyn Fn() -> Result<Duration, String>) {
+    pub fn set_checkpoint(&mut self, checkpoint: &'a dyn Fn() -> Checkpoint) {
         self.checkpoint = Some(checkpoint);
     }
 
-    pub fn check(&self) -> Result<(), String> {
+    pub fn check(&self) -> Checkpoint {
         if self.cancelled.load(Ordering::Acquire) {
-            return Err(CANCELLED.into());
+            return Err(Cancelled);
         }
-        if let Some(checkpoint) = self.checkpoint {
-            self.paused.set(self.paused.get() + checkpoint()?);
+        let paused = self
+            .checkpoint
+            .map_or(Ok(None), |checkpoint| checkpoint())?;
+        if let Some(interval) = &paused {
+            self.paused
+                .set(self.paused.get() + interval.end.duration_since(interval.start));
         }
-        Ok(())
+        Ok(paused)
     }
 
     // Only actual cooperative pauses freeze action timers. Consent and
@@ -216,12 +265,12 @@ impl<'a> ToolSession<'a> {
         Instant::now() - self.paused()
     }
 
-    pub fn checked_now(&self) -> Result<Instant, String> {
+    pub fn checked_now(&self) -> Result<Instant, Cancelled> {
         self.check()?;
         Ok(self.now())
     }
 
-    pub fn delay(&self, duration: Duration) -> Result<(), String> {
+    pub fn delay(&self, duration: Duration) -> Result<(), Cancelled> {
         let start = self.now();
         loop {
             let left = duration.saturating_sub(self.checked_now()?.duration_since(start));
@@ -233,31 +282,26 @@ impl<'a> ToolSession<'a> {
     }
 
     #[cfg(windows)]
-    pub fn foreground_window(&self) -> Result<String, String> {
+    pub fn foreground_window(&self) -> Result<ForegroundWindow<'a>, String> {
         self.check()?;
         let (id, title) = rmt_window::foreground_window(crate::mcp::window_session()?)?;
-        self.grants
-            .1
-            .lock()
-            .map_err(|_| STALE)?
-            .insert(id.clone(), title);
-        Ok(id)
+        self.grants.bind_foreground(id, title)
     }
 
     #[cfg(not(windows))]
-    pub fn foreground_window(&self) -> Result<String, String> {
+    pub fn foreground_window(&self) -> Result<ForegroundWindow<'a>, String> {
         Err("当前平台不支持前台输入。".into())
     }
 
     // Only the invocation is timed. Keep it on the calling thread so that
     // cancellation and cleanup finish before another action can be dispatched.
-    fn invoke<T>(
+    fn invoke(
         &self,
         timeout_ms: u64,
-        call: impl FnOnce(&AtomicBool) -> T,
-    ) -> Result<Option<T>, String> {
+        call: impl FnOnce(&AtomicBool) -> Result<Value, CallError>,
+    ) -> Result<Result<Value, CallError>, String> {
         if timeout_ms == 0 {
-            return Ok(Some(call(self.cancelled)));
+            return Ok(call(self.cancelled));
         }
         let limit = Duration::from_millis(timeout_ms);
         let cancelled = self.cancelled;
@@ -290,7 +334,23 @@ impl<'a> ToolSession<'a> {
             let result = call(stop);
             let on_time = start.elapsed() < limit;
             drop(timer);
-            Ok(on_time.then_some(result))
+            // A timer may request local cancellation, but it must never
+            // downgrade an actual revocation to a catchable timeout.
+            if on_time || matches!(result, Err(CallError::Changed)) {
+                return Ok(result);
+            }
+            // The deadline determines the failure class, but the completed
+            // call may still tell us whether replaying it would be safe.
+            let effect = match result {
+                Err(CallError::Reported { effect, .. }) => effect,
+                _ => None,
+            };
+            Ok(Err(CallError::Reported {
+                message: format!("工具执行超时（{timeout_ms} 毫秒）。"),
+                hint: None,
+                timeout: true,
+                effect,
+            }))
         })
     }
 
@@ -319,21 +379,27 @@ impl<'a> ToolSession<'a> {
                 Ok(action) => action,
                 Err(message) => return step.error("invalid_arguments", &message),
             };
+        if !local && action.input.len() > crate::ai_store::STEP_INPUT_LIMIT {
+            return step.error(
+                "invalid_arguments",
+                "工具参数过长，无法完整显示和保存，请缩短后重试。",
+            );
+        }
         step.input = action.input;
-        let before_click = match step.desktop {
-            DesktopStep::Lookup => {
+        let before_click = match step.target {
+            TargetStep::Lookup => {
                 action.preview =
                     format!("命中后，点击前会用相同参数再查一次。\n{}", action.preview);
                 None
             }
-            DesktopStep::Click(check) => {
+            TargetStep::Click(check) => {
                 action.preview = format!(
                     "定位目标、位置或前台窗口变化时将取消点击。\n{}",
                     action.preview
                 );
                 Some(check)
             }
-            DesktopStep::None => None,
+            TargetStep::None => None,
         };
         let bundled = entry.spec["group"]
             .as_str()
@@ -411,7 +477,7 @@ impl<'a> ToolSession<'a> {
                         "",
                         json!({"ticket":ticket,"rememberable":local || rememberable,"canSave":can_save,
                         "chatPlugin":group,"groupTools":group_tools,"preview":action.preview,"sendPreview":send_preview}),
-                    )
+                    ).map_err(Into::into)
                 })?;
                 self.check()?;
                 match decision {
@@ -480,14 +546,14 @@ impl<'a> ToolSession<'a> {
         });
         let (level, state) = match &result {
             _ if self.cancelled.load(Ordering::Acquire) => ("info", "已取消"),
-            Ok(None) => ("error", "执行超时"),
-            Ok(Some(Ok(_))) => ("info", "调用完成"),
+            Ok(Err(error)) if error.code() == "timeout" => ("error", "执行超时"),
+            Ok(Ok(_)) => ("info", "调用完成"),
             _ => ("error", "调用失败"),
         };
         if crate::journal::enabled("mcp", level) {
             let mut meta = json!({"plugin":entry.spec["plugin"],"server":entry.spec["server"],"name":name,"seq":step.seq,
                 "elapsedMs":started.elapsed().as_millis(),"origin":if local {"macro"}else{"ai"}});
-            if let Ok(Some(Ok(value))) = &result
+            if let Ok(Ok(value)) = &result
                 && crate::journal::enabled("mcp", "debug")
             {
                 for field in ["found", "matched", "invoked", "updated"] {
@@ -500,8 +566,24 @@ impl<'a> ToolSession<'a> {
         }
         let result = result?;
         self.check()?;
-        let Some(result) = result else {
-            return step.error("timeout", &format!("工具执行超时（{timeout_ms} 毫秒）。"));
+        let read_only = entry.spec["readOnly"] == true;
+        let fallback = if read_only {
+            Effect::None
+        } else {
+            Effect::Unknown
+        };
+        let failed = |code: &str, message: &str, hint: Option<&str>, effect: Effect| {
+            let display = hint.unwrap_or(message);
+            let warning = match effect {
+                Effect::None => "",
+                Effect::Applied => "操作已生效，请先核对结果。不会自动重试。",
+                Effect::Unknown => "操作可能已生效，请先核对结果。不会自动重试。",
+            };
+            // Keep localized guidance out of the original error binding.
+            // A chat model never receives a manifest label or raw plugin text.
+            step.show("error", &format!("{warning}{display}"))?;
+            let error = if local { display } else { message };
+            Ok(json!({"ok":false,"code":code,"error":error,"effect":effect}))
         };
         match result {
             Ok(mut value) => {
@@ -525,6 +607,7 @@ impl<'a> ToolSession<'a> {
                         self.approval
                             .ask(self.cancelled, Prompt::Question(count), |ticket| {
                                 step.emit("approval", "", json!({"ticket":ticket,"question":value}))
+                                    .map_err(Into::into)
                             })?;
                     match answer {
                         Some(Decision::Choice(index)) => {
@@ -535,7 +618,7 @@ impl<'a> ToolSession<'a> {
                     }
                 }
                 if let Err(message) = validate(&value) {
-                    return step.error("condition_failed", &message);
+                    return failed("condition_failed", &message, None, fallback);
                 }
                 let mut summary = ai_tools::summary(name, &value);
                 if entry.spec["group"] == "input"
@@ -580,23 +663,23 @@ impl<'a> ToolSession<'a> {
                 Ok(json!({"ok":true,"result":value}))
             }
             Err(error) => {
-                if let crate::mcp::CallError::PluginHint { display, .. } = &error {
-                    // The local macro can show the same diagnosis in its repair
-                    // panel. A chat model receives only the host's generic error.
-                    if local {
-                        return step.error(error.code(), display);
+                let (hint, effect) = match &error {
+                    CallError::Changed | CallError::Cancelled => {
+                        return step.error(error.code(), error.message());
                     }
-                    step.show("error", display)?;
-                    return Ok(json!({"ok":false,"code":error.code(),"error":error.message()}));
-                }
-                step.error(error.code(), error.message())
+                    CallError::Reported { effect, hint, .. } => {
+                        (hint.as_deref(), effect.unwrap_or(fallback))
+                    }
+                    _ => (None, fallback),
+                };
+                failed(error.code(), error.message(), hint, effect)
             }
         }
     }
 }
 
 #[derive(Default, Clone, Copy)]
-pub(crate) enum DesktopStep<'a> {
+pub(crate) enum TargetStep<'a> {
     #[default]
     None,
     Lookup,
@@ -609,7 +692,7 @@ pub struct Step<'a> {
     name: &'a str,
     input: String,
     report: &'a dyn Fn(Value) -> bool,
-    pub(crate) desktop: DesktopStep<'a>,
+    pub(crate) target: TargetStep<'a>,
     pub(crate) selector: Option<&'a Value>,
 }
 
@@ -621,16 +704,16 @@ impl<'a> Step<'a> {
             name,
             input: String::new(),
             report,
-            desktop: DesktopStep::None,
+            target: TargetStep::None,
             selector: None,
         }
     }
 
-    pub fn show(&self, state: &str, output: &str) -> Result<(), String> {
+    pub fn show(&self, state: &str, output: &str) -> Result<(), Cancelled> {
         self.emit(state, output, json!({}))
     }
 
-    pub fn emit(&self, state: &str, output: &str, mut update: Value) -> Result<(), String> {
+    pub fn emit(&self, state: &str, output: &str, mut update: Value) -> Result<(), Cancelled> {
         update["step"] = json!({
             "seq":self.seq,"round":self.round,"name":self.name,"state":state,
             "input":self.input,"output":output
@@ -638,7 +721,7 @@ impl<'a> Step<'a> {
         if (self.report)(update) {
             Ok(())
         } else {
-            Err(CANCELLED.into())
+            Err(Cancelled)
         }
     }
 
@@ -670,6 +753,29 @@ mod tests {
     }
 
     #[test]
+    fn oversized_chat_subject_is_rejected_before_consent_or_execution() {
+        let approval = Approval::default();
+        let grants = Grants::default();
+        let cancelled = AtomicBool::new(false);
+        let mut session = ToolSession::new(&approval, &cancelled, &grants, Origin::Chat(&[]));
+        let mut entry = tool(|_| unreachable!());
+        entry.spec = json!({"name":"write_file","group":"files","approval":true,
+            "parameters":{"properties":{"path":{},"content":{}}}});
+        let args = json!({"path":"路".repeat(6000),"content":"abc"}).to_string();
+        let report = |event: Value| {
+            assert_eq!(event["step"]["state"], "error");
+            assert_eq!(event["step"]["input"], "");
+            assert!(event.get("ticket").is_none());
+            true
+        };
+        let result = session
+            .execute(&entry, &args, Step::new(1, 1, "write_file", &report))
+            .unwrap();
+        assert_eq!(result["code"], "invalid_arguments");
+        assert!(result["error"].as_str().unwrap().contains("过长"));
+    }
+
+    #[test]
     fn session_preview_and_plugin_hints_do_not_enter_chat_results() {
         let approval = Approval::default();
         let grants = Grants::default();
@@ -678,9 +784,11 @@ mod tests {
         let mut entry = tool(|_| unreachable!());
         entry.spec["sessionPreview"] = json!("local-preview-id");
         entry.invoke = Arc::new(|_, _| {
-            Err(crate::mcp::CallError::PluginHint {
-                display: "插件提示 · 页面加载失败。".into(),
+            Err(CallError::Reported {
+                hint: Some("插件提示 · 页面加载失败。".into()),
+                message: "工具执行失败。".into(),
                 timeout: true,
+                effect: None,
             })
         });
         let states = std::cell::RefCell::new(Vec::new());
@@ -691,7 +799,12 @@ mod tests {
                 assert_eq!(event["sessionPreview"], "local-preview-id");
             } else {
                 assert!(event.get("sessionPreview").is_none());
-                assert_eq!(step["output"], "插件提示 · 页面加载失败。");
+                assert!(
+                    step["output"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("插件提示 · 页面加载失败。")
+                );
             }
             states.borrow_mut().push(step["state"].clone());
             true
@@ -802,6 +915,29 @@ mod tests {
     }
 
     #[test]
+    fn implicit_foreground_ids_expire_after_each_action_and_keep_the_listing() {
+        let grants = Grants::default();
+        grants
+            .1
+            .lock()
+            .unwrap()
+            .insert("listed".into(), "显式窗口".into());
+        for index in 0..1024 {
+            let id = format!("window-{index}");
+            let window = grants
+                .bind_foreground(id.clone(), "前台窗口".into())
+                .unwrap();
+            assert_eq!(window.id(), id);
+            let windows = grants.1.lock().unwrap();
+            assert_eq!(windows.len(), 2);
+            assert_eq!(windows[window.id()], "前台窗口");
+        }
+        let windows = grants.1.lock().unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows["listed"], "显式窗口");
+    }
+
+    #[test]
     fn timeout_waits_for_cleanup_and_only_stops_one_invocation() {
         let (approval, grants, cancelled) = (
             Approval::default(),
@@ -842,6 +978,27 @@ mod tests {
             .execute(&next, "{}", Step::new(2, 1, "demo", &report))
             .unwrap();
         assert_eq!(reply["result"], 42);
+    }
+
+    #[test]
+    fn late_revocation_is_never_reclassified_as_a_timeout() {
+        let (approval, grants, cancelled) = (
+            Approval::default(),
+            Grants::default(),
+            AtomicBool::new(false),
+        );
+        let mut session = ToolSession::new(&approval, &cancelled, &grants, Origin::Macro);
+        let mut entry = tool(|_| unreachable!());
+        entry.invoke = Arc::new(|_, dispatch| {
+            wait_for_stop(dispatch.cancelled);
+            Err(CallError::Changed)
+        });
+        let reply = session
+            .execute_checked(&entry, "{}", Step::new(1, 1, "demo", &|_| true), 10, |_| {
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(reply["code"], "permission_error");
     }
 
     #[test]

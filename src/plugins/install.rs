@@ -2,6 +2,7 @@
 //! Inspection never writes files or starts a service. The caller verifies the
 //! signature over the exact ZIP bytes before passing signed=true.
 mod archive;
+mod cleanup;
 mod switch;
 #[cfg(test)]
 mod tests;
@@ -203,11 +204,7 @@ pub(crate) fn install(
     }
     let name = preview["name"].as_str().unwrap();
     let _lock = target.area.lock()?;
-    let stage = target
-        .area
-        .state
-        .join(format!("stage-{}", storage::unique()));
-    fs::create_dir(&stage).map_err(|_| IO)?;
+    let stage = target.area.stage(name, &package.layout)?;
     let incoming = stage.join(name);
     let result = (|| {
         fs::create_dir(&incoming).map_err(|_| IO)?;
@@ -218,7 +215,11 @@ pub(crate) fn install(
         }
         current.publish(home, &incoming, name, None)
     })();
-    let _ = fs::remove_dir_all(stage);
+    if fs::remove_dir(&stage).is_ok() {
+        let _ = fs::remove_file(stage.with_extension("owner"));
+    } else {
+        let _ = target.area.cleanup(&stage.with_extension("owner"));
+    }
     result
 }
 

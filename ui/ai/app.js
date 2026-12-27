@@ -6,7 +6,7 @@ import {find, role, detail, tool, glyph, notify, editSettings, pickModel, confir
 import {markdown} from './markdown.js'
 import {initMacros, leaveMacros, suspendMacros, flushMacros, macroKeys} from '../macro/app.js'
 import {side,revealGroup,dismissOverlay} from '../views/sidebars.js'
-import {initTools, startTools, selectedTools, toolControls, updateStep, interruptSteps, toolTrace} from './tools.js'
+import {initTools, startTools, selectedTools, pendingRevocation, toolControls, updateStep, interruptSteps, toolTrace} from './tools.js'
 
 const main = find('main'), thread = find('.thread'), messages = find('.messages'), nav = find('nav')
 const composer = role('composer'), search = role('search'), scroll = role('scroll')
@@ -20,11 +20,13 @@ function uuid() {
   return [...bytes].map((n,i) => ([4,6,8,10].includes(i) ? '-' : '') + n.toString(16).padStart(2,'0')).join('')
 }
 
-// IPC writes are sent in order, and serialized before the next edit.
+// IPC writes are serialized at send time. A full queue can reject the newest
+// write before an earlier disk write replies. Only the latest owns dirty state.
 function save(chat) {
   const pending = request('ai.put', chat).then(() => {
-    unsaved.delete(chat)
+    if (writes.get(chat) === pending) unsaved.delete(chat)
   }, error => {
+    if (writes.get(chat) !== pending) return
     unsaved.add(chat)
     notify(detail(error))
   }).finally(() => {
@@ -67,9 +69,12 @@ function historyList() {
 }
 
 function controls() {
-  const busy = jobs.has(active)
+  const job = jobs.get(active), busy = !!job
   toolControls(active,busy)
-  role('stop').hidden = !busy
+  const stopButton = role('stop')
+  stopButton.hidden = !busy
+  stopButton.disabled = !!job?.stopping
+  stopButton.title = stopButton.ariaLabel = job?.stopping ? '正在停止生成…' : '停止生成 (Esc)'
   role('send').hidden = busy
   role('send').disabled = !composer.value.trim() || !settings
   role('delete-chat').hidden = role('rename').hidden = !active
@@ -183,6 +188,15 @@ function send(retry = false) {
   if (closing || deleting.has(active) || jobs.has(active) || (!retry && !content)) return
   if (retry && (!active || active.messages.at(-1)?.steps?.length)) return
   if (!settings?.model) return configure()
+  // Do not consume the draft or create a generation until the host has
+  // acknowledged the selection change. Revalidate the UI after the wait.
+  const pending = pendingRevocation(active)
+  if (pending) {
+    const owner = active, profile = settings, draft = composer.value
+    return pending.then(ok => {
+      if (ok && active === owner && settings === profile && composer.value === draft) send(retry)
+    })
+  }
   const now = Date.now()
   if (!active) {
     drafts.delete(null)
@@ -210,7 +224,11 @@ function send(retry = false) {
   follow = true
   save(chat)
   request('ai.generate',{id:job.id,chatId:chat.id,tools:selectedTools(chat),base:settings.base,model:settings.model,messages:turns})
-    .catch(error => finish(job, 'error', detail(error)))
+    .catch(error => {
+      if (jobs.get(chat) !== job) return
+      if (error.code === 'hostTimeout' || error.code === 'disconnected') return stop(chat)
+      finish(job, 'error', detail(error))
+    })
   render()
   composer.focus()
 }
@@ -234,9 +252,20 @@ function finish(job,status,error) {
 
 function stop(chat) {
   const job = jobs.get(chat)
-  if (!job) return
-  request('ai.stop',{id:job.id}).catch(error => notify(detail(error)))
-  finish(job,'stopped')
+  if (!job) return true
+  if (job.stopping) return job.stopping
+  job.stopping = request('ai.stop',{id:job.id}).then(() => {
+    finish(job,'stopped')
+    return true
+  }, error => {
+    if (jobs.get(chat) !== job) return true
+    job.stopping = null
+    if (chat === active) controls()
+    notify('未能确认停止，任务可能仍在运行，请重试。'+(error.detail || ''))
+    return false
+  })
+  if (chat === active) controls()
+  return job.stopping
 }
 
 function running(id) {
@@ -295,12 +324,13 @@ role('delete-chat').onclick = () => {
   confirmAction({title:'删除对话？', description:`「${chat.title}」及其所有消息将从本机删除，无法恢复。`,
     label:'删除', action:'confirm-delete', accept:async () => {
       deleting.add(chat)
-      stop(chat)
       try {
+        if (!await stop(chat)) return
         await request('ai.delete',{id:chat.id})
         chats = chats.filter(item => item !== chat)
         if (active === chat) show()
         drafts.delete(chat)
+        writes.delete(chat)
         unsaved.delete(chat)
         historyList()
       } catch (error) { notify(detail(error)) }
@@ -386,7 +416,12 @@ window.rmtClose = window.rmtRequestClose = async () => {
   closing = true
   window.rmtPost('close:pending')
   extensions.stop()
-  for (const chat of jobs.keys()) stop(chat)
+  const stopped = await Promise.all([...jobs.keys()].map(stop))
+  if (stopped.includes(false)) {
+    closing = false
+    window.rmtPost('close:prompt')
+    return
+  }
   const macrosSaved = await flushMacros()
   await Promise.all(writes.values())
   await Promise.all([...unsaved].map(save))

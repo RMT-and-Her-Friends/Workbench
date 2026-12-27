@@ -3,11 +3,11 @@
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
 import {existsSync} from 'node:fs'
-import {copyFile,mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises'
+import {copyFile,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import {setTimeout as sleep} from 'node:timers/promises'
-import {getTargets,launch,root,until} from './windows.mjs'
+import {getTargets,launch,reviewFixtureTools,root,until} from './windows.mjs'
 
 const port=9385
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-parallel-'))
@@ -59,6 +59,10 @@ async function prepare(){
   await click('enable fixture','button[data-plugin="probe"]'+role('plugin-enable'))
   await wait('!!'+el('input[data-tool$="__first"]'))
   await ui('document.querySelector("#tool-menu").hidePopover();true')
+  for(const item of items){
+    await select(item.id)
+    await reviewFixtureTools(app.main,item.steps.filter(step=>step.plugin==='probe'))
+  }
 }
 
 // Recheck ownership, executable and command line immediately before simulating
@@ -158,10 +162,12 @@ async function pair(mode){
 async function timers(){
   await app.close()
   app=undefined
-  const scheduled=items.map(item=>({...item,triggers:[
+  const library=path.join(home,'macros','library.json')
+  const reviewed=JSON.parse(await readFile(library,'utf8'))
+  const scheduled=reviewed.items.map(item=>({...item,triggers:[
     {kind:'interval',id:'timer'+item.id,seconds:1,enabled:true}
   ]}))
-  await writeFile(path.join(home,'macros','library.json'),JSON.stringify({version:1,items:scheduled}))
+  await writeFile(library,JSON.stringify({...reviewed,items:scheduled}))
   app=await launch({home,port})
   const pending='document.querySelectorAll("[data-macro-id][data-run-state=approval]").length'
   await wait(pending+'===2')

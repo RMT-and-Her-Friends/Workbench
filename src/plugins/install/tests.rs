@@ -355,6 +355,84 @@ fn interrupted_publish_restores_only_the_original_folder() {
     assert!(!f.bundled.join("rmt-basic").exists());
 }
 
+#[test]
+fn recovery_only_removes_owned_unmodified_stages_after_unlock() {
+    let f = Fixture::new();
+    let area = Area::new(&f.home, &f.bundled, false).unwrap();
+    let lock = area.lock().unwrap();
+    let bytes = community("1.0.0", "one");
+    let stage = || {
+        let mut package = Package::open(&bytes).unwrap();
+        let stage = area.stage("demo", &package.layout).unwrap();
+        package.unpack(Some(&stage.join("demo"))).unwrap();
+        stage
+    };
+    let complete = stage();
+    let partial = stage();
+    fs::remove_file(partial.join("demo/bin/tool")).unwrap();
+    let unknown = stage();
+    fs::remove_file(unknown.with_extension("owner")).unwrap();
+    let altered = stage();
+    fs::write(altered.join("demo/bin/tool"), "two").unwrap();
+    let extra = stage();
+    fs::write(extra.join("demo/notes"), "keep").unwrap();
+    let linked = stage();
+    fs::hard_link(linked.join("demo/bin/tool"), f.home.join("second")).unwrap();
+    recover(&f.home, &f.bundled).unwrap();
+    assert!(complete.exists());
+    drop(lock);
+    recover(&f.home, &f.bundled).unwrap();
+    for path in [complete, partial] {
+        assert!(!path.exists() && !path.with_extension("owner").exists());
+    }
+    for path in [unknown, altered, extra, linked] {
+        assert!(path.join("demo/bin/tool").exists());
+    }
+}
+
+#[test]
+fn finishing_a_swapped_update_retires_only_the_verified_old_backup() {
+    for modified in [false, true] {
+        let f = Fixture::new();
+        f.install(&community("1.0.0", "one"), false).unwrap();
+        f.install(&community("2.0.0", "two"), false).unwrap();
+        let area = Area::new(&f.home, &f.bundled, false).unwrap();
+        let old = area.receipt("demo").unwrap().unwrap();
+        let target = area.dir.join("demo");
+        let bytes = community("3.0.0", "three");
+        let mut package = Package::open(&bytes).unwrap();
+        let stage = area.stage("demo", &package.layout).unwrap();
+        let incoming = stage.join("demo");
+        package.unpack(Some(&incoming)).unwrap();
+        let next = Receipt {
+            name: "demo".into(),
+            folder: "demo".into(),
+            revision: storage::unique(),
+            current: tree(&incoming).unwrap(),
+            backup: Some(old.current.clone()),
+            version: Some("2.0.0".into()),
+        };
+        let pending = area.state.join("pending");
+        fs::write(&pending, serde_json::to_vec(&next).unwrap()).unwrap();
+        fs::create_dir(area.slot(&next)).unwrap();
+        fs::rename(&target, area.slot(&next).join("demo")).unwrap();
+        fs::rename(incoming, &target).unwrap();
+        if modified {
+            fs::write(area.slot(&old).join("demo/bin/tool"), "keep").unwrap();
+        }
+        recover(&f.home, &f.bundled).unwrap();
+        assert!(!pending.exists() && !stage.exists());
+        assert_eq!(area.slot(&old).exists(), modified);
+        assert_eq!(f.plugin().version, "3.0.0");
+        // A stale cleanup marker cannot retire the live rollback slot.
+        area.retire(&next);
+        recover(&f.home, &f.bundled).unwrap();
+        f.rollback().unwrap();
+        assert_eq!(f.plugin().version, "2.0.0");
+        assert!(!area.slot(&next).exists());
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_tar_archive_with_recursive_directory_is_supported() {

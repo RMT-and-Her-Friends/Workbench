@@ -433,7 +433,7 @@ impl Shared {
         variable: &Variable,
         args: Operands,
         stop: &AtomicBool,
-        now: impl Fn() -> Result<Instant, String>,
+        now: impl Fn() -> Result<Instant, crate::tool_executor::Cancelled>,
     ) -> Result<Value, super::Fault> {
         let key = &variable.name;
         if variable.op == Op::Wait {
@@ -463,7 +463,7 @@ impl Shared {
         }
         let mut state = self.state.lock().map_err(|_| BUSY)?;
         if stop.load(Ordering::Acquire) {
-            return Err("已取消".into());
+            return Err(crate::tool_executor::Cancelled.into());
         }
         self.change(&mut state, key, variable.op, args)
             .map_err(Into::into)

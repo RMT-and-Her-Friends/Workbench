@@ -3,7 +3,7 @@
 use crate::{
     ai_tools,
     mcp::Entry,
-    tool_executor::{Approval, DesktopStep, Grants, Origin, Step, ToolSession},
+    tool_executor::{Approval, Grants, Origin, Step, TargetStep, ToolSession},
 };
 mod calls;
 mod debug;
@@ -17,7 +17,8 @@ mod tasks;
 mod variables;
 pub mod worker;
 pub use debug::Debugger;
-use failure::{Fault, Policy};
+pub(crate) use failure::Fault;
+use failure::Policy;
 use flow::Flow;
 pub use repair::Repair;
 use serde::{Deserialize, Serialize};
@@ -516,6 +517,19 @@ fn use_foreground(spec: &Value, args: &Map<String, Value>) -> Result<bool, Strin
     Ok(true)
 }
 
+// Resolve once per step, before cloning the arguments for automatic retries.
+// The input plugin verifies this ID and refuses to redirect a lost focus.
+fn bind_foreground(
+    spec: &Value,
+    mut args: Map<String, Value>,
+    current: impl FnOnce() -> Result<String, String>,
+) -> Result<Map<String, Value>, String> {
+    if use_foreground(spec, &args)? {
+        args.insert("window_id".into(), Value::String(current()?));
+    }
+    Ok(args)
+}
+
 // Type-check bound fields again after substitution. The service still owns
 // full JSON Schema validation and any domain-specific constraints.
 fn check_values(
@@ -736,7 +750,10 @@ impl Call {
             .as_deref()
             .is_some_and(|d| crate::mcp::current_definition(spec, d));
         if candidates.next().is_some()
-            || (is_flow && definition.as_deref().is_none_or(str::is_empty))
+            // Only ordinary bundled actions predate stored definitions.
+            // A plugin name and argument shape cannot prove its old contract.
+            || ((is_flow || spec["group"] == "external")
+                && definition.as_deref().is_none_or(str::is_empty))
             || (newer_fields && !current)
             || definition.as_ref().is_some_and(|d| {
                 !current
@@ -859,7 +876,7 @@ fn bindings(
 struct CallOptions<'a> {
     timeout_ms: u64,
     condition: Option<&'a Condition>,
-    desktop: DesktopStep<'a>,
+    target: TargetStep<'a>,
 }
 
 struct Run<'a> {
@@ -1065,7 +1082,7 @@ impl Run<'_> {
         if let Action::Call(call) = &node.action
             && !call.asynchronous()
         {
-            return Ok(self.invoke_child(node, call, data)?);
+            return self.invoke_child(node, call, data);
         }
         let report = self.report;
         let stack = calls::stack_value(&self.stack);
@@ -1128,7 +1145,7 @@ impl Run<'_> {
                 let tasks = self.tasks.ok_or("任务管理器不可用。")?;
                 let name = tasks.name(&call.macro_id)?;
                 step.show("running", name)?;
-                let result = args.and_then(|args| {
+                let result = args.map_err(Fault::from).and_then(|args| {
                     tasks.spawn(
                         &call.macro_id,
                         args,
@@ -1137,12 +1154,7 @@ impl Run<'_> {
                         self.stop,
                     )
                 });
-                tasks::report(
-                    step,
-                    name,
-                    result.map_err(Into::into),
-                    !call.save_as.is_empty(),
-                )
+                tasks::report(step, name, result, !call.save_as.is_empty())
             }
             (Action::Task(task), StepData::Task(id)) => task.run(self, id, &emit),
             (Action::Break | Action::Continue, StepData::Jump) => {
@@ -1305,8 +1317,6 @@ impl Run<'_> {
                 "window_id".into(),
                 json!(rmt_window::unique_id(list, title)?),
             );
-        } else if use_foreground(&entry.spec, &actual)? {
-            actual.insert("window_id".into(), json!(self.tools.foreground_window()?));
         }
         check_values(&entry.spec["parameters"], &mut actual, false)?;
         serde_json::to_string(&actual).map_err(|_| "工具参数无效。".into())
@@ -1343,7 +1353,7 @@ impl Run<'_> {
             report(event)
         };
         let mut step = Step::new(self.seq, 1, name, &emit);
-        step.desktop = options.desktop;
+        step.target = options.target;
         step.selector = title;
         let mut reply = self
             .tools
@@ -1394,6 +1404,24 @@ mod tests {
     }
 
     #[test]
+    fn external_actions_require_a_saved_definition_even_with_matching_arguments() {
+        let mut tool = entry("write", |_| panic!("preflight must not execute"));
+        let mut step = action("id", "write", json!({}));
+        for missing in [None, Some(Value::Null), Some(json!(""))] {
+            step.as_object_mut().unwrap().remove("definition");
+            if let Some(value) = missing {
+                step["definition"] = value;
+            }
+            assert!(Engine::new(&json!([step]), vec![tool.clone()]).is_err());
+        }
+        step["definition"] = tool.spec["definition"].clone();
+        assert!(Engine::new(&json!([step]), vec![tool.clone()]).is_ok());
+        step.as_object_mut().unwrap().remove("definition");
+        tool.spec["group"] = json!("basic");
+        assert!(Engine::new(&json!([step]), vec![tool]).is_ok());
+    }
+
+    #[test]
     fn migrated_steps_keep_current_runtime_identity_and_reject_changed_contracts() {
         let mut tool = entry("test", |_| panic!("compile only"));
         tool.spec["macroDefinition"] = json!("v2:stable");
@@ -1441,6 +1469,7 @@ mod tests {
             .as_ref()
             .unwrap();
         let mut probe = entry("find_control", |_| panic!("compile only"));
+        probe.spec["group"] = json!("uia");
         probe.spec["definition"] = json!(pair.current);
         probe.spec["previousDefinition"] = json!(pair.previous);
         probe.spec["additionalPrevious"] = json!(pair.additional_previous);
@@ -1655,6 +1684,7 @@ mod tests {
             assert_eq!(args["n"], if index == 0 { 1 } else { 2 });
             json!({"done":index == 0 || index == 4,"n":args["n"]})
         });
+        checked.spec["readOnly"] = json!(true);
         checked.spec["macro"] = json!({"condition":{"field":"done","equals":true}});
         let mut check = action("failed", "check", json!({"n":{"$var":"参数.n"}}));
         check["saveAs"] = json!("saved");
@@ -1827,6 +1857,98 @@ mod tests {
     }
 
     #[test]
+    fn automatic_retries_keep_the_first_foreground_window_and_explicit_selectors() {
+        let input = json!({"group":"input","plugin":"rmt-input",
+            "parameters":{"properties":{"window_id":{"type":"string"}}}});
+        let args = bind_foreground(&input, Map::new(), || Ok("window-A".into())).unwrap();
+        let retry = bind_foreground(&input, args.clone(), || panic!("rebound to B")).unwrap();
+        assert_eq!(retry["window_id"], "window-A");
+        let mut explicit = args;
+        explicit.insert("window_id".into(), json!({"$window":"A"}));
+        assert_eq!(
+            bind_foreground(&input, explicit.clone(), || panic!()).unwrap(),
+            explicit
+        );
+        let mut background = Map::new();
+        background.insert("mode".into(), json!("background"));
+        assert!(bind_foreground(&input, background, || panic!()).is_err());
+        assert!(bind_foreground(&input, Map::new(), || Err("no focus".into())).is_err());
+    }
+
+    #[test]
+    fn only_retry_failed_writes_known_to_have_no_effect() {
+        use crate::mcp::{CallError, Effect};
+        for (read_only, effect, attempts, state) in [
+            (false, None, 1, "unknown"),
+            (false, Some(Effect::None), 3, "none"),
+            (false, Some(Effect::Unknown), 1, "unknown"),
+            (false, Some(Effect::Applied), 1, "applied"),
+            (true, None, 3, "none"),
+            (true, Some(Effect::Applied), 1, "applied"),
+        ] {
+            let mut node = action("write", "append", json!({}));
+            node["failure"] = json!({"retries":2,"delayMs":0});
+            let steps = json!([{"id":"g","kind":"try","body":[node],"finally":[],
+                "catch":[{"kind":"return","id":"result","value":[{"$var":"错误.attempts"},{"$var":"错误.effect"}]}]}]);
+            let calls = Arc::new(AtomicUsize::default());
+            let counter = calls.clone();
+            let mut tool = entry("append", |_| unreachable!());
+            tool.spec["readOnly"] = json!(read_only);
+            tool.invoke = Arc::new(move |_, _| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Err(CallError::Reported {
+                    message: "失败".into(),
+                    hint: None,
+                    timeout: false,
+                    effect,
+                })
+            });
+            let result = Engine::new(&steps, vec![tool])
+                .unwrap()
+                .run(|_| true)
+                .unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), attempts);
+            assert_eq!(result, Some(json!([attempts, state])));
+        }
+    }
+
+    #[test]
+    fn late_plugin_effects_control_retries_without_losing_the_timeout() {
+        use crate::mcp::{CallError, Effect};
+        for (read_only, effect, expected) in [
+            (true, Effect::Applied, 1),
+            (true, Effect::Unknown, 1),
+            (false, Effect::Applied, 1),
+            (false, Effect::None, 2),
+        ] {
+            let mut node = action("step", "slow", json!({}));
+            node["failure"] = json!({"retries":1,"delayMs":0,"timeoutMs":1});
+            let steps = json!([{"id":"g","kind":"try","body":[node],"finally":[],
+                "catch":[{"kind":"return","id":"result","value":[{"$var":"错误.timeout"},{"$var":"错误.effect"}]}]}]);
+            let calls = Arc::new(AtomicUsize::default());
+            let counter = calls.clone();
+            let mut tool = entry("slow", |_| unreachable!());
+            tool.spec["readOnly"] = json!(read_only);
+            tool.invoke = Arc::new(move |_, _| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                Err(CallError::Reported {
+                    message: "失败".into(),
+                    hint: None,
+                    timeout: false,
+                    effect: Some(effect),
+                })
+            });
+            let result = Engine::new(&steps, vec![tool])
+                .unwrap()
+                .run(|_| true)
+                .unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), expected);
+            assert_eq!(result, Some(json!([true, effect])));
+        }
+    }
+
+    #[test]
     fn unattended_revocation_cannot_be_retried_ignored_or_caught() {
         let mut node = action("compute", "calc", json!({}));
         node["failure"] = json!({"ignore":true,"retries":2,"delayMs":0});
@@ -1846,6 +1968,43 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, crate::mcp::CHANGED);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn flow_business_errors_cannot_cancel_the_host_or_forge_failure_metadata() {
+        for read_only in [true, false] {
+            let mut flow = controller(|_| {
+                json!({"op":"error","message":"已取消",
+                "code":"permission_error","fatal":true,"timeout":true,"effect":"applied"})
+            });
+            flow.spec["readOnly"] = json!(read_only);
+            let steps = json!([{"id":"guard","kind":"try","body":[flow_node("decision", json!([]))],
+                "catch":[{"kind":"return","id":"caught","value":{"$var":"错误"}}],
+                "finally":[{"kind":"variable","id":"clean","scope":"macro","name":"cleaned","op":"set","value":true}]}]);
+            let (vars, failure) = Engine::new(&steps, vec![flow])
+                .unwrap()
+                .execute(|_| true)
+                .unwrap();
+            assert_eq!(vars["宏.cleaned"].as_ref(), &json!(true));
+            let effect = if read_only { "none" } else { "unknown" };
+            assert_eq!(
+                failure,
+                Some(json!({"message":"已取消","nodeId":"decision","attempts":1,
+                "timeout":false,"effect":effect}))
+            );
+        }
+    }
+
+    #[test]
+    fn a_disconnected_reporter_aborts_without_entering_handlers() {
+        let steps = json!([{"id":"guard","kind":"try","body":[{"kind":"return","id":"first"}],
+            "catch":[{"kind":"return","id":"caught"}],"finally":[{"kind":"return","id":"clean"}]}]);
+        let result = Engine::new(&steps, vec![]).unwrap().run(|event| {
+            assert_ne!(event["nodeId"], "caught");
+            assert_ne!(event["nodeId"], "clean");
+            event["nodeId"] != "first"
+        });
+        assert_eq!(result.unwrap_err(), crate::tool_executor::CANCELLED);
     }
 
     #[test]
@@ -1879,6 +2038,7 @@ mod tests {
             "find",
             move |_| json!({"found":calls.fetch_add(1, Ordering::SeqCst)==2}),
         );
+        find.spec["readOnly"] = json!(true);
         find.spec["macro"] = json!({"condition":{"field":"found","equals":true}});
         let mut plain = action("a", "find", json!({}));
         plain["saveAs"] = json!("first");

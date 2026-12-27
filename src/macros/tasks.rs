@@ -2,6 +2,10 @@
 //! tool bindings, grants, cancellation and result slots. Only the desktop
 //! session holds task IDs and outcomes. They are never written to the library.
 use super::{Approval, End, Engine, Registry, RunControl, Shared};
+use crate::{
+    macro_engine::Fault,
+    tool_executor::{CANCELLED, Cancelled, Checkpoint},
+};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{HashMap, VecDeque},
@@ -15,7 +19,6 @@ use std::{
 
 pub(super) type Emit = Arc<dyn Fn(&str, Value) -> bool + Send + Sync>;
 const UNKNOWN: &str = "找不到任务，任务 ID 无效或记录已过期。";
-const CANCELLED: &str = "已取消";
 const HISTORY: usize = 256;
 const HISTORY_BYTES: usize = 64 * 1024 * 1024;
 // A fast loop must not be able to start an unbounded number of OS processes.
@@ -30,6 +33,7 @@ struct Active {
 }
 
 struct Outcome {
+    finished_at: Instant,
     result: Result<Option<Value>, String>,
     end: End,
     bytes: usize,
@@ -200,7 +204,12 @@ impl Pool {
         if end != End::Exited || result.is_err() {
             state.stop_descendants(id);
         }
-        let outcome = Arc::new(Outcome { result, end, bytes });
+        let outcome = Arc::new(Outcome {
+            finished_at: Instant::now(),
+            result,
+            end,
+            bytes,
+        });
         state.recent.push_back((id.to_owned(), outcome.clone()));
         state.trim(HISTORY_BYTES);
         self.changed.notify_all();
@@ -212,9 +221,11 @@ impl Pool {
         caller: &str,
         id: &str,
         timeout_ms: u64,
-        clock: impl Fn() -> Result<Instant, String>,
-    ) -> Result<Option<Value>, String> {
-        let mut start = None;
+        checkpoint: impl Fn() -> Checkpoint,
+    ) -> Result<Option<Value>, Fault> {
+        let start = Instant::now();
+        let timeout = Duration::from_millis(timeout_ms);
+        let mut paused = Duration::ZERO;
         let mut state = self.lock();
         let mut target = id;
         loop {
@@ -231,25 +242,39 @@ impl Pool {
             // Keep the wait edge and pinned result, but don't hold the pool
             // while a caller is paused. Other tasks must be free to finish.
             drop(state);
-            let now = clock();
+            let pause = checkpoint();
             state = self.lock();
-            let now = match now {
-                Ok(now) => now,
-                Err(error) => break Err(error),
+            let pause = match pause {
+                Ok(interval) => interval,
+                Err(cancelled) => break Err(Fault::from(cancelled)),
             };
-            match state.outcome(id) {
-                Err(message) => break Err(message),
-                Ok(Some(outcome)) => break Ok(Some(outcome)),
-                Ok(None) => {}
-            }
+            let outcome = match state.outcome(id) {
+                Err(message) => break Err(message.into()),
+                Ok(result) => result,
+            };
             let mut interval = Duration::from_millis(30);
-            if timeout_ms != 0 {
-                let elapsed = now.duration_since(*start.get_or_insert(now));
-                let left = Duration::from_millis(timeout_ms).saturating_sub(elapsed);
+            if !timeout.is_zero() {
+                // A delayed wakeup can see either an on-time or a late result.
+                // A pause after completion must not undo an expired deadline.
+                let until = outcome
+                    .as_ref()
+                    .map_or_else(Instant::now, |o| o.finished_at);
+                if let Some(interval) = pause {
+                    paused += until
+                        .min(interval.end)
+                        .saturating_duration_since(interval.start);
+                }
+                let elapsed = until
+                    .saturating_duration_since(start)
+                    .saturating_sub(paused);
+                let left = timeout.saturating_sub(elapsed);
                 if left.is_zero() {
                     break Ok(None);
                 }
                 interval = interval.min(left);
+            }
+            if outcome.is_some() {
+                break Ok(outcome);
             }
             (state, _) = self
                 .changed
@@ -269,7 +294,7 @@ impl Pool {
         }
         match &outcome.result {
             Ok(value) => Ok(Some(value.clone().unwrap_or(Value::Null))),
-            Err(message) => Err(format!("等待的任务执行失败。{message}")),
+            Err(message) => Err(format!("等待的任务执行失败。{message}").into()),
         }
     }
 }
@@ -341,7 +366,7 @@ impl Context {
         save_as: &str,
         detached: bool,
         stop: &AtomicBool,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, Fault> {
         let name = self.name(macro_id)?.to_owned();
         let id = rmt_workbench::token().map_err(|_| "无法创建任务 ID。")?;
         let mut engine = Engine::from_target(
@@ -370,12 +395,12 @@ impl Context {
             let mut state = self.pool.lock();
             // Serialize registration with stop-all and parent cancellation.
             if stop.load(Ordering::Acquire) {
-                return Err(CANCELLED.into());
+                return Err(Cancelled.into());
             }
             if state.active.len() >= MAX_RUNNING {
-                return Err(format!(
-                    "已有 {MAX_RUNNING} 个异步任务在运行，请先等待部分任务完成。"
-                ));
+                return Err(
+                    format!("已有 {MAX_RUNNING} 个异步任务在运行，请先等待部分任务完成。").into(),
+                );
             }
             state.active.insert(
                 id.clone(),
@@ -391,7 +416,7 @@ impl Context {
             "parentName":self.name,"detached":detached,"saveAs":save_as});
         if !emit("macro.task", event) {
             self.pool.finish(&id, Err(CANCELLED.into()));
-            return Err(CANCELLED.into());
+            return Err(Cancelled.into());
         }
         engine.tasks = Some(child.clone());
         let log = super::log::RunLog::new(&id, macro_id, &name, "task", Some(&self.id));
@@ -421,7 +446,7 @@ impl Context {
             let message = "无法启动异步任务。".to_owned();
             let outcome = self.pool.finish(&id, Err(message.clone()));
             super::done(emit, &log, &outcome.result, outcome.end, started);
-            return Err(message);
+            return Err(message.into());
         }
         Ok(Value::String(id))
     }
@@ -430,9 +455,9 @@ impl Context {
         &self,
         id: &str,
         timeout_ms: u64,
-        clock: impl Fn() -> Result<Instant, String>,
-    ) -> Result<Option<Value>, String> {
-        self.pool.wait(&self.id, id, timeout_ms, clock)
+        checkpoint: impl Fn() -> Checkpoint,
+    ) -> Result<Option<Value>, Fault> {
+        self.pool.wait(&self.id, id, timeout_ms, checkpoint)
     }
 
     pub(crate) fn query(&self, id: &str) -> Result<Value, String> {
@@ -513,11 +538,8 @@ mod tests {
         assert_eq!(pause("caller", true).unwrap(), true);
         assert_eq!(pause("caller", true).unwrap(), false);
         let waiting = pool.clone();
-        let join = thread::spawn(move || {
-            waiting.wait("caller", "target", 0, || {
-                control.checkpoint().map(|_| Instant::now())
-            })
-        });
+        let join =
+            thread::spawn(move || waiting.wait("caller", "target", 0, || control.checkpoint()));
         for state in ["pausing", "paused"] {
             assert_eq!(
                 rx.recv_timeout(Duration::from_secs(3)).unwrap()["state"],
@@ -537,19 +559,57 @@ mod tests {
     fn task_timeout_uses_active_execution_time() {
         let pool = Pool::default();
         register(&pool, "target", &[]);
-        let start = Instant::now();
-        let checks = std::cell::Cell::new(0);
         let value = pool
-            .wait("caller", "target", 1, || {
-                let n = checks.get() + 1;
-                checks.set(n);
-                if n == 3 {
-                    pool.finish("target", Ok(Some(json!(42))));
-                }
-                Ok(start)
+            .wait("caller", "target", 10, || {
+                let paused = Instant::now();
+                thread::sleep(Duration::from_millis(18));
+                pool.finish("target", Ok(Some(json!(42))));
+                Ok(Some(paused..Instant::now()))
             })
             .unwrap();
         assert_eq!(value, Some(json!(42)));
+    }
+
+    #[test]
+    fn task_deadline_uses_completion_time_even_if_observation_is_delayed() {
+        for late in [true, false] {
+            let pool = Pool::default();
+            register(&pool, "target", &[]);
+            let value = pool
+                .wait("caller", "target", 10, || {
+                    if late {
+                        thread::sleep(Duration::from_millis(18));
+                    }
+                    pool.finish("target", Ok(Some(json!(42))));
+                    thread::sleep(Duration::from_millis(18));
+                    Ok(None)
+                })
+                .unwrap();
+            assert_eq!(value, (!late).then_some(json!(42)));
+            assert!(pool.lock().waiting.is_empty());
+            // Timeout of this wait must not erase the completed task.
+            assert_eq!(
+                pool.wait("later", "target", 1, || Ok(None)).unwrap(),
+                Some(json!(42))
+            );
+        }
+    }
+
+    #[test]
+    fn a_pause_after_the_result_cannot_reclassify_a_late_completion() {
+        let pool = Pool::default();
+        register(&pool, "target", &[]);
+        assert!(
+            pool.wait("caller", "target", 10, || {
+                thread::sleep(Duration::from_millis(18));
+                pool.finish("target", Ok(Some(json!(42))));
+                let paused = Instant::now();
+                thread::sleep(Duration::from_millis(18));
+                Ok(Some(paused..Instant::now()))
+            })
+            .unwrap()
+            .is_none()
+        );
     }
 
     #[test]
@@ -557,22 +617,25 @@ mod tests {
         let pool = Pool::default();
         register(&pool, "b", &[]);
         assert!(
-            pool.wait("a", "a", 1, || Ok(Instant::now()))
+            pool.wait("a", "a", 1, || Ok(None))
                 .unwrap_err()
+                .message
                 .contains("自身")
         );
         pool.lock().waiting.insert("b".into(), "a".into());
         assert!(
-            pool.wait("a", "b", 1, || Ok(Instant::now()))
+            pool.wait("a", "b", 1, || Ok(None))
                 .unwrap_err()
+                .message
                 .contains("循环")
         );
         pool.lock().waiting.remove("b");
-        assert_eq!(pool.wait("a", "b", 1, || Ok(Instant::now())).unwrap(), None);
+        assert_eq!(pool.wait("a", "b", 1, || Ok(None)).unwrap(), None);
         assert!(pool.lock().waiting.is_empty());
         assert_eq!(
-            pool.wait("a", "b", 0, || Err(CANCELLED.into()))
-                .unwrap_err(),
+            pool.wait("a", "b", 0, || Err(Cancelled))
+                .unwrap_err()
+                .message,
             CANCELLED
         );
         assert!(pool.lock().waiting.is_empty());
@@ -602,7 +665,10 @@ mod tests {
     #[test]
     fn completed_results_are_typed_and_pinned_for_pending_waiters() {
         let pool = Pool::default();
-        let wait = |id| pool.wait("caller", id, 1, || Ok(Instant::now()));
+        let wait = |id| {
+            pool.wait("caller", id, 1, || Ok(None))
+                .map_err(|e| e.message)
+        };
         register(&pool, "data", &[]);
         pool.lock().waiting.insert("caller".into(), "data".into());
         let data = json!([false, 4, null, {"$var":"literal"}]);

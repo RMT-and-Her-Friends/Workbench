@@ -4,7 +4,7 @@ import {request,runtimeEvents} from '../protocol.js'
 import {sessionButton} from '../session-view.js'
 import {initJournal} from '../journal.js'
 import {role,find,detail,confirmAction,notify,tool} from '../ai/controls.js'
-import {editor,button,dialog,setCatalog,validate,replacementIssue,macroTools,contributions,callSnapshot,findStep,stepTitle,describe,branches} from './steps.js'
+import {editor,button,dialog,setCatalog,validate,replacementIssue,macroTools,bindingTools,contributions,callSnapshot,findStep,stepTitle,describe,branches} from './steps.js'
 import {assist} from './assist.js'
 import {launcherPanel} from './launcher.js'
 import {openTimeline} from './timeline.js'
@@ -301,7 +301,7 @@ function saveLinked(change,direction){
     plan.apply()
     revision=result.revision
     saved=++version
-    history.commitLinked(change,direction)
+    history.commitLinked(change,direction,library.items)
     if(plan.renameShared){
       links.moved(change,direction,result.sharedVersion)
       edit.sidebar.sharedVariables(result.shared)
@@ -315,7 +315,7 @@ function saveLinked(change,direction){
 function checkTools(){
   if(!library||!catalogReady||linkedSave)return
   find('#tool-menu:popover-open')?.hidePopover()
-  const stamp=version,catalog=catalogVersion,tools=contributions()
+  const stamp=version,catalog=catalogVersion,tools=bindingTools()
   const plan=definitionMigration(library.items,tools)
   const {changes,issues}=plan
   const owners=new Set(changes.map(c=>c.item))
@@ -1403,7 +1403,7 @@ export function initMacros(config){
   role('macro-redo').onclick=()=>travel('redo')
   links=variableTools({items:()=>library.items,active:()=>active,path,save:saveLinked,
     showReferences:(name,lookup)=>globalFind.showReferences(name,lookup)})
-  edit=editor({uuid,change:()=>edited(active,false,inputGroup),render,pickers,links,
+  edit=editor({uuid,change:()=>edited(active,false,inputGroup),render,pickers,links,expansions:history.expansions,
     extract:selection=>custom.extract(active,selection),lookupMacro:parent,openMacro:id=>{
     const target=parent(id)
     if(target?.kind==='macro')select(target,true)

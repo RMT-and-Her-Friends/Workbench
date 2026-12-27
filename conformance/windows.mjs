@@ -19,6 +19,23 @@ if (!existsSync(exe)) throw new Error(`Missing ${exe}. Build Workbench first.`)
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
+// Fixture libraries are written before their external plugins are enabled.
+// Review each requested step in the active macro using the real editor.
+export async function reviewFixtureTools(main, steps) {
+  for (const {id, rawName} of steps) {
+    const card = `.mc-card[data-node-id="${id}"][data-action="${rawName}"]`
+    const target = selector => `document.querySelector(${JSON.stringify(card + ' ' + selector)})`
+    const toggle = target('[data-role=macro-expand]')
+    const adopt = target('[data-role=macro-adopt-definition]')
+    await main.wait(target('.mc-warning') + '?.textContent.includes("工具定义已变更")')
+    await main.eval(`if (${toggle}.ariaExpanded !== 'true') ${toggle}.click()`)
+    await main.wait(adopt + '?.getClientRects().length')
+    await main.eval(adopt + '.click()')
+    await main.wait(`!${adopt} && !${target('.mc-warning')}.textContent.includes("工具定义已变更")`)
+  }
+  await main.wait('document.querySelector("[data-role=macro-save]").textContent.includes("已保存")')
+}
+
 // A Windows decoder can briefly hold the previous frame open. Replace it
 // atomically between polls so a reader never sees a half-written image.
 export async function replaceTestFrame(frame, image) {

@@ -277,6 +277,17 @@ function bindingRow(control,list,feedback) {
   return row
 }
 
+// Provider contexts are literal. For an editable step, count only the minimum
+// size of each binding until the host has resolved its actual arguments.
+export function argumentSizeIssue(spec,args,bindings=false) {
+  if (!spec?.argumentKiB) return ''
+  const json = JSON.stringify(args,bindings ? (_,value)=>binding(value)?0:value : undefined)
+  const limit = spec.argumentKiB * 1024
+  if (json.length*3 > limit && new TextEncoder().encode(json).length > limit)
+    return '单次参数合计最多 '+spec.argumentKiB+' KiB（UTF-8 JSON），请缩小范围或分批处理'
+  return ''
+}
+
 // Only parsed values belong in args. Pending edits have to survive folding
 // a step or reopening the library, and must prevent execution of stale data.
 export function validateArgs(step, spec) {
@@ -304,14 +315,8 @@ export function validateArgs(step, spec) {
       }
     }
   }
-  if (spec.argumentKiB) {
-    // Count only the minimum size of each binding. The host checks the final
-    // arguments again after resolving variables and injecting protocol state.
-    const json = JSON.stringify(args,(_,value)=>binding(value)?0:value)
-    const limit = spec.argumentKiB * 1024
-    if (json.length*3 > limit && new TextEncoder().encode(json).length > limit)
-      return '单次参数合计最多 '+spec.argumentKiB+' KiB（UTF-8 JSON），请缩小范围或分批处理'
-  }
+  const sizeIssue = argumentSizeIssue(spec,args,true)
+  if (sizeIssue) return sizeIssue
   if (fields.some(f => f.windowTitle) && fields.some(f => f.key === 'path') &&
       !binding(args.desktop) && [args.window_id,args.path,args.desktop===true].filter(Boolean).length!==1)
     return '请选择目标窗口、图片路径或整个桌面中的一项'

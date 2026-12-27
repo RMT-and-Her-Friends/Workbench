@@ -244,6 +244,33 @@ test('extract inside nested inline blocks uses the nearest action output and res
   assert.equal(action.action.output,'结果')
 })
 
+test('a plugin loop cannot capture a read before a write as a fixed input across turns',()=>{
+  const init={...variable('macro','x'),value:'A'}
+  const loop={...flow([
+    {...variable('shared','记录','append'),value:ref('宏.x')},
+    {...variable('macro','x'),value:'B'}
+  ]),args:{count:2}}
+  const item=macro('source',[init,loop])
+  const before=structuredClone(item)
+  assert.throws(()=>extract(item,loop.branches.body),/宏\.x.*上一轮/)
+  assert.throws(()=>extract(item,item.steps,1,1),/宏\.x.*上一轮.*初始化/)
+  assert.deepEqual(item,before)
+  const {action,call}=extract(item)
+  assert.deepEqual(call.args,{})
+  assert.deepEqual(action.steps,before.steps)
+  const single=extractAction({item,list:item.steps,start:1,count:1,name:'一次',uuid,isLoop:()=>false})
+  assert.deepEqual(single.call.args,{x:ref('宏.x')})
+})
+
+test('a repeated selection must carry even implicit reads and conditional writes across turns',()=>{
+  const body=[variable('macro','x','read'),group([branch([variable('macro','x')])])]
+  const loop={kind:'while',id:'w',left:'共享.继续',op:'exists',maxIterations:2,body:[group(body)]}
+  const item=macro('source',[variable('macro','x'),loop])
+  assert.throws(()=>extract(item,body),/宏\.x.*上一轮/)
+  body.unshift(variable('macro','x'))
+  assert.deepEqual(extract(item,body).call.args,{})
+})
+
 test('preserve macro counters across loop iterations',()=>{
   const body=[variable('macro','序号','add'),tool('use',{value:ref('宏.序号')})]
   const item=macro('source',[flow(body)])
@@ -263,6 +290,49 @@ test('implicit reads seed scoped variables and locally initialized values need n
   assert.equal(action.steps[0].op,'set')
   assert.deepEqual(action.steps[0].value,ref('参数.原值'))
   assert.deepEqual(action.steps.at(-1),item.steps.at(-1))
+})
+
+test('scope-named ordinary results take precedence in caller reads, action outputs and feedback',()=>{
+  for(const label of ['共享','宏','局部']){
+    const init={...variable('shared','x'),value:77}
+    const save={...variable('local','obj'),value:{x:42},saveAs:label}
+    const use=tool('read',{x:ref(label+'.x')})
+    const item=macro('root',[init,save,use])
+    const before=structuredClone(item)
+    const {action,call}=extract(item,item.steps,1,1)
+    assert.equal(call.saveAs,label)
+    assert.equal(action.action.output,label)
+    assert.deepEqual(action.steps,[save])
+    const consumer=extract(item,item.steps,2,1)
+    assert.deepEqual(consumer.call.args,{[label]:ref(label)})
+    assert.deepEqual(consumer.action.steps[0].args.x,ref('参数.'+label+'.x'))
+    assert.deepEqual(extract(item,item.steps,1,2).action.steps,[save,use])
+    assert.deepEqual(item,before)
+    const wrapped=macro('wrapped',[group([save])])
+    wrapped.action={enabled:true,inputs:[],output:label+'.x'}
+    assert.equal(extract(wrapped).call.saveAs,label)
+    const loop={...flow([save]),feedback:{body:label+'.x'}}
+    assert.equal(extract(macro('loop',[loop]),loop.branches.body).call.saveAs,label)
+    const maybe=macro('maybe',[branch([save]),use])
+    assert.throws(()=>extract(maybe,maybe.steps,0,1),/部分分支/)
+    assert.throws(()=>extract(maybe,maybe.steps,1,1),/作用域冲突/)
+  }
+})
+
+test('extracting an explicit variable read cannot bind a result hiding its scope',()=>{
+  for(const [scope,label] of [['local','局部'],['macro','宏']]){
+    const init={...variable(scope,'count'),value:42}
+    const shadow={...variable('local','obj'),value:{count:7},saveAs:label}
+    const read={...variable(scope,'count','read'),saveAs:'selected'}
+    const item=macro('root',[init,shadow,read,{kind:'return',id:'done',value:ref('selected')}])
+    const before=structuredClone(item)
+    assert.throws(()=>extract(item,item.steps,2,1),/作用域冲突/)
+    assert.deepEqual(item,before)
+    shadow.saveAs='other'
+    const result=extract(item,item.steps,2,1)
+    assert.deepEqual(result.call.args,{count:ref(label+'.count')})
+    assert.equal(result.call.saveAs,'selected')
+  }
 })
 
 test('reject crossing control flow, ambiguous outputs and escaping writes without mutating the item',()=>{
@@ -293,6 +363,22 @@ function sample(){
     presets:[{name:'例',args:{词:'指定值'}}]}
   return {item,items:[item,other,child,macro('unrelated',[])]}
 }
+
+test('action packages preserve and validate run limits on the root and its dependencies',()=>{
+  const {item,items}=sample()
+  item.maxRunSeconds=120
+  items[1].maxRunSeconds=0
+  items[2].maxRunSeconds=604800
+  const data=exportAction({item,items})
+  const copies=importAction({data,items,uuid}).items
+  for(const list of [data.items,copies])assert.deepEqual(list.map(m=>m.maxRunSeconds),[120,604800,0])
+  for(const invalid of [-1,604801,1.5,'60',null]){
+    data.items[1].maxRunSeconds=invalid
+    assert.throws(()=>importAction({data,items,uuid}),/最长运行时间/)
+    item.maxRunSeconds=invalid
+    assert.throws(()=>exportAction({item,items}),/最长运行时间/)
+  }
+})
 
 test('action imports isolate session and library shared variables across nested dependencies and commit every final name',()=>{
   const {item,items}=sample()
@@ -428,7 +514,7 @@ test('import rejects unknown versions, invalid steps, duplicate IDs, cycles, orp
 
 test('portable inline blocks retain their own definitions and remap only real dependencies',()=>{
   const {item,items}=sample()
-  const block={...inline('copy',[inline('nested',[call('sub','child')])]),mode:'async',detached:true,
+  const block={...inline('copy',[inline('nested',[call('sub','child')])]),mode:'async',detached:true,maxRunSeconds:17,
     saveAs:'任务',disabled:true,breakpoint:true,args:{词:ref('参数.词')},
     action:{...item.action,output:'参数.词',permissions:['私有']}}
   item.steps=[block]
@@ -440,6 +526,7 @@ test('portable inline blocks retain their own definitions and remap only real de
   const [nested]=copy.body,[sub]=nested.body
   assert.deepEqual(copy.action,{...item.action,output:'参数.词'})
   assert.deepEqual(copy.args,block.args)
+  assert.equal(copy.maxRunSeconds,17)
   assert.deepEqual([copy.title,copy.mode,copy.detached,copy.saveAs,copy.disabled],['展开动作','async',true,'任务',true])
   assert.ok(!Object.hasOwn(copy,'macroId')&&!Object.hasOwn(nested,'action'))
   assert.equal(sub.macroId,child.id)
@@ -450,6 +537,7 @@ test('portable inline blocks retain their own definitions and remap only real de
     [n=>n.action.output='错误..路径',/返回值/],
     [n=>n.action.presets[0].args.词=42,/预设/],
     [n=>n.body[0].id=n.id,/格式/],
+    [n=>n.body[0].maxRunSeconds=604801,/最长运行时间/],
     [n=>n.body={},/格式/],
     [n=>n.macroId='child',/格式/],
     [n=>n.body[0].body[0].macroId='root',/循环/],

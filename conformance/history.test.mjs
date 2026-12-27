@@ -2,7 +2,6 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {stepHistory} from '../ui/macro/history.js'
 import {findCalls,planEdit} from '../ui/macro/action-links.js'
-import {expansionHistory} from '../ui/macro/expand.js'
 
 const variable=(id,value=1)=>({kind:'variable',scope:'macro',op:'set',name:'数量',id,value})
 const macro=(id,...steps)=>({id,kind:'macro',name:id,parent:null,steps})
@@ -76,7 +75,7 @@ test('typing coalesces by field session, native reversal cancels the edit and ne
 })
 
 test('replaying expansion retains its per-step undo and does not write into the source',()=>{
-  const h=stepHistory(),expand=expansionHistory()
+  const h=stepHistory(),expand=h.expansions
   const src=macro('child',variable('x')),original=call(src.id),item=macro('one',original)
   h.watch(item)
   const block=expand.expand(item.steps,original,src,()=> 'new')
@@ -169,13 +168,103 @@ test('binding migrations only invalidate histories with rewritten steps',()=>{
 
 function migrate(h,items,inputs,names=[]){
   const item=items[0]
-  const plan=planEdit({item,action:{enabled:true,inputs},names:new Map(names),
+  const plan=planEdit({item,action:{...item.action,enabled:true,inputs},names:new Map(names),
     calls:findCalls(items,item),path:m=>m.name})
   plan.apply()
   h.synchronize(item)
   for(const caller of plan.affected)h.synchronize(caller)
   if(plan.staleInput)h.invalidateInputs(item,items,plan.staleInput)
 }
+
+const shadowInput=()=>({...variable('obj',{old:7}),scope:'local',name:'obj',saveAs:'参数'})
+const readInput=()=>({kind:'return',id:'read',value:{$var:'参数.old'}})
+const oldInput=()=>({enabled:true,inputs:[{name:'old',type:'number',default:23}]})
+const renameInput=(h,items)=>migrate(h,items,[{name:'new',type:'number',default:23}],[['old','new']])
+
+test('renaming inputs prunes an undo that exposes an unchanged binding, preserving newer shadowed edits',()=>{
+  const h=stepHistory(),item=macro('source',readInput())
+  item.action=oldInput()
+  h.watch(item)
+  item.steps.unshift(shadowInput())
+  h.record(item)
+  item.steps[0].value.old=9
+  h.record(item)
+  renameInput(h,[item])
+  assert.ok(h.can(item,'undo'))
+  h.move(item,'undo')
+  assert.deepEqual(item.steps,[shadowInput(),readInput()])
+  assert.equal(h.can(item,'undo'),false)
+})
+
+test('renaming inputs prunes linked redo when a nested result would stop shadowing the input',()=>{
+  const h=stepHistory(),shadow=shadowInput()
+  const item=macro('source',{kind:'group',id:'outer',body:[shadow,
+    {kind:'group',id:'inner',body:[readInput()]}]})
+  item.action=oldInput()
+  const other=macro('other',variable('other')),items=[item,other],change={owners:items}
+  items.forEach(h.watch)
+  shadow.disabled=true
+  other.steps[0].value=2
+  h.commitLinked(change)
+  delete shadow.disabled
+  other.steps[0].value=1
+  h.commitLinked(change,'undo')
+  renameInput(h,items)
+  for(const owner of items)assert.equal(h.can(owner,'redo'),false)
+})
+
+test('historical output paths also resolve against the shadowing results of their snapshot',()=>{
+  const h=stepHistory(),item=macro('source',variable('x'))
+  item.action={...oldInput(),output:'参数.old'}
+  h.watch(item)
+  item.steps.push(shadowInput())
+  h.record(item)
+  renameInput(h,[item])
+  assert.equal(item.action.output,'参数.old')
+  assert.equal(h.can(item,'undo'),false)
+})
+
+test('input migrations invalidate detached expansion undo even after the ordinary stack was reset',()=>{
+  for(const [inputs,names] of [
+    [[{name:'新',type:'number'}],[['旧','新']]],
+    [[],[]],
+    [[{name:'旧',type:'text'}],[]]
+  ]){
+    const h=stepHistory(),target=macro('target',variable('n')),caller=macro('caller',call('target'))
+    const items=[target,caller]
+    target.action={enabled:true,inputs:[{name:'旧',type:'number'}]}
+    caller.steps[0].args={旧:2}
+    items.forEach(h.watch)
+    const first=h.expansions.expand(caller.steps,caller.steps[0],target,()=> 'new')
+    h.synchronize(caller)
+    const undo=h.expansions.undoFor(caller.steps,first)
+    assert.ok(undo)
+    migrate(h,items,inputs,names)
+    assert.equal(h.expansions.undoFor(caller.steps,first),undefined)
+    assert.equal(undo.restore(),false)
+    assert.equal(caller.steps[0],first)
+  }
+})
+
+test('undoing a deletion restores the flattened copy without its stale call, unrelated calls keep undo',()=>{
+  const h=stepHistory(),target=macro('target',{id:'s',kind:'tool',args:{x:{$var:'参数.旧'}}})
+  target.action={enabled:true,inputs:[{name:'旧',type:'number'}]}
+  const other={...structuredClone(target),id:'other'}
+  const caller=macro('caller',{...call(target.id),args:{旧:1}},{...call(other.id),id:'second',args:{旧:2}})
+  const items=[target,other,caller]
+  items.forEach(h.watch)
+  const first=h.expansions.expand(caller.steps,caller.steps[0],target,()=> 'new')
+  const second=h.expansions.expand(caller.steps,caller.steps[1],other,()=> 'other')
+  assert.equal(first.kind,'tool')
+  h.record(caller)
+  caller.steps.shift()
+  h.record(caller)
+  migrate(h,items,[{name:'新',type:'number'}],[['旧','新']])
+  h.move(caller,'undo')
+  assert.equal(caller.steps[0],first)
+  assert.equal(h.expansions.undoFor(caller.steps,first),undefined)
+  assert.ok(h.expansions.undoFor(caller.steps,second).restore())
+})
 
 test('renames prune stale calls on either stack, including drafts and linked changes, without losing newer edits',()=>{
   const h=stepHistory(),target=macro('target'),a=macro('a'),b=macro('b'),other=macro('other')

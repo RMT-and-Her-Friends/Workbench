@@ -1,14 +1,13 @@
-import {walkSteps} from './action-links.js'
-import {currentDefinition,sameDefinition} from './tool-definition.js'
+import {stepTools,walkSteps} from './action-links.js'
+import {bindingIssue} from './tool-definition.js'
 
 // A package reference is only meaningful in an image slot. A matching string
 // in notes, scripts, variable values or arbitrary nested JSON stays literal.
 const prefix='/@rmt-package/'
 const image=index=>prefix+(index+1)+'.png'
 const identity=t=>JSON.stringify([t.plugin,t.server,t.rawName])
-const builtIn=(server,rawName)=>({plugin:'rmt-'+server,server,rawName})
 
-export function inspectPackage(items,tools,compatible=sameDefinition){
+export function inspectPackage(items,tools){
   const catalog=new Map(tools.map(t=>[identity(t),t]))
   const images=new Map(),dependencies=new Map()
   let dynamic=0,triggers=0,steps=0
@@ -19,21 +18,17 @@ export function inspectPackage(items,tools,compatible=sameDefinition){
     if(!images.has(path))images.set(path,[])
     images.get(path).push({obj,key})
   }
-  function need(tool){
+  function need(tool,role){
     const name=identity(tool)
     const spec=catalog.get(name)
-    // Built-in locator dependencies have no saved node or argument list.
-    let issue=!spec?'未安装或未启用':spec.blocked?'不可用':''
-    if(!issue){
-      const changed=tool.type==='plugin'?!currentDefinition(tool,spec):
-        (tool.definition||tool.args&&spec.previousFields)&&!compatible(tool,spec)
-      if(changed)issue='定义已变更'
-    }
+    const issue=!spec?'未安装或未启用':spec.blocked?'不可用':bindingIssue(tool,spec,role)
     if(!dependencies.has(name)||issue)dependencies.set(name,{plugin:tool.plugin,server:tool.server,name:tool.rawName,issue})
     return spec
   }
-  function scan(step){
-    const spec=need(step),a=step.args||{},fields=new Set()
+  function scan(step,role){
+    const spec=need(step,role)
+    if(role==='implicit')return
+    const a=step.args||{},fields=new Set()
     for(const [key,editor] of Object.entries(spec?.macro?.editors??{}))if(editor==='image-picker')fields.add(key)
     if(step.plugin==='rmt-vision'&&step.server==='vision'){
       fields.add('path')
@@ -55,28 +50,13 @@ export function inspectPackage(items,tools,compatible=sameDefinition){
     if(item.kind!=='macro')continue
     for(const rule of item.triggers??[]){
       triggers++
-      if(rule.node)scan(rule.node)
+      if(rule.node)stepTools(rule.node,scan,'probe')
     }
     walkSteps(item.steps,n=>{
       steps++
-      if(n.kind==='tool'||n.kind==='flow')scan(n)
-      if(n.probe)scan(n.probe)
-      if(n.kind==='target')for(const locator of n.locators){
-        const {type,args}=locator
-        if(type==='plugin')scan(locator)
-        if(type==='control'){
-          need(builtIn('uia','find_control'))
-          need(builtIn('uia','invoke_control'))
-          continue
-        }
-        if(type==='image'){
-          slot(args,'template_path')
-          need(builtIn('vision',args.scales===undefined?'find_image':'find_scaled_image'))
-        }
-        if(type==='color')need(builtIn('vision','find_color_pattern'))
-        if(type==='text')need(builtIn('ocr','find_text'))
-        need(builtIn('input',n.scope==='desktop'?'screen_mouse':'click_window'))
-      }
+      stepTools(n,scan)
+      if(n.kind==='target')for(const locator of n.locators)
+        if(locator.type==='image')slot(locator.args,'template_path')
     })
   }
   return {images,dependencies:[...dependencies.values()],dynamic,triggers,steps}

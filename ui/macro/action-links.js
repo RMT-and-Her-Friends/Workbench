@@ -1,5 +1,15 @@
 import {terms,unary} from './predicate.js'
 
+// Visit the binding object as well as its slot. Renaming changes the path,
+// while expansion can replace the entire object with a fixed argument.
+export function walkBindings(value,visit,owner,key){
+  if(!value||typeof value!=='object')return true
+  const keys=Object.keys(value)
+  if(keys.length===1&&keys[0]==='$var')return visit(value,owner,key)!==false
+  return keys.every(k=>walkBindings(value[k],visit,value,k))
+}
+export const hasBinding=value=>!walkBindings(value,()=>false)
+
 // Only visit fields that the macro interpreter resolves. A literal containing
 // "$var" and other keys is data, as are target locators and window selectors.
 export function references(n,visit,optional=visit){
@@ -8,9 +18,7 @@ export function references(n,visit,optional=visit){
     if(replacement!==undefined)obj[key]=replacement
   }
   function value(v,read=visit){
-    if(!v||typeof v!=='object')return
-    if(Object.hasOwn(v,'$var')&&Object.keys(v).length===1)path(v,'$var',read)
-    else for(const child of Object.values(v))value(child,read)
+    walkBindings(v,ref=>path(ref,'$var',read))
   }
   switch(n.kind){
     case 'if':case 'while':
@@ -45,6 +53,35 @@ export function hasExecutable(steps){
   return steps.some(n=>!n.disabled&&n.kind!=='comment'&&(n.kind!=='group'||hasExecutable(n.body)))
 }
 
+// Keep real bindings distinct from host-selected dependencies. Only real
+// nodes can carry a saved definition or be rewritten during migration.
+export function stepTools(n,visit,role='step'){
+  const builtin=(server,rawName)=>visit({plugin:'rmt-'+server,server,rawName},'implicit')
+  function action(node,role){
+    const window=node.args?.window_id
+    if((window?.$window||window?.$var)&&node.plugin==='rmt-'+node.server&&
+        ['input','desktop','vision','ocr','uia'].includes(node.server))builtin('desktop','list_windows')
+    visit(node,role)
+  }
+  if(n.kind==='tool'||n.kind==='flow')action(n,role)
+  if(n.kind==='flow'&&n.probe)action(n.probe,'probe')
+  if(n.kind!=='target')return
+  if(n.scope==='window')builtin('desktop','list_windows')
+  for(const locator of n.locators??[]){
+    switch(locator.type){
+      case 'plugin':visit(locator,'locator');break
+      case 'control':
+        builtin('uia','find_control')
+        builtin('uia','invoke_control')
+        continue
+      case 'image':builtin('vision',locator.args?.scales===undefined?'find_image':'find_scaled_image');break
+      case 'color':builtin('vision','find_color_pattern');break
+      case 'text':builtin('ocr','find_text');break
+    }
+    builtin('input',n.scope==='desktop'?'screen_mouse':'click_window')
+  }
+}
+
 // Tool policies follow enabled calls, including probes and nested actions.
 // Visit each macro once even if the user is editing a circular call graph.
 export function macroToolSteps(steps,items){
@@ -54,9 +91,10 @@ export function macroToolSteps(steps,items){
     for(const n of nodes){
       if(n.disabled)continue
       if(n.kind==='call'&&macros.has(n.macroId))pending.add(macros.get(n.macroId))
-      if(n.kind==='flow'&&n.probe)visit([n.probe])
+      // Probes precede branches. The flow controller follows its body.
+      stepTools(n,tool=>{if(tool!==n||n.kind!=='flow')tools.push(tool)})
       Object.values(branches(n)).forEach(visit)
-      if(n.kind==='tool'||n.kind==='flow')tools.push(n)
+      if(n.kind==='flow')tools.push(n)
     }
   }
   for(const list of pending)visit(list)
@@ -207,11 +245,14 @@ export function planEdit({item,action,names,calls,path,triggerName}){
     }
     if(!own)return false
     let stale=false
-    inputBindings([node],value=>{
-      if(typeof value!=='string')return
+    function inspect(value,source){
+      if(source==='result'||typeof value!=='string')return
       const [root,name]=value.split('.',2)
       if(root==='参数'&&(names.has(name)||changes.has(name)))stale=true
-    })
+    }
+    const steps=node.kind==='macro'?node.steps:[node]
+    const end=inputBindings(steps,(value,obj,key,where,source)=>inspect(value,source))
+    if(node.kind==='macro')inspect(node.action?.output,end)
     return stale
   }
   return {

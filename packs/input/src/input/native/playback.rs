@@ -83,7 +83,7 @@ fn play(
     result
 }
 
-fn interference(
+pub(super) fn interference(
     pending: &[INPUT],
     next: Option<VIRTUAL_KEY>,
     pressed: impl Fn(VIRTUAL_KEY) -> bool,

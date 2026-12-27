@@ -179,7 +179,7 @@ impl Repair {
         });
         let sent = emit(json!({
             "repair":true, "ticket":ticket, "message":debug::clip(&error.message),
-            "canReplace":replace,
+            "canReplace":replace, "effect":error.effect,
         }));
         let result = loop {
             if !sent || stop.load(Ordering::Acquire) {
@@ -218,7 +218,7 @@ impl Run<'_> {
                 None => original(self, retry),
             };
             let Err(error) = result else { return result };
-            if error.fatal || node.caught || self.stack.iter().any(|frame| frame.caught) {
+            if error.is_fatal() || node.caught || self.stack.iter().any(|frame| frame.caught) {
                 return Err(error);
             }
             self.tools.check()?;

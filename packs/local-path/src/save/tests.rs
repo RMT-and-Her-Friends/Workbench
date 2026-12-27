@@ -4,7 +4,15 @@ use super::*;
 // real OS exchange. Never rely on thread scheduling to hit this narrow gap.
 fn race(
     during: impl FnOnce(&Path, &Path, &Path) -> Exchange,
-    assert_result: impl FnOnce(&Path, &Path, &Path, &str),
+    assert_result: impl FnOnce(&Path, &Path, &Path, SaveError),
+) {
+    publish(during, discard, assert_result)
+}
+
+fn publish(
+    during: impl FnOnce(&Path, &Path, &Path) -> Exchange,
+    discard_backup: impl FnOnce(&Path, &File) -> Result<(), String>,
+    assert_result: impl FnOnce(&Path, &Path, &Path, SaveError),
 ) {
     let exe = std::env::current_exe().unwrap();
     let root = exe.with_file_name(format!("rmt-save-{:016x}", getrandom::u64().unwrap()));
@@ -24,16 +32,20 @@ fn race(
             paths = Some((temp.to_owned(), backup.to_owned()));
             during(temp, target, backup)
         },
+        discard_backup,
     )
     .unwrap_err();
     drop(source);
     drop(handles);
     let (temp, backup) = paths.unwrap();
-    assert_result(&temp, &path, &backup, &error);
+    assert_result(&temp, &path, &backup, error);
     fs::remove_dir_all(root).unwrap();
 }
 
-fn assert_retained(path: &Path, backup: &Path, error: &str, other: &[u8]) {
+fn assert_retained(path: &Path, backup: &Path, error: SaveError, other: &[u8]) {
+    let SaveError::Unknown(error) = error else {
+        panic!("unexpected status: {error:?}");
+    };
     assert!(
         error.contains("冲突") && error.contains(backup.to_str().unwrap()),
         "{error}"
@@ -110,6 +122,9 @@ fn never_roll_back_over_another_edit_after_publication() {
             result
         },
         |_, path, backup, error| {
+            let SaveError::Unknown(error) = error else {
+                panic!("unexpected status: {error:?}");
+            };
             assert!(error.contains(backup.to_str().unwrap()), "{error}");
             assert_eq!(fs::read(path).unwrap(), b"newest");
             assert_eq!(fs::read(path.with_extension("saved")).unwrap(), b"ours");
@@ -127,10 +142,26 @@ fn failure_before_exchange_cleans_only_our_stage() {
             Exchange::Failed
         },
         |temp, path, _, error| {
-            assert_eq!(error, REPLACE_ERROR);
+            assert_eq!(error, SaveError::Unchanged(REPLACE_ERROR.into()));
             assert!(!temp.exists());
             assert_eq!(fs::read(path).unwrap(), b"theirs");
             assert_eq!(fs::read(path.with_extension("old")).unwrap(), b"before");
+        },
+    );
+}
+
+#[test]
+fn backup_cleanup_failure_reports_an_applied_edit() {
+    publish(
+        exchange,
+        |_, _| Err(WRITE_ERROR.into()),
+        |_, path, backup, error| {
+            let SaveError::Applied(message) = error else {
+                panic!("unexpected status: {error:?}");
+            };
+            assert!(message.contains(backup.to_str().unwrap()));
+            assert_eq!(fs::read(path).unwrap(), b"ours");
+            assert_eq!(fs::read(backup).unwrap(), b"before");
         },
     );
 }
@@ -146,6 +177,9 @@ fn partial_replace_retains_both_versions_and_reports_recovery_paths() {
             exchange_result(backup, Err(ERROR_ACCESS_DENIED.to_hresult().into()))
         },
         |temp, path, backup, error| {
+            let SaveError::Unknown(error) = error else {
+                panic!("unexpected status: {error:?}");
+            };
             assert!(error.contains(backup.to_str().unwrap()), "{error}");
             assert!(error.contains(temp.to_str().unwrap()), "{error}");
             assert_eq!(fs::read(path).unwrap(), b"newest");

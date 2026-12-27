@@ -1,9 +1,29 @@
-//! A saved action can survive presentation edits. Never use this digest for
-//! permissions, connection freshness, or dispatch to a plugin.
+//! Saved actions can survive presentation edits. Permissions, manual views
+//! and session grants only accept the complete current definition.
 use super::{ToolAnnotations, Value, plugins};
 
+pub(super) fn approval(spec: &Value, hints: Option<&ToolAnnotations>) -> String {
+    // Include the raw declarations, including omitted vs explicit hints.
+    // The old digest collapsed ordinary and destructive writes. Old allows
+    // must require confirmation again, even when the binary did not change.
+    let bytes = serde_json::to_vec(&(spec, hints)).expect("serializable tool definition");
+    plugins::digest(&bytes)
+}
+
 pub(crate) fn current_definition(spec: &Value, saved: &str) -> bool {
-    !saved.is_empty() && (spec["definition"] == saved || spec["macroDefinition"] == saved)
+    !saved.is_empty()
+        && (["definition", "macroDefinition", "equivalentMacroDefinition"]
+            .iter()
+            .any(|key| spec[*key] == saved)
+            || (spec["legacyDefinition"] == saved && legacy_compatible(spec)))
+}
+
+// The v1 digest only proves positive read-only and local declarations.
+// A bundled write also needs a host-audited history with pinned risk hints.
+pub(super) fn legacy_compatible(spec: &Value) -> bool {
+    spec["localOnly"] == true
+        && (spec["readOnly"] == true
+            || (spec["group"] != "external" && spec["previousDefinition"].is_string()))
 }
 
 // Strip annotations only at schema positions. A property named "title" or
@@ -56,7 +76,7 @@ pub(super) fn contract(
     spec: &Value,
     hints: Option<&ToolAnnotations>,
     action: Option<&Value>,
-) -> String {
+) -> (String, Option<String>) {
     let mut binding = spec.clone();
     let fields = binding.as_object_mut().expect("host tool specification");
     fields.remove("title");
@@ -72,17 +92,26 @@ pub(super) fn contract(
         .map(|h| (h.read_only_hint, h.open_world_hint, h.destructive_hint))
         .unwrap_or_default();
     // Only pin execution hints. Editor grouping, field order and icons can change freely.
-    let semantics = action.map(|a| {
-        (
-            &a["condition"],
-            &a["trigger"]["mode"],
-            &a["locator"]["space"],
-            a["refreshWindows"] == true,
-        )
-    });
-    let bytes =
-        serde_json::to_vec(&(binding, risk, semantics)).expect("serializable tool definition");
-    format!("v2:{}", plugins::digest(&bytes))
+    let action = action.unwrap_or(&Value::Null);
+    let semantics = (
+        &action["condition"],
+        &action["trigger"]["mode"],
+        &action["locator"]["space"],
+        action["refreshWindows"] == true,
+    );
+    let fingerprint = |semantics| {
+        let bytes =
+            serde_json::to_vec(&(&binding, risk, semantics)).expect("serializable tool definition");
+        format!("v2:{}", plugins::digest(&bytes))
+    };
+    // Older v2 catalogs encoded absent hints as null for a hidden tool and
+    // [null,null,null,false] for a visible one. Alias only that empty case.
+    let empty =
+        semantics.0.is_null() && semantics.1.is_null() && semantics.2.is_null() && !semantics.3;
+    (
+        fingerprint(Some(semantics)),
+        empty.then(|| fingerprint(None)),
+    )
 }
 
 #[cfg(test)]
@@ -120,6 +149,39 @@ mod tests {
             plugins::digest(&serde_json::to_vec(&original).unwrap()),
             plugins::digest(&serde_json::to_vec(&update).unwrap())
         );
+    }
+
+    #[test]
+    fn legacy_risk_requires_local_reads_or_audited_builtins() {
+        let mut spec =
+            json!({"legacyDefinition":"v1","localOnly":true,"readOnly":true,"group":"external"});
+        assert!(current_definition(&spec, "v1"));
+        spec["localOnly"] = json!(false);
+        assert!(!current_definition(&spec, "v1"));
+        spec["localOnly"] = json!(true);
+        spec["readOnly"] = json!(false);
+        assert!(!current_definition(&spec, "v1"));
+        spec["previousDefinition"] = json!("earlier");
+        assert!(!current_definition(&spec, "v1"));
+        spec["group"] = json!("files");
+        assert!(current_definition(&spec, "v1"));
+    }
+
+    #[test]
+    fn empty_v2_hints_match_both_historical_forms_only_without_execution_hints() {
+        let spec = tool();
+        let hidden = contract(&spec, None, None);
+        let visible = contract(&spec, None, Some(&json!({"macro":true,"icon":"clock"})));
+        assert_eq!(hidden, visible);
+        let old = hidden.1.as_ref().unwrap();
+        assert_ne!(old, &hidden.0);
+        let catalog = json!({"macroDefinition":hidden.0,"equivalentMacroDefinition":old});
+        assert!(current_definition(&catalog, old));
+        assert!(current_definition(&catalog, &hidden.0));
+        let changed = contract(&spec, None, Some(&json!({"refreshWindows":true})));
+        assert!(changed.1.is_none());
+        assert_ne!(changed.0, *old);
+        assert_ne!(changed.0, hidden.0);
     }
 
     #[test]
@@ -161,11 +223,13 @@ mod tests {
             json!({"locator":{"space":"client"}}),
             json!({"refreshWindows":true}),
         ] {
-            assert_ne!(action, with_hint(behavior));
+            let changed = with_hint(behavior);
+            assert_ne!(action.0, changed.0);
+            assert!(changed.1.is_none());
         }
-        let spec = json!({"definition":"old","macroDefinition":old});
+        let spec = json!({"definition":"old","macroDefinition":old.0});
         assert!(current_definition(&spec, "old"));
-        assert!(current_definition(&spec, &old));
+        assert!(current_definition(&spec, &old.0));
         assert!(!current_definition(&spec, "unknown"));
         assert!(!current_definition(&json!({}), ""));
     }

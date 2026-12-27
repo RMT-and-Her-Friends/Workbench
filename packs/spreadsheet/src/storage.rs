@@ -2,7 +2,7 @@
 use super::{LARGE, MAX_FILE};
 use rmt_local_path::{
     ACCESS, BAD_PATH, check, identity, open_path,
-    save::{lock_source, save},
+    save::{SaveError, lock_source, save},
     validate_mutation,
 };
 use std::{
@@ -67,7 +67,7 @@ impl<'a> Snapshot<'a> {
         })
     }
 
-    pub fn save(self, bytes: &[u8], cancel: &AtomicBool) -> Result<(), String> {
+    pub fn save(self, bytes: &[u8], cancel: &AtomicBool) -> Result<(), SaveError> {
         if bytes.len() > MAX_FILE {
             return Err(LARGE.into());
         }

@@ -6,7 +6,7 @@ import {mkdir, mkdtemp, readdir, rm, writeFile} from 'node:fs/promises'
 import {createServer} from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import {assertBackgroundServices, getTargets, launch, setValue, until} from './windows.mjs'
+import {assertBackgroundServices, getTargets, launch, reviewFixtureTools, setValue, until} from './windows.mjs'
 
 async function fixture() {
   const {appendFileSync, statSync} = await import('node:fs')
@@ -305,6 +305,7 @@ try {
   await click('allow-once')
   await complete('已回显独立对话')
   await click('open isolated macro','[data-macro-id="separate"]')
+  await reviewFixtureTools(app.main,steps)
   for (let i=0;i<2;i++) {
     await click('macro-run')
     await click('macro-allow')

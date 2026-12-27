@@ -1,5 +1,5 @@
-import {walkSteps} from './action-links.js'
-import {currentDefinition,sameDefinition} from './tool-definition.js'
+import {stepTools,walkSteps} from './action-links.js'
+import {bindingIssue} from './tool-definition.js'
 
 const identity=node=>JSON.stringify([node.plugin,node.server,node.rawName])
 
@@ -13,27 +13,26 @@ export function definitionMigration(items,tools){
   }
   for(const item of items){
     if(item.kind!=='macro')continue
-    function check(node,where,step,locator=false){
+    function check(node,where,step,role){
       const spec=catalog.get(identity(node))
       const issue=reason=>issues.push({item,node,where,step,reason})
       if(!spec||spec.blocked)return issue('工具不可用或名称冲突')
       if(!node.definition)return issue('未记录原定义')
-      const compatible=locator?currentDefinition:sameDefinition
-      if(!!spec.flow!==(node.kind==='flow')||!compatible(node,spec))return issue('需核对定义')
+      if(bindingIssue(node,spec,role))return issue('需核对定义')
       const next=spec.macroDefinition
       if(typeof next==='string'&&next&&node.definition!==next)
         changes.push({item,node,where,step,next})
     }
     for(const [i,rule] of (item.triggers??[]).entries()){
-      if(rule.node)check(rule.node,'触发器 '+(i+1),null)
+      if(rule.node)check(rule.node,'触发器 '+(i+1),null,'probe')
     }
     walkSteps(item.steps,(step,order)=>{
       const where='步骤 '+order
-      if(step.kind==='tool'||step.kind==='flow')check(step,where,step)
-      if(step.kind==='flow'&&step.probe)check(step.probe,where+' · 检测',step)
-      if(step.kind==='target')for(const loc of step.locators??[]){
-        if(loc.type==='plugin')check(loc,where+' · 定位',step,true)
-      }
+      stepTools(step,(node,role)=>{
+        if(role==='implicit')return
+        const suffix=role==='probe'?' · 检测':role==='locator'?' · 定位':''
+        check(node,where+suffix,step,role)
+      })
     })
   }
   return {changes,issues,apply(){

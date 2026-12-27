@@ -243,12 +243,17 @@ impl Archive {
                 .rsplit(|b| *b == b'\n')
                 .filter(|line| !line.is_empty())
             {
-                let Ok(entry) = serde_json::from_slice::<Entry>(line) else {
+                let Ok(mut entry) = serde_json::from_slice::<Entry>(line) else {
                     valid = false;
                     continue;
                 };
                 if (file.first..upper).contains(&entry.id) {
                     upper = entry.id;
+                    // History written by older versions predates current
+                    // credential filters. Apply them before search or export.
+                    entry.trace = super::redact::text(&entry.trace, 192);
+                    entry.message = super::redact::text(&entry.message, 1024);
+                    entry.detail = super::redact::detail(&entry.detail);
                     if !visit(&entry)? {
                         return Ok(valid);
                     }

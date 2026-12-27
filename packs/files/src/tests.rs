@@ -9,22 +9,31 @@ pub(super) fn isolated(test: impl FnOnce(&Path)) {
     fs::remove_dir_all(root).unwrap();
 }
 
-pub(super) fn call(name: &str, args: Value) -> Result<Value, String> {
+pub(super) fn call(name: &str, args: Value) -> Result<Value, ToolError> {
     execute(name, &args.to_string(), &Arc::default())
+}
+
+fn validation_error(name: &str, message: &str) -> ToolError {
+    match name {
+        "write_file" | "edit_file" | "append_file" => {
+            ToolError::from(message).with_effect(Effect::None)
+        }
+        _ => ToolError::from(message),
+    }
 }
 
 fn cancelled(name: &str, args: Value) {
     assert_eq!(
         execute(name, &args.to_string(), &Arc::new(AtomicBool::new(true))).unwrap_err(),
-        "已取消"
+        validation_error(name, "已取消")
     );
 }
 
-fn create(path: &Path, text: &str) -> Result<Value, String> {
+fn create(path: &Path, text: &str) -> Result<Value, ToolError> {
     call("write_file", json!({"path":path,"content":text}))
 }
 
-fn edit(path: &Path, old: &str, new: &str) -> Result<Value, String> {
+fn edit(path: &Path, old: &str, new: &str) -> Result<Value, ToolError> {
     call(
         "edit_file",
         json!({"path":path,"old_text":old,"new_text":new}),
@@ -58,10 +67,38 @@ fn tools_declare_explicit_approval_and_reject_invalid_inputs() {
             r#"{"other":"arg"}"#,
             r#"{"path":"","path":""}"#,
         ] {
-            assert_eq!(execute(name, args, &Arc::default()).unwrap_err(), BAD_ARGS);
+            assert_eq!(
+                execute(name, args, &Arc::default()).unwrap_err(),
+                validation_error(name, BAD_ARGS)
+            );
         }
     }
     assert!(call("other", json!({})).is_err());
+}
+
+#[test]
+fn text_errors_preserve_publication_status_without_classifying_other_writes() {
+    for (error, effect) in [
+        (SaveError::Unchanged("same".into()), Effect::None),
+        (SaveError::Applied("same".into()), Effect::Applied),
+        (SaveError::Unknown("same".into()), Effect::Unknown),
+    ] {
+        assert_eq!(
+            write_error(error),
+            ToolError::from("same").with_effect(effect)
+        );
+    }
+    isolated(|root| {
+        let path = root.join("note.txt");
+        assert_eq!(
+            call("append_file", json!({"path": path, "content":"a"})).unwrap_err(),
+            ToolError::from(ACCESS).with_effect(Effect::None)
+        );
+        assert!(matches!(
+            call("create_directory", json!({"path": root})),
+            Err(ToolError::Failure(_))
+        ));
+    });
 }
 
 #[test]
@@ -101,7 +138,7 @@ fn text_reads_are_bounded_cancellable_and_reject_links_and_binary_data() {
         let path = root.join("中文文档.txt");
         let read = || call("read_file", json!({"path":path}));
         cancelled("read_file", json!({"path":path}));
-        assert_eq!(read().unwrap_err(), ACCESS);
+        assert_eq!(read().unwrap_err(), ToolError::from(ACCESS));
         fs::write(&path, "\u{feff}你好\n").unwrap();
         assert_eq!(read().unwrap()["text"], "你好\n");
         fs::write(&path, vec![b'a'; MAX_TEXT]).unwrap();
@@ -110,11 +147,11 @@ fn text_reads_are_bounded_cancellable_and_reject_links_and_binary_data() {
         assert!(read().is_err());
         for bytes in [b"a\0b".as_slice(), &[0xff, 0xfe]] {
             fs::write(&path, bytes).unwrap();
-            assert_eq!(read().unwrap_err(), NOT_TEXT);
+            assert_eq!(read().unwrap_err(), ToolError::from(NOT_TEXT));
         }
         fs::write(&path, b"plain").unwrap();
         fs::hard_link(&path, root.join("credentials")).unwrap();
-        assert_eq!(read().unwrap_err(), ACCESS);
+        assert_eq!(read().unwrap_err(), ToolError::from(ACCESS));
         assert!(call("read_file", json!({"path":root})).is_err());
         assert!(call("list_directory", json!({"path":path})).is_err());
     });
@@ -215,7 +252,7 @@ fn symlinks_are_not_listed_or_followed() {
     });
 }
 
-fn transfer(name: &str, path: &Path, destination: &Path) -> Result<Value, String> {
+fn transfer(name: &str, path: &Path, destination: &Path) -> Result<Value, ToolError> {
     call(name, json!({"path":path,"destination":destination}))
 }
 

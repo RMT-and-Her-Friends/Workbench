@@ -6,8 +6,8 @@ mod storage;
 mod tests;
 mod xlsx;
 
-use rmt_local_path::check;
-use rmt_mcp_server::ToolError;
+use rmt_local_path::{check, save::SaveError};
+use rmt_mcp_server::{Effect, ToolError};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, sync::atomic::AtomicBool};
@@ -71,11 +71,32 @@ fn one() -> usize {
 }
 
 fn execute(name: &str, args: &str, cancel: &AtomicBool) -> Result<Value, ToolError> {
+    let writing = matches!(name, "write_range" | "append_range");
+    run(name, args, writing, cancel).map_err(|error| match error {
+        // All plain failures precede the single save at the end of run.
+        ToolError::Failure(_) if writing => error.with_effect(Effect::None),
+        _ => error,
+    })
+}
+
+fn save_error(error: SaveError) -> ToolError {
+    let (message, effect) = match error {
+        SaveError::Unchanged(message) => (message, Effect::None),
+        SaveError::Applied(message) => (message, Effect::Applied),
+        SaveError::Unknown(message) => (message, Effect::Unknown),
+    };
+    ToolError::Hint {
+        message,
+        key: "save_failed",
+    }
+    .with_effect(effect)
+}
+
+fn run(name: &str, args: &str, writing: bool, cancel: &AtomicBool) -> Result<Value, ToolError> {
     check(cancel)?;
     if args.len() > MAX_BYTES {
         return Err("表格插件单次参数最多 64 KiB，请分批处理。".into());
     }
-    let writing = matches!(name, "write_range" | "append_range");
     let params: Args = serde_json::from_str(args).map_err(|_| BAD_ARGS)?;
     let object =
         serde_json::from_str::<serde_json::Map<String, Value>>(args).map_err(|_| BAD_ARGS)?;
@@ -226,11 +247,7 @@ fn execute(name: &str, args: &str, cancel: &AtomicBool) -> Result<Value, ToolErr
     } else {
         csv::write(file.bytes.as_deref(), grid, row, col, data, cancel)?
     };
-    file.save(&bytes, cancel)
-        .map_err(|message| ToolError::Hint {
-            message,
-            key: "save_failed",
-        })?;
+    file.save(&bytes, cancel).map_err(save_error)?;
     result["created"] = json!(created);
     Ok(result)
 }

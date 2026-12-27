@@ -1,7 +1,7 @@
 //! A single ordered lookup followed by at most one action. Only an explicit
 //! miss may advance the chain. Preview and execution share the same resolver.
 use super::{
-    Action, CallOptions, DesktopStep, Engine, Entry, Fault, Map, Node, Run, Step, Value, ai_tools,
+    Action, CallOptions, Engine, Entry, Fault, Map, Node, Run, Step, TargetStep, Value, ai_tools,
     check_values, json, marker,
 };
 use crate::mcp::CallError;
@@ -493,25 +493,6 @@ impl Target {
         Ok(())
     }
 
-    fn bind(
-        &self,
-        run: &mut Run<'_>,
-        emit: &dyn Fn(Value) -> bool,
-    ) -> Result<Option<String>, Fault> {
-        match self.scope {
-            Scope::Desktop => Ok(None),
-            Scope::Foreground => Ok(Some(run.tools.foreground_window()?)),
-            Scope::Window => {
-                let values = run.list_windows(0, emit)?;
-                let selected = rmt_window::unique_id(
-                    &values,
-                    self.window_title.as_ref().ok_or("请先选择窗口。")?,
-                )?;
-                Ok(Some(selected.to_owned()))
-            }
-        }
-    }
-
     fn locate(
         &self,
         run: &mut Run<'_>,
@@ -526,8 +507,8 @@ impl Target {
                 run.tools.check()?;
                 if let Some(slot) = l.detector {
                     let mut options = CallOptions::default();
-                    if !self.preview && self.scope == Scope::Desktop {
-                        options.desktop = DesktopStep::Lookup;
+                    if !self.preview && l.method != Method::Control {
+                        options.target = TargetStep::Lookup;
                     }
                     let result = run.call(slot, Ok(l.params(window)), None, options, emit)?;
                     if let Some(point) = matched(l.method, &result)? {
@@ -552,7 +533,7 @@ impl Target {
     ) -> Result<Value, Fault> {
         let result = self.resolve_and_act(run, emit);
         if let Err(fault) = &result
-            && !fault.fatal
+            && !fault.is_fatal()
         {
             run.seq += 1;
             Step::new(run.seq, 1, "locate", emit).show("error", &fault.message)?;
@@ -565,10 +546,35 @@ impl Target {
         run: &mut Run<'_>,
         emit: &dyn Fn(Value) -> bool,
     ) -> Result<Value, Fault> {
-        let id = self.bind(run, emit)?;
-        let window = id.as_deref();
+        let foreground;
+        let listing;
+        let window = match self.scope {
+            Scope::Desktop => None,
+            Scope::Foreground => {
+                foreground = run.tools.foreground_window()?;
+                Some(foreground.id())
+            }
+            Scope::Window => {
+                listing = run.list_windows(0, emit)?;
+                Some(rmt_window::unique_id(
+                    &listing,
+                    self.window_title.as_ref().ok_or("请先选择窗口。")?,
+                )?)
+            }
+        };
         let (area, _) = geometry(window, run)?;
-        self.act_in_area(run, window, area, emit, desktop_click_target)
+        #[cfg(windows)]
+        let stop = run.stop;
+        self.act_in_area(run, window, area, emit, |x, y| {
+            #[cfg(windows)]
+            if let Some(id) = window {
+                // The authenticated ID includes identity and client dimensions.
+                // Release the window guard before calling any detector.
+                rmt_window::locate_target(id, crate::mcp::window_session()?, stop)?;
+                return Ok(id.to_owned());
+            }
+            desktop_click_target(x, y)
+        })
     }
 
     fn act_in_area(
@@ -583,8 +589,12 @@ impl Target {
         area.check(point)?;
         let l = &self.locators[index];
         let (x, y) = point;
-        let stamp = if !self.preview && self.scope == Scope::Desktop {
+        let stamp = if self.preview {
+            None
+        } else if self.scope == Scope::Desktop {
             Some(inspect(x, y)?)
+        } else if l.detector.is_some() && l.method != Method::Control {
+            Some(window.ok_or("窗口绑定失效。")?.to_owned())
         } else {
             None
         };
@@ -627,7 +637,7 @@ impl Target {
             // cancellation and current permission on the second read.
             let detector = l.detector.map(|slot| &run.entries[slot]);
             let verify = |stop: &AtomicBool| -> Result<String, CallError> {
-                let changed = "桌面点击目标、位置或前台窗口已变化，未点击。";
+                let changed = "点击目标、位置或前台窗口已变化，未点击。";
                 let expected = stamp.as_ref().ok_or(CallError::Changed)?;
                 if inspect(x, y)? != *expected {
                     return Err(changed.into());
@@ -641,7 +651,7 @@ impl Target {
                     {
                         return Err(CallError::Changed);
                     }
-                    let mut args = l.params(None);
+                    let mut args = l.params(window);
                     check_values(&entry.spec["parameters"], &mut args, false)?;
                     let result = entry.call(args, stop)?;
                     if matched(l.method, &result)? != Some(point) || inspect(x, y)? != *expected {
@@ -652,7 +662,7 @@ impl Target {
             };
             let mut options = CallOptions::default();
             if stamp.is_some() {
-                options.desktop = DesktopStep::Click(&verify);
+                options.target = TargetStep::Click(&verify);
             }
             run.call(
                 l.action.ok_or("点击工具不可用。")?,
@@ -816,7 +826,7 @@ mod tests {
             });
             assert_eq!(result.is_ok(), expected_clicks == 1, "{change}: {result:?}");
             if change == "revoked" {
-                assert!(result.unwrap_err().fatal);
+                assert!(result.unwrap_err().is_fatal());
             }
             assert_eq!(prompts.get(), 2, "{change}");
             assert_eq!(reads.load(Ordering::SeqCst), expected_reads, "{change}");
@@ -830,6 +840,132 @@ mod tests {
             "regex":{"type":"boolean"},"case_sensitive":{"type":"boolean"},"grayscale":{"type":"boolean"}
         }}});
         e
+    }
+
+    #[test]
+    fn window_clicks_recheck_the_same_detector_after_approval_without_fallback() {
+        let hit = json!({"center_x":30,"center_y":7});
+        let found = json!({"found":true,"matches":[hit]});
+        let mut plugin = entry(|| unreachable!());
+        plugin.spec["macro"]["locator"]["space"] = json!("client");
+        for (scope, locator, mut detector, second, stable) in [
+            (
+                "foreground",
+                extension(),
+                plugin.clone(),
+                found.clone(),
+                true,
+            ),
+            (
+                "window",
+                extension(),
+                plugin,
+                json!({"found":true,"matches":[hit,hit]}),
+                false,
+            ),
+            (
+                "window",
+                json!({"type":"image","args":{"template_path":"C:/test.png"}}),
+                search("vision", "find_image"),
+                found.clone(),
+                true,
+            ),
+            (
+                "foreground",
+                json!({"type":"text","args":{"text":"保存"}}),
+                search("ocr", "find_text"),
+                json!({"found":false}),
+                false,
+            ),
+            (
+                "window",
+                json!({"type":"color","args":{"color":"#112233"}}),
+                search("vision", "find_color_pattern"),
+                json!({"found":true,"matches":[{"center_x":31,"center_y":7}]}),
+                false,
+            ),
+        ] {
+            let mut list = search("desktop", "list_windows");
+            list.invoke =
+                Arc::new(|_, _| Ok(json!({"windows":[{"window_id":"fixed","title":"目标"}]})));
+            let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let clicks = Arc::new(AtomicU32::new(0));
+            let approved = Arc::new(AtomicBool::new(false));
+            let external = detector.spec["group"] == "external";
+            detector.spec["approval"] = json!(true);
+            detector.invoke = Arc::new({
+                let (reads, found, approved) = (reads.clone(), found.clone(), approved.clone());
+                move |args, dispatch| {
+                    assert!(dispatch.before_click.is_none());
+                    reads.lock().unwrap().push(json!(args));
+                    Ok(if approved.load(Ordering::SeqCst) {
+                        second.clone()
+                    } else {
+                        found.clone()
+                    })
+                }
+            });
+            let mut input = search("input", "click_window");
+            input.spec["approval"] = json!(true);
+            input.spec["readOnly"] = json!(false);
+            input.invoke = Arc::new({
+                let clicks = clicks.clone();
+                move |args, dispatch| {
+                    assert_eq!(
+                        json!(args),
+                        json!({"window_id":"fixed","mode":"foreground","x":30,"y":7})
+                    );
+                    assert_eq!(dispatch.selector.is_some(), scope == "window");
+                    let id = dispatch.before_click.unwrap()(dispatch.cancelled)?;
+                    assert_eq!(id, "fixed");
+                    clicks.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({}))
+                }
+            });
+            let target = json!({"kind":"target","id":"t","scope":scope,"windowTitle":"目标",
+                "locators":[locator,point(50.,50.)]});
+            let engine = Engine::new(&json!([target]), vec![list, detector, input]).unwrap();
+            let Action::Target(target) = &engine.nodes[0].action else {
+                unreachable!()
+            };
+            let report = |event: Value| {
+                if event["step"]["state"] == "approval" {
+                    if event["step"]["name"] == "click_window" {
+                        assert!(!approved.swap(true, Ordering::SeqCst));
+                    } else {
+                        assert!(event["preview"].as_str().unwrap().contains("再查一次"));
+                    }
+                    engine
+                        .approval
+                        .decide(event["ticket"].as_str().unwrap(), "once")
+                        .unwrap();
+                }
+                true
+            };
+            let grants = Grants::default();
+            let mut run = engine.session(&report, &grants, &engine.cancelled);
+            run.list_windows(0, &report).unwrap();
+            let area = Area {
+                left: 0,
+                top: 0,
+                width: 100,
+                height: 100,
+            };
+            let result = target.act_in_area(&mut run, Some("fixed"), area, &report, |_, _| {
+                Ok("fixed".into())
+            });
+            assert_eq!(result.is_ok(), stable, "{scope}: {result:?}");
+            assert_eq!(clicks.load(Ordering::SeqCst), u32::from(stable));
+            let reads = reads.lock().unwrap();
+            assert_eq!(reads.len(), 2);
+            assert_eq!(reads[0], reads[1]);
+            if external {
+                assert_eq!(reads[0], json!({"key":"icon"}));
+            } else {
+                assert_eq!(reads[0]["window_id"], "fixed");
+                assert!(reads[0].get("desktop").is_none());
+            }
+        }
     }
     fn preview_search(kind: &str, args: Value, window: Option<&str>) -> Result<Value, String> {
         let target = json!({"scope":if window.is_some(){"foreground"}else{"desktop"},

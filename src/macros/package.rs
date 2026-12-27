@@ -15,7 +15,7 @@ use std::{
 const INVALID: &str = "宏包格式无效，请重新导出。";
 const LIMIT: &str = "宏包最多 32 MiB，最多附带 64 张图片，图片合计不超过 16 MiB。";
 const CORRUPT: &str = "宏包图片不完整或校验失败，未导入。";
-const DENIED: &str = "无法保存宏包或图片，请检查本地目录权限和磁盘空间。";
+const DENIED: &str = "无法保存宏包、动作包或图片，请检查本地目录权限和磁盘空间。";
 const STALE: &str = "宏包预览已过期，请重新选择文件。";
 const MAX_PACKAGE: usize = 32 * 1024 * 1024;
 const MAX_IMAGES: usize = 16 * 1024 * 1024;
@@ -76,6 +76,52 @@ fn directory(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// The UI supplies an action bundle, never a destination or an executable.
+pub(crate) fn export_action(root: &Path, data: &Value) -> Result<Value, String> {
+    let invalid = "请检查自定义动作及其依赖。";
+    let items = data["items"].as_array().ok_or(invalid)?;
+    if data["format"] != "rmt-workbench-action"
+        || data["version"] != 1
+        || items.iter().any(|item| {
+            item["kind"] != "macro"
+                || item
+                    .get("triggers")
+                    .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
+        })
+    {
+        return Err(invalid.into());
+    }
+    let name = items
+        .iter()
+        .find(|m| m["id"] == data["root"])
+        .and_then(|m| m["name"].as_str())
+        .ok_or(invalid)?;
+    write_bundle(root, name, "action", data)
+}
+
+// Both formats must fit the same import limit after UTF-8 serialization.
+fn write_bundle(
+    root: &Path,
+    title: &str,
+    extension: &str,
+    bundle: &Value,
+) -> Result<Value, String> {
+    let bytes = serde_json::to_vec(bundle).map_err(|_| INVALID)?;
+    if bytes.len() > MAX_PACKAGE {
+        return Err("宏包或动作包不能超过 32 MiB，请减少内容后再导出。".into());
+    }
+    let slug: String = title
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+        .take(40)
+        .collect();
+    let dir = root.join("exports");
+    directory(&dir)?;
+    let path = dir.join(format!("rmt-{slug}-{}.{extension}.json", storage::unique()));
+    storage::write(&path, &bytes).map_err(|_| DENIED)?;
+    Ok(json!({"path":path.to_string_lossy()}))
+}
+
 fn export(root: &Path, mut params: Value) -> Result<Value, String> {
     let expected = params["revision"].as_str().ok_or(CONFLICT)?;
     let (current, _) = Book::default().open(root, Some(expected))?;
@@ -87,12 +133,6 @@ fn export(root: &Path, mut params: Value) -> Result<Value, String> {
         return Err(INVALID.into());
     }
     check_items(&bundle["items"])?;
-    let title = bundle["name"].as_str().ok_or(INVALID)?;
-    let slug: String = title
-        .chars()
-        .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
-        .take(40)
-        .collect();
     let paths = params["images"].as_array().ok_or(INVALID)?;
     if paths.len() > COUNT {
         return Err(LIMIT.into());
@@ -128,15 +168,12 @@ fn export(root: &Path, mut params: Value) -> Result<Value, String> {
         }
     }
     bundle["resources"] = Value::Array(images);
-    let bytes = serde_json::to_vec(&bundle).map_err(|_| INVALID)?;
-    if bytes.len() > MAX_PACKAGE {
-        return Err(LIMIT.into());
-    }
-    let dir = root.join("exports");
-    directory(&dir)?;
-    let path = dir.join(format!("rmt-{slug}-{}.macro.json", storage::unique()));
-    storage::write(&path, &bytes).map_err(|_| DENIED)?;
-    Ok(json!({"path":path.to_string_lossy()}))
+    write_bundle(
+        root,
+        bundle["name"].as_str().ok_or(INVALID)?,
+        "macro",
+        &bundle,
+    )
 }
 
 // Recognition tools reject hidden directories, including the default .rmt.
@@ -306,6 +343,19 @@ mod tests {
             "args":{"template_path":path}}
         ]}]});
         (params, path)
+    }
+
+    #[test]
+    fn action_export_uses_compact_json_and_rejects_oversized_utf8_before_writing() {
+        let Temp(ref root) = Temp::new();
+        let mut data = json!({"format":"rmt-workbench-action","version":1,"root":"a",
+            "items":[{"id":"a","kind":"macro","name":"测试","steps":[{"kind":"return","value":[1,2]}]}]});
+        let exported = export_action(root, &data).unwrap();
+        let file = Path::new(exported["path"].as_str().unwrap());
+        assert_eq!(fs::read(file).unwrap(), serde_json::to_vec(&data).unwrap());
+        data["items"][0]["steps"][0]["value"] = Value::String("测".repeat(MAX_PACKAGE / 3));
+        assert!(export_action(root, &data).unwrap_err().contains("32 MiB"));
+        assert_eq!(fs::read_dir(root.join("exports")).unwrap().count(), 1);
     }
 
     #[test]

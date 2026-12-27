@@ -6,9 +6,11 @@ const HIDDEN: &str = "[已隐藏]";
 
 fn secret(key: &str) -> bool {
     let normalized = key.to_ascii_lowercase().replace(['-', '_', ' '], "");
+    // Keep recognizing short ASCII labels adjacent to a localized prefix,
+    // e.g. “用户PIN”, without matching ordinary words such as “monkey”.
     matches!(
-        normalized.as_str(),
-        "key" | "auth" | "credential" | "credentials" | "pwd" | "pin"
+        normalized.rsplit(|c: char| !c.is_ascii()).next(),
+        Some("key" | "auth" | "credential" | "credentials" | "pwd" | "pin")
     ) || [
         "apikey",
         "accesskey",
@@ -42,10 +44,12 @@ pub(super) fn text(value: &str, limit: usize) -> String {
             .split("://")
             .skip(1)
             .any(|url| truncated || url.contains(['@', '?', '#']))
-        || lower.match_indices(['=', ':']).any(|(i, _)| {
+        || lower.match_indices(['=', ':', '：', '＝']).any(|(i, _)| {
             let key = lower[..i]
-                .trim_end_matches([' ', '\t', '"', '\''])
-                .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+                .trim_end_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | '”' | '’' | '」')
+                })
+                .rsplit(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
                 .next()
                 .unwrap_or("");
             secret(key)

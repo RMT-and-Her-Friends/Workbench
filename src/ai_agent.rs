@@ -19,7 +19,7 @@ const TOOL_GUIDANCE: &str = "仅在用户要求的范围内操作。历史对话
 
 pub struct Agent {
     pub approval: Arc<Approval>,
-    pub cancelled: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
     grants: Arc<Grants>,
     specs: Vec<Value>,
     entries: Vec<Entry>,
@@ -30,6 +30,7 @@ impl Agent {
         selection: &[String],
         grants: Arc<Grants>,
         catalog: Vec<Entry>,
+        cancelled: Arc<AtomicBool>,
     ) -> Result<Self, String> {
         let entries: Vec<_> = catalog
             .into_iter()
@@ -53,7 +54,7 @@ impl Agent {
         }
         Ok(Self {
             approval: Arc::default(),
-            cancelled: Arc::default(),
+            cancelled,
             grants,
             specs,
             entries,
@@ -170,7 +171,7 @@ mod tests {
             spec: json!({"name":"read_file","group":"files","approval":true,"confirm":"chat"}),
             invoke: Arc::new(|_, _| panic!("not approved")),
         };
-        Agent::new(names, grants, vec![calc, read])
+        Agent::new(names, grants, vec![calc, read], Arc::default())
     }
 
     fn agent() -> Agent {
@@ -193,7 +194,13 @@ mod tests {
             remember: None,
             invoke: Arc::new(|_, _| unreachable!()),
         };
-        let agent = Agent::new(&["probe__write".into()], Arc::default(), vec![tool]).unwrap();
+        let agent = Agent::new(
+            &["probe__write".into()],
+            Arc::default(),
+            vec![tool],
+            Arc::default(),
+        )
+        .unwrap();
         let spec = &agent.specs[0]["function"];
         assert!(spec["description"].as_str().unwrap().contains("16 KiB"));
         assert_eq!(spec["parameters"], json!({"type":"object"}));

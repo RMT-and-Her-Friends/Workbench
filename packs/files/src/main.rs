@@ -8,7 +8,8 @@ mod recycle;
 mod tests;
 mod write;
 
-use rmt_local_path::{MAX_PATH, NOT_TEXT, check, identity, validate_path};
+use rmt_local_path::{MAX_PATH, NOT_TEXT, check, identity, save::SaveError, validate_path};
+use rmt_mcp_server::{Effect, ToolError};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -214,16 +215,38 @@ struct Transfer {
     destination: String,
 }
 
-fn execute(name: &str, arguments: &str, cancelled: &Arc<AtomicBool>) -> Result<Value, String> {
-    check(cancelled)?;
-    // An edit can contain two complete text fragments, including JSON escapes.
-    let limit = match name {
-        "write_file" | "edit_file" | "append_file" => 224 * 1024,
-        _ => 16 * 1024,
+fn execute(name: &str, arguments: &str, cancelled: &Arc<AtomicBool>) -> Result<Value, ToolError> {
+    match name {
+        "write_file" | "edit_file" | "append_file" => {
+            write_text(name, arguments, cancelled).map_err(write_error)
+        }
+        _ => execute_other(name, arguments, cancelled).map_err(Into::into),
+    }
+}
+
+fn write_error(error: SaveError) -> ToolError {
+    let (message, effect) = match error {
+        SaveError::Unchanged(message) => (message, Effect::None),
+        SaveError::Applied(message) => (message, Effect::Applied),
+        SaveError::Unknown(message) => (message, Effect::Unknown),
     };
+    ToolError::from(message).with_effect(effect)
+}
+
+fn validate_request(arguments: &str, limit: usize, cancelled: &AtomicBool) -> Result<(), String> {
+    check(cancelled)?;
     if arguments.len() > limit || !arguments.trim_start().starts_with('{') {
         return Err(BAD_ARGS.into());
     }
+    Ok(())
+}
+
+fn execute_other(
+    name: &str,
+    arguments: &str,
+    cancelled: &Arc<AtomicBool>,
+) -> Result<Value, String> {
+    validate_request(arguments, 16 * 1024, cancelled)?;
     match name {
         "list_directory" | "read_file" | "view_image" | "file_info" | "create_directory"
         | "recycle_path" => {
@@ -250,6 +273,25 @@ fn execute(name: &str, arguments: &str, cancelled: &Arc<AtomicBool>) -> Result<V
                 cancelled,
             )
         }
+        "search_files" => {
+            let Search { path, query } = serde_json::from_str(arguments).map_err(|_| BAD_ARGS)?;
+            validate_text(&query)?;
+            if query.trim().is_empty()
+                || query.chars().count() > MAX_QUERY
+                || query.contains(char::is_control)
+            {
+                return Err("请输入不超过 100 个字符的单行搜索词。".into());
+            }
+            read::search(Path::new(&path), &query, cancelled)
+        }
+        _ => Err(BAD_ARGS.into()),
+    }
+}
+
+fn write_text(name: &str, arguments: &str, cancelled: &AtomicBool) -> Result<Value, SaveError> {
+    // An edit can contain two complete text fragments, including JSON escapes.
+    validate_request(arguments, 224 * 1024, cancelled)?;
+    match name {
         "write_file" | "append_file" => {
             let Create { path, content } = serde_json::from_str(arguments).map_err(|_| BAD_ARGS)?;
             validate_text(&content)?;
@@ -276,17 +318,6 @@ fn execute(name: &str, arguments: &str, cancelled: &Arc<AtomicBool>) -> Result<V
             validate_text(&new_text)?;
             write::validate_destination(&path)?;
             write::edit(Path::new(&path), &old_text, &new_text, cancelled)
-        }
-        "search_files" => {
-            let Search { path, query } = serde_json::from_str(arguments).map_err(|_| BAD_ARGS)?;
-            validate_text(&query)?;
-            if query.trim().is_empty()
-                || query.chars().count() > MAX_QUERY
-                || query.contains(char::is_control)
-            {
-                return Err("请输入不超过 100 个字符的单行搜索词。".into());
-            }
-            read::search(Path::new(&path), &query, cancelled)
         }
         _ => Err(BAD_ARGS.into()),
     }

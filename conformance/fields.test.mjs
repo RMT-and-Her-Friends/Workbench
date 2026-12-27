@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {controlOptions,defaults,validateArgs} from '../ui/macro/fields.js'
+import {argumentSizeIssue,controlOptions,defaults,validateArgs} from '../ui/macro/fields.js'
 import {targetIssue} from '../ui/macro/target.js'
 import {predicateIssue} from '../ui/macro/predicate.js'
 import {references,exportAction,importAction} from '../ui/macro/action-compose.js'
@@ -34,6 +34,8 @@ test('external arguments follow host byte limits and defer variable sizes until 
   const dynamic={source:'a'.repeat(16330),more:[{$var:'参数.'+'变量'.repeat(32)}]}
   assert.ok(Buffer.byteLength(JSON.stringify(dynamic))>16*1024)
   assert.equal(validateArgs({args:dynamic},limited),'')
+  assert.match(argumentSizeIssue(limited,{context:dynamic}),/16 KiB/)
+  assert.equal(argumentSizeIssue(undefined,{context:dynamic}),'')
 })
 
 test('multi-scale images keep the original locator default and validate only explicit ratios',()=>{

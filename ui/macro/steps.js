@@ -1,16 +1,16 @@
 import {h,icon} from '../dom.js'
 import {windowLabel} from './window.js'
 import {tool,notify,confirmAction} from '../ai/controls.js'
-import {copySteps,expansionHistory} from './expand.js'
+import {copySteps} from './expand.js'
 import {batchEditor} from './batch.js'
 import {groupViews} from './groups.js'
-import {hasExecutable} from './action-links.js'
+import {hasExecutable,stepTools} from './action-links.js'
 import {conditionEditor,predicateIssue,predicateSummary} from './predicate.js'
 import {defaults,fields,suggestions,validateArgs,numberIssue} from './fields.js'
 import {macroSidebar} from './sidebar.js'
 import {customActions} from './palette.js'
 import {definitionIssue} from './action.js'
-import {offerDefinition,sameDefinition,savedDefinition} from './tool-definition.js'
+import {bindingIssue,offerDefinition,savedDefinition} from './tool-definition.js'
 import {targetSpec,newTarget,targetIssue,targetSummary,targetEditor} from './target.js'
 import {caughtError,failureEditor,failureIssue,failureSummary} from './failure.js'
 import {
@@ -64,7 +64,6 @@ function editNote(node,save){
   text.focus()
 }
 const identity=s=>JSON.stringify([s.plugin,s.server,s.rawName])
-export {sameDefinition}
 const lookup=new Map(),categories=new Map()
 const definitions=new Map()
 export const isLoop=step=>step.kind==='while'||get(step)?.flow?.loop===true
@@ -87,7 +86,8 @@ const controlSpecs=[
   {kind:'comment',title:'注释行',glyph:'note',description:'为流程添加一行说明，运行时跳过。'},
 ]
 export const macroTools=()=>[...categories.values()].flat().filter(s=>s.macro&&!s.flow)
-export const contributions=()=>[...lookup.values()].filter(s=>s.macro||s.flow)
+export const bindingTools=()=>[...lookup.values()]
+export const contributions=()=>bindingTools().filter(s=>s.macro||s.flow)
 export const recordingTools=()=>contributions().filter(s=>!s.blocked&&s.macro?.trigger?.mode!=='event')
 export function recordingNames(steps){
   const names=[]
@@ -180,7 +180,15 @@ const condition=spec=>{
 }
 function check(step,spec,inLoop=false,targets){
   if(step.kind!=='tool'&&step.failure!=null)return '只有普通工具动作可以设置失败处理'
-  if(step.kind==='target')return targetIssue(step,macroTools())
+  if(step.kind==='target'){
+    let issue=targetIssue(step,macroTools())
+    if(!issue)stepTools(step,(tool,role)=>{
+      if(issue||role!=='implicit')return
+      const dep=lookup.get(identity(tool))
+      if(!dep||dep.blocked)issue='定位需要「'+(dep?.title||tool.rawName)+'」，请检查插件和工具授权'
+    })
+    return issue
+  }
   if(['try','group','comment'].includes(step.kind))return ''
   if(step.kind==='inline'){
     if(!hasExecutable(step.body))return '请添加并启用组内步骤'
@@ -193,7 +201,7 @@ function check(step,spec,inLoop=false,targets){
   if(spec?.loopOnly)return inLoop?'':'「'+spec.title+'」只能放在循环内'
   if(!spec)return '工具不可用，请检查插件是否已启用'
   if(spec.blocked)return '此工具已被禁止，请检查插件授权'
-  if((step.definition||spec.previousFields)&&!sameDefinition(step,spec))return '工具定义已变更，请核对参数'
+  if((step.kind==='tool'||step.kind==='flow')&&bindingIssue(step,spec))return '工具定义已变更，请核对参数'
   if([step.saveAs,step.itemAs].some(name=>name&&/[.\u0000-\u001f]/.test(name)))return '变量名不能包含点号或控制字符'
   if(step.kind==='call')return callIssue(step,targets,definitions.get(step.macroId)?.action)
   if(step.kind==='tool'){
@@ -207,7 +215,7 @@ function check(step,spec,inLoop=false,targets){
       if(probe.failure!=null)return '检测动作不支持失败处理，请重新选择'
       const detector=get(probe)
       if(!canProbe(detector))return '检测动作不可用，请检查插件或重新选择'
-      if(!sameDefinition(probe,detector))return '检测动作定义已变更，请核对参数'
+      if(bindingIssue(probe,detector,'probe'))return '检测动作定义已变更，请核对参数'
       const issue=check(probe,detector)
       if(issue)return '检测动作 · '+issue
     }else if(step.probe)return '流程已不再使用检测动作，请核对参数'
@@ -463,10 +471,9 @@ function reviewDefinition(n,spec,accept){
     accept()
   })
 }
-export function editor({uuid,change,render,pickers,openMacro,lookupMacro,extract,links}){
+export function editor({uuid,change,render,pickers,openMacro,lookupMacro,extract,links,expansions}){
   const opened=new Set()
   const groups=groupViews()
-  const history=expansionHistory()
   const batch=batchEditor({uuid,change,render,extract,isLoop})
   const sidebar=macroSidebar({categories,symbol,output,branches,stepTitle,links})
   function custom(items,active){
@@ -683,7 +690,7 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro,extract
         if(isIf||n.kind==='while')body.append(conditionEditor(n,edit))
         else if(n.kind==='target')body.append(targetEditor(n,macroTools(),edit,pickers))
         else if(n.kind==='try')body.append(h('div','mf-none',spec.description,
-          h('br'),'仅在捕获分支内可引用 错误.message、错误.nodeId、错误.timeout 和 错误.attempts。'))
+          h('br'),'仅在捕获分支内可引用 错误.message、错误.nodeId、错误.timeout、错误.attempts 和 错误.effect。'))
         else if(n.kind==='return')body.append(returnEditor(n,edit))
         else if(spec?.loopOnly)body.append(h('div','mf-none',spec.description))
         else if(spec){
@@ -709,7 +716,7 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro,extract
             const jump=button('call-open','打开原宏',()=>openMacro(n.macroId),'macro')
             const expand=button('call-expand','展开为步骤',()=>{
               let first
-              try{first=history.expand(list,n,lookupMacro(n.macroId),uuid)}
+              try{first=expansions.expand(list,n,lookupMacro(n.macroId),uuid)}
               catch(error){return notify(error.message)}
               opened.delete(n.id)
               change()
@@ -741,11 +748,11 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro,extract
       }
       const undoHost=folder||comment?card:card.querySelector('.mc-body')
       if(undoHost){
-        const undo=history.undoFor(list,n)
+        const undo=expansions.undoFor(list,n)
         if(undo)undoHost.append(button('inline-undo','撤销展开',()=>{
           if(!targets.has(undo.original.macroId))return notify('原宏已不存在，无法恢复调用。')
           const restore=()=>{
-            if(!undo.restore())return notify('展开的步骤已移动，请检查步骤顺序。')
+            if(!undo.restore())return notify('展开的步骤或原调用已变化，无法撤销展开。')
             opened.delete(n.id)
             change()
             reveal(undo.original)

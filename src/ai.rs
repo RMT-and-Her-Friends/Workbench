@@ -1,4 +1,5 @@
 //! Chat IPC and lifetime management for in-flight generations.
+pub(crate) mod inbox;
 mod macro_edit;
 mod organize;
 mod repair;
@@ -7,7 +8,7 @@ mod scene;
 use self::organize::Purpose::{Edit, Organize, Repair};
 use crate::{
     ai_agent::{Agent, Approval, Grants},
-    ai_store::{Store, valid_id},
+    ai_store::{self, Store, valid_id},
     ai_transport,
     host::{self, Event},
     mcp::Registry,
@@ -126,6 +127,7 @@ fn generate(
     proxy: Proxy,
     request: &mut Request,
     policies: &mut Policies,
+    stop: Option<Arc<AtomicBool>>,
 ) -> Result<Generation, String> {
     let (base, model, key) = confirmed_connection(store, &request.params)?;
     let id = request.params["id"]
@@ -160,9 +162,9 @@ fn generate(
             .or_default()
             .clone()
     };
-    let agent = Agent::new(&selection, grants, registry.entries())?;
+    let cancelled = stop.unwrap_or_default();
+    let agent = Agent::new(&selection, grants, registry.entries(), cancelled.clone())?;
     let approval = agent.approval.clone();
-    let cancelled = agent.cancelled.clone();
     let flag = cancelled.clone();
     let job = id.clone();
     let epoch = request.epoch.clone();
@@ -188,10 +190,15 @@ fn generate(
                             |text| event("ai.delta", json!({"text":text})),
                         )
                     },
-                    |update| event("ai.tool", update),
+                    |mut update| {
+                        ai_store::bound_notice(&mut update["step"]["output"]);
+                        event("ai.tool", update)
+                    },
                 )
             });
-            finish_generation(&proxy, &epoch, &job, &flag, json!({"error":result.err()}));
+            let mut done = json!({"error":result.err()});
+            ai_store::bound_notice(&mut done["error"]);
+            finish_generation(&proxy, &epoch, &job, &flag, done);
         })
         .map_err(|_| "无法启动模型请求。")?;
     Ok(Generation {
@@ -239,47 +246,9 @@ fn decode_legacy(params: &Value) -> Result<Value, String> {
     rmt_legacy_import::decode(&bytes)
 }
 
-// The UI supplies an action bundle, never a destination or an executable.
-fn export_action(root: &std::path::Path, data: &Value) -> Result<Value, String> {
-    use rmt_workbench::storage;
-    let invalid = "请检查自定义动作及其依赖。";
-    let items = data["items"].as_array().ok_or(invalid)?;
-    if data["format"] != "rmt-workbench-action"
-        || data["version"] != 1
-        || items.iter().any(|item| {
-            item["kind"] != "macro"
-                || item
-                    .get("triggers")
-                    .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
-        })
-    {
-        return Err(invalid.into());
-    }
-    let name = items
-        .iter()
-        .find(|m| m["id"] == data["root"])
-        .and_then(|m| m["name"].as_str())
-        .ok_or(invalid)?;
-    let slug: String = name
-        .chars()
-        .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
-        .take(40)
-        .collect();
-    let dir = root.join("exports");
-    let denied = "无法保存动作包，请检查导出目录和磁盘空间。";
-    std::fs::create_dir_all(&dir).map_err(|_| denied)?;
-    if dunce::canonicalize(&dir).as_deref().ok() != Some(dir.as_path()) {
-        return Err(denied.into());
-    }
-    let path = dir.join(format!("rmt-{slug}-{}.action.json", storage::unique()));
-    let bytes = serde_json::to_vec_pretty(data).map_err(|_| invalid)?;
-    storage::write(&path, &bytes).map_err(|_| denied)?;
-    Ok(json!({"path":path.to_string_lossy()}))
-}
-
 pub fn serve(
     session: Session,
-    rx: Receiver<String>,
+    rx: Receiver<inbox::Message>,
     proxy: Proxy,
     ui: Arc<Mutex<crate::updates::Interface>>,
 ) {
@@ -373,7 +342,7 @@ pub fn serve(
     let mut macros = crate::macros::Manager::default();
     let mut discovery: Option<JoinHandle<()>> = None;
     let mut importer: Option<JoinHandle<()>> = None;
-    while let Some(raw) = macros.receive(&rx, &registry, |name, data| {
+    while let Some(inbox::Message { raw, stop }) = macros.receive(&rx, &registry, |name, data| {
         let current = epoch.lock().unwrap().clone();
         send(&proxy, json!({"epoch":current,"event":name,"data":data}));
     }) {
@@ -476,9 +445,12 @@ pub fn serve(
                 ));
                 continue;
             }
-            "macro.decodeLegacy" | "macro.exportPackage" | "macro.prepareImages" => {
+            "macro.decodeLegacy"
+            | "macro.exportPackage"
+            | "macro.exportAction"
+            | "macro.prepareImages" => {
                 if importer.as_ref().is_some_and(|job| !job.is_finished()) {
-                    Err("正在处理宏包或旧配置，请稍后重试。".into())
+                    Err("正在处理宏包、动作包或旧配置，请稍后重试。".into())
                 } else {
                     let target = proxy.clone();
                     let data = request.params.take();
@@ -490,10 +462,10 @@ pub fn serve(
                     match thread::Builder::new()
                         .name("macro-transfer".into())
                         .spawn(move || {
-                            let result = if method == "macro.decodeLegacy" {
-                                decode_legacy(&data)
-                            } else {
-                                packages.process(&root, data, method == "macro.exportPackage")
+                            let result = match method.as_str() {
+                                "macro.decodeLegacy" => decode_legacy(&data),
+                                "macro.exportAction" => crate::macros::export_action(&root, &data),
+                                _ => packages.process(&root, data, method == "macro.exportPackage"),
                             };
                             reply(&target, &origin, id, result);
                         }) {
@@ -505,7 +477,6 @@ pub fn serve(
                     }
                 }
             }
-            "macro.exportAction" => export_action(&session.root, params),
             method if method.starts_with("macro.") => {
                 let target = proxy.clone();
                 let origin = request.epoch.clone();
@@ -714,7 +685,10 @@ pub fn serve(
                 }
             }
             "ai.generate" => {
-                if jobs.len() >= 4
+                if stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire)) {
+                    // Stopped while queued. The IPC handler already acknowledged it.
+                    Ok(Value::Null)
+                } else if jobs.len() >= 4
                     || jobs
                         .iter()
                         .any(|job| params["id"] == job.id || params["chatId"] == job.chat_id)
@@ -727,6 +701,7 @@ pub fn serve(
                         proxy.clone(),
                         &mut request,
                         &mut policies,
+                        stop,
                     )
                     .map(|job| {
                         jobs.push(job);
@@ -735,7 +710,9 @@ pub fn serve(
                 }
             }
             "ai.stop" => {
-                jobs.retain(|job| params["id"] != job.id);
+                if request.epoch == *epoch.lock().unwrap() {
+                    jobs.retain(|job| params["id"] != job.id);
+                }
                 Ok(Value::Null)
             }
             _ => Err("无法识别此操作。".into()),

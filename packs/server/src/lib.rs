@@ -29,8 +29,16 @@ pub fn token() -> Result<String, String> {
     Ok(BASE64_URL_SAFE_NO_PAD.encode(bytes))
 }
 
-/// Plain errors remain ordinary execution failures. A tool can additionally
-/// report a deadline without encoding protocol details in the user message.
+/// A tool may report the effect of a failed operation when it knows the
+/// publication boundary. Only `None` permits retrying a write automatically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    None,
+    Applied,
+    Unknown,
+}
+
+/// Plain errors leave the effect unspecified.
 #[derive(Debug, PartialEq)]
 pub enum ToolError {
     Failure(String),
@@ -39,6 +47,10 @@ pub enum ToolError {
     Hint {
         message: String,
         key: &'static str,
+    },
+    WithEffect {
+        error: Box<Self>,
+        effect: Effect,
     },
 }
 
@@ -55,6 +67,13 @@ impl From<&str> for ToolError {
 }
 
 impl ToolError {
+    pub fn with_effect(self, effect: Effect) -> Self {
+        Self::WithEffect {
+            error: Box::new(self),
+            effect,
+        }
+    }
+
     fn response(self) -> CallToolResult {
         let mut meta = MetaObject::new();
         let (text, code) = match self {
@@ -63,6 +82,20 @@ impl ToolError {
             Self::Hint { message, key } => {
                 meta.0.insert("local.rmt/errorHint".into(), key.into());
                 (message, "execution_error")
+            }
+            Self::WithEffect { error, effect } => {
+                let mut result = error.response();
+                let value = match effect {
+                    Effect::None => "none",
+                    Effect::Applied => "applied",
+                    Effect::Unknown => "unknown",
+                };
+                result
+                    .meta
+                    .get_or_insert_with(MetaObject::new)
+                    .0
+                    .insert("local.rmt/effect".into(), value.into());
+                return result;
             }
         };
         let mut result = CallToolResult::error(vec![ContentBlock::text(text)]);
@@ -350,6 +383,31 @@ mod tests {
     }
 
     #[test]
+    fn effects_are_independent_of_hints_and_error_codes() {
+        for (effect, value) in [
+            (Effect::None, "none"),
+            (Effect::Applied, "applied"),
+            (Effect::Unknown, "unknown"),
+        ] {
+            let reply = ToolError::Hint {
+                message: "detail".into(),
+                key: "save_failed",
+            }
+            .with_effect(effect)
+            .response();
+            let meta = reply.meta.unwrap().0;
+            assert_eq!(meta["local.rmt/effect"], value);
+            assert_eq!(meta["local.rmt/errorHint"], "save_failed");
+            assert_eq!(meta["local.rmt/errorCode"], "execution_error");
+            assert_eq!(reply.content[0].as_text().unwrap().text, "detail");
+        }
+        let reply = ToolError::Timeout("late".into())
+            .with_effect(Effect::Unknown)
+            .response();
+        assert_eq!(reply.meta.unwrap().0["local.rmt/errorCode"], "timeout");
+    }
+
+    #[test]
     fn typed_error_keeps_standard_mcp_text_and_independent_metadata() {
         for (error, code) in [
             (ToolError::Timeout("deadline".into()), "timeout"),
@@ -357,7 +415,9 @@ mod tests {
         ] {
             let reply = error.response();
             assert_eq!(reply.is_error, Some(true));
-            assert_eq!(reply.meta.unwrap().0["local.rmt/errorCode"], code);
+            let meta = reply.meta.unwrap().0;
+            assert_eq!(meta["local.rmt/errorCode"], code);
+            assert!(!meta.contains_key("local.rmt/effect"));
             assert_eq!(reply.content[0].as_text().unwrap().text, "deadline");
         }
     }

@@ -2,7 +2,16 @@ import {branches,hasExecutable,references} from './action-links.js'
 
 const scopes=new Map([['局部','local'],['宏','macro'],['共享','shared']])
 const labels=new Map([...scopes].map(([label,scope])=>[scope,label]))
+const reserved=new Set([...scopes.keys(),'参数'])
 const valid=name=>typeof name==='string'&&name!==''&&name.trim()===name&&!/[.\p{Cc}]/u.test(name)
+
+export const scoped=({scope,name})=>labels.get(scope)+'.'+name
+export function bindingRoot(path,outputs){
+  const parts=typeof path==='string'?path.split('.'):[]
+  if(!parts.length||parts.some(k=>!k.trim()))throw new Error('请先修正变量路径。')
+  const label=parts[0]
+  return parts.length>1&&reserved.has(label)&&!outputs?.get(label)?label+'.'+parts[1]:label
+}
 
 function environment(parent){
   return {locals:new Map(parent?.locals),outputs:new Map(parent?.outputs)}
@@ -11,15 +20,16 @@ function environment(parent){
 // lookup() gives ordinary action outputs named 宏, 局部 or 共享 precedence.
 // If only some paths supply that output, a rename cannot preserve both meanings.
 function mergeOutputs(env,paths){
-  for(const label of scopes.keys()){
+  for(const label of reserved){
     if(paths.some(path=>path.outputs.has(label)))
       env.outputs.set(label,paths.every(path=>path.outputs.get(label)))
   }
 }
 
-function index(items,visit){
+function index(items,visit,outputs){
   const links=new Map(),sites=[]
   function location(item,node,order,disabled){
+    if(outputs)return {disabled}
     const hits=new Map()
     sites.push(hits)
     return {item,node,order,disabled,hits}
@@ -31,7 +41,7 @@ function index(items,visit){
     const id=JSON.stringify([...identity,name])
     let link=links.get(id)
     if(!link){
-      link={key:id,scope,name,path:labels.get(scope)+'.'+name,owner:shared?null:ctx.item,
+      link={key:id,scope,name,path:scoped({scope,name}),owner:shared?null:ctx.item,
         frame:shared?null:ctx.frame,frameOrder:shared?'':ctx.frameOrder,
         branch:local?ctx.branch:'',route,refs:[]}
       links.set(id,link)
@@ -74,9 +84,23 @@ function index(items,visit){
     const env=environment()
     run(site?node.body:item.steps,env,ctx,site?frameOrder+'.A':'',!!site?.disabled)
     if(node.action?.output){
+      if(outputs)return capture(node.action,env)
       const out=site??location(item,null,'返回值',false)
       read(env,ctx,out)(node.action.output,node.action,'output')
     }
+  }
+  function capture(site,env){
+    if(env.outputs.size)outputs.set(site,new Map(env.outputs))
+  }
+  function inspect(node,env,ctx,site){
+    if(outputs)return capture(node,env)
+    const bind=read(env,ctx,site)
+    references(node,bind)
+    if(node.kind==='call'||node.kind==='inline'){
+      for(const row of node.drafts?.call??[])references({kind:'return',value:row.value},bind)
+    }
+    if(node.kind==='variable')target(env,ctx,site)
+    if(node.kind==='inline')frame(ctx.item,ctx.ownerId,site)
   }
   function run(steps,parent,ctx,prefix,disabled){
     let falls=true
@@ -84,26 +108,20 @@ function index(items,visit){
       const order=prefix+(i+1),site=location(ctx.item,node,order,disabled||!!node.disabled)
       // Index disabled blocks internally without leaking writes to enabled steps.
       const env=node.disabled?environment(parent):parent
-      const bind=read(env,ctx,site)
-      if(['tool','flow','call','inline'].includes(node.kind)&&!node.args)
-        references({...node,args:{}},bind)
-      else references(node,bind)
-      if(node.kind==='call'||node.kind==='inline'){
-        for(const row of node.drafts?.call??[])references({kind:'return',value:row.value},bind)
-      }
-      if(node.kind==='variable')target(env,ctx,site)
+      inspect(node,env,ctx,site)
       let reaches=!['break','continue','return'].includes(node.kind)
-      if(node.kind==='inline')frame(ctx.item,ctx.ownerId,site)
-      else if(node.kind==='group')reaches=run(node.body,env,ctx,order+'.A',site.disabled)
+      if(node.kind==='group')reaches=run(node.body,env,ctx,order+'.A',site.disabled)
       else if(['if','while','try','flow'].includes(node.kind)){
         const paths=new Map()
         for(const [j,[key,list]] of Object.entries(branches(node)).entries()){
           const branch=order+'.'+(j<26?String.fromCharCode(65+j):(j+1)+'.')
           const child=environment(env),inner={...ctx,branch,route:[...ctx.route,[node.id??order,key]]}
-          if(node.kind==='flow'&&scopes.has(node.itemAs))child.outputs.set(node.itemAs,true)
+          if(node.kind==='flow'&&reserved.has(node.itemAs))child.outputs.set(node.itemAs,true)
           if(run(list,child,inner,branch,site.disabled))paths.set(key,child)
-          if(node.kind==='flow'&&node.feedback&&Object.hasOwn(node.feedback,key))
-            read(child,inner,site)(node.feedback[key],node.feedback,key)
+          if(node.kind==='flow'&&node.feedback&&Object.hasOwn(node.feedback,key)){
+            if(outputs)capture(list,child)
+            else read(child,inner,site)(node.feedback[key],node.feedback,key)
+          }
         }
         if(node.kind==='if'){
           reaches=paths.size>0
@@ -112,7 +130,7 @@ function index(items,visit){
           reaches=paths.has('finally')&&(paths.has('body')||paths.has('catch')&&hasExecutable(node.catch))
         }
       }
-      if(scopes.has(node.saveAs))env.outputs.set(node.saveAs,true)
+      if(reserved.has(node.saveAs))env.outputs.set(node.saveAs,true)
       if(!node.disabled&&!reaches)falls=false
     }
     return falls
@@ -126,6 +144,14 @@ function index(items,visit){
 
 export function variableLinks(items,visit){
   return [...index(items,visit).values()]
+}
+
+// At step entry, branch feedback and action return, distinguish a definite
+// ordinary result (true) from a possible one (false) and a scope (absent).
+export function resultShadows({steps,action}){
+  const outputs=new WeakMap()
+  index([{kind:'macro',steps,action}],undefined,outputs)
+  return outputs
 }
 
 // Only rewrite bindings on detached imports. Include untouched names in the

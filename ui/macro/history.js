@@ -1,4 +1,6 @@
 import {branches,findCalls} from './action-links.js'
+import {expansionHistory} from './expand.js'
+import {variableLinks} from './variable-links.js'
 
 // Version only step data. Keep the live step objects for expansion/repair
 // bookmarks, and share unchanged subtrees between consecutive revisions.
@@ -28,18 +30,24 @@ function snapshot(list,cache,editedRoot){
 }
 
 function restore(version,cache){
-  const {node,text,children}=version
-  for(const key of Object.keys(node))delete node[key]
-  Object.defineProperties(node,Object.getOwnPropertyDescriptors(JSON.parse(text)))
+  // Without a cache, read a detached version for binding analysis.
+  const {text,children}=version
+  let node=JSON.parse(text)
+  if(cache){
+    for(const key of Object.keys(version.node))delete version.node[key]
+    Object.defineProperties(version.node,Object.getOwnPropertyDescriptors(node))
+    node=version.node
+  }
   for(const [i,list] of Object.values(branches(node)).entries()){
     for(const child of children[i])list.push(restore(child,cache))
   }
-  cache.set(node,version)
+  cache?.set(node,version)
   return node
 }
 
 export function stepHistory(){
   const histories=new WeakMap(),cache=new WeakMap()
+  const expansions=expansionHistory()
   function watch(item){
     if(item?.kind==='macro'&&!histories.has(item))reset(item)
   }
@@ -90,22 +98,78 @@ export function stepHistory(){
   function invalidateInputs(item,items,stale){
     for(const owner of items){
       const h=histories.get(owner)
-      if(!h||!h.undo.length&&!h.redo.length)continue
-      const caller=new Map(),source=new Map()
+      if(!h)continue
+      const caller=new Map(),source=new Map(),possible=new Set()
       function test(v,own,current=false){
         const seen=own?source:caller
         if(seen.has(v))return seen.get(v)
-        const inspect=v.macroId===item.id||own&&v.text.includes('参数')
-        const invalid=!current&&inspect&&stale(JSON.parse(v.text),own)||
+        expansions.invalidate(v.node,stale,own)
+        const invalid=!current&&v.macroId===item.id&&stale(JSON.parse(v.text),false)||
           v.children.some(list=>list.some(child=>test(child,own&&!v.inline,current)))
+        if(own&&(v.text.includes('参数.')||!v.inline&&v.children.some(list=>list.some(child=>possible.has(child)))))
+          possible.add(v)
         seen.set(v,invalid)
         return invalid
       }
-      // Unchanged subtrees are already part of the accepted live edit.
+      // Call arguments are local to the node. A shared source subtree can
+      // instead see a different preceding result named 参数 in each snapshot.
       for(const v of h.current)test(v,owner===item,true)
+      const output=owner.action?.output?.startsWith('参数.')
       for(const direction of ['undo','redo']){
         const field=direction==='undo'?'before':'after'
-        const i=h[direction].findLastIndex(e=>e[field].some(v=>test(v,owner===item)))
+        const i=h[direction].findLastIndex(e=>{
+          const versions=e[field]
+          if(versions.some(v=>test(v,owner===item)))return true
+          return owner===item&&(output||versions.some(v=>possible.has(v)))&&
+            stale({...owner,steps:versions.map(v=>restore(v))},true)
+        })
+        discard(h,direction,i+1)
+      }
+    }
+  }
+  function invalidateVariables({scope,owners,from,to},items){
+    const linked=new Set(owners)
+    const conflicts=item=>variableLinks([item]).some(link=>
+      link.scope===scope&&(link.name===from||link.name===to))
+    const stale=node=>conflicts({kind:'macro',steps:[node]})
+    const names=[from,to].map(name=>JSON.stringify(name).slice(1,-1))
+    const seen=new Map()
+    // Scan each unique step once, including expansion bookmarks. Only rebuild
+    // full snapshots that could resolve a reference to one of these names.
+    function scan(versions){
+      let possible=false
+      for(const v of versions){
+        if(!seen.has(v)){
+          expansions.invalidate(v.node,stale)
+          let match=(v.text.includes('共享.')||v.text.includes('"shared"'))&&names.some(name=>v.text.includes(name))
+          for(const list of v.children)if(scan(list))match=true
+          seen.set(v,match)
+        }
+        if(seen.get(v))possible=true
+      }
+      return possible
+    }
+    // An expansion's original call can bypass the regular undo stack. For
+    // local and macro bindings the linked edit already protects older steps.
+    for(const owner of scope==='shared'?items:owners){
+      const h=histories.get(owner)
+      if(!h)continue
+      scan(h.current)
+      if(scope!=='shared')continue
+      const output=owner.action?.output?.startsWith('共享.')
+      // Owners must cross the linked rename before any older step can return.
+      // Other macros can still replay a deleted reference in either direction.
+      for(const direction of ['undo','redo']){
+        const undo=direction==='undo'
+        const i=h[direction].findLastIndex(entry=>{
+          const versions=undo?entry.before:entry.after
+          const possible=scan(versions)
+          if(linked.has(owner))return false
+          if(!undo&&entry.created?.index!==undefined&&conflicts(entry.created.item))return true
+          // A preceding result named 共享 may shadow a path, so resolve the
+          // entire snapshot, including inline scopes and branch feedback.
+          return (possible||output)&&conflicts({...owner,steps:versions.map(v=>restore(v))})
+        })
         discard(h,direction,i+1)
       }
     }
@@ -149,7 +213,7 @@ export function stepHistory(){
     }
     return change
   }
-  function commitLinked(change,direction){
+  function commitLinked(change,direction,items){
     for(const owner of change.owners){
       const h=histories.get(owner)
       const next=snapshot(owner.steps,cache)
@@ -162,6 +226,7 @@ export function stepHistory(){
       }
       h.current=next
     }
+    if(change.scope)invalidateVariables(change,items)
   }
   // A different macro might have just undone an insertion. Its redo must
   // still be able to restore a working call after this macro undoes extraction.
@@ -213,5 +278,5 @@ export function stepHistory(){
     }
     return {}
   }
-  return {watch,synchronize,invalidateInputs,record,can,move,linkedAt,commitLinked,hasLinked,forget}
+  return {watch,synchronize,invalidateInputs,record,can,move,linkedAt,commitLinked,hasLinked,forget,expansions}
 }

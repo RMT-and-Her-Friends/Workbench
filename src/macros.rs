@@ -17,6 +17,7 @@ use crate::{
 };
 use control::End;
 pub(crate) use control::RunControl;
+pub(crate) use package::export_action;
 pub(crate) use rmt_window as window;
 use serde_json::{Value, json};
 use std::{
@@ -78,6 +79,7 @@ fn step_valid(node: &Value, ids: &mut std::collections::HashSet<String>) -> Resu
             if node["title"].as_str().is_some_and(|s| !s.trim().is_empty())
                 && node["args"].is_object() =>
         {
+            triggers::runtime_limit(node)?;
             steps_valid(&node["body"], ids)?;
         }
         Some("task") if node["op"].is_string() && node.get("taskId").is_some() => {}
@@ -364,12 +366,12 @@ impl Manager {
         self.triggers = triggers::Scheduler::default();
     }
 
-    pub fn receive(
+    pub fn receive<T>(
         &mut self,
-        requests: &std::sync::mpsc::Receiver<String>,
+        requests: &std::sync::mpsc::Receiver<T>,
         registry: &Arc<Registry>,
         emit: impl Fn(&str, Value),
-    ) -> Option<String> {
+    ) -> Option<T> {
         use std::sync::mpsc::RecvTimeoutError;
         loop {
             #[cfg(windows)]

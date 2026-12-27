@@ -59,6 +59,15 @@ struct Snapshot {
     sampled: Option<Instant>,
 }
 
+struct PointerStart {
+    at: u64,
+    previous_ms: u64,
+    index: usize,
+    generation: u64,
+    pause_generation: u64,
+    snapshot: Snapshot,
+}
+
 struct Data {
     typing: field::Typing,
     window: Option<Arc<Binding>>,
@@ -66,6 +75,9 @@ struct Data {
     paused_at: Option<Instant>,
     last_ms: u64,
     events: Vec<Value>,
+    // A desktop gesture is emitted on release. Restore its position at
+    // press time only after the field observer has finished using indexes.
+    gestures: Vec<std::ops::Range<usize>>,
     bytes: usize,
     warnings: Vec<String>,
     error: Option<String>,
@@ -84,6 +96,7 @@ impl Data {
             paused_at: None,
             last_ms: 0,
             events: vec![],
+            gestures: vec![],
             bytes: 0,
             warnings: vec![],
             error: None,
@@ -114,6 +127,56 @@ impl Data {
         if self.warnings.len() < 10 && !self.warnings.iter().any(|w| w == message) {
             self.warnings.push(message.to_owned());
         }
+    }
+
+    fn pointer_start(&self, at: u64) -> PointerStart {
+        PointerStart {
+            at,
+            previous_ms: self.last_ms,
+            index: self.events.len(),
+            generation: self.generation,
+            pause_generation: self.pause_generation,
+            snapshot: self.snapshot.clone(),
+        }
+    }
+
+    fn push_cross_window(&mut self, mut event: Value, start: &PointerStart, end: u64) -> bool {
+        // The input plugin can play the complete gesture, but cannot activate
+        // a different window midway through it. Preserve the whole proposal.
+        let switched = self.events[start.index..]
+            .iter()
+            .any(|row| row["variants"][0]["source"] == "window");
+        if switched {
+            let warning = "鼠标按住期间切换了窗口，回放将先完成鼠标操作再激活窗口。请核对后勾选。";
+            event["selected"] = json!(false);
+            event["note"] = json!(warning);
+            self.warn(warning);
+            self.last_ms = start.previous_ms;
+        }
+        if !self.push(event, start.at, end, start.snapshot.frame.as_deref()) {
+            return false;
+        }
+        if switched {
+            self.gestures.push(start.index..self.events.len());
+        }
+        true
+    }
+
+    fn draft(&mut self) -> Value {
+        self.revoke_typing();
+        for range in self.gestures.drain(..) {
+            let rows = &mut self.events[range];
+            rows.rotate_right(1);
+            // These events occurred during the gesture, which already
+            // includes their elapsed time. Don't replay that delay twice.
+            for row in &mut rows[1..] {
+                if !row.is_null() {
+                    row["gapMs"] = json!(0);
+                }
+            }
+        }
+        self.events.retain(|event| !event.is_null());
+        json!({"events":std::mem::take(&mut self.events),"warnings":self.warnings})
     }
 
     fn push(&mut self, mut event: Value, start: u64, end: u64, frame: Option<&str>) -> bool {
@@ -227,10 +290,13 @@ impl State {
     }
 
     fn watch(&self) -> Result<(), String> {
+        native::watch(self, || self.lost_focus(), self.capture())
+    }
+
+    fn capture(&self) -> impl FnMut(&str, Value) -> bool {
         let mut pointer = None;
         let mut trail = None;
-        let lost_focus = || self.lost_focus();
-        native::watch(self, lost_focus, |name, mut args| {
+        move |name, mut args| {
             let mut data = self.data();
             if self.stop.load(Ordering::Acquire) {
                 return false;
@@ -277,39 +343,55 @@ impl State {
                 trail = None;
                 name
             };
-            let snapshot = data.snapshot.clone();
             if name == "pointer_down" {
-                pointer = Some((end, snapshot, data.generation));
+                pointer = Some(data.pointer_start(end));
+                return true;
+            }
+            if name == "pointer_cancel" {
+                pointer = None;
+                data.snapshot = Snapshot::default();
+                data.surface_revision += 1;
+                if self.content.drag {
+                    data.warn("智能简化已跳过返回起点附近的拖动。请提高录制精度以保留轨迹。");
+                }
                 return true;
             }
             let private = field::ordinary(name, &args);
             if private && !data.typing.allowed {
                 return true;
             }
-            let (at, mut snapshot) = if matches!(name, "input_track" | "screen_track") {
+            let press = if matches!(name, "click_window" | "drag_mouse")
+                || matches!(name, "input_track" | "screen_track")
+                    && args["events"][0]["action"] == "button_down"
+            {
+                let press = pointer.take();
+                if let Some(start) = &press
+                    && (start.pause_generation != data.pause_generation
+                        || !self.desktop && start.generation != data.generation)
+                {
+                    return true;
+                }
+                press
+            } else {
+                None
+            };
+            let crossing = press
+                .as_ref()
+                .filter(|start| self.desktop && start.generation != data.generation);
+            let mut snapshot = press
+                .as_ref()
+                .map_or_else(|| data.snapshot.clone(), |start| start.snapshot.clone());
+            let at = if matches!(name, "input_track" | "screen_track") {
                 let duration = args["events"]
                     .as_array()
                     .and_then(|e| e.last())
                     .and_then(|e| e["at_ms"].as_u64())
                     .unwrap_or(0);
-                let snapshot = pointer
-                    .take()
-                    .filter(|(_, _, generation)| {
-                        *generation == data.generation
-                            && args["events"][0]["action"] == "button_down"
-                    })
-                    .map_or(snapshot, |(_, s, _)| s);
-                (end.saturating_sub(duration), snapshot)
+                end.saturating_sub(duration)
             } else if matches!(name, "click_window" | "drag_mouse") {
-                match pointer.take() {
-                    Some((when, s, generation)) if generation == data.generation => (when, s),
-                    _ => (end, snapshot),
-                }
+                press.as_ref().map_or(end, |start| start.at)
             } else {
-                (
-                    end.saturating_sub(args["hold_ms"].as_u64().unwrap_or(0)),
-                    snapshot,
-                )
+                end.saturating_sub(args["hold_ms"].as_u64().unwrap_or(0))
             };
             if snapshot
                 .sampled
@@ -331,7 +413,7 @@ impl State {
                     return true;
                 }
                 let click = draft::simple_click(&args);
-                let control = if self.controls {
+                let control = if self.controls && crossing.is_none() {
                     click.and_then(|mut point| {
                         let window = data.window.as_ref()?;
                         if self.desktop {
@@ -366,7 +448,11 @@ impl State {
                     control,
                 )
             } else if self.desktop && !matches!(name, "press_key" | "key_chord") {
-                let point = if self.controls && name == "click_window" && args["button"] == "left" {
+                let point = if self.controls
+                    && crossing.is_none()
+                    && name == "click_window"
+                    && args["button"] == "left"
+                {
                     data.window.as_ref().and_then(|w| {
                         if !w.target.recording_foreground() {
                             return None;
@@ -400,6 +486,9 @@ impl State {
                 data.snapshot = Snapshot::default();
                 data.surface_revision += 1;
             }
+            if let Some(start) = crossing {
+                return data.push_cross_window(event, start, end);
+            }
             let frame = if name == "move_mouse" || trail.is_some() {
                 None
             } else {
@@ -411,7 +500,7 @@ impl State {
                 data.typing.stage(index);
             }
             accepted
-        })
+        }
     }
 
     fn run(&self, sources: Vec<Entry>) {
@@ -629,7 +718,9 @@ impl Manager {
             {
                 return Err("请先结束当前录制、窗口选择或正在运行的宏。".into());
             }
-            let mut session = Session::start(params, registry.macro_entries())?;
+            // A shared event source's cursor is meaningful only on the connection
+            // that issued it. Pin that connection when starting the session.
+            let mut session = Session::start(params, registry.recording_entries())?;
             session.resume = !self.triggers.paused;
             self.triggers.pause(true, true);
             session.emergency = self.triggers.arm(true);
@@ -663,14 +754,55 @@ impl Manager {
                     return Ok(Value::Null);
                 }
                 let mut data = session.state.data();
-                data.revoke_typing();
-                data.events.retain(|event| !event.is_null());
-                return Ok(
-                    json!({"events":std::mem::take(&mut data.events),"warnings":data.warnings}),
-                );
+                return Ok(data.draft());
             }
             _ => return Err(STALE.into()),
         }
         Ok(session.status())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_drag_precedes_mid_gesture_focus_and_does_not_repeat_elapsed_time() {
+        let focus = |title| json!({"variants":[{"source":"window","label":title}],"selected":true});
+        for name in ["screen_mouse", "screen_track"] {
+            let mut data = Data::new();
+            data.push(focus("A"), 100, 100, None);
+            let press = data.pointer_start(150);
+            data.generation += 1;
+            data.push(focus("B"), 210, 210, None);
+            let gesture =
+                json!({"variants":[{"source":"screen","step":{"rawName":name}}],"selected":true});
+            assert!(data.push_cross_window(gesture.clone(), &press, 350));
+            data.push(focus("C"), 370, 370, None);
+            let draft = data.draft();
+            let rows = &draft["events"];
+            assert_eq!(rows[0]["variants"][0]["label"], "A");
+            assert_eq!(rows[1]["variants"], gesture["variants"]);
+            assert_eq!(rows[1]["gapMs"], 50);
+            assert_eq!(rows[1]["selected"], false);
+            assert!(rows[1]["note"].as_str().unwrap().contains("核对"));
+            assert_eq!(rows[2]["variants"][0]["label"], "B");
+            assert_eq!(rows[2]["gapMs"], 0);
+            assert_eq!(rows[3]["gapMs"], 20);
+        }
+    }
+
+    #[test]
+    fn desktop_drag_without_window_actions_keeps_its_coordinates_and_selection() {
+        let mut data = Data::new();
+        let press = data.pointer_start(40);
+        data.generation += 1;
+        let row = json!({"variants":[{"source":"screen","step":{"args":{"x":-8,"to_x":30}}}],"selected":true});
+        assert!(data.push_cross_window(row.clone(), &press, 210));
+        let draft = data.draft();
+        assert_eq!(draft["events"][0]["variants"], row["variants"]);
+        assert_eq!(draft["events"][0]["selected"], true);
+        assert_eq!(draft["events"][0]["gapMs"], 40);
+        assert_eq!(draft["warnings"], json!([]));
     }
 }

@@ -48,7 +48,10 @@ impl Purpose {
             .iter()
             .map(|t| &t.spec)
             .filter(|s| self.provider(s))
-            .map(|s| json!({"id":s["grantId"],"title":s["title"],"plugin":s["plugin"]}))
+            .map(|s| {
+                json!({"id":s["grantId"],"title":s["title"],"plugin":s["plugin"],
+                "argumentKiB":s["argumentKiB"]})
+            })
             .collect();
         json!({"base":base,"model":model,"plugins":plugins})
     }

@@ -14,6 +14,27 @@ const WRITE_ERROR: &str = "无法保存文件，请检查权限和可用空间�
 const REPLACE_ERROR: &str =
     "无法安全替换文件。请确认文件未被占用或移走，且目录可写并支持安全替换。";
 
+/// Publication status of the requested change, independent of other writers.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SaveError {
+    Unchanged(String),
+    Unknown(String),
+    Applied(String),
+}
+
+// Ordinary validation, staging and lock errors precede publication.
+impl From<String> for SaveError {
+    fn from(message: String) -> Self {
+        Self::Unchanged(message)
+    }
+}
+
+impl From<&str> for SaveError {
+    fn from(message: &str) -> Self {
+        Self::Unchanged(message.into())
+    }
+}
+
 /// The initial handle obtained by open_path pins the target while we open a
 /// read-only handle that permits atomic replacement but excludes other writers.
 pub fn lock_source(path: &Path, pinned: File) -> Result<File, String> {
@@ -84,8 +105,8 @@ pub fn save(
     bytes: &[u8],
     edit: Option<(&File, &[u8])>,
     cancelled: &AtomicBool,
-) -> Result<(), String> {
-    save_with(path, bytes, edit, cancelled, exchange)
+) -> Result<(), SaveError> {
+    save_with(path, bytes, edit, cancelled, exchange, discard)
 }
 
 fn save_with(
@@ -94,7 +115,8 @@ fn save_with(
     edit: Option<(&File, &[u8])>,
     cancelled: &AtomicBool,
     exchange_files: impl FnOnce(&Path, &Path, &Path) -> Exchange,
-) -> Result<(), String> {
+    discard_backup: impl FnOnce(&Path, &File) -> Result<(), String>,
+) -> Result<(), SaveError> {
     check(cancelled)?;
     let temp = sibling(path, "tmp")?;
     #[cfg(windows)]
@@ -149,11 +171,11 @@ fn save_with(
                 // fail to publish. Never delete either copy or roll back over
                 // an entry another process may have just created.
                 cleanup = false;
-                return Err(format!(
+                return Err(SaveError::Unknown(format!(
                     "文件替换未完成。请检查原路径、原文件备份「{}」和待保存文件「{}」，确认后再操作。",
                     backup.display(),
                     temp.display()
-                ));
+                )));
             }
             Exchange::Complete => cleanup = false,
         }
@@ -172,15 +194,15 @@ fn save_with(
             }
             Ok((old, new))
         };
-        let (old, _new) = verify().map_err(|_| format!(
+        let (old, _new) = verify().map_err(|_| SaveError::Unknown(format!(
             "保存时发生冲突，文件已替换。请核对原路径和同目录中保留的替换前版本「{}」，不要直接重试。",
             backup.display()
-        ))?;
-        discard(&backup, &old).map_err(|_| {
-            format!(
+        )))?;
+        discard_backup(&backup, &old).map_err(|_| {
+            SaveError::Applied(format!(
                 "文件已保存，未能清理原文件备份「{}」。请勿重复执行。",
                 backup.display()
-            )
+            ))
         })
     })();
     if cleanup

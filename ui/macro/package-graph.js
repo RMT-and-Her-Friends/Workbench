@@ -1,4 +1,4 @@
-import {definition,portableSteps} from './action-compose.js'
+import {copyRunLimit,definition,portableSteps} from './action-compose.js'
 import {references,walkSteps} from './action-links.js'
 import {calendarIssue,intervalIssue} from './calendar.js'
 import {failureIssue} from './failure.js'
@@ -33,11 +33,6 @@ function copyFields(source,out,fields){
     if(Object.hasOwn(source,key))out[key]=structuredClone(source[key])
   }
 }
-function limit(source,out){
-  if(source.maxRunSeconds===undefined)return
-  check(range(source.maxRunSeconds,0,604800),'最长运行时间应为 0 至 604800 秒。')
-  out.maxRunSeconds=source.maxRunSeconds
-}
 function checkStep(n){
   for(const key of ['saveAs','itemAs'])check(n[key]===undefined||validName(n[key]),'请检查步骤结果的变量名。')
   for(const key of ['title','definition'])check(n[key]===undefined||typeof n[key]==='string')
@@ -63,7 +58,7 @@ function trigger(t,ids,stepId){
   check(typeof t.enabled==='boolean'&&(t.args===undefined||record(t.args))&&!Object.keys(t.drafts??{}).length,
     '请检查触发器的开关和运行参数。')
   const out={kind:t.kind,id:t.id,enabled:false}
-  limit(t,out)
+  copyRunLimit(t,out)
   copyFields(t,out,'args')
   switch(t.kind){
     case 'startup':break
@@ -155,7 +150,7 @@ function graph(items,roots,importing){
       continue
     }
     checkTree(item)
-    limit(item,copy)
+    copyRunLimit(item,copy)
     if(item.action!==undefined)copy.action=definition(item.action)
     if(item.triggers!==undefined){
       check(Array.isArray(item.triggers),'触发器列表格式不正确。')

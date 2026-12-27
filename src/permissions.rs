@@ -73,12 +73,16 @@ impl Access {
 impl Book {
     pub fn open(root: &Path) -> Self {
         let path = root.join("plugins.permissions.json");
-        let parsed = match path.try_exists() {
-            Ok(false) => Some(BTreeMap::new()),
-            Ok(true) => storage::read(&path, 1024 * 1024)
-                .ok()
-                .and_then(|b| serde_json::from_slice(&b).ok()),
-            Err(_) => None,
+        // Only a genuinely absent file gets first-run defaults. In particular,
+        // try_exists follows a dangling link and reports it as missing.
+        let parsed = match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(BTreeMap::new()),
+            Ok(m) if m.is_file() && rmt_local_path::ordinary(&m) => {
+                storage::read(&path, 1024 * 1024)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+            }
+            _ => None,
         };
         Self {
             path,
@@ -275,6 +279,59 @@ mod tests {
         book.set(change("deny", true)).unwrap();
         assert!(Book::open(&temp).access("demo", "v1", &tool).blocked);
         assert!(book.set(change("inherit", false)).is_err());
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn permissions_links_never_get_first_run_defaults() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as symlink_file;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file;
+        let temp = workspace();
+        let file = temp.join("plugins.permissions.json");
+        let target = temp.join("other.json");
+        assert!(Book::open(&temp).warning().is_none());
+        let junction = match symlink_file(&target, &file) {
+            // Windows without developer mode can still exercise the dangling
+            // reparse point path with a directory junction.
+            #[cfg(windows)]
+            Err(error) if error.raw_os_error() == Some(1314) => {
+                fs::create_dir(&target).unwrap();
+                let result = std::process::Command::new("cmd.exe")
+                    .current_dir(dunce::canonicalize(&temp).unwrap())
+                    .args([
+                        "/d",
+                        "/c",
+                        "mklink",
+                        "/J",
+                        "plugins.permissions.json",
+                        "other.json",
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(result.status.success(), "{result:?}");
+                fs::remove_dir(&target).unwrap();
+                true
+            }
+            Ok(()) => false,
+            Err(error) => panic!("{error}"),
+        };
+        for dangling in [true, false] {
+            if !dangling {
+                if junction {
+                    fs::create_dir(&target).unwrap();
+                } else {
+                    fs::write(&target, b"{}").unwrap();
+                }
+            }
+            assert_eq!(file.exists(), !dangling);
+            let mut book = Book::open(&temp);
+            assert!(book.warning().is_some());
+            assert!(book.access("demo", "v1", &spec()).blocked);
+            assert!(book.set(change("approve", false)).is_err());
+            assert!(fs::read_link(&file).is_ok());
+        }
         fs::remove_dir_all(temp).unwrap();
     }
 

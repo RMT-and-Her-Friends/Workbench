@@ -5,7 +5,7 @@ import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import { launch, root, setValue, until } from './windows.mjs'
+import { launch, reviewFixtureTools, root, setValue, until } from './windows.mjs'
 
 const packages = path.resolve(process.env.RMT_OPTIONAL_ROOT || path.join(root, 'target', 'debug', 'optional-plugins'))
 const home = await mkdtemp(path.join(os.tmpdir(), 'rmt-browser-errors-'))
@@ -46,7 +46,9 @@ const server = createServer(async (req, res) => {
       const last = body.messages.at(-1)
       assert.equal(last.role, 'tool')
       assert.equal(last.tool_call_id, 'switch')
-      assert.deepEqual(JSON.parse(last.content), { ok: false, code: 'execution_error', error: '外部服务报告工具执行失败。' })
+      assert.deepEqual(JSON.parse(last.content), {
+        ok: false, code: 'execution_error', error: '外部服务报告工具执行失败。', effect: 'unknown'
+      })
       assert.ok(!JSON.stringify(body.messages).includes(hint))
       message.content = answer
     }
@@ -133,6 +135,7 @@ try {
   console.log('PASS browser hint visible in chat, generic error only for the model')
 
   await click('[data-macro-id="macro-check"]')
+  await reviewFixtureTools(app.main, steps)
   await click(role('macro-run'))
   await click(role('macro-once'))
   await checkHint('.mr-fault')

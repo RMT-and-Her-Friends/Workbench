@@ -202,7 +202,7 @@ impl Track {
 fn weight(event: &Value) -> usize {
     event["steps"].as_i64().unwrap_or(1).unsigned_abs() as usize
 }
-fn moved(a: (i32, i32), b: (i32, i32)) -> bool {
+pub(super) fn moved(a: (i32, i32), b: (i32, i32)) -> bool {
     a.0.abs_diff(b.0) >= 4 || a.1.abs_diff(b.1) >= 4
 }
 

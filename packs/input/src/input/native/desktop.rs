@@ -94,6 +94,20 @@ fn interpolate(a: POINT, b: POINT, fraction: f64) -> POINT {
     }
 }
 
+fn check_input(
+    stop: &AtomicBool,
+    pending: &[INPUT],
+    pressed: impl Fn(VIRTUAL_KEY) -> bool,
+) -> Result<(), String> {
+    if stop.load(Ordering::Acquire) {
+        return Err("已取消".into());
+    }
+    if playback::interference(pending, None, pressed) {
+        return Err("检测到其他按键或鼠标键正在按下，已停止屏幕鼠标操作。".into());
+    }
+    Ok(())
+}
+
 pub(in crate::input) fn run(raw: &str, stop: &AtomicBool) -> Result<Value, String> {
     let (start, action) = parse(raw)?;
     // A cancelled sequence can still be releasing keys. Do not queue an
@@ -116,30 +130,22 @@ pub(in crate::input) fn run(raw: &str, stop: &AtomicBool) -> Result<Value, Strin
     {
         return Err("坐标不在当前显示器范围内。".into());
     }
-    let check = || {
-        if stop.load(Ordering::Acquire) {
-            Err("已取消".to_string())
-        } else {
-            Ok(())
-        }
+    let check = |pending: &[INPUT]| {
+        check_input(stop, pending, |vk| unsafe {
+            GetAsyncKeyState(vk.0.into()) < 0
+        })
     };
-    let place = |p: POINT| {
-        check()?;
+    let place = |p: POINT, pending: &[INPUT]| {
+        check(pending)?;
         place_pointer(p)?;
-        check()
+        check(pending)
     };
     let output = Output::SendInput;
-    check()?;
-    if [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
-        .iter()
-        .any(|k| unsafe { GetAsyncKeyState(k.0.into()) } < 0)
-    {
-        return Err("请先松开鼠标键。".into());
-    }
+    check(&[])?;
     // Check after transport and again after moving, since hovering can
     // open or dismiss a popup.
     check_target(&action, rmt_window::desktop_click_target)?;
-    place(start)?;
+    place(start, &[])?;
     let mut end = start;
     match action {
         Action::Move { .. } => {}
@@ -169,38 +175,76 @@ pub(in crate::input) fn run(raw: &str, stop: &AtomicBool) -> Result<Value, Strin
             if cursor()? != start {
                 return Err("鼠标位置已变化。".into());
             }
-            check()?;
-            stroke(
-                &output,
-                &[button(b)],
-                duration_ms > 0 || start != end,
-                || {
-                    let now = Instant::now();
-                    let duration = Duration::from_millis(duration_ms.into());
-                    loop {
-                        check()?;
-                        let elapsed = now.elapsed();
-                        if elapsed >= duration {
-                            break;
-                        }
-                        if start != end {
-                            place(interpolate(
-                                start,
-                                end,
-                                elapsed.as_secs_f64() / duration.as_secs_f64(),
-                            ))?
-                        }
-                        thread::sleep((duration - elapsed).min(Duration::from_millis(8)));
+            check(&[])?;
+            let pair = button(b);
+            stroke(&output, &[pair], duration_ms > 0 || start != end, || {
+                // stroke enters this callback only after the down was accepted.
+                let held = &[pair.1];
+                let now = Instant::now();
+                let duration = Duration::from_millis(duration_ms.into());
+                loop {
+                    check(held)?;
+                    let elapsed = now.elapsed();
+                    if elapsed >= duration {
+                        break;
                     }
                     if start != end {
-                        place(end)?
+                        place(
+                            interpolate(start, end, elapsed.as_secs_f64() / duration.as_secs_f64()),
+                            held,
+                        )?
                     }
-                    Ok(())
-                },
-            )?;
+                    thread::sleep((duration - elapsed).min(Duration::from_millis(8)));
+                }
+                if start != end {
+                    place(end, held)?
+                }
+                Ok(())
+            })?;
         }
     }
     Ok(json!({"x":end.x,"y":end.y,"space":"screen"}))
+}
+
+#[test]
+fn desktop_stops_for_foreign_inputs_and_releases_its_own_drag() {
+    use std::{cell::RefCell, rc::Rc};
+
+    let stop = AtomicBool::new(false);
+    let pair = button(Button::Left);
+    for other in [
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_LSHIFT,
+        VK_RSHIFT,
+        VK_LMENU,
+        VK_RMENU,
+        VK_LWIN,
+        VK_RWIN,
+        VK_RBUTTON,
+        VK_MBUTTON,
+        VK_XBUTTON1,
+        VK_XBUTTON2,
+    ] {
+        assert!(check_input(&stop, &[], |vk| vk == other).is_err());
+        assert!(check_input(&stop, &[pair.1], |vk| vk == other || vk == VK_LBUTTON).is_err());
+    }
+    let left = |vk| vk == VK_LBUTTON;
+    assert!(check_input(&stop, &[], left).is_err());
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let trace = events.clone();
+    let probe = Output::Probe(Box::new(move |event| {
+        trace
+            .borrow_mut()
+            .push(unsafe { event.Anonymous.mi.dwFlags });
+        Ok(())
+    }));
+    let result = stroke(&probe, &[pair], true, || {
+        check_input(&stop, &[pair.1], left).unwrap();
+        check_input(&stop, &[pair.1], |vk| left(vk) || vk == VK_RCONTROL)
+    });
+    assert!(result.is_err());
+    assert_eq!(*events.borrow(), [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP]);
 }
 
 #[test]

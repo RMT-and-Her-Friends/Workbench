@@ -93,10 +93,13 @@ impl Area {
         rmt_local_path::identity(&lock)?;
         lock.try_lock().map_err(|_| BUSY)?;
         self.recover()?;
+        for owner in self.owners().collect::<Vec<_>>() {
+            let _ = self.cleanup(&owner);
+        }
         Ok(lock)
     }
 
-    fn parse(&self, path: &Path) -> Result<Receipt, String> {
+    pub(super) fn parse(&self, path: &Path) -> Result<Receipt, String> {
         check_path(&self.state)?;
         let r: Receipt = serde_json::from_slice(&read(path)?).map_err(|_| CORRUPT)?;
         if !component(&r.name)
@@ -166,6 +169,9 @@ impl Area {
             let current = tree(&target)?;
             if current == r.current {
                 // The new directory is already in place. Finish the receipt.
+                if let Ok(Some(previous)) = self.receipt(&r.name) {
+                    self.retire(&previous);
+                }
                 return fs::rename(&pending, self.state.join(format!("{}.json", r.name)))
                     .map_err(|_| PENDING.into());
             }
@@ -192,16 +198,13 @@ impl Area {
         ensure_dir(&self.dir)?;
         let target = self.dir.join(&r.folder);
         let previous = self.receipt(&r.name)?;
-        let obsolete = if let Some(previous) = &previous
+        if let Some(previous) = &previous
             && let Some(dir) = self.backup(previous)?
+            && dir != incoming
+            && previous.backup.as_ref() != Some(&tree(&dir)?)
         {
-            if dir != incoming && previous.backup.as_ref() != Some(&tree(&dir)?) {
-                return Err(CORRUPT.into());
-            }
-            Some(dir)
-        } else {
-            None
-        };
+            return Err(CORRUPT.into());
+        }
         let backup = if r.backup.is_some() {
             let slot = self.slot(r);
             ensure_dir(&slot)?;
@@ -233,6 +236,9 @@ impl Area {
             self.recover()?;
             return Err(IO.into());
         }
+        if let Some(previous) = &previous {
+            self.retire(previous);
+        }
         if fs::rename(&pending, self.state.join(format!("{}.json", r.name))).is_err() {
             // A locked receipt must not leave a half-published version. If the
             // directory is now locked too, preserve the journal for recovery.
@@ -240,13 +246,10 @@ impl Area {
             self.recover()?;
             return Err(IO.into());
         }
-        if let Some(old) = obsolete {
-            if old != incoming {
-                let _ = fs::remove_dir_all(&old);
-            }
-            if let Some(slot) = old.parent() {
-                let _ = fs::remove_dir(slot);
-            }
+        if let Some(previous) = &previous
+            && previous.backup.is_some()
+        {
+            let _ = self.cleanup(&self.slot(previous).with_extension("owner"));
         }
         Ok(())
     }
@@ -255,8 +258,15 @@ impl Area {
 pub(crate) fn recover(home: &Path, bundled: &Path) -> Result<(), String> {
     let recover_area = |official| -> Result<(), String> {
         let area = Area::new(home, bundled, official)?;
+        if !exists(&area.state)? {
+            return Ok(());
+        }
+        check_path(&area.state)?;
         if exists(&area.state.join("pending"))? {
             let _lock = area.lock()?;
+        } else if area.owners().next().is_some() {
+            // Cleanup alone must not prevent loading the current catalog.
+            let _ = area.lock();
         }
         Ok(())
     };

@@ -245,6 +245,24 @@ try {
 
   await submit(follow)
   await reply(interrupted)
+  // Lose the stop acknowledgement once. The UI must keep the job visible
+  // and allow another stop even if the provider already disconnected.
+  await app.main.eval(`import('./protocol.js').then(async ({request}) => {
+    await request('ai.macroEditor')
+    const receive=window.rmtReceive
+    window.rmtReceive=msg=>{
+      if(msg.id && msg.value===null){
+        window.rmtReceive=receive
+        return receive({...msg,error:{code:'stateBusy'}})
+      }
+      receive(msg)
+    }
+    ${field('stop')}.click()
+    return true
+  })`)
+  await wait('failed acknowledgement keeps stop available',
+    `!!${controls('stop')} && document.querySelector('.toast').textContent.includes('未能确认停止')`)
+  assert.ok(!await app.main.eval(`${assistant}.textContent.includes('已停止生成')`))
   await click('stop')
   await wait('stopped status', `${lastStatus}?.includes('已停止')`)
   await until('stopping closes the provider stream', () => cancelled)
@@ -304,7 +322,42 @@ try {
   await submit(restored)
   await reply(testCase)
   await done()
+  // Reproduce a full queue returning the second save's error before the
+  // first save's successful receipt. Restore the first write on disk to
+  // simulate the rejected update, then check the close-time retry.
+  const dir=path.join(home,'ai','chats')
+  const chatFile=path.join(dir,(await readdir(dir)).find(name=>name.endsWith('.json')))
+  await app.main.eval(`import('./protocol.js').then(async ({request}) => {
+    await request('ai.macroEditor')
+    const receive=window.rmtReceive
+    return new Promise((resolve,reject)=>{
+      let first
+      const timeout=setTimeout(()=>{
+        window.rmtReceive=receive
+        reject(new Error('missing chat save receipts'))
+      },10000)
+      window.rmtReceive=msg=>{
+        if(!msg.id || msg.value!==null)return receive(msg)
+        if(!first){first=msg;return}
+        clearTimeout(timeout)
+        window.rmtReceive=receive
+        receive({...msg,error:{code:'stateBusy'}})
+        receive(first)
+        resolve(true)
+      }
+      for(const title of ['earlier','latest']){
+        ${field('rename')}.click()
+        document.querySelector('#action input').value=title
+        ${field('confirm-rename')}.click()
+      }
+    })
+  })`)
+  const saved=JSON.parse(await readFile(chatFile,'utf8'))
+  assert.equal(saved.title,'latest')
+  await writeFile(chatFile,JSON.stringify({...saved,title:'earlier'}))
   await close()
+  assert.equal(JSON.parse(await readFile(chatFile,'utf8')).title,'latest')
+  console.log('PASS stop acknowledgement failure and reordered save receipts on close')
   await checkStorage()
   if (serverError) throw serverError
   assert.equal(completions, requests.length)

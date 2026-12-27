@@ -1,8 +1,10 @@
 //! Recording produces inert proposals. The editor must explicitly insert them;
 //! the normal macro preflight and permissions still apply at playback.
-use super::{Snapshot, hit};
+use super::{Snapshot, hit, track::moved};
 use crate::{macro_engine::Engine, mcp::Entry};
 use serde_json::{Value, json};
+
+const CLICK_MAX_MS: u64 = 500;
 
 pub(super) fn find<'a>(tools: &'a [Entry], group: &str, name: &str) -> Option<&'a Entry> {
     tools.iter().find(|e| {
@@ -95,7 +97,11 @@ pub(super) fn input(
     let mut selected = true;
     let (title, selector) = binding.unwrap_or(("", &Value::Null));
     let window = json!({"$window":selector});
-    if controls && name == "click_window" && args["button"] == "left" {
+    if controls
+        && name == "click_window"
+        && args["button"] == "left"
+        && args["hold_ms"].as_u64().unwrap_or(0) <= CLICK_MAX_MS
+    {
         let result = match (&snapshot.tree, args["x"].as_i64(), args["y"].as_i64()) {
             (Some(tree), Some(x), Some(y)) => hit::locate(tree, x, y),
             _ => Err("没有近期控件快照。".into()),
@@ -142,16 +148,31 @@ pub(super) fn input(
 // Only an isolated click may also be offered as a UIA action. Never
 // substitute a click for a chord, a curved drag or a long hold.
 pub(super) fn simple_click(args: &Value) -> Option<Value> {
-    let [a, b] = args["events"].as_array()?.as_slice() else {
+    let [down, moves @ .., up] = args["events"].as_array()?.as_slice() else {
         return None;
     };
-    (a["action"] == "button_down"
-        && a["button"] == "left"
-        && b["action"] == "button_up"
-        && a["x"] == b["x"]
-        && a["y"] == b["y"]
-        && b["at_ms"].as_u64()? <= 500)
-        .then(|| json!({"button":"left","x":a["x"],"y":a["y"],"hold_ms":b["at_ms"]}))
+    if down["action"] != "button_down"
+        || down["button"] != "left"
+        || up["action"] != "button_up"
+        || up["button"] != "left"
+        || up["at_ms"].as_u64()? > CLICK_MAX_MS
+        || moves.iter().any(|event| event["action"] != "move")
+    {
+        return None;
+    }
+    let point = |e: &Value| {
+        Some((
+            i32::try_from(e["x"].as_i64()?).ok()?,
+            i32::try_from(e["y"].as_i64()?).ok()?,
+        ))
+    };
+    let origin = point(down)?;
+    for event in moves.iter().chain([up]) {
+        if moved(origin, point(event)?) {
+            return None;
+        }
+    }
+    Some(json!({"button":"left","x":origin.0,"y":origin.1,"hold_ms":up["at_ms"]}))
 }
 
 pub(super) fn track(
@@ -268,6 +289,114 @@ mod tests {
             track(&[], "input_track", long, None, None)["selected"],
             false
         );
+    }
+
+    #[test]
+    fn jitter_uses_the_same_click_threshold_and_keeps_the_original_track() {
+        use super::super::{Content, track::Track};
+        let mut tool = external("input_track");
+        tool.spec["group"] = json!("input");
+        let mut coordinate = external("click_window");
+        coordinate.spec["group"] = json!("input");
+        let tools = [tool, coordinate];
+        let content = Content {
+            click: true,
+            drag: true,
+            ..Content::default()
+        };
+        let binding = Some(("文档", &json!("文档")));
+        for raw in [false, true] {
+            for delta in 1..=4 {
+                let mut gesture = Track::default();
+                gesture.pointer(0, (20, 10), "left", true, content);
+                gesture.movement(20, (20 - delta, 10), raw);
+                let args = gesture
+                    .pointer(45, (20, 10 + delta), "left", false, content)
+                    .unwrap();
+                let click = simple_click(&args);
+                if delta == 4 {
+                    assert!(click.is_none());
+                    continue;
+                }
+                let click = click.unwrap();
+                assert_eq!(click, json!({"button":"left","x":20,"y":10,"hold_ms":45}));
+                let unresolved = input(
+                    &tools,
+                    binding,
+                    true,
+                    "click_window",
+                    click,
+                    &Snapshot::default(),
+                );
+                let event = track(
+                    &tools,
+                    "input_track",
+                    args.clone(),
+                    binding,
+                    Some(unresolved),
+                );
+                assert_eq!(event["selected"], false);
+                assert!(event["note"].as_str().unwrap().contains("核对"));
+                assert_eq!(
+                    event["variants"][0]["step"]["args"]["events"],
+                    args["events"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn smart_clicks_preserve_long_holds_even_on_an_invokable_control() {
+        let tools = [
+            ("input", "click_window"),
+            ("input", "screen_mouse"),
+            ("uia", "invoke_control"),
+        ]
+        .map(|(group, name)| {
+            let mut tool = external(name);
+            tool.spec["group"] = json!(group);
+            tool
+        });
+        let snapshot = Snapshot {
+            tree: Some(Arc::new(json!({"truncated":false,"controls":[{
+                "name":"保存","control_type":"Button","depth":1,"enabled":true,
+                "offscreen":false,"can_invoke":true,
+                "bounds":{"left":0,"top":0,"right":20,"bottom":20}
+            }]}))),
+            ..Default::default()
+        };
+        let binding = ("文档", &json!("文档"));
+        for hold in [500, 501] {
+            let args = json!({"button":"left","x":3,"y":8,"hold_ms":hold});
+            let window = input(
+                &tools,
+                Some(binding),
+                true,
+                "click_window",
+                args.clone(),
+                &snapshot,
+            );
+            let screen = desktop(
+                &tools,
+                "click_window",
+                args,
+                Some((binding, 3, 8)),
+                &snapshot,
+            );
+            for (row, name, field) in [
+                (window, "click_window", "hold_ms"),
+                (screen, "screen_mouse", "duration_ms"),
+            ] {
+                assert_eq!(row["selected"], true);
+                if hold == 500 {
+                    assert_eq!(row["variants"][0]["step"]["rawName"], "invoke_control");
+                } else {
+                    assert_eq!(row["variants"].as_array().unwrap().len(), 1);
+                    assert_eq!(row["variants"][0]["step"]["rawName"], name);
+                    assert_eq!(row["variants"][0]["step"]["args"][field], hold);
+                }
+            }
+        }
     }
 
     #[test]

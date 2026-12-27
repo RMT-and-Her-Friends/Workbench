@@ -249,7 +249,7 @@ impl Invocation {
                     value
                 }
                 Err(mut fault) => {
-                    if !fault.fatal {
+                    if !fault.is_fatal() {
                         dispatch(node, StepData::Leave(Err(fault.message.clone())))?;
                         fault.message =
                             format!("子宏「{}」执行失败。{}", target.name, fault.message);
@@ -287,7 +287,7 @@ pub(super) fn stack_value(stack: &[Frame]) -> Option<Value> {
 
 impl Run<'_> {
     pub(super) fn child_error(&self, message: String) -> String {
-        if self.stack.is_empty() || message == "已取消" {
+        if self.stack.is_empty() || self.stop.load(std::sync::atomic::Ordering::Acquire) {
             return message;
         }
         let path = self
@@ -304,7 +304,7 @@ impl Run<'_> {
         node: &Node,
         call: &Invocation,
         data: StepData,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, super::Fault> {
         let mismatch = "子宏调用与当前执行位置不符。";
         match data {
             StepData::Enter(args) => {
@@ -329,7 +329,7 @@ impl Run<'_> {
                 };
                 if let Err(message) = args {
                     self.report_call(&frame, "error", &message, None)?;
-                    return Err(message);
+                    return Err(message.into());
                 }
                 self.report_call(&frame, "running", &child.name, None)?;
                 self.stack.push(frame);
@@ -358,7 +358,7 @@ impl Run<'_> {
         state: &str,
         text: &str,
         result: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<(), crate::tool_executor::Cancelled> {
         let emit = |mut event: Value| {
             event["nodeId"] = json!(frame.call_id);
             if let Some(stack) = stack_value(&self.stack) {

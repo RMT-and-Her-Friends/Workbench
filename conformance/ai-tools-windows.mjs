@@ -310,8 +310,29 @@ try {
   await approval()
   await click('allow-chat')
   await complete(5)
+  // Withhold two revoke acknowledgements, including the retry on send.
+  // An unacknowledged selection must not consume the draft or reach the model.
+  await app.main.eval(`import('./protocol.js').then(async ({request})=>{
+    await request('ai.macroEditor')
+    const receive=window.rmtReceive
+    window.failedRevokes=0
+    window.rmtReceive=msg=>{
+      if(msg.id && msg.value===null){
+        if(++window.failedRevokes===2)window.rmtReceive=receive
+        return receive({...msg,error:{code:'stateBusy'}})
+      }
+      receive(msg)
+    }
+  })`)
   await enableTools(false)
+  await wait('first revoke rejected','window.failedRevokes===1')
   await enableTools(true)
+  const beforeRetry = count
+  await fill('composer',questions[6])
+  await click('send')
+  await wait('retry rejected','window.failedRevokes===2')
+  assert.equal(await app.main.eval(control('composer')+'.value'),questions[6])
+  assert.equal(count,beforeRetry)
   await submit(6)
   await approval()
   await click('allow-chat')

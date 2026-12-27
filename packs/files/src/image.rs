@@ -51,7 +51,7 @@ mod tests {
                     &std::sync::Arc::new(AtomicBool::new(true))
                 )
                 .unwrap_err(),
-                "已取消"
+                "已取消".into()
             );
             let original = sample_png(2);
             fs::write(&path, &original).unwrap();
@@ -78,16 +78,16 @@ mod tests {
                 assert!(call("view_image", json!({"path":root.join(name)})).is_err());
             }
             fs::write(&path, b"not a png").unwrap();
-            assert_eq!(view().unwrap_err(), BAD_IMAGE);
+            assert_eq!(view().unwrap_err(), BAD_IMAGE.into());
             let mut incomplete = sample_png(1);
             incomplete.truncate(incomplete.len() - 12);
             fs::write(&path, incomplete).unwrap();
             assert!(view().is_err());
             fs::write(&path, sample_png(MAX_SIDE as u32 + 1)).unwrap();
-            assert_eq!(view().unwrap_err(), IMAGE_SIZE);
+            assert_eq!(view().unwrap_err(), IMAGE_SIZE.into());
             assert!(image_dimensions(3100, 3100).is_err());
             fs::write(&path, vec![0; MAX_IMAGE + 1]).unwrap();
-            assert_eq!(view().unwrap_err(), IMAGE_SIZE);
+            assert_eq!(view().unwrap_err(), IMAGE_SIZE.into());
         });
     }
 
