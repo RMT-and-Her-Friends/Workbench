@@ -264,7 +264,7 @@ function actions(){
   role('macro-debug-pause').disabled=!!blocked||run.debug.state!=='running'
   const currentStep=paused(run)&&(run.debug.stack?.length?childStep(run,run.debug):
     steps.querySelector('[data-debug-paused]')?.dataset)
-  const calling=currentStep?.kind==='call'&&currentStep.mode!=='async'
+  const calling=['call','inline'].includes(currentStep?.kind)&&currentStep.mode!=='async'
   role('macro-debug-step').lastChild.textContent=calling?'单步进入':'单步'
   for(const name of ['macro-debug-continue','macro-debug-step','macro-debug-over']){
     role(name).hidden=!paused(run)||name==='macro-debug-over'&&!calling
@@ -575,15 +575,19 @@ function showStack(job){
   stackBar.title=[path,label].filter(Boolean).join('\n')
   stackBar.replaceChildren(h('div','',path),h('div','',label))
 }
+// Inline frames have their own scope but their cards live in this editor.
+// Only a call to a different library macro crosses the visible boundary.
+function visibleNode(stack,nodeId){
+  return stack?.find(frame=>!frame.macroId.includes(':'))?.callId||nodeId
+}
 function showStep({nodeId,step,result,stack,child},scroll,debug){
-  // A child can reuse any node ID in the parent. Only the outermost call
-  // has a corresponding card in this editor.
   const nested=stack?.length
-  const target=steps.querySelector('[data-node-id="'+(nested?stack[0].callId:nodeId)+'"]')
+  const id=visibleNode(stack,nodeId)
+  const target=steps.querySelector('[data-node-id="'+id+'"]')
   const info=nested?child:target?.dataset
   const implicit=step.name==='list_windows'&&info&&info.action!=='list_windows'
   if(target){
-    if(!nested)target.dataset.state=step.state
+    if(!nested||stack.every(f=>f.macroId.includes(':')))target.dataset.state=step.state
     if(scroll&&!['success','error','denied'].includes(step.state))target.scrollIntoView({block:'nearest'})
   }
   let row=log.querySelector('[data-seq="'+step.seq+'"]')
@@ -624,7 +628,7 @@ function highlight(job){
   const old=steps.querySelector('[data-debug-paused]')
   if(old)delete old.dataset.debugPaused
   if(!paused(job))return
-  const target=steps.querySelector('[data-node-id="'+(job.debug.stack?.[0]?.callId||job.debug.nodeId)+'"]')
+  const target=steps.querySelector('[data-node-id="'+visibleNode(job.debug.stack,job.debug.nodeId)+'"]')
   if(!target)return
   target.dataset.debugPaused='true'
   if(visible())target.querySelector('.mc-head').scrollIntoView({block:'nearest'})
@@ -694,7 +698,7 @@ function repairStep(data,pickers){
   job.repair?.dispose()
   job.expanded=false
   const child=childStep(job,data)
-  const owner=stack?.length?parent(stack.at(-1).macroId):job.item
+  const owner=stack?.length?parent(stack.at(-1).macroId.split(':')[0]):job.item
   const node=owner?.steps&&findStep(owner.steps,nodeId)
   const original=JSON.stringify(node)
   const available=()=>node&&parent(owner.id)===owner&&findStep(owner.steps,nodeId)===node&&
@@ -732,7 +736,7 @@ function repairStep(data,pickers){
       if(jobs.has(id))refreshJobs(job)
     }
   })
-  repair.card=stack?.[0]?.callId||nodeId
+  repair.card=visibleNode(stack,nodeId)
   job.repair=repair
   if(job.item===active)showRecord()
   refreshJobs(job)
@@ -1026,7 +1030,7 @@ export function initMacros(config){
         }})
     }
   }
-  edit=editor({uuid,change:changed,render,pickers,openMacro:id=>{
+  edit=editor({uuid,change:changed,render,pickers,lookupMacro:parent,openMacro:id=>{
     const target=parent(id)
     if(target?.kind==='macro')select(target,true)
   }})

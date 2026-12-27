@@ -13,6 +13,7 @@
     "test:mcp:e2e": "node conformance/mcp-windows.mjs",
     "test:journal:e2e": "node conformance/journal-windows.mjs",
     "test:action:e2e": "node conformance/action-windows.mjs",
+    "test:expand:e2e": "node conformance/expand-windows.mjs",
     "test:palette:e2e": "node conformance/palette-windows.mjs",
     "test:plugins:e2e": "node conformance/plugins-windows.mjs",
     "test:parallel:e2e": "node conformance/parallel-macros-windows.mjs",

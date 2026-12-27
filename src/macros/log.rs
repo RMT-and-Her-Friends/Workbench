@@ -1,6 +1,6 @@
 //! Log the host's own execution events. Never persist the worker's arguments,
 //! screenshots, control tree, approval tickets or arbitrary tool output.
-use crate::journal;
+use crate::{journal, trace::macro_location};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 
@@ -16,7 +16,11 @@ pub(super) struct RunLog {
 impl RunLog {
     pub fn new(job: &str, macro_id: &str, name: &str, mode: &str, parent: Option<&str>) -> Self {
         let root = crate::trace::current();
+        let (macro_id, expanded) = macro_location(macro_id);
         let mut meta = json!({"macroId":macro_id,"mode":mode,"runId":job});
+        if let Some(id) = expanded {
+            meta["nodeId"] = json!(id);
+        }
         if let Some(id) = parent {
             meta["parentId"] = json!(id);
         }
@@ -76,11 +80,16 @@ impl RunLog {
         }
         let mut detail = self.meta.clone();
         let child = event["stack"].as_array().and_then(|s| s.last());
-        if let Some(child) = child {
-            detail["macroId"] = child["macroId"].clone();
+        if let Some(id) = child.and_then(|v| v["macroId"].as_str()) {
+            let (owner, expanded) = macro_location(id);
+            detail["macroId"] = json!(owner);
+            detail["nodeId"] = json!(expanded);
+        }
+        // The implicit action return has no row of its own in the editor.
+        if event["nodeId"] != "$output" || detail["nodeId"].is_null() {
+            detail["nodeId"] = event["nodeId"].clone();
         }
         let owner = child.and_then(|v| v["name"].as_str()).unwrap_or(&self.name);
-        detail["nodeId"] = event["nodeId"].clone();
         if repairing {
             journal::record(
                 "macro",
@@ -107,7 +116,11 @@ impl RunLog {
         };
         if failed {
             detail["reason"] = json!(reason(step["output"].as_str().unwrap_or_default()));
-            self.failure.replace(Some(detail.clone()));
+            // Unwinding also emits an error for each enclosing call. Keep
+            // the failing step as the destination of the run's final error.
+            if name != "call" || self.failure.borrow().is_none() {
+                self.failure.replace(Some(detail.clone()));
+            }
         }
         if !journal::enabled("macro", level) {
             return;
@@ -220,6 +233,26 @@ fn safe_scalar(value: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_and_failure_locations_use_saved_macro_and_step_ids() {
+        let log = RunLog::new("job", "parent:task", "任务", "task", Some("origin"));
+        assert_eq!(log.meta["macroId"], "parent");
+        assert_eq!(log.meta["nodeId"], "task");
+        let _scope = log.enter();
+        assert_eq!(crate::trace::macro_id(), "parent");
+        let event = json!({"stack":[{"macroId":"other:copy"}],"nodeId":"leaf",
+                           "step":{"name":"tool","state":"error"}});
+        log.step(&event);
+        log.step(&json!({"nodeId":"copy","step":{"name":"call","state":"error"}}));
+        let failure = log.failure.take().unwrap();
+        assert_eq!(failure["macroId"], "other");
+        assert_eq!(failure["nodeId"], "leaf");
+        assert_eq!(event["stack"][0]["macroId"], "other:copy");
+        log.step(&json!({"nodeId":"$output","step":{"name":"return","state":"error"}}));
+        assert_eq!(log.failure.take().unwrap()["nodeId"], "task");
+    }
+
     #[test]
     fn messages_and_values_exclude_arbitrary_output() {
         assert_eq!(reason("未找到控件 private"), "未找到目标");

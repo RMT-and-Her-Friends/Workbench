@@ -35,7 +35,8 @@ try{
   await mkdir(path.join(home,'macros'))
   const items=[
     macro('demo','统计今日订单',{kind:'variable',id:'number',scope:'local',name:'数量',op:'set',value:42},
-      {kind:'variable',id:'private',scope:'local',name:'备注',op:'set',value:'hidden-note-912357'},calc('6*7')),
+      {kind:'variable',id:'private',scope:'local',name:'备注',op:'set',value:'hidden-note-912357'},
+      {kind:'inline',id:'group',title:'本地计算',args:{},body:[calc('6*7')]}),
     macro('broken','检查导入数据',calc('1/0'))
   ]
   await writeFile(path.join(home,'macros','library.json'),JSON.stringify({version:1,items}))
@@ -46,6 +47,7 @@ try{
   await logs('toggle')
   await wait(rows+'.innerText.includes("工作台启动")')
   await logs('settings')
+  await wait('document.querySelector(".j-dialog[open] details")?.getClientRects().length')
   await ui('document.querySelector(".j-dialog details").open=true')
   await source('level-macro','debug')
   await setValue(app.main,role('journal-days'),'5')
@@ -61,6 +63,7 @@ try{
   const loaded=await api('list',{macroId:'demo'})
   assert.equal(loaded.items.filter(e=>e.level==='debug'&&e.detail.name==='variable').length,2)
   assert.ok(loaded.items.some(e=>e.source==='mcp'&&e.detail.name==='calculate'))
+  assert.ok(loaded.items.some(e=>e.source==='macro'&&e.detail.nodeId==='calc'&&e.detail.macroId==='demo'))
   assert.equal(loaded.items.find(e=>e.detail.nodeId==='number').detail.value,42)
   const trace=loaded.items[0].trace
   const connected=await api('list',{trace})

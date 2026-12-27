@@ -26,6 +26,32 @@ test('find nested references in editor order, including disabled, async and hidd
   ])
 })
 
+test('inline arguments bind in the caller, while calls in the body still track external actions',()=>{
+  const nested=call({数量:ref('参数.数量')},'child')
+  const block={kind:'inline',disabled:true,args:{数量:ref('参数.数量.id')},
+    drafts:{call:[{name:'数量',value:ref('参数.数量')}]},
+    action:{inputs:[input('数量')],output:'参数.数量'},
+    body:[{kind:'return',value:ref('参数.数量')},{kind:'inline',args:{数量:ref('参数.数量')},body:[nested]}]}
+  const item=macro('target',[block]),child=macro('child',[])
+  item.action={inputs:[input('数量')]}
+  child.action={inputs:[input('数量')]}
+  const before=structuredClone([item,child])
+  assert.deepEqual(findCalls([item,child],item),[])
+  assert.deepEqual(findCalls([item,child],child),[{owner:item,node:nested,order:'1.A2.A1',disabled:true}])
+  const undo=plan(item,[child],{inputs:[input('件数')]},[['数量','件数']]).apply()
+  assert.deepEqual(block.args,{数量:ref('参数.件数.id')})
+  assert.deepEqual(block.drafts.call,[{name:'数量',value:ref('参数.件数')}])
+  assert.deepEqual(block.body,before[0].steps[0].body)
+  assert.deepEqual(block.action,before[0].steps[0].action)
+  const edit=plan(child,[item],{inputs:[input('总数')]},[['数量','总数']])
+  assert.deepEqual([...edit.affected],[item])
+  const undoChild=edit.apply()
+  assert.deepEqual(nested.args,{总数:ref('参数.数量')})
+  undoChild()
+  undo()
+  assert.deepEqual([item,child],before)
+})
+
 test('rename updates only bound paths, including branch feedback, trigger and draft rows, with exact rollback',()=>{
   const item=macro('target',[
     {kind:'flow',args:{literal:'参数.数量',nested:[ref('参数.数量.子项'),ref('参数.数量级')]},

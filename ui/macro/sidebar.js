@@ -88,6 +88,16 @@ export function macroSidebar({categories,symbol,output,branches,stepTitle}){
   }
   let append,branch,steps,field,snapshot,finished
   const loopButtons=new Map()
+  const isolated=new WeakMap()
+  function scope(){
+    return field?.isConnected?isolated.get(field.closest('[data-inline]')):undefined
+  }
+  function inputPaths(){
+    const inline=scope()
+    if(!inline)return parameters
+    const names=new Set([...(inline.action?.inputs??[]).map(p=>p.name),...Object.keys(inline.args)])
+    return [...names].map(name=>'参数.'+name)
+  }
   const values=h('div','ms-values')
   values.dataset.role='macro-debug-vars'
   let shared,sharedPaths=[]
@@ -228,7 +238,7 @@ export function macroSidebar({categories,symbol,output,branches,stepTitle}){
     const list=field.list
     for(const option of list.querySelectorAll('[data-shared]'))option.remove()
     const paths=new Set([...list.options].map(o=>o.value))
-    for(const path of [...parameters,...sharedPaths]){
+    for(const path of [...inputPaths(),...sharedPaths]){
       if(paths.has(path))continue
       const option=new Option(path,path)
       option.dataset.shared=''
@@ -361,20 +371,21 @@ export function macroSidebar({categories,symbol,output,branches,stepTitle}){
           if(value.name)for(const path of suggestions([value]))named[step.scope].add(path)
         }
         if(step.itemAs)source(title+' · 本轮',output(step,true))
-        for(const {steps,suffix} of branches(step))visit(steps,order+suffix)
+        if(step.kind!=='inline')for(const {steps,suffix} of branches(step))visit(steps,order+suffix)
         if(step.saveAs)source(title,variable?{name:step.saveAs}:output(step))
       }
     }
     if(steps&&!debugging){
       if(allowed&&field.closest('[data-branch=catch]'))source('捕获异常',caughtError)
-      visit(steps)
+      visit(scope()?.body??steps)
     }
     const panel=document.createDocumentFragment()
     if(!debugging)panel.append(h('p','ms-hint',allowed?'点击路径填入，或手动输入「参数.名称」读取调用方传入的值。':'点击路径复制，或先选中变量输入框'))
     const section=(title,...nodes)=>h('div','ms-scope',h('h3','',title),...nodes)
-    if(parameters.length&&!debugging){
+    const inputs=inputPaths()
+    if(inputs.length&&!debugging){
       const block=section('传入参数')
-      appendPaths(block,parameters)
+      appendPaths(block,inputs)
       if(block.childElementCount>1)panel.append(block)
     }
     const local=section('局部变量'),macro=section('宏变量'),results=section('动作结果')
@@ -422,6 +433,10 @@ export function macroSidebar({categories,symbol,output,branches,stepTitle}){
   }
   return {
     catalog,pick,dismiss,refreshVariables,debugVariables,sharedVariables,
+    isolate(branch,node){
+      branch.dataset.inline=node.id
+      isolated.set(branch,node)
+    },
     custom(items,inputs){
       parameters=inputs.map(p=>'参数.'+p.name)
       if(JSON.stringify(items)===JSON.stringify(customActions))return

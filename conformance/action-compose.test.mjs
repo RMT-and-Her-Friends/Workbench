@@ -8,6 +8,7 @@ const ref=$var=>({$var})
 const macro=(id,steps)=>({kind:'macro',id,name:id,parent:'folder',steps})
 const tool=(id,args={},saveAs='')=>({kind:'tool',id,plugin:'rmt-basic',server:'basic',rawName:'calculate',args,saveAs})
 const call=(id,macroId)=>({id,kind:'call',macroId,args:{}})
+const inline=(id,body)=>({kind:'inline',id,title:'展开动作',body,args:{},mode:'sync',saveAs:''})
 const branch=(then,otherwise=[])=>({id:'if',kind:'if',left:'共享.允许',op:'eq',right:true,then,else:otherwise})
 const flow=body=>({...tool('loop'),kind:'flow',rawName:'repeat_count',branches:{body},itemAs:'本轮'})
 const variable=(scope,name,op='set')=>({kind:'variable',id:uuid(),scope,name,op,value:1})
@@ -77,6 +78,38 @@ test('nested selection follows enclosing if outputs, flow feedback and declared 
   assert.equal(extract(outer,outer.steps[0].else).call.saveAs,'值')
   assert.throws(()=>extract(item,[...body]),/重新选择/)
   assert.throws(()=>extract(item,body,-1,1),/连续步骤/)
+})
+
+test('extract an inline block as a single call without capturing its own variables or return',()=>{
+  const block={...inline('copy',[
+    variable('macro','独立'),tool('inner',{x:ref('参数.输入'),y:ref('局部.名称'),z:ref('宏.独立')},'内部'),
+    {kind:'return',id:'done',value:ref('内部')},
+  ]),action:{enabled:true,inputs:[{name:'输入',type:'json'}]},args:{输入:ref('局部.名称.id')},saveAs:'结果'}
+  const item=macro('source',[block,tool('later',{x:ref('结果.code')})])
+  const {action,call:invoke}=extract(item,item.steps,0,1)
+  assert.deepEqual(invoke.args,{名称:ref('局部.名称')})
+  assert.equal(invoke.saveAs,'结果')
+  assert.deepEqual(action.steps[0].args,{输入:ref('参数.名称.id')})
+  assert.deepEqual(action.steps[0].body,block.body)
+  assert.notEqual(action.steps[0].body,block.body)
+  assert.deepEqual(block.args,{输入:ref('局部.名称.id')})
+  const before=macro('before',[tool('first',{},'内部'),variable('macro','独立'),block])
+  assert.equal(extract(before,before.steps,0,2).call.saveAs,'')
+  before.steps[0].saveAs='前置'
+  block.args.输入=ref('前置.value')
+  assert.equal(extract(before,before.steps,0,2).call.saveAs,'前置')
+})
+
+test('extract inside nested inline blocks uses the nearest action output and resets loop scope',()=>{
+  const steps=[variable('macro','次数','add'),tool('produce',{v:ref('参数.输入.id')},'结果'),tool('hidden',{},'重名')]
+  const inner={...inline('inner',[branch(steps)]),action:{enabled:true,inputs:[{name:'输入',type:'json'}],output:'结果.id'}}
+  const outer={...inline('outer',[inner,tool('other',{v:ref('宏.次数')})]),action:{enabled:true,inputs:[],output:'重名'}}
+  const item=macro('source',[flow([outer])])
+  const {action,call:invoke}=extract(item,steps)
+  assert.equal(action.parent,'folder')
+  assert.deepEqual(invoke.args,{输入:ref('参数.输入')})
+  assert.equal(invoke.saveAs,'结果')
+  assert.equal(action.action.output,'结果')
 })
 
 test('preserve macro counters across loop iterations',()=>{
@@ -177,4 +210,39 @@ test('import rejects unknown versions, invalid steps, duplicate IDs, cycles, orp
   assert.throws(()=>importAction({data:pack,items:lib.items,uuid:()=>'root'}),/编号/)
   lib.items[2].steps.push(call('self','child'))
   assert.throws(()=>exportAction(lib),/循环/)
+})
+
+test('portable inline blocks retain their own definitions and remap only real dependencies',()=>{
+  const {item,items}=sample()
+  const block={...inline('copy',[inline('nested',[call('sub','child')])]),mode:'async',detached:true,
+    saveAs:'任务',disabled:true,breakpoint:true,args:{词:ref('参数.词')},
+    action:{...item.action,output:'参数.词',permissions:['私有']}}
+  item.steps=[block]
+  const data=exportAction({item,items})
+  assert.deepEqual(data.items.map(i=>i.id),['root','child'])
+  assert.doesNotMatch(JSON.stringify(data.items[0]),/私有|breakpoint/)
+  const {action,items:[,child]}=importAction({data,items,uuid})
+  const [copy]=action.steps
+  const [nested]=copy.body,[sub]=nested.body
+  assert.deepEqual(copy.action,{...item.action,output:'参数.词'})
+  assert.deepEqual(copy.args,block.args)
+  assert.deepEqual([copy.title,copy.mode,copy.detached,copy.saveAs,copy.disabled],['展开动作','async',true,'任务',true])
+  assert.ok(!Object.hasOwn(copy,'macroId')&&!Object.hasOwn(nested,'action'))
+  assert.equal(sub.macroId,child.id)
+  for(const node of [copy,nested,sub])assert.match(node.id,/^new-/)
+  assert.equal(new Set([copy.id,nested.id,sub.id]).size,3)
+  for(const [alter,pattern] of [
+    [n=>n.action.inputs[0].type='unknown',/未知参数类型/],
+    [n=>n.action.output='错误..路径',/返回值/],
+    [n=>n.action.presets[0].args.词=42,/预设/],
+    [n=>n.body[0].id=n.id,/格式/],
+    [n=>n.body={},/格式/],
+    [n=>n.macroId='child',/格式/],
+    [n=>n.body[0].body[0].macroId='root',/循环/],
+    [n=>n.body[0].body[0].macroId='missing',/缺少/],
+  ]){
+    const bad=structuredClone(data)
+    alter(bad.items[0].steps[0])
+    assert.throws(()=>importAction({data:bad,items,uuid}),pattern)
+  }
 })

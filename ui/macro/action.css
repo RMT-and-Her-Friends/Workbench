@@ -38,7 +38,12 @@
 .ma-field {display:grid;align-items:start;grid-template-columns:100px minmax(0,1fr);gap:0 8px}
 .ma-body .ma-output {padding-top:12px}
 .ma-call-options>.mf-field {margin-top:8px}
-.mc-call [data-role=call-open] {color:var(--accent);gap:6px}
+.mc-call-links {display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.mc-call-links button {color:var(--accent);gap:6px}
+.mc-branch[data-inline] {border-color:#8bdbbf52}
+.mc-branch[data-inline]>.mc-caption {color:var(--accent)}
+.mc-body [data-role=inline-undo] {height:28px;padding:0 5px;gap:6px;margin-top:8px;font-size:12px;color:var(--soft)}
+.mc-body [data-role=inline-undo] .icon {width:14px}
 .ma-references button {gap:9px}
 .ma-references span {min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ma-references small {flex:none;color:var(--muted);margin-left:auto}

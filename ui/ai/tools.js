@@ -116,6 +116,7 @@ export function macroPolicies(steps,items) {
   function visit(nodes) {
     for (const n of nodes) {
       if (n.disabled || n.kind === 'variable') continue
+      if (n.kind === 'inline') { visit(n.body); continue }
       if (n.kind === 'call') {
         const child = macros.get(n.macroId)
         if (child) pending.add(child)

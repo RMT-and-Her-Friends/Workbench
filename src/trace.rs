@@ -15,6 +15,13 @@ pub fn macro_id() -> String {
     MACRO.with_borrow(Clone::clone)
 }
 
+// Expanded calls have run-only IDs. Tool logs and macro navigation belong to
+// the persisted macro that contains the expanded node.
+pub fn macro_location(id: &str) -> (&str, Option<&str>) {
+    id.split_once(':')
+        .map_or((id, None), |(owner, node)| (owner, Some(node)))
+}
+
 pub struct MacroScope(String);
 impl Drop for MacroScope {
     fn drop(&mut self) {
@@ -22,7 +29,7 @@ impl Drop for MacroScope {
     }
 }
 pub fn enter_macro(id: &str) -> MacroScope {
-    MacroScope(MACRO.replace(id.to_owned()))
+    MacroScope(MACRO.replace(macro_location(id).0.to_owned()))
 }
 
 pub fn with<T>(id: &str, run: impl FnOnce() -> T) -> T {
@@ -44,7 +51,7 @@ mod tests {
         with("outer", || {
             let _root = enter_macro("a");
             {
-                let _nested = enter_macro("b");
+                let _nested = enter_macro("b:inline");
                 assert_eq!(macro_id(), "b");
             }
             assert_eq!(macro_id(), "a");

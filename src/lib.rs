@@ -53,6 +53,7 @@ pub mod shell {
             "/ui/macro/target.css" => Some(include_bytes!("../ui/macro/target.css")),
             "/ui/macro/repair.js" => Some(include_bytes!("../ui/macro/repair.js")),
             "/ui/macro/action.js" => Some(include_bytes!("../ui/macro/action.js")),
+            "/ui/macro/expand.js" => Some(include_bytes!("../ui/macro/expand.js")),
             "/ui/macro/action-compose.js" => Some(include_bytes!("../ui/macro/action-compose.js")),
             "/ui/macro/action-library.js" => Some(include_bytes!("../ui/macro/action-library.js")),
             "/ui/macro/action-links.js" => Some(include_bytes!("../ui/macro/action-links.js")),

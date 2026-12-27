@@ -1,6 +1,7 @@
 //! Local macro library and independently cancellable runs.
 pub(crate) mod action;
 mod hotkeys;
+mod inline;
 mod log;
 #[cfg(windows)]
 mod recorder;
@@ -61,7 +62,15 @@ fn step_valid(node: &Value, ids: &mut std::collections::HashSet<String>) -> Resu
                         .iter()
                         .all(|l| l["type"].is_string() && l["args"].is_object())
                 }) => {}
-        Some("call") if node["macroId"].is_string() && node["args"].is_object() => {}
+        Some("call")
+            if node["macroId"].as_str().is_some_and(|id| !id.contains(':'))
+                && node["args"].is_object() => {}
+        Some("inline")
+            if node["title"].as_str().is_some_and(|s| !s.trim().is_empty())
+                && node["args"].is_object() =>
+        {
+            steps_valid(&node["body"], ids)?;
+        }
         Some("task") if node["op"].is_string() && node.get("taskId").is_some() => {}
         Some("variable")
             if node["name"].is_string() && node["scope"].is_string() && node["op"].is_string() => {}
@@ -522,12 +531,12 @@ impl Manager {
                     let args = self
                         .triggers
                         .arguments(params, macro_id, &data["library"])?;
-                    let mut engine =
-                        Engine::from_target(&data["library"], macro_id, entries, args)?;
+                    let library = inline::snapshot(data["library"].take())?;
+                    let mut engine = Engine::from_target(&library, macro_id, entries, args)?;
                     engine.shared = self.shared.clone();
                     engine.tasks = Some(tasks::Context::root(
                         pool.clone(),
-                        data["library"].take(),
+                        library,
                         registry.clone(),
                         &engine,
                         emit.clone(),

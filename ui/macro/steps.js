@@ -1,5 +1,6 @@
 import {h,icon} from '../dom.js'
-import {tool,notify} from '../ai/controls.js'
+import {tool,notify,confirmAction} from '../ai/controls.js'
+import {copySteps,expansionHistory} from './expand.js'
 import {defaults,fields,suggestions,validateArgs,numberIssue} from './fields.js'
 import {macroSidebar} from './sidebar.js'
 import {customActions} from './palette.js'
@@ -98,7 +99,9 @@ export function setCatalog({tools,flows=[],plugins}){
     categories.get(label).push(spec)
   }
 }
+const inlineSpec={kind:'inline',glyph:'layers'}
 function get(step){
+  if(step.kind==='inline')return inlineSpec
   if(step.kind==='target')return targetSpec
   if(step.kind==='variable')return variableSpec
   if(step.kind==='task')return controlSpecs.find(s=>s.kind==='task'&&s.op===step.op)
@@ -108,6 +111,7 @@ function get(step){
 }
 // Always traverse the saved tree, even when the plugin is offline or changed.
 export function branches(n){
+  if(n.kind==='inline')return [{key:'body',label:n.mode==='async'?'异步步骤':'展开的步骤',steps:n.body,suffix:'.A'}]
   if(n.kind==='try')return [
     {key:'body',label:'尝试',steps:n.body,suffix:'.A'},
     {key:'catch',label:'捕获异常',steps:n.catch,suffix:'.B'},
@@ -132,6 +136,10 @@ function check(step,spec,inLoop=false,targets){
   if(step.kind!=='tool'&&step.failure!=null)return '只有普通工具动作可以设置失败处理'
   if(step.kind==='target')return targetIssue(step,macroTools())
   if(step.kind==='try')return ''
+  if(step.kind==='inline'){
+    if(!step.body.some(s=>!s.disabled))return '请添加并启用组内步骤'
+    return callIssue(step,targets,step.action)
+  }
   if(step.kind==='if')return step.drafts?.right?numberIssue:step.left?.trim()?'':'请填写要判断的变量'
   if(step.kind==='variable')return variableIssue(step)
   if(step.kind==='return')return step.drafts?.value?numberIssue:valueIssue(step.value)
@@ -170,7 +178,7 @@ export function validate(nodes,targets,inLoop=false){
     const msg=check(n,spec,inLoop,targets)
     if(msg)return {node:n,msg}
     for(const {steps} of branches(n)){
-      const bad=validate(steps,targets,inLoop||spec?.flow?.loop===true)
+      const bad=validate(steps,targets,n.kind!=='inline'&&(inLoop||spec?.flow?.loop===true))
       if(bad)return bad
     }
   }
@@ -178,6 +186,7 @@ export function validate(nodes,targets,inLoop=false){
 const summary=v=>v?.$window|| (v?.$var?'$'+v.$var:typeof v==='object'?JSON.stringify(v):String(v))
 export function describe(n,targets){
   if(n.kind==='target')return targetSummary(n)
+  if(n.kind==='inline')return [n.mode==='async'?(n.detached?'异步独立运行':'异步'):'已展开',n.body.length+' 步',n.saveAs].filter(Boolean).join(' · ')
   if(n.kind==='call'){
     const mode=n.mode==='async'?(n.detached?'异步 · 独立运行 · ':'异步 · '):''
     const action=definitions.get(n.macroId)?.action
@@ -249,24 +258,28 @@ export function findStep(list,id){
 }
 export function callSnapshot(root,lookupMacro,targets){
   const children=new Map()
-  function visit(list,steps,prefix=''){
+  function visit(list,steps,owner,prefix=''){
     for(const [i,n] of list.entries()){
       if(n.disabled)continue
       const order=prefix+(i+1)
       if(steps)steps.set(n.id,{order,kind:n.kind,title:stepTitle(n),summary:describe(n,targets),
         snapshot:n.kind==='target'||['invoke_control','click_window','screen_mouse'].includes(n.rawName)?JSON.stringify(n):undefined,
-        mode:n.kind==='call'?n.mode??'sync':undefined,
+        mode:['call','inline'].includes(n.kind)?n.mode??'sync':undefined,
         action:stepAction(n),probeName:getProbeName(n),probeTitle:n.probe&&get(n.probe)?.title})
       if(n.kind==='call'&&n.macroId!==root.id&&!children.has(n.macroId)){
         const child=lookupMacro(n.macroId)
         if(child?.kind==='macro')children.set(child.id,new Map())
       }
-      for(const branch of branches(n))visit(branch.steps,steps,order+branch.suffix)
+      if(n.kind==='inline'){
+        const inner=new Map()
+        children.set(owner+':'+n.id,inner)
+        visit(n.body,inner,owner,order+'.A')
+      }else for(const branch of branches(n))visit(branch.steps,steps,owner,order+branch.suffix)
     }
   }
-  visit(root.steps)
+  visit(root.steps,null,root.id)
   // Map iteration includes new calls discovered while visiting each child.
-  for(const [id,steps] of children)visit(lookupMacro(id).steps,steps)
+  for(const [id,steps] of children)if(!id.includes(':'))visit(lookupMacro(id).steps,steps,id)
   return children
 }
 const getProbeName=n=>n.probe&&(get(n.probe)?.name||n.probe.rawName)
@@ -292,7 +305,7 @@ function conditionEditor(n,changed){
 }
 function output(n,item=false){
   if(n.kind==='variable')return {name:variablePath(n),scope:n.scope,literal:n.value}
-  if(n.kind==='call'&&n.mode==='async')return {name:n.saveAs,taskId:true}
+  if(['call','inline'].includes(n.kind)&&n.mode==='async')return {name:n.saveAs,taskId:true}
   const spec=get(n)
   if(n.kind==='task'&&n.op==='query')return {name:n.saveAs,schema:spec.outputSchema,condition:{field:'status',equals:'success'}}
   if(n.kind==='flow'){
@@ -394,8 +407,9 @@ function reviewDefinition(n,spec,accept){
     accept()
   })
 }
-export function editor({uuid,change,render,pickers,openMacro}){
+export function editor({uuid,change,render,pickers,openMacro,lookupMacro}){
   const opened=new Set()
+  const history=expansionHistory()
   let drag
   const sidebar=macroSidebar({categories,symbol,output,branches,stepTitle})
   function custom(items,active){
@@ -411,11 +425,6 @@ export function editor({uuid,change,render,pickers,openMacro}){
     render()
     const card=document.querySelector('[data-node-id="'+n.id+'"]')
     card?.scrollIntoView({block:'nearest'})
-  }
-  function fresh(node){
-    node.id=uuid()
-    if(node.probe)fresh(node.probe)
-    for(const {steps} of branches(node))steps.forEach(fresh)
   }
   function probeEditor(n,data,edit){
     const tools=macroTools().filter(canProbe)
@@ -522,7 +531,7 @@ export function editor({uuid,change,render,pickers,openMacro}){
       card.dataset.kind=n.kind
       card.dataset.action=stepAction(n)
       if(n.kind==='call'&&definitions.get(n.macroId)?.action.enabled)card.dataset.customAction=n.macroId
-      if(n.kind==='call')card.dataset.mode=n.mode??'sync'
+      if(n.kind==='call'||n.kind==='inline')card.dataset.mode=n.mode??'sync'
       if(n.probe){
         const detector=get(n.probe)
         card.dataset.probeName=getProbeName(n)
@@ -556,8 +565,7 @@ export function editor({uuid,change,render,pickers,openMacro}){
       action('up','上移',()=>move(list,index-1),index===0)
       action('down','下移',()=>move(list,index+1),index===list.length-1)
       action('copy','复制步骤',()=>{
-        const clone=structuredClone(n)
-        fresh(clone)
+        const [clone]=copySteps([n],uuid)
         list.splice(index+1,0,clone)
         change();render()
       })
@@ -601,7 +609,7 @@ export function editor({uuid,change,render,pickers,openMacro}){
         else if(spec?.loopOnly)body.append(h('div','mf-none',spec.description))
         else if(spec){
           const variable=n.kind==='variable'
-          const call=n.kind==='call'
+          const call=n.kind==='call'||n.kind==='inline'
           const task=n.kind==='task'
           let data
           if(call)data=callEditor(n,targets,edit,()=>{
@@ -618,16 +626,25 @@ export function editor({uuid,change,render,pickers,openMacro}){
           save.oninput=()=>{n.saveAs=save.value.trim();edit();sidebar.refreshVariables()}
           const label=call?(n.mode==='async'?'保存任务 ID 到':'保存返回值到'):task&&n.op==='wait'?'保存返回值到':'保存结果到'
           const row=h('label','mc-output',label,save,variable||call||task?null:h('small','',spec.plugin+' / '+spec.rawName))
-          if(call){
+          if(n.kind==='call'){
             const jump=button('call-open','打开原宏',()=>openMacro(n.macroId),'macro')
+            const expand=button('call-expand','展开为步骤',()=>{
+              let first
+              try{first=history.expand(list,n,lookupMacro(n.macroId),uuid)}
+              catch(error){return notify(error.message)}
+              opened.delete(n.id)
+              change()
+              reveal(first)
+            },'layers')
+            expand.title='复制当前内容并解除这次调用与原宏的关联，嵌套调用可继续展开。'
             const updateTarget=()=>{
-              jump.hidden=!targets.has(n.macroId)
+              jump.hidden=expand.hidden=!targets.has(n.macroId)
               jump.title=targets.get(n.macroId)||''
             }
             data.addEventListener('input',updateTarget)
             data.addEventListener('change',updateTarget)
             updateTarget()
-            data.append(jump)
+            data.append(h('div','mc-call-links',jump,expand))
           }
           const removed=n.probe&&spec.flow?.probe!==true
           if(removed||n.definition&&!sameDefinition(n,spec))body.append(reviewDefinition(n,spec,()=>{change();render()}))
@@ -642,13 +659,26 @@ export function editor({uuid,change,render,pickers,openMacro}){
           body.append(unavailable(n))
           if(n.probe)body.append(unavailable(n.probe))
         }
+        const undo=history.undoFor(list,n)
+        if(undo)body.append(button('inline-undo','撤销展开',()=>{
+          if(!targets.has(undo.original.macroId))return notify('原宏已不存在，无法恢复调用。')
+          const restore=()=>{
+            if(!undo.restore())return notify('展开的步骤已移动，请检查步骤顺序。')
+            opened.delete(n.id)
+            change()
+            reveal(undo.original)
+          }
+          if(!undo.edited())return restore()
+          confirmAction({title:'撤销展开？',description:'展开后对这些步骤的修改会丢失，恢复后将调用宏库中的原宏。',label:'撤销展开',action:'macro-undo-expand',accept:restore})
+        },'refresh'))
       }
       for(const {key,label,steps,suffix} of branches(n)){
-        const prior=n.kind==='flow'?[...sources,{node:n,item:true}]:
+        const prior=n.kind==='inline'?[]:n.kind==='flow'?[...sources,{node:n,item:true}]:
           n.kind==='try'?[...sources,{node:n,branch:key}]:sources
-        const sub=section(steps,targets,prior,order+suffix,order+' · '+label,inLoop||spec?.flow?.loop===true)
+        const sub=section(steps,targets,prior,order+suffix,order+' · '+label,n.kind!=='inline'&&(inLoop||spec?.flow?.loop===true))
         const branch=h('div','mc-branch',h('div','mc-caption',label),sub)
         branch.dataset.branch=key
+        if(n.kind==='inline')sidebar.isolate(branch,n)
         group.append(branch)
       }
       sources.push({node:n})

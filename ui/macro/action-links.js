@@ -1,10 +1,40 @@
-import {branches,references} from './action-compose.js'
+// Only visit fields that the macro interpreter resolves. A literal containing
+// "$var" and other keys is data, as are target locators and window selectors.
+export function references(n,visit){
+  function path(obj,key){
+    const replacement=visit(obj[key],obj,key)
+    if(replacement!==undefined)obj[key]=replacement
+  }
+  function value(v){
+    if(!v||typeof v!=='object')return
+    if(Object.hasOwn(v,'$var')&&Object.keys(v).length===1)path(v,'$var')
+    else Object.values(v).forEach(value)
+  }
+  switch(n.kind){
+    case 'if':path(n,'left');value(n.right);break
+    case 'task':value(n.taskId);break
+    case 'return':value(n.value);break
+    case 'variable':
+      if(!['delete','read'].includes(n.op))value(n.value)
+      if(n.op==='compareSet')value(n.expected)
+      break
+    case 'tool':case 'flow':case 'call':case 'inline':
+      Object.values(n.args).forEach(value)
+      if(n.probe)references(n.probe,visit)
+  }
+}
+export function branches(n){
+  if(n.kind==='if')return {then:n.then,else:n.else}
+  if(n.kind==='try')return {body:n.body,catch:n.catch,finally:n.finally}
+  if(n.kind==='inline')return {body:n.body}
+  return n.kind==='flow'?n.branches:{}
+}
 
 function walk(list,visit,prefix='',disabled=false){
   list.forEach((node,index)=>{
     const order=prefix+(index+1)
     const inactive=disabled||!!node.disabled
-    visit(node,order,inactive)
+    if(visit(node,order,inactive)===false)return
     Object.values(branches(node)).forEach((steps,i)=>{
       const suffix=i<26?String.fromCharCode(65+i):(i+1)+'.'
       walk(steps,visit,order+'.'+suffix,inactive)
@@ -84,7 +114,10 @@ export function planEdit({item,action,names,calls,path,triggerName}){
       if(node.kind==='flow'&&node.feedback){
         for(const [key,value] of Object.entries(node.feedback))update(value,node.feedback,key)
       }
-      if(node.kind==='call')for(const row of node.drafts?.call??[])references({kind:'return',value:row.value},update)
+      if(node.kind==='call'||node.kind==='inline'){
+        for(const row of node.drafts?.call??[])references({kind:'return',value:row.value},update)
+        if(node.kind==='inline')return false
+      }
     })
     if(action.output&&action.output===item.action?.output)
       binding(action.output,action,'output','当前宏 · 返回值')

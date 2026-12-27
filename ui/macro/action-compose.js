@@ -1,5 +1,7 @@
-// Only visit fields that the macro interpreter resolves. A literal containing
-// "$var" and other keys is data, as are target locators and window selectors.
+import {definitionIssue} from './action.js'
+import {branches,references} from './action-links.js'
+export {branches,references}
+
 const object=v=>!!v&&typeof v==='object'&&!Array.isArray(v)
 const text=v=>typeof v==='string'&&!!v.trim()
 const scoped=n=>({local:'局部',macro:'宏',shared:'共享'})[n.scope]+'.'+n.name
@@ -8,33 +10,18 @@ function root(path){
   const parts=path.split('.')
   return parts.length>1&&['参数','局部','宏','共享'].includes(parts[0])?parts.slice(0,2).join('.'):parts[0]
 }
-export function references(n,visit){
-  function path(obj,key){
-    const replacement=visit(obj[key],obj,key)
-    if(replacement!==undefined)obj[key]=replacement
+
+// Inline arguments and saveAs belong to the caller. Its body is a separate
+// macro, even when the block itself is nested in a loop or another block.
+function selectionScope(list,scope,nodes=scope.steps){
+  if(nodes===list)return scope
+  for(const n of nodes){
+    const owner=n.kind==='inline'?{steps:n.body,action:n.action}:scope
+    for(const branch of Object.values(branches(n))){
+      const found=selectionScope(list,owner,branch)
+      if(found)return found
+    }
   }
-  function value(v){
-    if(!v||typeof v!=='object')return
-    if(Object.hasOwn(v,'$var')&&Object.keys(v).length===1)path(v,'$var')
-    else Object.values(v).forEach(value)
-  }
-  switch(n.kind){
-    case 'if':path(n,'left');value(n.right);break
-    case 'task':value(n.taskId);break
-    case 'return':value(n.value);break
-    case 'variable':
-      if(!['delete','read'].includes(n.op))value(n.value)
-      if(n.op==='compareSet')value(n.expected)
-      break
-    case 'tool':case 'flow':case 'call':
-      Object.values(n.args).forEach(value)
-      if(n.probe)references(n.probe,visit)
-  }
-}
-export function branches(n){
-  if(n.kind==='if')return {then:n.then,else:n.else}
-  if(n.kind==='try')return {body:n.body,catch:n.catch,finally:n.finally}
-  return n.kind==='flow'?n.branches:{}
 }
 
 // Locate by array identity. Ordinary results can pass out of an if, but a
@@ -42,14 +29,14 @@ export function branches(n){
 function selectionContext(item,list,start,count,isLoop){
   const needed=new Set(),outsideWrites=new Set(),reserved=new Set()
   const end=start+count
-  let found=false,repeated=false
+  let repeated=false
   function read(path,ordinary,local){
     if(!text(path))return
     const key=root(path)
     if(key.startsWith('宏.')||(key.startsWith('局部.')?local:ordinary))needed.add(key)
   }
   function scan(nodes,after=false,local=false,inLoop=false){
-    if(nodes===list){found=true;repeated=inLoop}
+    if(nodes===list)repeated=inLoop
     for(const [index,n] of nodes.entries()){
       for(const name of [n.saveAs,n.itemAs])if(['参数','局部','宏','共享'].includes(name))reserved.add(name)
       if(nodes===list&&index>=start&&index<end){
@@ -58,6 +45,7 @@ function selectionContext(item,list,start,count,isLoop){
       }
       const see=path=>read(path,after,local)
       references(n,see)
+      if(n.kind==='inline')continue
       if(n.kind==='variable'){
         if(n.op!=='set')see(scoped(n))
         if(n.op!=='read')outsideWrites.add(scoped(n))
@@ -72,9 +60,10 @@ function selectionContext(item,list,start,count,isLoop){
     }
     return after
   }
-  const escapes=scan(item.steps)
-  if(item.action?.output)read(item.action.output,escapes,list===item.steps)
-  if(!found)throw new Error('所选步骤已变更，请重新选择。')
+  const scope=selectionScope(list,item)
+  if(!scope)throw new Error('所选步骤已变更，请重新选择。')
+  const escapes=scan(scope.steps)
+  if(scope.action?.output)read(scope.action.output,escapes,list===scope.steps)
   return {needed,outsideWrites,reserved,repeated}
 }
 
@@ -192,6 +181,8 @@ function definition(source){
       return pick(p,'name args')
     })
   }
+  const issue=definitionIssue(action)
+  if(issue)throw new Error('动作包格式不正确，'+issue)
   return action
 }
 function complete(n){
@@ -230,11 +221,19 @@ function portableSteps(nodes,dependency,newId){
         requireValid(['wait','query','stop'].includes(n.op)&&Object.hasOwn(n,'taskId'))
         copy('op taskId timeoutMs saveAs')
         break
-      case 'call':
-        requireValid(object(n.args)&&idValid(n.macroId)&&[undefined,'sync','async'].includes(n.mode)&&
+      case 'call':case 'inline':
+        requireValid(object(n.args)&&[undefined,'sync','async'].includes(n.mode)&&
           (n.detached===undefined||typeof n.detached==='boolean'))
         copy('mode detached args saveAs')
-        out.macroId=dependency(n.macroId)
+        if(n.kind==='call'){
+          requireValid(idValid(n.macroId))
+          out.macroId=dependency(n.macroId)
+        }else{
+          requireValid(text(n.title)&&n.macroId===undefined&&(n.saveAs===undefined||typeof n.saveAs==='string'))
+          copy('title')
+          if(n.action!==undefined)out.action=definition(n.action)
+          out.body=list(n.body,depth+1)
+        }
         break
       case 'target':
         requireValid(['desktop','window','foreground'].includes(n.scope)&&Array.isArray(n.locators))

@@ -196,8 +196,10 @@ export function callIssue(n,targets,action){
   if(n.mode!==undefined&&!['sync','async'].includes(n.mode))return '请选择调用方式'
   if(n.detached!==undefined&&typeof n.detached!=='boolean')return '请检查独立运行选项'
   if(!validName(n.saveAs??''))return '请检查调用结果的变量名'
-  if(!n.macroId)return targets.size?'请选择要调用的宏':'请先创建另一个宏'
-  if(!targets.has(n.macroId))return '目标宏不可用，请重新选择'
+  if(n.kind!=='inline'){
+    if(!n.macroId)return targets.size?'请选择要调用的宏':'请先创建另一个宏'
+    if(!targets.has(n.macroId))return '目标宏不可用，请重新选择'
+  }
   if(Object.keys(n.drafts?.action??{}).length)return '请修正动作参数格式'
   const rows=callRows(n)
   const error=argumentIssue(rows)
@@ -211,15 +213,16 @@ export function callIssue(n,targets,action){
 
 export function callEditor(n,targets,edit,changeMode,definitions,pickers){
   const target=h('select'),list=h('datalist'),args=h('div','mc-call-args')
-  const action=definitions.get(n.macroId)?.action
+  const inline=n.kind==='inline'
+  const action=inline?n.action:definitions.get(n.macroId)?.action
   const add=h('button','',icon('plus'),'添加参数'),error=h('div','mf-error')
   list.id='mc-vars-'+n.id
-  if(!targets.has(n.macroId)){
+  if(!inline&&!targets.has(n.macroId)){
     const hint=n.macroId?'目标宏不可用':targets.size?'请选择要调用的宏':'请先创建另一个宏'
     target.add(new Option(hint,''))
     target.options[0].disabled=true
   }
-  for(const [id,path] of targets)target.add(new Option(path,id))
+  if(!inline)for(const [id,path] of targets)target.add(new Option(path,id))
   target.value=targets.has(n.macroId)?n.macroId:''
   target.disabled=!targets.size
   target.title=targets.get(n.macroId)||n.macroId
@@ -233,7 +236,7 @@ export function callEditor(n,targets,edit,changeMode,definitions,pickers){
     }else edit()
   }
   const mode=h('select')
-  mode.add(new Option('同步 · 等待子宏结束','sync'))
+  mode.add(new Option(inline?'同步 · 等待组内步骤结束':'同步 · 等待子宏结束','sync'))
   mode.add(new Option('异步 · 启动后继续','async'))
   mode.value=n.mode??'sync'
   mode.oninput=mode.onchange=()=>{
@@ -251,14 +254,21 @@ export function callEditor(n,targets,edit,changeMode,definitions,pickers){
     detached.checked=!!n.detached
     detached.onchange=()=>{n.detached=detached.checked;edit()}
     independent=h('div','mc-independent',h('label','',detached,'独立运行'),
-      h('small','','父宏正常结束后，子宏可继续运行。父宏停止或失败时，只有勾选此项的子宏会继续。'))
+      h('small','',inline?'当前宏正常结束后，本组仍可继续运行。勾选后，当前宏停止或失败时本组也会继续运行。':'父宏正常结束后，子宏可继续运行。父宏停止或失败时，只有勾选此项的子宏会继续。'))
   }
-  const destination=field('target','目标宏',target,null,'call')
+  const destination=inline?null:field('target','目标宏',target,null,'call')
   const modeField=field('mode','调用方式',mode,null,'call')
   if(action&&!n.drafts?.call){
     const options=h('details','mc-flow-options ma-call-options',
-      h('summary','',icon('down'),n.mode==='async'?'异步调用设置':'调用设置'),destination,modeField,independent)
+      h('summary','',icon('down'),inline?'步骤组设置':n.mode==='async'?'异步调用设置':'调用设置'),destination,modeField,independent)
     options.open=n.mode==='async'||!action.enabled
+    if(inline){
+      const output=h('input')
+      output.value=action.output??''
+      output.placeholder='可选，如 宏.金额'
+      output.oninput=()=>{action.output=output.value.trim();edit()}
+      options.append(field('output','组内返回值',output,'执行到组末尾时读取的变量路径。「结束宏」步骤指定的返回值优先。','inline'))
+    }
     const fields=actionFields({action,node:n,edit,pickers,list})
     return h('div','mc-call',list,action.description?h('small','',action.description):null,fields,options)
   }
