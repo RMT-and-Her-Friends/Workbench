@@ -17,7 +17,7 @@ for (const dir of ['ui','conformance','tools']) {
     if (file.endsWith('.js') || file.endsWith('.mjs')) run(process.execPath,'--check',path.join(dir,file))
   }
 }
-run(process.execPath,'--test','conformance/ci-result.test.mjs')
+run(process.execPath,'--test','conformance/ci-result.test.mjs','conformance/organize-rules.test.mjs')
 const cargo = process.env.CARGO || 'cargo'
 run(cargo, 'fmt', '--all', '--', '--check')
 run(cargo, 'test', '--locked', '--all-targets')
@@ -42,6 +42,7 @@ if (!process.argv.includes('--quick')) {
     run(process.execPath, 'conformance/tasks-windows.mjs')
     run(process.execPath, 'conformance/errors-windows.mjs')
     run(process.execPath, 'conformance/uia-windows.mjs')
+    run(process.execPath, 'conformance/organize-windows.mjs')
     // Real mouse and keyboard input is opt-in, even for a private fixture.
     if (process.argv.includes('--automation')) {
       run(process.execPath, 'conformance/automation-windows.mjs')

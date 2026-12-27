@@ -30,13 +30,17 @@ Windows 整包在工作台程序旁的 `plugins\` 下预装九个独立插件。
 
 ## 扩展宏录制
 
-Windows 录制器支持两种接入方式。下面是 `plugin.json` 中 `extensions.local.rmt.workbench.tools` 的内容，`worker` 对应本插件的 MCP 服务名。两种方式可独立使用。
+Windows 录制器支持动作映射、事件源和整理建议，可单独使用。下面是 `plugin.json` 中 `extensions.local.rmt.workbench.tools` 的内容，`worker` 对应本插件的 MCP 服务名。
 
 ```json
 {
   "worker/observe": {
     "macro": true,
     "recording": {"mode": "events", "interval": 500}
+  },
+  "worker/review": {
+    "macro": true,
+    "recording": {"mode": "organize"}
   },
   "worker/save": {
     "macro": true,
@@ -62,6 +66,30 @@ Windows 录制器支持两种接入方式。下面是 `plugin.json` 中 `extensi
 ```
 
 游标应为非空字符串，最多 512 字节。游标不变时忽略事件，每批最多 64 条。动作须来自同一插件、同一服务并声明 `macro: true`，不能引用来源工具自身。仅接收符合动作参数定义的字面量对象，最多 8192 字节，不能包含工作台变量绑定。事件默认未勾选，用户可核对后插入，运行时仍需照常授权。
+
+**整理建议**。为 `review` 声明对象入参 `context`，使用与事件源相同的本机只读注解。用户在录制预览里明确选择插件并发送后，工具才会收到以下形式的参数。
+
+```json
+{
+  "context": {
+    "events": [
+      {"index":1,"action":"press_key","source":"input","window":"W1","gapMs":0},
+      {"index":2,"action":"press_key","source":"input","window":"W1","gapMs":100}
+    ],
+    "candidates": [
+      {"id":"key-1-2","kind":"key","start":1,"end":2,"title":"合并连续按键"}
+    ]
+  }
+}
+```
+
+仅包含勾选项，序号从 1 开始，保留原始编号。窗口字段可缺省。屏幕鼠标动作按 `screen_mouse.move` 等形式区分。用户选择发送控件标识时，事件可包含 JSON 字符串 `control`（仅控件及父控件的标识）。选择发送完整参数时，窗口代号换成标题，`detail` 为全部动作参数的 JSON 字符串。插件不会收到关键帧。通过 MCP `structuredContent` 返回以下结构。
+
+```json
+{"summary":"连续触发同一按键","suggestions":[{"id":"key-1-2","reason":"按键和目标一致，可以合为一步。"}]}
+```
+
+摘要最多 300 字，理由最多 120 字，均须非空。按推荐顺序列出候选编号。无合适项时返回空数组。重复或未知编号、额外字段都会导致整份回复被拒绝。步骤和参数由工作台根据本地录制生成。
 
 ## 接入本地 MCP 服务
 

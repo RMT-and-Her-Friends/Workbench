@@ -1,4 +1,6 @@
 //! Chat IPC and lifetime management for in-flight generations.
+mod organize;
+
 use crate::{
     ai_agent::{Agent, Approval, Grants},
     ai_store::{Store, valid_id},
@@ -59,6 +61,17 @@ impl Drop for Generation {
 
 type Policies = HashMap<(String, String, String), Arc<Grants>>;
 
+fn confirmed_connection(store: &Store, params: &Value) -> Result<(String, String, String), String> {
+    let (base, model, key) = store.connection()?;
+    if model.is_empty() {
+        return Err("请先选择模型。".into());
+    }
+    if params["model"].as_str() != Some(&model) || params["base"].as_str() != Some(&base) {
+        return Err("模型设置已更改，请重新确认服务地址和模型。".into());
+    }
+    Ok((base, model, key))
+}
+
 fn generate(
     store: &Store,
     registry: &Arc<Registry>,
@@ -66,15 +79,7 @@ fn generate(
     request: &mut Request,
     policies: &mut Policies,
 ) -> Result<Generation, String> {
-    let (base, model, key) = store.connection()?;
-    if model.is_empty() {
-        return Err("请先选择模型。".into());
-    }
-    if request.params["model"].as_str() != Some(&model)
-        || request.params["base"].as_str() != Some(&base)
-    {
-        return Err("模型设置已更改，请重新确认服务地址和模型。".into());
-    }
+    let (base, model, key) = confirmed_connection(store, &request.params)?;
     let id = request.params["id"]
         .as_str()
         .filter(|s| valid_id(s))
@@ -182,6 +187,7 @@ pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
     });
     let mut policies = Policies::new();
     let mut jobs: Vec<Generation> = Vec::new();
+    let mut organizer: Option<organize::Job> = None;
     let mut macros = crate::macros::Manager::default();
     let mut discovery: Option<JoinHandle<()>> = None;
     while let Some(raw) = macros.receive(&rx, &registry, |name, data| {
@@ -198,12 +204,19 @@ pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
             continue;
         };
         jobs.retain(|job| !job.thread.is_finished());
+        if organizer
+            .as_ref()
+            .is_some_and(|job| job.thread.is_finished())
+        {
+            organizer = None;
+        }
         // Macro initialization may precede loading chat settings. Only a new
         // WebView instance owns a new scheduler, not a chat reload in this one.
         if matches!(request.method.as_str(), "macro.open" | "ai.open") {
             let mut current = epoch.lock().unwrap();
             if *current != request.epoch {
                 macros.reload();
+                organizer = None;
                 *current = request.epoch.clone();
             }
         }
@@ -286,7 +299,32 @@ pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
                     )
                 })
                 .map(|_| Value::Null),
-            "ai.configure" => store.configure(params).inspect(|_| policies.clear()),
+            "ai.configure" => store.configure(params).inspect(|_| {
+                policies.clear();
+                if organizer.as_ref().is_some_and(|job| job.uses_model) {
+                    organizer = None;
+                }
+            }),
+            "ai.organizers" => Ok(organize::options(&store, &registry.macro_entries())),
+            "ai.organize" => {
+                if organizer.is_some() {
+                    Err("正在整理录制，请稍后重试。".into())
+                } else {
+                    match organize::start(&store, &registry, proxy.clone(), &mut request) {
+                        Ok(job) => {
+                            organizer = Some(job);
+                            continue;
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+            }
+            "ai.cancelOrganize" => {
+                if organizer.as_ref().is_some_and(|job| params["id"] == job.id) {
+                    organizer = None;
+                }
+                Ok(Value::Null)
+            }
             "ai.models" => {
                 if discovery.as_ref().is_some_and(|job| !job.is_finished()) {
                     Err("正在获取模型，请稍后重试。".into())
@@ -331,5 +369,6 @@ pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
     }
     drop(macros);
     drop(jobs);
+    drop(organizer);
     registry.shutdown();
 }

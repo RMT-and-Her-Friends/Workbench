@@ -51,6 +51,33 @@
 .mr-action small {display:block;margin:4px 0 0}
 .mr-summary {font-size:12px;margin-top:4px;color:var(--soft);user-select:text}
 #macro-record .mr-note {color:#ffd48b}
+#macro-record.mr-reviewing {width:min(950px,95vw)}
+.mr-modes {display:flex;gap:4px;flex-wrap:wrap;padding-bottom:10px}
+.mr-modes button {max-width:100%;overflow-wrap:anywhere;color:var(--soft)}
+.mr-modes button[aria-pressed=true],.mr-proposal.adopted {background:#8bdbbf12}
+.mr-modes button[aria-pressed=true],.mr-proposal.adopted strong {color:var(--accent)}
+.mr-reviewing .mr-layout {display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:18px}
+.mr-reviewing :is(.mr-list,.mr-review) {max-height:calc(90vh - 240px);min-height:140px;overflow:auto;scrollbar-gutter:stable}
+.mr-reviewing .mr-event {flex-wrap:wrap}
+.mr-reviewing .mr-action {min-width:100px}
+.mr-review {padding-right:3px;font-size:13px;overflow-wrap:anywhere}
+.mr-review p {margin:5px 0;user-select:text}
+.mr-external {padding:10px 14px;border-radius:10px;background:var(--field)}
+.mr-external p:first-child,.mr-after {color:var(--text)}
+.mr-external p+p,.mr-proposal .mr-before {color:var(--muted);font-size:12px}
+.mr-send {display:flex;justify-content:flex-end;margin-top:4px}
+.mr-send button,.mr-proposal header button:last-child {color:var(--accent);border:1px solid var(--line)}
+.mr-review-status {padding:4px 0;white-space:pre-line}
+.mr-proposal {border:1px solid var(--line);border-radius:10px;margin-bottom:8px;padding:10px 12px}
+.mr-proposal header {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.mr-proposal header button {font-size:12px;min-height:28px;flex:none;padding:0 8px}
+.mr-proposal header button:first-child {color:var(--soft);padding:0}
+.mr-proposal header strong {margin-right:auto}
+.mr-proposal .mr-before {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+@media(max-width:740px),(max-height:480px) {
+  .mr-reviewing .mr-layout {display:flex;flex-direction:column-reverse;gap:8px}
+  .mr-reviewing :is(.mr-list,.mr-review) {max-height:34vh}
+}
 @media(max-height:600px),(max-width:560px) {
   #macro-record {padding:12px 16px}
   #macro-record footer {margin-top:10px}

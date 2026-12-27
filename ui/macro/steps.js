@@ -37,6 +37,20 @@ const controlSpecs=[
   {kind:'return',title:'结束宏',glyph:'check',description:'结束当前宏，可向调用方返回固定值或变量。'},
 ]
 export const macroTools=()=>[...categories.values()].flat().filter(s=>s.macro&&!s.flow)
+export const recordingTools=()=>[...lookup.values()].filter(s=>(s.flow||s.macro)&&!s.blocked)
+export function recordingNames(steps){
+  const names=[]
+  function visit(nodes){
+    for(const n of nodes){
+      if(n.kind==='variable')names.push(n.name)
+      if(n.saveAs)names.push(n.saveAs)
+      if(n.itemAs)names.push(n.itemAs)
+      for(const b of branches(n))visit(b.steps)
+    }
+  }
+  visit(steps)
+  return names
+}
 export const canProbe=s=>s?.readOnly&&s.macro?.trigger?.mode==='poll'&&s.macro.condition&&!s.flow
 export const toolNode=(s,id)=>({id,kind:'tool',title:s.title||s.rawName,plugin:s.plugin,server:s.server,
   rawName:s.rawName,definition:s.definition,args:defaults(s)})

@@ -23,6 +23,7 @@
     "test:errors:e2e": "node conformance/errors-windows.mjs",
     "test:uia:e2e": "node conformance/uia-windows.mjs",
     "test:record:e2e": "node conformance/record-windows.mjs",
+    "test:organize:e2e": "node conformance/organize-windows.mjs",
     "test:macros:e2e": "node conformance/macros-windows.mjs",
     "test:triggers:e2e": "node conformance/triggers-windows.mjs",
     "test:automation:e2e": "node conformance/automation-windows.mjs",

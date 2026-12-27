@@ -1,7 +1,8 @@
 import {h,icon} from '../dom.js'
 import {request} from '../protocol.js'
 import {detail,notify,tool} from '../ai/controls.js'
-import {actionSummary,button,macroTools,toolNode} from './steps.js'
+import {actionSummary,button,recordingTools,recordingNames} from './steps.js'
+import {organizer} from './organize.js'
 
 const record=(op,params)=>request('macro.record',{op,...params})
 let closeSession
@@ -20,7 +21,7 @@ function duration(ms){
   return [Math.floor(secs/60),secs%60].map(n=>String(n).padStart(2,'0')).join(':')
 }
 
-export function recordMacro({name,uuid,windows,stopPicker,insert}){
+export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
   const dialog=h('dialog'),heading=h('h2','','录制宏')
   dialog.id='macro-record'
   heading.id='mr-heading'
@@ -34,11 +35,12 @@ export function recordMacro({name,uuid,windows,stopPicker,insert}){
     body,h('div','mt-approval'),warning,footer)
   document.body.append(dialog)
   dialog.showModal()
-  let id,timer,revision=0
+  let id,timer,disposeReview,revision=0
   function close(){
     if(closeSession!==close)return
     closeSession=null
     clearTimeout(timer)
+    disposeReview?.()
     stopPicker()
     dialog.close()
     for(const image of body.querySelectorAll('img'))image.removeAttribute('src')
@@ -104,7 +106,7 @@ export function recordMacro({name,uuid,windows,stopPicker,insert}){
     note.hidden=!note.textContent
   }
   target.oninput=target.onchange=()=>{switches.checked=target.value==='foreground'&&canSwitch;update()}
-  contents.onchange=sources.onchange=update
+  contents.onchange=sources.onchange=switches.onchange=update
   function scopes(){
     target.replaceChildren(new Option('跟随前台窗口（跨应用）','foreground'),new Option('整个桌面（屏幕坐标）','desktop'))
     target.disabled=false
@@ -159,7 +161,7 @@ export function recordMacro({name,uuid,windows,stopPicker,insert}){
         h('div','mr-line',target,refresh),
         selection,contents,note,switchLabel,
         h('label','',controls,'优先识别控件',h('small','',opts.controls?'可在预览中改选坐标':'控件工具不可用')),
-        h('label','',frames,'关键帧缩略图',h('small','',opts.frames?'可能含隐私，仅保留在本机内存中':'截图工具不可用')),
+        h('label','',frames,'关键帧缩略图',h('small','',opts.frames?'可能含隐私，默认仅在本机预览':'截图工具不可用')),
         h('p','mr-consent','“全部录制”会勾选所有可用项，包括截图和插件事件源。仅本次有效，跳过已识别的密码框。'),
         sources)
       scopes()
@@ -205,7 +207,8 @@ export function recordMacro({name,uuid,windows,stopPicker,insert}){
           if(!dialog.open)return
           heading.textContent='录制预览'
           dialog.classList.add('mr-preview')
-          preview({body,footer,discard,draft,uuid,insert:nodes=>{close();insert(nodes)}})
+          disposeReview=preview({body,footer,discard,draft,uuid,names:recordingNames(steps),
+            insert:(nodes,original)=>{close();insert(nodes,original)}})
           return
         }
         paused=state.paused
@@ -247,8 +250,9 @@ function describeVariant({source,step}){
   return [key,button,wheel,position,ms&&ms+' ms',a.window_id?.$window||(source==='screen'?'屏幕坐标':'当前前台')].filter(Boolean).join(' · ')
 }
 
-function preview({body,footer,discard,draft,uuid,insert}){
-  const wait=macroTools().find(s=>s.plugin==='rmt-basic'&&s.rawName==='wait'&&!s.blocked)
+function preview({body,footer,discard,draft,uuid,names,insert}){
+  const tools=recordingTools()
+  const wait=tools.find(s=>s.plugin==='rmt-basic'&&s.rawName==='wait')
   const timing=field('timing','动作间隔'),fixed=field('fixed','固定间隔（毫秒）','number')
   timing.add(new Option('保留间隔','keep'))
   timing.add(new Option('忽略间隔','ignore'))
@@ -258,7 +262,7 @@ function preview({body,footer,discard,draft,uuid,insert}){
   fixed.value=300
   fixed.required=true
   const delay=h('label','',fixed,'毫秒')
-  const list=h('div','mr-list'),total=h('span'),submit=button('record-insert','插入到末尾',commit)
+  const list=h('div','mr-list'),total=h('span'),submit=button('record-insert','插入到末尾',()=>review.commit())
   submit.className='primary'
   const rows=draft.events.map(({gapMs,variants,frame,note,selected},i)=>{
     const check=field('selected','插入第 '+(i+1)+' 条','checkbox')
@@ -277,7 +281,7 @@ function preview({body,footer,discard,draft,uuid,insert}){
         summary.title=summary.textContent
         summary.dataset.source=source
       }
-      choice.oninput=choice.onchange=describe
+      choice.oninput=choice.onchange=()=>{describe();update()}
       describe()
       action.append(variants.length>1?choice:h('span','',variants[0].label),summary)
     }else action.append('没有可插入的动作')
@@ -291,7 +295,7 @@ function preview({body,footer,discard,draft,uuid,insert}){
     }
     row.append(action,h('small','mr-gap',i?'+'+gapMs+' ms':''))
     list.append(row)
-    return {check,choice,gapMs,variants}
+    return {check,choice,gapMs,variants,frame,row}
   })
   if(!rows.length)list.append(h('p','','没有录到操作。请确认目标窗口在前台，再重新录制。'))
   body.replaceChildren(...draft.warnings.map(text=>h('p','mr-note',text)),
@@ -301,34 +305,16 @@ function preview({body,footer,discard,draft,uuid,insert}){
     timing.disabled=true
     body.prepend(h('p','mr-note','等待工具不可用，只能忽略间隔。'))
   }
-  footer.replaceChildren(h('small','','仅插入勾选的动作，不会立即运行'),discard,submit)
+  const hint=h('small')
+  footer.replaceChildren(hint,discard,submit)
+  const review=organizer({list,rows,tools,names,uuid,submit,hint,insert,describeVariant})
   timing.oninput=timing.onchange=fixed.oninput=update
   update()
+  return review.dispose
   function update(){
     const count=rows.filter(row=>row.check.checked).length
     total.textContent='已选 '+count+' / '+rows.length+' 条'
     delay.hidden=timing.value!=='fixed'
-    submit.disabled=!count||(!delay.hidden&&!fixed.checkValidity())
-  }
-  function commit(){
-    const nodes=[]
-    let gap=0
-    for(const row of rows){
-      gap+=row.gapMs
-      if(!row.check.checked)continue
-      if(nodes.length&&timing.value!=='ignore'){
-        let ms=timing.value==='keep'?gap:fixed.valueAsNumber
-        // The basic wait tool has a per-step maximum. Preserve longer gaps.
-        while(ms>0){
-          const node=toolNode(wait,uuid())
-          node.args.milliseconds=Math.min(ms,Number(fixed.max))
-          nodes.push(node)
-          ms-=node.args.milliseconds
-        }
-      }
-      nodes.push({...row.variants[row.choice.value].step,id:uuid()})
-      gap=0
-    }
-    insert(nodes)
+    review.update(delay.hidden?timing.value:fixed.checkValidity()?fixed.valueAsNumber:null)
   }
 }

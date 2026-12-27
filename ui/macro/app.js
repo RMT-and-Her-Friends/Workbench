@@ -14,6 +14,14 @@ const stackBar=role('macro-debug-stack')
 const visible=()=>document.body.classList.contains('macro-mode')
 let uuid,edit,library,revision,active,picker,isClosing,tasks
 const folded=new Set(),jobs=new Map(),records=new WeakMap(),rowsByItem=new Map()
+// Keep only the last organized insertion in memory. Never undo later edits.
+const originals=new WeakMap()
+function restorable(item){
+  const saved=originals.get(item)
+  if(!saved)return
+  if(JSON.stringify(item.steps.slice(saved.start,saved.start+saved.count))===saved.snapshot)return saved
+  originals.delete(item)
+}
 // Independent runs can share a macro ID with each other and with the editor.
 const background=new Map()
 const allJobs=()=>[...jobs.values(),...background.values()]
@@ -323,6 +331,15 @@ function options(item){
     add('macro-subfolder','新建子文件夹','folder',()=>create('folder',item.id))
   }
   add('macro-rename','重命名','pen',()=>rename(item))
+  if(restorable(item)&&!running(item))add('macro-restore','还原上次整理的录制步骤','refresh',()=>{
+    const saved=restorable(item)
+    if(!saved||running(item))return
+    item.steps.splice(saved.start,saved.count,...saved.original)
+    originals.delete(item)
+    changed(item)
+    if(item===active)edit.reveal(saved.original[0])
+    persist()
+  })
   add('macro-move','移动到…','folder',()=>{
     const choices=h('div','mc-choices')
     const dest=dialog('移动'+name,choices)
@@ -872,9 +889,13 @@ export function initMacros(config){
       const item=active
       if(item?.kind!=='macro'||running()||!await persist())return
       if(isClosing()||active!==item||running()||find('dialog[open]'))return
-      recordMacro({name:item.name,uuid,stopPicker:pickers.stopPicker,
+      recordMacro({name:item.name,steps:item.steps,uuid,stopPicker:pickers.stopPicker,
         windows:()=>loadOptions({key:'windows',label:'选择窗口'}),
-        insert(nodes){
+        insert(nodes,original){
+          if(original){
+            originals.set(item,{original,start:item.steps.length,count:nodes.length,snapshot:JSON.stringify(nodes)})
+            notify('已插入整理后的步骤。本次打开期间，可从宏的「…」菜单还原。')
+          }
           item.steps.push(...nodes)
           changed(item)
           edit.reveal(nodes[0])
