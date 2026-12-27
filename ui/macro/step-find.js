@@ -1,0 +1,121 @@
+import {branches} from './action-links.js'
+
+// Index the step's own editable values, never its child steps, IDs or plugin
+// definitions. A probe and alternate locators belong to the card that edits them.
+export function stepIndex(steps,label){
+  const rows=[]
+  function visit(list){
+    for(const n of list){
+      const parts=[]
+      function add(value){
+        if(value===undefined)return
+        if(value&&typeof value==='object')Object.values(value).forEach(add)
+        else parts.push(String(value))
+      }
+      function parameters(node){
+        if(node.args)add(Object.keys(node.args))
+        for(const key of ['title','rawName','note','name','saveAs','itemAs','feedback','windowTitle',
+          'left','right','value','expected','taskId','timeoutMs','args','drafts','failure'])add(node[key])
+      }
+      add(label(n))
+      parameters(n)
+      if(n.probe)parameters(n.probe)
+      if(n.kind==='target')for(const locator of n.locators)parameters(locator)
+      rows.push({id:n.id,text:parts.join('\n').toLowerCase()})
+      Object.values(branches(n)).forEach(visit)
+    }
+  }
+  visit(steps)
+  return query=>{
+    const term=query.trim().toLowerCase()
+    return term?rows.filter(row=>row.text.includes(term)).map(row=>row.id):[]
+  }
+}
+
+export function stepFinder({role,host,expose,label,dismissOverlay}){
+  const field=role('step-find'),bar=field.closest('.mc-find'),count=role('step-find-count')
+  const prev=role('step-find-prev'),next=role('step-find-next')
+  let active,targets,search,prior,marked,hits=[],position=-1
+  function paint(jump){
+    if(marked)delete marked.dataset.findCurrent
+    marked=null
+    count.textContent=field.value.trim()?(position+1)+' / '+hits.length:''
+    prev.disabled=next.disabled=!hits.length
+    if(position<0)return
+    marked=host.querySelector('[data-node-id="'+CSS.escape(hits[position])+'"]')
+    if(!marked)return
+    marked.dataset.findCurrent='true'
+    if(jump){
+      expose(marked)
+      marked.querySelector('.mc-head').scrollIntoView({block:'center'})
+    }
+  }
+  function update(jump){
+    const id=hits[position]
+    if(field.value.trim())search??=stepIndex(active.steps,n=>label(n,targets))
+    hits=search?.(field.value)??[]
+    position=hits.length?(jump?0:Math.max(0,hits.indexOf(id))):-1
+    paint(jump)
+  }
+  function move(delta){
+    if(!hits.length)return
+    position=(position+delta+hits.length)%hits.length
+    paint(true)
+    field.focus()
+  }
+  function open(){
+    dismissOverlay()
+    if(!bar.contains(document.activeElement))prior=document.activeElement
+    bar.hidden=false
+    field.focus()
+    field.select()
+    paint(true)
+  }
+  function close(restore=false){
+    if(bar.hidden)return
+    if(bar.contains(document.activeElement)){
+      document.activeElement.blur()
+      if(restore)prior?.focus({preventScroll:true})
+    }
+    prior=search=undefined
+    bar.hidden=true
+    field.value=''
+    update(false)
+  }
+  function refresh(){
+    search=undefined
+    if(!bar.hidden)update(false)
+  }
+  function bind(item,callTargets){
+    if(active!==item)close()
+    active=item
+    targets=callTargets
+    refresh()
+  }
+  function key(e,running){
+    if(e.defaultPrevented||e.isComposing||e.target.closest?.('#journal,[role=dialog]'))return false
+    if((e.ctrlKey||e.metaKey)&&!e.altKey&&!e.shiftKey&&e.key.toLowerCase()==='f'){
+      e.preventDefault()
+      open()
+      return true
+    }
+    if(bar.hidden)return false
+    if(e.key==='Escape'){
+      if(running&&!bar.contains(e.target))return false
+      e.preventDefault()
+      close(true)
+      return true
+    }
+    if(e.key==='Enter'&&bar.contains(e.target)&&(e.target===field||e.ctrlKey||e.metaKey)){
+      e.preventDefault()
+      move(e.shiftKey?-1:1)
+      return true
+    }
+    return false
+  }
+  field.oninput=()=>update(true)
+  prev.onclick=()=>move(-1)
+  next.onclick=()=>move(1)
+  role('step-find-close').onclick=()=>close(true)
+  return {bind,key,open,close,refresh}
+}

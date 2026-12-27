@@ -111,6 +111,15 @@
       <button data-role="macro-debug-over" data-icon="branch" title="单步跳过子宏，在下一步或子宏内的断点暂停" hidden>单步跳过</button>
       <button data-role="macro-stop" data-icon="stop" class="danger" hidden>停止</button>
     </div>
+    <div class="mc-find" role="search" aria-label="查找当前宏的步骤" hidden>
+      <div data-icon="search">
+        <input data-role="step-find" type="text" role="searchbox" placeholder="查找步骤、变量或备注" aria-label="查找步骤" autocomplete="off" spellcheck="false">
+        <span data-role="step-find-count" role="status"></span>
+        <button data-role="step-find-prev" data-icon="up" title="上一个 (Shift+Enter)" aria-label="上一个" disabled></button>
+        <button data-role="step-find-next" data-icon="down" title="下一个 (Enter)" aria-label="下一个" disabled></button>
+        <button data-role="step-find-close" data-icon="close" title="关闭 (Esc)" aria-label="关闭查找"></button>
+      </div>
+    </div>
     <div class="mc-canvas">
       <div data-role="macro-debug-stack" hidden></div>
       <div class="mc-steps"></div>

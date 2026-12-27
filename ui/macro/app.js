@@ -2,7 +2,8 @@ import {h,icon} from '../dom.js'
 import {request,runtimeEvents} from '../protocol.js'
 import {initJournal} from '../journal.js'
 import {role,find,detail,confirmAction,notify,tool} from '../ai/controls.js'
-import {editor,button,dialog,setCatalog,validate,macroTools,callSnapshot,findStep} from './steps.js'
+import {editor,button,dialog,setCatalog,validate,macroTools,callSnapshot,findStep,stepTitle,describe} from './steps.js'
+import {stepFinder} from './step-find.js'
 import {repairPanel} from './repair.js'
 import {controlOptions} from './fields.js'
 import {editTriggers} from './triggers.js'
@@ -18,7 +19,7 @@ const tree=find('.ml-tree'),canvas=find('.mc-canvas'),steps=find('.mc-steps')
 const status=role('macro-status'),prompt=find('.mc-prompt'),log=find('.mc-log')
 const stackBar=role('macro-debug-stack')
 const visible=()=>document.body.classList.contains('macro-mode')
-let uuid,edit,library,revision,active,picker,isClosing,tasks,journal,pickers,custom
+let uuid,edit,library,revision,active,picker,isClosing,tasks,journal,pickers,custom,finder
 const folded=new Set(),jobs=new Map(),records=new WeakMap(),rowsByItem=new Map()
 const history=stepHistory()
 // Keep only the last organized insertion in memory. Never undo later edits.
@@ -235,6 +236,7 @@ function historyButtons(){
 function edited(item=active,keepRecord=false,group){
   history.record(item,{group})
   changed(item,keepRecord)
+  if(item===active)finder.refresh()
   historyButtons()
 }
 function travel(direction){
@@ -258,6 +260,7 @@ export async function flushMacros(){
   return persist()
 }
 export function leaveMacros(){
+  finder.close()
   discardRecording()
   inspect(null)
   document.body.classList.remove('macro-mode')
@@ -270,6 +273,7 @@ export function leaveMacros(){
 export function macroKeys(e){
   if(!visible()||find('dialog[open]'))return false
   const current=running()
+  if(active?.kind==='macro'&&finder.key(e,!!current))return true
   if(e.key==='Escape'&&current){
     stop(current)
     return true
@@ -407,6 +411,7 @@ function options(item){
   const add=(key,label,symbol,fn)=>menu.append(button(key,label,()=>{d.close();fn()},symbol))
   const refs=folder?null:custom.references(item)
   if(!folder){
+    add('macro-find','查找步骤 (Ctrl+F)','search',()=>{select(item,true);finder.open()})
     add('macro-journal','查看日志','journal',()=>{select(item,true);journal.forMacro(item.id)})
     if(item.action||refs.count)add('macro-references','查看引用 · '+refs.count,'search',refs.show)
     if(running(item))return
@@ -533,11 +538,13 @@ function render(){
     renameBtn.append(icon('pen'))
     title.append(h('small','',['宏库',...crumbs].join(' / ')),renameBtn)
   }else title.append(h('strong','','宏库'))
-  if(active?.kind==='macro')steps.replaceChildren(edit.section(active.steps,callTargets(active)))
+  const targets=active?.kind==='macro'?callTargets(active):null
+  if(targets)steps.replaceChildren(edit.section(active.steps,targets))
   else steps.replaceChildren(h('div','mc-empty',icon('macro'),
     h('h3','',active?'在此文件夹中创建宏':'创建第一个宏'),
     h('p','','把常用动作按顺序组合，随时在本机运行。'),
     button('macro-first','新建宏',()=>create('macro'),'plus')))
+  finder.bind(active,targets)
   showRecord()
   actions()
 }
@@ -1099,6 +1106,8 @@ export function initMacros(config){
     const target=parent(id)
     if(target?.kind==='macro')select(target,true)
   }})
+  finder=stepFinder({role,host:steps,expose:edit.expose,dismissOverlay,
+    label:(n,targets)=>n.kind==='group'?n.title:[stepTitle(n),describe(n,targets)]})
   custom=actionLibrary({items:()=>library.items,uuid,pickers,select,reveal:edit.reveal,
     path:item=>path(item).join(' / '),triggerName:describeTrigger,
     async commit(item,apply,affected=[],created){

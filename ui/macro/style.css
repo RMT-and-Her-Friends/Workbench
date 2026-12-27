@@ -58,6 +58,17 @@ body:not(.macro-mode) #macro-workspace,
 [data-role=macro-run]:hover:enabled,.mc-consent .primary:hover:enabled {color:var(--ink);background:#aaebd4}
 [data-role=macro-save] {font-size:13px;color:var(--soft);gap:5px}
 [data-role=macro-save] .icon {width:15px}
+#macro-workspace:has(.mc-find:not([hidden])) {grid-template-rows:auto auto minmax(0,1fr) auto}
+.mc-find {width:var(--mc-width);margin:10px auto 0;display:flex;justify-content:end}
+.mc-find>div {display:flex;align-items:center;width:min(376px,100%);background:var(--panel);border:1px solid #ffffff24;border-radius:11px;padding:4px;gap:2px;box-shadow:0 3px 10px #0002}
+.mc-find:focus-within>div {border-color:#8bdbbf96}
+.mc-find .i-search {margin-left:6px;color:var(--muted);flex:none}
+.mc-find input {min-width:0;flex:1;padding:0 8px;height:29px;font-size:13px}
+.mc-find span {color:var(--soft);font-size:12px;font-variant-numeric:tabular-nums;padding:0 9px 0 4px;border-right:1px solid #ffffff24;white-space:nowrap}
+.mc-find span:not(:empty):has(+button:disabled) {color:#ffa49c}
+.mc-find button {padding:0;width:29px;height:29px;color:var(--soft)}
+.mc-find .icon {width:16px;height:16px}
+.mc-card[data-find-current=true]>.mc-head {background:#8bdbbf1a;border-radius:10px;box-shadow:inset 0 0 0 1px var(--accent)}
 .mc-canvas {overflow:auto;min-height:0}
 .mc-canvas:has([data-role=macro-debug-stack]:not([hidden])) {scroll-padding-top:68px}
 [data-role=macro-debug-stack] {width:var(--mc-width);margin:auto;position:sticky;top:0;z-index:1;padding:9px 0;background:var(--bg);border-bottom:1px solid var(--line);font-size:13px;color:var(--accent);user-select:text}

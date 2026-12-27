@@ -68,6 +68,7 @@ pub mod shell {
             "/ui/macro/tasks.css" => Some(include_bytes!("../ui/macro/tasks.css")),
             "/ui/macro/triggers.js" => Some(include_bytes!("../ui/macro/triggers.js")),
             "/ui/macro/triggers.css" => Some(include_bytes!("../ui/macro/triggers.css")),
+            "/ui/macro/step-find.js" => Some(include_bytes!("../ui/macro/step-find.js")),
             "/ui/macro/steps.js" => Some(include_bytes!("../ui/macro/steps.js")),
             "/ui/macro/palette.js" => Some(include_bytes!("../ui/macro/palette.js")),
             "/ui/macro/failure.js" => Some(include_bytes!("../ui/macro/failure.js")),
