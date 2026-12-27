@@ -79,7 +79,26 @@ body:not(.macro-mode) #macro-workspace,
 .mc-steps[inert] .mc-actions {display:none}
 .mc-grip {cursor:grab;color:#73767d}
 .mc-grip .icon {width:15px}
-.mc-seq {font-size:12px;min-width:18px;color:var(--muted);text-align:center;font-variant-numeric:tabular-nums}
+.mc-seq {font-size:12px;min-width:18px;height:24px;padding:0 2px;flex:none;color:var(--muted);text-align:center;font-variant-numeric:tabular-nums;border-radius:5px}
+.mc-card[data-selected=true] {border-color:#8bdbbf8c;background:#8bdbbf0c}
+.mc-card[data-selected=true] .mc-seq {background:#8bdbbf24;color:var(--accent)}
+.mc-group:has(>.mc-card[data-selected=true])>.mc-branch {border-color:#8bdbbf65}
+.mc-batch {position:sticky;top:0;z-index:2;background:var(--bg);margin:auto;width:var(--mc-width);display:flex;align-items:center;gap:3px;flex-wrap:wrap;padding:7px 0;border-bottom:1px solid var(--line);color:var(--soft)}
+.mc-batch strong {font-size:13px;font-weight:500;color:var(--accent);margin-right:auto;padding:0 6px}
+.mc-batch button {height:30px;padding:0 7px;font-size:12px;gap:5px}
+.mc-batch button .icon {width:16px}
+.mc-batch [data-role=batch-delete]:hover {color:#ffa49c}
+.mc-batch :is([data-role=batch-copy],[data-role=batch-enable],[data-role=batch-extract]) {margin-left:5px}
+.mc-canvas:has(.mc-batch:not([hidden])) {scroll-padding-top:52px}
+.mc-batch:not([hidden])+.mc-steps {padding-top:12px}
+.mc-batch:not([hidden])+.mc-steps .mc-card[data-selected=true] .mc-actions {display:none}
+.mc-paste-note {border-top:1px solid var(--line);padding:8px 14px;color:#e0b468;font-size:12px;overflow-wrap:anywhere;line-height:1.6}
+.mc-paste-note summary {cursor:pointer}
+.mc-steps .mc-list button.mc-over {border-top:2px solid var(--accent)}
+.mc-steps:not([data-clipboard]) .mc-append-paste {display:none}
+.mc-append-paste {font-size:12px;gap:5px;height:24px;color:var(--soft);padding:0 6px;align-self:center}
+.mc-append-paste .icon {width:14px}
+.mc-caption .mc-append-paste {margin-left:10px;vertical-align:middle;height:20px}
 .mc-head>[data-role=macro-expand] {flex:1;justify-content:start;height:34px;gap:10px}
 .mc-head strong {font-weight:500;max-width:58%;overflow:hidden;text-overflow:ellipsis;flex-shrink:0}
 .mc-summary,.mc-warning {font-size:12px;color:var(--muted)}

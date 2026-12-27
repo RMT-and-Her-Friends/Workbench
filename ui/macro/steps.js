@@ -1,6 +1,7 @@
 import {h,icon} from '../dom.js'
 import {tool,notify,confirmAction} from '../ai/controls.js'
 import {copySteps,expansionHistory} from './expand.js'
+import {batchEditor} from './batch.js'
 import {defaults,fields,suggestions,validateArgs,numberIssue} from './fields.js'
 import {macroSidebar} from './sidebar.js'
 import {customActions} from './palette.js'
@@ -407,10 +408,10 @@ function reviewDefinition(n,spec,accept){
     accept()
   })
 }
-export function editor({uuid,change,render,pickers,openMacro,lookupMacro}){
+export function editor({uuid,change,render,pickers,openMacro,lookupMacro,extract}){
   const opened=new Set()
   const history=expansionHistory()
-  let drag
+  const batch=batchEditor({uuid,change,render,extract,isLoop})
   const sidebar=macroSidebar({categories,symbol,output,branches,stepTitle})
   function custom(items,active){
     definitions.clear()
@@ -512,7 +513,7 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro}){
       },symbol(isIf?n:spec))
       toggle.ariaExpanded=String(opened.has(n.id))
       const order=prefix+(index+1)
-      const seq=h('span','mc-seq',order)
+      const seq=h('button','mc-seq',order)
       const breakpoint=button('macro-breakpoint',null,()=>{
         if(breakpoint.closest('[inert]'))return
         if(n.breakpoint)delete n.breakpoint
@@ -574,12 +575,8 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro}){
       const grip=h('span','mc-grip',icon('grip'))
       grip.title='拖动调整顺序'
       grip.draggable=true
-      grip.ondragstart=e=>{
-        drag={n,group,list,index,move}
-        e.dataTransfer.effectAllowed='move'
-        e.dataTransfer.setData('text/plain',n.id)
-      }
-      grip.ondragend=()=>{drag=null;area.querySelectorAll('.mc-over').forEach(el=>el.classList.remove('mc-over'))}
+      batch.register(n,card,head,seq,grip)
+      batch.dropTarget(card,list,index)
       head.append(breakpoint,grip,seq,toggle,controls)
       group.append(card)
       if(opened.has(n.id)){
@@ -676,7 +673,7 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro}){
         const prior=n.kind==='inline'?[]:n.kind==='flow'?[...sources,{node:n,item:true}]:
           n.kind==='try'?[...sources,{node:n,branch:key}]:sources
         const sub=section(steps,targets,prior,order+suffix,order+' · '+label,n.kind!=='inline'&&(inLoop||spec?.flow?.loop===true))
-        const branch=h('div','mc-branch',h('div','mc-caption',label),sub)
+        const branch=h('div','mc-branch',h('div','mc-caption',label,batch.appendButton(steps)),sub)
         branch.dataset.branch=key
         if(n.kind==='inline')sidebar.isolate(branch,n)
         group.append(branch)
@@ -685,24 +682,9 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro}){
       area.append(group)
     }
     area.append(add)
-    // Accept only an in-process drag and never insert a branch into itself.
-    for(const [i,child] of [...area.children].filter(el=>el.classList.contains('mc-group')||el===add).entries()){
-      const target=child===add?child:child.firstElementChild
-      target.ondragover=e=>{
-        if(!drag||drag.group.contains(target))return
-        e.preventDefault()
-        target.classList.add('mc-over')
-      }
-      target.ondragleave=e=>{if(!target.contains(e.relatedTarget))target.classList.remove('mc-over')}
-      target.ondrop=e=>{
-        e.preventDefault()
-        target.classList.remove('mc-over')
-        if(!drag||drag.group.contains(target))return
-        drag.move(list,i)
-        drag=null
-      }
-    }
+    if(!prefix)area.append(batch.appendButton(list))
+    batch.dropTarget(add,list,list.length)
     return area
   }
-  return {section,reveal,sidebar,custom,reset:()=>{opened.clear();sidebar.reset()}}
+  return {section,reveal,sidebar,custom,batch,reset:()=>{opened.clear();sidebar.reset()}}
 }

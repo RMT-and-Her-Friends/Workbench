@@ -241,6 +241,7 @@ function travel(direction){
   const result=history.move(active,direction,library.items,item=>
     running(item)||[...background.values()].some(job=>job.macroId?.split(':')[0]===item.id))
   if(!result)return
+  edit.batch.clear()
   edit.sidebar.dismiss()
   changed()
   render()
@@ -273,6 +274,7 @@ export function macroKeys(e){
     return true
   }
   if(e.key==='Escape'&&(dismissOverlay()||edit.sidebar.dismiss()))return true
+  if(!current&&active?.kind==='macro'&&edit.batch.key(e))return true
   if(e.ctrlKey||e.metaKey){
     const key=e.key.toLowerCase()
     if(!e.altKey&&(key==='z'||key==='y')&&active?.kind==='macro'&&!current){
@@ -291,6 +293,7 @@ function actions(){
   const busy=!!run
   const current=active?.kind==='macro'
   edit.sidebar.state(current,busy)
+  edit.batch.state(busy)
   historyButtons()
   const repairing=!!run?.repair&&!run.stopping
   steps.inert=busy&&!repairing
@@ -518,6 +521,7 @@ function render(){
   history.watch(active)
   libraryTree()
   edit.custom(library.items,active)
+  edit.batch.bind(active)
   const title=find('.mc-title')
   title.replaceChildren()
   if(active){
@@ -1081,7 +1085,8 @@ export function initMacros(config){
   }
   role('macro-undo').onclick=()=>travel('undo')
   role('macro-redo').onclick=()=>travel('redo')
-  edit=editor({uuid,change:()=>edited(active,false,inputGroup),render,pickers,lookupMacro:parent,openMacro:id=>{
+  edit=editor({uuid,change:()=>edited(active,false,inputGroup),render,pickers,
+    extract:selection=>custom.extract(active,selection),lookupMacro:parent,openMacro:id=>{
     const target=parent(id)
     if(target?.kind==='macro')select(target,true)
   }})

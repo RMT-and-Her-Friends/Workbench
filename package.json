@@ -15,6 +15,7 @@
     "test:action:e2e": "node conformance/action-windows.mjs",
     "test:expand:e2e": "node conformance/expand-windows.mjs",
     "test:history:e2e": "node conformance/history-windows.mjs",
+    "test:batch:e2e": "node conformance/batch-windows.mjs",
     "test:palette:e2e": "node conformance/palette-windows.mjs",
     "test:plugins:e2e": "node conformance/plugins-windows.mjs",
     "test:parallel:e2e": "node conformance/parallel-macros-windows.mjs",

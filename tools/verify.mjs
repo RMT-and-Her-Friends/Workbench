@@ -19,7 +19,8 @@ for (const dir of ['ui','conformance','tools']) {
 }
 run(process.execPath,'--test','conformance/ci-result.test.mjs','conformance/organize-rules.test.mjs',
   'conformance/action-compose.test.mjs','conformance/action-links.test.mjs','conformance/palette.test.mjs',
-  'conformance/expand.test.mjs','conformance/history.test.mjs')
+  'conformance/expand.test.mjs','conformance/history.test.mjs',
+  'conformance/selection.test.mjs','conformance/paste-check.test.mjs')
 const cargo = process.env.CARGO || 'cargo'
 run(cargo, 'fmt', '--all', '--', '--check')
 run(cargo, 'test', '--locked', '--all-targets')
@@ -37,6 +38,7 @@ if (!process.argv.includes('--quick')) {
     run(process.execPath, 'conformance/action-windows.mjs')
     run(process.execPath, 'conformance/expand-windows.mjs')
     run(process.execPath, 'conformance/history-windows.mjs')
+    run(process.execPath, 'conformance/batch-windows.mjs')
     run(process.execPath, 'conformance/palette-windows.mjs')
     run(process.execPath, 'conformance/plugins-windows.mjs')
     run(process.execPath, 'conformance/parallel-macros-windows.mjs')

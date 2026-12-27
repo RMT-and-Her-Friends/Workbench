@@ -134,7 +134,7 @@ export function actionLibrary({items,uuid,pickers,select,reveal,commit,path,trig
     }catch(e){notify(e.message||detail(e))}
   }
 
-  function extract(item){
+  function extract(item,selection){
     const name=h('input'),choices=h('div','ma-selection'),hint=h('p')
     const targets=new Map(items().map(m=>[m.id,m.name]))
     name.dataset.role='action-title'
@@ -142,7 +142,7 @@ export function actionLibrary({items,uuid,pickers,select,reveal,commit,path,trig
     const names=new Set(items().filter(m=>m.parent===item.parent).map(m=>m.name))
     name.value='新建动作'
     for(let i=2;names.has(name.value);i++)name.value='新建动作 '+i
-    let selection,plan
+    let plan
     const rows=[]
     function update(){
       plan=null
