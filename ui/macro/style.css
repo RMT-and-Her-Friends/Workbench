@@ -159,6 +159,11 @@ body:not(.macro-mode) #macro-workspace,
 #macro-pop h2 {overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .mc-choices {overflow:auto}
 .mc-choices button {width:100%;justify-content:start;min-height:40px}
+.mc-control-target {font-size:12px;margin:0 0 10px;color:var(--soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mc-controls {max-height:50vh;margin-top:9px}
+.mc-controls button {height:auto;padding-block:7px;text-align:left;font-size:13px}
+.mc-controls button>small {margin-left:auto;color:var(--soft)}
+.mc-controls span small {display:block;overflow:hidden;text-overflow:ellipsis;margin:2px 0 0}
 
 .ms-target {display:flex;align-items:center;margin:8px 14px 0;padding-left:10px;font-size:12px;border-radius:6px;color:var(--accent);background:#8bdbbf10}
 .ms-target button {margin-left:auto;height:30px}

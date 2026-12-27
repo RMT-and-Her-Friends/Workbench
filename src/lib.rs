@@ -43,6 +43,8 @@ pub mod shell {
             "/ui/ai/markdown.js" => Some(include_bytes!("../ui/ai/markdown.js")),
             "/ui/ai/style.css" => Some(include_bytes!("../ui/ai/style.css")),
             "/ui/macro/app.js" => Some(include_bytes!("../ui/macro/app.js")),
+            "/ui/macro/record.js" => Some(include_bytes!("../ui/macro/record.js")),
+            "/ui/macro/record.css" => Some(include_bytes!("../ui/macro/record.css")),
             "/ui/macro/tasks.js" => Some(include_bytes!("../ui/macro/tasks.js")),
             "/ui/macro/tasks.css" => Some(include_bytes!("../ui/macro/tasks.css")),
             "/ui/macro/triggers.js" => Some(include_bytes!("../ui/macro/triggers.js")),

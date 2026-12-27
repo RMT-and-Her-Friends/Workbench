@@ -185,6 +185,9 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
                 #[cfg(windows)]
                 if let Some(icon) = &tray {
                     if icon.ensure_visible() {
+                        if let Some((tx, _)) = &worker {
+                            let _ = tx.try_send("record:hide".to_owned());
+                        }
                         window.set_visible(false);
                         return;
                     }

@@ -289,6 +289,11 @@ impl Scheduler {
     pub fn active(&self) -> bool {
         !self.paused && !self.watches.is_empty()
     }
+
+    #[cfg(windows)]
+    pub(super) fn recording_stop(&self) -> bool {
+        self.keys.drain().iter().any(|key| key == STOP)
+    }
     fn cancel_sample(&self) {
         if let Some(s) = &self.sample {
             s.cancel.store(true, Ordering::Release);

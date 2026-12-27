@@ -17,9 +17,10 @@ const packs = {
 }
 if (windows) {
   packs.desktop = ['list_windows','focus_window','capture_window','get_pixel_color','find_color']
-  packs.input = ['list_windows','click_window','press_key','move_mouse','scroll_mouse','drag_mouse','key_chord','type_text','input_sequence']
+  packs.input = ['list_windows','click_window','press_key','move_mouse','scroll_mouse','drag_mouse','key_chord','type_text','input_sequence','screen_mouse']
   packs.vision = ['list_windows','find_image','find_images','find_color_pattern']
   packs.ocr = ['list_windows','list_ocr_languages','read_text','find_text']
+  packs.uia = ['list_windows','list_controls','find_control','invoke_control','set_control_value']
   packs.terminal = ['run_command']
 }
 
@@ -87,8 +88,35 @@ async function verify(pack, names) {
       assert.equal(tool.inputSchema.type,'object')
       assert.equal(tool.inputSchema.additionalProperties,false)
       assert(tool.description)
+      if (pack==='uia') {
+        const readOnly = ['list_windows','list_controls','find_control'].includes(tool.name)
+        assert.equal(tool.annotations.readOnlyHint,readOnly)
+        const hint = manifest.extensions['local.rmt.workbench'].tools['uia/'+tool.name]
+        if (tool.name==='list_windows') {
+          assert.equal(hint,undefined)
+          continue
+        }
+        assert.equal(hint.macro,true)
+        assert.equal(hint.editors.window_id,'window-picker')
+        assert.ok(tool.inputSchema.required.includes('window_id'))
+        if (tool.name!=='list_controls') {
+          for (const field of ['name','automation_id','control_type','parent_name','parent_id'])
+            assert.equal(tool.inputSchema.properties[field].type,'string')
+        }
+        if (tool.name==='set_control_value') {
+          assert.ok(tool.inputSchema.required.includes('value'))
+          assert.equal(tool.inputSchema.properties.value.type,'string')
+        }
+      }
       if (pack==='input' && tool.name!=='list_windows') {
         assert.equal(tool.annotations.readOnlyHint,false)
+        if(tool.name==='screen_mouse'){
+          assert.deepEqual(tool.inputSchema.required,['action','x','y'])
+          assert.equal(tool.inputSchema.properties.window_id,undefined)
+          assert.deepEqual(tool.inputSchema.properties.action.enum,['click','move','drag','scroll'])
+          await call('screen_mouse',{action:'drag',x:0,y:0},true)
+          continue
+        }
         const {mode,backend}=tool.inputSchema.properties
         assert.equal(mode.default,'foreground')
         if (tool.name==='key_chord') assert.deepEqual(mode.enum,['foreground'])
@@ -168,6 +196,8 @@ async function verify(pack, names) {
     } else if (pack === 'files') {
       const result = await call('read_file',{path:fileURLToPath(import.meta.url)})
       assert.match(result.text,/^\/\/ Standalone stdio client/)
+    } else if (pack === 'uia') {
+      for (const tool of names) if (tool !== 'list_windows') await call(tool,{},true)
     } else {
       // Missing required fields fail validation before any desktop or shell operation.
       const probe = {desktop:'get_pixel_color',terminal:'run_command',input:'input_sequence',vision:'find_image',ocr:'read_text'}

@@ -1,0 +1,513 @@
+//! Observe desktop coordinates, follow foreground clients or pin one window. Samples stay in memory, and a recording
+//! only returns proposed editor steps. It cannot start a macro or grant playback.
+#[cfg(test)]
+#[path = "../../conformance/desktop_sandbox.rs"]
+mod desktop_sandbox;
+mod draft;
+mod field;
+mod hit;
+mod native;
+mod observe;
+
+use super::{Manager, key};
+use crate::mcp::{Entry, Registry, window_session};
+use rmt_window::Target;
+use serde_json::{Value, json};
+use std::{
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+const MAX_BYTES: usize = 6 * 1024 * 1024;
+const STALE: &str = "录制已结束或当前录制已变化。";
+
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Content {
+    click: bool,
+    drag: bool,
+    wheel: bool,
+    movement: bool,
+    navigation: bool,
+    function: bool,
+    shortcut: bool,
+    ordinary: bool,
+    text: bool,
+    switch: bool,
+}
+
+impl Content {
+    fn mouse(self) -> bool {
+        self.click || self.drag || self.wheel || self.movement
+    }
+
+    fn keyboard(self) -> bool {
+        self.navigation || self.function || self.shortcut || self.ordinary
+    }
+}
+
+#[derive(Clone, Default)]
+struct Snapshot {
+    tree: Option<Arc<Value>>,
+    frame: Option<Arc<str>>,
+    sampled: Option<Instant>,
+}
+
+struct Data {
+    window: Option<Arc<Binding>>,
+    started: Instant,
+    paused_at: Option<Instant>,
+    last_ms: u64,
+    events: Vec<Value>,
+    bytes: usize,
+    warnings: Vec<String>,
+    error: Option<String>,
+    snapshot: Snapshot,
+    surface_revision: u64,
+    generation: u64,
+}
+
+impl Data {
+    fn elapsed(&self) -> u64 {
+        self.paused_at
+            .unwrap_or_else(Instant::now)
+            .saturating_duration_since(self.started)
+            .as_millis() as u64
+    }
+
+    fn warn(&mut self, message: &str) {
+        if self.warnings.len() < 10 && !self.warnings.iter().any(|w| w == message) {
+            self.warnings.push(message.to_owned());
+        }
+    }
+
+    fn push(&mut self, mut event: Value, start: u64, end: u64, frame: Option<&str>) -> bool {
+        event["gapMs"] = json!(start.saturating_sub(self.last_ms));
+        self.last_ms = end.max(self.last_ms);
+        self.bytes += event.to_string().len();
+        if self.bytes > MAX_BYTES {
+            self.warn("录制已达到容量上限，已停止采集。");
+            return false;
+        }
+        if let Some(image) = frame {
+            if self.bytes + image.len() < MAX_BYTES / 2 {
+                event["frame"] = json!(image);
+                self.bytes += image.len();
+            } else {
+                self.warn("缩略图已达到内存上限，后续只保留动作。");
+            }
+        }
+        self.events.push(event);
+        true
+    }
+}
+
+struct Binding {
+    target: Target,
+    window_id: String,
+    title: String,
+}
+
+struct State {
+    desktop: bool,
+    content: Content,
+    editing: AtomicBool,
+    stop: AtomicBool,
+    paused: AtomicBool,
+    data: Mutex<Data>,
+    fixed: Option<Arc<Binding>>,
+    session: &'static str,
+    tools: Vec<Entry>,
+    controls: bool,
+    frames: bool,
+}
+
+impl State {
+    fn data(&self) -> MutexGuard<'_, Data> {
+        self.data.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn active(&self) -> bool {
+        !self.stop.load(Ordering::Acquire)
+            && !self.paused.load(Ordering::Acquire)
+            && self
+                .data()
+                .window
+                .as_ref()
+                .is_some_and(|w| w.target.recording_foreground())
+    }
+
+    fn bind(&self, window: Arc<Binding>) -> bool {
+        let mut d = self.data();
+        d.window = Some(window.clone());
+        if self.content.switch
+            && self.fixed.is_none()
+            && let Some(tool) = draft::find(&self.tools, "desktop", "focus_window")
+            && !self.paused.load(Ordering::Acquire)
+            && !self.stop.load(Ordering::Acquire)
+        {
+            let args = json!({"window_id":{"$window":window.title}});
+            let choice = draft::variant(&tool.spec, args, "window", "激活窗口");
+            let at = d.elapsed();
+            return d.push(json!({"variants":[choice],"selected":true}), at, at, None);
+        }
+        true
+    }
+
+    fn stop(&self, reason: Option<String>) {
+        self.stop.store(true, Ordering::Release);
+        let mut data = self.data();
+        data.paused_at.get_or_insert_with(Instant::now);
+        data.snapshot = Snapshot::default();
+        if reason.is_some() {
+            data.error = reason;
+        }
+    }
+
+    fn pause(&self, paused: bool) {
+        if self.stop.load(Ordering::Acquire) || self.paused.swap(paused, Ordering::AcqRel) == paused
+        {
+            return;
+        }
+        let mut data = self.data();
+        data.generation += 1;
+        data.snapshot = Snapshot::default();
+        if paused {
+            data.paused_at = Some(Instant::now());
+        } else if let Some(start) = data.paused_at.take() {
+            data.started += start.elapsed();
+        }
+    }
+
+    fn watch(&self) -> Result<(), String> {
+        let mut pointer = None;
+        // A slow observer may still be in a plugin call when the user
+        // switches away and back. Reject its result even after refocus.
+        let lost_focus = || {
+            let mut data = self.data();
+            data.window = None;
+            data.generation += 1;
+            data.snapshot = Snapshot::default();
+            self.editing.store(true, Ordering::Release);
+        };
+        native::watch(self, lost_focus, |name, args| {
+            let mut data = self.data();
+            if self.stop.load(Ordering::Acquire) {
+                return false;
+            }
+            if data.paused_at.is_some() {
+                return true;
+            }
+            let end = data.elapsed();
+            let snapshot = data.snapshot.clone();
+            if name == "pointer_down" {
+                pointer = Some((end, snapshot, data.generation));
+                return true;
+            }
+            let (at, mut snapshot) = if matches!(name, "click_window" | "drag_mouse") {
+                match pointer.take() {
+                    Some((when, s, generation)) if generation == data.generation => (when, s),
+                    _ => (end, snapshot),
+                }
+            } else {
+                (
+                    end.saturating_sub(args["hold_ms"].as_u64().unwrap_or(0)),
+                    snapshot,
+                )
+            };
+            if snapshot
+                .sampled
+                .is_none_or(|t| t.elapsed() > Duration::from_millis(1100))
+            {
+                snapshot.tree = None;
+            }
+            let event = if self.desktop && !matches!(name, "press_key" | "key_chord") {
+                let point = if self.controls && name == "click_window" && args["button"] == "left" {
+                    data.window.as_ref().and_then(|w| {
+                        if !w.target.recording_foreground() {
+                            return None;
+                        }
+                        let p = windows::Win32::Foundation::POINT {
+                            x: args["x"].as_i64()? as i32,
+                            y: args["y"].as_i64()? as i32,
+                        };
+                        native::hit(&w.target, p).map(|(x, y)| (w.title.as_str(), x, y))
+                    })
+                } else {
+                    None
+                };
+                draft::desktop(&self.tools, name, args, point, &snapshot)
+            } else if let Some(window) = data.window.as_ref() {
+                draft::input(
+                    &self.tools,
+                    if self.desktop { "" } else { &window.title },
+                    self.controls,
+                    name,
+                    args,
+                    &snapshot,
+                )
+            } else {
+                return true;
+            };
+            // A new action may have changed the entire client area. A second
+            // click before resampling must not invoke the previous button.
+            if name != "move_mouse" {
+                data.snapshot = Snapshot::default();
+                data.surface_revision += 1;
+            }
+            let frame = if name == "move_mouse" {
+                None
+            } else {
+                snapshot.frame.as_deref()
+            };
+            data.push(event, at, end, frame)
+        })
+    }
+
+    fn run(&self, sources: Vec<Entry>) {
+        thread::scope(|scope| {
+            // Observers can block on an MCP response. Never make input capture
+            // wait for a screenshot, UIA provider or third-party plugin.
+            let _guard = StopOnExit(&self.stop);
+            if self.controls || self.frames {
+                scope.spawn(|| observe::sample(self));
+            }
+            if self.content.text || self.content.ordinary {
+                scope.spawn(|| field::sample(self));
+            }
+            for source in sources {
+                scope.spawn(move || observe::poll(self, &source));
+            }
+            let result = self.watch();
+            self.stop(result.err());
+        });
+    }
+}
+
+struct StopOnExit<'a>(&'a AtomicBool);
+impl Drop for StopOnExit<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+pub(super) struct Session {
+    id: String,
+    state: Arc<State>,
+    worker: JoinHandle<()>,
+    heartbeat: Instant,
+    resume: bool,
+    emergency: bool,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.state.stop.store(true, Ordering::Release);
+    }
+}
+
+impl Session {
+    fn start(params: &Value, tools: Vec<Entry>) -> Result<Self, String> {
+        let id = key(&params["id"])?.to_owned();
+        let window_id = params["windowId"]
+            .as_str()
+            .ok_or("请先选择目标窗口。")?
+            .to_owned();
+        let session = window_session()?;
+        let desktop = window_id == "desktop";
+        let fixed = if desktop {
+            None
+        } else if window_id == "foreground" {
+            if draft::find(&tools, "desktop", "list_windows").is_none() {
+                return Err("请启用列出窗口工具。".into());
+            }
+            None
+        } else {
+            let target =
+                rmt_window::recording_target(&window_id, session, &AtomicBool::new(false))?;
+            let title = target.recording_title();
+            if title.trim().is_empty() || title != params["title"] {
+                return Err("目标窗口已变化，请重新选择。".into());
+            }
+            Some(Arc::new(Binding {
+                target,
+                window_id,
+                title,
+            }))
+        };
+        let content: Content =
+            serde_json::from_value(params["content"].clone()).map_err(|_| "录制内容无效。")?;
+        if desktop && content.mouse() && draft::find(&tools, "input", "screen_mouse").is_none() {
+            return Err("请启用屏幕鼠标工具。".into());
+        }
+        let controls = content.click && params["controls"] == true;
+        let frames = params["frames"] == true;
+        let options = observe::options(&tools);
+        if controls && options["controls"] != true
+            || frames && options["frames"] != true
+            || content.text && options["text"] != true
+        {
+            return Err("录制所需工具不可用，请重新打开录制。".into());
+        }
+        let sources = observe::sources(&tools, &params["sources"])?;
+        let switches = fixed.is_none() && content.switch && options["switch"] == true;
+        if !content.keyboard()
+            && !content.mouse()
+            && !content.text
+            && !switches
+            && sources.is_empty()
+        {
+            return Err("请至少选择一项录制内容或插件事件源。".into());
+        }
+        let state = Arc::new(State {
+            desktop,
+            content,
+            editing: AtomicBool::new(true),
+            stop: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            fixed,
+            session,
+            tools,
+            controls,
+            frames,
+            data: Mutex::new(Data {
+                window: None,
+                started: Instant::now(),
+                paused_at: None,
+                last_ms: 0,
+                events: vec![],
+                bytes: 0,
+                warnings: vec![],
+                error: None,
+                snapshot: Snapshot::default(),
+                surface_revision: 0,
+                generation: 0,
+            }),
+        });
+        let worker_state = state.clone();
+        let worker = thread::Builder::new()
+            .name("macro-recorder".into())
+            .spawn(move || worker_state.run(sources))
+            .map_err(|_| "无法启动录制。")?;
+        Ok(Self {
+            id,
+            state,
+            worker,
+            heartbeat: Instant::now(),
+            resume: false,
+            emergency: false,
+        })
+    }
+
+    fn status(&self) -> Value {
+        let foreground = self.state.desktop || self.state.active();
+        let data = self.state.data();
+        json!({"count":data.events.len(),"title":data.window.as_ref().map(|w| &w.title),"elapsedMs":data.elapsed(),"paused":self.state.paused.load(Ordering::Acquire),
+            "foreground":foreground,"stopping":self.state.stop.load(Ordering::Acquire),"done":self.worker.is_finished(),
+            "error":data.error,"emergency":self.emergency})
+    }
+}
+
+impl Manager {
+    pub(crate) fn interrupt_recording(&mut self, emergency: bool) {
+        if let Some(session) = &mut self.recording {
+            if emergency {
+                session.resume = false;
+            }
+            session.state.stop(Some(
+                if emergency {
+                    "已急停，触发器仍暂停。"
+                } else {
+                    "窗口已关闭，录制已停止。"
+                }
+                .into(),
+            ));
+        }
+    }
+    fn end_recording(&mut self) -> Result<Session, String> {
+        let session = self.recording.take().ok_or(STALE)?;
+        session.state.stop(None);
+        if session.resume {
+            self.triggers.pause(false, false);
+        }
+        self.triggers.arm(false);
+        Ok(session)
+    }
+
+    pub(super) fn record_tick(&mut self, emit: impl Fn(&str, Value)) {
+        if self.triggers.recording_stop() {
+            self.interrupt_recording(true);
+        }
+        // A disconnected WebView must not leave a recorder behind.
+        if self
+            .recording
+            .as_ref()
+            .is_some_and(|s| s.heartbeat.elapsed() > Duration::from_secs(15))
+        {
+            let _ = self.end_recording();
+            emit("macro.triggers", self.triggers.status());
+        }
+    }
+
+    pub(super) fn record(
+        &mut self,
+        registry: &Arc<Registry>,
+        params: &Value,
+        emit: impl Fn(&str, Value) -> bool,
+    ) -> Result<Value, String> {
+        let op = params["op"].as_str().ok_or(STALE)?;
+        if op == "options" {
+            return Ok(observe::options(&registry.macro_entries()));
+        }
+        if op == "start" {
+            if self.recording.is_some() || !self.runs.by_id.is_empty() || self.runs.tasks.running()
+            {
+                return Err("请先结束当前录制、窗口选择或正在运行的宏。".into());
+            }
+            let mut session = Session::start(params, registry.macro_entries())?;
+            session.resume = !self.triggers.paused;
+            self.triggers.pause(true, true);
+            session.emergency = self.triggers.arm(true);
+            let status = session.status();
+            self.recording = Some(session);
+            emit("macro.triggers", self.triggers.status());
+            return Ok(status);
+        }
+        if op == "discard" && self.recording.is_none() {
+            return Ok(Value::Null);
+        }
+        let session = self
+            .recording
+            .as_mut()
+            .filter(|s| s.id == params["id"])
+            .ok_or(STALE)?;
+        session.heartbeat = Instant::now();
+        match op {
+            "pause" => session
+                .state
+                .pause(params["paused"].as_bool().ok_or(STALE)?),
+            "stop" => session.state.stop(None),
+            "status" => {}
+            "draft" | "discard" => {
+                if op == "draft" && !session.worker.is_finished() {
+                    return Err("录制尚未结束。".into());
+                }
+                let session = self.end_recording()?;
+                emit("macro.triggers", self.triggers.status());
+                if op == "discard" {
+                    return Ok(Value::Null);
+                }
+                let mut data = session.state.data();
+                return Ok(
+                    json!({"events":std::mem::take(&mut data.events),"warnings":data.warnings}),
+                );
+            }
+            _ => return Err(STALE.into()),
+        }
+        Ok(session.status())
+    }
+}

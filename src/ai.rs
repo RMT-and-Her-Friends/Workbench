@@ -188,6 +188,11 @@ pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
         let current = epoch.lock().unwrap().clone();
         send(&proxy, json!({"epoch":current,"event":name,"data":data}));
     }) {
+        #[cfg(windows)]
+        if raw == "record:hide" {
+            macros.interrupt_recording(false);
+            continue;
+        }
         let Ok(mut request) = serde_json::from_str::<Request>(&raw) else {
             let _ = proxy.send_event(Event::Reply(host::failure(&raw, "invalid")));
             continue;

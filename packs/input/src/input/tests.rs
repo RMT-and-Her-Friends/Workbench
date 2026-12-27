@@ -29,7 +29,7 @@ fn single_actions_and_batched_forms_agree() {
         ),
     ];
     let tools = catalog();
-    assert_eq!(tools.len(), examples.len() + 2);
+    assert_eq!(tools.len(), examples.len() + 3);
     let mut steps = vec![json!({"action":"wait","milliseconds":200})];
     for (name, mut args) in examples {
         assert!(valid(name, args.clone()), "{name}");

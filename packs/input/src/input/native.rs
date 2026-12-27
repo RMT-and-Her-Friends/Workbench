@@ -1,4 +1,5 @@
 use super::*;
+pub(super) mod desktop;
 use std::{
     mem::size_of,
     thread,

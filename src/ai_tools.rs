@@ -12,6 +12,7 @@ pub const MAX_WIRE_ARGUMENTS: usize = 224 * 1024;
 pub fn argument_limit(name: &str) -> usize {
     match name {
         "write_file" | "edit_file" => MAX_WIRE_ARGUMENTS,
+        "set_control_value" => 128 * 1024,
         _ => 16 * 1024,
     }
 }
@@ -61,6 +62,12 @@ fn details(args: &Map<String, Value>) -> String {
                 continue;
             }
             "text" => "文本",
+            "automation_id" => "控件 ID",
+            "name" => "控件名称",
+            "control_type" => "控件类型",
+            "parent_name" => "父控件名称",
+            "parent_id" => "父控件 ID",
+            "value" => "写入内容",
             "language" => "语言",
             "region" => "识别区域",
             "template_path" => "模板",
@@ -182,6 +189,25 @@ pub fn prepare(
             }
         }
         "desktop" if name == "list_windows" => input = "可见窗口列表".to_owned(),
+        "uia" => {
+            input = window()?;
+            match name {
+                "list_controls" => {}
+                "find_control" | "invoke_control" | "set_control_value" => {
+                    if !["automation_id", "name"]
+                        .iter()
+                        .any(|key| arg(key).is_ok_and(|s| !s.trim().is_empty()))
+                    {
+                        return Err("请指定控件 ID 或控件名称。".into());
+                    }
+                    if name == "set_control_value" {
+                        arg("value")?;
+                    }
+                }
+                _ => return Err(BAD.into()),
+            }
+            preview = details(&args);
+        }
         "ocr" if name == "list_ocr_languages" => input = "本机 OCR 语言列表".to_owned(),
         "vision" | "ocr" => {
             input = match (args.contains_key("window_id"), args.contains_key("path")) {
@@ -190,6 +216,10 @@ pub fn prepare(
                 _ => return Err("请选择窗口或图片中的一项。".into()),
             };
             preview = details(&args);
+        }
+        "input" if name == "screen_mouse" => {
+            input = "桌面屏幕坐标".to_owned();
+            preview = format!("直接操作真实鼠标，不绑定窗口。\n{}", details(&args));
         }
         "input" => {
             input = window()?;
@@ -315,6 +345,11 @@ pub fn summary(name: &str, v: &Value) -> String {
             v["exit_code"], v["stdout_bytes"], v["stderr_bytes"]
         ),
         "list_windows" => format!("列出 {} 个窗口", count("windows")),
+        "list_controls" => format!("列出 {} 个控件{note}", count("controls")),
+        "find_control" if v["found"] == true => "已找到控件".into(),
+        "find_control" => "未找到匹配控件".into(),
+        "invoke_control" if v["invoked"] == true => "已调用控件".into(),
+        "set_control_value" if v["updated"] == true => "已写入控件".into(),
         "focus_window" => "已激活指定窗口".into(),
         "capture_window" | "view_image" => format!("{} × {} 像素", v["width"], v["height"]),
         "click_window" => format!("已点击 {} 次", v["count"].as_u64().unwrap_or(1)),

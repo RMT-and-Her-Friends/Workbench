@@ -178,9 +178,10 @@ async function addCalculation() {
   await app.main.wait('!!'+search+' && !!'+visible(action))
   const actions=await ui('[...document.querySelectorAll("[data-macro-tool]")].map(b=>b.dataset.macroTool)')
   for(const name of ['calculate','wait','click_window','find_color','find_image','find_text','repeat_count','wait_condition','while_condition'])assert.ok(actions.includes(name),name)
+  for(const name of ['list_controls','find_control','invoke_control','set_control_value'])assert.ok(actions.includes(name),name)
   for(const name of ['run_command','read_file','list_windows','list_ocr_languages'])assert.ok(!actions.includes(name),name)
   for(const name of ['break','continue','return','call','task-wait','task-query','task-stop'])assert.ok(actions.includes(name),name)
-  assert.equal(actions.length,33,'20 declared MCP tools plus ten built-in actions and three flows')
+  assert.equal(actions.length,38,'25 declared MCP tools plus ten built-in actions and three flows')
   assert.ok(await ui(visible(role('macro-add'))+'.getBoundingClientRect().right <= '+search+'.getBoundingClientRect().left'),
     'actions should appear to the right of the editor')
   await shot('actions')
@@ -268,7 +269,7 @@ async function addVision() {
   assert.deepEqual(geometry.fields,['window_id','x','y','button','count','mode','backend','hold_ms','interval_ms'])
   assert.ok(geometry.height<320 && geometry.overflow===0,JSON.stringify(geometry))
   await shot('parameters')
-  console.log('PASS 20 macro tools, compact click parameters, height '+geometry.height+' CSS px')
+  console.log('PASS 25 macro tools, compact click parameters, height '+geometry.height+' CSS px')
   await click('collapse click','[data-action=click_window] [data-role=macro-expand]')
   const created=await until('saved UI-built image action',async()=>{
     const book=await data(library)

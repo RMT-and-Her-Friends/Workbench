@@ -138,7 +138,7 @@ async function run() {
     const entry = `document.querySelector('#tool-menu:popover-open input[data-tool="${tool}"]')`
     const extra = `document.querySelector('#tool-menu:popover-open input[data-tool="fixture__extra"]')`
     await click('tool-manage')
-    await wait('built-in MCP services online', "document.querySelectorAll('[data-role=tool-server][data-online=true]').length === 8")
+    await wait('built-in MCP services online', "document.querySelectorAll('[data-role=tool-server][data-online=true]').length === 9")
     assertBackgroundServices(app)
     await app.main.eval("document.querySelector('details[data-role=plugins]').open = true; true")
     const enable = "document.querySelector('button[data-plugin=fixture][data-role=plugin-enable]')"

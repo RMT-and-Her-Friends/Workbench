@@ -50,7 +50,27 @@ export function parseLiteral(text, mode='literal') {
   }
 }
 
-const systemWindow = (spec, key) => key === 'window_id' && ['desktop','input','vision','ocr'].includes(spec.group)
+const systemWindow = (spec, key) => key === 'window_id' && ['desktop','input','vision','ocr','uia'].includes(spec.group)
+const needsControl = spec => spec.group === 'uia' && spec.plugin === 'rmt-uia' && spec.server === 'uia' &&
+  ['find_control','invoke_control','set_control_value'].includes(spec.rawName)
+const controlKeys = ['name','automation_id','control_type','parent_id','parent_name']
+
+export function controlOptions(controls, action) {
+  const items = controls.filter(c => !c.password)
+  return items.map((c,index) => {
+    const keys = controlKeys.filter(key => c[key]?.trim())
+    const status = !c.enabled ? '已禁用' : c.offscreen ? '不可见' : ''
+    // Omitted properties are wildcards. Compare against the full list before filtering.
+    let reason = ''
+    if (!keys.includes('name') && !keys.includes('automation_id')) reason = '无名称或 ID'
+    else if (items.some((other,i) => i !== index && keys.every(key => c[key] === other[key]))) reason = '匹配多个控件'
+    else if (action !== 'find_control' && status) reason = status
+    if (action === 'invoke_control' && !c.can_invoke) return null
+    if (action === 'set_control_value' && !c.can_set_value) return null
+    const selector = Object.fromEntries(keys.map(key => [key,c[key]]))
+    return {selector, disabled:!!reason, note:reason||status, depth:c.depth}
+  }).filter(Boolean)
+}
 const inputWindow = (spec,key) => key === 'window_id' && spec.group === 'input' && spec.plugin === 'rmt-input'
 const background = (spec,args) => (args.mode ?? spec.parameters.properties.mode?.default) === 'background'
 function title(spec,key,rule) {
@@ -151,6 +171,8 @@ export function validateArgs(step, spec) {
   }
   if (fields.some(f => f.windowTitle) && fields.some(f => f.key === 'path') &&
       !!args.window_id === !!args.path) return '目标窗口和图片路径需二选一'
+  if (needsControl(spec) && ![args.name,args.automation_id].some(v => binding(v) || typeof v === 'string' && v.trim()))
+    return '请选择控件，或填写控件名称、控件 ID 中的至少一项'
   return ''
 }
 
@@ -235,7 +257,8 @@ export function fields(step, spec, onChange, pickers={}) {
     const choices = selectable(rule.enum) ? rule.enum : null
     const complex = !choices && !['string','number','integer','boolean'].includes(rule.type)
     const numeric = rule.type === 'number' || rule.type === 'integer'
-    const long = rule.type === 'string' && ['content','old_text','new_text','command'].includes(key)
+    const long = rule.type === 'string' && (['content','old_text','new_text','command'].includes(key) ||
+      (spec.group === 'uia' && key === 'value'))
     field.classList.toggle('mf-wide',whole || complex || long || photo || pickTitle || key === 'path')
 
     function put(value) {
@@ -317,6 +340,35 @@ export function fields(step, spec, onChange, pickers={}) {
               control.dispatchEvent(new Event('input',{bubbles:true}))
             } catch (error) {
               feedback.textContent = error?.detail || '无法打开选择器，请手动输入'
+            }
+          }
+          row.append(button)
+        }
+        if (windowTitle && needsControl(spec) && pickers.pickControl) {
+          const button = h('button','mf-pick','选择控件')
+          button.type = 'button'
+          button.dataset.role = 'macro-pick-control'
+          button.onclick = async () => {
+            try {
+              if (!args.window_id?.$window) {
+                const selectedTitle = await pickers.pickWindow()
+                if (!selectedTitle || !control.isConnected) return
+                control.value = selectedTitle
+                control.dispatchEvent(new Event('input',{bubbles:true}))
+              }
+              const selected = await pickers.pickControl(args.window_id.$window,spec.rawName)
+              if (!selected || !control.isConnected) return
+              for (const key of controlKeys) {
+                drafts.delete(key)
+                if (selected[key]) args[key] = selected[key]
+                else delete args[key]
+              }
+              changed()
+              const next = fields(step,spec,onChange,pickers)
+              grid.replaceWith(next)
+              next.querySelector('[data-role=macro-pick-control]')?.focus()
+            } catch (error) {
+              feedback.textContent = error?.detail || '无法选择控件，请手动填写'
             }
           }
           row.append(button)

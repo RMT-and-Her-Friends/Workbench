@@ -165,6 +165,16 @@ pub(super) fn catalog() -> Vec<Value> {
     tools.push(tool("input_sequence","键鼠序列","按顺序执行同一窗口的键鼠动作或等待。每步用 action 指定动作，不重复 window_id。最多 64 步、1024 次操作、合计 10 秒，遇错停止，已执行动作无法撤销。",
         json!({"type":"object","properties":{"steps":{"type":"array","minItems":1,"maxItems":64,
             "items":{"oneOf":variants}}},"required":["steps"],"additionalProperties":false})));
+    tools.push(json!({"name":"screen_mouse","title":"屏幕鼠标","description":"按桌面物理像素移动、点击、滚动或跨窗口拖动鼠标。坐标允许为负，直接操作当前屏幕，无需窗口编号。",
+        "group":"input","approval":true,"confirm":"once","parameters":{
+            "type":"object","additionalProperties":false,"required":["action","x","y"],
+            "properties":{
+                "action":{"type":"string","title":"鼠标操作","enum":["click","move","drag","scroll"]},
+                "x":delta,"y":delta,"to_x":delta,"to_y":delta,"button":button,
+                "duration_ms":hold,"axis":{"type":"string","enum":["vertical","horizontal"]},
+                "steps":{"type":"integer","minimum":-100,"maximum":100}
+            }
+        }}));
     tools
 }
 
@@ -426,11 +436,15 @@ pub(super) fn execute(
     if name == "list_windows" {
         return list_windows(arguments, cancelled);
     }
+    static PHYSICAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if name == "screen_mouse" {
+        let _physical = PHYSICAL.lock().map_err(|_| "前台输入服务异常。")?;
+        return native::desktop::run(arguments, cancelled);
+    }
     let (id, steps, route) = parse(name, arguments)?;
     with_target(&id, cancelled, |target| {
         // A cancelled MCP request can still be releasing pressed keys.
         // Keep physical input exclusive through session teardown.
-        static PHYSICAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _physical = if route.foreground() {
             Some(PHYSICAL.lock().map_err(|_| "前台输入服务异常。")?)
         } else {

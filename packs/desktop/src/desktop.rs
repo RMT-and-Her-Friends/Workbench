@@ -97,7 +97,7 @@ pub(super) fn execute(
             let WindowArgs { window_id } = serde_json::from_str(arguments).map_err(|_| BAD_ARGS)?;
             with_target(&window_id, cancelled, |t| {
                 if name == "focus_window" {
-                    t.activate(cancelled)?;
+                    t.focus_window(cancelled)?;
                     return Ok(json!({"window_id":window_id,"focused":true}));
                 }
                 capture(t, cancelled, |width, height, pixels| {

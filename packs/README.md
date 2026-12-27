@@ -1,6 +1,6 @@
 # 若梦兔预装插件与 MCP 工具包
 
-Windows 整包在工作台程序旁的 `plugins\` 下预装八个独立插件。每个目录都是 [Agent Plugins 1.1.0](https://agent-plugins.org/specification) 格式，包含根目录的 `plugin.json`、`mcp.json` 和 `bin\` 下的服务程序。预装服务默认启用，可从「工具」右侧箭头打开「插件」管理。其他支持 MCP stdio 的客户端也能直接启动这些程序，无需运行若梦兔或安装专用 SDK。
+Windows 整包在工作台程序旁的 `plugins\` 下预装九个独立插件。每个目录都是 [Agent Plugins 1.1.0](https://agent-plugins.org/specification) 格式，包含根目录的 `plugin.json`、`mcp.json` 和 `bin\` 下的服务程序。预装服务默认启用，可从「工具」右侧箭头打开「插件」管理。其他支持 MCP stdio 的客户端也能直接启动这些程序，无需运行若梦兔或安装专用 SDK。
 
 | 插件内的程序（位于 `bin\`） | 提供的工具 |
 | --- | --- |
@@ -9,11 +9,59 @@ Windows 整包在工作台程序旁的 `plugins\` 下预装八个独立插件。
 | `rmt-files.exe` | 列目录、读写文本、精确替换、搜索、查看图片 |
 | `rmt-terminal.exe` | 在 Windows PowerShell 中执行命令 |
 | `rmt-desktop.exe` | 窗口列表、激活、截图、取色、找色 |
-| `rmt-input.exe` | 点击、按键、组合键、输入文字、移动、滚轮、拖动、键鼠序列 |
+| `rmt-input.exe` | 点击、按键、组合键、输入文字、移动、滚轮、拖动、键鼠序列、屏幕鼠标 |
 | `rmt-vision.exe` | 模板找图、单帧多模板查找、多点找色 |
 | `rmt-ocr.exe` | 可用语言、文字识别、文字查找 |
+| `rmt-uia.exe` | Windows 控件树、状态查询、直接调用、填写文本 |
 
-独立使用时，每个涉及窗口的包都提供 `list_windows`，请从本包获取窗口编号。工作台会将这四个入口合并，在同一对话中复用编号。
+独立使用时，每个涉及窗口的包都提供 `list_windows`，请从本包获取窗口编号。工作台会将这五个入口合并，在同一对话中复用编号。
+
+### 控件树工具
+
+`list_controls` 只需 `window_id`。按控件视图的树序返回 `controls`，`depth` 从 1 开始。最多访问 512 个节点和 32 层，超限时 `truncated` 为真，不能据此确认唯一性。插件不请求输入框的值，结果可能包含应用公开的敏感标签。密码控件及其子树不参与匹配。
+
+`find_control`、`invoke_control` 和 `set_control_value` 至少指定 `automation_id` 或 `name`。可用 `control_type`、`parent_id`、`parent_name` 缩小范围。父级取最近的带 ID 或名称的祖先，不包括窗口根节点。所有条件都须精确匹配，下面的参数仅匹配目标分组中的按钮。
+
+```json
+{"window_id":"从 list_windows 获取","control_type":"Button","name":"保存","parent_id":"address"}
+```
+
+`find_control` 未找到时返回 `{"found":false}`。命中时返回 `enabled`、`offscreen`、`can_invoke`、`can_set_value` 等字段。支持相应模式时还可读取 `checked` 或 `selected`。`invoke_control` 直接调用 Invoke 模式。`set_control_value` 额外要求字符串 `value`，通过 Value 模式替换内容。调用成功表示应用接受了请求，需要确认业务结果时请再检查相关状态。
+
+## 扩展宏录制
+
+Windows 录制器支持两种接入方式。下面是 `plugin.json` 中 `extensions.local.rmt.workbench.tools` 的内容，`worker` 对应本插件的 MCP 服务名。两种方式可独立使用。
+
+```json
+{
+  "worker/observe": {
+    "macro": true,
+    "recording": {"mode": "events", "interval": 500}
+  },
+  "worker/save": {
+    "macro": true,
+    "recording": {
+      "mode": "map",
+      "from": "invoke_control",
+      "window": "订单",
+      "match": {"automation_id": "save"},
+      "args": {"id": "A"}
+    }
+  }
+}
+```
+
+**动作映射**。窗口标题等于「订单」，录制器识别到 `invoke_control`，且其参数与非空 `match` 中的每个字段完全相符时，预览可改选插件的 `save` 动作，参数为 `{"id":"A"}`。也可匹配 `click_window`、`drag_mouse`、`scroll_mouse`、`press_key` 或 `key_chord`。匹配由工作台在本机完成，插件收不到录制内容。
+
+**插件事件源**。只使用可信的本机插件。为 `observe` 声明字符串入参 `cursor`，工具注解设为 `readOnlyHint: true`、`destructiveHint: false` 和 `openWorldHint: false`。这些是插件声明，工作台无法保证外部程序的实际行为。用户勾选后，窗口模式仅在目标窗口处于前台时轮询，整个桌面模式无需窗口。间隔默认为 500 毫秒，范围为 200 至 60000 毫秒。每次只传该来源自己的游标。
+
+首次调用或恢复录制、重新获得焦点后，收到 `{"cursor":""}` 时应返回当前游标作为起点，此次事件会被忽略。后续调用可通过 MCP 的 `structuredContent` 返回以下内容。
+
+```json
+{"cursor":"42","events":[{"action":"save","args":{"id":"A"}}]}
+```
+
+游标应为非空字符串，最多 512 字节。游标不变时忽略事件，每批最多 64 条。动作须来自同一插件、同一服务并声明 `macro: true`，不能引用来源工具自身。仅接收符合动作参数定义的字面量对象，最多 8192 字节，不能包含工作台变量绑定。事件默认未勾选，用户可核对后插入，运行时仍需照常授权。
 
 ## 接入本地 MCP 服务
 
@@ -202,7 +250,16 @@ Windows 整包在工作台程序旁的 `plugins\` 下预装八个独立插件。
 - `list_ocr_languages` 列出可用语言。`read_text` 返回文字和行框。`find_text` 按 `text` 逐行查找，`regex` 和 `case_sensitive` 默认关闭。指定 `language` 时需有对应系统 OCR 语言组件。无语言组件时其他服务仍可用。
 - 已命中的图像或文字可从 `matches` 中读取 `center_x`、`center_y`。先核对位置，再将其作为 `click_window` 的 `x`、`y`。未命中时没有可用的点击位置。
 
-`input_sequence` 可将同一窗口内的多个操作合并成一次调用。每步的 `action` 使用键鼠工具名，另支持 `wait`。下面的示例将鼠标移动到目标位置，点击后输入文字。
+`screen_mouse` 直接使用虚拟桌面的物理像素坐标，无需列出窗口，不接收 `window_id`。坐标可为负数，起点和终点必须位于实际显示器内。使用 Windows 系统光标和 SendInput，独立于窗口输入的驱动设置。此工具会操作屏幕当前显示的内容，请在回放前核对显示器布局。支持以下参数。
+
+| action | 必填参数 | 可选参数 |
+| --- | --- | --- |
+| `move` | x、y | 无 |
+| `click` | x、y | button、duration_ms |
+| `drag` | x、y、to_x、to_y | button、duration_ms |
+| `scroll` | x、y、steps | axis |
+
+`input_sequence` 可将同一窗口内的多个操作合并成一次调用。每步的 `action` 使用窗口键鼠工具名，另支持 `wait`。下面的示例将鼠标移动到目标位置，点击后输入文字。
 
 ```json
 {
@@ -256,7 +313,7 @@ Windows 整包在工作台程序旁的 `plugins\` 下预装八个独立插件。
 
 连接后通过 `tools/list` 获取当前参数定义。调用 `calculate` 时可传入 `{"expression":"(2+3)*4"}`，`structuredContent` 返回 `{"value":20}`。工具也提供文本结果，图片使用独立的 PNG 内容块。找色结果 `found=false` 表示已完成搜索，执行失败则检查 `isError` 或协议错误。
 
-工具服务以客户端账户权限运行。**请在客户端设置调用授权，尤其是文件、终端和真实键鼠输入。** PowerShell 可访问当前账户有权访问的文件与网络。取消无法撤销已发生的操作。其他客户端需要自行显示计划、收集用户对 `ask_user` 的回答，并控制结果是否发送给模型。桌面操作先调用 `list_windows`，使用当前连接返回的临时窗口编号。其他客户端使用前台输入前请手动将目标置于前台，窗口变化后请重新定位。
+工具服务以客户端账户权限运行。**请在客户端设置调用授权，尤其是文件、终端和真实键鼠输入。** PowerShell 可访问当前账户有权访问的文件与网络。取消无法撤销已发生的操作。其他客户端需要自行显示计划、收集用户对 `ask_user` 的回答，并控制结果是否发送给模型。按窗口定位的操作先调用 `list_windows`，使用当前连接返回的临时窗口编号。其他客户端使用前台输入前请手动将目标置于前台，窗口变化后请重新定位。
 
 ## 独立构建与更新
 

@@ -1,0 +1,15 @@
+[package]
+name = "rmt-uia"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+rmt-mcp-server = { path = "../server", version = "0.1.0" }
+rmt-window = { path = "../window" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_UI_Accessibility",
+] }

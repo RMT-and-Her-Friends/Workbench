@@ -156,9 +156,9 @@ fn window_id(target: &Target, nonce: &[u8], session: &str) -> String {
     BASE64_URL_SAFE_NO_PAD.encode(bytes)
 }
 // Keep capture pixels, window coordinates and pointer hit-testing in one space.
-struct PixelContext(DPI_AWARENESS_CONTEXT);
+pub struct PixelContext(DPI_AWARENESS_CONTEXT);
 impl PixelContext {
-    fn enter() -> Result<Self, String> {
+    pub fn enter() -> Result<Self, String> {
         Self::set(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
     }
     fn set(context: DPI_AWARENESS_CONTEXT) -> Result<Self, String> {
@@ -330,6 +330,13 @@ fn inspect(hwnd: HWND) -> Option<Target> {
 // Bind just the active window before an approval prompt can take focus.
 // The input service verifies the same identity again when executing the step.
 pub fn foreground_window(session: &str) -> Result<(String, String), String> {
+    let (target, id) = foreground_target(session)?;
+    Ok((id, target.recording_title()))
+}
+
+/// Bind just the current foreground client, using the same identity and DPI
+/// checks as a single action. The handle stays inside the workbench.
+pub fn foreground_target(session: &str) -> Result<(Target, String), String> {
     let _dpi = PixelContext::enter()?;
     let hwnd = unsafe { GetForegroundWindow() };
     let target = inspect(hwnd).ok_or("请先切换到要操作的窗口，或在动作中指定目标窗口。")?;
@@ -340,11 +347,14 @@ pub fn foreground_window(session: &str) -> Result<(String, String), String> {
     }
     let random = rmt_mcp_server::token()?;
     let id = window_id(&target, &random.as_bytes()[..8], session);
-    Ok((id, display_title(&target.identity.title)))
+    Ok((target, id))
 }
 
-fn enumerate(nonce: &[u8], cancelled: &AtomicBool) -> Result<(Vec<Target>, bool), String> {
-    let session = SESSION.as_ref().map_err(Clone::clone)?;
+fn enumerate(
+    nonce: &[u8],
+    session: &str,
+    cancelled: &AtomicBool,
+) -> Result<(Vec<Target>, bool), String> {
     let mut handles = Vec::<HWND>::new();
     unsafe { EnumWindows(Some(collect_window), LPARAM((&raw mut handles) as isize)) }
         .map_err(|_| "无法列出窗口。")?;
@@ -374,7 +384,8 @@ pub fn list_windows(arguments: &str, cancelled: &AtomicBool) -> Result<Value, St
     let Empty {} = serde_json::from_str(arguments).map_err(|_| BAD_ARGS)?;
     let _dpi = PixelContext::enter()?;
     let random = rmt_mcp_server::token()?;
-    let (items, truncated) = enumerate(&random.as_bytes()[..8], cancelled)?;
+    let session = SESSION.as_ref().map_err(Clone::clone)?;
+    let (items, truncated) = enumerate(&random.as_bytes()[..8], session, cancelled)?;
     let windows: Vec<_> = items
         .iter()
         .map(|t| {
@@ -392,6 +403,31 @@ pub fn with_target<R>(
     cancelled: &AtomicBool,
     f: impl FnOnce(&Target) -> Result<R, String>,
 ) -> Result<R, String> {
+    with_session_target(
+        id,
+        SESSION.as_ref().map_err(Clone::clone)?,
+        cancelled,
+        false,
+        f,
+    )
+}
+
+/// Authenticate the selected window against the host session. The recording
+/// thread only observes it, so release the action lock after binding.
+pub fn recording_target(id: &str, session: &str, stop: &AtomicBool) -> Result<Target, String> {
+    with_session_target(id, session, stop, true, |target| {
+        target.check_size()?;
+        Ok(target.clone())
+    })
+}
+
+fn with_session_target<R>(
+    id: &str,
+    session: &str,
+    cancelled: &AtomicBool,
+    require_unique_title: bool,
+    f: impl FnOnce(&Target) -> Result<R, String>,
+) -> Result<R, String> {
     check(cancelled)?;
     if id.len() != 32 {
         return Err(STALE.into());
@@ -401,14 +437,38 @@ pub fn with_target<R>(
         return Err(STALE.into());
     }
     let _dpi = PixelContext::enter()?;
-    let (targets, _) = enumerate(&token[..8], cancelled)?;
-    let target = targets.into_iter().find(|t| t.id == id).ok_or(STALE)?;
+    let (targets, truncated) = enumerate(&token[..8], session, cancelled)?;
+    let target = targets.iter().find(|t| t.id == id).ok_or(STALE)?;
+    if require_unique_title {
+        let title = target.recording_title();
+        if truncated
+            || targets
+                .iter()
+                .any(|t| t.handle != target.handle && t.recording_title() == title)
+        {
+            return Err("窗口列表不完整或存在同名窗口，请关闭多余窗口后重试。".into());
+        }
+    }
     let _guard = WindowGuard::acquire(target.handle, cancelled)?;
     target.verify()?;
     check(cancelled)?;
-    f(&target)
+    f(target)
 }
 impl Target {
+    pub fn recording_title(&self) -> String {
+        display_title(&self.identity.title)
+    }
+
+    pub fn recording_foreground(&self) -> bool {
+        let Ok(_dpi) = PixelContext::enter() else {
+            return false;
+        };
+        (unsafe { GetForegroundWindow() == self.hwnd() })
+            && self.verify().is_ok()
+            && self.check_size().is_ok()
+            && unsafe { GetForegroundWindow() == self.hwnd() }
+    }
+
     pub fn hwnd(&self) -> HWND {
         HWND(self.handle as *mut _)
     }
@@ -438,11 +498,21 @@ impl Target {
     }
 
     pub fn activate(&self, cancelled: &AtomicBool) -> Result<(), String> {
+        self.activate_inner(cancelled, false)
+    }
+
+    /// A separately authorized focus action can switch from another app.
+    /// Ordinary input must still stop if the user has switched away.
+    pub fn focus_window(&self, cancelled: &AtomicBool) -> Result<(), String> {
+        self.activate_inner(cancelled, true)
+    }
+
+    fn activate_inner(&self, cancelled: &AtomicBool, explicit: bool) -> Result<(), String> {
         let hwnd = self.hwnd();
         check(cancelled)?;
         unsafe {
             let foreground = GetForegroundWindow();
-            if foreground != hwnd && Some(owner(foreground).0) != *HOST_PID {
+            if !explicit && foreground != hwnd && Some(owner(foreground).0) != *HOST_PID {
                 return Err("前台已切换到其他应用，请手动激活目标窗口后重试。".into());
             }
             if IsIconic(hwnd).as_bool() {
@@ -676,6 +746,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         for id in ["0x123456", "unlisted", "100"] {
             assert!(with_target(id, &cancel, |_| Ok(())).is_err());
+            assert!(recording_target(id, "session", &cancel).is_err());
         }
         assert_eq!(display_title("  标题\n\u{202e}测试  "), "标题测试");
     }

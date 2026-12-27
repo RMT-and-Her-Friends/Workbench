@@ -294,7 +294,12 @@ impl<'a> ToolSession<'a> {
                 let preview = !local
                     && matches!(
                         name,
-                        "capture_window" | "view_image" | "read_text" | "find_text"
+                        "capture_window"
+                            | "view_image"
+                            | "read_text"
+                            | "find_text"
+                            | "list_controls"
+                            | "find_control"
                     );
                 let peers = match self.origin {
                     Origin::Chat(entries) => entries,
@@ -435,6 +440,9 @@ impl<'a> ToolSession<'a> {
                     if name == "list_windows" {
                         details["windows"] = value["windows"].clone();
                         details["truncated"] = value["truncated"].clone();
+                    } else if name == "list_controls" && entry.spec["group"] == "uia" {
+                        details["controls"] = value["controls"].clone();
+                        details["truncated"] = value["truncated"].clone();
                     }
                     step.emit("success", &summary, details)?;
                 } else if matches!(
@@ -444,6 +452,8 @@ impl<'a> ToolSession<'a> {
                         | "capture_window"
                         | "view_image"
                         | "list_windows"
+                        | "list_controls"
+                        | "find_control"
                         | "find_image"
                         | "find_images"
                         | "find_color_pattern"
@@ -527,6 +537,94 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(2));
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn uia_local_preview_keeps_control_names_out_of_chat_results_and_history() {
+        let approval = Approval::default();
+        let grants = Grants::default();
+        let cancelled = AtomicBool::new(false);
+        let mut session = ToolSession::new(&approval, &cancelled, &grants, Origin::Chat(&[]));
+        grants
+            .1
+            .lock()
+            .unwrap()
+            .insert("id".into(), "测试窗口".into());
+        for (name, args, result) in [
+            (
+                "list_controls",
+                json!({"window_id":"id"}),
+                json!({"controls":[{"name":"私人信息"}],"truncated":true}),
+            ),
+            (
+                "find_control",
+                json!({"window_id":"id","automation_id":"save"}),
+                json!({"found":true,"name":"私人信息"}),
+            ),
+        ] {
+            let data = result.clone();
+            let mut entry = tool(move |_| Ok(data.clone()));
+            entry.spec = json!({"name":name,"group":"uia","approval":true,"confirm":"once"});
+            let report = |event: Value| {
+                assert!(!event["step"].to_string().contains("私人信息"));
+                if let Some(ticket) = event["ticket"].as_str() {
+                    approval.decide(ticket, "local").unwrap();
+                }
+                if event["step"]["state"] == "success" {
+                    assert_eq!(event["receipt"], result);
+                    assert!(event["step"]["output"].as_str().unwrap().contains("仅本机"));
+                }
+                true
+            };
+            let reply = session
+                .execute(&entry, &args.to_string(), Step::new(1, 1, name, &report))
+                .unwrap();
+            assert_eq!(reply["result"], json!({"local_preview_only":true}));
+        }
+    }
+
+    #[test]
+    fn uia_writes_require_a_known_window_and_selector_and_only_preview_the_value_for_consent() {
+        let approval = Approval::default();
+        let grants = Grants::default();
+        let cancelled = AtomicBool::new(false);
+        let mut session = ToolSession::new(&approval, &cancelled, &grants, Origin::Chat(&[]));
+        let name = "set_control_value";
+        let mut entry = tool(|_| Ok(json!({"updated":true})));
+        entry.spec = json!({"name":name,"group":"uia","approval":true,"confirm":"once"});
+        let args = json!({"window_id":"id","name":"收件人","parent_id":"form","value":"私人信息"});
+        assert!(ai_tools::prepare(&entry, &args.to_string(), &HashMap::new()).is_err());
+        grants
+            .1
+            .lock()
+            .unwrap()
+            .insert("id".into(), "测试窗口".into());
+        let report = |event: Value| {
+            assert!(!event["step"].to_string().contains("私人信息"));
+            if let Some(ticket) = event["ticket"].as_str() {
+                assert_eq!(event["step"]["input"], "「测试窗口」 · id");
+                let preview = event["preview"].as_str().unwrap();
+                for field in ["收件人", "form", "私人信息"] {
+                    assert!(preview.contains(field));
+                }
+                assert!(approval.decide(ticket, "local").is_err());
+                approval.decide(ticket, "once").unwrap();
+            }
+            true
+        };
+        for invalid in [
+            json!({"window_id":"id","value":"x"}),
+            json!({"window_id":"id","name":"收件人","value":1}),
+        ] {
+            let reply = session
+                .execute(&entry, &invalid.to_string(), Step::new(1, 1, name, &report))
+                .unwrap();
+            assert_eq!(reply["code"], "invalid_arguments");
+        }
+        let reply = session
+            .execute(&entry, &args.to_string(), Step::new(2, 1, name, &report))
+            .unwrap();
+        assert_eq!(reply["result"]["updated"], true);
     }
 
     #[test]

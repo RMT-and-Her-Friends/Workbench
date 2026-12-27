@@ -14,7 +14,7 @@ const preferences = new WeakMap()
 const expanded = new WeakSet()
 // Keep raw results out of conversation JSON and future prompts.
 const receipts = new WeakMap()
-const groups = {basic:'基础', files:'文件', terminal:'终端', desktop:'窗口与取色', input:'键鼠输入', vision:'图像识别', ocr:'文字识别 · OCR', conversation:'任务协作', skill:'技能 · 模型可按需读取正文，工具需单独授权', external:'外部工具 · 手动选择'}
+const groups = {basic:'基础', files:'文件', terminal:'终端', desktop:'窗口与取色', input:'键鼠输入', vision:'图像识别', ocr:'文字识别 · OCR', uia:'控件树', conversation:'任务协作', skill:'技能 · 模型可按需读取正文，工具需单独授权', external:'外部工具 · 手动选择'}
 const impact = {
   calculate:'将在本机计算表达式并发送结果',
   get_current_time:'将把当前时间发送给模型',
@@ -28,11 +28,16 @@ const impact = {
   search_files:'将搜索此目录及子目录，发送匹配路径、行号和文本片段',
   run_command:'将以当前用户权限运行 Windows PowerShell 并发送输出和退出码。命令可以修改文件和访问网络，停止无法撤销已生效的更改',
   list_windows:'将发送可见窗口的标题、标识和尺寸',
+  list_controls:'控件名称可能包含隐私信息。选择「列出并发送」会把控件树中的名称、标识和状态等信息发送给模型',
+  find_control:'选择「查找并发送」会把匹配控件的名称、标识和状态等信息发送给模型',
+  invoke_control:'将执行目标控件的默认操作，可能提交数据或更改应用状态。请核对目标控件',
+  set_control_value:'将写入目标控件并替换原有内容。请核对控件和写入内容',
   focus_window:'将切换到目标窗口并发送切换结果',
   get_pixel_color:'在本机读取目标窗口像素，仅发送坐标和颜色',
   find_color:'在本机搜索目标窗口画面，仅发送匹配结果，不发送图片',
   capture_window:'仅截取目标窗口的客户区。选择「截图并发送」会将图片发送给支持视觉的模型',
   click_window:'向目标窗口发送点击操作，默认为左键单击',
+  screen_mouse:'按屏幕坐标操作真实鼠标，支持桌面和跨窗口拖动',
   press_key:'向目标窗口发送按键并释放',
   key_chord:'将向当前焦点控件发送组合键，可能触发快捷操作',
   type_text:'向目标窗口输入文字，请核对目标和内容',
@@ -408,7 +413,7 @@ export function toolControls(chat,busy) {
       sections.get(item.group).append(h('div','tool-row',label,policy))
     }
     const column = (...keys) => h('div','',...keys.map(key => sections.get(key)))
-    const builtins = [column('basic','terminal','files','vision','ocr'),column('conversation','desktop','input')]
+    const builtins = [column('basic','terminal','files','vision','ocr'),column('conversation','desktop','input','uia')]
     const rows = builtins.filter(el => el.childElementCount)
     for (const key of ['skill','external']) {
       const section = sections.get(key)
@@ -472,7 +477,8 @@ function approvalView(step,job) {
   const actions = h('div','permit-actions')
   const {ticket,rememberable,canSave,chatPlugin,groupTools,preview,question,external} = job.approval
   const group = external && chatPlugin ? h('input') : null
-  const sendPreview = {capture_window:'截图并发送',view_image:'读取并发送',read_text:'识别并发送',find_text:'查找并发送'}[step.name]
+  const sendPreview = {capture_window:'截图并发送',view_image:'读取并发送',read_text:'识别并发送',find_text:'查找并发送',
+    list_controls:'列出并发送',find_control:'查找并发送'}[step.name]
   const buttons = []
   if (question) {
     actions.classList.add('question-options')
@@ -589,6 +595,16 @@ function showReceipt(info,value) {
   for (const item of value.windows ?? []) {
     info.append(h('div','',item.title,' · ',item.width+' × '+item.height))
   }
+  const controls = value.controls ?? (value.found && value.control_type ? [value] : [])
+  if (controls.length) info.append(h('pre','tool-preview',controls.map(item => {
+    const parent = [item.parent_name,item.parent_id].filter(Boolean).join(' / ')
+    const row = [item.control_type,item.name,item.automation_id && 'ID '+item.automation_id,
+      parent && '父控件 '+parent,item.enabled === false && '已禁用',item.offscreen && '屏幕外',
+      item.can_invoke && '可调用',item.can_set_value && '可填写',
+      item.checked === true && '已勾选',item.checked === false && '未勾选',
+      item.selected === true && '已选中',item.selected === false && '未选中']
+    return '  '.repeat(item.depth ?? 0)+row.filter(Boolean).join(' · ')
+  }).join('\n')))
 }
 
 export function toolTrace(message,job) {

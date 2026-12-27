@@ -9,7 +9,7 @@ const schema = 'https://agent-plugins.org/schemas/1.1.0/'
 const windows = process.platform === 'win32'
 const builtins = {basic:'基础工具', conversation:'任务协作', files:'文件'}
 if (windows) Object.assign(builtins, {
-  desktop:'窗口与取色', input:'键鼠输入', vision:'图像识别', ocr:'文字识别', terminal:'终端'
+  desktop:'窗口与取色', input:'键鼠输入', vision:'图像识别', ocr:'文字识别', uia:'控件树', terminal:'终端'
 })
 
 // Only update known artifacts. Refuse links into another plugin or user data.

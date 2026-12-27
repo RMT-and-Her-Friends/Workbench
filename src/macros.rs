@@ -1,5 +1,7 @@
 //! Local macro library and independently cancellable runs.
 mod hotkeys;
+#[cfg(windows)]
+mod recorder;
 pub(crate) mod tasks;
 mod triggers;
 use crate::{
@@ -207,7 +209,7 @@ impl Runs {
             return Err(if owner.is_some() {
                 "此宏正在运行。"
             } else {
-                "正在列出窗口。"
+                "正在选择窗口或控件。"
             }
             .into());
         }
@@ -266,6 +268,7 @@ fn execute(
         update["id"] = json!(job);
         if !picker && let Some(obj) = update.as_object_mut() {
             obj.remove("windows");
+            obj.remove("controls");
         }
         emit("macro.step", update)
     };
@@ -306,6 +309,8 @@ fn done(
 
 #[derive(Default)]
 pub struct Manager {
+    #[cfg(windows)]
+    recording: Option<recorder::Session>,
     runs: Runs,
     triggers: triggers::Scheduler,
     shared: Arc<Shared>,
@@ -313,6 +318,10 @@ pub struct Manager {
 impl Manager {
     // A WebView reload replaces jobs and hotkeys, not the workbench session.
     pub fn reload(&mut self) {
+        #[cfg(windows)]
+        {
+            self.recording = None;
+        }
         self.runs = Runs::default();
         self.triggers = triggers::Scheduler::default();
     }
@@ -325,6 +334,16 @@ impl Manager {
     ) -> Option<String> {
         use std::sync::mpsc::RecvTimeoutError;
         loop {
+            #[cfg(windows)]
+            if self.recording.is_some() {
+                let request = requests.recv_timeout(Duration::from_millis(15));
+                self.record_tick(&emit);
+                match request {
+                    Ok(raw) => return Some(raw),
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => return None,
+                }
+            }
             if let Some(snapshot) = self.shared.update() {
                 emit("macro.shared", snapshot);
             }
@@ -362,7 +381,19 @@ impl Manager {
         emit: impl Fn(&str, Value) -> bool + Send + Sync + 'static,
     ) -> Result<Value, String> {
         self.reap();
+        #[cfg(windows)]
+        if self.recording.is_some() {
+            match method {
+                "macro.stopAll" => self.interrupt_recording(true),
+                "macro.pauseTriggers" | "macro.run" | "macro.windows" | "macro.controls" => {
+                    return Err("请先结束录制。".into());
+                }
+                _ => {}
+            }
+        }
         match method {
+            #[cfg(windows)]
+            "macro.record" => self.record(registry, params, emit),
             "macro.shared" => self.shared.handle(params),
             "macro.open" | "macro.put" => {
                 let mut data = if method == "macro.open" {
@@ -377,6 +408,11 @@ impl Manager {
                 let library = data.get("library").unwrap_or(&params["library"]);
                 self.triggers
                     .configure(triggers::bindings(library)?, self.runs.running());
+                #[cfg(windows)]
+                if self.recording.is_some() {
+                    self.triggers.pause(true, true);
+                    self.triggers.arm(true);
+                }
                 data["triggers"] = self.triggers.status();
                 Ok(data)
             }
@@ -385,9 +421,9 @@ impl Manager {
                 self.triggers.pause(paused, self.runs.running());
                 Ok(self.triggers.status())
             }
-            "macro.run" | "macro.windows" => {
+            "macro.run" | "macro.windows" | "macro.controls" => {
                 let id = key(&params["id"])?.to_string();
-                let picker = method == "macro.windows";
+                let picker = method != "macro.run";
                 let owner = if picker {
                     None
                 } else {
@@ -405,12 +441,29 @@ impl Manager {
                 let emit: tasks::Emit = Arc::new(emit);
                 let pool = self.runs.tasks.clone();
                 let engine = if picker {
+                    let (name, group, args) = if method == "macro.controls" {
+                        let title = params["title"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .ok_or("请先选择目标窗口。")?;
+                        (
+                            "list_controls",
+                            "uia",
+                            json!({"window_id":{"$window":title}}),
+                        )
+                    } else {
+                        ("list_windows", "desktop", json!({}))
+                    };
                     let spec = &entries
                         .iter()
-                        .find(|e| e.spec["name"] == "list_windows" && e.spec["group"] == "desktop")
-                        .ok_or("未找到可用的列出窗口工具。")?
+                        .find(|e| {
+                            e.spec["name"] == name
+                                && e.spec["group"] == group
+                                && e.spec["readOnly"] == true
+                        })
+                        .ok_or("请检查窗口和控件树插件是否已启用并允许使用。")?
                         .spec;
-                    let steps = json!([{"kind":"tool","id":"windows","plugin":spec["plugin"],"server":spec["server"],"rawName":"list_windows","definition":spec["definition"],"args":{},"title":"列出窗口"}]);
+                    let steps = json!([{"kind":"tool","id":name,"plugin":spec["plugin"],"server":spec["server"],"rawName":name,"definition":spec["definition"],"args":args}]);
                     Engine::new(&steps, entries)?
                 } else {
                     let mut data = access(

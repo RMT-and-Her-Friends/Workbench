@@ -209,7 +209,12 @@ impl Server {
         let data = InstanceData::create(&self.runtime)?;
         cmd.env("PLUGIN_INSTANCE_ID", &data.id)
             .env("PLUGIN_INSTANCE_DATA", &data.dir);
-        if !self.external && matches!(self.id.as_str(), "desktop" | "input" | "vision" | "ocr") {
+        if !self.external
+            && matches!(
+                self.id.as_str(),
+                "desktop" | "input" | "vision" | "ocr" | "uia"
+            )
+        {
             // Share opaque window IDs across our preinstalled packages only.
             // No handles, window titles or pixel buffers travel via the environment.
             cmd.env("RMT_HOST_PID", std::process::id().to_string());

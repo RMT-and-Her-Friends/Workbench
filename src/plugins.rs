@@ -81,6 +81,7 @@ const BUNDLED: &[&str] = &[
     "rmt-input",
     "rmt-vision",
     "rmt-ocr",
+    "rmt-uia",
 ];
 const INVALID: &str = "plugin.json 不符合 Agent Plugins 1.1.0。";
 const STALE: &str = "插件已变化，请刷新后重新确认。";

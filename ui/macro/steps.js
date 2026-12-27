@@ -45,7 +45,7 @@ function availableName(vars,base,prefix=''){
   while(vars.some(v=>v.name===prefix+name))name=base+(++i)
   return name
 }
-const groupNames={basic:'基础工具',input:'键鼠输入',vision:'图像识别',desktop:'窗口与取色',ocr:'文字识别',files:'文件',terminal:'终端'}
+const groupNames={basic:'基础工具',input:'键鼠输入',vision:'图像识别',desktop:'窗口与取色',uia:'控件树',ocr:'文字识别',files:'文件',terminal:'终端'}
 const symbols=new Set(['macro','folder','tools','code','scan','image-search','keyboard','screen','clock','layers','idea','pen','branch','search','clip'])
 function symbol(s){
   if(s?.flow)return symbols.has(s.flow.icon)?s.flow.icon:'branch'
@@ -53,7 +53,7 @@ function symbol(s){
   if(s?.kind==='if')return 'branch'
   if(s?.kind==='variable')return 'code'
   if(symbols.has(s?.macro?.icon))return s.macro.icon
-  return s?.rawName==='wait'?'clock':({input:'keyboard',desktop:'screen',basic:'tools',vision:'image-search',ocr:'scan',files:'folder',terminal:'code'})[s?.group]||'layers'
+  return s?.rawName==='wait'?'clock':({input:'keyboard',desktop:'screen',uia:'screen',basic:'tools',vision:'image-search',ocr:'scan',files:'folder',terminal:'code'})[s?.group]||'layers'
 }
 export function setCatalog({tools,flows=[],plugins}){
   lookup.clear()
@@ -168,14 +168,25 @@ function describe(n,targets){
   const policy=n.kind==='tool'&&failureSummary(n.failure)
   return [actionSummary(n),policy].filter(Boolean).join(' · ')
 }
-function actionSummary(n){
+export function actionSummary(n){
   const args=n.args
   if(n.kind==='flow'&&n.probe){
     const when=args.when==='matched'?'满足':args.when==='unmatched'?'不满足':args.when&&summary(args.when)
     return [get(n.probe)?.title||n.probe.title||n.probe.rawName,when,describe(n.probe)].filter(Boolean).join(' · ')
   }
   if(n.server==='basic'&&n.rawName==='wait'&&args.milliseconds!=null)return summary(args.milliseconds)+' ms'
+  if(n.plugin==='rmt-uia'){
+    const parent=args.parent_name||args.parent_id
+    const control=[args.name,args.automation_id&&'#'+summary(args.automation_id)].filter(Boolean).map(summary).join(' ')
+    const path=[parent&&summary(parent),control].filter(Boolean).join(' › ')
+    return [path,args.window_id&&summary(args.window_id),n.saveAs&&'保存到 '+n.saveAs].filter(Boolean).join(' · ').slice(0,120)
+  }
   if(n.plugin==='rmt-input'){
+    if(n.rawName==='screen_mouse'){
+      const op={click:'点击',move:'移动',drag:'拖动',scroll:'滚轮'}[args.action]||'鼠标'
+      const point=(x,y)=>'('+summary(x)+', '+summary(y)+')'
+      return '屏幕'+op+' · '+point(args.x,args.y)+(args.action==='drag'?' → '+point(args.to_x,args.to_y):'')
+    }
     const location=args.x!=null&&args.y!=null?'('+summary(args.x)+', '+summary(args.y)+')':''
     const mode=args.mode==='background'?'后台':args.mode==='foreground'?'前台':''
     const target=args.window_id?summary(args.window_id):args.mode==='foreground'?'当前窗口':''

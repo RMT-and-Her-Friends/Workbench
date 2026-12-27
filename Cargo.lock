@@ -2105,6 +2105,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rmt-uia"
+version = "0.1.0"
+dependencies = [
+ "rmt-mcp-server",
+ "rmt-window",
+ "serde",
+ "serde_json",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "rmt-vision"
 version = "0.1.1"
 dependencies = [
@@ -2149,6 +2160,7 @@ dependencies = [
  "libc",
  "objc2-app-kit",
  "objc2-foundation",
+ "png",
  "rmcp",
  "rmt-window",
  "serde",

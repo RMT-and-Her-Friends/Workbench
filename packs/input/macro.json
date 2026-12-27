@@ -1,5 +1,9 @@
 {
   "tools": {
+    "input/screen_mouse": {
+      "macro": true, "category": "键鼠输入", "icon": "keyboard",
+      "fieldOrder": ["action","x","y","to_x","to_y","button","duration_ms","axis","steps"]
+    },
     "input/press_key": {
       "macro": true,
       "fieldOrder": ["window_id", "key", "count", "mode", "backend", "hold_ms", "interval_ms"],

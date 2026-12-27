@@ -87,12 +87,12 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
   dialog.append(heading,h('p','','工作台在托盘时也能触发。不同宏可同时运行，同一宏在运行时忽略重复触发。'),add,list,
     policies,h('div','mt-approval'),message,footer)
 
-  // Keep the approval buttons accessible while the window list is pending.
+  // Keep the approval buttons accessible while a picker is pending.
   const pickerOptions = {...pickers,noBindings:true}
-  if (pickers.pickWindow) pickerOptions.pickWindow = async () => {
+  for (const key of ['pickWindow','pickControl']) if (pickers[key]) pickerOptions[key] = async (...args) => {
     const controls = [heading,add,list,policies,footer]
     for (const el of controls) el.inert = true
-    try { return await pickers.pickWindow() }
+    try { return await pickers[key](...args) }
     finally { for (const el of controls) el.inert = false }
   }
 
@@ -237,7 +237,10 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
   draft.forEach(row)
   refreshPolicies()
   dialog.onkeydown = e => e.stopPropagation()
-  dialog.oncancel = e => { if (dialog.inert || list.inert) e.preventDefault() }
+  dialog.oncancel = e => {
+    if (dialog.inert || list.inert) e.preventDefault()
+    if (list.inert) pickers.stopPicker?.()
+  }
   dialog.addEventListener('close',() => {
     runtimeEvents.removeEventListener('catalog',refresh)
     dialog.remove()

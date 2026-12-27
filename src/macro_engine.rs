@@ -353,7 +353,11 @@ fn window_selector(args: &Map<String, Value>) -> Option<&Value> {
 // A bound mode is checked again after variable substitution. Only the built-in
 // input actions can use the active window in place of an explicit selector.
 fn use_foreground(spec: &Value, args: &Map<String, Value>) -> Result<bool, String> {
-    if spec["group"] != "input" || spec["plugin"] != "rmt-input" || args.contains_key("window_id") {
+    if spec["group"] != "input"
+        || spec["plugin"] != "rmt-input"
+        || spec["rawName"] == "screen_mouse"
+        || args.contains_key("window_id")
+    {
         return Ok(false);
     }
     let mode = args
@@ -568,7 +572,7 @@ impl Call {
         if let Some(selector) = window_selector(args) {
             if !matches!(
                 spec["group"].as_str(),
-                Some("input" | "desktop" | "vision" | "ocr")
+                Some("input" | "desktop" | "vision" | "ocr" | "uia")
             ) || spec["parameters"]["properties"]["window_id"].is_null()
                 || selector.as_str().is_none_or(|s| s.trim().is_empty())
             {
@@ -995,7 +999,11 @@ impl Run<'_> {
         emit: &dyn Fn(Value) -> bool,
     ) -> Result<Value, Fault> {
         let title = window_selector(&call.args).and_then(Value::as_str);
-        if title.is_some() && self.windows.is_none() {
+        // A recorded application switch may target a window opened by a
+        // preceding action. Refresh before focusing, never retry an input.
+        let switching = self.entries[call.slot].spec["group"] == "desktop"
+            && self.entries[call.slot].spec["rawName"] == "focus_window";
+        if title.is_some() && (self.windows.is_none() || switching) {
             self.call(
                 self.list.ok_or("无法列出窗口。")?,
                 Ok(Map::new()),
@@ -1697,7 +1705,44 @@ mod tests {
     }
 
     #[test]
-    fn window_titles_resolve_once_per_run_and_must_be_unique() {
+    fn focus_steps_resolve_new_windows_without_replaying_previous_actions() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = count.clone();
+        let mut listing = entry("list_windows", move |_| {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            let title = ["表单", "提交结果", "表单"][n];
+            json!({"windows":[{"title":title,"window_id":format!("id-{n}")}],"truncated":false})
+        });
+        listing.spec["group"] = json!("desktop");
+        let seen = Arc::new(AtomicUsize::new(0));
+        let hits = seen.clone();
+        let mut focus = entry("focus_window", move |args| {
+            let n = hits.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(args["window_id"], format!("id-{n}"));
+            json!({"focused":true})
+        });
+        focus.spec["group"] = json!("desktop");
+        focus.spec["parameters"] =
+            json!({"properties":{"window_id":{"type":"string"}},"required":["window_id"]});
+        let steps = json!([
+            action("1", "focus_window", json!({"window_id":{"$window":"表单"}})),
+            action(
+                "2",
+                "focus_window",
+                json!({"window_id":{"$window":"提交结果"}})
+            ),
+            action("3", "focus_window", json!({"window_id":{"$window":"表单"}}))
+        ]);
+        Engine::new(&steps, vec![listing, focus])
+            .unwrap()
+            .run(|_| true)
+            .unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        assert_eq!(seen.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn window_titles_reuse_the_list_between_switches_and_must_be_unique() {
         let mut listing = entry("list_windows", |_| {
             json!({
                 "windows":[{"title":"测试窗口","window_id":"id-1"}],"truncated":false
@@ -1710,13 +1755,28 @@ mod tests {
         });
         pixel.spec["group"] = json!("desktop");
         pixel.spec["parameters"]["properties"] = json!({"window_id":{"type":"string"}});
+        let mut control = entry("find_control", |args| {
+            assert_eq!(args["window_id"], "id-1");
+            assert_eq!(args["automation_id"], "save");
+            json!({"found":true,"name":"保存"})
+        });
+        control.spec["group"] = json!("uia");
+        control.spec["parameters"] = json!({
+            "properties":{"window_id":{"type":"string"},"automation_id":{"type":"string"}},
+            "required":["window_id"]
+        });
         let args = json!({"window_id":{"$window":"测试窗口"},"x":1,"y":2});
         let steps = json!([
             action("1", "get_pixel_color", args.clone()),
-            action("2", "get_pixel_color", args)
+            action("2", "get_pixel_color", args),
+            action(
+                "3",
+                "find_control",
+                json!({"window_id":{"$window":"测试窗口"},"automation_id":"save"})
+            )
         ]);
         let lists = Cell::new(0);
-        Engine::new(&steps, vec![listing, pixel])
+        Engine::new(&steps, vec![listing, pixel, control])
             .unwrap()
             .run(|event| {
                 if event["step"]["name"] == "list_windows" && event["step"]["state"] == "success" {
