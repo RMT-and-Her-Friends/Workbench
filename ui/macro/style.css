@@ -16,6 +16,9 @@ body:not(.macro-mode) #macro-workspace,
 .ml-row [data-trigger-state=paused] .ml-trigger {text-decoration:line-through}
 .ml-row .ml-running {color:var(--accent);font-size:11px;flex:none}
 .ml-row :is([data-run-state=approval],[data-run-state=paused]) .ml-running {color:#ffd48b}
+.mc-history {display:flex;flex:none;color:var(--soft)}
+.mc-history:not(:has(button:not([hidden]))) {display:none}
+.mc-history button {width:32px;padding:0}
 .mc-toolbar [data-role=macro-save] {flex:none}
 .mc-toolbar [data-role^=macro-debug] {flex:none;gap:6px;font-size:13px}
 .mc-toolbar [data-role^=macro-debug] .icon {width:16px}

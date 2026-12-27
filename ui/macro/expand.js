@@ -92,7 +92,7 @@ export function expansionHistory(){
         const start=position()
         if(start<0)return false
         list.splice(start,added.length,node)
-        entries.delete(first)
+        // General undo can put this exact copy back into the editor.
         return true
       }
     }

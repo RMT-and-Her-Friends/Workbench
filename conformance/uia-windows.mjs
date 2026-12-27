@@ -251,6 +251,11 @@ async function repair(){
   await click(role('macro-undo-repair'))
   await until('undo repair',async()=>(await saved()).args?.name==='Old Apply')
   assert.deepEqual(await saved(),broken.steps[1])
+  await click(role('macro-undo'))
+  await until('restore accepted repair',async()=>(await saved()).locators?.[0].args.automation_id==='secondButton')
+  await click(role('macro-redo'))
+  await until('redo manual rollback',async()=>(await saved()).args?.name==='Old Apply')
+  assert.deepEqual(signals,[signal('before'),'CLICK second',signal('after')])
   console.log('PASS retry in place, local plugin, optional screenshot + control suggestions, read-only preview, apply, continue and undo')
   signals.length=0
   await click('[data-macro-id="'+parent.id+'"]')

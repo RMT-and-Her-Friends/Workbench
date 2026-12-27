@@ -40,6 +40,8 @@ const paths = {
   check:'M4 12l5 5L20 6',
   trash:'M3 6h18M9 6V3h6v3M7 6l1 15h8l1-15M10 10v7m4-7v7',
   refresh:'M19 9a8 8 0 1 0 0 7m0-13v6h-6',
+  undo:'M8 4 3 9l5 5M3 9h12a5 5 0 0 1 0 10h-4',
+  redo:'M16 4l5 5-5 5M21 9H9a5 5 0 0 0 0 10h4',
   minimize:'M4 12h16',
   maximize:'M5 5h14v14H5z',
   restoreWindow:'M4 8h12v12H4zM8 8V4h12v12h-4',

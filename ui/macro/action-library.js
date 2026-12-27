@@ -192,7 +192,7 @@ export function actionLibrary({items,uuid,pickers,select,reveal,commit,path,trig
         const original=list.splice(start,end-start+1,call)
         items().push(action)
         return ()=>{items().splice(items().indexOf(action),1);list.splice(start,1,...original)}
-      }))return false
+      },[],action))return false
       reveal(call)
       notify('已创建「'+action.name+'」，可在宏库中编辑。')
       return true

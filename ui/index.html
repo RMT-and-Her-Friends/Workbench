@@ -96,6 +96,10 @@
   <section id="macro-workspace" aria-label="宏编辑器">
     <div class="mc-toolbar">
       <div class="mc-title"></div>
+      <div class="mc-history">
+        <button data-role="macro-undo" data-icon="undo" title="撤销 (Ctrl+Z)" aria-label="撤销" disabled></button>
+        <button data-role="macro-redo" data-icon="redo" title="重做 (Ctrl+Y)" aria-label="重做" disabled></button>
+      </div>
       <button data-role="macro-triggers" data-icon="clock" hidden>触发器</button>
       <button data-role="macro-save" data-icon="check">已保存</button>
       <button data-role="macro-record" aria-haspopup="dialog" title="录制窗口操作" hidden>录制</button>

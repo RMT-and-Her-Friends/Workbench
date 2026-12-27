@@ -8,6 +8,7 @@ import {controlOptions} from './fields.js'
 import {editTriggers} from './triggers.js'
 import {runArgs,actionIssue,definitionIssue} from './action.js'
 import {actionLibrary} from './action-library.js'
+import {stepHistory} from './history.js'
 import {taskPanel} from './tasks.js'
 import {recordMacro,discardRecording} from './record.js'
 import {side,openSide,sideContext,selectPanel,revealGroup,dismissOverlay} from '../views/sidebars.js'
@@ -18,6 +19,7 @@ const stackBar=role('macro-debug-stack')
 const visible=()=>document.body.classList.contains('macro-mode')
 let uuid,edit,library,revision,active,picker,isClosing,tasks,journal,pickers,custom
 const folded=new Set(),jobs=new Map(),records=new WeakMap(),rowsByItem=new Map()
+const history=stepHistory()
 // Keep only the last organized insertion in memory. Never undo later edits.
 const originals=new WeakMap()
 const repairs=new WeakMap()
@@ -36,7 +38,7 @@ function undoRepair(item){
   if(!saved)return
   replaceStep(saved.node,saved.original)
   repairs.delete(item)
-  changed(item)
+  edited(item)
   if(item===active)render()
   persist()
 }
@@ -208,6 +210,42 @@ function changed(item=active,keepRecord=false){
   saveState()
   if(!keepRecord&&!running(item)&&records.delete(item)&&item===active)showRecord()
 }
+// Only input events from the same field and focus session coalesce. A
+// toolbar command or selection change remains a separate edit.
+let typing,inputGroup
+steps.addEventListener('focusout',()=>{typing=undefined})
+steps.addEventListener('input',e=>{
+  if(!e.target.matches('textarea,input:not([type]),input[type=text],input[type=number]'))return
+  if(typing?.field!==e.target){
+    const root=e.target.closest('.mc-steps > .mc-list > .mc-group')?.firstElementChild.dataset.nodeId
+    typing={field:e.target,group:{root}}
+  }
+  inputGroup=typing.group
+},true)
+steps.addEventListener('input',()=>{inputGroup=undefined})
+function historyButtons(){
+  const hidden=active?.kind!=='macro'||!!running()
+  for(const direction of ['undo','redo']){
+    const b=role('macro-'+direction)
+    b.hidden=hidden
+    b.disabled=hidden||!history.can(active,direction)
+  }
+}
+function edited(item=active,keepRecord=false,group){
+  history.record(item,{group})
+  changed(item,keepRecord)
+  historyButtons()
+}
+function travel(direction){
+  if(!visible()||active?.kind!=='macro'||running()||find('dialog[open]'))return
+  const result=history.move(active,direction,library.items,item=>
+    running(item)||[...background.values()].some(job=>job.macroId?.split(':')[0]===item.id))
+  if(!result)return
+  edit.sidebar.dismiss()
+  changed()
+  render()
+  if(result.kept)notify('已恢复原步骤。「'+result.kept.name+'」有改动、正在运行或仍被引用，已保留。')
+}
 export async function flushMacros(){
   await discardRecording()
   if(jobs.size||background.size){
@@ -236,6 +274,13 @@ export function macroKeys(e){
   }
   if(e.key==='Escape'&&(dismissOverlay()||edit.sidebar.dismiss()))return true
   if(e.ctrlKey||e.metaKey){
+    const key=e.key.toLowerCase()
+    if(!e.altKey&&(key==='z'||key==='y')&&active?.kind==='macro'&&!current){
+      if(e.defaultPrevented||e.target.isContentEditable||e.target.closest?.('input,textarea,select'))return false
+      e.preventDefault()
+      travel(key==='z'&&!e.shiftKey?'undo':'redo')
+      return true
+    }
     if(e.key.toLowerCase()==='s'){e.preventDefault();persist();return true}
     if(e.key==='Enter'){e.preventDefault();role('macro-run').click();return true}
   }
@@ -246,6 +291,7 @@ function actions(){
   const busy=!!run
   const current=active?.kind==='macro'
   edit.sidebar.state(current,busy)
+  historyButtons()
   const repairing=!!run?.repair&&!run.stopping
   steps.inert=busy&&!repairing
   if(repairing!==steps.hasAttribute('data-repairing')||repairing){
@@ -375,7 +421,7 @@ function options(item){
     if(!saved||running(item))return
     item.steps.splice(saved.start,saved.count,...saved.original)
     originals.delete(item)
-    changed(item)
+    edited(item)
     if(item===active)edit.reveal(saved.original[0])
     persist()
   })
@@ -468,6 +514,8 @@ function libraryTree(){
 }
 function render(){
   if(!library)return
+  typing=undefined
+  history.watch(active)
   libraryTree()
   edit.custom(library.items,active)
   const title=find('.mc-title')
@@ -723,12 +771,13 @@ function repairStep(data,pickers){
       // The worker may already have sent its next approval or completion.
       // Only persist the exact step the user reviewed and the host accepted.
       if(target&&available()){
+        history.watch(owner)
         const saved=repairs.get(owner)
         const baseline=saved?.id===id&&saved.node===node&&saved.snapshot===original?saved.original:JSON.parse(original)
         repairs.set(owner,{id,node,original:baseline,snapshot:JSON.stringify(target)})
         replaceStep(node,target)
         if(child)child.snapshot=JSON.stringify(target)
-        changed(owner,true)
+        edited(owner,true)
         if(active===owner)render()
         if(await persist())notify('已更新「'+owner.name+'」的定位。本次打开期间可从宏的「…」菜单撤销。')
       }else if(target)notify('原步骤已变更，修复仅用于本次运行。')
@@ -1024,19 +1073,21 @@ export function initMacros(config){
             notify('已插入整理后的步骤。本次打开期间，可从宏的「…」菜单还原。')
           }
           item.steps.push(...nodes)
-          changed(item)
+          edited(item)
           edit.reveal(nodes[0])
           persist()
         }})
     }
   }
-  edit=editor({uuid,change:changed,render,pickers,lookupMacro:parent,openMacro:id=>{
+  role('macro-undo').onclick=()=>travel('undo')
+  role('macro-redo').onclick=()=>travel('redo')
+  edit=editor({uuid,change:()=>edited(active,false,inputGroup),render,pickers,lookupMacro:parent,openMacro:id=>{
     const target=parent(id)
     if(target?.kind==='macro')select(target,true)
   }})
   custom=actionLibrary({items:()=>library.items,uuid,pickers,select,reveal:edit.reveal,
     path:item=>path(item).join(' / '),triggerName:describeTrigger,
-    async commit(item,apply,affected=[]){
+    async commit(item,apply,affected=[],created){
       if(!await persist()||running(item))return false
       const undo=apply()
       changed(item,true)
@@ -1046,8 +1097,13 @@ export function initMacros(config){
         if(version===target){version=saved;saveError='';saveState()}
         return false
       }
+      if(created)history.record(item,{created})
+      else history.synchronize(item)
       records.delete(item)
-      for(const owner of affected)if(!running(owner))records.delete(owner)
+      for(const owner of affected){
+        history.synchronize(owner)
+        if(!running(owner))records.delete(owner)
+      }
       render()
       return true
     }
