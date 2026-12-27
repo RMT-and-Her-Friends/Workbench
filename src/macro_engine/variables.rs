@@ -98,7 +98,7 @@ impl Action {
     pub(super) fn shared_inputs(&self) -> Vec<String> {
         let mut names = HashSet::new();
         match self {
-            Action::Break | Action::Continue | Action::Try(_) => {}
+            Action::Break | Action::Continue | Action::Try(_) | Action::Target(_) => {}
             Action::Return { value } => collect(value, &mut names),
             Action::Task(task) => collect(&task.task_id, &mut names),
             Action::Call(call) => call.args.values().for_each(|v| collect(v, &mut names)),

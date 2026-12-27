@@ -17,7 +17,7 @@ use windows::{
 };
 use windows_future::AsyncStatus;
 
-const BAD: &str = "请检查 OCR 参数，window_id 和 path 必须且只能指定一项。";
+const BAD: &str = "请检查 OCR 参数，window_id、path 和 desktop=true 必须且只能指定一项。";
 const UNAVAILABLE: &str = "无法启动 Windows OCR，请检查系统 OCR 语言组件。";
 const LANGUAGE: &str = "此 OCR 语言不可用，请先用 list_ocr_languages 查看已安装的语言标记。";
 const FAILED: &str = "Windows OCR 识别失败，请检查图像和语言组件。";
@@ -30,6 +30,7 @@ pub(super) fn catalog() -> Vec<Value> {
     let source = json!({
         "window_id":{"type":"string","minLength":1,"description":"list_windows 返回的编号，与 path 二选一"},
         "path":{"type":"string","minLength":1,"description":"PNG 或 JPEG 本机绝对路径，与 window_id 二选一"},
+        "desktop":rmt_vision_source::desktop_schema(),
         "region":rmt_vision_source::region_schema(),
         "language":{"type":"string","minLength":1,"maxLength":64,"description":"已安装的 OCR 语言标记，省略时使用系统偏好"}
     });
@@ -77,6 +78,8 @@ pub(super) fn catalog() -> Vec<Value> {
 struct Args {
     window_id: Option<String>,
     path: Option<String>,
+    #[serde(default)]
+    desktop: bool,
     region: Option<Region>,
     language: Option<String>,
     text: Option<String>,
@@ -86,14 +89,14 @@ struct Args {
 
 impl Args {
     fn query(&self, name: &str) -> Result<Option<Regex>, String> {
-        if self.window_id.is_some() == self.path.is_some()
-            || self
-                .window_id
-                .as_deref()
-                .or(self.path.as_deref())
-                .is_none_or(|s| s.trim().is_empty())
-        {
-            return Err(BAD.into());
+        match (
+            self.window_id.as_deref(),
+            self.path.as_deref(),
+            self.desktop,
+        ) {
+            (None, None, true) => {}
+            (Some(s), None, false) | (None, Some(s), false) if !s.trim().is_empty() => {}
+            _ => return Err(BAD.into()),
         }
         match name {
             "read_text"
@@ -202,14 +205,10 @@ fn recognize(
     engine: &OcrEngine,
     frame: &mut Frame,
     cancelled: &AtomicBool,
+    started: Instant,
 ) -> Result<OcrResult, String> {
-    let max = OcrEngine::MaxImageDimension().map_err(|_| UNAVAILABLE)?;
-    if frame.width.max(frame.height) > max {
-        return Err(format!("Windows OCR 单边最多 {max} 像素，请缩小识别区域。"));
-    }
     let image = bitmap(frame).map_err(|_| FAILED)?;
     let action = engine.RecognizeAsync(&image).map_err(|_| FAILED)?;
-    let started = Instant::now();
     while action.Status().map_err(|_| FAILED)? == AsyncStatus::Started {
         if cancelled.load(Ordering::Acquire) || started.elapsed() >= Duration::from_secs(25) {
             let _ = action.Cancel();
@@ -254,32 +253,61 @@ pub(super) fn execute(
     let mut frame = rmt_vision_source::load(
         args.window_id.as_deref(),
         args.path.as_deref(),
+        args.desktop,
         args.region,
         cancelled,
     )?;
-    let result = recognize(&engine, &mut frame, cancelled)?;
-    let lines = result.Lines().map_err(|_| FAILED)?;
+    let max = OcrEngine::MaxImageDimension().map_err(|_| UNAVAILABLE)?;
+    let started = Instant::now();
     let mut output = Output::default();
-    for i in 0..lines.Size().map_err(|_| FAILED)? {
-        if cancelled.load(Ordering::Acquire) {
-            return Err("已取消".into());
+    let mut read = |frame: &mut Frame| -> Result<bool, String> {
+        let result = recognize(&engine, frame, cancelled, started)?;
+        let lines = result.Lines().map_err(|_| FAILED)?;
+        for i in 0..lines.Size().map_err(|_| FAILED)? {
+            if cancelled.load(Ordering::Acquire) {
+                return Err("已取消".into());
+            }
+            let line = lines.GetAt(i).map_err(|_| FAILED)?;
+            let row = Row::read(&line, frame).map_err(|_| FAILED)?;
+            output.append(&row, query.as_ref());
+            if output.truncated {
+                break;
+            }
         }
-        let line = lines.GetAt(i).map_err(|_| FAILED)?;
-        let row = Row::read(&line, &frame).map_err(|_| FAILED)?;
-        output.append(&row, query.as_ref());
-        if output.truncated {
-            break;
+        Ok(output.truncated)
+    };
+    if frame.width.max(frame.height) <= max {
+        read(&mut frame)?;
+    } else if args.desktop && max > 0 {
+        // Multi-monitor desktops may exceed the OCR engine's single-bitmap
+        // limit. Keep native pixels and one time/output budget for all tiles.
+        let w = frame.width.div_ceil(frame.width.div_ceil(max));
+        let h = frame.height.div_ceil(frame.height.div_ceil(max));
+        'tiles: for y in (0..frame.height).step_by(h as usize) {
+            for x in (0..frame.width).step_by(w as usize) {
+                let region = Region {
+                    x,
+                    y,
+                    width: w.min(frame.width - x),
+                    height: h.min(frame.height - y),
+                };
+                if read(&mut frame.tile(region, cancelled)?)? {
+                    break 'tiles;
+                }
+            }
         }
+    } else {
+        return Err(format!("Windows OCR 单边最多 {max} 像素，请缩小识别区域。"));
     }
     Ok(output.finish(language, query.is_some()))
 }
 
 #[derive(Clone, Copy)]
 struct Bounds {
-    left: u32,
-    top: u32,
-    right: u32,
-    bottom: u32,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
 }
 impl Bounds {
     fn union(self, other: Self) -> Self {
@@ -334,10 +362,10 @@ impl Row {
             }
             let rect = word.BoundingRect()?;
             let bounds = Bounds {
-                left: frame.x + (rect.X.floor() as u32).min(frame.width - 1),
-                top: frame.y + (rect.Y.floor() as u32).min(frame.height - 1),
-                right: frame.x + ((rect.X + rect.Width).ceil() as u32).min(frame.width),
-                bottom: frame.y + ((rect.Y + rect.Height).ceil() as u32).min(frame.height),
+                left: frame.x + (rect.X.floor() as u32).min(frame.width - 1) as i32,
+                top: frame.y + (rect.Y.floor() as u32).min(frame.height - 1) as i32,
+                right: frame.x + ((rect.X + rect.Width).ceil() as u32).min(frame.width) as i32,
+                bottom: frame.y + ((rect.Y + rect.Height).ceil() as u32).min(frame.height) as i32,
             };
             if bounds.right <= bounds.left || bounds.bottom <= bounds.top {
                 continue;
@@ -383,9 +411,9 @@ impl Row {
                     let len = self.text[word.start..word.end].chars().count() as u32;
                     let left = self.text[word.start..start.max(word.start)].chars().count() as u32;
                     let right = self.text[word.start..end.min(word.end)].chars().count() as u32;
-                    let width = b.right - b.left;
-                    b.right = b.left + (width * right).div_ceil(len);
-                    b.left += width * left / len;
+                    let width = (b.right - b.left) as u32;
+                    b.right = b.left + (width * right).div_ceil(len) as i32;
+                    b.left += (width * left / len) as i32;
                 }
                 b
             })
@@ -453,13 +481,27 @@ mod tests {
         output.append(row, re.as_ref());
         Ok(output.finish("zh-CN".into(), true))
     }
-    fn bounds(x: u32) -> Bounds {
+    fn bounds(x: i32) -> Bounds {
         Bounds {
             left: x,
             right: x + 40,
             top: 10,
             bottom: 30,
         }
+    }
+
+    #[test]
+    fn desktop_read_and_find_preserve_negative_coordinates() {
+        let mut row = Row::default();
+        row.push("ABCD", false, bounds(-100));
+        let result = search(&row, json!({"desktop":true,"text":"bc"})).unwrap();
+        assert_eq!(result["matches"][0]["x"], -90);
+        assert_eq!(result["matches"][0]["center_x"], -80);
+        let mut output = Output::default();
+        output.append(&row, None);
+        assert_eq!(output.finish("en-US".into(), false)["lines"][0]["x"], -100);
+        assert!(search(&row, json!({"desktop":true,"path":"p","text":"bc"})).is_err());
+        assert!(search(&row, json!({"desktop":true,"window_id":"w","text":"bc"})).is_err());
     }
 
     #[test]

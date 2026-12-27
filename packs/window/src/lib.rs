@@ -19,9 +19,9 @@ use windows::{
         Graphics::{
             Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
             Gdi::{
-                BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
-                DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, HBITMAP, HDC, HGDIOBJ,
-                SelectObject,
+                BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC,
+                CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors,
+                GdiFlush, GetDC, HBITMAP, HDC, HGDIOBJ, HMONITOR, ReleaseDC, SRCCOPY, SelectObject,
             },
         },
         Storage::Xps::{PW_CLIENTONLY, PrintWindow},
@@ -421,6 +421,15 @@ pub fn recording_target(id: &str, session: &str, stop: &AtomicBool) -> Result<Ta
     })
 }
 
+/// The macro host already resolved a title or selected a particular foreground
+/// window. Keep the same authenticated client throughout one lookup and click.
+pub fn locate_target(id: &str, session: &str, stop: &AtomicBool) -> Result<Target, String> {
+    with_session_target(id, session, stop, false, |target| {
+        target.check_size()?;
+        Ok(target.clone())
+    })
+}
+
 fn with_session_target<R>(
     id: &str,
     session: &str,
@@ -665,19 +674,7 @@ fn normalize_client(
 
 pub const UNPAINTED_BGRA: [u8; 4] = [UNPAINTED; 4];
 
-/// Borrow the flushed, top-down 32 bit GDI surface while its resources live.
-pub fn capture<R>(
-    t: &Target,
-    cancelled: &AtomicBool,
-    f: impl FnOnce(i32, i32, &[u8]) -> Result<R, String>,
-) -> Result<R, String> {
-    t.check_size()?;
-    let logical = {
-        let _context = PixelContext::set(unsafe { GetWindowDpiAwarenessContext(t.hwnd()) })?;
-        dimensions(t.hwnd())?
-    };
-    let (width, height) = (t.width, t.height);
-    let count = pixel_count(width, height)?;
+fn canvas(width: i32, height: i32, error: &str) -> Result<(Canvas, *mut u8), String> {
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -698,22 +695,39 @@ pub fn capture<R>(
             previous: HGDIOBJ::default(),
         };
         if canvas.dc.is_invalid() {
-            return Err(NO_CAPTURE.into());
+            return Err(error.into());
         }
         canvas.bitmap =
             CreateDIBSection(Some(canvas.dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
-                .map_err(|_| NO_CAPTURE)?;
+                .map_err(|_| error)?;
         if bits.is_null() {
-            return Err(NO_CAPTURE.into());
+            return Err(error.into());
         }
         canvas.previous = SelectObject(canvas.dc, canvas.bitmap.into());
         if canvas.previous.is_invalid() {
-            return Err(NO_CAPTURE.into());
+            return Err(error.into());
         }
-        // A 32-bit top-down DIB has exactly width * 4 bytes per scanline.
-        std::ptr::write_bytes(bits.cast::<u8>(), UNPAINTED, count * 4);
         canvas
     };
+    Ok((canvas, bits.cast()))
+}
+
+/// Borrow the flushed, top-down 32 bit GDI surface while its resources live.
+pub fn capture<R>(
+    t: &Target,
+    cancelled: &AtomicBool,
+    f: impl FnOnce(i32, i32, &[u8]) -> Result<R, String>,
+) -> Result<R, String> {
+    t.check_size()?;
+    let logical = {
+        let _context = PixelContext::set(unsafe { GetWindowDpiAwarenessContext(t.hwnd()) })?;
+        dimensions(t.hwnd())?
+    };
+    let (width, height) = (t.width, t.height);
+    let count = pixel_count(width, height)?;
+    let (canvas, bits) = canvas(width, height, NO_CAPTURE)?;
+    // A 32-bit top-down DIB has exactly width * 4 bytes per scanline.
+    unsafe { std::ptr::write_bytes(bits, UNPAINTED, count * 4) };
     t.verify()?;
     t.check_size()?;
     check(cancelled)?;
@@ -738,9 +752,137 @@ pub fn capture<R>(
     check(cancelled)?;
     f(width, height, pixels)
 }
+
+const DESKTOP_FAILED: &str = "无法获取当前桌面画面。";
+
+fn desktop_area(
+    (left, top, width, height): (i32, i32, i32, i32),
+    region: Option<(u32, u32, u32, u32)>,
+) -> Result<(i32, i32, i32, i32), String> {
+    if width <= 0 || height <= 0 {
+        return Err(DESKTOP_FAILED.into());
+    }
+    let (x, y, w, h) = region.unwrap_or((0, 0, width as u32, height as u32));
+    if w == 0
+        || h == 0
+        || w > (width as u32).saturating_sub(x)
+        || h > (height as u32).saturating_sub(y)
+    {
+        return Err("识别区域为空或超出了目标范围。".into());
+    }
+    // Allow a pair of 4K displays and an 8K desktop. Bound DIB and search allocations.
+    if w.max(h) > 32_767 || u64::from(w) * u64::from(h) > 33_554_432 {
+        return Err("桌面截图过大，请缩小识别区域。".into());
+    }
+    Ok((left + x as i32, top + y as i32, w as i32, h as i32))
+}
+
+unsafe extern "system" fn monitor_rect(_: HMONITOR, _: HDC, rect: *mut RECT, data: LPARAM) -> BOOL {
+    // EnumDisplayMonitors calls back synchronously with this thread's vector.
+    unsafe { (*(data.0 as *mut Vec<RECT>)).push(*rect) };
+    BOOL(1)
+}
+
+/// Only called for an explicit desktop source. Leave gaps between monitors
+/// transparent so a search for black cannot match invisible desktop space.
+pub fn capture_desktop<R>(
+    region: Option<(u32, u32, u32, u32)>,
+    cancelled: &AtomicBool,
+    f: impl FnOnce(i32, i32, u32, u32, Vec<u8>) -> R,
+) -> Result<R, String> {
+    check(cancelled)?;
+    let _context = PixelContext::enter()?;
+    let bounds = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    let (x, y, w, h) = desktop_area(bounds, region)?;
+    let mut monitors = Vec::<RECT>::new();
+    let (surface, bits) = canvas(w, h, DESKTOP_FAILED)?;
+    let bytes = (w * h * 4) as usize;
+    unsafe {
+        if !EnumDisplayMonitors(
+            None,
+            None,
+            Some(monitor_rect),
+            LPARAM(std::ptr::from_mut(&mut monitors) as isize),
+        )
+        .as_bool()
+            || monitors.is_empty()
+        {
+            return Err(DESKTOP_FAILED.into());
+        }
+        check(cancelled)?;
+        // Areas outside any monitor might not be written by the display driver.
+        std::ptr::write_bytes(bits, 0, bytes);
+        let screen = GetDC(None);
+        if screen.is_invalid() {
+            return Err(DESKTOP_FAILED.into());
+        }
+        let copied = BitBlt(
+            surface.dc,
+            0,
+            0,
+            w,
+            h,
+            Some(screen),
+            x,
+            y,
+            SRCCOPY | CAPTUREBLT,
+        );
+        let flushed = GdiFlush().as_bool();
+        ReleaseDC(None, screen);
+        if copied.is_err() || !flushed {
+            return Err(DESKTOP_FAILED.into());
+        }
+    }
+    check(cancelled)?;
+    let pixels = unsafe { std::slice::from_raw_parts(bits, bytes) };
+    let mut rgba = vec![0; bytes];
+    for rect in monitors {
+        let left = rect.left.max(x);
+        let right = rect.right.min(x + w);
+        if left >= right {
+            continue;
+        }
+        for row in rect.top.max(y)..rect.bottom.min(y + h) {
+            check(cancelled)?;
+            let begin = (((row - y) * w + left - x) * 4) as usize;
+            let end = begin + ((right - left) * 4) as usize;
+            for (dst, &[b, g, r, _]) in rgba[begin..end]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(pixels[begin..end].as_chunks::<4>().0)
+            {
+                *dst = [r, g, b, 255];
+            }
+        }
+    }
+    Ok(f(x, y, w as u32, h as u32, rgba))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_region_uses_virtual_origin_and_rejects_overflow() {
+        let screens = (-3840, -120, 7680, 2280);
+        assert_eq!(desktop_area(screens, None).unwrap(), screens);
+        assert_eq!(
+            desktop_area(screens, Some((20, 10, 100, 80))).unwrap(),
+            (-3820, -110, 100, 80)
+        );
+        assert!(desktop_area(screens, Some((u32::MAX, 0, 1, 1))).is_err());
+        assert!(desktop_area(screens, Some((7680, 0, 1, 1))).is_err());
+        assert!(desktop_area(screens, Some((0, 0, 1, 0))).is_err());
+        assert!(desktop_area((0, 0, 8192, 8192), None).is_err());
+        assert!(capture_desktop(None, &AtomicBool::new(true), |_, _, _, _, _| ()).is_err());
+    }
     #[test]
     fn invalid_handles_and_identifiers_are_rejected() {
         let cancel = AtomicBool::new(false);

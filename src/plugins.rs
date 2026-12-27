@@ -410,6 +410,72 @@ impl Plugin {
 }
 
 impl Catalog {
+    /// Compare published catalogs only. A failed save must not look like a
+    /// successful trust change. Warnings can contain paths and manifest text.
+    pub(crate) fn log_changes(&self, previous: &Self, trace: &str) {
+        use crate::journal::record;
+        let mut before: BTreeMap<_, _> = previous
+            .plugins
+            .iter()
+            .map(|p| (p.name.as_str(), p))
+            .collect();
+        for plugin in &self.plugins {
+            let event = match before.remove(plugin.name.as_str()) {
+                None if plugin.enabled => Some("已加载插件"),
+                None => Some("发现未启用的插件"),
+                Some(old) if old.enabled != plugin.enabled => Some(if plugin.enabled {
+                    "已启用插件"
+                } else {
+                    "已停用插件"
+                }),
+                Some(old) if old.stamp != plugin.stamp => Some("插件清单已更新"),
+                _ => None,
+            };
+            if let Some(message) = event {
+                record(
+                    "plugin",
+                    "info",
+                    trace,
+                    message,
+                    json!({"plugin":plugin.name,
+                    "bundled":plugin.bundled,"enabled":plugin.enabled,
+                    "services":plugin.launches.len(),"skills":plugin.skills.len()}),
+                );
+            }
+            if !plugin.warnings.is_empty() {
+                record(
+                    "plugin",
+                    "warn",
+                    trace,
+                    "插件配置有警告，请查看插件详情",
+                    json!({"plugin":plugin.name,"warnings":plugin.warnings.len()}),
+                );
+            }
+        }
+        for plugin in before.values() {
+            record(
+                "plugin",
+                "info",
+                trace,
+                "插件已从列表移除",
+                json!({"plugin":plugin.name}),
+            );
+        }
+        record(
+            "plugin",
+            if self.warnings.is_empty() {
+                "debug"
+            } else {
+                "warn"
+            },
+            trace,
+            "插件扫描完成",
+            json!({"count":self.plugins.len(),
+                "enabled":self.plugins.iter().filter(|p| p.enabled).count(),
+                "warnings":self.warnings.len()}),
+        );
+    }
+
     pub fn load(home: &Path, bundled: &Path, change: Option<Change>) -> Result<Self, String> {
         let home = dunce::canonicalize(home).map_err(|_| UNSAFE)?;
         let dir = home.join("plugins");

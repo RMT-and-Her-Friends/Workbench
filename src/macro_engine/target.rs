@@ -1,0 +1,679 @@
+//! A single ordered lookup followed by at most one action. Only an explicit
+//! miss may advance the chain. Preview and execution share the same resolver.
+use super::{
+    Action, Engine, Entry, Fault, Map, Node, Run, Step, Value, ai_tools, check_values, json,
+    marker, select_window,
+};
+use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
+
+#[derive(Serialize, Deserialize, PartialEq, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum Scope {
+    Desktop,
+    Foreground,
+    Window,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Method {
+    Control,
+    Image,
+    Text,
+    Color,
+    Plugin,
+    Point,
+    Relative,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Locator {
+    #[serde(rename = "type")]
+    method: Method,
+    args: Map<String, Value>,
+    plugin: Option<String>,
+    server: Option<String>,
+    raw_name: Option<String>,
+    definition: Option<String>,
+    #[serde(default)]
+    drafts: Map<String, Value>,
+    #[serde(skip)]
+    detector: Option<usize>,
+    #[serde(skip)]
+    action: Option<usize>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Target {
+    scope: Scope,
+    window_title: Option<String>,
+    locators: Vec<Locator>,
+    #[serde(default)]
+    timeout_ms: u64,
+    // Never accept execution mode or resolved slots from the library or worker.
+    #[serde(skip)]
+    preview: bool,
+}
+
+impl Engine {
+    pub fn preview_target(input: &Value, entries: Vec<Entry>) -> Result<Self, String> {
+        let mut target: Target =
+            serde_json::from_value(input.clone()).map_err(|_| "请检查定位方式及参数。")?;
+        target.preview = true;
+        let list = entries.iter().position(|e| {
+            e.spec["group"] == "desktop"
+                && e.spec["name"] == "list_windows"
+                && e.spec["readOnly"] == true
+                && e.spec["blocked"] != true
+        });
+        target.validate(&entries, list)?;
+        let node = Node {
+            id: "locate".to_owned(),
+            caught: false,
+            action: Action::Target(target),
+            disabled: false,
+            breakpoint: false,
+            shared_inputs: vec![],
+            drafts: Map::new(),
+            failure: None,
+        };
+        Ok(Self::prepared(vec![node], entries, list, None))
+    }
+}
+
+fn builtin(entries: &[Entry], server: &str, raw: &str, read: bool) -> Result<usize, String> {
+    let plugin = format!("rmt-{server}");
+    entries
+        .iter()
+        .position(|e| {
+            let s = &e.spec;
+            s["plugin"] == plugin
+                && s["server"] == server
+                && s["group"] == server
+                && s["rawName"] == raw
+                && s["blocked"] != true
+                && s.get("flow").is_none()
+                && (!read || s["readOnly"] == true)
+        })
+        .ok_or_else(|| format!("定位所需的 {raw} 不可用，请检查插件和授权。"))
+}
+
+type Point = (i32, i32);
+fn integer(v: &Value) -> Result<i32, String> {
+    v.as_i64()
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or_else(|| "定位坐标无效。".into())
+}
+
+impl Locator {
+    fn fixed(&self) -> bool {
+        matches!(self.method, Method::Point | Method::Relative)
+    }
+
+    fn params(&self, window: Option<&str>) -> Map<String, Value> {
+        let mut args = self.args.clone();
+        if self.method == Method::Plugin {
+            return args;
+        }
+        if self.method == Method::Color {
+            let color = args.remove("color");
+            args.insert("points".into(), json!([{"dx":0,"dy":0,"color":color}]));
+            args.insert("tolerance".into(), json!(0));
+        }
+        if matches!(self.method, Method::Color | Method::Image) {
+            args.insert("max_results".into(), json!(2));
+        }
+        if let Some(id) = window {
+            args.insert("window_id".into(), json!(id));
+        } else {
+            args.insert("desktop".into(), json!(true));
+        }
+        args
+    }
+
+    fn prepare(&mut self, entries: &[Entry], desktop: bool, preview: bool) -> Result<(), String> {
+        let bad = "请检查定位方式和参数。";
+        if !self.drafts.is_empty() {
+            return Err(bad.into());
+        }
+        let only = |names: &[&str]| self.args.keys().all(|k| names.contains(&k.as_str()));
+        let text = |key: &str| {
+            self.args
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|v| !v.trim().is_empty())
+        };
+        let method = self.method;
+        self.detector = match method {
+            Method::Point | Method::Relative if only(&["x", "y"]) && self.args.len() == 2 => {
+                for v in self.args.values() {
+                    if method == Method::Relative {
+                        if !v.as_f64().is_some_and(|p| (0.0..=100.0).contains(&p)) {
+                            return Err("相对坐标应在 0% 到 100% 之间。".into());
+                        }
+                    } else if integer(v)? < 0 && !desktop {
+                        return Err("窗口坐标不能为负数。".into());
+                    }
+                }
+                None
+            }
+            Method::Control
+                if !desktop
+                    && only(&[
+                        "automation_id",
+                        "name",
+                        "control_type",
+                        "parent_name",
+                        "parent_id",
+                    ])
+                    && (text("name") || text("automation_id")) =>
+            {
+                Some(builtin(entries, "uia", "find_control", true)?)
+            }
+            Method::Image if only(&["template_path"]) && text("template_path") => {
+                Some(builtin(entries, "vision", "find_image", true)?)
+            }
+            Method::Text if only(&["text"]) && text("text") => {
+                Some(builtin(entries, "ocr", "find_text", true)?)
+            }
+            Method::Color
+                if only(&["color"])
+                    && self
+                        .args
+                        .get("color")
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.strip_prefix('#'))
+                        .is_some_and(|s| {
+                            s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit())
+                        }) =>
+            {
+                Some(builtin(entries, "vision", "find_color_pattern", true)?)
+            }
+            Method::Plugin => {
+                let space = if desktop { "screen" } else { "client" };
+                Some(
+                    entries
+                        .iter()
+                        .position(|e| {
+                            let s = &e.spec;
+                            s["group"] == "external"
+                                && s["readOnly"] == true
+                                && s["localOnly"] == true
+                                && s["blocked"] != true
+                                && s["macro"]["macro"] == true
+                                && s["macro"]["locator"]["space"] == space
+                                && s.get("flow").is_none()
+                                && [&s["plugin"], &s["server"], &s["rawName"], &s["definition"]]
+                                    .into_iter()
+                                    .zip([
+                                        &self.plugin,
+                                        &self.server,
+                                        &self.raw_name,
+                                        &self.definition,
+                                    ])
+                                    .all(|(actual, expected)| {
+                                        expected.as_ref().is_some_and(|v| actual == v)
+                                    })
+                        })
+                        .ok_or("定位插件不可用或定义已改变，请重新选择。")?,
+                )
+            }
+            _ => return Err(bad.into()),
+        };
+        if let Some(index) = self.detector {
+            let schema = &entries[index].spec["parameters"];
+            let args = self.params((!desktop).then_some("window"));
+            ai_tools::check_fields(schema, &args, None).map_err(|_| bad)?;
+            check_values(schema, &args, false)?;
+        }
+        if !preview {
+            self.action = Some(if method == Method::Control {
+                builtin(entries, "uia", "invoke_control", false)?
+            } else {
+                builtin(
+                    entries,
+                    "input",
+                    if desktop {
+                        "screen_mouse"
+                    } else {
+                        "click_window"
+                    },
+                    false,
+                )?
+            });
+        }
+        Ok(())
+    }
+
+    fn label(&self) -> &'static str {
+        match self.method {
+            Method::Control => "控件",
+            Method::Image => "图片",
+            Method::Text => "文字",
+            Method::Color => "颜色",
+            Method::Point => "坐标",
+            Method::Relative => "相对坐标",
+            Method::Plugin => "插件",
+        }
+    }
+}
+
+// Client coordinates are relative to (0,0). Desktop coordinates include the
+// actual virtual-screen origin, which may be negative on either axis.
+#[derive(Clone, Copy)]
+struct Area {
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+}
+impl Area {
+    fn resolve(&self, l: &Locator) -> Result<Point, String> {
+        let axis = |key: &str, start: i32, size: i32| -> Result<i32, String> {
+            let value = &l.args[key];
+            if l.method == Method::Relative {
+                Ok(start
+                    + ((size - 1) as f64 * value.as_f64().ok_or("百分比无效。")? / 100.).round()
+                        as i32)
+            } else {
+                integer(value)
+            }
+        };
+        Ok((
+            axis("x", self.left, self.width)?,
+            axis("y", self.top, self.height)?,
+        ))
+    }
+    fn check(&self, (x, y): Point) -> Result<(), String> {
+        if (0..self.width).contains(&x.saturating_sub(self.left))
+            && (0..self.height).contains(&y.saturating_sub(self.top))
+        {
+            Ok(())
+        } else {
+            Err("定位结果超出目标范围。".into())
+        }
+    }
+}
+
+fn matched(method: Method, value: &Value) -> Result<Option<Point>, String> {
+    let invalid = "定位工具没有返回有效的匹配结果。";
+    if value["truncated"] == true {
+        return Err("结果已截断，无法确认唯一目标。".into());
+    }
+    match value["found"].as_bool() {
+        Some(false) if value["matches"].as_array().is_none_or(Vec::is_empty) => return Ok(None),
+        Some(true) => {}
+        _ => return Err(invalid.into()),
+    }
+    if method == Method::Control {
+        if value["enabled"] != true || value["offscreen"] != false || value["can_invoke"] != true {
+            return Err("已找到控件，但该控件不可见、已禁用或无法调用。".into());
+        }
+        let bounds = &value["bounds"];
+        let middle = |a: &str, b: &str| -> Result<i32, String> {
+            let (a, b) = (integer(&bounds[a])?, integer(&bounds[b])?);
+            if b <= a {
+                return Err(invalid.into());
+            }
+            Ok(a.midpoint(b))
+        };
+        return Ok(Some((middle("left", "right")?, middle("top", "bottom")?)));
+    }
+    let hit = if method == Method::Plugin && value.get("matches").is_none() {
+        value
+    } else {
+        match value["matches"].as_array().ok_or(invalid)?.as_slice() {
+            [hit] => hit,
+            [] => return Err(invalid.into()),
+            _ => return Err("找到多个匹配位置，请换用更明确的定位方式。".into()),
+        }
+    };
+    Ok(Some((
+        integer(&hit["center_x"])?,
+        integer(&hit["center_y"])?,
+    )))
+}
+
+#[cfg(windows)]
+fn geometry(window: Option<&str>, run: &Run<'_>) -> Result<(Area, Point), String> {
+    use windows::Win32::{
+        Foundation::{POINT, RECT},
+        Graphics::Gdi::ClientToScreen,
+        UI::WindowsAndMessaging::{
+            GetClientRect, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        },
+    };
+    let _dpi = rmt_window::PixelContext::enter()?;
+    if let Some(id) = window {
+        let target = rmt_window::locate_target(id, crate::mcp::window_session()?, run.stop)?;
+        let mut rect = RECT::default();
+        let mut origin = POINT::default();
+        unsafe {
+            GetClientRect(target.hwnd(), &mut rect).map_err(|_| "无法读取客户区。")?;
+            if !ClientToScreen(target.hwnd(), &mut origin).as_bool() {
+                return Err("无法确定窗口位置。".into());
+            }
+        }
+        Ok((
+            Area {
+                left: 0,
+                top: 0,
+                width: rect.right,
+                height: rect.bottom,
+            },
+            (origin.x, origin.y),
+        ))
+    } else {
+        let area = unsafe {
+            Area {
+                left: GetSystemMetrics(SM_XVIRTUALSCREEN),
+                top: GetSystemMetrics(SM_YVIRTUALSCREEN),
+                width: GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                height: GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            }
+        };
+        Ok((area, (0, 0)))
+    }
+}
+
+#[cfg(not(windows))]
+fn geometry(_: Option<&str>, _: &Run<'_>) -> Result<(Area, Point), String> {
+    Err("定位点击仅支持 Windows。".into())
+}
+
+impl Target {
+    pub(super) fn validate(
+        &mut self,
+        entries: &[Entry],
+        list: Option<usize>,
+    ) -> Result<(), String> {
+        if self.scope == Scope::Window
+            && (self
+                .window_title
+                .as_deref()
+                .is_none_or(|v| v.trim().is_empty())
+                || list.is_none())
+        {
+            return Err("请填写目标窗口标题并启用列出窗口工具。".into());
+        }
+        if self.locators.is_empty() || self.timeout_ms > 60000 {
+            return Err("请检查定位方式和等待时间。".into());
+        }
+        let len = self.locators.len();
+        for (i, locator) in self.locators.iter_mut().enumerate() {
+            if locator.fixed() && i + 1 != len {
+                return Err("坐标仅能作为最后一种定位方式。".into());
+            }
+            locator.prepare(entries, self.scope == Scope::Desktop, self.preview)?;
+        }
+        Ok(())
+    }
+
+    fn bind(
+        &self,
+        run: &mut Run<'_>,
+        emit: &dyn Fn(Value) -> bool,
+    ) -> Result<Option<String>, Fault> {
+        match self.scope {
+            Scope::Desktop => Ok(None),
+            Scope::Foreground => Ok(Some(run.tools.foreground_window()?)),
+            Scope::Window => {
+                let values = run.call(
+                    run.list.ok_or("无法列出窗口。")?,
+                    Ok(Map::new()),
+                    None,
+                    0,
+                    None,
+                    &|mut event| {
+                        if let Some(obj) = event.as_object_mut() {
+                            obj.remove("windows");
+                            obj.remove("result");
+                        }
+                        emit(event)
+                    },
+                )?;
+                let selected = select_window(
+                    &values,
+                    self.window_title.as_deref().ok_or("请先选择窗口。")?,
+                )?;
+                Ok(Some(selected.as_str().ok_or("没有窗口编号。")?.to_owned()))
+            }
+        }
+    }
+
+    fn locate(
+        &self,
+        run: &mut Run<'_>,
+        window: Option<&str>,
+        area: &Area,
+        emit: &dyn Fn(Value) -> bool,
+    ) -> Result<(usize, Point), Fault> {
+        let start = Instant::now();
+        let budget = Duration::from_millis(self.timeout_ms);
+        loop {
+            for (i, l) in self.locators.iter().enumerate() {
+                run.tools.check()?;
+                if let Some(slot) = l.detector {
+                    let result = run.call(slot, Ok(l.params(window)), None, 0, None, emit)?;
+                    if let Some(point) = matched(l.method, &result)? {
+                        return Ok((i, point));
+                    }
+                } else if i == 0 || start.elapsed() >= budget {
+                    return Ok((i, area.resolve(l)?));
+                }
+            }
+            if start.elapsed() >= budget {
+                return Err("没有找到匹配的目标，未点击。".into());
+            }
+            let next = (start.elapsed() + Duration::from_millis(500)).min(budget);
+            while let Some(left) = next.checked_sub(start.elapsed()) {
+                run.tools.check()?;
+                std::thread::sleep(left.min(Duration::from_millis(15)));
+            }
+        }
+    }
+
+    pub(super) fn execute(
+        &self,
+        run: &mut Run<'_>,
+        emit: &dyn Fn(Value) -> bool,
+    ) -> Result<Value, Fault> {
+        let result = self.resolve_and_act(run, emit);
+        if let Err(fault) = &result
+            && !fault.fatal
+        {
+            run.seq += 1;
+            Step::new(run.seq, 1, "locate", emit).show("error", &fault.message)?;
+        }
+        result
+    }
+
+    fn resolve_and_act(
+        &self,
+        run: &mut Run<'_>,
+        emit: &dyn Fn(Value) -> bool,
+    ) -> Result<Value, Fault> {
+        let id = self.bind(run, emit)?;
+        let window = id.as_deref();
+        let (area, _) = geometry(window, run)?;
+        let (index, point) = self.locate(run, window, &area, emit)?;
+        run.tools.check()?;
+        area.check(point)?;
+        let l = &self.locators[index];
+        let (x, y) = point;
+        let label = format!(
+            "{}{} · ({x}, {y})",
+            if index == 0 {
+                String::new()
+            } else {
+                format!("备用 {index} · ")
+            },
+            l.label()
+        );
+        run.seq += 1;
+        let step = Step::new(run.seq, 1, "locate", emit);
+        if self.preview {
+            let (_, offset) = geometry(window, run)?;
+            marker::highlight(x.saturating_add(offset.0), y.saturating_add(offset.1))?;
+            step.emit("success", &label, json!({"located":label}))?;
+        } else {
+            step.show("success", &label)?;
+            let args = if l.method == Method::Control {
+                l.params(window)
+            } else if let Some(id) = window {
+                Map::from_iter([
+                    ("window_id".into(), json!(id)),
+                    ("x".into(), json!(x)),
+                    ("y".into(), json!(y)),
+                    ("mode".into(), json!("foreground")),
+                ])
+            } else {
+                Map::from_iter([
+                    ("action".into(), json!("click")),
+                    ("x".into(), json!(x)),
+                    ("y".into(), json!(y)),
+                ])
+            };
+            run.call(
+                l.action.ok_or("点击工具不可用。")?,
+                Ok(args),
+                None,
+                0,
+                None,
+                emit,
+            )?;
+        }
+        Ok(Value::Null)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tool_executor::Grants;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    };
+
+    const DESKTOP: Area = Area {
+        left: -1200,
+        top: -50,
+        width: 3200,
+        height: 1400,
+    };
+
+    fn point(x: f64, y: f64) -> Value {
+        json!({"type":"relative","args":{"x":x,"y":y}})
+    }
+    fn extension() -> Value {
+        json!({"type":"plugin","plugin":"demo","server":"demo/test","rawName":"seek",
+            "definition":"v1","args":{"key":"icon"}})
+    }
+    fn entry(f: impl Fn() -> Value + Send + Sync + 'static) -> Entry {
+        Entry {
+            spec: json!({"name":"demo_seek","plugin":"demo","server":"demo/test","group":"external","rawName":"seek","definition":"v1",
+            "readOnly":true,"localOnly":true,"macro":{"macro":true,"locator":{"space":"screen"}},"parameters":{"type":"object"}}),
+            remember: None,
+            invoke: Arc::new(move |args, _| {
+                assert_eq!(json!(args), json!({"key":"icon"}));
+                Ok(f())
+            }),
+        }
+    }
+    fn test_preview(engine: Engine) -> Result<(usize, Point), Fault> {
+        let grants = Grants::default();
+        let mut run = engine.session(&|_| true, &grants, &engine.cancelled);
+        let Action::Target(t) = &engine.nodes[0].action else {
+            unreachable!()
+        };
+        assert!(t.locators.iter().all(|l| l.action.is_none()));
+        t.locate(&mut run, None, &DESKTOP, &|_| true)
+    }
+    #[test]
+    fn percentages_include_the_first_and_last_pixel_on_negative_screens() {
+        for (p, expected) in [(0., (-1200, -50)), (50., (400, 650)), (100., (1999, 1349))] {
+            let t = json!({"scope":"desktop","locators":[point(p,p)]});
+            assert_eq!(
+                test_preview(Engine::preview_target(&t, vec![]).unwrap()).unwrap(),
+                (0, expected)
+            );
+        }
+        assert!(DESKTOP.check((-1201, 0)).is_err());
+        assert!(DESKTOP.check((2000, 0)).is_err());
+    }
+    #[test]
+    fn only_explicit_misses_allow_fallback() {
+        let t = json!({"scope":"desktop","locators":[extension(),point(50.,50.)]});
+        let result = |value: Value| {
+            test_preview(Engine::preview_target(&t, vec![entry(move || value.clone())]).unwrap())
+        };
+        assert_eq!(result(json!({"found":false})).unwrap(), (1, (400, 650)));
+        assert_eq!(
+            result(json!({"found":true,"center_x":-30,"center_y":7})).unwrap(),
+            (0, (-30, 7))
+        );
+        for invalid in [
+            json!({}),
+            json!({"found":true}),
+            json!({"found":true,"matches":[{},{}]}),
+            json!({"found":false,"truncated":true}),
+            json!({"found":false,"matches":[{}]}),
+        ] {
+            assert!(result(invalid).is_err());
+        }
+    }
+    #[test]
+    fn waiting_rechecks_before_using_a_fixed_point() {
+        let count = AtomicU32::new(0);
+        let tool = entry(move || {
+            if count.fetch_add(1, Ordering::Relaxed) == 0 {
+                json!({"found":false})
+            } else {
+                json!({"found":true,"center_x":42,"center_y":20})
+            }
+        });
+        let t = json!({"scope":"desktop","timeoutMs":750,"locators":[extension(),point(50.,50.)]});
+        assert_eq!(
+            test_preview(Engine::preview_target(&t, vec![tool]).unwrap()).unwrap(),
+            (0, (42, 20))
+        );
+    }
+    #[test]
+    fn require_declared_local_read_only_locator_and_correct_coordinates() {
+        let t = json!({"scope":"desktop","locators":[extension()]});
+        for (path, bad) in [
+            ("/readOnly", json!(false)),
+            ("/localOnly", json!(false)),
+            ("/definition", json!("v2")),
+            ("/macro/locator/space", json!("client")),
+            ("/macro/macro", json!(false)),
+        ] {
+            let mut e = entry(|| panic!());
+            *e.spec.pointer_mut(path).unwrap() = bad;
+            assert!(Engine::preview_target(&t, vec![e]).is_err());
+        }
+        for rows in [
+            vec![point(-1., 0.)],
+            vec![point(10., 0.), extension()],
+            vec![point(1., 101.)],
+            vec![],
+        ] {
+            assert!(
+                Engine::preview_target(&json!({"scope":"desktop","locators":rows}), vec![])
+                    .is_err()
+            );
+        }
+    }
+    #[test]
+    fn library_cannot_select_preview_mode_or_forge_a_write_slot() {
+        let input = json!({"scope":"desktop","kind":"target","id":"a","preview":true,"locators":[
+            {"type":"point","args":{"x":1,"y":2},"action":0}]});
+        assert!(Engine::new(&json!([input]), vec![entry(|| panic!())]).is_err());
+        assert!(Engine::preview_target(&input, vec![]).is_ok());
+    }
+}

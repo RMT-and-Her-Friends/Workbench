@@ -41,7 +41,30 @@ static class UiaReceiver {
       Title = args[0], Content = panel, Width = 340, SizeToContent = SizeToContent.Height,
       ShowActivated = false, WindowStartupLocation = WindowStartupLocation.CenterScreen
     };
-    window.ContentRendered += delegate { Console.WriteLine("READY"); };
+    window.ContentRendered += delegate {
+      if(args.Length>2){
+        // Exact device pixels, independent of WebView zoom and occlusion.
+        var tile = new System.Drawing.Bitmap(32,32);
+        var colors = new [] {0x00be80,0x132643,0xff7fc0};
+        for(int y=0;y<32;y++) for(int x=0;x<32;x++)
+          tile.SetPixel(x,y,System.Drawing.Color.FromArgb(255,System.Drawing.Color.FromArgb(colors[(x/4+8*(y/4))%3])));
+        tile.SetPixel(16,16,System.Drawing.Color.FromArgb(175,6,115));
+        tile.Save(args[2],System.Drawing.Imaging.ImageFormat.Png);
+        var board = new System.Windows.Forms.Form {
+          FormBorderStyle=System.Windows.Forms.FormBorderStyle.None, ShowInTaskbar=false,
+          StartPosition=System.Windows.Forms.FormStartPosition.Manual,
+          Bounds=new System.Drawing.Rectangle(80,120,350,88), TopMost=true,
+          BackColor=System.Drawing.Color.White,
+          BackgroundImage=tile, BackgroundImageLayout=System.Windows.Forms.ImageLayout.None
+        };
+        board.Controls.Add(new System.Windows.Forms.Label {
+          Text="67235948", Left=45, Top=10, Width=290, Height=70,
+          Font=new System.Drawing.Font("Arial",40), ForeColor=System.Drawing.Color.Black
+        });
+        board.Show();
+      }
+      Console.WriteLine("READY");
+    };
     var timer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(2) };
     timer.Tick += delegate { window.Close(); };
     timer.Start();

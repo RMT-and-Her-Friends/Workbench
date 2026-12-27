@@ -242,7 +242,9 @@ impl Invocation {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Frame {
-    macro_id: String,
+    pub(super) macro_id: String,
+    #[serde(skip)]
+    pub(super) caught: bool,
     name: String,
     call_id: String,
     #[serde(skip)]
@@ -284,6 +286,7 @@ impl Run<'_> {
                 self.seq += 1;
                 let frame = Frame {
                     macro_id: call.macro_id.clone(),
+                    caught: node.caught,
                     name: child.name.clone(),
                     call_id: node.id.clone(),
                     seq: self.seq,

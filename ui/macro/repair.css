@@ -1,0 +1,18 @@
+.mc-steps[data-repairing] .mc-actions,.mc-card:has(>.mc-repair)>.mc-body {display:none}
+.mc-repair {border-top:1px solid var(--line);padding:12px 15px;user-select:text;container-type:inline-size;font-size:13px;line-height:1.6;overflow-wrap:anywhere;color:var(--text)}
+.mc-card:has(>.mc-repair) {border-color:#d68a84}
+.mc-repair .mr-fault {color:#ed9c93;max-height:95px;overflow:auto;white-space:pre-wrap}
+.mc-repair small,.mc-repair summary {font-size:12px;color:var(--muted)}
+.mc-repair summary {cursor:pointer}
+.mc-repair .mr-buttons {display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:8px}
+.mc-repair button {font-size:12px;height:29px;border:1px solid var(--line);border-radius:7px}
+.mc-repair .mr-buttons button[aria-expanded=true] {color:var(--accent);border-color:var(--accent)}
+.mc-repair :is(.mt-editor,.mr-analysis) {margin-top:12px;border-top:1px solid var(--line);padding-top:12px}
+.mc-repair .mt-editor button:not(.mf-pick,[data-role=target-test]) {border-color:transparent}
+.mc-repair pre {white-space:pre-wrap;overflow:auto;max-height:120px;font-size:12px}
+.mc-repair img {display:block;max-width:100%;max-height:220px;object-fit:contain;margin-block:8px}
+.mc-repair .mr-suggestion {display:flex;align-items:center;gap:10px;margin-top:8px}
+.mr-suggestion button {flex:none;color:var(--accent)}
+.mc-repair .mr-feedback:not(:empty) {margin-top:8px;color:var(--soft)}
+.mc-repair .mr-analysis details {margin-top:8px}
+.mc-steps[inert] .mc-repair {display:none}

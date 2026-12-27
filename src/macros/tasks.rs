@@ -286,7 +286,7 @@ pub(crate) struct Context {
     pool: Arc<Pool>,
     program: Arc<Program>,
     id: String,
-    name: String,
+    pub(super) name: String,
     ancestors: Vec<String>,
 }
 
@@ -379,14 +379,16 @@ impl Context {
             return Err(CANCELLED.into());
         }
         engine.tasks = Some(child.clone());
+        let log = super::log::RunLog::new(&id, macro_id, &name, "task", Some(&self.id));
+        let task_log = log.clone();
         if thread::Builder::new()
             .name("macro-task".into())
             .spawn(move || {
-                let result = super::execute(engine, &child.id, false, None, &child.program.emit);
+                let result = super::execute(engine, &task_log, false, None, &child.program.emit);
                 let outcome = child.pool.finish(&child.id, result);
                 super::done(
                     &child.program.emit,
-                    &child.id,
+                    &task_log,
                     &outcome.result,
                     outcome.stopped,
                     started,
@@ -396,7 +398,7 @@ impl Context {
         {
             let message = "无法启动异步任务。".to_owned();
             let outcome = self.pool.finish(&id, Err(message.clone()));
-            super::done(emit, &id, &outcome.result, outcome.stopped, started);
+            super::done(emit, &log, &outcome.result, outcome.stopped, started);
             return Err(message);
         }
         Ok(Value::String(id))

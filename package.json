@@ -11,6 +11,7 @@
     "test:tools:e2e": "node conformance/ai-tools-windows.mjs",
     "test:mcp": "node conformance/mcp-interop.mjs",
     "test:mcp:e2e": "node conformance/mcp-windows.mjs",
+    "test:journal:e2e": "node conformance/journal-windows.mjs",
     "test:plugins:e2e": "node conformance/plugins-windows.mjs",
     "test:parallel:e2e": "node conformance/parallel-macros-windows.mjs",
     "test:flows:e2e": "node conformance/flows-windows.mjs",

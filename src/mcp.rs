@@ -2,10 +2,13 @@
 #[cfg(test)]
 mod instance_tests;
 mod instances;
+mod logging;
+use crate::journal;
 use crate::permissions::{self, Book};
 use crate::plugins::{self, Catalog, Change, Instance, ServicePolicy};
 pub(crate) use instances::Monitor;
 use instances::{Binding, Endpoint, InstanceData, ManagedChild};
+use logging::{SessionLog, label};
 use rmcp::{
     ClientHandler, RoleClient, ServiceExt,
     model::{CallToolRequestParams, CallToolResult, PaginatedRequestParams, Tool},
@@ -35,7 +38,7 @@ use tokio::{
 const STARTUP: Duration = Duration::from_secs(6);
 const SHUTDOWN: Duration = Duration::from_secs(10);
 const CALL_LIMIT: Duration = Duration::from_secs(35);
-const CHANGED: &str = "工具定义已变更，请刷新并重新确认。";
+pub(crate) const CHANGED: &str = "工具定义已变更，请刷新并重新确认。";
 const DISCONNECTED: &str = "工具服务断开，操作可能已经执行，未自动重试。";
 
 type Arguments = Map<String, Value>;
@@ -109,6 +112,7 @@ impl ClientHandler for Observer {
 }
 struct Connection {
     service: RunningService<RoleClient, Observer>,
+    log: Arc<SessionLog>,
     pid: u32,
     version: String,
 }
@@ -154,6 +158,11 @@ pub(crate) fn window_session() -> Result<&'static str, String> {
 }
 
 impl Server {
+    fn log(&self, trace: &str, level: &str, message: &str, mut detail: Value) {
+        detail["plugin"] = json!(self.plugin);
+        detail["server"] = json!(label(&self.id, 160));
+        journal::record("mcp", level, trace, message, detail);
+    }
     fn state(&self) -> State {
         self.catalog.state.lock().unwrap().clone()
     }
@@ -163,6 +172,12 @@ impl Server {
     fn retire(&self) {
         self.retired.store(true, Ordering::Release);
         self.owners.close();
+        self.log(
+            &crate::trace::current(),
+            "debug",
+            "MCP 服务已停用",
+            json!({}),
+        );
     }
     async fn connect(&self, slot: Option<OwnedSemaphorePermit>) -> Result<Arc<Connection>, String> {
         let closing = self.closing.subscribe();
@@ -238,11 +253,18 @@ impl Server {
             .spawn()
             .map_err(|_| "启动失败，请检查程序路径。")?;
         let pid = transport.id().ok_or("无法确定服务进程。")?;
+        let log = Arc::new(SessionLog::new(&self.plugin, &self.id, pid));
         let service = Observer {
             changes: AtomicU64::new(0),
             wake: (launch.policy.instance != Instance::Isolated).then(|| self.wake.clone()),
         }
-        .serve(ManagedChild::new(transport, data, slot, closing))
+        .serve(ManagedChild::new(
+            transport,
+            data,
+            slot,
+            closing,
+            log.clone(),
+        ))
         .await
         .map_err(|_| "MCP 初始化失败。")?;
         let peer = service.peer_info().ok_or("缺少服务器信息。")?;
@@ -258,6 +280,7 @@ impl Server {
             .unwrap_or_default();
         Ok(Arc::new(Connection {
             service,
+            log,
             pid,
             version,
         }))
@@ -317,7 +340,24 @@ impl Server {
         if builtin_loop {
             spec["flow"].as_object_mut().unwrap().remove("loop");
         }
+        // Do not invalidate saved window/file searches when the only change
+        // was adding the optional desktop source. Grants always use the full spec.
+        let previous = if matches!(group, "ocr" | "vision")
+            && spec["parameters"]["properties"]["desktop"]["type"] == "boolean"
+        {
+            let mut old = spec.clone();
+            old["parameters"]["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("desktop");
+            Some(plugins::digest(&serde_json::to_vec(&old).unwrap()))
+        } else {
+            None
+        };
         spec["definition"] = json!(plugins::digest(&serde_json::to_vec(&spec).unwrap()));
+        if let Some(previous) = previous {
+            spec["previousDefinition"] = json!(previous);
+        }
         if builtin_loop {
             spec["flow"]["loop"] = json!(true);
         }
@@ -350,7 +390,12 @@ impl Server {
         }
         Err("工具列表分页过多。".into())
     }
-    async fn refresh(&self, endpoint: &Endpoint, force: bool) -> Result<State, String> {
+    async fn refresh(
+        &self,
+        endpoint: &Endpoint,
+        force: bool,
+        trace: &str,
+    ) -> Result<State, String> {
         let _guard = endpoint.sync.lock().await;
         if self.retired.load(Ordering::Acquire) {
             return Err(CHANGED.into());
@@ -379,20 +424,28 @@ impl Server {
             (Some(slot), None) => Some(
                 timeout(SHUTDOWN, slot.clone().acquire_owned())
                     .await
-                    .map_err(|_| "等待旧独占服务退出超时。")?
-                    .map_err(|_| "无法确认旧独占服务已退出。")?,
+                    .map_err(|_| "等待旧独占服务退出超时。")
+                    .and_then(|permit| permit.map_err(|_| "无法确认旧独占服务已退出。"))
+                    .inspect_err(|reason| self.log(trace, "error", reason, json!({})))?,
             ),
             _ => None,
         };
         let result = timeout(STARTUP, async {
             let connection = match live {
                 Some(c) => c.clone(),
-                None => self.connect(slot).await?,
+                None => {
+                    let connection = self.connect(slot).await?;
+                    self.log(trace, "info", "MCP 服务已连接",
+                        json!({"pid":connection.pid,"instance":self.launch.policy.instance,"discovery":discovery}));
+                    connection
+                }
             };
             // Acknowledge only the changes preceding this listing, and only
             // when publishing it. Cancellation leaves the old revision intact.
             let revision = connection.revision();
             let tools = self.list(&connection).await?;
+            self.log(trace, "debug", "已获取 MCP 工具列表",
+                json!({"pid":connection.pid,"count":tools.len(),"revision":revision}));
             Ok::<State, String>(State {
                 revision,
                 version: Some(connection.version.clone()),
@@ -405,10 +458,14 @@ impl Server {
         .unwrap_or_else(|_| Err("连接工具包超时。".into()));
         *endpoint.state.lock().unwrap() = match &result {
             Ok(state) => state.clone(),
-            Err(error) => State {
-                error: error.clone(),
-                ..Default::default()
-            },
+            Err(error) => {
+                // connect/list expose host-defined errors only, never RPC payloads.
+                self.log(trace, "error", "MCP 服务刷新失败", json!({"reason":error}));
+                State {
+                    error: error.clone(),
+                    ..Default::default()
+                }
+            }
         };
         result
     }
@@ -440,6 +497,7 @@ impl Server {
             result = timeout(CALL_LIMIT, binding.endpoint(self)) =>
                 result.map_err(|_| "等待独占服务超时。")??,
         };
+        let trace = crate::trace::current();
         let prepare = async {
             let permit = match &endpoint.calls {
                 Some(calls) => Some(
@@ -451,7 +509,7 @@ impl Server {
                 None => None,
             };
             check()?;
-            let snapshot = self.refresh(&endpoint, false).await?;
+            let snapshot = self.refresh(&endpoint, false, &trace).await?;
             Ok::<_, String>((permit, snapshot))
         };
         // Reconnect only before a call. A broken response never causes the
@@ -503,6 +561,7 @@ impl Server {
             None
         };
         let params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
+        let call = session.log.calling(&trace);
         // The SDK cancels the request when dropped. An exclusive device may
         // ignore that notification, so don't hand that same connection to the
         // next owner after an interrupted call. Never tear down other callers'
@@ -515,8 +574,12 @@ impl Server {
                     .and_then(|response| response.map_err(|_| DISCONNECTED)),
         };
         if result.is_err() && self.launch.policy.instance == Instance::Exclusive {
+            session
+                .log
+                .event("warn", "独占工具调用中断，正在关闭服务连接");
             session.service.cancellation_token().cancel();
         }
+        drop(call);
         decode(result?, self.external, name)
     }
 }
@@ -641,7 +704,15 @@ impl Registry {
         // One receiver per transport, including discovery, retired instances
         // and handshakes in progress. Its directory is removed before it drops.
         self.rt.block_on(async {
-            let _ = timeout(SHUTDOWN, self.closing.closed()).await;
+            if timeout(SHUTDOWN, self.closing.closed()).await.is_err() {
+                journal::record(
+                    "mcp",
+                    "warn",
+                    &crate::trace::current(),
+                    "等待 MCP 服务退出超时",
+                    json!({}),
+                );
+            }
         });
     }
 
@@ -650,7 +721,16 @@ impl Registry {
             .loading
             .try_lock()
             .map_err(|_| "插件正在刷新，请稍后重试。")?;
-        let catalog = Catalog::load(&self.root, &self.bundled, change)?;
+        let trace = crate::trace::current();
+        let catalog = Catalog::load(&self.root, &self.bundled, change).inspect_err(|reason| {
+            journal::record(
+                "plugin",
+                "error",
+                &trace,
+                "插件列表刷新失败",
+                json!({"reason":reason}),
+            );
+        })?;
         let mut active = self.active.lock().unwrap();
         if *self.closing.borrow() {
             return Err(CHANGED.into());
@@ -715,6 +795,7 @@ impl Registry {
                 old.retire();
             }
         }
+        catalog.log_changes(&active.catalog, &trace);
         active.catalog = catalog;
         active.servers = servers;
         drop(active);
@@ -724,14 +805,20 @@ impl Registry {
 
     fn refresh(&self, force: bool) {
         let servers = self.active.lock().unwrap().servers.clone();
+        let trace = crate::trace::current();
         self.rt.block_on(async {
             let mut tasks = tokio::task::JoinSet::new();
             for server in servers {
+                let trace = trace.clone();
                 tasks.spawn(async move {
-                    let _ = server.refresh(&server.catalog, force).await;
+                    let _ = server.refresh(&server.catalog, force, &trace).await;
                 });
             }
-            while tasks.join_next().await.is_some() {}
+            while let Some(result) = tasks.join_next().await {
+                if result.is_err() {
+                    journal::record("mcp", "error", &trace, "MCP 刷新任务意外中断", json!({}));
+                }
+            }
         });
     }
 
@@ -745,20 +832,30 @@ impl Registry {
         {
             return Err(CHANGED.into());
         }
-        if let Some(key) = change.tool.as_deref()
-            && !active
+        let mut detail = json!({"plugin":change.plugin,"mode":change.mode,
+            "scope":if change.tool.is_some() {"tool"} else {"plugin"}});
+        if let Some(key) = change.tool.as_deref() {
+            let tool = active
                 .tools()
                 .filter(|(s, _)| s.plugin == change.plugin)
                 .flat_map(|(_, state)| state.tools)
-                .any(|t| {
+                .find(|t| {
                     t["policyKey"] == key
                         && t["definition"].as_str() == change.definition.as_deref()
                 })
-        {
-            return Err(CHANGED.into());
+                .ok_or(CHANGED)?;
+            detail["server"] = json!(label(tool["server"].as_str().unwrap_or_default(), 160));
+            detail["tool"] = tool["name"].clone();
         }
         active.rules.set(change)?;
         drop(active);
+        journal::record(
+            "plugin",
+            "info",
+            &crate::trace::current(),
+            "已更改插件授权",
+            detail,
+        );
         Ok(self.snapshot())
     }
 
@@ -912,6 +1009,13 @@ impl Registry {
                             definition: expected["definition"].as_str().map(str::to_owned),
                         })?;
                         drop(active);
+                        journal::record(
+                            "plugin",
+                            "info",
+                            &crate::trace::current(),
+                            "已记住工具授权",
+                            json!({"plugin":server.plugin,"server":label(&server.id,160),"tool":expected["name"],"mode":"approve"}),
+                        );
                         let _ = registry.wake.try_send(());
                         Ok(())
                     };

@@ -1,11 +1,12 @@
 //! Local macro library and independently cancellable runs.
 mod hotkeys;
+mod log;
 #[cfg(windows)]
 mod recorder;
 pub(crate) mod tasks;
 mod triggers;
 use crate::{
-    macro_engine::{Debugger, Engine, Shared},
+    macro_engine::{Debugger, Engine, Repair, Shared},
     mcp::Registry,
     plugins::digest,
     tool_executor::Approval,
@@ -52,6 +53,13 @@ fn step_valid(node: &Value, ids: &mut std::collections::HashSet<String>) -> Resu
     }
     match node["kind"].as_str() {
         Some("break" | "continue" | "return") => {}
+        Some("target")
+            if node["scope"].is_string()
+                && node["locators"].as_array().is_some_and(|locators| {
+                    locators
+                        .iter()
+                        .all(|l| l["type"].is_string() && l["args"].is_object())
+                }) => {}
         Some("call") if node["macroId"].is_string() && node["args"].is_object() => {}
         Some("task") if node["op"].is_string() && node.get("taskId").is_some() => {}
         Some("variable")
@@ -167,6 +175,7 @@ struct Run {
     cancelled: Arc<AtomicBool>,
     approval: Arc<Approval>,
     debug: Option<Arc<Debugger>>,
+    repair: Option<Arc<Repair>>,
     thread: JoinHandle<()>,
 }
 impl Run {
@@ -242,6 +251,13 @@ impl Runs {
                     .control(params)?;
                 return Ok(Value::Null);
             }
+            if method == "macro.repair" {
+                run.repair
+                    .as_ref()
+                    .ok_or("当前宏未启用手动修复。")?
+                    .control(params)?;
+                return Ok(Value::Null);
+            }
             return decide(&run.approval, params);
         }
         Ok(Value::Null)
@@ -259,39 +275,54 @@ fn decide(approval: &Approval, params: &Value) -> Result<Value, String> {
 
 fn execute(
     engine: Engine,
-    job: &str,
+    log: &log::RunLog,
     picker: bool,
     controller: Option<&Debugger>,
     emit: &tasks::Emit,
 ) -> Result<Option<Value>, String> {
+    let job = &log.job;
+    let _scope = log.enter();
+    log.start();
     let report = |mut update: Value| {
+        log.step(&update);
         update["id"] = json!(job);
         if !picker && let Some(obj) = update.as_object_mut() {
+            if obj.remove("repair") == Some(Value::Bool(true)) {
+                return emit("macro.repair", update);
+            }
             obj.remove("windows");
             obj.remove("controls");
         }
         emit("macro.step", update)
     };
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if picker {
-            engine.run(report)
-        } else {
-            engine.run_in_worker(controller, report, |mut event| {
-                event["id"] = json!(job);
-                emit("macro.debug", event)
-            })
-        }
+        crate::trace::with(&log.trace, || {
+            if picker {
+                engine.run(report)
+            } else {
+                engine.run_in_worker(controller, report, |mut event| {
+                    event["id"] = json!(job);
+                    emit("macro.debug", event)
+                })
+            }
+        })
     }))
     .unwrap_or_else(|_| Err("执行中断，请检查目标程序的实际状态。".into()))
 }
 
 fn done(
     emit: &tasks::Emit,
-    job: &str,
+    log: &log::RunLog,
     result: &Result<Option<Value>, String>,
     stopped: bool,
     start: std::time::Instant,
 ) {
+    let job = &log.job;
+    log.finish(
+        stopped,
+        result.as_ref().err().map(String::as_str),
+        start.elapsed().as_millis(),
+    );
     let returned = result
         .as_ref()
         .ok()
@@ -316,6 +347,11 @@ pub struct Manager {
     shared: Arc<Shared>,
 }
 impl Manager {
+    pub fn repair_owner(&self, id: &str) -> Option<&str> {
+        let run = self.runs.by_id.get(id)?;
+        run.repair.as_ref()?;
+        run.owner.as_deref()
+    }
     // A WebView reload replaces jobs and hotkeys, not the workbench session.
     pub fn reload(&mut self) {
         #[cfg(windows)]
@@ -385,7 +421,11 @@ impl Manager {
         if self.recording.is_some() {
             match method {
                 "macro.stopAll" => self.interrupt_recording(true),
-                "macro.pauseTriggers" | "macro.run" | "macro.windows" | "macro.controls" => {
+                "macro.pauseTriggers"
+                | "macro.run"
+                | "macro.windows"
+                | "macro.controls"
+                | "macro.locate" => {
                     return Err("请先结束录制。".into());
                 }
                 _ => {}
@@ -419,9 +459,20 @@ impl Manager {
             "macro.pauseTriggers" => {
                 let paused = params["paused"].as_bool().ok_or("无效的触发状态。")?;
                 self.triggers.pause(paused, self.runs.running());
+                crate::journal::record(
+                    "macro",
+                    "info",
+                    "",
+                    if paused {
+                        "已暂停触发器"
+                    } else {
+                        "已恢复触发器"
+                    },
+                    Value::Null,
+                );
                 Ok(self.triggers.status())
             }
-            "macro.run" | "macro.windows" | "macro.controls" => {
+            "macro.run" | "macro.windows" | "macro.controls" | "macro.locate" => {
                 let id = key(&params["id"])?.to_string();
                 let picker = method != "macro.run";
                 let owner = if picker {
@@ -440,7 +491,9 @@ impl Manager {
                 let entries = registry.macro_entries();
                 let emit: tasks::Emit = Arc::new(emit);
                 let pool = self.runs.tasks.clone();
-                let engine = if picker {
+                let mut engine = if method == "macro.locate" {
+                    Engine::preview_target(&params["target"], entries)?
+                } else if picker {
                     let (name, group, args) = if method == "macro.controls" {
                         let title = params["title"]
                             .as_str()
@@ -485,14 +538,43 @@ impl Manager {
                     )?);
                     engine
                 };
-                let debug = (!picker && params.get("trigger").is_none() && params["debug"] == true)
-                    .then(Arc::<Debugger>::default);
+                let manual = !picker && params.get("trigger").is_none();
+                let debug = (manual && params["debug"] == true).then(Arc::<Debugger>::default);
+                let repair = (manual && params["repair"] == true).then(|| engine.enable_repair());
                 let controller = debug.clone();
                 let approval = engine.approval.clone();
                 let cancelled = engine.cancelled.clone();
                 let requested = Arc::new(AtomicBool::new(false));
                 let flag = requested.clone();
                 let job = id.clone();
+                let mode = if picker {
+                    "preview"
+                } else if !manual {
+                    "trigger"
+                } else if debug.is_some() {
+                    "debug"
+                } else {
+                    "manual"
+                };
+                let name = engine
+                    .tasks
+                    .as_ref()
+                    .map(|ctx| ctx.name.as_str())
+                    .unwrap_or("");
+                let related = params["runId"]
+                    .as_str()
+                    .filter(|_| picker)
+                    .and_then(|id| self.repair_owner(id).map(|owner| (id, owner)));
+                let mut log = log::RunLog::new(
+                    &id,
+                    owner.or(related.map(|v| v.1)).unwrap_or_default(),
+                    name,
+                    mode,
+                    None,
+                );
+                if let Some((trace, _)) = related {
+                    log.trace = trace.to_owned();
+                }
                 let armed = !picker && self.triggers.arm(true);
                 let thread = thread::Builder::new()
                     .name("macro".into())
@@ -501,12 +583,12 @@ impl Manager {
                         if !picker && cfg!(windows) {
                             emit("macro.hotkey", json!({"id":job,"enabled":armed}));
                         }
-                        let result = execute(engine, &job, picker, controller.as_deref(), &emit);
+                        let result = execute(engine, &log, picker, controller.as_deref(), &emit);
                         let stopped = flag.load(Ordering::Acquire);
                         if stopped || result.is_err() {
                             pool.stop_descendants(&job);
                         }
-                        done(&emit, &job, &result, stopped, start);
+                        done(&emit, &log, &result, stopped, start);
                     })
                     .map_err(|_| {
                         self.triggers.arm(self.runs.running());
@@ -523,13 +605,16 @@ impl Manager {
                         cancelled,
                         approval,
                         debug,
+                        repair,
                         thread,
                     },
                 );
                 Ok(Value::Null)
             }
             "macro.running" => Ok(json!(self.runs.by_id.contains_key(key(&params["id"])?))),
-            "macro.stop" | "macro.decide" | "macro.debug" => self.runs.control(method, params),
+            "macro.stop" | "macro.decide" | "macro.debug" | "macro.repair" => {
+                self.runs.control(method, params)
+            }
             "macro.stopAll" => {
                 self.runs.stop_all();
                 Ok(Value::Null)
@@ -556,6 +641,7 @@ mod tests {
                     cancelled: cancelled.clone(),
                     approval: Arc::default(),
                     debug: None,
+                    repair: None,
                     thread: thread::spawn(|| ()),
                 },
             );
@@ -629,6 +715,55 @@ mod tests {
             })
             .unwrap();
         assert!(asked.get());
+    }
+
+    #[test]
+    fn paused_repairs_are_job_scoped_and_stop_all_invalidates_the_wait() {
+        let entry = crate::mcp::Entry {
+            spec: json!({"name":"demo","rawName":"demo","plugin":"demo","server":"demo",
+                "definition":"v1","group":"external","parameters":{"type":"object"}}),
+            invoke: Arc::new(|_, _| Err("测试失败".into())),
+            remember: None,
+        };
+        let steps = json!([{"kind":"tool","id":"n","plugin":"demo","server":"demo",
+            "rawName":"demo","definition":"v1","args":{}}]);
+        let mut runs = Runs::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handles = ["first", "second"].map(|id| {
+            let mut engine = Engine::new(&steps, vec![entry.clone()]).unwrap();
+            engine.cancelled = runs.track(id, Some(id));
+            runs.by_id.get_mut(id).unwrap().repair = Some(engine.enable_repair());
+            let tx = tx.clone();
+            thread::spawn(move || {
+                engine.run(|event| {
+                    if event["repair"] == true {
+                        tx.send((id, event["ticket"].clone())).unwrap();
+                    }
+                    true
+                })
+            })
+        });
+        let tickets: HashMap<_, _> = (0..2)
+            .map(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap())
+            .collect();
+        let failed = |id: &str, ticket: &Value| {
+            runs.control(
+                "macro.repair",
+                &json!({"id":id,"action":"fail","ticket":ticket}),
+            )
+        };
+        assert!(failed("second", &tickets["first"]).is_err());
+        assert!(failed("first", &json!("stale")).is_err());
+        failed("first", &tickets["first"]).unwrap();
+        assert!(failed("first", &tickets["first"]).is_err());
+        let [first, second] = handles;
+        assert_eq!(first.join().unwrap().unwrap_err(), "测试失败");
+        runs.stop_all();
+        assert!(failed("second", &tickets["second"]).is_err());
+        assert_eq!(
+            second.join().unwrap().unwrap_err(),
+            crate::tool_executor::CANCELLED
+        );
     }
 
     #[test]

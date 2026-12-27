@@ -3,7 +3,7 @@ import {detail, tool} from '../ai/controls.js'
 import {macroPolicies} from '../ai/tools.js'
 import {runtimeEvents} from '../protocol.js'
 import {fields, validateArgs} from './fields.js'
-import {button, canProbe, toolNode} from './steps.js'
+import {button, canProbe, toolNode, sameDefinition} from './steps.js'
 
 const types = {
   hotkey: ['全局热键','keyboard'],
@@ -117,7 +117,7 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
     interval.max = 60000
     body.append(h('div','mt-line',choice,edge,h('label','','每隔',interval,'毫秒检测一次')))
     if (spec) {
-      if (t.node.definition !== spec.definition) {
+      if (!sameDefinition(t.node,spec)) {
         body.append(button('trigger-adopt','核对参数后采用新定义',() => {
           t.node.definition = spec.definition
           changed()
@@ -185,7 +185,7 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
       if (!t.enabled) return
       const spec = lookup(t.node)
       if (!spec) return '检测动作不可用，请检查插件，或停用此触发器。'
-      if (spec.definition !== t.node.definition) return '检测动作的定义已变化，请核对参数。'
+      if (!sameDefinition(t.node,spec)) return '检测动作的定义已变化，请核对参数。'
       if (hasVariable(t.node.args)) return '监测时宏还未启动，请使用固定参数。'
       return validateArgs(t.node,spec)
     }

@@ -1,7 +1,9 @@
 import {h,icon} from '../dom.js'
 import {request,runtimeEvents} from '../protocol.js'
+import {initJournal} from '../journal.js'
 import {role,find,detail,confirmAction,notify,tool} from '../ai/controls.js'
-import {editor,button,dialog,setCatalog,validate,macroTools,callSnapshot} from './steps.js'
+import {editor,button,dialog,setCatalog,validate,macroTools,callSnapshot,findStep} from './steps.js'
+import {repairPanel} from './repair.js'
 import {controlOptions} from './fields.js'
 import {editTriggers} from './triggers.js'
 import {taskPanel} from './tasks.js'
@@ -12,10 +14,30 @@ const tree=find('.ml-tree'),canvas=find('.mc-canvas'),steps=find('.mc-steps')
 const status=role('macro-status'),prompt=find('.mc-prompt'),log=find('.mc-log')
 const stackBar=role('macro-debug-stack')
 const visible=()=>document.body.classList.contains('macro-mode')
-let uuid,edit,library,revision,active,picker,isClosing,tasks
+let uuid,edit,library,revision,active,picker,isClosing,tasks,journal
 const folded=new Set(),jobs=new Map(),records=new WeakMap(),rowsByItem=new Map()
 // Keep only the last organized insertion in memory. Never undo later edits.
 const originals=new WeakMap()
+const repairs=new WeakMap()
+function undoable(item){
+  const saved=repairs.get(item)
+  if(!saved||running(item))return
+  if(findStep(item.steps,saved.node.id)===saved.node&&JSON.stringify(saved.node)===saved.snapshot)return saved
+  repairs.delete(item)
+}
+function replaceStep(node,next){
+  for(const key of Object.keys(node))delete node[key]
+  Object.assign(node,structuredClone(next))
+}
+function undoRepair(item){
+  const saved=undoable(item)
+  if(!saved)return
+  replaceStep(saved.node,saved.original)
+  repairs.delete(item)
+  changed(item)
+  if(item===active)render()
+  persist()
+}
 function restorable(item){
   const saved=originals.get(item)
   if(!saved)return
@@ -176,13 +198,13 @@ function persist(){
   saveState()
   return writing
 }
-function changed(item=active){
+function changed(item=active,keepRecord=false){
   if(!library)return
   version++
   clearTimeout(timer)
   timer=setTimeout(persist,240)
   saveState()
-  if(!running(item)&&records.delete(item)&&item===active)showRecord()
+  if(!keepRecord&&!running(item)&&records.delete(item)&&item===active)showRecord()
 }
 export async function flushMacros(){
   await discardRecording()
@@ -222,7 +244,12 @@ function actions(){
   const busy=!!run
   const current=active?.kind==='macro'
   edit.sidebar.state(current,busy)
-  steps.inert=busy
+  const repairing=!!run?.repair&&!run.stopping
+  steps.inert=busy&&!repairing
+  if(repairing!==steps.hasAttribute('data-repairing')||repairing){
+    steps.toggleAttribute('data-repairing',repairing)
+    for(const el of steps.querySelectorAll('.mc-head,.mc-body,[data-role=macro-add],[data-role=macro-branch-add]'))el.inert=repairing
+  }
   for(const b of steps.querySelectorAll('[data-role=macro-breakpoint]'))b.disabled=busy
   find('.mc-title').inert=busy
   for(const name of ['macro-new','macro-folder'])role(name).disabled=!library
@@ -230,7 +257,7 @@ function actions(){
   role('macro-record').hidden=busy||!current||!navigator.platform.startsWith('Win')
   role('macro-run').disabled=role('macro-debug').disabled=busy||!current||!active.steps.some(s=>!s.disabled)
   role('macro-save').hidden=!!run?.debug
-  const blocked=!run?.debug||run.stopping||run.approval||run.pending
+  const blocked=!run?.debug||run.stopping||run.approval||run.pending||run.repair
   role('macro-debug-pause').hidden=!run?.debug||paused(run)
   role('macro-debug-pause').disabled=!!blocked||run.debug.state!=='running'
   const currentStep=paused(run)&&(run.debug.stack?.length?childStep(run,run.debug):
@@ -326,11 +353,16 @@ function options(item){
   const menu=h('div','mc-choices')
   const d=dialog(item.name,menu)
   const add=(key,label,symbol,fn)=>menu.append(button(key,label,()=>{d.close();fn()},symbol))
+  if(!folder){
+    add('macro-journal','查看日志','journal',()=>{select(item,true);journal.forMacro(item.id)})
+    if(running(item))return
+  }
   if(folder){
     add('macro-inside','在此新建宏','plus',()=>create('macro',item.id))
     add('macro-subfolder','新建子文件夹','folder',()=>create('folder',item.id))
   }
   add('macro-rename','重命名','pen',()=>rename(item))
+  if(undoable(item))add('macro-undo-repair','撤销上次定位修复','refresh',()=>undoRepair(item))
   if(restorable(item)&&!running(item))add('macro-restore','还原上次整理的录制步骤','refresh',()=>{
     const saved=restorable(item)
     if(!saved||running(item))return
@@ -368,15 +400,15 @@ function markRun(item){
   if(!entry)return
   const {button,badge,more}=entry
   const job=running(item)
-  more.disabled=!!job
+  more.title=job?'查看日志':'管理 '+item.name
   badge.hidden=!job
   if(!job){
     delete button.dataset.runState
     badge.textContent=''
     return
   }
-  button.dataset.runState=job.stopping?'stopping':job.approval?'approval':paused(job)?'paused':'running'
-  badge.textContent=job.stopping?'停止中':job.approval?'待确认':paused(job)?'已暂停':'运行中'
+  button.dataset.runState=job.stopping?'stopping':job.approval?'approval':job.repair||paused(job)?'paused':'running'
+  badge.textContent=job.stopping?'停止中':job.approval?'待确认':job.repair?'待处理':paused(job)?'已暂停':'运行中'
 }
 function libraryTree(){
   rowsByItem.clear()
@@ -458,7 +490,7 @@ function liveButton(){
   const index=list.indexOf(current)
   const next=list[0].approval&&!current?.approval?list[0]:list[(index+1)%list.length]
   live.classList.toggle('mc-other',list.length>1||next.item!==active)
-  const label=next.stopping?'正在停止':next.approval?'宏等待确认':paused(next)?'调试已暂停':next.pick?.label||'宏运行中'
+  const label=next.stopping?'正在停止':next.approval?'宏等待确认':next.repair?'宏等待纠错':paused(next)?'调试已暂停':next.pick?.label||'宏运行中'
   const text=(list.length>1?list.length+' 项 · ':'')+label+' · '+next.item.name
   live.lastChild.textContent=text
   live.title='切换到「'+path(next.item).join(' / ')+'」'
@@ -503,7 +535,7 @@ function consent(job,prefix){
     }
   }
   buttons.append(button(prefix+'-deny','拒绝',()=>decide('deny')))
-  if(data.rememberable&&!job.pick)buttons.append(button(prefix+'-allow','本次运行允许此工具',()=>decide('chat')))
+  if(data.rememberable&&(!job.pick||job.pick.key==='locate'))buttons.append(button(prefix+'-allow',job.pick?'本次测试允许此工具':'本次运行允许此工具',()=>decide('chat')))
   const once=button(prefix+'-once','允许一次',()=>decide('once'))
   once.className='primary'
   buttons.append(once)
@@ -593,6 +625,7 @@ function showStatus(job,summary){
   if(job.state)return setState(job.state,job.prefix+job.message)
   if(job.checking&&!job.approval)return setState('running','正在确认运行状态，可随时停止')
   if(job.pick)return setState('running',job.pick.label)
+  if(job.repair)return setState('paused','步骤失败，等待处理　'+job.shortcut)
   if(paused(job)){
     const reason=({entry:'调试开始',step:'单步完成',pause:'调试暂停',breakpoint:'命中断点'})[job.debug.reason]||'调试暂停'
     const card=steps.querySelector('[data-debug-paused]')
@@ -638,6 +671,62 @@ async function debugControl(action){
     if(!job.stopping)notify(detail(error))
   }
 }
+function repairStep(data,pickers){
+  const {id,ticket,nodeId,stack}=data
+  const job=jobs.get(id)
+  if(!job||job.stopping||job.pick)return
+  // A fast miss can reach the UI before the preceding replacement receipt.
+  // Build the next draft only after the accepted locator is in the editor.
+  if(job.repair?.applying){
+    job.repair.next=data
+    return
+  }
+  job.repair?.dispose()
+  job.expanded=false
+  const child=childStep(job,data)
+  const owner=stack?.length?parent(stack.at(-1).macroId):job.item
+  const node=owner?.steps&&findStep(owner.steps,nodeId)
+  const original=JSON.stringify(node)
+  const available=()=>node&&parent(owner.id)===owner&&findStep(owner.steps,nodeId)===node&&
+    JSON.stringify(node)===original&&(owner===job.item||(!running(owner)&&child?.snapshot===original))
+  const repair=repairPanel({
+    data,uuid,pickers,tools:macroTools(),node:available()?node:null,
+    path:stack?.length?[stackPath(job,stack),child?.title].filter(Boolean).join(' · '):'',
+    controls:title=>loadOptions({key:'controls',title,label:'读取可用控件'}),
+    async decide(action,target){
+      if(job.repair!==repair||job.stopping)return
+      if(target&&!available())throw new Error('原步骤已更改或正在其他任务中运行，无法覆盖。')
+      repair.applying=!!target
+      try{await request('macro.repair',{id,ticket,action,target})}
+      finally{
+        repair.applying=false
+        if(repair.next)queueMicrotask(()=>repairStep(repair.next,pickers))
+      }
+      if(job.repair===repair){
+        repair.dispose()
+        delete job.repair
+      }
+      // The worker may already have sent its next approval or completion.
+      // Only persist the exact step the user reviewed and the host accepted.
+      if(target&&available()){
+        const saved=repairs.get(owner)
+        const baseline=saved?.id===id&&saved.node===node&&saved.snapshot===original?saved.original:JSON.parse(original)
+        repairs.set(owner,{id,node,original:baseline,snapshot:JSON.stringify(target)})
+        replaceStep(node,target)
+        if(child)child.snapshot=JSON.stringify(target)
+        changed(owner,true)
+        if(active===owner)render()
+        if(await persist())notify('已更新「'+owner.name+'」的定位。本次打开期间可从宏的「…」菜单撤销。')
+      }else if(target)notify('原步骤已变更，修复仅用于本次运行。')
+      if(job.item===active)showRecord()
+      if(jobs.has(id))refreshJobs(job)
+    }
+  })
+  repair.card=stack?.[0]?.callId||nodeId
+  job.repair=repair
+  if(job.item===active)showRecord()
+  refreshJobs(job)
+}
 function showRecord(){
   const record=records.get(active)
   const job=running()||record
@@ -650,6 +739,12 @@ function showRecord(){
   if(visible())inspect(job?.debug&&!job.state?job:null)
   edit.sidebar.debugVariables(record?.debug,!!record?.state)
   highlight(job)
+  const repair=record?.repair
+  if(repair&&!repair.panel.isConnected){
+    const card=steps.querySelector('[data-node-id="'+repair.card+'"]')
+    ;(card||steps).append(repair.panel)
+    if(visible())repair.panel.scrollIntoView({block:'nearest'})
+  }
   showStatus(job,summary)
   log.scrollTop=log.scrollHeight
 }
@@ -657,6 +752,7 @@ function update(data){
   const job=byId(data.id)
   if(!job)return
   const {nodeId,step,result,ticket}=data
+  if(job.pick?.key==='locate'&&data.located)job.options='已定位 · '+data.located+'，未点击'
   if(job.pick&&Array.isArray(data[job.pick.key])){
     if(data.truncated)job.pick.warn(job.pick.key==='controls'
       ?'控件过多，无法确认唯一性。请缩小目标范围后再试。'
@@ -690,6 +786,11 @@ function update(data){
 function complete(job,error,stopped=false,{ms,returned,returnValue}={}){
   const runs=job.parentId?background:jobs
   if(!runs.delete(job.id))return
+  if(job.repair){
+    if(picker?.item===job.item)stop(picker)
+    job.repair.dispose()
+    delete job.repair
+  }
   job.approval=null
   job.stopping=false
   if(job.pick){
@@ -742,7 +843,7 @@ function startedTask(data){
   if(byId(data.id))return
   let resolve
   const done=new Promise(r=>resolve=r)
-  const job={...data,started:true,done,resolve}
+  const job={...data,traceId:byId(data.parentId)?.traceId||data.parentId,started:true,done,resolve}
   background.set(job.id,job)
   refreshJobs(job)
   if(isClosing())stop(job)
@@ -768,7 +869,8 @@ async function checkStart(job){
   }
 }
 function start(pick=false,item=active,trigger=null,debug=false){
-  if(isClosing()||running(item)||(pick&&picker))return
+  const current=running(item)
+  if(isClosing()||(current&&!(pick&&current.repair&&!current.stopping))||(pick&&picker))return
   let resolve
   const done=new Promise(r=>resolve=r)
   const prefix=trigger?item.name+' · '+trigger.label+' · ':debug?'调试 · ':''
@@ -784,14 +886,18 @@ function start(pick=false,item=active,trigger=null,debug=false){
   if(item===active)showRecord()
   refreshJobs(job)
   ;(async()=>{
+    if(pick?.target?.scope==='foreground'){
+      await new Promise(resolve=>setTimeout(resolve,2500))
+      if(job.stopping||isClosing()||active!==item)return complete(job,null,true)
+    }
     if(!pick){
       if(!await persist())return complete(job,saveError)
       if(job.stopping)return complete(job,null,true)
       job.children=callSnapshot(item,parent,callTargets(item))
     }
     job.started=true
-    if(pick)await request('macro.'+pick.key,{id:job.id,title:pick.title})
-    else await request('macro.run',{id:job.id,revision,macroId:item?.id,trigger:trigger?.id,debug:debug||undefined})
+    if(pick)await request('macro.'+pick.key,{id:job.id,title:pick.title,target:pick.target,runId:current?.id})
+    else await request('macro.run',{id:job.id,revision,macroId:item?.id,trigger:trigger?.id,debug:debug||undefined,repair:!trigger})
   })().catch(error=>{
     if(!jobs.has(job.id))return
     if(job.started&&['hostTimeout','disconnected'].includes(error.code))return checkStart(job)
@@ -883,6 +989,12 @@ export function initMacros(config){
   isClosing=config.isClosing
   const pickers={pickWindow,stopPicker:()=>stop(picker)}
   if(navigator.platform.startsWith('Win')){
+    pickers.testTarget=async target=>{
+      let error
+      const label=target.scope==='foreground'?'请切到目标窗口，2.5 秒后开始定位':'正在测试定位，不会点击'
+      const message=await start({key:'locate',label,target,warn:text=>{error=text}})
+      return error||message||'已取消定位测试'
+    }
     pickers.pickControl=pickControl
     pickers.pickImage=()=>request('macro.image').catch(error=>{notify(detail(error))})
     role('macro-record').onclick=async()=>{
@@ -904,7 +1016,23 @@ export function initMacros(config){
     }
   }
   edit=editor({uuid,change:changed,render,pickers})
-  tasks=taskPanel({allJobs,stop,stopAll,consent})
+  journal=initJournal({
+    macros:()=>library?.items.filter(item=>item.kind==='macro').map(item=>({id:item.id,name:path(item).join(' / ')}))||[],
+    reveal(id,nodeId){
+      const item=library&&parent(id)
+      if(item?.kind!=='macro'){notify('该宏已不存在。');return false}
+      const step=nodeId&&findStep(item.steps,nodeId)
+      if(nodeId&&!step){notify('该步骤已被移除。');return false}
+      select(item,true)
+      if(step){
+        edit.reveal(step)
+        const card=steps.querySelector('[data-node-id="'+CSS.escape(nodeId)+'"]')
+        card?.animate([{borderColor:'#8bdbbf',backgroundColor:'#8bdbbf20'},{borderColor:'transparent'}],{duration:1400})
+      }
+      return true
+    }
+  })
+  tasks=taskPanel({allJobs,stop,stopAll,consent,journal:journal.related})
   role('macro-stop-all').onclick=stopAll
   role('macro-pause').onclick=()=>setPaused(true)
   role('macro-resume').onclick=()=>setPaused(false)
@@ -962,6 +1090,7 @@ export function initMacros(config){
   })
   runtimeEvents.addEventListener('macro.task',({detail})=>startedTask(detail))
   runtimeEvents.addEventListener('macro.step',({detail})=>update(detail))
+  runtimeEvents.addEventListener('macro.repair',({detail})=>repairStep(detail,pickers))
   runtimeEvents.addEventListener('macro.debug',({detail})=>debugUpdate(detail))
   runtimeEvents.addEventListener('macro.done',({detail})=>{
     const job=byId(detail.id)

@@ -1,5 +1,4 @@
-//! Normalize both image sources to the same coordinates, without sending
-//! captured pixels through MCP. Offsets always refer to the original client.
+//! Keep pixels local. Frame origins use client, file or physical screen coordinates.
 #![cfg(windows)]
 use rmt_local_path::check;
 pub use rmt_window::{list_spec, list_windows};
@@ -22,12 +21,32 @@ pub fn region_schema() -> Value {
         "required":["x","y","width","height"],"additionalProperties":false})
 }
 
+pub fn desktop_schema() -> Value {
+    json!({"type":"boolean","description":"设为 true 时识别整个桌面（所有显示器的可见画面），无需窗口。desktop=true、window_id、path 三选一。region 从虚拟桌面左上角计算非负偏移，返回实际屏幕坐标，可为负数。"})
+}
+
 pub struct Frame {
     pub width: u32,
     pub height: u32,
-    pub x: u32,
-    pub y: u32,
+    pub x: i32,
+    pub y: i32,
     pub rgba: Vec<u8>,
+}
+
+impl Frame {
+    pub fn tile(&self, region: Region, cancelled: &AtomicBool) -> Result<Self, String> {
+        let mut tile = crop(
+            self.width,
+            self.height,
+            &self.rgba,
+            false,
+            Some(region),
+            cancelled,
+        )?;
+        tile.x += self.x;
+        tile.y += self.y;
+        Ok(tile)
+    }
 }
 
 fn crop(
@@ -78,8 +97,8 @@ fn crop(
     Ok(Frame {
         width: r.width,
         height: r.height,
-        x: r.x,
-        y: r.y,
+        x: r.x as i32,
+        y: r.y as i32,
         rgba,
     })
 }
@@ -87,17 +106,29 @@ fn crop(
 pub fn load(
     window_id: Option<&str>,
     path: Option<&str>,
+    desktop: bool,
     region: Option<Region>,
     cancelled: &AtomicBool,
 ) -> Result<Frame, String> {
     check(cancelled)?;
-    match (window_id, path) {
-        (Some(id), None) => rmt_window::with_target(id, cancelled, |target| {
+    match (window_id, path, desktop) {
+        (None, None, true) => rmt_window::capture_desktop(
+            region.map(|r| (r.x, r.y, r.width, r.height)),
+            cancelled,
+            |x, y, width, height, rgba| Frame {
+                x,
+                y,
+                width,
+                height,
+                rgba,
+            },
+        ),
+        (Some(id), None, false) => rmt_window::with_target(id, cancelled, |target| {
             rmt_window::capture(target, cancelled, |w, h, pixels| {
                 crop(w as u32, h as u32, pixels, true, region, cancelled)
             })
         }),
-        (None, Some(path)) => {
+        (None, Some(path), false) => {
             let pixels = rmt_image::load(Path::new(path), cancelled)?;
             let (width, height) = (pixels.width, pixels.height);
             let rgba = pixels.into_rgba();
@@ -113,13 +144,33 @@ pub fn load(
             }
             crop(width, height, &rgba, false, region, cancelled)
         }
-        _ => Err("请提供 window_id 或 path，两者只能选择一个。".into()),
+        _ => Err("请在 window_id、path 和 desktop=true 中选择一项。".into()),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ocr_tile_keeps_screen_origin_and_pixels() {
+        let frame = Frame {
+            x: -20,
+            y: -30,
+            width: 2,
+            height: 2,
+            rgba: (0..16).collect(),
+        };
+        let region = Region {
+            x: 1,
+            y: 1,
+            width: 1,
+            height: 1,
+        };
+        let tile = frame.tile(region, &AtomicBool::new(false)).unwrap();
+        assert_eq!((tile.x, tile.y), (-19, -29));
+        assert_eq!(tile.rgba, vec![12, 13, 14, 15]);
+        assert!(frame.tile(region, &AtomicBool::new(true)).is_err());
+    }
     #[test]
     fn checked_pixels_preserve_origin() {
         let c = AtomicBool::new(false);
@@ -132,6 +183,9 @@ mod tests {
         let p = crop(2, 2, &[1, 2, 3, 0].repeat(4), true, Some(r), &c).unwrap();
         assert_eq!((p.x, p.y, p.rgba), (1, 1, vec![3, 2, 1, 255]));
         assert!(crop(2, 2, &[], false, Some(Region { x: u32::MAX, ..r }), &c).is_err());
-        assert!(load(Some("abc"), Some("x"), None, &c).is_err());
+        assert!(load(Some("abc"), Some("x"), false, None, &c).is_err());
+        assert!(load(None, None, false, None, &c).is_err());
+        assert!(load(None, Some("x"), true, None, &c).is_err());
+        assert!(load(Some("abc"), None, true, None, &c).is_err());
     }
 }

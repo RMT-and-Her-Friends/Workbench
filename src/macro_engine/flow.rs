@@ -40,7 +40,7 @@ impl Flow {
         list: Option<usize>,
         ids: &mut HashSet<String>,
         variables: &HashSet<String>,
-        in_loop: bool,
+        block: super::Block,
     ) -> Result<(), String> {
         self.is_loop = spec["flow"]["loop"] == true;
         let labels = spec["flow"]["branches"]
@@ -88,7 +88,10 @@ impl Flow {
                 list,
                 ids,
                 &mut local,
-                in_loop || self.is_loop,
+                super::Block {
+                    in_loop: block.in_loop || self.is_loop,
+                    ..block
+                },
             )?;
             if reaches_end && let Some(path) = self.feedback.get(name).filter(|s| !s.is_empty()) {
                 check_path(&local, path)?;

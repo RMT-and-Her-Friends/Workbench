@@ -459,6 +459,7 @@ impl Scheduler {
     }
 
     fn emergency_stop(&mut self, runs: &Runs, emit: impl Fn(&str, Value)) {
+        crate::journal::record("macro", "warn", "", "已紧急停止全部宏", Value::Null);
         runs.stop_all();
         if self.active() {
             self.pause(true, runs.running());
@@ -505,6 +506,15 @@ impl Scheduler {
                 edge = Some(i);
             }
             if old != (w.baseline.is_some(), w.error.clone()) {
+                if w.error.is_some() {
+                    crate::journal::record(
+                        "macro",
+                        "error",
+                        "",
+                        "条件监测失败",
+                        json!({"macroId":w.binding.owner,"triggerId":w.binding.id}),
+                    );
+                }
                 emit("macro.triggers", self.status());
             }
         }
@@ -530,6 +540,13 @@ impl Scheduler {
                     let changed = w.error.as_ref() != Some(&message);
                     w.observe(Err(message));
                     if changed {
+                        crate::journal::record(
+                            "macro",
+                            "error",
+                            "",
+                            "条件监测未能启动",
+                            json!({"macroId":w.binding.owner,"triggerId":w.binding.id}),
+                        );
                         emit("macro.triggers", self.status());
                     }
                 }

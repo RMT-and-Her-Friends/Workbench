@@ -2,6 +2,7 @@ import {h,icon} from '../dom.js'
 import {tool,notify} from '../ai/controls.js'
 import {defaults,fields,suggestions,validateArgs,numberIssue} from './fields.js'
 import {macroSidebar} from './sidebar.js'
+import {targetSpec,newTarget,targetIssue,targetSummary,targetEditor} from './target.js'
 import {caughtError,failureEditor,failureIssue,failureSummary} from './failure.js'
 import {
   variableSpec,variableEditor,variableIssue,variablePath,variableSummary,returnEditor,
@@ -24,6 +25,8 @@ export function dialog(title,...contents){
   return d
 }
 const identity=s=>JSON.stringify([s.plugin,s.server,s.rawName])
+export const sameDefinition=(n,s)=>n.definition===s.definition||
+  !!s.previousDefinition&&n.definition===s.previousDefinition&&!Object.hasOwn(n.args,'desktop')
 const lookup=new Map(),categories=new Map()
 const controlSpecs=[
   {kind:'try',title:'异常处理',glyph:'branch',description:'「尝试」出错后转到「捕获异常」，捕获分支留空则继续向外抛出。可在「最终执行」中安排收尾动作。'},
@@ -62,6 +65,7 @@ function availableName(vars,base,prefix=''){
 const groupNames={basic:'基础工具',input:'键鼠输入',vision:'图像识别',desktop:'窗口与取色',uia:'控件树',ocr:'文字识别',files:'文件',terminal:'终端'}
 const symbols=new Set(['macro','folder','tools','code','scan','image-search','keyboard','screen','clock','layers','idea','pen','branch','search','clip'])
 function symbol(s){
+  if(s===targetSpec)return s.glyph
   if(s?.flow)return symbols.has(s.flow.icon)?s.flow.icon:'branch'
   if(controlSpecs.includes(s))return s.glyph
   if(s?.kind==='if')return 'branch'
@@ -75,6 +79,7 @@ export function setCatalog({tools,flows=[],plugins}){
   categories.set('流程控制',[{kind:'if',title:'条件判断',description:'根据变量值执行不同分支'},variableSpec,...flows,...controlSpecs])
   for(const spec of flows)lookup.set(identity(spec),spec)
   for(const label of Object.values(groupNames))categories.set(label,[])
+  if(navigator.platform.startsWith('Win'))categories.get(groupNames.input).push(targetSpec)
   const names=new Map(plugins.map(p=>[p.name,p.displayName]))
   for(const spec of tools){
     if(!spec.plugin || !spec.rawName || spec.group==='skill' || spec.group==='conversation') continue
@@ -89,6 +94,7 @@ export function setCatalog({tools,flows=[],plugins}){
   }
 }
 function get(step){
+  if(step.kind==='target')return targetSpec
   if(step.kind==='variable')return variableSpec
   if(step.kind==='task')return controlSpecs.find(s=>s.kind==='task'&&s.op===step.op)
   if(step.kind!=='tool'&&step.kind!=='flow')return controlSpecs.find(s=>s.kind===step.kind)
@@ -119,6 +125,7 @@ const condition=spec=>{
 }
 function check(step,spec,inLoop=false,targets){
   if(step.kind!=='tool'&&step.failure!=null)return '只有普通工具动作可以设置失败处理'
+  if(step.kind==='target')return targetIssue(step,macroTools())
   if(step.kind==='try')return ''
   if(step.kind==='if')return step.drafts?.right?numberIssue:step.left?.trim()?'':'请填写要判断的变量'
   if(step.kind==='variable')return variableIssue(step)
@@ -127,7 +134,7 @@ function check(step,spec,inLoop=false,targets){
   if(spec?.loopOnly)return inLoop?'':'「'+spec.title+'」只能放在循环内'
   if(!spec)return '工具不可用，请检查插件是否已启用'
   if(spec.blocked)return '此工具已被禁止，请检查插件授权'
-  if(step.definition && step.definition!==spec.definition)return '工具定义已变更，请核对参数'
+  if(step.definition && !sameDefinition(step,spec))return '工具定义已变更，请核对参数'
   if([step.saveAs,step.itemAs].some(name=>name&&/[.\u0000-\u001f]/.test(name)))return '变量名不能包含点号或控制字符'
   if(step.kind==='call')return callIssue(step,targets)
   if(step.kind==='tool'){
@@ -141,7 +148,7 @@ function check(step,spec,inLoop=false,targets){
       if(probe.failure!=null)return '检测动作不支持失败处理，请重新选择'
       const detector=get(probe)
       if(!canProbe(detector))return '检测动作不可用，请检查插件或重新选择'
-      if(probe.definition!==detector.definition)return '检测动作定义已变更，请核对参数'
+      if(!sameDefinition(probe,detector))return '检测动作定义已变更，请核对参数'
       const issue=check(probe,detector)
       if(issue)return '检测动作 · '+issue
     }else if(step.probe)return '流程已不再使用检测动作，请核对参数'
@@ -165,6 +172,7 @@ export function validate(nodes,targets,inLoop=false){
 }
 const summary=v=>v?.$window|| (v?.$var?'$'+v.$var:typeof v==='object'?JSON.stringify(v):String(v))
 function describe(n,targets){
+  if(n.kind==='target')return targetSummary(n)
   if(n.kind==='call'){
     const mode=n.mode==='async'?(n.detached?'异步 · 独立运行 · ':'异步 · '):''
     return mode+[targets.get(n.macroId),n.saveAs].filter(Boolean).join(' → ')
@@ -219,6 +227,15 @@ const stepAction=n=>n.kind==='task'?'task-'+n.op:n.rawName||n.kind
 
 // Child editors remain independent during a run. Keep just the display
 // information for reachable steps, indexed by both macro ID and node ID.
+export function findStep(list,id){
+  for(const n of list){
+    if(n.id===id)return n
+    for(const branch of branches(n)){
+      const found=findStep(branch.steps,id)
+      if(found)return found
+    }
+  }
+}
 export function callSnapshot(root,lookupMacro,targets){
   const children=new Map()
   function visit(list,steps,prefix=''){
@@ -226,6 +243,7 @@ export function callSnapshot(root,lookupMacro,targets){
       if(n.disabled)continue
       const order=prefix+(i+1)
       if(steps)steps.set(n.id,{order,kind:n.kind,title:stepTitle(n),summary:describe(n,targets),
+        snapshot:n.kind==='target'||['invoke_control','click_window','screen_mouse'].includes(n.rawName)?JSON.stringify(n):undefined,
         mode:n.kind==='call'?n.mode??'sync':undefined,
         action:stepAction(n),probeName:getProbeName(n),probeTitle:n.probe&&get(n.probe)?.title})
       if(n.kind==='call'&&n.macroId!==root.id&&!children.has(n.macroId)){
@@ -405,7 +423,7 @@ export function editor({uuid,change,render,pickers}){
     const panel=h('div','mc-probe')
     panel.dataset.role='flow-probe-fields'
     if(selected){
-      if(n.probe.definition!==selected.definition)panel.append(reviewDefinition(n.probe,selected,()=>{change();render()}))
+      if(!sameDefinition(n.probe,selected))panel.append(reviewDefinition(n.probe,selected,()=>{change();render()}))
       panel.append(fields(n.probe,selected,edit,pickers))
     }else panel.append(unavailable(n.probe))
     return panel
@@ -416,7 +434,8 @@ export function editor({uuid,change,render,pickers}){
   function create(list,vars,s){
     let n
     const id=uuid()
-    if(s.kind==='if'){
+    if(s===targetSpec)n=newTarget(id)
+    else if(s.kind==='if'){
       const v=vars.at(-1)
       n={id,kind:'if',disabled:false,left:v?v.name+(v.condition?'.'+v.condition.field:''):'',op:'eq',right:v?.condition?.equals??true,then:[],else:[]}
     }else if(s.kind==='variable'){
@@ -554,6 +573,7 @@ export function editor({uuid,change,render,pickers}){
           for(const path of suggestions(vars))list.append(new Option(path,path))
         })
         if(isIf)body.append(conditionEditor(n,edit))
+        else if(n.kind==='target')body.append(targetEditor(n,macroTools(),edit,pickers))
         else if(n.kind==='try')body.append(h('div','mf-none',spec.description,
           h('br'),'仅在捕获分支内可引用 错误.message、错误.nodeId、错误.timeout 和 错误.attempts。'))
         else if(n.kind==='return')body.append(returnEditor(n,edit))
@@ -578,7 +598,7 @@ export function editor({uuid,change,render,pickers}){
           const label=call?(n.mode==='async'?'保存任务 ID 到':'保存返回值到'):task&&n.op==='wait'?'保存返回值到':'保存结果到'
           const row=h('label','mc-output',label,save,variable||call||task?null:h('small','',spec.plugin+' / '+spec.rawName))
           const removed=n.probe&&spec.flow?.probe!==true
-          if(removed||n.definition&&n.definition!==spec.definition)body.append(reviewDefinition(n,spec,()=>{change();render()}))
+          if(removed||n.definition&&!sameDefinition(n,spec))body.append(reviewDefinition(n,spec,()=>{change();render()}))
           body.append(data)
           if(spec.flow?.probe===true){
             const panel=probeEditor(n,data,edit)

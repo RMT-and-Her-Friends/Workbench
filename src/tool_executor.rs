@@ -282,7 +282,14 @@ impl<'a> ToolSession<'a> {
         step.input = action.input;
         let mut local_preview = false;
         if entry.spec["approval"] == true {
-            let key = Permission::for_tool(entry, &step.input);
+            let mut key = Permission::for_tool(entry, &step.input);
+            // A run-level grant to inspect a file or a window must not
+            // silently extend to the visible pixels of every display.
+            if matches!(entry.spec["group"].as_str(), Some("vision" | "ocr"))
+                && action.args.get("desktop") == Some(&Value::Bool(true))
+            {
+                key.resource = "desktop".into();
+            }
             if self.denied.contains(&key) {
                 return step.error("denied", "本次任务中已拒绝该请求。");
             }
@@ -374,7 +381,45 @@ impl<'a> ToolSession<'a> {
         self.check()?;
         step.show("running", "")?;
         self.check()?;
-        let result = self.invoke(timeout_ms, |stop| (entry.invoke)(action.args, stop))?;
+        let trace = crate::trace::current();
+        if crate::journal::enabled("mcp", "debug") {
+            let fields: Vec<_> = action
+                .args
+                .keys()
+                .filter(|k| entry.spec["parameters"]["properties"].get(k).is_some())
+                .take(32)
+                .collect();
+            crate::journal::record(
+                "mcp",
+                "debug",
+                &trace,
+                &format!("开始调用 {name}"),
+                json!({"plugin":entry.spec["plugin"],"server":entry.spec["server"],"name":name,"seq":step.seq,"fields":fields}),
+            );
+        }
+        let started = Instant::now();
+        let result = self.invoke(timeout_ms, |stop| (entry.invoke)(action.args, stop));
+        let (level, state) = match &result {
+            _ if self.cancelled.load(Ordering::Acquire) => ("info", "已取消"),
+            Ok(None) => ("error", "执行超时"),
+            Ok(Some(Ok(_))) => ("info", "调用完成"),
+            _ => ("error", "调用失败"),
+        };
+        if crate::journal::enabled("mcp", level) {
+            let mut meta = json!({"plugin":entry.spec["plugin"],"server":entry.spec["server"],"name":name,"seq":step.seq,
+                "elapsedMs":started.elapsed().as_millis(),"origin":if local {"macro"}else{"ai"}});
+            if let Ok(Some(Ok(value))) = &result
+                && crate::journal::enabled("mcp", "debug")
+            {
+                for field in ["found", "matched", "invoked", "updated"] {
+                    if let Some(flag) = value[field].as_bool() {
+                        meta[field] = json!(flag);
+                    }
+                }
+            }
+            crate::journal::record("mcp", level, &trace, &format!("{name} · {state}"), meta);
+        }
+        let result = result?;
         self.check()?;
         let Some(result) = result else {
             return step.error("timeout", &format!("工具执行超时（{timeout_ms} 毫秒）。"));

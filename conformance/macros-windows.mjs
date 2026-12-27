@@ -181,7 +181,8 @@ async function addCalculation() {
   for(const name of ['list_controls','find_control','invoke_control','set_control_value'])assert.ok(actions.includes(name),name)
   for(const name of ['run_command','read_file','list_windows','list_ocr_languages'])assert.ok(!actions.includes(name),name)
   for(const name of ['break','continue','return','call','task-wait','task-query','task-stop'])assert.ok(actions.includes(name),name)
-  assert.equal(actions.length,38,'25 declared MCP tools plus ten built-in actions and three flows')
+  assert.equal(actions.filter(name=>name==='target').length,1)
+  assert.equal(actions.length,39,'25 declared MCP tools plus eleven built-in actions and three flows')
   assert.ok(await ui(visible(role('macro-add'))+'.getBoundingClientRect().right <= '+search+'.getBoundingClientRect().left'),
     'actions should appear to the right of the editor')
   await shot('actions')

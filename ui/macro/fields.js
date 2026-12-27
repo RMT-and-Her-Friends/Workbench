@@ -3,6 +3,7 @@ import {h, icon} from '../dom.js'
 // Labels are presentation only. MCP still receives the original property names
 // and types, including arbitrary property names from third-party schemas.
 const labels = {
+  desktop:'整个桌面',
   expression:'表达式', milliseconds:'等待时长 (ms)', window_id:'目标窗口', template_path:'模板图片',
   template_paths:'模板图片列表', region:'搜索区域', text:'文本', path:'文件路径', cwd:'工作目录',
   command:'命令', query:'搜索内容', content:'内容', old_text:'原文', new_text:'替换为',
@@ -170,7 +171,8 @@ export function validateArgs(step, spec) {
     if (error) return title(spec,key,rule) + ' · ' + error
   }
   if (fields.some(f => f.windowTitle) && fields.some(f => f.key === 'path') &&
-      !!args.window_id === !!args.path) return '目标窗口和图片路径需二选一'
+      !binding(args.desktop) && [args.window_id,args.path,args.desktop===true].filter(Boolean).length!==1)
+    return '请选择目标窗口、图片路径或整个桌面中的一项'
   if (needsControl(spec) && ![args.name,args.automation_id].some(v => binding(v) || typeof v === 'string' && v.trim()))
     return '请选择控件，或填写控件名称、控件 ID 中的至少一项'
   return ''

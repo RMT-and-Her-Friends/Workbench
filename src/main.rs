@@ -9,6 +9,7 @@ mod chrome;
 mod data_home;
 mod geometry;
 mod host;
+mod journal;
 mod macro_engine;
 mod macros;
 mod mcp;
@@ -16,6 +17,7 @@ mod permissions;
 mod plugins;
 mod prompt;
 mod tool_executor;
+mod trace;
 #[cfg(windows)]
 mod tray;
 mod wake;

@@ -1,0 +1,208 @@
+import {h} from '../dom.js'
+import {request} from '../protocol.js'
+import {button} from './steps.js'
+import {targetEditor,targetIssue,targetSummary} from './target.js'
+import {controlOptions} from './fields.js'
+
+// Only called for actions the host can convert without dropping behavior.
+function initialTarget(node){
+  if(node.kind==='target')return structuredClone(node)
+  const {window_id,x,y,...selector}=node.args
+  const windowTitle=window_id?.$window
+  const scope=windowTitle?'window':node.rawName==='screen_mouse'?'desktop':'foreground'
+  const locator=node.rawName==='invoke_control'?{type:'control',args:selector}:{type:'point',args:{x,y}}
+  return {id:node.id,kind:'target',breakpoint:node.breakpoint,scope,windowTitle,locators:[locator]}
+}
+
+const errorText=e=>e?.detail||e?.message||'操作未完成，请重试。'
+const buttons=(...nodes)=>h('div','mr-buttons',...nodes)
+const action=(role,label,run)=>button('repair-'+role,label,run)
+const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms))
+
+export function repairPanel({data,path,node,tools,uuid,pickers,controls,decide}){
+  const feedback=h('div','mr-feedback'),content=h('div'),actions=buttons()
+  const panel=h('section','mc-repair',path?h('strong','',path):null,h('div','mr-fault',data.message),
+    h('small','','仅重试当前步骤。如果动作已部分生效，请先核对结果。'),actions,content,feedback)
+  panel.dataset.role='macro-repair'
+  feedback.role='status'
+  let review,disposed=false,busy=false,draft,mode
+  const original=node&&data.canReplace&&initialTarget(node)
+  const foreground=original?.scope==='foreground'||node?.plugin==='rmt-input'&&
+    !node.args.window_id&&node.rawName!=='screen_mouse'&&node.args.mode!=='background'
+  async function submit(choice,target){
+    if(disposed||busy)return
+    if(target){
+      const issue=targetIssue(target,tools)
+      if(issue){feedback.textContent=issue;return}
+    }
+    busy=true
+    actions.inert=content.inert=true
+    review?.cancel()
+    try{
+      if(choice==='retry'&&(target?target.scope==='foreground':foreground)){
+        feedback.textContent='请切到目标窗口，2.5 秒后重试。按 Esc 可停止。'
+        await delay(2500)
+        if(disposed||!panel.isConnected)return
+      }
+      await decide(choice,target&&structuredClone(target))
+    }catch(e){feedback.textContent=errorText(e)}
+    finally{busy=false;actions.inert=content.inert=false}
+  }
+  const retry=action('retry','重试',()=>submit('retry'))
+  const manual=action('edit','重新定位',()=>open('edit'))
+  const ai=action('ai','AI 修复',()=>open('ai'))
+  const end=action('fail','结束',()=>submit('fail'))
+  actions.append(retry)
+  if(original)actions.append(manual,ai)
+  actions.append(end)
+  function open(next){
+    review?.cancel()
+    review=null
+    mode=mode===next?null:next
+    manual.ariaExpanded=String(mode==='edit')
+    ai.ariaExpanded=String(mode==='ai')
+    retry.textContent=mode?'按原设置重试':'重试'
+    feedback.textContent=''
+    content.replaceChildren()
+    if(mode==='ai'){
+      const source=draft||original
+      review=analysis({original:source,message:data.message,runId:data.id,controls,uuid,accept(locator){
+        draft=structuredClone(source)
+        draft.locators[0]=locator
+        open('edit')
+      }})
+      content.append(review.root)
+    }
+    if(mode==='edit'){
+      draft??=structuredClone(original)
+      const apply=action('apply','应用并重试',()=>submit('retry',draft))
+      apply.className='primary'
+      const reset=action('reset','还原',()=>{draft=null;mode=null;open('edit')})
+      const editor=targetEditor(draft,tools,()=>{feedback.textContent=''},pickers)
+      content.append(editor,buttons(apply,reset),h('small','',node.kind==='target'
+        ?'应用后保存此步骤，可从宏的「…」菜单撤销。'
+        :'应用后将此步骤保存为「定位点击」，可从宏的「…」菜单撤销。'))
+    }
+    panel.scrollIntoView({block:'nearest'})
+  }
+  return {panel,dispose(){
+    disposed=true
+    review?.cancel()
+    panel.remove()
+    content.replaceChildren()
+  }}
+}
+
+function analysis({original,message,runId,controls,uuid,accept}){
+  const {scope,windowTitle}=original
+  const methods=original.locators.map(l=>({
+    type:l.type,label:targetSummary({scope,locators:[l]})
+  }))
+  const context={error:message,scope,methods,candidates:[]}
+  const selectors=new Map()
+  const form=h('div'),status=h('div','mr-feedback','正在读取可用服务…'),result=h('div')
+  const root=h('div','mr-analysis',form,status,result)
+  const provider=h('select'),info=h('small'),preview=h('pre'),scene=h('div')
+  provider.dataset.role='repair-provider'
+  provider.ariaLabel='分析服务'
+  status.role='status'
+  let config,image,pending,closed=false
+  const stop=action('cancel','取消',()=>{cancel();status.textContent='已取消。'})
+  stop.hidden=true
+  root.append(stop)
+  function settle(){
+    pending=null
+    form.inert=false
+    stop.hidden=true
+  }
+  function cancel(){
+    if(pending)request('ai.cancelRepair',{id:pending}).catch(()=>{})
+    settle()
+  }
+  async function run(message,work,done){
+    if(pending||closed)return
+    const id=pending=uuid()
+    form.inert=true
+    stop.hidden=false
+    status.textContent=message
+    result.replaceChildren()
+    try{
+      const value=await work(id)
+      if(pending!==id)return
+      status.textContent=''
+      done(value)
+    }catch(e){if(pending===id)status.textContent=errorText(e)}
+    finally{if(pending===id)settle()}
+  }
+  function update(){
+    preview.textContent=JSON.stringify(context,null,2)
+    result.replaceChildren()
+    status.textContent=''
+    scene.replaceChildren()
+    if(image){
+      const img=h('img')
+      img.src=image
+      img.alt='即将发送的截图'
+      scene.append(img,action('remove','移除截图',()=>{image=null;update()}))
+    }
+  }
+  const read=action('controls','读取控件',()=>run('正在读取可调用控件…',()=>controls(windowTitle),list=>{
+    if(!list)return
+    selectors.clear()
+    context.candidates=[]
+    for(const {selector:s,disabled} of controlOptions(list,'invoke_control')){
+      if(disabled)continue
+      const id='C'+(selectors.size+1)
+      const title=[s.parent_name,s.parent_id,s.control_type,s.name,s.automation_id].filter(Boolean).join(' · ')
+      context.candidates.push({id,title})
+      selectors.set(id,s)
+    }
+    update()
+    status.textContent='已读取 '+selectors.size+' 个可调用控件。'
+  }))
+  read.hidden=scope!=='window'
+  const capture=action('capture',scope==='desktop'?'截取整个桌面':'截取窗口画面',()=>{
+    const wait=scope!=='window'
+    run(wait?'请切到目标画面，3 秒后截图…':'正在截图…',async id=>{
+      if(wait)await delay(3000)
+      if(id!==pending||!root.isConnected)return
+      return request('ai.repairScene',{id,runId,scope,windowTitle})
+    },url=>{image=url;update()})
+  })
+  const send=action('send','发送并分析',()=>run('正在分析…',id=>request('ai.repair',{
+    id,runId,base:config.base,model:config.model,provider:provider.value,context,
+    image:provider.value==='ai'?image:undefined
+  }),({summary,suggestions})=>{
+    result.append(h('div','mr-feedback',summary))
+    for(const s of suggestions){
+      const locator=s.id?{type:'control',args:selectors.get(s.id)}:{type:'text',args:{text:s.text}}
+      if(!locator.args)continue
+      const label=s.id?context.candidates.find(c=>c.id===s.id).title:'查找文字 · '+s.text
+      result.append(h('div','mr-suggestion',action('accept','采用',()=>accept(locator)),
+        h('div','',label,h('div','',h('small','',s.reason)))))
+    }
+    if(!suggestions.length)result.append(h('small','','没有可用的建议，可以手动重新定位。'))
+  }))
+  function select(){
+    const ai=provider.value==='ai'
+    info.textContent=ai?config.model?config.model+' · '+config.base:'请先在设置中配置模型，或手动重新定位。':'插件只接收下方的文字信息。'
+    send.disabled=ai&&!config.model
+    send.textContent=ai?'发送并分析':'交给插件分析'
+    capture.hidden=!ai||!navigator.platform.startsWith('Win')
+    image=null
+    update()
+  }
+  request('ai.repairers').then(options=>{
+    if(closed)return
+    config=options
+    provider.add(new Option('AI 模型','ai'))
+    for(const p of options.plugins)provider.add(new Option(p.title+' · '+p.plugin,p.id))
+    if(!options.model&&options.plugins.length)provider.selectedIndex=1
+    provider.onchange=select
+    if(options.plugins.length)form.append(h('div','mf-control',provider))
+    form.append(info,h('details','',h('summary','','查看将发送的错误、定位描述和可选控件'),preview),
+      scene,buttons(read,capture,send))
+    select()
+  }).catch(e=>{status.textContent=errorText(e)})
+  return {root,cancel(){closed=true;cancel();image=null;scene.replaceChildren()}}
+}

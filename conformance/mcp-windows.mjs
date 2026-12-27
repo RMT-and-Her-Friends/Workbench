@@ -21,7 +21,7 @@ async function fixture(dir) {
     assert.equal(jsonrpc, '2.0')
     const send = (message, done) => process.stdout.write(JSON.stringify({ jsonrpc, id, ...message }) + '\n', done)
     if (method === 'initialize') {
-      send({ result: { protocolVersion: '2025-11-25', capabilities: { tools: { listChanged: true } },
+      send({ result: { protocolVersion: '2025-11-25', capabilities: { logging:{},tools: { listChanged: true } },
         serverInfo: { name: 'fixture', version: '1.0.0' } } })
     } else if (method === 'notifications/initialized') {
       ready = true
@@ -43,6 +43,8 @@ async function fixture(dir) {
       // Record the side effect before dying, so a replay is observable across restarts.
       appendFileSync(journal(dir), JSON.stringify(structuredContent) + '\n')
       if (text === turns[4]) process.exit(17)
+      send({id:undefined,method:'notifications/message',params:{level:'warning',logger:'fixture',
+        data:{message:'插件自定义测试',count:2,source:'forged-source',token:'never-persist-secret'}}})
       send({ result: { content: [{ type: 'text', text: '普通文本' }], structuredContent } },
         text === turns[2] ? () => process.exit(0) : undefined)
       if (text === turns[5] || text === turns[6]) {
@@ -96,7 +98,8 @@ async function run() {
         message.content = '已核对' + text
       }
       res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ model, choices: [{ index: 0, message, finish_reason: reply ? 'stop' : 'tool_calls' }] }))
+      res.end(JSON.stringify({ model, usage:{prompt_tokens:12,completion_tokens:5,total_tokens:17},
+        choices: [{ index: 0, message, finish_reason: reply ? 'stop' : 'tool_calls' }] }))
     } catch (error) {
       failure ??= error
       res.writeHead(400).end()
@@ -184,6 +187,20 @@ async function run() {
       await click(i === 1 ? 'deny-tool' : 'allow-once')
       await wait(text, `!${control('stop')} && [...document.querySelectorAll('[data-author="assistant"]')]
         .at(-1)?.textContent.includes(${JSON.stringify('已核对' + text)})`)
+      if(i===0){
+        const logs=await app.main.eval(`import('./protocol.js').then(({request})=>request('journal.list',{limit:200})).then(r=>r.items)`)
+        const custom=logs.find(e=>e.message==='插件自定义测试')
+        assert.equal(custom?.source,'plugin')
+        assert.equal(custom.level,'warn')
+        assert.ok(custom.trace)
+        assert.equal(custom.detail.plugin,'fixture')
+        assert.equal(custom.detail.server,'fixture')
+        const related=logs.filter(e=>e.trace===custom.trace)
+        assert.ok(related.some(e=>e.source==='mcp'&&e.detail?.name===tool))
+        assert.equal(related.filter(e=>e.source==='ai'&&e.detail?.totalTokens===17).length,2)
+        assert.doesNotMatch(JSON.stringify(logs),/never-persist-secret|forged-source|首次调用/)
+        console.log('PASS custom MCP logs, provider token usage, AI and tool correlation without prompt or secret')
+      }
     }
     assert.equal(count, turns.length * 2)
     const ids = calls().map(c => c.instance)

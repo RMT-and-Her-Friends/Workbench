@@ -28,6 +28,42 @@ Windows 整包在工作台程序旁的 `plugins\` 下预装九个独立插件。
 
 `find_control` 未找到时返回 `{"found":false}`。命中时返回 `enabled`、`offscreen`、`can_invoke`、`can_set_value` 等字段。支持相应模式时还可读取 `checked` 或 `selected`。`invoke_control` 直接调用 Invoke 模式。`set_control_value` 额外要求字符串 `value`，通过 Value 模式替换内容。调用成功表示应用接受了请求，需要确认业务结果时请再检查相关状态。
 
+## 扩展定位点击
+
+本地 MCP 插件可以提供定位算法。给工具声明 `readOnlyHint: true`、`destructiveHint: false`、`openWorldHint: false`。在 `plugin.json` 的 `extensions.local.rmt.workbench.tools` 中加入声明。
+
+```json
+{
+  "worker/locate": {"macro": true, "locator": {"space": "screen"}}
+}
+```
+
+`screen` 返回物理屏幕坐标，支持负数。`client` 返回窗口客户区坐标。编辑器按当前范围列出兼容工具，并从工具的输入定义生成表单。插件只收到用户填写的参数，不会自动收到窗口句柄、截图或其他定位方式的结果。需要特定目标信息时请声明相应参数。
+
+命中时返回 MCP `structuredContent`，例如 `{"found":true,"center_x":320,"center_y":180}`，坐标必须为整数。明确未命中返回 `{"found":false}`。多处命中无法区分时应报告错误。查找可能重复执行，插件应只读取信息，点击由工作台另行调用。只使用可信插件，工具注解由插件作者声明。
+
+## 扩展定位修复
+
+本地只读 MCP 工具可以为失败的点击提供修复建议。按上节设置只读和本地工具注解，在 `plugin.json` 的 `extensions.local.rmt.workbench.tools` 中声明工具。
+
+```json
+{
+  "worker/review": {"macro": true, "repair": {"mode": "suggest"}}
+}
+```
+
+输入定义中声明对象参数 `context`。用户选择插件并确认分析时，工具收到失败信息、定位范围、定位方式和用户选择读取的控件候选。截图、完整宏和控件选择器不会附带发送。
+
+```json
+{"context":{"error":"未找到控件","scope":"window","methods":[{"type":"control","label":"控件 · 提交"}],"candidates":[{"id":"C1","title":"Button · 确认提交"}]}}
+```
+
+通过 MCP `structuredContent` 返回说明和建议。每条建议使用候选中的原始 `id` 或一行 OCR 查找文字 `text`，二选一。没有合适建议时返回空数组。工作台在本地解析候选，用户可以先测试定位，再决定是否应用。
+
+```json
+{"summary":"按钮名称可能已变化","suggestions":[{"id":"C1","reason":"控件名称与原操作相符"},{"text":"确认提交","reason":"可以尝试按文字定位"}]}
+```
+
 ## 扩展宏录制
 
 Windows 录制器支持动作映射、事件源和整理建议，可单独使用。下面是 `plugin.json` 中 `extensions.local.rmt.workbench.tools` 的内容，`worker` 对应本插件的 MCP 服务名。
@@ -129,6 +165,20 @@ Windows 录制器支持动作映射、事件源和整理建议，可单独使用
 在「外部工具 · 手动选择」中勾选要提供给模型的工具。插件默认授权和单项授权均由宿主保存，插件无需修改标准清单。外部服务的 `tools/list` 可提供 MCP `annotations`。在自动判断模式下，工作台只对已信任、已勾选、声明 `readOnlyHint: true` 且 `openWorldHint: false` 的外部工具免确认。仅写入询问模式只要求明确只读。若同时声明 `destructiveHint: true`，两种模式都会询问。工具定义变化会使原有单项允许失效。
 
 手动使用技能时，在输入框开头键入 `/插件名:技能名`，也可以在「技能 · 模型可按需读取正文，工具需单独授权」中勾选技能。读取技能无需再次确认，不会给工具授权。
+
+## 插件自定义日志
+
+本地 MCP 服务可以在初始化响应的 `capabilities` 中声明 `"logging": {}`，然后通过标准输出发送单行 JSON-RPC 通知。通知使用 `notifications/message`，省略 `id`，无需等待回复。例如，记录一次批处理进度。
+
+```json
+{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","logger":"batch","data":{"message":"已完成本批转换","count":8,"elapsedMs":120}}}
+```
+
+在工作台日志中选择「插件」查看。级别 `debug`、`info`、`warning`、`error` 分别对应调试、信息、警告、错误，`notice` 归入信息，`critical`、`alert` 和 `emergency` 归入错误。实际记录受工作台日志级别设置限制。
+
+- `logger` 可省略，最多保留 64 个字符。`data` 可用一段文字或包含 `message` 的对象，正文最多保留 320 个字符。对象还可附带数值字段 `count`、`total`、`attempt`、`elapsedMs`、`durationMs`，其余字段会被忽略。
+- 工作台从当前连接确定插件名、服务名和进程号。连接上只有一次工具调用在执行时，日志可自动关联该调用的追踪标识。并发调用无法区分时不做关联。
+- 仅发送必要的状态说明和统计值。请勿在正文或记录器名称中放入密码、令牌、命令行、用户输入、工具参数或返回内容。工作台会尝试遮盖常见敏感信息，但无法识别所有私密内容。普通文本和 `stderr` 不作为插件日志采集。
 
 ## 服务实例与并发
 

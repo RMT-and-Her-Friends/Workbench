@@ -1,6 +1,6 @@
 //! One service binding per caller. All tools in the same invocation of the
 //! macro engine or agent share it. Entries do not keep retired services alive.
-use super::{CHANGED, Server, State};
+use super::{CHANGED, Server, State, logging::SessionLog};
 use crate::plugins::{Instance, ServicePolicy};
 use rmcp::{
     RoleClient,
@@ -116,6 +116,7 @@ impl Monitor {
 // while the child is still exiting, and an old snapshot may outlive the child.
 struct Child {
     transport: TokioChildProcess,
+    log: Arc<SessionLog>,
     _data: InstanceData,
     slot: Option<OwnedSemaphorePermit>,
     closing: watch::Receiver<bool>,
@@ -129,9 +130,11 @@ impl ManagedChild {
         data: InstanceData,
         slot: Option<OwnedSemaphorePermit>,
         closing: watch::Receiver<bool>,
+        log: Arc<SessionLog>,
     ) -> Self {
         Self(Some(Child {
             transport,
+            log,
             _data: data,
             slot,
             closing,
@@ -154,13 +157,22 @@ impl Transport<RoleClient> for ManagedChild {
         tokio::select! {
             biased;
             _ = child.closing.wait_for(|closing| *closing) => None,
-            message = child.transport.receive() => message,
+            message = child.transport.receive() => {
+                match &message {
+                    Some(message) => child.log.observe(message),
+                    None => child.log.event("warn", "MCP 服务连接断开"),
+                }
+                message
+            },
         }
     }
 
     async fn close(&mut self) -> std::io::Result<()> {
         if let Some(child) = &mut self.0 {
-            child.transport.graceful_shutdown().await?;
+            child.transport.graceful_shutdown().await.inspect_err(|_| {
+                child.log.event("warn", "MCP 服务未能正常退出");
+            })?;
+            child.log.event("debug", "MCP 服务连接已关闭");
             self.0.take();
         }
         Ok(())

@@ -54,7 +54,7 @@ fn details(args: &Map<String, Value>) -> String {
     let mut rows = vec![];
     for (k, v) in args {
         let label = match k.as_str() {
-            "window_id" | "path" | "mode" | "backend" => continue,
+            "window_id" | "path" | "desktop" | "mode" | "backend" => continue,
             "steps" if v.is_array() => {
                 for (i, step) in v.as_array().unwrap().iter().enumerate() {
                     rows.push(format!("{}. {}", i + 1, step));
@@ -210,10 +210,19 @@ pub fn prepare(
         }
         "ocr" if name == "list_ocr_languages" => input = "本机 OCR 语言列表".to_owned(),
         "vision" | "ocr" => {
-            input = match (args.contains_key("window_id"), args.contains_key("path")) {
-                (true, false) => window()?,
-                (false, true) => arg("path")?.to_owned(),
-                _ => return Err("请选择窗口或图片中的一项。".into()),
+            let desktop = match args.get("desktop") {
+                None => false,
+                Some(value) => value.as_bool().ok_or(BAD)?,
+            };
+            input = match (
+                args.contains_key("window_id"),
+                args.contains_key("path"),
+                desktop,
+            ) {
+                (true, false, false) => window()?,
+                (false, true, false) => arg("path")?.to_owned(),
+                (false, false, true) => "整个桌面（所有显示器的可见画面）".to_owned(),
+                _ => return Err("请选择窗口、图片或整个桌面中的一项。".into()),
             };
             preview = details(&args);
         }
@@ -395,5 +404,46 @@ pub fn summary(name: &str, v: &Value) -> String {
             format!("已完成 {completed}/{} 步", count("steps"))
         }
         _ => "已完成".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn desktop_consent_requires_an_explicit_and_exclusive_source() {
+        let windows = HashMap::from([("w".into(), "窗口".into())]);
+        for (group, name) in [("vision", "find_image"), ("ocr", "read_text")] {
+            let entry = Entry {
+                spec: json!({"group":group,"name":name,"approval":true,
+                    "parameters":{"properties":{"desktop":{},"window_id":{},"path":{},"region":{}},"additionalProperties":false}}),
+                invoke: std::sync::Arc::new(|_, _| unreachable!()),
+                remember: None,
+            };
+            let action = |args: Value| prepare(&entry, &args.to_string(), &windows);
+            let approved =
+                action(json!({"desktop":true,"region":{"x":20,"y":0,"width":1,"height":1}}))
+                    .unwrap();
+            assert!(approved.input.contains("整个桌面"));
+            assert!(approved.preview.contains("识别区域"));
+            assert_eq!(
+                action(json!({"path":"image.png"})).unwrap().input,
+                "image.png"
+            );
+            assert!(action(json!({"window_id":"w","desktop":false})).is_ok());
+            for args in [
+                json!({}),
+                json!({"desktop":false}),
+                json!({"desktop":"true"}),
+                json!({"desktop":true,"window_id":"w"}),
+                json!({"desktop":true,"path":"p"}),
+                json!({"desktop":null,"path":"p"}),
+                json!({"window_id":"w","path":"p"}),
+            ] {
+                assert!(action(args).is_err());
+            }
+        }
     }
 }

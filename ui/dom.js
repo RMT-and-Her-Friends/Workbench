@@ -6,6 +6,9 @@ export function h(tag, cls, ...children) {
 }
 
 const paths = {
+  journal:'M5 3h14a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Zm3 5h8M8 12h8M8 16h5',
+  download:'M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5',
+  filter:'M3 6h18M6 12h12M9 18h6',
   macro:'M5 8a3 3 0 1 0 0-6 3 3 0 1 0 0 6Zm14 14a3 3 0 1 0 0-6 3 3 0 1 0 0 6ZM5 8v7a4 4 0 0 0 4 4h7M8 5h11v7m-4-4 4 4 4-4',
   play:'M6 4v16l13-8Z',
   debug:'M9 7V5a3 3 0 0 1 6 0v2M6 8h12v7a6 6 0 0 1-12 0zM6 9 3 6m15 3 3-3M6 13H2m16 0h4M7 18l-4 2m14-2 4 2m-9-7v8',

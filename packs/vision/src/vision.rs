@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const INVALID: &str = "图像搜索参数无效，请选择窗口或图片中的一项。";
+const INVALID: &str = "图像搜索参数无效，请选择窗口、图片或整个桌面中的一项。";
 const MAX_RESULTS: usize = 32;
 const MAX_TEMPLATES: usize = 8;
 const BUDGET: Duration = Duration::from_secs(25);
@@ -39,6 +39,7 @@ pub fn catalog() -> Vec<Value> {
         let mut fields = json!({
             "window_id":{"type":"string","description":"list_windows 返回的编号。与 path 二选一。"},
             "path":{"type":"string","description":"待搜索的本机 PNG 或 JPEG 绝对路径。与 window_id 二选一。"},
+            "desktop":rmt_vision_source::desktop_schema(),
             "region":rmt_vision_source::region_schema(),
             "tolerance":{"type":"integer","minimum":0,"maximum":255,"default":DEFAULT_TOLERANCE,
                 "description":"每个颜色分量允许的最大差值。设为 0 可精确匹配。"},
@@ -107,6 +108,8 @@ pub fn catalog() -> Vec<Value> {
 struct ImageArgs {
     window_id: Option<String>,
     path: Option<String>,
+    #[serde(default)]
+    desktop: bool,
     region: Option<Region>,
     template_path: Option<String>,
     template_paths: Option<Vec<String>>,
@@ -122,6 +125,8 @@ struct ImageArgs {
 struct PatternArgs {
     window_id: Option<String>,
     path: Option<String>,
+    #[serde(default)]
+    desktop: bool,
     region: Option<Region>,
     points: Vec<Point>,
     tolerance: Option<u8>,
@@ -162,14 +167,14 @@ pub fn execute(name: &str, arguments: &str, cancelled: &AtomicBool) -> Result<Va
                 _ => return Err(INVALID.into()),
             };
             let similarity = a.similarity.unwrap_or(1.0);
-            if !(0.0 < similarity && similarity <= 1.0) || a.path.is_some() == a.window_id.is_some()
-            {
+            if !(0.0 < similarity && similarity <= 1.0) {
                 return Err(INVALID.into());
             }
             let max_results = limit(a.max_results)?;
             let mut frame = load(
                 a.window_id.as_deref(),
                 a.path.as_deref(),
+                a.desktop,
                 a.region,
                 cancelled,
             )?;
@@ -179,7 +184,7 @@ pub fn execute(name: &str, arguments: &str, cancelled: &AtomicBool) -> Result<Va
             let mut scan = Scan::new(&frame, cancelled, deadline);
             let mut search = |path: &str| {
                 scan.check()?;
-                let mut template = load(None, Some(path), None, cancelled)?;
+                let mut template = load(None, Some(path), false, None, cancelled)?;
                 scan.check()?;
                 if a.grayscale {
                     grayscale(&mut template);
@@ -205,6 +210,7 @@ pub fn execute(name: &str, arguments: &str, cancelled: &AtomicBool) -> Result<Va
             let frame = load(
                 a.window_id.as_deref(),
                 a.path.as_deref(),
+                a.desktop,
                 a.region,
                 cancelled,
             )?;
@@ -280,8 +286,8 @@ impl<'a> Scan<'a> {
         if !self.sums.is_empty() {
             return Ok(());
         }
-        // The source limits each image to 9 million pixels. Row sums and
-        // their cumulative totals therefore fit in u32 even on white frames.
+        // A desktop prefix may overflow u32. Rectangle differences modulo
+        // 2^32 are exact because templates are limited to 9 million pixels.
         let stride = self.frame.width as usize + 1;
         let mut sums = vec![0u32; stride * (self.frame.height as usize + 1)];
         for (y, row) in self.frame.rgba.chunks_exact((stride - 1) * 4).enumerate() {
@@ -290,7 +296,7 @@ impl<'a> Scan<'a> {
             for (x, p) in row.as_chunks::<4>().0.iter().enumerate() {
                 sum += gray(p);
                 let i = y * stride + x + 1;
-                sums[i + stride] = sums[i] + sum;
+                sums[i + stride] = sums[i].wrapping_add(sum);
             }
         }
         self.sums = sums;
@@ -302,7 +308,9 @@ impl<'a> Scan<'a> {
         let top = (y * stride + x) as usize;
         let bottom = top + (height * stride) as usize;
         let width = width as usize;
-        (self.sums[bottom + width] - self.sums[bottom]) - (self.sums[top + width] - self.sums[top])
+        self.sums[bottom + width]
+            .wrapping_sub(self.sums[bottom])
+            .wrapping_sub(self.sums[top + width].wrapping_sub(self.sums[top]))
     }
 }
 
@@ -477,8 +485,8 @@ impl Pattern {
                 let (dx, dy) = self.anchor.unwrap_or_default();
                 let (cx, cy) = self.anchor.unwrap_or((self.width / 2, self.height / 2));
                 matches.push(json!({
-                    "x":frame.x+x+dx, "y":frame.y+y+dy,
-                    "center_x":frame.x+x+cx, "center_y":frame.y+y+cy,
+                    "x":frame.x+(x+dx) as i32, "y":frame.y+(y+dy) as i32,
+                    "center_x":frame.x+(x+cx) as i32, "center_y":frame.y+(y+cy) as i32,
                     "width":self.width, "height":self.height,
                     "score":(total-misses) as f64 / total as f64,
                 }));

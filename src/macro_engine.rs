@@ -9,12 +9,16 @@ mod calls;
 mod debug;
 mod failure;
 mod flow;
+mod marker;
+mod repair;
+mod target;
 mod tasks;
 mod variables;
 pub mod worker;
 pub use debug::Debugger;
 use failure::{Fault, Policy};
 use flow::Flow;
+pub use repair::Repair;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
@@ -26,6 +30,9 @@ pub use variables::Shared;
 #[derive(Deserialize, Serialize)]
 struct Node {
     id: String,
+    // Determined by the host, including handlers around nested branches.
+    #[serde(skip)]
+    caught: bool,
     #[serde(default)]
     disabled: bool,
     #[serde(default)]
@@ -58,6 +65,7 @@ enum Action {
         value: Value,
     },
     Tool(Call),
+    Target(target::Target),
     Flow(Flow),
     Variable(variables::Variable),
     If {
@@ -134,8 +142,9 @@ pub struct Engine {
     parameters: Option<Value>,
     nodes: Vec<Node>,
     children: calls::Children,
-    entries: Vec<Entry>,
+    entries: Arc<[Entry]>,
     list: Option<usize>,
+    repair: Option<Arc<Repair>>,
 }
 
 impl Engine {
@@ -153,7 +162,15 @@ impl Engine {
                 && e.spec["blocked"] != true
         });
         let nodes = checked_steps(steps, &entries, list, parameters.is_some())?;
-        Ok(Self {
+        Ok(Self::prepared(nodes, entries, list, parameters))
+    }
+    fn prepared(
+        nodes: Vec<Node>,
+        entries: Vec<Entry>,
+        list: Option<usize>,
+        parameters: Option<Value>,
+    ) -> Self {
+        Self {
             approval: Arc::default(),
             cancelled: Arc::default(),
             shared: Arc::default(),
@@ -161,9 +178,10 @@ impl Engine {
             parameters,
             nodes,
             children: HashMap::new(),
-            entries,
+            entries: entries.into(),
             list,
-        })
+            repair: None,
+        }
     }
     pub fn run(self, report: impl Fn(Value) -> bool) -> Result<Option<Value>, String> {
         self.execute(report).map(|(_, returned)| returned)
@@ -199,6 +217,8 @@ impl Engine {
             seq: 0,
             windows: None,
             debugging: false,
+            repair: self.repair.as_deref(),
+            replacements: HashMap::new(),
             children: &self.children,
             tasks: self.tasks.as_ref(),
             stack: Vec::new(),
@@ -237,7 +257,7 @@ fn checked_steps(
         list,
         &mut HashSet::new(),
         &mut available,
-        false,
+        Block::default(),
     )?;
     Ok(nodes)
 }
@@ -403,6 +423,12 @@ fn check_values(schema: &Value, args: &Map<String, Value>, unbound: bool) -> Res
     Ok(())
 }
 
+#[derive(Clone, Copy, Default)]
+struct Block {
+    in_loop: bool,
+    caught: bool,
+}
+
 // Validate both branches before the first operation. Never resolve by title or
 // an adapted chat function name, and never copy access flags from saved data.
 fn preflight(
@@ -411,7 +437,7 @@ fn preflight(
     list: Option<usize>,
     ids: &mut HashSet<String>,
     variables: &mut HashSet<String>,
-    in_loop: bool,
+    block: Block,
 ) -> Result<bool, String> {
     let mut falls_through = true;
     for node in nodes.iter_mut().filter(|n| !n.disabled) {
@@ -422,18 +448,20 @@ fn preflight(
             return Err("请先修正未完成的参数编辑。".into());
         }
         let check = |path: &str| check_path(variables, path);
+        node.caught = block.caught;
         node.shared_inputs = node.action.shared_inputs();
         if node.failure.is_some() && !matches!(node.action, Action::Tool(_)) {
             return Err("只有普通工具动作可以设置失败处理。".into());
         }
         match &mut node.action {
+            Action::Target(target) => target.validate(entries, list)?,
             Action::Try(handler) => {
-                falls_through &= handler.validate(entries, list, ids, variables, in_loop)?;
+                falls_through &= handler.validate(entries, list, ids, variables, block)?;
             }
             Action::Call(call) => call.validate(variables)?,
             Action::Task(task) => task.validate(variables)?,
             Action::Break | Action::Continue => {
-                if !in_loop {
+                if !block.in_loop {
                     return Err("「跳出循环」和「继续循环」只能放在循环内部。".into());
                 }
                 falls_through = false;
@@ -454,9 +482,8 @@ fn preflight(
                 bindings(right, &check)?;
                 let mut primary = variables.clone();
                 let mut alternate = variables.clone();
-                let then_reaches = preflight(then, entries, list, ids, &mut primary, in_loop)?;
-                let else_reaches =
-                    preflight(otherwise, entries, list, ids, &mut alternate, in_loop)?;
+                let then_reaches = preflight(then, entries, list, ids, &mut primary, block)?;
+                let else_reaches = preflight(otherwise, entries, list, ids, &mut alternate, block)?;
                 // Only paths that reach the next step need to supply its inputs.
                 match (then_reaches, else_reaches) {
                     (true, true) => primary.retain(|key| alternate.contains(key)),
@@ -484,7 +511,7 @@ fn preflight(
                     list,
                     ids,
                     variables,
-                    in_loop,
+                    block,
                 )?;
                 flow.call.publish(variables);
             }
@@ -541,9 +568,10 @@ impl Call {
         let spec = &entry.spec;
         if candidates.next().is_some()
             || (is_flow && definition.as_deref().is_none_or(str::is_empty))
-            || definition
-                .as_ref()
-                .is_some_and(|d| spec["definition"] != *d)
+            || definition.as_ref().is_some_and(|d| {
+                spec["definition"] != *d
+                    && (args.contains_key("desktop") || spec["previousDefinition"] != *d)
+            })
         {
             return Err(format!(
                 "动作 {raw_name} 的定义已变化，请检查参数并重新选择。"
@@ -694,12 +722,15 @@ struct Run<'a> {
     seq: usize,
     windows: Option<Value>,
     debugging: bool,
+    repair: Option<&'a Repair>,
+    replacements: HashMap<(Option<String>, String), Arc<target::Target>>,
     shared: &'a Shared,
     stop: &'a AtomicBool,
 }
 
 #[derive(Serialize, Deserialize)]
 enum StepData {
+    Target,
     Spawn(Result<Map<String, Value>, String>),
     Task(Result<String, String>),
     Enter(Result<Option<String>, String>),
@@ -752,6 +783,9 @@ fn walk(
         node.load_shared(variables, dispatch)?;
         let resolve = |path: &str| lookup(variables, path).map(|v| Some(v.clone()));
         match &node.action {
+            Action::Target(_) => {
+                dispatch(node, StepData::Target)?;
+            }
             Action::Try(handler) => {
                 let signal =
                     handler.drive(node, children, variables, debug.as_deref_mut(), dispatch)?;
@@ -839,6 +873,10 @@ fn walk(
 
 impl Run<'_> {
     fn dispatch(&mut self, node: &Node, data: StepData) -> Result<Value, Fault> {
+        let _child = self
+            .stack
+            .last()
+            .map(|frame| crate::trace::enter_macro(&frame.macro_id));
         self.dispatch_inner(node, data).map_err(|mut error| {
             error.node_id.clone_from(&node.id);
             error
@@ -881,7 +919,7 @@ impl Run<'_> {
             if let Some(stack) = &stack {
                 event["stack"] = stack.clone();
             }
-            if debugging {
+            if debugging && event.get("step").is_some() {
                 // Start after approval. An implicit window lookup and the
                 // action itself have separate sequence numbers and timings.
                 let step = &mut event["step"];
@@ -901,6 +939,9 @@ impl Run<'_> {
             report(event)
         };
         match (&node.action, data) {
+            (Action::Target(target), StepData::Target) => {
+                self.repairable(node, &emit, |run, _| target.execute(run, &emit))
+            }
             (Action::Try(_), StepData::Handler(phase)) => {
                 self.seq += 1;
                 let (name, label) = phase.label();
@@ -979,7 +1020,13 @@ impl Run<'_> {
             (Action::Flow(flow), StepData::Tool(args)) => flow.invoke(self, args, &emit),
             (Action::Flow(flow), StepData::Probe(args)) => flow.sample(self, args, &emit),
             (Action::Tool(call), StepData::Tool(actual)) => {
-                let value = self.attempts(call, actual, node.failure.as_ref(), &emit)?;
+                let value = if self.repair.is_some() && actual.is_ok() {
+                    self.repairable(node, &emit, |run, retry| {
+                        run.attempts(call, actual.clone(), node.failure.as_ref(), retry, &emit)
+                    })?
+                } else {
+                    self.attempts(call, actual, node.failure.as_ref(), false, &emit)?
+                };
                 Ok(if call.save_as.is_empty() {
                     Value::Null
                 } else {
@@ -1078,6 +1125,10 @@ impl Run<'_> {
             })
             .map_err(Fault::fatal)?;
         if reply["ok"] != true {
+            // A repair cannot rebind a retired or revoked catalog entry.
+            if self.repair.is_some() && reply["error"] == crate::mcp::CHANGED {
+                return Err(Fault::fatal(crate::mcp::CHANGED));
+            }
             return Err(Fault::tool(&reply));
         }
         let value = reply["result"].take();
@@ -1127,6 +1178,193 @@ mod tests {
         node["kind"] = json!("flow");
         node["branches"] = json!({"body":body});
         node
+    }
+
+    #[test]
+    fn repair_preserves_loop_turn_branch_arguments_and_child_return() {
+        let prefix = Arc::new(AtomicUsize::default());
+        let count = prefix.clone();
+        let first = entry("first", move |_| {
+            json!(count.fetch_add(1, Ordering::SeqCst) + 1)
+        });
+        let mut before = action("before", "first", json!({}));
+        before["saveAs"] = json!("prefix");
+        let calls = Arc::new(AtomicUsize::default());
+        let count = calls.clone();
+        let mut checked = entry("check", move |args| {
+            let index = count.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(args["n"], if index == 0 { 1 } else { 2 });
+            json!({"done":index == 0 || index == 4,"n":args["n"]})
+        });
+        checked.spec["macro"] = json!({"condition":{"field":"done","equals":true}});
+        let mut check = action("failed", "check", json!({"n":{"$var":"参数.n"}}));
+        check["saveAs"] = json!("saved");
+        check["failure"] = json!({"retries":1,"delayMs":0,"requireMatch":true});
+        let mut driver = controller(|ctx| {
+            let turn = ctx["state"].as_u64().unwrap_or(0);
+            assert!(turn < 2);
+            json!({"op":"run","branch":"body","state":turn+1,"value":turn+1})
+        });
+        driver.spec["flow"]["loop"] = json!(true);
+        let mut outer = flow_node(
+            "loop",
+            json!([before,
+                {"kind":"if","id":"branch","left":"prefix","op":"eq","right":{"$var":"turn"},
+                 "then":[{"kind":"call","id":"invoke","macroId":"child","args":{"n":{"$var":"turn"}},"saveAs":"ret"},
+                    {"kind":"variable","id":"add","scope":"macro","name":"sum","op":"add","value":{"$var":"ret"}}],
+                 "else":[{"kind":"return","id":"wrong"}]},
+                {"kind":"if","id":"last","left":"turn","op":"eq","right":2,"then":[
+                    {"id":"return","kind":"return","value":{"$var":"宏.sum"}}],"else":[]}
+            ]),
+        );
+        outer["itemAs"] = json!("turn");
+        let lib = json!({"items":[{"id":"main","kind":"macro","steps":[outer]},
+            {"id":"child","kind":"macro","name":"子宏","steps":[check,
+                {"id":"return","kind":"return","value":{"$var":"saved.n"}}]}]});
+        let mut engine = Engine::from_library(&lib, "main", vec![first, checked, driver]).unwrap();
+        let repair = engine.enable_repair();
+        let pauses = Cell::new(0);
+        let result = engine
+            .run(|event| {
+                if event["repair"] == true {
+                    assert_eq!(event["canReplace"], false);
+                    assert_eq!(event["stack"][0]["macroId"], "child");
+                    assert_eq!(event["nodeId"], "failed");
+                    assert_eq!(calls.load(Ordering::SeqCst), 3 + pauses.get());
+                    assert!(pauses.get() < 2);
+                    pauses.set(pauses.get() + 1);
+                    let retry = json!({"ticket":event["ticket"],"action":"retry"});
+                    repair.control(&retry).unwrap();
+                    assert!(repair.control(&retry).is_err());
+                }
+                true
+            })
+            .unwrap();
+        assert_eq!(result, Some(json!(3)));
+        assert_eq!(pauses.get(), 2);
+        assert_eq!(prefix.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn repair_respects_parent_catch_ignore_and_finally() {
+        let mut fail = entry("fail", |_| panic!());
+        fail.invoke = Arc::new(|_, _| Err("测试失败".into()));
+        let mut ignored = action("ignore", "fail", json!({}));
+        ignored["failure"] = json!({"ignore":true});
+        let lib = json!({"items":[{"id":"main","kind":"macro","steps":[ignored,
+            {"id":"guard","kind":"try","body":[{"id":"call","kind":"call","macroId":"child","args":{}}],
+             "catch":[{"id":"handled","kind":"variable","op":"set","scope":"macro","name":"id","value":{"$var":"错误.nodeId"}}],
+             "finally":[{"kind":"variable","id":"clean","scope":"macro","name":"count","op":"add","value":1}]},
+            {"id":"guard2","kind":"try","body":[action("outside","fail",json!({}))],
+             "catch":[{"kind":"return","id":"inactive","disabled":true}],
+             "finally":[{"kind":"return","id":"cleanup","value":[{"$var":"宏.id"},{"$var":"宏.count"}]}]}]},
+            {"id":"child","kind":"macro","name":"子宏","steps":[action("inside","fail",json!({}))]}]});
+        let mut engine = Engine::from_library(&lib, "main", vec![fail]).unwrap();
+        let repair = engine.enable_repair();
+        let order = RefCell::new(vec![]);
+        let error = engine
+            .run(|event| {
+                if event["repair"] == true {
+                    assert_eq!(event["nodeId"], "outside");
+                    order.borrow_mut().push("pause");
+                    repair
+                        .control(&json!({"ticket":event["ticket"],"action":"fail"}))
+                        .unwrap();
+                }
+                if event["nodeId"] == "cleanup" && event["step"]["state"] == "success" {
+                    assert_eq!(event["result"], r#"["inside",1]"#);
+                    order.borrow_mut().push("finally");
+                }
+                true
+            })
+            .unwrap_err();
+        assert_eq!(error, "测试失败");
+        assert_eq!(order.into_inner(), ["pause", "finally"]);
+    }
+
+    #[test]
+    fn denied_or_cancelled_repairs_never_replay_an_action() {
+        let calls = Arc::new(AtomicUsize::default());
+        let count = calls.clone();
+        let mut fail = entry("fail", |_| panic!());
+        fail.invoke = Arc::new(move |_, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Err("无法执行".into())
+        });
+        let steps = json!([action("a", "fail", json!({}))]);
+        let mut engine = Engine::new(&steps, vec![fail.clone()]).unwrap();
+        let repair = engine.enable_repair();
+        let stop = engine.cancelled.clone();
+        let error = engine
+            .run(|event| {
+                if event["repair"] == true {
+                    repair
+                        .control(&json!({"ticket":event["ticket"],"action":"retry"}))
+                        .unwrap();
+                    stop.store(true, Ordering::Release);
+                }
+                true
+            })
+            .unwrap_err();
+        assert_eq!(error, crate::tool_executor::CANCELLED);
+        fail.spec["approval"] = json!(true);
+        let mut engine = Engine::new(&steps, vec![fail]).unwrap();
+        engine.enable_repair();
+        let approval = engine.approval.clone();
+        let error = engine
+            .run(|event| {
+                assert_ne!(event["repair"], true);
+                if let Some(ticket) = event["ticket"].as_str() {
+                    approval.decide(ticket, "deny").unwrap();
+                }
+                true
+            })
+            .unwrap_err();
+        assert!(error.contains("拒绝"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn repair_rebinds_a_missing_window_and_aborts_if_access_changed() {
+        let polls = Arc::new(AtomicUsize::default());
+        let count = polls.clone();
+        let mut list = entry("list_windows", move |_| {
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                json!({"windows":[]})
+            } else {
+                json!({"windows":[{"title":"表单","window_id":"new"}]})
+            }
+        });
+        list.spec["group"] = json!("desktop");
+        let mut control = entry("invoke_control", |_| panic!());
+        control.spec["group"] = json!("uia");
+        control.spec["parameters"]["properties"] = json!({"window_id":{"type":"string"}});
+        control.invoke = Arc::new(|args, _| {
+            assert_eq!(args["window_id"], "new");
+            Err(crate::mcp::CHANGED.into())
+        });
+        let step = action(
+            "a",
+            "invoke_control",
+            json!({"window_id":{"$window":"表单"},"name":"保存"}),
+        );
+        let mut engine = Engine::new(&json!([step]), vec![list, control]).unwrap();
+        let repair = engine.enable_repair();
+        let error = engine
+            .run(|event| {
+                if event["repair"] == true {
+                    assert_eq!(polls.load(Ordering::SeqCst), 1);
+                    assert!(event["message"].as_str().unwrap().contains("表单"));
+                    repair
+                        .control(&json!({"ticket":event["ticket"],"action":"retry"}))
+                        .unwrap();
+                }
+                true
+            })
+            .unwrap_err();
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+        assert_eq!(error, crate::mcp::CHANGED);
     }
 
     #[test]

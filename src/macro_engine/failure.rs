@@ -109,6 +109,7 @@ impl Run<'_> {
         call: &Call,
         actual: Result<Map<String, Value>, String>,
         policy: Option<&Policy>,
+        manual_retry: bool,
         emit: &dyn Fn(Value) -> bool,
     ) -> Result<Value, Fault> {
         let Some(policy) = policy else {
@@ -123,7 +124,7 @@ impl Run<'_> {
         let mut args = actual;
         loop {
             self.tools.check()?;
-            let last = attempt > policy.retries;
+            let last = manual_retry || attempt > policy.retries;
             let current = if last {
                 std::mem::replace(&mut args, Ok(Map::new()))
             } else {
@@ -211,7 +212,7 @@ impl Handler {
         list: Option<usize>,
         ids: &mut HashSet<String>,
         variables: &HashSet<String>,
-        in_loop: bool,
+        block: super::Block,
     ) -> Result<bool, String> {
         let body = preflight(
             &mut self.body,
@@ -219,18 +220,21 @@ impl Handler {
             list,
             ids,
             &mut variables.clone(),
-            in_loop,
+            super::Block {
+                caught: block.caught || self.catch.iter().any(|n| !n.disabled),
+                ..block
+            },
         )?;
         let mut caught = variables.clone();
         caught.insert("错误".into());
-        let catch = preflight(&mut self.catch, entries, list, ids, &mut caught, in_loop)?;
+        let catch = preflight(&mut self.catch, entries, list, ids, &mut caught, block)?;
         let cleanup = preflight(
             &mut self.finally,
             entries,
             list,
             ids,
             &mut variables.clone(),
-            in_loop,
+            block,
         )?;
         Ok(cleanup && (body || catch && self.catch.iter().any(|n| !n.disabled)))
     }

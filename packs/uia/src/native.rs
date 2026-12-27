@@ -386,7 +386,11 @@ pub(super) fn run(target: &Target, args: &Args, tool: &str, stop: &AtomicBool) -
             return Err(STALE.into());
         }
         let listing = tool == "list_controls";
-        let origin = if listing { client_origin(target) } else { None };
+        let origin = if listing || tool == "find_control" {
+            client_origin(target)
+        } else {
+            None
+        };
         let mut scan = Scan::new(&api, stop, (!listing).then_some(args), origin)?;
         scan.children(&root, 1, None)?;
         scan.check()?;
@@ -409,6 +413,9 @@ pub(super) fn run(target: &Target, args: &Args, tool: &str, stop: &AtomicBool) -
         };
         let item = &scan.controls[0];
         if tool == "find_control" {
+            if scan.origin.is_some() && scan.origin != client_origin(target) {
+                return Err(STALE.into());
+            }
             let mut result = json!(item);
             result["found"] = json!(true);
             return Ok(result);

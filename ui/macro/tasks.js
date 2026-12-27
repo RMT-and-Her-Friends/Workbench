@@ -8,14 +8,14 @@ function stateOf(job){
   if(job.stopping)return 'stopping'
   if(job.approval)return 'approval'
   if(job.checking)return 'checking'
-  return job.debug?.state==='paused'?'paused':'running'
+  return job.repair||job.debug?.state==='paused'?'paused':'running'
 }
 function describe(job){
   const {id,parentId,parentName,detached,saveAs}=job
   const name=job.item?.name??job.name
   const kind=parentId?(detached?'独立子任务':'跟随父任务'):
     job.debug?'调试':job.trigger?'触发 · '+job.trigger.label:'手动运行'
-  return {id,name,kind,parentId,parentName,detached,saveAs}
+  return {id,name,kind,parentId,parentName,detached,saveAs,traceId:job.traceId||id}
 }
 function row({id,name,kind,parentId,parentName,detached,saveAs},state){
   const heading=h('div','task-heading',h('strong','',name),saveAs?h('span','task-output',saveAs):null,
@@ -45,20 +45,21 @@ function row({id,name,kind,parentId,parentName,detached,saveAs},state){
   }
   return el
 }
-function finishedRow(record){
+function finishedRow(record,openLog){
   const el=row(record,record.state)
   const elapsed=record.ms!=null?' · '+record.ms+' ms':''
-  el.firstChild.append(h('small','',record.time+elapsed))
+  el.firstChild.append(h('small','',record.time+elapsed),button('task-journal','日志',()=>openLog(record.traceId),'journal'))
   if(record.result)el.append(h('pre','',record.result))
   return el
 }
 
-export function taskPanel({allJobs,stop,stopAll,consent}){
+export function taskPanel({allJobs,stop,stopAll,consent,journal}){
   const open=role('macro-tasks'),panel=role('macro-task-panel')
   const summary=panel.querySelector('[role=status]'),warning=panel.querySelector('[role=alert]')
   const active=panel.querySelector('.task-active'),history=panel.querySelector('.task-history')
   const all=role('macro-stop-all'),stopButton=role('task-stop-all')
   const recent=[],rows=new Map()
+  const openLog=id=>{panel.close();journal(id)}
   // Leave other approvals and their keyboard focus intact when a run changes.
   function render(job){
     const old=rows.get(job.id)
@@ -96,7 +97,7 @@ export function taskPanel({allJobs,stop,stopAll,consent}){
     if(recent.length>historyLimit)recent.pop()
     if(!panel.open)return
     history.parentElement.hidden=false
-    history.prepend(finishedRow(record))
+    history.prepend(finishedRow(record,openLog))
     if(history.childElementCount>historyLimit)history.lastElementChild.remove()
   }
   open.onclick=()=>{
@@ -104,7 +105,7 @@ export function taskPanel({allJobs,stop,stopAll,consent}){
     rows.clear()
     active.replaceChildren()
     history.parentElement.hidden=!recent.length
-    history.replaceChildren(...recent.map(finishedRow))
+    history.replaceChildren(...recent.map(record=>finishedRow(record,openLog)))
     panel.showModal()
     update(...allJobs())
     panel.querySelector('.task-list').scrollTop=0

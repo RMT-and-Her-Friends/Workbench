@@ -31,6 +31,7 @@ if (!process.argv.includes('--quick')) {
     run(process.execPath, 'conformance/ai-windows.mjs')
     run(process.execPath, 'conformance/ai-tools-windows.mjs')
     run(process.execPath, 'conformance/mcp-windows.mjs')
+    run(process.execPath, 'conformance/journal-windows.mjs')
     run(process.execPath, 'conformance/plugins-windows.mjs')
     run(process.execPath, 'conformance/parallel-macros-windows.mjs')
     run(process.execPath, 'conformance/flows-windows.mjs')

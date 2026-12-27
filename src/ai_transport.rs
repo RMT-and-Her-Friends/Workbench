@@ -1,6 +1,6 @@
 //! Blocking, per-request transport for the desktop chat worker.
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     io::{BufRead, BufReader, Read},
@@ -10,7 +10,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use ureq::{
     Agent, Body,
@@ -23,6 +23,11 @@ const INVALID_KEY: &str = "API 密钥格式不正确。";
 const INVALID_REPLY: &str = "模型服务的响应格式不正确。";
 const TOO_LARGE: &str = "模型服务的响应过大。";
 const TIMEOUT: &str = "模型服务响应超时，请重试。";
+const TLS_FAILURE: &str = "模型服务的安全连接失败，请检查证书。";
+const CONNECTION_FAILURE: &str = "无法连接模型服务或连接已中断，请检查地址和网络。";
+const ACCESS_DENIED: &str = "模型服务拒绝访问，请检查密钥和模型权限。";
+const RATE_LIMIT: &str = "请求过于频繁或额度不足，请稍后重试。";
+const NOT_FOUND: &str = "找不到模型或接口，请检查服务地址和模型名称。";
 const CANCELLED: &str = "已取消";
 const MAX_MODELS_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_STREAM_BYTES: u64 = 16 * 1024 * 1024;
@@ -55,6 +60,8 @@ struct Chat<'a> {
     tools: Option<&'a [Value]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     thinking: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<Value>,
     stream: bool,
 }
 
@@ -77,7 +84,11 @@ impl<'a> Chat<'a> {
             messages,
             tools,
             stream: true,
-            thinking: standard_tools.then(|| serde_json::json!({"type":"disabled"})),
+            thinking: standard_tools.then(|| json!({"type":"disabled"})),
+            // Only opt in at the official endpoint. Compatible servers may
+            // reject unknown options and a retry could duplicate a paid call.
+            stream_options: (base.trim_end_matches('/') == "https://api.openai.com/v1")
+                .then(|| json!({"include_usage":true})),
         }
     }
 }
@@ -140,10 +151,29 @@ fn transport_error(error: ureq::Error) -> String {
         Error::Timeout(_) => TIMEOUT,
         Error::Io(e) if e.kind() == std::io::ErrorKind::TimedOut => TIMEOUT,
         Error::BodyExceedsLimit(_) => TOO_LARGE,
-        Error::Tls(_) => "模型服务的安全连接失败，请检查证书。",
-        _ => "无法连接模型服务或连接已中断，请检查地址和网络。",
+        Error::Tls(_) => TLS_FAILURE,
+        _ => CONNECTION_FAILURE,
     }
     .to_owned()
+}
+
+// A task can also fail in a plugin or a tool. Never interpolate its error,
+// even for debugging. Only known transport failures have a public category.
+pub fn error_kind(error: &str) -> Option<&'static str> {
+    Some(match error {
+        TIMEOUT => "timeout",
+        TLS_FAILURE => "tls",
+        CONNECTION_FAILURE => "connection",
+        INVALID_KEY | ACCESS_DENIED => "accessDenied",
+        RATE_LIMIT => "rateLimit",
+        NOT_FOUND => "notFound",
+        INVALID_BASE => "invalidBase",
+        INVALID_REPLY => "invalidReply",
+        INVALID_CALL => "invalidToolCall",
+        TOO_LARGE => "responseTooLarge",
+        TOOLS_UNSUPPORTED => "toolsUnsupported",
+        _ => return None,
+    })
 }
 
 fn request(agent: &Agent, base: &str, key: &str, chat: Option<&Chat<'_>>) -> Result<Body, String> {
@@ -172,14 +202,23 @@ fn request(agent: &Agent, base: &str, key: &str, chat: Option<&Chat<'_>>) -> Res
         None => agent.run(builder.body(()).map_err(|_| INVALID_BASE)?),
     }
     .map_err(transport_error)?;
-    match response.status().as_u16() {
+    let status = response.status().as_u16();
+    crate::journal::record(
+        "ai",
+        "debug",
+        &crate::trace::current(),
+        "模型服务响应状态",
+        json!({"operation":if chat.is_some() { "completion" } else { "models" },
+            "httpStatus":status}),
+    );
+    match status {
         200..=299 => Ok(response.into_body()),
         300..=399 => Err("模型服务要求重定向，请直接配置最终地址。".into()),
         400 | 422 | 501 if chat.is_some_and(|c| c.tools.is_some()) => Err(TOOLS_UNSUPPORTED.into()),
-        401 | 403 => Err("模型服务拒绝访问，请检查密钥和模型权限。".into()),
-        404 => Err("找不到模型或接口，请检查服务地址和模型名称。".into()),
+        401 | 403 => Err(ACCESS_DENIED.into()),
+        404 => Err(NOT_FOUND.into()),
         408 | 504 => Err(TIMEOUT.into()),
-        429 => Err("请求过于频繁或额度不足，请稍后重试。".into()),
+        429 => Err(RATE_LIMIT.into()),
         code => Err(format!("模型服务请求失败（HTTP {code}）。")),
     }
 }
@@ -304,9 +343,37 @@ impl Turn {
     }
 }
 
+// Some services repeat cumulative totals on several chunks. Keep the latest
+// reported count per field and never infer missing values or copy raw usage.
+fn collect_usage(detail: &mut Value, usage: &Value) {
+    if !usage.is_object() {
+        return;
+    }
+    for (field, count) in [
+        (
+            "inputTokens",
+            usage["prompt_tokens"]
+                .as_u64()
+                .or_else(|| usage["input_tokens"].as_u64()),
+        ),
+        (
+            "outputTokens",
+            usage["completion_tokens"]
+                .as_u64()
+                .or_else(|| usage["output_tokens"].as_u64()),
+        ),
+        ("totalTokens", usage["total_tokens"].as_u64()),
+    ] {
+        if let Some(value) = count {
+            detail[field] = Value::from(value);
+        }
+    }
+}
+
 fn read_chat(
     reader: impl Read,
     allow_tools: bool,
+    detail: &mut Value,
     mut emit: impl FnMut(&str) -> bool,
 ) -> Result<Turn, String> {
     let mut input = BufReader::new(reader);
@@ -349,6 +416,7 @@ fn read_chat(
         }
         if !data.trim().is_empty() {
             let value: Value = serde_json::from_str(&data).map_err(|_| INVALID_REPLY)?;
+            collect_usage(detail, &value["usage"]);
             if !value["error"].is_null() {
                 return Err("模型服务未能完成回答。".into());
             }
@@ -438,19 +506,37 @@ pub fn chat_cancellable(
             }
         })
         .map_err(|_| "无法启动模型请求。")?;
-    let result = request(&client, base, key, Some(&payload)).and_then(|body| {
+    let trace = crate::trace::current();
+    let started = Instant::now();
+    crate::journal::record(
+        "ai",
+        "debug",
+        &trace,
+        "发送模型请求",
+        json!({"operation":"completion","status":"started",
+            "messageCount":messages.len(),"toolCount":tools.len()}),
+    );
+    let mut detail = json!({"operation":"completion"});
+    let mut result = request(&client, base, key, Some(&payload)).and_then(|body| {
         let reader = body.into_with_config().limit(MAX_STREAM_BYTES).reader();
-        read_chat(reader, !tools.is_empty(), |text| {
+        read_chat(reader, !tools.is_empty(), &mut detail, |text| {
             !cancelled.load(Ordering::Acquire) && emit(text)
         })
     });
     drop(done);
     let _ = watcher.join();
     if cancelled.load(Ordering::Acquire) {
-        Err(CANCELLED.into())
-    } else {
-        result
+        result = Err(CANCELLED.into());
     }
+    let (level, status, message) = match &result {
+        Ok(_) => ("info", "completed", "模型请求完成"),
+        Err(e) if e == CANCELLED => ("warn", "cancelled", "模型请求已取消"),
+        Err(_) => ("error", "failed", "模型请求失败"),
+    };
+    detail["status"] = Value::from(status);
+    detail["elapsedMs"] = json!(started.elapsed().as_millis());
+    crate::journal::record("ai", level, &trace, message, detail);
+    result
 }
 
 #[cfg(test)]
@@ -529,6 +615,76 @@ mod tests {
     }
 
     #[test]
+    fn error_categories_never_copy_arbitrary_details() {
+        assert_eq!(error_kind(TIMEOUT), Some("timeout"));
+        assert_eq!(error_kind(ACCESS_DENIED), Some("accessDenied"));
+        assert_eq!(error_kind(&format!("{TIMEOUT} private")), None);
+        assert_eq!(error_kind("private plugin error"), None);
+    }
+
+    #[test]
+    fn usage_option_is_limited_to_the_official_openai_endpoint() {
+        for (base, supported) in [
+            ("https://api.openai.com/v1/", true),
+            ("https://api.openai.com.example/v1", false),
+            ("https://api.deepseek.com/v1", false),
+            ("http://127.0.0.1:11434/v1", false),
+        ] {
+            let request = serde_json::to_value(Chat::new(base, "model", &[], &[])).unwrap();
+            assert_eq!(
+                request.get("stream_options").cloned(),
+                supported.then(|| json!({"include_usage":true})),
+            );
+        }
+    }
+
+    #[test]
+    fn stream_uses_reported_token_counts_once_without_copying_other_fields() {
+        let raw = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"private\"}}],\"usage\":null}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],",
+            "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,",
+            "\"total_tokens\":12,\"extra\":\"private\"}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let mut detail = json!({"operation":"completion"});
+        let turn = read_chat(raw.as_bytes(), false, &mut detail, |_| true).unwrap();
+        assert_eq!(turn.content, "private");
+        assert_eq!(
+            detail,
+            json!({
+                "operation":"completion","inputTokens":10,"outputTokens":2,"totalTokens":12
+            })
+        );
+    }
+
+    #[test]
+    fn json_usage_keeps_zero_and_partial_counts_without_estimation() {
+        for (usage, expected) in [
+            (Value::Null, json!({})),
+            (
+                json!({"input_tokens":0,"output_tokens":8}),
+                json!({"inputTokens":0,"outputTokens":8}),
+            ),
+            (
+                json!({"prompt_tokens":"private","completion_tokens":-1,"total_tokens":1.2}),
+                json!({}),
+            ),
+            (
+                json!({"total_tokens":42,"details":{"secret":100}}),
+                json!({"totalTokens":42}),
+            ),
+        ] {
+            let raw =
+                json!({"choices":[{"message":{"content":"private"}}],"usage":usage}).to_string();
+            let mut detail = json!({});
+            read_chat(raw.as_bytes(), false, &mut detail, |_| true).unwrap();
+            assert_eq!(detail, expected);
+        }
+    }
+
+    #[test]
     fn stream_accepts_fragmented_utf8_multiline_events_and_metadata() {
         struct Bytes<'a>(&'a [u8]);
         impl Read for Bytes<'_> {
@@ -545,7 +701,7 @@ mod tests {
             "data: {\"choices\":[],\"usage\":{}}\n\ndata: [DONE]\n\n"
         );
         let mut chunks = vec![];
-        let turn = read_chat(Bytes(input.as_bytes()), false, |part| {
+        let turn = read_chat(Bytes(input.as_bytes()), false, &mut Value::Null, |part| {
             chunks.push(part.to_owned());
             true
         })
@@ -554,7 +710,7 @@ mod tests {
         assert_eq!(turn.content, "你好 🌙");
         assert!(turn.calls.is_empty());
         assert_eq!(
-            read_chat(input.as_bytes(), false, |_| false).unwrap_err(),
+            read_chat(input.as_bytes(), false, &mut Value::Null, |_| false).unwrap_err(),
             CANCELLED
         );
     }
@@ -567,12 +723,18 @@ mod tests {
             "data: {\"error\":{\"message\":\"secret\"}}\n\n",
             "{bad json secret}",
         ] {
-            let error = read_chat(input.as_bytes(), false, |_| true).unwrap_err();
+            let error = read_chat(input.as_bytes(), false, &mut Value::Null, |_| true).unwrap_err();
             assert!(!error.contains("secret"));
         }
         let oversized = json!({"choices":[{"message":{"content":"x".repeat(MAX_TEXT_BYTES + 1)}}]});
         assert_eq!(
-            read_chat(oversized.to_string().as_bytes(), false, |_| panic!()).unwrap_err(),
+            read_chat(
+                oversized.to_string().as_bytes(),
+                false,
+                &mut Value::Null,
+                |_| panic!()
+            )
+            .unwrap_err(),
             TOO_LARGE
         );
     }
@@ -613,7 +775,7 @@ mod tests {
         );
         raw += "data: {\"choices\":[],\"usage\":{}}\n\ndata: [DONE]\n\n";
         let mut chunks = vec![];
-        let turn = read_chat(raw.as_bytes(), true, |text| {
+        let turn = read_chat(raw.as_bytes(), true, &mut Value::Null, |text| {
             chunks.push(text.to_owned());
             true
         })
@@ -627,7 +789,7 @@ mod tests {
         assert_eq!(turn.calls[1].name, "time_now");
         assert_eq!(turn.calls[1].arguments, r#"{"tz":"上海"}"#);
         assert_eq!(
-            read_chat(raw.as_bytes(), true, |_| false).unwrap_err(),
+            read_chat(raw.as_bytes(), true, &mut Value::Null, |_| false).unwrap_err(),
             CANCELLED
         );
     }
@@ -666,11 +828,20 @@ mod tests {
                 json!([{"id":"private_id","type":"other","function":{"name":"ok","arguments":"{}"}}]),
             ),
         ] {
-            let error = read_chat(bad.as_bytes(), true, |_| panic!()).unwrap_err();
+            let error =
+                read_chat(bad.as_bytes(), true, &mut Value::Null, |_| panic!()).unwrap_err();
             assert!(!error.contains("private_id"));
         }
         let unsolicited = completion(json!([call("private_id", "{}")]));
-        assert!(read_chat(unsolicited.as_bytes(), false, |_| panic!()).is_err());
+        assert!(
+            read_chat(
+                unsolicited.as_bytes(),
+                false,
+                &mut Value::Null,
+                |_| panic!()
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -680,7 +851,7 @@ mod tests {
             let mut item = call("input", &body);
             item["function"]["name"] = json!(name);
             let raw = completion(json!([item]));
-            let result = read_chat(raw.as_bytes(), true, |_| panic!());
+            let result = read_chat(raw.as_bytes(), true, &mut Value::Null, |_| panic!());
             assert_eq!(result.is_ok(), matches!(name, "edit_file" | "write_file"));
         }
     }
@@ -692,11 +863,19 @@ mod tests {
             .map(|i| call(&format!("id_{i}"), &args))
             .collect();
         let raw = completion(json!(calls));
-        let turn = read_chat(raw.as_bytes(), true, |_| panic!()).unwrap();
+        let turn = read_chat(raw.as_bytes(), true, &mut Value::Null, |_| panic!()).unwrap();
         assert_eq!(turn.calls.len(), MAX_CALLS);
         assert_eq!(turn.calls[0].arguments, args);
         calls.push(call("extra", "{}"));
-        assert!(read_chat(completion(json!(calls)).as_bytes(), true, |_| panic!()).is_err());
+        assert!(
+            read_chat(
+                completion(json!(calls)).as_bytes(),
+                true,
+                &mut Value::Null,
+                |_| panic!()
+            )
+            .is_err()
+        );
         let mut first = call("c", &args);
         first["index"] = json!(0);
         let mut raw = event(json!({"tool_calls":[first]}), None);
@@ -704,7 +883,7 @@ mod tests {
             json!({"tool_calls":[{"index":0,"function":{"arguments":"x"}}]}),
             Some("tool_calls"),
         );
-        assert!(read_chat(raw.as_bytes(), true, |_| panic!()).is_err());
+        assert!(read_chat(raw.as_bytes(), true, &mut Value::Null, |_| panic!()).is_err());
     }
 
     // Real HTTP requests stay on a one-use ephemeral loopback listener.

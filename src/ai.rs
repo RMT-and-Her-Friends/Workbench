@@ -1,6 +1,9 @@
 //! Chat IPC and lifetime management for in-flight generations.
 mod organize;
+mod repair;
+mod scene;
 
+use self::organize::Purpose::{Organize, Repair};
 use crate::{
     ai_agent::{Agent, Approval, Grants},
     ai_store::{Store, valid_id},
@@ -19,6 +22,7 @@ use std::{
         mpsc::Receiver,
     },
     thread::{self, JoinHandle},
+    time::Instant,
 };
 use tao::event_loop::EventLoopProxy;
 
@@ -60,6 +64,41 @@ impl Drop for Generation {
 }
 
 type Policies = HashMap<(String, String, String), Arc<Grants>>;
+
+// Only fixed operation labels and lifecycle data reach the journal. The task
+// result can contain arbitrary text, model output or local plugin errors.
+fn tracked<T>(
+    id: &str,
+    operation: &'static str,
+    label: &'static str,
+    provider: &'static str,
+    run: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let started = Instant::now();
+    crate::journal::record(
+        "ai",
+        "info",
+        id,
+        &format!("{label}开始"),
+        json!({"operation":operation,"provider":provider,"status":"started"}),
+    );
+    let result = crate::trace::with(id, run);
+    let (level, status, suffix) = match &result {
+        Ok(_) => ("info", "completed", "完成"),
+        Err(e) if e == crate::tool_executor::CANCELLED => ("warn", "cancelled", "已取消"),
+        Err(_) => ("error", "failed", "失败"),
+    };
+    let mut detail = json!({"operation":operation, "provider":provider, "status":status,
+        "elapsedMs":started.elapsed().as_millis()});
+    if provider == "model"
+        && let Err(error) = &result
+        && let Some(kind) = ai_transport::error_kind(error)
+    {
+        detail["reason"] = Value::from(kind);
+    }
+    crate::journal::record("ai", level, id, &format!("{label}{suffix}"), detail);
+    result
+}
 
 fn confirmed_connection(store: &Store, params: &Value) -> Result<(String, String, String), String> {
     let (base, model, key) = store.connection()?;
@@ -126,21 +165,23 @@ fn generate(
                 !flag.load(Ordering::Acquire)
                     && send(&proxy, json!({"epoch":epoch,"event":name,"data":data}))
             };
-            let result = agent.run(
-                list,
-                |messages, tools| {
-                    ai_transport::chat_cancellable(
-                        &base,
-                        &key,
-                        &model,
-                        messages,
-                        tools,
-                        flag.clone(),
-                        |text| event("ai.delta", json!({"text":text})),
-                    )
-                },
-                |update| event("ai.tool", update),
-            );
+            let result = tracked(&job, "chat", "对话生成", "model", || {
+                agent.run(
+                    list,
+                    |messages, tools| {
+                        ai_transport::chat_cancellable(
+                            &base,
+                            &key,
+                            &model,
+                            messages,
+                            tools,
+                            flag.clone(),
+                            |text| event("ai.delta", json!({"text":text})),
+                        )
+                    },
+                    |update| event("ai.tool", update),
+                )
+            });
             event("ai.done", json!({"error":result.err()}));
         })
         .map_err(|_| "无法启动模型请求。")?;
@@ -167,13 +208,24 @@ fn discover(store: &Store, proxy: Proxy, request: &Request) -> Result<JoinHandle
     thread::Builder::new()
         .name("ai-models".into())
         .spawn(move || {
-            let result = ai_transport::models(&base, &key).map(|models| json!(models));
+            let trace = rmt_workbench::token().unwrap_or_default();
+            let result = tracked(&trace, "models", "获取模型列表", "model", || {
+                ai_transport::models(&base, &key).map(|models| json!(models))
+            });
             reply(&proxy, &epoch, id, result);
         })
         .map_err(|_| "无法启动模型查询。".into())
 }
 
 pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
+    let _journal = crate::journal::start(&session.root);
+    crate::journal::record(
+        "app",
+        "info",
+        "",
+        "工作台启动",
+        json!({"version":env!("CARGO_PKG_VERSION"),"platform":std::env::consts::OS}),
+    );
     let store = Store::new(&session.root);
     let epoch = Arc::new(Mutex::new(String::new()));
     let events = epoch.clone();
@@ -185,9 +237,20 @@ pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
             json!({"epoch":current,"event":"ai.tools","data":data}),
         );
     });
+    let (log_tx, log_rx) = std::sync::mpsc::sync_channel::<Request>(8);
+    // Keep history scans and exports off the host loop handling live approvals.
+    let log_proxy = proxy.clone();
+    let reader = thread::Builder::new()
+        .name("log-queries".into())
+        .spawn(move || {
+            for req in log_rx {
+                let result = crate::journal::handle(&req.method, &req.params);
+                reply(&log_proxy, &req.epoch, req.id, result);
+            }
+        });
     let mut policies = Policies::new();
     let mut jobs: Vec<Generation> = Vec::new();
-    let mut organizer: Option<organize::Job> = None;
+    let mut reviews = HashMap::<organize::Purpose, organize::Job>::new();
     let mut macros = crate::macros::Manager::default();
     let mut discovery: Option<JoinHandle<()>> = None;
     while let Some(raw) = macros.receive(&rx, &registry, |name, data| {
@@ -204,24 +267,49 @@ pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
             continue;
         };
         jobs.retain(|job| !job.thread.is_finished());
-        if organizer
-            .as_ref()
-            .is_some_and(|job| job.thread.is_finished())
-        {
-            organizer = None;
-        }
+        reviews.retain(|_, job| !job.finished());
         // Macro initialization may precede loading chat settings. Only a new
         // WebView instance owns a new scheduler, not a chat reload in this one.
         if matches!(request.method.as_str(), "macro.open" | "ai.open") {
             let mut current = epoch.lock().unwrap();
             if *current != request.epoch {
                 macros.reload();
-                organizer = None;
+                reviews.clear();
                 *current = request.epoch.clone();
             }
         }
         let params = &request.params;
+        let request_trace = matches!(
+            request.method.as_str(),
+            "ai.generate" | "ai.organize" | "ai.repair" | "ai.repairScene" | "ai.models"
+        )
+        .then(|| {
+            params["id"]
+                .as_str()
+                .filter(|v| valid_id(v))
+                .unwrap_or_default()
+                .to_owned()
+        });
         let result = match request.method.as_str() {
+            "journal.status" => {
+                let (revision, errors) = crate::journal::revision();
+                Ok(json!({"revision":revision,"errors":errors}))
+            }
+            method if method.starts_with("journal.") => {
+                if let Err(error) = log_tx.try_send(request) {
+                    let req = match error {
+                        std::sync::mpsc::TrySendError::Full(req)
+                        | std::sync::mpsc::TrySendError::Disconnected(req) => req,
+                    };
+                    reply(
+                        &proxy,
+                        &req.epoch,
+                        req.id,
+                        Err("日志服务繁忙或不可用，请稍后再试。".into()),
+                    );
+                }
+                continue;
+            }
             #[cfg(windows)]
             "macro.image" => {
                 let _ = proxy.send_event(Event::ImagePicker(request.epoch, request.id));
@@ -230,7 +318,7 @@ pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
             method if method.starts_with("macro.") => {
                 let target = proxy.clone();
                 let origin = request.epoch.clone();
-                macros.handle(
+                let response = macros.handle(
                     &session.root,
                     &registry,
                     method,
@@ -238,7 +326,25 @@ pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
                     move |name, data| {
                         send(&target, json!({"epoch":origin,"event":name,"data":data}))
                     },
-                )
+                );
+                if response.is_err() && matches!(method, "macro.run" | "macro.open" | "macro.put") {
+                    let text = match method {
+                        "macro.run" => "宏未能启动",
+                        "macro.put" => "宏库保存失败",
+                        _ => "宏库读取失败",
+                    };
+                    crate::journal::record(
+                        "macro",
+                        "error",
+                        params["id"]
+                            .as_str()
+                            .filter(|v| valid_id(v))
+                            .unwrap_or_default(),
+                        text,
+                        json!({"macroId":params["macroId"].as_str().filter(|v|v.len()<=128&&v.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'-'|b'_')))}),
+                    );
+                }
+                response
             }
             "ai.open" => {
                 jobs.clear();
@@ -301,27 +407,61 @@ pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
                 .map(|_| Value::Null),
             "ai.configure" => store.configure(params).inspect(|_| {
                 policies.clear();
-                if organizer.as_ref().is_some_and(|job| job.uses_model) {
-                    organizer = None;
-                }
+                reviews.retain(|_, job| !job.uses_model);
             }),
-            "ai.organizers" => Ok(organize::options(&store, &registry.macro_entries())),
-            "ai.organize" => {
-                if organizer.is_some() {
-                    Err("正在整理录制，请稍后重试。".into())
+            "ai.organizers" => Ok(Organize.options(&store, &registry.macro_entries())),
+            "ai.repairers" => Ok(Repair.options(&store, &registry.macro_entries())),
+            "ai.organize" | "ai.repair" | "ai.repairScene" => {
+                let _scope = params["runId"]
+                    .as_str()
+                    .filter(|_| request.method != "ai.organize")
+                    .and_then(|id| macros.repair_owner(id))
+                    .map(crate::trace::enter_macro);
+                let purpose = if request.method == "ai.organize" {
+                    Organize
                 } else {
-                    match organize::start(&store, &registry, proxy.clone(), &mut request) {
+                    Repair
+                };
+                if let std::collections::hash_map::Entry::Vacant(slot) = reviews.entry(purpose) {
+                    let job = if request.method == "ai.repairScene" {
+                        let registry = registry.clone();
+                        let params = request.params.clone();
+                        organize::Job::spawn(
+                            proxy.clone(),
+                            &request,
+                            false,
+                            "repair-scene",
+                            move |stop| scene::capture(&registry, &params, stop).map(Value::String),
+                        )
+                    } else {
+                        purpose.start(&store, &registry, proxy.clone(), &mut request)
+                    };
+                    match job {
                         Ok(job) => {
-                            organizer = Some(job);
+                            slot.insert(job);
                             continue;
                         }
                         Err(error) => Err(error),
                     }
+                } else {
+                    Err(match purpose {
+                        Organize => "正在整理录制，请稍后重试。",
+                        Repair => "正在处理定位修复，请稍后重试。",
+                    }
+                    .into())
                 }
             }
-            "ai.cancelOrganize" => {
-                if organizer.as_ref().is_some_and(|job| params["id"] == job.id) {
-                    organizer = None;
+            "ai.cancelOrganize" | "ai.cancelRepair" => {
+                let purpose = if request.method == "ai.cancelOrganize" {
+                    Organize
+                } else {
+                    Repair
+                };
+                if reviews
+                    .get(&purpose)
+                    .is_some_and(|job| params["id"] == job.id)
+                {
+                    reviews.remove(&purpose);
                 }
                 Ok(Value::Null)
             }
@@ -365,10 +505,41 @@ pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
             }
             _ => Err("无法识别此操作。".into()),
         };
+        match request.method.as_str() {
+            "ai.open" | "ai.put" | "ai.delete" | "ai.configure" if result.is_err() => {
+                crate::journal::record(
+                    "app",
+                    "error",
+                    "",
+                    "读取或保存用户数据失败",
+                    json!({"operation":request.method}),
+                )
+            }
+            "ai.configure" if result.is_ok() => {
+                crate::journal::record("app", "info", "", "已更新模型设置", Value::Null)
+            }
+            "ai.generate" | "ai.organize" | "ai.repair" | "ai.repairScene" | "ai.models"
+                if result.is_err() =>
+            {
+                crate::journal::record(
+                    "ai",
+                    "error",
+                    request_trace.as_deref().unwrap_or_default(),
+                    "请求未能启动，请检查模型设置或输入",
+                    json!({"operation":request.method}),
+                )
+            }
+            _ => {}
+        }
         reply(&proxy, &request.epoch, request.id, result);
     }
     drop(macros);
     drop(jobs);
-    drop(organizer);
+    drop(reviews);
     registry.shutdown();
+    drop(log_tx);
+    if let Ok(reader) = reader {
+        let _ = reader.join();
+    }
+    crate::journal::record("app", "info", "", "工作台退出", Value::Null);
 }

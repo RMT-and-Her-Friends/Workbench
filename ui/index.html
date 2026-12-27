@@ -12,6 +12,9 @@
   <link rel="stylesheet" href="./macro/triggers.css">
   <link rel="stylesheet" href="./macro/tasks.css">
   <link rel="stylesheet" href="./macro/record.css">
+  <link rel="stylesheet" href="./macro/target.css">
+  <link rel="stylesheet" href="./macro/repair.css">
+  <link rel="stylesheet" href="./styles/journal.css">
   <script type="module" src="./ai/app.js"></script>
 </head>
 <body>
@@ -53,7 +56,10 @@
         <nav id="recent-chats" aria-label="对话历史"></nav>
       </div>
     </div>
-    <button data-role="settings" data-icon="settings">模型设置</button>
+    <div class="nav-bottom">
+      <button data-role="settings" data-icon="settings">模型设置</button>
+      <button data-role="journal-toggle" data-icon="journal" aria-controls="journal" aria-expanded="false" title="工作台日志 (Ctrl+J)">日志</button>
+    </div>
   </aside>
   <main class="empty">
     <section class="thread" aria-label="当前对话"><div class="messages"></div></section>

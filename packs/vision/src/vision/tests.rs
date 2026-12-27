@@ -6,6 +6,41 @@ const MASK: [u8; 4] = [0; 4];
 static LIVE: AtomicBool = AtomicBool::new(false);
 
 #[test]
+fn desktop_matches_use_signed_coordinates_and_skip_monitor_gaps() {
+    let mut source = frame(4, &[MASK, BLACK, WHITE, BLACK]);
+    source.x = -4;
+    source.y = -20;
+    let template = frame(2, &[BLACK, WHITE]);
+    let hit = Pattern::image(&template, source.width, &LIVE)
+        .unwrap()
+        .search(&mut scan(&source), 0, 1.0, 1)
+        .unwrap();
+    assert_eq!(hit["x"], -3);
+    assert_eq!(hit["center_x"], -2);
+    assert_eq!(hit["center_y"], -20);
+    let points = [Point {
+        dx: 0,
+        dy: 0,
+        color: "#000000".to_owned(),
+    }];
+    let colors = Pattern::points(&points, source.width)
+        .unwrap()
+        .search(&mut scan(&source), 0, 1.0, 2)
+        .unwrap();
+    assert_eq!(colors["x"], -3);
+    assert_eq!(colors["matches"][1]["x"], -1);
+    assert_eq!(colors["matches"][1]["center_y"], -20);
+}
+
+#[test]
+fn rectangle_sum_is_exact_across_a_prefix_overflow() {
+    let source = frame(1, &[WHITE]);
+    let mut scan = scan(&source);
+    scan.sums = vec![0, 0, u32::MAX - 99, 155];
+    assert_eq!(scan.sum(0, 0, 1, 1), 255);
+}
+
+#[test]
 fn batch_uses_same_source_preserves_misses_and_stops_at_deadline() {
     let source = frame(4, &[BLACK, WHITE, BLACK, WHITE]);
     let paths = ["red".to_owned(), "white".to_owned(), "black".to_owned()];
