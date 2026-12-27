@@ -26,8 +26,30 @@ export function references(n,visit){
 export function branches(n){
   if(n.kind==='if')return {then:n.then,else:n.else}
   if(n.kind==='try')return {body:n.body,catch:n.catch,finally:n.finally}
-  if(n.kind==='inline')return {body:n.body}
+  if(n.kind==='inline'||n.kind==='group')return {body:n.body}
   return n.kind==='flow'?n.branches:{}
+}
+
+export function hasExecutable(steps){
+  return steps.some(n=>!n.disabled&&n.kind!=='comment'&&(n.kind!=='group'||hasExecutable(n.body)))
+}
+
+// Tool policies follow enabled calls, including probes and nested actions.
+// Visit each macro once even if the user is editing a circular call graph.
+export function macroToolSteps(steps,items){
+  const macros=new Map(items.filter(m=>m.kind==='macro').map(m=>[m.id,m.steps]))
+  const pending=new Set([steps]),tools=[]
+  function visit(nodes){
+    for(const n of nodes){
+      if(n.disabled)continue
+      if(n.kind==='call'&&macros.has(n.macroId))pending.add(macros.get(n.macroId))
+      if(n.kind==='flow'&&n.probe)visit([n.probe])
+      Object.values(branches(n)).forEach(visit)
+      if(n.kind==='tool'||n.kind==='flow')tools.push(n)
+    }
+  }
+  for(const list of pending)visit(list)
+  return tools
 }
 
 function walk(list,visit,prefix='',disabled=false){

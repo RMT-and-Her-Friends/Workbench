@@ -1,5 +1,5 @@
 import {definitionIssue} from './action.js'
-import {branches,references} from './action-links.js'
+import {branches,hasExecutable,references} from './action-links.js'
 export {branches,references}
 
 const object=v=>!!v&&typeof v==='object'&&!Array.isArray(v)
@@ -43,6 +43,13 @@ function selectionContext(item,list,start,count,isLoop){
         after=local=true
         continue
       }
+      // Groups share both ordinary results and local variables with their parent.
+      if(n.kind==='group'){
+        const inside=scan(n.body,after,local,inLoop)
+        after=inside.after
+        local=inside.local
+        continue
+      }
       const see=path=>read(path,after,local)
       references(n,see)
       if(n.kind==='inline')continue
@@ -53,17 +60,17 @@ function selectionContext(item,list,start,count,isLoop){
       let escapes=false
       for(const [key,branch] of Object.entries(branches(n))){
         const child=scan(branch,after,local,inLoop||n.kind==='flow'&&isLoop(n))
-        if(n.feedback?.[key])read(n.feedback[key],child,local||branch===list)
-        if(child&&n.kind==='if')escapes=true
+        if(n.feedback?.[key])read(n.feedback[key],child.after,child.local)
+        if(child.after&&n.kind==='if')escapes=true
       }
       if(escapes)after=true
     }
-    return after
+    return {after,local}
   }
   const scope=selectionScope(list,item)
   if(!scope)throw new Error('所选步骤已变更，请重新选择。')
-  const escapes=scan(scope.steps)
-  if(scope.action?.output)read(scope.action.output,escapes,list===scope.steps)
+  const {after,local}=scan(scope.steps)
+  if(scope.action?.output)read(scope.action.output,after,local)
   return {needed,outsideWrites,reserved,repeated}
 }
 
@@ -72,7 +79,7 @@ export function extractAction({item,list,start,count,name,uuid,isLoop=()=>false}
   if(!Array.isArray(list)||!Number.isInteger(start)||!Number.isInteger(count)||start<0||count<1||start+count>list.length)
     throw new Error('请在同一分支中选择连续步骤。')
   const steps=structuredClone(list.slice(start,start+count))
-  if(!steps.some(n=>!n.disabled))throw new Error('请至少选择一个已启用的步骤。')
+  if(!hasExecutable(steps))throw new Error('请至少选择一个已启用的动作。')
   const {needed,outsideWrites,reserved,repeated}=selectionContext(item,list,start,count,isLoop)
   const inputs=[],bindings=new Map(),initial=new Map()
   function input(key){
@@ -100,7 +107,11 @@ export function extractAction({item,list,start,count,name,uuid,isLoop=()=>false}
       return input(key)+path.slice(key.length)
     }
     for(const n of nodes){
-      if(n.disabled)continue
+      if(n.disabled||n.kind==='comment')continue
+      if(n.kind==='group'){
+        run(n.body,state,loop,top)
+        continue
+      }
       if(n.kind==='return')throw new Error('「结束宏」不能跨宏返回，请将它留在原宏中。')
       if(!loop&&['break','continue'].includes(n.kind))throw new Error('不能跨宏跳出或继续外层循环，请连同循环一起封装。')
       if(n.saveAs==='参数'||n.itemAs==='参数')throw new Error('请先将结果「参数」改名，以免覆盖动作输入。')
@@ -198,9 +209,16 @@ function portableSteps(nodes,dependency,newId){
     requireValid(idValid(n?.id)&&!ids.has(n.id)&&(n.disabled===undefined||typeof n.disabled==='boolean'))
     ids.add(n.id)
     complete(n)
-    const out={...pick(n,'kind disabled'),id:newId(n.id)}
+    requireValid(n.note===undefined||typeof n.note==='string')
+    const out={...pick(n,'kind disabled note'),id:newId(n.id)}
     function copy(keys){Object.assign(out,pick(n,keys))}
     switch(n.kind){
+      case 'comment':requireValid(typeof n.note==='string');break
+      case 'group':
+        requireValid(text(n.title)&&(n.collapsed===undefined||typeof n.collapsed==='boolean'))
+        copy('title collapsed')
+        out.body=list(n.body,depth+1)
+        break
       case 'break':case 'continue':break
       case 'return':copy('value');break
       case 'if':

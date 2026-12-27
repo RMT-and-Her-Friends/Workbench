@@ -3,12 +3,14 @@ import {find,tool,notify} from '../ai/controls.js'
 import {copySteps} from './expand.js'
 import {stepSelection,removeSteps,shiftSteps,moveSteps} from './selection.js'
 import {pasteWarnings} from './paste-check.js'
+import {groupSteps,ungroupSteps} from './groups.js'
 
 const commands=[
   ['up','up','上移'],['down','down','下移'],
   ['copy','copy','复制到工作台 (Ctrl+C)'],['cut','cut','剪切 (Ctrl+X)'],
   ['paste','paste','在选中步骤后粘贴 (Ctrl+V)'],['duplicate','duplicate','创建副本'],
   ['enable','check','启用'],['disable','disable','禁用'],
+  ['group','folder-plus','分组 (Ctrl+G)'],['ungroup','ungroup','取消分组 (Ctrl+Shift+G)'],
   ['extract','layers','封装为自定义动作'],['delete','trash','删除 (Delete)'],['clear','close','取消选择 (Esc)']
 ]
 
@@ -23,7 +25,7 @@ export function batchEditor({uuid,change,render,extract,isLoop}){
   for(const [name,glyph,label] of commands){
     const b=tool(glyph,label,()=>run(name))
     b.dataset.role='batch-'+name
-    if(name==='extract')b.append('封装')
+    if(name==='extract'||name==='group')b.append(name==='extract'?'封装':'分组')
     buttons[name]=b
     bar.append(b)
   }
@@ -47,10 +49,11 @@ export function batchEditor({uuid,change,render,extract,isLoop}){
     if(bar.hidden)return
     count.textContent='已选 '+rows.length+' 步'
     buttons.paste.disabled=!clipboard.length
+    buttons.ungroup.hidden=!rows.some(r=>r.node.kind==='group')
     buttons.up.disabled=!rows.some(r=>r.index>0&&!selected.has(r.list[r.index-1]))
     buttons.down.disabled=!rows.some(r=>r.index+1<r.list.length&&!selected.has(r.list[r.index+1]))
-    buttons.enable.disabled=!rows.some(r=>r.node.disabled)
-    buttons.disable.disabled=rows.every(r=>r.node.disabled)
+    buttons.enable.disabled=!rows.some(r=>r.node.kind!=='comment'&&r.node.disabled)
+    buttons.disable.disabled=!rows.some(r=>r.node.kind!=='comment'&&!r.node.disabled)
     buttons.extract.disabled=!range(rows)
     buttons.extract.title=buttons.extract.disabled?'请在同一分支选择连续步骤':'封装为自定义动作'
   }
@@ -108,6 +111,13 @@ export function batchEditor({uuid,change,render,extract,isLoop}){
       return paste(clipboard,list,last?last.index+1:list.length)
     }
     if(!last)return
+    if(name==='group'){
+      const groups=groupSteps(rows,uuid)
+      finish(groups,groups[0])
+      if(groups.length>1)notify('为保留原执行顺序，已按连续范围创建 '+groups.length+' 个分组。')
+      return
+    }
+    if(name==='ungroup')return ungroup(rows)
     if(name==='duplicate'){
       const copies=copySteps(nodes,uuid)
       // Duplicate each contiguous run in place, including inside branches.
@@ -145,15 +155,21 @@ export function batchEditor({uuid,change,render,extract,isLoop}){
     }
     if(name==='enable'||name==='disable'){
       const disabled=name==='disable'
-      for(const n of nodes)if(!!n.disabled!==disabled)n.disabled=disabled
+      for(const n of nodes)if(n.kind!=='comment'&&!!n.disabled!==disabled)n.disabled=disabled
       finish(nodes)
     }
+  }
+  function ungroup(rows){
+    if(busy||!rows.some(r=>r.node.kind==='group'))return
+    const children=ungroupSteps(rows,uuid)
+    finish(children,children[0])
   }
   function key(e){
     if(!item||busy||e.defaultPrevented||e.altKey||e.isComposing||
        e.target.isContentEditable||e.target.closest?.('input,textarea,select,#journal,[role=dialog]'))return false
     const mod=e.ctrlKey||e.metaKey
-    const name=mod&&!e.shiftKey?({a:'all',c:'copy',x:'cut',v:'paste'})[e.key.toLowerCase()]:
+    const name=mod&&e.key.toLowerCase()==='g'?(e.shiftKey?'ungroup':'group'):
+      mod&&!e.shiftKey?({a:'all',c:'copy',x:'cut',v:'paste'})[e.key.toLowerCase()]:
       e.key==='Escape'?'clear':!mod&&e.key==='Delete'?'delete':null
     if(!name||name==='paste'&&!clipboard.length)return false
     if(name!=='all'&&name!=='paste'&&!entries().length)return false
@@ -170,7 +186,8 @@ export function batchEditor({uuid,change,render,extract,isLoop}){
       if(busy||e.target.closest('.mc-actions,[data-role=macro-breakpoint]'))return
       const toggle=e.ctrlKey||e.metaKey,range=e.shiftKey
       if(!range&&!toggle&&!seq.contains(e.target)){
-        selection.focus(node)
+        if(node.kind==='group')selection.select([node])
+        else selection.focus(node)
         paint()
         return
       }
@@ -218,5 +235,5 @@ export function batchEditor({uuid,change,render,extract,isLoop}){
     b.onclick=()=>{if(item&&!busy&&b.isConnected)paste(clipboard,list,list.length)}
     return b
   }
-  return {bind,state,key,clear,register,dropTarget,appendButton}
+  return {bind,state,key,clear,register,dropTarget,appendButton,ungroup}
 }

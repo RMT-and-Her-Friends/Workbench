@@ -9,6 +9,8 @@ const macro=(id,steps)=>({kind:'macro',id,name:id,parent:'folder',steps})
 const tool=(id,args={},saveAs='')=>({kind:'tool',id,plugin:'rmt-basic',server:'basic',rawName:'calculate',args,saveAs})
 const call=(id,macroId)=>({id,kind:'call',macroId,args:{}})
 const inline=(id,body)=>({kind:'inline',id,title:'展开动作',body,args:{},mode:'sync',saveAs:''})
+const group=body=>({kind:'group',id:uuid(),title:'普通分组',body,collapsed:true,note:'组说明'})
+const comment=()=>({kind:'comment',id:uuid(),note:'参数.文本\n第二行'})
 const branch=(then,otherwise=[])=>({id:'if',kind:'if',left:'共享.允许',op:'eq',right:true,then,else:otherwise})
 const flow=body=>({...tool('loop'),kind:'flow',rawName:'repeat_count',branches:{body},itemAs:'本轮'})
 const variable=(scope,name,op='set')=>({kind:'variable',id:uuid(),scope,name,op,value:1})
@@ -78,6 +80,42 @@ test('nested selection follows enclosing if outputs, flow feedback and declared 
   assert.equal(extract(outer,outer.steps[0].else).call.saveAs,'值')
   assert.throws(()=>extract(item,[...body]),/重新选择/)
   assert.throws(()=>extract(item,body,-1,1),/连续步骤/)
+})
+
+test('extracting a group shares inputs, results, locals and loop control with its containing list',()=>{
+  const body=[comment(),variable('local','数'),tool('make',{a:ref('输入.id'),b:ref('局部.数')},'结果')]
+  const wrapper=group([group(body)])
+  const item=macro('root',[tool('in',{},'输入'),wrapper,tool('out',{x:ref('结果.id')})])
+  for(const {action,call} of [extract(item,item.steps,1,1),extract(item,body)]){
+    assert.deepEqual(call.args,{输入:ref('输入')})
+    assert.equal(call.saveAs,'结果')
+    const children=action.steps[0].kind==='group'?action.steps[0].body[0].body:action.steps
+    assert.deepEqual(children[0],body[0])
+    assert.deepEqual(children[2].args,{a:ref('参数.输入.id'),b:ref('局部.数')})
+  }
+  item.steps[2].args.x=ref('局部.数')
+  assert.throws(()=>extract(item,item.steps,1,1),/写入/)
+  assert.throws(()=>extract(item,body),/写入/)
+  item.steps=[{...flow([wrapper]),feedback:{body:'结果.id'}}]
+  assert.equal(extract(item,body).call.saveAs,'结果')
+  item.steps[0].feedback.body='局部.数'
+  assert.throws(()=>extract(item,body),/写入/)
+  delete item.steps[0].feedback
+  body.push({kind:'continue',id:'next'})
+  assert.throws(()=>extract(item,wrapper.body),/跨宏/)
+  assert.doesNotThrow(()=>extract(item))
+  assert.throws(()=>extract(macro('empty',[comment(),group([comment(),group([]),{...wrapper,disabled:true}])])),/已启用/)
+})
+
+test('group declarations flow to sibling groups and nested selections can return to an inline action',()=>{
+  const first=group([variable('local','数'),tool('one',{},'甲')])
+  const body=[tool('two',{a:ref('甲'),b:ref('局部.数')},'乙')]
+  const block={...inline('copy',[first,group([group(body)])]),action:{enabled:true,inputs:[],output:'乙'}}
+  const item=macro('root',[block])
+  assert.deepEqual(extract(item,block.body).call.args,{})
+  assert.equal(extract(item,body).call.saveAs,'乙')
+  block.action.output='局部.数'
+  assert.throws(()=>extract(item,first.body),/写入/)
 })
 
 test('extract an inline block as a single call without capturing its own variables or return',()=>{
@@ -161,6 +199,33 @@ function sample(){
     presets:[{name:'例',args:{词:'指定值'}}]}
   return {item,items:[item,other,child,macro('unrelated',[])]}
 }
+test('action packages preserve annotations and nested calls, validate groups and regenerate IDs',()=>{
+  const {item,items}=sample()
+  const nested=group([{...call('sub','child'),note:'调用说明'}])
+  item.steps=[{...group([comment(),nested]),disabled:true}]
+  items[2].steps[0].note='工具说明'
+  const data=exportAction({item,items})
+  assert.deepEqual(data.items[0].steps,item.steps)
+  assert.equal(data.items.length,2)
+  const {action,items:[,child]}=importAction({data,items,uuid})
+  const [copy]=action.steps,[annotation,inner]=copy.body,[invoke]=inner.body
+  assert.deepEqual([copy.title,copy.disabled,copy.collapsed,copy.note],['普通分组',true,true,'组说明'])
+  assert.equal(annotation.note,item.steps[0].body[0].note)
+  assert.equal(invoke.note,'调用说明')
+  assert.equal(invoke.macroId,child.id)
+  assert.equal(child.steps[0].note,'工具说明')
+  const ids=[copy,annotation,inner,invoke].map(n=>n.id)
+  assert.equal(new Set(ids).size,4)
+  for(const id of ids)assert.ok(!JSON.stringify(data).includes('"'+id+'"'))
+  for(const alter of [
+    n=>n.title=' ',n=>n.collapsed=1,n=>n.body={},n=>delete n.body[0].note,
+    n=>n.body[1].body[0].note={},n=>n.body[1].id=n.id,
+  ]){
+    const bad=structuredClone(data)
+    alter(bad.items[0].steps[0])
+    assert.throws(()=>importAction({data:bad,items,uuid}),/格式/)
+  }
+})
 test('round-trip includes only the dependency graph, strips runtime properties, remaps IDs and never overwrites names',()=>{
   const {item,items}=sample()
   for(const n of [...items,item.action,item.action.inputs[0],items[2].steps[0],item.steps[0].then[0]]){

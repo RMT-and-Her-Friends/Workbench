@@ -56,6 +56,7 @@ const denied=macro('拒绝调用',tool('invoke_control',scoped))
 const target=macro('定位测试')
 const broken=macro('修复定位',tool('set_control_value',{automation_id:'message',value:'before'}),
   tool('invoke_control',{name:'Old Apply'}),tool('set_control_value',{automation_id:'message',value:'after'}))
+broken.steps[1].note='private-note-81539'
 const child=macro('子宏中的定位',{id:'same',kind:'target',scope:'window',windowTitle:title,
   locators:[{type:'control',args:{name:'Old Apply'}}]})
 const parent=macro('调试子宏',{id:'same',kind:'call',macroId:child.id,args:{}})
@@ -227,9 +228,9 @@ async function repair(){
   const records=await ui(`import('./protocol.js').then(({request})=>request('journal.list',{trace:'${runId}',macroId:'${broken.id}'})).then(log=>log.items)`)
   assert.ok(records.some(r=>r.source==='ai'&&r.detail?.operation==='repair'&&r.detail.provider==='model'))
   assert.ok(records.some(r=>r.source==='mcp'&&r.detail?.name==='invoke_control'))
-  assert.doesNotMatch(JSON.stringify(records),/Still missing|data:image|Old Apply/)
+  assert.doesNotMatch(JSON.stringify(records),/Still missing|data:image|Old Apply|private-note-81539/)
   assert.match(image.image_url.url,/^data:image\/png;base64,/)
-  assert.ok(!context.text.includes(secret)&&!context.text.includes('before'))
+  assert.ok(!context.text.includes(secret)&&!context.text.includes('before')&&!context.text.includes('private-note-81539'))
   await fix('accept')
   await click('.mc-repair '+role('target-test'))
   await advance('document.querySelector(".mc-repair [data-role=target-result]")?.textContent.includes("未点击")')
@@ -247,6 +248,7 @@ async function repair(){
   assert.deepEqual(signals,[signal('before'),'CLICK second',signal('after')])
   assert.equal(await ui('trace.events.filter(e=>e.nodeId==="'+broken.steps[0].id+'"&&e.step.name==="set_control_value"&&e.step.state==="success").length'),1)
   await until('persisted repair',async()=>(await saved()).locators?.[0].args.automation_id==='secondButton')
+  assert.equal((await saved()).note,'private-note-81539')
   await ui('document.querySelector("[data-macro-id=\\"'+broken.id+'\\"]").parentElement.querySelector("[data-role=macro-menu]").click();true')
   await click(role('macro-undo-repair'))
   await until('undo repair',async()=>(await saved()).args?.name==='Old Apply')

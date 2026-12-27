@@ -1,4 +1,4 @@
-import {branches,references} from './action-links.js'
+import {branches,hasExecutable,references} from './action-links.js'
 
 const scopes={local:'局部',macro:'宏',shared:'共享'}
 const shared=name=>name.startsWith('共享.')
@@ -62,7 +62,11 @@ export function pasteWarnings(item,list,index,nodes,{isLoop=()=>false}={}){
   }
   function run(steps,names,loop,check){
     for(const n of steps){
-      if(n.disabled)continue
+      if(n.disabled||n.kind==='comment')continue
+      if(n.kind==='group'){
+        if(!run(n.body,names,loop,check))return false
+        continue
+      }
       if(check)references(n,path=>read(names,path))
       if(['break','continue','return'].includes(n.kind)){
         if(check&&!loop&&n.kind!=='return')warnings.add('「'+(n.kind==='break'?'跳出循环':'继续循环')+'」需要放在循环内。')
@@ -98,7 +102,7 @@ export function pasteWarnings(item,list,index,nodes,{isLoop=()=>false}={}){
       }
       if(n.kind==='try'){
         const falls=phases(n,names,loop,check)
-        if(!falls.finally||!falls.body&&!(falls.catch&&n.catch.some(step=>!step.disabled)))return false
+        if(!falls.finally||!falls.body&&!(falls.catch&&hasExecutable(n.catch)))return false
       }
       save(names,n.saveAs,check)
     }

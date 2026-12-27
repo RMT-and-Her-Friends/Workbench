@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {findCalls,planEdit,remap} from '../ui/macro/action-links.js'
+import {findCalls,hasExecutable,macroToolSteps,planEdit,remap} from '../ui/macro/action-links.js'
 
 const ref=$var=>({$var})
 const input=(name,type='number')=>({name,type})
@@ -24,6 +24,36 @@ test('find nested references in editor order, including disabled, async and hidd
   assert.deepEqual(calls.map(c=>[c.owner.name,c.order,c.disabled,c.node.mode]),[
     ['parent','2.B1.B1',false,undefined],['parent','3.B1',true,'async'],['parent','4',true,undefined]
   ])
+})
+
+test('groups retain call order and parameter scope even when folded or disabled',()=>{
+  const note='参数.数量'
+  const comment={kind:'comment',note}
+  const group=body=>({kind:'group',title:note,note,collapsed:true,body})
+  const invoke={...call({数量:1}),note}
+  const caller=macro('caller',[{...group([comment,group([invoke])]),disabled:true}])
+  const end={kind:'return',note,value:ref('参数.数量')}
+  const item=macro('target',[group([comment,end])])
+  item.action={inputs:[input('数量')]}
+  assert.equal(hasExecutable(item.steps),true)
+  assert.equal(hasExecutable([...caller.steps,group([comment,group([]),{...end,disabled:true}])]),false)
+  assert.deepEqual(findCalls([caller],item),[{owner:caller,node:invoke,order:'1.A2.A1',disabled:true}])
+  plan(item,[caller],{inputs:[input('件数')]},[['数量','件数']]).apply()
+  assert.deepEqual(invoke.args,{件数:1})
+  assert.deepEqual(end.value,ref('参数.件数'))
+  assert.deepEqual(item.steps,[group([{kind:'comment',note},{kind:'return',note,value:ref('参数.件数')}])])
+  assert.equal(invoke.note,note)
+})
+
+test('tool policies follow active grouped calls and probes once, ignoring comments and disabled groups',()=>{
+  const group=body=>({kind:'group',collapsed:true,body})
+  const tool=id=>({kind:'tool',id})
+  const flow={kind:'flow',id:'loop',probe:tool('probe'),branches:{body:[group([tool('active')])]}}
+  const root=macro('main',[group([{kind:'comment',note:'tool'},flow,call({}),call({})]),
+    {...group([tool('hidden'),call({},'unreachable')]),disabled:true}])
+  const child=macro('target',[{kind:'inline',body:[group([tool('child'),call({},'main')])]}])
+  const items=[root,child,macro('unreachable',[tool('unused')])]
+  assert.deepEqual(macroToolSteps(root.steps,items).map(n=>n.id),['probe','active','loop','child'])
 })
 
 test('inline arguments bind in the caller, while calls in the body still track external actions',()=>{

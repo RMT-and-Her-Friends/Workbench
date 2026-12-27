@@ -2,6 +2,7 @@ import {h,icon} from '../dom.js'
 import {request,runtimeEvents} from '../protocol.js'
 import {find,role,notify,detail} from './controls.js'
 import {dismissOverlay} from '../views/sidebars.js'
+import {macroToolSteps} from '../macro/action-links.js'
 
 const labels = {
   queued:'排队中', approval:'等待确认', running:'执行中', success:'已完成',
@@ -110,34 +111,16 @@ function policySelect(plugin,item) {
 // tools are selected for chat. Only show dependencies of its actual steps.
 export function macroPolicies(steps,items) {
   const used = new Set()
-  const macros = new Map(items.filter(m=>m.kind==='macro').map(m=>[m.id,m.steps]))
-  const pending = new Set([steps])
   const tools = [...catalog.values()]
-  function visit(nodes) {
-    for (const n of nodes) {
-      if (n.disabled || n.kind === 'variable') continue
-      if (n.kind === 'inline') { visit(n.body); continue }
-      if (n.kind === 'call') {
-        const child = macros.get(n.macroId)
-        if (child) pending.add(child)
-        continue
-      }
-      if (n.kind === 'if') { visit(n.then); visit(n.else); continue }
-      if (n.kind === 'try') { visit(n.body); visit(n.catch); visit(n.finally); continue }
-      if (n.kind === 'flow') {
-        if (n.probe) visit([n.probe])
-        Object.values(n.branches).forEach(visit)
-      }
-      const candidates = n.kind === 'flow' ? macroFlows : tools
-      const spec = candidates.find(t => t.plugin === n.plugin && t.server === n.server && t.rawName === n.rawName)
-      if (!spec || spec.group === 'skill' || spec.group === 'conversation') continue
-      if ((n.args.window_id?.$window || n.args.window_id?.$var) &&
-          ['desktop','input','vision','ocr','uia'].includes(spec.group) && catalog.has('list_windows'))
-        used.add(catalog.get('list_windows'))
-      used.add(spec)
-    }
+  for (const n of macroToolSteps(steps,items)) {
+    const candidates = n.kind === 'flow' ? macroFlows : tools
+    const spec = candidates.find(t => t.plugin === n.plugin && t.server === n.server && t.rawName === n.rawName)
+    if (!spec || spec.group === 'skill' || spec.group === 'conversation') continue
+    if ((n.args.window_id?.$window || n.args.window_id?.$var) &&
+        ['desktop','input','vision','ocr','uia'].includes(spec.group) && catalog.has('list_windows'))
+      used.add(catalog.get('list_windows'))
+    used.add(spec)
   }
-  for (const list of pending) visit(list)
   return [...used].map(item => {
     const select = policySelect(pluginsByName.get(item.plugin),item)
     select.dataset.role = 'trigger-policy'

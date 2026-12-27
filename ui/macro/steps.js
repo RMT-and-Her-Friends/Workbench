@@ -2,6 +2,8 @@ import {h,icon} from '../dom.js'
 import {tool,notify,confirmAction} from '../ai/controls.js'
 import {copySteps,expansionHistory} from './expand.js'
 import {batchEditor} from './batch.js'
+import {groupViews} from './groups.js'
+import {hasExecutable} from './action-links.js'
 import {defaults,fields,suggestions,validateArgs,numberIssue} from './fields.js'
 import {macroSidebar} from './sidebar.js'
 import {customActions} from './palette.js'
@@ -28,6 +30,36 @@ export function dialog(title,...contents){
   d.showModal()
   return d
 }
+function editNote(node,save){
+  const line=node.kind==='comment',text=h('textarea')
+  text.dataset.role='note-text'
+  text.ariaLabel=line?'注释内容':'备注内容'
+  text.placeholder=line?'输入流程说明':'输入备注，留空可移除'
+  text.value=node.note??''
+  text.rows=4
+  const ok=button('note-save','保存',()=>{
+    const value=text.value.trim()
+    if(line&&!value)return
+    d.close()
+    if(value===(node.note??''))return
+    if(value)node.note=value
+    else delete node.note
+    save()
+  })
+  ok.className='primary'
+  text.oninput=()=>{ok.disabled=line&&!text.value.trim()}
+  text.oninput()
+  text.onkeydown=e=>{
+    if(!e.isComposing&&e.key==='Enter'&&(e.ctrlKey||e.metaKey)){
+      e.preventDefault()
+      e.stopPropagation()
+      ok.click()
+    }
+  }
+  const cancel=button('note-cancel','取消',()=>d.close())
+  const d=dialog(line?'注释行':'步骤备注',h('div','ma-preview',text,h('div','ma-buttons',cancel,ok)))
+  text.focus()
+}
 const identity=s=>JSON.stringify([s.plugin,s.server,s.rawName])
 export const sameDefinition=(n,s)=>n.definition===s.definition||
   !!s.previousDefinition&&n.definition===s.previousDefinition&&!Object.hasOwn(n.args,'desktop')
@@ -44,6 +76,8 @@ const controlSpecs=[
   {kind:'break',title:'跳出循环',glyph:'branch',loopOnly:true,description:'退出最内层循环，执行循环后的动作。'},
   {kind:'continue',title:'继续循环',glyph:'refresh',loopOnly:true,description:'跳过本轮剩余动作，进入最内层循环的下一轮。'},
   {kind:'return',title:'结束宏',glyph:'check',description:'结束当前宏，可向调用方返回固定值或变量。'},
+  {kind:'group',title:'步骤分组',glyph:'folder',description:'添加可折叠的空分组。也可选中已有步骤后按 Ctrl+G。'},
+  {kind:'comment',title:'注释行',glyph:'note',description:'为流程添加一行说明，运行时跳过。'},
 ]
 export const macroTools=()=>[...categories.values()].flat().filter(s=>s.macro&&!s.flow)
 export const recordingTools=()=>[...lookup.values()].filter(s=>(s.flow||s.macro)&&!s.blocked)
@@ -112,6 +146,7 @@ function get(step){
 }
 // Always traverse the saved tree, even when the plugin is offline or changed.
 export function branches(n){
+  if(n.kind==='group')return [{key:'body',label:n.title,steps:n.body,suffix:'.A'}]
   if(n.kind==='inline')return [{key:'body',label:n.mode==='async'?'异步步骤':'展开的步骤',steps:n.body,suffix:'.A'}]
   if(n.kind==='try')return [
     {key:'body',label:'尝试',steps:n.body,suffix:'.A'},
@@ -136,9 +171,9 @@ const condition=spec=>{
 function check(step,spec,inLoop=false,targets){
   if(step.kind!=='tool'&&step.failure!=null)return '只有普通工具动作可以设置失败处理'
   if(step.kind==='target')return targetIssue(step,macroTools())
-  if(step.kind==='try')return ''
+  if(['try','group','comment'].includes(step.kind))return ''
   if(step.kind==='inline'){
-    if(!step.body.some(s=>!s.disabled))return '请添加并启用组内步骤'
+    if(!hasExecutable(step.body))return '请添加并启用组内步骤'
     return callIssue(step,targets,step.action)
   }
   if(step.kind==='if')return step.drafts?.right?numberIssue:step.left?.trim()?'':'请填写要判断的变量'
@@ -186,6 +221,8 @@ export function validate(nodes,targets,inLoop=false){
 }
 const summary=v=>v?.$window|| (v?.$var?'$'+v.$var:typeof v==='object'?JSON.stringify(v):String(v))
 export function describe(n,targets){
+  if(n.kind==='group')return n.body.length+' 步'
+  if(n.kind==='comment')return ''
   if(n.kind==='target')return targetSummary(n)
   if(n.kind==='inline')return [n.mode==='async'?(n.detached?'异步独立运行':'异步'):'已展开',n.body.length+' 步',n.saveAs].filter(Boolean).join(' · ')
   if(n.kind==='call'){
@@ -200,7 +237,7 @@ export function describe(n,targets){
     return [id+timeout,n.saveAs].filter(Boolean).join(' → ')
   }
   if(n.kind==='if')return [n.left,ops[n.op],summary(n.right)].join(' ')
-  if(n.kind==='try')return n.catch.some(s=>!s.disabled)?'出错时执行捕获分支':'捕获分支为空，异常继续向外抛出'
+  if(n.kind==='try')return hasExecutable(n.catch)?'出错时执行捕获分支':'捕获分支为空，异常继续向外抛出'
   if(n.kind==='variable')return variableSummary(n)
   if(n.kind==='return')return '返回 '+valueSummary(n.value??null).slice(0,120)
   if(n.kind==='break'||n.kind==='continue')return get(n).description
@@ -240,6 +277,8 @@ export function actionSummary(n){
 }
 const ops={eq:'等于',ne:'不等于',gt:'大于',ge:'大于等于',lt:'小于',le:'小于等于'}
 export function stepTitle(n){
+  if(n.kind==='group')return n.title
+  if(n.kind==='comment')return n.note
   const item=n.kind==='call'&&definitions.get(n.macroId)
   if(item&&item.action.enabled)return item.name
   return n.kind==='if'?'条件判断':get(n)?.title||n.title||n.rawName||'未知动作'
@@ -319,10 +358,14 @@ function output(n,item=false){
 function variables(sources){
   return [...collectOutputs(sources).vars.values()]
 }
-function collectOutputs(sources){
-  const vars=new Map()
+function collectOutputs(sources,vars=new Map()){
   for(const {node,item,branch} of sources){
-    if(node.disabled)continue
+    if(node.disabled||node.kind==='comment')continue
+    if(node.kind==='group'){
+      const result=collectOutputs(node.body.map(node=>({node})),vars)
+      if(!result.fallsThrough)return result
+      continue
+    }
     if(['break','continue','return'].includes(node.kind))return {vars,fallsThrough:false}
     if(!item&&['if','flow','try'].includes(node.kind)){
       const children=branches(node)
@@ -338,7 +381,7 @@ function collectOutputs(sources){
         if(branch==='catch')vars.set(caughtError.name,caughtError)
         if(!branch){
           const [body,handler,final]=paths
-          const recovered=node.catch.some(step=>!step.disabled)&&handler.fallsThrough
+          const recovered=hasExecutable(node.catch)&&handler.fallsThrough
           if(!final.fallsThrough||!body.fallsThrough&&!recovered)return {vars,fallsThrough:false}
         }
         continue
@@ -410,6 +453,7 @@ function reviewDefinition(n,spec,accept){
 }
 export function editor({uuid,change,render,pickers,openMacro,lookupMacro,extract}){
   const opened=new Set()
+  const groups=groupViews()
   const history=expansionHistory()
   const batch=batchEditor({uuid,change,render,extract,isLoop})
   const sidebar=macroSidebar({categories,symbol,output,branches,stepTitle})
@@ -422,9 +466,10 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro,extract
     sidebar.custom(customActions(items,definitions,active),definitions.get(active?.id)?.action.inputs||[])
   }
   function reveal(n){
-    opened.add(n.id)
+    if(n.kind!=='group'&&n.kind!=='comment')opened.add(n.id)
     render()
     const card=document.querySelector('[data-node-id="'+n.id+'"]')
+    groups.expose(card)
     card?.scrollIntoView({block:'nearest'})
   }
   function probeEditor(n,data,edit){
@@ -473,6 +518,12 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro,extract
       n={id,kind:'variable',scope:'macro',name,op:'set',value:0,saveAs:''}
     }else if(controlSpecs.includes(s)){
       n={id,kind:s.kind}
+      if(s.kind==='group')Object.assign(n,{title:'分组',body:[]})
+      if(s.kind==='comment')return editNote(n,()=>{
+        list.push(n)
+        change()
+        reveal(n)
+      })
       if(s.kind==='try')Object.assign(n,{body:[],catch:[],finally:[]})
       if(s.kind==='return')n.value=null
       if(s.kind==='call')Object.assign(n,{macroId:'',mode:'sync',args:{},saveAs:''})
@@ -503,15 +554,19 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro,extract
     if(!prefix&&!list.length)area.append(h('div','mc-empty',icon('layers'),h('h3','','添加第一个动作'),h('p','','从已启用的工具中选择，按步骤顺序执行。')))
     for(const [index,n] of list.entries()){
       const group=h('div','mc-group'),spec=get(n),isIf=n.kind==='if'
+      const folder=n.kind==='group',comment=n.kind==='comment'
+      const note=()=>editNote(n,()=>{change();render()})
       const title=stepTitle(n)
       const head=h('div','mc-head')
       const tag=h('span','mc-summary'),warning=h('span','mc-warning')
       const toggle=button('macro-expand',h('strong','',title),()=>{
+        if(comment)return note()
         if(opened.has(n.id))opened.delete(n.id)
         else opened.add(n.id)
         render()
       },symbol(isIf?n:spec))
-      toggle.ariaExpanded=String(opened.has(n.id))
+      if(comment)toggle.title='编辑注释'
+      else toggle.ariaExpanded=String(opened.has(n.id))
       const order=prefix+(index+1)
       const seq=h('button','mc-seq',order)
       const breakpoint=button('macro-breakpoint',null,()=>{
@@ -549,7 +604,7 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro,extract
       }
       const edit=()=>{update();change()}
       update()
-      toggle.append(tag,warning,icon('down'))
+      if(!comment)toggle.append(tag,warning,icon('down'))
       const move=(list2,to)=>{
         if(list===list2 && index===to)return
         list.splice(index,1)
@@ -558,11 +613,23 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro,extract
         render()
       }
       const controls=h('div','mc-actions')
-      const action=(name,text,run,disabled=false)=>{
+      const action=(name,text,run,disabled=false,role)=>{
         const b=tool(name,text,run)
         b.disabled=disabled
+        if(role)b.dataset.role=role
         controls.append(b)
       }
+      if(folder){
+        action('pen','重命名分组',()=>{
+          confirmAction({title:'重命名分组',value:n.title,label:'保存',action:'macro-group-rename-ok',accept:value=>{
+            if(value!==n.title){n.title=value;change();render()}
+          }})
+          document.querySelector('#action input').ariaLabel='分组名称'
+        },false,'group-rename')
+        action('layers','封装为自定义动作',()=>extract({list,start:index,end:index}),false,'group-extract')
+        action('ungroup','取消分组 (Ctrl+Shift+G)',()=>batch.ungroup([{node:n,list,index}]),false,'group-ungroup')
+      }
+      if(!comment)action('note',n.note?'编辑备注':'添加备注',note,false,'step-note')
       action('up','上移',()=>move(list,index-1),index===0)
       action('down','下移',()=>move(list,index+1),index===list.length-1)
       action('copy','复制步骤',()=>{
@@ -570,16 +637,18 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro,extract
         list.splice(index+1,0,clone)
         change();render()
       })
-      action(n.disabled?'check':'disable',n.disabled?'启用步骤':'禁用步骤',()=>{n.disabled=!n.disabled;change();render()})
+      if(!comment)action(n.disabled?'check':'disable',n.disabled?'启用步骤':'禁用步骤',()=>{n.disabled=!n.disabled;change();render()})
       action('trash','删除步骤',()=>{list.splice(index,1);change();render()})
       const grip=h('span','mc-grip',icon('grip'))
       grip.title='拖动调整顺序'
       grip.draggable=true
       batch.register(n,card,head,seq,grip)
       batch.dropTarget(card,list,index)
-      head.append(breakpoint,grip,seq,toggle,controls)
+      if(!folder&&!comment)head.append(breakpoint)
+      head.append(grip,seq,toggle,controls)
+      if(n.note&&!comment)card.append(button('step-note-view',n.note,note,'note'))
       group.append(card)
-      if(opened.has(n.id)){
+      if(!folder&&!comment&&opened.has(n.id)){
         const body=h('div','mc-body')
         card.append(body)
         // The user may rename an earlier output while this card stays open.
@@ -656,8 +725,11 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro,extract
           body.append(unavailable(n))
           if(n.probe)body.append(unavailable(n.probe))
         }
+      }
+      const undoHost=folder||comment?card:card.querySelector('.mc-body')
+      if(undoHost){
         const undo=history.undoFor(list,n)
-        if(undo)body.append(button('inline-undo','撤销展开',()=>{
+        if(undo)undoHost.append(button('inline-undo','撤销展开',()=>{
           if(!targets.has(undo.original.macroId))return notify('原宏已不存在，无法恢复调用。')
           const restore=()=>{
             if(!undo.restore())return notify('展开的步骤已移动，请检查步骤顺序。')
@@ -673,8 +745,13 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro,extract
         const prior=n.kind==='inline'?[]:n.kind==='flow'?[...sources,{node:n,item:true}]:
           n.kind==='try'?[...sources,{node:n,branch:key}]:sources
         const sub=section(steps,targets,prior,order+suffix,order+' · '+label,n.kind!=='inline'&&(inLoop||spec?.flow?.loop===true))
-        const branch=h('div','mc-branch',h('div','mc-caption',label,batch.appendButton(steps)),sub)
+        const branch=h('div','mc-branch',folder?null:h('div','mc-caption',label,batch.appendButton(steps)),sub)
         branch.dataset.branch=key
+        if(folder){
+          branch.classList.add('mc-folder')
+          sub.append(batch.appendButton(steps))
+          groups.bind(n,branch,toggle)
+        }
         if(n.kind==='inline')sidebar.isolate(branch,n)
         group.append(branch)
       }
@@ -686,5 +763,5 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro,extract
     batch.dropTarget(add,list,list.length)
     return area
   }
-  return {section,reveal,sidebar,custom,batch,reset:()=>{opened.clear();sidebar.reset()}}
+  return {section,reveal,expose:groups.expose,sidebar,custom,batch,reset:()=>{opened.clear();sidebar.reset()}}
 }

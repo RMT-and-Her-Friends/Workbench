@@ -1,5 +1,5 @@
-//! Lower expanded calls only in the validated run snapshot. Synchronous calls
-//! and independently spawned tasks then use the same ordinary call machinery.
+//! Remove editor metadata and lower expanded calls in the validated run snapshot.
+//! Synchronous calls and independently spawned tasks share the same snapshot.
 use super::{DAMAGED, key};
 use serde_json::{Value, json};
 
@@ -15,8 +15,31 @@ pub(super) fn snapshot(mut library: Value) -> Result<Value, String> {
 }
 
 fn lower(steps: &mut Value, owner: &str, children: &mut Vec<Value>) -> Result<(), String> {
-    for node in steps.as_array_mut().ok_or(DAMAGED)? {
+    let steps = steps.as_array_mut().ok_or(DAMAGED)?;
+    let mut output = Vec::with_capacity(steps.len());
+    append(steps, owner, children, &mut output)?;
+    *steps = output;
+    Ok(())
+}
+
+fn append(
+    steps: &mut Vec<Value>,
+    owner: &str,
+    children: &mut Vec<Value>,
+    output: &mut Vec<Value>,
+) -> Result<(), String> {
+    for mut node in steps.drain(..) {
+        node.as_object_mut().ok_or(DAMAGED)?.remove("note");
         match node["kind"].as_str() {
+            Some("comment") => continue,
+            Some("group") => {
+                // Keep the enclosing block's scope, jumps and exception handling.
+                if node["disabled"] != true {
+                    let body = node["body"].as_array_mut().ok_or(DAMAGED)?;
+                    append(body, owner, children, output)?;
+                }
+                continue;
+            }
             Some("inline") => {
                 // IDs are unique across the whole persisted macro, including
                 // all nested bodies. A colon cannot occur in a saved ID.
@@ -43,6 +66,9 @@ fn lower(steps: &mut Value, owner: &str, children: &mut Vec<Value>) -> Result<()
                 }
             }
             Some("flow") => {
+                if let Some(probe) = node.get_mut("probe").and_then(Value::as_object_mut) {
+                    probe.remove("note");
+                }
                 for branch in node["branches"]
                     .as_object_mut()
                     .ok_or(DAMAGED)?
@@ -53,6 +79,7 @@ fn lower(steps: &mut Value, owner: &str, children: &mut Vec<Value>) -> Result<()
             }
             _ => {}
         }
+        output.push(node);
     }
     Ok(())
 }
@@ -64,6 +91,85 @@ mod tests {
 
     fn library(steps: Value) -> Value {
         json!({"version":1,"items":[{"kind":"macro","id":"root","name":"主宏","steps":steps}]})
+    }
+
+    #[test]
+    fn group_bodies_share_ids_and_validate_even_when_disabled() {
+        let saved = library(json!([
+            {"kind":"group","id":"g","title":"分组","disabled":true,"collapsed":false,
+             "body":[{"kind":"comment","id":"c","note":""}]},
+            {"kind":"return","id":"end","note":"说明"}
+        ]));
+        validate(&saved).unwrap();
+        for (path, bad) in [
+            ("/0/title", json!("  ")),
+            ("/0/body", json!({})),
+            ("/0/collapsed", json!(1)),
+            ("/0/body/0/id", json!("end")),
+            ("/0/body/0/id", json!("g")),
+            ("/0/body/0/note", json!(null)),
+            ("/1/note", json!({})),
+        ] {
+            let mut changed = saved.clone();
+            *changed["items"][0]["steps"].pointer_mut(path).unwrap() = bad;
+            assert!(validate(&changed).is_err(), "{path}");
+        }
+        for path in ["/0", "/0/body/0"] {
+            let mut changed = saved.clone();
+            changed["items"][0]["steps"].pointer_mut(path).unwrap()["breakpoint"] = json!(true);
+            assert!(validate(&changed).is_err(), "{path}");
+        }
+        assert!(validate(&library(json!([{"kind":"comment","id":"c"}]))).is_err());
+    }
+
+    #[test]
+    fn groups_preserve_scope_order_breakpoints_and_return_without_extra_events() {
+        let saved = library(json!([
+            {"kind":"variable","id":"start","name":"x","scope":"local","op":"set","value":1},
+            {"kind":"group","id":"off","title":"停用","disabled":true,"body":[
+                {"kind":"inline","id":"a","title":"副本","args":{},"body":[
+                    {"kind":"tool","id":"t","plugin":"p","server":"s","rawName":"missing","args":{}}
+                ]}
+            ]},
+            {"kind":"group","id":"g","title":"折叠","collapsed":true,"note":"说明","body":[
+                {"kind":"comment","id":"c","note":"说明"},
+                {"kind":"group","id":"inner","title":"内层","body":[
+                    {"kind":"variable","id":"add","name":"x","scope":"local","op":"add","value":2,
+                     "breakpoint":true,"note":"说明"}
+                ]}
+            ]},
+            {"kind":"group","id":"last","title":"结束","body":[
+                {"kind":"return","id":"end","value":{"$var":"局部.x"},"note":"说明"}
+            ]}
+        ]));
+        validate(&saved).unwrap();
+        let runtime = snapshot(saved).unwrap();
+        assert_eq!(runtime["items"].as_array().unwrap().len(), 1);
+        let steps = runtime["items"][0]["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[1]["breakpoint"], true);
+        assert!(steps.iter().all(|s| s.get("note").is_none()));
+        let engine = Engine::from_library(&runtime, "root", vec![]).unwrap();
+        let result = engine.run(|event| {
+            if let Some(id) = event["nodeId"].as_str() {
+                assert!(matches!(id, "start" | "add" | "end"));
+            }
+            true
+        });
+        assert_eq!(result.unwrap(), Some(json!(3)));
+    }
+
+    #[test]
+    fn comment_only_catch_does_not_swallow_errors() {
+        let saved = library(json!([{"kind":"try","id":"try","body":[
+            {"kind":"variable","id":"bad","name":"x","scope":"local","op":"add","value":"text"}
+        ],"catch":[
+            {"kind":"group","id":"g","title":"分组","body":[{"kind":"comment","id":"c","note":"说明"}]}
+        ],"finally":[]}]));
+        validate(&saved).unwrap();
+        let runtime = snapshot(saved).unwrap();
+        let engine = Engine::from_library(&runtime, "root", vec![]).unwrap();
+        assert_eq!(engine.run(|_| true).unwrap_err(), "加减操作需要数字。");
     }
 
     #[test]
@@ -96,21 +202,32 @@ mod tests {
 
     #[test]
     fn branches_lower_steps_but_leave_json_arguments_untouched() {
-        let literal = json!({"id":"literal","kind":"inline","title":"值","body":[],"args":{}});
+        let literal =
+            json!({"id":"literal","kind":"inline","title":"值","note":"保留","body":[],"args":{}});
+        let group = json!({"kind":"group","id":"g","title":"分组","body":[
+            {"kind":"inline","id":"a","title":"展开","args":{},"note":"说明","body":[
+                {"kind":"group","id":"inner","title":"内层","body":[{"kind":"return","id":"end"}]}
+            ]},
+            {"kind":"continue","id":"next"}
+        ]});
         let saved = library(json!([{"kind":"if","id":"if","then":[],"else":[
             {"kind":"try","id":"try","body":[],"catch":[],"finally":[
                 {"kind":"flow","id":"loop","plugin":"p","server":"s","rawName":"flow",
-                 "args":{"literal":literal},"branches":{"body":[
-                    {"kind":"inline","id":"a","title":"展开","args":{},"body":[]}
-                 ]}}
+                 "args":{"literal":literal},"probe":{"kind":"tool","id":"probe","plugin":"p","server":"s",
+                     "rawName":"detect","note":"说明","args":{"note":"保留"}},"branches":{"body":[group]}}
             ]}
         ]}]));
         validate(&saved).unwrap();
         let runtime = snapshot(saved).unwrap();
         let flow = &runtime["items"][0]["steps"][0]["else"][0]["finally"][0];
         assert_eq!(flow["args"]["literal"], literal);
+        assert_eq!(flow["probe"]["args"]["note"], "保留");
+        assert!(flow["probe"].get("note").is_none());
         assert_eq!(flow["branches"]["body"][0]["macroId"], "root:a");
+        assert!(flow["branches"]["body"][0].get("note").is_none());
+        assert_eq!(flow["branches"]["body"][1]["kind"], "continue");
         assert_eq!(runtime["items"].as_array().unwrap().len(), 2);
+        assert_eq!(runtime["items"][1]["steps"][0]["id"], "end");
     }
 
     #[test]

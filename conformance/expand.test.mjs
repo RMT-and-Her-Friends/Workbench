@@ -25,7 +25,7 @@ test('flatten applies fixed arguments and defaults without touching source or li
 })
 
 test('live arguments, outputs, breakpoints and asynchronous calls keep their own boundary',()=>{
-  for(const flags of [{args:{算式:ref('宏.金额')}},{breakpoint:true},{disabled:true},{saveAs:'结果'},
+  for(const flags of [{args:{算式:ref('宏.金额')}},{breakpoint:true},{note:'调用备注'},{disabled:true},{saveAs:'结果'},
     {mode:'async',detached:true,saveAs:'任务'},{args:{额外:[ref('值')]}}]){
     const [block]=expandCall({...call,...flags},price,uuid)
     assert.equal(block.kind,'inline')
@@ -42,6 +42,23 @@ test('live arguments, outputs, breakpoints and asynchronous calls keep their own
   const mixed=source([tool('a',{x:ref('参数.x')}),tool('b',{y:ref('宏.x')})])
   const [group]=expandCall({...call,args:{x:1}},mixed,uuid)
   assert.deepEqual(group.body[0].args.x,ref('参数.x'))
+})
+
+test('simple grouped steps keep their annotations and receive fresh IDs and fixed arguments',()=>{
+  const src=source([{kind:'group',id:'g',title:'分组',collapsed:true,note:'组说明',body:[
+    {kind:'comment',id:'c1',note:'参数.算式'},{...price.steps[0],note:'工具说明'},
+  ]}],price.action.inputs)
+  const [group]=expandCall(call,src,uuid)
+  assert.equal(group.kind,'group')
+  assert.equal(group.collapsed,true)
+  const [comment,tool]=group.body
+  assert.deepEqual([group.note,comment.note,tool.note],['组说明','参数.算式','工具说明'])
+  assert.deepEqual(tool.args,{expression:'6 * 7'})
+  assert.equal(new Set([group.id,comment.id,tool.id,'g','c1','a']).size,6)
+  const [block]=expandCall({...call,note:'调用说明'},src,uuid)
+  assert.equal(block.note,'调用说明')
+  assert.equal(block.body[0].note,'组说明')
+  assert.deepEqual(block.body[0].body[1].args,{expression:ref('参数.算式')})
 })
 
 test('fresh IDs cover nested control flow, probes and inline bodies without following calls',()=>{

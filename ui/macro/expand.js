@@ -1,5 +1,5 @@
 import {actionIssue,definitionIssue} from './action.js'
-import {branches} from './action-links.js'
+import {branches,hasExecutable} from './action-links.js'
 
 // Substitution is safe only for fixed values. A live binding must be evaluated
 // once on entry, even when the body never uses it or uses it more than once.
@@ -9,10 +9,9 @@ function hasBinding(value){
 }
 
 function flatten(call,source,body){
-  if(call.mode==='async'||call.disabled||call.breakpoint||call.saveAs||source.action?.output||
+  if(call.mode==='async'||call.disabled||call.breakpoint||call.note!==undefined||call.saveAs||source.action?.output||
     Object.keys(call.drafts??{}).length||actionIssue(source.action,call.args)||
-    Object.values(call.args).some(hasBinding)||!body.some(step=>!step.disabled))return false
-  if(body.some(n=>!['tool','target'].includes(n.kind)||n.saveAs||Object.keys(n.drafts??{}).length))return false
+    Object.values(call.args).some(hasBinding)||!hasExecutable(body))return false
   const args=new Map(Object.entries(call.args))
   for(const input of source.action?.inputs??[]){
     if(!args.has(input.name)||input.type!=='json'&&args.get(input.name)===null)
@@ -33,7 +32,13 @@ function flatten(call,source,body){
     }
     return Object.keys(value).every(k=>resolve(value,k))
   }
-  for(const n of body)if(n.kind==='tool'&&!Object.keys(n.args).every(k=>resolve(n.args,k)))return false
+  function simple(n){
+    if(n.saveAs||Object.keys(n.drafts??{}).length)return false
+    if(n.kind==='group')return n.body.every(simple)
+    if(n.kind==='tool')return Object.keys(n.args).every(k=>resolve(n.args,k))
+    return n.kind==='comment'||n.kind==='target'
+  }
+  if(!body.every(simple))return false
   for(const write of writes)write()
   return true
 }

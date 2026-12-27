@@ -56,6 +56,7 @@ pub mod shell {
             "/ui/macro/expand.js" => Some(include_bytes!("../ui/macro/expand.js")),
             "/ui/macro/history.js" => Some(include_bytes!("../ui/macro/history.js")),
             "/ui/macro/batch.js" => Some(include_bytes!("../ui/macro/batch.js")),
+            "/ui/macro/groups.js" => Some(include_bytes!("../ui/macro/groups.js")),
             "/ui/macro/selection.js" => Some(include_bytes!("../ui/macro/selection.js")),
             "/ui/macro/paste-check.js" => Some(include_bytes!("../ui/macro/paste-check.js")),
             "/ui/macro/action-compose.js" => Some(include_bytes!("../ui/macro/action-compose.js")),

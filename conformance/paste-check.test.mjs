@@ -9,6 +9,7 @@ const variable=(scope,name,op='set')=>({kind:'variable',scope,name,op,value:1})
 const branch=(then,otherwise=[])=>({kind:'if',left:'参数.条件',then,else:otherwise})
 const action=(...keys)=>({inputs:keys.map(name=>({name}))})
 const flow=body=>({kind:'flow',args:{},branches:{body},itemAs:'本轮',rawName:'repeat'})
+const group=body=>({kind:'group',body,collapsed:true})
 const options={isLoop:n=>n.rawName==='repeat'}
 const check=(steps,nodes,list=steps,index=list.length)=>pasteWarnings({steps,action:action('条件')},list,index,nodes,options)
 const names=warnings=>warnings.map(message=>message.match(/「([^」]+)」/)[1])
@@ -76,6 +77,20 @@ test('catch sees the error and previous macro writes, finally cannot see catch l
   assert.deepEqual(names(check([guard],nodes,guard.catch,0)),['结果','共享.记录'])
   assert.deepEqual(names(check([guard],nodes,guard.finally)),['错误','结果'])
   assert.deepEqual(names(check([],[guard,...nodes])),['错误','结果'])
+})
+
+test('grouped steps share the insertion scope, including locals, jumps and catch reachability',()=>{
+  const comment={kind:'comment',note:'局部.缺失'}
+  const body=[comment,variable('local','数'),tool('结果','局部.数')]
+  const steps=[group([group(body)]),{...group([tool('禁用')]),disabled:true}]
+  assert.deepEqual(names(check(steps,[use('局部.数','结果','禁用')])),['禁用'])
+  assert.deepEqual(names(check([],[...steps,use('局部.数','结果','禁用')])),['禁用'])
+  assert.deepEqual(names(check(steps,[group([tool('结果','局部.数')])],body)),['结果'])
+  const skip=group([{kind:'continue'},use('未执行')])
+  assert.deepEqual(check([flow(steps)],[use('本轮','结果'),skip],body),[])
+  assert.deepEqual(names(check([],[skip,use('未执行')])),['继续循环'])
+  const guard={kind:'try',body:[group([{kind:'return'}])],catch:[group([comment])],finally:[]}
+  assert.deepEqual(check([],[guard,use('未执行')]),[])
 })
 
 test('inline evaluates arguments outside, isolates parameters and loop context, and shares session values',()=>{

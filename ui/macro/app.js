@@ -9,6 +9,7 @@ import {editTriggers} from './triggers.js'
 import {runArgs,actionIssue,definitionIssue} from './action.js'
 import {actionLibrary} from './action-library.js'
 import {stepHistory} from './history.js'
+import {hasExecutable} from './action-links.js'
 import {taskPanel} from './tasks.js'
 import {recordMacro,discardRecording} from './record.js'
 import {side,openSide,sideContext,selectPanel,revealGroup,dismissOverlay} from '../views/sidebars.js'
@@ -157,7 +158,7 @@ function autoRun({id,macroId,triggerId}){
   const item=parent(macroId)
   if(running(item))return
   const t=enabled(item).find(t=>t.id===triggerId)
-  if(!t||actionIssue(item.action,t.args))return
+  if(!t||actionIssue(item.action,t.args)||!hasExecutable(item.steps))return
   if(saved!==version||writing){
     notify('宏库尚未保存，已跳过本次触发。')
     return
@@ -299,14 +300,14 @@ function actions(){
   steps.inert=busy&&!repairing
   if(repairing!==steps.hasAttribute('data-repairing')||repairing){
     steps.toggleAttribute('data-repairing',repairing)
-    for(const el of steps.querySelectorAll('.mc-head,.mc-body,[data-role=macro-add],[data-role=macro-branch-add]'))el.inert=repairing
+    for(const el of steps.querySelectorAll('.mc-head,.mc-body,[data-role=step-note-view],[data-role=inline-undo],[data-role=macro-add],[data-role=macro-branch-add]'))el.inert=repairing
   }
   for(const b of steps.querySelectorAll('[data-role=macro-breakpoint]'))b.disabled=busy
   find('.mc-title').inert=busy
   for(const name of ['macro-new','macro-folder','macro-import'])role(name).disabled=!library
   role('macro-run').hidden=role('macro-debug').hidden=busy||!current
   role('macro-record').hidden=busy||!current||!navigator.platform.startsWith('Win')
-  role('macro-run').disabled=role('macro-debug').disabled=busy||!current||!active.steps.some(s=>!s.disabled)
+  role('macro-run').disabled=role('macro-debug').disabled=busy||!current||!hasExecutable(active.steps)
   role('macro-save').hidden=!!run?.debug
   const blocked=!run?.debug||run.stopping||run.approval||run.pending||run.repair
   role('macro-debug-pause').hidden=!run?.debug||paused(run)
@@ -682,6 +683,7 @@ function highlight(job){
   if(!paused(job))return
   const target=steps.querySelector('[data-node-id="'+visibleNode(job.debug.stack,job.debug.nodeId)+'"]')
   if(!target)return
+  edit.expose(target)
   target.dataset.debugPaused='true'
   if(visible())target.querySelector('.mc-head').scrollIntoView({block:'nearest'})
 }
@@ -763,7 +765,7 @@ function repairStep(data,pickers){
       if(job.repair!==repair||job.stopping)return
       if(target&&!available())throw new Error('原步骤已更改或正在其他任务中运行，无法覆盖。')
       repair.applying=!!target
-      try{await request('macro.repair',{id,ticket,action,target})}
+      try{await request('macro.repair',{id,ticket,action,target:withoutNote(target)})}
       finally{
         repair.applying=false
         if(repair.next)queueMicrotask(()=>repairStep(repair.next,pickers))
@@ -776,6 +778,7 @@ function repairStep(data,pickers){
       // Only persist the exact step the user reviewed and the host accepted.
       if(target&&available()){
         history.watch(owner)
+        if(node.note)target.note=node.note
         const saved=repairs.get(owner)
         const baseline=saved?.id===id&&saved.node===node&&saved.snapshot===original?saved.original:JSON.parse(original)
         repairs.set(owner,{id,node,original:baseline,snapshot:JSON.stringify(target)})
@@ -809,6 +812,7 @@ function showRecord(){
   const repair=record?.repair
   if(repair&&!repair.panel.isConnected){
     const card=steps.querySelector('[data-node-id="'+repair.card+'"]')
+    edit.expose(card)
     ;(card||steps).append(repair.panel)
     if(visible())repair.panel.scrollIntoView({block:'nearest'})
   }
@@ -1051,6 +1055,11 @@ async function pickControl(title,action){
   })
 }
 
+function withoutNote(target){
+  if(!target||!Object.hasOwn(target,'note'))return target
+  const {note,...location}=target
+  return location
+}
 export function initMacros(config){
   uuid=config.uuid
   isClosing=config.isClosing
@@ -1059,7 +1068,7 @@ export function initMacros(config){
     pickers.testTarget=async target=>{
       let error
       const label=target.scope==='foreground'?'请切到目标窗口，2.5 秒后开始定位':'正在测试定位，不会点击'
-      const message=await start({key:'locate',label,target,warn:text=>{error=text}})
+      const message=await start({key:'locate',label,target:withoutNote(target),warn:text=>{error=text}})
       return error||message||'已取消定位测试'
     }
     pickers.pickControl=pickControl

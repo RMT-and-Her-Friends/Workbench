@@ -50,10 +50,19 @@ fn step_valid(node: &Value, ids: &mut std::collections::HashSet<String>) -> Resu
     if !ids.insert(key(&node["id"])?.into())
         || node.get("disabled").is_some_and(|v| !v.is_boolean())
         || node.get("breakpoint").is_some_and(|v| !v.is_boolean())
+        || node.get("note").is_some_and(|v| !v.is_string())
     {
         return Err(DAMAGED.into());
     }
     match node["kind"].as_str() {
+        Some("comment") if node["note"].is_string() && node.get("breakpoint").is_none() => {}
+        Some("group")
+            if node["title"].as_str().is_some_and(|s| !s.trim().is_empty())
+                && node.get("collapsed").is_none_or(Value::is_boolean)
+                && node.get("breakpoint").is_none() =>
+        {
+            steps_valid(&node["body"], ids)?;
+        }
         Some("break" | "continue" | "return") => {}
         Some("target")
             if node["scope"].is_string()
