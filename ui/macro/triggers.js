@@ -3,6 +3,7 @@ import {detail, tool} from '../ai/controls.js'
 import {macroPolicies} from '../ai/tools.js'
 import {runtimeEvents} from '../protocol.js'
 import {fields, validateArgs} from './fields.js'
+import {actionFields, actionIssue} from './action.js'
 import {button, canProbe, toolNode, sameDefinition} from './steps.js'
 
 const types = {
@@ -89,7 +90,7 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
 
   // Keep the approval buttons accessible while a picker is pending.
   const pickerOptions = {...pickers,noBindings:true}
-  for (const key of ['pickWindow','pickControl']) if (pickers[key]) pickerOptions[key] = async (...args) => {
+  for (const key of ['pickWindow','pickControl','pickFile']) if (pickers[key]) pickerOptions[key] = async (...args) => {
     const controls = [heading,add,list,policies,footer]
     for (const el of controls) el.inert = true
     try { return await pickers[key](...args) }
@@ -132,7 +133,7 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
 
   function row(t) {
     const [title,glyph] = types[t.kind]
-    const error = h('p','mt-error',t.enabled && errors?.[t.id] || '')
+    const error = h('p','mt-error',t.enabled && (errors?.[t.id] || actionIssue(item.action,t.args)) || '')
     error.role = 'alert'
     const changed = () => { error.textContent = '' }
     const enabled = input('enabled','checkbox',t.enabled,v => t.enabled = v)
@@ -158,12 +159,21 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
     }
     if (t.kind === 'daily') card.append(h('label','mt-line','本机时间',input('time','time',t.time,v => t.time = v),'启动'))
     if (t.kind === 'poll') card.append(poll(t,changed))
+    if (item.action?.inputs.length || Object.keys(t.args ?? {}).length) {
+      card.append(h('div','ma-trigger',h('strong','','运行参数'),
+        actionFields({action:item.action ?? {inputs:[]},node:t,edit:changed,pickers:pickerOptions})))
+    }
     card.append(error)
     list.append(card)
     return card
   }
 
   function validate(t) {
+    if (t.drafts?.action) return '请修正运行参数格式。'
+    if (t.enabled) {
+      const issue = actionIssue(item.action,t.args)
+      if (issue) return issue
+    }
     if (t.kind === 'hotkey') {
       const parts = t.key.split('+')
       if (!keys.includes(parts.at(-1))) return '请选择主键。'

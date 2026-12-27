@@ -269,6 +269,12 @@ impl Sample {
     }
 }
 
+struct Offer {
+    ticket: String,
+    trigger_id: String,
+    at: Instant,
+}
+
 #[derive(Default)]
 pub(super) struct Scheduler {
     keys: Hotkeys,
@@ -276,7 +282,7 @@ pub(super) struct Scheduler {
     sample: Option<Sample>,
     emergency: bool,
     pub paused: bool,
-    offers: HashMap<String, (String, Instant)>,
+    offers: HashMap<String, Offer>,
 }
 
 impl Drop for Scheduler {
@@ -397,17 +403,39 @@ impl Scheduler {
         json!({"paused":self.paused,"emergency":self.emergency,"errors":errors,"pending":pending})
     }
 
-    pub fn accept(&mut self, id: &str, owner: &str) -> bool {
-        if self
-            .offers
-            .get(owner)
-            .is_none_or(|(ticket, _)| ticket != id)
-        {
-            return false;
+    fn accept(&mut self, id: &str, owner: &str) -> Option<String> {
+        if self.offers.get(owner)?.ticket != id {
+            return None;
         }
-        self.offers
-            .remove(owner)
-            .is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(2))
+        let offer = self.offers.remove(owner)?;
+        (offer.at.elapsed() < Duration::from_secs(2)).then_some(offer.trigger_id)
+    }
+
+    // Only a manual run can supply arguments. Tie an automatic run to the
+    // actual winning trigger and read its saved values from this revision.
+    pub(super) fn arguments(
+        &mut self,
+        params: &Value,
+        owner: &str,
+        library: &Value,
+    ) -> Result<Option<Value>, String> {
+        let Some(ticket) = params.get("trigger") else {
+            return Ok(params.get("args").cloned());
+        };
+        let id = self
+            .accept(key(ticket)?, owner)
+            .ok_or("触发已取消或过期。")?;
+        let trigger = library["items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["id"] == owner))
+            .and_then(|item| item["triggers"].as_array())
+            .and_then(|triggers| {
+                triggers
+                    .iter()
+                    .find(|t| t["id"] == id && t["enabled"] == true)
+            })
+            .ok_or("触发器已变更，请重新触发。")?;
+        Ok(trigger.get("args").cloned())
     }
 
     pub fn started(&mut self, owner: &str) {
@@ -453,7 +481,14 @@ impl Scheduler {
         for b in due {
             let id = storage::unique();
             let event = json!({"id":id,"macroId":b.owner,"triggerId":b.id});
-            self.offers.insert(b.owner.clone(), (id, now));
+            self.offers.insert(
+                b.owner.clone(),
+                Offer {
+                    ticket: id,
+                    trigger_id: b.id.clone(),
+                    at: now,
+                },
+            );
             emit("macro.trigger", event);
         }
     }
@@ -560,6 +595,14 @@ impl Scheduler {
 mod tests {
     use super::*;
 
+    fn offer(ticket: &str, at: Instant) -> Offer {
+        Offer {
+            ticket: ticket.into(),
+            trigger_id: "t".into(),
+            at,
+        }
+    }
+
     fn watch(source: Source) -> Watch {
         Watch::new(Binding {
             id: "t".into(),
@@ -653,10 +696,23 @@ mod tests {
         assert_eq!(events[0]["triggerId"], "t");
         assert_eq!(events[1]["macroId"], "b");
         let ticket = |i: usize| events[i]["id"].as_str().unwrap();
-        assert!(!s.accept(ticket(0), "b"));
-        assert!(s.accept(ticket(1), "b"));
-        assert!(s.accept(ticket(0), "a"));
-        assert!(!s.accept(ticket(0), "a"));
+        assert!(s.accept(ticket(0), "b").is_none());
+        assert_eq!(s.accept(ticket(1), "b").as_deref(), Some("b"));
+        let library = json!({"items":[{"id":"a","triggers":[
+            {"id":"a","enabled":true,"args":{"x":1}},
+            {"id":"t","enabled":true,"args":{"x":2}}
+        ]}]});
+        let forged = json!({"trigger":ticket(0),"triggerId":"a","args":{"x":3}});
+        assert_eq!(
+            s.arguments(&forged, "a", &library).unwrap(),
+            Some(json!({"x":2}))
+        );
+        assert!(s.arguments(&forged, "a", &library).is_err());
+        assert_eq!(
+            s.arguments(&json!({"args":{"x":4}}), "a", &library)
+                .unwrap(),
+            Some(json!({"x":4}))
+        );
 
         runs.track("job", Some("a"));
         let mut next = Vec::new();
@@ -672,23 +728,46 @@ mod tests {
     }
 
     #[test]
+    fn an_automatic_run_cannot_supply_missing_required_arguments_from_the_request() {
+        let mut scheduler = Scheduler::default();
+        let mut library = json!({"items":[{"kind":"macro","id":"m",
+            "action":{"enabled":false,"inputs":[{"name":"x","type":"number","required":true}]},
+            "triggers":[{"id":"t","enabled":true}],
+            "steps":[{"id":"r","kind":"return","value":{"$var":"参数.x"}}]
+        }]});
+        let params = json!({"trigger":"ticket","args":{"x":77}});
+        let mut start = |lib: &Value| {
+            scheduler
+                .offers
+                .insert("m".into(), offer("ticket", Instant::now()));
+            let args = scheduler.arguments(&params, "m", lib)?;
+            crate::macro_engine::Engine::from_target(lib, "m", vec![], args)?.run(|_| true)
+        };
+        assert!(start(&library).unwrap_err().contains("必填"));
+        library["items"][0]["triggers"][0]["args"] = json!({"x":0});
+        assert_eq!(start(&library).unwrap(), Some(json!(0)));
+        library["items"][0]["triggers"][0]["enabled"] = json!(false);
+        assert!(start(&library).is_err());
+    }
+
+    #[test]
     fn expired_superseded_and_reconfigured_offers_cannot_start_a_macro() {
         let mut s = Scheduler::default();
         let now = Instant::now();
         s.offers
-            .insert("a".into(), ("old".into(), now - Duration::from_secs(3)));
-        assert!(!s.accept("old", "a"));
-        s.offers.insert("a".into(), ("new".into(), now));
-        assert!(!s.accept("old", "a"));
-        assert!(s.accept("new", "a"));
-        s.offers.insert("a".into(), ("first".into(), now));
-        s.offers.insert("b".into(), ("second".into(), now));
+            .insert("a".into(), offer("old", now - Duration::from_secs(3)));
+        assert!(s.accept("old", "a").is_none());
+        s.offers.insert("a".into(), offer("new", now));
+        assert!(s.accept("old", "a").is_none());
+        assert!(s.accept("new", "a").is_some());
+        s.offers.insert("a".into(), offer("first", now));
+        s.offers.insert("b".into(), offer("second", now));
         s.started("a");
-        assert!(!s.accept("first", "a"));
-        assert!(s.accept("second", "b"));
-        s.offers.insert("a".into(), ("third".into(), now));
+        assert!(s.accept("first", "a").is_none());
+        assert!(s.accept("second", "b").is_some());
+        s.offers.insert("a".into(), offer("third", now));
         s.configure(vec![], false);
-        assert!(!s.accept("third", "a"));
+        assert!(s.accept("third", "a").is_none());
     }
 
     #[test]
@@ -700,10 +779,8 @@ mod tests {
         s.watches
             .push(watch(Source::Interval(Duration::from_secs(1))));
         s.emergency = true;
-        s.offers
-            .insert("c".into(), ("third".into(), Instant::now()));
-        s.offers
-            .insert("d".into(), ("fourth".into(), Instant::now()));
+        s.offers.insert("c".into(), offer("third", Instant::now()));
+        s.offers.insert("d".into(), offer("fourth", Instant::now()));
         s.emergency_stop(&runs, |name, status| {
             assert_eq!(name, "macro.triggers");
             assert_eq!(status["paused"], true);
@@ -714,7 +791,7 @@ mod tests {
         assert!(s.offers.is_empty());
         s.pause(false, true);
         assert!(s.active());
-        assert!(!s.accept("third", "c"));
-        assert!(!s.accept("fourth", "d"));
+        assert!(s.accept("third", "c").is_none());
+        assert!(s.accept("fourth", "d").is_none());
     }
 }

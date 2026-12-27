@@ -149,19 +149,20 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(steps: &Value, entries: Vec<Entry>) -> Result<Self, String> {
-        Self::with_parameters(steps, entries, None)
+        Self::with_parameters(steps, entries, None, "")
     }
     fn with_parameters(
         steps: &Value,
         entries: Vec<Entry>,
         parameters: Option<Value>,
+        output: &str,
     ) -> Result<Self, String> {
         let list = entries.iter().position(|e| {
             e.spec["group"] == "desktop"
                 && e.spec["name"] == "list_windows"
                 && e.spec["blocked"] != true
         });
-        let nodes = checked_steps(steps, &entries, list, parameters.is_some())?;
+        let nodes = checked_steps(steps, &entries, list, parameters.is_some(), output)?;
         Ok(Self::prepared(nodes, entries, list, parameters))
     }
     fn prepared(
@@ -241,6 +242,7 @@ fn checked_steps(
     entries: &[Entry],
     list: Option<usize>,
     child: bool,
+    output: &str,
 ) -> Result<Vec<Node>, String> {
     let mut nodes: Vec<Node> =
         serde_json::from_value(steps.clone()).map_err(|e| format!("宏步骤格式无效。{e}"))?;
@@ -251,7 +253,7 @@ fn checked_steps(
     if child {
         available.insert("参数".to_owned());
     }
-    preflight(
+    let falls_through = preflight(
         &mut nodes,
         entries,
         list,
@@ -259,6 +261,24 @@ fn checked_steps(
         &mut available,
         Block::default(),
     )?;
+    // The generated ID cannot be a persisted step ID. Use the ordinary
+    // return path, including shared reads, debug previews and typed values.
+    if falls_through && !output.is_empty() {
+        check_path(&available, output)?;
+        let action = Action::Return {
+            value: json!({"$var":output}),
+        };
+        nodes.push(Node {
+            id: "$output".into(),
+            caught: false,
+            disabled: false,
+            breakpoint: false,
+            shared_inputs: action.shared_inputs(),
+            drafts: Map::new(),
+            failure: None,
+            action,
+        });
+    }
     Ok(nodes)
 }
 
@@ -368,6 +388,29 @@ fn window_selector(args: &Map<String, Value>) -> Option<&Value> {
         return None;
     }
     selector.get("$window")
+}
+
+fn checked_window<'a>(
+    spec: &Value,
+    args: &'a Map<String, Value>,
+    list: Option<usize>,
+) -> Result<Option<&'a str>, String> {
+    let Some(selector) = window_selector(args) else {
+        return Ok(None);
+    };
+    if !matches!(
+        spec["group"].as_str(),
+        Some("input" | "desktop" | "vision" | "ocr" | "uia")
+    ) || spec["parameters"]["properties"]["window_id"].is_null()
+        || selector.as_str().is_none_or(|s| s.trim().is_empty())
+    {
+        let name = spec["rawName"].as_str().unwrap_or_default();
+        return Err(format!("请检查动作 {name} 的窗口标题。"));
+    }
+    if list.is_none() {
+        return Err("列出窗口工具不可用，请检查插件和工具授权。".into());
+    }
+    Ok(selector.as_str())
 }
 
 // A bound mode is checked again after variable substitution. Only the built-in
@@ -597,26 +640,14 @@ impl Call {
         for value in args.values_mut() {
             bindings(value, &check)?;
         }
-        if let Some(selector) = window_selector(args) {
-            if !matches!(
-                spec["group"].as_str(),
-                Some("input" | "desktop" | "vision" | "ocr" | "uia")
-            ) || spec["parameters"]["properties"]["window_id"].is_null()
-                || selector.as_str().is_none_or(|s| s.trim().is_empty())
-            {
-                return Err(format!("请检查动作 {raw_name} 的窗口标题。"));
-            }
-            if list.is_none() {
-                return Err("列出窗口工具不可用，请检查插件和工具授权。".into());
-            }
-        }
+        checked_window(spec, args, list)?;
         *slot = index;
 
         Ok(())
     }
 }
 
-fn valid_variable(name: &str) -> bool {
+pub(crate) fn valid_variable(name: &str) -> bool {
     name.trim() == name && !name.contains('.') && !name.chars().any(char::is_control)
 }
 
@@ -733,7 +764,7 @@ enum StepData {
     Target,
     Spawn(Result<Map<String, Value>, String>),
     Task(Result<String, String>),
-    Enter(Result<Option<String>, String>),
+    Enter(Result<Map<String, Value>, String>),
     Leave(Result<String, String>),
     Handler(failure::Phase),
     Jump,
@@ -777,7 +808,9 @@ fn walk(
     dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, Fault>,
 ) -> Result<Control, Fault> {
     for node in nodes.iter().filter(|n| !n.disabled) {
-        if let Some(clock) = debug.as_deref_mut() {
+        if node.id != "$output"
+            && let Some(clock) = debug.as_deref_mut()
+        {
             clock.inspect(node, variables, false, dispatch)?;
         }
         node.load_shared(variables, dispatch)?;
@@ -1045,11 +1078,21 @@ impl Run<'_> {
         condition: Option<&Condition>,
         emit: &dyn Fn(Value) -> bool,
     ) -> Result<Value, Fault> {
-        let title = window_selector(&call.args).and_then(Value::as_str);
+        // A bound selector must pass exactly the same host checks as a
+        // literal, before we even enumerate the available windows.
+        let spec = &self.entries[call.slot].spec;
+        let title = match &actual {
+            Ok(args) => match checked_window(spec, args, self.list) {
+                Ok(title) => title.map(str::to_owned),
+                Err(error) => {
+                    return self.call(call.slot, Err(error), None, timeout_ms, condition, emit);
+                }
+            },
+            Err(_) => None,
+        };
         // A recorded application switch may target a window opened by a
         // preceding action. Refresh before focusing, never retry an input.
-        let switching = self.entries[call.slot].spec["group"] == "desktop"
-            && self.entries[call.slot].spec["rawName"] == "focus_window";
+        let switching = spec["group"] == "desktop" && spec["rawName"] == "focus_window";
         if title.is_some() && (self.windows.is_none() || switching) {
             self.call(
                 self.list.ok_or("无法列出窗口。")?,
@@ -1068,7 +1111,14 @@ impl Run<'_> {
             )?;
         }
 
-        self.call(call.slot, actual, title, timeout_ms, condition, emit)
+        self.call(
+            call.slot,
+            actual,
+            title.as_deref(),
+            timeout_ms,
+            condition,
+            emit,
+        )
     }
 
     fn arguments(
@@ -1977,6 +2027,53 @@ mod tests {
             .unwrap();
         assert_eq!(count.load(Ordering::SeqCst), 3);
         assert_eq!(seen.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn bound_window_selectors_require_an_allowed_tool_and_window_list() {
+        let library = json!({"items":[{"id":"m","kind":"macro",
+            "action":{"enabled":true,"inputs":[{"name":"窗口","type":"window","required":true}]},
+            "steps":[action("read","list_controls",json!({"window_id":{"$var":"参数.窗口"}}))]
+        }]});
+        let start = |entries| {
+            Engine::from_target(
+                &library,
+                "m",
+                entries,
+                Some(json!({"窗口":{"$window":"目标"}})),
+            )
+            .unwrap()
+            .run(|_| true)
+        };
+        let read = |group: &str| {
+            let mut tool = entry("list_controls", |args| {
+                assert_eq!(args["window_id"], "id-1");
+                json!({})
+            });
+            tool.spec["group"] = json!(group);
+            tool.spec["parameters"] = json!({"properties":{"window_id":{"type":"string"}}});
+            tool
+        };
+        let listing = |blocked: bool, expected: bool| {
+            let mut tool = entry("list_windows", move |_| {
+                assert!(expected);
+                json!({"windows":[{"title":"目标","window_id":"id-1"}]})
+            });
+            tool.spec["group"] = json!("desktop");
+            tool.spec["blocked"] = json!(blocked);
+            tool
+        };
+        start(vec![read("uia"), listing(false, true)]).unwrap();
+        assert!(
+            start(vec![read("external"), listing(false, false)])
+                .unwrap_err()
+                .contains("窗口标题")
+        );
+        assert!(
+            start(vec![read("uia"), listing(true, false)])
+                .unwrap_err()
+                .contains("授权")
+        );
     }
 
     #[test]

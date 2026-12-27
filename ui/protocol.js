@@ -34,8 +34,8 @@ window.addEventListener('pagehide',window.rmtDisconnect)
 export function request(method,params=null) {
   return new Promise((resolve,reject) => {
     const id = ++serial
-    const write = ['ai.put','ai.delete','ai.configure','macro.put','journal.clear','journal.configure','journal.export'].includes(method)
-    const timeout = ['ai.organize','ai.repair'].includes(method) ? 615000 : method === 'macro.image' ? 600000 : method === 'ai.models' ? 45000 : method.startsWith('journal.') && method!=='journal.status' ? 120000 : 20000
+    const write = ['ai.put','ai.delete','ai.configure','macro.put','macro.exportAction','journal.clear','journal.configure','journal.export'].includes(method)
+    const timeout = ['ai.organize','ai.repair'].includes(method) ? 615000 : ['macro.image','macro.file'].includes(method) ? 600000 : method === 'ai.models' ? 45000 : method.startsWith('journal.') && method!=='journal.status' ? 120000 : 20000
     const timer = setTimeout(() => window.rmtReceive({id,error:{code:write?'writeUnknown':'hostTimeout'}}),timeout)
     pending.set(id,{resolve,reject,timer,write})
     try { window.rmtPost(JSON.stringify({epoch,id,method,params})) }

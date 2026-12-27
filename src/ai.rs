@@ -217,6 +217,44 @@ fn discover(store: &Store, proxy: Proxy, request: &Request) -> Result<JoinHandle
         .map_err(|_| "无法启动模型查询。".into())
 }
 
+// The UI supplies an action bundle, never a destination or an executable.
+fn export_action(root: &std::path::Path, data: &Value) -> Result<Value, String> {
+    use rmt_workbench::storage;
+    let invalid = "请检查自定义动作及其依赖。";
+    let items = data["items"].as_array().ok_or(invalid)?;
+    if data["format"] != "rmt-workbench-action"
+        || data["version"] != 1
+        || items.iter().any(|item| {
+            item["kind"] != "macro"
+                || item
+                    .get("triggers")
+                    .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
+        })
+    {
+        return Err(invalid.into());
+    }
+    let name = items
+        .iter()
+        .find(|m| m["id"] == data["root"])
+        .and_then(|m| m["name"].as_str())
+        .ok_or(invalid)?;
+    let slug: String = name
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+        .take(40)
+        .collect();
+    let dir = root.join("exports");
+    let denied = "无法保存动作包，请检查导出目录和磁盘空间。";
+    std::fs::create_dir_all(&dir).map_err(|_| denied)?;
+    if dunce::canonicalize(&dir).as_deref().ok() != Some(dir.as_path()) {
+        return Err(denied.into());
+    }
+    let path = dir.join(format!("rmt-{slug}-{}.action.json", storage::unique()));
+    let bytes = serde_json::to_vec_pretty(data).map_err(|_| invalid)?;
+    storage::write(&path, &bytes).map_err(|_| denied)?;
+    Ok(json!({"path":path.to_string_lossy()}))
+}
+
 pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
     let _journal = crate::journal::start(&session.root);
     crate::journal::record(
@@ -311,10 +349,15 @@ pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
                 continue;
             }
             #[cfg(windows)]
-            "macro.image" => {
-                let _ = proxy.send_event(Event::ImagePicker(request.epoch, request.id));
+            "macro.image" | "macro.file" => {
+                let _ = proxy.send_event(Event::FilePicker(
+                    request.epoch,
+                    request.id,
+                    request.method == "macro.image",
+                ));
                 continue;
             }
+            "macro.exportAction" => export_action(&session.root, params),
             method if method.starts_with("macro.") => {
                 let target = proxy.clone();
                 let origin = request.epoch.clone();

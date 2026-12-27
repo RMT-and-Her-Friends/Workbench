@@ -83,6 +83,7 @@ export function macroSidebar({categories,symbol,output,branches,stepTitle}){
   const values=h('div','ms-values')
   values.dataset.role='macro-debug-vars'
   let shared,sharedPaths=[]
+  let customActions=[],parameters=[]
   const live=h('div','ms-values')
   live.dataset.role='macro-shared-vars'
 
@@ -141,13 +142,15 @@ export function macroSidebar({categories,symbol,output,branches,stepTitle}){
     const query=search.value.trim().toLowerCase()
     const groups=document.createDocumentFragment()
     loopButtons.clear()
-    for(const [label,items] of categories){
+    const groupsToShow=customActions.length?[['自定义动作',customActions],...categories]:categories
+    for(const [label,items] of groupsToShow){
       const rows=[]
       for(const spec of items){
         const title=spec.title||spec.rawName
         if(query&&![title,spec.description,spec.rawName,label,spec.plugin].some(s=>s?.toLowerCase().includes(query)))continue
         const b=h('button','ms-action',icon(symbol(spec)),h('span','',title),spec.blocked?h('small','','已禁止'):icon('plus'))
         b.dataset.macroTool=spec.name||spec.kind
+        if(spec.customId)b.dataset.customAction=spec.customId
         b.title=[spec.description||title,spec.rawName].filter(Boolean).join('\n')
         b.disabled=!!spec.blocked
         if(spec.loopOnly)loopButtons.set(b,spec)
@@ -189,7 +192,7 @@ export function macroSidebar({categories,symbol,output,branches,stepTitle}){
     const list=field.list
     for(const option of list.querySelectorAll('[data-shared]'))option.remove()
     const paths=new Set([...list.options].map(o=>o.value))
-    for(const path of sharedPaths){
+    for(const path of [...parameters,...sharedPaths]){
       if(paths.has(path))continue
       const option=new Option(path,path)
       option.dataset.shared=''
@@ -333,13 +336,18 @@ export function macroSidebar({categories,symbol,output,branches,stepTitle}){
     const panel=document.createDocumentFragment()
     if(!debugging)panel.append(h('p','ms-hint',allowed?'点击路径填入，或手动输入「参数.名称」读取调用方传入的值。':'点击路径复制，或先选中变量输入框'))
     const section=(title,...nodes)=>h('div','ms-scope',h('h3','',title),...nodes)
+    if(parameters.length&&!debugging){
+      const block=section('传入参数')
+      appendPaths(block,parameters)
+      if(block.childElementCount>1)panel.append(block)
+    }
     const local=section('局部变量'),macro=section('宏变量'),results=section('动作结果')
     if(snapshot&&!allowed){
       const owner=snapshot.stack?.at(-1)?.name
       values.replaceChildren(h('p','ms-hint',(finished?'调试结束时的变量':'当前变量')+(owner?' · '+owner:'')),local,macro)
       for(const [path,preview] of Object.entries(snapshot.variables||{})){
         const scope=path.startsWith('局部.')?'local':path.startsWith('宏.')?'macro':null
-        if(path==='参数'&&owner)values.firstChild.after(section('传入参数',h('div','ms-value',h('pre','',preview))))
+        if(path==='参数')values.firstChild.after(section('传入参数',h('div','ms-value',h('pre','',preview))))
         else if(!scope)results.append(h('div','ms-value',h('strong','',path),h('pre','',preview)))
         else{
           named[scope].delete(path)
@@ -378,6 +386,12 @@ export function macroSidebar({categories,symbol,output,branches,stepTitle}){
   }
   return {
     catalog,pick,dismiss,refreshVariables,debugVariables,sharedVariables,
+    custom(items,inputs){
+      parameters=inputs.map(p=>'参数.'+p.name)
+      if(JSON.stringify(items)===JSON.stringify(customActions))return
+      customActions=items
+      catalog()
+    },
     bind(insert,list){
       cancel()
       append=insert

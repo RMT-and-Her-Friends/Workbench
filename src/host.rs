@@ -9,7 +9,7 @@ pub enum Event {
     #[cfg(windows)]
     Tray(crate::tray::Action),
     #[cfg(windows)]
-    ImagePicker(String, u64),
+    FilePicker(String, u64, bool),
     Reply(String),
     Activate(oneshot::Sender<()>),
     Closing(bool),

@@ -2,16 +2,20 @@
 use tao::window::Window;
 
 #[cfg(windows)]
-pub fn image(window: &Window) -> Option<String> {
+pub fn pick_file(window: &Window, image_only: bool) -> Option<String> {
     use tao::platform::windows::WindowExtWindows;
     use windows::{
         Win32::{Foundation::HWND, UI::Controls::Dialogs::*},
         core::{PCWSTR, PWSTR},
     };
     let mut path = vec![0u16; 32768];
-    let filter: Vec<u16> = "图片 (*.png, *.jpg, *.jpeg)\0*.png;*.jpg;*.jpeg\0\0"
-        .encode_utf16()
-        .collect();
+    let filter: Vec<u16> = if image_only {
+        "图片 (*.png, *.jpg, *.jpeg)\0*.png;*.jpg;*.jpeg\0\0"
+    } else {
+        "所有文件 (*.*)\0*.*\0\0"
+    }
+    .encode_utf16()
+    .collect();
     let mut info = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: HWND(window.hwnd() as _),

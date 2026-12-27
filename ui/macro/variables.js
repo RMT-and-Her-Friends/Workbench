@@ -1,5 +1,6 @@
 import {h,icon} from '../dom.js'
 import {binding,numberIssue,parseLiteral} from './fields.js'
+import {actionFields,actionIssue} from './action.js'
 
 export const variableSpec={
   kind:'variable',name:'variable',title:'变量操作',
@@ -191,12 +192,13 @@ function argumentIssue(rows){
   }
   return ''
 }
-export function callIssue(n,targets){
+export function callIssue(n,targets,action){
   if(n.mode!==undefined&&!['sync','async'].includes(n.mode))return '请选择调用方式'
   if(n.detached!==undefined&&typeof n.detached!=='boolean')return '请检查独立运行选项'
   if(!validName(n.saveAs??''))return '请检查调用结果的变量名'
   if(!n.macroId)return targets.size?'请选择要调用的宏':'请先创建另一个宏'
   if(!targets.has(n.macroId))return '目标宏不可用，请重新选择'
+  if(Object.keys(n.drafts?.action??{}).length)return '请修正动作参数格式'
   const rows=callRows(n)
   const error=argumentIssue(rows)
   if(error)return error
@@ -204,11 +206,12 @@ export function callIssue(n,targets){
     const issue=valueIssue(value)
     if(issue)return name+' · '+issue
   }
-  return ''
+  return actionIssue(action,n.args,true)
 }
 
-export function callEditor(n,targets,edit,changeMode){
+export function callEditor(n,targets,edit,changeMode,definitions,pickers){
   const target=h('select'),list=h('datalist'),args=h('div','mc-call-args')
+  const action=definitions.get(n.macroId)?.action
   const add=h('button','',icon('plus'),'添加参数'),error=h('div','mf-error')
   list.id='mc-vars-'+n.id
   if(!targets.has(n.macroId)){
@@ -224,7 +227,10 @@ export function callEditor(n,targets,edit,changeMode){
     if(!target.value||target.value===n.macroId)return
     n.macroId=target.value
     target.title=targets.get(n.macroId)
-    edit()
+    if(action||definitions.has(n.macroId)){
+      if(!definitions.has(n.macroId))clearDraft(n,'action')
+      changeMode()
+    }else edit()
   }
   const mode=h('select')
   mode.add(new Option('同步 · 等待子宏结束','sync'))
@@ -246,6 +252,15 @@ export function callEditor(n,targets,edit,changeMode){
     detached.onchange=()=>{n.detached=detached.checked;edit()}
     independent=h('div','mc-independent',h('label','',detached,'独立运行'),
       h('small','','父宏正常结束后，子宏可继续运行。父宏停止或失败时，只有勾选此项的子宏会继续。'))
+  }
+  const destination=field('target','目标宏',target,null,'call')
+  const modeField=field('mode','调用方式',mode,null,'call')
+  if(action&&!n.drafts?.call){
+    const options=h('details','mc-flow-options ma-call-options',
+      h('summary','',icon('down'),n.mode==='async'?'异步调用设置':'调用设置'),destination,modeField,independent)
+    options.open=n.mode==='async'||!action.enabled
+    const fields=actionFields({action,node:n,edit,pickers,list})
+    return h('div','mc-call',list,action.description?h('small','',action.description):null,fields,options)
   }
   const rows=callRows(n)
   function update(){
@@ -288,7 +303,7 @@ export function callEditor(n,targets,edit,changeMode){
     update()
   }
   const hint=h('small','','传入「次数」时，在子宏中绑定「参数.次数」即可读取。')
-  return h('div','mc-call',field('target','目标宏',target,null,'call'),field('mode','调用方式',mode,null,'call'),
+  return h('div','mc-call',destination,modeField,
     independent,list,args,error,add,hint)
 }
 

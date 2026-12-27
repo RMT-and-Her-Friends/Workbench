@@ -7,7 +7,7 @@
 .nav-heading [aria-controls] {flex:1;padding:0 10px;height:31px;gap:7px;color:var(--soft);font-size:13px;font-weight:500}
 .nav-heading .i-down {width:13px;color:var(--muted)}
 .nav-heading [aria-expanded=false] .i-down {transform:rotate(-90deg)}
-.nav-heading [data-role=macro-folder] {height:30px;width:30px;padding:0;justify-content:center;color:var(--muted)}
+.nav-heading :is([data-role=macro-folder],[data-role=macro-import]) {height:30px;width:30px;padding:0;justify-content:center;color:var(--muted)}
 .nav-heading .i-folder-plus {width:16px}
 .nav-group>:last-child {min-height:0;overflow-y:auto;overscroll-behavior:contain}
 

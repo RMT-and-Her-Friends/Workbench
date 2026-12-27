@@ -2,6 +2,7 @@ import {h,icon} from '../dom.js'
 import {tool,notify} from '../ai/controls.js'
 import {defaults,fields,suggestions,validateArgs,numberIssue} from './fields.js'
 import {macroSidebar} from './sidebar.js'
+import {definitionIssue} from './action.js'
 import {targetSpec,newTarget,targetIssue,targetSummary,targetEditor} from './target.js'
 import {caughtError,failureEditor,failureIssue,failureSummary} from './failure.js'
 import {
@@ -28,6 +29,8 @@ const identity=s=>JSON.stringify([s.plugin,s.server,s.rawName])
 export const sameDefinition=(n,s)=>n.definition===s.definition||
   !!s.previousDefinition&&n.definition===s.previousDefinition&&!Object.hasOwn(n.args,'desktop')
 const lookup=new Map(),categories=new Map()
+const definitions=new Map()
+export const isLoop=step=>get(step)?.flow?.loop===true
 const controlSpecs=[
   {kind:'try',title:'异常处理',glyph:'branch',description:'「尝试」出错后转到「捕获异常」，捕获分支留空则继续向外抛出。可在「最终执行」中安排收尾动作。'},
   {kind:'call',title:'调用宏',glyph:'macro',description:'同步等待子宏返回，或异步启动子宏并保存任务 ID。'},
@@ -65,6 +68,7 @@ function availableName(vars,base,prefix=''){
 const groupNames={basic:'基础工具',input:'键鼠输入',vision:'图像识别',desktop:'窗口与取色',uia:'控件树',ocr:'文字识别',files:'文件',terminal:'终端'}
 const symbols=new Set(['macro','folder','tools','code','scan','image-search','keyboard','screen','clock','layers','idea','pen','branch','search','clip'])
 function symbol(s){
+  if(s?.customId)return 'macro'
   if(s===targetSpec)return s.glyph
   if(s?.flow)return symbols.has(s.flow.icon)?s.flow.icon:'branch'
   if(controlSpecs.includes(s))return s.glyph
@@ -102,7 +106,7 @@ function get(step){
   if(!!spec?.flow===(step.kind==='flow'))return spec
 }
 // Always traverse the saved tree, even when the plugin is offline or changed.
-function branches(n){
+export function branches(n){
   if(n.kind==='try')return [
     {key:'body',label:'尝试',steps:n.body,suffix:'.A'},
     {key:'catch',label:'捕获异常',steps:n.catch,suffix:'.B'},
@@ -136,7 +140,7 @@ function check(step,spec,inLoop=false,targets){
   if(spec.blocked)return '此工具已被禁止，请检查插件授权'
   if(step.definition && !sameDefinition(step,spec))return '工具定义已变更，请核对参数'
   if([step.saveAs,step.itemAs].some(name=>name&&/[.\u0000-\u001f]/.test(name)))return '变量名不能包含点号或控制字符'
-  if(step.kind==='call')return callIssue(step,targets)
+  if(step.kind==='call')return callIssue(step,targets,definitions.get(step.macroId)?.action)
   if(step.kind==='tool'){
     const issue=failureIssue(step.failure,condition(spec))
     if(issue)return issue
@@ -171,11 +175,13 @@ export function validate(nodes,targets,inLoop=false){
   }
 }
 const summary=v=>v?.$window|| (v?.$var?'$'+v.$var:typeof v==='object'?JSON.stringify(v):String(v))
-function describe(n,targets){
+export function describe(n,targets){
   if(n.kind==='target')return targetSummary(n)
   if(n.kind==='call'){
     const mode=n.mode==='async'?(n.detached?'异步 · 独立运行 · ':'异步 · '):''
-    return mode+[targets.get(n.macroId),n.saveAs].filter(Boolean).join(' → ')
+    const action=definitions.get(n.macroId)?.action
+    const label=action?.enabled?Object.entries(n.args).map(([key,v])=>key+' '+summary(v)).join(' · ').slice(0,100):targets.get(n.macroId)
+    return mode+[label,n.saveAs].filter(Boolean).join(' → ')
   }
   if(n.kind==='task'){
     const id=n.taskId&&n.taskId.$var!==''?summary(n.taskId):''
@@ -222,7 +228,11 @@ export function actionSummary(n){
   return Object.entries(args).filter(([,v])=>v!=null&&v!=='').slice(0,3).map(([,v])=>summary(v)).join(' · ').slice(0,120)
 }
 const ops={eq:'等于',ne:'不等于',gt:'大于',ge:'大于等于',lt:'小于',le:'小于等于'}
-const stepTitle=n=>n.kind==='if'?'条件判断':get(n)?.title||n.title||n.rawName||'未知动作'
+export function stepTitle(n){
+  const item=n.kind==='call'&&definitions.get(n.macroId)
+  if(item&&item.action.enabled)return item.name
+  return n.kind==='if'?'条件判断':get(n)?.title||n.title||n.rawName||'未知动作'
+}
 const stepAction=n=>n.kind==='task'?'task-'+n.op:n.rawName||n.kind
 
 // Child editors remain independent during a run. Keep just the display
@@ -387,6 +397,19 @@ export function editor({uuid,change,render,pickers}){
   const opened=new Set()
   let drag
   const sidebar=macroSidebar({categories,symbol,output,branches,stepTitle})
+  function custom(items,active,title){
+    definitions.clear()
+    const actions=[]
+    for(const item of items){
+      if(item.kind!=='macro'||!item.action||definitionIssue(item.action))continue
+      definitions.set(item.id,item)
+      if(item===active||!item.action.enabled)continue
+      const path=title(item)
+      actions.push({kind:'call',name:'custom-'+item.id,customId:item.id,title:item.name,
+        description:[path,item.action.description].filter(Boolean).join('\n')})
+    }
+    sidebar.custom(actions,definitions.get(active?.id)?.action.inputs||[])
+  }
   function reveal(n){
     opened.add(n.id)
     render()
@@ -434,7 +457,8 @@ export function editor({uuid,change,render,pickers}){
   function create(list,vars,s){
     let n
     const id=uuid()
-    if(s===targetSpec)n=newTarget(id)
+    if(s.customId)n={id,kind:'call',macroId:s.customId,mode:'sync',args:{},saveAs:''}
+    else if(s===targetSpec)n=newTarget(id)
     else if(s.kind==='if'){
       const v=vars.at(-1)
       n={id,kind:'if',disabled:false,left:v?v.name+(v.condition?'.'+v.condition.field:''):'',op:'eq',right:v?.condition?.equals??true,then:[],else:[]}
@@ -501,6 +525,7 @@ export function editor({uuid,change,render,pickers}){
       card.dataset.nodeId=n.id
       card.dataset.kind=n.kind
       card.dataset.action=stepAction(n)
+      if(n.kind==='call'&&definitions.get(n.macroId)?.action.enabled)card.dataset.customAction=n.macroId
       if(n.kind==='call')card.dataset.mode=n.mode??'sync'
       if(n.probe){
         const detector=get(n.probe)
@@ -586,7 +611,7 @@ export function editor({uuid,change,render,pickers}){
           if(call)data=callEditor(n,targets,edit,()=>{
             if(n.mode==='async'&&!n.saveAs)n.saveAs=availableName(variables(sources.slice(0,before)),'任务')
             change();render()
-          })
+          },definitions,pickers)
           else if(task)data=taskEditor(n,spec,edit)
           else if(variable)data=variableEditor(n,edit,sidebar.refreshVariables)
           else data=fields(n,spec,edit,pickers)
@@ -642,5 +667,5 @@ export function editor({uuid,change,render,pickers}){
     }
     return area
   }
-  return {section,reveal,sidebar,reset:()=>{opened.clear();sidebar.reset()}}
+  return {section,reveal,sidebar,custom,reset:()=>{opened.clear();sidebar.reset()}}
 }

@@ -130,7 +130,8 @@ export function macroPolicies(steps,items) {
       const candidates = n.kind === 'flow' ? macroFlows : tools
       const spec = candidates.find(t => t.plugin === n.plugin && t.server === n.server && t.rawName === n.rawName)
       if (!spec || spec.group === 'skill' || spec.group === 'conversation') continue
-      if (n.args.window_id?.$window && spec.group !== 'external' && catalog.has('list_windows'))
+      if ((n.args.window_id?.$window || n.args.window_id?.$var) &&
+          ['desktop','input','vision','ocr','uia'].includes(spec.group) && catalog.has('list_windows'))
         used.add(catalog.get('list_windows'))
       used.add(spec)
     }

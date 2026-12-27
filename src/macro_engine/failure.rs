@@ -168,7 +168,7 @@ impl Run<'_> {
                 "success",
                 &format!("第 {attempt} 次重试，共 {} 次。", policy.retries),
             )?;
-            if window_selector(&call.args).is_some() {
+            if args.as_ref().ok().and_then(window_selector).is_some() {
                 self.windows = None;
             }
             attempt += 1;

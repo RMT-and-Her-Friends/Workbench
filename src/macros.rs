@@ -1,4 +1,5 @@
 //! Local macro library and independently cancellable runs.
+pub(crate) mod action;
 mod hotkeys;
 mod log;
 #[cfg(windows)]
@@ -481,13 +482,6 @@ impl Manager {
                     Some(key(&params["macroId"])?)
                 };
                 self.runs.check_start(&id, owner)?;
-                if let Some(ticket) = params.get("trigger")
-                    && !self
-                        .triggers
-                        .accept(key(ticket)?, owner.ok_or("无效的触发方式。")?)
-                {
-                    return Err("触发已取消或过期。".into());
-                }
                 let entries = registry.macro_entries();
                 let emit: tasks::Emit = Arc::new(emit);
                 let pool = self.runs.tasks.clone();
@@ -525,7 +519,11 @@ impl Manager {
                         None,
                     )?;
                     let macro_id = key(&params["macroId"])?;
-                    let mut engine = Engine::from_library(&data["library"], macro_id, entries)?;
+                    let args = self
+                        .triggers
+                        .arguments(params, macro_id, &data["library"])?;
+                    let mut engine =
+                        Engine::from_target(&data["library"], macro_id, entries, args)?;
                     engine.shared = self.shared.clone();
                     engine.tasks = Some(tasks::Context::root(
                         pool.clone(),
@@ -764,6 +762,29 @@ mod tests {
             second.join().unwrap().unwrap_err(),
             crate::tool_executor::CANCELLED
         );
+    }
+
+    #[test]
+    fn invalid_action_drafts_can_be_saved_but_never_executed() {
+        let mut library = json!({"version":1,"items":[
+            {"id":"draft","kind":"macro","name":"草稿","steps":[{"id":"x","kind":"return"}]},
+            {"id":"other","kind":"macro","name":"正常","steps":[{"id":"x","kind":"return"}]}
+        ]});
+        for action in [
+            json!({"enabled":true,"inputs":[{"name":"","type":"number"}]}),
+            json!({"enabled":false,"inputs":[{"name":"a","type":"text"},{"name":"a","type":"number"}]}),
+            json!({"enabled":true,"inputs":[{"name":"a","type":"choice","options":["x","x"]}]}),
+            json!({"enabled":true,"inputs":[{"name":"a","type":"file","default":true}]}),
+            json!({"enabled":true,"inputs":[{"name":"a","type":"unknown"}]}),
+            json!({"enabled":true,"inputs":[],"output":"a..b"}),
+            json!({"enabled":true,"inputs":[],"presets":[{"name":"p","args":{}},{"name":"p","args":{}}]}),
+            json!({"enabled":true,"inputs":[{"name":"x","type":"number"}],"presets":[{"name":"p","args":{"x":"wrong"}}]}),
+        ] {
+            library["items"][0]["action"] = action;
+            validate(&library).unwrap();
+            assert!(Engine::from_library(&library, "draft", vec![]).is_err());
+            assert!(Engine::from_library(&library, "other", vec![]).is_ok());
+        }
     }
 
     #[test]

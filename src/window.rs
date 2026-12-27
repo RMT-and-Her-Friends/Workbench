@@ -146,8 +146,8 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
         );
         match event {
             #[cfg(windows)]
-            Event::UserEvent(host::Event::ImagePicker(epoch, id)) => {
-                let value = crate::prompt::image(&window);
+            Event::UserEvent(host::Event::FilePicker(epoch, id, image_only)) => {
+                let value = crate::prompt::pick_file(&window, image_only);
                 let reply = serde_json::json!({"epoch":epoch,"id":id,"value":value});
                 let _ = proxy.send_event(host::Event::Reply(reply.to_string()));
             }

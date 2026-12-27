@@ -14,6 +14,7 @@
   <link rel="stylesheet" href="./macro/record.css">
   <link rel="stylesheet" href="./macro/target.css">
   <link rel="stylesheet" href="./macro/repair.css">
+  <link rel="stylesheet" href="./macro/action.css">
   <link rel="stylesheet" href="./styles/journal.css">
   <script type="module" src="./ai/app.js"></script>
 </head>
@@ -45,6 +46,7 @@
       <div id="macro-library" class="nav-group">
         <div class="nav-heading">
           <button data-role="macro-library-toggle" data-icon="down" aria-expanded="true" aria-controls="macro-tree">宏库</button>
+          <button data-role="macro-import" data-icon="download" title="导入自定义动作" aria-label="导入自定义动作" disabled></button>
           <button data-role="macro-folder" data-icon="folder-plus" title="新建文件夹" aria-label="新建文件夹" disabled></button>
         </div>
         <div id="macro-tree" class="ml-tree"></div>
@@ -143,6 +145,7 @@
     <div id="ms-vars" hidden></div>
   </section>
   <dialog id="macro-pop" aria-labelledby="mc-heading"></dialog>
+  <input type="file" hidden accept=".json" data-role="macro-bundle">
   <dialog id="macro-tasks" data-role="macro-task-panel" aria-labelledby="task-heading">
     <div class="dialog-title">
       <h2 id="task-heading">宏任务</h2>

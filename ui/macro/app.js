@@ -6,6 +6,8 @@ import {editor,button,dialog,setCatalog,validate,macroTools,callSnapshot,findSte
 import {repairPanel} from './repair.js'
 import {controlOptions} from './fields.js'
 import {editTriggers} from './triggers.js'
+import {runArgs,actionIssue,definitionIssue} from './action.js'
+import {actionLibrary} from './action-library.js'
 import {taskPanel} from './tasks.js'
 import {recordMacro,discardRecording} from './record.js'
 import {side,openSide,sideContext,selectPanel,revealGroup,dismissOverlay} from '../views/sidebars.js'
@@ -14,7 +16,7 @@ const tree=find('.ml-tree'),canvas=find('.mc-canvas'),steps=find('.mc-steps')
 const status=role('macro-status'),prompt=find('.mc-prompt'),log=find('.mc-log')
 const stackBar=role('macro-debug-stack')
 const visible=()=>document.body.classList.contains('macro-mode')
-let uuid,edit,library,revision,active,picker,isClosing,tasks,journal
+let uuid,edit,library,revision,active,picker,isClosing,tasks,journal,pickers,custom
 const folded=new Set(),jobs=new Map(),records=new WeakMap(),rowsByItem=new Map()
 // Keep only the last organized insertion in memory. Never undo later edits.
 const originals=new WeakMap()
@@ -104,7 +106,7 @@ function triggerState(item,el){
     delete el.dataset.triggerState
     return ''
   }
-  const errors=list.map(t=>monitoring.errors[t.id]).filter(Boolean)
+  const errors=list.map(t=>monitoring.errors[t.id]||actionIssue(item.action,t.args)).filter(Boolean)
   const pending=list.some(t=>monitoring.pending.includes(t.id))
   const state=monitoring.paused?'paused':errors.length?'error':pending?'pending':'ready'
   el.dataset.triggerState=state
@@ -149,11 +151,11 @@ async function setPaused(paused){
 function autoRun({id,macroId,triggerId}){
   // A library dialog may rename, move or delete the selected macro. Its
   // completion must never replace an authorization prompt for a live run.
-  if(monitoring.paused||!library||find('#macro-pop[open],#macro-triggers[open],#macro-record[open],#action[open] [data-role^="macro-"]'))return
+  if(monitoring.paused||!library||find('#macro-pop[open],#macro-triggers[open],#macro-record[open],#macro-action[open],#macro-run-args[open],#action[open] [data-role^="macro-"]'))return
   const item=parent(macroId)
   if(running(item))return
   const t=enabled(item).find(t=>t.id===triggerId)
-  if(!t)return
+  if(!t||actionIssue(item.action,t.args))return
   if(saved!==version||writing){
     notify('宏库尚未保存，已跳过本次触发。')
     return
@@ -252,7 +254,7 @@ function actions(){
   }
   for(const b of steps.querySelectorAll('[data-role=macro-breakpoint]'))b.disabled=busy
   find('.mc-title').inert=busy
-  for(const name of ['macro-new','macro-folder'])role(name).disabled=!library
+  for(const name of ['macro-new','macro-folder','macro-import'])role(name).disabled=!library
   role('macro-run').hidden=role('macro-debug').hidden=busy||!current
   role('macro-record').hidden=busy||!current||!navigator.platform.startsWith('Win')
   role('macro-run').disabled=role('macro-debug').disabled=busy||!current||!active.steps.some(s=>!s.disabled)
@@ -356,6 +358,9 @@ function options(item){
   if(!folder){
     add('macro-journal','查看日志','journal',()=>{select(item,true);journal.forMacro(item.id)})
     if(running(item))return
+    add('macro-action','自定义动作…','layers',()=>{select(item,true);custom.configure(item)})
+    if(item.steps.length)add('macro-extract','封装步骤…','macro',()=>{select(item,true);custom.extract(item)})
+    if(item.action)add('macro-export','导出自定义动作…','download',()=>custom.exportBundle(item))
   }
   if(folder){
     add('macro-inside','在此新建宏','plus',()=>create('macro',item.id))
@@ -388,7 +393,9 @@ function options(item){
   })
   add('macro-delete','删除'+name,'trash',()=>{
     if(siblings(item.id).length)return notify('请先移出或删除文件夹中的内容。')
-    confirmAction({title:'删除'+name+'？',description:'将从本机删除「'+item.name+'」，此操作无法恢复。',label:'删除',action:'macro-delete-ok',accept:()=>{
+    const count=folder?0:custom.references(item)
+    const warning=count?'另有 '+count+' 个宏引用它，删除后这些调用将失效。':''
+    confirmAction({title:'删除'+name+'？',description:'将从本机删除「'+item.name+'」，此操作无法恢复。'+warning,label:'删除',action:'macro-delete-ok',accept:()=>{
       library.items=library.items.filter(i=>i!==item)
       changed(item)
       select(active===item?parent(item.parent)||library.items[0]:active)
@@ -425,7 +432,7 @@ function libraryTree(){
           if(!visible())return libraryTree()
         }
         select(i,true)
-      },folder?'folder':'macro')
+      },folder?'folder':i.action?.enabled?'layers':'macro')
       const more=tool('more','管理 '+i.name,()=>options(i))
       b.title=path(i).join(' / ')
       if(folder){
@@ -460,6 +467,7 @@ function libraryTree(){
 function render(){
   if(!library)return
   libraryTree()
+  edit.custom(library.items,active,item=>path(item).join(' / '))
   const title=find('.mc-title')
   title.replaceChildren()
   if(active){
@@ -587,7 +595,7 @@ function showStep({nodeId,step,result,stack,child},scroll,debug){
     info&&step.name===info.probeName?info.probeTitle:(nested?child?.title:target?.querySelector('strong')?.textContent)||step.name
   const call=['call','spawn'].includes(step.name)&&['running','success'].includes(step.state)
   const phase=({try:'尝试',catch:'捕获异常',finally:'最终执行',retry:'重试',ignore:'忽略失败'})[step.name]
-  const label=call?name+' · '+step.output:phase?name+' · '+phase:name
+  const label=nodeId==='$output'?'返回动作结果':call&&name!==step.output?name+' · '+step.output:phase?name+' · '+phase:name
   const title=nested?[...stack.map(frame=>frame.name),label].join(' › '):label
   const text=({approval:'等待授权',running:'执行中',success:'已完成',denied:'已拒绝',error:'失败',stopped:'已停止'})[step.state]||'准备执行'
   const elapsed=debug&&step.state!=='running'&&step.elapsedMs!=null?' · '+step.elapsedMs+' ms':''
@@ -868,7 +876,7 @@ async function checkStart(job){
     }
   }
 }
-function start(pick=false,item=active,trigger=null,debug=false){
+function start(pick=false,item=active,trigger=null,debug=false,args){
   const current=running(item)
   if(isClosing()||(current&&!(pick&&current.repair&&!current.stopping))||(pick&&picker))return
   let resolve
@@ -897,7 +905,7 @@ function start(pick=false,item=active,trigger=null,debug=false){
     }
     job.started=true
     if(pick)await request('macro.'+pick.key,{id:job.id,title:pick.title,target:pick.target,runId:current?.id})
-    else await request('macro.run',{id:job.id,revision,macroId:item?.id,trigger:trigger?.id,debug:debug||undefined,repair:!trigger})
+    else await request('macro.run',{id:job.id,revision,macroId:item?.id,trigger:trigger?.id,args,debug:debug||undefined,repair:!trigger})
   })().catch(error=>{
     if(!jobs.has(job.id))return
     if(job.started&&['hostTimeout','disconnected'].includes(error.code))return checkStart(job)
@@ -908,8 +916,8 @@ function start(pick=false,item=active,trigger=null,debug=false){
 async function loadOptions(pick){
   if(picker)return notify('请先完成当前选择。')
   const item=active
-  const slot=find(':is(#macro-triggers,#macro-record)[open] .mt-approval')
-  const message=find(':is(#macro-triggers,#macro-record)[open] > .mt-error')
+  const slot=find(':is(#macro-triggers,#macro-record,#macro-action,#macro-run-args)[open] .mt-approval')
+  const message=find(':is(#macro-triggers,#macro-record,#macro-action,#macro-run-args)[open] > .mt-error')
   if(message)message.textContent=''
   if(slot)slot.append(prompt)
   try{
@@ -987,7 +995,7 @@ async function pickControl(title,action){
 export function initMacros(config){
   uuid=config.uuid
   isClosing=config.isClosing
-  const pickers={pickWindow,stopPicker:()=>stop(picker)}
+  pickers={pickWindow,stopPicker:()=>stop(picker)}
   if(navigator.platform.startsWith('Win')){
     pickers.testTarget=async target=>{
       let error
@@ -997,6 +1005,7 @@ export function initMacros(config){
     }
     pickers.pickControl=pickControl
     pickers.pickImage=()=>request('macro.image').catch(error=>{notify(detail(error))})
+    pickers.pickFile=()=>request('macro.file').catch(error=>{notify(detail(error))})
     role('macro-record').onclick=async()=>{
       const item=active
       if(item?.kind!=='macro'||running()||!await persist())return
@@ -1016,11 +1025,28 @@ export function initMacros(config){
     }
   }
   edit=editor({uuid,change:changed,render,pickers})
+  custom=actionLibrary({items:()=>library.items,uuid,pickers,select,reveal:edit.reveal,
+    async commit(item,apply){
+      if(!await persist()||running(item))return false
+      const undo=apply()
+      changed(item,true)
+      const target=version
+      if(!await persist()){
+        undo()
+        if(version===target){version=saved;saveError='';saveState()}
+        return false
+      }
+      records.delete(item)
+      render()
+      return true
+    }
+  })
   journal=initJournal({
     macros:()=>library?.items.filter(item=>item.kind==='macro').map(item=>({id:item.id,name:path(item).join(' / ')}))||[],
     reveal(id,nodeId){
       const item=library&&parent(id)
       if(item?.kind!=='macro'){notify('该宏已不存在。');return false}
+      if(nodeId==='$output')nodeId=null
       const step=nodeId&&findStep(item.steps,nodeId)
       if(nodeId&&!step){notify('该步骤已被移除。');return false}
       select(item,true)
@@ -1039,6 +1065,8 @@ export function initMacros(config){
   role('macro-triggers').onclick=()=>{
     if(running()||active?.kind!=='macro')return
     const item=active
+    const issue=definitionIssue(item.action)
+    if(issue)return notify(issue)
     editTriggers({item,library,uuid,tools:macroTools(),pickers,errors:monitoring.errors,save:async triggers=>{
       if(!await persist())return false
       const old=item.triggers
@@ -1053,7 +1081,7 @@ export function initMacros(config){
   }
   role('macro-new').onclick=()=>create('macro')
   role('macro-folder').onclick=()=>create('folder')
-  function run(debug){
+  async function run(debug){
     if(running()||active?.kind!=='macro')return
     const error=validate(active.steps,callTargets(active))
     if(error){
@@ -1061,7 +1089,11 @@ export function initMacros(config){
       notify(error.msg)
       return
     }
-    start(false,active,null,debug)
+    const item=active
+    const issue=definitionIssue(item.action)
+    if(issue)return notify(issue)
+    const args=item.action?.inputs.length?await runArgs({item,pickers,debug}):undefined
+    if(args!==null&&item===active)start(false,item,null,debug,args)
   }
   role('macro-run').onclick=()=>run(false)
   role('macro-debug').onclick=()=>run(true)

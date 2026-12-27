@@ -1,0 +1,180 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {extractAction,exportAction,importAction} from '../ui/macro/action-compose.js'
+
+let serial=0
+const uuid=()=>'new-'+(++serial)
+const ref=$var=>({$var})
+const macro=(id,steps)=>({kind:'macro',id,name:id,parent:'folder',steps})
+const tool=(id,args={},saveAs='')=>({kind:'tool',id,plugin:'rmt-basic',server:'basic',rawName:'calculate',args,saveAs})
+const call=(id,macroId)=>({id,kind:'call',macroId,args:{}})
+const branch=(then,otherwise=[])=>({id:'if',kind:'if',left:'共享.允许',op:'eq',right:true,then,else:otherwise})
+const flow=body=>({...tool('loop'),kind:'flow',rawName:'repeat_count',branches:{body},itemAs:'本轮'})
+const variable=(scope,name,op='set')=>({kind:'variable',id:uuid(),scope,name,op,value:1})
+const extract=(item,list=item.steps,start=0,count=list.length)=>extractAction({
+  item,list,start,count,name:'  新动作  ',uuid,isLoop:n=>n.rawName==='repeat_count',
+})
+
+test('extract binds outer values once, preserves nested types and returns a single required result',()=>{
+  const item=macro('source',[
+    tool('origin',{},'记录'),
+    tool('read',{data:[ref('记录.0'),ref('记录.1'),ref('参数.名称'),ref('宏.名称.id'),ref('局部.名称')],
+      shared:ref('共享.当前'),literal:{$var:'普通文本',tag:1}},'内部'),
+    {...call('sub','child'),args:{a:ref('内部.id'),b:ref('记录')},saveAs:'结果'},
+    {kind:'return',id:'done',value:ref('结果.code')},
+  ])
+  const before=structuredClone(item)
+  const {action,call:invoke}=extract(item,item.steps,1,2)
+  assert.equal(action.parent,'folder')
+  assert.equal(action.name,'新动作')
+  assert.equal(action.action.output,'结果')
+  assert.equal(invoke.saveAs,'结果')
+  assert.equal(invoke.mode,'sync')
+  assert.equal(invoke.macroId,action.id)
+  assert.deepEqual(Object.values(invoke.args),['记录','参数.名称','宏.名称','局部.名称'].map(ref))
+  const names=action.action.inputs.map(input=>input.name)
+  assert.deepEqual(Object.keys(invoke.args),names)
+  assert.ok(action.action.inputs.every(input=>input.required&&input.type==='json'))
+  assert.deepEqual(action.steps[0].args.data,[ref('参数.记录.0'),ref('参数.记录.1'),ref('参数.'+names[1]),
+    ref('参数.'+names[2]+'.id'),ref('参数.'+names[3])])
+  assert.deepEqual(action.steps[0].args.shared,ref('共享.当前'))
+  assert.deepEqual(action.steps[1].args,{a:ref('内部.id'),b:ref('参数.记录')})
+  action.steps[0].args.literal.tag=5
+  assert.deepEqual(item,before)
+})
+
+test('probe, branch condition, catch, task, variable operands and flow feedback resolve in the right frame',()=>{
+  const conditional={...branch([{kind:'continue',id:'next'}]),left:'本轮.index',right:ref('次数')}
+  const handler={kind:'try',id:'handler',body:[{kind:'task',op:'wait',id:'task',taskId:ref('任务')}],
+    catch:[tool('err',{err:ref('错误.message')})],finally:[]}
+  const update={...variable('shared','全局','compareSet'),expected:ref('旧值'),value:ref('本轮')}
+  const loop={...flow([conditional,handler,update]),probe:tool('probe',{a:ref('查询.id')}),feedback:{body:'反馈.id'}}
+  const {action,call:invoke}=extract(macro('root',[loop]))
+  assert.deepEqual(Object.keys(invoke.args),['查询','次数','任务','旧值','反馈'])
+  const [n]=action.steps
+  assert.deepEqual(n.probe.args.a,ref('参数.查询.id'))
+  assert.equal(n.feedback.body,'参数.反馈.id')
+  const [condition,caught,shared]=n.branches.body
+  assert.equal(condition.left,'本轮.index')
+  assert.deepEqual(condition.right,ref('参数.次数'))
+  assert.deepEqual(caught.catch[0].args.err,ref('错误.message'))
+  assert.deepEqual(caught.body[0].taskId,ref('参数.任务'))
+  assert.deepEqual(shared.expected,ref('参数.旧值'))
+  assert.deepEqual(shared.value,ref('本轮'))
+  assert.equal(invoke.saveAs,'')
+})
+
+test('nested selection follows enclosing if outputs, flow feedback and declared action output',()=>{
+  const body=[tool('produce',{v:ref('本轮.index')},'值')]
+  const item=macro('source',[{...flow([branch(body)]),feedback:{body:'值.id'}}])
+  const result=extract(item,body)
+  assert.equal(result.call.saveAs,'值')
+  assert.deepEqual(result.call.args,{本轮:ref('本轮')})
+  const outer=macro('outer',[branch([tool('left',{},'值')],[tool('right',{},'值')])])
+  outer.action={enabled:true,inputs:[],output:'值.id'}
+  assert.equal(extract(outer).action.action.output,'值')
+  outer.action.enabled=false
+  assert.equal(extract(outer,outer.steps[0].else).call.saveAs,'值')
+  assert.throws(()=>extract(item,[...body]),/重新选择/)
+  assert.throws(()=>extract(item,body,-1,1),/连续步骤/)
+})
+
+test('preserve macro counters across loop iterations',()=>{
+  const body=[variable('macro','序号','add'),tool('use',{value:ref('宏.序号')})]
+  const item=macro('source',[flow(body)])
+  assert.throws(()=>extract(item,body),/上一轮/)
+  assert.equal(extract(item).action.steps[0].kind,'flow')
+  body.unshift(variable('macro','序号'))
+  assert.equal(extract(item,body).action.steps.length,3)
+})
+
+test('implicit reads seed scoped variables and locally initialized values need no arguments',()=>{
+  const read={...variable('local','原值','read'),saveAs:'选值'}
+  const item=macro('root',[variable('local','原值'),read,variable('macro','倍数'),
+    variable('macro','倍数','add'),tool('user',{a:ref('宏.倍数'),b:ref('选值')})])
+  const {action,call:invoke}=extract(item,item.steps,1,4)
+  assert.deepEqual(invoke.args,{原值:ref('局部.原值')})
+  assert.equal(action.steps[0].scope,'local')
+  assert.equal(action.steps[0].op,'set')
+  assert.deepEqual(action.steps[0].value,ref('参数.原值'))
+  assert.deepEqual(action.steps.at(-1),item.steps.at(-1))
+})
+
+test('reject crossing control flow, ambiguous outputs and escaping writes without mutating the item',()=>{
+  for(const kind of ['return','break','continue']){
+    const item=macro('source',[branch([{kind,id:'jump'}])])
+    assert.throws(()=>extract(item),/跨宏/)
+  }
+  for(const scope of ['local','macro']){
+    const item=macro('source',[variable(scope,'计数'),branch([variable(scope,'计数','add')])])
+    const before=structuredClone(item)
+    assert.throws(()=>extract(item,item.steps,0,1),/写入/)
+    assert.throws(()=>extract(item,item.steps[1].then),/旧值/)
+    assert.deepEqual(item,before)
+  }
+  const outputs=macro('two',[tool('x',{},'甲'),tool('y',{},'乙'),tool('z',{x:ref('甲'),y:ref('乙')})])
+  assert.throws(()=>extract(outputs,outputs.steps,0,2),/多个返回值/)
+  const maybe=macro('maybe',[branch([tool('x',{},'值')]),tool('y',{x:ref('值')})])
+  assert.throws(()=>extract(maybe),/部分分支/)
+  assert.throws(()=>extract(macro('disabled',[{...tool('a'),disabled:true}])),/已启用/)
+})
+
+function sample(){
+  const child=macro('child',[tool('leaf',{literal:{permissions:'工具参数'}},'结果')])
+  const other=macro('other',[{...call('nested','child'),disabled:true}])
+  const item=macro('root',[branch([{...call('first','child'),mode:'async',detached:true}]),
+    {kind:'try',id:'handler',body:[],catch:[flow([call('second','other')])],finally:[]}])
+  item.action={enabled:true,description:'分享示例',inputs:[{name:'词',type:'text',default:'样例'}],
+    presets:[{name:'例',args:{词:'指定值'}}]}
+  return {item,items:[item,other,child,macro('unrelated',[])]}
+}
+test('round-trip includes only the dependency graph, strips runtime properties, remaps IDs and never overwrites names',()=>{
+  const {item,items}=sample()
+  for(const n of [...items,item.action,item.action.inputs[0],items[2].steps[0],item.steps[0].then[0]]){
+    Object.assign(n,{triggers:[{enabled:true}],permissions:['授权信息'],breakpoint:true,runId:'运行记录'})
+  }
+  const before=structuredClone(items)
+  const data=JSON.parse(JSON.stringify(exportAction({item,items})))
+  assert.deepEqual(items,before)
+  assert.deepEqual(data.items.map(i=>i.id),['root','child','other'])
+  assert.doesNotMatch(JSON.stringify(data),/授权信息|运行记录|triggers|breakpoint|folder/)
+  const source=structuredClone(data)
+  const {action,items:copies}=importAction({data,items,uuid})
+  assert.equal(action,copies[0])
+  assert.equal(action.name,'root 2')
+  assert.deepEqual(action.action.presets,item.action.presets)
+  assert.ok(copies.every(n=>n.parent===null&&!items.some(i=>i.id===n.id)))
+  const [,child,other]=copies
+  const first=action.steps[0].then[0]
+  assert.equal(first.macroId,child.id)
+  assert.notEqual(first.id,'first')
+  assert.equal(first.mode,'async')
+  assert.equal(first.detached,true)
+  assert.equal(action.steps[1].catch[0].branches.body[0].macroId,other.id)
+  assert.equal(other.steps[0].macroId,child.id)
+  assert.equal(other.steps[0].disabled,true)
+  assert.equal(child.steps[0].args.literal.permissions,'工具参数')
+  child.steps[0].args.literal.permissions='修改'
+  assert.deepEqual(data,source)
+  assert.deepEqual(items,before)
+})
+
+test('import rejects unknown versions, invalid steps, duplicate IDs, cycles, orphans and references outside the file',()=>{
+  const lib=sample(),pack=exportAction(lib)
+  function reject(alter,pattern){
+    const data=structuredClone(pack)
+    alter(data)
+    assert.throws(()=>importAction({data,items:lib.items,uuid}),pattern)
+  }
+  reject(d=>d.version++,/版本/)
+  reject(d=>d.items.push(macro('unused',[])),/未被引用/)
+  reject(d=>d.items.push(d.items[0]),/格式/)
+  reject(d=>d.items[1].steps.push(tool('leaf')),/格式/)
+  reject(d=>d.items[0].steps[0].then={},/格式/)
+  reject(d=>d.items[1].steps[0].kind='unexpected',/无法识别/)
+  reject(d=>d.items[1].steps.push(call('bad','root')),/循环/)
+  reject(d=>d.items[2].steps[0].macroId='unrelated',/缺少/)
+  assert.throws(()=>importAction({data:pack,items:lib.items,uuid:()=>'root'}),/编号/)
+  lib.items[2].steps.push(call('self','child'))
+  assert.throws(()=>exportAction(lib),/循环/)
+})

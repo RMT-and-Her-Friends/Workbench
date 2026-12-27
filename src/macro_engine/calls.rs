@@ -4,6 +4,7 @@ use super::{
     Action, Engine, Entry, HashMap, HashSet, Map, Node, Run, Step, StepData, Value, Variables,
     bindings, check_path, checked_steps, debug, json, lookup, valid_variable, walk,
 };
+use crate::macros::action::Definition;
 use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Instant};
 
@@ -32,6 +33,8 @@ enum Mode {
 pub(super) struct Child {
     name: String,
     pub(super) nodes: Vec<Node>,
+    #[serde(skip)]
+    action: Option<Definition>,
     #[serde(skip)]
     depth: usize,
 }
@@ -77,6 +80,7 @@ pub(super) fn visit<'a>(
 }
 
 impl Engine {
+    #[cfg(test)]
     pub fn from_library(library: &Value, root: &str, entries: Vec<Entry>) -> Result<Self, String> {
         Self::from_target(library, root, entries, None)
     }
@@ -86,15 +90,30 @@ impl Engine {
         entries: Vec<Entry>,
         parameters: Option<Value>,
     ) -> Result<Self, String> {
-        let items: HashMap<_, _> = library["items"]
+        let mut items = HashMap::new();
+        for item in library["items"]
             .as_array()
             .ok_or("宏库无效。")?
             .iter()
             .filter(|item| item["kind"] == "macro")
-            .filter_map(|item| Some((item["id"].as_str()?, item)))
-            .collect();
+        {
+            if items
+                .insert(item["id"].as_str().ok_or("宏编号无效。")?, item)
+                .is_some()
+            {
+                return Err("宏编号重复。".into());
+            }
+        }
         let item = items.get(root).ok_or("宏不存在，请检查宏库。")?;
-        let mut engine = Self::with_parameters(&item["steps"], entries, parameters)?;
+        let action = Definition::parse(item)?;
+        let parameters = match (parameters, &action) {
+            (Some(Value::Object(args)), Some(def)) => Some(Value::Object(def.bind(args)?)),
+            (None, Some(def)) => Some(Value::Object(def.bind(Map::new())?)),
+            (args @ (None | Some(Value::Object(_))), None) => args,
+            _ => return Err("宏参数必须为对象。".into()),
+        };
+        let output = action.as_ref().map_or("", |def| def.output.as_str());
+        let mut engine = Self::with_parameters(&item["steps"], entries, parameters, output)?;
         let mut path = HashSet::from([root.to_owned()]);
         let mut children = Children::new();
         engine.prepare_calls(&engine.nodes, &items, &mut children, &mut path, 0)?;
@@ -130,14 +149,15 @@ impl Engine {
         visit(nodes, 1, false, &mut |node, level, _| {
             depth = depth.max(level);
             if let Action::Call(call) = &node.action {
-                targets.push((&call.macro_id, level));
+                targets.push((call, level));
             }
         });
         let too_deep = "子宏调用和分支嵌套过深，请减少嵌套层级。";
         if offset + depth > MAX_DEPTH {
             return Err(too_deep.into());
         }
-        for (id, level) in targets {
+        for (call, level) in targets {
+            let id = &call.macro_id;
             let item = items
                 .get(id.as_str())
                 .ok_or("找不到被调用的宏，请重新选择。")?;
@@ -146,7 +166,10 @@ impl Engine {
                 if !path.insert(id.clone()) {
                     return Err(format!("检测到循环调用「{name}」，请检查调用关系。"));
                 }
-                let steps = checked_steps(&item["steps"], &self.entries, self.list, true)
+                let action = Definition::parse(item)
+                    .map_err(|err| format!("子宏「{name}」无法运行。{err}"))?;
+                let output = action.as_ref().map_or("", |def| def.output.as_str());
+                let steps = checked_steps(&item["steps"], &self.entries, self.list, true, output)
                     .map_err(|err| format!("子宏「{name}」无法运行。{err}"))?;
                 let height = self.prepare_calls(&steps, items, children, path, offset + level)?;
                 path.remove(id);
@@ -155,9 +178,14 @@ impl Engine {
                     Child {
                         name: name.to_owned(),
                         nodes: steps,
+                        action,
                         depth: height,
                     },
                 );
+            }
+            if let Some(def) = &children[id].action {
+                def.check(&call.args, true)
+                    .map_err(|err| format!("子宏「{name}」无法运行。{err}"))?;
             }
             depth = depth.max(level + children[id].depth);
             if offset + depth > MAX_DEPTH {
@@ -211,11 +239,8 @@ impl Invocation {
             dispatch(node, StepData::Spawn(resolved.map(|()| args)))?
         } else {
             let target = children.get(&self.macro_id).ok_or("找不到被调用的宏。")?;
-            dispatch(
-                node,
-                StepData::Enter(resolved.map(|()| debug.is_some().then(|| debug::preview(&args)))),
-            )?;
-            let mut scope = super::initial_scope(Some(Value::Object(args)));
+            let bound = dispatch(node, StepData::Enter(resolved.map(|()| args)))?;
+            let mut scope = super::initial_scope(Some(bound));
             match walk(&target.nodes, children, &mut scope, debug, dispatch) {
                 Ok(control) => {
                     let value = control.returned().unwrap_or(Value::Null);
@@ -283,6 +308,10 @@ impl Run<'_> {
         match data {
             StepData::Enter(args) => {
                 let child = self.children.get(&call.macro_id).ok_or(mismatch)?;
+                let args = args.and_then(|args| match &child.action {
+                    Some(def) => def.bind(args),
+                    None => Ok(args),
+                });
                 self.seq += 1;
                 let frame = Frame {
                     macro_id: call.macro_id.clone(),
@@ -291,7 +320,11 @@ impl Run<'_> {
                     call_id: node.id.clone(),
                     seq: self.seq,
                     start: Instant::now(),
-                    arguments: args.as_ref().ok().cloned().flatten(),
+                    arguments: args
+                        .as_ref()
+                        .ok()
+                        .filter(|_| self.debugging)
+                        .map(debug::preview),
                 };
                 if let Err(message) = args {
                     self.report_call(&frame, "error", &message, None)?;
@@ -299,7 +332,7 @@ impl Run<'_> {
                 }
                 self.report_call(&frame, "running", &child.name, None)?;
                 self.stack.push(frame);
-                Ok(Value::Null)
+                Ok(Value::Object(args?))
             }
             StepData::Leave(result) => {
                 let frame = self.stack.pop().ok_or(mismatch)?;
@@ -353,6 +386,159 @@ mod tests {
     }
     fn prepare(items: Value) -> Result<Engine, String> {
         Engine::from_library(&json!({"items":items}), "root", vec![])
+    }
+
+    #[test]
+    fn action_inputs_are_typed_and_preserve_defaults_nulls_and_extra_arguments() {
+        let mut root = item(
+            "root",
+            json!([{"id":"ret","kind":"return","value":{"$var":"参数"}}]),
+        );
+        root["action"] = json!({"enabled":false,"inputs":[
+            {"name":"文","type":"text","required":true},
+            {"name":"数","type":"number","default":0},
+            {"name":"开","type":"boolean","required":true,"default":false},
+            {"name":"选","type":"choice","options":["甲","乙"],"default":"乙"},
+            {"name":"文件","type":"file"},
+            {"name":"窗口","type":"window"},
+            {"name":"数据","type":"json","default":{"$var":"原样"}},
+            {"name":"空","type":"json","required":true,"default":null}
+        ],"presets":[{"name":"部分","args":{"数":1}}]});
+        let lib = json!({"items":[root]});
+        let start = |args| Engine::from_target(&lib, "root", vec![], Some(args));
+        assert!(prepare(json!([root])).err().unwrap().contains("必填"));
+        assert!(start(json!([])).is_err());
+        let result = start(json!({"文":"值","额外":true,"窗口":{"$window":"完整标题"}}))
+            .unwrap()
+            .run(|_| true)
+            .unwrap();
+        assert_eq!(
+            result,
+            Some(json!({
+                "文":"值","额外":true,"数":0,"开":false,"选":"乙","文件":null,
+                "窗口":{"$window":"完整标题"},"数据":{"$var":"原样"},"空":null
+            }))
+        );
+        for (name, bad) in [
+            ("文", json!(" ")),
+            ("数", json!("1")),
+            ("开", json!(1)),
+            ("选", json!("丙")),
+            ("文件", json!([])),
+            ("窗口", json!("窗口")),
+            ("窗口", json!({"$window":" "})),
+            ("窗口", json!({"$window":"标题","id":"假的"})),
+        ] {
+            let mut args = json!({"文":"值"});
+            args[name] = bad;
+            assert!(start(args).err().unwrap().contains(name));
+        }
+    }
+
+    #[test]
+    fn calls_validate_each_site_then_recheck_resolved_values_before_entry() {
+        let mut child = item(
+            "child",
+            json!([
+                {"id":"set","kind":"variable","scope":"macro","name":"计数","op":"set","value":{"$var":"参数.n"}},
+                {"id":"early","kind":"if","left":"参数.stop","op":"eq","right":true,
+                  "then":[{"id":"end","kind":"return","value":"提前"}]}
+            ]),
+        );
+        child["action"] = json!({"enabled":true,"inputs":[
+            {"name":"n","type":"number","required":true},{"name":"stop","type":"boolean","default":false}
+        ],"output":"宏.计数"});
+        let mut root = item(
+            "root",
+            json!([
+                {"id":"set","kind":"variable","scope":"macro","name":"x","op":"set","value":7},
+                {"id":"a","kind":"call","macroId":"child","args":{"n":{"$var":"宏.x"}},"saveAs":"first"},
+                {"id":"b","kind":"call","macroId":"child","args":{"n":8,"stop":true},"saveAs":"second"},
+                {"id":"ret","kind":"return","value":[{"$var":"first"},{"$var":"second"}]}
+            ]),
+        );
+        let result = prepare(json!([root, child]))
+            .unwrap()
+            .run(|_| true)
+            .unwrap();
+        assert_eq!(result, Some(json!([7, "提前"])));
+        root["steps"][0]["value"] = json!("7");
+        let error = prepare(json!([root, child]))
+            .unwrap()
+            .run(|event| {
+                assert!(event.get("stack").is_none());
+                true
+            })
+            .unwrap_err();
+        assert!(error.contains("n"));
+        for mode in ["sync", "async"] {
+            root["steps"][2]["mode"] = json!(mode);
+            for bad in [json!({}), json!({"n":false})] {
+                root["steps"][2]["args"] = bad;
+                let error = prepare(json!([root, child])).err().unwrap();
+                assert!(error.contains("child") && error.contains("n"));
+            }
+        }
+    }
+
+    #[test]
+    fn async_arguments_reenter_the_same_checked_target_as_manual_runs() {
+        let mut child = item(
+            "child",
+            json!([
+                {"id":"set","kind":"variable","scope":"macro","name":"out","op":"set",
+                 "value":{"value":[{"$var":"参数.n"},{"$var":"参数.default"}]}}
+            ]),
+        );
+        child["action"] = json!({"enabled":true,"inputs":[
+            {"name":"n","type":"number","required":true},{"name":"default","type":"boolean","default":true}
+        ],"output":"宏.out.value"});
+        let mut root = item(
+            "root",
+            json!([
+                {"id":"set","kind":"variable","scope":"macro","name":"x","op":"set","value":0},
+                {"id":"a","kind":"call","mode":"async","macroId":"child","args":{"n":{"$var":"宏.x"}}}
+            ]),
+        );
+        for value in [json!(9), json!("9")] {
+            let valid = value.is_number();
+            root["steps"][0]["value"] = value;
+            let library = json!({"items":[root,child]});
+            let engine = Engine::from_library(&library, "root", vec![]).unwrap();
+            let grants = super::super::Grants::default();
+            let mut run = engine.session(&|_| true, &grants, &engine.cancelled);
+            let mut spawned = false;
+            walk(
+                &engine.nodes,
+                &engine.children,
+                &mut Variables::new(),
+                None,
+                &mut |node, data| {
+                    if let StepData::Spawn(args) = data {
+                        spawned = true;
+                        let target = Engine::from_target(
+                            &library,
+                            "child",
+                            vec![],
+                            Some(Value::Object(args?)),
+                        );
+                        if valid {
+                            assert_eq!(
+                                target.unwrap().run(|_| true).unwrap(),
+                                Some(json!([9, true]))
+                            );
+                        } else {
+                            assert!(target.err().unwrap().contains("n"));
+                        }
+                        Ok(Value::Null)
+                    } else {
+                        run.dispatch(node, data)
+                    }
+                },
+            )
+            .unwrap();
+            assert!(spawned);
+        }
     }
 
     #[test]
