@@ -3,6 +3,7 @@
 use crate::{ai_tools, mcp::Entry};
 use serde_json::{Value, json};
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     sync::{
         Mutex,
@@ -164,6 +165,8 @@ pub enum Origin<'a> {
 pub struct ToolSession<'a> {
     approval: &'a Approval,
     cancelled: &'a AtomicBool,
+    checkpoint: Option<&'a dyn Fn() -> Result<Duration, String>>,
+    paused: Cell<Duration>,
     grants: &'a Grants,
     origin: Origin<'a>,
     denied: HashSet<Permission>,
@@ -179,16 +182,50 @@ impl<'a> ToolSession<'a> {
         Self {
             approval,
             cancelled,
+            checkpoint: None,
+            paused: Cell::default(),
             grants,
             origin,
             denied: HashSet::new(),
         }
     }
+    pub fn set_checkpoint(&mut self, checkpoint: &'a dyn Fn() -> Result<Duration, String>) {
+        self.checkpoint = Some(checkpoint);
+    }
+
     pub fn check(&self) -> Result<(), String> {
         if self.cancelled.load(Ordering::Acquire) {
-            Err(CANCELLED.into())
-        } else {
-            Ok(())
+            return Err(CANCELLED.into());
+        }
+        if let Some(checkpoint) = self.checkpoint {
+            self.paused.set(self.paused.get() + checkpoint()?);
+        }
+        Ok(())
+    }
+
+    // Only actual cooperative pauses freeze action timers. Consent and
+    // plugin invocation still use their independent real-time limits.
+    pub fn paused(&self) -> Duration {
+        self.paused.get()
+    }
+
+    pub fn now(&self) -> Instant {
+        Instant::now() - self.paused()
+    }
+
+    pub fn checked_now(&self) -> Result<Instant, String> {
+        self.check()?;
+        Ok(self.now())
+    }
+
+    pub fn delay(&self, duration: Duration) -> Result<(), String> {
+        let start = self.now();
+        loop {
+            let left = duration.saturating_sub(self.checked_now()?.duration_since(start));
+            if left.is_zero() {
+                return Ok(());
+            }
+            thread::sleep(left.min(Duration::from_millis(15)));
         }
     }
 
@@ -280,15 +317,32 @@ impl<'a> ToolSession<'a> {
                 Err(message) => return step.error("invalid_arguments", &message),
             };
         step.input = action.input;
+        let bundled = entry.spec["group"]
+            .as_str()
+            .and_then(|group| crate::plugins::bundled_tool(group, name));
         let mut local_preview = false;
         if entry.spec["approval"] == true {
             let mut key = Permission::for_tool(entry, &step.input);
             // A run-level grant to inspect a file or a window must not
             // silently extend to the visible pixels of every display.
-            if matches!(entry.spec["group"].as_str(), Some("vision" | "ocr"))
-                && action.args.get("desktop") == Some(&Value::Bool(true))
+            if matches!(
+                entry.spec["group"].as_str(),
+                Some("vision" | "ocr" | "desktop")
+            ) && action.args.get("desktop") == Some(&Value::Bool(true))
             {
                 key.resource = "desktop".into();
+            }
+            if name == "http_request" {
+                // One run-level approval must not cover different destinations.
+                key.resource = step.input.clone();
+            } else if name == "export_screenshot" {
+                key.resource = json!([
+                    key.resource,
+                    step.input,
+                    action.args.get("destination"),
+                    action.args.get("output_path")
+                ])
+                .to_string();
             }
             if self.denied.contains(&key) {
                 return step.error("denied", "本次任务中已拒绝该请求。");
@@ -298,16 +352,10 @@ impl<'a> ToolSession<'a> {
             if !self.grants.permits(&key)
                 && !(rememberable && self.grants.permits(&Permission::for_tool(entry, "")))
             {
-                let preview = !local
-                    && matches!(
-                        name,
-                        "capture_window"
-                            | "view_image"
-                            | "read_text"
-                            | "find_text"
-                            | "list_controls"
-                            | "find_control"
-                    );
+                let send_preview = bundled
+                    .filter(|_| !local)
+                    .and_then(|p| p.send_preview.as_deref());
+                let preview = send_preview.is_some();
                 let peers = match self.origin {
                     Origin::Chat(entries) => entries,
                     Origin::Macro => &[],
@@ -344,7 +392,7 @@ impl<'a> ToolSession<'a> {
                         "approval",
                         "",
                         json!({"ticket":ticket,"rememberable":local || rememberable,"canSave":can_save,
-                        "chatPlugin":group,"groupTools":group_tools,"preview":action.preview}),
+                        "chatPlugin":group,"groupTools":group_tools,"preview":action.preview,"sendPreview":send_preview}),
                     )
                 })?;
                 self.check()?;
@@ -470,7 +518,7 @@ impl<'a> ToolSession<'a> {
                 }
                 if local {
                     // Only a short preview reaches the macro UI. Bindings retain the native value.
-                    let text = if matches!(name, "capture_window" | "view_image") {
+                    let text = if bundled.is_some_and(|p| p.summary_only) {
                         summary.clone()
                     } else {
                         let value = value.to_string();
@@ -490,24 +538,7 @@ impl<'a> ToolSession<'a> {
                         details["truncated"] = value["truncated"].clone();
                     }
                     step.emit("success", &summary, details)?;
-                } else if matches!(
-                    name,
-                    "search_files"
-                        | "run_command"
-                        | "capture_window"
-                        | "view_image"
-                        | "list_windows"
-                        | "list_controls"
-                        | "find_control"
-                        | "find_image"
-                        | "find_images"
-                        | "find_color_pattern"
-                        | "list_ocr_languages"
-                        | "read_text"
-                        | "find_text"
-                        | "update_plan"
-                        | "ask_user"
-                ) {
+                } else if bundled.is_some_and(|p| p.receipt || p.send_preview.is_some()) {
                     step.emit("success", &summary, json!({"receipt":value}))?;
                 } else {
                     step.show("success", &summary)?;
@@ -517,7 +548,7 @@ impl<'a> ToolSession<'a> {
                 }
                 Ok(json!({"ok":true,"result":value}))
             }
-            Err(message) => step.error("execution_error", &message),
+            Err(error) => step.error(error.code(), error.message()),
         }
     }
 }
@@ -571,7 +602,7 @@ mod tests {
     fn tool(run: impl Fn(&AtomicBool) -> Result<Value, String> + Send + Sync + 'static) -> Entry {
         Entry {
             spec: json!({"name":"demo","server":"test","rawName":"demo","group":"external"}),
-            invoke: Arc::new(move |_, stop| run(stop)),
+            invoke: Arc::new(move |_, stop| run(stop).map_err(Into::into)),
             remember: None,
         }
     }
@@ -585,7 +616,7 @@ mod tests {
     }
 
     #[test]
-    fn uia_local_preview_keeps_control_names_out_of_chat_results_and_history() {
+    fn local_preview_keeps_control_and_clipboard_text_out_of_chat_results_and_history() {
         let approval = Approval::default();
         let grants = Grants::default();
         let cancelled = AtomicBool::new(false);
@@ -595,13 +626,21 @@ mod tests {
             .lock()
             .unwrap()
             .insert("id".into(), "测试窗口".into());
-        for (name, args, result) in [
+        for (group, name, args, result) in [
             (
+                "desktop",
+                "read_clipboard",
+                json!({}),
+                json!({"text":"私人信息"}),
+            ),
+            (
+                "uia",
                 "list_controls",
                 json!({"window_id":"id"}),
                 json!({"controls":[{"name":"私人信息"}],"truncated":true}),
             ),
             (
+                "uia",
                 "find_control",
                 json!({"window_id":"id","automation_id":"save"}),
                 json!({"found":true,"name":"私人信息"}),
@@ -609,7 +648,7 @@ mod tests {
         ] {
             let data = result.clone();
             let mut entry = tool(move |_| Ok(data.clone()));
-            entry.spec = json!({"name":name,"group":"uia","approval":true,"confirm":"once"});
+            entry.spec = json!({"name":name,"group":group,"approval":true,"confirm":"once"});
             let report = |event: Value| {
                 assert!(!event["step"].to_string().contains("私人信息"));
                 if let Some(ticket) = event["ticket"].as_str() {

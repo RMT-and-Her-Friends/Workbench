@@ -6,6 +6,14 @@ const macro=(...steps)=>({kind:'macro',steps})
 const comment=note=>({kind:'comment',note})
 const tool=args=>({kind:'tool',args})
 
+test('while replacement visits comparison literals and its body without changing references',()=>{
+  const loop={kind:'while',left:'宏.旧',op:'eq',right:{$var:'共享.旧'},
+    extra:[{left:'宏.旧',op:'contains',right:'旧'}],body:[comment('旧')]}
+  assert.deepEqual(replacementRows([macro(loop)],'旧').map(row=>row.path),[
+    ['steps',0,'extra',0,'right'],['steps',0,'body',0,'note']
+  ])
+})
+
 test('literal matches preserve whitespace and UTF-16 offsets and replace only chosen occurrences',()=>{
   const item=macro(comment('İ🐇  [A].*[a].* [A].*   aAaAa'))
   const [row]=replacementRows([item],'[a].*')

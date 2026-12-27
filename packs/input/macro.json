@@ -1,8 +1,22 @@
 {
   "tools": {
+    "input/key_state": {
+      "macro": true, "category": "键鼠输入", "icon": "keyboard",
+      "trigger": {"mode": "poll", "interval": 500, "edge": "rising"},
+      "condition": {"field": "pressed", "equals": true}
+    },
     "input/screen_mouse": {
       "macro": true, "category": "键鼠输入", "icon": "keyboard",
       "fieldOrder": ["action","x","y","to_x","to_y","button","duration_ms","axis","steps"]
+    },
+    "input/screen_track": {
+      "macro": true, "category": "键鼠输入", "icon": "keyboard",
+      "fieldOrder": ["events"]
+    },
+    "input/input_track": {
+      "macro": true, "category": "键鼠输入", "icon": "keyboard",
+      "fieldOrder": ["window_id", "events", "mode", "backend"],
+      "editors": {"window_id": "window-picker"}
     },
     "input/press_key": {
       "macro": true,

@@ -1,0 +1,377 @@
+//! Local, data-only packages. Never use a filename supplied by an archive.
+//! Decoding is off the macro scheduler. Nothing is written by preview.
+use super::{CONFLICT, Manager, library::Book};
+use crate::plugins::digest;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use rmt_workbench::storage;
+use serde_json::{Value, json};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, atomic::AtomicBool},
+};
+
+const INVALID: &str = "宏包格式无效，请重新导出。";
+const LIMIT: &str = "宏包最多 32 MiB，最多附带 64 张图片，图片合计不超过 16 MiB。";
+const CORRUPT: &str = "宏包图片不完整或校验失败，未导入。";
+const DENIED: &str = "无法保存宏包或图片，请检查本地目录权限和磁盘空间。";
+const STALE: &str = "宏包预览已过期，请重新选择文件。";
+const MAX_PACKAGE: usize = 32 * 1024 * 1024;
+const MAX_IMAGES: usize = 16 * 1024 * 1024;
+const COUNT: usize = 64;
+
+#[derive(Clone, Default)]
+pub(crate) struct Packages(Arc<Mutex<Option<Images>>>);
+
+struct Images {
+    ticket: String,
+    dir: PathBuf,
+    bytes: Vec<Vec<u8>>,
+}
+
+fn check_items(items: &Value) -> Result<&[Value], String> {
+    let items = items
+        .as_array()
+        .filter(|v| (1..=10000).contains(&v.len()))
+        .ok_or(INVALID)?;
+    for item in items {
+        if let Some(rules) = item.get("triggers")
+            && rules
+                .as_array()
+                .is_none_or(|v| v.iter().any(|t| t["enabled"] != false))
+        {
+            return Err("导入导出的触发器必须全部关闭。".into());
+        }
+    }
+    Ok(items)
+}
+
+fn strings<'a>(value: &'a Value, found: &mut HashSet<&'a str>) {
+    match value {
+        Value::String(s) => {
+            found.insert(s);
+        }
+        Value::Array(a) => {
+            for v in a {
+                strings(v, found)
+            }
+        }
+        Value::Object(m) => {
+            for v in m.values() {
+                strings(v, found)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn directory(dir: &Path) -> Result<(), String> {
+    if !dir.try_exists().map_err(|_| DENIED)? {
+        fs::create_dir(dir).map_err(|_| DENIED)?;
+    }
+    if !dir.is_dir() || dunce::canonicalize(dir).as_deref().ok() != Some(dir) {
+        return Err(DENIED.into());
+    }
+    Ok(())
+}
+
+fn export(root: &Path, mut params: Value) -> Result<Value, String> {
+    let expected = params["revision"].as_str().ok_or(CONFLICT)?;
+    let (current, _) = Book::default().open(root, Some(expected))?;
+    let mut bundle = params["bundle"].take();
+    if bundle["format"] != "rmt-workbench-library"
+        || bundle["version"] != 1
+        || bundle["roots"].as_array().is_none_or(Vec::is_empty)
+    {
+        return Err(INVALID.into());
+    }
+    check_items(&bundle["items"])?;
+    let title = bundle["name"].as_str().ok_or(INVALID)?;
+    let slug: String = title
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+        .take(40)
+        .collect();
+    let paths = params["images"].as_array().ok_or(INVALID)?;
+    if paths.len() > COUNT {
+        return Err(LIMIT.into());
+    }
+    let mut images = Vec::new();
+    if !paths.is_empty() {
+        // Restrict file access to explicitly checked references from this
+        // saved revision. No lookup is ever performed for an imported path.
+        let mut selected = HashSet::new();
+        let ids: HashSet<_> = bundle["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["id"].as_str())
+            .collect();
+        for item in current["library"]["items"].as_array().unwrap() {
+            if item["id"].as_str().is_some_and(|id| ids.contains(id)) {
+                strings(item, &mut selected)
+            }
+        }
+        let cancelled = AtomicBool::new(false);
+        let mut remaining = MAX_IMAGES;
+        for (i, path) in paths.iter().enumerate() {
+            let path = path
+                .as_str()
+                .filter(|p| selected.contains(*p))
+                .ok_or(INVALID)?;
+            let bytes = rmt_image::load(Path::new(path), &cancelled)
+                .and_then(|p| p.clean_png(&cancelled))
+                .map_err(|e| format!("第 {} 张图片无法打包。{e} 请检查文件或取消勾选。", i + 1))?;
+            remaining = remaining.checked_sub(bytes.len()).ok_or(LIMIT)?;
+            images.push(json!({"sha256":digest(&bytes),"png":STANDARD.encode(bytes)}));
+        }
+    }
+    bundle["resources"] = Value::Array(images);
+    let bytes = serde_json::to_vec(&bundle).map_err(|_| INVALID)?;
+    if bytes.len() > MAX_PACKAGE {
+        return Err(LIMIT.into());
+    }
+    let dir = root.join("exports");
+    directory(&dir)?;
+    let path = dir.join(format!("rmt-{slug}-{}.macro.json", storage::unique()));
+    storage::write(&path, &bytes).map_err(|_| DENIED)?;
+    Ok(json!({"path":path.to_string_lossy()}))
+}
+
+// Recognition tools reject hidden directories, including the default .rmt.
+// Keep their inputs outside that private tree, using ordinary local paths.
+fn resource_dir(root: &Path) -> Result<PathBuf, String> {
+    let parent = if root.file_name().is_some_and(|name| name == ".rmt") {
+        root.with_file_name("若梦兔宏资源")
+    } else {
+        root.join("macros").join("resources")
+    };
+    rmt_local_path::validate_path(parent.to_str().ok_or(DENIED)?, true)
+        .map_err(|_| "当前数据目录无法供图片插件读取，请选用不含隐藏目录的本地路径。")?;
+    Ok(parent)
+}
+
+impl Packages {
+    pub(crate) fn process(
+        &self,
+        root: &Path,
+        params: Value,
+        exporting: bool,
+    ) -> Result<Value, String> {
+        if exporting {
+            return export(root, params);
+        }
+        let resources = params["resources"].as_array().ok_or(INVALID)?;
+        if !(1..=COUNT).contains(&resources.len()) {
+            return Err(LIMIT.into());
+        }
+        let ticket = storage::unique();
+        let dir = resource_dir(root)?.join(&ticket);
+        let cancelled = AtomicBool::new(false);
+        let mut bytes = Vec::new();
+        let mut paths = Vec::new();
+        let mut budget = MAX_IMAGES;
+        for (index, resource) in resources.iter().enumerate() {
+            let payload = resource["png"].as_str().ok_or(CORRUPT)?;
+            if payload.len() > rmt_image::MAX_IMAGE.div_ceil(3) * 4 {
+                return Err(LIMIT.into());
+            }
+            let data = STANDARD.decode(payload).map_err(|_| CORRUPT)?;
+            if data.len() > rmt_image::MAX_IMAGE || resource["sha256"] != digest(&data) {
+                return Err(CORRUPT.into());
+            }
+            let clean = rmt_image::decode_png(&data, &cancelled)?.clean_png(&cancelled)?;
+            budget = budget
+                .checked_sub(data.len().max(clean.len()))
+                .ok_or(LIMIT)?;
+            bytes.push(clean);
+            let path = dir.join(format!("{}.png", index + 1));
+            if path.as_os_str().len() > rmt_local_path::MAX_PATH {
+                return Err(DENIED.into());
+            }
+            paths.push(path);
+        }
+        let result = json!({"ticket":ticket,"paths":paths});
+        *self.0.lock().map_err(|_| STALE)? = Some(Images { ticket, dir, bytes });
+        Ok(result)
+    }
+    fn take(&self, ticket: &Value) -> Result<Images, String> {
+        let mut pending = self.0.lock().map_err(|_| STALE)?;
+        if !pending
+            .as_ref()
+            .is_some_and(|p| ticket == p.ticket.as_str())
+        {
+            return Err(STALE.into());
+        }
+        pending.take().ok_or_else(|| STALE.into())
+    }
+}
+
+// Only roll back files successfully created by this transaction. Backups
+// can refer to earlier installations, so never sweep other directories.
+#[derive(Default)]
+struct Installation {
+    dir: Option<PathBuf>,
+    paths: Vec<PathBuf>,
+}
+impl Installation {
+    fn install(&mut self, batch: Images, items: &Value) -> Result<(), String> {
+        let mut refs = HashSet::new();
+        strings(items, &mut refs);
+        let dir = batch.dir;
+        let parent = dir.parent().ok_or(DENIED)?;
+        directory(parent)?;
+        fs::create_dir(&dir).map_err(|_| DENIED)?;
+        self.dir = Some(dir.clone());
+        let _handles = rmt_local_path::open_path(&dir, true, &AtomicBool::new(false))?;
+        for (i, bytes) in batch.bytes.iter().enumerate() {
+            let path = dir.join(format!("{}.png", i + 1));
+            if !refs.contains(path.to_str().ok_or(DENIED)?) {
+                return Err(CORRUPT.into());
+            }
+            storage::write(&path, bytes).map_err(|_| DENIED)?;
+            self.paths.push(path);
+        }
+        Ok(())
+    }
+}
+impl Drop for Installation {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take()
+            && dunce::canonicalize(&dir).as_deref().ok() == Some(dir.as_path())
+        {
+            for path in &self.paths {
+                let _ = fs::remove_file(path);
+            }
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
+impl Manager {
+    pub(super) fn import_package(&mut self, root: &Path, params: &Value) -> Result<Value, String> {
+        let revision = params["revision"].as_str().ok_or(CONFLICT)?;
+        let (mut current, _) = self.book.open(root, Some(revision))?;
+        let incoming = check_items(&params["items"])?;
+        let mut installation = Installation::default();
+        if let Some(ticket) = params.get("ticket") {
+            installation.install(self.packages.take(ticket)?, &params["items"])?;
+        }
+        let mut library = current["library"].take();
+        library["items"]
+            .as_array_mut()
+            .unwrap()
+            .extend_from_slice(incoming);
+        let mut request = json!({"revision":revision,"checkpoint":"bulk"});
+        request["library"] = library;
+        let (result, bindings) = self
+            .shared
+            .with_unused(&params["sharedNames"], || self.book.save(root, &request))?;
+        installation.dir = None;
+        self.triggers.configure(bindings, self.runs.running());
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("rmt-macropack-{}", storage::unique()));
+            fs::create_dir(&path).unwrap();
+            Self(dunce::canonicalize(path).unwrap())
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn images() -> Value {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        json!({"resources":[{"sha256":digest(&STANDARD.decode(png).unwrap()),"png":png}]})
+    }
+    fn prepare(manager: &Manager, root: &Path) -> (Value, PathBuf) {
+        let batch = manager.packages.process(root, images(), false).unwrap();
+        let path = PathBuf::from(batch["paths"][0].as_str().unwrap());
+        assert!(!path.exists());
+        let params = json!({"ticket":batch["ticket"],"revision":"","sharedNames":["count"],
+        "items":[{"kind":"macro","id":"new","name":"新宏","steps":[
+            {"kind":"tool","id":"s","plugin":"rmt-vision","server":"vision","rawName":"find_image",
+            "args":{"template_path":path}}
+        ]}]});
+        (params, path)
+    }
+
+    #[test]
+    fn image_installation_is_bound_to_successful_import_and_single_use() {
+        let Temp(ref root) = Temp::new();
+        let mut manager = Manager::default();
+        let (params, path) = prepare(&manager, root);
+        let saved = manager.import_package(root, &params).unwrap();
+        let (opened, _) = manager
+            .book
+            .open(root, Some(saved["revision"].as_str().unwrap()))
+            .unwrap();
+        assert_eq!(opened["library"]["items"], params["items"]);
+        assert_eq!(
+            rmt_image::load(&path, &AtomicBool::new(false))
+                .unwrap()
+                .width,
+            1
+        );
+        assert!(manager.packages.take(&params["ticket"]).is_err());
+        assert!(manager.import_package(root, &params).is_err());
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn failed_validation_or_shared_conflict_leaves_no_installed_images() {
+        let Temp(ref root) = Temp::new();
+        let mut manager = Manager::default();
+        for failure in ["cycle", "duplicate", "timer", "ref", "shared"] {
+            let (mut params, path) = prepare(&manager, root);
+            match failure {
+                "cycle" => params["items"][0]["parent"] = json!("new"),
+                "duplicate" => {
+                    let copy = params["items"][0].clone();
+                    params["items"].as_array_mut().unwrap().push(copy);
+                }
+                "timer" => {
+                    params["items"][0]["triggers"] =
+                        json!([{"kind":"interval","enabled":true,"id":"t","seconds":5}])
+                }
+                "ref" => params["items"][0]["steps"] = json!([]),
+                _ => {
+                    manager
+                        .shared
+                        .handle(&json!({"op":"set","name":"count","value":1}))
+                        .unwrap();
+                }
+            }
+            assert!(manager.import_package(root, &params).is_err());
+            assert!(!path.parent().unwrap().exists());
+            assert!(!root.join("macros/library.json").exists());
+        }
+    }
+
+    #[test]
+    fn invalid_digest_and_non_images_are_rejected_before_writing() {
+        let Temp(ref root) = Temp::new();
+        let packages = Packages::default();
+        let mut bad = images();
+        bad["resources"][0]["sha256"] = json!("0".repeat(64));
+        assert!(packages.process(root, bad, false).is_err());
+        let fake = json!({"resources":[{"sha256":digest(b"fake"),"png":STANDARD.encode(b"fake")}]});
+        assert!(packages.process(root, fake, false).is_err());
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+        let private = root.join(".rmt");
+        let path = resource_dir(&private).unwrap();
+        assert_eq!(path, root.join("若梦兔宏资源"));
+    }
+}

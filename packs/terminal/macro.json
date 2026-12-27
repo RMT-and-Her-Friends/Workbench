@@ -1,0 +1,25 @@
+{
+  "tools": {
+    "terminal/run_program": {
+      "refreshWindows": true,
+      "macro": true, "category": "程序运行", "icon": "tools",
+      "fieldOrder": ["executable", "arguments", "cwd", "wait", "stdin"],
+      "editors": {"stdin":"multiline"},
+      "fieldWhen": {"stdin":{"field":"wait","values":[true]}}
+    },
+    "terminal/process_exists": {
+      "macro": true, "category": "程序运行", "icon": "tools",
+      "fieldOrder": ["name", "pid"],
+      "trigger": {"mode":"poll","interval":1000,"edge":"rising"},
+      "condition": {"field":"exists","equals":true}
+    },
+    "terminal/list_processes": {
+      "macro": true, "category": "程序运行", "icon": "tools",
+      "fieldOrder": ["name", "pid"]
+    },
+    "terminal/close_process": {
+      "refreshWindows": true,
+      "macro": true, "category": "程序运行", "icon": "tools"
+    }
+  }
+}

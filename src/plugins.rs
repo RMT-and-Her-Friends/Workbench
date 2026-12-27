@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, LazyLock},
 };
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, serde::Serialize, PartialEq)]
@@ -72,17 +72,76 @@ fn service_policies(
 }
 
 const SCHEMA: &str = "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json";
-const BUNDLED: &[&str] = &[
-    "rmt-basic",
-    "rmt-conversation",
-    "rmt-files",
-    "rmt-desktop",
-    "rmt-terminal",
-    "rmt-input",
-    "rmt-vision",
-    "rmt-ocr",
-    "rmt-uia",
-];
+// Reserve every bundled name on all platforms, in host discovery order.
+// Only the packaging script filters by platform and applies stageOrder.
+const BUNDLED_MANIFEST: &str = include_str!("../packs/bundled.json");
+// Only compiled-in exceptions can change default confirmation or resource
+// limits. User plugin manifests cannot supply this policy.
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct BundledTool {
+    pub auto: bool,
+    pub send_preview: Option<String>,
+    pub receipt: bool,
+    pub summary_only: bool,
+    pub timeout_seconds: Option<u64>,
+    pub saved_macro: Option<SavedMacro>,
+    #[serde(rename = "argumentKiB")]
+    pub argument_kib: Option<usize>,
+}
+
+// Audited definitions for saved steps, never an approval.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SavedMacro {
+    pub current: String,
+    pub previous: String,
+    #[serde(default, rename = "additionalPrevious")]
+    pub additional_previous: Vec<String>,
+    pub destructive: bool,
+    #[serde(default, rename = "previousFields")]
+    pub previous_fields: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct BundledPlugin {
+    name: String,
+    #[serde(default, rename = "managesChildren")]
+    manages_children: bool,
+    #[serde(default)]
+    tools: BTreeMap<String, BundledTool>,
+}
+
+static BUNDLED: LazyLock<Vec<BundledPlugin>> = LazyLock::new(|| {
+    serde_json::from_str(BUNDLED_MANIFEST).expect("invalid embedded bundled plugin manifest")
+});
+
+// Only trust the embedded policy for the package's own server. Third-party
+// manifests and additional services cannot opt out of tree cleanup.
+pub(crate) fn manages_children(external: bool, plugin: &str, server: &str) -> bool {
+    !external
+        && plugin.strip_prefix("rmt-") == Some(server)
+        && BUNDLED
+            .iter()
+            .any(|p| p.name == plugin && p.manages_children)
+}
+
+pub(crate) fn bundled_tool(server: &str, name: &str) -> Option<&'static BundledTool> {
+    BUNDLED
+        .iter()
+        .find(|p| p.name.strip_prefix("rmt-") == Some(server))?
+        .tools
+        .get(name)
+}
+
+// Streaming calls carry the globally unique model name, before dispatch.
+pub(crate) fn argument_limit(name: &str) -> usize {
+    BUNDLED
+        .iter()
+        .find_map(|p| p.tools.get(name)?.argument_kib)
+        .unwrap_or(16)
+        * 1024
+}
 const INVALID: &str = "plugin.json 不符合 Agent Plugins 1.1.0。";
 const STALE: &str = "插件已变化，请刷新后重新确认。";
 const UNSAFE: &str = "路径无效、不可访问或指向包外。";
@@ -275,7 +334,7 @@ impl Plugin {
                 .to_owned()
         };
         let name = field("name");
-        if bundled != BUNDLED.contains(&name.as_str())
+        if bundled != BUNDLED.iter().any(|p| p.name == name)
             || (bundled && root.file_name() != Some(name.as_ref()))
         {
             return Err("预装插件名称保留或目录名称不匹配。".into());
@@ -515,9 +574,9 @@ impl Catalog {
                 dirs.retain(|p| {
                     p.file_name()
                         .and_then(|s| s.to_str())
-                        .is_some_and(|s| BUNDLED.contains(&s))
+                        .is_some_and(|s| BUNDLED.iter().any(|p| p.name == s))
                 });
-                dirs.sort_by_key(|p| BUNDLED.iter().position(|s| p.ends_with(s)));
+                dirs.sort_by_key(|p| BUNDLED.iter().position(|s| p.ends_with(&s.name)));
             }
             for root in dirs {
                 let folder = root
@@ -650,6 +709,50 @@ mod tests {
         assert_eq!(launches[3].1.policy, ServicePolicy::default());
         service_policies(&json!({"services":[]}), &mut launches, &mut warnings);
         assert!(launches.is_empty());
+    }
+
+    #[test]
+    fn only_trusted_primary_services_can_manage_their_children() {
+        for server in ["input", "terminal"] {
+            let name = format!("rmt-{server}");
+            assert!(manages_children(false, &name, server));
+            assert!(!manages_children(true, &name, server));
+            assert!(!manages_children(false, &name, "other"));
+        }
+        assert!(!manages_children(false, "rmt-files", "files"));
+    }
+
+    #[test]
+    fn bundled_plugins_have_unique_names_and_packaging_order() {
+        let entries: Vec<Value> = serde_json::from_str(BUNDLED_MANIFEST).unwrap();
+        assert!(!entries.is_empty());
+        assert_eq!(entries.len(), BUNDLED.len());
+        let mut names = HashSet::new();
+        let mut orders = HashSet::new();
+        let mut tools = HashSet::new();
+        for (entry, plugin) in entries.iter().zip(BUNDLED.iter()) {
+            let name = plugin.name.as_str();
+            for (raw, policy) in &plugin.tools {
+                assert!(tools.insert(raw));
+                assert!(
+                    policy
+                        .timeout_seconds
+                        .is_none_or(|s| (1..=600).contains(&s))
+                );
+                assert!((1..=crate::ai_tools::MAX_WIRE_ARGUMENTS).contains(&argument_limit(raw)));
+            }
+            assert_eq!(entry["name"], name);
+            assert!(names.insert(name));
+            assert!(name.starts_with("rmt-"));
+            let doc = json!({"$schema":SCHEMA, "name":name, "displayName":entry["displayName"]});
+            manifest(doc.to_string().as_bytes(), &mut vec![]).unwrap();
+            assert!(!entry["displayName"].as_str().unwrap().trim().is_empty());
+            assert!(matches!(
+                entry["platform"].as_str(),
+                Some("all" | "windows")
+            ));
+            assert!(orders.insert(entry["stageOrder"].as_u64().unwrap()));
+        }
     }
 
     #[test]

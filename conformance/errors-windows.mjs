@@ -1,6 +1,8 @@
 // Isolated editor, workers and MCP tools. Image searches use generated files only.
 import assert from 'node:assert/strict'
 import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
+import {createServer} from 'node:http'
+import {once} from 'node:events'
 import os from 'node:os'
 import path from 'node:path'
 import {getTargets,launch,replaceTestFrame,setValue} from './windows.mjs'
@@ -216,12 +218,62 @@ async function interruptions(){
   await counts({retry:0,ignore:0,catch:0,return:0})
   console.log('PASS stop interrupts retry delay, refusal bypasses retry, ignore and catch')
 }
+// A fresh profile keeps the automatic trigger and the temporary policy change
+// isolated from the manual tests. The server deliberately leaves a body open.
+async function verifyBoundaries(){
+  await app.close()
+  app=undefined
+  const home=path.join(temp,'authority')
+  const server=createServer((_,res)=>{res.writeHead(200);res.write('partial')})
+  try{
+    server.listen(0,'127.0.0.1')
+    await once(server,'listening')
+    const url='http://127.0.0.1:'+server.address().port+'/deadline'
+    const auto=macro('auto','运行中撤销授权',[
+      basic('before','wait',{milliseconds:1800}),
+      basic('compute','calculate',{expression:'2+3'},{retries:2,delayMs:0,ignore:true}),
+      done('after',42)
+    ])
+    auto.triggers=[{kind:'interval',id:'auto-interval',seconds:3,enabled:true}]
+    const http=macro('http','服务超时',[guard('guard',[
+      {kind:'tool',id:'net',plugin:'rmt-http',server:'http',rawName:'http_request',args:{url,timeout_ms:250}}
+    ],[done('caught',errorFields)])])
+    await mkdir(path.join(home,'macros'),{recursive:true})
+    await writeFile(path.join(home,'macros','library.json'),JSON.stringify({version:1,items:[auto,http]}))
+    app=await launch({home,port})
+    await ui(`import('./protocol.js').then(({runtimeEvents})=>{
+      window.trace={steps:[]}
+      runtimeEvents.addEventListener('macro.step',({detail:{nodeId,step}})=>{
+        trace.steps.push({nodeId,name:step.name,state:step.state,seq:step.seq})
+      })
+      runtimeEvents.addEventListener('macro.done',({detail})=>{trace.done=detail})
+    })`)
+    await wait('trace.steps.some(s=>s.nodeId==="before"&&s.state==="running")')
+    await policy('calculate','deny')
+    const end=await wait('trace.done')
+    assert.ok(end.error&&!end.returned)
+    await counts({calculate:1,retry:0,ignore:0,return:0})
+    await select('http')
+    await click(role('macro-pause'))
+    console.log('PASS automatic revocation bypasses retries, ignore and subsequent return')
+    await run('http')
+    await click(role('macro-once'))
+    const [message,...failure]=await finish()
+    assert.ok(message)
+    assert.deepEqual(failure,['net',true,1])
+    console.log('PASS plugin HTTP deadline survives MCP, host and macro exception branch')
+  }finally{
+    server.closeAllConnections()
+    server.close()
+  }
+}
 try{
   const node=await prepare()
   await recovery(node)
   await nested()
   await results()
   await interruptions()
+  await verifyBoundaries()
 }catch(error){
   if(app)console.error(await ui('['+el(role('macro-status'))+'?.textContent,document.querySelector(".toast")?.textContent,window.trace]').catch(()=>null))
   throw error

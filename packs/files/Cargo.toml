@@ -15,7 +15,10 @@ png = "0.18"
 rmt-image = { path = "../image" }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-core = "0.62.2"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell"
+] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

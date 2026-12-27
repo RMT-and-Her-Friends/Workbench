@@ -1996,6 +1996,8 @@ dependencies = [
 name = "rmt-basic"
 version = "0.3.0"
 dependencies = [
+ "getrandom 0.3.4",
+ "jiff",
  "libc",
  "rmt-mcp-server",
  "serde",
@@ -2013,15 +2015,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "rmt-data"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "rmt-mcp-server",
+ "rmt-value",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rmt-desktop"
 version = "0.2.1"
 dependencies = [
  "base64",
  "png",
+ "rmt-local-path",
  "rmt-mcp-server",
+ "rmt-vision-source",
  "rmt-window",
  "serde",
  "serde_json",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -2038,6 +2054,18 @@ dependencies = [
  "serde",
  "serde_json",
  "windows 0.62.2",
+ "windows-core 0.62.2",
+]
+
+[[package]]
+name = "rmt-http"
+version = "0.1.0"
+dependencies = [
+ "rmt-mcp-server",
+ "serde",
+ "serde_json",
+ "ureq",
+ "url",
 ]
 
 [[package]]
@@ -2058,6 +2086,25 @@ dependencies = [
  "serde",
  "serde_json",
  "windows 0.62.2",
+]
+
+[[package]]
+name = "rmt-interaction"
+version = "0.1.0"
+dependencies = [
+ "rmt-mcp-server",
+ "serde",
+ "serde_json",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "rmt-legacy-import"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "toml",
+ "toml_parser",
 ]
 
 [[package]]
@@ -2083,10 +2130,19 @@ dependencies = [
 name = "rmt-ocr"
 version = "0.1.1"
 dependencies = [
- "regex",
  "rmt-mcp-server",
+ "rmt-ocr-core",
  "rmt-vision-source",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "rmt-ocr-core"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "rmt-vision-source",
  "serde_json",
  "windows 0.62.2",
  "windows-future 0.3.2",
@@ -2116,10 +2172,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rmt-value"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "rmt-vision"
 version = "0.1.1"
 dependencies = [
+ "png",
  "rmt-mcp-server",
+ "rmt-ocr-core",
  "rmt-vision-source",
  "serde",
  "serde_json",
@@ -2157,11 +2222,17 @@ dependencies = [
  "dunce",
  "getrandom 0.3.4",
  "gtk",
+ "jiff",
  "libc",
  "objc2-app-kit",
  "objc2-foundation",
  "png",
+ "regex",
  "rmcp",
+ "rmt-image",
+ "rmt-legacy-import",
+ "rmt-local-path",
+ "rmt-value",
  "rmt-window",
  "serde",
  "serde_json",

@@ -1,8 +1,11 @@
 //! Local macro library and independently cancellable runs.
 pub(crate) mod action;
+mod control;
 mod hotkeys;
 mod inline;
+mod library;
 mod log;
+mod package;
 #[cfg(windows)]
 mod recorder;
 pub(crate) mod tasks;
@@ -10,19 +13,16 @@ mod triggers;
 use crate::{
     macro_engine::{Debugger, Engine, Repair, Shared},
     mcp::Registry,
-    plugins::digest,
     tool_executor::Approval,
 };
-use rmt_workbench::storage;
+use control::End;
+pub(crate) use control::RunControl;
+pub(crate) use rmt_window as window;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    fs,
     path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -101,6 +101,7 @@ fn step_valid(node: &Value, ids: &mut std::collections::HashSet<String>) -> Resu
                 }
             }
         }
+        Some("while") => steps_valid(&node["body"], ids)?,
         Some("if") => {
             steps_valid(&node["then"], ids)?;
             steps_valid(&node["else"], ids)?;
@@ -114,7 +115,7 @@ fn step_valid(node: &Value, ids: &mut std::collections::HashSet<String>) -> Resu
     }
     Ok(())
 }
-fn validate(lib: &Value) -> Result<(), String> {
+fn validate(lib: &Value) -> Result<Vec<triggers::Binding>, String> {
     if lib["version"] != 1 {
         return Err(DAMAGED.into());
     }
@@ -151,47 +152,13 @@ fn validate(lib: &Value) -> Result<(), String> {
         }
         verified.extend(seen);
     }
-    triggers::bindings(lib)?;
-    Ok(())
-}
-
-fn access(root: &Path, expected: Option<&str>, update: Option<&Value>) -> Result<Value, String> {
-    let dir = root.join("macros");
-    if !dir.try_exists().map_err(|_| DAMAGED)? {
-        fs::create_dir(&dir).map_err(|_| "无法创建本地宏库目录。")?;
-    }
-    if dunce::canonicalize(&dir).as_deref().ok() != Some(dir.as_path()) {
-        return Err(DAMAGED.into());
-    }
-    let path = dir.join("library.json");
-    let (lib, revision) = if path.try_exists().map_err(|_| DAMAGED)? {
-        let bytes = storage::read(&path, usize::MAX).map_err(|_| DAMAGED)?;
-        let lib = serde_json::from_slice(&bytes).map_err(|_| DAMAGED)?;
-        validate(&lib)?;
-        (lib, digest(&bytes))
-    } else {
-        (json!({"version":1,"items":[]}), String::new())
-    };
-    if expected.is_some_and(|s| s != revision) {
-        return Err(CONFLICT.into());
-    }
-    if let Some(data) = update {
-        validate(data)?;
-        let bytes = serde_json::to_vec_pretty(data).map_err(|_| DAMAGED)?;
-        storage::write(&path, &bytes).map_err(|_| "无法写入宏库，请检查目录权限和可用空间。")?;
-        Ok(json!({"revision":digest(&bytes)}))
-    } else {
-        Ok(json!({"library":lib,"revision":revision}))
-    }
+    triggers::bindings(lib)
 }
 
 struct Run {
     // The window picker shares the event protocol but has no macro owner.
     owner: Option<String>,
-    // Only explicit stops count as cancellation in the UI. An interpreter
-    // crash must interrupt pending tools too, but is reported as a failure.
-    requested: Arc<AtomicBool>,
-    cancelled: Arc<AtomicBool>,
+    control: Arc<RunControl>,
     approval: Arc<Approval>,
     debug: Option<Arc<Debugger>>,
     repair: Option<Arc<Repair>>,
@@ -199,8 +166,7 @@ struct Run {
 }
 impl Run {
     fn stop(&self) {
-        self.requested.store(true, Ordering::Release);
-        self.cancelled.store(true, Ordering::Release);
+        self.control.stop();
     }
 }
 impl Drop for Run {
@@ -260,8 +226,14 @@ impl Runs {
             run.stop();
             self.tasks.stop_descendants(id);
         } else {
-            if run.cancelled.load(Ordering::Acquire) {
+            if run.control.cancelled() {
                 return Err("本次运行已停止。".into());
+            }
+            if method == "macro.pause" {
+                if run.owner.is_none() || run.debug.is_some() {
+                    return Err("仅普通宏与异步任务支持此操作。".into());
+                }
+                return Ok(json!(run.control.pause(pause_request(params)?)));
             }
             if method == "macro.debug" {
                 run.debug
@@ -283,6 +255,12 @@ impl Runs {
     }
 }
 
+fn pause_request(params: &Value) -> Result<bool, String> {
+    params["paused"]
+        .as_bool()
+        .ok_or_else(|| "无效的暂停状态。".into())
+}
+
 fn decide(approval: &Approval, params: &Value) -> Result<Value, String> {
     let decision = params["decision"].as_str().unwrap_or_default();
     if !matches!(decision, "once" | "chat" | "deny") {
@@ -297,6 +275,7 @@ fn execute(
     log: &log::RunLog,
     picker: bool,
     controller: Option<&Debugger>,
+    control: &RunControl,
     emit: &tasks::Emit,
 ) -> Result<Option<Value>, String> {
     let job = &log.job;
@@ -319,7 +298,7 @@ fn execute(
             if picker {
                 engine.run(report)
             } else {
-                engine.run_in_worker(controller, report, |mut event| {
+                engine.run_in_worker(controller, control, report, |mut event| {
                     event["id"] = json!(job);
                     emit("macro.debug", event)
                 })
@@ -333,12 +312,12 @@ fn done(
     emit: &tasks::Emit,
     log: &log::RunLog,
     result: &Result<Option<Value>, String>,
-    stopped: bool,
+    end: End,
     start: std::time::Instant,
 ) {
     let job = &log.job;
     log.finish(
-        stopped,
+        end,
         result.as_ref().err().map(String::as_str),
         start.elapsed().as_millis(),
     );
@@ -346,11 +325,11 @@ fn done(
         .as_ref()
         .ok()
         .and_then(Option::as_ref)
-        .filter(|_| !stopped);
+        .filter(|_| end == End::Exited);
     emit(
         "macro.done",
         json!({
-            "id":job,"error":result.as_ref().err(),"cancelled":stopped,
+            "id":job,"error":result.as_ref().err(),"cancelled":end==End::Stopped,"timedOut":end==End::TimedOut,
             "returned":returned.is_some(),"returnValue":returned.map(crate::macro_engine::return_preview),
             "ms":start.elapsed().as_millis()
         }),
@@ -359,6 +338,9 @@ fn done(
 
 #[derive(Default)]
 pub struct Manager {
+    book: library::Book,
+    pub(crate) packages: package::Packages,
+    opened: bool,
     #[cfg(windows)]
     recording: Option<recorder::Session>,
     runs: Runs,
@@ -377,6 +359,7 @@ impl Manager {
         {
             self.recording = None;
         }
+        self.packages = package::Packages::default();
         self.runs = Runs::default();
         self.triggers = triggers::Scheduler::default();
     }
@@ -410,7 +393,7 @@ impl Manager {
             // stop must invalidate tickets before a queued start can use them.
             let request = requests.recv_timeout(Duration::from_millis(15));
             self.triggers.tick(registry, &self.runs, &emit);
-            self.reap();
+            self.reap(&emit);
             match request {
                 Ok(raw) => return Some(raw),
                 Err(RecvTimeoutError::Timeout) => (),
@@ -419,26 +402,44 @@ impl Manager {
         }
     }
 
-    fn reap(&mut self) {
+    fn reap<T>(&mut self, emit: impl Fn(&str, Value) -> T) {
         let before = self.runs.by_id.len();
-        self.runs.by_id.retain(|_, run| !run.thread.is_finished());
+        let mut changed = false;
+        self.runs.by_id.retain(|_, run| {
+            if !run.thread.is_finished() {
+                return true;
+            }
+            if let Some(owner) = &run.owner {
+                changed |= self.triggers.finished(owner);
+            }
+            false
+        });
         if self.runs.by_id.len() != before {
             self.triggers.arm(self.runs.running());
         }
+        if changed {
+            emit("macro.triggers", self.triggers.status());
+        }
     }
 
-    fn put(&self, root: &Path, params: &Value) -> Result<Value, String> {
-        let revision = params["revision"].as_str().ok_or(CONFLICT)?;
-        let save = || access(root, Some(revision), Some(&params["library"]));
-        let Some(rename) = params.get("renameShared") else {
-            return save();
+    fn put(&mut self, root: &Path, params: &Value) -> Result<Value, String> {
+        let mut next = vec![];
+        let mut save = || {
+            let (result, bindings) = self.book.save(root, params)?;
+            next = bindings;
+            Ok(result)
         };
-        // Running macros and detached tasks use immutable library snapshots.
-        // They could recreate the old key after the move.
-        if self.runs.running() {
-            return Err("请等宏和异步任务结束后再重命名共享变量。".into());
-        }
-        self.shared.rename_with(rename, save)
+        let result = if let Some(rename) = params.get("renameShared") {
+            // Detached tasks can recreate a shared key from an old snapshot.
+            if self.runs.running() {
+                return Err("请等宏和异步任务结束后再重命名共享变量。".into());
+            }
+            self.shared.rename_with(rename, save)?
+        } else {
+            save()?
+        };
+        self.triggers.configure(next, self.runs.running());
+        Ok(result)
     }
 
     pub fn handle(
@@ -449,12 +450,14 @@ impl Manager {
         params: &Value,
         emit: impl Fn(&str, Value) -> bool + Send + Sync + 'static,
     ) -> Result<Value, String> {
-        self.reap();
+        self.reap(&emit);
         #[cfg(windows)]
         if self.recording.is_some() {
             match method {
                 "macro.stopAll" => self.interrupt_recording(true),
                 "macro.pauseTriggers"
+                | "macro.importPackage"
+                | "macro.restore"
                 | "macro.run"
                 | "macro.windows"
                 | "macro.controls"
@@ -468,15 +471,41 @@ impl Manager {
             #[cfg(windows)]
             "macro.record" => self.record(registry, params, emit),
             "macro.shared" => self.shared.handle(params),
-            "macro.open" | "macro.put" => {
-                let mut data = if method == "macro.open" {
-                    access(root, None, None)?
-                } else {
+            "macro.ready" => {
+                self.triggers.ready(
+                    params["revision"].as_str().ok_or(CONFLICT)?,
+                    &self.runs,
+                    |name, data| {
+                        emit(name, data);
+                    },
+                );
+                Ok(Value::Null)
+            }
+            "macro.versions" => library::list(root),
+            "macro.version" => library::preview(root, params),
+            "macro.open" | "macro.put" | "macro.restore" | "macro.importPackage" => {
+                // The first attempt consumes startup, even on a damaged file.
+                let first = method == "macro.open" && !std::mem::replace(&mut self.opened, true);
+                let mut data = if method == "macro.put" {
                     self.put(root, params)?
+                } else if method == "macro.importPackage" {
+                    self.import_package(root, params)?
+                } else {
+                    let (data, bindings) = if method == "macro.restore" {
+                        if self.runs.running() {
+                            return Err("请等宏和异步任务结束后再恢复宏库。".into());
+                        }
+                        self.book.restore(root, params)?
+                    } else {
+                        self.book.open(root, None)?
+                    };
+                    self.triggers.configure(bindings, self.runs.running());
+                    if first {
+                        self.triggers.startup_revision =
+                            data["revision"].as_str().map(str::to_owned);
+                    }
+                    data
                 };
-                let library = data.get("library").unwrap_or(&params["library"]);
-                self.triggers
-                    .configure(triggers::bindings(library)?, self.runs.running());
                 #[cfg(windows)]
                 if self.recording.is_some() {
                     self.triggers.pause(true, true);
@@ -513,14 +542,13 @@ impl Manager {
                 let entries = registry.macro_entries();
                 let emit: tasks::Emit = Arc::new(emit);
                 let pool = self.runs.tasks.clone();
+                let mut seconds = 0;
                 let mut engine = if method == "macro.locate" {
                     Engine::preview_target(&params["target"], entries)?
                 } else if picker {
                     let (name, group, args) = if method == "macro.controls" {
-                        let title = params["title"]
-                            .as_str()
-                            .filter(|s| !s.trim().is_empty())
-                            .ok_or("请先选择目标窗口。")?;
+                        let title = &params["title"];
+                        window::validate(title)?;
                         (
                             "list_controls",
                             "uia",
@@ -541,15 +569,13 @@ impl Manager {
                     let steps = json!([{"kind":"tool","id":name,"plugin":spec["plugin"],"server":spec["server"],"rawName":name,"definition":spec["definition"],"args":args}]);
                     Engine::new(&steps, entries)?
                 } else {
-                    let mut data = access(
-                        root,
-                        Some(params["revision"].as_str().ok_or(CONFLICT)?),
-                        None,
-                    )?;
+                    let (mut data, _) = self
+                        .book
+                        .open(root, Some(params["revision"].as_str().ok_or(CONFLICT)?))?;
                     let macro_id = key(&params["macroId"])?;
-                    let args = self
-                        .triggers
-                        .arguments(params, macro_id, &data["library"])?;
+                    let (args, override_seconds) =
+                        self.triggers.launch(params, macro_id, &data["library"])?;
+                    seconds = control::limit(&data["library"], macro_id, override_seconds);
                     let library = inline::snapshot(data["library"].take())?;
                     let mut engine = Engine::from_target(&library, macro_id, entries, args)?;
                     engine.shared = self.shared.clone();
@@ -569,9 +595,8 @@ impl Manager {
                 let repair = (manual && params["repair"] == true).then(|| engine.enable_repair());
                 let controller = debug.clone();
                 let approval = engine.approval.clone();
-                let cancelled = engine.cancelled.clone();
-                let requested = Arc::new(AtomicBool::new(false));
-                let flag = requested.clone();
+                let control = RunControl::new(&id, &engine.cancelled, seconds, &emit);
+                let worker_control = control.clone();
                 let job = id.clone();
                 let mode = if picker {
                     "preview"
@@ -609,26 +634,33 @@ impl Manager {
                         if !picker && cfg!(windows) {
                             emit("macro.hotkey", json!({"id":job,"enabled":armed}));
                         }
-                        let result = execute(engine, &log, picker, controller.as_deref(), &emit);
-                        let stopped = flag.load(Ordering::Acquire);
-                        if stopped || result.is_err() {
+                        let mut result = execute(
+                            engine,
+                            &log,
+                            picker,
+                            controller.as_deref(),
+                            &worker_control,
+                            &emit,
+                        );
+                        let end = worker_control.finish(&mut result);
+                        if end != End::Exited || result.is_err() {
                             pool.stop_descendants(&job);
                         }
-                        done(&emit, &log, &result, stopped, start);
+                        done(&emit, &log, &result, end, start);
                     })
                     .map_err(|_| {
                         self.triggers.arm(self.runs.running());
                         "无法启动宏。"
                     })?;
                 if let Some(owner) = owner {
-                    self.triggers.started(owner);
+                    self.triggers
+                        .started_job(owner, &id, params.get("trigger").is_some());
                 }
                 self.runs.by_id.insert(
                     id,
                     Run {
                         owner: owner.map(str::to_owned),
-                        requested,
-                        cancelled,
+                        control,
                         approval,
                         debug,
                         repair,
@@ -638,7 +670,7 @@ impl Manager {
                 Ok(Value::Null)
             }
             "macro.running" => Ok(json!(self.runs.by_id.contains_key(key(&params["id"])?))),
-            "macro.stop" | "macro.decide" | "macro.debug" | "macro.repair" => {
+            "macro.stop" | "macro.pause" | "macro.decide" | "macro.debug" | "macro.repair" => {
                 self.runs.control(method, params)
             }
             "macro.stopAll" => {
@@ -653,18 +685,21 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rmt_workbench::storage;
+    use std::fs;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     impl Runs {
         // No MCP calls or desktop input. These runs stay tracked until reaped.
         pub(super) fn track(&mut self, id: &str, owner: Option<&str>) -> Arc<AtomicBool> {
             self.check_start(id, owner).unwrap();
             let cancelled = Arc::new(AtomicBool::new(false));
+            let emit: tasks::Emit = Arc::new(|_, _| true);
             self.by_id.insert(
                 id.to_owned(),
                 Run {
                     owner: owner.map(str::to_owned),
-                    requested: Arc::default(),
-                    cancelled: cancelled.clone(),
+                    control: RunControl::new(id, &cancelled, 0, &emit),
                     approval: Arc::default(),
                     debug: None,
                     repair: None,
@@ -703,6 +738,29 @@ mod tests {
         let last = runs.track("job3", Some("a"));
         drop(runs);
         assert!(last.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn pause_only_routes_to_the_selected_ordinary_run() {
+        let mut runs = Runs::default();
+        runs.track("one", Some("first"));
+        runs.track("two", Some("second"));
+        runs.track("picker", None);
+        runs.track("debug", Some("third"));
+        runs.by_id.get_mut("debug").unwrap().debug = Some(Arc::default());
+        let pause =
+            |id: &str, paused| runs.control("macro.pause", &json!({"id":id,"paused":paused}));
+        for id in ["first", "picker", "debug"] {
+            assert!(pause(id, true).is_err());
+        }
+        assert!(runs.control("macro.pause", &json!({"id":"one"})).is_err());
+        assert_eq!(pause("one", true).unwrap(), true);
+        assert_eq!(runs.by_id["one"].control.status(), "pausing");
+        assert_eq!(runs.by_id["two"].control.status(), "running");
+        assert_eq!(pause("two", false).unwrap(), false);
+        assert_eq!(pause("one", false).unwrap(), true);
+        runs.stop_all();
+        assert!(pause("one", true).is_err());
     }
 
     #[test]
@@ -841,7 +899,10 @@ mod tests {
                 .unwrap_err()
                 .contains("异步任务")
         );
-        assert_eq!(access(&root, None, None).unwrap()["library"], library("a"));
+        assert_eq!(
+            manager.book.open(&root, None).unwrap().0["library"],
+            library("a")
+        );
         manager.runs.by_id.clear();
         let absent = manager.put(&root, &params).unwrap();
         assert_eq!(absent.get("sharedVersion"), Some(&Value::Null));
@@ -860,13 +921,20 @@ mod tests {
         params["revision"] = absent["revision"].clone();
         params["renameShared"]["expectedVersion"] = Value::Null;
         assert!(manager.put(&root, &params).is_err());
-        assert_eq!(access(&root, None, None).unwrap()["library"], library("b"));
+        assert_eq!(
+            manager.book.open(&root, None).unwrap().0["library"],
+            library("b")
+        );
         params["renameShared"]["expectedVersion"] = json!(1);
         let saved = manager.put(&root, &params).unwrap();
         assert_eq!(saved["sharedVersion"], 2);
         assert_eq!(saved["shared"]["variables"], json!({"c":"42"}));
         assert_eq!(
-            access(&root, saved["revision"].as_str(), None).unwrap()["library"],
+            manager
+                .book
+                .open(&root, saved["revision"].as_str())
+                .unwrap()
+                .0["library"],
             library("c")
         );
         fs::remove_dir_all(dir).unwrap();
@@ -878,15 +946,33 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let root = dunce::canonicalize(&dir).unwrap();
         let lib = json!({"version":1,"items":[{"id":"f","kind":"folder","name":"分类"},{"id":"m","parent":"f","kind":"macro","name":"测试","steps":[]}]});
-        let first = access(&root, Some(""), Some(&lib)).unwrap();
-        assert!(access(&root, Some(""), Some(&lib)).is_err());
+        let mut manager = Manager::default();
+        let first = manager
+            .put(&root, &json!({"library":lib,"revision":""}))
+            .unwrap();
+        assert!(
+            manager
+                .put(&root, &json!({"library":lib,"revision":""}))
+                .is_err()
+        );
         let mut bad = lib.clone();
         bad["items"][0]["parent"] = json!("f");
-        assert!(access(&root, first["revision"].as_str(), Some(&bad)).is_err());
-        assert_eq!(access(&root, None, None).unwrap()["library"], lib);
+        assert!(
+            manager
+                .put(&root, &json!({"library":bad,"revision":first["revision"]}))
+                .is_err()
+        );
+        assert_eq!(manager.book.open(&root, None).unwrap().0["library"], lib);
         let file = root.join("macros/library.json");
         fs::write(&file, b"bad").unwrap();
-        assert!(access(&root, None, Some(&lib)).is_err());
+        assert!(
+            manager
+                .put(
+                    &root,
+                    &json!({"library":lib,"revision":crate::plugins::digest(b"bad")})
+                )
+                .is_err()
+        );
         assert_eq!(fs::read(file).unwrap(), b"bad");
         fs::remove_dir_all(dir).unwrap();
     }

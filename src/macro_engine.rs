@@ -10,6 +10,7 @@ mod debug;
 mod failure;
 mod flow;
 mod marker;
+mod predicate;
 mod repair;
 mod target;
 mod tasks;
@@ -69,13 +70,18 @@ enum Action {
     Flow(Flow),
     Variable(variables::Variable),
     If {
-        left: String,
-        op: Comparison,
-        right: Value,
+        #[serde(flatten)]
+        predicate: predicate::Predicate,
         #[serde(default)]
         then: Vec<Node>,
         #[serde(default, rename = "else")]
         otherwise: Vec<Node>,
+    },
+    While {
+        #[serde(flatten)]
+        predicate: predicate::Predicate,
+        max_iterations: u32,
+        body: Vec<Node>,
     },
 }
 
@@ -95,7 +101,7 @@ struct Call {
     slot: usize,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
 enum Comparison {
     Eq,
@@ -104,24 +110,30 @@ enum Comparison {
     Le,
     Gt,
     Ge,
+    Contains,
+    Matches,
+    Exists,
+    Missing,
 }
 
 impl Comparison {
     fn test(&self, left: &Value, right: &Value) -> Result<bool, String> {
-        let order = match (left.as_i64(), right.as_i64(), left.as_u64(), right.as_u64()) {
-            (Some(a), Some(b), _, _) => Some(a.cmp(&b)),
-            (_, _, Some(a), Some(b)) => Some(a.cmp(&b)),
-            _ => left
-                .as_f64()
-                .zip(right.as_f64())
-                .and_then(|(a, b)| a.partial_cmp(&b)),
-        };
-        let equal = order.map_or(left == right, |o| o.is_eq());
         match self {
-            Self::Eq => Ok(equal),
-            Self::Ne => Ok(!equal),
+            Self::Eq => Ok(rmt_value::equal(left, right)),
+            Self::Ne => Ok(!rmt_value::equal(left, right)),
+            Self::Contains => match (left, right) {
+                (Value::String(text), Value::String(part)) => Ok(text.contains(part)),
+                (Value::Array(items), _) => Ok(items.iter().any(|v| rmt_value::equal(v, right))),
+                _ => Err("包含判断需要两段文本，或一个数组与要查找的元素。".into()),
+            },
+            Self::Matches => {
+                let text = left.as_str().ok_or("正则匹配需要文本。")?;
+                Ok(predicate::pattern(right)?.is_match(text))
+            }
+            Self::Exists | Self::Missing => Ok(matches!(self, Self::Exists)),
             _ => {
-                let order = order.ok_or("大小比较只支持数值，请检查两侧的数据类型。")?;
+                let order = rmt_value::numeric_order(left, right)
+                    .ok_or("大小比较只支持数值，请检查两侧的数据类型。")?;
                 Ok(match self {
                     Self::Lt => order.is_lt(),
                     Self::Le => order.is_le(),
@@ -152,6 +164,17 @@ impl Engine {
         Self::with_parameters(steps, entries, None, "")
     }
     fn with_parameters(
+        steps: &Value,
+        mut entries: Vec<Entry>,
+        parameters: Option<Value>,
+        output: &str,
+    ) -> Result<Self, String> {
+        // Only Detector can supply an event cursor. Filter here rather than
+        // in the registry, which also serves separately declared recorders.
+        entries.retain(|e| e.spec["macro"]["trigger"]["mode"] != "event");
+        Self::compile(steps, entries, parameters, output)
+    }
+    fn compile(
         steps: &Value,
         entries: Vec<Entry>,
         parameters: Option<Value>,
@@ -282,17 +305,34 @@ fn checked_steps(
     Ok(nodes)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Probe {
+    Edge { rising: bool },
+    Event,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Reading {
+    Condition(bool),
+    Event { cursor: String, fired: bool },
+}
+
 // A monitor is exactly one explicitly offered read-only tool. Use the same
 // typed arguments, window resolution, permission checks and cancellation as a
 // normal step, but never open an approval prompt from the sampling loop.
 pub struct Detector {
     engine: Engine,
-    condition: Condition,
+    condition: Option<Condition>,
     pub source: String,
 }
 
 impl Detector {
-    pub fn new(node: &Value, entries: Vec<Entry>) -> Result<Self, String> {
+    pub fn new(
+        node: &Value,
+        entries: Vec<Entry>,
+        probe: Probe,
+        baseline: Option<&(String, Reading)>,
+    ) -> Result<Self, String> {
         if node["kind"] != "tool"
             || !node["failure"].is_null()
             || node["definition"].as_str().is_none_or(str::is_empty)
@@ -301,12 +341,34 @@ impl Detector {
         }
         let mut step = node.clone();
         step["saveAs"] = json!("sample");
-        let engine = Engine::new(&json!([step]), entries)?;
-        let Action::Tool(Call { slot, args, .. }) = &engine.nodes[0].action else {
+        // A monitor has no macro scope, even for shared variable references.
+        bindings(&mut step["args"], &|_| {
+            Err("监测动作只能使用固定参数。".into())
+        })?;
+        if probe == Probe::Event {
+            if !step["args"].is_object() || step["args"].get("cursor").is_some() {
+                return Err("事件游标由工作台管理，请移除 cursor 参数。".into());
+            }
+            step["args"]["cursor"] = json!("");
+        }
+        let mut engine = Engine::compile(&json!([step]), entries, None, "")?;
+        let Action::Tool(Call { slot, args, .. }) = &mut engine.nodes[0].action else {
             return Err("检测动作无效。".into());
         };
         let spec = &engine.entries[*slot].spec;
-        let condition = Condition::from_spec(spec)?;
+        let condition = match probe {
+            Probe::Edge { .. } => Some(Condition::from_spec(spec)?),
+            Probe::Event => {
+                if spec["localOnly"] != true
+                    || spec["macro"]["macro"] != true
+                    || spec["macro"]["trigger"]["mode"] != "event"
+                    || spec["parameters"]["properties"]["cursor"]["type"] != "string"
+                {
+                    return Err("请选择已声明事件和字符串游标的本机只读工具。".into());
+                }
+                None
+            }
+        };
         let mut sources = vec![spec];
         if window_selector(args).is_some() {
             sources.push(&engine.entries[engine.list.ok_or("无法列出窗口。")?].spec);
@@ -324,6 +386,13 @@ impl Detector {
             }
             source.push_str(&format!("{}:{};", item["grantId"], item["connection"]));
         }
+        // Never pass a cursor across a reconnect or permission change.
+        if probe == Probe::Event
+            && let Some((previous, Reading::Event { cursor, .. })) = baseline
+            && *previous == source
+        {
+            args.insert("cursor".into(), json!(cursor));
+        }
         Ok(Self {
             condition,
             source,
@@ -331,10 +400,25 @@ impl Detector {
         })
     }
 
-    pub fn sample(mut self, cancelled: Arc<AtomicBool>) -> Result<bool, String> {
+    pub fn sample(mut self, cancelled: Arc<AtomicBool>) -> Result<Reading, String> {
         self.engine.cancelled = cancelled;
         let (vars, _) = self.engine.execute(|_| true)?;
-        self.condition.matches(lookup(&vars, "sample")?)
+        let result = lookup(&vars, "sample")?;
+        if let Some(condition) = self.condition {
+            return condition.matches(result).map(Reading::Condition);
+        }
+        // No payload, arguments or commands from the plugin enter the macro.
+        let cursor = result["cursor"]
+            .as_str()
+            .filter(|value| !value.is_empty() && value.len() <= 4096)
+            .ok_or("事件工具应返回 1 至 4096 字节的字符串 cursor。")?;
+        let fired = result["fired"]
+            .as_bool()
+            .ok_or("事件工具应返回布尔值 fired。")?;
+        Ok(Reading::Event {
+            cursor: cursor.into(),
+            fired,
+        })
     }
 }
 
@@ -394,7 +478,7 @@ fn checked_window<'a>(
     spec: &Value,
     args: &'a Map<String, Value>,
     list: Option<usize>,
-) -> Result<Option<&'a str>, String> {
+) -> Result<Option<&'a Value>, String> {
     let Some(selector) = window_selector(args) else {
         return Ok(None);
     };
@@ -402,15 +486,15 @@ fn checked_window<'a>(
         spec["group"].as_str(),
         Some("input" | "desktop" | "vision" | "ocr" | "uia")
     ) || spec["parameters"]["properties"]["window_id"].is_null()
-        || selector.as_str().is_none_or(|s| s.trim().is_empty())
     {
         let name = spec["rawName"].as_str().unwrap_or_default();
-        return Err(format!("请检查动作 {name} 的窗口标题。"));
+        return Err(format!("请检查动作 {name} 的窗口条件。"));
     }
+    rmt_window::validate(selector)?;
     if list.is_none() {
         return Err("列出窗口工具不可用，请检查插件和工具授权。".into());
     }
-    Ok(selector.as_str())
+    Ok(Some(selector))
 }
 
 // A bound mode is checked again after variable substitution. Only the built-in
@@ -418,7 +502,7 @@ fn checked_window<'a>(
 fn use_foreground(spec: &Value, args: &Map<String, Value>) -> Result<bool, String> {
     if spec["group"] != "input"
         || spec["plugin"] != "rmt-input"
-        || spec["rawName"] == "screen_mouse"
+        || spec["parameters"]["properties"]["window_id"].is_null()
         || args.contains_key("window_id")
     {
         return Ok(false);
@@ -434,7 +518,11 @@ fn use_foreground(spec: &Value, args: &Map<String, Value>) -> Result<bool, Strin
 
 // Type-check bound fields again after substitution. The service still owns
 // full JSON Schema validation and any domain-specific constraints.
-fn check_values(schema: &Value, args: &Map<String, Value>, unbound: bool) -> Result<(), String> {
+fn check_values(
+    schema: &Value,
+    args: &mut Map<String, Value>,
+    unbound: bool,
+) -> Result<(), String> {
     for (key, value) in args {
         if unbound
             && value.as_object().is_some_and(|m| {
@@ -449,7 +537,18 @@ fn check_values(schema: &Value, args: &Map<String, Value>, unbound: bool) -> Res
             Some("string") => value.is_string(),
             Some("boolean") => value.is_boolean(),
             Some("number") => value.is_number(),
-            Some("integer") => value.is_i64() || value.is_u64(),
+            Some("integer") => {
+                // Calculations can produce 2.0. Integer-only MCP decoders need 2
+                // on the wire. Never round fractions or coerce strings.
+                if value.is_f64()
+                    && let Some(n) = value.as_f64()
+                    && n.fract() == 0.0
+                    && n.abs() <= 9_007_199_254_740_991.0
+                {
+                    *value = Value::from(n as i64);
+                }
+                value.is_i64() || value.is_u64()
+            }
             Some("array") => value.is_array(),
             Some("object") => value.is_object(),
             Some("null") => value.is_null(),
@@ -514,15 +613,33 @@ fn preflight(
                 falls_through = false;
             }
             Action::Variable(variable) => variable.validate(variables)?,
+            Action::While {
+                predicate,
+                max_iterations,
+                body,
+            } => {
+                if !(1..=100_000).contains(max_iterations) {
+                    return Err("变量条件循环的次数上限应为 1 至 100000。".into());
+                }
+                predicate.validate(variables)?;
+                preflight(
+                    body,
+                    entries,
+                    list,
+                    ids,
+                    &mut variables.clone(),
+                    Block {
+                        in_loop: true,
+                        ..block
+                    },
+                )?;
+            }
             Action::If {
-                left,
-                right,
+                predicate,
                 then,
                 otherwise,
-                ..
             } => {
-                check(left)?;
-                bindings(right, &check)?;
+                predicate.validate(variables)?;
                 let mut primary = variables.clone();
                 let mut alternate = variables.clone();
                 let then_reaches = preflight(then, entries, list, ids, &mut primary, block)?;
@@ -609,11 +726,22 @@ impl Call {
             .next()
             .ok_or_else(|| format!("动作 {plugin} / {raw_name} 不可用，请检查插件和工具授权。"))?;
         let spec = &entry.spec;
+        // Even older steps without a fingerprint must opt into any newly
+        // added arguments before the current definition can interpret them.
+        let newer_fields = spec["previousFields"].as_array().is_some_and(|fields| {
+            args.keys()
+                .any(|key| !fields.iter().any(|field| field == key))
+        });
         if candidates.next().is_some()
             || (is_flow && definition.as_deref().is_none_or(str::is_empty))
+            || (newer_fields && definition.as_deref() != spec["definition"].as_str())
             || definition.as_ref().is_some_and(|d| {
                 spec["definition"] != *d
-                    && (args.contains_key("desktop") || spec["previousDefinition"] != *d)
+                    && (args.contains_key("desktop")
+                        || (spec["previousDefinition"] != *d
+                            && !spec["additionalPrevious"]
+                                .as_array()
+                                .is_some_and(|list| list.iter().any(|old| old == d))))
             })
         {
             return Err(format!(
@@ -724,24 +852,6 @@ fn bindings(
     Ok(())
 }
 
-fn select_window(list: &Value, title: &str) -> Result<Value, String> {
-    if list["truncated"] == true {
-        return Err("窗口列表已截断，无法确认标题唯一。请减少打开的窗口后重试。".into());
-    }
-    let mut matches = list["windows"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|w| w["title"] == title);
-    let window = matches
-        .next()
-        .ok_or_else(|| format!("找不到标题完全匹配「{title}」的窗口。"))?;
-    if matches.next().is_some() {
-        return Err(format!("存在多个标题为「{title}」的窗口，已停止操作。"));
-    }
-    Ok(window["window_id"].clone())
-}
-
 struct Run<'a> {
     tasks: Option<&'a crate::macros::tasks::Context>,
     children: &'a calls::Children,
@@ -846,25 +956,46 @@ fn walk(
                 return Ok(Control::Return(output));
             }
             Action::Variable(action) => action.execute(node, variables, dispatch)?,
+            Action::While {
+                predicate, body, ..
+            } => {
+                let mut completed = 0;
+                while predicate.decide(
+                    node,
+                    variables,
+                    debug.as_ref().is_some_and(|clock| clock.debugging),
+                    completed,
+                    dispatch,
+                )? {
+                    let mut local = variables.clone();
+                    let signal = walk(body, children, &mut local, debug.as_deref_mut(), dispatch);
+                    failure::merge_macro(variables, local);
+                    match signal? {
+                        Control::Next | Control::Continue => {}
+                        Control::Break => break,
+                        returned @ Control::Return(_) => return Ok(returned),
+                    }
+                    completed += 1;
+                    // Each test is a real step. A paused edit or another task's
+                    // shared write must be visible before deciding the next turn.
+                    if let Some(clock) = debug.as_deref_mut() {
+                        clock.inspect(node, variables, false, dispatch)?;
+                    }
+                    node.load_shared(variables, dispatch)?;
+                }
+            }
             Action::If {
-                left,
-                op,
-                right,
+                predicate,
                 then,
                 otherwise,
             } => {
-                let mut value = right.clone();
-                let mut arguments = None;
-                let result = bindings(&mut value, &resolve).and_then(|()| {
-                    let lhs = lookup(variables, left)?;
-                    if debug.is_some() {
-                        arguments = Some(debug::preview(&(lhs, op, &value)));
-                    }
-                    op.test(lhs, &value)
-                });
-                let matched = result == Ok(true);
-                dispatch(node, StepData::Branch(result, arguments))?;
-                node.clear_shared(variables);
+                let matched = predicate.decide(
+                    node,
+                    variables,
+                    debug.as_ref().is_some_and(|clock| clock.debugging),
+                    0,
+                    dispatch,
+                )?;
                 let mut branch = variables.clone();
                 let control = walk(
                     if matched { then } else { otherwise },
@@ -932,7 +1063,7 @@ impl Run<'_> {
             match (&node.action, &data) {
                 (_, StepData::Spawn(Ok(args))) => Some(debug::preview(args)),
                 (_, StepData::Task(Ok(id))) => Some(debug::preview(id)),
-                (Action::If { .. }, StepData::Branch(_, args))
+                (Action::If { .. } | Action::While { .. }, StepData::Branch(_, args))
                 | (Action::Variable(_), StepData::Variable(_, args)) => args.clone(),
                 (Action::Flow(_), StepData::Tool(Ok(args))) => {
                     // A controller's private state isn't a user argument.
@@ -996,9 +1127,14 @@ impl Run<'_> {
                         self.stop,
                     )
                 });
-                Ok(tasks::report(step, name, result, !call.save_as.is_empty())?)
+                tasks::report(
+                    step,
+                    name,
+                    result.map_err(Into::into),
+                    !call.save_as.is_empty(),
+                )
             }
-            (Action::Task(task), StepData::Task(id)) => Ok(task.run(self, id, &emit)?),
+            (Action::Task(task), StepData::Task(id)) => task.run(self, id, &emit),
             (Action::Break | Action::Continue, StepData::Jump) => {
                 self.seq += 1;
                 let (name, label) = if matches!(node.action, Action::Break) {
@@ -1026,11 +1162,16 @@ impl Run<'_> {
                 Ok(Value::Null)
             }
             (Action::Variable(action), StepData::Variable(data, _)) => {
-                Ok(action.report(self, data, &emit)?)
+                action.report(self, data, &emit)
             }
-            (Action::If { .. }, StepData::Branch(result, _)) => {
+            (Action::If { .. } | Action::While { .. }, StepData::Branch(result, _)) => {
                 self.seq += 1;
-                let step = Step::new(self.seq, 1, "if", &emit);
+                let name = if matches!(node.action, Action::While { .. }) {
+                    "while"
+                } else {
+                    "if"
+                };
+                let step = Step::new(self.seq, 1, name, &emit);
                 step.show("running", "")?;
                 let matched = match result {
                     Ok(ok) => ok,
@@ -1083,7 +1224,7 @@ impl Run<'_> {
         let spec = &self.entries[call.slot].spec;
         let title = match &actual {
             Ok(args) => match checked_window(spec, args, self.list) {
-                Ok(title) => title.map(str::to_owned),
+                Ok(title) => title.cloned(),
                 Err(error) => {
                     return self.call(call.slot, Err(error), None, timeout_ms, condition, emit);
                 }
@@ -1093,7 +1234,11 @@ impl Run<'_> {
         // A recorded application switch may target a window opened by a
         // preceding action. Refresh before focusing, never retry an input.
         let switching = spec["group"] == "desktop" && spec["rawName"] == "focus_window";
-        if title.is_some() && (self.windows.is_none() || switching) {
+        // A partial match may now refer to a changed title, or be ambiguous.
+        if title
+            .as_ref()
+            .is_some_and(|v| v.is_object() || self.windows.is_none() || switching)
+        {
             self.call(
                 self.list.ok_or("无法列出窗口。")?,
                 Ok(Map::new()),
@@ -1114,7 +1259,7 @@ impl Run<'_> {
         self.call(
             call.slot,
             actual,
-            title.as_deref(),
+            title.as_ref(),
             timeout_ms,
             condition,
             emit,
@@ -1125,15 +1270,18 @@ impl Run<'_> {
         &self,
         entry: &Entry,
         mut actual: Map<String, Value>,
-        title: Option<&str>,
+        title: Option<&Value>,
     ) -> Result<String, String> {
         if let Some(title) = title {
             let list = self.windows.as_ref().ok_or("无法读取窗口列表。")?;
-            actual.insert("window_id".into(), select_window(list, title)?);
+            actual.insert(
+                "window_id".into(),
+                json!(rmt_window::unique_id(list, title)?),
+            );
         } else if use_foreground(&entry.spec, &actual)? {
             actual.insert("window_id".into(), json!(self.tools.foreground_window()?));
         }
-        check_values(&entry.spec["parameters"], &actual, false)?;
+        check_values(&entry.spec["parameters"], &mut actual, false)?;
         serde_json::to_string(&actual).map_err(|_| "工具参数无效。".into())
     }
 
@@ -1141,7 +1289,7 @@ impl Run<'_> {
         &mut self,
         index: usize,
         args: Result<Map<String, Value>, String>,
-        title: Option<&str>,
+        title: Option<&Value>,
         timeout_ms: u64,
         condition: Option<&Condition>,
         report: &dyn Fn(Value) -> bool,
@@ -1156,8 +1304,14 @@ impl Run<'_> {
                 return Err(message.into());
             }
         };
+        // The current call already has its ID. A resize, restore or new
+        // application can invalidate that snapshot even on partial failure.
+        // Re-resolve the next title normally, without replaying any action.
+        if entry.spec["macro"]["refreshWindows"] == true {
+            self.windows = None;
+        }
         let emit = |mut event: Value| {
-            if self.debugging && entry.spec.get("flow").is_none() {
+            if self.debugging && entry.spec.get("flow").is_none() && name != "http_request" {
                 event["step"]["arguments"] = json!(debug::clip(&arguments));
             }
             report(event)
@@ -1175,10 +1329,6 @@ impl Run<'_> {
             })
             .map_err(Fault::fatal)?;
         if reply["ok"] != true {
-            // A repair cannot rebind a retired or revoked catalog entry.
-            if self.repair.is_some() && reply["error"] == crate::mcp::CHANGED {
-                return Err(Fault::fatal(crate::mcp::CHANGED));
-            }
             return Err(Fault::tool(&reply));
         }
         let value = reply["result"].take();
@@ -1212,6 +1362,96 @@ mod tests {
         }
     }
 
+    #[test]
+    fn previous_window_definition_only_accepts_original_title_argument() {
+        let pair = crate::plugins::bundled_tool("desktop", "window_exists")
+            .unwrap()
+            .saved_macro
+            .as_ref()
+            .unwrap();
+        let mut probe = entry("window_exists", |_| panic!("compile only"));
+        probe.spec["definition"] = json!(pair.current);
+        probe.spec["previousDefinition"] = json!(pair.previous);
+        probe.spec["previousFields"] = json!(pair.previous_fields);
+        let compile = |definition: &str, args: Value| {
+            let mut step = action("id", "window_exists", args);
+            step["definition"] = json!(definition);
+            Engine::new(&json!([step]), vec![probe.clone()])
+        };
+        assert!(compile(&pair.previous, json!({"title":"旧标题"})).is_ok());
+        let combined = json!({"title":"旧标题","process":"editor.exe"});
+        assert!(compile(&pair.previous, combined.clone()).is_err());
+        let mut unsigned = action("id", "window_exists", combined.clone());
+        unsigned.as_object_mut().unwrap().remove("definition");
+        assert!(Engine::new(&json!([unsigned]), vec![probe.clone()]).is_err());
+        assert!(compile(&pair.current, combined).is_ok());
+    }
+
+    #[test]
+    fn every_older_control_definition_requires_review_before_matching_a_path() {
+        let pair = crate::plugins::bundled_tool("uia", "find_control")
+            .unwrap()
+            .saved_macro
+            .as_ref()
+            .unwrap();
+        let mut probe = entry("find_control", |_| panic!("compile only"));
+        probe.spec["definition"] = json!(pair.current);
+        probe.spec["previousDefinition"] = json!(pair.previous);
+        probe.spec["additionalPrevious"] = json!(pair.additional_previous);
+        probe.spec["previousFields"] = json!(pair.previous_fields);
+        let compile = |definition: Option<&str>, path: bool| {
+            let mut step = action("id", "find_control", json!({"name":"保存"}));
+            if let Some(value) = definition {
+                step["definition"] = json!(value);
+            } else {
+                step.as_object_mut().unwrap().remove("definition");
+            }
+            if path {
+                step["args"]["ancestors"] = json!([{"automation_id":"bar"}]);
+            }
+            Engine::new(&json!([step]), vec![probe.clone()])
+        };
+        for previous in [None, Some(pair.previous.as_str())]
+            .into_iter()
+            .chain(pair.additional_previous.iter().map(|v| Some(v.as_str())))
+        {
+            assert!(compile(previous, false).is_ok());
+            assert!(compile(previous, true).is_err());
+        }
+        assert!(compile(Some(&pair.current), true).is_ok());
+        assert!(compile(Some("unknown"), false).is_err());
+    }
+
+    #[test]
+    fn saved_macro_alias_keeps_current_parameters_and_grants() {
+        let pair = crate::plugins::bundled_tool("files", "write_file")
+            .unwrap()
+            .saved_macro
+            .as_ref()
+            .unwrap();
+        let mut writer = entry("write_file", |_| panic!("compile only"));
+        writer.spec = json!({"name":"write_file","plugin":"rmt-files","server":"files","group":"files",
+            "rawName":"write_file","definition":pair.current,"previousDefinition":pair.previous,
+            "approval":true,"parameters":{"type":"object","required":["path","content"],
+                "properties":{"path":{"type":"string"},"content":{"type":"string","default":""}},
+                "additionalProperties":false}});
+        let step = json!({"kind":"tool","id":"write","plugin":"rmt-files","server":"files",
+            "rawName":"write_file","definition":pair.previous,"args":{"path":"example.txt","content":""}});
+        let compile =
+            |step: &Value, writer: &Entry| Engine::new(&json!([step]), vec![writer.clone()]);
+        let engine = compile(&step, &writer).unwrap();
+        assert_eq!(engine.entries[0].spec["definition"], pair.current);
+        assert_eq!(engine.entries[0].spec["approval"], true);
+        let mut unknown = step.clone();
+        unknown["definition"] = json!("unknown");
+        assert!(compile(&unknown, &writer).is_err());
+        let mut missing = step.clone();
+        missing["args"].as_object_mut().unwrap().remove("content");
+        assert!(compile(&missing, &writer).is_err());
+        writer.spec["blocked"] = json!(true);
+        assert!(compile(&step, &writer).is_err());
+    }
+
     fn controller(f: impl Fn(Value) -> Value + Send + Sync + 'static) -> Entry {
         let mut e = entry("decide", move |mut args| {
             assert_eq!(args.len(), 1);
@@ -1228,6 +1468,129 @@ mod tests {
         node["kind"] = json!("flow");
         node["branches"] = json!({"body":body});
         node
+    }
+
+    fn each_controller(f: impl Fn(Value) -> Value + Send + Sync + 'static) -> Entry {
+        let mut driver = controller(f);
+        driver.spec["flow"]["loop"] = json!(true);
+        driver.spec["flow"]["each"] = json!(true);
+        driver
+    }
+
+    #[test]
+    fn integral_calculations_can_bind_integer_inputs_without_truncation() {
+        let mut source = action("calc", "calc", json!({}));
+        source["saveAs"] = json!("result");
+        let target = action("read", "read", json!({"index":{"$var":"result.value"}}));
+        for value in [
+            json!(2.0),
+            json!(2.5),
+            json!("2"),
+            json!(9007199254740992.0),
+        ] {
+            let accepted = value == json!(2.0);
+            let calc = entry("calc", move |_| json!({"value":value}));
+            let mut read = entry("read", move |args| {
+                assert!(accepted);
+                assert_eq!(args["index"].as_u64(), Some(2));
+                Value::Null
+            });
+            read.spec["parameters"]["properties"]["index"] = json!({"type":"integer"});
+            let result = Engine::new(&json!([source, target]), vec![calc, read])
+                .unwrap()
+                .run(|_| true);
+            assert_eq!(result.is_ok(), accepted);
+        }
+    }
+
+    #[test]
+    fn each_calls_once_and_keeps_local_items_and_macro_writes_separate() {
+        let calls = Arc::new(AtomicUsize::default());
+        let seen = calls.clone();
+        let driver = each_controller(move |ctx| {
+            assert_eq!(ctx, json!({"state":null,"previous":null,"result":null}));
+            assert_eq!(seen.fetch_add(1, Ordering::SeqCst), 0);
+            json!({"op":"each","branch":"body","items":[1,2,3]})
+        });
+        let mut node = flow_node(
+            "each",
+            json!([
+                {"id":"skip","kind":"if","left":"本轮.index","op":"eq","right":2,
+                    "then":[{"id":"next","kind":"continue"}],"else":[]},
+                {"id":"add","kind":"variable","scope":"macro","name":"sum","op":"add","value":{"$var":"本轮.item"}},
+                {"id":"size","kind":"variable","scope":"macro","name":"size","op":"set","value":{"$var":"本轮.count"}}
+            ]),
+        );
+        node["itemAs"] = json!("本轮");
+        node["saveAs"] = json!("count");
+        let (vars, _) = Engine::new(&json!([node]), vec![driver])
+            .unwrap()
+            .execute(|_| true)
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*vars["宏.sum"], 4);
+        assert_eq!(*vars["宏.size"], 3);
+        assert_eq!(*vars["count"], 3);
+        assert!(!vars.contains_key("本轮"));
+    }
+
+    #[test]
+    fn each_distinguishes_empty_break_and_typed_return() {
+        for (items, expected) in [(json!([]), json!(0)), (json!([null, 1]), Value::Null)] {
+            let driver =
+                each_controller(move |_| json!({"op":"each","branch":"body","items":items}));
+            let mut node = flow_node("each", json!([{"id":"exit","kind":"break"}]));
+            node["saveAs"] = json!("count");
+            let (vars, _) = Engine::new(&json!([node]), vec![driver])
+                .unwrap()
+                .execute(|_| true)
+                .unwrap();
+            assert_eq!(*vars["count"], expected);
+        }
+        let driver =
+            each_controller(|_| json!({"op":"each","branch":"body","items":[{"x":[null,true]},2]}));
+        let mut node = flow_node(
+            "each",
+            json!([{"id":"first","kind":"return","value":{"$var":"当前.item"}}]),
+        );
+        node["itemAs"] = json!("当前");
+        let returned = Engine::new(&json!([node]), vec![driver])
+            .unwrap()
+            .run(|_| true)
+            .unwrap();
+        assert_eq!(returned, Some(json!({"x":[null,true]})));
+    }
+
+    #[test]
+    fn each_requires_a_declared_loop_and_a_bounded_array() {
+        let mut node = flow_node("each", json!([]));
+        let steps = json!([node]);
+        let undeclared = controller(|_| json!({"op":"each","branch":"body","items":[]}));
+        assert!(
+            Engine::new(&steps, vec![undeclared])
+                .unwrap()
+                .run(|_| true)
+                .is_err()
+        );
+        for reply in [
+            json!({"op":"run","branch":"body"}),
+            json!({"op":"each","branch":"unknown","items":[]}),
+            json!({"op":"each","branch":"body","items":null}),
+            json!({"op":"each","branch":"body","items":vec![0;4097]}),
+        ] {
+            let driver = each_controller(move |_| reply.clone());
+            assert!(
+                Engine::new(&steps, vec![driver])
+                    .unwrap()
+                    .run(|_| true)
+                    .is_err()
+            );
+        }
+        let mut invalid = each_controller(|_| panic!());
+        invalid.spec["flow"]["loop"] = json!(false);
+        assert!(Engine::new(&steps, vec![invalid]).is_err());
+        node["feedback"] = json!({"body":"宏.x"});
+        assert!(Engine::new(&json!([node]), vec![each_controller(|_| panic!())]).is_err());
     }
 
     #[test]
@@ -1392,7 +1755,7 @@ mod tests {
         control.spec["parameters"]["properties"] = json!({"window_id":{"type":"string"}});
         control.invoke = Arc::new(|args, _| {
             assert_eq!(args["window_id"], "new");
-            Err(crate::mcp::CHANGED.into())
+            Err(crate::mcp::CallError::Changed)
         });
         let step = action(
             "a",
@@ -1415,6 +1778,51 @@ mod tests {
             .unwrap_err();
         assert_eq!(polls.load(Ordering::SeqCst), 2);
         assert_eq!(error, crate::mcp::CHANGED);
+    }
+
+    #[test]
+    fn unattended_revocation_cannot_be_retried_ignored_or_caught() {
+        let mut node = action("compute", "calc", json!({}));
+        node["failure"] = json!({"ignore":true,"retries":2,"delayMs":0});
+        let calls = Arc::new(AtomicUsize::default());
+        let observed = calls.clone();
+        let mut tool = entry("calc", |_| unreachable!());
+        tool.invoke = Arc::new(move |_, _| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            Err(crate::mcp::CallError::Changed)
+        });
+        let steps = json!([{"id":"try","kind":"try","body":[node],
+            "catch":[action("caught","calc",json!({}))],"finally":[action("finally","calc",json!({}))]},
+            {"kind":"return","id":"next","value":42}]);
+        let err = Engine::new(&steps, vec![tool])
+            .unwrap()
+            .run(|_| true)
+            .unwrap_err();
+        assert_eq!(err, crate::mcp::CHANGED);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn macro_timeout_comes_from_the_error_kind_and_not_the_display_text() {
+        for timeout in [true, false] {
+            let mut tool = entry("calc", |_| unreachable!());
+            tool.invoke = Arc::new(move |_, _| {
+                Err(if timeout {
+                    crate::mcp::CallError::Timeout("deadline".into())
+                } else {
+                    crate::mcp::CallError::Execution("等待共享变量「x」超时。".into())
+                })
+            });
+            let steps = json!([{"id":"guard","kind":"try","body":[action("c","calc",json!({}))],
+                "catch":[{"kind":"return","id":"ret","value":{"$var":"错误.timeout"}}],"finally":[]}]);
+            assert_eq!(
+                Engine::new(&steps, vec![tool])
+                    .unwrap()
+                    .run(|_| true)
+                    .unwrap(),
+                Some(json!(timeout))
+            );
+        }
     }
 
     #[test]
@@ -1819,6 +2227,7 @@ mod tests {
     #[test]
     fn only_declared_read_only_authorized_detectors_are_sampled() {
         let node = action("t", "detect", json!({}));
+        let probe = Probe::Edge { rising: true };
         let detector = |value: Value| {
             let mut e = entry("detect", move |_| value.clone());
             e.spec["readOnly"] = json!(true);
@@ -1826,12 +2235,12 @@ mod tests {
             e
         };
         let run = |value| {
-            Detector::new(&node, vec![detector(value)])
+            Detector::new(&node, vec![detector(value)], probe, None)
                 .unwrap()
                 .sample(Arc::default())
         };
-        assert_eq!(run(json!({"found":true})), Ok(true));
-        assert_eq!(run(json!({"found":false})), Ok(false));
+        assert_eq!(run(json!({"found":true})), Ok(Reading::Condition(true)));
+        assert_eq!(run(json!({"found":false})), Ok(Reading::Condition(false)));
         assert!(run(json!({"found":"false"})).is_err());
         assert!(run(json!({})).is_err());
         for (field, value) in [
@@ -1843,14 +2252,118 @@ mod tests {
         ] {
             let mut e = detector(json!({}));
             e.spec[field] = value;
-            assert!(Detector::new(&node, vec![e]).is_err());
+            assert!(Detector::new(&node, vec![e], probe, None).is_err());
         }
         let mut invalid = node.clone();
         invalid["kind"] = json!("if");
-        assert!(Detector::new(&invalid, vec![]).is_err());
+        assert!(Detector::new(&invalid, vec![], probe, None).is_err());
         let mut bound = node;
         bound["args"] = json!({"path":{"$var":"earlier"}});
-        assert!(Detector::new(&bound, vec![detector(json!({}))]).is_err());
+        assert!(Detector::new(&bound, vec![detector(json!({}))], probe, None).is_err());
+    }
+
+    fn event_tool(expected: &'static str, reply: Value) -> Entry {
+        let mut e = entry("events", move |args| {
+            assert_eq!(json!(args), json!({"cursor":expected,"topic":"demo"}));
+            reply.clone()
+        });
+        e.spec["macro"] = json!({"macro":true,"macroOnly":true,"trigger":{"mode":"event"}});
+        e.spec["readOnly"] = json!(true);
+        e.spec["localOnly"] = json!(true);
+        e.spec["connection"] = json!(1);
+        e.spec["grantId"] = json!("approved");
+        e.spec["parameters"] = json!({"type":"object","additionalProperties":false,
+            "properties":{"cursor":{"type":"string"},"topic":{"type":"string"}},
+            "required":["cursor","topic"]});
+        e
+    }
+
+    #[test]
+    fn event_sources_cannot_be_run_as_steps_with_a_forged_cursor() {
+        let forged = action("t", "events", json!({"topic":"demo","cursor":"forged"}));
+        let e = event_tool("forged", json!({"cursor":"next","fired":true}));
+        assert!(Engine::new(&json!([forged]), vec![e]).is_err());
+    }
+
+    #[test]
+    fn event_cursor_is_opaque_and_scoped_to_one_connection_and_grant() {
+        let node = action("t", "events", json!({"topic":"demo"}));
+        let reply = json!({"cursor":"a/1","fired":true,"args":{"topic":"ignored"},"steps":[{}]});
+        let detector = Detector::new(
+            &node,
+            vec![event_tool("", reply.clone())],
+            Probe::Event,
+            None,
+        )
+        .unwrap();
+        let source = detector.source.clone();
+        let first = detector.sample(Arc::default()).unwrap();
+        assert_eq!(
+            first,
+            Reading::Event {
+                cursor: "a/1".into(),
+                fired: true
+            }
+        );
+        let baseline = (source, first);
+        for (field, value, expected) in [
+            ("connection", json!(1), "a/1"),
+            ("connection", json!(2), ""),
+            ("grantId", json!("reapproved"), ""),
+        ] {
+            let mut e = event_tool(expected, reply.clone());
+            e.spec[field] = value;
+            let detector = Detector::new(&node, vec![e], Probe::Event, Some(&baseline)).unwrap();
+            assert_eq!(detector.sample(Arc::default()).unwrap(), baseline.1);
+        }
+        assert_eq!(node["args"], json!({"topic":"demo"}));
+    }
+
+    #[test]
+    fn event_probe_rejects_unsafe_tools_bindings_and_malformed_responses() {
+        let node = action("t", "events", json!({"topic":"demo"}));
+        let tool = || event_tool("", json!({"cursor":"x","fired":false}));
+        for (field, value) in [
+            ("readOnly", json!(false)),
+            ("localOnly", json!(false)),
+            ("approval", json!(true)),
+            ("blocked", json!(true)),
+            ("confirm", json!("question")),
+            ("definition", json!("changed")),
+            ("macro", json!({"macro":true,"trigger":{"mode":"poll"}})),
+            ("macro", json!({"trigger":{"mode":"event"}})),
+            ("flow", json!({})),
+        ] {
+            let mut e = tool();
+            e.spec[field] = value;
+            assert!(
+                Detector::new(&node, vec![e], Probe::Event, None).is_err(),
+                "{field}"
+            );
+        }
+        let mut e = tool();
+        e.spec["parameters"]["properties"]["cursor"]["type"] = json!("integer");
+        assert!(Detector::new(&node, vec![e], Probe::Event, None).is_err());
+        for args in [
+            json!({"topic":"demo","cursor":""}),
+            json!({"topic":{"$var":"共享.路径"}}),
+            json!({}),
+        ] {
+            let forged = action("t", "events", args);
+            assert!(Detector::new(&forged, vec![tool()], Probe::Event, None).is_err());
+        }
+        for reply in [
+            json!({"text":"{\"cursor\":\"x\",\"fired\":true}"}),
+            json!({"cursor":"","fired":true}),
+            json!({"cursor":"字".repeat(1366),"fired":true}),
+            json!({"cursor":42,"fired":true}),
+            json!({"cursor":"x","fired":"true"}),
+            json!({"cursor":"x"}),
+        ] {
+            let detector =
+                Detector::new(&node, vec![event_tool("", reply)], Probe::Event, None).unwrap();
+            assert!(detector.sample(Arc::default()).is_err());
+        }
     }
 
     #[test]
@@ -2067,13 +2580,88 @@ mod tests {
         assert!(
             start(vec![read("external"), listing(false, false)])
                 .unwrap_err()
-                .contains("窗口标题")
+                .contains("窗口条件")
         );
         assert!(
             start(vec![read("uia"), listing(true, false)])
                 .unwrap_err()
                 .contains("授权")
         );
+    }
+
+    #[test]
+    fn combined_window_selectors_refresh_and_abort_before_ambiguous_input() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = count.clone();
+        let mut listing = entry("list_windows", move |_| {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            let mut rows = vec![
+                json!({"title":format!("文档 {n}"),"process":"Editor.exe","class":"Main","window_id":format!("id-{n}")}),
+                json!({"title":"文档 0","process":"Other.exe","class":"Main","window_id":"other"}),
+            ];
+            if n == 2 {
+                rows.push(json!({"title":"文档 3","process":"Editor.exe","class":"Main","window_id":"duplicate"}));
+            }
+            json!({"windows":rows,"truncated":false})
+        });
+        listing.spec["group"] = json!("desktop");
+        let seen = Arc::new(AtomicUsize::new(0));
+        let hits = seen.clone();
+        let mut tool = entry("get_window_info", move |args| {
+            let n = hits.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(args["window_id"], format!("id-{n}"));
+            json!({})
+        });
+        tool.spec["group"] = json!("desktop");
+        tool.spec["parameters"] = json!({"properties":{"window_id":{"type":"string"}}});
+        let args = json!({"window_id":{"$window":{"titleContains":"文档","class":"Main","process":"editor.exe"}}});
+        let steps = json!([
+            action("a", "get_window_info", args.clone()),
+            action("b", "get_window_info", args.clone()),
+            action("c", "get_window_info", args)
+        ]);
+        let message = Engine::new(&steps, vec![listing, tool])
+            .unwrap()
+            .run(|_| true)
+            .unwrap_err();
+        assert!(message.contains("多个"), "{message}");
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_catalog_hint_expires_the_window_list_only_for_the_next_selection() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let mut listing = entry("list_windows", move |_| {
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            json!({"windows":[{"title":"表单","window_id":format!("id-{n}")}],"truncated":false})
+        });
+        listing.spec["group"] = json!("desktop");
+        let mut resize = entry("maximize_window", |args| {
+            assert_eq!(args["window_id"], "id-0");
+            json!({})
+        });
+        resize.spec["macro"] = json!({"refreshWindows":true});
+        let mut read = entry("get_window_info", |args| {
+            assert_eq!(args["window_id"], "id-1");
+            json!({})
+        });
+        for tool in [&mut resize, &mut read] {
+            tool.spec["group"] = json!("desktop");
+            tool.spec["parameters"]["properties"] = json!({"window_id":{"type":"string"}});
+        }
+        let args = json!({"window_id":{"$window":"表单"}});
+        let steps = json!([
+            action("a", "maximize_window", args.clone()),
+            action("b", "get_window_info", args.clone()),
+            action("c", "get_window_info", args)
+        ]);
+        Engine::new(&steps, vec![listing, resize, read])
+            .unwrap()
+            .run(|_| true)
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -2128,7 +2716,7 @@ mod tests {
             json!({"windows":[{"title":"测试窗口"},{"title":"测试窗口"}]}),
             json!({"windows":[{"title":"测试窗口"}],"truncated":true}),
         ] {
-            assert!(select_window(&windows, "测试窗口").is_err());
+            assert!(rmt_window::unique_id(&windows, &json!("测试窗口")).is_err());
         }
     }
 

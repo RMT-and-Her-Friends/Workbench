@@ -1,11 +1,13 @@
 import {h} from '../dom.js'
 import {role,notify,detail} from '../ai/controls.js'
 import {request} from '../protocol.js'
-import {dialog,button,branches,isLoop,stepTitle,describe} from './steps.js'
+import {dialog,button,branches,isLoop,stepTitle,describe,contributions} from './steps.js'
+import {packageTools} from './package-ui.js'
+import {planLegacy} from './legacy-import.js'
 import {editAction,definitionIssue} from './action.js'
 import {parseLiteral} from './fields.js'
 import {exportAction,importAction,extractAction} from './action-compose.js'
-import {findCalls,planEdit} from './action-links.js'
+import {findCalls,planEdit,walkSteps} from './action-links.js'
 
 function preview(title,label,submit,...content){
   const error=h('p','ma-warning')
@@ -20,15 +22,16 @@ function preview(title,label,submit,...content){
         const output=h('input')
         output.readOnly=true
         output.value=result
-        output.ariaLabel='动作包路径'
+        const pack=result.endsWith('.macro.json')?'宏包':'动作包'
+        output.ariaLabel=pack+'路径'
         output.onfocus=()=>output.select()
-        d.querySelector('h2').textContent='已导出动作包'
+        d.querySelector('h2').textContent='已导出'+pack
         d.querySelector('.ma-preview').replaceChildren(h('p','','分享前请检查文件内容。'),output,
           h('div','ma-buttons',button('action-done','完成',()=>d.close())))
         d.inert=false
         output.select()
       }else d.close()
-    }catch(e){error.textContent=e.message||detail(e)}
+    }catch(e){error.textContent=e.detail||e.message||detail(e)}
     finally{d.inert=false;ok.disabled=false}
   })
   ok.className='primary'
@@ -48,6 +51,110 @@ function summary(items){
   return list
 }
 
+async function legacyFile(file){
+  if(!file.size||file.size>32*1024*1024)throw new Error('请选择不超过 32 MiB 的非空旧配置。')
+  const reader=new FileReader()
+  const data=await new Promise((resolve,reject)=>{
+    reader.onload=()=>resolve(reader.result.slice(reader.result.indexOf(',')+1))
+    reader.onerror=()=>reject(new Error('无法读取选中的旧配置。'))
+    reader.readAsDataURL(file)
+  })
+  return request('macro.decodeLegacy',{data})
+}
+
+async function sharedNames(){
+  const {versions}=await request('macro.shared',{op:'versions'})
+  return Object.keys(versions)
+}
+
+function previewLegacy(plan,items,submit,triggerName){
+  const list=h('div','ma-selection ma-legacy')
+  const conflicts=h('div','ma-selection')
+  const bindingHint=h('p','ma-warning','同名共享变量默认只在导入的宏中改名。勾选「共用原名」后，运行这些宏可能读取、覆盖或删除已有值。')
+  const info=h('p')
+  const targets=new Map(plan.entries.map(e=>[e.item.id,e.path]))
+  const ids=new Set(targets.keys())
+  const boxes=[],detailsViews=[]
+  const chooseAll=button('legacy-all','全选',()=>choose(true))
+  const clear=button('legacy-none','清空',()=>choose(false))
+  const head=h('div','ma-legacy-head',info,chooseAll,clear)
+  for(const {item,path,review,warnings} of plan.entries){
+    const box=h('input')
+    box.type='checkbox'
+    box.dataset.role='legacy-select'
+    box.checked=true
+    box.onchange=()=>{
+      if(box.checked)ids.add(item.id)
+      else ids.delete(item.id)
+      update()
+    }
+    boxes.push([item.id,box])
+    const status=review?'待核对 · 已禁用':item.triggers?.length?item.triggers.map(triggerName).join('、')+' · 已关闭':'可导入'
+    const label=h('label','',box,h('bdi','',path),h('small',review?'ma-warning':'',status))
+    const details=h('details','',h('summary','','查看步骤'+(warnings.length?' · '+warnings.length+' 条提示':'')))
+    const render=()=>{
+      if(!details.open)return
+      details.replaceChildren(details.firstChild)
+      for(const text of warnings)details.append(h('p','ma-warning',text))
+      walkSteps(item.steps,(node,order,disabled)=>{
+        const text=[order,stepTitle(node),describe(node,targets)].filter(Boolean).join(' · ')
+        details.append(h('p',disabled?'ma-disabled':'',text))
+      })
+    }
+    details.ontoggle=render
+    detailsViews.push(render)
+    list.append(h('section','',label,details))
+  }
+  const warnings=plan.warnings.length?h('details','ma-warning',h('summary','','配置提示 · '+plan.warnings.length),
+    ...plan.warnings.map(text=>h('p','',text))):null
+  const ok=preview('导入旧版配置','导入',async()=>{
+    const names=await sharedNames()
+    if(plan.recheck(items(),names)){
+      update()
+      for(const render of detailsViews)render()
+      throw new Error('共享变量名称已变化，已更新预览。请核对后再次导入。')
+    }
+    return submit(plan.selection(ids))
+  },
+    h('p','','将新建文件夹「'+plan.root.name+'」，自动带入引用的子宏。所有触发器默认关闭。不能完整转换的宏和依赖它们的宏会整组禁用，请核对后再启用。'),
+    warnings,head,list,bindingHint,conflicts)
+  function choose(all){
+    ids.clear()
+    for(const [id,box] of boxes){
+      box.checked=all
+      if(all)ids.add(id)
+    }
+    update()
+  }
+  function update(){
+    const chosen=plan.selection(ids)
+    const selected=new Set(chosen.macros.map(m=>m.id))
+    for(const [id,box] of boxes)box.indeterminate=!box.checked&&selected.has(id)
+    info.textContent='已选 '+ids.size+' / '+plan.entries.length+
+      (selected.size>ids.size?' · 另含 '+(selected.size-ids.size)+' 个子宏':'')
+    ok.disabled=!selected.size
+    ok.textContent='导入 '+selected.size+' 个宏'
+    conflicts.replaceChildren()
+    bindingHint.hidden=conflicts.hidden=!chosen.conflicts.length
+    for(const {name,alternative,shared,kinds} of chosen.conflicts){
+      const box=h('input'),mapping=h('bdi')
+      box.type='checkbox'
+      box.dataset.role='legacy-share'
+      box.checked=shared
+      const describeName=()=>{mapping.textContent=box.checked?name:name+' → '+alternative}
+      describeName()
+      box.onchange=()=>{
+        plan.share(name,box.checked)
+        describeName()
+        for(const render of detailsViews)render()
+      }
+      const usage=kinds.map(k=>({read:'读取',write:'写入',delete:'删除'})[k]).join('、')
+      conflicts.append(h('label','',box,h('small','','共用原名'),mapping,h('small','',usage)))
+    }
+  }
+  update()
+}
+
 function confirmImpact(plan){
   return new Promise(resolve=>{
     let accepted=false
@@ -64,7 +171,9 @@ function confirmImpact(plan){
   })
 }
 
-export function actionLibrary({items,uuid,pickers,select,reveal,commit,path,triggerName}){
+export function actionLibrary({items,uuid,pickers,select,reveal,commit,path,triggerName,snapshot,appendPackage}){
+  const packages=packageTools({items,uuid,preview,sharedNames,snapshot,appendPackage})
+  role('macro-export-all').onclick=()=>packages.exportPackage(null)
   function references(item){
     const calls=findCalls(items(),item)
     const count=new Set(calls.map(c=>c.owner)).size
@@ -114,24 +223,43 @@ export function actionLibrary({items,uuid,pickers,select,reveal,commit,path,trig
 
   const file=role('macro-bundle')
   role('macro-import').onclick=()=>file.click()
+  async function append(action,added){
+    if(!await commit(action,()=>{
+      const start=items().push(...added)-added.length
+      return ()=>items().splice(start,added.length)
+    }))return false
+    select(action,true)
+    return true
+  }
   file.onchange=async()=>{
     const source=file.files[0]
     file.value=''
     if(!source)return
     try{
+      if(/\.(rmt|ini|toml)$/i.test(source.name)){
+        const message=h('p','','正在本机检查配置和子宏引用…')
+        const progress=dialog('读取旧版配置',message)
+        progress.oncancel=null
+        let data,names
+        try{
+          data=await legacyFile(source)
+          names=await sharedNames()
+          if(!progress.open||!message.isConnected)return
+        }finally{if(message.isConnected)progress.close()}
+        const tools=contributions().filter(s=>s.group!=='external'&&!s.blocked)
+        const plan=planLegacy({data,filename:source.name,items:items(),uuid,tools,sharedNames:names})
+        previewLegacy(plan,items,({macros,items:added})=>append(macros[0],added),triggerName)
+        return
+      }
+      if(source.size>32*1024*1024)throw new Error('请选择不超过 32 MiB 的宏包或动作包。')
       const {value:data,error}=parseLiteral((await source.text()).replace(/^\uFEFF/,''),'json')
-      if(error)throw new Error('无法读取动作包。'+error)
+      if(error)throw new Error('无法读取宏包或动作包。'+error)
+      if(data?.format==='rmt-workbench-library')return await packages.open(data)
       const {action,items:added}=importAction({data,items:items(),uuid})
       const list=summary(added)
-      preview('导入自定义动作','导入',async()=>{
-        if(!await commit(action,()=>{
-          const start=items().push(...added)-added.length
-          return ()=>items().splice(start,added.length)
-        }))return false
-        select(action,true)
-        return true
-      },list,h('p','','将作为新宏添加到宏库，不覆盖已有内容。不会导入触发器或自动运行。请在运行前检查步骤及所需插件。'))
-    }catch(e){notify(e.message||detail(e))}
+      preview('导入自定义动作','导入',()=>append(action,added),list,
+        h('p','','将作为新宏添加到宏库，不覆盖已有内容。不会导入触发器或自动运行。请在运行前检查步骤及所需插件。'))
+    }catch(e){notify(e.detail||e.message||detail(e))}
   }
 
   function extract(item,selection){
@@ -201,5 +329,5 @@ export function actionLibrary({items,uuid,pickers,select,reveal,commit,path,trig
     update()
     name.select()
   }
-  return {configure,extract,exportBundle,references}
+  return {configure,extract,exportBundle,references,exportPackage:packages.exportPackage}
 }

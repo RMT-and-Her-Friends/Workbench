@@ -111,9 +111,13 @@ impl Action {
                     collect(&v.expected, &mut names);
                 }
             }
-            Action::If { left, right, .. } => {
-                collect_path(left, &mut names);
-                collect(right, &mut names);
+            Action::If { predicate, .. } | Action::While { predicate, .. } => {
+                for term in predicate.terms() {
+                    collect_path(&term.left, &mut names);
+                    if !term.unary() {
+                        collect(&term.right, &mut names);
+                    }
+                }
             }
             Action::Flow(flow) => {
                 flow.call.args.values().for_each(|v| collect(v, &mut names));
@@ -330,14 +334,15 @@ impl Variable {
         run: &mut Run<'_>,
         data: Result<Operands, String>,
         emit: &dyn Fn(Value) -> bool,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, super::Fault> {
         run.seq += 1;
         let step = Step::new(run.seq, 1, "variable", emit);
         step.show("running", &self.path())?;
-        let result = data.and_then(|args| {
+        let result = data.map_err(super::Fault::from).and_then(|args| {
             run.tools.check()?;
             if self.scope == Scope::Shared {
-                run.shared.execute(self, args, run.stop)
+                run.shared
+                    .execute(self, args, run.stop, || run.tools.checked_now())
             } else {
                 Ok(args.value)
             }
@@ -356,7 +361,7 @@ impl Variable {
                 })
             }
             Err(message) => {
-                step.show("error", &message)?;
+                step.show("error", &message.message)?;
                 Err(message)
             }
         }
@@ -428,40 +433,67 @@ impl Shared {
         variable: &Variable,
         args: Operands,
         stop: &AtomicBool,
-    ) -> Result<Value, String> {
-        let mut state = self.state.lock().map_err(|_| BUSY)?;
+        now: impl Fn() -> Result<Instant, String>,
+    ) -> Result<Value, super::Fault> {
         let key = &variable.name;
         if variable.op == Op::Wait {
             let timeout = Duration::from_millis(variable.timeout_ms.unwrap_or(10000));
-            let start = Instant::now();
+            let start = now()?;
             loop {
-                if stop.load(Ordering::Acquire) {
-                    return Err("已取消".into());
-                }
-                let left = timeout.saturating_sub(start.elapsed());
+                // A paused reader must not block writers in other runs.
+                let elapsed = now()?.duration_since(start);
+                let state = self.state.lock().map_err(|_| BUSY)?;
+                let left = timeout.saturating_sub(elapsed);
                 if left.is_zero() {
-                    return Err(format!("等待共享变量「{key}」超时。"));
+                    return Err(super::Fault::timeout(format!(
+                        "等待共享变量「{key}」超时。"
+                    )));
                 }
                 if let Some(value) = state.values.get(key)
                     && Comparison::Eq.test(value, &args.value)?
                 {
                     return Ok(value.as_ref().clone());
                 }
-                (state, _) = self
-                    .changed
-                    .wait_timeout(state, left.min(Duration::from_millis(30)))
-                    .map_err(|_| BUSY)?;
+                drop(
+                    self.changed
+                        .wait_timeout(state, left.min(Duration::from_millis(30)))
+                        .map_err(|_| BUSY)?,
+                );
             }
         }
+        let mut state = self.state.lock().map_err(|_| BUSY)?;
         if stop.load(Ordering::Acquire) {
             return Err("已取消".into());
         }
         self.change(&mut state, key, variable.op, args)
+            .map_err(Into::into)
     }
 
     fn snapshot(&self) -> Result<Value, String> {
         let state = self.state.lock().map_err(|_| BUSY)?.clone();
         Ok(state.into_snapshot())
+    }
+
+    // A background run may have created a shared value since import preview.
+    // Never let an imported step acquire that value by accident.
+    pub(crate) fn with_unused<T>(
+        &self,
+        names: &Value,
+        save: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let keys = names.as_array().ok_or("宏包共享变量无效。")?;
+        if keys.is_empty() {
+            return save();
+        }
+        let state = self.state.lock().map_err(|_| BUSY)?;
+        for key in keys {
+            let name = key.as_str().ok_or("宏包共享变量名无效。")?;
+            check_name(name)?;
+            if state.values.contains_key(name) {
+                return Err("共享变量名称已变化，请重新打开宏包核对预览。".into());
+            }
+        }
+        save()
     }
 
     pub(crate) fn rename_with(
@@ -564,6 +596,29 @@ mod tests {
         let mut engine = Engine::new(&steps, vec![])?;
         engine.shared = shared.clone();
         engine.execute(|_| true).map(|(vars, _)| vars)
+    }
+
+    #[test]
+    fn nested_numbers_agree_for_conditions_wait_and_compare_set() {
+        let store = Arc::new(Shared::default());
+        let original = json!({"rows":[{"n":2.0}]});
+        let expected = json!({"rows":[{"n":2}]});
+        assert!(
+            Comparison::Contains
+                .test(&json!([original]), &expected)
+                .unwrap()
+        );
+        assert!(!Comparison::Ne.test(&original, &expected).unwrap());
+        let mut wait = action("wait", "shared", "a", "wait", expected.clone());
+        wait["timeoutMs"] = json!(500);
+        let mut cas = action("claim", "shared", "a", "compareSet", json!(42));
+        cas["expected"] = expected;
+        run(
+            &store,
+            json!([action("set", "shared", "a", "set", original), wait, cas]),
+        )
+        .unwrap();
+        assert_eq!(store.load(&["a".into()]).unwrap()["a"], 42);
     }
 
     #[test]

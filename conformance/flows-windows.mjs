@@ -44,7 +44,7 @@ async function finish(expected,timeout=15000){
 }
 async function calculations(expected){
   const values=await ui(`[...document.querySelectorAll('.mc-log [data-state=success]')]
-    .filter(row=>row.querySelector('span').textContent.endsWith('计算'))
+    .filter(row=>row.querySelector('span').textContent===row.dataset.seq+'  计算')
     .map(row=>JSON.parse(row.querySelector('[data-role=macro-result]').textContent).value)`)
   assert.deepEqual(values,expected)
 }
@@ -55,7 +55,10 @@ async function prepare(){
   await writeFile(path.join(plugin,'plugin.json'),JSON.stringify({
     $schema:schema+'plugin.schema.json',name:'probe',version:'1.0.0',
     extensions:{'local.rmt.workbench':{
-      flows:{'worker/decide':{loop:true,branches:{a:'分支一',b:'分支二'}}}
+      flows:{
+        'worker/decide':{loop:true,branches:{a:'分支一',b:'分支二'}},
+        'worker/visit':{loop:true,each:true,branches:{a:'按顺序计算'}}
+      }
     }}
   }))
   await writeFile(path.join(plugin,'mcp.json'),JSON.stringify({
@@ -68,7 +71,7 @@ async function prepare(){
   await ui(el('details'+role('plugins'))+'.open=true')
   await click('enable fixture','button[data-plugin="probe"]'+role('plugin-enable'))
   await wait('!!'+el('button[data-plugin="probe"]'+role('plugin-disable')))
-  assert.equal(await ui(el('input[data-tool$="__decide"],input[data-tool="repeat_count"]')),null,
+  assert.equal(await ui(el('input[data-tool$="__decide"],input[data-tool$="__visit"],input[data-tool="repeat_count"],input[data-tool="for_each"]')),null,
     'flow controllers should not be exposed as chat tools')
   await ui('document.querySelector("#tool-menu").hidePopover();true')
 }
@@ -225,10 +228,33 @@ async function external(){
   console.log('PASS external loop skips feedback on continue and exits without a final call on break')
 }
 
+async function externalEach(){
+  const before=await calls()
+  await click('macro-new')
+  await click('macro-add')
+  await click('external traversal','[data-macro-tool$="visit"]')
+  await fill(card('visit')+' [data-param="scenario"]','expressions')
+  assert.equal(await ui(el(role('macro-item-as'))+'.value'),'本轮')
+  assert.equal(await ui(el('[data-feedback]')),null)
+  await addCalculation('a',{$var:'本轮.item'})
+  for(const decision of ['macro-deny','macro-once']){
+    await click('macro-run')
+    await wait('!!'+el('.mc-prompt pre'))
+    assert.match(await ui(el('.mc-prompt pre')+'.textContent'),/visit/)
+    assert.deepEqual(await calls(),before)
+    await click(decision)
+    await finish(decision==='macro-deny'?'error':'success')
+  }
+  await calculations([3,12])
+  assert.deepEqual((await calls()).slice(before.length),[{scenario:'expressions',_flow:initial}])
+  console.log('PASS external traversal requires approval and invokes the plugin once for two items')
+}
+
 try{
   await prepare()
   await repeat()
   await external()
+  await externalEach()
 }catch(error){
   if(app)console.error('Macro status:',await ui('['+status+'?.textContent,document.querySelector(".toast")?.textContent,document.querySelector(".mc-steps")?.innerText?.slice(0,350)]').catch(()=>null))
   throw error

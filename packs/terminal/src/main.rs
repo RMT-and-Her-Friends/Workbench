@@ -1,4 +1,8 @@
 #[cfg(windows)]
+mod process;
+#[cfg(windows)]
+mod program;
+#[cfg(windows)]
 mod terminal;
 
 #[cfg(windows)]

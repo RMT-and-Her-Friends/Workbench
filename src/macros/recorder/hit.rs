@@ -1,5 +1,5 @@
 //! Match a click against a single, complete list_controls snapshot.
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 const STALE: &str = "控件树已变化或数据不完整。";
 const OVERLAP: &str = "点击位置有多个控件重叠。";
@@ -14,15 +14,9 @@ fn contains(bounds: &Value, x: i64, y: i64) -> Result<bool, String> {
     Ok((left..right).contains(&x) && (top..bottom).contains(&y))
 }
 
-fn selector(controls: &[Value], item: &Value) -> Result<Value, String> {
-    let mut fields = serde_json::Map::new();
-    for key in [
-        "automation_id",
-        "name",
-        "control_type",
-        "parent_id",
-        "parent_name",
-    ] {
+fn identity(item: &Value, keys: &[&str]) -> Result<Map<String, Value>, String> {
+    let mut fields = Map::new();
+    for &key in keys {
         let Some(value) = item.get(key) else { continue };
         let text = value.as_str().ok_or(STALE)?;
         // Accessible names can be entire document excerpts. Never truncate
@@ -35,16 +29,59 @@ fn selector(controls: &[Value], item: &Value) -> Result<Value, String> {
             fields.insert(key.to_owned(), value.clone());
         }
     }
+    Ok(fields)
+}
+
+fn selector(controls: &[Value], paths: &[Vec<usize>], index: usize) -> Result<Value, String> {
+    let mut fields = identity(
+        &controls[index],
+        &[
+            "automation_id",
+            "name",
+            "control_type",
+            "parent_id",
+            "parent_name",
+        ],
+    )?;
     if !fields.contains_key("automation_id") && !fields.contains_key("name") {
         return Err("控件缺少可用于定位的 ID 或简短名称。".into());
     }
     // invoke_control checks uniqueness before visibility and enabled state.
     // Include offscreen nodes and nodes with no geometry in the same check.
-    let matches = controls
-        .iter()
-        .filter(|c| fields.iter().all(|(key, value)| c.get(key) == Some(value)));
-    if matches.count() != 1 {
-        return Err("多个控件使用相同的定位条件。".into());
+    let matches = |i: usize, expected: &Map<String, Value>| {
+        expected
+            .iter()
+            .all(|(key, value)| controls[i].get(key) == Some(value))
+    };
+    let mut others = (0..controls.len())
+        .filter(|&i| i != index && matches(i, &fields))
+        .peekable();
+    if others.peek().is_some() {
+        // Only retain the complete chain when the legacy selector is ambiguous.
+        // Compare the fields we will actually save, never a discarded long name.
+        let path = paths[index]
+            .iter()
+            .map(|&i| {
+                let level = identity(&controls[i], &["automation_id", "name", "control_type"])?;
+                if !level.contains_key("control_type") {
+                    return Err(STALE.to_owned());
+                }
+                Ok(level)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        if others.any(|i| {
+            paths[i].len() == path.len()
+                && paths[i]
+                    .iter()
+                    .zip(&path)
+                    .all(|(&j, level)| matches(j, level))
+        }) {
+            return Err("完整层级仍匹配多个控件。".into());
+        }
+        fields.insert(
+            "ancestors".into(),
+            Value::Array(path.into_iter().map(Value::Object).collect()),
+        );
     }
     Ok(Value::Object(fields))
 }
@@ -55,6 +92,7 @@ pub(super) fn locate(tree: &Value, x: i64, y: i64) -> Result<Option<Value>, Stri
     }
     let controls = tree["controls"].as_array().ok_or(STALE)?;
     let mut path = Vec::new();
+    let mut paths = Vec::with_capacity(controls.len());
     let mut previous_hit = None;
     let mut seen_invoke = false;
     let mut candidate = None;
@@ -66,6 +104,7 @@ pub(super) fn locate(tree: &Value, x: i64, y: i64) -> Result<Option<Value>, Stri
             return Err(STALE.into());
         }
         path.truncate(depth as usize - 1);
+        paths.push(path.clone());
         path.push(index);
         let Some(bounds) = item.get("bounds") else {
             continue;
@@ -95,10 +134,12 @@ pub(super) fn locate(tree: &Value, x: i64, y: i64) -> Result<Option<Value>, Stri
                 return Err(OVERLAP.into());
             }
         } else if invoke && matches!(kind, "Button" | "Hyperlink" | "MenuItem") {
-            candidate = Some(item);
+            candidate = Some(index);
         }
     }
-    candidate.map(|item| selector(controls, item)).transpose()
+    candidate
+        .map(|index| selector(controls, &paths, index))
+        .transpose()
 }
 
 #[cfg(test)]
@@ -166,6 +207,31 @@ mod tests {
             .unwrap();
         assert_eq!(found["parent_id"], "second");
         assert_eq!(found["parent_name"], "目标");
+    }
+
+    #[test]
+    fn duplicate_buttons_need_a_unique_complete_chain_without_document_excerpts() {
+        let branch = |name: &str, visible: bool| {
+            let group = json!({"depth":1,"enabled":true,"offscreen":false,"control_type":"Group","name":name});
+            let pane = json!({"depth":2,"enabled":true,"offscreen":false,"control_type":"Pane"});
+            let bar = json!({"depth":3,"enabled":true,"offscreen":false,"control_type":"ToolBar","automation_id":"bar"});
+            let mut item = button();
+            item["depth"] = json!(4);
+            item["parent_id"] = json!("bar");
+            if !visible {
+                item["offscreen"] = json!(true);
+                item.as_object_mut().unwrap().remove("bounds");
+            }
+            [group, pane, bar, item]
+        };
+        let snapshot = |a: &str, b: &str| tree(&[branch(a, true), branch(b, false)].concat());
+        let matched = locate(&snapshot("订单", "客户"), 5, 20).unwrap().unwrap();
+        assert_eq!(
+            matched["ancestors"],
+            json!([{"control_type":"Group","name":"订单"},{"control_type":"Pane"},{"control_type":"ToolBar","automation_id":"bar"}])
+        );
+        assert!(locate(&snapshot("订单", "订单"), 5, 20).is_err());
+        assert!(locate(&snapshot(&"长".repeat(81), "客户"), 5, 20).is_err());
     }
 
     #[test]

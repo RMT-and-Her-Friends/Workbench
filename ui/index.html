@@ -12,6 +12,7 @@
   <link rel="stylesheet" href="./macro/triggers.css">
   <link rel="stylesheet" href="./macro/tasks.css">
   <link rel="stylesheet" href="./macro/record.css">
+  <link rel="stylesheet" href="./macro/timeline.css">
   <link rel="stylesheet" href="./macro/target.css">
   <link rel="stylesheet" href="./macro/repair.css">
   <link rel="stylesheet" href="./macro/action.css">
@@ -46,7 +47,9 @@
       <div id="macro-library" class="nav-group">
         <div class="nav-heading">
           <button data-role="macro-library-toggle" data-icon="down" aria-expanded="true" aria-controls="macro-tree">宏库</button>
-          <button data-role="macro-import" data-icon="download" title="导入自定义动作" aria-label="导入自定义动作" disabled></button>
+          <button data-role="macro-versions" data-icon="clock" title="历史版本与回收站" aria-label="历史版本与回收站" disabled></button>
+          <button data-role="macro-export-all" data-icon="upload" title="导出整个宏库" aria-label="导出整个宏库" disabled></button>
+          <button data-role="macro-import" data-icon="download" title="导入宏包、自定义动作或旧版配置" aria-label="导入宏包、自定义动作或旧版配置" disabled></button>
           <button data-role="macro-folder" data-icon="folder-plus" title="新建文件夹" aria-label="新建文件夹" disabled></button>
         </div>
         <div id="macro-tree" class="ml-tree"></div>
@@ -102,9 +105,12 @@
       </div>
       <button data-role="macro-triggers" data-icon="clock" hidden>触发器</button>
       <button data-role="macro-save" data-icon="check">已保存</button>
+      <button data-role="macro-timeline" data-icon="clock" aria-haspopup="dialog" title="查看时间轴并调整间隔和轨迹" hidden>时间轴</button>
       <button data-role="macro-record" aria-haspopup="dialog" title="录制窗口操作" hidden>录制</button>
       <button data-role="macro-debug" data-icon="debug" title="调试会实际执行动作。点击步骤左侧圆点设置断点，没有断点时从第一步暂停。" hidden>调试</button>
       <button data-role="macro-run" data-icon="play" class="primary">运行</button>
+      <button data-role="macro-run-pause" data-icon="pause" title="只暂停本次运行。正在执行的工具将先完成当前调用，最长运行时间继续计时。" hidden>暂停</button>
+      <button data-role="macro-run-resume" data-icon="play" class="primary" title="继续本次运行或撤回暂停请求" hidden>继续</button>
       <button data-role="macro-debug-pause" data-icon="pause" title="在下一步执行前暂停" hidden>暂停</button>
       <button data-role="macro-debug-continue" data-icon="play" class="primary" title="继续运行到下一个断点或结束" hidden>继续</button>
       <button data-role="macro-debug-step" data-icon="step" title="执行当前步骤，遇到调用宏时进入子宏" hidden>单步</button>
@@ -175,7 +181,7 @@
     </section>
   </section>
   <dialog id="macro-pop" aria-labelledby="mc-heading"></dialog>
-  <input type="file" hidden accept=".json" data-role="macro-bundle">
+  <input type="file" hidden accept=".json,.rmt,.toml,.ini" data-role="macro-bundle">
   <dialog id="macro-tasks" data-role="macro-task-panel" aria-labelledby="task-heading">
     <div class="dialog-title">
       <h2 id="task-heading">宏任务</h2>

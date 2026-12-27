@@ -1,6 +1,9 @@
 //! Pixel-space template and offset-color searches. Pixels stay in this process.
+mod combination;
+mod scaled;
+
 use rmt_vision_source::{Frame, Region, load};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     sync::atomic::{AtomicBool, Ordering},
@@ -35,25 +38,34 @@ fn image_output_schema() -> Value {
 
 pub fn catalog() -> Vec<Value> {
     let offset = json!({"type":"integer","minimum":-MAX_OFFSET,"maximum":MAX_OFFSET});
+    let points = json!({"type":"array","minItems":1,"maxItems":MAX_POINTS,
+        "description":"相对于锚点的像素偏移和颜色。匹配锚点自身的颜色时请提供 dx=0、dy=0 的点。",
+        "items":{"type":"object","additionalProperties":false,"required":["dx","dy","color"],
+            "properties":{"dx":offset,"dy":offset,"color":{"type":"string","pattern":"^#[0-9A-Fa-f]{6}$"}}}});
+    let tolerance = json!({"type":"integer","minimum":0,"maximum":255,"default":DEFAULT_TOLERANCE,
+        "description":"每个颜色分量允许的最大差值。设为 0 可精确匹配。"});
     let spec = |name: &str, title: &str, description: &str, required: &str, extra: Value| {
         let mut fields = json!({
             "window_id":{"type":"string","description":"list_windows 返回的编号。与 path 二选一。"},
             "path":{"type":"string","description":"待搜索的本机 PNG 或 JPEG 绝对路径。与 window_id 二选一。"},
             "desktop":rmt_vision_source::desktop_schema(),
             "region":rmt_vision_source::region_schema(),
-            "tolerance":{"type":"integer","minimum":0,"maximum":255,"default":DEFAULT_TOLERANCE,
-                "description":"每个颜色分量允许的最大差值。设为 0 可精确匹配。"},
             "max_results":{"type":"integer","minimum":1,"maximum":MAX_RESULTS,"default":1}
         });
+        if name != "find_combination" {
+            fields["tolerance"] = tolerance.clone();
+        }
         fields
             .as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
-        let mut tool = json!({"name":name,"title":title,"description":description,"parameters":{
+        let mut tool = json!({"name":name,"risk":"localRead","title":title,"description":description,"parameters":{
             "type":"object","additionalProperties":false,"required":[required],"properties":fields
         }});
         if name == "find_image" {
             tool["outputSchema"] = image_output_schema();
+        } else if name == "find_combination" {
+            tool["outputSchema"] = combination::output_schema();
         }
         tool
     };
@@ -81,6 +93,13 @@ pub fn catalog() -> Vec<Value> {
             "template_path",
             image_fields(false),
         ),
+        scaled::spec(spec(
+            "find_scaled_image",
+            "多尺度找图",
+            "在同一帧按倍率顺序缩放模板并查找，使用最近邻采样，忽略完全透明的模板像素。不同倍率高度重合的结果只保留先命中的一项。返回原图、窗口客户区或桌面坐标、实际宽高、命中倍率 scale 和匹配比例 score。",
+            "template_path",
+            image_fields(false),
+        )),
         spec(
             "find_images",
             "批量查找图片",
@@ -93,12 +112,14 @@ pub fn catalog() -> Vec<Value> {
             "多点找色",
             "按行搜索满足所有相对颜色点的锚点，所有点和锚点都必须在搜索区内。返回原图或窗口客户区中的锚点 x、y。未命中时 found=false。",
             "points",
-            json!({
-                "points":{"type":"array","minItems":1,"maxItems":MAX_POINTS,
-                    "description":"相对于锚点的像素偏移和颜色。匹配锚点自身的颜色时请提供 dx=0、dy=0 的点。",
-                    "items":{"type":"object","additionalProperties":false,"required":["dx","dy","color"],
-                        "properties":{"dx":offset,"dy":offset,"color":{"type":"string","pattern":"^#[0-9A-Fa-f]{6}$"}}}}
-            }),
+            json!({"points":points}),
+        ),
+        spec(
+            "find_combination",
+            "组合搜索",
+            "在同一帧中查找图片、颜色和文字。每个目标至多计一次，命中数 count 达到 minimum 时 found=true。targets 按输入顺序返回，index 从 0 开始。matches 中的 center_x、center_y 为原图、窗口客户区或实际桌面坐标，颜色返回锚点。max_results 对每个目标分别生效。",
+            "targets",
+            combination::fields(image_fields(false), points, tolerance.clone()),
         ),
     ]
 }
@@ -155,10 +176,19 @@ pub fn execute(name: &str, arguments: &str, cancelled: &AtomicBool) -> Result<Va
     let deadline = Instant::now() + BUDGET;
     match name {
         "list_windows" => rmt_vision_source::list_windows(arguments, cancelled),
-        "find_image" | "find_images" => {
-            let a: ImageArgs = serde_json::from_str(arguments).map_err(|_| INVALID)?;
+        "find_combination" => combination::execute(arguments, cancelled, deadline),
+        "find_image" | "find_images" | "find_scaled_image" => {
+            let (a, scales) = if name == "find_scaled_image" {
+                let (a, scales) = scaled::args(arguments)?;
+                (a, Some(scales))
+            } else {
+                (
+                    serde_json::from_str::<ImageArgs>(arguments).map_err(|_| INVALID)?,
+                    None,
+                )
+            };
             let paths = match (name, a.template_path, a.template_paths) {
-                ("find_image", Some(path), None) => vec![path],
+                ("find_image" | "find_scaled_image", Some(path), None) => vec![path],
                 ("find_images", None, Some(paths))
                     if (1..=MAX_TEMPLATES).contains(&paths.len()) =>
                 {
@@ -171,33 +201,28 @@ pub fn execute(name: &str, arguments: &str, cancelled: &AtomicBool) -> Result<Va
                 return Err(INVALID.into());
             }
             let max_results = limit(a.max_results)?;
-            let mut frame = load(
+            let frame = load(
                 a.window_id.as_deref(),
                 a.path.as_deref(),
                 a.desktop,
                 a.region,
                 cancelled,
             )?;
-            if a.grayscale {
-                grayscale(&mut frame);
-            }
             let mut scan = Scan::new(&frame, cancelled, deadline);
-            let mut search = |path: &str| {
-                scan.check()?;
-                let mut template = load(None, Some(path), false, None, cancelled)?;
-                scan.check()?;
-                if a.grayscale {
-                    grayscale(&mut template);
-                }
-                let pattern = Pattern::image(&template, frame.width, cancelled)?;
-                drop(template);
-                pattern.search(
-                    &mut scan,
-                    a.tolerance.unwrap_or(DEFAULT_TOLERANCE),
+            let tolerance = a.tolerance.unwrap_or(DEFAULT_TOLERANCE);
+            if let Some(scales) = scales {
+                let template = scan.load_template(&paths[0], a.grayscale)?;
+                return scan.scaled(
+                    &template,
+                    &scales,
+                    a.grayscale,
+                    tolerance,
                     similarity,
                     max_results,
-                )
-            };
+                );
+            }
+            let mut search =
+                |path: &str| scan.template(path, a.grayscale, tolerance, similarity, max_results);
             if name == "find_image" {
                 search(&paths[0])
             } else {
@@ -260,6 +285,7 @@ struct Scan<'a> {
     cancelled: &'a AtomicBool,
     deadline: Instant,
     sums: Vec<u32>,
+    gray_pixels: Vec<u8>,
 }
 
 impl<'a> Scan<'a> {
@@ -269,6 +295,7 @@ impl<'a> Scan<'a> {
             cancelled,
             deadline,
             sums: Vec::new(),
+            gray_pixels: Vec::new(),
         }
     }
 
@@ -280,6 +307,40 @@ impl<'a> Scan<'a> {
         } else {
             Ok(())
         }
+    }
+
+    fn load_template(&mut self, path: &str, use_gray: bool) -> Result<Frame, String> {
+        self.check()?;
+        let mut template = load(None, Some(path), false, None, self.cancelled)?;
+        self.check()?;
+        if use_gray {
+            // Keep source RGB intact for colour targets and Windows OCR.
+            if self.gray_pixels.is_empty() {
+                self.gray_pixels.reserve(self.frame.rgba.len() / 4);
+                for row in self.frame.rgba.chunks_exact(self.frame.width as usize * 4) {
+                    self.check()?;
+                    self.gray_pixels
+                        .extend(row.as_chunks::<4>().0.iter().map(|p| gray(p) as u8));
+                }
+            }
+            grayscale(&mut template);
+        }
+        Ok(template)
+    }
+
+    fn template(
+        &mut self,
+        path: &str,
+        use_gray: bool,
+        tolerance: u8,
+        similarity: f64,
+        max_results: usize,
+    ) -> Result<Value, String> {
+        let template = self.load_template(path, use_gray)?;
+        let mut pattern = Pattern::image(&template, self.frame.width, self.cancelled)?;
+        drop(template);
+        pattern.use_gray = use_gray;
+        pattern.search(self, tolerance, similarity, max_results)
     }
 
     fn build_sums(&mut self) -> Result<(), String> {
@@ -320,11 +381,35 @@ struct Probe {
     rgb: [u8; 3],
 }
 
+#[derive(Serialize)]
+struct Hit {
+    x: i32,
+    y: i32,
+    center_x: i32,
+    center_y: i32,
+    width: u32,
+    height: u32,
+    score: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scale: Option<f64>,
+}
+
+fn result(matches: &[Hit]) -> Value {
+    let mut result = matches
+        .first()
+        .map(|hit| json!(hit))
+        .unwrap_or_else(|| json!({}));
+    result["found"] = Value::Bool(!matches.is_empty());
+    result["matches"] = json!(matches);
+    result
+}
+
 struct Pattern {
     width: u32,
     height: u32,
     anchor: Option<(u32, u32)>,
     probes: Vec<Probe>,
+    use_gray: bool,
 }
 
 impl Pattern {
@@ -367,6 +452,7 @@ impl Pattern {
             height: (bottom - top + 1) as u32,
             anchor: Some(((-left) as u32, (-top) as u32)),
             probes,
+            use_gray: false,
         })
     }
 
@@ -413,6 +499,7 @@ impl Pattern {
             height: template.height,
             anchor: None,
             probes,
+            use_gray: false,
         })
     }
 
@@ -423,6 +510,21 @@ impl Pattern {
         similarity: f64,
         max_results: usize,
     ) -> Result<Value, String> {
+        Ok(result(&self.hits(
+            scan,
+            tolerance,
+            similarity,
+            max_results,
+        )?))
+    }
+
+    fn hits(
+        &self,
+        scan: &mut Scan<'_>,
+        tolerance: u8,
+        similarity: f64,
+        max_results: usize,
+    ) -> Result<Vec<Hit>, String> {
         scan.check()?;
         let frame = scan.frame;
         let mut matches = Vec::new();
@@ -471,11 +573,14 @@ impl Pattern {
                     }
                     let pos = base + probe.offset as usize;
                     let p = &frame.rgba[pos..pos + 4];
-                    if p[3] == 0
-                        || p[0].abs_diff(probe.rgb[0]) > tolerance
-                        || p[1].abs_diff(probe.rgb[1]) > tolerance
-                        || p[2].abs_diff(probe.rgb[2]) > tolerance
-                    {
+                    let mismatch = if self.use_gray {
+                        scan.gray_pixels[pos / 4].abs_diff(probe.rgb[0]) > tolerance
+                    } else {
+                        p[0].abs_diff(probe.rgb[0]) > tolerance
+                            || p[1].abs_diff(probe.rgb[1]) > tolerance
+                            || p[2].abs_diff(probe.rgb[2]) > tolerance
+                    };
+                    if p[3] == 0 || mismatch {
                         misses += 1;
                         if misses > allowed {
                             continue 'columns;
@@ -484,12 +589,16 @@ impl Pattern {
                 }
                 let (dx, dy) = self.anchor.unwrap_or_default();
                 let (cx, cy) = self.anchor.unwrap_or((self.width / 2, self.height / 2));
-                matches.push(json!({
-                    "x":frame.x+(x+dx) as i32, "y":frame.y+(y+dy) as i32,
-                    "center_x":frame.x+(x+cx) as i32, "center_y":frame.y+(y+cy) as i32,
-                    "width":self.width, "height":self.height,
-                    "score":(total-misses) as f64 / total as f64,
-                }));
+                matches.push(Hit {
+                    x: frame.x + (x + dx) as i32,
+                    y: frame.y + (y + dy) as i32,
+                    center_x: frame.x + (x + cx) as i32,
+                    center_y: frame.y + (y + cy) as i32,
+                    width: self.width,
+                    height: self.height,
+                    score: (total - misses) as f64 / total as f64,
+                    scale: None,
+                });
                 hits.push((x, y));
                 if matches.len() == max_results {
                     break 'rows;
@@ -497,10 +606,7 @@ impl Pattern {
             }
         }
         scan.check()?;
-        let mut result = matches.first().cloned().unwrap_or_else(|| json!({}));
-        result["found"] = Value::Bool(!matches.is_empty());
-        result["matches"] = Value::Array(matches);
-        Ok(result)
+        Ok(matches)
     }
 }
 

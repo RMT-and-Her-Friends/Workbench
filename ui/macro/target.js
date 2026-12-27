@@ -1,5 +1,6 @@
 import {h,icon} from '../dom.js'
-import {defaults,fields,parseLiteral,validateArgs} from './fields.js'
+import {windowFields,windowIssue,windowLabel} from './window.js'
+import {controlPathIssue,controlPathLabel,defaults,fields,parseLiteral,scaleIssue,validateArgs} from './fields.js'
 
 export const targetSpec={
   kind:'target',title:'定位点击',glyph:'scan',
@@ -13,6 +14,79 @@ const textLocator=()=>({type:'text',args:{text:''}})
 const plugins=(tools,scope)=>tools.filter(s=>s.group==='external'&&s.readOnly&&s.localOnly&&!s.blocked&&
   s.macro?.locator?.space===(scope==='desktop'?'screen':'client'))
 const matches=(s,l)=>s.plugin===l.plugin&&s.server===l.server&&s.rawName===l.rawName
+
+// Only expose matching options. The host chooses the capture source, result
+// count and color anchor, regardless of the tool's other available fields.
+const searches=new Map([
+  ['image',{server:'vision',tool:'find_image',key:'template_path',options:['tolerance','similarity','grayscale','scales']}],
+  ['color',{server:'vision',tool:'find_color_pattern',key:'color',options:['tolerance']}],
+  ['text',{server:'ocr',tool:'find_text',key:'text',options:['language','case_sensitive','regex']}],
+])
+const axes={x:'起点 X',y:'起点 Y',width:'宽度',height:'高度'}
+
+function searchIssue({type,args}){
+  const {key,options}=searches.get(type)
+  if(Object.keys(args).some(k=>k!==key&&k!=='region'&&!options.includes(k)))return '含有不支持的定位参数'
+  const {region,tolerance,similarity,language}=args
+  if(region!==undefined&&(!region||typeof region!=='object'||Array.isArray(region)||
+    Object.keys(region).length!==4||Object.keys(axes).some(k=>!Number.isInteger(region[k])||
+      region[k]<(k==='x'||k==='y'?0:1)||region[k]>4294967295)))
+    return '搜索区域需要非负整数起点和正整数宽高'
+  if(tolerance!==undefined&&(!Number.isInteger(tolerance)||tolerance<0||tolerance>255))return '色差容许值应为 0 到 255 的整数'
+  if(similarity!==undefined&&(!Number.isFinite(similarity)||similarity<=0||similarity>1))return '最低匹配比例应大于 0 且不超过 1'
+  if(language!==undefined&&(!filled(language)||[...language].length>64))return '请填写有效的 OCR 语言标记，或留空使用默认语言'
+  for(const k of ['grayscale','case_sensitive','regex']){
+    if(args[k]!==undefined&&typeof args[k]!=='boolean')return '请检查定位开关'
+  }
+  return scaleIssue(args.scales)
+}
+
+function searchOptions(l,scope,tools,changed){
+  const {server,tool,options}=searches.get(l.type)
+  const lookup=name=>tools.find(s=>s.plugin==='rmt-'+server&&s.server===server&&s.group===server&&
+    s.rawName===name&&s.readOnly&&!s.flow&&!s.blocked)?.parameters?.properties
+  const scaled=l.type==='image'&&lookup('find_scaled_image')
+  const source=lookup(tool)||scaled
+  if(!source)return h('small','mt-info','定位工具不可用，请检查插件和授权。')
+  // Flatten the optional rectangle for the standard parameter editor. Leave
+  // it out entirely until a field is set, and persist incomplete numeric drafts.
+  const properties={},args={}
+  for(const key of options){
+    const rule=key==='scales'?scaled?.scales:source[key]
+    if(!rule)continue
+    properties[key]=rule
+    if(Object.hasOwn(l.args,key))args[key]=l.args[key]
+  }
+  for(const [key,label] of Object.entries(axes)){
+    const rule=source.region?.properties?.[key]
+    if(!rule)continue
+    properties[key]={...rule,title:label+' (px)'}
+    if(l.args.region?.[key]!==undefined)args[key]=l.args.region[key]
+  }
+  const draft={args,drafts:l.drafts}
+  const spec={group:server,parameters:{properties,additionalProperties:false}}
+  const editor=fields(draft,spec,()=>{
+    for(const key of options)if(properties[key]){
+      if(args[key]===undefined)delete l.args[key]
+      else l.args[key]=args[key]
+    }
+    const region=Object.fromEntries(Object.keys(axes).filter(k=>args[k]!==undefined).map(k=>[k,args[k]]))
+    if(Object.keys(region).length)l.args.region=region
+    else delete l.args.region
+    if(draft.drafts)l.drafts=draft.drafts
+    else delete l.drafts
+    changed()
+  },{noBindings:true})
+  const origin=scope==='desktop'?'虚拟桌面':'窗口客户区'
+  const hint='搜索区域从'+origin+'左上角计算，四项留空时搜索全部。'+
+    (l.type==='color'?'色差留空时精确匹配。':'')+
+    (scaled?'倍率留空时只查原图，填写 [0.75,1,1.25] 可按顺序尝试多种尺寸。':'')
+  const panel=h('details','mc-flow-options',h('summary','',icon('down'),'匹配选项与搜索区域'),
+    h('small','mt-info',hint),editor)
+  panel.dataset.role='target-search'
+  panel.open=!!l.drafts||!!l.args.region||Object.keys(args).length>0
+  return panel
+}
 
 export function newTarget(id){
   return {id,kind:'target',scope:'desktop',locators:[textLocator()]}
@@ -29,7 +103,7 @@ export function targetSummary(n){
     const suffix=type==='relative'?'%':''
     value='('+(args.x??'')+suffix+', '+(args.y??'')+suffix+')'
   }
-  return [n.scope==='window'?n.windowTitle:scopes[n.scope],methods[type],value,
+  return [n.scope==='window'?windowLabel(n.windowTitle):scopes[n.scope],methods[type],value,
     list.length>1&&'备用 '+(list.length-1)+' 项'].filter(Boolean).join(' · ').slice(0,120)
 }
 
@@ -37,19 +111,25 @@ function locatorIssue(l,scope,tools){
   const a=l.args
   if(!a||typeof a!=='object'||Array.isArray(a))return '请检查定位参数'
   if(Object.keys(l.drafts??{}).length)return '请修正未完成的定位参数'
+  if(searches.has(l.type)){
+    const issue=searchIssue(l)
+    if(issue)return issue
+  }
   switch(l.type){
-    case 'text':return filled(a.text)?'':'请填写要查找的文字'
+    case 'text':return filled(a.text)&&[...a.text].length<=256?'':'请填写 1 到 256 个字符的查找文字'
     case 'image':return filled(a.template_path)&&/^(?:[a-z]:[\\/]|\\\\|\/)/i.test(a.template_path)?'':'请填写图片的绝对路径'
     case 'color':return filled(a.color)&&/^#[\da-f]{6}$/i.test(a.color)?'':'请填写颜色，例如 #3366FF'
     case 'control':
       if(scope==='desktop')return '控件需要指定窗口或当前前台窗口'
-      return filled(a.name)||filled(a.automation_id)?'':'请选择控件或填写控件名称'
+      return filled(a.name)||filled(a.automation_id)?controlPathIssue(a.ancestors):'请选择控件或填写控件名称'
     case 'relative':return [a.x,a.y].every(v=>Number.isFinite(v)&&v>=0&&v<=100)?'':'相对坐标应在 0 到 100 之间'
     case 'point':
       if(![a.x,a.y].every(Number.isSafeInteger))return '请填写整数坐标'
       return scope!=='desktop'&&(a.x<0||a.y<0)?'窗口坐标不能为负数':''
     case 'plugin':{
       if(!l.rawName)return '请选择定位插件'
+      // Portable actions must remain importable without installed plugins.
+      if(tools===null)return [l.plugin,l.server,l.rawName,l.definition].every(filled)?'':'定位插件信息不完整'
       const spec=plugins(tools,scope).find(s=>matches(s,l))
       if(!spec)return '定位插件不可用，请检查范围或插件授权'
       if(l.definition!==spec.definition)return '定位插件定义已变更，请核对参数'
@@ -61,7 +141,10 @@ function locatorIssue(l,scope,tools){
 
 export function targetIssue(n,tools=[]){
   if(!Object.hasOwn(scopes,n.scope))return '请选择定位范围'
-  if(n.scope==='window'&&!filled(n.windowTitle))return '请填写完整窗口标题'
+  if(n.scope==='window'){
+    const issue=windowIssue(n.windowTitle)
+    if(issue)return issue
+  }
   if(!Array.isArray(n.locators)||!n.locators.length)return '请添加定位方式'
   for(const [i,l] of n.locators.entries()){
     if(coordinate(l)&&i!==n.locators.length-1)return '坐标只能作为最后一种定位方式'
@@ -193,16 +276,22 @@ export function targetEditor(n,tools,edit,pickers={}){
       row.append(field('模板图片',input('image',a.template_path,'图片绝对路径',v=>{a.template_path=v}),
         pick('image','选择',pickers.pickImage,path=>{a.template_path=path})))
     }else if(l.type==='control'){
+      const scoped=a.ancestors!==undefined
       const info=h('small','mt-info',[a.automation_id&&'ID '+a.automation_id,a.control_type,
-        a.parent_name||a.parent_id].filter(Boolean).join(' · '))
+        scoped?'完整层级 '+(controlPathLabel(a.ancestors)||'无效'):a.parent_name||a.parent_id].filter(Boolean).join(' · '))
       const name=input('control',a.name,'完整控件名称',v=>{
-        // A manually typed name replaces all constraints from the last pick.
+        // Keep an explicit path until it is removed or a new control is picked.
+        if(scoped){
+          if(v)a.name=v
+          else delete a.name
+          return
+        }
         l.args={name:v}
         info.textContent=''
       })
       if(!a.name&&a.automation_id)name.placeholder='使用已选控件 ID'
       const choose=n.scope==='window'&&pickers.pickControl?async()=>{
-        const title=filled(n.windowTitle)?n.windowTitle:await pickers.pickWindow?.()
+        const title=!windowIssue(n.windowTitle)?n.windowTitle:await pickers.pickWindow?.({precise:false})
         if(!title||!name.isConnected)return
         const selector=await pickers.pickControl(title,'invoke_control')
         if(selector)return {title,selector}
@@ -211,11 +300,16 @@ export function targetEditor(n,tools,edit,pickers={}){
         n.windowTitle=title
         l.args=selector
       })),info)
+      if(scoped)row.append(action('clear-path','移除完整层级限制',()=>{
+        delete a.ancestors
+        refresh()
+      }))
     }else if(l.type==='color'){
       row.append(field('目标颜色',input('color',a.color,'例如 #3366FF',v=>{a.color=v.trim()})))
     }else if(l.type==='text'){
       row.append(field('查找文字',input('text',a.text,'例如 确定',v=>{a.text=v})))
     }
+    if(searches.has(l.type))row.append(searchOptions(l,n.scope,tools,changed))
   }
   function draw(){
     const scope=select('scope',scopes,n.scope,value=>{
@@ -224,8 +318,10 @@ export function targetEditor(n,tools,edit,pickers={}){
       refresh()
     })
     rows.replaceChildren(field('定位范围',scope))
-    if(n.scope==='window')rows.append(field('窗口标题',input('window',n.windowTitle,'完整窗口标题',v=>{n.windowTitle=v}),
-      pick('window','选择',pickers.pickWindow,title=>{n.windowTitle=title})))
+    if(n.scope==='window')rows.append(field('目标窗口',windowFields(n.windowTitle,value=>{
+      n.windowTitle=value
+      changed()
+    },{role:'target-window',pickRole:'target-pick-window',pick:pickers.pickWindow})))
     const available=plugins(tools,n.scope)
     if(list.length>1)rows.append(h('small','mt-info','按顺序查找，找到后停止。坐标始终排在最后。'))
     for(const [i,l] of list.entries()){

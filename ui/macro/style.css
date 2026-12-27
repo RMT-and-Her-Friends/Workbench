@@ -15,20 +15,20 @@ body:not(.macro-mode) #macro-workspace,
 .ml-row .ml-trigger .icon {width:12px}
 .ml-row [data-trigger-state=paused] .ml-trigger {text-decoration:line-through}
 .ml-row .ml-running {color:var(--accent);font-size:11px;flex:none}
-.ml-row :is([data-run-state=approval],[data-run-state=paused]) .ml-running {color:#ffd48b}
+.ml-row :is([data-run-state=approval],[data-run-state=pausing],[data-run-state=paused]) .ml-running {color:#ffd48b}
 .mc-history {display:flex;flex:none;color:var(--soft)}
 .mc-history:not(:has(button:not([hidden]))) {display:none}
 .mc-history button {width:32px;padding:0}
 .mc-toolbar [data-role=macro-save] {flex:none}
-.mc-toolbar [data-role^=macro-debug] {flex:none;gap:6px;font-size:13px}
-.mc-toolbar [data-role^=macro-debug] .icon {width:16px}
+.mc-toolbar :is([data-role^=macro-debug],[data-role^=macro-run-]) {flex:none;gap:6px;font-size:13px}
+.mc-toolbar :is([data-role^=macro-debug],[data-role^=macro-run-]) .icon {width:16px}
 .mc-toolbar [data-role=macro-debug] {border:1px solid #ffffff24}
 .mc-toolbar [data-role=macro-debug-continue] {min-width:80px}
 .mc-toolbar .i-pause,[data-role=macro-status] .i-pause {stroke-width:3}
 @media(max-width:880px),(min-width:1041px) and (max-width:1170px) {
   #macro-workspace .mc-toolbar {gap:4px}
-  .mc-toolbar :is([data-role=macro-save],[data-role=macro-triggers],[data-role^=macro-debug-]) .icon {display:none}
-  .mc-toolbar :is([data-role^=macro-debug-],[data-role=macro-stop]) {min-width:0;padding-inline:8px}
+  .mc-toolbar :is([data-role=macro-save],[data-role=macro-triggers],[data-role^=macro-debug-],[data-role^=macro-run-]) .icon {display:none}
+  .mc-toolbar :is([data-role^=macro-debug-],[data-role^=macro-run-],[data-role=macro-stop]) {min-width:0;padding-inline:8px}
 }
 [data-role=macro-live] {color:var(--accent);background:#8bdbbf11;margin-right:12px}
 .ml-row {display:flex;align-items:center}
@@ -247,12 +247,19 @@ button[data-role$=replace-toggle][aria-expanded=true] {background:#8bdbbf16;colo
 .mc-failure-hint,.mc-failure-risk,.mc-failure .mc-warning {margin-top:5px}
 .mc-failure-hint {color:var(--muted)}
 .mc-failure-risk {color:#ffd48b}
-.mc-if {display:grid;grid-template-columns:minmax(0,1.6fr) minmax(104px,.8fr) minmax(0,1fr);gap:12px}
+.mc-conditions {display:grid;gap:8px}
+.mc-if {display:grid;grid-template-columns:minmax(0,1.3fr) minmax(110px,.8fr) minmax(0,1.2fr) auto;align-items:end;gap:8px}
+.mc-if .mf-bind {grid-area:auto;flex:none}
+.mc-compare,.mc-condition-actions {display:flex;align-items:end;gap:5px}
+.mc-compare label {flex:1;min-width:0}
+.mc-condition-actions {align-items:center}
+.mc-condition-actions :is(button,select) {display:flex;align-items:center;gap:4px;font-size:12px;border-radius:6px;color:var(--soft);background:var(--field);padding:5px 9px}
+.mc-condition-actions button:hover {color:var(--accent)}
 .mc-if label {display:grid;gap:3px;color:var(--soft);font-size:12px}
 @container (min-width:690px) {
   .mc-if label {grid-template-columns:auto minmax(0,1fr);align-items:center;gap:7px}
 }
-@container (max-width:390px) {
+@container (max-width:460px) {
   .mc-if {grid-template-columns:1fr}
   .mc-output small {display:none}
 }
@@ -285,8 +292,23 @@ button[data-role$=replace-toggle][aria-expanded=true] {background:#8bdbbf16;colo
 .ma-selection span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ma-selection label>small {flex:none}
 .ma-selection small {color:var(--muted)}
+#macro-pop:has(.ma-legacy) {width:min(650px,92vw)}
+.ma-legacy-head,.ma-legacy label {display:flex;align-items:center;gap:8px}
+.ma-legacy-head p,.ma-legacy bdi {flex:1}
+.ma-legacy-head button {height:28px}
+.ma-legacy label {padding:8px;border-radius:7px}
+.ma-legacy label:has(:indeterminate) {background:var(--hover)}
+.ma-legacy details {padding:0 8px 8px 31px;color:var(--muted)}
+.ma-preview summary {cursor:pointer}
+.ma-legacy details p {white-space:pre-wrap;user-select:text}
+.ma-legacy details .ma-disabled {color:var(--muted)}
 .ma-buttons {display:flex;gap:8px;justify-content:flex-end}
 .mc-choices {overflow:auto}
+.mc-versions p {color:var(--soft);line-height:1.6;margin:8px 0 12px}
+.mc-versions button span {white-space:normal;text-align:left;overflow-wrap:anywhere}
+.mc-versions .mc-choices {max-height:40vh}
+.mc-versions .mc-choices p {font-size:13px;padding:0 12px;overflow-wrap:anywhere}
+.mc-versions footer {display:flex;gap:12px;justify-content:space-between;margin-top:16px}
 .mc-choices button {width:100%;justify-content:start;min-height:40px}
 .mc-control-target {font-size:12px;margin:0 0 10px;color:var(--soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .mc-controls {max-height:50vh;margin-top:9px}
@@ -402,3 +424,18 @@ button[data-role$=replace-toggle][aria-expanded=true] {background:#8bdbbf16;colo
 @container (max-width:340px) {
   .mc-independent {grid-template-columns:minmax(0,1fr)}
 }
+
+
+#macro-pop:has(.mp-package) {width:min(630px,92vw)}
+#macro-pop:has(.mp-package) h2 {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mp-package {display:grid;gap:9px;min-width:0;max-height:54vh;overflow:auto;overscroll-behavior:contain}
+.mp-section {border:1px solid var(--line);border-radius:10px;padding:0 11px;min-width:0}
+.mp-section>summary {padding:9px 0;font-weight:500}
+.mp-section .ma-selection {max-height:24vh;margin-bottom:7px}
+.mp-section .ma-selection>:is(label,div),.mp-steps summary {padding:6px;line-height:1.5}
+.mp-section .ma-selection small,.mp-section .ma-selection strong {margin-left:auto;white-space:nowrap;font-size:12px;font-weight:400}
+.mp-steps summary small {float:right;padding-left:7px}
+.mp-section .mp-folder {color:var(--accent)}
+.mp-section bdi,.mp-steps p {user-select:text}
+.mp-steps p {padding:3px 7px 3px 22px;white-space:pre-wrap}
+.mp-steps p.ma-disabled {color:var(--muted)}

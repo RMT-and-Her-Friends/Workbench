@@ -1,0 +1,10 @@
+{
+  "tools": {
+    "http/http_request": {
+      "macro": true, "category": "网络请求", "icon": "code",
+      "fieldOrder": ["method", "url", "headers", "body", "timeout_ms"],
+      "editors": {"body": "multiline"},
+      "fieldWhen": {"body": {"field": "method", "values": ["POST", "PUT", "PATCH"]}}
+    }
+  }
+}

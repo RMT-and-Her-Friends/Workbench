@@ -7,10 +7,9 @@ import {fileURLToPath} from 'node:url'
 const root = fileURLToPath(new URL('../', import.meta.url))
 const schema = 'https://agent-plugins.org/schemas/1.1.0/'
 const windows = process.platform === 'win32'
-const builtins = {basic:'基础工具', conversation:'任务协作', files:'文件'}
-if (windows) Object.assign(builtins, {
-  desktop:'窗口与取色', input:'键鼠输入', vision:'图像识别', ocr:'文字识别', uia:'控件树', terminal:'终端'
-})
+const builtins = JSON.parse(readFileSync(path.join(root,'packs','bundled.json'),'utf8'))
+  .filter(({platform}) => platform === 'all' || (windows && platform === 'windows'))
+  .sort((a,b) => a.stageOrder - b.stageOrder)
 
 // Only update known artifacts. Refuse links into another plugin or user data.
 function directory(parent, name) {
@@ -43,12 +42,21 @@ export function stagePlugins(profile) {
   }
   const host = binary('rmt-workbench')
   const plugins = directory(output,'plugins')
-  const packs = Object.entries(builtins).map(([id,displayName]) => {
-    const pack = binary('rmt-' + id)
+  const packs = builtins.map(({name:packageName,displayName}) => {
+    const pack = binary(packageName)
     const {name,version,exe} = pack
+    const id = name.slice('rmt-'.length)
     const dir = directory(plugins,name)
     const bin = directory(dir,'bin')
-    copyFileSync(path.join(output,exe),destination(bin,exe))
+    const source = path.join(output,exe)
+    const target = destination(bin,exe)
+    try {
+      copyFileSync(source,target)
+    } catch (error) {
+      // Windows can keep the previous test process's executable mapped.
+      // Only an identical binary already in place satisfies this build.
+      if (!windows || error.code !== 'EBUSY' || !readFileSync(source).equals(readFileSync(target))) throw error
+    }
     const manifest = {$schema:schema + 'plugin.schema.json', name, displayName, version}
     const hints = path.join(root,'packs',id,'macro.json')
     if (existsSync(hints)) manifest.extensions = {'local.rmt.workbench':JSON.parse(readFileSync(hints,'utf8'))}

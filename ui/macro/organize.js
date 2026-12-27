@@ -1,4 +1,5 @@
 import {h} from '../dom.js'
+import {windowLabel} from './window.js'
 import {request} from '../protocol.js'
 import {detail} from '../ai/controls.js'
 import {button,validate} from './steps.js'
@@ -11,7 +12,7 @@ function selected(rows){
     elapsed+=row.gapMs
     if(!row.check.checked)continue
     const {step,source}=row.variants[row.choice.value]
-    result.push({index:i+1,step,source,variants:row.variants,gapMs:result.length?elapsed:0})
+    result.push({index:i+1,step,source,variants:row.variants.filter(Boolean),gapMs:result.length?elapsed:0})
     elapsed=0
   }
   return result
@@ -25,10 +26,11 @@ function contextFor(events,offers,timing,includeDetails,includeControls){
     events:events.map(({index,step,source,gapMs,variants},i)=>{
       const args=step.args,window=args.window_id?.$window
       const event={index,action:step.rawName,source,gapMs:!i||timing==='ignore'?0:timing==='keep'?gapMs:timing}
-      if(source==='screen')event.action+='.'+args.action
+      if(source==='screen'&&args.action)event.action+='.'+args.action
       if(window){
-        if(!aliases.has(window))aliases.set(window,'W'+(aliases.size+1))
-        event.window=includeDetails?window:aliases.get(window)
+        const key=JSON.stringify(window)
+        if(!aliases.has(key))aliases.set(key,'W'+(aliases.size+1))
+        event.window=includeDetails?windowLabel(window):aliases.get(key)
       }
       if(includeDetails)event.detail=JSON.stringify(args)
       if(includeControls){
@@ -51,7 +53,7 @@ function option(role,label){
   return {input,label:h('label','',input,label)}
 }
 
-export function organizer({list,rows,tools,names,uuid,submit,hint,insert,describeVariant}){
+export function organizer({list,rows,tools,names,uuid,submit,timeline,hint,insert,describeVariant}){
   const dialog=list.closest('dialog'),modes=h('div','mr-modes'),panel=h('section','mr-review')
   const layout=h('div','mr-layout'),result=h('div','mr-result'),status=h('p','mr-review-status')
   status.role='status'
@@ -97,6 +99,7 @@ export function organizer({list,rows,tools,names,uuid,submit,hint,insert,describ
   }
   function footer(){
     submit.disabled=!events.length||timing===null||!!job
+    if(timeline)timeline.disabled=submit.disabled
     hint.textContent=accepted.size?'已采纳 '+accepted.size+' 条建议，将插入整理后的步骤':'仅插入勾选的原始动作，不会立即运行'
     submit.textContent=accepted.size?'插入整理结果':'插入到末尾'
   }
@@ -197,7 +200,7 @@ export function organizer({list,rows,tools,names,uuid,submit,hint,insert,describ
       refresh()
     },
     dispose:cancel,
-    commit(){
+    commit(apply=insert){
       if(submit.disabled)return
       try{
         const nodes=materialize(events,[...accepted],tools,uuid,timing)
@@ -205,7 +208,7 @@ export function organizer({list,rows,tools,names,uuid,submit,hint,insert,describ
           const invalid=validate(nodes,new Map())
           if(invalid)throw Error(invalid.msg)
         }
-        insert(nodes,accepted.size?materialize(events,[],tools,uuid,timing):null)
+        apply(nodes,accepted.size?materialize(events,[],tools,uuid,timing):null)
       }catch(e){
         dialog.querySelector('.mt-error').textContent=e.message
       }

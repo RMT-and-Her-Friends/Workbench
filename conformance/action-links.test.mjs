@@ -127,6 +127,42 @@ test('rename updates only bound paths, including branch feedback, trigger and dr
   assert.deepEqual([item,caller],before)
 })
 
+test('renaming an input respects loop items, phase-local outputs, feedback and later result bindings',()=>{
+  const use=()=>({kind:'tool',args:{index:ref('参数.index')}})
+  const loop={kind:'flow',rawName:'for_each',args:{items:ref('参数.index')},itemAs:'参数',
+    probe:use(),branches:{body:[use()]},feedback:{body:'参数.index'}}
+  const handler={kind:'try',body:[{...use(),saveAs:'参数'},use()],catch:[use()],finally:[]}
+  const group={kind:'group',body:[{...use(),saveAs:'参数'},use()]}
+  const item=macro('target',[loop,handler,group,use()])
+  item.action={inputs:[input('index')],output:'参数.index'}
+  const before=structuredClone(item)
+  const undo=plan(item,[],{inputs:[input('位置')],output:'参数.index'},[['index','位置']]).apply()
+  assert.deepEqual(loop.args.items,ref('参数.位置'))
+  assert.deepEqual(loop.probe.args.index,ref('参数.位置'))
+  assert.deepEqual(loop.branches.body,[use()])
+  assert.equal(loop.feedback.body,'参数.index')
+  for(const step of [handler.body[0],handler.catch[0],group.body[0]])assert.deepEqual(step.args.index,ref('参数.位置'))
+  for(const step of [handler.body[1],group.body[1],item.steps[3]])assert.deepEqual(step,use())
+  assert.equal(item.action.output,'参数.index')
+  undo()
+  assert.deepEqual(item,before)
+})
+
+test('ambiguous conditional parameter shadowing rejects a rename without changing any caller',()=>{
+  const result={kind:'tool',args:{},saveAs:'参数'}
+  const item=macro('target',[{kind:'if',left:'参数.index',right:0,then:[result],else:[]}])
+  item.action={inputs:[input('index')],output:'参数.index'}
+  const caller=macro('caller',[call({index:1})])
+  const before=structuredClone([item,caller])
+  const rename=()=>plan(item,[caller],{inputs:[input('位置')],output:'参数.index'},[['index','位置']])
+  assert.throws(rename,/同名|遮蔽/)
+  assert.deepEqual([item,caller],before)
+  result.disabled=true
+  rename().apply()
+  assert.equal(item.action.output,'参数.位置')
+  assert.deepEqual(caller.steps[0].args,{位置:1})
+})
+
 test('swap parameters in 50 callers without losing values or changing independent copies',()=>{
   const item=macro('target',[{kind:'return',value:[ref('参数.甲'),ref('参数.乙')]}])
   item.action={inputs:[input('甲'),input('乙')]}

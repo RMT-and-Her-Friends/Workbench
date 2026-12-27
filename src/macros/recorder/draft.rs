@@ -83,7 +83,7 @@ fn mappings(tools: &[Entry], from: &str, args: &Value, window: &str, choices: &m
 
 pub(super) fn input(
     tools: &[Entry],
-    title: &str,
+    binding: Option<(&str, &Value)>,
     controls: bool,
     name: &str,
     mut args: Value,
@@ -92,7 +92,8 @@ pub(super) fn input(
     let mut choices = Vec::new();
     let mut note = String::new();
     let mut selected = true;
-    let window = json!({"$window":title});
+    let (title, selector) = binding.unwrap_or(("", &Value::Null));
+    let window = json!({"$window":selector});
     if controls && name == "click_window" && args["button"] == "left" {
         let result = match (&snapshot.tree, args["x"].as_i64(), args["y"].as_i64()) {
             (Some(tree), Some(x), Some(y)) => hit::locate(tree, x, y),
@@ -137,19 +138,76 @@ pub(super) fn input(
     json!({"variants":choices,"selected":selected,"note":note})
 }
 
+// Only an isolated click may also be offered as a UIA action. Never
+// substitute a click for a chord, a curved drag or a long hold.
+pub(super) fn simple_click(args: &Value) -> Option<Value> {
+    let [a, b] = args["events"].as_array()?.as_slice() else {
+        return None;
+    };
+    (a["action"] == "button_down"
+        && a["button"] == "left"
+        && b["action"] == "button_up"
+        && a["x"] == b["x"]
+        && a["y"] == b["y"]
+        && b["at_ms"].as_u64()? <= 500)
+        .then(|| json!({"button":"left","x":a["x"],"y":a["y"],"hold_ms":b["at_ms"]}))
+}
+
+pub(super) fn track(
+    tools: &[Entry],
+    name: &str,
+    mut args: Value,
+    binding: Option<(&str, &Value)>,
+    control: Option<Value>,
+) -> Value {
+    let Some(tool) = find(tools, "input", name) else {
+        return json!({"variants":[],"selected":false,"note":"轨迹工具不可用。"});
+    };
+    let screen = name == "screen_track";
+    if !screen {
+        args["mode"] = json!("foreground");
+        args["backend"] = json!("sendinput");
+        if let Some((_, selector)) = binding {
+            args["window_id"] = json!({"$window":selector})
+        }
+    }
+    let mut choices = vec![];
+    let mut note = Value::Null;
+    let mut selected = true;
+    if let Some(alt) = control {
+        if alt["variants"][0]["source"] == "control" {
+            choices.push(alt["variants"][0].clone());
+        } else if !screen {
+            selected = false;
+            note = alt["note"].clone();
+        }
+    }
+    choices.push(variant(
+        &tool.spec,
+        args,
+        if screen { "screen" } else { "input" },
+        if screen {
+            "屏幕轨迹"
+        } else {
+            "键鼠轨迹"
+        },
+    ));
+    json!({"variants":choices,"selected":selected,"note":note})
+}
+
 pub(super) fn desktop(
     tools: &[Entry],
     name: &str,
     mut args: Value,
-    point: Option<(&str, i32, i32)>,
+    point: Option<((&str, &Value), i32, i32)>,
     snapshot: &Snapshot,
 ) -> Value {
     let mut choices = vec![];
-    if let Some((title, x, y)) = point {
+    if let Some((binding, x, y)) = point {
         let mut client = args.clone();
         client["x"] = json!(x);
         client["y"] = json!(y);
-        let alternative = input(tools, title, true, name, client, snapshot);
+        let alternative = input(tools, Some(binding), true, name, client, snapshot);
         if alternative["variants"][0]["source"] == "control" {
             choices.push(alternative["variants"][0].clone());
         }
@@ -185,6 +243,30 @@ mod tests {
             invoke: Arc::new(|_, _| panic!("draft must be inert")),
             remember: None,
         }
+    }
+
+    #[test]
+    fn track_drafts_preserve_the_window_without_changing_the_event_stream() {
+        let mut tool = external("input_track");
+        tool.spec["group"] = json!("input");
+        let events = json!([{"at_ms":0,"action":"button_down","button":"left","x":3,"y":8},
+            {"at_ms":40,"action":"button_up","button":"left","x":3,"y":8}]);
+        let args = json!({"events":events});
+        assert!(simple_click(&args).is_some());
+        let binding = json!({"process":"edit.exe","titleContains":"标题"});
+        let event = track(&[tool], "input_track", args, Some(("标题", &binding)), None);
+        assert_eq!(
+            event["variants"][0]["step"]["args"],
+            json!({"events":events,
+            "window_id":{"$window":binding},"mode":"foreground","backend":"sendinput"})
+        );
+        let mut long = json!({"events":events});
+        long["events"][1]["at_ms"] = json!(520);
+        assert!(simple_click(&long).is_none());
+        assert_eq!(
+            track(&[], "input_track", long, None, None)["selected"],
+            false
+        );
     }
 
     #[test]
@@ -227,6 +309,25 @@ mod tests {
     }
 
     #[test]
+    fn precise_binding_survives_recording_without_temporary_ids() {
+        let mut tool = external("press_key");
+        tool.spec["group"] = json!("input");
+        let selector = json!({"process":"note.exe","class":"Edit","titleContains":"文档"});
+        let row = input(
+            &[tool],
+            Some(("文档 1", &selector)),
+            false,
+            "press_key",
+            json!({"key":"F3"}),
+            &Snapshot::default(),
+        );
+        assert_eq!(
+            row["variants"][0]["step"]["args"]["window_id"],
+            json!({"$window":selector})
+        );
+    }
+
+    #[test]
     fn uncertain_left_click_requires_explicit_coordinate_confirmation() {
         let mut tool = external("click_window");
         tool.spec["group"] = json!("input");
@@ -234,7 +335,7 @@ mod tests {
         for controls in [false, true] {
             let row = input(
                 &tools,
-                "fixture",
+                Some(("fixture", &json!("fixture"))),
                 controls,
                 "click_window",
                 json!({"button":"left","x":10,"y":16}),

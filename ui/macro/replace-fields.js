@@ -1,4 +1,5 @@
 import {branches} from './action-links.js'
+import {terms,unary,draftKey} from './predicate.js'
 
 // Folding only ASCII letters keeps offsets in the original UTF-16 string,
 // including after characters such as İ whose Unicode lowercase expands.
@@ -98,7 +99,12 @@ export function replacementRows(items,query,{schema=()=>undefined,selected,actio
         field('windowTitle','窗口标题',true)
         node.locators.forEach((locator,i)=>parameters(locator,['locators',i],'定位 '+(i+1)+' · '))
         break
-      case 'if':field('right','比较值');break
+      case 'if':case 'while':
+        terms(node).forEach((term,i)=>{
+          if(!unary(term)&&!has(node.drafts,draftKey(i)))
+            literal(term.right,i?['extra',i-1,'right']:['right'],i?'比较值 '+(i+1):'比较值')
+        })
+        break
       case 'task':field('taskId','任务 ID',true);break
       case 'return':field('value','返回值');break
       case 'variable':

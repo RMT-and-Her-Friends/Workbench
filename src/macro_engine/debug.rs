@@ -4,6 +4,7 @@ use super::{Node, StepData, Variables};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, HashSet},
     sync::{
         Mutex,
@@ -75,14 +76,25 @@ impl Snapshot {
     }
 }
 
-// Nested flows share one clock. Never charge a wait-condition timeout for
-// time the interpreter spent waiting for the user at a breakpoint.
-#[derive(Default)]
-pub(super) struct Clock(Duration);
+// Nested flows share one clock. Deduct host pauses in ordinary runs and
+// inspection time in debug runs without exposing ordinary scopes.
+pub(super) struct Clock<'a> {
+    pub(super) debugging: bool,
+    host_paused: &'a Cell<Duration>,
+    inspecting: Duration,
+}
 
-impl Clock {
+impl<'a> Clock<'a> {
+    pub(super) fn new(debugging: bool, host_paused: &'a Cell<Duration>) -> Self {
+        Self {
+            debugging,
+            host_paused,
+            inspecting: Duration::ZERO,
+        }
+    }
+
     pub(super) fn now(&self) -> Instant {
-        Instant::now() - self.0
+        Instant::now() - self.host_paused.get() - self.inspecting
     }
 
     pub(super) fn inspect(
@@ -92,6 +104,9 @@ impl Clock {
         internal: bool,
         dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, super::Fault>,
     ) -> Result<(), super::Fault> {
+        if !self.debugging {
+            return Ok(());
+        }
         let start = Instant::now();
         let changes = dispatch(node, StepData::Inspect(Snapshot::new(scope), internal))?;
         if let Value::Object(edits) = changes {
@@ -101,7 +116,7 @@ impl Clock {
                 }
             }
         }
-        self.0 += start.elapsed();
+        self.inspecting += start.elapsed();
         Ok(())
     }
 }
@@ -237,6 +252,20 @@ mod tests {
         serde_json::from_value(json!({"kind":"tool","id":"n","plugin":"demo",
             "server":"srv","rawName":"step","breakpoint":true}))
         .unwrap()
+    }
+
+    #[test]
+    fn ordinary_run_clock_deducts_host_pauses_and_never_inspects_breakpoints() {
+        let paused = Cell::default();
+        let mut clock = Clock::new(false, &paused);
+        clock
+            .inspect(&node(), &mut Variables::new(), false, &mut |_, _| {
+                panic!("ordinary run exposed a debug snapshot")
+            })
+            .unwrap();
+        let start = clock.now();
+        paused.set(Duration::from_secs(5));
+        assert!(start.duration_since(clock.now()) > Duration::from_secs(4));
     }
 
     #[test]

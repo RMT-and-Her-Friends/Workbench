@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import {mkdir,mkdtemp,readFile,readdir,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import {getTargets,launch,root,setValue} from './windows.mjs'
+import {getTargets,launch,root,setValue,sleep} from './windows.mjs'
 
 const port=9402
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-tasks-'))
@@ -16,11 +16,23 @@ const gate={kind:'variable',id:'gate',scope:'shared',name:'放行',op:'wait',val
 const done=value=>({kind:'return',id:'done',value})
 const payload={total:42,flags:[false,null]}
 const ask=(id,expr)=>({...spawn(id,id),macroId:'tool',args:{算式:expr}})
+const manage=(id,op)=>({kind:'task',id,op,taskId:ref('任务'),saveAs:id})
 const items=[
   macro('edit','汇总结果',[spawn('seed','备用任务')]),
   macro('calc','计算小计',[done(payload)]),
   macro('batch','批量处理',[spawn('first','任务甲'),spawn('second','任务乙'),spawn('third','任务丙',true),gate]),
   macro('hold','等待放行',[{...gate,breakpoint:true}]),
+  macro('brief','短时等待共享变量',[{...gate,name:'短时放行',timeoutMs:1800},done(73)]),
+  macro('briefParent','短时等待任务',[{...spawn('launch','任务'),macroId:'brief'},
+    {...manage('answer','wait'),timeoutMs:1800},done(ref('answer'))]),
+  macro('manage','按编号暂停和继续',[spawn('launch','任务'),
+    manage('first','pause'),manage('again','pause'),manage('before','query'),
+    manage('resume','resume'),manage('after','query'),manage('cancel','stop'),
+    done(['first','again','before.status','resume','after.status','cancel'].map(ref))]),
+  {...macro('limited','限时暂停',[spawn('linked','关联'),spawn('independent','独立',true),gate]),maxRunSeconds:2},
+  {...macro('limitedTool','限时确认',[{id:'calc',kind:'tool',plugin:'rmt-basic',server:'basic',
+    rawName:'calculate',args:{expression:'2 * 4'}}]),maxRunSeconds:2},
+  macro('limitedAsk','启动限时确认',[{...spawn('start','任务'),macroId:'limitedTool'}]),
   macro('policies','连续授权',[
     {id:'calc',kind:'tool',plugin:'rmt-basic',server:'basic',rawName:'calculate',args:{expression:'6 * 7'}},
     {id:'delay',kind:'tool',plugin:'rmt-basic',server:'basic',rawName:'wait',args:{milliseconds:10}}
@@ -133,6 +145,7 @@ async function run(id,count){
 }
 const finished=id=>wait('trace.done['+JSON.stringify(id)+']')
 const running=id=>wait(el(row(id))+'?.dataset.state==="running"')
+const pausedRow=id=>wait(el(row(id))+'?.dataset.state==="paused"')
 async function stopped(id){
   assert.equal((await finished(id)).cancelled,true)
   await wait(el(row(id))+'?.dataset.state==="stopped"')
@@ -143,6 +156,10 @@ async function panel(){
   assert.equal(new Set([parent,a,b,c]).size,4)
   await wait('trace.ready.length===4')
   assert.deepEqual((await ui('trace.ready')).sort(),[parent,a,b,c].sort())
+  await click(role('macro-run-pause'))
+  await wait(el(role('macro-status'))+'.dataset.state==="paused"')
+  await click(role('macro-run-resume'))
+  await wait(el(role('macro-status'))+'.dataset.state==="running"')
   await click(role('macro-tasks'))
   await wait(el(role('macro-task-panel'))+'?.open')
   await running(parent)
@@ -158,6 +175,13 @@ async function panel(){
   await mkdir(output,{recursive:true})
   const {result}=await app.main.send('Page.captureScreenshot',{format:'png'})
   await writeFile(path.join(output,'macro-tasks.png'),Buffer.from(result.data,'base64'))
+  await click(row(a)+' '+role('task-pause'))
+  await pausedRow(a)
+  for(const id of [parent,b,c])await running(id)
+  await click(row(a)+' '+role('task-resume'))
+  await running(a)
+  await click(row(a)+' '+role('task-pause'))
+  await pausedRow(a)
   await click(row(a)+' '+role('task-stop'))
   await stopped(a)
   for(const id of [parent,b,c])await running(id)
@@ -169,6 +193,51 @@ async function panel(){
   await stopped(c)
   await click(role('task-close'))
   console.log('PASS concurrent instances, panel hierarchy, selective stop, linked cancellation and detached stop-all')
+}
+async function pauseAndDeadline(){
+  const [task]=await run('manage',1)
+  const parent=await finished(task.parentId)
+  assert.equal(parent.error,null)
+  const [first,again,before,resumed,after,cancelled]=JSON.parse(parent.returnValue)
+  assert.ok(['pausing','paused'].includes(before))
+  assert.deepEqual([first,again,resumed,after,cancelled],[true,false,true,'running',true])
+  assert.equal((await finished(task.id)).cancelled,true)
+  const [linked,independent]=await run('limited',2)
+  await wait('trace.ready.length===3')
+  await click(role('macro-run-pause'))
+  await wait(el(role('macro-status'))+'.dataset.state==="paused"')
+  const deadline=await finished(linked.parentId)
+  assert.equal(deadline.cancelled,false)
+  assert.equal(deadline.timedOut,true)
+  assert.match(deadline.error,/宏运行超时.*2 秒/)
+  assert.equal((await finished(linked.id)).cancelled,true)
+  await wait(el(role('macro-status'))+'.textContent.includes("宏运行超时")')
+  await click(role('macro-tasks'))
+  await running(independent.id)
+  await click(row(independent.id)+' '+role('task-stop'))
+  await stopped(independent.id)
+  await click(role('task-close'))
+  console.log('PASS pause and resume actions, wall-clock limit during pause, linked cancellation and independent lifetime')
+}
+async function activeWaitTime(){
+  const [task]=await run('briefParent',1)
+  await wait('trace.ready.length===1')
+  await click(role('macro-tasks'))
+  const both=[task.parentId,task.id]
+  for(const id of both)await click(row(id)+' '+role('task-pause'))
+  for(const id of both)await pausedRow(id)
+  await sleep(2050)
+  for(const id of both)await click(row(id)+' '+role('task-resume'))
+  for(const id of both)await running(id)
+  await sleep(100)
+  await ui(`import('./protocol.js').then(({request})=>request('macro.shared',{op:'set',name:'短时放行',value:true}))`)
+  for(const id of both){
+    const result=await finished(id)
+    assert.equal(result.error,null)
+    assert.equal(result.returnValue,'73')
+  }
+  await click(role('task-close'))
+  console.log('PASS paused time does not consume shared-variable or task waits')
 }
 async function results(){
   const [held,calc]=await run('edit',2)
@@ -182,6 +251,7 @@ async function results(){
   const [timed]=await run('timeout',1)
   const failed=await finished(timed.parentId)
   assert.equal(failed.cancelled,false)
+  assert.equal(failed.timedOut,false)
   assert.match(failed.error,/超时/)
   assert.equal((await finished(timed.id)).cancelled,true)
   const [live]=await run('background',1)
@@ -273,7 +343,12 @@ async function approvals(){
   for(const task of [first,second])await wait(el(row(task.id))+'?.dataset.state==="approval"')
   assert.ok(await ui(el(row(first.id)) + '.innerText.includes("14 * 3")'))
   assert.ok(await ui(el(row(second.id)) + '.innerText.includes("19 * 2")'))
+  await click(row(first.id)+' '+role('task-pause'))
+  await wait(el(row(first.id)+' '+role('task-resume'))+'?.getClientRects().length')
   await click(row(first.id)+' '+role('task-allow'))
+  await pausedRow(first.id)
+  assert.equal(await ui('!!'+el(row(first.id)+' '+role('task-allow'))),false)
+  await click(row(first.id)+' '+role('task-resume'))
   assert.equal(JSON.parse((await finished(first.id)).returnValue),42)
   assert.equal(await ui(el(row(second.id))+'.dataset.state'),'approval')
   await click(row(second.id)+' '+role('task-deny'))
@@ -281,11 +356,23 @@ async function approvals(){
   assert.ok(denied.error&&!denied.cancelled)
   await wait(el(row(second.id))+'?.dataset.state==="error"')
   await click(role('task-close'))
+  const [limited]=await run('limitedAsk',1)
+  await click(role('macro-tasks'))
+  await wait(el(row(limited.id))+'?.dataset.state==="approval"')
+  const expired=await finished(limited.id)
+  assert.equal(expired.cancelled,false)
+  assert.equal(expired.timedOut,true)
+  assert.match(expired.error,/宏运行超时.*2 秒/)
+  await wait(el(row(limited.id))+'?.dataset.state==="error"')
+  assert.equal(await ui('!!'+el(row(limited.id)+' '+role('task-allow'))),false)
+  await click(role('task-close'))
   console.log('PASS async arguments and independent approvals for two instances after parent completion')
 }
 try{
   await prepare()
   await panel()
+  await pauseAndDeadline()
+  await activeWaitTime()
   await results()
   await handoff()
   await delayedStart()

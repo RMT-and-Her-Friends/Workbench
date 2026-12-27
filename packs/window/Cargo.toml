@@ -5,10 +5,12 @@ edition = "2024"
 rust-version = "1.92"
 publish = false
 
+[dependencies]
+serde_json = "1"
+
 [target.'cfg(windows)'.dependencies]
 rmt-mcp-server = { path = "../server", version = "0.1.0" }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 base64 = "0.23"
 sha2 = "0.11"
 windows = { version = "0.62.2", features = [

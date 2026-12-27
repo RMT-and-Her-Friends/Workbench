@@ -106,6 +106,8 @@ async function picker(){
   assert.ok(!JSON.stringify(tree).includes(secret))
   assert.ok(await ui('document.querySelector("'+options+'[data-automation-id=disabled]").disabled'))
   assert.equal(await ui('!!document.querySelector("'+options+'[data-automation-id=secret]")'),false)
+  await click('[data-role=macro-control-full]')
+  assert.ok(!await ui('document.querySelector("'+options+'[data-automation-id=secondButton]").disabled'))
   if(process.env.RMT_UIA_SHOTS==='1'){
     const {result}=await app.main.send('Page.captureScreenshot',{format:'png'})
     await writeFile(path.join(root,'target','uia-picker.png'),Buffer.from(result.data,'base64'))
@@ -114,11 +116,20 @@ async function picker(){
   assert.equal(await ui('document.querySelectorAll("'+options+':not([hidden])").length'),1)
   await click(options+'[data-automation-id=secondButton]')
   await app.main.wait('document.querySelector("'+card+' [data-param=automation_id]")?.value==="secondButton"')
+  const chain=JSON.parse(await ui('document.querySelector("'+card+' [data-param=ancestors]").value'))
+  assert.ok(chain.length)
+  assert.equal(chain.at(-1).automation_id,'second')
   for(const [key,value] of Object.entries(scoped))
     assert.equal(await ui('document.querySelector("'+card+' [data-param='+key+']").value'),value)
   assert.ok(await ui('document.querySelector("'+card+'").scrollWidth<=document.querySelector("'+card+'").clientWidth'))
+  await click(card+' [data-role=macro-adopt-definition]')
+  await until('persisted reviewed control path',async()=>{
+    const {items}=JSON.parse(await readFile(path.join(home,'macros','library.json'),'utf8'))
+    const selected=items.find(m=>m.id===actions.id).steps.find(s=>s.rawName==='invoke_control')
+    return !!selected.definition&&selected.args.ancestors?.at(-1)?.automation_id==='second'
+  })
   assert.deepEqual(signals,[])
-  console.log('PASS UIA picker, filtering, disabled states and exact selector binding without input')
+  console.log('PASS UIA picker, filtering, disabled states, reviewed control path and persistence without input')
 }
 async function run(item,expectedError){
   await click('[data-macro-id="'+item.id+'"]')
@@ -286,9 +297,52 @@ async function repair(){
   console.log('PASS debugging a synchronous child, picking a control manually, and saving to the correct macro despite equal step IDs')
 }
 
-async function locate(){
+async function searchEditor(){
   await click('[data-macro-id="'+target.id+'"]')
   await click('[data-macro-tool=target]')
+  const field=key=>'[data-role=target-search] [data-param="'+key+'"]'
+  const put=(key,value)=>setValue(app.main,field(key),String(value))
+  const set=(key,value)=>setValue(app.main,'[data-role=target-'+key+']',value)
+  const saved=async()=>{
+    const {items}=JSON.parse(await readFile(path.join(home,'macros','library.json'),'utf8'))
+    return items.find(m=>m.id===target.id).steps[0]?.locators[0]
+  }
+  await click('[data-role=target-search] summary')
+  for(const key of ['path','desktop','window_id','max_results','points']){
+    assert.equal(await ui('!!document.querySelector('+JSON.stringify(field(key))+')'),false)
+  }
+  await set('text','^OK$')
+  const region={x:0,y:3,width:420,height:110}
+  for(const [key,value] of Object.entries(region))await put(key,value)
+  await put('language','en-US')
+  await put('regex',true)
+  await put('case_sensitive',true)
+  await until('stored OCR options',async()=>(await saved())?.args.case_sensitive===true)
+  assert.deepEqual((await saved()).args,{text:'^OK$',region,language:'en-US',regex:true,case_sensitive:true})
+  await set('type','image')
+  await set('image',template)
+  await click('[data-role=target-search] summary')
+  await put('tolerance',12)
+  await put('grayscale',true)
+  await put('similarity','0.92')
+  await until('stored template options',async()=>(await saved())?.args.similarity===0.92)
+  assert.deepEqual((await saved()).args,{template_path:template,tolerance:12,grayscale:true,similarity:0.92})
+  await put('scales','[0.75,1,1.25]')
+  await until('stored multi-scale template',async()=>(await saved())?.args.scales?.length===3)
+  assert.deepEqual((await saved()).args.scales,[0.75,1,1.25])
+  await set('type','color')
+  await set('color','#2244aa')
+  await click('[data-role=target-search] summary')
+  await put('tolerance','1e')
+  await until('incomplete color option',async()=>(await saved())?.drafts?.tolerance==='1e')
+  await put('tolerance',6)
+  await until('stored color option',async()=>(await saved())?.args.tolerance===6)
+  assert.deepEqual(await saved(),{type:'color',args:{color:'#2244aa',tolerance:6}})
+  console.log('PASS scoped visual options, OCR region, color tolerance, template matching and drafts')
+}
+
+async function locate(){
+  await searchEditor()
   const role=key=>'[data-role=target-'+key+']'
   const set=(key,value)=>setValue(app.main,role(key),value)
   const result='document.querySelector("[data-role=target-result]").textContent'
@@ -369,12 +423,16 @@ async function locate(){
   console.log('PASS desktop relative preview, ambiguous stop, ordered control fallback, read-only test and exactly one invocation')
 }
 
-try{
+async function suite(){
   assert.equal((await getTargets(port)).length,0,'test port occupied')
   await mkdir(path.join(home,'macros'),{recursive:true})
   await writeFile(path.join(home,'macros','library.json'),JSON.stringify({
     version:1,items:[inspect,denied,actions,target,broken,child,parent,...failures.map(([item])=>item)]
   }))
+  if(process.env.RMT_TARGET_EDITOR_ONLY==='1'){
+    app=await launch({home,port})
+    return searchEditor()
+  }
   await new Promise(resolve=>model.listen(0,'127.0.0.1',resolve))
   const plugin=path.join(home,'plugins','probe'),schema='https://agent-plugins.org/schemas/1.1.0/'
   await mkdir(plugin,{recursive:true})
@@ -401,6 +459,7 @@ try{
   assert.deepEqual(password,{found:false})
   console.log('PASS UIA control tree, parent scope, mismatched parents and password exclusion')
   await picker()
+  if(process.env.RMT_UIA_PICKER_ONLY==='1')return
   await run(denied)
   for(const [item,error] of failures)await run(item,error)
   assert.deepEqual(signals,[])
@@ -417,8 +476,9 @@ try{
     console.error(await ui('[document.querySelector(".mc-repair")?.innerText,document.querySelector("[data-role=macro-status]").innerText,trace.events.slice(-5).map(e=>[e.step.name,e.step.state])]'))
     throw error
   }
-}finally{
-  model.close()
+}
+try{await suite()}finally{
+  if(model.listening)model.close()
   if(fixture&&fixture.exitCode===null)fixture.kill()
   try{await app?.close()}finally{
     assert.equal(path.dirname(temp),path.resolve(os.tmpdir()))

@@ -1,13 +1,17 @@
-//! Local time, cancellable delay, decimal arithmetic and macro control flow.
+//! Date/time tools, cancellable delays, random integers, arithmetic and macro control flow.
+mod dates;
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
 const MAX_EXPRESSION: usize = 512;
 const MAX_WAIT_MS: u64 = 10_000;
+const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
 const DEFAULT_COUNT: u64 = 3;
 const DEFAULT_INTERVAL_MS: u64 = 500;
 const DEFAULT_TIMEOUT_MS: u64 = 10_000;
@@ -19,9 +23,11 @@ fn main() {
 }
 
 fn catalog() -> Vec<Value> {
-    vec![
+    let integers = RandomInteger::default();
+    let delay = RandomDelay::default();
+    let mut tools = vec![
         json!({
-            "name":"calculate", "title":"计算", "group":"basic",
+            "name":"calculate","risk":"localRead", "title":"计算", "group":"basic",
             "description":"计算十进制四则运算，支持 +、-、*、/、括号和一元负号。使用浮点数，结果可能有舍入误差。",
             "approval":false, "parameters":{
                 "type":"object","additionalProperties":false,"required":["expression"],
@@ -33,14 +39,14 @@ fn catalog() -> Vec<Value> {
             }
         }),
         json!({
-            "name":"get_current_time", "title":"获取本机时间", "group":"basic",
+            "name":"get_current_time","risk":"localRead", "title":"获取本机时间", "group":"basic",
             "description":"获取用户电脑的本地日期和时间，精确到秒。",
             "approval":false, "parameters":{
                 "type":"object","properties":{},"required":[],"additionalProperties":false
             }
         }),
         json!({
-            "name":"wait", "title":"等待", "group":"basic",
+            "name":"wait","risk":"localRead", "title":"等待", "group":"basic",
             "description":"等待指定毫秒数再执行后续步骤。适合短暂等待窗口刷新，最长 10 秒，支持中途停止。",
             "approval":false, "parameters":{
                 "type":"object","additionalProperties":false,"required":["milliseconds"],
@@ -48,7 +54,37 @@ fn catalog() -> Vec<Value> {
             }
         }),
         json!({
-            "name":"repeat_count", "title":"次数循环", "group":"basic",
+            "name":"random_integer","risk":"localRead", "title":"随机整数", "group":"basic",
+            "description":"在下限与上限之间随机取一个整数，包含两端。下限不能大于上限。",
+            "approval":false, "parameters":{
+                "type":"object","additionalProperties":false,"required":[],
+                "properties":{
+                    "min":{"type":"integer","title":"下限","minimum":-MAX_SAFE_INTEGER,"maximum":MAX_SAFE_INTEGER,"default":integers.min},
+                    "max":{"type":"integer","title":"上限","minimum":-MAX_SAFE_INTEGER,"maximum":MAX_SAFE_INTEGER,"default":integers.max}
+                }
+            },
+            "outputSchema":{
+                "type":"object","additionalProperties":false,"required":["value"],
+                "properties":{"value":{"type":"integer","title":"随机整数","minimum":-MAX_SAFE_INTEGER,"maximum":MAX_SAFE_INTEGER}}
+            }
+        }),
+        json!({
+            "name":"random_wait","risk":"localRead", "title":"随机间隔", "group":"basic",
+            "description":"在指定范围内随机等待整数毫秒，包含两端。下限不能大于上限，最长 10 秒，支持中途停止。",
+            "approval":false, "parameters":{
+                "type":"object","additionalProperties":false,"required":[],
+                "properties":{
+                    "min_ms":{"type":"integer","title":"最短间隔（毫秒）","minimum":1,"maximum":MAX_WAIT_MS,"default":delay.min_ms},
+                    "max_ms":{"type":"integer","title":"最长间隔（毫秒）","minimum":1,"maximum":MAX_WAIT_MS,"default":delay.max_ms}
+                }
+            },
+            "outputSchema":{
+                "type":"object","additionalProperties":false,"required":["milliseconds"],
+                "properties":{"milliseconds":{"type":"integer","title":"选定间隔（毫秒）","minimum":1,"maximum":MAX_WAIT_MS}}
+            }
+        }),
+        json!({
+            "name":"repeat_count","risk":"localRead", "title":"次数循环", "group":"basic",
             "description":"按指定次数执行循环体，返回从 1 开始的当前轮次。由宿主传入上轮状态。",
             "approval":false, "parameters":{
                 "type":"object","additionalProperties":false,"required":["_flow"],
@@ -76,7 +112,26 @@ fn catalog() -> Vec<Value> {
             "条件循环",
             "每轮先检测条件，符合目标状态时执行循环体，间隔一段时间再检测。",
         ),
-    ]
+        json!({
+            "name":"calculate_expression","risk":"localRead","title":"变量计算","group":"basic","approval":false,
+            "description":"用显式绑定的数字计算四则运算表达式，例如 单价 * 数量 - 优惠。支持括号和一元负号，浮点结果可能有舍入误差。",
+            "parameters":{
+                "type":"object","additionalProperties":false,"required":["expression","variables"],
+                "properties":{
+                    "expression":{"type":"string","title":"表达式","minLength":1,"maxLength":MAX_EXPRESSION},
+                    "variables":{"type":"object","title":"变量绑定","default":{},
+                        "description":"名称由字母、汉字、数字或下划线组成，不能以数字开头。每个名称对应一个数字。",
+                        "additionalProperties":{"type":"number"}}
+                }
+            },
+            "outputSchema":{
+                "type":"object","additionalProperties":false,"required":["value"],
+                "properties":{"value":{"type":"number","title":"计算结果"}}
+            }
+        }),
+    ];
+    tools.extend(dates::catalog());
+    tools
 }
 
 fn condition_tool(name: &str, title: &str, description: &str) -> Value {
@@ -105,7 +160,7 @@ fn condition_tool(name: &str, title: &str, description: &str) -> Value {
         properties["timeout_ms"] = json!({"type":"integer","title":"超时时间 (ms)","minimum":1,"default":DEFAULT_TIMEOUT_MS});
     }
     json!({
-        "name":name,"title":title,"group":"basic","description":description,"approval":false,
+        "name":name,"risk":"localRead","title":title,"group":"basic","description":description,"approval":false,
         "parameters":{"type":"object","additionalProperties":false,"required":["_flow"],"properties":properties}
     })
 }
@@ -118,8 +173,67 @@ struct Calculation {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct BoundCalculation {
+    expression: String,
+    variables: BTreeMap<String, f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Delay {
     milliseconds: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RandomInteger {
+    min: i64,
+    max: i64,
+}
+
+impl Default for RandomInteger {
+    fn default() -> Self {
+        Self { min: 0, max: 10 }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RandomDelay {
+    min_ms: u64,
+    max_ms: u64,
+}
+
+impl Default for RandomDelay {
+    fn default() -> Self {
+        Self {
+            min_ms: 500,
+            max_ms: 1000,
+        }
+    }
+}
+
+fn random_integer(min: i64, max: i64) -> Result<i64, String> {
+    if min > max {
+        return Err("下限不能大于上限。".into());
+    }
+    if min < -MAX_SAFE_INTEGER || max > MAX_SAFE_INTEGER {
+        return Err(format!(
+            "随机整数应在 -{MAX_SAFE_INTEGER} 至 {MAX_SAFE_INTEGER} 之间。"
+        ));
+    }
+    if min == max {
+        return Ok(min);
+    }
+    let width = (max - min + 1) as u64;
+    // Discard 2^64 % width outcomes so each remainder is equally likely.
+    let threshold = width.wrapping_neg() % width;
+    loop {
+        let draw = getrandom::u64().map_err(|_| "无法获取系统随机数。")?;
+        if draw >= threshold {
+            return Ok(min + (draw % width) as i64);
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -236,6 +350,22 @@ fn check(cancelled: &AtomicBool) -> Result<(), String> {
     }
 }
 
+fn checked_delay(ms: u64) -> Result<u64, String> {
+    if !(1..=MAX_WAIT_MS).contains(&ms) {
+        return Err(format!("等待时间应为 1 至 {MAX_WAIT_MS} 毫秒。"));
+    }
+    Ok(ms)
+}
+
+fn wait(milliseconds: u64, cancelled: &AtomicBool) -> Result<Value, String> {
+    let deadline = Instant::now() + Duration::from_millis(milliseconds);
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        check(cancelled)?;
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
+    }
+    Ok(json!({"milliseconds":milliseconds}))
+}
+
 fn execute(name: &str, arguments: &str, cancelled: &AtomicBool) -> Result<Value, String> {
     check(cancelled)?;
     // Require objects because serde also accepts positional arrays for structs.
@@ -245,39 +375,70 @@ fn execute(name: &str, arguments: &str, cancelled: &AtomicBool) -> Result<Value,
     let value = match name {
         "repeat_count" => repeat_count(arguments)?,
         "wait_condition" | "while_condition" => condition_step(name, arguments)?,
+        "random_integer" => {
+            let RandomInteger { min, max } =
+                serde_json::from_str(arguments).map_err(|_| BAD_ARGS)?;
+            json!({"value":random_integer(min, max)?})
+        }
         "wait" => {
             let Delay { milliseconds } = serde_json::from_str(arguments).map_err(|_| BAD_ARGS)?;
-            if !(1..=MAX_WAIT_MS).contains(&milliseconds) {
-                return Err("等待时间应为 1 至 10000 毫秒。".into());
-            }
-            let deadline = Instant::now() + Duration::from_millis(milliseconds);
-            while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-                check(cancelled)?;
-                std::thread::sleep(remaining.min(Duration::from_millis(20)));
-            }
-            json!({"milliseconds":milliseconds})
+            wait(checked_delay(milliseconds)?, cancelled)?
+        }
+        "random_wait" => {
+            let RandomDelay { min_ms, max_ms } =
+                serde_json::from_str(arguments).map_err(|_| BAD_ARGS)?;
+            let min = checked_delay(min_ms)? as i64;
+            let max = checked_delay(max_ms)? as i64;
+            wait(random_integer(min, max)? as u64, cancelled)?
         }
         "calculate" => {
             let Calculation { expression } =
                 serde_json::from_str(arguments).map_err(|_| BAD_ARGS)?;
-            if expression.len() > MAX_EXPRESSION || !expression.is_ascii() {
+            if !expression.is_ascii() {
                 return Err(BAD_EXPRESSION.into());
             }
-            let mut input = expression.as_str();
-            let parsed = Expression::parse(&mut input, 1, 0)?;
-            if !input.trim().is_empty() {
-                return Err(BAD_EXPRESSION.into());
-            }
-            json!({"value":parsed.value()?})
+            calculate(&expression, &BTreeMap::new())?
+        }
+        "calculate_expression" => {
+            let BoundCalculation {
+                expression,
+                variables,
+            } = serde_json::from_str(arguments).map_err(|_| "请为每个表达式变量绑定一个数字。")?;
+            calculate(&expression, &variables)?
         }
         "get_current_time" => {
             let Empty {} = serde_json::from_str(arguments).map_err(|_| BAD_ARGS)?;
             json!({"local":local_time()?})
         }
-        _ => return Err("不支持此工具。".into()),
+        _ => dates::execute(name, arguments)?,
     };
     check(cancelled)?;
     Ok(value)
+}
+
+fn identifier_start(c: char) -> bool {
+    c == '_' || c.is_alphabetic()
+}
+
+fn identifier_part(c: char) -> bool {
+    identifier_start(c) || c.is_ascii_digit()
+}
+
+fn calculate(expression: &str, variables: &BTreeMap<String, f64>) -> Result<Value, String> {
+    if expression.chars().count() > MAX_EXPRESSION {
+        return Err(BAD_EXPRESSION.into());
+    }
+    for name in variables.keys() {
+        if !name.starts_with(identifier_start) || !name.chars().all(identifier_part) {
+            return Err("表达式变量名应以字母、汉字或下划线开头，后续还可以包含数字。".into());
+        }
+    }
+    let mut input = expression;
+    let parsed = Expression::parse(&mut input, variables, 1, 0)?;
+    if !input.trim().is_empty() {
+        return Err(BAD_EXPRESSION.into());
+    }
+    Ok(json!({"value":parsed.value()?}))
 }
 
 enum Expression {
@@ -287,19 +448,33 @@ enum Expression {
 }
 
 impl Expression {
-    fn parse(input: &mut &str, minimum: u8, depth: usize) -> Result<Self, String> {
+    fn parse(
+        input: &mut &str,
+        variables: &BTreeMap<String, f64>,
+        minimum: u8,
+        depth: usize,
+    ) -> Result<Self, String> {
         if depth > 32 {
             return Err("表达式嵌套过深。".into());
         }
         *input = input.trim_start();
         let mut left = if let Some(tail) = input.strip_prefix('-') {
             *input = tail;
-            Self::Negative(Box::new(Self::parse(input, 3, depth + 1)?))
+            Self::Negative(Box::new(Self::parse(input, variables, 3, depth + 1)?))
         } else if let Some(tail) = input.strip_prefix('(') {
             *input = tail;
-            let nested = Self::parse(input, 1, depth + 1)?;
+            let nested = Self::parse(input, variables, 1, depth + 1)?;
             *input = input.trim_start().strip_prefix(')').ok_or(BAD_EXPRESSION)?;
             nested
+        } else if input.starts_with(identifier_start) {
+            let rest = input.trim_start_matches(identifier_part);
+            let name = &input[..input.len() - rest.len()];
+            *input = rest;
+            Self::Number(
+                *variables
+                    .get(name)
+                    .ok_or_else(|| format!("未绑定表达式变量「{name}」。"))?,
+            )
         } else {
             let rest = input.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
             let number = input[..input.len() - rest.len()]
@@ -322,7 +497,7 @@ impl Expression {
                 break;
             }
             *input = &input[1..];
-            let right = Self::parse(input, precedence + 1, depth + 1)?;
+            let right = Self::parse(input, variables, precedence + 1, depth + 1)?;
             left = Self::Binary(Box::new(left), op, Box::new(right));
         }
         Ok(left)
@@ -396,7 +571,7 @@ mod tests {
     #[test]
     fn catalog_has_strict_schemas_and_no_approvals() {
         let tools = catalog();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 16);
         assert_eq!(tools[0]["outputSchema"]["required"], json!(["value"]));
         assert_eq!(
             tools[0]["outputSchema"]["properties"]["value"]["type"],
@@ -406,9 +581,19 @@ mod tests {
             "calculate",
             "get_current_time",
             "wait",
+            "random_integer",
+            "random_wait",
             "repeat_count",
             "wait_condition",
             "while_condition",
+            "calculate_expression",
+            "timestamp_to_date",
+            "date_to_timestamp",
+            "format_date",
+            "add_time",
+            "time_difference",
+            "wait_duration",
+            "wait_until",
         ]) {
             assert_eq!(item["name"], name);
             assert_eq!(item["group"], "basic");
@@ -600,6 +785,44 @@ mod tests {
     }
 
     #[test]
+    fn expression_names_resolve_only_to_supplied_numbers() {
+        let calc = |expression: &str, variables: Value| {
+            run(
+                "calculate_expression",
+                &json!({"expression":expression,"variables":variables}).to_string(),
+            )
+        };
+        let vars = json!({"单价":12.5,"n2":3,"_discount":2});
+        assert_eq!(
+            calc("-(单价*n2 - _discount) / 2", vars.clone()).unwrap()["value"],
+            -17.75
+        );
+        for expression in [
+            "单价 + 未定义",
+            "单价.value",
+            "单价()",
+            "单价[0]",
+            "单价;1",
+            "单价/(n2-3)",
+            "2单价",
+        ] {
+            assert!(calc(expression, vars.clone()).is_err());
+        }
+        for invalid in [
+            json!({"n":"1+2"}),
+            json!({"n":true}),
+            json!({"n":{"$var":"x"}}),
+            json!({"n":[2]}),
+            json!({"n":2,"1bad":1}),
+            json!({"n":2,"":3}),
+        ] {
+            assert!(calc("n", invalid).is_err());
+        }
+        assert!(calc(&"名".repeat(MAX_EXPRESSION + 1), json!({})).is_err());
+        assert!(run("calculate", r#"{"expression":"n","variables":{"n":2}}"#).is_err());
+    }
+
+    #[test]
     fn time_is_local_and_cancellable() {
         let value = run("get_current_time", "{}").unwrap();
         let local = value["local"].as_str().unwrap();
@@ -609,6 +832,64 @@ mod tests {
             execute("get_current_time", "{}", &AtomicBool::new(true)).unwrap_err(),
             "已取消"
         );
+    }
+
+    #[test]
+    fn random_integer_accepts_signed_safe_inclusive_ranges() {
+        for endpoint in [-MAX_SAFE_INTEGER, -1, 0, MAX_SAFE_INTEGER] {
+            let args = json!({"min":endpoint,"max":endpoint});
+            assert_eq!(
+                run("random_integer", &args.to_string()).unwrap(),
+                json!({"value":endpoint})
+            );
+        }
+        for (args, range) in [
+            (json!({}), 0..=10),
+            (json!({"max":0}), 0..=0),
+            (json!({"min":10}), 10..=10),
+            (json!({"min":-8,"max":-3}), -8..=-3),
+            (
+                json!({"min":-MAX_SAFE_INTEGER,"max":MAX_SAFE_INTEGER}),
+                -MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER,
+            ),
+        ] {
+            let result = run("random_integer", &args.to_string()).unwrap();
+            assert!(range.contains(&result["value"].as_i64().unwrap()));
+        }
+        for args in [
+            json!({"min":1,"max":0}),
+            json!({"min":-MAX_SAFE_INTEGER-1}),
+            json!({"max":MAX_SAFE_INTEGER+1}),
+            json!({"min":null}),
+            json!({"min":"0"}),
+            json!({"max":1.5}),
+        ] {
+            assert!(run("random_integer", &args.to_string()).is_err());
+        }
+    }
+
+    #[test]
+    fn random_wait_validates_both_bounds_and_reports_the_selected_delay() {
+        let defaults: RandomDelay = serde_json::from_str("{}").unwrap();
+        assert_eq!((defaults.min_ms, defaults.max_ms), (500, 1000));
+        for args in [
+            json!({"min_ms":0}),
+            json!({"max_ms":MAX_WAIT_MS+1}),
+            json!({"min_ms":3,"max_ms":2}),
+            json!({"min_ms":1.5}),
+            json!({"max_ms":"1"}),
+            json!({"min_ms":null}),
+        ] {
+            assert!(run("random_wait", &args.to_string()).is_err());
+        }
+        for max in [1, 5] {
+            let args = json!({"min_ms":1,"max_ms":max});
+            let start = Instant::now();
+            let result = run("random_wait", &args.to_string()).unwrap();
+            let ms = result["milliseconds"].as_u64().unwrap();
+            assert!((1..=max).contains(&ms));
+            assert!(start.elapsed() >= Duration::from_millis(ms));
+        }
     }
 
     #[test]
@@ -623,6 +904,11 @@ mod tests {
         );
         assert!(before.elapsed() >= Duration::from_millis(5));
 
+        assert_wait_interruptible("wait", r#"{"milliseconds":10000}"#);
+        assert_wait_interruptible("random_wait", r#"{"min_ms":10000,"max_ms":10000}"#);
+    }
+
+    fn assert_wait_interruptible(name: &str, arguments: &str) {
         let cancelled = AtomicBool::new(false);
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -630,10 +916,7 @@ mod tests {
                 cancelled.store(true, Ordering::Release);
             });
             let start = Instant::now();
-            assert_eq!(
-                execute("wait", r#"{"milliseconds":10000}"#, &cancelled).unwrap_err(),
-                "已取消"
-            );
+            assert_eq!(execute(name, arguments, &cancelled).unwrap_err(), "已取消");
             assert!(start.elapsed() < Duration::from_secs(2));
         });
     }

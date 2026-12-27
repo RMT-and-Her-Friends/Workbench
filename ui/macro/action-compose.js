@@ -1,6 +1,8 @@
 import {definitionIssue} from './action.js'
-import {branches,hasExecutable,references} from './action-links.js'
-export {branches,references}
+import {predicateIssue} from './predicate.js'
+import {targetIssue} from './target.js'
+import {branches,hasExecutable,loopBody,references} from './action-links.js'
+export {branches,references,portableSteps,definition}
 
 const object=v=>!!v&&typeof v==='object'&&!Array.isArray(v)
 const text=v=>typeof v==='string'&&!!v.trim()
@@ -59,7 +61,7 @@ function selectionContext(item,list,start,count,isLoop){
       }
       let escapes=false
       for(const [key,branch] of Object.entries(branches(n))){
-        const child=scan(branch,after,local,inLoop||n.kind==='flow'&&isLoop(n))
+        const child=scan(branch,after,local,inLoop||loopBody(n,isLoop))
         if(n.feedback?.[key])read(n.feedback[key],child.after,child.local)
         if(child.after&&n.kind==='if')escapes=true
       }
@@ -100,10 +102,12 @@ export function extractAction({item,list,start,count,name,uuid,isLoop=()=>false}
     return state.has(key)
   }
   function run(nodes,state,loop,top=false,feedback=null,branchKey=''){
-    function bind(path){
+    function bind(path,required){
       const key=root(path)
       if(reserved.has(path.split('.')[0]))throw new Error('变量名与作用域冲突，请先重命名「'+path.split('.')[0]+'」。')
       if(key.startsWith('共享.')||check(state,key))return path
+      if(required&&!required.has(key))
+        throw new Error('封装会提前读取可能不存在的「'+key+'」，请将初始化步骤一起封装，或将判断留在原宏中。')
       return input(key)+path.slice(key.length)
     }
     for(const n of nodes){
@@ -116,7 +120,15 @@ export function extractAction({item,list,start,count,name,uuid,isLoop=()=>false}
       if(!loop&&['break','continue'].includes(n.kind))throw new Error('不能跨宏跳出或继续外层循环，请连同循环一起封装。')
       if(n.saveAs==='参数'||n.itemAs==='参数')throw new Error('请先将结果「参数」改名，以免覆盖动作输入。')
       if(Object.keys(n.drafts||{}).length)throw new Error('请先修正未完成的参数编辑。')
-      references(n,bind)
+      if(n.kind==='if'||n.kind==='while'){
+        // Only the first strict comparison guarantees an input. Earlier
+        // bindings may come from a different branch that never ran.
+        const required=new Set()
+        references(n,path=>{
+          required.add(root(path))
+          return bind(path)
+        },path=>bind(path,required))
+      }else references(n,path=>bind(path))
       if(n.kind==='variable'&&n.scope!=='shared'){
         const key=scoped(n)
         if(n.op!=='set'&&!check(state,key)){
@@ -140,13 +152,18 @@ export function extractAction({item,list,start,count,name,uuid,isLoop=()=>false}
         for(const key of new Set([...a.keys(),...b.keys()]))
           if(!key.startsWith('局部.'))state.set(key,!!a.get(key)&&!!b.get(key))
       }
-      if(n.kind==='flow'||n.kind==='try'){
+      if(['flow','while','try'].includes(n.kind)){
         for(const [key,branch] of Object.entries(branches(n))){
           const local=new Map(state)
           if(n.itemAs)local.set(n.itemAs,true)
           if(n.kind==='try'&&key==='catch')local.set('错误',true)
-          run(branch,local,loop||n.kind==='flow'&&isLoop(n),false,n.feedback,key)
-          for(const name of local.keys())if(name.startsWith('宏.')&&!state.has(name))state.set(name,false)
+          run(branch,local,loop||loopBody(n,isLoop),false,n.feedback,key)
+          for(const name of local.keys())if(name.startsWith('宏.')&&!state.has(name)){
+            // Binding a loop-carried value as an input would freeze it at entry.
+            if(n.kind==='while'&&bindings.has(name))
+              throw new Error('「'+name+'」可能沿用上一轮的值，请将初始化步骤一起封装。')
+            state.set(name,false)
+          }
         }
       }
       if(n.saveAs)state.set(n.saveAs,true)
@@ -221,11 +238,17 @@ function portableSteps(nodes,dependency,newId){
         break
       case 'break':case 'continue':break
       case 'return':copy('value');break
-      case 'if':
-        requireValid(text(n.left)&&['eq','ne','lt','le','gt','ge'].includes(n.op)&&Object.hasOwn(n,'right'))
-        copy('left op right')
-        out.then=list(n.then,depth+1)
-        out.else=list(n.else,depth+1)
+      case 'if':case 'while':
+        requireValid(!predicateIssue(n))
+        copy('left op right join')
+        if(n.extra)out.extra=n.extra.map(term=>pick(term,'left op right'))
+        if(n.kind==='while'){
+          copy('maxIterations')
+          out.body=list(n.body,depth+1)
+        }else{
+          out.then=list(n.then,depth+1)
+          out.else=list(n.else,depth+1)
+        }
         break
       case 'try':
         for(const key of ['body','catch','finally'])out[key]=list(n[key],depth+1)
@@ -236,7 +259,7 @@ function portableSteps(nodes,dependency,newId){
         copy('scope name op value expected timeoutMs saveAs')
         break
       case 'task':
-        requireValid(['wait','query','stop'].includes(n.op)&&Object.hasOwn(n,'taskId'))
+        requireValid(['wait','query','pause','resume','stop'].includes(n.op)&&Object.hasOwn(n,'taskId'))
         copy('op taskId timeoutMs saveAs')
         break
       case 'call':case 'inline':
@@ -261,6 +284,7 @@ function portableSteps(nodes,dependency,newId){
           requireValid(text(l?.type)&&object(l.args))
           return pick(l,'type args plugin server rawName definition')
         })
+        requireValid(!targetIssue(out,null))
         break
       case 'tool':case 'flow':
         requireValid(text(n.plugin)&&text(n.server)&&text(n.rawName)&&object(n.args))

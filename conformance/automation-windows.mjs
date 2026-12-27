@@ -10,6 +10,7 @@ import {createServer} from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import {assertBackgroundServices,getTargets,launch,root,setValue,sleep,until} from './windows.mjs'
+import {chatTools,serverCount} from './mcp-interop.mjs'
 
 const temp = await mkdtemp(path.join(os.tmpdir(),'rmt-actions-'))
 const home = path.join(temp,'profile')
@@ -141,12 +142,7 @@ function initial(messages,tools) {
   assert.equal(typeof messages.at(-1).content,'string')
   assert.ok(messages.every(m=>!m.tool_calls && m.role!=='tool' && typeof m.content==='string'))
   const names = tools.map(t=>t.function.name)
-  for (const name of ['update_plan','ask_user','write_file','edit_file','search_files','run_command','view_image',
-    'list_windows','focus_window','capture_window','click_window','press_key','move_mouse','key_chord','type_text',
-    'scroll_mouse','drag_mouse','input_sequence','screen_mouse','find_image','find_images','find_color_pattern',
-    'list_ocr_languages','read_text','find_text','list_controls','find_control','invoke_control','set_control_value']) assert.ok(names.includes(name),name)
-  assert.equal(names.length,36)
-  assert.equal(new Set(names).size,names.length)
+  assert.deepEqual(names.sort(),chatTools,'chat must expose each non-flow tool exactly once')
 }
 function results(messages,names,hasImage=false) {
   let end = messages.length
@@ -245,12 +241,12 @@ try {
   await wait('settings closed',`!${btn('save-settings')}`)
   await click('tool-toggle')
   await click('tool-manage')
-  await wait('tool picker',`document.querySelectorAll('#tool-menu:popover-open input:checked').length===36`)
+  await wait('tool picker',`document.querySelectorAll('#tool-menu:popover-open input:checked').length===${chatTools.length}`)
   if (!inputOnly) await shot('toolbox')
-  assert.equal(await ui("document.querySelectorAll('[data-role=tool-server][data-online=true]').length"),9)
+  assert.equal(await ui("document.querySelectorAll('[data-role=tool-server][data-online=true]').length"),serverCount)
   await ui("document.querySelector('[data-role=tool-servers]').open=true; true")
   await click('tool-refresh')
-  await wait('MCP tools refreshed',`!!${btn('tool-refresh')} && document.querySelectorAll('[data-role=tool-server][data-online=true]').length===9`)
+  await wait('MCP tools refreshed',`!!${btn('tool-refresh')} && document.querySelectorAll('[data-role=tool-server][data-online=true]').length===${serverCount}`)
   if (!inputOnly) await shot('mcp')
   assertBackgroundServices(app)
   await ui("document.querySelector('#tool-menu').hidePopover(); true")

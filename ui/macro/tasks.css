@@ -6,6 +6,7 @@
 #macro-tasks [role=status] {flex:1;color:var(--soft);font-size:13px}
 #macro-tasks [role=alert] {color:#ffa49c;margin-bottom:0}
 #macro-tasks :is([data-role=task-stop],[data-role=task-stop-all]) {color:#ffa49c;font-size:13px;gap:5px;flex:none}
+#macro-tasks :is([data-role=task-pause],[data-role=task-resume]) {font-size:13px;gap:5px;flex:none}
 .task-list {min-height:0;overflow:auto;overscroll-behavior:contain;margin-top:14px}
 .task-active {display:flex;flex-direction:column;gap:8px}
 .task-active:empty::before {content:'当前没有运行中的宏任务';padding:22px;text-align:center;color:var(--muted);border:1px dashed var(--line);border-radius:12px}
@@ -27,7 +28,7 @@
 .task-state {margin-left:auto;color:var(--soft);font-size:13px}
 .task-row:is([data-state=running],[data-state=success]) .task-state {color:var(--accent)}
 .task-row[data-state=error] :is(.task-state,pre) {color:#ffa49c}
-.task-row:is([data-state=approval],[data-state=paused]) .task-state {color:#ffd48b}
+.task-row:is([data-state=approval],[data-state=pausing],[data-state=paused]) .task-state {color:#ffd48b}
 .task-active [data-state=approval] {order:-1;border-color:#e0b46880}
 .task-prompt {margin-top:10px;padding-top:10px;border-top:1px solid var(--line);font-size:13px}
 .task-prompt .mc-consent {flex-wrap:wrap}

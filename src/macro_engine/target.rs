@@ -1,11 +1,10 @@
 //! A single ordered lookup followed by at most one action. Only an explicit
 //! miss may advance the chain. Preview and execution share the same resolver.
 use super::{
-    Action, Engine, Entry, Fault, Map, Node, Run, Step, Value, ai_tools, check_values, json,
-    marker, select_window,
+    Action, Engine, Entry, Fault, Map, Node, Run, Step, Value, ai_tools, check_values, json, marker,
 };
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Serialize, Deserialize, PartialEq, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
@@ -49,7 +48,7 @@ struct Locator {
 #[serde(rename_all = "camelCase")]
 pub(super) struct Target {
     scope: Scope,
-    window_title: Option<String>,
+    window_title: Option<Value>,
     locators: Vec<Locator>,
     #[serde(default)]
     timeout_ms: u64,
@@ -121,7 +120,9 @@ impl Locator {
         if self.method == Method::Color {
             let color = args.remove("color");
             args.insert("points".into(), json!([{"dx":0,"dy":0,"color":color}]));
-            args.insert("tolerance".into(), json!(0));
+            // Existing color locators used exact matching. The vision tool's
+            // own default is different, so preserve zero when omitted.
+            args.entry("tolerance").or_insert(json!(0));
         }
         if matches!(self.method, Method::Color | Method::Image) {
             args.insert("max_results".into(), json!(2));
@@ -168,19 +169,37 @@ impl Locator {
                         "control_type",
                         "parent_name",
                         "parent_id",
+                        "ancestors",
                     ])
                     && (text("name") || text("automation_id")) =>
             {
                 Some(builtin(entries, "uia", "find_control", true)?)
             }
-            Method::Image if only(&["template_path"]) && text("template_path") => {
-                Some(builtin(entries, "vision", "find_image", true)?)
+            Method::Image
+                if only(&[
+                    "template_path",
+                    "region",
+                    "tolerance",
+                    "similarity",
+                    "grayscale",
+                    "scales",
+                ]) && text("template_path") =>
+            {
+                let name = if self.args.contains_key("scales") {
+                    "find_scaled_image"
+                } else {
+                    "find_image"
+                };
+                Some(builtin(entries, "vision", name, true)?)
             }
-            Method::Text if only(&["text"]) && text("text") => {
+            Method::Text
+                if only(&["text", "region", "language", "case_sensitive", "regex"])
+                    && text("text") =>
+            {
                 Some(builtin(entries, "ocr", "find_text", true)?)
             }
             Method::Color
-                if only(&["color"])
+                if only(&["color", "region", "tolerance"])
                     && self
                         .args
                         .get("color")
@@ -225,9 +244,12 @@ impl Locator {
         };
         if let Some(index) = self.detector {
             let schema = &entries[index].spec["parameters"];
-            let args = self.params((!desktop).then_some("window"));
+            let mut args = self.params((!desktop).then_some("window"));
             ai_tools::check_fields(schema, &args, None).map_err(|_| bad)?;
-            check_values(schema, &args, false)?;
+            check_values(schema, &mut args, false)?;
+            if matches!(method, Method::Image | Method::Text | Method::Color) {
+                self.check_search()?;
+            }
         }
         if !preview {
             self.action = Some(if method == Method::Control {
@@ -244,6 +266,61 @@ impl Locator {
                     false,
                 )?
             });
+        }
+        Ok(())
+    }
+
+    // Reject malformed search bounds while preparing the whole chain, before
+    // an earlier locator could click or an invalid fallback could be saved.
+    fn check_search(&self) -> Result<(), String> {
+        if self.args.get("scales").is_some_and(|scales| {
+            !scales.as_array().is_some_and(|values| {
+                (1..=8).contains(&values.len())
+                    && values
+                        .iter()
+                        .all(|s| s.as_f64().is_some_and(|v| (0.25..=4.0).contains(&v)))
+            })
+        }) {
+            return Err("请填写 1 至 8 个缩放倍率，每个倍率应在 0.25 至 4 之间。".into());
+        }
+        if let Some(region) = self.args.get("region") {
+            let valid = region.as_object().is_some_and(|r| r.len() == 4)
+                && ["x", "y", "width", "height"].iter().all(|&key| {
+                    region[key].as_u64().is_some_and(|v| {
+                        u32::try_from(v).is_ok() && (v > 0 || matches!(key, "x" | "y"))
+                    })
+                });
+            if !valid {
+                return Err("搜索区域需要非负整数起点和正整数宽高。".into());
+            }
+        }
+        if self
+            .args
+            .get("tolerance")
+            .is_some_and(|v| !v.as_u64().is_some_and(|n| n <= 255))
+        {
+            return Err("色差容许值应为 0 到 255 的整数。".into());
+        }
+        if self
+            .args
+            .get("similarity")
+            .is_some_and(|v| !v.as_f64().is_some_and(|n| n > 0. && n <= 1.))
+        {
+            return Err("最低匹配比例应大于 0 且不超过 1。".into());
+        }
+        if self.args.get("language").is_some_and(|v| {
+            !v.as_str()
+                .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 64)
+        }) {
+            return Err("请填写有效的 OCR 语言标记，或留空使用默认语言。".into());
+        }
+        if self
+            .args
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.chars().count() > 256)
+        {
+            return Err("查找文字最多允许 256 个字符。".into());
         }
         Ok(())
     }
@@ -391,14 +468,9 @@ impl Target {
         entries: &[Entry],
         list: Option<usize>,
     ) -> Result<(), String> {
-        if self.scope == Scope::Window
-            && (self
-                .window_title
-                .as_deref()
-                .is_none_or(|v| v.trim().is_empty())
-                || list.is_none())
-        {
-            return Err("请填写目标窗口标题并启用列出窗口工具。".into());
+        if self.scope == Scope::Window {
+            rmt_window::validate(self.window_title.as_ref().ok_or("请先选择窗口。")?)?;
+            list.ok_or("请启用列出窗口工具。")?;
         }
         if self.locators.is_empty() || self.timeout_ms > 60000 {
             return Err("请检查定位方式和等待时间。".into());
@@ -436,11 +508,11 @@ impl Target {
                         emit(event)
                     },
                 )?;
-                let selected = select_window(
+                let selected = rmt_window::unique_id(
                     &values,
-                    self.window_title.as_deref().ok_or("请先选择窗口。")?,
+                    self.window_title.as_ref().ok_or("请先选择窗口。")?,
                 )?;
-                Ok(Some(selected.as_str().ok_or("没有窗口编号。")?.to_owned()))
+                Ok(Some(selected.to_owned()))
             }
         }
     }
@@ -452,7 +524,7 @@ impl Target {
         area: &Area,
         emit: &dyn Fn(Value) -> bool,
     ) -> Result<(usize, Point), Fault> {
-        let start = Instant::now();
+        let start = run.tools.now();
         let budget = Duration::from_millis(self.timeout_ms);
         loop {
             for (i, l) in self.locators.iter().enumerate() {
@@ -462,18 +534,15 @@ impl Target {
                     if let Some(point) = matched(l.method, &result)? {
                         return Ok((i, point));
                     }
-                } else if i == 0 || start.elapsed() >= budget {
+                } else if i == 0 || run.tools.now().duration_since(start) >= budget {
                     return Ok((i, area.resolve(l)?));
                 }
             }
-            if start.elapsed() >= budget {
+            let left = budget.saturating_sub(run.tools.now().duration_since(start));
+            if left.is_zero() {
                 return Err("没有找到匹配的目标，未点击。".into());
             }
-            let next = (start.elapsed() + Duration::from_millis(500)).min(budget);
-            while let Some(left) = next.checked_sub(start.elapsed()) {
-                run.tools.check()?;
-                std::thread::sleep(left.min(Duration::from_millis(15)));
-            }
+            run.tools.delay(left.min(Duration::from_millis(500)))?;
         }
     }
 
@@ -593,6 +662,173 @@ mod tests {
         };
         assert!(t.locators.iter().all(|l| l.action.is_none()));
         t.locate(&mut run, None, &DESKTOP, &|_| true)
+    }
+    fn search(server: &str, raw: &str) -> Entry {
+        let mut e = entry(|| panic!("preview must not call a tool during preparation"));
+        e.spec = json!({"name":raw,"plugin":format!("rmt-{server}"),"server":server,"group":server,
+        "rawName":raw,"readOnly":true,"parameters":{"type":"object","properties":{
+            "regex":{"type":"boolean"},"case_sensitive":{"type":"boolean"},"grayscale":{"type":"boolean"}
+        }}});
+        e
+    }
+    fn preview_search(kind: &str, args: Value, window: Option<&str>) -> Result<Value, String> {
+        let target = json!({"scope":if window.is_some(){"foreground"}else{"desktop"},
+            "locators":[{"type":kind,"args":args}]});
+        let engine = Engine::preview_target(
+            &target,
+            vec![
+                search("vision", "find_image"),
+                search("vision", "find_color_pattern"),
+                search("ocr", "find_text"),
+            ],
+        )?;
+        let Action::Target(t) = &engine.nodes[0].action else {
+            unreachable!()
+        };
+        assert!(t.locators[0].action.is_none());
+        Ok(Value::Object(t.locators[0].params(window)))
+    }
+    #[test]
+    fn control_paths_pass_through_without_changing_window_or_action_permissions() {
+        let path = json!([{"name":"订单"},{"control_type":"Pane"}]);
+        let mut args = json!({"name":"保存","ancestors":path});
+        let locator = |args: &Value| {
+            serde_json::from_value::<Locator>(json!({"type":"control","args":args})).unwrap()
+        };
+        let mut detector = search("uia", "find_control");
+        detector.spec["parameters"]["properties"]["ancestors"] = json!({"type":"array"});
+        let mut entries = vec![detector];
+        assert!(locator(&args).prepare(&entries, false, false).is_err());
+        let mut action = search("uia", "invoke_control");
+        action.spec["readOnly"] = json!(false);
+        entries.push(action);
+        let mut control = locator(&args);
+        control.prepare(&entries, false, false).unwrap();
+        assert_eq!(control.action, Some(1));
+        assert_eq!(
+            json!(control.params(Some("bound"))),
+            json!({"name":"保存","ancestors":path,"window_id":"bound"})
+        );
+        assert!(locator(&args).prepare(&entries, true, false).is_err());
+        args["ancestors"] = Value::Null;
+        assert!(locator(&args).prepare(&entries, false, true).is_err());
+        args["ancestors"] = path;
+        args["window_id"] = json!("spoofed");
+        assert!(locator(&args).prepare(&entries, false, true).is_err());
+    }
+    #[test]
+    fn scaled_image_locators_require_explicit_scales_and_their_own_grant() {
+        let target =
+            |args: Value| json!({"scope":"desktop","locators":[{"type":"image","args":args}]});
+        let image = || search("vision", "find_image");
+        let scaled = || search("vision", "find_scaled_image");
+        let flat = target(json!({"template_path":"C:/test.png"}));
+        let explicit = target(json!({"template_path":"C:/test.png","scales":[0.75,1,1.25]}));
+        assert!(Engine::preview_target(&flat, vec![scaled()]).is_err());
+        assert!(Engine::preview_target(&explicit, vec![image()]).is_err());
+        let engine = Engine::preview_target(&explicit, vec![image(), scaled()]).unwrap();
+        let Action::Target(t) = &engine.nodes[0].action else {
+            unreachable!()
+        };
+        assert_eq!(t.locators[0].detector, Some(1));
+        assert_eq!(
+            json!(t.locators[0].params(None)),
+            json!({"template_path":"C:/test.png","scales":[0.75,1,1.25],"desktop":true,"max_results":2})
+        );
+        for scales in [
+            Value::Null,
+            json!([]),
+            json!([0.249]),
+            json!([4.1]),
+            json!(["1"]),
+            json!([1, 1, 1, 1, 1, 1, 1, 1, 1]),
+        ] {
+            assert!(
+                Engine::preview_target(
+                    &target(json!({"template_path":"C:/test.png","scales":scales})),
+                    vec![scaled()]
+                )
+                .is_err()
+            );
+        }
+    }
+    #[test]
+    fn search_options_preserve_the_host_owned_source_and_unique_match_requirement() {
+        let region = json!({"x":0,"y":5,"width":400,"height":60});
+        let image = json!({"template_path":"C:/test.png","region":region,"tolerance":25,"similarity":0.95,"grayscale":true});
+        let mut expected = image.clone();
+        expected["window_id"] = json!("selected");
+        expected["max_results"] = json!(2);
+        assert_eq!(
+            preview_search("image", image, Some("selected")).unwrap(),
+            expected
+        );
+        let color = json!({"color":"#AF0673","region":region,"tolerance":5});
+        assert_eq!(
+            preview_search("color", color, None).unwrap(),
+            json!({"desktop":true,"max_results":2,
+            "points":[{"dx":0,"dy":0,"color":"#AF0673"}],"tolerance":5,"region":region})
+        );
+        assert_eq!(
+            preview_search("color", json!({"color":"#ABCDEF"}), None).unwrap()["tolerance"],
+            0
+        );
+        let text = json!({"text":"^OK$","region":region,"language":"en-US","case_sensitive":true,"regex":true});
+        let mut expected = text.clone();
+        expected["desktop"] = json!(true);
+        assert_eq!(preview_search("text", text, None).unwrap(), expected);
+        for method in [Method::Text, Method::Color, Method::Image] {
+            let hit = json!({"center_x":2,"center_y":7});
+            assert!(matched(method, &json!({"found":true,"matches":[hit,hit]})).is_err());
+            assert!(
+                matched(
+                    method,
+                    &json!({"found":true,"matches":[hit],"truncated":true})
+                )
+                .is_err()
+            );
+        }
+    }
+    #[test]
+    fn search_options_reject_injected_sources_and_invalid_bounds_before_execution() {
+        for (kind, base) in [
+            ("image", json!({"template_path":"C:/test.png"})),
+            ("text", json!({"text":"ok"})),
+            ("color", json!({"color":"#112233"})),
+        ] {
+            for (key, value) in [
+                ("window_id", json!("wrong")),
+                ("desktop", json!(true)),
+                ("path", json!("C:/wrong.png")),
+                ("points", json!([])),
+                ("max_results", json!(1)),
+                ("region", json!({"x":0})),
+                ("region", json!({"x":-1,"y":0,"width":4,"height":5})),
+                ("region", json!({"x":0,"y":0,"width":0,"height":5})),
+                (
+                    "region",
+                    json!({"x":0,"y":0,"width":3,"height":5,"path":"extra"}),
+                ),
+            ] {
+                let mut args = base.clone();
+                args[key] = value;
+                assert!(preview_search(kind, args, None).is_err(), "{kind} {key}");
+            }
+        }
+        for args in [
+            json!({"similarity":0}),
+            json!({"similarity":1.2}),
+            json!({"tolerance":-1}),
+            json!({"tolerance":256}),
+            json!({"grayscale":"yes"}),
+            json!({"regex":true}),
+        ] {
+            let mut args = args;
+            args["template_path"] = json!("C:/test.png");
+            assert!(preview_search("image", args, None).is_err());
+        }
+        assert!(preview_search("text", json!({"text":"ok","language":" "}), None).is_err());
+        assert!(preview_search("text", json!({"text":"ok","regex":{"$var":"x"}}), None).is_err());
     }
     #[test]
     fn percentages_include_the_first_and_last_pixel_on_negative_screens() {

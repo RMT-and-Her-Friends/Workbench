@@ -1,8 +1,11 @@
 import {h,icon} from '../dom.js'
+import {windowFields,windowIssue,windowLabel,windowChoices} from './window.js'
 import {request} from '../protocol.js'
 import {detail,notify,tool} from '../ai/controls.js'
-import {actionSummary,button,recordingTools,recordingNames} from './steps.js'
+import {actionSummary,button,recordingTools,recordingNames,branches,stepTitle} from './steps.js'
 import {organizer} from './organize.js'
+import {openTimeline} from './timeline.js'
+import {backgroundVariant} from './playback.js'
 
 const record=(op,params)=>request('macro.record',{op,...params})
 let closeSession
@@ -54,6 +57,26 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
   dialog.oncancel=event=>{event.preventDefault();close()}
 
   const target=field('window','录制范围')
+  const fidelity=field('precision','录制精度')
+  for(const [value,label] of [['smart','智能简化'],['fine','精细录制'],['raw','原始轨迹']])
+    fidelity.add(new Option(label,value))
+  const guidance=h('p','mr-consent')
+  const precise=field('precise','同时记录进程名和窗口类','checkbox')
+  const precision=h('label','',precise,'同时记录进程名和窗口类',h('small','','用于区分同名窗口'))
+  const conditions=h('div','')
+  const targets=new Map()
+  let selector
+  function chooseTarget(){
+    const item=targets.get(target.value)
+    conditions.replaceChildren()
+    selector=precise.checked?item?.binding:item?.selector
+    if(item){
+      conditions.append(windowFields(selector,value=>{selector=value;update()},{role:'record-binding',pick:async()=>item.binding,pickLabel:'填入全部'}),
+        h('p','mr-consent','回放时按以上条件定位。录制开始前须唯一匹配所选窗口。'))
+    }
+    switches.checked=target.value==='foreground'&&canSwitch
+    update()
+  }
   const scope=h('p','')
   const switches=field('switch','窗口切换','checkbox')
   const switchLabel=h('label','',switches,'窗口切换',h('small','','回放时激活对应窗口'))
@@ -92,10 +115,11 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
     const screen=target.value==='desktop',follow=screen||target.value==='foreground'
     scope.textContent=screen?'鼠标使用屏幕坐标，可操作桌面和任务栏，支持跨窗口拖动。按键跟随前台。':follow?'跟随前台窗口，切换应用后继续录制。工作台自身不参与录制。':'只录制所选窗口位于前台时的操作。'
     switchLabel.hidden=!follow
+    precision.hidden=!follow
     switches.disabled=!follow||!canSwitch
     controls.disabled=!choices.click.checked||!canControl
     controls.parentElement.hidden=!choices.click.checked
-    start.disabled=!target.value||!(contents.querySelector(':checked')||sources.querySelector(':checked')||!switches.disabled&&switches.checked)
+    start.disabled=!target.value||!follow&&!!windowIssue(selector)||!(contents.querySelector(':checked')||sources.querySelector(':checked')||!switches.disabled&&switches.checked)
     const plain=choices.ordinary.checked,text=choices.text.checked
     note.textContent=[
       plain&&!text?'普通按键包含字母、数字、空格和标点。':'',
@@ -105,8 +129,14 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
     ].join('')
     note.hidden=!note.textContent
   }
-  target.oninput=target.onchange=()=>{switches.checked=target.value==='foreground'&&canSwitch;update()}
+  target.oninput=target.onchange=chooseTarget
   contents.onchange=sources.onchange=switches.onchange=update
+  fidelity.oninput=()=>{
+    guidance.textContent=fidelity.value==='smart'?'将按键和鼠标操作整理为单步动作。':
+      (fidelity.value==='raw'?'保留逐次采样的鼠标路径。':'每约 16 毫秒记录一个移动点。')+
+      '保留按下、松开和重叠操作。单段最多 10 秒、512 个事件，同时最多按住 4 个键。轨迹在前台使用系统输入。'
+  }
+  fidelity.oninput()
   function scopes(){
     target.replaceChildren(new Option('跟随前台窗口（跨应用）','foreground'),new Option('整个桌面（屏幕坐标）','desktop'))
     target.disabled=false
@@ -118,13 +148,15 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
     target.replaceChildren(new Option('正在获取窗口列表…',''))
     const rows=await windows()
     if(!dialog.open)return
-    const counts=new Map()
-    for(const w of rows||[])counts.set(w.title,(counts.get(w.title)||0)+1)
+    targets.clear()
+    selector=undefined
+    conditions.replaceChildren()
     scopes()
-    for(const w of rows||[]){
-      if(!w.title?.trim()||!w.window_id)continue
-      const why=counts.get(w.title)>1?'标题重复':w.minimized?'已最小化':''
-      const option=new Option(w.title+(why?'（'+why+'）':''),w.window_id)
+    for(const {row:w,selector,binding,ambiguous} of windowChoices(rows||[])){
+      if(!w.window_id)continue
+      const why=ambiguous?'条件重复':w.minimized?'已最小化':''
+      const option=new Option(windowLabel(selector)+(why?'（'+why+'）':''),w.window_id)
+      targets.set(w.window_id,{title:w.title,selector,binding})
       option.disabled=!!why
       target.add(option)
     }
@@ -158,7 +190,8 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
         }
       }
       body.replaceChildren(scope,
-        h('div','mr-line',target,refresh),
+        h('div','mr-line',target,refresh),conditions,precision,
+        h('label','',h('strong','','录制精度'),fidelity),guidance,
         selection,contents,note,switchLabel,
         h('label','',controls,'优先识别控件',h('small','',opts.controls?'可在预览中改选坐标':'控件工具不可用')),
         h('label','',frames,'关键帧缩略图',h('small','',opts.frames?'可能含隐私，默认仅在本机预览':'截图工具不可用')),
@@ -172,7 +205,7 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
 
   function begin(){
     if(!target.value||target.selectedOptions[0].disabled||id)return
-    const title=target.selectedOptions[0].textContent
+    const title=targets.get(target.value)?.title??target.selectedOptions[0].textContent
     id=uuid()
     heading.textContent='正在启动录制'
     discard.textContent='丢弃'
@@ -229,7 +262,7 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
         }
       }
     }
-    command('start',{title,windowId:target.value,controls:!controls.disabled&&controls.checked,frames:frames.checked,
+    command('start',{title,selector,precision:fidelity.value,precise:precise.checked,windowId:target.value,controls:!controls.disabled&&controls.checked,frames:frames.checked,
       content:{...Object.fromEntries(Object.entries(choices).map(([key,input])=>[key,input.checked])),switch:!switches.disabled&&switches.checked},
       sources:[...sources.querySelectorAll('input:checked')].map(check=>check.value)})
   }
@@ -238,20 +271,30 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
 function describeVariant({source,step}){
   const a=step.args
   if(source==='plugin')return JSON.stringify(a)
-  if(source==='window')return a.window_id.$window
+  if(source==='window')return windowLabel(a.window_id.$window)
   if(source==='text')return (a.name||a.automation_id)+' · '+(a.value?JSON.stringify(a.value):'清空')
   if(source!=='input'&&source!=='screen')return actionSummary(step)
+  if(Array.isArray(a.events))return actionSummary(step)
   const button={left:'左键',right:'右键',middle:'中键'}[a.button]
   const position=a.to_x!=null?'('+(a.from_x??a.x)+', '+(a.from_y??a.y)+') → ('+a.to_x+', '+a.to_y+')':
     a.x!=null?'('+a.x+', '+a.y+')':''
   const key=a.key?[...a.modifiers||[],a.key].join(' + '):''
   const wheel=a.steps?(a.axis==='horizontal'?'水平':'垂直')+' '+a.steps+' 格':''
   const ms=a.hold_ms||a.duration_ms
-  return [key,button,wheel,position,ms&&ms+' ms',a.window_id?.$window||(source==='screen'?'屏幕坐标':'当前前台')].filter(Boolean).join(' · ')
+  return [a.mode==='background'&&'后台',key,button,wheel,position,ms&&ms+' ms',windowLabel(a.window_id?.$window)||(source==='screen'?'屏幕坐标':'当前前台')].filter(Boolean).join(' · ')
 }
 
-function preview({body,footer,discard,draft,uuid,names,insert}){
+export function preview({body,footer,discard,draft,uuid,names,insert}){
   const tools=recordingTools()
+  const playback=field('playback','回放方式')
+  playback.add(new Option('原始方式','original'))
+  playback.add(new Option('后台回放','background'))
+  const warning=h('p','mr-note')
+  let closeTimeline
+  const timeline=button('record-timeline','时间轴',()=>review.commit((nodes,original)=>{
+    closeTimeline=openTimeline({steps:nodes,name:'录制预览',recording:true,branches,stepTitle,
+      apply:next=>insert(next,original)})
+  }),'clock')
   const wait=tools.find(s=>s.plugin==='rmt-basic'&&s.rawName==='wait')
   const timing=field('timing','动作间隔'),fixed=field('fixed','固定间隔（毫秒）','number')
   timing.add(new Option('保留间隔','keep'))
@@ -272,17 +315,33 @@ function preview({body,footer,discard,draft,uuid,names,insert}){
     const choice=field('variant','第 '+(i+1)+' 条的转换方案')
     const summary=h('div','mr-summary')
     const action=h('div','mr-action')
+    const background=variants.map(v=>backgroundVariant(v,tools))
+    const entry={check,choice,gapMs,variants,frame}
+    entry.refresh=()=>{
+      const back=playback.value==='background'
+      const active=back?background:variants
+      entry.variants=active
+      const current=active[choice.value]
+      if(!current&&!check.disabled){
+        entry.saved=check.checked
+        check.checked=false
+      }else if(current&&check.disabled){
+        check.checked=!!entry.saved
+      }
+      check.disabled=!current
+      if(variants.length){
+        const original=variants[choice.value]
+        summary.textContent=current?(describeVariant(current)||current.step.title||current.step.rawName):
+          '后台不支持，已排除 · '+(describeVariant(original)||original.label)
+        summary.title=summary.textContent
+        summary.dataset.source=(current||original).source
+        summary.classList.toggle('mr-excluded',!current)
+      }
+    }
     if(variants.length){
       for(const [index,v] of variants.entries())choice.add(new Option(v.label,index))
-      const describe=()=>{
-        const {step,source}=variants[choice.value]
-        const info=describeVariant({source,step})
-        summary.textContent=info||step.title||step.rawName
-        summary.title=summary.textContent
-        summary.dataset.source=source
-      }
-      choice.oninput=choice.onchange=()=>{describe();update()}
-      describe()
+      choice.oninput=choice.onchange=()=>{entry.refresh();update()}
+      entry.refresh()
       action.append(variants.length>1?choice:h('span','',variants[0].label),summary)
     }else action.append('没有可插入的动作')
     if(note)action.append(h('small','mr-note',note))
@@ -295,25 +354,35 @@ function preview({body,footer,discard,draft,uuid,names,insert}){
     }
     row.append(action,h('small','mr-gap',i?'+'+gapMs+' ms':''))
     list.append(row)
-    return {check,choice,gapMs,variants,frame,row}
+    entry.row=row
+    return entry
   })
   if(!rows.length)list.append(h('p','','没有录到操作。请确认目标窗口在前台，再重新录制。'))
   body.replaceChildren(...draft.warnings.map(text=>h('p','mr-note',text)),
-    h('div','mr-line',total,timing,delay),list)
+    h('div','mr-line mr-playback',total,playback,timing,delay),warning,list)
   if(!wait){
     timing.value='ignore'
     timing.disabled=true
     body.prepend(h('p','mr-note','等待工具不可用，只能忽略间隔。'))
   }
   const hint=h('small')
-  footer.replaceChildren(hint,discard,submit)
-  const review=organizer({list,rows,tools,names,uuid,submit,hint,insert,describeVariant})
+  footer.replaceChildren(hint,discard,timeline,submit)
+  const review=organizer({list,rows,tools,names,uuid,submit,timeline,hint,insert,describeVariant})
+  playback.oninput=playback.onchange=()=>{
+    rows.forEach(entry=>entry.refresh())
+    update()
+  }
   timing.oninput=timing.onchange=fixed.oninput=update
   update()
-  return review.dispose
+  return ()=>{closeTimeline?.();review.dispose()}
   function update(){
     const count=rows.filter(row=>row.check.checked).length
     total.textContent='已选 '+count+' / '+rows.length+' 条'
+    warning.hidden=playback.value!=='background'
+    if(!warning.hidden){
+      const skipped=rows.filter(r=>r.check.disabled).length
+      warning.textContent='后台仅使用指定窗口消息或控件操作。目标应用可能忽略消息或自行激活。已排除 '+skipped+' 条不支持的动作，请核对后插入。'
+    }
     delay.hidden=timing.value!=='fixed'
     review.update(delay.hidden?timing.value:fixed.checkValidity()?fixed.valueAsNumber:null)
   }

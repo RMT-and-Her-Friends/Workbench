@@ -1,5 +1,8 @@
 use super::*;
 pub(super) mod desktop;
+#[cfg(test)]
+mod disconnect;
+pub(super) mod playback;
 use std::{
     mem::size_of,
     thread,
@@ -80,17 +83,94 @@ struct Releases<'a> {
     pending: Vec<INPUT>,
     output: &'a Output,
 }
+
+fn release_code(event: &INPUT) -> Option<VIRTUAL_KEY> {
+    match event.r#type {
+        INPUT_KEYBOARD => Some(unsafe { event.Anonymous.ki.wVk }),
+        INPUT_MOUSE => match unsafe { event.Anonymous.mi.dwFlags } {
+            MOUSEEVENTF_LEFTUP => Some(VK_LBUTTON),
+            MOUSEEVENTF_RIGHTUP => Some(VK_RBUTTON),
+            MOUSEEVENTF_MIDDLEUP => Some(VK_MBUTTON),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 impl Releases<'_> {
+    fn arm_backup(&self, releasing: Option<usize>) {
+        // Only SendInput confirms a whole batch and can be safely reused by
+        // a different process. Driver contexts and window recipients stay
+        // exclusively in their original session.
+        match self.output {
+            Output::SendInput => {}
+            #[cfg(test)]
+            Output::Probe(_) => {}
+            _ => return,
+        }
+        let mut keys = [0; 4];
+        let pending = self
+            .pending
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != releasing);
+        for (slot, (_, event)) in keys.iter_mut().zip(pending) {
+            let Some(vk) = release_code(event) else {
+                return;
+            };
+            *slot = vk.0 as u8;
+        }
+        crate::owner::remember(keys);
+    }
+
+    fn send(&mut self, pairs: &[Pair], held: bool) -> Result<(), String> {
+        if matches!(self.output, Output::SendInput) {
+            // Keep a single SendInput call for an entire chord. A short
+            // write leaves just a prefix of the downs outstanding.
+            let mut batch: Vec<_> = pairs.iter().map(|p| p.0).collect();
+            if !held {
+                batch.extend(pairs.iter().rev().map(|p| p.1));
+            }
+            let (sent, _) = self.output.batch(&batch);
+            let left = sent.min(2 * pairs.len() - sent);
+            self.pending.extend(pairs[..left].iter().rev().map(|p| p.1));
+            if sent != batch.len() {
+                return Err(REFUSED.into());
+            }
+        } else {
+            // These backends acknowledge individual events. Arm each release
+            // immediately, so an unwind cannot release a later, unsent key.
+            for &(down, up) in pairs {
+                if let (_, Some(error)) = self.output.batch(&[down]) {
+                    return Err(error);
+                }
+                self.pending.insert(0, up);
+            }
+        }
+        Ok(())
+    }
+
     fn release(&mut self) -> Result<(), String> {
         if !self.pending.is_empty() {
-            let (sent, _) = self.output.batch(&self.pending);
+            // Revoke before sending. If the process dies in the OS call the
+            // outcome is unknown, so the relay must not send a second up.
+            crate::owner::remember([0; 4]);
+        }
+        while !self.pending.is_empty() {
+            let count = if matches!(self.output, Output::SendInput) {
+                self.pending.len()
+            } else {
+                1
+            };
+            let (sent, error) = self.output.batch(&self.pending[..count]);
             self.pending.drain(..sent);
+            if sent < count {
+                return Err(
+                    error.unwrap_or_else(|| "未能确认所有按键释放，请检查按键状态。".into())
+                );
+            }
         }
-        if self.pending.is_empty() {
-            Ok(())
-        } else {
-            Err("未能确认所有按键释放，请检查按键状态。".into())
-        }
+        Ok(())
     }
 }
 impl Drop for Releases<'_> {
@@ -106,26 +186,18 @@ fn stroke(
     held: bool,
     during: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut batch: Vec<_> = pairs.iter().map(|p| p.0).collect();
     let mut releases = Releases {
         output,
-        pending: pairs.iter().rev().map(|p| p.1).collect(),
+        pending: Vec::with_capacity(pairs.len()),
     };
-    if !held {
-        batch.extend_from_slice(&releases.pending);
-    }
-    let (sent, error) = output.batch(&batch);
-    // Down order is forward, up order is reversed. The unpaired downs
-    // after a partial batch are always a prefix of the original keys.
-    let left = sent.min(2 * pairs.len() - sent);
-    releases.pending.drain(..pairs.len() - left);
-    let result = if sent != batch.len() {
-        Err(error.unwrap_or_else(|| REFUSED.into()))
-    } else if held {
-        during()
-    } else {
-        Ok(())
-    };
+    let result = releases.send(pairs, held).and_then(|_| {
+        if held {
+            releases.arm_backup(None);
+            during()
+        } else {
+            Ok(())
+        }
+    });
     releases.release()?;
     result
 }
@@ -184,6 +256,70 @@ fn button(b: Button) -> Pair {
         Button::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
     };
     (mouse(down, 0), mouse(up, 0))
+}
+
+pub(crate) fn recover(keys: [u8; 4]) {
+    #[cfg(not(test))]
+    let (output, pressed) = (Output::SendInput, |vk: VIRTUAL_KEY| unsafe {
+        GetAsyncKeyState(vk.0.into()) < 0
+    });
+    #[cfg(test)]
+    let (output, pressed) = (
+        Output::Probe(Box::new(disconnect::record)),
+        |_: VIRTUAL_KEY| true,
+    );
+    let events = recovery_inputs(keys, pressed);
+    if !events.is_empty() {
+        output.batch(&events);
+    }
+}
+
+// Tracks can leave any combination of up to four supported inputs held.
+// Both replay and recovery use the same restricted set of virtual keys.
+fn track_pair(vk: VIRTUAL_KEY) -> Option<Pair> {
+    Some(match vk {
+        VK_LBUTTON => button(Button::Left),
+        VK_RBUTTON => button(Button::Right),
+        VK_MBUTTON => button(Button::Middle),
+        VK_CONTROL | VK_SHIFT | VK_MENU => key(vk),
+        VIRTUAL_KEY(0x30..=0x39 | 0x41..=0x5a | 0x70..=0x87) => key(vk),
+        _ if KEY_NAMES.iter().any(|&(_, k)| k == vk) => key(vk),
+        _ => return None,
+    })
+}
+
+// SendInput uses the left side for generic modifiers. A physical right
+// modifier is never ours, including during crash recovery.
+fn physical_key(vk: VIRTUAL_KEY) -> VIRTUAL_KEY {
+    match vk {
+        VK_CONTROL => VK_LCONTROL,
+        VK_SHIFT => VK_LSHIFT,
+        VK_MENU => VK_LMENU,
+        _ => vk,
+    }
+}
+
+fn recovery_inputs(keys: [u8; 4], pressed: impl Fn(VIRTUAL_KEY) -> bool) -> Vec<INPUT> {
+    let mut events = Vec::with_capacity(4);
+    for (index, &code) in keys.iter().enumerate() {
+        if code == 0 {
+            if keys[index..].iter().any(|&k| k != 0) {
+                return vec![];
+            }
+            break;
+        }
+        let vk = VIRTUAL_KEY(code.into());
+        if keys[..index].contains(&code) {
+            return vec![];
+        }
+        let Some((_, up)) = track_pair(vk) else {
+            return vec![];
+        };
+        if pressed(physical_key(vk)) {
+            events.push(up);
+        }
+    }
+    events
 }
 
 fn cursor() -> Result<POINT, String> {
@@ -615,6 +751,70 @@ mod tests {
             );
         }
         assert!(pixels.to_screen(POINT { x: 0, y: i32::MAX }).is_err());
+    }
+
+    #[test]
+    fn recovery_only_releases_recorded_inputs_still_held_on_the_same_side() {
+        let chord = [b'B', VK_CONTROL.0 as u8, 0, 0];
+        let events = recovery_inputs(chord, |k| matches!(k, VK_B | VK_RCONTROL | VK_SHIFT));
+        assert_eq!(events.len(), 1);
+        let key = unsafe { events[0].Anonymous.ki };
+        assert_eq!(key.wVk, VK_B);
+        assert!(key.dwFlags.contains(KEYEVENTF_KEYUP));
+        let drag = [VK_LBUTTON.0 as u8, 0, 0, 0];
+        assert!(recovery_inputs(drag, |k| k == VK_RBUTTON).is_empty());
+        let events = recovery_inputs(drag, |_| true);
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            unsafe { events[0].Anonymous.mi.dwFlags },
+            MOUSEEVENTF_LEFTUP
+        );
+        for invalid in [
+            [0; 4],
+            [b'B', b'B', 0, 0],
+            [b'B', 0, VK_CONTROL.0 as u8, 0],
+            [VK_LBUTTON.0 as u8, VK_XBUTTON1.0 as u8, 0, 0],
+            [VK_LWIN.0 as u8, 0, 0, 0],
+        ] {
+            assert!(recovery_inputs(invalid, |_| true).is_empty());
+        }
+    }
+
+    #[test]
+    fn panic_during_a_driver_batch_only_releases_accepted_downs() {
+        let chord = [key(VK_CONTROL), key(VK_B)];
+        for (panic_at, expected) in [
+            (0, vec![]),
+            (1, vec![(VK_CONTROL, false), (VK_CONTROL, true)]),
+            (
+                3,
+                vec![
+                    (VK_CONTROL, false),
+                    (VK_B, false),
+                    (VK_B, true),
+                    (VK_CONTROL, true),
+                ],
+            ),
+        ] {
+            let trace = Rc::new(RefCell::new(Vec::new()));
+            let events = Rc::clone(&trace);
+            let index = Cell::new(0);
+            let output = Output::Probe(Box::new(move |event| {
+                let i = index.get();
+                index.set(i + 1);
+                assert_ne!(i, panic_at, "driver panic");
+                let key = unsafe { event.Anonymous.ki };
+                events
+                    .borrow_mut()
+                    .push((key.wVk, key.dwFlags.contains(KEYEVENTF_KEYUP)));
+                Ok(())
+            }));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                stroke(&output, &chord, false, || Ok(()))
+            }));
+            assert!(result.is_err());
+            assert_eq!(*trace.borrow(), expected);
+        }
     }
 
     #[test]

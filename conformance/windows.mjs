@@ -150,7 +150,7 @@ public static class McpConsoleCheck {
   const result=spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',script],
     {env:{...process.env,RMT_TEST_PID:String(app.child.pid)},windowsHide:true,encoding:'utf8',timeout:12000})
   if (result.status!==0) throw result.error ?? new Error(result.stderr)
-  const expected=['basic','conversation','files','terminal','desktop','input','vision','ocr','uia'].map(n=>'rmt-'+n+'.exe')
+  const expected=['basic','data','conversation','files','terminal','desktop','input','vision','ocr','uia','http','interaction'].map(n=>'rmt-'+n+'.exe')
   if (external) expected.push(path.basename(process.execPath))
   assert.deepEqual(result.stdout.trim().split(/\r?\n/).sort(),expected.sort())
   console.log('PASS '+expected.length+' MCP processes running without consoles')

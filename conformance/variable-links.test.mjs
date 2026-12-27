@@ -12,6 +12,24 @@ const choose=(then,otherwise=[])=>({kind:'if',left:'参数.条件',then,else:oth
 const orders=link=>link.refs.map(r=>r.order)
 const byPath=(items,path)=>variableLinks(items).filter(link=>link.path===path)
 
+test('while uses outer predicate bindings and a fresh body scope',()=>{
+  const loop={id:'w',kind:'while',left:'宏.计数',op:'lt',right:ref('共享.上限'),
+    extra:[{left:'局部.状态',op:'eq',right:ref('宏.计数')}],
+    body:[local('状态'),tool(ref('局部.状态')),variable('macro','计数','add')]}
+  const items=[macro('m',[local('状态'),variable('macro','计数'),loop,tool(ref('局部.状态'))])]
+  const [outer,inner]=byPath(items,'局部.状态')
+  assert.deepEqual(orders(outer),['1','3','4'])
+  assert.deepEqual(orders(inner),['3.A1','3.A2'])
+  renameVariable(items,outer,'外层')
+  renameVariable(items,byPath(items,'宏.计数')[0],'进度')
+  renameVariable(items,byPath(items,'共享.上限')[0],'总数')
+  assert.equal(loop.left,'宏.进度')
+  assert.deepEqual(loop.right,ref('共享.总数'))
+  assert.deepEqual(loop.extra,[{left:'局部.外层',op:'eq',right:ref('宏.进度')}])
+  assert.equal(loop.body[2].name,'进度')
+  assert.deepEqual(loop.body[1],tool(ref('局部.状态')))
+})
+
 test('branch reads and incremental writes inherit until a local set, including its operands',()=>{
   const chooseA={...choose([
     group([local('数','read'),local('数','add')]),

@@ -1,6 +1,6 @@
 //! A single MTA call owns the complete UIA session. Never retain a COM element
 //! between requests, even if two calls have the same selector.
-use crate::controls::{Args, Identity, MAX_FIELD};
+use crate::controls::{Action, Args, DEPTH, Identity, MAX_FIELD, MAX_TEXT};
 use rmt_window::Target;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -23,7 +23,6 @@ use windows::{
 
 const STALE: &str = "控件树已改变或无法完整读取，请重新选择控件。";
 const LIMIT: usize = 512;
-const DEPTH: usize = 32;
 const DISABLED: &str = "控件已禁用或不可见。";
 type Element = IUIAutomationElement;
 type Result<T> = std::result::Result<T, String>;
@@ -126,12 +125,25 @@ struct Control {
     offscreen: bool,
     can_invoke: bool,
     can_set_value: bool,
+    can_toggle: bool,
+    can_select: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    toggle_state: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     bounds: Option<Bounds>,
     #[serde(skip_serializing_if = "Option::is_none")]
     checked: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     selected: Option<bool>,
+}
+
+fn toggle_state(state: ToggleState) -> Result<(&'static str, Option<bool>)> {
+    match state.0 {
+        0 => Ok(("off", Some(false))),
+        1 => Ok(("on", Some(true))),
+        2 => Ok(("indeterminate", None)),
+        _ => Err(STALE.into()),
+    }
 }
 
 fn label(s: BSTR) -> Result<String> {
@@ -164,20 +176,16 @@ impl Control {
                 .GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                 .and_then(|p| p.CachedIsReadOnly())
                 .is_ok_and(|r| !r.as_bool());
-            let checked = node
+            let toggle = node
                 .GetCachedPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
-                .and_then(|p| p.CachedToggleState())
-                .ok()
-                .and_then(|s| match s.0 {
-                    0 => Some(false),
-                    1 => Some(true),
-                    _ => None,
-                });
-            let selected = node
+                .ok();
+            let state = toggle
+                .as_ref()
+                .and_then(|p| p.CachedToggleState().ok())
+                .and_then(|s| toggle_state(s).ok());
+            let selection = node
                 .GetCachedPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
-                .and_then(|p| p.CachedIsSelected())
-                .ok()
-                .map(|b| b.as_bool());
+                .ok();
             Ok(Self {
                 identity,
                 depth,
@@ -187,8 +195,13 @@ impl Control {
                 can_set_value,
                 bounds: origin
                     .and_then(|p| relative_bounds(node.CachedBoundingRectangle().ok()?, p)),
-                checked,
-                selected,
+                can_toggle: toggle.is_some(),
+                can_select: selection.is_some(),
+                toggle_state: state.map(|s| s.0),
+                checked: state.and_then(|s| s.1),
+                selected: selection
+                    .and_then(|p| p.CachedIsSelected().ok())
+                    .map(|b| b.as_bool()),
             })
         }
     }
@@ -210,6 +223,9 @@ struct Scan<'a> {
     origin: Option<POINT>,
     controls: Vec<Control>,
     matched: Option<Element>,
+    path: Vec<Identity>,
+    matched_path: Option<Vec<Identity>>,
+    contains_password: bool,
     visited: usize,
     truncated: bool,
 }
@@ -255,6 +271,9 @@ impl<'a> Scan<'a> {
                 started: Instant::now(),
                 controls: Vec::new(),
                 matched: None,
+                path: Vec::new(),
+                matched_path: None,
+                contains_password: false,
                 visited: 0,
                 truncated: false,
             })
@@ -271,8 +290,9 @@ impl<'a> Scan<'a> {
         Ok(())
     }
 
-    fn children(&mut self, root: &Element, depth: usize, parent: Option<&Identity>) -> Result<()> {
+    fn children(&mut self, root: &Element, inside_match: bool) -> Result<()> {
         self.check()?;
+        let depth = self.path.len() + 1;
         unsafe {
             let mut next = navigate(
                 self.walker
@@ -285,25 +305,43 @@ impl<'a> Scan<'a> {
                     break;
                 }
                 self.visited += 1;
-                if !read(node.CachedIsPassword())?.as_bool() {
+                if read(node.CachedIsPassword())?.as_bool() {
+                    // An aggregate TextPattern must not expose a protected child.
+                    self.contains_password |= inside_match;
+                } else {
+                    // Legacy parent constraints skip anonymous containers. The
+                    // full path keeps every Control View level, including those.
+                    let parent = self
+                        .path
+                        .iter()
+                        .rev()
+                        .find(|p| !p.automation_id.is_empty() || !p.name.is_empty());
                     let item = Control::cached(&node, depth, parent, self.origin)?;
-                    let id = &item.identity;
-                    let named = !id.automation_id.is_empty() || !id.name.is_empty();
-                    let branch = if named { Some(id.clone()) } else { None };
+                    let branch = item.identity.clone();
+                    let mut matched = false;
                     if let Some(selector) = self.selector {
-                        if selector.matches(id) {
+                        if selector.matches(&branch, &self.path) {
                             if self.matched.is_some() {
-                                return Err(
-                                    "匹配到多个控件，请补充控件 ID、类型或父级条件。".into()
-                                );
+                                return Err(if selector.scoped() {
+                                    "完整层级仍匹配多个控件，请补充各层 ID、名称或类型。"
+                                } else {
+                                    "匹配到多个控件，请补充控件 ID、类型或完整层级。"
+                                }
+                                .into());
+                            }
+                            if selector.scoped() {
+                                self.matched_path = Some(self.path.clone());
                             }
                             self.matched = Some(node.clone());
                             self.controls.push(item);
+                            matched = true;
                         }
                     } else {
                         self.controls.push(item);
                     }
-                    self.children(&node, depth + 1, branch.as_ref().or(parent))?;
+                    self.path.push(branch);
+                    self.children(&node, inside_match || matched)?;
+                    self.path.pop();
                     if self.truncated {
                         break;
                     }
@@ -325,11 +363,17 @@ impl<'a> Scan<'a> {
         root: &Element,
         node: &Element,
         item: &Control,
+        writing: bool,
     ) -> Result<()> {
         unsafe {
             if read(node.CurrentIsPassword())?.as_bool()
-                || !read(node.CurrentIsEnabled())?.as_bool()
-                || read(node.CurrentIsOffscreen())?.as_bool()
+                || read(root.CurrentIsPassword())?.as_bool()
+            {
+                return Err(STALE.into());
+            }
+            if writing
+                && (!read(node.CurrentIsEnabled())?.as_bool()
+                    || read(node.CurrentIsOffscreen())?.as_bool())
             {
                 return Err(DISABLED.into());
             }
@@ -342,12 +386,16 @@ impl<'a> Scan<'a> {
             }
             let mut current = node.clone();
             let mut parent = None;
+            let mut path = self.matched_path.as_ref().map(|v| v.iter().rev());
             for _ in 0..DEPTH {
                 self.check()?;
                 current = read(self.walker.GetParentElement(&current))?;
                 if read(api.CompareElements(&current, root))?.as_bool() {
                     let (parent_id, parent_name) = parent.unwrap_or_default();
-                    if id.parent_id == parent_id && id.parent_name == parent_name {
+                    if id.parent_id == parent_id
+                        && id.parent_name == parent_name
+                        && path.is_none_or(|remaining| remaining.len() == 0)
+                    {
                         return Ok(());
                     }
                     break;
@@ -355,16 +403,99 @@ impl<'a> Scan<'a> {
                 if read(current.CurrentIsPassword())?.as_bool() {
                     return Err(STALE.into());
                 }
-                if parent.is_none() {
+                if parent.is_none() || path.is_some() {
                     let key = label(read(current.CurrentAutomationId())?)?;
                     let name = label(read(current.CurrentName())?)?;
-                    if !key.is_empty() || !name.is_empty() {
+                    if let Some(path) = &mut path {
+                        let expected = path.next().ok_or(STALE)?;
+                        if expected.automation_id != key
+                            || expected.name != name
+                            || expected.control_type
+                                != type_name(read(current.CurrentControlType())?)
+                        {
+                            return Err(STALE.into());
+                        }
+                    }
+                    if parent.is_none() && (!key.is_empty() || !name.is_empty()) {
                         parent = Some((key, name));
                     }
                 }
             }
         }
         Err(STALE.into())
+    }
+}
+
+fn content(value: BSTR) -> Result<String> {
+    let invalid = "控件内容超过 16384 个字符或包含无效字符。";
+    if value.len() > 2 * MAX_TEXT {
+        return Err(invalid.into());
+    }
+    let text = String::from_utf16(&value).map_err(|_| invalid)?;
+    if text.contains('\0') || text.chars().count() > MAX_TEXT {
+        return Err(invalid.into());
+    }
+    Ok(text)
+}
+
+fn set_state(node: &Element, action: Action, ready: impl Fn() -> Result<()>) -> Result<Value> {
+    const UNKNOWN: &str = "操作后未确认目标状态，请检查控件，避免重复切换。";
+    unsafe {
+        match action {
+            Action::Check | Action::Uncheck | Action::Toggle => {
+                let p = node
+                    .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                    .map_err(|_| "此控件不支持勾选。")?;
+                let desired = match action {
+                    Action::Check => Some(true),
+                    Action::Uncheck => Some(false),
+                    _ => None,
+                };
+                ready()?;
+                let before = toggle_state(read(p.CurrentToggleState())?)?;
+                let update = desired.is_none() || before.1 != desired;
+                let mut after = before;
+                if update {
+                    ready()?;
+                    p.Toggle().map_err(|_| UNKNOWN)?;
+                    ready().map_err(|_| UNKNOWN)?;
+                    after = toggle_state(p.CurrentToggleState().map_err(|_| UNKNOWN)?)?;
+                    // Never issue another Toggle on an uncertain or tri-state result.
+                    if before == after || (desired.is_some() && after.1 != desired) {
+                        return Err(UNKNOWN.into());
+                    }
+                }
+                let mut result = json!({"updated":update,"toggle_state":after.0});
+                if let Some(checked) = after.1 {
+                    result["checked"] = json!(checked);
+                }
+                Ok(result)
+            }
+            Action::Select | Action::Deselect => {
+                let p = node
+                    .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                        UIA_SelectionItemPatternId,
+                    )
+                    .map_err(|_| "此控件不支持选择。")?;
+                let selected = matches!(action, Action::Select);
+                ready()?;
+                let update = read(p.CurrentIsSelected())?.as_bool() != selected;
+                if update {
+                    ready()?;
+                    if selected {
+                        p.Select()
+                    } else {
+                        p.RemoveFromSelection()
+                    }
+                    .map_err(|_| UNKNOWN)?;
+                    ready().map_err(|_| UNKNOWN)?;
+                    if p.CurrentIsSelected().map_err(|_| UNKNOWN)?.as_bool() != selected {
+                        return Err(UNKNOWN.into());
+                    }
+                }
+                Ok(json!({"updated":update,"selected":selected}))
+            }
+        }
     }
 }
 
@@ -392,7 +523,7 @@ pub(super) fn run(target: &Target, args: &Args, tool: &str, stop: &AtomicBool) -
             None
         };
         let mut scan = Scan::new(&api, stop, (!listing).then_some(args), origin)?;
-        scan.children(&root, 1, None)?;
+        scan.children(&root, false)?;
         scan.check()?;
         target.verify()?;
         if listing {
@@ -413,6 +544,11 @@ pub(super) fn run(target: &Target, args: &Args, tool: &str, stop: &AtomicBool) -
         };
         let item = &scan.controls[0];
         if tool == "find_control" {
+            if args.scoped() {
+                scan.verify(&api, &root, node, item, false)?;
+                target.verify()?;
+                scan.check()?;
+            }
             if scan.origin.is_some() && scan.origin != client_origin(target) {
                 return Err(STALE.into());
             }
@@ -420,16 +556,45 @@ pub(super) fn run(target: &Target, args: &Args, tool: &str, stop: &AtomicBool) -
             result["found"] = json!(true);
             return Ok(result);
         }
-        if !item.enabled || item.offscreen {
+        let writing = tool != "read_control";
+        if writing && (!item.enabled || item.offscreen) {
             return Err(DISABLED.into());
         }
         let ready = || {
-            scan.verify(&api, &root, node, item)?;
+            scan.verify(&api, &root, node, item, writing)?;
             target.check_size()?;
             target.verify()?;
             scan.check()
         };
         match tool {
+            "read_control" => {
+                if scan.contains_password {
+                    return Err("控件包含密码框，无法读取。".into());
+                }
+                let (source, text) = if let Ok(p) =
+                    node.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                {
+                    ready()?;
+                    ("value", content(read(p.CurrentValue())?)?)
+                } else if let Ok(p) =
+                    node.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                {
+                    ready()?;
+                    let range = read(p.DocumentRange())?;
+                    (
+                        "text",
+                        content(read(range.GetText((2 * MAX_TEXT + 1) as i32))?)?,
+                    )
+                } else {
+                    ("name", item.identity.name.clone())
+                };
+                ready()?;
+                let mut result = json!(item);
+                result["text"] = json!(text);
+                result["source"] = json!(source);
+                Ok(result)
+            }
+            "set_control_state" => set_state(node, args.action.ok_or("缺少状态操作。")?, ready),
             "invoke_control" => {
                 let pattern = node
                     .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
@@ -462,6 +627,22 @@ pub(super) fn run(target: &Target, args: &Args, tool: &str, stop: &AtomicBool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_is_bounded_by_characters_and_mixed_states_are_not_unchecked() {
+        assert_eq!(content(BSTR::from("")).unwrap(), "");
+        let full = "🐇".repeat(MAX_TEXT);
+        assert_eq!(content(BSTR::from(full.as_str())).unwrap(), full);
+        assert!(content(BSTR::from("a\0b")).is_err());
+        assert!(content(BSTR::from("a".repeat(MAX_TEXT + 1).as_str())).is_err());
+        assert_eq!(toggle_state(ToggleState(0)).unwrap(), ("off", Some(false)));
+        assert_eq!(toggle_state(ToggleState(1)).unwrap(), ("on", Some(true)));
+        assert_eq!(
+            toggle_state(ToggleState(2)).unwrap(),
+            ("indeterminate", None)
+        );
+        assert!(toggle_state(ToggleState(3)).is_err());
+    }
 
     #[test]
     fn client_bounds_preserve_signed_physical_pixels_and_skip_empty_rectangles() {

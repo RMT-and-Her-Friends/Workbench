@@ -5,6 +5,66 @@ use serde_json::{Value, json};
 use std::{sync::atomic::Ordering, thread, time::Duration};
 use windows::Win32::{System::Com::*, UI::Accessibility::*};
 
+// UI Automation can finish after focus has moved within one HWND. Ordinary
+// key fragments stay private until a *subsequent* sample confirms the field.
+// Pending indexes are stable until the final draft is materialized.
+#[derive(Default)]
+pub(super) struct Typing {
+    revision: u64,
+    pub allowed: bool,
+    pending: Vec<usize>,
+}
+impl Typing {
+    pub fn stage(&mut self, index: usize) {
+        self.pending.push(index)
+    }
+    pub fn revoke(&mut self, events: &mut [Value]) {
+        self.allowed = false;
+        self.revision = self.revision.wrapping_add(1);
+        for index in self.pending.drain(..) {
+            events[index] = Value::Null
+        }
+    }
+    fn confirm(&mut self, revision: u64, count: usize) {
+        if revision == self.revision {
+            self.allowed = true;
+            self.pending.retain(|index| *index >= count);
+        }
+    }
+}
+
+pub(super) fn ordinary(name: &str, args: &Value) -> bool {
+    let printable = |key: &Value| {
+        key.as_str()
+            .is_some_and(|k| k.len() == 1 || super::native::ORDINARY.iter().any(|(_, n)| *n == k))
+    };
+    match name {
+        "press_key" | "key_chord" => {
+            printable(&args["key"])
+                && args["modifiers"]
+                    .as_array()
+                    .is_none_or(|v| v.iter().all(|m| m == "Shift"))
+        }
+        "input_track" => {
+            let mut modifiers = 0;
+            for e in args["events"].as_array().into_iter().flatten() {
+                let key = &e["key"];
+                if key == "Ctrl" || key == "Alt" {
+                    if e["action"] == "key_down" {
+                        modifiers += 1
+                    } else {
+                        modifiers -= 1
+                    }
+                } else if modifiers == 0 && e["action"] == "key_down" && printable(key) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 struct Apartment;
 impl Drop for Apartment {
     fn drop(&mut self) {
@@ -119,23 +179,38 @@ pub(super) fn sample(state: &State) {
     while !state.stop.load(Ordering::Acquire) {
         thread::sleep(Duration::from_millis(85));
         if !state.active() {
-            state.editing.store(true, Ordering::Release);
+            state.data().revoke_typing();
             previous = None;
             continue;
         }
-        let (generation, window) = {
+        let (generation, window, revision, count) = {
             let data = state.data();
-            (data.generation, data.window.clone())
+            (
+                data.generation,
+                data.window.clone(),
+                data.typing.revision,
+                data.events.len(),
+            )
         };
         let Some(window) = window else { continue };
         let focus = focused(&api, state, &window);
-        if !state.active() || state.data().generation != generation {
+        if !state.active() {
+            state.data().revoke_typing();
             previous = None;
             continue;
         }
-        state
-            .editing
-            .store(!matches!(focus, Some(Focus::Other)), Ordering::Release);
+        {
+            let mut data = state.data();
+            if data.generation != generation || data.typing.revision != revision {
+                previous = None;
+                continue;
+            }
+            if matches!(focus, Some(Focus::Other)) {
+                data.typing.confirm(revision, count);
+            } else {
+                data.revoke_typing();
+            }
+        }
         let Some(Focus::Edit(selector, text)) = focus else {
             previous = None;
             continue;
@@ -160,7 +235,7 @@ pub(super) fn sample(state: &State) {
         let Some(tool) = draft::find(&state.tools, "uia", "set_control_value") else {
             return;
         };
-        args["window_id"] = json!({"$window":window.title});
+        args["window_id"] = json!({"$window":window.selector});
         args["value"] = json!(text);
         let choice = draft::variant(&tool.spec, args, "text", "填写控件");
         let event = json!({"variants":[choice],"selected":true,"note":""});
@@ -185,5 +260,39 @@ pub(super) fn sample(state: &State) {
             return;
         }
         last = Some(data.events.len());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_stale_focus_result_never_releases_an_unverified_key() {
+        let mut guard = Typing::default();
+        let mut events = vec![json!("accepted"), json!("pending"), json!("not a key")];
+        guard.confirm(0, 0);
+        guard.stage(0);
+        guard.stage(1);
+        guard.confirm(0, 1);
+        guard.revoke(&mut events);
+        guard.confirm(0, 3);
+        assert!(!guard.allowed);
+        assert_eq!(
+            events,
+            vec![json!("accepted"), Value::Null, json!("not a key")]
+        );
+        assert!(ordinary("press_key", &json!({"key":"A"})));
+        assert!(!ordinary("press_key", &json!({"key":"F2"})));
+        assert!(!ordinary(
+            "key_chord",
+            &json!({"key":"A","modifiers":["Ctrl"]})
+        ));
+        assert!(ordinary(
+            "input_track",
+            &json!({"events":[
+                {"action":"key_down","key":"Ctrl"},{"action":"key_down","key":"C"},
+                {"action":"key_up","key":"Ctrl"},{"action":"key_down","key":"Comma"}
+            ]})
+        ));
     }
 }

@@ -10,12 +10,12 @@ pub(super) fn isolated(test: impl FnOnce(&Path)) {
 }
 
 pub(super) fn call(name: &str, args: Value) -> Result<Value, String> {
-    execute(name, &args.to_string(), &AtomicBool::new(false))
+    execute(name, &args.to_string(), &Arc::default())
 }
 
 fn cancelled(name: &str, args: Value) {
     assert_eq!(
-        execute(name, &args.to_string(), &AtomicBool::new(true)).unwrap_err(),
+        execute(name, &args.to_string(), &Arc::new(AtomicBool::new(true))).unwrap_err(),
         "已取消"
     );
 }
@@ -32,14 +32,17 @@ fn edit(path: &Path, old: &str, new: &str) -> Result<Value, String> {
 }
 
 #[test]
-fn six_tools_declare_explicit_approval_and_reject_invalid_inputs() {
+fn tools_declare_explicit_approval_and_reject_invalid_inputs() {
     let tools = catalog();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 12);
     for item in tools {
         let name = item["name"].as_str().unwrap();
         let mode = match name {
             "list_directory" | "read_file" => "chat",
-            "write_file" | "edit_file" | "search_files" | "view_image" => "once",
+            "write_file" | "edit_file" | "search_files" | "view_image" | "file_info"
+            | "append_file" | "create_directory" | "copy_path" | "move_path" | "recycle_path" => {
+                "once"
+            }
             _ => panic!("unexpected tool"),
         };
         assert_eq!(item["approval"], true);
@@ -55,10 +58,7 @@ fn six_tools_declare_explicit_approval_and_reject_invalid_inputs() {
             r#"{"other":"arg"}"#,
             r#"{"path":"","path":""}"#,
         ] {
-            assert_eq!(
-                execute(name, args, &AtomicBool::new(false)).unwrap_err(),
-                BAD_ARGS
-            );
+            assert_eq!(execute(name, args, &Arc::default()).unwrap_err(), BAD_ARGS);
         }
     }
     assert!(call("other", json!({})).is_err());
@@ -140,7 +140,8 @@ fn directory_is_shallow_filtered_bounded_and_cancellable() {
         fs::write(root.join("text.txt"), b"sample").unwrap();
         assert_eq!(
             list().unwrap(),
-            json!({"entries":[{"name":"docs","kind":"directory"},{"name":"text.txt","kind":"file"}],"truncated":false})
+            json!({"entries":[{"name":"docs","kind":"directory"},{"name":"text.txt","kind":"file"}],
+                "paths":[root.join("docs"),root.join("text.txt")],"truncated":false})
         );
         for n in 0..100 {
             fs::write(root.join(format!("item-{n}.txt")), b"").unwrap();
@@ -148,7 +149,27 @@ fn directory_is_shallow_filtered_bounded_and_cancellable() {
         let result = list().unwrap();
         assert_eq!(result["truncated"], true);
         assert_eq!(result["entries"].as_array().unwrap().len(), 100);
+        assert_eq!(result["paths"].as_array().unwrap().len(), 100);
         cancelled("list_directory", json!({"path":root}));
+    });
+}
+
+#[test]
+fn long_directory_results_keep_paths_aligned_and_under_the_output_limit() {
+    isolated(|root| {
+        let prefix = "长".repeat(105);
+        for n in 0..100 {
+            fs::write(root.join(format!("{prefix}{n}.txt")), b"").unwrap();
+        }
+        let result = call("list_directory", json!({"path":root})).unwrap();
+        assert!(result.to_string().len() < 64 * 1024);
+        assert_eq!(result["truncated"], true);
+        let paths = result["paths"].as_array().unwrap();
+        let items = result["entries"].as_array().unwrap();
+        assert!(!items.is_empty() && items.len() == paths.len());
+        for (item, path) in items.iter().zip(paths) {
+            assert_eq!(*path, json!(root.join(item["name"].as_str().unwrap())));
+        }
     });
 }
 
@@ -172,6 +193,12 @@ fn symlinks_are_not_listed_or_followed() {
         assert!(call("read_file", json!({"path":shortcut.join("test.txt")})).is_err());
         assert!(create(&shortcut.join("new.txt"), "note").is_err());
         assert!(edit(&shortcut.join("test.txt"), "sample", "update").is_err());
+        assert!(call("file_info", json!({"path":shortcut.join("missing")})).is_err());
+        assert!(call("create_directory", json!({"path":shortcut.join("new")})).is_err());
+        for name in ["copy_path", "move_path"] {
+            assert!(transfer(name, &folder, &shortcut.join("new")).is_err());
+            assert!(transfer(name, &shortcut, &root.join("new")).is_err());
+        }
         assert_eq!(fs::read(folder.join("test.txt")).unwrap(), b"sample");
         assert!(!folder.join("new.txt").exists());
         assert_eq!(
@@ -181,6 +208,153 @@ fn symlinks_are_not_listed_or_followed() {
                 .len(),
             1
         );
+    });
+}
+
+fn transfer(name: &str, path: &Path, destination: &Path) -> Result<Value, String> {
+    call(name, json!({"path":path,"destination":destination}))
+}
+
+#[test]
+fn info_distinguishes_missing_paths_from_forbidden_entries() {
+    isolated(|root| {
+        let get = |path: &Path| call("file_info", json!({"path":path}));
+        let folder = root.join("目录");
+        let file = folder.join("图片.png");
+        assert_eq!(
+            get(&file).unwrap(),
+            json!({"exists":false,"kind":"missing","bytes":0})
+        );
+        let mkdir = || call("create_directory", json!({"path":folder}));
+        assert!(call("create_directory", json!({"path":folder.join("more")})).is_err());
+        assert_eq!(mkdir().unwrap(), json!({"created":true}));
+        assert!(mkdir().is_err());
+        assert_eq!(
+            get(&folder).unwrap(),
+            json!({"exists":true,"kind":"directory","bytes":0})
+        );
+        fs::write(&file, [0, 1, 2]).unwrap();
+        assert_eq!(
+            get(&file).unwrap(),
+            json!({"exists":true,"kind":"file","bytes":3})
+        );
+        assert!(get(&folder.join("credentials.json")).is_err());
+        fs::hard_link(&file, root.join("alias.png")).unwrap();
+        assert!(get(&file).is_err());
+        assert!(call("create_directory", json!({"path":root.join("Startup")})).is_err());
+        cancelled("file_info", json!({"path":file}));
+    });
+}
+
+#[test]
+fn append_preserves_original_text_and_never_truncates_or_creates() {
+    isolated(|root| {
+        let file = root.join("output.log");
+        let append = |text: &str| call("append_file", json!({"path":file,"content":text}));
+        assert!(append("new").is_err());
+        assert!(!file.exists());
+        create(&file, "\u{feff}前\r\n").unwrap();
+        assert_eq!(append("新").unwrap(), json!({"appended":3,"bytes":11}));
+        assert!(append("").is_err());
+        assert!(append(&"a".repeat(MAX_TEXT - 10)).is_err());
+        cancelled("append_file", json!({"path":file,"content":"b"}));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "\u{feff}前\r\n新");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    });
+}
+
+#[test]
+fn copy_move_and_rename_preserve_binary_data_and_never_overwrite() {
+    isolated(|root| {
+        let dir = root.join("原始");
+        let copy = root.join("副本");
+        let moved = root.join("已移动");
+        fs::create_dir_all(dir.join("子目录")).unwrap();
+        let file = dir.join("子目录").join("image.jpg");
+        let bytes = vec![0xfe; MAX_TEXT * 2];
+        fs::write(&file, &bytes).unwrap();
+        assert_eq!(
+            transfer("copy_path", &dir, &copy).unwrap(),
+            json!({"destination":copy,"files":1,"bytes":bytes.len()})
+        );
+        assert!(transfer("copy_path", &dir, &copy).is_err());
+        assert!(transfer("move_path", &dir, &copy).is_err());
+        assert!(file.exists());
+        transfer("move_path", &copy, &moved).unwrap();
+        assert!(!copy.exists());
+        let from = moved.join("子目录").join("image.jpg");
+        let to = moved.join("renamed.jpg");
+        transfer("move_path", &from, &to).unwrap();
+        assert!(!from.exists());
+        assert_eq!(fs::read(&to).unwrap(), bytes);
+        transfer("copy_path", &to, &from).unwrap();
+        fs::write(&from, b"keep").unwrap();
+        for name in ["copy_path", "move_path"] {
+            assert!(transfer(name, &to, &from).is_err());
+            assert_eq!(fs::read(&from).unwrap(), b"keep");
+            assert_eq!(fs::read(&to).unwrap(), bytes);
+        }
+        assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+    });
+}
+
+#[test]
+fn reject_unsafe_trees_extensions_hardlinks_and_oversize_before_publication() {
+    isolated(|root| {
+        let src = root.join("src");
+        let dest = root.join("dest");
+        fs::create_dir(&src).unwrap();
+        let file = src.join("one.txt");
+        create(&file, "hello").unwrap();
+        let bad = |a: &Path, b: &Path| {
+            for name in ["copy_path", "move_path"] {
+                assert!(transfer(name, a, b).is_err());
+                assert!(a.exists() && !b.exists());
+            }
+        };
+        bad(&src, &src.join("child"));
+        bad(&file, &root.join("run.exe"));
+        bad(&file, &root.join("two.md"));
+        bad(&file, &root.join("api-key.txt"));
+        bad(&file, &root.join("src/../alias.txt"));
+        for name in ["run.ps1", "private_key.txt", ".env", "package.json"] {
+            let path = src.join(name);
+            fs::write(&path, b"secret").unwrap();
+            bad(&src, &dest);
+            fs::remove_file(path).unwrap();
+        }
+        let link = root.join("alias.txt");
+        fs::hard_link(&file, &link).unwrap();
+        bad(&src, &dest);
+        fs::remove_file(&link).unwrap();
+        fs::File::create(&file)
+            .unwrap()
+            .set_len(64 * 1024 * 1024 + 1)
+            .unwrap();
+        bad(&src, &dest);
+        fs::write(&file, b"ok").unwrap();
+        fs::create_dir_all(src.join("a/b/c/d/e")).unwrap();
+        bad(&src, &dest);
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    });
+}
+
+#[test]
+fn cancellation_and_invalid_recycle_targets_leave_originals_alone() {
+    isolated(|root| {
+        let source = root.join("docs");
+        fs::create_dir(&source).unwrap();
+        let file = source.join("file.txt");
+        create(&file, "keep").unwrap();
+        let target = root.join("new");
+        for name in ["copy_path", "move_path"] {
+            cancelled(name, json!({"path":source,"destination":target}));
+        }
+        cancelled("create_directory", json!({"path":target}));
+        cancelled("recycle_path", json!({"path":file}));
+        assert!(call("recycle_path", json!({"path":source})).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "keep");
+        assert!(!target.exists());
     });
 }
 

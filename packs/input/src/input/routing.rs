@@ -139,10 +139,11 @@ pub(super) fn describe(schema: &mut Value, name: &str) {
         }
     };
     let mut backends = vec![Backend::Auto, Backend::SendInput];
-    if name != "key_chord" {
+    let track = name == "input_track";
+    if !matches!(name, "key_chord" | "input_track") {
         backends.push(Backend::WindowMessage);
     }
-    if name != "type_text" {
+    if !track && name != "type_text" {
         backends.push(Backend::WindowsEvent);
         if cfg.ahi.is_some_and(|d| match name {
             "press_key" | "key_chord" => d.keyboard.is_some(),
@@ -182,9 +183,10 @@ pub(super) fn describe(schema: &mut Value, name: &str) {
     schema["properties"]["mode"] = json!({
         "type":"string","enum":["foreground","background"],"default":cfg.mode,
         "description":"foreground 操作真实键鼠。background 仅投递窗口消息，不能保证目标处理，不支持组合键。后台相对或平滑移动需先在同一序列中指定起点。"});
-    if name == "key_chord" {
+    if name == "key_chord" || track {
+        let label = if track { "键鼠轨迹" } else { "组合键" };
         schema["properties"]["mode"] = json!({
-            "type":"string","enum":["foreground"],"description":"组合键仅支持前台操作。"});
+            "type":"string","enum":["foreground"],"description":format!("{label}仅支持前台操作。")});
         if cfg.mode == Mode::Background {
             // Requiring an explicit mode prevents clients applying a default
             // that would take focus against the operator's preference.
@@ -198,6 +200,18 @@ pub(super) fn describe(schema: &mut Value, name: &str) {
     }
     schema["properties"]["backend"] = json!({
         "type":"string","default":"auto","enum":backends,"description":hint});
+    if track {
+        let backend = &mut schema["properties"]["backend"];
+        backend["description"] = json!("仅支持前台 sendinput，不会切换输入方式。");
+        if cfg.foreground_backend != Backend::SendInput {
+            backend.as_object_mut().unwrap().remove("default");
+            backend["enum"] = json!(["sendinput"]);
+            schema["required"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("backend"));
+        }
+    }
 }
 
 // Presence of these settings is a local operator decision. A tool call
@@ -211,6 +225,13 @@ pub(super) struct Route {
 impl Route {
     pub(super) fn foreground(self) -> bool {
         self.backend != Backend::WindowMessage
+    }
+
+    pub(super) fn validate_track(self) -> Result<(), String> {
+        if self.backend != Backend::SendInput {
+            return Err("键鼠轨迹仅支持前台 sendinput，请明确选择前台和系统输入。".into());
+        }
+        Ok(())
     }
 
     pub(super) fn validate(self, steps: &[Step]) -> Result<(), String> {

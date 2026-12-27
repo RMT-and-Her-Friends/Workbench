@@ -68,7 +68,7 @@ impl Input {
             Kind::File => value.as_str().is_some_and(nonempty),
             Kind::Window => {
                 value.as_object().is_some_and(|obj| obj.len() == 1)
-                    && value["$window"].as_str().is_some_and(nonempty)
+                    && super::window::validate(&value["$window"]).is_ok()
             }
             Kind::Json => true,
         };

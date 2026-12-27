@@ -150,6 +150,27 @@ pub fn load(path: &Path, cancelled: &AtomicBool) -> Result<Pixels, String> {
 }
 
 impl Pixels {
+    /// Serialize decoded samples only, without metadata or private chunks.
+    pub fn clean_png(&self, cancelled: &AtomicBool) -> Result<Vec<u8>, String> {
+        // Start a fresh PNG from pixel samples only. A fixed slice bounds output
+        // even when a small JPEG expands substantially after conversion.
+        let mut output = vec![0; MAX_IMAGE];
+        let mut cursor = Cursor::new(output.as_mut_slice());
+        let mut encoder = png::Encoder::new(&mut cursor, self.width, self.height);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_color(self.color);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder.write_header().map_err(|_| BAD_IMAGE)?;
+        writer
+            .write_image_data(&self.data)
+            .map_err(|_| IMAGE_SIZE)?;
+        writer.finish().map_err(|_| IMAGE_SIZE)?;
+        let size = cursor.position() as usize;
+        check(cancelled)?;
+        output.truncate(size);
+        Ok(output)
+    }
+
     pub fn into_rgba(self) -> Vec<u8> {
         if self.color == png::ColorType::Rgba {
             return self.data;

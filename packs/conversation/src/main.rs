@@ -32,7 +32,7 @@ fn catalog() -> Vec<Value> {
     let text = |limit: usize| json!({"type":"string","minLength":1,"maxLength":limit});
     vec![
         json!({
-            "name":"update_plan", "title":"更新计划", "group":"conversation",
+            "name":"update_plan","risk":"localRead", "title":"更新计划", "group":"conversation",
             "description":"展示任务的完整步骤和当前进度。每次提交全部步骤，最多 10 步，同时最多一步进行中。",
             "approval":false, "confirm":"none",
             "parameters":{"type":"object","additionalProperties":false,"required":["steps"],
@@ -43,7 +43,7 @@ fn catalog() -> Vec<Value> {
                 }}}
         }),
         json!({
-            "name":"ask_user", "title":"请用户选择", "group":"conversation",
+            "name":"ask_user","risk":"localRead", "title":"请用户选择", "group":"conversation",
             "description":"提出一个明确问题，请用户从 2 至 5 个不同的纯文本选项中选择一项。选择仅用于回答问题，不会授权或执行操作。",
             "approval":false, "confirm":"question",
             "parameters":{"type":"object","additionalProperties":false,"required":["question","options"],

@@ -8,11 +8,6 @@ publish = false
 [target.'cfg(windows)'.dependencies]
 rmt-mcp-server = { path = "../server" }
 rmt-vision-source = { path = "../vision-source" }
-regex = "1"
+rmt-ocr-core = { path = "../ocr-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-windows = { version = "0.62.2", features = [
-    "Globalization", "Graphics_Imaging", "Media_Ocr", "Storage_Streams",
-    "Win32_System_WinRT",
-] }
-windows-future = "0.3.2"

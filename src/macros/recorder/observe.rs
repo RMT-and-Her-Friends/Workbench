@@ -98,7 +98,7 @@ fn observe(state: &State, tool: &Entry) -> Result<Value, String> {
     }
     let window = state.data().window.clone().ok_or("窗口已切换。")?;
     let args = serde_json::Map::from_iter([("window_id".into(), json!(window.window_id))]);
-    (tool.invoke)(args, &state.stop)
+    (tool.invoke)(args, &state.stop).map_err(Into::into)
 }
 
 pub(super) fn sample(state: &State) {

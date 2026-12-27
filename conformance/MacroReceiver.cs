@@ -17,6 +17,15 @@ public sealed class MacroReceiver : Form, IMessageFilter {
   [STAThread] static void Main(string[] args) {
     SetProcessDpiAwarenessContext(new IntPtr(-4));
     Application.EnableVisualStyles();
+    if (args.Length > 3) {
+      using (var half = new Bitmap(14, 12)) {
+        using (var g = Graphics.FromImage(half)) {
+          g.Clear(Color.OrangeRed);
+          g.FillRectangle(Brushes.Gold, 2, 2, 10, 8);
+        }
+        half.Save(args[3], ImageFormat.Png);
+      }
+    }
     using (var form = new MacroReceiver(args[0], args[1], args[2])) {
       Application.AddMessageFilter(form);
       Application.Run(form);

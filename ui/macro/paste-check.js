@@ -1,4 +1,4 @@
-import {branches,hasExecutable,references} from './action-links.js'
+import {branches,hasExecutable,loopBody,references} from './action-links.js'
 
 const scopes={local:'局部',macro:'宏',shared:'共享'}
 const shared=name=>name.startsWith('共享.')
@@ -84,13 +84,13 @@ export function pasteWarnings(item,list,index,nodes,{isLoop=()=>false}={}){
         if(run(n.body,child,false,check)&&check)read(child,n.action?.output)
         if(n.mode!=='async')carry(names,child,shared)
       }
-      if(n.kind==='if'||n.kind==='flow'){
+      if(['if','while','flow'].includes(n.kind)){
         const paths=[]
         for(const [key,steps] of Object.entries(branches(n))){
           const child=enter(n,key,names,check)
-          const falls=run(steps,child,loop||n.kind==='flow'&&isLoop(n),check)
+          const falls=run(steps,child,loop||loopBody(n,isLoop),check)
           if(falls&&check&&n.kind==='flow')read(child,n.feedback?.[key])
-          if(falls||n.kind==='flow')paths.push(child)
+          if(falls||n.kind!=='if')paths.push(child)
         }
         // Like the editor, suggest macro/session writes from any branch.
         // Ordinary results must exist on every path reaching the next step.
@@ -117,7 +117,7 @@ export function pasteWarnings(item,list,index,nodes,{isLoop=()=>false}={}){
     if(!node)break
     if(node.kind==='try')phases(node,names,loop,false,key)
     names=enter(node,key,names,false)
-    loop=node.kind!=='inline'&&(loop||node.kind==='flow'&&isLoop(node))
+    loop=node.kind!=='inline'&&(loop||loopBody(node,isLoop))
   }
   run(nodes,names,loop,true)
   return [...warnings]

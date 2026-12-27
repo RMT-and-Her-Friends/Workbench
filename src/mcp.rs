@@ -11,7 +11,7 @@ use instances::{Binding, Endpoint, InstanceData, ManagedChild};
 use logging::{SessionLog, label};
 use rmcp::{
     ClientHandler, RoleClient, ServiceExt,
-    model::{CallToolRequestParams, CallToolResult, PaginatedRequestParams, Tool},
+    model::{CallToolRequestParams, CallToolResult, PaginatedRequestParams, Tool, ToolAnnotations},
     service::{NotificationContext, RunningService},
     transport::TokioChildProcess,
 };
@@ -42,7 +42,52 @@ pub(crate) const CHANGED: &str = "工具定义已变更，请刷新并重新确�
 const DISCONNECTED: &str = "工具服务断开，操作可能已经执行，未自动重试。";
 
 type Arguments = Map<String, Value>;
-type Invoke = dyn Fn(Arguments, &AtomicBool) -> Result<Value, String> + Send + Sync;
+type Invoke = dyn Fn(Arguments, &AtomicBool) -> Result<Value, CallError> + Send + Sync;
+
+/// The host alone can invalidate a grant. Never derive this decision from
+/// plugin text, translated UI strings, or a plugin-supplied error code.
+#[derive(Debug, PartialEq)]
+pub(crate) enum CallError {
+    Execution(String),
+    Timeout(String),
+    Changed,
+    Cancelled,
+}
+
+impl CallError {
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::Execution(_) => "execution_error",
+            Self::Timeout(_) => "timeout",
+            Self::Changed => "permission_error",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::Execution(m) | Self::Timeout(m) => m,
+            Self::Changed => CHANGED,
+            Self::Cancelled => crate::tool_executor::CANCELLED,
+        }
+    }
+}
+impl From<String> for CallError {
+    fn from(value: String) -> Self {
+        Self::Execution(value)
+    }
+}
+impl From<&str> for CallError {
+    fn from(value: &str) -> Self {
+        Self::Execution(value.into())
+    }
+}
+impl From<CallError> for String {
+    fn from(value: CallError) -> Self {
+        value.message().to_owned()
+    }
+}
+
 #[derive(Clone)]
 pub struct Entry {
     pub spec: Value,
@@ -70,10 +115,79 @@ fn valid_id(name: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
+
+// Compatibility only affects saved macro steps. Pin the entire new definition,
+// including outputs, before exposing a specific predecessor. The historical
+// fingerprint folds destructiveHint into readOnly, so verify it separately.
+fn saved_macro_definition(
+    external: bool,
+    spec: &Value,
+    hints: Option<&ToolAnnotations>,
+) -> Option<&'static plugins::SavedMacro> {
+    if external {
+        return None;
+    }
+    let policy = plugins::bundled_tool(spec["server"].as_str()?, spec["rawName"].as_str()?)?
+        .saved_macro
+        .as_ref()?;
+    let hints = hints?;
+    (spec["definition"] == policy.current
+        && hints.read_only_hint == spec["readOnly"].as_bool()
+        && hints.open_world_hint == Some(false)
+        && hints.destructive_hint == Some(policy.destructive))
+    .then_some(policy)
+}
+
+#[test]
+fn saved_steps_only_accept_an_audited_builtin_definition_pair() {
+    let mut spec = json!({
+        "plugin":"rmt-files","server":"files","group":"files",
+        "name":"read_file","rawName":"read_file","title":"读取文本文件",
+        "description":"经用户批准，读取指定本机绝对路径的 UTF-8 文本文件，最大 16 KiB。禁止访问敏感文件和链接。",
+        "policyKey":plugins::digest(&serde_json::to_vec(&("files", "read_file")).unwrap()),
+        "readOnly":true,"localOnly":true,"confirm":"chat","approval":true,
+        "parameters":{"type":"object","additionalProperties":false,"required":["path"],
+            "properties":{"path":{"type":"string","minLength":1,"maxLength":1024}}},
+        "outputSchema":null
+    });
+    let digest = |value: &Value| plugins::digest(&serde_json::to_vec(value).unwrap());
+    let old = digest(&spec);
+    spec["parameters"]["properties"]["path"]["title"] = json!("文件路径");
+    spec["outputSchema"] = json!({"type":"object","additionalProperties":false,"required":["text"],
+        "properties":{"text":{"type":"string","title":"正文"}}});
+    let hints = ToolAnnotations::new()
+        .read_only(true)
+        .destructive(false)
+        .open_world(false);
+    let check = |mut spec: Value, external, hints| {
+        spec["definition"] = json!(digest(&spec));
+        saved_macro_definition(external, &spec, hints).map(|policy| policy.previous.as_str())
+    };
+    assert_eq!(check(spec.clone(), false, Some(&hints)), Some(old.as_str()));
+    assert_eq!(check(spec.clone(), true, Some(&hints)), None);
+    assert_eq!(check(spec.clone(), false, None), None);
+    let destructive = hints.clone().destructive(true);
+    assert_eq!(check(spec.clone(), false, Some(&destructive)), None);
+    for (path, value) in [
+        ("/plugin", json!("other")),
+        ("/parameters/properties/path/maxLength", json!(2048)),
+        ("/outputSchema/properties/text/type", json!("array")),
+        ("/confirm", json!("once")),
+    ] {
+        let mut changed = spec.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        assert_eq!(check(changed, false, Some(&hints)), None);
+    }
+}
+
 fn valid_flow(spec: &Value) -> bool {
     spec["parameters"]["properties"]["_flow"]["type"] == "object"
         && spec["flow"].get("probe").is_none_or(Value::is_boolean)
         && spec["flow"].get("loop").is_none_or(Value::is_boolean)
+        && spec["flow"].get("each").is_none_or(|each| {
+            each == false
+                || (each == true && spec["flow"]["loop"] == true && spec["flow"]["probe"] != true)
+        })
         && spec["flow"]["branches"]
             .as_object()
             .is_some_and(|branches| {
@@ -114,6 +228,7 @@ struct Connection {
     service: RunningService<RoleClient, Observer>,
     log: Arc<SessionLog>,
     pid: u32,
+    generation: u64,
     version: String,
 }
 impl Connection {
@@ -166,8 +281,16 @@ impl Server {
     fn state(&self) -> State {
         self.catalog.state.lock().unwrap().clone()
     }
-    fn has_tool(&self, expected: &Value) -> bool {
-        self.catalog.state.lock().unwrap().tools.contains(expected)
+    fn has_tool(&self, expected: &Value, connection: Option<u64>) -> bool {
+        let state = self.catalog.state.lock().unwrap();
+        // A monitoring request queued before a reconnect must not send its
+        // previous cursor to the new session. Isolated instances fail on loss.
+        connection.is_none_or(|id| {
+            state
+                .connection
+                .as_ref()
+                .is_some_and(|c| c.generation == id)
+        }) && state.tools.contains(expected)
     }
     fn retire(&self) {
         self.retired.store(true, Ordering::Release);
@@ -179,10 +302,13 @@ impl Server {
             json!({}),
         );
     }
-    async fn connect(&self, slot: Option<OwnedSemaphorePermit>) -> Result<Arc<Connection>, String> {
+    async fn connect(
+        &self,
+        slot: Option<OwnedSemaphorePermit>,
+    ) -> Result<Arc<Connection>, CallError> {
         let closing = self.closing.subscribe();
         if *closing.borrow() || self.retired.load(Ordering::Acquire) {
-            return Err(CHANGED.into());
+            return Err(CallError::Changed);
         }
         let launch = &self.launch;
         plugins::stdio::verify(launch)?;
@@ -247,7 +373,12 @@ impl Server {
             wrapped.wrap(CreationFlags(DETACHED_PROCESS));
             wrapped
         };
+        // Keep kill_on_drop on every server. Only a built-in policy can give
+        // its children a separate lifetime (e.g. to release keys on pipe EOF).
+        let manages_jobs =
+            cfg!(windows) && plugins::manages_children(self.external, &self.plugin, &self.id);
         let (transport, _) = TokioChildProcess::builder(cmd)
+            .process_tree_cleanup(!manages_jobs)
             .stderr(Stdio::null())
             .max_line_length(8 * 1024 * 1024)
             .spawn()
@@ -278,10 +409,13 @@ impl Server {
         let version = implementation
             .map(|i| i.version.chars().take(64).collect())
             .unwrap_or_default();
+        // A restarted service can be assigned its predecessor's process ID.
+        static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
         Ok(Arc::new(Connection {
             service,
             log,
             pid,
+            generation: NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed),
             version,
         }))
     }
@@ -305,14 +439,15 @@ impl Server {
         let local_only = hints.is_some_and(|a| a.open_world_hint == Some(false));
         let confirm = match (self.id.as_str(), raw) {
             _ if self.external => "once",
-            (
-                "basic",
-                "calculate" | "get_current_time" | "wait" | "repeat_count" | "wait_condition"
-                | "while_condition",
-            )
-            | ("conversation", "update_plan") => "none",
             ("conversation", "ask_user") => "question",
-            ("files", "read_file" | "list_directory") => "chat",
+            ("files", "read_file" | "list_directory") if read_only && local_only => "chat",
+            (server, tool)
+                if read_only
+                    && local_only
+                    && plugins::bundled_tool(server, tool).is_some_and(|p| p.auto) =>
+            {
+                "none"
+            }
             _ => "once",
         };
         let group = if self.external {
@@ -357,6 +492,14 @@ impl Server {
         spec["definition"] = json!(plugins::digest(&serde_json::to_vec(&spec).unwrap()));
         if let Some(previous) = previous {
             spec["previousDefinition"] = json!(previous);
+        } else if let Some(policy) = saved_macro_definition(self.external, &spec, hints) {
+            spec["previousDefinition"] = json!(policy.previous);
+            if !policy.additional_previous.is_empty() {
+                spec["additionalPrevious"] = json!(policy.additional_previous);
+            }
+            if let Some(fields) = &policy.previous_fields {
+                spec["previousFields"] = json!(fields);
+            }
         }
         if builtin_loop {
             spec["flow"]["loop"] = json!(true);
@@ -395,10 +538,10 @@ impl Server {
         endpoint: &Endpoint,
         force: bool,
         trace: &str,
-    ) -> Result<State, String> {
+    ) -> Result<State, CallError> {
         let _guard = endpoint.sync.lock().await;
         if self.retired.load(Ordering::Acquire) {
-            return Err(CHANGED.into());
+            return Err(CallError::Changed);
         }
         let current = endpoint.state.lock().unwrap().clone();
         let isolated = self.launch.policy.instance == Instance::Isolated;
@@ -424,9 +567,11 @@ impl Server {
             (Some(slot), None) => Some(
                 timeout(SHUTDOWN, slot.clone().acquire_owned())
                     .await
-                    .map_err(|_| "等待旧独占服务退出超时。")
-                    .and_then(|permit| permit.map_err(|_| "无法确认旧独占服务已退出。"))
-                    .inspect_err(|reason| self.log(trace, "error", reason, json!({})))?,
+                    .map_err(|_| CallError::Timeout("等待旧独占服务退出超时。".into()))
+                    .and_then(|permit| {
+                        permit.map_err(|_| CallError::from("无法确认旧独占服务已退出。"))
+                    })
+                    .inspect_err(|reason| self.log(trace, "error", reason.message(), json!({})))?,
             ),
             _ => None,
         };
@@ -446,7 +591,7 @@ impl Server {
             let tools = self.list(&connection).await?;
             self.log(trace, "debug", "已获取 MCP 工具列表",
                 json!({"pid":connection.pid,"count":tools.len(),"revision":revision}));
-            Ok::<State, String>(State {
+            Ok::<State, CallError>(State {
                 revision,
                 version: Some(connection.version.clone()),
                 connection: (!discovery).then_some(connection),
@@ -455,14 +600,19 @@ impl Server {
             })
         })
         .await
-        .unwrap_or_else(|_| Err("连接工具包超时。".into()));
+        .unwrap_or_else(|_| Err(CallError::Timeout("连接工具包超时。".into())));
         *endpoint.state.lock().unwrap() = match &result {
             Ok(state) => state.clone(),
             Err(error) => {
                 // connect/list expose host-defined errors only, never RPC payloads.
-                self.log(trace, "error", "MCP 服务刷新失败", json!({"reason":error}));
+                self.log(
+                    trace,
+                    "error",
+                    "MCP 服务刷新失败",
+                    json!({"reason":error.message()}),
+                );
                 State {
-                    error: error.clone(),
+                    error: error.message().to_owned(),
                     ..Default::default()
                 }
             }
@@ -475,27 +625,35 @@ impl Server {
         expected: &Value,
         args: Arguments,
         cancelled: &AtomicBool,
-        check: impl Fn() -> Result<(), String>,
-    ) -> Result<Value, String> {
+        check: impl Fn() -> Result<(), CallError>,
+        mut policy_updates: watch::Receiver<()>,
+    ) -> Result<Value, CallError> {
         // Keep the pending acquire pinned across cancellation checks so the
         // semaphore's FIFO order survives polling. Never dispatch stale work.
         let mut poll = tokio::time::interval(Duration::from_millis(25));
         let mut stop = std::pin::pin!(async {
             loop {
                 if cancelled.load(Ordering::Acquire) {
-                    break "已取消";
+                    break CallError::Cancelled;
                 }
                 if self.retired.load(Ordering::Acquire) {
-                    break CHANGED;
+                    break CallError::Changed;
                 }
-                poll.tick().await;
+                // Wake on policy changes even while the plugin is waiting for a
+                // person. Ordinary cancellation ticks never lock the catalog.
+                tokio::select! {
+                    _ = poll.tick() => (),
+                    _ = policy_updates.changed() => if let Err(error) = check() {
+                        break error;
+                    },
+                }
             }
         });
         let endpoint = tokio::select! {
             biased;
-            error = &mut stop => return Err(error.into()),
+            error = &mut stop => return Err(error),
             result = timeout(CALL_LIMIT, binding.endpoint(self)) =>
-                result.map_err(|_| "等待独占服务超时。")??,
+                result.map_err(|_| CallError::Timeout("等待独占服务超时。".into()))??,
         };
         let trace = crate::trace::current();
         let prepare = async {
@@ -503,36 +661,38 @@ impl Server {
                 Some(calls) => Some(
                     timeout(CALL_LIMIT, calls.acquire())
                         .await
-                        .map_err(|_| "等待服务并发空位超时。")?
-                        .map_err(|_| CHANGED)?,
+                        .map_err(|_| CallError::Timeout("等待服务并发空位超时。".into()))?
+                        .map_err(|_| CallError::Changed)?,
                 ),
                 None => None,
             };
             check()?;
             let snapshot = self.refresh(&endpoint, false, &trace).await?;
-            Ok::<_, String>((permit, snapshot))
+            Ok::<_, CallError>((permit, snapshot))
         };
         // Reconnect only before a call. A broken response never causes the
         // corresponding write, command or physical input to be repeated.
         let (_permit, snapshot) = tokio::select! {
             biased;
-            error = &mut stop => return Err(error.into()),
+            error = &mut stop => return Err(error),
             result = prepare => result?,
         };
         if !snapshot.tools.contains(expected) {
-            return Err(CHANGED.into());
+            return Err(CallError::Changed);
         }
         let session = snapshot.connection.ok_or("服务不可用。")?;
         if cancelled.load(Ordering::Acquire) {
-            return Err("已取消".into());
+            return Err(CallError::Cancelled);
         }
         check()?;
-        let name = expected["rawName"].as_str().ok_or(CHANGED)?;
+        let name = expected["rawName"].as_str().ok_or(CallError::Changed)?;
         #[cfg(windows)]
         let _foreground = if !self.external
-            && ((self.id == "desktop" && name == "focus_window")
+            && ((self.id == "desktop"
+                && expected["readOnly"] != true
+                && args.contains_key("window_id"))
                 || (self.id == "input"
-                    && name != "list_windows"
+                    && expected["readOnly"] != true
                     && args
                         .get("mode")
                         .unwrap_or(&expected["parameters"]["properties"]["mode"]["default"])
@@ -542,12 +702,12 @@ impl Server {
             static FOREGROUND: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
             let guard = tokio::select! {
                 biased;
-                error = &mut stop => return Err(error.into()),
+                error = &mut stop => return Err(error),
                 result = timeout(CALL_LIMIT, FOREGROUND.lock()) =>
-                    result.map_err(|_| "等待前台输入超时。")?,
+                    result.map_err(|_| CallError::Timeout("等待前台输入超时。".into()))?,
             };
             if cancelled.load(Ordering::Acquire) {
-                return Err("已取消".into());
+                return Err(CallError::Cancelled);
             }
             check()?;
             // The foreground workbench grants only this trusted child the
@@ -560,6 +720,16 @@ impl Server {
         } else {
             None
         };
+        // A human can take longer than an ordinary tool call. Cancellation,
+        // policy changes and the caller's own step timeout still take effect.
+        let call_limit = if self.external {
+            CALL_LIMIT
+        } else {
+            plugins::bundled_tool(&self.id, name)
+                .and_then(|p| p.timeout_seconds)
+                .map(Duration::from_secs)
+                .unwrap_or(CALL_LIMIT)
+        };
         let params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
         let call = session.log.calling(&trace);
         // The SDK cancels the request when dropped. An exclusive device may
@@ -569,9 +739,9 @@ impl Server {
         let result = tokio::select! {
             biased;
             error = &mut stop => Err(error),
-            result = timeout(CALL_LIMIT, session.service.call_tool(params)) =>
-                result.map_err(|_| "工具调用超时，已请求取消。")
-                    .and_then(|response| response.map_err(|_| DISCONNECTED)),
+            result = timeout(call_limit, session.service.call_tool(params)) =>
+                result.map_err(|_| CallError::Timeout("工具调用超时，已请求取消。".into()))
+                    .and_then(|response| response.map_err(|_| CallError::from(DISCONNECTED))),
         };
         if result.is_err() && self.launch.policy.instance == Instance::Exclusive {
             session
@@ -584,17 +754,32 @@ impl Server {
     }
 }
 
-fn decode(result: CallToolResult, external: bool, name: &str) -> Result<Value, String> {
+fn decode(result: CallToolResult, external: bool, name: &str) -> Result<Value, CallError> {
     if result.is_error == Some(true) {
-        if external {
-            return Err("外部服务报告工具执行失败。".into());
-        }
-        return Err(result
-            .content
-            .iter()
-            .find_map(|b| b.as_text())
-            .map(|t| t.text.chars().take(500).collect())
-            .unwrap_or_else(|| "工具执行失败。".into()));
+        // The optional metadata conveys only a timeout. External messages
+        // remain private and can never report a host authorization failure.
+        let message = if external {
+            "外部服务报告工具执行失败。".to_owned()
+        } else {
+            result
+                .content
+                .iter()
+                .find_map(|b| b.as_text())
+                .map(|t| t.text.chars().take(500).collect())
+                .unwrap_or_else(|| "工具执行失败。".into())
+        };
+        return Err(
+            if result
+                .meta
+                .as_ref()
+                .and_then(|m| m.0.get("local.rmt/errorCode"))
+                .is_some_and(|v| v == "timeout")
+            {
+                CallError::Timeout(message)
+            } else {
+                CallError::Execution(message)
+            },
+        );
     }
     let mut value=result.structured_content.unwrap_or_else(||json!({
         "text":result.content.iter().filter_map(|b|b.as_text()).map(|t|t.text.as_str()).collect::<Vec<_>>().join("\n")
@@ -649,6 +834,7 @@ pub struct Registry {
     loading: Mutex<()>,
     wake: mpsc::SyncSender<()>,
     closing: watch::Sender<bool>,
+    policy_updates: watch::Sender<()>,
     rt: Runtime,
 }
 impl Registry {
@@ -677,6 +863,7 @@ impl Registry {
             loading: Mutex::new(()),
             wake,
             closing: watch::Sender::new(false),
+            policy_updates: watch::Sender::new(()),
             rt,
         });
         let weak = Arc::downgrade(&this);
@@ -849,6 +1036,7 @@ impl Registry {
         }
         active.rules.set(change)?;
         drop(active);
+        self.policy_updates.send_replace(());
         journal::record(
             "plugin",
             "info",
@@ -971,13 +1159,21 @@ impl Registry {
                     continue;
                 }
                 let binding = spec.clone();
-                if (include_flows || monitor.is_some())
-                    && let Some(hint) = active.macro_hint(server, &spec)
-                {
-                    spec["macro"] = hint.clone();
+                if let Some(hint) = active.macro_hint(server, &spec) {
+                    if include_flows || monitor.is_some() {
+                        spec["macro"] = hint.clone();
+                    } else if hint["macroOnly"] == true {
+                        continue;
+                    }
                 }
-                if monitor.is_some() {
-                    spec["connection"] = json!(state.connection.as_ref().map(|c| c.pid));
+                let monitoring = monitor.is_some();
+                let connection = state
+                    .connection
+                    .as_ref()
+                    .filter(|_| monitoring)
+                    .map(|c| c.generation);
+                if monitoring {
+                    spec["connection"] = json!(connection);
                 }
                 access.decorate(&mut spec);
                 spec["grantId"] = json!(format!(
@@ -992,7 +1188,7 @@ impl Registry {
                         let server = server.upgrade().ok_or(CHANGED)?;
                         let mut active = registry.active.lock().unwrap();
                         if !active.servers.iter().any(|s| Arc::ptr_eq(&server, s))
-                            || !server.has_tool(&expected)
+                            || !server.has_tool(&expected, None)
                             || active
                                 .rules
                                 .access(&server.plugin, &server.stamp, &expected)
@@ -1009,6 +1205,7 @@ impl Registry {
                             definition: expected["definition"].as_str().map(str::to_owned),
                         })?;
                         drop(active);
+                        registry.policy_updates.send_replace(());
                         journal::record(
                             "plugin",
                             "info",
@@ -1032,24 +1229,25 @@ impl Registry {
                     .clone();
                 let server = Arc::downgrade(server);
                 let invoke = Arc::new(move |args: Arguments, cancelled: &AtomicBool| {
-                    let server = server.upgrade().ok_or(CHANGED)?;
+                    let server = server.upgrade().ok_or(CallError::Changed)?;
                     // Recheck after any reconnect, including approvals pending in another conversation.
                     let check = || {
                         let active = registry.active.lock().unwrap();
                         let current = active.rules.access(&server.plugin, &server.stamp, &binding);
                         if !active.servers.iter().any(|s| Arc::ptr_eq(&server, s))
-                            || !server.has_tool(&binding)
+                            || !server.has_tool(&binding, connection)
                             || current.blocked
-                            || (current.ask && current.revision != access.revision)
+                            || ((current.ask || monitoring) && current.revision != access.revision)
                         {
-                            return Err(CHANGED.into());
+                            return Err(CallError::Changed);
                         }
                         Ok(())
                     };
+                    let updates = registry.policy_updates.subscribe();
                     check()?;
                     registry
                         .rt
-                        .block_on(server.invoke(&scope, &binding, args, cancelled, check))
+                        .block_on(server.invoke(&scope, &binding, args, cancelled, check, updates))
                 });
                 entries.push(Entry {
                     spec,
@@ -1067,7 +1265,7 @@ impl Registry {
             };
             let skill = Arc::downgrade(skill);
             let invoke = Arc::new(move |_: Arguments, _: &AtomicBool| {
-                let body = skill.upgrade().ok_or(CHANGED)?.instructions()?;
+                let body = skill.upgrade().ok_or(CallError::Changed)?.instructions()?;
                 Ok(json!({"instructions":body}))
             });
             entries.push(Entry {

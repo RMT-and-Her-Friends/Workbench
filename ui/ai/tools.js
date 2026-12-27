@@ -15,7 +15,7 @@ const preferences = new WeakMap()
 const expanded = new WeakSet()
 // Keep raw results out of conversation JSON and future prompts.
 const receipts = new WeakMap()
-const groups = {basic:'基础', files:'文件', terminal:'终端', desktop:'窗口与取色', input:'键鼠输入', vision:'图像识别', ocr:'文字识别 · OCR', uia:'控件树', conversation:'任务协作', skill:'技能 · 模型可按需读取正文，工具需单独授权', external:'外部工具 · 手动选择'}
+const groups = {basic:'基础', data:'数据处理', files:'文件', http:'网络请求', terminal:'终端', desktop:'窗口与取色', input:'键鼠输入', vision:'图像识别', ocr:'文字识别 · OCR', uia:'控件树', conversation:'任务协作', skill:'技能 · 模型可按需读取正文，工具需单独授权', external:'外部工具 · 手动选择'}
 const impact = {
   calculate:'将在本机计算表达式并发送结果',
   get_current_time:'将把当前时间发送给模型',
@@ -25,6 +25,35 @@ const impact = {
   view_image:'选择「读取并发送」会将本机图片发送给支持视觉的模型',
   list_directory:'将发送当前目录中的名称和类型',
   write_file:'将在本机新建文件，不覆盖已有文件。将发送创建结果',
+  append_file:'将向文件末尾追加文本',
+  file_info:'将检查文件或目录是否存在并发送基本信息',
+  create_directory:'将在本机新建目录',
+  copy_path:'将复制文件或目录，目标不可已存在',
+  move_path:'将移动或重命名文件或目录，目标不可已存在',
+  recycle_path:'将把指定文件或空目录移到系统回收站',
+  run_program:'将启动指定的本机程序，参数可改变系统。选择等待时将发送输出和退出码',
+  http_request:'将向目标地址发送请求，并把响应正文发送给模型。请核对完整地址、请求头和正文',
+  process_exists:'将检查指定进程是否正在运行',
+  list_processes:'进程名称可能包含隐私信息。选择「列出并发送」会将查询结果发送给模型',
+  close_process:'将请求关闭目标进程的窗口，请先保存工作',
+  key_state:'仅读取指定按键的当前状态',
+  export_screenshot:'将截取指定范围并写入新文件或替换剪贴板，截图本身不会发送给模型',
+  find_combination:'将在同一帧内组合查找，发送各目标的匹配结果和坐标',
+  read_control:'选择「读取并发送」会将控件内容发送给模型',
+  set_control_state:'将改变目标控件的勾选或选择状态，请确认目标与操作',
+  read_clipboard:'剪贴板可能含有敏感信息。选择「读取并发送」会将文本发送给模型',
+  clipboard_has_text:'只发送剪贴板是否有文本，不发送正文',
+  write_clipboard:'将替换系统剪贴板的内容',
+  clear_clipboard:'将清空系统剪贴板的内容',
+  window_exists:'将检查指定标题的窗口是否存在',
+  get_window_info:'将获取窗口位置、尺寸和状态',
+  move_window:'将移动指定窗口',
+  resize_window:'将修改窗口尺寸',
+  minimize_window:'将最小化窗口',
+  maximize_window:'将最大化窗口',
+  restore_window:'将还原窗口',
+  set_window_topmost:'将修改窗口置顶状态',
+  close_window:'将请求关闭窗口，请确认未保存的工作',
   edit_file:'将在原文件中替换唯一匹配的文本。将发送修改结果',
   search_files:'将搜索此目录及子目录，发送匹配路径、行号和文本片段',
   run_command:'将以当前用户权限运行 Windows PowerShell 并发送输出和退出码。命令可以修改文件和访问网络，停止无法撤销已生效的更改',
@@ -111,7 +140,7 @@ function policySelect(plugin,item) {
 // tools are selected for chat. Only show dependencies of its actual steps.
 export function macroPolicies(steps,items) {
   const used = new Set()
-  const tools = [...catalog.values()]
+  const tools = [...catalog.values(),...macroOnly]
   for (const n of macroToolSteps(steps,items)) {
     const candidates = n.kind === 'flow' ? macroFlows : tools
     const spec = candidates.find(t => t.plugin === n.plugin && t.server === n.server && t.rawName === n.rawName)
@@ -131,11 +160,13 @@ export function macroPolicies(steps,items) {
   })
 }
 
+let macroOnly=[]
 export function initTools({tools,flows=[],servers:services,plugins,pluginWarnings,pluginDir}) {
   macroFlows = flows
   runtimeEvents.dispatchEvent(new CustomEvent('catalog',{detail:{tools,flows,plugins}}))
   catalog.clear()
-  for (const item of tools) catalog.set(item.name,item)
+  macroOnly=tools.filter(item=>item.macro?.macroOnly===true)
+  for (const item of tools) if(item.macro?.macroOnly!==true) catalog.set(item.name,item)
   pluginsByName.clear()
   for (const p of plugins) pluginsByName.set(p.name,p)
   servers = services
@@ -378,7 +409,7 @@ export function toolControls(chat,busy) {
     serverList()
     const sections = new Map()
     for (const item of catalog.values()) {
-      if (!sections.has(item.group)) sections.set(item.group,h('section','',h('h3','',groups[item.group])))
+      if (!sections.has(item.group)) sections.set(item.group,h('section','',h('h3','',groups[item.group] || pluginsByName.get(item.plugin)?.displayName || item.group)))
       const name = h('span','tool-name',h('bdi','',item.title))
       if (item.group === 'external') {
         const hint = item.readOnly ? item.localOnly ? ' · 声明本地只读' : ' · 声明只读' : ''
@@ -398,7 +429,7 @@ export function toolControls(chat,busy) {
       sections.get(item.group).append(h('div','tool-row',label,policy))
     }
     const column = (...keys) => h('div','',...keys.map(key => sections.get(key)))
-    const builtins = [column('basic','terminal','files','vision','ocr'),column('conversation','desktop','input','uia')]
+    const builtins = [column('basic','terminal','files','data','http'),column('conversation','desktop','input','uia','vision','ocr')]
     const rows = builtins.filter(el => el.childElementCount)
     for (const key of ['skill','external']) {
       const section = sections.get(key)
@@ -429,7 +460,7 @@ function externalTool(name) {
   if (!item && separator > 0) return {server:name.slice(0,separator),rawName:name.slice(separator+2)}
 }
 
-export function updateStep(job,step,ticket,{rememberable,canSave,chatPlugin,groupTools,preview,receipt,question}) {
+export function updateStep(job,step,ticket,{rememberable,canSave,chatPlugin,groupTools,sendPreview,preview,receipt,question}) {
   const reply = job.reply
   reply.steps ??= []
   // Only the final response goes into later turns. A model may stream an
@@ -442,12 +473,12 @@ export function updateStep(job,step,ticket,{rememberable,canSave,chatPlugin,grou
   const external = externalTool(step.name)
   if (receipt && !external) {
     receipts.set(step,receipt)
-    if (receipt.image || receipt.steps || receipt.lines) expanded.add(step)
+    if (receipt.image || receipt.steps || receipt.lines || step.name==='read_clipboard') expanded.add(step)
     if (receipt.steps) {
       for (const previous of reply.steps) if (previous !== step && previous.name === 'update_plan') expanded.delete(previous)
     }
   }
-  if (ticket) job.approval = {seq:step.seq,ticket,rememberable,canSave,chatPlugin,groupTools,preview,question,external}
+  if (ticket) job.approval = {seq:step.seq,ticket,rememberable,canSave,chatPlugin,groupTools,sendPreview,preview,question,external}
   else if (job.approval?.seq === step.seq) job.approval = null
 }
 
@@ -460,10 +491,8 @@ export function interruptSteps(message) {
 function approvalView(step,job) {
   const card = h('div','permission')
   const actions = h('div','permit-actions')
-  const {ticket,rememberable,canSave,chatPlugin,groupTools,preview,question,external} = job.approval
+  const {ticket,rememberable,canSave,chatPlugin,groupTools,sendPreview,preview,question,external} = job.approval
   const group = external && chatPlugin ? h('input') : null
-  const sendPreview = {capture_window:'截图并发送',view_image:'读取并发送',read_text:'识别并发送',find_text:'查找并发送',
-    list_controls:'列出并发送',find_control:'查找并发送'}[step.name]
   const buttons = []
   if (question) {
     actions.classList.add('question-options')
@@ -562,7 +591,8 @@ function showReceipt(info,value) {
   for (const text of [value.stdout,value.stderr]) {
     if (text) info.append(h('pre','tool-preview',text))
   }
-  if (value.lines && typeof value.text === 'string') info.append(h('pre','tool-preview',value.text || '没有识别出文字'))
+  for (const p of value.processes??[]) info.append(h('code','',p.name+' · '+(p.process_id??p.pid)))
+  if (typeof value.text === 'string') info.append(h('pre','tool-preview',value.text || (value.lines?'没有识别出文字':'没有文本')))
   for (const lang of value.languages ?? []) {
     info.append(h('div','',lang.name,' · ',lang.tag,lang.tag===value.default_language?' · 默认':''))
   }
@@ -571,7 +601,7 @@ function showReceipt(info,value) {
     return (match.text ? match.text+'　' : '') + '中心 ('+match.center_x+', '+match.center_y+')'+score
   }
   for (const target of value.targets ?? []) {
-    info.append(h('div','', '模板 '+(target.index+1)+'　',target.found ? target.matches.map(position).join('、') : '未命中'))
+    info.append(h('div','', (target.type?'目标 ':'模板 ')+(target.index+1)+'　',target.found ? target.matches.map(position).join('、') : '未命中'))
   }
   for (const match of value.matches ?? []) {
     info.append(h('code','',match.path ? match.path+(match.line ? ' · 第 '+match.line+' 行' : '') : position(match)))

@@ -14,6 +14,12 @@ const options={isLoop:n=>n.rawName==='repeat'}
 const check=(steps,nodes,list=steps,index=list.length)=>pasteWarnings({steps,action:action('条件')},list,index,nodes,options)
 const names=warnings=>warnings.map(message=>message.match(/「([^」]+)」/)[1])
 
+test('while allows nested jumps, checks its condition and hides body results',()=>{
+  const loop={kind:'while',left:'来源',op:'lt',right:ref('上限'),body:[tool('本轮'),{kind:'continue'}]}
+  assert.deepEqual(names(check([tool('来源')],[loop,use('本轮')])),['上限','本轮'])
+  assert.deepEqual(check([loop],[{kind:'break'}],loop.body,0),[])
+})
+
 test('only preceding enabled outputs and declared parameters resolve, warnings never modify either list',()=>{
   const steps=[tool('之前'),{...tool('禁用'),disabled:true},tool('之后')]
   const nodes=[use('之前.id','参数.条件.0','之后','禁用','参数.其他.值','之后.字段'),{...use('跳过'),disabled:true}]

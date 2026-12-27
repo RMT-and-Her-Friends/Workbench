@@ -119,6 +119,22 @@ for(const why of ['unused','renamed','edited','running','referenced']){
   })
 }
 
+test('redo after recovery reuses the recovered action without duplicating its ID',()=>{
+  const h=stepHistory(),item=macro('one',variable('n')),created=macro('action',variable('n'))
+  const items=[item,created]
+  h.watch(item)
+  item.steps=[call(created.id)]
+  h.record(item,{created})
+  h.move(item,'undo',items,idle)
+  const recovered={...structuredClone(created),name:'已找回'}
+  items.push(recovered)
+  assert.equal(h.move(item,'redo',items,idle).recovered,recovered)
+  assert.equal(items.length,2)
+  assert.equal(item.steps[0].macroId,recovered.id)
+  h.move(item,'undo',items,idle)
+  assert.equal(items[1],recovered)
+})
+
 test('undoing extraction does not break a pending redo in another macro',()=>{
   const h=stepHistory(),a=macro('one',variable('x')),b=macro('two'),created=macro('action',variable('x'))
   const items=[a,b,created]
@@ -162,4 +178,52 @@ test('history stays bounded per macro and repeated undo at the limit is harmless
   assert.equal(item.steps[0].value,5)
   while(h.can(item,'redo'))h.move(item,'redo')
   assert.equal(item.steps[0].value,105)
+})
+
+test('deleting a shared owner prunes transitively in both directions without losing independent edits',()=>{
+  const h=stepHistory()
+  const items=['a','b','c','d','e','f'].map(id=>macro(id,variable(id)))
+  const [a,b,c,d,e,f]=items
+  items.forEach(h.watch)
+  function edit(...owners){
+    for(const owner of owners)owner.steps[0].value++
+    const change={owners}
+    h.commitLinked(change)
+    return change
+  }
+  function undo(change){
+    for(const owner of change.owners)owner.steps[0].value--
+    h.commitLinked(change,'undo')
+  }
+  edit(a,b)
+  edit(b,c)
+  const independent=edit(a,f)
+  const first=edit(c,d),second=edit(d,e)
+  undo(second)
+  undo(first)
+  h.forget(c)
+  for(const owner of [b,c,d,e]){
+    assert.equal(h.can(owner,'undo'),false)
+    assert.equal(h.can(owner,'redo'),false)
+  }
+  assert.equal(h.linkedAt(a,'undo',items),independent)
+  undo(independent)
+  assert.equal(h.can(a,'undo'),false)
+  assert.equal(a.steps[0].value,2)
+  assert.equal(h.linkedAt(f,'redo',items),independent)
+})
+
+test('undoing extraction keeps an unchanged action with a linked redo in another macro',()=>{
+  const h=stepHistory(),a=macro('a',variable('x')),b=macro('b'),created=macro('action',variable('x'))
+  const items=[a,b,created]
+  items.forEach(h.watch)
+  a.steps=[call(created.id)]
+  h.record(a,{created})
+  const change={owners:[b,created]}
+  created.steps[0].value=2
+  h.commitLinked(change)
+  created.steps[0].value=1
+  h.commitLinked(change,'undo')
+  assert.equal(h.move(a,'undo',items,idle).kept,created)
+  assert.equal(h.linkedAt(b,'redo',items),change)
 })

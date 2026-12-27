@@ -3,11 +3,7 @@ use super::{
     calls::Children, debug, json, preflight, walk, window_selector,
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    sync::Arc,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Duration};
 
 // Only recoverable failures cross the worker pipe. The host always terminates
 // the run on revoked permission, cancellation or loss of the pipe.
@@ -26,17 +22,7 @@ impl From<String> for Fault {
     fn from(message: String) -> Self {
         Self {
             fatal: message == crate::tool_executor::CANCELLED,
-            timeout: message.starts_with("等待任务超时（")
-                || message.starts_with("等待共享变量「") && message.ends_with("」超时。")
-                || matches!(
-                    message.as_str(),
-                    "等待旧独占服务退出超时。"
-                        | "连接工具包超时。"
-                        | "等待独占服务超时。"
-                        | "等待服务并发空位超时。"
-                        | "等待前台输入超时。"
-                        | "工具调用超时，已请求取消。"
-                ),
+            timeout: false,
             message,
             node_id: String::new(),
             attempts: 1,
@@ -51,6 +37,13 @@ impl From<&str> for Fault {
 }
 
 impl Fault {
+    pub(super) fn timeout(message: String) -> Self {
+        Self {
+            timeout: true,
+            ..Self::from(message)
+        }
+    }
+
     pub(super) fn fatal(message: impl Into<String>) -> Self {
         Self {
             fatal: true,
@@ -60,8 +53,12 @@ impl Fault {
 
     pub(super) fn tool(reply: &Value) -> Self {
         let mut error = Self::from(reply["error"].as_str().unwrap_or("工具调用失败。"));
-        error.fatal |= matches!(reply["code"].as_str(), Some("denied" | "permission_error"));
-        error.timeout |= reply["code"] == "timeout";
+        // Plugin text can coincide with a localized host diagnostic.
+        error.fatal = matches!(
+            reply["code"].as_str(),
+            Some("denied" | "permission_error" | "cancelled")
+        );
+        error.timeout = reply["code"] == "timeout";
         error
     }
 }
@@ -153,17 +150,7 @@ impl Run<'_> {
                 "running",
                 &format!("将在 {} ms 后进行第 {attempt} 次重试。", policy.delay_ms),
             )?;
-            let start = Instant::now();
-            let delay = Duration::from_millis(policy.delay_ms);
-            while start.elapsed() < delay {
-                self.tools.check()?;
-                thread::sleep(
-                    delay
-                        .saturating_sub(start.elapsed())
-                        .min(Duration::from_millis(15)),
-                );
-            }
-            self.tools.check()?;
+            self.tools.delay(Duration::from_millis(policy.delay_ms))?;
             step.show(
                 "success",
                 &format!("第 {attempt} 次重试，共 {} 次。", policy.retries),

@@ -29,7 +29,7 @@ fn single_actions_and_batched_forms_agree() {
         ),
     ];
     let tools = catalog();
-    assert_eq!(tools.len(), examples.len() + 3);
+    assert_eq!(tools.len(), examples.len() + 6);
     let mut steps = vec![json!({"action":"wait","milliseconds":200})];
     for (name, mut args) in examples {
         assert!(valid(name, args.clone()), "{name}");
@@ -39,6 +39,43 @@ fn single_actions_and_batched_forms_agree() {
         steps.push(args);
     }
     assert!(valid("input_sequence", json!({"steps":steps})));
+}
+
+#[test]
+fn state_reads_one_key_and_ignores_previous_press_bit() {
+    let spec = catalog()
+        .into_iter()
+        .find(|s| s["name"] == "key_state")
+        .unwrap();
+    let choices = spec["parameters"]["properties"]["key"]["enum"]
+        .as_array()
+        .unwrap();
+    for key in choices {
+        let raw = json!({"key":key}).to_string();
+        assert_eq!(
+            key_state(&raw, |_| 1).unwrap(),
+            json!({"key":key,"pressed":false})
+        );
+    }
+    for &(name, code) in STATE_KEYS {
+        let raw = json!({"key":name}).to_string();
+        assert_eq!(
+            key_state(&raw, |vk| {
+                assert_eq!(vk, code);
+                i16::MIN
+            })
+            .unwrap()["pressed"],
+            true
+        );
+        assert!(!valid("press_key", json!({"key":name})));
+    }
+    for raw in [
+        r#"{"key":"Ctrl+A"}"#,
+        r#"{"key":"A","window_id":"x"}"#,
+        r#"["A"]"#,
+    ] {
+        assert!(key_state(raw, |_| unreachable!()).is_err());
+    }
 }
 
 #[test]

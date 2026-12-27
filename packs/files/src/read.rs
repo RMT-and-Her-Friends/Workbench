@@ -83,11 +83,32 @@ pub(super) fn list_directory(path: &Path, cancelled: &AtomicBool) -> Result<Valu
         entries.push((name, kind));
     }
     entries.sort_unstable();
-    let entries: Vec<_> = entries
-        .into_iter()
-        .map(|(name, kind)| json!({"name":name,"kind":kind}))
-        .collect();
-    Ok(json!({"entries":entries,"truncated":truncated}))
+    let mut items = Vec::new();
+    let mut paths = Vec::new();
+    // Keep the result below 64 KiB even when paths contain many escaped
+    // separators. Both arrays end at the same entry.
+    let mut budget = 60 * 1024;
+    for (name, kind) in entries {
+        let absolute = path.join(&name);
+        if !absolute
+            .to_str()
+            .is_some_and(|s| validate_path(s, true).is_ok())
+        {
+            truncated = true;
+            continue;
+        }
+        let item = json!({"name":name,"kind":kind});
+        let full = json!(absolute);
+        let size = item.to_string().len() + full.to_string().len() + 2;
+        if size > budget {
+            truncated = true;
+            break;
+        }
+        budget -= size;
+        items.push(item);
+        paths.push(full);
+    }
+    Ok(json!({"entries":items,"paths":paths,"truncated":truncated}))
 }
 
 pub(super) fn search(root: &Path, query: &str, cancelled: &AtomicBool) -> Result<Value, String> {

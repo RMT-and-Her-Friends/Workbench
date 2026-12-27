@@ -1,17 +1,26 @@
+import {terms,unary} from './predicate.js'
+
 // Only visit fields that the macro interpreter resolves. A literal containing
 // "$var" and other keys is data, as are target locators and window selectors.
-export function references(n,visit){
-  function path(obj,key){
-    const replacement=visit(obj[key],obj,key)
+export function references(n,visit,optional=visit){
+  function path(obj,key,read){
+    const replacement=read(obj[key],obj,key)
     if(replacement!==undefined)obj[key]=replacement
   }
-  function value(v){
+  function value(v,read=visit){
     if(!v||typeof v!=='object')return
-    if(Object.hasOwn(v,'$var')&&Object.keys(v).length===1)path(v,'$var')
-    else Object.values(v).forEach(value)
+    if(Object.hasOwn(v,'$var')&&Object.keys(v).length===1)path(v,'$var',read)
+    else for(const child of Object.values(v))value(child,read)
   }
   switch(n.kind){
-    case 'if':path(n,'left');value(n.right);break
+    case 'if':case 'while':
+      for(const term of terms(n)){
+        // A missing path is valid for unary tests. A later term may never run.
+        const read=term!==n||unary(term)?optional:visit
+        path(term,'left',read)
+        if(!unary(term))value(term.right,read)
+      }
+      break
     case 'task':value(n.taskId);break
     case 'return':value(n.value);break
     case 'variable':
@@ -19,16 +28,18 @@ export function references(n,visit){
       if(n.op==='compareSet')value(n.expected)
       break
     case 'tool':case 'flow':case 'call':case 'inline':
-      Object.values(n.args).forEach(value)
+      for(const arg of Object.values(n.args))value(arg)
       if(n.probe)references(n.probe,visit)
   }
 }
 export function branches(n){
   if(n.kind==='if')return {then:n.then,else:n.else}
   if(n.kind==='try')return {body:n.body,catch:n.catch,finally:n.finally}
-  if(n.kind==='inline'||n.kind==='group')return {body:n.body}
+  if(['inline','group','while'].includes(n.kind))return {body:n.body}
   return n.kind==='flow'?n.branches:{}
 }
+
+export const loopBody=(n,isLoop)=>n.kind==='while'||n.kind==='flow'&&isLoop(n)
 
 export function hasExecutable(steps){
   return steps.some(n=>!n.disabled&&n.kind!=='comment'&&(n.kind!=='group'||hasExecutable(n.body)))
@@ -52,14 +63,14 @@ export function macroToolSteps(steps,items){
   return tools
 }
 
+const branchPrefix=(order,i)=>order+'.'+(i<26?String.fromCharCode(65+i):(i+1)+'.')
 export function walkSteps(list,visit,prefix='',disabled=false){
   list.forEach((node,index)=>{
     const order=prefix+(index+1)
     const inactive=disabled||!!node.disabled
     if(visit(node,order,inactive)===false)return
     Object.values(branches(node)).forEach((steps,i)=>{
-      const suffix=i<26?String.fromCharCode(65+i):(i+1)+'.'
-      walkSteps(steps,visit,order+'.'+suffix,inactive)
+      walkSteps(steps,visit,branchPrefix(order,i),inactive)
     })
   })
 }
@@ -110,6 +121,33 @@ function changedInputs(before,after,names){
   return changes
 }
 
+// A result named 参数 hides the input object. Only groups and if branches
+// can expose ordinary results to the following steps. Flow feedback runs
+// inside the turn, after its body. Inline bodies have their own input object.
+function inputBindings(steps,binding,source='input',prefix=''){
+  for(const [i,node] of steps.entries()){
+    const order=prefix+(i+1),where='当前宏 · 步骤 '+order
+    const update=(value,obj,key)=>binding(value,obj,key,where,source)
+    references(node,update)
+    if(node.kind==='call'||node.kind==='inline'){
+      for(const row of node.drafts?.call??[])references({kind:'return',value:row.value},update)
+    }
+    if(node.kind!=='inline'){
+      const child=node.kind==='flow'&&node.itemAs==='参数'?'result':source
+      const paths=Object.entries(branches(node)).map(([key,list],j)=>{
+        const end=inputBindings(list,binding,child,branchPrefix(order,j))
+        if(node.kind==='flow'&&node.feedback?.[key])binding(node.feedback[key],node.feedback,key,where,end)
+        return end
+      })
+      if(!node.disabled&&node.kind==='group')source=paths[0]
+      if(!node.disabled&&node.kind==='if')source=paths[0]===paths[1]?paths[0]:'ambiguous'
+    }
+    if(!node.disabled&&node.saveAs==='参数'&&['tool','flow','call','inline','task','variable'].includes(node.kind))
+      source='result'
+  }
+  return source
+}
+
 // Build a reversible set of edits. Never replace a running macro or its nodes.
 // Only the source macro owns the 参数.* namespace. A caller's values belong
 // to that caller, even if both macros happen to use identical input names.
@@ -119,30 +157,21 @@ export function planEdit({item,action,names,calls,path,triggerName}){
   function patch(obj,key,value){
     if(value!==obj[key])patches.push({obj,key,value,old:obj[key],exists:Object.hasOwn(obj,key)})
   }
-  function binding(value,obj,key,where){
-    if(typeof value!=='string')return
+  function binding(value,obj,key,where,source){
+    if(source==='result'||typeof value!=='string')return
     const parts=value.split('.')
     if(parts[0]!=='参数')return
     if(changes.size&&(parts.length===1||changes.has(parts[1])))locations.add(where)
     if(names.has(parts[1])){
+      if(source==='ambiguous')throw new Error(where+' 的「参数」可能被同名结果遮蔽，请先调整结果名称。')
       parts[1]=names.get(parts[1])
       patch(obj,key,parts.join('.'))
     }
   }
   if(names.size||changes.size){
-    walkSteps(item.steps,(node,order)=>{
-      const update=(value,obj,key)=>binding(value,obj,key,'当前宏 · 步骤 '+order)
-      references(node,update)
-      if(node.kind==='flow'&&node.feedback){
-        for(const [key,value] of Object.entries(node.feedback))update(value,node.feedback,key)
-      }
-      if(node.kind==='call'||node.kind==='inline'){
-        for(const row of node.drafts?.call??[])references({kind:'return',value:row.value},update)
-        if(node.kind==='inline')return false
-      }
-    })
+    const source=inputBindings(item.steps,binding)
     if(action.output&&action.output===item.action?.output)
-      binding(action.output,action,'output','当前宏 · 返回值')
+      binding(action.output,action,'output','当前宏 · 返回值',source)
     for(const p of action.presets??[]){
       if([...changes.keys()].some(k=>Object.hasOwn(p.args,names.get(k)??k)))locations.add('预设 · '+p.name)
     }

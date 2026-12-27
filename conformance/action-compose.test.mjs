@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {extractAction,exportAction,importAction} from '../ui/macro/action-compose.js'
+import {targetIssue} from '../ui/macro/target.js'
 
 let serial=0
 const uuid=()=>'new-'+(++serial)
@@ -44,6 +45,70 @@ test('extract binds outer values once, preserves nested types and returns a sing
   assert.deepEqual(action.steps[1].args,{a:ref('内部.id'),b:ref('参数.记录')})
   action.steps[0].args.literal.tag=5
   assert.deepEqual(item,before)
+})
+
+test('extraction never turns missing or short-circuited values into mandatory arguments',()=>{
+  for(const condition of [
+    {op:'missing',left:'局部.未初始化',right:null},
+    {op:'exists',left:'参数.可选.字段',right:null},
+    {join:'any',extra:[{op:'eq',left:'宏.可选',right:1}]},
+    {join:'all',extra:[{op:'eq',left:'共享.值',right:[ref('宏.可选')]}]},
+  ]){
+    const item=macro('source',[{...branch([]),...condition}])
+    const before=structuredClone(item)
+    assert.throws(()=>extract(item),/提前读取/)
+    assert.deepEqual(item,before)
+  }
+  const condition={...branch([]),op:'exists',right:null,
+    extra:[{op:'eq',left:'结果.字段',right:ref('共享.可选')}]}
+  const {action,call}=extract(macro('source',[tool('init',{},'结果'),condition]))
+  assert.deepEqual(call.args,{})
+  assert.deepEqual(action.steps[1],condition)
+  const required={...branch([]),left:'参数.记录.启用',extra:[{op:'exists',left:'参数.记录.备注',right:null}]}
+  const reused=extract(macro('source',[required]))
+  assert.deepEqual(reused.call.args,{记录:ref('参数.记录')})
+  assert.equal(reused.action.steps[0].extra[0].left,'参数.记录.备注')
+  const guarded=macro('source',[branch([tool('skip',{value:ref('宏.可选')})]),
+    {...branch([]),op:'exists',left:'宏.可选',right:null}])
+  assert.throws(()=>extract(guarded),/提前读取/)
+})
+
+test('while extraction preserves loop-carried writes and shares only portable fields',()=>{
+  const loop={kind:'while',id:'w',left:'宏.数',op:'lt',right:ref('参数.次数'),maxIterations:7,
+    join:'all',extra:[{left:'共享.停',op:'missing',right:null}],
+    body:[variable('macro','数','add'),{id:'jump',kind:'continue'}]}
+  const item=macro('m',[variable('macro','数'),loop])
+  assert.throws(()=>extract(item,loop.body,0,1),/上一轮|带回原宏/)
+  assert.throws(()=>extract(item,item.steps,1,1),/初始化|旧值/)
+  const {action,call}=extract(item)
+  assert.deepEqual(call.args,{次数:ref('参数.次数')})
+  assert.deepEqual(action.steps[1],loop)
+  const editable=action.steps[1]
+  editable.breakpoint=true
+  editable.shared_inputs=['额外']
+  const data=exportAction({item:action,items:[action]})
+  assert.deepEqual(data.items[0].steps[1],loop)
+  const copy=importAction({data,items:[],uuid}).action.steps[1]
+  assert.notEqual(copy.body[0].id,loop.body[0].id)
+  assert.equal(copy.maxIterations,7)
+  assert.equal(copy.body[1].kind,'continue')
+  for(const invalid of [0,100001,1.5,'5',null,undefined]){
+    data.items[0].steps[1].maxIterations=invalid
+    assert.throws(()=>importAction({data,items:[],uuid}),/格式/)
+  }
+  const frozen={...loop,body:[variable('macro','数','set')]}
+  assert.throws(()=>extract(macro('other',[frozen])),/初始化/)
+})
+
+test('task pause and resume retain their bound task IDs when shared as a custom action',()=>{
+  const steps=['pause','resume'].map(op=>({kind:'task',id:op,op,taskId:ref('任务'),saveAs:op}))
+  const {action}=extract(macro('source',steps))
+  const data=exportAction({item:action,items:[action]})
+  const copy=importAction({data,items:[],uuid}).action
+  assert.deepEqual(copy.steps.map(({op,taskId,saveAs})=>[op,taskId,saveAs]),
+    ['pause','resume'].map(op=>[op,ref('参数.任务'),op]))
+  data.items[0].steps[0].op='unknown'
+  assert.throws(()=>importAction({data,items:[],uuid}),/格式/)
 })
 
 test('probe, branch condition, catch, task, variable operands and flow feedback resolve in the right frame',()=>{
@@ -199,6 +264,40 @@ function sample(){
     presets:[{name:'例',args:{词:'指定值'}}]}
   return {item,items:[item,other,child,macro('unrelated',[])]}
 }
+test('portable targets preserve visual search options but cannot select their source or result count',()=>{
+  const {item,items}=sample()
+  const region={x:0,y:16,width:800,height:400}
+  const locators=[
+    {type:'image',args:{template_path:'C:/demo.png',similarity:0.92,grayscale:true,tolerance:8,region}},
+    {type:'text',args:{text:'^确认$',language:'zh-CN',case_sensitive:true,regex:true,region}},
+    {type:'color',args:{color:'#129fff',tolerance:12,region}},
+    {type:'plugin',plugin:'test',server:'test/locate',rawName:'seek',definition:'v1',args:{pattern:'自定义'}},
+  ]
+  item.steps=[{id:'locate',kind:'target',scope:'window',windowTitle:'窗口',locators,timeoutMs:1600}]
+  const data=exportAction({item,items})
+  const {action}=importAction({data,items,uuid})
+  assert.deepEqual(action.steps[0].locators,locators)
+  assert.match(targetIssue(action.steps[0]),/插件不可用/)
+  const visual={...action.steps[0],locators:locators.slice(0,3)}
+  assert.equal(targetIssue(visual),'')
+  for(const [i,change] of [
+    [0,{max_results:1}],[0,{path:'C:/wrong.png'}],[0,{similarity:0}],[0,{grayscale:1}],
+    [1,{desktop:true}],[1,{language:' '}],[1,{regex:ref('开关')}],[1,{region:{...region,width:0}}],
+    [2,{window_id:'other'}],[2,{tolerance:256}],[2,{points:[]}],[2,{region:{...region,x:-1}}],
+    [2,{region:{...region,extra:true}}],[2,{region:{height:1}}],
+  ]){
+    const bad=structuredClone(data)
+    const target=bad.items[0].steps[0]
+    Object.assign(target.locators[i].args,change)
+    assert.ok(targetIssue({...target,locators:target.locators.slice(0,3)}))
+    assert.throws(()=>importAction({data:bad,items,uuid}),/格式/)
+  }
+  const old={...visual,scope:'desktop',locators:[{type:'color',args:{color:'#AAbbCC'}}]}
+  assert.equal(targetIssue(old),'')
+  old.locators[0].drafts={tolerance:'1e'}
+  assert.match(targetIssue(old),/未完成/)
+})
+
 test('action packages preserve annotations and nested calls, validate groups and regenerate IDs',()=>{
   const {item,items}=sample()
   const nested=group([{...call('sub','child'),note:'调用说明'}])

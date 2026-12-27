@@ -5,6 +5,7 @@
   min-width: 0;
 }
 .mf-none, .mf-wide, .mf-field:only-of-type {grid-column: 1 / -1}
+.mf-field[hidden] {display:none}
 .mf-none {font-size: 13px; color: var(--muted)}
 .mf-field {min-width:0;display:grid;grid-template-columns:86px minmax(0,1fr) 26px;align-items:start;column-gap:5px}
 .mf-heading, .mf-control {display:flex;align-items:center;gap:5px;min-width:0}
@@ -32,12 +33,32 @@
 .mf-control select {cursor: pointer; height: 29px; padding-block: 0}
 .mf-control textarea {resize: vertical}
 .mf-control .mf-json {font-family: Consolas, monospace; tab-size: 2}
+.mf-with-bindings {flex-direction:column;align-items:stretch}
+.mf-bindings:not([hidden]) {display:flex;flex-wrap:wrap;gap:5px}
+.mf-bindings input:first-child {flex:1 1 105px}
+.mf-bindings input[list] {flex:2 1 145px}
+.mf-rows,.mf-items,.mf-row-editor:not(:empty) {display:grid;gap:6px;min-width:0;width:100%;font-size:12px}
+.mf-items[hidden],.mf-bindings[hidden],.mf-rows .mf-error:empty {display:none}
+.mf-rows .mf-error {grid-column:auto}
+.mf-row {display:flex;gap:5px;align-items:center;min-width:0}
+.mf-row>span {min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mf-rows .mf-bindings select {flex:1 1 100px}
+.mf-row-editor:not(:empty) {box-sizing:border-box;border-left:2px solid var(--accent);padding:6px 10px}
+.mf-row-editor .mf-grid {grid-template-columns:minmax(0,1fr)}
+.mf-raw>summary {cursor:pointer;color:var(--soft);padding:3px 0}
 .mf-control [list] {color: var(--accent)}
 .mf-control :is(input, textarea, select):focus {
   border-color: color-mix(in srgb, var(--accent) 65%, transparent);
 }
 .mf-control [aria-invalid=true] {border-color: #dc847a}
 .mf-control .mf-pick {flex:none;height:29px;font-size:12px;border:1px solid var(--line);border-radius:6px;color:var(--soft)}
+.mf-window {display:grid;gap:5px;min-width:0;width:100%}
+.mf-window .mf-pick[aria-pressed=true] {color:var(--accent);border-color:var(--accent)}
+.mf-window .mf-criteria[hidden] {display:none}
+.mf-window .mf-criteria {flex-wrap:wrap}
+.mf-window .mf-criteria select {flex:1 1 96px}
+.mf-window .mf-criteria input {flex:2 1 130px}
+.mf-window .mf-error {grid-column:1}
 .mf-error:empty {display:none}
 .mf-error {grid-column:2/-1;color:#f5a7a2;font-size:12px;margin-top:3px;overflow-wrap:anywhere}
 @container (max-width:560px) {

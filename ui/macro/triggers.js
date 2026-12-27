@@ -5,18 +5,18 @@ import {runtimeEvents} from '../protocol.js'
 import {fields, validateArgs} from './fields.js'
 import {actionFields, actionIssue} from './action.js'
 import {button, canProbe, toolNode, sameDefinition} from './steps.js'
+import {calendarIssue, calendarPreview, intervalIssue, localStamp, parseStamp, nextInterval, repeats, setRepeat, weekdays} from './calendar.js'
+import {keys,modifiers,hotkeyModes,sameScope} from './hotkeys.js'
+import {windowFields,windowIssue} from './window.js'
 
 const types = {
-  hotkey: ['全局热键','keyboard'],
+  hotkey: ['快捷键','keyboard'],
+  startup: ['启动时','play'],
   interval: ['间隔','clock'],
-  daily: ['每天','clock'],
+  daily: ['定时','clock'],
   poll: ['条件监测','scan'],
+  event: ['插件事件','layers'],
 }
-const modifiers = ['Ctrl','Alt','Shift']
-const functionKeys = Array.from({length:24},(_,i) => 'F'+(i+1))
-const keys = [...functionKeys,...'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789',
-  'Space','Enter','Tab','Backspace','Insert','Delete','Home','End','PageUp','PageDown',
-  'ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Esc',...Array.from('0123456789',n => 'Numpad'+n)]
 
 function input(name,type,value,change) {
   const el = h('input')
@@ -38,20 +38,173 @@ function select(name,label,options,value,change) {
   return el
 }
 
-function hotkey(t) {
+function hotkey(t,pickers) {
   const line = h('div','mt-line')
   const parts = t.key.split('+')
   const hint = h('small','','单键会全局占用，暂停触发可恢复输入。')
+  const options = h('div','mt-line'), scope=h('div','mt-scope')
   const update = () => {
     t.key = modifiers.filter((_,i) => checks[i].checked).concat(key.value).join('+')
-    hint.hidden = t.key !== key.value
+    hint.hidden = t.key !== key.value || t.window!==undefined
   }
   const checks = modifiers.map(name => input(name.toLowerCase(),'checkbox',parts.includes(name),update))
   const key = select('key','主键',keys.map(k => [k,k]),parts.at(-1),update)
   checks.forEach((check,i) => line.append(h('label','',check,modifiers[i])))
-  hint.hidden = parts.length > 1
-  line.append('+',key,hint)
-  return line
+  const mode=select('mode','触发方式',hotkeyModes,t.mode??'press',value=>{
+    t.mode=value
+    delete t.thresholdMs
+    showMode()
+  })
+  function showMode(){
+    options.replaceChildren()
+    if(t.mode==='longPress'||t.mode==='doublePress'){
+      const long=t.mode==='longPress'
+      const ms=input('threshold','number',t.thresholdMs??(long?500:300),v=>t.thresholdMs=v)
+      ms.min=50
+      ms.max=10000
+      options.append(h('label','',long?'持续按住':'两次按下间隔不超过',ms,'毫秒'))
+    }
+    if(t.mode==='toggle')options.append(h('small','','再按一次，停止由此规则启动的运行。'))
+    if(t.mode==='hold')options.append(h('small','','按下启动，松开任一组合键即停止本次运行。'))
+    options.hidden=!options.childElementCount
+  }
+  const filter=input('scoped','checkbox',t.window!==undefined,on=>{
+    if(on)t.window={}
+    else delete t.window
+    showScope()
+  })
+  function showScope(){
+    hint.hidden=filter.checked||t.key!==key.value
+    scope.replaceChildren()
+    if(filter.checked)scope.append(
+      windowFields(t.window,value=>t.window=value??{},{role:'trigger-window',
+        pick:pickers.pickWindow&&((options)=>pickers.pickWindow({...options,scope:true}))}),
+      h('small','','仅在匹配的前台窗口生效。多个范围同时命中同一快捷键时，均不触发。'))
+    scope.hidden=!filter.checked
+  }
+  showScope()
+  showMode()
+  line.append('+',key,mode,hint)
+  return h('div','mt-calendar',line,options,h('label','mt-line',filter,'限定前台窗口'),scope)
+}
+
+function interval(t){
+  const seconds=input('seconds','number',t.seconds,v=>t.seconds=v)
+  seconds.min=1
+  seconds.max=86400
+  const dates=h('div','mt-dates'), preview=h('div','mt-preview')
+  const anchor=input('anchored','checkbox',t.startAt!==undefined,on=>{
+    if(on)t.startAt=Math.ceil((Date.now()+1000)/60000)*60000
+    else {delete t.startAt;delete t.endAt}
+    render()
+  })
+  function stamp(name,field,label){
+    const el=input(name,'datetime-local',localStamp(t[field]),value=>{
+      if(!value&&!el.validity.badInput&&field==='endAt')delete t.endAt
+      else t[field]=parseStamp(value)
+    })
+    el.step=1
+    el.min='1970-01-01T00:00:00'
+    el.max='9999-12-31T23:59:59'
+    return h('label','',label,el)
+  }
+  function render(){
+    dates.replaceChildren()
+    dates.hidden=!anchor.checked
+    if(anchor.checked)dates.append(h('div','mt-line',stamp('start-at','startAt','起点'),stamp('end-at','endAt','截止（可选）')))
+  }
+  function refresh(){
+    const next=nextInterval(t)
+    const plan=next!==undefined?'下次计划 · '+new Date(next).toLocaleString():'当前范围内没有后续计划。'
+    preview.textContent=!t.enabled?'已停用':intervalIssue(t)||(anchor.checked?plan:'启用或恢复后等待一个间隔再启动。')
+  }
+  render()
+  refresh()
+  return {body:h('div','mt-calendar',h('div','mt-line',h('label','','每隔',seconds,'秒启动一次'),
+    h('label','',anchor,'固定周期起点')),dates,preview),refresh}
+}
+
+function timeLimit(target,root=false){
+  const el=input(root?'macro-limit':'limit','number',target.maxRunSeconds??'',v=>{
+    if(el.value===''&&!el.validity.badInput)delete target.maxRunSeconds
+    else target.maxRunSeconds=v
+  })
+  el.min=0
+  el.max=604800
+  el.placeholder=root?'不限':'跟随宏'
+  return h('label','mt-line mt-limit',root?'宏最长运行':'本次最长运行',el,'秒',
+    h('small','',root?'含暂停和等待授权，0 表示不限。':'留空跟随宏，0 表示不限。'))
+}
+
+function limitIssue(target){
+  const n=target.maxRunSeconds
+  if(n!==undefined&&(!Number.isInteger(n)||n<0||n>604800))return '最长运行时间应为 0 至 604800 之间的整数秒数。'
+}
+
+function calendar(t) {
+  const body = h('div','mt-calendar')
+  const preview = h('div','mt-preview')
+  const details = h('div','mt-dates')
+  const mode = select('repeat','重复方式',repeats,t.repeat ?? 'daily',value => {
+    setRepeat(t,value)
+    render()
+  })
+  const time = input('time','time',t.time,v => t.time = v)
+  function date(name,label,key) {
+    const control = input(name,'date',t[key] ?? '',value => {
+      if (t.kind === 'daily') setRepeat(t,'daily')
+      if (value || control.validity.badInput) t[key] = value
+      else delete t[key]
+    })
+    control.min = '0001-01-01'
+    control.max = '9999-12-31'
+    return h('label','',label,control)
+  }
+  function render() {
+    details.replaceChildren()
+    if (t.repeat === 'once') {
+      details.append(h('div','mt-line',date('date','启动日期','date')))
+      return
+    }
+    if (t.repeat === 'weekly') {
+      const choices = weekdays.map((name,i) => {
+        const check = input('weekday','checkbox',t.weekdays.includes(i+1),checked => {
+          t.weekdays = checked ? [...t.weekdays,i+1].sort() : t.weekdays.filter(n => n !== i+1)
+        })
+        check.value = i+1
+        return h('label','',check,name)
+      })
+      details.append(h('div','mt-line',...choices))
+    }
+    if (t.repeat === 'monthly') {
+      const days = Array.from({length:31},(_,i) => [i+1,(i+1)+' 日'])
+      days.push(['last','最后一天'])
+      const day = select('day','每月日期',days,t.day,v => t.day = v === 'last' ? v : Number(v))
+      details.append(h('div','mt-line',h('label','','每月',day),'当月没有该日时跳过。'))
+    }
+    details.append(h('div','mt-line',date('start-date','开始','startDate'),date('end-date','结束','endDate'),
+      h('small','','可留空，含首尾两天')))
+  }
+  render()
+  body.append(h('div','mt-line',mode,h('label','','本机时间',time)),details,preview,
+    h('small','','启动、启用或恢复时已到的时刻和错过的计划均不补跑。'))
+  const refresh = () => preview.textContent = t.enabled ? calendarPreview(t) : '已停用'
+  refresh()
+  return {body,refresh}
+}
+
+function eventSource(s) {
+  return s.macro?.trigger?.mode==='event' && s.macro.macro===true &&
+    s.readOnly && s.localOnly && s.confirm!=='question' && !s.flow &&
+    s.parameters?.properties?.cursor?.type==='string'
+}
+
+// The plugin receives the cursor from the scheduler. Never save it in the
+// user's arguments, including when the plugin advertises a default.
+function eventFields(s) {
+  const {cursor,...properties}=s.parameters.properties
+  const required=Array.isArray(s.parameters.required)?s.parameters.required.filter(k=>k!=='cursor'):[]
+  return {...s,parameters:{...s.parameters,properties,required}}
 }
 
 function hasVariable(value) {
@@ -61,8 +214,10 @@ function hasVariable(value) {
 // The window picker opens a second modal. Neither dialog edits the saved item.
 export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
   const draft = structuredClone(item.triggers ?? [])
-  const monitors = tools.filter(canProbe)
-  const lookup = n => monitors.find(s => s.plugin === n?.plugin && s.server === n.server && s.rawName === n.rawName)
+  const limits={maxRunSeconds:item.maxRunSeconds}
+  const limit=timeLimit(limits,true)
+  const sources = {poll:tools.filter(canProbe),event:tools.filter(eventSource).map(eventFields)}
+  const lookup = ({node:n,kind}) => sources[kind].find(s => s.plugin === n?.plugin && s.server === n.server && s.rawName === n.rawName)
   const node = s => toolNode(s,uuid())
   const dialog = h('dialog'), list = h('div','mt-list'), add = h('div','mt-add')
   dialog.id = 'macro-triggers'
@@ -78,61 +233,66 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
   const policies = h('details','mt-permissions',h('summary','','工具授权'),
     h('p','','调整后立即生效，适用于所有宏和对话。取消编辑不会撤销授权更改。'),policyRows)
   function refreshPolicies() {
-    const probes = draft.filter(t=>t.kind==='poll' && t.enabled).map(t=>t.node)
+    const probes = draft.filter(t=>sources[t.kind] && t.enabled).map(t=>t.node)
     const rows = macroPolicies([...probes,...item.steps],library.items)
     policyRows.replaceChildren(...rows)
     policies.hidden = !rows.length
   }
   const refresh = () => queueMicrotask(refreshPolicies)
   runtimeEvents.addEventListener('catalog',refresh)
-  dialog.append(heading,h('p','','工作台在托盘时也能触发。不同宏可同时运行，同一宏在运行时忽略重复触发。'),add,list,
+  dialog.append(heading,h('p','','工作台在托盘时也能触发。同一宏不会重复启动。'),limit,add,list,
     policies,h('div','mt-approval'),message,footer)
 
   // Keep the approval buttons accessible while a picker is pending.
   const pickerOptions = {...pickers,noBindings:true}
   for (const key of ['pickWindow','pickControl','pickFile']) if (pickers[key]) pickerOptions[key] = async (...args) => {
-    const controls = [heading,add,list,policies,footer]
+    const controls = [heading,limit,add,list,policies,footer]
     for (const el of controls) el.inert = true
     try { return await pickers[key](...args) }
     finally { for (const el of controls) el.inert = false }
   }
 
-  function poll(t,changed) {
+  function monitor(t,changed) {
     const body = h('div','mt-monitor')
-    const spec = lookup(t.node)
-    const options = monitors.map(s => [s.name,s.title || s.rawName])
-    if (!spec) options.unshift(['',(t.node?.title || '检测工具')+'（不可用）'])
-    const choice = select('tool','检测动作',options,spec?.name ?? '',name => {
+    const event = t.kind==='event'
+    const monitors = sources[t.kind]
+    const spec = lookup(t)
+    const label = event?'事件来源':'检测动作'
+    const options = monitors.map(s => [s.name,(s.title || s.rawName)+(event?' · '+s.plugin:'')])
+    if (!spec) options.unshift(['',(t.node?.title || label)+'（不可用）'])
+    const choice = select('tool',label,options,spec?.name ?? '',name => {
       if (!name) return
       const next = monitors.find(s => s.name === name)
       t.node = node(next)
       applyDefaults(t,next)
       refreshPolicies()
       changed()
-      body.replaceWith(poll(t,changed))
+      body.replaceWith(monitor(t,changed))
     })
     if (!spec) choice.options[0].disabled = true
-    const edge = select('edge','触发条件',[['rising','出现时'],['falling','消失时']],t.edge,v => t.edge = v)
+    const edge = event?null:select('edge','触发条件',[['rising','出现时'],['falling','消失时']],t.edge,v => t.edge = v)
     const interval = input('interval-ms','number',t.intervalMs,v => t.intervalMs = v)
     interval.min = 500
     interval.max = 60000
     body.append(h('div','mt-line',choice,edge,h('label','','每隔',interval,'毫秒检测一次')))
     if (spec) {
-      if (!sameDefinition(t.node,spec)) {
+      if (t.node.definition !== spec.definition && (spec.previousFields || !sameDefinition(t.node,spec))) {
         body.append(button('trigger-adopt','核对参数后采用新定义',() => {
           t.node.definition = spec.definition
           changed()
-          body.replaceWith(poll(t,changed))
+          body.replaceWith(monitor(t,changed))
         }))
       }
       body.append(fields(t.node,spec,changed,pickerOptions))
     }
-    body.append(h('p','','首次检测只记录状态。请提前授权检测动作，监测窗口还需授权「列出窗口」。需要逐次确认时，监测不会运行。'))
+    body.append(h('p','',event
+      ?'首次连接、重连或恢复时跳过已有事件。来源需获准免确认运行，选择「每次询问」会暂停检测。'
+      :'首次检测只记录状态。请提前授权检测动作，监测窗口还需授权「列出窗口」。需要逐次确认时，监测不会运行。'))
     return body
   }
 
   function row(t) {
-    const [title,glyph] = types[t.kind]
+    const [title,glyph] = types[t.kind === 'schedule' ? 'daily' : t.kind]
     const error = h('p','mt-error',t.enabled && (errors?.[t.id] || actionIssue(item.action,t.args)) || '')
     error.role = 'alert'
     const changed = () => { error.textContent = '' }
@@ -146,54 +306,58 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
     const card = h('section','mt-card',h('div','mt-head',icon(glyph),h('strong','',title),
       h('label','',enabled,'启用'),remove))
     card.dataset.triggerId = t.id
+    const clock = t.kind === 'daily' || t.kind === 'schedule' ? calendar(t) : t.kind === 'interval' ? interval(t) : null
     card.oninput = e => {
       changed()
+      clock?.refresh()
       if (e.target === enabled || e.target.dataset.param === 'window_id') refreshPolicies()
     }
-    if (t.kind === 'hotkey') card.append(hotkey(t))
-    if (t.kind === 'interval') {
-      const seconds = input('seconds','number',t.seconds,v => t.seconds = v)
-      seconds.min = 1
-      seconds.max = 86400
-      card.append(h('label','mt-line','每隔',seconds,'秒启动一次'))
-    }
-    if (t.kind === 'daily') card.append(h('label','mt-line','本机时间',input('time','time',t.time,v => t.time = v),'启动'))
-    if (t.kind === 'poll') card.append(poll(t,changed))
+    if (t.kind === 'hotkey') card.append(hotkey(t,pickerOptions))
+    if (t.kind === 'startup') card.append(h('small','','下次打开工作台时运行一次。保存、刷新界面和恢复触发时不会运行。'))
+    if (clock) card.append(clock.body)
+    if (sources[t.kind]) card.append(monitor(t,changed))
     if (item.action?.inputs.length || Object.keys(t.args ?? {}).length) {
       card.append(h('div','ma-trigger',h('strong','','运行参数'),
         actionFields({action:item.action ?? {inputs:[]},node:t,edit:changed,pickers:pickerOptions})))
     }
-    card.append(error)
+    card.append(timeLimit(t),error)
     list.append(card)
     return card
   }
 
   function validate(t) {
+    const limit=limitIssue(t)
+    if(limit)return limit
+    if(t.kind==='startup'&&t.enabled&&draft.some(other=>other!==t&&other.enabled&&other.kind==='startup'))
+      return '每个宏只能启用一条启动时运行规则。'
     if (t.drafts?.action) return '请修正运行参数格式。'
     if (t.enabled) {
       const issue = actionIssue(item.action,t.args)
       if (issue) return issue
     }
     if (t.kind === 'hotkey') {
+      if(t.window!==undefined&&windowIssue(t.window))return windowIssue(t.window)
+      if(t.thresholdMs!==undefined&&(!Number.isInteger(t.thresholdMs)||t.thresholdMs<50||t.thresholdMs>10000))
+        return '按键时间需在 50 至 10000 毫秒之间。'
       const parts = t.key.split('+')
       if (!keys.includes(parts.at(-1))) return '请选择主键。'
       if (t.key === 'Ctrl+Alt+End') return 'Ctrl+Alt+End 用于紧急停止，请换一个组合。'
       if (t.enabled) {
         for (const macro of library.items) {
           const entries = macro.id === item.id ? draft : macro.triggers ?? []
-          if (entries.some(other => other !== t && other.enabled && other.kind === 'hotkey' && other.key === t.key))
+          if (entries.some(other => other !== t && other.enabled && other.kind === 'hotkey' && other.key === t.key && sameScope(t.window,other.window)))
             return t.key+' 已绑定到「'+macro.name+'」。'
         }
       }
     }
-    if (t.kind === 'interval' && (!Number.isInteger(t.seconds) || t.seconds < 1 || t.seconds > 86400))
-      return '请输入 1 至 86400 之间的整数秒数。'
-    if (t.kind === 'daily' && !/^([01]\d|2[0-3]):[0-5]\d$/.test(t.time)) return '请填写每天启动的时刻。'
-    if (t.kind === 'poll') {
+    if (t.kind === 'interval') return intervalIssue(t)
+    if (t.kind === 'daily' || t.kind === 'schedule') return calendarIssue(t)
+    if (sources[t.kind]) {
       if (!Number.isInteger(t.intervalMs) || t.intervalMs < 500 || t.intervalMs > 60000)
         return '请输入 500 至 60000 之间的整数毫秒数。'
       if (!t.enabled) return
-      const spec = lookup(t.node)
+      const spec = lookup(t)
+      if (t.kind==='event' && Object.hasOwn(t.node.args,'cursor')) return '请重新选择事件来源，游标由工作台自动管理。'
       if (!spec) return '检测动作不可用，请检查插件，或停用此触发器。'
       if (!sameDefinition(t.node,spec)) return '检测动作的定义已变化，请核对参数。'
       if (hasVariable(t.node.args)) return '监测时宏还未启动，请使用固定参数。'
@@ -203,6 +367,8 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
 
   async function commit() {
     if (dialog.inert) return
+    message.textContent=limitIssue(limits)||''
+    if(message.textContent)return
     for (const [index,t] of draft.entries()) {
       const issue = validate(t)
       if (!issue) continue
@@ -213,7 +379,7 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
     }
     dialog.inert = true
     try {
-      if (await save(structuredClone(draft))) close()
+      if (await save(structuredClone(draft),limits.maxRunSeconds)) close()
       else message.textContent = '保存失败，请检查宏库并重试。'
     } catch (error) { message.textContent = detail(error) }
     finally { dialog.inert = false }
@@ -222,7 +388,7 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
   function applyDefaults(t,spec) {
     const {interval,edge} = spec.macro.trigger
     t.intervalMs = Number.isInteger(interval) && interval >= 500 && interval <= 60000 ? interval : 500
-    t.edge = edge === 'falling' ? edge : 'rising'
+    if(t.kind==='poll')t.edge = edge === 'falling' ? edge : 'rising'
   }
   for (const [kind,[title]] of Object.entries(types)) {
     const b = button('trigger-add-'+kind,title,() => {
@@ -230,17 +396,18 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
       if (kind === 'hotkey') t.key = 'F8'
       if (kind === 'interval') t.seconds = 60
       if (kind === 'daily') t.time = '09:00'
-      if (kind === 'poll') {
-        t.node = node(monitors[0])
-        applyDefaults(t,monitors[0])
+      if (sources[kind]) {
+        const spec=sources[kind][0]
+        t.node = node(spec)
+        applyDefaults(t,spec)
       }
       draft.push(t)
       refreshPolicies()
       row(t).scrollIntoView({block:'nearest'})
     },'plus')
-    if (kind === 'poll' && !monitors.length) {
+    if (sources[kind] && !sources[kind].length) {
       b.disabled = true
-      b.title = '当前没有支持监测的动作'
+      b.title = kind==='event'?'请先启用提供事件来源的插件':'当前没有支持监测的动作'
     }
     add.append(b)
   }

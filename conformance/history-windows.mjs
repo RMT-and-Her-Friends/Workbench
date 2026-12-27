@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
+import {mkdir,mkdtemp,readFile,readdir,rm,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
@@ -171,6 +171,49 @@ async function extract(){
   assert.deepEqual(await steps('caller'),called)
   console.log('PASS an independent redo keeps the extracted action available')
 }
+async function recovery(){
+  const before=await saved()
+  await click(row('source')+' + '+role('macro-menu'))
+  await click(role('macro-delete'))
+  await click(role('macro-delete-ok'))
+  await wait('!'+el(row('source')))
+  assert.deepEqual(await saved(),before.filter(i=>i.id!=='source'))
+  const openDeletion=async()=>{
+    await click(role('macro-versions'))
+    await click(role('macro-version')+'[data-reason=delete]')
+  }
+  await click(role('macro-new'))
+  const added=await ui('document.querySelector("[data-macro-id][aria-current=true]").dataset.macroId')
+  await saved()
+  await openDeletion()
+  await click(role('macro-recover-item')+'[data-item=source]')
+  await click(role('macro-restore-ok'))
+  await wait(el(row('source'))+'?.ariaCurrent==="true"')
+  const restored=await saved()
+  assert.ok(restored.some(i=>i.id===added))
+  assert.deepEqual(restored.find(i=>i.id==='source'),before.find(i=>i.id==='source'))
+  await openDeletion()
+  await click(role('macro-recover-all'))
+  await click(role('macro-restore-ok'))
+  await wait('!'+el(row(added)))
+  assert.deepEqual(await saved(),before)
+  assert.equal(await ui(el(role('macro-undo'))+'.disabled'),true)
+  console.log('PASS recover one deleted macro, preserve later edits, then restore the full version')
+
+  await app.close()
+  app=undefined
+  await writeFile(library,'broken test library')
+  app=await launch({home,port})
+  await openDeletion()
+  await click(role('macro-recover-all'))
+  await click(role('macro-restore-ok'))
+  await wait(el(row('source'))+'?.getClientRects().length')
+  assert.deepEqual(await saved(),before)
+  const dir=path.dirname(library)
+  const damaged=(await readdir(dir)).find(name=>name.startsWith('library-damaged-'))
+  assert.equal(await readFile(path.join(dir,damaged),'utf8'),'broken test library')
+  console.log('PASS damaged library recovery retains original file')
+}
 try{
   await mkdir(path.dirname(library))
   await writeFile(library,JSON.stringify({version:1,items}))
@@ -180,6 +223,7 @@ try{
   await expand()
   await layout()
   await extract()
+  await recovery()
 }catch(error){
   if(app)console.error(await ui('[document.querySelector("dialog[open]")?.innerText,document.querySelector(".mc-toolbar")?.innerText,document.querySelector(".toast")?.textContent]').catch(()=>null))
   throw error

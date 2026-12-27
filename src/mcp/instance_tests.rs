@@ -98,7 +98,7 @@ fn start(tool: Entry, args: Value) -> (Arc<AtomicBool>, Reply) {
         started.send(()).unwrap();
         let result = (tool.invoke)(args.as_object().unwrap().clone(), &flag);
         drop(tool);
-        let _ = tx.send(result);
+        let _ = tx.send(result.map_err(String::from));
     });
     starting.recv_timeout(LIMIT).unwrap();
     (cancel, rx)
@@ -380,4 +380,65 @@ fn disabling_a_plugin_cancels_the_holder_and_rejects_waiters_and_old_entries() {
     }
     assert!(run(&registry).is_empty());
     until(|| !Path::new(info["identity"]["dir"].as_str().unwrap()).exists());
+}
+
+#[test]
+fn revocation_cancels_the_pending_rpc_without_disabling_sibling_tools() {
+    let (_home, registry) = fixture(json!({"instance":"shared"}));
+    let tools = run(&registry);
+    let first = call(&tools[0]);
+    let data = Path::new(first["identity"]["data"].as_str().unwrap());
+    let spec = &tools[0].spec;
+    let stamp = registry
+        .active
+        .lock()
+        .unwrap()
+        .servers
+        .iter()
+        .find(|s| s.plugin == "probe")
+        .unwrap()
+        .stamp
+        .clone();
+    let (_, reply) = start(tools[0].clone(), json!({"hold":1}));
+    until(|| data.join("entered-1").exists());
+    registry
+        .set_policy(crate::permissions::Change {
+            plugin: "probe".into(),
+            stamp,
+            tool: Some(spec["policyKey"].as_str().unwrap().into()),
+            definition: Some(spec["definition"].as_str().unwrap().into()),
+            mode: "deny".into(),
+        })
+        .unwrap();
+    assert_eq!(
+        reply.recv_timeout(LIMIT).unwrap().unwrap_err(),
+        super::CHANGED
+    );
+    fs::write(data.join("release"), "").unwrap();
+    assert!(matches!(
+        (tools[0].invoke)(Default::default(), &AtomicBool::default()),
+        Err(super::CallError::Changed)
+    ));
+    assert_eq!(call(&tools[1])["identity"], first["identity"]);
+}
+
+#[test]
+fn only_timeout_is_accepted_from_plugin_metadata_and_external_text_stays_private() {
+    use rmcp::model::{CallToolResult, ContentBlock, MetaObject};
+    for code in ["timeout", "permission_error", "cancelled", "unknown"] {
+        let mut result = CallToolResult::error(vec![ContentBlock::text("private")]);
+        let mut meta = MetaObject::new();
+        meta.0.insert("local.rmt/errorCode".into(), json!(code));
+        result.meta = Some(meta);
+        let error = super::decode(result, true, "future_action").unwrap_err();
+        assert_eq!(
+            error.code(),
+            if code == "timeout" {
+                "timeout"
+            } else {
+                "execution_error"
+            }
+        );
+        assert!(!error.message().contains("private"));
+    }
 }

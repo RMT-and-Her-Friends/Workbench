@@ -1,4 +1,6 @@
 import {h, icon} from '../dom.js'
+import {windowFields,windowIssue} from './window.js'
+import {rowEditor,rowVariants} from './array-rows.js'
 
 // Labels are presentation only. MCP still receives the original property names
 // and types, including arbitrary property names from third-party schemas.
@@ -15,6 +17,8 @@ const labels = {
   case_sensitive:'区分大小写', points:'颜色点',
 }
 const options = {
+  check:'勾选',uncheck:'取消勾选',toggle:'切换',select:'选中',deselect:'取消选中',file:'新建文件',clipboard:'剪贴板',
+  milliseconds:'毫秒',seconds:'秒',minutes:'分钟',hours:'小时',days:'天',
   foreground:'前台', background:'后台', auto:'自动', window_message:'窗口消息', sendinput:'SendInput',
   windows_event:'Windows Event', ahi:'AHI', viiper:'VIIPER', left:'左键', right:'右键', middle:'中键',
   vertical:'垂直', horizontal:'水平', matched:'满足', unmatched:'不满足',
@@ -53,23 +57,65 @@ export function parseLiteral(text, mode='literal') {
 
 const systemWindow = (spec, key) => key === 'window_id' && ['desktop','input','vision','ocr','uia'].includes(spec.group)
 const needsControl = spec => spec.group === 'uia' && spec.plugin === 'rmt-uia' && spec.server === 'uia' &&
-  ['find_control','invoke_control','set_control_value'].includes(spec.rawName)
-const controlKeys = ['name','automation_id','control_type','parent_id','parent_name']
+  ['find_control','invoke_control','set_control_value','read_control','set_control_state'].includes(spec.rawName)
+const levelKeys = ['name','automation_id','control_type']
+const controlKeys = [...levelKeys,'parent_id','parent_name']
+const controlFields = (c,keys) => Object.fromEntries(keys.filter(k => typeof c[k] === 'string' && c[k].trim()).map(k => [k,c[k]]))
+const satisfies = (actual,expected) => Object.keys(expected).every(key => actual[key] === expected[key])
 
-export function controlOptions(controls, action) {
-  const items = controls.filter(c => !c.password)
-  return items.map((c,index) => {
-    const keys = controlKeys.filter(key => c[key]?.trim())
+export function controlPathIssue(path,allowBindings=false) {
+  if (path === undefined || allowBindings && binding(path)) return ''
+  if (!Array.isArray(path) || path.length > 31) return '完整控件层级应为最多 31 层的数组'
+  for (const [i,level] of path.entries()) {
+    if (allowBindings && binding(level)) continue
+    if (!record(level) || !Object.keys(level).length || Object.entries(level).some(([key,v]) =>
+      !levelKeys.includes(key) || !(allowBindings && binding(v)) &&
+      (typeof v !== 'string' || !v.trim() || v.includes('\0') || [...v].length > 512)))
+      return '第 '+(i+1)+' 层请填写有效的名称、ID 或控件类型'
+  }
+  return ''
+}
+
+export function controlPathLabel(path) {
+  if (!Array.isArray(path) || controlPathIssue(path)) return ''
+  return path.map(c => [c.name,c.automation_id,c.control_type].filter(Boolean).join(' · ')).join(' › ') || '窗口直属'
+}
+
+// list_controls is a depth-first Control View snapshot. Keep anonymous nodes
+// and build paths before filtering by action, visibility or enabled state.
+export function controlOptions(controls, action, full=false) {
+  const stack = []
+  const items = controls.map(c => {
+    const depth = c.depth
+    if (!Number.isInteger(depth) || depth < 1 || depth > 32 || depth > stack.length+1) {
+      stack.length = 0
+      return {c}
+    }
+    stack.length = depth-1
+    const path = stack.every(Boolean) ? stack.slice() : undefined
+    const level = controlFields(c,levelKeys)
+    stack.push(!c.password && level.control_type && !controlPathIssue([level]) ? level : null)
+    return {c,path}
+  }).filter(({c}) => !c.password)
+  return items.map(({c,path},index) => {
+    const selector = controlFields(c,controlKeys)
     const status = !c.enabled ? '已禁用' : c.offscreen ? '不可见' : ''
-    // Omitted properties are wildcards. Compare against the full list before filtering.
     let reason = ''
-    if (!keys.includes('name') && !keys.includes('automation_id')) reason = '无名称或 ID'
-    else if (items.some((other,i) => i !== index && keys.every(key => c[key] === other[key]))) reason = '匹配多个控件'
-    else if (action !== 'find_control' && status) reason = status
+    if (!selector.name && !selector.automation_id) reason = '无名称或 ID'
+    else {
+      const others = items.filter((item,i) => i !== index && satisfies(item.c,selector))
+      if (full || others.length) {
+        if (!path || others.some(item => !item.path)) reason = '控件层级不完整'
+        else if (others.some(item => item.path.length === path.length &&
+          path.every((level,i) => satisfies(item.path[i],level)))) reason = '完整层级仍匹配多个控件'
+        else selector.ancestors = path
+      }
+      if (!reason && !['find_control','read_control'].includes(action) && status) reason = status
+    }
+    if (action === 'set_control_state' && !c.can_toggle && !c.can_select) return null
     if (action === 'invoke_control' && !c.can_invoke) return null
     if (action === 'set_control_value' && !c.can_set_value) return null
-    const selector = Object.fromEntries(keys.map(key => [key,c[key]]))
-    return {selector, disabled:!!reason, note:reason||status, depth:c.depth}
+    return {selector, disabled:!!reason, note:reason||status, depth:c.depth, path:controlPathLabel(path)}
   }).filter(Boolean)
 }
 const inputWindow = (spec,key) => key === 'window_id' && spec.group === 'input' && spec.plugin === 'rmt-input'
@@ -89,13 +135,18 @@ export function defaults(spec) {
     const value = has(rule, 'const') ? rule.const : rule.default
     if (value !== undefined && !systemWindow(spec,key)) values.push([key,structuredClone(value)])
   }
-  return Object.fromEntries(values)
+  const args = Object.fromEntries(values)
+  const required = new Set(Array.isArray(spec.parameters?.required) ? spec.parameters.required : [])
+  for (const key of Object.keys(spec.macro?.fieldWhen ?? {})) {
+    if (!required.has(key) && fieldMode(spec,key,args) === 'unused') delete args[key]
+  }
+  return args
 }
 
 function problem(value, rule, required, windowTitle) {
   if (value === undefined) return required ? '请填写必填参数' : ''
   if (binding(value)) return value.$var.split('.').every(s => s.trim()) ? '' : '请填写变量名或字段路径'
-  if (windowTitle) return typeof value?.$window === 'string' && value.$window.trim() ? '' : '请输入完整的窗口标题'
+  if (windowTitle) return record(value)&&Object.keys(value).length===1 ? windowIssue(value.$window) : '请填写目标窗口条件'
   if (selectable(rule.enum) && !rule.enum.includes(value)) return '请重新选择有效选项'
   if (value === null && Array.isArray(rule.type) && rule.type.includes('null')) return ''
   if (rule.type === 'string') {
@@ -134,12 +185,42 @@ function properties(spec) {
     Number(b.windowTitle)-Number(a.windowTitle) || Number(b.required)-Number(a.required))
 }
 
+// A mode may be bound to a variable and only become known at runtime.
+// In that case keep every option available and let the tool check its input.
+function fieldMode(spec,key,args) {
+  const when = spec.macro?.fieldWhen?.[key]
+  if (!record(when) || typeof when.field !== 'string' || !Array.isArray(when.values)) return
+  const selector = spec.parameters?.properties?.[when.field]
+  if (!record(selector) || !selectable(selector.enum) || when.field === key) return
+  const mode = has(args,when.field) ? args[when.field] : selector.default
+  if (!selector.enum.includes(mode)) return
+  if (!when.values.includes(mode)) return 'unused'
+  return when.required === true ? 'required' : 'optional'
+}
+const unusedMessage = '当前选项不使用此参数，请清空或切换选项'
+
 function imagePath(spec,key) {
   return key === 'template_path' && spec.group === 'vision' ||
     key === 'path' && ['ocr','vision'].includes(spec.group)
 }
 
+export function scaleIssue(scales,allowBindings=false) {
+  if (scales === undefined || allowBindings && binding(scales)) return ''
+  if (!Array.isArray(scales) || !scales.length || scales.length > 8 ||
+      scales.some(v => !(allowBindings && binding(v)) && (!Number.isFinite(v) || v < 0.25 || v > 4)))
+    return '请填写 1 至 8 个缩放倍率，每个倍率应在 0.25 至 4 之间'
+  return ''
+}
+
 function fieldProblem(spec,key,value,rule,required,windowTitle) {
+  if (key === 'scales' && spec.group === 'vision') {
+    const issue = scaleIssue(value,true)
+    if (issue) return issue
+  }
+  if (key === 'ancestors' && needsControl(spec)) {
+    const issue = controlPathIssue(value,true)
+    if (issue) return issue
+  }
   if (imagePath(spec,key) && typeof value === 'string' && !/^(?:[a-z]:[\\/]|\\\\|\/)/i.test(value)) {
     return '请填写图片的绝对路径'
   }
@@ -147,11 +228,52 @@ function fieldProblem(spec,key,value,rule,required,windowTitle) {
 }
 
 function jsonHint(rule) {
+  if (!rule.type && !rule.properties) return '输入 JSON，如 "文本"、42、true 或 null'
   const array = rule.type === 'array'
   const shape = array ? rule.items : rule
   const keys = Object.keys(shape?.properties ?? {})
   if (keys.length) return (array ? 'JSON 数组，每项字段为 ' : 'JSON 对象，字段为 ') + keys.join('、')
   return array ? '输入 JSON 数组，例如 []' : '输入 JSON，例如 {}'
+}
+
+function bindingRow(control,list,feedback) {
+  const name = h('input'), path = h('input'), add = h('button','mf-pick','插入变量')
+  for (const [input,role,hint] of [[name,'binding-name','名称，如 单价'],[path,'binding-path','变量路径，如 宏.单价']]) {
+    input.dataset.role = role
+    input.placeholder = hint
+    input.setAttribute('aria-label',hint)
+    input.autocomplete = 'off'
+    input.spellcheck = false
+  }
+  path.setAttribute('list',list.id)
+  add.dataset.role = 'binding-add'
+  add.type = 'button'
+  const row = h('div','mf-bindings',name,path,add)
+  const fail = (message,input) => {
+    feedback.textContent = message
+    input.focus()
+  }
+  add.onclick = () => {
+    // Always inspect the current text. The saved object can predate an invalid edit.
+    const text = control.value.trimEnd() || '{}'
+    const {value,error} = parseLiteral(text,'json')
+    if (error || !record(value)) return fail(error || '请先填写 JSON 对象',control)
+    if (has(value,'$var')) return fail('不能向整个对象的变量绑定中添加字段',control)
+    const key = name.value.trim(), ref = path.value.trim()
+    const reserved = part => ['__proto__','prototype','constructor'].includes(part)
+    if (!/^[\p{Alphabetic}_][\p{Alphabetic}_0-9]*$/u.test(key) || reserved(key))
+      return fail('请填写有效名称，以字母、汉字或下划线开头，后续可含数字',name)
+    if (has(value,key)) return fail('名称已存在，请换一个名称或直接编辑 JSON',name)
+    if (ref.split('.').some(part => !part || part.trim() !== part || reserved(part) || /\p{Cc}/u.test(part)))
+      return fail('请填写完整的变量路径',path)
+    // Append without reserializing or reformatting existing JSON entries.
+    const entry = JSON.stringify(key)+': '+JSON.stringify({$var:ref})
+    control.value = text.slice(0,-1).trimEnd()+(Object.keys(value).length ? ',' : '')+'\n  '+entry+'\n}'
+    name.value = path.value = ''
+    control.dispatchEvent(new Event('input',{bubbles:true}))
+    name.focus()
+  }
+  return row
 }
 
 // Only parsed values belong in args. Pending edits have to survive folding
@@ -166,15 +288,31 @@ export function validateArgs(step, spec) {
     return parseLiteral(text,mode).error || '请修正参数中的 JSON 格式'
   }
   for (const {key,rule,required,windowTitle} of fields) {
-    const needed = inputWindow(spec,key) ? background(spec,args) : required
+    const mode = !required && fieldMode(spec,key,args)
+    if (mode === 'unused' && has(args,key)) return title(spec,key,rule)+' · '+unusedMessage
+    const needed = inputWindow(spec,key) ? background(spec,args) : required || mode === 'required'
     const error = fieldProblem(spec,key,own(args,key),rule,needed,windowTitle)
     if (error) return title(spec,key,rule) + ' · ' + error
+    if (spec.macro?.editors?.[key]==='rows' && Array.isArray(args[key])) {
+      const variants=rowVariants(rule)
+      if(variants)for(const [i,item] of args[key].entries()){
+        if(binding(item))continue
+        const variant=variants.get(item?.type)
+        const issue=variant?validateArgs({args:item},{group:spec.group,parameters:variant.parameters}):'项目类型无效'
+        if(issue)return '第 '+(i+1)+' 项 · '+issue
+      }
+    }
   }
   if (fields.some(f => f.windowTitle) && fields.some(f => f.key === 'path') &&
       !binding(args.desktop) && [args.window_id,args.path,args.desktop===true].filter(Boolean).length!==1)
     return '请选择目标窗口、图片路径或整个桌面中的一项'
+  if (fields.some(f => f.windowTitle) && !fields.some(f=>f.key==='path') && fields.some(f=>f.key==='desktop') &&
+      !binding(args.desktop) && !!args.window_id === (args.desktop===true))
+    return '请选择目标窗口或整个桌面中的一项'
   if (needsControl(spec) && ![args.name,args.automation_id].some(v => binding(v) || typeof v === 'string' && v.trim()))
     return '请选择控件，或填写控件名称、控件 ID 中的至少一项'
+  if(spec.group==='desktop'&&spec.rawName==='window_exists'&&!Object.values(args).some(binding))
+    return windowIssue(args)
   return ''
 }
 
@@ -210,10 +348,14 @@ export function fields(step, spec, onChange, pickers={}) {
   const args = step.args ??= {}
   const props = properties(spec)
   const drafts = new Map(Object.entries(step.drafts ?? {}))
+  const conditions = []
   let refreshWindow
-  function changed() {
+  function changed(key) {
     if (drafts.size) step.drafts = Object.fromEntries(drafts)
     else delete step.drafts
+    for (const condition of conditions) {
+      if (condition.field === key || condition.selector === key) condition.refresh()
+    }
     onChange()
   }
   const list = h('datalist')
@@ -227,9 +369,11 @@ export function fields(step, spec, onChange, pickers={}) {
   // Tools with a free-form object schema expose one JSON editor.
   if (!props.length) props.push({key:'',rule:{type:'object', title:'参数'},whole:true})
   for (const {key,rule,required:mandatory,windowTitle,whole} of props) {
-    let required = mandatory
+    const conditional = !mandatory && !whole && !!spec.macro?.fieldWhen?.[key]
+    let required = mandatory || fieldMode(spec,key,args) === 'required'
     const name = title(spec,key,rule)
     const editor = spec.macro?.editors?.[key]
+    const bindings = editor === 'bindings' && rule.type === 'object' && !pickers.noBindings && !whole && !has(rule,'const')
     const photo = editor === 'image-picker' || imagePath(spec,key)
     // Only the built-in window-aware services can resolve a $window selector.
     // Third-party tools opting in to this picker get a plain title string.
@@ -240,7 +384,7 @@ export function fields(step, spec, onChange, pickers={}) {
     toggle.dataset.bind = key
     const help = typeof rule.description === 'string' && !windowTitle ? rule.description : ''
     const heading = h('div','mf-heading',label)
-    const star = required ? h('span','mf-required','*') : null
+    const star = mandatory || conditional ? h('span','mf-required','*') : null
     if (star) heading.append(star)
     if (help) {
       const hint = h('span','mf-hint','?')
@@ -259,7 +403,7 @@ export function fields(step, spec, onChange, pickers={}) {
     const choices = selectable(rule.enum) ? rule.enum : null
     const complex = !choices && !['string','number','integer','boolean'].includes(rule.type)
     const numeric = rule.type === 'number' || rule.type === 'integer'
-    const long = rule.type === 'string' && (['content','old_text','new_text','command'].includes(key) ||
+    const long = rule.type === 'string' && (editor === 'multiline' || ['content','old_text','new_text','command'].includes(key) ||
       (spec.group === 'uia' && key === 'value'))
     field.classList.toggle('mf-wide',whole || complex || long || photo || pickTitle || key === 'path')
 
@@ -269,11 +413,13 @@ export function fields(step, spec, onChange, pickers={}) {
       } else if (value === undefined) delete args[key]
       else Object.defineProperty(args,key,{value,enumerable:true,writable:true,configurable:true})
       if (key === 'mode') refreshWindow?.()
-      changed()
+      changed(key)
     }
 
+    let refreshCondition
     function render() {
       row.replaceChildren()
+      row.classList.toggle('mf-with-bindings',bindings && !bound)
       toggle.setAttribute('aria-pressed',String(bound))
       toggle.title = bound ? '改用固定值' : '绑定变量'
       toggle.setAttribute('aria-label',name+' · '+toggle.title)
@@ -288,8 +434,14 @@ export function fields(step, spec, onChange, pickers={}) {
       control.disabled = has(rule,'const')
       control.setAttribute('aria-required',String(!!required))
       row.append(control)
+      let helper
       const check = (value,error='',reveal=true) => {
-        const message = error || fieldProblem(spec,key,value,rule,required,windowTitle)
+        if (helper) {
+          toggle.disabled = drafts.has(key)
+          helper.hidden = !toggle.disabled && binding(value)
+        }
+        const unused = conditional && value !== undefined && fieldMode(spec,key,args) === 'unused'
+        const message = error || (unused ? unusedMessage : fieldProblem(spec,key,value,rule,required,windowTitle))
         control.setCustomValidity(message)
         feedback.textContent = reveal ? message : ''
         control.setAttribute('aria-invalid',String(!!feedback.textContent))
@@ -319,8 +471,16 @@ export function fields(step, spec, onChange, pickers={}) {
         control.className = 'mf-json'
         control.placeholder = jsonHint(rule)
         control.value = drafts.get(key) ?? JSON.stringify(initial,null,2) ?? ''
+        if (bindings) {
+          helper = bindingRow(control,list,feedback)
+          row.append(helper)
+        }
+        const variants = editor==='rows' && !control.disabled && rowVariants(rule)
+        if (variants) {
+          row.append(rowEditor({control,variants,rule,group:spec.group,pickers,parseLiteral,fields,validateArgs,defaults}))
+        }
       } else {
-        control.value = windowTitle ? initial?.$window ?? '' : drafts.get(key) ?? initial ?? ''
+        if (!windowTitle) control.value = drafts.get(key) ?? initial ?? ''
         // A number input silently clears overflow (e.g. 1e309) before oninput.
         if (numeric) control.inputMode = 'decimal'
         if (long) control.rows = 2
@@ -331,7 +491,14 @@ export function fields(step, spec, onChange, pickers={}) {
           : required ? '填写'+name : '选填'
         control.placeholder = placeholder
         const pick = pickTitle ? pickers.pickWindow : photo ? pickers.pickImage : null
-        if (pick && rule.type === 'string' && !control.disabled) {
+        if (windowTitle) {
+          row.replaceChildren(windowFields(initial?.$window,selector=>{
+            drafts.delete(key)
+            fixed=selector===undefined?undefined:{$window:selector}
+            put(fixed)
+            check(fixed)
+          },{control,pick}))
+        } else if (pick && rule.type === 'string' && !control.disabled) {
           const button = h('button','mf-pick','选择')
           button.type = 'button'
           button.onclick = async () => {
@@ -352,15 +519,12 @@ export function fields(step, spec, onChange, pickers={}) {
           button.dataset.role = 'macro-pick-control'
           button.onclick = async () => {
             try {
-              if (!args.window_id?.$window) {
-                const selectedTitle = await pickers.pickWindow()
-                if (!selectedTitle || !control.isConnected) return
-                control.value = selectedTitle
-                control.dispatchEvent(new Event('input',{bubbles:true}))
-              }
-              const selected = await pickers.pickControl(args.window_id.$window,spec.rawName)
+              const selector=args.window_id?.$window??await pickers.pickWindow({precise:false})
+              if(!selector||!control.isConnected)return
+              const selected = await pickers.pickControl(selector,spec.rawName)
               if (!selected || !control.isConnected) return
-              for (const key of controlKeys) {
+              args.window_id={$window:selector}
+              for (const key of [...controlKeys,'ancestors']) {
                 drafts.delete(key)
                 if (selected[key]) args[key] = selected[key]
                 else delete args[key]
@@ -376,7 +540,20 @@ export function fields(step, spec, onChange, pickers={}) {
           row.append(button)
         }
       }
-      if (inputWindow(spec,key)) {
+      if (conditional) {
+        // Never hide or silently drop an existing argument or an unfinished draft.
+        refreshCondition = () => {
+          const mode = fieldMode(spec,key,args)
+          required = mode === 'required'
+          star.hidden = !required
+          field.hidden = mode === 'unused' && !has(args,key) && !drafts.has(key)
+          control.setAttribute('aria-required',String(required))
+          if (!bound && !complex && control.tagName !== 'SELECT') control.placeholder = required ? '填写'+name : '选填'
+          if (drafts.has(key)) check(undefined,parseLiteral(drafts.get(key),numeric?'number':'json').error)
+          else check(own(args,key),'',has(args,key))
+        }
+        refreshCondition()
+      } else if (inputWindow(spec,key)) {
         refreshWindow = () => {
           required = background(spec,args)
           if (star) star.hidden = !required
@@ -389,25 +566,24 @@ export function fields(step, spec, onChange, pickers={}) {
         const error = drafts.has(key) ? parseLiteral(control.value,numeric?'number':'json').error || '请输入有效的 JSON 对象' : ''
         check(initial,error,initial !== undefined || drafts.has(key))
       }
-      if (control.tagName === 'SELECT') return
+      if (control.tagName === 'SELECT'||windowTitle&&!bound) return
       control.oninput = () => {
         const text = control.value
         drafts.delete(key)
         let value
         if (bound) {
           reference = text.trim()
-          value = {$var:reference}
+          value = !reference && conditional && fieldMode(spec,key,args) === 'unused' ? undefined : {$var:reference}
         } else if (complex || numeric) {
           const parsed = text.trim() ? parseLiteral(text,numeric?'number':'json') : {value:whole ? {} : undefined}
           value = parsed.value
           if (parsed.error || whole && !record(value)) {
             drafts.set(key,text)
             check(undefined,parsed.error || '请输入有效的 JSON 对象')
-            changed()
+            changed(key)
             return
           }
-        } else if (windowTitle) value = text.trim() ? {$window:text} : undefined
-        else value = text || required ? text : undefined
+        } else value = text || required && !(conditional && rule.minLength > 0) ? text : undefined
         if (!bound) fixed = value
         put(value)
         check(value)
@@ -418,9 +594,10 @@ export function fields(step, spec, onChange, pickers={}) {
       drafts.delete(key)
       put(bound ? {$var:reference} : fixed)
       render()
-      row.firstElementChild.focus()
+      row.querySelector('input,textarea,select')?.focus()
     }
     render()
+    if (conditional) conditions.push({field:key,selector:spec.macro.fieldWhen[key].field,refresh:()=>refreshCondition()})
   }
   return grid
 }

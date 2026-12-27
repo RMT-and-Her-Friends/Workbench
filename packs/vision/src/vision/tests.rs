@@ -6,6 +6,214 @@ const MASK: [u8; 4] = [0; 4];
 static LIVE: AtomicBool = AtomicBool::new(false);
 
 #[test]
+fn combination_validates_targets_before_capture() {
+    let text = json!({"type":"text","text":"a"});
+    for (targets, minimum) in [
+        (json!([]), 1),
+        (json!(vec![&text; 9]), 1),
+        (json!([text]), 0),
+        (json!([text]), 2),
+        (
+            json!([{"type":"image","template_path":"a","similarity":1.1}]),
+            1,
+        ),
+        (json!([{"type":"color","points":[]}]), 1),
+        (json!([{"type":"text","text":"[","regex":true}]), 1),
+        (json!([{"type":"text","text":"a","template_path":"b"}]), 1),
+    ] {
+        let args = json!({"targets":targets,"minimum":minimum,"path":"invalid"}).to_string();
+        let err = execute("find_combination", &args, &LIVE).unwrap_err();
+        assert!(err.contains("目标") || err == INVALID, "{err}");
+    }
+}
+
+struct Png(std::path::PathBuf);
+impl Drop for Png {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn save(pixels: &[[u8; 4]]) -> Png {
+    let path = std::env::temp_dir().join(format!("{}.png", rmt_mcp_server::token().unwrap()));
+    let file = std::fs::File::create_new(&path).unwrap();
+    let mut encoder = png::Encoder::new(file, pixels.len() as u32, 1);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&pixels.concat())
+        .unwrap();
+    Png(path)
+}
+
+#[test]
+fn scaled_search_validates_sizes_and_keeps_original_tools_strict() {
+    let spec = catalog()
+        .into_iter()
+        .find(|t| t["name"] == "find_scaled_image")
+        .unwrap();
+    assert_eq!(spec["risk"], "localRead");
+    assert_eq!(
+        spec["parameters"]["required"],
+        json!(["template_path", "scales"])
+    );
+    assert_eq!(
+        spec["outputSchema"]["properties"]["matches"]["items"]["properties"]["scale"]["type"],
+        "number"
+    );
+    for scales in [
+        Value::Null,
+        json!([]),
+        json!([0]),
+        json!([4.001]),
+        json!([-1]),
+        json!(["1"]),
+        json!([1, 1, 1, 1, 1, 1, 1, 1, 1]),
+    ] {
+        let args = json!({"template_path":"invalid","scales":scales}).to_string();
+        assert!(
+            execute("find_scaled_image", &args, &LIVE)
+                .unwrap_err()
+                .contains("倍率")
+        );
+        assert_eq!(execute("find_image", &args, &LIVE).unwrap_err(), INVALID);
+    }
+    assert!(
+        execute("find_scaled_image", r#"{"template_path":"invalid"}"#, &LIVE)
+            .unwrap_err()
+            .contains("倍率")
+    );
+}
+
+#[test]
+fn scaled_png_uses_template_pixels_and_region_coordinates() {
+    let source = save(&[WHITE, BLACK, BLACK, WHITE, WHITE, BLACK]);
+    let template = save(&[BLACK, WHITE, BLACK]);
+    let mut args = json!({"path":source.0,"template_path":template.0,"tolerance":0,
+        "region":{"x":1,"y":0,"width":4,"height":1},"max_results":2});
+    assert_eq!(
+        execute("find_image", &args.to_string(), &LIVE).unwrap()["found"],
+        false
+    );
+    // Shrink two repeated black and white pixel pairs into one pair.
+    let pairs = save(&[BLACK, BLACK, WHITE, WHITE]);
+    args["template_path"] = json!(pairs.0);
+    args["scales"] = json!([0.5]);
+    let result = execute("find_scaled_image", &args.to_string(), &LIVE).unwrap();
+    assert_eq!(result["scale"], 0.5);
+    assert_eq!(result["x"], 2);
+    assert_eq!(result["width"], 2);
+    assert_eq!(result["center_x"], 3);
+    assert_eq!(result["matches"][0]["scale"], 0.5);
+}
+
+#[test]
+fn scaled_search_retains_distinct_hits_but_merges_repeated_sizes_and_overlap() {
+    let template = frame(4, &[WHITE; 4]);
+    let mut source = frame(
+        11,
+        &[
+            WHITE, WHITE, WHITE, WHITE, WHITE, BLACK, WHITE, WHITE, WHITE, WHITE, WHITE,
+        ],
+    );
+    source.x = -11;
+    let hits = scan(&source)
+        .scaled(&template, &[1.25, 1.24, 1.0], false, 0, 1.0, 32)
+        .unwrap();
+    assert_eq!(hits["matches"].as_array().unwrap().len(), 2);
+    assert_eq!(hits["scale"], 1.25);
+    assert_eq!(hits["center_x"], -9);
+    assert_eq!(hits["matches"][1]["x"], -5);
+    let single = frame(5, &[WHITE; 5]);
+    let hit = scan(&single)
+        .scaled(&template, &[1.25, 1.0], false, 0, 1.0, 2)
+        .unwrap();
+    assert_eq!(hit["matches"].as_array().unwrap().len(), 1);
+    // A single wider rectangle must not hide two non-overlapping matches.
+    let smaller = scan(&template)
+        .scaled(&template, &[1.0, 0.5], false, 0, 1.0, 2)
+        .unwrap();
+    assert_eq!(smaller["matches"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn scaled_images_respect_mask_cancellation_deadline_and_two_dimensional_scaling() {
+    let source = frame(4, &[BLACK, BLACK, WHITE, WHITE, BLACK, BLACK, WHITE, WHITE]);
+    let template = frame(2, &[BLACK, WHITE]);
+    let result = scan(&source)
+        .scaled(&template, &[2.0], false, 0, 1.0, 2)
+        .unwrap();
+    assert_eq!(result["width"], 4);
+    assert_eq!(result["height"], 2);
+    assert_eq!(result["center_y"], 121);
+    let masked = frame(2, &[BLACK, MASK]);
+    let result = scan(&source)
+        .scaled(&masked, &[0.5, 1.0], false, 0, 1.0, 1)
+        .unwrap();
+    assert_eq!(result["scale"], 1.0);
+    let mut context = scan(&source);
+    context.deadline = Instant::now();
+    assert!(
+        context
+            .scaled(&template, &[1.0], false, 0, 1.0, 2)
+            .unwrap_err()
+            .contains("超时")
+    );
+    assert!(
+        Scan::new(&source, &AtomicBool::new(true), Instant::now() + BUDGET)
+            .scaled(&template, &[1.0], false, 0, 1.0, 2)
+            .unwrap_err()
+            .contains("取消")
+    );
+}
+
+#[test]
+fn combination_counts_targets_and_preserves_original_pixels_and_coordinates() {
+    let red = [255, 0, 0, 255];
+    let source = save(&[BLACK, red, red, BLACK]);
+    let template = save(&[[77, 77, 77, 255]]);
+    let mut args = json!({
+        "path":source.0,"region":{"x":1,"y":0,"width":2,"height":1},"max_results":2,
+        "targets":[
+            {"type":"image","template_path":template.0,"grayscale":true,"tolerance":0},
+            {"type":"color","points":[{"dx":0,"dy":0,"color":"#FF0000"}]},
+            {"type":"image","template_path":template.0},
+            {"type":"color","points":[{"dx":0,"dy":0,"color":"#000000"}]}
+        ]
+    });
+    let result = execute("find_combination", &args.to_string(), &LIVE).unwrap();
+    assert_eq!(result["count"], 2);
+    assert_eq!(result["found"], false);
+    for (i, target) in result["targets"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(target["index"], i);
+        assert_eq!(target["type"], if i % 2 == 0 { "image" } else { "color" });
+        assert_eq!(target["found"], i < 2);
+        if i < 2 {
+            assert_eq!(target["matches"][0]["center_x"], 1);
+            assert_eq!(target["matches"][1]["center_x"], 2);
+        } else {
+            assert_eq!(target["matches"], json!([]));
+        }
+    }
+    args["minimum"] = json!(2);
+    args["max_results"] = json!(1);
+    let args = args.to_string();
+    let result = execute("find_combination", &args, &LIVE).unwrap();
+    assert_eq!(result["found"], true);
+    assert_eq!(result["targets"][1]["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        execute("find_combination", &args, &AtomicBool::new(true)).unwrap_err(),
+        "已取消"
+    );
+    assert!(
+        combination::execute(&args, &LIVE, Instant::now())
+            .unwrap_err()
+            .contains("超时")
+    );
+}
+
+#[test]
 fn desktop_matches_use_signed_coordinates_and_skip_monitor_gaps() {
     let mut source = frame(4, &[MASK, BLACK, WHITE, BLACK]);
     source.x = -4;

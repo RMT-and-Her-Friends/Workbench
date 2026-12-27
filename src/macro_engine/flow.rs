@@ -8,9 +8,32 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     sync::Arc,
-    thread,
     time::{Duration, Instant},
 };
+
+// A finite list needs just one authorized call. Feed it through the ordinary
+// branch path so every child still gets normal scoping, approvals and debugging.
+const MAX_EACH: usize = 4096;
+struct Batch {
+    branch: String,
+    items: std::vec::IntoIter<Value>,
+    count: usize,
+}
+
+impl Batch {
+    fn decision(&mut self) -> Value {
+        let index = self.count - self.items.len() + 1;
+        match self.items.next() {
+            Some(item) => {
+                let mut next = json!({"op":"run","branch":self.branch,
+                    "value":{"index":index,"count":self.count}});
+                next["value"]["item"] = item;
+                next
+            }
+            None => json!({"op":"done","value":self.count}),
+        }
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,6 +66,13 @@ impl Flow {
         block: super::Block,
     ) -> Result<(), String> {
         self.is_loop = spec["flow"]["loop"] == true;
+        if spec["flow"]["each"] == true
+            && (!self.is_loop
+                || self.probe.is_some()
+                || self.feedback.values().any(|s| !s.is_empty()))
+        {
+            return Err("逐项遍历要求循环分支，不支持检测动作或分支回传。".into());
+        }
         let labels = spec["flow"]["branches"]
             .as_object()
             .ok_or("流程定义不可用。")?;
@@ -141,6 +171,7 @@ impl Flow {
         let mut started: Option<Instant> = None;
         let mut sample = None;
         let mut matched = Value::Null;
+        let mut batch: Option<Batch> = None;
         loop {
             if self.probe.is_some() {
                 // Start the clock after the first result so the initial
@@ -152,11 +183,29 @@ impl Flow {
                     json!(started.map_or(0, |t| now.duration_since(t).as_millis() as u64));
                 context["matched"] = matched.take();
             }
-            let input = prepared.and_then(|()| args.clone()).map(|mut request| {
-                request.insert("_flow".into(), context.take());
-                request
-            });
-            let mut next = dispatch(node, StepData::Tool(input))?;
+            let mut next = if let Some(batch) = &mut batch {
+                batch.decision()
+            } else {
+                let input = prepared.and_then(|()| args.clone()).map(|mut request| {
+                    request.insert("_flow".into(), context.take());
+                    request
+                });
+                let mut reply = dispatch(node, StepData::Tool(input))?;
+                if reply["op"] == "each" {
+                    let Value::Array(items) = reply["items"].take() else {
+                        return Err("遍历数据必须是数组。".into());
+                    };
+                    batch
+                        .insert(Batch {
+                            branch: reply["branch"].as_str().ok_or("缺少遍历分支。")?.into(),
+                            count: items.len(),
+                            items: items.into_iter(),
+                        })
+                        .decision()
+                } else {
+                    reply
+                }
+            };
             context = json!({"state":next["state"].take(),"previous":null,"result":null});
             prepared = Ok(());
             let value = if next["useSample"] == true {
@@ -247,7 +296,7 @@ impl Flow {
             spec["name"].as_str().ok_or("无效的流程工具。")?,
             report,
         );
-        let label = match self.decision(&reply, &spec["flow"]["branches"], run, &step) {
+        let label = match self.decision(&reply, &spec["flow"], run, &step) {
             Ok(text) => text,
             Err(message) => {
                 step.show("error", &message)?;
@@ -261,7 +310,7 @@ impl Flow {
     fn decision(
         &self,
         reply: &Value,
-        labels: &Value,
+        flow: &Value,
         run: &Run<'_>,
         step: &Step<'_>,
     ) -> Result<String, String> {
@@ -270,11 +319,23 @@ impl Flow {
         {
             return Err("该流程指令不能使用检测结果。".into());
         }
-        match reply["op"].as_str() {
+        let labels = &flow["branches"];
+        let op = reply["op"].as_str();
+        if op != Some("error") && (op == Some("each")) != (flow["each"] == true) {
+            return Err("流程指令与逐项遍历声明不一致。".into());
+        }
+        match op {
             Some("check") if self.probe.is_some() => Ok("检测条件".into()),
-            Some("run") => {
+            Some("run" | "each") => {
                 let key = reply["branch"].as_str().ok_or("插件没有指定流程分支。")?;
                 let label = labels[key].as_str().ok_or("插件指定了未声明的流程分支。")?;
+                if op == Some("each") {
+                    let items = reply["items"].as_array().ok_or("遍历数据必须是数组。")?;
+                    if items.len() > MAX_EACH {
+                        return Err(format!("逐项遍历最多支持 {MAX_EACH} 项。"));
+                    }
+                    return Ok(format!("「{label}」共 {} 项", items.len()));
+                }
                 Ok(format!("执行「{label}」"))
             }
             Some("wait") => {
@@ -284,11 +345,7 @@ impl Flow {
                     .ok_or("流程等待时间应为正整数毫秒。")?;
                 let label = format!("等待 {ms} 毫秒");
                 step.show("running", &label)?;
-                let start = Instant::now();
-                while let Some(left) = Duration::from_millis(ms).checked_sub(start.elapsed()) {
-                    run.tools.check()?;
-                    thread::sleep(left.min(Duration::from_millis(15)));
-                }
+                run.tools.delay(Duration::from_millis(ms))?;
                 Ok(label)
             }
             Some("done") => Ok("流程完成".into()),

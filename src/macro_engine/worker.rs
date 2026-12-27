@@ -3,9 +3,11 @@
 use super::calls::{Children, stack_value, visit};
 use super::debug::{Clock, Debugger, Snapshot};
 use super::{Action, Control, Engine, Fault, Grants, HashMap, Node, StepData, initial_scope, walk};
+use crate::macros::{RunControl, tasks::Context};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
+    cell::Cell,
     io::{self, BufRead, BufReader, Write},
     process::{Child, Command, Stdio},
     sync::{
@@ -37,15 +39,18 @@ pub fn serve() -> Result<(), String> {
     let (nodes, children, parameters, debugging): (Vec<Node>, Children, Option<Value>, bool) =
         receive(&mut input)?;
     let mut scope = initial_scope(parameters);
-    let mut clock = debugging.then(Clock::default);
+    let host_paused = Cell::default();
+    let mut clock = Clock::new(debugging, &host_paused);
     let result = walk(
         &nodes,
         &children,
         &mut scope,
-        clock.as_mut(),
+        Some(&mut clock),
         &mut |node, data| {
             send(&mut out, &Some((&node.id, data))).map_err(Fault::fatal)?;
-            receive(&mut input).map_err(Fault::fatal)?
+            let (paused, result) = receive(&mut input).map_err(Fault::fatal)?;
+            host_paused.set(paused);
+            result
         },
     )
     .map_err(|error| error.message);
@@ -77,8 +82,19 @@ impl Drop for Worker {
 impl Worker {
     // Watch even during a blocking approval or MCP call. A crash aborts that
     // call, but must not be reported as a user-initiated cancellation.
-    fn watch(mut self, cancelled: &AtomicBool, done: mpsc::Receiver<()>) -> Result<(), String> {
+    fn watch(
+        mut self,
+        cancelled: &AtomicBool,
+        control: &RunControl,
+        tasks: Option<&Context>,
+        done: mpsc::Receiver<()>,
+    ) -> Result<(), String> {
         loop {
+            if control.expire()
+                && let Some(tasks) = tasks
+            {
+                tasks.stop_descendants();
+            }
             if cancelled.load(Ordering::Acquire) {
                 return Err("已取消".into());
             }
@@ -113,6 +129,7 @@ impl Engine {
     pub fn run_in_worker(
         self,
         debug: Option<&Debugger>,
+        control: &RunControl,
         report: impl Fn(Value) -> bool,
         notify: impl Fn(Value) -> bool,
     ) -> Result<Option<Value>, String> {
@@ -140,7 +157,9 @@ impl Engine {
         let mut out = worker.0.stdin.take().ok_or(FAILED)?;
         let mut input = BufReader::new(worker.0.stdout.take().ok_or(FAILED)?);
         let grants = Grants::default();
+        let checkpoint = || control.checkpoint();
         let mut run = self.session(&report, &grants, &self.cancelled);
+        run.tools.set_checkpoint(&checkpoint);
         run.debugging = debug.is_some();
         let root = index(&self.nodes);
         let children: HashMap<_, _> = self
@@ -159,8 +178,9 @@ impl Engine {
         thread::scope(|scope| {
             let (finish, done) = mpsc::channel();
             let cancelled = &self.cancelled;
+            let tasks = self.tasks.as_ref();
             let watcher = thread::Builder::new()
-                .spawn_scoped(scope, move || worker.watch(cancelled, done))
+                .spawn_scoped(scope, move || worker.watch(cancelled, control, tasks, done))
                 .map_err(|e| format!("无法监控宏执行进程。{e}"))?;
             let result = (|| {
                 send(
@@ -198,7 +218,7 @@ impl Engine {
                                 notify(event)
                             },
                         )?;
-                        send(&mut out, &Ok::<_, Fault>(edits))?;
+                        send(&mut out, &(run.tools.paused(), Ok::<_, Fault>(edits)))?;
                         continue;
                     }
                     let enter = matches!(data, StepData::Enter(_));
@@ -218,7 +238,7 @@ impl Engine {
                     {
                         scopes.push(children.get(call.macro_id.as_str()).ok_or(FAILED)?.clone());
                     }
-                    send(&mut out, &reply)?;
+                    send(&mut out, &(run.tools.paused(), &reply))?;
                 }
                 if !run.stack.is_empty() {
                     return Err(FAILED.into());

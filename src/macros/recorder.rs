@@ -8,6 +8,8 @@ mod field;
 mod hit;
 mod native;
 mod observe;
+mod track;
+use track::Precision;
 
 use super::{Manager, key};
 use crate::mcp::{Entry, Registry, window_session};
@@ -58,6 +60,7 @@ struct Snapshot {
 }
 
 struct Data {
+    typing: field::Typing,
     window: Option<Arc<Binding>>,
     started: Instant,
     paused_at: Option<Instant>,
@@ -72,6 +75,9 @@ struct Data {
 }
 
 impl Data {
+    fn revoke_typing(&mut self) {
+        self.typing.revoke(&mut self.events)
+    }
     fn elapsed(&self) -> u64 {
         self.paused_at
             .unwrap_or_else(Instant::now)
@@ -110,12 +116,14 @@ struct Binding {
     target: Target,
     window_id: String,
     title: String,
+    selector: Value,
 }
 
 struct State {
     desktop: bool,
+    precise: bool,
+    precision: Precision,
     content: Content,
-    editing: AtomicBool,
     stop: AtomicBool,
     paused: AtomicBool,
     data: Mutex<Data>,
@@ -150,7 +158,7 @@ impl State {
             && !self.paused.load(Ordering::Acquire)
             && !self.stop.load(Ordering::Acquire)
         {
-            let args = json!({"window_id":{"$window":window.title}});
+            let args = json!({"window_id":{"$window":window.selector}});
             let choice = draft::variant(&tool.spec, args, "window", "激活窗口");
             let at = d.elapsed();
             return d.push(json!({"variants":[choice],"selected":true}), at, at, None);
@@ -175,6 +183,7 @@ impl State {
         }
         let mut data = self.data();
         data.generation += 1;
+        data.revoke_typing();
         data.snapshot = Snapshot::default();
         if paused {
             data.paused_at = Some(Instant::now());
@@ -185,6 +194,7 @@ impl State {
 
     fn watch(&self) -> Result<(), String> {
         let mut pointer = None;
+        let mut trail = None;
         // A slow observer may still be in a plugin call when the user
         // switches away and back. Reject its result even after refocus.
         let lost_focus = || {
@@ -192,9 +202,9 @@ impl State {
             data.window = None;
             data.generation += 1;
             data.snapshot = Snapshot::default();
-            self.editing.store(true, Ordering::Release);
+            data.revoke_typing();
         };
-        native::watch(self, lost_focus, |name, args| {
+        native::watch(self, lost_focus, |name, mut args| {
             let mut data = self.data();
             if self.stop.load(Ordering::Acquire) {
                 return false;
@@ -203,12 +213,68 @@ impl State {
                 return true;
             }
             let end = data.elapsed();
+            // Free motion is grouped in-place. Keep separate fragments when
+            // another producer appended an event or the foreground changed.
+            let name = if name == "track_move" {
+                let time = args["time"].as_u64().unwrap() as u32;
+                let mut point = json!({"action":"move","x":args["x"],"y":args["y"],"at_ms":0});
+                let count = data.events.len();
+                if let Some((index, generation, start)) = trail
+                    && count == index
+                    && data.generation == generation
+                    && end.saturating_sub(data.last_ms) <= 120
+                    && time.wrapping_sub(start) <= 10000
+                    && let Some(events) = data.events.last_mut().and_then(|event| {
+                        event["variants"][0]["step"]["args"]["events"].as_array_mut()
+                    })
+                    && events.len() < 512
+                {
+                    point["at_ms"] = json!(time.wrapping_sub(start));
+                    let bytes = point.to_string().len() + 1;
+                    events.push(point);
+                    data.last_ms = end;
+                    data.bytes += bytes;
+                    if data.bytes >= MAX_BYTES {
+                        data.warn("录制已达到容量上限，已停止采集。");
+                        return false;
+                    }
+                    return true;
+                }
+                trail = Some((count + 1, data.generation, time));
+                args = json!({"events":[point]});
+                if self.desktop {
+                    "screen_track"
+                } else {
+                    "input_track"
+                }
+            } else {
+                trail = None;
+                name
+            };
             let snapshot = data.snapshot.clone();
             if name == "pointer_down" {
                 pointer = Some((end, snapshot, data.generation));
                 return true;
             }
-            let (at, mut snapshot) = if matches!(name, "click_window" | "drag_mouse") {
+            let private = field::ordinary(name, &args);
+            if private && !data.typing.allowed {
+                return true;
+            }
+            let (at, mut snapshot) = if matches!(name, "input_track" | "screen_track") {
+                let duration = args["events"]
+                    .as_array()
+                    .and_then(|e| e.last())
+                    .and_then(|e| e["at_ms"].as_u64())
+                    .unwrap_or(0);
+                let snapshot = pointer
+                    .take()
+                    .filter(|(_, _, generation)| {
+                        *generation == data.generation
+                            && args["events"][0]["action"] == "button_down"
+                    })
+                    .map_or(snapshot, |(_, s, _)| s);
+                (end.saturating_sub(duration), snapshot)
+            } else if matches!(name, "click_window" | "drag_mouse") {
                 match pointer.take() {
                     Some((when, s, generation)) if generation == data.generation => (when, s),
                     _ => (end, snapshot),
@@ -225,7 +291,55 @@ impl State {
             {
                 snapshot.tree = None;
             }
-            let event = if self.desktop && !matches!(name, "press_key" | "key_chord") {
+            let event = if matches!(name, "input_track" | "screen_track") {
+                let binding = data
+                    .window
+                    .as_ref()
+                    .map(|w| (w.title.as_str(), &w.selector));
+                if name == "input_track"
+                    && !data
+                        .window
+                        .as_ref()
+                        .is_some_and(|w| w.target.recording_foreground())
+                {
+                    return true;
+                }
+                let click = draft::simple_click(&args);
+                let control = if self.controls {
+                    click.and_then(|mut point| {
+                        let window = data.window.as_ref()?;
+                        if self.desktop {
+                            if !window.target.recording_foreground() {
+                                return None;
+                            }
+                            let p = windows::Win32::Foundation::POINT {
+                                x: point["x"].as_i64()? as i32,
+                                y: point["y"].as_i64()? as i32,
+                            };
+                            let (x, y) = native::hit(&window.target, p)?;
+                            point["x"] = json!(x);
+                            point["y"] = json!(y);
+                        }
+                        Some(draft::input(
+                            &self.tools,
+                            binding,
+                            true,
+                            "click_window",
+                            point,
+                            &snapshot,
+                        ))
+                    })
+                } else {
+                    None
+                };
+                draft::track(
+                    &self.tools,
+                    name,
+                    args,
+                    if self.desktop { None } else { binding },
+                    control,
+                )
+            } else if self.desktop && !matches!(name, "press_key" | "key_chord") {
                 let point = if self.controls && name == "click_window" && args["button"] == "left" {
                     data.window.as_ref().and_then(|w| {
                         if !w.target.recording_foreground() {
@@ -235,7 +349,8 @@ impl State {
                             x: args["x"].as_i64()? as i32,
                             y: args["y"].as_i64()? as i32,
                         };
-                        native::hit(&w.target, p).map(|(x, y)| (w.title.as_str(), x, y))
+                        native::hit(&w.target, p)
+                            .map(|(x, y)| ((w.title.as_str(), &w.selector), x, y))
                     })
                 } else {
                     None
@@ -244,7 +359,7 @@ impl State {
             } else if let Some(window) = data.window.as_ref() {
                 draft::input(
                     &self.tools,
-                    if self.desktop { "" } else { &window.title },
+                    (!self.desktop).then_some((&window.title, &window.selector)),
                     self.controls,
                     name,
                     args,
@@ -255,16 +370,21 @@ impl State {
             };
             // A new action may have changed the entire client area. A second
             // click before resampling must not invoke the previous button.
-            if name != "move_mouse" {
+            if name != "move_mouse" && trail.is_none() {
                 data.snapshot = Snapshot::default();
                 data.surface_revision += 1;
             }
-            let frame = if name == "move_mouse" {
+            let frame = if name == "move_mouse" || trail.is_some() {
                 None
             } else {
                 snapshot.frame.as_deref()
             };
-            data.push(event, at, end, frame)
+            let index = data.events.len();
+            let accepted = data.push(event, at, end, frame);
+            if private && accepted {
+                data.typing.stage(index);
+            }
+            accepted
         })
     }
 
@@ -327,8 +447,13 @@ impl Session {
             }
             None
         } else {
-            let target =
-                rmt_window::recording_target(&window_id, session, &AtomicBool::new(false))?;
+            let selector = params.get("selector").unwrap_or(&params["title"]);
+            let target = rmt_window::recording_target(
+                &window_id,
+                session,
+                &AtomicBool::new(false),
+                selector,
+            )?;
             let title = target.recording_title();
             if title.trim().is_empty() || title != params["title"] {
                 return Err("目标窗口已变化，请重新选择。".into());
@@ -337,11 +462,32 @@ impl Session {
                 target,
                 window_id,
                 title,
+                selector: selector.clone(),
             }))
         };
         let content: Content =
             serde_json::from_value(params["content"].clone()).map_err(|_| "录制内容无效。")?;
-        if desktop && content.mouse() && draft::find(&tools, "input", "screen_mouse").is_none() {
+        let precision = params
+            .get("precision")
+            .cloned()
+            .map(serde_json::from_value::<Precision>)
+            .transpose()
+            .map_err(|_| "录制精度无效。")?
+            .unwrap_or_default();
+        if precision != Precision::Smart
+            && ((content.keyboard() || !desktop && content.mouse())
+                && draft::find(&tools, "input", "input_track").is_none()
+                || desktop
+                    && content.mouse()
+                    && draft::find(&tools, "input", "screen_track").is_none())
+        {
+            return Err("轨迹工具不可用，请启用键鼠输入插件或选用智能简化。".into());
+        }
+        if precision == Precision::Smart
+            && desktop
+            && content.mouse()
+            && draft::find(&tools, "input", "screen_mouse").is_none()
+        {
             return Err("请启用屏幕鼠标工具。".into());
         }
         let controls = content.click && params["controls"] == true;
@@ -365,8 +511,9 @@ impl Session {
         }
         let state = Arc::new(State {
             desktop,
+            precise: params["precise"] == true,
+            precision,
             content,
-            editing: AtomicBool::new(true),
             stop: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             fixed,
@@ -375,6 +522,7 @@ impl Session {
             controls,
             frames,
             data: Mutex::new(Data {
+                typing: field::Typing::default(),
                 window: None,
                 started: Instant::now(),
                 paused_at: None,
@@ -502,6 +650,8 @@ impl Manager {
                     return Ok(Value::Null);
                 }
                 let mut data = session.state.data();
+                data.revoke_typing();
+                data.events.retain(|event| !event.is_null());
                 return Ok(
                     json!({"events":std::mem::take(&mut data.events),"warnings":data.warnings}),
                 );

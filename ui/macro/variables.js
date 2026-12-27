@@ -170,7 +170,7 @@ export function taskEditor(n,spec,edit){
   list.id='mc-vars-'+n.id
   const grid=h('div','mf-grid',list,valueField(n,'taskId','任务 ID',edit,list))
   if(n.op==='wait')grid.append(timeoutField(n,edit))
-  const hint=n.op==='query'?'可引用 id、status、result、error。status 为 running（运行中）、success（成功）、error（失败）或 stopped（已停止）。':
+  const hint=n.op==='query'?'可引用 id、status、result、error。status 为 running（运行中）、pausing（暂停中）、paused（已暂停）、success（成功）、error（失败）或 stopped（已停止）。':
     n.op==='wait'?'超时填 0 表示不限时。'+spec.description:spec.description
   return h('div','mc-task',grid,h('small','',hint))
 }

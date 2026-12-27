@@ -10,6 +10,62 @@ pub const BAD_PATH: &str = "请指定本机的非敏感绝对路径。";
 pub const ACCESS: &str = "无法访问此本地路径。";
 pub const NOT_TEXT: &str = "只支持 UTF-8 文本文件。";
 
+/// Common lexical restrictions for creating, moving and editing local data.
+/// Callers must also guard parent handles and enforce their own file types.
+pub fn validate_mutation(path: &str) -> Result<(), String> {
+    validate_path(path, true)?;
+    let lower = path.replace('\\', "/").to_ascii_lowercase();
+    let (parent, name) = lower.rsplit_once('/').ok_or(BAD_PATH)?;
+    if !parent.contains('/')
+        || name.is_empty()
+        || lower.ends_with("/appdata")
+        || lower.split('/').any(|part| {
+            matches!(
+                part,
+                "windows"
+                    | "program files"
+                    | "program files (x86)"
+                    | "programdata"
+                    | "startup"
+                    | "启动"
+                    | "start menu"
+                    | "launchagents"
+                    | "launchdaemons"
+                    | "startupitems"
+                    | "node_modules"
+                    | "webview"
+            )
+        })
+        || lower
+            .match_indices("/appdata/")
+            .any(|(i, _)| !lower[i..].starts_with("/appdata/local/temp/"))
+        || matches!(
+            name,
+            "manifest.json"
+                | "package.json"
+                | "package-lock.json"
+                | "composer.json"
+                | "settings.json"
+                | "tasks.json"
+                | "launch.json"
+                | "config.json"
+                | "extensions.json"
+                | "tsconfig.json"
+        )
+    {
+        return Err(BAD_PATH.into());
+    }
+    #[cfg(unix)]
+    if matches!(
+        lower.split('/').nth(1),
+        Some("bin" | "sbin" | "lib" | "etc" | "usr" | "boot" | "system")
+    ) || lower.starts_with("/private/etc/")
+    {
+        return Err(BAD_PATH.into());
+    }
+    Ok(())
+}
+
 pub fn check(cancelled: &AtomicBool) -> Result<(), String> {
     if cancelled.load(Ordering::Acquire) {
         Err("已取消".into())

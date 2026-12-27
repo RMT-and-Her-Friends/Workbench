@@ -29,14 +29,12 @@ pub(super) fn capture(
     let target = match scope {
         Some("foreground") => rmt_window::foreground_target(session)?.0,
         Some("window") => {
-            let title = params["windowTitle"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .ok_or("请先指定目标窗口标题。")?;
+            let title = &params["windowTitle"];
+            rmt_window::validate(title)?;
             // The service and recording_target must use the same host session.
             let windows = (list.invoke)(Default::default(), stop)?;
-            let id = unique_id(&windows, title)?;
-            rmt_window::recording_target(id, session, stop)?
+            let id = rmt_window::unique_id(&windows, title)?;
+            rmt_window::recording_target(id, session, stop, title)?
         }
         _ => return Err("请选择要截取的画面范围。".into()),
     };
@@ -86,21 +84,6 @@ mod native {
             && spec.get("flow").is_none()
             && (name == "list_windows"
                 || (spec["plugin"] == "rmt-desktop" && spec["server"] == "desktop"))
-    }
-
-    pub(super) fn unique_id<'a>(list: &'a Value, title: &str) -> Result<&'a str, String> {
-        if list["truncated"] == true {
-            return Err("窗口列表不完整，无法确认标题唯一。".into());
-        }
-        let windows = list["windows"].as_array().ok_or("无法读取窗口列表。")?;
-        let mut matches = windows.iter().filter(|w| w["title"] == title);
-        let window = matches.next().ok_or("未找到标题完全匹配的窗口。")?;
-        if matches.next().is_some() {
-            return Err("存在多个同名窗口，请关闭多余窗口后重试。".into());
-        }
-        window["window_id"]
-            .as_str()
-            .ok_or_else(|| "窗口编号无效。".into())
     }
 
     pub(super) fn preview(
@@ -189,11 +172,16 @@ mod native {
             assert!(!allowed(&spec, "capture_window"));
             let item = json!({"title":"编辑器","window_id":"one"});
             let mut list = json!({"windows":[item]});
-            assert_eq!(unique_id(&list, "编辑器").unwrap(), "one");
-            assert!(unique_id(&list, "编辑").is_err());
+            assert_eq!(
+                rmt_window::unique_id(&list, &json!("编辑器")).unwrap(),
+                "one"
+            );
+            assert!(rmt_window::unique_id(&list, &json!("编辑")).is_err());
             list["truncated"] = json!(true);
-            assert!(unique_id(&list, "编辑器").is_err());
-            assert!(unique_id(&json!({"windows":[item,item]}), "编辑器").is_err());
+            assert!(rmt_window::unique_id(&list, &json!("编辑器")).is_err());
+            assert!(
+                rmt_window::unique_id(&json!({"windows":[item,item]}), &json!("编辑器")).is_err()
+            );
         }
 
         #[test]

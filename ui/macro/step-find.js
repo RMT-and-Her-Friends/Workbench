@@ -14,7 +14,7 @@ function stepRows(steps,label){
     function parameters(node){
       if(node.args)add(Object.keys(node.args))
       for(const key of ['title','rawName','note','name','saveAs','itemAs','feedback','windowTitle',
-        'left','right','value','expected','taskId','timeoutMs','args','drafts','failure'])add(node[key])
+        'left','right','extra','value','expected','taskId','timeoutMs','maxIterations','args','drafts','failure'])add(node[key])
     }
     add(label(n))
     const title=parts[0]||n.title||n.rawName||'步骤'

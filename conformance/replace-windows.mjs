@@ -203,6 +203,25 @@ async function check(){
   await click(role('macro-undo'))
   await saved(...batch)
   console.log('PASS selection, macro and folder scopes, forward cursor and separate variable rename with undo')
+
+  await click('[data-macro-id=refund] + '+role('macro-menu'))
+  await click(role('macro-delete'))
+  await wait(visible(role('macro-delete-ok')))
+  assert.match(await ui(el('#action p')+'.textContent'),/撤销|重做/)
+  await click(role('macro-delete-ok'))
+  await wait('!'+el('[data-macro-id=refund]'))
+  assert.equal(await ui(el(role('macro-undo'))+'.disabled'),true)
+  assert.equal(await ui(el(role('macro-redo'))+'.disabled'),false)
+  await click(role('macro-redo'))
+  await until('removed macro and independent redo saved',async()=>{
+    const {items}=JSON.parse(await raw())
+    assert.ok(!items.some(m=>m.id==='refund'))
+    const order=items.find(m=>m.id==='order')
+    assert.equal(order.steps[1].note,batch[1])
+    assert.equal(order.steps[2].name,'收据编号')
+    return true
+  })
+  console.log('PASS deletion warns about linked history, disables stale undo and preserves independent redo')
 }
 try{
   await mkdir(path.dirname(library))

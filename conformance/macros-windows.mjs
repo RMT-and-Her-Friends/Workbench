@@ -10,12 +10,15 @@ import os from 'node:os'
 import path from 'node:path'
 import {createInterface} from 'node:readline'
 import {getTargets,launch,nativeWindow,root,setValue,sleep,startProcess,until} from './windows.mjs'
+import {chatTools,macroActions} from './mcp-interop.mjs'
 
+const playbackOnly=process.env.RMT_MACRO_PLAYBACK_ONLY==='1'
 const port=9389
 const temp=await mkdtemp(path.join(os.tmpdir(),'rmt-macros-'))
 const home=path.join(temp,'workbench'), user=path.join(temp,'user')
 const library=path.join(home,'macros','library.json')
-const output=path.join(root,'dist','screenshots')
+const output=playbackOnly?temp:path.join(root,'dist','screenshots')
+const half=path.join(temp,'小图标.png')
 const marker=path.join(temp,'图标.png'), absent=path.join(temp,'未命中.png')
 const title='RMT Macro '+randomUUID().slice(0,12)
 const expression='(23 + 8) * 17'
@@ -38,6 +41,11 @@ const typing=macro('后台输入与等待',[
 ])
 const cancel=macro('停止时释放按键',[key('J',4800),key('K')])
 const debugInput=macro('调试暂停与释放',[key('H',1200),key('K')])
+const resize=macro('调整窗口后重新定位',[
+  tool('desktop','resize_window','调整窗口大小',{window_id,width:490,height:260}),
+  tool('desktop','get_window_info','读取新窗口信息',{window_id},'窗口'),
+  {id:randomUUID(),kind:'return',value:[{$var:'窗口.width'},{$var:'窗口.height'}]}
+])
 const background=macro('后台计算',[
   tool('basic','wait','等待',{milliseconds:1700}),
   tool('basic','calculate','计算',{expression:'27 * 31'})
@@ -49,6 +57,10 @@ const vision=(name,template_path)=>macro(name,[
     else:[key('N')]}
 ])
 const miss=vision('未命中时走另一分支',absent)
+const scaled=macro('同帧缩放查找',[
+  tool('vision','find_scaled_image','多尺度找图',{window_id,template_path:half,scales:[1,2],tolerance:0},'图标'),
+  {id:randomUUID(),kind:'return',value:['scale','center_x','center_y'].map(key=>({$var:'图标.'+key}))}
+])
 
 async function prepare() {
   process.env.HOME=process.env.USERPROFILE=user
@@ -63,7 +75,7 @@ async function prepare() {
   const id=randomUUID(),now=Date.now()
   await put(path.join(chats,id+'.json'),{id,created:now,updated:now,title:'图像识别与窗口操作',
     messages:[{role:'user',content:'如何在窗口里查找图标？'}]})
-  await put(library,{version:1,items:[typing,miss,cancel,background,debugInput]})
+  await put(library,{version:1,items:[typing,miss,cancel,background,debugInput,resize,scaled]})
 }
 
 async function receiver() {
@@ -71,7 +83,7 @@ async function receiver() {
   const exe=path.join(temp,'MacroReceiver.exe')
   execFileSync(compiler,['/nologo','/target:winexe','/out:'+exe,path.join(root,'conformance','MacroReceiver.cs')],
     {windowsHide:true,timeout:15000})
-  fixture=spawn(exe,[title,marker,absent],{stdio:['ignore','pipe','inherit']})
+  fixture=spawn(exe,[title,marker,absent,half],{stdio:['ignore','pipe','inherit']})
   createInterface({input:fixture.stdout}).on('line',line=>{
     if(line==='READY') ready=true
     else signals.push(line.split(' ').map(Number))
@@ -89,6 +101,7 @@ async function click(name,selector=role(name)) {
   await ui(visible(selector)+'.click(); true')
 }
 async function shot(name) {
+  if(playbackOnly)return
   await sleep(150)
   const {result}=await app.main.send('Page.captureScreenshot',{format:'png'})
   await writeFile(path.join(output,'macro-'+name+'.png'),Buffer.from(result.data,'base64'))
@@ -122,6 +135,8 @@ async function sharedNavigation() {
   await setValue(app.main,role('chat-tool-search'),'')
   await click('side-tool-manage')
   await app.main.wait('!!'+visible('#tool-menu:popover-open input[data-tool="wait"]'))
+  const names=await ui('[...document.querySelectorAll("#tool-menu input[data-tool]")].map(t=>t.dataset.tool)')
+  assert.deepEqual(names.sort(),chatTools,'chat must expose each non-flow tool exactly once')
   assert.ok(await ui(el('input[data-tool="calculate"]')+'.checked && '+el('input[data-tool="wait"]')+'.checked'))
   await click('remove via tool menu','input[data-tool="wait"]')
   await ui('document.querySelector("#tool-menu").hidePopover();true')
@@ -177,12 +192,8 @@ async function addCalculation() {
   await click('right-sidebar-toggle')
   await app.main.wait('!!'+search+' && !!'+visible(action))
   const actions=await ui('[...document.querySelectorAll("[data-macro-tool]")].map(b=>b.dataset.macroTool)')
-  for(const name of ['calculate','wait','click_window','find_color','find_image','find_text','repeat_count','wait_condition','while_condition'])assert.ok(actions.includes(name),name)
-  for(const name of ['list_controls','find_control','invoke_control','set_control_value'])assert.ok(actions.includes(name),name)
-  for(const name of ['run_command','read_file','list_windows','list_ocr_languages'])assert.ok(!actions.includes(name),name)
-  for(const name of ['break','continue','return','call','task-wait','task-query','task-stop'])assert.ok(actions.includes(name),name)
-  assert.equal(actions.filter(name=>name==='target').length,1)
-  assert.equal(actions.length,39,'25 declared MCP tools plus eleven built-in actions and three flows')
+  const builtins=['if','variable','while','try','break','continue','return','call','task-wait','task-query','task-pause','task-resume','task-stop','group','comment','target']
+  assert.deepEqual(actions.sort(),[...macroActions,...builtins].sort(),'each macro action and flow should appear exactly once')
   assert.ok(await ui(visible(role('macro-add'))+'.getBoundingClientRect().right <= '+search+'.getBoundingClientRect().left'),
     'actions should appear to the right of the editor')
   await shot('actions')
@@ -270,7 +281,7 @@ async function addVision() {
   assert.deepEqual(geometry.fields,['window_id','x','y','button','count','mode','backend','hold_ms','interval_ms'])
   assert.ok(geometry.height<320 && geometry.overflow===0,JSON.stringify(geometry))
   await shot('parameters')
-  console.log('PASS 25 macro tools, compact click parameters, height '+geometry.height+' CSS px')
+  console.log('PASS compact click parameters, height '+geometry.height+' CSS px')
   await click('collapse click','[data-action=click_window] [data-role=macro-expand]')
   const created=await until('saved UI-built image action',async()=>{
     const book=await data(library)
@@ -369,9 +380,7 @@ async function debugRelease(){
   console.log('PASS debug approval and pause after background H release, stop before K')
 }
 
-try {
-  await prepare()
-  await start()
+async function editorAndTray(){
   await sharedNavigation()
   const saved=await addCalculation()
   await app.close()
@@ -382,7 +391,12 @@ try {
   await shot('result')
   console.log('PASS UI search, copy, disable, move, delete, save/restart and result 527 without AI')
   await runInTray()
+}
 
+try {
+  await prepare()
+  await start()
+  if(!playbackOnly)await editorAndTray()
   await receiver()
   await run(typing)
   await until('Enter up',()=>signal(257,13))
@@ -392,6 +406,11 @@ try {
   assert.ok(gap>=155,'expected wait between text and Enter')
   assert.ok(!signal(256,75),'disabled step ran')
   console.log('PASS unicode background text, '+gap+'ms before Enter, disabled step skipped')
+
+  await ui("import('./protocol.js').then(({runtimeEvents})=>runtimeEvents.addEventListener('macro.done',({detail})=>{window.scaledHit=detail.returnValue},{once:true}))")
+  await run(scaled)
+  assert.deepEqual(JSON.parse(await ui('window.scaledHit')),[2,81,43])
+  console.log('PASS multi-scale template hit at 2x in a private background window')
 
   await run(await addVision())
   await until('click released',()=>signal(514,0))
@@ -414,6 +433,10 @@ try {
   await shot('stopped')
   console.log('PASS Stop, key released within '+delay+'ms, no subsequent input or focus change')
   await debugRelease()
+  await ui("import('./protocol.js').then(({runtimeEvents})=>runtimeEvents.addEventListener('macro.done',({detail})=>{window.dimensions=detail.returnValue},{once:true}))")
+  await run(resize)
+  assert.deepEqual(JSON.parse(await ui('window.dimensions')),[490,260])
+  console.log('PASS macro resolves a new window ID after resize and reads the actual dimensions')
 } catch (error) {
   if(app) {
     console.error('Macro status:',await ui(status+'?.textContent').catch(()=>null))

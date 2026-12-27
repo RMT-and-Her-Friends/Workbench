@@ -9,13 +9,7 @@ use serde_json::{Map, Value};
 use std::{collections::HashMap, fmt};
 
 pub const MAX_WIRE_ARGUMENTS: usize = 224 * 1024;
-pub fn argument_limit(name: &str) -> usize {
-    match name {
-        "write_file" | "edit_file" => MAX_WIRE_ARGUMENTS,
-        "set_control_value" => 128 * 1024,
-        _ => 16 * 1024,
-    }
-}
+pub(crate) use crate::plugins::argument_limit;
 const BAD: &str = "工具参数格式不正确。";
 
 // Reject duplicate target fields before canonicalizing arguments for MCP.
@@ -73,6 +67,9 @@ fn details(args: &Map<String, Value>) -> String {
             "template_path" => "模板",
             "template_paths" => "模板列表",
             "points" => "颜色点",
+            "targets" => "搜索目标",
+            "minimum" => "最少命中目标数",
+            "action" => "操作",
             "tolerance" => "容差",
             "similarity" => "最低匹配比例",
             "max_results" => "最多返回",
@@ -159,17 +156,69 @@ pub fn prepare(
             preview = serde_json::to_string_pretty(&args).map_err(|_| BAD)?;
         }
         "basic" if name == "calculate" => input = arg("expression")?.to_owned(),
-        "terminal" => {
+        "http" if name == "http_request" => {
+            let url = url::Url::parse(arg("url")?).map_err(|_| BAD)?;
+            if !matches!(url.scheme(), "http" | "https")
+                || url.host().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                return Err("请使用不包含登录信息的 HTTP 或 HTTPS 地址。".into());
+            }
+            // Paths, query values, headers and bodies stay out of persisted step labels.
+            let method = args
+                .get("method")
+                .map_or(Ok("GET"), |v| v.as_str().ok_or(BAD))?;
+            if !matches!(
+                method,
+                "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+            ) {
+                return Err(BAD.into());
+            }
+            input = format!("{method} {}", url.origin().ascii_serialization());
+            preview = format!(
+                "将向该地址发送以下请求，可能修改远程数据。\n{}",
+                serde_json::to_string_pretty(&args).map_err(|_| BAD)?
+            );
+        }
+        "terminal" if matches!(name, "process_exists" | "list_processes") => {
+            input = if name == "process_exists" {
+                "检查进程"
+            } else {
+                "查询进程列表"
+            }
+            .into();
+            preview = details(&args);
+        }
+        "terminal" if name == "close_process" => {
+            input = arg("process_id")?.to_owned();
+            preview = "将向此进程的窗口发送关闭请求。请先保存工作。".into();
+        }
+        "terminal" if name == "run_program" => {
+            input = arg("executable")?.to_owned();
+            let mut options = args.clone();
+            options.remove("executable");
+            preview = format!(
+                "以当前用户身份启动程序。{}\n{}",
+                if args.get("wait") == Some(&Value::Bool(true)) {
+                    "等待结束，停止宏时会终止程序及其子进程。"
+                } else {
+                    "启动后独立运行，停止宏不会关闭它。"
+                },
+                serde_json::to_string_pretty(&options).map_err(|_| BAD)?
+            );
+        }
+        "terminal" if name == "run_command" => {
             input = arg("cwd")?.to_owned();
             preview = arg("command")?.to_owned();
             if preview.trim().is_empty() {
                 return Err(BAD.into());
             }
         }
-        "files" => {
+        "files" if schema["properties"].get("path").is_some() || args.contains_key("path") => {
             input = arg("path")?.to_owned();
             match name {
-                "write_file" => {
+                "write_file" | "append_file" => {
                     preview = match arg("content")? {
                         "" => "（空文件）".into(),
                         text => text.into(),
@@ -184,16 +233,60 @@ pub fn prepare(
                     );
                 }
                 "search_files" => preview = arg("query")?.to_owned(),
-                "list_directory" | "read_file" | "view_image" => {}
-                _ => return Err(BAD.into()),
+                "copy_path" | "move_path" => preview = format!("目标路径：{}", arg("destination")?),
+                "recycle_path" => preview = "将指定项目移入系统回收站。".into(),
+                "list_directory" | "read_file" | "view_image" | "create_directory"
+                | "file_info" => {}
+                _ => preview = serde_json::to_string_pretty(&args).map_err(|_| BAD)?,
             }
         }
         "desktop" if name == "list_windows" => input = "可见窗口列表".to_owned(),
-        "uia" => {
+        "desktop" if name == "window_exists" => {
+            input = rmt_window::describe(&Value::Object(args.clone()))?;
+        }
+        "desktop" if name == "export_screenshot" => {
+            input = match (args.contains_key("window_id"), args.get("desktop")) {
+                (true, None | Some(Value::Bool(false))) => window()?,
+                (false, Some(Value::Bool(true))) => "整个桌面（所有显示器的可见画面）".into(),
+                _ => return Err("请在目标窗口和整个桌面中选择一项。".into()),
+            };
+            let dest = match arg("destination")? {
+                "file" => format!("保存为新 PNG 文件：{}", arg("output_path")?),
+                "clipboard" if !args.contains_key("output_path") => {
+                    "替换系统剪贴板中的全部内容。".to_owned()
+                }
+                _ => return Err(BAD.into()),
+            };
+            preview = format!(
+                "{dest}\n截图可能包含隐私信息。{}",
+                args.get("region")
+                    .map(|area| format!("\n区域：{area}"))
+                    .unwrap_or_default()
+            );
+        }
+        "desktop"
+            if matches!(
+                name,
+                "read_clipboard" | "write_clipboard" | "clear_clipboard" | "clipboard_has_text"
+            ) =>
+        {
+            input = "系统剪贴板".into();
+            preview = match name {
+                "write_clipboard" => format!("替换剪贴板内容：\n{}", arg("text")?),
+                "clear_clipboard" => "将清空剪贴板中的所有格式。".into(),
+                "read_clipboard" => "读取当前剪贴板文本，可能包含隐私信息。".into(),
+                _ => "仅检查是否含有文本，不读取内容。".into(),
+            };
+        }
+        "uia"
+            if schema["properties"].get("window_id").is_some()
+                || args.contains_key("window_id") =>
+        {
             input = window()?;
             match name {
                 "list_controls" => {}
-                "find_control" | "invoke_control" | "set_control_value" => {
+                "find_control" | "invoke_control" | "set_control_value" | "read_control"
+                | "set_control_state" => {
                     if !["automation_id", "name"]
                         .iter()
                         .any(|key| arg(key).is_ok_and(|s| !s.trim().is_empty()))
@@ -202,9 +295,11 @@ pub fn prepare(
                     }
                     if name == "set_control_value" {
                         arg("value")?;
+                    } else if name == "set_control_state" {
+                        arg("action")?;
                     }
                 }
-                _ => return Err(BAD.into()),
+                _ => {}
             }
             preview = details(&args);
         }
@@ -226,7 +321,11 @@ pub fn prepare(
             };
             preview = details(&args);
         }
-        "input" if name == "screen_mouse" => {
+        "input" if name == "key_state" => {
+            input = format!("检查按键 {}", arg("key")?);
+            preview = "只查询当前是否按下，不发送按键。".into();
+        }
+        "input" if matches!(name, "screen_mouse" | "screen_track") => {
             input = "桌面屏幕坐标".to_owned();
             preview = format!("直接操作真实鼠标，不绑定窗口。\n{}", details(&args));
         }
@@ -252,7 +351,9 @@ pub fn prepare(
             let mode = choice("mode")?.unwrap_or("foreground");
             let backend = choice("backend")?.unwrap_or("sendinput");
             let route = match (mode, backend) {
-                ("background", "auto" | "window_message") if name != "key_chord" => {
+                ("background", "auto" | "window_message")
+                    if !matches!(name, "key_chord" | "input_track") =>
+                {
                     "后台 · window_message\n仅投递窗口消息，目标应用可能忽略消息或自行激活。"
                         .to_owned()
                 }
@@ -282,10 +383,19 @@ pub fn prepare(
             };
             preview = format!("{route}\n{operation}");
         }
-        "desktop" => {
+        "desktop"
+            if schema["properties"].get("window_id").is_some()
+                || args.contains_key("window_id") =>
+        {
             input = window()?;
             preview = match name {
                 "focus_window" => "将此窗口恢复并切换到前台。".into(),
+                "get_window_info" => "获取窗口位置、大小与状态。".into(),
+                "move_window" | "resize_window" | "set_window_topmost" => details(&args),
+                "minimize_window" => "最小化此窗口。".into(),
+                "maximize_window" => "最大化此窗口。".into(),
+                "restore_window" => "还原此窗口。".into(),
+                "close_window" => "请求关闭此窗口，请先确认未保存的工作。".into(),
                 "get_pixel_color" => format!("客户区坐标 ({}, {})", number("x")?, number("y")?),
                 "find_color" => format!(
                     "目标颜色 {}，每个颜色分量容差为 {}",
@@ -293,10 +403,20 @@ pub fn prepare(
                     number("tolerance")?
                 ),
                 "capture_window" => "截图可能包含隐私信息，请确认窗口内容。".into(),
-                _ => return Err(BAD.into()),
+                _ => serde_json::to_string_pretty(&args).map_err(|_| BAD)?,
             }
         }
-        "basic" | "conversation" => {
+        // New ordinary bundled tools use the same schema-driven consent
+        // path. Only persist the title, never unclassified argument values.
+        _ if item["confirm"] == "once" => {
+            input = item["title"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(name)
+                .to_owned();
+            preview = serde_json::to_string_pretty(&args).map_err(|_| BAD)?;
+        }
+        "basic" | "data" | "conversation" => {
             if item["approval"] == true {
                 input = item["title"].as_str().unwrap_or(name).to_owned();
                 preview = serde_json::to_string_pretty(&args).map_err(|_| BAD)?;
@@ -335,18 +455,78 @@ pub fn summary(name: &str, v: &Value) -> String {
         ""
     };
     match name {
-        "calculate" => v["value"]
+        "calculate" | "calculate_expression" | "time_difference" => v["value"]
             .as_f64()
             .map(|v| v.to_string())
             .unwrap_or_default(),
         "get_current_time" => v["local"].as_str().unwrap_or_default().into(),
-        "wait" => format!("已等待 {} 毫秒", v["milliseconds"]),
+        "timestamp_to_date" | "add_time" => v["date"].as_str().unwrap_or_default().into(),
+        "date_to_timestamp" => v["timestamp"].to_string(),
+        "format_date" => "已格式化日期".into(),
+        "wait" | "random_wait" => format!("已等待 {} 毫秒", v["milliseconds"]),
+        "random_integer" => v["value"].to_string(),
+        "text_split" | "text_extract" | "array_count" | "array_edit" => {
+            format!("共 {} 项", v["count"])
+        }
+        "array_get" => format!("已读取第 {} 项", v["index"]),
+        "array_find" if v["found"] == true => format!("在第 {} 项找到", v["index"]),
+        "array_find" => "未找到匹配项".into(),
+        "text_join" | "text_replace" | "text_transform" | "json_stringify" => format!(
+            "生成了 {} 个字符",
+            v["text"].as_str().unwrap_or_default().chars().count()
+        ),
+        "json_parse" => "已解析 JSON".into(),
         "list_directory" => format!("列出 {} 项{note}", count("entries")),
         "read_file" => format!(
             "读取了 {} 个字符",
             v["text"].as_str().unwrap_or_default().chars().count()
         ),
         "write_file" => format!("已新建文件，共 {} 字节", v["bytes"]),
+        "append_file" => format!("已追加 {} 字节", v["appended"]),
+        "create_directory" => "已新建目录".into(),
+        "file_info" | "window_exists" | "process_exists" => if v["exists"] == true {
+            "存在"
+        } else {
+            "不存在"
+        }
+        .into(),
+        "copy_path" => "已复制".into(),
+        "move_path" => "已移动".into(),
+        "recycle_path" => "已移入回收站".into(),
+        "run_program" if v["waited"] == true => {
+            format!("程序已结束，退出码 {}{note}", v["exit_code"])
+        }
+        "run_program" => format!("已启动程序，进程 ID {}", v["pid"]),
+        "close_process" => "已请求关闭进程窗口".into(),
+        "list_processes" => format!("找到 {} 个进程{note}", count("processes")),
+        "key_state" => if v["pressed"] == true {
+            "已按下"
+        } else {
+            "未按下"
+        }
+        .into(),
+        "http_request" => format!("HTTP {} · {} 字节", v["status"], v["bytes"]),
+        "export_screenshot" => format!("已导出截图 {} × {}", v["width"], v["height"]),
+        "read_control" => "已读取控件".into(),
+        "set_control_state" => "已设置控件状态".into(),
+        "find_combination" => format!("命中 {} / {} 个目标", v["count"], count("targets")),
+        "request_input" => if v["accepted"] == true {
+            "已回答"
+        } else {
+            "未回答"
+        }
+        .into(),
+        "show_notification" => "已显示通知".into(),
+        "read_clipboard" => "已读取剪贴板文本".into(),
+        "write_clipboard" => "已写入剪贴板".into(),
+        "clear_clipboard" => "已清空剪贴板".into(),
+        "clipboard_has_text" => if v["has_text"] == true {
+            "剪贴板有文本"
+        } else {
+            "剪贴板没有文本"
+        }
+        .into(),
+        "close_window" => "已请求关闭窗口".into(),
         "edit_file" => "已替换 1 处文本".into(),
         "search_files" => format!("找到 {} 处匹配{note}", count("matches")),
         "run_command" => format!(
@@ -367,13 +547,17 @@ pub fn summary(name: &str, v: &Value) -> String {
         "type_text" => format!("已输入 {} 个字符", v["characters"]),
         "scroll_mouse" => format!("滚动 {} 格", v["steps"]),
         "move_mouse" | "drag_mouse" => format!("到达 ({}, {})", v["x"], v["y"]),
-        "input_sequence" => format!("已完成 {} 步", v["completed"]),
+        "input_sequence" | "input_track" | "screen_track" => {
+            format!("已完成 {} 步", v["completed"])
+        }
         "list_ocr_languages" => format!("已安装 {} 种语言", count("languages")),
         "read_text" => format!("识别出 {} 行文字{note}", count("lines")),
-        "find_text" | "find_image" | "find_color_pattern" if v["found"] == false => {
+        "find_text" | "find_image" | "find_scaled_image" | "find_color_pattern"
+            if v["found"] == false =>
+        {
             "未找到匹配项".into()
         }
-        "find_text" | "find_image" | "find_color_pattern" => {
+        "find_text" | "find_image" | "find_scaled_image" | "find_color_pattern" => {
             format!("找到 {} 处匹配{note}", count("matches"))
         }
         "find_images" => format!(
@@ -411,6 +595,89 @@ pub fn summary(name: &str, v: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn ordinary_new_bundled_tool_uses_schema_and_a_transient_preview() {
+        let item = Entry {
+            spec: json!({"name":"new_action","title":"新动作","group":"future","confirm":"once","approval":true,
+                "parameters":{"type":"object","properties":{"value":{"type":"string"}},"required":["value"],"additionalProperties":false}}),
+            invoke: std::sync::Arc::new(|_, _| unreachable!()),
+            remember: None,
+        };
+        let action = prepare(&item, r#"{"value":"private"}"#, &HashMap::new()).unwrap();
+        assert_eq!(action.input, "新动作");
+        assert!(action.preview.contains("private"));
+        assert!(prepare(&item, "{}", &HashMap::new()).is_err());
+        assert!(prepare(&item, r#"{"value":0,"extra":1}"#, &HashMap::new()).is_err());
+    }
+
+    #[test]
+    fn http_step_label_retains_only_method_and_origin() {
+        let entry = Entry {
+            spec: json!({"group":"http","name":"http_request","approval":true,
+                "parameters":{"required":["url"]}}),
+            invoke: std::sync::Arc::new(|_, _| unreachable!()),
+            remember: None,
+        };
+        let action = |args: Value| prepare(&entry, &args.to_string(), &HashMap::new());
+        let request = action(json!({
+            "method":"POST","url":"https://example.test:8443/private?token=example",
+            "headers":{"X-Test":"header-value"},"body":"request-content"
+        }))
+        .unwrap();
+        assert_eq!(request.input, "POST https://example.test:8443");
+        for detail in ["/private?token=example", "header-value", "request-content"] {
+            assert!(request.preview.contains(detail));
+        }
+        for url in ["file:///tmp/file", "https://user:pass@example.test/"] {
+            assert!(action(json!({"url":url})).is_err());
+        }
+    }
+
+    #[test]
+    fn window_probe_consent_shows_every_criterion_and_rejects_an_empty_filter() {
+        let entry = Entry {
+            spec: json!({"group":"desktop","name":"window_exists","approval":true,
+                "parameters":{"required":[]}}),
+            invoke: std::sync::Arc::new(|_, _| unreachable!()),
+            remember: None,
+        };
+        let action = |args: Value| prepare(&entry, &args.to_string(), &HashMap::new());
+        let probe =
+            action(json!({"process":"foo.exe","class":"Edit","titleContains":"标题片段"})).unwrap();
+        for term in ["foo.exe", "Edit", "标题片段"] {
+            assert!(probe.input.contains(term));
+        }
+        assert!(action(json!({})).is_err());
+        assert!(action(json!({"title":"示例","titleContains":"示"})).is_err());
+    }
+
+    #[test]
+    fn screenshot_consent_distinguishes_source_and_destination() {
+        let entry = Entry {
+            spec: json!({"group":"desktop","name":"export_screenshot","approval":true,
+                "parameters":{"required":["destination"]}}),
+            invoke: std::sync::Arc::new(|_, _| unreachable!()),
+            remember: None,
+        };
+        let windows = HashMap::from([("w".into(), "窗口".into())]);
+        let action = |args: Value| prepare(&entry, &args.to_string(), &windows);
+        let clipboard = action(json!({"window_id":"w","destination":"clipboard"})).unwrap();
+        assert!(clipboard.input.contains("窗口"));
+        assert!(clipboard.preview.contains("剪贴板"));
+        let file =
+            action(json!({"desktop":true,"destination":"file","output_path":"shot.png"})).unwrap();
+        assert!(file.input.contains("整个桌面"));
+        assert!(file.preview.contains("shot.png"));
+        for args in [
+            json!({"destination":"clipboard"}),
+            json!({"window_id":"w","desktop":true,"destination":"clipboard"}),
+            json!({"desktop":true,"destination":"clipboard","output_path":"shot.png"}),
+            json!({"desktop":true,"destination":"file"}),
+        ] {
+            assert!(action(args).is_err());
+        }
+    }
 
     #[test]
     fn desktop_consent_requires_an_explicit_and_exclusive_source() {

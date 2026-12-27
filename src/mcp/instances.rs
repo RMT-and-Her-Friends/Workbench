@@ -1,6 +1,6 @@
 //! One service binding per caller. All tools in the same invocation of the
 //! macro engine or agent share it. Entries do not keep retired services alive.
-use super::{CHANGED, Server, State, logging::SessionLog};
+use super::{CallError, Server, State, logging::SessionLog};
 use crate::plugins::{Instance, ServicePolicy};
 use rmcp::{
     RoleClient,
@@ -52,7 +52,7 @@ impl Binding {
 
     // Exclusive ownership spans the caller's whole run, including gaps between
     // steps. The per-call semaphore is independent and never held when idle.
-    pub async fn endpoint(&self, server: &Server) -> Result<Arc<Endpoint>, String> {
+    pub async fn endpoint(&self, server: &Server) -> Result<Arc<Endpoint>, CallError> {
         if let Some(id) = &self.private_id {
             let mut private = server.private.lock().unwrap();
             return Ok(private
@@ -68,7 +68,7 @@ impl Binding {
                         .clone()
                         .acquire_owned()
                         .await
-                        .map_err(|_| CHANGED.to_owned())
+                        .map_err(|_| CallError::Changed)
                 })
                 .await?;
         }

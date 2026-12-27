@@ -56,6 +56,7 @@ fn append(
                 node["kind"] = json!("call");
                 node["macroId"] = Value::String(id);
             }
+            Some("while") => lower(&mut node["body"], owner, children)?,
             Some("if") => {
                 lower(&mut node["then"], owner, children)?;
                 lower(&mut node["else"], owner, children)?;
@@ -91,6 +92,23 @@ mod tests {
 
     fn library(steps: Value) -> Value {
         json!({"version":1,"items":[{"kind":"macro","id":"root","name":"主宏","steps":steps}]})
+    }
+
+    #[test]
+    fn while_checks_nested_ids_and_executes_expanded_calls() {
+        let mut saved = library(json!([{"kind":"while","id":"w","maxIterations":1,
+        "left":"共享.skip","op":"exists","right":null,"join":"any",
+        "extra":[{"left":"共享.skip","op":"missing","right":null}],"body":[
+            {"kind":"comment","id":"note","note":"备注"},
+            {"kind":"inline","id":"child","title":"副本","args":{},"saveAs":"result",
+             "body":[{"kind":"return","id":"end","value":"ok"}]},
+            {"kind":"return","id":"w","value":{"$var":"result"}}
+        ]}]));
+        assert!(validate(&saved).is_err());
+        saved["items"][0]["steps"][0]["body"][2]["id"] = json!("done");
+        validate(&saved).unwrap();
+        let engine = Engine::from_library(&snapshot(saved).unwrap(), "root", vec![]).unwrap();
+        assert_eq!(engine.run(|_| true).unwrap(), Some(json!("ok")));
     }
 
     #[test]

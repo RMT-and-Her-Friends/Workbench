@@ -217,6 +217,19 @@ fn discover(store: &Store, proxy: Proxy, request: &Request) -> Result<JoinHandle
         .map_err(|_| "无法启动模型查询。".into())
 }
 
+// Read only the bytes explicitly selected in the WebView. The converter has
+// no access to the active library, plugin registry or filesystem paths.
+fn decode_legacy(params: &Value) -> Result<Value, String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    const LIMIT: usize = 32 * 1024 * 1024;
+    let text = params["data"]
+        .as_str()
+        .filter(|s| s.len() <= LIMIT.div_ceil(3) * 4)
+        .ok_or("请选择不超过 32 MiB 的旧配置。")?;
+    let bytes = STANDARD.decode(text).map_err(|_| "旧配置数据不完整。")?;
+    rmt_legacy_import::decode(&bytes)
+}
+
 // The UI supplies an action bundle, never a destination or an executable.
 fn export_action(root: &std::path::Path, data: &Value) -> Result<Value, String> {
     use rmt_workbench::storage;
@@ -291,6 +304,7 @@ pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
     let mut reviews = HashMap::<organize::Purpose, organize::Job>::new();
     let mut macros = crate::macros::Manager::default();
     let mut discovery: Option<JoinHandle<()>> = None;
+    let mut importer: Option<JoinHandle<()>> = None;
     while let Some(raw) = macros.receive(&rx, &registry, |name, data| {
         let current = epoch.lock().unwrap().clone();
         send(&proxy, json!({"epoch":current,"event":name,"data":data}));
@@ -357,6 +371,35 @@ pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
                 ));
                 continue;
             }
+            "macro.decodeLegacy" | "macro.exportPackage" | "macro.prepareImages" => {
+                if importer.as_ref().is_some_and(|job| !job.is_finished()) {
+                    Err("正在处理宏包或旧配置，请稍后重试。".into())
+                } else {
+                    let target = proxy.clone();
+                    let data = request.params.take();
+                    let origin = request.epoch.clone();
+                    let id = request.id;
+                    let root = session.root.clone();
+                    let packages = macros.packages.clone();
+                    let method = request.method.clone();
+                    match thread::Builder::new()
+                        .name("macro-transfer".into())
+                        .spawn(move || {
+                            let result = if method == "macro.decodeLegacy" {
+                                decode_legacy(&data)
+                            } else {
+                                packages.process(&root, data, method == "macro.exportPackage")
+                            };
+                            reply(&target, &origin, id, result);
+                        }) {
+                        Ok(job) => {
+                            importer = Some(job);
+                            continue;
+                        }
+                        Err(_) => Err("无法启动宏包或旧配置处理。".into()),
+                    }
+                }
+            }
             "macro.exportAction" => export_action(&session.root, params),
             method if method.starts_with("macro.") => {
                 let target = proxy.clone();
@@ -370,10 +413,20 @@ pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
                         send(&target, json!({"epoch":origin,"event":name,"data":data}))
                     },
                 );
-                if response.is_err() && matches!(method, "macro.run" | "macro.open" | "macro.put") {
+                if response.is_err()
+                    && matches!(
+                        method,
+                        "macro.run"
+                            | "macro.open"
+                            | "macro.put"
+                            | "macro.importPackage"
+                            | "macro.restore"
+                    )
+                {
                     let text = match method {
                         "macro.run" => "宏未能启动",
-                        "macro.put" => "宏库保存失败",
+                        "macro.put" | "macro.importPackage" => "宏库保存失败",
+                        "macro.restore" => "宏库恢复失败",
                         _ => "宏库读取失败",
                     };
                     crate::journal::record(

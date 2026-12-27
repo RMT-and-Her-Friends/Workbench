@@ -78,6 +78,7 @@ fn can_replace(node: &Node, entries: &[Entry]) -> bool {
                     "control_type",
                     "parent_id",
                     "parent_name",
+                    "ancestors",
                 ])
         }
         ("rmt-input", "input", "click_window") => {
@@ -306,6 +307,30 @@ mod tests {
         let mut engine = Engine::new(&json!([{"kind":"return","id":"r"}]), vec![blocked]).unwrap();
         let repair = engine.enable_repair();
         assert!(repair.replacement("click", &target()).is_err());
+    }
+
+    #[test]
+    fn repair_accepts_visual_options_without_overriding_the_source_or_match_limit() {
+        let mut detector = input();
+        detector.spec = json!({"name":"find_color_pattern","rawName":"find_color_pattern",
+            "plugin":"rmt-vision","server":"vision","group":"vision","readOnly":true,
+            "parameters":{"type":"object"}});
+        let mut engine = Engine::new(&json!([click()]), vec![input(), detector]).unwrap();
+        let repair = engine.enable_repair();
+        let mut updated = target();
+        updated["locators"][0] = json!({"type":"color","args":{"color":"#00aabb","tolerance":12,
+            "region":{"x":2,"y":0,"width":40,"height":25}}});
+        assert!(repair.replacement("click", &updated).is_ok());
+        for (key, value) in [
+            ("max_results", json!(1)),
+            ("path", json!("C:/other.png")),
+            ("window_id", json!("unrelated")),
+            ("tolerance", json!(300)),
+        ] {
+            let mut bad = updated.clone();
+            bad["locators"][0]["args"][key] = value;
+            assert!(repair.replacement("click", &bad).is_err());
+        }
     }
 
     #[cfg(windows)]

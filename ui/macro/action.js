@@ -1,4 +1,5 @@
 import {h,icon} from '../dom.js'
+import {windowFields,windowIssue,windowLabel} from './window.js'
 import {binding,parseLiteral} from './fields.js'
 import {remap} from './action-links.js'
 
@@ -17,7 +18,7 @@ function valueIssue(input,value,bindings=false) {
     case 'boolean': return typeof value==='boolean'?'':'请选择开关状态'
     case 'choice': return input.options?.includes(value)?'':'请重新选择有效选项'
     case 'file': return typeof value==='string'&&value.trim()?'':'请填写文件路径'
-    case 'window': return record(value)&&Object.keys(value).length===1&&typeof value.$window==='string'&&value.$window.trim()?'':'请填写完整窗口标题'
+    case 'window': return record(value)&&Object.keys(value).length===1?windowIssue(value.$window):'请填写目标窗口条件'
     case 'json': return ''
     default: return '未知参数类型'
   }
@@ -108,7 +109,7 @@ function check(name,title,value,set) {
 function show(type,value) {
   if(value===undefined)return ''
   if(type==='json')return JSON.stringify(value)
-  if(type==='window'&&typeof value?.$window==='string')return value.$window
+  if(type==='window')return windowLabel(value?.$window)
   if(type==='boolean'&&typeof value==='boolean')return value?'开启':'关闭'
   return typeof value==='object'?JSON.stringify(value):String(value)
 }
@@ -116,7 +117,6 @@ function parse(type,raw) {
   if(raw==='')return {value:undefined}
   if(type==='number'||type==='json')return parseLiteral(raw,type)
   if(type==='boolean')return {value:raw==='true'}
-  if(type==='window')return {value:{$window:raw}}
   return {value:raw}
 }
 
@@ -180,6 +180,16 @@ function field({input,node,edit,pickers,list,defaults=false,presetKeys}) {
       el.setAttribute('list',list.id)
       el.placeholder='变量路径，如 参数.次数'
       el.value=reference
+    } else if(type==='window') {
+      el.placeholder=hint
+      control.replaceChildren(windowFields(fixed?.$window,selector=>{
+        fixed=selector===undefined?undefined:{$window:selector}
+        put(node,key,fixed)
+        validate(fixed)
+        edit()
+      },{control:el,pick:pickers?.pickWindow,pickRole:'action-pick',pickLabel:'选窗口'}))
+      validate(fixed)
+      return el
     } else if(choices) {
       el.add(new Option(hint,''))
       for(const value of choices)el.add(new Option(show(type,value),String(value)))
@@ -194,9 +204,9 @@ function field({input,node,edit,pickers,list,defaults=false,presetKeys}) {
       if(type==='number')el.inputMode='decimal'
       el.placeholder=hint
       el.value=draft??(fixed===null&&type!=='json'?'':show(type,fixed))
-      const picker=type==='window'?pickers?.pickWindow:type==='file'?pickers?.pickFile:null
+      const picker=type==='file'?pickers?.pickFile:null
       if(picker) {
-        const choose=button('pick',type==='window'?'选窗口':'选文件',async()=>{
+        const choose=button('pick','选文件',async()=>{
           choose.disabled=true
           try {
             const result=await picker()
@@ -295,9 +305,9 @@ function modal({id,title,item,pickers,accept,submit}) {
   save.className='primary'
   const footer=h('footer','',button('cancel','取消',close),save)
   const options={...pickers}
-  for(const key of ['pickWindow','pickFile'])if(pickers?.[key])options[key]=async()=>{
+  for(const key of ['pickWindow','pickFile'])if(pickers?.[key])options[key]=async(...args)=>{
     heading.inert=body.inert=footer.inert=true
-    try { return await pickers[key]() }
+    try { return await pickers[key](...args) }
     finally { heading.inert=body.inert=footer.inert=false }
   }
   dialog.append(heading,body,h('div','mt-approval'),error,footer)

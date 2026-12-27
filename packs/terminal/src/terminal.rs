@@ -1,14 +1,15 @@
-//! One explicitly approved Windows PowerShell invocation. The job limits the
+//! Explicitly approved program launches and PowerShell invocations. The job limits the
 //! lifetime of child processes. It does not sandbox a command's side effects.
 use base64::prelude::*;
 use rmt_local_path::{MAX_PATH, check, open_path, validate_path};
+use rmt_mcp_server::ToolError;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     env,
     ffi::{OsStr, OsString},
-    io::{self, PipeReader, Read, pipe},
+    io::{self, PipeReader, Read, Write, pipe},
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -29,7 +30,7 @@ use windows::{
                 JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
                 SetInformationJobObject,
             },
-            Pipes::PeekNamedPipe,
+            Pipes::{CreatePipe, PeekNamedPipe},
             SystemInformation::GetSystemDirectoryW,
             Threading::{
                 CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
@@ -48,21 +49,26 @@ const BAD_ARGS: &str = "工具参数格式不正确。";
 const MAX_COMMAND: usize = 4096;
 const OUTPUT_LIMIT: usize = 16 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(20);
-const READ_ERROR: &str = "无法读取 PowerShell 输出。";
+const READ_ERROR: &str = "无法读取程序输出。";
 
 pub(super) fn catalog() -> Vec<Value> {
-    vec![json!({
-        "name":"run_command", "title":"PowerShell", "group":"terminal",
-        "description":"每次须经用户确认。以当前用户权限在指定本机绝对目录执行一条非交互 Windows PowerShell 命令。命令可更改系统，停止无法撤销已生效的操作。限时 20 秒，stdout 和 stderr 各返回前 16 KiB，检查 exit_code 和 truncated。",
-        "approval":true, "confirm":"once",
-        "parameters":{
-            "type":"object", "additionalProperties":false, "required":["cwd","command"],
-            "properties":{
-                "cwd":{"type":"string","minLength":1,"maxLength":MAX_PATH},
-                "command":{"type":"string","minLength":1,"maxLength":MAX_COMMAND}
+    let mut tools = vec![
+        json!({
+            "name":"run_command","risk":"openWrite", "title":"PowerShell", "group":"terminal",
+            "description":"每次须经用户确认。以当前用户权限在指定本机绝对目录执行一条非交互 Windows PowerShell 命令。命令可更改系统，停止无法撤销已生效的操作。限时 20 秒，stdout 和 stderr 各返回前 16 KiB，检查 exit_code 和 truncated。",
+            "approval":true, "confirm":"once",
+            "parameters":{
+                "type":"object", "additionalProperties":false, "required":["cwd","command"],
+                "properties":{
+                    "cwd":{"type":"string","minLength":1,"maxLength":MAX_PATH},
+                    "command":{"type":"string","minLength":1,"maxLength":MAX_COMMAND}
+                }
             }
-        }
-    })]
+        }),
+        super::program::spec(),
+    ];
+    tools.extend(super::process::catalog());
+    tools
 }
 
 #[derive(Deserialize)]
@@ -108,60 +114,82 @@ pub(super) fn execute(
     name: &str,
     arguments: &str,
     cancelled: &AtomicBool,
-) -> Result<Value, String> {
+) -> Result<Value, ToolError> {
     check(cancelled)?;
-    prepare(name, arguments)?.execute(cancelled)
+    match name {
+        "run_command" => prepare(name, arguments)?.execute(cancelled),
+        "run_program" => super::program::execute(arguments, cancelled),
+        _ => super::process::execute(name, arguments, cancelled).map_err(Into::into),
+    }
 }
 
 impl Action {
-    fn execute(&self, cancelled: &AtomicBool) -> Result<Value, String> {
+    fn execute(&self, cancelled: &AtomicBool) -> Result<Value, ToolError> {
         check(cancelled)?;
         let _parents = open_path(Path::new(&self.cwd), true, cancelled)?;
-        let deadline = Instant::now() + TIMEOUT;
-        let check_time = || -> Result<(), String> {
-            check(cancelled)?;
-            if Instant::now() >= deadline {
-                return Err("命令运行超过 20 秒，已停止进程树。已产生的更改无法撤销。".into());
-            }
-            Ok(())
-        };
-        let job = new_job().map_err(|_| "无法创建受控进程，未执行命令。")?;
-        check_time()?;
-        let (process, out, err) =
-            spawn(&job, self).map_err(|e| format!("无法启动系统 PowerShell：{e}"))?;
-        let mut stdout = Output::default();
-        let mut stderr = Output::default();
-        let mut drain = || -> Result<bool, String> {
-            check_time()?;
-            // Always give both pipes a turn. A busy stdout must never block stderr.
-            let a = stdout.poll(&out).map_err(|_| READ_ERROR)?;
-            let b = stderr.poll(&err).map_err(|_| READ_ERROR)?;
-            Ok(a || b)
-        };
-        loop {
-            let busy = drain()?;
-            // SAFETY: process owns a live process handle until this function returns.
-            match unsafe { WaitForSingleObject(raw(&process), if busy { 0 } else { 15 }) } {
-                WAIT_OBJECT_0 => break,
-                WAIT_TIMEOUT => continue,
-                _ => return Err("无法等待命令结束，已停止进程树。".into()),
-            }
+        let exe = system_dir()
+            .map_err(|_| "无法获取系统目录。")?
+            .join(r"WindowsPowerShell\v1.0\powershell.exe");
+        let line = command_line(exe.as_os_str(), &self.command);
+        run(&exe, line, &self.cwd, "", cancelled).map(|(_, value)| value)
+    }
+}
+
+pub(super) fn run(
+    exe: &Path,
+    line: Vec<u16>,
+    cwd: &str,
+    stdin: &str,
+    cancelled: &AtomicBool,
+) -> Result<(u32, Value), ToolError> {
+    let deadline = Instant::now() + TIMEOUT;
+    let check_time = || -> Result<(), ToolError> {
+        check(cancelled)?;
+        if Instant::now() >= deadline {
+            return Err(ToolError::Timeout(
+                "命令运行超过 20 秒，已停止进程树。已产生的更改无法撤销。".into(),
+            ));
         }
-        // PowerShell can exit while a child still owns one of the pipes. Closing
-        // the job first prevents detached children or an unbounded wait for EOF.
-        drop(job);
-        while drain()? {}
-        let mut code = 0;
-        // SAFETY: the process has signalled and code is writable.
-        unsafe { GetExitCodeProcess(raw(&process), &mut code) }
-            .map_err(|_| "无法读取命令退出码。")?;
-        Ok(json!({
+        Ok(())
+    };
+    let job = new_job().map_err(|_| "无法创建受控进程，未执行命令。")?;
+    check_time()?;
+    let (process, pid, out, err) =
+        spawn(&job, exe, line, cwd, stdin).map_err(|e| format!("无法启动程序：{e}"))?;
+    let mut stdout = Output::default();
+    let mut stderr = Output::default();
+    let mut drain = || -> Result<bool, ToolError> {
+        check_time()?;
+        // Always give both pipes a turn. A busy stdout must never block stderr.
+        let a = stdout.poll(&out).map_err(|_| READ_ERROR)?;
+        let b = stderr.poll(&err).map_err(|_| READ_ERROR)?;
+        Ok(a || b)
+    };
+    loop {
+        let busy = drain()?;
+        // SAFETY: process owns a live process handle until this function returns.
+        match unsafe { WaitForSingleObject(raw(&process), if busy { 0 } else { 15 }) } {
+            WAIT_OBJECT_0 => break,
+            WAIT_TIMEOUT => continue,
+            _ => return Err("无法等待命令结束，已停止进程树。".into()),
+        }
+    }
+    // PowerShell can exit while a child still owns one of the pipes. Closing
+    // the job first prevents detached children or an unbounded wait for EOF.
+    drop(job);
+    while drain()? {}
+    let mut code = 0;
+    // SAFETY: the process has signalled and code is writable.
+    unsafe { GetExitCodeProcess(raw(&process), &mut code) }.map_err(|_| "无法读取命令退出码。")?;
+    Ok((
+        pid,
+        json!({
             "exit_code":code,
             "stdout":stdout.text(), "stderr":stderr.text(),
             "stdout_bytes":stdout.total, "stderr_bytes":stderr.total,
             "truncated":stdout.total > OUTPUT_LIMIT as u64 || stderr.total > OUTPUT_LIMIT as u64,
-        }))
-    }
+        }),
+    ))
 }
 
 #[derive(Default)]
@@ -317,16 +345,63 @@ impl Drop for Attributes {
     }
 }
 
-fn spawn(job: &OwnedHandle, action: &Action) -> io::Result<(OwnedHandle, PipeReader, PipeReader)> {
-    let system = system_dir()?;
-    let exe = system.join(r"WindowsPowerShell\v1.0\powershell.exe");
-    let mut line = command_line(exe.as_os_str(), &action.command);
+pub(super) fn launch(exe: &Path, mut line: Vec<u16>, cwd: &str) -> io::Result<u32> {
     let program: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
-    let cwd: Vec<u16> = action.cwd.encode_utf16().chain([0]).collect();
+    let cwd: Vec<u16> = cwd.encode_utf16().chain([0]).collect();
+    let env = environment(&system_dir()?)?;
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut info = PROCESS_INFORMATION::default();
+    // No shell, inherited plugin handles or inherited plugin environment.
+    unsafe {
+        CreateProcessW(
+            PCWSTR(program.as_ptr()),
+            Some(PWSTR(line.as_mut_ptr())),
+            None,
+            None,
+            false,
+            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            Some(env.as_ptr().cast()),
+            PCWSTR(cwd.as_ptr()),
+            &startup,
+            &mut info,
+        )?;
+        drop(OwnedHandle::from_raw_handle(info.hThread.0));
+        drop(OwnedHandle::from_raw_handle(info.hProcess.0));
+    }
+    Ok(info.dwProcessId)
+}
+
+fn stdin_pipe(text: &str) -> io::Result<OwnedHandle> {
+    let (mut read, mut write) = (HANDLE::default(), HANDLE::default());
+    // Reserve room for the bounded input before spawning, then close the
+    // writer. A child that never reads stdin cannot block cancellation.
+    let (reader, mut writer) = unsafe {
+        CreatePipe(&mut read, &mut write, None, 8192)?;
+        (
+            OwnedHandle::from_raw_handle(read.0),
+            std::fs::File::from_raw_handle(write.0),
+        )
+    };
+    writer.write_all(text.as_bytes())?;
+    Ok(reader)
+}
+
+fn spawn(
+    job: &OwnedHandle,
+    exe: &Path,
+    mut line: Vec<u16>,
+    cwd: &str,
+    stdin: &str,
+) -> io::Result<(OwnedHandle, u32, PipeReader, PipeReader)> {
+    let system = system_dir()?;
+    let program: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+    let cwd: Vec<u16> = cwd.encode_utf16().chain([0]).collect();
     let env = environment(&system)?;
 
-    let (input, stdin_writer) = pipe()?;
-    drop(stdin_writer); // immediate EOF for every attempt to read input
+    let input = stdin_pipe(stdin)?;
     let (out, stdout_writer) = pipe()?;
     let (err, stderr_writer) = pipe()?;
     let inherited = [raw(&input), raw(&stdout_writer), raw(&stderr_writer)];
@@ -395,7 +470,12 @@ fn spawn(job: &OwnedHandle, action: &Action) -> io::Result<(OwnedHandle, PipeRea
         )?;
         // Windows transferred both handles. We only need the process handle.
         drop(OwnedHandle::from_raw_handle(info.hThread.0));
-        Ok((OwnedHandle::from_raw_handle(info.hProcess.0), out, err))
+        Ok((
+            OwnedHandle::from_raw_handle(info.hProcess.0),
+            info.dwProcessId,
+            out,
+            err,
+        ))
     }
 }
 
@@ -420,7 +500,7 @@ mod tests {
         assert_eq!(action.command, script);
         assert_eq!(
             action.execute(&AtomicBool::new(true)).unwrap_err(),
-            "已取消"
+            ToolError::Failure("已取消".into())
         );
         let spec = &catalog()[0];
         assert_eq!(spec["approval"], true);
@@ -495,7 +575,10 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(200));
                 cancel.store(true, std::sync::atomic::Ordering::Release);
             });
-            assert_eq!(action.execute(&cancel).unwrap_err(), "已取消");
+            assert_eq!(
+                action.execute(&cancel).unwrap_err(),
+                ToolError::Failure("已取消".into())
+            );
         });
         assert!(start.elapsed() < Duration::from_secs(5));
     }

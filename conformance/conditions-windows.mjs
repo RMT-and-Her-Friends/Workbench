@@ -126,6 +126,19 @@ async function waiting(){
   assert.deepEqual(timeout.values,[238])
   console.log('PASS repeated misses execute only the timeout calculation')
 
+  await run()
+  await wait('sample.probes[0]===false')
+  await click(role('macro-run-pause'))
+  await wait(status+'.dataset.state==="paused"')
+  const ordinaryCount=await ui('sample.probes.length')
+  await display(hit)
+  await sleep(1800)
+  assert.equal(await ui('sample.probes.length'),ordinaryCount)
+  await click(role('macro-run-resume'))
+  assert.deepEqual((await finish()).values,[391])
+  console.log('PASS ordinary pause freezes the condition deadline without enabling debugging')
+
+  await display(miss)
   await ui('window.sample={probes:[],values:[]};true')
   await click(role('macro-debug'))
   await click(role('macro-debug-continue'))
@@ -180,10 +193,48 @@ async function looping(){
   console.log('PASS condition loop breaks on the first match and returns text without another probe')
 }
 
+async function combined(){
+  await display(hit)
+  await click(role('macro-new'))
+  await add('find_combination')
+  await fill(param('path'),frame)
+  const editor='.mf-row-editor '
+  async function row(type,key,value){
+    await fill(role('row-type'),type)
+    await click(role('row-add'))
+    if(key)await fill(editor+param(key),value)
+    await click(role('row-apply'))
+    await wait('!'+el(role('row-apply')))
+  }
+  await row('image','template_path',template)
+  await row('color')
+  await row('text','text','示例')
+  const values=()=>ui('JSON.parse('+el(param('targets'))+'.value)')
+  assert.deepEqual((await values()).map(t=>t.type),['image','color','text'])
+  await click('.mf-row:last-child '+role('row-remove'))
+  await row('color','points',JSON.stringify([{dx:0,dy:0,color:'#0000FF'}]))
+  await fill(param('minimum'),'2')
+  await fill(role('macro-variable'),'搜索')
+  await add('return')
+  await fill(role('return-value'),JSON.stringify(['搜索.found','搜索.count','搜索.targets.0.matches.0.center_x','搜索.targets.1.found','搜索.targets.2.found'].map($var=>({$var}))))
+  await ui("import('./protocol.js').then(({runtimeEvents})=>runtimeEvents.addEventListener('macro.done',({detail})=>{window.combo=detail.returnValue}))")
+  for(const threshold of [2,3]){
+    await fill(param('minimum'),String(threshold))
+    await ui('window.combo=null;true')
+    await run()
+    await wait(el('.mc-prompt pre')+'?.textContent.includes("搜索目标")')
+    await click(role('macro-once'))
+    await finish()
+    assert.deepEqual(JSON.parse(await wait('window.combo')),[threshold===2,2,6,true,false])
+  }
+  console.log('PASS mixed target editor, count target hits, threshold and coordinate bindings')
+}
+
 try{
   await prepare()
   await waiting()
   await looping()
+  await combined()
 }catch(error){
   if(app)console.error(await ui(`({sample:window.sample,status:${status}?.textContent,
     toast:document.querySelector('.toast')?.textContent,prompt:document.querySelector('.mc-prompt')?.textContent})`).catch(()=>null))

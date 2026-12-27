@@ -1,4 +1,8 @@
-//! Window management and client-only capture. Input is served by rmt-input.
+//! Window management, capture and clipboard. Input is served by rmt-input.
+mod clipboard;
+mod management;
+mod screenshot;
+
 use base64::prelude::*;
 use rmt_window::{UNPAINTED_BGRA, capture, list_spec, list_windows, with_target};
 use serde::Deserialize;
@@ -18,32 +22,52 @@ fn check(cancelled: &AtomicBool) -> Result<(), String> {
     }
 }
 
+fn tool(
+    name: &str,
+    risk: &str,
+    title: &str,
+    description: &str,
+    inputs: Value,
+    outputs: Value,
+) -> Value {
+    let schema = |fields: Value| {
+        let keys: Vec<_> = fields.as_object().unwrap().keys().collect();
+        json!({"type":"object","properties":fields,"required":keys,"additionalProperties":false})
+    };
+    json!({"name":name,"risk":risk,"title":title,"description":description,"group":"desktop",
+        "approval":true,"confirm":"once","parameters":schema(inputs),"outputSchema":schema(outputs)})
+}
+
 pub(super) fn catalog() -> Vec<Value> {
     let mut specs = vec![list_spec()];
     specs.extend([
         (
             "focus_window",
+            "localWrite",
             "激活窗口",
             "将指定应用窗口恢复并切换到前台。",
         ),
         (
             "capture_window",
+            "localRead",
             "截取窗口",
             "截取指定窗口的客户区并把 PNG 图像发送给模型。最小化时需先激活。",
         ),
         (
             "get_pixel_color",
+            "localRead",
             "窗口取色",
             "在本机读取指定窗口客户区像素的颜色。左上角为 (0,0)，仅返回坐标和 #RRGGBB 颜色。",
         ),
         (
             "find_color",
+            "localRead",
             "窗口找色",
             "在本机从上到下逐行从左到右查找颜色。容差为每个 RGB 分量允许的最大差值。只返回首个匹配位置及实际颜色或未找到。",
         ),
     ]
     .into_iter()
-    .map(|(name, title, description)| {
+    .map(|(name, risk, title, description)| {
         let mut fields = json!({"window_id":{"type":"string","description":"最近一次 list_windows 返回的窗口编号"}});
         if name=="get_pixel_color" {
             for field in ["x", "y"] {
@@ -55,11 +79,14 @@ pub(super) fn catalog() -> Vec<Value> {
             fields["tolerance"] = json!({"type":"integer","minimum":0,"maximum":255});
         }
         let required: Vec<_> = fields.as_object().unwrap().keys().collect();
-        json!({"name":name,"title":title,"description":description,"group":"desktop",
+        json!({"name":name,"risk":risk,"title":title,"description":description,"group":"desktop",
             "approval":true,"confirm":"once","parameters":{"type":"object","properties":fields,
             "required":required,"additionalProperties":false}})
     })
     );
+    specs.extend(management::catalog());
+    specs.extend(clipboard::catalog());
+    specs.push(screenshot::spec());
     specs
 }
 #[derive(Deserialize)]
@@ -88,11 +115,18 @@ pub(super) fn execute(
     cancelled: &AtomicBool,
 ) -> Result<Value, String> {
     check(cancelled)?;
-    if arguments.len() > 16 * 1024 || !arguments.trim_start().starts_with('{') {
+    // Allow the complete JSON envelope even for 4096 escaped control characters.
+    let limit = if name == "write_clipboard" {
+        32 * 1024
+    } else {
+        16 * 1024
+    };
+    if arguments.len() > limit || !arguments.trim_start().starts_with('{') {
         return Err(BAD_ARGS.into());
     }
     match name {
         "list_windows" => list_windows(arguments, cancelled),
+        "export_screenshot" => screenshot::execute(arguments, cancelled),
         "focus_window" | "capture_window" => {
             let WindowArgs { window_id } = serde_json::from_str(arguments).map_err(|_| BAD_ARGS)?;
             with_target(&window_id, cancelled, |t| {
@@ -168,7 +202,10 @@ pub(super) fn execute(
                 })
             })
         }
-        _ => Err(BAD_ARGS.into()),
+        "clipboard_has_text" | "read_clipboard" | "write_clipboard" | "clear_clipboard" => {
+            clipboard::execute(name, arguments, cancelled)
+        }
+        _ => management::execute(name, arguments, cancelled),
     }
 }
 
@@ -211,17 +248,30 @@ mod tests {
     #[test]
     fn every_action_needs_individual_confirmation() {
         let entries = catalog();
-        assert_eq!(entries.len(), 5);
+        let metadata: Value = serde_json::from_str(include_str!("../macro.json")).unwrap();
+        let actions = metadata["tools"].as_object().unwrap();
+        assert_eq!(entries.len(), actions.len() + 1);
         for spec in entries {
+            let name = spec["name"].as_str().unwrap();
+            if name != "list_windows" {
+                let action = &actions[&format!("desktop/{name}")];
+                assert_eq!(action["macro"], true);
+                if let Some(field) = action["condition"]["field"].as_str()
+                    && name != "find_color"
+                {
+                    assert_eq!(spec["outputSchema"]["properties"][field]["type"], "boolean");
+                    assert_eq!(action["trigger"]["mode"], "poll");
+                }
+            }
+            assert_eq!(
+                execute(name, "{}", &AtomicBool::new(true)).unwrap_err(),
+                "已取消"
+            );
             assert_eq!(spec["group"], "desktop");
             assert_eq!(spec["approval"], true);
             assert_eq!(spec["confirm"], "once");
             assert_eq!(spec["parameters"]["additionalProperties"], false);
         }
-        assert_eq!(
-            execute("list_windows", "{}", &AtomicBool::new(true)).unwrap_err(),
-            "已取消"
-        );
     }
 
     #[test]

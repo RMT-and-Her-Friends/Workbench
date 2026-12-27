@@ -2,13 +2,13 @@ import {h,icon} from '../dom.js'
 import {role,notify} from '../ai/controls.js'
 import {button} from './steps.js'
 
-const labels={running:'运行中',checking:'确认运行状态中',approval:'待确认',paused:'已暂停',stopping:'停止中',success:'已完成',error:'失败',stopped:'已停止'}
+const labels={running:'运行中',checking:'确认运行状态中',approval:'待确认',pausing:'暂停中',paused:'已暂停',stopping:'停止中',success:'已完成',error:'失败',stopped:'已停止'}
 const historyLimit=50
 function stateOf(job){
   if(job.stopping)return 'stopping'
   if(job.approval)return 'approval'
   if(job.checking)return 'checking'
-  return job.repair||job.debug?.state==='paused'?'paused':'running'
+  return job.repair||job.debug?.state==='paused'?'paused':job.pauseState||'running'
 }
 function describe(job){
   const {id,parentId,parentName,detached,saveAs}=job
@@ -47,13 +47,14 @@ function row({id,name,kind,parentId,parentName,detached,saveAs},state){
 }
 function finishedRow(record,openLog){
   const el=row(record,record.state)
+  if(record.timedOut)el.querySelector('.task-state').textContent='运行超时'
   const elapsed=record.ms!=null?' · '+record.ms+' ms':''
   el.firstChild.append(h('small','',record.time+elapsed),button('task-journal','日志',()=>openLog(record.traceId),'journal'))
   if(record.result)el.append(h('pre','',record.result))
   return el
 }
 
-export function taskPanel({allJobs,stop,stopAll,consent,journal}){
+export function taskPanel({allJobs,pause,stop,stopAll,consent,journal}){
   const open=role('macro-tasks'),panel=role('macro-task-panel')
   const summary=panel.querySelector('[role=status]'),warning=panel.querySelector('[role=alert]')
   const active=panel.querySelector('.task-active'),history=panel.querySelector('.task-history')
@@ -69,6 +70,13 @@ export function taskPanel({allJobs,stop,stopAll,consent,journal}){
       return
     }
     const state=stateOf(job),el=row(describe(job),state)
+    if(!job.debug&&!job.repair){
+      const resume=!!job.pauseState
+      const toggle=button(resume?'task-resume':'task-pause',resume?'继续':'暂停',()=>pause(job,!resume),resume?'play':'pause')
+      toggle.title=resume?'继续运行或撤回暂停请求':'只暂停本任务。正在执行的工具将先完成当前调用，最长运行时间继续计时。'
+      toggle.disabled=!job.started||!!job.stopping||!!job.pausePending
+      el.firstChild.append(toggle)
+    }
     const cancel=button('task-stop','停止',()=>stop(job),'stop')
     cancel.disabled=job.stopping
     el.firstChild.append(cancel)
@@ -90,9 +98,9 @@ export function taskPanel({allJobs,stop,stopAll,consent,journal}){
     for(const job of changed)render(job)
   }
   // Retain only a result summary, never the run's library, step log or permissions.
-  function finish(job,{error,ms,returned,returnValue}){
+  function finish(job,{error,ms,returned,returnValue,timedOut}){
     const result=job.state==='error'?error:returned?'返回值　'+returnValue:''
-    const record={...describe(job),state:job.state,result,ms,time:new Date().toLocaleTimeString('zh-CN')}
+    const record={...describe(job),state:job.state,result,ms,timedOut,time:new Date().toLocaleTimeString('zh-CN')}
     recent.unshift(record)
     if(recent.length>historyLimit)recent.pop()
     if(!panel.open)return

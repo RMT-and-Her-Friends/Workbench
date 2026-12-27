@@ -55,7 +55,7 @@ pub(super) fn visit<'a>(
         each(
             node,
             depth,
-            repeated || matches!(node.action, Action::Flow(_)),
+            repeated || matches!(node.action, Action::Flow(_) | Action::While { .. }),
         );
         match &node.action {
             Action::Try(handler) => {
@@ -69,6 +69,7 @@ pub(super) fn visit<'a>(
                 visit(then, depth + 1, repeated, each);
                 visit(otherwise, depth + 1, repeated, each);
             }
+            Action::While { body, .. } => visit(body, depth + 1, true, each),
             Action::Flow(flow) => {
                 for branch in flow.branches.values() {
                     visit(branch, depth + 1, true, each);

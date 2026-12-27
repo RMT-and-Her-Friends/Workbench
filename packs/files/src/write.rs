@@ -1,6 +1,6 @@
 //! Create without overwriting and publish exact edits from a staged file.
 use crate::{MAX_TEXT, TOO_LONG, identity, read::read_text};
-use rmt_local_path::{ACCESS, BAD_PATH, check, open_path, ordinary, validate_path};
+use rmt_local_path::{ACCESS, BAD_PATH, check, open_path, ordinary, validate_mutation};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
@@ -14,60 +14,16 @@ const CREATE_ERROR: &str = "无法新建文件。请确认目录可写且目标�
 const WRITE_ERROR: &str = "无法保存文件，请检查权限和可用空间。";
 
 pub(super) fn validate_destination(path: &str) -> Result<(), String> {
-    validate_path(path, false)?;
-    let lower = path.replace('\\', "/").to_ascii_lowercase();
-    let (parent, name) = lower.rsplit_once('/').ok_or(BAD_PATH)?;
-    let extension = name.rsplit_once('.').map(|(_, ext)| ext);
+    validate_mutation(path)?;
     if !matches!(
-        extension,
+        Path::new(path)
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
         Some("txt" | "md" | "markdown" | "rst" | "log" | "csv" | "tsv" | "json" | "jsonl")
     ) {
         return Err("仅能写入 txt、md、markdown、rst、log、csv、tsv、json、jsonl 文件。".into());
-    }
-    if !parent.contains('/')
-        || parent.split('/').any(|part| {
-            matches!(
-                part,
-                "windows"
-                    | "program files"
-                    | "program files (x86)"
-                    | "programdata"
-                    | "startup"
-                    | "启动"
-                    | "start menu"
-                    | "launchagents"
-                    | "launchdaemons"
-                    | "startupitems"
-                    | "node_modules"
-                    | "webview"
-            )
-        })
-        || lower
-            .match_indices("/appdata/")
-            .any(|(i, _)| !lower[i..].starts_with("/appdata/local/temp/"))
-        || matches!(
-            name,
-            "manifest.json"
-                | "package.json"
-                | "package-lock.json"
-                | "composer.json"
-                | "settings.json"
-                | "tasks.json"
-                | "launch.json"
-                | "config.json"
-                | "extensions.json"
-                | "tsconfig.json"
-        )
-    {
-        return Err(BAD_PATH.into());
-    }
-    #[cfg(unix)]
-    if matches!(
-        lower.split('/').nth(1),
-        Some("bin" | "sbin" | "lib" | "etc" | "usr" | "boot" | "system")
-    ) || lower.starts_with("/private/etc/")
-    {
-        return Err(BAD_PATH.into());
     }
     Ok(())
 }
@@ -89,12 +45,31 @@ pub(super) fn edit(
     new: &str,
     cancelled: &AtomicBool,
 ) -> Result<Value, String> {
+    let bytes = update(path, cancelled, |before| replace_unique(before, old, new))?;
+    Ok(json!({"replacements":1,"bytes":bytes}))
+}
+
+pub(super) fn append(path: &Path, text: &str, cancelled: &AtomicBool) -> Result<Value, String> {
+    let bytes = update(path, cancelled, |before| {
+        if before.len() + text.len() > MAX_TEXT {
+            return Err(TOO_LONG.into());
+        }
+        Ok(format!("{before}{text}"))
+    })?;
+    Ok(json!({"appended":text.len(),"bytes":bytes}))
+}
+
+fn update(
+    path: &Path,
+    cancelled: &AtomicBool,
+    change: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<usize, String> {
     let mut handles = open_path(path, false, cancelled)?;
     let mut source = lock_source(path, handles.pop().ok_or(ACCESS)?)?;
     let before = read_text(&source, cancelled)?;
-    let after = replace_unique(&before, old, new)?;
+    let after = change(&before)?;
     save(path, &after, Some((&mut source, &before)), cancelled)?;
-    Ok(json!({"replacements":1,"bytes":after.len()}))
+    Ok(after.len())
 }
 
 fn replace_unique(text: &str, old: &str, new: &str) -> Result<String, String> {

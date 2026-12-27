@@ -81,4 +81,84 @@ test('linked undo waits for intervening edits and resolves restored nested field
   assert.deepEqual(steps.map(s=>s.args.nested[0]),['旧值旧','旧值旧'])
   assert.equal(history.linkedAt(b,'redo',library.items),change)
   assert.throws(()=>history.linkedAt(b,'redo',[b]),/已移除/)
+  assert.equal(history.can(b,'redo'),false)
 })
+
+for(const reason of ['delete','synchronize','trim','linked trim']){
+  test('losing one replacement owner prunes dependent undo but preserves later edits: '+reason,()=>{
+    const {library,steps,rows}=fixture(),[a,b]=library.items
+    const history=stepHistory()
+    library.items.forEach(history.watch)
+    steps[0].disabled=true
+    history.record(a)
+    const change=replacementChange(rows,'新')
+    prepareReplacement(library,change).apply()
+    history.commitLinked(change)
+    steps[0].note='后续编辑'
+    history.record(a)
+    assert.ok(history.hasLinked(b))
+    if(reason==='delete'){
+      library.items.pop()
+      history.forget(b)
+    }else if(reason==='synchronize'){
+      steps[1].args={迁移:1}
+      history.synchronize(b)
+    }else{
+      for(let i=1;i<=99;i++){
+        steps[1].note=String(i)
+        history.record(b)
+      }
+      assert.ok(history.hasLinked(a))
+      steps[1].note='100'
+      if(reason==='trim')history.record(b)
+      else history.commitLinked({owners:[b]})
+      assert.ok(history.can(b,'undo'))
+    }
+    assert.equal(history.hasLinked(a),false)
+    assert.equal(history.hasLinked(b),false)
+    history.move(a,'undo')
+    assert.equal(steps[0].note,'新')
+    assert.equal(steps[0].disabled,true)
+    assert.equal(history.can(a,'undo'),false)
+    history.move(a,'redo')
+    assert.equal(steps[0].note,'后续编辑')
+  })
+}
+
+for(const reason of ['delete','edit','linked edit']){
+  test('branching after a replacement preserves only reachable redo snapshots: '+reason,()=>{
+    const {library,steps}=fixture(),[a,b]=library.items
+    const history=stepHistory()
+    library.items.forEach(history.watch)
+    steps[0].disabled=true
+    history.record(a)
+    const rows=replacementRows(library.items,'旧').map(row=>({row,matches:row.matches}))
+    const change=replacementChange(rows,'新')
+    prepareReplacement(library,change).apply()
+    history.commitLinked(change)
+    steps[0].note='后续编辑'
+    history.record(a)
+    history.move(a,'undo')
+    prepareReplacement(library,change,'undo').apply()
+    history.commitLinked(change,'undo')
+    history.move(a,'undo')
+    assert.ok(history.hasLinked(b))
+    assert.throws(()=>history.linkedAt(b,'redo',library.items),/甲.*历史/)
+    if(reason==='delete'){
+      library.items.pop()
+      history.forget(b)
+    }else{
+      steps[1].note='新分支'
+      if(reason==='edit')history.record(b)
+      else history.commitLinked({owners:[b]})
+      assert.ok(history.can(b,'undo'))
+    }
+    assert.ok(history.can(a,'redo'))
+    history.move(a,'redo')
+    assert.equal(steps[0].disabled,true)
+    assert.equal(steps[0].note,'旧')
+    assert.equal(history.can(a,'redo'),false)
+    assert.equal(history.can(b,'redo'),false)
+    assert.equal(history.hasLinked(a),false)
+  })
+}

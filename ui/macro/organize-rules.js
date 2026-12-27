@@ -2,7 +2,7 @@
 // ID only, so an organizer never gets to supply a tool, argument or branch.
 const identity=s=>JSON.stringify([s.plugin,s.server,s.rawName])
 const gap=(row,timing)=>timing==='keep'?row.gapMs:timing==='ignore'?0:timing
-const target=step=>step.args.window_id?.$window
+const target=step=>JSON.stringify(step.args.window_id?.$window)
 const literal=step=>step.server==='uia'&&step.rawName==='set_control_value'?'value':
   step.server==='input'&&step.rawName==='type_text'?'text':null
 const detector=s=>s?.readOnly===true&&s.macro?.trigger?.mode==='poll'&&s.macro.condition&&!s.flow&&s.confirm!=='question'

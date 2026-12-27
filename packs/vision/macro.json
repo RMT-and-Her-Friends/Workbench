@@ -1,5 +1,17 @@
 {
   "tools": {
+    "vision/find_combination": {
+      "macro": true,
+      "category": "图像识别",
+      "icon": "image-search",
+      "editors": {
+        "window_id": "window-picker",
+        "path": "image-picker",
+        "targets": "rows"
+      },
+      "trigger": { "mode": "poll", "interval": 500, "edge": "rising" },
+      "condition": { "field": "found", "equals": true }
+    },
     "vision/find_image": {
       "macro": true,
       "category": "图像识别",
@@ -14,6 +26,18 @@
         "field": "found",
         "equals": true
       }
+    },
+    "vision/find_scaled_image": {
+      "macro": true,
+      "category": "图像识别",
+      "icon": "image-search",
+      "editors": {
+        "window_id": "window-picker",
+        "path": "image-picker",
+        "template_path": "image-picker"
+      },
+      "trigger": { "mode": "poll", "interval": 500, "edge": "rising" },
+      "condition": { "field": "found", "equals": true }
     },
     "vision/find_images": {
       "macro": true,

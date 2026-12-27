@@ -95,7 +95,7 @@ function index(items,visit){
       let reaches=!['break','continue','return'].includes(node.kind)
       if(node.kind==='inline')frame(ctx.item,ctx.ownerId,site)
       else if(node.kind==='group')reaches=run(node.body,env,ctx,order+'.A',site.disabled)
-      else if(['if','try','flow'].includes(node.kind)){
+      else if(['if','while','try','flow'].includes(node.kind)){
         const paths=new Map()
         for(const [j,[key,list]] of Object.entries(branches(node)).entries()){
           const branch=order+'.'+(j<26?String.fromCharCode(65+j):(j+1)+'.')
@@ -124,8 +124,8 @@ function index(items,visit){
   return links
 }
 
-export function variableLinks(items){
-  return [...index(items).values()]
+export function variableLinks(items,visit){
+  return [...index(items,visit).values()]
 }
 
 export function renameVariable(items,link,newName,{restore=false}={}){

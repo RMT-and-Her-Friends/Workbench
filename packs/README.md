@@ -1,32 +1,78 @@
 # 若梦兔预装插件与 MCP 工具包
 
-Windows 整包在工作台程序旁的 `plugins\` 下预装九个独立插件。每个目录都是 [Agent Plugins 1.1.0](https://agent-plugins.org/specification) 格式，包含根目录的 `plugin.json`、`mcp.json` 和 `bin\` 下的服务程序。预装服务默认启用，可从「工具」右侧箭头打开「插件」管理。其他支持 MCP stdio 的客户端也能直接启动这些程序，无需运行若梦兔或安装专用 SDK。
+Windows 整包在工作台程序旁的 `plugins\` 下预装 12 个独立插件。每个目录都是 [Agent Plugins 1.1.0](https://agent-plugins.org/specification) 格式，包含根目录的 `plugin.json`、`mcp.json` 和 `bin\` 下的服务程序。预装服务默认启用，可从「工具」右侧箭头打开「插件」管理。其他支持 MCP stdio 的客户端也能直接启动这些程序，无需运行若梦兔或安装专用 SDK。
 
 | 插件内的程序（位于 `bin\`） | 提供的工具 |
 | --- | --- |
-| `rmt-basic.exe` | 计算、本机时间、等待，以及次数循环、条件循环和等待条件三个宏流程 |
+| `rmt-basic.exe` | 四则运算、变量计算、本机时间、时间戳转换、日期格式化、时间加减与时间差、短等待、随机整数和随机间隔。宏流程包括次数循环、条件循环、等待条件、等待时长和等待到指定时间 |
+| `rmt-data.exe` | 文本分割、提取、替换、拼接、转换及文本转数字，数组编辑、取值、查找和长度，JSON 解析与生成，以及遍历数组宏流程 |
 | `rmt-conversation.exe` | 校验并返回计划、问题与选项 |
-| `rmt-files.exe` | 列目录、读写文本、精确替换、搜索、查看图片 |
-| `rmt-terminal.exe` | 在 Windows PowerShell 中执行命令 |
-| `rmt-desktop.exe` | 窗口列表、激活、截图、取色、找色 |
-| `rmt-input.exe` | 点击、按键、组合键、输入文字、移动、滚轮、拖动、键鼠序列、屏幕鼠标 |
-| `rmt-vision.exe` | 模板找图、单帧多模板查找、多点找色 |
+| `rmt-http.exe` | 发送 HTTP 或 HTTPS 请求，返回状态码和文本 |
+| `rmt-interaction.exe` | Windows 用户输入、文件和目录选择、临时通知，工作台仅在宏中提供 |
+| `rmt-files.exe` | 查询文件或目录、列目录、读写和追加文本、精确替换、搜索、查看图片、新建目录、复制、移动、重命名和移入 Windows 回收站 |
+| `rmt-terminal.exe` | Windows PowerShell 命令、直接运行本机 .exe、进程检测与查询、请求关闭程序 |
+| `rmt-desktop.exe` | 窗口列表、存在检查、信息查询、激活、移动、调整大小、最小化、最大化、还原、置顶、请求关闭、截图与导出、取色、找色，以及系统剪贴板的文本格式检查、文本读写和清空 |
+| `rmt-input.exe` | 点击、按键、按键状态、组合键、输入文字、移动、滚轮、拖动、键鼠序列、屏幕鼠标 |
+| `rmt-vision.exe` | 模板找图、单帧多模板查找、多点找色、图片与颜色及文字的组合搜索 |
 | `rmt-ocr.exe` | 可用语言、文字识别、文字查找 |
-| `rmt-uia.exe` | Windows 控件树、状态查询、直接调用、填写文本 |
+| `rmt-uia.exe` | Windows 控件树、状态查询、直接调用、读写文本、勾选和选择 |
 
 独立使用时，每个涉及窗口的包都提供 `list_windows`，请从本包获取窗口编号。工作台会将这五个入口合并，在同一对话中复用编号。
+
+### 预装工具的宏用途
+
+Windows 默认提供 88 项对话工具。宏动作库共 106 项，含 84 项 MCP 动作、6 项插件流程和 16 项内置动作。列出窗口、查看本地图片、执行 PowerShell 命令等对话工具没有声明为宏动作。插件提供具体操作和流程决策，工作台负责解析变量、运行分支、检查授权和响应停止。
+
+- [窗口管理](desktop/src/desktop/management.rs)的 `window_exists` 按完整标题 `title` 或标题片段 `titleContains`、窗口类 `class` 和进程文件名 `process` 的组合查找。至少填写一项，完整标题与标题片段互斥。检查包括最小化窗口，任意一个满足全部条件即返回 `exists=true`。操作具体窗口仍需唯一定位。位置和尺寸使用屏幕物理像素，指窗口外框。移动或调整大小前先还原，尺寸变化后重新枚举。`close_window` 只发送关闭请求，应用可能提示保存或拒绝。
+- `clipboard_has_text` 仅检查文本格式。它与 `window_exists`、`file_info` 都可用于「等待条件」「条件循环」和条件监测。读取正文、操作窗口、修改文件需另行调用相应工具。文件不存在时 `exists=false`，路径受限或无权访问会报错。
+- [文件管理](files/src/manage.rs)要求本机绝对路径，拒绝链接和受限路径。复制和移动只处理允许的数据类型，不覆盖，不改变文件扩展名，最多 4 层、256 项、合计 64 MiB。移动限同一卷。`recycle_path` 限 Windows 上的单个受支持文件（最多 64 MiB）或空目录。
+- [运行程序](terminal/src/program.rs)的 `executable` 填本机 .exe 绝对路径，`arguments` 为最多 128 项的字符串数组，默认工作目录为程序所在目录。默认独立启动，返回进程 ID，停止宏不会关闭程序。设 `wait: true` 后可传最多 4096 字节的 UTF-8 标准输入，正常结束返回退出码和标准输出、错误输出（各最多 16 KiB）。停止、超时（20 秒）或主进程退出时，作业中剩余进程会被终止。
+- `process_exists` 按完整文件名或 PID 检测，`list_processes` 返回最多 256 个匹配项。把目标的 `process_id` 交给 `close_process`，插件会核对 PID、创建时间和名称，只向同一登录会话中的唯一可见主窗口发送关闭请求。`requested=true` 后仍可用进程检测确认退出。
+- `key_state` 接收一个 `key`，返回当前桌面的 `pressed`。短按可能在两次采样间结束。它和进程检测、组合搜索都支持条件监测，需先允许免确认读取。
+- `export_screenshot` 选择 `window_id` 或 `desktop:true`。可用 `region` 指定相对客户区或虚拟桌面左上角的范围。`destination` 为 `file` 时在 `output_path` 指定本机已有目录下的新 PNG 绝对路径，为 `clipboard` 时替换整个剪贴板。结果不含图片。
+- `http_request` 接收完整 `url`，支持 GET、POST、PUT、PATCH、DELETE、HEAD 和 OPTIONS。仅 POST、PUT、PATCH 可发送 `body`。请求头 `headers` 为字符串值对象，最多 32 项、合计 16 KiB。请求和响应正文各限 64 KiB UTF-8。默认超时 10 秒，最长 20 秒。不跟随重定向，不使用环境代理，不自动携带凭据。非 2xx 返回 `ok=false`、`status` 和 `body`。停止无法撤回已发送的请求。
+- [交互插件](interaction/macro.json)的两项动作默认需要授权。`request_input` 等待 1–300 秒，默认 180 秒。单选和多选提供 2–16 个不同选项，多选按选项顺序返回数组。取消或超时返回 `accepted=false`、`value=null` 和 `reason`（`cancel` 或 `timeout`）。`show_notification` 默认显示 3 秒，可用 `countdown` 显示倒计时，用 `wait` 等待通知结束。
+
+### 同帧组合匹配
+
+在「组合搜索」中选择窗口、本地图片或整个桌面，用「添加一项」逐个设置目标。以下 `find_combination` 参数在一张本机图片中查找三个目标，任意两项命中即返回 `found=true`。
+
+```json
+{
+  "path": "D:\\图像\\界面.png",
+  "minimum": 2,
+  "targets": [
+    {"type":"image","template_path":"D:\\图像\\图标.png"},
+    {"type":"color","points":[{"dx":0,"dy":0,"color":"#FF0000"}]},
+    {"type":"text","text":"确定"}
+  ]
+}
+```
+
+顶层 `window_id`、`path`、`desktop:true` 三选一。可用 `region` 限定共同搜索区域，用 `language` 指定已安装的 OCR 语言。`targets` 为 1–8 项，省略 `minimum` 时要求全部命中。`max_results` 限制每项返回的位置数，范围 1–32，默认 1。一个目标即使命中多处也只计一次。`count` 为命中目标数，返回的 `targets` 按输入顺序排列，`index` 从 0 开始。
 
 ### 控件树工具
 
 `list_controls` 只需 `window_id`。按控件视图的树序返回 `controls`，`depth` 从 1 开始。最多访问 512 个节点和 32 层，超限时 `truncated` 为真，不能据此确认唯一性。插件不请求输入框的值，结果可能包含应用公开的敏感标签。密码控件及其子树不参与匹配。
 
-`find_control`、`invoke_control` 和 `set_control_value` 至少指定 `automation_id` 或 `name`。可用 `control_type`、`parent_id`、`parent_name` 缩小范围。父级取最近的带 ID 或名称的祖先，不包括窗口根节点。所有条件都须精确匹配，下面的参数仅匹配目标分组中的按钮。
+除 `list_controls` 外，控件树工具还需至少指定 `automation_id` 或 `name`。可用 `control_type`、`parent_id`、`parent_name` 缩小范围。父级取最近的带 ID 或名称的祖先，不包括窗口根节点。所有条件都须精确匹配，下面的参数仅匹配目标分组中的按钮。
 
 ```json
 {"window_id":"从 list_windows 获取","control_type":"Button","name":"保存","parent_id":"address"}
 ```
 
+当父级仍不能区分重名控件时，可增加 `ancestors`。从窗口下一级到直属父级逐层填写，不含窗口和控件本身，最多 31 层。每层至少指定 `automation_id`、`name`、`control_type` 之一。例如 `[{"name":"订单"},{"control_type":"Pane"},{"automation_id":"bar"}]`。省略时不限制层级，空数组仅匹配窗口的直属控件。路径和原条件必须同时满足。已保存的旧定义仅可使用其原有字段，添加新字段需要确认采用新定义。
+
 `find_control` 未找到时返回 `{"found":false}`。命中时返回 `enabled`、`offscreen`、`can_invoke`、`can_set_value` 等字段。支持相应模式时还可读取 `checked` 或 `selected`。`invoke_control` 直接调用 Invoke 模式。`set_control_value` 额外要求字符串 `value`，通过 Value 模式替换内容。调用成功表示应用接受了请求，需要确认业务结果时请再检查相关状态。
+
+`read_control` 读取唯一控件的 `text`（最多 16384 字符），用 `source` 区分值、正文和名称（`value`、`text`、`name`）。`set_control_state` 的 `action` 可填 `check`、`uncheck`、`toggle`、`select` 或 `deselect`，要求唯一可见、已启用且支持相应操作的控件。需要重复执行时建议明确指定目标状态，避免 `toggle` 再次反转。
+
+## 开发预装工具
+
+- 预装名录和打包顺序共用 [bundled.json](bundled.json)。宿主在编译时嵌入这份清单。用户安装的插件沿用标准 MCP 声明，不能通过自己的清单增加宿主信任。
+- 预装服务的每项工具定义都要提供顶层 `risk`。可选值为 `localRead`（本地只读）、`localCreate`（本地新增、不覆盖）、`localWrite`（本地修改）、`openWrite`（可能访问外部系统或执行程序）。共享服务入口将其转成 MCP 工具注解，缺失或拼错时拒绝启动该服务。风险声明不授予权限。
+- 普通新动作使用工具标题、参数定义和临时确认预览。仅在需要宿主特例时配置清单中的 `tools`。默认策略下，`auto` 只对已列明的本地只读工具生效。可选的 `argumentKiB` 和 `timeoutSeconds` 分别调整输入上限和调用时限。`sendPreview` 提供本机预览及发送按钮文案，`receipt` 启用临时结果展示，`summaryOnly` 限制宏记录只显示摘要。涉及窗口身份、真实输入或敏感资源时仍须由宿主校验。
+- 工具返回标准 MCP 错误时，可在 `_meta` 中提供 `"local.rmt/errorCode": "timeout"`。预装工具可直接返回 `ToolError::Timeout`。宿主仅识别这一超时标记，不接受插件自行声明授权或取消状态。外部工具的错误正文仍然不会传给模型。
 
 ## 扩展定位点击
 
@@ -63,6 +109,29 @@ Windows 整包在工作台程序旁的 `plugins\` 下预装九个独立插件。
 ```json
 {"summary":"按钮名称可能已变化","suggestions":[{"id":"C1","reason":"控件名称与原操作相符"},{"text":"确认提交","reason":"可以尝试按文字定位"}]}
 ```
+
+## 扩展宏触发器
+
+插件可以把一个本机只读工具声明为事件来源。工作台生成设置表单，按每条规则的间隔调用工具，负责授权检查、暂停、恢复和启动宏。插件自己判断哪些变化算作新事件。
+
+在 `plugin.json` 的 `extensions.local.rmt.workbench.tools` 中按服务名和工具名声明。
+
+```json
+{
+  "local/file_updated": {
+    "macro": true,
+    "macroOnly": true,
+    "trigger": {"mode":"event","interval":1000}
+  }
+}
+```
+
+- MCP 工具设置 `readOnlyHint: true`、`destructiveHint: false`、`openWorldHint: false`。只信任来源可靠的插件，这些注解由插件自报。需要每次询问时，后台检测会停止并提示检查授权。
+- 输入结构声明字符串 `cursor`，其余参数由用户填写固定值。工作台首次传空字符串，以后传上次返回的游标。间隔为 500–60000 毫秒，省略时默认 500 毫秒。游标不会写入宏库。
+- 返回 `structuredContent`，例如 `{"cursor":"rev-27","fired":true}`。游标为 1–4096 字节的 UTF-8 字符串。请为每个新事件提供不同于上次的游标，或用新游标配合 `false` 跳过一次变化。只有游标改变且 `fired` 为真才会触发，单次采样至多启动一次。首次采样、连接或授权改变、暂停恢复及错误恢复只记录当前位置。宏忙碌期间不积压事件。宏结束后，宿主会丢弃同一宏尚未完成的事件采样，尽快用空游标重新取得当前位置。重新采样前的变化计入基线，就绪后才会接收新事件。
+- 该工具只作为触发来源，不出现在宏步骤选择器。使用 `macroOnly` 还可在对话中隐藏。事件不携带可执行步骤或运行参数，宏仍使用用户在触发器里配置的参数。
+
+**本机试用**　安装 Node.js 后，将[文件事件示例](../examples/file-events)整个目录复制到 `<home>/plugins/file-events`，刷新插件列表并信任启用。在「宏 → 触发器 → 插件事件」中填写本机测试文件的绝对路径并保存。新建或修改文件可触发宏，删除只更新游标。示例仅检查文件状态，两次检测之间的多次写入可能合并。示例默认不安装。
 
 ## 扩展宏录制
 
@@ -236,6 +305,31 @@ Windows 录制器支持动作映射、事件源和整理建议，可单独使用
 
 只需布尔值 `"macro": true` 即可加入。分类、图标、`fieldOrder` 和 `editors` 均可省略。列出的输入字段按指定顺序排列，其余字段仍会显示。用途和编辑提示留在清单里，不发给 MCP 服务，也不授予执行权限。宏动作库的可见性不改变对话中的选择或已有宏的绑定。修改后刷新插件列表，核对内容并重新信任。
 
+启动程序、调整窗口大小等操作可能让缓存的窗口编号失效。可在工具声明中设置 `"refreshWindows": true`，使后续按窗口条件定位的步骤重新获取窗口列表。此声明不会主动枚举窗口、自动重试动作或绕过授权。下一次定位仍要求匹配结果唯一。
+
+同时设置 `"macro":true` 和 `"macroOnly":true` 可让工作台只向宏提供该动作，对话模型无法选用。其他 MCP 客户端仍能直接发现和调用该工具。此设置不授予执行权限。
+
+### 多行输入与条件字段
+
+在工具声明中可用 `editors` 为字符串指定多行输入框，用 `fieldWhen` 按另一个枚举字段的值显示可选参数。例如[数据处理插件](data/macro.json)的「文本提取」仅在正则模式下要求填写表达式。
+
+```json
+{
+  "editors": {"text": "multiline"},
+  "fieldWhen": {"pattern": {"field": "mode", "values": ["正则"], "required": true}}
+}
+```
+
+选择字段未填写时按其默认值判断。切换模式只隐藏没有值和草稿的无关字段，已有内容会保留并提示清空或切回。选择字段绑定变量时，表单保留各选项，插件须在调用时校验参数。条件必填字段应在 `inputSchema` 中声明为可选，表单提示不会取消原有必填要求。
+
+### 分项编辑数组
+
+[组合搜索](vision/macro.json)设置 `"editors":{"targets":"rows"}`。在工具的输入结构中将 `targets` 声明为数组，用 `items.oneOf` 列出对象类型。每种对象的 `properties.type.const` 使用唯一非空字符串，例如 `image`、`color` 或 `text`。编辑器据此显示各类型的参数表单。也可展开「编辑 JSON」直接修改数组，插件仍需自行校验。
+
+### 在对象中插入变量绑定
+
+可为对象字段声明 `"editors":{"variables":"bindings"}`。例如[变量计算](basic/macro.json)的表达式为 `单价 * 数量`，宏参数可写成 `{"variables":{"单价":{"$var":"宏.价格"},"数量":2},"expression":"单价 * 数量"}`。工作台先解析路径，插件只收到表达式和显式传入的值。独立 MCP 客户端直接传数字。
+
 ### 声明条件监测
 
 适合反复调用的只读工具可同时声明监测用途。下面的条目放在 `extensions.local.rmt.workbench.tools` 对象中。MCP 工具需声明只读，成功时返回含有对应字段的结构化结果。
@@ -294,13 +388,25 @@ Windows 录制器支持动作映射、事件源和整理建议，可单独使用
 
 可在流程声明中加入 `"loop": true`，让该流程支持「继续循环」和「跳出循环」。省略时，分支里的循环跳转交由最近一层声明了 `loop` 的外层循环处理。两种跳转都跳过本轮剩余动作及分支回传。
 
-- 「继续循环」会再次调用循环工具，保留上次的 `state`，`previous` 为刚才的分支名，`result` 为 `null`。
+- 「继续循环」会再次调用普通循环工具，保留上次的 `state`，`previous` 为刚才的分支名，`result` 为 `null`。逐项遍历直接进入下一项。
 - 「跳出循环」会直接离开该循环，结果为 `null`，工作台不会再调用该次循环的控制器。
 - 「结束宏」在任何分支都能直接结束本次运行。返回值只交给工作台，流程工具不会收到该值。
 
 工作台会在每次调用前检查插件和工具授权。允许一次只覆盖这次决策，选择「本次运行允许此工具」可覆盖同一宏接下来的决策。每个子动作仍单独检查授权。控制器可按[服务实例与并发](#服务实例与并发)配置隔离模式。
 
 可参考[基础插件的次数循环](basic/src/main.rs)和[外部双分支测试插件](../conformance/fixtures/flows.mjs)，后者的清单与操作示例在[实机测试](../conformance/flows-windows.mjs)中。
+
+### 逐项遍历
+
+任何流程工具都可在 `flows` 中声明 `each: true`，同时须设置 `loop: true`，不能启用 `probe` 或配置分支回传。例如[遍历数组](data/src/array.rs)的声明如下。
+
+```json
+{"data/for_each":{"branches":{"body":"循环体"},"loop":true,"each":true}}
+```
+
+工具接收普通流程的首次 `_flow` 参数，在 `structuredContent` 中返回 `{"op":"each","branch":"body","items":["甲","乙"]}`，失败时可返回 `error`。分支必须已声明，`items` 必须是最多 4096 项的数组。只有声明了 `each` 的流程可返回该指令，且成功时只能返回该指令。
+
+工作台只调用一次流程工具，按顺序执行指定分支。首轮变量为 `{"item":"甲","index":1,"count":2}`。子动作照常检查授权，支持断点、单步和停止。正常结束返回总项数，空数组返回 0，跳出循环返回 `null`。
 
 ### 在流程中检测条件
 
@@ -323,6 +429,7 @@ Windows 录制器支持动作映射、事件源和整理建议，可单独使用
 
 找图和 OCR 支持 `window_id` 或 `path` 任选其一。图片路径须为本机 PNG 或 JPEG 的绝对路径。可传入 `region` 限定识别范围，返回值仍使用原图或窗口客户区坐标。窗口编号绑定进程、标题、尺寸等信息。若窗口变动导致编号失效，请重新列出窗口并定位。
 
+- `find_scaled_image` 接受单个 `template_path` 和 1–8 个 `scales`，例如 `[0.75,1,1.25]`。倍率范围为 0.25–4。按顺序对模板做最近邻缩放，重复的像素尺寸只查一次，所有倍率共用一次取帧和 25 秒搜索预算。不同倍率的同一目标会合并，命中时返回 `scale`，`matches` 中也保留各命中倍率。原尺寸查找继续使用 `find_image`。
 - `find_image` 使用 `template_path` 指定原尺寸模板。`tolerance` 控制每个颜色分量的容差，默认 8。`similarity` 是满足容差的像素比例下限，默认 1。忽略完全透明的模板像素。`max_results` 控制结果上限，默认 1，最多 32。`find_images` 接受 `template_paths` 数组，返回的 `targets` 按模板顺序排列，`index` 从 0 开始。
 - `find_color_pattern` 使用相对锚点的偏移和颜色。例如 `{"points":[{"dx":0,"dy":0,"color":"#FFD700"},{"dx":-1,"dy":0,"color":"#FF4500"}],"window_id":"替换为实际编号"}`。
 - `list_ocr_languages` 列出可用语言。`read_text` 返回文字和行框。`find_text` 按 `text` 逐行查找，`regex` 和 `case_sensitive` 默认关闭。指定 `language` 时需有对应系统 OCR 语言组件。无语言组件时其他服务仍可用。
@@ -336,6 +443,23 @@ Windows 录制器支持动作映射、事件源和整理建议，可单独使用
 | `click` | x、y | button、duration_ms |
 | `drag` | x、y、to_x、to_y | button、duration_ms |
 | `scroll` | x、y、steps | axis |
+
+轨迹工具接收 `events`。窗口键鼠轨迹 `input_track` 仅支持前台 SendInput，坐标相对窗口客户区。屏幕鼠标轨迹 `screen_track` 使用屏幕物理坐标，不接收窗口、模式、驱动或键盘事件。鼠标事件有 `button_down`、`button_up`、`move`、`scroll`。按下和松开要配对，键盘和鼠标合计最多同时按住 4 个键。每段 1–512 个事件，滚动格数计入 1024 次操作预算。时间从 0 毫秒开始，按非递减顺序排列，最长 10 秒。例如，以下参数按住 Shift 拖动鼠标。
+
+```json
+{
+  "window_id": "目标窗口编号",
+  "mode": "foreground",
+  "backend": "sendinput",
+  "events": [
+    {"at_ms":0,"action":"key_down","key":"Shift"},
+    {"at_ms":20,"action":"button_down","button":"left","x":10,"y":20},
+    {"at_ms":100,"action":"move","x":45,"y":28},
+    {"at_ms":180,"action":"button_up","button":"left","x":70,"y":60},
+    {"at_ms":210,"action":"key_up","key":"Shift"}
+  ]
+}
+```
 
 `input_sequence` 可将同一窗口内的多个操作合并成一次调用。每步的 `action` 使用窗口键鼠工具名，另支持 `wait`。下面的示例将鼠标移动到目标位置，点击后输入文字。
 
@@ -354,7 +478,7 @@ Windows 录制器支持动作映射、事件源和整理建议，可单独使用
 
 ### 前后台与驱动配置
 
-`rmt-input` 的八项输入工具共用可选参数 `mode` 和 `backend`。`input_sequence` 只在最外层设置一次，不能在中途切换目标、模式或驱动。下例在后台向指定窗口发送一次 A 键。
+`rmt-input` 的八项常规窗口输入工具共用可选参数 `mode` 和 `backend`。`input_sequence` 只在最外层设置一次，不能在中途切换目标、模式或驱动。下例在后台向指定窗口发送一次 A 键。
 
 ```json
 {"window_id":"替换为实际编号","mode":"background","key":"A"}
@@ -379,6 +503,8 @@ Windows 录制器支持动作映射、事件源和整理建议，可单独使用
   "foreground_backend": "sendinput"
 }
 ```
+
+输入服务每条连接复用一个独立执行进程。连接断开时取消后续动作，用原后端释放已按下的键。执行进程自身异常退出时，存活的服务只对 SendInput 已确认按下、仍处于按下状态且尚未尝试释放的长按键或鼠标按钮做恢复。两个进程同时结束、驱动崩溃或系统调用结果未知时，无法保证释放。请避免在动作期间操作相同的键。
 
 可选驱动默认关闭。程序不会安装驱动、启动外部服务或从工具参数加载 DLL。只在已准备好依赖的机器上添加对应字段。
 

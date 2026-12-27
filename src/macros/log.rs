@@ -1,5 +1,6 @@
 //! Log the host's own execution events. Never persist the worker's arguments,
 //! screenshots, control tree, approval tickets or arbitrary tool output.
+use super::End;
 use crate::{journal, trace::macro_location};
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -131,7 +132,7 @@ impl RunLog {
                     detail["variable"] = step["output"].clone();
                     detail["value"] = safe_scalar(&event["result"]);
                 }
-                "if" => detail["matched"] = json!(event["result"] == "true"),
+                "if" | "while" => detail["matched"] = json!(event["result"] == "true"),
                 _ => {}
             }
         }
@@ -139,6 +140,7 @@ impl RunLog {
             "variable" => "变量操作",
             "calculate" => "计算",
             "if" => "条件判断",
+            "while" => "变量条件循环",
             "locate" => "定位点击",
             "call" => "调用宏",
             "spawn" => "异步子宏",
@@ -159,13 +161,16 @@ impl RunLog {
         );
     }
 
-    pub fn finish(&self, stopped: bool, error: Option<&str>, ms: u128) {
+    pub fn finish(&self, end: End, error: Option<&str>, ms: u128) {
         if self.meta["mode"] == "preview" {
             return;
         }
         let mut detail = self.meta.clone();
-        let (level, label) = if stopped {
+        let (level, label) = if end == End::Stopped {
             ("info", "运行已停止")
+        } else if end == End::TimedOut {
+            detail["timedOut"] = json!(true);
+            ("error", "宏运行超时，已停止")
         } else if let Some(err) = error {
             detail = self.failure.take().unwrap_or_else(|| self.meta.clone());
             if detail["reason"].is_null() {

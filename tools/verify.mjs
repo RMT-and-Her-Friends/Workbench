@@ -12,14 +12,17 @@ function run(command, ...args) {
   if (result.status !== 0) process.exit(result.status ?? 1)
 }
 
-for (const dir of ['ui','conformance','tools']) {
+for (const dir of ['ui','conformance','tools','examples']) {
   for (const file of readdirSync(path.join(root,dir), { recursive:true })) {
     if (file.endsWith('.js') || file.endsWith('.mjs')) run(process.execPath,'--check',path.join(dir,file))
   }
 }
 run(process.execPath,'--test','conformance/ci-result.test.mjs','conformance/organize-rules.test.mjs',
   'conformance/action-compose.test.mjs','conformance/action-links.test.mjs','conformance/palette.test.mjs',
-  'conformance/expand.test.mjs','conformance/history.test.mjs',
+  'conformance/expand.test.mjs','conformance/history.test.mjs','conformance/fields.test.mjs','conformance/window-binding.test.mjs','conformance/calendar.test.mjs',
+  'conformance/package-graph.test.mjs','conformance/package-resources.test.mjs',
+  'conformance/legacy-import.test.mjs','conformance/legacy-steps.test.mjs',
+  'conformance/timeline.test.mjs','conformance/playback.test.mjs',
   'conformance/selection.test.mjs','conformance/paste-check.test.mjs','conformance/groups.test.mjs',
   'conformance/step-find.test.mjs','conformance/variable-links.test.mjs','conformance/variable-rename.test.mjs',
   'conformance/replace-fields.test.mjs','conformance/replace-change.test.mjs')
@@ -52,6 +55,19 @@ if (!process.argv.includes('--quick')) {
     run(process.execPath, 'conformance/conditions-windows.mjs')
     run(process.execPath, 'conformance/debug-windows.mjs')
     run(process.execPath, 'conformance/variables-windows.mjs')
+    run(process.execPath, 'conformance/data-windows.mjs')
+    run(process.execPath, 'conformance/workflow-windows.mjs')
+    run(process.execPath, 'conformance/window-tools-windows.mjs')
+    run(process.execPath, 'conformance/system-actions-windows.mjs')
+    run(process.execPath, 'conformance/calendar-windows.mjs')
+    run(process.execPath, 'conformance/phase2-windows.mjs')
+    run(process.execPath, 'conformance/timeline-windows.mjs')
+    run(process.execPath, 'conformance/versions-windows.mjs')
+    run(process.execPath, 'conformance/packages-windows.mjs')
+    run(process.execPath, 'conformance/p1-desktop-windows.mjs')
+    run(process.execPath, 'conformance/p1-services-windows.mjs')
+    run(process.execPath, 'conformance/interaction-windows.mjs')
+    run(process.execPath, 'conformance/p2-windows.mjs')
     run(process.execPath, 'conformance/variable-links-windows.mjs')
     run(process.execPath, 'conformance/control-windows.mjs')
     run(process.execPath, 'conformance/calls-windows.mjs')

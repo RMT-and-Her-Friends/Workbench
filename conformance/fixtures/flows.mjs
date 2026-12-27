@@ -13,6 +13,7 @@ const decide={
   }
 }
 function dispatch({scenario,_flow}){
+  if(scenario==='expressions')return {op:'each',branch:'a',items:['1+2','3*4']}
   if(scenario==='wait')return {op:'wait',milliseconds:8000,state:'waiting'}
   if(scenario==='error')return {op:'error',message:'测试插件主动终止'}
   if(scenario==='unknown')return {op:'run',branch:'undeclared'}
@@ -31,7 +32,7 @@ createInterface({input:process.stdin}).on('line',line=>{
   if(method==='initialize')result={
     protocolVersion:params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'probe',version:'1'}
   }
-  if(method==='tools/list')result.tools=[decide]
+  if(method==='tools/list')result.tools=[decide,{...decide,name:'visit',title:'逐项计算'}]
   if(method==='tools/call'){
     appendFileSync(trace,JSON.stringify(params.arguments)+'\n')
     result={content:[],structuredContent:dispatch(params.arguments)}

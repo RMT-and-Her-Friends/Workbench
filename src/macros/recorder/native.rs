@@ -1,5 +1,7 @@
 //! Foreground-only observations, with a fresh gesture state per window.
+use super::track::Precision;
 use super::{Binding, Content, State};
+mod detail;
 use rmt_window::{PixelContext, Target};
 use serde_json::{Value, json};
 use std::{
@@ -246,7 +248,7 @@ const NAVIGATION: &[(VIRTUAL_KEY, &str)] = &[
     (VK_BACK, "Backspace"),
 ];
 
-const ORDINARY: &[(VIRTUAL_KEY, &str)] = &[
+pub(super) const ORDINARY: &[(VIRTUAL_KEY, &str)] = &[
     (VK_SPACE, "Space"),
     (VK_OEM_MINUS, "Minus"),
     (VK_OEM_PLUS, "Equal"),
@@ -409,6 +411,9 @@ pub(super) fn watch(
     // process. Keep the pointer stream intact across foreground changes.
     let mut screen_sink = None;
     let mut mouse = Mouse::default();
+    let detailed = state.precision != Precision::Smart;
+    let mut gestures = detail::Detail::default();
+    let mut desktop_keys = detail::Detail::default();
     let screen_cursor = || {
         let mut p = POINT::default();
         unsafe { GetCursorPos(&mut p) }.ok()?;
@@ -419,6 +424,8 @@ pub(super) fn watch(
             badge.update(paused.load(Ordering::Acquire))
         }
         if paused.load(Ordering::Acquire) {
+            gestures.reset(state);
+            desktop_keys.reset(state);
             screen_sink = None;
             mouse = Mouse::default();
             thread::sleep(Duration::from_millis(15));
@@ -432,10 +439,16 @@ pub(super) fn watch(
             Some(fixed.clone())
         } else if let Ok((target, window_id)) = rmt_window::foreground_target(state.session) {
             let title = target.recording_title();
+            let selector = if state.precise {
+                target.recording_selector()
+            } else {
+                serde_json::json!(title)
+            };
             Some(Arc::new(Binding {
                 target,
                 window_id,
                 title,
+                selector,
             }))
         } else if state.desktop {
             None
@@ -517,10 +530,37 @@ pub(super) fn watch(
                     break 'watch;
                 }
                 let Some((point, (flags, delta))) = packet else {
+                    if detailed {
+                        gestures.reset(state)
+                    }
                     mouse = Mouse::default();
                     movement = None;
                     continue;
                 };
+                if content.ordinary
+                    && flags
+                        & (RI_MOUSE_LEFT_BUTTON_DOWN
+                            | RI_MOUSE_RIGHT_BUTTON_DOWN
+                            | RI_MOUSE_MIDDLE_BUTTON_DOWN)
+                        != 0
+                {
+                    state.data().revoke_typing()
+                }
+                if detailed {
+                    if !state.desktop
+                        && (!active() || !target.is_some_and(Target::recording_foreground))
+                    {
+                        break 'watch;
+                    }
+                    if state.desktop && desktop_keys.active() && (flags != 0 || content.movement) {
+                        gestures.conflict(&mut desktop_keys, state);
+                        continue;
+                    }
+                    if !gestures.mouse(state, point, flags, delta, msg.time, &mut emit) {
+                        return Ok(());
+                    }
+                    continue;
+                }
                 if content.movement {
                     movement = (flags == 0 && mouse.press.is_none() && last_move != Some(point))
                         .then_some(point);
@@ -567,7 +607,7 @@ pub(super) fn watch(
                     }
                     break;
                 }
-                if state.desktop && content.movement && mouse.press.is_none() {
+                if !detailed && state.desktop && content.movement && mouse.press.is_none() {
                     movement = screen_cursor().filter(|point| last_move != Some(*point));
                 }
                 if Instant::now() >= next_move
@@ -584,21 +624,48 @@ pub(super) fn watch(
                 }
                 if content.keyboard() && target.is_some_and(keyboard_focus) && active() {
                     let mut filter = *content;
-                    if state.editing.load(Ordering::Acquire) {
+                    if filter.ordinary && unsafe { GetAsyncKeyState(VK_TAB.0.into()) < 0 } {
+                        state.data().revoke_typing()
+                    }
+                    if filter.ordinary && !state.data().typing.allowed {
                         filter.ordinary = false;
                     }
-                    let action =
-                        keys.sample(filter, |vk| unsafe { GetAsyncKeyState(vk.0.into()) < 0 });
-                    if !active() {
-                        break;
-                    }
-                    if let Some((name, args)) = action
-                        && target.is_some_and(Target::recording_foreground)
-                        && !emit(name, args)
-                    {
-                        return Ok(());
+                    if detailed {
+                        let track = if state.desktop {
+                            &mut desktop_keys
+                        } else {
+                            &mut gestures
+                        };
+                        if !track.keyboard(state, filter, &mut emit) {
+                            return Ok(());
+                        }
+                        if state.desktop && gestures.active() && desktop_keys.active() {
+                            gestures.conflict(&mut desktop_keys, state)
+                        }
+                    } else {
+                        let action =
+                            keys.sample(filter, |vk| unsafe { GetAsyncKeyState(vk.0.into()) < 0 });
+                        if !active() {
+                            break;
+                        }
+                        if let Some((name, args)) = action
+                            && target.is_some_and(Target::recording_foreground)
+                            && !emit(name, args)
+                        {
+                            return Ok(());
+                        }
                     }
                 } else {
+                    if content.ordinary {
+                        state.data().revoke_typing()
+                    }
+                    if detailed {
+                        if state.desktop {
+                            desktop_keys.focus_lost(state)
+                        } else {
+                            gestures.focus_lost(state)
+                        }
+                    }
                     keys = Keys::default();
                 }
             }
@@ -615,10 +682,14 @@ pub(super) fn watch(
             }
         }
         if state.desktop {
-            screen_sink = sink
+            screen_sink = sink;
+            desktop_keys.reset(state);
+        } else {
+            gestures.reset(state);
         }
         lost_focus();
     }
+    gestures.reset(state);
     Ok(())
 }
 

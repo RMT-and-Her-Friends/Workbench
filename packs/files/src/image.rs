@@ -1,31 +1,12 @@
 //! Encode a fresh, metadata-free PNG after decoding the local file.
 use base64::prelude::*;
-use rmt_image::{BAD_IMAGE, IMAGE_SIZE, MAX_IMAGE};
-use rmt_local_path::check;
 use serde_json::{Value, json};
-use std::{io::Cursor, path::Path, sync::atomic::AtomicBool};
+use std::{path::Path, sync::atomic::AtomicBool};
 
 pub(super) fn view_image(path: &Path, cancelled: &AtomicBool) -> Result<Value, String> {
     let pixels = rmt_image::load(path, cancelled)?;
-    // Start a fresh PNG from pixel samples only. A fixed slice bounds output
-    // even when a small JPEG expands substantially after conversion.
-    let mut output = vec![0; MAX_IMAGE];
-    let mut cursor = Cursor::new(output.as_mut_slice());
-    let mut encoder = png::Encoder::new(&mut cursor, pixels.width, pixels.height);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder.set_color(pixels.color);
-    encoder.set_compression(png::Compression::Fast);
-    let mut writer = encoder.write_header().map_err(|_| BAD_IMAGE)?;
-    writer
-        .write_image_data(&pixels.data)
-        .map_err(|_| IMAGE_SIZE)?;
-    writer.finish().map_err(|_| IMAGE_SIZE)?;
-    let size = cursor.position() as usize;
-    check(cancelled)?;
-    let image = format!(
-        "data:image/png;base64,{}",
-        BASE64_STANDARD.encode(&output[..size])
-    );
+    let output = pixels.clean_png(cancelled)?;
+    let image = format!("data:image/png;base64,{}", BASE64_STANDARD.encode(output));
     Ok(json!({"image":image,"width":pixels.width,"height":pixels.height}))
 }
 
@@ -33,7 +14,7 @@ pub(super) fn view_image(path: &Path, cancelled: &AtomicBool) -> Result<Value, S
 mod tests {
     use super::*;
     use crate::tests::{call, isolated};
-    use rmt_image::{MAX_SIDE, decode_png, image_dimensions};
+    use rmt_image::{BAD_IMAGE, IMAGE_SIZE, MAX_IMAGE, MAX_SIDE, decode_png, image_dimensions};
     use std::fs;
     fn sample_png(width: u32) -> Vec<u8> {
         let mut data = Vec::new();
@@ -67,7 +48,7 @@ mod tests {
                 crate::execute(
                     "view_image",
                     &json!({"path":path}).to_string(),
-                    &AtomicBool::new(true)
+                    &std::sync::Arc::new(AtomicBool::new(true))
                 )
                 .unwrap_err(),
                 "已取消"

@@ -52,8 +52,16 @@ fn parse(raw: &str) -> Result<(POINT, Action), String> {
     Ok((POINT { x, y }, action))
 }
 
-fn valid(p: POINT) -> bool {
+pub(super) fn valid(p: POINT) -> bool {
     !unsafe { MonitorFromPoint(p, MONITOR_DEFAULTTONULL) }.is_invalid()
+}
+
+pub(super) fn place_pointer(p: POINT) -> Result<(), String> {
+    unsafe { SetCursorPos(p.x, p.y) }.map_err(|_| REFUSED)?;
+    if cursor()? != p {
+        return Err("鼠标位置已变化。".into());
+    }
+    Ok(())
 }
 
 fn interpolate(a: POINT, b: POINT, fraction: f64) -> POINT {
@@ -81,10 +89,7 @@ pub(in crate::input) fn run(raw: &str, stop: &AtomicBool) -> Result<Value, Strin
     };
     let place = |p: POINT| {
         check()?;
-        unsafe { SetCursorPos(p.x, p.y) }.map_err(|_| REFUSED)?;
-        if cursor()? != p {
-            return Err("鼠标位置已变化。".to_string());
-        }
+        place_pointer(p)?;
         check()
     };
     let output = Output::SendInput;

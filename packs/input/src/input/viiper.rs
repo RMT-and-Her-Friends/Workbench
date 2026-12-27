@@ -297,8 +297,15 @@ impl Drop for Viiper {
         let Some(bus) = self.bus.take() else {
             return;
         };
-        for device in self.keyboard.iter().chain(&self.mouse) {
-            let _ = device.report(if device.keyboard { &[0; 2] } else { &[0; 9] });
+        if self.keys.get() != [0; 3]
+            && let Some(device) = &self.keyboard
+        {
+            let _ = device.report(&[0; 2]);
+        }
+        if self.buttons.get() != 0
+            && let Some(device) = &self.mouse
+        {
+            let _ = device.report(&[0; 9]);
         }
         // A restarted server can reuse an ID. Never remove a bus containing
         // unrelated devices. Closing our streams also enables server cleanup.

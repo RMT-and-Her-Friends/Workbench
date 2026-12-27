@@ -12,8 +12,12 @@
 #macro-record footer {align-items:center;margin-top:18px;flex-wrap:wrap}
 #macro-record footer small,.mr-line span {margin:0 auto 0 0;color:var(--soft)}
 #macro-record .primary {padding-inline:16px}
+#macro-record .mr-playback {flex-wrap:wrap}
+#macro-record .mr-excluded {color:var(--muted)}
 #macro-record label,.mr-target,.mr-line,.mr-clock,.mr-event {display:flex;align-items:center;gap:10px}
 #macro-record label {padding:0;min-height:32px;overflow-wrap:anywhere}
+#macro-record label[hidden] {display:none}
+#macro-record .mf-window input:enabled {cursor:text}
 #macro-record label small {margin:0}
 #macro-record label:has(:disabled) {color:var(--muted)}
 #macro-record input[type=checkbox] {flex:none;margin:0;width:15px;height:15px;accent-color:var(--accent)}

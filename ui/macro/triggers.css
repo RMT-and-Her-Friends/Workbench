@@ -29,6 +29,16 @@
 .mt-line input[type=time] {width:134px}
 .mt-line select {cursor:pointer}
 .mt-line [data-role=trigger-tool] {max-width:min(100%,220px)}
+.mt-calendar,.mt-dates,.mt-scope {display:grid;gap:10px;min-width:0}
+.mt-calendar input[type=datetime-local] {width:206px}
+.mt-card .mt-limit {margin-top:12px}
+#macro-triggers>.mt-limit {margin-bottom:16px}
+.mt-limit small,.mt-card>small {font-size:12px;color:var(--muted)}
+.mt-line label {flex-wrap:wrap}
+.mt-card .mf-window {container-type:inline-size}
+.mt-calendar .mt-line {row-gap:8px}
+.mt-calendar small {color:var(--muted);font-size:12px}
+.mt-calendar .mt-preview {font-size:13px;color:var(--soft);font-variant-numeric:tabular-nums}
 .mt-monitor {container-type:inline-size}
 .mt-monitor .mf-grid {padding-top:12px}
 .mt-monitor .mf-field {grid-template-columns:102px minmax(0,1fr)}
