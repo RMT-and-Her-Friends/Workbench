@@ -157,7 +157,10 @@ fn directory_is_shallow_filtered_bounded_and_cancellable() {
 #[test]
 fn long_directory_results_keep_paths_aligned_and_under_the_output_limit() {
     isolated(|root| {
-        let prefix = "长".repeat(105);
+        // Exceed the listing budget without exceeding 255 UTF-8 bytes per component.
+        let root = root.join("目录".repeat(25));
+        fs::create_dir(&root).unwrap();
+        let prefix = "长".repeat(80);
         for n in 0..100 {
             fs::write(root.join(format!("{prefix}{n}.txt")), b"").unwrap();
         }
@@ -166,7 +169,8 @@ fn long_directory_results_keep_paths_aligned_and_under_the_output_limit() {
         assert_eq!(result["truncated"], true);
         let paths = result["paths"].as_array().unwrap();
         let items = result["entries"].as_array().unwrap();
-        assert!(!items.is_empty() && items.len() == paths.len());
+        assert!((1..100).contains(&items.len()));
+        assert_eq!(items.len(), paths.len());
         for (item, path) in items.iter().zip(paths) {
             assert_eq!(*path, json!(root.join(item["name"].as_str().unwrap())));
         }

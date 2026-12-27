@@ -2233,6 +2233,7 @@ dependencies = [
 name = "rmt-vision"
 version = "0.1.1"
 dependencies = [
+ "dunce",
  "png",
  "rmt-mcp-server",
  "rmt-ocr-core",

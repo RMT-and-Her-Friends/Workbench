@@ -34,7 +34,9 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
+      # PowerShell can consume the separator before npm forwards --debug.
       - run: npm run test:mcp -- --debug
+        shell: bash
 
   result:
     name: CI result

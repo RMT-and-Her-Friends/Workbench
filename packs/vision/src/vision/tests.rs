@@ -35,7 +35,9 @@ impl Drop for Png {
 }
 
 fn save(pixels: &[[u8; 4]]) -> Png {
-    let path = std::env::temp_dir().join(format!("{}.png", rmt_mcp_server::token().unwrap()));
+    // Windows may return an 8.3 alias for TEMP, which the path policy rejects.
+    let dir = dunce::canonicalize(std::env::temp_dir()).unwrap();
+    let path = dir.join(format!("{}.png", rmt_mcp_server::token().unwrap()));
     let file = std::fs::File::create_new(&path).unwrap();
     let mut encoder = png::Encoder::new(file, pixels.len() as u32, 1);
     encoder.set_color(png::ColorType::Rgba);

@@ -516,7 +516,11 @@ export async function verifyPack(pack) {
       await call(probe[pack],{},true)
       if(pack==='terminal'){
         await call('close_process',{},true)
-        assert.equal((await call('process_exists',{pid:process.pid})).exists,true)
+        // The test runner may be hidden from its child. The live MCP server
+        // has a known PID and executable name throughout these calls.
+        const pid=child.pid
+        assert.equal((await call('process_exists',{pid})).exists,true)
+        assert.equal((await call('process_exists',{pid,name:'unrelated.exe'})).exists,false)
       }
       if(pack==='desktop')await call('export_screenshot',{},true)
       if(pack==='vision')await call('find_combination',{targets:[]},true)

@@ -720,7 +720,7 @@ Windows 默认将每条对话独立保存为 `%USERPROFILE%\.rmt\ai\chats\<id>.j
 
 单独验证下列流程前，先执行 `npm run build` 生成调试版和预装插件。`npm run test:tools:e2e` 使用真实计算、临时文件和目录，检查多轮结果回传、授权范围、停止和对话隔离。
 
-独立验证 MCP 时，调试构建完成后运行 `npm run test:mcp -- --debug`，使用独立客户端逐个检查预装包。`npm run test:mcp:e2e` 启动真实工作台与外部测试服务，检查手动启用、拒绝、授权、工具列表变更、断线重连和中途崩溃后的调用次数。
+独立验证 MCP 时，调试构建完成后运行 `node conformance/mcp-interop.mjs --debug`，使用独立客户端逐个检查预装包。该命令在 PowerShell 下也能直接传入调试参数。`npm run test:mcp:e2e` 启动真实工作台与外部测试服务，检查手动启用、拒绝、授权、工具列表变更、断线重连和中途崩溃后的调用次数。
 
 `npm run test:plugins:e2e` 使用临时插件检查信任、手动与自动加载技能、本次对话授权、跨对话隔离、重启保留长期授权、撤销、禁止使用和停用。
 
