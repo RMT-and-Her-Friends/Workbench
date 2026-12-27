@@ -4,6 +4,7 @@ import {initJournal} from '../journal.js'
 import {role,find,detail,confirmAction,notify,tool} from '../ai/controls.js'
 import {editor,button,dialog,setCatalog,validate,macroTools,callSnapshot,findStep,stepTitle,describe} from './steps.js'
 import {stepFinder} from './step-find.js'
+import {libraryFinder} from './library-find.js'
 import {repairPanel} from './repair.js'
 import {controlOptions} from './fields.js'
 import {editTriggers} from './triggers.js'
@@ -19,7 +20,7 @@ const tree=find('.ml-tree'),canvas=find('.mc-canvas'),steps=find('.mc-steps')
 const status=role('macro-status'),prompt=find('.mc-prompt'),log=find('.mc-log')
 const stackBar=role('macro-debug-stack')
 const visible=()=>document.body.classList.contains('macro-mode')
-let uuid,edit,library,revision,active,picker,isClosing,tasks,journal,pickers,custom,finder
+let uuid,edit,library,revision,active,picker,isClosing,tasks,journal,pickers,custom,finder,globalFind
 const folded=new Set(),jobs=new Map(),records=new WeakMap(),rowsByItem=new Map()
 const history=stepHistory()
 // Keep only the last organized insertion in memory. Never undo later edits.
@@ -207,6 +208,7 @@ function persist(){
 function changed(item=active,keepRecord=false){
   if(!library)return
   version++
+  globalFind.invalidate()
   clearTimeout(timer)
   timer=setTimeout(persist,240)
   saveState()
@@ -271,9 +273,16 @@ export function leaveMacros(){
   find('.chat-item.active')?.setAttribute('aria-current','true')
 }
 export function macroKeys(e){
-  if(!visible()||find('dialog[open]'))return false
+  if(find('dialog[open]'))return false
+  if(globalFind.key(e))return true
+  if(!visible())return false
   const current=running()
-  if(active?.kind==='macro'&&finder.key(e,!!current))return true
+  if(active?.kind==='macro'&&finder.key(e,!!current)){
+    globalFind.unmark()
+    return true
+  }
+  // Focus in search results must not send editing shortcuts to selected steps.
+  if(e.target.closest?.('#ms-library-find'))return false
   if(e.key==='Escape'&&current){
     stop(current)
     return true
@@ -339,6 +348,7 @@ async function loadLibrary(){
     revision=loaded.revision
     applyMonitoring(loaded.triggers)
     render()
+    globalFind.invalidate()
   }catch(error){
     tree.replaceChildren(h('p','',detail(error)),button('','重新读取',loadLibrary,'reload'))
   }
@@ -1106,8 +1116,23 @@ export function initMacros(config){
     const target=parent(id)
     if(target?.kind==='macro')select(target,true)
   }})
-  finder=stepFinder({role,host:steps,expose:edit.expose,dismissOverlay,
-    label:(n,targets)=>n.kind==='group'?n.title:[stepTitle(n),describe(n,targets)]})
+  const label=(n,targets)=>n.kind==='group'?n.title:[stepTitle(n),describe(n,targets)]
+  finder=stepFinder({role,host:steps,expose:edit.expose,dismissOverlay,label})
+  globalFind=libraryFinder({role,items:()=>library?.items??[],label,
+    clear:()=>steps.querySelector('[data-library-current]')?.removeAttribute('data-library-current'),
+    reveal(id,nodeId){
+      const item=parent(id)
+      if(item?.kind!=='macro'||!findStep(item.steps,nodeId))return false
+      finder.close()
+      select(item,true)
+      const card=steps.querySelector('[data-node-id="'+CSS.escape(nodeId)+'"]')
+      if(!card)return false
+      edit.expose(card)
+      card.dataset.libraryCurrent='true'
+      card.querySelector('.mc-head').scrollIntoView({block:'center'})
+      return true
+    }
+  })
   custom=actionLibrary({items:()=>library.items,uuid,pickers,select,reveal:edit.reveal,
     path:item=>path(item).join(' / '),triggerName:describeTrigger,
     async commit(item,apply,affected=[],created){
@@ -1117,6 +1142,7 @@ export function initMacros(config){
       const target=version
       if(!await persist()){
         undo()
+        globalFind.invalidate()
         if(version===target){version=saved;saveError='';saveState()}
         return false
       }
@@ -1198,6 +1224,7 @@ export function initMacros(config){
   }
   runtimeEvents.addEventListener('catalog',({detail})=>{
     setCatalog(detail)
+    globalFind.invalidate()
     edit.sidebar.catalog()
     if(library&&!running())render()
   })

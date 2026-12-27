@@ -42,6 +42,7 @@ if (!process.argv.includes('--quick')) {
     run(process.execPath, 'conformance/batch-windows.mjs')
     run(process.execPath, 'conformance/group-windows.mjs')
     run(process.execPath, 'conformance/find-windows.mjs')
+    run(process.execPath, 'conformance/library-find-windows.mjs')
     run(process.execPath, 'conformance/palette-windows.mjs')
     run(process.execPath, 'conformance/plugins-windows.mjs')
     run(process.execPath, 'conformance/parallel-macros-windows.mjs')

@@ -136,6 +136,7 @@
       <button data-role="macro-actions-tab" data-side-for="macro" aria-controls="ms-actions">动作库</button>
       <button data-role="macro-vars-tab" data-side-for="macro" aria-controls="ms-vars">变量</button>
       <button data-role="side-plugins-tab" aria-controls="side-plugins">插件</button>
+      <button data-role="library-find-tab" data-icon="search" aria-controls="ms-library-find" title="搜索宏库 (Ctrl+Shift+F)" aria-label="搜索宏库" aria-keyshortcuts="Control+Shift+F"></button>
     </div>
     <div id="side-chat-tools" class="side-catalog" hidden>
       <label class="side-search" data-icon="search">
@@ -161,6 +162,17 @@
       <div class="ms-results side-results"></div>
     </div>
     <div id="ms-vars" hidden></div>
+    <section id="ms-library-find" class="side-catalog" aria-label="搜索宏库" hidden>
+      <div class="ml-search-head">
+        <strong>搜索宏库</strong>
+        <button data-role="library-find-close" data-icon="close" title="关闭搜索 (Esc)" aria-label="关闭搜索"></button>
+      </div>
+      <label class="side-search" data-icon="search">
+        <input type="search" data-role="library-find" placeholder="搜索所有宏的步骤" aria-label="搜索所有宏的步骤" autocomplete="off" spellcheck="false">
+      </label>
+      <div data-role="library-count" role="status"></div>
+      <div class="side-results" data-role="library-results"></div>
+    </section>
   </section>
   <dialog id="macro-pop" aria-labelledby="mc-heading"></dialog>
   <input type="file" hidden accept=".json" data-role="macro-bundle">

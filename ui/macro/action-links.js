@@ -52,14 +52,14 @@ export function macroToolSteps(steps,items){
   return tools
 }
 
-function walk(list,visit,prefix='',disabled=false){
+export function walkSteps(list,visit,prefix='',disabled=false){
   list.forEach((node,index)=>{
     const order=prefix+(index+1)
     const inactive=disabled||!!node.disabled
     if(visit(node,order,inactive)===false)return
     Object.values(branches(node)).forEach((steps,i)=>{
       const suffix=i<26?String.fromCharCode(65+i):(i+1)+'.'
-      walk(steps,visit,order+'.'+suffix,inactive)
+      walkSteps(steps,visit,order+'.'+suffix,inactive)
     })
   })
 }
@@ -68,7 +68,7 @@ export function findCalls(items,item){
   const calls=[]
   for(const owner of items){
     if(owner.kind!=='macro')continue
-    walk(owner.steps,(node,order,disabled)=>{
+    walkSteps(owner.steps,(node,order,disabled)=>{
       if(node.kind==='call'&&node.macroId===item.id)calls.push({owner,node,order,disabled})
     })
   }
@@ -130,7 +130,7 @@ export function planEdit({item,action,names,calls,path,triggerName}){
     }
   }
   if(names.size||changes.size){
-    walk(item.steps,(node,order)=>{
+    walkSteps(item.steps,(node,order)=>{
       const update=(value,obj,key)=>binding(value,obj,key,'当前宏 · 步骤 '+order)
       references(node,update)
       if(node.kind==='flow'&&node.feedback){

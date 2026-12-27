@@ -1,34 +1,74 @@
-import {branches} from './action-links.js'
+import {walkSteps} from './action-links.js'
 
 // Index the step's own editable values, never its child steps, IDs or plugin
 // definitions. A probe and alternate locators belong to the card that edits them.
-export function stepIndex(steps,label){
+function stepRows(steps,label){
   const rows=[]
-  function visit(list){
-    for(const n of list){
-      const parts=[]
-      function add(value){
-        if(value===undefined)return
-        if(value&&typeof value==='object')Object.values(value).forEach(add)
-        else parts.push(String(value))
-      }
-      function parameters(node){
-        if(node.args)add(Object.keys(node.args))
-        for(const key of ['title','rawName','note','name','saveAs','itemAs','feedback','windowTitle',
-          'left','right','value','expected','taskId','timeoutMs','args','drafts','failure'])add(node[key])
-      }
-      add(label(n))
-      parameters(n)
-      if(n.probe)parameters(n.probe)
-      if(n.kind==='target')for(const locator of n.locators)parameters(locator)
-      rows.push({id:n.id,text:parts.join('\n').toLowerCase()})
-      Object.values(branches(n)).forEach(visit)
+  walkSteps(steps,(n,order,disabled)=>{
+    const parts=[]
+    function add(value){
+      if(value===undefined)return
+      if(value&&typeof value==='object')Object.values(value).forEach(add)
+      else parts.push(String(value))
     }
-  }
-  visit(steps)
+    function parameters(node){
+      if(node.args)add(Object.keys(node.args))
+      for(const key of ['title','rawName','note','name','saveAs','itemAs','feedback','windowTitle',
+        'left','right','value','expected','taskId','timeoutMs','args','drafts','failure'])add(node[key])
+    }
+    add(label(n))
+    const title=parts[0]||n.title||n.rawName||'步骤'
+    parameters(n)
+    if(n.probe)parameters(n.probe)
+    if(n.kind==='target')for(const locator of n.locators)parameters(locator)
+    const text=parts.join('\n')
+    rows.push({id:n.id,order,disabled,title,text,key:text.toLowerCase()})
+  })
+  return rows
+}
+
+export function stepIndex(steps,label){
+  const rows=stepRows(steps,label)
   return query=>{
     const term=query.trim().toLowerCase()
-    return term?rows.filter(row=>row.text.includes(term)).map(row=>row.id):[]
+    return term?rows.filter(row=>row.key.includes(term)).map(row=>row.id):[]
+  }
+}
+
+// Keep owners separate. Different macros may use the same step ID, and
+// unrelated folders at different levels can have identical display names.
+export function libraryIndex(items,label){
+  const byId=new Map(items.map(item=>[item.id,item]))
+  const groups=new Map(),targets=new Map()
+  for(const item of items){
+    if(item.kind!=='macro')continue
+    const parent=item.parent??null
+    if(!groups.has(parent)){
+      const path=[]
+      for(let f=byId.get(parent);f;f=byId.get(f.parent))path.unshift(f.name)
+      groups.set(parent,{path,macros:[]})
+    }
+    const group=groups.get(parent)
+    group.macros.push(item)
+    targets.set(item.id,[...group.path,item.name].join(' / '))
+  }
+  const index=[...groups.values()]
+  for(const group of index){
+    group.macros=group.macros.map(({id,name,steps})=>({id,name,rows:stepRows(steps,n=>label(n,targets))}))
+  }
+  return query=>{
+    const term=query.trim().toLowerCase()
+    const results=[]
+    if(!term)return results
+    for(const group of index){
+      const macros=[]
+      for(const {id,name,rows} of group.macros){
+        const hits=rows.filter(row=>row.key.includes(term))
+        if(hits.length)macros.push({id,name,hits})
+      }
+      if(macros.length)results.push({path:group.path,macros})
+    }
+    return results
   }
 }
 

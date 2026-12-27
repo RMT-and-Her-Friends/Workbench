@@ -1,9 +1,50 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {stepIndex} from '../ui/macro/step-find.js'
+import {stepIndex,libraryIndex} from '../ui/macro/step-find.js'
 
 const comment=(id,note)=>({kind:'comment',id,note})
 const label=n=>n.title
+
+test('library search keeps owner IDs, folder paths, step numbers and inherited disabled state',()=>{
+  const items=[
+    {id:'a',kind:'macro',parent:'sub',name:'归档',steps:[
+      {id:'g',kind:'group',title:'准备',disabled:true,body:[
+        {id:'if',kind:'if',then:[],else:[comment('same','交接记录')]}]}]},
+    {id:'b',kind:'macro',parent:'sub',name:'导出',steps:[comment('same','交接记录')]},
+    {id:'c',kind:'macro',parent:'other',name:'归档',steps:[comment('same','交接记录')]},
+    {id:'d',kind:'macro',parent:null,name:'空',steps:[]},
+    {id:'sub',kind:'folder',parent:'root',name:'项目'},
+    {id:'root',kind:'folder',parent:null,name:'工作'},
+    {id:'other',kind:'folder',parent:null,name:'项目'}
+  ]
+  const original=structuredClone(items)
+  const search=libraryIndex(items,n=>n.title||n.note)
+  const found=search('交接')
+  assert.deepEqual(found.map(g=>g.path),[['工作','项目'],['项目']])
+  assert.deepEqual(found.map(g=>g.macros.map(m=>m.id)),[['a','b'],['c']])
+  assert.deepEqual(found.flatMap(g=>g.macros.flatMap(m=>m.hits.map(h=>[h.id,h.order,h.disabled]))),
+    [['same','1.A1.B1',true],['same','1',false],['same','1',false]])
+  assert.deepEqual(search('  '),[])
+  assert.deepEqual(search('不存在'),[])
+  assert.deepEqual(items,original)
+})
+
+test('library and local search agree for shared variables, tools and called macros',()=>{
+  const steps=[
+    {id:'get',kind:'tool',rawName:'lookup',args:{key:{$var:'共享.订单号'}}},
+    {id:'call',kind:'call',args:{},macroId:'target'},
+    {id:'note',kind:'comment',note:'查验共享.订单号'}
+  ]
+  const label=(n,targets)=>n.kind==='call'?['调用宏',targets.get(n.macroId)]:n.rawName||n.note
+  const local=stepIndex(steps,n=>label(n,new Map([['target','打印标签']])))
+  const search=libraryIndex([{kind:'macro',id:'root',name:'查询',steps},
+    {kind:'macro',id:'target',name:'打印标签',steps:[]}],label)
+  for(const term of ['共享.订单号','  LOOKup ','打印标签']){
+    const [{path,macros}]=search(term)
+    assert.deepEqual(path,[])
+    assert.deepEqual(macros[0].hits.map(h=>h.id),local(term))
+  }
+})
 
 test('search follows editor order and returns a step once, including disabled and folded branches',()=>{
   const steps=[{kind:'group',id:'group',title:'审核',collapsed:true,disabled:true,body:[
