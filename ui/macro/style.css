@@ -183,6 +183,27 @@ body:not(.macro-mode) #macro-workspace,
 .ms-target {display:flex;align-items:center;margin:8px 14px 0;padding-left:10px;font-size:12px;border-radius:6px;color:var(--accent);background:#8bdbbf10}
 .ms-target button {margin-left:auto;height:30px}
 .ms-target .icon {width:14px}
+.ms-filters {display:grid;grid-template-columns: .8fr 1fr 1.35fr;gap:2px;margin:3px 14px 4px;padding:3px;border-radius:9px;background:#ffffff08}
+.ms-filters button {height:27px;color:var(--muted);gap:5px;padding:0;border-radius:6px;font-size:12px}
+.ms-filters .icon {width:14px}
+.ms-filters button[aria-pressed=true] {background:#ffffff10;color:var(--text);box-shadow:0 1px 3px #0002}
+.ms-filters button[aria-pressed=true] .icon {color:var(--accent)}
+.ms-results [data-action-folder]>summary {min-height:32px;margin:0;color:var(--soft)}
+.ms-results [data-action-folder] .i-folder {width:15px;color:var(--soft)}
+.ms-folder {margin-left:11px;border-left:1px solid var(--line)}
+.ms-folder>.ms-row {margin-left:8px}
+.ms-row {display:flex;align-items:center;border-radius:8px}
+.ms-row:is(:hover,:focus-within) {background:var(--hover)}
+.ms-row .ms-action {flex:1;padding-right:2px;text-align:left}
+.ms-row .ms-action:hover:enabled {background:none}
+.ms-favorite {width:28px;height:28px;padding:0;margin-right:3px;opacity:0;color:var(--muted);flex:none}
+.ms-favorite .icon {width:15px}
+.ms-row:is(:hover,:focus-within) .ms-favorite,.ms-favorite[aria-pressed=true] {opacity:1}
+.ms-favorite[aria-pressed=true] .icon {color:#e9c379;fill:currentColor}
+@media (hover:none) { .ms-favorite {opacity:1} }
+.ms-shortcut .ms-action {height:51px}
+.ms-shortcut .ms-name,.ms-location {display:block;line-height:19px}
+.ms-location {font-size:11px;color:var(--muted)}
 #ms-vars {overflow-y:auto;overscroll-behavior:contain;padding:2px 10px 18px;min-height:0}
 .ms-source h3 {color:var(--muted);font-size:12px;font-weight:500;padding:0 8px;line-height:34px;margin:6px 0 0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .ms-action,.ms-var {width:100%;justify-content:start;gap:10px;height:36px;padding-inline:12px;font-size:13px;color:#d0d1d5}

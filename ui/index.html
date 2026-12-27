@@ -137,8 +137,13 @@
     </div>
     <div id="ms-actions" class="side-catalog" hidden>
       <label class="side-search" data-icon="search">
-        <input type="search" data-role="macro-search" placeholder="搜索动作或工具名" aria-label="搜索动作或工具名" autocomplete="off">
+        <input type="search" data-role="macro-search" placeholder="搜索动作、文件夹或工具名" aria-label="搜索动作、文件夹或工具名" autocomplete="off">
       </label>
+      <div class="ms-filters" role="group" aria-label="筛选动作">
+        <button data-role="macro-filter-all" aria-pressed="true">全部</button>
+        <button data-role="macro-filter-favorites" data-icon="star" aria-pressed="false">收藏</button>
+        <button data-role="macro-filter-recent" data-icon="clock" aria-pressed="false">最近使用</button>
+      </div>
       <div class="ms-target" hidden><span></span><button data-icon="close" title="取消添加到分支" aria-label="取消添加到分支"></button></div>
       <div class="ms-results side-results"></div>
     </div>

@@ -2,6 +2,7 @@ import {h,icon} from '../dom.js'
 import {tool,notify} from '../ai/controls.js'
 import {defaults,fields,suggestions,validateArgs,numberIssue} from './fields.js'
 import {macroSidebar} from './sidebar.js'
+import {customActions} from './palette.js'
 import {definitionIssue} from './action.js'
 import {targetSpec,newTarget,targetIssue,targetSummary,targetEditor} from './target.js'
 import {caughtError,failureEditor,failureIssue,failureSummary} from './failure.js'
@@ -397,18 +398,13 @@ export function editor({uuid,change,render,pickers,openMacro}){
   const opened=new Set()
   let drag
   const sidebar=macroSidebar({categories,symbol,output,branches,stepTitle})
-  function custom(items,active,title){
+  function custom(items,active){
     definitions.clear()
-    const actions=[]
     for(const item of items){
       if(item.kind!=='macro'||!item.action||definitionIssue(item.action))continue
       definitions.set(item.id,item)
-      if(item===active||!item.action.enabled)continue
-      const path=title(item)
-      actions.push({kind:'call',name:'custom-'+item.id,customId:item.id,title:item.name,
-        description:[path,item.action.description].filter(Boolean).join('\n')})
     }
-    sidebar.custom(actions,definitions.get(active?.id)?.action.inputs||[])
+    sidebar.custom(customActions(items,definitions,active),definitions.get(active?.id)?.action.inputs||[])
   }
   function reveal(n){
     opened.add(n.id)

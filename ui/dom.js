@@ -6,6 +6,7 @@ export function h(tag, cls, ...children) {
 }
 
 const paths = {
+  star:'m12 2.8 2.9 5.9 6.5.95-4.7 4.6 1.1 6.5-5.8-3.1-5.8 3.1 1.1-6.5-4.7-4.6 6.5-.95Z',
   journal:'M5 3h14a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Zm3 5h8M8 12h8M8 16h5',
   download:'M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5',
   filter:'M3 6h18M6 12h12M9 18h6',

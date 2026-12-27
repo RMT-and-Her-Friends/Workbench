@@ -17,7 +17,8 @@ for (const dir of ['ui','conformance','tools']) {
     if (file.endsWith('.js') || file.endsWith('.mjs')) run(process.execPath,'--check',path.join(dir,file))
   }
 }
-run(process.execPath,'--test','conformance/ci-result.test.mjs','conformance/organize-rules.test.mjs','conformance/action-compose.test.mjs','conformance/action-links.test.mjs')
+run(process.execPath,'--test','conformance/ci-result.test.mjs','conformance/organize-rules.test.mjs',
+  'conformance/action-compose.test.mjs','conformance/action-links.test.mjs','conformance/palette.test.mjs')
 const cargo = process.env.CARGO || 'cargo'
 run(cargo, 'fmt', '--all', '--', '--check')
 run(cargo, 'test', '--locked', '--all-targets')
@@ -33,6 +34,7 @@ if (!process.argv.includes('--quick')) {
     run(process.execPath, 'conformance/mcp-windows.mjs')
     run(process.execPath, 'conformance/journal-windows.mjs')
     run(process.execPath, 'conformance/action-windows.mjs')
+    run(process.execPath, 'conformance/palette-windows.mjs')
     run(process.execPath, 'conformance/plugins-windows.mjs')
     run(process.execPath, 'conformance/parallel-macros-windows.mjs')
     run(process.execPath, 'conformance/flows-windows.mjs')

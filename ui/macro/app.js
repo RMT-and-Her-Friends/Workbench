@@ -469,7 +469,7 @@ function libraryTree(){
 function render(){
   if(!library)return
   libraryTree()
-  edit.custom(library.items,active,item=>path(item).join(' / '))
+  edit.custom(library.items,active)
   const title=find('.mc-title')
   title.replaceChildren()
   if(active){

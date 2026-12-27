@@ -3,6 +3,7 @@ import {find,role,notify,detail,tool} from '../ai/controls.js'
 import {request} from '../protocol.js'
 import {suggestions,parseLiteral} from './fields.js'
 import {caughtError} from './failure.js'
+import {palettePreferences,paletteRows} from './palette.js'
 import {side,openSide,dismissOverlay,insideSide,selectPanel} from '../views/sidebars.js'
 
 // Clipped previews and omitted images are not JSON. Never write them back.
@@ -77,7 +78,14 @@ function editValue(title,path,preview,apply,remove=false){
 export function macroSidebar({categories,symbol,output,branches,stepTitle}){
   const actions=find('#ms-actions'),vars=find('#ms-vars'),search=role('macro-search')
   const results=find('.ms-results'),target=find('.ms-target')
-  const folded=new Set()
+  const prefs=palettePreferences(()=>localStorage)
+  let mode='all'
+  const filters=['all','favorites','recent'].map(name=>role('macro-filter-'+name))
+  for(const button of filters)button.onclick=()=>{
+    mode=button.dataset.role.slice('macro-filter-'.length)
+    for(const tab of filters)tab.ariaPressed=String(tab===button)
+    catalog()
+  }
   let append,branch,steps,field,snapshot,finished
   const loopButtons=new Map()
   const values=h('div','ms-values')
@@ -89,7 +97,7 @@ export function macroSidebar({categories,symbol,output,branches,stepTitle}){
 
   function updateLoopButtons(){
     for(const [button,spec] of loopButtons){
-      button.disabled=!branch?.inLoop
+      button.disabled=!!spec.blocked||!branch?.inLoop
       button.title=button.disabled?'请先点击循环内的「添加动作」。\n'+spec.description:spec.description
     }
   }
@@ -127,55 +135,83 @@ export function macroSidebar({categories,symbol,output,branches,stepTitle}){
     search.focus()
     search.select()
   }
-  function choose(spec){
+  function choose(spec,id){
     const insert=branch?.insert||append
     if(!insert||actions.inert)return
     cancel()
-    if(search.value){
+    dismissOverlay()
+    insert(spec)
+    prefs.remember(id)
+    if(search.value||mode==='recent'){
       search.value=''
       catalog()
     }
-    dismissOverlay()
-    insert(spec)
+  }
+  function actionRow({spec,id,title,location}){
+    const name=h('span','ms-name',title)
+    if(mode!=='all')name.append(h('span','ms-location',location))
+    const b=h('button','ms-action',icon(symbol(spec)),name,spec.blocked?h('small','','已禁止'):icon('plus'))
+    b.dataset.macroTool=spec.name||spec.kind
+    if(spec.customId)b.dataset.customAction=spec.customId
+    b.title=[spec.description||title,spec.rawName].filter(Boolean).join('\n')
+    b.disabled=!!spec.blocked
+    if(spec.loopOnly)loopButtons.set(b,spec)
+    b.onclick=()=>choose(spec,id)
+    const star=tool('star','',()=>{
+      prefs.toggleFavorite(id)
+      if(mode==='favorites'){
+        const next=row.nextElementSibling||row.previousElementSibling
+        if(spec.loopOnly)loopButtons.delete(b)
+        row.remove()
+        if(!next)catalog()
+        const focus=next?.querySelector('.ms-favorite')||search
+        focus.focus({preventScroll:true})
+      }else updateStar()
+    })
+    star.className='ms-favorite'
+    star.dataset.role='macro-favorite'
+    function updateStar(){
+      const saved=prefs.favorites.has(id)
+      star.ariaPressed=String(saved)
+      star.title=star.ariaLabel=(saved?'取消收藏':'收藏')+'「'+title+'」'
+    }
+    updateStar()
+    const row=h('div',mode==='all'?'ms-row':'ms-row ms-shortcut',b,star)
+    return row
   }
   function catalog(){
     const query=search.value.trim().toLowerCase()
-    const groups=document.createDocumentFragment()
     loopButtons.clear()
-    const groupsToShow=customActions.length?[['自定义动作',customActions],...categories]:categories
-    for(const [label,items] of groupsToShow){
-      const rows=[]
-      for(const spec of items){
-        const title=spec.title||spec.rawName
-        if(query&&![title,spec.description,spec.rawName,label,spec.plugin].some(s=>s?.toLowerCase().includes(query)))continue
-        const b=h('button','ms-action',icon(symbol(spec)),h('span','',title),spec.blocked?h('small','','已禁止'):icon('plus'))
-        b.dataset.macroTool=spec.name||spec.kind
-        if(spec.customId)b.dataset.customAction=spec.customId
-        b.title=[spec.description||title,spec.rawName].filter(Boolean).join('\n')
-        b.disabled=!!spec.blocked
-        if(spec.loopOnly)loopButtons.set(b,spec)
-        b.onclick=()=>choose(spec)
-        rows.push(b)
+    function render(row,depth=0){
+      if(row.spec)return actionRow(row)
+      const {key,label,folderId,items,count}=row
+      const heading=h('summary','',icon('down'),folderId?icon('folder'):null,h('span','',label),h('small','',count))
+      heading.title=label
+      const group=h('details','',heading,...items.map(item=>render(item,depth+1)))
+      if(folderId){
+        group.dataset.actionFolder=folderId
+        if(depth<=5)group.className='ms-folder'
       }
-      if(!rows.length)continue
-      const heading=h('summary','',icon('down'),h('span','',label),h('small','',rows.length))
-      const group=h('details','',heading,...rows)
-      group.open=!!query||!folded.has(label)
+      group.open=!!query||!prefs.folded.has(key)
       group.ontoggle=()=>{
         if(query||!group.isConnected)return
-        if(group.open)folded.delete(label)
-        else folded.add(label)
+        prefs.fold(key,!group.open)
       }
-      groups.append(group)
+      return group
     }
+    const rows=paletteRows(categories,customActions,prefs,mode,query)
+    results.replaceChildren(...rows.map(row=>render(row)))
     updateLoopButtons()
-    results.replaceChildren(groups)
-    if(!results.children.length)results.append(h('p','ms-empty','没有找到匹配的动作'))
+    if(!rows.length){
+      const tip=query?'没有找到匹配的动作':mode==='favorites'?'点击动作旁的星标即可收藏':mode==='recent'?'添加过的动作会显示在这里':'暂无可用动作'
+      results.append(h('p','ms-empty',tip))
+    }
     results.scrollTop=0
   }
   search.oninput=catalog
   search.onkeydown=e=>{
-    if(e.key==='Enter'&&!e.isComposing&&!e.repeat)results.querySelector('details[open] button:enabled')?.click()
+    if(e.key==='Enter'&&!e.isComposing&&!e.repeat)
+      Array.from(results.querySelectorAll('.ms-action:enabled')).find(b=>b.getClientRects().length)?.click()
   }
 
   // A bound input knows which outputs are available before it in this branch.
