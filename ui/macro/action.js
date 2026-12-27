@@ -1,5 +1,6 @@
 import {h,icon} from '../dom.js'
 import {binding,parseLiteral} from './fields.js'
+import {remap} from './action-links.js'
 
 const types={text:'文本',number:'数字',boolean:'开关',choice:'单选',file:'文件',window:'窗口',json:'JSON'}
 const hints={text:'输入文本',number:'输入数字',file:'文件路径',window:'完整窗口标题',json:'输入 JSON'}
@@ -138,9 +139,9 @@ function put(node,key,value,error,raw) {
   }
 }
 
-function field({input,node,edit,pickers,list,defaults=false}) {
+function field({input,node,edit,pickers,list,defaults=false,presetKeys}) {
   const {type,name}=input
-  const key=defaults?'default':name
+  const key=defaults?'default':presetKeys?.get(input)??name
   const title=defaults?'默认值':name
   const label=h('span','ma-label',title)
   label.title=title+' · '+types[type]
@@ -232,17 +233,17 @@ function field({input,node,edit,pickers,list,defaults=false}) {
   return line
 }
 
-export function actionFields({action,node,edit,pickers,list,preset=false}) {
+export function actionFields({action,node,edit,pickers,list,presetKeys}) {
   const root=h('div','ma-fields')
-  const names=new Set(action.inputs.map(i=>i.name))
+  const names=new Set(action.inputs.map(i=>presetKeys?.get(i)??i.name))
   const changed=()=>{ select.selectedIndex=0; edit() }
   const select=role(h('select'),'preset','应用预设')
   function render() {
     root.replaceChildren()
-    if(!preset&&action.presets?.length) {
+    if(!presetKeys&&action.presets?.length) {
       root.append(h('div','ma-field',h('span','ma-label','参数预设'),h('div','mf-control',select)))
     }
-    for(const input of action.inputs)root.append(field({input,node,edit:changed,pickers,list}))
+    for(const input of action.inputs)root.append(field({input,node,edit:changed,pickers,list,presetKeys}))
     const keys=new Set([...Object.keys(node.args??{}),...Object.keys(node.drafts?.action??{})])
     for(const key of keys) {
       if(names.has(key))continue
@@ -285,6 +286,7 @@ function modal({id,title,item,pickers,accept,submit}) {
     dialog.inert=true
     try {
       const issue=await submit()
+      if(issue===false)return
       if(issue)error.textContent=issue
       else close()
     } catch(e) { error.textContent=e.detail||'操作未完成，请重试。' }
@@ -335,6 +337,10 @@ export function runArgs({item,pickers,debug}) {
 export function editAction({item,pickers,save}) {
   const action=structuredClone(item.action??{enabled:true,inputs:[]})
   action.presets??=[]
+  // Preset values follow the input row while the user types, including
+  // temporary duplicate or blank labels. Only saved names leave this dialog.
+  const presetKeys=new Map(action.inputs.map(p=>[p,p.name]))
+  let added=0
   const defaults=new Map()
   const {dialog,body,options}=modal({
     id:'macro-action',title:'自定义动作',item,pickers,accept:'保存',
@@ -345,9 +351,16 @@ export function editAction({item,pickers,save}) {
       if(!result.description)delete result.description
       if(!result.output)delete result.output
       if(!result.presets.length)delete result.presets
+      const keys=new Map(action.inputs.map(p=>[presetKeys.get(p),p.name]).filter(([a,b])=>a!==b))
+      const invalid=definitionIssue({...result,presets:[]})
+      if(invalid)return invalid
+      try {
+        for(const p of result.presets??[])p.args=remap(p.args,keys,'预设「'+p.name+'」')
+      }catch(e){return e.message}
       const issue=definitionIssue(result)
       if(issue)return issue
-      if(!await save(result))return '保存失败，请检查宏库并重试。'
+      for(const key of keys.keys())if(key.startsWith('.'))keys.delete(key)
+      return save(result,keys)
     },
   })
   const inputs=h('div','ma-cards'),presets=h('div','ma-cards')
@@ -360,7 +373,7 @@ export function editAction({item,pickers,save}) {
         card.remove()
       },'trash')
       const card=h('section','ma-card',h('div','ma-row',name,remove),
-        actionFields({action,node:p,pickers:options,edit:()=>{},preset:true}))
+        actionFields({action,node:p,pickers:options,edit:()=>{},presetKeys}))
       presets.append(card)
     }
   }
@@ -381,6 +394,9 @@ export function editAction({item,pickers,save}) {
       renderPresets()
     })
     const remove=button('remove-input','删除参数',()=>{
+      const key=presetKeys.get(input)
+      if(key.startsWith('.'))for(const p of action.presets)put(p,key,undefined)
+      presetKeys.delete(input)
       action.inputs.splice(action.inputs.indexOf(input),1)
       defaults.delete(input)
       card.remove()
@@ -432,6 +448,7 @@ export function editAction({item,pickers,save}) {
   body.append(enabled,description,
     section('input','输入参数','添加参数',()=>{
       const input={name:'',type:'text'}
+      presetKeys.set(input,'.'+(++added))
       action.inputs.push(input)
       appendInput(input).focus()
       renderPresets()

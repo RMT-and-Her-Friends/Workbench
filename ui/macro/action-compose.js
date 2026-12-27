@@ -8,9 +8,9 @@ function root(path){
   const parts=path.split('.')
   return parts.length>1&&['参数','局部','宏','共享'].includes(parts[0])?parts.slice(0,2).join('.'):parts[0]
 }
-function references(n,visit){
+export function references(n,visit){
   function path(obj,key){
-    const replacement=visit(obj[key])
+    const replacement=visit(obj[key],obj,key)
     if(replacement!==undefined)obj[key]=replacement
   }
   function value(v){
@@ -31,7 +31,7 @@ function references(n,visit){
       if(n.probe)references(n.probe,visit)
   }
 }
-function branches(n){
+export function branches(n){
   if(n.kind==='if')return {then:n.then,else:n.else}
   if(n.kind==='try')return {body:n.body,catch:n.catch,finally:n.finally}
   return n.kind==='flow'?n.branches:{}

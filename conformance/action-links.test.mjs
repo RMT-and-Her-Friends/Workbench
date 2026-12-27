@@ -1,0 +1,115 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {findCalls,planEdit,remap} from '../ui/macro/action-links.js'
+
+const ref=$var=>({$var})
+const input=(name,type='number')=>({name,type})
+const macro=(id,steps)=>({kind:'macro',id,name:id,steps})
+const call=(args,macroId='target')=>({kind:'call',macroId,args})
+const path=m=>'测试 / '+m.name
+function plan(item,others,action,changes=[]){
+  const calls=findCalls([item,...others],item)
+  return planEdit({item,action,names:new Map(changes),calls,path,triggerName:t=>t.id})
+}
+
+test('find nested references in editor order, including disabled, async and hidden macros',()=>{
+  const item=macro('target',[])
+  const owner=macro('parent',[
+    call({},'other'),
+    {kind:'if',then:[],else:[{kind:'try',body:[],catch:[call({})],finally:[]}]},
+    {kind:'flow',disabled:true,branches:{first:[],second:[{...call({}),mode:'async'}]}},
+    {...call({}),disabled:true}
+  ])
+  const calls=findCalls([item,owner,{kind:'folder'}],item)
+  assert.deepEqual(calls.map(c=>[c.owner.name,c.order,c.disabled,c.node.mode]),[
+    ['parent','2.B1.B1',false,undefined],['parent','3.B1',true,'async'],['parent','4',true,undefined]
+  ])
+})
+
+test('rename updates only bound paths, including branch feedback, trigger and draft rows, with exact rollback',()=>{
+  const item=macro('target',[
+    {kind:'flow',args:{literal:'参数.数量',nested:[ref('参数.数量.子项'),ref('参数.数量级')]},
+      probe:{kind:'tool',args:{v:ref('参数.数量')}},
+      feedback:{body:'参数.数量.id'},branches:{body:[
+        {kind:'if',left:'参数.数量',right:ref('参数.数量'),then:[
+          {kind:'variable',op:'compareSet',expected:ref('参数.数量'),value:ref('参数.数量')},
+          {kind:'task',taskId:ref('参数.数量')},
+          {...call({数量:ref('参数.数量')},'other'),drafts:{call:[{name:'数量',value:ref('参数.数量')}]}}
+        ],else:[]}
+      ]}},
+    {kind:'return',value:{literal:{$var:'参数.数量',tag:1},source:ref('参数.数量')}}
+  ])
+  item.action={inputs:[input('数量')],output:'参数.数量.value'}
+  item.triggers=[{id:'a',enabled:false,args:{数量:0,extra:false}}]
+  const caller=macro('parent',[
+    {...call({数量:ref('参数.数量')}),drafts:{action:{数量:'invalid'}}},
+    {...call({数量:1}),drafts:{call:[{name:'数量',value:ref('参数.数量')},{name:'',value:null}]}}
+  ])
+  const before=structuredClone([item,caller])
+  const edit=plan(item,[caller],{inputs:[input('件数')],output:item.action.output},[['数量','件数']])
+  assert.deepEqual([item,caller],before)
+  assert.deepEqual(edit.warnings,[])
+  const rollback=edit.apply()
+  const [flow,end]=item.steps
+  assert.deepEqual(flow.args,{literal:'参数.数量',nested:[ref('参数.件数.子项'),ref('参数.数量级')]})
+  assert.equal(flow.feedback.body,'参数.件数.id')
+  assert.deepEqual(flow.probe.args.v,ref('参数.件数'))
+  const [branch]=flow.branches.body
+  assert.equal(branch.left,'参数.件数')
+  assert.deepEqual(branch.right,ref('参数.件数'))
+  assert.deepEqual(branch.then[0].expected,ref('参数.件数'))
+  assert.deepEqual(branch.then[1].taskId,ref('参数.件数'))
+  assert.deepEqual(branch.then[2].args,{数量:ref('参数.件数')})
+  assert.deepEqual(branch.then[2].drafts.call[0],{name:'数量',value:ref('参数.件数')})
+  assert.deepEqual(end.value,{literal:{$var:'参数.数量',tag:1},source:ref('参数.件数')})
+  assert.equal(item.action.output,'参数.件数.value')
+  assert.deepEqual(item.triggers[0].args,{件数:0,extra:false})
+  assert.deepEqual(caller.steps[0].args,{件数:ref('参数.数量')})
+  assert.deepEqual(caller.steps[0].drafts.action,{件数:'invalid'})
+  assert.deepEqual(caller.steps[1].drafts.call[0],{name:'件数',value:ref('参数.数量')})
+  rollback()
+  assert.deepEqual([item,caller],before)
+})
+
+test('swap parameters in 50 callers without losing values or changing independent copies',()=>{
+  const item=macro('target',[{kind:'return',value:[ref('参数.甲'),ref('参数.乙')]}])
+  item.action={inputs:[input('甲'),input('乙')]}
+  const owners=Array.from({length:50},(_,i)=>macro('m'+i,[call({甲:i,乙:i+1}),call({甲:99},'copy')]))
+  const changes=[['甲','乙'],['乙','甲']]
+  const edit=plan(item,owners,{inputs:[input('乙'),input('甲')]},changes)
+  assert.equal(edit.affected.size,50)
+  edit.apply()
+  owners.forEach(({steps},i)=>{
+    assert.deepEqual(steps[0].args,{乙:i,甲:i+1})
+    assert.deepEqual(steps[1].args,{甲:99})
+  })
+  assert.deepEqual(item.steps[0].value,[ref('参数.乙'),ref('参数.甲')])
+  assert.deepEqual(remap({甲:0,乙:false},new Map(changes),'预设'),{乙:0,甲:false})
+})
+
+test('reject name collisions in later calls without partially updating earlier ones',()=>{
+  const item=macro('target',[])
+  item.action={inputs:[input('旧')]}
+  const owner=macro('parent',[call({旧:1}),call({旧:2,新:3})])
+  const before=structuredClone([item,owner])
+  assert.throws(()=>plan(item,[owner],{inputs:[input('新')]},[['旧','新']]),/测试 \/ parent · 步骤 2.*新/)
+  assert.deepEqual([item,owner],before)
+  assert.throws(()=>remap({旧:0,新:false},new Map([['旧','新']]),'预设'),/预设.*重名/)
+  assert.throws(()=>remap({新:0},new Map([['旧','新']]),'预设'),/预设.*重名/)
+})
+
+test('impact reports removed, changed, newly mandatory inputs and keeps old values when confirmed',()=>{
+  const item=macro('target',[{kind:'return',value:ref('参数.甲')}])
+  item.action={inputs:[input('甲'),input('乙'),{...input('丙','choice'),options:['一','二']}]}
+  item.triggers=[{id:'定时',args:{甲:7}}]
+  const owner=macro('订单',[call({甲:42})])
+  const next={inputs:[input('乙','text'),{...input('丙','choice'),options:['一']},{...input('丁'),required:true}]}
+  const edit=plan(item,[owner],next)
+  assert.equal(edit.warnings.length,4)
+  assert.deepEqual(edit.locations,['当前宏 · 步骤 1','测试 / 订单 · 步骤 1','触发器 · 定时'])
+  assert.equal(item.action.inputs[0].name,'甲')
+  edit.apply()
+  assert.equal(item.action,next)
+  assert.deepEqual(owner.steps[0].args,{甲:42})
+  assert.deepEqual(item.triggers[0].args,{甲:7})
+})

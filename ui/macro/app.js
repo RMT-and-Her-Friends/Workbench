@@ -355,8 +355,10 @@ function options(item){
   const menu=h('div','mc-choices')
   const d=dialog(item.name,menu)
   const add=(key,label,symbol,fn)=>menu.append(button(key,label,()=>{d.close();fn()},symbol))
+  const refs=folder?null:custom.references(item)
   if(!folder){
     add('macro-journal','查看日志','journal',()=>{select(item,true);journal.forMacro(item.id)})
+    if(item.action||refs.count)add('macro-references','查看引用 · '+refs.count,'search',refs.show)
     if(running(item))return
     add('macro-action','自定义动作…','layers',()=>{select(item,true);custom.configure(item)})
     if(item.steps.length)add('macro-extract','封装步骤…','macro',()=>{select(item,true);custom.extract(item)})
@@ -393,7 +395,7 @@ function options(item){
   })
   add('macro-delete','删除'+name,'trash',()=>{
     if(siblings(item.id).length)return notify('请先移出或删除文件夹中的内容。')
-    const count=folder?0:custom.references(item)
+    const count=refs?.count
     const warning=count?'另有 '+count+' 个宏引用它，删除后这些调用将失效。':''
     confirmAction({title:'删除'+name+'？',description:'将从本机删除「'+item.name+'」，此操作无法恢复。'+warning,label:'删除',action:'macro-delete-ok',accept:()=>{
       library.items=library.items.filter(i=>i!==item)
@@ -407,7 +409,7 @@ function markRun(item){
   if(!entry)return
   const {button,badge,more}=entry
   const job=running(item)
-  more.title=job?'查看日志':'管理 '+item.name
+  more.title=job?'查看日志和引用':'管理 '+item.name
   badge.hidden=!job
   if(!job){
     delete button.dataset.runState
@@ -1024,9 +1026,13 @@ export function initMacros(config){
         }})
     }
   }
-  edit=editor({uuid,change:changed,render,pickers})
+  edit=editor({uuid,change:changed,render,pickers,openMacro:id=>{
+    const target=parent(id)
+    if(target?.kind==='macro')select(target,true)
+  }})
   custom=actionLibrary({items:()=>library.items,uuid,pickers,select,reveal:edit.reveal,
-    async commit(item,apply){
+    path:item=>path(item).join(' / '),triggerName:describeTrigger,
+    async commit(item,apply,affected=[]){
       if(!await persist()||running(item))return false
       const undo=apply()
       changed(item,true)
@@ -1037,6 +1043,7 @@ export function initMacros(config){
         return false
       }
       records.delete(item)
+      for(const owner of affected)if(!running(owner))records.delete(owner)
       render()
       return true
     }

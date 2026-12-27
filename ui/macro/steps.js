@@ -393,7 +393,7 @@ function reviewDefinition(n,spec,accept){
     accept()
   })
 }
-export function editor({uuid,change,render,pickers}){
+export function editor({uuid,change,render,pickers,openMacro}){
   const opened=new Set()
   let drag
   const sidebar=macroSidebar({categories,symbol,output,branches,stepTitle})
@@ -622,6 +622,17 @@ export function editor({uuid,change,render,pickers}){
           save.oninput=()=>{n.saveAs=save.value.trim();edit();sidebar.refreshVariables()}
           const label=call?(n.mode==='async'?'保存任务 ID 到':'保存返回值到'):task&&n.op==='wait'?'保存返回值到':'保存结果到'
           const row=h('label','mc-output',label,save,variable||call||task?null:h('small','',spec.plugin+' / '+spec.rawName))
+          if(call){
+            const jump=button('call-open','打开原宏',()=>openMacro(n.macroId),'macro')
+            const updateTarget=()=>{
+              jump.hidden=!targets.has(n.macroId)
+              jump.title=targets.get(n.macroId)||''
+            }
+            data.addEventListener('input',updateTarget)
+            data.addEventListener('change',updateTarget)
+            updateTarget()
+            data.append(jump)
+          }
           const removed=n.probe&&spec.flow?.probe!==true
           if(removed||n.definition&&!sameDefinition(n,spec))body.append(reviewDefinition(n,spec,()=>{change();render()}))
           body.append(data)

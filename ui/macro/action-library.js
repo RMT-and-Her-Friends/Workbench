@@ -5,6 +5,7 @@ import {dialog,button,branches,isLoop,stepTitle,describe} from './steps.js'
 import {editAction,definitionIssue} from './action.js'
 import {parseLiteral} from './fields.js'
 import {exportAction,importAction,extractAction} from './action-compose.js'
+import {findCalls,planEdit} from './action-links.js'
 
 function preview(title,label,submit,...content){
   const error=h('p','ma-warning')
@@ -47,18 +48,57 @@ function summary(items){
   return list
 }
 
-export function actionLibrary({items,uuid,pickers,select,reveal,commit}){
+function confirmImpact(plan){
+  return new Promise(resolve=>{
+    let accepted=false
+    const list=h('div','ma-selection',...plan.locations.map(s=>h('div','',s)))
+    const cancel=button('impact-cancel','返回修改',()=>d.close())
+    const save=button('impact-confirm','仍然保存',()=>{accepted=true;d.close()})
+    save.className='primary'
+    const d=dialog('检查参数变更',h('div','ma-preview',
+      h('strong','',plan.warnings.join('、')),
+      h('p','','以下位置可能需要调整。已填写的值会保留，参数不匹配时调用或触发可能失败。'),
+      list,h('div','ma-buttons',cancel,save)))
+    d.addEventListener('close',()=>resolve(accepted),{once:true})
+    cancel.focus()
+  })
+}
+
+export function actionLibrary({items,uuid,pickers,select,reveal,commit,path,triggerName}){
   function references(item){
-    const calls=list=>list.some(n=>n.kind==='call'&&n.macroId===item.id||branches(n).some(b=>calls(b.steps)))
-    return items().filter(m=>m!==item&&m.kind==='macro'&&calls(m.steps)).length
+    const calls=findCalls(items(),item)
+    const count=new Set(calls.map(c=>c.owner)).size
+    return {count,show(){
+      const list=h('div','mc-choices ma-references')
+      const title=count?count+' 个宏 · '+calls.length+' 处调用':'暂时没有宏调用此动作。'
+      const d=dialog('引用「'+item.name+'」的宏',h('p','',title),list)
+      for(const {owner,node,order,disabled} of calls){
+        const label=path(owner)
+        const info='步骤 '+order+' · '+(node.mode==='async'?'异步':'同步')+(disabled?' · 已禁用':'')
+        const row=button('action-reference',h('span','',label),()=>{
+          d.close()
+          select(owner,true)
+          reveal(node)
+        },'macro')
+        row.append(h('small','',info))
+        row.dataset.macroId=owner.id
+        row.dataset.step=node.id
+        row.title=label+' · '+info
+        list.append(row)
+      }
+    }}
   }
 
   function configure(item){
-    editAction({item,pickers,save:action=>commit(item,()=>{
-      const previous=item.action
-      item.action=action
-      return ()=>{item.action=previous}
-    })})
+    editAction({item,pickers,async save(action,names){
+      let plan
+      try{
+        plan=planEdit({item,action,names,calls:findCalls(items(),item),path,triggerName})
+      }catch(error){return error.message}
+      if(plan.locations.length&&!await confirmImpact(plan))return false
+      if(!await commit(item,plan.apply,plan.affected))return '保存失败，请检查宏库并重试。'
+      if(names.size)notify('参数已更名，已同步更新相关引用。')
+    }})
   }
 
   function exportBundle(item){

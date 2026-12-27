@@ -38,6 +38,10 @@
 .ma-field {display:grid;align-items:start;grid-template-columns:100px minmax(0,1fr);gap:0 8px}
 .ma-body .ma-output {padding-top:12px}
 .ma-call-options>.mf-field {margin-top:8px}
+.mc-call [data-role=call-open] {color:var(--accent);gap:6px}
+.ma-references button {gap:9px}
+.ma-references span {min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ma-references small {flex:none;color:var(--muted);margin-left:auto}
 .ma-field:has(.mf-bind) {grid-template-columns:86px minmax(0,1fr) 26px}
 .ma-label {line-height:30px;font-size:13px;color:var(--soft);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ma-label .mf-required {margin:0 0 0 2px}

@@ -1,0 +1,126 @@
+import {branches,references} from './action-compose.js'
+
+function walk(list,visit,prefix='',disabled=false){
+  list.forEach((node,index)=>{
+    const order=prefix+(index+1)
+    const inactive=disabled||!!node.disabled
+    visit(node,order,inactive)
+    Object.values(branches(node)).forEach((steps,i)=>{
+      const suffix=i<26?String.fromCharCode(65+i):(i+1)+'.'
+      walk(steps,visit,order+'.'+suffix,inactive)
+    })
+  })
+}
+
+export function findCalls(items,item){
+  const calls=[]
+  for(const owner of items){
+    if(owner.kind!=='macro')continue
+    walk(owner.steps,(node,order,disabled)=>{
+      if(node.kind==='call'&&node.macroId===item.id)calls.push({owner,node,order,disabled})
+    })
+  }
+  return calls
+}
+
+// Move all keys in one pass so swaps preserve both values. Extra arguments
+// may already occupy a destination name, even on a disabled call.
+function checkKeys(keys,names,where){
+  for(const key of names.values()){
+    if(!names.has(key)&&keys.includes(key))
+      throw new Error(where+' 已有参数「'+key+'」，请先处理重名参数，原值已保留。')
+  }
+}
+export function remap(args,names,where){
+  const keys=Object.keys(args)
+  checkKeys(keys,names,where)
+  if(!keys.some(k=>names.has(k)))return args
+  return Object.fromEntries(keys.map(k=>[names.get(k)??k,args[k]]))
+}
+
+function changedInputs(before,after,names){
+  const changes=new Map()
+  const next=new Map(after.map(p=>[p.name,p]))
+  for(const old of before){
+    const name=names.get(old.name)??old.name
+    const input=next.get(name)
+    next.delete(name)
+    if(!input)changes.set(old.name,'删除「'+old.name+'」')
+    else if(input.type!==old.type)changes.set(old.name,'更改「'+name+'」的类型')
+    else if(old.type==='choice'&&old.options.some(v=>!input.options.includes(v)))
+      changes.set(old.name,'移除「'+name+'」的选项')
+    else if(input.required&&!Object.hasOwn(input,'default')&&(!old.required||Object.hasOwn(old,'default')))
+      changes.set(old.name,'「'+name+'」改为必填且无默认值')
+  }
+  for(const input of next.values()){
+    if(input.required&&!Object.hasOwn(input,'default'))changes.set(input.name,'新增必填参数「'+input.name+'」')
+  }
+  return changes
+}
+
+// Build a reversible set of edits. Never replace a running macro or its nodes.
+// Only the source macro owns the 参数.* namespace. A caller's values belong
+// to that caller, even if both macros happen to use identical input names.
+export function planEdit({item,action,names,calls,path,triggerName}){
+  const changes=changedInputs(item.action?.inputs??[],action.inputs,names)
+  const locations=new Set(),patches=[],affected=new Set()
+  function patch(obj,key,value){
+    if(value!==obj[key])patches.push({obj,key,value,old:obj[key],exists:Object.hasOwn(obj,key)})
+  }
+  function binding(value,obj,key,where){
+    if(typeof value!=='string')return
+    const parts=value.split('.')
+    if(parts[0]!=='参数')return
+    if(changes.size&&(parts.length===1||changes.has(parts[1])))locations.add(where)
+    if(names.has(parts[1])){
+      parts[1]=names.get(parts[1])
+      patch(obj,key,parts.join('.'))
+    }
+  }
+  if(names.size||changes.size){
+    walk(item.steps,(node,order)=>{
+      const update=(value,obj,key)=>binding(value,obj,key,'当前宏 · 步骤 '+order)
+      references(node,update)
+      if(node.kind==='flow'&&node.feedback){
+        for(const [key,value] of Object.entries(node.feedback))update(value,node.feedback,key)
+      }
+      if(node.kind==='call')for(const row of node.drafts?.call??[])references({kind:'return',value:row.value},update)
+    })
+    if(action.output&&action.output===item.action?.output)
+      binding(action.output,action,'output','当前宏 · 返回值')
+    for(const p of action.presets??[]){
+      if([...changes.keys()].some(k=>Object.hasOwn(p.args,names.get(k)??k)))locations.add('预设 · '+p.name)
+    }
+    function argumentsAt(node,where){
+      const rows=node.drafts?.call??[]
+      checkKeys(rows.map(row=>row.name),names,where)
+      if(node.args)patch(node,'args',remap(node.args,names,where))
+      if(node.drafts?.action)patch(node.drafts,'action',remap(node.drafts.action,names,where))
+      for(const row of rows)if(names.has(row.name))patch(row,'name',names.get(row.name))
+    }
+    for(const {owner,node,order} of calls){
+      const where=path(owner)+' · 步骤 '+order
+      argumentsAt(node,where)
+      affected.add(owner)
+      if(changes.size)locations.add(where)
+    }
+    for(const t of item.triggers??[]){
+      const where='触发器 · '+triggerName(t)
+      argumentsAt(t,where)
+      if(changes.size)locations.add(where)
+    }
+  }
+  patch(item,'action',action)
+  return {
+    warnings:[...changes.values()],locations:[...locations],affected,
+    apply(){
+      for(const p of patches)p.obj[p.key]=p.value
+      return ()=>{
+        for(const p of patches){
+          if(p.exists)p.obj[p.key]=p.old
+          else delete p.obj[p.key]
+        }
+      }
+    }
+  }
+}
