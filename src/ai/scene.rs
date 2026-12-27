@@ -32,7 +32,7 @@ pub(super) fn capture(
             let title = &params["windowTitle"];
             rmt_window::validate(title)?;
             // The service and recording_target must use the same host session.
-            let windows = (list.invoke)(Default::default(), stop)?;
+            let windows = list.call(Default::default(), stop)?;
             let id = rmt_window::unique_id(&windows, title)?;
             rmt_window::recording_target(id, session, stop, title)?
         }

@@ -1,24 +1,29 @@
 //! One service binding per caller. All tools in the same invocation of the
 //! macro engine or agent share it. Entries do not keep retired services alive.
-use super::{CallError, Server, State, logging::SessionLog};
+use super::{CallError, Connection, Server, State, logging::SessionLog};
 use crate::plugins::{Instance, ServicePolicy};
 use rmcp::{
     RoleClient,
+    model::{CallToolRequestParams, ClientRequest, JsonRpcMessage, RequestId},
     service::{RxJsonRpcMessage, TxJsonRpcMessage},
     transport::{TokioChildProcess, Transport},
 };
 use rmt_workbench::storage;
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     sync::{Arc, Mutex, Weak},
+    time::Duration,
 };
-use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{OnceCell, OwnedSemaphorePermit, RwLock, Semaphore, oneshot, watch};
 
 pub(super) struct Endpoint {
     pub sync: tokio::sync::Mutex<()>,
     pub state: Mutex<State>,
-    pub calls: Option<Semaphore>,
+    pub calls: Option<Arc<Semaphore>>,
+    pub busy: RwLock<()>,
 }
 
 impl Endpoint {
@@ -30,9 +35,180 @@ impl Endpoint {
         Self {
             sync: Default::default(),
             state: Default::default(),
-            calls: limit.map(Semaphore::new),
+            calls: limit.map(|n| Arc::new(Semaphore::new(n))),
+            busy: Default::default(),
         }
     }
+}
+
+// rmcp's high-level call_tool handles multi-round replies, but hides the
+// request ID and stops waiting on cancellation. Pass a local key to our
+// transport only. It removes the key before writing to the plugin and binds
+// the slot to the actual JSON-RPC ID for each round.
+const CALL_KEY: &str = "local.rmt/internalCall";
+type ActiveCalls = HashMap<u64, Option<oneshot::Receiver<()>>>;
+
+#[derive(Clone, Default)]
+pub(super) struct CallTracker(Arc<Mutex<ActiveCalls>>);
+
+pub(super) struct PendingCalls {
+    tracker: CallTracker,
+    calls: HashMap<RequestId, oneshot::Sender<()>>,
+}
+
+impl CallTracker {
+    pub fn pair() -> (Self, PendingCalls) {
+        let tracker = Self::default();
+        (
+            tracker.clone(),
+            PendingCalls {
+                tracker,
+                calls: HashMap::new(),
+            },
+        )
+    }
+
+    pub fn begin(&self, params: &mut CallToolRequestParams) -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let key = NEXT.fetch_add(1, Ordering::Relaxed);
+        params
+            .meta
+            .get_or_insert_default()
+            .insert(CALL_KEY.into(), key.into());
+        self.0.lock().unwrap().insert(key, None);
+        key
+    }
+
+    fn take_pending(&self, key: u64) -> Option<oneshot::Receiver<()>> {
+        // Removal and prepare() use the same lock. If cancelled before the
+        // transport claims it, this key can never be sent later.
+        let mut reply = self.0.lock().unwrap().remove(&key).flatten()?;
+        (reply.try_recv() == Err(oneshot::error::TryRecvError::Empty)).then_some(reply)
+    }
+
+    pub fn finish(
+        &self,
+        key: u64,
+        permit: OwnedSemaphorePermit,
+        session: &Arc<Connection>,
+        endpoint: &Arc<Endpoint>,
+    ) {
+        let Some(reply) = self.take_pending(key) else {
+            return;
+        };
+        let endpoint = Arc::downgrade(endpoint);
+        let session = Arc::downgrade(session);
+        tokio::spawn(async move {
+            let _permit = permit;
+            // A cooperative plugin may stop silently. After a short grace
+            // period, queue a fair writer so new calls cannot keep the old
+            // connection alive forever. Let every other active call finish.
+            tokio::select! {
+                biased;
+                _ = reply => (),
+                _ = async {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let Some(endpoint) = endpoint.upgrade() else { return };
+                    let _idle = endpoint.busy.write().await;
+                    let _refresh = endpoint.sync.lock().await;
+                    if let Some(session) = session.upgrade() && !session.closed() {
+                        session.log.event("warn", "中断的工具调用未返回，正在关闭空闲服务连接");
+                        session.service.cancellation_token().cancel();
+                    }
+                } => (),
+            }
+        });
+    }
+}
+
+impl PendingCalls {
+    fn prepare(&mut self, message: &mut TxJsonRpcMessage<RoleClient>) -> bool {
+        if let JsonRpcMessage::Request(r) = message
+            && let ClientRequest::CallToolRequest(call) = &mut r.request
+        {
+            let Some(key) = call
+                .params
+                .meta
+                .as_mut()
+                .and_then(|meta| meta.remove(CALL_KEY))
+                .and_then(|value| value.as_u64())
+            else {
+                return false;
+            };
+            let mut active = self.tracker.0.lock().unwrap();
+            let Some(slot) = active.get_mut(&key) else {
+                return false;
+            };
+            let (done, reply) = oneshot::channel();
+            *slot = Some(reply);
+            self.calls.insert(r.id.clone(), done);
+        }
+        true
+    }
+
+    fn received(&mut self, message: &RxJsonRpcMessage<RoleClient>) {
+        let id = match message {
+            JsonRpcMessage::Response(r) => Some(&r.id),
+            JsonRpcMessage::Error(e) => e.id.as_ref(),
+            _ => None,
+        };
+        if let Some(id) = id {
+            // Dropping the sender also wakes the waiter on disconnect.
+            self.calls.remove(id);
+        }
+    }
+}
+
+#[test]
+fn only_the_active_wire_request_can_release_a_slot() {
+    use oneshot::error::TryRecvError;
+    use rmcp::model::CallToolRequest;
+    use serde_json::json;
+
+    let (tracker, mut pending) = CallTracker::pair();
+    let request = |id| {
+        let mut params = CallToolRequestParams::new("probe");
+        params
+            .meta
+            .get_or_insert_default()
+            .insert("progressToken".into(), json!(id));
+        let key = tracker.begin(&mut params);
+        let request = ClientRequest::CallToolRequest(CallToolRequest::new(params));
+        (
+            key,
+            TxJsonRpcMessage::<RoleClient>::request(request, RequestId::Number(id)),
+        )
+    };
+    let (unsent, mut stale) = request(1);
+    assert!(tracker.take_pending(unsent).is_none());
+    assert!(!pending.prepare(&mut stale));
+
+    let (first, mut a) = request(2);
+    let (second, mut b) = request(3);
+    assert!(pending.prepare(&mut a));
+    assert!(pending.prepare(&mut b));
+    assert_eq!(
+        serde_json::to_value(a).unwrap()["params"],
+        json!({"name":"probe","_meta":{"progressToken":2}})
+    );
+    // A response can beat the cancellation of a different, still-running call.
+    pending.received(
+        &serde_json::from_value(json!({
+            "jsonrpc":"2.0","id":3,"result":{"content":[]}
+        }))
+        .unwrap(),
+    );
+    assert!(tracker.take_pending(second).is_none());
+    let mut waiting = tracker.take_pending(first).unwrap();
+    assert_eq!(waiting.try_recv(), Err(TryRecvError::Empty));
+    pending.received(
+        &serde_json::from_value(json!({
+            "jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"failed"}
+        }))
+        .unwrap(),
+    );
+    assert_eq!(waiting.try_recv(), Err(TryRecvError::Closed));
+    assert!(pending.calls.is_empty());
 }
 
 // Keep internal identifiers out of the namespace accepted by the UI, even
@@ -140,6 +316,7 @@ impl Monitor {
 // while the child is still exiting, and an old snapshot may outlive the child.
 struct Child {
     transport: TokioChildProcess,
+    pending: Option<PendingCalls>,
     log: Arc<SessionLog>,
     _data: InstanceData,
     slot: Option<OwnedSemaphorePermit>,
@@ -155,9 +332,11 @@ impl ManagedChild {
         slot: Option<OwnedSemaphorePermit>,
         closing: watch::Receiver<bool>,
         log: Arc<SessionLog>,
+        pending: Option<PendingCalls>,
     ) -> Self {
         Self(Some(Child {
             transport,
+            pending,
             log,
             _data: data,
             slot,
@@ -171,9 +350,15 @@ impl Transport<RoleClient> for ManagedChild {
 
     fn send(
         &mut self,
-        item: TxJsonRpcMessage<RoleClient>,
+        mut item: TxJsonRpcMessage<RoleClient>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-        self.0.as_mut().unwrap().transport.send(item)
+        let child = self.0.as_mut().unwrap();
+        let ready = child
+            .pending
+            .as_mut()
+            .is_none_or(|pending| pending.prepare(&mut item));
+        let send = ready.then(|| child.transport.send(item));
+        async move { send.ok_or(std::io::ErrorKind::Interrupted)?.await }
     }
 
     async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleClient>> {
@@ -183,7 +368,12 @@ impl Transport<RoleClient> for ManagedChild {
             _ = child.closing.wait_for(|closing| *closing) => None,
             message = child.transport.receive() => {
                 match &message {
-                    Some(message) => child.log.observe(message),
+                    Some(message) => {
+                        if let Some(pending) = &mut child.pending {
+                            pending.received(message);
+                        }
+                        child.log.observe(message);
+                    }
                     None => child.log.event("warn", "MCP 服务连接断开"),
                 }
                 message

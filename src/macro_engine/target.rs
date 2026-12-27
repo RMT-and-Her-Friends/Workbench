@@ -1,10 +1,12 @@
 //! A single ordered lookup followed by at most one action. Only an explicit
 //! miss may advance the chain. Preview and execution share the same resolver.
 use super::{
-    Action, Engine, Entry, Fault, Map, Node, Run, Step, Value, ai_tools, check_values, json, marker,
+    Action, CallOptions, DesktopStep, Engine, Entry, Fault, Map, Node, Run, Step, Value, ai_tools,
+    check_values, json, marker,
 };
+use crate::mcp::CallError;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::{sync::atomic::AtomicBool, time::Duration};
 
 #[derive(Serialize, Deserialize, PartialEq, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
@@ -461,6 +463,13 @@ fn geometry(_: Option<&str>, _: &Run<'_>) -> Result<(Area, Point), String> {
     Err("定位点击仅支持 Windows。".into())
 }
 
+#[cfg(windows)]
+use rmt_window::desktop_click_target;
+#[cfg(not(windows))]
+fn desktop_click_target(_: i32, _: i32) -> Result<String, String> {
+    Err("定位点击仅支持 Windows。".into())
+}
+
 impl Target {
     pub(super) fn validate(
         &mut self,
@@ -493,20 +502,7 @@ impl Target {
             Scope::Desktop => Ok(None),
             Scope::Foreground => Ok(Some(run.tools.foreground_window()?)),
             Scope::Window => {
-                let values = run.call(
-                    run.list.ok_or("无法列出窗口。")?,
-                    Ok(Map::new()),
-                    None,
-                    0,
-                    None,
-                    &|mut event| {
-                        if let Some(obj) = event.as_object_mut() {
-                            obj.remove("windows");
-                            obj.remove("result");
-                        }
-                        emit(event)
-                    },
-                )?;
+                let values = run.list_windows(0, emit)?;
                 let selected = rmt_window::unique_id(
                     &values,
                     self.window_title.as_ref().ok_or("请先选择窗口。")?,
@@ -529,7 +525,11 @@ impl Target {
             for (i, l) in self.locators.iter().enumerate() {
                 run.tools.check()?;
                 if let Some(slot) = l.detector {
-                    let result = run.call(slot, Ok(l.params(window)), None, 0, None, emit)?;
+                    let mut options = CallOptions::default();
+                    if !self.preview && self.scope == Scope::Desktop {
+                        options.desktop = DesktopStep::Lookup;
+                    }
+                    let result = run.call(slot, Ok(l.params(window)), None, options, emit)?;
                     if let Some(point) = matched(l.method, &result)? {
                         return Ok((i, point));
                     }
@@ -568,11 +568,27 @@ impl Target {
         let id = self.bind(run, emit)?;
         let window = id.as_deref();
         let (area, _) = geometry(window, run)?;
+        self.act_in_area(run, window, area, emit, desktop_click_target)
+    }
+
+    fn act_in_area(
+        &self,
+        run: &mut Run<'_>,
+        window: Option<&str>,
+        area: Area,
+        emit: &dyn Fn(Value) -> bool,
+        inspect: impl Fn(i32, i32) -> Result<String, String>,
+    ) -> Result<Value, Fault> {
         let (index, point) = self.locate(run, window, &area, emit)?;
-        run.tools.check()?;
         area.check(point)?;
         let l = &self.locators[index];
         let (x, y) = point;
+        let stamp = if !self.preview && self.scope == Scope::Desktop {
+            Some(inspect(x, y)?)
+        } else {
+            None
+        };
+        run.tools.check()?;
         let label = format!(
             "{}{} · ({x}, {y})",
             if index == 0 {
@@ -606,12 +622,47 @@ impl Target {
                     ("y".into(), json!(y)),
                 ])
             };
+            // Only re-read the exact approved detector, never the chain,
+            // a fallback or a write. The registry still checks its binding,
+            // cancellation and current permission on the second read.
+            let detector = l.detector.map(|slot| &run.entries[slot]);
+            let verify = |stop: &AtomicBool| -> Result<String, CallError> {
+                let changed = "桌面点击目标、位置或前台窗口已变化，未点击。";
+                let expected = stamp.as_ref().ok_or(CallError::Changed)?;
+                if inspect(x, y)? != *expected {
+                    return Err(changed.into());
+                }
+                if let Some(entry) = detector {
+                    if entry.spec["readOnly"] != true
+                        || !matches!(
+                            entry.spec["group"].as_str(),
+                            Some("vision" | "ocr" | "external")
+                        )
+                    {
+                        return Err(CallError::Changed);
+                    }
+                    let mut args = l.params(None);
+                    check_values(&entry.spec["parameters"], &mut args, false)?;
+                    let result = entry.call(args, stop)?;
+                    if matched(l.method, &result)? != Some(point) || inspect(x, y)? != *expected {
+                        return Err(changed.into());
+                    }
+                }
+                Ok(expected.clone())
+            };
+            let mut options = CallOptions::default();
+            if stamp.is_some() {
+                options.desktop = DesktopStep::Click(&verify);
+            }
             run.call(
                 l.action.ok_or("点击工具不可用。")?,
                 Ok(args),
-                None,
-                0,
-                None,
+                if self.scope == Scope::Window {
+                    self.window_title.as_ref()
+                } else {
+                    None
+                },
+                options,
                 emit,
             )?;
         }
@@ -647,7 +698,8 @@ mod tests {
             spec: json!({"name":"demo_seek","plugin":"demo","server":"demo/test","group":"external","rawName":"seek","definition":"v1",
             "readOnly":true,"localOnly":true,"macro":{"macro":true,"locator":{"space":"screen"}},"parameters":{"type":"object"}}),
             remember: None,
-            invoke: Arc::new(move |args, _| {
+            invoke: Arc::new(move |args, dispatch| {
+                assert!(dispatch.before_click.is_none());
                 assert_eq!(json!(args), json!({"key":"icon"}));
                 Ok(f())
             }),
@@ -661,6 +713,115 @@ mod tests {
         };
         assert!(t.locators.iter().all(|l| l.action.is_none()));
         t.locate(&mut run, None, &DESKTOP, &|_| true)
+    }
+    #[test]
+    fn desktop_dispatch_rechecks_only_the_approved_match_without_reprompting_or_falling_back() {
+        use std::cell::Cell;
+        let hit = json!({"found":true,"center_x":-30,"center_y":7});
+        for (change, second, expected_reads, expected_clicks) in [
+            ("stable", hit.clone(), 2, 1),
+            ("approval", hit.clone(), 1, 0),
+            ("queue", hit.clone(), 1, 0),
+            ("during_lookup", hit.clone(), 2, 0),
+            ("revoked", hit.clone(), 2, 0),
+            ("missing", json!({"found":false}), 2, 0),
+            (
+                "moved",
+                json!({"found":true,"center_x":5,"center_y":7}),
+                2,
+                0,
+            ),
+            ("ambiguous", json!({"found":true,"matches":[hit,hit]}), 2, 0),
+            ("truncated", json!({"found":true,"truncated":true}), 2, 0),
+        ] {
+            let changed = Arc::new(AtomicBool::new(false));
+            let reads = Arc::new(AtomicU32::new(0));
+            let clicks = Arc::new(AtomicU32::new(0));
+            let mut locator = entry({
+                let (changed, reads, hit) = (changed.clone(), reads.clone(), hit.clone());
+                move || {
+                    if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                        hit.clone()
+                    } else {
+                        if change == "during_lookup" {
+                            changed.store(true, Ordering::SeqCst);
+                        }
+                        second.clone()
+                    }
+                }
+            });
+            locator.spec["approval"] = json!(true);
+            if change == "revoked" {
+                let invoke = locator.invoke;
+                let reads = reads.clone();
+                locator.invoke = Arc::new(move |args, dispatch| {
+                    if reads.load(Ordering::SeqCst) > 0 {
+                        reads.fetch_add(1, Ordering::SeqCst);
+                        return Err(CallError::Changed);
+                    }
+                    invoke(args, dispatch)
+                });
+            }
+            let mut input = search("input", "screen_mouse");
+            input.spec["approval"] = json!(true);
+            input.spec["readOnly"] = json!(false);
+            input.invoke = Arc::new({
+                let (changed, clicks) = (changed.clone(), clicks.clone());
+                move |args, dispatch| {
+                    assert_eq!(json!(args), json!({"action":"click","x":-30,"y":7}));
+                    if change == "queue" {
+                        changed.store(true, Ordering::SeqCst);
+                    }
+                    let stamp =
+                        dispatch.before_click.expect("missing desktop guard")(dispatch.cancelled)?;
+                    assert_eq!(stamp, "initial");
+                    clicks.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({}))
+                }
+            });
+            let target = json!({"kind":"target","id":"t","scope":"desktop",
+                "locators":[extension(),point(50.,50.)]});
+            let engine = Engine::new(&json!([target]), vec![locator, input]).unwrap();
+            let Action::Target(target) = &engine.nodes[0].action else {
+                unreachable!()
+            };
+            let grants = Grants::default();
+            let prompts = Cell::new(0);
+            let report = |event: Value| {
+                if event["step"]["state"] == "approval" {
+                    prompts.set(prompts.get() + 1);
+                    if event["step"]["name"] == "screen_mouse" {
+                        if change == "approval" {
+                            changed.store(true, Ordering::SeqCst);
+                        }
+                    } else {
+                        assert!(event["preview"].as_str().unwrap().contains("再查一次"));
+                    }
+                    engine
+                        .approval
+                        .decide(event["ticket"].as_str().unwrap(), "once")
+                        .unwrap();
+                }
+                true
+            };
+            let mut run = engine.session(&report, &grants, &engine.cancelled);
+            let result = target.act_in_area(&mut run, None, DESKTOP, &report, |x, y| {
+                assert_eq!((x, y), (-30, 7));
+                Ok(if changed.load(Ordering::SeqCst) {
+                    "changed"
+                } else {
+                    "initial"
+                }
+                .into())
+            });
+            assert_eq!(result.is_ok(), expected_clicks == 1, "{change}: {result:?}");
+            if change == "revoked" {
+                assert!(result.unwrap_err().fatal);
+            }
+            assert_eq!(prompts.get(), 2, "{change}");
+            assert_eq!(reads.load(Ordering::SeqCst), expected_reads, "{change}");
+            assert_eq!(clicks.load(Ordering::SeqCst), expected_clicks, "{change}");
+        }
     }
     fn search(server: &str, raw: &str) -> Entry {
         let mut e = entry(|| panic!("preview must not call a tool during preparation"));

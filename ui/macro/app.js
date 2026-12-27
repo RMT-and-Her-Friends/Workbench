@@ -1440,9 +1440,9 @@ export function initMacros(config){
       if(linkedSave||!await persist())throw new Error('请先保存当前修改。')
       return revision
     },
-    appendPackage(plan,expected,prepare){
+    appendPackage(plan,expected,prepare=()=>plan){
       return exclusively(async()=>{
-        if(expected!==revision)throw new Error('宏库已变化，请重新打开宏包核对预览。')
+        if(expected!==revision)throw new Error('宏库已变化，请重新打开文件核对导入预览。')
         const {items,ticket}=await prepare()
         const result=await request('macro.importPackage',{items,revision,ticket,sharedNames:plan.sharedNames})
         revision=result.revision
@@ -1453,7 +1453,7 @@ export function initMacros(config){
         select(parent(plan.root.id),true)
       })
     },
-    async commit(item,apply,affected=[],created){
+    async commit(item,apply,{affected=[],created,staleInput}={}){
       if(!await persist()||running(item))return false
       const undo=apply()
       checkpoint='bulk'
@@ -1472,6 +1472,7 @@ export function initMacros(config){
         history.synchronize(owner)
         if(!running(owner))records.delete(owner)
       }
+      if(staleInput)history.invalidateInputs(item,library.items,staleInput)
       render()
       return true
     }
@@ -1567,9 +1568,7 @@ export function initMacros(config){
     catalogReady=true
     readyForStartup()
   })
-  loadLibrary()
   runtimeEvents.addEventListener('macro.shared',({detail})=>edit.sidebar.sharedVariables(detail))
-  request('macro.shared',{op:'list'}).then(edit.sidebar.sharedVariables).catch(error=>notify(detail(error)))
   runtimeEvents.addEventListener('macro.triggers',({detail})=>{if(library)applyMonitoring(detail)})
   runtimeEvents.addEventListener('macro.trigger',({detail})=>{if(!config.isClosing())autoRun(detail)})
   runtimeEvents.addEventListener('macro.hotkey',({detail})=>{
@@ -1585,4 +1584,8 @@ export function initMacros(config){
     const job=byId(detail.id)
     if(job)complete(job,detail.error,detail.cancelled,detail)
   })
+  return ()=>{
+    loadLibrary()
+    request('macro.shared',{op:'list'}).then(edit.sidebar.sharedVariables).catch(error=>notify(detail(error)))
+  }
 }

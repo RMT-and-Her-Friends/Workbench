@@ -3,7 +3,7 @@
   "name": "rmt-browser",
   "displayName": "浏览器自动化",
   "description": "在独立的 Moli、Edge、Chrome 或 Chromium 会话中显示或后台操作网页。可访问网络、读取网页、输入文字和提交表单。",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "extensions": {
     "local.rmt.workbench": {
       "requires": {"capabilities":["plugin.instances","session.preview"]},

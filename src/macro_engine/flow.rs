@@ -286,7 +286,7 @@ impl Flow {
         report: &dyn Fn(Value) -> bool,
     ) -> Result<Value, super::Fault> {
         let slot = self.call.slot;
-        let reply = run.call(slot, args, None, 0, None, &|event| {
+        let reply = run.call(slot, args, None, Default::default(), &|event| {
             event["step"]["state"] == "success" || report(event)
         })?;
         let spec = &run.entries[slot].spec;

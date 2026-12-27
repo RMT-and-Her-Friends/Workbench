@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {stepHistory} from '../ui/macro/history.js'
+import {findCalls,planEdit} from '../ui/macro/action-links.js'
 import {expansionHistory} from '../ui/macro/expand.js'
 
 const variable=(id,value=1)=>({kind:'variable',scope:'macro',op:'set',name:'数量',id,value})
@@ -164,6 +165,68 @@ test('binding migrations only invalidate histories with rewritten steps',()=>{
   h.record(item)
   h.move(item,'undo')
   assert.deepEqual(item.steps[0].args,{新名称:1})
+})
+
+function migrate(h,items,inputs,names=[]){
+  const item=items[0]
+  const plan=planEdit({item,action:{enabled:true,inputs},names:new Map(names),
+    calls:findCalls(items,item),path:m=>m.name})
+  plan.apply()
+  h.synchronize(item)
+  for(const caller of plan.affected)h.synchronize(caller)
+  if(plan.staleInput)h.invalidateInputs(item,items,plan.staleInput)
+}
+
+test('renames prune stale calls on either stack, including drafts and linked changes, without losing newer edits',()=>{
+  const h=stepHistory(),target=macro('target'),a=macro('a'),b=macro('b'),other=macro('other')
+  const items=[target,a,b,other]
+  target.action={enabled:true,inputs:[{name:'旧',type:'number'}]}
+  const invoke={...call(target.id),args:{旧:2},disabled:true}
+  a.steps=[{id:'block',kind:'inline',args:{},body:[invoke]}]
+  items.forEach(h.watch)
+  a.steps=[]
+  b.steps.push(variable('b'))
+  h.commitLinked({owners:[a,b]})
+  a.steps.push(variable('a'))
+  h.record(a)
+  b.steps.push({...call(target.id),drafts:{call:[{name:'旧',value:42}]}})
+  h.record(b)
+  h.move(b,'undo')
+  other.steps=[{...call('otherTarget'),args:{旧:1}}]
+  h.record(other)
+  migrate(h,items,[{name:'新',type:'number'}],[['旧','新']])
+  assert.equal(h.can(b,'undo'),false)
+  assert.equal(h.can(b,'redo'),false)
+  assert.ok(h.can(a,'undo'))
+  h.move(a,'undo')
+  assert.deepEqual(a.steps,[])
+  assert.equal(h.can(a,'undo'),false)
+  assert.ok(h.can(other,'undo'))
+})
+
+test('historical source bindings respect inline scope, and incompatible type changes invalidate stale calls',()=>{
+  const h=stepHistory(),target=macro('target'),caller=macro('caller',call('target'))
+  const items=[target,caller]
+  target.action={enabled:true,inputs:[{name:'旧',type:'number'}]}
+  const read={kind:'return',id:'value',value:{$var:'参数.旧'}}
+  target.steps=[read]
+  caller.steps[0].args={旧:1}
+  items.forEach(h.watch)
+  target.steps=[]
+  h.record(target)
+  target.steps=[{id:'inner',kind:'inline',args:{},body:[read]}]
+  h.record(target)
+  h.move(target,'undo')
+  caller.steps[0].args={}
+  h.record(caller)
+  migrate(h,items,[{name:'旧',type:'number',default:5}])
+  assert.ok(h.can(caller,'undo'))
+  migrate(h,items,[{name:'旧',type:'text'}])
+  assert.equal(h.can(caller,'undo'),false)
+  assert.equal(h.can(target,'undo'),false)
+  assert.ok(h.can(target,'redo'))
+  h.move(target,'redo')
+  assert.deepEqual(target.steps[0].body,[read])
 })
 
 test('history stays bounded per macro and repeated undo at the limit is harmless',()=>{

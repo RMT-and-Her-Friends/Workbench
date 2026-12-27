@@ -64,6 +64,14 @@ impl Drop for Generation {
     }
 }
 
+fn finish_generation(proxy: &Proxy, epoch: &str, id: &str, flag: &AtomicBool, mut data: Value) {
+    // Saving settings can race a normal completion. Only the winner notifies the UI.
+    if !flag.swap(true, Ordering::AcqRel) {
+        data["id"] = Value::from(id);
+        send(proxy, json!({"epoch":epoch,"event":"ai.done","data":data}));
+    }
+}
+
 type Policies = HashMap<(String, String, String), Arc<Grants>>;
 
 // Only fixed operation labels and lifecycle data reach the journal. The task
@@ -183,7 +191,7 @@ fn generate(
                     |update| event("ai.tool", update),
                 )
             });
-            event("ai.done", json!({"error":result.err()}));
+            finish_generation(&proxy, &epoch, &job, &flag, json!({"error":result.err()}));
         })
         .map_err(|_| "无法启动模型请求。")?;
     Ok(Generation {
@@ -378,7 +386,7 @@ pub fn serve(
             let _ = proxy.send_event(Event::Reply(host::failure(&raw, "invalid")));
             continue;
         };
-        jobs.retain(|job| !job.thread.is_finished());
+        jobs.retain(|job| !job.cancelled.load(Ordering::Acquire) && !job.thread.is_finished());
         reviews.retain(|_, job| !job.finished());
         // Macro initialization may precede loading chat settings. Only a new
         // WebView instance owns a new scheduler, not a chat reload in this one.
@@ -542,8 +550,16 @@ pub fn serve(
             "ai.open" => {
                 jobs.clear();
                 policies.clear();
-                store.load().map(|mut data| {
-                    let mut catalog = registry.snapshot();
+                let result = store.load();
+                let mut catalog = registry.snapshot();
+                if result.is_err() {
+                    // Macros and plugin views still need their catalog when chat storage is offline.
+                    send(
+                        &proxy,
+                        json!({"epoch":request.epoch,"event":"ai.tools","data":catalog}),
+                    );
+                }
+                result.map(|mut data| {
                     for key in [
                         "host",
                         "tools",
@@ -612,6 +628,17 @@ pub fn serve(
                 })
                 .map(|_| Value::Null),
             "ai.configure" => store.configure(params).inspect(|_| {
+                // Workers hold their own Arc<Grants>, even when only the key changes.
+                // Older frontends only check "error" before reusing a reply as context.
+                for job in jobs.drain(..) {
+                    finish_generation(
+                        &proxy,
+                        &request.epoch,
+                        &job.id,
+                        &job.cancelled,
+                        json!({"stopped":true,"error":"连接设置已更改，已停止生成。"}),
+                    );
+                }
                 policies.clear();
                 reviews.retain(|_, job| !job.uses_model);
             }),

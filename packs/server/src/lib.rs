@@ -35,6 +35,11 @@ pub fn token() -> Result<String, String> {
 pub enum ToolError {
     Failure(String),
     Timeout(String),
+    /// External hosts can show the manifest label without exposing raw text.
+    Hint {
+        message: String,
+        key: &'static str,
+    },
 }
 
 impl From<String> for ToolError {
@@ -51,12 +56,16 @@ impl From<&str> for ToolError {
 
 impl ToolError {
     fn response(self) -> CallToolResult {
+        let mut meta = MetaObject::new();
         let (text, code) = match self {
             Self::Failure(message) => (message, "execution_error"),
             Self::Timeout(message) => (message, "timeout"),
+            Self::Hint { message, key } => {
+                meta.0.insert("local.rmt/errorHint".into(), key.into());
+                (message, "execution_error")
+            }
         };
         let mut result = CallToolResult::error(vec![ContentBlock::text(text)]);
-        let mut meta = MetaObject::new();
         meta.0.insert("local.rmt/errorCode".into(), code.into());
         result.meta = Some(meta);
         result
@@ -324,6 +333,20 @@ mod tests {
             assert_eq!(hints.destructive_hint, Some(destructive));
             assert_eq!(hints.open_world_hint, Some(open));
         }
+    }
+
+    #[test]
+    fn hint_metadata_contains_only_the_declared_key_and_error_code() {
+        let reply = ToolError::Hint {
+            message: "private path".into(),
+            key: "save_failed",
+        }
+        .response();
+        assert_eq!(reply.content[0].as_text().unwrap().text, "private path");
+        let meta = reply.meta.unwrap().0;
+        assert_eq!(meta.len(), 2);
+        assert_eq!(meta["local.rmt/errorHint"], "save_failed");
+        assert_eq!(meta["local.rmt/errorCode"], "execution_error");
     }
 
     #[test]

@@ -35,10 +35,18 @@ impl Agent {
             .into_iter()
             .filter(|entry| selection.iter().any(|name| entry.spec["name"] == *name))
             .collect();
-        let specs: Vec<_> = entries.iter().map(|e|&e.spec)
-            .map(|item| json!({"type":"function","function":{
-                "name":item["name"],"description":item["description"],"parameters":item["parameters"]
-            }}))
+        let specs: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                let item = &entry.spec;
+                let mut description = item["description"].as_str().unwrap_or_default().to_owned();
+                if let Some(limit) = item["argumentKiB"].as_u64() {
+                    description.push_str(&format!(" 单次参数合计最多 {limit} KiB（UTF-8 JSON）。"));
+                }
+                json!({"type":"function","function":{
+                    "name":item["name"],"description":description,"parameters":item["parameters"]
+                }})
+            })
             .collect();
         if specs.len() != selection.len() {
             return Err("所选工具无效，请重新选择。".into());
@@ -175,6 +183,21 @@ mod tests {
             name: name.to_owned(),
             arguments: json!({"expression":expr}).to_string(),
         }
+    }
+
+    #[test]
+    fn model_sees_the_host_argument_budget_without_changing_the_schema() {
+        let tool = Entry {
+            spec: json!({"name":"probe__write","group":"external","description":"写入数据。",
+                "parameters":{"type":"object"},"argumentKiB":16}),
+            remember: None,
+            invoke: Arc::new(|_, _| unreachable!()),
+        };
+        let agent = Agent::new(&["probe__write".into()], Arc::default(), vec![tool]).unwrap();
+        let spec = &agent.specs[0]["function"];
+        assert!(spec["description"].as_str().unwrap().contains("16 KiB"));
+        assert_eq!(spec["parameters"], json!({"type":"object"}));
+        assert!(spec.get("argumentKiB").is_none());
     }
 
     #[test]

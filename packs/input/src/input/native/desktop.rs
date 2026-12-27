@@ -12,6 +12,10 @@ enum Action {
     Click {
         x: i32,
         y: i32,
+        // A restriction supplied only by the host's locator, after approval.
+        // It isn't part of the public screen_mouse schema.
+        #[serde(rename = "_rmt_target")]
+        target: Option<String>,
         #[serde(default)]
         button: Button,
         #[serde(default)]
@@ -52,6 +56,23 @@ fn parse(raw: &str) -> Result<(POINT, Action), String> {
     Ok((POINT { x, y }, action))
 }
 
+fn check_target(
+    action: &Action,
+    current: impl FnOnce(i32, i32) -> Result<String, String>,
+) -> Result<(), String> {
+    if let Action::Click {
+        x,
+        y,
+        target: Some(expected),
+        ..
+    } = action
+        && current(*x, *y)? != *expected
+    {
+        return Err("桌面点击目标、位置或前台窗口已变化，未点击。".into());
+    }
+    Ok(())
+}
+
 pub(super) fn valid(p: POINT) -> bool {
     !unsafe { MonitorFromPoint(p, MONITOR_DEFAULTTONULL) }.is_invalid()
 }
@@ -74,8 +95,23 @@ fn interpolate(a: POINT, b: POINT, fraction: f64) -> POINT {
 }
 
 pub(in crate::input) fn run(raw: &str, stop: &AtomicBool) -> Result<Value, String> {
-    let _dpi = rmt_window::PixelContext::enter()?;
     let (start, action) = parse(raw)?;
+    // A cancelled sequence can still be releasing keys. Do not queue an
+    // already rechecked locator here: this process cannot rerun its detector.
+    let _physical = if matches!(
+        action,
+        Action::Click {
+            target: Some(_),
+            ..
+        }
+    ) {
+        PHYSICAL
+            .try_lock()
+            .map_err(|_| "上一次输入尚未结束，请重新定位。")?
+    } else {
+        PHYSICAL.lock().map_err(|_| "前台输入服务异常。")?
+    };
+    let _dpi = rmt_window::PixelContext::enter()?;
     if !valid(start) || matches!(action,Action::Drag{to_x,to_y,..} if !valid(POINT{x:to_x,y:to_y}))
     {
         return Err("坐标不在当前显示器范围内。".into());
@@ -100,6 +136,9 @@ pub(in crate::input) fn run(raw: &str, stop: &AtomicBool) -> Result<Value, Strin
     {
         return Err("请先松开鼠标键。".into());
     }
+    // Check after transport and again after moving, since hovering can
+    // open or dismiss a popup.
+    check_target(&action, rmt_window::desktop_click_target)?;
     place(start)?;
     let mut end = start;
     match action {
@@ -126,6 +165,11 @@ pub(in crate::input) fn run(raw: &str, stop: &AtomicBool) -> Result<Value, Strin
             if let Action::Drag { to_x, to_y, .. } = action {
                 end = POINT { x: to_x, y: to_y }
             }
+            check_target(&action, rmt_window::desktop_click_target)?;
+            if cursor()? != start {
+                return Err("鼠标位置已变化。".into());
+            }
+            check()?;
             stroke(
                 &output,
                 &[button(b)],
@@ -157,6 +201,33 @@ pub(in crate::input) fn run(raw: &str, stop: &AtomicBool) -> Result<Value, Strin
         }
     }
     Ok(json!({"x":end.x,"y":end.y,"space":"screen"}))
+}
+
+#[test]
+fn only_guarded_clicks_recheck_the_desktop_before_mouse_down() {
+    let tools = crate::input::catalog();
+    let schema = &tools
+        .iter()
+        .find(|tool| tool["name"] == "screen_mouse")
+        .unwrap()["parameters"];
+    assert_eq!(schema["additionalProperties"], false);
+    assert!(schema["properties"].get("_rmt_target").is_none());
+    let (_, action) = parse(r#"{"action":"click","x":-50,"y":3,"_rmt_target":"old"}"#).unwrap();
+    assert!(
+        check_target(&action, |x, y| {
+            assert_eq!((x, y), (-50, 3));
+            Ok("old".into())
+        })
+        .is_ok()
+    );
+    assert!(check_target(&action, |_, _| Ok("changed".into())).is_err());
+    assert!(check_target(&action, |_, _| Err("unavailable".into())).is_err());
+    let (_, plain) = parse(r#"{"action":"click","x":-50,"y":3}"#).unwrap();
+    check_target(&plain, |_, _| {
+        panic!("ordinary desktop clicks remain independent")
+    })
+    .unwrap();
+    assert!(parse(r#"{"action":"move","x":1,"y":2,"_rmt_target":"old"}"#).is_err());
 }
 
 #[test]

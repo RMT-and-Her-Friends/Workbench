@@ -3,7 +3,7 @@ import {references,walkSteps} from './action-links.js'
 import {calendarIssue,intervalIssue} from './calendar.js'
 import {failureIssue} from './failure.js'
 import {hotkeyModes,keys,modifiers} from './hotkeys.js'
-import {variableLinks} from './variable-links.js'
+import {isolateShared} from './variable-links.js'
 import {taskIssue,variableIssue} from './variables.js'
 import {windowIssue} from './window.js'
 
@@ -208,27 +208,6 @@ export function exportPackage({items,root=null}){
   return {format,version:1,name,items:copies,roots}
 }
 
-// Track the fields resolved by the editor, including inline outputs and flow
-// feedback. A literal containing the same path remains unchanged.
-function isolate(copies,items,shared,renames){
-  const taken=new Set(shared)
-  for(const link of variableLinks(items))if(link.scope==='shared')taken.add(link.name)
-  const links=variableLinks(copies,(link,obj,key)=>{
-    if(link.scope==='shared'&&taken.has(link.name))(link.fields??=[]).push({obj,key})
-  }).filter(link=>link.scope==='shared')
-  const used=new Set([...taken,...links.map(link=>link.name)])
-  return links.map(({name,path,fields,ambiguous})=>{
-    if(!fields)return name
-    check(!ambiguous,'「'+path+'」可能指向同名动作结果，请在源宏中调整名称再分享。')
-    let to=name+'_导入'
-    for(let i=2;used.has(to);i++)to=name+'_导入'+i
-    used.add(to)
-    renames.push({kind:'shared',from:name,to})
-    for(const {obj,key} of fields)obj[key]=obj[key]===name?to:'共享.'+to+obj[key].slice(path.length)
-    return to
-  })
-}
-
 function ids(items,used){
   for(const item of items){
     used.add(item.id)
@@ -290,6 +269,6 @@ export function importPackage({data,items,uuid,shared=[]}){
     names.set(item.name,2)
   }
   const root=wrapper&&data.roots.length>1?wrapper:targets.get(data.roots[0])
-  const sharedNames=isolate(copies,items,shared,renames)
+  const sharedNames=isolateShared(copies,items,shared,renames)
   return {items:copies,root,renames,sharedNames}
 }

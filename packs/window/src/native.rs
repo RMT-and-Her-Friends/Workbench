@@ -15,7 +15,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, FILETIME, HWND, LPARAM, RECT},
+        Foundation::{CloseHandle, FILETIME, HWND, LPARAM, POINT, RECT},
         Graphics::{
             Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
             Gdi::{
@@ -224,6 +224,49 @@ fn owner(hwnd: HWND) -> (u32, u32) {
     let mut pid = 0;
     let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     (pid, tid)
+}
+
+/// A desktop click can target a different window from the foreground one,
+/// including the shell or a popup. Bind both without granting window access
+/// or exposing native handles. The host and physical input process compare
+/// this same transient value in physical pixels.
+pub fn desktop_click_target(x: i32, y: i32) -> Result<String, String> {
+    let _dpi = PixelContext::enter()?;
+    let invalid = "无法确认桌面点击目标，未点击。";
+    let point = POINT { x, y };
+    let mut hash = Sha256::new();
+    unsafe {
+        let foreground = GetForegroundWindow();
+        let hit = WindowFromPoint(point);
+        for window in [foreground, hit, GetAncestor(hit, GA_ROOT)] {
+            let (pid, tid) = owner(window);
+            if pid == 0 || tid == 0 {
+                return Err(invalid.into());
+            }
+            let mut rect = RECT::default();
+            GetWindowRect(window, &mut rect).map_err(|_| invalid)?;
+            hash.update((window.0 as u64).to_le_bytes());
+            hash.update(pid.to_le_bytes());
+            hash.update(tid.to_le_bytes());
+            for value in [rect.left, rect.top, rect.right, rect.bottom] {
+                hash.update(value.to_le_bytes());
+            }
+        }
+        for metric in [
+            SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN,
+            SM_CXVIRTUALSCREEN,
+            SM_CYVIRTUALSCREEN,
+        ] {
+            hash.update(GetSystemMetrics(metric).to_le_bytes());
+        }
+        if foreground != GetForegroundWindow() || hit != WindowFromPoint(point) {
+            return Err(invalid.into());
+        }
+    }
+    hash.update(x.to_le_bytes());
+    hash.update(y.to_le_bytes());
+    Ok(BASE64_URL_SAFE_NO_PAD.encode(hash.finalize()))
 }
 
 fn identity(hwnd: HWND) -> Option<Identity> {
@@ -475,6 +518,18 @@ pub fn locate_target(id: &str, session: &str, stop: &AtomicBool) -> Result<Targe
         target.check_size()?;
         Ok(target.clone())
     })
+}
+
+/// Reuse the original listing nonce. Re-listing with a new nonce would
+/// change every ID and could silently retarget an already approved action.
+pub fn verify_selection(
+    id: &str,
+    session: &str,
+    stop: &AtomicBool,
+    selector: &Value,
+) -> Result<(), String> {
+    validate(selector)?;
+    with_session_target(id, session, stop, Some(selector), |_| Ok(()))
 }
 
 fn with_session_target<R>(

@@ -9,8 +9,18 @@ use serde_json::{Map, Value};
 use std::{collections::HashMap, fmt};
 
 pub const MAX_WIRE_ARGUMENTS: usize = 224 * 1024;
-pub(crate) use crate::plugins::argument_limit;
 const BAD: &str = "工具参数格式不正确。";
+
+pub(crate) fn check_argument_size(name: &str, arguments: &str) -> Result<(), String> {
+    let limit = crate::plugins::argument_limit(name);
+    if arguments.len() > limit {
+        return Err(format!(
+            "单次工具参数合计最多 {} KiB（UTF-8 JSON），请缩小范围或分批处理。",
+            limit / 1024
+        ));
+    }
+    Ok(())
+}
 
 // Reject duplicate target fields before canonicalizing arguments for MCP.
 struct Arguments(Map<String, Value>);
@@ -128,9 +138,7 @@ pub fn prepare(
 ) -> Result<Action, String> {
     let item = &entry.spec;
     let name = item["name"].as_str().ok_or(BAD)?;
-    if arguments.len() > argument_limit(name) {
-        return Err(BAD.into());
-    }
+    check_argument_size(name, arguments)?;
     let Arguments(args) = serde_json::from_str(arguments).map_err(|_| BAD)?;
     let schema = &item["parameters"];
     check_fields(schema, &args, None)?;
@@ -595,6 +603,21 @@ pub fn summary(name: &str, v: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn argument_limit_counts_the_complete_utf8_object() {
+        let name = "future__write";
+        let limit = 16 * 1024;
+        let mut args = json!({"path":"表.xlsx","values":["汉字"]}).to_string();
+        args.insert_str(1, &" ".repeat(limit - args.len()));
+        assert!(check_argument_size(name, &args).is_ok());
+        args.push(' ');
+        assert!(
+            check_argument_size(name, &args)
+                .unwrap_err()
+                .contains("16 KiB")
+        );
+    }
 
     #[test]
     fn ordinary_new_bundled_tool_uses_schema_and_a_transient_preview() {

@@ -36,6 +36,8 @@ const MAX_CALLS: usize = 8;
 #[cfg(test)]
 const MAX_ARGUMENTS: usize = 16 * 1024;
 const INVALID_CALL: &str = "模型返回的工具调用格式无效或不完整。";
+const OUTPUT_LIMIT: &str = "回答已达到模型输出长度上限，内容不完整。请缩小问题范围后重试。";
+const CONTENT_FILTER: &str = "模型服务因内容过滤中止了回答。请调整问题后重试。";
 const TOOLS_UNSUPPORTED: &str =
     "模型服务拒绝了带工具的请求，请切换到纯聊天或选择支持工具调用的模型。";
 
@@ -170,13 +172,20 @@ pub fn error_kind(error: &str) -> Option<&'static str> {
         INVALID_BASE => "invalidBase",
         INVALID_REPLY => "invalidReply",
         INVALID_CALL => "invalidToolCall",
+        OUTPUT_LIMIT => "outputLimit",
+        CONTENT_FILTER => "contentFilter",
         TOO_LARGE => "responseTooLarge",
         TOOLS_UNSUPPORTED => "toolsUnsupported",
         _ => return None,
     })
 }
 
-fn request(agent: &Agent, base: &str, key: &str, chat: Option<&Chat<'_>>) -> Result<Body, String> {
+fn request(
+    agent: &Agent,
+    base: &str,
+    key: &str,
+    chat: Option<(&Chat<'_>, &AtomicBool)>,
+) -> Result<Body, String> {
     let base = validate_base(base)?;
     let mut builder = if chat.is_some() {
         Request::post(format!("{base}/chat/completions"))
@@ -195,8 +204,12 @@ fn request(agent: &Agent, base: &str, key: &str, chat: Option<&Chat<'_>>) -> Res
         builder = builder.header("Authorization", auth);
     }
     let response = match chat {
-        Some(payload) => {
+        Some((payload, cancelled)) => {
             let body = serde_json::to_vec(payload).map_err(|_| "无法生成模型请求。")?;
+            // Encoding tool replies (especially images) can outlast a settings change.
+            if cancelled.load(Ordering::Acquire) {
+                return Err(CANCELLED.into());
+            }
             agent.run(builder.body(body).map_err(|_| INVALID_BASE)?)
         }
         None => agent.run(builder.body(()).map_err(|_| INVALID_BASE)?),
@@ -214,7 +227,9 @@ fn request(agent: &Agent, base: &str, key: &str, chat: Option<&Chat<'_>>) -> Res
     match status {
         200..=299 => Ok(response.into_body()),
         300..=399 => Err("模型服务要求重定向，请直接配置最终地址。".into()),
-        400 | 422 | 501 if chat.is_some_and(|c| c.tools.is_some()) => Err(TOOLS_UNSUPPORTED.into()),
+        400 | 422 | 501 if chat.is_some_and(|(c, _)| c.tools.is_some()) => {
+            Err(TOOLS_UNSUPPORTED.into())
+        }
         401 | 403 => Err(ACCESS_DENIED.into()),
         404 => Err(NOT_FOUND.into()),
         408 | 504 => Err(TIMEOUT.into()),
@@ -317,12 +332,10 @@ impl Turn {
         Ok(())
     }
 
-    fn validate_calls(&self) -> Result<(), &'static str> {
+    fn validate_calls(&self) -> Result<(), String> {
         let mut ids = HashSet::new();
         for call in &self.calls {
-            if call.arguments.len() > crate::ai_tools::argument_limit(&call.name) {
-                return Err("模型返回的工具参数过长。");
-            }
+            crate::ai_tools::check_argument_size(&call.name, &call.arguments)?;
             if call.id.is_empty()
                 || !call
                     .id
@@ -336,7 +349,7 @@ impl Turn {
                     .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
                 || call.arguments.trim().is_empty()
             {
-                return Err(INVALID_CALL);
+                return Err(INVALID_CALL.into());
             }
         }
         Ok(())
@@ -450,11 +463,13 @@ fn read_chat(
                 }
                 let reason = &choice["finish_reason"];
                 if !reason.is_null() {
-                    let reason = reason.as_str().ok_or(INVALID_REPLY)?;
-                    if (turn.calls.is_empty() && reason == "tool_calls")
-                        || (!turn.calls.is_empty() && !matches!(reason, "tool_calls" | "stop"))
-                    {
-                        return Err(INVALID_CALL.into());
+                    match reason.as_str().ok_or(INVALID_REPLY)? {
+                        "stop" => {}
+                        "tool_calls" if !turn.calls.is_empty() => {}
+                        "tool_calls" => return Err(INVALID_CALL.into()),
+                        "length" => return Err(OUTPUT_LIMIT.into()),
+                        "content_filter" => return Err(CONTENT_FILTER.into()),
+                        _ => return Err(INVALID_REPLY.into()),
                     }
                 }
                 finished = json || !reason.is_null();
@@ -517,7 +532,7 @@ pub fn chat_cancellable(
             "messageCount":messages.len(),"toolCount":tools.len()}),
     );
     let mut detail = json!({"operation":"completion"});
-    let mut result = request(&client, base, key, Some(&payload)).and_then(|body| {
+    let mut result = request(&client, base, key, Some((&payload, &cancelled))).and_then(|body| {
         let reader = body.into_with_config().limit(MAX_STREAM_BYTES).reader();
         read_chat(reader, !tools.is_empty(), &mut detail, |text| {
             !cancelled.load(Ordering::Acquire) && emit(text)
@@ -742,6 +757,31 @@ mod tests {
     fn event(delta: Value, finish: Option<&str>) -> String {
         let response = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
         format!("data: {response}\n\n")
+    }
+
+    #[test]
+    fn incomplete_text_remains_visible_but_never_completes_a_turn() {
+        for (reason, expected, kind) in [
+            ("length", OUTPUT_LIMIT, "outputLimit"),
+            ("content_filter", CONTENT_FILTER, "contentFilter"),
+            ("private-provider-reason", INVALID_REPLY, "invalidReply"),
+        ] {
+            let message = json!({"content":"半句"});
+            let stream =
+                event(message.clone(), None) + &event(json!({}), Some(reason)) + "data: [DONE]\n\n";
+            let full = json!({"choices":[{"message":message,"finish_reason":reason}]}).to_string();
+            for response in [stream, full] {
+                let mut visible = String::new();
+                let error = read_chat(response.as_bytes(), false, &mut Value::Null, |part| {
+                    visible.push_str(part);
+                    true
+                })
+                .unwrap_err();
+                assert_eq!(visible, "半句");
+                assert_eq!(error, expected);
+                assert_eq!(error_kind(&error), Some(kind));
+            }
+        }
     }
 
     fn call(id: &str, args: &str) -> Value {

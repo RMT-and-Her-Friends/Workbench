@@ -100,6 +100,35 @@ test('while extraction preserves loop-carried writes and shares only portable fi
   assert.throws(()=>extract(macro('other',[frozen])),/初始化/)
 })
 
+test('conditional reads cannot become unconditional call arguments, including probes, feedback and implicit reads',()=>{
+  const unsafe=()=>tool('skip',{v:ref('宏.缺失.id')})
+  for(const step of [
+    branch([group([unsafe()])]),
+    branch([],[variable('macro','缺失','read')]),
+    branch([tool('x',{v:ref('参数.未声明')})]),
+    {kind:'while',id:'w',left:'共享.循环',op:'eq',right:true,maxIterations:1,body:[unsafe()]},
+    {kind:'try',id:'t',body:[unsafe()],catch:[],finally:[]},
+    {kind:'try',id:'t',body:[],catch:[unsafe()],finally:[]},
+    flow([unsafe()]),
+    {...flow([]),feedback:{body:'宏.缺失.id'}},
+    {...flow([]),probe:unsafe()},
+  ]){
+    const item=macro('source',[step])
+    const before=structuredClone(item)
+    assert.throws(()=>extract(item),/提前读取/)
+    assert.deepEqual(item,before)
+  }
+  const guarded=branch([tool('use',{a:ref('宏.记录.id'),b:ref('参数.可选.id'),c:ref('共享.动态')})])
+  const item=macro('source',[variable('macro','记录'),guarded])
+  item.action={enabled:true,inputs:[{name:'可选',type:'json'}]}
+  const result=extract(item,item.steps,1,1)
+  assert.deepEqual(result.call.args,{记录:ref('宏.记录'),可选:ref('参数.可选')})
+  assert.deepEqual(result.action.steps[0].then[0].args,
+    {a:ref('参数.记录.id'),b:ref('参数.可选.id'),c:ref('共享.动态')})
+  item.steps=[{...guarded,left:'宏.记录.启用'}]
+  assert.deepEqual(extract(item).call.args,result.call.args)
+})
+
 test('task pause and resume retain their bound task IDs when shared as a custom action',()=>{
   const steps=['pause','resume'].map(op=>({kind:'task',id:op,op,taskId:ref('任务'),saveAs:op}))
   const {action}=extract(macro('source',steps))
@@ -264,6 +293,27 @@ function sample(){
     presets:[{name:'例',args:{词:'指定值'}}]}
   return {item,items:[item,other,child,macro('unrelated',[])]}
 }
+
+test('action imports isolate session and library shared variables across nested dependencies and commit every final name',()=>{
+  const {item,items}=sample()
+  const existing=[macro('existing',[variable('shared','总数')])]
+  item.action.output='共享.总数.id'
+  item.steps=[call('first','child'),variable('shared','会话','delete'),variable('shared','会话_导入')]
+  items[2].steps=[variable('shared','总数'),inline('inner',[tool('read',{
+    a:ref('共享.会话.x'),b:ref('共享.总数.id'),literal:'共享.总数.id',
+  })])]
+  const data=exportAction({item,items}),before=structuredClone([data,existing])
+  const plan=importAction({data,items:existing,shared:['会话'],uuid})
+  assert.equal(plan.root,plan.action)
+  assert.deepEqual(plan.sharedNames.sort(),['会话_导入2','会话_导入','总数_导入'].sort())
+  assert.equal(plan.renames.length,2)
+  assert.equal(plan.root.action.output,'共享.总数_导入.id')
+  assert.equal(plan.root.steps[1].name,'会话_导入2')
+  assert.equal(plan.items[1].steps[0].name,'总数_导入')
+  assert.deepEqual(plan.items[1].steps[1].body[0].args,
+    {a:ref('共享.会话_导入2.x'),b:ref('共享.总数_导入.id'),literal:'共享.总数.id'})
+  assert.deepEqual([data,existing],before)
+})
 test('portable targets preserve visual search options but cannot select their source or result count',()=>{
   const {item,items}=sample()
   const region={x:0,y:16,width:800,height:400}

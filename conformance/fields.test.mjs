@@ -23,6 +23,19 @@ const spec={
 }
 const issue=args=>validateArgs({args:{source:'hello',...args}},spec)
 
+test('external arguments follow host byte limits and defer variable sizes until execution',()=>{
+  const limited={...spec,argumentKiB:16}
+  const value='汉'.repeat(5400)+'\\'.repeat(86)
+  const args={source:value}
+  assert.equal(Buffer.byteLength(JSON.stringify(args)),16*1024+1)
+  assert.match(validateArgs({args},limited),/16 KiB/)
+  assert.equal(validateArgs({args},spec),'')
+  assert.equal(validateArgs({args:{source:value.slice(0,-2)+'abc'}},limited),'')
+  const dynamic={source:'a'.repeat(16330),more:[{$var:'参数.'+'变量'.repeat(32)}]}
+  assert.ok(Buffer.byteLength(JSON.stringify(dynamic))>16*1024)
+  assert.equal(validateArgs({args:dynamic},limited),'')
+})
+
 test('multi-scale images keep the original locator default and validate only explicit ratios',()=>{
   const locator=scales=>targetIssue({scope:'desktop',locators:[
     {type:'image',args:{template_path:'C:/fixture.png',scales}}

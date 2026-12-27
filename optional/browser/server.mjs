@@ -1,4 +1,5 @@
 import {createInterface} from 'node:readline'
+import manifest from './plugin.json' with {type:'json'}
 import {BrowserSession, webUrl} from './browser.mjs'
 import {BrowserRecords} from './records.mjs'
 import {RuntimeError} from './runtime.mjs'
@@ -159,7 +160,7 @@ lines.on('line', line => {
   }
   switch (method) {
     case 'initialize': return send(id, {
-      protocolVersion:'2025-11-25', capabilities:{tools:{},logging:{},resources:{}}, serverInfo:{name:'rmt-browser',version:'1.0.0'}
+      protocolVersion:'2025-11-25', capabilities:{tools:{},logging:{},resources:{}}, serverInfo:{name:manifest.name,version:manifest.version}
     })
     case 'ping': return send(id, {})
     case 'resources/list': return send(id, {resources:[{uri:previewURI,name:'当前页面',mimeType:'image/png'}]})

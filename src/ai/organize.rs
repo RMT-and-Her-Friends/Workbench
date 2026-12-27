@@ -246,7 +246,7 @@ impl Provider {
             }
             Self::Plugin(tool) => {
                 let args = serde_json::Map::from_iter([("context".into(), json!(context))]);
-                let value = (tool.invoke)(args, stop)?;
+                let value = tool.call(args, stop)?;
                 if value.as_object().is_some_and(|o| o.len() == 1)
                     && let Some(text) = value["text"].as_str()
                 {

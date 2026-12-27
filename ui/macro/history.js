@@ -21,6 +21,7 @@ function snapshot(list,cache,editedRoot){
     if(prev?.text===text&&children.every((list,i)=>same(prev.children[i],list)))return prev
     const next={node,text,children}
     if(node.kind==='call')next.macroId=node.macroId
+    if(node.kind==='inline')next.inline=true
     cache.set(node,next)
     return next
   })
@@ -83,6 +84,31 @@ export function stepHistory(){
   function synchronize(item){
     const h=histories.get(item)
     if(h&&!same(h.current,snapshot(item.steps,cache)))reset(item)
+  }
+  // Live migrations miss deleted calls and undone insertions. Prune only up
+  // to the nearest stale version on each stack, including its linked edits.
+  function invalidateInputs(item,items,stale){
+    for(const owner of items){
+      const h=histories.get(owner)
+      if(!h||!h.undo.length&&!h.redo.length)continue
+      const caller=new Map(),source=new Map()
+      function test(v,own,current=false){
+        const seen=own?source:caller
+        if(seen.has(v))return seen.get(v)
+        const inspect=v.macroId===item.id||own&&v.text.includes('参数')
+        const invalid=!current&&inspect&&stale(JSON.parse(v.text),own)||
+          v.children.some(list=>list.some(child=>test(child,own&&!v.inline,current)))
+        seen.set(v,invalid)
+        return invalid
+      }
+      // Unchanged subtrees are already part of the accepted live edit.
+      for(const v of h.current)test(v,owner===item,true)
+      for(const direction of ['undo','redo']){
+        const field=direction==='undo'?'before':'after'
+        const i=h[direction].findLastIndex(e=>e[field].some(v=>test(v,owner===item)))
+        discard(h,direction,i+1)
+      }
+    }
   }
   function record(item,{group,created}={}){
     const h=histories.get(item)
@@ -187,5 +213,5 @@ export function stepHistory(){
     }
     return {}
   }
-  return {watch,synchronize,record,can,move,linkedAt,commitLinked,hasLinked,forget}
+  return {watch,synchronize,invalidateInputs,record,can,move,linkedAt,commitLinked,hasLinked,forget}
 }

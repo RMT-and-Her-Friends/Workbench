@@ -205,7 +205,7 @@ export function actionLibrary({items,uuid,pickers,select,reveal,commit,path,trig
         plan=planEdit({item,action,names,calls:findCalls(items(),item),path,triggerName})
       }catch(error){return error.message}
       if(plan.locations.length&&!await confirmImpact(plan))return false
-      if(!await commit(item,plan.apply,plan.affected))return '保存失败，请检查宏库并重试。'
+      if(!await commit(item,plan.apply,plan))return '保存失败，请检查宏库并重试。'
       if(names.size)notify('参数已更名，已同步更新相关引用。')
     }})
   }
@@ -223,14 +223,6 @@ export function actionLibrary({items,uuid,pickers,select,reveal,commit,path,trig
 
   const file=role('macro-bundle')
   role('macro-import').onclick=()=>file.click()
-  async function append(action,added){
-    if(!await commit(action,()=>{
-      const start=items().push(...added)-added.length
-      return ()=>items().splice(start,added.length)
-    }))return false
-    select(action,true)
-    return true
-  }
   file.onchange=async()=>{
     const source=file.files[0]
     file.value=''
@@ -240,24 +232,29 @@ export function actionLibrary({items,uuid,pickers,select,reveal,commit,path,trig
         const message=h('p','','正在本机检查配置和子宏引用…')
         const progress=dialog('读取旧版配置',message)
         progress.oncancel=null
-        let data,names
+        let data,names,revision
         try{
           data=await legacyFile(source)
+          revision=await snapshot()
           names=await sharedNames()
           if(!progress.open||!message.isConnected)return
         }finally{if(message.isConnected)progress.close()}
         const tools=contributions().filter(s=>s.group!=='external'&&!s.blocked)
         const plan=planLegacy({data,filename:source.name,items:items(),uuid,tools,sharedNames:names})
-        previewLegacy(plan,items,({macros,items:added})=>append(macros[0],added),triggerName)
+        previewLegacy(plan,items,selection=>appendPackage(selection,revision),triggerName)
         return
       }
       if(source.size>32*1024*1024)throw new Error('请选择不超过 32 MiB 的宏包或动作包。')
       const {value:data,error}=parseLiteral((await source.text()).replace(/^\uFEFF/,''),'json')
       if(error)throw new Error('无法读取宏包或动作包。'+error)
       if(data?.format==='rmt-workbench-library')return await packages.open(data)
-      const {action,items:added}=importAction({data,items:items(),uuid})
-      const list=summary(added)
-      preview('导入自定义动作','导入',()=>append(action,added),list,
+      const revision=await snapshot()
+      const shared=await sharedNames()
+      const plan=importAction({data,items:items(),uuid,shared})
+      const list=summary(plan.items)
+      for(const {from,to} of plan.renames)
+        list.append(h('div','',h('bdi','','共享变量 · '+from+' → '+to)))
+      preview('导入自定义动作','导入',()=>appendPackage(plan,revision),list,
         h('p','','将作为新宏添加到宏库，不覆盖已有内容。不会导入触发器或自动运行。请在运行前检查步骤及所需插件。'))
     }catch(e){notify(e.detail||e.message||detail(e))}
   }
@@ -320,7 +317,7 @@ export function actionLibrary({items,uuid,pickers,select,reveal,commit,path,trig
         const original=list.splice(start,end-start+1,call)
         items().push(action)
         return ()=>{items().splice(items().indexOf(action),1);list.splice(start,1,...original)}
-      },[],action))return false
+      },{created:action}))return false
       reveal(call)
       notify('已创建「'+action.name+'」，可在宏库中编辑。')
       return true

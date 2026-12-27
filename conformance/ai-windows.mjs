@@ -14,6 +14,8 @@ const privateDetail = 'private-provider-detail-' + randomUUID()
 const first = '用 JavaScript 给数组去重'
 const follow = '会保留原来的顺序吗？'
 const second = '周末徒步清单'
+const shorten = '只列出三项'
+const followUp = '再精简一些'
 const restored = '再写一个测试用例'
 const intro = '可以用 `Set` 去掉重复项，再把结果展开成数组。'
 const code = 'const unique = values => [...new Set(values)]'
@@ -29,6 +31,9 @@ const requests = [
   { context: history, text: answer },
   { context: [second], error: true },
   { context: [second], text: checklist },
+  { context: [second, checklist, shorten], text: '截断的片段', reason: 'length' },
+  { context: [second, checklist, shorten], next: followUp, text: '过滤的片段', reason: 'content_filter' },
+  { context: [second, checklist, shorten], next: followUp, text: checklist },
   { context: [...history, answer, restored], text: testCase },
 ]
 let modelRequests = 0
@@ -41,12 +46,13 @@ let serverError
 // cannot pass this test. The interrupted request never sends a finish marker.
 function stream(res, step) {
   res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache' })
-  const chunk = content => res.write('data: ' + JSON.stringify({
+  const chunk = (content, reason = null) => res.write('data: ' + JSON.stringify({
     id: 'chatcmpl-local', object: 'chat.completion.chunk', model,
-    choices: [{ index: 0, delta: { content }, finish_reason: null }],
+    choices: [{ index: 0, delta: { content }, finish_reason: reason }],
   }) + '\r\n\r\n')
   const finish = text => {
     chunk(text)
+    if (step.reason) chunk('', step.reason)
     res.end('data: [DONE]\r\n\r\n')
   }
   if (step.gated) {
@@ -80,7 +86,9 @@ const server = createServer(async (req, res) => {
     const step = requests[completions]
     assert.ok(step, 'unexpected extra completion')
     const turns = messages.filter(m => m.role !== 'system').map(m => [m.role, m.content])
-    assert.deepEqual(turns, step.context.map((text, i) => [i % 2 ? 'assistant' : 'user', text]),
+    const expected = step.context.map((text, i) => [i % 2 ? 'assistant' : 'user', text])
+    if (step.next) expected.push(['user', step.next])
+    assert.deepEqual(turns, expected,
       'request ' + (completions + 1) + ' must contain only this chat and no stale retry text')
     completions++
     if (step.error) {
@@ -259,6 +267,19 @@ try {
   await done()
   assert.equal(await app.main.eval(`${users}.length`), 1)
   console.log('PASS isolated new chat, sanitized HTTP failure and retry')
+  await submit(shorten)
+  await reply('截断的片段')
+  await done()
+  await wait('incomplete answer', `${lastStatus}?.includes('长度上限')`)
+  await submit(followUp)
+  await reply('过滤的片段')
+  await done()
+  await wait('filtered answer', `${lastStatus}?.includes('内容过滤')`)
+  await submit()
+  await reply(checklist)
+  await done()
+  assert.equal(await app.main.eval(`${users}.length`), 3)
+  console.log('PASS truncated and filtered answers stay out of follow-up and retry context')
 
   if (!await app.main.eval(`!!${controls('search')}`)) await click('sidebar-toggle')
   await wait('two conversations', `${visible('chat-item')}.length === 2`)

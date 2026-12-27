@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
 import {generateKeyPairSync} from 'node:crypto'
-import {copyFile,cp,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
+import {copyFile,cp,mkdir,mkdtemp,readFile,rename,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -45,6 +45,8 @@ async function idle(error=false){
 }
 async function choose(file,error=false){
   await wait('!'+q('.updates-body')+'.inert')
+  // Match the chooser button, including selecting the same ZIP after rollback.
+  await ui(q(role('updates-file'))+'.value=""')
   const {result:{root}}=await app.main.send('DOM.getDocument')
   const {result:{nodeId}}=await app.main.send('DOM.querySelector',{nodeId:root.nodeId,selector:role('updates-file')})
   const reply=await app.main.send('DOM.setFileInputFiles',{nodeId,files:[file]})
@@ -85,6 +87,23 @@ try{
   const v1=await zip(fixture,'1.1.0','server.mjs')
   const v2=await zip(fixture,'1.2.0','server.mjs')
   await start()
+  const prefs=path.join(home,'plugins.enabled.json')
+  assert.equal((await plugin('rmt-basic')).enabled,true)
+  await button('disable','rmt-basic')
+  await confirm()
+  await app.close()
+  app=null
+  const savedPrefs=await readFile(prefs)
+  await writeFile(prefs,'{')
+  await start()
+  assert.equal((await plugin('rmt-basic')).enabled,false)
+  assert.equal(await readFile(prefs,'utf8'),'{')
+  assert.match(await ui(q('[data-role=plugins]')+'.textContent'),/plugins\.enabled\.json/)
+  await writeFile(prefs,savedPrefs)
+  await button('enable','rmt-basic')
+  await confirm()
+  assert.equal((await plugin('rmt-basic')).enabled,true)
+  console.log('PASS corrupted settings keep bundled plugins off and preserve the damaged file')
   assert.ok(await ui(`(()=>{
     const nav=document.querySelector('.nav-bottom')
     nav.style.width='198px'
@@ -128,6 +147,23 @@ try{
   assert.equal((await plugin()).enabled,false)
   console.log('PASS disable/recheck, update, rollback, no implicit trust')
 
+  const state=path.join(home,'.rmt-plugin-install')
+  const receipt=await read(path.join(state,'file-events.json'))
+  assert.match(receipt.revision,/^[a-zA-Z0-9_-]+$/)
+  await rename(path.join(state,'backup-'+receipt.revision),path.join(base,'unavailable-backup'))
+  assert.equal((await plugin()).previousVersion,null)
+  await button('plugin')
+  await idle()
+  assert.equal(await ui('!!'+q('.update-row[data-plugin=file-events] '+role('updates-rollback-plugin'))),false)
+  await choose(v2)
+  await confirm()
+  assert.equal((await plugin()).version,'1.2.0')
+  assert.equal((await plugin()).previousVersion,'1.1.0')
+  await button('rollback-plugin','file-events')
+  await confirm()
+  assert.equal((await plugin()).version,'1.1.0')
+  console.log('PASS missing plugin backup allows another update with a fresh rollback point')
+
   const replacement=path.join(base,'replacement')
   await cp(basic,replacement,{recursive:true})
   const unsigned=await zip(replacement,'99.0.0','bin')
@@ -165,8 +201,27 @@ try{
   await choose(a)
   await confirm()
   assert.ok((await status()).ui.builtin)
+  // Make only the isolated chat store unavailable on first launch of the signed UI.
+  await app.close()
+  app=null
+  const chats=path.join(home,'ai','chats'),saved=chats+'.saved'
+  await rename(chats,saved)
+  await writeFile(chats,'offline fixture',{flag:'wx'})
   await start()
   assert.equal(await ui('document.documentElement.dataset.fixture'),'100.0.1')
+  assert.equal((await status()).frontend.installedVersion,'100.0.1')
+  assert.equal(await ui(q('.welcome h1')+'.textContent'),'无法打开对话')
+  assert.equal(await ui(q(role('composer'))+'.disabled'),true)
+  await wait('!'+q(role('macro-check-tools'))+'.disabled')
+  await button('close')
+  await rm(chats)
+  await rename(saved,chats)
+  await click('retry-chat','.suggestions button[title="重新加载"]')
+  await wait('!'+q(role('composer'))+'.disabled && !!'+q('.suggestions [data-prompt]'))
+  assert.notEqual(await ui(q('.welcome h1')+'.textContent'),'无法打开对话')
+  await start()
+  assert.equal(await ui('document.documentElement.dataset.fixture'),'100.0.1')
+  console.log('PASS unavailable chats do not roll back the signed UI, retry restores the composer')
   assert.equal((await plugin('rmt-basic')).enabled,false)
   await button('frontend')
   await choose(b)

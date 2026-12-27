@@ -1,6 +1,9 @@
 //! Shared, host-managed consent and dispatch for a chat generation or a local macro run.
 //! The caller resolves an entry from the native registry. Tool data never supplies code.
-use crate::{ai_tools, mcp::Entry};
+use crate::{
+    ai_tools,
+    mcp::{ClickCheck, Dispatch, Entry},
+};
 use serde_json::{Value, json};
 use std::{
     cell::Cell,
@@ -311,12 +314,27 @@ impl<'a> ToolSession<'a> {
         let name = step.name;
         let local = matches!(self.origin, Origin::Macro);
         self.check()?;
-        let action =
+        let mut action =
             match ai_tools::prepare(entry, arguments, &*self.grants.1.lock().map_err(|_| STALE)?) {
                 Ok(action) => action,
                 Err(message) => return step.error("invalid_arguments", &message),
             };
         step.input = action.input;
+        let before_click = match step.desktop {
+            DesktopStep::Lookup => {
+                action.preview =
+                    format!("命中后，点击前会用相同参数再查一次。\n{}", action.preview);
+                None
+            }
+            DesktopStep::Click(check) => {
+                action.preview = format!(
+                    "定位目标、位置或前台窗口变化时将取消点击。\n{}",
+                    action.preview
+                );
+                Some(check)
+            }
+            DesktopStep::None => None,
+        };
         let bundled = entry.spec["group"]
             .as_str()
             .and_then(|group| crate::plugins::bundled_tool(group, name));
@@ -450,7 +468,16 @@ impl<'a> ToolSession<'a> {
             );
         }
         let started = Instant::now();
-        let result = self.invoke(timeout_ms, |stop| (entry.invoke)(action.args, stop));
+        let result = self.invoke(timeout_ms, |cancelled| {
+            (entry.invoke)(
+                action.args,
+                Dispatch {
+                    cancelled,
+                    before_click,
+                    selector: step.selector,
+                },
+            )
+        });
         let (level, state) = match &result {
             _ if self.cancelled.load(Ordering::Acquire) => ("info", "已取消"),
             Ok(None) => ("error", "执行超时"),
@@ -568,12 +595,22 @@ impl<'a> ToolSession<'a> {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+pub(crate) enum DesktopStep<'a> {
+    #[default]
+    None,
+    Lookup,
+    Click(&'a ClickCheck<'a>),
+}
+
 pub struct Step<'a> {
     seq: usize,
     round: usize,
     name: &'a str,
     input: String,
     report: &'a dyn Fn(Value) -> bool,
+    pub(crate) desktop: DesktopStep<'a>,
+    pub(crate) selector: Option<&'a Value>,
 }
 
 impl<'a> Step<'a> {
@@ -584,6 +621,8 @@ impl<'a> Step<'a> {
             name,
             input: String::new(),
             report,
+            desktop: DesktopStep::None,
+            selector: None,
         }
     }
 
@@ -617,7 +656,7 @@ mod tests {
     fn tool(run: impl Fn(&AtomicBool) -> Result<Value, String> + Send + Sync + 'static) -> Entry {
         Entry {
             spec: json!({"name":"demo","server":"test","rawName":"demo","group":"external"}),
-            invoke: Arc::new(move |_, stop| run(stop).map_err(Into::into)),
+            invoke: Arc::new(move |_, dispatch| run(dispatch.cancelled).map_err(Into::into)),
             remember: None,
         }
     }

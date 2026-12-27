@@ -128,6 +128,27 @@ export function variableLinks(items,visit){
   return [...index(items,visit).values()]
 }
 
+// Only rewrite bindings on detached imports. Include untouched names in the
+// commit check too, since a running macro can create them during preview.
+export function isolateShared(copies,items,shared,renames){
+  const taken=new Set(shared)
+  for(const link of variableLinks(items))if(link.scope==='shared')taken.add(link.name)
+  const links=variableLinks(copies,(link,obj,key)=>{
+    if(link.scope==='shared'&&taken.has(link.name))(link.fields??=[]).push({obj,key})
+  }).filter(link=>link.scope==='shared')
+  const used=new Set([...taken,...links.map(link=>link.name)])
+  return links.map(({name,path,fields,ambiguous})=>{
+    if(!fields)return name
+    if(ambiguous)throw new Error('「'+path+'」可能指向同名动作结果，请在源宏中调整名称再分享。')
+    let to=name+'_导入'
+    for(let i=2;used.has(to);i++)to=name+'_导入'+i
+    used.add(to)
+    renames.push({kind:'shared',from:name,to})
+    for(const {obj,key} of fields)obj[key]=obj[key]===name?to:'共享.'+to+obj[key].slice(path.length)
+    return to
+  })
+}
+
 export function renameVariable(items,link,newName,{restore=false}={}){
   if(!valid(newName))throw new Error('请填写变量名，不能包含点号、控制字符或首尾空格。')
   const edits=[],expected=[]

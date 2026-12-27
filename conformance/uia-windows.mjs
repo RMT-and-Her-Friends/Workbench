@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import {execFileSync,spawn} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
+import {once} from 'node:events'
 import {copyFile,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:http'
 import os from 'node:os'
@@ -53,6 +54,7 @@ const scoped={...button,parent_name:'Destination',parent_id:'second'}
 const inspect=macro('检查控件树',tool('find_control',scoped),
   tool('find_control',{...scoped,parent_id:'first'}),tool('find_control',{automation_id:'secret'}))
 const denied=macro('拒绝调用',tool('invoke_control',scoped))
+const ambiguous=macro('确认时出现同名窗口',tool('invoke_control',scoped))
 const target=macro('定位测试')
 const broken=macro('修复定位',tool('set_control_value',{automation_id:'message',value:'before'}),
   tool('invoke_control',{name:'Old Apply'}),tool('set_control_value',{automation_id:'message',value:'after'}))
@@ -131,7 +133,7 @@ async function picker(){
   assert.deepEqual(signals,[])
   console.log('PASS UIA picker, filtering, disabled states, reviewed control path and persistence without input')
 }
-async function run(item,expectedError){
+async function run(item,expectedError,beforeApproval){
   await click('[data-macro-id="'+item.id+'"]')
   await ui('window.trace={events:[]};true')
   await click('[data-role=macro-run]')
@@ -155,12 +157,13 @@ async function run(item,expectedError){
       break
     }
     if(!prompt){await sleep(50);continue}
-    assert.ok(prompts.length<=item.steps.length,'too many permission requests')
+    assert.ok(prompts.length<item.steps.length*2,'too many permission requests')
     if(name!=='list_windows'){
       assert.ok(item.steps.some(step=>step.rawName===name),name)
       assert.ok(prompt.includes(title),'missing private window title in '+name+' permission')
     }
     prompts.push(name)
+    await beforeApproval?.(name)
     await click(item===denied&&name==='invoke_control'?'[data-role=macro-deny]':'[data-role=macro-once]')
   }
   const trace=await ui('trace')
@@ -172,8 +175,32 @@ async function run(item,expectedError){
     assert.ok(trace.done.error)
   }else if(expectedError)assert.match(trace.done.error,expectedError)
   else assert.equal(trace.done.error,null,item.name+' '+trace.done.error)
-  if(item===actions)assert.deepEqual(prompts.filter(n=>n!=='list_windows'),['set_control_value','invoke_control'])
+  if(item===actions)assert.deepEqual(prompts,['list_windows','set_control_value','list_windows','invoke_control'])
   return trace.events.filter(({step})=>step.state==='success'&&step.name!=='list_windows').map(e=>JSON.parse(e.result))
+}
+
+async function duplicateDuringApproval(){
+  let other
+  const received=[]
+  try {
+    await run(ambiguous,/未唯一匹配/,async name=>{
+      if(name!=='invoke_control')return
+      assert.ok(!other)
+      other=spawn(path.join(temp,'UiaReceiver.exe'),[title,secret],{stdio:['ignore','pipe','inherit']})
+      createInterface({input:other.stdout}).on('line',line=>received.push(line))
+      await until('duplicate window',()=>received.length||other.exitCode!==null)
+      assert.equal(received[0],'READY')
+    })
+    assert.deepEqual(received,['READY'])
+    assert.deepEqual(signals,[])
+    console.log('PASS new duplicate during approval prevents the control action on both windows')
+  } finally {
+    if(other&&other.exitCode===null){
+      const closed=once(other,'close')
+      other.kill()
+      await closed
+    }
+  }
 }
 
 async function repair(){
@@ -427,7 +454,7 @@ async function suite(){
   assert.equal((await getTargets(port)).length,0,'test port occupied')
   await mkdir(path.join(home,'macros'),{recursive:true})
   await writeFile(path.join(home,'macros','library.json'),JSON.stringify({
-    version:1,items:[inspect,denied,actions,target,broken,child,parent,...failures.map(([item])=>item)]
+    version:1,items:[inspect,denied,ambiguous,actions,target,broken,child,parent,...failures.map(([item])=>item)]
   }))
   if(process.env.RMT_TARGET_EDITOR_ONLY==='1'){
     app=await launch({home,port})
@@ -458,6 +485,7 @@ async function suite(){
   assert.deepEqual(mismatch,{found:false})
   assert.deepEqual(password,{found:false})
   console.log('PASS UIA control tree, parent scope, mismatched parents and password exclusion')
+  await duplicateDuringApproval()
   await picker()
   if(process.env.RMT_UIA_PICKER_ONLY==='1')return
   await run(denied)

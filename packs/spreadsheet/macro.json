@@ -1,4 +1,7 @@
 {
+  "errorHints": {
+    "save_failed": "表格保存异常，请勿直接重试。先检查原文件及同目录最近生成的 .rmt-*.bak 或 .rmt-*.tmp 副本，确认数据后再操作。"
+  },
   "tools": {
     "spreadsheet/list_sheets": {"macro": true, "category": "表格", "icon": "layers"},
     "spreadsheet/read_range": {

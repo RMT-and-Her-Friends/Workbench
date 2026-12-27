@@ -7,6 +7,7 @@ mod tests;
 mod xlsx;
 
 use rmt_local_path::check;
+use rmt_mcp_server::ToolError;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, sync::atomic::AtomicBool};
@@ -20,7 +21,7 @@ const MAX_COL: usize = 16_384;
 const BAD_ARGS: &str = "请检查表格工具参数，行列从 1 开始。";
 const BAD_RANGE: &str = "区域超出表格范围，请检查起始位置和行列数。";
 const LARGE: &str = "表格文件限 4 MiB，工作表最多 10 万个单元格。";
-const REDUCE: &str = "单次最多读写 4096 格，参数和结果各限 64 KiB，请缩小区域分批处理。";
+const REDUCE: &str = "单次最多读写 4096 格，结果最多 64 KiB，请缩小区域分批处理。";
 
 type Grid = BTreeMap<(usize, usize), Value>;
 type Matrix = Vec<Vec<Value>>;
@@ -69,10 +70,10 @@ fn one() -> usize {
     1
 }
 
-fn execute(name: &str, args: &str, cancel: &AtomicBool) -> Result<Value, String> {
+fn execute(name: &str, args: &str, cancel: &AtomicBool) -> Result<Value, ToolError> {
     check(cancel)?;
     if args.len() > MAX_BYTES {
-        return Err(REDUCE.into());
+        return Err("表格插件单次参数最多 64 KiB，请分批处理。".into());
     }
     let writing = matches!(name, "write_range" | "append_range");
     let params: Args = serde_json::from_str(args).map_err(|_| BAD_ARGS)?;
@@ -225,12 +226,16 @@ fn execute(name: &str, args: &str, cancel: &AtomicBool) -> Result<Value, String>
     } else {
         csv::write(file.bytes.as_deref(), grid, row, col, data, cancel)?
     };
-    file.save(&bytes, cancel)?;
+    file.save(&bytes, cancel)
+        .map_err(|message| ToolError::Hint {
+            message,
+            key: "save_failed",
+        })?;
     result["created"] = json!(created);
     Ok(result)
 }
 
-fn bounded(value: Value) -> Result<Value, String> {
+fn bounded(value: Value) -> Result<Value, ToolError> {
     if value.to_string().len() > MAX_BYTES {
         return Err(REDUCE.into());
     }

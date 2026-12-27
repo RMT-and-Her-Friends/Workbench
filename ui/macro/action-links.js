@@ -28,8 +28,8 @@ export function references(n,visit,optional=visit){
       if(n.op==='compareSet')value(n.expected)
       break
     case 'tool':case 'flow':case 'call':case 'inline':
-      for(const arg of Object.values(n.args))value(arg)
-      if(n.probe)references(n.probe,visit)
+      for(const arg of Object.values(n.args??{}))value(arg)
+      if(n.probe)references(n.probe,optional)
   }
 }
 export function branches(n){
@@ -195,8 +195,28 @@ export function planEdit({item,action,names,calls,path,triggerName}){
     }
   }
   patch(item,'action',action)
+  // A call or source binding may exist only in an undo or redo snapshot.
+  // Inspect the same fields as the live migration, including draft rows.
+  function staleInput(node,own){
+    if(node.kind==='call'&&node.macroId===item.id){
+      if(changes.size)return true
+      for(const key of names.keys()){
+        if(Object.hasOwn(node.args??{},key)||Object.hasOwn(node.drafts?.action??{},key))return true
+      }
+      if(node.drafts?.call?.some(row=>names.has(row.name)))return true
+    }
+    if(!own)return false
+    let stale=false
+    inputBindings([node],value=>{
+      if(typeof value!=='string')return
+      const [root,name]=value.split('.',2)
+      if(root==='参数'&&(names.has(name)||changes.has(name)))stale=true
+    })
+    return stale
+  }
   return {
     warnings:[...changes.values()],locations:[...locations],affected,
+    staleInput:names.size||changes.size?staleInput:undefined,
     apply(){
       for(const p of patches)p.obj[p.key]=p.value
       return ()=>{

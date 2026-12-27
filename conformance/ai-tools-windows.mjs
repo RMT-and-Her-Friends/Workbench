@@ -27,6 +27,9 @@ const questions = [
   '重新打开工具后读取记录。',
   '重新启动后读取记录。',
   '只查询本机时间。',
+  '读取后等待下一轮模型响应。',
+  '在另一对话中等待读取确认。',
+  '更新密钥后再次读取记录。',
 ]
 const answers = [
   '计算结果为 **20**，与进度记录一致。\n\n项目资料中有一份文件：`进度记录.txt`。',
@@ -50,6 +53,7 @@ const stopped = [call('c7', 'list_directory', { path: directory })]
 const readAgain = id => [call(id, 'read_file', { path: file })]
 const grant = readAgain('c8'), reuse = readAgain('c9'), reset = readAgain('c10'), afterRestart = readAgain('c11')
 const clock = [call('c12','get_current_time',{}), ...readAgain('c13')]
+const beforeSave = readAgain('c14')
 
 // Each row describes one provider request, including follow-ups within the same reply.
 // [user turn, expected tool results, response or next calls]
@@ -64,6 +68,8 @@ const rounds = [
   [7, null, afterRestart],
   [8, null, clock], [8, clock, answers[8]],
   [7, afterRestart, answers[7]],
+  [9, null, beforeSave], [9, beforeSave, null],
+  [10, null, readAgain('c15')], [11, null, readAgain('c16')],
 ]
 
 function interleaved(res) {
@@ -117,6 +123,7 @@ function failure(value, code) {
 
 let count = 0
 let serverError
+let waiting = false, disconnected = false
 const server = createServer(async (req, res) => {
   try {
     assert.equal(req.method, 'POST')
@@ -129,6 +136,7 @@ const server = createServer(async (req, res) => {
     const next = rounds[count++]
     assert.ok(next, 'unexpected additional provider request')
     const [turn, previous, output] = next
+    if (turn === 11) assert.equal(req.headers.authorization, 'Bearer local-test-key')
     assert.equal(messages.findLast(m => m.role === 'user')?.content, questions[turn], 'provider request ' + count)
     if (!previous) {
       assert.ok(messages.every(m => !m.tool_calls && m.role !== 'tool'), 'prior tool results are not replayed')
@@ -171,6 +179,12 @@ const server = createServer(async (req, res) => {
         assert.ok(read.ok)
         assert.equal(read.result.text, content)
       }
+    }
+    if (previous === beforeSave) {
+      // Hold the follow-up open. The host must disconnect even without another model delta.
+      res.on('close', () => { disconnected = true })
+      waiting = true
+      return
     }
     respond(res, output)
   } catch (error) {
@@ -340,10 +354,41 @@ try {
   console.log('PASS pending consent is isolated while a second conversation can use only its selected time tool')
   await click('deny-tool')
   await complete(7)
+  console.log('PASS restart restored tool history without re-executing calls or retaining file approval')
+
+  await submit(9)
+  await approval()
+  await click('allow-chat')
+  await until('provider received the authorized read', () => serverError || waiting)
+  if (serverError) throw serverError
+  await click('new-chat')
+  await enableTools(true)
+  await submit(10)
+  await approval()
+  assert.ok(await app.main.eval(`import('./protocol.js').then(({request}) =>
+    request('ai.configure',{base:'',model:'invalid'}).then(() => false, error => error.code === 'ai'))`))
+  await approval()
+  assert.ok(!disconnected, 'failed settings save must leave existing work alone')
+
+  const stoppedReply = `!document.querySelector('#settings[open]') && !${control('stop')} && !${control('allow-once')} &&
+    [...document.querySelectorAll('[data-author="assistant"]')].at(-1)?.querySelector('.status.stopped')?.textContent.includes('连接设置已更改')`
+  await click('settings')
+  await fill('key', 'local-test-key')
+  await click('save-settings')
+  await wait('key change stops pending approval', `${states}.at(-1) === 'stopped' && ${stoppedReply}`)
+  await until('key change closes background provider request', () => disconnected)
+  await app.main.eval(`[...document.querySelectorAll('.chat-item')].find(el => el.title === ${JSON.stringify(questions[0])}).click(); true`)
+  await wait('background reply stopped', stoppedReply)
+  await submit(11)
+  await approval()
+  await click('settings')
+  await fill('model', 'other-model')
+  await click('save-settings')
+  await wait('model change stops pending approval', `${states}.at(-1) === 'stopped' && ${stoppedReply}`)
   await close()
   if (serverError) throw serverError
   assert.equal(count, rounds.length)
-  console.log('PASS restart restored tool history without re-executing calls or retaining file approval')
+  console.log('PASS saving model settings cancels all old chats, disconnects the provider and revokes chat grants')
 } catch (error) {
   if (app) console.error('Tool states:', await app.main.eval(states).catch(() => []))
   throw serverError ?? error

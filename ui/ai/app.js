@@ -119,7 +119,7 @@ function renderMessage(message, last) {
     return row
   }
   if (status === 'error' || status === 'stopped') {
-    const note = h('div','status '+status,status === 'stopped' ? '已停止生成' : (error || '生成失败'))
+    const note = h('div','status '+status,error || (status === 'stopped' ? '已停止生成' : '生成失败'))
     note.dataset.role = 'message-status'
     row.append(note)
   }
@@ -275,8 +275,8 @@ runtimeEvents.addEventListener('ai.delta',({detail:{id,text}}) => {
     if (follow) bottom()
   })
 })
-runtimeEvents.addEventListener('ai.done',({detail:{id,error}}) => {
-  finish(running(id),error ? 'error' : 'done',error)
+runtimeEvents.addEventListener('ai.done',({detail:{id,error,stopped}}) => {
+  finish(running(id),stopped ? 'stopped' : error ? 'error' : 'done',error)
 })
 
 role('rename').onclick = () => {
@@ -312,7 +312,7 @@ const sidebar = role('sidebar-toggle')
 side.addEventListener('layoutchange',()=>{if(settings&&!document.body.classList.contains('macro-mode'))resize()})
 initUpdates()
 const extensions=initExtensions({suspendMacros,resize})
-initMacros({uuid,isClosing:()=>closing})
+const loadMacros = initMacros({uuid,isClosing:()=>closing})
 function collapse(hidden) {
   document.body.classList.toggle('collapsed',hidden)
   sidebar.ariaExpanded = String(!hidden)
@@ -357,7 +357,9 @@ document.onkeydown = e => {
   }
   e.preventDefault()
 }
-for (const btn of find('.suggestions').children) btn.onclick = () => {
+const suggestions = find('.suggestions'), prompts = [...suggestions.children]
+const welcome = find('.welcome h1'), greeting = welcome.textContent
+for (const btn of prompts) btn.onclick = () => {
   composer.value = btn.dataset.prompt + (composer.value ? '\n' + composer.value : '')
   resize()
   composer.focus()
@@ -396,7 +398,7 @@ window.rmtClose = window.rmtRequestClose = async () => {
     label:'仍然退出',action:'exit',accept:exit})
 }
 
-async function open() {
+async function openChats() {
   try {
     const data = await request('ai.open')
     settings = data.settings
@@ -408,18 +410,26 @@ async function open() {
         interruptSteps(m)
       }
     }
+    welcome.textContent = greeting
+    suggestions.replaceChildren(...prompts)
     composer.disabled = false
-    collapse(window.innerWidth < 800)
     show()
     if (data.warning) notify(data.warning)
-    document.documentElement.dataset.ready = 'true'
-    request('updates.ready').then(info=>{
-      if(info?.warning)notify(info.warning)
-    }).catch(e=>notify(detail(e)))
   } catch (error) {
-    find('.welcome h1').textContent = '无法打开对话'
-    find('.suggestions').replaceChildren(h('p','',detail(error)),tool('reload','重新加载',open))
+    composer.disabled = true
+    welcome.textContent = '无法打开对话'
+    const retry = tool('reload','重新加载',() => {
+      retry.disabled = true
+      openChats()
+    })
+    suggestions.replaceChildren(h('p','',detail(error)),retry)
     notify(detail(error))
   }
 }
-open()
+// Confirm the initialized shell once, before queuing any storage reads.
+collapse(window.innerWidth < 800)
+request('updates.ready').then(info => {
+  if (info?.warning) notify(info.warning)
+}).catch(error => notify(detail(error)))
+loadMacros()
+openChats().then(() => { document.documentElement.dataset.ready = 'true' })

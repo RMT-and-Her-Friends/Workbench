@@ -1,4 +1,6 @@
 //! Local path validation and guarded file opens for native MCP tools.
+pub mod save;
+
 use std::{
     fs::{self, File},
     path::Path,

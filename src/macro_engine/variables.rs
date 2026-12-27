@@ -481,16 +481,16 @@ impl Shared {
         names: &Value,
         save: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
-        let keys = names.as_array().ok_or("宏包共享变量无效。")?;
+        let keys = names.as_array().ok_or("导入的共享变量无效。")?;
         if keys.is_empty() {
             return save();
         }
         let state = self.state.lock().map_err(|_| BUSY)?;
         for key in keys {
-            let name = key.as_str().ok_or("宏包共享变量名无效。")?;
+            let name = key.as_str().ok_or("导入的共享变量名无效。")?;
             check_name(name)?;
             if state.values.contains_key(name) {
-                return Err("共享变量名称已变化，请重新打开宏包核对预览。".into());
+                return Err("共享变量名称已变化，请重新打开文件核对导入预览。".into());
             }
         }
         save()

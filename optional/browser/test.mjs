@@ -75,6 +75,7 @@ async function client(t, shots = false) {
   })
   const init = await request('initialize', {protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'test',version:'1'}})
   assert.equal(init.serverInfo.name, 'rmt-browser')
+  assert.equal(init.serverInfo.version,(await json('package.json')).version)
   send('notifications/initialized', {})
   async function raw(name, args = {}) {
     const result = await request('tools/call', {name:'browser_' + name, arguments:args})
@@ -107,6 +108,20 @@ async function client(t, shots = false) {
 async function fixture(t) {
   const server = createServer((req, res) => {
     res.writeHead(req.url.startsWith('/missing?') ? 404 : 200, {'content-type':'text/html; charset=utf-8'})
+    if (req.url === '/editors') return res.end(`<!doctype html><title>未改动</title>
+      <section role="button" id="card" style="padding:16px">标题<span hidden>隐藏</span><br>
+        <span contenteditable="true" id="editor"><b id="draft">草稿</b><span contenteditable="false"><a id="embedded" href="/private">附件</a></span></span>
+        <span contenteditable="plaintext-only">备注</span><textarea>原文</textarea>
+        <select><option selected>选项</option></select><span role="textbox">自定义输入</span>
+        <span style="visibility:hidden">不可见</span><strong>公开</strong>内容</section>
+      <script>
+        const card = document.querySelector('#card')
+        const selection = getSelection()
+        selection.selectAllChildren(document.querySelector('#draft'))
+        document.onselectionchange = () => { if (selection.toString() !== '草稿') document.title = '选区已变' }
+        new MutationObserver(() => document.title = '网页已变')
+          .observe(card, {subtree:true, childList:true, attributes:true, characterData:true})
+      </script>`)
     res.end(`<!doctype html><title>模拟网页</title>
       <style>body{margin:0} #name{width:180px;height:40px}</style>
       <input id="name"><button id="submit" onclick="document.querySelector('output').innerText=document.querySelector('#name').value">提交</button>
@@ -211,6 +226,30 @@ test('real browser, local HTML only, stateful operations and EOF during active w
   begin('wait', {selector:'#absent',timeout_ms:20000})
   await preview()
   checkFailure(await raw('tabs'), 'busy')
+})
+
+test('find, extract and both pick modes omit editable subtrees without changing the page or selection', async t => {
+  const url = await fixture(t)
+  const {call} = await client(t)
+  await call('open', {url:url+'editors'})
+  const card = (await call('find', {selector:'#card'})).element
+  assert.equal(card.text, '标题\n公开内容')
+  assert.equal((await call('extract', {selector:'//body', by:'xpath'})).items[0].text, card.text)
+  const {items} = await call('extract', {selector:'#editor,#draft,#embedded,option'})
+  assert.equal(items.length, 4)
+  for (const item of items) {
+    assert.equal(item.text, '')
+    assert.equal(item.href, undefined)
+  }
+  const listed = (await call('pick')).items
+  assert.equal(listed.find(item => item.selector === '#card').text, card.text)
+  assert.doesNotMatch(JSON.stringify(listed), /草稿|附件|private/)
+  const hit = await call('pick', {x:card.x+4, y:card.y+4})
+  assert.equal(hit.selector, '#card')
+  assert.equal(hit.text, card.text)
+  assert.equal((await call('tabs')).tabs[0].title, '未改动')
+  await call('fill', {selector:'#editor', text:'新草稿'})
+  assert.equal((await call('find', {selector:'#card'})).element.text, card.text)
 })
 
 test('HTTP warnings and opt-in failure screenshots stay separate from tool results and previews', async t => {

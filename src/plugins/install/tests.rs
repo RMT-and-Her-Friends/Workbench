@@ -90,6 +90,85 @@ fn official(version: &str) -> Vec<u8> {
 }
 
 #[test]
+fn broken_preferences_pause_plugins_without_overwriting_the_users_choices() {
+    let f = Fixture::new();
+    let path = f.home.join("plugins.enabled.json");
+    let bundled = f.bundled.join("rmt-basic");
+    fs::create_dir(&bundled).unwrap();
+    Package::open(&official("1.0.0"))
+        .unwrap()
+        .unpack(Some(&bundled))
+        .unwrap();
+    let original = f.plugin();
+    assert!(original.enabled && !path.exists());
+    f.toggle(false);
+    f.install(&community("1.0.0", "one"), false).unwrap();
+    let load = |change| Catalog::load(&f.home, &f.bundled, change);
+    let demo = load(None).unwrap().plugins.pop().unwrap();
+    let enable = |p: &Plugin| {
+        Some(Change {
+            name: p.name.clone(),
+            stamp: p.stamp.clone(),
+            enabled: true,
+        })
+    };
+    load(enable(&demo)).unwrap();
+    let saved = fs::read(&path).unwrap();
+    for bad in ["{", "[]", r#"{"rmt-basic":"of"}"#, r#"{"demo":false}"#] {
+        fs::write(&path, bad).unwrap();
+        let paused = load(None).unwrap();
+        assert_eq!(paused.plugins.len(), 2);
+        assert!(paused.plugins.iter().all(|p| !p.enabled));
+        assert!(
+            paused
+                .warnings
+                .iter()
+                .any(|s| s.contains("plugins.enabled.json"))
+        );
+        assert!(load(enable(&original)).is_err());
+        assert!(f.install(&community("2.0.0", "two"), false).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+    }
+    fs::write(&path, saved).unwrap();
+    let restored = load(None).unwrap();
+    assert!(!restored.plugins[0].enabled);
+    assert!(restored.plugins[1].enabled);
+    load(enable(&original)).unwrap();
+    assert!(load(None).unwrap().plugins.iter().all(|p| p.enabled));
+}
+
+#[test]
+fn missing_old_backup_only_disables_rollback_until_the_next_update() {
+    for remove_slot in [false, true] {
+        let f = Fixture::new();
+        f.install(&community("1.0.0", "one"), false).unwrap();
+        f.install(&community("2.0.0", "two"), false).unwrap();
+        let area = Area::new(&f.home, &f.bundled, false).unwrap();
+        let r = area.receipt("demo").unwrap().unwrap();
+        fs::remove_dir_all(area.backup(&r).unwrap().unwrap()).unwrap();
+        if remove_slot {
+            fs::remove_dir(area.slot(&r)).unwrap();
+            fs::write(area.slot(&r), b"unexpected file").unwrap();
+            assert!(f.install(&community("3.0.0", "three"), false).is_err());
+            fs::remove_file(area.slot(&r)).unwrap();
+        }
+        assert_eq!(previous(&f.home, &f.bundled, "demo"), None);
+        assert!(f.rollback().is_err());
+        assert_eq!(f.plugin().version, "2.0.0");
+        f.install(&community("3.0.0", "three"), false).unwrap();
+        assert_eq!(f.plugin().version, "3.0.0");
+        assert_eq!(
+            previous(&f.home, &f.bundled, "demo").as_deref(),
+            Some("2.0.0")
+        );
+        f.rollback().unwrap();
+        let restored = f.plugin();
+        assert!(!restored.enabled);
+        assert_eq!(fs::read(restored.root.join("bin/tool")).unwrap(), b"two");
+    }
+}
+
+#[test]
 fn a_manual_restore_does_not_block_the_next_update() {
     let f = Fixture::new();
     f.install(&community("1.0.0", "one"), false).unwrap();
@@ -203,6 +282,7 @@ fn reserved_names_require_signature_and_tampered_backups_are_rejected() {
     let exe = format!("bin/rmt-basic{}", std::env::consts::EXE_SUFFIX);
     fs::write(backup.join(exe), b"altered").unwrap();
     assert!(f.rollback().is_err());
+    assert!(f.install(&official("3.0.0"), true).is_err());
     assert_eq!(f.plugin().version, "1.0.0");
     assert!(!f.plugin().enabled);
 }
@@ -261,7 +341,11 @@ fn interrupted_publish_restores_only_the_original_folder() {
     r.version = Some("1.0.0".into());
     let pending = area.state.join("pending");
     fs::write(&pending, serde_json::to_vec(&r).unwrap()).unwrap();
-    fs::rename(&p.root, slot.join("demo")).unwrap();
+    let held = f.root.join("held");
+    fs::rename(&p.root, &held).unwrap();
+    assert!(recover(&f.home, &f.bundled).is_err());
+    assert!(pending.exists());
+    fs::rename(held, slot.join("demo")).unwrap();
     recover(&f.home, &f.bundled).unwrap();
     assert!(!pending.exists());
     assert_eq!(f.plugin().stamp, p.stamp);

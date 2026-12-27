@@ -15,7 +15,7 @@ fn isolated(test: impl FnOnce(&Path)) {
     fs::remove_dir_all(dir).unwrap();
 }
 
-fn call(path: &Path, name: &str, mut args: Value) -> Result<Value, String> {
+fn call(path: &Path, name: &str, mut args: Value) -> Result<Value, ToolError> {
     args["path"] = json!(path);
     execute(name, &args.to_string(), &AtomicBool::new(false))
 }
@@ -23,6 +23,12 @@ fn call(path: &Path, name: &str, mut args: Value) -> Result<Value, String> {
 #[test]
 fn declarations_and_validation() {
     let manifest: Value = serde_json::from_str(include_str!("../macro.json")).unwrap();
+    assert!(
+        manifest["errorHints"]["save_failed"]
+            .as_str()
+            .unwrap()
+            .contains(".rmt-")
+    );
     assert_eq!(manifest["tools"].as_object().unwrap().len(), 5);
     for spec in catalog::catalog() {
         let name = spec["name"].as_str().unwrap();
@@ -42,12 +48,12 @@ fn declarations_and_validation() {
         for args in ["{}", "[]", r#"{"other":1}"#, r#"{"path":"a","path":"b"}"#] {
             assert_eq!(
                 execute(name, args, &AtomicBool::new(false)).unwrap_err(),
-                BAD_ARGS
+                ToolError::from(BAD_ARGS)
             );
         }
         assert_eq!(
             execute(name, "{}", &AtomicBool::new(true)).unwrap_err(),
-            "已取消"
+            ToolError::from("已取消")
         );
     }
 }
@@ -210,6 +216,24 @@ fn invalid_files_and_unsafe_destinations_stay_untouched() {
         fs::hard_link(&p, &linked).unwrap();
         assert!(call(&linked, "read_range", json!({})).is_err());
         assert!(call(&p, "write_range", json!({"values":0})).is_err());
+    })
+}
+
+#[test]
+fn direct_clients_can_use_the_plugin_budget_independently_of_host_policy() {
+    isolated(|root| {
+        let path = root.join("large.csv");
+        let text = "表".repeat(6000);
+        let args = json!({"values":[text]});
+        assert!(args.to_string().len() > 16 * 1024);
+        call(&path, "write_range", args).unwrap();
+        let reply = call(&path, "read_range", json!({})).unwrap();
+        assert_eq!(reply["value"], text);
+        assert!(reply.to_string().len() <= MAX_BYTES);
+        let too_large = json!({"values":["表".repeat(22000)]});
+        let error = call(&path, "write_range", too_large).unwrap_err();
+        assert!(matches!(error, ToolError::Failure(ref message) if message.contains("64 KiB")));
+        assert_eq!(call(&path, "read_range", json!({})).unwrap(), reply);
     })
 }
 

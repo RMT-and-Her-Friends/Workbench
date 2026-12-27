@@ -72,9 +72,34 @@ struct Data {
     snapshot: Snapshot,
     surface_revision: u64,
     generation: u64,
+    pause_generation: u64,
 }
 
 impl Data {
+    fn new() -> Self {
+        Self {
+            typing: field::Typing::default(),
+            window: None,
+            started: Instant::now(),
+            paused_at: None,
+            last_ms: 0,
+            events: vec![],
+            bytes: 0,
+            warnings: vec![],
+            error: None,
+            snapshot: Snapshot::default(),
+            surface_revision: 0,
+            generation: 0,
+            pause_generation: 0,
+        }
+    }
+
+    fn foreground(&self) -> bool {
+        self.window
+            .as_ref()
+            .is_some_and(|w| w.target.recording_foreground())
+    }
+
     fn revoke_typing(&mut self) {
         self.typing.revoke(&mut self.events)
     }
@@ -139,14 +164,12 @@ impl State {
         self.data.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn running(&self) -> bool {
+        !self.stop.load(Ordering::Acquire) && !self.paused.load(Ordering::Acquire)
+    }
+
     fn active(&self) -> bool {
-        !self.stop.load(Ordering::Acquire)
-            && !self.paused.load(Ordering::Acquire)
-            && self
-                .data()
-                .window
-                .as_ref()
-                .is_some_and(|w| w.target.recording_foreground())
+        self.running() && self.data().foreground()
     }
 
     fn bind(&self, window: Arc<Binding>) -> bool {
@@ -183,6 +206,7 @@ impl State {
         }
         let mut data = self.data();
         data.generation += 1;
+        data.pause_generation += 1;
         data.revoke_typing();
         data.snapshot = Snapshot::default();
         if paused {
@@ -192,18 +216,20 @@ impl State {
         }
     }
 
+    fn lost_focus(&self) {
+        // Reject stale window samples even after refocus. Desktop plugin
+        // sources have no window binding and keep their own cursors.
+        let mut data = self.data();
+        data.window = None;
+        data.generation += 1;
+        data.snapshot = Snapshot::default();
+        data.revoke_typing();
+    }
+
     fn watch(&self) -> Result<(), String> {
         let mut pointer = None;
         let mut trail = None;
-        // A slow observer may still be in a plugin call when the user
-        // switches away and back. Reject its result even after refocus.
-        let lost_focus = || {
-            let mut data = self.data();
-            data.window = None;
-            data.generation += 1;
-            data.snapshot = Snapshot::default();
-            data.revoke_typing();
-        };
+        let lost_focus = || self.lost_focus();
         native::watch(self, lost_focus, |name, mut args| {
             let mut data = self.data();
             if self.stop.load(Ordering::Acquire) {
@@ -521,20 +547,7 @@ impl Session {
             tools,
             controls,
             frames,
-            data: Mutex::new(Data {
-                typing: field::Typing::default(),
-                window: None,
-                started: Instant::now(),
-                paused_at: None,
-                last_ms: 0,
-                events: vec![],
-                bytes: 0,
-                warnings: vec![],
-                error: None,
-                snapshot: Snapshot::default(),
-                surface_revision: 0,
-                generation: 0,
-            }),
+            data: Mutex::new(Data::new()),
         });
         let worker_state = state.clone();
         let worker = thread::Builder::new()

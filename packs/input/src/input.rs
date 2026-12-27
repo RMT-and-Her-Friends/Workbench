@@ -507,7 +507,6 @@ pub(super) fn execute(
         return track::run(name, arguments, cancelled);
     }
     if name == "screen_mouse" {
-        let _physical = PHYSICAL.lock().map_err(|_| "前台输入服务异常。")?;
         return native::desktop::run(arguments, cancelled);
     }
     let (id, steps, route) = parse(name, arguments)?;

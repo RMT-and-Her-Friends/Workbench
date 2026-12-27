@@ -331,6 +331,26 @@ mod tests {
     }
 
     #[test]
+    fn imports_without_resources_recheck_only_names_reserved_in_preview() {
+        let Temp(ref root) = Temp::new();
+        let mut manager = Manager::default();
+        let mut params = json!({"revision":"","sharedNames":["count_导入"],
+        "items":[{"kind":"macro","id":"new","name":"旧版宏","steps":[
+            {"kind":"variable","id":"del","scope":"shared","op":"delete","name":"count_导入"}
+        ]}]});
+        manager
+            .shared
+            .handle(&json!({"op":"set","name":"count_导入","value":1}))
+            .unwrap();
+        let err = manager.import_package(root, &params).unwrap_err();
+        assert!(err.contains("共享变量名称已变化"));
+        assert!(!root.join("macros/library.json").exists());
+        // The user can explicitly opt in to sharing this name on a new preview.
+        params["sharedNames"] = json!([]);
+        manager.import_package(root, &params).unwrap();
+    }
+
+    #[test]
     fn failed_validation_or_shared_conflict_leaves_no_installed_images() {
         let Temp(ref root) = Temp::new();
         let mut manager = Manager::default();

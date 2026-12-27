@@ -151,7 +151,7 @@ impl Calls {
             .spawn(move || {
                 // External tool results are capped by MCP decode. Send only to
                 // the originating request, without adding to chat or macro data.
-                let result = (pending.entry.invoke)(pending.args, &stop);
+                let result = pending.entry.call(pending.args, &stop);
                 if stop.load(Ordering::Acquire) {
                     reply(Err(crate::tool_executor::CANCELLED.into()));
                 } else {

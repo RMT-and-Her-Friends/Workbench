@@ -304,6 +304,14 @@ export function validateArgs(step, spec) {
       }
     }
   }
+  if (spec.argumentKiB) {
+    // Count only the minimum size of each binding. The host checks the final
+    // arguments again after resolving variables and injecting protocol state.
+    const json = JSON.stringify(args,(_,value)=>binding(value)?0:value)
+    const limit = spec.argumentKiB * 1024
+    if (json.length*3 > limit && new TextEncoder().encode(json).length > limit)
+      return '单次参数合计最多 '+spec.argumentKiB+' KiB（UTF-8 JSON），请缩小范围或分批处理'
+  }
   if (fields.some(f => f.windowTitle) && fields.some(f => f.key === 'path') &&
       !binding(args.desktop) && [args.window_id,args.path,args.desktop===true].filter(Boolean).length!==1)
     return '请选择目标窗口、图片路径或整个桌面中的一项'
@@ -426,6 +434,8 @@ export function fields(step, spec, onChange, pickers={}) {
   if (!props.length) props.push({key:'',rule:{type:'object', title:'参数'},whole:true})
   const view = parameterView(spec,props)
   if (view.description) grid.append(h('div','mf-wide mf-view-description',view.description))
+  if (spec.argumentKiB) grid.append(h('div','mf-wide mf-view-description',
+    '单次参数合计最多 '+spec.argumentKiB+' KiB（按变量取值后的 UTF-8 JSON 计算）'))
   if (view.presets.length) {
     const bar = h('div','mf-wide mf-presets',h('span','','填入预设'))
     for (const {title,values} of view.presets) {

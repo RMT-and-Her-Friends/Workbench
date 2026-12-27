@@ -287,6 +287,46 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
     storage::read(path, 1024 * 1024).map_err(|_| "文件不可读或大于 1 MiB。".to_owned())
 }
 
+fn hash(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+const PREFS_ERROR: &str =
+    "无法读取插件启用记录，已保留原文件。请修复或还原 plugins.enabled.json 后刷新插件列表。";
+
+fn prefs(home: &Path) -> Result<BTreeMap<String, String>, String> {
+    let path = home.join("plugins.enabled.json");
+    // Only an absent file gets first-run defaults. A dangling link or denied
+    // metadata lookup must not turn a disabled bundled plugin back on.
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Ok(m) if m.is_file() && rmt_local_path::ordinary(&m) => {}
+        _ => return Err(PREFS_ERROR.into()),
+    }
+    let raw = read(&path).map_err(|_| PREFS_ERROR)?;
+    let settings: BTreeMap<String, String> =
+        serde_json::from_slice(&raw).map_err(|_| PREFS_ERROR)?;
+    // Bundled defaults accept stamps from earlier host releases. Arbitrary
+    // strings must not be interpreted as consent if an "off" entry broke.
+    if BUNDLED
+        .iter()
+        .filter_map(|p| settings.get(&p.name))
+        .any(|s| s != "off" && !hash(s))
+    {
+        return Err(PREFS_ERROR.into());
+    }
+    Ok(settings)
+}
+
+fn save_prefs(home: &Path, settings: &BTreeMap<String, String>) -> Result<(), String> {
+    let raw = serde_json::to_vec_pretty(settings).unwrap();
+    if raw.len() > 1024 * 1024 {
+        return Err("插件启用记录超过 1 MiB，未覆盖原文件。".into());
+    }
+    storage::write(&home.join("plugins.enabled.json"), &raw)
+        .map_err(|_| "无法保存插件启用记录。".into())
+}
+
 impl Skill {
     fn discover(dir: &Path, plugin: &str, stamp: &mut Sha256) -> Result<Self, String> {
         check_path(dir)?;
@@ -660,22 +700,14 @@ impl Catalog {
     pub fn load(home: &Path, bundled: &Path, change: Option<Change>) -> Result<Self, String> {
         let home = dunce::canonicalize(home).map_err(|_| UNSAFE)?;
         let dir = home.join("plugins");
-        let path = home.join("plugins.enabled.json");
         let mut warnings = vec![];
-        let mut prefs: BTreeMap<String, String> = if path.exists() {
-            match read(&path)
-                .ok()
-                .and_then(|raw| serde_json::from_slice(&raw).ok())
-            {
-                Some(prefs) => prefs,
-                None if change.is_some() => return Err("插件启用记录不可读，未覆盖原文件。".into()),
-                None => {
-                    warnings.push("插件启用记录不可读，社区插件已停用。".into());
-                    BTreeMap::new()
-                }
+        let (mut prefs, readable) = match prefs(&home) {
+            Ok(settings) => (settings, true),
+            Err(reason) if change.is_some() => return Err(reason),
+            Err(reason) => {
+                warnings.push(format!("已暂停所有插件。{reason}"));
+                (BTreeMap::new(), false)
             }
-        } else {
-            BTreeMap::new()
         };
         let mut plugins = vec![];
         let mut seen = HashSet::new();
@@ -718,7 +750,7 @@ impl Catalog {
                     continue;
                 }
                 let setting = prefs.get(&plugin.name);
-                plugin.enabled = plugin.trusted(setting);
+                plugin.enabled = readable && plugin.trusted(setting);
                 if let Some(c) = change.as_ref().filter(|c| c.name == plugin.name) {
                     if c.stamp != plugin.stamp {
                         return Err(STALE.into());
@@ -759,8 +791,7 @@ impl Catalog {
             if !seen.contains(&c.name) {
                 return Err(STALE.into());
             }
-            storage::write(&path, &serde_json::to_vec_pretty(&prefs).unwrap())
-                .map_err(|_| "无法保存插件启用记录。")?;
+            save_prefs(&home, &prefs)?;
         }
         Ok(Self {
             plugins,

@@ -32,7 +32,7 @@ createInterface({input: process.stdin}).on('line', async line => {
     if (params.arguments?.crash) process.exit(17)
     if (hold) {
       writeFileSync(join(data, 'entered-' + hold), '')
-      while (!existsSync(join(data, 'release'))) await delay(10)
+      while (!existsSync(join(data, 'release')) && !existsSync(join(data, 'release-' + hold))) await delay(10)
     }
     let exited = false
     if (checkPid) {

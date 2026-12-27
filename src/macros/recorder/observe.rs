@@ -1,7 +1,7 @@
 //! The start dialog authorizes exactly these read-only sources for this
 //! session. The registry rechecks permissions on every call. No samples are
 //! passed to the model or to event providers.
-use super::{Entry, Snapshot, State, draft};
+use super::{Data, Entry, Snapshot, State, draft};
 use base64::prelude::*;
 use serde_json::{Value, json};
 use std::{
@@ -98,7 +98,7 @@ fn observe(state: &State, tool: &Entry) -> Result<Value, String> {
     }
     let window = state.data().window.clone().ok_or("窗口已切换。")?;
     let args = serde_json::Map::from_iter([("window_id".into(), json!(window.window_id))]);
-    (tool.invoke)(args, &state.stop).map_err(Into::into)
+    tool.call(args, &state.stop).map_err(Into::into)
 }
 
 pub(super) fn sample(state: &State) {
@@ -161,16 +161,22 @@ pub(super) fn sample(state: &State) {
     }
 }
 
-// A source is polled with just its own opaque cursor. Establish a baseline
-// again on focus changes or resume, so no background backlog can be imported.
+// Read eligibility and the corresponding cursor lifetime under the same
+// lock, including when accepting an event after a slow provider call.
+fn source_epoch(state: &State, data: &Data) -> Option<u64> {
+    if !state.running() || data.paused_at.is_some() {
+        return None;
+    }
+    if state.desktop {
+        Some(data.pause_generation)
+    } else {
+        data.foreground().then_some(data.generation)
+    }
+}
+
+// A source is polled with just its own opaque cursor. Only window-scoped
+// recordings rebaseline on refocus. All sources rebaseline on resume.
 pub(super) fn poll(state: &State, source: &Entry) {
-    let active = || {
-        if state.desktop {
-            !state.stop.load(Ordering::Acquire) && !state.paused.load(Ordering::Acquire)
-        } else {
-            state.active()
-        }
-    };
     let interval = Duration::from_millis(
         source.spec["macro"]["recording"]["interval"]
             .as_u64()
@@ -182,11 +188,10 @@ pub(super) fn poll(state: &State, source: &Entry) {
     let mut generation = None;
     while !state.stop.load(Ordering::Acquire) {
         thread::sleep(Duration::from_millis(40));
-        if !active() {
+        let Some(epoch) = source_epoch(state, &state.data()) else {
             generation = None;
             continue;
-        }
-        let epoch = state.data().generation;
+        };
         if generation != Some(epoch) {
             cursor.clear();
             generation = Some(epoch);
@@ -195,8 +200,8 @@ pub(super) fn poll(state: &State, source: &Entry) {
         }
         next = Instant::now() + interval;
         let args = serde_json::Map::from_iter([("cursor".into(), json!(cursor))]);
-        let result = (source.invoke)(args, &state.stop);
-        if !active() || epoch != state.data().generation {
+        let result = source.call(args, &state.stop);
+        if source_epoch(state, &state.data()) != Some(epoch) {
             generation = None;
             continue;
         }
@@ -222,12 +227,9 @@ pub(super) fn poll(state: &State, source: &Entry) {
         };
         for event in events {
             let proposal = draft::plugin_event(&state.tools, source, event);
-            if !active() {
-                generation = None;
-                break;
-            }
             let mut d = state.data();
-            if d.generation != epoch {
+            if source_epoch(state, &d) != Some(epoch) {
+                generation = None;
                 break;
             }
             if let Some(proposal) = proposal {
@@ -239,6 +241,86 @@ pub(super) fn poll(state: &State, source: &Entry) {
             } else {
                 d.warn("已忽略插件提供的无效动作。");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Mutex, atomic::AtomicUsize};
+
+    fn recorder(desktop: bool, tools: Vec<Entry>) -> State {
+        State {
+            desktop,
+            precise: false,
+            precision: Default::default(),
+            content: Default::default(),
+            stop: false.into(),
+            paused: false.into(),
+            data: Mutex::new(Data::new()),
+            fixed: None,
+            session: "test",
+            tools,
+            controls: false,
+            frames: false,
+        }
+    }
+
+    #[test]
+    fn window_sources_require_a_foreground_binding() {
+        let state = recorder(false, vec![]);
+        assert_eq!(source_epoch(&state, &state.data()), None);
+        state.lost_focus();
+        assert_eq!(state.data().generation, 1);
+        assert_eq!(source_epoch(&state, &state.data()), None);
+    }
+
+    #[test]
+    fn desktop_source_survives_focus_changes_but_rebaselines_after_pause() {
+        let action = Entry {
+            spec: json!({"group":"external","plugin":"test","server":"test/demo","rawName":"apply",
+                "title":"Apply","definition":"a","macro":{"macro":true},"parameters":{"type":"object",
+                "properties":{"id":{"type":"string"}},"additionalProperties":false}}),
+            invoke: Arc::new(|_, _| panic!("recording must not execute actions")),
+            remember: None,
+        };
+        let state = Arc::new(recorder(true, vec![action]));
+        let source = Entry {
+            spec: json!({"group":"external","plugin":"test","server":"test/demo","rawName":"observe",
+                "macro":{"recording":{"interval":200,"mode":"events"}}}),
+            invoke: Arc::new({
+                let state = state.clone();
+                let calls = AtomicUsize::new(0);
+                move |args, _| {
+                    let n = calls.fetch_add(1, Ordering::Relaxed);
+                    assert_eq!(args.len(), 1);
+                    assert_eq!(args["cursor"], ["", "0", "1", "", "3", "4"][n]);
+                    match n {
+                        // Switch during both baseline and event requests.
+                        0 | 1 => state.lost_focus(),
+                        // A complete pause can fit inside one slow call.
+                        2 => {
+                            state.pause(true);
+                            assert_eq!(source_epoch(&state, &state.data()), None);
+                            state.pause(false);
+                        }
+                        5 => state.stop(None),
+                        _ => {}
+                    }
+                    Ok(json!({"cursor":n.to_string(),
+                        "events":[{"action":"apply","args":{"id":n.to_string()}}]}))
+                }
+            }),
+            remember: None,
+        };
+        poll(&state, &source);
+        let data = state.data();
+        assert!(data.warnings.is_empty(), "{:?}", data.warnings);
+        assert_eq!(data.events.len(), 2);
+        for (event, id) in data.events.iter().zip(["1", "4"]) {
+            assert_eq!(event["selected"], false);
+            assert_eq!(event["variants"][0]["step"]["args"]["id"], id);
         }
     }
 }

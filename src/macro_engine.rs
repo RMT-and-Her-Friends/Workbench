@@ -3,7 +3,7 @@
 use crate::{
     ai_tools,
     mcp::Entry,
-    tool_executor::{Approval, Grants, Origin, Step, ToolSession},
+    tool_executor::{Approval, DesktopStep, Grants, Origin, Step, ToolSession},
 };
 mod calls;
 mod debug;
@@ -855,6 +855,13 @@ fn bindings(
     Ok(())
 }
 
+#[derive(Default)]
+struct CallOptions<'a> {
+    timeout_ms: u64,
+    condition: Option<&'a Condition>,
+    desktop: DesktopStep<'a>,
+}
+
 struct Run<'a> {
     tasks: Option<&'a crate::macros::tasks::Context>,
     children: &'a calls::Children,
@@ -1224,48 +1231,61 @@ impl Run<'_> {
     ) -> Result<Value, Fault> {
         // A bound selector must pass exactly the same host checks as a
         // literal, before we even enumerate the available windows.
+        let options = CallOptions {
+            timeout_ms,
+            condition,
+            ..Default::default()
+        };
         let spec = &self.entries[call.slot].spec;
         let title = match &actual {
             Ok(args) => match checked_window(spec, args, self.list) {
                 Ok(title) => title.cloned(),
                 Err(error) => {
-                    return self.call(call.slot, Err(error), None, timeout_ms, condition, emit);
+                    return self.call(call.slot, Err(error), None, options, emit);
                 }
             },
             Err(_) => None,
         };
-        // A recorded application switch may target a window opened by a
-        // preceding action. Refresh before focusing, never retry an input.
-        let switching = spec["group"] == "desktop" && spec["rawName"] == "focus_window";
-        // A partial match may now refer to a changed title, or be ambiguous.
-        if title
-            .as_ref()
-            .is_some_and(|v| v.is_object() || self.windows.is_none() || switching)
-        {
-            self.call(
-                self.list.ok_or("无法列出窗口。")?,
-                Ok(Map::new()),
-                None,
-                timeout_ms,
-                None,
-                &|mut event| {
-                    // Implicit resolution should not expose unrelated window names.
-                    if let Some(object) = event.as_object_mut() {
-                        object.remove("windows");
-                        object.remove("result");
-                    }
-                    emit(event)
-                },
-            )?;
+        // Only a positive, unambiguous exact match for a read may reuse a
+        // listing. A previous step (including an external tool) can open a
+        // window without having a refreshWindows hint.
+        if let Some(selector) = &title {
+            let cached = spec["readOnly"] == true
+                && selector.is_string()
+                && self
+                    .windows
+                    .as_ref()
+                    .is_some_and(|list| rmt_window::unique_id(list, selector).is_ok());
+            if !cached {
+                self.list_windows(timeout_ms, emit)?;
+            }
         }
 
+        self.call(call.slot, actual, title.as_ref(), options, emit)
+    }
+
+    fn list_windows(
+        &mut self,
+        timeout_ms: u64,
+        emit: &dyn Fn(Value) -> bool,
+    ) -> Result<Value, Fault> {
+        self.windows = None;
         self.call(
-            call.slot,
-            actual,
-            title.as_ref(),
-            timeout_ms,
-            condition,
-            emit,
+            self.list.ok_or("无法列出窗口。")?,
+            Ok(Map::new()),
+            None,
+            CallOptions {
+                timeout_ms,
+                ..Default::default()
+            },
+            &|mut event| {
+                // Implicit resolution should not expose unrelated window names.
+                if let Some(object) = event.as_object_mut() {
+                    object.remove("windows");
+                    object.remove("result");
+                }
+                emit(event)
+            },
         )
     }
 
@@ -1275,7 +1295,11 @@ impl Run<'_> {
         mut actual: Map<String, Value>,
         title: Option<&Value>,
     ) -> Result<String, String> {
-        if let Some(title) = title {
+        // A locator has already bound its ID before searching. Keep that ID
+        // through the final click, even if another matching window appeared.
+        if let Some(title) = title
+            && window_selector(&actual).is_some()
+        {
             let list = self.windows.as_ref().ok_or("无法读取窗口列表。")?;
             actual.insert(
                 "window_id".into(),
@@ -1293,8 +1317,7 @@ impl Run<'_> {
         index: usize,
         args: Result<Map<String, Value>, String>,
         title: Option<&Value>,
-        timeout_ms: u64,
-        condition: Option<&Condition>,
+        options: CallOptions<'_>,
         report: &dyn Fn(Value) -> bool,
     ) -> Result<Value, Fault> {
         self.seq += 1;
@@ -1319,11 +1342,13 @@ impl Run<'_> {
             }
             report(event)
         };
-        let step = Step::new(self.seq, 1, name, &emit);
+        let mut step = Step::new(self.seq, 1, name, &emit);
+        step.desktop = options.desktop;
+        step.selector = title;
         let mut reply = self
             .tools
-            .execute_checked(entry, &arguments, step, timeout_ms, |value| {
-                if let Some(condition) = condition
+            .execute_checked(entry, &arguments, step, options.timeout_ms, |value| {
+                if let Some(condition) = options.condition
                     && !condition.matches(value)?
                 {
                     return Err("未命中匹配条件。".into());
@@ -1332,6 +1357,9 @@ impl Run<'_> {
             })
             .map_err(Fault::fatal)?;
         if reply["ok"] != true {
+            if title.is_some() {
+                self.windows = None;
+            }
             return Err(Fault::tool(&reply));
         }
         let value = reply["result"].take();
@@ -2648,6 +2676,64 @@ mod tests {
     }
 
     #[test]
+    fn exact_titles_refresh_on_a_read_miss_and_before_writes_even_without_hints() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let lists = calls.clone();
+        let mut listing = entry("list_windows", move |_| {
+            let n = lists.fetch_add(1, Ordering::SeqCst);
+            let mut rows = vec![json!({"title":"起点","window_id":"initial"})];
+            if n >= 1 {
+                rows.push(json!({"title":"新窗口","window_id":format!("new-{n}")}));
+            }
+            if n >= 3 {
+                rows.push(json!({"title":"新窗口","window_id":"other"}));
+            }
+            json!({"windows":rows,"truncated":false})
+        });
+        listing.spec["group"] = json!("desktop");
+        let mut read = entry("get_window_info", |args| {
+            assert!(matches!(
+                args["window_id"].as_str(),
+                Some("initial" | "new-1")
+            ));
+            json!({})
+        });
+        read.spec["readOnly"] = json!(true);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let seen = writes.clone();
+        let mut write = entry("maximize_window", |_| unreachable!());
+        write.invoke = Arc::new(move |args, dispatch| {
+            assert_eq!(args["window_id"], "new-2");
+            assert_eq!(dispatch.selector, Some(&json!("新窗口")));
+            assert_eq!(args.len(), 1);
+            seen.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({}))
+        });
+        for tool in [&mut read, &mut write] {
+            tool.spec["group"] = json!("desktop");
+            tool.spec["parameters"]["properties"] = json!({"window_id":{"type":"string"}});
+        }
+        let target = json!({"window_id":{"$window":"新窗口"}});
+        let steps = json!([
+            action(
+                "a",
+                "get_window_info",
+                json!({"window_id":{"$window":"起点"}})
+            ),
+            action("b", "get_window_info", target.clone()),
+            action("c", "maximize_window", target.clone()),
+            action("d", "maximize_window", target)
+        ]);
+        let error = Engine::new(&steps, vec![listing, read, write])
+            .unwrap()
+            .run(|_| true)
+            .unwrap_err();
+        assert!(error.contains("多个"), "{error}");
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn a_catalog_hint_expires_the_window_list_only_for_the_next_selection() {
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
@@ -2665,6 +2751,7 @@ mod tests {
             assert_eq!(args["window_id"], "id-1");
             json!({})
         });
+        read.spec["readOnly"] = json!(true);
         for tool in [&mut resize, &mut read] {
             tool.spec["group"] = json!("desktop");
             tool.spec["parameters"]["properties"] = json!({"window_id":{"type":"string"}});
@@ -2683,7 +2770,7 @@ mod tests {
     }
 
     #[test]
-    fn window_titles_reuse_the_list_between_switches_and_must_be_unique() {
+    fn read_only_exact_titles_can_reuse_the_list_and_must_be_unique() {
         let mut listing = entry("list_windows", |_| {
             json!({
                 "windows":[{"title":"测试窗口","window_id":"id-1"}],"truncated":false
@@ -2695,6 +2782,7 @@ mod tests {
             json!({"x":1,"y":2,"color":"#012345"})
         });
         pixel.spec["group"] = json!("desktop");
+        pixel.spec["readOnly"] = json!(true);
         pixel.spec["parameters"]["properties"] = json!({"window_id":{"type":"string"}});
         let mut control = entry("find_control", |args| {
             assert_eq!(args["window_id"], "id-1");
@@ -2702,6 +2790,7 @@ mod tests {
             json!({"found":true,"name":"保存"})
         });
         control.spec["group"] = json!("uia");
+        control.spec["readOnly"] = json!(true);
         control.spec["parameters"] = json!({
             "properties":{"window_id":{"type":"string"},"automation_id":{"type":"string"}},
             "required":["window_id"]

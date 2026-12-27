@@ -2,6 +2,7 @@ import {definitionIssue} from './action.js'
 import {predicateIssue} from './predicate.js'
 import {targetIssue} from './target.js'
 import {branches,hasExecutable,loopBody,references} from './action-links.js'
+import {isolateShared} from './variable-links.js'
 export {branches,references,portableSteps,definition}
 
 const object=v=>!!v&&typeof v==='object'&&!Array.isArray(v)
@@ -30,6 +31,7 @@ function selectionScope(list,scope,nodes=scope.steps){
 // loop turn or try/catch phase retains only writes to macro-scoped variables.
 function selectionContext(item,list,start,count,isLoop){
   const needed=new Set(),outsideWrites=new Set(),reserved=new Set()
+  const available=new Set(),deleted=new Set()
   const end=start+count
   let repeated=false
   function read(path,ordinary,local){
@@ -58,6 +60,7 @@ function selectionContext(item,list,start,count,isLoop){
       if(n.kind==='variable'){
         if(n.op!=='set')see(scoped(n))
         if(n.op!=='read')outsideWrites.add(scoped(n))
+        if(n.op==='delete')deleted.add(scoped(n))
       }
       let escapes=false
       for(const [key,branch] of Object.entries(branches(n))){
@@ -72,8 +75,17 @@ function selectionContext(item,list,start,count,isLoop){
   const scope=selectionScope(list,item)
   if(!scope)throw new Error('所选步骤已变更，请重新选择。')
   const {after,local}=scan(scope.steps)
+  // Declared inputs are always bound (possibly to JSON null). A preceding
+  // assignment in this list also runs before entry, barring a later delete.
+  for(const p of scope.action?.inputs??[])available.add('参数.'+p.name)
+  for(const n of list.slice(0,start)){
+    if(n.disabled)continue
+    if(n.saveAs)available.add(n.saveAs)
+    if(n.kind==='variable'&&!deleted.has(scoped(n))&&['set','add','subtract','append','read'].includes(n.op))
+      available.add(scoped(n))
+  }
   if(scope.action?.output)read(scope.action.output,after,local)
-  return {needed,outsideWrites,reserved,repeated}
+  return {needed,outsideWrites,reserved,repeated,available}
 }
 
 export function extractAction({item,list,start,count,name,uuid,isLoop=()=>false}){
@@ -82,10 +94,15 @@ export function extractAction({item,list,start,count,name,uuid,isLoop=()=>false}
     throw new Error('请在同一分支中选择连续步骤。')
   const steps=structuredClone(list.slice(start,start+count))
   if(!hasExecutable(steps))throw new Error('请至少选择一个已启用的动作。')
-  const {needed,outsideWrites,reserved,repeated}=selectionContext(item,list,start,count,isLoop)
+  const {needed,outsideWrites,reserved,repeated,available}=selectionContext(item,list,start,count,isLoop)
   const inputs=[],bindings=new Map(),initial=new Map()
-  function input(key){
+  function input(key,guarded,optional=false){
     if(!bindings.has(key)){
+      // Preflight guarantees ordinary results and local roots on every
+      // reaching path. Macro variables and undeclared parameters may be
+      // absent. Unary tests even allow an unknown ordinary result.
+      if(!available.has(key)&&(optional||guarded&&(key.startsWith('宏.')||key.startsWith('参数.'))))
+        throw new Error('封装会提前读取可能不存在的「'+key+'」，请将初始化步骤一起封装，或将判断留在原宏中。')
       const base=key.split('.').at(-1)
       let label=base
       for(let i=2;inputs.some(p=>p.name===label);i++)label=base+' '+i
@@ -102,13 +119,11 @@ export function extractAction({item,list,start,count,name,uuid,isLoop=()=>false}
     return state.has(key)
   }
   function run(nodes,state,loop,top=false,feedback=null,branchKey=''){
-    function bind(path,required){
+    function bind(path,guarded=!top,optional=false){
       const key=root(path)
       if(reserved.has(path.split('.')[0]))throw new Error('变量名与作用域冲突，请先重命名「'+path.split('.')[0]+'」。')
       if(key.startsWith('共享.')||check(state,key))return path
-      if(required&&!required.has(key))
-        throw new Error('封装会提前读取可能不存在的「'+key+'」，请将初始化步骤一起封装，或将判断留在原宏中。')
-      return input(key)+path.slice(key.length)
+      return input(key,guarded,optional)+path.slice(key.length)
     }
     for(const n of nodes){
       if(n.disabled||n.kind==='comment')continue
@@ -121,20 +136,14 @@ export function extractAction({item,list,start,count,name,uuid,isLoop=()=>false}
       if(n.saveAs==='参数'||n.itemAs==='参数')throw new Error('请先将结果「参数」改名，以免覆盖动作输入。')
       if(Object.keys(n.drafts||{}).length)throw new Error('请先修正未完成的参数编辑。')
       if(n.kind==='if'||n.kind==='while'){
-        // Only the first strict comparison guarantees an input. Earlier
-        // bindings may come from a different branch that never ran.
-        const required=new Set()
-        references(n,path=>{
-          required.add(root(path))
-          return bind(path)
-        },path=>bind(path,required))
-      }else references(n,path=>bind(path))
+        references(n,path=>bind(path),path=>bind(path,true,true))
+      }else references(n,path=>bind(path),path=>bind(path,true))
       if(n.kind==='variable'&&n.scope!=='shared'){
         const key=scoped(n)
         if(n.op!=='set'&&!check(state,key)){
           if(n.op==='read'){
             // A variable read takes a scope and name, not a binding expression.
-            initial.set(key,{kind:'variable',scope:n.scope,name:n.name,op:'set',value:{$var:input(key)}})
+            initial.set(key,{kind:'variable',scope:n.scope,name:n.name,op:'set',value:{$var:input(key,!top)}})
           }else if(repeated&&n.scope==='macro'){
             throw new Error('「'+key+'」可能沿用上一轮的值，请连同循环一起封装。')
           }else if(outsideWrites.has(key)||bindings.has(key)){
@@ -341,7 +350,7 @@ export function exportAction({item,items}){
   const source=[item,...items.filter(m=>m.kind==='macro'&&m.id!==item.id)]
   return {format,version:1,root:item.id,items:bundle(item.id,source)}
 }
-export function importAction({data,items,uuid}){
+export function importAction({data,items,uuid,shared=[]}){
   if(data?.format!==format||data.version!==1)throw new Error('无法识别动作包或版本不受支持。')
   requireValid(idValid(data.root)&&Array.isArray(data.items))
   const used=new Set([...items,...data.items].map(i=>i?.id))
@@ -359,5 +368,7 @@ export function importAction({data,items,uuid}){
     for(let i=2;names.has(copy.name);i++)copy.name=base+' '+i
     names.add(copy.name)
   }
-  return {action:copies[0],items:copies}
+  const renames=[]
+  const sharedNames=isolateShared(copies,items,shared,renames)
+  return {action:copies[0],root:copies[0],items:copies,renames,sharedNames}
 }

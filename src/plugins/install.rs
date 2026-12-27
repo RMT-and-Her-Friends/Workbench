@@ -16,7 +16,6 @@ const IO: &str = "无法读写插件目录，请检查磁盘空间、占用和�
 const CONFLICT: &str = "已有同名插件或安装目录冲突，请先检查插件目录。";
 const DISABLE: &str = "请先停用该插件，再更新或回退。";
 const CORRUPT: &str = "插件或备份的文件已变更，无法安全回退。";
-const TRUST: &str = "无法读写插件启用记录，已取消安装。";
 
 fn exists(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
@@ -29,14 +28,6 @@ fn exists(path: &Path) -> Result<bool, String> {
 
 fn bundled_name(name: &str) -> bool {
     BUNDLED.iter().any(|item| item.name == name)
-}
-
-fn prefs(home: &Path) -> Result<BTreeMap<String, String>, String> {
-    let path = home.join("plugins.enabled.json");
-    if !exists(&path)? {
-        return Ok(BTreeMap::new());
-    }
-    serde_json::from_slice(&read(&path).map_err(|_| TRUST)?).map_err(|_| TRUST.into())
 }
 
 struct Target {

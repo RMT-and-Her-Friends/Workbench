@@ -55,16 +55,25 @@ function legacyVariables(macros){
     conflict.shared=enabled
     apply(conflict.link,enabled?name:conflict.alternative)
   }
-  function selectedConflicts(selected){
-    const result=[]
-    for(const [name,{link,alternative,shared}] of conflicts){
+  function selectedVariables(selected){
+    const result=[],sharedNames=[]
+    for(const link of links){
+      const {name}=link
+      const conflict=conflicts.get(name)
+      if(!conflict){
+        if(link.refs.some(ref=>selected.has(ref.item)))sharedNames.push(name)
+        continue
+      }
+      const {alternative,shared}=conflict
       const kinds=new Set()
       for(const ref of link.refs)if(selected.has(ref.item))for(const kind of ref.kinds)kinds.add(kind)
-      if(kinds.size)result.push({name,alternative,shared,kinds:[...kinds]})
+      if(!kinds.size)continue
+      result.push({name,alternative,shared,kinds:[...kinds]})
+      if(!shared)sharedNames.push(alternative)
     }
-    return result
+    return {conflicts:result,sharedNames}
   }
-  return {share,recheck,selectedConflicts}
+  return {share,recheck,selectedVariables}
 }
 
 // In old configurations ordering coerced numeric text, and != ignored case.
@@ -206,7 +215,7 @@ export function planLegacy({data,filename,items,tools,uuid,sharedNames=[]}){
     }
   }
 
-  const {share,recheck,selectedConflicts}=legacyVariables(entries.map(e=>e.item))
+  const {share,recheck,selectedVariables}=legacyVariables(entries.map(e=>e.item))
   recheck(items,sharedNames)
   function selection(ids){
     const selected=new Set(entries.filter(e=>ids.has(e.item.id)))
@@ -220,8 +229,8 @@ export function planLegacy({data,filename,items,tools,uuid,sharedNames=[]}){
       }
     }
     const macros=entries.filter(e=>selected.has(e)).map(e=>e.item)
-    return {macros,items:[...[...folders.values()].filter(f=>parents.has(f.id)),...macros],
-      conflicts:selectedConflicts(new Set(macros))}
+    return {macros,root:macros[0],items:[...[...folders.values()].filter(f=>parents.has(f.id)),...macros],
+      ...selectedVariables(new Set(macros))}
   }
   return {root,entries,warnings,selection,share,recheck}
 }

@@ -61,10 +61,6 @@ pub(in crate::plugins) fn revision(
     Ok(true)
 }
 
-fn hash(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit())
-}
-
 impl Area {
     pub fn new(home: &Path, bundled: &Path, official: bool) -> Result<Self, String> {
         let user = home.join("plugins");
@@ -141,8 +137,20 @@ impl Area {
         if r.backup.is_none() {
             return Ok(None);
         }
-        let path = self.slot(r).join(&r.name);
-        check_path(&path)?;
+        // A missing old backup leaves nothing to clean up during an upgrade.
+        // Rollback and journal recovery still require the directory. Never
+        // treat an unreadable path or a redirected slot as a missing backup.
+        let slot = self.slot(r);
+        let path = slot.join(&r.name);
+        for dir in [&slot, &path] {
+            if !exists(dir)? {
+                return Ok(None);
+            }
+            check_path(dir)?;
+            if !dir.is_dir() {
+                return Err(CORRUPT.into());
+            }
+        }
         Ok(Some(path))
     }
 
@@ -212,11 +220,7 @@ impl Area {
         // Keep unrelated preferences and refuse to overwrite unreadable data.
         let mut settings = prefs(home)?;
         settings.insert(r.name.clone(), "off".into());
-        let raw = serde_json::to_vec_pretty(&settings).unwrap();
-        if raw.len() > 1024 * 1024 {
-            return Err(TRUST.into());
-        }
-        storage::write(&home.join("plugins.enabled.json"), &raw).map_err(|_| TRUST)?;
+        save_prefs(home, &settings)?;
         let pending = self.state.join("pending");
         storage::write(&pending, &serde_json::to_vec(r).unwrap()).map_err(|_| IO)?;
         let publish = (|| {

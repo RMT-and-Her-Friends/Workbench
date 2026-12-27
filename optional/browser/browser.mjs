@@ -17,6 +17,54 @@ export function webUrl(value) {
 
 // Fixed page-side operation. Selectors and coordinates are data, never JavaScript.
 function inspect(nodes, {pick, x, y, limit}) {
+  const fields = 'input,textarea,select,[contenteditable],[role="textbox"]'
+  function inField(el) {
+    // CSS locators can cross shadow roots. Check their hosts as well.
+    while (el) {
+      if (el.isContentEditable || el.closest(fields)) return true
+      const root = el.getRootNode()
+      el = root.nodeType === Node.DOCUMENT_FRAGMENT_NODE ? root.host : null
+    }
+    return false
+  }
+  function pageText(el) {
+    // Use native rendered text on intact branches. A detached clone loses
+    // layout and exposes hidden text, and changing the live DOM disturbs editors.
+    const rendered = node => node.innerText ?? node.textContent ?? ''
+    if (!el.querySelector(fields)) return rendered(el)
+    let text = ''
+    function line() {
+      if (text.endsWith(' ')) text = text.slice(0, -1)
+      if (text && !text.endsWith('\n')) text += '\n'
+    }
+    function visit(node) {
+      if (node.matches(fields) || node.isContentEditable) return
+      const style = getComputedStyle(node)
+      if (style.display === 'none' || style.contentVisibility === 'hidden') return
+      if (node.localName === 'br') {
+        if (style.visibility === 'visible') text += '\n'
+        return
+      }
+      const block = !style.display.startsWith('inline') && style.display !== 'contents'
+      if (block) line()
+      if (node !== el && !node.querySelector(fields)) text += rendered(node)
+      else for (const child of node.childNodes) {
+        if (text.length >= 512) break
+        if (child.nodeType === Node.ELEMENT_NODE) visit(child)
+        else if (child.nodeType === Node.TEXT_NODE && style.visibility === 'visible') {
+          if (style.whiteSpace.startsWith('pre')) text += child.data
+          else {
+            const value = child.data.replace(/[ \t\r\n\f]+/g, ' ')
+            text += text.endsWith(' ') || text.endsWith('\n') ? value.trimStart() : value
+          }
+        }
+        text = text.trimStart()
+      }
+      if (block) line()
+    }
+    visit(el)
+    return text
+  }
   function selector(node) {
     const path = []
     for (let el = node; el; el = el.parentElement) {
@@ -37,13 +85,13 @@ function inspect(nodes, {pick, x, y, limit}) {
   function describe(el) {
     const rect = el.getBoundingClientRect()
     const tag = el.localName
-    const sensitive = el.matches('input,textarea,select,[contenteditable]') || el.isContentEditable
-    const text = sensitive ? '' : (el.innerText ?? el.textContent ?? '').trim().slice(0, 512)
+    const sensitive = inField(el)
+    const text = sensitive ? '' : pageText(el).trim().slice(0, 512)
     const info = {
       tag, text, visible:!!(rect.width && rect.height && getComputedStyle(el).visibility === 'visible'),
       x:Math.round(rect.x), y:Math.round(rect.y), width:Math.round(rect.width), height:Math.round(rect.height)
     }
-    if (tag === 'a' && /^https?:$/.test(el.protocol) && !el.username && !el.password)
+    if (!sensitive && tag === 'a' && /^https?:$/.test(el.protocol) && !el.username && !el.password)
       info.href = el.href.slice(0, 1024)
     if (pick) info.selector = selector(el)
     return info

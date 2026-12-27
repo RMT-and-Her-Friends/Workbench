@@ -31,6 +31,8 @@ const tool=(server,rawName,args,saveAs)=>({
 })
 function fixtures(origin){
   return [
+    macro('oversize','超出参数上限',
+      tool('spreadsheet','write_range',{path:workbook,values:['表'.repeat(5500)]},'written')),
     macro('excel','写入再读取',
       tool('spreadsheet','write_range',{path:workbook,values},'written'),
       tool('spreadsheet','read_range',{path:workbook,sheet:ref('written.sheet')},'read'),
@@ -104,6 +106,11 @@ async function finish(runId,deny=false){
   return JSON.parse(event.returnValue)
 }
 async function excel(){
+  await click(row('oversize'))
+  await wait('document.querySelector(".mc-card.has-issue")?.textContent.includes("16 KiB")')
+  assert.equal(existsSync(workbook),false)
+  assert.equal(await ui('eventsLog.length'),0)
+  console.log('PASS spreadsheet UTF-8 argument limit shown before approval or execution')
   const denied=await begin('excel','write_range',path.basename(workbook))
   await finish(denied,true)
   const runId=await begin('excel','write_range',path.basename(workbook))

@@ -12,7 +12,7 @@ use crate::journal;
 use crate::permissions::{self, Book};
 use crate::plugins::{self, Catalog, Change, Instance, ServicePolicy};
 pub(crate) use instances::Monitor;
-use instances::{Binding, Endpoint, InstanceData, ManagedChild};
+use instances::{Binding, CallTracker, Endpoint, InstanceData, ManagedChild};
 use logging::{SessionLog, label};
 use rmcp::{
     ClientHandler, RoleClient, ServiceExt,
@@ -48,7 +48,49 @@ const DISCONNECTED: &str = "工具服务断开，操作可能已经执行，未�
 const EXTERNAL_FAILURE: &str = "外部服务报告工具执行失败。";
 
 type Arguments = Map<String, Value>;
-type Invoke = dyn Fn(Arguments, &AtomicBool) -> Result<Value, CallError> + Send + Sync;
+type Invoke = dyn Fn(Arguments, Dispatch<'_>) -> Result<Value, CallError> + Send + Sync;
+
+// A native capability, never a field in a tool schema or a saved macro.
+pub(crate) type ClickCheck<'a> = dyn Fn(&AtomicBool) -> Result<String, CallError> + 'a;
+pub(crate) struct Dispatch<'a> {
+    pub cancelled: &'a AtomicBool,
+    pub before_click: Option<&'a ClickCheck<'a>>,
+    pub selector: Option<&'a Value>,
+}
+
+impl Dispatch<'_> {
+    fn prepare_click(
+        &self,
+        bundled_input_version: Option<&str>,
+        name: &str,
+        args: &mut Arguments,
+        check: impl FnOnce() -> Result<(), CallError>,
+    ) -> Result<(), CallError> {
+        let Some(verify) = self.before_click else {
+            return Ok(());
+        };
+        let version = bundled_input_version.ok_or(CallError::Changed)?;
+        if name != "screen_mouse" || args.get("action").and_then(Value::as_str) != Some("click") {
+            return Err(CallError::Changed);
+        }
+        if !semver::Version::parse(version).is_ok_and(|v| v >= semver::Version::new(0, 2, 1)) {
+            return Err(
+                "请将键鼠插件 rmt-input 更新至 0.2.1 或更高版本，再使用桌面定位点击。".into(),
+            );
+        }
+        // The input slot and foreground lock are held. Only the original
+        // read-only locator can run here. It never takes either lock and
+        // never asks for approval. Its synchronous entry re-enters our
+        // multithreaded runtime, so leave the async context for that call.
+        let stamp = tokio::task::block_in_place(|| verify(self.cancelled))?;
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(CallError::Cancelled);
+        }
+        check()?;
+        args.insert("_rmt_target".into(), Value::String(stamp));
+        Ok(())
+    }
+}
 
 /// The host alone can invalidate a grant. Never derive this decision from
 /// plugin text, translated UI strings, or a plugin-supplied error code.
@@ -101,6 +143,19 @@ pub struct Entry {
     pub spec: Value,
     pub invoke: Arc<Invoke>,
     pub remember: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
+}
+
+impl Entry {
+    pub(crate) fn call(&self, args: Arguments, cancelled: &AtomicBool) -> Result<Value, CallError> {
+        (self.invoke)(
+            args,
+            Dispatch {
+                cancelled,
+                before_click: None,
+                selector: None,
+            },
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -234,6 +289,7 @@ impl ClientHandler for Observer {
 }
 struct Connection {
     service: RunningService<RoleClient, Observer>,
+    tracker: Option<CallTracker>,
     log: Arc<SessionLog>,
     pid: u32,
     generation: u64,
@@ -397,6 +453,10 @@ impl Server {
             .map_err(|_| "启动失败，请检查程序路径。")?;
         let pid = transport.id().ok_or("无法确定服务进程。")?;
         let log = Arc::new(SessionLog::new(&self.plugin, &self.id, pid));
+        let (tracker, pending) = (launch.policy.concurrency.is_some()
+            && launch.policy.instance != Instance::Exclusive)
+            .then(CallTracker::pair)
+            .unzip();
         let service = Observer {
             changes: AtomicU64::new(0),
             wake: (launch.policy.instance != Instance::Isolated).then(|| self.wake.clone()),
@@ -407,6 +467,7 @@ impl Server {
             slot,
             closing,
             log.clone(),
+            pending,
         ))
         .await
         .map_err(|_| "MCP 初始化失败。")?;
@@ -425,6 +486,7 @@ impl Server {
         static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
         Ok(Arc::new(Connection {
             service,
+            tracker,
             log,
             pid,
             generation: NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed),
@@ -519,6 +581,10 @@ impl Server {
             spec["flow"]["loop"] = json!(true);
         }
         spec["macroDefinition"] = Value::String(saved);
+        // Host policy is presentation metadata, outside both plugin fingerprints.
+        if self.external {
+            spec["argumentKiB"] = json!(plugins::argument_limit(&name) / 1024);
+        }
         Ok(spec)
     }
     async fn list(&self, connection: &Connection) -> Result<Vec<Value>, String> {
@@ -639,11 +705,12 @@ impl Server {
         &self,
         binding: &Binding,
         expected: &Value,
-        args: Arguments,
-        cancelled: &AtomicBool,
+        mut args: Arguments,
+        dispatch: Dispatch<'_>,
         check: impl Fn() -> Result<(), CallError>,
         mut policy_updates: watch::Receiver<()>,
     ) -> Result<Value, CallError> {
+        let cancelled = dispatch.cancelled;
         // Keep the pending acquire pinned across cancellation checks so the
         // semaphore's FIFO order survives polling. Never dispatch stale work.
         let mut poll = tokio::time::interval(Duration::from_millis(25));
@@ -673,22 +740,29 @@ impl Server {
         };
         let trace = crate::trace::current();
         let prepare = async {
-            let permit = match &endpoint.calls {
-                Some(calls) => Some(
-                    timeout(CALL_LIMIT, calls.acquire())
+            let (permit, busy) = match &endpoint.calls {
+                Some(calls) => timeout(CALL_LIMIT, async {
+                    let permit = calls
+                        .clone()
+                        .acquire_owned()
                         .await
-                        .map_err(|_| CallError::Timeout("等待服务并发空位超时。".into()))?
-                        .map_err(|_| CallError::Changed)?,
-                ),
-                None => None,
+                        .map_err(|_| CallError::Changed)?;
+                    // Keep an idle-connection retirement from racing refresh
+                    // or a dispatch on a different slot of the same service.
+                    let busy = endpoint.busy.read().await;
+                    Ok::<_, CallError>((Some(permit), Some(busy)))
+                })
+                .await
+                .map_err(|_| CallError::Timeout("等待服务并发空位超时。".into()))??,
+                None => (None, None),
             };
             check()?;
             let snapshot = self.refresh(&endpoint, false, &trace).await?;
-            Ok::<_, CallError>((permit, snapshot))
+            Ok::<_, CallError>((permit, busy, snapshot))
         };
         // Reconnect only before a call. A broken response never causes the
         // corresponding write, command or physical input to be repeated.
-        let (_permit, snapshot) = tokio::select! {
+        let (permit, _busy, snapshot) = tokio::select! {
             biased;
             error = &mut stop => return Err(error),
             result = prepare => result?,
@@ -703,7 +777,7 @@ impl Server {
         check()?;
         let name = expected["rawName"].as_str().ok_or(CallError::Changed)?;
         #[cfg(windows)]
-        let _foreground = if !self.external
+        let foreground = if !self.external
             && ((self.id == "desktop"
                 && expected["readOnly"] != true
                 && args.contains_key("window_id"))
@@ -726,16 +800,46 @@ impl Server {
                 return Err(CallError::Cancelled);
             }
             check()?;
+            Some(guard)
+        } else {
+            None
+        };
+        // A window may have opened during approval or while waiting for the
+        // service slot. Never replace the approved ID with another match.
+        if let Some(selector) = dispatch.selector {
+            if self.external {
+                return Err(CallError::Changed);
+            }
+            #[cfg(windows)]
+            {
+                let id = args
+                    .get("window_id")
+                    .and_then(Value::as_str)
+                    .ok_or(CallError::Changed)?;
+                rmt_window::verify_selection(id, window_session()?, cancelled, selector)?;
+                check()?;
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = selector;
+                return Err("当前平台不支持窗口定位。".into());
+            }
+        }
+        dispatch.prepare_click(
+            (!self.external && self.id == "input").then_some(session.version.as_str()),
+            name,
+            &mut args,
+            &check,
+        )?;
+        #[cfg(windows)]
+        if foreground.is_some() {
             // The foreground workbench grants only this trusted child the
             // ability to activate the already approved target.
             unsafe {
                 let _ =
                     windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(session.pid);
             }
-            Some(guard)
-        } else {
-            None
-        };
+        }
         // A human can take longer than an ordinary tool call. Cancellation,
         // policy changes and the caller's own step timeout still take effect.
         let call_limit = if self.external {
@@ -746,7 +850,7 @@ impl Server {
                 .map(Duration::from_secs)
                 .unwrap_or(CALL_LIMIT)
         };
-        let params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
+        let mut params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
         if binding.preview_id().is_some() {
             // Bind the resource to an actual approved dispatch, not just a
             // successful handshake. A later denial also revokes this view.
@@ -754,10 +858,10 @@ impl Server {
                 expected["definition"].as_str().map(str::to_owned);
         }
         let call = session.log.calling(&trace);
-        // The SDK cancels the request when dropped. An exclusive device may
-        // ignore that notification, so don't hand that same connection to the
-        // next owner after an interrupted call. Never tear down other callers'
-        // shared connections on cancellation.
+        let tracked = session
+            .tracker
+            .as_ref()
+            .map(|tracker| (tracker, tracker.begin(&mut params)));
         let result = tokio::select! {
             biased;
             error = &mut stop => Err(error),
@@ -770,6 +874,9 @@ impl Server {
                 .log
                 .event("warn", "独占工具调用中断，正在关闭服务连接");
             session.service.cancellation_token().cancel();
+        }
+        if let (Some((tracker, key)), Some(permit)) = (tracked, permit) {
+            tracker.finish(key, permit, &session, &endpoint);
         }
         drop(call);
         decode(result?, self.external, name, &self.error_hints)
@@ -1279,7 +1386,7 @@ impl Registry {
                     spec["sessionPreview"] = json!(id);
                 }
                 let server = Arc::downgrade(server);
-                let invoke = Arc::new(move |args: Arguments, cancelled: &AtomicBool| {
+                let invoke = Arc::new(move |args: Arguments, dispatch: Dispatch<'_>| {
                     let server = server.upgrade().ok_or(CallError::Changed)?;
                     // Recheck after any reconnect, including approvals pending in another conversation.
                     let check = || {
@@ -1299,7 +1406,7 @@ impl Registry {
                     check()?;
                     registry
                         .rt
-                        .block_on(server.invoke(&scope, &binding, args, cancelled, check, updates))
+                        .block_on(server.invoke(&scope, &binding, args, dispatch, check, updates))
                 });
                 entries.push(Entry {
                     spec,
@@ -1316,7 +1423,7 @@ impl Registry {
                 continue;
             };
             let skill = Arc::downgrade(skill);
-            let invoke = Arc::new(move |_: Arguments, _: &AtomicBool| {
+            let invoke = Arc::new(move |_: Arguments, _: Dispatch<'_>| {
                 let body = skill.upgrade().ok_or(CallError::Changed)?.instructions()?;
                 Ok(json!({"instructions":body}))
             });

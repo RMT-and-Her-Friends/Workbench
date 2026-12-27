@@ -96,6 +96,76 @@ pub(super) fn until(mut ready: impl FnMut() -> bool) {
 
 type Reply = Receiver<Result<Value, String>>;
 
+#[test]
+fn desktop_dispatch_gate_rechecks_cancellation_and_policy_after_the_locator_returns() {
+    use super::{CallError, Dispatch};
+    use std::cell::Cell;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let stop = AtomicBool::new(false);
+    let calls = Cell::new(0);
+    let verify = |cancelled: &AtomicBool| {
+        // A detector's entry blocks on the same runtime as the input entry.
+        runtime.block_on(async { tokio::task::yield_now().await });
+        calls.set(calls.get() + 1);
+        if calls.get() == 3 {
+            cancelled.store(true, Ordering::Release);
+        }
+        Ok("stamp".to_owned())
+    };
+    let dispatch = Dispatch {
+        cancelled: &stop,
+        before_click: Some(&verify),
+        selector: None,
+    };
+    let mut args = json!({"action":"click","x":-4,"y":12})
+        .as_object()
+        .unwrap()
+        .clone();
+    runtime.block_on(async {
+        assert_eq!(
+            dispatch.prepare_click(None, "screen_mouse", &mut args, || Ok(())),
+            Err(CallError::Changed)
+        );
+        assert_eq!(
+            dispatch.prepare_click(Some("0.2.1"), "click_window", &mut args, || Ok(())),
+            Err(CallError::Changed)
+        );
+        for version in ["", "0.2.0", "0.2.1-beta.1"] {
+            let result =
+                dispatch.prepare_click(Some(version), "screen_mouse", &mut args, || Ok(()));
+            assert!(result.unwrap_err().message().contains("0.2.1"));
+        }
+        Dispatch {
+            cancelled: &stop,
+            before_click: None,
+            selector: None,
+        }
+        .prepare_click(Some("0.2.0"), "screen_mouse", &mut args, || Ok(()))
+        .unwrap();
+        assert!(!args.contains_key("_rmt_target"));
+        assert_eq!(calls.get(), 0);
+        dispatch
+            .prepare_click(Some("0.2.1"), "screen_mouse", &mut args, || Ok(()))
+            .unwrap();
+        assert_eq!(args.remove("_rmt_target"), Some(json!("stamp")));
+        assert_eq!(
+            dispatch.prepare_click(Some("0.2.1"), "screen_mouse", &mut args, || Err(
+                CallError::Changed
+            )),
+            Err(CallError::Changed)
+        );
+        assert_eq!(
+            dispatch.prepare_click(Some("0.2.1"), "screen_mouse", &mut args, || Ok(())),
+            Err(CallError::Cancelled)
+        );
+        assert!(!args.contains_key("_rmt_target"));
+    });
+}
+
 fn preview_fixture() -> (Home, Arc<Registry>) {
     fixture_with_script(
         json!({"instance":"isolated","sessionPreview":true,"concurrency":1}),
@@ -163,6 +233,7 @@ fn presentation_update_preserves_macro_binding_but_not_tool_approval() {
     );
     let snapshot = registry.snapshot();
     let first = &run(&registry)[0];
+    assert_eq!(first.spec["argumentKiB"], 16);
     assert_eq!(snapshot["host"], call(first));
     assert_eq!(snapshot["host"], crate::plugins::host_info());
     let stamp = &snapshot["plugins"]
@@ -308,7 +379,7 @@ fn start(tool: Entry, args: Value) -> (Arc<AtomicBool>, Reply) {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         started.send(()).unwrap();
-        let result = (tool.invoke)(args.as_object().unwrap().clone(), &flag);
+        let result = tool.call(args.as_object().unwrap().clone(), &flag);
         drop(tool);
         let _ = tx.send(result.map_err(String::from));
     });
@@ -364,6 +435,126 @@ fn shared_reuses_one_process_and_limits_calls_across_runs() {
 }
 
 #[test]
+fn interrupted_slot_waits_for_the_actual_reply_even_across_a_refresh() {
+    for instance in ["shared", "isolated"] {
+        let (_home, registry) = fixture(json!({"instance":instance,"concurrency":1}));
+        let entries = run(&registry);
+        let first = call(&entries[0]);
+        let data = Path::new(first["identity"]["data"].as_str().unwrap());
+        let (cancel, busy) = start(entries[0].clone(), json!({"hold":1}));
+        until(|| data.join("entered-1").exists());
+        cancel.store(true, Ordering::Release);
+        assert_eq!(
+            busy.recv_timeout(LIMIT).unwrap().unwrap_err(),
+            crate::tool_executor::CANCELLED
+        );
+        if instance == "shared" {
+            registry.reload(None).unwrap();
+        }
+        let (_, next) = queued(entries[1].clone());
+        fs::write(data.join("release-1"), "").unwrap();
+        let last = next.recv_timeout(LIMIT).unwrap().unwrap();
+        assert_eq!(last["identity"], first["identity"]);
+        assert_eq!(last["call"], 3);
+        registry.shutdown();
+    }
+}
+
+#[test]
+fn timed_out_macro_call_does_not_admit_a_retry_into_a_busy_slot() {
+    use crate::tool_executor::{Approval, Grants, Origin, Step, ToolSession};
+    let (_home, registry) = fixture(json!({"instance":"shared","concurrency":1}));
+    let entries = run(&registry);
+    let first = call(&entries[0]);
+    let data = Path::new(first["identity"]["data"].as_str().unwrap());
+    let approval = Approval::default();
+    let grants = Grants::default();
+    let stop = AtomicBool::new(false);
+    let mut session = ToolSession::new(&approval, &stop, &grants, Origin::Macro);
+    let report = |event: Value| {
+        if let Some(ticket) = event["ticket"].as_str() {
+            approval.decide(ticket, "once").unwrap();
+        }
+        true
+    };
+    let step = Step::new(1, 1, entries[0].spec["name"].as_str().unwrap(), &report);
+    let response = session
+        .execute_checked(&entries[0], r#"{"hold":1}"#, step, 400, |_| Ok(()))
+        .unwrap();
+    assert_eq!(response["code"], "timeout", "{response}");
+    assert!(data.join("entered-1").exists());
+    let (_, retry) = queued(entries[0].clone());
+    fs::write(data.join("release-1"), "").unwrap();
+    let next = retry.recv_timeout(LIMIT).unwrap().unwrap();
+    assert_eq!(next["identity"], first["identity"]);
+    assert_eq!(next["call"], 3);
+}
+
+#[test]
+fn a_silent_cancel_retires_only_after_other_shared_calls_complete() {
+    let (_home, registry) = fixture(json!({"instance":"shared","concurrency":2}));
+    let entries = run(&registry);
+    let first = call(&entries[0]);
+    let data = Path::new(first["identity"]["data"].as_str().unwrap());
+    let (cancel, busy) = start(entries[0].clone(), json!({"hold":1}));
+    until(|| data.join("entered-1").exists());
+    cancel.store(true, Ordering::Release);
+    assert!(busy.recv_timeout(LIMIT).unwrap().is_err());
+    // A different reply cannot free the interrupted request's slot.
+    assert_eq!(call(&entries[1])["identity"], first["identity"]);
+    let (_, healthy) = start(entries[1].clone(), json!({"hold":2}));
+    until(|| data.join("entered-2").exists());
+    let (_, next) = queued(entries[1].clone());
+    let endpoint = registry
+        .active
+        .lock()
+        .unwrap()
+        .servers
+        .iter()
+        .find(|s| s.plugin == "probe")
+        .unwrap()
+        .catalog
+        .clone();
+    until(|| endpoint.busy.try_read().is_err());
+    fs::write(data.join("release-2"), "").unwrap();
+    assert_eq!(
+        healthy.recv_timeout(LIMIT).unwrap().unwrap()["identity"],
+        first["identity"]
+    );
+    let last = next.recv_timeout(LIMIT).unwrap().unwrap();
+    assert_ne!(last["identity"]["instance"], first["identity"]["instance"]);
+    assert_eq!(last["call"], 1);
+    assert_eq!(call(&entries[1])["identity"], last["identity"]);
+    registry.shutdown();
+}
+
+#[test]
+fn disconnect_releases_the_interrupted_slot_without_retiring_the_new_connection() {
+    let (_home, registry) = fixture(json!({"instance":"shared","concurrency":2}));
+    let entries = run(&registry);
+    let first = call(&entries[0]);
+    let data = Path::new(first["identity"]["data"].as_str().unwrap());
+    let (cancel, busy) = start(entries[0].clone(), json!({"hold":1}));
+    until(|| data.join("entered-1").exists());
+    cancel.store(true, Ordering::Release);
+    assert!(busy.recv_timeout(LIMIT).unwrap().is_err());
+    let (_, crash) = start(entries[1].clone(), json!({"crash":true}));
+    assert!(crash.recv_timeout(LIMIT).unwrap().is_err());
+    let next = call(&entries[1]);
+    assert_ne!(next["identity"]["instance"], first["identity"]["instance"]);
+    let (_, a) = start(entries[0].clone(), json!({"hold":2}));
+    let (_, b) = start(entries[1].clone(), json!({"hold":3}));
+    until(|| data.join("entered-2").exists() && data.join("entered-3").exists());
+    fs::write(data.join("release"), "").unwrap();
+    for reply in [a, b] {
+        assert_eq!(
+            reply.recv_timeout(LIMIT).unwrap().unwrap()["identity"],
+            next["identity"]
+        );
+    }
+}
+
+#[test]
 fn isolated_tools_share_only_their_own_run_and_release_the_child() {
     let (_home, registry) = fixture(json!({"instance":"isolated"}));
     let a = run(&registry);
@@ -383,7 +574,9 @@ fn isolated_tools_share_only_their_own_run_and_release_the_child() {
     let args = json!({"checkPid":first["pid"]});
     until(|| {
         !dir.exists()
-            && (b[1].invoke)(args.as_object().unwrap().clone(), &AtomicBool::new(false)).unwrap()["exited"]
+            && b[1]
+                .call(args.as_object().unwrap().clone(), &AtomicBool::new(false))
+                .unwrap()["exited"]
                 == true
     });
     assert!(Path::new(first["data"].as_str().unwrap()).is_dir());
@@ -450,7 +643,11 @@ fn shutdown_waits_for_owned_directories_and_preserves_other_sessions() {
     assert!(data.join(format!("cleaned-{id}")).exists());
     assert!(foreign.is_dir());
     assert_eq!(fs::read_dir(runtime).unwrap().count(), 1);
-    assert!((entries[0].invoke)(Default::default(), &AtomicBool::new(false)).is_err());
+    assert!(
+        entries[0]
+            .call(Default::default(), &AtomicBool::new(false))
+            .is_err()
+    );
 }
 
 #[test]
@@ -597,7 +794,7 @@ fn disabling_a_plugin_cancels_the_holder_and_rejects_waiters_and_old_entries() {
 
 #[test]
 fn revocation_cancels_the_pending_rpc_without_disabling_sibling_tools() {
-    let (_home, registry) = fixture(json!({"instance":"shared"}));
+    let (_home, registry) = fixture(json!({"instance":"shared","concurrency":1}));
     let tools = run(&registry);
     let first = call(&tools[0]);
     let data = Path::new(first["identity"]["data"].as_str().unwrap());
@@ -627,12 +824,16 @@ fn revocation_cancels_the_pending_rpc_without_disabling_sibling_tools() {
         reply.recv_timeout(LIMIT).unwrap().unwrap_err(),
         super::CHANGED
     );
+    let (_, sibling) = queued(tools[1].clone());
     fs::write(data.join("release"), "").unwrap();
     assert!(matches!(
-        (tools[0].invoke)(Default::default(), &AtomicBool::default()),
+        tools[0].call(Default::default(), &AtomicBool::default()),
         Err(super::CallError::Changed)
     ));
-    assert_eq!(call(&tools[1])["identity"], first["identity"]);
+    assert_eq!(
+        sibling.recv_timeout(LIMIT).unwrap().unwrap()["identity"],
+        first["identity"]
+    );
 }
 
 #[test]

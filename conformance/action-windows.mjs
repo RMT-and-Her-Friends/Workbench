@@ -13,6 +13,9 @@ const items=[
     {id:'set',kind:'variable',scope:'macro',op:'set',name:'结果',value:{$var:'参数.数量'}}
   ]},
   {kind:'macro',parent:null,id:'caller',name:'订单',steps:[],action:{enabled:true,inputs:[],output:'传回'}},
+  {kind:'macro',parent:null,id:'former',name:'已删除的调用',steps:[
+    {kind:'call',id:'old',macroId:'add',args:{数量:35}}
+  ]},
   {kind:'macro',parent:null,id:'async',name:'后台计算',steps:[
     {kind:'call',id:'start',macroId:'add',mode:'async',args:{数量:{$var:'参数.值'}},saveAs:'任务'},
     {kind:'task',id:'wait',op:'wait',taskId:{$var:'任务'},timeoutMs:0,saveAs:'总量'},
@@ -171,22 +174,35 @@ async function bundle(){
   assert.equal(data.items.length,2)
   assert.ok(data.items.every(m=>!m.triggers?.length))
   await click(role('action-done'))
+  data.items[1].steps.push({kind:'variable',id:'shared',scope:'shared',op:'set',name:'计数',value:42})
+  const shared=params=>ui(`import('./protocol.js').then(({request})=>request('macro.shared',${JSON.stringify(params)}))`)
+  await shared({op:'set',name:'计数',value:1})
   await ui(`(()=>{
     const input=${el(role('macro-bundle'))}
     const transfer=new DataTransfer()
-    transfer.items.add(new File([${JSON.stringify(bytes)}],'test.action.json',{type:'application/json'}))
+    transfer.items.add(new File([${JSON.stringify(JSON.stringify(data))}],'test.action.json',{type:'application/json'}))
     input.files=transfer.files
     input.dispatchEvent(new Event('change'))
     return true
   })()`)
+  await wait('document.querySelector(".ma-preview")?.innerText.includes("计数 → 计数_导入")')
+  const collision=await shared({op:'set',name:'计数_导入',value:2})
+  await click(role('action-confirm'))
+  await wait('document.querySelector(".ma-preview")?.innerText.includes("共享变量名称已变化")')
+  assert.equal((await book()).length,items.length)
+  await shared({op:'delete',name:'计数_导入',expectedVersion:collision.versions.计数_导入})
   await click(role('action-confirm'))
   await wait('!document.querySelector("#macro-pop[open]")')
   const added=(await book()).slice(items.length)
   assert.equal(added.length,2)
   assert.equal(added[0].steps[0].macroId,added[1].id)
   assert.notEqual(added[1].id,'add')
+  assert.equal(added[1].steps.at(-1).name,'计数_导入')
   await run(42)
-  console.log('PASS exported and reimported dependency graph with fresh IDs and no triggers')
+  const {variables}=await shared({op:'list'})
+  assert.equal(variables.计数,'1')
+  assert.equal(variables.计数_导入,'42')
+  console.log('PASS isolated shared names, commit-time conflict, fresh IDs and no triggers')
   return added
 }
 async function extract(){
@@ -210,6 +226,9 @@ async function extract(){
   console.log('PASS extracted tool result retains its value in the caller')
 }
 async function maintain(imported){
+  await click(row('former'))
+  await click('[data-node-id="old"] button[title="删除步骤"]')
+  assert.equal(await ui(el(role('macro-undo'))+'.disabled'),false)
   await menu('add')
   await click(role('macro-references'))
   await shot('action-references')
@@ -235,6 +254,8 @@ async function maintain(imported){
   assert.deepEqual(macro('caller').steps[0].args,{件数:42})
   assert.deepEqual(macro('async').steps[0].args,{件数:{$var:'参数.值'}})
   for(const copy of imported)assert.deepEqual(macro(copy.id),copy)
+  await click(row('former'))
+  assert.equal(await ui(el(role('macro-undo'))+'.disabled'),true)
   await click(row('caller'))
   await run(42)
   const before=await readFile(library,'utf8')

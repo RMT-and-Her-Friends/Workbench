@@ -12,6 +12,7 @@ use std::{
 };
 
 const BACKUP: &str = "无法保存宏库历史版本，原宏库未更改。请检查目录权限和可用空间。";
+const WRITE_ERROR: &str = "无法写入宏库，请检查目录权限和可用空间。";
 const UNAVAILABLE: &str = "此历史版本已损坏或不再可用，请重新打开版本列表。";
 const MAX_COPIES: usize = 20;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -31,6 +32,25 @@ struct Disk {
     dir: PathBuf,
     bytes: Vec<u8>,
     revision: String,
+}
+
+struct Snapshot {
+    path: PathBuf,
+    expired: Vec<PathBuf>,
+}
+
+fn remove_version(path: &Path) {
+    if let Err(error) = fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        crate::journal::record(
+            "macro",
+            "warn",
+            "",
+            "未能清理多余的宏库历史版本，下次备份时会重新检查。",
+            Value::Null,
+        );
+    }
 }
 
 fn decode(bytes: &[u8]) -> Result<Value, String> {
@@ -66,24 +86,27 @@ impl Disk {
         }
     }
 
-    fn snapshot(&self, reason: &str) -> Result<(), String> {
+    fn snapshot(&self, reason: &str) -> Result<Snapshot, String> {
         let dir = directory(self.dir.join("versions")).map_err(|_| BACKUP)?;
-        let id = format!("{}-{reason}-{}.json", storage::unique(), self.revision);
-        storage::write(&dir.join(&id), &self.bytes).map_err(|_| BACKUP)?;
-        // Never prune the backup just written, even if the system clock changed.
+        // Reserve the new copy even if the clock moved backwards. The oldest
+        // version may be the one being restored, so only plan its removal.
         let mut count = 1;
         let mut used = self.bytes.len() as u64;
+        let mut expired = Vec::new();
         for v in versions(&dir)? {
-            if v.id == id {
-                continue;
-            }
             used = used.saturating_add(v.bytes);
             count += 1;
             if count > MAX_COPIES || used > MAX_BYTES {
-                fs::remove_file(dir.join(v.id)).map_err(|_| BACKUP)?;
+                expired.push(dir.join(v.id));
             }
         }
-        Ok(())
+        let path = dir.join(format!(
+            "{}-{reason}-{}.json",
+            storage::unique(),
+            self.revision
+        ));
+        storage::write(&path, &self.bytes).map_err(|_| BACKUP)?;
+        Ok(Snapshot { path, expired })
     }
 }
 
@@ -451,12 +474,22 @@ impl Book {
         let data = serde_json::to_vec(lib).map_err(|_| DAMAGED)?;
         if data != disk.bytes {
             let due = self.automatic.is_none_or(|last| last.elapsed() >= PERIOD);
-            if !disk.revision.is_empty() && reason != "damaged" && (reason != "auto" || due) {
-                disk.snapshot(reason)?;
-                self.automatic = Some(Instant::now());
+            let checkpoint =
+                !disk.revision.is_empty() && reason != "damaged" && (reason != "auto" || due);
+            let snapshot = checkpoint.then(|| disk.snapshot(reason)).transpose()?;
+            if storage::write(&disk.dir.join("library.json"), &data).is_err() {
+                if let Some(snapshot) = snapshot {
+                    remove_version(&snapshot.path);
+                }
+                return Err(WRITE_ERROR.into());
             }
-            storage::write(&disk.dir.join("library.json"), &data)
-                .map_err(|_| "无法写入宏库，请检查目录权限和可用空间。")?;
+            if let Some(snapshot) = snapshot {
+                self.automatic = Some(Instant::now());
+                // A cleanup failure cannot turn a published change into a failed save.
+                for path in snapshot.expired {
+                    remove_version(&path);
+                }
+            }
             self.verified = digest(&data);
         } else {
             self.verified = disk.revision;
@@ -707,6 +740,62 @@ mod tests {
                 .get("recoverable")
                 .is_none()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_restore_preserves_full_history_and_allows_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let root = &Temp::new().0;
+        let mut book = Book::default();
+        let mut lib = fixture();
+        let mut revision = json!("");
+        for n in 0..=MAX_COPIES {
+            lib["items"][0]["name"] = json!(n.to_string());
+            let params = json!({"library":lib,"revision":revision,"checkpoint":"bulk"});
+            revision = book.save(root, &params).unwrap().0["revision"].take();
+        }
+        let before = list(root).unwrap();
+        let oldest = before["versions"].as_array().unwrap().last().unwrap();
+        let restore = json!({"revision":revision,"id":oldest["id"]});
+        let expected = preview(root, &restore).unwrap();
+        let last = book.automatic;
+        let hold = |path: PathBuf| {
+            fs::File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ.0)
+                .open(path)
+                .unwrap()
+        };
+        let lock = hold(root.join("macros/library.json"));
+        for _ in 0..2 {
+            assert_eq!(
+                book.restore(root, &restore).err().as_deref(),
+                Some(WRITE_ERROR)
+            );
+            assert_eq!(book.automatic, last);
+            assert_eq!(list(root).unwrap(), before);
+            assert_eq!(preview(root, &restore).unwrap(), expected);
+            assert_eq!(book.open(root, None).unwrap().0["library"], lib);
+        }
+        drop(lock);
+        // If an old backup is busy, the successful restore must still be
+        // acknowledged. The next checkpoint should reclaim the extra copy.
+        let dir = root.join("macros/versions");
+        let old = hold(dir.join(oldest["id"].as_str().unwrap()));
+        let (restored, _) = book.restore(root, &restore).unwrap();
+        assert_eq!(restored["library"]["items"][0], expected["items"][0]);
+        assert_eq!(versions(&dir).unwrap().len(), MAX_COPIES + 1);
+        assert_eq!(
+            preview(root, &list(root).unwrap()["versions"][0]).unwrap(),
+            lib
+        );
+        drop(old);
+        let save = json!({"revision":restored["revision"],"library":lib,"checkpoint":"bulk"});
+        book.save(root, &save).unwrap();
+        assert_eq!(versions(&dir).unwrap().len(), MAX_COPIES);
     }
 
     #[test]
