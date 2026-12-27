@@ -1,0 +1,173 @@
+import {branches,hasExecutable,references} from './action-links.js'
+
+const scopes=new Map([['局部','local'],['宏','macro'],['共享','shared']])
+const labels=new Map([...scopes].map(([label,scope])=>[scope,label]))
+const valid=name=>typeof name==='string'&&name!==''&&name.trim()===name&&!/[.\p{Cc}]/u.test(name)
+
+function environment(parent){
+  return {locals:new Map(parent?.locals),outputs:new Map(parent?.outputs)}
+}
+
+// lookup() gives ordinary action outputs named 宏, 局部 or 共享 precedence.
+// If only some paths supply that output, a rename cannot preserve both meanings.
+function mergeOutputs(env,paths){
+  for(const label of scopes.keys()){
+    if(paths.some(path=>path.outputs.has(label)))
+      env.outputs.set(label,paths.every(path=>path.outputs.get(label)))
+  }
+}
+
+function index(items,visit){
+  const links=new Map(),sites=[]
+  function location(item,node,order,disabled){
+    const hits=new Map()
+    sites.push(hits)
+    return {item,node,order,disabled,hits}
+  }
+  function record(ctx,site,scope,name,obj,key,kinds,shadowed=false){
+    const shared=scope==='shared',local=scope==='local'
+    const route=local?ctx.route:[]
+    const identity=[scope,shared?null:ctx.ownerId,shared?null:ctx.frameId,route]
+    const id=JSON.stringify([...identity,name])
+    let link=links.get(id)
+    if(!link){
+      link={key:id,scope,name,path:labels.get(scope)+'.'+name,owner:shared?null:ctx.item,
+        frame:shared?null:ctx.frame,frameOrder:shared?'':ctx.frameOrder,
+        branch:local?ctx.branch:'',route,refs:[]}
+      links.set(id,link)
+    }
+    if(shadowed)link.ambiguous=true
+    if(!site.hits.has(link)){
+      const {item,node,order,disabled}=site
+      site.hits.set(link,{item,node,order,disabled,kinds:[]})
+    }
+    const ref=site.hits.get(link)
+    for(const kind of kinds)if(!ref.kinds.includes(kind))ref.kinds.push(kind)
+    visit?.(link,obj,key,identity)
+  }
+  function read(env,ctx,site){
+    return (path,obj,key)=>{
+      if(typeof path!=='string')return
+      const [label,name]=path.split('.',2),scope=scopes.get(label)
+      if(!scope||!valid(name)||env.outputs.get(label))return
+      const source=scope==='local'?env.locals.get(name)??ctx:ctx
+      record(source,site,scope,name,obj,key,['read'],env.outputs.has(label))
+    }
+  }
+  function target(env,ctx,site){
+    const {node}=site,{scope,name,op}=node
+    if(!labels.has(scope)||!valid(name))return
+    const kinds=op==='set'?['write']:op==='delete'?['delete']:
+      op==='read'||op==='wait'?['read']:['read','write']
+    // Operands have already been read. A set starts a branch's own binding,
+    // while an increment, append or compare-set depends on the inherited value.
+    const source=scope==='local'&&op!=='set'?env.locals.get(name)??ctx:ctx
+    record(source,site,scope,name,node,'name',kinds)
+    if(scope==='local'){
+      if(op==='delete')env.locals.delete(name)
+      else if(kinds.includes('write')&&op!=='compareSet')env.locals.set(name,source)
+    }
+  }
+  function frame(item,ownerId,site){
+    const node=site?.node??item,frameOrder=site?.order??''
+    const ctx={item,ownerId,frame:node,frameOrder,frameId:site?node.id??frameOrder:null,route:[],branch:''}
+    const env=environment()
+    run(site?node.body:item.steps,env,ctx,site?frameOrder+'.A':'',!!site?.disabled)
+    if(node.action?.output){
+      const out=site??location(item,null,'返回值',false)
+      read(env,ctx,out)(node.action.output,node.action,'output')
+    }
+  }
+  function run(steps,parent,ctx,prefix,disabled){
+    let falls=true
+    for(const [i,node] of steps.entries()){
+      const order=prefix+(i+1),site=location(ctx.item,node,order,disabled||!!node.disabled)
+      // Index disabled blocks internally without leaking writes to enabled steps.
+      const env=node.disabled?environment(parent):parent
+      const bind=read(env,ctx,site)
+      if(['tool','flow','call','inline'].includes(node.kind)&&!node.args)
+        references({...node,args:{}},bind)
+      else references(node,bind)
+      if(node.kind==='call'||node.kind==='inline'){
+        for(const row of node.drafts?.call??[])references({kind:'return',value:row.value},bind)
+      }
+      if(node.kind==='variable')target(env,ctx,site)
+      let reaches=!['break','continue','return'].includes(node.kind)
+      if(node.kind==='inline')frame(ctx.item,ctx.ownerId,site)
+      else if(node.kind==='group')reaches=run(node.body,env,ctx,order+'.A',site.disabled)
+      else if(['if','try','flow'].includes(node.kind)){
+        const paths=new Map()
+        for(const [j,[key,list]] of Object.entries(branches(node)).entries()){
+          const branch=order+'.'+(j<26?String.fromCharCode(65+j):(j+1)+'.')
+          const child=environment(env),inner={...ctx,branch,route:[...ctx.route,[node.id??order,key]]}
+          if(node.kind==='flow'&&scopes.has(node.itemAs))child.outputs.set(node.itemAs,true)
+          if(run(list,child,inner,branch,site.disabled))paths.set(key,child)
+          if(node.kind==='flow'&&node.feedback&&Object.hasOwn(node.feedback,key))
+            read(child,inner,site)(node.feedback[key],node.feedback,key)
+        }
+        if(node.kind==='if'){
+          reaches=paths.size>0
+          mergeOutputs(env,[...paths.values()])
+        }else if(node.kind==='try'){
+          reaches=paths.has('finally')&&(paths.has('body')||paths.has('catch')&&hasExecutable(node.catch))
+        }
+      }
+      if(scopes.has(node.saveAs))env.outputs.set(node.saveAs,true)
+      if(!node.disabled&&!reaches)falls=false
+    }
+    return falls
+  }
+  for(const [i,item] of items.entries())if(item.kind==='macro')frame(item,item.id??i)
+  // Feedback and inline outputs resolve after their bodies, but the result
+  // list follows the cards' display order and includes each card only once.
+  for(const site of sites)for(const [link,ref] of site)link.refs.push(ref)
+  return links
+}
+
+export function variableLinks(items){
+  return [...index(items).values()]
+}
+
+export function renameVariable(items,link,newName,{restore=false}={}){
+  if(!valid(newName))throw new Error('请填写变量名，不能包含点号、控制字符或首尾空格。')
+  const edits=[],expected=[]
+  let nextKey
+  const links=index(items,(current,obj,key,identity)=>{
+    if(restore)expected.push(current.key)
+    if(current.key!==link.key)return
+    nextKey??=JSON.stringify([...identity,newName])
+    const old=obj[key]
+    edits.push({obj,key,old,value:old===current.name?newName:
+      labels.get(current.scope)+'.'+newName+old.slice(current.path.length)})
+  })
+  const current=links.get(link.key)
+  if(!current)throw new Error('变量引用已变化，请重新选择变量。')
+  if(current.name===newName)return current.key
+  if(current.ambiguous)throw new Error('此路径也可能指向同名动作结果，请先调整结果名称。')
+  for(const other of links.values()){
+    if(other.scope!==current.scope||other.name!==newName||other.frame!==current.frame)continue
+    // Siblings never see each other. Ancestors and descendants can capture
+    // each other's reads, even when only an increment uses the old value.
+    const overlaps=current.route.every(([id,key],i)=>!other.route[i]||
+      other.route[i][0]===id&&other.route[i][1]===key)
+    if(other.key===nextKey||overlaps&&!restore)
+      throw new Error('已有同名变量「'+other.path+'」，改名会导致冲突或遮蔽。')
+  }
+  for(const {obj,key,value} of edits)obj[key]=value
+  if(restore){
+    // Undo may restore an intentional shadow that existed before the rename.
+    // Re-resolve every occurrence, including those outside the edited link.
+    let i=0,verified=false
+    try{
+      index(items,after=>{
+        const before=expected[i++]
+        if(after.key!==(before===current.key?nextKey:before))
+          throw new Error('变量引用的作用域已变化，无法恢复这次重命名。')
+      })
+      verified=true
+    }finally{
+      if(!verified)for(const {obj,key,old} of edits)obj[key]=old
+    }
+  }
+  return nextKey
+}

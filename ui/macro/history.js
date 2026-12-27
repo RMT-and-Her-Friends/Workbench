@@ -76,6 +76,33 @@ export function stepHistory(){
   function can(item,direction){
     return !!histories.get(item)?.[direction].length
   }
+  // Each affected macro has the same linked edit on its own history stack. Never
+  // pop just one stack, or pop any stack before the library write succeeds.
+  function linkedAt(item,direction,items){
+    const change=histories.get(item)?.[direction].at(-1)?.linked
+    if(!change)return
+    for(const owner of change.owners){
+      if(!items.includes(owner))throw new Error('相关宏已移除，无法恢复这次编辑。')
+      if(histories.get(owner)?.[direction].at(-1)?.linked!==change)
+        throw new Error('「'+owner.name+'」的编辑历史已变化，请先核对该宏。')
+    }
+    return change
+  }
+  function commitLinked(change,direction){
+    for(const owner of change.owners){
+      const h=histories.get(owner)
+      const next=snapshot(owner.steps,cache)
+      if(direction){
+        const entry=h[direction].pop()
+        h[direction==='undo'?'redo':'undo'].push(entry)
+      }else{
+        h.undo.push({before:h.current,after:next,linked:change})
+        if(h.undo.length>100)h.undo.shift()
+        h.redo.length=0
+      }
+      h.current=next
+    }
+  }
   // A different macro might have just undone an insertion. Its redo must
   // still be able to restore a working call after this macro undoes extraction.
   function historicalCall(owner,id){
@@ -90,7 +117,9 @@ export function stepHistory(){
     return h.undo.some(e=>e.before.some(uses))||h.redo.some(e=>e.after.some(uses))
   }
   function move(item,direction,items,busy){
-    const h=histories.get(item),entry=h?.[direction].pop()
+    const h=histories.get(item)
+    if(h?.[direction].at(-1)?.linked)return
+    const entry=h?.[direction].pop()
     if(!entry)return
     const undo=direction==='undo'
     h.current=undo?entry.before:entry.after
@@ -117,5 +146,5 @@ export function stepHistory(){
     }
     return {}
   }
-  return {watch,synchronize,record,can,move}
+  return {watch,synchronize,record,can,move,linkedAt,commitLinked}
 }

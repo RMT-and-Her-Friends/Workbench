@@ -2,9 +2,13 @@ import {h,icon} from '../dom.js'
 import {request,runtimeEvents} from '../protocol.js'
 import {initJournal} from '../journal.js'
 import {role,find,detail,confirmAction,notify,tool} from '../ai/controls.js'
-import {editor,button,dialog,setCatalog,validate,macroTools,callSnapshot,findStep,stepTitle,describe} from './steps.js'
+import {editor,button,dialog,setCatalog,validate,replacementIssue,macroTools,callSnapshot,findStep,stepTitle,describe} from './steps.js'
 import {stepFinder} from './step-find.js'
 import {libraryFinder} from './library-find.js'
+import {replacementTools} from './replace.js'
+import {prepareReplacement} from './replace-change.js'
+import {variableTools} from './variable-tools.js'
+import {prepareRename} from './variable-rename.js'
 import {repairPanel} from './repair.js'
 import {controlOptions} from './fields.js'
 import {editTriggers} from './triggers.js'
@@ -23,6 +27,7 @@ const visible=()=>document.body.classList.contains('macro-mode')
 let uuid,edit,library,revision,active,picker,isClosing,tasks,journal,pickers,custom,finder,globalFind
 const folded=new Set(),jobs=new Map(),records=new WeakMap(),rowsByItem=new Map()
 const history=stepHistory()
+let links,linkedSave
 // Keep only the last organized insertion in memory. Never undo later edits.
 const originals=new WeakMap()
 const repairs=new WeakMap()
@@ -154,6 +159,7 @@ async function setPaused(paused){
   catch(error){notify(detail(error))}
 }
 function autoRun({id,macroId,triggerId}){
+  if(linkedSave)return
   // A library dialog may rename, move or delete the selected macro. Its
   // completion must never replace an authorization prompt for a live run.
   if(monitoring.paused||!library||find('#macro-pop[open],#macro-triggers[open],#macro-record[open],#macro-action[open],#macro-run-args[open],#action[open] [data-role^="macro-"]'))return
@@ -241,8 +247,46 @@ function edited(item=active,keepRecord=false,group){
   if(item===active)finder.refresh()
   historyButtons()
 }
-function travel(direction){
+async function saveLinked(change,direction){
+  if(linkedSave||isClosing())throw new Error('正在保存，请稍后再操作。')
+  const actor=change.actor??active
+  // Keep edits out of the save window, including undo via keyboard. Nothing in
+  // the live library or its history changes until the host accepts the write.
+  document.body.inert=true
+  try{
+    linkedSave=(async()=>{
+      if(!await persist())throw new Error(saveError)
+      const plan=change.type==='replace'?prepareReplacement(library,change,direction,replacementIssue):
+        prepareRename(library,actor,change,direction)
+      if(change.owners.some(m=>running(m)||[...background.values()].some(job=>job.macroId?.split(':')[0]===m.id)))
+        throw new Error('请等相关宏停止后再操作。')
+      for(const item of change.owners)history.watch(item)
+      const result=await request('macro.put',{library:plan.draft,revision,renameShared:plan.renameShared})
+      plan.apply()
+      revision=result.revision
+      saved=++version
+      history.commitLinked(change,direction)
+      if(plan.renameShared){
+        links.moved(change,direction,result.sharedVersion)
+        edit.sidebar.sharedVariables(result.shared)
+      }
+      for(const item of change.owners)records.delete(item)
+      applyMonitoring(result.triggers)
+      globalFind.invalidate()
+      render()
+    })()
+    await linkedSave
+  }finally{
+    linkedSave=null
+    document.body.inert=false
+  }
+}
+async function travel(direction){
   if(!visible()||active?.kind!=='macro'||running()||find('dialog[open]'))return
+  try{
+    const change=history.linkedAt(active,direction,library.items)
+    if(change)return await saveLinked(change,direction)
+  }catch(error){return notify(error.detail||error.message)}
   const result=history.move(active,direction,library.items,item=>
     running(item)||[...background.values()].some(job=>job.macroId?.split(':')[0]===item.id))
   if(!result)return
@@ -253,6 +297,7 @@ function travel(direction){
   if(result.kept)notify('已恢复原步骤。「'+result.kept.name+'」有改动、正在运行或仍被引用，已保留。')
 }
 export async function flushMacros(){
+  if(linkedSave)await linkedSave.catch(()=>{})
   await discardRecording()
   if(jobs.size||background.size){
     const done=Promise.all(allJobs().map(job=>job.done))
@@ -1111,17 +1156,28 @@ export function initMacros(config){
   }
   role('macro-undo').onclick=()=>travel('undo')
   role('macro-redo').onclick=()=>travel('redo')
-  edit=editor({uuid,change:()=>edited(active,false,inputGroup),render,pickers,
+  links=variableTools({items:()=>library.items,active:()=>active,path,save:saveLinked,
+    showReferences:(name,lookup)=>globalFind.showReferences(name,lookup)})
+  edit=editor({uuid,change:()=>edited(active,false,inputGroup),render,pickers,links,
     extract:selection=>custom.extract(active,selection),lookupMacro:parent,openMacro:id=>{
     const target=parent(id)
     if(target?.kind==='macro')select(target,true)
   }})
   const label=(n,targets)=>n.kind==='group'?n.title:[stepTitle(n),describe(n,targets)]
-  finder=stepFinder({role,host:steps,expose:edit.expose,dismissOverlay,label})
-  globalFind=libraryFinder({role,items:()=>library?.items??[],label,
+  const replace=replacementTools({items:()=>library?.items??[],active:()=>visible()?active:null,
+    selected:()=>edit.batch.selected(),save:saveLinked,rename:links.rename})
+  finder=stepFinder({role,host:steps,expose:edit.expose,dismissOverlay,label,replace})
+  globalFind=libraryFinder({role,items:()=>library?.items??[],label,replace,
     clear:()=>steps.querySelector('[data-library-current]')?.removeAttribute('data-library-current'),
     reveal(id,nodeId){
       const item=parent(id)
+      if(nodeId==='$output'&&item?.action?.output){
+        if(running(item)){notify('请先停止该宏再查看返回值设置。');return false}
+        select(item,true)
+        custom.configure(item)
+        role('action-output')?.focus()
+        return true
+      }
       if(item?.kind!=='macro'||!findStep(item.steps,nodeId))return false
       finder.close()
       select(item,true)

@@ -21,7 +21,8 @@ run(process.execPath,'--test','conformance/ci-result.test.mjs','conformance/orga
   'conformance/action-compose.test.mjs','conformance/action-links.test.mjs','conformance/palette.test.mjs',
   'conformance/expand.test.mjs','conformance/history.test.mjs',
   'conformance/selection.test.mjs','conformance/paste-check.test.mjs','conformance/groups.test.mjs',
-  'conformance/step-find.test.mjs')
+  'conformance/step-find.test.mjs','conformance/variable-links.test.mjs','conformance/variable-rename.test.mjs',
+  'conformance/replace-fields.test.mjs','conformance/replace-change.test.mjs')
 const cargo = process.env.CARGO || 'cargo'
 run(cargo, 'fmt', '--all', '--', '--check')
 run(cargo, 'test', '--locked', '--all-targets')
@@ -43,6 +44,7 @@ if (!process.argv.includes('--quick')) {
     run(process.execPath, 'conformance/group-windows.mjs')
     run(process.execPath, 'conformance/find-windows.mjs')
     run(process.execPath, 'conformance/library-find-windows.mjs')
+    run(process.execPath, 'conformance/replace-windows.mjs')
     run(process.execPath, 'conformance/palette-windows.mjs')
     run(process.execPath, 'conformance/plugins-windows.mjs')
     run(process.execPath, 'conformance/parallel-macros-windows.mjs')
@@ -50,6 +52,7 @@ if (!process.argv.includes('--quick')) {
     run(process.execPath, 'conformance/conditions-windows.mjs')
     run(process.execPath, 'conformance/debug-windows.mjs')
     run(process.execPath, 'conformance/variables-windows.mjs')
+    run(process.execPath, 'conformance/variable-links-windows.mjs')
     run(process.execPath, 'conformance/control-windows.mjs')
     run(process.execPath, 'conformance/calls-windows.mjs')
     run(process.execPath, 'conformance/tasks-windows.mjs')

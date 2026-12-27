@@ -427,6 +427,20 @@ impl Manager {
         }
     }
 
+    fn put(&self, root: &Path, params: &Value) -> Result<Value, String> {
+        let revision = params["revision"].as_str().ok_or(CONFLICT)?;
+        let save = || access(root, Some(revision), Some(&params["library"]));
+        let Some(rename) = params.get("renameShared") else {
+            return save();
+        };
+        // Running macros and detached tasks use immutable library snapshots.
+        // They could recreate the old key after the move.
+        if self.runs.running() {
+            return Err("请等宏和异步任务结束后再重命名共享变量。".into());
+        }
+        self.shared.rename_with(rename, save)
+    }
+
     pub fn handle(
         &mut self,
         root: &Path,
@@ -458,11 +472,7 @@ impl Manager {
                 let mut data = if method == "macro.open" {
                     access(root, None, None)?
                 } else {
-                    access(
-                        root,
-                        Some(params["revision"].as_str().ok_or(CONFLICT)?),
-                        Some(&params["library"]),
-                    )?
+                    self.put(root, params)?
                 };
                 let library = data.get("library").unwrap_or(&params["library"]);
                 self.triggers
@@ -803,6 +813,63 @@ mod tests {
             assert!(Engine::from_library(&library, "draft", vec![]).is_err());
             assert!(Engine::from_library(&library, "other", vec![]).is_ok());
         }
+    }
+
+    #[test]
+    fn shared_rename_and_library_save_respect_runs_and_revision_together() {
+        let dir = std::env::temp_dir().join(storage::unique());
+        fs::create_dir(&dir).unwrap();
+        let root = dunce::canonicalize(&dir).unwrap();
+        let mut manager = Manager::default();
+        let library = |name: &str| {
+            json!({"version":1,"items":[
+                {"id":"m","kind":"macro","name":"测试","steps":[
+                    {"id":"s","kind":"variable","scope":"shared","name":name,"op":"read"}
+                ]}
+            ]})
+        };
+        let mut params = json!({"revision":"","library":library("a")});
+        let first = manager.put(&root, &params).unwrap();
+        assert!(first.get("shared").is_none());
+        params["revision"] = first["revision"].clone();
+        params["library"] = library("b");
+        params["renameShared"] = json!({"from":"a","to":"b","expectedVersion":null});
+        manager.runs.track("job", Some("m"));
+        assert!(
+            manager
+                .put(&root, &params)
+                .unwrap_err()
+                .contains("异步任务")
+        );
+        assert_eq!(access(&root, None, None).unwrap()["library"], library("a"));
+        manager.runs.by_id.clear();
+        let absent = manager.put(&root, &params).unwrap();
+        assert_eq!(absent.get("sharedVersion"), Some(&Value::Null));
+        assert_eq!(absent["shared"]["variables"], json!({}));
+        let before = manager
+            .shared
+            .handle(&json!({"op":"set","name":"b","value":42}))
+            .unwrap();
+        params["library"] = library("c");
+        params["renameShared"] = json!({"from":"b","to":"c","expectedVersion":1});
+        assert_eq!(manager.put(&root, &params).unwrap_err(), CONFLICT);
+        assert_eq!(
+            manager.shared.handle(&json!({"op":"list"})).unwrap(),
+            before
+        );
+        params["revision"] = absent["revision"].clone();
+        params["renameShared"]["expectedVersion"] = Value::Null;
+        assert!(manager.put(&root, &params).is_err());
+        assert_eq!(access(&root, None, None).unwrap()["library"], library("b"));
+        params["renameShared"]["expectedVersion"] = json!(1);
+        let saved = manager.put(&root, &params).unwrap();
+        assert_eq!(saved["sharedVersion"], 2);
+        assert_eq!(saved["shared"]["variables"], json!({"c":"42"}));
+        assert_eq!(
+            access(&root, saved["revision"].as_str(), None).unwrap()["library"],
+            library("c")
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

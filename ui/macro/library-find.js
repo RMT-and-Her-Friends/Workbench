@@ -14,11 +14,14 @@ function excerpt(text,term){
     text.slice(end,end+60).split('\n')[0])
 }
 
-export function libraryFinder({role,items,label,reveal,clear}){
+export function libraryFinder({role,items,label,reveal,clear,replace}){
   const field=role('library-find'),panel=field.closest('.side-catalog')
   const tab=role('library-find-tab'),results=role('library-results'),status=role('library-count')
+  const heading=panel.querySelector('strong'),search=field.closest('.side-search')
+  let references
   const selectedTab=()=>side.querySelector('.side-tabs [aria-pressed=true]')
   let previous=selectedTab(),index,timer,selected,jumping=false,restoreClosed=false
+  const controls=replace('library',field,()=>selected?.dataset)
   const visible=()=>!side.hidden&&!panel.hidden
   function unmark(){
     clear()
@@ -49,9 +52,10 @@ export function libraryFinder({role,items,label,reveal,clear}){
     }finally{jumping=false}
   }
   function result(owner,row,term){
-    const title=excerpt(row.title,term)
+    const title=row.usage?h('span','',row.title):excerpt(row.title,term)
     const text=h('span','ml-hit-text',title)
-    if(!row.title.toLowerCase().includes(term))text.append(excerpt(row.text,term))
+    if(row.usage)text.append(h('span','',row.usage))
+    else if(!row.title.toLowerCase().includes(term))text.append(excerpt(row.text,term))
     const button=h('button','ml-hit',h('small','',row.order),text)
     if(row.disabled)button.append(h('small','','已禁用'))
     Object.assign(button.dataset,{role:'library-hit',ownerId:owner.id,stepId:row.id})
@@ -67,13 +71,13 @@ export function libraryFinder({role,items,label,reveal,clear}){
     results.scrollTop=0
     status.textContent=''
     const term=field.value.trim().toLowerCase()
-    if(!term){
+    if(!references&&!term){
       index=undefined
       results.append(h('p','','输入动作、参数、变量或备注'))
       return
     }
-    index??=libraryIndex(items(),label)
-    const groups=index(term)
+    if(!references)index??=libraryIndex(items(),label)
+    const groups=references?references():index(term)
     let macros=0,total=0
     const content=document.createDocumentFragment()
     for(const {path,macros:owners} of groups){
@@ -92,8 +96,8 @@ export function libraryFinder({role,items,label,reveal,clear}){
         content.append(section)
       }
     }
-    if(total)status.textContent=macros+' 个宏 · '+total+' 个步骤'
-    else content.append(h('p','','没有匹配的步骤'))
+    if(total)status.textContent=macros+' 个宏 · '+total+(references?' 处引用':' 个步骤')
+    else content.append(h('p','',references?'没有找到变量引用':'没有匹配的步骤'))
     results.append(content)
   }
   function schedule(){
@@ -109,6 +113,7 @@ export function libraryFinder({role,items,label,reveal,clear}){
     if(panel.hidden){
       previous=selectedTab()
       restoreClosed=false
+      mode()
     }
     if(visible())render()
     else{
@@ -118,19 +123,36 @@ export function libraryFinder({role,items,label,reveal,clear}){
       unmark()
     }
   }
+  function mode(path,lookup){
+    references=lookup
+    search.hidden=!!lookup
+    controls.toggle.hidden=!!lookup
+    if(lookup)controls.reset()
+    heading.textContent=lookup?'引用 · '+path:'搜索宏库'
+    heading.title=heading.textContent
+  }
   function focus(){
+    if(references){mode();render()}
     field.focus()
     field.select()
   }
-  function open(){
+  function open(expand=false){
     if(side.hidden){
       openSide()
       restoreClosed=true
     }
     if(panel.hidden)selectPanel(panel.id)
     focus()
+    if(expand)controls.show()
+  }
+  function showReferences(path,lookup){
+    mode(path,lookup)
+    if(side.hidden)openSide()
+    selectPanel(panel.id)
+    role('library-find-close').focus()
   }
   function close(){
+    controls.reset()
     const hide=restoreClosed
     const target=previous&&!previous.hidden?previous:side.querySelector('.side-tabs button:not([hidden])')
     selectPanel(target.getAttribute('aria-controls'))
@@ -139,9 +161,10 @@ export function libraryFinder({role,items,label,reveal,clear}){
   }
   function key(e){
     if(e.defaultPrevented||e.isComposing)return false
-    if((e.ctrlKey||e.metaKey)&&e.shiftKey&&!e.altKey&&e.key.toLowerCase()==='f'){
+    const key=e.key.toLowerCase()
+    if((e.ctrlKey||e.metaKey)&&e.shiftKey&&!e.altKey&&(key==='f'||key==='h')){
       e.preventDefault()
-      open()
+      open(key==='h')
       return true
     }
     if(!visible()||(!panel.contains(e.target)&&e.target!==tab))return false
@@ -163,5 +186,5 @@ export function libraryFinder({role,items,label,reveal,clear}){
   role('library-find-close').onclick=close
   side.addEventListener('panelchange',update)
   side.addEventListener('layoutchange',update)
-  return {key,invalidate,unmark}
+  return {key,invalidate,unmark,showReferences}
 }

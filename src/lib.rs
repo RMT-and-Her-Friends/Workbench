@@ -69,11 +69,19 @@ pub mod shell {
             "/ui/macro/triggers.js" => Some(include_bytes!("../ui/macro/triggers.js")),
             "/ui/macro/triggers.css" => Some(include_bytes!("../ui/macro/triggers.css")),
             "/ui/macro/step-find.js" => Some(include_bytes!("../ui/macro/step-find.js")),
+            "/ui/macro/replace.js" => Some(include_bytes!("../ui/macro/replace.js")),
+            "/ui/macro/replace-change.js" => Some(include_bytes!("../ui/macro/replace-change.js")),
+            "/ui/macro/replace-fields.js" => Some(include_bytes!("../ui/macro/replace-fields.js")),
             "/ui/macro/library-find.js" => Some(include_bytes!("../ui/macro/library-find.js")),
             "/ui/macro/steps.js" => Some(include_bytes!("../ui/macro/steps.js")),
             "/ui/macro/palette.js" => Some(include_bytes!("../ui/macro/palette.js")),
             "/ui/macro/failure.js" => Some(include_bytes!("../ui/macro/failure.js")),
             "/ui/macro/variables.js" => Some(include_bytes!("../ui/macro/variables.js")),
+            "/ui/macro/variable-links.js" => Some(include_bytes!("../ui/macro/variable-links.js")),
+            "/ui/macro/variable-rename.js" => {
+                Some(include_bytes!("../ui/macro/variable-rename.js"))
+            }
+            "/ui/macro/variable-tools.js" => Some(include_bytes!("../ui/macro/variable-tools.js")),
             "/ui/macro/sidebar.js" => Some(include_bytes!("../ui/macro/sidebar.js")),
             "/ui/macro/fields.js" => Some(include_bytes!("../ui/macro/fields.js")),
             "/ui/macro/fields.css" => Some(include_bytes!("../ui/macro/fields.css")),

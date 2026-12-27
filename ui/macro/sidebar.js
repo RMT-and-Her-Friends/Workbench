@@ -75,7 +75,7 @@ function editValue(title,path,preview,apply,remove=false){
   if(path&&!remove)input.select()
 }
 
-export function macroSidebar({categories,symbol,output,branches,stepTitle}){
+export function macroSidebar({categories,symbol,output,branches,stepTitle,links}){
   const actions=find('#ms-actions'),vars=find('#ms-vars'),search=role('macro-search')
   const results=find('.ms-results'),target=find('.ms-target')
   const prefs=palettePreferences(()=>localStorage)
@@ -267,6 +267,15 @@ export function macroSidebar({categories,symbol,output,branches,stepTitle}){
     b.onclick=()=>usePath(path,b)
     return b
   }
+  function addLinks(heading,link){
+    const {path}=link
+    const refs=tool('search','查看引用 · '+path,()=>links.show(link))
+    const rename=tool('pen','重命名 · '+path,()=>links.rename(link))
+    refs.dataset.role='variable-links'
+    rename.dataset.role='variable-rename'
+    refs.dataset.path=rename.dataset.path=path
+    heading.append(refs,rename)
+  }
   function editShared(name,remove=false){
     const expectedVersion=shared.versions[name]
     const title=!name?'新建共享变量':remove?'删除共享变量？':'修改共享变量'
@@ -287,11 +296,12 @@ export function macroSidebar({categories,symbol,output,branches,stepTitle}){
       await request('macro.debug',{id:current.id,action:'set',pauseId:current.pauseId,path,value})
     })
   }
-  function valueRow(path,preview,scope,bind){
+  function valueRow(path,preview,scope,bind,link){
     const heading=h('div','ms-value-head',pathButton(path,bind))
+    if(link)addLinks(heading,link)
     if(scope==='shared'||!finished&&snapshot.state==='paused'){
       const name=path.slice('共享.'.length)
-      const edit=tool('pen','修改 '+path,()=>scope==='shared'?editShared(name):editPrivate(path))
+      const edit=tool(scope==='shared'?'code':'pen','修改 '+path,()=>scope==='shared'?editShared(name):editPrivate(path))
       edit.dataset.role=scope==='shared'?'shared-edit':'debug-edit'
       heading.append(edit)
       if(scope==='shared'){
@@ -343,10 +353,33 @@ export function macroSidebar({categories,symbol,output,branches,stepTitle}){
     const allowed=field?.isConnected&&field.list?new Set([...field.list.options].map(o=>o.value)):null
     const groups=document.createDocumentFragment()
     const named={local:new Set(),macro:new Set(),shared:new Set(sharedPaths)}
-    function appendPaths(block,paths){
+    const roots=new Map()
+    if(!debugging&&!allowed){
+      for(const link of links.list()){
+        const list=roots.get(link.path)??[]
+        list.push(link)
+        roots.set(link.path,list)
+        named[link.scope].add(link.path)
+      }
+    }
+    function appendPaths(block,paths,variables=false){
       const nested=[]
       for(const path of paths){
         if(allowed&&!allowed.has(path))continue
+        if(variables&&roots.has(path)){
+          const list=roots.get(path)
+          for(const link of list){
+            const row=h('div','ms-value-head ms-link-row',pathButton(path,false))
+            const origin=link.branch||link.frameOrder||(list.length>1?'主流程':'')
+            if(origin){
+              row.dataset.origin=origin
+              row.append(h('small','',origin))
+            }
+            addLinks(row,link)
+            block.append(row)
+          }
+          continue
+        }
         const b=pathButton(path,allowed)
         if(path.split('.').length>2)nested.push(b)
         else block.append(b)
@@ -397,8 +430,10 @@ export function macroSidebar({categories,symbol,output,branches,stepTitle}){
         if(path==='参数')values.firstChild.after(section('传入参数',h('div','ms-value',h('pre','',preview))))
         else if(!scope)results.append(h('div','ms-value',h('strong','',path),h('pre','',preview)))
         else{
-          named[scope].delete(path)
-          ;(scope==='local'?local:macro).append(valueRow(path,preview,scope,false))
+          const sources=roots.get(path)
+          if(!sources||sources.length===1)named[scope].delete(path)
+          ;(scope==='local'?local:macro).append(valueRow(path,preview,scope,false,
+            sources?.length===1?sources[0]:null))
         }
       }
       if(results.childElementCount>1)values.append(results)
@@ -406,7 +441,7 @@ export function macroSidebar({categories,symbol,output,branches,stepTitle}){
       panel.append(values)
     }else panel.append(local,macro)
     for(const [scope,block,tip] of [['local',local,'仅在当前分支或本轮循环内有效'],['macro',macro,'本次宏运行期间有效']]){
-      appendPaths(block,named[scope])
+      appendPaths(block,named[scope],true)
       if(block.childElementCount===1&&!allowed)block.append(h('p','ms-hint',debugging?'暂无变量':tip))
     }
     const add=tool('plus','新建共享变量',()=>editShared(''))
@@ -418,10 +453,11 @@ export function macroSidebar({categories,symbol,output,branches,stepTitle}){
     for(const [name,preview] of Object.entries(shared?.variables||{})){
       const path='共享.'+name
       named.shared.delete(path)
-      live.append(valueRow(path,preview,'shared',allowed))
+      const link=!debugging&&!allowed?{path,scope:'shared',name}:null
+      live.append(valueRow(path,preview,'shared',allowed,link))
     }
     if(shared?.truncated)common.append(h('p','ms-hint','内容较长，仅显示部分共享变量。'))
-    appendPaths(common,named.shared)
+    appendPaths(common,named.shared,true)
     panel.append(common)
     if(groups.children.length){
       const outputs=section('可引用的动作结果',groups)

@@ -66,6 +66,8 @@ export const sameDefinition=(n,s)=>n.definition===s.definition||
 const lookup=new Map(),categories=new Map()
 const definitions=new Map()
 export const isLoop=step=>get(step)?.flow?.loop===true
+export const stepSchema=step=>get(step)?.parameters
+export const replacementIssue=(step,targets)=>check(step,get(step),true,targets)
 const controlSpecs=[
   {kind:'try',title:'异常处理',glyph:'branch',description:'「尝试」出错后转到「捕获异常」，捕获分支留空则继续向外抛出。可在「最终执行」中安排收尾动作。'},
   {kind:'call',title:'调用宏',glyph:'macro',description:'同步等待子宏返回，或异步启动子宏并保存任务 ID。'},
@@ -451,12 +453,12 @@ function reviewDefinition(n,spec,accept){
     accept()
   })
 }
-export function editor({uuid,change,render,pickers,openMacro,lookupMacro,extract}){
+export function editor({uuid,change,render,pickers,openMacro,lookupMacro,extract,links}){
   const opened=new Set()
   const groups=groupViews()
   const history=expansionHistory()
   const batch=batchEditor({uuid,change,render,extract,isLoop})
-  const sidebar=macroSidebar({categories,symbol,output,branches,stepTitle})
+  const sidebar=macroSidebar({categories,symbol,output,branches,stepTitle,links})
   function custom(items,active){
     definitions.clear()
     for(const item of items){

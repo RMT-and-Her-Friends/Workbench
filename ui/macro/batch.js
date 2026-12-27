@@ -235,5 +235,6 @@ export function batchEditor({uuid,change,render,extract,isLoop}){
     b.onclick=()=>{if(item&&!busy&&b.isConnected)paste(clipboard,list,list.length)}
     return b
   }
-  return {bind,state,key,clear,register,dropTarget,appendButton,ungroup}
+  return {bind,state,key,clear,register,dropTarget,appendButton,ungroup,
+    selected:()=>new Set(entries().map(r=>r.node))}
 }

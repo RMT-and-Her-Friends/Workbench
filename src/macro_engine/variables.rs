@@ -363,11 +363,22 @@ impl Variable {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct State {
     values: Variables,
     versions: HashMap<String, u64>,
     version: u64,
+}
+
+impl State {
+    fn into_snapshot(mut self) -> Value {
+        let mut result = json!(debug::Snapshot::new(&self.values));
+        self.versions
+            .retain(|name, _| result["variables"].get(name).is_some());
+        result["versions"] = json!(self.versions);
+        result["version"] = json!(self.version);
+        result
+    }
 }
 
 #[derive(Default)]
@@ -449,14 +460,49 @@ impl Shared {
     }
 
     fn snapshot(&self) -> Result<Value, String> {
-        let (version, values, mut versions) = {
-            let state = self.state.lock().map_err(|_| BUSY)?;
-            (state.version, state.values.clone(), state.versions.clone())
+        let state = self.state.lock().map_err(|_| BUSY)?.clone();
+        Ok(state.into_snapshot())
+    }
+
+    pub(crate) fn rename_with(
+        &self,
+        rename: &Value,
+        save_library: impl FnOnce() -> Result<Value, String>,
+    ) -> Result<Value, String> {
+        let from = rename["from"].as_str().ok_or("请填写原变量名。")?;
+        let to = rename["to"].as_str().ok_or("请填写新变量名。")?;
+        check_name(from)?;
+        check_name(to)?;
+        if from == to {
+            return Err("新旧变量名相同。".into());
+        }
+        let expected = match rename.get("expectedVersion") {
+            Some(Value::Null) => None,
+            Some(v) if v.is_u64() => v.as_u64(),
+            _ => return Err("请提供共享变量的当前版本。".into()),
         };
-        let mut result = json!(debug::Snapshot::new(&values));
-        versions.retain(|name, _| result["variables"].get(name).is_some());
-        result["versions"] = json!(versions);
-        result["version"] = json!(version);
+        let mut state = self.state.lock().map_err(|_| BUSY)?;
+        if state.versions.get(from).copied() != expected {
+            return Err("共享变量已变化，请重新打开。".into());
+        }
+        if state.values.contains_key(to) {
+            return Err("已存在同名共享变量，请换一个名称。".into());
+        }
+        // Keep the version check and move under one lock. Publish the library
+        // first so a rejected revision or failed write leaves the session intact.
+        let mut result = save_library()?;
+        if let Some(value) = state.values.remove(from) {
+            state.values.insert(to.to_owned(), value);
+            state.versions.remove(from);
+            state.version += 1;
+            let version = state.version;
+            state.versions.insert(to.to_owned(), version);
+            self.changed.notify_all();
+        }
+        result["sharedVersion"] = json!(state.versions.get(to));
+        let snapshot = state.clone();
+        drop(state);
+        result["shared"] = snapshot.into_snapshot();
         Ok(result)
     }
 
@@ -468,6 +514,10 @@ impl Shared {
     }
 
     pub fn handle(&self, params: &Value) -> Result<Value, String> {
+        if params["op"] == "versions" {
+            let state = self.state.lock().map_err(|_| BUSY)?;
+            return Ok(json!({"versions":state.versions}));
+        }
         if params["op"] != "list" {
             let name = params["name"].as_str().ok_or("请填写变量名。")?;
             check_name(name)?;
@@ -618,6 +668,71 @@ mod tests {
             "expectedVersion":restored["versions"]["a"]}))
             .unwrap();
         assert_eq!(changed["variables"]["a"], "5");
+    }
+
+    #[test]
+    fn rename_moves_the_full_value_even_when_the_preview_omits_the_name() {
+        let store = Shared::default();
+        let value = json!({"data":"字".repeat(5000),"number":u64::MAX});
+        for name in (0..16).map(|i| i.to_string()).chain(["旧".to_owned()]) {
+            store
+                .handle(&json!({"op":"set","name":name,"value":value}))
+                .unwrap();
+        }
+        let snapshot = store.snapshot().unwrap();
+        assert_eq!(snapshot["truncated"], true);
+        assert!(snapshot["versions"].get("旧").is_none());
+        let all = store.handle(&json!({"op":"versions"})).unwrap();
+        assert_eq!(all.as_object().unwrap().len(), 1);
+        assert_eq!(all["versions"]["旧"], 17);
+        let rename = json!({"from":"旧","to":"新","expectedVersion":17});
+        let result = store.rename_with(&rename, || Ok(json!({}))).unwrap();
+        assert_eq!(result["sharedVersion"], 18);
+        assert_eq!(result["shared"], store.snapshot().unwrap());
+        assert!(result["shared"]["versions"].get("新").is_none());
+        assert_eq!(
+            store.load(&["旧".into(), "新".into()]).unwrap(),
+            json!({"新":value})
+        );
+        let all = store.handle(&json!({"op":"versions"})).unwrap();
+        assert_eq!(all["versions"]["新"], 18);
+        assert!(all["versions"].get("旧").is_none());
+    }
+
+    #[test]
+    fn rename_checks_both_names_and_the_exact_version_before_saving() {
+        let store = Shared::default();
+        let initial = store
+            .handle(&json!({"op":"set","name":"a","value":null}))
+            .unwrap();
+        for rename in [
+            json!({"from":"a","to":"a","expectedVersion":1}),
+            json!({"from":"a","to":"a.b","expectedVersion":1}),
+            json!({"from":" b","to":"b","expectedVersion":null}),
+            json!({"from":"b","to":"a","expectedVersion":null}),
+            json!({"from":"b","to":"c"}),
+            json!({"from":"b","to":"c","expectedVersion":"1"}),
+            json!({"from":"b","to":"c","expectedVersion":1}),
+            json!({"from":"a","to":"b","expectedVersion":null}),
+            json!({"from":"a","to":"b","expectedVersion":2}),
+        ] {
+            assert!(
+                store
+                    .rename_with(&rename, || panic!("unexpected save"))
+                    .is_err()
+            );
+        }
+        let rename = json!({"from":"a","to":"b","expectedVersion":1});
+        assert_eq!(
+            store
+                .rename_with(&rename, || Err("write failed".into()))
+                .unwrap_err(),
+            "write failed"
+        );
+        assert_eq!(store.snapshot().unwrap(), initial);
+        let result = store.rename_with(&rename, || Ok(json!({}))).unwrap();
+        assert_eq!(result["shared"]["variables"], json!({"b":"null"}));
+        assert_eq!(result["sharedVersion"], 2);
     }
 
     #[test]

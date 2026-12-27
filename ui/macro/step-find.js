@@ -72,10 +72,11 @@ export function libraryIndex(items,label){
   }
 }
 
-export function stepFinder({role,host,expose,label,dismissOverlay}){
+export function stepFinder({role,host,expose,label,dismissOverlay,replace}){
   const field=role('step-find'),bar=field.closest('.mc-find'),count=role('step-find-count')
   const prev=role('step-find-prev'),next=role('step-find-next')
   let active,targets,search,prior,marked,hits=[],position=-1
+  const controls=replace('step',field,()=>({ownerId:active?.id,stepId:hits[position]}))
   function paint(jump){
     if(marked)delete marked.dataset.findCurrent
     marked=null
@@ -103,10 +104,11 @@ export function stepFinder({role,host,expose,label,dismissOverlay}){
     paint(true)
     field.focus()
   }
-  function open(){
+  function open(expand=false){
     dismissOverlay()
     if(!bar.contains(document.activeElement))prior=document.activeElement
     bar.hidden=false
+    if(expand)controls.show()
     field.focus()
     field.select()
     paint(true)
@@ -119,6 +121,7 @@ export function stepFinder({role,host,expose,label,dismissOverlay}){
     }
     prior=search=undefined
     bar.hidden=true
+    controls.reset()
     field.value=''
     update(false)
   }
@@ -134,9 +137,10 @@ export function stepFinder({role,host,expose,label,dismissOverlay}){
   }
   function key(e,running){
     if(e.defaultPrevented||e.isComposing||e.target.closest?.('#journal,[role=dialog]'))return false
-    if((e.ctrlKey||e.metaKey)&&!e.altKey&&!e.shiftKey&&e.key.toLowerCase()==='f'){
+    const key=e.key.toLowerCase()
+    if((e.ctrlKey||e.metaKey)&&!e.altKey&&!e.shiftKey&&(key==='f'||key==='h')){
       e.preventDefault()
-      open()
+      open(key==='h')
       return true
     }
     if(bar.hidden)return false
