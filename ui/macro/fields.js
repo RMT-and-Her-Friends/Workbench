@@ -25,6 +25,31 @@ const selectable = enumeration => Array.isArray(enumeration) &&
   enumeration.every(v => v === null || typeof v !== 'object')
 const has = (object, key) => Object.hasOwn(object, key)
 const own = (object, key) => has(object, key) ? object[key] : undefined
+
+export const numberIssue = '数字超出安全范围，若是编号可用双引号保存为文本。'
+const unsafe = n => !Number.isFinite(n) || Number.isInteger(n) && !Number.isSafeInteger(n)
+
+// Check every JSON number before the parsed result reaches a saved step.
+// Only literal fields accept non-JSON text as a string.
+export function parseLiteral(text, mode='literal') {
+  if (mode === 'number') {
+    if (!text.trim()) return {value:undefined}
+    if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(text.trim())) return {error:'请输入有效数字'}
+    const value = Number(text)
+    return unsafe(value) ? {error:'数字超出安全范围'} : {value}
+  }
+  try {
+    let invalid = false
+    const value = JSON.parse(text,(_,v) => {
+      if (typeof v === 'number' && unsafe(v)) invalid = true
+      return v
+    })
+    return invalid ? {error:numberIssue} : {value}
+  } catch {
+    return mode === 'json' ? {error:'请输入有效 JSON'} : {value:text}
+  }
+}
+
 const systemWindow = (spec, key) => key === 'window_id' && ['desktop','input','vision','ocr'].includes(spec.group)
 const inputWindow = (spec,key) => key === 'window_id' && spec.group === 'input' && spec.plugin === 'rmt-input'
 const background = (spec,args) => (args.mode ?? spec.parameters.properties.mode?.default) === 'background'
@@ -114,7 +139,11 @@ export function validateArgs(step, spec) {
   const fields = properties(spec)
   const args = step.args
   if (!record(args)) return '参数需要是 JSON 对象'
-  if (step.drafts && Object.keys(step.drafts).length) return '请修正参数中的 JSON 格式'
+  for (const [key,text] of Object.entries(step.drafts ?? {})) {
+    const type = fields.find(field => field.key === key)?.rule.type
+    const mode = type === 'integer' || type === 'number' ? 'number' : 'json'
+    return parseLiteral(text,mode).error || '请修正参数中的 JSON 格式'
+  }
   for (const {key,rule,required,windowTitle} of fields) {
     const needed = inputWindow(spec,key) ? background(spec,args) : required
     const error = fieldProblem(spec,key,own(args,key),rule,needed,windowTitle)
@@ -200,11 +229,12 @@ export function fields(step, spec, onChange, pickers={}) {
     const field = h('div','mf-field',heading,row,feedback)
     if (!pickers.noBindings && !whole && !has(rule,'const')) field.append(toggle)
     grid.append(field)
-    let bound = binding(own(args,key))
+    let bound = !drafts.has(key) && binding(own(args,key))
     let fixed = bound ? undefined : own(args,key)
     let reference = bound ? args[key].$var : ''
     const choices = selectable(rule.enum) ? rule.enum : null
     const complex = !choices && !['string','number','integer','boolean'].includes(rule.type)
+    const numeric = rule.type === 'number' || rule.type === 'integer'
     const long = rule.type === 'string' && ['content','old_text','new_text','command'].includes(key)
     field.classList.toggle('mf-wide',whole || complex || long || photo || pickTitle || key === 'path')
 
@@ -265,13 +295,9 @@ export function fields(step, spec, onChange, pickers={}) {
         control.placeholder = jsonHint(rule)
         control.value = drafts.get(key) ?? JSON.stringify(initial,null,2) ?? ''
       } else {
-        control.value = windowTitle ? initial?.$window ?? '' : initial ?? ''
-        if (rule.type === 'number' || rule.type === 'integer') {
-          control.type = 'number'
-          control.step = rule.type === 'integer' ? '1' : 'any'
-          if (Number.isFinite(rule.minimum)) control.min = rule.minimum
-          if (Number.isFinite(rule.maximum)) control.max = rule.maximum
-        }
+        control.value = windowTitle ? initial?.$window ?? '' : drafts.get(key) ?? initial ?? ''
+        // A number input silently clears overflow (e.g. 1e309) before oninput.
+        if (numeric) control.inputMode = 'decimal'
         if (long) control.rows = 2
         const placeholder = windowTitle ? '输入完整窗口标题，运行时定位'
           : pickTitle ? '输入窗口标题，按原文传给插件'
@@ -306,7 +332,8 @@ export function fields(step, spec, onChange, pickers={}) {
         }
         refreshWindow()
       } else {
-        check(initial,drafts.has(key) ? '请输入有效 JSON' : '',initial !== undefined || drafts.has(key))
+        const error = drafts.has(key) ? parseLiteral(control.value,numeric?'number':'json').error || '请输入有效的 JSON 对象' : ''
+        check(initial,error,initial !== undefined || drafts.has(key))
       }
       if (control.tagName === 'SELECT') return
       control.oninput = () => {
@@ -316,18 +343,16 @@ export function fields(step, spec, onChange, pickers={}) {
         if (bound) {
           reference = text.trim()
           value = {$var:reference}
-        } else if (complex) {
-          try {
-            value = text.trim() ? JSON.parse(text) : whole ? {} : undefined
-            if (whole && !record(value)) throw new Error()
-          } catch {
+        } else if (complex || numeric) {
+          const parsed = text.trim() ? parseLiteral(text,numeric?'number':'json') : {value:whole ? {} : undefined}
+          value = parsed.value
+          if (parsed.error || whole && !record(value)) {
             drafts.set(key,text)
-            check(undefined,whole ? '请输入有效的 JSON 对象' : '请输入有效 JSON')
+            check(undefined,parsed.error || '请输入有效的 JSON 对象')
             changed()
             return
           }
         } else if (windowTitle) value = text.trim() ? {$window:text} : undefined
-        else if (control.type === 'number') value = text ? control.valueAsNumber : undefined
         else value = text || required ? text : undefined
         if (!bound) fixed = value
         put(value)

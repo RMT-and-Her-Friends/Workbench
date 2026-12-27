@@ -190,7 +190,20 @@ try {
   await fill('composer', first)
   await click('send')
   await wait('unconfigured send opens settings', `!!${controls('base')}`)
-  await app.main.eval(`document.querySelector('#settings[open] footer [data-dismiss]').click(); true`)
+  // Reopen before the queued close event runs. It must not clear the new key.
+  assert.equal(await app.main.eval(`new Promise(resolve=>{
+    const dialog=document.querySelector('#settings[open]')
+    dialog.addEventListener('close',()=>queueMicrotask(()=>resolve(dialog.open && ${field('key')}.value==='new-test-input')),{once:true})
+    dialog.querySelector('footer [data-dismiss]').click()
+    ${field('settings')}.click()
+    ${field('key')}.value='new-test-input'
+    ${field('key')}.dispatchEvent(new Event('input'))
+  })`),true)
+  await app.main.eval(`new Promise(resolve=>{
+    const dialog=document.querySelector('#settings[open]')
+    dialog.addEventListener('close',()=>resolve(true),{once:true})
+    dialog.querySelector('footer [data-dismiss]').click()
+  })`)
   await wait('cancel returns to draft', `!${visible('save-settings')}.length`)
   assert.equal(await app.main.eval(`${field('composer')}.value`), first)
   assert.equal(await app.main.eval(`${visible('message')}.length`), 0, 'unconfigured draft must not become a message')

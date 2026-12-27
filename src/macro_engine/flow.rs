@@ -61,6 +61,7 @@ impl Flow {
         }
         if let Some(probe) = self.probe.as_deref_mut() {
             if probe.disabled
+                || probe.failure.is_some()
                 || !probe.drafts.is_empty()
                 || !ids.insert(probe.id.clone())
                 || probe.id.trim().is_empty()
@@ -110,10 +111,10 @@ impl Flow {
         run: &mut Run<'_>,
         args: Result<Map<String, Value>, String>,
         report: &dyn Fn(Value) -> bool,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, super::Fault> {
         let condition = self.condition.as_ref().ok_or("缺少检测条件。")?;
         let call = self.probe_call()?;
-        let value = run.tool(call, args, report)?;
+        let value = run.tool(call, args, 0, None, report)?;
         let matched = condition.matches(&value).inspect_err(|message| {
             let _ = Step::new(run.seq, 1, &call.raw_name, report).show("error", message);
         })?;
@@ -128,8 +129,8 @@ impl Flow {
         children: &super::calls::Children,
         variables: &mut Variables,
         mut debug: Option<&mut super::debug::Clock>,
-        dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, String>,
-    ) -> Result<Control, String> {
+        dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, super::Fault>,
+    ) -> Result<Control, super::Fault> {
         let args = self.call.resolve(variables);
         node.clear_shared(variables);
         let mut context = json!({"state":null,"previous":null,"result":null});
@@ -187,17 +188,16 @@ impl Flow {
                     if !self.item_as.is_empty() {
                         local.insert(self.item_as.clone(), value);
                     }
-                    let control = walk(body, children, &mut local, debug.as_deref_mut(), dispatch)?;
-                    if control == Control::Next
+                    let control = walk(body, children, &mut local, debug.as_deref_mut(), dispatch);
+                    if matches!(control, Ok(Control::Next))
                         && let Some(path) = self.feedback.get(&branch).filter(|s| !s.is_empty())
                     {
                         node.load_shared(&mut local, dispatch)?;
                         prepared = lookup(&local, path).map(|v| context["result"] = v.clone());
                     }
                     // Only explicitly macro-scoped writes escape this turn.
-                    variables.retain(|k, _| !k.starts_with("宏."));
-                    variables.extend(local.into_iter().filter(|(k, _)| k.starts_with("宏.")));
-                    match control {
+                    super::failure::merge_macro(variables, local);
+                    match control? {
                         Control::Break if self.is_loop => {
                             if !self.call.save_as.is_empty() {
                                 variables.insert(self.call.save_as.clone(), Arc::new(Value::Null));
@@ -232,9 +232,9 @@ impl Flow {
         run: &mut Run<'_>,
         args: Result<Map<String, Value>, String>,
         report: &dyn Fn(Value) -> bool,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, super::Fault> {
         let slot = self.call.slot;
-        let reply = run.call(slot, args, None, &|event| {
+        let reply = run.call(slot, args, None, 0, None, &|event| {
             event["step"]["state"] == "success" || report(event)
         })?;
         let spec = &run.entries[slot].spec;
@@ -248,7 +248,7 @@ impl Flow {
             Ok(text) => text,
             Err(message) => {
                 step.show("error", &message)?;
-                return Err(message);
+                return Err(message.into());
             }
         };
         step.show("success", &label)?;

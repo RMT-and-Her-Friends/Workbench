@@ -2,13 +2,18 @@
 //! macro engine or agent share it. Entries do not keep retired services alive.
 use super::{CHANGED, Server, State};
 use crate::plugins::{Instance, ServicePolicy};
+use rmcp::{
+    RoleClient,
+    service::{RxJsonRpcMessage, TxJsonRpcMessage},
+    transport::{TokioChildProcess, Transport},
+};
 use rmt_workbench::storage;
 use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
 };
-use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, watch};
 
 pub(super) struct Endpoint {
     pub sync: tokio::sync::Mutex<()>,
@@ -107,8 +112,83 @@ impl Monitor {
     }
 }
 
-// The RMCP handler stays alive until transport shutdown. Keep the private
-// directory with that handler, not with a single request or caller.
+// Keep these resources with the transport. A service can report cancellation
+// while the child is still exiting, and an old snapshot may outlive the child.
+struct Child {
+    transport: TokioChildProcess,
+    _data: InstanceData,
+    slot: Option<OwnedSemaphorePermit>,
+    closing: watch::Receiver<bool>,
+}
+
+pub(super) struct ManagedChild(Option<Child>);
+
+impl ManagedChild {
+    pub fn new(
+        transport: TokioChildProcess,
+        data: InstanceData,
+        slot: Option<OwnedSemaphorePermit>,
+        closing: watch::Receiver<bool>,
+    ) -> Self {
+        Self(Some(Child {
+            transport,
+            _data: data,
+            slot,
+            closing,
+        }))
+    }
+}
+
+impl Transport<RoleClient> for ManagedChild {
+    type Error = std::io::Error;
+
+    fn send(
+        &mut self,
+        item: TxJsonRpcMessage<RoleClient>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        self.0.as_mut().unwrap().transport.send(item)
+    }
+
+    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleClient>> {
+        let child = self.0.as_mut()?;
+        tokio::select! {
+            biased;
+            _ = child.closing.wait_for(|closing| *closing) => None,
+            message = child.transport.receive() => message,
+        }
+    }
+
+    async fn close(&mut self) -> std::io::Result<()> {
+        if let Some(child) = &mut self.0 {
+            child.transport.graceful_shutdown().await?;
+            self.0.take();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        // A cancelled handshake or failed close skips normal shutdown. Await
+        // the process tree even here, and fail closed if exit can't be proven.
+        if let Some(child) = self.0.take() {
+            tokio::spawn(async move {
+                if let Some(mut process) = child.transport.into_inner() {
+                    let _ = process.start_kill();
+                    if process.wait().await.is_err()
+                        && let Some(slot) = &child.slot
+                    {
+                        slot.semaphore().close();
+                    }
+                }
+                drop(child._data);
+                drop(child.slot);
+                drop(child.closing);
+            });
+        }
+    }
+}
+
 pub(super) struct InstanceData {
     pub id: String,
     pub dir: PathBuf,

@@ -5,8 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::Win32::{
-    Foundation::POINT,
-    Graphics::Gdi::{ClientToScreen, ScreenToClient},
+    Foundation::{POINT, RECT},
     UI::WindowsAndMessaging::*,
 };
 
@@ -192,26 +191,63 @@ fn cursor() -> Result<POINT, String> {
     Ok(p)
 }
 
+// with_target runs per-monitor DPI aware. Use the physical client rectangle
+// for both directions: mapping individual points through a DPI-virtualized
+// window can round two adjacent screen pixels to the same client point.
+struct ClientPixels(RECT);
+
+impl ClientPixels {
+    fn read(t: &Target) -> Result<Self, String> {
+        let mut info = WINDOWINFO {
+            cbSize: size_of::<WINDOWINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetWindowInfo(t.hwnd(), &mut info) }.map_err(|_| BAD_POINT)?;
+        Ok(Self(info.rcClient))
+    }
+
+    fn contains(&self, p: POINT) -> bool {
+        (self.0.left..self.0.right).contains(&p.x) && (self.0.top..self.0.bottom).contains(&p.y)
+    }
+
+    fn to_client(&self, p: POINT) -> Result<POINT, String> {
+        if !self.contains(p) {
+            return Err(BAD_POINT.into());
+        }
+        Ok(POINT {
+            x: p.x.checked_sub(self.0.left).ok_or(BAD_POINT)?,
+            y: p.y.checked_sub(self.0.top).ok_or(BAD_POINT)?,
+        })
+    }
+
+    fn to_screen(&self, p: POINT) -> Result<POINT, String> {
+        let dest = POINT {
+            x: self.0.left.checked_add(p.x).ok_or(BAD_POINT)?,
+            y: self.0.top.checked_add(p.y).ok_or(BAD_POINT)?,
+        };
+        if !self.contains(dest) {
+            return Err(BAD_POINT.into());
+        }
+        Ok(dest)
+    }
+}
+
 fn client_cursor(t: &Target) -> Result<POINT, String> {
-    let mut p = cursor()?;
-    if !t.owns_child(unsafe { WindowFromPoint(p) })
-        || !unsafe { ScreenToClient(t.hwnd(), &mut p) }.as_bool()
-        || !t.contains(p.x, p.y)
-    {
+    let pos = cursor()?;
+    let p = ClientPixels::read(t)?.to_client(pos)?;
+    if !t.owns_child(unsafe { WindowFromPoint(pos) }) || !t.contains(p.x, p.y) {
         return Err(BAD_POINT.into());
     }
     Ok(p)
 }
 
-fn screen(t: &Target, mut p: POINT) -> Result<POINT, String> {
+fn screen(t: &Target, p: POINT) -> Result<POINT, String> {
     t.check_size()?;
-    if !t.contains(p.x, p.y)
-        || !unsafe { ClientToScreen(t.hwnd(), &mut p) }.as_bool()
-        || !t.owns_child(unsafe { WindowFromPoint(p) })
-    {
+    let dest = ClientPixels::read(t)?.to_screen(p)?;
+    if !t.contains(p.x, p.y) || !t.owns_child(unsafe { WindowFromPoint(dest) }) {
         return Err(BAD_POINT.into());
     }
-    Ok(p)
+    Ok(dest)
 }
 
 fn active(t: &Target, cancelled: &AtomicBool) -> Result<(), String> {
@@ -511,6 +547,74 @@ mod tests {
         cell::{Cell, RefCell},
         rc::Rc,
     };
+
+    #[test]
+    fn physical_pixels_round_trip_without_hiding_one_pixel_motion() {
+        // At 125% the fixture's cursor at (720, 441) used to map back to
+        // (720, 440) on the first frame of the next relative move.
+        for dpi in [96, 120, 144, 168, 192] {
+            let scale = |n| (n * dpi + 48) / 96;
+            for left in [660, -980] {
+                let pixels = ClientPixels(RECT {
+                    left,
+                    top: 392,
+                    right: left + scale(320),
+                    bottom: 392 + scale(180),
+                });
+                for offset in 0..8 {
+                    let x = scale(48) + offset;
+                    let y = scale(39) + offset;
+                    let client = POINT { x, y };
+                    let pos = POINT {
+                        x: left + x,
+                        y: 392 + y,
+                    };
+                    assert_eq!(pixels.to_screen(client).unwrap(), pos);
+                    assert_eq!(pixels.to_client(pos).unwrap(), client);
+                    for adjacent in [
+                        POINT {
+                            x: pos.x + 1,
+                            ..pos
+                        },
+                        POINT {
+                            y: pos.y - 1,
+                            ..pos
+                        },
+                    ] {
+                        assert_ne!(pixels.to_client(adjacent).unwrap(), client);
+                    }
+                    let dest = pixels.to_screen(POINT { x: x + 4, y: y + 3 }).unwrap();
+                    assert_eq!((dest.x - pos.x, dest.y - pos.y), (4, 3));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn physical_client_bounds_exclude_edges_and_overflow() {
+        let pixels = ClientPixels(RECT {
+            left: -8,
+            top: 10,
+            right: 2,
+            bottom: 30,
+        });
+        for (x, y) in [(0, 0), (9, 19)] {
+            let p = POINT { x, y };
+            assert_eq!(pixels.to_client(pixels.to_screen(p).unwrap()).unwrap(), p);
+        }
+        for (x, y) in [(-1, 0), (0, -1), (10, 0), (0, 20)] {
+            assert!(pixels.to_screen(POINT { x, y }).is_err());
+            assert!(
+                pixels
+                    .to_client(POINT {
+                        x: x - 8,
+                        y: y + 10
+                    })
+                    .is_err()
+            );
+        }
+        assert!(pixels.to_screen(POINT { x: 0, y: i32::MAX }).is_err());
+    }
 
     #[test]
     fn cancellation_and_short_writes_release_only_owned_keys_on_the_same_backend() {

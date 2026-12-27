@@ -7,7 +7,7 @@ use super::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -98,7 +98,7 @@ impl Action {
     pub(super) fn shared_inputs(&self) -> Vec<String> {
         let mut names = HashSet::new();
         match self {
-            Action::Break | Action::Continue => {}
+            Action::Break | Action::Continue | Action::Try(_) => {}
             Action::Return { value } => collect(value, &mut names),
             Action::Task(task) => collect(&task.task_id, &mut names),
             Action::Call(call) => call.args.values().for_each(|v| collect(v, &mut names)),
@@ -137,8 +137,8 @@ impl Node {
     pub(super) fn load_shared(
         &self,
         vars: &mut Variables,
-        dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, String>,
-    ) -> Result<(), String> {
+        dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, super::Fault>,
+    ) -> Result<(), super::Fault> {
         if self.shared_inputs.is_empty() {
             return Ok(());
         }
@@ -297,8 +297,8 @@ impl Variable {
         &self,
         node: &Node,
         vars: &mut Variables,
-        dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, String>,
-    ) -> Result<(), String> {
+        dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, super::Fault>,
+    ) -> Result<(), super::Fault> {
         let args = self.operands(&|path| lookup(vars, path).map(|v| Some(v.clone())));
         let mut details = None;
         let data = args.and_then(|mut args| {
@@ -366,6 +366,7 @@ impl Variable {
 #[derive(Default)]
 struct State {
     values: Variables,
+    versions: HashMap<String, u64>,
     version: u64,
 }
 
@@ -389,6 +390,12 @@ impl Shared {
         let (result, changed) = apply(&mut state.values, key, op, args)?;
         if changed {
             state.version += 1;
+            if op == Op::Delete {
+                state.versions.remove(key);
+            } else {
+                // A recreated name must not reuse the deleted value's version.
+                state.versions.insert(key.to_owned(), state.version);
+            }
             self.dirty.store(true, Ordering::Release);
             self.changed.notify_all();
         }
@@ -442,11 +449,13 @@ impl Shared {
     }
 
     fn snapshot(&self) -> Result<Value, String> {
-        let (version, values) = {
+        let (version, values, mut versions) = {
             let state = self.state.lock().map_err(|_| BUSY)?;
-            (state.version, state.values.clone())
+            (state.version, state.values.clone(), state.versions.clone())
         };
         let mut result = json!(debug::Snapshot::new(&values));
+        versions.retain(|name, _| result["variables"].get(name).is_some());
+        result["versions"] = json!(versions);
         result["version"] = json!(version);
         Ok(result)
     }
@@ -470,15 +479,12 @@ impl Shared {
             let mut state = self.state.lock().map_err(|_| BUSY)?;
             // Compare inside the critical section, including the time between
             // opening an editor and submitting it while another macro runs.
-            if params["create"] == true && state.values.contains_key(name) {
-                return Err("已存在同名共享变量，请直接修改。".into());
-            }
-            if let Some(previous) = params["previous"].as_str()
-                && !state
-                    .values
-                    .get(name)
-                    .is_some_and(|v| debug::preview(v.as_ref()) == previous)
-            {
+            let current = state.versions.get(name).copied();
+            if op == Op::Set && params.get("expectedVersion").is_none() {
+                if current.is_some() {
+                    return Err("已存在同名共享变量，请直接修改。".into());
+                }
+            } else if current.is_none() || current != params["expectedVersion"].as_u64() {
                 return Err("共享变量已变化，请重新打开。".into());
             }
             self.change(
@@ -553,7 +559,7 @@ mod tests {
         assert_eq!(store.load(&["hits".into()]).unwrap()["hits"], 1000);
         assert!(
             store
-                .handle(&json!({"op":"delete","name":"hits","previous":"999"}))
+                .handle(&json!({"op":"delete","name":"hits","expectedVersion":999}))
                 .is_err()
         );
         assert!(
@@ -563,6 +569,55 @@ mod tests {
         );
         assert_eq!(store.update().unwrap()["variables"]["hits"], "1000");
         assert!(store.update().is_none());
+    }
+
+    #[test]
+    fn manual_edits_guard_the_exact_shared_write_even_when_previews_match() {
+        let store = Arc::new(Shared::default());
+        let prefix = "x".repeat(5000);
+        let first = store
+            .handle(&json!({"op":"set","name":"a","value":format!("{prefix}old")}))
+            .unwrap();
+        let old = &first["versions"]["a"];
+        let delete = json!({"op":"delete","name":"a","expectedVersion":old});
+        let edit = json!({"op":"set","name":"a","expectedVersion":old,"value":5});
+        let value = json!(format!("{prefix}new"));
+        run(
+            &store,
+            json!([action("write", "shared", "a", "set", value.clone())]),
+        )
+        .unwrap();
+        let second = store.update().unwrap();
+        assert_eq!(first["variables"], second["variables"]);
+        assert_ne!(old, &second["versions"]["a"]);
+        assert!(store.handle(&delete).is_err());
+        assert!(store.handle(&edit).is_err());
+        assert!(store.handle(&json!({"op":"delete","name":"a"})).is_err());
+        assert!(
+            store
+                .handle(&json!({"op":"set","name":"a","value":5}))
+                .is_err()
+        );
+        assert_eq!(store.load(&["a".into()]).unwrap()["a"], value);
+
+        store
+            .handle(&json!({"op":"set","name":"b","value":0}))
+            .unwrap();
+        let remove = json!({"op":"delete","name":"a","expectedVersion":second["versions"]["a"]});
+        assert!(
+            store.handle(&remove).unwrap()["versions"]
+                .get("a")
+                .is_none()
+        );
+        let restored = store
+            .handle(&json!({"op":"set","name":"a","value":value}))
+            .unwrap();
+        assert!(store.handle(&remove).is_err());
+        let changed = store
+            .handle(&json!({"op":"set","name":"a","value":5,
+            "expectedVersion":restored["versions"]["a"]}))
+            .unwrap();
+        assert_eq!(changed["variables"]["a"], "5");
     }
 
     #[test]
@@ -613,9 +668,11 @@ mod tests {
             (json!(u64::MAX), json!(1)),
             (json!(1), json!("2")),
         ] {
-            store
-                .handle(&json!({"op":"set","name":"n","value":before}))
-                .unwrap();
+            run(
+                &store,
+                json!([action("init", "shared", "n", "set", before.clone())]),
+            )
+            .unwrap();
             assert!(run(&store, json!([action("a", "shared", "n", "add", delta)])).is_err());
             assert_eq!(store.load(&["n".into()]).unwrap()["n"], before);
         }

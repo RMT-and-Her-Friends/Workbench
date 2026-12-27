@@ -48,6 +48,7 @@ pub mod shell {
             "/ui/macro/triggers.js" => Some(include_bytes!("../ui/macro/triggers.js")),
             "/ui/macro/triggers.css" => Some(include_bytes!("../ui/macro/triggers.css")),
             "/ui/macro/steps.js" => Some(include_bytes!("../ui/macro/steps.js")),
+            "/ui/macro/failure.js" => Some(include_bytes!("../ui/macro/failure.js")),
             "/ui/macro/variables.js" => Some(include_bytes!("../ui/macro/variables.js")),
             "/ui/macro/sidebar.js" => Some(include_bytes!("../ui/macro/sidebar.js")),
             "/ui/macro/fields.js" => Some(include_bytes!("../ui/macro/fields.js")),

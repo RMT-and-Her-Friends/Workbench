@@ -105,7 +105,11 @@ fn start(tool: Entry, args: Value) -> (Arc<AtomicBool>, Reply) {
 }
 
 fn queued(tool: Entry) -> (Arc<AtomicBool>, Reply) {
-    let pending = start(tool, json!({}));
+    queued_with(tool, json!({}))
+}
+
+fn queued_with(tool: Entry, args: Value) -> (Arc<AtomicBool>, Reply) {
+    let pending = start(tool, args);
     assert_eq!(
         pending.1.recv_timeout(Duration::from_millis(150)),
         Err(RecvTimeoutError::Timeout)
@@ -195,9 +199,14 @@ fn cancelling_an_active_exclusive_call_retires_the_unresponsive_connection() {
     let owner = run(&registry);
     let first = call(&owner[0]);
     let data = Path::new(first["identity"]["data"].as_str().unwrap());
+    let dir = Path::new(first["identity"]["dir"].as_str().unwrap());
+    fs::write(dir.join("delay-close"), "").unwrap();
     let (cancel, busy) = start(owner[0].clone(), json!({"hold":1}));
     until(|| data.join("entered-1").exists());
-    let (_, next) = queued(run(&registry)[0].clone());
+    let (_, next) = queued_with(
+        run(&registry)[0].clone(),
+        json!({"checkPid":first["identity"]["pid"]}),
+    );
     cancel.store(true, Ordering::Release);
     assert!(
         busy.recv_timeout(LIMIT)
@@ -208,7 +217,72 @@ fn cancelling_an_active_exclusive_call_retires_the_unresponsive_connection() {
     drop(owner);
     let new = next.recv_timeout(LIMIT).unwrap().unwrap();
     assert_ne!(first["identity"]["instance"], new["identity"]["instance"]);
-    until(|| !Path::new(first["identity"]["dir"].as_str().unwrap()).exists());
+    assert_eq!(new["exited"], true, "exclusive processes overlapped");
+    assert!(!dir.exists());
+}
+
+#[test]
+fn shutdown_waits_for_owned_directories_and_preserves_other_sessions() {
+    let (home, registry) = fixture(json!({"instance":"isolated"}));
+    let entries = run(&registry);
+    let first = call(&entries[0])["identity"].clone();
+    let dir = Path::new(first["dir"].as_str().unwrap());
+    let data = Path::new(first["data"].as_str().unwrap());
+    let id = first["instance"].as_str().unwrap();
+    fs::write(dir.join("delay-close"), "").unwrap();
+    let runtime = home.0.join("runtime");
+    let foreign = runtime.join("another-session");
+    fs::create_dir(&foreign).unwrap();
+    registry.shutdown();
+    assert!(data.join(format!("cleaned-{id}")).exists());
+    assert!(foreign.is_dir());
+    assert_eq!(fs::read_dir(runtime).unwrap().count(), 1);
+    assert!((entries[0].invoke)(Default::default(), &AtomicBool::new(false)).is_err());
+}
+
+#[test]
+fn cancelled_refresh_leaves_changes_pending_for_the_background_refresh() {
+    let (_home, registry) = fixture(json!({"instance":"shared"}));
+    let entries = run(&registry);
+    let first = call(&entries[0]);
+    let data = Path::new(first["identity"]["data"].as_str().unwrap());
+    let server = registry
+        .active
+        .lock()
+        .unwrap()
+        .servers
+        .iter()
+        .find(|s| s.plugin == "probe")
+        .unwrap()
+        .clone();
+    fs::write(data.join("changed"), "").unwrap();
+    fs::write(data.join("hold-list"), "").unwrap();
+    // Split the observer's change and wake so a normal caller deterministically
+    // enters tools/list before the background refresh acquires the lock.
+    let connection = server.state().connection.unwrap();
+    connection
+        .service
+        .service()
+        .changes
+        .fetch_add(1, Ordering::Release);
+    let (cancel, reply) = start(entries[0].clone(), json!({}));
+    until(|| data.join("listing").exists());
+    registry.wake.try_send(()).unwrap();
+    cancel.store(true, Ordering::Release);
+    assert!(
+        reply
+            .recv_timeout(LIMIT)
+            .unwrap()
+            .unwrap_err()
+            .contains("取消")
+    );
+    fs::remove_file(data.join("hold-list")).unwrap();
+    until(|| {
+        run(&registry)
+            .iter()
+            .any(|e| e.spec["rawName"] == "renamed")
+    });
+    assert_eq!(call(&entries[0])["call"], 2);
 }
 
 #[test]

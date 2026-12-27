@@ -8,6 +8,7 @@ use rmt_workbench::{
 };
 use std::{
     borrow::Cow,
+    rc::Rc,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -68,13 +69,16 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
     let worker_proxy = proxy.clone();
     let mut endpoint = owner.listen(proxy.clone())?;
     let (tx, rx) = mpsc::sync_channel::<String>(HOST_QUEUE);
+    let tx = Rc::new(tx);
+    let ipc = Rc::downgrade(&tx);
     let key = rmt_workbench::token().map_err(|e| std::io::Error::other(e.code))?;
     let init = format!(
         "if(window===top && (location.href==='{PAGE}' || location.href==='{WINDOWS_PAGE}'))Object.defineProperty(window,'rmtPost',{{value:msg=>window.ipc.postMessage('{key}'+msg)}})"
     );
-    thread::Builder::new()
+    let worker = thread::Builder::new()
         .name("rmt-ai".into())
         .spawn(move || ai::serve(session, rx, worker_proxy))?;
+    let mut worker = Some((tx, worker));
     let window =
         chrome::frame(geometry.builder(events.available_monitors(), TITLE)).build(&events)?;
     let mut context = WebContext::new(Some(root.join("webview")));
@@ -86,6 +90,7 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
         .with_navigation_handler(|url| url == PAGE || url == WINDOWS_PAGE)
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_ipc_handler(move |request| {
+            let Some(tx) = ipc.upgrade() else { return };
             let body = request.into_body();
             let Some(message) = body.strip_prefix(&key) else {
                 return;
@@ -214,6 +219,12 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
                 #[cfg(windows)]
                 tray.take();
                 endpoint.close();
+                // The event loop exits the process without joining workers.
+                // Disconnect IPC first so the host can stop its MCP services.
+                if let Some((tx, worker)) = worker.take() {
+                    drop(tx);
+                    let _ = worker.join();
+                }
                 *flow = ControlFlow::Exit;
                 return;
             }

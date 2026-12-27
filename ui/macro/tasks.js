@@ -2,11 +2,12 @@ import {h,icon} from '../dom.js'
 import {role,notify} from '../ai/controls.js'
 import {button} from './steps.js'
 
-const labels={running:'运行中',approval:'待确认',paused:'已暂停',stopping:'停止中',success:'已完成',error:'失败',stopped:'已停止'}
+const labels={running:'运行中',checking:'确认运行状态中',approval:'待确认',paused:'已暂停',stopping:'停止中',success:'已完成',error:'失败',stopped:'已停止'}
 const historyLimit=50
 function stateOf(job){
   if(job.stopping)return 'stopping'
   if(job.approval)return 'approval'
+  if(job.checking)return 'checking'
   return job.debug?.state==='paused'?'paused':'running'
 }
 function describe(job){

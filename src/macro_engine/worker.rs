@@ -2,7 +2,7 @@
 //! executable or model credentials are needed by the interpreter.
 use super::calls::{Children, stack_value, visit};
 use super::debug::{Clock, Debugger, Snapshot};
-use super::{Action, Engine, Grants, HashMap, Node, StepData, initial_scope, walk};
+use super::{Action, Control, Engine, Fault, Grants, HashMap, Node, StepData, initial_scope, walk};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
@@ -38,18 +38,20 @@ pub fn serve() -> Result<(), String> {
         receive(&mut input)?;
     let mut scope = initial_scope(parameters);
     let mut clock = debugging.then(Clock::default);
-    walk(
+    let result = walk(
         &nodes,
         &children,
         &mut scope,
         clock.as_mut(),
         &mut |node, data| {
-            send(&mut out, &Some((&node.id, data)))?;
-            receive(&mut input)
+            send(&mut out, &Some((&node.id, data))).map_err(Fault::fatal)?;
+            receive(&mut input).map_err(Fault::fatal)?
         },
-    )?;
+    )
+    .map_err(|error| error.message);
     send(&mut out, &Value::Null)?;
-    if debugging {
+    send(&mut out, &result)?;
+    if debugging && result.is_ok() {
         send(&mut out, &Snapshot::new(&scope))?;
     }
     Ok(())
@@ -174,13 +176,10 @@ impl Engine {
                 // the target from its own checked call node, never from the pipe.
                 let mut scopes = vec![root];
                 while let Some((id, data)) = receive::<Option<(String, StepData)>>(&mut input)? {
-                    if run.returned.is_some() && !matches!(data, StepData::Leave) {
-                        return Err(FAILED.into());
-                    }
                     if cancelled.load(Ordering::Acquire) {
                         return Err("已取消".into());
                     }
-                    if matches!(data, StepData::Leave) {
+                    if matches!(data, StepData::Leave(_)) {
                         scopes.pop().ok_or(FAILED)?;
                     }
                     let by_id = scopes.last_mut().ok_or(FAILED)?;
@@ -199,26 +198,38 @@ impl Engine {
                                 notify(event)
                             },
                         )?;
-                        send(&mut out, &edits)?;
+                        send(&mut out, &Ok::<_, Fault>(edits))?;
                         continue;
                     }
-                    if let (Action::Call(call), StepData::Enter(_)) = (&node.action, &data) {
-                        scopes.push(children.get(call.macro_id.as_str()).ok_or(FAILED)?.clone());
-                    } else if !repeated && !matches!(data, StepData::Load) {
+                    let enter = matches!(data, StepData::Enter(_));
+                    if !repeated && !enter && !matches!(data, StepData::Load | StepData::Handler(_))
+                    {
                         by_id.remove(id.as_str());
                     }
-                    let reply = run.dispatch(node, data)?;
+                    let reply = run.dispatch(node, data);
+                    if let Err(error) = &reply
+                        && error.fatal
+                    {
+                        return Err(error.message.clone());
+                    }
+                    if enter
+                        && reply.is_ok()
+                        && let Action::Call(call) = &node.action
+                    {
+                        scopes.push(children.get(call.macro_id.as_str()).ok_or(FAILED)?.clone());
+                    }
                     send(&mut out, &reply)?;
                 }
                 if !run.stack.is_empty() {
                     return Err(FAILED.into());
                 }
-                if debug.is_some() {
+                let outcome: Result<Control, String> = receive(&mut input)?;
+                if debug.is_some() && outcome.is_ok() {
                     let snapshot: Snapshot = receive(&mut input)?;
                     notify(snapshot.event("", "finished", 0, ""));
                 }
                 let _ = finish.send(());
-                Ok(run.returned.take())
+                outcome.map(Control::returned)
             })();
             drop(finish);
             watcher.join().map_err(|_| FAILED)??;

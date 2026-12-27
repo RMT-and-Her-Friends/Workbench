@@ -16,9 +16,16 @@ createInterface({input: process.stdin}).on('line', async line => {
   if (method === 'initialize') result = {
     protocolVersion: params.protocolVersion, capabilities: {tools: {}}, serverInfo: {name: 'probe', version: '1'}
   }
-  if (method === 'tools/list') result.tools = ['first', 'second'].map(name => ({
-    name, inputSchema: {type: 'object', properties: {hold: {type: 'integer'}, checkPid: {type: 'integer'}, crash: {type:'boolean'}}}
-  }))
+  if (method === 'tools/list') {
+    if (existsSync(join(data, 'hold-list'))) {
+      writeFileSync(join(data, 'listing'), '')
+      while (existsSync(join(data, 'hold-list'))) await delay(10)
+    }
+    const second = existsSync(join(data, 'changed')) ? 'renamed' : 'second'
+    result.tools = ['first', second].map(name => ({
+      name, inputSchema: {type: 'object', properties: {hold: {type: 'integer'}, checkPid: {type: 'integer'}, crash: {type:'boolean'}}}
+    }))
+  }
   if (method === 'tools/call') {
     const call = ++calls
     const {hold, checkPid} = params.arguments ?? {}
@@ -35,4 +42,10 @@ createInterface({input: process.stdin}).on('line', async line => {
     result = {content: [], structuredContent: {identity, call, exited}}
   }
   process.stdout.write(JSON.stringify({jsonrpc: '2.0', id, result}) + '\n')
-}).on('close', () => process.exit())
+}).on('close', async () => {
+  if (existsSync(join(dir, 'delay-close'))) {
+    await delay(1400)
+    writeFileSync(join(data, 'cleaned-' + instance), '')
+  }
+  process.exit()
+})

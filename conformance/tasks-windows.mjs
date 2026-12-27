@@ -1,7 +1,7 @@
 // Isolated WebView and workers. Shared waits keep identical instances alive
 // until explicitly cancelled, independent of UI and process startup speed.
 import assert from 'node:assert/strict'
-import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
+import {mkdir,mkdtemp,readFile,readdir,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import {getTargets,launch,root,setValue} from './windows.mjs'
@@ -21,6 +21,10 @@ const items=[
   macro('calc','计算小计',[done(payload)]),
   macro('batch','批量处理',[spawn('first','任务甲'),spawn('second','任务乙'),spawn('third','任务丙',true),gate]),
   macro('hold','等待放行',[{...gate,breakpoint:true}]),
+  macro('policies','连续授权',[
+    {id:'calc',kind:'tool',plugin:'rmt-basic',server:'basic',rawName:'calculate',args:{expression:'6 * 7'}},
+    {id:'delay',kind:'tool',plugin:'rmt-basic',server:'basic',rawName:'wait',args:{milliseconds:10}}
+  ]),
   macro('ask','并行确认',[ask('one','14 * 3'),ask('two','19 * 2')]),
   macro('tool','计算并返回',[
     {id:'calc',kind:'tool',plugin:'rmt-basic',server:'basic',rawName:'calculate',
@@ -84,8 +88,11 @@ async function prepare(){
   }
   await ui(el(role('macro-save'))+'.click();true')
   await wait(el(role('macro-save'))+'.textContent.includes("已保存")')
-  await app.close()
+  const runtime=path.join(home,'runtime')
+  assert.ok((await readdir(runtime)).length>0)
+  assert.equal((await app.close())?.code,0)
   app=undefined
+  assert.deepEqual(await readdir(runtime),[],'normal shutdown left plugin instance directories')
   const book=JSON.parse(await readFile(library,'utf8'))
   const steps=book.items.find(m=>m.id==='edit').steps
   const [,call,join,query,stop]=steps
@@ -209,6 +216,49 @@ async function handoff(){
   assert.equal((await finished(task.id)).cancelled,true)
   console.log('PASS debug step starts a separate worker, another macro queries and stops it by shared ID')
 }
+async function delayedStart(){
+  await select('hold')
+  // Deliver the protocol's timeout notification before the success reply.
+  // Keep all worker events, status queries and stop requests on the real host.
+  await ui(`window.trace={tasks:[],done:{},ready:[]}
+    const originalReceive=window.rmtReceive
+    window.rmtReceive=msg=>{
+      if(!trace.late&&msg.epoch&&msg.id&&msg.value===null){
+        trace.late=msg
+        originalReceive({id:msg.id,error:{code:'hostTimeout'}})
+        return
+      }
+      if(trace.late&&msg.id&&msg.value===true)trace.live=true
+      originalReceive(msg)
+    };true`)
+  await click(role('macro-run'))
+  await wait('trace.live&&trace.ready.length===1')
+  const id=await ui('window.rmtReceive=originalReceive;originalReceive(trace.late);trace.ready[0]')
+  await click(role('new-chat'))
+  await wait("!document.body.classList.contains('macro-mode')")
+  await ui("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));true")
+  await click(role('macro-tasks'))
+  await running(id)
+  await click(row(id)+' '+role('task-stop'))
+  await stopped(id)
+  await click(role('task-close'))
+  console.log('PASS delayed startup stays controllable and chat Escape leaves the macro running')
+}
+async function policies(){
+  await select('policies')
+  await click(role('macro-triggers'))
+  await click('#macro-triggers .mt-permissions summary')
+  const selector=name=>el(role('trigger-policy')+'[data-tool="'+name+'"]')
+  const calc=selector('calculate'),delay=selector('wait')
+  for(const [first,second] of [['prompt','deny'],['inherit','inherit']]){
+    await ui(`for(const [s,value] of [[${calc},'${first}'],[${delay},'${second}']]){
+      s.value=value;s.dispatchEvent(new Event('change'))
+    }true`)
+    await wait(`!${el(role('tool-refresh'))}.disabled && ${calc}?.value==='${first}' && ${delay}?.value==='${second}' && !${delay}.disabled`)
+  }
+  await click(role('trigger-cancel'))
+  console.log('PASS two consecutive tool permission changes saved in order')
+}
 async function approvals(){
   await select('ask')
   await click(role('macro-triggers'))
@@ -238,6 +288,8 @@ try{
   await panel()
   await results()
   await handoff()
+  await delayedStart()
+  await policies()
   await approvals()
 }catch(error){
   if(app)console.error(await ui('['+el(role('macro-status'))+'?.textContent,document.querySelector(".toast")?.textContent,window.trace]').catch(()=>null))

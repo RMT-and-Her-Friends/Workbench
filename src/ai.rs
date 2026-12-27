@@ -324,4 +324,7 @@ pub fn serve(session: Session, rx: Receiver<String>, proxy: Proxy) {
         };
         reply(&proxy, &request.epoch, request.id, result);
     }
+    drop(macros);
+    drop(jobs);
+    registry.shutdown();
 }

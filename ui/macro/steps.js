@@ -1,10 +1,11 @@
 import {h,icon} from '../dom.js'
 import {tool,notify} from '../ai/controls.js'
-import {defaults,fields,suggestions,validateArgs} from './fields.js'
+import {defaults,fields,suggestions,validateArgs,numberIssue} from './fields.js'
 import {macroSidebar} from './sidebar.js'
+import {caughtError,failureEditor,failureIssue,failureSummary} from './failure.js'
 import {
   variableSpec,variableEditor,variableIssue,variablePath,variableSummary,returnEditor,
-  valueIssue,valueSummary,callEditor,callIssue,taskEditor,taskIssue,
+  valueIssue,valueSummary,callEditor,callIssue,taskEditor,taskIssue,writeLiteral,
 } from './variables.js'
 
 export const button=(role,label,action,glyph)=>{
@@ -25,6 +26,7 @@ export function dialog(title,...contents){
 const identity=s=>JSON.stringify([s.plugin,s.server,s.rawName])
 const lookup=new Map(),categories=new Map()
 const controlSpecs=[
+  {kind:'try',title:'异常处理',glyph:'branch',description:'「尝试」出错后转到「捕获异常」，捕获分支留空则继续向外抛出。可在「最终执行」中安排收尾动作。'},
   {kind:'call',title:'调用宏',glyph:'macro',description:'同步等待子宏返回，或异步启动子宏并保存任务 ID。'},
   {kind:'task',op:'wait',name:'task-wait',title:'等待任务',glyph:'clock',description:'等待异步子宏返回。超时、任务失败或任务被停止时会报错。'},
   {kind:'task',op:'query',name:'task-query',title:'查询任务',glyph:'search',description:'读取任务 ID、状态、返回值和错误信息，无需等待任务结束。',
@@ -81,6 +83,11 @@ function get(step){
 }
 // Always traverse the saved tree, even when the plugin is offline or changed.
 function branches(n){
+  if(n.kind==='try')return [
+    {key:'body',label:'尝试',steps:n.body,suffix:'.A'},
+    {key:'catch',label:'捕获异常',steps:n.catch,suffix:'.B'},
+    {key:'finally',label:'最终执行',steps:n.finally,suffix:'.C'},
+  ]
   if(n.kind==='if')return [
     {key:'then',label:'满足条件',steps:n.then,suffix:'.A'},
     {key:'else',label:'否则',steps:n.else,suffix:'.B'}
@@ -97,9 +104,11 @@ const condition=spec=>{
   return typeof c?.field==='string' && c.field && ['string','boolean','number'].includes(typeof c.equals)?c:null
 }
 function check(step,spec,inLoop=false,targets){
-  if(step.kind==='if')return step.left?.trim()?'':'请填写要判断的变量'
+  if(step.kind!=='tool'&&step.failure!=null)return '只有普通工具动作可以设置失败处理'
+  if(step.kind==='try')return ''
+  if(step.kind==='if')return step.drafts?.right?numberIssue:step.left?.trim()?'':'请填写要判断的变量'
   if(step.kind==='variable')return variableIssue(step)
-  if(step.kind==='return')return valueIssue(step.value)
+  if(step.kind==='return')return step.drafts?.value?numberIssue:valueIssue(step.value)
   if(step.kind==='task')return spec?taskIssue(step):'无法识别任务操作'
   if(spec?.loopOnly)return inLoop?'':'「'+spec.title+'」只能放在循环内'
   if(!spec)return '工具不可用，请检查插件是否已启用'
@@ -107,10 +116,15 @@ function check(step,spec,inLoop=false,targets){
   if(step.definition && step.definition!==spec.definition)return '工具定义已变更，请核对参数'
   if([step.saveAs,step.itemAs].some(name=>name&&/[.\u0000-\u001f]/.test(name)))return '变量名不能包含点号或控制字符'
   if(step.kind==='call')return callIssue(step,targets)
+  if(step.kind==='tool'){
+    const issue=failureIssue(step.failure,condition(spec))
+    if(issue)return issue
+  }
   if(step.kind==='flow'){
     if(spec.flow.probe===true){
       const probe=step.probe
       if(!probe)return '请选择检测动作'
+      if(probe.failure!=null)return '检测动作不支持失败处理，请重新选择'
       const detector=get(probe)
       if(!canProbe(detector))return '检测动作不可用，请检查插件或重新选择'
       if(probe.definition!==detector.definition)return '检测动作定义已变更，请核对参数'
@@ -147,9 +161,14 @@ function describe(n,targets){
     return [id+timeout,n.saveAs].filter(Boolean).join(' → ')
   }
   if(n.kind==='if')return [n.left,ops[n.op],summary(n.right)].join(' ')
+  if(n.kind==='try')return n.catch.some(s=>!s.disabled)?'出错时执行捕获分支':'捕获分支为空，异常继续向外抛出'
   if(n.kind==='variable')return variableSummary(n)
   if(n.kind==='return')return '返回 '+valueSummary(n.value??null).slice(0,120)
   if(n.kind==='break'||n.kind==='continue')return get(n).description
+  const policy=n.kind==='tool'&&failureSummary(n.failure)
+  return [actionSummary(n),policy].filter(Boolean).join(' · ')
+}
+function actionSummary(n){
   const args=n.args
   if(n.kind==='flow'&&n.probe){
     const when=args.when==='matched'?'满足':args.when==='unmatched'?'不满足':args.when&&summary(args.when)
@@ -207,15 +226,14 @@ function conditionEditor(n,changed){
   left.setAttribute('list',suggest.id)
   for(const [val,title] of Object.entries(ops))op.add(new Option(title,val))
   op.value=n.op
-  right.value=JSON.stringify(n.right)
+  right.value=n.drafts?.right??JSON.stringify(n.right)
   right.placeholder='true、数字或文本'
-  const update=()=>{
+  op.onchange=left.oninput=()=>{
     n.left=left.value.trim()
     n.op=op.value
-    try{n.right=JSON.parse(right.value)}catch{n.right=right.value}
     changed()
   }
-  op.onchange=left.oninput=right.oninput=update
+  right.oninput=()=>{writeLiteral(n,'right',right.value);changed()}
   return h('div','mc-if',h('label','','变量或字段',left),h('label','','比较方式',op),h('label','','比较值',right),suggest)
 }
 function output(n,item=false){
@@ -235,15 +253,27 @@ function variables(sources){
 }
 function collectOutputs(sources){
   const vars=new Map()
-  for(const {node,item} of sources){
+  for(const {node,item,branch} of sources){
     if(node.disabled)continue
     if(['break','continue','return'].includes(node.kind))return {vars,fallsThrough:false}
-    if(!item&&(node.kind==='if'||node.kind==='flow')){
-      const paths=branches(node).map(({steps})=>collectOutputs(steps.map(node=>({node}))))
+    if(!item&&['if','flow','try'].includes(node.kind)){
+      const children=branches(node)
+      // Inside a handler, only earlier branches can have written to macro or shared scope.
+      const previous=branch?children.slice(0,children.findIndex(child=>child.key===branch)):children
+      const paths=previous.map(({steps})=>collectOutputs(steps.map(node=>({node}))))
       // Local writes stay in their branch. Macro and shared writes can be
       // referenced after a branch, while ordinary results must be definite.
       for(const path of paths)for(const v of path.vars.values()){
         if(v.scope==='macro'||v.scope==='shared')vars.set(v.name,v)
+      }
+      if(node.kind==='try'){
+        if(branch==='catch')vars.set(caughtError.name,caughtError)
+        if(!branch){
+          const [body,handler,final]=paths
+          const recovered=node.catch.some(step=>!step.disabled)&&handler.fallsThrough
+          if(!final.fallsThrough||!body.fallsThrough&&!recovered)return {vars,fallsThrough:false}
+        }
+        continue
       }
       if(node.kind==='if'){
         const reachable=paths.filter(path=>path.fallsThrough)
@@ -369,6 +399,7 @@ export function editor({uuid,change,render,pickers}){
       n={id,kind:'variable',scope:'macro',name,op:'set',value:0,saveAs:''}
     }else if(controlSpecs.includes(s)){
       n={id,kind:s.kind}
+      if(s.kind==='try')Object.assign(n,{body:[],catch:[],finally:[]})
       if(s.kind==='return')n.value=null
       if(s.kind==='call')Object.assign(n,{macroId:'',mode:'sync',args:{},saveAs:''})
       if(s.kind==='task'){
@@ -498,6 +529,8 @@ export function editor({uuid,change,render,pickers}){
           for(const path of suggestions(vars))list.append(new Option(path,path))
         })
         if(isIf)body.append(conditionEditor(n,edit))
+        else if(n.kind==='try')body.append(h('div','mf-none',spec.description,
+          h('br'),'仅在捕获分支内可引用 错误.message、错误.nodeId、错误.timeout 和 错误.attempts。'))
         else if(n.kind==='return')body.append(returnEditor(n,edit))
         else if(spec?.loopOnly)body.append(h('div','mf-none',spec.description))
         else if(spec){
@@ -527,13 +560,15 @@ export function editor({uuid,change,render,pickers}){
             if(panel)body.append(panel)
           }else if(removed)body.append(unavailable(n.probe))
           body.append(n.kind==='flow'?flowOptions(n,row,edit,sidebar.refreshVariables):row)
+          if(n.kind==='tool')body.append(failureEditor(n,condition(spec),edit))
         }else{
           body.append(unavailable(n))
           if(n.probe)body.append(unavailable(n.probe))
         }
       }
       for(const {key,label,steps,suffix} of branches(n)){
-        const prior=n.kind==='flow'?[...sources,{node:n,item:true}]:sources
+        const prior=n.kind==='flow'?[...sources,{node:n,item:true}]:
+          n.kind==='try'?[...sources,{node:n,branch:key}]:sources
         const sub=section(steps,targets,prior,order+suffix,order+' · '+label,inLoop||spec?.flow?.loop===true)
         const branch=h('div','mc-branch',h('div','mc-caption',label),sub)
         branch.dataset.branch=key

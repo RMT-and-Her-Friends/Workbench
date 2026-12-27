@@ -17,6 +17,7 @@ pub(super) type Emit = Arc<dyn Fn(&str, Value) -> bool + Send + Sync>;
 const UNKNOWN: &str = "找不到任务，任务 ID 无效或记录已过期。";
 const CANCELLED: &str = "已取消";
 const HISTORY: usize = 256;
+const HISTORY_BYTES: usize = 64 * 1024 * 1024;
 // A fast loop must not be able to start an unbounded number of OS processes.
 const MAX_RUNNING: usize = 32;
 
@@ -40,6 +41,23 @@ impl Active {
 struct Outcome {
     result: Result<Option<Value>, String>,
     stopped: bool,
+    bytes: usize,
+}
+
+// Estimate retained JSON allocations without serializing (or copying) large
+// screenshots. Container capacity and strings dominate the retained size.
+fn value_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(s) => s.capacity(),
+        Value::Array(items) => {
+            items.capacity() * size_of::<Value>() + items.iter().map(value_bytes).sum::<usize>()
+        }
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(key, value)| size_of::<(String, Value)>() + key.capacity() + value_bytes(value))
+            .sum(),
+        _ => 0,
+    }
 }
 
 impl Outcome {
@@ -89,17 +107,27 @@ impl State {
             .ok_or_else(|| UNKNOWN.into())
     }
 
-    fn trim(&mut self) {
-        while self.recent.len() > HISTORY {
-            let Some(pos) = self
-                .recent
-                .iter()
-                .position(|(id, _)| !self.waiting.values().any(|target| target == id))
-            else {
-                break;
-            };
-            self.recent.remove(pos);
-        }
+    fn trim(&mut self, budget: usize) {
+        // An oversized result should not evict every other result. Keep it
+        // only long enough to deliver it to already registered waiters.
+        let pinned = |id: &str| self.waiting.values().any(|target| target == id);
+        self.recent
+            .retain(|(id, result)| result.bytes <= budget || pinned(id));
+        let mut count = self.recent.len();
+        let mut bytes: usize = self
+            .recent
+            .iter()
+            .filter(|(_, result)| result.bytes <= budget)
+            .map(|(_, result)| result.bytes)
+            .sum();
+        self.recent.retain(|(id, result)| {
+            if (count <= HISTORY && bytes <= budget) || pinned(id) {
+                return true;
+            }
+            count -= 1;
+            bytes -= result.bytes;
+            false
+        });
     }
 }
 
@@ -154,15 +182,24 @@ impl Pool {
     }
 
     fn finish(&self, id: &str, result: Result<Option<Value>, String>) -> Arc<Outcome> {
+        let bytes = match &result {
+            Ok(Some(value)) => value_bytes(value),
+            Ok(None) => 0,
+            Err(message) => message.capacity(),
+        };
         let mut state = self.lock();
         let task = state.active.remove(id).expect("registered task");
         let stopped = task.requested.load(Ordering::Acquire);
         if stopped || result.is_err() {
             state.stop_descendants(id);
         }
-        let outcome = Arc::new(Outcome { result, stopped });
+        let outcome = Arc::new(Outcome {
+            result,
+            stopped,
+            bytes,
+        });
         state.recent.push_back((id.to_owned(), outcome.clone()));
-        state.trim();
+        state.trim(HISTORY_BYTES);
         self.changed.notify_all();
         outcome
     }
@@ -210,7 +247,7 @@ impl Pool {
                 .unwrap_or_else(|e| e.into_inner());
         };
         state.waiting.remove(caller);
-        state.trim();
+        state.trim(HISTORY_BYTES);
         drop(state);
         let outcome = result?;
         if outcome.stopped {
@@ -441,6 +478,27 @@ mod tests {
         stop.store(true, Ordering::Release);
         assert_eq!(pool.wait("a", "b", 0, &stop).unwrap_err(), CANCELLED);
         assert!(pool.lock().waiting.is_empty());
+    }
+
+    #[test]
+    fn history_counts_nested_results_and_protects_waiters_during_eviction() {
+        let pool = Pool::default();
+        for id in ["one", "two", "large"] {
+            register(&pool, id, &[]);
+            let size = if id == "large" { 8192 } else { 2048 };
+            pool.finish(id, Ok(Some(json!({"nested":["x".repeat(size)]}))));
+        }
+        let mut state = pool.lock();
+        state.waiting.insert("reader".into(), "large".into());
+        state.trim(4096);
+        assert!(state.outcome("one").is_err());
+        assert!(state.outcome("two").unwrap().is_some());
+        assert!(state.outcome("large").unwrap().is_some());
+        state.waiting.clear();
+        state.trim(4096);
+        assert!(state.outcome("large").is_err());
+        assert_eq!(state.recent.len(), 1);
+        assert!(state.outcome("two").unwrap().unwrap().bytes <= 4096);
     }
 
     #[test]

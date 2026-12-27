@@ -1,7 +1,8 @@
 import {h,icon} from '../dom.js'
 import {find,role,notify,detail,tool} from '../ai/controls.js'
 import {request} from '../protocol.js'
-import {suggestions} from './fields.js'
+import {suggestions,parseLiteral} from './fields.js'
+import {caughtError} from './failure.js'
 import {side,openSide,dismissOverlay,insideSide,selectPanel} from '../views/sidebars.js'
 
 // Clipped previews and omitted images are not JSON. Never write them back.
@@ -23,15 +24,12 @@ function editValue(title,path,preview,apply,remove=false){
   input.value=preview??''
   name.placeholder='例如 计数'
   input.placeholder='例如 0、true、"文本" 或 {"次数":1}'
-  let value,invalidNumber
+  let parsed
   input.oninput=()=>{
-    invalidNumber=false
-    try{
-      value=JSON.parse(input.value,(_,v)=>{
-        if(typeof v==='number'&&(!Number.isFinite(v)||Number.isInteger(v)&&!Number.isSafeInteger(v)))invalidNumber=true
-        return v
-      })
-    }catch{value=input.value;invalidNumber=false}
+    parsed=parseLiteral(input.value)
+    const {value}=parsed
+    error.textContent=remove?'':parsed.error||''
+    if(parsed.error){type.textContent='';return}
     type.textContent=value===null?'空值':Array.isArray(value)?'数组':
       ({string:'文本',boolean:'布尔值',number:'数字',object:'对象'})[typeof value]
   }
@@ -56,13 +54,13 @@ function editValue(title,path,preview,apply,remove=false){
       name.focus()
       return
     }
-    if(!remove&&invalidNumber){
-      error.textContent='数字超出安全范围，若是编号可用双引号保存为文本。'
+    if(!remove&&parsed.error){
+      error.textContent=parsed.error
       return
     }
     form.inert=save.disabled=true
     try{
-      const message=await apply(key,value)
+      const message=await apply(key,parsed.value)
       if(!message)d.close()
       else error.textContent=message
     }catch(e){error.textContent=detail(e)}
@@ -221,15 +219,15 @@ export function macroSidebar({categories,symbol,output,branches,stepTitle}){
     return b
   }
   function editShared(name,remove=false){
-    const previous=shared.variables[name]
+    const expectedVersion=shared.versions[name]
     const title=!name?'新建共享变量':remove?'删除共享变量？':'修改共享变量'
-    editValue(title,name?'共享.'+name:'',previous,async(key,value)=>{
+    editValue(title,name?'共享.'+name:'',shared.variables[name],async(key,value)=>{
       if(name){
-        if(!Object.hasOwn(shared.variables,name)||shared.variables[name]!==previous)return '变量已变化，请重新打开。'
+        if(!Object.hasOwn(shared.versions,name)||shared.versions[name]!==expectedVersion)return '变量已变化，请重新打开。'
       }else{
         if(Object.hasOwn(shared.variables,key))return '已存在同名共享变量，请直接修改。'
       }
-      const params=remove?{op:'delete',name,previous}:{op:'set',name:name||key,value,previous,create:!name}
+      const params=remove?{op:'delete',name,expectedVersion}:{op:'set',name:name||key,value,expectedVersion}
       sharedVariables(await request('macro.shared',params))
     },remove)
   }
@@ -328,7 +326,10 @@ export function macroSidebar({categories,symbol,output,branches,stepTitle}){
         if(step.saveAs)source(title,variable?{name:step.saveAs}:output(step))
       }
     }
-    if(steps&&!debugging)visit(steps)
+    if(steps&&!debugging){
+      if(allowed&&field.closest('[data-branch=catch]'))source('捕获异常',caughtError)
+      visit(steps)
+    }
     const panel=document.createDocumentFragment()
     if(!debugging)panel.append(h('p','ms-hint',allowed?'点击路径填入，或手动输入「参数.名称」读取调用方传入的值。':'点击路径复制，或先选中变量输入框'))
     const section=(title,...nodes)=>h('div','ms-scope',h('h3','',title),...nodes)

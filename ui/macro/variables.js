@@ -1,5 +1,5 @@
 import {h,icon} from '../dom.js'
-import {binding} from './fields.js'
+import {binding,numberIssue,parseLiteral} from './fields.js'
 
 export const variableSpec={
   kind:'variable',name:'variable',title:'变量操作',
@@ -26,12 +26,14 @@ export function valueIssue(value,op){
   return ''
 }
 export function variableIssue(n){
+  if(n.drafts?.value||n.drafts?.expected)return numberIssue
   if(!Object.hasOwn(scopes,n.scope))return '请选择变量范围'
   if(!Object.hasOwn(ops,n.op))return '请选择变量操作'
   if(!n.name)return '请填写变量名'
   if(!validName(n.name)||!validName(n.saveAs??''))return '变量名不能包含点号、控制字符或首尾空格'
   if(n.op==='wait'){
     if(n.scope!=='shared')return '仅共享变量支持等待'
+    if(n.drafts?.timeoutMs)return parseLiteral(n.drafts.timeoutMs,'number').error
     const timeout=n.timeoutMs??10000
     if(!Number.isSafeInteger(timeout)||timeout<1)return '超时时间必须是正整数（毫秒）'
   }
@@ -67,8 +69,18 @@ function field(key,title,input,hint,kind='variable'){
   }
   return h('div','mf-field',head,h('span','mf-control',input))
 }
-function literal(text){
-  try{return JSON.parse(text)}catch{return text}
+function clearDraft(n,key){
+  if(!n.drafts)return
+  delete n.drafts[key]
+  if(!Object.keys(n.drafts).length)delete n.drafts
+}
+export function writeLiteral(n,key,text,mode){
+  const {value,error}=parseLiteral(text,mode)
+  if(error)n.drafts={...n.drafts,[key]:text}
+  else{
+    clearDraft(n,key)
+    n[key]=value
+  }
 }
 function valueField(n,key,title,edit,list,kind=n.kind){
   const input=h('input'),toggle=h('button','mf-bind',icon('code'))
@@ -82,7 +94,7 @@ function valueField(n,key,title,edit,list,kind=n.kind){
   toggle.dataset.role=key==='expected'?'variable-expected-bind':kind+'-bind'
   toggle.dataset.bind=key
   row.append(toggle)
-  let bound=binding(n[key])
+  let bound=!n.drafts?.[key]&&binding(n[key])
   let fixed=bound?(returning||kind==='call'?null:text?'':0):n[key]
   let reference=bound?n[key].$var:''
   function render(){
@@ -96,18 +108,23 @@ function valueField(n,key,title,edit,list,kind=n.kind){
     }else{
       input.removeAttribute('list')
       input.placeholder=task?'输入任务 ID':returning?'留空返回 null':text?'输入文本':numeric(n.op)?'输入数字':'文本、数字或 JSON'
-      input.value=text?fixed??'':JSON.stringify(fixed)??''
+      input.value=text?fixed??'':n.drafts?.[key]??JSON.stringify(fixed)??''
     }
   }
   input.oninput=()=>{
-    if(bound)reference=input.value.trim()
-    else if(task)fixed=input.value.trim()
-    else fixed=returning&&input.value===''?null:text?input.value:literal(input.value)
-    n[key]=bound?{$var:reference}:fixed
+    if(bound){
+      reference=input.value.trim()
+      n[key]={$var:reference}
+    }else{
+      if(text)n[key]=task?input.value.trim():input.value
+      else writeLiteral(n,key,returning&&input.value===''?'null':input.value)
+      fixed=n[key]
+    }
     edit()
   }
   toggle.onclick=()=>{
     bound=!bound
+    clearDraft(n,key)
     n[key]=bound?{$var:reference}:fixed
     render()
     edit()
@@ -128,28 +145,30 @@ export function taskIssue(n){
   if(binding(n.taskId)){
     if(valueIssue(n.taskId))return '请填写任务 ID 的变量路径'
   }else if(typeof n.taskId!=='string'||!n.taskId.trim())return '请填写任务 ID'
+  if(n.drafts?.timeoutMs)return parseLiteral(n.drafts.timeoutMs,'number').error
   if(n.op==='wait'&&n.timeoutMs!==undefined&&(!Number.isSafeInteger(n.timeoutMs)||n.timeoutMs<0)){
     return '超时时间必须是非负整数（毫秒）'
   }
   return ''
 }
 
+function timeoutField(n,edit){
+  const timeout=h('input'),task=n.kind==='task'
+  timeout.inputMode='numeric'
+  timeout.value=n.drafts?.timeoutMs??n.timeoutMs??(task?0:10000)
+  if(task)timeout.placeholder='0 表示不限时'
+  timeout.oninput=()=>{
+    writeLiteral(n,'timeoutMs',timeout.value.trim()||'0','number')
+    edit()
+  }
+  return field('timeout','超时 (ms)',timeout,task?'0 或留空表示不限时':'共享变量等于等待值后继续，超时报错',n.kind)
+}
+
 export function taskEditor(n,spec,edit){
   const list=h('datalist')
   list.id='mc-vars-'+n.id
   const grid=h('div','mf-grid',list,valueField(n,'taskId','任务 ID',edit,list))
-  if(n.op==='wait'){
-    const timeout=h('input')
-    timeout.type='number'
-    timeout.min=0
-    timeout.value=n.timeoutMs??0
-    timeout.placeholder='0 表示不限时'
-    timeout.oninput=()=>{
-      n.timeoutMs=timeout.value===''&&!timeout.validity.badInput?0:timeout.valueAsNumber
-      edit()
-    }
-    grid.append(field('timeout','超时 (ms)',timeout,'0 或留空表示不限时','task'))
-  }
+  if(n.op==='wait')grid.append(timeoutField(n,edit))
   const hint=n.op==='query'?'可引用 id、status、result、error。status 为 running（运行中）、success（成功）、error（失败）或 stopped（已停止）。':
     n.op==='wait'?'超时填 0 表示不限时。'+spec.description:spec.description
   return h('div','mc-task',grid,h('small','',hint))
@@ -163,7 +182,8 @@ function callRows(n){
 }
 function argumentIssue(rows){
   const seen=new Set()
-  for(const {name} of rows){
+  for(const {name,drafts} of rows){
+    if(drafts?.value)return numberIssue
     if(!name)return '请填写参数名'
     if(!validName(name))return '参数名不能包含点号、控制字符或首尾空格'
     if(seen.has(name))return '参数名重复 · '+name
@@ -232,10 +252,7 @@ export function callEditor(n,targets,edit,changeMode){
     error.textContent=argumentIssue(rows)
     if(error.textContent)n.drafts={...n.drafts,call:rows}
     else{
-      if(n.drafts){
-        delete n.drafts.call
-        if(!Object.keys(n.drafts).length)delete n.drafts
-      }
+      clearDraft(n,'call')
       n.args=Object.fromEntries(rows.map(row=>[row.name,row.value]))
     }
     edit()
@@ -296,20 +313,16 @@ export function variableEditor(n,edit,refresh){
       const label={compareSet:'新值',wait:'等待值',append:'追加文本',add:'增加量',subtract:'减少量'}[n.op]||'值'
       grid.append(valueField(n,'value',label,edit,list))
     }
-    if(n.op==='wait'){
-      const timeout=h('input')
-      timeout.type='number'
-      timeout.min=1
-      timeout.value=n.timeoutMs??10000
-      timeout.oninput=()=>{n.timeoutMs=timeout.valueAsNumber||0;edit()}
-      grid.append(field('timeout','超时 (ms)',timeout,'共享变量等于等待值后继续，超时报错'))
-    }
+    if(n.op==='wait')grid.append(timeoutField(n,edit))
   }
   scope.oninput=scope.onchange=op.oninput=op.onchange=()=>{
     if(scope.value===n.scope&&op.value===n.op)return
     n.scope=scope.value
     if(n.op!==op.value){
       n.op=op.value
+      clearDraft(n,'expected')
+      clearDraft(n,'timeoutMs')
+      if(!usesValue(n.op)||n.op==='append')clearDraft(n,'value')
       if(!usesValue(n.op))delete n.value
       else if(!binding(n.value)){
         if(n.op==='append'&&typeof n.value!=='string')n.value=''

@@ -20,6 +20,7 @@
     "test:control:e2e": "node conformance/control-windows.mjs",
     "test:calls:e2e": "node conformance/calls-windows.mjs",
     "test:tasks:e2e": "node conformance/tasks-windows.mjs",
+    "test:errors:e2e": "node conformance/errors-windows.mjs",
     "test:macros:e2e": "node conformance/macros-windows.mjs",
     "test:triggers:e2e": "node conformance/triggers-windows.mjs",
     "test:automation:e2e": "node conformance/automation-windows.mjs",

@@ -90,8 +90,8 @@ impl Clock {
         node: &Node,
         scope: &mut Variables,
         internal: bool,
-        dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, String>,
-    ) -> Result<(), String> {
+        dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, super::Fault>,
+    ) -> Result<(), super::Fault> {
         let start = Instant::now();
         let changes = dispatch(node, StepData::Inspect(Snapshot::new(scope), internal))?;
         if let Value::Object(edits) = changes {

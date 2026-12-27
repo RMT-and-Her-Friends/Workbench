@@ -55,6 +55,11 @@ pub(super) fn visit<'a>(
             repeated || matches!(node.action, Action::Flow(_)),
         );
         match &node.action {
+            Action::Try(handler) => {
+                for branch in [&handler.body, &handler.catch, &handler.finally] {
+                    visit(branch, depth + 1, repeated, each);
+                }
+            }
             Action::If {
                 then, otherwise, ..
             } => {
@@ -193,8 +198,8 @@ impl Invocation {
         children: &Children,
         variables: &mut Variables,
         debug: Option<&mut debug::Clock>,
-        dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, String>,
-    ) -> Result<(), String> {
+        dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, super::Fault>,
+    ) -> Result<(), super::Fault> {
         let mut args = self.args.clone();
         let resolved = args.values_mut().try_for_each(|value| {
             bindings(value, &|path| {
@@ -211,8 +216,21 @@ impl Invocation {
                 StepData::Enter(resolved.map(|()| debug.is_some().then(|| debug::preview(&args)))),
             )?;
             let mut scope = super::initial_scope(Some(Value::Object(args)));
-            walk(&target.nodes, children, &mut scope, debug, dispatch)?;
-            dispatch(node, StepData::Leave)?
+            match walk(&target.nodes, children, &mut scope, debug, dispatch) {
+                Ok(control) => {
+                    let value = control.returned().unwrap_or(Value::Null);
+                    dispatch(node, StepData::Leave(Ok(debug::preview(&value))))?;
+                    value
+                }
+                Err(mut fault) => {
+                    if !fault.fatal {
+                        dispatch(node, StepData::Leave(Err(fault.message.clone())))?;
+                        fault.message =
+                            format!("子宏「{}」执行失败。{}", target.name, fault.message);
+                    }
+                    return Err(fault);
+                }
+            }
         };
         if !self.save_as.is_empty() {
             variables.insert(self.save_as.clone(), Arc::new(result));
@@ -280,18 +298,18 @@ impl Run<'_> {
                 self.stack.push(frame);
                 Ok(Value::Null)
             }
-            StepData::Leave => {
+            StepData::Leave(result) => {
                 let frame = self.stack.pop().ok_or(mismatch)?;
                 if frame.call_id != node.id || frame.macro_id != call.macro_id {
                     return Err(mismatch.into());
                 }
-                let value = self.returned.take().unwrap_or(Value::Null);
-                self.report_call(&frame, "success", &frame.name, Some(&value))?;
-                Ok(if call.save_as.is_empty() {
-                    Value::Null
-                } else {
-                    value
-                })
+                match &result {
+                    Ok(preview) => {
+                        self.report_call(&frame, "success", &frame.name, Some(preview))?
+                    }
+                    Err(message) => self.report_call(&frame, "error", message, None)?,
+                }
+                Ok(Value::Null)
             }
             _ => Err(mismatch.into()),
         }
@@ -302,7 +320,7 @@ impl Run<'_> {
         frame: &Frame,
         state: &str,
         text: &str,
-        result: Option<&Value>,
+        result: Option<&str>,
     ) -> Result<(), String> {
         let emit = |mut event: Value| {
             event["nodeId"] = json!(frame.call_id);
@@ -315,11 +333,7 @@ impl Run<'_> {
             }
             (self.report)(event)
         };
-        Step::new(frame.seq, 1, "call", &emit).emit(
-            state,
-            text,
-            json!({"result":result.map(debug::preview)}),
-        )
+        Step::new(frame.seq, 1, "call", &emit).emit(state, text, json!({"result":result}))
     }
 }
 

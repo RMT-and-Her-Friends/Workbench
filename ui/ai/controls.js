@@ -176,13 +176,13 @@ export function editSettings(settings, onSave) {
     fetch.textContent = '获取中…'
     try {
       const names = await request('ai.models',connection())
-      if (version !== revision) return
+      if (version !== revision || dialog.onclose !== closed || !dialog.open) return
       if (!names.includes(model.value)) model.value = names[0] ?? ''
       populate(names)
       hint.classList.toggle('error', !names.length)
       hint.textContent = names.length ? `已获取 ${names.length} 个模型。` : '没有找到模型，请手动输入模型名称。'
     } catch (error) {
-      if (version !== revision) return
+      if (version !== revision || dialog.onclose !== closed || !dialog.open) return
       hint.classList.add('error')
       hint.textContent = detail(error)
     } finally {
@@ -213,6 +213,8 @@ export function editSettings(settings, onSave) {
     }
   }
   function closed() {
+    // A queued close event can arrive after the same dialog has reopened.
+    if (dialog.open) return
     revision++
     key.value = ''
     role('composer').focus()

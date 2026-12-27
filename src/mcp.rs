@@ -5,7 +5,7 @@ mod instances;
 use crate::permissions::{self, Book};
 use crate::plugins::{self, Catalog, Change, Instance, ServicePolicy};
 pub(crate) use instances::Monitor;
-use instances::{Binding, Endpoint, InstanceData};
+use instances::{Binding, Endpoint, InstanceData, ManagedChild};
 use rmcp::{
     ClientHandler, RoleClient, ServiceExt,
     model::{CallToolRequestParams, CallToolResult, PaginatedRequestParams, Tool},
@@ -20,14 +20,20 @@ use std::{
     process::Stdio,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     time::Duration,
 };
-use tokio::{process::Command, runtime::Runtime, time::timeout};
+use tokio::{
+    process::Command,
+    runtime::Runtime,
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
+    time::timeout,
+};
 
 const STARTUP: Duration = Duration::from_secs(6);
+const SHUTDOWN: Duration = Duration::from_secs(10);
 const CALL_LIMIT: Duration = Duration::from_secs(35);
 const CHANGED: &str = "工具定义已变更，请刷新并重新确认。";
 const DISCONNECTED: &str = "工具服务断开，操作可能已经执行，未自动重试。";
@@ -90,13 +96,12 @@ fn external_name(id: &str, raw: &str) -> String {
 }
 
 struct Observer {
-    dirty: Arc<AtomicBool>,
+    changes: AtomicU64,
     wake: Option<mpsc::SyncSender<()>>,
-    _data: InstanceData,
 }
 impl ClientHandler for Observer {
     async fn on_tool_list_changed(&self, _: NotificationContext<RoleClient>) {
-        self.dirty.store(true, Ordering::Release);
+        self.changes.fetch_add(1, Ordering::Release);
         if let Some(wake) = &self.wake {
             let _ = wake.try_send(());
         }
@@ -104,7 +109,6 @@ impl ClientHandler for Observer {
 }
 struct Connection {
     service: RunningService<RoleClient, Observer>,
-    dirty: Arc<AtomicBool>,
     pid: u32,
     version: String,
 }
@@ -112,10 +116,14 @@ impl Connection {
     fn closed(&self) -> bool {
         self.service.is_closed() || self.service.is_transport_closed()
     }
+    fn revision(&self) -> u64 {
+        self.service.service().changes.load(Ordering::Acquire)
+    }
 }
 #[derive(Default, Clone)]
 struct State {
     connection: Option<Arc<Connection>>,
+    revision: u64,
     version: Option<String>,
     tools: Vec<Value>,
     error: String,
@@ -132,7 +140,9 @@ struct Server {
     runtime: PathBuf,
     catalog: Arc<Endpoint>,
     private: Mutex<BTreeMap<String, Arc<Endpoint>>>,
-    owners: Arc<tokio::sync::Semaphore>,
+    owners: Arc<Semaphore>,
+    process_slot: Option<Arc<Semaphore>>,
+    closing: watch::Sender<bool>,
     retired: AtomicBool,
 }
 pub(crate) fn window_session() -> Result<&'static str, String> {
@@ -150,7 +160,15 @@ impl Server {
     fn has_tool(&self, expected: &Value) -> bool {
         self.catalog.state.lock().unwrap().tools.contains(expected)
     }
-    async fn connect(&self) -> Result<Arc<Connection>, String> {
+    fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+        self.owners.close();
+    }
+    async fn connect(&self, slot: Option<OwnedSemaphorePermit>) -> Result<Arc<Connection>, String> {
+        let closing = self.closing.subscribe();
+        if *closing.borrow() || self.retired.load(Ordering::Acquire) {
+            return Err(CHANGED.into());
+        }
         let launch = &self.launch;
         plugins::stdio::verify(launch)?;
         let mut cmd = Command::new(&launch.command);
@@ -215,13 +233,11 @@ impl Server {
             .spawn()
             .map_err(|_| "启动失败，请检查程序路径。")?;
         let pid = transport.id().ok_or("无法确定服务进程。")?;
-        let dirty = Arc::new(AtomicBool::new(false));
         let service = Observer {
-            dirty: dirty.clone(),
+            changes: AtomicU64::new(0),
             wake: (launch.policy.instance != Instance::Isolated).then(|| self.wake.clone()),
-            _data: data,
         }
-        .serve(transport)
+        .serve(ManagedChild::new(transport, data, slot, closing))
         .await
         .map_err(|_| "MCP 初始化失败。")?;
         let peer = service.peer_info().ok_or("缺少服务器信息。")?;
@@ -237,7 +253,6 @@ impl Server {
             .unwrap_or_default();
         Ok(Arc::new(Connection {
             service,
-            dirty,
             pid,
             version,
         }))
@@ -304,7 +319,6 @@ impl Server {
         Ok(spec)
     }
     async fn list(&self, connection: &Connection) -> Result<Vec<Value>, String> {
-        connection.dirty.store(false, Ordering::Release);
         let mut cursor = None;
         let mut names = HashSet::new();
         let mut tools = vec![];
@@ -351,16 +365,31 @@ impl Server {
         {
             return Err("独立服务已断开，本次运行的状态已失效。".into());
         }
-        if !force && live.is_some_and(|c| !c.dirty.load(Ordering::Acquire)) {
+        if !force && live.is_some_and(|c| c.revision() == current.revision) {
             return Ok(current);
         }
+        // A cancelled service may still own the device while shutting down.
+        // Wait before spawning, including on a background refresh or reload.
+        let slot = match (&self.process_slot, live) {
+            (Some(slot), None) => Some(
+                timeout(SHUTDOWN, slot.clone().acquire_owned())
+                    .await
+                    .map_err(|_| "等待旧独占服务退出超时。")?
+                    .map_err(|_| "无法确认旧独占服务已退出。")?,
+            ),
+            _ => None,
+        };
         let result = timeout(STARTUP, async {
             let connection = match live {
                 Some(c) => c.clone(),
-                None => self.connect().await?,
+                None => self.connect(slot).await?,
             };
+            // Acknowledge only the changes preceding this listing, and only
+            // when publishing it. Cancellation leaves the old revision intact.
+            let revision = connection.revision();
             let tools = self.list(&connection).await?;
             Ok::<State, String>(State {
+                revision,
                 version: Some(connection.version.clone()),
                 connection: (!discovery).then_some(connection),
                 tools,
@@ -521,6 +550,7 @@ struct Inventory {
     catalog: Catalog,
     rules: Book,
     servers: Vec<Arc<Server>>,
+    exclusive: BTreeMap<String, Arc<Semaphore>>,
 }
 impl Inventory {
     fn macro_hint(&self, server: &Server, spec: &Value) -> Option<&Value> {
@@ -550,6 +580,7 @@ pub struct Registry {
     active: Mutex<Inventory>,
     loading: Mutex<()>,
     wake: mpsc::SyncSender<()>,
+    closing: watch::Sender<bool>,
     rt: Runtime,
 }
 impl Registry {
@@ -573,9 +604,11 @@ impl Registry {
                     warnings: vec![],
                 },
                 servers: vec![],
+                exclusive: BTreeMap::new(),
             }),
             loading: Mutex::new(()),
             wake,
+            closing: watch::Sender::new(false),
             rt,
         });
         let weak = Arc::downgrade(&this);
@@ -595,6 +628,18 @@ impl Registry {
         this
     }
 
+    pub fn shutdown(&self) {
+        self.closing.send_replace(true);
+        for server in self.active.lock().unwrap().servers.drain(..) {
+            server.retire();
+        }
+        // One receiver per transport, including discovery, retired instances
+        // and handshakes in progress. Its directory is removed before it drops.
+        self.rt.block_on(async {
+            let _ = timeout(SHUTDOWN, self.closing.closed()).await;
+        });
+    }
+
     pub fn reload(&self, change: Option<Change>) -> Result<Value, String> {
         let _loading = self
             .loading
@@ -602,6 +647,9 @@ impl Registry {
             .map_err(|_| "插件正在刷新，请稍后重试。")?;
         let catalog = Catalog::load(&self.root, &self.bundled, change)?;
         let mut active = self.active.lock().unwrap();
+        if *self.closing.borrow() {
+            return Err(CHANGED.into());
+        }
         let mut servers = vec![];
         for plugin in catalog.plugins.iter().filter(|p| p.enabled) {
             for (server, launch) in &plugin.launches {
@@ -630,6 +678,13 @@ impl Registry {
                 }) {
                     servers.push(live.clone());
                 } else {
+                    let process_slot = (launch.policy.instance == Instance::Exclusive).then(|| {
+                        active
+                            .exclusive
+                            .entry(id.clone())
+                            .or_insert_with(|| Arc::new(Semaphore::new(1)))
+                            .clone()
+                    });
                     servers.push(Arc::new(Server {
                         id,
                         flows: plugin.flows_for(server),
@@ -640,7 +695,9 @@ impl Registry {
                         catalog: Arc::new(Endpoint::new(launch.policy)),
                         runtime: self.root.join("runtime"),
                         private: Default::default(),
-                        owners: Arc::new(tokio::sync::Semaphore::new(1)),
+                        owners: Arc::new(Semaphore::new(1)),
+                        process_slot,
+                        closing: self.closing.clone(),
                         retired: AtomicBool::new(false),
                         launch,
                         wake: self.wake.clone(),
@@ -650,8 +707,7 @@ impl Registry {
         }
         for old in &active.servers {
             if !servers.iter().any(|live| Arc::ptr_eq(old, live)) {
-                old.retired.store(true, Ordering::Release);
-                old.owners.close();
+                old.retire();
             }
         }
         active.catalog = catalog;

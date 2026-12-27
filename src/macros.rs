@@ -76,6 +76,11 @@ fn step_valid(node: &Value, ids: &mut std::collections::HashSet<String>) -> Resu
             steps_valid(&node["then"], ids)?;
             steps_valid(&node["else"], ids)?;
         }
+        Some("try") => {
+            for branch in ["body", "catch", "finally"] {
+                steps_valid(&node[branch], ids)?;
+            }
+        }
         _ => return Err(DAMAGED.into()),
     }
     Ok(())
@@ -470,6 +475,7 @@ impl Manager {
                 );
                 Ok(Value::Null)
             }
+            "macro.running" => Ok(json!(self.runs.by_id.contains_key(key(&params["id"])?))),
             "macro.stop" | "macro.decide" | "macro.debug" => self.runs.control(method, params),
             "macro.stopAll" => {
                 self.runs.stop_all();

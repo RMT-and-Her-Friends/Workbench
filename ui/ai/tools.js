@@ -91,8 +91,12 @@ function policySelect(plugin,item) {
   select.onchange = async () => {
     const mode = select.value
     if (mode === current) return
+    select.disabled = true
     await reloadTools('ai.policy',{plugin:plugin.name,stamp:plugin.stamp,mode,tool:item?.policyKey,definition:item?.definition})
-    if (select.isConnected) select.value = current
+    if (select.isConnected) {
+      select.value = current
+      select.disabled = !plugin.enabled
+    }
   }
   return select
 }
@@ -113,6 +117,7 @@ export function macroPolicies(steps,items) {
         continue
       }
       if (n.kind === 'if') { visit(n.then); visit(n.else); continue }
+      if (n.kind === 'try') { visit(n.body); visit(n.catch); visit(n.finally); continue }
       if (n.kind === 'flow') {
         if (n.probe) visit([n.probe])
         Object.values(n.branches).forEach(visit)
@@ -292,8 +297,14 @@ function serverList() {
 }
 
 refresh.onclick = () => reloadTools()
-async function reloadTools(method='ai.refresh',params={}) {
-  if (refresh.disabled) return
+// The trigger dialog can submit a second policy while the first is saving.
+// Apply changes in order, even when a catalog update replaces the controls.
+let reloadQueue = Promise.resolve()
+function reloadTools(method='ai.refresh',params={}) {
+  reloadQueue = reloadQueue.then(() => applyReload(method,params))
+  return reloadQueue
+}
+async function applyReload(method,params) {
   refresh.disabled = sideRefresh.disabled = true
   pluginList.inert = toolList.inert = sideTools.inert = true
   refresh.querySelector('span').textContent = method === 'ai.policy' ? '正在保存…' : '正在刷新…'

@@ -7,11 +7,13 @@ use crate::{
 };
 mod calls;
 mod debug;
+mod failure;
 mod flow;
 mod tasks;
 mod variables;
 pub mod worker;
 pub use debug::Debugger;
+use failure::{Fault, Policy};
 use flow::Flow;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -33,6 +35,8 @@ struct Node {
     shared_inputs: Vec<String>,
     #[serde(default)]
     drafts: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failure: Option<Policy>,
     #[serde(flatten)]
     action: Action,
 }
@@ -44,6 +48,7 @@ struct Node {
     rename_all_fields = "camelCase"
 )]
 enum Action {
+    Try(failure::Handler),
     Call(calls::Invocation),
     Task(tasks::Action),
     Break,
@@ -168,16 +173,16 @@ impl Engine {
         let grants = Grants::default();
         let mut run = self.session(&report, &grants, &self.cancelled);
         let mut variables = initial_scope(self.parameters.clone());
-        walk(
+        let control = walk(
             &self.nodes,
             &self.children,
             &mut variables,
             None,
             &mut |node, step| run.dispatch(node, step),
         )
-        .map_err(|error| run.child_error(error))?;
+        .map_err(|error| run.child_error(error.message))?;
         run.tools.check()?;
-        Ok((variables, run.returned))
+        Ok((variables, control.returned()))
     }
 
     fn session<'a>(
@@ -194,7 +199,6 @@ impl Engine {
             seq: 0,
             windows: None,
             debugging: false,
-            returned: None,
             children: &self.children,
             tasks: self.tasks.as_ref(),
             stack: Vec::new(),
@@ -249,7 +253,10 @@ pub struct Detector {
 
 impl Detector {
     pub fn new(node: &Value, entries: Vec<Entry>) -> Result<Self, String> {
-        if node["kind"] != "tool" || node["definition"].as_str().is_none_or(str::is_empty) {
+        if node["kind"] != "tool"
+            || !node["failure"].is_null()
+            || node["definition"].as_str().is_none_or(str::is_empty)
+        {
             return Err("请重新选择检测动作。".into());
         }
         let mut step = node.clone();
@@ -305,6 +312,9 @@ impl Condition {
         {
             return Err("请选择已声明支持轮询的只读检测动作。".into());
         }
+        Self::from_hint(hint)
+    }
+    fn from_hint(hint: &Value) -> Result<Self, String> {
         let field = hint["condition"]["field"]
             .as_str()
             .filter(|s| s.split('.').all(|p| !p.trim().is_empty()));
@@ -409,7 +419,13 @@ fn preflight(
         }
         let check = |path: &str| check_path(variables, path);
         node.shared_inputs = node.action.shared_inputs();
+        if node.failure.is_some() && !matches!(node.action, Action::Tool(_)) {
+            return Err("只有普通工具动作可以设置失败处理。".into());
+        }
         match &mut node.action {
+            Action::Try(handler) => {
+                falls_through &= handler.validate(entries, list, ids, variables, in_loop)?;
+            }
             Action::Call(call) => call.validate(variables)?,
             Action::Task(task) => task.validate(variables)?,
             Action::Break | Action::Continue => {
@@ -451,6 +467,9 @@ fn preflight(
             }
             Action::Tool(call) => {
                 call.validate(entries, list, variables, false)?;
+                if let Some(policy) = &node.failure {
+                    policy.validate(&entries[call.slot].spec)?;
+                }
                 call.publish(variables);
             }
             Action::Flow(flow) => {
@@ -671,7 +690,6 @@ struct Run<'a> {
     seq: usize,
     windows: Option<Value>,
     debugging: bool,
-    returned: Option<Value>,
     shared: &'a Shared,
     stop: &'a AtomicBool,
 }
@@ -681,9 +699,10 @@ enum StepData {
     Spawn(Result<Map<String, Value>, String>),
     Task(Result<String, String>),
     Enter(Result<Option<String>, String>),
-    Leave,
+    Leave(Result<String, String>),
+    Handler(failure::Phase),
     Jump,
-    Return(Result<Value, String>),
+    Return(Result<String, String>),
     Inspect(debug::Snapshot, bool),
     Load,
     Variable(Result<variables::Operands, String>, Option<String>),
@@ -692,12 +711,21 @@ enum StepData {
     Tool(Result<Map<String, Value>, String>),
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Serialize, Deserialize, PartialEq)]
 enum Control {
     Next,
     Break,
     Continue,
-    Return,
+    Return(Value),
+}
+
+impl Control {
+    fn returned(self) -> Option<Value> {
+        match self {
+            Self::Return(value) => Some(value),
+            _ => None,
+        }
+    }
 }
 
 pub fn return_preview(value: &Value) -> String {
@@ -711,8 +739,8 @@ fn walk(
     children: &calls::Children,
     variables: &mut Variables,
     mut debug: Option<&mut debug::Clock>,
-    dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, String>,
-) -> Result<Control, String> {
+    dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, Fault>,
+) -> Result<Control, Fault> {
     for node in nodes.iter().filter(|n| !n.disabled) {
         if let Some(clock) = debug.as_deref_mut() {
             clock.inspect(node, variables, false, dispatch)?;
@@ -720,6 +748,13 @@ fn walk(
         node.load_shared(variables, dispatch)?;
         let resolve = |path: &str| lookup(variables, path).map(|v| Some(v.clone()));
         match &node.action {
+            Action::Try(handler) => {
+                let signal =
+                    handler.drive(node, children, variables, debug.as_deref_mut(), dispatch)?;
+                if signal != Control::Next {
+                    return Ok(signal);
+                }
+            }
             Action::Task(task) => task.execute(node, variables, dispatch)?,
             Action::Call(call) => {
                 call.execute(node, children, variables, debug.as_deref_mut(), dispatch)?
@@ -734,10 +769,10 @@ fn walk(
             }
             Action::Return { value } => {
                 let mut output = value.clone();
-                let result = bindings(&mut output, &resolve).map(|()| output);
+                let result = bindings(&mut output, &resolve).map(|()| return_preview(&output));
                 node.clear_shared(variables);
                 dispatch(node, StepData::Return(result))?;
-                return Ok(Control::Return);
+                return Ok(Control::Return(output));
             }
             Action::Variable(action) => action.execute(node, variables, dispatch)?,
             Action::If {
@@ -766,7 +801,7 @@ fn walk(
                     &mut branch,
                     debug.as_deref_mut(),
                     dispatch,
-                )?;
+                );
                 // Ordinary action outputs retain their original if semantics.
                 variables.retain(|key, _| key.starts_with("局部."));
                 variables.extend(
@@ -774,6 +809,7 @@ fn walk(
                         .into_iter()
                         .filter(|(key, _)| !key.starts_with("局部.")),
                 );
+                let control = control?;
                 if control != Control::Next {
                     return Ok(control);
                 }
@@ -798,18 +834,22 @@ fn walk(
 }
 
 impl Run<'_> {
-    fn dispatch(&mut self, node: &Node, data: StepData) -> Result<Value, String> {
+    fn dispatch(&mut self, node: &Node, data: StepData) -> Result<Value, Fault> {
+        self.dispatch_inner(node, data).map_err(|mut error| {
+            error.node_id.clone_from(&node.id);
+            error
+        })
+    }
+
+    fn dispatch_inner(&mut self, node: &Node, data: StepData) -> Result<Value, Fault> {
         self.tools.check()?;
-        if self.returned.is_some() && !matches!(data, StepData::Leave) {
-            return Err("宏已返回，不能继续执行步骤。".into());
-        }
         if matches!(data, StepData::Load) {
-            return self.shared.load(&node.shared_inputs);
+            return Ok(self.shared.load(&node.shared_inputs)?);
         }
         if let Action::Call(call) = &node.action
             && !call.asynchronous()
         {
-            return self.invoke_child(node, call, data);
+            return Ok(self.invoke_child(node, call, data)?);
         }
         let report = self.report;
         let stack = calls::stack_value(&self.stack);
@@ -857,6 +897,12 @@ impl Run<'_> {
             report(event)
         };
         match (&node.action, data) {
+            (Action::Try(_), StepData::Handler(phase)) => {
+                self.seq += 1;
+                let (name, label) = phase.label();
+                Step::new(self.seq, 1, name, &emit).show("success", label)?;
+                Ok(Value::Null)
+            }
             (Action::Call(call), StepData::Spawn(args)) if call.asynchronous() => {
                 self.seq += 1;
                 let step = Step::new(self.seq, 1, "spawn", &emit);
@@ -872,9 +918,9 @@ impl Run<'_> {
                         self.stop,
                     )
                 });
-                tasks::report(step, name, result, !call.save_as.is_empty())
+                Ok(tasks::report(step, name, result, !call.save_as.is_empty())?)
             }
-            (Action::Task(task), StepData::Task(id)) => task.run(self, id, &emit),
+            (Action::Task(task), StepData::Task(id)) => Ok(task.run(self, id, &emit)?),
             (Action::Break | Action::Continue, StepData::Jump) => {
                 self.seq += 1;
                 let (name, label) = if matches!(node.action, Action::Break) {
@@ -895,19 +941,14 @@ impl Run<'_> {
                     Ok(value) => value,
                     Err(message) => {
                         step.show("error", &message)?;
-                        return Err(message);
+                        return Err(message.into());
                     }
                 };
-                step.emit(
-                    "success",
-                    "结束宏",
-                    json!({"result":return_preview(&value)}),
-                )?;
-                self.returned = Some(value);
+                step.emit("success", "结束宏", json!({"result":value}))?;
                 Ok(Value::Null)
             }
             (Action::Variable(action), StepData::Variable(data, _)) => {
-                action.report(self, data, &emit)
+                Ok(action.report(self, data, &emit)?)
             }
             (Action::If { .. }, StepData::Branch(result, _)) => {
                 self.seq += 1;
@@ -917,7 +958,7 @@ impl Run<'_> {
                     Ok(ok) => ok,
                     Err(message) => {
                         step.show("error", &message)?;
-                        return Err(message);
+                        return Err(message.into());
                     }
                 };
                 step.emit(
@@ -934,14 +975,14 @@ impl Run<'_> {
             (Action::Flow(flow), StepData::Tool(args)) => flow.invoke(self, args, &emit),
             (Action::Flow(flow), StepData::Probe(args)) => flow.sample(self, args, &emit),
             (Action::Tool(call), StepData::Tool(actual)) => {
-                let value = self.tool(call, actual, &emit)?;
+                let value = self.attempts(call, actual, node.failure.as_ref(), &emit)?;
                 Ok(if call.save_as.is_empty() {
                     Value::Null
                 } else {
                     value
                 })
             }
-            _ => Err("宏步骤类型不匹配。".into()),
+            _ => Err(Fault::fatal("宏步骤类型不匹配。")),
         }
     }
 
@@ -949,13 +990,17 @@ impl Run<'_> {
         &mut self,
         call: &Call,
         actual: Result<Map<String, Value>, String>,
+        timeout_ms: u64,
+        condition: Option<&Condition>,
         emit: &dyn Fn(Value) -> bool,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, Fault> {
         let title = window_selector(&call.args).and_then(Value::as_str);
         if title.is_some() && self.windows.is_none() {
             self.call(
                 self.list.ok_or("无法列出窗口。")?,
                 Ok(Map::new()),
+                None,
+                timeout_ms,
                 None,
                 &|mut event| {
                     // Implicit resolution should not expose unrelated window names.
@@ -968,7 +1013,7 @@ impl Run<'_> {
             )?;
         }
 
-        self.call(call.slot, actual, title, emit)
+        self.call(call.slot, actual, title, timeout_ms, condition, emit)
     }
 
     fn arguments(
@@ -992,8 +1037,10 @@ impl Run<'_> {
         index: usize,
         args: Result<Map<String, Value>, String>,
         title: Option<&str>,
+        timeout_ms: u64,
+        condition: Option<&Condition>,
         report: &dyn Fn(Value) -> bool,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, Fault> {
         self.seq += 1;
         let entry = &self.entries[index];
         let name = entry.spec["name"].as_str().ok_or("无效的工具。")?;
@@ -1001,7 +1048,7 @@ impl Run<'_> {
             Ok(value) => value,
             Err(message) => {
                 Step::new(self.seq, 1, name, report).show("error", &message)?;
-                return Err(message);
+                return Err(message.into());
             }
         };
         let emit = |mut event: Value| {
@@ -1011,12 +1058,19 @@ impl Run<'_> {
             report(event)
         };
         let step = Step::new(self.seq, 1, name, &emit);
-        let mut reply = self.tools.execute(entry, &arguments, step)?;
+        let mut reply = self
+            .tools
+            .execute_checked(entry, &arguments, step, timeout_ms, |value| {
+                if let Some(condition) = condition
+                    && !condition.matches(value)?
+                {
+                    return Err("未命中匹配条件。".into());
+                }
+                Ok(())
+            })
+            .map_err(Fault::fatal)?;
         if reply["ok"] != true {
-            return Err(reply["error"]
-                .as_str()
-                .unwrap_or("工具调用失败。")
-                .to_owned());
+            return Err(Fault::tool(&reply));
         }
         let value = reply["result"].take();
         if self.list == Some(index) {
@@ -1065,6 +1119,99 @@ mod tests {
         node["kind"] = json!("flow");
         node["branches"] = json!({"body":body});
         node
+    }
+
+    #[test]
+    fn tool_misses_are_values_unless_retry_is_requested() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = count.clone();
+        let mut find = entry(
+            "find",
+            move |_| json!({"found":calls.fetch_add(1, Ordering::SeqCst)==2}),
+        );
+        find.spec["macro"] = json!({"condition":{"field":"found","equals":true}});
+        let mut plain = action("a", "find", json!({}));
+        plain["saveAs"] = json!("first");
+        let mut retry = action("b", "find", json!({}));
+        retry["saveAs"] = json!("last");
+        retry["failure"] = json!({"requireMatch":true,"retries":2,"delayMs":0});
+        let states = RefCell::new(vec![]);
+        let (vars, _) = Engine::new(&json!([plain, retry]), vec![find])
+            .unwrap()
+            .execute(|e| {
+                if e["step"]["name"] == "find" && e["step"]["state"] != "running" {
+                    states.borrow_mut().push(e["step"]["state"].clone());
+                }
+                true
+            })
+            .unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        assert_eq!(vars["first"]["found"], false);
+        assert_eq!(vars["last"]["found"], true);
+        assert_eq!(states.into_inner(), ["success", "error", "success"]);
+    }
+
+    #[test]
+    fn cleanup_cannot_hide_an_uncaught_error_and_disabled_catch_is_empty() {
+        let steps = json!([{"kind":"try","id":"g","body":[action("bad","fail",json!({}))],
+            "catch":[{"id":"skip","kind":"return","disabled":true}],
+            "finally":[{"id":"finish","kind":"return","value":42}]}]);
+        let mut fail = entry("fail", |_| panic!());
+        fail.invoke = Arc::new(|_, _| Err("计算失败".into()));
+        let cleaned = Cell::new(false);
+        let err = Engine::new(&steps, vec![fail])
+            .unwrap()
+            .run(|e| {
+                if e["nodeId"] == "finish" {
+                    cleaned.set(true);
+                }
+                true
+            })
+            .unwrap_err();
+        assert_eq!(err, "计算失败");
+        assert!(cleaned.get());
+    }
+
+    #[test]
+    fn cleanup_runs_on_loop_jumps_and_keeps_macro_writes() {
+        let mut driver = controller(|ctx| {
+            let n = ctx["state"].as_u64().unwrap_or_default();
+            assert!(n < 2);
+            json!({"op":"run","branch":"body","state":n+1})
+        });
+        driver.spec["flow"]["loop"] = json!(true);
+        let body = json!([{"kind":"try","id":"g","body":[
+            {"id":"add","kind":"variable","scope":"macro","name":"n","op":"add","value":1},
+            {"id":"choose","kind":"if","left":"宏.n","op":"eq","right":1,
+            "then":[{"id":"next","kind":"continue"}],"else":[{"id":"exit","kind":"break"}]}],
+            "catch":[],"finally":[{"id":"cleanup","kind":"variable","scope":"macro","name":"cleaned","op":"add","value":1}]}]);
+        let (vars, _) = Engine::new(&json!([flow_node("loop", body)]), vec![driver])
+            .unwrap()
+            .execute(|_| true)
+            .unwrap();
+        assert_eq!(*vars["宏.cleaned"], 2);
+        assert_eq!(*vars["宏.n"], 2);
+    }
+
+    #[test]
+    fn policies_and_catch_bindings_are_checked_before_execution() {
+        for policy in [
+            json!({"retries":101}),
+            json!({"delayMs":86400001}),
+            json!({"timeoutMs":-1}),
+            json!({"drafts":{"retries":"1.2"}}),
+            json!({"requireMatch":true}),
+        ] {
+            let mut tool = action("test", "edit", json!({}));
+            tool["failure"] = policy;
+            assert!(Engine::new(&json!([tool]), vec![entry("edit", |_| panic!())]).is_err());
+        }
+        let read = json!({"id":"read","kind":"return","value":{"$var":"错误.message"}});
+        for key in ["body", "catch", "finally"] {
+            let mut node = json!({"id":"block","kind":"try","body":[],"catch":[],"finally":[]});
+            node[key] = json!([read]);
+            assert_eq!(Engine::new(&json!([node]), vec![]).is_ok(), key == "catch");
+        }
     }
 
     #[test]

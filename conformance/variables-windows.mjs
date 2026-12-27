@@ -25,7 +25,13 @@ const items=[
       then:[variable('setX','macro','坐标','set',{$var:'共享.目标.x'})],else:[]},
     variable('useX','macro','坐标','read')
   ]),
-  macro('check','检查重启',[{...shared('timeout','wait',46),timeoutMs:500}])
+  macro('check','检查重启',[{...shared('timeout','wait',46),timeoutMs:500}]),
+  macro('numbers','数字草稿',[
+    local('amount',7),
+    {kind:'if',id:'match',left:'局部.单价',op:'eq',right:7,then:[],else:[]},
+    {kind:'call',id:'invoke',macroId:'edit',args:{编号:7}},
+    {kind:'return',id:'answer',value:7}
+  ])
 ]
 const role=name=>'[data-role="'+name+'"]'
 const el=selector=>'document.querySelector('+JSON.stringify(selector)+')'
@@ -86,6 +92,10 @@ async function prepare(){
   // Obtain the installed controller definition from the editor before seeding its body.
   await select('scope')
   await add('repeat_count')
+  await fill('[data-param="count"]','1e309')
+  const invalid=(await save()).items.find(m=>m.id==='scope').steps[1]
+  assert.equal(invalid.drafts.count,'1e309')
+  assert.equal(invalid.args.count,3)
   await fill('[data-param="count"]','2')
   const saved=await save()
   await app.close()
@@ -163,6 +173,41 @@ async function manualShared(){
   await click(role('shared-delete-ok'))
   await wait('!'+el(path))
   console.log('PASS shared object creation, atomic compare-set, typed field binding and manual deletion')
+
+  const set=value=>ui(`import('./protocol.js').then(({request})=>request('macro.shared',${JSON.stringify(value)}))`)
+  const prefix='x'.repeat(5000)
+  const old=await set({op:'set',name:'目标',value:prefix+'old'})
+  await click(role('macro-shared-vars')+' .ms-value:has([data-var-path="共享.目标"]) '+role('shared-delete'))
+  const updated=await set({op:'set',name:'目标',value:prefix+'new',expectedVersion:old.versions.目标})
+  assert.equal(old.variables.目标,updated.variables.目标)
+  await click(role('shared-delete-ok'))
+  await wait(el('#ms-editor [role=alert]')+'?.textContent.includes("已变化")')
+  assert.equal((await set({op:'list'})).versions.目标,updated.versions.目标)
+  await click('#ms-editor footer button[type=button]')
+  console.log('PASS stale delete rejected for identical clipped previews')
+}
+const unsafeInputs=[
+  ['amount','variable-value','9007199254740993'],
+  ['match','macro-condition-right','-9007199254740993'],
+  ['invoke','call-value','{"ids":[1e309]}'],
+  ['answer','return-value','[{"id":9007199254740993}]']
+]
+async function numbers(reopened=false){
+  await select('numbers')
+  for(const [id,field,text] of unsafeInputs){
+    const card='.mc-card[data-node-id="'+id+'"]'
+    const input=card+' '+role(field)
+    if(!await ui('!!'+el(input)))await click(card+' '+role('macro-expand'))
+    if(!reopened)await fill(input,text)
+    assert.equal(await ui(el(input)+'.value'),text)
+    assert.match(await ui(el(card+' .mc-warning')+'.textContent'),/数字超出安全范围/)
+    if(reopened)await fill(input,'"9007199254740993"')
+  }
+  const steps=(await save()).items.find(m=>m.id==='numbers').steps
+  for(const step of steps)assert.equal(!!step.drafts,!reopened)
+  const [a,b,c,d]=steps
+  assert.deepEqual([a.value,b.right,c.args.编号,d.value],Array(4).fill(reopened?'9007199254740993':7))
+  if(reopened)console.log('PASS unsafe literals restored as drafts after restart, quoted identifiers preserved')
 }
 async function restart(){
   await app.close()
@@ -182,7 +227,9 @@ try{
   await concurrent()
   await debug()
   await manualShared()
+  await numbers()
   await restart()
+  await numbers(true)
 }catch(error){
   if(app)console.error(await ui('['+status+'?.textContent,document.querySelector(".toast")?.textContent,document.querySelector(".mc-log")?.innerText]').catch(()=>null))
   throw error

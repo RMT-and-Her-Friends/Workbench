@@ -121,6 +121,18 @@ body:not(.macro-mode) #macro-workspace,
 .mc-flow-options:not([open]) .icon {transform:rotate(-90deg)}
 .mc-flow-options .mc-output {border:0;padding:0}
 .mc-flow-options .mc-output span,.mc-caption {overflow-wrap:anywhere}
+.mc-failure {margin-top:6px;border-top:0}
+.mc-failure summary {padding-top:0}
+.mc-failure summary span {color:var(--muted);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mc-failure-numbers {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,176px),1fr));gap:7px 16px;margin:9px 0}
+.mc-failure-numbers label {display:grid;grid-template-columns:86px minmax(0,1fr);align-items:center;gap:5px}
+.mc-failure-options,.mc-failure-options label {display:flex;align-items:center;gap:5px}
+.mc-failure-options {flex-wrap:wrap;column-gap:16px}
+.mc-failure-options label,.mc-failure-options input {cursor:pointer}
+.mc-failure-options input {margin:0;accent-color:var(--accent);width:15px;height:15px}
+.mc-failure-hint,.mc-failure-risk,.mc-failure .mc-warning {margin-top:5px}
+.mc-failure-hint {color:var(--muted)}
+.mc-failure-risk {color:#ffd48b}
 .mc-if {display:grid;grid-template-columns:minmax(0,1.6fr) minmax(104px,.8fr) minmax(0,1fr);gap:12px}
 .mc-if label {display:grid;gap:3px;color:var(--soft);font-size:12px}
 @container (min-width:690px) {

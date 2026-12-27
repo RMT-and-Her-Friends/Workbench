@@ -9,6 +9,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError, Sender},
     },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -208,11 +209,67 @@ impl<'a> ToolSession<'a> {
         Err("当前平台不支持前台输入。".into())
     }
 
+    // Only the invocation is timed. Keep it on the calling thread so that
+    // cancellation and cleanup finish before another action can be dispatched.
+    fn invoke<T>(
+        &self,
+        timeout_ms: u64,
+        call: impl FnOnce(&AtomicBool) -> T,
+    ) -> Result<Option<T>, String> {
+        if timeout_ms == 0 {
+            return Ok(Some(call(self.cancelled)));
+        }
+        let limit = Duration::from_millis(timeout_ms);
+        let cancelled = self.cancelled;
+        let stop = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let stop = &stop;
+            // Send the start time after spawning. Dropping the sender wakes
+            // the watcher immediately on completion, including on unwind.
+            let (timer, watch) = mpsc::channel::<Instant>();
+            thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    let Ok(start) = watch.recv() else { return };
+                    loop {
+                        let left = limit.saturating_sub(start.elapsed());
+                        if left.is_zero() || cancelled.load(Ordering::Acquire) {
+                            stop.store(true, Ordering::Release);
+                            return;
+                        }
+                        if watch.recv_timeout(left.min(Duration::from_millis(10)))
+                            != Err(RecvTimeoutError::Timeout)
+                        {
+                            return;
+                        }
+                    }
+                })
+                .map_err(|e| format!("无法监控工具执行超时。{e}"))?;
+            self.check()?;
+            let start = Instant::now();
+            timer.send(start).map_err(|_| "工具超时监控已停止。")?;
+            let result = call(stop);
+            let on_time = start.elapsed() < limit;
+            drop(timer);
+            Ok(on_time.then_some(result))
+        })
+    }
+
     pub fn execute(
         &mut self,
         entry: &Entry,
         arguments: &str,
+        step: Step<'_>,
+    ) -> Result<Value, String> {
+        self.execute_checked(entry, arguments, step, 0, |_| Ok(()))
+    }
+
+    pub fn execute_checked(
+        &mut self,
+        entry: &Entry,
+        arguments: &str,
         mut step: Step<'_>,
+        timeout_ms: u64,
+        validate: impl FnOnce(&Value) -> Result<(), String>,
     ) -> Result<Value, String> {
         let name = step.name;
         let local = matches!(self.origin, Origin::Macro);
@@ -312,8 +369,11 @@ impl<'a> ToolSession<'a> {
         self.check()?;
         step.show("running", "")?;
         self.check()?;
-        let result = (entry.invoke)(action.args, self.cancelled);
+        let result = self.invoke(timeout_ms, |stop| (entry.invoke)(action.args, stop))?;
         self.check()?;
+        let Some(result) = result else {
+            return step.error("timeout", &format!("工具执行超时（{timeout_ms} 毫秒）。"));
+        };
         match result {
             Ok(mut value) => {
                 if name == "list_windows" {
@@ -344,6 +404,9 @@ impl<'a> ToolSession<'a> {
                         None => return step.error("denied", "等待选择超时。"),
                         _ => return step.error("denied", "用户跳过了这个问题。"),
                     }
+                }
+                if let Err(message) = validate(&value) {
+                    return step.error("condition_failed", &message);
                 }
                 let mut summary = ai_tools::summary(name, &value);
                 if entry.spec["group"] == "input"
@@ -448,6 +511,119 @@ impl<'a> Step<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    fn tool(run: impl Fn(&AtomicBool) -> Result<Value, String> + Send + Sync + 'static) -> Entry {
+        Entry {
+            spec: json!({"name":"demo","server":"test","rawName":"demo","group":"external"}),
+            invoke: Arc::new(move |_, stop| run(stop)),
+            remember: None,
+        }
+    }
+
+    fn wait_for_stop(stop: &AtomicBool) {
+        let start = Instant::now();
+        while !stop.load(Ordering::Acquire) {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn timeout_waits_for_cleanup_and_only_stops_one_invocation() {
+        let (approval, grants, cancelled) = (
+            Approval::default(),
+            Grants::default(),
+            AtomicBool::new(false),
+        );
+        let mut session = ToolSession::new(&approval, &cancelled, &grants, Origin::Macro);
+        let cleaned_up = Arc::new(AtomicBool::new(false));
+        let done = cleaned_up.clone();
+        let slow = tool(move |stop| {
+            wait_for_stop(stop);
+            thread::sleep(Duration::from_millis(10));
+            done.store(true, Ordering::Release);
+            Ok(json!("late result"))
+        });
+        let report = |event: Value| {
+            if event["step"]["state"] == "error" {
+                assert!(cleaned_up.load(Ordering::Acquire));
+            }
+            true
+        };
+        let reply = session
+            .execute_checked(
+                &slow,
+                "{}",
+                Step::new(1, 1, "demo", &report),
+                10,
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(reply["code"], "timeout");
+        assert!(cleaned_up.load(Ordering::Acquire));
+        let next = tool(|stop| {
+            assert!(!stop.load(Ordering::Acquire));
+            Ok(json!(42))
+        });
+        let reply = session
+            .execute(&next, "{}", Step::new(2, 1, "demo", &report))
+            .unwrap();
+        assert_eq!(reply["result"], 42);
+    }
+
+    #[test]
+    fn cancelling_the_macro_interrupts_a_timed_call() {
+        let (approval, grants, cancelled) = (
+            Approval::default(),
+            Grants::default(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut session = ToolSession::new(&approval, &cancelled, &grants, Origin::Macro);
+        let abort = cancelled.clone();
+        let entry = tool(move |stop| {
+            abort.store(true, Ordering::Release);
+            wait_for_stop(stop);
+            Err(CANCELLED.into())
+        });
+        let reply = session.execute_checked(
+            &entry,
+            "{}",
+            Step::new(1, 1, "demo", &|_| true),
+            60_000,
+            |_| Ok(()),
+        );
+        assert_eq!(reply.unwrap_err(), CANCELLED);
+    }
+
+    #[test]
+    fn timeout_excludes_approval_and_preserves_denial() {
+        let (approval, grants, cancelled) = (
+            Approval::default(),
+            Grants::default(),
+            AtomicBool::new(false),
+        );
+        let mut session = ToolSession::new(&approval, &cancelled, &grants, Origin::Macro);
+        let mut entry = tool(|_| Ok(json!(42)));
+        entry.spec["approval"] = json!(true);
+        for (decision, expected) in [("once", "success"), ("deny", "denied")] {
+            let report = |event: Value| {
+                if let Some(ticket) = event["ticket"].as_str() {
+                    thread::sleep(Duration::from_millis(60));
+                    approval.decide(ticket, decision).unwrap();
+                }
+                true
+            };
+            let reply = session
+                .execute_checked(&entry, "{}", Step::new(1, 1, "demo", &report), 40, |_| {
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(reply["code"].as_str().unwrap_or("success"), expected);
+            assert_eq!(reply["ok"], decision == "once");
+        }
+    }
+
     #[test]
     fn approval_is_single_use_and_cannot_be_replayed_across_jobs() {
         let first = Approval::default();

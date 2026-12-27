@@ -115,9 +115,9 @@ async function setPaused(paused){
 function autoRun({id,macroId,triggerId}){
   // A library dialog may rename, move or delete the selected macro. Its
   // completion must never replace an authorization prompt for a live run.
-  if(monitoring.paused||!library||find('#macro-pop[open],#action[open] [data-role^="macro-"]'))return
+  if(monitoring.paused||!library||find('#macro-pop[open],#macro-triggers[open],#action[open] [data-role^="macro-"]'))return
   const item=parent(macroId)
-  if(running(item)||(item===active&&find('#macro-triggers[open]')))return
+  if(running(item))return
   const t=enabled(item).find(t=>t.id===triggerId)
   if(!t)return
   if(saved!==version||writing){
@@ -190,12 +190,12 @@ export function leaveMacros(){
   find('.chat-item.active')?.setAttribute('aria-current','true')
 }
 export function macroKeys(e){
-  const current=visible()?running():jobs.size===1?jobs.values().next().value:null
-  if(e.key==='Escape'&&current&&!find('dialog[open]')){
+  if(!visible()||find('dialog[open]'))return false
+  const current=running()
+  if(e.key==='Escape'&&current){
     stop(current)
     return true
   }
-  if(!visible()||find('dialog[open]'))return false
   if(e.key==='Escape'&&(dismissOverlay()||edit.sidebar.dismiss()))return true
   if(e.ctrlKey||e.metaKey){
     if(e.key.toLowerCase()==='s'){e.preventDefault();persist();return true}
@@ -530,7 +530,8 @@ function showStep({nodeId,step,result,stack,child},scroll,debug){
   const name=info?.action==='variable'&&step.output&&['running','success'].includes(step.state)?step.output:step.name==='list_windows'?'列出窗口':
     info&&step.name===info.probeName?info.probeTitle:(nested?child?.title:target?.querySelector('strong')?.textContent)||step.name
   const call=['call','spawn'].includes(step.name)&&['running','success'].includes(step.state)
-  const label=call?name+' · '+step.output:name
+  const phase=({try:'尝试',catch:'捕获异常',finally:'最终执行',retry:'重试',ignore:'忽略失败'})[step.name]
+  const label=call?name+' · '+step.output:phase?name+' · '+phase:name
   const title=nested?[...stack.map(frame=>frame.name),label].join(' › '):label
   const text=({approval:'等待授权',running:'执行中',success:'已完成',denied:'已拒绝',error:'失败',stopped:'已停止'})[step.state]||'准备执行'
   const elapsed=debug&&step.state!=='running'&&step.elapsedMs!=null?' · '+step.elapsedMs+' ms':''
@@ -566,6 +567,7 @@ function showStatus(job,summary){
   if(!job)return setState('idle','就绪')
   if(job.stopping)return setState('running','正在停止…')
   if(job.state)return setState(job.state,job.prefix+job.message)
+  if(job.checking&&!job.approval)return setState('running','正在确认运行状态，可随时停止')
   if(job.pick)return setState('running','选择窗口')
   if(paused(job)){
     const reason=({entry:'调试开始',step:'单步完成',pause:'调试暂停',breakpoint:'命中断点'})[job.debug.reason]||'调试暂停'
@@ -719,6 +721,26 @@ function startedTask(data){
   refreshJobs(job)
   if(isClosing())stop(job)
 }
+// The host processes requests in order. A delayed start reply is not a
+// terminal event. Keep controls and approval routing until the host confirms.
+async function checkStart(job){
+  job.checking=true
+  if(job.item===active)showRecord()
+  refreshJobs(job)
+  while(jobs.has(job.id)){
+    try{
+      const live=await request('macro.running',{id:job.id})
+      if(!jobs.has(job.id))return
+      job.checking=false
+      if(!live)return complete(job,'未收到启动回执，已确认本次运行不在执行中。',job.stopping)
+      if(job.item===active)showRecord()
+      refreshJobs(job)
+      return
+    }catch{
+      await new Promise(resolve=>setTimeout(resolve,1000))
+    }
+  }
+}
 function start(pick=false,item=active,trigger=null,debug=false){
   if(isClosing()||running(item)||(pick&&picker))return
   let resolve
@@ -743,7 +765,11 @@ function start(pick=false,item=active,trigger=null,debug=false){
     }
     job.started=true
     await request(pick?'macro.windows':'macro.run',{id:job.id,revision,macroId:item?.id,trigger:trigger?.id,debug:debug||undefined})
-  })().catch(error=>complete(job,detail(error)))
+  })().catch(error=>{
+    if(!jobs.has(job.id))return
+    if(job.started&&['hostTimeout','disconnected'].includes(error.code))return checkStart(job)
+    complete(job,detail(error))
+  })
   return done
 }
 async function pickWindow(){

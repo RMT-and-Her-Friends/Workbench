@@ -55,8 +55,8 @@ impl Action {
         &self,
         node: &Node,
         vars: &mut Variables,
-        dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, String>,
-    ) -> Result<(), String> {
+        dispatch: &mut impl FnMut(&Node, StepData) -> Result<Value, super::Fault>,
+    ) -> Result<(), super::Fault> {
         let mut id = self.task_id.clone();
         let resolved = bindings(&mut id, &|path| lookup(vars, path).map(|v| Some(v.clone())))
             .and_then(|()| {
