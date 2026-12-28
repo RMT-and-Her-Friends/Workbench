@@ -249,7 +249,7 @@ export function planEdit({item,action,names,calls,path,triggerName}){
     function inspect(value,source){
       if(source==='result'||typeof value!=='string')return
       const [root,name]=value.split('.',2)
-      if(root==='参数'&&(names.has(name)||changes.has(name)))stale=true
+      if(root==='参数'&&(renamedKeys.has(name)||changes.has(name)))stale=true
     }
     const steps=node.kind==='macro'?node.steps:[node]
     const end=inputBindings(steps,(value,obj,key,where,source)=>inspect(value,source))

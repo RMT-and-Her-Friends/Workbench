@@ -75,6 +75,8 @@ struct Data {
     paused_at: Option<Instant>,
     last_ms: u64,
     events: Vec<Value>,
+    // Clock advance per row, independent of the key data erased on revoke.
+    advances_ms: Vec<u64>,
     // A desktop gesture is emitted on release. Restore its position at
     // press time only after the field observer has finished using indexes.
     gestures: Vec<(std::ops::Range<usize>, u64)>,
@@ -96,6 +98,7 @@ impl Data {
             paused_at: None,
             last_ms: 0,
             events: vec![],
+            advances_ms: vec![],
             gestures: vec![],
             bytes: 0,
             warnings: vec![],
@@ -166,8 +169,30 @@ impl Data {
 
     fn draft(&mut self) -> Value {
         self.revoke_typing();
+        // A removed key consumed both its preceding gap and its hold time.
+        // Carry that time to the next visible event, keeping indexes stable.
+        let mut advances = self.advances_ms.drain(..);
+        let mut restore = |rows: &mut [Value], mut skipped: u64| {
+            for (row, advance) in rows.iter_mut().zip(&mut advances) {
+                if row.is_null() {
+                    skipped += advance;
+                } else if skipped != 0 {
+                    row["gapMs"] = json!(row["gapMs"].as_u64().unwrap() + skipped);
+                    skipped = 0;
+                }
+            }
+            skipped
+        };
+        let mut cursor = 0;
         for (range, release_gap) in self.gestures.drain(..) {
+            let before = restore(&mut self.events[cursor..range.start], 0);
+            cursor = range.end;
             let rows = &mut self.events[range];
+            // Both playback choices start at the same preceding event. Only
+            // the skipped-gesture timeline needs time lost during the drag.
+            let (gesture, inside) = rows.split_last_mut().unwrap();
+            let tail = restore(inside, before);
+            restore(std::slice::from_mut(gesture), before);
             rows.rotate_right(1);
             // gapMs describes playing the gesture first. If skipped, restore
             // the original gaps and the time from the last event to release.
@@ -177,15 +202,17 @@ impl Data {
                     gaps.push(std::mem::replace(&mut row["gapMs"], json!(0)));
                 }
             }
-            gaps.push(json!(release_gap));
+            gaps.push(json!(release_gap + tail));
             rows[0]["gapsWithoutGestureMs"] = Value::Array(gaps);
         }
+        restore(&mut self.events[cursor..], 0);
         self.events.retain(|event| !event.is_null());
         json!({"events":std::mem::take(&mut self.events),"warnings":self.warnings})
     }
 
     fn push(&mut self, mut event: Value, start: u64, end: u64, frame: Option<&str>) -> bool {
         event["gapMs"] = json!(start.saturating_sub(self.last_ms));
+        let advance = end.saturating_sub(self.last_ms);
         self.last_ms = end.max(self.last_ms);
         self.bytes += event.to_string().len();
         if self.bytes > MAX_BYTES {
@@ -200,6 +227,7 @@ impl Data {
                 self.warn("缩略图已达到内存上限，后续只保留动作。");
             }
         }
+        self.advances_ms.push(advance);
         self.events.push(event);
         true
     }
@@ -802,19 +830,52 @@ mod tests {
     fn desktop_drag_restores_multiple_gaps_after_private_rows_are_removed() {
         let mut data = Data::new();
         let focus = json!({"variants":[{"source":"window"}],"selected":true});
+        let private = json!({"key":"private-key","selected":true});
         data.push(focus.clone(), 100, 100, None);
         let press = data.pointer_start(150);
+        data.push(private.clone(), 180, 200, None);
+        data.typing.stage(1);
+        data.revoke_typing();
         data.push(focus.clone(), 210, 210, None);
-        data.push(json!({"selected":true}), 210, 210, None);
-        data.typing.stage(2);
+        data.push(private.clone(), 215, 230, None);
+        data.typing.stage(3);
+        data.push(private.clone(), 235, 245, None);
+        data.typing.stage(4);
         data.push(focus, 260, 260, None);
+        data.push(private, 270, 320, None);
+        data.typing.stage(6);
         assert!(data.push_cross_window(json!({"selected":true}), &press, 350));
         let draft = data.draft();
         let rows = draft["events"].as_array().unwrap();
         assert_eq!(rows.len(), 4);
+        assert!(!draft.to_string().contains("private-key"));
+        assert_eq!(rows[1]["gapMs"], 50);
         assert_eq!(rows[1]["gapsWithoutGestureMs"], json!([110, 50, 90]));
         assert_eq!(rows[2]["gapMs"], 0);
         assert_eq!(rows[3]["gapMs"], 0);
+    }
+
+    #[test]
+    fn removed_keys_before_and_after_a_drag_keep_both_timelines() {
+        let mut data = Data::new();
+        let focus = json!({"variants":[{"source":"window"}],"selected":true});
+        data.push(focus.clone(), 100, 100, None);
+        data.push(json!({"key":"A"}), 110, 130, None);
+        data.typing.stage(1);
+        let press = data.pointer_start(150);
+        data.revoke_typing();
+        data.push(focus.clone(), 210, 210, None);
+        assert!(data.push_cross_window(json!({"selected":true}), &press, 350));
+        data.push(json!({"key":"B"}), 355, 365, None);
+        data.typing.stage(4);
+        data.push(focus, 370, 370, None);
+        let draft = data.draft();
+        let rows = draft["events"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[1]["gapMs"], 50);
+        assert_eq!(rows[1]["gapsWithoutGestureMs"], json!([110, 140]));
+        assert_eq!(rows[2]["gapMs"], 0);
+        assert_eq!(rows[3]["gapMs"], 20);
     }
 
     #[test]

@@ -217,6 +217,22 @@ for(const [field,extra] of [
   assert.deepEqual(other.steps[0].args,{unrelated:1000})
 })
 
+for(const direction of ['undo','redo'])test('renaming an input prunes '+direction+' of a check on the destination name',()=>{
+  const h=stepHistory(),item=macro('source',variable('keep'))
+  item.action=oldInput()
+  const check={id:'check',kind:'if',op:'exists',left:'参数.new',right:null,then:[variable('hit')],else:[]}
+  if(direction==='undo')item.steps.unshift(check)
+  h.watch(item)
+  if(direction==='undo')item.steps.shift()
+  else item.steps.unshift(check)
+  h.record(item)
+  if(direction==='redo')h.move(item,'undo')
+  assert.ok(h.can(item,direction))
+  renameInput(h,[item])
+  assert.equal(h.can(item,direction),false)
+  assert.deepEqual(item.steps,[variable('keep')])
+})
+
 test('renaming inputs prunes an undo that exposes an unchanged binding, preserving newer shadowed edits',()=>{
   const h=stepHistory(),item=macro('source',readInput())
   item.action=oldInput()
