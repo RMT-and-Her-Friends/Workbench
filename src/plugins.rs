@@ -240,7 +240,7 @@ fn valid_extensions(value: &Value) -> bool {
 }
 
 fn manifest(bytes: &[u8], warnings: &mut Vec<String>) -> Result<Map<String, Value>, String> {
-    let obj: Map<String, Value> = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
+    let mut obj: Map<String, Value> = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
     let name = obj.get("name").and_then(Value::as_str).ok_or(INVALID)?;
     if obj.get("$schema").and_then(Value::as_str) != Some(SCHEMA)
         || !(1..=64).contains(&name.len())
@@ -272,6 +272,11 @@ fn manifest(bytes: &[u8], warnings: &mut Vec<String>) -> Result<Map<String, Valu
         if !ok {
             return Err(INVALID.into());
         }
+    }
+    // ZIP previews and existing installs must compare the same version.
+    // Keep the original manifest bytes for trust stamps and package digests.
+    if let Some(Value::String(version)) = obj.get_mut("version") {
+        *version = version.trim().to_owned();
     }
     Ok(obj)
 }

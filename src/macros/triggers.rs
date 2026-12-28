@@ -608,6 +608,7 @@ impl Scheduler {
     }
 
     pub(super) fn started_job(&mut self, owner: &str, id: &str, automatic: bool) {
+        self.mark_toggle_boundary(owner);
         self.shortcuts.started(owner, id, automatic);
         self.started(owner);
     }
@@ -626,6 +627,8 @@ impl Scheduler {
     // have changed the source. Ask for its current cursor immediately, without
     // replaying the busy interval or skipping a whole idle polling interval.
     pub fn finished(&mut self, owner: &str) -> bool {
+        // A still-queued stop must never become a fresh start after reaping.
+        self.mark_toggle_boundary(owner);
         self.shortcuts.finished(owner);
         if self.paused() {
             return false;
@@ -1523,6 +1526,76 @@ mod tests {
             manager.triggers.configure(vec![timer()], false);
             assert!(manager.triggers.active());
         }
+    }
+
+    #[test]
+    fn queued_resumes_cannot_undo_a_later_emergency() {
+        use crate::host::inbox::Inbox;
+        use std::sync::mpsc;
+
+        let dir = std::env::temp_dir().join(storage::unique());
+        std::fs::create_dir(&dir).unwrap();
+        let root = dunce::canonicalize(&dir).unwrap();
+        let registry = Registry::open(&root, |_| {});
+        let stops = Stops::default();
+        let mut manager = super::super::Manager::new(stops.clone());
+        manager
+            .triggers
+            .watches
+            .push(watch(Source::Interval(Duration::from_secs(30))));
+        manager.triggers.user_paused = true;
+        let cancelled = manager.runs.track("manual", Some("other"));
+        let (release, wait) = mpsc::channel::<()>();
+        let run = manager.runs.by_id.get_mut("manual").unwrap();
+        run.thread = thread::spawn(move || {
+            let _ = wait.recv();
+        });
+        let ticket = stops.reserve("", "manual", Some("other")).unwrap();
+        stops
+            .activate(ticket, "manual", &run.control, false)
+            .unwrap();
+
+        let (tx, rx) = mpsc::sync_channel(3);
+        let inbox = Inbox::new(stops.clone());
+        let resume = || {
+            let raw = r#"{"epoch":"","id":1,"method":"macro.pauseTriggers","params":{"paused":false,"emergencyVersion":2}}"#;
+            assert!(inbox.dispatch(&tx, raw).is_none());
+        };
+        resume();
+        stops.emergency();
+        assert!(cancelled.load(Ordering::Acquire));
+        resume();
+        stops.emergency();
+        resume();
+        stops.stop_all("").unwrap();
+        for expected in [true, true, false] {
+            let message = manager.receive(&rx, &registry, |_, _| {}).unwrap();
+            assert!(manager.triggers.paused());
+            let request = message.request().unwrap();
+            let status = manager
+                .handle(
+                    &root,
+                    &registry,
+                    &request.method,
+                    &request.params,
+                    message.start,
+                    |_, _| true,
+                )
+                .unwrap();
+            assert_eq!(status["paused"], expected);
+            assert_eq!(manager.triggers.active(), !expected);
+        }
+        stops.stop_all("").unwrap();
+        manager.interrupted(|_, _| {});
+        assert!(!manager.triggers.paused());
+        manager.triggers.pause(true, true);
+        stops.stop_all("").unwrap();
+        manager.interrupted(|_, _| {});
+        assert!(manager.triggers.paused());
+        drop(release);
+        drop(manager);
+        registry.shutdown();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

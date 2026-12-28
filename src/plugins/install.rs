@@ -135,13 +135,9 @@ fn plan(
     package: &Package<'_>,
 ) -> Result<(Target, Value), String> {
     let doc = &package.doc;
-    let field = |k: &str| {
-        doc.get(k)
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim()
-    };
+    let field = |k: &str| doc.get(k).and_then(Value::as_str).unwrap_or_default();
     let name = field("name");
+    let display_name = field("displayName").trim();
     let version = field("version");
     if version.is_empty() || version.len() > 128 || version.chars().any(char::is_control) {
         return Err("请在 plugin.json 中填写有效版本。".into());
@@ -168,7 +164,7 @@ fn plan(
         return Err("插件包版本低于已安装版本，请使用回退。".into());
     }
     let preview = json!({"name":name,"version":version,
-        "displayName":if field("displayName").is_empty(){name}else{field("displayName")},
+        "displayName":if display_name.is_empty(){name}else{display_name},
         "bundled":target.area.bundled,"signed":signed,"enabled":target.enabled,
         "installedVersion":installed.map(|p| &p.version),"installedStamp":installed.map(|p|&p.stamp),
         "installedDigest":target.fingerprint,"sha256":digest(bytes),"size":package.size,"files":package.files});
@@ -263,11 +259,8 @@ pub(crate) fn previous(home: &Path, bundled: &Path, name: &str) -> Option<String
     let area = Area::new(home, bundled, bundled_name(name)).ok()?;
     let receipt = area.receipt(name).ok()??;
     area.backup(&receipt).ok()??;
-    receipt.version.map(|s| {
-        if s.is_empty() {
-            "未知版本".into()
-        } else {
-            s
-        }
+    receipt.version.map(|s| match s.trim() {
+        "" => "未知版本".into(),
+        version => version.to_owned(),
     })
 }

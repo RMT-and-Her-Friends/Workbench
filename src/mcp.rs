@@ -293,6 +293,14 @@ impl Server {
     fn state(&self) -> State {
         self.catalog.state.lock().unwrap().clone()
     }
+    fn pending_change(&self) -> Option<Refresh> {
+        // Wakes are coalesced across services and catalog-only publications.
+        // The unacknowledged revision belongs to this exact connection.
+        let state = self.catalog.state.lock().unwrap();
+        let connection = state.connection.as_ref()?;
+        (!connection.closed() && connection.revision() != state.revision)
+            .then_some(Refresh::Observer(connection.generation))
+    }
     fn has_tool(&self, expected: &Value, connection: Option<u64>) -> bool {
         let state = self.catalog.state.lock().unwrap();
         // A monitoring request queued before a reconnect must not send its
@@ -586,6 +594,13 @@ impl Server {
             return Ok(current);
         }
         let live = current.connection.as_ref().filter(|c| !c.closed());
+        // A concurrent listing can fail or replace the connection while this
+        // notification waits for the endpoint lock. Never reconnect here.
+        if let Refresh::Observer(generation) = reason
+            && live.is_none_or(|c| c.generation != generation)
+        {
+            return Ok(current);
+        }
         if isolated
             && !discovery
             && live.is_none()
@@ -597,7 +612,7 @@ impl Server {
             return Ok(current);
         }
         // A cancelled service may still own the device while shutting down.
-        // Wait before spawning, including on a background refresh or reload.
+        // Wait before spawning on a call or explicit reload.
         let slot = match (&self.process_slot, live) {
             (Some(slot), None) => Some(
                 timeout(SHUTDOWN, slot.clone().acquire_owned())
@@ -661,7 +676,10 @@ impl Server {
                 || next.error != current.error
                 || next.version != current.version);
         *endpoint.state.lock().unwrap() = next;
-        if publish {
+        // A notification during the first listing may have been consumed
+        // before the newly connected service became visible to the observer.
+        let pending = live.is_none() && !isolated && self.pending_change().is_some();
+        if publish || pending {
             let _ = self.wake.try_send(());
         }
         result
@@ -913,7 +931,7 @@ fn decode(
 #[derive(Clone, Copy)]
 enum Refresh {
     Reload,
-    Observer,
+    Observer(u64),
     Call,
 }
 
@@ -1029,7 +1047,7 @@ impl Registry {
                 let Some(registry) = weak.upgrade() else {
                     break;
                 };
-                registry.refresh(Refresh::Observer);
+                registry.refresh(Server::pending_change);
                 notify(registry.snapshot());
             }
         });
@@ -1189,16 +1207,19 @@ impl Registry {
         active.catalog = catalog;
         active.servers = servers;
         drop(active);
-        self.refresh(Refresh::Reload);
+        self.refresh(|_| Some(Refresh::Reload));
         Ok(self.snapshot())
     }
 
-    fn refresh(&self, reason: Refresh) {
+    fn refresh(&self, select: impl Fn(&Server) -> Option<Refresh>) {
         let servers = self.active.lock().unwrap().servers.clone();
         let trace = crate::trace::current();
         self.rt.block_on(async {
             let mut tasks = tokio::task::JoinSet::new();
             for server in servers {
+                let Some(reason) = select(&server) else {
+                    continue;
+                };
                 let trace = trace.clone();
                 tasks.spawn(async move {
                     let _ = server.refresh(&server.catalog, reason, &trace).await;

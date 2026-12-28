@@ -67,7 +67,8 @@ function ui(directory, version, host) {
     script ||= js
   }
   if (!script) throw new Error('Missing index.html or script entry')
-  return Buffer.from(JSON.stringify({version, host, api:1, files}))
+  // Older hosts only know ai.open and must reject the split catalog/history UI.
+  return Buffer.from(JSON.stringify({version, host, api:2, files}))
 }
 
 function release(marker, payload, key, output, ext, limit) {

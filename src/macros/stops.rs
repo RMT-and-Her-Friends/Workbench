@@ -43,6 +43,8 @@ struct State {
     recording: Weak<AtomicBool>,
     // Some(false) is an ordinary stop-all. Only an emergency pauses triggers.
     interrupt: Option<bool>,
+    // Unlike the pending interrupt, this survives consumption by the host.
+    emergency_version: u64,
     gate_version: u64,
     blocked: bool,
 }
@@ -76,6 +78,11 @@ impl State {
         })
     }
 
+    fn request_pause(&mut self) {
+        self.emergency_version = self.emergency_version.wrapping_add(1);
+        self.interrupt = Some(true);
+    }
+
     fn interrupt(&mut self, emergency: bool) {
         for pending in self.pending.values().filter_map(|r| r.cancelled.upgrade()) {
             pending.store(true, Ordering::Release);
@@ -87,7 +94,11 @@ impl State {
             pool.stop_all();
         }
         let recording = self.recording.upgrade();
-        self.interrupt = Some(emergency || recording.is_some() || self.interrupt == Some(true));
+        if emergency || recording.is_some() {
+            self.request_pause();
+        } else {
+            self.interrupt.get_or_insert(false);
+        }
         if let Some(stop) = recording {
             stop.store(true, Ordering::Release);
         }
@@ -103,6 +114,8 @@ impl State {
             epoch: epoch.into(),
             switching: true,
             interrupt,
+            // A queued resume from an earlier page cannot clear a pause.
+            emergency_version: self.emergency_version.wrapping_add(1),
             ..State::default()
         };
     }
@@ -150,7 +163,7 @@ impl Stops {
         {
             flag.store(true, Ordering::Release);
             if !state.switching {
-                state.interrupt = Some(true);
+                state.request_pause();
             }
         }
     }
@@ -243,6 +256,15 @@ impl Stops {
 
     pub(super) fn take_interrupt(&self) -> Option<bool> {
         self.lock().interrupt.take()
+    }
+
+    pub(crate) fn emergency_version(&self, epoch: &str) -> Option<u64> {
+        Some(self.current(epoch).ok()?.emergency_version)
+    }
+
+    pub(super) fn can_resume(&self, version: Option<u64>) -> bool {
+        let state = self.lock();
+        !state.switching && Some(state.emergency_version) == version
     }
 
     // A new blocking condition takes effect on the WebView thread. Only

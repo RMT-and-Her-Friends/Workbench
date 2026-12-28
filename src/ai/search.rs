@@ -15,6 +15,7 @@ struct Query {
     id: u64,
     serial: u64,
     text: String,
+    report_skipped: bool,
 }
 
 pub(super) struct Search {
@@ -32,8 +33,15 @@ impl Search {
             .name("history-search".into())
             .spawn(move || {
                 for q in rx {
-                    let result =
+                    let mut result =
                         store.search(&q.text, || current.load(Ordering::Acquire) != q.serial);
+                    // Older interfaces only accept an array of matching IDs.
+                    if !q.report_skipped
+                        && let Ok(value) = &mut result
+                        && value.is_object()
+                    {
+                        *value = value["ids"].take();
+                    }
                     reply(&proxy, &q.epoch, q.id, result);
                 }
             })
@@ -51,6 +59,7 @@ impl Search {
             epoch: request.epoch.clone(),
             id: request.id,
             text: text.to_owned(),
+            report_skipped: request.params["reportSkipped"] == true,
             serial: self.latest.fetch_add(1, Ordering::AcqRel) + 1,
         };
         self.tx

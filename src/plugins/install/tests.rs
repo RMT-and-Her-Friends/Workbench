@@ -220,11 +220,37 @@ fn preview_and_swap_never_grant_old_permissions_or_touch_data() {
 }
 
 #[test]
+fn padded_versions_match_preview_and_cannot_bypass_downgrade_checks() {
+    let f = Fixture::new();
+    let padded = community(" 2.0.0 ", "new");
+    assert_eq!(f.inspect(&padded, false).unwrap()["version"], "2.0.0");
+    assert_eq!(f.install(&padded, false).unwrap()["version"], "2.0.0");
+    let installed = f.plugin();
+    assert_eq!(installed.version, "2.0.0");
+    let raw: Value =
+        serde_json::from_slice(&fs::read(installed.root.join("plugin.json")).unwrap()).unwrap();
+    assert_eq!(raw["version"], " 2.0.0 ");
+    let older = community("1.0.0", "old");
+    assert!(f.install(&older, false).unwrap_err().contains("低于"));
+    let newer = community(" 3.0.0 ", "next");
+    assert_eq!(
+        f.inspect(&newer, false).unwrap()["installedVersion"],
+        "2.0.0"
+    );
+    f.install(&newer, false).unwrap();
+    assert_eq!(
+        previous(&f.home, &f.bundled, "demo").as_deref(),
+        Some("2.0.0")
+    );
+    assert_eq!(f.rollback().unwrap()["version"], "2.0.0");
+}
+
+#[test]
 fn manual_folder_stale_preview_duplicate_and_rollback() {
     let f = Fixture::new();
     let old = f.home.join("plugins/my manual install");
     fs::create_dir_all(&old).unwrap();
-    let doc = json!({"$schema":SCHEMA,"name":"demo","version":"preview"}).to_string();
+    let doc = json!({"$schema":SCHEMA,"name":"demo","version":" preview "}).to_string();
     fs::write(old.join("plugin.json"), &doc).unwrap();
     let stamp = f.plugin().stamp;
     let settings = f.home.join("plugins.enabled.json");
@@ -235,6 +261,7 @@ fn manual_folder_stale_preview_duplicate_and_rollback() {
     .unwrap();
     let v2 = community("2.0.0", "two");
     let preview = f.inspect(&v2, false).unwrap();
+    assert_eq!(preview["installedVersion"], "preview");
     fs::write(old.join("old"), b"changed").unwrap();
     assert!(install(&f.home, &f.bundled, &v2, false, &preview).is_err());
     let duplicate = f.home.join("plugins/duplicate");

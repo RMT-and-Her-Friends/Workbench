@@ -66,6 +66,20 @@ impl Drop for Emergency {
 pub(super) struct Press {
     pub key: String,
     pub at: Instant,
+    // Keep the OS clock for ordering against run boundaries. Reconstructing
+    // an Instant from message age loses precision within a Windows tick.
+    pub tick: u64,
+}
+
+pub(super) fn tick() -> u64 {
+    #[cfg(windows)]
+    unsafe {
+        GetTickCount64()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    } // No native hotkey events on these platforms.
 }
 
 #[cfg(windows)]
@@ -202,10 +216,12 @@ impl Hotkeys {
             {
                 // Measure double presses from OS timestamps, including when
                 // two messages arrive during a disk write. The counter wraps.
-                let elapsed = (unsafe { GetTickCount64() } as u32).wrapping_sub(msg.time);
+                let current = tick();
+                let elapsed = (current as u32).wrapping_sub(msg.time);
                 let now = Instant::now();
                 events.push(Press {
                     key: key.clone(),
+                    tick: current.saturating_sub(elapsed.into()),
                     at: now
                         .checked_sub(std::time::Duration::from_millis(elapsed.into()))
                         .unwrap_or(now),

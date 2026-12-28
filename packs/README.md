@@ -393,14 +393,16 @@ Windows 可执行 `npm run test:views:e2e`。测试会将示例打成临时 ZIP�
 
 社区 ZIP 根目录直接放 `plugin.json` 和服务、技能等文件，清单填写非空 `version`，推荐使用 SemVer。支持存储和 Deflate 压缩，包上限 128 MiB，展开后上限 256 MiB、4096 项、32 层，不支持链接或加密包。插件持久数据放在 `PLUGIN_DATA`。打包和安装均不执行插件业务。预装插件保留名称只能通过签名包更新。安装器不会给新版本自动授予旧版的免确认权限。
 
-工作台界面包使用接口版本 1，包含完整 `ui` 目录的入口、脚本和样式，总包上限 16 MiB。界面版本须高于内置和当前已安装版本，`host` 范围必须匹配实际宿主。独立界面与内置界面使用相同的宿主权限，发布前需要同等审查。入口和基础交互初始化成功后，通过 `updates.ready` 通知宿主一次。不要等待对话等业务数据加载成功。宿主在 30 秒内未收到确认会按启动失败处理。
+当前打包工具生成接口版本 2 的界面包，最低宿主版本为 0.7.1。旧宿主会在安装前拒绝接口 2。新版宿主仍支持符合版本范围、使用 `ai.open` 和 `updates.ready` 的接口 1 界面包。界面包包含完整 `ui` 目录的入口、脚本和样式，总包上限 16 MiB。界面版本须高于内置和当前已安装版本，`host` 范围必须匹配实际宿主。独立界面与内置界面使用相同的宿主权限，发布前需要同等审查。
+
+接口 2 的入口和基础交互初始化成功后，调用 `updates.handshake`，传入 `{"api":2,"requires":["tools.catalog","ai.history","ai.read","ai.search"]}`。宿主确认接口版本及所需操作均可用后才接受新版界面。不要等待对话等业务数据加载成功。宿主在 30 秒内未收到有效确认会按启动失败处理。
 
 发布方使用自己保管的 Ed25519 PEM 私钥离线签名。私钥应存放在仓库和所有打包目录外。下列 PowerShell 示例中，`$key` 为私钥路径，`$zip` 为已构建的单个预装插件 ZIP 路径。
 
 ```powershell
 $env:RMT_RELEASE_PUBLIC_KEY = node tools/sign-release.mjs public $key
 npm run package:windows
-node tools/sign-release.mjs ui ui 0.7.1 ">=0.7.0, <0.8.0" $key dist/workbench-0.7.1.rmtui
+node tools/sign-release.mjs ui ui 0.7.2 ">=0.7.1, <0.8.0" $key dist/workbench-0.7.2.rmtui
 node tools/sign-release.mjs plugin $zip $key dist/basic.rmtplugin
 ```
 

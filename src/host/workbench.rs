@@ -77,7 +77,9 @@ pub(crate) fn serve(
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 };
                 let result = service.handle(&req.epoch, &req.method, &req.params);
-                if req.method == "updates.ready" && result.is_ok() {
+                if matches!(req.method.as_str(), "updates.ready" | "updates.handshake")
+                    && result.is_ok()
+                {
                     startup = None;
                 }
                 if matches!(
@@ -124,24 +126,20 @@ pub(crate) fn serve(
     let mut views = crate::mcp::views::Calls::default();
     let mut macros = crate::macros::Manager::new(stops);
     let mut importer: Option<JoinHandle<()>> = None;
-    while let Some(inbox::Message {
-        raw,
-        stop,
-        start,
-        gate,
-    }) = macros.receive(&rx, &registry, |name, data| {
+    while let Some(message) = macros.receive(&rx, &registry, |name, data| {
         let current = epoch.lock().unwrap().clone();
         send(&proxy, json!({"epoch":current,"event":name,"data":data}));
     }) {
         #[cfg(windows)]
-        if raw == "record:hide" {
+        if message.raw == "record:hide" {
             macros.interrupt_recording(false);
             continue;
         }
-        let Ok(mut request) = serde_json::from_str::<Request>(&raw) else {
-            let _ = proxy.send_event(Event::Reply(super::failure(&raw, "invalid")));
+        let Ok(mut request) = message.request() else {
+            let _ = proxy.send_event(Event::Reply(super::failure(&message.raw, "invalid")));
             continue;
         };
+        let inbox::Message { start, stop, .. } = message;
         // Macro initialization may precede loading chat settings. Only a new
         // WebView instance owns a new scheduler, not a chat reload in this one.
         if matches!(
@@ -157,14 +155,6 @@ pub(crate) fn serve(
             }
         }
 
-        if matches!(request.method.as_str(), "macro.triggerGate" | "macro.ready")
-            && let Some(params) = request.params.as_object_mut()
-        {
-            params.remove("gateVersion");
-            if let Some(version) = gate {
-                params.insert("gateVersion".into(), json!(version));
-            }
-        }
         let params = &request.params;
         let result = match request.method.as_str() {
             method if method.starts_with("views.") => {

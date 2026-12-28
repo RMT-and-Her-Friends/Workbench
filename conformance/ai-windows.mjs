@@ -329,27 +329,30 @@ try {
   await submit(restored)
   await reply(testCase)
   await done()
-  // Reproduce a full queue returning the second save's error before the
-  // first save's successful receipt. Restore the first write on disk to
-  // simulate the rejected update, then check the close-time retry.
+  // Hold the first save receipt while another rename is requested. Reject
+  // the second save, restore the prior file and check the close-time retry.
   const dir=path.join(home,'ai','chats')
   const chatFile=path.join(dir,(await readdir(dir)).find(name=>name.endsWith('.json')))
   await app.main.eval(`import('./protocol.js').then(async ({request}) => {
     await request('ai.macroEditor')
     const receive=window.rmtReceive
     return new Promise((resolve,reject)=>{
-      let first
+      let first, released=false
       const timeout=setTimeout(()=>{
         window.rmtReceive=receive
         reject(new Error('missing chat save receipts'))
       },10000)
       window.rmtReceive=msg=>{
         if(!msg.id || msg.value!==null)return receive(msg)
-        if(!first){first=msg;return}
+        if(!first){
+          first=msg
+          setTimeout(()=>{released=true;receive(first)},50)
+          return
+        }
         clearTimeout(timeout)
         window.rmtReceive=receive
         receive({...msg,error:{code:'stateBusy'}})
-        receive(first)
+        if(!released)return reject(new Error('overlapping saves for one chat'))
         resolve(true)
       }
       for(const title of ['earlier','latest']){
@@ -364,7 +367,7 @@ try {
   await writeFile(chatFile,JSON.stringify({...saved,title:'earlier'}))
   await close()
   assert.equal(JSON.parse(await readFile(chatFile,'utf8')).title,'latest')
-  console.log('PASS stop acknowledgement failure and reordered save receipts on close')
+  console.log('PASS stop acknowledgement failure and serialized save retry on close')
   await checkStorage()
   if (serverError) throw serverError
   assert.equal(completions, requests.length)

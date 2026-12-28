@@ -188,7 +188,7 @@ try{
   async function frontend(version){
     await writeFile(index,html.replace('<html ','<html data-fixture="'+version+'" '))
     const file=path.join(base,version+'.rmtui')
-    sign('ui',source,version,'>=0.6.0',key,file)
+    sign('ui',source,version,'>=0.7.1',key,file)
     return file
   }
   const a=await frontend('100.0.1'),b=await frontend('100.0.2')
@@ -210,6 +210,7 @@ try{
   await start()
   assert.equal(await ui('document.documentElement.dataset.fixture'),'100.0.1')
   assert.equal((await status()).frontend.installedVersion,'100.0.1')
+  assert.equal((await status()).ui.api,2)
   assert.equal(await ui(q('.welcome h1')+'.textContent'),'无法打开对话')
   assert.equal(await ui(q(role('composer'))+'.disabled'),true)
   await wait('!'+q(role('macro-check-tools'))+'.disabled')

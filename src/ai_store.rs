@@ -567,6 +567,11 @@ mod tests {
             assert_eq!(store.search("你好", || false).unwrap(), json!([B]));
             assert_eq!(store.search("你好", || true).unwrap(), Value::Null);
             assert_eq!(store.search("本地对话", || false).unwrap(), json!([]));
+            fs::write(store.chats().unwrap().join(format!("{B}.json")), b"{").unwrap();
+            assert_eq!(
+                store.search("my message", || false).unwrap(),
+                json!({"ids":[A],"skipped":1})
+            );
         });
     }
 

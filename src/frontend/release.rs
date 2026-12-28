@@ -89,6 +89,7 @@ struct File {
 pub(super) struct Package {
     pub record: Record,
     pub host: String,
+    pub api: u32,
     pub files: HashMap<String, String>,
 }
 
@@ -110,11 +111,11 @@ fn valid_path(path: &str) -> bool {
 pub(super) fn parse(key: Key, bytes: &[u8]) -> Result<Package, String> {
     let manifest: Manifest = serde_json::from_slice(verify(key, bytes, UI)?).map_err(|_| FORMAT)?;
     let host = version(HOST)?;
-    if manifest.api != 1
+    if !matches!(manifest.api, 1 | super::UI_API)
         || manifest.host.len() > 128
         || !VersionReq::parse(&manifest.host).is_ok_and(|req| req.matches(&host))
     {
-        return Err(format!("界面包不兼容当前工作台 {HOST} 或界面接口 1。"));
+        return Err(format!("界面包不兼容当前工作台 {HOST} 或界面接口。"));
     }
     if !version(&manifest.version)?.cmp_precedence(&host).is_gt() {
         return Err(format!("界面版本必须高于工作台内置版本 {HOST}。"));
@@ -161,6 +162,7 @@ pub(super) fn parse(key: Key, bytes: &[u8]) -> Result<Package, String> {
             sha256: crate::plugins::digest(bytes),
         },
         host: manifest.host,
+        api: manifest.api,
         files,
     })
 }

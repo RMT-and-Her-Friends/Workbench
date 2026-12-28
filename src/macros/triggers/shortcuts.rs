@@ -1,7 +1,10 @@
 //! Windows supplies non-repeating presses. Only an armed hold or release
 //! watches the state of its own key. No input hooks or replay of keystrokes.
 use super::{Hotkeys, INVALID, OFFER_TTL, Runs, Scheduler, Source};
-use crate::macros::{hotkeys::Press, window};
+use crate::macros::{
+    hotkeys::{self, Press},
+    window,
+};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -73,6 +76,7 @@ impl Shortcut {
 pub(super) struct Gesture {
     pub registered: bool,
     first: Option<Instant>,
+    toggle_boundary: Option<u64>,
 }
 
 impl Gesture {
@@ -207,6 +211,17 @@ impl Shortcuts {
 }
 
 impl Scheduler {
+    pub(super) fn mark_toggle_boundary(&mut self, owner: &str) {
+        let tick = hotkeys::tick();
+        for w in &mut self.watches {
+            if w.binding.owner == owner
+                && matches!(&w.binding.source, Source::Hotkey(k) if k.mode == Mode::Toggle)
+            {
+                w.gesture.toggle_boundary = Some(tick);
+            }
+        }
+    }
+
     pub(super) fn refresh_shortcuts(&mut self, force: bool) -> bool {
         if force {
             self.shortcuts.scoped = !self.paused()
@@ -299,9 +314,31 @@ impl Scheduler {
             }
             let owner = &w.binding.owner;
             let id = &w.binding.id;
-            let events = presses
+            // Hotkeys::drain already rejects retired registration IDs. An
+            // event on a run boundary cannot safely target either instance.
+            let boundary = w.gesture.toggle_boundary;
+            let mut presses = presses
                 .iter()
-                .filter(|p| p.key == k.name && now.duration_since(p.at) < OFFER_TTL)
+                .filter(|p| p.key == k.name && boundary.is_none_or(|tick| p.tick > tick));
+            if k.mode == Mode::Toggle
+                && let Some((job, trigger, original)) = self.shortcuts.active.get(owner)
+                && trigger == id
+                && original == k
+            {
+                // Every press while this instance owns the key means stop.
+                // Coalesce duplicates, including batches straddling the TTL.
+                if presses.next().is_some()
+                    && runs
+                        .by_id
+                        .get(job)
+                        .is_some_and(|run| run.owner.as_ref() == Some(owner))
+                {
+                    let _ = runs.control("macro.stop", &json!({"id":job}));
+                }
+                continue;
+            }
+            let events = presses
+                .filter(|p| now.duration_since(p.at) < OFFER_TTL)
                 .map(|p| p.at);
             let fire = w.gesture.update(k.mode, events, now, || held(&k.name));
             if matches!(k.mode, Mode::Toggle | Mode::Hold) {
@@ -313,7 +350,8 @@ impl Scheduler {
                     self.offers.remove(owner);
                     continue;
                 }
-                if fire
+                if k.mode == Mode::Hold
+                    && fire
                     && let Some((job, trigger, original)) = self.shortcuts.active.get(owner)
                     && trigger == id
                     && original == k
@@ -354,6 +392,7 @@ mod tests {
     fn press(at: Instant) -> Press {
         Press {
             at,
+            tick: hotkeys::tick() + 1,
             key: "F15".into(),
         }
     }
@@ -418,6 +457,85 @@ mod tests {
             s.shortcuts_due(t(55), &[press(t(51))], &runs, |_| false),
             ["t"]
         );
+    }
+
+    #[test]
+    fn delayed_toggle_stops_the_same_instance_once_and_never_replays_a_start() {
+        let mut s = scheduler("toggle");
+        let mut runs = Runs::default();
+        let now = Instant::now();
+        let late = now + Duration::from_secs(3);
+        let event = |at, tick| Press { tick, ..press(at) };
+        assert!(
+            s.shortcuts_due(late, &[press(now)], &runs, |_| true)
+                .is_empty()
+        );
+        assert!(
+            s.shortcuts_due(now, &[press(now), press(now)], &runs, |_| true)
+                .is_empty()
+        );
+
+        let started = runs.track("job", Some("m"));
+        s.shortcuts.claimed("t", &rule("toggle")).unwrap();
+        s.started_job("m", "job", true);
+        s.watches[0].gesture.toggle_boundary = Some(100);
+        assert!(
+            s.shortcuts_due(late, &[event(now, 101)], &runs, |_| true)
+                .is_empty()
+        );
+        assert!(started.load(Ordering::Acquire));
+        assert!(
+            s.shortcuts_due(late, &[event(late, 102)], &runs, |_| true)
+                .is_empty()
+        );
+
+        s.finished("m");
+        runs.by_id.remove("job");
+        s.watches[0].gesture.toggle_boundary = Some(103);
+        assert!(
+            s.shortcuts_due(late, &[event(late, 102)], &runs, |_| true)
+                .is_empty()
+        );
+        assert_eq!(
+            s.shortcuts_due(late, &[event(late, 104)], &runs, |_| true),
+            ["t"]
+        );
+    }
+
+    #[test]
+    fn queued_toggle_cannot_cross_a_natural_exit_or_stop_a_replacement() {
+        let mut s = scheduler("toggle");
+        let mut runs = Runs::default();
+        let now = Instant::now();
+        let late = now + Duration::from_secs(3);
+        let event = |at, tick| Press { tick, ..press(at) };
+        runs.track("job", Some("m"));
+        s.shortcuts.claimed("t", &rule("toggle")).unwrap();
+        s.started_job("m", "job", true);
+        runs.by_id["job"].control.finish(&mut Ok(None));
+        s.finished("m");
+        runs.by_id.remove("job");
+        let end = s.watches[0].gesture.toggle_boundary.unwrap();
+        assert!(
+            s.shortcuts_due(now, &[event(now, end)], &runs, |_| true)
+                .is_empty()
+        );
+        assert!(
+            s.shortcuts_due(late, &[event(now, end)], &runs, |_| true)
+                .is_empty()
+        );
+
+        // Even reusing the same job ID and shortcut cannot transfer a stop.
+        let replacement = runs.track("job", Some("m"));
+        s.shortcuts.claimed("t", &rule("toggle")).unwrap();
+        s.started_job("m", "job", true);
+        let start = s.watches[0].gesture.toggle_boundary.unwrap();
+        let stale = [event(now, end), event(late, start)];
+        assert!(s.shortcuts_due(late, &stale, &runs, |_| true).is_empty());
+        assert!(!replacement.load(Ordering::Acquire));
+        let repeated = [event(now, start + 1), event(late, start + 2)];
+        assert!(s.shortcuts_due(late, &repeated, &runs, |_| true).is_empty());
+        assert!(replacement.load(Ordering::Acquire));
     }
 
     #[test]

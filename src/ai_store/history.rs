@@ -99,16 +99,18 @@ impl Store {
     pub fn search(&self, query: &str, cancelled: impl Fn() -> bool) -> Result<Value, String> {
         let query = query.trim().to_lowercase();
         let mut matches = vec![];
+        let mut skipped = 0;
         if query.is_empty() {
             return Ok(json!(matches));
         }
-        for entry in fs::read_dir(self.chats()?)
-            .map_err(|_| "无法读取会话目录。")?
-            .flatten()
-        {
+        for entry in fs::read_dir(self.chats()?).map_err(|_| "无法读取会话目录。")? {
             if cancelled() {
                 return Ok(Value::Null);
             }
+            let Ok(entry) = entry else {
+                skipped += 1;
+                continue;
+            };
             let path = entry.path();
             let Some(id) = path
                 .file_stem()
@@ -120,18 +122,28 @@ impl Store {
             if path.extension().is_none_or(|e| e != "json") {
                 continue;
             }
-            if let Ok(Some(chat)) = read_chat(&path, id)
-                && chat["messages"].as_array().is_some_and(|list| {
-                    list.iter().any(|m| {
-                        m["content"]
-                            .as_str()
-                            .is_some_and(|text| text.to_lowercase().contains(&query))
-                    })
+            let chat = match read_chat(&path, id) {
+                Ok(Some(chat)) => chat,
+                Ok(None) => continue,
+                Err(_) => {
+                    skipped += 1;
+                    continue;
+                }
+            };
+            if chat["messages"].as_array().is_some_and(|list| {
+                list.iter().any(|m| {
+                    m["content"]
+                        .as_str()
+                        .is_some_and(|text| text.to_lowercase().contains(&query))
                 })
-            {
+            }) {
                 matches.push(id.to_owned());
             }
         }
-        Ok(json!(matches))
+        Ok(if skipped == 0 {
+            json!(matches)
+        } else {
+            json!({"ids":matches,"skipped":skipped})
+        })
     }
 }

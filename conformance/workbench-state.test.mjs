@@ -1,7 +1,159 @@
 import test from 'node:test'
+import {readFileSync} from 'node:fs'
+import {setImmediate as tick} from 'node:timers/promises'
 import assert from 'node:assert/strict'
 import {setTimeout as delay} from 'node:timers/promises'
 import {catalogOrder, finishWrites, historyReader, historySearch} from '../ui/workbench-state.js'
+
+// Exercise the shipped event handlers without starting a WebView or model.
+// IPC snapshots the payload at dispatch, as protocol.js does via JSON.
+const app = readFileSync(new URL('../ui/ai/app.js',import.meta.url),'utf8')
+function handlers(from,to) {
+  const start = app.indexOf(from), end = app.indexOf(to,start+1)
+  assert.ok(start >= 0 && end > start,from)
+  return app.slice(start,end)
+}
+function conversation(host) {
+  const chat = {id:'a',title:'example',created:1,updated:1,messages:[
+    {role:'user',content:'question'}, {role:'assistant',content:'original',status:'done'}
+  ]}
+  const noop = ()=>{}, button = {}, calls = [], disk = [], events = new Map()
+  let accept
+  const env = {
+    request:async (method,params)=>{
+      calls.push(method)
+      const snapshot = structuredClone(params)
+      const result = await host(method,snapshot)
+      if (method === 'ai.put') disk.push(snapshot)
+      return result
+    },
+    active:chat,chats:[chat],composer:{value:'',focus:noop},history:{cancel:noop},search:{},nav:{},
+    writes:new Map(),unsaved:new Set(),deleting:new Set(),jobs:new Map(),drafts:new Map(),
+    settings:{model:'local',base:'local'},follow:false,closing:false,notify:noop,detail:e=>e.message,
+    role:()=>button,confirmAction:action=>{accept=action.accept},pendingRevocation:()=>null,
+    uuid:()=>'turn',selectedTools:()=>[],cancelAnimationFrame:noop,requestAnimationFrame:()=>1,
+    updateStep:(job,step)=>{job.reply.steps=[step]},
+    interruptSteps:noop,messages:{lastElementChild:{replaceWith:noop}},renderMessage:noop,
+    controls:noop,historyList:noop,show:noop,render:noop,bottom:noop,
+    runtimeEvents:{addEventListener:(name,fn)=>events.set(name,fn)}
+  }
+  const api = Function(...Object.keys(env),[
+    '"use strict"',
+    handlers('function save(chat)','const history ='),
+    handlers('function send(retry',"role('rename').onclick"),
+    handlers("role('delete-chat').onclick",'const sidebar ='),
+    'return {save,send,stop}'
+  ].join('\n'))(...Object.values(env))
+  return {...env,...api,chat,calls,disk,
+    emit:(name,data)=>events.get(name)({detail:{id:'turn',...data}}),
+    remove:()=>{button.onclick();return accept()},
+    close:()=>finishWrites({...env,...api,flushMacros:async()=>true,macrosSaved:()=>true,exit:()=>calls.push('exit')})
+  }
+}
+
+test('refused or timed-out regeneration never persists a placeholder over the answer',async()=>{
+  for (const code of ['stateBusy','hostTimeout','disconnected']) {
+    const f = conversation(async method=>{
+      if (method === 'ai.generate') throw Object.assign(new Error(code),{code})
+    })
+    f.send(true)
+    await tick()
+    assert.equal(f.jobs.size,0)
+    assert.equal(f.chat.messages.at(-1).content,'original')
+    assert.ok(f.disk.length)
+    for (const saved of f.disk) assert.equal(saved.messages.at(-1).content,'original')
+    assert.equal(f.calls.includes('ai.stop'),code !== 'stateBusy')
+  }
+})
+
+test('retry is private until success, including restart, stop racing done, and empty completion',async()=>{
+  for (const outcome of ['success','cancel','error','empty']) {
+    const f = conversation(async (method,params)=>{
+      if (method === 'ai.generate') assert.deepEqual(params.messages,[{role:'user',content:'question'}])
+    })
+    f.send(true)
+    f.jobs.get(f.chat).lastSaved = 0
+    if (outcome !== 'empty') f.emit('ai.delta',{text:'replacement'})
+    await f.save(f.chat)
+    const restored = {id:'a'}
+    await historyReader({request:async()=>f.disk.at(-1),interruptSteps:()=>{},selected:()=>{},report:assert.fail}).open(restored)
+    assert.equal(restored.messages.at(-1).content,'original')
+    if (outcome === 'cancel') f.stop(f.chat)
+    f.emit('ai.done',outcome === 'error' ? {error:'failed'} : {})
+    await tick()
+    assert.equal(f.disk.at(-1).messages.length,2)
+    assert.equal(f.disk.at(-1).messages.at(-1).content,outcome === 'success' ? 'replacement' : 'original')
+  }
+})
+
+test('delete queues behind the last write and exit waits for deletion without resurrecting the chat',async()=>{
+  const put = Promise.withResolvers(), remove = Promise.withResolvers()
+  const f = conversation(method=>method === 'ai.put' ? put.promise : remove.promise)
+  f.save(f.chat)
+  const deletion = f.remove(), close = f.close()
+  await tick()
+  assert.deepEqual(f.calls,['ai.put'])
+  put.reject(new Error('disk full'))
+  await tick()
+  assert.deepEqual(f.calls,['ai.put','ai.delete'])
+  remove.resolve()
+  await deletion
+  assert.ok(await close)
+  assert.deepEqual(f.calls,['ai.put','ai.delete','exit'])
+})
+
+test('interrupted retry keeps both the published answer and tool trace, without the approval ticket',async()=>{
+  const f = conversation(async()=>{})
+  f.send(true)
+  f.emit('ai.tool',{step:{seq:1,state:'success'},ticket:'transient'})
+  await tick()
+  await f.stop(f.chat)
+  await tick()
+  for (const saved of f.disk.slice(1)) {
+    assert.equal(saved.messages[1].content,'original')
+    assert.equal(saved.messages[2].steps[0].state,'success')
+    assert.ok(!JSON.stringify(saved).includes('transient'))
+  }
+  assert.equal(f.disk.at(-1).messages.at(-1).status,'stopped')
+})
+
+test('uncertain deletion checks disk and never triggers an automatic rewrite',async()=>{
+  for (const listing of [null,{chats:[],warning:'partial'},{chats:[{id:'a'}]},{chats:[]}]) {
+    const f = conversation(async method=>{
+      if (method === 'ai.history' && listing) return listing
+      throw new Error('writeUnknown')
+    })
+    await f.save(f.chat)
+    const deletion = f.remove(), close = f.close()
+    await deletion
+    const absent = !!listing && !listing.warning && !listing.chats.length
+    assert.equal(await close,absent)
+    assert.deepEqual(f.calls,['ai.put','ai.delete','ai.history',...(absent ? ['exit'] : [])])
+  }
+})
+
+test('search timeout and partial results permit an explicit same-query retry without a render loop',async()=>{
+  let attempts = 0, reports = 0, done
+  const filter = historySearch({delay:0,request:async()=>{
+    if (++attempts === 1) throw new Error('hostTimeout')
+    return attempts === 2 ? {ids:['a'],skipped:1} : []
+  },report:()=>reports++,changed:()=>{
+    filter.search('word',false)
+    done()
+  }})
+  for (const status of ['failed','partial','complete']) {
+    const changed = new Promise(resolve=>{done=resolve})
+    filter.search('word')
+    assert.equal(filter.status,'searching')
+    await changed
+    assert.equal(filter.status,status)
+    assert.equal(filter.skipped,status === 'partial' ? 1 : 0)
+    assert.equal(filter.matches({id:'a',title:''}),status === 'partial')
+    assert.ok(filter.matches({id:'b',title:'word'}))
+  }
+  assert.equal(reports,1)
+  assert.equal(attempts,3)
+})
 
 test('catalog revision wins over both late startup and plugin replies',()=>{
   const accept = catalogOrder()

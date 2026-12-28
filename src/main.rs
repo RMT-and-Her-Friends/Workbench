@@ -28,6 +28,13 @@ mod wake;
 mod webview_runtime;
 mod window;
 
+fn startup_fault(e: rmt_workbench::Fault) -> std::io::Error {
+    std::io::Error::other(match e.detail {
+        Some(detail) => format!("{} ({detail})", e.code),
+        None => e.code.to_owned(),
+    })
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--macro-worker")) {
         return macro_engine::worker::serve().map_err(Into::into);
@@ -39,9 +46,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(owner) = wake::acquire(account.join("instance"))? {
         #[cfg(windows)]
         webview_runtime::discover();
-        let root = data_home::resolve(&account)?;
-        let session = rmt_workbench::session::Session::acquire(root)
-            .map_err(|e| std::io::Error::other(e.code))?;
+        let root = data_home::resolve(&account)
+            .map_err(|e| std::io::Error::new(e.kind(), format!("Resolve data directory ({e})")))?;
+        let session = rmt_workbench::session::Session::acquire(root).map_err(|e| {
+            std::io::Error::other(format!("Acquire data session ({})", startup_fault(e)))
+        })?;
         window::run(session, owner)?;
     }
     Ok(())

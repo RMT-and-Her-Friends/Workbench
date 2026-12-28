@@ -18,6 +18,27 @@ const MAX_PACKAGE: usize = 128 * 1024 * 1024;
 const CHUNK: usize = 384 * 1024;
 pub(crate) const IDLE: Duration = Duration::from_secs(10 * 60);
 
+// Check the interface contract, not the availability of user data, providers
+// or individual tools. Never confirm an incompatible trial installation.
+fn check_handshake(api: u32, method: &str, params: &Value) -> Result<(), String> {
+    const AVAILABLE: &[&str] = &["tools.catalog", "ai.history", "ai.read", "ai.search"];
+    if api == 1 && method == "updates.ready" {
+        return Ok(());
+    }
+    if method != "updates.handshake" || api != frontend::UI_API || params["api"] != api {
+        return Err("界面和宿主的接口版本不一致，请恢复内置界面。".into());
+    }
+    let required = params["requires"].as_array().ok_or(INVALID)?;
+    if required.is_empty()
+        || required
+            .iter()
+            .any(|name| !name.as_str().is_some_and(|s| AVAILABLE.contains(&s)))
+    {
+        return Err("当前宿主不支持界面所需的操作，请升级工作台。".into());
+    }
+    Ok(())
+}
+
 pub(crate) struct Interface {
     page: Frontend,
     pub(crate) confirmed: bool,
@@ -150,7 +171,11 @@ impl Service {
     pub(crate) fn handle(&mut self, epoch: &str, method: &str, p: &Value) -> Result<Value, String> {
         self.expire();
         match method {
-            "updates.ready" => return self.ui.lock().unwrap().ready(&self.home),
+            "updates.ready" | "updates.handshake" => {
+                let mut ui = self.ui.lock().unwrap();
+                check_handshake(ui.page.api(), method, p)?;
+                return ui.ready(&self.home);
+            }
             "updates.status" => {
                 let ui = self.ui.lock().unwrap().status();
                 return Ok(json!({"ui":ui,
@@ -215,6 +240,25 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn trial_confirmation_requires_matching_interface_and_available_operations() {
+        let handshake = "updates.handshake";
+        let required =
+            json!({"api":2,"requires":["tools.catalog","ai.history","ai.read","ai.search"]});
+        assert!(check_handshake(1, "updates.ready", &Value::Null).is_ok());
+        assert!(check_handshake(1, handshake, &required).is_err());
+        assert!(check_handshake(2, "updates.ready", &Value::Null).is_err());
+        assert!(check_handshake(2, handshake, &required).is_ok());
+        for bad in [
+            json!({"api":1,"requires":["ai.read"]}),
+            json!({"api":2}),
+            json!({"api":2,"requires":[]}),
+            json!({"api":2,"requires":["ai.read","future"]}),
+        ] {
+            assert!(check_handshake(2, handshake, &bad).is_err());
+        }
+    }
+
     #[test]
     fn uploads_are_bounded_ordered_and_immutable_after_preview() {
         for size in [0, MAX_PACKAGE + 1] {

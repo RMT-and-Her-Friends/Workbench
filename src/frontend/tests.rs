@@ -76,6 +76,26 @@ fn signature_binds_kind_key_and_all_bytes() {
 }
 
 #[test]
+fn preview_and_startup_keep_the_actual_ui_protocol() {
+    let f = Fixture::new();
+    for (version, api) in [("100.0.1", 1), ("100.0.2", UI_API)] {
+        let mut doc = manifest(version);
+        doc["api"] = json!(api);
+        let bytes = f.ui(&doc);
+        let (_, info) = preview(&State::read(&f.home).unwrap(), &bytes, f.key).unwrap();
+        assert_eq!(info["api"], api);
+        install_with(&f.home, &bytes, &info, f.key).unwrap();
+        let page = f.load();
+        assert_eq!(page.api(), api);
+        page.ready(&f.home).unwrap();
+    }
+    let mut future = manifest("100.0.3");
+    future["api"] = json!(UI_API + 1);
+    assert!(preview(&State::read(&f.home).unwrap(), &f.ui(&future), f.key).is_err());
+    assert_eq!(f.load().status()["activeVersion"], "100.0.2");
+}
+
+#[test]
 fn even_signed_files_must_match_the_host_and_asset_policy() {
     let f = Fixture::new();
     let valid = manifest("100.0.1");
@@ -84,7 +104,7 @@ fn even_signed_files_must_match_the_host_and_asset_policy() {
         ("/version", json!(format!("{HOST}+metadata"))),
         ("/version", json!("bad")),
         ("/host", json!(">9999.0.0")),
-        ("/api", json!(2)),
+        ("/api", json!(3)),
         ("/files/0/path", json!("extra.html")),
         ("/files/1/text", json!("bad\0data")),
         ("/files/0/text", json!("<script src='missing.js'></script>")),

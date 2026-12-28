@@ -1,7 +1,7 @@
 //! A per-user lock elects the only UI owner before touching the selected
 //! data directory, which still has its own writer guard. A second launch can only
 //! ask its native event loop to show the existing window.
-use crate::host::Event;
+use crate::{host::Event, startup_fault as fault};
 use rmt_workbench::{
     config::{HOST_QUEUE, WAKE_POLL_MS, WAKE_TIMEOUT_MS},
     platform::transport,
@@ -27,8 +27,30 @@ const ENDPOINT: &str = "window.endpoint";
 const TIMEOUT: Duration = Duration::from_millis(WAKE_TIMEOUT_MS as u64);
 const RETRY: Duration = Duration::from_millis(WAKE_POLL_MS as u64);
 
-fn fault(e: rmt_workbench::Fault) -> io::Error {
-    io::Error::other(e.code)
+fn startup_error(stage: &str, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{stage} ({e})"))
+}
+
+// The lease owns a byte-range lock. Its contents are never written.
+#[cfg(windows)]
+fn open_lease(path: &Path) -> io::Result<File> {
+    match File::open(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match File::create_new(path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => File::open(path),
+            result => result,
+        },
+        result => result,
+    }
+}
+
+#[cfg(not(windows))]
+fn open_lease(path: &Path) -> io::Result<File> {
+    File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
 }
 
 pub struct Owner {
@@ -37,17 +59,13 @@ pub struct Owner {
 }
 
 pub fn acquire(root: PathBuf) -> io::Result<Option<Owner>> {
-    fs::create_dir_all(&root)?;
-    let lock = File::options()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(root.join("owner.lock"))?;
+    fs::create_dir_all(&root).map_err(|e| startup_error("Create instance directory", e))?;
+    let lock =
+        open_lease(&root.join("owner.lock")).map_err(|e| startup_error("Open owner.lock", e))?;
     let attempt = || match lock.try_lock() {
         Ok(()) => Ok(true),
         Err(TryLockError::WouldBlock) => Ok(false),
-        Err(TryLockError::Error(e)) => Err(e),
+        Err(TryLockError::Error(e)) => Err(startup_error("Lock owner.lock", e)),
     };
     if !attempt()? {
         let runtime = Builder::new_current_thread().enable_all().build()?;
@@ -122,7 +140,8 @@ impl Owner {
         let runtime = Builder::new_current_thread().enable_all().build()?;
         let mut listener = {
             let _entered = runtime.enter();
-            transport::Listener::bind(&self.directory, &name)?
+            transport::Listener::bind(&self.directory, &name)
+                .map_err(|e| startup_error("Bind window listener", e))?
         };
         let (stop, mut closed) = oneshot::channel();
         thread::Builder::new()
@@ -161,7 +180,8 @@ impl Owner {
                     }
                 });
             })?;
-        storage::write(&file, name.as_bytes()).map_err(fault)?;
+        storage::write(&file, name.as_bytes())
+            .map_err(|e| startup_error("Publish window endpoint", fault(e)))?;
         Ok(Endpoint {
             owner: self,
             stop: Some(stop),
@@ -189,6 +209,31 @@ impl Drop for Endpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn existing_readonly_lease_remains_exclusive() {
+        let root = std::env::temp_dir().join(format!("rmt-election-{}", storage::unique()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("owner.lock");
+        fs::write(&path, b"unchanged").unwrap();
+        let original = fs::metadata(&path).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&path, readonly).unwrap();
+        let owner = acquire(root.clone()).unwrap().unwrap();
+        let contender = open_lease(&path).unwrap();
+        assert!(matches!(
+            contender.try_lock(),
+            Err(TryLockError::WouldBlock)
+        ));
+        drop(owner);
+        contender.try_lock().unwrap();
+        drop(contender);
+        assert_eq!(fs::read(&path).unwrap(), b"unchanged");
+        fs::set_permissions(path, original).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn launcher_waiting_for_a_closing_owner_can_take_over_only_after_release() {

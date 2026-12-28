@@ -21,16 +21,30 @@ function uuid() {
   return [...bytes].map((n,i) => ([4,6,8,10].includes(i) ? '-' : '') + n.toString(16).padStart(2,'0')).join('')
 }
 
-// IPC writes are serialized at send time. A full queue can reject the newest
-// write before an earlier disk write replies. Only the latest owns dirty state.
 function save(chat) {
-  const pending = request('ai.put', chat).then(() => {
-    if (writes.get(chat) === pending) unsaved.delete(chat)
-  }, error => {
-    if (writes.get(chat) !== pending) return
-    unsaved.add(chat)
-    notify(detail(error))
-  }).finally(() => {
+  if (deleting.has(chat) || failedDeletes.has(chat)) return
+  return enqueue(chat,async () => {
+    try {
+      // Keep the published answer until a retry succeeds. If a tool ran,
+      // also preserve its trace across interruption or restart.
+      const job = jobs.get(chat)
+      const record = job?.retry && job.reply.steps?.length
+        ? {...chat,messages:[...chat.messages,job.reply]} : chat
+      await request('ai.put',record)
+      if (!deleting.has(chat)) unsaved.delete(chat)
+    } catch (error) {
+      unsaved.add(chat)
+      notify(detail(error))
+    }
+  })
+}
+
+// A delete owns the same queue tail as puts, including while awaiting stop
+// or checking an uncertain receipt. Other conversations are independent.
+const failedDeletes = new WeakSet()
+function enqueue(chat,operation) {
+  const prior = writes.get(chat)
+  const pending = (prior ? prior.then(operation) : operation()).finally(() => {
     if (writes.get(chat) === pending) writes.delete(chat)
   })
   writes.set(chat,pending)
@@ -45,9 +59,9 @@ const filter = historySearch({request,changed:historyList,report:error=>notify(d
 runtimeEvents.addEventListener('workspace',history.cancel)
 runtimeEvents.addEventListener('open-plugin-page',history.cancel)
 
-function historyList() {
+function historyList(retry = false) {
   const query = search.value.trim().toLowerCase()
-  filter.search(query)
+  filter.search(query,retry)
   const results = chats.filter(filter.matches)
   const start = new Date()
   start.setHours(0,0,0,0)
@@ -71,7 +85,16 @@ function historyList() {
     else if (jobs.has(chat)) btn.append(h('i','pulse'))
     rows.append(btn)
   }
-  if (!results.length) {
+  if (filter.status === 'searching') {
+    rows.append(h('p','','正在搜索对话正文…'))
+  } else if (filter.status === 'failed' || filter.status === 'partial') {
+    const label = filter.status === 'partial' ? '有 '+filter.skipped+' 条对话无法读取，结果不完整。' :
+      results.length ? '正文搜索失败，仅显示本地匹配。' : '正文搜索失败。'
+    const button = h('button','chat-item','重试搜索')
+    button.dataset.role = 'retry-search'
+    button.onclick = () => historyList(true)
+    rows.append(h('p','',label),button)
+  } else if (!results.length) {
     rows.append(h('p','',query ? '没有匹配的对话' : '还没有对话'))
   }
   nav.replaceChildren(rows)
@@ -85,13 +108,14 @@ function controls() {
   stopButton.disabled = !!job?.stopping
   stopButton.title = stopButton.ariaLabel = job?.stopping ? '正在停止生成…' : '停止生成 (Esc)'
   role('send').hidden = busy
-  role('send').disabled = !composer.value.trim() || !settings
+  role('send').disabled = deleting.has(active) || !composer.value.trim() || !settings
   role('delete-chat').hidden = role('rename').hidden = !active
+  role('rename').disabled = deleting.has(active)
   role('rename').firstElementChild.textContent = active?.title ?? ''
   const picker = role('model-picker')
   picker.querySelector('span').textContent = settings?.model || '选择模型'
   picker.title = settings?.model ? settings.model + '\n' + settings.base : '连接模型服务'
-  composer.placeholder = active ? '继续对话' : '输入消息，向 AI 提问'
+  composer.placeholder = deleting.has(active) ? '正在核对删除，暂时无法发送' : active ? '继续对话' : '输入消息，向 AI 提问'
 }
 
 function resize() {
@@ -142,9 +166,10 @@ function renderMessage(message, last) {
     try { await navigator.clipboard.writeText(content); notify('已复制回复') }
     catch { notify('复制失败，请选中文字后手动复制。') }
   }))
-  if (last && active.messages.at(-2)?.role === 'user') {
+  const prompt = last && active.messages.findLast(item => item.role === 'user')
+  if (prompt) {
     if (message.steps?.length) {
-      const question = active.messages.at(-2).content
+      const question = prompt.content
       const edit = tool('pen','重新编辑提问',() => {
         composer.focus()
         if (composer.value && composer.value !== question) return notify('已保留草稿。清空输入框后可重新编辑原提问。')
@@ -153,7 +178,7 @@ function renderMessage(message, last) {
       })
       edit.dataset.role = 'edit-prompt'
       actions.append(edit)
-    } else {
+    } else if (active.messages.at(-2)?.role === 'user') {
       const retry = tool('reload','重新生成',() => send(true))
       retry.dataset.role = 'retry'
       actions.append(retry)
@@ -165,7 +190,9 @@ function renderMessage(message, last) {
 
 function render() {
   main.classList.toggle('empty',!active)
-  messages.replaceChildren(...(active?.messages ?? []).map((message,i,list) => renderMessage(message,i === list.length-1)))
+  const job = jobs.get(active)
+  const list = job?.retry ? [...active.messages,job.reply] : active?.messages ?? []
+  messages.replaceChildren(...list.map((message,i) => renderMessage(message,i === list.length-1)))
   historyList()
   resize()
 }
@@ -215,18 +242,19 @@ function send(retry = false) {
     startTools(active)
   }
   const chat = active
-  if (retry) chat.messages.pop()
-  else {
+  failedDeletes.delete(chat)
+  if (!retry) {
     chat.messages.push({role:'user',content})
     drafts.delete(chat)
     composer.value = ''
   }
-  const turns = chat.messages.filter(m => m.role === 'user' || (m.content.trim() && (!m.status || m.status === 'done')))
+  const context = retry ? chat.messages.slice(0,-1) : chat.messages
+  const turns = context.filter(m => m.role === 'user' || (m.content.trim() && (!m.status || m.status === 'done')))
     .map(({role,content}) => ({role,content}))
   const reply = {role:'assistant',content:'',status:'streaming',model:settings.model}
-  const job = {chat, reply, id:uuid(), lastSaved:now, base:settings.base}
+  const job = {chat, reply, retry, id:uuid(), lastSaved:now, base:settings.base}
   jobs.set(chat,job)
-  chat.messages.push(reply)
+  if (!retry) chat.messages.push(reply)
   chat.updated = now
   chats = [chat,...chats.filter(item => item !== chat)]
   search.value = ''
@@ -236,7 +264,10 @@ function send(retry = false) {
   request('ai.generate',{id:job.id,chatId:chat.id,tools:selectedTools(chat),base:settings.base,model:settings.model,messages:turns})
     .catch(error => {
       if (jobs.get(chat) !== job) return
-      if (error.code === 'hostTimeout' || error.code === 'disconnected') return stop(chat)
+      if (error.code === 'hostTimeout' || error.code === 'disconnected') {
+        notify('未能确认生成已启动，正在停止。')
+        return stop(chat)
+      }
       finish(job, 'error', detail(error))
     })
   render()
@@ -251,8 +282,21 @@ function finish(job,status,error) {
   jobs.delete(job.chat)
   job.reply.status = status
   if (error) job.reply.error = error
-  save(job.chat)
+  if (job.retry) {
+    if (status === 'done' && !job.cancelled && job.reply.content.trim()) {
+      job.chat.messages.splice(-1,1,job.reply)
+    } else {
+      if (job.reply.steps?.length) {
+        if (status === 'done') job.reply.status = 'stopped'
+        job.chat.messages.push(job.reply)
+      }
+      notify((error || '重新生成未完成。') + '已保留原回复。')
+    }
+  }
+  if (deleting.has(job.chat)) unsaved.add(job.chat)
+  else save(job.chat)
   if (job.chat === active) {
+    if (job.retry) return render()
     messages.lastElementChild.replaceWith(renderMessage(job.reply,true))
     controls()
     if (follow) bottom()
@@ -264,6 +308,7 @@ function stop(chat) {
   const job = jobs.get(chat)
   if (!job) return true
   if (job.stopping) return job.stopping
+  job.cancelled = true
   job.stopping = request('ai.stop',{id:job.id}).then(() => {
     finish(job,'stopped')
     return true
@@ -300,7 +345,7 @@ runtimeEvents.addEventListener('ai.delta',({detail:{id,text}}) => {
   const job = running(id)
   if (!job) return
   job.reply.content += text
-  if (Date.now() - job.lastSaved > 2000 && !writes.has(job.chat)) {
+  if (!job.retry && Date.now() - job.lastSaved > 2000 && !writes.has(job.chat)) {
     job.lastSaved = Date.now()
     save(job.chat)
   }
@@ -322,6 +367,8 @@ role('rename').onclick = () => {
   const chat = active
   if (deleting.has(chat)) return
   confirmAction({title:'重命名对话', value:chat.title, label:'保存', action:'confirm-rename', accept:name => {
+    if (closing || deleting.has(chat)) return
+    failedDeletes.delete(chat)
     chat.title = name
     controls()
     historyList()
@@ -330,21 +377,44 @@ role('rename').onclick = () => {
 }
 role('delete-chat').onclick = () => {
   const chat = active
-  if (deleting.has(chat)) return
+  if (closing || (deleting.has(chat) && writes.has(chat))) return
   confirmAction({title:'删除对话？', description:`「${chat.title}」及其所有消息将从本机删除，无法恢复。`,
-    label:'删除', action:'confirm-delete', accept:async () => {
+    label:'删除', action:'confirm-delete', accept:() => {
+      if (closing) return
       deleting.add(chat)
-      try {
-        if (!await stop(chat)) return
-        await request('ai.delete',{id:chat.id})
+      if (active === chat) controls()
+      const stopped = stop(chat)
+      return enqueue(chat,async () => {
+        if (!await stopped) {
+          deleting.delete(chat)
+          if (active === chat) controls()
+          return
+        }
+        try {
+          await request('ai.delete',{id:chat.id})
+        } catch (error) {
+          // The host services history after delete on the same FIFO. A
+          // partial listing cannot prove absence, so keep edits blocked.
+          const listing = await request('ai.history').catch(() => null)
+          if (listing?.chats?.some(item => item.id === chat.id)) {
+            deleting.delete(chat)
+            failedDeletes.add(chat)
+            if (active === chat) controls()
+            notify('对话仍在本机，删除失败。'+detail(error))
+            return
+          }
+          if (!Array.isArray(listing?.chats) || listing.warning) {
+            notify('无法核对删除结果。已暂停编辑此对话，请重试删除或重新打开工作台。')
+            return
+          }
+        }
         chats = chats.filter(item => item !== chat)
         if (active === chat) show()
         drafts.delete(chat)
-        writes.delete(chat)
         unsaved.delete(chat)
+        deleting.delete(chat)
         historyList()
-      } catch (error) { notify(detail(error)) }
-      finally { deleting.delete(chat) }
+      })
     }})
 }
 
@@ -369,7 +439,10 @@ role('model-picker').onclick = () => configure(true)
 role('stop').onclick = () => stop(active)
 role('send').onclick = () => send()
 search.onfocus = () => revealGroup('recent-toggle')
-search.oninput = () => { revealGroup('recent-toggle'); historyList() }
+search.oninput = () => { revealGroup('recent-toggle'); historyList(true) }
+search.onkeydown = event => {
+  if (event.key === 'Enter' && !event.isComposing && !event.repeat) historyList(true)
+}
 composer.oninput = () => { history.cancel(); resize() }
 composer.onkeydown = e => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
@@ -439,7 +512,7 @@ window.rmtClose = window.rmtRequestClose = async () => {
     extensions.stop()
     const stopped = await Promise.all([...jobs.keys()].map(stop))
     if (stopped.includes(false)) return
-    exiting = await finishWrites({flushMacros,macrosSaved,writes,unsaved,save,exit})
+    exiting = await finishWrites({flushMacros,macrosSaved,writes,unsaved,deleting,save,exit})
     if (exiting) return
   } catch (error) {
     notify(detail(error))
@@ -451,7 +524,8 @@ window.rmtClose = window.rmtRequestClose = async () => {
     }
   }
   find('dialog[open]')?.close()
-  confirmAction({title:'部分内容未能保存',description:'退出会丢失未保存的修改。可以取消并检查本地存储空间。',
+  confirmAction({title:deleting.size ? '无法确认对话是否已删除' : '部分内容未能保存',
+    description:deleting.size ? '可以取消并重试删除。仍然退出会丢失未保存的修改。' : '退出会丢失未保存的修改。可以取消并检查本地存储空间。',
     label:'仍然退出',action:'exit',accept:exit})
 }
 
@@ -481,12 +555,13 @@ async function openChats() {
 }
 // Confirm the initialized shell once, before queuing any storage reads.
 collapse(window.innerWidth < 800)
-request('updates.ready').then(info => {
+request('updates.handshake',{api:2,requires:['tools.catalog','ai.history','ai.read','ai.search']}).then(info => {
   if (info?.warning) notify(info.warning)
-}).catch(error => notify(detail(error)))
-loadMacros()
-const catalog = request('tools.catalog').then(data => {
-  initTools(data)
-  toolControls(active,jobs.has(active))
-}).catch(error => notify(detail(error)))
-Promise.all([catalog,openChats()]).then(() => { document.documentElement.dataset.ready = 'true' })
+  loadMacros()
+  const catalog = request('tools.catalog').then(data => {
+    initTools(data)
+    toolControls(active,jobs.has(active))
+  }).catch(error => notify(detail(error)))
+  return Promise.all([catalog,openChats()])
+}).then(() => { document.documentElement.dataset.ready = 'true' })
+  .catch(error => notify(detail(error)))

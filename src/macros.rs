@@ -677,6 +677,16 @@ impl Manager {
             }
             "macro.pauseTriggers" => {
                 let paused = params["paused"].as_bool().ok_or("无效的触发状态。")?;
+                if !paused
+                    && !self
+                        .triggers
+                        .stops
+                        .can_resume(params["emergencyVersion"].as_u64())
+                {
+                    // An emergency may have arrived since the initial pump.
+                    self.interrupted(&emit);
+                    return Ok(self.triggers.status());
+                }
                 self.triggers.pause(paused, self.runs.running());
                 crate::journal::record(
                     "macro",

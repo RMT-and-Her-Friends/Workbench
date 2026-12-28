@@ -46,10 +46,19 @@ async function expectWindow(run, state) {
 
 async function coldStart() {
   const launches = Array.from({ length: 6 }, (_, i) => start(9390 + i))
-  const winner = await until('one primary after simultaneous launches', () =>
-    children.size === 1 && [...children][0])
-  await Promise.all(launches.filter(run => run !== winner).map(run => expectExit(run)))
-  const target = await waitTarget(winner.port, isDesktop)
+  let winner, target
+  try {
+    await until('one primary after simultaneous launches', () => children.size <= 1)
+    assert.equal(children.size, 1, 'all six launchers exited')
+    winner = [...children][0]
+    await Promise.all(launches.filter(run => run !== winner).map(run => expectExit(run)))
+    target = await waitTarget(winner.port, isDesktop)
+  } catch (error) {
+    for (const {port,child,logs} of launches) {
+      console.error('launcher',port,child.signalCode ?? child.exitCode ?? 'running',logs.stderr.trim())
+    }
+    throw error
+  }
   const page = await Cdp.open(target.webSocketDebuggerUrl)
   try {
     await page.wait(`document.documentElement.dataset.ready === 'true' && !!document.querySelector('${composer}')`)

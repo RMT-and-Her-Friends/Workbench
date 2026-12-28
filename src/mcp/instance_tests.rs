@@ -1107,6 +1107,87 @@ fn retirement_covers_an_isolated_handshake_before_connection_publication() {
 }
 
 #[test]
+fn list_notifications_cannot_restart_a_failed_service_but_reload_can_recover_it() {
+    let script = include_str!("../../conformance/fixtures/instances.mjs")
+        .replace("tools: {}", "tools: {listChanged: true}")
+        .replace(
+            "let result = {}",
+            r#"
+          let result = {}
+          const changed = () => process.stdout.write(JSON.stringify({
+            jsonrpc: '2.0', method: 'notifications/tools/list_changed'
+          }) + '\n')
+          if (method === 'tools/list' && existsSync(join(data, 'fail'))) {
+            writeFileSync(join(data, 'started-' + instance), '')
+            changed()
+            while (!existsSync(join(data, 'release-error'))) await delay(10)
+            process.stdout.write(JSON.stringify({
+              jsonrpc: '2.0', id, error: {code: -32603, message: 'unavailable'}
+            }) + '\n')
+            return
+          }
+          if (method === 'tools/call' && existsSync(join(data, 'changed'))) changed()
+        "#,
+        );
+    let (send, events) = mpsc::channel();
+    let (home, registry) = fixture_notifying(
+        json!({"services":{"worker":{"instance":"shared"}}}),
+        &script,
+        move |snapshot| {
+            let _ = send.send(snapshot);
+        },
+    );
+    let data = home.0.join("plugin-data/p-probe");
+    let server = registry
+        .active
+        .lock()
+        .unwrap()
+        .servers
+        .iter()
+        .find(|s| s.plugin == "probe")
+        .unwrap()
+        .clone();
+    fs::write(data.join("fail"), "").unwrap();
+    thread::scope(|scope| {
+        let reload = scope.spawn(|| registry.reload(None).unwrap());
+        // Hold the error until the change is visible on the live connection.
+        until(|| server.pending_change().is_some());
+        fs::write(data.join("release-error"), "").unwrap();
+        reload.join().unwrap();
+    });
+    // Wait for the queued notification and a separate catalog-only wake.
+    // Neither is allowed to start another service.
+    events.recv_timeout(LIMIT).unwrap();
+    registry.wake.try_send(()).unwrap();
+    events.recv_timeout(LIMIT).unwrap();
+    assert!(server.state().connection.is_none());
+    assert_eq!(
+        fs::read_dir(&data)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("started-"))
+            .count(),
+        1
+    );
+
+    fs::remove_file(data.join("fail")).unwrap();
+    registry.reload(None).unwrap();
+    let entries = run(&registry);
+    assert!(entries.iter().any(|e| e.spec["rawName"] == "second"));
+    fs::write(data.join("changed"), "").unwrap();
+    call(&entries[0]);
+    let event = events.recv_timeout(LIMIT).unwrap();
+    assert!(
+        event["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["plugin"] == "probe" && s["rawName"] == "renamed")
+    );
+    registry.shutdown();
+}
+
+#[test]
 fn a_call_reconnecting_with_new_tools_publishes_a_versioned_catalog() {
     let (send, events) = mpsc::channel();
     let (_home, registry) = fixture_notifying(

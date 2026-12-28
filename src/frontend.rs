@@ -17,6 +17,9 @@ use std::{
 };
 
 const HOST: &str = env!("CARGO_PKG_VERSION");
+// API 2 requires separate catalog and history requests. A v1 host must
+// reject such an archive before launching it, even for a broad host range.
+pub(crate) const UI_API: u32 = 2;
 const IO: &str = "无法读写界面更新目录，请检查权限或磁盘空间。";
 const BROKEN: &str = "保存的界面更新记录无效，可选择恢复内置界面。";
 
@@ -174,6 +177,10 @@ pub(crate) struct Frontend {
 }
 
 impl Frontend {
+    pub(crate) fn api(&self) -> u32 {
+        self.package.as_ref().map_or(UI_API, |p| p.api)
+    }
+
     pub(crate) fn asset(&self, path: &str) -> Option<Cow<'static, [u8]>> {
         match &self.package {
             Some(package) => package
@@ -188,6 +195,7 @@ impl Frontend {
         json!({
             "activeVersion":self.package.as_ref().map_or(HOST, |p| p.record.version.as_str()),
             "builtin":self.package.is_none(),
+            "api":self.api(),
             "trust":self.trust,
             "warning":self.warning
         })
@@ -300,7 +308,7 @@ fn preview(state: &State, bytes: &[u8], key: Key) -> Result<(Record, Value), Str
         return Err(format!("请选择高于已安装版本 {} 的界面包。", old.version));
     }
     let info = json!({
-        "version":package.record.version,"host":package.host,"api":1,
+        "version":package.record.version,"host":package.host,"api":package.api,
         "files":package.files.len(),"bytes":bytes.len(),"sha256":package.record.sha256,
         "installedVersion":state.installed.as_ref().map(|r| &r.version)
     });

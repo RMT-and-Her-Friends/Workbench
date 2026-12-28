@@ -20,7 +20,8 @@ use std::{
 pub(crate) struct Message {
     pub raw: String,
     pub start: Option<PendingStart>,
-    pub gate: Option<u64>,
+    gate: Option<u64>,
+    emergency_version: Option<u64>,
     pub stop: Option<Arc<AtomicBool>>,
 }
 
@@ -31,7 +32,27 @@ impl From<&str> for Message {
             stop: None,
             start: None,
             gate: None,
+            emergency_version: None,
         }
+    }
+}
+
+impl Message {
+    pub(crate) fn request(&self) -> serde_json::Result<host::Request> {
+        let mut request: host::Request = serde_json::from_str(&self.raw)?;
+        // Only stamps taken by the inbox can authorize queued state changes.
+        let (field, stamp) = match request.method.as_str() {
+            "macro.triggerGate" | "macro.ready" => ("gateVersion", self.gate),
+            "macro.pauseTriggers" => ("emergencyVersion", self.emergency_version),
+            _ => return Ok(request),
+        };
+        if let Some(params) = request.params.as_object_mut() {
+            params.remove(field);
+            if let Some(version) = stamp {
+                params.insert(field.into(), json!(version));
+            }
+        }
+        Ok(request)
     }
 }
 
@@ -73,6 +94,7 @@ impl Inbox {
         let mut stop = None;
         let mut start = None;
         let mut gate = None;
+        let mut emergency_version = None;
         if (raw.contains(r#""macro."#)
             || raw.contains(r#""ai.open""#)
             || raw.contains(r#""ai.history""#)
@@ -96,6 +118,9 @@ impl Inbox {
                 }
                 "macro.stop" => return answer(self.macros.stop(cmd.epoch, job.id)),
                 "macro.stopAll" => return answer(self.macros.stop_all(cmd.epoch)),
+                "macro.pauseTriggers" => {
+                    emergency_version = self.macros.emergency_version(cmd.epoch);
+                }
                 "macro.run" | "macro.windows" | "macro.controls" | "macro.locate" => {
                     match self.macros.reserve(
                         cmd.epoch,
@@ -148,6 +173,7 @@ impl Inbox {
             stop,
             start,
             gate,
+            emergency_version,
         }) {
             Ok(()) => None,
             Err(TrySendError::Full(_)) => Some(host::failure(raw, "stateBusy")),
