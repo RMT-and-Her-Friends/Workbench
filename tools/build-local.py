@@ -47,6 +47,14 @@ def configured_key():
     return ROOT / Path(os.path.expandvars(value)).expanduser()
 
 
+def verify_notices(data, name):
+    text = data.decode("utf-8").replace("\r\n", "\n")
+    require((ROOT / "LICENSE").read_text("utf-8").strip() in text
+            and "https://github.com/RMT-and-Her-Friends/Workbench" in text,
+            "缺少 MPL-2.0 许可或源码地址 " + name)
+    require("https://crates.io/api/v1/crates/" in text, "缺少第三方软件声明 " + name)
+
+
 def verify(archive, signed=True, *, check_notices=False):
     raw = archive.read_bytes()
     checksum = Path(str(archive) + ".sha256").read_text("ascii").split()[0]
@@ -57,8 +65,7 @@ def verify(archive, signed=True, *, check_notices=False):
         require(not z.testzip(), "压缩包校验失败")
         names = z.namelist()
         if check_notices:
-            require(b"https://crates.io/api/v1/crates/" in z.read("packs/README.md"),
-                    "缺少工作台第三方软件声明")
+            verify_notices(z.read("packs/README.md"), "工作台")
         require(len(names) == len(set(names)), "压缩包条目重复")
         meta = json.loads(z.read("rmt-version.json"))
         require(meta.get("local") and not meta.get("test") and not meta.get("draft")
@@ -81,8 +88,10 @@ def verify(archive, signed=True, *, check_notices=False):
                 data = data[len(MARKER):-64]
             with zipfile.ZipFile(BytesIO(data)) as package:
                 if check_notices and plugin in OFFICIAL:
-                    require(b"https://crates.io/api/v1/crates/" in package.read("THIRD-PARTY-NOTICES.txt"),
-                            "缺少插件第三方软件声明 " + plugin)
+                    verify_notices(package.read("THIRD-PARTY-NOTICES.txt"), plugin)
+                elif check_notices:
+                    require(package.read("LICENSE") == (ROOT / "examples/LICENSE").read_bytes(),
+                            "示例插件的 MIT 许可不匹配 " + plugin)
                 require(json.loads(package.read("plugin.json"))["name"] == plugin and not package.testzip(),
                         "插件内容不符 " + plugin)
     print("整包和三个官方可选插件均已通过 Ed25519 验签。" if signed else "未签名包结构及哈希校验通过。")

@@ -1,6 +1,7 @@
 {
   "name": "rmt-ai-workbench",
   "private": true,
+  "license": "MPL-2.0",
   "type": "module",
   "scripts": {
     "build:distribution-test": "cargo build --workspace --release --locked --features distribution-test",

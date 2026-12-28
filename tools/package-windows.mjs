@@ -25,10 +25,17 @@ mkdirSync(plugins,{recursive:true})
 
 const arch = machine(path.join(output,host?.exe ?? packs[0].exe))
 const notices=noticesFor(arch)
+// Keep license information inside the paths accepted by existing updaters.
+const source='https://github.com/RMT-and-Her-Friends/Workbench'
+const projectLicense=[
+  '## 若梦兔 AI 工作台 / Workbench (MPL-2.0)',
+  '源码 / Source: '+source+(/^[0-9a-f]{40}$/.test(process.env.GITHUB_SHA||'')?'/tree/'+process.env.GITHUB_SHA:''),
+  '',readFileSync(path.join(cwd,'LICENSE'),'utf8').trim(),'',''
+].join('\n')
 for(const pack of packs){
   const name=pack.name==='rmt-browser'?'rmt-browser-view':pack.name
   const file='THIRD-PARTY-NOTICES.txt'
-  writeFileSync(destination(pack.dir,file),notices([name]))
+  writeFileSync(destination(pack.dir,file),projectLicense+notices([name]))
   pack.notices=file
 }
 function bundle(pkg, dir, entries) {
@@ -70,7 +77,7 @@ writeFileSync(marker,JSON.stringify({version:host.version,arch,test,draft:proces
 // Older updaters accept only the original paths. Keep the combined notices
 // in the existing packs README, without changing the source document.
 const docs=directory(output,'distribution-docs')
-const combined=notices([host.name,...packs.map(p=>p.name)])
+const combined=projectLicense+notices([host.name,...packs.map(p=>p.name)])
 writeFileSync(destination(directory(docs,'packs'),'README.md'),
   readFileSync(path.join(cwd,'packs/README.md'),'utf8')+'\n\n'+combined)
 const entries = ['README.md','-C',docs,'packs/README.md','-C',cwd,'docs/工作台架构.md','docs/宏设计.md',
@@ -83,4 +90,4 @@ for (const pack of packs) {
 bundle(host,dist,entries)
 const example = path.join(cwd,'examples/text-utils')
 bundle(JSON.parse(readFileSync(path.join(example,'plugin.json'),'utf8')),plugins,
-  ['-C',example,'plugin.json','mcp.json','server.mjs'])
+  ['-C',path.dirname(example),'LICENSE','-C',example,'plugin.json','mcp.json','server.mjs'])

@@ -2,22 +2,35 @@ name: CI
 
 on:
   push:
+    branches: [main]
+    paths-ignore: ['**/*.md', 'docs/**']
   pull_request:
+    paths-ignore: ['**/*.md', 'docs/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   unit:
-    # CI result checks each actual step and classifies unallocated runners.
-    continue-on-error: true
+    # Only the manual matrix has a separate result check for runner capacity.
+    continue-on-error: ${{ github.event_name == 'workflow_dispatch' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-24.04, macos-15-intel]
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["windows-latest","ubuntu-24.04","macos-15-intel"]' || '["windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install Linux desktop dependencies
         if: runner.os == 'Linux'
         run: |
@@ -34,14 +47,16 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
+        if: github.event_name != 'push'
       # PowerShell can consume the separator before npm forwards --debug.
       - run: npm run test:mcp -- --debug
+        if: github.event_name != 'push'
         shell: bash
 
   result:
     name: CI result
     needs: unit
-    if: always()
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

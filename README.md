@@ -6,6 +6,16 @@
 
 开发和部署见[独立插件示例与调试](docs/插件开发.md)、[版本构建、升级与回退](docs/版本交付.md)。
 
+## 开源许可
+
+除另有注明外，若梦兔工作台、宏引擎、界面和官方插件的自有代码采用 [MPL-2.0](https://github.com/RMT-and-Her-Friends/Workbench/blob/main/LICENSE)。对外分发修改版时，请按协议向接收者提供受 MPL 覆盖部分的对应源码，并说明获取方式。官方源码见 [Workbench 仓库](https://github.com/RMT-and-Her-Friends/Workbench)。Windows 整包的许可全文和第三方声明见 [packs/README.md](packs/README.md) 末尾。
+
+[`examples/` 中的插件示例](https://github.com/RMT-and-Her-Friends/Workbench/tree/main/examples)采用 [MIT](https://github.com/RMT-and-Her-Friends/Workbench/blob/main/examples/LICENSE)，复用时请保留版权和许可声明。独立编写且未包含 MPL 代码的第三方插件可自行选择许可证。第三方组件沿用各自许可。
+
+代码许可不授予「若梦兔」的商标权或标志、角色形象的独立使用授权。衍生版本请清楚标明来源，避免让用户误认为是官方发行版。
+
+## 工作区
+
 左栏的「宏库」在「最近」上方，点击各自标题可独立收起和展开。中间用于聊天或编辑宏。
 
 标题栏右侧的按钮控制整个工作台的右栏。聊天时可以搜索和勾选对话工具，编辑宏时可以查看动作库和变量。两边都能打开「插件」查看启用情况、版本和服务状态。切换页面会保留右栏的开合状态，窄窗口下右栏按需浮动展开。
