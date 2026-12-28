@@ -211,6 +211,7 @@ mod search;
 use search::Search;
 
 pub(crate) struct Command {
+    pub idle: Option<std::sync::mpsc::Sender<bool>>,
     pub request: Request,
     pub stop: Option<Arc<AtomicBool>>,
     pub repair_owner: Option<String>,
@@ -234,10 +235,19 @@ pub(crate) fn serve(
     let mut reviews = HashMap::<organize::Purpose, organize::Job>::new();
     for Command {
         mut request,
+        idle,
         stop,
         repair_owner,
     } in rx
     {
+        if let Some(idle) = idle {
+            let _ = idle.send(
+                jobs.iter().all(|j| j.thread.is_finished())
+                    && reviews.values().all(|j| j.finished())
+                    && discovery.as_ref().is_none_or(|j| j.is_finished()),
+            );
+            continue;
+        }
         if request.epoch != last_epoch {
             jobs.clear();
             policies.clear();

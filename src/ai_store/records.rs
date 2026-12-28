@@ -135,6 +135,7 @@ impl Store {
         }
         let _guard = WRITER.lock().map_err(|_| SAVE_ERROR)?;
         let path = self.chats()?.join(format!("{id}.json"));
+        let mut first_archive = false;
         let (previous, legacy) = match (read_record(&path, id)?, expected) {
             (None, None) if !reply => (None, None),
             (
@@ -147,6 +148,7 @@ impl Store {
                 if reply && !same_questions(&before, chat) {
                     return Err(CONFLICT.into());
                 }
+                first_archive = !reply && has_archive(chat) && !has_archive(&before);
                 (recipient, legacy)
             }
             _ => return Err(CONFLICT.into()),
@@ -167,6 +169,29 @@ impl Store {
             let dir = self.0.join("chat-upgrade");
             directory(&dir).map_err(|_| "无法创建会话升级前备份目录，原会话未改动。")?;
             crate::upgrade::preserve(&dir.join(format!("{id}.json")), &original, "会话")?;
+            if storage::read(&path, CHAT_LIMIT).map_err(|_| CONFLICT)? != original {
+                return Err(CONFLICT.into());
+            }
+        }
+        if first_archive {
+            // Keep an independently readable pre-attachment file for older hosts.
+            let dir = self.0.join("chat-before-summary");
+            directory(&dir).map_err(|_| "无法创建整理前备份目录，原会话未改动。")?;
+            let copy = dir.join(format!("{id}.json"));
+            let original = storage::read(&path, CHAT_LIMIT).map_err(|_| CONFLICT)?;
+            if Some(revision(&original).as_str()) != expected {
+                return Err(CONFLICT.into());
+            }
+            // A failed publication can leave the first backup in place.
+            if let Some(record) = read_record(&copy, id)? {
+                if has_archive(&record.snapshot.0)
+                    || record.snapshot.0["created"] != chat["created"]
+                {
+                    return Err(CONFLICT.into());
+                }
+            } else {
+                crate::upgrade::preserve(&copy, &original, "整理前会话")?;
+            }
             if storage::read(&path, CHAT_LIMIT).map_err(|_| CONFLICT)? != original {
                 return Err(CONFLICT.into());
             }
@@ -202,11 +227,24 @@ impl Store {
                         .map_err(|_| "无法删除会话升级前备份，请检查目录权限。")?;
                 }
             }
+            let dir = self.0.join("chat-before-summary");
+            if exists(&dir, true)? {
+                let copy = dir.join(format!("{id}.json"));
+                if read_record(&copy, id)?.is_some() {
+                    fs::remove_file(copy).map_err(|_| "无法删除整理前备份，请检查目录权限。")?;
+                }
+            }
             fs::remove_file(path).map_err(|_| "无法删除会话，请检查目录权限。")?;
             self.forget_summary(id);
         }
         Ok(())
     }
+}
+
+fn has_archive(chat: &Value) -> bool {
+    chat["messages"]
+        .as_array()
+        .is_some_and(|m| m.iter().any(|v| v.get("interrupted").is_some()))
 }
 
 fn same_questions(old: &Value, new: &Value) -> bool {
@@ -218,5 +256,15 @@ fn same_questions(old: &Value, new: &Value) -> bool {
             .enumerate()
             .filter(|(_, m)| m["role"] == "user")
     }
-    old["created"] == new["created"] && questions(old).eq(questions(new))
+    fn archives(chat: &Value) -> impl Iterator<Item = (usize, &Value)> {
+        chat["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(i, m)| m.get("interrupted").map(|v| (i, v)))
+    }
+    old["created"] == new["created"]
+        && questions(old).eq(questions(new))
+        && archives(old).eq(archives(new))
 }

@@ -71,8 +71,9 @@
       </div>
     </div>
     <div class="nav-bottom">
-      <button data-role="settings" data-icon="settings">模型设置</button>
-      <button data-role="updates" data-icon="download" title="插件与界面更新">更新</button>
+      <button data-role="settings" data-icon="settings">设置</button>
+      <button data-role="updates" data-icon="grid" title="插件中心">插件</button>
+      <button data-role="software" data-icon="download" title="软件与界面更新">更新</button>
       <button data-role="journal-toggle" data-icon="journal" aria-controls="journal" aria-expanded="false" title="工作台日志 (Ctrl+J)">日志</button>
     </div>
   </aside>
@@ -90,6 +91,7 @@
         </div>
         <div class="home-actions">
           <button data-role="home-macro-new" data-icon="macro" class="primary" disabled>新建宏</button>
+          <button data-role="home-example" title="创建计算 23 × 37 的示例宏，点击运行后查看结果" disabled>创建示例宏</button>
           <button data-role="home-launcher" data-icon="layers" aria-controls="macro-launcher" hidden>快捷启动</button>
         </div>
       </section>
@@ -223,6 +225,7 @@
       <button data-role="updates-close" data-icon="close" aria-label="关闭"></button>
     </div>
     <div class="updates-tabs">
+      <button data-role="updates-workbench" aria-pressed="false">软件更新</button>
       <button data-role="updates-plugin" aria-pressed="true">插件</button>
       <button data-role="updates-frontend" aria-pressed="false">工作台界面</button>
     </div>
@@ -242,7 +245,7 @@
     <div class="task-list">
       <div class="task-active"></div>
       <section hidden>
-        <h3>最近记录 · 本次启动</h3>
+        <h3>待确认失败与最近记录 · 本次启动</h3>
         <div class="task-history"></div>
       </section>
     </div>
@@ -250,6 +253,7 @@
   <div popover class="tool-menu" id="tool-menu">
     <div class="tool-heading">
       <h2>工具与授权</h2>
+      <button data-role="tool-security">安全与权限</button>
       <button data-role="tool-refresh" data-icon="refresh" title="扫描插件、刷新工具列表并重连离线服务"><span>刷新列表</span></button>
     </div>
     <div class="policy-source">
@@ -266,7 +270,7 @@
       <summary data-icon="down">插件<span role="status"></span></summary>
       <div class="plugin-title macro-compatibility">
         从本地文件安装或回退
-        <button data-role="plugin-packages">安装与更新</button>
+        <button data-role="plugin-packages">插件中心</button>
       </div>
       <div class="plugin-title macro-compatibility">
         更新插件前后检查已有宏
@@ -286,6 +290,7 @@
     <form autocomplete="off">
       <div class="dialog-title">
         <h2 id="settings-title">模型设置</h2>
+        <button type="button" data-role="security">安全与权限</button>
         <button type="button" data-icon="close" aria-label="关闭" data-dismiss></button>
       </div>
       <p>对话和 AI 辅助需要连接本地模型服务或兼容 OpenAI 的接口。只用本地自动化时，无需配置模型，可关闭此窗口直接新建宏。</p>

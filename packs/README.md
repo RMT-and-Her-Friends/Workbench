@@ -1,5 +1,7 @@
 # 若梦兔预装插件与 MCP 工具包
 
+Windows 整包的第三方软件声明附在本文末尾，包含工作台、更新器和预装插件的依赖版本、源码下载地址和许可原文。单独下载的官方插件请查看包内的 `THIRD-PARTY-NOTICES.txt`。
+
 Windows 整包在工作台程序旁的 `plugins\` 下预装 12 个独立插件。每个目录都是 [Agent Plugins 1.1.0](https://agent-plugins.org/specification) 格式，包含根目录的 `plugin.json`、`mcp.json` 和 `bin\` 下的服务程序。预装服务默认启用，可从「工具」右侧箭头打开「插件」管理。其他支持 MCP stdio 的客户端也能直接启动这些程序，无需运行若梦兔或安装专用 SDK。
 
 工作台整包只在主程序目录提供一份 VC 运行库。工作台启动插件时会把该目录加入子进程的 `PATH`，不修改系统环境变量。独立插件包不重复携带这些 DLL。通过其他 MCP 客户端单独运行时，需要系统已安装对应架构的 VC 运行库，或由该客户端提供运行库路径。
@@ -47,6 +49,8 @@ Add-WindowsCapability -Online -Name "Language.OCR~~~$tag~0.0.1.0" -Source $sourc
 若系统提示需要重启，请先重启。再次运行「列出 OCR 语言」，确认出现目标语言后重试。简体中文可能显示为 `zh-Hans-CN`。微软提供了 [OCR 安装说明](https://learn.microsoft.com/zh-cn/windows/powertoys/text-extractor)和[离线组件来源说明](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/features-on-demand-v2--capabilities)。
 
 ### 可选插件
+
+0.9.2 可从「插件 → 发现插件」安装，分发和签名步骤见[在线分发](../docs/在线分发.md)。官方可选插件和社区插件都需要先确认信任，工具授权独立管理。
 
 [静态网页阅读](reader/README.md)、[浏览器自动化](../optional/browser/README.md)和[表格读写](spreadsheet/README.md)分别打包，按[外部插件方式安装和授权](../README.md#可选插件)，不计入预装清单。它们通过 MCP 提供工具，在清单中声明宏动作。两个网页插件都用 `instance: "isolated"` 隔离会话。
 

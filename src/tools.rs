@@ -129,6 +129,27 @@ pub fn check_fields(
     Ok(())
 }
 
+fn invisible(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}')
+}
+
+// Window captions are OS metadata, not tool arguments. Show formatting marks
+// visibly in the approval label without changing the selector or bound ID.
+fn window_label(title: &str, id: &str) -> String {
+    use std::fmt::Write;
+    let mut label = String::from("「");
+    for c in title.chars() {
+        if invisible(c) {
+            write!(label, "[U+{:04X}]", c as u32).unwrap();
+        } else {
+            label.push(c);
+        }
+    }
+    write!(label, "」 · {id}").unwrap();
+    label
+}
+
 // This checks the approval fields. Complete business validation remains in
 // the service, including filesystem, process identity and input constraints.
 pub fn prepare(
@@ -149,7 +170,7 @@ pub fn prepare(
         let title = windows
             .get(id)
             .ok_or("请先列出窗口并使用本次返回的窗口编号。")?;
-        Ok::<_, String>(format!("「{title}」 · {id}"))
+        Ok::<_, String>(window_label(title, id))
     };
     let mut input = String::new();
     let mut preview = String::new();
@@ -432,7 +453,6 @@ pub fn prepare(
         }
         _ => return Err(BAD.into()),
     }
-    let invisible = |c: char| matches!(c,'\u{ad}'|'\u{34f}'|'\u{61c}'|'\u{180e}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}');
     if input.chars().any(|c| c.is_control() || invisible(c))
         || preview
             .replace("\r\n", "\n")
@@ -608,6 +628,27 @@ pub fn summary(name: &str, v: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn press_key_escapes_invisible_window_title_without_changing_arguments() {
+        let entry = Entry {
+            spec: json!({"name":"press_key","group":"input","approval":true,
+            "parameters":{"required":["window_id","key"],"properties":{
+                "mode":{"enum":["foreground","background"]},
+                "backend":{"enum":["auto","sendinput"],"description":"自动选择"}
+            }}}),
+            invoke: std::sync::Arc::new(|_, _| unreachable!()),
+            remember: None,
+        };
+        let windows = HashMap::from([("id".into(), "网页\u{200b} - Edge".into())]);
+        let mut args = json!({"window_id":"id","key":"A","mode":"foreground","backend":"auto",
+            "count":3,"hold_ms":20,"interval_ms":100});
+        let action = prepare(&entry, &args.to_string(), &windows).unwrap();
+        assert_eq!(action.input, "「网页[U+200B] - Edge」 · id");
+        assert_eq!(&action.args, args.as_object().unwrap());
+        args["key"] = json!("A\u{200b}");
+        assert!(prepare(&entry, &args.to_string(), &windows).is_err());
+    }
 
     #[test]
     fn argument_limit_counts_the_complete_utf8_object() {

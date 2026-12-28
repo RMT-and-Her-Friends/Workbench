@@ -1,6 +1,7 @@
 use serde::Serialize;
 use std::io;
 
+pub mod distribution;
 pub mod platform;
 pub mod session;
 pub mod storage;
@@ -60,6 +61,7 @@ pub mod shell {
             "/ui/ai/tool-selection.js" => Some(include_bytes!("../ui/ai/tool-selection.js")),
             "/ui/ai/markdown.js" => Some(include_bytes!("../ui/ai/markdown.js")),
             "/ui/ai/style.css" => Some(include_bytes!("../ui/ai/style.css")),
+            "/ui/security.js" => Some(include_bytes!("../ui/security.js")),
             "/ui/macro/app.js" => Some(include_bytes!("../ui/macro/app.js")),
             "/ui/macro/tool-definition.js" => {
                 Some(include_bytes!("../ui/macro/tool-definition.js"))

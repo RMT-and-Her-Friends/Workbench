@@ -8,10 +8,11 @@ rmcp = { version = "3.17.0", default-features = false }
 
 [package]
 name = "rmt-workbench"
-version = "0.9.1"
+version = "0.9.2"
 edition = "2024"
 rust-version = "1.92"
 publish = false
+default-run = "rmt-workbench"
 
 [dependencies]
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
@@ -59,6 +60,11 @@ gtk = "0.19"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAlert", "NSButton"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSString"] }
+
+[features]
+sandbox-e2e = []
+distribution-test = []
+local-package = []
 
 [profile.release]
 lto = "thin"

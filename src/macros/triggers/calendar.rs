@@ -65,6 +65,7 @@ pub(super) struct Calendar {
     end: Date,
     time: u16,
     pattern: Pattern,
+    last: Option<Date>,
 }
 
 impl Calendar {
@@ -123,16 +124,46 @@ impl Calendar {
             }
             _ => return None,
         };
-        Some(Self {
+        let mut plan = Self {
             start,
             end,
             time,
             pattern,
-        })
+            last: None,
+        };
+        // Find the actual last slot once. The scheduler checks expiry on every tick.
+        let mut day = end;
+        while day >= start {
+            if plan.matches(day) {
+                plan.last = Some(day);
+                break;
+            }
+            let Ok(previous) = day.yesterday() else { break };
+            day = previous;
+        }
+        Some(plan)
     }
 
     pub(super) fn expired(&self, observed: Option<LocalMinute>) -> bool {
-        observed.is_some_and(|now| now >= (self.end, self.time))
+        self.last
+            .is_none_or(|last| observed.is_some_and(|now| now >= (last, self.time)))
+    }
+
+    pub(super) fn empty(&self) -> bool {
+        self.last.is_none()
+    }
+
+    pub(super) fn next(&self, observed: Option<LocalMinute>) -> Option<String> {
+        let (today, minute) = observed?;
+        let mut day = self.start.max(today);
+        let last = self.last?;
+        while day <= last {
+            if (day > today || self.time > minute) && self.matches(day) {
+                return Some(format!("{day} {:02}:{:02}", self.time / 60, self.time % 60));
+            }
+            day = day.tomorrow().ok()?;
+        }
+        None
     }
 
     // Consume the minute before checking whether the macro is busy. A clock
@@ -153,6 +184,10 @@ impl Calendar {
         if !armed || minute != self.time || date < self.start || date > self.end {
             return false;
         }
+        self.matches(date)
+    }
+
+    fn matches(&self, date: Date) -> bool {
         match self.pattern {
             Pattern::Daily => true,
             Pattern::Weekly(mask) => mask & (1 << date.weekday().to_monday_one_offset()) != 0,
@@ -253,6 +288,41 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn preview_respects_weekdays_current_minute_and_month_lengths() {
+        let today = at("2027-01-03", 7);
+        let weekly = plan(json!({"repeat":"weekly","weekdays":[1,7],"endDate":"2027-01-04"}));
+        assert_eq!(weekly.next(today).as_deref(), Some("2027-01-04 00:07"));
+        assert_eq!(
+            weekly.next(at("2027-01-03", 6)).as_deref(),
+            Some("2027-01-03 00:07")
+        );
+        assert_eq!(weekly.next(at("2027-01-04", 7)), None);
+        let march = at("2027-03-31", 9);
+        let monthly = plan(json!({"repeat":"monthly","day":31}));
+        assert_eq!(monthly.next(march).as_deref(), Some("2027-05-31 00:07"));
+        let last = plan(json!({"repeat":"monthly","day":"last"}));
+        assert_eq!(last.next(march).as_deref(), Some("2027-04-30 00:07"));
+    }
+
+    #[test]
+    fn empty_range_last_real_slot_and_consumed_minute() {
+        let mut fields =
+            json!({"repeat":"monthly","day":31,"startDate":"2028-02-01","endDate":"2028-02-28"});
+        let now = at("2028-02-01", 0);
+        assert!(plan(fields.clone()).empty());
+        fields["endDate"] = json!("2028-04-20");
+        let alarm = plan(fields);
+        assert_eq!(alarm.next(now).as_deref(), Some("2028-03-31 00:07"));
+        let mut seen = now;
+        assert!(alarm.advance(&mut seen, at("2028-03-31", 7)));
+        assert!(alarm.expired(seen));
+        assert!(!alarm.advance(&mut seen, now));
+        assert!(alarm.next(seen).is_none());
+        let leap = plan(json!({"repeat":"monthly","day":"last"}));
+        assert_eq!(leap.next(now).as_deref(), Some("2028-02-29 00:07"));
     }
 
     #[test]

@@ -25,8 +25,9 @@ const server = createServer(async (req,res) => {
   for await (const part of req) chunks.push(part)
   const n = requests.push(JSON.parse(Buffer.concat(chunks)))
   if (n === 2) {
-    res.writeHead(400)
-    return res.end()
+    res.writeHead(200,{'Content-Type':'text/event-stream'})
+    return res.end('data: '+JSON.stringify({choices:[{index:0,delta:{content:'仅本机片段-8624'},finish_reason:null}]})+'\n\n'+
+      'data: '+JSON.stringify({choices:[{index:0,delta:{},finish_reason:'length'}]})+'\n\ndata: [DONE]\n\n')
   }
   if (n === 5) return // keep the next chat running for the model picker check
   const wantsWrite = n === 1 || n === 3
@@ -102,18 +103,22 @@ try {
   assert.equal(await ui('document.querySelectorAll("[data-author=user]").length'),1)
   assert.equal(await ui('document.querySelectorAll("[data-role=tool-call]").length'),1)
   assert.equal(requests.length,4)
+  await wait('document.querySelector(".interrupted-answer")?.textContent.includes("仅本机片段-8624")')
   for (const request of requests.slice(2)) {
     assert.equal(request.tools,undefined)
     assert.equal(request.messages.length,1)
     const text = request.messages[0].content
     assert.equal(text.split(question).length,2)
     assert.match(text,/append_file.*已成功.*已追加/)
+    assert.ok(!text.includes('仅本机片段-8624'))
     assert.ok(!text.includes(file) && !text.includes(marker.trim()))
   }
   assert.equal(await readFile(file,'utf8'),marker)
   console.log('PASS summary after restart used only reviewed output, preserved the trace and unrelated draft')
   await click('send')
   await wait('!'+el('stop')+'.hidden')
+  await until('follow-up delivered',()=>requests.length===5)
+  assert.ok(!JSON.stringify(requests[4]).includes('仅本机片段-8624'))
   await click('model-picker')
   await wait('document.querySelector(".picker button[title=another]")')
   await ui('document.querySelector(".picker button[title=another]").click()')

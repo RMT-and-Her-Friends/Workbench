@@ -62,10 +62,10 @@ export function viewActions(view,stop,send,ask=confirmCall){
       const {plugin,stamp,id}=view
       const info=await send('views.prepare',{plugin,stamp,view:id,block,definition,args})
       current.ticket=info.ticket
-      if(current.signal.aborted||!await ask(info,current.signal))throw new Error('已取消。')
+      if(current.signal.aborted||(info.confirm!==false&&!await ask(info,current.signal)))throw new Error('已取消。')
       if(current.signal.aborted)throw new Error('已取消。')
       current.running=true
-      const result=await send('views.run',{ticket:current.ticket})
+      const result=await send('views.run',info.confirm===false?{ticket:current.ticket}:{ticket:current.ticket,confirmed:true})
       if(current.signal.aborted)throw new Error('已停止等待。')
       return result.value
     }catch(error){

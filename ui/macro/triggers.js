@@ -1,7 +1,7 @@
 import {h, icon} from '../dom.js'
 import {detail, tool} from '../ai/controls.js'
 import {macroPolicies} from '../ai/tools.js'
-import {runtimeEvents} from '../protocol.js'
+import {request,runtimeEvents} from '../protocol.js'
 import {fields, validateArgs} from './fields.js'
 import {actionFields, actionIssue} from './action.js'
 import {button, canProbe, toolNode} from './steps.js'
@@ -189,7 +189,16 @@ function calendar(t) {
   render()
   body.append(h('div','mt-line',mode,h('label','','本机时间',time)),details,preview,
     h('small','','启动、启用或恢复时已到的时刻和错过的计划均不补跑。'))
-  const refresh = () => preview.textContent = t.enabled ? calendarPreview(t) : '已停用'
+  let revision = 0
+  const refresh = async () => {
+    const current = ++revision
+    preview.textContent = t.enabled ? calendarIssue(t) : '已停用'
+    if (preview.textContent) return
+    try {
+      const result = await request('macro.calendar',t)
+      if (current === revision) preview.textContent = calendarPreview(result)
+    } catch (e) { if (current === revision) preview.textContent = detail(e) }
+  }
   refresh()
   return {body,refresh}
 }
@@ -232,8 +241,8 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
   submit.className = 'primary'
   const footer = h('footer','',button('trigger-cancel','取消',close),submit)
   const policyRows = h('div','mt-policies')
-  const policies = h('details','mt-permissions',h('summary','','工具授权 · 宏与监测'),
-    h('p','','调整后立即对所有宏、调试和监测生效。取消编辑不会撤销授权更改。全局禁用请在「工具与授权」中管理。'),policyRows)
+  const policies = h('details','mt-permissions',h('summary','','涉及的工具和子宏'),
+    h('p','','保存时统一核对本宏的自动执行范围。取消编辑不会改变权限。可在「设置 → 安全与权限」管理禁止和逐次询问。'),policyRows)
   function refreshPolicies() {
     const probes = draft.filter(t=>sources[t.kind] && t.enabled).map(t=>t.node)
     const rows = macroPolicies([...probes,...item.steps],library.items)
@@ -288,8 +297,8 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
       body.append(fields(t.node,spec,changed,pickerOptions))
     }
     body.append(h('p','',event
-      ?'首次连接、重连或恢复时跳过已有事件。来源需获准免确认运行，选择「每次询问」会暂停检测。'
-      :'首次检测只记录状态。请提前授权检测动作，监测窗口还需授权「列出窗口」。需要逐次确认时，监测不会运行。'))
+      ?'首次连接、重连或恢复时跳过已有事件。保存时一并核对事件来源。'
+      :'首次检测只记录状态。保存时一并核对检测动作和窗口权限。'))
     return body
   }
 
@@ -381,8 +390,23 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
     }
     dialog.inert = true
     try {
+      for (const [i,t] of draft.entries()) {
+        if (!t.enabled || t.kind !== 'schedule') continue
+        if (!(await request('macro.calendar',t)).empty) continue
+        const old = item.triggers?.find(rule => rule.id === t.id)
+        if (old?.enabled && ['kind','repeat','date','time','day','weekdays','startDate','endDate']
+          .every(key => JSON.stringify(t[key]) === JSON.stringify(old[key]))) continue
+        const card = list.children[i]
+        const disable = button('trigger-disable-save','停用并保存',() => {
+          card.querySelector('[data-role=trigger-enabled]').click()
+          commit()
+        })
+        card.querySelector('.mt-error').replaceChildren('没有匹配日期，请修改日期或',disable)
+        card.scrollIntoView({block:'nearest'})
+        return
+      }
       if (await save(structuredClone(draft),limits.maxRunSeconds)) close()
-      else message.textContent = '保存失败，请检查宏库并重试。'
+      else message.textContent = '未保存，原来的规则和权限保持不变。'
     } catch (error) { message.textContent = detail(error) }
     finally { dialog.inert = false }
   }

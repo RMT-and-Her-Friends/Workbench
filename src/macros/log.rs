@@ -209,6 +209,10 @@ fn reason(text: &str) -> &'static str {
         ("找不到", "未找到目标"),
         ("没有找到", "未找到目标"),
         ("未命中", "未命中目标"),
+        ("请先切换到要操作的窗口", "请先切换到可操作的前台窗口"),
+        ("无法确认目标窗口仍在前台", "前台窗口已变化"),
+        ("目标窗口已失去焦点", "目标窗口失去焦点或捕获已变化"),
+        ("窗口已变化或编号无效", "目标窗口已变化或编号无效"),
         ("窗口", "窗口不可用"),
         ("权限", "权限不足"),
         ("变量", "变量不可用"),
@@ -261,6 +265,14 @@ mod tests {
     #[test]
     fn messages_and_values_exclude_arbitrary_output() {
         assert_eq!(reason("未找到控件 private"), "未找到目标");
+        assert_eq!(
+            reason("请先切换到要操作的窗口，或在动作中指定目标窗口。"),
+            "请先切换到可操作的前台窗口"
+        );
+        assert_eq!(
+            reason("无法确认目标窗口仍在前台，未发送输入。"),
+            "前台窗口已变化"
+        );
         assert_eq!(safe_scalar(&json!("42")), json!(42));
         for input in [r#""password""#, r#"{"token":"abc"}"#, r#""12345""#] {
             assert_eq!(safe_scalar(&json!(input)), json!("已隐藏"));

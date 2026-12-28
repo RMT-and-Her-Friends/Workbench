@@ -48,10 +48,13 @@ impl Request {
 #[serde(deny_unknown_fields)]
 struct Confirmation {
     ticket: String,
+    #[serde(default)]
+    confirmed: bool,
 }
 
 struct Pending {
     created: Instant,
+    requires_confirmation: bool,
     entry: Entry,
     args: Arguments,
 }
@@ -75,6 +78,9 @@ pub(crate) struct Calls {
 }
 
 impl Calls {
+    pub(crate) fn busy(&self) -> bool {
+        self.running.values().any(|j| !j.thread.is_finished())
+    }
     pub(crate) fn reset(&mut self, epoch: &str) {
         self.pending.clear();
         self.running.clear();
@@ -97,12 +103,19 @@ impl Calls {
         )?
         .args;
         let ticket = rmt_workbench::token().map_err(|_| "无法创建视图确认请求。")?;
-        let review = json!({"ticket":ticket, "plugin":entry.spec["plugin"],
+        let mut review = json!({"ticket":ticket, "plugin":entry.spec["plugin"],
             "server":entry.spec["server"], "rawName":entry.spec["rawName"], "args":args});
+        // Absent means confirm, including for older clients and unknown effects.
+        if entry.spec["approval"] == false
+            || (entry.spec["ordinaryView"] == true && entry.spec["strict"] != true)
+        {
+            review["confirm"] = json!(false);
+        }
         self.pending.insert(
             ticket,
             Pending {
                 created: Instant::now(),
+                requires_confirmation: review["confirm"] != false,
                 entry,
                 args,
             },
@@ -132,7 +145,8 @@ impl Calls {
         if method == "views.prepare" {
             return self.prepare(registry, params).map(Some);
         }
-        let Confirmation { ticket } = serde_json::from_value(params).map_err(|_| INVALID)?;
+        let Confirmation { ticket, confirmed } =
+            serde_json::from_value(params).map_err(|_| INVALID)?;
         if method == "views.cancel" {
             self.pending.remove(&ticket);
             if let Some(job) = self.running.get(&ticket) {
@@ -144,6 +158,9 @@ impl Calls {
             return Err(INVALID.into());
         }
         let pending = self.pending.remove(&ticket).ok_or(EXPIRED)?;
+        if pending.requires_confirmation && !confirmed {
+            return Err("请先核对插件工具的实际参数。".into());
+        }
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = cancelled.clone();
         let thread = thread::Builder::new()
@@ -231,7 +248,7 @@ mod tests {
                     registry,
                     "one",
                     "views.run",
-                    json!({"ticket":ticket}),
+                    json!({"ticket":ticket,"confirmed":true}),
                     move |v| {
                         tx.send(v).unwrap();
                     }
@@ -273,6 +290,16 @@ mod tests {
                 .extend(changes.as_object().unwrap().clone());
             assert!(sync(&mut calls, &registry, "views.prepare", invalid).is_err());
         }
+        let unconfirmed = sync(&mut calls, &registry, "views.prepare", params.clone()).unwrap();
+        assert!(
+            sync(
+                &mut calls,
+                &registry,
+                "views.run",
+                json!({"ticket":unconfirmed["ticket"]})
+            )
+            .is_err()
+        );
         let review = sync(&mut calls, &registry, "views.prepare", params.clone()).unwrap();
         let ticket = &review["ticket"];
         assert_eq!(

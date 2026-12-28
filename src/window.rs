@@ -148,6 +148,20 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
     #[cfg(windows)]
     let builder = {
         use wry::WebViewBuilderExtWindows;
+        // The fixed WebView2 runtime in Windows Sandbox ignores the usual
+        // environment override. Only the sandbox test build accepts a port.
+        #[cfg(feature = "sandbox-e2e")]
+        let builder = if std::env::var("USERNAME").as_deref() == Ok("WDAGUtilityAccount")
+            && let Ok(args) = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
+            && let Some(port) = args
+                .strip_prefix("--remote-debugging-port=")
+                .and_then(|v| v.parse::<u16>().ok())
+                .filter(|p| *p > 0)
+        {
+            builder.with_additional_browser_args(&format!("--remote-debugging-port={port}"))
+        } else {
+            builder
+        };
         builder.with_browser_accelerator_keys(false)
     };
     #[cfg(target_os = "linux")]

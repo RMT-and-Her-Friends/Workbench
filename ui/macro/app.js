@@ -1,3 +1,4 @@
+import {security,acceptScope} from '../security.js'
 import {h,icon} from '../dom.js'
 import {windowLabel,windowChoices} from './window.js'
 import {request,runtimeEvents,Failure} from '../protocol.js'
@@ -7,7 +8,7 @@ import {initJournal} from '../journal.js'
 import {role,find,detail,confirmAction,notify,tool} from '../ai/controls.js'
 import {policyLibrary} from '../ai/tools.js'
 import {scoped} from '../ai/source-policy.js'
-import {editor,button,dialog,setCatalog,validate,replacementIssue,macroTools,bindingTools,contributions,callSnapshot,findStep,stepTitle,describe,branches} from './steps.js'
+import {editor,button,dialog,toolNode,setCatalog,validate,replacementIssue,macroTools,bindingTools,contributions,callSnapshot,findStep,stepTitle,describe,branches} from './steps.js'
 import {assist} from './assist.js'
 import {launcherPanel} from './launcher.js'
 import {macroLabels} from './launcher-model.js'
@@ -81,14 +82,18 @@ function assignInputs(item){
   for(const input of item.action?.inputs??[])input.id=uuid()
   for(const preset of item.action?.presets??[])preset.id=uuid()
 }
+const authored=new WeakSet()
 const state=editorState({
+  created:lib=>lib.items.filter(i=>authored.has(i)).map(i=>i.id),
   request,uuid:()=>uuid(),library:()=>library,getBindings,onChange:saveState,report:notify,
   onSaved:result=>{
+    if(result.accessWarning)notify(result.accessWarning)
     sharedIds=result.sharedIds??{}
     applyMonitoring(result.triggers)
   }
 })
 const {persist,stage}=state
+const permissions=security(state,applyMonitoring)
 const upgrade='当前宿主不支持自动运行，请升级工作台主程序。'
 let legacyHost=false
 const gate=triggerGate({request,report:error=>notify(detail(error)),unsupported(){
@@ -157,10 +162,10 @@ function triggerState(item,el){
   if(legacyHost)errors.unshift(upgrade)
   const pending=list.some(t=>monitoring.pending.includes(t.id))
   const expired=t=>monitoring.expired?.includes(t.id)
-  const state=monitoring.paused?'paused':list.every(expired)?'expired':errors.length?'error':pending?'pending':'ready'
+  const state=monitoring.paused?'paused':errors.length?'error':list.every(expired)?'expired':pending?'pending':'ready'
   el.dataset.triggerState=state
-  const lines=list.map(t=>describeTrigger(t)+(expired(t)?' · 已结束':''))
-  if(state==='error')lines.push(...errors)
+  const lines=list.map(t=>describeTrigger(t)+(monitoring.errors[t.id]?' · '+monitoring.errors[t.id]:expired(t)?' · 已结束':monitoring.next?.[t.id]?' · 下次 '+monitoring.next[t.id]:''))
+  if(state==='error')lines.push(...errors.filter(error=>!lines.some(line=>line.includes(error))))
   if(state==='pending')lines.push('等待首次检测')
   if(state==='paused')lines.push('触发已暂停')
   return lines.join('\n')
@@ -178,11 +183,11 @@ function triggerButtons(){
   role('macro-pause').hidden=!any||monitoring.paused
   role('macro-pause').title=monitoring.emergency?'暂停全部触发器，已启动的宏继续运行。Ctrl+Alt+End 可紧急停止。':'暂停全部触发器。全局急停键不可用，请返回工作台停止。'
 }
-function applyMonitoring(next){
+function applyMonitoring(next,refreshTree=true){
   const prev=monitoring
   monitoring=next
   triggerButtons()
-  if(JSON.stringify(prev)!==JSON.stringify(next))libraryTree()
+  if(refreshTree&&JSON.stringify(prev)!==JSON.stringify(next))libraryTree()
   if(!find('#macro-record[open]')){
     if(!prev.paused&&next.paused)notify('已暂停全部触发器，可从标题栏恢复。')
     if(prev.paused&&!next.paused)notify('已恢复触发。')
@@ -478,6 +483,11 @@ async function travel(direction){
   if(result.kept)notify('已恢复原步骤。「'+result.kept.name+'」有改动、正在运行或仍被引用，已保留。')
 }
 export function macrosSaved(){return !linkedSave&&state.saved}
+// A restart must not run the quit path, which cancels tasks and recordings.
+export async function saveForUpdate(){
+  if(jobs.size||background.size||picker||linkedSave)throw new Error('有宏任务、选择操作或保存正在进行，请结束后重试。')
+  return persist()
+}
 export async function flushMacros(){
   syncTriggerGate()
   let failed=false
@@ -556,6 +566,8 @@ function actions(){
   find('.mc-title').inert=busy
   for(const name of ['macro-new','macro-folder','macro-import','macro-launcher','home-macro-new'])role(name).disabled=!library
   role('home-launcher').hidden=!library?.items.some(item=>item.kind==='macro')
+  role('home-example').hidden=!role('home-launcher').hidden
+  role('home-example').disabled=!library||!catalogReady
   role('macro-export-all').disabled=!library?.items.length
   role('macro-run').hidden=role('macro-debug').hidden=busy||!current
   role('macro-record').hidden=busy||!current||!navigator.platform.startsWith('Win')
@@ -587,6 +599,7 @@ function actions(){
 let catalogReady=false
 function readyForStartup(){
   role('macro-check-tools').disabled=!library||!catalogReady
+  role('home-example').disabled=!library||!catalogReady
   syncTriggerGate()
 }
 async function loadLibrary(){
@@ -595,11 +608,12 @@ async function loadLibrary(){
   try{
     const loaded=await request('macro.open')
     if(loaded.referenceVersion!==2)throw new Error('请升级工作台主程序后再编辑宏库。')
+    if(loaded.accessWarning)notify(loaded.accessWarning)
     sharedIds=loaded.sharedIds??{}
     library=loaded.library
     if(loaded.recoverable)notify('未找到当前宏库，可从「历史版本与回收站」找回。')
     state.open(loaded.revision)
-    applyMonitoring(loaded.triggers)
+    applyMonitoring(loaded.triggers,false)
     render()
     globalFind.invalidate()
     readyForStartup()
@@ -656,13 +670,14 @@ function select(item,open=false){
   if(!paused(running()))canvas.scrollTop=0
   tree.querySelector('[aria-current=true]')?.scrollIntoView({block:'nearest'})
 }
-function create(kind,dest=visible()?(active?.kind==='folder'?active.id:active?.parent??null):null){
+function create(kind,dest=visible()?(active?.kind==='folder'?active.id:active?.parent??null):null,example=null){
   const item={id:uuid(),name:'',kind,parent:dest}
-  const base=kind==='folder'?'新建文件夹':'新建宏'
-  if(kind==='macro')item.steps=[]
+  const base=example?'示例 · 计算 23 × 37':kind==='folder'?'新建文件夹':'新建宏'
+  if(kind==='macro')item.steps=example?[example]:[]
   const names=new Set(siblings(dest).map(i=>i.name))
   item.name=base
   for(let i=2;names.has(item.name);i++)item.name=base+' '+i
+  authored.add(item)
   library.items.push(item)
   changed(item)
   select(item,true)
@@ -682,6 +697,7 @@ function options(item){
   const add=(key,label,symbol,fn)=>menu.append(button(key,label,()=>{d.close();fn()},symbol))
   const refs=folder?null:custom.references(item)
   if(!folder){
+    add('macro-security','安全与权限','settings',()=>permissions(item.id))
     add('macro-find','查找步骤 (Ctrl+F)','search',()=>{select(item,true);finder.open()})
     add('macro-journal','查看日志','journal',()=>{select(item,true);journal.forMacro(item.id)})
     if(item.action||refs.count)add('macro-references','查看引用 · '+refs.count,'search',refs.show)
@@ -748,8 +764,16 @@ function libraryTree(){
   launcher?.update()
   rowsByItem.clear()
   const rows=document.createDocumentFragment()
-  function visit(id,depth){
-    for(const i of siblings(id)){
+  // Build ordered child lists once. Looking up every parent by scanning
+  // the entire library made even a flat library quadratic.
+  const children=new Map()
+  for(const item of library.items){
+    const id=item.parent??null
+    if(!children.has(id))children.set(id,[])
+    children.get(id).push(item)
+  }
+  function visit(id,depth,prefix){
+    for(const i of children.get(id)??[]){
       const folder=i.kind==='folder'
       const row=h('div','ml-row')
       row.style.paddingLeft=Math.min(depth*13,85)+'px'
@@ -762,7 +786,7 @@ function libraryTree(){
         select(i,true)
       },folder?'folder':i.action?.enabled?'layers':'macro')
       const more=tool('more','管理 '+i.name,()=>options(i))
-      b.title=path(i).join(' / ')
+      b.title=prefix+i.name
       if(folder){
         b.ariaExpanded=String(!folded.has(i.id))
         b.prepend(icon('down'))
@@ -785,10 +809,10 @@ function libraryTree(){
       more.dataset.role='macro-menu'
       row.append(b,more)
       rows.append(row)
-      if(folder&&!folded.has(i.id))visit(i.id,depth+1)
+      if(folder&&!folded.has(i.id))visit(i.id,depth+1,b.title+' / ')
     }
   }
-  visit(null,0)
+  visit(null,0,'')
   tree.replaceChildren(rows)
   if(!library.items.length)tree.append(h('p','','还没有宏'))
 }
@@ -1317,7 +1341,18 @@ function start(pick=false,item=active,debug=false,args,bindings){
     job.started=true
     refreshJobs(job)
     if(pick)await request('macro.'+pick.key,{id:job.id,title:pick.title,target:pick.target,runId:current?.id})
-    else await request('macro.run',{id:job.id,revision:state.revision,macroId:item?.id,args,...bindings,debug:debug||undefined,repair:true})
+    else{
+      const params={id:job.id,revision:state.revision,macroId:item?.id,args,...bindings,debug:debug||undefined,repair:true}
+      const response=await request('macro.run',params)
+      if(response?.review){
+        job.started=false
+        if(job.stopping||isClosing()||!await acceptScope(response.review,'run')||job.stopping||isClosing())
+          return complete(job,null,true)
+        job.started=true
+        const result=await request('macro.run',{...params,review:response.review.ticket})
+        if(result?.review)throw new Error('授权范围已变化，请重新运行。')
+      }
+    }
   })().catch(error=>{
     if(!jobs.has(job.id))return
     if(job.started&&['hostTimeout','disconnected'].includes(error.code))return checkStart(job)
@@ -1425,6 +1460,7 @@ function withoutNote(target){
   return location
 }
 export function initMacros(config){
+  role('security').onclick=role('tool-security').onclick=()=>permissions()
   const {commands}=config
   uuid=config.uuid
   isClosing=config.isClosing
@@ -1591,7 +1627,7 @@ export function initMacros(config){
       return true
     }
   })
-  tasks=taskPanel({allJobs,pause,stop,stopAll,consent,journal:journal.related,chat:config.chatTasks})
+  tasks=taskPanel({allJobs,pause,stop,stopAll,consent,permissions,journal:journal.related,chat:config.chatTasks})
   launcher=launcherPanel({items:()=>library?.items??[],active:()=>active,path,
     record:item=>running(item)||records.get(item),pause,stop,open:item=>select(item,true),
     run:(item,args,presetId)=>run(false,item,args,presetId)})
@@ -1606,6 +1642,14 @@ export function initMacros(config){
     const issue=definitionIssue(item.action)
     if(issue)return notify(issue)
     editTriggers({item,library,uuid,tools:contributions(),pickers,errors:monitoring.errors,save:async (triggers,maxRunSeconds)=>{
+      let automation
+      if(triggers.some(t=>t.enabled)){
+        if(!await persist())throw new Error(state.error)
+        const draft={macroId:item.id,triggers,maxRunSeconds}
+        const review=await request('macro.permission',{op:'save',revision:state.revision,...draft})
+        if(review.required&&!await acceptScope(review,'save'))return false
+        automation={...draft,ticket:review.ticket}
+      }
       await exclusively(async()=>{
         await state.saveTriggers(item,triggers,maxRunSeconds,()=>{
           if(!running(item)&&records.delete(item)&&item===active)showRecord()
@@ -1613,12 +1657,20 @@ export function initMacros(config){
           libraryTree()
           triggerButtons()
           if(legacyHost&&enabled(item).length)notify(upgrade)
-        })
+        },automation)
       })
       return true
     }})
   }
   role('home-macro-new').onclick=role('macro-new').onclick=()=>create('macro')
+  role('home-example').onclick=()=>{
+    const calculator=macroTools().find(s=>s.plugin==='rmt-basic'&&s.server==='basic'&&s.rawName==='calculate')
+    if(!calculator)return notify('未找到预装的计算工具，请在插件中检查基础工具是否启用。')
+    const step=toolNode(calculator,uuid())
+    step.args.expression='23 * 37'
+    create('macro',null,step)
+    notify('点击「运行」，在运行记录中查看结果 851。也可以修改表达式再试。')
+  }
   role('macro-check-tools').onclick=()=>checkTools()
   role('macro-versions').onclick=async()=>{
     if(state.conflict)return saveDraft()
@@ -1674,6 +1726,12 @@ export function initMacros(config){
     edit.sidebar.catalog()
     if(library&&!running())render()
     catalogReady=true
+    if(library&&state.saved&&library.items.some(i=>enabled(i).length)){
+      const revision=state.revision
+      request('macro.refreshPermissions',{revision}).then(data=>{
+        if(state.revision===revision)applyMonitoring(data.triggers)
+      }).catch(e=>{if(state.revision===revision&&state.saved)notify(detail(e))})
+    }
     readyForStartup()
   })
   runtimeEvents.addEventListener('macro.shared',({detail})=>edit.sidebar.sharedVariables(detail))

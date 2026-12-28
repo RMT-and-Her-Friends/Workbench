@@ -24,7 +24,7 @@ run(process.execPath,'--test','conformance/ci-result.test.mjs','conformance/orga
   'conformance/tool-definition.test.mjs','conformance/tool-selection.test.mjs','conformance/drafts.test.mjs',
   'conformance/contributions.test.mjs','conformance/source-policy.test.mjs',
   'conformance/editor-state.test.mjs','conformance/workbench-state.test.mjs','conformance/commands.test.mjs',
-  'conformance/windows-runtime.test.mjs',
+  'conformance/windows-runtime.test.mjs','conformance/release-keys.test.mjs',
   'conformance/widgets.test.mjs','conformance/text-utils.test.mjs','conformance/view-actions.test.mjs',
   'conformance/action-compose.test.mjs','conformance/action-links.test.mjs','conformance/palette.test.mjs',
   'conformance/clipboard-links.test.mjs',

@@ -50,19 +50,29 @@ function finishedRow(record,openLog,chatLink){
   const el=row(record,record.state)
   if(record.timedOut)el.querySelector('.task-state').textContent='运行超时'
   const elapsed=record.ms!=null?' · '+record.ms+' ms':''
-  el.firstChild.append(h('small','',record.time+elapsed))
+  const repeats=record.count>1?' × '+record.count:''
+  el.firstChild.append(h('small','',record.time+elapsed+repeats))
   if(record.chatId)el.firstChild.append(chatLink(record.chatId))
   else if(record.traceId)el.firstChild.append(button('task-journal','日志',()=>openLog(record.traceId),'journal'))
   if(record.result)el.append(h('pre','',record.result))
   return el
 }
 
-export function taskPanel({allJobs,pause,stop,stopAll,consent,journal,chat}){
+export function taskPanel({allJobs,pause,stop,stopAll,consent,journal,chat,permissions}){
   const open=role('macro-tasks'),panel=role('macro-task-panel')
   const summary=panel.querySelector('[role=status]'),warning=panel.querySelector('[role=alert]')
   const active=panel.querySelector('.task-active'),history=panel.querySelector('.task-history')
   const all=role('macro-stop-all'),stopButton=role('task-stop-all')
-  const recent=[],rows=new Map()
+  const recent=[],rows=new Map(),failures=new Map()
+  let failureCount=0
+  function acknowledge(record,count) {
+    if (failures.get(record.id)!==record || count>record.count) return
+    failureCount-=count
+    record.count-=count
+    if (!record.count) failures.delete(record.id)
+    showHistory()
+    update()
+  }
   const openLog=id=>{panel.close();journal(id)}
   const chatLink=(id,pending=false)=>button('task-chat',pending?'前往确认':'查看对话',()=>{
     panel.close()
@@ -100,7 +110,7 @@ export function taskPanel({allJobs,pause,stop,stopAll,consent,journal,chat}){
     const jobs=allJobs(),macros=jobs.filter(job=>!job.pick)
     const list=[...macros,...chat.jobs.values()]
     const waiting=list.filter(job=>job.approval&&!job.stopping&&!job.deciding).length
-    const errors=recent.filter(record=>record.unread).length
+    const errors=failureCount
     const notice=waiting+','+errors
     if(lastNotice!==notice){
       window.rmtPost('window:tasks:'+notice)
@@ -108,7 +118,7 @@ export function taskPanel({allJobs,pause,stop,stopAll,consent,journal,chat}){
     }
     open.classList.toggle('task-waiting',waiting>0)
     open.classList.toggle('task-failed',!waiting&&errors>0)
-    const label=waiting?'任务待确认 · '+waiting:errors?'任务失败 · '+errors:list.length?'任务 · '+list.length:'任务'
+    const label=waiting?'任务待确认 · '+waiting+(errors?' / 失败 '+errors:''):errors?'任务失败 · '+errors:list.length?'任务 · '+list.length:'任务'
     if(open.lastChild.textContent!==label)open.lastChild.textContent=label
     all.hidden=!jobs.length
     all.disabled=jobs.every(job=>job.stopping)
@@ -119,32 +129,49 @@ export function taskPanel({allJobs,pause,stop,stopAll,consent,journal,chat}){
   }
   function add(record){
     record.time=new Date().toLocaleTimeString('zh-CN')
-    record.unread=record.state==='error'&&(!panel.open||document.hidden)
-    recent.unshift(record)
-    if(recent.length>historyLimit)recent.pop()
-    if(!panel.open)return
-    history.parentElement.hidden=false
-    history.prepend(finishedRow(record,openLog,chatLink))
-    if(history.childElementCount>historyLimit)history.lastElementChild.remove()
+    const prior=recent[0]
+    if(record.state==='skipped' && prior?.state==='skipped' && prior.id===record.id && prior.result===record.result){
+      prior.count=(prior.count||1)+1
+      prior.time=record.time
+    }else{
+      if(record.state==='error'){
+        if(failures.has(record.id)||recent.some(r=>r.state==='error'&&r.id===record.id))return
+        // Keep the first occurrence and log link when a timer repeatedly fails.
+        const group=failures.size>=100 && [...failures.values()].find(r=>r.owner===record.owner &&
+          r.chatId===record.chatId && r.name===record.name)
+        if(group){
+          group.count++
+          group.latest=record.time
+        }else failures.set(record.id,{...record,result:record.result?.slice(0,1024),count:1})
+        failureCount++
+      }
+      recent.unshift(record)
+      if(recent.length>historyLimit)recent.pop()
+    }
+    if(panel.open)showHistory()
   }
   // Retain only a result summary, never the run's library, step log or permissions.
   function finish(job,{error,ms,returned,returnValue,timedOut}){
     const result=job.state==='error'?error:returned?'返回值　'+returnValue:''
-    add({...describe(job),state:job.state,result,ms,timedOut})
+    add({...describe(job),owner:job.item?.id||job.macroId,state:job.state,result,ms,timedOut})
   }
   function trigger(name,triggerId,result,traceId){
-    add({id:traceId||triggerId,name,kind:'自动触发',traceId,state:traceId?'error':'skipped',result})
+    add({id:traceId||triggerId,owner:triggerId,name,kind:'自动触发',traceId,state:traceId?'error':'skipped',result})
     update()
   }
   chat.update=update
   chat.finish=(job,status)=>{
-    add({...chatInfo(job),state:status==='done'?'success':status})
+    add({...chatInfo(job),state:status==='done'?'success':status,result:job.reply.error})
     update(job)
   }
   chat.rename=({id,title})=>{
-    for(const record of recent)if(record.chatId===id)record.name=title
+    for(const record of [...recent,...failures.values()])if(record.chatId===id)record.name=title
   }
   chat.remove=id=>{
+    for(const [key,r] of failures)if(r.chatId===id){
+      failureCount-=r.count
+      failures.delete(key)
+    }
     for(let i=recent.length-1;i>=0;i--){
       if(recent[i].chatId===id)recent.splice(i,1)
     }
@@ -152,8 +179,21 @@ export function taskPanel({allJobs,pause,stop,stopAll,consent,journal,chat}){
     update()
   }
   function showHistory(){
-    history.parentElement.hidden=!recent.length
-    history.replaceChildren(...recent.map(record=>finishedRow(record,openLog,chatLink)))
+    history.parentElement.hidden=!recent.length&&!failureCount
+    const pinned=[]
+    for(const record of failures.values()){
+      const count=record.count,el=finishedRow(record,openLog,chatLink)
+      if(record.latest)el.append(h('small','','同一来源多次失败，显示首次记录。最近一次 '+record.latest))
+      if(!record.chatId&&/权限|授权|禁止/.test(record.result||''))
+        el.firstChild.append(button('task-security','安全与权限',()=>permissions(record.owner)))
+      el.firstChild.append(button('task-ack',count>1?'确认这 '+count+' 次失败':'确认失败',()=>acknowledge(record,count)))
+      pinned.push(el)
+      if(pinned.length===20)break
+    }
+    const rest=recent.filter(r=>!failures.has(r.id))
+    history.replaceChildren(...pinned,
+      ...(pinned.length&&rest.length?[h('h3','','最近活动')]:[]),
+      ...rest.map(record=>finishedRow(record,openLog,chatLink)))
   }
   window.rmtShowTasks=open.onclick=()=>{
     if(!panel.open&&document.querySelector('dialog[open]')){
@@ -163,7 +203,6 @@ export function taskPanel({allJobs,pause,stop,stopAll,consent,journal,chat}){
     warning.textContent=''
     rows.clear()
     active.replaceChildren()
-    for(const record of recent)record.unread=false
     showHistory()
     if(!panel.open)panel.showModal()
     update(...allJobs(),...chat.jobs.values())

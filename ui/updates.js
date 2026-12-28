@@ -70,12 +70,226 @@ function impactView(impact){
   return section
 }
 
-export function initUpdates({review,checkTools}){
+export function initUpdates({review,checkTools,restart,notify}){
   pluginReview=review
   const dialog=find('#updates'),body=find('.updates-body'),status=find('.updates-status')
   const file=role('updates-file'),close=role('updates-close')
   let kind='plugin',catalog,busy=false,ticket
-  const tabs=['plugin','frontend']
+  const tabs=['plugin','frontend','workbench']
+  let config,feed={},section='installed',query='',background=false,prepared=null
+  let autoProgress=''
+  const origin={bundled:'官方预装',optional:'官方可选',community:'社区',local:'本地'}
+  const scope=()=>kind==='plugin'?'plugins':kind
+  const latest=()=>feed[scope()]||[]
+  const available=r=>r?.available&&!r.problem
+  const sourceName=()=>config.settings.source?'自定义源':config.test?'本机内测源':config.privateDraft?'GitHub 私有草稿':'GitHub Releases'
+  const channelName=()=>config.settings.channel==='stable'?'稳定版':'测试版'
+  function field(tag,name,label){
+    const el=h(tag,'')
+    el.dataset.role='updates-'+name
+    el.ariaLabel=label
+    return el
+  }
+  async function check(which=scope()){
+    message('正在检查 '+sourceName()+' …')
+    feed[which]=await request('updates.check',{scope:which})
+    if(which==='workbench')role('software').classList.toggle('upgrade-dot',feed.workbench.some(available))
+    message('')
+  }
+  function checkButton(){
+    return action('check',kind==='plugin'?'刷新目录':'检查更新',()=>run(async()=>{
+      await check()
+      render()
+      if(!latest().length)message('当前渠道尚未发布内容。')
+      else if(kind!=='plugin'&&!latest().some(r=>r.available))message('当前已是最新版本。')
+    }))
+  }
+  async function transfer(item,silent=false){
+    if(!silent&&background)throw new Error('启动检查或下载正在进行，请稍后重试。')
+    const bar=h('progress','')
+    bar.max=item.size
+    const label=h('small','','正在下载并校验…')
+    if(!silent)body.replaceChildren(h('strong','',item.displayName+'  '+item.version),bar,label)
+    const {ticket:id}=await request('updates.download',item)
+    for(;;){
+      await new Promise(resolve=>setTimeout(resolve,150))
+      const state=await request('updates.progress',{ticket:id})
+      if(state.done)return {id,info:state.info}
+      bar.value=state.received
+      label.textContent=bytes(state.received)+' / '+bytes(item.size)
+      if(silent){
+        autoProgress='正在后台下载 · '+label.textContent
+        const line=body.querySelector('.release-progress')
+        if(line)line.textContent=autoProgress
+      }
+    }
+  }
+  async function downloadHost(item,silent=false){
+    const {id}=await transfer(item,silent)
+    prepared={id,hash:item.sha256}
+    if(!silent)ready(item)
+  }
+  function ready(item){
+    confirm('退出并重启',[h('strong','','工作台 '+config.host+' → '+item.version),
+      paragraph('下载和签名校验完成。将保存当前修改，备份被替换的文件并启动新版本。启动失败会自动恢复。'),
+      paragraph('有任务运行时不会退出。请先完成对话、宏、录制和插件操作。',true)],async()=>{
+        const id=prepared.id
+        if(!prepared.staged){
+          await request('updates.prepare',{ticket:id})
+          prepared.staged=true
+        }
+        message('正在保存并检查进行中的任务…')
+        await restart(id)
+      })
+  }
+  function releaseCard(){
+    const item=latest()[0],host=kind==='workbench'
+    const current=host?config.host:catalog.frontend.installedVersion||catalog.ui.activeVersion
+    const downloaded=host&&item&&prepared?.hash===item.sha256
+    const update=action('now',host?(downloaded?'重启安装':'立即更新'):'更新界面',()=>{
+      if(host)return downloaded?ready(item):run(()=>downloadHost(item))
+      run(async()=>{
+        const {id,info}=await transfer(item)
+        ticket=id
+        confirm('确认安装',[paragraph('界面 '+current+' → '+info.version+' · 已验证发布签名'),
+          paragraph('完全退出并重新启动后生效。')],()=>apply('install',{ticket}))
+      })
+    },true)
+    const title=host?'若梦兔 AI 工作台':'工作台界面'
+    const card=h('section','release-card',
+      h('div','update-row',h('div','',h('small','',sourceName()+'  /  '+channelName()+' · '+config.settings.channel),
+        h('strong','',title+'  '+current),
+        h('small','',item?'最新版本 '+item.version+' · '+bytes(item.size)+(item.available?'':' · 无需更新'):'尚未获取最新版本')),checkButton()),
+      item?h('div','release-notes',h('b','','更新内容'),paragraph(item.notes||'暂无发布说明'),item.problem?paragraph(item.problem,true):null):null,
+      host?h('small','release-progress',autoProgress):null,
+      available(item)?buttons(host?action('later','稍后提醒',()=>run(async()=>{
+        config=await request('updates.settings',{defer:true})
+        role('software').classList.remove('upgrade-dot')
+        message('已暂停启动提醒 24 小时。可随时手动更新。')
+      })):null,update):null)
+    return card
+  }
+  function preferences(){
+    const {settings:s,trust,test,defaultSource,result}=config
+    const source=field('input','source','分发源')
+    source.placeholder=defaultSource||'请配置内测地址'
+    source.value=s.source
+    const channel=field('select','channel','发布渠道')
+    channel.append(new Option('稳定版 · stable','stable'),new Option('测试版 · beta','beta'))
+    channel.value=s.channel
+    function option(name,label,value){
+      const input=field('input',name,label)
+      input.type='checkbox'
+      input.checked=value
+      return [input,h('label','release-option',input,label)]
+    }
+    const [auto,a]=option('auto','启动时检查更新',s.autoCheck)
+    const [download,d]=option('background','后台自动下载整包',s.autoDownload)
+    auto.onchange=()=>{download.disabled=!auto.checked}
+    auto.onchange()
+    function save(reset=false){
+      run(async()=>{
+        if(background)throw new Error('正在检查或下载，请稍后重试。')
+        config=await request('updates.settings',{...s,source:reset?'':source.value,channel:channel.value,
+          autoCheck:auto.checked,autoDownload:download.checked&&auto.checked})
+        feed={}
+        prepared=null
+        role('software').classList.remove('upgrade-dot')
+        render()
+        message(reset?'已恢复默认源。':'设置已保存。')
+      })
+    }
+    return h('div','release-settings',
+      h('div','release-options',channel,a,d),
+      h('label','release-source','分发源',source),
+      h('small','',test?'仅供内测 · 使用隔离测试公钥和本机服务':
+        config.localPackage?'本地版 · 请用整包升级。可选插件请在「插件 → 从本地安装」中选择 ZIP。':
+        config.privateDraft?'签名内测 · '+config.privateDraft+' · 默认源需要 GitHub CLI 登录及草稿权限，仅提供 beta。':
+        trust?'已配置官方发布公钥 · 软件、界面和插件共用此源':'未配置发布公钥，在线安装不可用。可继续从本地安装社区插件。'),
+      buttons(action('default','恢复默认源',()=>save(true)),action('save','保存设置',()=>save(),true)),
+      result?paragraph(result):null)
+  }
+  function details(p,item){
+    const data=item||p
+    const requires=data.requires||{}
+    body.replaceChildren(h('strong','',(data.displayName||data.name)+' · '+data.version),
+      paragraph(data.name+' · '+origin[data.origin]),paragraph(p?.description||''),
+      item?paragraph(item.notes):null,
+      paragraph('适用宿主 '+(requires.host||'不限')+'\n所需能力 '+(requires.capabilities?.join('、')||'无额外声明')+
+        '\n运行依赖 '+(requires.runtime?.node?'Node.js '+requires.runtime.node:'无额外声明')),
+      ...(p?[paragraph(p.path),impactView(review(p.name))]:[]),
+      ...(item?[h('code','update-hash','SHA-256 · '+item.sha256),paragraph(item.problem||'',true)]:[]),
+      buttons(action('back','返回',back),available(item)?installButton(item,p):null))
+  }
+  const installButton=(item,p)=>action('online',p?'更新':'安装',()=>reviewOnline([item]),true)
+  function trustOption(lines){
+    const box=field('input','trust','安装后信任并启用')
+    box.type='checkbox'
+    lines.push(h('label','update-trust',box,'安装后信任并启用本次核对的插件。插件可随工作台启动，以当前用户权限运行本地程序。'))
+    return box
+  }
+  async function enableInstalled(data){
+    const {name,stamp}=data.result
+    if(!stamp||!data.catalog?.plugins.some(p=>p.name===name&&p.stamp===stamp))
+      throw new Error('文件已安装，插件来源变化，未启用。请重新检查。')
+    await toggle(name,stamp,true)
+  }
+  function reviewOnline(items){
+    const entries=items.map(item=>({item,p:catalog.plugins.find(p=>p.name===item.name),impact:review(item.name)}))
+    const lines=[paragraph('通过目录签名和包校验后再安装。更新时会停用相关插件并保留上一版。默认仅安装文件。')]
+    for(const {p,item,impact} of entries){
+      lines.push(h('strong','',item.displayName+' · '+origin[item.origin]+' · '+(p?p.version+' → ':'')+item.version),
+        paragraph(item.notes+' · '+bytes(item.size)))
+      if(item.origin==='community')lines.push(paragraph('社区 ZIP 未获官方插件签名，启用前请核对内容。',true))
+      if(p)lines.push(impactView(impact))
+    }
+    const trust=trustOption(lines)
+    confirm(entries.some(e=>e.p)?'确认更新':'确认安装',lines,async()=>{
+      const done=[],failed=[]
+      for(const {item,p,impact} of entries){
+        try{
+          const {id,info}=await transfer(item)
+          ticket=id
+          if((info.installedStamp||null)!==(p?.stamp||null))throw new Error('安装状态已改变，请刷新')
+          if(p){
+            const current=review(p.name)
+            if(!current||current.running.length||JSON.stringify(current)!==JSON.stringify(impact))throw new Error('关联任务或宏有变化，请结束任务并重新核对')
+            if(info.enabled){
+              await toggle(p.name,info.installedStamp,false)
+              const check=await request('updates.preview',{ticket})
+              if(check.installedDigest!==info.installedDigest)throw new Error('插件内容已改变，请刷新')
+            }
+          }
+          const data=await request('updates.install',{ticket})
+          ticket=null
+          if(data.catalog)publish(data.catalog)
+          if(data.warning)throw new Error(data.warning)
+          if(trust.checked)await enableInstalled(data)
+          done.push(item.name)
+          item.available=false
+        }catch(e){
+          cancel()
+          failed.push(item.name+' · '+(e.detail||e.message))
+        }
+      }
+      section='installed'
+      query=''
+      await load()
+      if(done.length)locate(done[0])
+      if(failed.length)delete feed.plugins
+      message([done.length?'已安装 '+done.join('、')+(trust.checked?'，已启用。':'，尚未启用。'):'',...failed].filter(Boolean).join('\n'),!!failed.length)
+    })
+  }
+  function removePlugin(p){
+    confirm('确认卸载',[paragraph(p.displayName+' · '+p.version),paragraph('移出插件目录，保留插件数据和文件副本。')],async()=>{
+      const data=await request('updates.uninstall',{name:p.name,stamp:p.stamp})
+      if(data.catalog)publish(data.catalog)
+      delete feed.plugins
+      await load()
+      message(data.warning||'已卸载，文件移至 '+data.result.backup,!!data.warning)
+    },p.name)
+  }
+
   const message=(text,error=false)=>{
     status.dataset.error=String(error)
     status.textContent=text
@@ -104,6 +318,7 @@ export function initUpdates({review,checkTools}){
     }
   }
   async function load(){
+    config=await request('updates.settings')
     catalog=await request('updates.status')
     render()
   }
@@ -116,10 +331,15 @@ export function initUpdates({review,checkTools}){
       file.click()
     },true)
     const {ui,frontend,plugins}=catalog
+    find('#updates-title').textContent=kind==='plugin'?'插件中心':'软件与界面更新'
+    if(kind==='workbench'){
+      body.replaceChildren(releaseCard(),preferences())
+      return
+    }
     if(kind==='frontend'){
       const next=frontend.installedVersion
       const changed=(next||frontend.builtinVersion)!==ui.activeVersion||Boolean(next)===ui.builtin
-      body.replaceChildren(h('div','update-row',h('div','',
+      body.replaceChildren(releaseCard(),h('div','update-row',h('div','',
         h('bdi','',(ui.builtin?'内置界面':'独立界面')+' · '+ui.activeVersion),
         h('small','','工作台 '+frontend.builtinVersion+' · '+(ui.trust?'已配置发布公钥':'未配置发布公钥'))),choose),
         paragraph('选择已签名的 .rmtui 文件。安装后请从托盘退出工作台，再重新启动。'),
@@ -134,13 +354,55 @@ export function initUpdates({review,checkTools}){
       return
     }
     const list=h('div','update-list')
+    const remote=latest()
+    const updates=remote.filter(item=>available(item)&&plugins.some(p=>p.name===item.name))
+    const nav=h('div','plugin-nav')
+    for(const [key,label] of [['installed','已安装 · '+plugins.length],['discover','发现插件'],['available','可更新'+(feed.plugins?' · '+updates.length:'')]]){
+      const tab=action(key,label,()=>run(async()=>{
+        section=key
+        query=''
+        if(key!=='installed'&&!feed.plugins)await check()
+        render()
+      }))
+      tab.ariaPressed=String(section===key)
+      nav.append(tab)
+    }
+    const search=field('input','search','搜索插件')
+    search.placeholder='搜索名称、标识或说明'
+    search.value=query
+    function filter(){
+      const needle=query.trim().toLowerCase()
+      for(const row of list.querySelectorAll('[data-plugin]'))row.hidden=!row.dataset.keywords.includes(needle)
+      empty.hidden=!!list.querySelector('[data-plugin]:not([hidden])')
+    }
+    search.oninput=()=>{query=search.value;filter()}
+    const empty=paragraph(section!=='installed'&&!feed.plugins?'请刷新目录，或在软件更新中检查分发源。':
+      section==='available'?'没有匹配的可用更新。':'没有匹配的插件。')
+    choose.textContent='从本地安装'
+    if(section==='discover')for(const item of remote){
+      if(plugins.some(p=>p.name===item.name))continue
+      const row=h('div','update-row',h('div','',h('bdi','',item.displayName),
+        h('small','',origin[item.origin]+' · '+item.name+' · '+item.version),
+        h('small','',item.notes),item.problem?h('small','update-warning',item.problem):null),
+        action('details','详情',()=>details(null,item)),available(item)?installButton(item,null):null)
+      row.dataset.plugin=item.name
+      row.dataset.keywords=row.textContent.toLowerCase()
+      list.append(row)
+    }
     for(const p of plugins.toSorted((a,b)=>Number(a.bundled)-Number(b.bundled))){
+      const item=remote.find(i=>i.name===p.name)
+      if(section==='discover'||section==='available'&&!available(item))continue
       const row=h('div','update-row',h('div','',h('bdi','',p.displayName||p.name),
-        h('small','',[p.name,p.version,p.bundled?'预装':'社区',p.compatible===false?'不兼容':p.enabled?'已启用':'已停用'].filter(Boolean).join(' · ')),
+        h('small','',[p.name,p.version,origin[p.origin],p.compatible===false?'不兼容':p.enabled?'已启用':'已停用'].filter(Boolean).join(' · ')),
         p.compatibilityError?h('small','update-warning',p.compatibilityError):null,
         runtimeLine(p),...serviceLines(p),
         ...(p.warnings||[]).map(text=>h('small','update-warning',text))))
       row.dataset.plugin=p.name
+      row.dataset.keywords=(row.textContent+' '+(p.description||'')).toLowerCase()
+      row.append(action('details','详情',()=>details(p,item)))
+      if(available(item))row.append(installButton(item,p))
+      else if(item?.available&&item.problem)row.firstChild.append(h('small','update-warning',item.problem))
+      if(!p.bundled&&!p.enabled)row.append(action('remove','卸载',()=>removePlugin(p)))
       if(p.runtime||p.enabled&&(p.services?.length||p.warnings?.length)){
         const retry=action('recheck','重新检测',()=>run(async()=>{
           message('正在重新检测运行环境并刷新已启用的服务…')
@@ -170,10 +432,11 @@ export function initUpdates({review,checkTools}){
       row.append(toggle)
       list.append(row)
     }
-    body.replaceChildren(h('div','update-row',h('div','',h('bdi','','从本地文件安装或更新'),
-      h('small','','社区插件使用 ZIP，预装插件使用已签名的 .rmtplugin。')),choose),
-      paragraph('更新和回退前请先停用插件。保留上一版插件文件，插件数据不会回退。'),
-      plugins.length?list:paragraph('尚未发现插件。'))
+    list.append(empty)
+    const all=section==='available'&&updates.length?action('all','全部更新',()=>reviewOnline(updates),true):null
+    body.replaceChildren(nav,h('div','plugin-toolbar',search,checkButton(),choose,all),
+      h('small','',sourceName()+' · '+channelName()+' · 停用插件后可回退或卸载'),list)
+    filter()
   }
   function back(){message('');render()}
   function confirm(label,lines,go,plugin){
@@ -223,6 +486,7 @@ export function initUpdates({review,checkTools}){
   function confirmUI(method,title){
     confirm(title,[paragraph('下次启动将'+title+'。当前会话和宏不会被中断。')],async()=>{
       await request('updates.'+method)
+      delete feed.frontend
       await load()
       message('已保存，请完全退出后重新启动工作台。')
     })
@@ -233,6 +497,15 @@ export function initUpdates({review,checkTools}){
   }
   function confirmPlugin(p,operation){
     const enable=operation==='enable',rollback=operation==='rollback'
+    const impact=review(p.name)
+    if(!rollback&&((enable&&p.bundled)||(!enable&&impact&&!impact.macros.length&&!impact.running.length))){
+      return run(async()=>{
+        await toggle(p.name,p.stamp,enable)
+        await load()
+        locate(p.name)
+        message(p.name+(enable?' 已启用。':' 已停用。'))
+      })
+    }
     const label=rollback?'确认回退':enable?p.bundled?'启用':'信任并启用':'停用'
     confirm(label,[h('bdi','',p.name+' · '+p.version),paragraph(p.path),
       ...(enable&&p.runtime?[runtimeLine(p)]:[]),
@@ -247,15 +520,17 @@ export function initUpdates({review,checkTools}){
       else locate(p.name)
     },enable?null:p.name)
   }
-  async function apply(method,params){
+  async function apply(method,params,trust=false){
     const data=await request('updates.'+method,params)
     if(data.catalog)publish(data.catalog)
+    if(trust&&!data.warning)await enableInstalled(data)
+    delete feed[scope()]
     ticket=null
     await load()
     if(data.warning)return message(data.warning,true)
     if(kind==='plugin')locate(data.result.name)
     message(kind==='frontend'?'界面包已安装。请从托盘退出后重新启动工作台。':
-      data.result.name+' '+data.result.version+' 已就绪。请核对后重新启用。')
+      data.result.name+' '+data.result.version+(trust?' 已安装并启用。':' 已就绪，尚未启用。'))
   }
   async function preview(selected){
     cancel()
@@ -270,29 +545,34 @@ export function initUpdates({review,checkTools}){
     }
     const info=await request('updates.preview',{ticket})
     const plugin=kind==='plugin'
+    if(plugin){section="installed";query=""}
     const from=plugin?info.installedVersion:catalog.frontend.installedVersion||catalog.ui.activeVersion
     const title=plugin?info.displayName+' · '+info.name:'工作台界面'
     const signed=!plugin||info.signed
     const lines=[h('bdi','',title),paragraph((from?from+' → ':'')+info.version+' · '+info.files+' 个文件 · '+bytes(info.bytes||info.size)),
       paragraph(signed?'已通过发布签名验证。':'此插件未签名，请确认来源可信。',!signed),
-      paragraph(plugin?'只安装文件，不自动启用。'+(from?'将备份当前插件，插件目录内自行添加的文件不会合并到新版。':''):
+      paragraph(plugin?'默认仅安装文件。'+(from?'将备份当前插件，插件目录内自行添加的文件不会合并到新版。':''):
         '适用工作台 '+info.host+'。下次启动生效，未能启动时将恢复可用界面。'),
       h('code','update-hash','SHA-256 · '+info.sha256)]
     if(info.runtimeRequirement?.node)lines.push(paragraph('需要 Node.js '+info.runtimeRequirement.node+'，请安装后在插件列表中查看检测结果。'))
-    if(info.enabled){
-      lines.push(paragraph('请确认相关任务已结束。停用将中断该插件服务，再次检查后仍需确认更新。',true))
-      return confirm('停用并重新检查',lines,async()=>{
+    if(info.enabled)lines.push(paragraph('更新会先停用插件并中断服务。请确认关联任务已结束。',true))
+    const trust=plugin&&trustOption(lines)
+    confirm(from?'确认更新':'确认安装',lines,async()=>{
+      if(info.enabled){
         await toggle(info.name,info.installedStamp,false)
-        await load()
-        await preview(selected)
-      },info.name)
-    }
-    confirm(from?'确认更新':'确认安装',lines,()=>apply('install',{ticket}),plugin&&from?info.name:null)
+        const next=await request('updates.preview',{ticket})
+        if(next.enabled||next.installedDigest!==info.installedDigest||next.sha256!==info.sha256)
+          throw new Error('插件内容已变化，请重新核对。')
+      }
+      await apply('install',{ticket},trust.checked)
+    },plugin&&from?info.name:null)
   }
-  openUpdates=async(name,disable=false)=>{
+  openUpdates=async(name,disable=false,page="plugin")=>{
     if(dialog.open||busy)return
     find('#tool-menu:popover-open')?.hidePopover()
-    kind='plugin'
+    kind=page
+    section='installed'
+    query=''
     catalog=null
     body.replaceChildren()
     dialog.showModal()
@@ -308,6 +588,30 @@ export function initUpdates({review,checkTools}){
   }
   for(const t of tabs)role('updates-'+t).onclick=()=>{kind=t;run(load)}
   role('updates').onclick=role('plugin-packages').onclick=()=>openUpdates()
+  role('software').onclick=()=>openUpdates(null,false,'workbench')
+  async function startup(){
+    config=await request('updates.settings')
+    if(dialog.open||!config.settings.autoCheck||!config.trust||config.deferred)return
+    background=true
+    try{
+      const items=await request('updates.check',{scope:'workbench'})
+      feed.workbench=items
+      const item=items.find(available)
+      if(!item)return
+      role('software').classList.add('upgrade-dot')
+      notify('工作台 '+item.version+' 可用，点「更新」查看详情。')
+      if(config.settings.autoDownload){
+        try{await downloadHost(item,true)}
+        catch(e){notify('自动下载失败，可在「更新」中重试。'+(e.detail||''))}
+      }
+    }finally{
+      background=false
+      autoProgress=''
+      const line=body.querySelector('.release-progress')
+      if(line)line.textContent=prepared?'下载已完成，确认后重启安装。':''
+    }
+  }
+  setTimeout(()=>startup().catch(()=>{}),1500)
   file.onchange=()=>{const selected=file.files?.[0];if(selected)run(()=>preview(selected))}
   dialog.oncancel=e=>{if(busy)e.preventDefault()}
   close.onclick=()=>dialog.close()

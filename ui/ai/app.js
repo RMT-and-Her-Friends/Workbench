@@ -6,8 +6,8 @@ import {request, runtimeEvents, exit} from '../protocol.js'
 import {find, role, detail, tool, glyph, notify, editSettings, pickModel, confirmAction, reviewAction} from './controls.js'
 import {markdown} from './markdown.js'
 import {draftBook} from './drafts.js'
-import {initMacros, leaveMacros, suspendMacros, flushMacros, macrosSaved, macroCommandState, reviewPlugin, checkTools} from '../macro/app.js'
-import {guardRecordingExit} from '../macro/record.js'
+import {initMacros, leaveMacros, suspendMacros, flushMacros, saveForUpdate, macrosSaved, macroCommandState, reviewPlugin, checkTools} from '../macro/app.js'
+import {guardRecordingExit,recordingActive} from '../macro/record.js'
 import {side,revealGroup,dismissOverlay,overlayOpen} from '../views/sidebars.js'
 import {createCommands} from '../commands.js'
 import {initTools, switchDraftTools, startTools, selectedTools, selectedPlugins, pendingRevocation, toolControls, updateStep, interruptSteps, toolTrace} from './tools.js'
@@ -215,6 +215,14 @@ function renderMessage(message, last) {
   const trace = toolTrace(message,jobs.get(active))
   if (trace) row.append(trace)
   row.append(body)
+  if (message.interrupted) {
+    const old = message.interrupted
+    const archive = h('details','interrupted-answer',
+      h('summary','','中断前的回答 · 仅本机'),
+      h('small','',[old.model,old.error || (old.status === 'error' ? '生成失败' : '已中断')].filter(Boolean).join(' · ')),
+      h('pre','',old.content || '中断前没有生成正文。'))
+    row.append(archive)
+  }
   if (status === 'streaming') {
     const waiting = message.steps?.some(s => ['queued','approval','running'].includes(s.state))
     if (!content && !waiting) body.append(h('span','thinking',trace ? '正在整理结果…' : '正在思考…'))
@@ -224,7 +232,7 @@ function renderMessage(message, last) {
   if (status === 'error' || status === 'stopped') {
     const note = h('div','status '+status,error || (status === 'stopped' ? '已停止生成' : '生成失败'))
     note.dataset.role = 'message-status'
-    row.append(note)
+    row.append(note,h('small','','这条未完成的回复不会加入后续上下文。'))
   }
   const actions = h('div','actions')
   if (content) actions.append(tool('copy','复制回复',async () => {
@@ -233,7 +241,7 @@ function renderMessage(message, last) {
   }))
   const prompt = last && active.messages.findLast(item => item.role === 'user')
   if (prompt) {
-    if (message.steps?.length) {
+    if (message.steps?.length || status === 'error' || status === 'stopped') {
       const question = prompt.content
       const edit = tool('pen','重新编辑提问',() => {
         composer.focus()
@@ -244,13 +252,14 @@ function renderMessage(message, last) {
       })
       edit.dataset.role = 'edit-prompt'
       actions.append(edit)
-      if (status !== 'done' && message.steps.some(step => step.state === 'success')) {
+      if (status !== 'done' && message.steps?.some(step => step.state === 'success')) {
         const recover = h('button','recover-tools','仅整理已有结果')
         recover.dataset.role = 'recover-tools'
         recover.onclick = () => send(false,true)
         actions.append(recover)
       }
-    } else if (active.messages.at(-2)?.role === 'user') {
+    }
+    if (!message.steps?.length && active.messages.at(-2)?.role === 'user') {
       const retry = tool('reload','重新生成',() => send(true))
       retry.dataset.role = 'retry'
       actions.append(retry)
@@ -436,13 +445,38 @@ function finish(job,status,error) {
   cancelAnimationFrame(job.frame)
   job.approval = null
   interruptSteps(job.reply)
-  jobs.delete(job.chat)
-  chatTasks.finish(job,status)
+  if (job.publishing) return
   job.reply.status = status
   if (error) job.reply.error = error
+  if (job.recoveredSteps && status === 'done' && !job.cancelled && job.reply.content.trim()) {
+    const {chat,reply} = job
+    reply.steps = job.recoveredSteps
+    // Serialize with title edits and deletion. Only publish the new answer
+    // once the host has atomically saved it together with the old text.
+    job.publishing = enqueue(chat,async () => {
+      try {
+        const receipt = await request('ai.put',{...chat,messages:[...chat.messages.slice(0,-1),reply]})
+        chat.revision = receipt.revision
+        reply.interrupted = receipt.interrupted
+        chat.messages.splice(-1,1,reply)
+        unsaved.delete(chat)
+      } catch (e) {
+        status = 'error'
+        reply.error = '未能确认整理结果已保存，请核对本地历史。'+detail(e)
+        notify(reply.error)
+      }
+      jobs.delete(chat)
+      chatTasks.finish(job,status)
+      if (chat === active) render()
+      else historyList()
+      return true
+    })
+    return
+  }
+  jobs.delete(job.chat)
+  chatTasks.finish(job,status)
   if (job.retry) {
     if (status === 'done' && !job.cancelled && job.reply.content.trim()) {
-      if (job.recoveredSteps) job.reply.steps = job.recoveredSteps
       job.chat.messages.splice(-1,1,job.reply)
     } else {
       if (job.reply.steps?.length) {
@@ -466,6 +500,7 @@ function finish(job,status,error) {
 function stop(chat) {
   const job = jobs.get(chat)
   if (!job) return true
+  if (job.publishing) return job.publishing
   if (job.stopping) return job.stopping
   job.cancelled = true
   job.stopping = request('ai.stop',{id:job.id}).then(() => {
@@ -586,7 +621,19 @@ role('delete-chat').onclick = () => {
 
 const sidebar = role('sidebar-toggle')
 side.addEventListener('layoutchange',()=>{if(settings&&!document.body.classList.contains('macro-mode'))resize()})
-initUpdates({review:name=>reviewPlugin(name,jobs),checkTools})
+initUpdates({review:name=>reviewPlugin(name,jobs),checkTools,notify,restart:async ticket=>{
+  if(closing||jobs.size||dispatches.size)throw new Error('请等待对话任务完成后再升级。')
+  document.activeElement?.blur()
+  if(recordingActive())throw new Error("请先结束录制任务。")
+  document.body.inert=true
+  try{
+    const saved=await finishWrites({flushMacros:saveForUpdate,macrosSaved,flushDrafts:drafts.flush,writes,unsaved,deleting,save,exit:()=>{}})
+    if(!saved)throw new Error('仍有未保存的修改，请保存后再升级。')
+    await request('updates.restart',{ticket,confirmed:true})
+  }finally{
+    document.body.inert=false
+  }
+}})
 const commands = createCommands()
 const extensions=initExtensions({suspendMacros,resize,commands})
 const loadMacros = initMacros({uuid,isClosing:()=>closing,chatTasks,commands})

@@ -1,4 +1,5 @@
 //! Local macro library and independently cancellable runs.
+mod access;
 pub(crate) mod action;
 mod control;
 mod hotkeys;
@@ -165,6 +166,7 @@ fn validate(lib: &Value) -> Result<Vec<triggers::Binding>, String> {
 }
 
 struct Run {
+    permit: access::Permit,
     // The window picker shares the event protocol but has no macro owner.
     owner: Option<String>,
     control: Arc<RunControl>,
@@ -358,6 +360,7 @@ struct Native {
 #[derive(Default)]
 pub struct Manager {
     book: library::Book,
+    access: access::Ledger,
     pub(crate) packages: package::Packages,
     opened: bool,
     #[cfg(windows)]
@@ -375,6 +378,14 @@ impl Manager {
         manager
     }
 
+    pub(crate) fn updating_blocked(&self) -> bool {
+        #[cfg(windows)]
+        if self.recording.is_some() {
+            return true;
+        }
+        !self.runs.by_id.is_empty() || self.runs.tasks.running()
+    }
+
     pub fn repair_owner(&self, id: &str) -> Option<&str> {
         let run = self.runs.by_id.get(id)?;
         run.repair.as_ref()?;
@@ -388,6 +399,7 @@ impl Manager {
         }
         self.packages = package::Packages::default();
         self.native = None;
+        self.access.reset_reviews();
         self.runs = Runs::default();
         self.triggers.reload();
         self.triggers.stops.bind(epoch, &self.runs.tasks);
@@ -395,6 +407,7 @@ impl Manager {
 
     fn interrupted<T>(&mut self, emit: impl Fn(&str, Value) -> T) {
         if let Some(emergency) = self.triggers.stops.take_interrupt() {
+            self.access.reset_reviews();
             #[cfg(windows)]
             if emergency {
                 self.interrupt_recording(true);
@@ -532,10 +545,8 @@ impl Manager {
     }
 
     fn put(&mut self, root: &Path, params: &Value) -> Result<Value, String> {
-        let mut next = vec![];
         let mut save = || {
-            let (result, bindings) = self.book.save(root, params)?;
-            next = bindings;
+            let (result, _) = self.book.save(root, params)?;
             Ok(result)
         };
         let result = if let Some(rename) = params.get("renameShared") {
@@ -547,7 +558,6 @@ impl Manager {
         } else {
             save()?
         };
-        self.triggers.configure(next, self.runs.running());
         Ok(result)
     }
 
@@ -581,6 +591,7 @@ impl Manager {
         match method {
             #[cfg(windows)]
             "macro.record" => self.record(registry, params, emit),
+            "macro.calendar" => self.triggers.preview(params),
             "macro.shared" => self.shared.handle(params),
             "macro.ready" | "macro.triggerGate" => {
                 let ready = method == "macro.ready";
@@ -667,6 +678,10 @@ impl Manager {
                 }
                 Ok(Value::Null)
             }
+            "macro.permissions"
+            | "macro.permission"
+            | "macro.refreshPermissions"
+            | "macro.dismissReview" => self.permission_request(root, registry, method, params),
             "macro.versions" => library::list(root),
             "macro.backupDraft" => {
                 library::backup_draft(root, &params["library"], &params["sharedIds"])
@@ -685,12 +700,19 @@ impl Manager {
                 }
                 // The first attempt consumes startup, even on a damaged file.
                 let first = method == "macro.open" && !std::mem::replace(&mut self.opened, true);
+                let previous = self.book.snapshot_before_edit();
+                let entries = registry.macro_entries();
+                let approval = if method == "macro.put" {
+                    self.precommit(params, &entries)?
+                } else {
+                    None
+                };
                 let mut data = if method == "macro.put" {
                     self.put(root, params)?
                 } else if method == "macro.importPackage" {
                     self.import_package(root, params)?
                 } else {
-                    let (data, bindings) = if method == "macro.restore" {
+                    let (data, _) = if method == "macro.restore" {
                         if self.runs.running() {
                             return Err("请等宏和异步任务结束后再恢复宏库。".into());
                         }
@@ -698,13 +720,21 @@ impl Manager {
                     } else {
                         self.book.open(root, None)?
                     };
-                    self.triggers.configure(bindings, self.runs.running());
-                    if first {
-                        self.triggers.startup_revision =
-                            data["revision"].as_str().map(str::to_owned);
-                    }
                     data
                 };
+                let lib = self.book.current().ok_or(CONFLICT)?;
+                if let Err(error) =
+                    self.access
+                        .reconcile(root, lib, method, params, previous.as_deref(), approval)
+                {
+                    // The library write already succeeded. Never let a ledger
+                    // failure trigger a replay of an import or a restore.
+                    data["accessWarning"] = json!(error);
+                }
+                self.schedule(&entries, triggers::bindings(lib)?);
+                if first {
+                    self.triggers.startup_revision = data["revision"].as_str().map(str::to_owned);
+                }
                 data["triggers"] = self.triggers.status();
                 Ok(data)
             }
@@ -779,6 +809,7 @@ mod tests {
             self.by_id.insert(
                 id.to_owned(),
                 Run {
+                    permit: Default::default(),
                     owner: owner.map(str::to_owned),
                     control: RunControl::new(id, &cancelled, 0, &emit),
                     approval: Arc::default(),

@@ -449,9 +449,10 @@ impl<'a> ToolSession<'a> {
             if self.denied.contains(&key) {
                 return step.error("denied", "本次任务中已拒绝该请求。");
             }
-            let rememberable = entry.spec["confirm"] == "chat";
-            let can_save = !local && entry.remember.is_some();
-            if !self.saved.contains(&key.tool) && !self.grants.permits(&key) {
+            let strict = entry.spec["strict"] == true;
+            let rememberable = !strict && (local || entry.spec["confirm"] == "chat");
+            let can_save = !strict && !local && entry.remember.is_some();
+            if strict || (!self.saved.contains(&key.tool) && !self.grants.permits(&key)) {
                 let send_preview = bundled
                     .filter(|_| !local)
                     .and_then(|p| p.send_preview.as_deref());
@@ -482,7 +483,7 @@ impl<'a> ToolSession<'a> {
                     })
                     .collect();
                 let prompt = Prompt::Tool {
-                    chat: local || can_save || rememberable,
+                    chat: can_save || rememberable,
                     save: can_save,
                     preview,
                     group,
@@ -491,7 +492,7 @@ impl<'a> ToolSession<'a> {
                     step.emit(
                         "approval",
                         "",
-                        json!({"ticket":ticket,"rememberable":local || rememberable,"canSave":can_save,
+                        json!({"ticket":ticket,"rememberable":rememberable,"canSave":can_save,
                         "chatPlugin":group,"groupTools":group_tools,"preview":action.preview,"sendPreview":send_preview}),
                     ).map_err(Into::into)
                 })?;

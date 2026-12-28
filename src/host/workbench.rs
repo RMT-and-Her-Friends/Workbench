@@ -56,6 +56,7 @@ pub(crate) fn serve(
     let mut startup = (!ui.lock().unwrap().confirmed)
         .then(|| Instant::now() + std::time::Duration::from_secs(30));
     let mut service = crate::updates::Service::new(session.root.clone(), ui, registry.clone());
+    let restart = service.restart_slot();
     let update_proxy = proxy.clone();
     let updater = thread::Builder::new()
         .name("package-updates".into())
@@ -85,6 +86,7 @@ pub(crate) fn serve(
                 if matches!(
                     req.method.as_str(),
                     "updates.install"
+                        | "updates.uninstall"
                         | "updates.rollbackPlugin"
                         | "updates.rollbackUI"
                         | "updates.resetUI"
@@ -171,6 +173,36 @@ pub(crate) fn serve(
                     Ok(None) => continue,
                     Ok(Some(value)) => Ok(value),
                     Err(error) => Err(error),
+                }
+            }
+            "updates.restart" => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let probe = ai::Command {
+                    idle: Some(tx),
+                    request: Request {
+                        epoch: String::new(),
+                        id: 0,
+                        method: String::new(),
+                        params: Value::Null,
+                    },
+                    stop: None,
+                    repair_owner: None,
+                };
+                if macros.updating_blocked()
+                    || views.busy()
+                    || importer.as_ref().is_some_and(|j| !j.is_finished())
+                    || ai_tx.try_send(probe).is_err()
+                    || rx.recv_timeout(std::time::Duration::from_millis(800)) != Ok(true)
+                {
+                    Err("仍有任务、录制或对话进行中，请结束后再重启。".into())
+                } else {
+                    match crate::updates::restart(&restart, &request.epoch, params) {
+                        Ok(()) => {
+                            let _ = proxy.send_event(Event::Exit);
+                            break;
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
             }
             method if method.starts_with("updates.") => {
@@ -332,6 +364,7 @@ pub(crate) fn serve(
                     .and_then(|id| macros.repair_owner(id))
                     .map(str::to_owned);
                 if let Err(error) = ai_tx.try_send(ai::Command {
+                    idle: None,
                     request,
                     stop,
                     repair_owner,

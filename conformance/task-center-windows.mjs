@@ -125,6 +125,27 @@ try{
   await click('macro-tasks')
   await wait('!!document.querySelector(".task-history [data-chat-id][data-state=error]")')
   await click('task-close')
+  const skipped=n=>ui(`import('./protocol.js').then(({runtimeEvents})=>{
+    for(let i=0;i<${n};i++)runtimeEvents.dispatchEvent(new CustomEvent('macro.skipped',
+      {detail:{macroId:'hold',triggerId:'tick',reason:'忙碌'}}))
+  })`)
+  for(const n of [49,1,450]){
+    await skipped(n)
+    assert.match(await ui(el(role('macro-tasks'))+'.textContent'),/失败 · 1/)
+  }
+  await click('macro-tasks')
+  await wait('document.querySelector(".task-history [data-state=skipped]").textContent.includes("500")')
+  await click('task-close')
+  await ui(`import('./protocol.js').then(({runtimeEvents})=>{
+    for(let i=0;i<51;i++)runtimeEvents.dispatchEvent(new CustomEvent('macro.skipped',
+      {detail:{macroId:'hold',triggerId:'other'+i,reason:'忙碌'}}))
+  })`)
+  await click('macro-tasks')
+  await wait('document.querySelector(".task-history [data-chat-id][data-state=error] [data-role=task-ack]")')
+  await click('task-ack')
+  assert.doesNotMatch(await ui(el(role('macro-tasks'))+'.textContent'),/失败/)
+  await click('task-close')
+  console.log('PASS 500 skips coalesce, opening the panel retains failure until explicit acknowledgement')
   await click('new-chat-compact')
   await fill('composer','停止测试')
   await click('send')
@@ -138,7 +159,7 @@ try{
   await wait('!document.querySelector("dialog[open]")')
   await click('macro-tasks')
   await wait('!document.querySelector(".task-history [data-chat-id][data-state=stopped]")')
-  assert.equal(await ui('document.querySelectorAll(".task-history [data-chat-id][data-state=error]").length'),1)
+  assert.equal(await ui('document.querySelectorAll(".task-history [data-chat-id][data-state=error]").length'),0)
   await click('task-close')
   console.log('PASS background failure counter, recent errors and independent AI stop')
 }catch(error){

@@ -400,11 +400,10 @@ impl Manager {
             .extend_from_slice(incoming);
         let mut request = json!({"revision":revision,"checkpoint":"bulk"});
         request["library"] = library;
-        let (result, bindings) = self
+        let (result, _) = self
             .shared
             .with_unused(&reserved, || self.book.save(root, &request))?;
         installation.dir = None;
-        self.triggers.configure(bindings, self.runs.running());
         Ok(result)
     }
 }

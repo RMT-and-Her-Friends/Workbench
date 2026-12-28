@@ -195,6 +195,16 @@ pub(super) fn tree(root: &Path) -> Result<String, String> {
 }
 
 pub(super) fn inspect_tree(root: &Path, stage: Option<&Layout>) -> Result<String, String> {
+    fingerprint(root, stage, true)
+}
+
+// Manually installed plugins need the same content identity without imposing
+// ZIP-specific limits on existing unpacked directories.
+pub(super) fn fingerprint(
+    root: &Path,
+    stage: Option<&Layout>,
+    package: bool,
+) -> Result<String, String> {
     check_path(root)?;
     let mut paths = vec![root.to_owned()];
     let mut total = 0;
@@ -204,7 +214,7 @@ pub(super) fn inspect_tree(root: &Path, stage: Option<&Layout>) -> Result<String
         for item in fs::read_dir(&dir).map_err(|_| IO)? {
             let path = item.map_err(|_| IO)?.path();
             let rel = path.strip_prefix(root).map_err(|_| UNSAFE)?;
-            if entries.len() >= COUNT || rel.components().count() > DEPTH {
+            if package && (entries.len() >= COUNT || rel.components().count() > DEPTH) {
                 return Err(LIMIT.into());
             }
             let name = rel.to_str().ok_or(UNSAFE)?.to_owned();
@@ -224,7 +234,7 @@ pub(super) fn inspect_tree(root: &Path, stage: Option<&Layout>) -> Result<String
             } else {
                 let file = fs::File::open(&path).map_err(|_| IO)?;
                 rmt_local_path::identity(&file)?;
-                let mut input = file.take(MAX - total + 1);
+                let mut input = file.take(if package { MAX - total + 1 } else { u64::MAX });
                 let mut hash = Sha256::new();
                 let mut crc = flate2::Crc::new();
                 #[cfg(unix)]
@@ -238,7 +248,7 @@ pub(super) fn inspect_tree(root: &Path, stage: Option<&Layout>) -> Result<String
                         break;
                     }
                     total += len as u64;
-                    if total > MAX {
+                    if package && total > MAX {
                         return Err(LIMIT.into());
                     }
                     hash.update(&buf[..len]);

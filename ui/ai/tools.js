@@ -158,14 +158,37 @@ export function macroPolicies(steps,items) {
     used.add(spec)
   }
   return [...used].map(item => {
-    const select = policySelect(pluginsByName.get(item.plugin),item,'macro')
-    select.dataset.role = 'trigger-policy'
     const access = scoped(item,'macro')
-    const status = access.blocked ? '全局禁用' : access.approval ? '需确认' : '已允许'
-    const row = h('label','mt-policy',h('span','',item.title),h('small','',status),select)
+    const status = access.blocked ? '全局禁用' : access.strict ? '要求逐次询问，无法自动化' : '保存时核对'
+    const row = h('label','mt-policy',h('span','',item.title),h('small','',status))
     row.title = item.plugin+' / '+item.rawName
     return row
   })
+}
+
+export function policyPanel(source){
+  const items=[...catalog.values(),...macroOnly,...macroFlows]
+  return [...pluginsByName.values()].map(p=>{
+    const label=h('bdi','',p.displayName||p.name)
+    if(source==='plugins'){
+      const b=h('button','',p.enabled?'停用':p.bundled?'启用':'信任并启用')
+      b.disabled=!p.enabled&&p.compatible===false
+      b.onclick=()=>{
+        if(p.enabled&&reviewDisable(p.name))return
+        b.disabled=true
+        reloadTools('ai.plugin',{name:p.name,stamp:p.stamp,enabled:!p.enabled}).finally(()=>b.disabled=false)
+      }
+      return h('section','',h('div','access-control',label,h('small','',p.version+(p.bundled?' · 预装':' · 第三方')),b),
+        h('p','',p.path),!p.bundled&&!p.enabled?h('small','','启用后可随工作台启动，以当前用户权限运行本地程序。'):null)
+    }
+    const list=items.filter(t=>t.plugin===p.name&&t.group!=='skill'&&
+      (source!=='chat'||!t.flow&&!t.macro?.macroOnly)&&
+      (source!=='view'||t.group==='external'&&!t.flow&&!t.macro?.macroOnly)&&
+      (source==='chat'||t.group!=='conversation'))
+    if(!list.length)return null
+    return h('section','',h('div','access-control',label,policySelect(p,undefined,source)),
+      ...list.map(t=>h('label','access-control',h('bdi','',t.title||t.rawName),policySelect(p,t,source))))
+  }).filter(Boolean)
 }
 
 let macroOnly=[]
@@ -385,7 +408,7 @@ function serverList() {
 }
 
 refresh.onclick = () => reloadTools()
-// The trigger dialog can submit a second policy while the first is saving.
+// Settings and the tool menu can submit changes while a save is in progress.
 // Apply changes in order, even when a catalog update replaces the controls.
 let reloadQueue = Promise.resolve()
 function reloadTools(method='ai.refresh',params={}) {

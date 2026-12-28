@@ -6,9 +6,9 @@ export const sources = {chat:'对话',macro:'宏与监测',recording:'录制',vi
 export const modes = {auto:'自动判断',prompt:'每次询问',writes:'仅写入询问',approve:'始终允许'}
 export const help = {
   chat:'勾选只决定本次对话可以申请哪些工具。右侧授权对所有对话生效，允许后结果可能发送至模型服务。',
-  macro:'适用于所有宏、调试、子宏和监测。自动触发还需满足调度条件，要求确认的监测不会运行。',
+  macro:'普通操作按宏信任范围执行。逐次询问会阻止后台运行，禁止始终优先。',
   recording:'录制时仍需明确勾选本次采集的内容和来源。回放录制生成的步骤时使用「宏与监测」授权。',
-  view:'仅用于插件视图调用本插件的工具。视图仍会在运行前请你核对本次参数。',
+  view:'仅用于插件视图调用本插件的工具。自动判断时，本机只读或明确声明无破坏性的本地操作直接执行，其他操作先核对参数。',
   global:'禁用对所有来源生效。解除后恢复各来源原有策略。插件禁用优先于单个工具的设置。',
 }
 
@@ -29,7 +29,7 @@ export function policyOptions(plugin,item,source) {
   let title = global ? help.global : '工具单项设置优先于插件默认授权。'
   if (item && !global) {
     const spec = scoped(item,source)
-    const result = spec.blocked ? '禁用' : spec.confirm === 'question' ? '选择' : spec.approval ? '询问' : '允许'
+    const result = spec.blocked ? '禁用' : spec.confirm === 'question' ? '选择' : source==='macro'&&spec.strict===false ? '按宏核对' : source==='view'&&spec.ordinaryView&&spec.strict===false ? '允许' : spec.approval ? '询问' : '允许'
     if (current === 'inherit') options.inherit = '继承 · '+result
     title = '继承插件默认「'+modes[scoped(plugin,source).policy]+'」。'
     if (spec.confirm === 'question') title += '此工具始终需要你回答问题。'

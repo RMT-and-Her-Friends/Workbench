@@ -36,7 +36,18 @@ impl Manager {
         };
         self.runs.check_start(&id, owner)?;
         let armed = !picker && self.triggers.arm(true);
-        let entries = registry.macro_entries();
+        let mut entries = registry.macro_entries();
+        let mut permit = access::Permit::default();
+        if picker {
+            for e in &mut entries {
+                if e.spec["strict"] != true
+                    && e.spec["readOnly"] == true
+                    && e.spec["group"] != "external"
+                {
+                    e.spec["approval"] = json!(false);
+                }
+            }
+        }
         let pool = self.runs.tasks.clone();
         let mut seconds = 0;
         let mut engine = if method == "macro.locate" {
@@ -63,10 +74,19 @@ impl Manager {
             let steps = json!([{"kind":"tool","id":name,"plugin":spec["plugin"],"server":spec["server"],"rawName":name,"definition":spec["definition"],"args":args}]);
             Engine::new(&steps, entries)?
         } else {
+            if params["revision"] != self.book.revision() {
+                return Err(CONFLICT.into());
+            }
             let library = self
                 .book
                 .program(root, params["revision"].as_str().ok_or(CONFLICT)?)?;
             let macro_id = key(&params["macroId"])?;
+            if let Some(review) =
+                self.check_run(root, macro_id, params, &mut entries, &mut permit)?
+            {
+                self.triggers.arm(self.runs.running());
+                return Ok(json!({"review":review}));
+            }
             let mut engine = self
                 .triggers
                 .prepare(params, macro_id, &library, |args, limit| {
@@ -77,7 +97,7 @@ impl Manager {
             engine.tasks = Some(tasks::Context::root(
                 pool.clone(),
                 library,
-                registry.clone(),
+                (registry.clone(), permit.clone()),
                 &engine,
                 emit.clone(),
                 &id,
@@ -169,6 +189,7 @@ impl Manager {
         self.runs.by_id.insert(
             id,
             Run {
+                permit,
                 owner: owner.map(str::to_owned),
                 control,
                 approval,
@@ -215,6 +236,18 @@ mod tests {
                     |_, _| true,
                 )
                 .unwrap();
+            // A pre-ledger library is inert until its owner reviews startup.
+            if mode == "blocked" {
+                assert!(manager.triggers.status()["errors"]["t"].is_string());
+                let mut grant = json!({"macroId":"m","revision":revision,"op":"automatic"});
+                let preview = manager
+                    .permission_request(&root, &registry, "macro.permission", &grant)
+                    .unwrap();
+                grant["ticket"] = preview["ticket"].clone();
+                manager
+                    .permission_request(&root, &registry, "macro.permission", &grant)
+                    .unwrap();
+            }
             let (tx, rx) = mpsc::channel();
             let cancel = stops.clone();
             let mut request = json!({"revision":revision});

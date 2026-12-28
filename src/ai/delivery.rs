@@ -98,21 +98,28 @@ fn history(messages: &[Value], kind: &Kind, input: &str) -> Result<Vec<Value>, S
         },
     };
     let mut list = Vec::new();
-    for (index, m) in messages.iter().enumerate() {
-        if m["role"] == "user" {
-            // An interrupted write must not look like an unanswered request.
-            if messages
-                .get(index + 1)
-                .is_some_and(|reply| !steps(reply).is_empty() && reply["status"] != "done")
-            {
-                continue;
-            }
-        } else if (!m["status"].is_null() && m["status"] != "done")
-            || m["content"].as_str().is_none_or(|s| s.trim().is_empty())
-        {
-            continue;
+    // A retry with tools may leave more than one assistant record per question.
+    // Keep the latest complete answer and never forward an orphan or draft.
+    let mut rest = messages;
+    while let Some(start) = rest.iter().position(|m| m["role"] == "user") {
+        let question = &rest[start];
+        rest = &rest[start + 1..];
+        let end = rest
+            .iter()
+            .position(|m| m["role"] == "user")
+            .unwrap_or(rest.len());
+        let reply = rest[..end].iter().rev().find(|m| {
+            m["role"] == "assistant"
+                && (m["status"].is_null() || m["status"] == "done")
+                && m["content"].as_str().is_some_and(|s| !s.trim().is_empty())
+        });
+        if reply.is_some() || (*kind == Kind::Retry && end == rest.len()) {
+            list.push(json!({"role":"user","content":question["content"]}));
         }
-        list.push(json!({"role":m["role"],"content":m["content"]}));
+        if let Some(answer) = reply {
+            list.push(json!({"role":"assistant","content":answer["content"]}));
+        }
+        rest = &rest[end..];
     }
     if *kind == Kind::Ask {
         list.push(json!({"role":"user","content":input}));
@@ -178,7 +185,8 @@ impl Candidate {
         let signature =
             digest(&serde_json::to_vec(&(&turn, &list, &recipient, &specs)).map_err(|_| STALE)?);
         Ok(Self {
-            completion: (changed && turn.kind != Kind::Ask).then(Arc::default),
+            completion: (turn.kind == Kind::Summary || (changed && turn.kind == Kind::Retry))
+                .then(Arc::default),
             turn,
             original,
             recipient,
@@ -269,9 +277,10 @@ impl Candidate {
             delivery.retries.insert(
                 t.chat_id.clone(),
                 Retry {
+                    summary: t.kind == Kind::Summary,
                     count: chat["messages"].as_array().unwrap().len(),
                     completion,
-                    recipient: if t.kind == Kind::Summary {
+                    recipient: if t.kind == Kind::Summary && self.changed {
                         String::new()
                     } else {
                         self.recipient.clone()
@@ -288,6 +297,7 @@ struct Ticket {
     signature: String,
 }
 struct Retry {
+    summary: bool,
     count: usize,
     completion: Arc<OnceLock<[u8; 32]>>,
     recipient: String,
@@ -380,9 +390,32 @@ impl Delivery {
     }
     pub fn put(&mut self, store: &Store, mut chat: Value) -> Result<Value, String> {
         let expected = chat.as_object_mut().ok_or(STALE)?.remove("revision");
-        let id = chat["id"].as_str().ok_or(STALE)?;
-        let retry = self.retries.get(id);
+        let id = chat["id"].as_str().ok_or(STALE)?.to_owned();
+        let retry = self.retries.get(&id);
         let bind = retry.and_then(|r| r.replacement(&chat));
+        if let Some(retry) = retry.filter(|r| r.summary) {
+            let (before, revision, _) = store.snapshot(&id)?.ok_or(STALE)?;
+            if expected.as_ref().and_then(Value::as_str) != Some(&revision) {
+                return Err(STALE.into());
+            }
+            if before["messages"] != chat["messages"] {
+                let recipient = bind.ok_or(STALE)?;
+                let mut reply = chat["messages"][retry.count - 1].take();
+                let mut stored = before;
+                let last = &mut stored["messages"][retry.count - 1];
+                let mut original = last.take();
+                reply["steps"] = original
+                    .as_object_mut()
+                    .ok_or(STALE)?
+                    .remove("steps")
+                    .ok_or(STALE)?;
+                reply["interrupted"] = original.clone();
+                *last = reply;
+                let revision = store.save(&stored, Some(&revision), Some(recipient))?;
+                self.retries.remove(&id);
+                return Ok(json!({"revision":revision,"interrupted":original}));
+            }
+        }
         let provisional = retry.is_some_and(|r| {
             chat["messages"]
                 .as_array()
@@ -394,7 +427,7 @@ impl Delivery {
             bind.or(provisional.then_some("")),
         )?;
         if bind.is_some() {
-            self.retries.remove(id);
+            self.retries.remove(&id);
         }
         Ok(json!({"revision":revision}))
     }
@@ -430,8 +463,87 @@ mod tests {
     }
 
     #[test]
+    fn unanswered_turns_stay_local_and_retry_adds_only_the_last_question() {
+        let messages = json!([
+            {"role":"assistant","content":"orphan"},
+            {"role":"user","content":"ok"},
+            {"role":"assistant","content":"legacy"},
+            {"role":"assistant","content":"partial","status":"error","steps":[{}]},
+            {"role":"user","content":"bad".repeat(4500)},
+            {"role":"assistant","content":"","status":"error"},
+            {"role":"user","content":"abandoned"},
+            {"role":"user","content":"retry"},
+            {"role":"assistant","content":"partial","status":"stopped"}
+        ]);
+        for (kind, input, last) in [(Kind::Ask, "好", "好"), (Kind::Retry, "", "retry")] {
+            let out = history(messages.as_array().unwrap(), &kind, input).unwrap();
+            assert_eq!(
+                out,
+                vec![
+                    messages[1].clone(),
+                    messages[2].clone(),
+                    json!({"role":"user","content":last})
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn summary_publication_is_atomic_local_and_bound_to_the_generated_text() {
+        let root = std::env::temp_dir().join(rmt_workbench::storage::unique());
+        std::fs::create_dir(&root).unwrap();
+        let store = Store::new(&root);
+        let id = "723ab9cf-0e6d-4ced-92e6-b028024370a2";
+        let original = json!({"id":id,"created":1,"updated":1,"title":"local","messages":[
+            {"role":"user","content":"question"},
+            {"role":"assistant","content":"private marker","status":"error","model":"local","error":"offline",
+             "steps":[{"seq":1,"round":1,"name":"write","input":"","output":"ok","state":"success"}]}
+        ]});
+        let revision = store.save(&original, None, None).unwrap();
+        let mut pending = Delivery::default();
+        let completion = Arc::new(OnceLock::new());
+        pending.retries.insert(
+            id.into(),
+            Retry {
+                summary: true,
+                count: 2,
+                recipient: String::new(),
+                completion: completion.clone(),
+            },
+        );
+        let mut update = original.clone();
+        update["revision"] = json!(revision);
+        update["messages"][1] = json!({"role":"assistant","content":"answer","status":"done"});
+        assert!(pending.put(&store, update.clone()).is_err());
+        completion.set(Sha256::digest("answer").into()).unwrap();
+        let copy = root.join("ai/chat-before-summary");
+        std::fs::write(&copy, b"blocked").unwrap();
+        assert!(pending.put(&store, update.clone()).is_err());
+        assert_eq!(store.snapshot(id).unwrap().unwrap().0, original);
+        std::fs::remove_file(&copy).unwrap();
+        let receipt = pending.put(&store, update.clone()).unwrap();
+        assert!(pending.put(&store, update).is_err());
+        let (mut saved, rev, _) = store.snapshot(id).unwrap().unwrap();
+        assert_eq!(receipt["interrupted"]["content"], "private marker");
+        assert_eq!(saved["messages"][1]["interrupted"], receipt["interrupted"]);
+        let sent = history(saved["messages"].as_array().unwrap(), &Kind::Ask, "next").unwrap();
+        assert!(!json!(sent).to_string().contains("private marker"));
+        saved["messages"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("interrupted");
+        assert!(store.save_reply(&saved, Some(&rev), None).is_err());
+        let file = copy.join(format!("{id}.json"));
+        assert!(file.is_file());
+        store.delete(id).unwrap();
+        assert!(!file.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn only_a_completed_matching_reply_can_publish_a_retry_binding() {
         let retry = Retry {
+            summary: false,
             count: 2,
             completion: Arc::default(),
             recipient: "receiver".into(),

@@ -466,6 +466,19 @@ impl Plugin {
         stamp.update(root.to_str().ok_or(UNSAFE)?.as_bytes());
         stamp.update(Sha256::digest(&raw));
         let managed = install::revision(&root, &name, bundled, &mut stamp)?;
+        // A script or bundled dependency can change without any edits to
+        // plugin.json or mcp.json. Do not revive trust on the old manifest.
+        let integrity = if !bundled {
+            match install::contents(&root) {
+                Ok(content) => {
+                    stamp.update(content.as_bytes());
+                    None
+                }
+                Err(e) => Some(format!("无法核对插件目录内容，已停用。{e}")),
+            }
+        } else {
+            None
+        };
         let data = home.join("plugin-data").join(format!("p-{name}"));
         let config = root.join("mcp.json");
         let settings = doc
@@ -559,7 +572,8 @@ impl Plugin {
             version: field("version"),
             requires: requires.and_then(Value::as_object).cloned(),
             node,
-            compatibility_error: requires.and_then(|value| compat::check(value).err()),
+            compatibility_error: integrity
+                .or_else(|| requires.and_then(|value| compat::check(value).err())),
             description: field("description"),
             enabled: false,
             bundled,
@@ -655,7 +669,8 @@ impl Plugin {
 
     pub(crate) fn package_view(&self) -> Value {
         json!({"name":self.name,"displayName":self.display_name,"version":self.version,
-            "runtime":self.node.as_ref().map(runtime::Node::view),"warnings":self.warnings,
+            "description":self.description,"requires":self.requires,
+              "runtime":self.node.as_ref().map(runtime::Node::view),"warnings":self.warnings,
             "compatible":self.compatibility_error.is_none(),"compatibilityError":self.compatibility_error,
             "path":self.root,"enabled":self.enabled,"bundled":self.bundled,"stamp":self.stamp})
     }
@@ -900,6 +915,16 @@ impl Catalog {
         last["content"] = Value::String(format!("用户指定技能 {cmd}\n{body}\n\n用户请求\n{text}"));
         Ok(())
     }
+}
+
+pub(crate) fn online_requirements(requires: &Value) -> Result<(), String> {
+    compat::check(requires)?;
+    if let Some(node) = runtime::Node::detect(&requires["runtime"])
+        && !node.ready()
+    {
+        return Err(node.warning());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

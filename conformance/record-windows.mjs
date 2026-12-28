@@ -21,7 +21,7 @@ async function receiver(){
   execFileSync(path.join(framework,'csc.exe'),['/nologo','/target:winexe','/out:'+exe,
     '/lib:'+path.join(framework,'WPF'),
     '/reference:WindowsBase.dll,PresentationCore.dll,PresentationFramework.dll,System.Xaml.dll,UIAutomationTypes.dll,System.Drawing.dll',
-    path.join(root,'conformance','RecordReceiver.cs')],{windowsHide:true,timeout:15000})
+    path.join(root,'conformance','RecordReceiver.cs'),path.join(root,'conformance','SandboxFocus.cs')],{windowsHide:true,timeout:15000})
   fixture=spawn(exe,previewOnly?[title,'--preview-only']:[title],{stdio:['pipe','pipe','inherit']})
   createInterface({input:fixture.stdout}).on('line',line=>signals.push(line))
   await until('WPF receiver',()=>signals.length||fixture.exitCode!==null)
@@ -37,7 +37,7 @@ const ui=expression=>app.main.eval(expression)
 const role=name=>'[data-role='+name+']'
 const el=name=>'document.querySelector("'+role(name)+'")'
 async function click(name){
-  await app.main.wait(el(name)+'?.getClientRects().length && !'+el(name)+'.disabled')
+  await app.main.wait(el(name)+'?.getClientRects().length && !'+el(name)+'.disabled && !'+el(name)+'.closest("[inert]")')
   await ui(el(name)+'.click();true')
 }
 async function shot(stage){
@@ -325,14 +325,14 @@ async function run(){
   await click('macro-run')
   // Each foreground action resolves its window again before requesting consent.
   for(const expected of followed.flatMap(step=>['list_windows',step.rawName])){
-    await app.main.wait('document.querySelector(".mc-prompt [data-role=macro-once]")?.getClientRects().length || '+el('macro-status')+'.dataset.state==="error"')
+    await app.main.wait('document.querySelector(".mc-prompt .mc-consent:not([inert]) [data-role=macro-once]")?.getClientRects().length || '+el('macro-status')+'.dataset.state==="error"')
     assert.notEqual(await ui(el('macro-status')+'.dataset.state'),'error',await ui('document.querySelector(".mc-log").textContent'))
     assert.equal(await ui('document.querySelector(".mc-prompt strong").textContent.split(" · ").at(-1)'),expected)
     await click('macro-once')
   }
   await app.main.wait(el('macro-status')+'.dataset.state==="success"')
-  await until('replayed switches',()=>signals.slice(index).filter(s=>s.startsWith('F8')).length>=3)
-  assert.deepEqual(signals.slice(index).filter(s=>s.startsWith('F8')),['F8 A','F8 B','F8 A'])
+  await until('replayed switches',()=>signals.slice(index).filter(s=>s==='F8 A'||s==='F8 B').length>=3)
+  assert.deepEqual(signals.slice(index).filter(s=>s==='F8 A'||s==='F8 B'),['F8 A','F8 B','F8 A'])
   console.log('PASS real foreground playback delivers F8 to A → B → A')
   await click('macro-record')
   await app.main.wait(el('record-window')+'?.value==="foreground"')

@@ -49,30 +49,11 @@ export function calendarName(t) {
   return name+' '+t.time+(t.startDate ? ' · 从 '+t.startDate : '')+(t.endDate ? ' · 至 '+t.endDate : '')
 }
 
-// A preview of the civil date only. The native scheduler determines whether
-// that local minute actually occurs (e.g. during a daylight-saving change).
-export function calendarPreview(t,now = new Date()) {
-  const issue = calendarIssue(t)
-  if (issue) return issue
-  const today = localDate(now)
-  const passed = pad(now.getHours())+':'+pad(now.getMinutes()) >= t.time
-  const start = t.repeat === 'once' ? t.date : t.startDate
-  const end = t.repeat === 'once' ? t.date : t.endDate
-  const day = new Date(start > today ? start : today)
-  if (passed && iso(day) === today) day.setUTCDate(day.getUTCDate()+1)
-  // Two consecutive months cannot both lack the requested day.
-  for (let i = 0; i < 62 && day.getUTCFullYear() <= 9999; i++) {
-    const date = iso(day)
-    if (end && date > end) break
-    const weekday = day.getUTCDay() || 7, number = day.getUTCDate()
-    day.setUTCDate(number+1)
-    if (t.repeat === 'weekly' && !t.weekdays.includes(weekday)) continue
-    if (t.repeat === 'monthly' && (t.day === 'last' ? day.getUTCDate() !== 1 : number !== t.day)) continue
-    return '下次计划 · '+date+' '+t.time
-  }
-  return '当前日期范围内没有后续计划。'
+// Date matching and the last consumed minute belong to the native scheduler.
+export function calendarPreview({empty,next}) {
+  if (empty) return '限定范围内没有匹配日期。'
+  return next ? '下次计划 · '+next : '已结束，当前范围内没有后续计划。'
 }
-
 
 export function intervalIssue(t) {
   if(!Number.isInteger(t.seconds)||t.seconds<1||t.seconds>86400)return '请输入 1 至 86400 之间的整数秒数。'

@@ -1,10 +1,8 @@
 //! Wire format shared with tools/sign-release.mjs. Verify the whole message
 //! (including its type) before interpreting a single byte of the payload.
 use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
-use base64::prelude::*;
-use rmt_workbench::storage;
 use serde::Deserialize;
-use std::{collections::HashMap, env, path::PathBuf, sync::OnceLock};
+use std::{collections::HashMap, env, sync::OnceLock};
 
 use super::{HOST, Record, version};
 use semver::VersionReq;
@@ -18,38 +16,11 @@ const INVALID_KEY: &str =
 const FORMAT: &str = "界面包格式无效，请重新获取完整的官方界面包。";
 
 fn read_key() -> Result<Key, &'static str> {
-    let sidecar;
-    let text = if let Some(text) = option_env!("RMT_RELEASE_PUBLIC_KEY") {
-        text
-    } else {
-        let exe = env::current_exe().map_err(|_| INVALID_KEY)?;
-        let dir = dunce::canonicalize(exe.parent().ok_or(INVALID_KEY)?).map_err(|_| INVALID_KEY)?;
-        // Never look for an override inside a workbench profile, even if the
-        // executable itself has been copied there.
-        for home in [
-            dirs::home_dir().map(|p| p.join(".rmt")),
-            env::var_os("RMT_WORKBENCH_HOME")
-                .filter(|p| !p.is_empty())
-                .map(PathBuf::from),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if dunce::canonicalize(home).is_ok_and(|home| dir.starts_with(home)) {
-                return Err(INVALID_KEY);
-            }
-        }
-        sidecar = storage::read(&dir.join("rmt-release.pub"), 256).map_err(|_| INVALID_KEY)?;
-        std::str::from_utf8(&sidecar).map_err(|_| INVALID_KEY)?
-    };
-    BASE64_STANDARD
-        .decode(text.trim())
-        .map_err(|_| INVALID_KEY)?
-        .try_into()
-        .map_err(|_| INVALID_KEY)
+    let exe = env::current_exe().map_err(|_| INVALID_KEY)?;
+    rmt_workbench::distribution::public_key(exe.parent().ok_or(INVALID_KEY)?)
 }
 
-pub(super) fn key() -> Result<Key, &'static str> {
+pub(crate) fn key() -> Result<Key, &'static str> {
     static KEY: OnceLock<Result<Key, &'static str>> = OnceLock::new();
     *KEY.get_or_init(read_key)
 }

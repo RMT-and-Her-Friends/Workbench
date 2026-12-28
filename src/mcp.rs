@@ -407,10 +407,17 @@ impl Server {
             // It replaces raw Command flags with CREATE_SUSPENDED, so supply
             // DETACHED_PROCESS through the wrapper's merge-aware API. Stdio
             // is carried by explicit pipes and needs no Windows console.
-            use rmcp::transport::child_process::process_wrap::tokio::{CommandWrap, CreationFlags};
+            use rmcp::transport::child_process::process_wrap::tokio::{
+                CommandWrap, CreationFlags, KillOnDrop,
+            };
             let mut wrapped = CommandWrap::from(cmd);
             const DETACHED_PROCESS: u32 = 0x00000008;
-            wrapped.wrap(CreationFlags(DETACHED_PROCESS));
+            // The Windows job checks for this wrapper, not Tokio's raw
+            // kill_on_drop flag. Closing the host handle on a crash must
+            // also stop in-flight tools. Self-managed services have no job.
+            wrapped
+                .wrap(CreationFlags(DETACHED_PROCESS))
+                .wrap(KillOnDrop);
             wrapped
         };
         // Keep kill_on_drop on every server. Only a built-in policy can give
@@ -562,6 +569,8 @@ impl Server {
         }
         // Host policy is presentation metadata, outside both plugin fingerprints.
         if self.external {
+            spec["ordinaryView"] =
+                json!(local_only && hints.is_some_and(|h| h.destructive_hint == Some(false)));
             spec["argumentKiB"] = json!(plugins::argument_limit(&name) / 1024);
         }
         Ok(spec)
@@ -1447,6 +1456,7 @@ impl Registry {
                     spec["connection"] = json!(connection);
                 }
                 access.decorate(&mut spec);
+                spec["sourceStamp"] = json!(server.stamp);
                 let source = if monitoring { "monitor" } else { domain.name() };
                 spec["grantId"] = json!(format!(
                     "{source}:{}:{}:{}",
@@ -1455,7 +1465,7 @@ impl Registry {
                 // Only the entry that saved a grant can dispatch on its new
                 // revision. Revoke + reapprove cannot revive other queued calls.
                 let revision = Arc::new(AtomicU64::new(access.revision));
-                let remember = if access.ask && domain == Domain::Chat {
+                let remember = if access.ask && !access.strict && domain == Domain::Chat {
                     let revision = revision.clone();
                     let registry = self.clone();
                     let server = Arc::downgrade(server);

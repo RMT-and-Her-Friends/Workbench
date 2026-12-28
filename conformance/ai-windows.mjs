@@ -14,8 +14,8 @@ const privateDetail = 'private-provider-detail-' + randomUUID()
 const first = '用 JavaScript 给数组去重'
 const follow = '会保留原来的顺序吗？'
 const second = '周末徒步清单'
-const shorten = '只列出三项'
-const followUp = '再精简一些'
+const shorten = '长'.repeat(4500)
+const followUp = '好'
 const restored = '再写一个测试用例'
 const intro = '可以用 `Set` 去掉重复项，再把结果展开成数组。'
 const code = 'const unique = values => [...new Set(values)]'
@@ -32,8 +32,8 @@ const requests = [
   { context: [second], error: true },
   { context: [second], text: checklist },
   { context: [second, checklist, shorten], text: '截断的片段', reason: 'length' },
-  { context: [second, checklist, shorten], next: followUp, text: '过滤的片段', reason: 'content_filter' },
-  { context: [second, checklist, shorten], next: followUp, text: checklist },
+  { context: [second, checklist], next: followUp, text: '过滤的片段', reason: 'content_filter' },
+  { context: [second, checklist], next: followUp, text: checklist },
   { context: [...history, answer, restored], text: testCase },
 ]
 let modelRequests = 0

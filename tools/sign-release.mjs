@@ -12,7 +12,8 @@ const usage = `Usage:
   node tools/sign-release.mjs plugin <input.zip> <key.pem> <output.rmtplugin>`
 
 function privateKey(file) {
-  const key = createPrivateKey(readFileSync(file))
+  // A single '-' accepts the PKCS#8 key via a private pipe for local packaging.
+  const key = createPrivateKey(readFileSync(file==='-'?0:file))
   if (key.asymmetricKeyType !== 'ed25519') throw new Error('Expected an Ed25519 private key')
   return key
 }

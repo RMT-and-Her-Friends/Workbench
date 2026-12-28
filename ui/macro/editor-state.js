@@ -5,7 +5,7 @@ const conflict='上次写入已生效，但当前草稿已有新修改。已暂�
 const external='宏库保存失败。磁盘上的宏库已变更。已暂停自动保存，请点「处理冲突」。'
 const failure=(detail,code)=>Object.assign(new Error(detail),{detail,code})
 
-export function editorState({request,uuid,library,onChange,onSaved,report,getBindings}){
+export function editorState({request,uuid,library,onChange,onSaved,report,getBindings,created}){
   let revision,version=0,saved=0,dirty=new Set(),timer,writing,pending,error='',blocked='',recovering=false
   const clean=()=>!pending&&!blocked&&version===saved
   function changed(stepOwner){
@@ -26,7 +26,10 @@ export function editorState({request,uuid,library,onChange,onSaved,report,getBin
     if(status?.state==='committed')return status.value
   }
   async function send(method,params,operationId){
-    try{return await request(method,{...params,operationId,referenceVersion:2})}
+    try{
+      const ids=method==='macro.put'&&params.library&&created?.(params.library)
+      return await request(method,{...params,...(ids?.length?{created:ids}:{}),operationId,referenceVersion:2})
+    }
     catch(e){
       if(e.code!=='writeUnknown')throw e
       return receipt(operationId)
@@ -136,12 +139,12 @@ export function editorState({request,uuid,library,onChange,onSaved,report,getBin
     if(writing||!clean())throw failure('宏库已变化，请重新核对。')
     if(!await run({method,params,apply}))throw failure(error)
   }
-  function saveTriggers(item,triggers,maxRunSeconds,committed){
+  function saveTriggers(item,triggers,maxRunSeconds,committed,automation){
     const source=library()
     if(!source.items.includes(item))throw failure('宏库已变化，请重新核对。')
     const copy={...item,triggers,maxRunSeconds}
     const draft={...source,items:source.items.map(m=>m===item?copy:m)}
-    return stage('macro.put',{library:draft},()=>{
+    return stage('macro.put',{library:draft,...(automation?{automation}:{})},()=>{
       item.triggers=triggers
       if(maxRunSeconds===undefined)delete item.maxRunSeconds
       else item.maxRunSeconds=maxRunSeconds

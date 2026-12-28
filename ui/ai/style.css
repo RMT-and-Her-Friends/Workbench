@@ -253,6 +253,9 @@ article + article {margin-top: 28px}
 .bubble {border-radius: 20px; max-width: 85%; padding: 10px 18px; background: #323437; white-space: pre-wrap}
 .source {display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 600; margin-bottom: 8px}
 .source svg {width: 22px; height: 22px}
+.interrupted-answer {margin: .75em 0; color: var(--muted)}
+.interrupted-answer summary {cursor: pointer}
+.interrupted-answer pre {white-space: pre-wrap; overflow-wrap: anywhere; font: inherit}
 .answer {color: #e5e6e8}
 .answer :is(p,ol,ul,blockquote) {margin: .65em 0}
 .answer > :first-child {margin-top: 0}
@@ -297,6 +300,20 @@ dialog {
 .session-picture h2 {margin-right:auto}
 .session-picture img {display:block;width:100%;max-height:calc(90vh - 150px);object-fit:contain;background:#17181a}
 .session-picture img[hidden] {display:none}
+.security {width:min(740px,94vw);max-height:90vh;overflow:auto}
+.security nav,.access-buttons {display:flex;flex-wrap:wrap;gap:5px;margin:12px 0}
+.security button {font-size:13px;height:30px;padding-inline:10px;background:var(--field)}
+.security button[aria-pressed=true],.security button:hover {color:var(--accent);background:#8bdbbf15}
+.security .access-list {overflow:auto;max-height:50vh;margin-top:12px}
+.security section {border-top:1px solid var(--line);padding:12px 4px;overflow-wrap:anywhere;font-size:14px}
+.security section p,.security .access-buttons {margin:6px 0}
+.security .access-error {color:#f5b29c}
+.security .access-control {display:flex;gap:6px;align-items:center;padding:5px 0}
+.security label.access-control {padding-left:15px;color:var(--soft)}
+.security .access-control bdi {margin-right:auto;overflow-wrap:anywhere}
+.security select {background:var(--panel);color:var(--text);border:1px solid var(--line);padding:4px;border-radius:6px}
+.security select:disabled {opacity:.5}
+#settings [data-role=security] {margin-left:auto;color:var(--accent)}
 dialog::backdrop {background: #08090a8a}
 dialog h2 {margin: 0; font-weight: 600; font-size: 19px}
 dialog p {margin: 6px 0 16px; color: var(--soft); font-size: 13px; overflow-wrap: anywhere}

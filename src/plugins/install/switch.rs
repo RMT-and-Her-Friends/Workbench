@@ -16,6 +16,10 @@ pub(super) struct Area {
 
 #[derive(serde::Serialize, Deserialize)]
 pub(super) struct Receipt {
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub previous_source: String,
     pub name: String,
     pub folder: String,
     pub revision: String,

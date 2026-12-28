@@ -27,15 +27,15 @@ async function permissions({ home, service, start, wait, ui, click, configure, s
     await click('macro-run')
     const status = element(role('macro-status')) + '.dataset.state'
     const log = element('.mc-log') + '.textContent'
-    const asked = await wait(visible(element(role('macro-deny'))) + ' ? "prompt" : ' +
+    const asked = await wait(visible(element(role(baseline?'macro-deny':'trust-scope'))) + ' ? "prompt" : ' +
       '(' + status + ' === "success" && "success")')
     if (asked === 'prompt') {
-      const prompt = await ui(element('.mc-prompt') + '.innerText')
+      const prompt = await ui(element(baseline?'.mc-prompt':'.ai-review') + '.innerText')
       assert.match(prompt, /read_file/)
       assert.ok(prompt.includes(b), prompt)
-      await click(deny ? 'macro-deny' : 'macro-once')
+      await click(baseline?(deny?'macro-deny':'macro-once'):(deny?'.ai-review[open] footer button:first-child':'trust-scope'))
     }
-    await wait(status + ' === "' + (deny ? 'error' : 'success') + '"')
+    await wait(status + ' === "' + (deny ? baseline?'error':'stopped' : 'success') + '"')
     assert.equal((await ui(log)).includes('合成样本乙'), !deny)
     return asked
   }
@@ -58,7 +58,7 @@ async function permissions({ home, service, start, wait, ui, click, configure, s
   const result = server.requests[1].messages.find(m => m.role === 'tool')
   assert.match(result.content, /合成样本甲/)
   assert.doesNotMatch(JSON.stringify(server.requests), /合成样本乙/)
-  assert.deepEqual([after, restarted], baseline ? ['success', 'success'] : ['prompt', 'prompt'],
+  assert.deepEqual([after, restarted], baseline ? ['success', 'success'] : ['prompt', 'success'],
     '03 macro permission immediately after chat grant and after restart')
 }
 

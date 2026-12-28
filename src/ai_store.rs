@@ -361,7 +361,7 @@ fn valid_message(message: &Value) -> bool {
             fields.keys().all(|k| {
                 matches!(
                     k.as_str(),
-                    "role" | "content" | "model" | "error" | "status" | "steps"
+                    "role" | "content" | "model" | "error" | "status" | "steps" | "interrupted"
                 )
             }) && fields
                 .get("model")
@@ -369,6 +369,14 @@ fn valid_message(message: &Value) -> bool {
                 && fields
                     .get("error")
                     .is_none_or(|e| e.as_str().is_some_and(|s| s.len() <= NOTICE_LIMIT))
+                && fields.get("interrupted").is_none_or(|old| {
+                    message["status"] == "done"
+                        && old["role"] == "assistant"
+                        && old["status"] != "done"
+                        && old.get("steps").is_none()
+                        && old.get("interrupted").is_none()
+                        && valid_message(old)
+                })
                 && fields.get("steps").is_none_or(valid_steps)
                 && fields.get("status").is_none_or(|s| {
                     matches!(s.as_str(), Some("streaming" | "stopped" | "error" | "done"))

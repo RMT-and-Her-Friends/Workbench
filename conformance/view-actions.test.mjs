@@ -15,6 +15,13 @@ function setup(ask,overrides={}){
   return {...viewActions(view,stop,send,ask),stop,calls}
 }
 
+test('ordinary manual views use a host ticket without a second confirmation',async()=>{
+  const job=setup(()=>assert.fail('unexpected prompt'),{'views.prepare':()=>({ticket:'b',confirm:false})})
+  assert.equal(await job.execute(input),'result')
+  assert.deepEqual(job.calls.map(([method])=>method),['views.prepare','views.run'])
+  assert.deepEqual(job.calls[1][1],{ticket:'b'})
+})
+
 test('only the ticket is executed after the user reviews the host snapshot',async()=>{
   const job=setup(info=>{
     assert.deepEqual(info.args,{value:'frozen'})
@@ -24,7 +31,7 @@ test('only the ticket is executed after the user reviews the host snapshot',asyn
   assert.equal(await job.execute(input),'result')
   assert.deepEqual(job.calls,[
     ['views.prepare',{...input,plugin:'demo',stamp:'v1',view:'page'}],
-    ['views.run',{ticket:'a'}]
+    ['views.run',{ticket:'a',confirmed:true}]
   ])
   assert.ok(job.stop.hidden)
 })

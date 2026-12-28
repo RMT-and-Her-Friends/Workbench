@@ -120,7 +120,7 @@ public static class FixtureWindow {
 function inputReceiver() {
   const exe=path.join(temp,'RmtInputReceiver.exe')
   const compiler=path.join(process.env.SystemRoot,'Microsoft.NET','Framework64','v4.0.30319','csc.exe')
-  execFileSync(compiler,['/nologo','/target:winexe','/out:'+exe,path.join(root,'conformance','InputReceiver.cs')],
+  execFileSync(compiler,['/nologo','/target:winexe','/out:'+exe,path.join(root,'conformance','InputReceiver.cs'),path.join(root,'conformance','SandboxFocus.cs')],
     {windowsHide:true,timeout:15000})
   fixture=spawn(exe,[title],{stdio:['ignore','pipe','pipe']})
   observeReceiver()

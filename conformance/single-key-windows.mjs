@@ -13,7 +13,9 @@ import {getTargets,launch,root,setValue,sleep,until} from './windows.mjs'
 const temp=await mkdtemp(path.join(os.tmpdir(),'rmt-single-key-'))
 const home=path.join(temp,'profile'),port=9388
 const sender=path.join(temp,'SendQ.exe'),fixture=path.join(temp,'InputReceiver.exe')
-const title='RMT Single Key '+randomUUID()
+// Some browser captions include a zero-width space. The title must remain
+// valid for foreground binding even when it needs escaping in the preview.
+const title='RMT Single\u200b Key '+randomUUID()
 const messages=[]
 let app,receiver
 const ui=expr=>app.main.eval(expr)
@@ -87,7 +89,7 @@ class SendQ {
 }`)
   const compile=(...args)=>execFileSync(compiler,['/nologo','/platform:x64',...args],{windowsHide:true,timeout:15000})
   compile('/out:'+sender,source)
-  compile('/target:winexe','/out:'+fixture,path.join(root,'conformance','InputReceiver.cs'))
+  compile('/target:winexe','/out:'+fixture,path.join(root,'conformance','InputReceiver.cs'),path.join(root,'conformance','SandboxFocus.cs'))
 }
 
 async function edit(){
@@ -96,6 +98,9 @@ async function edit(){
   await click('press_key','[data-macro-tool=press_key]')
   const param=name=>'[data-action=press_key] [data-param='+name+']'
   await setValue(app.main,param('key'),'A')
+  for(const [field,value] of Object.entries({count:3,hold_ms:20,interval_ms:100})){
+    await setValue(app.main,param(field),String(value))
+  }
   const target=el(param('window_id')),warning=el('[data-action=press_key] .mc-warning')
   for(const mode of ['foreground','background','foreground']){
     assert.equal(await setValue(app.main,param('mode'),mode),mode)
@@ -147,6 +152,9 @@ try {
   assert.equal(macro.triggers[0].key,'Q')
   assert.equal(macro.triggers[0].enabled,true)
   assert.equal(macro.steps[0].args.key,'A')
+  assert.equal(macro.steps[0].args.count,3)
+  assert.equal(macro.steps[0].args.hold_ms,20)
+  assert.equal(macro.steps[0].args.interval_ms,100)
   assert.equal(macro.steps[0].args.mode,'foreground')
   assert.ok(!Object.hasOwn(macro.steps[0].args,'window_id'))
   await wait(el('[data-macro-id="'+macro.id+'"]')+'?.dataset.triggerState==="ready"')
@@ -156,9 +164,10 @@ try {
   assert.ok(!messages.includes('KEY A'))
   probe('send')
   await wait(el(role('macro-status'))+'.dataset.state==="success"')
-  await until('A received by foreground fixture',()=>messages.includes('KEY A'))
-  assert.equal(messages.filter(line=>line==='KEY A').length,1)
-  console.log('PASS registered Q triggered foreground A with only press_key approved')
+  const presses=()=>messages.filter(line=>line==='KEY A').length
+  await until('three A presses received by foreground fixture',()=>presses()>=3)
+  assert.equal(presses(),3)
+  console.log('PASS registered Q triggered three A presses with a zero-width space in the foreground title')
   await click('macro-pause')
   await wait(el('[data-macro-id="'+macro.id+'"]')+'?.dataset.triggerState==="paused"')
   probe('released')

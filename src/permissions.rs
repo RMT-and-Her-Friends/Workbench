@@ -282,6 +282,7 @@ pub struct Access {
     pub revision: u64,
     pub blocked: bool,
     pub ask: bool,
+    pub strict: bool,
     mode: Option<Mode>,
     legacy: bool,
 }
@@ -290,6 +291,7 @@ impl Access {
         spec["policy"] = self.mode.map_or(json!("inherit"), |m| json!(m));
         spec["blocked"] = json!(self.blocked);
         spec["approval"] = json!(self.ask);
+        spec["strict"] = json!(self.strict);
     }
 }
 
@@ -423,6 +425,7 @@ impl Book {
         Access {
             revision,
             ask,
+            strict: ask && matches!(mode.unwrap_or(default), Mode::Prompt | Mode::Writes),
             blocked,
             mode,
             legacy,

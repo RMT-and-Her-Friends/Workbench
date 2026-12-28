@@ -1,6 +1,6 @@
 //! A signed UI is served as a single in-memory snapshot. A package becomes
 //! selectable only after its complete file has been published atomically.
-mod release;
+pub(crate) mod release;
 #[cfg(test)]
 mod tests;
 

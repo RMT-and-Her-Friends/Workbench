@@ -58,6 +58,10 @@ public sealed class FixtureWindow : Form {
         ShowWindow(Handle,5);
         Activate();
       }
+      if (Environment.GetEnvironmentVariable("RMT_SANDBOX_FOCUS")=="1" && Environment.UserName=="WDAGUtilityAccount") {
+        TopMost=true;
+        SandboxFocus.Activate(Handle);
+      }
       Console.WriteLine("READY " + (foregroundOnly ? IsWindowVisible(Handle) : Visible));
     };
     var timeout = DateTime.UtcNow.AddMinutes(2);

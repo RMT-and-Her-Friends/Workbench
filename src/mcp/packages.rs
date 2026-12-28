@@ -35,6 +35,12 @@ impl Registry {
         };
         for plugin in &mut plugins {
             let name = plugin["name"].as_str().unwrap_or_default();
+            plugin["origin"] = json!(if plugin["bundled"] == true {
+                "bundled"
+            } else {
+                install::origin(&self.root, &self.bundled, name)
+            });
+            let name = plugin["name"].as_str().unwrap_or_default();
             let previous = install::previous(&self.root, &self.bundled, name);
             plugin["previousVersion"] = json!(previous);
         }
@@ -65,6 +71,27 @@ impl Registry {
         stamp: &str,
         package: Option<(&[u8], bool, &Value)>,
     ) -> Result<Value, String> {
+        self.modify(name, stamp, package, false, false)
+    }
+    pub(crate) fn uninstall(&self, name: &str, stamp: &str) -> Result<Value, String> {
+        self.modify(name, stamp, None, true, false)
+    }
+    pub(crate) fn community(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        info: &Value,
+    ) -> Result<Value, String> {
+        self.modify(name, "", Some((bytes, false, info)), false, true)
+    }
+    fn modify(
+        &self,
+        name: &str,
+        stamp: &str,
+        package: Option<(&[u8], bool, &Value)>,
+        remove: bool,
+        community: bool,
+    ) -> Result<Value, String> {
         let mut retired = self
             .loading
             .try_lock()
@@ -92,6 +119,10 @@ impl Registry {
             return Err("工作台正在关闭。".into());
         }
         let result = match package {
+            None if remove => install::uninstall(&self.root, &self.bundled, name, stamp)?,
+            Some((bytes, false, report)) if community => {
+                install::install_from(&self.root, &self.bundled, bytes, false, report, true)?
+            }
             Some((bytes, signed, report)) => {
                 install::install(&self.root, &self.bundled, bytes, signed, report)?
             }

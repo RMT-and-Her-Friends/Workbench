@@ -155,7 +155,7 @@ pub struct Engine {
     parameters: Option<Value>,
     nodes: Vec<Node>,
     children: calls::Children,
-    entries: Arc<[Entry]>,
+    pub(crate) entries: Arc<[Entry]>,
     list: Option<usize>,
     repair: Option<Arc<Repair>>,
 }

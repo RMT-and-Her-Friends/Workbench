@@ -10,7 +10,6 @@ test('legacy daily and mode changes keep fixed arguments without stale rules',()
   const t = structuredClone(daily)
   assert.equal(calendarIssue(t),'')
   assert.equal(calendarName(t),'每天 09:00')
-  assert.equal(calendarPreview(t,now),'下次计划 · 2027-01-04 09:00')
   setRepeat(t,'weekly',now)
   assert.deepEqual(t.weekdays,[7])
   t.startDate = '2027-01-20'
@@ -18,28 +17,21 @@ test('legacy daily and mode changes keep fixed arguments without stale rules',()
   setRepeat(t,'monthly',now)
   assert.equal(t.weekdays,undefined)
   assert.equal(t.day,3)
-  assert.match(calendarPreview(t,now),/没有后续计划/)
   setRepeat(t,'once',now)
   assert.deepEqual(t,{...daily,kind:'schedule',repeat:'once',date:'2027-01-20'})
-  assert.equal(calendarPreview(t,now),'下次计划 · 2027-01-20 09:00')
   setRepeat(t,'daily',now)
   assert.deepEqual(t,{...daily,kind:'schedule',repeat:'daily'})
 })
 
-test('multi-weekday preview respects local time and inclusive bounds',()=>{
+test('weekly labels include the local time and bounds',()=>{
   const t = {...daily,kind:'schedule',repeat:'weekly',weekdays:[1,7],endDate:'2027-01-04'}
   assert.equal(calendarName(t),'每周一、周日 09:00 · 至 2027-01-04')
-  assert.equal(calendarPreview(t,now),'下次计划 · 2027-01-04 09:00')
-  assert.match(calendarPreview({...t,endDate:'2027-01-03'},now),/没有后续计划/)
-  assert.equal(calendarPreview({...t,time:'09:01'},now),'下次计划 · 2027-01-03 09:01')
 })
 
-test('month-end differs from an unavailable fixed day and handles leap years',()=>{
-  const t = {...daily,kind:'schedule',repeat:'monthly',day:31}
-  const april = new Date(2027,2,31,12,0)
-  assert.equal(calendarPreview(t,april),'下次计划 · 2027-05-31 09:00')
-  assert.equal(calendarPreview({...t,day:'last'},april),'下次计划 · 2027-04-30 09:00')
-  assert.equal(calendarPreview({...t,day:'last',startDate:'2028-02-01'},now),'下次计划 · 2028-02-29 09:00')
+test('host preview distinguishes empty, ended and scheduled',()=>{
+  assert.match(calendarPreview({empty:true}),/没有匹配日期/)
+  assert.match(calendarPreview({empty:false,next:null}),/已结束/)
+  assert.equal(calendarPreview({next:'2028-02-29 09:00'}),'下次计划 · 2028-02-29 09:00')
 })
 
 test('invalid dates and rules cannot silently broaden a schedule',()=>{

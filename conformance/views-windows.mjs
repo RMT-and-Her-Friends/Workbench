@@ -41,10 +41,12 @@ function call(method,params={},publish=false){
 async function execute(section,text,approve=true){
   await setValue(app.main,section+' [data-field=text]',text)
   await click(section+' '+role('widget-run'))
-  await wait(shown('.ext-approval[open]'))
-  assert.equal(await ui(q('.ext-approval dd')+'.textContent'),plugin)
-  assert.deepEqual(JSON.parse(await ui(q('.ext-approval pre')+'.textContent')),{text})
-  await button(approve?'extension-allow':'extension-deny')
+  if(!approve){
+    await wait(shown('.ext-approval[open]'))
+    assert.equal(await ui(q('.ext-approval dd')+'.textContent'),plugin)
+    assert.deepEqual(JSON.parse(await ui(q('.ext-approval pre')+'.textContent')),{text})
+    await button('extension-deny')
+  }else assert.ok(!await ui(shown('.ext-approval[open]')))
   await wait(q(section+' '+role('widget-status'))+'.dataset.kind!=="running"')
   const result=await ui(q(section+' '+role('widget-status'))+'.dataset.kind')
   assert.equal(result,approve?'success':'error',await ui(q(section)+'.innerText'))
@@ -65,9 +67,9 @@ try{
   const picker=await app.main.send('DOM.querySelector',{nodeId:dom.result.root.nodeId,selector:role('updates-file')})
   const upload=await app.main.send('DOM.setFileInputFiles',{nodeId:picker.result.nodeId,files:[archive]})
   assert.ok(!upload.error)
+  await button('updates-trust')
   await button('updates-confirm')
-  await click('.update-row[data-plugin="'+plugin+'"] '+role('updates-enable'))
-  await button('updates-confirm')
+  await wait(shown('.update-row[data-plugin="'+plugin+'"] '+role('updates-disable')))
   await button('updates-close')
   const catalog=await call('ai.refresh',{},true)
   const stamp=catalog.plugins.find(p=>p.name===plugin).stamp
@@ -82,8 +84,11 @@ try{
   await wait(shown(stat))
   assert.ok(!await ui(shown('main')))
   const input='A\nB\nA'
+  const viewPolicy=mode=>call('ai.policy',{plugin,stamp,source:'view',mode,tool:spec.policyKey,definition:spec.definition},true)
+  await viewPolicy('prompt')
   await execute(stat,input,false)
   assert.equal(await ui(q(stat+' '+role('widget-result'))+'.textContent'),'')
+  await viewPolicy('inherit')
   await execute(stat,input)
   assert.ok(await ui(q(stat+' dt')+'.parentElement.innerText.includes("lines")'))
   assert.equal(await ui('[...document.querySelectorAll("#extension-page dt")].find(e=>e.textContent==="lines").nextElementSibling.textContent'),'3')
@@ -129,13 +134,14 @@ try{
   // The ticket belongs to this exact definition and policy. No automatic retry
   // if the host revokes it while the user is reviewing the modal.
   const args={text:'核对权限'}
+  await viewPolicy('prompt')
   const ticket=await call('views.prepare',{plugin,stamp,view:'overview',block:0,definition:spec.definition,args})
   await setValue(app.main,stat+' textarea',input)
   await click(stat+' '+role('widget-run'))
   await wait(shown('.ext-approval'))
   await call('ai.policy',{plugin,stamp,source:'global',mode:'deny'},true)
   await wait('!'+q('.ext-approval'))
-  await assert.rejects(call('views.run',{ticket:ticket.ticket}))
+  await assert.rejects(call('views.run',{ticket:ticket.ticket,confirmed:true}))
   await wait(shown(stat+' [data-kind=unavailable]'))
   await call('ai.policy',{plugin,stamp,source:'global',mode:'inherit'},true)
   await wait(shown(stat+' textarea'))

@@ -9,6 +9,7 @@ import {backgroundVariant} from './playback.js'
 
 const record=(op,params)=>request('macro.record',{op,...params})
 let closeSession,guardExit
+export const recordingActive=()=>Boolean(closeSession||guardExit)
 export const discardRecording=()=>closeSession?.()
 export const guardRecordingExit=resume=>guardExit?.(resume)
 window.addEventListener('pagehide',discardRecording)

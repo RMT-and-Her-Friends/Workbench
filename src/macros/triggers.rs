@@ -65,6 +65,26 @@ pub(super) struct Binding {
     source: Source,
 }
 
+const NO_DATE: &str = "限定范围内没有匹配日期，请修改日期或停用此规则。";
+
+pub(super) fn check_dates(old: &Value, bindings: &[Binding]) -> Result<(), String> {
+    if bindings.iter().any(empty_calendar) {
+        let previous = self::bindings(old)?;
+        if bindings
+            .iter()
+            .filter(|b| empty_calendar(b))
+            .any(|b| !previous.contains(b))
+        {
+            return Err(NO_DATE.into());
+        }
+    }
+    Ok(())
+}
+
+fn empty_calendar(b: &Binding) -> bool {
+    matches!(&b.source, Source::Calendar(plan) if plan.empty())
+}
+
 pub(super) fn bindings(lib: &Value) -> Result<Vec<Binding>, String> {
     let mut result = vec![];
     let mut ids = HashSet::new();
@@ -174,6 +194,7 @@ pub(super) fn runtime_limit(rule: &Value) -> Result<Option<u64>, String> {
 }
 
 struct Watch {
+    permitted: std::collections::BTreeSet<String>,
     gesture: Gesture,
     planned: Option<u64>,
     monitor: Monitor,
@@ -187,6 +208,7 @@ struct Watch {
 impl Watch {
     fn new(binding: Binding) -> Self {
         let mut watch = Self {
+            permitted: Default::default(),
             gesture: Gesture::default(),
             planned: None,
             monitor: Monitor::default(),
@@ -236,12 +258,17 @@ impl Watch {
         let Source::Monitor { node, probe, .. } = &self.binding.source else {
             return Err(INVALID.into());
         };
-        Detector::new(
-            node,
-            registry.monitor_entries(node, &mut self.monitor),
-            *probe,
-            self.baseline.as_ref(),
-        )
+        let mut entries = registry.monitor_entries(node, &mut self.monitor);
+        entries.retain_mut(|e| {
+            if e.spec["strict"] == true
+                || !self.permitted.contains(&super::access::identity(&e.spec))
+            {
+                return false;
+            }
+            e.spec["approval"] = json!(false);
+            true
+        });
+        Detector::new(node, entries, *probe, self.baseline.as_ref())
     }
 
     fn service(&self) -> Option<(&str, &str)> {
@@ -342,6 +369,8 @@ struct Offer {
 
 #[derive(Default)]
 pub(super) struct Scheduler {
+    denied: HashMap<String, String>,
+    grants: HashMap<String, std::collections::BTreeSet<String>>,
     pub(super) stops: Stops,
     listener: Option<Emergency>,
     keys: Hotkeys,
@@ -405,6 +434,23 @@ impl Scheduler {
         self.emergency
     }
 
+    pub(super) fn restrict(
+        &mut self,
+        bindings: &mut Vec<Binding>,
+        errors: HashMap<String, String>,
+        grants: HashMap<String, std::collections::BTreeSet<String>>,
+    ) {
+        self.denied.clear();
+        bindings.retain(|b| {
+            if let Some(reason) = errors.get(&b.owner) {
+                self.denied.insert(b.id.clone(), reason.clone());
+                return false;
+            }
+            true
+        });
+        self.grants = grants;
+    }
+
     pub fn configure(&mut self, bindings: Vec<Binding>, running: bool) {
         let paused = self.paused();
         self.offers.clear();
@@ -420,11 +466,15 @@ impl Scheduler {
             }
         }
         for binding in bindings {
-            let old = previous.iter().position(|w| w.binding == binding);
-            let watch = match old {
+            let permitted = self.grants.get(&binding.owner).cloned().unwrap_or_default();
+            let old = previous
+                .iter()
+                .position(|w| w.binding == binding && w.permitted == permitted);
+            let mut watch = match old {
                 Some(i) if !paused => previous.swap_remove(i),
                 _ => Watch::new(binding),
             };
+            watch.permitted = permitted;
             self.watches.push(watch);
         }
         self.refresh_shortcuts(true);
@@ -438,7 +488,7 @@ impl Scheduler {
                 s.cancel.store(true, Ordering::Release);
             }
         }
-        if self.watches.is_empty() {
+        if self.watches.is_empty() && self.denied.is_empty() {
             self.user_paused = false;
         }
         self.arm(running);
@@ -515,12 +565,35 @@ impl Scheduler {
         self.arm(runs.running());
     }
 
+    pub fn preview(&self, t: &Value) -> Result<Value, String> {
+        let plan = Calendar::parse(t).ok_or(INVALID)?;
+        let seen = self
+            .watches
+            .iter()
+            .find(|w| {
+                t["id"] == w.binding.id
+                    && matches!(&w.binding.source, Source::Calendar(old) if *old == plan)
+            })
+            .and_then(|w| w.observed)
+            .max(local_minute());
+        Ok(json!({"empty":plan.empty(),"next":plan.next(seen)}))
+    }
+
     pub fn status(&self) -> Value {
-        let mut errors = json!({});
+        let mut errors = json!(self.denied);
         let mut pending = vec![];
         let mut expired = vec![];
+        let mut next = json!({});
         for w in &self.watches {
-            if w.expired() {
+            if let Source::Calendar(plan) = &w.binding.source
+                && let Some(time) = plan.next(w.observed)
+            {
+                next[&w.binding.id] = json!(time);
+            }
+            if empty_calendar(&w.binding) {
+                errors[&w.binding.id] = json!(NO_DATE);
+                expired.push(&w.binding.id);
+            } else if w.expired() {
                 expired.push(&w.binding.id);
             } else if let Some(message) = &w.error {
                 errors[&w.binding.id] = json!(message);
@@ -528,7 +601,7 @@ impl Scheduler {
                 pending.push(&w.binding.id);
             }
         }
-        json!({"paused":self.paused(),"emergency":self.emergency,"errors":errors,"pending":pending,"expired":expired})
+        json!({"paused":self.paused(),"emergency":self.emergency,"errors":errors,"pending":pending,"expired":expired,"next":next})
     }
 
     fn accept(&mut self, id: &str, owner: &str) -> Option<Offer> {
@@ -682,7 +755,8 @@ impl Scheduler {
                 continue;
             }
             let fire = watch.due(now, local, pressed);
-            changed |= watch.expired();
+            changed |=
+                watch.expired() || (fire && matches!(watch.binding.source, Source::Calendar(_)));
             let at = if fire {
                 now
             } else if let Some((_, at)) = edges.iter().find(|(index, _)| *index == i) {
@@ -1102,6 +1176,18 @@ mod tests {
         assert!(!timer.due(now - Duration::from_millis(1), None, &[]));
         assert!(timer.due(now + Duration::from_secs(17), None, &[]));
         assert!(!timer.due(now + Duration::from_secs(18), None, &[]));
+    }
+
+    #[test]
+    fn impossible_calendar_can_be_loaded_but_not_newly_armed() {
+        let mut lib = json!({"items":[{"kind":"macro","id":"a","triggers":[{"id":"t","kind":"schedule","enabled":true,
+          "repeat":"monthly","day":31,"time":"09:00","startDate":"2028-02-01","endDate":"2028-02-28"}]}]});
+        let original = bindings(&lib).unwrap();
+        assert!(check_dates(&lib, &original).is_ok());
+        assert!(check_dates(&json!({"items":[]}), &original).is_err());
+        lib["items"][0]["triggers"][0]["enabled"] = json!(false);
+        assert!(check_dates(&lib, &original).is_err());
+        assert!(check_dates(&lib, &bindings(&lib).unwrap()).is_ok());
     }
 
     #[test]

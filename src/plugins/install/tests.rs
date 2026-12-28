@@ -363,6 +363,19 @@ fn reserved_names_require_signature_and_tampered_backups_are_rejected() {
 }
 
 #[test]
+fn trust_covers_the_installed_script_even_when_the_manifest_does_not_change() {
+    let f = Fixture::new();
+    let result = f.install(&community("1.0.0", "one"), false).unwrap();
+    let plugin = f.plugin();
+    assert_eq!(result["stamp"], plugin.stamp);
+    f.toggle(true);
+    assert!(f.plugin().enabled);
+    fs::write(plugin.root.join("bin/tool"), b"two").unwrap();
+    assert!(!f.plugin().enabled);
+    assert_ne!(f.plugin().stamp, result["stamp"]);
+}
+
+#[test]
 fn bad_packages_do_not_replace_existing_files() {
     let f = Fixture::new();
     f.install(&community("1.0.0", "one"), false).unwrap();
@@ -480,6 +493,8 @@ fn finishing_a_swapped_update_retires_only_the_verified_old_backup() {
         let incoming = stage.join("demo");
         package.unpack(Some(&incoming)).unwrap();
         let next = Receipt {
+            source: String::new(),
+            previous_source: String::new(),
             name: "demo".into(),
             folder: "demo".into(),
             revision: storage::unique(),

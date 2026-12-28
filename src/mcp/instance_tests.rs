@@ -431,6 +431,9 @@ fn presentation_update_preserves_macro_binding_but_not_tool_approval() {
             "policy",
             "blocked",
             "argumentKiB",
+            "sourceStamp",
+            "strict",
+            "ordinaryView",
         ] {
             raw.as_object_mut().unwrap().remove(key);
         }

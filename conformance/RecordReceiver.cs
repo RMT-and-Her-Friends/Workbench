@@ -141,6 +141,10 @@ static class RecordReceiver {
     other.PreviewKeyDown+=(s,e)=>{if(e.Key==System.Windows.Input.Key.F8)Console.WriteLine("F8 B");};
     w.ContentRendered+=delegate{
       hwnd=new WindowInteropHelper(w).Handle;
+      if (Environment.GetEnvironmentVariable("RMT_SANDBOX_FOCUS")=="1" && Environment.UserName=="WDAGUtilityAccount") {
+        w.Topmost=true;
+        SandboxFocus.Activate(hwnd);
+      }
       Console.WriteLine("READY");
       new Thread(new ThreadStart(delegate {
         string command;

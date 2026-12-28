@@ -1,5 +1,6 @@
 //! Only the workbench UI can submit an update. Nothing here is an MCP tool.
 //! A single worker owns a bounded upload and the exact bytes reviewed by the user.
+mod online;
 use crate::{
     frontend::{self, Frontend},
     mcp::Registry,
@@ -92,6 +93,7 @@ impl Interface {
 }
 
 struct Upload {
+    online: Option<rmt_workbench::distribution::Item>,
     ticket: String,
     epoch: String,
     kind: String,
@@ -113,6 +115,7 @@ impl Upload {
             .filter(|v| *v > 0 && *v <= max as u64)
             .ok_or("文件为空或超出安装包大小限制。")?;
         Ok(Self {
+            online: None,
             ticket: rmt_workbench::token().map_err(|_| "无法创建预览。")?,
             epoch: epoch.into(),
             kind: kind.into(),
@@ -157,6 +160,7 @@ pub(crate) struct Service {
     ui: Arc<Mutex<Interface>>,
     registry: Arc<Registry>,
     upload: Option<Upload>,
+    online: online::Online,
 }
 impl Service {
     pub(crate) fn new(home: PathBuf, ui: Arc<Mutex<Interface>>, registry: Arc<Registry>) -> Self {
@@ -165,7 +169,11 @@ impl Service {
             ui,
             registry,
             upload: None,
+            online: online::Online::default(),
         }
+    }
+    pub(crate) fn restart_slot(&self) -> Restart {
+        self.online.restart.clone()
     }
     pub(crate) fn expire(&mut self) {
         if self
@@ -182,7 +190,20 @@ impl Service {
             "updates.ready" | "updates.handshake" => {
                 let mut ui = self.ui.lock().unwrap();
                 check_handshake(ui.page.api(), method, p)?;
-                return ui.ready(&self.home);
+                let status = ui.ready(&self.home)?;
+                acknowledge();
+                return Ok(status);
+            }
+            "updates.settings" => return self.settings(p),
+            "updates.check" => return self.check(p),
+            "updates.download" => return self.download(epoch, p),
+            "updates.progress" => return self.progress(epoch, p),
+            "updates.prepare" => return self.prepare(epoch, p),
+            "updates.uninstall" => {
+                return self.registry.uninstall(
+                    p["name"].as_str().ok_or(INVALID)?,
+                    p["stamp"].as_str().ok_or(INVALID)?,
+                );
             }
             "updates.status" => {
                 let ui = self.ui.lock().unwrap().status();
@@ -225,6 +246,26 @@ impl Service {
                     let (bytes, signed) = upload.plugin()?;
                     self.registry.inspect_plugin(bytes, signed)?
                 };
+                if let Some(item) = &upload.online {
+                    if info["version"] != item.version {
+                        return Err(INVALID.into());
+                    }
+                    if upload.kind == "plugin" {
+                        if info["name"] != item.name
+                            || info["signed"] != (item.origin != "community")
+                        {
+                            return Err("下载包与签名目录中的插件身份不符。".into());
+                        }
+                        if let Some(v) = info["installedVersion"].as_str()
+                            && !rmt_workbench::distribution::newer(&item.version, v)
+                        {
+                            return Err("已安装相同或更高版本。".into());
+                        }
+                        if let Some(runtime) = info["runtimeRequirement"].as_object() {
+                            crate::plugins::online_requirements(&json!({"runtime":runtime}))?;
+                        }
+                    }
+                }
                 upload.preview = Some(info.clone());
                 upload.touched = Instant::now();
                 Ok(info)
@@ -237,12 +278,76 @@ impl Service {
                 }
                 let (bytes, signed) = upload.plugin()?;
                 let name = info["name"].as_str().ok_or(INVALID)?;
+                if upload.online.is_some() && !signed {
+                    return self.registry.community(name, bytes, info);
+                }
                 self.registry
                     .change_package(name, "", Some((bytes, signed, info)))
             }
             _ => Err(INVALID.into()),
         }
     }
+}
+
+pub(crate) type Restart = Arc<Mutex<Option<(String, String, String)>>>;
+fn program() -> Result<PathBuf, String> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| dunce::canonicalize(p.parent()?).ok())
+        .ok_or(INVALID.into())
+}
+fn last_result() -> Option<String> {
+    let path = program().ok()?.join(".rmt-update-result");
+    String::from_utf8(rmt_workbench::storage::read(&path, 2048).ok()?).ok()
+}
+fn acknowledge() {
+    let Some(token) = std::env::args()
+        .nth(1)
+        .and_then(|v| v.strip_prefix("--updated=").map(str::to_owned))
+    else {
+        return;
+    };
+    if token.len() == 32
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        && let Ok(dir) = program()
+    {
+        let job = dir.join(format!(".rmt-update-{token}"));
+        if dunce::canonicalize(&job).as_ref().ok() == Some(&job) {
+            let _ = rmt_workbench::storage::write(
+                &job.join("ready"),
+                format!("{}:{}", std::process::id(), env!("CARGO_PKG_VERSION")).as_bytes(),
+            );
+        }
+    }
+}
+pub(crate) fn restart(slot: &Restart, epoch: &str, p: &Value) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    static LEASE: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+    let mut guard = slot.lock().unwrap();
+    let (_, ticket, channel) = guard
+        .as_ref()
+        .filter(|(e, t, _)| e == epoch && p["ticket"] == *t && p["confirmed"] == true)
+        .ok_or(EXPIRED)?;
+    let job = program()?.join(format!(".rmt-update-{ticket}"));
+    if dunce::canonicalize(&job).as_ref().ok() != Some(&job) {
+        return Err(INVALID.into());
+    }
+    let lock = std::fs::File::create_new(job.join("lease")).map_err(|_| INVALID)?;
+    lock.try_lock().map_err(|_| INVALID)?;
+    Command::new(job.join("rmt-updater.exe"))
+        .arg(channel)
+        .current_dir(&job)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "无法启动更新程序。")?;
+    // Windows releases the lock on process exit, after the tray and host shut down.
+    let _ = LEASE.set(lock);
+    guard.take();
+    Ok(())
 }
 
 #[cfg(test)]

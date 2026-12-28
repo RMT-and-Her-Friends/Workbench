@@ -26,6 +26,7 @@ const HISTORY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RUNNING: usize = 32;
 
 struct Active {
+    permit: super::access::Permit,
     approval: Arc<Approval>,
     control: Arc<RunControl>,
     // A detached edge starts a new cancellation tree. Keep all ancestors so
@@ -134,6 +135,16 @@ pub(super) struct Pool {
 }
 
 impl Pool {
+    pub(super) fn revoke(&self, id: &str, auto: bool) {
+        for task in self
+            .lock()
+            .active
+            .values()
+            .filter(|t| t.permit.matches(id, auto))
+        {
+            task.control.stop();
+        }
+    }
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -303,6 +314,7 @@ impl Pool {
 }
 
 struct Program {
+    permit: super::access::Permit,
     library: Arc<Value>,
     entries: Box<dyn Fn() -> Vec<Entry> + Send + Sync>,
     shared: Arc<Shared>,
@@ -336,15 +348,33 @@ impl Context {
     pub(super) fn root(
         pool: Arc<Pool>,
         library: Arc<Value>,
-        registry: Arc<Registry>,
+        (registry, permit): (Arc<Registry>, super::access::Permit),
         engine: &Engine,
         emit: Emit,
         id: &str,
         macro_id: &str,
     ) -> Result<Self, String> {
+        // Rebind sessions, but never acquire a new definition, plugin
+        // instance or policy revision on an asynchronous edge.
+        let allowed = engine.entries.clone();
         let program = Arc::new(Program {
+            permit,
             library,
-            entries: Box::new(move || registry.macro_entries()),
+            entries: Box::new(move || {
+                let mut current = registry.macro_entries();
+                current.retain_mut(|e| {
+                    let Some(old) = allowed.iter().find(|a| {
+                        a.spec["grantId"] == e.spec["grantId"]
+                            && super::access::identity(&a.spec) == super::access::identity(&e.spec)
+                    }) else {
+                        return false;
+                    };
+                    e.spec["approval"] = old.spec["approval"].clone();
+                    e.spec["strict"] = old.spec["strict"].clone();
+                    true
+                });
+                current
+            }),
             shared: engine.shared.clone(),
             emit,
         });
@@ -408,6 +438,7 @@ impl Context {
             state.active.insert(
                 id.clone(),
                 Active {
+                    permit: self.program.permit.clone(),
                     approval: engine.approval.clone(),
                     control: control.clone(),
                     ancestors: child.ancestors.clone(),
@@ -538,6 +569,7 @@ pub(super) mod tests {
             engine.tasks = Some(Context {
                 pool: Arc::default(),
                 program: Arc::new(Program {
+                    permit: Default::default(),
                     library: Arc::new(library),
                     entries: Box::new(move || live.clone()),
                     shared: engine.shared.clone(),
@@ -578,6 +610,7 @@ pub(super) mod tests {
         pool.lock().active.insert(
             id.into(),
             Active {
+                permit: Default::default(),
                 approval: Arc::default(),
                 control: RunControl::new(id, &cancelled, 0, &emit),
                 ancestors: ancestors.iter().map(|s| (*s).into()).collect(),

@@ -1,4 +1,4 @@
-//! Local packages only. Registry serializes these operations with catalog changes.
+//! Local and verified online packages. Registry serializes these operations with catalog changes.
 //! Inspection never writes files or starts a service. The caller verifies the
 //! signature over the exact ZIP bytes before passing signed=true.
 mod archive;
@@ -12,6 +12,10 @@ use archive::{Package, component, tree};
 pub(crate) use switch::recover;
 pub(super) use switch::revision;
 use switch::{Area, Receipt};
+
+pub(super) fn contents(root: &Path) -> Result<String, String> {
+    archive::fingerprint(root, None, false)
+}
 
 const IO: &str = "无法读写插件目录，请检查磁盘空间、占用和写入权限。";
 const CONFLICT: &str = "已有同名插件或安装目录冲突，请先检查插件目录。";
@@ -27,7 +31,7 @@ fn exists(path: &Path) -> Result<bool, String> {
     }
 }
 
-fn bundled_name(name: &str) -> bool {
+pub(crate) fn bundled_name(name: &str) -> bool {
     BUNDLED.iter().any(|item| item.name == name)
 }
 
@@ -88,6 +92,7 @@ impl Target {
         incoming: &Path,
         name: &str,
         expected_digest: Option<&str>,
+        source: &str,
     ) -> Result<Value, String> {
         if self.enabled {
             return Err(DISABLE.into());
@@ -114,7 +119,13 @@ impl Target {
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or(UNSAFE)?;
+        let old = self.area.receipt(name)?;
         let receipt = Receipt {
+            source: source.to_owned(),
+            previous_source: old
+                .filter(|r| Some(&r.current) == self.fingerprint.as_ref())
+                .map(|r| r.source)
+                .unwrap_or_default(),
             name: name.to_owned(),
             folder: folder.into(),
             revision: storage::unique(),
@@ -123,7 +134,17 @@ impl Target {
             version: self.plugin.as_ref().map(|p| p.version.clone()),
         };
         self.area.publish(home, incoming, &receipt)?;
-        Ok(json!({"name":name,"version":new.version,"bundled":self.area.bundled,"enabled":false}))
+        let mut result =
+            json!({"name":name,"version":new.version,"bundled":self.area.bundled,"enabled":false});
+        // The optional combined trust action must name this exact publication,
+        // never a same-name directory from a subsequent refresh.
+        if let Ok(installed) = Plugin::discover(self.root.clone(), self.area.bundled, home)
+            && tree(&self.root).as_ref() == Ok(&receipt.current)
+            && installed.name == name
+        {
+            result["stamp"] = json!(installed.stamp);
+        }
+        Ok(result)
     }
 }
 
@@ -191,6 +212,16 @@ pub(crate) fn install(
     signed: bool,
     expected: &Value,
 ) -> Result<Value, String> {
+    install_from(home, bundled, bytes, signed, expected, false)
+}
+pub(crate) fn install_from(
+    home: &Path,
+    bundled: &Path,
+    bytes: &[u8],
+    signed: bool,
+    expected: &Value,
+    community: bool,
+) -> Result<Value, String> {
     let mut package = Package::open(bytes)?;
     let (target, preview) = plan(home, bundled, bytes, signed, &package)?;
     if preview != *expected {
@@ -210,7 +241,19 @@ pub(crate) fn install(
         if check != preview {
             return Err(STALE.into());
         }
-        current.publish(home, &incoming, name, None)
+        current.publish(
+            home,
+            &incoming,
+            name,
+            None,
+            if signed {
+                "optional"
+            } else if community {
+                "community"
+            } else {
+                "local"
+            },
+        )
     })();
     if fs::remove_dir(&stage).is_ok() {
         let _ = fs::remove_file(stage.with_extension("owner"));
@@ -250,7 +293,13 @@ pub(crate) fn rollback(
         return Err(CORRUPT.into());
     }
     let backup = area.backup(&receipt)?.ok_or(CORRUPT)?;
-    target.publish(home, &backup, name, receipt.backup.as_deref())
+    target.publish(
+        home,
+        &backup,
+        name,
+        receipt.backup.as_deref(),
+        &receipt.previous_source,
+    )
 }
 
 pub(crate) fn previous(home: &Path, bundled: &Path, name: &str) -> Option<String> {
@@ -264,4 +313,59 @@ pub(crate) fn previous(home: &Path, bundled: &Path, name: &str) -> Option<String
         "" => "未知版本".into(),
         version => version.to_owned(),
     })
+}
+
+// The receipt describes provenance only. Never derive enablement or grants from it.
+pub(crate) fn origin(home: &Path, bundled: &Path, name: &str) -> &'static str {
+    let receipt = || -> Option<String> {
+        if !component(name) {
+            return None;
+        }
+        let area = Area::new(home, bundled, false).ok()?;
+        let r = area.receipt(name).ok()??;
+        if tree(&area.dir.join(r.folder)).ok()? != r.current {
+            return None;
+        }
+        Some(r.source)
+    };
+    match receipt().as_deref() {
+        Some("optional") => "optional",
+        Some("community") => "community",
+        _ => "local",
+    }
+}
+
+// Move out of the scan tree. A manually installed directory may contain user files.
+pub(crate) fn uninstall(
+    home: &Path,
+    bundled: &Path,
+    name: &str,
+    stamp: &str,
+) -> Result<Value, String> {
+    if !component(name) || bundled_name(name) {
+        return Err("预装插件可停用，不能卸载。".into());
+    }
+    let area = Area::new(home, bundled, false)?;
+    let _lock = area.lock()?;
+    let target = Target::find(home, bundled, name)?;
+    if target.plugin.as_ref().is_none_or(|p| p.stamp != stamp) {
+        return Err(STALE.into());
+    }
+    if target.enabled {
+        return Err(DISABLE.into());
+    }
+    let mut settings = prefs(home)?;
+    settings.insert(name.into(), "off".into());
+    save_prefs(home, &settings)?;
+    let slot = area.state.join(format!("removed-{}", storage::unique()));
+    fs::create_dir(&slot).map_err(|_| IO)?;
+    let dest = slot.join(name);
+    let receipt = area.state.join(format!("{name}.json"));
+    let managed = area.receipt(name)?.is_some();
+    fs::rename(&target.root, &dest).map_err(|_| IO)?;
+    if managed && fs::rename(receipt, slot.join("receipt.json")).is_err() {
+        fs::rename(&dest, &target.root).map_err(|_| CORRUPT)?;
+        return Err(IO.into());
+    }
+    Ok(json!({"name":name,"removed":true,"backup":dest}))
 }

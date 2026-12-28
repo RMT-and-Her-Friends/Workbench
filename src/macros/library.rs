@@ -433,6 +433,13 @@ pub(super) struct Book {
 type Loaded = Result<(Value, Vec<Binding>), String>;
 
 impl Book {
+    pub(super) fn snapshot_before_edit(&self) -> Option<Arc<Value>> {
+        self.resolved.clone()
+    }
+    pub(super) fn current(&self) -> Option<&Value> {
+        self.resolved.as_deref()
+    }
+
     pub(super) fn revision(&self) -> &str {
         &self.verified
     }
@@ -507,7 +514,7 @@ impl Book {
             }
             _ => return Err(DAMAGED.into()),
         };
-        validate(&lib)?;
+        super::triggers::check_dates(&current, &validate(&lib)?)?;
         references::prepare(&current, &mut lib, params.get("renameShared"))?;
         let reason = match params.get("checkpoint").and_then(Value::as_str) {
             Some("delete") => "delete",
