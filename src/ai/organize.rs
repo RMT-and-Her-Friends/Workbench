@@ -1,6 +1,7 @@
 //! Shared one-shot model and local plugin requests, with no tool or chat state.
 use super::{Proxy, Request, Store, ai_transport, confirmed_connection, repair, reply, valid_id};
-use crate::mcp::{Entry, Registry};
+use crate::domain::Entry;
+use crate::mcp::Registry;
 use base64::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

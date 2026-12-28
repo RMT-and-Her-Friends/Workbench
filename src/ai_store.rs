@@ -1,6 +1,10 @@
 //! Private to the desktop process. Only the public settings and chat records
 //! cross the webview boundary, never the connection credentials.
-use crate::ai_transport::validate_base;
+use crate::{
+    ai_transport::validate_base,
+    domain::{STEP_INPUT_LIMIT, valid_id},
+};
+mod history;
 use base64::prelude::*;
 use rmt_workbench::storage;
 use serde::{Deserialize, Serialize};
@@ -13,7 +17,6 @@ use std::{
 const LOCAL: &str = "http://127.0.0.1:11434/v1";
 const SETTINGS_LIMIT: usize = 128 * 1024;
 const CHAT_LIMIT: usize = 32 * 1024 * 1024;
-pub(crate) const STEP_INPUT_LIMIT: usize = 16 * 1024;
 const NOTICE_LIMIT: usize = 4096;
 
 // Bound host-generated summaries before they enter the WebView's chat copy.
@@ -108,6 +111,14 @@ impl Store {
     }
 
     pub fn load(&self) -> Result<Value, String> {
+        self.list(false)
+    }
+
+    pub fn history(&self) -> Result<Value, String> {
+        self.list(true)
+    }
+
+    fn list(&self, summaries: bool) -> Result<Value, String> {
         let mut warnings = Vec::new();
         let settings = match self.profile() {
             Ok(profile) => {
@@ -137,7 +148,11 @@ impl Store {
                 continue;
             };
             if path.extension().is_some_and(|ext| ext == "json") && valid_id(id) {
-                match read_chat(&path, id) {
+                match if summaries {
+                    self.summary(&path, id)
+                } else {
+                    read_chat(&path, id)
+                } {
                     Ok(Some(chat)) => chats.push(chat),
                     Ok(None) => {}
                     Err(_) => skipped += 1,
@@ -171,7 +186,15 @@ impl Store {
         let path = self.chats()?.join(format!("{id}.json"));
         // Never replace an unreadable, unsupported or mismatched record.
         read_chat(&path, id)?;
-        storage::write(&path, &bytes).map_err(|_| "无法保存会话，请检查磁盘空间和目录权限。".into())
+        storage::write(&path, &bytes).map_err(|_| "无法保存会话，请检查磁盘空间和目录权限。")?;
+        if chat["messages"]
+            .as_array()
+            .and_then(|a| a.last())
+            .is_none_or(|msg| msg["status"] != "streaming")
+        {
+            self.cache_summary(&path, id, chat);
+        }
+        Ok(())
     }
 
     pub fn delete(&self, id: &str) -> Result<(), String> {
@@ -181,6 +204,7 @@ impl Store {
         let path = self.chats()?.join(format!("{id}.json"));
         if read_chat(&path, id)?.is_some() {
             fs::remove_file(path).map_err(|_| "无法删除会话，请检查目录权限。")?;
+            self.forget_summary(id);
         }
         Ok(())
     }
@@ -261,16 +285,6 @@ impl Store {
         storage::write(&path, &bytes).map_err(|_| "无法保存模型设置。")?;
         Ok(public_settings(&saved.base, model, !key.is_empty()))
     }
-}
-
-pub fn valid_id(id: &str) -> bool {
-    id.len() == 36
-        && id.bytes().enumerate().all(|(i, b)| match i {
-            8 | 13 | 18 | 23 => b == b'-',
-            14 => b == b'4',
-            19 => matches!(b, b'8' | b'9' | b'a' | b'b'),
-            _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
-        })
 }
 
 fn valid_chat(chat: &Value, id: &str) -> bool {
@@ -508,6 +522,52 @@ mod tests {
         }
         chat["messages"][1]["steps"][0]["seq"] = json!(3);
         assert!(!valid_chat(&chat, A));
+    }
+
+    #[test]
+    fn sidebar_index_is_rebuildable_and_never_contains_messages() {
+        isolated(|store| {
+            store.put(&chat(A, 1)).unwrap();
+            store.put(&chat(B, 2)).unwrap();
+            let index = store.0.join("history").join(format!("{A}.json"));
+            assert!(!fs::read_to_string(&index).unwrap().contains("你好"));
+            let history = store.history().unwrap();
+            assert_eq!(history["chats"][0]["id"], B);
+            assert!(history["chats"][0].get("messages").is_none());
+            assert_eq!(store.read(A).unwrap(), chat(A, 1));
+            fs::write(&index, b"{").unwrap();
+            assert_eq!(store.history().unwrap()["chats"], history["chats"]);
+            let path = store.chats().unwrap().join(format!("{A}.json"));
+            let mut changed = chat(A, 8);
+            changed["title"] = json!("外部更改后的标题");
+            fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+            assert_eq!(
+                store.history().unwrap()["chats"][0]["title"],
+                changed["title"]
+            );
+            store.delete(A).unwrap();
+            assert!(!index.exists());
+            assert!(store.read(A).is_err());
+            assert!(store.read("../settings").is_err());
+            assert_eq!(
+                store.history().unwrap()["chats"].as_array().unwrap().len(),
+                1
+            );
+        });
+    }
+
+    #[test]
+    fn body_search_returns_only_matching_ids_and_can_be_cancelled() {
+        isolated(|store| {
+            let mut a = chat(A, 1);
+            a["messages"][0]["content"] = json!("Keep My Message Local");
+            store.put(&a).unwrap();
+            store.put(&chat(B, 2)).unwrap();
+            assert_eq!(store.search("my message", || false).unwrap(), json!([A]));
+            assert_eq!(store.search("你好", || false).unwrap(), json!([B]));
+            assert_eq!(store.search("你好", || true).unwrap(), Value::Null);
+            assert_eq!(store.search("本地对话", || false).unwrap(), json!([]));
+        });
     }
 
     #[test]

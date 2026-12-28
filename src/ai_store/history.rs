@@ -1,0 +1,137 @@
+//! The chat file remains authoritative. Cache only sidebar metadata,
+//! invalidate it on replacement, and validate the full record before use.
+use super::{BAD_CHAT, CHAT_LIMIT, Store, directory, exists, read_chat, valid_id};
+use rmt_workbench::storage;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::UNIX_EPOCH,
+};
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Summary {
+    id: String,
+    title: String,
+    created: u64,
+    updated: u64,
+    stamp: (u64, u64, u32),
+}
+
+fn stamp(path: &Path) -> Option<(u64, u64, u32)> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > CHAT_LIMIT as u64 {
+        return None;
+    }
+    let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some((metadata.len(), modified.as_secs(), modified.subsec_nanos()))
+}
+
+fn project(chat: &Value) -> Value {
+    json!({"id":chat["id"],"title":chat["title"],"created":chat["created"],"updated":chat["updated"]})
+}
+
+impl Store {
+    fn index_path(&self, id: &str) -> Option<PathBuf> {
+        let dir = self.0.join("history");
+        directory(&dir).ok()?;
+        Some(dir.join(format!("{id}.json")))
+    }
+
+    fn cached(&self, path: &Path, id: &str) -> Option<Value> {
+        let bytes = storage::read(&self.index_path(id)?, 4096).ok()?;
+        let row: Summary = serde_json::from_slice(&bytes).ok()?;
+        if row.id != id
+            || row.title.chars().count() > 80
+            || row.stamp != stamp(path)?
+            || row.created.max(row.updated) > 9_007_199_254_740_991
+        {
+            return None;
+        }
+        Some(json!({"id":row.id,"title":row.title,"created":row.created,"updated":row.updated}))
+    }
+
+    pub(super) fn cache_summary(&self, path: &Path, id: &str, chat: &Value) {
+        if let (Some(dest), Some(stamp)) = (self.index_path(id), stamp(path)) {
+            let mut row = project(chat);
+            row["stamp"] = json!(stamp);
+            // Index failures never change the outcome of a published chat write.
+            if let Ok(bytes) = serde_json::to_vec(&row) {
+                let _ = storage::write(&dest, &bytes);
+            }
+        }
+    }
+
+    pub(super) fn forget_summary(&self, id: &str) {
+        if let Some(path) = self.index_path(id) {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    pub(super) fn summary(&self, path: &Path, id: &str) -> Result<Option<Value>, String> {
+        if !exists(path, false)? {
+            return Ok(None);
+        }
+        if let Some(cached) = self.cached(path, id) {
+            return Ok(Some(cached));
+        }
+        let before = stamp(path);
+        let Some(chat) = read_chat(path, id)? else {
+            return Ok(None);
+        };
+        if before == stamp(path) {
+            self.cache_summary(path, id, &chat);
+        }
+        Ok(Some(project(&chat)))
+    }
+
+    pub fn read(&self, id: &str) -> Result<Value, String> {
+        if !valid_id(id) {
+            return Err("会话编号无效。".into());
+        }
+        read_chat(&self.chats()?.join(format!("{id}.json")), id)?.ok_or_else(|| BAD_CHAT.into())
+    }
+
+    // Search is deliberately separate from opening the history. Only IDs
+    // leave this worker, and newer queries can cancel between records.
+    pub fn search(&self, query: &str, cancelled: impl Fn() -> bool) -> Result<Value, String> {
+        let query = query.trim().to_lowercase();
+        let mut matches = vec![];
+        if query.is_empty() {
+            return Ok(json!(matches));
+        }
+        for entry in fs::read_dir(self.chats()?)
+            .map_err(|_| "无法读取会话目录。")?
+            .flatten()
+        {
+            if cancelled() {
+                return Ok(Value::Null);
+            }
+            let path = entry.path();
+            let Some(id) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|id| valid_id(id))
+            else {
+                continue;
+            };
+            if path.extension().is_none_or(|e| e != "json") {
+                continue;
+            }
+            if let Ok(Some(chat)) = read_chat(&path, id)
+                && chat["messages"].as_array().is_some_and(|list| {
+                    list.iter().any(|m| {
+                        m["content"]
+                            .as_str()
+                            .is_some_and(|text| text.to_lowercase().contains(&query))
+                    })
+                })
+            {
+                matches.push(id.to_owned());
+            }
+        }
+        Ok(json!(matches))
+    }
+}

@@ -317,7 +317,7 @@ impl Flow {
                     // A controller has already run. An op:error is data, not
                     // an MCP error envelope or proof of a side-effect-free call.
                     if spec["readOnly"] != true {
-                        fault.effect = crate::mcp::Effect::Unknown;
+                        fault.effect = crate::domain::Effect::Unknown;
                     }
                     step.show("error", &fault.message)?;
                 }

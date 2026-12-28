@@ -1,6 +1,6 @@
 #[cfg(windows)]
 use crate::tray::{Action as TrayAction, Tray};
-use crate::{ai, chrome, geometry::Geometry, host, updates::Interface, wake::Owner};
+use crate::{chrome, geometry::Geometry, host, updates::Interface, wake::Owner};
 use rmt_workbench::{
     config::{BACKGROUND, CLOSE_TIMEOUT_MS, HOST_QUEUE, close_labels},
     session::Session,
@@ -59,7 +59,7 @@ fn request_quit(view: &wry::WebView, timeout: Duration) -> Instant {
 }
 
 #[cfg(windows)]
-fn request_hide(tx: &mpsc::SyncSender<ai::inbox::Message>) -> bool {
+fn request_hide(tx: &mpsc::SyncSender<host::inbox::Message>) -> bool {
     // Never hide a potentially active recorder if the host cannot accept the stop.
     tx.try_send("record:hide".into()).is_ok()
 }
@@ -91,7 +91,8 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
     let worker_proxy = proxy.clone();
     let mut endpoint = owner.listen(proxy.clone())?;
     let (tx, rx) = mpsc::sync_channel(HOST_QUEUE);
-    let chats = ai::inbox::ChatStops::default();
+    let stops = crate::macros::Stops::default();
+    let inbox = host::inbox::Inbox::new(stops.clone());
     let tx = Rc::new(tx);
     let ipc = Rc::downgrade(&tx);
     let key = rmt_workbench::token().map_err(|e| std::io::Error::other(e.code))?;
@@ -99,8 +100,8 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
         "if(window===top && (location.href==='{PAGE}' || location.href==='{WINDOWS_PAGE}'))Object.defineProperty(window,'rmtPost',{{value:msg=>window.ipc.postMessage('{key}'+msg)}})"
     );
     let worker = thread::Builder::new()
-        .name("rmt-ai".into())
-        .spawn(move || ai::serve(session, rx, worker_proxy, updates))?;
+        .name("rmt-host".into())
+        .spawn(move || host::serve(session, stops, rx, worker_proxy, updates))?;
     let mut worker = Some((tx, worker));
     let window =
         chrome::frame(geometry.builder(events.available_monitors(), TITLE)).build(&events)?;
@@ -129,7 +130,7 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
             } else if message == "close" {
                 host::Event::Exit
             } else {
-                let Some(reply) = chats.dispatch(&tx, message) else {
+                let Some(reply) = inbox.dispatch(&tx, message) else {
                     return;
                 };
                 host::Event::Reply(reply)

@@ -25,7 +25,7 @@ pub(super) fn capture(
         return preview(w as usize, h as usize, &rgba, false, stop);
     }
     let list = readable("list_windows").ok_or("请启用列出窗口工具。")?;
-    let session = crate::mcp::window_session()?;
+    let session = crate::domain::window_session()?;
     let target = match scope {
         Some("foreground") => rmt_window::foreground_target(session)?.0,
         Some("window") => {

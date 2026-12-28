@@ -2,7 +2,7 @@
 pub use crate::tool_executor::{Approval, Grants};
 use crate::{
     ai_transport::Turn,
-    mcp::Entry,
+    domain::Entry,
     tool_executor::{Origin, Step, ToolSession},
 };
 use serde_json::{Value, json};

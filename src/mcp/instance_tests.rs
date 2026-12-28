@@ -38,6 +38,14 @@ fn fixture_with_script(policy: Value, script: &str) -> (Home, Arc<Registry>) {
 }
 
 pub(super) fn fixture_with_settings(settings: Value, script: &str) -> (Home, Arc<Registry>) {
+    fixture_notifying(settings, script, |_| {})
+}
+
+fn fixture_notifying(
+    settings: Value,
+    script: &str,
+    notify: impl Fn(Value) + Send + 'static,
+) -> (Home, Arc<Registry>) {
     let home = Home(
         dunce::canonicalize(std::env::temp_dir())
             .unwrap()
@@ -57,7 +65,7 @@ pub(super) fn fixture_with_settings(settings: Value, script: &str) -> (Home, Arc
     fs::write(root.join("plugin.json"), manifest.to_string()).unwrap();
     fs::write(root.join("mcp.json"), mcp.to_string()).unwrap();
     fs::write(root.join("instances.mjs"), script).unwrap();
-    let registry = Registry::open(&home.0, |_| {});
+    let registry = Registry::open(&home.0, notify);
     let enabled = toggle_probe(&registry, true);
     assert_eq!(run(&registry).len(), 2, "{enabled}");
     (home, registry)
@@ -969,6 +977,242 @@ fn shutdown_waits_for_owned_directories_and_preserves_other_sessions() {
             .call(Default::default(), &AtomicBool::new(false))
             .is_err()
     );
+}
+
+#[test]
+fn reenabling_waits_for_shared_exclusive_and_all_private_writers() {
+    for instance in ["shared", "exclusive", "isolated"] {
+        let (_home, registry) = fixture(json!({"instance":instance}));
+        // Keep the caller bindings alive across retirement.
+        let runs = [run(&registry), run(&registry)];
+        let mut identities = vec![call(&runs[0][0])["identity"].clone()];
+        if instance == "isolated" {
+            identities.push(call(&runs[1][0])["identity"].clone());
+        }
+        for id in &identities {
+            fs::write(
+                Path::new(id["dir"].as_str().unwrap()).join("delay-close"),
+                "",
+            )
+            .unwrap();
+        }
+        let off = toggle_probe(&registry, false);
+        let on = toggle_probe(&registry, true);
+        assert!(on["catalogRevision"].as_u64().unwrap() > off["catalogRevision"].as_u64().unwrap());
+        for id in &identities {
+            let data = Path::new(id["data"].as_str().unwrap());
+            let marker = data.join(format!("cleaned-{}", id["instance"].as_str().unwrap()));
+            assert!(
+                marker.exists(),
+                "{instance} was re-enabled before the old writer finished"
+            );
+            assert!(!Path::new(id["dir"].as_str().unwrap()).exists());
+        }
+        let next = call(&run(&registry)[0]);
+        assert_ne!(next["identity"]["instance"], identities[0]["instance"]);
+        assert_eq!(next["identity"]["data"], identities[0]["data"]);
+        assert!(
+            runs[0][0]
+                .call(Default::default(), &AtomicBool::new(false))
+                .is_err()
+        );
+        registry.shutdown();
+    }
+}
+
+#[test]
+fn retirement_timeout_preserves_preferences_and_package_until_exit() {
+    use std::io::{Cursor, Write};
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    let (home, registry) = fixture(json!({"instance":"shared"}));
+    let id = call(&run(&registry)[0])["identity"].clone();
+    let dir = Path::new(id["dir"].as_str().unwrap());
+    fs::write(dir.join("delay-close"), "").unwrap();
+    let off = toggle_probe(&registry, false);
+    let old = off["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "probe")
+        .unwrap();
+    let stamp = old["stamp"].as_str().unwrap();
+    let manifest = home.0.join("plugins/probe/plugin.json");
+    let prefs = home.0.join("plugins.enabled.json");
+    let before = (fs::read(&manifest).unwrap(), fs::read(&prefs).unwrap());
+    let mut zip = ZipWriter::new(Cursor::new(vec![]));
+    zip.start_file(
+        "plugin.json",
+        SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+    )
+    .unwrap();
+    let doc = json!({"$schema":"https://agent-plugins.org/schemas/1.1.0/plugin.schema.json","name":"probe","version":"2.0.0"});
+    zip.write_all(doc.to_string().as_bytes()).unwrap();
+    let bytes = zip.finish().unwrap().into_inner();
+    let report = registry.inspect_plugin(&bytes, false).unwrap();
+    let install = || registry.change_package("probe", "", Some((&bytes, false, &report)));
+    registry.loading.lock().unwrap().wait_limit = Some(Duration::from_millis(15));
+    let enable =
+        serde_json::from_value(json!({"name":"probe","stamp":stamp,"enabled":true})).unwrap();
+    for result in [
+        registry.reload(Some(enable)),
+        install(),
+        registry.change_package("probe", stamp, None),
+    ] {
+        assert!(result.unwrap_err().contains("退出超时"));
+    }
+    assert_eq!(
+        before,
+        (fs::read(&manifest).unwrap(), fs::read(&prefs).unwrap())
+    );
+    assert!(run(&registry).is_empty());
+    registry.loading.lock().unwrap().wait_limit = None;
+    let updated = install().unwrap();
+    assert!(!dir.exists());
+    assert_eq!(updated["result"]["version"], "2.0.0");
+    assert!(
+        updated["catalog"]["catalogRevision"].as_u64().unwrap()
+            > off["catalogRevision"].as_u64().unwrap()
+    );
+    registry.shutdown();
+}
+
+#[test]
+fn retirement_covers_an_isolated_handshake_before_connection_publication() {
+    let script = include_str!("../../conformance/fixtures/instances.mjs").replace(
+        "let result = {}",
+        r#"let result = {}
+        if (method === 'initialize' && existsSync(join(data, 'hold-init'))) {
+            writeFileSync(join(dir, 'delay-close'), '')
+            writeFileSync(join(data, 'starting'), dir)
+            await delay(10000)
+        }"#,
+    );
+    let (home, registry) = fixture_with_script(json!({"instance":"isolated"}), &script);
+    let data = home.0.join("plugin-data/p-probe");
+    fs::write(data.join("hold-init"), "").unwrap();
+    let (_, reply) = start(run(&registry)[0].clone(), json!({}));
+    until(|| fs::read_to_string(data.join("starting")).is_ok_and(|s| !s.is_empty()));
+    let dir = PathBuf::from(fs::read_to_string(data.join("starting")).unwrap());
+    assert!(dir.is_dir());
+    toggle_probe(&registry, false);
+    fs::remove_file(data.join("hold-init")).unwrap();
+    toggle_probe(&registry, true);
+    assert!(!dir.exists());
+    let instance = dir.file_name().unwrap().to_str().unwrap();
+    assert!(data.join(format!("cleaned-{instance}")).exists());
+    assert!(reply.recv_timeout(LIMIT).unwrap().is_err());
+    assert_eq!(call(&run(&registry)[0])["call"], 1);
+    registry.shutdown();
+}
+
+#[test]
+fn a_call_reconnecting_with_new_tools_publishes_a_versioned_catalog() {
+    let (send, events) = mpsc::channel();
+    let (_home, registry) = fixture_notifying(
+        json!({"services":{"worker":{"instance":"shared"}}}),
+        include_str!("../../conformance/fixtures/instances.mjs"),
+        move |snapshot| {
+            let _ = send.send(snapshot);
+        },
+    );
+    let entries = run(&registry);
+    let before = registry.snapshot()["catalogRevision"].as_u64().unwrap();
+    let first = call(&entries[0])["identity"].clone();
+    fs::write(
+        Path::new(first["data"].as_str().unwrap()).join("changed"),
+        "",
+    )
+    .unwrap();
+    let (_, crash) = start(entries[0].clone(), json!({"crash":true}));
+    assert!(crash.recv_timeout(LIMIT).unwrap().is_err());
+    let after = call(&entries[0]);
+    assert_ne!(after["identity"]["instance"], first["instance"]);
+    let event = events.recv_timeout(LIMIT).unwrap();
+    let published = event["catalogRevision"].as_u64().unwrap();
+    assert!(published > before);
+    assert!(
+        event["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["plugin"] == "probe" && s["rawName"] == "renamed")
+    );
+    assert!(
+        entries[1]
+            .call(Default::default(), &AtomicBool::new(false))
+            .is_err()
+    );
+    let plugin = event["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "probe")
+        .unwrap();
+    let policy = registry
+        .set_policy(
+            serde_json::from_value(json!({
+                "plugin":"probe","stamp":plugin["stamp"],"mode":"deny"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(policy["catalogRevision"].as_u64().unwrap() > published);
+    assert!(
+        registry.snapshot()["catalogRevision"].as_u64().unwrap()
+            > policy["catalogRevision"].as_u64().unwrap()
+    );
+    registry.shutdown();
+}
+
+#[test]
+fn a_late_name_collision_invalidates_old_calls_and_grants_without_hiding_siblings() {
+    let (home, registry) = fixture(json!({"instance":"shared"}));
+    let path = home.0.join("plugins/probe/mcp.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["mcpServers"]["sibling"] = config["mcpServers"]["worker"].clone();
+    fs::write(&path, config.to_string()).unwrap();
+    registry.reload(None).unwrap();
+    toggle_probe(&registry, true);
+    let entries = run(&registry);
+    assert_eq!(entries.len(), 4);
+    let old = entries
+        .iter()
+        .find(|e| e.spec["server"] == "probe/worker" && e.spec["rawName"] == "first")
+        .unwrap();
+    // Simulate two published model names colliding. Qualified external names
+    // normally prevent this, so no special server binary is required.
+    {
+        let active = registry.active.lock().unwrap();
+        let sibling = active
+            .servers
+            .iter()
+            .find(|s| s.id == "probe/sibling")
+            .unwrap();
+        sibling.catalog.state.lock().unwrap().tools[0]["name"] = old.spec["name"].clone();
+    }
+    assert!(
+        registry.snapshot()["pluginWarnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("冲突"))
+    );
+    let remaining = run(&registry);
+    assert_eq!(remaining.len(), 2);
+    for tool in remaining {
+        assert_eq!(tool.spec["rawName"], "second");
+        assert_eq!(call(&tool)["call"], 1);
+    }
+    assert!(old.remember.as_ref().unwrap()().is_err());
+    assert_eq!(
+        old.call(Default::default(), &AtomicBool::new(false)),
+        Err(super::CallError::Changed)
+    );
+    registry.reload(None).unwrap();
+    assert_eq!(run(&registry).len(), 4);
+    assert_eq!(call(old)["call"], 2);
+    registry.shutdown();
 }
 
 #[test]

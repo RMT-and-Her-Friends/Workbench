@@ -3,8 +3,8 @@
 //! session holds task IDs and outcomes. They are never written to the library.
 use super::{Approval, End, Engine, Registry, RunControl, Shared};
 use crate::{
+    domain::Entry,
     macro_engine::Fault,
-    mcp::Entry,
     tool_executor::{CANCELLED, Cancelled, Checkpoint},
 };
 use serde_json::{Map, Value, json};
@@ -154,13 +154,15 @@ impl Pool {
         self.changed.notify_all();
     }
 
-    fn stop(&self, id: &str) -> Result<bool, String> {
+    pub(super) fn stop(&self, id: &str) -> Result<bool, String> {
         let state = self.lock();
         let Some(task) = state.active.get(id) else {
             return state.outcome(id).map(|_| false);
         };
         let stopped = task.control.stop();
-        state.stop_descendants(id);
+        if stopped {
+            state.stop_descendants(id);
+        }
         self.changed.notify_all();
         Ok(stopped)
     }
@@ -301,7 +303,7 @@ impl Pool {
 }
 
 struct Program {
-    library: Value,
+    library: Arc<Value>,
     entries: Box<dyn Fn() -> Vec<Entry> + Send + Sync>,
     shared: Arc<Shared>,
     emit: Emit,
@@ -333,7 +335,7 @@ pub(crate) struct Context {
 impl Context {
     pub(super) fn root(
         pool: Arc<Pool>,
-        library: Value,
+        library: Arc<Value>,
         registry: Arc<Registry>,
         engine: &Engine,
         emit: Emit,
@@ -488,7 +490,7 @@ impl Context {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -536,7 +538,7 @@ mod tests {
             engine.tasks = Some(Context {
                 pool: Arc::default(),
                 program: Arc::new(Program {
-                    library,
+                    library: Arc::new(library),
                     entries: Box::new(move || live.clone()),
                     shared: engine.shared.clone(),
                     emit: Arc::new(|_, _| panic!("a failed launch must not register a task")),
@@ -566,7 +568,11 @@ mod tests {
         }
     }
 
-    fn register(pool: &Pool, id: &str, ancestors: &[&str]) -> Arc<AtomicBool> {
+    pub(in crate::macros) fn register(
+        pool: &Pool,
+        id: &str,
+        ancestors: &[&str],
+    ) -> Arc<AtomicBool> {
         let cancelled = Arc::new(AtomicBool::default());
         let emit: Emit = Arc::new(|_, _| true);
         pool.lock().active.insert(
@@ -598,6 +604,11 @@ mod tests {
         pool.stop_all();
         assert!(detached.load(Ordering::Acquire));
         assert!(other.load(Ordering::Acquire));
+    }
+
+    #[cfg(windows)]
+    pub(in crate::macros) fn finish_cancelled(pool: &Pool, id: &str) {
+        assert_eq!(pool.finish(id, Err(CANCELLED.into())).end, End::Stopped);
     }
 
     #[test]

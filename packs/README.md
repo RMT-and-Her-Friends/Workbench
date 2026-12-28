@@ -2,6 +2,8 @@
 
 Windows 整包在工作台程序旁的 `plugins\` 下预装 12 个独立插件。每个目录都是 [Agent Plugins 1.1.0](https://agent-plugins.org/specification) 格式，包含根目录的 `plugin.json`、`mcp.json` 和 `bin\` 下的服务程序。预装服务默认启用，可从「工具」右侧箭头打开「插件」管理。其他支持 MCP stdio 的客户端也能直接启动这些程序，无需运行若梦兔或安装专用 SDK。
 
+工作台整包只在主程序目录提供一份 VC 运行库。工作台启动插件时会把该目录加入子进程的 `PATH`，不修改系统环境变量。独立插件包不重复携带这些 DLL。通过其他 MCP 客户端单独运行时，需要系统已安装对应架构的 VC 运行库，或由该客户端提供运行库路径。
+
 | 插件内的程序（位于 `bin\`） | 提供的工具 |
 | --- | --- |
 | `rmt-basic.exe` | 四则运算、变量计算、本机时间、时间戳转换、日期格式化、时间加减与时间差、短等待、随机整数和随机间隔。宏流程包括次数循环、条件循环、等待条件、等待时长和等待到指定时间 |
@@ -18,6 +20,31 @@ Windows 整包在工作台程序旁的 `plugins\` 下预装 12 个独立插件�
 | `rmt-uia.exe` | Windows 控件树、状态查询、直接调用、读写文本、勾选和选择 |
 
 独立使用时，每个涉及窗口的包都提供 `list_windows`，请从本包获取窗口编号。工作台会将这五个入口合并，在同一对话中复用编号。
+
+### 下载和离线安装 OCR
+
+在工作台运行「列出 OCR 语言」。如果已有目标语言，直接使用即可。文字识别、查找文字和组合搜索中的文字目标共用 Windows OCR，识别时无需联网。插件不会自动下载或安装系统组件。
+
+**本机可以联网时**，打开 Windows 设置 → 时间和语言 → 语言和区域（Windows 10 为「语言」），添加所需语言或打开该语言的「语言选项」下载语言功能。无需更改显示语言。如果没有单独的 OCR 选项或仍无法识别，在管理员 Windows PowerShell 中按需安装。以下示例安装简体中文，安装美式英语时把 `zh-CN` 改为 `en-US`。
+
+```powershell
+$tag = 'zh-CN'
+Add-WindowsCapability -Online -Name "Language.Basic~~~$tag~0.0.1.0" -ErrorAction Stop
+Add-WindowsCapability -Online -Name "Language.OCR~~~$tag~0.0.1.0" -ErrorAction Stop
+```
+
+**本机不能联网时**，先在设置 → 系统 → 系统信息中查看 Windows 版本与系统类型。用另一台电脑从微软的 [Windows 11 语言和可选功能下载页](https://learn.microsoft.com/en-us/azure/virtual-desktop/windows-11-language-packs#prerequisites) 或 [Windows 10 FoD Disk 1 下载页](https://learn.microsoft.com/en-us/azure/virtual-desktop/language-packs#prerequisites) 选择匹配版本和架构的 ISO。若页面没有对应版本，请向系统管理员索取匹配的介质。
+
+用 U 盘把 ISO 复制到离线电脑，双击装载。在管理员 Windows PowerShell 中将下方的 `D:\LanguagesAndOptionalFeatures` 替换为实际组件目录（Windows 10 通常为装载盘根目录），再执行以下命令。`-Online` 指当前运行的系统，`-LimitAccess` 限定使用本地来源。
+
+```powershell
+$source = 'D:\LanguagesAndOptionalFeatures'
+$tag = 'zh-CN'
+Add-WindowsCapability -Online -Name "Language.Basic~~~$tag~0.0.1.0" -Source $source -LimitAccess -ErrorAction Stop
+Add-WindowsCapability -Online -Name "Language.OCR~~~$tag~0.0.1.0" -Source $source -LimitAccess -ErrorAction Stop
+```
+
+若系统提示需要重启，请先重启。再次运行「列出 OCR 语言」，确认出现目标语言后重试。简体中文可能显示为 `zh-Hans-CN`。微软提供了 [OCR 安装说明](https://learn.microsoft.com/zh-cn/windows/powertoys/text-extractor)和[离线组件来源说明](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/features-on-demand-v2--capabilities)。
 
 ### 可选插件
 

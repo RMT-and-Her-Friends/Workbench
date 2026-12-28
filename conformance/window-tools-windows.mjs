@@ -1,9 +1,12 @@
 // Exercise the staged desktop MCP service against one disposable WinForms window.
 // No input events or clipboard calls. Never choose a target by focus or list order.
+import {desktopFixture} from './desktop-fixture.mjs'
 import assert from 'node:assert/strict'
 import {spawn} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
 import {once} from 'node:events'
+import {mkdtemp,rm} from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import {createInterface} from 'node:readline'
 import {fileURLToPath} from 'node:url'
@@ -16,49 +19,6 @@ const output = process.env.RMT_WORKBENCH_EXE ? path.dirname(process.env.RMT_WORK
   : fileURLToPath(new URL('../target/' + profile + '/',import.meta.url))
 const cwd = path.join(output,'plugins','rmt-desktop')
 const title = 'RMT Window Test ' + randomUUID()
-
-function openFixture() {
-  const script = `
-    $ErrorActionPreference = 'Stop'
-    $ProgressPreference = 'SilentlyContinue'
-    Add-Type -AssemblyName System.Windows.Forms
-    Add-Type @'
-using System;
-using System.Runtime.InteropServices;
-public static class WindowFixture {
-  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int command);
-  [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
-}
-'@
-    # Match the service's per-monitor physical pixels, including on scaled displays.
-    if ([WindowFixture]::SetThreadDpiAwarenessContext([IntPtr](-4)) -eq [IntPtr]::Zero) {
-      throw 'Cannot establish per-monitor DPI awareness'
-    }
-    [Windows.Forms.Application]::EnableVisualStyles()
-    $form = New-Object Windows.Forms.Form
-    $form.Text = $env:RMT_TEST_WINDOW
-    $form.StartPosition = 'CenterScreen'
-    $form.AutoScaleMode = 'None'
-    $form.MinimumSize = New-Object Drawing.Size(300,200)
-    $form.Size = New-Object Drawing.Size(400,240)
-    $form.Add_Shown({
-      [void][WindowFixture]::ShowWindow($form.Handle,5)
-      # Let the initial show and layout complete before accepting move requests.
-      [void]$form.BeginInvoke([Action]{
-        $form.Update()
-        [Console]::WriteLine('READY ' + $PID)
-      })
-    })
-    $timer = New-Object Windows.Forms.Timer
-    $timer.Interval = 30000
-    $timer.Add_Tick({ $form.Close() })
-    $timer.Start()
-    [Windows.Forms.Application]::Run($form)
-  `
-  const exe = path.join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe')
-  return spawn(exe,['-NoProfile','-NonInteractive','-STA','-EncodedCommand',Buffer.from(script,'utf16le').toString('base64')],
-    {windowsHide:true, env:{...process.env,RMT_TEST_WINDOW:title}, stdio:['ignore','pipe','inherit'], timeout:35000})
-}
 
 const server = spawn(path.join(cwd,'bin','rmt-desktop.exe'),[],
   {cwd,windowsHide:true,stdio:['pipe','pipe','inherit'],timeout:40000})
@@ -87,7 +47,7 @@ async function call(name,args={},invalid=false) {
   return reply.structuredContent
 }
 
-let fixture
+let fixture,dir
 async function target() {
   assert.equal(fixture.exitCode,null)
   const {windows,truncated} = await call('list_windows')
@@ -104,7 +64,8 @@ try {
   assert.equal(info.serverInfo.name,'rmt-desktop')
   send('notifications/initialized')
   assert.deepEqual(await call('window_exists',{title}),{exists:false})
-  fixture = openFixture()
+  dir = await mkdtemp(path.join(os.tmpdir(),'rmt-window-'))
+  fixture = desktopFixture(dir,'window',{RMT_TEST_WINDOW:title})
   const ready = createInterface({input:fixture.stdout,crlfDelay:Infinity})[Symbol.asyncIterator]()
   await once(fixture,'spawn')
   const exited = once(fixture,'close')
@@ -112,9 +73,9 @@ try {
   assert.deepEqual(await call('window_exists',{title}),{exists:true})
   assert.deepEqual(await call('window_exists',{title:title.slice(0,-1)}),{exists:false})
   const row=(await call('list_windows')).windows.find(w=>w.title===title)
-  assert.equal(row.process.toLowerCase(),'powershell.exe')
+  assert.equal(row.process.toLowerCase(),'rmtfixture.exe')
   assert.ok(row.class)
-  const criteria={process:'PowerShell.EXE',class:row.class,titleContains:title.slice(4)}
+  const criteria={process:'RmtFixture.EXE',class:row.class,titleContains:title.slice(4)}
   assert.deepEqual(await call('window_exists',criteria),{exists:true})
   assert.deepEqual(await call('window_exists',{...criteria,class:'wrong-class'}),{exists:false})
   await call('window_exists',{...criteria,title},true)
@@ -161,4 +122,5 @@ try {
   for (const child of [fixture,server]) {
     if (child && child.exitCode === null && child.signalCode === null) child.kill()
   }
+  if (dir) await rm(dir,{recursive:true,force:true,maxRetries:12,retryDelay:100})
 }

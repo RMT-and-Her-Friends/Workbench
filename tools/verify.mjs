@@ -23,6 +23,8 @@ for (const dir of ['ui','conformance','tools','examples']) {
 run(process.execPath,'--test','conformance/ci-result.test.mjs','conformance/organize-rules.test.mjs',
   'conformance/tool-definition.test.mjs',
   'conformance/contributions.test.mjs',
+  'conformance/editor-state.test.mjs','conformance/workbench-state.test.mjs',
+  'conformance/windows-runtime.test.mjs',
   'conformance/widgets.test.mjs','conformance/text-utils.test.mjs','conformance/view-actions.test.mjs',
   'conformance/action-compose.test.mjs','conformance/action-links.test.mjs','conformance/palette.test.mjs',
   'conformance/expand.test.mjs','conformance/history.test.mjs','conformance/fields.test.mjs','conformance/window-binding.test.mjs','conformance/calendar.test.mjs',

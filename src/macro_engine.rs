@@ -1,9 +1,9 @@
 //! Deterministic, local execution of a saved macro snapshot. A run owns its
 //! variables, window list and temporary permissions. It never enters the chat loop.
 use crate::{
-    ai_tools,
-    mcp::Entry,
+    domain::Entry,
     tool_executor::{Approval, Grants, Origin, Step, TargetStep, ToolSession},
+    tools,
 };
 mod calls;
 mod debug;
@@ -785,7 +785,7 @@ impl Call {
         } else {
             use_foreground(spec, args)?.then_some("window_id")
         };
-        ai_tools::check_fields(&spec["parameters"], args, implicit)
+        tools::check_fields(&spec["parameters"], args, implicit)
             .map_err(|_| format!("请检查动作 {raw_name} 的必填参数和参数名称。"))?;
         check_values(&spec["parameters"], args, true)
             .map_err(|message| format!("动作 {raw_name} 的{message}"))?;
@@ -1846,7 +1846,7 @@ mod tests {
         control.spec["parameters"]["properties"] = json!({"window_id":{"type":"string"}});
         control.invoke = Arc::new(|args, _| {
             assert_eq!(args["window_id"], "new");
-            Err(crate::mcp::CallError::Changed)
+            Err(crate::domain::CallError::Changed)
         });
         let step = action(
             "a",
@@ -1868,7 +1868,7 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(polls.load(Ordering::SeqCst), 2);
-        assert_eq!(error, crate::mcp::CHANGED);
+        assert_eq!(error, crate::domain::CHANGED);
     }
 
     #[test]
@@ -1892,7 +1892,7 @@ mod tests {
 
     #[test]
     fn only_retry_failed_writes_known_to_have_no_effect() {
-        use crate::mcp::{CallError, Effect};
+        use crate::domain::{CallError, Effect};
         for (read_only, effect, attempts, state) in [
             (false, None, 1, "unknown"),
             (false, Some(Effect::None), 3, "none"),
@@ -1929,7 +1929,7 @@ mod tests {
 
     #[test]
     fn late_plugin_effects_control_retries_without_losing_the_timeout() {
-        use crate::mcp::{CallError, Effect};
+        use crate::domain::{CallError, Effect};
         for (read_only, effect, expected) in [
             (true, Effect::Applied, 1),
             (true, Effect::Unknown, 1),
@@ -1972,7 +1972,7 @@ mod tests {
         let mut tool = entry("calc", |_| unreachable!());
         tool.invoke = Arc::new(move |_, _| {
             observed.fetch_add(1, Ordering::SeqCst);
-            Err(crate::mcp::CallError::Changed)
+            Err(crate::domain::CallError::Changed)
         });
         let steps = json!([{"id":"try","kind":"try","body":[node],
             "catch":[action("caught","calc",json!({}))],"finally":[action("finally","calc",json!({}))]},
@@ -1981,7 +1981,7 @@ mod tests {
             .unwrap()
             .run(|_| true)
             .unwrap_err();
-        assert_eq!(err, crate::mcp::CHANGED);
+        assert_eq!(err, crate::domain::CHANGED);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
@@ -2028,9 +2028,9 @@ mod tests {
             let mut tool = entry("calc", |_| unreachable!());
             tool.invoke = Arc::new(move |_, _| {
                 Err(if timeout {
-                    crate::mcp::CallError::Timeout("deadline".into())
+                    crate::domain::CallError::Timeout("deadline".into())
                 } else {
-                    crate::mcp::CallError::Execution("等待共享变量「x」超时。".into())
+                    crate::domain::CallError::Execution("等待共享变量「x」超时。".into())
                 })
             });
             let steps = json!([{"id":"guard","kind":"try","body":[action("c","calc",json!({}))],
@@ -2724,7 +2724,7 @@ mod tests {
             )
             .is_err()
         );
-        assert!(ai_tools::prepare(&input, &simple.to_string(), &HashMap::new()).is_err());
+        assert!(tools::prepare(&input, &simple.to_string(), &HashMap::new()).is_err());
         let mut other = input.clone();
         other.spec["group"] = json!("external");
         assert!(compile(simple.clone(), other).is_err());

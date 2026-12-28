@@ -1,10 +1,10 @@
 //! A single ordered lookup followed by at most one action. Only an explicit
 //! miss may advance the chain. Preview and execution share the same resolver.
 use super::{
-    Action, CallOptions, Engine, Entry, Fault, Map, Node, Run, Step, TargetStep, Value, ai_tools,
-    check_values, json, marker,
+    Action, CallOptions, Engine, Entry, Fault, Map, Node, Run, Step, TargetStep, Value,
+    check_values, json, marker, tools,
 };
-use crate::mcp::CallError;
+use crate::domain::CallError;
 use serde::{Deserialize, Serialize};
 use std::{sync::atomic::AtomicBool, time::Duration};
 
@@ -250,7 +250,7 @@ impl Locator {
         if let Some(index) = self.detector {
             let schema = &entries[index].spec["parameters"];
             let mut args = self.params((!desktop).then_some("window"));
-            ai_tools::check_fields(schema, &args, None).map_err(|_| bad)?;
+            tools::check_fields(schema, &args, None).map_err(|_| bad)?;
             check_values(schema, &mut args, false)?;
             if matches!(method, Method::Image | Method::Text | Method::Color) {
                 self.check_search()?;
@@ -431,7 +431,7 @@ fn geometry(window: Option<&str>, run: &Run<'_>) -> Result<(Area, Point), String
     };
     let _dpi = rmt_window::PixelContext::enter()?;
     if let Some(id) = window {
-        let target = rmt_window::locate_target(id, crate::mcp::window_session()?, run.stop)?;
+        let target = rmt_window::locate_target(id, crate::domain::window_session()?, run.stop)?;
         let mut rect = RECT::default();
         let mut origin = POINT::default();
         unsafe {
@@ -570,7 +570,7 @@ impl Target {
             if let Some(id) = window {
                 // The authenticated ID includes identity and client dimensions.
                 // Release the window guard before calling any detector.
-                rmt_window::locate_target(id, crate::mcp::window_session()?, stop)?;
+                rmt_window::locate_target(id, crate::domain::window_session()?, stop)?;
                 return Ok(id.to_owned());
             }
             desktop_click_target(x, y)

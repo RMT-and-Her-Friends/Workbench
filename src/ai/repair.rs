@@ -82,7 +82,7 @@ pub(super) fn run(
 mod tests {
     use super::*;
     use crate::ai::organize::Purpose;
-    use crate::mcp::Entry;
+    use crate::domain::Entry;
     use std::sync::atomic::Ordering;
 
     const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";

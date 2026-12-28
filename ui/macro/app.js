@@ -1,6 +1,7 @@
 import {h,icon} from '../dom.js'
 import {windowLabel,windowChoices} from './window.js'
-import {request,runtimeEvents} from '../protocol.js'
+import {request,runtimeEvents,Failure} from '../protocol.js'
+import {editorState,triggerGate} from './editor-state.js'
 import {sessionButton} from '../session-view.js'
 import {initJournal} from '../journal.js'
 import {role,find,detail,confirmAction,notify,tool} from '../ai/controls.js'
@@ -33,7 +34,7 @@ const tree=find('.ml-tree'),canvas=find('.mc-canvas'),steps=find('.mc-steps')
 const status=role('macro-status'),prompt=find('.mc-prompt'),log=find('.mc-log')
 const stackBar=role('macro-debug-stack')
 const visible=()=>document.body.classList.contains('macro-mode')
-let uuid,edit,library,revision,active,picker,isClosing,tasks,journal,pickers,custom,finder,globalFind
+let uuid,edit,library,active,picker,isClosing,tasks,journal,pickers,custom,finder,globalFind
 const folded=new Set(),jobs=new Map(),records=new WeakMap(),rowsByItem=new Map()
 const history=stepHistory()
 let links,linkedSave,launcher,catalogVersion=0
@@ -70,10 +71,19 @@ const background=new Map()
 const allJobs=()=>[...jobs.values(),...background.values()]
 const byId=id=>jobs.get(id)||background.get(id)
 const logLimit=256
-let version=0,saved=0,writing,timer,saveError=''
-// Only step edits are safe to send incrementally. Structural changes always
-// carry the complete draft, including additions, removals and ordering.
-let dirty=new Set(),checkpoint
+const state=editorState({
+  request,uuid:()=>uuid(),library:()=>library,onChange:saveState,report:notify,
+  onSaved:result=>applyMonitoring(result.triggers)
+})
+const {persist,stage}=state
+const upgrade='当前宿主不支持自动运行，请升级工作台主程序。'
+let legacyHost=false
+const gate=triggerGate({request,report:error=>notify(detail(error)),unsupported(){
+  legacyHost=true
+  if(library.items.some(item=>enabled(item).length))notify(upgrade)
+  triggerButtons()
+  libraryTree()
+}})
 let monitoring={errors:{},pending:[]}
 
 // Events belong to a run ID. Keep only the latest record for each macro,
@@ -131,6 +141,7 @@ function triggerState(item,el){
     return ''
   }
   const errors=list.map(t=>monitoring.errors[t.id]||actionIssue(item.action,t.args)).filter(Boolean)
+  if(legacyHost)errors.unshift(upgrade)
   const pending=list.some(t=>monitoring.pending.includes(t.id))
   const expired=t=>monitoring.expired?.includes(t.id)
   const state=monitoring.paused?'paused':list.every(expired)?'expired':errors.length?'error':pending?'pending':'ready'
@@ -173,79 +184,43 @@ async function setPaused(paused){
   try{applyMonitoring(await request('macro.pauseTriggers',{paused}))}
   catch(error){notify(detail(error))}
 }
-function autoRun({id,macroId,triggerId}){
-  if(linkedSave)return
-  // A library dialog may rename, move or delete the selected macro. Its
-  // completion must never replace an authorization prompt for a live run.
-  if(monitoring.paused||!library||find('#macro-pop[open],#macro-triggers[open],#macro-record[open],#macro-timeline[open],#macro-action[open],#macro-run-args[open],#action[open] [data-role^="macro-"]'))return
-  const item=parent(macroId)
-  if(running(item))return
-  const t=enabled(item).find(t=>t.id===triggerId)
-  if(!t||actionIssue(item.action,t.args)||!hasExecutable(item.steps))return
-  if(saved!==version||writing){
-    notify('宏库尚未保存，已跳过本次触发。')
-    return
-  }
-  const invalid=validate(item.steps,callTargets(item))
-  if(invalid){
-    notify(item.name+' · '+invalid.msg)
-    if(visible()&&active===item)edit.reveal(invalid.node)
-    return
-  }
-  start(false,item,{id,label:describeTrigger(t)})
+const blockingDialogs='#macro-pop[open],#macro-triggers[open],#macro-record[open],#macro-timeline[open],#macro-action[open],#macro-run-args[open],#action[open] [data-role^="macro-"]'
+function triggersBlocked(){
+  return !!(isClosing()||linkedSave||!state.saved||picker||find(blockingDialogs))
 }
-
+function syncTriggerGate(){
+  if(!library||!catalogReady)return
+  gate(state.revision,triggersBlocked())
+}
+let confirming=false
 function saveState(){
+  // Rechecking a staged restore or import can replace live editor objects.
+  // Hold the same lock as the original submission until the query finishes.
+  if(confirming!==state.confirming){
+    confirming=state.confirming
+    if(!linkedSave&&!isClosing())document.body.inert=confirming
+  }
   const b=role('macro-save')
-  b.lastChild.textContent=saveError?'重试保存':writing?'保存中':version===saved?'已保存':'保存'
-  b.title=saveError||'保存宏库 (Ctrl+S)'
-  b.classList.toggle('mc-failed',!!saveError)
-  b.disabled=!library||!!writing||version===saved
+  b.lastChild.textContent=state.writing?'保存中':state.conflict?'复制草稿':state.unknown?'核对保存':state.saved?'已保存':state.error?'重试保存':'保存'
+  b.title=state.saved?'保存宏库 (Ctrl+S)':state.error||'保存宏库 (Ctrl+S)'
+  b.classList.toggle('mc-failed',!!state.error&&!state.saved)
+  b.disabled=(!library&&!state.unknown)||state.writing||state.saved
+  syncTriggerGate()
 }
-function persist(){
-  clearTimeout(timer)
-  if(writing)return writing
-  if(!library||version===saved)return Promise.resolve(true)
-  writing=(async()=>{
-    try{
-      while(saved!==version){
-        const target=version
-        const payload=dirty?{updates:[...dirty]}:{library}
-        dirty=new Set()
-        const reason=checkpoint
-        checkpoint=undefined
-        let result
-        try{result=await request('macro.put',{...payload,revision,checkpoint:reason})}
-        catch(error){
-          // Include edits made during the failed write when retrying.
-          dirty=null
-          checkpoint=checkpoint??reason
-          throw error
-        }
-        revision=result.revision
-        saved=target
-        saveError=''
-        applyMonitoring(result.triggers)
-      }
-      return true
-    }catch(error){
-      saveError=detail(error)
-      notify(saveError)
-      return false
-    }finally{writing=null;saveState()}
-  })()
-  saveState()
-  return writing
+function saveDraft(){
+  if(!state.conflict)return persist()
+  const text=h('textarea')
+  text.readOnly=true
+  text.rows=12
+  text.value=JSON.stringify(library)
+  text.ariaLabel='当前宏库草稿'
+  dialog('保留当前宏库草稿',h('p','',state.error+' 以下是整库 JSON，可能包含私人信息，请复制到安全的本地文件。'),text)
+  text.select()
 }
 function changed(item=active,keepRecord=false,stepsOnly=false){
   if(!library)return
-  if(stepsOnly)dirty?.add(item)
-  else dirty=null
-  version++
+  state.changed(stepsOnly?item:null)
   globalFind.invalidate()
-  clearTimeout(timer)
-  timer=setTimeout(persist,240)
-  saveState()
   if(!keepRecord&&!running(item)&&records.delete(item)&&item===active)showRecord()
 }
 // Only input events from the same field and focus session coalesce. A
@@ -280,13 +255,17 @@ async function exclusively(save){
   document.body.inert=true
   try{
     linkedSave=(async()=>{
-      if(!await persist())throw new Error(saveError)
+      const stamp=state.version
+      if(!await persist())throw new Failure('unsaved',state.error)
+      if(stamp!==state.version)throw new Failure('changed','宏库已变化，请重新打开并核对。')
       await save()
     })()
+    syncTriggerGate()
     await linkedSave
   }finally{
     linkedSave=null
-    document.body.inert=false
+    if(!isClosing())document.body.inert=false
+    syncTriggerGate()
   }
 }
 function saveLinked(change,direction){
@@ -297,29 +276,27 @@ function saveLinked(change,direction){
     if(change.owners.some(m=>running(m)||[...background.values()].some(job=>job.macroId?.split(':')[0]===m.id)))
       throw new Error('请等相关宏停止后再操作。')
     for(const item of change.owners)history.watch(item)
-    const result=await request('macro.put',{library:plan.draft,revision,renameShared:plan.renameShared,checkpoint:'bulk'})
-    plan.apply()
-    revision=result.revision
-    saved=++version
-    history.commitLinked(change,direction,library.items)
-    if(plan.renameShared){
-      links.moved(change,direction,result.sharedVersion)
-      edit.sidebar.sharedVariables(result.shared)
-    }
-    for(const item of change.owners)records.delete(item)
-    applyMonitoring(result.triggers)
-    globalFind.invalidate()
-    render()
+    await stage('macro.put',{library:plan.draft,renameShared:plan.renameShared,checkpoint:'bulk'},result=>{
+      plan.apply()
+      history.commitLinked(change,direction,library.items)
+      if(plan.renameShared){
+        links.moved(change,direction,result.sharedVersion)
+        edit.sidebar.sharedVariables(result.shared)
+      }
+      for(const item of change.owners)records.delete(item)
+      globalFind.invalidate()
+      render()
+    })
   })
 }
 function checkTools(){
   if(!library||!catalogReady||linkedSave)return
   find('#tool-menu:popover-open')?.hidePopover()
-  const stamp=version,catalog=catalogVersion,tools=bindingTools()
+  const stamp=state.version,catalog=catalogVersion,tools=bindingTools()
   const plan=definitionMigration(library.items,tools)
   const {changes,issues}=plan
   const owners=new Set(changes.map(c=>c.item))
-  const stale=()=>stamp!==version||catalog!==catalogVersion
+  const stale=()=>stamp!==state.version||catalog!==catalogVersion
   const obsolete='宏库或工具列表已变化，请重新核对。'
   const content=h('div','ma-preview',h('p','',changes.length?
     '可迁移 '+owners.size+' 个宏中的 '+changes.length+' 处旧定义。只更新兼容引用，不改参数、触发器开关或授权。迁移前会保存历史版本，相关步骤的撤销记录将重置。':
@@ -356,18 +333,16 @@ function checkTools(){
       if(jobs.size||background.size||picker)throw new Error('请等宏和异步任务停止后再迁移。')
       const draft=structuredClone(library)
       definitionMigration(draft.items,tools).apply()
-      const result=await request('macro.put',{library:draft,revision,checkpoint:'bulk'})
-      plan.apply()
-      revision=result.revision
-      saved=++version
-      for(const item of owners){
-        history.synchronize(item)
-        records.delete(item)
-      }
-      globalFind.invalidate()
-      applyMonitoring(result.triggers)
-      render()
-      notify('已迁移 '+changes.length+' 处引用。可从「历史版本与回收站」恢复。')
+      await stage('macro.put',{library:draft,checkpoint:'bulk'},()=>{
+        plan.apply()
+        for(const item of owners){
+          history.synchronize(item)
+          records.delete(item)
+        }
+        globalFind.invalidate()
+        render()
+        notify('已迁移 '+changes.length+' 处引用。可从「历史版本与回收站」恢复。')
+      })
     }).catch(error=>notify(error.detail||error.message))
   })
   content.append(h('div','ma-buttons',button('','关闭',()=>d.close()),changes.length?apply:null))
@@ -376,40 +351,36 @@ function removeItem(item){
   return exclusively(async()=>{
     if(running(item)||!library.items.includes(item)||siblings(item.id).length)throw new Error('宏库状态已变化，请重新选择。')
     const draft={...library,items:library.items.filter(i=>i!==item)}
-    const result=await request('macro.put',{library:draft,revision,checkpoint:'delete'})
-    library=draft
-    revision=result.revision
-    saved=++version
-    history.forget(item)
-    globalFind.invalidate()
-    select(active===item?parent(item.parent)||library.items[0]:active)
-    applyMonitoring(result.triggers)
+    await stage('macro.put',{library:draft,checkpoint:'delete'},()=>{
+      library=draft
+      history.forget(item)
+      globalFind.invalidate()
+      select(active===item?parent(item.parent)||library.items[0]:active)
+    })
   }).catch(error=>notify(error.detail||error.message))
 }
 function restoreVersion(params){
   return exclusively(async()=>{
     if(jobs.size||background.size||picker)throw new Error('请等宏和异步任务结束后再恢复。')
-    const result=await request('macro.restore',params)
-    revision=result.revision
-    saved=++version
-    if(result.item){
-      const current=new Map(library.items.map((m,index)=>[m.id,index]))
-      for(const item of [result.item,...result.also]){
-        const i=current.get(item.id)
-        if(i===undefined)library.items.push(item)
-        else if(item===result.item){
-          history.forget(library.items[i])
-          records.delete(library.items[i])
-          library.items[i]=item
-        }else library.items[i].triggers=item.triggers
-      }
-    }else library=result.library
-    globalFind.invalidate()
-    edit.batch.clear()
-    edit.sidebar.dismiss()
-    select(result.item||parent(active?.id)||library.items[0],true)
-    applyMonitoring(result.triggers)
-    notify(result.preserved?'已恢复。原文件保留在 macros/'+result.preserved:'已恢复，找回的触发器已停用。')
+    await stage('macro.restore',params,result=>{
+      if(result.item){
+        const current=new Map(library.items.map((m,index)=>[m.id,index]))
+        for(const item of [result.item,...result.also]){
+          const i=current.get(item.id)
+          if(i===undefined)library.items.push(item)
+          else if(item===result.item){
+            history.forget(library.items[i])
+            records.delete(library.items[i])
+            library.items[i]=item
+          }else library.items[i].triggers=item.triggers
+        }
+      }else library=result.library
+      globalFind.invalidate()
+      edit.batch.clear()
+      edit.sidebar.dismiss()
+      select(result.item||parent(active?.id)||library.items[0],true)
+      notify(result.preserved?'已恢复。原文件保留在 macros/'+result.preserved:'已恢复，找回的触发器已停用。')
+    })
   }).catch(error=>notify(error.detail||error.message))
 }
 async function travel(direction){
@@ -428,15 +399,22 @@ async function travel(direction){
   if(result.recovered)notify('已恢复调用，沿用从历史版本找回的「'+result.recovered.name+'」。')
   if(result.kept)notify('已恢复原步骤。「'+result.kept.name+'」有改动、正在运行或仍被引用，已保留。')
 }
+export function macrosSaved(){return !linkedSave&&state.saved}
 export async function flushMacros(){
-  if(linkedSave)await linkedSave.catch(()=>{})
+  syncTriggerGate()
+  let failed=false
+  if(linkedSave){
+    try{await linkedSave}
+    catch{failed=true}
+  }
   await discardRecording()
   if(jobs.size||background.size){
     const done=Promise.all(allJobs().map(job=>job.done))
     stopAll()
     await Promise.race([done,new Promise(resolve=>setTimeout(resolve,3500))])
   }
-  return persist()
+  const saved=await persist()
+  return saved&&!failed&&macrosSaved()
 }
 export function suspendMacros(){
   if(!visible())return
@@ -455,6 +433,7 @@ export function leaveMacros(){
   find('.chat-item.active')?.setAttribute('aria-current','true')
 }
 export function macroKeys(e){
+  if(linkedSave||state.confirming)return true
   if(find('dialog[open]'))return false
   if((e.ctrlKey||e.metaKey)&&e.shiftKey&&!e.altKey&&e.key.toLowerCase()==='l'){
     e.preventDefault()
@@ -484,7 +463,7 @@ export function macroKeys(e){
       travel(key==='z'&&!e.shiftKey?'undo':'redo')
       return true
     }
-    if(e.key.toLowerCase()==='s'){e.preventDefault();persist();return true}
+    if(e.key.toLowerCase()==='s'){e.preventDefault();saveDraft();return true}
     if(e.key==='Enter'){e.preventDefault();role('macro-run').click();return true}
   }
   return e.key==='Escape'
@@ -533,13 +512,10 @@ function actions(){
   triggerButtons()
   saveState()
 }
-let catalogReady=false,announced=false
+let catalogReady=false
 function readyForStartup(){
   role('macro-check-tools').disabled=!library||!catalogReady
-  if(announced||!library||!catalogReady||isClosing())return
-  announced=true
-  if(library.items.some(item=>enabled(item).some(t=>t.kind==='startup')))
-    request('macro.ready',{revision}).catch(error=>notify(detail(error)))
+  syncTriggerGate()
 }
 async function loadLibrary(){
   tree.replaceChildren()
@@ -548,7 +524,7 @@ async function loadLibrary(){
     const loaded=await request('macro.open')
     library=loaded.library
     if(loaded.recoverable)notify('未找到当前宏库，可从「历史版本与回收站」找回。')
-    revision=loaded.revision
+    state.open(loaded.revision)
     applyMonitoring(loaded.triggers)
     render()
     globalFind.invalidate()
@@ -1202,43 +1178,63 @@ async function checkStart(job){
     }
   }
 }
-function start(pick=false,item=active,trigger=null,debug=false,args){
-  const current=running(item)
-  if(isClosing()||(current&&!(pick&&current.repair&&!current.stopping))||(pick&&picker))return
+function registerRun({id,item,pick,trigger,debug}){
   let resolve
   const done=new Promise(r=>resolve=r)
   const prefix=trigger?item.name+' · '+trigger.label+' · ':debug?'调试 · ':''
-  const job={id:uuid(),shortcut:'Esc 停止',pick,resolve,done,item,trigger,prefix,events:new Map()}
+  const job={id,shortcut:'Esc 停止',pick,resolve,done,item,trigger,prefix,events:new Map()}
   if(debug){
     job.debug={state:'starting'}
     job.expanded=true
   }
-  jobs.set(job.id,job)
+  if(trigger){
+    job.started=true
+    job.children=callSnapshot(item,parent,callTargets(item))
+  }
+  jobs.set(id,job)
   if(pick)picker=job
   else records.set(item,job)
   if(!trigger)dismissOverlay()
   if(item===active)showRecord()
   refreshJobs(job)
+  return job
+}
+function startedRun({id,macroId,triggerId,revision}){
+  if(byId(id))return
+  const item=library&&parent(macroId)
+  const trigger=enabled(item).find(t=>t.id===triggerId)
+  // A start can cross a gate change in transit. Do not bind its prompts or
+  // execution markers to a newer draft, or replace an active manual run.
+  if(!trigger||running(item)||revision!==state.revision||triggersBlocked()){
+    request('macro.stop',{id}).catch(error=>notify(detail(error)))
+    return
+  }
+  registerRun({id,item,trigger:{id:triggerId,label:describeTrigger(trigger)}})
+}
+function start(pick=false,item=active,debug=false,args){
+  const current=running(item)
+  if(isClosing()||(current&&!(pick&&current.repair&&!current.stopping))||(pick&&picker))return
+  const job=registerRun({id:uuid(),item,pick,debug})
   ;(async()=>{
     if(pick?.target?.scope==='foreground'){
       await new Promise(resolve=>setTimeout(resolve,2500))
       if(job.stopping||isClosing()||active!==item)return complete(job,null,true)
     }
     if(!pick){
-      if(!await persist())return complete(job,saveError)
+      if(!await persist())return complete(job,state.error)
       if(job.stopping)return complete(job,null,true)
       job.children=callSnapshot(item,parent,callTargets(item))
     }
     job.started=true
     refreshJobs(job)
     if(pick)await request('macro.'+pick.key,{id:job.id,title:pick.title,target:pick.target,runId:current?.id})
-    else await request('macro.run',{id:job.id,revision,macroId:item?.id,trigger:trigger?.id,args,debug:debug||undefined,repair:!trigger})
+    else await request('macro.run',{id:job.id,revision:state.revision,macroId:item?.id,args,debug:debug||undefined,repair:true})
   })().catch(error=>{
     if(!jobs.has(job.id))return
     if(job.started&&['hostTimeout','disconnected'].includes(error.code))return checkStart(job)
     complete(job,detail(error))
   })
-  return done
+  return job.done
 }
 async function loadOptions(pick){
   if(picker)return notify('请先完成当前选择。')
@@ -1342,6 +1338,7 @@ function withoutNote(target){
 export function initMacros(config){
   uuid=config.uuid
   isClosing=config.isClosing
+  new MutationObserver(syncTriggerGate).observe(document.body,{subtree:true,attributes:true,attributeFilter:['open','inert']})
   pickers={pickWindow,stopPicker:()=>stop(picker)}
   if(navigator.platform.startsWith('Win')){
     pickers.testTarget=async target=>{
@@ -1374,11 +1371,11 @@ export function initMacros(config){
   role('macro-assist').onclick=()=>{
     const item=active
     if(item?.kind!=='macro'||running(item)||linkedSave||find('dialog[open]'))return
-    const stamp=version,catalog=catalogVersion,record=records.get(item)
+    const stamp=state.version,catalog=catalogVersion,record=records.get(item)
     assist({item,items:library.items,selected:edit.batch.selected(),targets:callTargets(item),uuid,
       failure:record?.state==='error'?record.message:undefined,
       current:()=>active===item&&parent(item.id)===item&&!running(item)&&!isClosing()&&!linkedSave&&
-        version===stamp&&catalogVersion===catalog,
+        state.version===stamp&&catalogVersion===catalog,
       commit(plan){
         plan.apply(item)
         edit.batch.clear()
@@ -1438,42 +1435,41 @@ export function initMacros(config){
     path:item=>path(item).join(' / '),triggerName:describeTrigger,
     async snapshot(){
       if(linkedSave||!await persist())throw new Error('请先保存当前修改。')
-      return revision
+      return state.revision
     },
     appendPackage(plan,expected,prepare=()=>plan){
       return exclusively(async()=>{
-        if(expected!==revision)throw new Error('宏库已变化，请重新打开文件核对导入预览。')
+        if(expected!==state.revision)throw new Error('宏库已变化，请重新打开文件核对导入预览。')
         const {items,ticket}=await prepare()
-        const result=await request('macro.importPackage',{items,revision,ticket,sharedNames:plan.sharedNames})
-        revision=result.revision
-        saved=++version
-        library.items.push(...items)
-        globalFind.invalidate()
-        applyMonitoring(result.triggers)
-        select(parent(plan.root.id),true)
+        await stage('macro.importPackage',{items,ticket,sharedNames:plan.sharedNames},()=>{
+          library.items.push(...items)
+          globalFind.invalidate()
+          select(parent(plan.root.id),true)
+        })
       })
     },
     async commit(item,apply,{affected=[],created,staleInput}={}){
-      if(!await persist()||running(item))return false
-      const undo=apply()
-      checkpoint='bulk'
-      changed(item,true)
-      const target=version
-      if(!await persist()){
-        undo()
-        globalFind.invalidate()
-        if(version===target){version=saved;saveError='';dirty=new Set();checkpoint=undefined;saveState()}
-        return false
-      }
-      if(created)history.record(item,{created})
-      else history.synchronize(item)
-      records.delete(item)
-      for(const owner of affected){
-        history.synchronize(owner)
-        if(!running(owner))records.delete(owner)
-      }
-      if(staleInput)history.invalidateInputs(item,library.items,staleInput)
-      render()
+      await exclusively(async()=>{
+        if(running(item))throw new Error('请等当前宏停止后再操作。')
+        // These reversible plans keep references to the live nodes. Snapshot
+        // the draft and undo it synchronously, before yielding to the host.
+        const undo=apply()
+        let draft
+        try{draft=structuredClone(library)}finally{undo()}
+        await stage('macro.put',{library:draft,checkpoint:'bulk'},()=>{
+          apply()
+          if(created)history.record(item,{created})
+          else history.synchronize(item)
+          records.delete(item)
+          for(const owner of affected){
+            history.synchronize(owner)
+            if(!running(owner))records.delete(owner)
+          }
+          if(staleInput)history.invalidateInputs(item,library.items,staleInput)
+          globalFind.invalidate()
+          render()
+        })
+      })
       return true
     }
   })
@@ -1508,27 +1504,27 @@ export function initMacros(config){
     const issue=definitionIssue(item.action)
     if(issue)return notify(issue)
     editTriggers({item,library,uuid,tools:contributions(),pickers,errors:monitoring.errors,save:async (triggers,maxRunSeconds)=>{
-      if(!await persist())return false
-      const old=item.triggers,oldLimit=item.maxRunSeconds
-      const setLimit=n=>{if(n===undefined)delete item.maxRunSeconds;else item.maxRunSeconds=n}
-      setLimit(maxRunSeconds)
-      item.triggers=triggers
-      changed()
-      const ok=await persist()
-      if(!ok){item.triggers=old;setLimit(oldLimit);version=saved;saveError='';saveState()}
-      libraryTree()
-      triggerButtons()
-      return ok
+      await exclusively(async()=>{
+        await state.saveTriggers(item,triggers,maxRunSeconds,()=>{
+          if(!running(item)&&records.delete(item)&&item===active)showRecord()
+          globalFind.invalidate()
+          libraryTree()
+          triggerButtons()
+          if(legacyHost&&enabled(item).length)notify(upgrade)
+        })
+      })
+      return true
     }})
   }
   role('macro-new').onclick=()=>create('macro')
   role('macro-check-tools').onclick=checkTools
   role('macro-versions').onclick=async()=>{
-    if(!linkedSave&&await persist())showVersions(library,revision,restoreVersion)
+    if(!linkedSave&&await persist())showVersions(library,state.revision,restoreVersion)
   }
   role('macro-folder').onclick=()=>create('folder')
   async function run(debug,item=active,initialArgs){
     if(linkedSave||running(item)||item?.kind!=='macro')return
+    if(state.unknown||state.conflict)return notify(state.error)
     if(!hasExecutable(item.steps))return notify('请先在「'+item.name+'」中添加并启用可执行的步骤。')
     const error=validate(item.steps,callTargets(item))
     if(error){
@@ -1544,14 +1540,14 @@ export function initMacros(config){
       args=await runArgs({item,pickers,debug,initialArgs})
       if(args===null||active!==item)return
     }
-    if(!linkedSave&&parent(item.id)===item&&!running(item))start(false,item,null,debug,args)
+    if(!linkedSave&&parent(item.id)===item&&!running(item))start(false,item,debug,args)
   }
   role('macro-run').onclick=()=>run(false)
   role('macro-run-pause').onclick=()=>pause(running(),true)
   role('macro-run-resume').onclick=()=>pause(running(),false)
   role('macro-debug').onclick=()=>run(true)
   for(const action of ['pause','continue','step','over'])role('macro-debug-'+action).onclick=()=>debugControl(action)
-  role('macro-save').onclick=persist
+  role('macro-save').onclick=saveDraft
   role('macro-stop').onclick=()=>stop(running())
   status.onclick=()=>{
     if(!log.childElementCount)return
@@ -1570,7 +1566,11 @@ export function initMacros(config){
   })
   runtimeEvents.addEventListener('macro.shared',({detail})=>edit.sidebar.sharedVariables(detail))
   runtimeEvents.addEventListener('macro.triggers',({detail})=>{if(library)applyMonitoring(detail)})
-  runtimeEvents.addEventListener('macro.trigger',({detail})=>{if(!config.isClosing())autoRun(detail)})
+  runtimeEvents.addEventListener('macro.started',({detail})=>startedRun(detail))
+  runtimeEvents.addEventListener('macro.triggerError',({detail:{macroId,error}})=>{
+    const item=library&&parent(macroId)
+    notify(item?item.name+' · '+error:error)
+  })
   runtimeEvents.addEventListener('macro.hotkey',({detail})=>{
     const job=jobs.get(detail.id)
     if(job)job.shortcut=detail.enabled?'Esc 停止当前 · Ctrl + Alt + End 全部急停':'全局快捷键不可用 · 返回工作台按 Esc'

@@ -2,7 +2,7 @@
 //! session. The registry rechecks permissions on every call. No samples are
 //! passed to the model or to event providers.
 use super::{Data, Entry, Snapshot, State, draft};
-use crate::mcp::CallError;
+use crate::domain::CallError;
 use base64::prelude::*;
 use serde_json::{Value, json};
 use std::{
@@ -265,7 +265,7 @@ mod tests {
             precise: false,
             precision: Default::default(),
             content: Default::default(),
-            stop: false.into(),
+            stop: Arc::default(),
             paused: false.into(),
             data: Mutex::new(Data::new()),
             fixed: None,

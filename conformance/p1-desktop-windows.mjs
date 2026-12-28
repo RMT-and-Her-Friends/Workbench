@@ -1,5 +1,6 @@
 // A private WPF form and a separate GDI surface. No keyboard, mouse, desktop
 // capture or system clipboard operations. Run after staging the Windows plugins.
+import {desktopFixture} from './desktop-fixture.mjs'
 import assert from 'node:assert/strict'
 import {spawn} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
@@ -18,46 +19,8 @@ const output = process.env.RMT_WORKBENCH_EXE ? path.dirname(process.env.RMT_WORK
   : fileURLToPath(new URL('../target/'+profile+'/',import.meta.url))
 const title = 'RMT Export '+randomUUID()
 const secret = randomUUID()
-const script = `
-  $ErrorActionPreference = 'Stop'
-  $ProgressPreference = 'SilentlyContinue'
-  Add-Type -AssemblyName PresentationFramework,System.Windows.Forms
-  [xml]$xaml = @'
-<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        ShowActivated="False" Width="320" Height="230">
-  <StackPanel Margin="8">
-    <TextBox AutomationProperties.AutomationId="message" AutomationProperties.Name="Message"/>
-    <PasswordBox AutomationProperties.AutomationId="secret" Name="secret"/>
-    <CheckBox AutomationProperties.AutomationId="ready" Content="Ready" IsChecked="True"/>
-    <ListBox SelectionMode="Multiple">
-      <ListBoxItem AutomationProperties.AutomationId="option" Content="Alpha"/>
-    </ListBox>
-    <Button Content="Duplicate"/>
-    <Button Content="Duplicate"/>
-  </StackPanel>
-</Window>
-'@
-  $window = [Windows.Markup.XamlReader]::Load([Xml.XmlNodeReader]::new($xaml))
-  $window.Title = $env:RMT_P1_TITLE
-  $window.FindName('secret').Password = $env:RMT_P1_SECRET
-  $surface = [Windows.Forms.Form]::new()
-  $surface.Text = $env:RMT_P1_TITLE + ' GDI'
-  $surface.BackColor = [Drawing.Color]::SeaGreen
-  $surface.ClientSize = [Drawing.Size]::new(180,100)
-  # Initialize the WinForms surface after WPF has taken the launcher's
-  # first-show flags. Both windows must be visible before enumeration.
-  $window.Add_ContentRendered({
-    $surface.Show()
-    $surface.Update()
-    [Console]::WriteLine('READY '+$PID)
-  })
-  [void][Windows.Application]::new().Run($window)
-`
 const root = await mkdtemp(path.join(await realpath(os.tmpdir()),'rmt-export-'))
-const fixture = spawn(path.join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe'),
-  ['-NoProfile','-NonInteractive','-STA','-EncodedCommand',Buffer.from(script,'utf16le').toString('base64')],
-  {windowsHide:true,timeout:60000,stdio:['ignore','pipe','inherit'],
-    env:{...process.env,RMT_P1_TITLE:title,RMT_P1_SECRET:secret}})
+const fixture = desktopFixture(root,'uia',{RMT_P1_TITLE:title,RMT_P1_SECRET:secret})
 const exited = once(fixture,'close')
 
 async function withPlugin(pack,windowTitle,test) {

@@ -1,4 +1,4 @@
-//! The native window and chat worker share one lease on the data directory.
+//! The native window and workbench host share one lease on the data directory.
 use crate::Result;
 use std::{
     fs::{self, File, TryLockError},

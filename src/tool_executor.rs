@@ -1,8 +1,8 @@
 //! Shared, host-managed consent and dispatch for a chat generation or a local macro run.
 //! The caller resolves an entry from the native registry. Tool data never supplies code.
 use crate::{
-    ai_tools,
-    mcp::{CallError, ClickCheck, Dispatch, Effect, Entry},
+    domain::{CallError, ClickCheck, Dispatch, Effect, Entry},
+    tools,
 };
 use serde_json::{Value, json};
 use std::{
@@ -18,7 +18,7 @@ use std::{
 };
 
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(180);
-pub const CANCELLED: &str = "已取消";
+pub(crate) use crate::domain::CANCELLED;
 // A failed checkpoint or disconnected reporter aborts the host operation.
 // Keep this signal distinct from arbitrary text supplied by tools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -319,7 +319,7 @@ impl<'a> ToolSession<'a> {
     #[cfg(windows)]
     pub fn foreground_window(&self) -> Result<ForegroundWindow<'a>, String> {
         self.check()?;
-        let (id, title) = rmt_window::foreground_window(crate::mcp::window_session()?)?;
+        let (id, title) = rmt_window::foreground_window(crate::domain::window_session()?)?;
         self.grants.bind_foreground(id, title)
     }
 
@@ -406,7 +406,7 @@ impl<'a> ToolSession<'a> {
         let name = step.name;
         let local = matches!(self.origin, Origin::Macro);
         self.check()?;
-        let mut action = match ai_tools::prepare(
+        let mut action = match tools::prepare(
             entry,
             arguments,
             &*self.grants.windows.lock().map_err(|_| STALE)?,
@@ -414,7 +414,7 @@ impl<'a> ToolSession<'a> {
             Ok(action) => action,
             Err(message) => return step.error("invalid_arguments", &message),
         };
-        if !local && action.input.len() > crate::ai_store::STEP_INPUT_LIMIT {
+        if !local && action.input.len() > crate::domain::STEP_INPUT_LIMIT {
             return step.error(
                 "invalid_arguments",
                 "工具参数过长，无法完整显示和保存，请缩短后重试。",
@@ -632,7 +632,7 @@ impl<'a> ToolSession<'a> {
                 if let Err(message) = validate(&value) {
                     return failed("condition_failed", &message, None, fallback);
                 }
-                let mut summary = ai_tools::summary(name, &value);
+                let mut summary = tools::summary(name, &value);
                 if entry.spec["group"] == "input"
                     && value["mode"] == "foreground"
                     && let Some(backend) = value["backend"].as_str()
@@ -1008,7 +1008,7 @@ mod tests {
         let mut entry = tool(|_| Ok(json!({"updated":true})));
         entry.spec = json!({"name":name,"group":"uia","approval":true,"confirm":"once"});
         let args = json!({"window_id":"id","name":"收件人","parent_id":"form","value":"私人信息"});
-        assert!(ai_tools::prepare(&entry, &args.to_string(), &HashMap::new()).is_err());
+        assert!(tools::prepare(&entry, &args.to_string(), &HashMap::new()).is_err());
         grants
             .windows
             .lock()

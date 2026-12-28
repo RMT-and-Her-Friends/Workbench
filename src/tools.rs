@@ -1,6 +1,6 @@
 //! Host-side consent and presentation for discovered MCP tools. No tool
 //! implementation or executable path is supplied by the model or the WebView.
-use crate::mcp::Entry;
+use crate::domain::Entry;
 use serde::{
     Deserialize, Deserializer,
     de::{Error, MapAccess, Visitor},
@@ -557,6 +557,11 @@ pub fn summary(name: &str, v: &Value) -> String {
         "move_mouse" | "drag_mouse" => format!("到达 ({}, {})", v["x"], v["y"]),
         "input_sequence" | "input_track" | "screen_track" => {
             format!("已完成 {} 步", v["completed"])
+        }
+        "list_ocr_languages"
+            if v["languages"].as_array().is_some_and(Vec::is_empty) && v["text"].is_string() =>
+        {
+            "没有可用的 OCR 语言，展开查看下载方法".into()
         }
         "list_ocr_languages" => format!("已安装 {} 种语言", count("languages")),
         "read_text" => format!("识别出 {} 行文字{note}", count("lines")),

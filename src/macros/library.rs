@@ -8,6 +8,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -385,17 +386,50 @@ fn patch(lib: &mut Value, changes: &Value) -> Result<(), String> {
 #[derive(Default)]
 pub(super) struct Book {
     verified: String,
+    // The lowered tree is immutable. Old revisions live only as long as
+    // their running roots or asynchronous children still reference them.
+    program: Option<Arc<Value>>,
     automatic: Option<Instant>,
 }
 
 type Loaded = Result<(Value, Vec<Binding>), String>;
 
 impl Book {
+    pub(super) fn revision(&self) -> &str {
+        &self.verified
+    }
+
+    fn verified(&mut self, revision: String) {
+        if self.verified != revision {
+            self.program = None;
+            self.verified = revision;
+        }
+    }
+
+    pub(super) fn program(&mut self, root: &Path, expected: &str) -> Result<Arc<Value>, String> {
+        // Even a cache hit rechecks the file contents: timestamps and lengths
+        // alone cannot distinguish an external edit from the saved version.
+        let disk = Disk::read(root, Some(expected))?;
+        if self.verified == disk.revision
+            && let Some(program) = &self.program
+        {
+            return Ok(Arc::clone(program));
+        }
+        let lib = disk.parse()?;
+        if self.verified != disk.revision {
+            validate(&lib)?;
+        }
+        let program = Arc::new(super::inline::snapshot(lib)?);
+        self.verified(disk.revision);
+        self.program = Some(Arc::clone(&program));
+        Ok(program)
+    }
+
     pub(super) fn open(&mut self, root: &Path, expected: Option<&str>) -> Loaded {
         let disk = Disk::read(root, expected)?;
         let lib = disk.parse()?;
         let bindings = validate(&lib)?;
-        self.verified = disk.revision.clone();
+        self.verified(disk.revision.clone());
         let mut result = json!({"revision":disk.revision});
         if disk.revision.is_empty()
             && disk.dir.join("versions").is_dir()
@@ -490,9 +524,9 @@ impl Book {
                     remove_version(&path);
                 }
             }
-            self.verified = digest(&data);
+            self.verified(digest(&data));
         } else {
-            self.verified = disk.revision;
+            self.verified(disk.revision);
         }
         Ok((json!({"revision":self.verified}), bindings))
     }
@@ -531,6 +565,42 @@ mod tests {
         {"id":"m","kind":"macro","name":"测试","steps":[],"parent":"f","triggers":[
             {"id":"t","kind":"interval","seconds":60,"enabled":true}
         ]}]})
+    }
+
+    #[test]
+    fn runs_share_one_lowered_revision_and_detect_external_edits_of_the_same_length() {
+        let root = &Temp::new().0;
+        let mut book = Book::default();
+        let mut lib = fixture();
+        lib["items"][1]["steps"] = json!([
+            {"kind":"comment","id":"note","note":"editor only"},
+            {"kind":"return","id":"result","value":1}
+        ]);
+        let (saved, _) = book
+            .save(root, &json!({"revision":"","library":lib}))
+            .unwrap();
+        let revision = saved["revision"].as_str().unwrap();
+        let first = book.program(root, revision).unwrap();
+        let second = book.program(root, revision).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first["items"][1]["steps"][0]["value"], 1);
+        assert_eq!(book.open(root, None).unwrap().0["library"], lib);
+        assert!(Arc::ptr_eq(&first, &book.program(root, revision).unwrap()));
+        lib["items"][1]["steps"][1]["value"] = json!(2);
+        let (changed, _) = book
+            .save(root, &json!({"revision":revision,"library":lib}))
+            .unwrap();
+        let revision = changed["revision"].as_str().unwrap();
+        let next = book.program(root, revision).unwrap();
+        assert!(!Arc::ptr_eq(&first, &next));
+        assert_eq!(first["items"][1]["steps"][0]["value"], 1);
+        assert_eq!(next["items"][1]["steps"][0]["value"], 2);
+        let path = root.join("macros/library.json");
+        let before = fs::metadata(&path).unwrap().len();
+        lib["items"][1]["steps"][1]["value"] = json!(3);
+        fs::write(&path, serde_json::to_vec(&lib).unwrap()).unwrap();
+        assert_eq!(before, fs::metadata(&path).unwrap().len());
+        assert_eq!(book.program(root, revision).unwrap_err(), CONFLICT);
     }
 
     #[test]

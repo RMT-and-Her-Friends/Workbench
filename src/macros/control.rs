@@ -198,7 +198,7 @@ impl RunControl {
 mod tests {
     use super::*;
     use crate::{
-        mcp::Entry,
+        domain::Entry,
         tool_executor::{Approval, Grants, Origin, Step, ToolSession},
     };
     use std::{sync::mpsc, thread};

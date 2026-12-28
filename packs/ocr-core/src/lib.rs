@@ -19,6 +19,7 @@ use windows_future::AsyncStatus;
 
 const UNAVAILABLE: &str = "无法启动 Windows OCR，请检查系统 OCR 语言组件。";
 const LANGUAGE: &str = "此 OCR 语言不可用，请先用 list_ocr_languages 查看已安装的语言标记。";
+const INSTALL: &str = "联网后，在 Windows 设置 → 时间和语言中添加所需语言，或打开「语言选项」下载语言功能。若仍缺少 OCR 或本机无法联网，请查看插件说明 README.md 中的「下载和离线安装 OCR」，可用另一台电脑下载微软安装文件。";
 const FAILED: &str = "Windows OCR 识别失败，请检查图像和语言组件。";
 const MAX_TEXT: usize = 16 * 1024;
 const MAX_LINES: usize = 128;
@@ -40,6 +41,13 @@ impl Drop for Apartment {
     }
 }
 
+fn missing_language(tag: Option<&str>) -> String {
+    match tag {
+        Some(tag) => format!("本机 Windows OCR 无法使用「{tag}」。{INSTALL}"),
+        None => format!("本机没有可用的 Windows OCR 语言。{INSTALL}"),
+    }
+}
+
 fn engine(tag: Option<&str>) -> Result<OcrEngine, String> {
     if let Some(tag) = tag {
         if tag.is_empty()
@@ -49,12 +57,19 @@ fn engine(tag: Option<&str>) -> Result<OcrEngine, String> {
             return Err(LANGUAGE.into());
         }
         let language = Language::CreateLanguage(&HSTRING::from(tag)).map_err(|_| LANGUAGE)?;
-        return OcrEngine::TryCreateFromLanguage(&language).map_err(|_| LANGUAGE.into());
+        if !OcrEngine::IsLanguageSupported(&language).map_err(|_| UNAVAILABLE)? {
+            return Err(missing_language(Some(tag)));
+        }
+        return OcrEngine::TryCreateFromLanguage(&language).map_err(|_| UNAVAILABLE.into());
     }
-    OcrEngine::TryCreateFromUserProfileLanguages()
-        .or_else(|_| {
-            OcrEngine::TryCreateFromLanguage(&OcrEngine::AvailableRecognizerLanguages()?.GetAt(0)?)
-        })
+    if let Ok(preferred) = OcrEngine::TryCreateFromUserProfileLanguages() {
+        return Ok(preferred);
+    }
+    let installed = OcrEngine::AvailableRecognizerLanguages().map_err(|_| UNAVAILABLE)?;
+    if installed.Size().map_err(|_| UNAVAILABLE)? == 0 {
+        return Err(missing_language(None));
+    }
+    OcrEngine::TryCreateFromLanguage(&installed.GetAt(0).map_err(|_| UNAVAILABLE)?)
         .map_err(|_| UNAVAILABLE.into())
 }
 
@@ -78,7 +93,15 @@ fn installed_languages() -> WinResult<Value> {
         languages.push(json!({"tag":lang.LanguageTag()?.to_string_lossy(),"name":lang.DisplayName()?.to_string_lossy()}));
     }
     let default_language = engine(None).ok().and_then(|e| tag_of(&e).ok());
-    Ok(json!({"languages":languages,"default_language":default_language}))
+    Ok(language_report(languages, default_language))
+}
+
+fn language_report(languages: Vec<Value>, default_language: Option<String>) -> Value {
+    let mut report = json!({"languages":languages,"default_language":default_language});
+    if languages.is_empty() {
+        report["text"] = missing_language(None).into();
+    }
+    report
 }
 
 fn bitmap(frame: &mut Frame) -> WinResult<SoftwareBitmap> {
@@ -441,6 +464,22 @@ impl Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_languages_explain_download_and_offline_setup() {
+        let empty = language_report(vec![], None);
+        assert_eq!(empty["languages"], json!([]));
+        assert!(empty["default_language"].is_null());
+        let requested = missing_language(Some("zh-CN"));
+        assert!(requested.contains("zh-CN"));
+        for message in [empty["text"].as_str().unwrap(), &requested] {
+            assert!(message.contains("语言选项"));
+            assert!(message.contains("离线安装 OCR"));
+        }
+        let installed = language_report(vec![json!({"tag":"en-US"})], Some("en-US".into()));
+        assert!(installed.get("text").is_none());
+        assert_eq!(installed["default_language"], "en-US");
+    }
 
     fn search(row: &Row, text: &str, regex: bool, case: bool) -> Value {
         let mut query = Query::find(text, regex, case, MAX_MATCHES).unwrap();

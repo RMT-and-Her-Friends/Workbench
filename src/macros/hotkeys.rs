@@ -1,5 +1,67 @@
-//! Thread-local registrations for the macro scheduler's Windows message queue.
+//! Ordinary shortcuts belong to the scheduler. Emergency cancellation owns
+//! a separate message queue so a stalled IPC handler cannot delay the stop.
+use super::Stops;
 use std::time::Instant;
+
+pub(super) const STOP: &str = "Ctrl+Alt+End";
+
+pub(super) struct Emergency {
+    close: std::sync::mpsc::Sender<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Emergency {
+    pub(super) fn listen(stops: Stops) -> Option<Self> {
+        if !cfg!(windows) || cfg!(test) {
+            return None;
+        }
+        Self::spawn(stops, |keys| keys.register(STOP).is_ok())
+    }
+
+    fn spawn(
+        stops: Stops,
+        register: impl FnOnce(&mut Hotkeys) -> bool + Send + 'static,
+    ) -> Option<Self> {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let (ready, status) = mpsc::channel();
+        let (close, shutdown) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("macro-emergency".into())
+            .spawn(move || {
+                let mut keys = Hotkeys::default();
+                if !register(&mut keys) || ready.send(()).is_err() {
+                    return;
+                }
+                loop {
+                    let quit = shutdown.recv_timeout(Duration::from_millis(8));
+                    // Drain before disarming, including a notification racing
+                    // the last completed job or a WebView reload.
+                    if !keys.drain().is_empty() {
+                        stops.emergency();
+                    }
+                    if !matches!(quit, Err(mpsc::RecvTimeoutError::Timeout)) {
+                        return;
+                    }
+                }
+            })
+            .ok()?;
+        status.recv().ok()?;
+        Some(Self {
+            close,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Emergency {
+    fn drop(&mut self) {
+        let _ = self.close.send(());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
 
 pub(super) struct Press {
     pub key: String,
@@ -185,6 +247,89 @@ impl Hotkeys {
 mod tests {
     use super::*;
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_9, VK_A, VK_F24, VK_NUMPAD9, VK_Q};
+
+    #[test]
+    fn emergency_stops_running_and_queued_jobs_while_storage_blocks_a_full_inbox() {
+        use crate::macros::{
+            End, RunControl,
+            tasks::{
+                Emit, Pool,
+                tests::{finish_cancelled, register},
+            },
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        use std::time::Duration;
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            System::Threading::GetCurrentThreadId,
+            UI::WindowsAndMessaging::PostThreadMessageW,
+        };
+        let stops = Stops::default();
+        let pool = Arc::new(Pool::default());
+        stops.bind("page", &pool);
+        let emit: Emit = Arc::new(|_, _| true);
+        let live = RunControl::new("root", &Arc::new(AtomicBool::new(false)), 0, &emit);
+        let start = stops.reserve("page", "root", Some("root")).unwrap();
+        stops.activate(start, "root", &live, false).unwrap();
+        let child = register(&pool, "child", &["root"]);
+        let detached = register(&pool, "detached", &[]);
+
+        // The host is inside a simulated synchronous save and cannot read
+        // its bounded inbox until storage is released by this test.
+        let (inbox, requests) = mpsc::sync_channel(1);
+        let (saving, entered) = mpsc::sync_channel(0);
+        let (release, storage) = mpsc::channel();
+        let host = std::thread::spawn(move || {
+            saving.send(()).unwrap();
+            storage.recv().unwrap();
+            requests.recv().unwrap()
+        });
+        entered.recv().unwrap();
+        inbox
+            .try_send(stops.reserve("page", "queued", Some("m")).unwrap())
+            .unwrap();
+        assert!(matches!(
+            inbox.try_send(stops.reserve("page", "extra", None).unwrap()),
+            Err(mpsc::TrySendError::Full(_))
+        ));
+        let (tx, rx) = mpsc::channel();
+        // A private thread notification exercises the same drain path as
+        // RegisterHotKey without registering a shortcut or synthesizing input.
+        let _listener = Emergency::spawn(stops.clone(), move |keys| {
+            keys.drain();
+            keys.ids.get_mut().insert(0x4000, Some(STOP.into()));
+            tx.send(unsafe { GetCurrentThreadId() }).is_ok()
+        })
+        .unwrap();
+        let thread = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        unsafe { PostThreadMessageW(thread, WM_HOTKEY, WPARAM(0x4000), LPARAM(0)).unwrap() };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !live.cancelled()
+            || !child.load(Ordering::Acquire)
+            || !detached.load(Ordering::Acquire)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the listener never observed WM_HOTKEY"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!host.is_finished());
+        assert!(stops.automatic("late", "other").is_err());
+        release.send(()).unwrap();
+        let pending = host.join().unwrap();
+        assert_eq!(stops.take_interrupt(), Some(true));
+        let control = RunControl::new("queued", &Arc::new(AtomicBool::new(false)), 0, &emit);
+        assert!(stops.activate(pending, "queued", &control, false).is_err());
+        assert_eq!(live.finish(&mut Ok(None)), End::Stopped);
+        finish_cancelled(&pool, "child");
+        finish_cancelled(&pool, "detached");
+        assert!(!pool.running());
+    }
 
     #[test]
     fn a_queued_press_cannot_follow_a_shortcut_to_its_new_window() {

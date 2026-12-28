@@ -1,7 +1,7 @@
 //! Recording produces inert proposals. The editor must explicitly insert them;
 //! the normal macro preflight and permissions still apply at playback.
 use super::{Snapshot, hit, track::reached_drag_threshold};
-use crate::{macro_engine::Engine, mcp::Entry};
+use crate::{domain::Entry, macro_engine::Engine};
 use serde_json::{Value, json};
 
 const CLICK_MAX_MS: u64 = 500;

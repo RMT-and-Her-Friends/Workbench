@@ -1,9 +1,13 @@
-//! Native scheduling stays on the IPC thread, including the Windows message
-//! queue. Busy macros skip their own triggers without delaying other macros.
+//! Busy macros skip their own triggers without delaying other macros. Normal
+//! scheduling owns its hotkeys; the emergency listener runs independently.
 mod calendar;
 mod period;
 mod shortcuts;
-use super::{Runs, hotkeys::Hotkeys, key};
+use super::{
+    Runs, Stops,
+    hotkeys::{Emergency, Hotkeys, STOP},
+    key,
+};
 use crate::{
     macro_engine::{Detector, Probe, Reading},
     mcp::{Monitor, Registry},
@@ -23,10 +27,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-const STOP: &str = "Ctrl+Alt+End";
 const OFFER_TTL: Duration = Duration::from_secs(2);
 const MONITOR_LIMIT: usize = 4;
 const INVALID: &str = "触发器格式无效，请检查触发方式、编号和时间。";
+
+pub(super) fn skipped(owner: &str, trigger: &str, reason: &str) {
+    if crate::journal::enabled("macro", "info") {
+        crate::journal::record(
+            "macro",
+            "info",
+            "",
+            &format!("已跳过自动触发，{reason}。"),
+            json!({"macroId":owner,"triggerId":trigger}),
+        );
+    }
+}
 
 #[derive(PartialEq)]
 enum Source {
@@ -326,6 +341,8 @@ struct Offer {
 
 #[derive(Default)]
 pub(super) struct Scheduler {
+    pub(super) stops: Stops,
+    listener: Option<Emergency>,
     keys: Hotkeys,
     shortcuts: Shortcuts,
     pub(super) startup_revision: Option<String>,
@@ -349,7 +366,9 @@ impl Drop for Scheduler {
 impl Scheduler {
     pub(super) fn reload(&mut self) {
         let user_paused = self.user_paused;
+        let stops = self.stops.clone();
         *self = Self::default();
+        self.stops = stops;
         self.user_paused = user_paused;
     }
 
@@ -368,10 +387,6 @@ impl Scheduler {
                     .any(|w| !w.expired() && !matches!(w.binding.source, Source::Startup)))
     }
 
-    #[cfg(windows)]
-    pub(super) fn recording_stop(&self) -> bool {
-        self.keys.drain().iter().any(|event| event.key == STOP)
-    }
     fn cancel_samples(&self) {
         for s in &self.samples {
             s.cancel.store(true, Ordering::Release);
@@ -380,9 +395,10 @@ impl Scheduler {
     pub fn arm(&mut self, running: bool) -> bool {
         let needed = self.active() || running || self.recording;
         if needed && !self.emergency {
-            self.emergency = self.keys.register(STOP).is_ok();
+            self.listener = Emergency::listen(self.stops.clone());
+            self.emergency = self.listener.is_some();
         } else if !needed && self.emergency {
-            self.keys.unregister(STOP);
+            self.listener = None;
             self.emergency = false;
         }
         self.emergency
@@ -471,10 +487,11 @@ impl Scheduler {
         }
         for w in &self.watches {
             let b = &w.binding;
-            if !matches!(b.source, Source::Startup)
-                || runs.busy(Some(&b.owner))
-                || self.offers.contains_key(&b.owner)
-            {
+            if !matches!(b.source, Source::Startup) {
+                continue;
+            }
+            if runs.busy(Some(&b.owner)) || self.offers.contains_key(&b.owner) {
+                skipped(&b.owner, &b.id, "同一宏已启动或正在等待启动");
                 continue;
             }
             let id = storage::unique();
@@ -510,12 +527,16 @@ impl Scheduler {
         json!({"paused":self.paused(),"emergency":self.emergency,"errors":errors,"pending":pending,"expired":expired})
     }
 
-    fn accept(&mut self, id: &str, owner: &str) -> Option<String> {
+    fn accept(&mut self, id: &str, owner: &str) -> Option<Offer> {
         if self.offers.get(owner)?.ticket != id {
             return None;
         }
         let offer = self.offers.remove(owner)?;
-        (offer.at.elapsed() < OFFER_TTL).then_some(offer.trigger_id)
+        (offer.at.elapsed() < OFFER_TTL).then_some(offer)
+    }
+
+    pub(super) fn discard(&mut self, owner: &str) {
+        self.offers.remove(owner);
     }
 
     fn expire_offers(&mut self, now: Instant, runs: &Runs) -> bool {
@@ -533,16 +554,17 @@ impl Scheduler {
 
     // Only a manual run can supply arguments. Tie an automatic run to the
     // actual winning trigger and read its saved values from this revision.
-    pub(super) fn launch(
+    pub(super) fn prepare<T>(
         &mut self,
         params: &Value,
         owner: &str,
         library: &Value,
-    ) -> Result<(Option<Value>, Option<u64>), String> {
+        build: impl FnOnce(Option<Value>, Option<u64>) -> Result<T, String>,
+    ) -> Result<T, String> {
         let Some(ticket) = params.get("trigger") else {
-            return Ok((params.get("args").cloned(), None));
+            return build(params.get("args").cloned(), None);
         };
-        let id = self
+        let offer = self
             .accept(key(ticket)?, owner)
             .ok_or("触发已取消或过期。")?;
         let trigger = library["items"]
@@ -552,11 +574,27 @@ impl Scheduler {
             .and_then(|triggers| {
                 triggers
                     .iter()
-                    .find(|t| t["id"] == id && t["enabled"] == true)
+                    .find(|t| t["id"] == offer.trigger_id && t["enabled"] == true)
             })
             .ok_or("触发器已变更，请重新触发。")?;
-        self.shortcuts.claimed(&id, trigger)?;
-        Ok((trigger.get("args").cloned(), runtime_limit(trigger)?))
+        let prepared = build(trigger.get("args").cloned(), runtime_limit(trigger)?)?;
+        // A large call tree may take long enough to lose the original
+        // foreground window or see a hold released during preflight.
+        if offer.at.elapsed() >= OFFER_TTL {
+            return Err("触发已取消或过期。".into());
+        }
+        self.shortcuts.claimed(&offer.trigger_id, trigger)?;
+        Ok(prepared)
+    }
+
+    #[cfg(test)]
+    fn launch(
+        &mut self,
+        params: &Value,
+        owner: &str,
+        library: &Value,
+    ) -> Result<(Option<Value>, Option<u64>), String> {
+        self.prepare(params, owner, library, |args, seconds| Ok((args, seconds)))
     }
 
     #[cfg(test)]
@@ -644,6 +682,7 @@ impl Scheduler {
             };
             let b = &watch.binding;
             if runs.busy(Some(&b.owner)) {
+                skipped(&b.owner, &b.id, "同一宏正在运行");
                 continue;
             }
             let slot = *slots.entry(&b.owner).or_insert(due.len());
@@ -779,25 +818,42 @@ impl Scheduler {
         (edges, changed)
     }
 
-    fn emergency_stop(&mut self, runs: &Runs, emit: impl Fn(&str, Value)) {
-        crate::journal::record("macro", "warn", "", "已紧急停止全部宏", Value::Null);
-        runs.stop_all();
-        if self.active() {
+    pub(super) fn skip_pending(&mut self) {
+        self.offers.clear();
+        for watch in &mut self.watches {
+            watch.gesture.reset();
+        }
+        for sample in &mut self.samples {
+            sample.suppressed = true;
+        }
+    }
+
+    pub(super) fn interrupted(&mut self, emergency: bool, runs: &Runs, emit: impl Fn(&str, Value)) {
+        // Stops already signalled every live control, even when the host was
+        // blocked. Discard scheduling state without stopping later requests.
+        self.keys.drain();
+        self.skip_pending();
+        self.startup_revision = None;
+        if emergency {
+            crate::journal::record("macro", "warn", "", "已紧急停止全部宏", Value::Null);
+        }
+        if emergency && !self.watches.is_empty() {
             self.pause(true, runs.running());
             emit("macro.triggers", self.status());
         }
     }
 
-    // The UI submits a normal run using its saved revision. A short-lived,
-    // one-use ticket prevents delayed WebView messages from replaying a trigger.
-    pub fn tick(&mut self, registry: &Arc<Registry>, runs: &Runs, emit: impl Fn(&str, Value)) {
+    // Tickets are consumed by the host in this tick. Older UI packages can
+    // still claim them once using their saved revision until they expire.
+    pub fn tick(
+        &mut self,
+        registry: &Arc<Registry>,
+        runs: &Runs,
+        mut emit: impl FnMut(&str, Value),
+    ) {
         self.shortcuts.releases(runs, Hotkeys::held);
         let key_status = self.refresh_shortcuts(false);
         let messages = self.keys.drain();
-        if messages.iter().any(|e| e.key == STOP) {
-            self.emergency_stop(runs, emit);
-            return;
-        }
         let now = Instant::now();
         if self.expire_offers(now, runs) || key_status {
             emit("macro.triggers", self.status());
@@ -1089,7 +1145,7 @@ mod tests {
         assert!(scheduler.watches[0].expired());
         assert!(scheduler.active() && scheduler.emergency);
         assert!(!scheduler.expire_offers(now + OFFER_TTL - Duration::from_millis(1), &runs));
-        scheduler.emergency_stop(&runs, |_, _| {});
+        scheduler.interrupted(true, &runs, |_, _| {});
         assert!(scheduler.paused() && scheduler.offers.is_empty());
         assert!(!scheduler.emergency);
         assert!(scheduler.accept(&ticket, "m").is_none());
@@ -1298,7 +1354,7 @@ mod tests {
         assert_eq!(events[1]["macroId"], "b");
         let ticket = |i: usize| events[i]["id"].as_str().unwrap();
         assert!(s.accept(ticket(0), "b").is_none());
-        assert_eq!(s.accept(ticket(1), "b").as_deref(), Some("b"));
+        assert_eq!(s.accept(ticket(1), "b").unwrap().trigger_id, "b");
         let library = json!({"items":[{"id":"a","triggers":[
             {"id":"a","enabled":true,"args":{"x":1}},
             {"id":"t","enabled":true,"args":{"x":2}}
@@ -1446,12 +1502,12 @@ mod tests {
             let timer = || watch(Source::Interval(Duration::from_secs(1))).binding;
             manager.triggers.configure(vec![timer()], false);
             if emergency {
-                manager.triggers.emergency_stop(&manager.runs, |_, _| {});
+                manager.triggers.interrupted(true, &manager.runs, |_, _| {});
             } else {
                 manager.triggers.pause(true, false);
             }
             assert_eq!(manager.triggers.status()["paused"], true);
-            manager.reload();
+            manager.reload("next");
             manager.triggers.configure(vec![timer()], false);
             assert_eq!(manager.triggers.status()["paused"], true);
             assert!(!manager.triggers.active());
@@ -1461,7 +1517,7 @@ mod tests {
                 .triggers
                 .offers
                 .insert("m".into(), offer("old", Instant::now()));
-            manager.reload();
+            manager.reload("last");
             assert!(manager.triggers.offers.is_empty());
             assert!(manager.triggers.watches.is_empty());
             manager.triggers.configure(vec![timer()], false);
@@ -1480,7 +1536,8 @@ mod tests {
         s.emergency = true;
         s.offers.insert("c".into(), offer("third", Instant::now()));
         s.offers.insert("d".into(), offer("fourth", Instant::now()));
-        s.emergency_stop(&runs, |name, status| {
+        runs.stop_all();
+        s.interrupted(true, &runs, |name, status| {
             assert_eq!(name, "macro.triggers");
             assert_eq!(status["paused"], true);
         });

@@ -3,6 +3,7 @@ import {execFileSync} from 'node:child_process'
 import {copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs'
 import path from 'node:path'
 import {fileURLToPath} from 'node:url'
+import {machine,runtimeFiles} from './windows-runtime.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const schema = 'https://agent-plugins.org/schemas/1.1.0/'
@@ -45,6 +46,14 @@ export function stageNative(profile, folder, packages) {
     return {name,version:pkg.version,exe}
   }
   const host = folder === 'plugins' ? binary('rmt-workbench') : undefined
+  if (host && windows) {
+    host.runtime = runtimeFiles(machine(path.join(output,host.exe))).map(source=>{
+      const name = path.basename(source)
+      const file = destination(output,name)
+      if (!existsSync(file) || !readFileSync(file).equals(readFileSync(source))) copyFileSync(source,file)
+      return name
+    })
+  }
   const plugins = directory(output,folder)
   const packs = packages.map(({name:packageName,displayName}) => {
     const pack = binary(packageName)

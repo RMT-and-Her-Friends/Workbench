@@ -3,10 +3,10 @@
 mod ai;
 mod ai_agent;
 mod ai_store;
-mod ai_tools;
 mod ai_transport;
 mod chrome;
 mod data_home;
+mod domain;
 mod frontend;
 mod geometry;
 mod host;
@@ -18,11 +18,14 @@ mod permissions;
 mod plugins;
 mod prompt;
 mod tool_executor;
+mod tools;
 mod trace;
 #[cfg(windows)]
 mod tray;
 mod updates;
 mod wake;
+#[cfg(windows)]
+mod webview_runtime;
 mod window;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -34,6 +37,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("No application data directory")?;
     // Keep the per-user gate shared with older releases and custom data roots.
     if let Some(owner) = wake::acquire(account.join("instance"))? {
+        #[cfg(windows)]
+        webview_runtime::discover();
         let root = data_home::resolve(&account)?;
         let session = rmt_workbench::session::Session::acquire(root)
             .map_err(|e| std::io::Error::other(e.code))?;

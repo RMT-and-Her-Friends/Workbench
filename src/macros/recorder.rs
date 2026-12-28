@@ -12,7 +12,8 @@ mod track;
 use track::Precision;
 
 use super::{Manager, key};
-use crate::mcp::{Entry, Registry, window_session};
+use crate::domain::{Entry, window_session};
+use crate::mcp::Registry;
 use rmt_window::Target;
 use serde_json::{Value, json};
 use std::{
@@ -254,7 +255,7 @@ struct State {
     precise: bool,
     precision: Precision,
     content: Content,
-    stop: AtomicBool,
+    stop: Arc<AtomicBool>,
     paused: AtomicBool,
     data: Mutex<Data>,
     fixed: Option<Arc<Binding>>,
@@ -670,7 +671,7 @@ impl Session {
             precise: params["precise"] == true,
             precision,
             content,
-            stop: AtomicBool::new(false),
+            stop: Arc::new(AtomicBool::new(false)),
             paused: AtomicBool::new(false),
             fixed,
             session,
@@ -720,15 +721,13 @@ impl Manager {
     }
     fn end_recording(&mut self) -> Result<Session, String> {
         let session = self.recording.take().ok_or(STALE)?;
+        self.triggers.stops.recording(None);
         session.state.stop(None);
         self.triggers.set_recording(false);
         Ok(session)
     }
 
     pub(super) fn record_tick(&mut self, emit: impl Fn(&str, Value)) {
-        if self.triggers.recording_stop() {
-            self.interrupt_recording(true);
-        }
         // A disconnected WebView must not leave a recorder behind.
         if self
             .recording
@@ -758,6 +757,7 @@ impl Manager {
             // A shared event source's cursor is meaningful only on the connection
             // that issued it. Pin that connection when starting the session.
             let mut session = Session::start(params, registry.recording_entries())?;
+            self.triggers.stops.recording(Some(&session.state.stop));
             session.emergency = self.triggers.set_recording(true);
             let status = session.status();
             self.recording = Some(session);

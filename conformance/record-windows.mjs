@@ -60,7 +60,8 @@ async function start(events=false,content,follow=false){
   if(content){
     await click('record-all')
     assert.equal(await ui('document.querySelectorAll(".mr-contents input:checked").length'),9)
-    assert.equal(await ui('document.querySelectorAll("#macro-record input[type=checkbox]:enabled:not(:checked)").length'),0)
+    // Selecting every event source must not change how the window is matched.
+    assert.deepEqual(await ui('[...document.querySelectorAll("#macro-record input[type=checkbox]:enabled:not(:checked)")].map(x=>x.dataset.role)'),['record-precise'])
     if(follow)await shot('all')
     await click('record-none')
     assert.equal(await ui('document.querySelectorAll("#macro-record input:checked").length'),0)
@@ -261,9 +262,11 @@ try{
   await send('ready')
   const index=signals.length
   await click('macro-run')
-  for(let i=0;i<9;i++){
+  // Each foreground action resolves its window again before requesting consent.
+  for(const expected of followed.flatMap(step=>['list_windows',step.rawName])){
     await app.main.wait('document.querySelector(".mc-prompt [data-role=macro-once]")?.getClientRects().length || '+el('macro-status')+'.dataset.state==="error"')
     assert.notEqual(await ui(el('macro-status')+'.dataset.state'),'error',await ui('document.querySelector(".mc-log").textContent'))
+    assert.equal(await ui('document.querySelector(".mc-prompt strong").textContent.split(" · ").at(-1)'),expected)
     await click('macro-once')
   }
   await app.main.wait(el('macro-status')+'.dataset.state==="success"')

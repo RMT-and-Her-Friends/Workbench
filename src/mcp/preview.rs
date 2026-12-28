@@ -11,7 +11,7 @@ use rmcp::{
 };
 use serde_json::{Value, json};
 use std::{
-    sync::{Arc, Weak, atomic::Ordering},
+    sync::{Arc, Weak},
     time::Duration,
 };
 use tokio::time::timeout;
@@ -37,7 +37,7 @@ impl Registry {
         let key = PrivateId::Preview(id.to_owned());
         let active = self.active.try_lock().ok()?;
         active.servers.iter().find_map(|server| {
-            if !server.launch.policy.session_preview || server.retired.load(Ordering::Acquire) {
+            if !server.launch.policy.session_preview || server.processes.retired() {
                 return None;
             }
             let private = server.private.try_lock().ok()?;
@@ -99,7 +99,7 @@ impl Preview {
             && self
                 .server
                 .upgrade()
-                .is_some_and(|server| !server.retired.load(Ordering::Acquire))
+                .is_some_and(|server| !server.processes.retired())
             && self
                 .connection
                 .upgrade()

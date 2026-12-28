@@ -1,6 +1,6 @@
 //! Agent Plugins 1.1.0 mcp.json. Only stdio entries become launches.
 //! https://agent-plugins.org/specification (§4, §7.2, §9)
-use crate::mcp::Launch;
+use super::Launch;
 use serde_json::{Map, Value};
 use std::{
     env,
@@ -195,6 +195,29 @@ fn runnable(path: &Path) -> bool {
         path.metadata()
             .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     }
+}
+
+// Only the child receives the shared Windows runtime directory. Resolve the
+// server executable first, independently of this path and the manifest's PATH.
+#[cfg(windows)]
+pub(crate) fn runtime_path(launch: &Launch) -> Result<Option<std::ffi::OsString>, String> {
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    let dir = exe.parent().ok_or(PATH_ERROR)?;
+    if !dir.join("vcruntime140.dll").is_file() {
+        return Ok(None);
+    }
+    let inherited = launch
+        .env
+        .iter()
+        .rev()
+        .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+        .map(|(_, value)| std::ffi::OsString::from(value))
+        .or_else(|| env::var_os("PATH"));
+    let shared = dunce::simplified(dir);
+    let original = inherited.iter().flat_map(env::split_paths);
+    env::join_paths(std::iter::once(shared.to_owned()).chain(original.filter(|p| p != shared)))
+        .map(Some)
+        .map_err(|_| "无法为插件设置工作台运行库目录。".into())
 }
 
 // Revalidate the resolved paths on every (re)connect, not just at discovery.

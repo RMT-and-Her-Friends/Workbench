@@ -1,3 +1,4 @@
+import {catalogOrder} from '../workbench-state.js'
 import {h,icon} from '../dom.js'
 import {request,runtimeEvents} from '../protocol.js'
 import {sessionButton} from '../session-view.js'
@@ -205,7 +206,9 @@ function renderPluginViews(plugin,target) {
   })
 }
 
-export function initTools({tools,flows=[],servers:services,plugins,pluginWarnings,pluginDir,host}) {
+const acceptCatalog = catalogOrder()
+export function initTools({tools,flows=[],servers:services,plugins,pluginWarnings,pluginDir,host,catalogRevision}) {
+  if (!acceptCatalog(catalogRevision)) return
   macroFlows = flows
   setUIContributions(plugins)
   runtimeEvents.dispatchEvent(new CustomEvent('catalog',{detail:{tools,flows,plugins,servers:services}}))

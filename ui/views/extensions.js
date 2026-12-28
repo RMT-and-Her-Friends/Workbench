@@ -107,6 +107,7 @@ export function initExtensions({suspendMacros,resize}){
     if(!view)return
     const {target}=view
     if(target!==PANEL&&panel.open)close(PANEL)
+    if(target===PAGE)runtimeEvents.dispatchEvent(new Event('open-plugin-page'))
     if(target===PAGE&&page.hidden){
       resume=suspendMacros()
       document.body.classList.add('extension-mode')

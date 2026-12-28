@@ -132,9 +132,30 @@ try{
   await click(role('save'))
   await wait(el('.mt-card .mt-error')+'.textContent.includes("结束时间")')
   await field('end-at',localStamp(start))
+  // Lose the actual write reply and refuse any legacy launch tickets.
+  await ui(`(()=>{
+    const receive=window.rmtReceive
+    window.nativeRuns=[]
+    window.legacyOffers=0
+    window.lostWrite=false
+    window.rmtReceive=m=>{
+      if(m.event==='macro.trigger'){window.legacyOffers++;return}
+      if(m.event==='macro.started')window.nativeRuns.push(m.data.macroId)
+      if(!window.lostWrite && m.value?.revision && m.value?.triggers){
+        window.lostWrite=true
+        return receive({...m,error:{code:'writeUnknown'}})
+      }
+      return receive(m)
+    }
+    return true
+  })()`)
   await save()
+  assert.equal(await ui('window.lostWrite'),true)
   assert.equal((await book())[1].triggers[0].startAt,start)
   await until('aligned first trigger',async()=>await shared('周期')==='1')
+  assert.deepEqual(await ui('window.nativeRuns'),['timer'])
+  assert.equal(await ui('window.legacyOffers'),0)
+  console.log('PASS lost write receipt recovered and native trigger ran without UI launch')
   await wait(el(macro('triggers'))+'.dataset.triggerState==="expired"')
   assert.equal(await shared('开机'),'1')
   console.log('PASS anchored start, inclusive end, expiration and independent runs')

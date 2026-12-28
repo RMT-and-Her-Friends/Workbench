@@ -1,10 +1,11 @@
+import {finishWrites,historyReader,historySearch} from '../workbench-state.js'
 import {h} from '../dom.js'
 import {initUpdates} from '../updates.js'
 import {initExtensions} from '../views/extensions.js'
 import {request, runtimeEvents, exit} from '../protocol.js'
 import {find, role, detail, tool, glyph, notify, editSettings, pickModel, confirmAction} from './controls.js'
 import {markdown} from './markdown.js'
-import {initMacros, leaveMacros, suspendMacros, flushMacros, macroKeys} from '../macro/app.js'
+import {initMacros, leaveMacros, suspendMacros, flushMacros, macrosSaved, macroKeys} from '../macro/app.js'
 import {side,revealGroup,dismissOverlay} from '../views/sidebars.js'
 import {initTools, startTools, selectedTools, pendingRevocation, toolControls, updateStep, interruptSteps, toolTrace} from './tools.js'
 
@@ -36,10 +37,18 @@ function save(chat) {
   return pending
 }
 
+const history = historyReader({
+  request, interruptSteps, selected:chat => { if (!closing && chats.includes(chat)) show(chat) },
+  report:error=>notify(detail(error))
+})
+const filter = historySearch({request,changed:historyList,report:error=>notify(detail(error))})
+runtimeEvents.addEventListener('workspace',history.cancel)
+runtimeEvents.addEventListener('open-plugin-page',history.cancel)
+
 function historyList() {
   const query = search.value.trim().toLowerCase()
-  const results = chats.filter(chat => !query || chat.title.toLowerCase().includes(query)
-    || chat.messages.some(msg => msg.content.toLowerCase().includes(query)))
+  filter.search(query)
+  const results = chats.filter(filter.matches)
   const start = new Date()
   start.setHours(0,0,0,0)
   const today = +start, yesterday = start.setDate(start.getDate()-1), week = start.setDate(start.getDate()-6)
@@ -53,7 +62,7 @@ function historyList() {
     const btn = h('button', 'chat-item', h('span','',chat.title))
     btn.dataset.role = 'chat-item'
     btn.title = chat.title
-    btn.onclick = () => show(chat)
+    btn.onclick = () => history.open(chat)
     if (active === chat) {
       btn.classList.add('active')
       if (!document.body.matches('.macro-mode,.extension-mode')) btn.ariaCurrent = 'true'
@@ -197,6 +206,7 @@ function send(retry = false) {
       if (ok && active === owner && settings === profile && composer.value === draft) send(retry)
     })
   }
+  history.cancel()
   const now = Date.now()
   if (!active) {
     drafts.delete(null)
@@ -360,7 +370,7 @@ role('stop').onclick = () => stop(active)
 role('send').onclick = () => send()
 search.onfocus = () => revealGroup('recent-toggle')
 search.oninput = () => { revealGroup('recent-toggle'); historyList() }
-composer.oninput = resize
+composer.oninput = () => { history.cancel(); resize() }
 composer.onkeydown = e => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
     e.preventDefault()
@@ -368,6 +378,7 @@ composer.onkeydown = e => {
   }
 }
 document.onkeydown = e => {
+  if (closing) return
   if(!e.isComposing&&extensions.key(e))return
   if (!e.isComposing && macroKeys(e)) return
   if (e.isComposing || find('dialog[open],.picker,#tool-menu:popover-open') || !settings) return
@@ -413,21 +424,32 @@ fileInput.onchange = async () => {
 
 window.rmtClose = window.rmtRequestClose = async () => {
   if (closing) return
+  document.activeElement?.blur()
   closing = true
+  history.cancel()
   window.rmtPost('close:pending')
-  extensions.stop()
-  const stopped = await Promise.all([...jobs.keys()].map(stop))
-  if (stopped.includes(false)) {
-    closing = false
-    window.rmtPost('close:prompt')
-    return
+  const dialogs = [...document.querySelectorAll('dialog[open]')].filter(el => !el.inert)
+  const freeze = value => {
+    document.body.inert = value
+    for (const dialog of dialogs) dialog.inert = value
   }
-  const macrosSaved = await flushMacros()
-  await Promise.all(writes.values())
-  await Promise.all([...unsaved].map(save))
-  if (!unsaved.size && macrosSaved) return exit()
-  closing = false
-  window.rmtPost('close:prompt')
+  freeze(true)
+  let exiting = false
+  try {
+    extensions.stop()
+    const stopped = await Promise.all([...jobs.keys()].map(stop))
+    if (stopped.includes(false)) return
+    exiting = await finishWrites({flushMacros,macrosSaved,writes,unsaved,save,exit})
+    if (exiting) return
+  } catch (error) {
+    notify(detail(error))
+  } finally {
+    if (!exiting) {
+      closing = false
+      freeze(false)
+      window.rmtPost('close:prompt')
+    }
+  }
   find('dialog[open]')?.close()
   confirmAction({title:'部分内容未能保存',description:'退出会丢失未保存的修改。可以取消并检查本地存储空间。',
     label:'仍然退出',action:'exit',accept:exit})
@@ -435,20 +457,16 @@ window.rmtClose = window.rmtRequestClose = async () => {
 
 async function openChats() {
   try {
-    const data = await request('ai.open')
+    const data = await request('ai.history')
     settings = data.settings
-    initTools(data)
     chats = data.chats
-    for (const chat of chats) {
-      for (const m of chat.messages) {
-        if (m.status === 'streaming') m.status = 'stopped'
-        interruptSteps(m)
-      }
-    }
     welcome.textContent = greeting
     suggestions.replaceChildren(...prompts)
     composer.disabled = false
-    show()
+    if (document.body.matches('.macro-mode,.extension-mode')) {
+      historyList()
+      controls()
+    } else show()
     if (data.warning) notify(data.warning)
   } catch (error) {
     composer.disabled = true
@@ -467,4 +485,8 @@ request('updates.ready').then(info => {
   if (info?.warning) notify(info.warning)
 }).catch(error => notify(detail(error)))
 loadMacros()
-openChats().then(() => { document.documentElement.dataset.ready = 'true' })
+const catalog = request('tools.catalog').then(data => {
+  initTools(data)
+  toolControls(active,jobs.has(active))
+}).catch(error => notify(detail(error)))
+Promise.all([catalog,openChats()]).then(() => { document.documentElement.dataset.ready = 'true' })

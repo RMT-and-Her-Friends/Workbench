@@ -1,7 +1,7 @@
 // Run through the WebView and normal macro approval path. No external
 // destinations, foreground selection, keystrokes or user process targets.
+import {desktopFixture} from './desktop-fixture.mjs'
 import assert from 'node:assert/strict'
-import {spawn} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
 import {once} from 'node:events'
 import {mkdtemp,rm} from 'node:fs/promises'
@@ -121,31 +121,8 @@ async function verifyHttp(){
   console.log('PASS Stop disconnects a pending response without resending')
 }
 
-function openFixture(){
-  const script=`
-    $ErrorActionPreference='Stop'
-    $ProgressPreference='SilentlyContinue'
-    Add-Type -AssemblyName System.Windows.Forms
-    $form=New-Object Windows.Forms.Form
-    $form.Text='RMT disposable process '+$PID
-    $form.WindowState='Minimized'
-    $form.Add_Shown({
-      $started=[Diagnostics.Process]::GetCurrentProcess().StartTime.ToFileTimeUtc()
-      [Console]::WriteLine(('READY {0}:{1}' -f $PID,$started))
-    })
-    $timer=New-Object Windows.Forms.Timer
-    $timer.Interval=45000
-    $timer.Add_Tick({ [Environment]::Exit(2) })
-    $timer.Start()
-    [Windows.Forms.Application]::Run($form)
-    [Console]::WriteLine('CLOSED')
-  `
-  const exe=path.join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe')
-  return spawn(exe,['-NoProfile','-NonInteractive','-STA','-EncodedCommand',Buffer.from(script,'utf16le').toString('base64')],
-    {windowsHide:true,cwd:home,stdio:['ignore','pipe','inherit'],timeout:50000})
-}
 async function verifyProcess(){
-  fixture=openFixture()
+  fixture=desktopFixture(home,'process')
   let output=''
   fixture.stdout.setEncoding('utf8').on('data',s=>{output+=s})
   await once(fixture,'spawn')
@@ -153,7 +130,7 @@ async function verifyProcess(){
   const pid=fixture.pid
   const ready=await until('disposable window ready',()=>output.match(/^READY (\d+):(\d+)\r?$/m))
   assert.equal(ready[1],String(pid))
-  await create('process_exists',{pid,name:'powershell.exe'})
+  await create('process_exists',{pid,name:'rmtfixture.exe'})
   await run(String(pid))
   assert.deepEqual(await approve(),{exists:true})
   await create('list_processes',{pid})
@@ -164,7 +141,7 @@ async function verifyProcess(){
   assert.equal(processes.length,1)
   const target=processes[0]
   assert.equal(target.pid,pid)
-  assert.equal(target.name.toLowerCase(),'powershell.exe')
+  assert.equal(target.name.toLowerCase(),'rmtfixture.exe')
   // Match the child-reported creation time too. Never close by PID or name alone.
   assert.equal(target.process_id,pid+':'+ready[2]+':'+target.name)
   await create('close_process',{process_id:target.process_id})

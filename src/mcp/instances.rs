@@ -16,7 +16,7 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
@@ -348,15 +348,89 @@ impl Monitor {
     }
 }
 
-// Keep these resources with the transport. A service can report cancellation
-// while the child is still exiting, and an old snapshot may outlive the child.
+// Every transport subscribes before it may spawn, including discovery and
+// handshakes. A late subscriber sees retirement and cannot start a process.
+// Unlike a Server or Connection reference, the receiver lives exactly until
+// the child exits and its instance data has been cleaned up.
+#[derive(Clone, Default)]
+pub(super) struct Processes {
+    retired: watch::Sender<bool>,
+    failed: Arc<AtomicBool>,
+}
+
+impl Processes {
+    pub fn retire(&self) {
+        self.retired.send_replace(true);
+    }
+
+    pub fn retired(&self) -> bool {
+        *self.retired.borrow()
+    }
+
+    pub fn start(
+        &self,
+        closing: watch::Receiver<bool>,
+        slot: Option<OwnedSemaphorePermit>,
+    ) -> Result<Process, CallError> {
+        let retired = self.retired.subscribe();
+        if *closing.borrow() || *retired.borrow() {
+            return Err(CallError::Changed);
+        }
+        if self.failed.load(Ordering::Acquire) {
+            return Err("无法确认旧服务已退出并清理实例目录。".into());
+        }
+        Ok(Process {
+            closing,
+            retired,
+            slot,
+            failed: self.failed.clone(),
+        })
+    }
+
+    pub fn finished(&self) -> bool {
+        self.retired.receiver_count() == 0 && !self.failed.load(Ordering::Acquire)
+    }
+
+    pub async fn wait(&self) -> Result<(), String> {
+        self.retired.closed().await;
+        if self.failed.load(Ordering::Acquire) {
+            return Err("无法确认旧服务已退出并清理实例目录，请重启工作台后重试。".into());
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Process {
+    closing: watch::Receiver<bool>,
+    retired: watch::Receiver<bool>,
+    slot: Option<OwnedSemaphorePermit>,
+    failed: Arc<AtomicBool>,
+}
+
+impl Process {
+    // Never remove a directory a child may still be using. Also keep the
+    // barrier closed if the owned directory cannot be cleaned up safely.
+    fn finish(self, mut data: InstanceData, exited: bool) {
+        data.preserve = !exited;
+        let dir = data.dir.clone();
+        drop(data);
+        if !exited
+            || !matches!(fs::symlink_metadata(dir), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            self.failed.store(true, Ordering::Release);
+            if let Some(slot) = &self.slot {
+                slot.semaphore().close();
+            }
+        }
+    }
+}
+
 struct Child {
     transport: TokioChildProcess,
     pending: PendingCalls,
     log: Arc<SessionLog>,
-    _data: InstanceData,
-    slot: Option<OwnedSemaphorePermit>,
-    closing: watch::Receiver<bool>,
+    data: InstanceData,
+    process: Process,
 }
 
 pub(super) struct ManagedChild(Option<Child>);
@@ -365,8 +439,7 @@ impl ManagedChild {
     pub fn new(
         transport: TokioChildProcess,
         data: InstanceData,
-        slot: Option<OwnedSemaphorePermit>,
-        closing: watch::Receiver<bool>,
+        process: Process,
         log: Arc<SessionLog>,
         pending: PendingCalls,
     ) -> Self {
@@ -374,9 +447,8 @@ impl ManagedChild {
             transport,
             pending,
             log,
-            _data: data,
-            slot,
-            closing,
+            data,
+            process,
         }))
     }
 }
@@ -389,7 +461,9 @@ impl Transport<RoleClient> for ManagedChild {
         mut item: TxJsonRpcMessage<RoleClient>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
         let child = self.0.as_mut().unwrap();
-        let ready = child.pending.prepare(&mut item, &child.log);
+        let ready = !*child.process.retired.borrow()
+            && !*child.process.closing.borrow()
+            && child.pending.prepare(&mut item, &child.log);
         let send = ready.then(|| child.transport.send(item));
         async move { send.ok_or(std::io::ErrorKind::Interrupted)?.await }
     }
@@ -398,7 +472,8 @@ impl Transport<RoleClient> for ManagedChild {
         let child = self.0.as_mut()?;
         tokio::select! {
             biased;
-            _ = child.closing.wait_for(|closing| *closing) => None,
+            _ = child.process.closing.wait_for(|closing| *closing) => None,
+            _ = child.process.retired.wait_for(|retired| *retired) => None,
             message = child.transport.receive() => {
                 match &message {
                     Some(message) => {
@@ -418,7 +493,8 @@ impl Transport<RoleClient> for ManagedChild {
                 child.log.event("warn", "MCP 服务未能正常退出");
             })?;
             child.log.event("debug", "MCP 服务连接已关闭");
-            self.0.take();
+            let child = self.0.take().unwrap();
+            child.process.finish(child.data, true);
         }
         Ok(())
     }
@@ -428,19 +504,20 @@ impl Drop for ManagedChild {
     fn drop(&mut self) {
         // A cancelled handshake or failed close skips normal shutdown. Await
         // the process tree even here, and fail closed if exit can't be proven.
-        if let Some(child) = self.0.take() {
+        if let Some(mut child) = self.0.take() {
             tokio::spawn(async move {
-                if let Some(mut process) = child.transport.into_inner() {
-                    let _ = process.start_kill();
-                    if process.wait().await.is_err()
-                        && let Some(slot) = &child.slot
-                    {
-                        slot.semaphore().close();
-                    }
+                if *child.process.retired.borrow() {
+                    // Even a service interrupted during initialize may have
+                    // opened its data files. Allow its EOF handler to finish.
+                    let _ = child.transport.graceful_shutdown().await;
                 }
-                drop(child._data);
-                drop(child.slot);
-                drop(child.closing);
+                let exited = if let Some(mut process) = child.transport.into_inner() {
+                    let _ = process.start_kill();
+                    process.wait().await.is_ok()
+                } else {
+                    true
+                };
+                child.process.finish(child.data, exited);
             });
         }
     }
@@ -449,6 +526,7 @@ impl Drop for ManagedChild {
 pub(super) struct InstanceData {
     pub id: String,
     pub dir: PathBuf,
+    preserve: bool,
 }
 
 impl InstanceData {
@@ -467,14 +545,38 @@ impl InstanceData {
             builder.mode(0o700);
         }
         builder.recursive(false).create(&dir).map_err(|_| fail)?;
-        Ok(Self { id, dir })
+        Ok(Self {
+            id,
+            dir,
+            preserve: false,
+        })
     }
 }
 
 impl Drop for InstanceData {
     fn drop(&mut self) {
-        if dunce::canonicalize(&self.dir).as_ref().ok() == Some(&self.dir) {
+        if !self.preserve && dunce::canonicalize(&self.dir).as_ref().ok() == Some(&self.dir) {
             let _ = fs::remove_dir_all(&self.dir);
         }
     }
+}
+
+#[test]
+fn an_unconfirmed_exit_keeps_the_directory_and_blocks_replacement() {
+    let home = super::instance_tests::Home(
+        dunce::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("rmt-exit-{}", storage::unique())),
+    );
+    let data = InstanceData::create(&home.0).unwrap();
+    let marker = data.dir.join("still-live");
+    fs::write(&marker, "pending").unwrap();
+    let group = Processes::default();
+    let (closing, receiver) = watch::channel(false);
+    let process = group.start(receiver, None).unwrap();
+    process.finish(data, false);
+    assert_eq!(fs::read_to_string(marker).unwrap(), "pending");
+    assert!(group.start(closing.subscribe(), None).is_err());
+    group.retire();
+    assert!(!group.finished());
 }

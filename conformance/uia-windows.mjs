@@ -207,7 +207,16 @@ async function repair(){
   const base='http://127.0.0.1:'+model.address().port+'/v1'
   await ui(`import('./protocol.js').then(({request})=>request('ai.configure',{base:'${base}',model:'test',key:''}))`)
   const role=name=>'[data-role='+name+']'
-  const fix=name=>click(role('repair-'+name))
+  const fix=async name=>{
+    await click(role('repair-'+name))
+    if(name!=='retry'&&name!=='apply')return
+    // A failed write can require a separate review before any tool approval.
+    const effect=await ui('trace.faults.at(-1).effect')
+    if(effect==='applied'||effect==='unknown'){
+      assert.ok(await ui('!!document.querySelector("#action[open] [data-role=repair-confirm]")'))
+      await click(role('repair-confirm'))
+    }
+  }
   const saved=async()=>JSON.parse(await readFile(path.join(home,'macros','library.json'),'utf8')).items.find(m=>m.id===broken.id).steps[1]
   const advance=async expression=>{
     for(let i=0;i<12;i++){

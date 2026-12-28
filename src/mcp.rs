@@ -5,14 +5,19 @@ mod instance_tests;
 pub(crate) use definition::current_definition;
 mod instances;
 mod logging;
+mod names;
 mod packages;
 mod preview;
 pub(crate) mod views;
+use crate::domain::{
+    Arguments, CHANGED, CallError, Dispatch, Effect, Entry, valid_tool_id as valid_id,
+    window_session,
+};
 use crate::journal;
 use crate::permissions::{self, Book};
-use crate::plugins::{self, Catalog, Change, Instance, ServicePolicy};
+use crate::plugins::{self, Catalog, Change, Instance, Launch};
 pub(crate) use instances::Monitor;
-use instances::{Binding, CallTracker, Endpoint, InstanceData, ManagedChild};
+use instances::{Binding, CallTracker, Endpoint, InstanceData, ManagedChild, Processes};
 use logging::{SessionLog, label};
 use rmcp::{
     ClientHandler, RoleClient, ServiceExt,
@@ -20,7 +25,6 @@ use rmcp::{
     service::{NotificationContext, RunningService},
     transport::TokioChildProcess,
 };
-use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -28,7 +32,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         mpsc,
     },
     time::Duration,
@@ -43,20 +47,8 @@ use tokio::{
 const STARTUP: Duration = Duration::from_secs(6);
 const SHUTDOWN: Duration = Duration::from_secs(10);
 const CALL_LIMIT: Duration = Duration::from_secs(35);
-pub(crate) const CHANGED: &str = "工具定义已变更，请刷新并重新确认。";
 const DISCONNECTED: &str = "工具服务断开，操作可能已经执行，未自动重试。";
 const EXTERNAL_FAILURE: &str = "外部服务报告工具执行失败。";
-
-type Arguments = Map<String, Value>;
-type Invoke = dyn Fn(Arguments, Dispatch<'_>) -> Result<Value, CallError> + Send + Sync;
-
-// A native capability, never a field in a tool schema or a saved macro.
-pub(crate) type ClickCheck<'a> = dyn Fn(&AtomicBool) -> Result<String, CallError> + 'a;
-pub(crate) struct Dispatch<'a> {
-    pub cancelled: &'a AtomicBool,
-    pub before_click: Option<&'a ClickCheck<'a>>,
-    pub selector: Option<&'a Value>,
-}
 
 impl Dispatch<'_> {
     fn prepare_click(
@@ -110,7 +102,7 @@ impl Dispatch<'_> {
 
 #[test]
 fn window_dispatch_requires_the_original_foreground_binding_and_live_permission() {
-    let stop = AtomicBool::new(false);
+    let stop = std::sync::atomic::AtomicBool::new(false);
     let dispatch = Dispatch {
         cancelled: &stop,
         before_click: Some(&|_| Ok("bound".to_owned())),
@@ -138,128 +130,6 @@ fn window_dispatch_requires_the_original_foreground_binding_and_live_permission(
         args.insert("mode".into(), json!("background"));
         assert_eq!(verify(&mut args, Ok(())), Err(CallError::Changed));
     });
-}
-
-/// Only an affirmative no-effect result permits replay of a write.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum Effect {
-    #[default]
-    None,
-    Applied,
-    Unknown,
-}
-
-/// The host alone can invalidate a grant. Never derive this decision from
-/// plugin text, translated UI strings, or a plugin-supplied error code.
-#[derive(Debug, PartialEq)]
-pub(crate) enum CallError {
-    // The host rejected this action before handing it to the MCP client.
-    // A failed read-only verification may itself have a plugin error.
-    NotSent(Box<CallError>),
-    Execution(String),
-    Timeout(String),
-    Reported {
-        message: String,
-        hint: Option<String>,
-        timeout: bool,
-        effect: Option<Effect>,
-    },
-    Changed,
-    Cancelled,
-}
-
-impl CallError {
-    fn before_dispatch(self) -> Self {
-        match self {
-            Self::Changed | Self::NotSent(_) => self,
-            error => Self::NotSent(Box::new(error)),
-        }
-    }
-
-    pub(crate) fn effect(&self) -> Option<Effect> {
-        match self {
-            Self::NotSent(_) => Some(Effect::None),
-            Self::Reported { effect, .. } => *effect,
-            _ => None,
-        }
-    }
-
-    pub(crate) fn code(&self) -> &'static str {
-        match self {
-            Self::NotSent(error) => error.code(),
-            Self::Execution(_) | Self::Reported { timeout: false, .. } => "execution_error",
-            Self::Timeout(_) | Self::Reported { timeout: true, .. } => "timeout",
-            Self::Changed => "permission_error",
-            Self::Cancelled => "cancelled",
-        }
-    }
-
-    pub(crate) fn message(&self) -> &str {
-        match self {
-            Self::NotSent(error) => error.message(),
-            Self::Execution(m) | Self::Timeout(m) => m,
-            Self::Reported { message, .. } => message,
-            Self::Changed => CHANGED,
-            Self::Cancelled => crate::tool_executor::CANCELLED,
-        }
-    }
-}
-impl From<String> for CallError {
-    fn from(value: String) -> Self {
-        Self::Execution(value)
-    }
-}
-impl From<&str> for CallError {
-    fn from(value: &str) -> Self {
-        Self::Execution(value.into())
-    }
-}
-impl From<CallError> for String {
-    fn from(value: CallError) -> Self {
-        value.message().to_owned()
-    }
-}
-
-#[derive(Clone)]
-pub struct Entry {
-    pub spec: Value,
-    pub invoke: Arc<Invoke>,
-    pub remember: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
-}
-
-impl Entry {
-    pub(crate) fn call(&self, args: Arguments, cancelled: &AtomicBool) -> Result<Value, CallError> {
-        (self.invoke)(
-            args,
-            Dispatch {
-                cancelled,
-                before_click: None,
-                selector: None,
-            },
-        )
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Launch {
-    pub(crate) command: PathBuf,
-    #[serde(default)]
-    pub(crate) args: Vec<String>,
-    #[serde(default)]
-    pub(crate) env: BTreeMap<String, String>,
-    #[serde(skip)]
-    pub(crate) cwd: Option<PathBuf>,
-    #[serde(skip)]
-    pub(crate) policy: ServicePolicy,
-}
-pub(crate) fn valid_id(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 // Compatibility only affects saved macro steps. Pin the entire new definition,
@@ -412,16 +282,8 @@ struct Server {
     owners: Arc<Semaphore>,
     process_slot: Option<Arc<Semaphore>>,
     closing: watch::Sender<bool>,
-    retired: AtomicBool,
+    processes: Processes,
 }
-pub(crate) fn window_session() -> Result<&'static str, String> {
-    static SESSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    SESSION
-        .get_or_init(|| rmt_workbench::token().ok())
-        .as_deref()
-        .ok_or_else(|| "无法初始化窗口会话。".into())
-}
-
 impl Server {
     fn log(&self, trace: &str, level: &str, message: &str, mut detail: Value) {
         detail["plugin"] = json!(self.plugin);
@@ -443,7 +305,7 @@ impl Server {
         }) && state.tools.contains(expected)
     }
     fn retire(&self) {
-        self.retired.store(true, Ordering::Release);
+        self.processes.retire();
         self.owners.close();
         self.log(
             &crate::trace::current(),
@@ -456,10 +318,7 @@ impl Server {
         &self,
         slot: Option<OwnedSemaphorePermit>,
     ) -> Result<Arc<Connection>, CallError> {
-        let closing = self.closing.subscribe();
-        if *closing.borrow() || self.retired.load(Ordering::Acquire) {
-            return Err(CallError::Changed);
-        }
+        let process = self.processes.start(self.closing.subscribe(), slot)?;
         let launch = &self.launch;
         plugins::stdio::verify(launch)?;
         let mut cmd = Command::new(&launch.command);
@@ -497,6 +356,10 @@ impl Server {
             }
         }
         cmd.envs(&launch.env);
+        #[cfg(windows)]
+        if let Some(path) = plugins::stdio::runtime_path(launch)? {
+            cmd.env("PATH", path);
+        }
         cmd.env("RMT_WORKBENCH_HOST", plugins::host_info().to_string());
         let data = InstanceData::create(&self.runtime)?;
         cmd.env("PLUGIN_INSTANCE_ID", &data.id)
@@ -534,21 +397,20 @@ impl Server {
             .max_line_length(8 * 1024 * 1024)
             .spawn()
             .map_err(|_| "启动失败，请检查程序路径。")?;
-        let pid = transport.id().ok_or("无法确定服务进程。")?;
-        let log = Arc::new(SessionLog::new(&self.plugin, &self.id, pid));
+        let pid = transport.id();
+        let log = Arc::new(SessionLog::new(
+            &self.plugin,
+            &self.id,
+            pid.unwrap_or_default(),
+        ));
         let (tracker, pending) = CallTracker::pair();
+        let child = ManagedChild::new(transport, data, process, log.clone(), pending);
+        let pid = pid.ok_or("无法确定服务进程。")?;
         let service = Observer {
             changes: AtomicU64::new(0),
             wake: (launch.policy.instance != Instance::Isolated).then(|| self.wake.clone()),
         }
-        .serve(ManagedChild::new(
-            transport,
-            data,
-            slot,
-            closing,
-            log.clone(),
-            pending,
-        ))
+        .serve(child)
         .await
         .map_err(|_| "MCP 初始化失败。")?;
         let peer = service.peer_info().ok_or("缺少服务器信息。")?;
@@ -708,13 +570,14 @@ impl Server {
     async fn refresh(
         &self,
         endpoint: &Endpoint,
-        force: bool,
+        reason: Refresh,
         trace: &str,
     ) -> Result<State, CallError> {
         let _guard = endpoint.sync.lock().await;
-        if self.retired.load(Ordering::Acquire) {
+        if self.processes.retired() {
             return Err(CallError::Changed);
         }
+        let force = matches!(reason, Refresh::Reload);
         let current = endpoint.state.lock().unwrap().clone();
         let isolated = self.launch.policy.instance == Instance::Isolated;
         let discovery = isolated && std::ptr::eq(endpoint, self.catalog.as_ref());
@@ -739,9 +602,9 @@ impl Server {
             (Some(slot), None) => Some(
                 timeout(SHUTDOWN, slot.clone().acquire_owned())
                     .await
-                    .map_err(|_| CallError::Timeout("等待旧独占服务退出超时。".into()))
+                    .map_err(|_| CallError::Timeout("等待旧服务退出超时。".into()))
                     .and_then(|permit| {
-                        permit.map_err(|_| CallError::from("无法确认旧独占服务已退出。"))
+                        permit.map_err(|_| CallError::from("无法确认旧服务已退出。"))
                     })
                     .inspect_err(|reason| self.log(trace, "error", reason.message(), json!({})))?,
             ),
@@ -774,7 +637,7 @@ impl Server {
         })
         .await
         .unwrap_or_else(|_| Err(CallError::Timeout("连接工具包超时。".into())));
-        *endpoint.state.lock().unwrap() = match &result {
+        let next = match &result {
             Ok(state) => state.clone(),
             Err(error) => {
                 // connect/list expose host-defined errors only, never RPC payloads.
@@ -790,6 +653,17 @@ impl Server {
                 }
             }
         };
+        // A call can reconnect without any tools/list_changed notification.
+        // Only a catalog change is public, never a private isolated listing.
+        let publish = matches!(reason, Refresh::Call)
+            && std::ptr::eq(endpoint, self.catalog.as_ref())
+            && (next.tools != current.tools
+                || next.error != current.error
+                || next.version != current.version);
+        *endpoint.state.lock().unwrap() = next;
+        if publish {
+            let _ = self.wake.try_send(());
+        }
         result
     }
     // Outer errors precede dispatch. Once handed to the client, even a
@@ -812,7 +686,7 @@ impl Server {
                 if cancelled.load(Ordering::Acquire) {
                     break CallError::Cancelled;
                 }
-                if self.retired.load(Ordering::Acquire) {
+                if self.processes.retired() {
                     break CallError::Changed;
                 }
                 // Wake on policy changes even while the plugin is waiting for a
@@ -851,7 +725,7 @@ impl Server {
             .await
             .map_err(|_| CallError::Timeout("等待服务并发空位超时。".into()))??;
             check()?;
-            let snapshot = self.refresh(&endpoint, false, &trace).await?;
+            let snapshot = self.refresh(&endpoint, Refresh::Call, &trace).await?;
             Ok::<_, CallError>((permit, busy, snapshot))
         };
         // Reconnect only before a call. A broken response never causes the
@@ -928,7 +802,7 @@ impl Server {
         // Recorder and repair plugins can bypass chat's argument preparation.
         // Check the final object using the host's qualified name, never a raw
         // plugin name that could inherit a bundled tool's larger allowance.
-        crate::ai_tools::check_argument_size(
+        crate::tools::check_argument_size(
             expected["name"].as_str().ok_or(CallError::Changed)?,
             &serde_json::to_string(&args).map_err(|_| "工具参数格式不正确。")?,
         )?;
@@ -1036,24 +910,18 @@ fn decode(
     Ok(value)
 }
 
+#[derive(Clone, Copy)]
+enum Refresh {
+    Reload,
+    Observer,
+    Call,
+}
+
 struct Inventory {
     catalog: Catalog,
     rules: Book,
     servers: Vec<Arc<Server>>,
-    exclusive: BTreeMap<String, Arc<Semaphore>>,
-}
-impl Inventory {
-    // Several standalone packages provide list_windows. Prefer desktop.
-    fn tools(&self) -> impl Iterator<Item = (&Arc<Server>, State)> {
-        let mut listed = false;
-        self.servers.iter().map(move |server| {
-            let mut state = server.state();
-            state.tools.retain(|spec| {
-                spec["name"] != "list_windows" || !std::mem::replace(&mut listed, true)
-            });
-            (server, state)
-        })
-    }
+    revision: u64,
 }
 
 enum Selection<'a> {
@@ -1065,11 +933,59 @@ enum Selection<'a> {
     View(&'a views::Request),
 }
 
+// This is held by the loading lock, not by the inventory lock. A disabled
+// package may still have transports cleaning up after its last generation.
+// Keep the barrier on timeout so neither a retry nor a rollback can bypass it.
+#[derive(Default)]
+struct Retired {
+    pending: BTreeMap<String, Vec<Processes>>,
+    #[cfg(test)]
+    wait_limit: Option<Duration>,
+}
+
+impl Retired {
+    fn retire(&mut self, server: &Server) {
+        server.retire();
+        self.pending
+            .entry(server.plugin.clone())
+            .or_default()
+            .push(server.processes.clone());
+    }
+
+    fn prune(&mut self) {
+        self.pending.retain(|_, groups| {
+            groups.retain(|group| !group.finished());
+            !groups.is_empty()
+        });
+    }
+
+    fn wait(&mut self, rt: &Runtime, name: &str) -> Result<(), String> {
+        let Some(groups) = self.pending.get(name) else {
+            return Ok(());
+        };
+        let limit = SHUTDOWN;
+        #[cfg(test)]
+        let limit = self.wait_limit.unwrap_or(limit);
+        rt.block_on(async {
+            timeout(limit, async {
+                for group in groups {
+                    group.wait().await?;
+                }
+                Ok::<_, String>(())
+            })
+            .await
+        })
+        .map_err(|_| format!("等待插件「{name}」的旧服务退出超时，已保留原文件，请稍后重试。"))??;
+        self.pending.remove(name);
+        Ok(())
+    }
+}
+
 pub struct Registry {
     root: PathBuf,
     bundled: PathBuf,
     active: Mutex<Inventory>,
-    loading: Mutex<()>,
+    loading: Mutex<Retired>,
     wake: mpsc::SyncSender<()>,
     closing: watch::Sender<bool>,
     policy_updates: watch::Sender<()>,
@@ -1097,9 +1013,9 @@ impl Registry {
                     warnings: vec![],
                 },
                 servers: vec![],
-                exclusive: BTreeMap::new(),
+                revision: 0,
             }),
-            loading: Mutex::new(()),
+            loading: Mutex::default(),
             wake,
             closing: watch::Sender::new(false),
             policy_updates: watch::Sender::new(()),
@@ -1113,7 +1029,7 @@ impl Registry {
                 let Some(registry) = weak.upgrade() else {
                     break;
                 };
-                registry.refresh(false);
+                registry.refresh(Refresh::Observer);
                 notify(registry.snapshot());
             }
         });
@@ -1144,13 +1060,25 @@ impl Registry {
     }
 
     pub fn reload(&self, change: Option<Change>) -> Result<Value, String> {
-        let _loading = self
+        let mut retired = self
             .loading
             .try_lock()
             .map_err(|_| "插件正在刷新，请稍后重试。")?;
-        self.reload_locked(change)
+        self.reload_locked(change, &mut retired)
     }
-    fn reload_locked(&self, change: Option<Change>) -> Result<Value, String> {
+    fn reload_locked(
+        &self,
+        change: Option<Change>,
+        retired: &mut Retired,
+    ) -> Result<Value, String> {
+        retired.prune();
+        // Catalog::load persists explicit consent. Wait before it can write.
+        if let Some(name) = change.as_ref().and_then(Change::enabling) {
+            retired.wait(&self.rt, name)?;
+        }
+        if *self.closing.borrow() {
+            return Err(CHANGED.into());
+        }
         let recovery = plugins::install::recover(&self.root, &self.bundled).err();
         let trace = crate::trace::current();
         let mut catalog =
@@ -1194,13 +1122,8 @@ impl Registry {
                 }) {
                     servers.push(live.clone());
                 } else {
-                    let process_slot = (launch.policy.instance == Instance::Exclusive).then(|| {
-                        active
-                            .exclusive
-                            .entry(id.clone())
-                            .or_insert_with(|| Arc::new(Semaphore::new(1)))
-                            .clone()
-                    });
+                    let process_slot = (launch.policy.instance != Instance::Isolated)
+                        .then(|| Arc::new(Semaphore::new(1)));
                     servers.push(Arc::new(Server {
                         id,
                         flows: plugin.flows_for(server),
@@ -1216,7 +1139,7 @@ impl Registry {
                         owners: Arc::new(Semaphore::new(1)),
                         process_slot,
                         closing: self.closing.clone(),
-                        retired: AtomicBool::new(false),
+                        processes: Processes::default(),
                         launch,
                         wake: self.wake.clone(),
                     }));
@@ -1225,7 +1148,40 @@ impl Registry {
         }
         for old in &active.servers {
             if !servers.iter().any(|live| Arc::ptr_eq(old, live)) {
-                old.retire();
+                retired.retire(old);
+            }
+        }
+        // A plain rescan can replace an enabled server in one operation
+        // (manifest change, restored preferences, or a different executable).
+        // Do not publish any replacement while a predecessor is still alive.
+        if catalog
+            .plugins
+            .iter()
+            .any(|p| p.enabled && retired.pending.contains_key(&p.name))
+        {
+            active.servers.retain(|s| !s.processes.retired());
+            for plugin in &mut active.catalog.plugins {
+                if retired.pending.contains_key(&plugin.name) {
+                    plugin.enabled = false;
+                }
+            }
+            drop(active);
+            for plugin in catalog.plugins.iter_mut().filter(|p| p.enabled) {
+                if let Err(reason) = retired.wait(&self.rt, &plugin.name) {
+                    plugin.enabled = false;
+                    catalog.warnings.push(reason);
+                    servers.retain(|s| {
+                        if s.plugin != plugin.name {
+                            return true;
+                        }
+                        retired.retire(s);
+                        false
+                    });
+                }
+            }
+            active = self.active.lock().unwrap();
+            if *self.closing.borrow() {
+                return Err(CHANGED.into());
             }
         }
         catalog.reuse_skills(&active.catalog);
@@ -1233,11 +1189,11 @@ impl Registry {
         active.catalog = catalog;
         active.servers = servers;
         drop(active);
-        self.refresh(true);
+        self.refresh(Refresh::Reload);
         Ok(self.snapshot())
     }
 
-    fn refresh(&self, force: bool) {
+    fn refresh(&self, reason: Refresh) {
         let servers = self.active.lock().unwrap().servers.clone();
         let trace = crate::trace::current();
         self.rt.block_on(async {
@@ -1245,7 +1201,7 @@ impl Registry {
             for server in servers {
                 let trace = trace.clone();
                 tasks.spawn(async move {
-                    let _ = server.refresh(&server.catalog, force, &trace).await;
+                    let _ = server.refresh(&server.catalog, reason, &trace).await;
                 });
             }
             while let Some(result) = tasks.join_next().await {
@@ -1270,7 +1226,7 @@ impl Registry {
             "scope":if change.tool.is_some() {"tool"} else {"plugin"}});
         if let Some(key) = change.tool.as_deref() {
             let tool = active
-                .tools()
+                .tools(None)
                 .filter(|(s, _)| s.plugin == change.plugin)
                 .flat_map(|(_, state)| state.tools)
                 .find(|t| {
@@ -1295,12 +1251,15 @@ impl Registry {
     }
 
     pub fn snapshot(&self) -> Value {
-        let active = self.active.lock().unwrap();
+        let mut active = self.active.lock().unwrap();
+        // Serialize receipts and background events at the point of capture.
+        // Delivery can be reordered by the IPC workers.
+        active.revision += 1;
         let mut tools = vec![];
         let mut flows = vec![];
         let mut warnings = active.catalog.warnings.clone();
         let mut servers = vec![];
-        for (server, state) in active.tools() {
+        for (server, state) in active.tools(Some(&mut warnings)) {
             let policy = server.launch.policy;
             let online = if policy.instance == Instance::Isolated {
                 state.version.is_some()
@@ -1361,7 +1320,7 @@ impl Registry {
         if let Some(w) = active.rules.warning() {
             warnings.push(w.into());
         }
-        json!({"host":plugins::host_info(),"tools":tools,"flows":flows,"servers":servers,"pluginWarnings":warnings,"pluginDir":catalog.dir,
+        json!({"catalogRevision":active.revision,"host":plugins::host_info(),"tools":tools,"flows":flows,"servers":servers,"pluginWarnings":warnings,"pluginDir":catalog.dir,
             "plugins":catalog.plugins.iter().map(|p|active.rules.view(p)).collect::<Vec<_>>()})
     }
 
@@ -1403,7 +1362,7 @@ impl Registry {
         let active = self.active.lock().unwrap();
         let mut entries = vec![];
         let manual = view.is_some();
-        for (server, state) in active.tools() {
+        for (server, state) in active.tools(None) {
             let selected = match view {
                 Some(request) => match request.tool_for(&active.catalog, server) {
                     Some(raw) => Some((raw, request.definition.as_str())),
@@ -1465,8 +1424,7 @@ impl Registry {
                     let save = move || {
                         let server = server.upgrade().ok_or(CHANGED)?;
                         let mut active = registry.active.lock().unwrap();
-                        if !active.servers.iter().any(|s| Arc::ptr_eq(&server, s))
-                            || !server.has_tool(&expected, None)
+                        if !active.current(&server, &expected, None)
                             || active
                                 .rules
                                 .access(&server.plugin, &server.stamp, &expected)
@@ -1515,8 +1473,7 @@ impl Registry {
                     let check = || {
                         let active = registry.active.lock().unwrap();
                         let current = active.rules.access(&server.plugin, &server.stamp, &binding);
-                        if !active.servers.iter().any(|s| Arc::ptr_eq(&server, s))
-                            || !server.has_tool(&binding, connection)
+                        if !active.current(&server, &binding, connection)
                             || current.blocked
                             || ((current.ask || pin) && current.revision != access.revision)
                         {

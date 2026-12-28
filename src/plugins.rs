@@ -4,7 +4,6 @@ pub(crate) mod install;
 mod skill;
 pub(crate) mod stdio;
 
-use crate::mcp::Launch;
 pub(crate) use compat::host_info;
 use rmt_workbench::storage;
 use serde::Deserialize;
@@ -34,6 +33,20 @@ pub struct ServicePolicy {
     pub concurrency: Option<std::num::NonZeroUsize>,
     #[serde(default, rename = "sessionPreview")]
     pub session_preview: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Launch {
+    pub(crate) command: PathBuf,
+    #[serde(default)]
+    pub(crate) args: Vec<String>,
+    #[serde(default)]
+    pub(crate) env: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub(crate) cwd: Option<PathBuf>,
+    #[serde(skip)]
+    pub(crate) policy: ServicePolicy,
 }
 
 fn service_policies(
@@ -140,6 +153,13 @@ pub(crate) fn bundled_tool(server: &str, name: &str) -> Option<&'static BundledT
         .get(name)
 }
 
+pub(crate) fn bundled_owner(tool: &str) -> Option<&'static str> {
+    BUNDLED
+        .iter()
+        .find(|p| p.tools.contains_key(tool))
+        .map(|p| p.name.as_str())
+}
+
 // Streaming calls carry the globally unique model name, before dispatch.
 pub(crate) fn argument_limit(name: &str) -> usize {
     BUNDLED
@@ -158,6 +178,12 @@ pub struct Change {
     name: String,
     stamp: String,
     enabled: bool,
+}
+
+impl Change {
+    pub(crate) fn enabling(&self) -> Option<&str> {
+        self.enabled.then_some(&self.name)
+    }
 }
 
 pub struct Catalog {
@@ -389,7 +415,7 @@ fn error_hints(settings: &Value, warnings: &mut Vec<String>) -> BTreeMap<String,
                 let invalid = |c: char| {
                     c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
                 };
-                (crate::mcp::valid_id(key)
+                (crate::domain::valid_tool_id(key)
                     && !text.trim().is_empty()
                     && text.chars().count() <= 160
                     && !text.chars().any(invalid))
@@ -577,7 +603,7 @@ impl Plugin {
         if !self.enabled
             || self.bundled
             || self.compatibility_error.is_some()
-            || !crate::mcp::valid_id(id)
+            || !crate::domain::valid_tool_id(id)
             || !id.as_bytes()[0].is_ascii_alphabetic()
             || matches!(id, "constructor" | "prototype")
             || index >= 32
@@ -946,7 +972,7 @@ mod tests {
                         .timeout_seconds
                         .is_none_or(|s| (1..=600).contains(&s))
                 );
-                assert!((1..=crate::ai_tools::MAX_WIRE_ARGUMENTS).contains(&argument_limit(raw)));
+                assert!((1..=crate::tools::MAX_WIRE_ARGUMENTS).contains(&argument_limit(raw)));
             }
             assert_eq!(entry["name"], name);
             assert!(names.insert(name));

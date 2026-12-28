@@ -46,7 +46,7 @@ impl Registry {
         stamp: &str,
         package: Option<(&[u8], bool, &Value)>,
     ) -> Result<Value, String> {
-        let _loading = self
+        let mut retired = self
             .loading
             .try_lock()
             .map_err(|_| "插件正在刷新，请稍后重试。")?;
@@ -65,13 +65,20 @@ impl Registry {
                 return Err("请先停用插件，再更新或回退。".into());
             }
         }
+        if package.is_some_and(|(_, _, preview)| preview["name"] != name) {
+            return Err("插件包名称已变更，请重新检查。".into());
+        }
+        retired.wait(&self.rt, name)?;
+        if *self.closing.borrow() {
+            return Err("工作台正在关闭。".into());
+        }
         let result = match package {
             Some((bytes, signed, report)) => {
                 install::install(&self.root, &self.bundled, bytes, signed, report)?
             }
             None => install::rollback(&self.root, &self.bundled, name, stamp)?,
         };
-        match self.reload_locked(None) {
+        match self.reload_locked(None, &mut retired) {
             Ok(catalog) => Ok(json!({"result":result,"catalog":catalog})),
             Err(error) => Ok(
                 json!({"result":result,"warning":format!("文件已更换，插件列表刷新失败。{error}")}),

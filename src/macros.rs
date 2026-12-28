@@ -6,6 +6,9 @@ mod inline;
 mod library;
 mod log;
 mod package;
+mod start;
+mod stops;
+pub(crate) use stops::{PendingStart, Stops};
 #[cfg(windows)]
 mod recorder;
 pub(crate) mod tasks;
@@ -225,8 +228,11 @@ impl Runs {
             return self.tasks.control(id, method, params);
         };
         if method == "macro.stop" {
-            run.stop();
-            self.tasks.stop_descendants(id);
+            // A late key release must not cancel the children of a parent
+            // whose successful return already won the terminal transition.
+            if run.control.stop() {
+                self.tasks.stop_descendants(id);
+            }
         } else {
             if run.control.cancelled() {
                 return Err("本次运行已停止。".into());
@@ -338,6 +344,13 @@ fn done(
     );
 }
 
+#[derive(Clone)]
+struct Native {
+    root: std::path::PathBuf,
+    revision: String,
+    emit: tasks::Emit,
+}
+
 #[derive(Default)]
 pub struct Manager {
     book: library::Book,
@@ -347,23 +360,99 @@ pub struct Manager {
     recording: Option<recorder::Session>,
     runs: Runs,
     triggers: triggers::Scheduler,
+    native: Option<Native>,
     shared: Arc<Shared>,
 }
 impl Manager {
+    pub(crate) fn new(stops: Stops) -> Self {
+        let mut manager = Self::default();
+        stops.bind("", &manager.runs.tasks);
+        manager.triggers.stops = stops;
+        manager
+    }
+
     pub fn repair_owner(&self, id: &str) -> Option<&str> {
         let run = self.runs.by_id.get(id)?;
         run.repair.as_ref()?;
         run.owner.as_deref()
     }
     // A WebView reload replaces jobs and hotkeys, not the workbench session.
-    pub fn reload(&mut self) {
+    pub fn reload(&mut self, epoch: &str) {
         #[cfg(windows)]
         {
             self.recording = None;
         }
         self.packages = package::Packages::default();
+        self.native = None;
         self.runs = Runs::default();
         self.triggers.reload();
+        self.triggers.stops.bind(epoch, &self.runs.tasks);
+    }
+
+    fn interrupted<T>(&mut self, emit: impl Fn(&str, Value) -> T) {
+        if let Some(emergency) = self.triggers.stops.take_interrupt() {
+            #[cfg(windows)]
+            if emergency {
+                self.interrupt_recording(true);
+            }
+            self.triggers
+                .interrupted(emergency, &self.runs, |name, value| {
+                    emit(name, value);
+                });
+        }
+    }
+
+    fn automatic(&mut self, registry: &Arc<Registry>, mut event: Value) {
+        let Some(native) = self.native.clone() else {
+            return;
+        };
+        let owner = event["macroId"].as_str().unwrap_or_default().to_owned();
+        let id = event["id"].clone();
+        let pending = if self.runs.busy(None) {
+            Err("正在选择窗口或控件")
+        } else if self.book.revision() != native.revision {
+            Err("宏库修订已变化")
+        } else {
+            self.triggers
+                .stops
+                .automatic(id.as_str().unwrap_or_default(), &owner)
+        };
+        let pending = match pending {
+            Ok(pending) => pending,
+            Err(reason) => {
+                self.triggers.discard(&owner);
+                triggers::skipped(
+                    &owner,
+                    event["triggerId"].as_str().unwrap_or_default(),
+                    reason,
+                );
+                return;
+            }
+        };
+        event["revision"] = json!(native.revision);
+        let params = json!({"id":id,"trigger":id,"macroId":owner,"revision":native.revision});
+        if let Err(error) = self.start(
+            registry,
+            start::Launch {
+                root: &native.root,
+                method: "macro.run",
+                params: &params,
+                emit: native.emit.clone(),
+                pending,
+                started: Some(event.clone()),
+            },
+        ) {
+            self.triggers.discard(&owner);
+            crate::journal::record(
+                "macro",
+                "error",
+                id.as_str().unwrap_or_default(),
+                "宏未能启动",
+                json!({"macroId":owner,"triggerId":event["triggerId"]}),
+            );
+            event["error"] = json!(error);
+            (native.emit)("macro.triggerError", event);
+        }
     }
 
     pub fn receive<T>(
@@ -377,6 +466,7 @@ impl Manager {
             #[cfg(windows)]
             if self.recording.is_some() {
                 let request = requests.recv_timeout(Duration::from_millis(15));
+                self.interrupted(&emit);
                 self.record_tick(&emit);
                 match request {
                     Ok(raw) => return Some(raw),
@@ -391,10 +481,22 @@ impl Manager {
                 self.triggers.arm(false);
                 return requests.recv().ok();
             }
-            // Drain hotkeys before handling even a ready request. Emergency
-            // stop must invalidate tickets before a queued start can use them.
             let request = requests.recv_timeout(Duration::from_millis(15));
-            self.triggers.tick(registry, &self.runs, &emit);
+            if matches!(request, Err(RecvTimeoutError::Disconnected)) {
+                return None;
+            }
+            self.interrupted(&emit);
+            let mut due = Vec::new();
+            self.triggers.tick(registry, &self.runs, |name, data| {
+                if name == "macro.trigger" && self.native.is_some() {
+                    due.push(data);
+                } else {
+                    emit(name, data);
+                }
+            });
+            for event in due {
+                self.automatic(registry, event);
+            }
             self.reap(&emit);
             match request {
                 Ok(raw) => return Some(raw),
@@ -450,8 +552,10 @@ impl Manager {
         registry: &Arc<Registry>,
         method: &str,
         params: &Value,
+        start: Option<PendingStart>,
         emit: impl Fn(&str, Value) -> bool + Send + Sync + 'static,
     ) -> Result<Value, String> {
+        self.interrupted(&emit);
         self.reap(&emit);
         #[cfg(windows)]
         if self.recording.is_some() {
@@ -473,14 +577,74 @@ impl Manager {
             #[cfg(windows)]
             "macro.record" => self.record(registry, params, emit),
             "macro.shared" => self.shared.handle(params),
-            "macro.ready" => {
-                self.triggers.ready(
-                    params["revision"].as_str().ok_or(CONFLICT)?,
-                    &self.runs,
-                    |name, data| {
-                        emit(name, data);
-                    },
-                );
+            "macro.ready" | "macro.triggerGate" => {
+                let ready = method == "macro.ready";
+                let revision = params["revision"].as_str().unwrap_or_default();
+                let emit: tasks::Emit = Arc::new(emit);
+                // Older independently installed UIs do not send a gate.
+                // Keep handing them one-use tickets, never also auto-start.
+                if let Some(blocked) = params["blocked"].as_bool() {
+                    let version = params["gateVersion"]
+                        .as_u64()
+                        .filter(|v| *v != 0)
+                        .ok_or("无效的触发器状态。")?;
+                    if self.native.is_none() {
+                        // If a full queue lost the initial ready, the next
+                        // gate can still enable scheduling, never replay startup.
+                        if !ready {
+                            self.triggers.startup_revision = None;
+                        }
+                        self.native = Some(Native {
+                            root: root.to_owned(),
+                            revision: revision.into(),
+                            emit: emit.clone(),
+                        });
+                    }
+                    let valid = params["revision"].is_string() && revision == self.book.revision();
+                    let applied = self.triggers.stops.apply_gate(version, blocked || !valid);
+                    self.triggers.skip_pending();
+                    if ready
+                        && (!applied || blocked || !valid)
+                        && self.triggers.startup_revision.take().is_some()
+                    {
+                        crate::journal::record(
+                            "macro",
+                            "info",
+                            "",
+                            "编辑器或宏库状态已变化，已跳过启动时运行。",
+                            Value::Null,
+                        );
+                    }
+                    if applied && !blocked {
+                        if !valid {
+                            return Err(CONFLICT.into());
+                        }
+                        if let Some(native) = &mut self.native {
+                            native.revision = revision.into();
+                        }
+                    }
+                } else if ready && self.native.is_some() {
+                    return Ok(json!({"hostTriggers":true}));
+                } else if !ready {
+                    return Err("无效的触发器状态。".into());
+                }
+                if ready {
+                    let revision = params["revision"].as_str().ok_or(CONFLICT)?;
+                    let mut due = Vec::new();
+                    self.triggers.ready(revision, &self.runs, |name, data| {
+                        if self.native.is_some() {
+                            due.push(data);
+                        } else {
+                            emit(name, data);
+                        }
+                    });
+                    for event in due {
+                        self.automatic(registry, event);
+                    }
+                    if self.native.is_some() {
+                        return Ok(json!({"hostTriggers":true}));
+                    }
+                }
                 Ok(Value::Null)
             }
             "macro.versions" => library::list(root),
@@ -528,143 +692,20 @@ impl Manager {
                 Ok(self.triggers.status())
             }
             "macro.run" | "macro.windows" | "macro.controls" | "macro.locate" => {
-                let id = key(&params["id"])?.to_string();
-                let picker = method != "macro.run";
-                let owner = if picker {
-                    None
-                } else {
-                    Some(key(&params["macroId"])?)
-                };
-                self.runs.check_start(&id, owner)?;
-                let entries = registry.macro_entries();
-                let emit: tasks::Emit = Arc::new(emit);
-                let pool = self.runs.tasks.clone();
-                let mut seconds = 0;
-                let mut engine = if method == "macro.locate" {
-                    Engine::preview_target(&params["target"], entries)?
-                } else if picker {
-                    let (name, group, args) = if method == "macro.controls" {
-                        let title = &params["title"];
-                        window::validate(title)?;
-                        (
-                            "list_controls",
-                            "uia",
-                            json!({"window_id":{"$window":title}}),
-                        )
-                    } else {
-                        ("list_windows", "desktop", json!({}))
-                    };
-                    let spec = &entries
-                        .iter()
-                        .find(|e| {
-                            e.spec["name"] == name
-                                && e.spec["group"] == group
-                                && e.spec["readOnly"] == true
-                        })
-                        .ok_or("请检查窗口和控件树插件是否已启用并允许使用。")?
-                        .spec;
-                    let steps = json!([{"kind":"tool","id":name,"plugin":spec["plugin"],"server":spec["server"],"rawName":name,"definition":spec["definition"],"args":args}]);
-                    Engine::new(&steps, entries)?
-                } else {
-                    let (mut data, _) = self
-                        .book
-                        .open(root, Some(params["revision"].as_str().ok_or(CONFLICT)?))?;
-                    let macro_id = key(&params["macroId"])?;
-                    let (args, override_seconds) =
-                        self.triggers.launch(params, macro_id, &data["library"])?;
-                    seconds = control::limit(&data["library"], macro_id, override_seconds);
-                    let library = inline::snapshot(data["library"].take())?;
-                    let mut engine = Engine::from_target(&library, macro_id, entries, args)?;
-                    engine.shared = self.shared.clone();
-                    engine.tasks = Some(tasks::Context::root(
-                        pool.clone(),
-                        library,
-                        registry.clone(),
-                        &engine,
-                        emit.clone(),
-                        &id,
-                        macro_id,
-                    )?);
-                    engine
-                };
-                let manual = !picker && params.get("trigger").is_none();
-                let debug = (manual && params["debug"] == true).then(Arc::<Debugger>::default);
-                let repair = (manual && params["repair"] == true).then(|| engine.enable_repair());
-                let controller = debug.clone();
-                let approval = engine.approval.clone();
-                let control = RunControl::new(&id, &engine.cancelled, seconds, &emit);
-                let worker_control = control.clone();
-                let job = id.clone();
-                let mode = if picker {
-                    "preview"
-                } else if !manual {
-                    "trigger"
-                } else if debug.is_some() {
-                    "debug"
-                } else {
-                    "manual"
-                };
-                let name = engine
-                    .tasks
-                    .as_ref()
-                    .map(|ctx| ctx.name.as_str())
-                    .unwrap_or("");
-                let related = params["runId"]
-                    .as_str()
-                    .filter(|_| picker)
-                    .and_then(|id| self.repair_owner(id).map(|owner| (id, owner)));
-                let mut log = log::RunLog::new(
-                    &id,
-                    owner.or(related.map(|v| v.1)).unwrap_or_default(),
-                    name,
-                    mode,
-                    None,
-                );
-                if let Some((trace, _)) = related {
-                    log.trace = trace.to_owned();
+                if self.native.is_some() && params.get("trigger").is_some() {
+                    return Err("此触发器已由工作台调度。".into());
                 }
-                let armed = !picker && self.triggers.arm(true);
-                let thread = thread::Builder::new()
-                    .name("macro".into())
-                    .spawn(move || {
-                        let start = std::time::Instant::now();
-                        if !picker && cfg!(windows) {
-                            emit("macro.hotkey", json!({"id":job,"enabled":armed}));
-                        }
-                        let mut result = execute(
-                            engine,
-                            &log,
-                            picker,
-                            controller.as_deref(),
-                            &worker_control,
-                            &emit,
-                        );
-                        let end = worker_control.finish(&mut result);
-                        if end != End::Exited || result.is_err() {
-                            pool.stop_descendants(&job);
-                        }
-                        done(&emit, &log, &result, end, start);
-                    })
-                    .map_err(|_| {
-                        self.triggers.arm(self.runs.running());
-                        "无法启动宏。"
-                    })?;
-                if let Some(owner) = owner {
-                    self.triggers
-                        .started_job(owner, &id, params.get("trigger").is_some());
-                }
-                self.runs.by_id.insert(
-                    id,
-                    Run {
-                        owner: owner.map(str::to_owned),
-                        control,
-                        approval,
-                        debug,
-                        repair,
-                        thread,
+                self.start(
+                    registry,
+                    start::Launch {
+                        root,
+                        method,
+                        params,
+                        emit: Arc::new(emit),
+                        pending: start.ok_or("运行请求已取消或过期。")?,
+                        started: None,
                     },
-                );
-                Ok(Value::Null)
+                )
             }
             "macro.running" => Ok(json!(self.runs.by_id.contains_key(key(&params["id"])?))),
             "macro.stop" | "macro.pause" | "macro.decide" | "macro.debug" | "macro.repair" => {
@@ -762,7 +803,7 @@ mod tests {
 
     #[test]
     fn a_decision_requires_the_matching_run_id_and_ticket() {
-        let entry = crate::mcp::Entry {
+        let entry = crate::domain::Entry {
             spec: json!({"name":"demo","rawName":"demo","plugin":"demo","server":"demo",
                 "definition":"v1","group":"external","approval":true,"parameters":{"type":"object"}}),
             invoke: Arc::new(|_, _| Ok(json!({}))),
@@ -800,7 +841,7 @@ mod tests {
 
     #[test]
     fn paused_repairs_are_job_scoped_and_stop_all_invalidates_the_wait() {
-        let entry = crate::mcp::Entry {
+        let entry = crate::domain::Entry {
             spec: json!({"name":"demo","rawName":"demo","plugin":"demo","server":"demo",
                 "definition":"v1","group":"external","parameters":{"type":"object"}}),
             invoke: Arc::new(|_, _| Err("测试失败".into())),

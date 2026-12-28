@@ -31,6 +31,8 @@ pub mod shell {
     pub fn asset(path: &str) -> Option<&'static [u8]> {
         match path {
             "/ui/index.html" => Some(include_bytes!("../ui/index.html")),
+            "/ui/workbench-state.js" => Some(include_bytes!("../ui/workbench-state.js")),
+            "/ui/macro/editor-state.js" => Some(include_bytes!("../ui/macro/editor-state.js")),
             "/ui/dom.js" => Some(include_bytes!("../ui/dom.js")),
             "/ui/protocol.js" => Some(include_bytes!("../ui/protocol.js")),
             "/ui/updates.js" => Some(include_bytes!("../ui/updates.js")),

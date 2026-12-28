@@ -292,7 +292,7 @@ impl ToolCall {
         if self.id.len() + id.len() > 128 || self.name.len() + name.len() > 64 {
             return Err(INVALID_CALL);
         }
-        if self.arguments.len() + arguments.len() > crate::ai_tools::MAX_WIRE_ARGUMENTS {
+        if self.arguments.len() + arguments.len() > crate::tools::MAX_WIRE_ARGUMENTS {
             return Err("模型返回的工具参数过长。");
         }
         self.id.push_str(id);
@@ -335,7 +335,7 @@ impl Turn {
     fn validate_calls(&self) -> Result<(), String> {
         let mut ids = HashSet::new();
         for call in &self.calls {
-            crate::ai_tools::check_argument_size(&call.name, &call.arguments)?;
+            crate::tools::check_argument_size(&call.name, &call.arguments)?;
             if call.id.is_empty()
                 || !call
                     .id

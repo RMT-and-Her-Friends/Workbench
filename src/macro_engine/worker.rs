@@ -261,7 +261,7 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp::Effect;
+    use crate::domain::Effect;
     use serde_json::json;
 
     #[test]

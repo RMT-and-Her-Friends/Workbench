@@ -1,5 +1,4 @@
 //! Chat IPC and lifetime management for in-flight generations.
-pub(crate) mod inbox;
 mod macro_edit;
 mod organize;
 mod repair;
@@ -8,49 +7,23 @@ mod scene;
 use self::organize::Purpose::{Edit, Organize, Repair};
 use crate::{
     ai_agent::{Agent, Approval, Grants},
-    ai_store::{self, Store, valid_id},
+    ai_store::{self, Store},
     ai_transport,
-    host::{self, Event},
+    domain::valid_id,
+    host::{Proxy, Request, reply, send},
     mcp::Registry,
 };
-use rmt_workbench::session::Session;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc::Receiver,
     },
     thread::{self, JoinHandle},
     time::Instant,
 };
-use tao::event_loop::EventLoopProxy;
-
-type Proxy = EventLoopProxy<Event>;
-
-#[derive(Deserialize)]
-struct Request {
-    epoch: String,
-    id: u64,
-    method: String,
-    #[serde(default)]
-    params: Value,
-}
-
-fn send(proxy: &Proxy, value: Value) -> bool {
-    proxy.send_event(Event::Reply(value.to_string())).is_ok()
-}
-
-fn reply(proxy: &Proxy, epoch: &str, id: u64, result: Result<Value, String>) {
-    let message = match result {
-        Ok(value) => json!({"value":value, "epoch":epoch, "id":id}),
-        Err(detail) => json!({"error":{"code":"ai","detail":detail}, "epoch":epoch, "id":id}),
-    };
-    send(proxy, message);
-}
-
 struct Generation {
     id: String,
     chat_id: String,
@@ -233,141 +206,44 @@ fn discover(store: &Store, proxy: Proxy, request: &Request) -> Result<JoinHandle
         .map_err(|_| "无法启动模型查询。".into())
 }
 
-// Read only the bytes explicitly selected in the WebView. The converter has
-// no access to the active library, plugin registry or filesystem paths.
-fn decode_legacy(params: &Value) -> Result<Value, String> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    const LIMIT: usize = 32 * 1024 * 1024;
-    let text = params["data"]
-        .as_str()
-        .filter(|s| s.len() <= LIMIT.div_ceil(3) * 4)
-        .ok_or("请选择不超过 32 MiB 的旧配置。")?;
-    let bytes = STANDARD.decode(text).map_err(|_| "旧配置数据不完整。")?;
-    rmt_legacy_import::decode(&bytes)
+mod search;
+use search::Search;
+
+pub(crate) struct Command {
+    pub request: Request,
+    pub stop: Option<Arc<AtomicBool>>,
+    pub repair_owner: Option<String>,
 }
 
-pub fn serve(
-    session: Session,
-    rx: Receiver<inbox::Message>,
+// Chat storage, model requests and reviews have their own ordered inbox.
+// Slow chat writes cannot prevent the host from servicing macro controls.
+pub(crate) fn serve(
+    root: std::path::PathBuf,
+    registry: Arc<Registry>,
     proxy: Proxy,
-    ui: Arc<Mutex<crate::updates::Interface>>,
+    rx: Receiver<Command>,
 ) {
-    let _journal = crate::journal::start(&session.root);
-    crate::journal::record(
-        "app",
-        "info",
-        "",
-        "工作台启动",
-        json!({"version":env!("CARGO_PKG_VERSION"),"platform":std::env::consts::OS}),
-    );
-    let store = Store::new(&session.root);
-    let epoch = Arc::new(Mutex::new(String::new()));
-    let events = epoch.clone();
-    let event_proxy = proxy.clone();
-    let registry = Registry::open(&session.root, move |data| {
-        let current = events.lock().unwrap().clone();
-        send(
-            &event_proxy,
-            json!({"epoch":current,"event":"ai.tools","data":data}),
-        );
-    });
-    let (log_tx, log_rx) = std::sync::mpsc::sync_channel::<Request>(8);
-    // Keep archive validation, staging and rollback off the live macro/approval loop.
-    let (update_tx, update_rx) = std::sync::mpsc::sync_channel::<Request>(4);
-    // An idle or hidden WebView may not drive another window event. Wake the
-    // event loop explicitly when an independent interface misses its deadline.
-    let mut startup = (!ui.lock().unwrap().confirmed)
-        .then(|| Instant::now() + std::time::Duration::from_secs(30));
-    let mut service = crate::updates::Service::new(session.root.clone(), ui, registry.clone());
-    let update_proxy = proxy.clone();
-    let updater = thread::Builder::new()
-        .name("package-updates".into())
-        .spawn(move || {
-            loop {
-                if startup.is_some_and(|deadline| Instant::now() >= deadline) {
-                    startup = None;
-                    let _ = update_proxy.send_event(Event::CheckInterface);
-                }
-                let wait = startup.map_or(crate::updates::IDLE, |deadline| {
-                    deadline.saturating_duration_since(Instant::now())
-                });
-                let req = match update_rx.recv_timeout(wait) {
-                    Ok(req) => req,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        service.expire();
-                        continue;
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                };
-                let result = service.handle(&req.epoch, &req.method, &req.params);
-                if req.method == "updates.ready" && result.is_ok() {
-                    startup = None;
-                }
-                if matches!(
-                    req.method.as_str(),
-                    "updates.install"
-                        | "updates.rollbackPlugin"
-                        | "updates.rollbackUI"
-                        | "updates.resetUI"
-                ) {
-                    crate::journal::record(
-                        "app",
-                        if result.is_ok() { "info" } else { "error" },
-                        "",
-                        if result.is_ok() {
-                            "更新操作已完成"
-                        } else {
-                            "更新操作失败"
-                        },
-                        json!({"operation":req.method}),
-                    );
-                }
-                reply(&update_proxy, &req.epoch, req.id, result);
-            }
-        });
-    // Keep history scans and exports off the host loop handling live approvals.
-    let log_proxy = proxy.clone();
-    let reader = thread::Builder::new()
-        .name("log-queries".into())
-        .spawn(move || {
-            for req in log_rx {
-                let result = crate::journal::handle(&req.method, &req.params);
-                reply(&log_proxy, &req.epoch, req.id, result);
-            }
-        });
-    let mut policies = Policies::new();
-    let mut jobs: Vec<Generation> = Vec::new();
-    let mut reviews = HashMap::<organize::Purpose, organize::Job>::new();
-    let mut views = crate::mcp::views::Calls::default();
-    let mut macros = crate::macros::Manager::default();
+    let store = Store::new(&root);
+    let search = Search::new(Store::new(&root), proxy.clone());
+    let mut last_epoch = String::new();
     let mut discovery: Option<JoinHandle<()>> = None;
-    let mut importer: Option<JoinHandle<()>> = None;
-    while let Some(inbox::Message { raw, stop }) = macros.receive(&rx, &registry, |name, data| {
-        let current = epoch.lock().unwrap().clone();
-        send(&proxy, json!({"epoch":current,"event":name,"data":data}));
-    }) {
-        #[cfg(windows)]
-        if raw == "record:hide" {
-            macros.interrupt_recording(false);
-            continue;
+    let mut jobs: Vec<Generation> = Vec::new();
+    let mut policies = Policies::new();
+    let mut reviews = HashMap::<organize::Purpose, organize::Job>::new();
+    for Command {
+        mut request,
+        stop,
+        repair_owner,
+    } in rx
+    {
+        if request.epoch != last_epoch {
+            jobs.clear();
+            policies.clear();
+            reviews.clear();
+            last_epoch.clone_from(&request.epoch);
         }
-        let Ok(mut request) = serde_json::from_str::<Request>(&raw) else {
-            let _ = proxy.send_event(Event::Reply(host::failure(&raw, "invalid")));
-            continue;
-        };
         jobs.retain(|job| !job.cancelled.load(Ordering::Acquire) && !job.thread.is_finished());
         reviews.retain(|_, job| !job.finished());
-        // Macro initialization may precede loading chat settings. Only a new
-        // WebView instance owns a new scheduler, not a chat reload in this one.
-        if matches!(request.method.as_str(), "macro.open" | "ai.open") {
-            let mut current = epoch.lock().unwrap();
-            if *current != request.epoch {
-                macros.reload();
-                reviews.clear();
-                views.reset(&request.epoch);
-                *current = request.epoch.clone();
-            }
-        }
         let params = &request.params;
         let request_trace = matches!(
             request.method.as_str(),
@@ -386,138 +262,15 @@ pub fn serve(
                 .to_owned()
         });
         let result = match request.method.as_str() {
-            method if method.starts_with("views.") => {
-                let target = proxy.clone();
-                let origin = request.epoch.clone();
-                let id = request.id;
-                match views.handle(
-                    &registry,
-                    &request.epoch,
-                    method,
-                    request.params,
-                    move |result| reply(&target, &origin, id, result),
-                ) {
-                    Ok(None) => continue,
-                    Ok(Some(value)) => Ok(value),
-                    Err(error) => Err(error),
-                }
-            }
-            method if method.starts_with("updates.") => {
-                if let Err(error) = update_tx.try_send(request) {
-                    let req = match error {
-                        std::sync::mpsc::TrySendError::Full(req)
-                        | std::sync::mpsc::TrySendError::Disconnected(req) => req,
-                    };
-                    reply(
-                        &proxy,
-                        &req.epoch,
-                        req.id,
-                        Err("更新服务繁忙或不可用，请稍后再试。".into()),
-                    );
-                }
-                continue;
-            }
-            "journal.status" => {
-                let (revision, errors) = crate::journal::revision();
-                Ok(json!({"revision":revision,"errors":errors}))
-            }
-            method if method.starts_with("journal.") => {
-                if let Err(error) = log_tx.try_send(request) {
-                    let req = match error {
-                        std::sync::mpsc::TrySendError::Full(req)
-                        | std::sync::mpsc::TrySendError::Disconnected(req) => req,
-                    };
-                    reply(
-                        &proxy,
-                        &req.epoch,
-                        req.id,
-                        Err("日志服务繁忙或不可用，请稍后再试。".into()),
-                    );
-                }
-                continue;
-            }
-            #[cfg(windows)]
-            "macro.image" | "macro.file" => {
-                let _ = proxy.send_event(Event::FilePicker(
-                    request.epoch,
-                    request.id,
-                    request.method == "macro.image",
-                ));
-                continue;
-            }
-            "macro.decodeLegacy"
-            | "macro.exportPackage"
-            | "macro.exportAction"
-            | "macro.prepareImages" => {
-                if importer.as_ref().is_some_and(|job| !job.is_finished()) {
-                    Err("正在处理宏包、动作包或旧配置，请稍后重试。".into())
-                } else {
-                    let target = proxy.clone();
-                    let data = request.params.take();
-                    let origin = request.epoch.clone();
-                    let id = request.id;
-                    let root = session.root.clone();
-                    let packages = macros.packages.clone();
-                    let method = request.method.clone();
-                    match thread::Builder::new()
-                        .name("macro-transfer".into())
-                        .spawn(move || {
-                            let result = match method.as_str() {
-                                "macro.decodeLegacy" => decode_legacy(&data),
-                                "macro.exportAction" => crate::macros::export_action(&root, &data),
-                                _ => packages.process(&root, data, method == "macro.exportPackage"),
-                            };
-                            reply(&target, &origin, id, result);
-                        }) {
-                        Ok(job) => {
-                            importer = Some(job);
-                            continue;
-                        }
-                        Err(_) => Err("无法启动宏包或旧配置处理。".into()),
-                    }
-                }
-            }
-            method if method.starts_with("macro.") => {
-                let target = proxy.clone();
-                let origin = request.epoch.clone();
-                let response = macros.handle(
-                    &session.root,
-                    &registry,
-                    method,
-                    params,
-                    move |name, data| {
-                        send(&target, json!({"epoch":origin,"event":name,"data":data}))
-                    },
-                );
-                if response.is_err()
-                    && matches!(
-                        method,
-                        "macro.run"
-                            | "macro.open"
-                            | "macro.put"
-                            | "macro.importPackage"
-                            | "macro.restore"
-                    )
-                {
-                    let text = match method {
-                        "macro.run" => "宏未能启动",
-                        "macro.put" | "macro.importPackage" => "宏库保存失败",
-                        "macro.restore" => "宏库恢复失败",
-                        _ => "宏库读取失败",
-                    };
-                    crate::journal::record(
-                        "macro",
-                        "error",
-                        params["id"]
-                            .as_str()
-                            .filter(|v| valid_id(v))
-                            .unwrap_or_default(),
-                        text,
-                        json!({"macroId":params["macroId"].as_str().filter(|v|v.len()<=128&&v.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'-'|b'_')))}),
-                    );
-                }
-                response
-            }
+            "ai.search" => match search.submit(&request) {
+                Ok(()) => continue,
+                Err(error) => Err(error),
+            },
+            // Refreshing the sidebar in the current page must not interrupt
+            // active turns or discard their grants. Page changes reset above.
+            "ai.history" => store.history(),
+            "ai.read" => store.read(params["id"].as_str().unwrap_or_default()),
+            // Older independently installed interfaces expect the full startup payload.
             "ai.open" => {
                 jobs.clear();
                 policies.clear();
@@ -532,6 +285,7 @@ pub fn serve(
                 }
                 result.map(|mut data| {
                     for key in [
+                        "catalogRevision",
                         "host",
                         "tools",
                         "flows",
@@ -544,37 +298,6 @@ pub fn serve(
                     }
                     data
                 })
-            }
-            "ai.policy" => serde_json::from_value(request.params)
-                .map_err(|_| "授权设置无效。".to_owned())
-                .and_then(|change| registry.set_policy(change)),
-            "ai.sessionPreview" => {
-                let target = proxy.clone();
-                let origin = request.epoch.clone();
-                let id = request.id;
-                match registry
-                    .session_preview(params["id"].as_str().unwrap_or_default(), move |result| {
-                        reply(&target, &origin, id, result)
-                    }) {
-                    Ok(()) => continue,
-                    Err(error) => Err(error),
-                }
-            }
-            "ai.refresh" | "ai.plugin" => {
-                let registry = registry.clone();
-                let proxy = proxy.clone();
-                std::thread::spawn(move || {
-                    let change = if request.method == "ai.plugin" {
-                        serde_json::from_value(request.params)
-                            .map(Some)
-                            .map_err(|_| "插件操作无效。".to_owned())
-                    } else {
-                        Ok(None)
-                    };
-                    let result = change.and_then(|c| registry.reload(c));
-                    reply(&proxy, &request.epoch, request.id, result);
-                });
-                continue;
             }
             "ai.put" => store.put(params).map(|_| Value::Null),
             "ai.delete" | "ai.revoke" => {
@@ -617,11 +340,7 @@ pub fn serve(
             "ai.organizers" => Ok(Organize.options(&store, &registry.macro_entries())),
             "ai.repairers" => Ok(Repair.options(&store, &registry.macro_entries())),
             "ai.editMacro" | "ai.organize" | "ai.repair" | "ai.repairScene" => {
-                let _scope = params["runId"]
-                    .as_str()
-                    .filter(|_| matches!(request.method.as_str(), "ai.repair" | "ai.repairScene"))
-                    .and_then(|id| macros.repair_owner(id))
-                    .map(crate::trace::enter_macro);
+                let _scope = repair_owner.as_deref().map(crate::trace::enter_macro);
                 let purpose = match request.method.as_str() {
                     "ai.editMacro" => Edit,
                     "ai.organize" => Organize,
@@ -710,15 +429,15 @@ pub fn serve(
                 }
             }
             "ai.stop" => {
-                if request.epoch == *epoch.lock().unwrap() {
-                    jobs.retain(|job| params["id"] != job.id);
-                }
+                jobs.retain(|job| params["id"] != job.id);
                 Ok(Value::Null)
             }
             _ => Err("无法识别此操作。".into()),
         };
         match request.method.as_str() {
-            "ai.open" | "ai.put" | "ai.delete" | "ai.configure" if result.is_err() => {
+            "ai.history" | "ai.read" | "ai.open" | "ai.put" | "ai.delete" | "ai.configure"
+                if result.is_err() =>
+            {
                 crate::journal::record(
                     "app",
                     "error",
@@ -746,18 +465,4 @@ pub fn serve(
         }
         reply(&proxy, &request.epoch, request.id, result);
     }
-    drop(views);
-    drop(macros);
-    drop(jobs);
-    drop(reviews);
-    drop(update_tx);
-    if let Ok(updater) = updater {
-        let _ = updater.join();
-    }
-    registry.shutdown();
-    drop(log_tx);
-    if let Ok(reader) = reader {
-        let _ = reader.join();
-    }
-    crate::journal::record("app", "info", "", "工作台退出", Value::Null);
 }

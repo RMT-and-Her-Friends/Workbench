@@ -2,7 +2,7 @@ use super::{
     Call, Condition, Control, Entry, HashSet, Map, Node, Run, Step, StepData, Value, Variables,
     calls::Children, debug, json, preflight, walk, window_selector,
 };
-use crate::mcp::Effect;
+use crate::domain::Effect;
 use crate::tool_executor::Cancelled;
 use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};

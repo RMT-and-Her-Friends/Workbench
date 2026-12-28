@@ -76,6 +76,10 @@ pub(super) struct Gesture {
 }
 
 impl Gesture {
+    pub(super) fn reset(&mut self) {
+        self.first = None;
+    }
+
     fn update(
         &mut self,
         mode: Mode,
@@ -445,6 +449,34 @@ mod tests {
             s.shortcuts.releases(&runs, |_| false);
             s.shortcuts_due(now, &[press(now)], &runs, |_| true);
             assert!(!manual.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn release_or_toggle_after_a_successful_parent_return_keeps_children_alive() {
+        for mode in ["hold", "toggle"] {
+            let mut s = scheduler(mode);
+            let mut runs = Runs::default();
+            runs.track("job", Some("m"));
+            let child = crate::macros::tasks::tests::register(&runs.tasks, "child", &["job"]);
+            s.shortcuts.pending = Some(("t".into(), Shortcut::parse(&rule(mode)).unwrap()));
+            s.started_job("m", "job", true);
+            let end = runs.by_id["job"].control.finish(&mut Ok(None));
+            assert_eq!(end, crate::macros::End::Exited);
+            // The host has not yet reaped the worker, so the shortcut
+            // still refers to the completed job when the event arrives.
+            if mode == "hold" {
+                s.shortcuts.releases(&runs, |_| false);
+            } else {
+                let now = Instant::now();
+                assert!(
+                    s.shortcuts_due(now, &[press(now)], &runs, |_| true)
+                        .is_empty()
+                );
+            }
+            assert!(!child.load(Ordering::Acquire), "{mode}");
+            runs.stop_all();
+            assert!(child.load(Ordering::Acquire));
         }
     }
 

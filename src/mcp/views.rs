@@ -1,7 +1,7 @@
 //! Manual calls from host-rendered plugin views. The UI gets a one-use
 //! ticket, never an entry, a persistent grant or a private session handle.
 use super::{Arguments, Catalog, Entry, Registry, Server};
-use crate::ai_tools;
+use crate::tools;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -90,7 +90,7 @@ impl Calls {
             .collect_entries(super::Selection::View(&request))
             .pop()
             .ok_or("此视图的工具已变更、被禁止或不可用。")?;
-        let args = ai_tools::prepare(
+        let args = tools::prepare(
             &entry,
             &serde_json::to_string(&request.args).map_err(|_| INVALID)?,
             &HashMap::new(),
@@ -341,7 +341,7 @@ mod tests {
         let result = start(&mut calls, &registry, &review["ticket"])
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
-        assert_eq!(result.unwrap_err(), crate::mcp::CHANGED);
+        assert_eq!(result.unwrap_err(), crate::domain::CHANGED);
         let review = sync(&mut calls, &registry, "views.prepare", params.clone()).unwrap();
         for enabled in [false, true] {
             registry
@@ -356,7 +356,7 @@ mod tests {
         let result = start(&mut calls, &registry, &review["ticket"])
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
-        assert_eq!(result.unwrap_err(), crate::mcp::CHANGED);
+        assert_eq!(result.unwrap_err(), crate::domain::CHANGED);
         registry.shutdown();
     }
 
