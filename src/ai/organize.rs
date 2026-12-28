@@ -291,8 +291,11 @@ impl Purpose {
             let (base, model, key) = confirmed_connection(store, params)?;
             Provider::Model(base, model, key)
         } else {
-            let tool = registry
-                .macro_entries()
+            let entries = match self {
+                Self::Organize => registry.recording_entries(),
+                Self::Repair | Self::Edit => registry.macro_entries(),
+            };
+            let tool = entries
                 .into_iter()
                 .find(|t| self.provider(&t.spec) && t.spec["grantId"] == selection)
                 .ok_or("插件已变化或不可用，请重新选择。")?;

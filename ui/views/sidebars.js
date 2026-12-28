@@ -48,21 +48,41 @@ export function sideContext(next){
 export function openSide(open=true,temporary=false){
   if(temporary&&narrow.matches)return
   if(side.hidden===!open && toggle.hasAttribute('aria-expanded'))return
+  const restore=!open&&side.contains(document.activeElement)
   side.hidden=!open
   if(!narrow.matches&&!temporary)remember('right',open)
   toggle.ariaExpanded=String(open)
   toggle.ariaLabel=toggle.title=open?'收起右侧栏':'展开右侧栏'
   if(!open)side.dispatchEvent(new Event('sideclose'))
   side.dispatchEvent(new Event('layoutchange'))
+  if(restore)toggle.focus({preventScroll:true})
+  if(open&&narrow.matches)tabs.find(tab=>!tab.hidden&&tab.ariaPressed==='true')?.focus()
 }
+export const overlayOpen=()=>narrow.matches&&!side.hidden
 export function dismissOverlay(){
-  if(!narrow.matches||side.hidden)return false
+  if(!overlayOpen())return false
   openSide(false)
   return true
 }
 export const insideSide=target=>side.contains(target)||toggle.contains(target)
 for(const tab of tabs)tab.onclick=()=>selectPanel(controlled(tab).id)
 toggle.onclick=()=>openSide(side.hidden)
+// On small windows the panel covers the editor and composer. Keep Tab within
+// visible controls, but let shortcuts and deliberate clicks leave the panel.
+document.addEventListener('keydown',event=>{
+  if(!narrow.matches||side.hidden||event.key!=='Tab'||event.defaultPrevented||
+     event.altKey||event.ctrlKey||event.metaKey||!insideSide(event.target))return
+  const items=[...side.querySelectorAll('button,input,textarea,select,summary,a[href],[tabindex],[contenteditable=true]')]
+    .filter(el=>el.tabIndex>=0&&!el.matches(':disabled')&&!el.closest('[inert]')&&el.checkVisibility({visibilityProperty:true}))
+  const i=items.indexOf(event.target)
+  if(i<0||(event.shiftKey?i===0:i===items.length-1)){
+    event.preventDefault()
+    items.at(event.shiftKey?-1:0)?.focus()
+  }
+})
+document.addEventListener('focusin',event=>{
+  if(!insideSide(event.target)&&!event.target.closest('dialog,[popover],.ext-approval'))dismissOverlay()
+})
 document.addEventListener('pointerdown',e=>{
   if(e.target.closest('.ext-approval'))return
   if(!insideSide(e.target))dismissOverlay()

@@ -220,7 +220,8 @@ mod tests {
             let mut request = json!({"revision":revision});
             if mode != "legacy" {
                 request["blocked"] = json!(mode == "blocked");
-                request["gateVersion"] = json!(stops.gate("ui", mode == "blocked"));
+                request["gateVersion"] =
+                    json!(stops.gate("ui", revision.as_str(), mode == "blocked", None));
             }
             let result = manager
                 .handle(
@@ -247,7 +248,7 @@ mod tests {
             }
             assert_eq!(result["hostTriggers"], true);
             if mode == "blocked" {
-                let gate = json!({"revision":revision,"blocked":false,"gateVersion":stops.gate("ui", false)});
+                let gate = json!({"revision":revision,"blocked":false,"gateVersion":stops.gate("ui", revision.as_str(), false, None)});
                 manager
                     .handle(
                         &root,

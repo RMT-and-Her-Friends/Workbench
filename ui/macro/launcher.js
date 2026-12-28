@@ -1,7 +1,7 @@
 import {h,icon} from '../dom.js'
 import {role,notify} from '../ai/controls.js'
 import {hasExecutable} from './action-links.js'
-import {layouts,launcherConfig,launcherState,resolveLauncher,wheelPosition,wheelSize} from './launcher-model.js'
+import {boundPreset,layouts,launcherConfig,launcherKey,launcherState,macroLabels,resolveLauncher,wheelPosition,wheelSize} from './launcher-model.js'
 
 const key='sidebar.macroLauncher'
 const states={running:'运行中',checking:'确认状态中',stopping:'停止中',pausing:'暂停中',paused:'已暂停',
@@ -42,8 +42,7 @@ export function launcherPanel({items,active,path,record,pause,stop,open,run}){
   const header=h('div','launch-head',h('strong','','快捷启动'),modes,manage,control('close','收起',close,'close'))
   const macro=selector('macro','选择宏'),preset=selector('preset','参数预设')
   const add=control('add','添加',()=>{
-    const entry={id:macro.value}
-    if(preset.value)entry.preset=preset.value
+    const entry=selection()
     if(resolveLauncher(entry,index()).error||duplicate())return
     entries.push(entry)
     selected=entry
@@ -62,9 +61,12 @@ export function launcherPanel({items,active,path,record,pause,stop,open,run}){
 
   const index=()=>new Map(items().map(item=>[item.id,item]))
   const location=item=>path(item,id=>byId.get(id)).join(' / ')
-  function save(){
+  function store(){
     try{localStorage.setItem(key,JSON.stringify(launcherConfig(config)))}
     catch{notify('无法保存快捷启动配置，本次打开期间仍可使用。')}
+  }
+  function save(){
+    store()
     update()
   }
   function configure(value){
@@ -74,17 +76,29 @@ export function launcherPanel({items,active,path,record,pause,stop,open,run}){
     if(value&&!macro.disabled)macro.focus()
     else focusEntry()
   }
+  function selection(){
+    const entry={id:macro.value}
+    if(preset.value){
+      entry.preset=preset.selectedOptions[0].textContent
+      entry.presetId=preset.value
+    }
+    return entry
+  }
   function duplicate(){
-    return entries.some(e=>e.id===macro.value&&(e.preset??'')===preset.value)
+    const key=launcherKey(selection())
+    return entries.some(e=>launcherKey(e)===key)
   }
   function checkAdd(){
-    add.disabled=macro.disabled||duplicate()
-    add.textContent=!macro.disabled&&duplicate()?'已添加':'添加'
+    const exists=!macro.disabled&&duplicate()
+    add.disabled=macro.disabled||exists
+    add.textContent=exists?'已添加':'添加'
   }
   function presets(){
     const item=byId.get(macro.value)
     preset.replaceChildren(new Option(item?.action?.inputs?.length?'每次填写参数':'无需参数',''))
-    for(const p of item?.action?.presets??[])preset.add(new Option(p.name,p.name))
+    for(const p of item?.action?.presets??[]){
+      if(p.id)preset.add(new Option(p.name,p.id))
+    }
     preset.disabled=preset.length===1
     checkAdd()
   }
@@ -92,18 +106,13 @@ export function launcherPanel({items,active,path,record,pause,stop,open,run}){
   preset.onchange=checkAdd
   function refreshOptions(){
     const list=[...byId.values()].filter(m=>m.kind==='macro')
-    const labels=list.map(location)
-    const signature=JSON.stringify(list.map((m,i)=>[m.id,labels[i],m.action?.inputs?.length,m.action?.presets?.map(p=>p.name)]))
+    const labels=macroLabels(list,location)
+    const signature=JSON.stringify(list.map(m=>[m.id,labels.get(m.id),m.action?.inputs?.length,m.action?.presets?.map(p=>[p.id,p.name])]))
     if(signature!==options){
       const current=options?macro.value:active()?.id,choice=options?preset.value:''
       options=signature
       macro.replaceChildren()
-      const seen=new Set(),repeated=new Set()
-      for(const label of labels){
-        if(seen.has(label))repeated.add(label)
-        seen.add(label)
-      }
-      list.forEach(({id},i)=>macro.add(new Option(labels[i]+(repeated.has(labels[i])?' · '+id:''),id)))
+      for(const [id,label] of labels)macro.add(new Option(label,id))
       macro.disabled=!list.length
       if(!list.length)macro.add(new Option('请先在宏库中新建宏',''))
       if(byId.get(current)?.kind==='macro')macro.value=current
@@ -113,8 +122,8 @@ export function launcherPanel({items,active,path,record,pause,stop,open,run}){
     checkAdd()
   }
   function editRow(entry,i){
-    const {item,error}=resolveLauncher(entry,byId)
-    const label=[item?location(item):entry.id,entry.preset,error].filter(Boolean).join(' · ')
+    const {item,error,preset}=resolveLauncher(entry,byId)
+    const label=[item?location(item):entry.id,preset,error].filter(Boolean).join(' · ')
     const name=h('span','',label)
     name.title=label
     function move(delta){
@@ -134,6 +143,7 @@ export function launcherPanel({items,active,path,record,pause,stop,open,run}){
     },'trash')
     const row=h('div','launch-edit',name,up,down,remove)
     row.dataset.entry=entry.id
+    if(entry.presetId)row.dataset.presetId=entry.presetId
     return row
   }
 
@@ -152,13 +162,13 @@ export function launcherPanel({items,active,path,record,pause,stop,open,run}){
       return
     }
     if(!hasExecutable(item.steps))return notify('「'+item.name+'」还没有可执行步骤，请先打开宏添加步骤。')
-    run(item,structuredClone(args))
+    run(item,structuredClone(args),entry.presetId)
   }
   function details(){
-    const {item,error,prompt}=resolveLauncher(selected,byId)
+    const {item,error,prompt,preset}=resolveLauncher(selected,byId)
     const job=item&&record(item),state=launcherState(job)
     const label=job&&!job.state?states[state]:error||(prompt?'填写参数后运行':'点击直接运行')
-    const title=h('span','',[item?location(item):selected.id,selected.preset].filter(Boolean).join(' · '))
+    const title=h('span','',[item?location(item):selected.id,preset].filter(Boolean).join(' · '))
     title.title=item?title.textContent+' · '+item.id:title.textContent
     const status=h('small','',label)
     status.role='status'
@@ -178,7 +188,7 @@ export function launcherPanel({items,active,path,record,pause,stop,open,run}){
     footer.append(control('open',job?.approval?'查看确认':job?.repair?'查看纠错':'打开宏',()=>reveal(item)))
   }
   function tile(entry){
-    const {item,prompt,error}=resolveLauncher(entry,byId)
+    const {item,prompt,error,preset}=resolveLauncher(entry,byId)
     const job=item&&record(item),state=launcherState(job)
     const name=item?.name||entry.id
     const text=error||states[state]||(prompt?'填写参数':'运行')
@@ -196,13 +206,14 @@ export function launcherPanel({items,active,path,record,pause,stop,open,run}){
     button.onfocus=select
     button.className='launch-tile'
     button.dataset.entry=entry.id
-    if(entry.preset)button.dataset.preset=entry.preset
+    if(preset)button.dataset.preset=preset
+    if(entry.presetId)button.dataset.presetId=entry.presetId
     button.dataset.state=error?'missing':state
     if(entry===selected)button.ariaCurrent='true'
-    button.ariaLabel=[item?location(item):entry.id,entry.preset,text].filter(Boolean).join(' · ')
+    button.ariaLabel=[item?location(item):entry.id,preset,text].filter(Boolean).join(' · ')
     button.title=button.ariaLabel+(item?' · '+item.id:'')
     button.replaceChildren(h('span','',name))
-    if(entry.preset)button.append(h('span','launch-preset',entry.preset))
+    if(preset)button.append(h('span','launch-preset',preset))
     button.append(h('small','',text))
     return button
   }
@@ -230,6 +241,15 @@ export function launcherPanel({items,active,path,record,pause,stop,open,run}){
     if(panel.hidden)return
     const focus=panel.contains(document.activeElement)?document.activeElement.dataset.role:null
     byId=index()
+    let renamed=false
+    for(const entry of entries){
+      const current=boundPreset(byId.get(entry.id),entry.presetId)
+      if(current&&current.name!==entry.preset){
+        entry.preset=current.name
+        renamed=true
+      }
+    }
+    if(renamed)store()
     form.hidden=!managing
     footer.hidden=managing||!entries.length
     manage.textContent=manage.ariaLabel=manage.title=managing?'完成':'管理'

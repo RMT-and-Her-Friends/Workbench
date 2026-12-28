@@ -17,6 +17,7 @@ struct Summary {
     title: String,
     created: u64,
     updated: u64,
+    revision: String,
     stamp: (u64, u64, u32),
 }
 
@@ -29,8 +30,8 @@ fn stamp(path: &Path) -> Option<(u64, u64, u32)> {
     Some((metadata.len(), modified.as_secs(), modified.subsec_nanos()))
 }
 
-fn project(chat: &Value) -> Value {
-    json!({"id":chat["id"],"title":chat["title"],"created":chat["created"],"updated":chat["updated"]})
+fn project(chat: &Value, revision: &str) -> Value {
+    json!({"id":chat["id"],"title":chat["title"],"created":chat["created"],"updated":chat["updated"],"revision":revision})
 }
 
 impl Store {
@@ -44,18 +45,21 @@ impl Store {
         let bytes = storage::read(&self.index_path(id)?, 4096).ok()?;
         let row: Summary = serde_json::from_slice(&bytes).ok()?;
         if row.id != id
+            || !super::records::valid_digest(&row.revision)
             || row.title.chars().count() > 80
             || row.stamp != stamp(path)?
             || row.created.max(row.updated) > 9_007_199_254_740_991
         {
             return None;
         }
-        Some(json!({"id":row.id,"title":row.title,"created":row.created,"updated":row.updated}))
+        Some(
+            json!({"id":row.id,"title":row.title,"created":row.created,"updated":row.updated,"revision":row.revision}),
+        )
     }
 
-    pub(super) fn cache_summary(&self, path: &Path, id: &str, chat: &Value) {
+    pub(super) fn cache_summary(&self, path: &Path, id: &str, chat: &Value, revision: &str) {
         if let (Some(dest), Some(stamp)) = (self.index_path(id), stamp(path)) {
-            let mut row = project(chat);
+            let mut row = project(chat, revision);
             row["stamp"] = json!(stamp);
             // Index failures never change the outcome of a published chat write.
             if let Ok(bytes) = serde_json::to_vec(&row) {
@@ -81,10 +85,11 @@ impl Store {
         let Some(chat) = read_chat(path, id)? else {
             return Ok(None);
         };
+        let revision = chat["revision"].as_str().ok_or(BAD_CHAT)?;
         if before == stamp(path) {
-            self.cache_summary(path, id, &chat);
+            self.cache_summary(path, id, &chat, revision);
         }
-        Ok(Some(project(&chat)))
+        Ok(Some(project(&chat, revision)))
     }
 
     pub fn read(&self, id: &str) -> Result<Value, String> {

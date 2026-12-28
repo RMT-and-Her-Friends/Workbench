@@ -14,7 +14,7 @@ use crate::domain::{
     window_session,
 };
 use crate::journal;
-use crate::permissions::{self, Book};
+use crate::permissions::{self, Book, Domain, Target};
 use crate::plugins::{self, Catalog, Change, Instance, Launch};
 pub(crate) use instances::Monitor;
 use instances::{Binding, CallTracker, Endpoint, InstanceData, ManagedChild, Processes};
@@ -259,7 +259,7 @@ impl Connection {
 #[derive(Default, Clone)]
 struct State {
     connection: Option<Arc<Connection>>,
-    preview_definition: Option<String>,
+    preview_definition: Option<(String, Domain, u64)>,
     revision: u64,
     version: Option<String>,
     tools: Vec<Value>,
@@ -285,6 +285,24 @@ struct Server {
     processes: Processes,
 }
 impl Server {
+    fn service_view(&self, state: &State) -> Value {
+        let policy = self.launch.policy;
+        let online = if policy.instance == Instance::Isolated {
+            state.version.is_some()
+        } else {
+            state.connection.as_ref().is_some_and(|s| !s.closed())
+        };
+        let name = if self.external {
+            self.id.clone()
+        } else {
+            format!("rmt-{}", self.id)
+        };
+        json!({"id":self.id,"name":name,"external":self.external,
+            "version":state.version,"count":state.tools.len(),
+            "instance":policy.instance,"concurrency":policy.concurrency,
+            "online":online,"error":state.error})
+    }
+
     fn log(&self, trace: &str, level: &str, message: &str, mut detail: Value) {
         detail["plugin"] = json!(self.plugin);
         detail["server"] = json!(label(&self.id, 160));
@@ -692,7 +710,7 @@ impl Server {
         expected: &Value,
         mut args: Arguments,
         dispatch: Dispatch<'_>,
-        check: impl Fn() -> Result<(), CallError>,
+        check: impl Fn() -> Result<(Domain, u64), CallError>,
         mut policy_updates: watch::Receiver<()>,
     ) -> Result<Result<Value, CallError>, CallError> {
         let cancelled = dispatch.cancelled;
@@ -794,7 +812,7 @@ impl Server {
             (!self.external && self.id == "input").then_some(session.version.as_str()),
             name,
             &mut args,
-            &check,
+            || check().map(drop),
         )?;
         // A window may have opened during approval, queuing or the second
         // lookup. Never replace the approved ID with another match.
@@ -844,11 +862,13 @@ impl Server {
                 .unwrap_or(CALL_LIMIT)
         };
         let mut params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
+        let (domain, revision) = check()?;
         if binding.preview_id().is_some() {
             // Bind the resource to an actual approved dispatch, not just a
             // successful handshake. A later denial also revokes this view.
-            endpoint.state.lock().unwrap().preview_definition =
-                expected["definition"].as_str().map(str::to_owned);
+            endpoint.state.lock().unwrap().preview_definition = expected["definition"]
+                .as_str()
+                .map(|d| (d.to_owned(), domain, revision));
         }
         let key = session.tracker.begin(&mut params, trace);
         let result = tokio::select! {
@@ -945,7 +965,6 @@ struct Inventory {
 enum Selection<'a> {
     Chat,
     Macro,
-    #[cfg(any(windows, test))]
     Recording,
     Monitor(&'a Value, &'a mut Monitor),
     View(&'a views::Request),
@@ -1117,7 +1136,7 @@ impl Registry {
             return Err(CHANGED.into());
         }
         let mut servers = vec![];
-        for plugin in catalog.plugins.iter().filter(|p| p.enabled) {
+        for plugin in catalog.plugins.iter().filter(|p| p.services_ready()) {
             for (server, launch) in &plugin.launches {
                 let mut launch = launch.clone();
                 let external = !plugin.bundled;
@@ -1235,17 +1254,23 @@ impl Registry {
 
     pub fn set_policy(&self, change: permissions::Change) -> Result<Value, String> {
         let mut active = self.active.lock().unwrap();
-        if !active
-            .catalog
-            .plugins
-            .iter()
-            .any(|p| p.enabled && p.name == change.plugin && p.stamp == change.stamp)
+        if !change.discarding()
+            && !active
+                .catalog
+                .plugins
+                .iter()
+                .any(|p| p.enabled && p.name == change.plugin && p.stamp == change.stamp)
         {
             return Err(CHANGED.into());
         }
-        let mut detail = json!({"plugin":change.plugin,"mode":change.mode,
+        let mut detail = json!({"plugin":change.plugin,"mode":change.mode,"source":change.source,
             "scope":if change.tool.is_some() {"tool"} else {"plugin"}});
-        if let Some(key) = change.tool.as_deref() {
+        if let Some(keep) = &change.keep {
+            detail["keep"] = json!(keep);
+        }
+        if let Some(key) = change.tool.as_deref()
+            && !change.discarding()
+        {
             let tool = active
                 .tools(None)
                 .filter(|(s, _)| s.plugin == change.plugin)
@@ -1281,23 +1306,9 @@ impl Registry {
         let mut warnings = active.catalog.warnings.clone();
         let mut servers = vec![];
         for (server, state) in active.tools(Some(&mut warnings)) {
-            let policy = server.launch.policy;
-            let online = if policy.instance == Instance::Isolated {
-                state.version.is_some()
-            } else {
-                state.connection.as_ref().is_some_and(|s| !s.closed())
-            };
-            let name = if server.external {
-                server.id.clone()
-            } else {
-                format!("rmt-{}", server.id)
-            };
-            servers.push(
-                json!({"id":server.id,"name":name,"external":server.external,
-                "version":state.version,"count":state.tools.len(),
-                "instance":policy.instance,"concurrency":policy.concurrency,
-                "online":online,"error":state.error}),
-            );
+            let service = server.service_view(&state);
+            let online = service["online"] == true;
+            servers.push(service);
             for raw in server.flows.keys() {
                 if online && !state.tools.iter().any(|s| s["rawName"] == *raw) {
                     warnings.push(format!("找不到流程工具「{}/{raw}」。", server.id));
@@ -1312,8 +1323,7 @@ impl Registry {
                 }
                 active
                     .rules
-                    .access(&server.plugin, &server.stamp, &spec)
-                    .decorate(&mut spec);
+                    .decorate(&server.plugin, &server.stamp, &mut spec);
                 if spec.get("flow").is_some() {
                     if !valid_flow(&spec) {
                         warnings.push(format!(
@@ -1342,6 +1352,7 @@ impl Registry {
             warnings.push(w.into());
         }
         json!({"catalogRevision":active.revision,"host":plugins::host_info(),"tools":tools,"flows":flows,"servers":servers,"pluginWarnings":warnings,"pluginDir":catalog.dir,
+            "policyMigration":active.rules.migration(),
             "plugins":catalog.plugins.iter().map(|p|active.rules.view(p)).collect::<Vec<_>>()})
     }
 
@@ -1357,7 +1368,6 @@ impl Registry {
         self.collect_entries(Selection::Macro)
     }
 
-    #[cfg(any(windows, test))]
     pub fn recording_entries(self: &Arc<Self>) -> Vec<Entry> {
         self.collect_entries(Selection::Recording)
     }
@@ -1372,13 +1382,14 @@ impl Registry {
         // Monitors, recorders and manual views must never carry state (in
         // particular an opaque cursor) into a different shared connection.
         let pin = !matches!(selection, Selection::Chat | Selection::Macro);
-        let (include_flows, mut monitor, view) = match selection {
-            Selection::Chat => (false, None, None),
-            Selection::Macro => (true, None, None),
-            #[cfg(any(windows, test))]
-            Selection::Recording => (true, None, None),
-            Selection::Monitor(node, monitor) => (false, Some((node, monitor)), None),
-            Selection::View(request) => (false, None, Some(request)),
+        let (domain, include_flows, mut monitor, view) = match selection {
+            Selection::Chat => (Domain::Chat, false, None, None),
+            Selection::Macro => (Domain::Macro, true, None, None),
+            Selection::Recording => (Domain::Recording, true, None, None),
+            Selection::Monitor(node, monitor) => {
+                (Domain::Macro, false, Some((node, monitor)), None)
+            }
+            Selection::View(request) => (Domain::View, false, None, Some(request)),
         };
         let active = self.active.lock().unwrap();
         let mut entries = vec![];
@@ -1409,7 +1420,9 @@ impl Registry {
                 {
                     continue;
                 }
-                let access = active.rules.access(&server.plugin, &server.stamp, &spec);
+                let access = active
+                    .rules
+                    .access(domain, &server.plugin, &server.stamp, &spec);
                 if access.blocked {
                     continue;
                 }
@@ -1434,11 +1447,16 @@ impl Registry {
                     spec["connection"] = json!(connection);
                 }
                 access.decorate(&mut spec);
+                let source = if monitoring { "monitor" } else { domain.name() };
                 spec["grantId"] = json!(format!(
-                    "{}:{}:{}",
+                    "{source}:{}:{}:{}",
                     server.instance, spec["definition"], access.revision
                 ));
-                let remember = if access.ask && !manual {
+                // Only the entry that saved a grant can dispatch on its new
+                // revision. Revoke + reapprove cannot revive other queued calls.
+                let revision = Arc::new(AtomicU64::new(access.revision));
+                let remember = if access.ask && domain == Domain::Chat {
+                    let revision = revision.clone();
                     let registry = self.clone();
                     let server = Arc::downgrade(server);
                     let expected = binding.clone();
@@ -1448,19 +1466,28 @@ impl Registry {
                         if !active.current(&server, &expected, None)
                             || active
                                 .rules
-                                .access(&server.plugin, &server.stamp, &expected)
+                                .access(domain, &server.plugin, &server.stamp, &expected)
                                 .revision
                                 != access.revision
                         {
                             return Err(CHANGED.into());
                         }
                         active.rules.set(permissions::Change {
+                            source: Target::Domain(domain),
+                            keep: None,
                             plugin: server.plugin.clone(),
                             stamp: server.stamp.clone(),
                             tool: Some(expected["policyKey"].as_str().ok_or(CHANGED)?.to_owned()),
                             mode: "approve".into(),
                             definition: expected["definition"].as_str().map(str::to_owned),
                         })?;
+                        revision.store(
+                            active
+                                .rules
+                                .access(domain, &server.plugin, &server.stamp, &expected)
+                                .revision,
+                            Ordering::Release,
+                        );
                         drop(active);
                         registry.policy_updates.send_replace(());
                         journal::record(
@@ -1468,7 +1495,7 @@ impl Registry {
                             "info",
                             &crate::trace::current(),
                             "已记住工具授权",
-                            json!({"plugin":server.plugin,"server":label(&server.id,160),"tool":expected["name"],"mode":"approve"}),
+                            json!({"plugin":server.plugin,"server":label(&server.id,160),"tool":expected["name"],"mode":"approve","source":domain}),
                         );
                         let _ = registry.wake.try_send(());
                         Ok(())
@@ -1493,14 +1520,17 @@ impl Registry {
                     // Recheck after any reconnect, including approvals pending in another conversation.
                     let check = || {
                         let active = registry.active.lock().unwrap();
-                        let current = active.rules.access(&server.plugin, &server.stamp, &binding);
+                        let current =
+                            active
+                                .rules
+                                .access(domain, &server.plugin, &server.stamp, &binding);
                         if !active.current(&server, &binding, connection)
                             || current.blocked
-                            || ((current.ask || pin) && current.revision != access.revision)
+                            || current.revision != revision.load(Ordering::Acquire)
                         {
                             return Err(CallError::Changed);
                         }
-                        Ok(())
+                        Ok((domain, current.revision))
                     };
                     let updates = registry.policy_updates.subscribe();
                     check()?;

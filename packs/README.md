@@ -288,6 +288,9 @@ Windows 录制器支持动作映射、事件源和整理建议，可单独使用
 ```
 
 - `host` 和 `capabilities` 均可省略，同时声明时需要全部满足。`host` 使用 Cargo 的 SemVer 范围语法，建议写明确的比较符，精确版本写 `=0.5.0`。能力名区分大小写。
+- 可选的 `runtime` 说明插件的 MCP 服务需要的本机运行环境。浏览器插件的示例是 `"requires": {"runtime":{"node":">=22"}}`。目前仅支持 Node.js，值为不超过 128 个字节的 Cargo SemVer 范围。见 [requires 的 JSON Schema](requires.schema.json) 和 [完整插件示例](../optional/browser/plugin.json)。保留 Agent Plugins 标准的顶层 `$schema`。旧版工作台可能拒绝新增要求字段。
+- 在 `mcp.json` 中使用 `"command":"node"`。工作台仅从自身 PATH 的绝对目录解析 Node.js，忽略插件的 PATH 和工作目录。Windows 读取程序文件版本，Unix 在信任启用后才用宿主固定的 `node --version` 检测。声明不能指定探测命令、路径或参数。
+- 运行环境缺失、版本不符或无法确认版本时，用户仍可安装、信任和启用插件，MCP 服务暂停启动，技能保持原有启用规则。依赖就绪后在「更新」的插件行点击「重新检测」，工作台刷新插件目录和已启用的服务，仍按原有信任和授权规则处理。若修改了系统 PATH，请完全退出工作台并重启以加载新环境。独立实例通过服务发现后显示「服务已就绪，按需启动」，不表示已经打开浏览器窗口。
 - 省略 `requires` 保持原加载方式。未知必需能力、未知要求字段、错误类型或版本不满足时，插件留在列表中，宿主会阻止服务启动和技能使用。原信任记录不被覆盖。满足要求后仍执行原有的来源和授权检查。
 - 运行时可读取宿主注入的环境变量 `RMT_WORKBENCH_HOST`，内容为 JSON 对象 `{ "version": "0.5.0", "capabilities": [...] }`。它与插件页使用同一份声明。可选功能按能力是否存在决定是否展示。旧工作台和其他 MCP 客户端可能没有该变量，也可能忽略 `requires`。依赖新宿主才能安全执行的服务应在自身启动时复查。
 - 工作台对外部工具的单次调用参数总量限制为 16 KiB，按 UTF-8 JSON 计算。工具列表中的 `argumentKiB` 由宿主提供，编辑器用它提前提示。宿主在派发前核对最终参数对象，包括流程的 `_flow`、录制整理和定位修复的 `context`。插件可设置更小的业务限额，不能通过清单放宽宿主限制。
@@ -393,16 +396,16 @@ Windows 可执行 `npm run test:views:e2e`。测试会将示例打成临时 ZIP�
 
 社区 ZIP 根目录直接放 `plugin.json` 和服务、技能等文件，清单填写非空 `version`，推荐使用 SemVer。支持存储和 Deflate 压缩，包上限 128 MiB，展开后上限 256 MiB、4096 项、32 层，不支持链接或加密包。插件持久数据放在 `PLUGIN_DATA`。打包和安装均不执行插件业务。预装插件保留名称只能通过签名包更新。安装器不会给新版本自动授予旧版的免确认权限。
 
-当前打包工具生成接口版本 2 的界面包，最低宿主版本为 0.7.1。旧宿主会在安装前拒绝接口 2。新版宿主仍支持符合版本范围、使用 `ai.open` 和 `updates.ready` 的接口 1 界面包。界面包包含完整 `ui` 目录的入口、脚本和样式，总包上限 16 MiB。界面版本须高于内置和当前已安装版本，`host` 范围必须匹配实际宿主。独立界面与内置界面使用相同的宿主权限，发布前需要同等审查。
+从工作台 0.9.0 起，界面包使用接口 3。宿主在加载前校验接口版本，接口 1、2 的独立界面需要重新适配对话发送和工具授权协议。若已安装的界面不兼容，工作台会恢复可用界面。界面包包含完整 `ui` 目录的入口、脚本和样式，总包上限 16 MiB。界面版本须高于内置和当前已安装版本，`host` 范围必须匹配实际宿主。独立界面与内置界面使用相同的宿主权限，发布前需要同等审查。
 
-接口 2 的入口和基础交互初始化成功后，调用 `updates.handshake`，传入 `{"api":2,"requires":["tools.catalog","ai.history","ai.read","ai.search"]}`。宿主确认接口版本及所需操作均可用后才接受新版界面。不要等待对话等业务数据加载成功。宿主在 30 秒内未收到有效确认会按启动失败处理。
+入口和基础交互初始化成功后调用 `updates.handshake`，传入 `{"api":3,"requires":["tools.catalog","ai.history","ai.read","ai.search","macro.references.v2","macro.presets.byId","ai.delivery","tools.sourcePolicy"]}`。其中 `ai.delivery` 和 `tools.sourcePolicy` 为必需声明。参见[发送与授权协议](../docs/工作台架构.md#模型请求与来源授权)。不要等待对话等业务数据加载成功。宿主在 30 秒内未收到有效确认会按启动失败处理。
 
 发布方使用自己保管的 Ed25519 PEM 私钥离线签名。私钥应存放在仓库和所有打包目录外。下列 PowerShell 示例中，`$key` 为私钥路径，`$zip` 为已构建的单个预装插件 ZIP 路径。
 
 ```powershell
 $env:RMT_RELEASE_PUBLIC_KEY = node tools/sign-release.mjs public $key
 npm run package:windows
-node tools/sign-release.mjs ui ui 0.7.2 ">=0.7.1, <0.8.0" $key dist/workbench-0.7.2.rmtui
+node tools/sign-release.mjs ui ui 0.9.2 ">=0.9.0, <0.10.0" $key dist/workbench-0.9.2.rmtui
 node tools/sign-release.mjs plugin $zip $key dist/basic.rmtplugin
 ```
 

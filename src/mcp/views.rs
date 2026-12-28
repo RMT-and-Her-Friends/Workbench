@@ -328,7 +328,7 @@ mod tests {
             registry
                 .set_policy(
                     serde_json::from_value(json!({
-                        "plugin":"probe","stamp":params["stamp"],"mode":mode
+                        "plugin":"probe","stamp":params["stamp"],"mode":mode,"source":"global"
                     }))
                     .unwrap(),
                 )
@@ -337,7 +337,7 @@ mod tests {
         let review = sync(&mut calls, &registry, "views.prepare", params.clone()).unwrap();
         policy("deny");
         assert!(sync(&mut calls, &registry, "views.prepare", params.clone()).is_err());
-        policy("approve");
+        policy("inherit");
         let result = start(&mut calls, &registry, &review["ticket"])
             .recv_timeout(Duration::from_secs(5))
             .unwrap();

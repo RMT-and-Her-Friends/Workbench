@@ -1,11 +1,12 @@
 // One writer owns the revision. A timeout leaves the original operation in
 // flight: only its receipt can release the next write or apply a staged edit.
 const unknown='未能确认上次写入结果。请点「核对保存」查询，暂时不会再次写入。'
-const conflict='上次写入已生效，但当前草稿已有新修改。已暂停保存，请复制草稿后重新打开宏库核对。'
-const failure=detail=>Object.assign(new Error(detail),{detail})
+const conflict='上次写入已生效，但当前草稿已有新修改。已暂停保存，请点「处理冲突」。'
+const external='宏库保存失败。磁盘上的宏库已变更。已暂停自动保存，请点「处理冲突」。'
+const failure=(detail,code)=>Object.assign(new Error(detail),{detail,code})
 
-export function editorState({request,uuid,library,onChange,onSaved,report}){
-  let revision,version=0,saved=0,dirty=new Set(),timer,writing,pending,error='',blocked=false
+export function editorState({request,uuid,library,onChange,onSaved,report,getBindings}){
+  let revision,version=0,saved=0,dirty=new Set(),timer,writing,pending,error='',blocked='',recovering=false
   const clean=()=>!pending&&!blocked&&version===saved
   function changed(stepOwner){
     // Only step edits are safe to send incrementally. Once structural edits
@@ -14,26 +15,32 @@ export function editorState({request,uuid,library,onChange,onSaved,report}){
     else dirty=null
     version++
     clearTimeout(timer)
-    timer=setTimeout(persist,240)
+    if(!blocked)timer=setTimeout(persist,240)
     onChange()
   }
   async function receipt(operationId){
     let status
     try{status=await request('macro.writeStatus',{operationId})}
     catch{return}
-    if(status?.state==='failed')throw failure(status.error)
+    if(status?.state==='failed')throw failure(status.error,status.code)
     if(status?.state==='committed')return status.value
   }
   async function send(method,params,operationId){
-    try{return await request(method,{...params,operationId})}
+    try{return await request(method,{...params,operationId,referenceVersion:2})}
     catch(e){
       if(e.code!=='writeUnknown')throw e
       return receipt(operationId)
     }
   }
   async function drain(first){
+    if(blocked===external){
+      // An operator can restore the exact base on disk and retry. Never
+      // substitute a competing revision under the current editor objects.
+      if((await request('macro.versions')).revision!==revision)throw failure(blocked)
+      blocked=error=''
+    }
     while(first||!clean()){
-      if(blocked)throw failure(conflict)
+      if(blocked)throw failure(blocked)
       let response
       if(pending)response=receipt(pending.operationId)
       else{
@@ -51,6 +58,10 @@ export function editorState({request,uuid,library,onChange,onSaved,report}){
         // save must also include edits made while the failed write ran.
         if(!pending.apply)dirty=null
         pending=null
+        if(e.code==='macroConflict'){
+          blocked=external
+          clearTimeout(timer)
+        }
         throw e
       }
       if(typeof result?.revision!=='string')throw failure(unknown)
@@ -61,12 +72,12 @@ export function editorState({request,uuid,library,onChange,onSaved,report}){
       if(apply){
         // Restores, imports and linked edits can replace live objects. Never
         // replay an old plan over newer work, even after a delayed receipt.
-        blocked=true
+        blocked=conflict
         if(version!==target)throw failure(conflict)
         apply(result)
         saved=target+1
         version++
-        blocked=false
+        blocked=''
       }else saved=target
       onSaved(result)
     }
@@ -75,7 +86,7 @@ export function editorState({request,uuid,library,onChange,onSaved,report}){
   function run(first){
     writing=drain(first).catch(e=>{
       const reason=e.detail||(!e.code&&e.message)
-      error=pending||blocked ? reason||unknown : '宏库保存失败。'+(reason||'请重试。')
+      error=blocked||(pending ? reason||unknown : '宏库保存失败。'+(reason||'请重试。'))
       report(error)
       return false
     }).finally(()=>{
@@ -87,9 +98,39 @@ export function editorState({request,uuid,library,onChange,onSaved,report}){
   }
   function persist(){
     clearTimeout(timer)
+    if(recovering)return Promise.resolve(false)
     if(writing)return writing
     if(clean())return Promise.resolve(true)
     return run()
+  }
+  async function recover(apply){
+    if(!blocked||writing||recovering)throw failure('宏库已变化，请重新核对。')
+    const target=version
+    clearTimeout(timer)
+    recovering=true
+    onChange()
+    let backup
+    try{
+      const result=await request('macro.backupDraft',{library:library(),sharedIds:getBindings?.().shared})
+      if(!result?.id)throw failure('未能确认草稿备份，已取消重载。')
+      backup=result.id
+      const loaded=await request('macro.open')
+      if(!loaded?.library||typeof loaded.revision!=='string')throw failure('未能确认磁盘版本。')
+      if(target!==version)throw failure('当前草稿又有修改，请重新备份。')
+      apply(loaded.library)
+      revision=loaded.revision
+      dirty=new Set()
+      saved=++version
+      blocked=error=''
+      onSaved(loaded)
+      return backup
+    }catch(e){
+      if(backup)throw failure('草稿已备份到 macros/versions/'+backup+'。'+(e.detail||'重载失败。'))
+      throw e
+    }finally{
+      recovering=false
+      onChange()
+    }
   }
   async function stage(method,params,apply){
     if(writing||!clean())throw failure('宏库已变化，请重新核对。')
@@ -108,15 +149,16 @@ export function editorState({request,uuid,library,onChange,onSaved,report}){
     })
   }
   return {
-    changed,persist,stage,saveTriggers,
+    changed,persist,stage,saveTriggers,recover,
     open(value){revision=value},
     get revision(){return revision},
     get version(){return version},
-    get saved(){return clean()&&!writing},
-    get writing(){return !!writing},
+    get saved(){return clean()&&!writing&&!recovering},
+    get writing(){return !!writing||recovering},
     get unknown(){return !!pending&&!writing},
-    get confirming(){return !!pending?.apply&&!!writing},
-    get conflict(){return blocked&&!writing},
+    get confirming(){return recovering||!!pending?.apply&&!!writing},
+    get conflict(){return !!blocked&&!writing&&!recovering},
+    get external(){return blocked===external},
     get error(){return error}
   }
 }
@@ -129,9 +171,9 @@ export function triggerGate({request,report,unsupported}){
     const ready=!announced
     // Once a readiness request has failed, consume startup while blocked.
     // A retry must not turn a missed startup into a delayed run.
-    const suppressStartup=ready&&retryingReady&&!state.blocked
+    const suppressStartup=ready&&retryingReady&&(!state.blocked||!!state.macroId)
     announced=true
-    request(ready?'macro.ready':'macro.triggerGate',suppressStartup?{...state,blocked:true}:state).then(result=>{
+    request(ready?'macro.ready':'macro.triggerGate',suppressStartup?{revision:state.revision,blocked:true}:state).then(result=>{
       if(ready&&!result?.hostTriggers){
         legacy=true
         clearTimeout(retry)
@@ -147,16 +189,18 @@ export function triggerGate({request,report,unsupported}){
         retryingReady=true
       }
       if(delay===250)report(error)
-      if(error.code==='ai')return // A revision conflict needs a new editor state.
+      if(error.code==='ai'||error.code==='macroConflict')return // A revision conflict needs a new editor state.
       clearTimeout(retry)
       retry=setTimeout(()=>send(last),delay)
       delay=Math.min(10000,delay*2)
     })
   }
-  return (revision,blocked)=>{
-    if(legacy||last?.revision===revision&&last.blocked===blocked)return
+  return (revision,blocked,macroId)=>{
+    if(legacy||last?.revision===revision&&last.blocked===blocked&&last.macroId===macroId)return
     clearTimeout(retry)
     last={revision,blocked}
+    // Older hosts ignore macroId and safely block all automatic starts.
+    if(blocked&&macroId)last.macroId=macroId
     send(last)
   }
 }

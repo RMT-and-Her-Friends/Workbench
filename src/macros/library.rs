@@ -1,6 +1,6 @@
 //! The editor can send only the edited macros. The on-disk file remains
 //! self-contained and is published by a single atomic replacement.
-use super::{CONFLICT, DAMAGED, key, triggers::Binding, validate};
+use super::{CONFLICT, DAMAGED, key, references, triggers::Binding, validate};
 use crate::plugins::digest;
 use rmt_workbench::storage;
 use serde_json::{Value, json};
@@ -81,9 +81,9 @@ impl Disk {
 
     fn parse(&self) -> Result<Value, String> {
         if self.revision.is_empty() {
-            Ok(json!({"version":1,"items":[]}))
+            references::decode(json!({"version":1,"items":[]}), "")
         } else {
-            decode(&self.bytes)
+            references::decode(decode(&self.bytes)?, &self.revision)
         }
     }
 
@@ -130,7 +130,7 @@ impl Version {
         u64::from_str_radix(parts.next()?, 16).ok()?;
         let reason = parts.next()?;
         let hash = parts.next()?;
-        if !matches!(reason, "auto" | "delete" | "bulk" | "restore")
+        if !matches!(reason, "auto" | "delete" | "bulk" | "restore" | "draft")
             || parts.next().is_some()
             || hash.len() != 64
             || !hash.bytes().all(|c| c.is_ascii_hexdigit())
@@ -165,6 +165,33 @@ fn versions(dir: &Path) -> Result<Vec<Version>, String> {
     Ok(result)
 }
 
+// A conflict backup is a recoverable history entry, never a publication.
+// It must work even if the competing library is no longer readable.
+pub(super) fn backup_draft(root: &Path, lib: &Value, shared: &Value) -> Result<Value, String> {
+    validate(lib)?;
+    let bytes = references::draft(lib, shared)?;
+    let draft = Disk {
+        dir: directory(root.join("macros"))?,
+        revision: digest(&bytes),
+        bytes,
+    };
+    let dir = directory(draft.dir.join("versions")).map_err(|_| BACKUP)?;
+    // A lost reply or an unreadable external file may lead to a retry.
+    // Reuse an identical, intact copy instead of rotating history again.
+    if let Some(last) = versions(&dir)?.first()
+        && last.reason == "draft"
+        && last.hash == draft.revision
+        && storage::read(&dir.join(&last.id), draft.bytes.len()).is_ok_and(|b| b == draft.bytes)
+    {
+        return Ok(json!({"id":last.id}));
+    }
+    let snapshot = draft.snapshot("draft")?;
+    for path in snapshot.expired {
+        remove_version(&path);
+    }
+    Ok(json!({"id":snapshot.path.file_name().unwrap().to_string_lossy()}))
+}
+
 pub(super) fn list(root: &Path) -> Result<Value, String> {
     let disk = Disk::read(root, None)?;
     let dir = directory(disk.dir.join("versions"))?;
@@ -184,7 +211,9 @@ fn version(root: &Path, params: &Value) -> Result<Value, String> {
     if digest(&bytes) != v.hash {
         return Err(UNAVAILABLE.into());
     }
-    let lib = decode(&bytes).map_err(|_| UNAVAILABLE)?;
+    let lib = decode(&bytes)
+        .and_then(|lib| references::decode(lib, &v.hash))
+        .map_err(|_| UNAVAILABLE)?;
     validate(&lib).map_err(|_| UNAVAILABLE)?;
     Ok(lib)
 }
@@ -192,7 +221,7 @@ fn version(root: &Path, params: &Value) -> Result<Value, String> {
 pub(super) fn preview(root: &Path, params: &Value) -> Result<Value, String> {
     let copy = version(root, params)?;
     if params.get("item").is_none() {
-        return Ok(copy);
+        return Ok(references::projection(copy));
     }
     let disk = Disk::read(root, Some(params["revision"].as_str().ok_or(CONFLICT)?))?;
     let mut lib = disk.parse()?;
@@ -204,36 +233,21 @@ pub(super) fn preview(root: &Path, params: &Value) -> Result<Value, String> {
 
 // Only executable steps are edges. A disabled group, a tool's JSON arguments
 // and the source ID on an expanded inline action are not live dependencies.
-fn calls<'a>(steps: &'a Value, ids: &mut Vec<&'a str>) {
-    for step in steps.as_array().into_iter().flatten() {
-        if step["disabled"] == true {
-            continue;
+fn calls(steps: &Value) -> Vec<String> {
+    let mut ids = vec![];
+    references::calls(steps, false, &mut |node, disabled| {
+        if !disabled {
+            ids.push(node["macroId"].as_str().unwrap().to_owned());
         }
-        match step["kind"].as_str() {
-            Some("call") => ids.push(step["macroId"].as_str().unwrap()),
-            Some("inline" | "group" | "while") => calls(&step["body"], ids),
-            Some("if") => {
-                calls(&step["then"], ids);
-                calls(&step["else"], ids);
-            }
-            Some("try") => {
-                for key in ["body", "catch", "finally"] {
-                    calls(&step[key], ids);
-                }
-            }
-            Some("flow") => {
-                for branch in step["branches"].as_object().unwrap().values() {
-                    calls(branch, ids);
-                }
-            }
-            _ => {}
-        }
-    }
+    });
+    ids
 }
 
 // Preview and publication use the same merge. Both inputs were validated.
 fn recover(lib: &mut Value, copy: &Value, params: &Value) -> Result<Value, String> {
     let id = key(&params["item"])?;
+    let original = lib.clone();
+    let mut renamed = HashMap::new();
     let items = lib["items"].as_array_mut().unwrap();
     let index = |items: &[Value]| -> HashMap<String, usize> {
         items
@@ -278,10 +292,7 @@ fn recover(lib: &mut Value, copy: &Value, params: &Value) -> Result<Value, Strin
         if items[i]["kind"] != "macro" {
             continue;
         }
-        let mut refs = vec![];
-        calls(&items[i]["steps"], &mut refs);
-        let children: Vec<_> = refs.into_iter().map(str::to_owned).collect();
-        for child in children {
+        for child in calls(&items[i]["steps"]) {
             if !seen.insert(child.clone()) {
                 continue;
             }
@@ -302,7 +313,16 @@ fn recover(lib: &mut Value, copy: &Value, params: &Value) -> Result<Value, Strin
             }
         }
     }
+    let mut unresolved = HashSet::new();
     for &i in &restored {
+        references::restore_item(
+            &original,
+            copy,
+            &mut items[i],
+            &mut renamed,
+            &params["sharedMapping"],
+            &mut unresolved,
+        )?;
         if let Some(parent) = items[i]["parent"].as_str()
             && current
                 .get(parent)
@@ -313,12 +333,31 @@ fn recover(lib: &mut Value, copy: &Value, params: &Value) -> Result<Value, Strin
         disable_triggers(&mut items[i]);
     }
 
+    if !unresolved.is_empty() {
+        let mut names: Vec<_> = unresolved.into_iter().collect();
+        names.sort();
+        return Ok(json!({"unresolved":names,"sharedIds":original["bindings"]["shared"]}));
+    }
+    // Include both disappearing and new references. Unrelated timers may
+    // keep updating other session values while the preview is visible.
+    let shared_keys: std::collections::BTreeSet<_> = restored
+        .iter()
+        .flat_map(|&i| original["items"].get(i).into_iter().chain([&items[i]]))
+        .flat_map(super::shared_links::links)
+        .map(|link| link.name)
+        .collect();
+    let related = references::related(&original, items, &restored);
     let mut also = restored[1..].to_vec();
     if items[target]["kind"] == "macro" {
         also.extend(disable_callers(items, &current, restored));
     }
     let also: Vec<_> = also.iter().map(|&j| &items[j]).collect();
-    Ok(json!({"item":items[target],"also":also,"missing":missing,"reused":reused}))
+    let unchanged = replace && original["items"][target] == items[target];
+    let mut plan = json!({"item":items[target],"also":also,"missing":missing,"reused":reused,"unchanged":unchanged,
+        "renamed":renamed,"related":related,"sharedKeys":shared_keys});
+    references::finish_restore(&original, copy, lib)?;
+    plan["sharedIds"] = lib["bindings"]["shared"].clone();
+    Ok(plan)
 }
 
 // A timer on a caller could otherwise run restored code immediately.
@@ -333,10 +372,8 @@ fn disable_callers(
         .enumerate()
         .filter(|(_, m)| m["kind"] == "macro")
     {
-        let mut refs = vec![];
-        calls(&owner["steps"], &mut refs);
-        for child in refs {
-            if let Some(&j) = current.get(child) {
+        for child in calls(&owner["steps"]) {
+            if let Some(&j) = current.get(&child) {
                 callers.entry(j).or_default().push(i);
             }
         }
@@ -386,6 +423,7 @@ fn patch(lib: &mut Value, changes: &Value) -> Result<(), String> {
 #[derive(Default)]
 pub(super) struct Book {
     verified: String,
+    resolved: Option<Arc<Value>>,
     // The lowered tree is immutable. Old revisions live only as long as
     // their running roots or asynchronous children still reference them.
     program: Option<Arc<Value>>,
@@ -402,8 +440,24 @@ impl Book {
     fn verified(&mut self, revision: String) {
         if self.verified != revision {
             self.program = None;
+            self.resolved = None;
             self.verified = revision;
         }
+    }
+
+    fn resolve(&mut self, disk: &Disk) -> Result<Arc<Value>, String> {
+        if disk.revision == self.verified
+            && let Some(lib) = &self.resolved
+        {
+            return Ok(Arc::clone(lib));
+        }
+        let lib = Arc::new(disk.parse()?);
+        validate(&lib)?;
+        // Never coalesce the first pre-migration backup of an external library.
+        self.automatic = None;
+        self.verified(disk.revision.clone());
+        self.resolved = Some(Arc::clone(&lib));
+        Ok(lib)
     }
 
     pub(super) fn program(&mut self, root: &Path, expected: &str) -> Result<Arc<Value>, String> {
@@ -415,11 +469,8 @@ impl Book {
         {
             return Ok(Arc::clone(program));
         }
-        let lib = disk.parse()?;
-        if self.verified != disk.revision {
-            validate(&lib)?;
-        }
-        let program = Arc::new(super::inline::snapshot(lib)?);
+        let lib = self.resolve(&disk)?.as_ref().clone();
+        let program = Arc::new(super::inline::snapshot(references::projection(lib))?);
         self.verified(disk.revision);
         self.program = Some(Arc::clone(&program));
         Ok(program)
@@ -427,7 +478,7 @@ impl Book {
 
     pub(super) fn open(&mut self, root: &Path, expected: Option<&str>) -> Loaded {
         let disk = Disk::read(root, expected)?;
-        let lib = disk.parse()?;
+        let lib = self.resolve(&disk)?.as_ref().clone();
         let bindings = validate(&lib)?;
         self.verified(disk.revision.clone());
         let mut result = json!({"revision":disk.revision});
@@ -437,48 +488,55 @@ impl Book {
         {
             result["recoverable"] = json!(true);
         }
-        result["library"] = lib;
+        result["referenceVersion"] = json!(2);
+        result["sharedIds"] = lib["bindings"]["shared"].clone();
+        result["library"] = references::projection(lib);
         Ok((result, bindings))
     }
 
     pub(super) fn save(&mut self, root: &Path, params: &Value) -> Loaded {
         let expected = params["revision"].as_str().ok_or(CONFLICT)?;
         let disk = Disk::read(root, Some(expected))?;
-        let mut current = None;
-        if disk.revision != self.verified {
-            let lib = disk.parse()?;
-            validate(&lib)?;
-            current = Some(lib);
-        }
-        let mut merged;
-        let lib = match (params.get("library"), params.get("updates")) {
-            (Some(lib), None) => lib,
+        let current = self.resolve(&disk)?;
+        let mut lib = match (params.get("library"), params.get("updates")) {
+            (Some(lib), None) => lib.clone(),
             (None, Some(changes)) if params.get("renameShared").is_none() => {
-                merged = match current {
-                    Some(lib) => lib,
-                    None => disk.parse()?,
-                };
+                let mut merged = current.as_ref().clone();
                 patch(&mut merged, changes)?;
-                &merged
+                merged
             }
             _ => return Err(DAMAGED.into()),
         };
+        validate(&lib)?;
+        references::prepare(&current, &mut lib, params.get("renameShared"))?;
         let reason = match params.get("checkpoint").and_then(Value::as_str) {
             Some("delete") => "delete",
             Some("bulk") => "bulk",
+            _ if references::has_symbols(&lib) && !references::has_symbols(&current) => "bulk",
             _ => "auto",
         };
-        self.commit(disk, lib, reason)
+        self.commit(disk, &lib, reason)
     }
 
-    pub(super) fn restore(&mut self, root: &Path, params: &Value) -> Loaded {
+    pub(super) fn restore(
+        &mut self,
+        shared: &super::Shared,
+        root: &Path,
+        params: &Value,
+    ) -> Loaded {
         let disk = Disk::read(root, Some(params["revision"].as_str().ok_or(CONFLICT)?))?;
         let mut copy = version(root, params)?;
         let present = disk.parse().and_then(|lib| validate(&lib).map(|_| lib));
         if params.get("item").is_some() {
             let mut lib = present?;
             let mut plan = recover(&mut lib, &copy, params)?;
-            let (saved, bindings) = self.commit(disk, &lib, "restore")?;
+            if plan.get("unresolved").is_some() {
+                return Err("历史共享变量身份不明，请先选择绑定再恢复。".into());
+            }
+            let (saved, bindings) =
+                shared.with_restore_versions(&plan["sharedKeys"], params, || {
+                    self.commit(disk, &lib, "restore")
+                })?;
             plan["revision"] = saved["revision"].clone();
             Ok((plan, bindings))
         } else {
@@ -488,6 +546,7 @@ impl Book {
             for item in copy["items"].as_array_mut().unwrap() {
                 disable_triggers(item)
             }
+            references::refresh(&mut copy)?;
             let mut result = if present.is_err() {
                 // Preserve the original separately. It is not a usable version.
                 let name = format!("library-damaged-{}.json", storage::unique());
@@ -498,14 +557,14 @@ impl Book {
             } else {
                 self.commit(disk, &copy, "restore")?
             };
-            result.0["library"] = copy;
+            result.0["library"] = references::projection(copy);
             Ok(result)
         }
     }
 
     fn commit(&mut self, disk: Disk, lib: &Value, reason: &str) -> Loaded {
         let bindings = validate(lib)?;
-        let data = serde_json::to_vec(lib).map_err(|_| DAMAGED)?;
+        let data = references::encode(lib)?;
         if data != disk.bytes {
             let due = self.automatic.is_none_or(|last| last.elapsed() >= PERIOD);
             let checkpoint =
@@ -528,7 +587,11 @@ impl Book {
         } else {
             self.verified(disk.revision);
         }
-        Ok((json!({"revision":self.verified}), bindings))
+        self.resolved = Some(Arc::new(lib.clone()));
+        Ok((
+            json!({"revision":self.verified,"sharedIds":lib["bindings"]["shared"]}),
+            bindings,
+        ))
     }
 }
 
@@ -543,6 +606,7 @@ fn disable_triggers(item: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::macro_engine::Shared;
 
     struct Temp(PathBuf);
 
@@ -565,6 +629,177 @@ mod tests {
         {"id":"m","kind":"macro","name":"测试","steps":[],"parent":"f","triggers":[
             {"id":"t","kind":"interval","seconds":60,"enabled":true}
         ]}]})
+    }
+
+    #[test]
+    fn legacy_identity_survives_a_restart_and_partial_restore_with_a_live_reader() {
+        let root = &Temp::new().0;
+        let mut book = Book::default();
+        let lib = json!({"version":1,"items":[
+            {"kind":"macro","id":"a","name":"更新","steps":[
+                {"id":"w","kind":"variable","op":"set","scope":"shared","name":"总额","value":100}]},
+            {"kind":"macro","id":"b","name":"汇报","steps":[
+                {"id":"r","kind":"return","value":{"$var":"共享.总额"}}]},
+            {"kind":"macro","id":"c","name":"上游","steps":[
+                {"id":"s","kind":"call","macroId":"b","args":{}}]},
+            {"kind":"macro","id":"off","name":"禁用","steps":[
+                {"id":"s","kind":"call","macroId":"b","args":{},"disabled":true}]}
+        ]});
+        let dir = directory(root.join("macros")).unwrap();
+        let path = dir.join("library.json");
+        let bytes = serde_json::to_vec_pretty(&lib).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let opened = book.open(root, None).unwrap().0;
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let mut next = lib.clone();
+        next["items"][0]["steps"][0]["name"] = json!("报销总额");
+        let mut req = json!({"revision":opened["revision"],"checkpoint":"bulk","library":next,
+            "renameShared":{"from":"总额","to":"报销总额"}});
+        assert!(book.save(root, &req).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        req["library"]["items"][1]["steps"][0]["value"]["$var"] = json!("共享.报销总额");
+        let saved = book.save(root, &req).unwrap().0;
+        let old = list(root).unwrap()["versions"][0]["id"].clone();
+        assert_eq!(
+            fs::read(dir.join("versions").join(old.as_str().unwrap())).unwrap(),
+            bytes
+        );
+        assert_eq!(opened["sharedIds"]["总额"], saved["sharedIds"]["报销总额"]);
+        let mut book = Book::default();
+        let mut edit = req["library"]["items"][0].clone();
+        edit["steps"][0]["value"] = json!(99);
+        let updated = book
+            .save(
+                root,
+                &json!({"revision":saved["revision"],"updates":[edit]}),
+            )
+            .unwrap()
+            .0;
+        let mut query = json!({"id":old,"revision":updated["revision"],"item":"a","replace":true});
+        let preview = preview(root, &query).unwrap();
+        assert_eq!(preview["related"], json!(["b", "c"]));
+        assert_eq!(preview["renamed"], json!({"总额":"报销总额"}));
+        assert_eq!(preview["item"]["steps"][0]["value"], 100);
+        let shared = Shared::default();
+        let prior = fs::read(&path).unwrap();
+        query["sharedVersions"] = shared.restore_versions(&preview["sharedKeys"]).unwrap();
+        shared
+            .handle(&json!({"op":"set","name":"报销总额","value":80}))
+            .unwrap();
+        assert!(
+            book.restore(&shared, root, &query)
+                .err()
+                .unwrap()
+                .contains("已变化")
+        );
+        assert_eq!(fs::read(&path).unwrap(), prior);
+        query["sharedVersions"] = shared.restore_versions(&preview["sharedKeys"]).unwrap();
+        shared
+            .handle(&json!({"op":"set","name":"无关","value":0}))
+            .unwrap();
+        let restored = book.restore(&shared, root, &query).unwrap().0;
+        assert_eq!(
+            shared.handle(&json!({"op":"list"})).unwrap()["variables"]["报销总额"],
+            "80"
+        );
+        assert_eq!(restored["item"], preview["item"]);
+        assert_eq!(restored["sharedIds"], saved["sharedIds"]);
+        assert_eq!(book.open(root, None).unwrap().0["library"], req["library"]);
+    }
+
+    #[test]
+    fn sealed_sites_are_checked_before_lowering_and_disabled_triggers_are_reindexed() {
+        let root = &Temp::new().0;
+        let mut book = Book::default();
+        let mut lib = fixture();
+        let item = &mut lib["items"][1];
+        item["action"] = json!({"enabled":true,"inputs":[{"name":"数量","type":"number"}],
+            "presets":[{"name":"正常","args":{"数量":3}}]});
+        item["triggers"][0]["args"] = json!({"数量":2});
+        item["steps"] = json!([{"kind":"return","id":"r","value":{"$var":"参数.数量"}}]);
+        let dir = directory(root.join("macros")).unwrap();
+        let path = dir.join("library.json");
+        fs::write(&path, serde_json::to_vec(&lib).unwrap()).unwrap();
+        let opened = book.open(root, None).unwrap().0;
+        let first = book
+            .program(root, opened["revision"].as_str().unwrap())
+            .unwrap();
+        let saved = book
+            .save(
+                root,
+                &json!({"revision":opened["revision"],"library":opened["library"]}),
+            )
+            .unwrap()
+            .0;
+        let mut disk = decode(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk["version"], 2);
+        assert_eq!(disk["bindings"]["uses"]["m"].as_array().unwrap().len(), 3);
+        let mut book = Book::default();
+        let second = book
+            .program(root, saved["revision"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(first, second);
+        let id = &list(root).unwrap()["versions"][0]["id"];
+        let rolled = book
+            .restore(
+                &Shared::default(),
+                root,
+                &json!({"id":id,"revision":saved["revision"]}),
+            )
+            .unwrap()
+            .0;
+        assert_eq!(
+            rolled["library"]["items"][1]["triggers"][0]["enabled"],
+            false
+        );
+        Book::default().open(root, None).unwrap();
+        disk["items"][1]["action"]["inputs"][0]["id"] = json!("replacement");
+        let bytes = serde_json::to_vec(&disk).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        assert!(book.program(root, &digest(&bytes)).is_err());
+        assert!(book.open(root, None).is_err());
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn conflict_drafts_preserve_both_libraries_and_can_restore_one_macro() {
+        let root = &Temp::new().0;
+        let mut book = Book::default();
+        let (initial, _) = book
+            .save(root, &json!({"revision":"","library":fixture()}))
+            .unwrap();
+        let mut draft = fixture();
+        draft["items"][1]["name"] = json!("本地");
+        let mut external = fixture();
+        external["items"][0]["name"] = json!("外部");
+        let bytes = serde_json::to_vec_pretty(&external).unwrap();
+        let file = root.join("macros/library.json");
+        fs::write(&file, &bytes).unwrap();
+        let stale = json!({"revision":initial["revision"],"library":draft});
+        assert_eq!(book.save(root, &stale).err().as_deref(), Some(CONFLICT));
+        let saved = backup_draft(root, &draft, &Value::Null).unwrap();
+        assert_eq!(backup_draft(root, &draft, &Value::Null).unwrap(), saved);
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        assert_eq!(preview(root, &saved).unwrap(), draft);
+        assert_eq!(list(root).unwrap()["versions"][0]["reason"], "draft");
+        let (loaded, _) = book.open(root, None).unwrap();
+        assert_eq!(loaded["library"], external);
+        let params =
+            json!({"revision":loaded["revision"],"id":saved["id"],"item":"m","replace":true});
+        book.restore(&Shared::default(), root, &params).unwrap();
+        let (restored, _) = book.open(root, None).unwrap();
+        assert_eq!(restored["library"]["items"][0]["name"], "外部");
+        assert_eq!(restored["library"]["items"][1]["name"], "本地");
+        assert_eq!(
+            restored["library"]["items"][1]["triggers"][0]["enabled"],
+            false
+        );
+
+        fs::write(&file, b"!").unwrap();
+        assert!(backup_draft(root, &json!({}), &Value::Null).is_err());
+        let saved = backup_draft(root, &draft, &Value::Null).unwrap();
+        assert_eq!(preview(root, &saved).unwrap(), draft);
+        assert_eq!(fs::read(&file).unwrap(), b"!");
     }
 
     #[test]
@@ -659,18 +894,22 @@ mod tests {
             true
         );
         let mut params = json!({"id":v["id"],"revision":first["revision"],"item":"m"});
-        assert!(book.restore(root, &params).is_err());
+        assert!(book.restore(&Shared::default(), root, &params).is_err());
         params["revision"] = last["revision"].clone();
-        let (saved, bindings) = book.restore(root, &params).unwrap();
+        let (saved, bindings) = book.restore(&Shared::default(), root, &params).unwrap();
         assert!(bindings.is_empty());
         assert!(saved["item"]["parent"].is_null());
         assert_eq!(saved["item"]["triggers"][0]["enabled"], false);
         params["revision"] = saved["revision"].clone();
-        assert!(book.restore(root, &params).is_err());
+        assert!(book.restore(&Shared::default(), root, &params).is_err());
         let dir = root.join("macros");
         fs::write(dir.join("library.json"), b"!").unwrap();
         let (restored, bindings) = book
-            .restore(root, &json!({"id":v["id"],"revision":digest(b"!")}))
+            .restore(
+                &Shared::default(),
+                root,
+                &json!({"id":v["id"],"revision":digest(b"!")}),
+            )
             .unwrap();
         assert!(bindings.is_empty());
         assert_eq!(
@@ -741,9 +980,9 @@ mod tests {
         assert_eq!(plan["also"][2]["id"], "top");
         assert_eq!(plan["also"][2]["triggers"][0]["enabled"], false);
         assert_eq!(book.open(root, None).unwrap().0["library"], live);
-        let (mut rolled, bindings) = book.restore(root, &params).unwrap();
+        let (mut rolled, bindings) = book.restore(&Shared::default(), root, &params).unwrap();
         assert_eq!(bindings.len(), 1);
-        assert!(book.restore(root, &params).is_err());
+        assert!(book.restore(&Shared::default(), root, &params).is_err());
         assert!(preview(root, &params).is_err());
         params["revision"] = rolled["revision"].take();
         rolled.as_object_mut().unwrap().remove("revision");
@@ -758,7 +997,7 @@ mod tests {
         assert_eq!(checkpoint["reason"], "restore");
         assert_eq!(preview(root, checkpoint).unwrap(), live);
         params["item"] = json!("skip");
-        assert!(book.restore(root, &params).is_err());
+        assert!(book.restore(&Shared::default(), root, &params).is_err());
     }
 
     #[test]
@@ -794,10 +1033,10 @@ mod tests {
         assert_eq!(old, fixture());
         let path = root.join("macros/versions").join(&id);
         fs::write(&path, br#"{"version":1,"items":[]}"#).unwrap();
-        assert!(book.restore(root, &params).is_err());
+        assert!(book.restore(&Shared::default(), root, &params).is_err());
         assert!(!file.exists());
         fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
-        let (restored, triggers) = book.restore(root, &params).unwrap();
+        let (restored, triggers) = book.restore(&Shared::default(), root, &params).unwrap();
         assert!(triggers.is_empty());
         assert_eq!(
             restored["library"]["items"][1]["triggers"][0]["enabled"],
@@ -842,7 +1081,9 @@ mod tests {
         let lock = hold(root.join("macros/library.json"));
         for _ in 0..2 {
             assert_eq!(
-                book.restore(root, &restore).err().as_deref(),
+                book.restore(&Shared::default(), root, &restore)
+                    .err()
+                    .as_deref(),
                 Some(WRITE_ERROR)
             );
             assert_eq!(book.automatic, last);
@@ -855,7 +1096,7 @@ mod tests {
         // acknowledged. The next checkpoint should reclaim the extra copy.
         let dir = root.join("macros/versions");
         let old = hold(dir.join(oldest["id"].as_str().unwrap()));
-        let (restored, _) = book.restore(root, &restore).unwrap();
+        let (restored, _) = book.restore(&Shared::default(), root, &restore).unwrap();
         assert_eq!(restored["library"]["items"][0], expected["items"][0]);
         assert_eq!(versions(&dir).unwrap().len(), MAX_COPIES + 1);
         assert_eq!(

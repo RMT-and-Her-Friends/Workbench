@@ -35,9 +35,9 @@ pub(super) fn check(value: &Value) -> Result<(), String> {
     let requires = value.as_object().ok_or("requires 必须是对象。")?;
     if requires
         .keys()
-        .any(|k| !matches!(k.as_str(), "host" | "capabilities"))
+        .any(|k| !matches!(k.as_str(), "host" | "capabilities" | "runtime"))
     {
-        return Err("requires 仅支持 host 和 capabilities 字段。".into());
+        return Err("requires 仅支持 host、capabilities 和 runtime 字段。".into());
     }
     if let Some(host) = requires.get("host") {
         let expected = host
@@ -60,6 +60,9 @@ pub(super) fn check(value: &Value) -> Result<(), String> {
             }
         }
     }
+    if let Some(runtime) = requires.get("runtime") {
+        super::runtime::requirement(runtime)?;
+    }
     Ok(())
 }
 
@@ -76,6 +79,7 @@ mod tests {
         assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(CAPABILITIES.contains(&"macro.recording"), cfg!(windows));
         check(&json!({})).unwrap();
+        check(&json!({"runtime":{"node":">=22"}})).unwrap();
         check(&json!({"host":format!(">={VERSION}, <9999.0.0"),
             "capabilities":info["capabilities"]}))
         .unwrap();
@@ -98,6 +102,12 @@ mod tests {
             json!({"capabilities":"skills"}),
             json!({"capabilities":["skills",1]}),
             json!({"capabilities":[""]}),
+            json!({"runtime":null}),
+            json!({"runtime":{}}),
+            json!({"runtime":{"node":22}}),
+            json!({"runtime":{"node":"22+"}}),
+            json!({"runtime":{"node":">=22","command":"run"}}),
+            json!({"runtime":{"python":">=3"}}),
         ] {
             assert!(check(&value).is_err(), "{value}");
         }

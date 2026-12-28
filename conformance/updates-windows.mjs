@@ -2,7 +2,7 @@
 // WebView2 file control and ship a distinct index to catch mixed asset sources.
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
-import {generateKeyPairSync} from 'node:crypto'
+import {generateKeyPairSync,createHash,sign as signFixture} from 'node:crypto'
 import {copyFile,cp,mkdir,mkdtemp,readFile,rename,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -72,7 +72,121 @@ async function start(readyTimeout){
   await idle()
 }
 
-try{
+async function community(){
+  const fixture=path.join(base,'example')
+  await cp('examples/file-events',fixture,{recursive:true})
+  const v1=await zip(fixture,'1.1.0','server.mjs')
+  const server=path.join(fixture,'server.mjs')
+  const src=await readFile(server,'utf8')
+  assert.match(src,/maximum:48/)
+  await writeFile(server,src.replace('maximum:48','maximum:47'))
+  const v2=await zip(fixture,'1.2.0','server.mjs')
+  await choose(v1)
+  await confirm()
+  assert.equal((await plugin()).enabled,false)
+  await button('enable','file-events')
+  await confirm()
+  assert.equal((await plugin()).enabled,true)
+  const guides=()=>ui('[...document.querySelectorAll(".plugin-guide[data-plugin=file-events] strong")].map(el=>el.textContent).sort()')
+  assert.deepEqual(await guides(),['文件标签','监听文件变化'].sort())
+  await button('close')
+  await click('macro-new')
+  await click('macro-add')
+  await click('label','[data-macro-tool$="__file_label"]')
+  await wait('!!'+q('[data-editor=slider]')+' && !!'+q('[data-editor=color]'))
+  assert.deepEqual(await ui('[...document.querySelectorAll(".mf-section")].map(el=>el.textContent)'),['标签内容','外观'])
+  const values=()=>ui('["size","color"].map(k=>document.querySelector("[data-param="+k+"]").value)')
+  const old=await values()
+  await click('macro-preset')
+  assert.deepEqual(await values(),['24','#c85036'])
+  await click('macro-undo')
+  assert.deepEqual(await values(),old)
+  console.log('PASS ZIP install, explicit trust, plugin form controls, grouped fields, one-step preset undo')
+  await wait(q(role('macro-save'))+'.textContent.includes("已保存")')
+  await app.close()
+  app=null
+  const library=path.join(home,'macros','library.json')
+  const book=await read(library)
+  const callee=book.items.find(m=>m.steps?.some(s=>s.rawName==='file_label'))
+  callee.name='生成文件标签'
+  callee.steps[0].args.file=path.join(home,'sample.txt')
+  const definition=callee.steps[0].definition
+  assert.ok(definition)
+  book.items.push({kind:'macro',id:'scheduled',name:'每日归档',parent:null,
+    triggers:[{id:'daily',kind:'interval',seconds:86400,enabled:true}],steps:[
+      {kind:'variable',id:'hold',name:'放行',scope:'shared',op:'wait',value:true,timeoutMs:120000},
+      {kind:'call',id:'use',macroId:callee.id,args:{}}]})
+  await writeFile(library,JSON.stringify(book))
+  await start()
+  await button('close')
+  await click('scheduled','[data-macro-id=scheduled]')
+  await click('macro-run')
+  await wait(q(role('macro-status'))+'.dataset.state==="running"')
+  await click('updates')
+  await button('disable','file-events')
+  const impact=()=>ui(q(role('updates-impact'))+'.innerText')
+  assert.match(await impact(),/1 个进行中任务/)
+  const {reviewShot}=await import('./windows.mjs')
+  await reviewShot(app,'16-impact')
+  assert.match(await impact(),/每日归档/)
+  await button('back')
+  await button('close')
+  await click('macro-stop')
+  await wait(q(role('macro-status'))+'.dataset.state==="stopped"')
+  await click('updates')
+  await choose(v2)
+  assert.match(await impact(),/生成文件标签/)
+  assert.match(await impact(),/每日归档/)
+  assert.match(await impact(),/每 86400 秒 · 已启用/)
+  assert.match(await impact(),/0 个进行中任务/)
+  await confirm()
+  assert.equal((await plugin()).enabled,false)
+  assert.equal((await plugin()).version,'1.1.0')
+  assert.deepEqual(await guides(),[])
+  await confirm()
+  assert.equal((await plugin()).version,'1.2.0')
+  assert.equal((await plugin()).enabled,false)
+  await button('enable','file-events')
+  await confirm()
+  const report=await ui(q(role('updates-report'))+'.innerText')
+  assert.match(report,/生成文件标签.*步骤 1.*file_label.*需核对定义/)
+  await reviewShot(app,'16-check')
+  await button('review')
+  await wait('!!document.querySelector("#macro-pop[open] [data-role=macro-tool-review]")')
+  await click('review close','#macro-pop .dialog-title button')
+  const savedBook=await read(library)
+  assert.equal(savedBook.items.find(m=>m.id===callee.id).steps[0].definition,definition)
+  assert.equal(savedBook.items.find(m=>m.id==='scheduled').triggers[0].enabled,true)
+  await click('updates')
+  await button('disable','file-events')
+  await confirm()
+  console.log('PASS active caller, enabled schedule and plugin references shown before disable, changed definition requires review after update')
+  await button('rollback-plugin','file-events')
+  await confirm()
+  assert.equal((await plugin()).version,'1.1.0')
+  assert.equal((await plugin()).enabled,false)
+  console.log('PASS disable/recheck, update, rollback, no implicit trust')
+
+  const state=path.join(home,'.rmt-plugin-install')
+  const receipt=await read(path.join(state,'file-events.json'))
+  assert.match(receipt.revision,/^[a-zA-Z0-9_-]+$/)
+  await rename(path.join(state,'backup-'+receipt.revision),path.join(base,'unavailable-backup'))
+  assert.equal((await plugin()).previousVersion,null)
+  await button('plugin')
+  await idle()
+  assert.equal(await ui('!!'+q('.update-row[data-plugin=file-events] '+role('updates-rollback-plugin'))),false)
+  await choose(v2)
+  await confirm()
+  assert.equal((await plugin()).version,'1.2.0')
+  assert.equal((await plugin()).previousVersion,'1.1.0')
+  await button('rollback-plugin','file-events')
+  await confirm()
+  assert.equal((await plugin()).version,'1.1.0')
+  console.log('PASS missing plugin backup allows another update with a fresh rollback point')
+
+}
+
+async function signedUpdates(){
   await mkdir(bin)
   process.env.RMT_WORKBENCH_EXE=path.join(bin,'rmt-workbench.exe')
   await copyFile(original,process.env.RMT_WORKBENCH_EXE)
@@ -82,11 +196,12 @@ try{
   const {privateKey}=generateKeyPairSync('ed25519')
   await writeFile(key,privateKey.export({format:'pem',type:'pkcs8'}),{mode:0o600})
   await writeFile(path.join(bin,'rmt-release.pub'),sign('public',key))
-  const fixture=path.join(base,'example')
-  await cp('examples/file-events',fixture,{recursive:true})
-  const v1=await zip(fixture,'1.1.0','server.mjs')
-  const v2=await zip(fixture,'1.2.0','server.mjs')
   await start()
+  const expected=(await readFile('Cargo.toml','utf8')).match(/^version = "([^"]+)"/m)[1]
+  const initial=await status()
+  assert.equal(initial.frontend.builtinVersion,expected)
+  assert.equal(initial.ui.activeVersion,expected)
+  console.log('PASS running host and embedded UI match Cargo.toml '+expected)
   const prefs=path.join(home,'plugins.enabled.json')
   assert.equal((await plugin('rmt-basic')).enabled,true)
   await button('disable','rmt-basic')
@@ -111,59 +226,7 @@ try{
     nav.style.removeProperty('width')
     return fits
   })()`),'buttons fit the narrowest navigation rail')
-  await choose(v1)
-  await confirm()
-  assert.equal((await plugin()).enabled,false)
-  await button('enable','file-events')
-  await confirm()
-  assert.equal((await plugin()).enabled,true)
-  const guides=()=>ui('[...document.querySelectorAll(".plugin-guide[data-plugin=file-events] strong")].map(el=>el.textContent).sort()')
-  assert.deepEqual(await guides(),['文件标签','监听文件变化'].sort())
-  await button('close')
-  await click('macro-new')
-  await click('macro-add')
-  await click('label','[data-macro-tool$="__file_label"]')
-  await wait('!!'+q('[data-editor=slider]')+' && !!'+q('[data-editor=color]'))
-  assert.deepEqual(await ui('[...document.querySelectorAll(".mf-section")].map(el=>el.textContent)'),['标签内容','外观'])
-  const values=()=>ui('["size","color"].map(k=>document.querySelector("[data-param="+k+"]").value)')
-  const old=await values()
-  await click('macro-preset')
-  assert.deepEqual(await values(),['24','#c85036'])
-  await click('macro-undo')
-  assert.deepEqual(await values(),old)
-  console.log('PASS ZIP install, explicit trust, plugin form controls, grouped fields, one-step preset undo')
-  await click('updates')
-  await choose(v2)
-  await confirm()
-  assert.equal((await plugin()).enabled,false)
-  assert.equal((await plugin()).version,'1.1.0')
-  assert.deepEqual(await guides(),[])
-  await confirm()
-  assert.equal((await plugin()).version,'1.2.0')
-  assert.equal((await plugin()).enabled,false)
-  await button('rollback-plugin','file-events')
-  await confirm()
-  assert.equal((await plugin()).version,'1.1.0')
-  assert.equal((await plugin()).enabled,false)
-  console.log('PASS disable/recheck, update, rollback, no implicit trust')
-
-  const state=path.join(home,'.rmt-plugin-install')
-  const receipt=await read(path.join(state,'file-events.json'))
-  assert.match(receipt.revision,/^[a-zA-Z0-9_-]+$/)
-  await rename(path.join(state,'backup-'+receipt.revision),path.join(base,'unavailable-backup'))
-  assert.equal((await plugin()).previousVersion,null)
-  await button('plugin')
-  await idle()
-  assert.equal(await ui('!!'+q('.update-row[data-plugin=file-events] '+role('updates-rollback-plugin'))),false)
-  await choose(v2)
-  await confirm()
-  assert.equal((await plugin()).version,'1.2.0')
-  assert.equal((await plugin()).previousVersion,'1.1.0')
-  await button('rollback-plugin','file-events')
-  await confirm()
-  assert.equal((await plugin()).version,'1.1.0')
-  console.log('PASS missing plugin backup allows another update with a fresh rollback point')
-
+  await community()
   const replacement=path.join(base,'replacement')
   await cp(basic,replacement,{recursive:true})
   const unsigned=await zip(replacement,'99.0.0','bin')
@@ -188,10 +251,40 @@ try{
   async function frontend(version){
     await writeFile(index,html.replace('<html ','<html data-fixture="'+version+'" '))
     const file=path.join(base,version+'.rmtui')
-    sign('ui',source,version,'>=0.7.1',key,file)
+    sign('ui',source,version,'>=0.9.0',key,file)
     return file
   }
   const a=await frontend('100.0.1'),b=await frontend('100.0.2')
+  // A previously installed, validly signed API 2 package may declare a
+  // broad host range. Reject it before its entry point can open old storage.
+  const legacyVersion='100.0.0'
+  const manifest={version:legacyVersion,api:2,host:'>=0.8.0',files:[
+    {path:'index.html',text:'<html data-fixture="legacy"><script src="./old.js"></script></html>'},
+    {path:'old.js',text:'document.title="Old interface"'},
+  ]}
+  const message=Buffer.from('RMTUI1\n'+JSON.stringify(manifest))
+  const legacy=Buffer.concat([message,signFixture(null,message,privateKey)])
+  const sha256=createHash('sha256').update(legacy).digest('hex')
+  const legacyPath=path.join(base,'api2.rmtui')
+  await writeFile(legacyPath,legacy,{flag:'wx'})
+  await button('frontend')
+  await choose(legacyPath,true)
+  assert.match(await ui(q('.updates-status')+'.textContent'),/不兼容/)
+  await app.close()
+  app=null
+  const install=path.join(home,'frontend')
+  await mkdir(install,{recursive:true})
+  await writeFile(path.join(install,sha256+'.rmtui'),legacy,{flag:'wx'})
+  await writeFile(path.join(install,'state.json'),JSON.stringify({
+    installed:{version:legacyVersion,sha256},previous:null,phase:'Ready'
+  }))
+  await start()
+  const recovered=await status()
+  assert.ok(recovered.ui.builtin)
+  assert.match(recovered.ui.warning,/不兼容/)
+  assert.equal(recovered.frontend.installedVersion,null)
+  assert.equal(await ui('document.documentElement.dataset.fixture'),undefined)
+  console.log('PASS API 2 package rejected during preview and previously installed copy falls back to embedded UI')
   const damaged=path.join(base,'bad.rmtui'),bytes=await readFile(a)
   bytes[100]^=1
   await writeFile(damaged,bytes)
@@ -210,7 +303,7 @@ try{
   await start()
   assert.equal(await ui('document.documentElement.dataset.fixture'),'100.0.1')
   assert.equal((await status()).frontend.installedVersion,'100.0.1')
-  assert.equal((await status()).ui.api,2)
+  assert.equal((await status()).ui.api,3)
   assert.equal(await ui(q('.welcome h1')+'.textContent'),'无法打开对话')
   assert.equal(await ui(q(role('composer'))+'.disabled'),true)
   await wait('!'+q(role('macro-check-tools'))+'.disabled')
@@ -251,6 +344,15 @@ try{
   assert.ok((await status()).ui.builtin)
   assert.equal(await ui('document.documentElement.dataset.fixture'),undefined)
   console.log('PASS UI signature, activation on restart, upgrade, rollback, restore embedded UI')
+}
+
+try{
+  if(process.argv.includes('--community-only')){
+    // Community packages live under the disposable profile. Never install
+    // bundled replacements or test keys beside the supplied production exe.
+    await start()
+    await community()
+  }else await signedUpdates()
 }catch(error){
   if(app)console.error(await ui(q('#updates')+'?.innerText.slice(0,700)').catch(()=>''),app.logs)
   throw error

@@ -1,12 +1,12 @@
 //! Local, data-only packages. Never use a filename supplied by an archive.
 //! Decoding is off the macro scheduler. Nothing is written by preview.
-use super::{CONFLICT, Manager, library::Book};
+use super::{CONFLICT, Manager, library::Book, references, shared_links};
 use crate::plugins::digest;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rmt_workbench::storage;
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::AtomicBool},
@@ -45,6 +45,99 @@ fn check_items(items: &Value) -> Result<&[Value], String> {
         }
     }
     Ok(items)
+}
+
+// Incoming IDs have already been remapped together in the editor. Validate
+// both directions before merging: a new macro must not satisfy a dangling
+// call in the existing library, even one stored in a disabled branch.
+fn check_graph(current: &[Value], incoming: &[Value]) -> Result<(), String> {
+    let mut macros = HashSet::new();
+    let mut folders = HashSet::new();
+    let mut names = HashSet::new();
+    for item in current {
+        names.insert((item["parent"].as_str(), item["name"].as_str()));
+    }
+    for item in incoming {
+        let id = item["id"].as_str().ok_or(INVALID)?;
+        match item["kind"].as_str() {
+            Some("macro") => macros.insert(id),
+            Some("folder") => folders.insert(id),
+            _ => return Err(INVALID.into()),
+        };
+        if !names.insert((item["parent"].as_str(), item["name"].as_str())) {
+            return Err("导入项目与同一文件夹中的项目重名，请重新核对导入预览。".into());
+        }
+    }
+    for item in current.iter().filter(|m| m["kind"] == "macro") {
+        let mut captured = false;
+        references::calls(&item["steps"], false, &mut |node, _| {
+            captured |= node["macroId"]
+                .as_str()
+                .is_some_and(|id| macros.contains(id));
+        });
+        if captured {
+            return Err("导入的宏编号与当前宏库的调用冲突，请重新导入。".into());
+        }
+    }
+    for item in incoming {
+        if !item["parent"].is_null()
+            && !item["parent"]
+                .as_str()
+                .is_some_and(|id| folders.contains(id))
+        {
+            return Err("宏包缺少上级文件夹，请重新导出。".into());
+        }
+        let mut external = false;
+        references::calls(&item["steps"], false, &mut |node, _| {
+            external |= node["macroId"]
+                .as_str()
+                .is_none_or(|id| !macros.contains(id));
+        });
+        if external {
+            return Err("宏包缺少引用的宏，请重新导出完整依赖。".into());
+        }
+    }
+    Ok(())
+}
+
+// Only the legacy preview can opt into sharing a name. Absence from the
+// reservation list is not consent. Ignore unused reservations (for example,
+// after selecting a subset of the converted macros).
+fn reservations(current: &Value, incoming: &[Value], params: &Value) -> Result<Value, String> {
+    fn names(list: &Value) -> Result<HashSet<&str>, &'static str> {
+        list.as_array()
+            .ok_or(INVALID)?
+            .iter()
+            .map(|v| v.as_str().ok_or(INVALID))
+            .collect()
+    }
+    let reserved = names(&params["sharedNames"])?;
+    let reuse = params
+        .get("sharedReuse")
+        .map(names)
+        .transpose()?
+        .unwrap_or_default();
+    let mut used: BTreeSet<_> = incoming
+        .iter()
+        .flat_map(shared_links::links)
+        .map(|l| l.name)
+        .collect();
+    for name in reuse {
+        if reserved.contains(name) || !used.remove(name) {
+            return Err(STALE.into());
+        }
+    }
+    for name in &used {
+        if !reserved.contains(name.as_str()) {
+            return Err(STALE.into());
+        }
+        if current["sharedIds"].get(name).is_some() {
+            return Err(format!(
+                "共享变量名称已变化，当前宏库已有「{name}」，请重新核对导入预览。"
+            ));
+        }
+    }
+    Ok(json!(used))
 }
 
 fn strings<'a>(value: &'a Value, found: &mut HashSet<&'a str>) {
@@ -291,6 +384,11 @@ impl Manager {
         let revision = params["revision"].as_str().ok_or(CONFLICT)?;
         let (mut current, _) = self.book.open(root, Some(revision))?;
         let incoming = check_items(&params["items"])?;
+        check_graph(
+            current["library"]["items"].as_array().ok_or(INVALID)?,
+            incoming,
+        )?;
+        let reserved = reservations(&current, incoming, params)?;
         let mut installation = Installation::default();
         if let Some(ticket) = params.get("ticket") {
             installation.install(self.packages.take(ticket)?, &params["items"])?;
@@ -304,7 +402,7 @@ impl Manager {
         request["library"] = library;
         let (result, bindings) = self
             .shared
-            .with_unused(&params["sharedNames"], || self.book.save(root, &request))?;
+            .with_unused(&reserved, || self.book.save(root, &request))?;
         installation.dir = None;
         self.triggers.configure(bindings, self.runs.running());
         Ok(result)
@@ -395,9 +493,119 @@ mod tests {
         let err = manager.import_package(root, &params).unwrap_err();
         assert!(err.contains("共享变量名称已变化"));
         assert!(!root.join("macros/library.json").exists());
-        // The user can explicitly opt in to sharing this name on a new preview.
+        // An omitted reservation cannot silently turn into a shared binding.
         params["sharedNames"] = json!([]);
+        assert_eq!(manager.import_package(root, &params).unwrap_err(), STALE);
+        params["sharedReuse"] = json!(["count_导入"]);
         manager.import_package(root, &params).unwrap();
+    }
+
+    #[test]
+    fn imports_do_not_cross_the_existing_graph_in_either_direction() {
+        let Temp(ref root) = Temp::new();
+        let mut manager = Manager::default();
+        // Ordinary drafts can contain missing calls, including dormant ones.
+        let lib = json!({"version":1,"items":[
+            {"kind":"folder","id":"dir","name":"目录"},
+            {"kind":"macro","id":"old","name":"原有","steps":[
+                {"kind":"call","id":"missing","macroId":"dangling","disabled":true,"args":{}}
+            ]}
+        ]});
+        let (saved, _) = manager
+            .book
+            .save(root, &json!({"revision":"","library":lib}))
+            .unwrap();
+        let mut params = json!({"revision":saved["revision"],"sharedNames":[],
+        "items":[{"kind":"macro","id":"new","name":"新宏","steps":[
+            {"kind":"group","title":"待核对","id":"off","disabled":true,"body":[
+                {"kind":"inline","title":"副本","id":"copy","args":{},"body":[
+                    {"kind":"call","id":"nested","macroId":"old","args":{}}
+                ]}
+            ]}
+        ]}]});
+        assert!(
+            manager
+                .import_package(root, &params)
+                .unwrap_err()
+                .contains("缺少引用")
+        );
+        params["items"][0]["steps"] = json!([]);
+        for (field, value) in [("id", "dangling"), ("parent", "dir"), ("name", "原有")] {
+            let mut bad = params.clone();
+            bad["items"][0][field] = json!(value);
+            assert!(manager.import_package(root, &bad).is_err());
+        }
+        assert_eq!(manager.book.open(root, None).unwrap().0["library"], lib);
+    }
+
+    #[test]
+    fn legacy_inputs_without_ids_receive_distinct_persistent_bindings() {
+        let Temp(ref root) = Temp::new();
+        let mut manager = Manager::default();
+        let mut params = json!({"revision":"","sharedNames":[],
+            "items":[{"kind":"macro","id":"first","name":"动作","steps":[],
+                "action":{"inputs":[{"name":"数量","type":"number"}]}}]});
+        let saved = manager.import_package(root, &params).unwrap();
+        let (before, _) = Book::default().open(root, None).unwrap();
+        params["revision"] = saved["revision"].clone();
+        params["items"][0]["id"] = json!("second");
+        params["items"][0]["name"] = json!("动作 2");
+        manager.import_package(root, &params).unwrap();
+        let (after, _) = Book::default().open(root, None).unwrap();
+        let items = &after["library"]["items"];
+        assert_eq!(items[0], before["library"]["items"][0]);
+        let first = &items[0]["action"]["inputs"][0]["id"];
+        let second = &items[1]["action"]["inputs"][0]["id"];
+        assert!(first.is_string() && second.is_string());
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn imports_preserve_remapped_inputs_and_resolve_only_real_stored_references() {
+        let Temp(ref root) = Temp::new();
+        let mut manager = Manager::default();
+        manager
+            .shared
+            .handle(&json!({"op":"set","name":"忽略","value":1}))
+            .unwrap();
+        let params = json!({"revision":"","sharedNames":["忽略","包内"],
+        "items":[{"kind":"macro","id":"caller","name":"主宏","steps":[
+            {"kind":"inline","title":"展开","id":"copy","macroId":"absent","args":{},"body":[
+                {"kind":"call","id":"call","disabled":true,"macroId":"action","args":{"数":{"$var":"共享.包内.值"}}}
+            ]},
+            {"kind":"return","id":"literal","value":{"kind":"call","macroId":"absent","text":"共享.忽略"}}
+        ]},{"kind":"macro","id":"action","name":"动作",
+            "action":{"inputs":[{"name":"数","id":"fresh","type":"number"}],
+                "presets":[{"id":"preset","name":"预设","args":{"数":1}}]},
+            "steps":[{"kind":"variable","id":"write","scope":"shared","op":"set","name":"包内","value":{"$var":"参数.数"}}],
+            "triggers":[{"kind":"startup","id":"rule","enabled":false,"args":{"数":2}}]
+        }]});
+        let mut omitted = params.clone();
+        omitted["sharedNames"] = json!(["忽略"]);
+        omitted["items"][1]["steps"] = json!([]);
+        assert_eq!(manager.import_package(root, &omitted).unwrap_err(), STALE);
+        let saved = manager.import_package(root, &params).unwrap();
+        let (opened, triggers) = Book::default().open(root, None).unwrap();
+        assert!(triggers.is_empty());
+        assert_eq!(opened["library"]["items"], params["items"]);
+        assert_eq!(opened["sharedIds"], saved["sharedIds"]);
+        assert!(opened["sharedIds"]["包内"].is_string());
+        assert!(opened["sharedIds"].get("忽略").is_none());
+
+        // A definition can already be in use without any live session value.
+        let mut again = json!({"revision":saved["revision"],"sharedNames":["包内"],
+            "items":[{"kind":"macro","id":"other","name":"另一个宏","steps":[],
+                "action":{"output":"共享.包内.值"}}]});
+        assert!(
+            manager
+                .import_package(root, &again)
+                .unwrap_err()
+                .contains("当前宏库已有")
+        );
+        again["sharedNames"] = json!([]);
+        again["sharedReuse"] = json!(["包内"]);
+        let reused = manager.import_package(root, &again).unwrap();
+        assert_eq!(reused["sharedIds"], saved["sharedIds"]);
     }
 
     #[test]
@@ -418,6 +626,7 @@ mod tests {
                 }
                 "ref" => params["items"][0]["steps"] = json!([]),
                 _ => {
+                    params["items"][0]["steps"][0]["args"]["value"] = json!({"$var":"共享.count"});
                     manager
                         .shared
                         .handle(&json!({"op":"set","name":"count","value":1}))

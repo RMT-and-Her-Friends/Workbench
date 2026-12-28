@@ -79,6 +79,54 @@ fn community(version: &str, content: &str) -> Vec<u8> {
     )
 }
 
+#[test]
+fn unmet_node_requirement_preserves_trust_but_never_enables_mcp() {
+    let f = Fixture::new();
+    let manifest = json!({"$schema":SCHEMA,"name":"demo","version":"1.0.0",
+        "extensions":{"local.rmt.workbench":{"requires":{"runtime":{"node":">=9999"}}}}});
+    let package = |service: Value| {
+        let mcp = json!({"$schema":"https://agent-plugins.org/schemas/1.1.0/mcp.schema.json",
+            "mcpServers":{"demo":service}});
+        zip(manifest.clone(), &[("mcp.json", &mcp.to_string())])
+    };
+    for command in ["./missing", "../node"] {
+        assert!(
+            f.install(&package(json!({"type":"stdio","command":command})), false)
+                .is_err()
+        );
+    }
+    assert!(
+        f.install(
+            &package(json!({"type":"stdio","command":"node","env":{"PLUGIN_ROOT":"unsafe"}})),
+            false
+        )
+        .is_err()
+    );
+    let bytes = package(json!({"type":"stdio","command":"node","args":["missing.mjs"]}));
+    assert_eq!(
+        f.inspect(&bytes, false).unwrap()["runtimeRequirement"]["node"],
+        ">=9999"
+    );
+    f.install(&bytes, false).unwrap();
+    let off = f.plugin();
+    assert!(!off.enabled && off.compatibility_error.is_none());
+    assert_eq!(off.launches.len(), 1);
+    f.toggle(true);
+    let on = f.plugin();
+    assert!(on.enabled && !on.services_ready());
+    assert_eq!(on.stamp, off.stamp);
+    assert_eq!(on.view()["servers"], json!(["demo"]));
+    assert!(
+        on.view()["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("服务未启动")
+    );
+    assert!(!f.home.join("plugin-data").exists());
+    f.toggle(false);
+    assert!(!f.plugin().enabled);
+}
+
 fn official(version: &str) -> Vec<u8> {
     let exe = format!("bin/rmt-basic{}", std::env::consts::EXE_SUFFIX);
     let mcp = json!({"$schema":"https://agent-plugins.org/schemas/1.1.0/mcp.schema.json",

@@ -122,8 +122,8 @@ try{
   console.log('PASS host requirements, preview, revision conflict, legacy snapshot, changed title and approved execution')
   const data=path.join(home,'plugin-data','p-probe')
   const stamp=(await request('ai.refresh')).plugins.find(p=>p.name==='probe').stamp
-  await request('ai.policy',{plugin:'probe',stamp,tool:renamed.policyKey,definition:renamed.definition,mode:'approve'})
-  assert.equal((await binding()).approval,false)
+  await request('ai.policy',{plugin:'probe',stamp,tool:renamed.policyKey,definition:renamed.definition,source:'macro',mode:'approve'})
+  assert.equal((await binding()).policies.macro.approval,false)
   const {revision}=await request('macro.open')
   const rejected=await ui(`import('./protocol.js').then(({request})=>request('macro.run',{
     id:'10000000-0000-4000-8000-000000000001',macroId:'unsigned',args:{},revision:${JSON.stringify(revision)},repair:false
@@ -145,7 +145,7 @@ try{
   const changed=await binding()
   assert.ok(!Object.hasOwn(changed,'legacyDefinition'))
   assert.notEqual(changed.definition,renamed.definition)
-  assert.equal(changed.approval,true)
+  assert.equal(changed.policies.macro.approval,true)
   console.log('PASS applied write is retried only after review, new destructive hint revokes approval')
 }finally{
   try{await app?.close()}finally{

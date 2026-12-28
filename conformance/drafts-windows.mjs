@@ -1,0 +1,125 @@
+// Use real process restarts, separate WebView profiles and a loopback model.
+import assert from 'node:assert/strict'
+import {once} from 'node:events'
+import {mkdir,mkdtemp,readdir,readFile,rm,writeFile} from 'node:fs/promises'
+import {createServer} from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import {getTargets,launch,setValue} from './windows.mjs'
+
+const temp = await mkdtemp(path.join(os.tmpdir(),'rmt-drafts-'))
+const home = path.join(temp,'profile'), port = 9419
+const chats = path.join(home,'ai','chats')
+const first = '草稿甲\n  仅本机保留 🥕', second = '草稿乙，发送给本地模型', followUp = '会话里的未发送追问'
+const requests = []
+const server = createServer(async (req,res) => {
+  res.writeHead(200,{'Content-Type':'application/json'})
+  if (req.method === 'GET') return res.end(JSON.stringify({data:[{id:'fixture'}]}))
+  const parts = []
+  for await (const part of req) parts.push(part)
+  requests.push(JSON.parse(Buffer.concat(parts)))
+  res.end(JSON.stringify({id:'test',object:'chat.completion',model:'fixture',
+    choices:[{index:0,message:{role:'assistant',content:'收到草稿乙'},finish_reason:'stop'}]}))
+})
+let app
+async function start(profile = home) {
+  assert.equal((await getTargets(port)).length,0)
+  app = await launch({home:profile,port})
+}
+async function close() {
+  assert.equal((await app.close()).code,0)
+  app = null
+}
+const el = role => 'document.querySelector("[data-role='+role+']")'
+const all = role => '[...document.querySelectorAll("[data-role='+role+']")]'
+const ui = expr => app.main.eval(expr)
+const wait = expr => app.main.wait(expr)
+const fill = text => setValue(app.main,'[data-role=composer]',text)
+const value = () => ui(el('composer')+'.value')
+const count = () => ui(all('draft-item')+'.length')
+const draft = title => all('draft-item')+'.find(b=>b.title.includes('+JSON.stringify(title)+'))'
+async function click(role) {
+  const selector = el(role)
+  await wait(selector+'?.getClientRects().length && !'+selector+'.disabled')
+  await ui(selector+'.click()')
+}
+async function select(title,expected) {
+  const selector = draft(title)
+  await wait(selector+'?.getClientRects().length')
+  await ui(selector+'.click()')
+  assert.equal(await value(),expected)
+}
+try {
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  await mkdir(path.dirname(chats),{recursive:true})
+  await writeFile(path.join(home,'ai','settings.json'),JSON.stringify({
+    base:'http://127.0.0.1:'+server.address().port+'/v1',model:'fixture',protectedKey:''
+  }))
+  await start()
+  await click('tool-toggle')
+  await wait('document.querySelector("#tool-menu:popover-open input[data-tool=calculate]")?.getClientRects().length')
+  await ui('document.querySelector("input[data-tool=calculate]").click()')
+  await click('tool-done')
+  assert.equal(await ui(el('tool-toggle')+'.ariaPressed'),'true')
+  await fill(first)
+  await click('new-chat')
+  assert.equal(await value(),'')
+  assert.equal(await ui(el('tool-toggle')+'.ariaPressed'),'false')
+  await fill(second)
+  await select('草稿甲',first)
+  assert.equal(await ui(el('tool-toggle')+'.ariaPressed'),'true')
+  await select('草稿乙',second)
+  assert.equal(await count(),2)
+  assert.equal(await ui(all('chat-item')+'.length'),0)
+  await close()
+  assert.deepEqual(await readdir(chats),[])
+  assert.equal(requests.length,0)
+  await start(path.join(temp,'unrelated'))
+  assert.equal(await count(),0)
+  assert.equal(await value(),'')
+  await close()
+  await start()
+  assert.equal(await count(),2)
+  await select('草稿甲',first)
+  assert.equal(await ui(el('tool-toggle')+'.ariaPressed'),'false')
+  await select('草稿乙',second)
+  console.log('PASS two unsent drafts survive a restart, remain profile-local and never restore tool grants')
+  await click('send')
+  await wait('document.querySelector(".answer")?.textContent.includes("收到草稿乙") && '+el('stop')+'.hidden')
+  assert.equal(await count(),1)
+  assert.equal(await value(),'')
+  assert.equal(requests.length,1)
+  assert.equal(requests[0].messages.at(-1).content,second)
+  assert.ok(!JSON.stringify(requests).includes('草稿甲'))
+  await fill(followUp)
+  await close()
+  const files = (await readdir(chats)).filter(file => file.endsWith('.json'))
+  assert.equal(files.length,1)
+  const saved = await readFile(path.join(chats,files[0]),'utf8')
+  assert.ok(!saved.includes('草稿甲') && !saved.includes(followUp))
+  await start()
+  assert.equal(await count(),1)
+  await click('chat-item')
+  await wait(el('composer')+'.value==='+JSON.stringify(followUp))
+  await select('草稿甲',first)
+  await click('delete-draft')
+  await click('confirm-delete-draft')
+  assert.equal(await value(),'')
+  assert.equal(await count(),0)
+  await click('chat-item')
+  assert.equal(await value(),followUp)
+  await close()
+  await start()
+  assert.equal(await count(),0)
+  await click('chat-item')
+  await wait(el('composer')+'.value==='+JSON.stringify(followUp))
+  assert.equal(requests.length,1)
+  console.log('PASS sending and deleting consume only the selected draft, chat follow-ups restore separately')
+  await close()
+} finally {
+  server.close()
+  server.closeAllConnections()
+  if (app) await app.close()
+  await rm(temp,{recursive:true,force:true,maxRetries:10,retryDelay:200})
+}

@@ -124,7 +124,7 @@ export function replacementRows(items,query,{schema=()=>undefined,selected,actio
       })
     })
   }
-  for(const item of items)visit(item,item.steps,['steps'],'',false,!selected)
+  for(const item of items)if(item.kind==='macro')visit(item,item.steps,['steps'],'',false,!selected)
   return rows
 }
 

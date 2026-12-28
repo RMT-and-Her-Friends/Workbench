@@ -121,6 +121,13 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
             let Some(message) = body.strip_prefix(&key) else {
                 return;
             };
+            #[cfg(windows)]
+            if let Some(raw) = message.strip_prefix("window:tasks:") {
+                if let Some(status) = crate::tray::Status::parse(raw) {
+                    let _ = ipc_proxy.send_event(host::Event::Tray(TrayAction::Status(status)));
+                }
+                return;
+            }
             let event = if matches!(message, "close:pending" | "close:prompt") {
                 host::Event::Closing(message == "close:pending")
             } else if message == "window:close" {
@@ -195,6 +202,18 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
             #[cfg(windows)]
             Event::UserEvent(host::Event::Tray(action)) => match action {
                 TrayAction::Show => show(&window),
+                TrayAction::Tasks => {
+                    show(&window);
+                    let _ = view.evaluate_script("window.rmtShowTasks?.()");
+                }
+                TrayAction::Status(status) => {
+                    if let Some(tray) = tray.as_mut() {
+                        tray.update(
+                            status,
+                            !window.is_visible() || window.is_minimized() || !window.is_focused(),
+                        );
+                    }
+                }
                 TrayAction::Exit if closing.is_none() => {
                     closing = Some(request_quit(&view, timeout));
                 }

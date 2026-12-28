@@ -1,0 +1,69 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {migrationRows,policyOptions,scoped} from '../ui/ai/source-policy.js'
+
+const plugin = {
+  name:'rmt-files', enabled:true, stamp:'stamp', policy:'approve',
+  policies:{chat:{policy:'approve'},macro:{policy:'prompt'},recording:{policy:'writes'},view:{policy:'auto'}},
+}
+const read = {
+  plugin:plugin.name, server:'files', rawName:'read_file', policyKey:'read', definition:'a', legacyApproval:true,
+  policy:'approve',approval:false,
+  policies:{chat:{policy:'approve',approval:false},macro:{policy:'inherit',approval:true},
+    recording:{policy:'prompt',approval:true},view:{policy:'inherit',approval:false}},
+}
+const write = {...read,rawName:'write_file',policyKey:'write',definition:'b'}
+const defaults = {plugin:plugin.name,stamp:'stamp',mode:'writes'}
+const exception = {...defaults,tool:'read',definition:'a',mode:'approve'}
+const plugins = new Map([[plugin.name,plugin]])
+
+test('source defaults, inherited tool status and global bans are independent',()=>{
+  const macro = policyOptions(plugin,read,'macro')
+  assert.equal(macro.current,'inherit')
+  assert.equal(macro.options.inherit,'继承 · 询问')
+  assert.match(macro.title,/每次询问/)
+  assert.equal(policyOptions(plugin,read,'view').options.inherit,'继承 · 允许')
+  assert.equal(policyOptions(plugin,read,'recording').current,'prompt')
+  assert.equal(scoped(read,'macro').approval,true)
+  assert.equal(read.approval,false)
+  assert.equal(policyOptions(plugin,undefined,'recording').current,'writes')
+  assert.equal(policyOptions(plugin,read,'chat').current,'approve')
+  assert.ok(!Object.hasOwn(macro.options,'deny'))
+  const blocked = {...read,globalDeny:true}
+  assert.equal(policyOptions(plugin,blocked,'chat').disabled,true)
+  assert.equal(policyOptions(plugin,blocked,'chat').current,'approve')
+  const global = policyOptions(plugin,blocked,'global')
+  assert.equal(global.current,'deny')
+  assert.equal(global.disabled,false)
+  assert.deepEqual(Object.keys(global.options),['inherit','deny'])
+  assert.ok(policyOptions({...plugin,globalDeny:true},read,'macro').disabled)
+  assert.equal(policyOptions({...plugin,globalDeny:true},read,'global').current,'inherit')
+})
+
+const macro = (id,steps,triggers=[])=>({kind:'macro',id,name:id,steps,triggers})
+const timer = {kind:'interval',enabled:true}
+const action = ({plugin,server,rawName})=>({kind:'tool',plugin,server,rawName})
+test('migration separates tool exceptions from plugin defaults and follows only active paths',()=>{
+  const items = [
+    macro('root',[{kind:'call',macroId:'child'},{...action(write),disabled:true}],[timer]),
+    macro('child',[{kind:'call',macroId:'root'},action(read),action(read)]),
+    macro('probe',[],[{enabled:true,kind:'poll',node:action(write)}]),
+    macro('inactive',[action(read)],[{...timer,enabled:false}]),
+    macro('other',[{...action(read),server:'other'}],[timer]),
+    macro('disabled',[{kind:'call',macroId:'child',disabled:true}],[timer]),
+  ]
+  const [all,one] = migrationRows([defaults,exception],plugins,[read,write],items)
+  assert.deepEqual([...one.affected],[items[0]])
+  assert.deepEqual([...all.affected],[items[2]])
+  assert.ok(one.valid && all.valid)
+  const [safe] = migrationRows([exception],plugins,[{...read,legacyApproval:false}],items)
+  assert.equal(safe.affected.size,0)
+})
+
+test('obsolete, removed and disabled entries cannot retain old permissions',()=>{
+  for (const [p,t] of [[{...plugin,stamp:'new'},read],[plugin,{...read,definition:'new'}],
+    [{...plugin,enabled:false},read],[plugin,write],[null,read]]) {
+    const [row] = migrationRows([exception],new Map([[plugin.name,p]]),[t],[])
+    assert.equal(row.valid,false)
+  }
+})

@@ -3,7 +3,7 @@
 use super::{RunControl, tasks::Pool};
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, Ordering},
@@ -33,6 +33,21 @@ struct Reservation {
     owner: Option<String>,
 }
 
+// While the host catches up, a sequence of dialogs can protect more than
+// one owner. Only the latest validated message may lift those restrictions.
+#[derive(Default)]
+pub(super) struct Gate {
+    revision: String,
+    all: bool,
+    owners: HashSet<String>,
+}
+
+impl Gate {
+    pub(super) fn blocks(&self, owner: &str) -> bool {
+        self.all || self.owners.contains(owner)
+    }
+}
+
 #[derive(Default)]
 struct State {
     epoch: String,
@@ -46,7 +61,7 @@ struct State {
     // Unlike the pending interrupt, this survives consumption by the host.
     emergency_version: u64,
     gate_version: u64,
-    blocked: bool,
+    gate: Gate,
 }
 
 impl State {
@@ -185,7 +200,7 @@ impl Stops {
         if state.interrupt.is_some() {
             return Err("已收到全部停止请求");
         }
-        if state.blocked {
+        if state.gate.blocks(owner) {
             return Err("编辑器暂不允许自动运行");
         }
         if state.reserved(id, owner) {
@@ -215,12 +230,11 @@ impl Stops {
                 .cancelled
                 .ptr_eq(&Arc::downgrade(&pending.cancelled))
             || (automatic
-                && (state.blocked
-                    || state.interrupt.is_some()
+                && (state.interrupt.is_some()
                     || reservation
                         .owner
                         .as_deref()
-                        .is_none_or(|owner| state.reserved(id, owner))))
+                        .is_none_or(|owner| state.gate.blocks(owner) || state.reserved(id, owner))))
         {
             return Err(STALE.into());
         }
@@ -270,23 +284,53 @@ impl Stops {
     // A new blocking condition takes effect on the WebView thread. Only
     // the host, after checking the saved revision, may lift it. An older
     // unblock waiting in a congested FIFO cannot reopen a newer dialog.
-    pub(crate) fn gate(&self, epoch: &str, _blocked: bool) -> u64 {
+    pub(crate) fn gate(
+        &self,
+        epoch: &str,
+        revision: Option<&str>,
+        blocked: bool,
+        owner: Option<&str>,
+    ) -> u64 {
         let Ok(mut state) = self.current(epoch) else {
             return 0;
         };
+        // A timer can expire before this very message is dequeued. Keep
+        // unrelated owners live only on an already verified revision.
+        if state.gate_version == 0 || revision != Some(state.gate.revision.as_str()) {
+            state.gate.all = true;
+        } else if blocked && !state.gate.all {
+            match owner {
+                Some(id) if !id.is_empty() => {
+                    state.gate.owners.insert(id.to_owned());
+                }
+                _ => state.gate.all = true,
+            }
+        }
         state.gate_version += 1;
-        // A nominally open gate may still refer to an obsolete revision.
-        state.blocked = true;
         state.gate_version
     }
 
-    pub(super) fn apply_gate(&self, version: u64, blocked: bool) -> bool {
+    pub(super) fn apply_gate(
+        &self,
+        version: u64,
+        revision: &str,
+        block_all: bool,
+        owner: Option<&str>,
+    ) -> Option<Gate> {
         let mut state = self.lock();
         if state.switching || version == 0 || state.gate_version != version {
-            return false;
+            return None;
         }
-        state.blocked = blocked;
-        true
+        let next = Gate {
+            revision: revision.to_owned(),
+            all: block_all,
+            owners: owner.map(str::to_owned).into_iter().collect(),
+        };
+        // The previous gate already includes any newly opened dialog. Clear
+        // only the affected owners' pending gestures and samples on release.
+        let mut affected = std::mem::replace(&mut state.gate, next);
+        affected.all |= block_all;
+        Some(affected)
     }
 }
 
@@ -391,21 +435,68 @@ mod tests {
     fn a_queued_unblock_cannot_override_a_later_dialog_or_dirty_edit() {
         let stops = Stops::default();
         let pending = stops.automatic("earlier", "m").unwrap();
-        let stale = stops.gate("", false);
-        let block = stops.gate("", true);
-        assert!(!stops.apply_gate(stale, false));
+        let stale = stops.gate("", Some("r"), false, None);
+        let block = stops.gate("", Some("r"), true, None);
+        assert!(stops.apply_gate(stale, "r", false, None).is_none());
         assert!(stops.automatic("blocked", "m").is_err());
         assert!(
             stops
                 .activate(pending, "earlier", &control("earlier"), true)
                 .is_err()
         );
-        assert!(stops.apply_gate(block, true));
+        assert!(stops.apply_gate(block, "r", true, None).is_some());
         assert!(stops.reserve("", "manual", Some("m")).is_ok());
-        let next = stops.gate("", false);
+        let next = stops.gate("", Some("r"), false, None);
         assert!(stops.automatic("wait", "m").is_err());
-        assert!(stops.apply_gate(next, false));
+        assert!(stops.apply_gate(next, "r", false, None).is_some());
         assert!(stops.automatic("new", "m").is_ok());
+    }
+
+    #[test]
+    fn editing_a_trigger_only_blocks_its_owner_even_before_the_host_dequeues_the_gate() {
+        let stops = Stops::default();
+        let ready = stops.gate("", Some("r"), false, None);
+        stops.apply_gate(ready, "r", false, None).unwrap();
+        let a = stops.automatic("timer-a", "a").unwrap();
+        let b = stops.automatic("timer-b", "b").unwrap();
+        let editing = stops.gate("", Some("r"), true, Some("b"));
+        // Both runs were already in preflight when the dialog opened.
+        stops
+            .activate(a, "timer-a", &control("timer-a"), true)
+            .unwrap();
+        assert!(
+            stops
+                .activate(b, "timer-b", &control("timer-b"), true)
+                .is_err()
+        );
+        assert!(stops.automatic("next-a", "a").is_ok());
+        assert!(stops.automatic("next-b", "b").is_err());
+        let affected = stops.apply_gate(editing, "r", false, Some("b")).unwrap();
+        assert!(!affected.blocks("a") && affected.blocks("b"));
+        assert!(stops.automatic("next-a", "a").is_ok());
+        assert!(stops.automatic("next-b", "b").is_err());
+
+        // A queued close must not unblock a later dialog. Retain the old
+        // restriction too until the host validates the newest transition.
+        let close = stops.gate("", Some("r"), false, None);
+        let switch = stops.gate("", Some("r"), true, Some("c"));
+        assert!(stops.apply_gate(close, "r", false, None).is_none());
+        assert!(stops.automatic("next-a", "a").is_ok());
+        assert!(stops.automatic("next-b", "b").is_err());
+        assert!(stops.automatic("next-c", "c").is_err());
+        let affected = stops.apply_gate(switch, "r", false, Some("c")).unwrap();
+        assert!(!affected.blocks("a") && affected.blocks("b") && affected.blocks("c"));
+        assert!(stops.automatic("next-b", "b").is_ok());
+        assert!(stops.automatic("next-c", "c").is_err());
+
+        // Global locks and unverified revisions take priority over a draft.
+        stops.gate("", Some("r"), true, None);
+        let retry = stops.gate("", Some("r"), true, Some("c"));
+        assert!(stops.automatic("held", "a").is_err());
+        stops.apply_gate(retry, "r", false, Some("c")).unwrap();
+        assert!(stops.automatic("next-a", "a").is_ok());
+        stops.gate("", Some("changed"), true, Some("c"));
+        assert!(stops.automatic("held", "a").is_err());
     }
 
     #[test]
@@ -421,14 +512,14 @@ mod tests {
         assert!(live.cancelled() && child.load(Ordering::Acquire));
         assert!(stops.automatic("stale", "m").is_err());
         assert!(stops.reserve("page", "old", None).is_err());
-        let version = stops.gate("next", true);
+        let version = stops.gate("next", Some("r"), true, None);
         let pending = stops.reserve("next", "queued", Some("m")).unwrap();
         // Simulate a retried open and an older page still in the queue.
         stops.begin_page("next");
         stops.bind("page", &pool);
         assert!(stops.automatic("stale", "m").is_err());
         stops.bind("next", &pool);
-        assert!(stops.apply_gate(version, true));
+        assert!(stops.apply_gate(version, "r", true, None).is_some());
         assert!(stops.automatic("blocked", "other").is_err());
         assert!(
             stops

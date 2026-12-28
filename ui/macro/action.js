@@ -4,6 +4,7 @@ import {binding,parseLiteral} from './fields.js'
 import {remap} from './action-links.js'
 
 const types={text:'文本',number:'数字',boolean:'开关',choice:'单选',file:'文件',window:'窗口',json:'JSON'}
+export const inputTypeLabel=type=>types[type]??type
 const hints={text:'输入文本',number:'输入数字',file:'文件路径',window:'完整窗口标题',json:'输入 JSON'}
 const record=v=>v!==null&&typeof v==='object'&&!Array.isArray(v)
 const own=(obj,key)=>obj&&Object.hasOwn(obj,key)?obj[key]:undefined
@@ -48,11 +49,15 @@ export function definitionIssue(action) {
   if(!record(action)||typeof action.enabled!=='boolean'||!Array.isArray(action.inputs))return '动作定义无效'
   if(action.description!==undefined&&typeof action.description!=='string')return '请填写动作说明文本'
   if(action.output!==undefined&&action.output!==''&&!validPath(action.output))return '请检查返回值的变量路径'
-  const names=new Set()
+  const names=new Set(),ids=new Set()
   for(const input of action.inputs) {
     if(!validName(input?.name))return '请填写参数名，不能含点号、控制字符或首尾空格'
     if(names.has(input.name))return '参数名重复 · '+input.name
     names.add(input.name)
+    if(input.id!==undefined){
+      if(typeof input.id!=='string'||!input.id||ids.has(input.id))return '参数标识无效或重复 · '+input.name
+      ids.add(input.id)
+    }
     if(typeof input.type!=='string'||!Object.hasOwn(types,input.type))return input.name+' · 未知参数类型'
     if(input.required!==undefined&&typeof input.required!=='boolean')return input.name+' · 必填设置无效'
     if(input.options!==undefined&&(!Array.isArray(input.options)||input.options.some(v=>typeof v!=='string')))
@@ -70,10 +75,15 @@ export function definitionIssue(action) {
   if(action.presets===undefined)return ''
   if(!Array.isArray(action.presets))return '请检查参数预设'
   names.clear()
+  ids.clear()
   for(const preset of action.presets) {
     if(typeof preset?.name!=='string'||!preset.name.trim()||!record(preset.args))return '请检查预设名称与参数'
     if(names.has(preset.name))return '预设名重复 · '+preset.name
     names.add(preset.name)
+    if(preset.id!==undefined){
+      if(typeof preset.id!=='string'||!preset.id||ids.has(preset.id))return '预设标识无效或重复 · '+preset.name
+      ids.add(preset.id)
+    }
     const issue=argsIssue(action,preset.args,false,true)
     if(issue)return '预设「'+preset.name+'」 · '+issue
   }
@@ -344,7 +354,7 @@ export function runArgs({item,pickers,debug,initialArgs}) {
   })
 }
 
-export function editAction({item,pickers,save}) {
+export function editAction({item,pickers,save,uuid=()=>crypto.randomUUID()}) {
   const action=structuredClone(item.action??{enabled:true,inputs:[]})
   action.presets??=[]
   // Preset values follow the input row while the user types, including
@@ -457,7 +467,7 @@ export function editAction({item,pickers,save}) {
   const output=text('output','返回值',action.output,v=>action.output=v.trim(),'变量路径，如 计算结果.value 或 宏.计数')
   body.append(enabled,description,
     section('input','输入参数','添加参数',()=>{
-      const input={name:'',type:'text'}
+      const input={id:uuid(),name:'',type:'text'}
       presetKeys.set(input,'.'+(++added))
       action.inputs.push(input)
       appendInput(input).focus()
@@ -467,7 +477,7 @@ export function editAction({item,pickers,save}) {
     h('label','ma-output','返回值',output),
     h('small','','选填。「结束宏」步骤指定的返回值优先。'),
     section('preset','参数预设','添加预设',()=>{
-      action.presets.push({name:'',args:{}})
+      action.presets.push({id:uuid(),name:'',args:{}})
       renderPresets()
       presets.lastChild.querySelector('input').focus()
     }),

@@ -219,9 +219,14 @@ export function macroSidebar({categories,symbol,output,branches,stepTitle,links}
     results.scrollTop=0
   }
   search.oninput=catalog
-  search.onkeydown=e=>{
-    if(e.key==='Enter'&&!e.isComposing&&!e.repeat)
-      Array.from(results.querySelectorAll('.ms-action:enabled')).find(b=>b.getClientRects().length)?.click()
+  function insertFirst(){
+    Array.from(results.querySelectorAll('.ms-action:enabled')).find(b=>b.getClientRects().length)?.click()
+  }
+  function leaveSearch(){
+    dismiss()
+    search.value=''
+    catalog()
+    find('#macro-workspace').focus({preventScroll:true})
   }
 
   // A bound input knows which outputs are available before it in this branch.
@@ -468,7 +473,7 @@ export function macroSidebar({categories,symbol,output,branches,stepTitle,links}
     vars.replaceChildren(panel)
   }
   return {
-    catalog,pick,dismiss,refreshVariables,debugVariables,sharedVariables,
+    catalog,pick,dismiss,insertFirst,leaveSearch,refreshVariables,debugVariables,sharedVariables,
     isolate(branch,node){
       branch.dataset.inline=node.id
       isolated.set(branch,node)

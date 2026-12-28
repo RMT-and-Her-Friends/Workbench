@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
@@ -336,35 +336,29 @@ try {
   await app.main.eval(`import('./protocol.js').then(async ({request}) => {
     await request('ai.macroEditor')
     const receive=window.rmtReceive
-    return new Promise((resolve,reject)=>{
-      let first, released=false
-      const timeout=setTimeout(()=>{
+    window.rmtReceive=msg=>{
+      if (!msg.id || typeof msg.value?.revision !== 'string') return receive(msg)
+      if (window.releaseSave) throw new Error('overlapping saves for one chat')
+      window.releaseSave=()=>{
         window.rmtReceive=receive
-        reject(new Error('missing chat save receipts'))
-      },10000)
-      window.rmtReceive=msg=>{
-        if(!msg.id || msg.value!==null)return receive(msg)
-        if(!first){
-          first=msg
-          setTimeout(()=>{released=true;receive(first)},50)
-          return
-        }
-        clearTimeout(timeout)
-        window.rmtReceive=receive
-        receive({...msg,error:{code:'stateBusy'}})
-        if(!released)return reject(new Error('overlapping saves for one chat'))
-        resolve(true)
+        receive(msg)
       }
-      for(const title of ['earlier','latest']){
-        ${field('rename')}.click()
-        document.querySelector('#action input').value=title
-        ${field('confirm-rename')}.click()
-      }
-    })
+    }
+    for(const title of ['earlier','latest']){
+      ${field('rename')}.click()
+      document.querySelector('#action input').value=title
+      ${field('confirm-rename')}.click()
+    }
   })`)
+  await wait('first write receipt held','!!window.releaseSave')
   const saved=JSON.parse(await readFile(chatFile,'utf8'))
-  assert.equal(saved.title,'latest')
-  await writeFile(chatFile,JSON.stringify({...saved,title:'earlier'}))
+  assert.equal(saved.title,'earlier')
+  // Keep the original bytes, including the host revision. The second write
+  // must fail if its predecessor disappears, then succeed on close after restore.
+  await rename(chatFile,chatFile+'.held')
+  await app.main.eval('window.releaseSave();true')
+  await wait('missing revision blocked write','document.querySelector(".toast")?.textContent.includes("更改或删除")')
+  await rename(chatFile+'.held',chatFile)
   await close()
   assert.equal(JSON.parse(await readFile(chatFile,'utf8')).title,'latest')
   console.log('PASS stop acknowledgement failure and serialized save retry on close')

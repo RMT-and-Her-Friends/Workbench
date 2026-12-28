@@ -240,7 +240,7 @@ try {
   await click('save-settings')
   await wait('settings closed',`!${btn('save-settings')}`)
   await click('tool-toggle')
-  await click('tool-manage')
+  await click('tool-select-all')
   await wait('tool picker',`document.querySelectorAll('#tool-menu:popover-open input:checked').length===${chatTools.length}`)
   if (!inputOnly) await shot('toolbox')
   assert.equal(await ui("document.querySelectorAll('[data-role=tool-server][data-online=true]').length"),serverCount)

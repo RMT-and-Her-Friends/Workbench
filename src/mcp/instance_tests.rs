@@ -391,7 +391,7 @@ fn presentation_update_preserves_macro_binding_but_not_tool_approval() {
         .unwrap()["stamp"];
     let allow = |definition: &Value| {
         registry.set_policy(serde_json::from_value(json!({
-        "plugin":"probe","stamp":stamp,"tool":first.spec["policyKey"],"definition":definition,"mode":"approve"
+        "plugin":"probe","stamp":stamp,"tool":first.spec["policyKey"],"definition":definition,"mode":"approve","source":"chat"
     })).unwrap())
     };
     let saved = &first.spec["macroDefinition"];
@@ -494,6 +494,8 @@ fn session_preview_is_bound_to_one_authorized_live_private_instance() {
     assert!(!other.join("read").exists());
     registry
         .set_policy(crate::permissions::Change {
+            source: crate::permissions::Target::Global,
+            keep: None,
             plugin: "probe".into(),
             stamp: server.stamp.clone(),
             tool: Some(a[0].spec["policyKey"].as_str().unwrap().into()),
@@ -1233,7 +1235,7 @@ fn a_call_reconnecting_with_new_tools_publishes_a_versioned_catalog() {
     let policy = registry
         .set_policy(
             serde_json::from_value(json!({
-                "plugin":"probe","stamp":plugin["stamp"],"mode":"deny"
+                "plugin":"probe","stamp":plugin["stamp"],"mode":"deny","source":"global"
             }))
             .unwrap(),
         )
@@ -1342,6 +1344,141 @@ fn cancelled_refresh_leaves_changes_pending_for_the_background_refresh() {
 }
 
 #[test]
+fn remembered_chat_grant_does_not_reach_scheduled_macros_monitors_or_recordings() {
+    let (_home, registry) = fixture(json!({"instance":"shared"}));
+    let chat = &run(&registry)[0];
+    let matching = |entries: Vec<Entry>| {
+        entries
+            .into_iter()
+            .find(|e| e.spec["definition"] == chat.spec["definition"])
+            .unwrap()
+    };
+    let before = matching(registry.macro_entries());
+    assert!(chat.spec["approval"] == true && before.spec["approval"] == true);
+    chat.remember.as_ref().unwrap()().unwrap();
+    assert_eq!(call(chat)["call"], 1);
+    let snapshot = registry.snapshot();
+    let spec = snapshot["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["definition"] == chat.spec["definition"])
+        .unwrap();
+    assert_eq!(spec["policies"]["chat"]["approval"], false);
+    assert_eq!(spec["policies"]["macro"]["approval"], true);
+    assert_eq!(spec["policies"]["recording"]["approval"], true);
+    assert_eq!(spec["policies"]["view"]["approval"], true);
+    let scheduled = matching(registry.macro_entries());
+    let recording = matching(registry.recording_entries());
+    let monitor = || matching(registry.monitor_entries(spec, &mut super::Monitor::default()));
+    let probe = monitor();
+    assert_eq!(scheduled.spec["grantId"], before.spec["grantId"]);
+    assert_ne!(scheduled.spec["grantId"], probe.spec["grantId"]);
+    assert_ne!(scheduled.spec["grantId"], recording.spec["grantId"]);
+    for entry in [&scheduled, &probe, &recording] {
+        assert_eq!(entry.spec["approval"], true);
+        assert!(entry.remember.is_none());
+    }
+    let stamp = &snapshot["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "probe")
+        .unwrap()["stamp"];
+    let policy = |source, mode| {
+        registry
+            .set_policy(
+                serde_json::from_value(json!({
+                    "plugin":"probe","stamp":stamp,"source":source,"mode":mode
+                }))
+                .unwrap(),
+            )
+            .unwrap()
+    };
+    policy("macro", "approve");
+    let granted = matching(registry.macro_entries());
+    assert_eq!(granted.spec["approval"], false);
+    assert_eq!(monitor().spec["approval"], false);
+    assert_eq!(
+        matching(registry.recording_entries()).spec["approval"],
+        true
+    );
+    policy("chat", "prompt");
+    assert_eq!(call(&granted)["call"], 2);
+    policy("global", "deny");
+    assert!(run(&registry).is_empty());
+    for entries in [
+        registry.macro_entries(),
+        registry.recording_entries(),
+        registry.monitor_entries(spec, &mut super::Monitor::default()),
+    ] {
+        assert!(entries.iter().all(|e| e.spec["plugin"] != "probe"));
+    }
+    policy("global", "inherit");
+    assert_eq!(matching(registry.macro_entries()).spec["approval"], false);
+    assert_eq!(
+        granted.call(Default::default(), &AtomicBool::new(false)),
+        Err(super::CallError::Changed)
+    );
+    registry.shutdown();
+}
+
+#[test]
+fn queued_macro_ignores_chat_changes_but_cannot_reuse_a_revoked_and_restored_grant() {
+    let (_home, registry) = fixture(json!({"instance":"shared","concurrency":1}));
+    let entries = run(&registry);
+    let snapshot = registry.snapshot();
+    let stamp = &snapshot["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "probe")
+        .unwrap()["stamp"];
+    let spec = &entries[1].spec;
+    let change = |source, mode| {
+        registry
+            .set_policy(
+                serde_json::from_value(json!({
+                    "plugin":"probe","stamp":stamp,"source":source,"mode":mode,
+                    "tool":spec["policyKey"],"definition":spec["definition"]
+                }))
+                .unwrap(),
+            )
+            .unwrap()
+    };
+    change("macro", "approve");
+    let task = registry
+        .macro_entries()
+        .into_iter()
+        .find(|e| e.spec["definition"] == spec["definition"])
+        .unwrap();
+    let first = call(&entries[0]);
+    let data = Path::new(first["identity"]["data"].as_str().unwrap());
+    let (_, busy) = start(entries[0].clone(), json!({"hold":1}));
+    until(|| data.join("entered-1").exists());
+    let (_, waiting) = queued(task.clone());
+    change("chat", "approve");
+    assert_eq!(
+        waiting.recv_timeout(Duration::from_millis(100)),
+        Err(RecvTimeoutError::Timeout)
+    );
+    change("macro", "prompt");
+    change("macro", "approve");
+    assert_eq!(
+        waiting.recv_timeout(LIMIT).unwrap().unwrap_err(),
+        super::CHANGED
+    );
+    fs::write(data.join("release"), "").unwrap();
+    assert!(busy.recv_timeout(LIMIT).unwrap().is_ok());
+    assert_eq!(
+        task.call(Default::default(), &AtomicBool::new(false)),
+        Err(super::CallError::Changed)
+    );
+    assert_eq!(call(&entries[0])["call"], 3);
+    registry.shutdown();
+}
+
+#[test]
 fn queued_call_rechecks_permissions_before_dispatch() {
     let (_home, registry) = fixture(json!({"instance":"shared","concurrency":1}));
     let entries = run(&registry);
@@ -1361,7 +1498,7 @@ fn queued_call_rechecks_permissions_before_dispatch() {
     registry
         .set_policy(
             serde_json::from_value(json!({
-                "plugin":"probe","stamp":plugin["stamp"],"mode":"deny",
+                "plugin":"probe","stamp":plugin["stamp"],"mode":"deny","source":"global",
                 "tool":spec["policyKey"],"definition":spec["definition"]
             }))
             .unwrap(),
@@ -1459,6 +1596,8 @@ fn revocation_cancels_the_pending_rpc_without_disabling_sibling_tools() {
     until(|| data.join("entered-1").exists());
     registry
         .set_policy(crate::permissions::Change {
+            source: crate::permissions::Target::Global,
+            keep: None,
             plugin: "probe".into(),
             stamp,
             tool: Some(spec["policyKey"].as_str().unwrap().into()),

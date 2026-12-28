@@ -6,10 +6,37 @@ import {bindingIssue,toolIdentity as identity} from './tool-definition.js'
 const prefix='/@rmt-package/'
 const image=index=>prefix+(index+1)+'.png'
 
-export function inspectPackage(items,tools){
+function dependencyCheck(inventory){
+  const plugins=new Map(inventory?.plugins?.map(p=>[p.name,p]))
+  const services=new Map(inventory?.servers?.map(s=>[s.id,s]))
+  return (tool,spec)=>{
+    const p=plugins.get(tool.plugin)
+    const dependency={plugin:tool.plugin,server:tool.server,name:tool.rawName,
+      displayName:p?.displayName,title:spec?.title||tool.title,changes:[]}
+    function status(state,issue,reason){
+      return {...dependency,state,issue,reason}
+    }
+    if(!p&&!spec)return inventory?.plugins?status('missing','未发现插件'):status('unknown','状态待核对')
+    if(p?.compatible===false)return status('incompatible','插件不兼容',p.compatibilityError)
+    if(p?.enabled===false)return status('disabled','插件已停用')
+    if(spec?.blocked)return status('blocked','授权已禁止')
+    // One plugin may expose several services. Only the one named by the
+    // saved binding matters, including its external plugin namespace.
+    const declared=p?.servers?.some(id=>(p.bundled||id===p.name?id:p.name+'/'+id)===tool.server)
+    const service=services.get(tool.server)
+    if(declared===false&&!spec)return status('unavailable','缺少服务')
+    if(service?.online===false||declared&&inventory.servers&&!service)
+      return status('offline','服务离线',service?.error)
+    if(!spec)return service?.online?status('unavailable','缺少工具'):status('unknown','状态待核对')
+    return status('ready','')
+  }
+}
+
+export function inspectPackage(items,tools,inventory){
   const catalog=new Map(tools.map(t=>[identity(t),t]))
+  const check=dependencyCheck(inventory)
   const images=new Map(),dependencies=new Map()
-  let dynamic=0,triggers=0,steps=0
+  let dynamic=0,triggers=0,steps=0,owner,location
   function slot(obj,key){
     const path=obj?.[key]
     if(path==null||path==='')return
@@ -20,8 +47,16 @@ export function inspectPackage(items,tools){
   function need(tool,role){
     const name=identity(tool)
     const spec=catalog.get(name)
-    const issue=!spec?'未安装或未启用':spec.blocked?'不可用':bindingIssue(tool,spec,role)
-    if(!dependencies.has(name)||issue)dependencies.set(name,{plugin:tool.plugin,server:tool.server,name:tool.rawName,issue})
+    if(!dependencies.has(name))dependencies.set(name,check(tool,spec))
+    const dependency=dependencies.get(name)
+    if(dependency.state==='ready'||dependency.state==='changed'){
+      const issue=bindingIssue(tool,spec,role)
+      if(issue){
+        dependency.state='changed'
+        dependency.issue=issue
+        dependency.changes.push({owner,location,role,recorded:!!tool.definition})
+      }
+    }
     return spec
   }
   function scan(step,role){
@@ -47,12 +82,15 @@ export function inspectPackage(items,tools){
   }
   for(const item of items){
     if(item.kind!=='macro')continue
-    for(const rule of item.triggers??[]){
+    owner=item.id
+    for(const [index,rule] of (item.triggers??[]).entries()){
       triggers++
+      location='触发器 '+(index+1)
       if(rule.node)stepTools(rule.node,scan,'probe')
     }
-    walkSteps(item.steps,n=>{
+    walkSteps(item.steps,(n,order)=>{
       steps++
+      location='步骤 '+order
       stepTools(n,scan)
       if(n.kind==='target')for(const locator of n.locators)
         if(locator.type==='image')slot(locator.args,'template_path')

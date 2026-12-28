@@ -64,7 +64,8 @@ export function expandCall(call,source,uuid){
 
 // Undo belongs to the inserted objects, never a stale numerical position.
 export function expansionHistory(){
-  const entries=new WeakMap()
+  let entries=new WeakMap()
+  function clear(){entries=new WeakMap()}
   function expand(list,node,source,uuid){
     const index=list.indexOf(node)
     if(index<0)throw new Error('调用步骤已更改，请重新选择。')
@@ -96,9 +97,11 @@ export function expansionHistory(){
     }
   }
   // The original call can be absent from both the editor and its undo stacks.
-  function invalidate(first,stale,own){
+  function invalidate(first,stale,own,preview=false){
     const saved=entries.get(first)
-    if(saved&&stale(saved.node,own))entries.delete(first)
+    if(!saved||!stale(saved.node,own))return false
+    if(!preview)entries.delete(first)
+    return true
   }
-  return {expand,undoFor,invalidate}
+  return {expand,undoFor,invalidate,clear}
 }

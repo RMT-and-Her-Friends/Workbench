@@ -24,14 +24,18 @@ const items=[
     {kind:'tool',id:'delay',plugin:'rmt-basic',server:'basic',rawName:'wait',args:{milliseconds:1750}}
   ]},
   {kind:'folder',id:'returns',parent:'shop',name:'售后服务'},
-  {kind:'macro',id:'refund',parent:'returns',name:'每日对账',steps:[
+  {kind:'macro',id:'refund',parent:'returns',name:'每日对账',
+    action:{enabled:true,inputs:[],output:'共享.核销结果'},steps:[
     {kind:'comment',id:'amount',note:'核对退款金额'},
-    {kind:'comment',id:'receipt',note:'核对退货凭证'}
-  ]}
+    {kind:'comment',id:'receipt',note:'核对退货凭证并归档'}
+  ]},
+  {kind:'folder',id:'archive',parent:'orders',name:'待归档'},
+  {kind:'macro',id:'empty',parent:'orders',name:'归档草稿',steps:[]}
 ]
 const field='[data-role=library-find]'
 const hits='[data-role=library-hit]'
-const hit=(owner,id)=>hits+'[data-owner-id='+owner+'][data-step-id='+id+']'
+const hit=(owner,id)=>hits+'[data-owner-id='+owner+'][data-step-id="'+id+'"]'
+const nameHit=(kind,id)=>hits+'[data-hit-kind='+kind+'][data-owner-id='+id+']:not([data-step-id])'
 const card=id=>'.mc-card[data-node-id='+id+']'
 const el=s=>'document.querySelector('+JSON.stringify(s)+')'
 const visible=s=>el(s)+'?.getClientRects().length'
@@ -90,6 +94,49 @@ async function check(){
   await key('Escape')
   await wait(el('#workbench-side')+'.hidden')
   await click('[data-role=right-sidebar-toggle]')
+
+  await click('[data-folder-id=orders]')
+  await wait('!'+visible('[data-macro-id=shipping]'))
+  await open()
+  const folder=nameHit('folder','archive'),empty=nameHit('macro','empty')
+  await search('待归档',folder)
+  await key('Enter')
+  await wait(visible('[data-folder-id=archive][aria-current=true]')+' && '+visible(folder+'[aria-current=true]'))
+  await search('归档',folder,empty,receipt)
+  await click(empty)
+  await wait(visible('[data-macro-id=empty][aria-current=true]'))
+  await click('[data-role=library-replace-toggle]')
+  await setValue(app.main,'[data-role=library-replace]','整理')
+  assert.equal(await ui(el('[data-role=library-replace-one]')+'.disabled'),true)
+  await click('[data-role=library-replace-all]')
+  const match='#macro-pop [data-role=replace-match]'
+  await wait(visible(match+'[data-owner-id=refund][data-step-id=receipt]'))
+  assert.equal(await ui('document.querySelectorAll("'+match+'").length'),1)
+  await click('#macro-pop [data-role=replace-cancel]')
+  await click('[data-role=library-replace-toggle]')
+  await search('每日对账',nameHit('macro','shipping'),nameHit('macro','refund'))
+  await click(nameHit('macro','refund'))
+  await wait(visible('[data-macro-id=refund][aria-current=true]'))
+  assert.equal(await ui('document.querySelectorAll(".mc-card[data-library-current]").length'),0)
+  await search('共享.核销结果',hit('refund','$output'))
+  await click(hit('refund','$output'))
+  await wait(visible('#macro-action [data-role=action-output]'))
+  assert.equal(await ui(el('#macro-action [data-role=action-output]')+'.value'),'共享.核销结果')
+  await click('#macro-action [data-role=action-cancel]')
+  await search('局部.运费',shipping)
+  await click(shipping)
+  await selected('shipping','amount')
+  await search('运费',shipping,hit('shipping','inner'))
+  await click(shipping)
+  await click('[data-role=library-replace-toggle]')
+  await click('[data-role=library-replace-one]')
+  await wait(visible('#macro-pop .mr-empty'))
+  assert.equal(await ui(el('#macro-pop [data-role=replace-apply]')+'.disabled'),true)
+  assert.equal(await ui('document.querySelectorAll("'+match+'").length'),0)
+  await click('#macro-pop [data-role=replace-cancel]')
+  await click('[data-role=library-find-close]')
+  assert.equal(await readFile(library,'utf8'),before)
+  console.log('PASS folded folder and empty macro navigation, duplicate names, scoped variable and output, step-only replacement preview')
 
   await click('[data-macro-id=shipping]')
   const toggle=id=>card(id)+' [data-role=macro-expand]'

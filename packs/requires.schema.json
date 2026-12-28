@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "extensions.local.rmt.workbench.requires",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "host": {
+      "type": "string",
+      "minLength": 1,
+      "description": "工作台版本要求，使用 Cargo SemVer 范围语法。"
+    },
+    "capabilities": {
+      "type": "array",
+      "items": {"type": "string", "pattern": "\\S"},
+      "description": "所需宿主能力名称，区分大小写。"
+    },
+    "runtime": {
+      "type": "object",
+      "required": ["node"],
+      "additionalProperties": false,
+      "properties": {
+        "node": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[ -~]+$",
+          "description": "本机 Node.js 的 Cargo SemVer 版本范围，由工作台执行语义校验。",
+          "examples": [">=22"]
+        }
+      }
+    }
+  }
+}

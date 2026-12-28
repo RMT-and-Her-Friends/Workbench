@@ -55,12 +55,21 @@ impl Receipts {
         #[derive(serde::Serialize)]
         #[serde(tag = "state", rename_all = "lowercase")]
         enum Receipt<'a> {
-            Committed { value: &'a Value },
-            Failed { error: &'a str },
+            Committed {
+                value: &'a Value,
+            },
+            Failed {
+                error: &'a str,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                code: Option<&'static str>,
+            },
         }
         let receipt = match &result {
             Ok(value) => Receipt::Committed { value },
-            Err(error) => Receipt::Failed { error },
+            Err(error) => Receipt::Failed {
+                error,
+                code: (error == crate::macros::CONFLICT).then_some("macroConflict"),
+            },
         };
         if let Ok(bytes) = serde_json::to_vec(&receipt) {
             self.bytes += bytes.len();
@@ -81,6 +90,17 @@ mod tests {
 
     fn params(n: usize) -> Value {
         json!({"operationId":format!("00000000-0000-4000-8000-{n:012x}")})
+    }
+
+    #[test]
+    fn conflict_code_survives_a_lost_reply() {
+        let mut writes = Receipts::default();
+        let failed = writes.apply("macro.put", &params(0), || {
+            Err(crate::macros::CONFLICT.into())
+        });
+        let response = crate::host::response("test", 1, failed);
+        assert_eq!(response["error"]["code"], "macroConflict");
+        assert_eq!(writes.status(&params(0))["code"], "macroConflict");
     }
 
     #[test]

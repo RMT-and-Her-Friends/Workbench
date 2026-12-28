@@ -1,10 +1,15 @@
 import {h} from '../dom.js'
-import {request} from '../protocol.js'
+import {request,runtimeEvents} from '../protocol.js'
+import {openPluginUpdates} from '../updates.js'
 import {detail,notify} from '../ai/controls.js'
-import {bindingTools,stepTitle,describe} from './steps.js'
+import {bindingTools,button,stepTitle,describe} from './steps.js'
 import {walkSteps} from './action-links.js'
 import {exportPackage,importPackage} from './package-graph.js'
 import {inspectPackage,packImages,checkImages,unpackImages} from './package-resources.js'
+
+// This is the same revision-ordered catalog that drives bindingTools().
+let inventory
+runtimeEvents.addEventListener('catalog',({detail:{plugins,servers}})=>{inventory={plugins,servers}})
 
 function section(title,rows,open=false){
   const list=h('div','ma-selection')
@@ -40,15 +45,86 @@ function contents(items,info){
   return panel
 }
 
-function overview(items,info){
+function dependencyPanel(items,dependencies,importing){
+  const names=new Map(items.map(i=>[i.id,i.name]))
+  const panel=section('',[],dependencies.some(t=>t.issue))
+  panel.dataset.role='package-dependencies'
+  const heading=panel.firstChild,list=panel.lastChild
+  const status=h('p')
+  status.role='status'
+  const refresh=button('package-recheck','复检依赖',()=>recheck())
+  if(importing)heading.after(h('div','mp-check',status,refresh))
+  const actions={missing:'安装插件…',disabled:'前往启用',offline:'查看服务',changed:'查看版本',
+    incompatible:'查看要求',unavailable:'查看版本',unknown:'查看插件'}
+  const rows=dependencies.map((t,index)=>{
+    const row=h('div','mp-dependency')
+    row.dataset.plugin=t.plugin
+    const name=h('bdi'),key=h('bdi','mp-key'),reason=h('p')
+    const details=h('details','mp-changes')
+    const state=h('strong')
+    const manage=button('package-manage','',()=>recheck(index))
+    row.append(h('div','',name,key,reason,details),state,manage)
+    list.append(row)
+    return entry=>{
+      name.textContent=[entry.displayName||entry.plugin,entry.title||entry.name].join(' · ')
+      key.textContent=[entry.plugin,entry.server,entry.name].join(' / ')
+      reason.textContent=entry.reason||(entry.state==='blocked'?'请在工具管理中核对授权。导入不会更改策略。':'')
+      row.dataset.state=entry.state
+      state.className=entry.issue?'ma-warning':''
+      state.textContent=entry.issue||'可用'
+      manage.hidden=!importing||!actions[entry.state]
+      manage.textContent=actions[entry.state]||''
+      details.hidden=!entry.changes.length
+      if(!details.hidden){
+        details.replaceChildren(h('summary','','核对 '+entry.changes.length+' 处引用'),
+          h('p','','导入会保留原定义。运行前请逐项核对参数和本机工具，确认后再采用新定义。'))
+        for(const {owner,location,role,recorded} of entry.changes){
+          const suffix=role==='probe'?' · 检测':role==='locator'?' · 定位':''
+          details.append(h('p','',h('bdi','',names.get(owner)), ' · '+location+suffix+(recorded?'':' · 未记录原定义')))
+        }
+      }else details.replaceChildren()
+    }
+  })
+  function render(tools){
+    const issues=tools.filter(t=>t.issue).length
+    heading.textContent='所需工具 · '+tools.length+' 项'+(issues?'，'+issues+' 项需核对':'')
+    tools.forEach((tool,index)=>rows[index](tool))
+    return issues
+  }
+  async function recheck(index){
+    const dialog=panel.closest('dialog')
+    if(!dialog?.open||refresh.disabled)return
+    const submit=dialog.querySelector('[data-role=action-confirm]')
+    const current=()=>dialog.open&&panel.isConnected
+    refresh.disabled=submit.disabled=true
+    try{
+      if(index!==undefined)await openPluginUpdates(dependencies[index].plugin)
+      if(!current())return
+      status.textContent='正在核对本机工具…'
+      const detail=await request('tools.catalog')
+      if(!current())return
+      runtimeEvents.dispatchEvent(new CustomEvent('ai.tools',{detail}))
+      const issues=render(inspectPackage(items,bindingTools(),inventory).dependencies)
+      status.textContent=issues?'已复检，仍有 '+issues+' 项需核对。':'已复检，所需工具均可用。'
+    }catch(error){
+      if(current())status.textContent='复检失败，保留上次结果。'+(error.detail||error.message||detail(error))
+    }finally{
+      if(current()){
+        refresh.disabled=submit.disabled=false
+        const target=list.children[index]?.lastChild
+        if(!target||target.hidden)refresh.focus()
+        else target.focus()
+      }
+    }
+  }
+  render(dependencies)
+  return panel
+}
+
+function overview(items,info,importing=false){
   const panel=h('div','mp-package',contents(items,info))
   const tools=info.dependencies
-  if(tools.length){
-    const issues=tools.filter(t=>t.issue).length
-    const summary='所需工具 · '+tools.length+' 项'+(issues?'，'+issues+' 项需核对':'')
-    panel.append(section(summary,tools.map(t=>h('div',t.issue?'ma-warning':'',
-      h('bdi','',t.plugin+' / '+t.server+' / '+t.name),t.issue?h('strong','',t.issue):null)),!!issues))
-  }
+  if(tools.length)panel.append(dependencyPanel(items,tools,importing))
   if(info.triggers)panel.append(h('p','',info.triggers+' 条触发器配置均以关闭状态保留。'))
   if(info.dynamic)panel.append(h('p','ma-warning',info.dynamic+' 处图片由运行参数或变量提供，请另外准备。'))
   return panel
@@ -60,7 +136,7 @@ export function packageTools({items,uuid,preview,sharedNames,snapshot,appendPack
       const revision=await snapshot()
       const data=exportPackage({items:items(),root:item?.id??null})
       const tools=bindingTools()
-      const info=inspectPackage(data.items,tools)
+      const info=inspectPackage(data.items,tools,inventory)
       const panel=overview(data.items,info)
       const boxes=[]
       if(info.images.size){
@@ -95,11 +171,13 @@ export function packageTools({items,uuid,preview,sharedNames,snapshot,appendPack
     const revision=await snapshot()
     const shared=await sharedNames()
     const plan=importPackage({data,items:items(),uuid,shared})
+    // Refreshing a plugin must not reinterpret which image fields the user
+    // reviewed. Keep the original editors through the resource transaction.
     const tools=bindingTools()
-    const info=inspectPackage(plan.items,tools)
+    const info=inspectPackage(plan.items,tools,inventory)
     const resources=data.resources===undefined?[]:data.resources
     const external=checkImages(info.images,resources)
-    const panel=overview(plan.items,info)
+    const panel=overview(plan.items,info,true)
     if(resources.length)panel.append(h('p','',resources.length+' 张图片将在确认时校验，另存到新的宏资源目录并更新引用。'))
     if(external.length)panel.append(section('未附带图片 · '+external.length+' 个原路径需核对',external,true))
     if(plan.renames.length){

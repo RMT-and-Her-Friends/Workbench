@@ -1,4 +1,5 @@
 //! Chat IPC and lifetime management for in-flight generations.
+mod delivery;
 mod macro_edit;
 mod organize;
 mod repair;
@@ -14,6 +15,7 @@ use crate::{
     mcp::Registry,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     sync::{
@@ -95,48 +97,30 @@ fn confirmed_connection(store: &Store, params: &Value) -> Result<(String, String
 }
 
 fn generate(
-    store: &Store,
-    registry: &Arc<Registry>,
+    candidate: &mut delivery::Candidate,
     proxy: Proxy,
-    request: &mut Request,
+    request: &Request,
     policies: &mut Policies,
     stop: Option<Arc<AtomicBool>>,
-) -> Result<Generation, String> {
-    let (base, model, key) = confirmed_connection(store, &request.params)?;
-    let id = request.params["id"]
-        .as_str()
-        .filter(|s| valid_id(s))
-        .ok_or("请求编号无效。")?
-        .to_owned();
-    let chat_id = request.params["chatId"]
-        .as_str()
-        .filter(|s| valid_id(s))
-        .ok_or("无效的对话编号。")?
-        .to_owned();
-    let selection: Vec<String> =
-        serde_json::from_value(request.params["tools"].take()).map_err(|_| "工具选择无效。")?;
-    let mut list: Vec<Value> =
-        serde_json::from_value(request.params["messages"].take()).map_err(|_| "无效的会话。")?;
-    if list.last().and_then(|m| m["role"].as_str()) != Some("user")
-        || list.iter().any(|m| {
-            !matches!(m["role"].as_str(), Some("user" | "assistant"))
-                || m["content"].as_str().is_none_or(|s| s.trim().is_empty())
-                || m.as_object().is_none_or(|fields| fields.len() != 2)
-        })
-    {
-        return Err("请检查对话内容。".into());
-    }
-    registry.expand_skill(&mut list)?;
+) -> Result<(Generation, std::sync::mpsc::Sender<()>), String> {
+    let (base, model, id) = candidate.identity();
+    let key = std::mem::take(&mut candidate.key);
+    let list = std::mem::take(&mut candidate.list);
+    let chat_id = candidate.chat_id().to_owned();
+    let entries = std::mem::take(&mut candidate.entries);
+    let completion = candidate.completion.clone();
+    let selection = candidate.tools();
     let grants = if selection.is_empty() {
         Arc::default()
     } else {
         policies
-            .entry((chat_id.clone(), base.clone(), model.clone()))
+            .entry((chat_id.clone(), candidate.grant_key(), model.clone()))
             .or_default()
             .clone()
     };
     let cancelled = stop.unwrap_or_default();
-    let agent = Agent::new(&selection, grants, registry.entries(), cancelled.clone())?;
+    let agent = Agent::new(selection, grants, entries, cancelled.clone())?;
+    let (start, ready) = std::sync::mpsc::channel();
     let approval = agent.approval.clone();
     let flag = cancelled.clone();
     let job = id.clone();
@@ -144,11 +128,15 @@ fn generate(
     let thread = thread::Builder::new()
         .name("ai-chat".into())
         .spawn(move || {
+            if ready.recv().is_err() || flag.load(Ordering::Acquire) {
+                return;
+            }
             let event = |name: &str, mut data: Value| {
                 data["id"] = Value::String(job.clone());
                 !flag.load(Ordering::Acquire)
                     && send(&proxy, json!({"epoch":epoch,"event":name,"data":data}))
             };
+            let mut output = Sha256::new();
             let result = tracked(&job, "chat", "对话生成", "model", || {
                 agent.run(
                     list,
@@ -160,7 +148,12 @@ fn generate(
                             messages,
                             tools,
                             flag.clone(),
-                            |text| event("ai.delta", json!({"text":text})),
+                            |text| {
+                                if completion.is_some() {
+                                    output.update(text.as_bytes());
+                                }
+                                event("ai.delta", json!({"text":text}))
+                            },
                         )
                     },
                     |mut update| {
@@ -169,18 +162,26 @@ fn generate(
                     },
                 )
             });
+            if result.is_ok()
+                && let Some(done) = completion
+            {
+                let _ = done.set(output.finalize().into());
+            }
             let mut done = json!({"error":result.err()});
             ai_store::bound_notice(&mut done["error"]);
             finish_generation(&proxy, &epoch, &job, &flag, done);
         })
         .map_err(|_| "无法启动模型请求。")?;
-    Ok(Generation {
-        id,
-        chat_id,
-        approval,
-        cancelled,
-        thread,
-    })
+    Ok((
+        Generation {
+            id,
+            chat_id,
+            approval,
+            cancelled,
+            thread,
+        },
+        start,
+    ))
 }
 
 fn discover(store: &Store, proxy: Proxy, request: &Request) -> Result<JoinHandle<()>, String> {
@@ -229,6 +230,7 @@ pub(crate) fn serve(
     let mut discovery: Option<JoinHandle<()>> = None;
     let mut jobs: Vec<Generation> = Vec::new();
     let mut policies = Policies::new();
+    let mut delivery = delivery::Delivery::default();
     let mut reviews = HashMap::<organize::Purpose, organize::Job>::new();
     for Command {
         mut request,
@@ -240,6 +242,7 @@ pub(crate) fn serve(
             jobs.clear();
             policies.clear();
             reviews.clear();
+            delivery = delivery::Delivery::default();
             last_epoch.clone_from(&request.epoch);
         }
         jobs.retain(|job| !job.cancelled.load(Ordering::Acquire) && !job.thread.is_finished());
@@ -299,9 +302,15 @@ pub(crate) fn serve(
                     data
                 })
             }
-            "ai.put" => store.put(params).map(|_| Value::Null),
+            "ai.put" => delivery.put(&store, request.params.take()),
+            "ai.prepare" => delivery.prepare(&store, &registry, request.params.take()),
+            "ai.discard" => {
+                delivery.cancel(params);
+                Ok(Value::Null)
+            }
             "ai.delete" | "ai.revoke" => {
                 let chat = params["id"].as_str().unwrap_or_default();
+                delivery.forget(chat);
                 policies.retain(|(id, _, _), _| id != chat);
                 jobs.retain(|job| job.chat_id != chat);
                 if request.method == "ai.delete" {
@@ -321,23 +330,40 @@ pub(crate) fn serve(
                     )
                 })
                 .map(|_| Value::Null),
-            "ai.configure" => store.configure(params).inspect(|_| {
-                // Workers hold their own Arc<Grants>, even when only the key changes.
-                // Older frontends only check "error" before reusing a reply as context.
-                for job in jobs.drain(..) {
-                    finish_generation(
-                        &proxy,
-                        &request.epoch,
-                        &job.id,
-                        &job.cancelled,
-                        json!({"stopped":true,"error":"连接设置已更改，已停止生成。"}),
-                    );
-                }
-                policies.clear();
-                reviews.retain(|_, job| !job.uses_model);
-            }),
+            "ai.configure" => {
+                use ai_store::SettingsUpdate::*;
+                let assisting = reviews.values().filter(|job| job.uses_model).count();
+                let allow = (jobs.is_empty() && assisting == 0) || params["confirmStop"] == true;
+                store.update_settings(params, allow).and_then(|result| match result {
+                    Unchanged(settings) => Ok(settings),
+                    NeedsConfirmation if params["checkRunning"] == true => {
+                        let waiting = jobs.iter().filter(|job| job.approval.waiting()).count();
+                        Ok(json!({"interrupts":{
+                            "generating":jobs.len()-waiting,"waiting":waiting,"assisting":assisting
+                        }}))
+                    }
+                    NeedsConfirmation => Err("仍有 AI 任务，请先停止或等待完成再更改模型设置。".into()),
+                    Applied(settings) => {
+                        delivery.invalidate();
+                        // Workers hold their own Arc<Grants>, even when only the key changes.
+                        for job in jobs.drain(..) {
+                            finish_generation(
+                                &proxy,
+                                &request.epoch,
+                                &job.id,
+                                &job.cancelled,
+                                json!({"stopped":true,"error":"连接设置已更改，已停止生成。"}),
+                            );
+                        }
+                        policies.clear();
+                        reviews.retain(|_, job| !job.uses_model);
+                        crate::journal::record("app", "info", "", "已更新模型设置", Value::Null);
+                        Ok(settings)
+                    }
+                })
+            }
             "ai.macroEditor" => Ok(Edit.options(&store, &[])),
-            "ai.organizers" => Ok(Organize.options(&store, &registry.macro_entries())),
+            "ai.organizers" => Ok(Organize.options(&store, &registry.recording_entries())),
             "ai.repairers" => Ok(Repair.options(&store, &registry.macro_entries())),
             "ai.editMacro" | "ai.organize" | "ai.repair" | "ai.repairScene" => {
                 let _scope = repair_owner.as_deref().map(crate::trace::enter_macro);
@@ -414,18 +440,33 @@ pub(crate) fn serve(
                 {
                     Err("当前请求较多，请稍后重试。".into())
                 } else {
-                    generate(
-                        &store,
-                        &registry,
-                        proxy.clone(),
-                        &mut request,
-                        &mut policies,
-                        stop,
-                    )
-                    .map(|job| {
-                        jobs.push(job);
-                        Value::Null
-                    })
+                    let proposal = request.params.take();
+                    let launched =
+                        delivery
+                            .accept(&store, &registry, proposal)
+                            .and_then(|mut candidate| {
+                                if jobs.iter().any(|j| j.chat_id == candidate.chat_id()) {
+                                    return Err("对话正在生成。".into());
+                                }
+                                let (job, start) = generate(
+                                    &mut candidate,
+                                    proxy.clone(),
+                                    &request,
+                                    &mut policies,
+                                    stop,
+                                )?;
+                                let receipt = candidate.commit(&store, &mut delivery)?;
+                                Ok((job, start, receipt))
+                            });
+                    match launched {
+                        Ok((job, start, receipt)) => {
+                            jobs.push(job);
+                            reply(&proxy, &request.epoch, request.id, Ok(receipt));
+                            let _ = start.send(());
+                            continue;
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
             }
             "ai.stop" => {
@@ -445,9 +486,6 @@ pub(crate) fn serve(
                     "读取或保存用户数据失败",
                     json!({"operation":request.method}),
                 )
-            }
-            "ai.configure" if result.is_ok() => {
-                crate::journal::record("app", "info", "", "已更新模型设置", Value::Null)
             }
             "ai.generate" | "ai.editMacro" | "ai.organize" | "ai.repair" | "ai.repairScene"
             | "ai.models"

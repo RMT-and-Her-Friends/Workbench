@@ -56,6 +56,13 @@ pub(crate) fn reply(proxy: &Proxy, epoch: &str, id: u64, result: Result<Value, S
 fn response(epoch: &str, id: u64, result: Result<Value, String>) -> Value {
     match result {
         Ok(value) => json!({"value":value, "epoch":epoch, "id":id}),
-        Err(detail) => json!({"error":{"code":"ai","detail":detail}, "epoch":epoch, "id":id}),
+        Err(detail) => {
+            let code = if detail == crate::macros::CONFLICT {
+                "macroConflict"
+            } else {
+                "ai"
+            };
+            json!({"error":{"code":code,"detail":detail}, "epoch":epoch, "id":id})
+        }
     }
 }

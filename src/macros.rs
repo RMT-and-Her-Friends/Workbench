@@ -3,9 +3,12 @@ pub(crate) mod action;
 mod control;
 mod hotkeys;
 mod inline;
+mod input_links;
 mod library;
 mod log;
 mod package;
+mod references;
+mod shared_links;
 mod start;
 mod stops;
 pub(crate) use stops::{PendingStart, Stops};
@@ -32,7 +35,8 @@ use std::{
 };
 
 const DAMAGED: &str = "宏库文件损坏或格式不受支持。请检查 macros/library.json，原文件已保留。";
-const CONFLICT: &str = "磁盘上的宏库已变更。已保留当前草稿，请先核对 macros/library.json。";
+pub(crate) const CONFLICT: &str =
+    "磁盘上的宏库已变更。已保留当前草稿，请先核对 macros/library.json。";
 
 fn key(v: &Value) -> Result<&str, String> {
     v.as_str()
@@ -421,11 +425,12 @@ impl Manager {
             Ok(pending) => pending,
             Err(reason) => {
                 self.triggers.discard(&owner);
-                triggers::skipped(
+                let notice = triggers::skipped(
                     &owner,
                     event["triggerId"].as_str().unwrap_or_default(),
                     reason,
                 );
+                (native.emit)("macro.skipped", notice);
                 return;
             }
         };
@@ -601,10 +606,25 @@ impl Manager {
                         });
                     }
                     let valid = params["revision"].is_string() && revision == self.book.revision();
-                    let applied = self.triggers.stops.apply_gate(version, blocked || !valid);
-                    self.triggers.skip_pending();
+                    // A trigger draft is isolated from the saved library.
+                    // A missing owner or invalid revision blocks every macro.
+                    let owner = if blocked {
+                        key(&params["macroId"]).ok()
+                    } else {
+                        None
+                    };
+                    let block_all = blocked && owner.is_none();
+                    let applied = self.triggers.stops.apply_gate(
+                        version,
+                        revision,
+                        block_all || !valid,
+                        owner,
+                    );
+                    if let Some(affected) = &applied {
+                        self.triggers.skip_pending(|id| affected.blocks(id));
+                    }
                     if ready
-                        && (!applied || blocked || !valid)
+                        && (applied.is_none() || block_all || !valid)
                         && self.triggers.startup_revision.take().is_some()
                     {
                         crate::journal::record(
@@ -615,7 +635,7 @@ impl Manager {
                             Value::Null,
                         );
                     }
-                    if applied && !blocked {
+                    if applied.is_some() && !block_all {
                         if !valid {
                             return Err(CONFLICT.into());
                         }
@@ -632,7 +652,7 @@ impl Manager {
                     let revision = params["revision"].as_str().ok_or(CONFLICT)?;
                     let mut due = Vec::new();
                     self.triggers.ready(revision, &self.runs, |name, data| {
-                        if self.native.is_some() {
+                        if name == "macro.trigger" && self.native.is_some() {
                             due.push(data);
                         } else {
                             emit(name, data);
@@ -648,8 +668,21 @@ impl Manager {
                 Ok(Value::Null)
             }
             "macro.versions" => library::list(root),
-            "macro.version" => library::preview(root, params),
+            "macro.backupDraft" => {
+                library::backup_draft(root, &params["library"], &params["sharedIds"])
+            }
+            "macro.version" => {
+                let mut result = library::preview(root, params)?;
+                if params.get("item").is_some() && result["sharedKeys"].is_array() {
+                    result["sharedVersions"] =
+                        self.shared.restore_versions(&result["sharedKeys"])?;
+                }
+                Ok(result)
+            }
             "macro.open" | "macro.put" | "macro.restore" | "macro.importPackage" => {
+                if method != "macro.open" && params["referenceVersion"] != 2 {
+                    return Err("当前界面不支持宏引用，请恢复内置界面后再保存。".into());
+                }
                 // The first attempt consumes startup, even on a damaged file.
                 let first = method == "macro.open" && !std::mem::replace(&mut self.opened, true);
                 let mut data = if method == "macro.put" {
@@ -661,7 +694,7 @@ impl Manager {
                         if self.runs.running() {
                             return Err("请等宏和异步任务结束后再恢复宏库。".into());
                         }
-                        self.book.restore(root, params)?
+                        self.book.restore(&self.shared, root, params)?
                     } else {
                         self.book.open(root, None)?
                     };

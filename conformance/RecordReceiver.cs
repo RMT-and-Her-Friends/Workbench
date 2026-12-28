@@ -16,12 +16,40 @@ static class RecordReceiver {
   [DllImport("user32.dll")] static extern bool SetCursorPos(int x,int y);
   [DllImport("user32.dll")] static extern bool GetCursorPos(out System.Drawing.Point point);
   [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+  [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] static extern IntPtr GetThreadDesktop(uint thread);
+  [DllImport("user32.dll",SetLastError=true)] static extern bool GetUserObjectInformationW(IntPtr obj,int index,out int value,int size,out int needed);
+  static bool InputDesktop(){
+    int active,needed;
+    if(!GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()),6,out active,4,out needed))
+      throw new Exception("Cannot check input desktop: "+Marshal.GetLastWin32Error());
+    return active!=0;
+  }
+  [DllImport("user32.dll",SetLastError=true)] static extern bool RegisterHotKey(IntPtr window,int id,uint modifiers,uint key);
+  [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr window,int id);
+  [StructLayout(LayoutKind.Sequential)]
+  struct KeyInput { public ushort vk, scan; public uint flags,time; public UIntPtr extra; }
+  [StructLayout(LayoutKind.Explicit,Size=32)]
+  struct Payload { [FieldOffset(0)] public KeyInput key; }
+  [StructLayout(LayoutKind.Sequential)]
+  struct Input { public uint type; public Payload data; }
+  [DllImport("user32.dll",SetLastError=true)] static extern uint SendInput(uint count,Input[] input,int size);
+  [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code,uint type);
+  static void SendKey(byte vk,bool release){
+    var input=new Input{type=1};
+    input.data.key.vk=vk;
+    input.data.key.scan=(ushort)MapVirtualKey(vk,0);
+    input.data.key.flags=release?2u:0u;
+    if(SendInput(1,new[]{input},Marshal.SizeOf(typeof(Input)))!=1)
+      throw new Exception("SendInput rejected: "+Marshal.GetLastWin32Error());
+  }
   [DllImport("user32.dll")] static extern void mouse_event(uint flags,int dx,int dy,int data,UIntPtr extra);
   [DllImport("user32.dll")] static extern void keybd_event(byte key,byte code,uint flags,UIntPtr extra);
   static IntPtr hwnd;
   static System.Drawing.Point center;
   static void Guard(){
-    if(GetForegroundWindow()!=hwnd || WindowFromPoint(center)!=hwnd) throw new Exception("fixture not foreground");
+    if(GetForegroundWindow()!=hwnd) throw new Exception("fixture not foreground");
+    if(WindowFromPoint(center)!=hwnd) throw new Exception("fixture button obscured");
   }
   static void Key(byte code){
     Guard();
@@ -34,6 +62,23 @@ static class RecordReceiver {
     foreach(var code in new int[]{1,2,16,17,18,91,92,65,0x23,0x73,0x77})
       if(GetAsyncKeyState(code)<0) throw new Exception("keyboard or mouse busy");
     if(command=="skip"){Key(0x77);return;}
+    if(command=="probe-f8"||command=="probe-f7"){
+      if(!InputDesktop())throw new Exception("fixture desktop is not receiving input");
+      byte vk=command=="probe-f8"?(byte)0x77:(byte)0x76;
+      if(GetAsyncKeyState(vk)<0) throw new Exception("function key busy");
+      if(!RegisterHotKey(IntPtr.Zero,1,0,vk)) throw new Exception(command+" unavailable: "+Marshal.GetLastWin32Error());
+      if(!UnregisterHotKey(IntPtr.Zero,1)) throw new Exception("hotkey release failed");
+      Guard();
+      SendKey(vk,false);
+      try{
+        Thread.Sleep(60);
+        Console.WriteLine(command+" down="+(GetAsyncKeyState(vk)<0));
+        Thread.Sleep(100);
+      }finally{SendKey(vk,true);}
+      Thread.Sleep(180);
+      Guard();
+      return;
+    }
     if(command=="plain"){Key(65);return;}
     if(command=="emergency"){
       keybd_event(17,0,0,UIntPtr.Zero);
@@ -84,10 +129,15 @@ static class RecordReceiver {
     DockPanel.SetDock(edit,Dock.Top);panel.Children.Add(edit);
     DockPanel.SetDock(secret,Dock.Top);panel.Children.Add(secret);
     panel.Children.Add(save);
-    var w=new Window {Title=args[0],Width=380,Height=300,Content=panel,ShowActivated=false,
+    var w=new Window {Title=args[0],Width=380,Height=300,Content=panel,ShowActivated=args.Length>1 && args[1]=="--preview-only",
       WindowStartupLocation=WindowStartupLocation.CenterScreen};
     var other=new Window {Title=args[0]+" other",Width=280,Height=150,Topmost=true};
     w.PreviewKeyDown+=(s,e)=>{if(e.Key==System.Windows.Input.Key.F8)Console.WriteLine("F8 A");};
+    w.PreviewKeyDown+=(s,e)=>{if(e.Key==System.Windows.Input.Key.F7)Console.WriteLine("F7 A");};
+    w.PreviewKeyUp+=(s,e)=>{
+      if(e.Key==System.Windows.Input.Key.F7||e.Key==System.Windows.Input.Key.F8)
+        Console.WriteLine(e.Key+" UP");
+    };
     other.PreviewKeyDown+=(s,e)=>{if(e.Key==System.Windows.Input.Key.F8)Console.WriteLine("F8 B");};
     w.ContentRendered+=delegate{
       hwnd=new WindowInteropHelper(w).Handle;

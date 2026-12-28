@@ -4,7 +4,7 @@ import {tool,notify,confirmAction} from '../ai/controls.js'
 import {copySteps} from './expand.js'
 import {batchEditor} from './batch.js'
 import {groupViews} from './groups.js'
-import {hasExecutable,stepTools} from './action-links.js'
+import {hasExecutable,stepTools,walkSteps} from './action-links.js'
 import {conditionEditor,predicateIssue,predicateSummary} from './predicate.js'
 import {defaults,fields,suggestions,validateArgs,numberIssue} from './fields.js'
 import {macroSidebar} from './sidebar.js'
@@ -306,6 +306,55 @@ export function stepTitle(n){
 }
 const stepAction=n=>n.kind==='task'?'task-'+n.op:n.rawName||n.kind
 
+function previewCall(targets,lookup,select){
+  const choice=h('select'),steps=h('ol','mc-call-preview'),info=h('p'),identity=h('code')
+  choice.dataset.role='call-preview-choice'
+  choice.ariaLabel='预览目标宏'
+  for(const [id,label] of targets)choice.add(new Option(label,id))
+  if(targets.has(select.value))choice.value=select.value
+  const use=button('call-preview-use','使用此宏',()=>{
+    if(!select.isConnected||!lookup(choice.value))return notify('目标已变化，请重新打开预览。')
+    d.close()
+    select.value=choice.value
+    select.dispatchEvent(new Event('change',{bubbles:true}))
+  })
+  use.className='primary'
+  function render(){
+    const item=lookup(choice.value)
+    identity.textContent='ID · '+choice.value
+    use.disabled=!item||!select.isConnected
+    steps.replaceChildren()
+    if(!item){info.textContent='目标宏已不存在。';return}
+    const rows=[]
+    walkSteps(item.steps,(node,order,disabled)=>{
+      rows.push({node,order,disabled})
+    })
+    let start=0
+    function more(){
+      const end=Math.min(rows.length,start+50)
+      for(;start<end;start++){
+        const {node,order,disabled}=rows[start]
+        const text=node.kind==='call'?('调用宏 · '+(targets.get(node.macroId)||lookup(node.macroId)?.name||node.macroId)):
+          node.kind==='variable'?'变量操作 · '+node.name:stepTitle(node)
+        steps.append(h('li','',h('span','',order),h('bdi','',text),disabled?h('small','','已禁用'):null))
+      }
+      if(start<rows.length){
+        const next=button('call-preview-more','显示更多（剩余 '+(rows.length-start)+' 步）',()=>{next.remove();more()})
+        steps.append(next)
+      }
+    }
+    more()
+    steps.scrollTop=0
+    info.textContent=[rows.length+' 个步骤',item.action?.description].filter(Boolean).join(' · ')
+  }
+  choice.onchange=render
+  render()
+  const cancel=button('call-preview-close','取消',()=>d.close())
+  const d=dialog('预览目标宏',h('div','ma-preview',choice,identity,info,steps,h('div','ma-buttons',cancel,use)))
+  d.addEventListener('close',()=>steps.replaceChildren(),{once:true})
+  choice.focus()
+}
+
 // Child editors remain independent during a run. Keep just the display
 // information for reachable steps, indexed by both macro ID and node ID.
 export function findStep(list,id){
@@ -470,10 +519,11 @@ function reviewDefinition(n,spec,accept){
     accept()
   })
 }
-export function editor({uuid,change,render,pickers,openMacro,lookupMacro,extract,links,expansions}){
+export function editor({uuid,change,render,pickers,openMacro,lookupMacro,getBindings,extract,links,expansions}){
   const opened=new Set()
   const groups=groupViews()
-  const batch=batchEditor({uuid,change,render,extract,isLoop})
+  let callTargets
+  const batch=batchEditor({uuid,change,render,extract,isLoop,lookupMacro,getBindings,dialog,button,targets:()=>callTargets})
   const sidebar=macroSidebar({categories,symbol,output,branches,stepTitle,links})
   function custom(items,active){
     definitions.clear()
@@ -565,6 +615,7 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro,extract
     reveal(n)
   }
   function section(list,targets,prior=[],prefix='',target='',inLoop=false){
+    if(!prefix)callTargets=targets
     const area=h('div','mc-list')
     const sources=prior.slice()
     const insert=spec=>create(list,variables(sources),spec)
@@ -729,7 +780,9 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro,extract
             data.addEventListener('input',updateTarget)
             data.addEventListener('change',updateTarget)
             updateTarget()
-            data.append(h('div','mc-call-links',jump,expand))
+            const preview=button('call-preview','预览目标',()=>previewCall(targets,lookupMacro,data.querySelector('[data-role=call-target]')),'layers')
+            preview.disabled=!targets.size
+            data.append(h('div','mc-call-links',preview,jump,expand))
           }
           const removed=n.probe&&spec.flow?.probe!==true
           if(removed||((n.kind==='tool'||n.kind==='flow')&&offerDefinition(n,spec)))body.append(reviewDefinition(n,spec,()=>{change();render()}))

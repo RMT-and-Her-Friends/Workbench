@@ -12,11 +12,11 @@ export function catalogOrder() {
 
 // The first flush can complete while the chat worker is still saving.
 // Recheck both owners after the last await, in the same turn as exit().
-export async function finishWrites({flushMacros, macrosSaved, writes, unsaved, deleting, save, exit}) {
+export async function finishWrites({flushMacros, macrosSaved, flushDrafts, writes, unsaved, deleting, save, exit}) {
   const flushed = await flushMacros()
   await Promise.all(writes.values())
   await Promise.all([...unsaved].map(save))
-  if (!flushed || writes.size || unsaved.size || deleting?.size || !macrosSaved()) return false
+  if (flushDrafts?.() === false || !flushed || writes.size || unsaved.size || deleting?.size || !macrosSaved()) return false
   exit()
   return true
 }

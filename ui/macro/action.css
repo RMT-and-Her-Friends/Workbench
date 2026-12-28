@@ -39,6 +39,12 @@
 .ma-body .ma-output {padding-top:12px}
 .ma-call-options>.mf-field {margin-top:8px}
 .mc-call-links {display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.ma-preview [data-role=call-preview-choice] {min-width:0;width:100%;padding:8px;background:var(--field);border:1px solid var(--line);border-radius:7px;color:var(--text)}
+.ma-preview [data-role=call-preview-choice]+code {color:var(--muted);user-select:text}
+.mc-call-preview {list-style:none;margin:0;padding:0;max-height:38vh;overflow:auto}
+.mc-call-preview li {display:flex;gap:12px;padding:7px;border-top:1px solid var(--line)}
+.mc-call-preview :is(span,small) {color:var(--muted);flex:none}
+.mc-call-preview bdi {flex:1;white-space:pre-wrap}
 .mc-call-links button {color:var(--accent);gap:6px}
 .mc-branch[data-inline] {border-color:#8bdbbf52}
 .mc-branch[data-inline]>.mc-caption {color:var(--accent)}

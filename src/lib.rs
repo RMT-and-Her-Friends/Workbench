@@ -32,6 +32,7 @@ pub mod shell {
         match path {
             "/ui/index.html" => Some(include_bytes!("../ui/index.html")),
             "/ui/workbench-state.js" => Some(include_bytes!("../ui/workbench-state.js")),
+            "/ui/commands.js" => Some(include_bytes!("../ui/commands.js")),
             "/ui/macro/editor-state.js" => Some(include_bytes!("../ui/macro/editor-state.js")),
             "/ui/dom.js" => Some(include_bytes!("../ui/dom.js")),
             "/ui/protocol.js" => Some(include_bytes!("../ui/protocol.js")),
@@ -51,8 +52,12 @@ pub mod shell {
             "/ui/styles/window.css" => Some(include_bytes!("../ui/styles/window.css")),
             "/ui/styles/sidebars.css" => Some(include_bytes!("../ui/styles/sidebars.css")),
             "/ui/ai/app.js" => Some(include_bytes!("../ui/ai/app.js")),
+            "/ui/ai/drafts.js" => Some(include_bytes!("../ui/ai/drafts.js")),
             "/ui/ai/controls.js" => Some(include_bytes!("../ui/ai/controls.js")),
             "/ui/ai/tools.js" => Some(include_bytes!("../ui/ai/tools.js")),
+            "/ui/ai/source-policy.js" => Some(include_bytes!("../ui/ai/source-policy.js")),
+            "/ui/ai/source-policy.css" => Some(include_bytes!("../ui/ai/source-policy.css")),
+            "/ui/ai/tool-selection.js" => Some(include_bytes!("../ui/ai/tool-selection.js")),
             "/ui/ai/markdown.js" => Some(include_bytes!("../ui/ai/markdown.js")),
             "/ui/ai/style.css" => Some(include_bytes!("../ui/ai/style.css")),
             "/ui/macro/app.js" => Some(include_bytes!("../ui/macro/app.js")),
@@ -63,6 +68,7 @@ pub mod shell {
                 Some(include_bytes!("../ui/macro/definition-migration.js"))
             }
             "/ui/macro/launcher.js" => Some(include_bytes!("../ui/macro/launcher.js")),
+            "/ui/macro/plugin-impact.js" => Some(include_bytes!("../ui/macro/plugin-impact.js")),
             "/ui/macro/launcher-model.js" => Some(include_bytes!("../ui/macro/launcher-model.js")),
             "/ui/macro/launcher.css" => Some(include_bytes!("../ui/macro/launcher.css")),
             "/ui/macro/assist-plan.js" => Some(include_bytes!("../ui/macro/assist-plan.js")),
@@ -81,11 +87,15 @@ pub mod shell {
             "/ui/macro/action.js" => Some(include_bytes!("../ui/macro/action.js")),
             "/ui/macro/expand.js" => Some(include_bytes!("../ui/macro/expand.js")),
             "/ui/macro/versions.js" => Some(include_bytes!("../ui/macro/versions.js")),
+            "/ui/macro/version-diff.js" => Some(include_bytes!("../ui/macro/version-diff.js")),
             "/ui/macro/history.js" => Some(include_bytes!("../ui/macro/history.js")),
             "/ui/macro/batch.js" => Some(include_bytes!("../ui/macro/batch.js")),
             "/ui/macro/groups.js" => Some(include_bytes!("../ui/macro/groups.js")),
             "/ui/macro/selection.js" => Some(include_bytes!("../ui/macro/selection.js")),
             "/ui/macro/paste-check.js" => Some(include_bytes!("../ui/macro/paste-check.js")),
+            "/ui/macro/clipboard-links.js" => {
+                Some(include_bytes!("../ui/macro/clipboard-links.js"))
+            }
             "/ui/macro/action-compose.js" => Some(include_bytes!("../ui/macro/action-compose.js")),
             "/ui/macro/action-library.js" => Some(include_bytes!("../ui/macro/action-library.js")),
             "/ui/macro/action-links.js" => Some(include_bytes!("../ui/macro/action-links.js")),

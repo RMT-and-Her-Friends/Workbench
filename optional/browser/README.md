@@ -4,6 +4,8 @@
 
 ## 安装
 
+插件在 [plugin.json](plugin.json) 的 `requires.runtime.node` 中声明 `>=22`。在工作台「更新」中查看本机 Node.js 版本，信任并启用后，插件行会显示服务状态。显示「服务已就绪，按需启动」表示工作台已完成服务发现，实际浏览器会话在调用工具时创建。缺少依赖时，请先安装符合要求的 Node.js，再点「重新检测」。如果修改了系统 PATH，请完全退出并重新启动工作台。
+
 使用仓库根目录的 `npm run build:optional` 时，生成的 `target/debug/optional-plugins/rmt-browser` 已包含依赖，复制整个目录即可。手动安装源码时，请复制本目录的清单、配置、依赖锁文件及所有 `.mjs` 文件，在插件目录执行下列命令。Moli 显示窗口还需要 Windows 构建产物 `bin/rmt-browser-view.exe`。
 
 ```powershell

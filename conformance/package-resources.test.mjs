@@ -42,7 +42,7 @@ test('portable references include probes, nested rows, locators, monitor nodes a
   assert.equal(info.triggers,1)
   assert.equal(info.images.get(file).length,4)
   assert.equal(info.images.get(other).length,2)
-  assert.deepEqual(new Set(info.dependencies.map(t=>t.issue)),new Set(['不可用','定义已变更','未安装或未启用']))
+  assert.deepEqual(new Set(info.dependencies.map(t=>t.issue)),new Set(['授权已禁止','定义已变更','状态待核对']))
   const {bundle,images}=packImages(data,tools,[file])
   assert.deepEqual(data,before)
   assert.deepEqual(images,[file])
@@ -70,4 +70,50 @@ test('a missing extension retains its portable image input without interpreting 
   const {bundle}=packImages({items:[item]},[addon],[file])
   const [result]=unpackImages(bundle.items,[],[resource],['/tmp/installed.png'])
   assert.deepEqual(result.steps[0].args,{sample:'/tmp/installed.png',custom:{value:file}})
+})
+
+test('package checks distinguish plugin availability, exact service, tool and policy without guessing',()=>{
+  const spec={plugin:'team',server:'team/scan',rawName:'read',group:'external',definition:'v1'}
+  const plugin={name:'team',displayName:'扫描',enabled:true,servers:['scan','team']}
+  const offline={id:'team/scan',online:false,error:'启动失败'}
+  const online={id:'team/scan',online:true}
+  const inspect=(p,services,tools=[],node=spec)=>inspectPackage([{kind:'macro',steps:[{...node,kind:'tool',args:{}}]}],
+    tools,p===undefined?undefined:{plugins:p?[p]:[],servers:services}).dependencies[0]
+  assert.equal(inspect().state,'unknown')
+  assert.equal(inspect(null,[]).state,'missing')
+  assert.equal(inspect({...plugin,enabled:false},[]).state,'disabled')
+  assert.equal(inspect({...plugin,enabled:false,compatible:false},[]).state,'incompatible')
+  const down=inspect(plugin,[{id:'team',online:true},offline],[spec])
+  assert.equal(down.state,'offline')
+  assert.equal(down.reason,'启动失败')
+  assert.equal(inspect(plugin,[]).state,'offline')
+  assert.equal(inspect(plugin,[online]).issue,'缺少工具')
+  assert.equal(inspect(plugin,[online],[],{...spec,server:'scan'}).issue,'缺少服务')
+  assert.equal(inspect(plugin,[online],[{...spec,blocked:true}]).state,'blocked')
+  const ready=inspect(plugin,[{id:'team',online:false},online],[spec])
+  assert.equal(ready.state,'ready')
+  assert.equal(ready.displayName,'扫描')
+  assert.equal(inspect(plugin,[offline,{id:'team',online:true}],[],{...spec,server:'team'}).issue,'缺少工具')
+  assert.equal(inspect({...plugin,bundled:true},[{id:'scan',online:false}],[],{...spec,server:'scan'}).state,'offline')
+})
+
+test('a dependency recheck identifies changed bindings without rewriting definitions, steps or monitors',()=>{
+  const spec={plugin:'demo',server:'demo',rawName:'read',group:'external',definition:'new'}
+  const node={kind:'tool',...spec,args:{},definition:'old'}
+  const items=[{kind:'macro',id:'caller',triggers:[{enabled:false,node:{...node,definition:undefined}}],
+    steps:[{kind:'group',body:[{...node,disabled:true}]},{...node,definition:'new'}]},
+    {kind:'macro',id:'second',steps:[{kind:'target',scope:'desktop',locators:[{...node,type:'plugin'}]}]}]
+  const saved=structuredClone(items)
+  const check=enabled=>inspectPackage(items,enabled?[spec]:[],{
+    plugins:[{name:'demo',enabled,servers:['demo']}],servers:enabled?[{id:'demo',online:true}]:[]
+  }).dependencies[0]
+  assert.equal(check(false).state,'disabled')
+  const result=check(true)
+  assert.equal(result.state,'changed')
+  assert.deepEqual(result.changes,[
+    {owner:'caller',location:'触发器 1',role:'probe',recorded:false},
+    {owner:'caller',location:'步骤 1.A1',role:'step',recorded:true},
+    {owner:'second',location:'步骤 1',role:'locator',recorded:true},
+  ])
+  assert.deepEqual(items,saved)
 })

@@ -315,6 +315,20 @@ button[data-role$=replace-toggle][aria-expanded=true] {background:#8bdbbf16;colo
 .mc-versions .mc-choices {max-height:40vh}
 .mc-versions .mc-choices p {font-size:13px;padding:0 12px;overflow-wrap:anywhere}
 .mc-versions footer {display:flex;gap:12px;justify-content:space-between;margin-top:16px}
+#macro-pop:has(.mv-item) {width:min(740px,94vw)}
+.mc-versions .mc-choices:has(.mv-item) {max-height:50vh}
+.mv-item {border-top:1px solid var(--line);padding:10px 4px;font-size:13px;overflow-wrap:anywhere}
+.mv-item-head {display:flex;align-items:center;justify-content:space-between;gap:8px}
+.mc-choices .mv-item button {width:auto;min-height:0;height:30px;flex:none;color:var(--accent)}
+.mv-item summary {cursor:pointer;color:var(--soft);padding:4px 0}
+.mv-content {user-select:text}
+.mv-callers {padding:5px 0;color:var(--soft);font-size:12px}
+.mv-step {margin-top:8px;padding:10px 12px;background:var(--field);border-radius:9px}
+.mv-field {display:grid;grid-template-columns:minmax(0,.9fr) repeat(2,minmax(0,1fr));gap:10px;border-top:1px solid var(--line);padding:5px 0;white-space:pre-wrap}
+.mv-field>div:first-child,.mv-head {color:var(--soft);font-size:12px}
+.mv-field>div:last-child {color:var(--accent)}
+.mv-head {border-top:0}
+.mc-choices .mv-field button {height:22px;font-size:12px;display:flex;padding:0 5px;background:var(--hover)}
 .mc-choices button {width:100%;justify-content:start;min-height:40px}
 .mc-control-target {font-size:12px;margin:0 0 10px;color:var(--soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .mc-controls {max-height:50vh;margin-top:9px}
@@ -442,6 +456,14 @@ button[data-role$=replace-toggle][aria-expanded=true] {background:#8bdbbf16;colo
 .mp-section .ma-selection small,.mp-section .ma-selection strong {margin-left:auto;white-space:nowrap;font-size:12px;font-weight:400}
 .mp-steps summary small {float:right;padding-left:7px}
 .mp-section .mp-folder {color:var(--accent)}
+.mp-check {display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px}
+.mp-check button,.mp-dependency button {height:28px;flex:none;font-size:12px;padding:0 8px;color:var(--accent)}
+.mp-check button {margin-left:auto}
+.mp-dependency [hidden] {display:none}
+.mp-dependency>div {min-width:0}
+.mp-dependency .mp-key {display:block;color:var(--muted);font-size:12px}
+.mp-dependency .mp-changes summary {color:var(--accent)}
+.mp-dependency p {font-size:12px;user-select:text}
 .mp-section bdi,.mp-steps p {user-select:text}
 .mp-steps p {padding:3px 7px 3px 22px;white-space:pre-wrap}
 .mp-steps p.ma-disabled {color:var(--muted)}

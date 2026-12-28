@@ -3,7 +3,7 @@ import {bindingIssue,toolIdentity as identity} from './tool-definition.js'
 
 // Keep executable references separate from arbitrary JSON in args, notes, etc.
 // Never infer equivalence from a name, a plugin version, or a compatible shape.
-export function definitionMigration(items,tools){
+export function definitionMigration(items,tools,plugin){
   const catalog=new Map(),changes=[],issues=[]
   for(const spec of tools){
     const key=identity(spec)
@@ -12,6 +12,7 @@ export function definitionMigration(items,tools){
   for(const item of items){
     if(item.kind!=='macro')continue
     function check(node,where,step,role){
+      if(plugin&&node.plugin!==plugin)return
       const spec=catalog.get(identity(node))
       const issue=reason=>issues.push({item,node,where,step,reason})
       if(!spec||spec.blocked)return issue('工具不可用或名称冲突')

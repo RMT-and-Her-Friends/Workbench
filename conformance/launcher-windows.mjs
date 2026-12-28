@@ -19,11 +19,10 @@ const items=[
   macro('other','订单',{kind:'return',value:42}),
   macro('last','末项',{kind:'return',value:84})
 ]
-const write=()=>writeFile(file,JSON.stringify({version:1,items}))
 const role=s=>'[data-role="'+s+'"]'
 const control=name=>role('launcher-'+name)
 const el=s=>'document.querySelector('+JSON.stringify(s)+')'
-const tile=(id,preset)=>control('run')+'[data-entry="'+id+'"]'+(preset?'[data-preset="'+preset+'"]':':not([data-preset])')
+const tile=(id,presetId)=>control('run')+'[data-entry="'+id+'"]'+(presetId?'[data-preset-id="'+presetId+'"]':':not([data-preset])')
 const panel=el('#macro-launcher')
 const saved='JSON.parse(localStorage.getItem("sidebar.macroLauncher"))'
 let app
@@ -43,13 +42,23 @@ async function start(){
   await wait('!!document.querySelector("[data-macro-id=order]")')
   await ui("import('./protocol.js').then(({runtimeEvents})=>runtimeEvents.addEventListener('macro.done',({detail})=>window.done=detail))")
 }
+async function restart(){
+  await app.close()
+  app=undefined
+  await start()
+  await click(role('macro-launcher'))
+}
+const presets=()=>ui(`import('./protocol.js').then(async({request})=>{
+  const {library}=await request('macro.open')
+  return library.items.find(m=>m.id==='order').action.presets
+})`)
 async function add(id,preset){
   assert.equal(await setValue(app.main,control('macro'),id,'change'),id)
   if(preset)assert.equal(await setValue(app.main,control('preset'),preset,'change'),preset)
   await click(control('add'))
   assert.equal(await ui(el(control('add'))+'.disabled'),true)
 }
-const order=tile('order','固定'),partial=tile('order','补填'),hold=tile('hold'),ask=tile('ask')
+const hold=tile('hold'),ask=tile('ask')
 const field=name=>'#macro-run-args '+role('action-value')+'[data-param="'+name+'"]'
 async function result(expected){
   const event=await wait('window.done')
@@ -60,11 +69,14 @@ async function result(expected){
 try{
   assert.equal((await getTargets(port)).length,0,'test port occupied')
   await mkdir(path.dirname(file))
-  await write()
+  await writeFile(file,JSON.stringify({version:1,items}))
   await start()
+  const [{id:fixedId},{id:partialId}]=await presets()
+  assert.ok(fixedId&&partialId&&fixedId!==partialId)
+  const order=tile('order',fixedId),partial=tile('order',partialId)
   await click(role('macro-launcher'))
-  await add('order','固定')
-  await add('order','补填')
+  await add('order',fixedId)
+  await add('order',partialId)
   for(const id of ['order','hold','ask','other','last'])await add(id)
   await click('.launch-edit[data-entry=last] '+control('up'))
   await click(control('manage'))
@@ -85,7 +97,8 @@ try{
   await wait(el(field('数量'))+'?.value===""')
   await click('#macro-run-args '+role('action-cancel'))
   await wait('!document.querySelector("#macro-run-args")')
-  const entries=[{id:'order',preset:'固定'},{id:'order',preset:'补填'},...['order','hold','ask','last','other'].map(id=>({id}))]
+  const entries=[{id:'order',presetId:fixedId,preset:'固定'},{id:'order',presetId:partialId,preset:'补填'},
+    ...['order','hold','ask','last','other'].map(id=>({id}))]
   assert.deepEqual(await ui(saved),{layout:'buttons',entries})
   console.log('PASS direct preset, partial preset, manual inputs, validation and preferences without arguments')
   await click(hold)
@@ -116,27 +129,78 @@ try{
   await key('ArrowRight')
   await wait('document.activeElement==='+el(order))
   console.log('PASS independent runs, pause, minimize, resume, existing approval, stop and wheel paging')
-  await app.close()
-  app=undefined
-  items[0].name='改名后'
-  params.presets[0].args.数量=5
-  params.presets.pop()
-  items.pop()
-  await write()
-  await start()
-  await click(role('macro-launcher'))
+  await ui(`import('./protocol.js').then(async({request})=>{
+    const {library,revision}=await request('macro.open')
+    const item=library.items.find(m=>m.id==='order')
+    item.name='改名后'
+    const [fixed,partial]=item.action.presets
+    fixed.name='补填'
+    fixed.args.数量=5
+    partial.name='固定'
+    library.items=library.items.filter(m=>m.id!=='last')
+    await request('macro.put',{library,revision,referenceVersion:2,operationId:crypto.randomUUID()})
+  })`)
+  await restart()
   assert.equal(await ui(el('.launch-body')+'.dataset.layout'),'wheel')
-  await state(partial,'missing')
   await state(tile('last'),'missing')
-  await click(partial)
-  assert.equal(await ui('!!document.querySelector("#macro-run-args")'),false)
+  assert.equal(await ui(el(order)+'.dataset.preset'),'补填')
+  assert.equal(await ui(el(partial)+'.dataset.preset'),'固定')
+  assert.deepEqual((await ui(saved)).entries.slice(0,2),[
+    {id:'order',presetId:fixedId,preset:'补填'},{id:'order',presetId:partialId,preset:'固定'}
+  ])
   assert.ok(await ui(el(order)+'.textContent.includes("改名后")'))
   await click(order)
   await result({客户:'预设客户',数量:5})
+  await click(partial)
+  await wait(el(field('数量'))+'?.value==="7"')
+  await click('#macro-run-args '+role('action-cancel'))
+  await wait('!document.querySelector("#macro-run-args")')
   await click(control('manage'))
+  await setValue(app.main,control('macro'),'order','change')
+  await setValue(app.main,control('preset'),fixedId,'change')
+  assert.equal(await ui(el(control('add'))+'.disabled'),true)
   await click('.launch-edit[data-entry=last] '+control('remove'))
   assert.equal((await ui(saved)).entries.some(row=>row.id==='last'),false)
-  console.log('PASS restart, rename, changed preset, removed macro and missing preset without fallback')
+  console.log('PASS restart, rename, swapped preset names, changed arguments and removed macro')
+
+  await click(control('close'))
+  await click('[data-macro-id=order] + '+role('macro-menu'))
+  await click(role('macro-action'))
+  const lastPreset='#macro-action .ma-card:last-child '
+  await click(lastPreset+role('action-remove-preset'))
+  await click(role('action-add-preset'))
+  await setValue(app.main,lastPreset+role('action-preset-name'),'固定')
+  await setValue(app.main,lastPreset+role('action-value')+'[data-param="客户"]','新客户')
+  await setValue(app.main,lastPreset+role('action-value')+'[data-param="数量"]','9')
+  await click(role('action-save'))
+  await wait('!document.querySelector("#macro-action")')
+  const [kept,replacement]=await presets()
+  assert.equal(kept.id,fixedId)
+  assert.ok(replacement.id&&replacement.id!==partialId)
+  assert.equal(replacement.name,'固定')
+  await ui(`{
+    const config=${saved}
+    config.entries.splice(2,0,{id:'order',preset:'固定'})
+    localStorage.setItem('sidebar.macroLauncher',JSON.stringify(config))
+  }`)
+  await restart()
+  const legacy=control('run')+'[data-entry=order][data-preset="固定"]:not([data-preset-id])'
+  for(const [selector,message] of [[partial,'预设已移除'],[legacy,'预设需重新绑定']]){
+    await state(selector,'missing')
+    await click(selector)
+    await wait('document.querySelector(".toast")?.textContent.includes('+JSON.stringify(message)+')')
+    assert.equal(await ui('!!window.done||!!document.querySelector("#macro-run-args")'),false)
+  }
+  await click(control('manage'))
+  await add('order',replacement.id)
+  await click('.launch-edit[data-preset-id="'+partialId+'"] '+control('remove'))
+  await click('.launch-edit[data-entry=order]:not([data-preset-id]) '+control('remove'))
+  await click(control('list'))
+  const bound=(await ui(saved)).entries.filter(row=>row.id==='order')
+  assert.deepEqual(bound.map(row=>row.presetId),[fixedId,undefined,replacement.id])
+  await click(tile('order',replacement.id))
+  await result({客户:'新客户',数量:9})
+  console.log('PASS same-name replacement and name-only preferences blocked until explicit rebinding')
 }finally{
   try{await app?.close()}finally{
     assert.equal(path.dirname(home),path.resolve(os.tmpdir()))

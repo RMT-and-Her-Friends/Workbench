@@ -17,9 +17,8 @@ use std::{
 };
 
 const HOST: &str = env!("CARGO_PKG_VERSION");
-// API 2 requires separate catalog and history requests. A v1 host must
-// reject such an archive before launching it, even for a broad host range.
-pub(crate) const UI_API: u32 = 2;
+// API 3 binds generation to a reviewed turn and scopes tool grants by caller.
+pub(crate) const UI_API: u32 = 3;
 const IO: &str = "无法读写界面更新目录，请检查权限或磁盘空间。";
 const BROKEN: &str = "保存的界面更新记录无效，可选择恢复内置界面。";
 

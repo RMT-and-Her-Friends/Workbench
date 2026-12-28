@@ -9,6 +9,14 @@ import { fileURLToPath } from 'node:url'
 import { checkDesktopAvailable } from '../tools/windows-session.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+export async function reviewShot(app, name) {
+  const dir = process.env.RMT_REVIEW_SHOTS
+  if (!dir) return
+  await mkdir(dir, { recursive: true })
+  const { result } = await app.main.send('Page.captureScreenshot', { format: 'png' })
+  await writeFile(path.join(dir, name + '.png'), Buffer.from(result.data, 'base64'))
+}
+
 if (process.platform !== 'win32') {
   console.log('SKIP: conformance E2E currently targets Windows only.')
   process.exit(0)
@@ -273,7 +281,7 @@ async function withBlockedEndpoint(fn) {
   }
 }
 
-function nativeWindow(app) {
+function nativeWindow(app, {clickTaskNotification=false}={}) {
   // Query only frames belonging to this test process. Count duplicate frames
   // even if they share the first process and only one happens to be visible.
   const script = `
@@ -289,7 +297,8 @@ public static class TestWindow {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int len);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
-    public static string Find(uint pid) {
+    [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr h, uint message, IntPtr w, IntPtr l);
+    public static string Find(uint pid, bool clickTaskNotification) {
         var result = "missing";
         EnumWindows(delegate(IntPtr h, IntPtr arg) {
             uint owner;
@@ -300,13 +309,17 @@ public static class TestWindow {
             if (title.ToString() != "若梦兔 AI") return true;
             if (result != "missing") { result = "multiple"; return false; }
             result = !IsWindowVisible(h) ? "hidden" : IsIconic(h) ? "minimized" : "visible";
+            // Replay NIN_BALLOONUSERCLICK for our own hidden test frame. The
+            // system banner itself can be suppressed by Windows Focus Assist.
+            if (clickTaskNotification && result == "hidden" && !PostMessageW(h, 0x8000 + 0x617, IntPtr.Zero, new IntPtr((1 << 16) | 0x405)))
+                throw new Exception("task notification callback failed");
             return true;
         }, IntPtr.Zero);
         return result;
     }
 }
 '@
-    [TestWindow]::Find([uint32]$env:RMT_TEST_PID)
+    [TestWindow]::Find([uint32]$env:RMT_TEST_PID, $${clickTaskNotification})
   `
   const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
     env: { ...process.env, RMT_TEST_PID: String(app.child.pid) }, windowsHide: true, encoding: 'utf8', timeout: 8000,

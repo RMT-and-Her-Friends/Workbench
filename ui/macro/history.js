@@ -1,4 +1,4 @@
-import {branches,findCalls} from './action-links.js'
+import {branches,findCalls,walkSteps} from './action-links.js'
 import {expansionHistory} from './expand.js'
 import {variableLinks} from './variable-links.js'
 
@@ -45,16 +45,50 @@ function restore(version,cache){
   return node
 }
 
+// A restored macro may have kept an input's name but not its identity.
+// Check only arguments the call actually supplies, plus inherited defaults.
+function restoredInputs(before,after){
+  const previous=new Map(before.map(p=>[p.name,p])),next=new Map(after.map(p=>[p.name,p]))
+  const changed=new Set(),implicit=new Set()
+  for(const key of new Set([...previous.keys(),...next.keys()])){
+    const a=previous.get(key),b=next.get(key)
+    const sameId=a?.id&&a.id===b?.id
+    if(!sameId||a.type!==b.type||a.type==='choice'&&a.options?.some(value=>!b.options?.includes(value)))
+      changed.add(key)
+    const inherited=b?.default!==undefined&&(!sameId||a.type!==b.type)
+    const required=b?.required&&b.default===undefined&&!a?.required
+    if(inherited||required||JSON.stringify(a?.default)!==JSON.stringify(b?.default))implicit.add(key)
+  }
+  if(!changed.size&&!implicit.size)return
+  return node=>{
+    for(const key of changed){
+      if(Object.hasOwn(node.args??{},key)||Object.hasOwn(node.drafts?.action??{},key))return true
+    }
+    if(node.drafts?.call?.some(row=>changed.has(row.name)))return true
+    for(const key of implicit){
+      if(!Object.hasOwn(node.args??{},key)||node.args[key]===null&&next.get(key)?.type!=='json')return true
+    }
+    return false
+  }
+}
+
 export function stepHistory(){
-  const histories=new WeakMap(),cache=new WeakMap()
+  let histories=new WeakMap(),cache=new WeakMap()
+  const removed=new Map()
   const expansions=expansionHistory()
+  function clear(){
+    histories=new WeakMap()
+    cache=new WeakMap()
+    removed.clear()
+    expansions.clear()
+  }
   function watch(item){
     if(item?.kind==='macro'&&!histories.has(item))reset(item)
   }
   // Both stacks replay from the end. Losing a linked entry makes every
   // snapshot below it unreachable on each owner's stack, including other
   // linked edits. Keep the nearer edits and the opposite direction intact.
-  function discard(h,direction,count=h[direction].length){
+  function discard(h,direction,count=h[direction].length,lookup=owner=>histories.get(owner)){
     if(!count)return
     const pending=h[direction].splice(0,count),seen=new Set()
     while(pending.length){
@@ -62,7 +96,7 @@ export function stepHistory(){
       if(!linked||seen.has(linked))continue
       seen.add(linked)
       for(const owner of linked.owners){
-        const stack=histories.get(owner)?.[direction]
+        const stack=lookup(owner)?.[direction]
         const index=stack?.findIndex(e=>e.linked===linked)
         if(index>=0)pending.push(...stack.splice(0,index+1))
       }
@@ -79,6 +113,53 @@ export function stepHistory(){
     discard(h,'redo')
     histories.delete(item)
   }
+  function remove(item){
+    if(item.kind==='macro')removed.set(item.id,{inputs:item.action?.inputs??[]})
+    forget(item)
+  }
+  // Preview and commit run the same linked invalidation. Restoring a
+  // deleted target can affect an owner even without a live call to it.
+  function reconcile(items,replacements,preview){
+    const copies=new Map(),lost=new Set(),checks=new Map()
+    const current=new Map(items.map(item=>[item.id,item]))
+    function lookup(owner){
+      const h=histories.get(owner)
+      if(!preview||!h)return h
+      if(!copies.has(owner))copies.set(owner,{current:h.current,undo:h.undo.slice(),redo:h.redo.slice()})
+      return copies.get(owner)
+    }
+    const replaced=new Set()
+    for(const item of replacements){
+      const old=current.get(item.id),h=lookup(old),missing=removed.get(item.id)
+      if(h){
+        // A reset can leave only the expanded copy, with no undo entry.
+        walkSteps(old.steps,node=>{
+          if(expansions.invalidate(node,()=>true,false,preview))lost.add(old)
+        })
+        for(const direction of ['undo','redo'])discard(h,direction,h[direction].length,lookup)
+        if(!preview)histories.delete(old)
+      }
+      replaced.add(item.id)
+      const before=old?.action?.inputs??missing?.inputs??[]
+      const stale=restoredInputs(before,item.action?.inputs??[])
+      if(stale)checks.set(item.id,stale)
+      if(!preview){
+        // Once recovered, redo may reuse this macro but never reinsert
+        // the old extraction body if the recovered macro is deleted again.
+        if(missing?.pending)delete missing.pending.index
+        removed.delete(item.id)
+      }
+    }
+    const owners=checks.size?pruneInputs(items,checks,{lookup,preview,lost,replaced}):undefined
+    for(const [owner,next] of copies){
+      const old=histories.get(owner)
+      if(old.undo.length!==next.undo.length||old.redo.length!==next.redo.length)lost.add(owners?.get(owner)??owner)
+    }
+    return [...lost]
+  }
+  const restoreImpact=(items,replacements)=>reconcile(items,replacements,true)
+  const applyRestore=(items,replacements)=>reconcile(items,replacements,false)
+  const forgetImpact=item=>restoreImpact([item],[item])
   function reset(item){
     forget(item)
     histories.set(item,{current:snapshot(item.steps,cache),undo:[],redo:[]})
@@ -96,15 +177,22 @@ export function stepHistory(){
   // Live migrations miss deleted calls and undone insertions. Prune only up
   // to the nearest stale version on each stack, including its linked edits.
   function invalidateInputs(item,items,stale){
-    for(const owner of items){
-      const h=histories.get(owner)
+    pruneInputs(items,new Map([[item.id,stale]]),{item})
+  }
+  function pruneInputs(items,checks,{item,lookup=owner=>histories.get(owner),preview,lost,replaced=new Set()}){
+    const present=new Set([...items.map(owner=>owner.id),...replaced])
+    const stale=(node,own)=>checks.get(own?item.id:node.macroId)?.(node,own)
+    const owners=new Map(items.map(owner=>[owner,owner]))
+    for(const [owner,root] of owners){
+      if(replaced.has(owner.id))continue
+      const h=lookup(owner)
       if(!h)continue
       const caller=new Map(),source=new Map(),possible=new Set()
       function test(v,own,current=false){
         const seen=own?source:caller
         if(seen.has(v))return seen.get(v)
-        expansions.invalidate(v.node,stale,own)
-        const invalid=!current&&v.macroId===item.id&&stale(JSON.parse(v.text),false)||
+        if(expansions.invalidate(v.node,stale,own,preview))lost?.add(root)
+        const invalid=!current&&checks.has(v.macroId)&&stale(JSON.parse(v.text),false)||
           v.children.some(list=>list.some(child=>test(child,own&&!v.inline,current)))
         if(own&&(v.text.includes('参数.')||!v.inline&&v.children.some(list=>list.some(child=>possible.has(child)))))
           possible.add(v)
@@ -118,14 +206,26 @@ export function stepHistory(){
       for(const direction of ['undo','redo']){
         const field=direction==='undo'?'before':'after'
         const i=h[direction].findLastIndex(e=>{
+          // Undoing extraction may have removed the action itself. A redo
+          // would reinsert its entire body, including calls not in e.after.
+          if(direction==='redo'&&e.created?.pending?.index!==undefined&&!present.has(e.created.item.id)){
+            const action=e.created.item
+            let invalid=false
+            walkSteps(action.steps,node=>{
+              if(node.kind==='call'&&stale(node,false))invalid=true
+            })
+            if(invalid)return true
+            owners.set(action,root)
+          }
           const versions=e[field]
           if(versions.some(v=>test(v,owner===item)))return true
           return owner===item&&(output||versions.some(v=>possible.has(v)))&&
             stale({...owner,steps:versions.map(v=>restore(v))},true)
         })
-        discard(h,direction,i+1)
+        discard(h,direction,i+1,lookup)
       }
     }
+    return owners
   }
   function invalidateVariables({scope,owners,from,to},items){
     const linked=new Set(owners)
@@ -165,7 +265,7 @@ export function stepHistory(){
           const versions=undo?entry.before:entry.after
           const possible=scan(versions)
           if(linked.has(owner))return false
-          if(!undo&&entry.created?.index!==undefined&&conflicts(entry.created.item))return true
+          if(!undo&&entry.created?.pending?.index!==undefined&&conflicts(entry.created.item))return true
           // A preceding result named 共享 may shadow a path, so resolve the
           // entire snapshot, including inline scopes and branch feedback.
           return (possible||output)&&conflicts({...owner,steps:versions.map(v=>restore(v))})
@@ -260,23 +360,25 @@ export function stepHistory(){
           if(busy(action)||hasLinked(action)||JSON.stringify(action)!==created.text||findCalls(items,action).length||
             items.some(m=>m!==item&&historicalCall(m,action.id)))
             return {kept:action}
-          created.index=index
+          created.pending={index}
+          removed.set(action.id,{inputs:action.action?.inputs??[],pending:created.pending})
           items.splice(index,1)
         }
-      }else if(created.index!==undefined){
+      }else if(created.pending){
         // Recovery may already have reintroduced this ID since extraction
         // was undone. Preserve that version, including any subsequent edits.
+        const {index}=created.pending
+        delete created.pending
         const recovered=items.find(m=>m.id===action.id)
-        if(recovered){
-          delete created.index
-          return {recovered}
-        }
+        if(recovered)return {recovered}
+        if(index===undefined)return {}
         if(action.parent&&!items.some(m=>m.id===action.parent))action.parent=item.parent??null
-        items.splice(created.index,0,action)
-        delete created.index
+        items.splice(index,0,action)
+        removed.delete(action.id)
       }
     }
     return {}
   }
-  return {watch,synchronize,invalidateInputs,record,can,move,linkedAt,commitLinked,hasLinked,forget,expansions}
+  return {watch,synchronize,invalidateInputs,record,can,move,linkedAt,commitLinked,hasLinked,
+    forget,forgetImpact,remove,clear,restoreImpact,applyRestore,expansions}
 }

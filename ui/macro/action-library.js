@@ -199,7 +199,7 @@ export function actionLibrary({items,uuid,pickers,select,reveal,commit,path,trig
   }
 
   function configure(item){
-    editAction({item,pickers,async save(action,names){
+    editAction({item,pickers,uuid,async save(action,names){
       let plan
       try{
         plan=planEdit({item,action,names,calls:findCalls(items(),item),path,triggerName})

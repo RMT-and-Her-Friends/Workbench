@@ -1,4 +1,5 @@
 import {catalogOrder} from '../workbench-state.js'
+import {reviewDisable} from '../updates.js'
 import {h,icon} from '../dom.js'
 import {request,runtimeEvents} from '../protocol.js'
 import {sessionButton} from '../session-view.js'
@@ -6,12 +7,15 @@ import {setUIContributions,pluginViews} from '../contributions.js'
 import {find,role,notify,detail} from './controls.js'
 import {dismissOverlay} from '../views/sidebars.js'
 import {macroToolSteps} from '../macro/action-links.js'
+import {editSelection,presetGroups,toggleSelection} from './tool-selection.js'
+import {sources,help,scoped,policyOptions,migrationDialog} from './source-policy.js'
 
 const labels = {
   queued:'排队中', approval:'等待确认', running:'执行中', success:'已完成',
   denied:'已拒绝', error:'失败', stopped:'已停止',
 }
 const catalog = new Map()
+let presets = new Map(), bundled = []
 let macroFlows = []
 const pluginsByName = new Map()
 const preferences = new WeakMap()
@@ -92,6 +96,12 @@ const menu = find('#tool-menu'), toggle = role('tool-toggle'), manage = role('to
 const refresh = role('tool-refresh'), serversView = role('tool-servers')
 const pluginsView = role('plugins'), pluginList = find('.plugin-list')
 const toolList = find('.tool-list')
+const selection = find('.tool-selection'), selectAll = role('tool-select-all'), clear = role('tool-clear')
+const sourcePicker = role('policy-source')
+for (const [value,label] of Object.entries({...sources,global:'全局禁用'})) sourcePicker.add(new Option(label,value))
+const migration = migrationDialog(role('policy-review'),params => reloadTools('ai.policy',params))
+export const policyLibrary = migration.library
+role('tool-done').onclick = () => { menu.hidePopover(); composer.focus() }
 const sideTools = find('#chat-tool-list'), sideSearch = role('chat-tool-search')
 const sideManage = role('side-tool-manage'), sideRefresh = role('side-refresh')
 const sideChecks = new Map()
@@ -100,50 +110,44 @@ let manualSkills = [], lastQuery
 let servers = [], changed = false, currentChat, currentBusy
 let draft = {enabled:false, names:[]}
 
+// Each unsent conversation has its own ephemeral selection. Restored text
+// always starts with tools off, just like reopened history.
+export function switchDraftTools(owner) {
+  draft = options(owner)
+}
+
 function options(chat) {
   if (!chat) return draft
   if (!preferences.has(chat)) preferences.set(chat,{enabled:false, names:[]})
   return preferences.get(chat)
 }
 
-const policies = {
-  auto:'自动判断', prompt:'每次询问', writes:'仅写入询问', approve:'始终允许', deny:'禁止使用',
-}
-
-function policySelect(plugin,item) {
+function policySelect(plugin,item,source = sourcePicker.value) {
   const select = h('select')
-  const current = item ? item.policy : plugin.policy
+  const {current,disabled,title,options} = policyOptions(plugin,item,source)
+  select.dataset.source = source
   select.dataset.role = item ? 'tool-policy' : 'plugin-policy'
-  select.ariaLabel = item ? item.title+' 的授权策略' : plugin.name+' 的默认授权策略'
-  if (item) {
-    select.dataset.tool = item.name
-    const result = item.blocked ? '禁用' : item.confirm === 'question' ? '选择' : item.approval ? '询问' : '允许'
-    select.add(new Option(current === 'inherit' ? '继承 · '+result : '继承插件默认','inherit'))
-    select.title = '选择「继承」可恢复插件的「'+policies[plugin.policy]+'」策略。'
-    if (item.confirm === 'question') select.title += '此工具始终需要你回答问题。'
-    if (plugin.policy === 'deny') select.title = '插件已禁止使用。更改插件默认授权后，单项设置才会生效。'
-  } else {
-    select.dataset.plugin = plugin.name
-    select.title = plugin.enabled ? '单个工具的设置优先。禁止使用会停用此插件的所有工具。' : '启用插件后可设置授权。'
-  }
-  for (const [mode,label] of Object.entries(policies)) select.add(new Option(label,mode))
+  select.ariaLabel = (sources[source] ?? '全局禁用')+' · '+(item ? item.title : plugin.name+' 默认授权')
+  if (item) select.dataset.tool = item.name
+  else select.dataset.plugin = plugin.name
+  select.title = title
+  for (const [mode,label] of Object.entries(options)) select.add(new Option(label,mode))
   select.value = current
-  select.disabled = !plugin.enabled
+  select.disabled = disabled
   select.onchange = async () => {
     const mode = select.value
-    if (mode === current) return
+    if (mode === current || !mode || select.disabled || !select.isConnected) return
     select.disabled = true
-    await reloadTools('ai.policy',{plugin:plugin.name,stamp:plugin.stamp,mode,tool:item?.policyKey,definition:item?.definition})
+    await reloadTools('ai.policy',{plugin:plugin.name,stamp:plugin.stamp,source,mode,tool:item?.policyKey,definition:item?.definition})
     if (select.isConnected) {
       select.value = current
-      select.disabled = !plugin.enabled
+      select.disabled = disabled
     }
   }
   return select
 }
 
-// A macro uses the same persistent tool policies without changing which
-// tools are selected for chat. Only show dependencies of its actual steps.
+// Show only macro dependencies, including submacros and monitoring probes.
 export function macroPolicies(steps,items) {
   const used = new Set()
   const tools = [...catalog.values(),...macroOnly]
@@ -154,9 +158,10 @@ export function macroPolicies(steps,items) {
     used.add(spec)
   }
   return [...used].map(item => {
-    const select = policySelect(pluginsByName.get(item.plugin),item)
+    const select = policySelect(pluginsByName.get(item.plugin),item,'macro')
     select.dataset.role = 'trigger-policy'
-    const status = item.blocked ? '已禁止' : item.approval ? '需确认' : '已允许'
+    const access = scoped(item,'macro')
+    const status = access.blocked ? '全局禁用' : access.approval ? '需确认' : '已允许'
     const row = h('label','mt-policy',h('span','',item.title),h('small','',status),select)
     row.title = item.plugin+' / '+item.rawName
     return row
@@ -207,17 +212,20 @@ function renderPluginViews(plugin,target) {
 }
 
 const acceptCatalog = catalogOrder()
-export function initTools({tools,flows=[],servers:services,plugins,pluginWarnings,pluginDir,host,catalogRevision}) {
+export function initTools({tools,flows=[],servers:services,plugins,pluginWarnings,pluginDir,host,catalogRevision,policyMigration=[]}) {
   if (!acceptCatalog(catalogRevision)) return
   macroFlows = flows
   setUIContributions(plugins)
-  runtimeEvents.dispatchEvent(new CustomEvent('catalog',{detail:{tools,flows,plugins,servers:services}}))
   catalog.clear()
   macroOnly=tools.filter(item=>item.macro?.macroOnly===true)
   for (const item of tools) if(item.macro?.macroOnly!==true) catalog.set(item.name,item)
+  presets = presetGroups(catalog.values())
+  bundled = [...presets.values()].flat()
   pluginsByName.clear()
   for (const p of plugins) pluginsByName.set(p.name,p)
   servers = services
+  migration.catalog({rules:policyMigration,tools:[...tools,...flows],plugins:pluginsByName})
+  runtimeEvents.dispatchEvent(new CustomEvent('catalog',{detail:{tools,flows,plugins,servers:services}}))
   const active = plugins.filter(p => p.enabled)
   manualSkills = active.flatMap(p => p.skills).filter(skill => skill.manual)
   lastQuery = undefined
@@ -238,7 +246,10 @@ export function initTools({tools,flows=[],servers:services,plugins,pluginWarning
       action.dataset.plugin = p.name
       action.ariaLabel = action.textContent+' '+p.name
       action.disabled = blocked
-      if (!blocked) action.onclick = () => reloadTools('ai.plugin',{name:p.name,stamp:p.stamp,enabled:!p.enabled})
+      if (!blocked) action.onclick = () => {
+        if(p.enabled&&reviewDisable(p.name))return
+        reloadTools('ai.plugin',{name:p.name,stamp:p.stamp,enabled:!p.enabled})
+      }
       const meta = [p.bundled && '预装', p.displayName && p.displayName !== p.name && p.name, p.version].filter(Boolean)
       return h('div','plugin-row',
         h('div','plugin-title',h('bdi','',p.displayName || p.name),h('span','',meta.join(' · ')),p.enabled || blocked ? action : null),
@@ -383,7 +394,7 @@ function reloadTools(method='ai.refresh',params={}) {
 }
 async function applyReload(method,params) {
   refresh.disabled = sideRefresh.disabled = true
-  pluginList.inert = toolList.inert = sideTools.inert = true
+  selection.inert = pluginList.inert = toolList.inert = sideTools.inert = true
   refresh.querySelector('span').textContent = method === 'ai.policy' ? '正在保存…' : '正在刷新…'
   try {
     initTools(await request(method,params))
@@ -391,14 +402,20 @@ async function applyReload(method,params) {
     if (method !== 'ai.policy' && (!catalog.size || servers.some(s => !s.online))) serversView.open = true
   } catch (error) {
     notify(detail(error))
+    return detail(error)
   } finally {
     refresh.disabled = sideRefresh.disabled = false
-    pluginList.inert = toolList.inert = sideTools.inert = false
+    selection.inert = pluginList.inert = toolList.inert = sideTools.inert = false
     serverList()
   }
 }
 
-export function startTools(chat) {
+export function startTools(chat,from) {
+  if (from) {
+    const {enabled,names} = options(from)
+    preferences.set(chat,{enabled,names:[...names]})
+    return
+  }
   preferences.set(chat,draft)
   draft = {enabled:false,names:[]}
 }
@@ -411,6 +428,10 @@ function selectable(name) {
 export function selectedTools(chat) {
   const {enabled,names} = options(chat)
   return enabled ? names.filter(selectable) : []
+}
+
+export function selectedPlugins(names) {
+  return new Set(names.map(name=>catalog.get(name)?.plugin).filter(Boolean))
 }
 
 function revoke(chat) {
@@ -452,25 +473,26 @@ export function toolControls(chat,busy) {
     check.disabled = busy || !selectable(name)
   }
   // Both selectors update the same chat-scoped choice, including filtered rows.
-  const choose = (name,checked) => {
-    if (busy || refresh.disabled || !selectable(name)) return
-    if (checked) selected.add(name)
-    else selected.delete(name)
-    prefs.names = [...selected]
-    prefs.enabled = selected.size > 0
+  const choose = (names,checked) => {
+    if (busy || refresh.disabled || !names.length || !names.every(selectable)) return
+    Object.assign(prefs,editSelection(selected,names,checked))
     revoke(chat)
     toolControls(chat,false)
   }
-  sideTools.onchange = e => choose(e.target.dataset.sideTool,e.target.checked)
+  sideTools.onchange = e => choose([e.target.dataset.sideTool],e.target.checked)
+  toolList.onchange = e => {
+    if (e.target.dataset.tool && e.target.type === 'checkbox') choose([e.target.dataset.tool],e.target.checked)
+  }
   toggle.ariaPressed = String(prefs.enabled)
   toggle.replaceChildren(icon('tools'),prefs.enabled ? '工具 · '+prefs.names.length : '工具')
   toggle.title = busy ? '生成结束后可以更改工具' : prefs.enabled ?
-    '已开启 ' + prefs.names.length + ' 个工具，点击关闭并清除本对话的临时授权' : '启用对话工具'
+    '已开启 ' + prefs.names.length + ' 个工具，点击关闭并清除本对话的临时授权' :
+    prefs.names.length ? '重新开启上次选择的 '+prefs.names.length+' 个工具' : '为本次对话选择工具'
   toggle.parentElement.classList.toggle('enabled',prefs.enabled)
   toggle.onclick = () => {
-    if (!prefs.names.length) prefs.names = [...catalog.values()].filter(t => !t.blocked && t.group !== 'external' && t.group !== 'skill').map(t => t.name)
-    if (!prefs.names.length) return manage.click()
-    prefs.enabled = !prefs.enabled
+    const next = toggleSelection(prefs)
+    if (!next) return manage.click()
+    Object.assign(prefs,next)
     if (!prefs.enabled) revoke(chat)
     toolControls(chat,false)
     composer.focus()
@@ -478,41 +500,95 @@ export function toolControls(chat,busy) {
   const renderMenu = () => {
     changed = false
     serverList()
+    const source = sourcePicker.value
+    const chatTools = source === 'chat'
+    selection.hidden = !chatTools
+    find('.policy-help').textContent = help[source]
+    find('.policy-note').textContent = source === 'global' ? '全局禁用不会移除各来源保存的策略。' :
+      '「自动判断」沿用预装工具默认规则，外部工具须声明本地只读才会自动运行。「仅写入询问」会免确认读取。'+
+      (chatTools ? '关闭工具或调整勾选会清除本次对话的临时授权。' : '')
+    for (const select of pluginList.querySelectorAll('[data-role=plugin-policy]')) {
+      if (select.dataset.source === source) continue
+      select.replaceWith(policySelect(pluginsByName.get(select.dataset.plugin)))
+    }
     const sections = new Map()
-    for (const item of catalog.values()) {
-      if (!sections.has(item.group)) sections.set(item.group,h('section','',h('h3','',groups[item.group] || pluginsByName.get(item.plugin)?.displayName || item.group)))
+    const items = chatTools ? catalog.values() : [...catalog.values(),...macroOnly,...macroFlows]
+    for (const item of items) {
+      if (!chatTools && item.group === 'skill') continue
+      if (source === 'view' && (item.group !== 'external' || item.macro?.macroOnly || item.flow)) continue
+      if ((source === 'macro' || source === 'recording') && item.group === 'conversation') continue
+      const key = groups[item.group] ? item.group : 'other'
+      if (!sections.has(key)) {
+        const heading = h('h3','',groups[key] || '其他动作')
+        if (chatTools && presets.has(key)) {
+          const button = h('button')
+          button.dataset.toolGroup = key
+          heading.append(button)
+        }
+        sections.set(key,h('section','',heading))
+      }
       const name = h('span','tool-name',h('bdi','',item.title))
       if (item.group === 'external') {
         const hint = item.readOnly ? item.localOnly ? ' · 声明本地只读' : ' · 声明只读' : ''
         name.append(h('code','',item.server+' / '+item.rawName+hint))
       }
       const plugin = pluginsByName.get(item.plugin)
-      if (plugin?.policy === 'deny') name.append(h('small','', '插件已禁止'))
-      const check = h('input')
-      check.type = 'checkbox'
-      check.disabled = !!item.blocked
-      check.checked = !check.disabled && prefs.enabled && prefs.names.includes(item.name)
-      check.dataset.tool = item.name
-      check.onchange = () => choose(item.name,check.checked)
-      const label = h('label','',check,name)
+      if (plugin?.globalDeny || item.globalDeny) name.append(h('small','',plugin?.globalDeny ? '插件全局禁用' : '工具全局禁用'))
+      const label = chatTools ? h('label','',name) : h('div','policy-name',name)
+      if (chatTools) {
+        const check = h('input')
+        check.type = 'checkbox'
+        check.disabled = !!item.blocked
+        check.dataset.tool = item.name
+        label.prepend(check)
+      }
       label.title = item.description
       const policy = item.group === 'skill' ? h('small','', '无需确认') : policySelect(plugin,item)
-      sections.get(item.group).append(h('div','tool-row',label,policy))
+      sections.get(key).append(h('div','tool-row',label,policy))
     }
     const column = (...keys) => h('div','',...keys.map(key => sections.get(key)))
     const builtins = [column('basic','terminal','files','data','http'),column('conversation','desktop','input','uia','vision','ocr')]
     const rows = builtins.filter(el => el.childElementCount)
-    for (const key of ['skill','external']) {
+    for (const key of ['skill','external','other']) {
       const section = sections.get(key)
       if (!section) continue
       section.className = 'external-tools'
       rows.push(section)
     }
+    if (!rows.length) rows.push(h('p','','此范围暂无可设置的工具。'))
     toolList.replaceChildren(...rows)
   }
-  if (changed && menu.matches(':popover-open')) renderMenu()
-  manage.onclick = () => {
+  const syncMenu = () => {
+    role('tool-count').textContent = selected.size ? '本次对话已选 '+selected.size+' 项' : '按需勾选工具或分组'
+    selectAll.textContent = '全选预装 ('+bundled.length+')'
+    selectAll.disabled = bundled.every(name => selected.has(name))
+    selectAll.onclick = () => choose(bundled,true)
+    clear.disabled = !selected.size
+    clear.onclick = () => choose([...selected],false)
+    for (const check of toolList.querySelectorAll('input[data-tool]')) check.checked = selected.has(check.dataset.tool)
+    for (const button of toolList.querySelectorAll('button[data-tool-group]')) {
+      const group = button.dataset.toolGroup, names = presets.get(group)
+      const count = names.filter(name => selected.has(name)).length
+      const all = count === names.length
+      const action = all ? '取消全选' : '全选'
+      button.textContent = action+' '+count+'/'+names.length
+      button.ariaLabel = action+'「'+groups[group]+'」组，已选 '+count+' 项，共 '+names.length+' 项'
+      button.onclick = () => choose(names,!all)
+    }
+  }
+  if (menu.matches(':popover-open')) {
+    if (changed) renderMenu()
+    syncMenu()
+  }
+  sourcePicker.onchange = () => {
     renderMenu()
+    syncMenu()
+    menu.scrollTop = 0
+  }
+  manage.onclick = () => {
+    sourcePicker.value = 'chat'
+    renderMenu()
+    syncMenu()
     if (!catalog.size || servers.some(s => !s.online)) serversView.open = true
     const anchor = toggle.getBoundingClientRect()
     menu.style.left = Math.max(6,Math.min(anchor.left,window.innerWidth-520))+'px'
@@ -573,7 +649,7 @@ function approvalView(step,job) {
   } else {
     buttons.push(['deny-tool','拒绝','deny'])
     if (rememberable || canSave || group) buttons.push(['allow-chat','本次对话允许','chat'])
-    if (canSave) buttons.push(['allow-always','始终允许','always'])
+    if (canSave) buttons.push(['allow-always','始终允许此工具用于对话','always'])
     if (sendPreview) buttons.push(['allow-local','仅在本机预览','local'])
     buttons.push(['allow-once',sendPreview ?? '允许一次','once'])
   }
@@ -623,9 +699,10 @@ function approvalView(step,job) {
   }
   if (rememberable) card.append(h('p','', '「本次对话允许」仅限此工具访问当前路径，重启后失效。'))
   if (canSave) {
-    const scope = catalog.get(step.name)?.group === 'files' ? '所有路径和参数' : '所有参数'
-    card.append(h('p','',rememberable ? '「始终允许」对所有对话生效，允许此工具访问所有路径。' :
-      '「本次对话允许」和「始终允许」默认适用于此工具的'+scope+'。「始终允许」对所有对话生效。'))
+    const files = catalog.get(step.name)?.group === 'files'
+    const scope = files ? '所有路径和参数' : '所有参数'
+    card.append(h('p','',(rememberable ? '' : '「本次对话允许」适用于此工具的'+scope+'。')+
+      '始终允许后，所有对话都可用任意参数调用此工具'+(files ? '，访问任意路径' : '')+'。宏、录制和插件视图仍需单独授权。'))
   }
   if (group) {
     group.type = 'checkbox'

@@ -3,6 +3,7 @@ import {find,tool,notify} from '../ai/controls.js'
 import {copySteps} from './expand.js'
 import {stepSelection,removeSteps,shiftSteps,moveSteps} from './selection.js'
 import {pasteWarnings} from './paste-check.js'
+import {snapshotClipboard,resolveClipboard} from './clipboard-links.js'
 import {groupSteps,ungroupSteps} from './groups.js'
 
 const commands=[
@@ -14,7 +15,8 @@ const commands=[
   ['extract','layers','封装为自定义动作'],['delete','trash','删除 (Delete)'],['clear','close','取消选择 (Esc)']
 ]
 
-export function batchEditor({uuid,change,render,extract,isLoop}){
+export function batchEditor({uuid,change,render,extract,isLoop,lookupMacro,getBindings,targets,dialog,button}){
+  const links={lookupMacro,getBindings,targets}
   const selection=stepSelection(),cards=new Map(),buttons={}
   const host=find('.mc-steps'),count=h('strong'),bar=h('div','mc-batch',count)
   bar.dataset.role='batch-bar'
@@ -29,7 +31,7 @@ export function batchEditor({uuid,change,render,extract,isLoop}){
     buttons[name]=b
     bar.append(b)
   }
-  let item,busy=false,clipboard=[],drag,redraw=false
+  let item,busy=false,clipboard,drag,redraw=false
   const entries=()=>item?selection.entries(item.steps):[]
   function range(rows){
     const first=rows[0]
@@ -44,11 +46,11 @@ export function batchEditor({uuid,change,render,extract,isLoop}){
       else delete card.dataset.selected
       seq.ariaPressed=String(on)
     }
-    host.toggleAttribute('data-clipboard',!!clipboard.length&&!busy)
+    host.toggleAttribute('data-clipboard',!!clipboard&&!busy)
     bar.hidden=busy||rows.length<2
     if(bar.hidden)return
     count.textContent='已选 '+rows.length+' 步'
-    buttons.paste.disabled=!clipboard.length
+    buttons.paste.disabled=!clipboard
     buttons.ungroup.hidden=!rows.some(r=>r.node.kind==='group')
     buttons.up.disabled=!rows.some(r=>r.index>0&&!selected.has(r.list[r.index-1]))
     buttons.down.disabled=!rows.some(r=>r.index+1<r.list.length&&!selected.has(r.list[r.index+1]))
@@ -82,7 +84,74 @@ export function batchEditor({uuid,change,render,extract,isLoop}){
     if(focus)cards.get(focus)?.card.scrollIntoView({block:'nearest'})
   }
   function paste(source,list,index){
-    if(!source.length)return
+    if(!source)return
+    const destination={...links,item,list,index}
+    const plan=choices=>resolveClipboard(source,destination,choices)
+    let result
+    try{result=plan()}catch(error){return notify(error.message)}
+    if(result.nodes)return insert(result.nodes,list,index)
+    const before=JSON.stringify(item.steps),error=h('p','ma-warning'),fields=h('div','ma-body')
+    const original=h('textarea')
+    original.readOnly=true
+    original.ariaLabel='原始步骤'
+    original.rows=7
+    original.value=JSON.stringify(source.nodes,null,2)
+    const cancel=button('paste-cancel','取消',()=>d.close())
+    const confirm=button('paste-confirm','确认粘贴',submit)
+    confirm.className='primary'
+    const d=dialog('核对粘贴引用',h('div','ma-preview',
+      h('strong','','粘贴到「'+item.name+'」 · 第 '+(index+1)+' 步'),
+      fields,error,h('div','ma-body',h('details','',h('summary','','查看原始步骤，取消后仍保留在工作台剪贴板'),original)),
+      h('div','ma-buttons',cancel,confirm)))
+    let choices=new Map()
+    const controls=new Map()
+    function show(){
+      controls.clear()
+      error.textContent=result.errors.join(' ')
+      fields.replaceChildren()
+      for(const {key,text,options} of result.questions){
+        const choice=h('select')
+        choice.dataset.role='paste-binding'
+        choice.add(new Option(options.length?'请选择…':'没有可用目标，请先恢复原宏',''))
+        for(const [value,label] of options)choice.add(new Option(label,value))
+        choice.value=choices.get(key)??''
+        controls.set(key,choice)
+        fields.append(h('label','ma-card',text,choice))
+      }
+      confirm.disabled=result.questions.some(q=>!q.options.length)
+    }
+    function submit(){
+      if(busy||item!==destination.item||clipboard!==source||JSON.stringify(item.steps)!==before){
+        error.textContent='粘贴位置已改变，请取消后重新粘贴。'
+        return
+      }
+      try{
+        if(plan(choices).stamp!==result.stamp){
+          choices.clear()
+          result=plan()
+          show()
+          error.textContent='目标定义已变化，请重新核对。'
+          return
+        }
+        const selected=new Map()
+        for(const [key,select] of controls){
+          if(!select.value){
+            error.textContent='请为每一项选择目标。'
+            return select.focus()
+          }
+          selected.set(key,select.value)
+        }
+        result=plan(selected)
+        choices=selected
+        if(!result.nodes)return show()
+      }catch(e){error.textContent=e.message;return}
+      d.close()
+      insert(result.nodes,list,index)
+    }
+    show()
+    cancel.focus()
+  }
+  function insert(source,list,index){
     const copies=copySteps(source,uuid)
     const warnings=pasteWarnings(item,list,index,copies,{isLoop})
     list.splice(index,0,...copies)
@@ -138,7 +207,8 @@ export function batchEditor({uuid,change,render,extract,isLoop}){
     if(name==='copy'||name==='cut'){
       // The in-memory clipboard is independent of the source and never
       // publishes macro parameters or file paths to other applications.
-      clipboard=structuredClone(nodes)
+      try{clipboard=snapshotClipboard(nodes,item,links)}
+      catch(error){return notify('步骤未移除。'+error.message)}
       if(name==='copy'){
         paint()
         notify('已复制 '+nodes.length+' 步，可在其他宏中按 Ctrl+V 粘贴。')
@@ -164,19 +234,12 @@ export function batchEditor({uuid,change,render,extract,isLoop}){
     const children=ungroupSteps(rows,uuid)
     finish(children,children[0])
   }
-  function key(e){
-    if(!item||busy||e.defaultPrevented||e.altKey||e.isComposing||
-       e.target.isContentEditable||e.target.closest?.('input,textarea,select,#journal,[role=dialog]'))return false
-    const mod=e.ctrlKey||e.metaKey
-    const name=mod&&e.key.toLowerCase()==='g'?(e.shiftKey?'ungroup':'group'):
-      mod&&!e.shiftKey?({a:'all',c:'copy',x:'cut',v:'paste'})[e.key.toLowerCase()]:
-      e.key==='Escape'?'clear':!mod&&e.key==='Delete'?'delete':null
-    if(!name||name==='paste'&&!clipboard.length)return false
-    if(name!=='all'&&name!=='paste'&&!entries().length)return false
+  function canRun(name){
+    if(!item||busy)return false
+    if(name==='paste')return !!clipboard
+    if(name==='all')return true
     if(['copy','cut'].includes(name)&&!window.getSelection().isCollapsed)return false
-    e.preventDefault()
-    if(!e.repeat||name==='paste')run(name)
-    return true
+    return !!entries().length
   }
   function register(node,card,head,seq,grip){
     cards.set(node,{card,seq})
@@ -235,6 +298,6 @@ export function batchEditor({uuid,change,render,extract,isLoop}){
     b.onclick=()=>{if(item&&!busy&&b.isConnected)paste(clipboard,list,list.length)}
     return b
   }
-  return {bind,state,key,clear,register,dropTarget,appendButton,ungroup,
+  return {bind,state,run,canRun,clear,register,dropTarget,appendButton,ungroup,
     selected:()=>new Set(entries().map(r=>r.node))}
 }

@@ -27,12 +27,14 @@ export function libraryFinder({role,items,label,reveal,clear,replace}){
     clear()
     selected?.removeAttribute('aria-current')
     selected=null
+    controls.updateSelection()
   }
   function jump(button){
     if(timer){
       render()
       const {ownerId,stepId}=button.dataset
-      button=results.querySelector('[data-owner-id="'+CSS.escape(ownerId)+'"][data-step-id="'+CSS.escape(stepId)+'"]')
+      const step=stepId===undefined?':not([data-step-id])':'[data-step-id="'+CSS.escape(stepId)+'"]'
+      button=results.querySelector('[data-owner-id="'+CSS.escape(ownerId)+'"]'+step)
     }
     if(!button)return
     const {ownerId,stepId}=button.dataset
@@ -49,16 +51,18 @@ export function libraryFinder({role,items,label,reveal,clear,replace}){
         index=selected=undefined
         results.replaceChildren()
       }else button.scrollIntoView({block:'nearest'})
+      controls.updateSelection()
     }finally{jumping=false}
   }
-  function result(owner,row,term){
+  function result(owner,row,term,kind='step'){
     const title=row.usage?h('span','',row.title):excerpt(row.title,term)
     const text=h('span','ml-hit-text',title)
     if(row.usage)text.append(h('span','',row.usage))
     else if(!row.title.toLowerCase().includes(term))text.append(excerpt(row.text,term))
     const button=h('button','ml-hit',h('small','',row.order),text)
     if(row.disabled)button.append(h('small','','已禁用'))
-    Object.assign(button.dataset,{role:'library-hit',ownerId:owner.id,stepId:row.id})
+    Object.assign(button.dataset,{role:'library-hit',ownerId:owner.id,hitKind:kind})
+    if(row.id!==undefined)button.dataset.stepId=row.id
     button.onclick=()=>jump(button)
     button.title=row.order+' · '+row.title
     return button
@@ -73,22 +77,32 @@ export function libraryFinder({role,items,label,reveal,clear,replace}){
     const term=field.value.trim().toLowerCase()
     if(!references&&!term){
       index=undefined
-      results.append(h('p','','输入动作、参数、变量或备注'))
+      results.append(h('p','','输入宏名、文件夹名、步骤、变量或备注'))
       return
     }
     if(!references)index??=libraryIndex(items(),label)
     const groups=references?references():index(term)
-    let macros=0,total=0
+    let folderCount=0,macros=0,total=0
     const content=document.createDocumentFragment()
-    for(const {path,macros:owners} of groups){
+    for(const {path,folders=[],macros:owners} of groups){
       const name=path.join(' / ')||'宏库'
       const heading=h('div','ml-path',icon('folder'),h('span','',name))
       heading.title=name
       content.append(heading)
+      for(const folder of folders){
+        folderCount++
+        total++
+        content.append(result(folder,{order:'文件夹',title:folder.name},term,'folder'))
+      }
       for(const owner of owners){
         macros++
+        if(owner.nameMatch){
+          total++
+          content.append(result(owner,{order:'宏',title:owner.name},term,'macro'))
+        }
+        if(!owner.hits.length)continue
         total+=owner.hits.length
-        const summary=h('summary','',icon('down'),h('span','',owner.name),h('small','',owner.hits.length))
+        const summary=h('summary','',icon('down'),h('span','',owner.nameMatch?'宏内匹配':owner.name),h('small','',owner.hits.length))
         summary.title=owner.name
         const section=h('details','',summary)
         section.open=true
@@ -96,8 +110,9 @@ export function libraryFinder({role,items,label,reveal,clear,replace}){
         content.append(section)
       }
     }
-    if(total)status.textContent=macros+' 个宏 · '+total+(references?' 处引用':' 个步骤')
-    else content.append(h('p','',references?'没有找到变量引用':'没有匹配的步骤'))
+    if(total)status.textContent=[folderCount&&folderCount+' 个文件夹',macros&&macros+' 个宏',
+      total+(references?' 处引用':' 处匹配')].filter(Boolean).join(' · ')
+    else content.append(h('p','',references?'没有找到变量引用':'没有匹配的结果'))
     results.append(content)
   }
   function schedule(){
@@ -159,32 +174,14 @@ export function libraryFinder({role,items,label,reveal,clear,replace}){
     if(hide)openSide(false)
     else dismissOverlay()
   }
-  function key(e){
-    if(e.defaultPrevented||e.isComposing)return false
-    const key=e.key.toLowerCase()
-    if((e.ctrlKey||e.metaKey)&&e.shiftKey&&!e.altKey&&(key==='f'||key==='h')){
-      e.preventDefault()
-      open(key==='h')
-      return true
-    }
-    if(!visible()||(!panel.contains(e.target)&&e.target!==tab))return false
-    if(e.key==='Escape'){
-      e.preventDefault()
-      close()
-      return true
-    }
-    if(e.target===field&&e.key==='Enter'){
-      e.preventDefault()
-      if(timer)render()
-      jump(results.querySelector('details[open] .ml-hit'))
-      return true
-    }
-    return false
+  function jumpFirst(){
+    if(timer)render()
+    jump(results.querySelector(':scope > .ml-hit, details[open] .ml-hit'))
   }
   field.oninput=schedule
   tab.addEventListener('click',focus)
   role('library-find-close').onclick=close
   side.addEventListener('panelchange',update)
   side.addEventListener('layoutchange',update)
-  return {key,invalidate,unmark,showReferences}
+  return {open,close,jumpFirst,invalidate,unmark,showReferences}
 }

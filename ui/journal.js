@@ -90,7 +90,7 @@ function display(key,value){
   return String(value)
 }
 
-export function initJournal({macros,reveal}){
+export function initJournal({macros,reveal,commands}){
   const toggle=role('journal-toggle')
   const compact=button('compact','工作台日志 (Ctrl+J)',()=>toggle.click(),'journal',true)
   document.querySelector('.top .drag').after(compact)
@@ -221,11 +221,15 @@ export function initJournal({macros,reveal}){
     }finally{if(ticket===stamp)loading=false}
   }
   function reload(){clearTimeout(debounce);load()}
+  let previous
   function show(open){
+    if(open&&panel.hidden)previous=document.activeElement
+    const restore=!open&&panel.contains(document.activeElement)
     panel.hidden=!open
     for(const b of [toggle,compact])b.ariaExpanded=String(open)
     if(open){
       setPause(false)
+      search.focus({preventScroll:true})
       reload()
     }else{
       clearTimeout(debounce)
@@ -235,6 +239,12 @@ export function initJournal({macros,reveal}){
       entries=[]
       file=''
       extra.replaceChildren()
+      if(restore){
+        if(previous?.isConnected)previous.focus({preventScroll:true})
+        if(document.activeElement===document.body||panel.contains(document.activeElement))
+          (toggle.getClientRects().length?toggle:compact).focus({preventScroll:true})
+      }
+      previous=null
     }
     window.dispatchEvent(new Event('resize'))
     schedule(200)
@@ -259,16 +269,8 @@ export function initJournal({macros,reveal}){
   function schedule(ms){clearTimeout(poll);poll=setTimeout(status,ms)}
   source.onchange=level.onchange=reload
   search.oninput=()=>{clearTimeout(debounce);debounce=setTimeout(reload,220)}
-  toggle.onclick=()=>show(panel.hidden)
-  panel.addEventListener('keydown',e=>{
-    if(e.key==='Escape'){e.stopPropagation();show(false)}
-  })
-  document.addEventListener('keydown',e=>{
-    if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='j'&&!document.querySelector('dialog[open]')){
-      e.preventDefault()
-      show(panel.hidden)
-    }
-  })
+  commands.bind('journal.toggle',toggle,()=>show(panel.hidden))
+  commands.bind('journal.close',close,()=>show(false))
   document.addEventListener('visibilitychange',()=>schedule(300))
   schedule(1500)
   return {related,forMacro(id){

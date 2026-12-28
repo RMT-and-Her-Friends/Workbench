@@ -151,7 +151,7 @@ const server = createServer(async (req, res) => {
       assert.deepEqual(names,['get_current_time'])
       assert.ok(!JSON.stringify(messages).includes(questions[0]))
     } else {
-      for (const name of ['calculate', 'read_file', 'list_directory']) assert.ok(names.includes(name), name)
+      assert.deepEqual(names.sort(),['calculate','list_directory','read_file'])
     }
     if (output === pair) {
       assert.equal(body.stream, true)
@@ -221,6 +221,12 @@ async function close() {
 }
 async function enableTools(enabled) {
   if (await app.main.eval(toggle) !== String(enabled)) await click('tool-toggle')
+  if (enabled && await app.main.eval("!!document.querySelector('#tool-menu:popover-open')")) {
+    for (const name of ['calculate','list_directory','read_file']) {
+      await app.main.eval(`document.querySelector('input[data-tool="${name}"]').click(); true`)
+    }
+    await click('tool-done')
+  }
   await wait('tool mode ' + enabled, `${toggle} === '${enabled}'`)
 }
 async function submit(turn) {
@@ -394,22 +400,43 @@ try {
   const stoppedReply = `!document.querySelector('#settings[open]') && !${control('stop')} && !${control('allow-once')} &&
     [...document.querySelectorAll('[data-author="assistant"]')].at(-1)?.querySelector('.status.stopped')?.textContent.includes('连接设置已更改')`
   await click('settings')
+  await click('save-settings')
+  await wait('unchanged settings close without interruption', "!document.querySelector('#settings[open]')")
+  await approval()
+  assert.ok(!disconnected)
+  await click('settings')
   await fill('key', 'local-test-key')
   await click('save-settings')
+  await wait('affected jobs listed before cancellation', `document.querySelector('.ai-review[open]')?.innerText.includes('1 个正在生成的对话、1 个等待确认的对话')`)
+  await app.main.eval("document.querySelector('.ai-review button').click()")
+  await wait('cancel leaves original settings editable', `!!${control('save-settings')}`)
+  await approval()
+  assert.ok(!disconnected)
+  await click('save-settings')
+  await click('confirm-model-change')
   await wait('key change stops pending approval', `${states}.at(-1) === 'stopped' && ${stoppedReply}`)
   await until('key change closes background provider request', () => disconnected)
   await app.main.eval(`[...document.querySelectorAll('.chat-item')].find(el => el.title === ${JSON.stringify(questions[0])}).click(); true`)
   await wait('background reply stopped', stoppedReply)
-  await submit(11)
+  await fill('composer',questions[11])
+  await click('send')
+  await click('resend-tools')
+  await click('include')
+  await approval()
+  await click('settings')
+  await fill('key', 'local-test-key')
+  await click('save-settings')
+  await wait('identical key preserves approval', "!document.querySelector('#settings[open]')")
   await approval()
   await click('settings')
   await fill('model', 'other-model')
   await click('save-settings')
+  await click('confirm-model-change')
   await wait('model change stops pending approval', `${states}.at(-1) === 'stopped' && ${stoppedReply}`)
   await close()
   if (serverError) throw serverError
   assert.equal(count, rounds.length)
-  console.log('PASS saving model settings cancels all old chats, disconnects the provider and revokes chat grants')
+  console.log('PASS unchanged saves and cancelled changes preserve jobs, confirmed changes stop old chats and revoke grants')
 } catch (error) {
   if (app) console.error('Tool states:', await app.main.eval(states).catch(() => []))
   throw serverError ?? error

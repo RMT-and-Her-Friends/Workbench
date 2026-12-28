@@ -76,14 +76,22 @@ export function remap(args,names,where){
   return Object.fromEntries(keys.map(k=>[names.get(k)??k,args[k]]))
 }
 
-function changedInputs(before,after,names){
-  const changes=new Map()
+function changedInputs(before,after,edits){
+  const names=new Map(),changes=new Map(),added=new Set(),removed=new Set()
   const next=new Map(after.map(p=>[p.name,p]))
+  const byId=new Map(after.filter(p=>p.id).map(p=>[p.id,p]))
   for(const old of before){
-    const name=names.get(old.name)??old.name
-    const input=next.get(name)
-    next.delete(name)
-    if(!input)changes.set(old.name,'删除「'+old.name+'」')
+    // Only legacy definitions have to rely on the dialog's row names.
+    const input=old.id?byId.get(old.id):next.get(edits?.get(old.name)??old.name)
+    const name=input?.name
+    if(input){
+      next.delete(name)
+      if(name!==old.name)names.set(old.name,name)
+    }
+    if(!input){
+      removed.add(old.name)
+      changes.set(old.name,'删除「'+old.name+'」')
+    }
     else if(input.type!==old.type)changes.set(old.name,'更改「'+name+'」的类型')
     else if(old.type==='choice'&&old.options.some(v=>!input.options.includes(v)))
       changes.set(old.name,'移除「'+name+'」的选项')
@@ -91,9 +99,11 @@ function changedInputs(before,after,names){
       changes.set(old.name,'「'+name+'」改为必填且无默认值')
   }
   for(const input of next.values()){
-    if(input.required&&!Object.hasOwn(input,'default'))changes.set(input.name,'新增必填参数「'+input.name+'」')
+    if(input.id)added.add(input.name)
+    if(removed.has(input.name))changes.set(input.name,'「'+input.name+'」已删除后同名重建')
+    else if(input.required&&!Object.hasOwn(input,'default'))changes.set(input.name,'新增必填参数「'+input.name+'」')
   }
-  return changes
+  return {names,changes,added,removed}
 }
 
 // Arguments belong to the caller, inline bodies to a different frame.
@@ -120,12 +130,20 @@ function inputBindings(steps,binding){
 // Build a reversible set of edits. Never replace a running macro or its nodes.
 // Only the source macro owns the 参数.* namespace. A caller's values belong
 // to that caller, even if both macros happen to use identical input names.
-export function planEdit({item,action,names,calls,path,triggerName}){
-  const changes=changedInputs(item.action?.inputs??[],action.inputs,names)
+export function planEdit({item,action,names:edits,calls,path,triggerName}){
+  const {names,changes,added,removed}=changedInputs(item.action?.inputs??[],action.inputs,edits)
   const destinations=new Set(names.values()),warnings=new Set(changes.values())
   const locations=new Set(),patches=[],affected=new Set()
   function patch(obj,key,value){
     if(value!==obj[key])patches.push({obj,key,value,old:obj[key],exists:Object.hasOwn(obj,key)})
+  }
+  function capture(name,where,argument=false){
+    if(!added.has(name)||!item.action)return
+    if(removed.has(name)||argument)
+      throw new Error(where+' 的「'+name+'」会绑定到新参数。请先移除旧引用或为新参数换名，原值已保留。')
+    if(changes.has(name))return
+    warnings.add('保存将把已有的「'+name+'」绑定到新参数')
+    locations.add(where)
   }
   function binding(value,obj,key,where,source){
     if(source==='result'||typeof value!=='string')return
@@ -133,7 +151,7 @@ export function planEdit({item,action,names,calls,path,triggerName}){
     if(parts[0]!=='参数')return
     if(parts.length===1){
       // A copy or return exposes field names even when a swap preserves the key set.
-      if(names.size)warnings.add('此处使用整个「参数」对象，改名后请检查后续步骤和调用方读取的字段')
+      if(names.size||added.size)warnings.add('此处使用整个「参数」对象，修改后请检查后续步骤和调用方读取的字段')
       locations.add(where)
       return
     }
@@ -143,21 +161,29 @@ export function planEdit({item,action,names,calls,path,triggerName}){
       parts[1]=names.get(parts[1])
       patch(obj,key,parts.join('.'))
     }else if(destinations.has(parts[1])){
+      if(removed.has(parts[1]))throw new Error(where+' 仍在读取已删除的「'+parts[1]+'」，请先调整引用。')
       // A formerly missing name can become present even in unary tests.
       // A swap has a source for both names and takes the migration path above.
       warnings.add('已有引用「参数.'+parts[1]+'」可能改为读取新参数，影响判断或返回值')
       locations.add(where)
-    }
+    }else capture(parts[1],where)
   }
-  if(names.size||changes.size){
+  const migrated=names.size||changes.size||added.size
+  if(migrated){
     const source=inputBindings(item.steps,binding)
     if(action.output&&(action.output===item.action?.output||action.output==='参数'))
       binding(action.output,action,'output','当前宏 · 返回值',source)
     for(const p of action.presets??[]){
       if([...changes.keys()].some(k=>Object.hasOwn(p.args,names.get(k)??k)))locations.add('预设 · '+p.name)
+      const before=item.action?.presets?.find(old=>p.id?old.id===p.id:old.name===p.name)
+      if(before)for(const key of Object.keys(p.args)){
+        if(JSON.stringify(p.args[key])===JSON.stringify(before.args[key]))capture(key,'预设 · '+p.name,true)
+      }
     }
     function argumentsAt(node,where){
       const rows=node.drafts?.call??[]
+      for(const key of [...Object.keys(node.args??{}),...Object.keys(node.drafts?.action??{}),...rows.map(r=>r.name)])
+        if(!names.has(key))capture(key,where,true)
       checkKeys(rows.map(row=>row.name),names,where)
       if(node.args)patch(node,'args',remap(node.args,names,where))
       if(node.drafts?.action)patch(node.drafts,'action',remap(node.drafts.action,names,where))
@@ -178,7 +204,7 @@ export function planEdit({item,action,names,calls,path,triggerName}){
   patch(item,'action',action)
   // A call or source binding may exist only in an undo or redo snapshot.
   // An extra argument at the destination would override the renamed default.
-  const renamedKeys=new Set([...names.keys(),...destinations])
+  const renamedKeys=new Set([...names.keys(),...destinations,...added])
   const migratedOutput=patches.some(p=>p.obj===action&&p.key==='output')
   function staleInput(node,own){
     if(node.kind==='call'&&node.macroId===item.id){
@@ -207,7 +233,7 @@ export function planEdit({item,action,names,calls,path,triggerName}){
   }
   return {
     warnings:[...warnings],locations:[...locations],affected,
-    staleInput:names.size||changes.size?staleInput:undefined,
+    staleInput:migrated?staleInput:undefined,
     apply(){
       for(const p of patches)p.obj[p.key]=p.value
       return ()=>{

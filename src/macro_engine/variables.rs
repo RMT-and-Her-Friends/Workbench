@@ -490,7 +490,47 @@ impl Shared {
             let name = key.as_str().ok_or("导入的共享变量名无效。")?;
             check_name(name)?;
             if state.values.contains_key(name) {
-                return Err("共享变量名称已变化，请重新打开文件核对导入预览。".into());
+                return Err(format!(
+                    "共享变量名称已变化，当前会话已有「{name}」，请先核对后再试。"
+                ));
+            }
+        }
+        save()
+    }
+
+    pub(crate) fn restore_versions(&self, keys: &Value) -> Result<Value, String> {
+        let state = self.state.lock().map_err(|_| BUSY)?;
+        let mut versions = Map::new();
+        for key in keys.as_array().ok_or(BUSY)? {
+            let name = key.as_str().ok_or(BUSY)?;
+            versions.insert(name.into(), json!(state.versions.get(name)));
+        }
+        Ok(Value::Object(versions))
+    }
+
+    // The keys are recomputed by recovery, never selected by the UI.
+    // Keep the session lock through publication, just as for shared rename.
+    pub(crate) fn with_restore_versions<T>(
+        &self,
+        keys: &Value,
+        params: &Value,
+        save: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let names = keys.as_array().ok_or(BUSY)?;
+        if names.is_empty() {
+            return save();
+        }
+        let state = self.state.lock().map_err(|_| BUSY)?;
+        for name in names {
+            let name = name.as_str().ok_or(BUSY)?;
+            let version = state.versions.get(name);
+            if params["sharedVersions"].get(name) != Some(&json!(version)) {
+                return Err(format!("共享变量「{name}」已变化，请重新核对恢复范围。"));
+            }
+            if params["sharedMapping"][name] == "" && version.is_some() {
+                return Err(format!(
+                    "当前会话已有共享变量「{name}」，请先核对后再找回原定义。"
+                ));
             }
         }
         save()

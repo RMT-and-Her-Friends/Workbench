@@ -5,9 +5,12 @@ import {editorState,triggerGate} from './editor-state.js'
 import {sessionButton} from '../session-view.js'
 import {initJournal} from '../journal.js'
 import {role,find,detail,confirmAction,notify,tool} from '../ai/controls.js'
+import {policyLibrary} from '../ai/tools.js'
+import {scoped} from '../ai/source-policy.js'
 import {editor,button,dialog,setCatalog,validate,replacementIssue,macroTools,bindingTools,contributions,callSnapshot,findStep,stepTitle,describe,branches} from './steps.js'
 import {assist} from './assist.js'
 import {launcherPanel} from './launcher.js'
+import {macroLabels} from './launcher-model.js'
 import {openTimeline} from './timeline.js'
 import {stepFinder} from './step-find.js'
 import {libraryFinder} from './library-find.js'
@@ -24,8 +27,9 @@ import {runArgs,actionIssue,definitionIssue} from './action.js'
 import {actionLibrary} from './action-library.js'
 import {stepHistory} from './history.js'
 import {definitionMigration} from './definition-migration.js'
-import {showVersions} from './versions.js'
-import {hasExecutable} from './action-links.js'
+import {pluginImpact} from './plugin-impact.js'
+import {restoredItems,showVersions} from './versions.js'
+import {hasExecutable,macroToolSteps} from './action-links.js'
 import {taskPanel} from './tasks.js'
 import {recordMacro,discardRecording} from './record.js'
 import {side,openSide,sideContext,selectPanel,revealGroup,dismissOverlay} from '../views/sidebars.js'
@@ -71,9 +75,18 @@ const background=new Map()
 const allJobs=()=>[...jobs.values(),...background.values()]
 const byId=id=>jobs.get(id)||background.get(id)
 const logLimit=256
+let sharedIds={}
+function getBindings(){return {shared:sharedIds,revision:state.revision}}
+function assignInputs(item){
+  for(const input of item.action?.inputs??[])input.id=uuid()
+  for(const preset of item.action?.presets??[])preset.id=uuid()
+}
 const state=editorState({
-  request,uuid:()=>uuid(),library:()=>library,onChange:saveState,report:notify,
-  onSaved:result=>applyMonitoring(result.triggers)
+  request,uuid:()=>uuid(),library:()=>library,getBindings,onChange:saveState,report:notify,
+  onSaved:result=>{
+    sharedIds=result.sharedIds??{}
+    applyMonitoring(result.triggers)
+  }
 })
 const {persist,stage}=state
 const upgrade='当前宿主不支持自动运行，请升级工作台主程序。'
@@ -184,13 +197,17 @@ async function setPaused(paused){
   try{applyMonitoring(await request('macro.pauseTriggers',{paused}))}
   catch(error){notify(detail(error))}
 }
-const blockingDialogs='#macro-pop[open],#macro-triggers[open],#macro-record[open],#macro-timeline[open],#macro-action[open],#macro-run-args[open],#action[open] [data-role^="macro-"]'
-function triggersBlocked(){
-  return !!(isClosing()||linkedSave||!state.saved||picker||find(blockingDialogs))
+const blockingDialogs='#macro-pop[open],#macro-record[open],#macro-timeline[open],#macro-action[open],#macro-run-args[open],#action[open] [data-role^="macro-"]'
+function triggerBlock(){
+  if(isClosing()||linkedSave||!state.saved||picker||find(blockingDialogs))return {blocked:true}
+  // The trigger draft belongs to the dialog, even if the sidebar selection changes.
+  const dialog=find('#macro-triggers[open]')
+  return dialog?{blocked:true,macroId:dialog.dataset.triggerOwner}:{blocked:false}
 }
 function syncTriggerGate(){
   if(!library||!catalogReady)return
-  gate(state.revision,triggersBlocked())
+  const {blocked,macroId}=triggerBlock()
+  gate(state.revision,blocked,macroId)
 }
 let confirming=false
 function saveState(){
@@ -201,7 +218,7 @@ function saveState(){
     if(!linkedSave&&!isClosing())document.body.inert=confirming
   }
   const b=role('macro-save')
-  b.lastChild.textContent=state.writing?'保存中':state.conflict?'复制草稿':state.unknown?'核对保存':state.saved?'已保存':state.error?'重试保存':'保存'
+  b.lastChild.textContent=state.writing?'保存中':state.conflict?'处理冲突':state.unknown?'核对保存':state.saved?'已保存':state.error?'重试保存':'保存'
   b.title=state.saved?'保存宏库 (Ctrl+S)':state.error||'保存宏库 (Ctrl+S)'
   b.classList.toggle('mc-failed',!!state.error&&!state.saved)
   b.disabled=(!library&&!state.unknown)||state.writing||state.saved
@@ -211,11 +228,45 @@ function saveDraft(){
   if(!state.conflict)return persist()
   const text=h('textarea')
   text.readOnly=true
-  text.rows=12
+  text.rows=6
   text.value=JSON.stringify(library)
   text.ariaLabel='当前宏库草稿'
-  dialog('保留当前宏库草稿',h('p','',state.error+' 以下是整库 JSON，可能包含私人信息，请复制到安全的本地文件。'),text)
-  text.select()
+  const message=h('p','ma-warning')
+  message.role='alert'
+  const retry=state.external?button('macro-retry-original','核对原版并保存',async()=>{
+    if(await persist())d.close()
+    else message.textContent=state.external?'磁盘文件仍与原版不同或无法核对。请先备份草稿并重载。':state.error
+  }):null
+  const reload=button('macro-reload','备份草稿并重载',async()=>{
+    if(jobs.size||background.size||picker){
+      message.textContent='请等宏和异步任务结束后再重载。'
+      return
+    }
+    d.close()
+    try{
+      await state.recover(next=>{
+        history.clear()
+        library=next
+        globalFind.invalidate()
+        edit.batch.clear()
+        edit.sidebar.dismiss()
+        select(parent(active?.id)||library.items[0],true)
+      })
+      notify('已重载磁盘版本。本地草稿可从「历史版本与回收站」的「冲突草稿」找回。')
+    }catch(error){
+      if(state.conflict&&!isClosing()){
+        message.textContent=detail(error)
+        d.showModal()
+      }else notify(detail(error))
+    }
+  },'refresh')
+  reload.className='primary'
+  const d=dialog('处理宏库保存冲突',h('div','ma-preview',
+    h('p','',state.external?'磁盘上的宏库已变更，自动保存已暂停。':state.error),
+    h('p','','重载前会将当前整库备份到 macros/versions，可从「历史版本与回收站」的「冲突草稿」找回。重载不会写入磁盘上的宏库，已启用的触发器将按磁盘版本生效。'),
+    retry?h('p','','如果磁盘已恢复到编辑前的原版，可核对后继续保存本地修改。'):null,
+    h('details','',h('summary','','手动复制整库 JSON（可能含私人信息）'),text),
+    message,h('div','ma-buttons',retry,reload)))
 }
 function changed(item=active,keepRecord=false,stepsOnly=false){
   if(!library)return
@@ -289,11 +340,34 @@ function saveLinked(change,direction){
     })
   })
 }
-function checkTools(){
+export function reviewPlugin(plugin,chatJobs){
+  if(!library||!catalogReady)return null
+  const labels=libraryLabels()
+  const {rows,affected,issues,changes}=pluginImpact(library.items,plugin,bindingTools())
+  const macros=rows.map(({item,refs,via,triggers})=>({
+    name:labels.get(item.id),
+    refs:refs.map(r=>'步骤 '+r.order+' · '+r.tool+(r.inactive?'（已禁用）':'')),
+    via:via.map(id=>labels.get(id)),
+    triggers:triggers.map(t=>describeTrigger(t)+' · '+(!t.enabled?'未启用':monitoring.paused?'全部暂停':
+      monitoring.expired?.includes(t.id)?'已过期':monitoring.errors[t.id]?'有错误':'已启用'))
+  }))
+  const running=[]
+  for(const job of allJobs()){
+    const id=job.item?.id||job.macroId?.split(':')[0]
+    if(job.pick||!(job.plugins?.has(plugin)??affected.has(id)))continue
+    running.push((job.parentId?'子任务':'宏')+' · '+(labels.get(id)||job.name)+' · '+job.id)
+  }
+  for(const job of chatJobs.values()){
+    if(job.plugins.has(plugin))running.push('对话已选择相关工具 · '+job.chat.title+' · '+job.id)
+  }
+  const format=({item,where,node,reason})=>[labels.get(item.id),where,node.rawName,reason].filter(Boolean).join(' · ')
+  return {macros,running,issues:issues.map(format),changes:changes.map(format)}
+}
+export function checkTools(plugin){
   if(!library||!catalogReady||linkedSave)return
   find('#tool-menu:popover-open')?.hidePopover()
   const stamp=state.version,catalog=catalogVersion,tools=bindingTools()
-  const plan=definitionMigration(library.items,tools)
+  const plan=definitionMigration(library.items,tools,plugin)
   const {changes,issues}=plan
   const owners=new Set(changes.map(c=>c.item))
   const stale=()=>stamp!==state.version||catalog!==catalogVersion
@@ -301,12 +375,13 @@ function checkTools(){
   const content=h('div','ma-preview',h('p','',changes.length?
     '可迁移 '+owners.size+' 个宏中的 '+changes.length+' 处旧定义。只更新兼容引用，不改参数、触发器开关或授权。迁移前会保存历史版本，相关步骤的撤销记录将重置。':
     '没有可自动迁移的旧定义。'))
-  const d=dialog('核对宏工具',content)
+  const d=dialog(plugin?'核对宏工具 · '+plugin:'核对宏工具',content)
+  const labels=libraryLabels()
   function section(rows,label,open){
     if(!rows.length)return
     const list=h('div','ma-selection')
     for(const {item,node,step,where,reason} of rows){
-      const line=h('div','',h('bdi','',path(item).join(' / ')+' · '+where+' · '+node.plugin+' / '+node.rawName))
+      const line=h('div','',h('bdi','',labels.get(item.id)+' · '+where+' · '+node.plugin+' / '+node.rawName))
       if(reason){
         const jump=button('macro-tool-review',reason+' ›',()=>{
           d.close()
@@ -332,7 +407,7 @@ function checkTools(){
       if(stale())throw new Error(obsolete)
       if(jobs.size||background.size||picker)throw new Error('请等宏和异步任务停止后再迁移。')
       const draft=structuredClone(library)
-      definitionMigration(draft.items,tools).apply()
+      definitionMigration(draft.items,tools,plugin).apply()
       await stage('macro.put',{library:draft,checkpoint:'bulk'},()=>{
         plan.apply()
         for(const item of owners){
@@ -353,7 +428,7 @@ function removeItem(item){
     const draft={...library,items:library.items.filter(i=>i!==item)}
     await stage('macro.put',{library:draft,checkpoint:'delete'},()=>{
       library=draft
-      history.forget(item)
+      history.remove(item)
       globalFind.invalidate()
       select(active===item?parent(item.parent)||library.items[0]:active)
     })
@@ -365,20 +440,23 @@ function restoreVersion(params){
     await stage('macro.restore',params,result=>{
       if(result.item){
         const current=new Map(library.items.map((m,index)=>[m.id,index]))
+        history.applyRestore(library.items,restoredItems(result,current))
         for(const item of [result.item,...result.also]){
           const i=current.get(item.id)
           if(i===undefined)library.items.push(item)
-          else if(item===result.item){
-            history.forget(library.items[i])
+          else if(item===result.item&&!result.unchanged){
             records.delete(library.items[i])
             library.items[i]=item
-          }else library.items[i].triggers=item.triggers
+          }else if(item!==result.item)library.items[i].triggers=item.triggers
         }
-      }else library=result.library
+      }else{
+        history.clear()
+        library=result.library
+      }
       globalFind.invalidate()
       edit.batch.clear()
       edit.sidebar.dismiss()
-      select(result.item||parent(active?.id)||library.items[0],true)
+      select(parent(result.item?.id??active?.id)||library.items[0],true)
       notify(result.preserved?'已恢复。原文件保留在 macros/'+result.preserved:'已恢复，找回的触发器已停用。')
     })
   }).catch(error=>notify(error.detail||error.message))
@@ -432,41 +510,34 @@ export function leaveMacros(){
   tree.querySelector('[aria-current]')?.removeAttribute('aria-current')
   find('.chat-item.active')?.setAttribute('aria-current','true')
 }
-export function macroKeys(e){
-  if(linkedSave||state.confirming)return true
-  if(find('dialog[open]'))return false
-  if((e.ctrlKey||e.metaKey)&&e.shiftKey&&!e.altKey&&e.key.toLowerCase()==='l'){
-    e.preventDefault()
-    if(!e.repeat&&library)launcher.toggle()
-    return true
-  }
-  if(globalFind.key(e))return true
-  if(!visible())return false
-  const current=running()
-  if(active?.kind==='macro'&&finder.key(e,!!current)){
+export function macroCommandState(){
+  return {running:!!running(),finding:finder.visible(),selecting:edit.batch.canRun('clear')}
+}
+
+function registerEditorCommands(commands){
+  const editing=()=>visible()&&active?.kind==='macro'
+  const search=replace=>{
+    finder.open(replace)
     globalFind.unmark()
-    return true
   }
-  // Focus in search results must not send editing shortcuts to selected steps.
-  if(e.target.closest?.('#ms-library-find'))return false
-  if(e.key==='Escape'&&current){
-    stop(current)
-    return true
-  }
-  if(e.key==='Escape'&&(dismissOverlay()||edit.sidebar.dismiss()))return true
-  if(!current&&active?.kind==='macro'&&edit.batch.key(e))return true
-  if(e.ctrlKey||e.metaKey){
-    const key=e.key.toLowerCase()
-    if(!e.altKey&&(key==='z'||key==='y')&&active?.kind==='macro'&&!current){
-      if(e.defaultPrevented||e.target.isContentEditable||e.target.closest?.('input,textarea,select'))return false
-      e.preventDefault()
-      travel(key==='z'&&!e.shiftKey?'undo':'redo')
-      return true
-    }
-    if(e.key.toLowerCase()==='s'){e.preventDefault();saveDraft();return true}
-    if(e.key==='Enter'){e.preventDefault();role('macro-run').click();return true}
-  }
-  return e.key==='Escape'
+  commands.register('library.find',()=>globalFind.open())
+  commands.register('library.replace',()=>globalFind.open(true))
+  commands.register('library.close',globalFind.close)
+  commands.register('library.jump',globalFind.jumpFirst)
+  commands.register('library.replaceOne',()=>role('library-replace-one').click())
+  commands.register('steps.find',()=>search(false),editing)
+  commands.register('steps.replace',()=>search(true),editing)
+  commands.register('steps.close',()=>finder.close(true))
+  commands.register('steps.replaceOne',()=>role('step-replace-one').click())
+  for(const direction of ['prev','next'])commands.register('steps.'+direction,()=>{
+    role('step-find-'+direction).click()
+    globalFind.unmark()
+  })
+  commands.register('actions.insert',edit.sidebar.insertFirst,editing)
+  commands.register('actions.leave',edit.sidebar.leaveSearch)
+  commands.register('actions.cancel',edit.sidebar.dismiss)
+  for(const name of ['all','copy','cut','paste','group','ungroup','clear','delete'])
+    commands.register('batch.'+name,()=>edit.batch.run(name),()=>editing()&&edit.batch.canRun(name))
 }
 function actions(){
   const run=running()
@@ -483,7 +554,8 @@ function actions(){
   }
   for(const b of steps.querySelectorAll('[data-role=macro-breakpoint]'))b.disabled=busy
   find('.mc-title').inert=busy
-  for(const name of ['macro-new','macro-folder','macro-import','macro-launcher'])role(name).disabled=!library
+  for(const name of ['macro-new','macro-folder','macro-import','macro-launcher','home-macro-new'])role(name).disabled=!library
+  role('home-launcher').hidden=!library?.items.some(item=>item.kind==='macro')
   role('macro-export-all').disabled=!library?.items.length
   role('macro-run').hidden=role('macro-debug').hidden=busy||!current
   role('macro-record').hidden=busy||!current||!navigator.platform.startsWith('Win')
@@ -522,6 +594,8 @@ async function loadLibrary(){
   actions()
   try{
     const loaded=await request('macro.open')
+    if(loaded.referenceVersion!==2)throw new Error('请升级工作台主程序后再编辑宏库。')
+    sharedIds=loaded.sharedIds??{}
     library=loaded.library
     if(loaded.recoverable)notify('未找到当前宏库，可从「历史版本与回收站」找回。')
     state.open(loaded.revision)
@@ -531,7 +605,10 @@ async function loadLibrary(){
     readyForStartup()
   }catch(error){
     tree.replaceChildren(h('p','',detail(error)),button('','重新读取',loadLibrary,'reload'))
-  }finally{role('macro-versions').disabled=false}
+  }finally{
+    policyLibrary(()=>library?.items)
+    role('macro-versions').disabled=false
+  }
 }
 
 function parent(id){return library.items.find(i=>i.id===id)}
@@ -540,11 +617,13 @@ function path(item,lookup=parent){
   for(let cur=item;cur;cur=lookup(cur.parent))names.unshift(cur.name)
   return names
 }
+function libraryLabels(){
+  const index=new Map(library.items.map(m=>[m.id,m]))
+  return macroLabels(library.items,m=>path(m,id=>index.get(id)).join(' / '))
+}
 function callTargets(item){
-  const index=new Map(library.items.map(m=>[m.id,m])),targets=new Map()
-  for(const m of library.items){
-    if(m.kind==='macro'&&m!==item)targets.set(m.id,path(m,id=>index.get(id)).join(' / '))
-  }
+  const targets=libraryLabels()
+  targets.delete(item.id)
   return targets
 }
 const siblings=id=>library.items.filter(i=>(i.parent??null)===id)
@@ -557,8 +636,10 @@ function select(item,open=false){
     find('.chat-item[aria-current]')?.removeAttribute('aria-current')
   }
   if(visible())sideContext(item?.kind==='macro'?'macro':'folder')
+  for(let p=parent(item?.parent);p;p=parent(p.parent))folded.delete(p.id)
   if(open&&item===active){
     libraryTree()
+    tree.querySelector('[aria-current=true]')?.scrollIntoView({block:'nearest'})
     liveButton()
     if(running()?.debug){
       inspect(running())
@@ -570,7 +651,6 @@ function select(item,open=false){
   if(picker&&picker.item===active)stop(picker)
   active=item
   if(visible()&&item?.kind==='macro')selectPanel('ms-actions')
-  for(let p=parent(item?.parent);p;p=parent(p.parent))folded.delete(p.id)
   edit.reset()
   render()
   if(!paused(running()))canvas.scrollTop=0
@@ -1154,6 +1234,8 @@ function startedTask(data){
   let resolve
   const done=new Promise(r=>resolve=r)
   const job={...data,traceId:byId(data.parentId)?.traceId||data.parentId,started:true,done,resolve}
+  const owner=library&&parent(data.macroId?.split(':')[0])
+  if(owner?.kind==='macro')job.plugins=runPlugins(owner)
   background.set(job.id,job)
   refreshJobs(job)
   if(isClosing())stop(job)
@@ -1178,6 +1260,9 @@ async function checkStart(job){
     }
   }
 }
+function runPlugins(item){
+  return new Set(macroToolSteps(item.steps,library.items).map(node=>node.plugin))
+}
 function registerRun({id,item,pick,trigger,debug}){
   let resolve
   const done=new Promise(r=>resolve=r)
@@ -1189,6 +1274,7 @@ function registerRun({id,item,pick,trigger,debug}){
   }
   if(trigger){
     job.started=true
+    job.plugins=runPlugins(item)
     job.children=callSnapshot(item,parent,callTargets(item))
   }
   jobs.set(id,job)
@@ -1205,13 +1291,15 @@ function startedRun({id,macroId,triggerId,revision}){
   const trigger=enabled(item).find(t=>t.id===triggerId)
   // A start can cross a gate change in transit. Do not bind its prompts or
   // execution markers to a newer draft, or replace an active manual run.
-  if(!trigger||running(item)||revision!==state.revision||triggersBlocked()){
+  const block=triggerBlock()
+  const blocked=block.blocked&&(!block.macroId||block.macroId===macroId)
+  if(!trigger||running(item)||revision!==state.revision||blocked){
     request('macro.stop',{id}).catch(error=>notify(detail(error)))
     return
   }
   registerRun({id,item,trigger:{id:triggerId,label:describeTrigger(trigger)}})
 }
-function start(pick=false,item=active,debug=false,args){
+function start(pick=false,item=active,debug=false,args,bindings){
   const current=running(item)
   if(isClosing()||(current&&!(pick&&current.repair&&!current.stopping))||(pick&&picker))return
   const job=registerRun({id:uuid(),item,pick,debug})
@@ -1223,12 +1311,13 @@ function start(pick=false,item=active,debug=false,args){
     if(!pick){
       if(!await persist())return complete(job,state.error)
       if(job.stopping)return complete(job,null,true)
+      job.plugins=runPlugins(item)
       job.children=callSnapshot(item,parent,callTargets(item))
     }
     job.started=true
     refreshJobs(job)
     if(pick)await request('macro.'+pick.key,{id:job.id,title:pick.title,target:pick.target,runId:current?.id})
-    else await request('macro.run',{id:job.id,revision:state.revision,macroId:item?.id,args,debug:debug||undefined,repair:true})
+    else await request('macro.run',{id:job.id,revision:state.revision,macroId:item?.id,args,...bindings,debug:debug||undefined,repair:true})
   })().catch(error=>{
     if(!jobs.has(job.id))return
     if(job.started&&['hostTimeout','disconnected'].includes(error.code))return checkStart(job)
@@ -1336,6 +1425,7 @@ function withoutNote(target){
   return location
 }
 export function initMacros(config){
+  const {commands}=config
   uuid=config.uuid
   isClosing=config.isClosing
   new MutationObserver(syncTriggerGate).observe(document.body,{subtree:true,attributes:true,attributeFilter:['open','inert']})
@@ -1396,11 +1486,11 @@ export function initMacros(config){
       render()
     }})
   }
-  role('macro-undo').onclick=()=>travel('undo')
-  role('macro-redo').onclick=()=>travel('redo')
+  commands.bind('macro.undo',role('macro-undo'),()=>travel('undo'))
+  commands.bind('macro.redo',role('macro-redo'),()=>travel('redo'))
   links=variableTools({items:()=>library.items,active:()=>active,path,save:saveLinked,
     showReferences:(name,lookup)=>globalFind.showReferences(name,lookup)})
-  edit=editor({uuid,change:()=>edited(active,false,inputGroup),render,pickers,links,expansions:history.expansions,
+  edit=editor({uuid,getBindings,change:()=>edited(active,false,inputGroup),render,pickers,links,expansions:history.expansions,
     extract:selection=>custom.extract(active,selection),lookupMacro:parent,openMacro:id=>{
     const target=parent(id)
     if(target?.kind==='macro')select(target,true)
@@ -1413,6 +1503,13 @@ export function initMacros(config){
     clear:()=>steps.querySelector('[data-library-current]')?.removeAttribute('data-library-current'),
     reveal(id,nodeId){
       const item=parent(id)
+      if(!item)return false
+      if(nodeId===undefined){
+        finder.close()
+        folded.delete(item.id)
+        select(item,true)
+        return true
+      }
       if(nodeId==='$output'&&item?.action?.output){
         if(running(item)){notify('请先停止该宏再查看返回值设置。');return false}
         select(item,true)
@@ -1441,7 +1538,9 @@ export function initMacros(config){
       return exclusively(async()=>{
         if(expected!==state.revision)throw new Error('宏库已变化，请重新打开文件核对导入预览。')
         const {items,ticket}=await prepare()
-        await stage('macro.importPackage',{items,ticket,sharedNames:plan.sharedNames},()=>{
+        items.forEach(assignInputs)
+        const sharedReuse=(plan.conflicts??[]).filter(c=>c.shared).map(c=>c.name)
+        await stage('macro.importPackage',{items,ticket,sharedNames:plan.sharedNames,sharedReuse},()=>{
           library.items.push(...items)
           globalFind.invalidate()
           select(parent(plan.root.id),true)
@@ -1453,6 +1552,7 @@ export function initMacros(config){
         if(running(item))throw new Error('请等当前宏停止后再操作。')
         // These reversible plans keep references to the live nodes. Snapshot
         // the draft and undo it synchronously, before yielding to the host.
+        if(created)assignInputs(created)
         const undo=apply()
         let draft
         try{draft=structuredClone(library)}finally{undo()}
@@ -1473,7 +1573,8 @@ export function initMacros(config){
       return true
     }
   })
-  journal=initJournal({
+  registerEditorCommands(commands)
+  journal=initJournal({commands,
     macros:()=>library?.items.filter(item=>item.kind==='macro').map(item=>({id:item.id,name:path(item).join(' / ')}))||[],
     reveal(id,nodeId){
       const item=library&&parent(id)
@@ -1490,11 +1591,12 @@ export function initMacros(config){
       return true
     }
   })
-  tasks=taskPanel({allJobs,pause,stop,stopAll,consent,journal:journal.related})
+  tasks=taskPanel({allJobs,pause,stop,stopAll,consent,journal:journal.related,chat:config.chatTasks})
   launcher=launcherPanel({items:()=>library?.items??[],active:()=>active,path,
     record:item=>running(item)||records.get(item),pause,stop,open:item=>select(item,true),
-    run:(item,args)=>run(false,item,args)})
-  role('macro-launcher').onclick=()=>launcher.toggle()
+    run:(item,args,presetId)=>run(false,item,args,presetId)})
+  commands.bind('launcher.toggle',role('macro-launcher'),()=>launcher.toggle())
+  role('home-launcher').onclick=()=>commands.execute('launcher.toggle')
   role('macro-stop-all').onclick=stopAll
   role('macro-pause').onclick=()=>setPaused(true)
   role('macro-resume').onclick=()=>setPaused(false)
@@ -1516,14 +1618,17 @@ export function initMacros(config){
       return true
     }})
   }
-  role('macro-new').onclick=()=>create('macro')
-  role('macro-check-tools').onclick=checkTools
+  role('home-macro-new').onclick=role('macro-new').onclick=()=>create('macro')
+  role('macro-check-tools').onclick=()=>checkTools()
   role('macro-versions').onclick=async()=>{
-    if(!linkedSave&&await persist())showVersions(library,state.revision,restoreVersion)
+    if(state.conflict)return saveDraft()
+    if(!linkedSave&&await persist())showVersions(library,state.revision,restoreVersion,history.restoreImpact)
   }
   role('macro-folder').onclick=()=>create('folder')
-  async function run(debug,item=active,initialArgs){
+  async function run(debug,item=active,initialArgs,presetId){
     if(linkedSave||running(item)||item?.kind!=='macro')return
+    const definition=item.action
+    if(state.external&&!await persist())return
     if(state.unknown||state.conflict)return notify(state.error)
     if(!hasExecutable(item.steps))return notify('请先在「'+item.name+'」中添加并启用可执行的步骤。')
     const error=validate(item.steps,callTargets(item))
@@ -1534,21 +1639,27 @@ export function initMacros(config){
     }
     const issue=definitionIssue(item.action)
     if(issue)return notify(issue)
+    // Capture the identities seen by the argument editor before any await
+    // can advance the saved revision. The host verifies them after flush.
+    const inputIds=Object.fromEntries((definition?.inputs??[]).map(p=>[p.name,p.id]))
     let args=initialArgs
     if(item.action?.inputs.length&&(args===undefined||actionIssue(item.action,args))){
       if(item!==active||!visible())select(item,true)
       args=await runArgs({item,pickers,debug,initialArgs})
       if(args===null||active!==item)return
+      // After filling in a partial preset the arguments belong to the user.
+      presetId=undefined
     }
-    if(!linkedSave&&parent(item.id)===item&&!running(item))start(false,item,debug,args)
+    if(item.action!==definition)return notify('动作定义已变化，请重新核对运行参数。')
+    if(!linkedSave&&parent(item.id)===item&&!running(item))start(false,item,debug,args,{inputIds,presetId})
   }
-  role('macro-run').onclick=()=>run(false)
+  commands.bind('macro.run',role('macro-run'),()=>run(false))
   role('macro-run-pause').onclick=()=>pause(running(),true)
   role('macro-run-resume').onclick=()=>pause(running(),false)
   role('macro-debug').onclick=()=>run(true)
   for(const action of ['pause','continue','step','over'])role('macro-debug-'+action).onclick=()=>debugControl(action)
-  role('macro-save').onclick=saveDraft
-  role('macro-stop').onclick=()=>stop(running())
+  commands.bind('macro.save',role('macro-save'),saveDraft)
+  commands.bind('macro.stop',role('macro-stop'),()=>stop(running()))
   status.onclick=()=>{
     if(!log.childElementCount)return
     log.hidden=!log.hidden
@@ -1557,7 +1668,8 @@ export function initMacros(config){
   }
   runtimeEvents.addEventListener('catalog',({detail})=>{
     catalogVersion++
-    setCatalog(detail)
+    const macroSpec=spec=>scoped(spec,'macro')
+    setCatalog({...detail,tools:detail.tools.map(macroSpec),flows:detail.flows.map(macroSpec)})
     globalFind.invalidate()
     edit.sidebar.catalog()
     if(library&&!running())render()
@@ -1567,8 +1679,12 @@ export function initMacros(config){
   runtimeEvents.addEventListener('macro.shared',({detail})=>edit.sidebar.sharedVariables(detail))
   runtimeEvents.addEventListener('macro.triggers',({detail})=>{if(library)applyMonitoring(detail)})
   runtimeEvents.addEventListener('macro.started',({detail})=>startedRun(detail))
-  runtimeEvents.addEventListener('macro.triggerError',({detail:{macroId,error}})=>{
+  runtimeEvents.addEventListener('macro.skipped',({detail:{macroId,triggerId,reason}})=>{
+    tasks.trigger(library&&parent(macroId)?.name||macroId,triggerId,reason)
+  })
+  runtimeEvents.addEventListener('macro.triggerError',({detail:{macroId,triggerId,id,error}})=>{
     const item=library&&parent(macroId)
+    tasks.trigger(item?.name||macroId,triggerId,error,id)
     notify(item?item.name+' · '+error:error)
   })
   runtimeEvents.addEventListener('macro.hotkey',({detail})=>{

@@ -1,6 +1,6 @@
 //! Agent Plugins 1.1.0 mcp.json. Only stdio entries become launches.
 //! https://agent-plugins.org/specification (§4, §7.2, §9)
-use super::Launch;
+use super::{Launch, runtime::Node};
 use serde_json::{Map, Value};
 use std::{
     env,
@@ -17,6 +17,7 @@ pub(super) fn parse(
     raw: &[u8],
     root: &Path,
     data: &Path,
+    node: Option<&Node>,
     warnings: &mut Vec<String>,
 ) -> Vec<(String, Launch)> {
     let servers = serde_json::from_slice::<Map<String, Value>>(raw)
@@ -29,7 +30,7 @@ pub(super) fn parse(
     };
     let mut result = Vec::new();
     for (name, value) in servers {
-        match launch(value, root, data) {
+        match launch(value, root, data, node) {
             Ok(launch) => result.push((name, launch)),
             Err(reason) => warnings.push(format!("MCP 服务「{name}」未加载。{reason}")),
         }
@@ -37,7 +38,12 @@ pub(super) fn parse(
     result
 }
 
-fn launch(mut value: Value, root: &Path, data: &Path) -> Result<Launch, &'static str> {
+fn launch(
+    mut value: Value,
+    root: &Path,
+    data: &Path,
+    node: Option<&Node>,
+) -> Result<Launch, &'static str> {
     let obj = value.as_object_mut().ok_or(BAD)?;
     if obj.remove("type").as_ref().and_then(Value::as_str) != Some("stdio") {
         return Err("仅支持 type 为 stdio 的本地服务。");
@@ -52,7 +58,14 @@ fn launch(mut value: Value, root: &Path, data: &Path) -> Result<Launch, &'static
     let root_str = root.to_str().ok_or(PATH_ERROR)?;
     let data_str = data.to_str().ok_or(PATH_ERROR)?;
     let expand = |s: &str| expand_once(s, root_str, data_str);
-    launch.command = executable(root, launch.command.to_str().ok_or(BAD)?)?;
+    let command = launch.command.to_str().ok_or(BAD)?;
+    launch.command = if let Some(runtime) = node.filter(|_| command == "node") {
+        // Preserve the service declaration and validate the remaining fields
+        // even when Node is missing. An empty path can never pass verify().
+        runtime.path.clone().unwrap_or_default()
+    } else {
+        executable(root, command)?
+    };
     launch.cwd = Some(match cwd {
         None => root.to_owned(),
         Some(Value::String(dir)) => {
@@ -142,6 +155,11 @@ fn contained(base: &Path, suffix: &str) -> Result<PathBuf, &'static str> {
         return Err(PATH_ERROR);
     }
     Ok(path)
+}
+
+pub(super) fn node_executable() -> Option<PathBuf> {
+    // The fixed bare name never uses the plugin folder.
+    executable(Path::new(""), "node").ok()
 }
 
 fn executable(root: &Path, command: &str) -> Result<PathBuf, &'static str> {
@@ -271,14 +289,14 @@ mod tests {
         })
         .to_string();
         let mut warnings = Vec::new();
-        let servers = parse(config.as_bytes(), &root, &data, &mut warnings);
+        let servers = parse(config.as_bytes(), &root, &data, None, &mut warnings);
         assert_eq!(warnings.len(), 9);
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].0, "ok");
         assert_eq!(servers[0].1.cwd.as_ref(), Some(&root));
         verify(&servers[0].1).unwrap();
         let old = config.replace("1.1.0", "1.0.0");
-        assert!(parse(old.as_bytes(), &root, &data, &mut warnings).is_empty());
+        assert!(parse(old.as_bytes(), &root, &data, None, &mut warnings).is_empty());
     }
 
     #[test]
@@ -301,6 +319,7 @@ mod tests {
             }),
             &root,
             &data,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -328,6 +347,7 @@ mod tests {
             }),
             &root,
             &data,
+            None,
         )
         .unwrap();
         assert!(server.command.is_absolute());

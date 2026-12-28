@@ -72,6 +72,43 @@ function modelOptions(list, selected, names, choose) {
   list.replaceChildren(rows)
 }
 
+// A separate modal can sit over Settings without resetting the edited fields.
+export function reviewAction(title,description,choices,preview) {
+  const cancel = h('button','','取消')
+  const footer = h('footer','',cancel)
+  const dialog = h('dialog','ai-review',h('h2','',title),h('p','',description),
+    preview ? h('pre','',preview) : null,footer)
+  dialog.ariaLabel = title
+  cancel.autofocus = true
+  cancel.onclick = () => dialog.close()
+  for (const [action,label,style] of choices) {
+    const button = h('button',style,label)
+    button.dataset.role = action
+    button.onclick = () => dialog.close(action)
+    footer.append(button)
+  }
+  document.body.append(dialog)
+  return new Promise(resolve => {
+    dialog.onclose = () => {
+      dialog.remove()
+      resolve(dialog.returnValue)
+    }
+    dialog.showModal()
+  })
+}
+
+async function changeConnection(params) {
+  const result = await request('ai.configure',{...params,checkRunning:true})
+  if (!result.interrupts) return result
+  const {generating,waiting,assisting} = result.interrupts
+  const impact = [generating && generating+' 个正在生成的对话',waiting && waiting+' 个等待确认的对话',
+    assisting && assisting+' 个宏 AI 辅助任务'].filter(Boolean).join('、')
+  const choice = await reviewAction('更改模型设置并停止任务？',
+    '保存后将停止'+impact+'，并清除所有对话的临时授权。已执行的操作不会撤销。可取消并等待任务结束。',
+    [['confirm-model-change','停止并保存','danger']])
+  if (choice === 'confirm-model-change') return request('ai.configure',{...params,confirmStop:true})
+}
+
 let available = []
 export function pickModel(settings, onSave) {
   if (!settings.model || !document.body.showPopover) return editSettings(settings,onSave)
@@ -98,7 +135,10 @@ export function pickModel(settings, onSave) {
     modelOptions(list,settings.model,[...new Set([settings.model,...available])],async model => {
       popup.hidePopover()
       if (settings.model !== model) {
-        try { onSave(await request('ai.configure',{base:settings.base,model})) }
+        try {
+          const updated = await changeConnection({base:settings.base,model})
+          if (updated) onSave(updated)
+        }
         catch (error) { notify(detail(error)) }
       }
       role('composer').focus()
@@ -200,7 +240,8 @@ export function editSettings(settings, onSave) {
     revision++
     for (const el of form.elements) el.disabled = true
     try {
-      const updated = await request('ai.configure',{...connection(), model:model.value.trim()})
+      const updated = await changeConnection({...connection(), model:model.value.trim()})
+      if (!updated) return
       available = choices
       onSave(updated)
       dialog.close()

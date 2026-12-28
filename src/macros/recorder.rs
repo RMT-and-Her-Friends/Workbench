@@ -747,7 +747,7 @@ impl Manager {
     ) -> Result<Value, String> {
         let op = params["op"].as_str().ok_or(STALE)?;
         if op == "options" {
-            return Ok(observe::options(&registry.macro_entries()));
+            return Ok(observe::options(&registry.recording_entries()));
         }
         if op == "start" {
             if self.recording.is_some() || !self.runs.by_id.is_empty() || self.runs.tasks.running()

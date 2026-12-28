@@ -4,6 +4,7 @@ import {setImmediate as tick} from 'node:timers/promises'
 import assert from 'node:assert/strict'
 import {setTimeout as delay} from 'node:timers/promises'
 import {catalogOrder, finishWrites, historyReader, historySearch} from '../ui/workbench-state.js'
+import {draftBook} from '../ui/ai/drafts.js'
 
 // Exercise the shipped event handlers without starting a WebView or model.
 // IPC snapshots the payload at dispatch, as protocol.js does via JSON.
@@ -13,34 +14,42 @@ function handlers(from,to) {
   assert.ok(start >= 0 && end > start,from)
   return app.slice(start,end)
 }
-function conversation(host) {
+function conversation(host, reviewAction) {
   const chat = {id:'a',title:'example',created:1,updated:1,messages:[
     {role:'user',content:'question'}, {role:'assistant',content:'original',status:'done'}
   ]}
   const noop = ()=>{}, button = {}, calls = [], disk = [], events = new Map()
+  const drafts = draftBook({storage:()=>({length:0,setItem:noop,removeItem:noop}),report:assert.fail})
   let accept
   const env = {
     request:async (method,params)=>{
       calls.push(method)
       const snapshot = structuredClone(params)
       const result = await host(method,snapshot)
-      if (method === 'ai.put') disk.push(snapshot)
+      if (method === 'ai.prepare') return result ?? {ticket:'one-use'}
+      if (method === 'ai.generate') return result ?? {title:chat.title,revision:'started'}
+      if (method === 'ai.put') {
+        disk.push(snapshot)
+        return {revision:String(disk.length)}
+      }
       return result
     },
     active:chat,chats:[chat],composer:{value:'',focus:noop},history:{cancel:noop},search:{},nav:{},
-    writes:new Map(),unsaved:new Set(),deleting:new Set(),jobs:new Map(),drafts:new Map(),
+    editingPrompts:new WeakSet(),reviewAction,
+    writes:new Map(),unsaved:new Set(),deleting:new Set(),jobs:new Map(),drafts,composing:drafts.open(chat),
     settings:{model:'local',base:'local'},follow:false,closing:false,notify:noop,detail:e=>e.message,
     role:()=>button,confirmAction:action=>{accept=action.accept},pendingRevocation:()=>null,
     uuid:()=>'turn',selectedTools:()=>[],cancelAnimationFrame:noop,requestAnimationFrame:()=>1,
     updateStep:(job,step)=>{job.reply.steps=[step]},
     interruptSteps:noop,messages:{lastElementChild:{replaceWith:noop}},renderMessage:noop,
+    chatTasks:{update:noop,finish:noop,remove:noop},selectedPlugins:()=>new Set(),
     controls:noop,historyList:noop,show:noop,render:noop,bottom:noop,
     runtimeEvents:{addEventListener:(name,fn)=>events.set(name,fn)}
   }
   const api = Function(...Object.keys(env),[
     '"use strict"',
-    handlers('function save(chat)','const history ='),
-    handlers('function send(retry',"role('rename').onclick"),
+    handlers('const preparing =','const history ='),
+    handlers('function toolSummary(',"role('rename').onclick"),
     handlers("role('delete-chat').onclick",'const sidebar ='),
     'return {save,send,stop}'
   ].join('\n'))(...Object.values(env))
@@ -51,6 +60,39 @@ function conversation(host) {
   }
 }
 
+test('interrupted tool turns require a decision and do not duplicate the instruction on explicit resend',async()=>{
+  for (const decision of ['', 'resend-tools', 'summarize-tools']) {
+    const requests = []
+    const f = conversation(async (method,params)=>{
+      if (method === 'ai.generate') requests.push(params)
+    },async()=>decision)
+    const last = f.chat.messages.at(-1)
+    last.steps = [{seq:1,name:'calculate',state:'success',input:'7+5',output:'12'}]
+    last.status = 'error'
+    f.composer.value = 'question'
+    f.drafts.edit(f.composing,f.composer.value)
+    await f.send()
+    assert.equal(f.drafts.has(f.chat),!decision)
+    if (!decision) {
+      assert.equal(requests.length,0)
+      assert.equal(f.composer.value,'question')
+    } else if (decision === 'resend-tools') {
+      assert.equal(requests[0].kind,'ask')
+      assert.equal(requests[0].content,'question')
+      assert.ok(!('messages' in requests[0]))
+    } else {
+      assert.deepEqual(requests[0].tools,[])
+      assert.equal(requests[0].kind,'summary')
+      assert.equal(requests[0].content,'')
+      assert.ok(!('messages' in requests[0]))
+      f.emit('ai.delta',{text:'12'})
+      f.emit('ai.done',{})
+      await tick()
+      assert.deepEqual(f.disk.at(-1).messages.at(-1).steps,last.steps)
+    }
+  }
+})
+
 test('refused or timed-out regeneration never persists a placeholder over the answer',async()=>{
   for (const code of ['stateBusy','hostTimeout','disconnected']) {
     const f = conversation(async method=>{
@@ -60,8 +102,7 @@ test('refused or timed-out regeneration never persists a placeholder over the an
     await tick()
     assert.equal(f.jobs.size,0)
     assert.equal(f.chat.messages.at(-1).content,'original')
-    assert.ok(f.disk.length)
-    for (const saved of f.disk) assert.equal(saved.messages.at(-1).content,'original')
+    assert.equal(f.disk.length,0)
     assert.equal(f.calls.includes('ai.stop'),code !== 'stateBusy')
   }
 })
@@ -69,9 +110,12 @@ test('refused or timed-out regeneration never persists a placeholder over the an
 test('retry is private until success, including restart, stop racing done, and empty completion',async()=>{
   for (const outcome of ['success','cancel','error','empty']) {
     const f = conversation(async (method,params)=>{
-      if (method === 'ai.generate') assert.deepEqual(params.messages,[{role:'user',content:'question'}])
+      if (method === 'ai.generate') {
+        assert.equal(params.kind,'retry')
+        assert.ok(!('messages' in params))
+      }
     })
-    f.send(true)
+    await f.send(true)
     f.jobs.get(f.chat).lastSaved = 0
     if (outcome !== 'empty') f.emit('ai.delta',{text:'replacement'})
     await f.save(f.chat)
@@ -104,12 +148,12 @@ test('delete queues behind the last write and exit waits for deletion without re
 
 test('interrupted retry keeps both the published answer and tool trace, without the approval ticket',async()=>{
   const f = conversation(async()=>{})
-  f.send(true)
+  await f.send(true)
   f.emit('ai.tool',{step:{seq:1,state:'success'},ticket:'transient'})
   await tick()
   await f.stop(f.chat)
   await tick()
-  for (const saved of f.disk.slice(1)) {
+  for (const saved of f.disk) {
     assert.equal(saved.messages[1].content,'original')
     assert.equal(saved.messages[2].steps[0].state,'success')
     assert.ok(!JSON.stringify(saved).includes('transient'))
@@ -123,11 +167,14 @@ test('uncertain deletion checks disk and never triggers an automatic rewrite',as
       if (method === 'ai.history' && listing) return listing
       throw new Error('writeUnknown')
     })
+    f.drafts.edit(f.composing,'保留追问')
+    f.drafts.flush()
     await f.save(f.chat)
     const deletion = f.remove(), close = f.close()
     await deletion
     const absent = !!listing && !listing.warning && !listing.chats.length
     assert.equal(await close,absent)
+    assert.equal(f.drafts.has(f.chat),!absent)
     assert.deepEqual(f.calls,['ai.put','ai.delete','ai.history',...(absent ? ['exit'] : [])])
   }
 })

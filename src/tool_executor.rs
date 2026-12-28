@@ -68,6 +68,10 @@ struct Pending {
 pub struct Approval(Mutex<Option<Pending>>);
 
 impl Approval {
+    pub fn waiting(&self) -> bool {
+        self.0.lock().is_ok_and(|pending| pending.is_some())
+    }
+
     pub fn decide(&self, ticket: &str, decision: &str) -> Result<(), String> {
         let mut pending = self.0.lock().map_err(|_| STALE)?;
         let request = pending.as_ref().ok_or(STALE)?;

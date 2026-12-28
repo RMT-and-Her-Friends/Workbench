@@ -31,7 +31,7 @@ const OFFER_TTL: Duration = Duration::from_secs(2);
 const MONITOR_LIMIT: usize = 4;
 const INVALID: &str = "触发器格式无效，请检查触发方式、编号和时间。";
 
-pub(super) fn skipped(owner: &str, trigger: &str, reason: &str) {
+pub(super) fn skipped(owner: &str, trigger: &str, reason: &str) -> Value {
     if crate::journal::enabled("macro", "info") {
         crate::journal::record(
             "macro",
@@ -41,6 +41,7 @@ pub(super) fn skipped(owner: &str, trigger: &str, reason: &str) {
             json!({"macroId":owner,"triggerId":trigger}),
         );
     }
+    json!({"macroId":owner,"triggerId":trigger,"reason":reason})
 }
 
 #[derive(PartialEq)]
@@ -491,7 +492,10 @@ impl Scheduler {
                 continue;
             }
             if runs.busy(Some(&b.owner)) || self.offers.contains_key(&b.owner) {
-                skipped(&b.owner, &b.id, "同一宏已启动或正在等待启动");
+                emit(
+                    "macro.skipped",
+                    skipped(&b.owner, &b.id, "同一宏已启动或正在等待启动"),
+                );
                 continue;
             }
             let id = storage::unique();
@@ -562,7 +566,10 @@ impl Scheduler {
         build: impl FnOnce(Option<Value>, Option<u64>) -> Result<T, String>,
     ) -> Result<T, String> {
         let Some(ticket) = params.get("trigger") else {
-            return build(params.get("args").cloned(), None);
+            return build(
+                super::references::manual_args(params, owner, library)?,
+                None,
+            );
         };
         let offer = self
             .accept(key(ticket)?, owner)
@@ -685,7 +692,7 @@ impl Scheduler {
             };
             let b = &watch.binding;
             if runs.busy(Some(&b.owner)) {
-                skipped(&b.owner, &b.id, "同一宏正在运行");
+                emit("macro.skipped", skipped(&b.owner, &b.id, "同一宏正在运行"));
                 continue;
             }
             let slot = *slots.entry(&b.owner).or_insert(due.len());
@@ -821,13 +828,15 @@ impl Scheduler {
         (edges, changed)
     }
 
-    pub(super) fn skip_pending(&mut self) {
-        self.offers.clear();
+    pub(super) fn skip_pending(&mut self, affected: impl Fn(&str) -> bool) {
+        self.offers.retain(|owner, _| !affected(owner));
         for watch in &mut self.watches {
-            watch.gesture.reset();
+            if affected(&watch.binding.owner) {
+                watch.gesture.reset();
+            }
         }
         for sample in &mut self.samples {
-            sample.suppressed = true;
+            sample.suppressed |= affected(&sample.owner);
         }
     }
 
@@ -835,7 +844,7 @@ impl Scheduler {
         // Stops already signalled every live control, even when the host was
         // blocked. Discard scheduling state without stopping later requests.
         self.keys.drain();
-        self.skip_pending();
+        self.skip_pending(|_| true);
         self.startup_revision = None;
         if emergency {
             crate::journal::record("macro", "warn", "", "已紧急停止全部宏", Value::Null);
@@ -946,6 +955,24 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5));
             thread::yield_now();
         }
+    }
+
+    #[test]
+    fn editing_one_trigger_preserves_other_offers_and_in_flight_edges() {
+        let mut scheduler = Scheduler::default();
+        let now = Instant::now();
+        for owner in ["a", "b"] {
+            let watch = monitor(owner, owner, owner);
+            scheduler.samples.push(reading(&watch, false, now, None));
+            scheduler.watches.push(watch);
+            scheduler.offers.insert(owner.into(), offer(owner, now));
+        }
+        scheduler.skip_pending(|owner| owner == "b");
+        assert!(scheduler.offers.contains_key("a"));
+        assert!(!scheduler.offers.contains_key("b"));
+        completed(&scheduler.samples);
+        let (edges, _) = scheduler.collect_samples(now, |_| Ok("v1".into()));
+        assert_eq!(edges, [(0, now)]);
     }
 
     #[test]
@@ -1239,7 +1266,10 @@ mod tests {
             &[],
             &[(0, Instant::now())],
             &runs,
-            |_, _| panic!("busy"),
+            |name, data| {
+                assert_eq!(name, "macro.skipped");
+                assert_eq!(data["macroId"], "m");
+            },
         );
         assert!(scheduler.offers.is_empty());
         assert!(!scheduler.watches[0].observe(sample("v2", "7", true)));
@@ -1376,9 +1406,25 @@ mod tests {
 
         runs.track("job", Some("a"));
         let mut next = Vec::new();
-        s.dispatch(now + interval, None, &["t".into()], &[], &runs, |_, e| {
-            next.push(e)
-        });
+        let mut skipped = vec![];
+        s.dispatch(
+            now + interval,
+            None,
+            &["t".into()],
+            &[],
+            &runs,
+            |name, e| match name {
+                "macro.skipped" => skipped.push(e),
+                "macro.trigger" => next.push(e),
+                _ => panic!("unexpected {name}"),
+            },
+        );
+        assert_eq!(skipped.len(), 2);
+        assert!(
+            skipped
+                .iter()
+                .all(|event| event["macroId"] == "a" && event["reason"] == "同一宏正在运行")
+        );
         assert_eq!(next.len(), 1);
         assert_eq!(next[0]["macroId"], "b");
         drop(runs);
@@ -1428,6 +1474,23 @@ mod tests {
         s.offers.insert("a".into(), offer("third", now));
         s.configure(vec![], false);
         assert!(s.accept("third", "a").is_none());
+    }
+
+    #[test]
+    fn busy_startup_records_a_skip_without_creating_an_offer() {
+        let mut scheduler = Scheduler::default();
+        scheduler.watches.push(watch(Source::Startup));
+        scheduler.startup_revision = Some("revision".into());
+        let mut runs = Runs::default();
+        runs.track("busy", Some("m"));
+        let mut events = Vec::new();
+        scheduler.ready("revision", &runs, |name, data| {
+            events.push((name.to_owned(), data))
+        });
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "macro.skipped");
+        assert_eq!(events[0].1["triggerId"], "t");
+        assert!(scheduler.offers.is_empty());
     }
 
     #[test]

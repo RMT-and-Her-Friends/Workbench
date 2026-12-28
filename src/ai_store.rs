@@ -5,7 +5,10 @@ use crate::{
     domain::{STEP_INPUT_LIMIT, valid_id},
 };
 mod history;
+mod recipient;
+mod records;
 use base64::prelude::*;
+use records::read_chat;
 use rmt_workbench::storage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -37,6 +40,12 @@ const BAD_KEY: &str =
 const BAD_CHAT: &str = "会话文件损坏或格式不受支持，原文件已保留。";
 
 pub struct Store(PathBuf);
+
+pub enum SettingsUpdate {
+    Unchanged(Value),
+    Applied(Value),
+    NeedsConfirmation,
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -171,44 +180,6 @@ impl Store {
         Ok(data)
     }
 
-    pub fn put(&self, chat: &Value) -> Result<(), String> {
-        let id = chat["id"]
-            .as_str()
-            .filter(|id| valid_id(id))
-            .ok_or("会话编号无效。")?;
-        if !valid_chat(chat, id) {
-            return Err("会话格式无效，请检查标题、时间和消息。".into());
-        }
-        let bytes = serde_json::to_vec(chat).map_err(|_| "无法编码会话。")?;
-        if bytes.len() > CHAT_LIMIT {
-            return Err("单条会话过大，请新建会话。".into());
-        }
-        let path = self.chats()?.join(format!("{id}.json"));
-        // Never replace an unreadable, unsupported or mismatched record.
-        read_chat(&path, id)?;
-        storage::write(&path, &bytes).map_err(|_| "无法保存会话，请检查磁盘空间和目录权限。")?;
-        if chat["messages"]
-            .as_array()
-            .and_then(|a| a.last())
-            .is_none_or(|msg| msg["status"] != "streaming")
-        {
-            self.cache_summary(&path, id, chat);
-        }
-        Ok(())
-    }
-
-    pub fn delete(&self, id: &str) -> Result<(), String> {
-        if !valid_id(id) {
-            return Err("会话编号无效。".into());
-        }
-        let path = self.chats()?.join(format!("{id}.json"));
-        if read_chat(&path, id)?.is_some() {
-            fs::remove_file(path).map_err(|_| "无法删除会话，请检查目录权限。")?;
-            self.forget_summary(id);
-        }
-        Ok(())
-    }
-
     fn profile(&self) -> Result<Profile, String> {
         directory(&self.0)?;
         let path = self.0.join("settings.json");
@@ -238,7 +209,19 @@ impl Store {
         Ok((profile.base, profile.model, profile.key?))
     }
 
+    #[cfg(test)]
     pub fn configure(&self, params: &Value) -> Result<Value, String> {
+        match self.update_settings(params, true)? {
+            SettingsUpdate::Applied(settings) | SettingsUpdate::Unchanged(settings) => Ok(settings),
+            SettingsUpdate::NeedsConfirmation => unreachable!(),
+        }
+    }
+
+    pub fn update_settings(
+        &self,
+        params: &Value,
+        allow_change: bool,
+    ) -> Result<SettingsUpdate, String> {
         let base = validate_base(
             params["base"]
                 .as_str()
@@ -260,6 +243,17 @@ impl Store {
                 if base == old.base { saved } else { "" }
             }
         };
+        // Compare the resolved connection, not the encrypted bytes. Re-entering
+        // a saved key or normalizing a URL must not cancel unrelated requests.
+        let unchanged = base == old.base && model == old.model && old.key.as_deref() == Ok(key);
+        let path = self.0.join("settings.json");
+        let settings = public_settings(&base, model, !key.is_empty());
+        if unchanged && exists(&path, false)? {
+            return Ok(SettingsUpdate::Unchanged(settings));
+        }
+        if !unchanged && !allow_change {
+            return Ok(SettingsUpdate::NeedsConfirmation);
+        }
         let protected_key = if key.is_empty() {
             String::new()
         } else {
@@ -274,7 +268,6 @@ impl Store {
         if bytes.len() > SETTINGS_LIMIT {
             return Err("模型设置过大。".into());
         }
-        let path = self.0.join("settings.json");
         if old.key.is_err() {
             // An explicit replacement may repair an unreadable key only after
             // preserving the original, e.g. when migrating Windows profiles.
@@ -283,7 +276,12 @@ impl Store {
             storage::write(&backup, &previous).map_err(|_| "无法备份原模型设置，未保存更改。")?;
         }
         storage::write(&path, &bytes).map_err(|_| "无法保存模型设置。")?;
-        Ok(public_settings(&saved.base, model, !key.is_empty()))
+        // Persist environment defaults on the first explicit save.
+        Ok(if unchanged {
+            SettingsUpdate::Unchanged(settings)
+        } else {
+            SettingsUpdate::Applied(settings)
+        })
     }
 }
 
@@ -378,18 +376,6 @@ fn valid_message(message: &Value) -> bool {
         }
         _ => false,
     }
-}
-
-fn read_chat(path: &Path, id: &str) -> Result<Option<Value>, String> {
-    if !exists(path, false)? {
-        return Ok(None);
-    }
-    let bytes = storage::read(path, CHAT_LIMIT).map_err(|_| BAD_CHAT)?;
-    let chat: Value = serde_json::from_slice(&bytes).map_err(|_| BAD_CHAT)?;
-    if !valid_chat(&chat, id) {
-        return Err(BAD_CHAT.into());
-    }
-    Ok(Some(chat))
 }
 
 // Check each component below the session's canonical root before opening it.
@@ -496,6 +482,168 @@ mod tests {
     }
 
     #[test]
+    fn recipient_tracks_normalized_service_and_credentials_but_not_model() {
+        isolated(|store| {
+            let key = "credential-only-in-memory";
+            let a = store.recipient(LOCAL, key).unwrap();
+            assert_eq!(store.recipient(&format!(" {LOCAL}/ "), key).unwrap(), a);
+            assert_ne!(store.recipient(LOCAL, "other").unwrap(), a);
+            assert_ne!(store.recipient(LOCAL, "").unwrap(), a);
+            assert_ne!(store.recipient(&format!("{LOCAL}/other"), key).unwrap(), a);
+            assert_eq!(
+                store
+                    .recipient("https://EXAMPLE.invalid:443/v1/", "")
+                    .unwrap(),
+                store.recipient("https://example.invalid/v1", "").unwrap()
+            );
+            assert!(store.recipient("not-a-url", key).is_err());
+            assert!(store.recipient(LOCAL, "invalid key").is_err());
+            let revision = store.save(&chat(A, 2), None, Some(&a)).unwrap();
+            let reopened = Store::new(store.0.parent().unwrap());
+            assert_eq!(reopened.recipient(LOCAL, key).unwrap(), a);
+            assert_eq!(
+                reopened.snapshot(A).unwrap(),
+                Some((chat(A, 2), revision, Some(a.clone())))
+            );
+            for data in [
+                store.history().unwrap(),
+                store.load().unwrap(),
+                store.read(A).unwrap(),
+            ] {
+                let json = data.to_string();
+                assert!(!json.contains("_host") && !json.contains(&a) && !json.contains(key));
+            }
+            let file = store.chats().unwrap().join(format!("{A}.json"));
+            let raw = fs::read_to_string(file).unwrap();
+            assert!(!raw.contains(key));
+            assert!(!raw.contains(LOCAL));
+        });
+    }
+
+    #[test]
+    fn chat_upgrade_resumes_after_backup_and_deletion_removes_both_copies() {
+        isolated(|store| {
+            let file = store.chats().unwrap().join(format!("{A}.json"));
+            let original = serde_json::to_vec_pretty(&chat(A, 1)).unwrap();
+            fs::write(&file, &original).unwrap();
+            let (_, rev, _) = store.snapshot(A).unwrap().unwrap();
+            let dir = store.0.join("chat-upgrade");
+            fs::create_dir(&dir).unwrap();
+            let copy = dir.join(format!("{A}.json"));
+            fs::write(&copy, b"unrelated").unwrap();
+            assert!(store.save(&chat(A, 2), Some(&rev), None).is_err());
+            assert_eq!(fs::read(&copy).unwrap(), b"unrelated");
+            assert_eq!(fs::read(&file).unwrap(), original);
+            // Simulate a stop between the two atomic publications.
+            fs::write(&copy, &original).unwrap();
+            let reopened = Store(store.0.clone());
+            let next = reopened.save(&chat(A, 2), Some(&rev), None).unwrap();
+            reopened.save(&chat(A, 3), Some(&next), None).unwrap();
+            assert_eq!(fs::read(&copy).unwrap(), original);
+            assert_eq!(
+                reopened.history().unwrap()["chats"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            reopened.delete(A).unwrap();
+            assert!(!copy.exists() && !file.exists());
+        })
+    }
+
+    #[test]
+    fn old_chats_stay_unbound_until_an_explicit_versioned_host_write() {
+        isolated(|store| {
+            let file = store.chats().unwrap().join(format!("{A}.json"));
+            let legacy = chat(A, 1);
+            let raw = serde_json::to_vec(&legacy).unwrap();
+            fs::write(&file, &raw).unwrap();
+            let (plain, rev, recipient) = store.snapshot(A).unwrap().unwrap();
+            assert_eq!(plain, legacy);
+            assert_eq!(recipient, None);
+            assert_eq!(store.read(A).unwrap()["revision"], rev);
+            assert_eq!(store.load().unwrap()["chats"][0]["revision"], rev);
+            assert_eq!(store.history().unwrap()["chats"][0]["revision"], rev);
+            assert_eq!(store.search("你好", || false).unwrap(), json!([A]));
+            assert_eq!(fs::read(&file).unwrap(), raw);
+            let id = store.recipient(LOCAL, "").unwrap();
+            assert!(store.save(&legacy, None, Some(&id)).is_err());
+            let edited = chat(A, 2);
+            let next = store.save(&edited, Some(&rev), None).unwrap();
+            assert_eq!(store.snapshot(A).unwrap().unwrap().2, None);
+            assert!(store.save(&edited, Some(&rev), Some(&id)).is_err());
+            let bound = store.save(&edited, Some(&next), Some(&id)).unwrap();
+            for field in ["_host", "recipient", "revision"] {
+                let mut forged = edited.clone();
+                forged[field] = json!(id);
+                assert!(store.save(&forged, Some(&bound), None).is_err());
+            }
+            let saved = store.save(&edited, Some(&bound), None).unwrap();
+            assert_ne!(saved, bound);
+            assert_eq!(store.snapshot(A).unwrap().unwrap().2, Some(id));
+            let cleared = store.save(&edited, Some(&saved), Some("")).unwrap();
+            assert_eq!(store.snapshot(A).unwrap().unwrap().2, None);
+            store.delete(A).unwrap();
+            assert!(store.save(&edited, Some(&cleared), None).is_err());
+            assert_eq!(store.snapshot(A).unwrap(), None);
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn damaged_identity_secret_is_preserved_and_never_replaced_silently() {
+        isolated(|store| {
+            let recipient = store.recipient(LOCAL, "key").unwrap();
+            let path = store.0.join("recipient.bin");
+            let previous = fs::read(&path).unwrap();
+            fs::write(&path, b"damaged").unwrap();
+            assert!(store.recipient(LOCAL, "key").is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"damaged");
+            assert!(store.recipient(LOCAL, "").is_ok());
+            fs::write(&path, previous).unwrap();
+            assert_eq!(store.recipient(LOCAL, "key").unwrap(), recipient);
+        });
+    }
+
+    #[test]
+    fn only_one_writer_can_publish_against_the_same_revision() {
+        isolated(|store| {
+            let rev = store.save(&chat(A, 1), None, None).unwrap();
+            let other = Store::new(store.0.parent().unwrap());
+            std::thread::scope(|scope| {
+                let a = scope.spawn(|| store.save(&chat(A, 2), Some(&rev), None));
+                let b = scope.spawn(|| other.save(&chat(A, 3), Some(&rev), None));
+                let (a, b) = (a.join().unwrap(), b.join().unwrap());
+                assert_ne!(a.is_ok(), b.is_ok());
+                assert_eq!(store.snapshot(A).unwrap().unwrap().1, a.or(b).unwrap());
+            });
+        });
+    }
+
+    #[test]
+    fn external_edits_invalidate_revisions_and_damaged_bindings_are_preserved() {
+        isolated(|store| {
+            let original = chat(A, 1);
+            let rev = store.save(&original, None, None).unwrap();
+            let path = store.chats().unwrap().join(format!("{A}.json"));
+            let mut edited: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            edited["title"] = json!("外部修改");
+            fs::write(&path, edited.to_string()).unwrap();
+            assert!(store.save(&original, Some(&rev), None).is_err());
+            let current = store.snapshot(A).unwrap().unwrap().1;
+            assert_ne!(current, rev);
+            edited["_host"]["recipient"] = json!("invalid");
+            let damaged = edited.to_string();
+            fs::write(&path, &damaged).unwrap();
+            assert!(store.snapshot(A).is_err());
+            assert!(store.save(&original, Some(&current), None).is_err());
+            assert!(store.delete(A).is_err());
+            assert_eq!(fs::read_to_string(path).unwrap(), damaged);
+        });
+    }
+
+    #[test]
     fn bounded_notices_and_exact_approval_subject_fit_chat_history() {
         let mut notice = json!("字".repeat(2000));
         bound_notice(&mut notice);
@@ -527,14 +675,17 @@ mod tests {
     #[test]
     fn sidebar_index_is_rebuildable_and_never_contains_messages() {
         isolated(|store| {
-            store.put(&chat(A, 1)).unwrap();
-            store.put(&chat(B, 2)).unwrap();
+            let revision = store.save(&chat(A, 1), None, None).unwrap();
+            store.save(&chat(B, 2), None, None).unwrap();
             let index = store.0.join("history").join(format!("{A}.json"));
             assert!(!fs::read_to_string(&index).unwrap().contains("你好"));
             let history = store.history().unwrap();
             assert_eq!(history["chats"][0]["id"], B);
             assert!(history["chats"][0].get("messages").is_none());
-            assert_eq!(store.read(A).unwrap(), chat(A, 1));
+            let mut expected = chat(A, 1);
+            expected["revision"] = json!(revision);
+            assert_eq!(store.read(A).unwrap(), expected);
+            assert_eq!(history["chats"][1]["revision"], revision);
             fs::write(&index, b"{").unwrap();
             assert_eq!(store.history().unwrap()["chats"], history["chats"]);
             let path = store.chats().unwrap().join(format!("{A}.json"));
@@ -561,8 +712,8 @@ mod tests {
         isolated(|store| {
             let mut a = chat(A, 1);
             a["messages"][0]["content"] = json!("Keep My Message Local");
-            store.put(&a).unwrap();
-            store.put(&chat(B, 2)).unwrap();
+            store.save(&a, None, None).unwrap();
+            store.save(&chat(B, 2), None, None).unwrap();
             assert_eq!(store.search("my message", || false).unwrap(), json!([A]));
             assert_eq!(store.search("你好", || false).unwrap(), json!([B]));
             assert_eq!(store.search("你好", || true).unwrap(), Value::Null);
@@ -578,17 +729,17 @@ mod tests {
     #[test]
     fn chats_are_independent_and_sorted_by_last_update() {
         isolated(|store| {
-            store.put(&chat(A, 2)).unwrap();
-            store.put(&chat(B, 3)).unwrap();
-            assert_eq!(
-                store.load().unwrap()["chats"],
-                json!([chat(B, 3), chat(A, 2)])
-            );
+            let mut a = chat(A, 2);
+            let mut b = chat(B, 3);
+            a["revision"] = json!(store.save(&a, None, None).unwrap());
+            b["revision"] = json!(store.save(&b, None, None).unwrap());
+            assert_eq!(store.load().unwrap()["chats"], json!([b, a]));
             let mut changed = chat(A, 4);
             changed["messages"][1] =
                 json!({"role":"assistant", "content":"好", "status":"stopped"});
-            store.put(&changed).unwrap();
-            assert_eq!(store.load().unwrap()["chats"], json!([changed, chat(B, 3)]));
+            changed["revision"] =
+                json!(store.save(&changed, a["revision"].as_str(), None).unwrap());
+            assert_eq!(store.load().unwrap()["chats"], json!([changed, b]));
             store.delete(B).unwrap();
             assert_eq!(store.load().unwrap()["chats"], json!([changed]));
         });
@@ -598,7 +749,7 @@ mod tests {
     fn rejects_invalid_records_and_paths() {
         isolated(|store| {
             for id in ["../settings", "", "NUL", "123", "abc:def"] {
-                assert!(store.put(&chat(id, 2)).is_err());
+                assert!(store.save(&chat(id, 2), None, None).is_err());
                 assert!(store.delete(id).is_err());
             }
             for (field, value) in [
@@ -614,7 +765,7 @@ mod tests {
             ] {
                 let mut invalid = chat(A, 2);
                 invalid[field] = value;
-                assert!(store.put(&invalid).is_err());
+                assert!(store.save(&invalid, None, None).is_err());
             }
             assert!(!store.0.exists());
         });
@@ -623,20 +774,21 @@ mod tests {
     #[test]
     fn damaged_files_are_skipped_and_preserved() {
         isolated(|store| {
-            store.put(&chat(B, 3)).unwrap();
+            let mut b = chat(B, 3);
+            b["revision"] = json!(store.save(&b, None, None).unwrap());
             let path = store.chats().unwrap().join(format!("{A}.json"));
             for bytes in [b"{".to_vec(), serde_json::to_vec(&chat(B, 1)).unwrap()] {
                 fs::write(&path, &bytes).unwrap();
                 let data = store.load().unwrap();
-                assert_eq!(data["chats"], json!([chat(B, 3)]));
+                assert_eq!(data["chats"], json!([b]));
                 assert!(data["warning"].is_string());
-                assert!(store.put(&chat(A, 2)).is_err());
+                assert!(store.save(&chat(A, 2), None, None).is_err());
                 assert!(store.delete(A).is_err());
                 assert_eq!(fs::read(&path).unwrap(), bytes);
             }
             let settings = store.0.join("settings.json");
             fs::write(&settings, b"broken").unwrap();
-            assert_eq!(store.load().unwrap()["chats"], json!([chat(B, 3)]));
+            assert_eq!(store.load().unwrap()["chats"], json!([b]));
             assert!(store.connection().is_err());
             assert!(
                 store
@@ -752,13 +904,37 @@ mod tests {
             let file = store.0.join("settings.json");
             let raw = fs::read_to_string(&file).unwrap();
             assert!(!raw.contains(key));
+            let recipient = store.recipient(LOCAL, key).unwrap();
             let reopened = Store::new(store.0.parent().unwrap());
+            for same in [
+                params.clone(),
+                json!({"base":format!("{LOCAL}/"),"model":" demo "}),
+            ] {
+                assert!(matches!(
+                    reopened.update_settings(&same, false).unwrap(),
+                    SettingsUpdate::Unchanged(_)
+                ));
+            }
+            for changed in [
+                json!({"base":LOCAL,"model":"demo","key":""}),
+                json!({"base":LOCAL,"model":"demo","key":"different"}),
+                json!({"base":LOCAL,"model":"other"}),
+                json!({"base":other,"model":"demo"}),
+            ] {
+                assert!(matches!(
+                    reopened.update_settings(&changed, false).unwrap(),
+                    SettingsUpdate::NeedsConfirmation
+                ));
+            }
+            assert_eq!(fs::read_to_string(&file).unwrap(), raw);
             assert_eq!(reopened.connection().unwrap().2, key);
             assert!(!reopened.load().unwrap().to_string().contains(key));
             reopened
                 .configure(&json!({"base":format!("{LOCAL}/"),"model":"next"}))
                 .unwrap();
-            assert_eq!(reopened.connection().unwrap().2, key);
+            let (base, _, saved_key) = reopened.connection().unwrap();
+            assert_eq!(saved_key, key);
+            assert_eq!(reopened.recipient(&base, &saved_key).unwrap(), recipient);
             reopened
                 .configure(&json!({"base":other,"model":"demo"}))
                 .unwrap();

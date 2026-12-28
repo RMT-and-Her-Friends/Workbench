@@ -111,7 +111,7 @@ fn valid_path(path: &str) -> bool {
 pub(super) fn parse(key: Key, bytes: &[u8]) -> Result<Package, String> {
     let manifest: Manifest = serde_json::from_slice(verify(key, bytes, UI)?).map_err(|_| FORMAT)?;
     let host = version(HOST)?;
-    if !matches!(manifest.api, 1 | super::UI_API)
+    if manifest.api != super::UI_API
         || manifest.host.len() > 128
         || !VersionReq::parse(&manifest.host).is_ok_and(|req| req.matches(&host))
     {

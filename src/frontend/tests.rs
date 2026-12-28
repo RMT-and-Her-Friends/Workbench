@@ -50,7 +50,7 @@ impl Drop for Fixture {
 }
 
 fn manifest(version: &str) -> Value {
-    json!({"host":format!("={HOST}"),"api":1,"version":version,"files":[
+    json!({"host":format!("={HOST}"),"api":UI_API,"version":version,"files":[
         {"path":"index.html","text":"<script type=\"module\" src=\"./main.js\"></script>"},
         {"path":"main.js","text":"export const ok = true"}
     ]})
@@ -78,7 +78,7 @@ fn signature_binds_kind_key_and_all_bytes() {
 #[test]
 fn preview_and_startup_keep_the_actual_ui_protocol() {
     let f = Fixture::new();
-    for (version, api) in [("100.0.1", 1), ("100.0.2", UI_API)] {
+    for (version, api) in [("100.0.1", UI_API), ("100.0.2", UI_API)] {
         let mut doc = manifest(version);
         doc["api"] = json!(api);
         let bytes = f.ui(&doc);
@@ -104,7 +104,8 @@ fn even_signed_files_must_match_the_host_and_asset_policy() {
         ("/version", json!(format!("{HOST}+metadata"))),
         ("/version", json!("bad")),
         ("/host", json!(">9999.0.0")),
-        ("/api", json!(3)),
+        ("/api", json!(1)),
+        ("/api", json!(2)),
         ("/files/0/path", json!("extra.html")),
         ("/files/1/text", json!("bad\0data")),
         ("/files/0/text", json!("<script src='missing.js'></script>")),

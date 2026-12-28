@@ -1,9 +1,51 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {stepIndex,libraryIndex} from '../ui/macro/step-find.js'
+import {replacementRows} from '../ui/macro/replace-fields.js'
+import {replacementChange,prepareReplacement} from '../ui/macro/replace-change.js'
 
 const comment=(id,note)=>({kind:'comment',id,note})
 const label=n=>n.title
+
+test('library names locate empty and nested items by ID without matching every descendant',()=>{
+  const items=[
+    {kind:'macro',id:'empty',name:'Export',parent:'sub',steps:[]},
+    {kind:'macro',id:'filled',name:'EXPORT',parent:'root',steps:[comment('note','Export twice')]},
+    {kind:'folder',id:'sub',parent:'root',name:'归档'},
+    {kind:'folder',id:'root',name:'项目'},
+    {kind:'folder',id:'emptyFolder',name:'归档'}
+  ]
+  const search=libraryIndex(items,label)
+  const folders=search('归档')
+  assert.deepEqual(folders.map(g=>[g.path,g.folders.map(f=>f.id),g.macros.length]),
+    [[['项目'],['sub'],0],[[],['emptyFolder'],0]])
+  assert.deepEqual(search(' export ').map(g=>[g.path,g.macros.map(m=>[m.id,m.nameMatch,m.hits.length])]),
+    [[['项目','归档'],[['empty',true,0]]],[['项目'],[['filled',true,1]]]])
+  assert.equal(search('twice')[0].macros[0].nameMatch,false)
+  assert.deepEqual(search('emptyFolder'),[])
+})
+
+test('variable paths, action outputs and names are locatable but only step literals are rewritten',()=>{
+  const items=[
+    {kind:'folder',id:'folder',name:'归档'},
+    {kind:'macro',id:'macro',parent:'folder',name:'归档',action:{output:'共享.归档'},steps:[
+      {kind:'variable',id:'set',scope:'shared',name:'归档',op:'set',value:1,note:'归档'},
+      {kind:'inline',id:'inline',action:{output:'共享.归档'},args:{},body:[]},
+      {kind:'return',id:'return',value:{$var:'共享.归档'}}
+    ]}
+  ]
+  const search=libraryIndex(items,label)
+  const hits=search('共享.归档')[0].macros[0].hits
+  assert.deepEqual(hits.map(h=>h.id),['set','inline','return','$output'])
+  assert.deepEqual(replacementRows(items,'共享.归档'),[])
+  const rows=replacementRows(items,'归档')
+  assert.deepEqual(rows.map(r=>r.path),[['steps',0,'note']])
+  const expected=structuredClone(items)
+  expected[1].steps[0].note='存放'
+  const change=replacementChange(rows.map(row=>({row,matches:row.matches})),'存放')
+  prepareReplacement({items},change).apply()
+  assert.deepEqual(items,expected)
+})
 
 test('library search keeps owner IDs, folder paths, step numbers and inherited disabled state',()=>{
   const items=[

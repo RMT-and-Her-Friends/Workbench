@@ -9,7 +9,11 @@
 #macro-tasks :is([data-role=task-pause],[data-role=task-resume]) {font-size:13px;gap:5px;flex:none}
 .task-list {min-height:0;overflow:auto;overscroll-behavior:contain;margin-top:14px}
 .task-active {display:flex;flex-direction:column;gap:8px}
-.task-active:empty::before {content:'当前没有运行中的宏任务';padding:22px;text-align:center;color:var(--muted);border:1px dashed var(--line);border-radius:12px}
+.task-active:empty::before {content:'当前没有进行中的对话或宏';padding:22px;text-align:center;color:var(--muted);border:1px dashed var(--line);border-radius:12px}
+.top [data-role=macro-tasks].task-failed {color:#ffa49c;background:#ff807812}
+.task-heading [data-role=task-chat] {color:var(--accent);font-size:13px}
+.task-heading small {color:var(--muted)}
+.task-row[data-state=skipped] .task-state {color:var(--muted)}
 .task-list h3 {font-weight:500;font-size:13px;color:var(--soft);margin:20px 0 6px}
 .task-row {padding:11px 14px;overflow-wrap:anywhere;user-select:text}
 .task-active .task-row {border:1px solid var(--line);border-radius:12px;background:#ffffff03}
@@ -34,6 +38,8 @@
 .task-prompt .mc-consent {flex-wrap:wrap}
 .task-row pre {white-space:pre-wrap;font:13px/1.6 Consolas,"Microsoft YaHei UI",monospace;max-height:22vh;overflow:auto;margin:7px 0 0;padding:7px 10px;border-radius:7px;color:var(--soft);background:var(--field)}
 @media(max-width:920px) {
+  .top [data-role=macro-live] {display:none}
+  .top [data-role=rename] {min-width:0;margin-left:0}
   .top [data-role=macro-tasks] {margin-right:0;padding-inline:6px}
   .top [data-role=macro-tasks] .icon {display:none}
 }

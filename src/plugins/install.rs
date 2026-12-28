@@ -145,11 +145,11 @@ fn plan(
     if bundled_name(name) && !signed {
         return Err("预装插件只接受通过官方签名验证的插件包。".into());
     }
-    if let Some(requires) = doc
+    let requires = doc
         .get("extensions")
         .and_then(|v| v.get("local.rmt.workbench"))
-        .and_then(|v| v.get("requires"))
-    {
+        .and_then(|v| v.get("requires"));
+    if let Some(requires) = requires {
         compat::check(requires)?;
     }
     let target = Target::find(home, bundled, name)?;
@@ -164,6 +164,7 @@ fn plan(
         return Err("插件包版本低于已安装版本，请使用回退。".into());
     }
     let preview = json!({"name":name,"version":version,
+        "runtimeRequirement":requires.and_then(|v|v.get("runtime")),
         "displayName":if display_name.is_empty(){name}else{display_name},
         "bundled":target.area.bundled,"signed":signed,"enabled":target.enabled,
         "installedVersion":installed.map(|p| &p.version),"installedStamp":installed.map(|p|&p.stamp),

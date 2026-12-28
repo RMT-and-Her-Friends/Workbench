@@ -41,6 +41,7 @@ async function prepare(){
   await writeFile(template,hit,'base64')
   await display(miss)
   await click(role('tool-manage'))
+  await fill(role('policy-source'),'macro','change')
   const policy=role('tool-policy')+'[data-tool="find_image"]'
   await fill(policy,'approve','change')
   await wait('!'+el(role('tool-refresh'))+'.disabled && '+el(policy)+'.value==="approve"')

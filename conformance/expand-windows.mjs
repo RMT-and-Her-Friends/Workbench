@@ -190,11 +190,23 @@ try{
   await sync()
   await plain()
   await nested()
+  // Delete through the editor so the host also removes the corresponding
+  // binding records. Expanded copies must survive removal of every source.
+  for(const id of ['middle','child','guarded']){
+    const row='[data-macro-id="'+id+'"]'
+    await select(id)
+    await click(row+' + '+role('macro-menu'))
+    await click(role('macro-delete'))
+    await click(role('macro-delete-ok'))
+    await wait('!'+el(row))
+  }
   await app.close()
   app=undefined
   const data=await book()
-  data.items=data.items.filter(m=>!['middle','child','guarded'].includes(m.id))
-  await writeFile(library,JSON.stringify(data))
+  for(const id of ['middle','child','guarded']){
+    assert.ok(!data.items.some(m=>m.id===id))
+    assert.ok(!data.bindings.uses[id])
+  }
   await open()
   await run([40,45])
   await select('control')

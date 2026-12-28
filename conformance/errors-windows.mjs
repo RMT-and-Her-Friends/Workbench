@@ -77,6 +77,7 @@ async function select(id){
 }
 async function policy(name,value){
   await click(role('tool-manage'))
+  await fill(role('policy-source'),value==='deny'?'global':'macro','change')
   const input=role('tool-policy')+'[data-tool="'+name+'"]'
   await fill(input,value,'change')
   await wait('!'+el(role('tool-refresh'))+'.disabled && '+el(input)+'.value==='+JSON.stringify(value))

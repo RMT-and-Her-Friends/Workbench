@@ -1,6 +1,7 @@
 //! Local Agent Plugins 1.1.0. Discovery never executes a plugin.
 mod compat;
 pub(crate) mod install;
+mod runtime;
 mod skill;
 pub(crate) mod stdio;
 
@@ -208,6 +209,7 @@ pub struct Plugin {
     description: String,
     version: String,
     requires: Option<Map<String, Value>>,
+    node: Option<runtime::Node>,
     compatibility_error: Option<String>,
     pub stamp: String,
     warnings: Vec<String>,
@@ -466,12 +468,20 @@ impl Plugin {
         let managed = install::revision(&root, &name, bundled, &mut stamp)?;
         let data = home.join("plugin-data").join(format!("p-{name}"));
         let config = root.join("mcp.json");
+        let settings = doc
+            .get("extensions")
+            .and_then(|v| v.get("local.rmt.workbench"))
+            .unwrap_or(&Value::Null);
+        let requires = settings.get("requires");
+        let node = requires
+            .and_then(|r| r.get("runtime"))
+            .and_then(runtime::Node::detect);
         let mut launches = vec![];
         if config.exists() {
             match read(&config) {
                 Ok(raw) => {
                     stamp.update(Sha256::digest(&raw));
-                    launches = stdio::parse(&raw, &root, &data, &mut warnings);
+                    launches = stdio::parse(&raw, &root, &data, node.as_ref(), &mut warnings);
                 }
                 Err(e) => warnings.push(format!("mcp.json 读取失败。{e}")),
             }
@@ -493,11 +503,6 @@ impl Plugin {
                 warnings.push("预装工具包的服务或程序路径不匹配。".into());
             }
         }
-        let settings = doc
-            .get("extensions")
-            .and_then(|v| v.get("local.rmt.workbench"))
-            .unwrap_or(&Value::Null);
-        let requires = settings.get("requires");
         service_policies(settings, &mut launches, &mut warnings);
         let macro_tools = settings
             .get("tools")
@@ -553,6 +558,7 @@ impl Plugin {
             display_name,
             version: field("version"),
             requires: requires.and_then(Value::as_object).cloned(),
+            node,
             compatibility_error: requires.and_then(|value| compat::check(value).err()),
             description: field("description"),
             enabled: false,
@@ -602,10 +608,14 @@ impl Plugin {
         }
     }
 
+    pub(crate) fn services_ready(&self) -> bool {
+        self.enabled && self.node.as_ref().is_none_or(runtime::Node::ready)
+    }
+
     // Only a declared tool block can name a service. Never infer a service
     // from a qualified name, executable or tool alias supplied by the UI.
     pub(crate) fn view_tool(&self, id: &str, index: usize) -> Option<(String, &str)> {
-        if !self.enabled
+        if !self.services_ready()
             || self.bundled
             || self.compatibility_error.is_some()
             || !crate::domain::valid_tool_id(id)
@@ -645,16 +655,24 @@ impl Plugin {
 
     pub(crate) fn package_view(&self) -> Value {
         json!({"name":self.name,"displayName":self.display_name,"version":self.version,
+            "runtime":self.node.as_ref().map(runtime::Node::view),"warnings":self.warnings,
             "compatible":self.compatibility_error.is_none(),"compatibilityError":self.compatibility_error,
             "path":self.root,"enabled":self.enabled,"bundled":self.bundled,"stamp":self.stamp})
     }
     pub fn view(&self) -> Value {
+        let mut warnings = self.warnings.clone();
+        if self.enabled
+            && let Some(node) = self.node.as_ref().filter(|n| !n.ready())
+        {
+            warnings.push(node.warning());
+        }
         json!({"name":self.name,"displayName":self.display_name,"version":self.version,
             "editors":self.enabled.then_some(&self.editors),"views":self.enabled.then_some(&self.views),
             "compatible":self.compatibility_error.is_none(),"requires":self.requires,
+            "runtime":self.node.as_ref().map(runtime::Node::view),
             "compatibilityError":self.compatibility_error,
             "description":self.description,"path":self.root,"enabled":self.enabled,"bundled":self.bundled,
-            "stamp":self.stamp,"warnings":self.warnings,
+            "stamp":self.stamp,"warnings":warnings,
             "servers":self.launches.iter().map(|(id,_)|id).collect::<Vec<_>>(),
             "skills":self.skills.iter().map(|s|s.view()).collect::<Vec<_>>()})
     }
@@ -807,7 +825,13 @@ impl Catalog {
                 // Keep the trust record intact across host upgrades and downgrades.
                 // Both service launch and skill lookup use this effective state.
                 plugin.enabled &= plugin.compatibility_error.is_none();
-                if plugin.enabled && !plugin.launches.is_empty() {
+                #[cfg(unix)]
+                if plugin.enabled
+                    && let Some(node) = &mut plugin.node
+                {
+                    node.probe_enabled(&home, bundled);
+                }
+                if plugin.services_ready() && !plugin.launches.is_empty() {
                     let data = home.join("plugin-data");
                     if let Err(e) = ensure_dir(&data)
                         .and_then(|_| ensure_dir(&data.join(format!("p-{}", plugin.name))))

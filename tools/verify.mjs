@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { readdirSync } from 'node:fs'
+import { existsSync,readdirSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -21,15 +21,17 @@ for (const dir of ['ui','conformance','tools','examples']) {
   }
 }
 run(process.execPath,'--test','conformance/ci-result.test.mjs','conformance/organize-rules.test.mjs',
-  'conformance/tool-definition.test.mjs',
-  'conformance/contributions.test.mjs',
-  'conformance/editor-state.test.mjs','conformance/workbench-state.test.mjs',
+  'conformance/tool-definition.test.mjs','conformance/tool-selection.test.mjs','conformance/drafts.test.mjs',
+  'conformance/contributions.test.mjs','conformance/source-policy.test.mjs',
+  'conformance/editor-state.test.mjs','conformance/workbench-state.test.mjs','conformance/commands.test.mjs',
   'conformance/windows-runtime.test.mjs',
   'conformance/widgets.test.mjs','conformance/text-utils.test.mjs','conformance/view-actions.test.mjs',
   'conformance/action-compose.test.mjs','conformance/action-links.test.mjs','conformance/palette.test.mjs',
+  'conformance/clipboard-links.test.mjs',
   'conformance/expand.test.mjs','conformance/history.test.mjs','conformance/fields.test.mjs','conformance/window-binding.test.mjs','conformance/calendar.test.mjs',
   'conformance/assist.test.mjs','conformance/launcher.test.mjs','optional/browser/runtime.test.mjs','optional/browser/records.test.mjs',
   'conformance/package-graph.test.mjs','conformance/package-resources.test.mjs',
+  'conformance/version-diff.test.mjs','conformance/plugin-impact.test.mjs',
   'conformance/legacy-import.test.mjs','conformance/legacy-steps.test.mjs',
   'conformance/timeline.test.mjs','conformance/playback.test.mjs',
   'conformance/selection.test.mjs','conformance/paste-check.test.mjs','conformance/groups.test.mjs',
@@ -47,6 +49,15 @@ if (!process.argv.includes('--quick')) {
     process.env.RMT_WORKBENCH_EXE = path.join(root, 'target', release ? 'release' : 'debug', 'rmt-workbench.exe')
     run(process.execPath, 'conformance/ai-windows.mjs')
     run(process.execPath, 'conformance/ai-tools-windows.mjs')
+    run(process.execPath, 'conformance/ai-recovery-windows.mjs')
+    run(process.execPath, 'conformance/scope-baseline-windows.mjs')
+    run(process.execPath, 'conformance/source-policy-windows.mjs')
+    run(process.execPath, 'conformance/delivery-windows.mjs')
+    run(process.execPath, 'conformance/upgrade-windows.mjs')
+    run(process.execPath, 'conformance/onboarding-windows.mjs')
+    run(process.execPath, 'conformance/drafts-windows.mjs')
+    run(process.execPath, 'conformance/task-center-windows.mjs')
+    run(process.execPath, 'conformance/commands-windows.mjs')
     run(process.execPath, 'conformance/mcp-windows.mjs')
     run(process.execPath, 'conformance/journal-windows.mjs')
     run(process.execPath, 'conformance/action-windows.mjs')
@@ -61,6 +72,9 @@ if (!process.argv.includes('--quick')) {
     run(process.execPath, 'conformance/plugins-windows.mjs')
     run(process.execPath, 'conformance/compatibility-windows.mjs')
     run(process.execPath, 'conformance/updates-windows.mjs')
+    if(existsSync(path.join(root,'optional/browser/node_modules/playwright-core/package.json')))
+      run(process.execPath, 'conformance/plugin-runtime-windows.mjs')
+    else console.log('SKIP plugin runtime E2E needs optional browser dependencies')
     run(process.execPath, 'conformance/views-windows.mjs')
     run(process.execPath, 'conformance/parallel-macros-windows.mjs')
     run(process.execPath, 'conformance/flows-windows.mjs')
@@ -75,7 +89,12 @@ if (!process.argv.includes('--quick')) {
     run(process.execPath, 'conformance/phase2-windows.mjs')
     run(process.execPath, 'conformance/timeline-windows.mjs')
     run(process.execPath, 'conformance/versions-windows.mjs')
+    run(process.execPath, 'conformance/reference-baseline-windows.mjs')
+    run(process.execPath, 'conformance/reference-flows-windows.mjs')
+    run(process.execPath, 'conformance/recovery-windows.mjs')
+    run(process.execPath, 'conformance/trigger-gate-windows.mjs')
     run(process.execPath, 'conformance/packages-windows.mjs')
+    run(process.execPath, 'conformance/package-dependencies-windows.mjs')
     run(process.execPath, 'conformance/launcher-windows.mjs')
     run(process.execPath, 'conformance/assist-windows.mjs')
     run(process.execPath, 'conformance/p1-desktop-windows.mjs')

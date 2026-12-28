@@ -20,12 +20,50 @@ static EVENTS: OnceLock<EventLoopProxy<Event>> = OnceLock::new();
 #[derive(Debug)]
 pub enum Action {
     Show,
+    Tasks,
+    Status(Status),
     Exit,
     TaskbarCreated,
 }
 
+// Only counts cross into the shell. Never put prompts, macro names or paths
+// into Windows notification history or on the lock screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Status {
+    waiting: u32,
+    errors: u32,
+}
+
+impl Status {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let (waiting, errors) = raw.split_once(',')?;
+        Some(Self {
+            waiting: waiting.parse().ok()?,
+            errors: errors.parse().ok()?,
+        })
+    }
+
+    fn title(self) -> String {
+        match (self.waiting, self.errors) {
+            (0, 0) => "若梦兔 AI".into(),
+            (n, 0) => format!("若梦兔 AI · {n} 项任务待确认"),
+            (0, n) => format!("若梦兔 AI · {n} 项任务失败"),
+            (n, m) => format!("若梦兔 AI · {n} 项待确认 · {m} 项失败"),
+        }
+    }
+}
+
+fn wide<const N: usize>(text: &str) -> [u16; N] {
+    let mut result = [0; N];
+    for (slot, unit) in result.iter_mut().take(N - 1).zip(text.encode_utf16()) {
+        *slot = unit;
+    }
+    result
+}
+
 pub struct Tray {
     data: NOTIFYICONDATAW,
+    status: Status,
     taskbar_created: usize,
     _icon: Owned<HICON>,
 }
@@ -34,10 +72,6 @@ impl Tray {
     pub fn install(window: &Window, proxy: EventLoopProxy<Event>) -> Option<Self> {
         let hwnd = HWND(window.hwnd() as _);
         let icon = rabbit().ok()?;
-        let mut tip = [0; 128];
-        for (slot, unit) in tip.iter_mut().zip("若梦兔 AI".encode_utf16()) {
-            *slot = unit;
-        }
         let data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -45,7 +79,7 @@ impl Tray {
             uCallbackMessage: CALLBACK,
             uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP,
             hIcon: *icon,
-            szTip: tip,
+            szTip: wide(&Status::default().title()),
             Anonymous: NOTIFYICONDATAW_0 {
                 uVersion: NOTIFYICON_VERSION_4,
             },
@@ -61,10 +95,34 @@ impl Tray {
         }
         let tray = Self {
             data,
+            status: Status::default(),
             taskbar_created,
             _icon: icon,
         };
         tray.ensure_visible().then_some(tray)
+    }
+
+    pub fn update(&mut self, status: Status, background: bool) {
+        if status == self.status {
+            return;
+        }
+        let alert = background
+            && (status.waiting > self.status.waiting
+                || (status.errors > 0 && self.status.errors == 0));
+        self.status = status;
+        self.data.szTip = wide(&status.title());
+        // Do not keep NIF_INFO on the persistent icon. Reinstallation after
+        // Explorer restarts must not replay old notifications.
+        let mut change = self.data;
+        change.uFlags = NIF_TIP | NIF_SHOWTIP | NIF_INFO;
+        if alert {
+            change.szInfoTitle = wide(&status.title());
+            change.szInfo = wide("点击打开任务中心，查看详情。");
+            change.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+        }
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &change);
+        }
     }
 
     // Also called before hiding. Explorer may have been restarted since
@@ -100,6 +158,7 @@ unsafe extern "system" fn callback(
     } else if msg == CALLBACK && (lp.0 as u32) >> 16 == ICON_ID {
         match lp.0 as u32 & 0xffff {
             NIN_SELECT | KEY_SELECT => Some(Action::Show),
+            NIN_BALLOONUSERCLICK => Some(Action::Tasks),
             WM_CONTEXTMENU => menu(hwnd, wp).unwrap_or(Some(Action::Show)),
             _ => None,
         }
@@ -119,6 +178,7 @@ fn menu(hwnd: HWND, point: WPARAM) -> windows::core::Result<Option<Action>> {
     unsafe {
         let menu = Owned::new(CreatePopupMenu()?);
         AppendMenuW(*menu, MF_STRING, 1, w!("打开工作台"))?;
+        AppendMenuW(*menu, MF_STRING, 3, w!("任务中心"))?;
         AppendMenuW(*menu, MF_SEPARATOR, 0, None)?;
         AppendMenuW(*menu, MF_STRING, 2, w!("退出若梦兔"))?;
         // A tray menu needs a foreground owner and a posted message on dismissal.
@@ -135,10 +195,22 @@ fn menu(hwnd: HWND, point: WPARAM) -> windows::core::Result<Option<Action>> {
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         Ok(match command.0 {
             1 => Some(Action::Show),
+            3 => Some(Action::Tasks),
             2 => Some(Action::Exit),
             _ => None,
         })
     }
+}
+
+#[test]
+fn tray_accepts_only_task_counts() {
+    assert!(Status::parse("1,2,3").is_none());
+    assert!(Status::parse("1,private").is_none());
+    assert_eq!(Status::parse("0,0").unwrap().title(), "若梦兔 AI");
+    assert_eq!(
+        Status::parse("2,1").unwrap().title(),
+        "若梦兔 AI · 2 项待确认 · 1 项失败"
+    );
 }
 
 // Mint rabbit silhouette from the wordmark, in the icon's native BGRA format.

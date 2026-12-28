@@ -71,6 +71,8 @@ struct Job<'a> {
     id: &'a str,
     #[serde(default)]
     blocked: Option<bool>,
+    #[serde(default)]
+    revision: Option<&'a str>,
     #[serde(default, rename = "macroId")]
     macro_id: Option<&'a str>,
 }
@@ -136,9 +138,10 @@ impl Inbox {
                     }
                 }
                 "macro.triggerGate" | "macro.ready" => {
-                    gate = job
-                        .blocked
-                        .map(|blocked| self.macros.gate(cmd.epoch, blocked));
+                    gate = job.blocked.map(|blocked| {
+                        self.macros
+                            .gate(cmd.epoch, job.revision, blocked, job.macro_id)
+                    });
                 }
                 _ => {}
             }

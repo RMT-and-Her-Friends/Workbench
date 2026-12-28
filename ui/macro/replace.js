@@ -19,7 +19,6 @@ export function replacementTools({items,active,selected,save,rename}){
     input.spellcheck=false
     const one=button(name+'-one','替换',()=>preview(true))
     const all=button(name+'-all','全部替换',()=>preview(false))
-    one.title='预览单处替换'
     all.title='预览并选择要替换的内容'
     const row=h('div','mr-controls',icon('replace'),input,one,all)
     const search=field.parentElement
@@ -37,19 +36,20 @@ export function replacementTools({items,active,selected,save,rename}){
       input.value=''
       refresh()
     }
+    function updateSelection(){
+      const focus=!local&&current()
+      const readOnly=focus&&(!focus.stepId||focus.stepId==='$output')
+      one.disabled=!field.value||!!readOnly
+      one.title=readOnly?'此结果仅供定位，请选择可替换的步骤':'预览单处替换'
+    }
     function refresh(){
-      one.disabled=all.disabled=!field.value
+      all.disabled=!field.value
+      updateSelection()
       cursor=null
       range='all'
     }
     field.addEventListener('input',refresh)
     input.oninput=refresh
-    input.onkeydown=e=>{
-      if(e.key!=='Enter'||e.isComposing)return
-      e.preventDefault()
-      e.stopPropagation()
-      if(!e.repeat)one.click()
-    }
     function preview(single){
       const query=field.value,replacement=input.value
       if(!query)return
@@ -97,7 +97,7 @@ export function replacementTools({items,active,selected,save,rename}){
       const header=h('div','mr-toolbar',scope,single?null:selectAll,total,...(single?[back,forward]:[]))
       const footer=h('div','ma-buttons',cancel,apply)
       const d=dialog('替换预览',h('div','mr-preview ma-preview',header,list,error,footer))
-      let entries,occurrences,position,bindings
+      let entries,occurrences,position,bindings,readOnlyStep
       function load(){
         const chosen=scope.value
         const owners=targets.filter(m=>{
@@ -115,6 +115,10 @@ export function replacementTools({items,active,selected,save,rename}){
             JSON.stringify(row.path)===cursor.path&&row.before===cursor.value&&match.start===cursor.offset)
           if(next>=0)position=next
         }
+        // A search hit can be just a variable binding or an action label.
+        // Do not start a single replacement in another step by accident.
+        readOnlyStep=single&&!local&&focus&&position<0&&chosen==='all'
+        if(readOnlyStep)occurrences=[]
         position=Math.max(0,position)
         bindings=matchingVariables(owners,query,subset)
         draw(single?null:rows)
@@ -154,6 +158,7 @@ export function replacementTools({items,active,selected,save,rename}){
           entries.push({row,boxes,matches,diff})
           list.append(group)
         }
+        if(readOnlyStep)list.append(h('p','mr-empty','所选步骤没有可替换的文本。'))
         if(bindings.length){
           const vars=h('div','mr-bindings',h('strong','','变量绑定'),h('p','','变量需单独重命名，确认时会列出完整影响范围。'))
           for(const link of bindings){
@@ -167,7 +172,7 @@ export function replacementTools({items,active,selected,save,rename}){
           }
           list.append(vars)
         }
-        if(!entries.length&&!bindings.length)list.append(h('p','mr-empty','此范围内没有可替换的文本。'))
+        if(!entries.length&&!bindings.length&&!readOnlyStep)list.append(h('p','mr-empty','此范围内没有可替换的文本。'))
         list.scrollTop=0
         update()
       }
@@ -217,7 +222,7 @@ export function replacementTools({items,active,selected,save,rename}){
       load()
     }
     reset()
-    return {show,reset,toggle}
+    return {show,reset,toggle,updateSelection}
   }
 }
 

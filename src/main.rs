@@ -23,6 +23,7 @@ mod trace;
 #[cfg(windows)]
 mod tray;
 mod updates;
+mod upgrade;
 mod wake;
 #[cfg(windows)]
 mod webview_runtime;

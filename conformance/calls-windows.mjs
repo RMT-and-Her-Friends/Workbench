@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import {getTargets,launch,root,setValue} from './windows.mjs'
+import {getTargets,launch,reviewShot,root,setValue} from './windows.mjs'
 
 const port=9401
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-calls-'))
@@ -12,6 +12,7 @@ const variable=(id,op,value)=>({kind:'variable',id,scope:'macro',name:'金额',o
 const done=id=>({kind:'return',id,value:{$var:'宏.金额'}})
 const items=[
   {kind:'macro',parent:null,id:'parent',name:'汇总',steps:[variable('initial','set',40)]},
+  {kind:'macro',parent:null,id:'copy',name:'计算小计',steps:[{kind:'comment',id:'old',note:'这个是旧版本'}]},
   {kind:'macro',parent:null,id:'child',name:'计算小计',steps:[
     variable('base','set',{$var:'参数.原价'}),
     variable('extra','add',{$var:'参数.运费'}),
@@ -48,7 +49,20 @@ async function prepare(){
   await open()
   await click(role('macro-add'))
   await click('[data-macro-tool="call"]')
-  await fill(role('call-target'),'child','change')
+  const labels=await ui('[...'+el(role('call-target'))+'.options].filter(o=>o.value).map(o=>o.text)')
+  assert.deepEqual(labels,['计算小计 · copy','计算小计 · child'])
+  await click(role('call-preview'))
+  assert.match(await ui(el('.mc-call-preview')+'.textContent'),/这个是旧版本/)
+  await fill(role('call-preview-choice'),'child','change')
+  assert.equal(await ui(el('.mc-call-preview')+'.childElementCount'),3)
+  await reviewShot(app,'12-call')
+  await click(role('call-preview-close'))
+  assert.equal(await ui(el(role('call-target'))+'.value'),'')
+  await click(role('call-preview'))
+  await fill(role('call-preview-choice'),'child','change')
+  await click(role('call-preview-use'))
+  assert.equal(await ui(el(role('call-target'))+'.value'),'child')
+  console.log('PASS same-path macros have distinct IDs, preview is read-only and selection is explicit')
   await click(role('call-add'))
   await fill(role('call-name'),'原价')
   await click(role('call-bind'))

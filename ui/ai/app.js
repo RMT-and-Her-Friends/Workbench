@@ -3,15 +3,40 @@ import {h} from '../dom.js'
 import {initUpdates} from '../updates.js'
 import {initExtensions} from '../views/extensions.js'
 import {request, runtimeEvents, exit} from '../protocol.js'
-import {find, role, detail, tool, glyph, notify, editSettings, pickModel, confirmAction} from './controls.js'
+import {find, role, detail, tool, glyph, notify, editSettings, pickModel, confirmAction, reviewAction} from './controls.js'
 import {markdown} from './markdown.js'
-import {initMacros, leaveMacros, suspendMacros, flushMacros, macrosSaved, macroKeys} from '../macro/app.js'
-import {side,revealGroup,dismissOverlay} from '../views/sidebars.js'
-import {initTools, startTools, selectedTools, pendingRevocation, toolControls, updateStep, interruptSteps, toolTrace} from './tools.js'
+import {draftBook} from './drafts.js'
+import {initMacros, leaveMacros, suspendMacros, flushMacros, macrosSaved, macroCommandState, reviewPlugin, checkTools} from '../macro/app.js'
+import {guardRecordingExit} from '../macro/record.js'
+import {side,revealGroup,dismissOverlay,overlayOpen} from '../views/sidebars.js'
+import {createCommands} from '../commands.js'
+import {initTools, switchDraftTools, startTools, selectedTools, selectedPlugins, pendingRevocation, toolControls, updateStep, interruptSteps, toolTrace} from './tools.js'
 
 const main = find('main'), thread = find('.thread'), messages = find('.messages'), nav = find('nav')
 const composer = role('composer'), search = role('search'), scroll = role('scroll')
-const jobs = new Map(), drafts = new Map(), writes = new Map(), unsaved = new Set(), deleting = new Set()
+const jobs = new Map(), writes = new Map(), unsaved = new Set(), deleting = new Set()
+const drafts = draftBook({uuid,report:notify})
+let composing = drafts.open()
+const editingPrompts = new WeakSet()
+const chatTasks = {
+  jobs,
+  stop,
+  open(id) {
+    const chat = chats.find(item => item.id === id)
+    if (!chat || deleting.has(chat)) return notify('对话正在删除或已移除。')
+    search.value = ''
+    dismissOverlay()
+    show(chat)
+    historyList()
+    bottom()
+    const card = messages.lastElementChild?.querySelector('.permission')
+    if (card) {
+      card.tabIndex = -1
+      card.focus({preventScroll:true})
+      card.scrollIntoView({block:'center'})
+    }
+  }
+}
 let chats = [], active = null, settings, closing = false, follow = true
 
 function uuid() {
@@ -21,6 +46,7 @@ function uuid() {
   return [...bytes].map((n,i) => ([4,6,8,10].includes(i) ? '-' : '') + n.toString(16).padStart(2,'0')).join('')
 }
 
+const preparing = new Set(), dispatches = new Set()
 function save(chat) {
   if (deleting.has(chat) || failedDeletes.has(chat)) return
   return enqueue(chat,async () => {
@@ -30,7 +56,8 @@ function save(chat) {
       const job = jobs.get(chat)
       const record = job?.retry && job.reply.steps?.length
         ? {...chat,messages:[...chat.messages,job.reply]} : chat
-      await request('ai.put',record)
+      const receipt = await request('ai.put',record)
+      chat.revision = receipt.revision
       if (!deleting.has(chat)) unsaved.delete(chat)
     } catch (error) {
       unsaved.add(chat)
@@ -59,6 +86,39 @@ const filter = historySearch({request,changed:historyList,report:error=>notify(d
 runtimeEvents.addEventListener('workspace',history.cancel)
 runtimeEvents.addEventListener('open-plugin-page',history.cancel)
 
+function draftTitle(item) {
+  return item.text.slice(0,96).trim().replace(/\s+/g,' ') || '空白草稿'
+}
+
+function draftRow(item) {
+  const title = draftTitle(item)
+  const btn = h('button','chat-item',h('span','',title))
+  btn.dataset.role = 'draft-item'
+  btn.title = title
+  btn.onclick = () => show(null,item)
+  if (composing === item) {
+    btn.classList.add('active')
+    if (!document.body.matches('.macro-mode,.extension-mode')) btn.ariaCurrent = 'true'
+  }
+  const remove = tool('trash','删除草稿',() => confirmAction({
+    title:'删除草稿？',description:'「'+draftTitle(item)+'」将从本机删除，无法恢复。',
+    label:'删除',action:'confirm-delete-draft',accept:() => {
+      if (closing) return
+      drafts.edit(item,'')
+      if (composing === item) {
+        composing = drafts.open()
+        switchDraftTools(composing)
+        composer.value = ''
+        resize()
+        composer.focus()
+      }
+      historyList()
+    }
+  }))
+  remove.dataset.role = 'delete-draft'
+  return h('div','draft-row',btn,remove)
+}
+
 function historyList(retry = false) {
   const query = search.value.trim().toLowerCase()
   filter.search(query,retry)
@@ -67,12 +127,14 @@ function historyList(retry = false) {
   start.setHours(0,0,0,0)
   const today = +start, yesterday = start.setDate(start.getDate()-1), week = start.setDate(start.getDate()-6)
   const rows = document.createDocumentFragment()
+  const pendingDrafts = drafts.list(query)
+  if (pendingDrafts.length) rows.append(h('h3','','新对话草稿'),...pendingDrafts.map(draftRow))
   const allToday = results.length && results.at(-1).updated >= today
   let section
   for (const chat of results) {
     const label = query ? '搜索结果' : chat.updated >= today ? '今天' : chat.updated >= yesterday ? '昨天' :
       chat.updated >= week ? '最近 7 天' : '更早'
-    if ((query || !allToday) && section !== label) rows.append(h('h3','',section = label))
+    if ((query || !allToday || pendingDrafts.length) && section !== label) rows.append(h('h3','',section = label))
     const btn = h('button', 'chat-item', h('span','',chat.title))
     btn.dataset.role = 'chat-item'
     btn.title = chat.title
@@ -83,6 +145,7 @@ function historyList(retry = false) {
     }
     if (jobs.get(chat)?.approval) btn.append(h('small','approval-badge','待确认'))
     else if (jobs.has(chat)) btn.append(h('i','pulse'))
+    else if (drafts.has(chat)) btn.append(h('small','draft-badge','草稿'))
     rows.append(btn)
   }
   if (filter.status === 'searching') {
@@ -94,7 +157,7 @@ function historyList(retry = false) {
     button.dataset.role = 'retry-search'
     button.onclick = () => historyList(true)
     rows.append(h('p','',label),button)
-  } else if (!results.length) {
+  } else if (!results.length && !pendingDrafts.length) {
     rows.append(h('p','',query ? '没有匹配的对话' : '还没有对话'))
   }
   nav.replaceChildren(rows)
@@ -108,14 +171,16 @@ function controls() {
   stopButton.disabled = !!job?.stopping
   stopButton.title = stopButton.ariaLabel = job?.stopping ? '正在停止生成…' : '停止生成 (Esc)'
   role('send').hidden = busy
-  role('send').disabled = deleting.has(active) || !composer.value.trim() || !settings
+  role('send').disabled = preparing.has(active) || deleting.has(active) || !composer.value.trim() || !settings
   role('delete-chat').hidden = role('rename').hidden = !active
-  role('rename').disabled = deleting.has(active)
+  role('rename').disabled = deleting.has(active) || preparing.has(active)
+  role('delete-chat').disabled = preparing.has(active)
   role('rename').firstElementChild.textContent = active?.title ?? ''
   const picker = role('model-picker')
-  picker.querySelector('span').textContent = settings?.model || '选择模型'
+  picker.querySelector('span').textContent = settings?.model || '配置模型'
   picker.title = settings?.model ? settings.model + '\n' + settings.base : '连接模型服务'
-  composer.placeholder = deleting.has(active) ? '正在核对删除，暂时无法发送' : active ? '继续对话' : '输入消息，向 AI 提问'
+  composer.placeholder = deleting.has(active) ? '正在核对删除，暂时无法发送' : !settings?.model ?
+    '输入问题，发送前请先配置 AI 模型' : active ? '继续对话' : '输入消息，向 AI 提问'
 }
 
 function resize() {
@@ -173,11 +238,18 @@ function renderMessage(message, last) {
       const edit = tool('pen','重新编辑提问',() => {
         composer.focus()
         if (composer.value && composer.value !== question) return notify('已保留草稿。清空输入框后可重新编辑原提问。')
+        editingPrompts.add(message)
         composer.value = question
-        resize()
+        composer.oninput()
       })
       edit.dataset.role = 'edit-prompt'
       actions.append(edit)
+      if (status !== 'done' && message.steps.some(step => step.state === 'success')) {
+        const recover = h('button','recover-tools','仅整理已有结果')
+        recover.dataset.role = 'recover-tools'
+        recover.onclick = () => send(false,true)
+        actions.append(recover)
+      }
     } else if (active.messages.at(-2)?.role === 'user') {
       const retry = tool('reload','重新生成',() => send(true))
       retry.dataset.role = 'retry'
@@ -197,14 +269,15 @@ function render() {
   resize()
 }
 
-function show(chat = null) {
+function show(chat = null, item = drafts.open(chat)) {
   runtimeEvents.dispatchEvent(new Event('workspace'))
   leaveMacros()
   if (active === chat && chat) { resize(); composer.focus(); return }
-  if (composer.value) drafts.set(active,composer.value)
-  else drafts.delete(active)
+  drafts.flush()
   active = chat
-  composer.value = drafts.get(active) ?? ''
+  composing = item
+  if (!chat) switchDraftTools(item)
+  composer.value = item.text
   follow = true
   render()
   composer.focus()
@@ -219,59 +292,143 @@ function configure(choose = false) {
   })
 }
 
-function send(retry = false) {
+function toolSummary(message) {
+  return message.steps.map(({seq,name,state,output}) => {
+    const result = state === 'success' ? '已成功'+(output ? ' · '+output : '') :
+      state === 'denied' ? '已拒绝' : state === 'error' ? '报错，效果需核实' : '已中断，效果需核实'
+    return seq+'. '+name+'　'+result
+  }).join('\n')
+}
+
+function confirmHistory(preview) {
+  const {base,model,questions,answers,kind,tools,skill,summary} = preview
+  const target = model+' · '+base
+  if (kind === 'summary') return reviewAction('将这次工具摘要发给新服务？',
+    '接收方为 '+target+'。仅发送下方的原提问和工具摘要，不会调用工具，也不会授权后续发送整段历史。',
+    [['include','仅发送以下内容','primary']],summary)
+  const ask = kind === 'ask'
+  const scope = '历史包含 '+questions+' 条提问、'+answers+' 条回复'+(ask ? '，另附本轮新问题。' : '，不含待重新生成的回复。')
+  const options = ask ? [['fresh','只发新问题','primary']] : []
+  options.push(['include','带历史继续',ask?'':'primary'])
+  return reviewAction('确认对话历史的接收方',
+    '当前连接已更改，或无法核实原服务。\n接收方为 '+target+'\n'+scope+
+    (skill?'本轮包含所选技能的说明。':'')+(tools?'模型可申请使用 '+tools+' 个工具。':'')+
+    '\n带历史继续后，此对话的后续追问将发往该连接。'+(ask?'只发新问题会另建对话，保留原对话。':''),options)
+}
+
+async function send(retry = false, recoveryOnly = false) {
+  const owner = active
+  if (preparing.has(owner)) return
+  preparing.add(owner)
+  controls()
+  try { await sendTurn(retry,recoveryOnly) }
+  catch (error) { notify(detail(error)) }
+  finally { preparing.delete(owner); controls() }
+}
+
+async function sendTurn(retry, recoveryOnly) {
   const content = composer.value.trim()
-  if (closing || deleting.has(active) || jobs.has(active) || (!retry && !content)) return
+  if (closing || deleting.has(active) || jobs.has(active) || (!retry && !recoveryOnly && !content)) return
   if (retry && (!active || active.messages.at(-1)?.steps?.length)) return
   if (!settings?.model) return configure()
   // Do not consume the draft or create a generation until the host has
   // acknowledged the selection change. Revalidate the UI after the wait.
-  const pending = pendingRevocation(active)
-  if (pending) {
-    const owner = active, profile = settings, draft = composer.value
-    return pending.then(ok => {
-      if (ok && active === owner && settings === profile && composer.value === draft) send(retry)
-    })
+  const owner = active, profile = settings, draft = composer.value, item = composing
+  const unchanged = () => !closing && active === owner && composing === item && profile === settings &&
+    draft === composer.value && !deleting.has(owner) && !jobs.has(owner)
+  const pending = pendingRevocation(owner)
+  if (pending && (!await pending || !unchanged())) return
+  while (writes.has(owner)) {
+    await writes.get(owner)
+    if (!unchanged()) return
   }
-  history.cancel()
-  const now = Date.now()
-  if (!active) {
-    drafts.delete(null)
-    const title = Array.from(content.replace(/\s+/g,' ')).slice(0,48).join('')
-    active = {id:uuid(),title,created:now,updated:now,messages:[]}
-    startTools(active)
+  if (unsaved.has(owner)) {
+    await save(owner)
+    if (unsaved.has(owner) || !unchanged()) return
   }
-  const chat = active
-  failedDeletes.delete(chat)
-  if (!retry) {
-    chat.messages.push({role:'user',content})
-    drafts.delete(chat)
-    composer.value = ''
-  }
-  const context = retry ? chat.messages.slice(0,-1) : chat.messages
-  const turns = context.filter(m => m.role === 'user' || (m.content.trim() && (!m.status || m.status === 'done')))
-    .map(({role,content}) => ({role,content}))
-  const reply = {role:'assistant',content:'',status:'streaming',model:settings.model}
-  const job = {chat, reply, retry, id:uuid(), lastSaved:now, base:settings.base}
-  jobs.set(chat,job)
-  if (!retry) chat.messages.push(reply)
-  chat.updated = now
-  chats = [chat,...chats.filter(item => item !== chat)]
-  search.value = ''
-  nav.scrollTop = 0
-  follow = true
-  save(chat)
-  request('ai.generate',{id:job.id,chatId:chat.id,tools:selectedTools(chat),base:settings.base,model:settings.model,messages:turns})
-    .catch(error => {
-      if (jobs.get(chat) !== job) return
-      if (error.code === 'hostTimeout' || error.code === 'disconnected') {
-        notify('未能确认生成已启动，正在停止。')
-        return stop(chat)
+  const previous = active?.messages.at(-1)
+  let summary
+  if (!retry && previous?.steps?.length) {
+    const chat = active, profile = settings, draft = composer.value
+    const same = content === chat.messages.findLast(m => m.role === 'user')?.content
+    const interrupted = previous.status !== 'done'
+    const completed = previous.steps.some(step => step.state === 'success')
+    if (recoveryOnly || same || editingPrompts.has(previous) || (interrupted && completed)) {
+      const preview = toolSummary(previous)
+      const choices = []
+      if (!recoveryOnly) choices.push(['resend-tools',selectedTools(chat).length ? '仍带工具发送' : '按纯文字发送','danger'])
+      if (interrupted && completed && (same || recoveryOnly)) choices.push(['summarize-tools','仅整理结果','primary'])
+      const warning = recoveryOnly ? '仅发送原提问和下列摘要，不调用工具。' :
+        '再次发送可能重复执行已完成的操作。'+(choices.length > 1 ? '仅整理结果只发送原提问和下列摘要，不调用工具。' : '')
+      const choice = await reviewAction('核对上次工具执行记录',warning+'\n接收方为 '+profile.model+' · '+profile.base,choices,preview)
+      if (!choice || closing || chat !== active || profile !== settings || draft !== composer.value ||
+          jobs.has(chat) || deleting.has(chat) || previous !== chat.messages.at(-1)) return
+      if (choice === 'summarize-tools') {
+        summary = preview
+        retry = true
       }
-      finish(job, 'error', detail(error))
-    })
-  render()
-  composer.focus()
+    }
+  } else if (recoveryOnly) return
+  if (!unchanged()) return
+  const kind = summary ? 'summary' : retry ? 'retry' : 'ask'
+  const tools = summary ? [] : selectedTools(owner)
+  const turn = {id:uuid(),chatId:owner?.id ?? uuid(),forkId:uuid(),revision:owner?.revision,
+    kind,content:retry?'':content,tools,base:profile.base,model:profile.model,updated:Date.now()}
+  const current = () => unchanged() && owner?.revision === turn.revision &&
+    !writes.has(owner) && !unsaved.has(owner) && !pendingRevocation(owner) &&
+    (summary || JSON.stringify(tools) === JSON.stringify(selectedTools(owner)))
+  const {ticket,preview} = await request('ai.prepare',turn)
+  let dispatched = false
+  try {
+    if (!current()) return
+    const decision = preview ? await confirmHistory(preview) : 'send'
+    if (!decision) return
+    if (!current()) return notify('对话或发送选项已变化，请重新发送。')
+    history.cancel()
+    const fresh = decision === 'fresh'
+    const creating = !owner || fresh
+    const chat = creating ? {id:fresh?turn.forkId:turn.chatId,created:turn.updated,messages:[]} : owner
+    // The host persists this turn and acknowledges it before releasing model events.
+    const dispatch = request('ai.generate',{...turn,ticket,decision})
+    dispatched = true
+    dispatches.add(dispatch)
+    try {
+      const receipt = await dispatch
+      chat.revision = receipt.revision
+      chat.title = receipt.title
+    } catch (error) {
+      if (error.code === 'hostTimeout' || error.code === 'disconnected') {
+        await request('ai.stop',{id:turn.id}).catch(()=>{})
+        return notify('未能确认生成已启动，已请求停止。草稿已保留，请核对历史后再试。')
+      }
+      throw error
+    } finally { dispatches.delete(dispatch) }
+    if (previous) editingPrompts.delete(previous)
+    if (creating) startTools(chat,owner)
+    failedDeletes.delete(chat)
+    if (!retry) chat.messages.push({role:'user',content})
+    const reply = {role:'assistant',content:'',status:'streaming',model:profile.model}
+    const job = {chat,reply,retry,id:turn.id,lastSaved:turn.updated,base:profile.base,plugins:selectedPlugins(tools)}
+    if (summary) job.recoveredSteps = previous.steps
+    jobs.set(chat,job)
+    chatTasks.update(job)
+    if (!retry) chat.messages.push(reply)
+    chat.updated = turn.updated
+    chats = [chat,...chats.filter(row => row !== chat)]
+    const consume = !retry || (summary && !recoveryOnly)
+    if (consume && item.text === draft) drafts.edit(item,'')
+    if (active !== owner || composing !== item || composer.value !== draft) return historyList()
+    if (consume) composer.value = ''
+    active = chat
+    if (creating) composing = drafts.open(chat)
+    search.value = ''
+    nav.scrollTop = 0
+    follow = true
+    render()
+    composer.focus()
+  } finally {
+    if (!dispatched) request('ai.discard',{ticket}).catch(()=>{})
+  }
 }
 
 function finish(job,status,error) {
@@ -280,10 +437,12 @@ function finish(job,status,error) {
   job.approval = null
   interruptSteps(job.reply)
   jobs.delete(job.chat)
+  chatTasks.finish(job,status)
   job.reply.status = status
   if (error) job.reply.error = error
   if (job.retry) {
     if (status === 'done' && !job.cancelled && job.reply.content.trim()) {
+      if (job.recoveredSteps) job.reply.steps = job.recoveredSteps
       job.chat.messages.splice(-1,1,job.reply)
     } else {
       if (job.reply.steps?.length) {
@@ -315,11 +474,13 @@ function stop(chat) {
   }, error => {
     if (jobs.get(chat) !== job) return true
     job.stopping = null
+    chatTasks.update(job)
     if (chat === active) controls()
     notify('未能确认停止，任务可能仍在运行，请重试。'+(error.detail || ''))
     return false
   })
   if (chat === active) controls()
+  chatTasks.update(job)
   return job.stopping
 }
 
@@ -335,7 +496,10 @@ runtimeEvents.addEventListener('ai.tool',({detail:{id,step,ticket,...transient}}
   if (!job) return
   const wasPending = !!job.approval
   updateStep(job,step,ticket,transient)
-  if (wasPending !== !!job.approval) historyList()
+  if (wasPending !== !!job.approval) {
+    chatTasks.update(job)
+    historyList()
+  }
   if (ticket || (['success','denied','error'].includes(step.state) && step.seq === job.reply.steps.length)) save(job.chat)
   if (job.chat !== active) return
   messages.lastElementChild.replaceWith(renderMessage(job.reply,true))
@@ -370,6 +534,7 @@ role('rename').onclick = () => {
     if (closing || deleting.has(chat)) return
     failedDeletes.delete(chat)
     chat.title = name
+    chatTasks.rename(chat)
     controls()
     historyList()
     save(chat)
@@ -409,8 +574,9 @@ role('delete-chat').onclick = () => {
           }
         }
         chats = chats.filter(item => item !== chat)
+        chatTasks.remove(chat.id)
+        drafts.edit(drafts.open(chat),'')
         if (active === chat) show()
-        drafts.delete(chat)
         unsaved.delete(chat)
         deleting.delete(chat)
         historyList()
@@ -420,83 +586,95 @@ role('delete-chat').onclick = () => {
 
 const sidebar = role('sidebar-toggle')
 side.addEventListener('layoutchange',()=>{if(settings&&!document.body.classList.contains('macro-mode'))resize()})
-initUpdates()
-const extensions=initExtensions({suspendMacros,resize})
-const loadMacros = initMacros({uuid,isClosing:()=>closing})
+initUpdates({review:name=>reviewPlugin(name,jobs),checkTools})
+const commands = createCommands()
+const extensions=initExtensions({suspendMacros,resize,commands})
+const loadMacros = initMacros({uuid,isClosing:()=>closing,chatTasks,commands})
 function collapse(hidden) {
   document.body.classList.toggle('collapsed',hidden)
   sidebar.ariaExpanded = String(!hidden)
   sidebar.ariaLabel = sidebar.title = hidden ? '展开侧栏' : '收起侧栏'
   resize()
 }
-sidebar.onclick = () => collapse(!document.body.classList.contains('collapsed'))
-role('new-chat').onclick = role('new-chat-compact').onclick = () => {
+commands.bind('sidebar.toggle',sidebar,() => collapse(!document.body.classList.contains('collapsed')))
+commands.bind('chat.new',role('new-chat'),() => {
   search.value = ''
+  if (!active && composing.text) {
+    revealGroup('recent-toggle')
+    nav.scrollTop = 0
+  }
   show()
-}
-role('settings').onclick = () => configure()
+})
+role('new-chat-compact').onclick = () => commands.execute('chat.new')
+commands.bind('settings.open',role('settings'),() => configure())
 role('model-picker').onclick = () => configure(true)
-role('stop').onclick = () => stop(active)
-role('send').onclick = () => send()
+commands.bind('chat.stop',role('stop'),() => stop(active))
+commands.bind('chat.send',role('send'),() => send())
+commands.register('chat.search',() => {
+  collapse(false)
+  search.focus()
+  search.select()
+})
+commands.register('chat.leaveSearch',() => {
+  search.value = ''
+  historyList()
+  const target = document.body.classList.contains('macro-mode') ? find('#macro-workspace') :
+    document.body.classList.contains('extension-mode') ? sidebar : composer
+  target.focus({preventScroll:true})
+})
+commands.register('chat.searchAgain',() => historyList(true))
+commands.register('side.close',dismissOverlay)
+commands.register('tools.leave',() => {
+  const field = role('chat-tool-search')
+  field.value = ''
+  field.dispatchEvent(new Event('input'))
+  composer.focus()
+})
+commands.listen(area => ({...area==='editor' && macroCommandState(),overlay:overlayOpen()}))
 search.onfocus = () => revealGroup('recent-toggle')
 search.oninput = () => { revealGroup('recent-toggle'); historyList(true) }
-search.onkeydown = event => {
-  if (event.key === 'Enter' && !event.isComposing && !event.repeat) historyList(true)
-}
-composer.oninput = () => { history.cancel(); resize() }
-composer.onkeydown = e => {
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
-    e.preventDefault()
-    if (!e.repeat) send()
+composer.oninput = () => {
+  if (!composer.value) editingPrompts.delete(active?.messages.at(-1))
+  history.cancel()
+  const hadText = !!composing.text
+  drafts.edit(composing,composer.value)
+  if (hadText !== !!composer.value || search.value) historyList()
+  else if (!active && composer.value) {
+    const btn = nav.querySelector('[data-role=draft-item].active')
+    if (btn) btn.title = btn.firstElementChild.textContent = draftTitle(composing)
   }
-}
-document.onkeydown = e => {
-  if (closing) return
-  if(!e.isComposing&&extensions.key(e))return
-  if (!e.isComposing && macroKeys(e)) return
-  if (e.isComposing || find('dialog[open],.picker,#tool-menu:popover-open') || !settings) return
-  if (e.key === 'Escape') {
-    if (dismissOverlay()) return
-    if (document.activeElement === search) { search.value = ''; historyList(); composer.focus() }
-    else stop(active)
-    return
-  }
-  if (!(e.metaKey || e.ctrlKey) || e.altKey) return
-  switch (e.key.toLowerCase()) {
-    case 'n': role('new-chat').click(); break
-    case 'k': collapse(false); search.focus(); search.select(); break
-    case 'b': sidebar.click(); break
-    case ',': configure(); break
-    default: return
-  }
-  e.preventDefault()
+  resize()
 }
 const suggestions = find('.suggestions'), prompts = [...suggestions.children]
 const welcome = find('.welcome h1'), greeting = welcome.textContent
 for (const btn of prompts) btn.onclick = () => {
   composer.value = btn.dataset.prompt + (composer.value ? '\n' + composer.value : '')
-  resize()
+  composer.oninput()
   composer.focus()
 }
 const fileInput = find('input[type=file]')
 role('insert').onclick = () => fileInput.click()
 fileInput.onchange = async () => {
-  const file = fileInput.files[0], chat = active
+  const file = fileInput.files[0], owner = composing
   fileInput.value = ''
   if (!file) return
   if (file.size > 256*1024) return notify('请选择 256 KB 以内的文本文件。')
   try {
     const text = new TextDecoder('utf-8',{fatal:true}).decode(await file.arrayBuffer())
     if (text.includes('\0')) throw new Error()
-    if (chat !== active) return notify('对话已切换，请重新选择文件。')
+    if (closing || owner !== composing) return notify('对话已切换，请重新选择文件。')
     composer.setRangeText('\n' + file.name + '\n' + text + '\n',composer.selectionStart,composer.selectionEnd,'end')
-    resize()
+    composer.oninput()
     composer.focus()
   } catch { notify('无法读取文件，请选择 UTF-8 文本。') }
 }
 
 window.rmtClose = window.rmtRequestClose = async () => {
   if (closing) return
+  if (guardRecordingExit(window.rmtRequestClose)) {
+    window.rmtPost('close:prompt')
+    return
+  }
   document.activeElement?.blur()
   closing = true
   history.cancel()
@@ -510,9 +688,10 @@ window.rmtClose = window.rmtRequestClose = async () => {
   let exiting = false
   try {
     extensions.stop()
+    await Promise.allSettled([...dispatches])
     const stopped = await Promise.all([...jobs.keys()].map(stop))
     if (stopped.includes(false)) return
-    exiting = await finishWrites({flushMacros,macrosSaved,writes,unsaved,deleting,save,exit})
+    exiting = await finishWrites({flushMacros,macrosSaved,flushDrafts:drafts.flush,writes,unsaved,deleting,save,exit})
     if (exiting) return
   } catch (error) {
     notify(detail(error))
@@ -555,7 +734,7 @@ async function openChats() {
 }
 // Confirm the initialized shell once, before queuing any storage reads.
 collapse(window.innerWidth < 800)
-request('updates.handshake',{api:2,requires:['tools.catalog','ai.history','ai.read','ai.search']}).then(info => {
+request('updates.handshake',{api:3,requires:['tools.catalog','ai.history','ai.read','ai.search','macro.references.v2','macro.presets.byId','ai.delivery','tools.sourcePolicy']}).then(info => {
   if (info?.warning) notify(info.warning)
   loadMacros()
   const catalog = request('tools.catalog').then(data => {

@@ -451,6 +451,9 @@ test('deleting a shared owner prunes transitively in both directions without los
   const first=edit(c,d),second=edit(d,e)
   undo(second)
   undo(first)
+  assert.deepEqual(new Set(h.forgetImpact(c)),new Set([a,b,c,d,e]))
+  assert.equal(h.can(c,'undo'),true)
+  assert.equal(h.can(c,'redo'),true)
   h.forget(c)
   for(const owner of [b,c,d,e]){
     assert.equal(h.can(owner,'undo'),false)
@@ -476,4 +479,161 @@ test('undoing extraction keeps an unchanged action with a linked redo in another
   h.commitLinked(change,'undo')
   assert.equal(h.move(a,'undo',items,idle).kept,created)
   assert.equal(h.linkedAt(b,'redo',items),change)
+})
+
+function targetWith(id,extra={}){
+  return {...macro('target',variable('step')),action:{enabled:true,inputs:[
+    {id,name:'数量',type:'number',...extra},{id:'keep',name:'其他',type:'number'}
+  ]}}
+}
+const argument=()=>({...call('target'),args:{数量:7}})
+
+test('restore preview includes linked histories of a deleted call without mutating either stack',()=>{
+  const h=stepHistory(),target=targetWith('before'),restored=targetWith('after')
+  const a=macro('a',{id:'outer',kind:'inline',disabled:true,body:[argument()]})
+  const b=macro('b'),c=macro('c'),other=macro('other',{...call('target'),args:{其他:9}})
+  const items=[a,b,c,other,target]
+  items.forEach(h.watch)
+  b.steps.push(variable('b'))
+  c.steps.push(variable('c'))
+  h.commitLinked({owners:[b,c]})
+  a.steps=[]
+  b.steps=[]
+  const deletion={owners:[a,b]}
+  h.commitLinked(deletion)
+  a.steps.push(variable('later'))
+  h.record(a)
+  other.steps=[]
+  h.record(other)
+  assert.deepEqual(new Set(h.restoreImpact(items,[restored])),new Set([a,b,c]))
+  assert.throws(()=>h.linkedAt(b,'undo',items),/编辑历史已变化/)
+  assert.ok(h.can(c,'undo'))
+  h.applyRestore(items,[restored])
+  assert.equal(h.can(b,'undo'),false)
+  assert.equal(h.can(c,'undo'),false)
+  h.move(a,'undo')
+  assert.deepEqual(a.steps,[])
+  assert.equal(h.can(a,'undo'),false)
+  h.move(other,'undo')
+  assert.deepEqual(other.steps[0].args,{其他:9})
+})
+
+test('recovering a deleted target compares draft keys by input ID, preserving compatible redo',()=>{
+  for(const draft of [{action:{数量:'7'}},{call:[{name:'数量',value:7}]}]){
+    const h=stepHistory(),target=targetWith('before'),caller=macro('caller')
+    h.watch(caller)
+    caller.steps.push({...call(target.id),drafts:draft})
+    h.record(caller)
+    h.move(caller,'undo')
+    h.remove(target)
+    const same=targetWith('before'),different=targetWith('other')
+    assert.deepEqual(h.restoreImpact([caller],[same]),[])
+    assert.deepEqual(h.restoreImpact([caller],[different]),[caller])
+    h.applyRestore([caller],[same])
+    assert.ok(h.can(caller,'redo'))
+    h.remove(same)
+    h.applyRestore([caller],[different])
+    assert.equal(h.can(caller,'redo'),false)
+  }
+})
+
+test('recovery invalidates detached expansion bookmarks only after confirmation',()=>{
+  const h=stepHistory(),target=targetWith('old'),caller=macro('caller',argument())
+  h.watch(caller)
+  const first=h.expansions.expand(caller.steps,caller.steps[0],target,()=> 'copy')
+  h.synchronize(caller)
+  const undo=h.expansions.undoFor(caller.steps,first)
+  h.remove(target)
+  const replacements=[macro('parent'),targetWith('new')]
+  assert.deepEqual(h.restoreImpact([caller],replacements),[caller])
+  assert.ok(h.expansions.undoFor(caller.steps,first))
+  h.applyRestore([caller],replacements)
+  assert.equal(undo.restore(),false)
+  assert.equal(h.expansions.undoFor(caller.steps,first),undefined)
+  assert.equal(caller.steps[0],first)
+})
+
+test('restoring a default only discards calls that inherit it',()=>{
+  const h=stepHistory(),target=targetWith('input',{default:2})
+  const implicit=macro('implicit',call(target.id)),explicit=macro('explicit',argument())
+  for(const caller of [implicit,explicit]){
+    h.watch(caller)
+    caller.steps=[]
+    h.record(caller)
+  }
+  const items=[implicit,explicit,target],replacements=[targetWith('input',{default:9})]
+  assert.deepEqual(h.restoreImpact(items,replacements),[implicit])
+  h.applyRestore(items,replacements)
+  assert.equal(h.can(implicit,'undo'),false)
+  h.move(explicit,'undo')
+  assert.deepEqual(explicit.steps,[argument()])
+})
+
+test('a pending extraction reuses a recovered target only if its argument still matches',()=>{
+  for(const id of ['old','new']){
+    const h=stepHistory(),item=macro('caller',variable('step')),created=targetWith('old')
+    const items=[item,created],restored=targetWith(id)
+    h.watch(item)
+    item.steps=[argument()]
+    h.record(item,{created})
+    h.move(item,'undo',items,idle)
+    assert.deepEqual(items,[item])
+    assert.deepEqual(h.restoreImpact(items,[restored]),id==='old'?[]:[item])
+    h.applyRestore(items,[restored])
+    items.push(restored)
+    if(id==='old')assert.equal(h.move(item,'redo',items,idle).recovered,restored)
+    else assert.equal(h.move(item,'redo',items,idle),undefined)
+    assert.deepEqual(items,[item,restored])
+  }
+})
+
+test('deleting a recovered action again never resurrects its superseded extraction body',()=>{
+  const h=stepHistory(),item=macro('caller',variable('step')),created=targetWith('old')
+  const items=[item,created],recovered=targetWith('old')
+  h.watch(item)
+  item.steps=[argument()]
+  h.record(item,{created})
+  h.move(item,'undo',items,idle)
+  h.applyRestore(items,[recovered])
+  items.push(recovered)
+  h.remove(items.pop())
+  h.move(item,'redo',items,idle)
+  assert.deepEqual(items,[item])
+})
+
+test('redo cannot recreate an extracted action containing stale nested calls',()=>{
+  for(const edit of ['restore','rename']){
+    const h=stepHistory(),item=macro('caller',variable('step')),target=targetWith('old')
+    const created=macro('extracted',{id:'block',kind:'group',disabled:true,body:[argument()]})
+    const items=[target,item,created]
+    items.forEach(h.watch)
+    item.steps=[call(created.id)]
+    h.record(item,{created})
+    h.move(item,'undo',items,idle)
+    if(edit==='restore'){
+      const restored=targetWith('new')
+      assert.deepEqual(h.restoreImpact(items,[restored]),[item])
+      h.applyRestore(items,[restored])
+    }else migrate(h,items,[{id:'old',name:'改名',type:'number'},target.action.inputs[1]])
+    assert.equal(h.can(item,'redo'),false)
+    assert.deepEqual(items,[target,item])
+  }
+})
+
+test('whole-library reload clears input identities, undo stacks and outstanding expansion handles',()=>{
+  const h=stepHistory(),target=targetWith('old'),caller=macro('caller',argument()),bookmarks=h.expansions
+  h.watch(caller)
+  const first=bookmarks.expand(caller.steps,caller.steps[0],target,()=> 'copy')
+  h.record(caller)
+  const handle=bookmarks.undoFor(caller.steps,first)
+  h.remove(target)
+  h.clear()
+  assert.equal(h.expansions,bookmarks)
+  assert.equal(handle.restore(),false)
+  assert.equal(h.can(caller,'undo'),false)
+  const next=macro('new',argument())
+  h.watch(next)
+  next.steps=[]
+  h.record(next)
+  assert.deepEqual(h.restoreImpact([next],[target]),[next])
 })

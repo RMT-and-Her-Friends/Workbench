@@ -38,32 +38,13 @@ const saved=async count=>until('saved '+count+' nodes',async()=>{
   const steps=JSON.parse(await readFile(library,'utf8')).items[0].steps
   if(steps.length===count)return steps
 })
-try{
-  assert.equal((await getTargets(port)).length,0)
-  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve))
-  const base='http://127.0.0.1:'+server.address().port+'/v1'
-  await mkdir(path.dirname(library),{recursive:true})
-  await writeFile(library,JSON.stringify({version:1,items:[{kind:'macro',name:'demo',id:'demo',parent:null,steps:[]}]}))
-  const plugin=path.join(home,'plugins','probe'),schema='https://agent-plugins.org/schemas/1.1.0/'
-  await mkdir(plugin,{recursive:true})
-  await copyFile(path.join(root,'conformance','fixtures','record.mjs'),path.join(plugin,'record.mjs'))
-  await writeFile(path.join(plugin,'plugin.json'),JSON.stringify({
-    $schema:schema+'plugin.schema.json',name:'probe',version:'1.0.0',
-    extensions:{'local.rmt.workbench':{tools:{'worker/review':{macro:true,recording:{mode:'organize'}}}}}
-  }))
-  await writeFile(path.join(plugin,'mcp.json'),JSON.stringify({
-    $schema:schema+'mcp.schema.json',mcpServers:{worker:{type:'stdio',command:'node',args:['record.mjs']}}
-  }))
-  app=await launch({home,port})
-  await ui(`import('./protocol.js').then(({request})=>request('ai.configure',{base:'${base}',model:'test',key:''}))`)
-  await click('tool-manage')
-  await ui('document.querySelector("details[data-role=plugins]").open=true')
-  await app.main.wait('document.querySelector("button[data-plugin=probe][data-role=plugin-enable]")')
-  await ui('document.querySelector("button[data-plugin=probe][data-role=plugin-enable]").click();true')
-  await app.main.wait('document.querySelector("button[data-plugin=probe][data-role=plugin-disable]")')
-  await ui('document.querySelector("#tool-menu").hidePopover();true')
-  await app.main.wait('document.querySelector("[data-macro-id=demo]")')
-  await ui('document.querySelector("[data-macro-id=demo]").click();true')
+async function key(key){
+  for(const type of ['keyDown','keyUp'])await app.main.send('Input.dispatchKeyEvent',{
+    type,key,code:key,windowsVirtualKeyCode:key==='Escape'?27:13,
+    ...(key==='Enter'&&type==='keyDown'?{text:'\r'}:{})
+  })
+}
+async function startDraft(){
   await click('macro-record')
   await app.main.wait(el('record-window')+'?.value==="foreground"')
   await click('record-none')
@@ -90,6 +71,59 @@ try{
     }
   })`)
   await click('record-start')
+  await app.main.wait('!'+el('record-stop')+'.disabled')
+}
+try{
+  assert.equal((await getTargets(port)).length,0)
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve))
+  const base='http://127.0.0.1:'+server.address().port+'/v1'
+  await mkdir(path.dirname(library),{recursive:true})
+  await writeFile(library,JSON.stringify({version:1,items:[{kind:'macro',name:'demo',id:'demo',parent:null,steps:[]}]}))
+  const plugin=path.join(home,'plugins','probe'),schema='https://agent-plugins.org/schemas/1.1.0/'
+  await mkdir(plugin,{recursive:true})
+  await copyFile(path.join(root,'conformance','fixtures','record.mjs'),path.join(plugin,'record.mjs'))
+  await writeFile(path.join(plugin,'plugin.json'),JSON.stringify({
+    $schema:schema+'plugin.schema.json',name:'probe',version:'1.0.0',
+    extensions:{'local.rmt.workbench':{tools:{'worker/review':{macro:true,recording:{mode:'organize'}}}}}
+  }))
+  await writeFile(path.join(plugin,'mcp.json'),JSON.stringify({
+    $schema:schema+'mcp.schema.json',mcpServers:{worker:{type:'stdio',command:'node',args:['record.mjs']}}
+  }))
+  app=await launch({home,port})
+  await ui(`import('./protocol.js').then(({request})=>request('ai.configure',{base:'${base}',model:'test',key:''}))`)
+  await click('tool-manage')
+  await ui('document.querySelector("details[data-role=plugins]").open=true')
+  await app.main.wait('document.querySelector("button[data-plugin=probe][data-role=plugin-enable]")')
+  await ui('document.querySelector("button[data-plugin=probe][data-role=plugin-enable]").click();true')
+  await app.main.wait('document.querySelector("button[data-plugin=probe][data-role=plugin-disable]")')
+  await ui('document.querySelector("#tool-menu").hidePopover();true')
+  await app.main.wait('document.querySelector("[data-macro-id=demo]")')
+  await ui('document.querySelector("[data-macro-id=demo]").click();true')
+  await startDraft()
+  await key('Escape')
+  await click('organize-local')
+  await click('organize-accept')
+  await key('Escape')
+  await app.main.wait('document.activeElement?.dataset.role==="record-keep"')
+  await key('Enter')
+  await app.main.wait('!document.querySelector("[data-role=record-keep]")')
+  assert.match(await ui(el('record-insert')+'.textContent'),/整理/)
+  await ui('document.querySelector("#macro-record .dialog-title button").click();true')
+  await app.main.wait(el('record-keep')+'?.getClientRects().length')
+  await key('Escape')
+  await app.main.wait('!document.querySelector("[data-role=record-keep]")')
+  assert.match(await ui(el('record-insert')+'.textContent'),/整理/)
+  await ui('window.rmtRequestClose()')
+  assert.equal(await ui(el('record-confirm-discard')+'.textContent'),'丢弃并退出')
+  await click('record-keep')
+  await app.main.wait('!document.querySelector("[data-role=record-keep]")')
+  assert.match(await ui(el('record-insert')+'.textContent'),/整理/)
+  await click('record-discard')
+  await click('record-confirm-discard')
+  await app.main.wait('!document.querySelector("#macro-record")')
+  await saved(0)
+  console.log('PASS Escape stops capture, preview dismissal preserves organized actions and confirmed discard leaves the macro unchanged')
+  await startDraft()
   await click('record-stop')
   await click('organize-local')
   await click('organize-accept')

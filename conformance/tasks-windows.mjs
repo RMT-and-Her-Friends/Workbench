@@ -320,7 +320,7 @@ async function policies(){
   await click('#macro-triggers .mt-permissions summary')
   const selector=name=>el(role('trigger-policy')+'[data-tool="'+name+'"]')
   const calc=selector('calculate'),delay=selector('wait')
-  for(const [first,second] of [['prompt','deny'],['inherit','inherit']]){
+  for(const [first,second] of [['prompt','approve'],['inherit','inherit']]){
     await ui(`for(const [s,value] of [[${calc},'${first}'],[${delay},'${second}']]){
       s.value=value;s.dispatchEvent(new Event('change'))
     }true`)

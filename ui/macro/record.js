@@ -8,8 +8,9 @@ import {openTimeline} from './timeline.js'
 import {backgroundVariant} from './playback.js'
 
 const record=(op,params)=>request('macro.record',{op,...params})
-let closeSession
+let closeSession,guardExit
 export const discardRecording=()=>closeSession?.()
+export const guardRecordingExit=resume=>guardExit?.(resume)
 window.addEventListener('pagehide',discardRecording)
 
 function field(name,label,type){
@@ -33,15 +34,45 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
   title.title=name
   const body=h('div','mr-body'),footer=h('footer'),warning=h('p','mt-error')
   warning.role='alert'
-  const discard=button('record-discard','取消',close)
-  dialog.append(h('div','dialog-title',heading,title,tool('close','关闭并丢弃',close)),
+  const discard=button('record-discard','取消',()=>hasDraft?confirmDiscard():close())
+  const dismiss=tool('close','关闭',requestClose)
+  dialog.append(h('div','dialog-title',heading,title,dismiss),
     body,h('div','mt-approval'),warning,footer)
   document.body.append(dialog)
   dialog.showModal()
-  let id,timer,disposeReview,revision=0
+  let id,timer,disposeReview,confirmation,stopCapture,hasDraft=false,revision=0
+  function confirmDiscard(resume){
+    if(confirmation?.open)return
+    const prompt=confirmation=h('dialog')
+    const question=resume?'丢弃录制并退出工作台？':'丢弃这次录制？'
+    prompt.setAttribute('aria-label',question)
+    const keep=button('record-keep','继续编辑',()=>prompt.close())
+    const drop=button('record-confirm-discard',resume?'丢弃并退出':'确认丢弃',()=>{
+      close()
+      resume?.()
+    })
+    keep.className='primary'
+    drop.className='danger'
+    prompt.append(h('h2','',question),h('p','','录制的操作和整理结果尚未插入宏，丢弃后无法恢复。'),h('footer','',keep,drop))
+    prompt.onclose=()=>prompt.remove()
+    document.body.append(prompt)
+    prompt.showModal()
+    keep.focus()
+  }
+  function guard(resume){
+    if(stopCapture)stopCapture()
+    else if(hasDraft)confirmDiscard(resume)
+    else return false
+    return true
+  }
+  function requestClose(){
+    if(!guard())close()
+  }
   function close(){
     if(closeSession!==close)return
     closeSession=null
+    guardExit=null
+    confirmation?.close()
     clearTimeout(timer)
     disposeReview?.()
     stopPicker()
@@ -53,8 +84,9 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
     if(id)return record('discard',{id}).catch(error=>notify('未确认录制已停止。'+detail(error)))
   }
   closeSession=close
+  guardExit=guard
   dialog.onclose=close
-  dialog.oncancel=event=>{event.preventDefault();close()}
+  dialog.oncancel=event=>{event.preventDefault();requestClose()}
 
   const target=field('window','录制范围')
   const fidelity=field('precision','录制精度')
@@ -219,7 +251,12 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
     stop.className='primary'
     body.replaceChildren(targetLabel,h('div','mr-clock',elapsed,count),hint)
     footer.replaceChildren(discard,pause,stop)
-    let paused=false
+    let paused=false,stopRequested=false
+    dismiss.title=dismiss.ariaLabel='结束并预览'
+    stopCapture=()=>{
+      if(stop.disabled)stopRequested=true
+      else if(stop.isConnected)stop.click()
+    }
     async function command(op,extra){
       clearTimeout(timer)
       // A click can supersede an in-flight status response.
@@ -238,6 +275,9 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
           const draft=await record('draft',{id})
           id=null
           if(!dialog.open)return
+          stopCapture=null
+          hasDraft=draft.events.length>0
+          dismiss.title=dismiss.ariaLabel='关闭'
           heading.textContent='录制预览'
           dialog.classList.add('mr-preview')
           disposeReview=preview({body,footer,discard,draft,uuid,steps,
@@ -248,11 +288,17 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
         heading.textContent=state.stopping?'正在结束录制':paused?'录制已暂停':state.foreground?'正在录制':target.value==='foreground'?'等待切换到其他应用':'等待切换到目标窗口'
         pause.replaceChildren(icon(paused?'play':'pause'),paused?'继续':'暂停')
         pause.disabled=stop.disabled=state.stopping
+        if(stopRequested&&!state.stopping){
+          stopRequested=false
+          return command('stop')
+        }
         hint.textContent=(paused?'继续后切回目标窗口。':state.foreground?'返回工作台可暂停或结束录制。':'请切到目标窗口操作，返回这里结束录制。')+
           (state.emergency?'可按 Ctrl + Alt + End 急停。':'全局急停键不可用。')
         timer=setTimeout(()=>command('status'),400)
       }catch(error){
         if(seq!==revision||!dialog.open)return
+        stopCapture=null
+        dismiss.title=dismiss.ariaLabel='关闭'
         warning.textContent=detail(error)
         heading.textContent='录制未完成'
         footer.replaceChildren(discard)

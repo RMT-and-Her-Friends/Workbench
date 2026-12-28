@@ -12,6 +12,8 @@ const port=9405
 const temp=await mkdtemp(path.join(os.tmpdir(),'rmt-record-'))
 const home=path.join(temp,'profile'),library=path.join(home,'macros','library.json')
 const title='Recorder '+randomUUID(),signals=[]
+const probeKeys=process.argv.includes('--probe-f8')
+const previewOnly=probeKeys||process.argv.includes('--preview-only')
 let fixture,app
 async function receiver(){
   const framework=path.join(process.env.SystemRoot,'Microsoft.NET','Framework64','v4.0.30319')
@@ -20,7 +22,7 @@ async function receiver(){
     '/lib:'+path.join(framework,'WPF'),
     '/reference:WindowsBase.dll,PresentationCore.dll,PresentationFramework.dll,System.Xaml.dll,UIAutomationTypes.dll,System.Drawing.dll',
     path.join(root,'conformance','RecordReceiver.cs')],{windowsHide:true,timeout:15000})
-  fixture=spawn(exe,[title],{stdio:['pipe','pipe','inherit']})
+  fixture=spawn(exe,previewOnly?[title,'--preview-only']:[title],{stdio:['pipe','pipe','inherit']})
   createInterface({input:fixture.stdout}).on('line',line=>signals.push(line))
   await until('WPF receiver',()=>signals.length||fixture.exitCode!==null)
   assert.equal(signals.shift(),'READY')
@@ -70,6 +72,7 @@ async function start(events=false,content,follow=false){
     if(content.includes('text'))await shot('content')
   }else if(events){
     assert.equal(await ui(el('record-source')+'.checked'),false)
+    if(previewOnly)await click('record-none')
     await click('record-source')
   }else await click('record-frames')
   if(follow)await send('focus')
@@ -79,7 +82,7 @@ async function start(events=false,content,follow=false){
   await sleep(1100)
 }
 const waitCount=n=>app.main.wait('parseInt('+el('record-count')+'?.textContent)==='+n,{timeout:4500,label:'recorded '+n+' actions'})
-try{
+async function run(){
   assert.equal((await getTargets(port)).length,0)
   await mkdir(path.dirname(library),{recursive:true})
   await writeFile(library,JSON.stringify({version:1,items:['demo','replay','follow'].map(id=>({kind:'macro',name:id,id,parent:null,steps:[]}))}))
@@ -97,7 +100,7 @@ try{
   await writeFile(path.join(plugin,'mcp.json'),JSON.stringify({
     $schema:schema+'mcp.schema.json',mcpServers:{worker:{type:'stdio',command:'node',args:['record.mjs']}}
   }))
-  await receiver()
+  if(!previewOnly)await receiver()
   app=await launch({home,port})
   await click('tool-manage')
   await ui('document.querySelector("details[data-role=plugins]").open=true')
@@ -107,6 +110,62 @@ try{
   await ui('document.querySelector("#tool-menu").hidePopover();true')
   await app.main.wait('document.querySelector("[data-macro-id=demo]")')
   await ui('document.querySelector("[data-macro-id=demo]").click();true')
+  if(previewOnly){
+    await receiver()
+    if(process.argv.includes('--wait-focus')){
+      console.log('Activate test receiver: '+title)
+      await sleep(18000)
+    }
+    if(probeKeys){
+      await send('focus')
+      await send('probe-f8')
+      await sleep(300)
+      const baseline=signals.splice(0)
+      console.log('Before recording',baseline)
+      await start(false,['function'])
+      for(const key of ['F7','F8']){
+        await send('probe-'+key.toLowerCase())
+        await sleep(600)
+        console.log(key,signals,await ui(el('record-count')+'.textContent'))
+      }
+      await click('record-stop')
+      await app.main.wait('document.querySelector("#macro-record.mr-preview")')
+      console.log(await ui('document.querySelector("#macro-record").innerText'))
+      const missing=['F7','F8'].filter(key=>!signals.includes(key+' A'))
+      if(missing.length)assert.fail('测试窗口未收到 '+missing.join('、')+' 按下事件。'+
+        (baseline.includes('F8 A')?'录制前的 F8 已送达。':'录制开始前 F8 也未送达，无法验证录制器。'))
+      await click('record-insert')
+      await until('both keys saved once',async()=>{
+        const steps=JSON.parse(await readFile(library)).items[0].steps
+        return steps.filter(s=>s.rawName==='press_key').map(s=>s.args.key).join(',')==='F7,F8'
+      })
+      console.log('PASS real foreground F7 and F8 delivered, recorded and saved exactly once')
+      return
+    }
+    // Collect a real event from the isolated recording plugin, without
+    // injecting global keystrokes or capturing screen contents.
+    await start(true)
+    await waitCount(1)
+    await click('record-stop')
+    await app.main.wait(el('record-insert')+'?.getClientRects().length')
+    const summary=()=>ui('document.querySelector(".mr-summary")?.textContent')
+    assert.equal(await summary(),'{"id":"new"}')
+    await click('record-selected')
+    for(const type of ['rawKeyDown','keyUp'])await app.main.send('Input.dispatchKeyEvent',{
+      type,key:'Escape',code:'Escape',windowsVirtualKeyCode:27
+    })
+    await click('record-keep')
+    await app.main.wait('!'+el('record-keep'))
+    assert.equal(await summary(),'{"id":"new"}')
+    assert.equal(await ui(el('record-selected')+'.checked'),true)
+    await click('record-insert')
+    await until('saved plugin action after cancelling discard',async()=>{
+      const steps=JSON.parse(await readFile(library)).items[0].steps
+      return steps.length===1&&steps[0].rawName==='apply'&&steps[0].args.id==='new'
+    })
+    console.log('PASS live plugin event survived Escape with its selection and was inserted exactly once')
+    return
+  }
   await start()
   await send('click')
   await waitCount(1)
@@ -200,6 +259,7 @@ try{
   await setValue(app.main,role('record-variant'),'1','change')
   assert.equal(await ui('document.querySelectorAll(".mr-summary")[1].textContent'),'{"id":"mapped"}')
   await click('record-discard')
+  await click('record-confirm-discard')
   const calls=(await trace()).trim().split('\n').map(line=>JSON.parse(line))
   assert.ok(calls.every(call=>call.name==='observe'&&Object.keys(call.arguments).join()==='cursor'))
   assert.deepEqual(calls.slice(0,3).map(call=>call.arguments.cursor),['','1','2'])
@@ -237,6 +297,7 @@ try{
   await app.main.wait(el('record-insert')+'?.getClientRects().length')
   assert.ok(await ui('[...document.querySelectorAll(".mr-event")].every(row=>row.textContent.includes("移动鼠标"))'))
   await click('record-discard')
+  await click('record-confirm-discard')
   console.log('PASS movement-only recording excludes keyboard input')
   await ui('document.querySelector("[data-macro-id=follow]").click();true')
   await start(false,['function','switch'],true)
@@ -290,6 +351,7 @@ try{
   await app.main.wait(el('record-insert')+'?.getClientRects().length')
   assert.match(await ui('document.querySelector(".mr-summary").textContent'),/F8.*当前前台/)
   await click('record-discard')
+  await click('record-confirm-discard')
   console.log('PASS desktop option starts without a window lookup and keeps key steps unbound')
   await start()
   await app.main.wait('document.querySelector("#macro-record").textContent.includes("Ctrl + Alt + End")')
@@ -298,6 +360,9 @@ try{
   assert.equal(await ui('document.querySelectorAll(".mr-event").length'),0)
   await click('record-discard')
   console.log('PASS Ctrl+Alt+End stops recording and is not included in the draft')
+}
+try{
+  await run()
 }catch(error){
   if(app)console.error(signals,await ui('document.querySelector("#macro-record,.mc-prompt")?.innerText ?? document.querySelector("[data-role=macro-status]")?.innerText').catch(()=>null))
   throw error

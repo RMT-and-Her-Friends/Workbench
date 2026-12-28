@@ -222,6 +222,7 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
   const node = s => toolNode(s,uuid())
   const dialog = h('dialog'), list = h('div','mt-list'), add = h('div','mt-add')
   dialog.id = 'macro-triggers'
+  dialog.dataset.triggerOwner = item.id
   dialog.ariaLabel = '触发器'
   const close = () => dialog.close()
   const heading = h('div','dialog-title',h('h2','','触发器'),h('span','',item.name),tool('close','关闭',close))
@@ -231,8 +232,8 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
   submit.className = 'primary'
   const footer = h('footer','',button('trigger-cancel','取消',close),submit)
   const policyRows = h('div','mt-policies')
-  const policies = h('details','mt-permissions',h('summary','','工具授权'),
-    h('p','','调整后立即生效，适用于所有宏和对话。取消编辑不会撤销授权更改。'),policyRows)
+  const policies = h('details','mt-permissions',h('summary','','工具授权 · 宏与监测'),
+    h('p','','调整后立即对所有宏、调试和监测生效。取消编辑不会撤销授权更改。全局禁用请在「工具与授权」中管理。'),policyRows)
   function refreshPolicies() {
     const probes = draft.filter(t=>sources[t.kind] && t.enabled).map(t=>t.node)
     const rows = macroPolicies([...probes,...item.steps],library.items)
@@ -241,7 +242,7 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
   }
   const refresh = () => queueMicrotask(refreshPolicies)
   runtimeEvents.addEventListener('catalog',refresh)
-  dialog.append(heading,h('p','','工作台在托盘时也能触发。同一宏不会重复启动。'),limit,add,list,
+  dialog.append(heading,h('p','','编辑期间跳过此宏的自动触发，其他宏仍按原规则运行。'),limit,add,list,
     policies,h('div','mt-approval'),message,footer)
 
   // Keep the approval buttons accessible while a picker is pending.

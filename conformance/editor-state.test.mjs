@@ -112,6 +112,97 @@ test('an older restore receipt never replaces a newer draft or reports it saved'
   assert.equal(messages.length,2)
 })
 
+test('a competing revision pauses autosaves and must be backed up before reloading',async t=>{
+  const {editor,messages,item,library,applied}=setup(t)
+  item.steps.push({id:'a'})
+  editor.changed(item)
+  const save=editor.persist()
+  window.rmtReceive({...messages[0],error:{code:'macroConflict'}})
+  assert.equal(await save,false)
+  assert.equal(editor.conflict,true)
+  library.items.push({id:'second'})
+  editor.changed()
+  t.mock.timers.tick(500)
+  assert.equal(messages.length,1)
+  const retry=editor.persist()
+  assert.equal(messages[1].method,'macro.versions')
+  reply(messages[1],{revision:'competing'})
+  assert.equal(await retry,false)
+  assert.equal(editor.revision,'before')
+  const failed=editor.recover(assert.fail)
+  assert.equal(messages[2].method,'macro.backupDraft')
+  assert.deepEqual(messages[2].params.library,library)
+  reject(messages[2],'disk full')
+  await assert.rejects(failed,{detail:'disk full'})
+  assert.equal(editor.conflict,true)
+  const damaged=editor.recover(assert.fail)
+  reply(messages[3],{id:'draft.json'})
+  await turn()
+  assert.equal(messages[4].method,'macro.open')
+  reject(messages[4],'unreadable')
+  await assert.rejects(damaged,/draft.json.*unreadable/)
+  assert.equal(editor.revision,'before')
+  const next={items:[{id:'other'}]}
+  const recovered=editor.recover(value=>Object.assign(library,value))
+  assert.equal(editor.confirming,true)
+  assert.equal(await editor.persist(),false)
+  reply(messages[5],{id:'draft.json'})
+  await turn()
+  reply(messages[6],{revision:'competing',library:next})
+  await recovered
+  assert.deepEqual(library,next)
+  assert.deepEqual(applied,['competing'])
+  assert.equal(editor.saved,true)
+  assert.equal(editor.conflict,false)
+  assert.equal(editor.error,'')
+  editor.changed(library.items[0])
+  const after=editor.persist()
+  assert.equal(messages[7].params.revision,'competing')
+  assert.deepEqual(messages[7].params.updates,next.items)
+  reply(messages[7],{revision:'after'})
+  assert.equal(await after,true)
+})
+
+test('a failed receipt blocks staged changes until the original revision returns',async t=>{
+  const {editor,messages,item}=setup(t)
+  const save=editor.saveTriggers(item,[],10,assert.fail)
+  window.rmtDisconnect()
+  await turn()
+  reply(messages[1],{state:'failed',code:'macroConflict',error:'changed'})
+  await assert.rejects(save,/保存失败/)
+  assert.equal(editor.conflict,true)
+  assert.equal(item.maxRunSeconds,undefined)
+  const retry=editor.persist()
+  reply(messages[2],{revision:'before'})
+  assert.equal(await retry,true)
+  assert.equal(editor.saved,true)
+  assert.equal(messages.length,3)
+})
+
+test('a late draft backup never replaces newer local edits',async t=>{
+  const {editor,messages,item}=setup(t)
+  editor.changed()
+  const save=editor.persist()
+  window.rmtReceive({...messages[0],error:{code:'macroConflict'}})
+  await save
+  const recovery=editor.recover(assert.fail)
+  reply(messages[1],{id:'draft.json'})
+  await turn()
+  item.name='newer'
+  editor.changed()
+  reply(messages[2],{revision:'competing',library:{items:[]}})
+  await assert.rejects(recovery,/又有修改/)
+  assert.equal(editor.revision,'before')
+  assert.equal(editor.conflict,true)
+  const retry=editor.persist()
+  reply(messages[3],{revision:'before'})
+  await turn()
+  assert.equal(messages[4].params.revision,'before')
+  assert.equal(messages[4].params.library.items[0].name,'newer')
+  reply(messages[4],{revision:'after'})
+  assert.equal(await retry,true)
+})
+
 test('a failed partial save retries the full draft including edits made during the write',async t=>{
   const {editor,messages,item,library}=setup(t)
   editor.changed(item)
@@ -169,6 +260,50 @@ test('the trigger gate announces readiness once and follows dirty, dialog and re
     ['macro.triggerGate',{revision:'after',blocked:true}],
     ['macro.triggerGate',{revision:'after',blocked:false}]
   ])
+})
+
+test('a trigger draft blocks its own macro until a global lock takes priority',async()=>{
+  const calls=[]
+  const gate=triggerGate({
+    request:async(method,params)=>{calls.push(params);return {hostTriggers:true}},
+    report:assert.fail,unsupported:assert.fail
+  })
+  gate('r',false)
+  gate('r',true,'b')
+  gate('r',true,'b')
+  gate('r',true,'c')
+  gate('r',true)
+  gate('r',true,'c')
+  gate('r',false)
+  await turn()
+  assert.deepEqual(calls,[
+    {revision:'r',blocked:false},
+    {revision:'r',blocked:true,macroId:'b'},
+    {revision:'r',blocked:true,macroId:'c'},
+    {revision:'r',blocked:true},
+    {revision:'r',blocked:true,macroId:'c'},
+    {revision:'r',blocked:false}
+  ])
+})
+
+test('a readiness retry suppresses all startup actions before restoring a draft gate',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const messages=[]
+  window.rmtPost=raw=>messages.push(JSON.parse(raw))
+  const gate=triggerGate({request,report(){},unsupported:assert.fail})
+  gate('r',true,'b')
+  window.rmtReceive({...messages[0],error:{code:'stateBusy'}})
+  await turn()
+  t.mock.timers.tick(250)
+  assert.deepEqual(messages[1].params,{revision:'r',blocked:true})
+  reply(messages[1],{hostTriggers:true})
+  await turn()
+  assert.equal(messages[2].method,'macro.triggerGate')
+  assert.deepEqual(messages[2].params,{revision:'r',blocked:true,macroId:'b'})
+  window.rmtReceive({...messages[2],error:{code:'macroConflict'}})
+  await turn()
+  t.mock.timers.tick(20000)
+  assert.equal(messages.length,3)
 })
 
 test('an older host without automatic execution support is detected once',async()=>{

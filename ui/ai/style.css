@@ -80,6 +80,12 @@ nav h3:first-child {margin-top: 4px}
 nav p {font-size: 13px; margin: 12px; color: #878a90}
 .chat-item {height: 36px; color: #d0d1d5; font-size: 13.5px}
 .chat-item[aria-current] {background: #ffffff10; color: var(--text)}
+.draft-row {display:flex;align-items:center}
+.draft-row .chat-item {flex:1}
+.draft-row [data-role=delete-draft] {width:30px;height:30px;justify-content:center;padding:0;color:var(--muted)}
+.draft-row [data-role=delete-draft]:hover {color:#ffa49c}
+.draft-row .icon {width:15px;height:15px}
+.draft-badge {margin-left:auto;color:var(--accent);font-size:12px}
 .pulse {flex: none; width: 6px; height: 6px; margin-left: auto; border-radius: 50%; background: var(--accent); animation: pulse 1.3s infinite alternate}
 [data-role=settings] {color: var(--soft)}
 
@@ -90,14 +96,22 @@ main {
   position: relative;
   --width: min(752px, 100% - clamp(40px,9vw,140px));
 }
-main.empty {justify-content: center; padding-bottom: clamp(30px,10vh,125px); overflow: auto}
-.empty .thread, main:not(.empty) :is(.welcome,.suggestions) {display: none}
+main.empty {justify-content: safe center; padding-bottom: clamp(30px,10vh,125px); overflow: auto}
+.empty .thread, main:not(.empty) :is(.welcome,.home-automation,.suggestions) {display: none}
 .dock {width: var(--width); margin: 0 auto clamp(16px,4vh,42px); position: relative}
 .empty .dock {margin: auto; width: min(700px,100% - clamp(40px,9vw,140px))}
 .welcome {display: flex; gap: 13px; align-items: center; justify-content: center; margin: 0 0 30px; padding-left: 10px}
 .mark {display: grid; place-content: center; transform: rotate(-8deg)}
 .mark svg {width: 42px; height: 42px}
 .welcome h1 {font-size: clamp(25px,2.65vw,35px); line-height: 1.4; font-weight: 550; margin: 0; letter-spacing: .025em}
+.home-automation {display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 17px 21px; margin-bottom: 16px; border-radius: 20px; border: 1px solid #8bdbbf35; background: #8bdbbf0a}
+.home-automation>div:first-child {flex: 1 1 248px}
+.home-actions {display:flex;gap:9px}
+.home-automation strong {font-size: 16px; font-weight: 550}
+.home-automation p {font-size: 13px; color: var(--soft); margin: 3px 0 0}
+.home-automation button {padding-inline: 14px; gap: 7px; font-size: 13px; border-radius: 18px}
+.home-automation button:not(.primary) {border: 1px solid var(--line)}
+.home-automation .primary:enabled:hover {background: #a5e6ce; color: var(--ink)}
 .composer {
   border: 1px solid #ffffff20; border-radius: 24px; padding: 16px 14px 12px;
   background: var(--panel); box-shadow: 0 5px 18px #00000018;
@@ -125,6 +139,10 @@ textarea {display: block; width: calc(100% - 16px); resize: none; font-size: 16p
 .tool-menu {inset: auto; width: min(510px, 100vw - 12px); margin: 0; background: #2c2d30; color: var(--text); border: 1px solid #ffffff18; border-radius: 16px; padding: 14px 9px; box-shadow: 0 10px 50px #0005; overflow: auto}
 .tool-heading {display: flex; align-items: center; justify-content: space-between}
 .tool-heading button {height: 27px; gap: 5px; font-size: 12px; color: var(--soft)}
+.tool-selection {display: flex; align-items: center; flex-wrap: wrap; gap: 5px; padding: 6px 8px 4px; font-size: 12px}
+.tool-selection span {margin-right: auto; color: var(--soft)}
+.tool-selection button, .tool-menu h3 button {font-size: 12px; height: 26px; background: var(--hover); border-radius: 7px}
+.tool-selection [data-role=tool-done] {color: var(--accent); background: #8bdbbf15}
 .tool-menu .icon {width: 14px; height: 14px}
 .tool-menu details {font-size: 12px; margin: 6px 0; background: var(--field); border-radius: 9px; color: var(--soft)}
 .tool-menu summary {display: flex; align-items: center; list-style: none; cursor: pointer; padding: 6px 10px; gap: 6px}
@@ -169,7 +187,8 @@ textarea {display: block; width: calc(100% - 16px); resize: none; font-size: 16p
 .tool-menu .tool-row:has(input:disabled) select {color: #efa29c}
 .tool-name {min-width: 0; overflow-wrap: anywhere}
 .tool-name code {display: block; font: 12px/1.45 Consolas,monospace; color: var(--muted)}
-.tool-menu h3 {font-weight: 500; font-size: 12px; color: var(--accent); margin: 8px 10px 3px}
+.tool-menu h3 {display: flex; align-items: center; justify-content: space-between; font-weight: 500; font-size: 12px; color: var(--accent); margin: 8px 10px 3px}
+.tool-menu h3 button {height: 23px; padding-inline: 7px; color: var(--soft)}
 .tool-menu section:first-child h3 {margin-top: 3px}
 .tool-menu h2 {margin: 0 10px; font-size: 14px}
 .tool-menu input,.approval-group input {accent-color: var(--accent); cursor: pointer; width: 15px; height: 15px; margin: 0; flex: none}
@@ -258,6 +277,10 @@ pre code {padding: 0; background: none; color: #e2e6ec}
 .error {color: #f5a7a2 !important}
 .actions {display: flex; margin: 9px 0 0 -7px; gap: 3px; color: var(--muted)}
 .actions button {width: 30px; height: 30px}
+.actions .recover-tools {width:auto;padding-inline:10px;font-size:13px;color:var(--accent)}
+.ai-review p {white-space:pre-line}
+.ai-review pre {max-height:32vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--field);border-radius:9px;padding:12px;font-size:13px;line-height:1.7;user-select:text}
+.ai-review footer {flex-wrap:wrap}
 .actions .icon {width: 16px; height: 16px}
 [data-role=scroll] {position: absolute; top: -54px; left: calc(50% - 18px); width: 36px; background: var(--panel); border: 1px solid var(--line); transform: rotate(180deg); border-radius: 50%}
 [data-role=scroll]:hover:enabled {background-color: #3b3c3e}
@@ -312,6 +335,12 @@ footer button {min-width: 70px; height: 36px}
   .suggestions {gap: 5px}
   .suggestions button {font-size: 12px; padding-inline: 10px}
   .welcome h1 {font-size: 24px}
+}
+@media(max-height:600px) {
+  main.empty {padding-block:12px 20px}
+  .welcome {margin-bottom:16px}
+  .home-automation {padding:12px 16px;margin-bottom:12px}
+  .suggestions {margin-top:14px}
 }
 @media(prefers-reduced-motion: reduce) {
   * {transition: none !important; animation: none !important}

@@ -1,5 +1,6 @@
 import {h,icon} from '../dom.js'
 import {role,find,tool} from '../ai/controls.js'
+import {scoped} from '../ai/source-policy.js'
 import {request,runtimeEvents} from '../protocol.js'
 import {side,openSide,selectPanel,sideContext,dismissOverlay} from './sidebars.js'
 import {workbenchViews,renderView} from './widgets.js'
@@ -9,7 +10,7 @@ const PAGE='workbench.page',SIDE='workbench.sidebar',PANEL='workbench.panel'
 const kinds=new Map([[PAGE,['页面','screen']],[SIDE,['侧栏','sidebar']],[PANEL,['面板','layers']]])
 const keyOf=(plugin,id)=>JSON.stringify([plugin,id])
 
-export function initExtensions({suspendMacros,resize}){
+export function initExtensions({suspendMacros,resize,commands}){
   const page=find('#extension-page'),panel=find('#extension-panel'),sidebar=find('#side-extension')
   const picker=find('#extension-picker'),search=role('extension-search'),list=role('extension-list')
   const tab=role('extensions-tab'),select=role('extension-select')
@@ -137,8 +138,8 @@ export function initExtensions({suspendMacros,resize}){
 
   function refresh({detail:{plugins,tools,servers}}){
     const online=new Set(servers.filter(s=>s.external&&s.online).map(s=>s.id))
-    const external=tools.filter(t=>t.group==='external').map(t=>({...t,online:online.has(t.server)}))
-    const all=workbenchViews(plugins,external)
+    const external=tools.filter(t=>t.group==='external').map(t=>({...scoped(t,'view'),online:online.has(t.server)}))
+    const all=workbenchViews(plugins.map(p=>scoped(p,'view')),external)
     views=new Map(all.map(v=>[v.key,v]))
     for(const name of ['extensions','extensions-compact'])role(name).hidden=!views.size
     if(picker.open){
@@ -176,18 +177,8 @@ export function initExtensions({suspendMacros,resize}){
     for(const {abort} of mounted.values())abort()
   }
   window.addEventListener('pagehide',stop)
-  function key(event){
-    if(find('dialog[open]'))return false
-    const inSide=sidebar.contains(event.target)
-    if(event.key==='Escape'&&(inSide||!page.hidden)){
-      if(!dismissOverlay()){
-        if(inSide)close(SIDE)
-        else close(PAGE)
-      }
-      event.preventDefault()
-      return true
-    }
-    return inSide
-  }
-  return {key,stop}
+  commands.register('extension.close',()=>{
+    if(!dismissOverlay())close(sidebar.contains(document.activeElement)?SIDE:PAGE)
+  })
+  return {stop}
 }

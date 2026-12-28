@@ -1,11 +1,20 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {launcherConfig,launcherState,resolveLauncher,wheelPosition,wheelSize} from '../ui/macro/launcher-model.js'
+import {launcherConfig,launcherState,macroLabels,resolveLauncher,wheelPosition,wheelSize} from '../ui/macro/launcher-model.js'
 
-test('launcher stores layout, ordered macro IDs and preset names without argument values',()=>{
-  const entries=[{id:'a',preset:'周末'},{id:'b'},{id:'a'}]
+test('macro paths are disambiguated by ID only when duplicated',()=>{
+  const items=['A / 同名','B / 同名','A / 同名'].map((path,id)=>({kind:'macro',id:String(id),path}))
+  items.push({kind:'folder',id:'f',path:'B / 同名'})
+  assert.deepEqual([...macroLabels(items,item=>item.path)],[['0','A / 同名 · 0'],['1','B / 同名'],['2','A / 同名 · 2']])
+})
+
+test('launcher stores layout, ordered macro and preset IDs and labels without argument values',()=>{
+  const entries=[{id:'a',presetId:'weekend',preset:'周末'},{id:'b'},{id:'a'},
+    {id:'a',preset:'周末'},{id:'a',presetId:'replacement',preset:'周末'},{id:'b',presetId:'weekend'}]
   const saved=launcherConfig({layout:'wheel',secret:'x',entries:[
     {...entries[0],args:{password:'secret'},grant:true},...entries,
+    {id:'a',presetId:'weekend',preset:'旧名'},{id:'c',presetId:42,preset:'周末'},
+    {id:'c',presetId:'  '},{id:'c',presetId:null},
     {id:'a',preset:null},{id:'c',preset:''},{id:42},null,{},'c'
   ]})
   assert.deepEqual(saved,{layout:'wheel',entries})
@@ -15,13 +24,19 @@ test('launcher stores layout, ordered macro IDs and preset names without argumen
   }
 })
 
-test('shortcuts follow ID and current named preset, never a namesake, folder or fallback preset',()=>{
+test('a label never binds a preset, even when both sides lack IDs',()=>{
   const item={kind:'macro',id:'m',name:'日报',action:{enabled:false,
     inputs:[{name:'份数',type:'number',required:true}],presets:[{name:'双份',args:{份数:2}}]}}
   const book=new Map([['m',item],['other',{...item,id:'other'}]])
   const entry={id:'m',preset:'双份'}
   const resolve=()=>resolveLauncher(entry,book)
-  assert.deepEqual(resolve(),{item,args:{份数:2},prompt:false})
+  assert.match(resolve().error,/重新绑定/)
+  assert.equal(resolve().args,undefined)
+  item.action.presets[0].id='identified'
+  assert.match(resolve().error,/重新绑定/)
+  assert.equal(resolve().args,undefined)
+  entry.presetId='identified'
+  assert.deepEqual(resolve(),{item,preset:'双份',args:{份数:2},prompt:false})
   assert.deepEqual(resolveLauncher({id:'m'},book),{item,prompt:true})
   item.name='月报'
   item.action.presets[0].args={份数:4}
@@ -29,13 +44,43 @@ test('shortcuts follow ID and current named preset, never a namesake, folder or 
   item.action.inputs.push({name:'日期',type:'text',required:true})
   assert.equal(resolve().prompt,true)
   assert.equal(resolve().args.份数,4)
-  item.action.presets[0].name='改名'
+  delete item.action.presets[0].id
   assert.ok(resolve().error)
   assert.equal(resolve().args,undefined)
   book.delete('m')
   assert.ok(resolve().error)
   book.set('m',{id:'m',kind:'folder'})
   assert.ok(resolve().error)
+})
+
+test('preset IDs survive renames, label swaps, reordering and a preference reload',()=>{
+  const first={id:'first',name:'一份',args:{份数:1}},second={id:'second',name:'两份',args:{份数:2}}
+  const item={kind:'macro',id:'m',action:{enabled:true,inputs:[{name:'份数',type:'number'}],presets:[first,second]}}
+  const book=new Map([['m',item]])
+  const entries=[first,second].map(p=>({id:'m',presetId:p.id,preset:p.name}))
+  first.name='改名'
+  assert.equal(resolveLauncher(entries[0],book).preset,'改名')
+  first.name='两份'
+  first.args.份数=7
+  second.name='一份'
+  item.action.presets.reverse()
+  const saved=launcherConfig(JSON.parse(JSON.stringify({entries})))
+  const resolved=saved.entries.map(entry=>resolveLauncher(entry,book))
+  assert.deepEqual(resolved.map(r=>[r.preset,r.args.份数]),[['两份',7],['一份',2]])
+  assert.equal(resolveLauncher({id:'m',presetId:'first'},book).args.份数,7)
+})
+
+test('a deleted preset cannot be resolved by name or another macro with the same preset ID',()=>{
+  const action=id=>({enabled:true,inputs:[],presets:[{id,name:'原名',args:{}}]})
+  const item={kind:'macro',id:'m',action:action('new')}
+  const book=new Map([['m',item],['other',{kind:'macro',id:'other',action:action('old')}]])
+  const entry={id:'m',presetId:'old',preset:'原名'}
+  for(const replacement of ['new',undefined]){
+    item.action=action(replacement)
+    const result=resolveLauncher(entry,book)
+    assert.equal(result.error,'预设已移除')
+    assert.equal(result.args,undefined)
+  }
 })
 
 test('launcher status follows root task transitions, including approval, repair and stop races',()=>{

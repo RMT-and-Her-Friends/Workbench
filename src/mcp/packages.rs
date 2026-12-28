@@ -11,7 +11,26 @@ impl Registry {
                 .catalog
                 .plugins
                 .iter()
-                .map(|p| p.package_view())
+                .map(|p| {
+                    let mut view = p.package_view();
+                    view["services"] = Value::Array(
+                        p.launches
+                            .iter()
+                            .map(|(key, _)| {
+                                let id = p.server_id(key);
+                                active
+                                    .servers
+                                    .iter()
+                                    .find(|s| {
+                                        s.plugin == p.name && s.stamp == p.stamp && s.id == id
+                                    })
+                                    .map(|s| s.service_view(&s.catalog.state.lock().unwrap()))
+                                    .unwrap_or_else(|| json!({"id":id, "online":false}))
+                            })
+                            .collect(),
+                    );
+                    view
+                })
                 .collect::<Vec<_>>()
         };
         for plugin in &mut plugins {

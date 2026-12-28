@@ -1,0 +1,20 @@
+.policy-source {display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:5px 8px;position:sticky;top:-14px;background:#2c2d30;z-index:1;border-bottom:1px solid var(--line);font-size:12px;color:var(--soft)}
+.policy-source label {margin-right:auto}
+.policy-source select[data-role] {background:var(--field);border-color:var(--line);color:var(--text);margin-left:4px}
+.policy-source button {height:26px;border-radius:7px;background:var(--hover);font-size:12px}
+.policy-source [data-role=policy-review] {color:#e4c48b}
+.policy-source [data-role=tool-done] {color:var(--accent);background:#8bdbbf14}
+.tool-row .policy-name {min-width:0;flex:1;padding:5px 4px 5px 10px}
+.policy-migration {width:min(550px,94vw);max-height:88vh}
+.policy-migration[open] {display:flex;flex-direction:column}
+.policy-migration .legacy-list {overflow:auto;overscroll-behavior:contain}
+.policy-migration section {padding:12px;background:var(--field);border-radius:12px;overflow-wrap:anywhere}
+.policy-migration section + section {margin-top:10px}
+.policy-migration section p {margin:4px 0 8px}
+.policy-migration .legacy-impact {color:#e4c48b}
+.policy-migration .legacy-choices {display:flex;gap:6px 14px;flex-wrap:wrap;align-items:center}
+.policy-migration label {display:flex;gap:5px;align-items:center;padding:0;cursor:pointer}
+.policy-migration input[type=checkbox] {width:15px;height:15px;accent-color:var(--accent);margin:0}
+.policy-migration .legacy-choices button {margin-left:auto;height:30px;font-size:12px;background:var(--hover)}
+.policy-migration .legacy-choices button:enabled:hover {color:var(--accent)}
+.policy-migration footer {margin-top:12px}
