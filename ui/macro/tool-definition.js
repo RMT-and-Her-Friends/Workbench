@@ -1,3 +1,11 @@
+const parts=({plugin,server,rawName})=>[plugin,server,rawName]
+export const toolIdentity=tool=>JSON.stringify(parts(tool))
+
+// Preserve ordinary model-facing names. Escape each component before joining
+// so a slash inside a server or action cannot move the component boundary.
+export const actionKey=tool=>parts(tool).map(s=>
+  (s??'').replaceAll('%','%25').replaceAll('/','%2F')).join('/')
+
 // Only saved macro nodes use this contract. Permission requests always use
 // the full definition on the original tool spec.
 export const savedDefinition=spec=>spec.macroDefinition||spec.definition

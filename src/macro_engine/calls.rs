@@ -1,8 +1,8 @@
 //! Synchronous calls share the root job. Async calls start a separate
 //! interpreter with explicitly resolved arguments and a fresh tool session.
 use super::{
-    Action, Engine, Entry, HashMap, HashSet, Map, Node, Run, Step, StepData, Value, Variables,
-    bindings, check_path, checked_steps, debug, json, lookup, valid_variable, walk,
+    Action, Engine, Entry, Fault, HashMap, HashSet, Map, Node, Run, Step, StepData, Value,
+    Variables, bindings, check_path, checked_steps, debug, json, lookup, valid_variable, walk,
 };
 use crate::macros::action::Definition;
 use serde::{Deserialize, Serialize};
@@ -91,6 +91,17 @@ impl Engine {
         entries: Vec<Entry>,
         parameters: Option<Value>,
     ) -> Result<Self, String> {
+        Self::prepare_target(library, root, entries, parameters).map_err(|fault| fault.message)
+    }
+
+    // A running parent needs the error kind when it rechecks a child against
+    // the live catalogue. Only the top-level launch converts errors to text.
+    pub(crate) fn prepare_target(
+        library: &Value,
+        root: &str,
+        entries: Vec<Entry>,
+        parameters: Option<Value>,
+    ) -> Result<Self, Fault> {
         let mut items = HashMap::new();
         for item in library["items"]
             .as_array()
@@ -144,7 +155,7 @@ impl Engine {
         children: &mut Children,
         path: &mut HashSet<String>,
         offset: usize,
-    ) -> Result<usize, String> {
+    ) -> Result<usize, Fault> {
         let mut depth = 0;
         let mut targets = Vec::new();
         visit(nodes, 1, false, &mut |node, level, _| {
@@ -165,13 +176,16 @@ impl Engine {
             let name = item["name"].as_str().unwrap_or_default();
             if !children.contains_key(id) {
                 if !path.insert(id.clone()) {
-                    return Err(format!("检测到循环调用「{name}」，请检查调用关系。"));
+                    return Err(format!("检测到循环调用「{name}」，请检查调用关系。").into());
                 }
                 let action = Definition::parse(item)
                     .map_err(|err| format!("子宏「{name}」无法运行。{err}"))?;
                 let output = action.as_ref().map_or("", |def| def.output.as_str());
-                let steps = checked_steps(&item["steps"], &self.entries, self.list, true, output)
-                    .map_err(|err| format!("子宏「{name}」无法运行。{err}"))?;
+                let steps = checked_steps(&item["steps"], &self.entries, self.list, true, output);
+                let steps = steps.map_err(|mut fault| {
+                    fault.message = format!("子宏「{name}」无法运行。{}", fault.message);
+                    fault
+                })?;
                 let height = self.prepare_calls(&steps, items, children, path, offset + level)?;
                 path.remove(id);
                 children.insert(

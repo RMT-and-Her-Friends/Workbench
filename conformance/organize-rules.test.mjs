@@ -224,6 +224,32 @@ test('reuse literal values in a fresh local variable, preserving intervening ste
   assert.deepEqual(candidates(rows(fill('姓名',''),fill('签名','')),tools),[])
 })
 
+test('local and external proposals cannot extract text behind a definite or conditional 局部 result',()=>{
+  const r=rows(fill('姓名','小明'),fill('姓名','小明'))
+  const choice=pick(r,'variable')
+  const save={kind:'tool',saveAs:'局部',args:{}}
+  const inline={kind:'inline',args:{},body:[save]}
+  const fork=(then,otherwise=[])=>({kind:'if',then,else:otherwise})
+  for(const steps of [[save],[fork([save])],[{kind:'group',body:[save]}],[{...inline,saveAs:'局部'}]]){
+    const offers=candidates(r,tools,[],'keep',steps)
+    assert.deepEqual(offers.map(c=>c.kind),['text'])
+    assert.throws(()=>materialize(r,[choice],tools,uuid,'keep',steps),/重新选择/)
+    assert.equal(materialize(r,[],tools,uuid,'keep',steps)[0].args.value,'小明')
+  }
+  for(const steps of [[inline],[{...save,disabled:true}],[fork([save,{kind:'return'}])],
+    [{kind:'flow',itemAs:'局部',branches:{body:[save]}}],[{kind:'variable',scope:'local',op:'set',name:'局部'}]]){
+    assert.ok(candidates(r,tools,[],'keep',steps).some(c=>c.kind==='variable'))
+    const nodes=materialize(r,[choice],tools,uuid,'keep',steps)
+    assert.equal(nodes[1].args.value.$var,'局部.录制文本1')
+  }
+})
+
+test('a saved result in recorded rows only shadows subsequent text extraction',()=>{
+  const r=rows(fill('姓名','甲'),fill('签名','甲'),key(),fill('姓名','乙'),fill('签名','乙'))
+  r[2].step.saveAs='局部'
+  assert.deepEqual(candidates(r,tools).filter(c=>c.kind==='variable').map(c=>c.id),['variable-1-2'])
+})
+
 test('retry only declared read-only probes and never retry writes or trust arbitrary replacement data',()=>{
   const r=rows(variant('plugin','lookup',{},'plugin'),fill('内容','abc'),key())
   assert.deepEqual(candidates(r,tools),[])

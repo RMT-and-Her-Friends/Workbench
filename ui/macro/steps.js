@@ -10,7 +10,7 @@ import {defaults,fields,suggestions,validateArgs,numberIssue} from './fields.js'
 import {macroSidebar} from './sidebar.js'
 import {customActions} from './palette.js'
 import {definitionIssue} from './action.js'
-import {bindingIssue,offerDefinition,savedDefinition} from './tool-definition.js'
+import {bindingIssue,offerDefinition,savedDefinition,toolIdentity as identity} from './tool-definition.js'
 import {targetSpec,newTarget,targetIssue,targetSummary,targetEditor} from './target.js'
 import {caughtError,failureEditor,failureIssue,failureSummary} from './failure.js'
 import {
@@ -63,7 +63,6 @@ function editNote(node,save){
   const d=dialog(line?'注释行':'步骤备注',h('div','ma-preview',text,h('div','ma-buttons',cancel,ok)))
   text.focus()
 }
-const identity=s=>JSON.stringify([s.plugin,s.server,s.rawName])
 const lookup=new Map(),categories=new Map()
 const definitions=new Map()
 export const isLoop=step=>step.kind==='while'||get(step)?.flow?.loop===true

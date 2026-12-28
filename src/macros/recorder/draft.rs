@@ -1,6 +1,6 @@
 //! Recording produces inert proposals. The editor must explicitly insert them;
 //! the normal macro preflight and permissions still apply at playback.
-use super::{Snapshot, hit, track::moved};
+use super::{Snapshot, hit, track::reached_drag_threshold};
 use crate::{macro_engine::Engine, mcp::Entry};
 use serde_json::{Value, json};
 
@@ -168,7 +168,7 @@ pub(super) fn simple_click(args: &Value) -> Option<Value> {
     };
     let origin = point(down)?;
     for event in moves.iter().chain([up]) {
-        if moved(origin, point(event)?) {
+        if reached_drag_threshold(origin, point(event)?) {
             return None;
         }
     }

@@ -265,6 +265,30 @@ test('renaming inputs prunes linked redo when a nested result would stop shadowi
   for(const owner of items)assert.equal(h.can(owner,'redo'),false)
 })
 
+test('a migrated output keeps unrelated undo and redo but cannot switch to a shadowing result',()=>{
+  const h=stepHistory(),item=macro('source',shadowInput(),variable('step'))
+  item.action={...oldInput(),output:'参数.old'}
+  h.watch(item)
+  item.steps.shift()
+  h.record(item)
+  for(const value of [2,3]){
+    item.steps[0].value=value
+    h.record(item)
+  }
+  h.move(item,'undo')
+  renameInput(h,[item])
+  assert.equal(item.action.output,'参数.new')
+  assert.ok(h.can(item,'undo'))
+  assert.ok(h.can(item,'redo'))
+  h.move(item,'redo')
+  assert.deepEqual(item.steps,[variable('step',3)])
+  h.move(item,'undo')
+  h.move(item,'undo')
+  assert.deepEqual(item.steps,[variable('step',1)])
+  assert.equal(h.can(item,'undo'),false)
+  assert.equal(item.action.output,'参数.new')
+})
+
 test('historical output paths also resolve against the shadowing results of their snapshot',()=>{
   const h=stepHistory(),item=macro('source',variable('x'))
   item.action={...oldInput(),output:'参数.old'}

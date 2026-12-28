@@ -162,14 +162,14 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(steps: &Value, entries: Vec<Entry>) -> Result<Self, String> {
-        Self::with_parameters(steps, entries, None, "")
+        Self::with_parameters(steps, entries, None, "").map_err(|fault| fault.message)
     }
     fn with_parameters(
         steps: &Value,
         mut entries: Vec<Entry>,
         parameters: Option<Value>,
         output: &str,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Fault> {
         // Only Detector can supply an event cursor. Filter here rather than
         // in the registry, which also serves separately declared recorders.
         entries.retain(|e| e.spec["macro"]["trigger"]["mode"] != "event");
@@ -180,7 +180,7 @@ impl Engine {
         entries: Vec<Entry>,
         parameters: Option<Value>,
         output: &str,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Fault> {
         let list = entries.iter().position(|e| {
             e.spec["group"] == "desktop"
                 && e.spec["name"] == "list_windows"
@@ -267,7 +267,7 @@ fn checked_steps(
     list: Option<usize>,
     child: bool,
     output: &str,
-) -> Result<Vec<Node>, String> {
+) -> Result<Vec<Node>, Fault> {
     let mut nodes: Vec<Node> =
         serde_json::from_value(steps.clone()).map_err(|e| format!("宏步骤格式无效。{e}"))?;
     if !nodes.iter().any(|n| !n.disabled) {
@@ -352,7 +352,8 @@ impl Detector {
             }
             step["args"]["cursor"] = json!("");
         }
-        let mut engine = Engine::compile(&json!([step]), entries, None, "")?;
+        let mut engine =
+            Engine::compile(&json!([step]), entries, None, "").map_err(|fault| fault.message)?;
         let Action::Tool(Call { slot, args, .. }) = &mut engine.nodes[0].action else {
             return Err("检测动作无效。".into());
         };
@@ -479,7 +480,7 @@ fn checked_window<'a>(
     spec: &Value,
     args: &'a Map<String, Value>,
     list: Option<usize>,
-) -> Result<Option<&'a Value>, String> {
+) -> Result<Option<&'a Value>, Fault> {
     let Some(selector) = window_selector(args) else {
         return Ok(None);
     };
@@ -489,11 +490,13 @@ fn checked_window<'a>(
     ) || spec["parameters"]["properties"]["window_id"].is_null()
     {
         let name = spec["rawName"].as_str().unwrap_or_default();
-        return Err(format!("请检查动作 {name} 的窗口条件。"));
+        return Err(format!("请检查动作 {name} 的窗口条件。").into());
     }
     rmt_window::validate(selector)?;
     if list.is_none() {
-        return Err("列出窗口工具不可用，请检查插件和工具授权。".into());
+        return Err(Fault::permission(
+            "列出窗口工具不可用，请检查插件和工具授权。",
+        ));
     }
     Ok(Some(selector))
 }
@@ -594,7 +597,7 @@ fn preflight(
     ids: &mut HashSet<String>,
     variables: &mut HashSet<String>,
     block: Block,
-) -> Result<bool, String> {
+) -> Result<bool, Fault> {
     let mut falls_through = true;
     for node in nodes.iter_mut().filter(|n| !n.disabled) {
         if node.id.trim().is_empty() || !ids.insert(node.id.clone()) {
@@ -716,7 +719,7 @@ impl Call {
         list: Option<usize>,
         variables: &HashSet<String>,
         is_flow: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), Fault> {
         let check = |path: &str| check_path(variables, path);
         let Call {
             plugin,
@@ -736,9 +739,11 @@ impl Call {
                 && !matches!(s["group"].as_str(), Some("skill" | "conversation"))
         };
         let mut candidates = entries.iter().enumerate().filter(|(_, e)| matches(&e.spec));
-        let (index, entry) = candidates
-            .next()
-            .ok_or_else(|| format!("动作 {plugin} / {raw_name} 不可用，请检查插件和工具授权。"))?;
+        let (index, entry) = candidates.next().ok_or_else(|| {
+            Fault::permission(format!(
+                "动作 {plugin} / {raw_name} 不可用，请检查插件和工具授权。"
+            ))
+        })?;
         let spec = &entry.spec;
         // Even older steps without a fingerprint must opt into any newly
         // added arguments before the current definition can interpret them.
@@ -764,14 +769,14 @@ impl Call {
                                 .is_some_and(|list| list.iter().any(|old| old == d))))
             })
         {
-            return Err(format!(
+            return Err(Fault::permission(format!(
                 "动作 {raw_name} 的定义已变化，请检查参数并重新选择。"
-            ));
+            )));
         }
         if !valid_variable(save_as) {
-            return Err(format!(
-                "动作 {raw_name} 的变量名不能包含点号、控制字符或首尾空格。"
-            ));
+            return Err(
+                format!("动作 {raw_name} 的变量名不能包含点号、控制字符或首尾空格。").into(),
+            );
         }
         let implicit = if is_flow {
             if args.contains_key("_flow") {
@@ -1276,7 +1281,13 @@ impl Run<'_> {
             }
         }
 
-        self.call(call.slot, actual, title.as_ref(), options, emit)
+        self.call(
+            call.slot,
+            actual.map_err(Fault::from),
+            title.as_ref(),
+            options,
+            emit,
+        )
     }
 
     fn list_windows(
@@ -1286,7 +1297,8 @@ impl Run<'_> {
     ) -> Result<Value, Fault> {
         self.windows = None;
         self.call(
-            self.list.ok_or("无法列出窗口。")?,
+            self.list
+                .ok_or_else(|| Fault::permission("无法列出窗口。"))?,
             Ok(Map::new()),
             None,
             CallOptions {
@@ -1309,7 +1321,7 @@ impl Run<'_> {
         entry: &Entry,
         mut actual: Map<String, Value>,
         title: Option<&Value>,
-    ) -> Result<String, String> {
+    ) -> Result<String, Fault> {
         // A locator has already bound its ID before searching. Keep that ID
         // through the final click, even if another matching window appeared.
         if let Some(title) = title
@@ -1328,7 +1340,7 @@ impl Run<'_> {
     fn call(
         &mut self,
         index: usize,
-        args: Result<Map<String, Value>, String>,
+        args: Result<Map<String, Value>, Fault>,
         title: Option<&Value>,
         options: CallOptions<'_>,
         report: &dyn Fn(Value) -> bool,
@@ -1338,9 +1350,9 @@ impl Run<'_> {
         let name = entry.spec["name"].as_str().ok_or("无效的工具。")?;
         let arguments = match args.and_then(|args| self.arguments(entry, args, title)) {
             Ok(value) => value,
-            Err(message) => {
-                Step::new(self.seq, 1, name, report).show("error", &message)?;
-                return Err(message.into());
+            Err(fault) => {
+                Step::new(self.seq, 1, name, report).show("error", &fault.message)?;
+                return Err(fault);
             }
         };
         // The current call already has its ID. A resize, restore or new
@@ -2329,7 +2341,11 @@ mod tests {
         ] {
             let mut entry = probe_entry(Value::Null);
             entry.spec[key] = value;
-            assert!(Engine::new(&json!([node]), vec![probing_controller(), entry]).is_err());
+            let tools = vec![probing_controller(), entry];
+            assert!(
+                Engine::with_parameters(&json!([node]), tools, None, "")
+                    .is_err_and(|fault| fault.is_fatal())
+            );
         }
         for sample in [json!({}), json!({"matches":[{"present":0}]})] {
             let engine = Engine::new(
@@ -2788,6 +2804,34 @@ mod tests {
             .unwrap();
         assert_eq!(count.load(Ordering::SeqCst), 3);
         assert_eq!(seen.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn missing_window_dependency_after_binding_cannot_be_retried_or_ignored() {
+        let mut read = entry("list_controls", |_| panic!("missing window dependency"));
+        read.spec["group"] = json!("uia");
+        read.spec["parameters"] = json!({"properties":{"window_id":{"type":"string"}}});
+        let mut step = action(
+            "read",
+            "list_controls",
+            json!({"window_id":{"$var":"宏.窗口"}}),
+        );
+        step["failure"] = json!({"retries":1,"delayMs":0,"ignore":true});
+        let steps = json!([
+            {"kind":"variable","id":"bind","scope":"macro","op":"set","name":"窗口","value":{"$window":"目标"}},
+            step
+        ]);
+        let error = Engine::new(&steps, vec![read])
+            .unwrap()
+            .run(|event| {
+                assert!(!matches!(
+                    event["step"]["name"].as_str(),
+                    Some("retry" | "ignore")
+                ));
+                true
+            })
+            .unwrap_err();
+        assert!(error.contains("列出窗口"), "{error}");
     }
 
     #[test]

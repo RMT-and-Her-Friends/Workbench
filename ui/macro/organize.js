@@ -42,7 +42,7 @@ function option(role,label){
   return {input,label:h('label','',input,label)}
 }
 
-export function organizer({list,rows,tools,names,uuid,submit,timeline,hint,insert,describeVariant}){
+export function organizer({list,rows,tools,names,steps,uuid,submit,timeline,hint,insert,describeVariant}){
   const dialog=list.closest('dialog'),modes=h('div','mr-modes'),panel=h('section','mr-review')
   const layout=h('div','mr-layout'),result=h('div','mr-result'),status=h('p','mr-review-status')
   status.role='status'
@@ -105,7 +105,7 @@ export function organizer({list,rows,tools,names,uuid,submit,timeline,hint,inser
     stop.hidden=!job
     send.hidden=!!job
     const valid=events.length&&timing!==null
-    offers=valid?candidates(events,tools,names,timing):[]
+    offers=valid?candidates(events,tools,names,timing,steps):[]
     status.textContent=message||(!valid?'请先勾选动作并核对间隔。':'')
     if(local){
       if(valid)show(offers.map(c=>({id:c.id})))
@@ -206,7 +206,7 @@ export function organizer({list,rows,tools,names,uuid,submit,timeline,hint,inser
     commit(apply=insert){
       if(submit.disabled)return
       try{
-        const nodes=materialize(events,[...accepted],tools,uuid,timing)
+        const nodes=materialize(events,[...accepted],tools,uuid,timing,steps)
         if(accepted.size){
           const invalid=validate(nodes,new Map())
           if(invalid)throw Error(invalid.msg)

@@ -1,4 +1,4 @@
-import {branches,hasExecutable,references} from './action-links.js'
+import {branches,branchPrefix,editableReferences,hasExecutable} from './step-links.js'
 
 const scopes=new Map([['局部','local'],['宏','macro'],['共享','shared']])
 const labels=new Map([...scopes].map(([label,scope])=>[scope,label]))
@@ -82,7 +82,9 @@ function index(items,visit,outputs){
     const node=site?.node??item,frameOrder=site?.order??''
     const ctx={item,ownerId,frame:node,frameOrder,frameId:site?node.id??frameOrder:null,route:[],branch:''}
     const env=environment()
-    run(site?node.body:item.steps,env,ctx,site?frameOrder+'.A':'',!!site?.disabled)
+    const steps=site?node.body:item.steps
+    run(steps,env,ctx,site?frameOrder+'.A':'',!!site?.disabled)
+    if(outputs)capture(steps,env)
     if(node.action?.output){
       if(outputs)return capture(node.action,env)
       const out=site??location(item,null,'返回值',false)
@@ -94,11 +96,7 @@ function index(items,visit,outputs){
   }
   function inspect(node,env,ctx,site){
     if(outputs)return capture(node,env)
-    const bind=read(env,ctx,site)
-    references(node,bind)
-    if(node.kind==='call'||node.kind==='inline'){
-      for(const row of node.drafts?.call??[])references({kind:'return',value:row.value},bind)
-    }
+    editableReferences(node,read(env,ctx,site))
     if(node.kind==='variable')target(env,ctx,site)
     if(node.kind==='inline')frame(ctx.item,ctx.ownerId,site)
   }
@@ -114,7 +112,7 @@ function index(items,visit,outputs){
       else if(['if','while','try','flow'].includes(node.kind)){
         const paths=new Map()
         for(const [j,[key,list]] of Object.entries(branches(node)).entries()){
-          const branch=order+'.'+(j<26?String.fromCharCode(65+j):(j+1)+'.')
+          const branch=branchPrefix(order,j)
           const child=environment(env),inner={...ctx,branch,route:[...ctx.route,[node.id??order,key]]}
           if(node.kind==='flow'&&reserved.has(node.itemAs))child.outputs.set(node.itemAs,true)
           if(run(list,child,inner,branch,site.disabled))paths.set(key,child)
@@ -130,7 +128,8 @@ function index(items,visit,outputs){
           reaches=paths.has('finally')&&(paths.has('body')||paths.has('catch')&&hasExecutable(node.catch))
         }
       }
-      if(reserved.has(node.saveAs))env.outputs.set(node.saveAs,true)
+      if(reserved.has(node.saveAs)&&['tool','flow','call','inline','task','variable'].includes(node.kind))
+        env.outputs.set(node.saveAs,true)
       if(!node.disabled&&!reaches)falls=false
     }
     return falls
@@ -146,8 +145,8 @@ export function variableLinks(items,visit){
   return [...index(items,visit).values()]
 }
 
-// At step entry, branch feedback and action return, distinguish a definite
-// ordinary result (true) from a possible one (false) and a scope (absent).
+// Keyed by step at entry, branch list at feedback, and root steps or action
+// at exit. True = ordinary result, false = possible result, absent = scope.
 export function resultShadows({steps,action}){
   const outputs=new WeakMap()
   index([{kind:'macro',steps,action}],undefined,outputs)

@@ -4,6 +4,7 @@
 use super::{Approval, End, Engine, Registry, RunControl, Shared};
 use crate::{
     macro_engine::Fault,
+    mcp::Entry,
     tool_executor::{CANCELLED, Cancelled, Checkpoint},
 };
 use serde_json::{Map, Value, json};
@@ -301,7 +302,7 @@ impl Pool {
 
 struct Program {
     library: Value,
-    registry: Arc<Registry>,
+    entries: Box<dyn Fn() -> Vec<Entry> + Send + Sync>,
     shared: Arc<Shared>,
     emit: Emit,
 }
@@ -341,7 +342,7 @@ impl Context {
     ) -> Result<Self, String> {
         let program = Arc::new(Program {
             library,
-            registry,
+            entries: Box::new(move || registry.macro_entries()),
             shared: engine.shared.clone(),
             emit,
         });
@@ -369,10 +370,10 @@ impl Context {
     ) -> Result<Value, Fault> {
         let name = self.name(macro_id)?.to_owned();
         let id = rmt_workbench::token().map_err(|_| "无法创建任务 ID。")?;
-        let mut engine = Engine::from_target(
+        let mut engine = Engine::prepare_target(
             &self.program.library,
             macro_id,
-            self.program.registry.macro_entries(),
+            (self.program.entries)(),
             Some(Value::Object(args)),
         )?;
         engine.shared = self.program.shared.clone();
@@ -489,6 +490,81 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn async_recheck_stops_on_changed_dependencies_but_catches_bad_arguments() {
+        let tool = Entry {
+            spec: json!({"name":"read","plugin":"demo","server":"demo","rawName":"read",
+                "macroDefinition":"v2:read","group":"uia",
+                "parameters":{"type":"object","properties":{"window_id":{"type":"string"}}}}),
+            invoke: Arc::new(|_, _| panic!("preflight must not call tools")),
+            remember: None,
+        };
+        let mut list = tool.clone();
+        list.spec = json!({"group":"desktop","name":"list_windows"});
+        let mut changed = tool.clone();
+        changed.spec["macroDefinition"] = json!("v2:new");
+        let initial = vec![tool.clone(), list.clone()];
+        for (nested, argument, live, expected) in [
+            (false, json!(1), vec![list.clone()], "工具授权"),
+            (true, json!(1), vec![changed, list], "定义已变化"),
+            (true, json!(1), vec![tool], "列出窗口"),
+            (false, json!("1"), initial.clone(), "动作参数"),
+        ] {
+            let read = json!({"id":"read","kind":"tool","plugin":"demo","server":"demo",
+                "rawName":"read","definition":"v2:read","args":{"window_id":{"$window":"目标"}}});
+            let body = if nested {
+                json!({"id":"nested","kind":"call","macroId":"leaf","args":{}})
+            } else {
+                read.clone()
+            };
+            let library = json!({"items":[
+                {"kind":"macro","id":"root","name":"root","steps":[
+                    {"id":"bind","kind":"variable","scope":"macro","op":"set","name":"n","value":argument},
+                    {"id":"try","kind":"try","body":[
+                        {"id":"spawn","kind":"call","mode":"async","macroId":"child","args":{"n":{"$var":"宏.n"}}}
+                    ],"catch":[{"id":"caught","kind":"return","value":{"$var":"错误.message"}}],
+                    "finally":[{"id":"cleanup","kind":"variable","scope":"macro","op":"set","name":"done","value":true}]}
+                ]},
+                {"kind":"macro","id":"child","name":"child","steps":[body],
+                    "action":{"enabled":true,"inputs":[{"name":"n","type":"number","required":true}]}},
+                {"kind":"macro","id":"leaf","name":"leaf","steps":[read]}
+            ]});
+            // A run owns an immutable library. Only the tool catalogue changes
+            // between the initial preflight and the actual spawn.
+            let mut engine = Engine::from_library(&library, "root", initial.clone()).unwrap();
+            engine.tasks = Some(Context {
+                pool: Arc::default(),
+                program: Arc::new(Program {
+                    library,
+                    entries: Box::new(move || live.clone()),
+                    shared: engine.shared.clone(),
+                    emit: Arc::new(|_, _| panic!("a failed launch must not register a task")),
+                }),
+                id: "job".into(),
+                name: "root".into(),
+                ancestors: vec![],
+            });
+            let events = std::cell::RefCell::new(Vec::new());
+            let result = engine.run(|event| {
+                events.borrow_mut().push(event);
+                true
+            });
+            let events = events.into_inner();
+            let caught = argument.is_string();
+            for branch in ["catch", "finally"] {
+                assert_eq!(events.iter().any(|e| e["step"]["name"] == branch), caught);
+            }
+            if caught {
+                let message = result.unwrap().unwrap();
+                assert!(message.as_str().unwrap().contains(expected), "{message}");
+            } else {
+                let message = result.unwrap_err();
+                assert!(message.contains(expected), "{message}");
+                assert_eq!(message.contains("leaf"), nested);
+            }
+        }
+    }
 
     fn register(pool: &Pool, id: &str, ancestors: &[&str]) -> Arc<AtomicBool> {
         let cancelled = Arc::new(AtomicBool::default());

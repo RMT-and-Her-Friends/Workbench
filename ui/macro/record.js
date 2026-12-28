@@ -240,7 +240,7 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
           if(!dialog.open)return
           heading.textContent='录制预览'
           dialog.classList.add('mr-preview')
-          disposeReview=preview({body,footer,discard,draft,uuid,names:recordingNames(steps),
+          disposeReview=preview({body,footer,discard,draft,uuid,steps,
             insert:(nodes,original)=>{close();insert(nodes,original)}})
           return
         }
@@ -284,7 +284,7 @@ function describeVariant({source,step}){
   return [a.mode==='background'&&'后台',key,button,wheel,position,ms&&ms+' ms',windowLabel(a.window_id?.$window)||(source==='screen'?'屏幕坐标':'当前前台')].filter(Boolean).join(' · ')
 }
 
-export function preview({body,footer,discard,draft,uuid,names,insert}){
+export function preview({body,footer,discard,draft,uuid,steps=[],names=recordingNames(steps),insert}){
   const tools=recordingTools()
   const playback=field('playback','回放方式')
   playback.add(new Option('原始方式','original'))
@@ -368,7 +368,7 @@ export function preview({body,footer,discard,draft,uuid,names,insert}){
   }
   const hint=h('small')
   footer.replaceChildren(hint,discard,timeline,submit)
-  const review=organizer({list,rows,tools,names,uuid,submit,timeline,hint,insert,describeVariant})
+  const review=organizer({list,rows,tools,names,steps,uuid,submit,timeline,hint,insert,describeVariant})
   playback.oninput=playback.onchange=()=>{
     rows.forEach(entry=>entry.refresh())
     update()

@@ -133,7 +133,9 @@ impl Repair {
             return Err(INVALID.into());
         }
         let mut target: Target = serde_json::from_value(value.clone()).map_err(|_| INVALID)?;
-        target.validate(&self.entries, self.list)?;
+        target
+            .validate(&self.entries, self.list)
+            .map_err(|fault| fault.message)?;
         Ok(Arc::new(target))
     }
 

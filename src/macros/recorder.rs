@@ -75,8 +75,9 @@ struct Data {
     paused_at: Option<Instant>,
     last_ms: u64,
     events: Vec<Value>,
-    // Clock advance per row, independent of the key data erased on revoke.
-    advances_ms: Vec<u64>,
+    // Clock advance and overlap with the preceding row, in milliseconds.
+    // Neither depends on keeping the key data erased on revoke.
+    timing_ms: Vec<(u64, u64)>,
     // A desktop gesture is emitted on release. Restore its position at
     // press time only after the field observer has finished using indexes.
     gestures: Vec<(std::ops::Range<usize>, u64)>,
@@ -98,7 +99,7 @@ impl Data {
             paused_at: None,
             last_ms: 0,
             events: vec![],
-            advances_ms: vec![],
+            timing_ms: vec![],
             gestures: vec![],
             bytes: 0,
             warnings: vec![],
@@ -171,13 +172,16 @@ impl Data {
         self.revoke_typing();
         // A removed key consumed both its preceding gap and its hold time.
         // Carry that time to the next visible event, keeping indexes stable.
-        let mut advances = self.advances_ms.drain(..);
+        let mut timing = self.timing_ms.drain(..);
         let mut restore = |rows: &mut [Value], mut skipped: u64| {
-            for (row, advance) in rows.iter_mut().zip(&mut advances) {
+            for (row, (advance, overlap)) in rows.iter_mut().zip(&mut timing) {
                 if row.is_null() {
                     skipped += advance;
                 } else if skipped != 0 {
-                    row["gapMs"] = json!(row["gapMs"].as_u64().unwrap() + skipped);
+                    // A drag is emitted on release. Time since its press
+                    // already belongs to the drag, even if a key was removed.
+                    let gap = row["gapMs"].as_u64().unwrap();
+                    row["gapMs"] = json!(gap + skipped.saturating_sub(overlap));
                     skipped = 0;
                 }
             }
@@ -213,6 +217,7 @@ impl Data {
     fn push(&mut self, mut event: Value, start: u64, end: u64, frame: Option<&str>) -> bool {
         event["gapMs"] = json!(start.saturating_sub(self.last_ms));
         let advance = end.saturating_sub(self.last_ms);
+        let overlap = self.last_ms.saturating_sub(start);
         self.last_ms = end.max(self.last_ms);
         self.bytes += event.to_string().len();
         if self.bytes > MAX_BYTES {
@@ -227,7 +232,7 @@ impl Data {
                 self.warn("缩略图已达到内存上限，后续只保留动作。");
             }
         }
-        self.advances_ms.push(advance);
+        self.timing_ms.push((advance, overlap));
         self.events.push(event);
         true
     }
@@ -876,6 +881,29 @@ mod tests {
         assert_eq!(rows[1]["gapsWithoutGestureMs"], json!([110, 140]));
         assert_eq!(rows[2]["gapMs"], 0);
         assert_eq!(rows[3]["gapMs"], 20);
+    }
+
+    #[test]
+    fn removed_keys_during_a_drag_do_not_extend_the_wait_before_press() {
+        for press_ms in [100, 150, 190] {
+            let mut data = Data::new();
+            data.push(json!({"name":"A"}), 100, 100, None);
+            let press = data.pointer_start(press_ms);
+            data.push(json!({"key":"private"}), 180, 200, None);
+            data.typing.stage(1);
+            data.generation += 1;
+            data.revoke_typing();
+            let drag = json!({"selected":true,"duration_ms":350-press_ms});
+            assert!(data.push_cross_window(drag, &press, 350));
+            data.push(json!({"name":"C"}), 370, 370, None);
+            let draft = data.draft();
+            let rows = draft["events"].as_array().unwrap();
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[1]["gapMs"], press_ms - 100);
+            assert_eq!(rows[1]["duration_ms"], 350 - press_ms);
+            assert_eq!(rows[2]["gapMs"], 20);
+            assert!(!draft.to_string().contains("private"));
+        }
     }
 
     #[test]

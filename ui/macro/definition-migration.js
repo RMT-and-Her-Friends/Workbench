@@ -1,7 +1,5 @@
 import {stepTools,walkSteps} from './action-links.js'
-import {bindingIssue} from './tool-definition.js'
-
-const identity=node=>JSON.stringify([node.plugin,node.server,node.rawName])
+import {bindingIssue,toolIdentity as identity} from './tool-definition.js'
 
 // Keep executable references separate from arbitrary JSON in args, notes, etc.
 // Never infer equivalence from a name, a plugin version, or a compatible shape.

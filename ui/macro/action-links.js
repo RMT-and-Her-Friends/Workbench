@@ -1,57 +1,6 @@
-import {terms,unary} from './predicate.js'
-
-// Visit the binding object as well as its slot. Renaming changes the path,
-// while expansion can replace the entire object with a fixed argument.
-export function walkBindings(value,visit,owner,key){
-  if(!value||typeof value!=='object')return true
-  const keys=Object.keys(value)
-  if(keys.length===1&&keys[0]==='$var')return visit(value,owner,key)!==false
-  return keys.every(k=>walkBindings(value[k],visit,value,k))
-}
-export const hasBinding=value=>!walkBindings(value,()=>false)
-
-// Only visit fields that the macro interpreter resolves. A literal containing
-// "$var" and other keys is data, as are target locators and window selectors.
-export function references(n,visit,optional=visit){
-  function path(obj,key,read){
-    const replacement=read(obj[key],obj,key)
-    if(replacement!==undefined)obj[key]=replacement
-  }
-  function value(v,read=visit){
-    walkBindings(v,ref=>path(ref,'$var',read))
-  }
-  switch(n.kind){
-    case 'if':case 'while':
-      for(const term of terms(n)){
-        // A missing path is valid for unary tests. A later term may never run.
-        const read=term!==n||unary(term)?optional:visit
-        path(term,'left',read)
-        if(!unary(term))value(term.right,read)
-      }
-      break
-    case 'task':value(n.taskId);break
-    case 'return':value(n.value);break
-    case 'variable':
-      if(!['delete','read'].includes(n.op))value(n.value)
-      if(n.op==='compareSet')value(n.expected)
-      break
-    case 'tool':case 'flow':case 'call':case 'inline':
-      for(const arg of Object.values(n.args??{}))value(arg)
-      if(n.probe)references(n.probe,optional)
-  }
-}
-export function branches(n){
-  if(n.kind==='if')return {then:n.then,else:n.else}
-  if(n.kind==='try')return {body:n.body,catch:n.catch,finally:n.finally}
-  if(['inline','group','while'].includes(n.kind))return {body:n.body}
-  return n.kind==='flow'?n.branches:{}
-}
-
-export const loopBody=(n,isLoop)=>n.kind==='while'||n.kind==='flow'&&isLoop(n)
-
-export function hasExecutable(steps){
-  return steps.some(n=>!n.disabled&&n.kind!=='comment'&&(n.kind!=='group'||hasExecutable(n.body)))
-}
+import {branches,editableReferences,walkSteps} from './step-links.js'
+import {resultShadows} from './variable-links.js'
+export {branches,hasBinding,hasExecutable,loopBody,references,walkBindings,walkSteps} from './step-links.js'
 
 // Keep real bindings distinct from host-selected dependencies. Only real
 // nodes can carry a saved definition or be rewritten during migration.
@@ -101,18 +50,6 @@ export function macroToolSteps(steps,items){
   return tools
 }
 
-const branchPrefix=(order,i)=>order+'.'+(i<26?String.fromCharCode(65+i):(i+1)+'.')
-export function walkSteps(list,visit,prefix='',disabled=false){
-  list.forEach((node,index)=>{
-    const order=prefix+(index+1)
-    const inactive=disabled||!!node.disabled
-    if(visit(node,order,inactive)===false)return
-    Object.values(branches(node)).forEach((steps,i)=>{
-      walkSteps(steps,visit,branchPrefix(order,i),inactive)
-    })
-  })
-}
-
 export function findCalls(items,item){
   const calls=[]
   for(const owner of items){
@@ -159,31 +96,25 @@ function changedInputs(before,after,names){
   return changes
 }
 
-// A result named 参数 hides the input object. Only groups and if branches
-// can expose ordinary results to the following steps. Flow feedback runs
-// inside the turn, after its body. Inline bodies have their own input object.
-function inputBindings(steps,binding,source='input',prefix=''){
-  for(const [i,node] of steps.entries()){
-    const order=prefix+(i+1),where='当前宏 · 步骤 '+order
-    const update=(value,obj,key)=>binding(value,obj,key,where,source)
-    references(node,update)
-    if(node.kind==='call'||node.kind==='inline'){
-      for(const row of node.drafts?.call??[])references({kind:'return',value:row.value},update)
-    }
-    if(node.kind!=='inline'){
-      const child=node.kind==='flow'&&node.itemAs==='参数'?'result':source
-      const paths=Object.entries(branches(node)).map(([key,list],j)=>{
-        const end=inputBindings(list,binding,child,branchPrefix(order,j))
-        if(node.kind==='flow'&&node.feedback?.[key])binding(node.feedback[key],node.feedback,key,where,end)
-        return end
-      })
-      if(!node.disabled&&node.kind==='group')source=paths[0]
-      if(!node.disabled&&node.kind==='if')source=paths[0]===paths[1]?paths[0]:'ambiguous'
-    }
-    if(!node.disabled&&node.saveAs==='参数'&&['tool','flow','call','inline','task','variable'].includes(node.kind))
-      source='result'
+// Arguments belong to the caller, inline bodies to a different frame.
+// Feedback resolves at branch exit, after any per-turn result writes.
+function inputBindings(steps,binding){
+  const shadows=resultShadows({steps})
+  function source(site){
+    const result=shadows.get(site)?.get('参数')
+    return result===undefined?'input':result?'result':'ambiguous'
   }
-  return source
+  walkSteps(steps,(node,order)=>{
+    const where='当前宏 · 步骤 '+order,entry=source(node)
+    editableReferences(node,(value,obj,key)=>binding(value,obj,key,where,entry))
+    if(node.kind==='inline')return false
+    if(node.kind==='flow'&&node.feedback){
+      for(const [key,list] of Object.entries(branches(node))){
+        if(Object.hasOwn(node.feedback,key))binding(node.feedback[key],node.feedback,key,where,source(list))
+      }
+    }
+  })
+  return source(steps)
 }
 
 // Build a reversible set of edits. Never replace a running macro or its nodes.
@@ -191,6 +122,7 @@ function inputBindings(steps,binding,source='input',prefix=''){
 // to that caller, even if both macros happen to use identical input names.
 export function planEdit({item,action,names,calls,path,triggerName}){
   const changes=changedInputs(item.action?.inputs??[],action.inputs,names)
+  const destinations=new Set(names.values()),warnings=new Set(changes.values())
   const locations=new Set(),patches=[],affected=new Set()
   function patch(obj,key,value){
     if(value!==obj[key])patches.push({obj,key,value,old:obj[key],exists:Object.hasOwn(obj,key)})
@@ -204,6 +136,11 @@ export function planEdit({item,action,names,calls,path,triggerName}){
       if(source==='ambiguous')throw new Error(where+' 的「参数」可能被同名结果遮蔽，请先调整结果名称。')
       parts[1]=names.get(parts[1])
       patch(obj,key,parts.join('.'))
+    }else if(destinations.has(parts[1])){
+      // A formerly missing name can become present even in unary tests.
+      // A swap has a source for both names and takes the migration path above.
+      warnings.add('已有引用「参数.'+parts[1]+'」可能改为读取新参数，影响判断或返回值')
+      locations.add(where)
     }
   }
   if(names.size||changes.size){
@@ -235,7 +172,8 @@ export function planEdit({item,action,names,calls,path,triggerName}){
   patch(item,'action',action)
   // A call or source binding may exist only in an undo or redo snapshot.
   // An extra argument at the destination would override the renamed default.
-  const renamedKeys=new Set([...names.keys(),...names.values()])
+  const renamedKeys=new Set([...names.keys(),...destinations])
+  const migratedOutput=patches.some(p=>p.obj===action&&p.key==='output')
   function staleInput(node,own){
     if(node.kind==='call'&&node.macroId===item.id){
       if(changes.size)return true
@@ -253,11 +191,16 @@ export function planEdit({item,action,names,calls,path,triggerName}){
     }
     const steps=node.kind==='macro'?node.steps:[node]
     const end=inputBindings(steps,(value,obj,key,where,source)=>inspect(value,source))
-    if(node.kind==='macro')inspect(node.action?.output,end)
+    if(node.kind==='macro'){
+      // History restores steps only. The migrated output stays valid unless
+      // a restored result named 参数 would take precedence over the inputs.
+      if(migratedOutput)return stale||end!=='input'
+      inspect(node.action?.output,end)
+    }
     return stale
   }
   return {
-    warnings:[...changes.values()],locations:[...locations],affected,
+    warnings:[...warnings],locations:[...locations],affected,
     staleInput:names.size||changes.size?staleInput:undefined,
     apply(){
       for(const p of patches)p.obj[p.key]=p.value

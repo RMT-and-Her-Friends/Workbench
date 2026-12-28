@@ -70,7 +70,9 @@ impl Engine {
                 && e.spec["readOnly"] == true
                 && e.spec["blocked"] != true
         });
-        target.validate(&entries, list)?;
+        target
+            .validate(&entries, list)
+            .map_err(|fault| fault.message)?;
         let node = Node {
             id: "locate".to_owned(),
             caught: false,
@@ -85,7 +87,7 @@ impl Engine {
     }
 }
 
-fn builtin(entries: &[Entry], server: &str, raw: &str, read: bool) -> Result<usize, String> {
+fn builtin(entries: &[Entry], server: &str, raw: &str, read: bool) -> Result<usize, Fault> {
     let plugin = format!("rmt-{server}");
     entries
         .iter()
@@ -99,7 +101,7 @@ fn builtin(entries: &[Entry], server: &str, raw: &str, read: bool) -> Result<usi
                 && s.get("flow").is_none()
                 && (!read || s["readOnly"] == true)
         })
-        .ok_or_else(|| format!("定位所需的 {raw} 不可用，请检查插件和授权。"))
+        .ok_or_else(|| Fault::permission(format!("定位所需的 {raw} 不可用，请检查插件和授权。")))
 }
 
 type Point = (i32, i32);
@@ -137,7 +139,7 @@ impl Locator {
         args
     }
 
-    fn prepare(&mut self, entries: &[Entry], desktop: bool, preview: bool) -> Result<(), String> {
+    fn prepare(&mut self, entries: &[Entry], desktop: bool, preview: bool) -> Result<(), Fault> {
         let bad = "请检查定位方式和参数。";
         if !self.drafts.is_empty() {
             return Err(bad.into());
@@ -238,7 +240,9 @@ impl Locator {
                                         expected.as_ref().is_some_and(|v| actual == v)
                                     })
                         })
-                        .ok_or("定位插件不可用或定义已改变，请重新选择。")?,
+                        .ok_or_else(|| {
+                            Fault::permission("定位插件不可用或定义已改变，请重新选择。")
+                        })?,
                 )
             }
             _ => return Err(bad.into()),
@@ -471,14 +475,10 @@ fn desktop_click_target(_: i32, _: i32) -> Result<String, String> {
 }
 
 impl Target {
-    pub(super) fn validate(
-        &mut self,
-        entries: &[Entry],
-        list: Option<usize>,
-    ) -> Result<(), String> {
+    pub(super) fn validate(&mut self, entries: &[Entry], list: Option<usize>) -> Result<(), Fault> {
         if self.scope == Scope::Window {
             rmt_window::validate(self.window_title.as_ref().ok_or("请先选择窗口。")?)?;
-            list.ok_or("请启用列出窗口工具。")?;
+            list.ok_or_else(|| Fault::permission("请启用列出窗口工具。"))?;
         }
         if self.locators.is_empty() || self.timeout_ms > 60000 {
             return Err("请检查定位方式和等待时间。".into());
@@ -995,7 +995,12 @@ mod tests {
         let mut detector = search("uia", "find_control");
         detector.spec["parameters"]["properties"]["ancestors"] = json!({"type":"array"});
         let mut entries = vec![detector];
-        assert!(locator(&args).prepare(&entries, false, false).is_err());
+        assert!(
+            locator(&args)
+                .prepare(&entries, false, false)
+                .unwrap_err()
+                .is_fatal()
+        );
         let mut action = search("uia", "invoke_control");
         action.spec["readOnly"] = json!(false);
         entries.push(action);
@@ -1008,7 +1013,12 @@ mod tests {
         );
         assert!(locator(&args).prepare(&entries, true, false).is_err());
         args["ancestors"] = Value::Null;
-        assert!(locator(&args).prepare(&entries, false, true).is_err());
+        assert!(
+            !locator(&args)
+                .prepare(&entries, false, true)
+                .unwrap_err()
+                .is_fatal()
+        );
         args["ancestors"] = path;
         args["window_id"] = json!("spoofed");
         assert!(locator(&args).prepare(&entries, false, true).is_err());

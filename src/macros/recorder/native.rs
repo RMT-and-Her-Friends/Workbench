@@ -1,5 +1,5 @@
 //! Foreground-only observations, with a fresh gesture state per window.
-use super::track::{Precision, moved};
+use super::track::{Precision, reached_drag_threshold};
 use super::{Binding, Content, State};
 mod detail;
 use rmt_window::{PixelContext, Target};
@@ -166,7 +166,7 @@ impl Mouse {
     fn update(&mut self, (x, y): (i32, i32), flags: u32, delta: i32, time: u32) -> Option<Action> {
         // Observe every packet even when free movement or drags are filtered out.
         if let Some(press) = &mut self.press {
-            press.dragged |= moved((press.x, press.y), (x, y));
+            press.dragged |= reached_drag_threshold((press.x, press.y), (x, y));
         }
         for (button, down, up) in [
             ("left", RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP),
@@ -200,7 +200,7 @@ impl Mouse {
                     return None;
                 }
                 let ms = time.wrapping_sub(start.time).min(5000);
-                if moved((start.x, start.y), (x, y)) {
+                if reached_drag_threshold((start.x, start.y), (x, y)) {
                     return Some((
                         "drag_mouse",
                         json!({

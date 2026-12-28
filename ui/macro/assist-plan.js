@@ -1,11 +1,10 @@
 import {walkSteps,findCalls} from './action-links.js'
 import {variableLinks} from './variable-links.js'
 import {defaults} from './fields.js'
-import {savedDefinition} from './tool-definition.js'
+import {actionKey as keyOf,savedDefinition} from './tool-definition.js'
 
 const own=(o,key)=>Object.hasOwn(o,key)
 const record=o=>!!o&&typeof o==='object'&&!Array.isArray(o)
-const keyOf=t=>[t.plugin,t.server,t.rawName].join('/')
 const safeKey=k=>!['__proto__','prototype','constructor'].includes(k)
 const name=s=>typeof s==='string'&&s&&s.length<=128&&s.trim()===s&&safeKey(s)&&!/[.\p{Cc}]/u.test(s)
 const usable=t=>!t.blocked&&(t.flow||t.macro)&&t.macro?.trigger?.mode!=='event'

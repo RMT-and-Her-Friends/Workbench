@@ -70,6 +70,13 @@ impl Fault {
         }
     }
 
+    pub(super) fn permission(message: impl Into<String>) -> Self {
+        Self {
+            kind: Kind::Permission,
+            ..Self::from(message.into())
+        }
+    }
+
     pub(super) fn is_fatal(&self) -> bool {
         matches!(self.kind, Kind::Permission | Kind::Cancelled | Kind::Host)
     }
@@ -117,7 +124,7 @@ pub(super) struct Policy {
 }
 
 impl Policy {
-    pub(super) fn validate(&self, spec: &Value) -> Result<(), String> {
+    pub(super) fn validate(&self, spec: &Value) -> Result<(), Fault> {
         if !self.drafts.is_empty()
             || self.retries > 100
             || self.delay_ms > 86_400_000
@@ -126,7 +133,7 @@ impl Policy {
             return Err("请检查重试次数、重试间隔和单次超时。".into());
         }
         if self.require_match {
-            Condition::from_hint(&spec["macro"])?;
+            Condition::from_hint(&spec["macro"]).map_err(Fault::permission)?;
         }
         Ok(())
     }
@@ -239,7 +246,7 @@ impl Handler {
         ids: &mut HashSet<String>,
         variables: &HashSet<String>,
         block: super::Block,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, Fault> {
         let body = preflight(
             &mut self.body,
             entries,

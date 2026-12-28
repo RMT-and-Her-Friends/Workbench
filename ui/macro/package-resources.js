@@ -1,11 +1,10 @@
 import {stepTools,walkSteps} from './action-links.js'
-import {bindingIssue} from './tool-definition.js'
+import {bindingIssue,toolIdentity as identity} from './tool-definition.js'
 
 // A package reference is only meaningful in an image slot. A matching string
 // in notes, scripts, variable values or arbitrary nested JSON stays literal.
 const prefix='/@rmt-package/'
 const image=index=>prefix+(index+1)+'.png'
-const identity=t=>JSON.stringify([t.plugin,t.server,t.rawName])
 
 export function inspectPackage(items,tools){
   const catalog=new Map(tools.map(t=>[identity(t),t]))

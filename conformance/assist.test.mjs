@@ -21,6 +21,30 @@ const plan=(r,result)=>planReview(r,{summary:'建议',...result},()=>String(++se
   n=>n.args?validateArgs(n,tool):'')
 const draft={action:'ext/a/wait',args:{ms:4}}
 
+test('assistant keeps server, action and literal escape sequences distinct in edits and drafts',()=>{
+  const first={...tool,rawName:'worker/wait'}
+  const second={...tool,server:'a/worker',definition:'other',title:'其他',
+    parameters:{properties:{seconds:{type:'integer'}}}}
+  const literal={...tool,rawName:'worker%2Fwait',definition:'literal'}
+  const step={...node,rawName:first.rawName},item=macro('m',[step])
+  const options={item,items:[item],selected:new Set([step]),instruction:'修改',tools:[first,second,literal]}
+  const edit=reviewContext({...options,mode:'edit'})
+  assert.deepEqual(edit.context.catalog.map(t=>t.title),[first.title])
+  assert.deepEqual(Object.keys(edit.context.catalog[0].fields),['ms','text'])
+  assert.throws(()=>plan(edit,{changes:[{index:1,args:{seconds:1}}]}))
+  plan(edit,{changes:[{index:1,args:{ms:5}}]}).apply(item)
+  assert.equal(step.args.ms,5)
+  assert.throws(()=>reviewContext({...options,mode:'edit',tools:[second,literal]}),/未启用/)
+  const r=reviewContext({...options,mode:'draft'})
+  const actions=r.context.catalog.map(t=>t.action)
+  assert.equal(new Set(actions).size,3)
+  assert.throws(()=>plan(r,{steps:[{action:'ext/a/worker/wait',args:{ms:1}}]}))
+  const steps=actions.map((action,i)=>({action,args:i===1?{seconds:2}:{ms:1}}))
+  planReview(r,{steps},()=>String(++serial),()=>'').apply(item)
+  assert.deepEqual(item.steps.slice(1).map(n=>[n.server,n.rawName,n.definition]),
+    options.tools.map(t=>[t.server,t.rawName,t.definition]))
+})
+
 test('draft only uses currently contributed actions, local definitions and fresh ids',()=>{
   const item=macro('m',[node]),r=review(item,[],'draft')
   assert.deepEqual(r.context.catalog.map(s=>s.action),['ext/a/wait','ext/a/loop'])

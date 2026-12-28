@@ -15,6 +15,7 @@ pub(super) enum Precision {
 }
 
 const LIMIT: usize = 512;
+const DRAG_THRESHOLD_PX: u32 = 4;
 const DROPPED: &str = "有未完成、超过 10 秒或同时按住超过 4 个键的轨迹，已跳过整段。";
 const THINNED: &str = "有轨迹超过 512 个事件，已减少中间移动点，保留按下和松开。";
 
@@ -157,7 +158,7 @@ impl Track {
             });
         } else {
             let b = self.buttons.remove(index?);
-            let drag = b.dragged || moved(b.origin, p);
+            let drag = b.dragged || reached_drag_threshold(b.origin, p);
             if (drag && !content.drag) || (!drag && !content.click) {
                 self.rejected = true
             }
@@ -171,7 +172,7 @@ impl Track {
     pub fn check_drag(&mut self, point: (i32, i32)) -> bool {
         let mut crossed = false;
         for b in &mut self.buttons {
-            if !b.dragged && moved(b.origin, point) {
+            if !b.dragged && reached_drag_threshold(b.origin, point) {
                 b.dragged = true;
                 crossed = true
             }
@@ -202,8 +203,10 @@ impl Track {
 fn weight(event: &Value) -> usize {
     event["steps"].as_i64().unwrap_or(1).unsigned_abs() as usize
 }
-pub(super) fn moved(a: (i32, i32), b: (i32, i32)) -> bool {
-    a.0.abs_diff(b.0) >= 4 || a.1.abs_diff(b.1) >= 4
+
+pub(super) fn reached_drag_threshold(origin: (i32, i32), point: (i32, i32)) -> bool {
+    origin.0.abs_diff(point.0) >= DRAG_THRESHOLD_PX
+        || origin.1.abs_diff(point.1) >= DRAG_THRESHOLD_PX
 }
 
 #[cfg(test)]
@@ -216,6 +219,36 @@ mod tests {
             ..Default::default()
         }
     }
+
+    #[test]
+    fn recording_and_background_playback_agree_on_two_point_gestures() {
+        #[derive(serde::Deserialize)]
+        struct Gesture {
+            dx: i32,
+            dy: i32,
+            drag: bool,
+        }
+        let cases = include_str!("../../../conformance/fixtures/pointer-gestures.json");
+        for Gesture { dx, dy, drag } in serde_json::from_str::<Vec<Gesture>>(cases).unwrap() {
+            let selected = Content {
+                click: !drag,
+                drag,
+                ..Default::default()
+            };
+            let mut track = Track::default();
+            track.pointer(0, (20, 10), "left", true, selected);
+            let args = track
+                .pointer(45, (20 + dx, 10 + dy), "left", false, selected)
+                .unwrap();
+            let click = super::super::draft::simple_click(&args);
+            assert_eq!(
+                click,
+                (!drag).then(|| json!({"button":"left","x":20,"y":10,"hold_ms":45})),
+                "dx={dx}, dy={dy}"
+            );
+        }
+    }
+
     #[test]
     fn mixed_overlap_preserves_order_and_a_curved_drag() {
         let mut t = Track::default();

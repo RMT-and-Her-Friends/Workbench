@@ -137,30 +137,61 @@ impl Approval {
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct Permission {
-    name: String,
-    resource: String,
+    tool: String,
+    scope: Scope,
+}
+
+// Session approvals match exactly. In particular, ordinary window access
+// never implies access to the desktop, even for the same tool.
+#[derive(Clone, Hash, PartialEq, Eq)]
+enum Scope {
+    Default,
+    Desktop,
+    Resource(String),
 }
 
 impl Permission {
-    fn for_tool(entry: &Entry, input: &str) -> Self {
-        let name = entry.spec["grantId"]
+    fn new(entry: &Entry, scope: Scope) -> Self {
+        let tool = entry.spec["grantId"]
             .as_str()
             .or_else(|| entry.spec["name"].as_str())
             .unwrap_or_default()
             .to_owned();
-        // The existing file/directory session approval is scoped to one path.
-        let resource = if entry.spec["confirm"] == "chat" {
-            input.to_owned()
+        Self { tool, scope }
+    }
+
+    fn for_action(entry: &Entry, input: &str, args: &serde_json::Map<String, Value>) -> Self {
+        let spec = &entry.spec;
+        let desktop = matches!(spec["group"].as_str(), Some("vision" | "ocr" | "desktop"))
+            && args.get("desktop") == Some(&Value::Bool(true));
+        let scope = if spec["name"] == "export_screenshot" {
+            Scope::Resource(
+                json!([
+                    desktop,
+                    input,
+                    args.get("destination"),
+                    args.get("output_path")
+                ])
+                .to_string(),
+            )
+        } else if desktop {
+            Scope::Desktop
+        } else if spec["name"] == "http_request" || spec["confirm"] == "chat" {
+            // Prepared HTTP method + origin, or the specific file/directory path.
+            Scope::Resource(input.to_owned())
         } else {
-            String::new()
+            Scope::Default
         };
-        Self { name, resource }
+        Self::new(entry, scope)
     }
 }
 
 // One instance per conversation or per macro execution. Never shared between them.
 #[derive(Default)]
-pub struct Grants(Mutex<HashSet<Permission>>, Mutex<HashMap<String, String>>);
+pub struct Grants {
+    permissions: Mutex<HashSet<Permission>>,
+    windows: Mutex<HashMap<String, String>>,
+}
 
 // One implicit ID lives for the whole action, including its automatic
 // retries. Explicit list_windows IDs retain their separate listing lifetime.
@@ -177,7 +208,7 @@ impl ForegroundWindow<'_> {
 
 impl Drop for ForegroundWindow<'_> {
     fn drop(&mut self) {
-        if let Ok(mut windows) = self.grants.1.lock() {
+        if let Ok(mut windows) = self.grants.windows.lock() {
             windows.remove(&self.id);
         }
     }
@@ -186,7 +217,7 @@ impl Drop for ForegroundWindow<'_> {
 impl Grants {
     #[cfg(any(windows, test))]
     fn bind_foreground(&self, id: String, title: String) -> Result<ForegroundWindow<'_>, String> {
-        let mut windows = self.1.lock().map_err(|_| STALE)?;
+        let mut windows = self.windows.lock().map_err(|_| STALE)?;
         if windows.contains_key(&id) {
             return Err(STALE.into());
         }
@@ -195,12 +226,12 @@ impl Grants {
     }
 
     fn permits(&self, key: &Permission) -> bool {
-        self.0
+        self.permissions
             .lock()
             .is_ok_and(|permissions| permissions.contains(key))
     }
     fn allow(&self, key: Permission) -> Result<(), String> {
-        self.0.lock().map_err(|_| STALE)?.insert(key);
+        self.permissions.lock().map_err(|_| STALE)?.insert(key);
         Ok(())
     }
 }
@@ -218,6 +249,9 @@ pub struct ToolSession<'a> {
     grants: &'a Grants,
     origin: Origin<'a>,
     denied: HashSet<Permission>,
+    // Successful permanent saves bridge only this generation's old catalog.
+    // Future generations load the live policy and dispatch still rechecks it.
+    saved: HashSet<String>,
 }
 
 impl<'a> ToolSession<'a> {
@@ -235,6 +269,7 @@ impl<'a> ToolSession<'a> {
             grants,
             origin,
             denied: HashSet::new(),
+            saved: HashSet::new(),
         }
     }
     pub fn set_checkpoint(&mut self, checkpoint: &'a dyn Fn() -> Checkpoint) {
@@ -371,11 +406,14 @@ impl<'a> ToolSession<'a> {
         let name = step.name;
         let local = matches!(self.origin, Origin::Macro);
         self.check()?;
-        let mut action =
-            match ai_tools::prepare(entry, arguments, &*self.grants.1.lock().map_err(|_| STALE)?) {
-                Ok(action) => action,
-                Err(message) => return step.error("invalid_arguments", &message),
-            };
+        let mut action = match ai_tools::prepare(
+            entry,
+            arguments,
+            &*self.grants.windows.lock().map_err(|_| STALE)?,
+        ) {
+            Ok(action) => action,
+            Err(message) => return step.error("invalid_arguments", &message),
+        };
         if !local && action.input.len() > crate::ai_store::STEP_INPUT_LIMIT {
             return step.error(
                 "invalid_arguments",
@@ -403,36 +441,13 @@ impl<'a> ToolSession<'a> {
             .and_then(|group| crate::plugins::bundled_tool(group, name));
         let mut local_preview = false;
         if entry.spec["approval"] == true {
-            let mut key = Permission::for_tool(entry, &step.input);
-            // A run-level grant to inspect a file or a window must not
-            // silently extend to the visible pixels of every display.
-            if matches!(
-                entry.spec["group"].as_str(),
-                Some("vision" | "ocr" | "desktop")
-            ) && action.args.get("desktop") == Some(&Value::Bool(true))
-            {
-                key.resource = "desktop".into();
-            }
-            if name == "http_request" {
-                // One run-level approval must not cover different destinations.
-                key.resource = step.input.clone();
-            } else if name == "export_screenshot" {
-                key.resource = json!([
-                    key.resource,
-                    step.input,
-                    action.args.get("destination"),
-                    action.args.get("output_path")
-                ])
-                .to_string();
-            }
+            let key = Permission::for_action(entry, &step.input, &action.args);
             if self.denied.contains(&key) {
                 return step.error("denied", "本次任务中已拒绝该请求。");
             }
             let rememberable = entry.spec["confirm"] == "chat";
             let can_save = !local && entry.remember.is_some();
-            if !self.grants.permits(&key)
-                && !(rememberable && self.grants.permits(&Permission::for_tool(entry, "")))
-            {
+            if !self.saved.contains(&key.tool) && !self.grants.permits(&key) {
                 let send_preview = bundled
                     .filter(|_| !local)
                     .and_then(|p| p.send_preview.as_deref());
@@ -482,15 +497,15 @@ impl<'a> ToolSession<'a> {
                     Some(Decision::Remember) => self.grants.allow(key)?,
                     Some(Decision::RememberPlugin) => {
                         for sibling in siblings {
-                            self.grants.allow(Permission::for_tool(sibling, ""))?;
+                            self.grants
+                                .allow(Permission::new(sibling, Scope::Default))?;
                         }
                     }
                     Some(Decision::Always) => {
                         if let Err(message) = entry.remember.as_ref().ok_or(STALE)?() {
                             return step.error("permission_error", &message);
                         }
-                        // The current generation still holds the earlier catalog snapshot.
-                        self.grants.allow(Permission::for_tool(entry, ""))?;
+                        self.saved.insert(key.tool);
                     }
                     Some(Decision::LocalPreview) if preview => local_preview = true,
                     other => {
@@ -585,7 +600,7 @@ impl<'a> ToolSession<'a> {
         match result {
             Ok(mut value) => {
                 if name == "list_windows" {
-                    let mut windows = self.grants.1.lock().map_err(|_| STALE)?;
+                    let mut windows = self.grants.windows.lock().map_err(|_| STALE)?;
                     windows.clear();
                     for window in value["windows"].as_array().into_iter().flatten() {
                         if let (Some(id), Some(title)) =
@@ -754,6 +769,117 @@ mod tests {
         }
     }
 
+    fn http_tool() -> Entry {
+        let mut entry = tool(|_| Ok(json!({"status":200,"bytes":0})));
+        entry.spec = json!({"group":"http","name":"http_request","approval":true,
+            "grantId":"http:request:1","parameters":{"required":["url"]}});
+        entry.remember = Some(Arc::new(|| Ok(())));
+        entry
+    }
+
+    #[test]
+    fn permanent_consent_bridges_only_the_saved_snapshot_and_still_checks_dispatch() {
+        let approval = Approval::default();
+        let grants = Grants::default();
+        let cancelled = AtomicBool::default();
+        let mut entry = http_tool();
+        let mut session = ToolSession::new(&approval, &cancelled, &grants, Origin::Chat(&[]));
+        let prompts = Cell::new(0);
+        let report = |event: Value| {
+            if let Some(ticket) = event["ticket"].as_str() {
+                prompts.set(prompts.get() + 1);
+                approval.decide(ticket, "always").unwrap();
+            }
+            true
+        };
+        let call = |session: &mut ToolSession<'_>, entry: &Entry, url: &str| {
+            session
+                .execute(
+                    entry,
+                    &json!({"url":url}).to_string(),
+                    Step::new(1, 1, "http_request", &report),
+                )
+                .unwrap()
+        };
+        let url = "https://one.test/a";
+        entry.remember = Some(Arc::new(|| Err("保存失败".into())));
+        assert_eq!(call(&mut session, &entry, url)["code"], "permission_error");
+        entry = http_tool();
+        for target in [url, url, "https://two.test/b"] {
+            assert_eq!(call(&mut session, &entry, target)["ok"], true);
+        }
+        assert_eq!(prompts.get(), 2);
+        let mut revoked = entry.clone();
+        revoked.invoke = Arc::new(|_, _| Err(CallError::Changed));
+        assert_eq!(
+            call(&mut session, &revoked, url)["code"],
+            "permission_error"
+        );
+        assert_eq!(prompts.get(), 2);
+        let mut fresh = ToolSession::new(&approval, &cancelled, &grants, Origin::Chat(&[]));
+        assert_eq!(call(&mut fresh, &entry, url)["ok"], true);
+        entry.spec["grantId"] = json!("http:request:2");
+        assert_eq!(call(&mut session, &entry, url)["ok"], true);
+        assert_eq!(prompts.get(), 4);
+    }
+
+    #[test]
+    fn temporary_consent_matches_only_the_http_method_and_origin() {
+        let approval = Approval::default();
+        let grants = Grants::default();
+        let cancelled = AtomicBool::default();
+        let entry = http_tool();
+        let prompts = Cell::new(0);
+        let report = |event: Value| {
+            if let Some(ticket) = event["ticket"].as_str() {
+                prompts.set(prompts.get() + 1);
+                approval.decide(ticket, "chat").unwrap();
+            }
+            true
+        };
+        for (method, url, count) in [
+            ("GET", "https://one.test/a", 1),
+            ("GET", "https://one.test/b", 1),
+            ("POST", "https://one.test/b", 2),
+            ("GET", "https://two.test/b", 3),
+        ] {
+            let mut session = ToolSession::new(&approval, &cancelled, &grants, Origin::Chat(&[]));
+            let args = json!({"url":url,"method":method}).to_string();
+            let reply = session
+                .execute(&entry, &args, Step::new(1, 1, "http_request", &report))
+                .unwrap();
+            assert_eq!(reply["ok"], true);
+            assert_eq!(prompts.get(), count);
+        }
+    }
+
+    #[test]
+    fn temporary_consent_never_treats_a_default_or_empty_resource_as_a_wildcard() {
+        let grants = Grants::default();
+        let mut entry = tool(|_| unreachable!());
+        let key = |entry: &Entry, input: &str, args: Value| {
+            Permission::for_action(entry, input, args.as_object().unwrap())
+        };
+        entry.spec = json!({"group":"files","name":"read_file","confirm":"chat"});
+        grants.allow(key(&entry, "", json!({}))).unwrap();
+        assert!(!grants.permits(&key(&entry, "other.txt", json!({}))));
+
+        entry.spec = json!({"group":"ocr","name":"find_text"});
+        grants.allow(key(&entry, "window", json!({}))).unwrap();
+        assert!(!grants.permits(&key(&entry, "desktop", json!({"desktop":true}))));
+
+        entry.spec = json!({"group":"desktop","name":"export_screenshot"});
+        let file = json!({"destination":"file","output_path":"a.png"});
+        grants.allow(key(&entry, "window", file.clone())).unwrap();
+        assert!(!grants.permits(&key(&entry, "other", file)));
+        for other in [
+            json!({"destination":"clipboard"}),
+            json!({"destination":"file","output_path":"b.png"}),
+        ] {
+            assert!(!grants.permits(&key(&entry, "window", other)));
+        }
+    }
+
     #[test]
     fn oversized_chat_subject_is_rejected_before_consent_or_execution() {
         let approval = Approval::default();
@@ -827,7 +953,7 @@ mod tests {
         let cancelled = AtomicBool::new(false);
         let mut session = ToolSession::new(&approval, &cancelled, &grants, Origin::Chat(&[]));
         grants
-            .1
+            .windows
             .lock()
             .unwrap()
             .insert("id".into(), "测试窗口".into());
@@ -884,7 +1010,7 @@ mod tests {
         let args = json!({"window_id":"id","name":"收件人","parent_id":"form","value":"私人信息"});
         assert!(ai_tools::prepare(&entry, &args.to_string(), &HashMap::new()).is_err());
         grants
-            .1
+            .windows
             .lock()
             .unwrap()
             .insert("id".into(), "测试窗口".into());
@@ -920,7 +1046,7 @@ mod tests {
     fn implicit_foreground_ids_expire_after_each_action_and_keep_the_listing() {
         let grants = Grants::default();
         grants
-            .1
+            .windows
             .lock()
             .unwrap()
             .insert("listed".into(), "显式窗口".into());
@@ -930,11 +1056,11 @@ mod tests {
                 .bind_foreground(id.clone(), "前台窗口".into())
                 .unwrap();
             assert_eq!(window.id(), id);
-            let windows = grants.1.lock().unwrap();
+            let windows = grants.windows.lock().unwrap();
             assert_eq!(windows.len(), 2);
             assert_eq!(windows[window.id()], "前台窗口");
         }
-        let windows = grants.1.lock().unwrap();
+        let windows = grants.windows.lock().unwrap();
         assert_eq!(windows.len(), 1);
         assert_eq!(windows["listed"], "显式窗口");
     }

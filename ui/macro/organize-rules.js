@@ -1,4 +1,6 @@
-import {currentDefinition,savedDefinition} from './tool-definition.js'
+import {currentDefinition,savedDefinition,toolIdentity as identity} from './tool-definition.js'
+
+import {resultShadows} from './variable-links.js'
 
 export function selected(rows){
   const result=[],restored=[]
@@ -22,7 +24,6 @@ export function selected(rows){
 
 // The recorder owns all action arguments. Suggestions select local rewrites by
 // ID only, so an organizer never gets to supply a tool, argument or branch.
-const identity=s=>JSON.stringify([s.plugin,s.server,s.rawName])
 export const gap=(row,timing)=>timing==='keep'?row.gapMs:timing==='ignore'?0:timing
 const target=step=>JSON.stringify(step.args.window_id?.$window)
 const literal=step=>step.server==='uia'&&step.rawName==='set_control_value'?'value':
@@ -55,7 +56,7 @@ function action({step,source},current){
   if(['control','text'].includes(source)&&s.plugin==='rmt-uia'&&s.server==='uia')return s.rawName
 }
 
-export function candidates(rows,tools,names=[],timing='keep'){
+export function candidates(rows,tools,names=[],timing='keep',macroSteps=[]){
   const {current,repeat,until,find}=catalog(tools)
   const result=[],used=new Set(names)
   const actions=rows.map(row=>action(row,current))
@@ -147,11 +148,15 @@ export function candidates(rows,tools,names=[],timing='keep'){
     i=end
   }
 
-  let serial=0
+  let serial=0,localHidden
   const texts=new Map()
   function variables(){
     for(const indices of texts.values()){
       if(indices.length<2)continue
+      // Resolve the append point only for repeated text. Even a conditional
+      // result can hide the local scope on one of the paths reaching it.
+      localHidden??=resultShadows({steps:macroSteps}).get(macroSteps)?.has('局部')??false
+      if(localHidden)break
       let name
       do{name='录制文本'+(++serial)}while(used.has(name)||used.has('局部.'+name))
       offer('variable',indices[0],indices.at(-1),'提取重复文本','同一窗口有 '+indices.length+' 处输入相同的文字。',
@@ -161,6 +166,7 @@ export function candidates(rows,tools,names=[],timing='keep'){
   }
   for(const [i,{step}] of rows.entries()){
     if(!adjacent(i))variables()
+    if(!step.disabled&&step.saveAs==='局部')break
     const key=actions[i]&&literal(step)
     const value=key&&step.args[key]
     if(typeof value!=='string'||!value.trim())continue
@@ -204,7 +210,7 @@ export function candidates(rows,tools,names=[],timing='keep'){
   return result.sort((a,b)=>a.start-b.start||a.end-b.end)
 }
 
-export function materialize(rows,accepted,tools,uuid,timing='keep'){
+export function materialize(rows,accepted,tools,uuid,timing='keep',macroSteps){
   const {wait,repeat,until,find}=catalog(tools)
   const output=[]
   const tool=(s,args)=>({id:uuid(),kind:'tool',plugin:s.plugin,server:s.server,rawName:s.rawName,
@@ -224,7 +230,7 @@ export function materialize(rows,accepted,tools,uuid,timing='keep'){
   // instructions or accept replacement arguments from an organizer response.
   const selected=new Map()
   if(accepted.length){
-    const available=new Map(candidates(rows,tools,[],timing).map(c=>[c.id,c]))
+    const available=new Map(candidates(rows,tools,[],timing,macroSteps).map(c=>[c.id,c]))
     for(const choice of accepted){
       const c=available.get(choice.id)
       if(!c||selected.has(c.start))throw Error('整理建议已变化，请重新选择。')

@@ -163,6 +163,51 @@ test('ambiguous conditional parameter shadowing rejects a rename without changin
   assert.deepEqual(caller.steps[0].args,{位置:1})
 })
 
+test('renaming into an existing path requires confirmation for conditions, drafts, feedback and output',()=>{
+  const item=macro('target',[
+    {kind:'if',op:'exists',left:'参数.new',right:null,then:[],else:[]},
+    {kind:'while',op:'missing',left:'参数.new.id',right:null,body:[]},
+    {kind:'flow',args:{v:ref('参数.old')},feedback:{body:'参数.new'},branches:{body:[]}},
+    {...call({},'other'),drafts:{call:[{name:'x',value:ref('参数.new')}]}},
+    {kind:'inline',args:{v:ref('参数.new')},body:[]}
+  ])
+  item.action={inputs:[input('old')],output:'参数.new'}
+  const caller=macro('parent',[call({old:1})]),before=structuredClone([item,caller])
+  const edit=plan(item,[caller],{inputs:[input('new')],output:'参数.new'},[['old','new']])
+  assert.deepEqual([item,caller],before)
+  assert.equal(edit.warnings.length,1)
+  assert.match(edit.warnings[0],/参数\.new/)
+  assert.deepEqual(edit.locations,[1,2,3,4,5].map(i=>'当前宏 · 步骤 '+i).concat('当前宏 · 返回值'))
+  const undo=edit.apply()
+  assert.equal(item.steps[2].args.v.$var,'参数.new')
+  assert.deepEqual(caller.steps[0].args,{new:1})
+  undo()
+  assert.deepEqual([item,caller],before)
+})
+
+test('destination capture follows only reaching paths and does not enter an inline frame',()=>{
+  const save=()=>({kind:'tool',args:{},saveAs:'参数'})
+  const check=()=>({kind:'if',op:'missing',left:'参数.new',right:null,then:[],else:[]})
+  const fork={...check(),left:'参数.old',then:[save()],else:[{kind:'return'}]}
+  const item=macro('target',[
+    {kind:'inline',args:{},body:[check()],action:{output:'参数.new'}},
+    {kind:'flow',args:{},feedback:{body:'参数.new'},branches:{body:[save(),check()]}},
+    {kind:'flow',itemAs:'参数',args:{},feedback:{body:'参数.new'},branches:{body:[check()]}},
+    fork,check()
+  ])
+  item.action={inputs:[input('old')],output:'参数.new'}
+  const rename=()=>plan(item,[],{inputs:[input('new')],output:'参数.new'},[['old','new']])
+  assert.deepEqual(rename().locations,[])
+  fork.else=[]
+  assert.deepEqual(rename().locations,['当前宏 · 步骤 5','当前宏 · 返回值'])
+  fork.then.push({kind:'return'})
+  item.steps[4].left='参数.old'
+  const edit=rename()
+  assert.deepEqual(edit.locations,['当前宏 · 返回值'])
+  edit.apply()
+  assert.equal(item.steps[4].left,'参数.new')
+})
+
 test('swap parameters in 50 callers without losing values or changing independent copies',()=>{
   const item=macro('target',[{kind:'return',value:[ref('参数.甲'),ref('参数.乙')]}])
   item.action={inputs:[input('甲'),input('乙')]}
@@ -170,6 +215,8 @@ test('swap parameters in 50 callers without losing values or changing independen
   const changes=[['甲','乙'],['乙','甲']]
   const edit=plan(item,owners,{inputs:[input('乙'),input('甲')]},changes)
   assert.equal(edit.affected.size,50)
+  assert.deepEqual(edit.warnings,[])
+  assert.deepEqual(edit.locations,[])
   edit.apply()
   owners.forEach(({steps},i)=>{
     assert.deepEqual(steps[0].args,{乙:i,甲:i+1})

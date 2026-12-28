@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
 import {backgroundVariant} from '../ui/macro/playback.js'
 
 const window_id={$window:{process:'edit.exe',titleContains:'草稿'}}
@@ -31,6 +32,30 @@ test('only exactly representable tracks can become background actions',()=>{
   assert.equal(convert([down,{...down,key:'B'},up,{...up,key:'B'}]),undefined)
   const p={at_ms:0,action:'button_down',button:'left',x:1,y:2},q={...p,at_ms:80,action:'button_up'}
   assert.equal(convert([p,q]).rawName,'click_window')
+  for(const at_ms of [0,5000]){
+    const click=convert([p,{...q,x:4,at_ms}])
+    assert.equal(click.rawName,'click_window')
+    assert.equal(click.args.hold_ms,at_ms)
+  }
   assert.equal(convert([p,{...q,x:5}]).args.to_x,5)
   assert.equal(convert([p,{at_ms:10,action:'move',x:20,y:8},q]),undefined)
+  assert.equal(convert([p,down,up,{...q,at_ms:950}]),undefined)
+  assert.equal(convert([p,{...q,button:'right'}]),undefined)
+  assert.equal(convert([p,{...q,x:undefined}]),undefined)
+  assert.equal(convert([p,{...q,x:5,at_ms:0}]),undefined)
+})
+test('background clicks use the recorder drag threshold and retain the press point and hold',()=>{
+  const cases=JSON.parse(readFileSync(new URL('./fixtures/pointer-gestures.json',import.meta.url),'utf8'))
+  const x=20,y=10,button='left'
+  const scope={window_id,mode:'background',backend:'window_message'}
+  for(const {dx,dy,drag} of cases){
+    const events=[{at_ms:0,action:'button_down',button,x,y},{at_ms:45,action:'button_up',button,x:x+dx,y:y+dy}]
+    const raw=variant(0,{events}),copy=structuredClone(raw)
+    const step=backgroundVariant(raw,tools).step
+    assert.equal(step.rawName,drag?'drag_mouse':'click_window',JSON.stringify(events))
+    assert.deepEqual(step.args,drag
+      ?{...scope,button,from_x:x,from_y:y,to_x:x+dx,to_y:y+dy,duration_ms:45}
+      :{...scope,button,x,y,hold_ms:45})
+    assert.deepEqual(raw,copy)
+  }
 })

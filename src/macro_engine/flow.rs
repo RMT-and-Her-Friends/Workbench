@@ -64,7 +64,7 @@ impl Flow {
         ids: &mut HashSet<String>,
         variables: &HashSet<String>,
         block: super::Block,
-    ) -> Result<(), String> {
+    ) -> Result<(), Fault> {
         self.is_loop = spec["flow"]["loop"] == true;
         if spec["flow"]["each"] == true
             && (!self.is_loop
@@ -75,19 +75,21 @@ impl Flow {
         }
         let labels = spec["flow"]["branches"]
             .as_object()
-            .ok_or("流程定义不可用。")?;
+            .ok_or_else(|| Fault::permission("流程定义不可用。"))?;
         if labels.len() != self.branches.len()
             || self.branches.keys().any(|name| !labels.contains_key(name))
             || self.feedback.keys().any(|name| !labels.contains_key(name))
         {
-            return Err("流程分支与插件声明不一致，请重新选择流程。".into());
+            return Err(Fault::permission(
+                "流程分支与插件声明不一致，请重新选择流程。",
+            ));
         }
         if !valid_variable(&self.item_as) {
             return Err("请检查本轮变量名。".into());
         }
         let needs_probe = spec["flow"]["probe"] == true;
         if needs_probe != self.probe.is_some() {
-            return Err("请核对流程的检测动作。".into());
+            return Err(Fault::permission("请核对流程的检测动作。"));
         }
         if let Some(probe) = self.probe.as_deref_mut() {
             if probe.disabled
@@ -105,7 +107,8 @@ impl Flow {
                 return Err("请重新选择检测动作。".into());
             }
             call.validate(entries, list, variables, false)?;
-            self.condition = Some(Condition::from_spec(&entries[call.slot].spec)?);
+            self.condition =
+                Some(Condition::from_spec(&entries[call.slot].spec).map_err(Fault::permission)?);
         }
         for (name, nodes) in &mut self.branches {
             let mut local = variables.clone();
@@ -293,9 +296,13 @@ impl Flow {
         report: &dyn Fn(Value) -> bool,
     ) -> Result<Value, super::Fault> {
         let slot = self.call.slot;
-        let reply = run.call(slot, args, None, Default::default(), &|event| {
-            event["step"]["state"] == "success" || report(event)
-        })?;
+        let reply = run.call(
+            slot,
+            args.map_err(Fault::from),
+            None,
+            Default::default(),
+            &|event| event["step"]["state"] == "success" || report(event),
+        )?;
         let spec = &run.entries[slot].spec;
         let step = Step::new(
             run.seq,
