@@ -21,6 +21,21 @@ const plan=(r,result)=>planReview(r,{summary:'建议',...result},()=>String(++se
   n=>n.args?validateArgs(n,tool):'')
 const draft={action:'ext/a/wait',args:{ms:4}}
 
+test('draft defaults follow provided selectors and never erase explicit incompatible arguments',()=>{
+  const conditional={...tool,macro:{macro:true,fieldWhen:{ms:{field:'mode',values:['wait']}}},
+    parameters:{required:['mode'],properties:{
+      mode:{type:'string',enum:['wait','skip'],default:'wait'},ms:{type:'integer',default:10}
+    }}}
+  const item=macro('m',[])
+  const r=reviewContext({item,items:[item],mode:'draft',instruction:'生成',tools:[conditional]})
+  const make=(...params)=>planReview(r,{steps:params.map(args=>({...draft,args}))},
+    ()=>String(++serial),n=>validateArgs(n,conditional))
+  assert.throws(()=>make({mode:'skip',ms:10}),/不使用/)
+  const bound={mode:{$var:'动作'}}
+  make({mode:'skip'},{mode:'wait'},{mode:'wait',ms:0},bound).apply(item)
+  assert.deepEqual(item.steps.map(n=>n.args),[{mode:'skip'},{mode:'wait',ms:10},{mode:'wait',ms:0},bound])
+})
+
 test('assistant keeps server, action and literal escape sequences distinct in edits and drafts',()=>{
   const first={...tool,rawName:'worker/wait'}
   const second={...tool,server:'a/worker',definition:'other',title:'其他',

@@ -205,7 +205,7 @@ impl Shortcuts {
 impl Scheduler {
     pub(super) fn refresh_shortcuts(&mut self, force: bool) -> bool {
         if force {
-            self.shortcuts.scoped = !self.paused
+            self.shortcuts.scoped = !self.paused()
                 && self
                     .watches
                     .iter()
@@ -224,11 +224,12 @@ impl Scheduler {
         let moved =
             self.shortcuts.front.as_ref().map(|f| &f["id"]) != front.as_ref().map(|f| &f["id"]);
         self.shortcuts.front = front;
+        let paused = self.paused();
         let current = self.shortcuts.front.as_ref();
         let mut counts = HashMap::new();
         for w in &self.watches {
             if let Source::Hotkey(k) = &w.binding.source
-                && !self.paused
+                && !paused
                 && k.matches(current)
             {
                 *counts.entry(k.name.clone()).or_insert(0usize) += 1;
@@ -241,7 +242,7 @@ impl Scheduler {
             let Source::Hotkey(k) = &w.binding.source else {
                 continue;
             };
-            let eligible = !self.paused && k.matches(current);
+            let eligible = !paused && k.matches(current);
             let ambiguous = eligible && counts.get(&k.name) != Some(&1);
             if !eligible || ambiguous || (moved && k.window.is_some()) {
                 if w.gesture.registered {
@@ -263,7 +264,7 @@ impl Scheduler {
         }
         for w in &mut self.watches {
             if let Source::Hotkey(k) = &w.binding.source
-                && !self.paused
+                && !paused
                 && !w.gesture.registered
                 && counts.get(&k.name) == Some(&1)
                 && k.matches(current)

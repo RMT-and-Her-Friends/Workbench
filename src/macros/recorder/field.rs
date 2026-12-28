@@ -1,6 +1,8 @@
 //! An opt-in, local observation of the selected window's focused editor.
 //! No field values are added to list_controls, plugin callbacks or chat tools.
-use super::{State, draft};
+mod conflict;
+use super::{Data, State, draft};
+use conflict::Change;
 use serde_json::{Value, json};
 use std::{sync::atomic::Ordering, thread, time::Duration};
 use windows::Win32::{System::Com::*, UI::Accessibility::*};
@@ -13,6 +15,7 @@ pub(super) struct Typing {
     revision: u64,
     pub allowed: bool,
     pending: Vec<usize>,
+    pub edits: conflict::Edits,
 }
 impl Typing {
     pub fn stage(&mut self, index: usize) {
@@ -175,6 +178,7 @@ pub(super) fn sample(state: &State) {
         let _ = api.SetTransactionTimeout(1000);
     }
     let mut previous = None;
+    let mut focused_since = 0;
     let mut last = None;
     while !state.stop.load(Ordering::Acquire) {
         thread::sleep(Duration::from_millis(85));
@@ -183,13 +187,14 @@ pub(super) fn sample(state: &State) {
             previous = None;
             continue;
         }
-        let (generation, window, revision, count) = {
+        let (generation, window, revision, count, sampled) = {
             let data = state.data();
             (
                 data.generation,
                 data.window.clone(),
                 data.typing.revision,
                 data.events.len(),
+                data.elapsed(),
             )
         };
         let Some(window) = window else { continue };
@@ -199,73 +204,252 @@ pub(super) fn sample(state: &State) {
             previous = None;
             continue;
         }
-        {
-            let mut data = state.data();
-            if data.generation != generation || data.typing.revision != revision {
-                previous = None;
-                continue;
-            }
-            if matches!(focus, Some(Focus::Other)) {
-                data.typing.confirm(revision, count);
-            } else {
-                data.revoke_typing();
-            }
+        let mut data = state.data();
+        if data.generation != generation || data.typing.revision != revision {
+            previous = None;
+            continue;
+        }
+        if matches!(focus, Some(Focus::Other)) {
+            data.typing.confirm(revision, count);
+        } else {
+            data.revoke_typing();
         }
         let Some(Focus::Edit(selector, text)) = focus else {
             previous = None;
             continue;
         };
-        let prior = previous.replace((generation, selector.clone(), text.clone()));
-        let Some((_, _, before)) = prior.filter(|(g, s, _)| *g == generation && s == &selector)
+        let prior = previous.replace((
+            data.typing.revision,
+            selector.clone(),
+            text.clone(),
+            sampled,
+        ));
+        let Some((_, _, before, from)) =
+            prior.filter(|(r, s, _, _)| *r == revision && s == &selector)
         else {
+            focused_since = sampled;
             last = None;
             continue;
         };
         if text == before {
             continue;
         }
-        let mut data = state.data();
-        if generation != data.generation
-            || !window.target.recording_foreground()
-            || data.paused_at.is_some()
-        {
+        if !window.target.recording_foreground() || data.paused_at.is_some() {
             continue;
         }
-        let mut args = selector;
         let Some(tool) = draft::find(&state.tools, "uia", "set_control_value") else {
             return;
         };
+        let change = Change {
+            generation,
+            focused_since,
+            from,
+            until: data.elapsed(),
+        };
+        let mut args = selector;
         args["window_id"] = json!({"$window":window.selector});
         args["value"] = json!(text);
-        let choice = draft::variant(&tool.spec, args, "text", "填写控件");
-        let event = json!({"variants":[choice],"selected":true,"note":""});
-        let now = data.elapsed();
-        // Consecutive changes to the same editor form one editable step.
-        if last == Some(data.events.len()) {
-            let row = data.events.last_mut().unwrap();
-            let old = row.to_string().len();
-            let mut updated = event;
-            updated["gapMs"] = row["gapMs"].clone();
-            let size = updated.to_string().len();
-            if data.bytes.saturating_sub(old) + size > super::MAX_BYTES {
-                data.warn("录制已达到容量上限，已停止采集。");
-                state.stop.store(true, Ordering::Release);
-                return;
-            }
-            *data.events.last_mut().unwrap() = updated;
-            data.bytes = data.bytes.saturating_sub(old) + size;
-            data.last_ms = now;
-        } else if !data.push(event, now, now, None) {
+        if !fill(&mut data, &mut last, &tool.spec, args, change) {
             state.stop.store(true, Ordering::Release);
             return;
         }
-        last = Some(data.events.len());
     }
+}
+
+fn fill(
+    data: &mut Data,
+    last: &mut Option<usize>,
+    spec: &Value,
+    args: Value,
+    change: Change,
+) -> bool {
+    let now = change.until;
+    let choice = draft::variant(spec, args, "text", "填写控件");
+    let mut event = json!({"variants":[choice],"selected":true,"note":""});
+    // Consecutive changes to the same editor form one editable step.
+    if *last == Some(data.events.len()) {
+        let row = data.events.last_mut().unwrap();
+        let old = row.to_string().len();
+        event["gapMs"] = row["gapMs"].clone();
+        let size = event.to_string().len();
+        if data.bytes.saturating_sub(old) + size > super::MAX_BYTES {
+            data.warn("录制已达到容量上限，已停止采集。");
+            return false;
+        }
+        *row = event;
+        data.bytes = data.bytes.saturating_sub(old) + size;
+        data.last_ms = now;
+    } else if !data.push(event, now, now, None) {
+        return false;
+    }
+    *last = Some(data.events.len());
+    data.typing.edits.changed(change);
+    true
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Entry, Snapshot};
     use super::*;
+    use std::sync::Arc;
+
+    fn keyboard(name: &str, args: Value) -> Value {
+        let tool = Entry {
+            spec: json!({"group":"input","rawName":name}),
+            invoke: Arc::new(|_, _| panic!("a draft must not play input")),
+            remember: None,
+        };
+        if name == "input_track" {
+            draft::track(&[tool], name, args, None, None)
+        } else {
+            draft::input(&[tool], None, false, name, args, &Snapshot::default())
+        }
+    }
+
+    #[test]
+    fn edit_and_key_order_never_defaults_to_replaying_the_same_change_twice() {
+        for key in [
+            keyboard(
+                "key_chord",
+                json!({"modifiers":["Ctrl"],"key":"V","hold_ms":60}),
+            ),
+            keyboard("press_key", json!({"key":"Delete","hold_ms":60})),
+            keyboard(
+                "input_track",
+                json!({"events":[
+                    {"action":"key_down","key":"Ctrl","at_ms":0},
+                    {"action":"key_down","key":"V","at_ms":10},
+                    {"action":"key_up","key":"V","at_ms":50},
+                    {"action":"key_up","key":"Ctrl","at_ms":60}
+                ]}),
+            ),
+        ] {
+            for release in [180, 220] {
+                let mut data = Data::new();
+                if release < 200 {
+                    assert!(data.push(key.clone(), release - 60, release, None));
+                }
+                assert!(fill(
+                    &mut data,
+                    &mut None,
+                    &json!({"rawName":"set_control_value"}),
+                    json!({"automation_id":"edit","value":"demo"}),
+                    Change {
+                        generation: 0,
+                        focused_since: 5,
+                        from: 110,
+                        until: 200
+                    }
+                ));
+                if release > 200 {
+                    assert!(data.push(key.clone(), release - 60, release, None));
+                }
+                let draft = data.draft();
+                let rows = draft["events"].as_array().unwrap();
+                assert_eq!(rows.len(), 2);
+                let index = usize::from(release > 200);
+                assert_eq!(rows[1 - index]["selected"], true);
+                assert_eq!(rows[index]["variants"], key["variants"]);
+                assert_eq!(rows[index]["selected"], false, "{draft}");
+                assert!(rows[index]["note"].as_str().unwrap().contains("填写"));
+                assert_eq!(rows[1]["gapMs"], if release < 200 { 20 } else { 0 });
+            }
+        }
+    }
+
+    #[test]
+    fn edits_require_the_same_focus_and_actual_overlap_even_for_coalesced_changes() {
+        let mut data = Data::new();
+        let mut last = None;
+        for (value, from, until) in [("ab", 90, 150), ("a", 320, 400)] {
+            assert!(fill(
+                &mut data,
+                &mut last,
+                &json!({"rawName":"set_control_value"}),
+                json!({"automation_id":"edit","value":value}),
+                Change {
+                    generation: 0,
+                    focused_since: 75,
+                    from,
+                    until
+                }
+            ));
+        }
+        // Late track releases. Ctrl alone can span the entire observation.
+        for (down, up) in [(50, 100), (100, 140), (200, 230), (330, 390), (410, 430)] {
+            let track = keyboard(
+                "input_track",
+                json!({"events":[
+                    {"action":"key_down","key":"Ctrl","at_ms":0},
+                    {"action":"key_down","key":"Backspace","at_ms":down},
+                    {"action":"key_up","key":"Backspace","at_ms":up},
+                    {"action":"key_up","key":"Ctrl","at_ms":450}
+                ]}),
+            );
+            assert!(data.push(track, 0, 450, None));
+        }
+        data.generation += 1;
+        assert!(data.push(
+            keyboard("press_key", json!({"key":"Delete"})),
+            400,
+            470,
+            None
+        ));
+        let draft = data.draft();
+        let rows = draft["events"].as_array().unwrap();
+        assert_eq!(rows[0]["variants"][0]["step"]["args"]["value"], "a");
+        assert_eq!(rows[0]["gapMs"], 150);
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["selected"] == true)
+                .collect::<Vec<_>>(),
+            [true, true, false, true, false, true, true]
+        );
+    }
+
+    #[test]
+    fn an_edit_does_not_hide_other_commands_or_split_mixed_tracks() {
+        let mut data = Data::new();
+        for key in [
+            keyboard("press_key", json!({"key":"ArrowLeft"})),
+            keyboard("key_chord", json!({"key":"A","modifiers":["Ctrl"]})),
+            keyboard("key_chord", json!({"key":"C","modifiers":["Ctrl"]})),
+            keyboard("key_chord", json!({"key":"V","modifiers":["Alt"]})),
+            keyboard(
+                "input_track",
+                json!({"events":[
+                    {"action":"key_down","key":"Ctrl","at_ms":0},
+                    {"action":"key_down","key":"V","at_ms":10},
+                    {"action":"key_up","key":"V","at_ms":20},
+                    {"action":"key_down","key":"S","at_ms":30},
+                    {"action":"key_up","key":"S","at_ms":40},
+                    {"action":"key_up","key":"Ctrl","at_ms":50}
+                ]}),
+            ),
+        ] {
+            assert!(data.push(key, 100, 150, None));
+        }
+        assert!(fill(
+            &mut data,
+            &mut None,
+            &json!({"rawName":"set_control_value"}),
+            json!({"automation_id":"edit","value":"changed"}),
+            Change {
+                generation: 0,
+                focused_since: 0,
+                from: 85,
+                until: 170
+            }
+        ));
+        assert!(
+            data.draft()["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["selected"] == true)
+        );
+    }
+
     #[test]
     fn a_stale_focus_result_never_releases_an_unverified_key() {
         let mut guard = Typing::default();

@@ -661,15 +661,14 @@ fn preflight(
                 let mut alternate = variables.clone();
                 let then_reaches = preflight(then, entries, list, ids, &mut primary, block)?;
                 let else_reaches = preflight(otherwise, entries, list, ids, &mut alternate, block)?;
-                // Only paths that reach the next step need to supply its inputs.
+                // A single continuing branch determines the next step's inputs.
+                // When neither continues, check dormant steps against the common
+                // outputs, just like the editor, without enabling a fallback return.
+                falls_through &= then_reaches || else_reaches;
                 match (then_reaches, else_reaches) {
-                    (true, true) => primary.retain(|key| alternate.contains(key)),
+                    (true, true) | (false, false) => primary.retain(|key| alternate.contains(key)),
                     (false, true) => primary = alternate,
                     (true, false) => {}
-                    (false, false) => {
-                        falls_through = false;
-                        continue;
-                    }
                 }
                 variables.extend(primary.into_iter().filter(|key| !key.starts_with("局部.")));
             }
@@ -2628,6 +2627,38 @@ mod tests {
                 Detector::new(&node, vec![event_tool("", reply)], Probe::Event, None).unwrap();
             assert!(detector.sample(Arc::default()).is_err());
         }
+    }
+
+    #[test]
+    fn returned_branches_keep_common_outputs_for_dormant_steps_only() {
+        let branch = |id: &str, value: i32| {
+            json!([
+                {"kind":"variable","id":id,"scope":"local","name":"x","op":"set","value":value,"saveAs":"R"},
+                {"kind":"return","id":format!("{id}-end"),"value":value}
+            ])
+        };
+        let mut steps = json!([
+            {"kind":"if","id":"fork","left":"宏.flag","op":"missing","right":null,
+                "then":branch("a",1),"else":branch("b",2)},
+            {"kind":"return","id":"fallback","value":{"$var":"R"}}
+        ]);
+        let result = Engine::new(&steps, vec![]).unwrap().run(|_| true).unwrap();
+        assert_eq!(result, Some(json!(1)));
+        steps[1]["value"] = json!({"$var":"局部.x"});
+        assert!(Engine::new(&steps, vec![]).is_err());
+        steps[1]["value"] = json!({"$var":"R"});
+        steps[0]["else"][0]["saveAs"] = json!("S");
+        assert!(Engine::new(&steps, vec![]).is_err());
+        // A nested fork that always returns cannot supply a reachable sibling.
+        steps[0]["else"][0]["saveAs"] = json!("R");
+        let fork = Engine::with_parameters(&json!([steps[0]]), vec![], None, "missing").unwrap();
+        assert_eq!(fork.nodes.len(), 1);
+        let outer = json!([
+            {"kind":"if","id":"outer","left":"宏.flag","op":"exists","right":null,
+                "then":[steps[0]],"else":[]},
+            steps[1]
+        ]);
+        assert!(Engine::new(&outer, vec![]).is_err());
     }
 
     #[test]

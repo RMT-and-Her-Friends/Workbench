@@ -185,6 +185,44 @@ test('renaming into an existing path requires confirmation for conditions, draft
   assert.deepEqual([item,caller],before)
 })
 
+test('renaming an input flags whole-object copies and returns without rewriting downstream fields',()=>{
+  const copy={kind:'variable',op:'set',scope:'local',name:'args',value:ref('参数')}
+  const item=macro('target',[copy,{kind:'return',value:ref('局部.args.old')}])
+  item.action={inputs:[input('old')]}
+  const caller=macro('parent',[call({old:1})]),before=structuredClone([item,caller])
+  const rename=()=>plan(item,[caller],{inputs:[input('new')]},[['old','new']])
+  const edit=rename()
+  assert.deepEqual(edit.locations,['当前宏 · 步骤 1'])
+  assert.match(edit.warnings.join(''),/参数.*字段/)
+  assert.deepEqual([item,caller],before)
+  const undo=edit.apply()
+  assert.deepEqual(item.steps,before[0].steps)
+  assert.deepEqual(caller.steps[0].args,{new:1})
+  undo()
+  assert.deepEqual([item,caller],before)
+  item.steps=[{kind:'return',value:ref('参数')}]
+  assert.deepEqual(rename().locations,['当前宏 · 步骤 1'])
+  item.steps=[]
+  const output=plan(item,[caller],{inputs:[input('new')],output:'参数'},[['old','new']])
+  assert.deepEqual(output.locations,['当前宏 · 返回值'])
+})
+
+test('swaps flag whole inputs in feedback and output only when the input can reach them',()=>{
+  const save=()=>({kind:'tool',args:{},saveAs:'参数'})
+  const flow={kind:'flow',args:{},branches:{a:[save()],b:[]},feedback:{a:'参数',b:'参数'}}
+  const fork={kind:'if',op:'exists',left:'参数.flag',then:[save()],else:[]}
+  const item=macro('target',[flow,{kind:'inline',args:{},body:[{kind:'return',value:ref('参数')}]},fork])
+  item.action={inputs:[input('a'),input('b')],output:'参数'}
+  const rename=()=>plan(item,[],{inputs:[input('b'),input('a')],output:'参数'},[['a','b'],['b','a']])
+  const edit=rename()
+  assert.deepEqual(edit.locations,['当前宏 · 步骤 1','当前宏 · 返回值'])
+  assert.equal(edit.warnings.length,1)
+  flow.branches.b.push(save())
+  fork.else.push(save())
+  assert.deepEqual(rename().locations,[])
+  assert.deepEqual(rename().warnings,[])
+})
+
 test('destination capture follows only reaching paths and does not enter an inline frame',()=>{
   const save=()=>({kind:'tool',args:{},saveAs:'参数'})
   const check=()=>({kind:'if',op:'missing',left:'参数.new',right:null,then:[],else:[]})
@@ -206,6 +244,24 @@ test('destination capture follows only reaching paths and does not enter an inli
   assert.deepEqual(edit.locations,['当前宏 · 返回值'])
   edit.apply()
   assert.equal(item.steps[4].left,'参数.new')
+})
+
+test('a dormant fallback distinguishes a possible result from an input without leaking into a reaching branch',()=>{
+  const save={kind:'tool',args:{},saveAs:'参数'}
+  const fork={kind:'if',op:'exists',left:'参数.flag',then:[save,{kind:'return'}],else:[{kind:'return'}]}
+  const item=macro('target',[fork])
+  item.action={inputs:[input('old')],output:'参数.old'}
+  const rename=()=>plan(item,[],{inputs:[input('new')],output:'参数.old'},[['old','new']])
+  assert.throws(rename,/遮蔽/)
+  assert.equal(item.action.output,'参数.old')
+  save.disabled=true
+  const undo=rename().apply()
+  assert.equal(item.action.output,'参数.new')
+  undo()
+  delete save.disabled
+  item.steps=[{kind:'if',op:'exists',left:'参数.flag',then:[fork],else:[]}]
+  rename().apply()
+  assert.equal(item.action.output,'参数.new')
 })
 
 test('swap parameters in 50 callers without losing values or changing independent copies',()=>{

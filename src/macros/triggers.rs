@@ -333,7 +333,10 @@ pub(super) struct Scheduler {
     calendar_tick: Option<Instant>,
     samples: Vec<Sample>,
     emergency: bool,
-    pub paused: bool,
+    // A user pause (including emergency stop) belongs to the workbench
+    // session. Recording temporarily suspends triggers for its own lifetime.
+    user_paused: bool,
+    recording: bool,
     offers: HashMap<String, Offer>,
 }
 
@@ -344,10 +347,20 @@ impl Drop for Scheduler {
 }
 
 impl Scheduler {
+    pub(super) fn reload(&mut self) {
+        let user_paused = self.user_paused;
+        *self = Self::default();
+        self.user_paused = user_paused;
+    }
+
+    fn paused(&self) -> bool {
+        self.user_paused || self.recording
+    }
+
     pub fn active(&self) -> bool {
         // Even the last one-shot can still start a run until its ticket is
         // claimed or expires. Keep pumping the emergency key in that gap.
-        !self.paused
+        !self.paused()
             && (!self.offers.is_empty()
                 || self
                     .watches
@@ -365,7 +378,7 @@ impl Scheduler {
         }
     }
     pub fn arm(&mut self, running: bool) -> bool {
-        let needed = self.active() || running;
+        let needed = self.active() || running || self.recording;
         if needed && !self.emergency {
             self.emergency = self.keys.register(STOP).is_ok();
         } else if !needed && self.emergency {
@@ -376,6 +389,7 @@ impl Scheduler {
     }
 
     pub fn configure(&mut self, bindings: Vec<Binding>, running: bool) {
+        let paused = self.paused();
         self.offers.clear();
         self.startup_revision = None;
         // Keep the phase and baseline when autosaving unrelated edits.
@@ -383,7 +397,7 @@ impl Scheduler {
         for watch in &previous {
             if let Source::Hotkey(k) = &watch.binding.source
                 && watch.gesture.registered
-                && (self.paused || !bindings.contains(&watch.binding))
+                && (paused || !bindings.contains(&watch.binding))
             {
                 self.keys.unregister(&k.name);
             }
@@ -391,7 +405,7 @@ impl Scheduler {
         for binding in bindings {
             let old = previous.iter().position(|w| w.binding == binding);
             let watch = match old {
-                Some(i) if !self.paused => previous.swap_remove(i),
+                Some(i) if !paused => previous.swap_remove(i),
                 _ => Watch::new(binding),
             };
             self.watches.push(watch);
@@ -408,16 +422,32 @@ impl Scheduler {
             }
         }
         if self.watches.is_empty() {
-            self.paused = false;
+            self.user_paused = false;
         }
         self.arm(running);
     }
 
     pub fn pause(&mut self, paused: bool, running: bool) {
-        if self.paused == paused {
+        let was_paused = self.paused();
+        self.user_paused = paused;
+        self.update_pause(was_paused, running);
+    }
+
+    #[cfg(any(windows, test))]
+    pub(super) fn set_recording(&mut self, recording: bool) -> bool {
+        let was_paused = self.paused();
+        self.recording = recording;
+        // Recording and active runs are mutually exclusive.
+        self.update_pause(was_paused, false);
+        self.emergency
+    }
+
+    fn update_pause(&mut self, was_paused: bool, running: bool) {
+        let paused = self.paused();
+        if was_paused == paused {
+            self.arm(running);
             return;
         }
-        self.paused = paused;
         self.startup_revision = None;
         self.offers.clear();
         self.cancel_samples();
@@ -436,7 +466,7 @@ impl Scheduler {
     // The WebView signals readiness only after both the library and tool
     // catalog are loaded. A reload, edit or resume never rearms startup.
     pub(super) fn ready(&mut self, revision: &str, runs: &Runs, mut emit: impl FnMut(&str, Value)) {
-        if self.startup_revision.take().as_deref() != Some(revision) || self.paused {
+        if self.startup_revision.take().as_deref() != Some(revision) || self.paused() {
             return;
         }
         for w in &self.watches {
@@ -477,7 +507,7 @@ impl Scheduler {
                 pending.push(&w.binding.id);
             }
         }
-        json!({"paused":self.paused,"emergency":self.emergency,"errors":errors,"pending":pending,"expired":expired})
+        json!({"paused":self.paused(),"emergency":self.emergency,"errors":errors,"pending":pending,"expired":expired})
     }
 
     fn accept(&mut self, id: &str, owner: &str) -> Option<String> {
@@ -559,7 +589,7 @@ impl Scheduler {
     // replaying the busy interval or skipping a whole idle polling interval.
     pub fn finished(&mut self, owner: &str) -> bool {
         self.shortcuts.finished(owner);
-        if self.paused {
+        if self.paused() {
             return false;
         }
         let mut changed = false;
@@ -1060,12 +1090,12 @@ mod tests {
         assert!(scheduler.active() && scheduler.emergency);
         assert!(!scheduler.expire_offers(now + OFFER_TTL - Duration::from_millis(1), &runs));
         scheduler.emergency_stop(&runs, |_, _| {});
-        assert!(scheduler.paused && scheduler.offers.is_empty());
+        assert!(scheduler.paused() && scheduler.offers.is_empty());
         assert!(!scheduler.emergency);
         assert!(scheduler.accept(&ticket, "m").is_none());
 
         // No request from the WebView. The scheduler must eventually sleep.
-        scheduler.paused = false;
+        scheduler.user_paused = false;
         scheduler.emergency = true;
         scheduler.offers.insert("m".into(), offer("unclaimed", now));
         assert!(scheduler.expire_offers(now + OFFER_TTL, &runs));
@@ -1380,6 +1410,63 @@ mod tests {
         let mut invalid = lib;
         invalid["items"][0]["maxRunSeconds"] = json!(604801);
         assert!(bindings(&invalid).is_err());
+    }
+
+    #[test]
+    fn recording_pause_ends_with_the_recorder_but_user_pause_survives() {
+        let timer = || watch(Source::Interval(Duration::from_secs(1))).binding;
+        for reload in [false, true] {
+            for (before, during) in [(false, false), (true, false), (false, true)] {
+                let mut scheduler = Scheduler::default();
+                scheduler.configure(vec![timer()], false);
+                scheduler.pause(before, false);
+                scheduler.set_recording(true);
+                scheduler.configure(vec![timer()], false);
+                assert!(!scheduler.active());
+                if during {
+                    // An emergency stop while recording must outlive the recorder.
+                    scheduler.pause(true, false);
+                }
+                if reload {
+                    scheduler.reload();
+                    scheduler.configure(vec![timer()], false);
+                } else {
+                    scheduler.set_recording(false);
+                }
+                assert_eq!(scheduler.paused(), before || during);
+                assert_eq!(scheduler.active(), !before && !during);
+            }
+        }
+    }
+
+    #[test]
+    fn reload_preserves_user_pause_but_discards_pending_trigger_work() {
+        for emergency in [false, true] {
+            let mut manager = crate::macros::Manager::default();
+            let timer = || watch(Source::Interval(Duration::from_secs(1))).binding;
+            manager.triggers.configure(vec![timer()], false);
+            if emergency {
+                manager.triggers.emergency_stop(&manager.runs, |_, _| {});
+            } else {
+                manager.triggers.pause(true, false);
+            }
+            assert_eq!(manager.triggers.status()["paused"], true);
+            manager.reload();
+            manager.triggers.configure(vec![timer()], false);
+            assert_eq!(manager.triggers.status()["paused"], true);
+            assert!(!manager.triggers.active());
+            manager.triggers.pause(false, false);
+            assert!(manager.triggers.active());
+            manager
+                .triggers
+                .offers
+                .insert("m".into(), offer("old", Instant::now()));
+            manager.reload();
+            assert!(manager.triggers.offers.is_empty());
+            assert!(manager.triggers.watches.is_empty());
+            manager.triggers.configure(vec![timer()], false);
+            assert!(manager.triggers.active());
+        }
     }
 
     #[test]

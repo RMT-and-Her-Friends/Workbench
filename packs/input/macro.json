@@ -7,7 +7,15 @@
     },
     "input/screen_mouse": {
       "macro": true, "category": "键鼠输入", "icon": "keyboard",
-      "fieldOrder": ["action","x","y","to_x","to_y","button","duration_ms","axis","steps"]
+      "fieldOrder": ["action","x","y","to_x","to_y","button","duration_ms","axis","steps"],
+      "fieldWhen": {
+        "button": {"field":"action","values":["click","drag"]},
+        "duration_ms": {"field":"action","values":["click","drag"]},
+        "to_x": {"field":"action","values":["drag"],"required":true},
+        "to_y": {"field":"action","values":["drag"],"required":true},
+        "axis": {"field":"action","values":["scroll"]},
+        "steps": {"field":"action","values":["scroll"],"required":true}
+      }
     },
     "input/screen_track": {
       "macro": true, "category": "键鼠输入", "icon": "keyboard",

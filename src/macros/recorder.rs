@@ -170,6 +170,7 @@ impl Data {
 
     fn draft(&mut self) -> Value {
         self.revoke_typing();
+        self.typing.edits.resolve(&mut self.events);
         // A removed key consumed both its preceding gap and its hold time.
         // Carry that time to the next visible event, keeping indexes stable.
         let mut timing = self.timing_ms.drain(..);
@@ -233,6 +234,9 @@ impl Data {
             }
         }
         self.timing_ms.push((advance, overlap));
+        self.typing
+            .edits
+            .key(self.events.len(), self.generation, &event, start, end);
         self.events.push(event);
         true
     }
@@ -573,7 +577,6 @@ pub(super) struct Session {
     state: Arc<State>,
     worker: JoinHandle<()>,
     heartbeat: Instant,
-    resume: bool,
     emergency: bool,
 }
 
@@ -686,7 +689,6 @@ impl Session {
             state,
             worker,
             heartbeat: Instant::now(),
-            resume: false,
             emergency: false,
         })
     }
@@ -704,7 +706,7 @@ impl Manager {
     pub(crate) fn interrupt_recording(&mut self, emergency: bool) {
         if let Some(session) = &mut self.recording {
             if emergency {
-                session.resume = false;
+                self.triggers.pause(true, false);
             }
             session.state.stop(Some(
                 if emergency {
@@ -719,10 +721,7 @@ impl Manager {
     fn end_recording(&mut self) -> Result<Session, String> {
         let session = self.recording.take().ok_or(STALE)?;
         session.state.stop(None);
-        if session.resume {
-            self.triggers.pause(false, false);
-        }
-        self.triggers.arm(false);
+        self.triggers.set_recording(false);
         Ok(session)
     }
 
@@ -759,9 +758,7 @@ impl Manager {
             // A shared event source's cursor is meaningful only on the connection
             // that issued it. Pin that connection when starting the session.
             let mut session = Session::start(params, registry.recording_entries())?;
-            session.resume = !self.triggers.paused;
-            self.triggers.pause(true, true);
-            session.emergency = self.triggers.arm(true);
+            session.emergency = self.triggers.set_recording(true);
             let status = session.status();
             self.recording = Some(session);
             emit("macro.triggers", self.triggers.status());

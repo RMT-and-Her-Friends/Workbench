@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
 import {argumentSizeIssue,controlOptions,defaults,validateArgs} from '../ui/macro/fields.js'
 import {targetIssue} from '../ui/macro/target.js'
 import {predicateIssue} from '../ui/macro/predicate.js'
@@ -105,11 +106,51 @@ test('control locators and action fields reject malformed paths before dispatch'
 
 test('conditional defaults and validation follow the selected enum even when omitted',()=>{
   assert.deepEqual(defaults(spec),{format:'plain'})
+  assert.deepEqual(defaults(spec,{format:'custom'}),{format:'custom'})
+  assert.deepEqual(defaults(spec,{format:{$var:'格式'}}),{format:{$var:'格式'}})
   assert.equal(issue({}),'')
   assert.match(issue({format:'custom'}),/必填/)
   assert.match(issue({format:'custom',option:''}),/至少/)
   assert.equal(issue({format:'custom',option:'x'}),'')
   assert.match(issue({format:'custom',option:'x',size:0}),/不能小于/)
+})
+
+test('screen mouse starts without branch defaults and validates action switches without losing values',()=>{
+  const manifest=JSON.parse(readFileSync(new URL('../packs/input/macro.json',import.meta.url),'utf8'))
+  const integer={type:'integer'}
+  const mouse={group:'input',macro:manifest.tools['input/screen_mouse'],parameters:{
+    required:['action','x','y'],properties:{
+      action:{type:'string',enum:['click','move','drag','scroll']},x:integer,y:integer,
+      button:{type:'string',default:'left'},duration_ms:{...integer,default:0},
+      to_x:integer,to_y:integer,axis:{type:'string'},steps:integer
+    }
+  }}
+  const args=defaults(mouse)
+  const check=()=>validateArgs({args},mouse)
+  assert.deepEqual(args,{})
+  Object.assign(args,{action:'move',x:-100,y:20})
+  assert.equal(check(),'')
+  args.action='scroll'
+  assert.match(check(),/必填/)
+  Object.assign(args,{steps:-1,axis:'horizontal'})
+  assert.equal(check(),'')
+  args.action='drag'
+  Object.assign(args,{to_x:20,to_y:30})
+  const drag={action:'drag',x:-100,y:20,to_x:20,to_y:30}
+  assert.deepEqual(defaults(mouse,drag),drag)
+  assert.deepEqual(defaults(mouse,{...drag,duration_ms:0}),{...drag,duration_ms:0})
+  assert.match(check(),/不使用/)
+  assert.equal(args.steps,-1)
+  assert.equal(args.axis,'horizontal')
+  delete args.steps
+  delete args.axis
+  assert.equal(check(),'')
+  delete args.to_y
+  assert.match(check(),/必填/)
+  const previous={args:{action:'move',x:1,y:2,button:'left',duration_ms:0}}
+  const original=structuredClone(previous)
+  assert.match(validateArgs(previous,mouse),/不使用/)
+  assert.deepEqual(previous,original)
 })
 
 test('unused arguments and drafts remain visible to validation without being discarded',()=>{

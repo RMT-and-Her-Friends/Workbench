@@ -181,6 +181,23 @@ test('invalid names, missing links, collisions and nested capture fail without m
   assert.deepEqual(items,before)
 })
 
+test('renaming an inner local cannot expose an outer value after a nested delete',()=>{
+  const check={...choose([]),op:'exists',left:'局部.x'}
+  const nested=choose([local('x','delete'),check])
+  const branch=choose([local('x'),nested])
+  const items=[macro('m',[local('x'),branch])]
+  const before=structuredClone(items)
+  const [,inner]=byPath(items,'局部.x')
+  assert.throws(()=>renameVariable(items,inner,'y'),/作用域/)
+  assert.deepEqual(items,before)
+  assert.equal(check.left,'局部.x')
+  nested.then.pop()
+  const key=renameVariable(items,inner,'y')
+  assert.equal(nested.then[0].name,'y')
+  assert.equal(renameVariable(items,{key},'x',{restore:true}),inner.key)
+  assert.equal(nested.then[0].name,'x')
+})
+
 test('undo can restore existing shadows only if all references retain their original sources',()=>{
   const branch=choose([local('x','set',ref('局部.x')),local('x','read')])
   const items=[macro('m',[local('x'),branch])]

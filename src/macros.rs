@@ -363,7 +363,7 @@ impl Manager {
         }
         self.packages = package::Packages::default();
         self.runs = Runs::default();
-        self.triggers = triggers::Scheduler::default();
+        self.triggers.reload();
     }
 
     pub fn receive<T>(
@@ -508,11 +508,6 @@ impl Manager {
                     }
                     data
                 };
-                #[cfg(windows)]
-                if self.recording.is_some() {
-                    self.triggers.pause(true, true);
-                    self.triggers.arm(true);
-                }
                 data["triggers"] = self.triggers.status();
                 Ok(data)
             }

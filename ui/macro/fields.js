@@ -129,17 +129,24 @@ function title(spec,key,rule) {
   return own(labels,key) ?? key
 }
 
-export function defaults(spec) {
+export function defaults(spec,provided={}) {
   const values = []
   for (const [key, rule] of Object.entries(spec.parameters?.properties ?? {})) {
     if (!record(rule)) continue
     const value = has(rule, 'const') ? rule.const : rule.default
     if (value !== undefined && !systemWindow(spec,key)) values.push([key,structuredClone(value)])
   }
-  const args = Object.fromEntries(values)
+  const initial = Object.fromEntries(values)
+  const args = {...initial,...provided}
   const required = new Set(Array.isArray(spec.parameters?.required) ? spec.parameters.required : [])
   for (const key of Object.keys(spec.macro?.fieldWhen ?? {})) {
-    if (!required.has(key) && fieldMode(spec,key,args) === 'unused') delete args[key]
+    // Start drafts like a manual step, then narrow by the supplied selector.
+    // A later selection must not inject defaults absent from the initial form.
+    if (required.has(key) || has(provided,key)) continue
+    for (const state of [initial,args]) {
+      const mode = fieldMode(spec,key,state)
+      if (mode === 'unused' || mode === 'unknown') delete args[key]
+    }
   }
   return args
 }
@@ -194,7 +201,7 @@ function fieldMode(spec,key,args) {
   const selector = spec.parameters?.properties?.[when.field]
   if (!record(selector) || !selectable(selector.enum) || when.field === key) return
   const mode = has(args,when.field) ? args[when.field] : selector.default
-  if (!selector.enum.includes(mode)) return
+  if (!selector.enum.includes(mode)) return 'unknown'
   if (!when.values.includes(mode)) return 'unused'
   return when.required === true ? 'required' : 'optional'
 }

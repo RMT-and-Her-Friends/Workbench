@@ -265,6 +265,28 @@ test('renaming inputs prunes linked redo when a nested result would stop shadowi
   for(const owner of items)assert.equal(h.can(owner,'redo'),false)
 })
 
+test('renaming an input preserves a shadowed fallback and undo when both branches return',()=>{
+  const branch=id=>[{...shadowInput(),id},{kind:'return',id:id+'-end',value:1}]
+  const fork={kind:'if',id:'check',op:'exists',left:'参数.flag',then:branch('yes'),else:branch('no')}
+  const h=stepHistory(),item=macro('source',fork)
+  item.action={...oldInput(),output:'参数.old'}
+  fork.else[1].disabled=true
+  h.watch(item)
+  delete fork.else[1].disabled
+  h.record(item)
+  renameInput(h,[item])
+  assert.equal(item.action.inputs[0].name,'new')
+  assert.equal(item.action.output,'参数.old')
+  assert.ok(h.can(item,'undo'))
+  h.move(item,'undo')
+  assert.equal(item.steps[0].else[1].disabled,true)
+  assert.equal(item.action.output,'参数.old')
+  assert.ok(h.can(item,'redo'))
+  h.move(item,'redo')
+  assert.equal(item.steps[0].else[1].disabled,undefined)
+  assert.equal(item.action.output,'参数.old')
+})
+
 test('a migrated output keeps unrelated undo and redo but cannot switch to a shadowing result',()=>{
   const h=stepHistory(),item=macro('source',shadowInput(),variable('step'))
   item.action={...oldInput(),output:'参数.old'}

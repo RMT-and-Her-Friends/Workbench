@@ -136,7 +136,7 @@ function draft(list,catalog,uuid){
       only(o,spec.flow?['action','args','saveAs','branches']:['action','args','saveAs'])
       const {plugin,server,rawName,title}=spec
       const node={id,kind:'tool',plugin,server,rawName,title:title||rawName,definition:savedDefinition(spec),
-        args:{...defaults(spec),...params(spec,o.args)}}
+        args:defaults(spec,params(spec,o.args))}
       if(own(o,'saveAs')){
         check(name(o.saveAs),'请检查结果名称。')
         node.saveAs=o.saveAs

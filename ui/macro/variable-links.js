@@ -110,12 +110,13 @@ function index(items,visit,outputs){
       let reaches=!['break','continue','return'].includes(node.kind)
       if(node.kind==='group')reaches=run(node.body,env,ctx,order+'.A',site.disabled)
       else if(['if','while','try','flow'].includes(node.kind)){
-        const paths=new Map()
+        const paths=new Map(),stopped=[]
         for(const [j,[key,list]] of Object.entries(branches(node)).entries()){
           const branch=branchPrefix(order,j)
           const child=environment(env),inner={...ctx,branch,route:[...ctx.route,[node.id??order,key]]}
           if(node.kind==='flow'&&reserved.has(node.itemAs))child.outputs.set(node.itemAs,true)
           if(run(list,child,inner,branch,site.disabled))paths.set(key,child)
+          else if(node.kind==='if')stopped.push(child)
           if(node.kind==='flow'&&node.feedback&&Object.hasOwn(node.feedback,key)){
             if(outputs)capture(list,child)
             else read(child,inner,site)(node.feedback[key],node.feedback,key)
@@ -123,7 +124,9 @@ function index(items,visit,outputs){
         }
         if(node.kind==='if'){
           reaches=paths.size>0
-          mergeOutputs(env,[...paths.values()])
+          // If neither branch continues, keep the bindings of dormant steps
+          // and the fallback output without making this path reachable.
+          mergeOutputs(env,reaches?[...paths.values()]:stopped)
         }else if(node.kind==='try'){
           reaches=paths.has('finally')&&(paths.has('body')||paths.has('catch')&&hasExecutable(node.catch))
         }
@@ -179,7 +182,7 @@ export function renameVariable(items,link,newName,{restore=false}={}){
   const edits=[],expected=[]
   let nextKey
   const links=index(items,(current,obj,key,identity)=>{
-    if(restore)expected.push(current.key)
+    expected.push(current.key)
     if(current.key!==link.key)return
     nextKey??=JSON.stringify([...identity,newName])
     const old=obj[key]
@@ -199,21 +202,20 @@ export function renameVariable(items,link,newName,{restore=false}={}){
     if(other.key===nextKey||overlaps&&!restore)
       throw new Error('已有同名变量「'+other.path+'」，改名会导致冲突或遮蔽。')
   }
-  for(const {obj,key,value} of edits)obj[key]=value
-  if(restore){
-    // Undo may restore an intentional shadow that existed before the rename.
-    // Re-resolve every occurrence, including those outside the edited link.
-    let i=0,verified=false
-    try{
-      index(items,after=>{
-        const before=expected[i++]
-        if(after.key!==(before===current.key?nextKey:before))
-          throw new Error('变量引用的作用域已变化，无法恢复这次重命名。')
-      })
-      verified=true
-    }finally{
-      if(!verified)for(const {obj,key,old} of edits)obj[key]=old
-    }
+  // Removing a shadow can expose an outer value after a nested delete.
+  // Check untouched references too, both when renaming and restoring.
+  let i=0,verified=false
+  try{
+    for(const {obj,key,value} of edits)obj[key]=value
+    index(items,after=>{
+      const before=expected[i++]
+      if(after.key!==(before===current.key?nextKey:before))
+        throw new Error('重命名会改变其他引用的作用域，请先调整同名变量。')
+    })
+    if(i!==expected.length)throw new Error('重命名会丢失变量引用。')
+    verified=true
+  }finally{
+    if(!verified)for(const {obj,key,old} of edits)obj[key]=old
   }
   return nextKey
 }

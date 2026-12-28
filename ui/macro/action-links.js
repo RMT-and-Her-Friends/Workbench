@@ -131,7 +131,13 @@ export function planEdit({item,action,names,calls,path,triggerName}){
     if(source==='result'||typeof value!=='string')return
     const parts=value.split('.')
     if(parts[0]!=='参数')return
-    if(changes.size&&(parts.length===1||changes.has(parts[1])))locations.add(where)
+    if(parts.length===1){
+      // A copy or return exposes field names even when a swap preserves the key set.
+      if(names.size)warnings.add('此处使用整个「参数」对象，改名后请检查后续步骤和调用方读取的字段')
+      locations.add(where)
+      return
+    }
+    if(changes.has(parts[1]))locations.add(where)
     if(names.has(parts[1])){
       if(source==='ambiguous')throw new Error(where+' 的「参数」可能被同名结果遮蔽，请先调整结果名称。')
       parts[1]=names.get(parts[1])
@@ -145,7 +151,7 @@ export function planEdit({item,action,names,calls,path,triggerName}){
   }
   if(names.size||changes.size){
     const source=inputBindings(item.steps,binding)
-    if(action.output&&action.output===item.action?.output)
+    if(action.output&&(action.output===item.action?.output||action.output==='参数'))
       binding(action.output,action,'output','当前宏 · 返回值',source)
     for(const p of action.presets??[]){
       if([...changes.keys()].some(k=>Object.hasOwn(p.args,names.get(k)??k)))locations.add('预设 · '+p.name)

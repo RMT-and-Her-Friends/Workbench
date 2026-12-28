@@ -319,6 +319,46 @@ fn desktop_cancel_releases_drag() {
 }
 
 #[test]
+fn screen_mouse_form_matches_the_native_parser_for_each_action() {
+    let hints: Value = serde_json::from_str(include_str!("../../../macro.json")).unwrap();
+    let rules = &hints["tools"]["input/screen_mouse"]["fieldWhen"];
+    let tool = crate::input::catalog()
+        .into_iter()
+        .find(|tool| tool["name"] == "screen_mouse")
+        .unwrap();
+    let schema = &tool["parameters"];
+    let fields = schema["properties"].as_object().unwrap();
+    for action in fields["action"]["enum"].as_array().unwrap() {
+        let mut args = json!({"action":action,"x":-10,"y":20});
+        for (key, field) in fields {
+            if schema["required"].as_array().unwrap().contains(&json!(key)) {
+                continue;
+            }
+            let rule = &rules[key];
+            assert_eq!(rule["field"], "action");
+            if rule["values"].as_array().unwrap().contains(action) {
+                args[key] = field
+                    .get("default")
+                    .or_else(|| field["enum"].get(0))
+                    .cloned()
+                    .unwrap_or(json!(1));
+            }
+        }
+        assert!(parse(&args.to_string()).is_ok(), "{args}");
+        for (key, rule) in rules.as_object().unwrap() {
+            let mut reduced = args.clone();
+            if reduced.as_object_mut().unwrap().remove(key).is_some() {
+                assert_eq!(
+                    parse(&reduced.to_string()).is_err(),
+                    rule["required"] == true,
+                    "{action} / {key}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn desktop_path_needs_no_window_and_preserves_negative_monitor_positions() {
     let (p, _) = parse(r#"{"action":"drag","x":-100,"y":-50,"to_x":300,"to_y":150}"#).unwrap();
     let end = POINT { x: 300, y: 150 };
