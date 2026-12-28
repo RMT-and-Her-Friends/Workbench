@@ -307,7 +307,7 @@ export function preview({body,footer,discard,draft,uuid,names,insert}){
   const delay=h('label','',fixed,'毫秒')
   const list=h('div','mr-list'),total=h('span'),submit=button('record-insert','插入到末尾',()=>review.commit())
   submit.className='primary'
-  const rows=draft.events.map(({gapMs,variants,frame,note,selected},i)=>{
+  const rows=draft.events.map(({gapMs,gapsWithoutGestureMs,variants,frame,note,selected},i)=>{
     const check=field('selected','插入第 '+(i+1)+' 条','checkbox')
     check.checked=!!selected&&!!variants.length
     check.disabled=!variants.length
@@ -316,7 +316,8 @@ export function preview({body,footer,discard,draft,uuid,names,insert}){
     const summary=h('div','mr-summary')
     const action=h('div','mr-action')
     const background=variants.map(v=>backgroundVariant(v,tools))
-    const entry={check,choice,gapMs,variants,frame}
+    const interval=h('small','mr-gap')
+    const entry={check,choice,gapMs,gapsWithoutGestureMs,variants,frame,interval}
     entry.refresh=()=>{
       const back=playback.value==='background'
       const active=back?background:variants
@@ -352,7 +353,7 @@ export function preview({body,footer,discard,draft,uuid,names,insert}){
       image.alt='第 '+(i+1)+' 条关键帧'
       row.append(image)
     }
-    row.append(action,h('small','mr-gap',i?'+'+gapMs+' ms':''))
+    row.append(action,interval)
     list.append(row)
     entry.row=row
     return entry

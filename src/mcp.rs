@@ -154,6 +154,9 @@ pub(crate) enum Effect {
 /// plugin text, translated UI strings, or a plugin-supplied error code.
 #[derive(Debug, PartialEq)]
 pub(crate) enum CallError {
+    // The host rejected this action before handing it to the MCP client.
+    // A failed read-only verification may itself have a plugin error.
+    NotSent(Box<CallError>),
     Execution(String),
     Timeout(String),
     Reported {
@@ -167,8 +170,24 @@ pub(crate) enum CallError {
 }
 
 impl CallError {
+    fn before_dispatch(self) -> Self {
+        match self {
+            Self::Changed | Self::NotSent(_) => self,
+            error => Self::NotSent(Box::new(error)),
+        }
+    }
+
+    pub(crate) fn effect(&self) -> Option<Effect> {
+        match self {
+            Self::NotSent(_) => Some(Effect::None),
+            Self::Reported { effect, .. } => *effect,
+            _ => None,
+        }
+    }
+
     pub(crate) fn code(&self) -> &'static str {
         match self {
+            Self::NotSent(error) => error.code(),
             Self::Execution(_) | Self::Reported { timeout: false, .. } => "execution_error",
             Self::Timeout(_) | Self::Reported { timeout: true, .. } => "timeout",
             Self::Changed => "permission_error",
@@ -178,6 +197,7 @@ impl CallError {
 
     pub(crate) fn message(&self) -> &str {
         match self {
+            Self::NotSent(error) => error.message(),
             Self::Execution(m) | Self::Timeout(m) => m,
             Self::Reported { message, .. } => message,
             Self::Changed => CHANGED,
@@ -644,7 +664,7 @@ impl Server {
             spec["flow"]["loop"] = json!(true);
         }
         // Also keep older editor clients from migrating unverifiable v1 bindings.
-        if !definition::legacy_compatible(&spec) {
+        if !definition::legacy_compatible(&spec) || (self.external && equivalent.is_none()) {
             spec.as_object_mut().unwrap().remove("legacyDefinition");
         }
         spec["definition"] = Value::String(approval);
@@ -772,6 +792,8 @@ impl Server {
         };
         result
     }
+    // Outer errors precede dispatch. Once handed to the client, even a
+    // timeout or a broken connection can follow a successful write.
     async fn invoke(
         &self,
         binding: &Binding,
@@ -780,7 +802,7 @@ impl Server {
         dispatch: Dispatch<'_>,
         check: impl Fn() -> Result<(), CallError>,
         mut policy_updates: watch::Receiver<()>,
-    ) -> Result<Value, CallError> {
+    ) -> Result<Result<Value, CallError>, CallError> {
         let cancelled = dispatch.cancelled;
         // Keep the pending acquire pinned across cancellation checks so the
         // semaphore's FIFO order survives polling. Never dispatch stale work.
@@ -951,7 +973,7 @@ impl Server {
             session.service.cancellation_token().cancel();
         }
         session.tracker.finish(key, permit, &session, &endpoint);
-        decode(result?, self.external, name, &self.error_hints)
+        Ok(result.and_then(|reply| decode(reply, self.external, name, &self.error_hints)))
     }
 }
 
@@ -1507,6 +1529,7 @@ impl Registry {
                     registry
                         .rt
                         .block_on(server.invoke(&scope, &binding, args, dispatch, check, updates))
+                        .map_err(CallError::before_dispatch)?
                 });
                 entries.push(Entry {
                     spec,

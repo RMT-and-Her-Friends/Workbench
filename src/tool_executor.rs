@@ -341,10 +341,7 @@ impl<'a> ToolSession<'a> {
             }
             // The deadline determines the failure class, but the completed
             // call may still tell us whether replaying it would be safe.
-            let effect = match result {
-                Err(CallError::Reported { effect, .. }) => effect,
-                _ => None,
-            };
+            let effect = result.as_ref().err().and_then(CallError::effect);
             Ok(Err(CallError::Reported {
                 message: format!("工具执行超时（{timeout_ms} 毫秒）。"),
                 hint: None,
@@ -663,14 +660,19 @@ impl<'a> ToolSession<'a> {
                 Ok(json!({"ok":true,"result":value}))
             }
             Err(error) => {
-                let (hint, effect) = match &error {
+                let effect = error.effect().unwrap_or(fallback);
+                // A recheck may provide its own hint. Its effect belongs to
+                // that read, never to the write it prevented.
+                let error = match error {
+                    CallError::NotSent(reason) => *reason,
+                    other => other,
+                };
+                let hint = match &error {
                     CallError::Changed | CallError::Cancelled => {
                         return step.error(error.code(), error.message());
                     }
-                    CallError::Reported { effect, hint, .. } => {
-                        (hint.as_deref(), effect.unwrap_or(fallback))
-                    }
-                    _ => (None, fallback),
+                    CallError::Reported { hint, .. } => hint.as_deref(),
+                    _ => None,
                 };
                 failed(error.code(), error.message(), hint, effect)
             }

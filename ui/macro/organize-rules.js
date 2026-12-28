@@ -1,9 +1,29 @@
 import {currentDefinition,savedDefinition} from './tool-definition.js'
 
+export function selected(rows){
+  const result=[],restored=[]
+  let elapsed=0
+  for(const [i,row] of rows.entries()){
+    elapsed+=restored[i]??0
+    if(!row.check.checked&&row.gapsWithoutGestureMs){
+      // Replace the press gap with the original intervening gaps. The last
+      // entry carries the time to release into the next action, if any.
+      for(const [j,ms] of row.gapsWithoutGestureMs.entries())restored[i+1+j]=ms
+      continue
+    }
+    elapsed+=row.gapMs
+    if(!row.check.checked)continue
+    const {step,source}=row.variants[row.choice.value]
+    result.push({index:i+1,step,source,variants:row.variants.filter(Boolean),gapMs:result.length?elapsed:0})
+    elapsed=0
+  }
+  return result
+}
+
 // The recorder owns all action arguments. Suggestions select local rewrites by
 // ID only, so an organizer never gets to supply a tool, argument or branch.
 const identity=s=>JSON.stringify([s.plugin,s.server,s.rawName])
-const gap=(row,timing)=>timing==='keep'?row.gapMs:timing==='ignore'?0:timing
+export const gap=(row,timing)=>timing==='keep'?row.gapMs:timing==='ignore'?0:timing
 const target=step=>JSON.stringify(step.args.window_id?.$window)
 const literal=step=>step.server==='uia'&&step.rawName==='set_control_value'?'value':
   step.server==='input'&&step.rawName==='type_text'?'text':null

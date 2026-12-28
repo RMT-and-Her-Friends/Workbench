@@ -701,11 +701,12 @@ mod tests {
     }
     fn extension() -> Value {
         json!({"type":"plugin","plugin":"demo","server":"demo/test","rawName":"seek",
-            "definition":"v1","args":{"key":"icon"}})
+            "definition":"v2:seek","args":{"key":"icon"}})
     }
     fn entry(f: impl Fn() -> Value + Send + Sync + 'static) -> Entry {
         Entry {
-            spec: json!({"name":"demo_seek","plugin":"demo","server":"demo/test","group":"external","rawName":"seek","definition":"v1",
+            spec: json!({"name":"demo_seek","plugin":"demo","server":"demo/test","group":"external","rawName":"seek",
+            "definition":"v1","macroDefinition":"v2:seek",
             "readOnly":true,"localOnly":true,"macro":{"macro":true,"locator":{"space":"screen"}},"parameters":{"type":"object"}}),
             remember: None,
             invoke: Arc::new(move |args, dispatch| {
@@ -1181,7 +1182,7 @@ mod tests {
         for (path, bad) in [
             ("/readOnly", json!(false)),
             ("/localOnly", json!(false)),
-            ("/definition", json!("v2")),
+            ("/macroDefinition", json!("v2:changed")),
             ("/macro/locator/space", json!("client")),
             ("/macro/macro", json!(false)),
         ] {

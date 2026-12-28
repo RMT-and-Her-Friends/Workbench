@@ -234,14 +234,15 @@ export function planEdit({item,action,names,calls,path,triggerName}){
   }
   patch(item,'action',action)
   // A call or source binding may exist only in an undo or redo snapshot.
-  // Inspect the same fields as the live migration, including draft rows.
+  // An extra argument at the destination would override the renamed default.
+  const renamedKeys=new Set([...names.keys(),...names.values()])
   function staleInput(node,own){
     if(node.kind==='call'&&node.macroId===item.id){
       if(changes.size)return true
-      for(const key of names.keys()){
+      for(const key of renamedKeys){
         if(Object.hasOwn(node.args??{},key)||Object.hasOwn(node.drafts?.action??{},key))return true
       }
-      if(node.drafts?.call?.some(row=>names.has(row.name)))return true
+      if(node.drafts?.call?.some(row=>renamedKeys.has(row.name)))return true
     }
     if(!own)return false
     let stale=false

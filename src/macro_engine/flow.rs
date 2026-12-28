@@ -194,7 +194,9 @@ impl Flow {
                     request.insert("_flow".into(), context.take());
                     request
                 });
-                let mut reply = dispatch(node, StepData::Tool(input))?;
+                // The host validates sample use before reporting success. Keep
+                // availability separate from the controller's _flow arguments.
+                let mut reply = dispatch(node, StepData::Flow(input, sample.is_some()))?;
                 if reply["op"] == "each" {
                     let Value::Array(items) = reply["items"].take() else {
                         return Err("遍历数据必须是数组。".into());
@@ -287,6 +289,7 @@ impl Flow {
         &self,
         run: &mut Run<'_>,
         args: Result<Map<String, Value>, String>,
+        has_sample: bool,
         report: &dyn Fn(Value) -> bool,
     ) -> Result<Value, super::Fault> {
         let slot = self.call.slot;
@@ -300,7 +303,7 @@ impl Flow {
             spec["name"].as_str().ok_or("无效的流程工具。")?,
             report,
         );
-        let label = match self.decision(&reply, &spec["flow"], run, &step) {
+        let label = match self.decision(&reply, &spec["flow"], has_sample, run, &step) {
             Ok(text) => text,
             Err(mut fault) => {
                 if !fault.is_fatal() {
@@ -322,16 +325,20 @@ impl Flow {
         &self,
         reply: &Value,
         flow: &Value,
+        has_sample: bool,
         run: &Run<'_>,
         step: &Step<'_>,
     ) -> Result<String, Fault> {
-        if reply["useSample"] == true
-            && (self.probe.is_none() || !matches!(reply["op"].as_str(), Some("run" | "done")))
-        {
-            return Err("该流程指令不能使用检测结果。".into());
+        let op = reply["op"].as_str();
+        if reply["useSample"] == true {
+            if self.probe.is_none() || !matches!(op, Some("run" | "done")) {
+                return Err("该流程指令不能使用检测结果。".into());
+            }
+            if !has_sample {
+                return Err("流程尚未取得检测结果。".into());
+            }
         }
         let labels = &flow["branches"];
-        let op = reply["op"].as_str();
         if op != Some("error") && (op == Some("each")) != (flow["each"] == true) {
             return Err("流程指令与逐项遍历声明不一致。".into());
         }

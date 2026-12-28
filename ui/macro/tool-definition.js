@@ -5,7 +5,12 @@ export const savedDefinition=spec=>spec.macroDefinition||spec.definition
 export function currentDefinition(node,spec){
   const saved=node.definition
   if(typeof saved!=='string'||!saved)return false
-  if(saved===spec.definition||saved===spec.macroDefinition||saved===spec.equivalentMacroDefinition)return true
+  if(saved===spec.macroDefinition)return true
+  // Neither the approval fingerprint nor v1 includes these execution hints.
+  const hint=spec.macro
+  if(spec.group==='external'&&(hint?.condition!=null||hint?.trigger?.mode!=null||
+    hint?.locator?.space!=null||hint?.refreshWindows===true))return false
+  if(saved===spec.definition||saved===spec.equivalentMacroDefinition)return true
   // v1 could not distinguish a normal write from a destructive one.
   return saved===spec.legacyDefinition&&spec.localOnly===true&&
     (spec.readOnly===true||(spec.group!=='external'&&typeof spec.previousDefinition==='string'))

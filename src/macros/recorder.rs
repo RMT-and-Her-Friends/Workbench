@@ -77,7 +77,7 @@ struct Data {
     events: Vec<Value>,
     // A desktop gesture is emitted on release. Restore its position at
     // press time only after the field observer has finished using indexes.
-    gestures: Vec<std::ops::Range<usize>>,
+    gestures: Vec<(std::ops::Range<usize>, u64)>,
     bytes: usize,
     warnings: Vec<String>,
     error: Option<String>,
@@ -146,6 +146,7 @@ impl Data {
         let switched = self.events[start.index..]
             .iter()
             .any(|row| row["variants"][0]["source"] == "window");
+        let release_gap = end.saturating_sub(self.last_ms);
         if switched {
             let warning = "鼠标按住期间切换了窗口，回放将先完成鼠标操作再激活窗口。请核对后勾选。";
             event["selected"] = json!(false);
@@ -157,23 +158,27 @@ impl Data {
             return false;
         }
         if switched {
-            self.gestures.push(start.index..self.events.len());
+            self.gestures
+                .push((start.index..self.events.len(), release_gap));
         }
         true
     }
 
     fn draft(&mut self) -> Value {
         self.revoke_typing();
-        for range in self.gestures.drain(..) {
+        for (range, release_gap) in self.gestures.drain(..) {
             let rows = &mut self.events[range];
             rows.rotate_right(1);
-            // These events occurred during the gesture, which already
-            // includes their elapsed time. Don't replay that delay twice.
+            // gapMs describes playing the gesture first. If skipped, restore
+            // the original gaps and the time from the last event to release.
+            let mut gaps = Vec::with_capacity(rows.len());
             for row in &mut rows[1..] {
                 if !row.is_null() {
-                    row["gapMs"] = json!(0);
+                    gaps.push(std::mem::replace(&mut row["gapMs"], json!(0)));
                 }
             }
+            gaps.push(json!(release_gap));
+            rows[0]["gapsWithoutGestureMs"] = Value::Array(gaps);
         }
         self.events.retain(|event| !event.is_null());
         json!({"events":std::mem::take(&mut self.events),"warnings":self.warnings})
@@ -784,12 +789,32 @@ mod tests {
             assert_eq!(rows[0]["variants"][0]["label"], "A");
             assert_eq!(rows[1]["variants"], gesture["variants"]);
             assert_eq!(rows[1]["gapMs"], 50);
+            assert_eq!(rows[1]["gapsWithoutGestureMs"], json!([110, 140]));
             assert_eq!(rows[1]["selected"], false);
             assert!(rows[1]["note"].as_str().unwrap().contains("核对"));
             assert_eq!(rows[2]["variants"][0]["label"], "B");
             assert_eq!(rows[2]["gapMs"], 0);
             assert_eq!(rows[3]["gapMs"], 20);
         }
+    }
+
+    #[test]
+    fn desktop_drag_restores_multiple_gaps_after_private_rows_are_removed() {
+        let mut data = Data::new();
+        let focus = json!({"variants":[{"source":"window"}],"selected":true});
+        data.push(focus.clone(), 100, 100, None);
+        let press = data.pointer_start(150);
+        data.push(focus.clone(), 210, 210, None);
+        data.push(json!({"selected":true}), 210, 210, None);
+        data.typing.stage(2);
+        data.push(focus, 260, 260, None);
+        assert!(data.push_cross_window(json!({"selected":true}), &press, 350));
+        let draft = data.draft();
+        let rows = draft["events"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[1]["gapsWithoutGestureMs"], json!([110, 50, 90]));
+        assert_eq!(rows[2]["gapMs"], 0);
+        assert_eq!(rows[3]["gapMs"], 0);
     }
 
     #[test]
@@ -803,6 +828,7 @@ mod tests {
         assert_eq!(draft["events"][0]["variants"], row["variants"]);
         assert_eq!(draft["events"][0]["selected"], true);
         assert_eq!(draft["events"][0]["gapMs"], 40);
+        assert!(draft["events"][0].get("gapsWithoutGestureMs").is_none());
         assert_eq!(draft["warnings"], json!([]));
     }
 }

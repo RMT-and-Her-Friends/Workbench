@@ -911,6 +911,7 @@ enum StepData {
     Variable(Result<variables::Operands, String>, Option<String>),
     Branch(Result<bool, String>, Option<String>),
     Probe(Result<Map<String, Value>, String>),
+    Flow(Result<Map<String, Value>, String>, bool),
     Tool(Result<Map<String, Value>, String>),
 }
 
@@ -1092,7 +1093,7 @@ impl Run<'_> {
                 (_, StepData::Task(Ok(id))) => Some(debug::preview(id)),
                 (Action::If { .. } | Action::While { .. }, StepData::Branch(_, args))
                 | (Action::Variable(_), StepData::Variable(_, args)) => args.clone(),
-                (Action::Flow(_), StepData::Tool(Ok(args))) => {
+                (Action::Flow(_), StepData::Flow(Ok(args), _)) => {
                     // A controller's private state isn't a user argument.
                     let visible: std::collections::BTreeMap<_, _> =
                         args.iter().filter(|(k, _)| *k != "_flow").collect();
@@ -1213,7 +1214,9 @@ impl Run<'_> {
                 )?;
                 Ok(Value::Null)
             }
-            (Action::Flow(flow), StepData::Tool(args)) => flow.invoke(self, args, &emit),
+            (Action::Flow(flow), StepData::Flow(args, has_sample)) => {
+                flow.invoke(self, args, has_sample, &emit)
+            }
             (Action::Flow(flow), StepData::Probe(args)) => flow.sample(self, args, &emit),
             (Action::Tool(call), StepData::Tool(actual)) => {
                 let value = if self.repair.is_some() && actual.is_ok() {
@@ -1390,13 +1393,13 @@ mod tests {
 
     fn action(id: &str, raw: &str, args: Value) -> Value {
         json!({"kind":"tool","id":id,"plugin":"demo","server":"demo","rawName":raw,
-            "definition":"version1","args":args})
+            "definition":"v2:action","args":args})
     }
 
     fn entry(name: &str, f: impl Fn(Map<String, Value>) -> Value + Send + Sync + 'static) -> Entry {
         Entry {
             spec: json!({"name":name,"plugin":"demo","server":"demo","rawName":name,
-                "definition":"version1","group":"external","approval":false,
+                "definition":"version1","macroDefinition":"v2:action","group":"external","approval":false,
                 "parameters":{"type":"object"}}),
             invoke: Arc::new(move |args, _| Ok(f(args))),
             remember: None,
@@ -1426,6 +1429,7 @@ mod tests {
         let mut tool = entry("test", |_| panic!("compile only"));
         tool.spec["macroDefinition"] = json!("v2:stable");
         let mut step = action("id", "test", json!({}));
+        step["definition"] = tool.spec["definition"].clone();
         let compile = |step: &Value, tool: &Entry| Engine::new(&json!([step]), vec![tool.clone()]);
         assert!(compile(&step, &tool).is_ok());
         step["definition"] = json!("v2:stable");
@@ -2277,13 +2281,51 @@ mod tests {
     }
 
     #[test]
+    fn flow_rejects_sample_use_before_check_as_a_controller_failure() {
+        let steps = json!([{"id":"guard","kind":"try","body":[probing_flow(json!([]))],
+            "catch":[{"kind":"return","id":"caught","value":{"$var":"错误"}}],
+            "finally":[{"kind":"variable","id":"clean","scope":"macro","name":"cleaned","op":"set","value":true}]}]);
+        for op in ["run", "done"] {
+            for read_only in [true, false] {
+                let mut driver = controller(move |_| {
+                    if op == "run" {
+                        json!({"op":"run","branch":"body","useSample":true})
+                    } else {
+                        json!({"op":"done","useSample":true})
+                    }
+                });
+                driver.spec["flow"]["probe"] = json!(true);
+                driver.spec["readOnly"] = json!(read_only);
+                let states = RefCell::new(vec![]);
+                let (vars, failure) = Engine::new(&steps, vec![driver, probe_entry(Value::Null)])
+                    .unwrap()
+                    .execute(|event| {
+                        if event["nodeId"] == "flow" {
+                            states.borrow_mut().push(event["step"]["state"].clone());
+                        }
+                        true
+                    })
+                    .unwrap();
+                assert_eq!(states.into_inner(), ["running", "error"]);
+                assert_eq!(vars["宏.cleaned"].as_ref(), &json!(true));
+                let effect = if read_only { "none" } else { "unknown" };
+                assert_eq!(
+                    failure,
+                    Some(json!({"message":"流程尚未取得检测结果。","nodeId":"flow",
+                        "attempts":1,"timeout":false,"effect":effect}))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn condition_flows_require_a_valid_probe_and_never_treat_errors_as_misses() {
         let node = probing_flow(json!([]));
         for (key, value) in [
             ("readOnly", json!(false)),
             ("blocked", json!(true)),
             ("macro", json!({"macro":true})),
-            ("definition", json!("changed")),
+            ("macroDefinition", json!("changed")),
         ] {
             let mut entry = probe_entry(Value::Null);
             entry.spec[key] = value;
@@ -2454,7 +2496,7 @@ mod tests {
             ("approval", json!(true)),
             ("macro", json!({"macro":true})),
             ("blocked", json!(true)),
-            ("definition", json!("v2")),
+            ("macroDefinition", json!("v2:changed")),
         ] {
             let mut e = detector(json!({}));
             e.spec[field] = value;
@@ -2535,7 +2577,7 @@ mod tests {
             ("approval", json!(true)),
             ("blocked", json!(true)),
             ("confirm", json!("question")),
-            ("definition", json!("changed")),
+            ("macroDefinition", json!("changed")),
             ("macro", json!({"macro":true,"trigger":{"mode":"poll"}})),
             ("macro", json!({"trigger":{"mode":"event"}})),
             ("flow", json!({})),

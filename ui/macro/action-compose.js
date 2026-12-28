@@ -7,6 +7,9 @@ export {branches,references,portableSteps,definition}
 
 const object=v=>!!v&&typeof v==='object'&&!Array.isArray(v)
 const text=v=>typeof v==='string'&&!!v.trim()
+// Any controller may request the same branch again. The loop flag only
+// determines which controller handles break and continue.
+const mayRepeat=n=>n.kind==='while'||n.kind==='flow'
 
 // Inline arguments and saveAs belong to the caller. Its body is a separate
 // macro, even when the block itself is nested in a loop or another block.
@@ -23,7 +26,7 @@ function selectionScope(list,scope,nodes=scope.steps){
 
 // Locate by array identity. Ordinary results can pass out of an if, but a
 // loop turn or try/catch phase retains only writes to macro-scoped variables.
-function selectionContext(item,list,start,count,isLoop){
+function selectionContext(item,list,start,count){
   const needed=new Set(),outsideWrites=new Set()
   const available=new Set(),deleted=new Set()
   const end=start+count
@@ -37,8 +40,8 @@ function selectionContext(item,list,start,count,isLoop){
     if(ordinary&&outputs?.get(label)===false)needed.add(label)
     if(key.startsWith('宏.')||(key.startsWith('局部.')?local:ordinary))needed.add(key)
   }
-  function scan(nodes,after=false,local=false,inLoop=false){
-    if(nodes===list)repeated=inLoop
+  function scan(nodes,after=false,local=false,inRepeat=false){
+    if(nodes===list)repeated=inRepeat
     for(const [index,n] of nodes.entries()){
       if(nodes===list&&index>=start&&index<end){
         after=local=true
@@ -46,7 +49,7 @@ function selectionContext(item,list,start,count,isLoop){
       }
       // Groups share both ordinary results and local variables with their parent.
       if(n.kind==='group'){
-        const inside=scan(n.body,after,local,inLoop)
+        const inside=scan(n.body,after,local,inRepeat)
         after=inside.after
         local=inside.local
         continue
@@ -60,7 +63,7 @@ function selectionContext(item,list,start,count,isLoop){
       }
       let escapes=false
       for(const [key,branch] of Object.entries(branches(n))){
-        const child=scan(branch,after,local,inLoop||loopBody(n,isLoop))
+        const child=scan(branch,after,local,inRepeat||mayRepeat(n))
         if(n.feedback?.[key])read(n.feedback[key],child.after,child.local,shadows.get(branch))
         if(child.after&&n.kind==='if')escapes=true
       }
@@ -92,9 +95,11 @@ export function extractAction({item,list,start,count,name,uuid,isLoop=()=>false}
     throw new Error('请在同一分支中选择连续步骤。')
   const steps=structuredClone(list.slice(start,start+count))
   if(!hasExecutable(steps))throw new Error('请至少选择一个已启用的动作。')
-  const {needed,outsideWrites,entry,repeated,available}=selectionContext(item,list,start,count,isLoop)
+  const {needed,outsideWrites,entry,repeated,available}=selectionContext(item,list,start,count)
   const inputs=[],bindings=new Map(),initial=new Map()
+  const repeatedReads=[]
   function input(key,guarded,optional=false){
+    if(key.startsWith('宏.'))for(const reads of repeatedReads)reads.add(key)
     if(!bindings.has(key)){
       // Preflight guarantees ordinary results and local roots on every
       // reaching path. Macro variables and undeclared parameters may be
@@ -137,7 +142,14 @@ export function extractAction({item,list,start,count,name,uuid,isLoop=()=>false}
       if(!loop&&['break','continue'].includes(n.kind))throw new Error('不能跨宏跳出或继续外层循环，请连同循环一起封装。')
       if(n.saveAs==='参数'||n.itemAs==='参数')throw new Error('请先将结果「参数」改名，以免覆盖动作输入。')
       if(Object.keys(n.drafts||{}).length)throw new Error('请先修正未完成的参数编辑。')
-      if(n.kind==='if'||n.kind==='while'){
+      // Controller arguments are resolved once, before the first turn.
+      // Probes, while conditions and branch feedback can run on every turn.
+      if(n.kind==='flow')references({kind:'flow',args:n.args},path=>bind(path))
+      const reads=mayRepeat(n)?new Set():null
+      if(reads)repeatedReads.push(reads)
+      if(n.kind==='flow'){
+        if(n.probe)references(n.probe,path=>bind(path,true))
+      }else if(n.kind==='if'||n.kind==='while'){
         references(n,path=>bind(path),path=>bind(path,true,true))
       }else references(n,path=>bind(path),path=>bind(path,true))
       if(n.kind==='variable'&&n.scope!=='shared'){
@@ -166,19 +178,20 @@ export function extractAction({item,list,start,count,name,uuid,isLoop=()=>false}
           if(!key.startsWith('局部.'))state.set(key,!!a.get(key)&&!!b.get(key))
       }
       if(['flow','while','try'].includes(n.kind)){
-        const repeats=loopBody(n,isLoop)
+        const childLoop=loop||loopBody(n,isLoop)
         for(const [key,branch] of Object.entries(branches(n))){
           const local=new Map(state)
           if(n.itemAs)local.set(n.itemAs,true)
           if(n.kind==='try'&&key==='catch')local.set('错误',true)
-          run(branch,local,loop||repeats,false,n.feedback,key)
+          run(branch,local,childLoop,false,n.feedback,key)
           for(const name of local.keys())if(name.startsWith('宏.')&&!state.has(name)){
             // Binding a loop-carried value as an input would freeze it at entry.
-            if(repeats&&bindings.has(name))
+            if(reads?.has(name))
               throw new Error('「'+name+'」可能沿用上一轮的值，请将初始化步骤一起封装。')
             state.set(name,false)
           }
         }
+        if(reads)repeatedReads.pop()
       }
       if(n.saveAs)state.set(n.saveAs,true)
     }

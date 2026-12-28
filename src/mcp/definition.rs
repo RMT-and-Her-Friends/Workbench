@@ -11,11 +11,33 @@ pub(super) fn approval(spec: &Value, hints: Option<&ToolAnnotations>) -> String 
 }
 
 pub(crate) fn current_definition(spec: &Value, saved: &str) -> bool {
-    !saved.is_empty()
-        && (["definition", "macroDefinition", "equivalentMacroDefinition"]
-            .iter()
-            .any(|key| spec[*key] == saved)
-            || (spec["legacyDefinition"] == saved && legacy_compatible(spec)))
+    if saved.is_empty() {
+        return false;
+    }
+    if spec["macroDefinition"] == saved {
+        return true;
+    }
+    // Neither the MCP approval nor the v1 hash covers manifest behavior.
+    // A read-only probe can still change when the owner's macro runs.
+    if spec["group"] == "external" && execution_hints(&spec["macro"]).is_some() {
+        return false;
+    }
+    spec["definition"] == saved
+        || spec["equivalentMacroDefinition"] == saved
+        || (spec["legacyDefinition"] == saved && legacy_compatible(spec))
+}
+
+type Hints<'a> = (&'a Value, &'a Value, &'a Value, bool);
+const EMPTY_HINTS: Hints<'static> = (&Value::Null, &Value::Null, &Value::Null, false);
+
+fn execution_hints(action: &Value) -> Option<Hints<'_>> {
+    let hints = (
+        &action["condition"],
+        &action["trigger"]["mode"],
+        &action["locator"]["space"],
+        action["refreshWindows"] == true,
+    );
+    (hints != EMPTY_HINTS).then_some(hints)
 }
 
 // The v1 digest only proves positive read-only and local declarations.
@@ -92,13 +114,7 @@ pub(super) fn contract(
         .map(|h| (h.read_only_hint, h.open_world_hint, h.destructive_hint))
         .unwrap_or_default();
     // Only pin execution hints. Editor grouping, field order and icons can change freely.
-    let action = action.unwrap_or(&Value::Null);
-    let semantics = (
-        &action["condition"],
-        &action["trigger"]["mode"],
-        &action["locator"]["space"],
-        action["refreshWindows"] == true,
-    );
+    let semantics = action.and_then(execution_hints);
     let fingerprint = |semantics| {
         let bytes =
             serde_json::to_vec(&(&binding, risk, semantics)).expect("serializable tool definition");
@@ -106,11 +122,9 @@ pub(super) fn contract(
     };
     // Older v2 catalogs encoded absent hints as null for a hidden tool and
     // [null,null,null,false] for a visible one. Alias only that empty case.
-    let empty =
-        semantics.0.is_null() && semantics.1.is_null() && semantics.2.is_null() && !semantics.3;
     (
-        fingerprint(Some(semantics)),
-        empty.then(|| fingerprint(None)),
+        fingerprint(Some(semantics.unwrap_or(EMPTY_HINTS))),
+        semantics.is_none().then(|| fingerprint(None)),
     )
 }
 
@@ -165,6 +179,23 @@ mod tests {
         assert!(!current_definition(&spec, "v1"));
         spec["group"] = json!("files");
         assert!(current_definition(&spec, "v1"));
+    }
+
+    #[test]
+    fn external_probe_needs_a_saved_contract_that_covers_its_condition() {
+        let mut spec = json!({"group":"external","readOnly":true,"localOnly":true,
+            "legacyDefinition":"v1","definition":"approval"});
+        let condition = |equals| json!({"trigger":{"mode":"poll"},"condition":{"field":"found","equals":equals}});
+        let old = contract(&spec, None, Some(&condition(true))).0;
+        let reversed = condition(false);
+        let current = contract(&spec, None, Some(&reversed)).0;
+        assert_ne!(current, old);
+        spec["macro"] = reversed;
+        spec["macroDefinition"] = json!(current);
+        for saved in ["v1", "approval", &old] {
+            assert!(!current_definition(&spec, saved));
+        }
+        assert!(current_definition(&spec, &current));
     }
 
     #[test]

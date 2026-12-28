@@ -181,6 +181,42 @@ const readInput=()=>({kind:'return',id:'read',value:{$var:'参数.old'}})
 const oldInput=()=>({enabled:true,inputs:[{name:'old',type:'number',default:23}]})
 const renameInput=(h,items)=>migrate(h,items,[{name:'new',type:'number',default:23}],[['old','new']])
 
+for(const [field,extra] of [
+  ['args',{args:{new:1000}}],
+  ['drafts.action',{drafts:{action:{new:'1000'}}}],
+  ['drafts.call',{drafts:{call:[{name:'new',value:1000}]}}]
+])test('renaming an input cannot restore a conflicting destination in '+field,()=>{
+  const h=stepHistory(),target=macro('target',{kind:'tool',id:'read',args:{x:{$var:'参数.old'}}})
+  target.action=oldInput()
+  const caller=macro('caller',{...call(target.id),...extra})
+  const other=macro('other',{...call(target.id),args:{unrelated:1000}})
+  const items=[target,caller,other]
+  items.forEach(h.watch)
+  const copy=h.expansions.expand(caller.steps,caller.steps[0],target,()=> 'copy')
+  if(field==='args')assert.equal(copy.args.x,23)
+  h.record(caller)
+  caller.steps.push(variable('later'))
+  h.record(caller)
+  const bookmark=h.expansions.undoFor(caller.steps,copy)
+  assert.ok(bookmark.restore())
+  h.record(caller)
+  h.move(caller,'undo')
+  other.steps=[]
+  h.record(other)
+  renameInput(h,items)
+  assert.equal(h.expansions.undoFor(caller.steps,copy),undefined)
+  assert.equal(bookmark.restore(),false)
+  assert.equal(h.can(caller,'redo'),false)
+  h.move(caller,'undo')
+  assert.deepEqual(caller.steps,[copy])
+  assert.equal(h.can(caller,'undo'),false)
+  h.move(caller,'redo')
+  assert.deepEqual(caller.steps,[copy,variable('later')])
+  assert.equal(h.can(caller,'redo'),false)
+  h.move(other,'undo')
+  assert.deepEqual(other.steps[0].args,{unrelated:1000})
+})
+
 test('renaming inputs prunes an undo that exposes an unchanged binding, preserving newer shadowed edits',()=>{
   const h=stepHistory(),item=macro('source',readInput())
   item.action=oldInput()

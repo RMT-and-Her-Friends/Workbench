@@ -244,12 +244,12 @@ test('extract inside nested inline blocks uses the nearest action output and res
   assert.equal(action.action.output,'结果')
 })
 
-test('a plugin loop cannot capture a read before a write as a fixed input across turns',()=>{
+for(const rawName of ['repeat_count','custom_flow'])test(rawName+' cannot capture a read before a write as a fixed input across turns',()=>{
   const init={...variable('macro','x'),value:'A'}
   const loop={...flow([
     {...variable('shared','记录','append'),value:ref('宏.x')},
     {...variable('macro','x'),value:'B'}
-  ]),args:{count:2}}
+  ]),rawName,args:{count:2}}
   const item=macro('source',[init,loop])
   const before=structuredClone(item)
   assert.throws(()=>extract(item,loop.branches.body),/宏\.x.*上一轮/)
@@ -258,8 +258,23 @@ test('a plugin loop cannot capture a read before a write as a fixed input across
   const {action,call}=extract(item)
   assert.deepEqual(call.args,{})
   assert.deepEqual(action.steps,before.steps)
-  const single=extractAction({item,list:item.steps,start:1,count:1,name:'一次',uuid,isLoop:()=>false})
-  assert.deepEqual(single.call.args,{x:ref('宏.x')})
+})
+
+test('flow arguments are evaluated once, probes can repeat, and only declared loops accept jumps',()=>{
+  const loop={...flow([variable('macro','x')]),rawName:'custom_flow',args:{first:ref('宏.x')}}
+  const item=macro('source',[variable('macro','x'),loop])
+  assert.deepEqual(extract(item,item.steps,1,1).call.args,{x:ref('宏.x')})
+  const nested=macro('nested',[variable('macro','x'),{...flow([loop]),id:'outer',rawName:'custom_flow'}])
+  assert.throws(()=>extract(nested,nested.steps,1,1),/宏\.x.*上一轮/)
+  assert.deepEqual(extract(nested).action.steps,nested.steps)
+  loop.probe=tool('probe',{current:ref('宏.x')})
+  assert.throws(()=>extract(item,item.steps,1,1),/宏\.x.*上一轮/)
+  assert.deepEqual(extract(item).action.steps,item.steps)
+  for(const kind of ['break','continue']){
+    const controller={...flow([{kind,id:'jump'}]),rawName:'custom_flow'}
+    assert.throws(()=>extract(macro('source',[controller])),/跨宏/)
+    assert.doesNotThrow(()=>extract(macro('source',[flow([controller])])))
+  }
 })
 
 test('a repeated selection must carry even implicit reads and conditional writes across turns',()=>{

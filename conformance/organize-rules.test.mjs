@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {candidates,materialize} from '../ui/macro/organize-rules.js'
+import {candidates,materialize,selected} from '../ui/macro/organize-rules.js'
 
 const spec=(server,rawName,extra={})=>({plugin:'rmt-'+server,server,rawName,definition:'v1',
   macro:{macro:true},...extra})
@@ -12,7 +12,7 @@ const tools=[
   spec('desktop','focus_window'),
   ...['move_mouse','scroll_mouse','press_key','key_chord','type_text','click_window','screen_mouse'].map(n=>spec('input',n)),
   spec('uia','find_control',probe),spec('uia','invoke_control'),spec('uia','set_control_value'),
-  spec('plugin','lookup',{...probe,group:'external'}),spec('plugin','press_key',{group:'external'}),
+  spec('plugin','lookup',{...probe,group:'external',macroDefinition:'v2:lookup'}),spec('plugin','press_key',{group:'external'}),
 ]
 const uuid=(()=>{let i=0;return ()=>'step-'+(++i)})()
 const variant=(server,rawName,args,source='input')=>({source,label:rawName,step:{kind:'tool',id:'draft',definition:'v1',
@@ -22,6 +22,49 @@ const fill=(name,value)=>variant('uia','set_control_value',{name,value},'text')
 const rows=(...actions)=>actions.map((v,i)=>({...v,index:i+1,gapMs:100,variants:[v]}))
 const apply=(items,choices,timing='keep')=>materialize(items,choices,tools,uuid,timing)
 const pick=(items,kind)=>candidates(items,tools).find(c=>c.kind===kind)
+
+const recordingRow=(v,gapMs,checked=true)=>({gapMs,variants:[v],choice:{value:0},check:{checked}})
+const focusRow=(title,gapMs)=>recordingRow(variant('desktop','focus_window',{window_id:{$window:title}},'window'),gapMs)
+const gesture=(name,gapMs,gapsWithoutGestureMs)=>({
+  ...recordingRow(variant('input',name,{window_id:undefined},'screen'),gapMs,false),gapsWithoutGestureMs
+})
+const playback=(draft,timing)=>apply(selected(draft),[],timing).map(n=>n.args.milliseconds??n.args.window_id?.$window??n.rawName)
+
+test('a cross-window gesture only consumes elapsed time while selected',()=>{
+  for(const name of ['screen_mouse','screen_track']){
+    const drag=gesture(name,50,[110,140])
+    const draft=[focusRow('A',100),drag,focusRow('B',0),focusRow('C',20)]
+    assert.deepEqual(playback(draft),['A',110,'B',160,'C'])
+    assert.deepEqual(selected(draft).map(r=>r.index),[1,3,4])
+    assert.deepEqual(playback(draft,'ignore'),['A','B','C'])
+    assert.deepEqual(playback(draft,300),['A',300,'B',300,'C'])
+    drag.check.checked=true
+    assert.deepEqual(playback(draft),['A',50,name,'B',20,'C'])
+    assert.deepEqual(playback(draft,300),['A',300,name,300,'B',300,'C'])
+    drag.check.checked=false
+    assert.deepEqual(playback(draft),['A',110,'B',160,'C'])
+    draft[2].check.checked=false
+    assert.deepEqual(playback(draft),['A',270,'C'])
+  }
+})
+
+test('multiple windows and consecutive gestures preserve the preceding release gap',()=>{
+  const first=gesture('screen_mouse',50,[110,50,90]),second=gesture('screen_track',30,[80,120])
+  const draft=[focusRow('A',100),first,focusRow('B',0),focusRow('C',0),second,focusRow('D',0),focusRow('E',20)]
+  assert.deepEqual(playback(draft),['A',110,'B',50,'C',170,'D',140,'E'])
+  second.check.checked=true
+  assert.deepEqual(playback(draft),['A',110,'B',50,'C',120,'screen_track','D',20,'E'])
+  first.check.checked=true
+  assert.deepEqual(playback(draft),['A',50,'screen_mouse','B','C',30,'screen_track','D',20,'E'])
+  second.check.checked=false
+  assert.deepEqual(playback(draft),['A',50,'screen_mouse','B','C',80,'D',140,'E'])
+  assert.deepEqual(playback(draft.slice(4,6)),['D'])
+})
+
+test('older drafts still accumulate skipped gaps without assuming gesture metadata',()=>{
+  const draft=[focusRow('A',100),recordingRow(key(),30,false),focusRow('B',50)]
+  assert.deepEqual(playback(draft),['A',80,'B'])
+})
 
 test('without suggestions preserve the existing gap rules, selected rows and fresh IDs',()=>{
   const r=rows(key(),key())
@@ -183,6 +226,8 @@ test('reuse literal values in a fresh local variable, preserving intervening ste
 
 test('retry only declared read-only probes and never retry writes or trust arbitrary replacement data',()=>{
   const r=rows(variant('plugin','lookup',{},'plugin'),fill('内容','abc'),key())
+  assert.deepEqual(candidates(r,tools),[])
+  r[0].step.definition='v2:lookup'
   const [c]=candidates(r,tools)
   assert.equal(c.id,'retry-1-1')
   const [a,b,d]=apply(r,[{...c,steps:42,kind:'wheel'}],'ignore')

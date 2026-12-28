@@ -306,9 +306,8 @@ fn hiding_a_picker_action_keeps_empty_v2_bindings_but_not_new_execution_rules() 
     registry.shutdown();
 }
 
-#[test]
-fn presentation_update_preserves_macro_binding_but_not_tool_approval() {
-    let (home, registry) = fixture_with_script(
+fn definition_fixture() -> (Home, Arc<Registry>) {
+    fixture_with_script(
         json!({"instance":"shared"}),
         r#"
         import {createInterface} from 'node:readline'
@@ -330,7 +329,47 @@ fn presentation_update_preserves_macro_binding_but_not_tool_approval() {
           process.stdout.write(JSON.stringify({jsonrpc:'2.0',id,result})+'\n')
         })
         "#,
-    );
+    )
+}
+
+#[test]
+fn a_local_probe_cannot_inherit_an_unverified_condition_after_an_update() {
+    let (home, registry) = definition_fixture();
+    let path = home.0.join("plugins/probe/plugin.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let original = run(&registry)[1].spec.clone();
+    let legacy = original["legacyDefinition"].as_str().unwrap();
+    let mut previous = original["macroDefinition"].clone();
+    for equals in [true, false] {
+        manifest["extensions"]["local.rmt.workbench"]["tools"]["worker/second"] = json!({"macro":true,"trigger":{"mode":"poll"},"condition":{"field":"found","equals":equals}});
+        fs::write(&path, manifest.to_string()).unwrap();
+        registry.reload(None).unwrap();
+        toggle_probe(&registry, true);
+        let current = registry
+            .macro_entries()
+            .into_iter()
+            .find(|e| e.spec["plugin"] == "probe" && e.spec["rawName"] == "second")
+            .unwrap()
+            .spec;
+        assert_eq!(current["definition"], original["definition"]);
+        assert!(current.get("legacyDefinition").is_none());
+        let accepts = |saved: &Value| {
+            let step = json!({"id":"probe","kind":"tool","plugin":"probe","server":current["server"],
+                "rawName":"second","args":{},"definition":saved});
+            crate::macro_engine::Engine::new(&json!([step]), registry.macro_entries()).is_ok()
+        };
+        assert!(!accepts(&json!(legacy)));
+        assert!(!accepts(&original["definition"]));
+        assert!(!accepts(&previous));
+        assert!(accepts(&current["macroDefinition"]));
+        previous = current["macroDefinition"].clone();
+    }
+    registry.shutdown();
+}
+
+#[test]
+fn presentation_update_preserves_macro_binding_but_not_tool_approval() {
+    let (home, registry) = definition_fixture();
     let snapshot = registry.snapshot();
     let first = &run(&registry)[0];
     assert_eq!(first.spec["argumentKiB"], 16);
@@ -686,6 +725,39 @@ fn interrupted_slot_waits_for_the_actual_reply_even_across_a_refresh() {
 }
 
 #[test]
+fn failed_window_recheck_can_retry_but_a_disconnected_write_cannot() {
+    use super::CallError;
+    use std::sync::atomic::AtomicUsize;
+    let steps = json!([{"kind":"try","id":"guard","body":[{
+        "id":"write","kind":"tool","plugin":"demo","server":"demo","rawName":"write",
+        "definition":"v2:write","args":{},"failure":{"retries":2,"delayMs":0}
+    }],"catch":[{"kind":"return","id":"error","value":{"$var":"错误"}}],"finally":[]}]);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = attempts.clone();
+    let entry = Entry {
+        spec: json!({"name":"write","plugin":"demo","server":"demo","rawName":"write",
+            "group":"external","readOnly":false,"approval":false,"macroDefinition":"v2:write",
+            "definition":"approval","parameters":{"type":"object"}}),
+        remember: None,
+        invoke: Arc::new(move |_, _| {
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(CallError::from("窗口条件未唯一匹配").before_dispatch());
+            }
+            Err(CallError::from(super::DISCONNECTED))
+        }),
+    };
+    let error = crate::macro_engine::Engine::new(&steps, vec![entry])
+        .unwrap()
+        .run(|_| true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(error["effect"], "unknown");
+    assert_eq!(error["attempts"], 2);
+    assert_eq!(error["message"], super::DISCONNECTED);
+}
+
+#[test]
 fn timed_out_macro_call_does_not_admit_a_retry_into_a_busy_slot() {
     use crate::tool_executor::{Approval, Grants, Origin, Step, ToolSession};
     let (_home, registry) = fixture(json!({"instance":"shared","concurrency":1}));
@@ -707,7 +779,17 @@ fn timed_out_macro_call_does_not_admit_a_retry_into_a_busy_slot() {
         .execute_checked(&entries[0], r#"{"hold":1}"#, step, 400, |_| Ok(()))
         .unwrap();
     assert_eq!(response["code"], "timeout", "{response}");
+    assert_eq!(response["effect"], "unknown", "{response}");
     assert!(data.join("entered-1").exists());
+    // The same write times out waiting for the first request's slot. It
+    // cannot have reached the plugin and is safe to retry.
+    let step = Step::new(2, 1, entries[0].spec["name"].as_str().unwrap(), &report);
+    let waiting = session
+        .execute_checked(&entries[0], r#"{"hold":2}"#, step, 60, |_| Ok(()))
+        .unwrap();
+    assert_eq!(waiting["code"], "timeout", "{waiting}");
+    assert_eq!(waiting["effect"], "none", "{waiting}");
+    assert!(!data.join("entered-2").exists());
     let (_, retry) = queued(entries[0].clone());
     fs::write(data.join("release-1"), "").unwrap();
     let next = retry.recv_timeout(LIMIT).unwrap().unwrap();

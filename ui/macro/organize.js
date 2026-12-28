@@ -4,29 +4,17 @@ import {argumentSizeIssue} from './fields.js'
 import {request} from '../protocol.js'
 import {detail} from '../ai/controls.js'
 import {button,validate} from './steps.js'
-import {candidates,materialize} from './organize-rules.js'
-
-function selected(rows){
-  const result=[]
-  let elapsed=0
-  for(const [i,row] of rows.entries()){
-    elapsed+=row.gapMs
-    if(!row.check.checked)continue
-    const {step,source}=row.variants[row.choice.value]
-    result.push({index:i+1,step,source,variants:row.variants.filter(Boolean),gapMs:result.length?elapsed:0})
-    elapsed=0
-  }
-  return result
-}
+import {candidates,gap,materialize,selected} from './organize-rules.js'
 
 // Construct a fresh, minimal payload. Never serialize the draft, alternative
 // arguments, suggestion descriptions or the original images by default.
 function contextFor(events,offers,timing,includeDetails,includeControls){
   const aliases=new Map()
   return {
-    events:events.map(({index,step,source,gapMs,variants},i)=>{
+    events:events.map((row,i)=>{
+      const {index,step,source,variants}=row
       const args=step.args,window=args.window_id?.$window
-      const event={index,action:step.rawName,source,gapMs:!i||timing==='ignore'?0:timing==='keep'?gapMs:timing}
+      const event={index,action:step.rawName,source,gapMs:i?gap(row,timing):0}
       if(source==='screen'&&args.action)event.action+='.'+args.action
       if(window){
         const key=JSON.stringify(window)
@@ -206,6 +194,12 @@ export function organizer({list,rows,tools,names,uuid,submit,timeline,hint,inser
       cancel()
       timing=value
       events=selected(rows)
+      for(const row of rows)if(!row.check.checked)row.interval.textContent=''
+      for(const [i,event] of events.entries()){
+        const label=rows[event.index-1].interval
+        const text=i&&timing!==null?'+'+gap(event,timing)+' ms':''
+        if(label.textContent!==text)label.textContent=text
+      }
       refresh()
     },
     dispose:cancel,

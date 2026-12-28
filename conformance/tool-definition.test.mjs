@@ -84,6 +84,27 @@ test('migration and execution reject ambiguous v1 writes and accept verified loc
   }
 })
 
+test('external polling rules cannot silently adopt a new condition via v1 or an approval',()=>{
+  const spec={...wait,group:'external',readOnly:true,localOnly:true,legacyDefinition:'v1:probe',
+    macro:{macro:true,trigger:{mode:'poll'},condition:{field:'found',equals:false}}}
+  const node={kind:'tool',plugin:spec.plugin,server:spec.server,rawName:spec.rawName,args:{}}
+  const items=[{kind:'macro',steps:[],triggers:[{kind:'poll',node,enabled:true}]}]
+  for(const definition of [spec.legacyDefinition,spec.definition,'v2:previous-condition']){
+    node.definition=definition
+    assert.equal(offerDefinition(node,spec),true)
+    assert.equal(inspectPackage(items,[spec]).dependencies[0].issue,'定义已变更')
+    const plan=definitionMigration(items,[spec])
+    assert.equal(plan.issues.length,1)
+    assert.equal(plan.changes.length,0)
+    plan.apply()
+    assert.equal(node.definition,definition)
+  }
+  node.definition=savedDefinition(spec)
+  assert.equal(offerDefinition(node,spec),false)
+  assert.deepEqual(definitionMigration(items,[spec]).issues,[])
+  assert.equal(inspectPackage(items,[spec]).dependencies[0].issue,'')
+})
+
 test('both empty v2 hint encodings survive visibility changes without accepting a changed contract',()=>{
   const spec={...wait,equivalentMacroDefinition:'v2:no-picker'}
   const node={kind:'tool',plugin:wait.plugin,server:wait.server,rawName:wait.rawName,definition:'v2:no-picker',args:{}}
@@ -145,12 +166,10 @@ test('plugin locators require a current definition even in packages with compati
   const inspect=steps=>inspectPackage([{kind:'macro',steps}],[spec]).dependencies[0].issue
   assert.equal(inspect([step]),'')
   assert.equal(inspect([{...step,definition:undefined,args:{extra:1}}]),'定义已变更')
-  for(const definition of [spec.macroDefinition,spec.definition]){
-    locator.definition=definition
-    assert.equal(targetIssue(target,[spec]),'')
-    assert.equal(inspect([target,step]),'')
-  }
-  for(const definition of ['old',undefined]){
+  locator.definition=spec.macroDefinition
+  assert.equal(targetIssue(target,[spec]),'')
+  assert.equal(inspect([target,step]),'')
+  for(const definition of [spec.definition,'old',undefined]){
     locator.definition=definition
     assert.match(targetIssue(target,[spec]),/定义已变更/)
     assert.equal(inspect([step,target]),'定义已变更')
