@@ -164,6 +164,40 @@ fn starts_and_settles_one_run_without_a_window() {
 }
 
 #[test]
+fn portable_provider_computes_and_isolates_consecutive_calls() {
+    run(
+        r#"import {serve} from "./service.mjs"
+        await serve("echo",1,ctx=>ctx.register("say",({items})=>{
+            const byName = new Map()
+            for(const {name,count} of items){
+                const key=name.normalize("NFC")
+                byName.set(key,(byName.get(key)??0)+count)
+            }
+            return Object.fromEntries(byName)
+        }))"#,
+        |hub, mut req, rx| {
+            for (id, items, expected) in [
+                (
+                    1,
+                    json!([{"name":"é","count":2},{"name":"e\u{301}","count":5},{"name":"便签","count":-3}]),
+                    json!({"é":7,"便签":-3}),
+                ),
+                (2, json!([{"name":"便签","count":42}]), json!({"便签":42})),
+            ] {
+                req.id = id;
+                req.params["params"] = json!({"items":items});
+                req.params["admittedAt"] = json!(services::tick());
+                hub.route(&req, Default::default());
+                let Output::Packet(value) = rx.recv_timeout(LIMIT).unwrap() else {
+                    panic!("unexpected task or provider exit")
+                };
+                assert_eq!(value["value"], expected, "{value}");
+            }
+        },
+    );
+}
+
+#[test]
 fn rejected_handshake_never_sends_a_business_request_or_raw_stderr() {
     run(
         r#"process.stderr.write("SyntaxError: private-key\n")
