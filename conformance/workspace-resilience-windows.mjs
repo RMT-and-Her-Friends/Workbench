@@ -155,7 +155,7 @@ async function fixtures(){
   await provider(service,{provides:{macro:1},taskSource:'macro',background:true,
     contract:{contractId:'rmt.macro/v1',operations,requires:['macro.v1'],initializer:'ready',quiesce:true,resume:true,toolSets:{pick:'automation'}}},`
     await serve('macro',1,ctx=>{
-      const triggers={errors:{},next:{},paused:false,expired:{}}
+      const triggers={errors:{},next:{},paused:false,emergency:false,pending:[],expired:[]}
       ctx.on('background',()=>record('background'))
       ctx.on('resume',()=>record('resume'))
       ctx.on('quiesce',()=>true)
@@ -223,9 +223,16 @@ async function fixtures(){
     })
   `)
 }
+async function activeWorkspace(name){
+  // The tab is mounted before the sandbox navigates away from about:blank.
+  // Capture its execution context only after the frame's activation message.
+  // This does not wait for the library or conversation history to load.
+  await app.main.wait(`!!document.querySelector('button[data-workspace="${name}"]') &&
+    document.querySelector('iframe[data-workspace="${name}"]')?.inert===false`)
+  return app.main.workspace(name)
+}
 async function openEditor(){
-  await app.main.wait('!!'+button)
-  page=await app.main.workspace(front)
+  page=await activeWorkspace(front)
   await page.wait("!!document.querySelector('[data-macro-id=demo]')")
   await page.eval("document.querySelector('[data-macro-id=demo]').click();true")
   await page.wait('!'+control('macro-run')+'.disabled')
@@ -293,8 +300,7 @@ async function optionalModel(){
 async function interruptedChat(){
   for(const name of ['history','delta','exit'])await hold(name)
   await toggle('example-chat',true)
-  await app.main.wait('!!document.querySelector("button[data-workspace=rmt-chat]")')
-  page=await app.main.workspace('rmt-chat')
+  page=await activeWorkspace('rmt-chat')
   await until('held history',()=>existsSync(file('history-entered')))
   const composer=control('composer'),send=control('send'),stop=control('stop')
   await page.eval(composer+'.focus()')
@@ -403,8 +409,7 @@ try{
   await app.close()
   app=page=undefined
   await launchApp()
-  await app.main.wait('!!document.querySelector("button[data-workspace=rmt-chat]")')
-  page=await app.main.workspace('rmt-chat')
+  page=await activeWorkspace('rmt-chat')
   await page.wait('!!'+control('chat-item'))
   await page.eval(control('chat-item')+'.click();true')
   await page.wait('document.querySelector(".answer")?.textContent.includes("部分回答")')

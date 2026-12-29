@@ -34,7 +34,9 @@ function run(...args){
 
 // windowsHide alone only hides the console. A real WebView can still take
 // focus, so put the entire process tree on a private, non-input desktop.
-const desktop=path.join(target,'ArchitectureDesktop.exe')
+// A long-running manual/soak check must not lock the ordinary test launcher.
+const suffix=env.RMT_TASK_ROUNDS?'-rounds':env.RMT_PHYSICAL_DIR?'-physical':env.RMT_BACKGROUND_SECONDS?'-background':''
+const desktop=path.join(target,'ArchitectureDesktop'+suffix+'.exe')
 const cargo=env.CARGO||'cargo'
 if(!flags.isolated){
   const compiler=path.join(env.SystemRoot,'Microsoft.NET','Framework64','v4.0.30319','csc.exe')
@@ -77,8 +79,8 @@ const binary=readFileSync(exe)
 if(!binary.includes('RMT-DISTRIBUTION-TEST-V1')||!binary.includes('RMT-ARCHITECTURE-REVIEW-V1'))
   throw Error('需要带有独立审批测试通道的调试构建，已停止窗口验收')
 Object.assign(env,{RMT_WORKBENCH_EXE:exe,RMT_TEST_DISTRIBUTION:'1',RMT_REVIEW_FIXTURES:'1'})
-const suites=['service-scheduling','workspace-resilience','service-replacement','platform','compact-shell','workspace-plugins',
-  'recovery','drafts','task-center','trigger-gate','macro-access','macro-upgrade','source-policy','journal','compatibility','flows','ai','ai-tools','ai-recovery']
+const suites=['independent-plugin','service-scheduling','workspace-resilience','service-replacement','platform','compact-shell','workspace-plugins',
+  'recovery','drafts','task-center','task-plugin','trigger-gate','macro-access','macro-upgrade','source-policy','journal','compatibility','flows','ai','ai-tools','ai-recovery']
 const suite=env.RMT_TEST_SUITE
 const selected=suite?suite.split(','):suites
 for(const name of selected)if(!suites.includes(name))throw Error('未知验收场景 '+name)

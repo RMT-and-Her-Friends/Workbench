@@ -128,6 +128,26 @@ try{
     await wait(el(transfer(id)+' .task-heading small')+'?.textContent==="第 '+step+' 步"')
   }
   await ui(`Object.assign(transferTest,{stopA:${stopA},pauseB:${pauseB},stopB:${stopB}});transferTest.stopA.focus();true`)
+  // This exercises layout changes in WebView2 only. The physical display
+  // test records actual per-monitor DPI separately.
+  // Choose an extent with integral CSS and device pixels at all three scales.
+  for(const deviceScaleFactor of [1.25,1.5,2,1]){
+    const width=deviceScaleFactor===1?760:1680/deviceScaleFactor
+    const height=deviceScaleFactor===1?500:1080/deviceScaleFactor
+    const metrics=await app.main.send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor,mobile:false})
+    assert.ok(!metrics.error,metrics.error?.message)
+    const observed=await ui('new Promise(ok=>requestAnimationFrame(()=>ok([innerWidth,innerHeight,devicePixelRatio])))')
+    console.log('Requested and observed metrics',[width,height,deviceScaleFactor],observed)
+    assert.deepEqual(observed.slice(0,2),[width,height])
+    assert.ok(Math.abs(observed[2]-deviceScaleFactor)<1e-6)
+    await wait(`[transferTest.stopA,transferTest.pauseB,transferTest.stopB].every(button=>{
+      const box=button.getBoundingClientRect()
+      return box.width>0&&box.height>0&&box.left>=0&&box.top>=0&&box.right<=innerWidth&&box.bottom<=innerHeight&&
+        button.contains(document.elementFromPoint(box.x+box.width/2,box.y+box.height/2))
+    })`)
+    assert.ok(await ui('document.activeElement===transferTest.stopA'))
+  }
+  console.log('PASS WebView2 simulated 125%, 150%, 200% and 100% layout, focus and hit testing')
   await progress('a',2)
   await progress('b',2)
   assert.ok(await ui(`transferTest.stopA===${stopA}&&document.activeElement===transferTest.stopA&&transferTest.pauseB===${pauseB}`))

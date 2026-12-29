@@ -361,6 +361,13 @@ async function launch({ home, port, readyTimeout = 20000, executable=exe, recove
   }
   return {
     ...run, main,denyNextReview:reviewFixture?kind=>{run.denyReview=kind}:undefined,
+    // Windows may drop the DevTools socket during sleep. Never relaunch,
+    // select another target, or replay a command to recover an observation.
+    async reconnectObserver(){
+      if(!main.closed||child.exitCode!==null||child.killed)throw Error('Expected a disconnected observer on the original live process')
+      const replacement=await until('same WebView2 target after disconnect',()=>Cdp.open(main.wsUrl),20000)
+      this.main=main=replacement
+    },
     async close(graceful = true) {
       try {
         if (graceful && !main.closed) await Promise.race([main.eval('window.rmtRequestClose(); true'), sleep(1500)])

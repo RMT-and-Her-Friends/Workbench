@@ -1,19 +1,16 @@
 // A real external stdio server with its own SDK copy, in a disposable profile.
 import assert from 'node:assert/strict'
-import {execFileSync} from 'node:child_process'
+import {taskDemoArchives} from './task-demo-archive.mjs'
 import {mkdtemp,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import {getTargets,launch,root,Cdp,waitTarget,nativeWindow} from './windows.mjs'
 
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-task-plugin-')),port=9584,plugin='task-demo'
-const archive=path.join(home,'task-demo.zip')
 let app,island
 try{
   assert.equal((await getTargets(port)).length,0)
-  execFileSync(path.join(process.env.SystemRoot,'System32','tar.exe'),
-    ['-a','-cf',archive,'LICENSE','packs/examples/LICENSE','-C','sdk','tasks.mjs','plugin.mjs','-C','../packs/examples/task-demo',
-      'plugin.json','mcp.json','server.mjs'],{cwd:root,windowsHide:true})
+  const [{file:archive}]=await taskDemoArchives(home)
   app=await launch({home,port})
   const ui=expr=>app.main.eval(expr),wait=expr=>app.main.wait(expr)
   await ui("document.querySelector('.workspace-tabs button')?.click();true")
