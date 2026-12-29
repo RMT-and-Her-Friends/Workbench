@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "rmt-ai-service",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "displayName": "AI 服务",
   "description": "模型连接、会话存储和 Agent 运行。",
   "extensions": {
@@ -38,6 +38,22 @@
             "ai.agent"
           ],
           "operations": {
+            "assistance": {
+              "requires": [
+                "model.assistance"
+              ]
+            },
+            "complete": {
+              "requires": [
+                "model.assistance"
+              ],
+              "timeout": 615000
+            },
+            "cancelComplete": {
+              "requires": [
+                "model.assistance"
+              ]
+            },
             "editMacro": {
               "requires": [
                 "model.assistance"

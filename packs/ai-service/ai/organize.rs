@@ -355,6 +355,7 @@ impl Job {
         };
         let provider = if uses_model { "model" } else { "plugin" };
         let (operation, label, provider) = match name {
+            "text-completion" => ("complete", "单次文本生成", provider),
             "macro-edit" => ("macro-edit", "宏辅助编辑", provider),
             "recording-review" => ("organize", "录制整理", provider),
             "target-repair" => ("repair", "定位修复", provider),

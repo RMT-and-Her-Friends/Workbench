@@ -1,0 +1,75 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "plugin-studio",
+  "version": "1.1.1",
+  "displayName": "插件开发助手",
+  "description": "用自然语言或手动编写界面插件，审阅代码、预览并导出 ZIP。可选接入工作台 AI 服务。",
+  "extensions": {
+    "local.rmt.workbench": {
+      "requires": {
+        "host": ">=0.9.7, <1.0.0",
+        "capabilities": [
+          "sdk.workspace.v3",
+          "services.capabilities.v1"
+        ]
+      },
+      "frontend": {
+        "api": 1,
+        "layout": true,
+        "permissions": [
+          "workspace",
+          "storage",
+          "clipboard.write"
+        ],
+        "views": [
+          "content"
+        ],
+        "workspace": {
+          "title": "插件开发",
+          "order": 70
+        },
+        "uses": {
+          "ai": 1,
+          "studiozip": 1
+        },
+        "servicePermissions": {
+          "ai": [
+            "model.assistance"
+          ],
+          "studiozip": [
+            "studiozip.files"
+          ]
+        },
+        "modules": [
+          "ai-draft.js",
+          "ai-panel.js",
+          "templates.js",
+          "inspect.js",
+          "preview.js",
+          "reference.js"
+        ]
+      },
+      "runtimeService": {
+        "api": 1,
+        "executable": "bin/packager.exe",
+        "provides": {
+          "studiozip": 1
+        },
+        "permissions": [],
+        "contract": {
+          "requires": [
+            "studiozip.files"
+          ],
+          "operations": {
+            "pack": {
+              "write": true,
+              "timeout": 300000
+            },
+            "unpack": {},
+            "check": {}
+          }
+        }
+      }
+    }
+  }
+}

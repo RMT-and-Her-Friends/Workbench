@@ -99,6 +99,44 @@ button.onclick = async () => {
 
 同一服务名只允许一个提供方处于启用状态。`taskSource` 也必须唯一。更换服务时先停用原提供方，再启用替代插件。替代插件须实现调用方所依赖的方法、事件和数据格式。查看[宏服务](../packs/macro-service/plugin.json)与 [AI 服务](../packs/ai-service/plugin.json)的真实清单。
 
+## 让任意插件调用模型
+
+AI 服务 1.5.0 起提供通用的单次文本生成。插件决定发哪些数据、让模型生成什么以及如何校验和使用结果。例如，表格插件可以生成公式，插件开发助手可以生成源码。增加新用途无需在 AI 服务或工作台登记场景。要生成文件，由调用方把返回的文本或结构化数据转换为相应格式。
+
+在调用方的 `frontend` 中声明可选依赖。保持其他功能在未安装 AI 服务时可用。
+
+```json
+{
+  "uses": { "ai": 1 },
+  "servicePermissions": { "ai": ["model.assistance"] }
+}
+```
+
+下面的示例在用户发起操作时读取模型设置，通过调用方自己的界面展示目标和待发送内容，再将结果作为草稿交给调用方。每次调用都生成新的请求 ID。
+
+```js
+async function generate(ctx, prompt, confirmSend, stopButton) {
+  const ai = await ctx.services.discover('ai', 1)
+  if (!ai) throw Error('请先启用 AI 服务。')
+  const {base, model} = await ai.call('assistance', {})
+  if (!model) throw Error('请先配置模型。')
+  if (!await confirmSend({base, model, prompt})) return
+  const id = crypto.randomUUID()
+  const stop = () => ai.call('cancelComplete', {id}).catch(() => ctx.notify('未确认停止'))
+  stopButton.addEventListener('click', stop, {once:true})
+  try {
+    const {text} = await ai.call('complete', {id, base, model, prompt}, {timeout:615000})
+    return text
+  } finally {
+    stopButton.removeEventListener('click', stop)
+  }
+}
+```
+
+- 服务接口主版本仍是 1。旧版服务也能被发现，请处理 `assistance` 调用失败并提示升级。该操作只返回已配置的地址和模型名。发送前服务再次核对两者，设置变化时需要重新确认。
+- `complete` 接收一条非空文本，UTF-8 上限 400 KiB，同时最多 4 个单次生成请求。请求不附带对话历史、技能或工具，不写入聊天记录。服务将正文发给所选模型。不要发送密钥或用户未选择的敏感内容。
+- `cancelComplete` 只取消指定 ID。停止等待接口响应不会自动停止模型请求。结构化结果由调用方解析、校验和展示，执行或写入前由用户决定。
+
 ## 选择入口与授权
 
 `runtimeService` 的 `provides` 只声明一个服务名和正整数主版本。`runtime` 用于宿主生命周期消息。入口二选一。
