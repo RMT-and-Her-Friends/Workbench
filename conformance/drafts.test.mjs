@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {randomUUID as uuid} from 'node:crypto'
 import {draftBook} from '../packs/chat/drafts.js'
-import {finishWrites} from '../ui/workbench-state.js'
+import {finishWrites} from '../packs/chat/drafts.js'
 
 function profile() {
   const data = new Map(), warnings = []
@@ -80,16 +80,12 @@ test('exit flushes the last keystroke and remains blocked while changes only exi
   book.edit(second,'未保存')
   book.edit(first,'')
   assert.deepEqual(load().list(),[])
-  let exits = 0
-  const close = () => finishWrites({flushDrafts:book.flush,flushMacros:async()=>true,macrosSaved:()=>true,
-    writes:new Map(),unsaved:new Set(),save:assert.fail,exit:()=>exits++})
+  const close = () => finishWrites({flushDrafts:book.flush,writes:new Map(),unsaved:new Set(),save:assert.fail})
   assert.equal(await close(),false)
-  assert.equal(exits,0)
   assert.equal(warnings.length,1)
   assert.deepEqual(book.list(),[second])
   storage.full = false
   book.edit(second,'最后一次输入')
   assert.equal(await close(),true)
-  assert.equal(exits,1)
   assert.deepEqual(load().list(),[second])
 })

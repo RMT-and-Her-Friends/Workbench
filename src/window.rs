@@ -49,32 +49,22 @@ pub(crate) fn webview(context: &mut WebContext) -> WebViewBuilder<'_> {
 // The frame bootstraps from embedded, public SDK assets only. Plugin bytes are
 // sent on the activation's private port after the opaque document has loaded.
 fn frame_document(workspace: bool) -> Vec<u8> {
-    let assets = if workspace {
-        serde_json::json!({
-            "html":include_str!("../sdk/workspace.html"),
-            "css":concat!(include_str!("../ui/styles/shell.css"),"\n",include_str!("../ui/styles/source-policy.css"),"\n",include_str!("../ui/styles/sidebars.css"),"\n",include_str!("../ui/styles/widgets.css"),"\n",include_str!("../ui/styles/journal.css")),
+    let assets =
+        if workspace {
+            serde_json::json!({
             "scripts":{
-        "sdk/core.js":include_str!("../sdk/core.js"),
-        "sdk/workspace.js":include_str!("../sdk/workspace.js"),
-        "sdk/entry.js":include_str!("../sdk/entry.js"),
-        "sdk/frame-api.js":include_str!("../sdk/frame-api.js"),
-        "ui/tool-definition.js":include_str!("../ui/tool-definition.js"),
-        "ui/tool-dependencies.js":include_str!("../ui/tool-dependencies.js"),
-        "ui/workbench-state.js":include_str!("../ui/workbench-state.js"),
-        "ui/contributions.js":include_str!("../ui/contributions.js"),
-        "ui/dom.js":include_str!("../ui/dom.js"),
-        "ui/controls.js":include_str!("../ui/controls.js"),
-        "ui/source-policy.js":include_str!("../ui/source-policy.js"),
-        "ui/views/sidebars.js":include_str!("../ui/views/sidebars.js"),
-        "ui/security.js":include_str!("../ui/security.js"),
-        "ui/session-view.js":include_str!("../ui/session-view.js"),
-        "ui/tools.js":include_str!("../ui/tools.js"),
-        "ui/commands.js":include_str!("../ui/commands.js")
+                "sdk/core.js":include_str!("../sdk/core.js"),
+                "sdk/workspace.js":include_str!("../sdk/workspace.js"),
+                "sdk/entry.js":include_str!("../sdk/entry.js"),
+                "sdk/frame-api.js":include_str!("../sdk/frame-api.js"),
+                "sdk/platform/contributions.js":include_str!("../sdk/platform/contributions.js"),
+                "sdk/platform/dom.js":include_str!("../sdk/platform/dom.js"),
+                "sdk/platform/commands.js":include_str!("../sdk/platform/commands.js")
             }
         }).to_string().replace('<',"\\u003c")
-    } else {
-        "null".into()
-    };
+        } else {
+            "null".into()
+        };
     format!("<!doctype html><html lang=zh-CN><meta charset=utf-8><body><script type=application/json id=assets>{assets}</script><script>{}</script>",include_str!("../sdk/isolated.js")).into_bytes()
 }
 
@@ -237,10 +227,6 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
     let mut review: Option<crate::review::Pending> = None;
     let mut review_serial = 0_u64;
     events.run(move |event, _target, flow| {
-        if let Some(active)=&review && matches!(&event, Event::WindowEvent{window_id,event:WindowEvent::CloseRequested,..} if *window_id==active.window.id()){
-            let _=proxy.send_event(host::Event::Reviewed(active.id,false));
-            return;
-        }
         let _keep_alive = (&window, &context, &lease);
         // A display surface must never close, resize or persist geometry for the main window.
         if matches!(&event,Event::WindowEvent{window_id,..} if *window_id!=window.id()) {
@@ -255,19 +241,33 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
             } | Event::UserEvent(host::Event::Window(_))
         );
         match event {
-            Event::UserEvent(host::Event::Review(raw,plan))=>{
-                if review.is_none() && closing.is_none(){
-                    review_serial+=1;
-                    if let Some(mut pending)=crate::review::Pending::open(_target,&proxy,review_serial,plan,&mut context){
-                        pending.raw=raw;
-                        review=Some(pending);
-                    }else{let _=proxy.send_event(host::Event::Reply(host::failure(&raw,"reviewUnavailable")));}
-                }else{let _=proxy.send_event(host::Event::Reply(host::failure(&raw,"stateBusy")));}
+            Event::UserEvent(host::Event::Review(raw, plan)) => {
+                if review.is_none() && closing.is_none() {
+                    review_serial += 1;
+                    match crate::review::Pending::open(&window, &proxy, review_serial, plan, raw) {
+                        Ok(pending) => review = Some(pending),
+                        Err(raw) => {
+                            let _ = proxy.send_event(host::Event::Reply(host::failure(
+                                &raw,
+                                "reviewUnavailable",
+                            )));
+                        }
+                    }
+                } else {
+                    let _ = proxy.send_event(host::Event::Reply(host::failure(&raw, "stateBusy")));
+                }
             }
-            Event::UserEvent(host::Event::Reviewed(id,approved))=>{
-                if review.as_ref().is_some_and(|v|v.id==id) && let Some(pending)=review.take()
-                    && let Some((tx,_))=&worker && let Some(reply)=task_inbox.reviewed(tx,&pending.raw,approved&&Instant::now()<pending.deadline){
-                    let _=proxy.send_event(host::Event::Reply(reply));
+            Event::UserEvent(host::Event::Reviewed(id, approved)) => {
+                if review.as_ref().is_some_and(|v| v.id == id)
+                    && let Some(pending) = review.take()
+                    && let Some((tx, _)) = &worker
+                    && let Some(reply) = task_inbox.reviewed(
+                        tx,
+                        &pending.raw,
+                        approved && Instant::now() < pending.deadline,
+                    )
+                {
+                    let _ = proxy.send_event(host::Event::Reply(reply));
                 }
             }
             Event::UserEvent(host::Event::CheckInterface) if closing.is_none() => {
@@ -418,10 +418,11 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
         {
             *flow = ControlFlow::WaitUntil(closing.map_or(next, |deadline| deadline.min(next)));
         }
-        if let Some(pending)=&review{
-            if Instant::now()>=pending.deadline{let _=proxy.send_event(host::Event::Reviewed(pending.id,false));}
-            else if !matches!(*flow,ControlFlow::WaitUntil(t) if t<=pending.deadline){
-                *flow=ControlFlow::WaitUntil(pending.deadline);
+        if let Some(pending) = &review {
+            if Instant::now() >= pending.deadline {
+                let _ = proxy.send_event(host::Event::Reviewed(pending.id, false));
+            } else if !matches!(*flow,ControlFlow::WaitUntil(t) if t<=pending.deadline) {
+                *flow = ControlFlow::WaitUntil(pending.deadline);
             }
         }
         if sync_frame && maximized != Some(window.is_maximized()) {

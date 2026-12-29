@@ -18,6 +18,7 @@ fn valid_permission(value: &Value) -> bool {
                 | "journal.write"
                 | "tools.catalog"
                 | "tools.remember"
+                | "service.environment"
                 | "model.environment"
         )
     )
@@ -111,6 +112,7 @@ pub(super) fn validate(spec: &Value) -> Result<&str, String> {
             }
         }
     }
+    crate::services::environment(spec)?;
     if let Some(contract) = spec.get("contract") {
         validate_contract(contract)?;
     }

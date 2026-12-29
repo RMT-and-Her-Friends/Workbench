@@ -94,11 +94,25 @@ pub(crate) fn serve(
         });
     // Keep history scans and exports off the host loop handling live approvals.
     let log_proxy = proxy.clone();
+    let log_registry = registry.clone();
     let reader = thread::Builder::new()
         .name("log-queries".into())
         .spawn(move || {
             for req in log_rx {
-                let result = crate::journal::handle(&req.method, &req.params);
+                let mut result = crate::journal::handle(&req.method, &req.params);
+                if matches!(
+                    req.method.as_str(),
+                    "journal.settings" | "journal.configure"
+                ) && let Ok(settings) = &mut result
+                {
+                    crate::journal::describe_sources(
+                        settings,
+                        log_registry
+                            .runtimes()
+                            .into_iter()
+                            .map(|provider| provider.id),
+                    );
+                }
                 reply(&log_proxy, &req.epoch, req.id, result);
             }
         });

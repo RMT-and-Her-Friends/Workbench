@@ -59,9 +59,6 @@ fn unpack(stage: &Path, bytes: &[u8], version: &str) -> Result<Vec<String>> {
         extensions.insert(format!("plugins/{name}/plugin.json"));
         extensions.insert(format!("plugins/{name}/bin/{name}.exe"));
     }
-    for file in ["plugin.json", "index.html", "shell.js"] {
-        extensions.insert(format!("plugins/rmt-workbench-ui/{file}"));
-    }
     let mut outputs = vec![];
     let mut budget = 768 * 1024 * 1024u64;
     fs::create_dir(stage)?;

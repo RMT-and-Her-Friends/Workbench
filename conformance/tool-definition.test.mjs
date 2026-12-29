@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {currentDefinition,offerDefinition,sameDefinition,savedDefinition} from '../ui/tool-definition.js'
+import {currentDefinition,offerDefinition,sameDefinition,savedDefinition} from '../packs/macro/tool-definition.js'
 import {reviewContext,planReview} from '../packs/macro/assist-plan.js'
 import {convertSteps} from '../packs/macro/legacy-steps.js'
 import {candidates,materialize} from '../packs/macro/organize-rules.js'

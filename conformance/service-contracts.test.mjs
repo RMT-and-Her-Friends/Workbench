@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {updateServiceContracts,serviceContract,canSubscribe,hasServiceContract} from '../ui/service-contracts.js'
+import {updateServiceContracts,serviceContract,canSubscribe,hasServiceContract} from '../sdk/platform/service-contracts.js'
 
 test('service rules follow the current unambiguous provider and its version',()=>{
   const catalog={enabled:true,runtimeService:{provides:{example:2},contract:{

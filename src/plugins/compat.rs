@@ -7,26 +7,21 @@ const CAPABILITIES: &[&str] = &[
     "mcp.tools",
     "mcp.errorEffect",
     "skills",
-    "macro.actions",
-    "macro.flows",
-    "macro.triggers",
-    #[cfg(windows)]
-    "macro.recording",
-    "macro.locators",
-    "macro.repair",
     "plugin.instances",
     "tasks.v1",
     "services.v1",
     "services.capabilities.v1",
+    "services.skills.v1",
+    "services.environment.v1",
     "process.v1",
     "sdk.workbench.v1",
     "sdk.workspace.v1",
     "sdk.workspace.v2",
+    "sdk.workspace.v3",
     "services.contracts.v1",
     #[cfg(windows)]
     "windows.overlay",
     "session.preview",
-    "macro.definition.v2",
     "ui.editors",
     "ui.contributions",
     "ui.pages",
@@ -37,8 +32,23 @@ const CAPABILITIES: &[&str] = &[
     "plugin.packages",
 ];
 
+// Compatibility for existing manifests is independent of service discovery.
+// Runtime availability is always checked through the enabled service catalog.
+fn capabilities() -> &'static [&'static str] {
+    static NAMES: std::sync::OnceLock<Vec<&str>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        let mut names = CAPABILITIES.to_vec();
+        let legacy: Vec<&str> = serde_json::from_str(include_str!(concat!(
+            env!("OUT_DIR"),
+            "/legacy-capabilities.json"
+        )))
+        .unwrap();
+        names.extend(legacy);
+        names
+    })
+}
 pub(crate) fn host_info() -> Value {
-    json!({"version":VERSION,"capabilities":CAPABILITIES})
+    json!({"version":VERSION,"capabilities":capabilities()})
 }
 
 pub(super) fn check(value: &Value) -> Result<(), String> {
@@ -58,14 +68,14 @@ pub(super) fn check(value: &Value) -> Result<(), String> {
             return Err(format!("插件要求工作台版本 {expected}，当前为 {VERSION}。"));
         }
     }
-    if let Some(capabilities) = requires.get("capabilities") {
+    if let Some(required) = requires.get("capabilities") {
         const INVALID: &str = "requires.capabilities 必须是能力名称数组。";
-        for item in capabilities.as_array().ok_or(INVALID)? {
+        for item in required.as_array().ok_or(INVALID)? {
             let name = item
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
                 .ok_or(INVALID)?;
-            if !CAPABILITIES.contains(&name) {
+            if !capabilities().contains(&name) {
                 return Err(format!("当前工作台不支持插件所需的能力「{name:.80}」。"));
             }
         }
@@ -87,7 +97,7 @@ mod tests {
     fn published_capabilities_and_cargo_ranges_match_the_loader() {
         let info = host_info();
         assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(CAPABILITIES.contains(&"macro.recording"), cfg!(windows));
+        assert_eq!(capabilities().contains(&"macro.recording"), cfg!(windows));
         check(&json!({})).unwrap();
         check(&json!({"runtime":{"node":">=22"}})).unwrap();
         check(&json!({"host":format!(">={VERSION}, <9999.0.0"),
@@ -201,8 +211,7 @@ mod tests {
         let restored = load(None).unwrap();
         assert!(!restored.plugins[1].enabled);
         assert_eq!(restored.skills().count(), 0);
-        let mut messages = [json!({"content":"/demo:test"})];
-        assert!(restored.expand_skill(&mut messages).is_err());
+        assert!(restored.skill("/demo:test").is_err());
         assert!(load(change(plugin.stamp.clone())).is_err());
         assert_eq!(fs::read_to_string(&prefs).unwrap(), saved);
 
@@ -216,7 +225,7 @@ mod tests {
             load(change(plugin.stamp.clone())).unwrap().skills().count(),
             1
         );
-        load(None).unwrap().expand_skill(&mut messages).unwrap();
+        load(None).unwrap().skill("/demo:test").unwrap();
         fs::remove_dir_all(home).unwrap();
     }
 }

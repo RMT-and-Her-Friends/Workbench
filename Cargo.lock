@@ -1469,6 +1469,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags",
+ "block2",
  "objc2",
  "objc2-core-foundation",
  "objc2-foundation",
@@ -2266,10 +2267,11 @@ dependencies = [
 
 [[package]]
 name = "rmt-workbench"
-version = "0.9.5"
+version = "0.9.7"
 dependencies = [
  "aws-lc-rs",
  "base64",
+ "block2",
  "dirs",
  "dunce",
  "flate2",

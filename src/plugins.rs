@@ -871,22 +871,11 @@ impl Catalog {
             .flat_map(|p| p.skills.iter())
     }
 
-    pub fn expand_skill(&self, messages: &mut [Value]) -> Result<(), String> {
-        let Some(last) = messages.last_mut() else {
-            return Ok(());
-        };
-        let text = last["content"].as_str().unwrap_or_default().trim_start();
-        let cmd = text.split_whitespace().next().unwrap_or_default();
-        if !cmd.starts_with('/') || !cmd.contains(':') || cmd[1..].contains(['/', '\\']) {
-            return Ok(());
-        }
-        let skill = self
-            .skills()
-            .find(|s| s.command == cmd && s.info.manual)
-            .ok_or("该技能未启用或不允许手动调用。")?;
-        let body = skill.instructions()?;
-        last["content"] = Value::String(format!("用户指定技能 {cmd}\n{body}\n\n用户请求\n{text}"));
-        Ok(())
+    pub fn skill(&self, command: &str) -> Result<String, String> {
+        self.skills()
+            .find(|s| s.command == command && s.info.manual)
+            .ok_or("该技能未启用或不允许手动调用。")?
+            .instructions()
     }
 }
 

@@ -59,8 +59,15 @@
       <label class="side-search" data-icon="search">
         <input type="search" data-role="chat-tool-search" placeholder="搜索对话工具" aria-label="搜索对话工具" autocomplete="off">
       </label>
-      <div class="side-results" id="chat-tool-list"></div>
+      <div class="side-results" id="chat-tool-list" data-tool-controls></div>
       <button data-role="side-tool-manage" data-icon="tools">管理工具与权限</button>
+    </div>
+</template>
+<template data-view="tool-actions">
+    <div class="tool-selection" data-tool-controls>
+      <span data-role="tool-count" role="status"></span>
+      <button data-role="tool-select-all" title="仅全选当前可用的预装工具，技能和外部工具需手动勾选">全选预装</button>
+      <button data-role="tool-clear">清空</button>
     </div>
 </template>
 <template data-view="dialogs">

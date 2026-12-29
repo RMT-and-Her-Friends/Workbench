@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
+import { createInterface } from 'node:readline'
 import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, rename, writeFile } from 'node:fs/promises'
 import path from 'node:path'
@@ -243,32 +244,70 @@ function startProcess({ home, port, args = [], executable=exe }) {
   return { child, logs, port, home, exit }
 }
 
-// Drive the isolated host review window only in an explicitly requested
-// distribution-test fixture. Production binaries and ordinary launches never
-// opt in. Every decision goes through the same window as a manual review.
-async function fixtureReviews(run){
-  const seen=new Set()
-  while(run.child.exitCode===null&&!run.child.killed){
-    await sleep(125)
-    for(const target of await getTargets(run.port)){
-      if(target.url!=='http://review.localhost/index.html'||seen.has(target.id))continue
-      let panel
+// Only the explicitly requested distribution-test process with a disposable
+// profile. Invoke its native button directly, never send global input.
+function fixtureReviews(run){
+  if(!run.child.pid)return
+  const script=`
+    $ErrorActionPreference='Stop'
+    [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+    Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+    $owner=[Diagnostics.Process]::GetProcessById([int]$env:RMT_TEST_PID)
+    $null=$owner.Handle
+    $element=[Windows.Automation.AutomationElement]
+    $children=[Windows.Automation.TreeScope]::Children
+    $root=$element::RootElement
+    $filter=[Windows.Automation.AndCondition]::new(
+      [Windows.Automation.PropertyCondition]::new($element::ProcessIdProperty,$owner.Id),
+      [Windows.Automation.PropertyCondition]::new($element::ClassNameProperty,'#32770'))
+    # Hidden/remote desktops may expose MessageBox controls as generic panes.
+    $label=[Windows.Automation.PropertyCondition]::new($element::AutomationIdProperty,'65535')
+    Add-Type -Namespace RmtTest -Name ReviewDialog -MemberDefinition @'
+      [System.Runtime.InteropServices.DllImport("user32.dll")]
+      public static extern IntPtr GetDlgItem(IntPtr parent, int id);
+      [System.Runtime.InteropServices.DllImport("user32.dll")]
+      public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+      [System.Runtime.InteropServices.DllImport("user32.dll")]
+      public static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
+'@
+    $kinds=@{'若梦兔 · 启用插件'='enable';'若梦兔 · 保存授权'='policy';'若梦兔 · 信任并导入'='import';'若梦兔 · 确认信任'='permission';'若梦兔 · 工具授权'='decision'}
+    while(!$owner.HasExited){
+      Start-Sleep -Milliseconds 100
       try{
-        panel=await Cdp.open(target.webSocketDebuggerUrl)
-        const kind=await panel.eval("document.documentElement.dataset.kind")
-        if(!['enable','policy','import','permission','decision'].includes(kind))continue
-        const text=await panel.eval("document.querySelector('p')?.textContent")
-        if(!text)continue
-        const allow=kind!=='enable'||/插件　(?:rmt-[\w-]+|example-service|example-client|example-automation|example-model|example-chat|example-editor|alternative-workspace|build-test|task-demo|file-events|text-utils)\n/.test(text)
-        const deny=run.denyReview===kind
-        if(deny)delete run.denyReview
-        run.reviews.push({kind,text})
-        seen.add(target.id)
-        const action=!deny&&allow?'approve':'deny'
-        await panel.eval("document.querySelector('#"+action+"').click();true")
-      }catch{}finally{panel?.close()}
-    }
-  }
+        $dialog=$root.FindFirst($children,$filter)
+        if(!$dialog){continue}
+        $kind=$kinds[$dialog.Current.Name]
+        if(!$kind){continue}
+        $text=($dialog.FindAll($children,$label) | ForEach-Object {$_.Current.Name}) -join [Environment]::NewLine
+        if(!$text){continue}
+        [Console]::WriteLine((ConvertTo-Json -Compress -InputObject @{kind=$kind;text=$text}))
+        $action=[Console]::ReadLine()
+        if(!$action -or $owner.HasExited){break}
+        $id=if($action -eq 'approve'){'1'}else{'2'}
+        $handle=[IntPtr]$dialog.Current.NativeWindowHandle
+        $button=[RmtTest.ReviewDialog]::GetDlgItem($handle,[int]$id)
+        [uint32]$ownerId=0
+        $null=[RmtTest.ReviewDialog]::GetWindowThreadProcessId($button,[ref]$ownerId)
+        if($button -ne [IntPtr]::Zero -and !$owner.HasExited -and $ownerId -eq $owner.Id){
+          $null=[RmtTest.ReviewDialog]::PostMessage($button,0x00F5,[IntPtr]::Zero,[IntPtr]::Zero)
+        }
+      }catch [Windows.Automation.ElementNotAvailableException]{}
+    }`
+  const driver=spawn('powershell.exe',['-NoProfile','-NonInteractive','-Command',script],
+    {windowsHide:true,env:{...process.env,RMT_TEST_PID:String(run.child.pid)}})
+  run.exit.then(()=>driver.kill())
+  driver.stderr.on('data',chunk=>{run.logs.stderr+=chunk})
+  driver.stdin.on('error',error=>{if(!driver.killed)run.logs.stderr+=error.message})
+  createInterface({input:driver.stdout}).on('line',line=>{
+    if(run.child.exitCode!==null||run.child.killed)return
+    const data=JSON.parse(line)
+    const kind=data.kind,text=data.text.replaceAll('\r\n','\n')
+    const allow=kind!=='enable'||/插件　(?:rmt-[\w-]+|example-service|example-client|example-automation|example-model|example-chat|example-editor|plain-editor|alternative-workspace|build-test|task-demo|file-events|text-utils)\n/.test(text)
+    const deny=run.denyReview===kind
+    if(deny)delete run.denyReview
+    run.reviews.push({kind,text})
+    driver.stdin.write(!deny&&allow?'approve\n':'deny\n')
+  })
 }
 async function launch({ home, port, readyTimeout = 20000, executable=exe, recovery=false, readySelector }) {
   await mkdir(home, { recursive: true })

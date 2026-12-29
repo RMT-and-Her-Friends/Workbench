@@ -13,11 +13,18 @@ use std::{
 pub mod host;
 pub mod mcp;
 pub mod shortcuts;
-pub mod plugins {
-    use serde::Deserialize;
-    use sha2::{Digest, Sha256};
-    use std::{collections::BTreeMap, sync::LazyLock};
-    include!("../../src/builtin_policy.rs");
+pub mod trace;
+#[path = "domain.rs"]
+mod wire;
+pub mod domain {
+    pub use super::wire::*;
+    pub(super) static SESSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    pub fn window_session() -> Result<&'static str, String> {
+        SESSION
+            .get()
+            .and_then(|s| s.as_deref())
+            .ok_or_else(|| "服务未获窗口会话授权。".into())
+    }
 }
 pub mod journal {
     use super::*;
@@ -26,7 +33,7 @@ pub mod journal {
     }
     pub fn record(source: &str, level: &str, trace: &str, message: &str, detail: Value) {
         emit(
-            json!({"op":"log","source":source,"level":level,"trace":trace,"message":message,"detail":detail,"scope":crate::trace::macro_id()}),
+            json!({"op":"log","source":source,"level":level,"trace":trace,"message":message,"detail":detail,"scope":trace::scope()}),
         );
     }
 }
@@ -41,12 +48,12 @@ pub fn emit(data: Value) -> bool {
     let mut out = io::stdout().lock();
     writeln!(out, "{data}").and_then(|_| out.flush()).is_ok()
 }
-fn rpc(mut data: Value, dispatch: Option<&crate::domain::Dispatch>) -> Result<Value, String> {
+fn rpc(mut data: Value, dispatch: Option<&domain::Dispatch>) -> Result<Value, String> {
     let id = next();
     let (tx, rx) = mpsc::channel();
     data["rpc"] = id.into();
-    data["trace"] = crate::trace::current().into();
-    data["scope"] = crate::trace::macro_id().into();
+    data["trace"] = trace::current().into();
+    data["scope"] = trace::scope().into();
     {
         let mut pending = PENDING.lock().unwrap();
         if CLOSED.load(Ordering::Acquire) {
@@ -66,7 +73,7 @@ fn rpc(mut data: Value, dispatch: Option<&crate::domain::Dispatch>) -> Result<Va
                 Ok(v) if v["check"] == true => {
                     let r = dispatch
                         .and_then(|d| d.before_click.map(|f| f(d.cancelled)))
-                        .unwrap_or(Err(crate::domain::CallError::Changed));
+                        .unwrap_or(Err(domain::CallError::Changed));
                     emit(json!({"op":"checked","rpc":id,"result":r}));
                 }
                 Ok(mut v) => {
@@ -124,7 +131,7 @@ fn handshake(name: &str, version: u64, needs_root: bool) -> Result<ServiceContex
     if needs_root && ctx.root.is_none() {
         return Err("服务需要声明 data.root".into());
     }
-    let _ = crate::domain::SESSION.set(ctx.window.clone());
+    let _ = domain::SESSION.set(ctx.window.clone());
     if !emit(json!({"op":"ready","api":1,"service":name})) {
         return Err("平台已断开".into());
     }

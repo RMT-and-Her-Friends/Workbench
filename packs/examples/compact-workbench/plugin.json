@@ -1,0 +1,23 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "compact-workbench",
+  "displayName": "精简工作台",
+  "version": "1.0.0",
+  "extensions": {
+    "local.rmt.workbench": {
+      "requires": {
+        "host": ">=0.9.7, <1.0.0",
+        "capabilities": [
+          "sdk.workbench.v1"
+        ]
+      },
+      "workbench": {
+        "api": 3,
+        "entry": "index.html",
+        "modules": [
+          "main.js"
+        ]
+      }
+    }
+  }
+}

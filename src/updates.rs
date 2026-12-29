@@ -28,10 +28,11 @@ fn check_handshake(api: u32, method: &str, params: &Value) -> Result<(), String>
         "sdk.workbench.v1",
         "sdk.workspace.v1",
         "sdk.workspace.v2",
+        "sdk.workspace.v3",
         "tools.sourcePolicy",
     ];
     if method != "updates.handshake" || api != frontend::UI_API || params["api"] != api {
-        return Err("界面和宿主的接口版本不一致，请恢复内置界面。".into());
+        return Err("界面和宿主的接口版本不一致，请恢复默认工作台。".into());
     }
     let required = params["requires"].as_array().ok_or(INVALID)?;
     if !required.iter().any(|s| s == "tools.sourcePolicy")
@@ -49,17 +50,17 @@ pub(crate) struct Interface {
     page: Frontend,
     pub(crate) modules: std::sync::Weak<crate::mcp::Registry>,
     pub(crate) confirmed: bool,
-    rescued: bool,
 }
 impl Interface {
     pub(crate) fn open(root: &Path, builtin: bool) -> Self {
         let page = frontend::load(root, builtin);
-        let confirmed = page.status()["builtin"] == true;
+        // Even the shipped workbench is now an independent plugin. Only
+        // the embedded recovery page is exempt from the startup handshake.
+        let confirmed = page.recovery();
         Self {
             page,
             modules: Default::default(),
             confirmed,
-            rescued: false,
         }
     }
     pub(crate) fn fallback(&mut self, root: &Path) {
@@ -67,8 +68,7 @@ impl Interface {
             return;
         }
         let _ = self.page.failed(root);
-        self.page = frontend::load(root, true);
-        self.rescued = true;
+        self.page.rescue();
         self.confirmed = true;
     }
     pub(crate) fn asset(&self, path: &str) -> Option<std::borrow::Cow<'static, [u8]>> {
@@ -78,14 +78,12 @@ impl Interface {
         self.page.asset(path)
     }
     fn status(&self) -> Value {
-        let mut state = self.page.status();
-        if self.rescued {
-            state["warning"] =
-                json!("新版界面未能按时启动，已切回内置界面。请检查更新包或恢复内置版本。");
-        }
-        state
+        self.page.status()
     }
     fn ready(&mut self, root: &Path) -> Result<Value, String> {
+        if self.page.recovery() {
+            return Err("恢复界面无法确认工作台已启动。".into());
+        }
         if !self.confirmed {
             self.page.ready(root)?;
             self.confirmed = true;
@@ -108,7 +106,7 @@ impl Upload {
     fn begin(epoch: &str, params: &Value) -> Result<Self, String> {
         let kind = params["kind"].as_str().ok_or(INVALID)?;
         let max = match kind {
-            "frontend" => 16 * 1024 * 1024,
+            "frontend" => frontend::release::MAX_UI,
             "plugin" => MAX_PACKAGE,
             _ => return Err(INVALID.into()),
         };
@@ -147,7 +145,7 @@ impl Upload {
     }
 
     fn plugin(&self) -> Result<(&[u8], bool), String> {
-        if self.bytes.starts_with(b"RMTPLUGIN1\n") {
+        if self.bytes.starts_with(frontend::release::PLUGIN) {
             Ok((frontend::plugin_payload(&self.bytes)?, true))
         } else if self.bytes.starts_with(b"PK\x03\x04") {
             Ok((&self.bytes, false))
@@ -246,10 +244,21 @@ impl Service {
                     frontend::inspect(&self.home, &upload.bytes)?
                 } else {
                     let (bytes, signed) = upload.plugin()?;
-                    self.registry.inspect_plugin(bytes, signed)?
+                    if frontend::release::is_workbench(bytes)? {
+                        frontend::inspect(&self.home, &upload.bytes)?
+                    } else {
+                        self.registry.inspect_plugin(bytes, signed)?
+                    }
                 };
                 if let Some(item) = &upload.online {
-                    if info["version"] != item.version {
+                    if info["version"] != item.version
+                        || (info["kind"] == "frontend") != (item.kind == "frontend")
+                        || (item.kind == "frontend"
+                            && (info["signed"] != true
+                                || info["name"]
+                                    .as_str()
+                                    .is_some_and(|name| name != "rmt-workbench-ui")))
+                    {
                         return Err(INVALID.into());
                     }
                     if upload.kind == "plugin" {
@@ -275,7 +284,7 @@ impl Service {
             "updates.install" => {
                 let upload = self.upload.take().ok_or(EXPIRED)?;
                 let info = upload.preview.as_ref().ok_or(EXPIRED)?;
-                if upload.kind == "frontend" {
+                if info["kind"] == "frontend" {
                     return frontend::install(&self.home, &upload.bytes, info);
                 }
                 let (bytes, signed) = upload.plugin()?;

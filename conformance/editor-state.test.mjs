@@ -5,8 +5,8 @@ import {editorState,triggerGate} from '../packs/macro/editor-state.js'
 
 // Exercise the real serialization, timeout, disconnect and late-reply paths.
 globalThis.window=new EventTarget()
-const {request:send}=await import('../ui/protocol.js')
-const {updateServiceContracts}=await import('../ui/service-contracts.js')
+const {request:send}=await import('../sdk/platform/protocol.js')
+const {updateServiceContracts}=await import('../sdk/platform/service-contracts.js')
 const {readFileSync}=await import('node:fs')
 const {runtimeService}=JSON.parse(readFileSync(new URL('../packs/macro-service/plugin.json',import.meta.url))).extensions['local.rmt.workbench']
 updateServiceContracts([{enabled:true,runtimeService}])

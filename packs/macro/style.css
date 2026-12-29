@@ -1,3 +1,4 @@
+.nav-heading :is([data-role=macro-folder],[data-role=macro-import],[data-role=macro-export-all],[data-role=macro-versions]) {height:30px;width:27px;padding:0;justify-content:center;color:var(--muted)}
 .home-automation {display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 17px 21px; margin-bottom: 16px; border-radius: 20px; border: 1px solid #8bdbbf35; background: #8bdbbf0a}
 .home-automation>div:first-child {flex: 1 1 248px}
 .home-actions {display:flex;gap:9px}

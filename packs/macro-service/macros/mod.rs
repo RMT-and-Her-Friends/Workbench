@@ -466,7 +466,7 @@ impl Manager {
                 "error",
                 id.as_str().unwrap_or_default(),
                 "宏未能启动",
-                json!({"macroId":owner,"triggerId":event["triggerId"]}),
+                json!({"itemId":owner,"triggerId":event["triggerId"]}),
             );
             event["error"] = json!(error);
             (native.emit)("macro.triggerError", event);

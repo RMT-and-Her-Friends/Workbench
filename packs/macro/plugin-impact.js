@@ -1,6 +1,6 @@
 import {stepTools,walkSteps} from './action-links.js'
 import {definitionMigration} from './definition-migration.js'
-import {toolIdentity} from '../../sdk/core.js'
+import {toolIdentity} from './tool-definition.js'
 
 // A trigger belongs to its own macro. A caller inherits the child's actions,
 // never its schedule. Disabled steps are still saved references.

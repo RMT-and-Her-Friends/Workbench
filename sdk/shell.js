@@ -6,10 +6,10 @@ import {createCommands} from './platform/commands.js'
 import {taskService} from './platform/task-runtime.js'
 import {initPlugins,publishCatalog} from './platform/plugin-runtime.js'
 
-export async function startWorkbench({notify,slots={},navigation,collapse=()=>{},journal,workspaces=new Map(),isClosing=()=>false}){
+export async function startWorkbench({notify,slots={},mountWorkspace,openManager,navigation,collapse=()=>{},journal,workspaces=new Map(),isClosing=()=>false}){
   if(typeof notify!=='function')throw Error('需要通知入口')
   const commands=createCommands()
-  const plugins=initPlugins(taskService,notify,()=>crypto.randomUUID(),{slots,navigation,workspaces,commands,journal,collapse,isClosing})
+  const plugins=initPlugins(taskService,notify,()=>crypto.randomUUID(),{slots,mountWorkspace,openManager,navigation,workspaces,commands,journal,collapse,isClosing})
   const info=await request('updates.handshake',{api:3,requires:['sdk.workbench.v1','tools.sourcePolicy','tasks.v1']})
   if(info.warning)notify(info.warning)
   const catalog=await request('tools.catalog')

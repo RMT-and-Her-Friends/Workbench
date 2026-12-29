@@ -1,5 +1,5 @@
 import {stepTools,walkSteps} from './action-links.js'
-import {bindingIssue,toolIdentity as identity} from '../../sdk/core.js'
+import {bindingIssue,toolIdentity as identity} from './tool-definition.js'
 
 // A package reference is only meaningful in an image slot. A matching string
 // in notes, scripts, variable values or arbitrary nested JSON stays literal.

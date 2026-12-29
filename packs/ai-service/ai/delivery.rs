@@ -42,6 +42,25 @@ struct Turn {
 fn steps(m: &Value) -> &[Value] {
     m["steps"].as_array().map_or(&[], Vec::as_slice)
 }
+// Resolve only the requested command through the catalog. History, user
+// input and prompt construction never need to leave this service.
+fn expand_skill(
+    messages: &mut [Value],
+    lookup: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<(), String> {
+    let Some(last) = messages.last_mut() else {
+        return Ok(());
+    };
+    let text = last["content"].as_str().unwrap_or_default().trim_start();
+    let cmd = text.split_whitespace().next().unwrap_or_default();
+    if !cmd.starts_with('/') || !cmd.contains(':') || cmd[1..].contains(['/', '\\']) {
+        return Ok(());
+    }
+    let body = lookup(cmd)?;
+    last["content"] = Value::String(format!("用户指定技能 {cmd}\n{body}\n\n用户请求\n{text}"));
+    Ok(())
+}
+
 fn summary(messages: &[Value]) -> Result<String, String> {
     let last = messages.last().ok_or(STALE)?;
     let question = messages
@@ -180,7 +199,7 @@ impl Candidate {
         let mut list = history(messages, &turn.kind, &turn.content)?;
         let count = list.len() - usize::from(turn.kind == Kind::Ask);
         let changed = count > 0 && bound.as_ref() != Some(&recipient);
-        registry.expand_skill(&mut list)?;
+        expand_skill(&mut list, |command| registry.skill(command))?;
         let entries = if turn.tools.is_empty() {
             vec![]
         } else {
@@ -459,6 +478,31 @@ impl Delivery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skill_lookup_only_receives_the_command_and_the_prompt_is_built_here() {
+        let mut history = [
+            json!({"content":"old"}),
+            json!({"content":"  /demo:manual question"}),
+        ];
+        expand_skill(&mut history, |key| {
+            assert_eq!(key, "/demo:manual");
+            Ok("body".into())
+        })
+        .unwrap();
+        assert_eq!(history[0]["content"], "old");
+        assert_eq!(
+            history[1]["content"],
+            "用户指定技能 /demo:manual\nbody\n\n用户请求\n/demo:manual question"
+        );
+        expand_skill(&mut history, |_| {
+            panic!("ordinary text must not trigger an RPC")
+        })
+        .unwrap();
+        let mut denied = [json!({"content":"/demo:blocked"})];
+        assert!(expand_skill(&mut denied, |_| Err("denied".into())).is_err());
+        assert_eq!(denied[0]["content"], "/demo:blocked");
+    }
 
     #[test]
     fn only_the_transient_preview_handle_may_change_between_prepare_and_send() {

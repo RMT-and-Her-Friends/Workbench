@@ -1,5 +1,5 @@
 import {windowIssue} from './window.js'
-import {currentDefinition,savedDefinition} from '../../sdk/core.js'
+import {currentDefinition,savedDefinition} from './tool-definition.js'
 
 // Match recorder/track.rs. Each axis is measured from the press point.
 const DRAG_THRESHOLD_PX=4

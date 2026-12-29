@@ -1,0 +1,4 @@
+{
+  "all": ["macro.actions", "macro.flows", "macro.triggers", "macro.locators", "macro.repair", "macro.definition.v2"],
+  "windows": ["macro.recording"]
+}

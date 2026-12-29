@@ -1,6 +1,7 @@
 import {h,icon} from '../../sdk/core.js'
 import {request} from './bridge.js'
-import {notify,detail,sessionButton,catalog} from '../../sdk/workspace.js'
+import {notify,detail,sessionButton} from '../../sdk/workspace.js'
+import {catalog} from './tools.js'
 const labels = {
   queued:'排队中', approval:'等待确认', running:'执行中', success:'已完成',
   denied:'已拒绝', error:'失败', stopped:'已停止',

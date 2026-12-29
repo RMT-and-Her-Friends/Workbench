@@ -1,4 +1,5 @@
-import {h,icon,currentDefinition,savedDefinition} from '../../sdk/core.js'
+import {h,icon} from '../../sdk/core.js'
+import {currentDefinition,savedDefinition} from './tool-definition.js'
 import {windowFields,windowIssue,windowLabel} from './window.js'
 import {controlPathIssue,controlPathLabel,defaults,fields,parseLiteral,scaleIssue,validateArgs} from './fields.js'
 

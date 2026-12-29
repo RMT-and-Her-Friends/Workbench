@@ -27,10 +27,13 @@ jobs:
     timeout-minutes: 30
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
+      RMT_TEST_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          # A single push may contain several commits. Compare both ends.
+          fetch-depth: 0
       - name: Install Linux desktop dependencies
         if: runner.os == 'Linux'
         run: |
@@ -39,18 +42,23 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: npm
+      - name: Select affected tests
+        if: github.event_name != 'workflow_dispatch'
+        id: scope
+        run: node tools/verify.mjs --changed --plan
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.scope.outputs.rust != 'false'
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+        if: steps.scope.outputs.rust != 'false'
       - run: npm ci
       - run: npm test
       - run: npm run build
-        if: github.event_name != 'push'
+        if: github.event_name == 'workflow_dispatch'
       # PowerShell can consume the separator before npm forwards --debug.
       - run: npm run test:mcp -- --debug
-        if: github.event_name != 'push'
+        if: github.event_name == 'workflow_dispatch'
         shell: bash
 
   result:

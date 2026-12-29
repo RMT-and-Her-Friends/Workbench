@@ -145,12 +145,23 @@ fn settings_persist_and_level_overrides_apply_immediately() {
         store.handle("journal.settings", &Value::Null).unwrap(),
         json!({"level":"info","sources":{},"days":7,"maxMB":20})
     );
+    let mut info = json!(store.settings);
+    describe_sources(
+        &mut info,
+        ["timer".to_owned(), "app".to_owned()].into_iter(),
+    );
+    assert_eq!(
+        info["availableSources"],
+        json!(["app", "mcp", "plugin", "timer"])
+    );
+    assert_eq!(service_source("app"), "plugin");
+    assert_eq!(service_source("timer"), "timer");
     assert!(!accepts(&store.state, "macro", "debug"));
     for patch in [
         json!({"level":"trace"}),
         json!({"days":0}),
         json!({"maxMB":513}),
-        json!({"sources":{"other":"debug"}}),
+        json!({"sources":{"bad/source":"debug"}}),
     ] {
         assert!(store.handle("journal.configure", &patch).is_err());
     }
@@ -187,6 +198,13 @@ fn pages_cross_cache_boundary_and_restart_without_repeats_and_export_ignores_cur
     let mut params = json!({"limit":500,"source":"macro","trace":"task-1","q":"ACtiOn"});
     let page = store.query(&params, false).unwrap();
     assert_eq!(page["items"][0]["detail"]["nodeId"], 519);
+    assert_eq!(page["items"][0]["detail"]["itemId"], "m1");
+    assert!(page["items"][0]["detail"].get("macroId").is_none());
+    assert!(
+        Filter::new(&json!({"itemId":"m1"}))
+            .unwrap()
+            .matches(&event(1))
+    );
     assert_eq!(page["more"], true);
     params["before"] = page["items"][499]["id"].clone();
     let last = store.query(&params, false).unwrap();

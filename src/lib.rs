@@ -29,54 +29,39 @@ pub mod config {
 }
 
 pub mod shell {
+    // Use one canonical module URL. Older workbenches may still import
+    // ./protocol.js, but their calls must share the SDK's single IPC client.
     pub fn asset(path: &str) -> Option<&'static [u8]> {
-        if let Some(file) = path.strip_prefix("/sdk/platform/")
-            && (file.ends_with(".js") || file.ends_with(".css"))
-        {
-            return asset(&format!("/ui/{file}"));
+        macro_rules! platform {
+            ($($file:literal),+ $(,)?) => {
+                match path {
+                    $(
+                        concat!("/sdk/platform/", $file) => Some(include_bytes!(concat!("../sdk/platform/", $file))),
+                        concat!("/ui/", $file) => Some(concat!("export * from '/sdk/platform/", $file, "'").as_bytes()),
+                    )+
+                    _ => None,
+                }
+            };
         }
         match path {
             "/sdk/shell.js" => Some(include_bytes!("../sdk/shell.js")),
             "/sdk/core.js" => Some(include_bytes!("../sdk/core.js")),
             "/sdk/workspace.js" => Some(include_bytes!("../sdk/workspace.js")),
-            "/ui/commands.js" => Some(include_bytes!("../ui/commands.js")),
-            "/ui/contributions.js" => Some(include_bytes!("../ui/contributions.js")),
-            "/ui/controls.js" => Some(include_bytes!("../ui/controls.js")),
-            "/ui/dom.js" => Some(include_bytes!("../ui/dom.js")),
             "/ui/index.html" => Some(include_bytes!("recovery/index.html")),
-            "/ui/journal.js" => Some(include_bytes!("../ui/journal.js")),
-            "/ui/isolated.js" => Some(include_bytes!("../ui/isolated.js")),
-            "/ui/plugin-runtime.js" => Some(include_bytes!("../ui/plugin-runtime.js")),
-            "/ui/protocol.js" => Some(include_bytes!("../ui/protocol.js")),
-            "/ui/service-contracts.js" => Some(include_bytes!("../ui/service-contracts.js")),
-            "/ui/security.js" => Some(include_bytes!("../ui/security.js")),
-            "/ui/session-view.js" => Some(include_bytes!("../ui/session-view.js")),
             "/ui/recovery.js" => Some(include_bytes!("recovery/recovery.js")),
-            "/ui/source-policy.js" => Some(include_bytes!("../ui/source-policy.js")),
-            "/ui/styles/extensions.css" => Some(include_bytes!("../ui/styles/extensions.css")),
-            "/ui/styles/journal.css" => Some(include_bytes!("../ui/styles/journal.css")),
-            "/ui/styles/shell.css" => Some(include_bytes!("../ui/styles/shell.css")),
-            "/ui/styles/sidebars.css" => Some(include_bytes!("../ui/styles/sidebars.css")),
-            "/ui/styles/source-policy.css" => {
-                Some(include_bytes!("../ui/styles/source-policy.css"))
-            }
-            "/ui/styles/updates.css" => Some(include_bytes!("../ui/styles/updates.css")),
-            "/ui/styles/widgets.css" => Some(include_bytes!("../ui/styles/widgets.css")),
-            "/ui/styles/window.css" => Some(include_bytes!("../ui/styles/window.css")),
-            "/ui/task-runtime.js" => Some(include_bytes!("../ui/task-runtime.js")),
-            "/ui/task-service.js" => Some(include_bytes!("../ui/task-service.js")),
-            "/ui/tool-definition.js" => Some(include_bytes!("../ui/tool-definition.js")),
-            "/ui/tool-dependencies.js" => Some(include_bytes!("../ui/tool-dependencies.js")),
-            "/ui/tools.js" => Some(include_bytes!("../ui/tools.js")),
-            "/ui/updates.js" => Some(include_bytes!("../ui/updates.js")),
-            "/ui/views/extensions.js" => Some(include_bytes!("../ui/views/extensions.js")),
-            "/ui/views/sidebars.js" => Some(include_bytes!("../ui/views/sidebars.js")),
-            "/ui/views/view-actions.js" => Some(include_bytes!("../ui/views/view-actions.js")),
-            "/ui/views/widgets.js" => Some(include_bytes!("../ui/views/widgets.js")),
-            "/ui/views/window.js" => Some(include_bytes!("../ui/views/window.js")),
-            "/ui/workbench-sdk.js" => Some(include_bytes!("../ui/workbench-sdk.js")),
-            "/ui/workbench-state.js" => Some(include_bytes!("../ui/workbench-state.js")),
-            _ => None,
+            _ => platform!(
+                "commands.js",
+                "contributions.js",
+                "dom.js",
+                "isolated.js",
+                "plugin-runtime.js",
+                "protocol.js",
+                "service-contracts.js",
+                "task-runtime.js",
+                "task-service.js",
+                "workbench-sdk.js",
+                "workbench-state.js",
+            ),
         }
     }
 }

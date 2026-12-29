@@ -4,12 +4,7 @@
 use crate::host::{self, Request};
 use serde_json::Value;
 use std::time::{Duration, Instant};
-use tao::{
-    dpi::LogicalSize,
-    event_loop::EventLoopWindowTarget,
-    window::{Window, WindowBuilder},
-};
-use wry::{NewWindowResponse, WebView};
+use tao::window::Window;
 #[derive(Debug)]
 pub struct Plan {
     kind: &'static str,
@@ -103,6 +98,12 @@ fn enable_message(p: &Value, runtime: &Value) -> String {
         );
     };
     let mut grants = vec![];
+    let environment = format!(
+        "读取环境变量（可能含 API 密钥） {}",
+        crate::services::environment(runtime)
+            .unwrap_or_default()
+            .join(", ")
+    );
     for perm in runtime["permissions"].as_array().into_iter().flatten() {
         grants.push(match perm.as_str() {
             Some("data.root") => "工作台数据目录",
@@ -110,7 +111,7 @@ fn enable_message(p: &Value, runtime: &Value) -> String {
             Some("journal.write") => "写入日志",
             Some("tools.catalog") => "读取工具目录",
             Some("tools.remember") => "保存工具授权",
-            Some("model.environment") => "读取环境变量中的模型配置和 API 密钥",
+            Some("model.environment" | "service.environment") => environment.as_str(),
             _ => "其他平台权限",
         });
     }
@@ -247,51 +248,43 @@ pub fn plan(req: &Request, contract: &Value) -> Option<Plan> {
     Some(Plan { kind, text })
 }
 pub struct Pending {
-    _view: WebView,
-    pub window: Window,
+    dismiss: Option<crate::prompt::Dismiss>,
     pub raw: String,
     pub id: u64,
     pub deadline: Instant,
 }
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if let Some(dismiss) = self.dismiss.take() {
+            dismiss();
+        }
+    }
+}
 impl Pending {
     pub fn open(
-        target: &EventLoopWindowTarget<host::Event>,
+        window: &Window,
         proxy: &host::Proxy,
         id: u64,
         plan: Plan,
-        context: &mut wry::WebContext,
-    ) -> Option<Self> {
-        let window = WindowBuilder::new()
-            .with_title("若梦兔 · 宿主授权")
-            .with_inner_size(LogicalSize::new(465., 360.))
-            .with_resizable(false)
-            .with_always_on_top(true)
-            .build(target)
-            .ok()?;
-        let text = plan
-            .text
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;");
-        let html = include_str!("review.html")
-            .replace("KIND", plan.kind)
-            .replace("CONTENT", &text);
+        raw: String,
+    ) -> Result<Self, String> {
+        let title = match plan.kind {
+            "enable" => "若梦兔 · 启用插件",
+            "policy" => "若梦兔 · 保存授权",
+            "import" => "若梦兔 · 信任并导入",
+            "permission" => "若梦兔 · 确认信任",
+            "decision" => "若梦兔 · 工具授权",
+            _ => return Err(raw),
+        };
         let tx = proxy.clone();
-        let view=crate::window::webview(context)
-            .with_custom_protocol("review".into(),move|_,_|wry::http::Response::builder()
-                .header("Content-Type","text/html; charset=utf-8")
-                .header("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'")
-                .body(std::borrow::Cow::Owned(html.clone().into_bytes())).unwrap())
-            .with_navigation_handler(|url|matches!(url.as_str(),"review://localhost/index.html"|"http://review.localhost/index.html"))
-            .with_new_window_req_handler(|_,_|NewWindowResponse::Deny)
-            .with_url("review://localhost/index.html")
-            .with_ipc_handler(move|req|{
-                let _=tx.send_event(host::Event::Reviewed(id,req.body()=="approve"));
-            }).build(&window).ok()?;
-        Some(Self {
-            _view: view,
-            window,
-            raw: String::new(),
+        let Some(dismiss) = crate::prompt::review(window, title, plan.text, move |approved| {
+            let _ = tx.send_event(host::Event::Reviewed(id, approved));
+        }) else {
+            return Err(raw);
+        };
+        Ok(Self {
+            dismiss: Some(dismiss),
+            raw,
             id,
             deadline: Instant::now() + Duration::from_secs(75),
         })
@@ -389,7 +382,12 @@ mod tests {
             json!({"name":"test","stamp":"fresh","permissions":["data.root"],"service":"wrong"});
         let spec = json!({"provides":{"test":1},"permissions":["model.environment"],"contract":{"shortcuts":true}});
         let text = enable_message(&p, &spec);
-        assert!(text.contains("模型配置和 API 密钥") && text.contains("全局快捷键"));
+        assert!(text.contains("API 密钥") && text.contains("全局快捷键"));
+        let narrow = enable_message(
+            &p,
+            &json!({"provides":{"test":1},"permissions":["service.environment"],"environment":["RMT_AI_MODEL"]}),
+        );
+        assert!(narrow.contains("RMT_AI_MODEL") && !narrow.contains("RMT_AI_API_KEY"));
         assert!(!text.contains("数据目录") && !text.contains("wrong"));
     }
 }

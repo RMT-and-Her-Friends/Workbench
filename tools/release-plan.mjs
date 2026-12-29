@@ -26,10 +26,18 @@ for(const tag of readdirSync(dir).filter(s=>s.startsWith('rmt-'))){
     assert.equal(bytes.length,item.size)
     assert.equal(createHash('sha256').update(bytes).digest('hex'),item.sha256)
     if(item.kind==='frontend'||(item.kind==='plugin'&&item.origin!=='community')){
-      assert(bytes.subarray(0,24).toString().startsWith(item.kind==='frontend'?'RMTUI1\n':'RMTPLUGIN1\n'))
+      assert(item.path.endsWith('.rmtplugin'))
+      assert(bytes.subarray(0,11).equals(Buffer.from('RMTPLUGIN1\n')))
       assert(verify(null,bytes.subarray(0,-64),key,bytes.subarray(-64)))
     }
-    packages.set(item.path,item.sha256)
+    let files=item.path
+    if(item.kind==='workbench'&&item.path.endsWith('-update.zip')){
+      const manual=item.path.replace(/-update\.zip$/,'.zip')
+      const file=path.join(dir,manual)
+      assert(verify(null,readFileSync(file),key,readFileSync(file+'.sig')))
+      files+=' '+manual+' '+manual+'.sig'
+    }
+    packages.set(files,item.sha256)
   }
   indexes.push({tag,rel})
 }

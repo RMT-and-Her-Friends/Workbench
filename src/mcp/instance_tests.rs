@@ -589,7 +589,7 @@ fn start_traced(
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         started.send(()).unwrap();
-        let _owner = crate::trace::enter_macro(owner);
+        let _owner = crate::trace::enter_scope(owner);
         let result = crate::trace::with(trace, || {
             tool.call(args.as_object().unwrap().clone(), &flag)
         });
@@ -1378,6 +1378,19 @@ fn remembered_chat_grant_does_not_reach_scheduled_macros_monitors_or_recordings(
         .iter()
         .find(|s| s["definition"] == chat.spec["definition"])
         .unwrap();
+    assert!(
+        spec["policyScopes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("chat"))
+    );
+    for restricted in [
+        json!({"group":"external","flow":{}}),
+        json!({"group":"external","macro":{"macroOnly":true}}),
+    ] {
+        let scopes = super::policy_scopes(&restricted);
+        assert_eq!(scopes, [super::Domain::Macro, super::Domain::Recording]);
+    }
     assert_eq!(spec["policies"]["chat"]["approval"], false);
     assert_eq!(spec["policies"]["macro"]["approval"], true);
     assert_eq!(spec["policies"]["recording"]["approval"], true);

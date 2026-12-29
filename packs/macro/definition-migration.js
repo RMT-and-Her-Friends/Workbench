@@ -1,5 +1,5 @@
 import {stepTools,walkSteps} from './action-links.js'
-import {bindingIssue,toolIdentity as identity} from '../../sdk/core.js'
+import {bindingIssue,toolIdentity as identity} from './tool-definition.js'
 
 // Keep executable references separate from arbitrary JSON in args, notes, etc.
 // Never infer equivalence from a name, a plugin version, or a compatible shape.

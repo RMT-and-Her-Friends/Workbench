@@ -2,10 +2,9 @@ import test from 'node:test'
 import {readFileSync} from 'node:fs'
 import {setImmediate as tick} from 'node:timers/promises'
 import assert from 'node:assert/strict'
-import {setTimeout as delay} from 'node:timers/promises'
-import {catalogOrder,finishWrites,migrateWorkspaceStorage} from '../ui/workbench-state.js'
+import {catalogOrder,migrateWorkspaceStorage} from '../sdk/platform/workbench-state.js'
 import {historyReader,historySearch} from '../packs/chat/history.js'
-import {draftBook} from '../packs/chat/drafts.js'
+import {draftBook,finishWrites} from '../packs/chat/drafts.js'
 
 // Exercise the shipped event handlers without starting a WebView or model.
 // IPC snapshots the payload at dispatch, as protocol.js does via JSON.
@@ -57,7 +56,11 @@ function conversation(host, reviewAction) {
   return {...env,...api,chat,calls,disk,
     emit:(name,data)=>events.get(name)({detail:{id:'turn',...data}}),
     remove:()=>{button.onclick();return accept()},
-    close:()=>finishWrites({...env,...api,flushMacros:async()=>true,macrosSaved:()=>true,exit:()=>calls.push('exit')})
+    async close(){
+      const ok=await finishWrites({...env,...api})
+      if(ok)calls.push('exit')
+      return ok
+    }
   }
 }
 
@@ -77,15 +80,16 @@ test('interrupted tool turns require a decision and do not duplicate the instruc
     if (!decision) {
       assert.equal(requests.length,0)
       assert.equal(f.composer.value,'question')
-    } else if (decision === 'resend-tools') {
+      continue
+    }
+    assert.ok(!('messages' in requests[0]))
+    if (decision === 'resend-tools') {
       assert.equal(requests[0].kind,'ask')
       assert.equal(requests[0].content,'question')
-      assert.ok(!('messages' in requests[0]))
     } else {
       assert.deepEqual(requests[0].tools,[])
       assert.equal(requests[0].kind,'summary')
       assert.equal(requests[0].content,'')
-      assert.ok(!('messages' in requests[0]))
       f.emit('ai.delta',{text:'12'})
       f.emit('ai.done',{})
       await tick()
@@ -193,27 +197,25 @@ test('uncertain deletion checks disk and never triggers an automatic rewrite',as
   }
 })
 
-test('search timeout and partial results permit an explicit same-query retry without a render loop',async()=>{
-  let attempts = 0, reports = 0, done
-  const filter = historySearch({delay:0,request:async()=>{
+test('search timeout and partial results permit an explicit same-query retry without a render loop',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  let attempts = 0, reports = 0, renders = 0
+  const filter = historySearch({request:async()=>{
     if (++attempts === 1) throw new Error('hostTimeout')
     return attempts === 2 ? {ids:['a'],skipped:1} : []
-  },report:()=>reports++,changed:()=>{
-    filter.search('word',false)
-    done()
-  }})
+  },report:()=>reports++,changed:()=>{renders++;filter.search('word',false)}})
   for (const status of ['failed','partial','complete']) {
-    const changed = new Promise(resolve=>{done=resolve})
     filter.search('word')
     assert.equal(filter.status,'searching')
-    await changed
+    t.mock.timers.runAll()
+    await tick()
     assert.equal(filter.status,status)
     assert.equal(filter.skipped,status === 'partial' ? 1 : 0)
     assert.equal(filter.matches({id:'a',title:''}),status === 'partial')
     assert.ok(filter.matches({id:'b',title:'word'}))
   }
   assert.equal(reports,1)
-  assert.equal(attempts,3)
+  assert.deepEqual([attempts,renders],[3,3])
 })
 
 test('catalog revision wins over both late startup and plugin replies',()=>{
@@ -223,35 +225,20 @@ test('catalog revision wins over both late startup and plugin replies',()=>{
   assert.ok(accept(4))
 })
 
-test('exit rechecks macro edits after waiting for a slow chat write',async()=>{
-  const wait = Promise.withResolvers()
-  let clean = true, exited = false
-  const writes = new Map([[1,wait.promise]])
-  const close = finishWrites({flushMacros:async()=>true, macrosSaved:()=>clean, writes,
-    unsaved:new Set(),save:()=>{},exit:()=>{exited=true}})
-  await delay(0)
-  clean = false
-  writes.clear()
-  wait.resolve()
-  assert.equal(await close,false)
-  assert.equal(exited,false)
-})
-
-test('exit waits for the retry of the latest unsaved chat',async()=>{
-  const unsaved = new Set(['a'])
-  const order = []
-  const clean = await finishWrites({flushMacros:async()=>true,macrosSaved:()=>true,
-    writes:new Map(),unsaved,save:async chat=>{ await delay(0);unsaved.delete(chat);order.push('write') },
-    exit:()=>order.push('exit')})
-  assert.ok(clean)
-  assert.deepEqual(order,['write','exit'])
-})
-
-test('a failed macro flush still retries unsaved chats and prevents implicit exit',async()=>{
-  const unsaved=new Set(['a'])
-  assert.equal(await finishWrites({flushMacros:async()=>false,writes:new Map(),unsaved,
-    save:async chat=>unsaved.delete(chat),macrosSaved:()=>true,exit:assert.fail}),false)
-  assert.equal(unsaved.size,0)
+test('exit retries unsaved chats and rechecks pending work before returning',async()=>{
+  for (const state of ['clean','pending delete','edited during save']) {
+    const unsaved = new Set(['a']), deleting = new Set()
+    const saved = await finishWrites({
+      writes:new Map(),unsaved,deleting,
+      async save(chat){
+        await tick()
+        unsaved.delete(chat)
+        if(state==='edited during save')unsaved.add(chat)
+        if(state==='pending delete')deleting.add(chat)
+      }
+    })
+    assert.equal(saved,state==='clean',state)
+  }
 })
 
 test('lazy chat details cannot replace a more recent selection',async()=>{
@@ -286,19 +273,20 @@ test('opening a chat restores interrupted steps once and reuses its live object'
   assert.equal(interrupted,1)
 })
 
-test('late disk search cannot override a new query or edits in memory',async()=>{
+test('late disk search cannot override a new query or edits in memory',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
   const first=Promise.withResolvers(),second=Promise.withResolvers()
   let renders=0
-  const filter=historySearch({delay:0,report:assert.fail,changed:()=>renders++,
+  const filter=historySearch({report:assert.fail,changed:()=>renders++,
     request:(_,p)=>p.query==='old'?first.promise:second.promise})
   filter.search('old')
-  await delay(5)
+  t.mock.timers.runAll()
   filter.search('new')
-  await delay(5)
+  t.mock.timers.runAll()
   second.resolve(['b'])
-  await delay(0)
+  await tick()
   first.resolve(['a'])
-  await delay(0)
+  await tick()
   assert.equal(renders,1)
   assert.ok(filter.matches({id:'b',title:''}))
   assert.ok(!filter.matches({id:'a',title:''}))
@@ -314,11 +302,15 @@ test('legacy workspace drafts and layout migrate once and keep newer writes',()=
   const macro='workbench.plugin.9:rmt-macro.storage.'+sidebar
   const db={[draft]:'old',[sidebar]:'true',[macro]:'"new"',unrelated:'local',
     getItem(key){return this[key]??null},setItem(key,value){this[key]=value}}
-  migrateWorkspaceStorage(db)
+  const migrate=name=>migrateWorkspaceStorage(db,'rmt-'+name,JSON.parse(readFileSync(
+    new URL('../packs/'+name+'/legacy-storage.json',import.meta.url),'utf8')))
+  migrate('macro')
+  assert.equal(db[chat],undefined)
+  migrate('chat')
   assert.equal(db[chat],'"old"')
   assert.equal(db[macro],'"new"')
   delete db[chat]
-  migrateWorkspaceStorage(db)
+  migrate('chat')
   assert.equal(db[chat],undefined)
   assert.equal(db[draft],'old')
   assert.ok(!Object.keys(db).some(k=>k.endsWith('.unrelated')))

@@ -1,6 +1,7 @@
+import {reviewAction} from './review.js'
 import {h,icon} from '../../sdk/core.js'
 import {request} from './bridge.js'
-import {find,role,notify,detail,tool,reviewAction} from '../../sdk/workspace.js'
+import {find,role,notify,detail,tool} from '../../sdk/workspace.js'
 
 function modelOptions(list, selected, names, choose) {
   const rows = document.createDocumentFragment()

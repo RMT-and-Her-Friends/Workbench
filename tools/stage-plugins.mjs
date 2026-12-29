@@ -1,6 +1,9 @@
 // Generate the same Agent Plugins 1.1.0 packages for development and release.
 import {execFileSync} from 'node:child_process'
-import {copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs'
+import {createHash} from 'node:crypto'
+import {tmpdir} from 'node:os'
+import {workspaceAssets} from './workspace-assets.mjs'
+import {copyFileSync, mkdtempSync, rmSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs'
 import path from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {machine,runtimeFiles} from './windows-runtime.mjs'
@@ -30,7 +33,8 @@ export function stagePlugins(profile) {
     .filter(({platform}) => platform === 'all' || (windows && platform === 'windows'))
     .sort((a,b) => a.stageOrder - b.stageOrder)
   const staged=stageNative(profile, builtins, {includeHost:true})
-  const extensions=[...stageExtensions(staged.output),...stageServices(staged.output)]
+  const generated={}
+  const extensions=[...stageExtensions(staged.output,generated),...stageServices(staged.output)]
   // Only the host needs the digests of the final, independently built services.
   // Keep the feature set of the first build, including isolated test packages.
   const binary=readFileSync(path.join(staged.output,staged.host.exe))
@@ -41,7 +45,7 @@ export function stagePlugins(profile) {
   ].filter(([marker])=>binary.includes(marker)).map(([,feature])=>feature)
   execFileSync(process.env.CARGO||'cargo',['build','--offline','--locked','--bin','rmt-workbench',
     ...(profile==='release'?['--release']:[]),...(features.length?['--features',features.join(',')]:[])],
-    {cwd:root,windowsHide:true,stdio:'inherit',env:{...process.env,RMT_STAGED_SERVICES:path.join(staged.output,'plugins')}})
+    {cwd:root,windowsHide:true,stdio:'inherit',env:{...process.env,RMT_STAGED_MODULES:JSON.stringify(generated),RMT_STAGED_SERVICES:path.join(staged.output,'plugins')}})
   return {...staged,extensions}
 }
 
@@ -50,36 +54,60 @@ export function stagePlugins(profile) {
 export function packageUI(cwd,dir,bundled){
   if(!lstatSync(cwd).isDirectory())throw new Error('Invalid plugin directory')
   const {name,version,extensions}=JSON.parse(readFileSync(path.join(cwd,'plugin.json'),'utf8'))
-  const frontend=extensions?.['local.rmt.workbench']?.frontend
+  const {frontend,workbench}=extensions?.['local.rmt.workbench']??{}
   if(!/^[a-zA-Z0-9_-]+$/.test(name??'')||!/^\d+\.\d+\.\d+([-+][0-9a-zA-Z.-]+)?$/.test(version??'')||
-     frontend?.api!==1||bundled&&name!==bundled.name)throw new Error('Invalid UI plugin manifest')
-  const files=bundled?.files??['plugin.json','main.js']
-  if(!bundled){
+     !!frontend===!!workbench||bundled&&name!==bundled.name||
+     (workbench?workbench.api!==3||workbench.entry!=='index.html':frontend.api!==1))
+    throw new Error('Invalid UI plugin manifest')
+  const files=bundled?.files??['plugin.json',workbench?'index.html':'main.js']
+  if(!bundled&&frontend){
     if(frontend.layout)files.push('layout.html')
     if(frontend.window)files.push('window.html')
     if(existsSync(path.join(cwd,'style.css')))files.push('style.css')
   }
-  const modules=frontend.modules??[]
-  if(!Array.isArray(modules)||modules.some(f=>typeof f!=='string'||!/^[-A-Za-z0-9_]{1,80}\.js$/.test(f)))
+  const modules=(workbench??frontend).modules??[]
+  const pattern=workbench?/^(?:[-\w]+\/)*[-\w]+\.(?:m?js|css)$/:/^[-A-Za-z0-9_]{1,80}\.js$/
+  if(!Array.isArray(modules)||modules.some(f=>typeof f!=='string'||!pattern.test(f)))
     throw new Error('Invalid UI plugin modules')
   const entries=[...files,...modules]
-  if(new Set(entries).size!==entries.length||entries.some(file=>
-    !/^[-A-Za-z0-9_]+\.(js|json|html|css)$/.test(file)||!lstatSync(path.join(cwd,file)).isFile()))
-    throw new Error('Invalid plugin file')
+  const generated=frontend?workspaceAssets(cwd,frontend):new Map()
+  if(new Set(entries.map(f=>f.toLowerCase())).size!==entries.length)throw new Error('Duplicate UI plugin file')
+  for(const file of entries){
+    if(generated.has(file))continue
+    const parts=file.split('/')
+    let parent=cwd
+    for(const part of parts.slice(0,-1)){
+      parent=path.join(parent,part)
+      if(!/^[-\w]+$/.test(part)||!lstatSync(parent).isDirectory())throw new Error('Invalid plugin directory')
+    }
+    if(!/^[-\w]+\.(m?js|json|html|css)$/.test(parts.at(-1))||!lstatSync(path.join(cwd,file)).isFile())
+      throw new Error('Invalid plugin file')
+  }
   const zip=destination(dir,bundled?name+'.zip':name+'-'+version+'.zip')
-  if(windows)execFileSync('tar.exe',['-a','-cf',zip,'--',...entries],{cwd,windowsHide:true})
-  else execFileSync('python3',['-m','zipfile','-c',zip,...entries.map(f=>'./'+f)],{cwd})
+  const temp=generated.size?mkdtempSync(path.join(tmpdir(),'rmt-ui-')):null
+  try{
+    if(temp){
+      for(const file of entries){
+        const data=generated.get(file)??readFileSync(path.join(cwd,file))
+        writeFileSync(path.join(temp,file),data,{flag:'wx'})
+      }
+      if(bundled?.generated)bundled.generated[name]=Object.fromEntries(
+        [...generated].map(([file,data])=>[file,createHash('sha256').update(data).digest('hex')]))
+    }
+    const options={cwd:temp??cwd,windowsHide:true}
+    if(windows)execFileSync('tar.exe',['-a','-cf',zip,'--',...entries],options)
+    else execFileSync('python3',['-c',
+      'import sys,zipfile\nwith zipfile.ZipFile(sys.argv[1],"w",zipfile.ZIP_DEFLATED) as z:\n for f in sys.argv[2:]: z.write(f,f)',
+      zip,...entries],options)
+  }finally{
+    if(temp)rmSync(temp,{recursive:true,force:true})
+  }
   return path.basename(zip)
 }
 
 export function stageServices(output){
   const plugins=directory(output,'plugins')
-  const shell=directory(plugins,'rmt-workbench-ui')
-  const files=['plugin.json','index.html','shell.js'].map(file=>{
-    copyFileSync(path.join(root,'packs/workbench',file),destination(shell,file))
-    return 'plugins/rmt-workbench-ui/'+file
-  })
-  return files.concat(JSON.parse(readFileSync(path.join(root,'packs/services.json'),'utf8')).flatMap(name=>{
+  return JSON.parse(readFileSync(path.join(root,'packs/services.json'),'utf8')).flatMap(name=>{
     const dir=directory(plugins,name),bin=directory(dir,'bin')
     const exe=name+(windows?'.exe':'')
     const manifest=path.join(root,'packs',name.slice(4),'plugin.json')
@@ -93,17 +121,17 @@ export function stageServices(output){
     }
     copyFileSync(path.join(output,exe),destination(bin,exe))
     return ['plugins/'+name+'/plugin.json','plugins/'+name+'/bin/'+exe]
-  }))
+  })
 }
 
-export function stageExtensions(output) {
+export function stageExtensions(output,generated={}) {
   const dir=directory(output,'plugins')
   const defaults=JSON.parse(readFileSync(path.join(root,'packs/frontend.json'),'utf8'))
   const entries=[]
   for(const [name,files] of Object.entries(defaults)){
     if(!windows&&files.includes('window.html'))continue
-    const cwd=path.join(root,'packs',name.slice(4))
-    entries.push('plugins/'+packageUI(cwd,dir,{name,files}))
+    const cwd=path.join(root,'packs',name==='rmt-workbench-ui'?'workbench':name.slice(4))
+    entries.push('plugins/'+packageUI(cwd,dir,{name,files,generated}))
   }
   console.log('Staged '+entries.length+' UI plugins in '+path.relative(root,dir))
   return entries
@@ -163,7 +191,7 @@ export function stageNative(profile, packages, {includeHost=false}={}) {
 if (process.argv[1] && path.relative(process.argv[1],fileURLToPath(import.meta.url)) === '') {
   if(process.argv[2]==='--ui'){
     const folder=process.argv[3]
-    if(!folder||!/^[-A-Za-z0-9_]+$/.test(folder))throw new Error('Expected a folder name under packs/')
+    if(!folder||!/^(?:examples\/)?[-A-Za-z0-9_]+$/.test(folder))throw new Error('Expected a folder name under packs/')
     const dir=directory(directory(root,'dist'),'plugins')
     console.log(path.join(dir,packageUI(path.join(root,'packs',folder),dir)))
   }else stagePlugins(process.argv.includes('--release') ? 'release' : 'debug')

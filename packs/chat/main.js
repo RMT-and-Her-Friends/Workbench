@@ -1,17 +1,18 @@
+import {reviewAction} from './review.js'
 import * as keymap from './shortcuts.js'
 import {historyReader,historySearch} from './history.js'
-import {finishWrites,h} from '../../sdk/core.js'
+import {h} from '../../sdk/core.js'
 import {request,runtimeEvents,listen} from './bridge.js'
 import {chatExecutor} from './task-provider.js'
-import {find,role,detail,tool,glyph,notify,confirmAction,reviewAction,side,revealGroup,dismissOverlay,sideContext} from '../../sdk/workspace.js'
+import {find,role,detail,tool,glyph,notify,confirmAction,side,revealGroup,dismissOverlay,sideContext} from '../../sdk/workspace.js'
 import {editSettings,pickModel} from './settings.js'
 import {attachToolPicker,switchDraftTools,startTools,selectedTools,selectedPlugins,pendingRevocation,toolControls} from './tools.js'
 import {updateStep,interruptSteps,toolTrace} from './trace.js'
 import {markdown} from './markdown.js'
-import {draftBook} from './drafts.js'
+import {draftBook,finishWrites} from './drafts.js'
 
 export async function activate(ctx){
-  ctx.workspace.commands.setKeymap(keymap)
+  ctx.workspace.bindKeys(keymap)
   const {uuid,commands,collapse}=ctx.workspace
   const taskService=ctx.tasks
   ctx.onDispose(attachToolPicker())

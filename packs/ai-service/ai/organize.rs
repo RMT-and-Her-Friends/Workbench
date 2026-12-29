@@ -347,7 +347,7 @@ impl Job {
         let serial = request.id;
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
-        let macro_id = crate::trace::macro_id();
+        let macro_id = crate::trace::scope();
         let trace = if macro_id.is_empty() {
             id.clone()
         } else {
@@ -363,7 +363,7 @@ impl Job {
         let thread = thread::Builder::new()
             .name(name.into())
             .spawn(move || {
-                let _scope = crate::trace::enter_macro(&macro_id);
+                let _scope = crate::trace::enter_scope(&macro_id);
                 let result = super::tracked(&trace, operation, label, provider, || {
                     let result = run(&flag);
                     // A preview can trigger a repair before this thread exits.

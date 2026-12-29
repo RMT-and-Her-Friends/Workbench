@@ -114,7 +114,7 @@ try{
   writeFileSync(path.join(bin,'rmt-test-source.txt'),baseUrl+'/releases/download/')
   writeFileSync(path.join(bin,'rmt-test.pub'),Buffer.from(publicKey.export({format:'jwk'}).x,'base64url').toString('base64'))
   for(const [layout,out,channel] of [['github',github,'beta'],['static',mirror,'stable']]){
-    run(process.execPath,['tools/distribute.mjs','--input',after,'--out',out,'--key',key,'--layout',layout,'--channel',channel,'--only','workbench','--range','>=0.9.1, <1.0.0','--test'])
+    run(process.execPath,['tools/distribute.mjs','--input',after,'--out',out,'--key',key,'--layout',layout,'--channel',channel,'--only','workbench','--test'])
   }
   mkdirSync(path.join(home,'macros'),{recursive:true})
   put(path.join(home,'macros/library.json'),{version:1,items:[{kind:'macro',name:'升级保留',id:'hold',parent:null,steps:[{id:'ret',kind:'return',value:1}]}]})
@@ -141,6 +141,13 @@ try{
   await action('now')
   await confirmRestart()
   assert.equal((await settings()).host,version)
+  const shell=path.join(bin,'plugins/rmt-workbench-ui.zip')
+  const shellVersion=read('packs/workbench/plugin.json').version
+  const standalone=path.join(after,'plugins','rmt-workbench-ui-'+shellVersion+'-windows-x64.zip')
+  const expectedShell=hash(readFileSync(standalone))
+  assert.equal(hash(readFileSync(shell)),expectedShell)
+  assert.equal(read(path.join(bin,'rmt-version.json')).workbenchZip,undefined)
+  assert.equal((await rpc('updates.status')).frontend.builtinVersion,shellVersion)
   if(await ui("!!document.querySelector('iframe[title=rmt-macro]')")){
     await (await app.main.workspace('rmt-macro')).wait('!!'+q('[data-macro-id=hold]'))
     await ui("document.querySelector('.workspace-tabs button').click();true")
@@ -182,6 +189,7 @@ try{
   await confirmRestart()
   assert.match((await settings()).result,/已恢复.*新版提前退出/)
   assert.equal(hash(readFileSync(exe)),good)
+  assert.equal(hash(readFileSync(shell)),expectedShell)
   assert.equal(hash(readFileSync(library)),digest)
   console.log('PASS real failed new process, automatic rollback and old version relaunched, '+requests+' local requests, '+redirects+' redirects')
 } catch(e){

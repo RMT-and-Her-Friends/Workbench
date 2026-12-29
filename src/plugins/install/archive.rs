@@ -65,7 +65,7 @@ fn register(
 // Bind those entries to the original ZIP, including implicit directories.
 pub(super) type Layout = BTreeMap<PathBuf, Option<(u64, u32)>>;
 
-pub(super) struct Package<'a> {
+pub(crate) struct Package<'a> {
     archive: ZipArchive<Cursor<&'a [u8]>>,
     pub layout: Layout,
     pub doc: Map<String, Value>,
@@ -136,6 +136,24 @@ impl<'a> Package<'a> {
             size,
             files,
         })
+    }
+
+    // Read one declared asset into an in-memory plugin without extracting
+    // anything to disk. Still consume through EOF to validate size and CRC.
+    pub(crate) fn read_file(&mut self, name: &str, max: usize) -> Result<Vec<u8>, String> {
+        let file = self.archive.by_name(name).map_err(|_| BAD)?;
+        let size = file.size();
+        if file.is_dir() || size > max as u64 {
+            return Err(BAD.into());
+        }
+        let mut bytes = Vec::with_capacity(size as usize);
+        file.take(size + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| BAD)?;
+        if bytes.len() as u64 != size {
+            return Err(BAD.into());
+        }
+        Ok(bytes)
     }
 
     // Inspection streams to a sink. In both paths, consume through EOF to

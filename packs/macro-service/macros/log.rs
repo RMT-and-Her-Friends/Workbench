@@ -1,7 +1,7 @@
 //! Log the host's own execution events. Never persist the worker's arguments,
 //! screenshots, control tree, approval tickets or arbitrary tool output.
 use super::End;
-use crate::{journal, trace::macro_location};
+use crate::{journal, macro_engine::macro_location};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 
@@ -18,7 +18,7 @@ impl RunLog {
     pub fn new(job: &str, macro_id: &str, name: &str, mode: &str, parent: Option<&str>) -> Self {
         let root = crate::trace::current();
         let (macro_id, expanded) = macro_location(macro_id);
-        let mut meta = json!({"macroId":macro_id,"mode":mode,"runId":job});
+        let mut meta = json!({"itemId":macro_id,"mode":mode,"runId":job});
         if let Some(id) = expanded {
             meta["nodeId"] = json!(id);
         }
@@ -55,8 +55,8 @@ impl RunLog {
         );
     }
 
-    pub fn enter(&self) -> crate::trace::MacroScope {
-        crate::trace::enter_macro(self.meta["macroId"].as_str().unwrap_or_default())
+    pub fn enter(&self) -> crate::trace::Scope {
+        crate::trace::enter_scope(self.meta["itemId"].as_str().unwrap_or_default())
     }
 
     pub fn step(&self, event: &Value) {
@@ -83,7 +83,7 @@ impl RunLog {
         let child = event["stack"].as_array().and_then(|s| s.last());
         if let Some(id) = child.and_then(|v| v["macroId"].as_str()) {
             let (owner, expanded) = macro_location(id);
-            detail["macroId"] = json!(owner);
+            detail["itemId"] = json!(owner);
             detail["nodeId"] = json!(expanded);
         }
         // The implicit action return has no row of its own in the editor.
@@ -246,16 +246,16 @@ mod tests {
     #[test]
     fn task_and_failure_locations_use_saved_macro_and_step_ids() {
         let log = RunLog::new("job", "parent:task", "任务", "task", Some("origin"));
-        assert_eq!(log.meta["macroId"], "parent");
+        assert_eq!(log.meta["itemId"], "parent");
         assert_eq!(log.meta["nodeId"], "task");
         let _scope = log.enter();
-        assert_eq!(crate::trace::macro_id(), "parent");
+        assert_eq!(crate::trace::scope(), "parent");
         let event = json!({"stack":[{"macroId":"other:copy"}],"nodeId":"leaf",
                            "step":{"name":"tool","state":"error"}});
         log.step(&event);
         log.step(&json!({"nodeId":"copy","step":{"name":"call","state":"error"}}));
         let failure = log.failure.take().unwrap();
-        assert_eq!(failure["macroId"], "other");
+        assert_eq!(failure["itemId"], "other");
         assert_eq!(failure["nodeId"], "leaf");
         assert_eq!(event["stack"][0]["macroId"], "other:copy");
         log.step(&json!({"nodeId":"$output","step":{"name":"return","state":"error"}}));

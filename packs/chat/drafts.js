@@ -61,3 +61,11 @@ export function draftBook({uuid,report,storage = () => globalThis.workspaceStora
       (!query || item.text.toLowerCase().includes(query))).sort((a,b) => b.updated - a.updated)
   }
 }
+
+// Wait for the current writes, retry unsaved conversations, then check again
+// in the same turn. Each workspace is responsible for its own pending work.
+export async function finishWrites({flushDrafts,writes,unsaved,deleting,save}){
+  await Promise.all(writes.values())
+  await Promise.all([...unsaved].map(save))
+  return flushDrafts?.()!==false&&!writes.size&&!unsaved.size&&!deleting?.size
+}

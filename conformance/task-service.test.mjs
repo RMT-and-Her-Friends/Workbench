@@ -5,7 +5,7 @@ import {createTasks} from '../sdk/tasks.mjs'
 import {readFileSync} from 'node:fs'
 const feed=readFileSync(new URL('../packs/island/window.html',import.meta.url),'utf8').match(/<script id="task-feed">([\s\S]*?)<\/script>/)[1]
 const {islandFeed}=await import('data:text/javascript,'+encodeURIComponent(feed+'\nexport {islandFeed}'))
-import {createTaskService} from '../ui/task-service.js'
+import {createTaskService} from '../sdk/platform/task-service.js'
 import {chatExecutor} from '../packs/chat/task-provider.js'
 import {macroExecutor} from '../packs/macro/task-provider.js'
 

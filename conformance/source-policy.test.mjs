@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {migrationRows,policyOptions,scoped} from '../ui/source-policy.js'
+import {policyOptions,scoped,policyLabels,sources} from '../packs/workbench/source-policy.js'
+import {migrationRows} from '../packs/macro/tool-policies.js'
 
 const plugin = {
   name:'rmt-files', enabled:true, stamp:'stamp', policy:'approve',
@@ -38,6 +39,22 @@ test('source defaults, inherited tool status and global bans are independent',()
   assert.deepEqual(Object.keys(global.options),['inherit','deny'])
   assert.ok(policyOptions({...plugin,globalDeny:true},read,'macro').disabled)
   assert.equal(policyOptions({...plugin,globalDeny:true},read,'global').current,'inherit')
+})
+
+test('service descriptions follow enabled tool sets without defining authorization scopes',()=>{
+  const domains=[{id:'test',set:'interactive',label:'交互工具'}]
+  const service={enabled:true,runtimeService:{contract:{
+    toolSets:{selected:'interactive'},
+    policySources:{interactive:{label:'自定义'},unknown:{label:'额外权限'}}
+  }}}
+  policyLabels(domains,[service])
+  assert.deepEqual(Object.entries(sources),[['test','自定义']])
+  for(const providers of [[],[{...service,enabled:false}],[service,service],
+    [{enabled:true,runtimeService:{contract:{policySources:service.runtimeService.contract.policySources}}}]]){
+    policyLabels(domains,providers)
+    assert.deepEqual(Object.entries(sources),[['test','交互工具']])
+  }
+  policyLabels([],[])
 })
 
 const macro = (id,steps,triggers=[])=>({kind:'macro',id,name:id,steps,triggers})

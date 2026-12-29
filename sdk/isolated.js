@@ -4,7 +4,8 @@ addEventListener('message',async function init(event){
   if(event.source!==parent||!event.ports[0])return
   removeEventListener('message',init)
   const port=event.ports[0],post=message=>port.postMessage(message)
-  const {name,manifest,scripts,style,initial,stores,available,layout}=event.data
+  const {name,manifest,scripts,style,initial,stores,available,layout:markup}=event.data
+  const layout=manifest.layout===true
   const assets=JSON.parse(document.getElementById('assets').textContent)
   let catalog=event.data.catalog,commands=event.data.registered,receiveCatalog
   const registrations=[]
@@ -77,7 +78,7 @@ addEventListener('message',async function init(event){
       if(layout){
         const anchor=document.querySelector('template[data-slot="'+CSS.escape(slot)+'"]')
         if(anchor)anchor.before(node)
-        else if(slot==='dialog'&&node.localName==='dialog')document.body.append(node)
+        else if(!manifest.workspace?.theme||slot==='dialog'&&node.localName==='dialog')document.body.append(node)
         else throw Error('未知布局插槽 '+slot)
         return ()=>node.remove()
       }
@@ -265,37 +266,45 @@ addEventListener('message',async function init(event){
       }
     }
   }
-  try{
-    if(layout){
-      document.body.innerHTML=assets.html
-      document.querySelector('.wordmark').textContent=manifest.workspace?.title||name
+  function mountLayout(theme){
+    // Plain workspaces can supply arbitrary markup, including inline slots.
+    // A theme instead provides its own anchors for the declared view fragments.
+    if(theme&&(typeof theme.html!=='string'||theme.css!==undefined&&typeof theme.css!=='string'))
+      throw Error('工作区主题需要导出 html 和可选的 css 字符串')
+    document.body.innerHTML=theme?theme.html:markup
+    let fragments=document.body
+    if(theme){
       const template=views.h('template')
-      template.innerHTML=layout
-      for(const part of template.content.querySelectorAll('template[data-view]')){
-        const slot=part.dataset.view
-        if(!manifest.views?.includes(slot))throw Error('未声明布局插槽 '+slot)
-        const anchor=document.querySelector('template[data-slot="'+CSS.escape(slot)+'"]')
-        if(!anchor)throw Error('未知布局插槽 '+slot)
-        for(const el of part.content.children)el.dataset.contribution=name
-        anchor.before(part.content)
-      }
-      document.head.append(views.h('style','',assets.css))
-      const db=ctx.storage
-      globalThis.workspaceStorage={
-        get length(){return db.keys().length},key:i=>db.keys()[i],
-        getItem:key=>db.get(key),setItem:(key,value)=>db.set(key,String(value)),removeItem:key=>db.delete(key)
+      template.innerHTML=markup
+      fragments=template.content
+      if(theme.css)document.head.append(views.h('style','',theme.css))
+    }
+    for(const part of fragments.querySelectorAll('template[data-view]')){
+      const slot=part.dataset.view
+      if(!manifest.views?.includes(slot))throw Error('未声明布局插槽 '+slot)
+      const anchor=document.querySelector('template[data-slot="'+CSS.escape(slot)+'"]')
+      if(theme&&!anchor)throw Error('未知布局插槽 '+slot)
+      for(const el of part.content.children)el.dataset.contribution=name
+      if(anchor)anchor.before(part.content)
+      else{
+        part.dataset.slot=slot
+        part.before(part.content)
       }
     }
-    if(style)document.head.append(views.h('style','',style))
+  }
+  try{
     const imports={}
     const base='https://modules.invalid/'
-    const alias=path=>['ui/protocol.js','ui/plugin-runtime.js','ui/updates.js'].includes(path)?'sdk/frame-api.js':path
+    const load=file=>{
+      if(!Object.hasOwn(scripts,file))throw Error('未声明插件模块 '+file)
+      return import(base+'packs/plugin/'+file)
+    }
     const files={...assets?.scripts,...Object.fromEntries(Object.entries(scripts).map(([file,source])=>['packs/plugin/'+file,source]))}
     for(const [file,source] of Object.entries(files)){
       const code=source.replace(/((?:from|import)\s*["'])(\.\.?\/[-.\w/]+\.js)(["'])/g,(_,prefix,ref,end)=>{
         const path=new URL(ref,base+file).pathname.slice(1)
-        if(!Object.hasOwn(files,alias(path)))throw Error(file+' 缺少模块 '+path)
-        return prefix+base+alias(path)+end
+        if(!Object.hasOwn(files,path))throw Error(file+' 缺少模块 '+path)
+        return prefix+base+path+end
       })
       imports[base+file]=URL.createObjectURL(new Blob([code],{type:'text/javascript'}))
     }
@@ -306,9 +315,17 @@ addEventListener('message',async function init(event){
     if(layout){
       const entry=await import(base+'sdk/entry.js')
       receiveCatalog=entry.start(ctx,manifest,call,register,callback,()=>Promise.all(writes.values()))
+      const {theme,setup}=manifest.workspace??{}
+      mountLayout(theme?await load(theme):null)
+      if(style)document.head.append(views.h('style','',style))
+      if(setup){
+        const mod=await load(setup)
+        if(typeof mod.setup!=='function')throw Error('工作区初始化模块需要导出 setup 函数')
+        await mod.setup(ctx,manifest.workspace)
+      }
       if(catalog)receiveCatalog(catalog)
-    }
-    const plugin=await import(base+'packs/plugin/main.js')
+    }else if(style)document.head.append(views.h('style','',style))
+    const plugin=await load('main.js')
     const off=await plugin.activate(ctx)
     if(typeof off==='function')own(off)
     await Promise.all(registrations)

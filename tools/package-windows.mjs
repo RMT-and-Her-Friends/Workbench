@@ -1,6 +1,6 @@
 // Package the same release executables for the workbench and standalone clients.
 import {execFileSync} from 'node:child_process'
-import {mkdirSync,readFileSync,writeFileSync} from 'node:fs'
+import {copyFileSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs'
 import path from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {stageOptional} from './stage-optional.mjs'
@@ -66,6 +66,10 @@ if (optional) {
   for (const pack of packs) bundle(pack,plugins,['-C',pack.dir,...pack.files,pack.notices])
   process.exit(0)
 }
+// The separately distributed workbench uses the exact same bytes as the default.
+const shell=JSON.parse(readFileSync(path.join(cwd,'packs/workbench/plugin.json'),'utf8'))
+copyFileSync(path.join(output,'plugins',shell.name+'.zip'),
+  destination(plugins,shell.name+'-'+shell.version+'-windows-'+arch+'.zip'))
 const test=process.argv.includes('--test')
 const local=process.argv.includes('--local')
 for(const name of [host.exe,'rmt-updater.exe']){

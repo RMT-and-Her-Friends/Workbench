@@ -62,7 +62,7 @@ impl SessionLog {
 
     pub fn event(&self, level: &str, message: &str) {
         let (id, owner) = self.trace();
-        let _scope = crate::trace::enter_macro(&owner);
+        let _scope = crate::trace::enter_scope(&owner);
         journal::record("mcp", level, &id, message, self.identity.clone());
     }
 
@@ -72,7 +72,7 @@ impl SessionLog {
         {
             let (level, text, detail) = self.custom(&log.params);
             let (id, owner) = self.trace();
-            let _scope = crate::trace::enter_macro(&owner);
+            let _scope = crate::trace::enter_scope(&owner);
             journal::record("plugin", level, &id, &text, detail);
         }
     }

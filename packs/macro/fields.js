@@ -1,4 +1,5 @@
-import {h, icon,fieldEditor,formView} from '../../sdk/core.js'
+import {h,icon} from '../../sdk/core.js'
+import {fieldEditor,formView} from './form.js'
 import {windowFields,windowIssue} from './window.js'
 import {rowEditor,rowVariants} from './array-rows.js'
 

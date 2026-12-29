@@ -159,7 +159,7 @@ function broker(send){
   }
   const shortcut=(action,key)=>call('shortcuts',{action,key})
   return {receive,close,idle:()=>pending.size===0,
-    tools:{entries,snapshot:()=>call('snapshot'),expand:messages=>call('expand',{messages})},
+    tools:{entries,snapshot:()=>call('snapshot'),skill:command=>call('skill',{command})},
     shortcuts:{register:key=>shortcut('register',key),unregister:key=>shortcut('unregister',key),
       held:key=>shortcut('held',key),drain:()=>shortcut('drain'),arm:()=>shortcut('arm'),release:()=>shortcut('release')}}
 }

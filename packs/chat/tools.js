@@ -1,8 +1,9 @@
 import {h,icon} from '../../sdk/core.js'
-import {find,role,notify,detail,dismissOverlay,catalog,macroOnly,macroFlows,servers,manualSkills,pluginsByName,policySelect,serverList,help} from '../../sdk/workspace.js'
+import {find,role,notify,detail,dismissOverlay,policyItems,servers,pluginsByName,policySelect,serverList,policyHelp as help} from '../../sdk/workspace.js'
 import {request,runtimeEvents} from './bridge.js'
 import {editSelection,presetGroups,toggleSelection} from './tool-selection.js'
-let presets = new Map(), bundled = []
+export const catalog=new Map()
+let presets = new Map(), bundled = [], manualSkills=[]
 const preferences = new WeakMap()
 // A failed revoke must survive switching chats and toggling tools back on.
 // Each chat has at most one outstanding revoke, or null to retry on send.
@@ -27,7 +28,19 @@ export function attachToolPicker(){
   sideSearch.oninput=filterSideTools
   sideManage.onclick=()=>{dismissOverlay();manage.click()}
   role('tool-done').onclick=()=>{menu.hidePopover();composer.focus()}
-  runtimeEvents.addEventListener('catalog',()=>{
+  runtimeEvents.addEventListener('catalog',({detail:{tools,plugins}})=>{
+    catalog.clear()
+    for(const item of tools)if(item.group==='skill'||item.policyScopes?.includes('chat'))catalog.set(item.name,item)
+    manualSkills=plugins.filter(p=>p.enabled).flatMap(p=>p.skills??[]).filter(s=>s.manual)
+    if(manualSkills.length)pluginList.prepend(h('div','','在输入框键入 / 选择技能，发送时加载正文。'))
+    for(const row of pluginList.querySelectorAll('.plugin-row')){
+      const skills=pluginsByName.get(row.querySelector('[data-plugin]')?.dataset.plugin)?.skills
+      if(skills?.length)row.append(h('div','','技能　',h('bdi','',skills.map(s=>s.command).join('、'))))
+    }
+    for(const row of find('#side-plugin-list').querySelectorAll('details[data-name]')){
+      const skills=pluginsByName.get(row.dataset.name)?.skills
+      if(skills?.length)row.querySelector('.side-info').append(h('div','',skills.map(s=>s.command).join('、')))
+    }
     presets=presetGroups(catalog.values())
     bundled=[...presets.values()].flat()
     lastQuery=undefined
@@ -223,11 +236,8 @@ export function toolControls(chat,busy) {
       select.replaceWith(policySelect(pluginsByName.get(select.dataset.plugin)))
     }
     const sections = new Map()
-    const items = chatTools ? catalog.values() : [...catalog.values(),...macroOnly,...macroFlows]
+    const items = chatTools ? catalog.values() : policyItems(source)
     for (const item of items) {
-      if (!chatTools && item.group === 'skill') continue
-      if (source === 'view' && (item.group !== 'external' || item.macro?.macroOnly || item.flow)) continue
-      if ((source === 'macro' || source === 'recording') && item.group === 'conversation') continue
       const key = groups[item.group] ? item.group : 'other'
       if (!sections.has(key)) {
         const heading = h('h3','',groups[key] || '其他动作')

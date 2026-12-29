@@ -89,7 +89,7 @@ impl Broker {
     }
     fn authorize(&self, op: &str) -> Result<(), String> {
         let permission = match op {
-            "snapshot" | "expand" => "tools.catalog",
+            "snapshot" | "skill" | "expand" => "tools.catalog",
             "remember" => "tools.remember",
             "log" => "journal.write",
             // Entries and shortcuts are checked against the precise grant below.
@@ -117,7 +117,7 @@ impl Broker {
                     .map(Some),
                 "log" => {
                     let s = |k: &str| v[k].as_str().unwrap_or_default();
-                    let _scope = crate::trace::enter_macro(s("scope"));
+                    let _scope = crate::trace::enter_scope(s("scope"));
                     crate::journal::record(
                         crate::journal::service_source(&self.service),
                         s("level"),
@@ -128,11 +128,11 @@ impl Broker {
                     Ok(None)
                 }
                 "snapshot" => Ok(Some(registry.snapshot())),
-                "expand" => {
-                    let list = v["messages"].as_array_mut().ok_or("缺少消息")?;
-                    registry.expand_skill(list)?;
-                    Ok(Some(v["messages"].take()))
+                "skill" => {
+                    let command = v["command"].as_str().ok_or("缺少技能指令")?;
+                    Ok(Some(Value::String(registry.skill(command)?)))
                 }
+                "expand" => super::legacy::expand(registry, v["messages"].take()).map(Some),
                 "entries" => {
                     let mode = v["mode"].as_str().ok_or("缺少工具集")?;
                     if self.batches.len() >= 256 && !self.batches.contains_key(&key) {
@@ -221,7 +221,7 @@ impl Broker {
                             Err(CallError::Cancelled)
                         };
                         let _scope =
-                            crate::trace::enter_macro(v["scope"].as_str().unwrap_or_default());
+                            crate::trace::enter_scope(v["scope"].as_str().unwrap_or_default());
                         let result =
                             crate::trace::with(v["trace"].as_str().unwrap_or_default(), || {
                                 (entries[index].invoke)(
@@ -276,7 +276,7 @@ mod tests {
         let limited = Broker::new(&provider);
         assert_eq!(limited.tool_sets["selected"], "automation");
         assert!(limited.input.is_none());
-        for op in ["log", "snapshot", "expand", "remember"] {
+        for op in ["log", "snapshot", "skill", "expand", "remember"] {
             assert!(limited.authorize(op).is_err());
         }
         provider.permissions.insert("tools.catalog".into());
@@ -287,6 +287,7 @@ mod tests {
         assert!(richer.authorize("log").is_ok());
         assert!(richer.authorize("snapshot").is_ok());
         assert!(richer.authorize("expand").is_ok());
+        assert!(richer.authorize("skill").is_ok());
         assert!(richer.authorize("remember").is_err());
         assert!(limited.authorize("snapshot").is_err());
     }

@@ -2,7 +2,7 @@ import {branches,editableReferences,walkSteps} from './step-links.js'
 import {resultShadows} from './variable-links.js'
 export {branches,hasBinding,hasExecutable,loopBody,references,walkBindings,walkSteps} from './step-links.js'
 
-export {stepTools,macroToolSteps} from '../../sdk/core.js'
+export {stepTools,macroToolSteps} from './tool-dependencies.js'
 
 export function findCalls(items,item){
   const calls=[]

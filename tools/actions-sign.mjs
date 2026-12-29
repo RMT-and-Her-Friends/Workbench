@@ -6,7 +6,7 @@ import {mkdtempSync,rmSync,writeFileSync} from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-const [mode,channel,ui]=process.argv.slice(2)
+const [mode,channel]=process.argv.slice(2)
 const pub=process.env.RELEASE_PUBLIC_KEY?.trim()||''
 const pem=process.env.RELEASE_PRIVATE_KEY?.trim()||''
 delete process.env.RELEASE_PRIVATE_KEY
@@ -28,7 +28,7 @@ function main(){
     const file=path.join(tmp,'key.pem')
     writeFileSync(file,pem+'\n',{flag:'wx',mode:0o600})
     execFileSync(process.execPath,['tools/distribute.mjs','--input','dist/release-input',
-      '--out','dist/signed','--channel',channel,'--key',file,...(ui?['--ui',ui]:[]),
+      '--out','dist/signed','--channel',channel,'--key',file,
       ...(process.env.RMT_PRIVATE_DRAFT?['--range','>=0.9.1, <1.0.0']:[])],{stdio:'inherit'})
     if(process.env.RMT_PRIVATE_DRAFT)
       execFileSync(process.execPath,['tools/distribute.mjs','--input','dist/release-input/bootstrap',

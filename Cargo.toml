@@ -18,7 +18,7 @@ rmcp = { version = "3.17.0", default-features = false }
 
 [package]
 name = "rmt-workbench"
-version = "0.9.5"
+version = "0.9.7"
 edition = "2024"
 rust-version = "1.92"
 license.workspace = true
@@ -73,7 +73,8 @@ libc = "0.2"
 gtk = "0.19"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAlert", "NSButton"] }
+block2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAlert", "NSButton", "NSWindow", "block2"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSString"] }
 
 [[bin]]

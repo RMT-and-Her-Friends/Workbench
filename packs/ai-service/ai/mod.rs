@@ -406,7 +406,7 @@ pub(crate) fn serve(
             "ai.organizers" => Ok(Organize.options(&store, &registry.recording_entries())),
             "ai.repairers" => Ok(Repair.options(&store, &registry.macro_entries())),
             "ai.editMacro" | "ai.organize" | "ai.repair" | "ai.repairScene" => {
-                let _scope = repair_owner.as_deref().map(crate::trace::enter_macro);
+                let _scope = repair_owner.as_deref().map(crate::trace::enter_scope);
                 let purpose = match request.method.as_str() {
                     "ai.editMacro" => Edit,
                     "ai.organize" => Organize,

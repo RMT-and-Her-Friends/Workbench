@@ -115,7 +115,10 @@ try{
     await toggle(name,true)
     const text=app.reviews.at(-1).text
     assert.ok(text.includes('提供服务　'+id)&&text.includes('调用宿主工具'),text)
-    assert.ok(text.includes(id==='macro'?'后台启动':'模型配置和 API 密钥'))
+    if(id==='macro')assert.ok(text.includes('后台启动'))
+    else for(const grant of ['读取环境变量','API 密钥','RMT_AI_BASE_URL','RMT_AI_MODEL','RMT_AI_API_KEY']){
+      assert.ok(text.includes(grant),'missing declared grant '+grant)
+    }
   }
   await expectProviders()
   console.log('PASS unsigned renamed EXEs, reject conflicts and denied approval, uninstall and switch without a host rebuild')

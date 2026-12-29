@@ -4,11 +4,17 @@
 mod native;
 mod tasks;
 use host::{Proxy, reply, send};
-use native::{host, journal, mcp, plugins};
+use native::{domain, host, journal, trace};
+mod mcp;
+mod plugins {
+    use serde::Deserialize;
+    use sha2::{Digest, Sha256};
+    use std::{collections::BTreeMap, sync::LazyLock};
+    include!("../../src/builtin_policy.rs");
+}
+
 use serde_json::{Value, json};
 use std::{sync::Arc, thread};
-#[path = "../../src/domain.rs"]
-mod domain;
 mod inbox;
 mod macro_engine;
 mod macros;
@@ -18,8 +24,6 @@ use receipts::service_error_code;
 mod tool_executor;
 #[path = "../../src/tools.rs"]
 mod tools;
-#[path = "../../src/trace.rs"]
-mod trace;
 #[path = "../../src/upgrade.rs"]
 mod upgrade;
 use domain::valid_id;
@@ -41,6 +45,13 @@ fn main() -> Result<(), String> {
     if std::env::args().nth(1).as_deref() == Some("--macro-worker") {
         return macro_engine::worker::serve();
     }
+    host::set_hooks(
+        |event, data| {
+            tasks::observe(event, data);
+            event != "macro.lifecycle"
+        },
+        service_error_code,
+    );
     let root = native::connect("macro")?;
     let proxy = Proxy;
     let registry = Arc::new(mcp::Registry);
@@ -186,7 +197,7 @@ fn main() -> Result<(), String> {
                             .filter(|v| valid_id(v))
                             .unwrap_or_default(),
                         text,
-                        json!({"macroId":params["macroId"].as_str().filter(|v|v.len()<=128&&v.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'-'|b'_')))}),
+                        json!({"itemId":params["macroId"].as_str().filter(|v|v.len()<=128&&v.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'-'|b'_')))}),
                     );
                 }
                 response

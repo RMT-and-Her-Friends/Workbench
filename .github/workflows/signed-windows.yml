@@ -9,10 +9,6 @@ on:
         options: [verify, beta, stable]
         default: verify
         required: true
-      ui_version:
-        description: 独立界面版本（留空时只打包工作台和插件）
-        type: string
-        required: false
 
 permissions:
   contents: read
@@ -80,10 +76,9 @@ jobs:
           name: release-input-${{ github.run_id }}
           path: dist/release-input
       - run: python -I -m pip install --only-binary=':all:' cryptography==49.0.0
-      - run: python -I tools/openssh-release.py sign $env:CHANNEL $env:UI_VERSION
+      - run: python -I tools/openssh-release.py sign $env:CHANNEL
         env:
           CHANNEL: ${{ inputs.mode }}
-          UI_VERSION: ${{ inputs.ui_version }}
           RELEASE_PUBLIC_KEY: ${{ secrets.RELEASE_PUBLIC_KEY }}
           RELEASE_PRIVATE_KEY: ${{ secrets.RELEASE_PRIVATE_KEY }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

@@ -1,14 +1,16 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "rmt-ai-service",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "displayName": "AI 服务",
   "description": "模型连接、会话存储和 Agent 运行。",
   "extensions": {
     "local.rmt.workbench": {
       "requires": {
         "capabilities": [
-          "services.capabilities.v1"
+          "services.capabilities.v1",
+          "services.skills.v1",
+          "services.environment.v1"
         ]
       },
       "runtimeService": {
@@ -20,7 +22,12 @@
           "journal.write",
           "tools.catalog",
           "tools.remember",
-          "model.environment"
+          "service.environment"
+        ],
+        "environment": [
+          "RMT_AI_BASE_URL",
+          "RMT_AI_MODEL",
+          "RMT_AI_API_KEY"
         ],
         "taskSource": "chat",
         "provides": {
@@ -141,6 +148,13 @@
             "decide": {
               "approval": "decision",
               "timeout": 120000
+            }
+          },
+          "policySources": {
+            "interactive": {
+              "label": "对话",
+              "title": "AI 工具",
+              "help": "勾选只决定本次对话可以申请哪些工具。右侧授权对所有对话生效，允许后结果可能发送至模型服务。"
             }
           },
           "toolSets": {

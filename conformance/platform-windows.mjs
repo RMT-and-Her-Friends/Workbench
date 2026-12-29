@@ -94,7 +94,7 @@ try{
   assert.equal((await call('services.list'))[0].name,'echo')
   console.log('PASS minimal recovery, diagnostics and external service installation')
   await stop()
-  await stage(['rmt-workbench-ui','rmt-macro-service','rmt-ai-service'])
+  await stage(['rmt-workbench-ui.zip','rmt-macro-service','rmt-ai-service'])
   await start()
   const stamp=await install('examples/service-client','example-client')
   const args={caller:'example-client',stamp,service:'echo',version:1,operation:'say',params:{text:'test'}}

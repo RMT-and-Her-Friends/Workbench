@@ -38,7 +38,7 @@ pub(super) fn skipped(owner: &str, trigger: &str, reason: &str) -> Value {
             "info",
             "",
             &format!("已跳过自动触发，{reason}。"),
-            json!({"macroId":owner,"triggerId":trigger}),
+            json!({"itemId":owner,"triggerId":trigger}),
         );
     }
     json!({"macroId":owner,"triggerId":trigger,"reason":reason})
@@ -846,7 +846,7 @@ impl Scheduler {
                             "error",
                             "",
                             "触发器监测未能启动",
-                            json!({"macroId":w.binding.owner,"triggerId":w.binding.id}),
+                            json!({"itemId":w.binding.owner,"triggerId":w.binding.id}),
                         );
                     }
                     w.observe(Err(message));
@@ -901,7 +901,7 @@ impl Scheduler {
                         "error",
                         "",
                         "触发器监测失败",
-                        json!({"macroId":w.binding.owner,"triggerId":w.binding.id}),
+                        json!({"itemId":w.binding.owner,"triggerId":w.binding.id}),
                     );
                 }
             }

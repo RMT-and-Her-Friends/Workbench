@@ -49,8 +49,8 @@ export function editableReferences(node,visit){
   }
 }
 
-export {branches} from '../../sdk/core.js'
-import {branches} from '../../sdk/core.js'
+export {branches} from './tool-dependencies.js'
+import {branches} from './tool-dependencies.js'
 
 export const loopBody=(n,isLoop)=>n.kind==='while'||n.kind==='flow'&&isLoop(n)
 

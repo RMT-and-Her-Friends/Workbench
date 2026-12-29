@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {spawnSync} from 'node:child_process'
 import {fileURLToPath} from 'node:url'
-import {setUIContributions,fieldEditor,pluginViews} from '../ui/contributions.js'
+import {setUIContributions,pluginViews} from '../sdk/platform/contributions.js'
+import {fieldEditor} from '../packs/macro/form.js'
 import {defaults,parameterView,presetIssue,validateArgs} from '../packs/macro/fields.js'
 
 const example=new URL('../packs/examples/file-events/',import.meta.url)

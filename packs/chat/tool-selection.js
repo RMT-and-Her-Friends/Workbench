@@ -3,7 +3,7 @@
 export function presetGroups(items) {
   const groups = new Map()
   for (const item of items) {
-    if (item.blocked || item.group === 'external' || item.group === 'skill' || item.macro?.macroOnly) continue
+    if (item.blocked || item.group === 'external' || item.group === 'skill' || item.policyScopes&&!item.policyScopes.includes('chat')) continue
     if (!groups.has(item.group)) groups.set(item.group,[])
     groups.get(item.group).push(item.name)
   }

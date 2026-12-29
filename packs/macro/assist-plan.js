@@ -1,7 +1,7 @@
 import {walkSteps,findCalls} from './action-links.js'
 import {variableLinks} from './variable-links.js'
 import {defaults} from './fields.js'
-import {actionKey as keyOf,savedDefinition} from '../../sdk/core.js'
+import {actionKey as keyOf,savedDefinition} from './tool-definition.js'
 
 const own=(o,key)=>Object.hasOwn(o,key)
 const record=o=>!!o&&typeof o==='object'&&!Array.isArray(o)

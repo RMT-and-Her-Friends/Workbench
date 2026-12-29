@@ -1,12 +1,13 @@
+import {workbenchKeys} from '../packs/workbench/keymap.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {createCommands as registry,shortcut as dispatch} from '../ui/commands.js'
+import {createCommands as registry,shortcut as dispatch} from '../sdk/platform/commands.js'
 import * as editorKeys from '../packs/macro/shortcuts.js'
 import * as chatKeys from '../packs/chat/shortcuts.js'
-const shortcut=(e,context)=>dispatch(e,context,context.macro?editorKeys.resolve:chatKeys.resolve)
+const shortcut=(e,context)=>dispatch(e,context,workbenchKeys(context.macro?editorKeys:chatKeys).resolve)
 function createCommands(){
   const commands=registry()
-  commands.setKeymap(editorKeys)
+  commands.setKeymap(workbenchKeys(editorKeys))
   return commands
 }
 

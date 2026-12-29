@@ -32,10 +32,10 @@ impl Fixture {
 
     fn install(&self, version: &str) -> Value {
         let bytes = self.ui(&manifest(version));
-        let info = preview(&State::read(&self.home).unwrap(), &bytes, self.key)
+        let info = preview(&State::read(&self.home).unwrap(), &bytes, Ok(self.key))
             .unwrap()
             .1;
-        install_with(&self.home, &bytes, &info, self.key).unwrap()
+        install_with(&self.home, &bytes, &info, Ok(self.key)).unwrap()
     }
 
     fn load(&self) -> Frontend {
@@ -54,6 +54,125 @@ fn manifest(version: &str) -> Value {
         {"path":"index.html","text":"<script type=\"module\" src=\"./main.js\"></script>"},
         {"path":"main.js","text":"export const ok = true"}
     ]})
+}
+
+fn archive(files: &std::collections::BTreeMap<String, Vec<u8>>) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    use zip::{ZipWriter, write::SimpleFileOptions};
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    for (path, bytes) in files {
+        zip.start_file(path, SimpleFileOptions::default()).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+#[cfg(feature = "native-services")]
+#[test]
+fn default_zip_is_repairable_offline_and_checks_every_asset() {
+    let f = Fixture::new();
+    let expected: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/workbench.json"))).unwrap();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("packs/workbench");
+    let mut files = expected
+        .into_keys()
+        .map(|p| {
+            let raw = fs::read(dir.join(&p)).unwrap();
+            (p, raw)
+        })
+        .collect();
+    let bytes = archive(&files);
+    verify_default(&bytes).unwrap();
+    let no_key = Err("missing key");
+    let (_, info) = preview(&State::default(), &bytes, no_key).unwrap();
+    assert_eq!(info["version"], DEFAULT_VERSION);
+    assert_eq!(info["pinned"], true);
+    assert_eq!(info["signed"], false);
+    install_with(&f.home, &bytes, &info, no_key).unwrap();
+    let ui = load_with(&f.home, false, no_key);
+    assert!(!ui.recovery());
+    assert_eq!(ui.status()["activeName"], "rmt-workbench-ui");
+    assert!(ui.asset("/ui/styles/shell.css").is_some());
+    assert!(ui.asset("/ui/views/window.js").is_some());
+    assert!(ui.asset("/ui/plugin.json").is_none());
+    ui.ready(&f.home).unwrap();
+    assert_eq!(status(&f.home)["pending"], false);
+    files.get_mut("views/window.js").unwrap().push(b' ');
+    let altered = archive(&files);
+    assert!(verify_default(&altered).is_err());
+    assert!(install_with(&f.home, &altered, &info, no_key).is_err());
+    assert_eq!(load_with(&f.home, false, no_key).status()["builtin"], false);
+}
+
+#[test]
+fn only_explicit_signed_workbenches_can_replace_the_shell_and_roll_back() {
+    let f = Fixture::new();
+    let doc = json!({
+        "$schema":"https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+        "name":"alternative-shell", "version":"0.1.0",
+        "extensions":{"local.rmt.workbench":{
+            "requires":{"host":format!("={HOST}")},
+            "workbench":{"api":UI_API,"entry":"index.html","modules":["views/start.js","styles/ui.css"]}
+        }}
+    });
+    let build = |doc: &Value| {
+        archive(&std::collections::BTreeMap::from([
+            ("plugin.json".into(), serde_json::to_vec(doc).unwrap()),
+            (
+                "index.html".into(),
+                b"<link href='./styles/ui.css'><script src='./views/start.js'></script>".to_vec(),
+            ),
+            (
+                "views/start.js".into(),
+                b"export const started = true".to_vec(),
+            ),
+            ("styles/ui.css".into(), b"body {}".to_vec()),
+        ]))
+    };
+    let raw = build(&doc);
+    assert!(release::is_workbench(&raw).unwrap());
+    let key = Ok(f.key);
+    assert!(release::parse_package(key, &raw).is_err());
+    let mut ordinary = doc.clone();
+    ordinary["extensions"]["local.rmt.workbench"] = json!({"frontend":{"api":1}});
+    let ordinary = build(&ordinary);
+    assert!(!release::is_workbench(&ordinary).unwrap());
+    assert!(release::parse_package(key, &f.sign(release::PLUGIN, &ordinary)).is_err());
+    let mut mixed = doc.clone();
+    mixed["extensions"]["local.rmt.workbench"]["frontend"] = json!({"api":1});
+    assert!(release::parse_package(key, &f.sign(release::PLUGIN, &build(&mixed))).is_err());
+    for (field, value) in [
+        ("/workbench/api", json!(UI_API + 1)),
+        ("/workbench/entry", json!("views/start.js")),
+        ("/workbench/modules", json!(["views/start.js"])),
+        ("/workbench/modules/1", json!("views/start.js")),
+        ("/requires/host", json!(">9999.0.0")),
+    ] {
+        let mut bad = doc.clone();
+        *bad["extensions"]["local.rmt.workbench"]
+            .pointer_mut(field)
+            .unwrap() = value;
+        let signed = f.sign(release::PLUGIN, &build(&bad));
+        assert!(release::parse_package(key, &signed).is_err(), "{field}");
+    }
+    f.install("100.0.1");
+    f.load().ready(&f.home).unwrap();
+    let bytes = f.sign(release::PLUGIN, &raw);
+    let state = State::read(&f.home).unwrap();
+    let (record, info) = preview(&state, &bytes, key).unwrap();
+    assert_eq!(info["kind"], "frontend");
+    assert_eq!(info["signed"], true);
+    assert_eq!(info["pinned"], false);
+    install_with(&f.home, &bytes, &info, key).unwrap();
+    assert_eq!(record.path(&f.home).extension().unwrap(), "rmtplugin");
+    let ui = f.load();
+    assert_eq!(ui.status()["activeVersion"], "0.1.0");
+    assert!(ui.asset("/ui/views/start.js").is_some());
+    assert!(ui.asset("/ui/updates.js").is_none());
+    assert!(ui.asset("/ui/recovery.js").is_none());
+    ui.ready(&f.home).unwrap();
+    rollback_with(&f.home, key).unwrap();
+    assert_eq!(f.load().status()["activeVersion"], "100.0.1");
 }
 
 #[test]
@@ -78,20 +197,30 @@ fn signature_binds_kind_key_and_all_bytes() {
 #[test]
 fn preview_and_startup_keep_the_actual_ui_protocol() {
     let f = Fixture::new();
+    // A compatible signed UI predating this host upgrade has no plugin
+    // fields in its persisted record, and can now equal the host version.
+    let legacy = f.ui(&manifest(HOST));
+    let digest = crate::plugins::digest(&legacy);
+    let dir = directory(&f.home, true).unwrap();
+    fs::write(dir.join(format!("{digest}.rmtui")), legacy).unwrap();
+    let state = json!({"phase":"Ready", "previous":null,
+        "installed":{"version":HOST,"sha256":digest}});
+    fs::write(dir.join("state.json"), state.to_string()).unwrap();
+    assert_eq!(f.load().status()["activeVersion"], HOST);
     for (version, api) in [("100.0.1", UI_API), ("100.0.2", UI_API)] {
         let mut doc = manifest(version);
         doc["api"] = json!(api);
         let bytes = f.ui(&doc);
-        let (_, info) = preview(&State::read(&f.home).unwrap(), &bytes, f.key).unwrap();
+        let (_, info) = preview(&State::read(&f.home).unwrap(), &bytes, Ok(f.key)).unwrap();
         assert_eq!(info["api"], api);
-        install_with(&f.home, &bytes, &info, f.key).unwrap();
+        install_with(&f.home, &bytes, &info, Ok(f.key)).unwrap();
         let page = f.load();
         assert_eq!(page.api(), api);
         page.ready(&f.home).unwrap();
     }
     let mut future = manifest("100.0.3");
     future["api"] = json!(UI_API + 1);
-    assert!(preview(&State::read(&f.home).unwrap(), &f.ui(&future), f.key).is_err());
+    assert!(preview(&State::read(&f.home).unwrap(), &f.ui(&future), Ok(f.key)).is_err());
     assert_eq!(f.load().status()["activeVersion"], "100.0.2");
 }
 
@@ -116,7 +245,10 @@ fn even_signed_files_must_match_the_host_and_asset_policy() {
     ] {
         let mut bad = valid.clone();
         *bad.pointer_mut(path).unwrap() = value;
-        assert!(release::parse(f.key, &f.ui(&bad)).is_err(), "{path}");
+        assert!(
+            preview(&State::default(), &f.ui(&bad), Ok(f.key)).is_err(),
+            "{path}"
+        );
     }
     for path in [
         "main.js",
@@ -141,23 +273,23 @@ fn install_rechecks_preview_and_never_mixes_resources() {
     let f = Fixture::new();
     let home = &f.home;
     let bytes = f.ui(&manifest("100.0.1"));
-    let info = preview(&State::read(home).unwrap(), &bytes, f.key)
+    let info = preview(&State::read(home).unwrap(), &bytes, Ok(f.key))
         .unwrap()
         .1;
     assert!(!home.join("frontend").exists());
     let mut changed = manifest("100.0.1");
     changed["files"][1]["text"] = json!("export const ok = null");
-    assert!(install_with(home, &f.ui(&changed), &info, f.key).is_err());
+    assert!(install_with(home, &f.ui(&changed), &info, Ok(f.key)).is_err());
     assert_eq!(
-        install_with(home, &bytes, &info, f.key).unwrap()["pending"],
+        install_with(home, &bytes, &info, Ok(f.key)).unwrap()["pending"],
         true
     );
-    assert!(install_with(home, &bytes, &info, f.key).is_err());
+    assert!(install_with(home, &bytes, &info, Ok(f.key)).is_err());
     assert!(
         preview(
             &State::read(home).unwrap(),
             &f.ui(&manifest("100.0.0")),
-            f.key
+            Ok(f.key)
         )
         .is_err()
     );
@@ -168,7 +300,9 @@ fn install_rechecks_preview_and_never_mixes_resources() {
     );
     let ui = f.load();
     assert_eq!(ui.status()["activeVersion"], "100.0.1");
-    assert!(ui.asset("/ui/protocol.js").is_none());
+    assert!(ui.asset("/ui/protocol.js").is_some());
+    assert!(ui.asset("/ui/recovery.js").is_none());
+    assert!(ui.asset("/ui/updates.js").is_none());
     assert!(ui.asset("/ui/index.html").is_some());
     ui.ready(home).unwrap();
     assert_eq!(status(home)["pending"], false);

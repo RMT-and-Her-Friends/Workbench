@@ -569,36 +569,24 @@ test('restoring a default only discards calls that inherit it',()=>{
   assert.deepEqual(explicit.steps,[argument()])
 })
 
-test('a pending extraction reuses a recovered target only if its argument still matches',()=>{
-  for(const id of ['old','new']){
+test('redo reuses a recovered target only while present and its input identity still matches',()=>{
+  for(const state of ['matching','changed','removed']){
     const h=stepHistory(),item=macro('caller',variable('step')),created=targetWith('old')
-    const items=[item,created],restored=targetWith(id)
+    const items=[item,created],restored=targetWith(state==='changed'?'new':'old')
     h.watch(item)
     item.steps=[argument()]
     h.record(item,{created})
     h.move(item,'undo',items,idle)
     assert.deepEqual(items,[item])
-    assert.deepEqual(h.restoreImpact(items,[restored]),id==='old'?[]:[item])
+    assert.deepEqual(h.restoreImpact(items,[restored]),state==='changed'?[item]:[])
     h.applyRestore(items,[restored])
     items.push(restored)
-    if(id==='old')assert.equal(h.move(item,'redo',items,idle).recovered,restored)
-    else assert.equal(h.move(item,'redo',items,idle),undefined)
-    assert.deepEqual(items,[item,restored])
+    if(state==='removed')h.remove(items.pop())
+    const redo=h.move(item,'redo',items,idle)
+    if(state==='matching')assert.equal(redo.recovered,restored)
+    if(state==='changed')assert.equal(redo,undefined)
+    assert.deepEqual(items,state==='removed'?[item]:[item,restored],state)
   }
-})
-
-test('deleting a recovered action again never resurrects its superseded extraction body',()=>{
-  const h=stepHistory(),item=macro('caller',variable('step')),created=targetWith('old')
-  const items=[item,created],recovered=targetWith('old')
-  h.watch(item)
-  item.steps=[argument()]
-  h.record(item,{created})
-  h.move(item,'undo',items,idle)
-  h.applyRestore(items,[recovered])
-  items.push(recovered)
-  h.remove(items.pop())
-  h.move(item,'redo',items,idle)
-  assert.deepEqual(items,[item])
 })
 
 test('redo cannot recreate an extracted action containing stale nested calls',()=>{

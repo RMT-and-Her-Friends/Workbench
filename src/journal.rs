@@ -13,14 +13,14 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicU8, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicU64, Ordering::Relaxed},
         mpsc::{self, SyncSender},
     },
     thread::{self, JoinHandle},
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const SOURCES: [&str; 5] = ["app", "macro", "ai", "plugin", "mcp"];
+const SOURCES: [&str; 3] = ["app", "plugin", "mcp"];
 const LEVELS: [&str; 5] = ["off", "error", "warn", "info", "debug"];
 const RECENT: usize = 512;
 const UNAVAILABLE: &str = "日志服务未启动。";
@@ -78,7 +78,7 @@ impl Settings {
         }
         if !LEVELS.contains(&next.level.as_str())
             || next.sources.iter().any(|(source, level)| {
-                !SOURCES.contains(&source.as_str()) || !LEVELS.contains(&level.as_str())
+                !crate::domain::valid_tool_id(source) || !LEVELS.contains(&level.as_str())
             })
         {
             return Err("未知的日志来源或级别。".into());
@@ -117,16 +117,19 @@ enum Command {
 
 #[derive(Default)]
 struct State {
-    thresholds: [AtomicU8; SOURCES.len()],
+    thresholds: RwLock<(u8, BTreeMap<String, u8>)>,
     dropped: AtomicU64,
     status: Mutex<(u64, u64)>,
 }
 
 impl State {
     fn update(&self, settings: &Settings) {
-        for (threshold, source) in self.thresholds.iter().zip(SOURCES) {
-            threshold.store(settings.threshold(source), Relaxed);
-        }
+        let sources = settings
+            .sources
+            .keys()
+            .map(|source| (source.clone(), settings.threshold(source)))
+            .collect();
+        *self.thresholds.write().unwrap() = (settings.threshold(""), sources);
     }
 
     fn changed(&self, error: bool) {
@@ -187,17 +190,17 @@ pub fn revision() -> (u64, u64) {
 }
 
 fn accepts(state: &State, source: &str, level: &str) -> bool {
-    let Some(index) = SOURCES.iter().position(|v| *v == source) else {
+    let Ok(thresholds) = state.thresholds.try_read() else {
         return false;
     };
     let Some(rank) = LEVELS.iter().position(|v| *v == level) else {
         return false;
     };
-    rank > 0 && rank <= state.thresholds[index].load(Relaxed) as usize
+    rank > 0 && rank <= *thresholds.1.get(source).unwrap_or(&thresholds.0) as usize
 }
 
 pub fn service_source(id: &str) -> &str {
-    if SOURCES.contains(&id) && !matches!(id, "app" | "mcp") {
+    if crate::domain::valid_tool_id(id) && !SOURCES.contains(&id) {
         id
     } else {
         "plugin"
@@ -215,14 +218,10 @@ pub fn enabled(source: &str, level: &str) -> bool {
 pub fn record(source: &str, level: &str, trace: &str, message: &str, mut detail: Value) {
     let Ok(slot) = CLIENT.try_read() else { return };
     let Some(client) = slot.as_ref() else { return };
-    if !trace.is_empty()
-        && source != "macro"
-        && detail.is_object()
-        && detail.get("macroId").is_none()
-    {
-        let macro_id = crate::trace::macro_id();
-        if !macro_id.is_empty() {
-            detail["macroId"] = Value::String(macro_id);
+    if !trace.is_empty() && detail.is_object() && item_id(&detail).is_null() {
+        let scope = crate::trace::scope();
+        if !scope.is_empty() {
+            detail["itemId"] = Value::String(scope);
         }
     }
     client.record(source, level, trace, message, detail);
@@ -394,7 +393,13 @@ impl Store {
             if let Some(file) = &mut output {
                 file.write(entry).map_err(|_| "无法写入日志导出文件。")?;
             } else if items.len() < filter.limit {
-                items.push(json!(entry));
+                let mut row = json!(entry);
+                if let Some(detail) = row["detail"].as_object_mut()
+                    && let Some(legacy) = detail.remove("macroId")
+                {
+                    detail.entry("itemId").or_insert(legacy);
+                }
+                items.push(row);
             } else {
                 more = true;
                 return Ok(false);
@@ -429,11 +434,26 @@ impl Store {
     }
 }
 
+// Logs written before generic workspace indexing used a single resource type.
+// Keep old archives readable and leave the original files untouched.
+fn item_id(detail: &Value) -> &Value {
+    detail.get("itemId").unwrap_or(&detail["macroId"])
+}
+
+pub(crate) fn describe_sources(settings: &mut Value, providers: impl Iterator<Item = String>) {
+    let mut names = std::collections::BTreeSet::from(SOURCES.map(String::from));
+    if let Some(saved) = settings["sources"].as_object() {
+        names.extend(saved.keys().cloned());
+    }
+    names.extend(providers.map(|id| service_source(&id).to_owned()));
+    settings["availableSources"] = json!(names);
+}
+
 struct Filter<'a> {
     source: &'a str,
     level: &'a str,
     trace: &'a str,
-    macro_id: String,
+    item_id: String,
     node_id: String,
     q: String,
     from: u64,
@@ -460,7 +480,11 @@ impl<'a> Filter<'a> {
             source: text("source"),
             level: text("level"),
             trace: text("trace"),
-            macro_id: id("macroId")?,
+            item_id: id(if params.get("itemId").is_some() {
+                "itemId"
+            } else {
+                "macroId"
+            })?,
             node_id: id("nodeId")?,
             q: text("q").trim().to_lowercase(),
             from: number("from", 0)?,
@@ -482,7 +506,7 @@ impl<'a> Filter<'a> {
             && (self.source.is_empty() || self.source == entry.source)
             && (self.level.is_empty() || self.level == entry.level)
             && (self.trace.is_empty() || self.trace == entry.trace)
-            && id_matches(&self.macro_id, &entry.detail["macroId"])
+            && id_matches(&self.item_id, item_id(&entry.detail))
             && id_matches(&self.node_id, &entry.detail["nodeId"])
             && (self.q.is_empty()
                 || entry.message.to_lowercase().contains(&self.q)

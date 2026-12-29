@@ -1,3 +1,4 @@
+import {packageUI} from '../tools/stage-plugins.mjs'
 // No production signing keys, user profile or live install. Exercise the real
 // WebView2 file control and ship a distinct index to catch mixed asset sources.
 import assert from 'node:assert/strict'
@@ -32,10 +33,16 @@ const role=name=>'[data-role="'+name+'"]'
 const status=()=>ui("import('./protocol.js').then(({request})=>request('updates.status'))")
 const plugin=async(name='file-events')=>(await status()).plugins.find(p=>p.name===name)
 const wait=expr=>app.main.wait(expr)
-async function click(name,selector=role(name)){
+async function click(name,selector=role(name),page=app.main){
   const e=q(selector)
-  await wait(e+'?.getClientRects().length && !'+e+'.disabled && !'+e+'.closest("[inert]")')
-  await ui(e+'.click();true')
+  await page.wait(e+'?.getClientRects().length && !'+e+'.disabled && !'+e+'.closest("[inert]")')
+  await page.eval(e+'.click();true')
+}
+async function openUpdates(page=app.main){
+  await click('updates',undefined,page)
+  // Workspace buttons ask the parent shell to present the package manager.
+  await wait(q('#updates')+'.open')
+  await idle()
 }
 const button=(name,plugin)=>click('updates-'+name,plugin?'.update-row[data-plugin="'+plugin+'"] '+role('updates-'+name):undefined)
 async function idle(error=false){
@@ -55,6 +62,8 @@ async function choose(file,error=false){
 }
 async function confirm(){
   await button('confirm')
+  // Workspace impact checks finish asynchronously before the install starts.
+  await wait('!'+q(role('updates-confirm'))+' || '+q('.updates-status')+'.dataset.error==="true"')
   await idle()
 }
 async function start(readyTimeout){
@@ -68,8 +77,9 @@ async function start(readyTimeout){
     throw error
   }
   await until('UI acknowledged',async()=>!(await status()).frontend.pending)
-  await click('updates')
-  await idle()
+  if(await ui('document.body.classList.contains("workspace-active")'))
+    await click('workbench','.workspace-tabs button:first-child')
+  await openUpdates()
 }
 
 async function community(){
@@ -90,19 +100,21 @@ async function community(){
   const guides=()=>ui('[...document.querySelectorAll(".plugin-guide[data-plugin=file-events] strong")].map(el=>el.textContent).sort()')
   assert.deepEqual(await guides(),['文件标签','监听文件变化'].sort())
   await button('close')
-  await click('macro-new')
-  await click('macro-add')
-  await click('label','[data-macro-tool$="__file_label"]')
-  await wait('!!'+q('[data-editor=slider]')+' && !!'+q('[data-editor=color]'))
-  assert.deepEqual(await ui('[...document.querySelectorAll(".mf-section")].map(el=>el.textContent)'),['标签内容','外观'])
-  const values=()=>ui('["size","color"].map(k=>document.querySelector("[data-param="+k+"]").value)')
+  let editor=await app.main.workspace('rmt-macro')
+  const macro=(name,selector)=>click(name,selector,editor)
+  await macro('macro-new')
+  await macro('macro-add')
+  await macro('label','[data-macro-tool$="file_label"]')
+  await editor.wait('!!'+q('[data-editor=slider]')+' && !!'+q('[data-editor=color]'))
+  assert.deepEqual(await editor.eval('[...document.querySelectorAll(".mf-section")].map(el=>el.textContent)'),['标签内容','外观'])
+  const values=()=>editor.eval('["size","color"].map(k=>document.querySelector("[data-param="+k+"]").value)')
   const old=await values()
-  await click('macro-preset')
+  await macro('macro-preset')
   assert.deepEqual(await values(),['24','#c85036'])
-  await click('macro-undo')
+  await macro('macro-undo')
   assert.deepEqual(await values(),old)
   console.log('PASS ZIP install, explicit trust, plugin form controls, grouped fields, one-step preset undo')
-  await wait(q(role('macro-save'))+'.textContent.includes("已保存")')
+  await editor.wait(q(role('macro-save'))+'.textContent.includes("已保存")')
   await app.close()
   app=null
   const library=path.join(home,'macros','library.json')
@@ -119,27 +131,31 @@ async function community(){
   await writeFile(library,JSON.stringify(book))
   await start()
   await button('close')
-  await click('settings')
-  await click('security')
-  await click('authorize schedule','.security [data-macro-id=scheduled] '+role('permission-trust'))
-  await wait(q('.security [data-macro-id=scheduled]')+'.innerText.includes("已信任")')
-  await click('security-done')
-  await ui('document.querySelector("#settings").close();true')
-  await click('scheduled','[data-macro-id=scheduled]')
-  await click('macro-run')
-  await wait(q(role('macro-status'))+'.dataset.state==="running"')
-  await click('updates')
+  editor=await app.main.workspace('rmt-macro')
+  await macro('security')
+  const scheduled='.security [data-macro-id=scheduled]'
+  await editor.wait('!!'+q(scheduled))
+  if(await editor.eval('!!'+q(scheduled+' '+role('permission-trust'))))
+    await macro('authorize schedule',scheduled+' '+role('permission-trust'))
+  await editor.wait(q(scheduled)+'.innerText.includes("已信任")')
+  await macro('security-done')
+  await macro('scheduled','[data-macro-id=scheduled]')
+  await macro('macro-run')
+  await editor.wait(q(role('macro-status'))+'.dataset.state==="running"')
+  await openUpdates(editor)
   await button('disable','file-events')
-  const impact=()=>ui(q(role('updates-impact'))+'.innerText')
+  const impact=()=>wait(q(role('updates-impact'))+'?.innerText')
   assert.match(await impact(),/1 个进行中任务/)
   const {reviewShot}=await import('./windows.mjs')
   await reviewShot(app,'16-impact')
   assert.match(await impact(),/每日归档/)
   await button('back')
   await button('close')
-  await click('macro-stop')
-  await wait(q(role('macro-status'))+'.dataset.state==="stopped"')
-  await click('updates')
+  // Opening the manager selects the shell. Return to the same running macro.
+  await click('macro','button[data-workspace=rmt-macro]')
+  await macro('macro-stop')
+  await editor.wait(q(role('macro-status'))+'.dataset.state==="stopped"')
+  await openUpdates(editor)
   await choose(v2)
   assert.match(await impact(),/生成文件标签/)
   assert.match(await impact(),/每日归档/)
@@ -152,16 +168,16 @@ async function community(){
   assert.equal((await plugin()).enabled,false)
   await button('enable','file-events')
   await confirm()
-  const report=await ui(q(role('updates-report'))+'.innerText')
+  const report=await wait(q(role('updates-report'))+'?.innerText')
   assert.match(report,/生成文件标签.*步骤 1.*file_label.*需核对定义/)
   await reviewShot(app,'16-check')
   await button('review')
-  await wait('!!document.querySelector("#macro-pop[open] [data-role=macro-tool-review]")')
-  await click('review close','#macro-pop .dialog-title button')
+  await editor.wait('!!document.querySelector("#macro-pop[open] [data-role=macro-tool-review]")')
+  await macro('review close','#macro-pop .dialog-title button')
   const savedBook=await read(library)
   assert.equal(savedBook.items.find(m=>m.id===callee.id).steps[0].definition,definition)
   assert.equal(savedBook.items.find(m=>m.id==='scheduled').triggers[0].enabled,true)
-  await click('updates')
+  await openUpdates(editor)
   await button('disable','file-events')
   await confirm()
   console.log('PASS active caller, enabled schedule and plugin references shown before disable, changed definition requires review after update')
@@ -196,7 +212,7 @@ async function signedUpdates(){
   await copyFile(original,process.env.RMT_WORKBENCH_EXE)
   const basic=path.join(bin,'plugins','rmt-basic')
   await cp(path.join(path.dirname(original),'plugins','rmt-basic'),basic,{recursive:true})
-  for(const name of ['rmt-workbench-ui','rmt-macro-service','rmt-ai-service','rmt-chat.zip','rmt-macro.zip']){
+  for(const name of ['rmt-workbench-ui.zip','rmt-macro-service','rmt-ai-service','rmt-chat.zip','rmt-macro.zip']){
     await cp(path.join(path.dirname(original),'plugins',name),path.join(bin,'plugins',name),{recursive:true})
   }
   const first=(await read(path.join(basic,'plugin.json'))).version
@@ -204,14 +220,15 @@ async function signedUpdates(){
   await writeFile(key,privateKey.export({format:'pem',type:'pkcs8'}),{mode:0o600})
   await writeFile(path.join(bin,process.env.RMT_TEST_DISTRIBUTION?'rmt-test.pub':'rmt-release.pub'),sign('public',key))
   await start()
-  const expected=(await readFile('Cargo.toml','utf8')).match(/^version = "([^"]+)"/m)[1]
+  const expected=(await read('packs/workbench/plugin.json')).version
   const initial=await status()
   assert.equal(initial.frontend.builtinVersion,expected)
   assert.equal(initial.ui.activeVersion,expected)
-  console.log('PASS running host and embedded UI match Cargo.toml '+expected)
+  console.log('PASS running workbench matches plugin.json '+expected)
   const prefs=path.join(home,'plugins.enabled.json')
   assert.equal((await plugin('rmt-basic')).enabled,true)
   await button('disable','rmt-basic')
+  await wait('!!'+q('.update-row[data-plugin=rmt-basic] '+role('updates-enable')))
   await idle()
   await app.close()
   app=null
@@ -221,8 +238,12 @@ async function signedUpdates(){
   assert.equal((await plugin('rmt-basic')).enabled,false)
   assert.equal(await readFile(prefs,'utf8'),'{')
   assert.match(await ui(q('[data-role=plugins]')+'.textContent'),/plugins\.enabled\.json/)
+  await app.close()
+  app=null
   await writeFile(prefs,savedPrefs)
+  await start()
   await button('enable','rmt-basic')
+  await wait('!!'+q('.update-row[data-plugin=rmt-basic] '+role('updates-disable')))
   await idle()
   assert.equal((await plugin('rmt-basic')).enabled,true)
   console.log('PASS corrupted settings keep bundled plugins off and preserve the damaged file')
@@ -252,13 +273,14 @@ async function signedUpdates(){
   console.log('PASS unsigned replacement denied, signed bundled plugin updated and restored')
 
   const source=path.join(base,'ui')
-  await cp('ui',source,{recursive:true})
-  for(const file of ['index.html','shell.js'])await copyFile(path.join('packs/workbench',file),path.join(source,file))
+  await cp('packs/workbench',source,{recursive:true})
   const index=path.join(source,'index.html'),html=await readFile(index,'utf8')
   async function frontend(version){
     await writeFile(index,html.replace('<html ','<html data-fixture="'+version+'" '))
-    const file=path.join(base,version+'.rmtui')
-    sign('ui',source,version,'>=0.9.0',key,file)
+    const file=path.join(base,version+'.rmtplugin')
+    const manifest=path.join(source,'plugin.json')
+    await writeFile(manifest,JSON.stringify({...await read(manifest),version}))
+    sign('plugin',path.join(base,packageUI(source,base)),key,file)
     return file
   }
   const a=await frontend('100.0.1'),b=await frontend('100.0.2')
@@ -291,8 +313,8 @@ async function signedUpdates(){
   assert.match(recovered.ui.warning,/不兼容/)
   assert.equal(recovered.frontend.installedVersion,null)
   assert.equal(await ui('document.documentElement.dataset.fixture'),undefined)
-  console.log('PASS API 2 package rejected during preview and previously installed copy falls back to embedded UI')
-  const damaged=path.join(base,'bad.rmtui'),bytes=await readFile(a)
+  console.log('PASS API 2 package rejected during preview and previously installed copy falls back to default workbench')
+  const damaged=path.join(base,'bad.rmtplugin'),bytes=await readFile(a)
   bytes[100]^=1
   await writeFile(damaged,bytes)
   await button('frontend')
@@ -311,15 +333,17 @@ async function signedUpdates(){
   assert.equal(await ui('document.documentElement.dataset.fixture'),'100.0.1')
   assert.equal((await status()).frontend.installedVersion,'100.0.1')
   assert.equal((await status()).ui.api,3)
-  assert.equal(await ui(q('.welcome h1')+'.textContent'),'无法打开对话')
-  assert.equal(await ui(q(role('composer'))+'.disabled'),true)
-  await wait('!'+q(role('macro-check-tools'))+'.disabled')
   await button('close')
+  const editor=await app.main.workspace('rmt-macro')
+  await editor.wait('!'+q(role('macro-check-tools'))+'.disabled')
+  const chat=await app.main.workspace('rmt-chat')
+  await chat.wait(q('.welcome h1')+'.textContent==="无法打开对话"')
+  assert.equal(await chat.eval(q(role('composer'))+'.disabled'),true)
   await rm(chats)
   await rename(saved,chats)
-  await click('retry-chat','.suggestions button[title="重新加载"]')
-  await wait('!'+q(role('composer'))+'.disabled && !!'+q('.suggestions [data-prompt]'))
-  assert.notEqual(await ui(q('.welcome h1')+'.textContent'),'无法打开对话')
+  await click('retry-chat','.suggestions button[title="重新加载"]',chat)
+  await chat.wait('!'+q(role('composer'))+'.disabled && !!'+q('.suggestions [data-prompt]'))
+  assert.notEqual(await chat.eval(q('.welcome h1')+'.textContent'),'无法打开对话')
   await start()
   assert.equal(await ui('document.documentElement.dataset.fixture'),'100.0.1')
   console.log('PASS unavailable chats do not roll back the signed UI, retry restores the composer')
@@ -338,19 +362,20 @@ async function signedUpdates(){
   await button('frontend')
   await choose(await frontend('100.0.3'))
   await confirm()
-  await start(45000)
-  assert.ok((await status()).ui.builtin)
-  assert.match((await status()).ui.warning,/未能按时启动/)
+  await app.close()
+  app=await (await import('./windows.mjs')).launch({home,port,readyTimeout:45000,recovery:true})
+  assert.ok((await status()).ui.recovery)
+  assert.match((await status()).ui.warning,/启动超时/)
   await start()
   assert.equal(await ui('document.documentElement.dataset.fixture'),'100.0.1')
-  console.log('PASS failed startup reloads built-in UI and preserves last healthy release')
+  console.log('PASS failed startup opens recovery and preserves last healthy release')
   await button('frontend')
   await button('reset-ui')
   await confirm()
   await start()
   assert.ok((await status()).ui.builtin)
   assert.equal(await ui('document.documentElement.dataset.fixture'),undefined)
-  console.log('PASS UI signature, activation on restart, upgrade, rollback, restore embedded UI')
+  console.log('PASS UI signature, activation on restart, upgrade, rollback, restore default workbench')
 }
 
 try{

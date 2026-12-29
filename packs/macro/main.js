@@ -1,7 +1,7 @@
 import * as keymap from './shortcuts.js'
 import {trustPanel} from './security.js'
 import {listen} from './bridge.js'
-import {security,sessionButton,role,find,detail,confirmAction,notify,tool,policyLibrary,scoped,side,openSide,sideContext,selectPanel,revealGroup,dismissOverlay} from '../../sdk/workspace.js'
+import {security,sessionButton,role,find,detail,confirmAction,notify,tool,savePolicy,pluginsByName,scoped,side,openSide,sideContext,selectPanel,revealGroup,dismissOverlay} from '../../sdk/workspace.js'
 import {h,icon} from '../../sdk/core.js'
 import {windowLabel,windowChoices} from './window.js'
 import {request,runtimeEvents,Failure} from './bridge.js'
@@ -16,6 +16,7 @@ import {libraryFinder} from './library-find.js'
 import {replacementTools} from './replace.js'
 import {prepareReplacement} from './replace-change.js'
 import {variableTools} from './variable-tools.js'
+import {migrationDialog} from './tool-policies.js'
 import {prepareRename} from './variable-rename.js'
 import {repairPanel} from './repair.js'
 import {controlOptions} from './fields.js'
@@ -91,6 +92,7 @@ const state=editorState({
 })
 const {persist,stage}=state
 const permissions=security(trustPanel(state,applyMonitoring))
+const migration=migrationDialog(role('policy-review'),savePolicy)
 const upgrade='当前宿主不支持自动运行，请升级工作台主程序。'
 let legacyHost=false
 const gate=triggerGate({request,report:error=>notify(detail(error)),unsupported(){
@@ -360,7 +362,25 @@ export function reviewPlugin(plugin){
     running.push((job.parentId?'子任务':'宏')+' · '+(labels.get(id)||job.name)+' · '+job.id)
   }
   const format=({item,where,node,reason})=>[labels.get(item.id),where,node.rawName,reason].filter(Boolean).join(' · ')
-  return {macros,running,issues:issues.map(format),changes:changes.map(format)}
+  const triggers=macros.reduce((n,m)=>n+m.triggers.length,0)
+  const review=issues.length||changes.length
+  return {
+    running,
+    summary:`${macros.length} 个宏 · ${triggers} 个触发器`,
+    items:macros.map(m=>({
+      name:m.name,
+      notices:m.triggers.map(t=>'触发器 · '+t),
+      detail:m.via.length?'调用 · '+m.via.join('、'):'',
+      references:m.refs.join('，')
+    })),
+    report:macros.length?{
+      title:`宏工具复检 · ${macros.length} 个关联宏 · ${issues.length} 处需核对 · ${changes.length} 处可迁移`,
+      warnings:issues.map(format),
+      details:changes.map(change=>'兼容旧定义 · '+format(change)),
+      note:review?'未改写宏、触发器或授权。':'',
+      action:review&&!find('#macro-pop[open]')?'核对宏工具':''
+    }:null
+  }
 }
 export function checkTools(plugin){
   if(!library||!catalogReady||linkedSave)return
@@ -630,7 +650,7 @@ async function loadLibrary(){
   }catch(error){
     tree.replaceChildren(h('p','',detail(error)),button('','重新读取',loadLibrary,'reload'))
   }finally{
-    policyLibrary(()=>library?.items)
+    migration.library(()=>library?.items)
     role('macro-versions').disabled=false
   }
 }
@@ -708,7 +728,7 @@ function options(item){
   if(!folder){
     add('macro-security','安全与权限','settings',()=>permissions(item.id))
     add('macro-find','查找步骤 (Ctrl+F)','search',()=>{select(item,true);finder.open()})
-    add('macro-journal','查看日志','journal',()=>{select(item,true);journal.forMacro(item.id)})
+    add('macro-journal','查看日志','journal',()=>{select(item,true);journal.forItem(item.id)})
     if(item.action||refs.count)add('macro-references','查看引用 · '+refs.count,'search',refs.show)
     if(running(item))return
     add('macro-action','自定义动作…','layers',()=>{select(item,true);custom.configure(item)})
@@ -1633,7 +1653,7 @@ export function initMacros(config){
       if(!await saveForUpdate()||!macrosSaved())throw new Error('请先保存宏库。')
     },
     security:permissions,review:reviewPlugin,checkTools,
-    macros:()=>library?.items.filter(item=>item.kind==='macro').map(item=>({id:item.id,name:path(item).join(' / ')}))||[],
+    journalItems:()=>library?.items.filter(item=>item.kind==='macro').map(item=>({id:item.id,name:path(item).join(' / ')}))||[],
     reveal(id,nodeId){
       const item=library&&parent(id)
       if(item?.kind!=='macro'){notify('该宏已不存在。');return false}
@@ -1737,6 +1757,7 @@ export function initMacros(config){
   }
   runtimeEvents.addEventListener('catalog',({detail})=>{
     catalogVersion++
+    migration.catalog({rules:detail.policyMigration??[],tools:[...detail.tools,...(detail.flows??[])],plugins:pluginsByName})
     const macroSpec=spec=>scoped(spec,'macro')
     setCatalog({...detail,tools:detail.tools.map(macroSpec),flows:detail.flows.map(macroSpec)})
     globalFind.invalidate()
@@ -1782,14 +1803,14 @@ export function initMacros(config){
 }
 
 export function activate(ctx){
-  ctx.workspace.commands.setKeymap(keymap)
+  ctx.workspace.bindKeys(keymap)
   const taskMessages={
     warn:message=>ctx.commands.has('tasks.warn')?ctx.commands.execute('tasks.warn',message):ctx.notify(message),
     alert:name=>ctx.commands.has('tasks.alert')?ctx.commands.execute('tasks.alert',name):ctx.notify('「'+name+'」等待确认。')
   }
   ctx.onDispose(()=>{
     if(visible()&&edit)leaveMacros()
-    policyLibrary(undefined)
+    migration.library(undefined)
     document.getElementById('macro-launcher')?.remove()
   })
   const load=initMacros({...ctx.workspace,onDispose:ctx.onDispose,taskService:ctx.tasks,taskMessages})

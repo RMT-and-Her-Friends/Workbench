@@ -1,6 +1,6 @@
 <!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>若梦兔 · 恢复工作台</title>
 <style>body{font:16px/1.65 system-ui;color:#e5e8f1;background:#17191e;margin:6vh auto;padding:0 6vw;max-width:760px}button,input{font:inherit;color:inherit}button{background:#303744;border:1px solid #53596b;padding:5px 14px;border-radius:6px;cursor:pointer;margin:5px}pre{white-space:pre-wrap;overflow-wrap:anywhere}section{border-top:1px solid #414550;margin-top:20px;padding-top:20px}small{color:#b8c1d8}</style>
-<h1>恢复工作台</h1><p>默认工作台不可用。可安装插件或已签名的工作台界面包，随后退出并重新启动。</p>
+<h1>恢复工作台</h1><p>请选择<span id="bundled">与当前程序配套的 <code>rmt-workbench-ui.zip</code>，或</span>已签名的工作台插件 <code>.rmtplugin</code>。安装后退出并重新启动即可生效。</p>
 <input type="file" accept=".zip,.rmtplugin,.rmtui"><button id="install">检查安装包</button>
-<section><button id="refresh">刷新诊断</button><button id="reset">恢复默认界面</button><button id="exit">退出</button><pre></pre><div id="plugins"></div></section>
+<section><button id="refresh">刷新诊断</button><button id="rollback" hidden>回退工作台</button><button id="reset" hidden>恢复默认工作台</button><button id="exit">退出</button><pre></pre><div id="plugins"></div></section>
 <script type="module" src="./recovery.js"></script></html>

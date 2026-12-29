@@ -127,7 +127,37 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
         let session = rmt_workbench::session::Session::acquire(root).map_err(|e| {
             std::io::Error::other(format!("Acquire data session ({})", startup_fault(e)))
         })?;
+        if updates::trial_directory().is_some() {
+            migrate_workbench_zip(exe.parent().ok_or("No installation directory")?)?;
+        }
         window::run(session, owner)?;
     }
+    Ok(())
+}
+
+// 0.9.5/6 updaters accept a fixed set of archive paths. The transition
+// release carries the UI ZIP inside its signed version marker for one boot.
+fn migrate_workbench_zip(dir: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    use base64::prelude::*;
+    use rmt_workbench::storage;
+    let marker = dir.join("rmt-version.json");
+    let data = storage::read(&marker, 24 * 1024 * 1024).map_err(|_| "Missing update marker")?;
+    let mut meta: serde_json::Value = serde_json::from_slice(&data)?;
+    let Some(encoded) = meta.as_object_mut().and_then(|m| m.remove("workbenchZip")) else {
+        return Ok(());
+    };
+    if meta["version"] != env!("CARGO_PKG_VERSION") {
+        return Err("Unexpected update version".into());
+    }
+    let bytes = BASE64_STANDARD.decode(encoded.as_str().ok_or("Invalid workbench package")?)?;
+    frontend::verify_default(&bytes)?;
+    let plugins = dir.join("plugins");
+    if !plugins.symlink_metadata()?.is_dir() || dunce::canonicalize(&plugins)? != plugins {
+        return Err("Invalid plugin directory".into());
+    }
+    storage::write(&plugins.join("rmt-workbench-ui.zip"), &bytes)
+        .map_err(|_| "Failed to publish the default workbench")?;
+    storage::write(&marker, &serde_json::to_vec(&meta)?)
+        .map_err(|_| "Failed to update the version marker")?;
     Ok(())
 }

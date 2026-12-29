@@ -272,7 +272,7 @@ async function repair(){
   await app.main.wait('document.querySelector(".mr-suggestion")?.textContent.includes("目标分组")')
   assert.equal(requests.length,1)
   const [context,image]=requests[0].messages.at(-1).content
-  const records=await ui(`import('./protocol.js').then(({request})=>request('journal.list',{trace:'${runId}',macroId:'${broken.id}'})).then(log=>log.items)`)
+  const records=await ui(`import('./protocol.js').then(({request})=>request('journal.list',{trace:'${runId}',itemId:'${broken.id}'})).then(log=>log.items)`)
   assert.ok(records.some(r=>r.source==='ai'&&r.detail?.operation==='repair'&&r.detail.provider==='model'))
   assert.ok(records.some(r=>r.source==='mcp'&&r.detail?.name==='invoke_control'))
   assert.doesNotMatch(JSON.stringify(records),/Still missing|data:image|Old Apply|private-note-81539/)

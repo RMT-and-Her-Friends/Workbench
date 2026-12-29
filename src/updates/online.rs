@@ -379,7 +379,11 @@ impl Service {
                 .find(|p| p["name"] == item.name);
             let current = match item.kind.as_str() {
                 "workbench" => Some(HOST),
-                "frontend" => Some(ui["installedVersion"].as_str().unwrap_or(HOST)),
+                "frontend" => Some(
+                    ui["installedVersion"]
+                        .as_str()
+                        .unwrap_or(frontend::DEFAULT_VERSION),
+                ),
                 _ => plugin.and_then(|p| p["version"].as_str()),
             };
             let mut row = json!(item);

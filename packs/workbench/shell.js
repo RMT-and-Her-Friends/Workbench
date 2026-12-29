@@ -1,14 +1,16 @@
+import {workspaceDeck} from './views/workspaces.js'
+import {workbenchKeys} from './keymap.js'
 import {mountWindow} from './views/window.js'
 import {find,role,detail,notify,confirmAction} from './controls.js'
-import {request,runtimeEvents,exit} from './protocol.js'
-import {initPlugins,publishCatalog} from './plugin-runtime.js'
-import {taskService} from './task-runtime.js'
+import {request,runtimeEvents,exit} from '../../sdk/platform/protocol.js'
+import {initPlugins,publishCatalog} from '../../sdk/platform/plugin-runtime.js'
+import {taskService} from '../../sdk/platform/task-runtime.js'
 import {initUpdates} from './updates.js'
 import {initTools} from './tools.js'
 import {initJournal} from './journal.js'
 import {initExtensions} from './views/extensions.js'
 import {dismissOverlay,overlayOpen,refreshLayout} from './views/sidebars.js'
-import {createCommands} from './commands.js'
+import {createCommands} from '../../sdk/platform/commands.js'
 import {security} from './security.js'
 
 mountWindow(find('header'),()=>notify('窗口操作失败，请重试。'))
@@ -37,21 +39,23 @@ function suspend(){
   }
 }
 async function review(name){
-  const result={running:[],macros:[],changes:[],issues:[]}
-  for(const w of all()){
+  const result={running:[],items:[],summaries:[],reports:[]}
+  for(const [owner,w] of workspaces){
     if(!w.review)continue
     const impact=await w.review(name)
-    if(!impact)return null
-    for(const key in result)result[key].push(...impact[key]??[])
+    if(!impact||!Array.isArray(impact.running??[])||!Array.isArray(impact.items??[]))return null
+    result.running.push(...impact.running??[])
+    result.items.push(...impact.items??[])
+    if(impact.summary)result.summaries.push(impact.summary)
+    if(impact.report)result.reports.push({owner,report:impact.report})
   }
   return result
 }
-const journal=initJournal({commands,
-  macros:()=>all().flatMap(w=>w.macros?.()??[]),
-  reveal:(...args)=>all().some(w=>w.reveal?.(...args))})
+const journal=initJournal({commands,workspaces})
 const views=initExtensions({suspend,resize,commands})
 commands.bind('sidebar.toggle',sidebar,()=>collapse(!document.body.classList.contains('collapsed')))
 commands.register('side.close',dismissOverlay)
+commands.setKeymap(workbenchKeys())
 commands.listen(area=>Object.assign({overlay:overlayOpen()},...all().map(w=>w.commandState?.(area))))
 role('home-install').onclick=()=>role('updates').click()
 const openSecurity=security()
@@ -64,9 +68,9 @@ document.addEventListener('click',e=>{
 })
 runtimeEvents.addEventListener('tasks.error',e=>notify(detail(e.detail)))
 runtimeEvents.addEventListener('catalog',e=>{initTools(e.detail)})
-const plugins=initPlugins(taskService,notify,uuid,{commands,workspaces,journal,collapse,refreshLayout,isClosing:()=>closing})
+const plugins=initPlugins(taskService,notify,uuid,{...workspaceDeck(),commands,workspaces,journal,collapse,refreshLayout,isClosing:()=>closing})
 initUpdates({pluginsRuntime:plugins,review,notify,
-  checkTools:name=>all().forEach(w=>w.checkTools?.(name)),
+  checkTools:(owner,name)=>workspaces.get(owner)?.checkTools?.(name),
   async restart(ticket){
     if(closing)throw new Error('正在退出工作台。')
     document.activeElement?.blur()
@@ -122,7 +126,7 @@ window.rmtClose=window.rmtRequestClose=async()=>{
 
 collapse(window.innerWidth<800)
 async function boot(){
-  const info=await request('updates.handshake',{api:3,requires:['tools.catalog','sdk.workbench.v1','tools.sourcePolicy','tasks.v1','sdk.workspace.v2']})
+  const info=await request('updates.handshake',{api:3,requires:['tools.catalog','sdk.workbench.v1','tools.sourcePolicy','tasks.v1','sdk.workspace.v3']})
   if(info?.warning)notify(info.warning)
   const load=request('tools.catalog').then(data=>{publishCatalog(data);return plugins.ready()})
   await Promise.all([load,taskService.refresh()])

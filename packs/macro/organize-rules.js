@@ -1,4 +1,4 @@
-import {currentDefinition,savedDefinition,toolIdentity as identity} from '../../sdk/core.js'
+import {currentDefinition,savedDefinition,toolIdentity as identity} from './tool-definition.js'
 
 import {resultShadows} from './variable-links.js'
 

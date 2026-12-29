@@ -1,5 +1,119 @@
-//! Native last resort when the WebView cannot display its own exit confirmation.
+//! Native prompts owned by the host, independent of any WebView.
 use tao::window::Window;
+
+/// Dropping a pending review calls this on the UI thread, including on timeout.
+pub type Dismiss = Box<dyn FnOnce()>;
+
+#[cfg(windows)]
+pub fn review(
+    _: &Window,
+    title: &'static str,
+    message: String,
+    reply: impl Fn(bool) + Send + 'static,
+) -> Option<Dismiss> {
+    use std::sync::{Arc, Mutex};
+    use windows::{
+        Win32::{
+            Foundation::{HWND, LPARAM, WPARAM},
+            System::Threading::GetCurrentThreadId,
+            UI::WindowsAndMessaging::{
+                EnumThreadWindows, GetDlgItem, IDCANCEL, IDOK, MB_DEFBUTTON2, MB_ICONWARNING,
+                MB_OKCANCEL, MB_TOPMOST, MessageBoxW, PostMessageW, WM_CLOSE,
+            },
+        },
+        core::{BOOL, HSTRING},
+    };
+
+    unsafe extern "system" fn dismiss(hwnd: HWND, _: LPARAM) -> BOOL {
+        // Only the isolated dialog thread is enumerated, never another app.
+        unsafe {
+            if GetDlgItem(Some(hwnd), IDCANCEL.0).is_ok() {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+        BOOL(1)
+    }
+
+    // A modal call on the WebView thread would stop task updates and the
+    // deadline. Keep the thread id valid until dismissal has been posted.
+    let thread = Arc::new(Mutex::new(None));
+    let active = thread.clone();
+    std::thread::Builder::new()
+        .name("review".into())
+        .spawn(move || {
+            *active.lock().unwrap() = Some(unsafe { GetCurrentThreadId() });
+            let approved = unsafe {
+                MessageBoxW(
+                    None,
+                    &HSTRING::from(message),
+                    &HSTRING::from(title),
+                    MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST,
+                ) == IDOK
+            };
+            *active.lock().unwrap() = None;
+            reply(approved);
+        })
+        .ok()?;
+    Some(Box::new(move || {
+        if let Some(id) = *thread.lock().unwrap() {
+            let _ = unsafe { EnumThreadWindows(id, Some(dismiss), LPARAM(0)) };
+        }
+    }))
+}
+
+#[cfg(target_os = "linux")]
+pub fn review(
+    window: &Window,
+    title: &'static str,
+    message: String,
+    reply: impl Fn(bool) + 'static,
+) -> Option<Dismiss> {
+    use gtk::{ButtonsType, DialogFlags, MessageDialog, MessageType, ResponseType, prelude::*};
+    use tao::platform::unix::WindowExtUnix;
+    let dialog = MessageDialog::new(
+        Some(window.gtk_window()),
+        DialogFlags::MODAL,
+        MessageType::Warning,
+        ButtonsType::None,
+        &message,
+    );
+    dialog.set_title(title);
+    dialog.add_button("取消", ResponseType::Cancel);
+    dialog.add_button("确认授权", ResponseType::Accept);
+    dialog.set_default_response(ResponseType::Cancel);
+    dialog.connect_response(move |_, response| reply(response == ResponseType::Accept));
+    dialog.show_all();
+    Some(Box::new(move || dialog.close()))
+}
+
+#[cfg(target_os = "macos")]
+pub fn review(
+    window: &Window,
+    title: &'static str,
+    message: String,
+    reply: impl Fn(bool) + 'static,
+) -> Option<Dismiss> {
+    use block2::RcBlock;
+    use objc2_app_kit::{NSAlert, NSAlertSecondButtonReturn, NSWindow};
+    use objc2_foundation::{MainThreadMarker, NSString};
+    use tao::platform::macos::WindowExtMacOS;
+    let alert = NSAlert::new(MainThreadMarker::new()?);
+    alert.setMessageText(&NSString::from_str(title));
+    alert.setInformativeText(&NSString::from_str(&message));
+    alert.addButtonWithTitle(&NSString::from_str("取消"));
+    alert.addButtonWithTitle(&NSString::from_str("确认授权"));
+    // Tao owns this NSWindow throughout the UI callback. AppKit copies the
+    // block, and the pending review retains the alert until completion.
+    let parent = unsafe { window.ns_window().cast::<NSWindow>().as_ref()? };
+    let completion = RcBlock::new(move |result| reply(result == NSAlertSecondButtonReturn));
+    alert.beginSheetModalForWindow_completionHandler(parent, Some(&completion));
+    Some(Box::new(move || {
+        let sheet = alert.window();
+        if let Some(parent) = sheet.sheetParent() {
+            parent.endSheet(&sheet);
+        }
+    }))
+}
 
 #[cfg(windows)]
 pub fn startup_error(detail: &str) {

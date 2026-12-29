@@ -8,8 +8,9 @@ mod switch;
 mod tests;
 
 use super::*;
+pub(crate) use archive::Package;
 pub(super) use archive::component;
-use archive::{Package, tree};
+use archive::tree;
 pub(crate) use switch::recover;
 pub(super) use switch::revision;
 use switch::{Area, Receipt};

@@ -1,6 +1,6 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {viewActions} from '../ui/views/view-actions.js'
+import {viewActions} from '../packs/workbench/views/view-actions.js'
 
 const view={plugin:'demo',stamp:'v1',id:'page'}
 const input={block:2,definition:'full',args:{value:'draft'}}

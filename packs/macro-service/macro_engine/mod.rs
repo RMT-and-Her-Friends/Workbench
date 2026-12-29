@@ -160,6 +160,13 @@ pub struct Engine {
     repair: Option<Arc<Repair>>,
 }
 
+// Expanded calls have run-only IDs. Tool logs and macro navigation belong to
+// the persisted macro that contains the expanded node.
+pub fn macro_location(id: &str) -> (&str, Option<&str>) {
+    id.split_once(':')
+        .map_or((id, None), |(owner, node)| (owner, Some(node)))
+}
+
 impl Engine {
     pub fn new(steps: &Value, entries: Vec<Entry>) -> Result<Self, String> {
         Self::with_parameters(steps, entries, None, "").map_err(|fault| fault.message)
@@ -1072,7 +1079,7 @@ impl Run<'_> {
         let _child = self
             .stack
             .last()
-            .map(|frame| crate::trace::enter_macro(&frame.macro_id));
+            .map(|frame| crate::trace::enter_scope(macro_location(&frame.macro_id).0));
         self.dispatch_inner(node, data).map_err(|mut error| {
             error.node_id.clone_from(&node.id);
             error

@@ -1,5 +1,5 @@
 import {legacyWindow} from './legacy-trigger.js'
-import {savedDefinition} from '../../sdk/core.js'
+import {savedDefinition} from './tool-definition.js'
 
 // Old macros store Chinese command names and references to JSON in UserSettings.
 // Only the fixed mappings below can select a tool. Never use a source-supplied

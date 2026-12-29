@@ -55,3 +55,6 @@ export function resolve(e, context) {
   if (mod && !e.shiftKey && batch.has(key)) return 'batch.'+batch.get(key)
   if (!mod && key === 'delete') return 'batch.delete'
 }
+
+// Preserve native editing when no batch action is available.
+export const allowDefault=id=>id.startsWith('batch.')

@@ -1,16 +1,17 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "rmt-macro",
-  "version": "1.3.0",
+  "version": "1.5.0",
   "displayName": "宏",
   "description": "编辑、调试和运行宏，管理宏库与自动触发。",
   "extensions": {
     "local.rmt.workbench": {
       "requires": {
+        "host": ">=0.9.7, <1.0.0",
         "capabilities": [
           "tasks.v1",
           "services.v1",
-          "sdk.workspace.v2"
+          "sdk.workspace.v3"
         ]
       },
       "frontend": {
@@ -41,6 +42,15 @@
           "files"
         ],
         "modules": [
+          "workspace-theme.js",
+          "workspace-layout.js",
+          "workspace-keymap.js",
+          "workspace-controls.js",
+          "workspace-source-policy.js",
+          "workspace-sidebars.js",
+          "workspace-security.js",
+          "workspace-session-view.js",
+          "workspace-tools.js",
           "shortcuts.js",
           "action-compose.js",
           "action-library.js",
@@ -59,6 +69,10 @@
           "expand.js",
           "failure.js",
           "fields.js",
+          "form.js",
+          "tool-definition.js",
+          "tool-dependencies.js",
+          "tool-policies.js",
           "groups.js",
           "history.js",
           "hotkeys.js",
@@ -119,6 +133,27 @@
           ]
         },
         "workspace": {
+          "theme": "workspace-theme.js",
+          "setup": "workspace-layout.js",
+          "journalLabels": {
+            "source": "macro",
+            "name": "宏",
+            "open": "打开宏",
+            "reveal": "定位步骤",
+            "fields": {
+              "itemId": "宏编号",
+              "nodeId": "步骤编号",
+              "name": "动作",
+              "seq": "步骤序号",
+              "variable": "变量",
+              "matched": "匹配",
+              "found": "找到目标"
+            },
+            "tags": {
+              "trigger": "自动触发",
+              "macro": "宏"
+            }
+          },
           "title": "宏",
           "order": 20
         }

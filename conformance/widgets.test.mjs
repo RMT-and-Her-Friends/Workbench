@@ -1,11 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {workbenchViews,renderView} from '../ui/views/widgets.js'
+import {workbenchViews,renderView} from '../packs/workbench/views/widgets.js'
 
 const tool = {type:'tool',tool:'local/list'}
 const declaration = {target:'workbench.page',title:'清单',blocks:[tool]}
 const plugin = {name:'example',stamp:'v1',enabled:true,views:{page:declaration}}
-const spec = {group:'external',plugin:'example',server:'example/local',rawName:'list',
+const spec = {group:'external',policyScopes:['view'],plugin:'example',server:'example/local',rawName:'list',
   definition:'full',macroDefinition:'saved',parameters:{type:'object',additionalProperties:false}}
 const view = (blocks,tools=[spec]) =>
   workbenchViews([{...plugin,views:{page:{...declaration,blocks}}}],tools)[0]
@@ -45,7 +45,7 @@ test('open targets never cross plugin boundaries and permit forward references',
 test('only current, ordinary external tools can bind by exact local service and raw name',()=>{
   for (const change of [{plugin:'other'},{server:'local'},{server:'other/local'},{rawName:'other'},
     {definition:''},{group:'skill'},{group:'desktop'},{enabled:false},{blocked:true},{online:false},
-    {flow:{}},{macro:{macroOnly:true}},{macro:{trigger:{mode:'event'}}}]) {
+    {policyScopes:undefined},{policyScopes:[]},{policyScopes:['recording']}]) {
     const current = view([tool],[{...spec,...change}])
     assert.equal(current.blocks[0].spec,null)
     const root = renderView(current,{})

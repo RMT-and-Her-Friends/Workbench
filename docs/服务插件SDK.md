@@ -115,9 +115,9 @@ button.onclick = async () => {
 | `data.root` | `ctx.root` 返回工作台数据根目录。需要与旧版本共享数据时保留原存储格式 |
 | `window.session` | `ctx.windowSession` 提供本次窗口会话标识 |
 | `journal.write` | `ctx.log(level, message, {trace, scope, detail})` 写入日志，等级为 `error`、`warn`、`info` 或 `debug` |
-| `tools.catalog` | `await ctx.tools.snapshot()` 读取目录，`await ctx.tools.expand(messages)` 展开技能 |
+| `tools.catalog` | `await ctx.tools.snapshot()` 读取目录，`await ctx.tools.skill(command)` 只读取允许手动调用的技能正文，命令示例为 `/plugin:name`。需要 `services.skills.v1`，正文的使用和消息格式由调用方决定 |
 | `tools.remember` | 在支持保存授权的工具上提供 `await tool.remember()`，仅在用户确认后调用 |
-| `model.environment` | 允许继承模型服务配置环境变量，可能包含 API 密钥。仅在明确需要时申请，禁止将这些值写入日志或事件 |
+| `service.environment` | 配合 `services.environment.v1` 和 `runtimeService.environment` 名称数组，仅读取宿主允许且用户同意的变量。可能含密钥，禁止将值写入日志或事件 |
 
 `contract.operations` 以方法名为键，可覆盖 `requires`，标注 `write` 或配置 `timeout`，单位为毫秒。默认 30000，范围 100 至 1800000。`approval` 可声明宿主检查的决定、授权或导入，`picker` 可使用系统文件或图片选择器，`runAuthority` 指向负责核实运行归属的服务。具体字段见[清单校验](../src/plugins/service.rs)。
 
@@ -132,7 +132,7 @@ button.onclick = async () => {
 
 ## 工具与快捷键
 
-通过 `contract.toolSets` 将自定义名称映射到 `interactive`、`automation`、`recording` 或 `monitor`。例如声明 `"toolSets": {"actions": "interactive"}` 后，可在方法中读取一批工具。调用工具前应检查定义、参数与用户授权。下例假定 `chooseApprovedTool` 会完成这些检查。
+服务自定义工具集名称。通过 `contract.toolSets` 将自定义名称映射到 `interactive`、`automation`、`recording` 或 `monitor`。例如声明 `"toolSets": {"actions": "interactive"}` 后，可在方法中读取一批工具。调用工具前应检查定义、参数与用户授权。下例假定 `chooseApprovedTool` 会完成这些检查。
 
 ```js
 const batch = await ctx.tools.entries('actions')
@@ -144,6 +144,8 @@ try {
   batch.release()
 }
 ```
+
+可选的 `contract.policySources` 按授权域提供 `label`、`title`、`help` 等说明。工具集映射与授权仍由宿主检查。Rust 服务使用 `Registry::tools(alias)`、`monitored_tools(alias, node, monitor)` 和 `skill(command)`。
 
 每个工具有 `spec` 和 `invoke`。需要监控时，调用 `ctx.tools.entries(mode, {monitor: node})`。调用选项可包含 `trace`、`scope`、`selector` 和 `beforeClick(signal)`。宿主要求再次校验时，回调应返回最新校验字符串，校验失败则抛错。工具失败时查看异常的 `cause`，执行结果未知时勿自动重试写操作。工具只对当前服务连接和当前批次有效。
 
@@ -162,5 +164,7 @@ try {
 | 控制与取消 | `{"control":"stop","run":"…"}` 针对一次运行。`{"cancel":1}` 针对调用 ID。两者分开处理 |
 | 宿主代理 | 服务通过 `op` 和连接内唯一的 `rpc` 请求平台能力。宿主返回相同 `rpc` 与 `result` 或 `error`。`rpc` 和方法请求的 `id` 分开管理 |
 | 生命周期 | 处理 `runtime.background`、`runtime.hide`、`runtime.idle`、`runtime.owner` 请求。收到 `{"shutdown":true}` 或输入流关闭后释放资源并退出 |
+
+0.9.6 的新服务使用通用的 `skill` 请求。旧版已安装服务的 `expand` 请求与 `model.environment` 授权仅用于延续旧协议。新服务在清单显式列出需要的变量，宿主目前接受 `RMT_AI_BASE_URL`、`RMT_AI_MODEL` 和 `RMT_AI_API_KEY` 的非空子集。
 
 Rust 服务可通过 `connect_service(name, version)` 获取可选上下文字段。需要根目录的 v1 服务可直接使用 `connect(name)`。`listen_with_cancel(dispatch, cancel)` 将请求取消交给单独的回调，运行控制仍由 `dispatch` 按运行 ID 路由。回调内不要阻塞读取线程等待宿主回复。

@@ -1,4 +1,5 @@
-import {h,icon,bindingIssue,offerDefinition,savedDefinition,toolIdentity as identity} from '../../sdk/core.js'
+import {h,icon} from '../../sdk/core.js'
+import {bindingIssue,offerDefinition,savedDefinition,toolIdentity as identity} from './tool-definition.js'
 import {windowLabel} from './window.js'
 import {tool,notify,confirmAction} from '../../sdk/workspace.js'
 import {copySteps} from './expand.js'

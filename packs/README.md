@@ -4,9 +4,9 @@ Windows 整包的第三方软件声明附在本文末尾，包含工作台、更
 
 本目录统一存放插件源码，也包含供多个原生插件共享的 Rust 库。独立发布的插件可以直接放在 `packs/<目录名>/`，无需加入工作台的预装清单。只有随本体发布的插件才需要在 [bundled.json](bundled.json)（MCP 工具）、[services.json](services.json)（原生业务服务）或 [frontend.json](frontend.json)（界面 ZIP）中登记。开发构建和本地离线包统一使用 `plugins/` 目录，目录中的其他插件不会自动获得预装权限。
 
-[宏](macro/)、[AI 对话](chat/)、[任务中心](task-center/)和[桌面灵动岛](island/)通过 [frontend.json](frontend.json) 指定随包文件，附加脚本由各插件的 `plugin.json` 声明。运行 `npm run build` 后，四个独立 ZIP 和原生插件都在 `target/debug/plugins/`。
+[默认工作台](workbench/)、[宏](macro/)、[AI 对话](chat/)、[任务中心](task-center/)和[桌面灵动岛](island/)通过 [frontend.json](frontend.json) 指定随包文件，附加脚本和样式由各插件的 `plugin.json` 声明。运行 `npm run build` 后，五个独立 ZIP 和原生插件都在 `target/debug/plugins/`。
 
-[默认工作台](workbench/)、[宏服务](macro-service/)和 [AI 服务](ai-service/)分别放在程序旁的 `plugins/rmt-workbench-ui/`、`plugins/rmt-macro-service/` 和 `plugins/rmt-ai-service/`。两个服务目录用于随包交付。宿主核对内容后，将服务安装到用户数据目录下的 `plugins/`，和单独安装的服务使用相同的启停、更新、回退与卸载流程。`macro` 与 `ai` 可由其他插件提供，见[服务插件 SDK](../docs/服务插件SDK.md)。独立的[构建与测试插件](build-test/)和[示例](examples/)不预装。使用说明见[平台架构验收](../docs/平台架构验收.md)。
+[默认工作台](workbench/)、[宏服务](macro-service/)和 [AI 服务](ai-service/)分别放在程序旁的 `plugins/rmt-workbench-ui.zip`、`plugins/rmt-macro-service/` 和 `plugins/rmt-ai-service/`。两个服务目录用于随包交付。宿主核对内容后，将服务安装到用户数据目录下的 `plugins/`，和单独安装的服务使用相同的启停、更新、回退与卸载流程。`macro` 与 `ai` 可由其他插件提供，见[服务插件 SDK](../docs/服务插件SDK.md)。独立的[构建与测试插件](build-test/)和[示例](examples/)不预装。使用说明见[平台架构验收](../docs/平台架构验收.md)。
 
 Windows 整包还预装 12 个 MCP 工具插件。每个目录都是 [Agent Plugins 1.1.0](https://agent-plugins.org/specification) 格式，包含根目录的 `plugin.json`、`mcp.json` 和 `bin\` 下的服务程序。预装服务默认启用，可从「工具」右侧箭头打开「插件」管理。其他支持 MCP stdio 的客户端也能直接启动这些程序，无需运行若梦兔或安装专用 SDK。
 
@@ -406,7 +406,7 @@ Windows 可执行 `npm run test:views:e2e`。测试会将示例打成临时 ZIP�
 
 社区 ZIP 根目录直接放 `plugin.json` 和服务、技能等文件，清单填写非空 `version`，推荐使用 SemVer。支持存储和 Deflate 压缩，包上限 128 MiB，展开后上限 256 MiB、4096 项、32 层，不支持链接或加密包。插件持久数据放在 `PLUGIN_DATA`。打包和安装均不执行插件业务。预装插件保留名称只能通过签名包更新。安装器不会给新版本自动授予旧版的免确认权限。
 
-从工作台 0.9.0 起，界面包使用接口 3。宿主在加载前校验接口版本，接口 1、2 的独立界面需要重新适配对话发送和工具授权协议。若已安装的界面不兼容，工作台会恢复可用界面。界面包包含完整 `ui` 目录的入口、脚本和样式，总包上限 16 MiB。界面版本须高于内置和当前已安装版本，`host` 范围必须匹配实际宿主。独立界面与内置界面使用相同的宿主权限，发布前需要同等审查。
+工作台与普通界面插件共用 ZIP、根目录 `plugin.json` 和 `.rmtplugin` 签名格式。工作台通过 `extensions["local.rmt.workbench"].workbench` 声明 `api: 3`、入口 `index.html` 和所有相对路径脚本与样式。单个工作台包上限 16 MiB。同一工作台升级时递增插件版本，宿主版本须落在 `requires.host` 范围。替代工作台与默认工作台具有相同的宿主访问能力，必须经过发布方签名。无公钥时只接受与当前宿主记录逐文件相符的默认工作台 ZIP。旧版签名 `.rmtui` 仅供兼容读取。
 
 入口和基础交互初始化成功后调用 `updates.handshake`，传入 `{"api":3,"requires":["tools.catalog","sdk.workbench.v1","tasks.v1","tools.sourcePolicy"]}`。其中 `sdk.workbench.v1` 和 `tools.sourcePolicy` 为必需声明。参见[发送与授权协议](../docs/工作台架构.md#模型请求与来源授权)。不要等待对话等业务数据加载成功。宿主在 30 秒内未收到有效确认会按启动失败处理。
 
@@ -415,7 +415,8 @@ Windows 可执行 `npm run test:views:e2e`。测试会将示例打成临时 ZIP�
 ```powershell
 $env:RMT_RELEASE_PUBLIC_KEY = node tools/sign-release.mjs public $key
 npm run package:windows
-node tools/sign-release.mjs ui ui 0.9.2 ">=0.9.0, <0.10.0" $key dist/workbench-0.9.2.rmtui
+npm run package:ui-plugin -- workbench
+node tools/sign-release.mjs plugin dist/plugins/rmt-workbench-ui-1.5.0.zip $key dist/workbench-1.5.0.rmtplugin
 node tools/sign-release.mjs plugin $zip $key dist/basic.rmtplugin
 ```
 

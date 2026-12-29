@@ -62,6 +62,6 @@
 
 运行方式见[版本交付](版本交付.md)。本轮使用专用、断网、禁用剪贴板的 Windows Sandbox，输入目录只读，仅日志目录可回写。通过 wsb.exe 在同一虚拟机中分组执行，未另行从头跑完整套自动登录脚本。交付包仅用于交付程序验证，其他窗口脚本使用诊断构建。调试版与优化版覆盖分开记录。dist 中的归档和原始日志仅保留在本地，不随 Git 分发。
 
-- 一般回归运行 npm test。真实桌面输入只在独占虚拟机中使用 [沙盒准备脚本](../tools/beta-sandbox.ps1) 的 -InputTests 参数，按 [沙盒内部脚本](../tools/beta-guest.ps1) 顺序串行执行。日志需逐组检查退出码。
+- 一般回归运行 `npm run test:all`。真实桌面输入只在独占虚拟机中使用 [沙盒准备脚本](../tools/beta-sandbox.ps1) 的 -InputTests 参数，按 [沙盒内部脚本](../tools/beta-guest.ps1) 顺序串行执行。日志需逐组检查退出码。
 - Windows x64 交付文件清单见 [SHA256SUMS.txt](../dist/beta-candidate/SHA256SUMS.txt)。本机最终窗口专项的优化测试宿主 SHA-256 为 `90C35DC889929F01B81F2EAF4E8E91F187E8FCB6B14E4955530DF3057DCF427B`。
 - 受控测试限独立数据副本，先用示例宏，未核对来源和动作前保持自动化停用。模型联调使用模拟服务，未连接真实账户。没有实体 F8、不同 Windows 版本、真实多屏 DPI 切换、跨日运行或休眠唤醒的验收证据。

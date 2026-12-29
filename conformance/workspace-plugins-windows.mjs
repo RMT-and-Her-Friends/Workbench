@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import {cp,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
+import {cp,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import {launch,getTargets,setValue} from './windows.mjs'
@@ -39,9 +39,9 @@ const check=async(chat,macro)=>{
 }
 try{
   assert.equal((await getTargets(port)).length,0)
-  app=await launch({home,port,readyTimeout:8000})
+  app=await launch({home,port})
   await check(true,true)
-  console.log('PASS four independent UI plugins mounted')
+  console.log('PASS four independent UI plugins mounted by the packaged shell')
   await setValue(await app.main.workspace('rmt-chat'),'[data-role=composer]','独立插件草稿')
   await toggle('rmt-chat',false)
   await check(false,true)
@@ -78,6 +78,15 @@ try{
   await toggle('rmt-chat',false)
   await app.close()
   // No preinstallation or build-time registration. Only the disposable profile changes.
+  const plain=path.join(home,'plugins','plain-editor')
+  await mkdir(plain)
+  const frontend={api:1,layout:true,permissions:['workspace'],views:['content'],workspace:{title:'笔记'}}
+  await writeFile(path.join(plain,'plugin.json'),JSON.stringify({
+    $schema:'https://agent-plugins.org/schemas/1.1.0/plugin.schema.json',
+    name:'plain-editor',version:'1.0.0',extensions:{'local.rmt.workbench':{frontend}}
+  }))
+  await writeFile(path.join(plain,'layout.html'),'<template data-view="content"><textarea id="note"></textarea></template>')
+  await writeFile(path.join(plain,'main.js'),"export function activate(ctx){document.querySelector('#note').value=ctx.id}")
   const copies=[['rmt-chat','example-chat'],['rmt-macro','example-editor']]
   for(const [from,name] of copies){
     const dest=path.join(home,'plugins',name)
@@ -88,6 +97,11 @@ try{
     await writeFile(file,JSON.stringify(spec))
   }
   app=await launch({home,port})
+  await toggle('plain-editor',true)
+  page=await app.main.workspace('plain-editor')
+  await wait("document.querySelector('#note')?.value==='plain-editor'")
+  assert.equal(await ui("document.querySelector('.wordmark,#workbench-side')===null"),true)
+  await toggle('plain-editor',false)
   for(const [,name] of copies){
     await toggle(name,true)
     page=await app.main.workspace(name)

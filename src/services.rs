@@ -1,6 +1,7 @@
 //! Versioned stdio services. Plugin identity is assigned at discovery. No
 //! capability from a previous connection is reused after a restart.
 mod broker;
+mod legacy;
 mod process;
 mod shortcuts;
 mod tree;
@@ -38,11 +39,53 @@ pub struct Provider {
     pub stamp: String,
     executable: Option<String>,
     permissions: HashSet<String>,
+    environment: Vec<&'static str>,
     task_source: Option<String>,
     pub background: bool,
     pub contract: Value,
     pub node: Option<PathBuf>,
 }
+/// Resolve only audited service inputs. Neither an entry path nor a service
+/// identifier can grant access to any variable.
+pub(crate) fn environment(spec: &Value) -> Result<Vec<&'static str>, String> {
+    const INVALID: &str = "服务环境变量未获授权或声明无效。";
+    let has = |name: &str| {
+        spec["permissions"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|p| p == name))
+    };
+    if !has("service.environment") {
+        if spec.get("environment").is_some() {
+            return Err(INVALID.into());
+        }
+        return Ok(if has("model.environment") {
+            legacy::ENVIRONMENT.to_vec()
+        } else {
+            vec![]
+        });
+    }
+    if has("model.environment") {
+        return Err(INVALID.into());
+    }
+    let names = spec["environment"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or(INVALID)?;
+    let mut allowed = vec![];
+    for name in names {
+        let key = legacy::ENVIRONMENT
+            .iter()
+            .copied()
+            .find(|k| name == *k)
+            .ok_or(INVALID)?;
+        if allowed.contains(&key) {
+            return Err(INVALID.into());
+        }
+        allowed.push(key);
+    }
+    Ok(allowed)
+}
+
 // Capability grants belong to the approved package revision. An executable
 // and a script have the same wire format and the same set of possible grants.
 impl Provider {
@@ -68,6 +111,7 @@ impl Provider {
             stamp: stamp.into(),
             executable: spec["executable"].as_str().map(str::to_owned),
             permissions,
+            environment: environment(spec).ok()?,
             task_source: spec["taskSource"].as_str().map(str::to_owned),
             background: spec["background"] == true,
             contract: spec["contract"].clone(),
@@ -90,11 +134,9 @@ impl Provider {
                 cmd.env(key, value);
             }
         }
-        if self.permissions.contains("model.environment") {
-            for key in ["RMT_AI_BASE_URL", "RMT_AI_MODEL", "RMT_AI_API_KEY"] {
-                if let Some(value) = std::env::var_os(key) {
-                    cmd.env(key, value);
-                }
+        for key in &self.environment {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
             }
         }
         #[cfg(windows)]
@@ -666,6 +708,27 @@ mod tests {
             &spec,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn declared_environment_can_only_narrow_the_legacy_grant() {
+        let mut spec =
+            json!({"permissions":["service.environment"],"environment":["RMT_AI_MODEL"]});
+        assert_eq!(environment(&spec).unwrap(), ["RMT_AI_MODEL"]);
+        for invalid in [
+            json!(null),
+            json!([]),
+            json!(["PATH"]),
+            json!(["RMT_AI_MODEL", "RMT_AI_MODEL"]),
+        ] {
+            spec["environment"] = invalid;
+            assert!(environment(&spec).is_err());
+        }
+        assert!(environment(&json!({"environment":["RMT_AI_MODEL"]})).is_err());
+        assert_eq!(
+            environment(&json!({"permissions":["model.environment"]})).unwrap(),
+            legacy::ENVIRONMENT
+        );
     }
 
     #[test]

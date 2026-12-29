@@ -199,6 +199,21 @@ fn saved_steps_only_accept_an_audited_builtin_definition_pair() {
     }
 }
 
+// Presentation only. Never derive grants from source labels or tool metadata.
+fn policy_scopes(spec: &Value) -> Vec<Domain> {
+    let mut sources = vec![];
+    if spec.get("flow").is_none() && spec["macro"]["macroOnly"] != true {
+        sources.push(Domain::Chat);
+        if spec["group"] == "external" && spec["macro"]["trigger"]["mode"] != "event" {
+            sources.push(Domain::View);
+        }
+    }
+    if spec["group"] != "conversation" {
+        sources.extend([Domain::Macro, Domain::Recording]);
+    }
+    sources
+}
+
 fn valid_flow(spec: &Value) -> bool {
     spec["parameters"]["properties"]["_flow"]["type"] == "object"
         && spec["flow"].get("probe").is_none_or(Value::is_boolean)
@@ -1433,14 +1448,23 @@ impl Registry {
     }
     pub fn frontend(&self, name: &str, stamp: &str) -> Result<Value, String> {
         let active = self.active.lock().unwrap();
-        active
+        let mut module = active
             .catalog
             .plugins
             .iter()
             .find(|p| p.enabled && p.name == name && p.stamp == stamp)
             .and_then(|p| p.frontend.as_ref())
             .cloned()
-            .ok_or_else(|| "插件已停用或内容发生变化，请刷新。".to_owned())
+            .ok_or_else(|| "插件已停用或内容发生变化，请刷新。".to_owned())?;
+        let migrations: Value = serde_json::from_str(include_str!(concat!(
+            env!("OUT_DIR"),
+            "/storage-migrations.json"
+        )))
+        .expect("compiled workspace storage rules");
+        if let Some(rules) = migrations.get(name) {
+            module["storageMigration"] = rules.clone();
+        }
+        Ok(module)
     }
 
     pub fn snapshot(&self) -> Value {
@@ -1468,6 +1492,7 @@ impl Registry {
                 {
                     spec["macro"] = hint.clone();
                 }
+                spec["policyScopes"] = json!(policy_scopes(&spec));
                 active.history.decorate(&mut spec);
                 active
                     .rules
@@ -1501,11 +1526,17 @@ impl Registry {
         }
         json!({"catalogRevision":active.revision,"host":plugins::host_info(),"tools":tools,"flows":flows,"servers":servers,"pluginWarnings":warnings,"pluginDir":catalog.dir,
             "policyMigration":active.rules.migration(),
+            "policyDomains":[
+                {"id":Domain::Chat,"set":"interactive","label":"交互工具"},
+                {"id":Domain::Macro,"set":"automation","label":"自动化"},
+                {"id":Domain::Recording,"set":"recording","label":"录制"},
+                {"id":Domain::View,"label":"插件视图"}
+            ],
             "plugins":catalog.plugins.iter().map(|p|active.rules.view(p)).collect::<Vec<_>>()})
     }
 
-    pub fn expand_skill(&self, messages: &mut [Value]) -> Result<(), String> {
-        self.active.lock().unwrap().catalog.expand_skill(messages)
+    pub fn skill(&self, command: &str) -> Result<String, String> {
+        self.active.lock().unwrap().catalog.skill(command)
     }
 
     pub fn entries(self: &Arc<Self>) -> Vec<Entry> {

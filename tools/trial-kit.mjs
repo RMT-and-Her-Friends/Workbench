@@ -26,7 +26,7 @@ try{
   for(const channel of ['beta','stable']){
     const out=channel==='beta'?site:path.join(tmp,'stable')
     run(process.execPath,['tools/distribute.mjs','--input',after,'--out',out,'--key',key,'--test',
-      '--channel',channel,'--ui','0.9.3','--range','>='+old.version+', <1.0.0'])
+      '--channel',channel,'--ui','9.0.0','--range','>='+old.version+', <1.0.0'])
     if(channel==='stable')for(const dir of readdirSync(out).filter(n=>n.endsWith('-stable')))cpSync(path.join(out,dir),path.join(site,dir),{recursive:true})
   }
 }finally{rmSync(tmp,{recursive:true,force:true})}
@@ -36,7 +36,7 @@ writeFileSync(path.join(output,'使用说明.txt'),[
   '若梦兔 AI 工作台 · Windows x64 隔离内测',
   '需要 Node.js 24 或更新版本和 WebView2。请完整解压到新的可写目录，双击 start.cmd。',
   '本机服务只监听 127.0.0.1，数据单独放在 trial-data。请保留命令行窗口，不要将 app 覆盖到日常安装。',
-  '起点是含在线更新功能的 '+old.version+' 测试构建。点左下角「更新 → 检查更新 → 立即更新」，确认重启后得到 '+next.version+'。界面 0.9.3 为独立测试版本。',
+  '起点是含在线更新功能的 '+old.version+' 测试构建。点左下角「更新 → 检查更新 → 立即更新」，确认重启后得到 '+next.version+'。默认工作台插件 9.0.0 为独立测试版本。',
   '点「插件 → 发现插件」试用轻浏览器、表格、浏览器自动化或社区离线文本工具。请按需授权。',
   '完成后从托盘退出，再关闭服务窗口。下次仍用 start.cmd。若需重复整包升级，重新解压到另一个新目录。',
   '内测包只接受本机测试分发和本轮临时公钥。没有正式发布密钥，没有连接线上服务。'

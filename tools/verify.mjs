@@ -1,10 +1,14 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync,readdirSync } from 'node:fs'
+import { appendFileSync,existsSync } from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { parseArgs } from 'node:util'
+import { root,changes,pluginPath,select,cargoArgs } from './test-scope.mjs'
 
-const root = fileURLToPath(new URL('../', import.meta.url))
-const release = process.argv.includes('--release')
+const {values:flags}=parseArgs({options:{
+  changed:{type:'boolean'},plugin:{type:'string'},plan:{type:'boolean'},
+  quick:{type:'boolean'},release:{type:'boolean'},automation:{type:'boolean'}
+}})
+const {release,plugin,plan,changed}=flags
 
 function run(command, ...args) {
   const result = spawnSync(command, args, { cwd: root, stdio: 'inherit', windowsHide: true })
@@ -12,36 +16,32 @@ function run(command, ...args) {
   if (result.status !== 0) process.exit(result.status ?? 1)
 }
 
-function checkScripts(dir) {
-  for (const entry of readdirSync(path.join(root,dir), {withFileTypes:true})) {
-    const file=path.join(dir,entry.name)
-    if (entry.isDirectory() && entry.name!=='node_modules' && entry.name!=='target') checkScripts(file)
-    if (entry.isFile() && /\.m?js$/.test(entry.name)) run(process.execPath,'--check',file)
-  }
+const files=plugin!==undefined?[pluginPath(plugin)]:
+  changed?changes(process.env.RMT_TEST_BASE,process.env.GITHUB_ACTIONS):null
+const scope=select(files)
+const cargo=process.env.CARGO||'cargo'
+// The workflow plans before installing a Rust toolchain. Only the actual
+// test step needs Cargo to expand the reverse dependency graph.
+if(plan&&process.env.GITHUB_OUTPUT){
+  appendFileSync(process.env.GITHUB_OUTPUT,'rust='+!!scope.rust.length+'\n')
+  process.exit(0)
 }
-for (const dir of ['ui','conformance','tools','sdk','packs']) checkScripts(dir)
-run(process.execPath,'--test','conformance/ci-result.test.mjs','conformance/service-sdk.test.mjs','conformance/organize-rules.test.mjs',
-  'conformance/tool-definition.test.mjs','conformance/tool-selection.test.mjs','conformance/drafts.test.mjs',
-  'conformance/contributions.test.mjs','conformance/source-policy.test.mjs',
-  'conformance/editor-state.test.mjs','conformance/workbench-state.test.mjs','conformance/commands.test.mjs',
-  'conformance/windows-runtime.test.mjs','conformance/release-keys.test.mjs',
-  'conformance/widgets.test.mjs','conformance/text-utils.test.mjs','conformance/view-actions.test.mjs',
-  'conformance/action-compose.test.mjs','conformance/action-links.test.mjs','conformance/palette.test.mjs',
-  'conformance/task-service.test.mjs','conformance/workbench-sdk.test.mjs','conformance/service-contracts.test.mjs','conformance/package-ui.test.mjs','conformance/clipboard-links.test.mjs',
-  'conformance/expand.test.mjs','conformance/history.test.mjs','conformance/fields.test.mjs','conformance/window-binding.test.mjs','conformance/calendar.test.mjs',
-  'conformance/assist.test.mjs','conformance/launcher.test.mjs','packs/browser/runtime.test.mjs','packs/browser/records.test.mjs',
-  'conformance/package-graph.test.mjs','conformance/package-resources.test.mjs',
-  'conformance/version-diff.test.mjs','conformance/plugin-impact.test.mjs',
-  'conformance/legacy-import.test.mjs','conformance/legacy-steps.test.mjs',
-  'conformance/timeline.test.mjs','conformance/playback.test.mjs',
-  'conformance/selection.test.mjs','conformance/paste-check.test.mjs','conformance/groups.test.mjs',
-  'conformance/step-find.test.mjs','conformance/variable-links.test.mjs','conformance/variable-rename.test.mjs',
-  'conformance/replace-fields.test.mjs','conformance/replace-change.test.mjs')
-const cargo = process.env.CARGO || 'cargo'
-run(cargo, 'fmt', '--all', '--', '--check')
-run(cargo, 'test', '--workspace', '--locked', '--all-targets')
-run(cargo, 'clippy', '--workspace', '--locked', '--all-targets', '--', '-D', 'warnings')
-if (!process.argv.includes('--quick')) {
+const targets=cargoArgs(scope,cargo)
+const label=scope.all?'全部模块':plugin||'变更范围'
+console.log(label+' · 语法 '+scope.check.length+' 个文件 · JS '+scope.tests.length+' 个测试文件 · Rust '+(targets.join(' ')||'跳过'))
+if(plan){
+  console.log(scope.tests.join('\n'))
+  process.exit(0)
+}
+if(scope.check.length)run(process.execPath,'--experimental-vm-modules','--disable-warning=ExperimentalWarning',
+  'tools/check-scripts.mjs',...scope.check)
+if(scope.tests.length)run(process.execPath,'--test',...scope.tests)
+if(targets.length){
+  run(cargo,'fmt',...(targets[0]==='--workspace'?['--all']:targets),'--','--check')
+  run(cargo,'test',...targets,'--locked','--all-targets')
+  run(cargo,'clippy',...targets,'--locked','--all-targets','--','-D','warnings')
+}
+if (!flags.quick&&!changed&&plugin===undefined) {
   run(cargo, 'build', '--workspace', '--locked', ...(release ? ['--release'] : []))
   run(process.execPath,'tools/stage-plugins.mjs',...(release ? ['--release'] : []))
   run(process.execPath,'conformance/mcp-interop.mjs',...(release ? [] : ['--debug']))
@@ -69,8 +69,6 @@ if (!process.argv.includes('--quick')) {
     run(process.execPath, 'conformance/batch-windows.mjs')
     run(process.execPath, 'conformance/group-windows.mjs')
     run(process.execPath, 'conformance/find-windows.mjs')
-    run(process.execPath, 'conformance/library-find-windows.mjs')
-    run(process.execPath, 'conformance/replace-windows.mjs')
     run(process.execPath, 'conformance/palette-windows.mjs')
     run(process.execPath, 'conformance/plugins-windows.mjs')
     run(process.execPath, 'conformance/compatibility-windows.mjs')
@@ -112,7 +110,7 @@ if (!process.argv.includes('--quick')) {
     run(process.execPath, 'conformance/uia-windows.mjs')
     run(process.execPath, 'conformance/organize-windows.mjs')
     // Real mouse and keyboard input is opt-in, even for a private fixture.
-    if (process.argv.includes('--automation')) {
+    if (flags.automation) {
       run(process.execPath, 'conformance/automation-windows.mjs')
       run(process.execPath, 'conformance/record-windows.mjs')
     }

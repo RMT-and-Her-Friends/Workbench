@@ -86,7 +86,7 @@ impl CallTracker {
         self.0.lock().unwrap().insert(
             key,
             ActiveCall {
-                trace: Arc::new((trace, crate::trace::macro_id())),
+                trace: Arc::new((trace, crate::trace::scope())),
                 reply: None,
             },
         );

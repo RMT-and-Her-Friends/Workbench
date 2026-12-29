@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {createWorkbench} from '../ui/workbench-sdk.js'
+import {createWorkbench} from '../sdk/platform/workbench-sdk.js'
 
 function harness(activationTimeout){
   const modules=new Map(),errors=[],listeners=new Set(),controls=[]

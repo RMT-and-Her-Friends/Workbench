@@ -79,6 +79,19 @@ pub(super) fn read_module(
             resources.push(("scripts", file));
         }
     }
+    // Workspace code is always one of this plugin's declared, hashed modules.
+    // The SDK supplies the runtime only. A plain layout needs neither module.
+    for key in ["theme", "setup"] {
+        if let Some(value) = manifest["workspace"].get(key) {
+            let file = value.as_str().ok_or(invalid)?;
+            if manifest["layout"] != true
+                || file == "main.js"
+                || !resources.contains(&("scripts", file))
+            {
+                return Err("工作区模块必须在 frontend.modules 中声明。".into());
+            }
+        }
+    }
     for (key, file, needed) in [
         ("layout", "layout.html", manifest["layout"] == true),
         (
