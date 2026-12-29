@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {stepHistory} from '../ui/macro/history.js'
-import {findCalls,planEdit} from '../ui/macro/action-links.js'
+import {stepHistory} from '../packs/macro/history.js'
+import {findCalls,planEdit} from '../packs/macro/action-links.js'
 
 const variable=(id,value=1)=>({kind:'variable',scope:'macro',op:'set',name:'数量',id,value})
 const macro=(id,...steps)=>({id,kind:'macro',name:id,parent:null,steps})

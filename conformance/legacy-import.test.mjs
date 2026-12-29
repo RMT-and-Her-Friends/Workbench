@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {planLegacy} from '../ui/macro/legacy-import.js'
-import {hasExecutable,walkSteps} from '../ui/macro/action-links.js'
+import {planLegacy} from '../packs/macro/legacy-import.js'
+import {hasExecutable,walkSteps} from '../packs/macro/action-links.js'
 
 const tools=[{plugin:'rmt-basic',server:'basic',rawName:'wait',definition:'actual',macro:{macro:true}},
   {plugin:'rmt-basic',server:'basic',rawName:'repeat_count',definition:'actual',flow:{loop:true}}]

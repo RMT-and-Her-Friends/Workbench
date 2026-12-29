@@ -3,13 +3,14 @@ import assert from 'node:assert/strict'
 import {createServer} from 'node:net'
 import {mkdir,mkdtemp,readFile,readdir,rm,writeFile} from 'node:fs/promises'
 import path from 'node:path'
-import {launch,root,until} from './windows.mjs'
+import os from 'node:os'
+import {launch,until} from './windows.mjs'
 
 const socket=createServer()
 await new Promise((resolve,reject)=>socket.once('error',reject).listen(0,'127.0.0.1',resolve))
 const {port}=socket.address()
 await new Promise(resolve=>socket.close(resolve))
-const temp=path.join(root,'target')
+const temp=path.resolve(os.tmpdir())
 const home=await mkdtemp(path.join(temp,'rmt-packages-'))
 const library=path.join(home,'macros','library.json')
 const logo=path.join(home,'sample.png')
@@ -103,6 +104,12 @@ try{
   assert.deepEqual(saved.items.slice(0,4),original.items)
   const extra=saved.items.slice(4)
   const main=extra.find(i=>i.name==='订单'),sub=extra.find(i=>i.name==='核对')
+  if(app.denyNextReview)assert.deepEqual(app.reviews.map(r=>r.kind),['import'])
+  const trust=JSON.parse(await readFile(path.join(home,'macros','access.json'),'utf8'))
+  for(const macro of [main,sub]){
+    assert.equal(trust[macro.id].trusted,true)
+    assert.equal(trust[macro.id].source,'导入')
+  }
   assert.notEqual(sub.id,'sub')
   assert.equal(main.steps[0].macroId,sub.id)
   assert.equal(main.maxRunSeconds,120)

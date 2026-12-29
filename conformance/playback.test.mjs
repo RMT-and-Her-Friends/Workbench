@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
-import {backgroundVariant} from '../ui/macro/playback.js'
+import {backgroundVariant} from '../packs/macro/playback.js'
 
 const window_id={$window:{process:'edit.exe',titleContains:'草稿'}}
 const tools=['input_track','press_key','click_window','drag_mouse','move_mouse','key_chord','scroll_mouse'].map(rawName=>({

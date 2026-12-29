@@ -56,6 +56,13 @@ function ui(directory, version, host) {
     }
   }
   walk(directory, '')
+  if (!files.some(file=>file.path==='index.html')&&path.basename(path.resolve(directory))==='ui') {
+    for(const name of ['index.html','shell.js']){
+      const bytes=input(path.resolve(directory,'../packs/workbench',name),Math.min(remaining,2*MiB))
+      remaining-=bytes.length
+      files.push({path:name,text:decoder.decode(bytes)})
+    }
+  }
   const index = files.find(file => file.path === 'index.html')
   let script = false
   const references = /<(script|link)\b[^>]*?\s(?:src|href)\s*=\s*["']([^"']+)["']/gi

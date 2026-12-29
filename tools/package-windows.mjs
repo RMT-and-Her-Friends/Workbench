@@ -11,13 +11,16 @@ import {machine} from './windows-runtime.mjs'
 if (process.platform !== 'win32') throw new Error('Build these archives on Windows')
 const cwd = fileURLToPath(new URL('../', import.meta.url))
 const optional = process.argv.includes('--optional')
-const profile=process.argv.includes('--debug')&&process.argv.includes('--test')?'debug':'release'
-const {output,host,packs} = optional ? stageOptional(profile) : stagePlugins(profile)
+const debug=process.argv.includes('--debug')
+if(debug&&!process.argv.includes('--test')&&!process.argv.some(a=>/^--out=[a-z0-9_-]+$/i.test(a)))
+  throw Error('Use --out=<new-folder> for a local debug build')
+const profile=debug?'debug':'release'
+const {output,host,packs,extensions} = optional ? stageOptional(profile) : stagePlugins(profile)
 // Local candidate builds never replace the versioned distribution archive.
 const candidate = process.argv.includes('--candidate')
 const folder=process.argv.find(a=>a.startsWith('--out='))?.slice(6)
 if(folder&&!/^[a-z0-9_-]+$/i.test(folder))throw new Error('Expected a new folder name under dist/')
-const dist = path.join(cwd,'dist',folder || (candidate?'beta-candidate':''))
+const dist = process.env.RMT_BUILD_OUTPUT ? path.join(process.env.RMT_BUILD_OUTPUT,"packages") : path.join(cwd,'dist',folder || (candidate?'beta-candidate':''))
 if(folder&&!optional){mkdirSync(path.dirname(dist),{recursive:true});mkdirSync(dist)}
 const tar = path.join(process.env.SystemRoot,'System32','tar.exe')
 const plugins = path.join(dist,'plugins')
@@ -80,14 +83,31 @@ const docs=directory(output,'distribution-docs')
 const combined=projectLicense+notices([host.name,...packs.map(p=>p.name)])
 writeFileSync(destination(directory(docs,'packs'),'README.md'),
   readFileSync(path.join(cwd,'packs/README.md'),'utf8')+'\n\n'+combined)
-const entries = ['README.md','-C',docs,'packs/README.md','-C',cwd,'docs/工作台架构.md','docs/宏设计.md',
-  'docs/插件开发.md','docs/版本交付.md','docs/在线分发.md','-C',dist,'rmt-version.json','-C',output,host.exe,'rmt-updater.exe',...host.runtime]
+// Keep the service guide inside a documentation path older updaters accept.
+const guide=readFileSync(path.join(cwd,'docs/插件开发.md'),'utf8')
+  .replace('(服务插件SDK.md)','(#服务插件-sdk)')
+writeFileSync(destination(directory(docs,'docs'),'插件开发.md'),
+  guide+'\n\n'+readFileSync(path.join(cwd,'docs/服务插件SDK.md'),'utf8'))
+const entries = ['README.md','-C',docs,'packs/README.md','docs/插件开发.md','-C',cwd,'docs/工作台架构.md','docs/宏设计.md',
+  'docs/版本交付.md','docs/在线分发.md','-C',dist,'rmt-version.json','-C',output,host.exe,'rmt-updater.exe',...host.runtime,...extensions]
 for (const pack of packs) {
   if (machine(path.join(pack.dir,'bin',pack.exe)) !== arch) throw new Error('Mixed architectures for ' + pack.name)
   bundle(pack,plugins,['-C',path.join(cwd,'packs'),'README.md','-C',pack.dir,...pack.files,pack.notices])
   entries.push(...pack.files.map(file => 'plugins/' + pack.name + '/' + file))
 }
+for (const name of JSON.parse(readFileSync(path.join(cwd,'packs/services.json'),'utf8'))){
+  const dir=path.join(output,'plugins',name)
+  const doc=JSON.parse(readFileSync(path.join(dir,'plugin.json'),'utf8'))
+  if(machine(path.join(dir,'bin',name+'.exe'))!==arch)throw Error('Mixed architectures for '+name)
+  const file='THIRD-PARTY-NOTICES.txt'
+  writeFileSync(destination(dir,file),combined)
+  bundle(doc,plugins,['-C',dir,'plugin.json','bin/'+name+'.exe',file])
+}
+if(process.argv.includes('--minimal')){
+  const minimal=directory(dist,'minimal')
+  bundle(host,minimal,['-C',docs,'packs/README.md','-C',dist,'rmt-version.json','-C',output,host.exe,'rmt-updater.exe',...host.runtime])
+}
 bundle(host,dist,entries)
-const example = path.join(cwd,'examples/text-utils')
+const example = path.join(cwd,'packs/examples/text-utils')
 bundle(JSON.parse(readFileSync(path.join(example,'plugin.json'),'utf8')),plugins,
   ['-C',path.dirname(example),'LICENSE','-C',example,'plugin.json','mcp.json','server.mjs'])

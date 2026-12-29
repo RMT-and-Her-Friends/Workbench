@@ -1,0 +1,243 @@
+// Three cold starts with one disposable profile, one executable and a local model.
+import assert from 'node:assert/strict'
+import {copyFile,cp,mkdir,mkdtemp,readFile,writeFile,realpath} from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import {createServer} from 'node:http'
+import {once} from 'node:events'
+import {launch,root,getTargets} from './windows.mjs'
+
+const folder=await mkdtemp(path.join(os.tmpdir(),'rmt-architecture-'))
+const home=path.join(folder,'home'),appDir=path.join(folder,'app'),plugins=path.join(appDir,'plugins')
+const source=path.dirname(process.env.RMT_WORKBENCH_EXE||path.join(root,'target/debug/rmt-workbench.exe'))
+const executable=path.join(appDir,'rmt-workbench.exe'),port=9592
+await mkdir(plugins,{recursive:true})
+for(const file of ['rmt-workbench.exe','vcruntime140.dll','vcruntime140_1.dll'])await copyFile(path.join(source,file),path.join(appDir,file))
+const stage=async names=>{for(const id of names)await cp(path.join(source,'plugins',id),path.join(plugins,id),{recursive:true})}
+const server=createServer(async(req,res)=>{
+  for await(const chunk of req)void chunk
+  res.setHeader('content-type','application/json')
+  await new Promise(r=>setTimeout(r,3000))
+  res.end(JSON.stringify({id:'test',model:'local',choices:[{index:0,message:{role:'assistant',content:'本机模型回答'},finish_reason:'stop'}]}))
+})
+server.listen(0,'127.0.0.1')
+await once(server,'listening')
+let app
+const ui=expr=>app.main.eval(expr)
+const wait=expr=>app.main.wait(expr,{timeout:11000})
+const call=(method,params={})=>ui("import('./protocol.js').then(m=>m.request("+JSON.stringify(method)+","+JSON.stringify(params)+").catch(e=>({failure:e.detail||e.message})))")
+const role=id=>'document.querySelector('+JSON.stringify('[data-role="'+id+'"]')+')'
+const click=async id=>{await wait('!!'+role(id));await ui(role(id)+'.click();true')}
+async function start(recovery=false){
+  assert.equal((await getTargets(port)).length,0)
+  app=await launch({home,port,executable,recovery})
+}
+async function stop(){await app.close();app=undefined}
+async function install(from,name,files=[],taskMode=false){
+  const dir=path.join(home,'plugins',name)
+  await cp(path.join(root,'packs',from),dir,{recursive:true})
+  for(const file of files)await copyFile(path.join(root,'sdk',file),path.join(dir,file))
+  if(taskMode){
+    const file=path.join(dir,'plugin.json'),spec=JSON.parse(await readFile(file,'utf8'))
+    const runtime=spec.extensions['local.rmt.workbench'].runtimeService
+    runtime.taskSource='example-echo'
+    runtime.permissions=['journal.write','tools.catalog']
+    await writeFile(file,JSON.stringify(spec))
+    const entry=path.join(dir,'server.mjs')
+    await writeFile(entry,(await readFile(entry,'utf8')).replace("ctx.register('say'",`
+      ctx.register('transfer',async()=>{
+        const catalog=await ctx.tools.snapshot()
+        if(!catalog.plugins||ctx.root||ctx.windowSession)throw Error('unexpected access')
+        ctx.log('info','测试服务就绪')
+        return ctx.tasks.start({name:'SDK 传输',stop:async()=>{}}).id
+      })
+      ctx.register('say'`))
+  }
+  if(name==='example-client'){
+    // Exercise a UI executor through the same opaque frame as the service consumer.
+    const file=path.join(dir,'plugin.json')
+    const manifest=JSON.parse(await readFile(file,'utf8'))
+    const frontend=manifest.extensions['local.rmt.workbench'].frontend
+    frontend.permissions.push('tasks.provide')
+    frontend.taskSource='example-client'
+    await writeFile(file,JSON.stringify(manifest))
+    const entry=path.join(dir,'main.js')
+    const source=await readFile(entry,'utf8')
+    await writeFile(entry,source.replace(/activate\(ctx\)\s*\{/,`activate(ctx){
+      const executor=ctx.tasks.register('example-client',{
+        describe:()=>({name:'测试传输',kind:'传输',state:'running',canStop:true}),
+        control(job,action){if(action==='stop')executor.finish(job,{state:'stopped'})}
+      })
+      executor.update({id:crypto.randomUUID()})
+    `))
+  }
+  const catalog=await call('plugins.refresh')
+  const p=catalog.plugins.find(p=>p.name===name)
+  assert.ok(p,JSON.stringify(catalog.pluginWarnings))
+  if(name==='example-service'&&!taskMode&&app.denyNextReview){
+    app.denyNextReview('enable')
+    const rejected=await call('plugins.setEnabled',{name,stamp:p.stamp,enabled:true})
+    assert.match(rejected.failure,/未批准/)
+    assert.deepEqual(await call('services.list'),[])
+    console.log('PASS denying independent host review leaves the service disabled')
+  }
+  const result=await call('plugins.setEnabled',{name,stamp:p.stamp,enabled:true})
+  assert.ok(!result.failure,result.failure)
+  return p.stamp
+}
+const snapshot=()=>call('tasks.snapshot')
+const checkTasks=expr=>wait("import('./protocol.js').then(async m=>{const {active,recent}=await m.request('tasks.snapshot',{});return "+expr+"})")
+try{
+  await start(true)
+  assert.deepEqual(await call('services.list'),[])
+  await install('examples/service-provider','example-service',['service.mjs'])
+  assert.equal((await call('services.list'))[0].name,'echo')
+  console.log('PASS minimal recovery, diagnostics and external service installation')
+  await stop()
+  await stage(['rmt-workbench-ui','rmt-macro-service','rmt-ai-service'])
+  await start()
+  const stamp=await install('examples/service-client','example-client')
+  const args={caller:'example-client',stamp,service:'echo',version:1,operation:'say',params:{text:'test'}}
+  await click('echo-test')
+  assert.equal(await ui(`(()=>{const f=document.querySelector('iframe[title="example-client"]')
+    return f?.getAttribute('sandbox')==='allow-scripts'&&f.contentDocument===null})()`),true)
+  await wait(role('echo-test')+'.dataset.events==="1"')
+  await checkTasks('active.some(t=>t.source==="example-client"&&t.canStop)')
+  const job=(await snapshot()).active.find(t=>t.source==='example-client')
+  await ui(`window.rmtTaskControl(`+JSON.stringify(job.id)+','+job.revision+',"stop");true')
+  await checkTasks('recent.some(t=>t.source==="example-client"&&t.state==="stopped")')
+  console.log('PASS opaque UI plugin reports and stops its own task via SDK')
+  assert.ok((await call('services.call',{...args,version:2})).failure)
+  assert.ok((await call('services.call',{...args,service:'ai',operation:'history'})).failure)
+  assert.ok((await call('services.call',{...args,params:{wait:2000},timeout:150})).failure)
+  const provider=(await call('tools.catalog')).plugins.find(p=>p.name==='example-service')
+  await ui("import('./protocol.js').then(m=>{window.pendingCall=m.request('services.call',"+JSON.stringify({...args,params:{text:'late',wait:5000}})+").catch(e=>e.code);return true})")
+  const toggle=enabled=>call('plugins.setEnabled',{name:provider.name,stamp:provider.stamp,enabled})
+  await toggle(false)
+  assert.equal(await ui('window.pendingCall'),'disconnected')
+  await wait('!'+role('echo-test'))
+  await toggle(true)
+  await click('echo-test')
+  await wait(role('echo-test')+'.dataset.events==="1"')
+  await checkTasks('active.some(t=>t.source==="example-client")')
+  await toggle(false)
+  await checkTasks('!active.some(t=>t.source==="example-client")&&recent.some(t=>t.source==="example-client"&&t.state==="error")')
+  console.log('PASS deactivating the executor closes its outstanding task')
+  console.log('PASS discovery, event, version, permission, timeout, in-flight disconnect and fresh subscription')
+  // Switch to the same public SDK with an explicit native task source.
+  // Earlier calls deliberately used the request-only provider for cancellation.
+  const upgraded=await install('examples/service-provider','example-service',['service.mjs'],true)
+  assert.notEqual(upgraded,provider.stamp)
+  assert.equal((await call('services.list')).find(s=>s.name==='echo').plugin,'example-service')
+  const runId=await call('services.call',{...args,operation:'transfer',params:{}})
+  assert.equal(typeof runId,'string',JSON.stringify(runId))
+  await checkTasks('active.some(t=>t.source==="example-echo"&&t.canStop)')
+  const jobFromService=(await snapshot()).active.find(t=>t.source==='example-echo')
+  assert.equal(jobFromService.id,runId)
+  assert.equal((await call('tasks.control',{...jobFromService,action:'stop'})).dispatched,true)
+  await checkTasks('recent.some(t=>t.source==="example-echo"&&t.state==="stopped")')
+  console.log('PASS third-party script service uses catalog and native task protocol without data or session grants')
+  await checkTasks("active.some(t=>t.source==='example-client')")
+  const retired=await call('plugins.setEnabled',{name:'example-service',stamp:upgraded,enabled:false})
+  assert.ok(!retired.failure,retired.failure)
+  await checkTasks('!active.some(t=>t.source==="example-client")')
+  const build=await install('build-test','build-test')
+  const entry={caller:'build-test',stamp:build,project:'verify'}
+  assert.ok((await call('process.run',entry)).failure)
+  const exe=await realpath(process.execPath)
+  const step=(name,js)=>({name,exe,args:['-e',js]})
+  const cwd=await realpath(home)
+  const projects={verify:{cwd,stages:[step('测试','process.stdout.write("x".repeat(20000)+"ok")')]},
+    fail:{cwd,stages:[step('失败','console.error("failed");process.exit(9)'),step('跳过','console.log("never")')]},
+    cancel:{cwd,stages:[step('等待',`const child=require('node:child_process').spawn(process.execPath,['-e','setTimeout(()=>{},60000)'],{stdio:'ignore'});console.log(child.pid)`)]}}
+  await writeFile(path.join(home,'process-grants.json'),JSON.stringify({'build-test':{stamp:build,projects}}))
+  for(const project of Object.keys(projects)){
+    const run=await call('process.run',{...entry,project})
+    assert.ok(run.id,run.failure)
+    let descendant
+    if(project==='cancel'){
+      await checkTasks('active.length===1')
+      for(let tries=0;tries<80;tries++){
+        const page=await call('process.output',{...entry,id:run.id,step:1})
+        if(page.data){
+          descendant=Number(Buffer.from(page.data,'base64').toString().trim())
+          break
+        }
+        await new Promise(resolve=>setTimeout(resolve,50))
+      }
+      assert.ok(Number.isInteger(descendant)&&descendant>0)
+      process.kill(descendant,0) // Zero checks liveness only.
+      const [job]=(await snapshot()).active
+      assert.equal((await call('tasks.control',{...job,action:'stop'})).dispatched,true)
+    }
+    await checkTasks('recent[0]?.id==='+JSON.stringify(run.id))
+    const [done]=(await snapshot()).recent
+    assert.equal(done.state,{verify:'success',fail:'error',cancel:'stopped'}[project])
+    assert.equal(done.artifacts.length,1)
+    if(project==='cancel'){
+      for(let tries=0;tries<40;tries++){
+        try{process.kill(descendant,0)}catch(err){assert.equal(err.code,'ESRCH');break}
+        await new Promise(resolve=>setTimeout(resolve,50))
+      }
+      assert.throws(()=>process.kill(descendant,0),{code:'ESRCH'})
+    }
+    if(project==='verify'){
+      assert.match(await readFile(done.artifacts[0],'utf8'),/ok/)
+      const page=await call('process.output',{...entry,id:run.id,step:1})
+      assert.equal(page.offset,16384)
+      const tail=await call('process.output',{...entry,id:run.id,step:1,offset:page.offset})
+      assert.equal(tail.offset,20002)
+      const stream=Buffer.concat([page,tail].map(p=>Buffer.from(p.data,'base64')))
+      assert.deepEqual(stream,await readFile(done.artifacts[0]))
+    }
+  }
+  console.log('PASS process grants, paged output, stop on failure, descendant cleanup and retry')
+  await install('examples/alternative','alternative-workspace')
+  await click('alternative')
+  await click('save-run')
+  await checkTasks('active.length===2')
+  const [a,b]=(await snapshot()).active
+  assert.equal(a.name,b.name)
+  assert.notEqual(a.id,b.id)
+  await ui('setTimeout(()=>location.reload(),20);true')
+  await new Promise(r=>setTimeout(r,1000))
+  await wait('document.documentElement.dataset.ready==="true"')
+  await click('alternative')
+  assert.deepEqual((await snapshot()).active.map(t=>t.id).sort(),[a.id,b.id].sort())
+  await click('stop-'+a.id)
+  await checkTasks('active.length===1&&recent[0]?.state==="stopped"')
+  assert.equal((await snapshot()).active[0].id,b.id)
+  await click('stop-'+b.id)
+  await checkTasks('active.length===0')
+  console.log('PASS same-name runs survive page reload, scoped control via alternative workspace')
+  for(const [key,value] of Object.entries({base:'http://127.0.0.1:'+server.address().port+'/v1',model:'local',question:'你好'})){
+    await ui("document.querySelector('[data-field="+key+"]').value="+JSON.stringify(value))
+  }
+  await click('ask')
+  await checkTasks('active.length===1&&active[0].source==="chat"')
+  await ui('setTimeout(()=>location.reload(),20);true')
+  await new Promise(r=>setTimeout(r,900))
+  await click('alternative')
+  await wait("document.querySelector('dialog[open] pre')?.textContent.includes('本机模型回答')")
+  await click('alternative-close')
+  await new Promise(r=>setTimeout(r,3300))
+  console.log('PASS public AI generation and stream without official chat')
+  await stop()
+  await stage(['rmt-macro.zip','rmt-chat.zip','rmt-task-center.zip','rmt-island.zip'])
+  await start()
+  const editor=await app.main.workspace('rmt-macro')
+  await editor.wait("document.querySelectorAll('[data-macro-id]').length>=2")
+  const chat=await app.main.workspace('rmt-chat')
+  await chat.wait("!!document.querySelector('[data-role=chat-item]')")
+  await chat.eval("document.querySelector('[data-role=chat-item]').click();true")
+  await chat.wait("document.querySelector('.messages')?.textContent.includes('本机模型回答')")
+  assert.ok((await snapshot()).recent.some(t=>t.id===a.id&&t.state==='stopped'))
+  console.log('PASS official workspaces restore the same library, conversation and task history')
+}catch(e){
+  console.error(folder)
+  if(app)console.error(await ui("({dialog:document.querySelector('dialog[open] pre')?.textContent,toast:document.querySelector('.toast')?.textContent})").catch(()=>null))
+  throw e
+}finally{
+  if(app)await stop()
+  server.close()
+}

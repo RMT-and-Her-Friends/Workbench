@@ -1,7 +1,9 @@
 //! Local Agent Plugins 1.1.0. Discovery never executes a plugin.
 mod compat;
+pub(crate) mod frontend;
 pub(crate) mod install;
 mod runtime;
+mod service;
 mod skill;
 pub(crate) mod stdio;
 
@@ -92,83 +94,20 @@ fn service_policies(
 }
 
 const SCHEMA: &str = "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json";
-// Reserve every bundled name on all platforms, in host discovery order.
-// Only the packaging script filters by platform and applies stageOrder.
-const BUNDLED_MANIFEST: &str = include_str!("../packs/bundled.json");
-// Only compiled-in exceptions can change default confirmation or resource
-// limits. User plugin manifests cannot supply this policy.
-#[derive(Deserialize, Default)]
-#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
-pub(crate) struct BundledTool {
-    pub auto: bool,
-    pub send_preview: Option<String>,
-    pub receipt: bool,
-    pub summary_only: bool,
-    pub timeout_seconds: Option<u64>,
-    pub saved_macro: Option<SavedMacro>,
-    #[serde(rename = "argumentKiB")]
-    pub argument_kib: Option<usize>,
+include!("builtin_policy.rs");
+
+fn valid_scopes(v: &Value) -> bool {
+    v.as_array().is_some_and(|a| {
+        !a.is_empty()
+            && a.len() <= 64
+            && a.iter().all(|s| {
+                s.as_str().is_some_and(|v| {
+                    v.len() <= 128 && v.split('.').all(crate::domain::valid_tool_id)
+                })
+            })
+    })
 }
 
-// Audited definitions for saved steps, never an approval.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct SavedMacro {
-    pub current: String,
-    pub previous: String,
-    #[serde(default, rename = "additionalPrevious")]
-    pub additional_previous: Vec<String>,
-    pub destructive: bool,
-    #[serde(default, rename = "previousFields")]
-    pub previous_fields: Option<Vec<String>>,
-}
-
-#[derive(Deserialize)]
-struct BundledPlugin {
-    name: String,
-    #[serde(default, rename = "managesChildren")]
-    manages_children: bool,
-    #[serde(default)]
-    tools: BTreeMap<String, BundledTool>,
-}
-
-static BUNDLED: LazyLock<Vec<BundledPlugin>> = LazyLock::new(|| {
-    serde_json::from_str(BUNDLED_MANIFEST).expect("invalid embedded bundled plugin manifest")
-});
-
-// Only trust the embedded policy for the package's own server. Third-party
-// manifests and additional services cannot opt out of tree cleanup.
-pub(crate) fn manages_children(external: bool, plugin: &str, server: &str) -> bool {
-    !external
-        && plugin.strip_prefix("rmt-") == Some(server)
-        && BUNDLED
-            .iter()
-            .any(|p| p.name == plugin && p.manages_children)
-}
-
-pub(crate) fn bundled_tool(server: &str, name: &str) -> Option<&'static BundledTool> {
-    BUNDLED
-        .iter()
-        .find(|p| p.name.strip_prefix("rmt-") == Some(server))?
-        .tools
-        .get(name)
-}
-
-pub(crate) fn bundled_owner(tool: &str) -> Option<&'static str> {
-    BUNDLED
-        .iter()
-        .find(|p| p.tools.contains_key(tool))
-        .map(|p| p.name.as_str())
-}
-
-// Streaming calls carry the globally unique model name, before dispatch.
-pub(crate) fn argument_limit(name: &str) -> usize {
-    BUNDLED
-        .iter()
-        .find_map(|p| p.tools.get(name)?.argument_kib)
-        .unwrap_or(16)
-        * 1024
-}
 const INVALID: &str = "plugin.json 不符合 Agent Plugins 1.1.0。";
 const STALE: &str = "插件已变化，请刷新后重新确认。";
 const UNSAFE: &str = "路径无效、不可访问或指向包外。";
@@ -204,7 +143,7 @@ pub struct Plugin {
     editors: Value,
     views: Value,
     flows: Map<String, Value>,
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     display_name: String,
     description: String,
     version: String,
@@ -212,6 +151,8 @@ pub struct Plugin {
     node: Option<runtime::Node>,
     compatibility_error: Option<String>,
     pub stamp: String,
+    pub(crate) frontend: Option<Value>,
+    pub(crate) runtime: Option<Value>,
     warnings: Vec<String>,
 }
 #[derive(PartialEq)]
@@ -220,19 +161,6 @@ pub struct Skill {
     info: skill::Skill,
     path: PathBuf,
     digest: String,
-}
-
-pub fn digest(bytes: &[u8]) -> String {
-    hex(&Sha256::digest(bytes))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        write!(s, "{b:02x}").unwrap();
-    }
-    s
 }
 
 fn valid_extensions(value: &Value) -> bool {
@@ -361,6 +289,25 @@ fn save_prefs(home: &Path, settings: &BTreeMap<String, String>) -> Result<(), St
         .map_err(|_| "无法保存插件启用记录。".into())
 }
 
+// The catalog is a snapshot. A service may be started long after discovery,
+// so bind a fresh process to the exact installation approved by the user.
+pub(crate) fn validate_runtime_entry(
+    root: &Path,
+    name: &str,
+    stamp: &str,
+    home: &Path,
+) -> Result<(), String> {
+    let p = Plugin::discover_named(root.to_path_buf(), false, home, Some(name))?;
+    if p.runtime.is_none()
+        || p.compatibility_error.is_some()
+        || p.stamp != stamp
+        || !p.trusted(prefs(home)?.get(name))
+    {
+        return Err(STALE.into());
+    }
+    Ok(())
+}
+
 impl Skill {
     fn discover(dir: &Path, plugin: &str, stamp: &mut Sha256) -> Result<Self, String> {
         check_path(dir)?;
@@ -437,6 +384,9 @@ fn error_hints(settings: &Value, warnings: &mut Vec<String>) -> BTreeMap<String,
 }
 
 impl Plugin {
+    pub(crate) fn runtime_node(&self) -> Option<PathBuf> {
+        self.node.as_ref().filter(|n| n.ready())?.path.clone()
+    }
     fn trusted(&self, setting: Option<&String>) -> bool {
         if self.bundled && !self.managed {
             setting.is_none_or(|s| s != "off")
@@ -446,6 +396,15 @@ impl Plugin {
     }
 
     fn discover(root: PathBuf, bundled: bool, home: &Path) -> Result<Self, String> {
+        Self::discover_named(root, bundled, home, None)
+    }
+
+    fn discover_named(
+        root: PathBuf,
+        bundled: bool,
+        home: &Path,
+        expected: Option<&str>,
+    ) -> Result<Self, String> {
         check_path(&root)?;
         let raw = read(&root.join("plugin.json"))?;
         let mut warnings = vec![];
@@ -457,7 +416,12 @@ impl Plugin {
                 .to_owned()
         };
         let name = field("name");
-        if bundled != BUNDLED.iter().any(|p| p.name == name)
+        // Install lookup must also find manually renamed directories. Match the
+        // parsed manifest before reading unrelated plugins' entire file trees.
+        if expected.is_some_and(|wanted| wanted != name) {
+            return Err("插件名称不匹配。".into());
+        }
+        if bundled != install::bundled_name(&name)
             || (bundled && root.file_name() != Some(name.as_ref()))
         {
             return Err("预装插件名称保留或目录名称不匹配。".into());
@@ -485,6 +449,19 @@ impl Plugin {
             .get("extensions")
             .and_then(|v| v.get("local.rmt.workbench"))
             .unwrap_or(&Value::Null);
+        let runtime = settings.get("runtimeService").cloned();
+        if let Some(spec) = &runtime {
+            if bundled {
+                return Err("运行时服务必须作为独立插件安装。".into());
+            }
+            let program = root.join(service::validate(spec)?);
+            check_path(&program)?;
+            if !program.is_file() {
+                return Err("服务入口缺失".into());
+            }
+        }
+        let frontend =
+            frontend::read_module(&root, settings, bundled, &mut stamp, expected.is_some())?;
         let requires = settings.get("requires");
         let node = requires
             .and_then(|r| r.get("runtime"))
@@ -579,6 +556,8 @@ impl Plugin {
             bundled,
             managed,
             stamp: hex(&stamp.finalize()),
+            frontend,
+            runtime,
             error_hints: Arc::new(error_hints(settings, &mut warnings)),
             warnings,
             launches,
@@ -668,7 +647,7 @@ impl Plugin {
     }
 
     pub(crate) fn package_view(&self) -> Value {
-        json!({"name":self.name,"displayName":self.display_name,"version":self.version,
+        json!({"name":self.name,"displayName":self.display_name,"version":self.version,"frontend":self.frontend.is_some(),"runtimeService":self.runtime,
             "description":self.description,"requires":self.requires,
               "runtime":self.node.as_ref().map(runtime::Node::view),"warnings":self.warnings,
             "compatible":self.compatibility_error.is_none(),"compatibilityError":self.compatibility_error,
@@ -681,7 +660,7 @@ impl Plugin {
         {
             warnings.push(node.warning());
         }
-        json!({"name":self.name,"displayName":self.display_name,"version":self.version,
+        json!({"name":self.name,"displayName":self.display_name,"version":self.version,"frontend":self.frontend.is_some(),"runtimeService":self.runtime,
             "editors":self.enabled.then_some(&self.editors),"views":self.enabled.then_some(&self.views),
             "compatible":self.compatibility_error.is_none(),"requires":self.requires,
             "runtime":self.node.as_ref().map(runtime::Node::view),
@@ -793,7 +772,7 @@ impl Catalog {
                 dirs.retain(|p| {
                     p.file_name()
                         .and_then(|s| s.to_str())
-                        .is_some_and(|s| BUNDLED.iter().any(|p| p.name == s))
+                        .is_some_and(install::bundled_name)
                 });
                 dirs.sort_by_key(|p| BUNDLED.iter().position(|s| p.ends_with(&s.name)));
             }
@@ -826,14 +805,6 @@ impl Catalog {
                         return Err(error.clone());
                     }
                     plugin.enabled = c.enabled;
-                    prefs.insert(
-                        c.name.clone(),
-                        if c.enabled {
-                            c.stamp.clone()
-                        } else {
-                            "off".into()
-                        },
-                    );
                 } else if !plugin.enabled && setting.is_some_and(|s| s != "off") {
                     plugin.warnings.push(STALE.into());
                 }
@@ -858,10 +829,12 @@ impl Catalog {
                 plugins.push(plugin);
             }
         }
+        service::resolve(&mut plugins, change.as_ref(), &mut prefs)?;
         if let Some(c) = change {
             if !seen.contains(&c.name) {
                 return Err(STALE.into());
             }
+            prefs.insert(c.name, if c.enabled { c.stamp } else { "off".into() });
             save_prefs(&home, &prefs)?;
         }
         Ok(Self {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {timelineDraft,timelineInfo,layoutTimeline} from '../ui/macro/timeline.js'
-import {stepHistory} from '../ui/macro/history.js'
+import {timelineDraft,timelineInfo,layoutTimeline} from '../packs/macro/timeline.js'
+import {stepHistory} from '../packs/macro/history.js'
 
 const input=(rawName,args)=>({id:rawName,kind:'tool',plugin:'rmt-input',server:'input',rawName,args})
 const wait=milliseconds=>({id:'pause',kind:'tool',plugin:'rmt-basic',server:'basic',rawName:'wait',args:{milliseconds}})

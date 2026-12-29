@@ -58,6 +58,17 @@ try{
       else timers.done[owner]++
     })
   })`)
+  // Only the two local return-only macros from this disposable fixture
+  // are eligible for the reviewed automatic scope.
+  await ui(`import('./protocol.js').then(async ({request})=>{
+    const {revision,library}=await request('macro.open')
+    if(library.items.length!==2||!library.items.every(m=>m.steps.length===1&&m.steps[0].kind==='return'))throw Error('Unexpected fixture')
+    for(const {id:macroId} of library.items){
+      const params={macroId,revision,op:'trust'}
+      const {ticket}=await request('macro.permission',params)
+      await request('macro.permission',{...params,ticket})
+    }
+  })`)
   await wait('timers.done.a && timers.done.b')
   await edit('b')
   const first=await ui('timers')
@@ -95,7 +106,7 @@ try{
   assert.deepEqual(await ui('timers.errors'),[])
   console.log('PASS native timers run during unrelated trigger edits, protect their owner and respect pause, cancel and save')
 }catch(error){
-  if(app)console.error(await ui('window.timers').catch(()=>null))
+  if(app)console.error(await ui("[window.timers,document.querySelector('dialog[open]')?.textContent.slice(-240),document.querySelector('.toast')?.textContent]").catch(()=>null))
   throw error
 }finally{
   try{await app?.close()}finally{

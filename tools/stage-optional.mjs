@@ -24,13 +24,13 @@ function copy(from,to,name){
 export function stageOptional(profile,readerOnly=false){
   const natives=[{name:'rmt-reader',displayName:'AI 轻浏览器'}]
   if(!readerOnly)natives.push({name:'rmt-spreadsheet',displayName:'表格读写'})
-  const {output,packs}=stageNative(profile,'optional-plugins',natives)
+  const {output,packs}=stageNative(profile,natives)
   for(const pack of packs){
     copy(path.join(root,'packs',pack.name.slice(4)),pack.dir,'README.md')
     pack.files.push('README.md')
   }
   if(readerOnly)return {output,packs}
-  const source=path.join(root,'optional','browser')
+  const source=path.join(root,'packs','browser')
   const {name,version}=read(path.join(source,'plugin.json'))
   const expected=read(path.join(source,'package-lock.json')).packages['node_modules/playwright-core'].version
   const modules=path.join(source,'node_modules')

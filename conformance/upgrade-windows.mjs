@@ -1,3 +1,4 @@
+import {trustFixtureMacro} from './windows.mjs'
 // Upgrade a single legacy profile through the shipped UI and host. Only the
 // tool identities come from a separate, disposable instance of this build.
 import assert from 'node:assert/strict'
@@ -28,7 +29,7 @@ await isolated(async ({ start, ui }) => {
   } } })
 })
 
-await isolated(async ({ home, service, start, ui, wait, click, send, received }) => {
+await isolated(async ({ home, service, start, close, ui, wait, click, send, received }) => {
   const server = await service(n => reply('本机答复' + n))
   const id = randomUUID()
   const chat = path.join(home, 'ai/chats', id + '.json')
@@ -154,8 +155,14 @@ await isolated(async ({ home, service, start, ui, wait, click, send, received })
   assert.equal(await ui('!!' + element(migration)), false)
   assert.deepEqual((await json(library)).items.find(item=>item.id==='target').action,saved)
   await click('[data-macro-id=local]')
+  await trustFixtureMacro(ui,'local')
   await click('macro-run')
-  await wait(element(role('macro-status')) + '.dataset.state === "success"')
+  try{
+    await wait(element(role('macro-status')) + '.dataset.state === "success"')
+  }catch(error){
+    console.error(await ui("({status:document.querySelector('[data-role=macro-status]')?.textContent,log:document.querySelector('.mc-log')?.textContent?.slice(-500),notice:document.querySelector('.toast')?.textContent,dialog:document.querySelector('dialog[open]')?.textContent?.slice(0,300)})"))
+    throw error
+  }
   assert.match(await ui(element('.mc-log') + '.textContent'), /仅供本机宏读取/)
   await click('chat-item')
   await received('本机答复1')
@@ -168,4 +175,24 @@ await isolated(async ({ home, service, start, ui, wait, click, send, received })
   assert.equal(await text(chatBackup), oldChat)
   assert.equal(await text(policyBackup), oldPolicy)
   console.log('PASS restarted macro uses only its reviewed grant, chat keeps its recipient and both backups remain byte-identical')
+  // Only the disposable profile is changed, and only while all writers are stopped.
+  await close()
+  const files=[library,policy,chat]
+  const next=await Promise.all(files.map(text))
+  const legacy=[originals.find(v=>v===oldLibrary),await text(policyBackup),await text(chatBackup)]
+  const restore=async data=>{for(const [i,file] of files.entries())await writeFile(file,data[i])}
+  await restore(legacy)
+  await start()
+  await wait(element(migration)+'?.innerText.includes("read_file")')
+  await checkPolicy(false)
+  await close()
+  assert.deepEqual(await Promise.all(files.map(text)),legacy)
+  await restore(next)
+  await start()
+  await checkPolicy(true)
+  await click('chat-item')
+  await received('本机答复2')
+  assert.deepEqual(await Promise.all(files.map(text)),next)
+  assert.equal(server.requests.length,2)
+  console.log('PASS offline rollback to original data and return to the upgraded snapshot without replay')
 })

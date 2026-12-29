@@ -1,6 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {createCommands,shortcut} from '../ui/commands.js'
+import {createCommands as registry,shortcut as dispatch} from '../ui/commands.js'
+import * as editorKeys from '../packs/macro/shortcuts.js'
+import * as chatKeys from '../packs/chat/shortcuts.js'
+const shortcut=(e,context)=>dispatch(e,context,context.macro?editorKeys.resolve:chatKeys.resolve)
+function createCommands(){
+  const commands=registry()
+  commands.setKeymap(editorKeys)
+  return commands
+}
 
 const ctrl={ctrlKey:true}
 const editor={area:'editor',macro:true}
@@ -17,12 +25,12 @@ test('commands belong to the original focus region, even with an active macro',(
   }
   assert.equal(shortcut(enter,editor),'macro.run')
   assert.equal(shortcut(esc,{...editor,running:true}),'macro.stop')
-  assert.equal(shortcut(esc,{...editor,role:'search',running:true}),'chat.leaveSearch')
+  assert.equal(shortcut(esc,{area:'navigation',role:'search'}),'chat.leaveSearch')
   assert.equal(shortcut(esc,{...editor,running:true,overlay:true}),'side.close')
   assert.equal(shortcut(esc,{...editor,finding:true,selecting:true}),'steps.close')
   assert.equal(shortcut(esc,{...editor,selecting:true}),'batch.clear')
   assert.equal(shortcut(esc,{area:'journal'}),'journal.close')
-  assert.equal(shortcut(esc,{area:'chat'}),'chat.stop')
+  assert.equal(shortcut(esc,{area:'content'}),'chat.stop')
 })
 
 test('modified Enter cannot insert an action and start a run',()=>{
@@ -31,8 +39,8 @@ test('modified Enter cannot insert an action and start a run',()=>{
   assert.equal(shortcut({key:'Enter'},search),'actions.insert')
   assert.equal(shortcut(enter,{area:'steps',macro:true,role:'step-find'}),'steps.next')
   assert.equal(shortcut(enter,{area:'library',macro:true,role:'library-replace'}),'library.replaceOne')
-  assert.equal(shortcut(enter,{area:'chat',role:'composer'}),'chat.send')
-  assert.equal(shortcut({key:'Enter',shiftKey:true},{area:'chat',role:'composer'}),undefined)
+  assert.equal(shortcut(enter,{area:'content',role:'composer'}),'chat.send')
+  assert.equal(shortcut({key:'Enter',shiftKey:true},{area:'content',role:'composer'}),undefined)
   for(const option of ['altKey','isComposing','shiftKey','defaultPrevented']){
     assert.equal(shortcut({...enter,[option]:true},editor),undefined)
   }
@@ -57,7 +65,7 @@ test('local layers own their shortcuts and preserve native dialog actions',()=>{
     assert.equal(shortcut({key:'j',...ctrl},{area}),undefined)
     assert.equal(shortcut(esc,{area}),undefined)
   }
-  assert.equal(shortcut({key:'L',...ctrl,shiftKey:true},{area:'launcher'}),'launcher.toggle')
+  assert.equal(shortcut({key:'L',...ctrl,shiftKey:true},{area:'launcher',macro:true}),'launcher.toggle')
   assert.equal(shortcut({key:'L',...ctrl,shiftKey:true},{area:'modal'}),undefined)
 })
 
@@ -93,4 +101,11 @@ test('focus changes and held Escape cannot execute a second command',()=>{
   assert.deepEqual(events,['close'])
   commands.dispatch(press,context)
   assert.deepEqual(events,['close','stop'])
+})
+
+test('shell has no workspace key bindings and each plugin owns its own shortcuts',()=>{
+  assert.equal(dispatch(enter,editor),undefined)
+  assert.equal(dispatch({key:'n',...ctrl},editor,editorKeys.resolve),undefined)
+  assert.equal(dispatch({key:'n',...ctrl},{area:'content'},chatKeys.resolve),'chat.new')
+  assert.equal(dispatch(enter,editor,chatKeys.resolve),undefined)
 })

@@ -9,7 +9,7 @@ const COUNT: usize = 4096;
 const DEPTH: usize = 32;
 
 // Only accept the portable subset, even when opening Windows packages on Unix.
-pub(super) fn component(s: &str) -> bool {
+pub(in crate::plugins) fn component(s: &str) -> bool {
     if s.is_empty()
         || s.ends_with([' ', '.'])
         || s.chars()
@@ -235,12 +235,12 @@ pub(super) fn fingerprint(
                 let file = fs::File::open(&path).map_err(|_| IO)?;
                 rmt_local_path::identity(&file)?;
                 let mut input = file.take(if package { MAX - total + 1 } else { u64::MAX });
-                let mut hash = Sha256::new();
+                let mut hash = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
                 let mut crc = flate2::Crc::new();
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    hash.update(meta.permissions().mode().to_le_bytes());
+                    hash.update(&meta.permissions().mode().to_le_bytes());
                 }
                 loop {
                     let len = input.read(&mut buf).map_err(|_| IO)?;
@@ -261,7 +261,7 @@ pub(super) fn fingerprint(
                 {
                     return Err(CORRUPT.into());
                 }
-                entries.insert(name, Some(hex(&hash.finalize())));
+                entries.insert(name, Some(hex(hash.finish().as_ref())));
             }
         }
     }

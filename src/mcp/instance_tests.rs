@@ -415,6 +415,13 @@ fn presentation_update_preserves_macro_binding_but_not_tool_approval() {
     assert_ne!(renamed["grantId"], first.spec["grantId"]);
     assert_eq!(renamed["approval"], true);
     assert_eq!(renamed["macroDefinition"], *saved);
+    let original = first.spec["definition"].as_str().unwrap();
+    let migrated = &registry.macro_entries()[0].spec;
+    assert!(super::current_definition(migrated, original));
+    assert!(renamed.get("compatibleMacroDefinitions").is_none());
+    let mut after_restart = renamed.clone();
+    super::macro_history::History::open(&home.0).decorate(&mut after_restart);
+    assert!(super::current_definition(&after_restart, original));
     assert!(allow(&first.spec["definition"]).is_err());
     allow(&renamed["definition"]).unwrap();
     let approved = run(&registry)[0].spec.clone();
@@ -451,6 +458,10 @@ fn presentation_update_preserves_macro_binding_but_not_tool_approval() {
     assert_eq!(changed["approval"], true);
     assert!(allow(&approved["definition"]).is_err());
     assert_ne!(changed["macroDefinition"], *saved);
+    assert!(!super::current_definition(
+        &registry.macro_entries()[0].spec,
+        original
+    ));
     assert_ne!(change("schema")["macroDefinition"], *saved);
     registry.shutdown();
 }

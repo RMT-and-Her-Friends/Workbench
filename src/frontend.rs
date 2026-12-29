@@ -169,7 +169,30 @@ pub(crate) fn status(home: &Path) -> Value {
         })
 }
 
+fn default_workbench() -> Option<std::collections::BTreeMap<String, Vec<u8>>> {
+    let expected: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/workbench.json"))).ok()?;
+    if expected.len() != 3 {
+        return None;
+    }
+    let dir = std::env::current_exe()
+        .ok()?
+        .with_file_name("plugins")
+        .join("rmt-workbench-ui");
+    let mut files = std::collections::BTreeMap::new();
+    for (file, hash) in expected {
+        let bytes = storage::read(&dir.join(&file), 2 * 1024 * 1024).ok()?;
+        if crate::plugins::digest(&bytes) != hash {
+            return None;
+        }
+        if file != "plugin.json" {
+            files.insert(format!("/ui/{file}"), bytes);
+        }
+    }
+    Some(files)
+}
 pub(crate) struct Frontend {
+    default: Option<std::collections::BTreeMap<String, Vec<u8>>>,
     package: Option<Package>,
     trust: bool,
     warning: Option<String>,
@@ -185,8 +208,23 @@ impl Frontend {
             Some(package) => package
                 .files
                 .get(path.strip_prefix("/ui/")?)
-                .map(|text| Cow::Owned(text.as_bytes().to_vec())),
-            None => rmt_workbench::shell::asset(path).map(Cow::Borrowed),
+                .map(|text| Cow::Owned(text.as_bytes().to_vec()))
+                .or_else(|| match path {
+                    "/ui/dom.js"
+                    | "/ui/contributions.js"
+                    | "/ui/tool-definition.js"
+                    | "/ui/tool-dependencies.js"
+                    | "/ui/workbench-state.js" => {
+                        rmt_workbench::shell::asset(path).map(Cow::Borrowed)
+                    }
+                    _ => None,
+                }),
+            None => self
+                .default
+                .as_ref()
+                .and_then(|files| files.get(path))
+                .map(|bytes| Cow::Owned(bytes.clone()))
+                .or_else(|| rmt_workbench::shell::asset(path).map(Cow::Borrowed)),
         }
     }
 
@@ -236,6 +274,7 @@ pub(crate) fn load(home: &Path, builtin: bool) -> Frontend {
 
 fn load_with(home: &Path, builtin: bool, key: Result<Key, &'static str>) -> Frontend {
     let mut ui = Frontend {
+        default: default_workbench(),
         package: None,
         trust: key.is_ok(),
         warning: None,

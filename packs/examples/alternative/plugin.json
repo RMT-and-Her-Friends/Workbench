@@ -1,0 +1,35 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "alternative-workspace",
+  "version": "1.2.0",
+  "displayName": "替代界面示例",
+  "extensions": {
+    "local.rmt.workbench": {
+      "frontend": {
+        "api": 1,
+        "views": [
+          "titlebar",
+          "dialog"
+        ],
+        "permissions": [
+          "tasks.read",
+          "tasks.control"
+        ],
+        "requiresServices": {
+          "macro": 1,
+          "ai": 1
+        },
+        "servicePermissions": {
+          "ai": [
+            "ai.sessions",
+            "ai.models",
+            "ai.agent"
+          ],
+          "macro": [
+            "macro.v1"
+          ]
+        }
+      }
+    }
+  }
+}

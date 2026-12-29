@@ -4,9 +4,9 @@ import {readFileSync} from 'node:fs'
 import {spawnSync} from 'node:child_process'
 import {fileURLToPath} from 'node:url'
 import {setUIContributions,fieldEditor,pluginViews} from '../ui/contributions.js'
-import {defaults,parameterView,presetIssue,validateArgs} from '../ui/macro/fields.js'
+import {defaults,parameterView,presetIssue,validateArgs} from '../packs/macro/fields.js'
 
-const example=new URL('../examples/file-events/',import.meta.url)
+const example=new URL('../packs/examples/file-events/',import.meta.url)
 const manifest=JSON.parse(readFileSync(new URL('plugin.json',example),'utf8'))
 const {editors,views,tools}=manifest.extensions['local.rmt.workbench']
 const plugin={name:manifest.name,enabled:true,editors,views}

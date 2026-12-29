@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {variableLinks} from '../ui/macro/variable-links.js'
-import {prepareRename} from '../ui/macro/variable-rename.js'
-import {stepHistory} from '../ui/macro/history.js'
+import {variableLinks} from '../packs/macro/variable-links.js'
+import {prepareRename} from '../packs/macro/variable-rename.js'
+import {stepHistory} from '../packs/macro/history.js'
 
 const macro=(id,...steps)=>({id,kind:'macro',name:id,steps})
 const set=(scope,name)=>({id:'set',kind:'variable',scope,name,op:'set',value:1})

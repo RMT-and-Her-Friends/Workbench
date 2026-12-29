@@ -8,7 +8,7 @@ import {getTargets,launch,reviewShot,root} from './windows.mjs'
 
 const temp=await mkdtemp(path.join(os.tmpdir(),'rmt-plugin-runtime-'))
 const home=path.join(temp,'home'),bin=path.join(temp,'bin'),port=9526
-const source=path.join(root,'optional','browser')
+const source=path.join(root,'packs','browser')
 const plugin='rmt-browser',row='#updates .update-row[data-plugin="'+plugin+'"]'
 const el=selector=>'document.querySelector('+JSON.stringify(selector)+')'
 const button=name=>'[data-role="updates-'+name+'"]'
@@ -24,7 +24,7 @@ async function click(selector){
 }
 async function toggle(enable){
   await click(row+' '+button(enable?'enable':'disable'))
-  await click(button('confirm'))
+  if(enable)await click(button('confirm'))
   await wait('!!'+el(row+' '+button(enable?'disable':'enable'))+' && !'+el('.updates-body')+'.inert')
 }
 try{

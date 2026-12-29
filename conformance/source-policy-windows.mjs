@@ -1,3 +1,4 @@
+import {trustFixtureMacro} from './windows.mjs'
 // Companion to scope-baseline-windows. The baseline exercises a real local
 // chat approval. This suite uses the policy editor, native timer and MCP.
 import assert from 'node:assert/strict'
@@ -53,11 +54,11 @@ async function change(selector,value){
   await setValue(app.main,selector,value,'change')
   await wait('!'+el(role('tool-refresh'))+'.disabled && '+target+'?.value==="'+value+'" && !'+target+'.dataset.old')
 }
-async function run(asks,trust=false){
+async function run(asks){
+  await trustFixtureMacro(ui,'child')
   await click('[data-macro-id="child"]')
   await ui('policyTrace.steps=[];policyTrace.done=[];true')
   await click(role('macro-run'))
-  if(trust)await click(role('trust-scope'))
   await wait('policyTrace.done.length || '+el(role('macro-once'))+'?.getClientRects().length')
   assert.equal(await ui('!!'+el(role('macro-once'))+'?.getClientRects().length'),asks)
   if(asks)await click(role('macro-once'))
@@ -83,7 +84,7 @@ try{
   assert.ok(await ui(el('input[data-tool="read_file"]')+'.checked'))
   await change(read,'prompt')
   await click(role('tool-done'))
-  await run(false,true)
+  await run(false)
   await start()
   await run(false)
   await click(role('tool-manage'))
@@ -151,9 +152,8 @@ try{
   await start([child,parent])
   await click(role('settings'))
   await click(role('security'))
-  await click('.security [data-macro-id="parent"] '+role('permission-automatic'))
-  await click(role('trust-scope'))
-  await wait(el('.security [data-macro-id="parent"]')+'.innerText.includes("自动触发已授权")')
+  await click('.security [data-macro-id="parent"] '+role('permission-trust'))
+  await wait(el('.security [data-macro-id="parent"]')+'.innerText.includes("已信任")')
   await start()
   await wait('policyTrace.steps.some(({step})=>step.name==="read_file" && step.state==="success")')
   assert.ok(!await ui('policyTrace.steps.some(({step})=>step.state==="approval")'))

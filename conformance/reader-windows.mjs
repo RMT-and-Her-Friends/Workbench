@@ -7,7 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { launch, root, setValue, until } from './windows.mjs'
 
-const packages = path.resolve(process.env.RMT_OPTIONAL_ROOT || path.join(root, 'target', 'debug', 'optional-plugins'))
+const packages = path.resolve(process.env.RMT_OPTIONAL_ROOT || path.join(root, 'target', 'debug', 'plugins'))
 const home = await mkdtemp(path.join(os.tmpdir(), 'rmt-reader-'))
 const model = 'local-reader'
 const intro = '报告摘要。'.repeat(680)

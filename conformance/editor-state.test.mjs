@@ -1,11 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {setImmediate as turn} from 'node:timers/promises'
-import {editorState,triggerGate} from '../ui/macro/editor-state.js'
+import {editorState,triggerGate} from '../packs/macro/editor-state.js'
 
 // Exercise the real serialization, timeout, disconnect and late-reply paths.
 globalThis.window=new EventTarget()
-const {request}=await import('../ui/protocol.js')
+const {request:send}=await import('../ui/protocol.js')
+const {updateServiceContracts}=await import('../ui/service-contracts.js')
+const {readFileSync}=await import('node:fs')
+const {runtimeService}=JSON.parse(readFileSync(new URL('../packs/macro-service/plugin.json',import.meta.url))).extensions['local.rmt.workbench']
+updateServiceContracts([{enabled:true,runtimeService}])
+const request=(method,params)=>send('services.call',{service:'macro',operation:method.split('.')[1],params})
 const reply=({epoch,id},value)=>window.rmtReceive({epoch,id,value})
 const reject=({epoch,id},detail)=>window.rmtReceive({epoch,id,error:{code:'failed',detail}})
 const committed=revision=>({state:'committed',value:{revision}})
@@ -13,7 +18,10 @@ const committed=revision=>({state:'committed',value:{revision}})
 function setup(t){
   t.mock.timers.enable({apis:['setTimeout']})
   const messages=[],errors=[],applied=[]
-  window.rmtPost=raw=>messages.push(JSON.parse(raw))
+  window.rmtPost=raw=>{
+    const {epoch,id,params:{service,operation,params}}=JSON.parse(raw)
+    messages.push({epoch,id,method:service+'.'+operation,params})
+  }
   const item={id:'m1',steps:[],triggers:[]}
   const library={items:[item]}
   const editor=editorState({
@@ -32,7 +40,7 @@ test('a timed-out trigger edit is saved only after confirmation of that operatio
   const [write]=messages
   assert.deepEqual(write.params.library,{items:[{...item,triggers,maxRunSeconds:10}]})
   assert.match(write.params.operationId,/^[a-f0-9-]{36}$/)
-  t.mock.timers.tick(20000)
+  t.mock.timers.tick(runtimeService.contract.operations.put.timeout)
   await turn()
   assert.equal(messages[1].method,'macro.writeStatus')
   assert.deepEqual(messages[1].params,{operationId:write.params.operationId})
@@ -226,7 +234,7 @@ test('closing joins autosave and drains edits made during receipt recovery befor
   editor.changed(item)
   t.mock.timers.tick(240)
   const closing=editor.persist()
-  t.mock.timers.tick(20000)
+  t.mock.timers.tick(runtimeService.contract.operations.put.timeout)
   await turn()
   item.steps[0].name='last edit'
   editor.changed(item)
@@ -289,7 +297,10 @@ test('a trigger draft blocks its own macro until a global lock takes priority',a
 test('a readiness retry suppresses all startup actions before restoring a draft gate',async t=>{
   t.mock.timers.enable({apis:['setTimeout']})
   const messages=[]
-  window.rmtPost=raw=>messages.push(JSON.parse(raw))
+  window.rmtPost=raw=>{
+    const {epoch,id,params:{service,operation,params}}=JSON.parse(raw)
+    messages.push({epoch,id,method:service+'.'+operation,params})
+  }
   const gate=triggerGate({request,report(){},unsupported:assert.fail})
   gate('r',true,'b')
   window.rmtReceive({...messages[0],error:{code:'stateBusy'}})
@@ -302,7 +313,7 @@ test('a readiness retry suppresses all startup actions before restoring a draft 
   assert.deepEqual(messages[2].params,{revision:'r',blocked:true,macroId:'b'})
   window.rmtReceive({...messages[2],error:{code:'macroConflict'}})
   await turn()
-  t.mock.timers.tick(20000)
+  t.mock.timers.tick(runtimeService.contract.operations.put.timeout)
   assert.equal(messages.length,3)
 })
 
@@ -323,7 +334,10 @@ test('an older host without automatic execution support is detected once',async(
 test('a busy host retries readiness using the latest revision without replaying startup',async t=>{
   t.mock.timers.enable({apis:['setTimeout']})
   const messages=[],errors=[]
-  window.rmtPost=raw=>messages.push(JSON.parse(raw))
+  window.rmtPost=raw=>{
+    const {epoch,id,params:{service,operation,params}}=JSON.parse(raw)
+    messages.push({epoch,id,method:service+'.'+operation,params})
+  }
   const gate=triggerGate({request,report:e=>errors.push(e.code),unsupported:assert.fail})
   gate('before',false)
   gate('after',false)
@@ -345,7 +359,10 @@ test('a busy host retries readiness using the latest revision without replaying 
 test('failed or delayed unblocks cannot reopen a newer dialog, even during automatic retries',async t=>{
   t.mock.timers.enable({apis:['setTimeout']})
   const messages=[]
-  window.rmtPost=raw=>messages.push(JSON.parse(raw))
+  window.rmtPost=raw=>{
+    const {epoch,id,params:{service,operation,params}}=JSON.parse(raw)
+    messages.push({epoch,id,method:service+'.'+operation,params})
+  }
   const gate=triggerGate({request,report(){},unsupported:assert.fail})
   gate('a',true)
   reply(messages[0],{hostTriggers:true})
@@ -365,7 +382,7 @@ test('failed or delayed unblocks cannot reopen a newer dialog, even during autom
   gate('c',true)
   reply(messages[5],null)
   await turn()
-  t.mock.timers.tick(20000)
+  t.mock.timers.tick(runtimeService.contract.operations.put.timeout)
   assert.equal(messages.length,6)
   assert.deepEqual(messages.at(-1).params,{revision:'c',blocked:true})
 })

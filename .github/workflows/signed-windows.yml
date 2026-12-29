@@ -52,7 +52,7 @@ jobs:
         env:
           RELEASE_PUBLIC_KEY: ${{ secrets.RELEASE_PUBLIC_KEY }}
       - run: rustup default stable
-      - run: npm ci --prefix optional/browser --omit=dev --ignore-scripts --no-audit --no-fund
+      - run: npm ci --prefix packs/browser --omit=dev --ignore-scripts --no-audit --no-fund
       - run: cargo build --workspace --release --locked
       - run: node tools/package-windows.mjs --out=release-input
       - run: node tools/package-windows.mjs --optional --out=release-input

@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {stepIndex,libraryIndex} from '../ui/macro/step-find.js'
-import {replacementRows} from '../ui/macro/replace-fields.js'
-import {replacementChange,prepareReplacement} from '../ui/macro/replace-change.js'
+import {stepIndex,libraryIndex} from '../packs/macro/step-find.js'
+import {replacementRows} from '../packs/macro/replace-fields.js'
+import {replacementChange,prepareReplacement} from '../packs/macro/replace-change.js'
 
 const comment=(id,note)=>({kind:'comment',id,note})
 const label=n=>n.title

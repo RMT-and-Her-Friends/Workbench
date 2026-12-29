@@ -168,7 +168,7 @@ async function run() {
         await wait('tools/list_changed adds an unselected tool', `${extra}?.checked === false && ${entry}?.checked`)
         await app.main.eval(`document.querySelector('#tool-menu').hidePopover()
           import('./protocol.js').then(({runtimeEvents}) => {
-            runtimeEvents.addEventListener('ai.tools', ({detail}) => {
+            runtimeEvents.addEventListener('tools.changed', ({detail}) => {
               window.fixtureRemoved = !detail.tools.some(t => t.name === '${tool}')
             }, {once:true})
           })`)

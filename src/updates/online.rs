@@ -385,7 +385,7 @@ impl Service {
             let mut row = json!(item);
             let mut issue = compatible(item).err();
             if let Some(old) = plugin
-                && old["origin"] != item.origin
+                && !same_origin(&old["origin"], &item.origin)
             {
                 issue = Some("已安装的同名插件来源不同，请手动核对。".into());
             }
@@ -433,7 +433,7 @@ impl Service {
                 .package_list()
                 .as_array()
                 .and_then(|p| p.iter().find(|p| p["name"] == item.name))
-            && plugin["origin"] != item.origin
+            && !same_origin(&plugin["origin"], &item.origin)
         {
             return Err("插件来源不同，请核对安装目录。".into());
         }
@@ -538,6 +538,12 @@ impl Service {
         Ok(Value::Null)
     }
 }
+// A default copy is seeded from the host package. Its standalone update
+// comes from the signed optional channel and still requires signature checks.
+fn same_origin(installed: &Value, incoming: &str) -> bool {
+    installed == incoming || (installed == "default" && incoming == "optional")
+}
+
 fn compatible(item: &Item) -> Result<(), String> {
     if !cfg!(all(windows, target_arch = "x86_64")) {
         return Err("此分发源仅适用 Windows x64。".into());
@@ -553,6 +559,17 @@ fn compatible(item: &Item) -> Result<(), String> {
 #[cfg(all(test, not(feature = "distribution-test")))]
 mod tests {
     use super::*;
+    #[test]
+    fn default_copies_accept_signed_optional_updates_only() {
+        assert!(same_origin(&json!("default"), "optional"));
+        assert!(same_origin(&json!("optional"), "optional"));
+        assert!(same_origin(&json!("community"), "community"));
+        for other in ["community", "bundled", "local"] {
+            assert!(!same_origin(&json!("default"), other));
+            assert!(!same_origin(&json!(other), "optional"));
+        }
+    }
+
     #[test]
     fn only_flat_draft_assets_are_allowed() {
         assert_eq!(

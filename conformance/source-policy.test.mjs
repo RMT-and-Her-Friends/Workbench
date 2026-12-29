@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {migrationRows,policyOptions,scoped} from '../ui/ai/source-policy.js'
+import {migrationRows,policyOptions,scoped} from '../ui/source-policy.js'
 
 const plugin = {
   name:'rmt-files', enabled:true, stamp:'stamp', policy:'approve',

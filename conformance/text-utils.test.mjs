@@ -4,7 +4,7 @@ import {spawnSync} from 'node:child_process'
 import {readFileSync} from 'node:fs'
 import {fileURLToPath} from 'node:url'
 
-const root=new URL('../examples/text-utils/',import.meta.url)
+const root=new URL('../packs/examples/text-utils/',import.meta.url)
 const read=name=>JSON.parse(readFileSync(new URL(name,root),'utf8'))
 const manifest=read('plugin.json')
 const server=read('mcp.json').mcpServers.local

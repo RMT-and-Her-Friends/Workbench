@@ -1,0 +1,206 @@
+#![allow(dead_code)]
+#![cfg(not(test))]
+#[path = "../../sdk/native/mod.rs"]
+mod native;
+mod tasks;
+use host::{Proxy, reply, send};
+use native::{host, journal, mcp, plugins};
+use serde_json::{Value, json};
+use std::{sync::Arc, thread};
+#[path = "../../src/domain.rs"]
+mod domain;
+mod inbox;
+mod macro_engine;
+mod macros;
+mod receipts;
+use receipts::service_error_code;
+#[path = "../../src/tool_executor.rs"]
+mod tool_executor;
+#[path = "../../src/tools.rs"]
+mod tools;
+#[path = "../../src/trace.rs"]
+mod trace;
+#[path = "../../src/upgrade.rs"]
+mod upgrade;
+use domain::valid_id;
+use thread::JoinHandle;
+// Read only the bytes explicitly selected in the WebView. The converter has
+// no access to the active library, plugin registry or filesystem paths.
+fn decode_legacy(params: &Value) -> Result<Value, String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    const LIMIT: usize = 32 * 1024 * 1024;
+    let text = params["data"]
+        .as_str()
+        .filter(|s| s.len() <= LIMIT.div_ceil(3) * 4)
+        .ok_or("请选择不超过 32 MiB 的旧配置。")?;
+    let bytes = STANDARD.decode(text).map_err(|_| "旧配置数据不完整。")?;
+    rmt_legacy_import::decode(&bytes)
+}
+
+fn main() -> Result<(), String> {
+    if std::env::args().nth(1).as_deref() == Some("--macro-worker") {
+        return macro_engine::worker::serve();
+    }
+    let root = native::connect("macro")?;
+    let proxy = Proxy;
+    let registry = Arc::new(mcp::Registry);
+    let (tx, rx) = std::sync::mpsc::sync_channel(rmt_workbench::config::HOST_QUEUE);
+    let stops = macros::Stops::default();
+    stops.begin_page("runtime");
+    let inbox = inbox::Inbox::new(stops.clone());
+    let emergency = stops.clone();
+    native::listen(move |mut v| {
+        if v["emergency"] == true {
+            emergency.emergency();
+            return;
+        }
+        if v.get("control").is_some() {
+            v = tasks::command(&v);
+        }
+
+        if let Some(response) = inbox.dispatch(&tx, &v.to_string())
+            && let Ok(r) = serde_json::from_str(&response)
+        {
+            native::emit(r);
+        }
+    });
+    let mut receipts = receipts::Receipts::default();
+    let mut macros = macros::Manager::new(stops.clone());
+    macros.reload("runtime");
+    let mut importer: Option<JoinHandle<()>> = None;
+    while let Some(message) = macros.receive(&rx, &registry, |name, data| {
+        send(&proxy, json!({"epoch":"runtime","event":name,"data":data}));
+    }) {
+        let Ok(mut request) = message.request() else {
+            continue;
+        };
+        if request.method == "macro.instances" {
+            tasks::instances(&request);
+            continue;
+        }
+        let start = message.start;
+        let params = &request.params;
+        let result = match request.method.as_str() {
+            "runtime.background" => {
+                // Without an editor the saved revision is the only candidate.
+                // All normal scope, trigger and emergency gates still apply.
+                let emit = |name: &str, data: Value| {
+                    send(&Proxy, json!({"epoch":"runtime","event":name,"data":data}))
+                };
+                macros
+                    .handle(&root, &registry, "macro.open", &json!({}), None, emit)
+                    .and_then(|book| {
+                        tasks::library(&book["library"]);
+                        let revision = book["revision"].as_str().ok_or(macros::CONFLICT)?;
+                        let gate = stops.gate("runtime", Some(revision), false, None);
+                        macros.handle(
+                            &root,
+                            &registry,
+                            "macro.ready",
+                            &json!({"revision":revision,"blocked":false,"gateVersion":gate}),
+                            None,
+                            emit,
+                        )
+                    })
+            }
+            "runtime.idle" => Ok(json!(
+                !macros.updating_blocked() && !importer.as_ref().is_some_and(|j| !j.is_finished())
+            )),
+            "runtime.owner" => Ok(json!(
+                macros.repair_owner(params["runId"].as_str().unwrap_or_default())
+            )),
+            #[cfg(windows)]
+            "runtime.hide" => {
+                macros.interrupt_recording(false);
+                Ok(Value::Null)
+            }
+            "macro.decodeLegacy"
+            | "macro.exportPackage"
+            | "macro.exportAction"
+            | "macro.prepareImages" => {
+                if importer.as_ref().is_some_and(|job| !job.is_finished()) {
+                    Err("正在处理宏包、动作包或旧配置，请稍后重试。".into())
+                } else {
+                    let target = proxy.clone();
+                    let data = request.params.take();
+                    let origin = request.epoch.clone();
+                    let id = request.id;
+                    let root = root.clone();
+                    let packages = macros.packages.clone();
+                    let method = request.method.clone();
+                    match thread::Builder::new()
+                        .name("macro-transfer".into())
+                        .spawn(move || {
+                            let result = match method.as_str() {
+                                "macro.decodeLegacy" => decode_legacy(&data),
+                                "macro.exportAction" => crate::macros::export_action(&root, &data),
+                                _ => packages.process(&root, data, method == "macro.exportPackage"),
+                            };
+                            reply(&target, &origin, id, result);
+                        }) {
+                        Ok(job) => {
+                            importer = Some(job);
+                            continue;
+                        }
+                        Err(_) => Err("无法启动宏包或旧配置处理。".into()),
+                    }
+                }
+            }
+            "macro.writeStatus" => Ok(receipts.status(params)),
+            method if method.starts_with("macro.") => {
+                let target = proxy.clone();
+                let origin = request.epoch.clone();
+                let response = receipts.apply(method, params, || {
+                    macros.handle(
+                        &root,
+                        &registry,
+                        method,
+                        params,
+                        start,
+                        move |name, data| {
+                            send(&target, json!({"epoch":origin,"event":name,"data":data}))
+                        },
+                    )
+                });
+                if response.is_err()
+                    && matches!(
+                        method,
+                        "macro.run"
+                            | "macro.open"
+                            | "macro.put"
+                            | "macro.importPackage"
+                            | "macro.restore"
+                    )
+                {
+                    let text = match method {
+                        "macro.run" => "宏未能启动",
+                        "macro.put" | "macro.importPackage" => "宏库保存失败",
+                        "macro.restore" => "宏库恢复失败",
+                        _ => "宏库读取失败",
+                    };
+                    crate::journal::record(
+                        "macro",
+                        "error",
+                        params["id"]
+                            .as_str()
+                            .filter(|v| valid_id(v))
+                            .unwrap_or_default(),
+                        text,
+                        json!({"macroId":params["macroId"].as_str().filter(|v|v.len()<=128&&v.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'-'|b'_')))}),
+                    );
+                }
+                response
+            }
+
+            _ => Err("未知服务方法".into()),
+        };
+        if let Ok(data) = &result {
+            if request.method == "macro.put" {
+                tasks::library(&request.params["library"]);
+            }
+            tasks::library(&data["library"]);
+        }
+        reply(&proxy, &request.epoch, request.id, result);
+    }
+    Ok(())
+}

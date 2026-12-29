@@ -2,12 +2,15 @@
 mod definition;
 #[cfg(test)]
 mod instance_tests;
+#[cfg(test)]
 pub(crate) use definition::current_definition;
 mod instances;
 mod logging;
+mod macro_history;
 mod names;
 mod packages;
 mod preview;
+pub(crate) mod tasks;
 pub(crate) mod views;
 use crate::domain::{
     Arguments, CHANGED, CallError, Dispatch, Effect, Entry, valid_tool_id as valid_id,
@@ -275,6 +278,7 @@ struct Server {
     instance: String,
     external: bool,
     launch: Launch,
+    task_events: Option<crate::host::Proxy>,
     wake: mpsc::SyncSender<()>,
     runtime: PathBuf,
     catalog: Arc<Endpoint>,
@@ -437,7 +441,12 @@ impl Server {
             pid.unwrap_or_default(),
         ));
         let (tracker, pending) = CallTracker::pair();
-        let child = ManagedChild::new(transport, data, process, log.clone(), pending);
+        let (pipe, controls) = self
+            .task_events
+            .as_ref()
+            .map(|proxy| tasks::Pipe::new(proxy.clone(), self.plugin.clone(), data.id.clone()))
+            .unzip();
+        let child = ManagedChild::new(transport, data, process, log.clone(), pending, pipe);
         let pid = pid.ok_or("无法确定服务进程。")?;
         let service = Observer {
             changes: AtomicU64::new(0),
@@ -453,6 +462,9 @@ impl Server {
         let implementation = peer.server_info.as_ref();
         if !self.external && implementation.is_none_or(|s| s.name != format!("rmt-{}", self.id)) {
             return Err("预装工具包标识不匹配。".into());
+        }
+        if let Some(rx) = controls {
+            tasks::Pipe::forward(rx, service.peer().clone());
         }
         let version = implementation
             .map(|i| i.version.chars().take(64).collect())
@@ -965,6 +977,7 @@ enum Refresh {
 }
 
 struct Inventory {
+    history: macro_history::History,
     catalog: Catalog,
     rules: Book,
     servers: Vec<Arc<Server>>,
@@ -1032,6 +1045,7 @@ pub struct Registry {
     bundled: PathBuf,
     active: Mutex<Inventory>,
     loading: Mutex<Retired>,
+    task_events: Option<crate::host::Proxy>,
     wake: mpsc::SyncSender<()>,
     closing: watch::Sender<bool>,
     policy_updates: watch::Sender<()>,
@@ -1039,7 +1053,15 @@ pub struct Registry {
     rt: Runtime,
 }
 impl Registry {
+    #[cfg(test)]
     pub fn open(root: &Path, notify: impl Fn(Value) + Send + 'static) -> Arc<Self> {
+        Self::with_tasks(root, None, notify)
+    }
+    pub fn with_tasks(
+        root: &Path,
+        task_events: Option<crate::host::Proxy>,
+        notify: impl Fn(Value) + Send + 'static,
+    ) -> Arc<Self> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -1052,6 +1074,7 @@ impl Registry {
             root: root.to_owned(),
             bundled: exe.with_file_name("plugins"),
             active: Mutex::new(Inventory {
+                history: macro_history::History::open(root),
                 rules: Book::open(root),
                 catalog: Catalog {
                     plugins: vec![],
@@ -1062,6 +1085,7 @@ impl Registry {
                 revision: 0,
             }),
             loading: Mutex::default(),
+            task_events,
             wake,
             closing: watch::Sender::new(false),
             policy_updates: watch::Sender::new(()),
@@ -1079,9 +1103,21 @@ impl Registry {
                 notify(registry.snapshot());
             }
         });
+        let warnings =
+            if this.task_events.is_some() && !std::env::args_os().any(|a| a == "--builtin-ui") {
+                plugins::frontend::seed(root, &this.bundled)
+            } else {
+                vec![]
+            };
         if let Err(e) = this.reload(None) {
             this.active.lock().unwrap().catalog.warnings.push(e);
         }
+        this.active
+            .lock()
+            .unwrap()
+            .catalog
+            .warnings
+            .extend(warnings);
         this
     }
 
@@ -1188,6 +1224,7 @@ impl Registry {
                         processes: Processes::default(),
                         launch,
                         wake: self.wake.clone(),
+                        task_events: self.task_events.clone(),
                     }));
                 }
             }
@@ -1259,6 +1296,7 @@ impl Registry {
                 }
             }
         });
+        self.active.lock().unwrap().remember_macro_tools(&self.root);
     }
 
     pub fn set_policy(&self, change: permissions::Change) -> Result<Value, String> {
@@ -1305,6 +1343,106 @@ impl Registry {
         Ok(self.snapshot())
     }
 
+    #[cfg(windows)]
+    pub(crate) fn task_windows(&self, last: &mut Vec<String>) -> Option<Vec<Value>> {
+        let active = self.active.lock().unwrap();
+        let list: Vec<_> = active
+            .catalog
+            .plugins
+            .iter()
+            .filter(|p| p.enabled)
+            .filter_map(|p| {
+                let module = p.frontend.as_ref()?;
+                let m = &module["manifest"];
+                let permissions = m["permissions"].as_array()?;
+                let has = |name: &str| permissions.iter().any(|v| v == name);
+                (m["window"]["feed"] == "tasks.summary"
+                    && has("tasks.summary")
+                    && has("windows.overlay")
+                    && module["html"].is_string())
+                .then_some((&p.stamp, module, has("tasks.control")))
+            })
+            .take(16)
+            .collect();
+        if last.iter().eq(list.iter().map(|(stamp, _, _)| *stamp)) {
+            return None;
+        }
+        *last = list.iter().map(|(stamp, _, _)| (*stamp).clone()).collect();
+        Some(
+            list.into_iter()
+                .map(|(stamp, m, control)| {
+                    json!({"stamp":stamp,"options":m["manifest"]["window"],
+            "html":m["html"],"control":control})
+                })
+                .collect(),
+        )
+    }
+    pub(crate) fn has_workspace(&self, service: &str) -> bool {
+        self.active.lock().unwrap().catalog.plugins.iter().any(|p| {
+            p.enabled
+                && p.frontend
+                    .as_ref()
+                    .is_some_and(|m| m["manifest"]["requiresServices"][service].is_number())
+        })
+    }
+    // An enable prompt uses the discovered revision, even while it is disabled.
+    pub(crate) fn runtime_spec(&self, name: &str, stamp: &str) -> Option<Value> {
+        self.active
+            .lock()
+            .unwrap()
+            .catalog
+            .plugins
+            .iter()
+            .find(|p| p.name == name && p.stamp == stamp)?
+            .runtime
+            .clone()
+    }
+    // Called on the reader path for each message. Never clone the full catalog
+    // or keep using a channel after its provider has lost the grant.
+    pub(crate) fn runtime_enabled(&self, provider: &crate::services::Provider) -> bool {
+        let active = self.active.lock().unwrap();
+        let mut matches = active.catalog.plugins.iter().filter(|p| {
+            p.services_ready()
+                && p.runtime
+                    .as_ref()
+                    .is_some_and(|spec| spec["provides"].get(&provider.id).is_some())
+        });
+        matches
+            .next()
+            .is_some_and(|p| p.name == provider.name && p.stamp == provider.stamp)
+            && matches.next().is_none()
+    }
+    pub(crate) fn runtimes(&self) -> Vec<crate::services::Provider> {
+        self.active
+            .lock()
+            .unwrap()
+            .catalog
+            .plugins
+            .iter()
+            .filter(|p| p.services_ready())
+            .filter_map(|p| {
+                crate::services::Provider::from_spec(
+                    &p.name,
+                    &p.stamp,
+                    &p.root,
+                    p.runtime_node(),
+                    p.runtime.as_ref()?,
+                )
+            })
+            .collect()
+    }
+    pub fn frontend(&self, name: &str, stamp: &str) -> Result<Value, String> {
+        let active = self.active.lock().unwrap();
+        active
+            .catalog
+            .plugins
+            .iter()
+            .find(|p| p.enabled && p.name == name && p.stamp == stamp)
+            .and_then(|p| p.frontend.as_ref())
+            .cloned()
+            .ok_or_else(|| "插件已停用或内容发生变化，请刷新。".to_owned())
+    }
+
     pub fn snapshot(&self) -> Value {
         let mut active = self.active.lock().unwrap();
         // Serialize receipts and background events at the point of capture.
@@ -1330,6 +1468,7 @@ impl Registry {
                 {
                     spec["macro"] = hint.clone();
                 }
+                active.history.decorate(&mut spec);
                 active
                     .rules
                     .decorate(&server.plugin, &server.stamp, &mut spec);
@@ -1447,6 +1586,9 @@ impl Registry {
                     }
                 }
                 let monitoring = monitor.is_some();
+                if matches!(domain, Domain::Macro) {
+                    active.history.decorate(&mut spec);
+                }
                 let connection = state
                     .connection
                     .as_ref()

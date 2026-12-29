@@ -1,0 +1,229 @@
+// Exercise the public module across a real child process. The test drives
+// the same newline-delimited transport that the workbench uses.
+import assert from 'node:assert/strict'
+import {spawn} from 'node:child_process'
+import {once} from 'node:events'
+import {createInterface} from 'node:readline'
+import test from 'node:test'
+
+const sdk=new URL('../sdk/service.mjs',import.meta.url).href
+async function start(t,activate,hello={}){
+  const code='import {serve} from '+JSON.stringify(sdk)+';await serve("sample",1,'+activate.toString()+')'
+  const child=spawn(process.execPath,['--input-type=module','--eval',code],{windowsHide:true})
+  const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]()
+  const exit=once(child,'close')
+  let stderr=''
+  child.stderr.setEncoding('utf8').on('data',s=>stderr+=s)
+  t.after(()=>{if(child.exitCode===null)child.kill()})
+  const send=message=>child.stdin.write(JSON.stringify(message)+'\n')
+  const request=(id,operation,params={},owner=null)=>send({id,method:'sample.'+operation,params,owner})
+  async function next(){
+    const line=await lines.next()
+    assert.equal(line.done,false,stderr)
+    return JSON.parse(line.value)
+  }
+  async function close(){
+    send({shutdown:true})
+    const [code]=await exit
+    assert.equal(code,0,stderr)
+    assert.equal(stderr,'')
+  }
+  send({api:1,service:'sample',version:1,...hello})
+  assert.deepEqual(await next(),{op:'ready',api:1,service:'sample'})
+  return {send,next,request,close}
+}
+
+test('ordinary services keep event, cancellation and cleanup semantics without privileged context',{timeout:8000},async t=>{
+  const {send,next,request,close}=await start(t,ctx=>{
+    ctx.register('hello',({text},{emit})=>{emit('received',{text});return [ctx.root,ctx.windowSession]})
+    ctx.register('wait',(_, {signal})=>new Promise(resolve=>{
+      signal.addEventListener('abort',()=>{ctx.emit('cancelled',{});resolve('late')},{once:true})
+    }))
+    ctx.register('log',()=>ctx.log('info','ignored'))
+    ctx.register('task',()=>ctx.tasks.start({name:'ignored'}))
+    return ()=>{if(!ctx.signal.aborted)throw Error('not closed')}
+  })
+  request(1,'hello',{text:'你好'})
+  assert.deepEqual(await next(),{event:'sample.received',data:{text:'你好'}})
+  assert.deepEqual(await next(),{id:1,value:[null,null]})
+  request(2,'wait')
+  send({cancel:2})
+  assert.equal((await next()).event,'sample.cancelled')
+  request(3,'log')
+  assert.match((await next()).error.detail,/journal.write/)
+  request(4,'task')
+  assert.match((await next()).error.detail,/taskSource/)
+  send({id:5,method:'runtime.idle'})
+  assert.deepEqual(await next(),{id:5,value:true})
+  await close()
+})
+
+test('service jobs pause, resume and stop by run ID, with natural completion winning races',{timeout:8000},async t=>{
+  const {send,next,request,close}=await start(t,ctx=>{
+    const jobs=new Map()
+    let confirm
+    ctx.register('start',()=>{
+      const task=ctx.tasks.start({name:'同名',pause(){},resume(){},stop:()=>new Promise(resolve=>{confirm=resolve})})
+      jobs.set(task.id,task)
+      task.update({stage:'测试',step:1})
+      return task.id
+    })
+    ctx.register('complete',({id})=>jobs.get(id).finish('success','完成'))
+    ctx.register('confirm',()=>confirm())
+  },{taskSource:'analysis'})
+  async function startJob(requestId){
+    request(requestId,'start')
+    const record=await next()
+    assert.equal(record.op,'task')
+    assert.equal(record.start,true)
+    assert.equal(record.source,'analysis')
+    assert.equal(record.canStop,true)
+    assert.equal(record.canPause,true)
+    assert.equal((await next()).step,1)
+    assert.deepEqual(await next(),{id:requestId,value:record.id})
+    return record.id
+  }
+  const a=await startJob(1),b=await startJob(2)
+  assert.notEqual(a,b)
+  send({control:'pause',run:a})
+  assert.equal((await next()).canPause,false)
+  const paused=await next()
+  assert.equal(paused.id,a)
+  assert.equal(paused.state,'paused')
+  assert.equal(paused.canResume,true)
+  send({control:'resume',run:a})
+  assert.equal((await next()).canResume,false)
+  assert.equal((await next()).state,'running')
+  send({control:'stop',run:a})
+  assert.equal((await next()).state,'stopping')
+  request(3,'complete',{id:a})
+  assert.equal((await next()).state,'success')
+  assert.equal((await next()).id,3)
+  request(4,'confirm')
+  assert.equal((await next()).id,4)
+  send({id:5,method:'runtime.idle'})
+  assert.equal((await next()).value,false)
+  send({control:'stop',run:b})
+  assert.equal((await next()).state,'stopping')
+  request(6,'confirm')
+  const ack=[await next(),await next()]
+  assert.equal(ack.find(r=>r.id===b).state,'stopped')
+  send({id:7,method:'runtime.idle'})
+  assert.equal((await next()).value,true)
+  await close()
+})
+
+test('broker multiplexes service calls, checks, tool errors, cancellation and lease release',{timeout:8000},async t=>{
+  const {send,next,request,close}=await start(t,ctx=>{
+    ctx.register('catalog',()=>ctx.tools.snapshot())
+    ctx.register('run',async({fail},{signal})=>{
+      const batch=await ctx.tools.entries('actions')
+      try{
+        return await batch.tools[0].invoke({x:1},{signal,beforeClick:()=>fail?null:'verified'})
+      }finally{batch.release()}
+    })
+  },{permissions:['tools.catalog']})
+  request(1,'run')
+  const batch=await next()
+  assert.equal(batch.op,'entries')
+  assert.equal(batch.mode,'actions')
+  request(2,'catalog')
+  const snapshot=await next()
+  assert.equal(snapshot.op,'snapshot')
+  send({rpc:snapshot.rpc,result:{tools:[]}})
+  assert.deepEqual(await next(),{id:2,value:{tools:[]}})
+  async function invoke(lease){
+    send({rpc:lease.rpc,result:[{spec:{id:'demo'}}]})
+    const invocation=await next()
+    assert.equal(invocation.op,'invoke')
+    assert.equal(invocation.batch,lease.batch)
+    assert.equal(invocation.index,0)
+    assert.equal(invocation.check,true)
+    return invocation.rpc
+  }
+  const rpc=await invoke(batch)
+  send({rpc,check:true})
+  assert.deepEqual(await next(),{op:'checked',rpc,result:{Ok:'verified'}})
+  send({rpc,result:{Ok:123}})
+  assert.deepEqual(await next(),{op:'release',batch:batch.batch})
+  assert.deepEqual(await next(),{id:1,value:123})
+  request(3,'run',{fail:true})
+  const denied=await invoke(await next())
+  send({rpc:denied,check:true})
+  assert.deepEqual((await next()).result,{Err:'Changed'})
+  send({rpc:denied,result:{Err:'Changed'}})
+  assert.equal((await next()).op,'release')
+  assert.equal((await next()).error.code,'service')
+  request(4,'run')
+  const pending=await invoke(await next())
+  send({cancel:4})
+  assert.deepEqual(await next(),{op:'cancel',rpc:pending})
+  send({rpc:pending,result:{Err:'Cancelled'}})
+  assert.equal((await next()).op,'release')
+  request(5,'catalog')
+  send({rpc:(await next()).rpc,error:'未授权'})
+  assert.deepEqual(await next(),{id:5,error:{code:'service',detail:'未授权'}})
+  await close()
+})
+
+test('background lifecycle, shortcuts, logging and run ownership share one connection',{timeout:8000},async t=>{
+  const {send,next,request,close}=await start(t,ctx=>{
+    ctx.on('background',async()=>{
+      await ctx.shortcuts.register('Ctrl+Shift+K')
+      ctx.log('info','已启动')
+      return true
+    })
+    ctx.on('owner',({runId})=>runId==='run-1'?'source':null)
+    ctx.on('hide',()=>ctx.shortcuts.unregister('Ctrl+Shift+K'))
+    ctx.on('emergency',()=>ctx.emit('stopped',true))
+    ctx.register('verify',(_, {owner})=>[ctx.root,ctx.windowSession,owner])
+  },{permissions:['journal.write','data.root','window.session'],root:'temporary',window:'session'})
+  send({id:1,method:'runtime.background'})
+  const key=await next()
+  assert.equal(key.op,'shortcuts')
+  assert.equal(key.action,'register')
+  send({rpc:key.rpc,result:null})
+  assert.equal((await next()).op,'log')
+  assert.deepEqual(await next(),{id:1,value:true})
+  send({id:2,method:'runtime.owner',params:{runId:'run-1'}})
+  assert.deepEqual(await next(),{id:2,value:'source'})
+  request(3,'verify',{},'source')
+  assert.deepEqual((await next()).value,['temporary','session','source'])
+  send({emergency:true})
+  assert.deepEqual(await next(),{event:'sample.stopped',data:true})
+  send({id:4,method:'runtime.hide'})
+  const release=await next()
+  assert.equal(release.action,'unregister')
+  send({rpc:release.rpc,result:null})
+  assert.deepEqual(await next(),{id:4,value:null})
+  await close()
+})
+
+test('only the declared source is reported and shutdown aborts a pending host call',{timeout:8000},async t=>{
+  const {send,next,request,close}=await start(t,ctx=>{
+    let cancelled=false
+    ctx.onDispose(()=>{if(!cancelled)throw Error('request was not cancelled')})
+    ctx.register('start',params=>{
+      const job=ctx.tasks.start(params)
+      job.update({state:'approval',stage:'等待确认'})
+      return job.id
+    })
+    ctx.register('query',async(_, {signal})=>{
+      signal.addEventListener('abort',()=>{cancelled=true},{once:true})
+      return ctx.tools.snapshot()
+    })
+  },{permissions:['tools.catalog'],taskSource:'job'})
+  request(1,'start',{id:'run-a',source:'other',name:'任务'})
+  const task=await next()
+  assert.equal(task.source,'job')
+  assert.equal(task.id,'run-a')
+  assert.equal((await next()).state,'approval')
+  assert.deepEqual(await next(),{id:1,value:'run-a'})
+  request(2,'start',{id:'run-a',name:'冲突'})
+  assert.equal((await next()).error.code,'service')
+  request(3,'query')
+  assert.equal((await next()).op,'snapshot')
+  send({id:4,method:'runtime.idle'})
+  assert.equal((await next()).value,false)
+  await close()
+})

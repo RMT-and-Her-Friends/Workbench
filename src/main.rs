@@ -1,23 +1,46 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(test)]
+#[path = "../packs/ai-service/ai/mod.rs"]
+#[allow(dead_code)]
 mod ai;
+#[cfg(test)]
+#[path = "../packs/ai-service/ai_agent.rs"]
 mod ai_agent;
+#[cfg(test)]
+#[path = "../packs/ai-service/ai_store/mod.rs"]
 mod ai_store;
+#[cfg(test)]
+#[path = "../packs/ai-service/ai_transport.rs"]
 mod ai_transport;
 mod chrome;
 mod data_home;
+#[cfg_attr(not(test), allow(dead_code))]
 mod domain;
 mod frontend;
 mod geometry;
 mod host;
 mod journal;
+#[cfg(test)]
+#[path = "../packs/macro-service/macro_engine/mod.rs"]
 mod macro_engine;
+#[cfg(test)]
+#[path = "../packs/macro-service/macros/mod.rs"]
+#[allow(dead_code, unused_imports)]
 mod macros;
 mod mcp;
+#[cfg(windows)]
+mod overlay;
 mod permissions;
 mod plugins;
 mod prompt;
+mod review;
+mod services;
+#[cfg(test)]
+#[allow(dead_code)]
 mod tool_executor;
+// Client and broker use different parts of the shared wire contract.
+#[cfg_attr(not(test), allow(dead_code))]
 mod tools;
 mod trace;
 #[cfg(windows)]
@@ -37,9 +60,23 @@ fn startup_fault(e: rmt_workbench::Fault) -> std::io::Error {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(test)]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--macro-worker")) {
         return macro_engine::worker::serve().map_err(Into::into);
     }
+    let result = launch();
+    #[cfg(windows)]
+    if let Err(error) = &result {
+        use std::os::windows::io::AsRawHandle;
+        // Explorer has no stderr. Keep redirected CLI and test launches non-modal.
+        if std::io::stderr().as_raw_handle().is_null() {
+            prompt::startup_error(&error.to_string());
+        }
+    }
+    result
+}
+
+fn launch() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args_os()
         .nth(1)
         .is_some_and(|s| s.to_string_lossy().starts_with("--updated="))

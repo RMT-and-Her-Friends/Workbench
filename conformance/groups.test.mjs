@@ -1,9 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {groupSteps,ungroupSteps,groupViews} from '../ui/macro/groups.js'
-import {stepSelection} from '../ui/macro/selection.js'
-import {stepHistory} from '../ui/macro/history.js'
-import {hasExecutable} from '../ui/macro/action-links.js'
+import {groupSteps,ungroupSteps,groupViews} from '../packs/macro/groups.js'
+import {stepSelection} from '../packs/macro/selection.js'
+import {stepHistory} from '../packs/macro/history.js'
+import {hasExecutable} from '../packs/macro/action-links.js'
 
 const tool=id=>({id,kind:'tool',args:{}})
 let id=0

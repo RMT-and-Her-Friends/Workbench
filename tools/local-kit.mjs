@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
 import {execFileSync} from 'node:child_process'
-import {existsSync,mkdirSync,readFileSync,readdirSync,writeFileSync,copyFileSync} from 'node:fs'
+import {existsSync,readFileSync,readdirSync,writeFileSync,copyFileSync} from 'node:fs'
 import path from 'node:path'
 const input=path.resolve(process.argv[2])
 const meta=JSON.parse(readFileSync(path.join(input,'rmt-version.json')))
@@ -16,8 +16,7 @@ execFileSync('pwsh.exe',['-NoProfile','-NonInteractive','-Command',
   '[IO.Compression.ZipFile]::ExtractToDirectory($env:RMT_KIT_HOST,$env:RMT_KIT_OUT)'],
   {env:{...process.env,RMT_KIT_HOST:host,RMT_KIT_OUT:out},windowsHide:true})
 assert.deepEqual(JSON.parse(readFileSync(path.join(out,'rmt-version.json'))),meta)
-const extras=path.join(out,'可选插件')
-mkdirSync(extras)
+const extras=path.join(out,'plugins')
 const names={'rmt-reader':'AI 轻浏览器','rmt-spreadsheet':'表格读写','rmt-browser':'浏览器自动化','text-utils':'离线文本工具'}
 const list=[]
 const hash=file=>createHash('sha256').update(readFileSync(file)).digest('hex')
@@ -38,7 +37,7 @@ writeFileSync(path.join(out,'rmt-portable.txt'),[
   '数据保存在程序文件夹旁边的同名 .data 文件夹。移动工作台时请一起移动，并保持名称对应。',
   '',
   '安装可选插件',
-  '打开左下角「插件」，点「从本地安装」，选择「可选插件」中的文件，无需再次解压。',
+  '打开左下角「插件」，点「从本地安装」，选择 plugins 目录中下方列出的安装包，无需再次解压。',
   signed?'三个官方可选插件为已签名的 .rmtplugin 包。离线文本工具是社区示例 ZIP，请核对来源后按需信任并启用。':
     '本地包未使用发布私钥签名。请核对来源及下面的 SHA-256，确认后按需信任并启用。',
   '浏览器自动化和离线文本工具需要 Node.js 22 或更高版本，浏览器自动化另需可用浏览器。',

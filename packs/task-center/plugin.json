@@ -1,0 +1,49 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "rmt-task-center",
+  "displayName": "任务中心",
+  "description": "查看任务进度、确认请求、失败记录与执行结果。",
+  "version": "1.3.0",
+  "extensions": {
+    "local.rmt.workbench": {
+      "requires": {
+        "capabilities": [
+          "sdk.workbench.v1",
+          "tasks.v1",
+          "sdk.workspace.v2"
+        ]
+      },
+      "frontend": {
+        "api": 1,
+        "permissions": [
+          "tasks.read",
+          "tasks.control"
+        ],
+        "views": [
+          "titlebar",
+          "dialog"
+        ],
+        "commands": [
+          {
+            "id": "tasks.open"
+          },
+          {
+            "id": "tasks.warn"
+          },
+          {
+            "id": "tasks.alert"
+          }
+        ],
+        "provides": {
+          "tasks.navigation": 1
+        },
+        "menus": [
+          "tasks.toolbar"
+        ],
+        "listens": [
+          "commands.changed"
+        ]
+      }
+    }
+  }
+}

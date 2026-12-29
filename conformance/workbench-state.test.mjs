@@ -3,12 +3,13 @@ import {readFileSync} from 'node:fs'
 import {setImmediate as tick} from 'node:timers/promises'
 import assert from 'node:assert/strict'
 import {setTimeout as delay} from 'node:timers/promises'
-import {catalogOrder, finishWrites, historyReader, historySearch} from '../ui/workbench-state.js'
-import {draftBook} from '../ui/ai/drafts.js'
+import {catalogOrder,finishWrites,migrateWorkspaceStorage} from '../ui/workbench-state.js'
+import {historyReader,historySearch} from '../packs/chat/history.js'
+import {draftBook} from '../packs/chat/drafts.js'
 
 // Exercise the shipped event handlers without starting a WebView or model.
 // IPC snapshots the payload at dispatch, as protocol.js does via JSON.
-const app = readFileSync(new URL('../ui/ai/app.js',import.meta.url),'utf8')
+const app = readFileSync(new URL('../packs/chat/main.js',import.meta.url),'utf8')
 function handlers(from,to) {
   const start = app.indexOf(from), end = app.indexOf(to,start+1)
   assert.ok(start >= 0 && end > start,from)
@@ -128,6 +129,19 @@ test('retry is private until success, including restart, stop racing done, and e
     assert.equal(f.disk.at(-1).messages.length,2)
     assert.equal(f.disk.at(-1).messages.at(-1).content,outcome === 'success' ? 'replacement' : 'original')
   }
+})
+
+test('a late stop receipt defers to the completed generation',async()=>{
+  const f = conversation(async method=>method === 'ai.stop' ? {settled:true} : undefined)
+  await f.send(true)
+  f.emit('ai.delta',{text:'completed'})
+  await f.stop(f.chat)
+  assert.equal(f.jobs.size,1)
+  f.emit('ai.done',{})
+  await tick()
+  assert.equal(f.jobs.size,0)
+  assert.equal(f.disk.at(-1).messages.at(-1).content,'completed')
+  assert.equal(f.disk.at(-1).messages.at(-1).status,'done')
 })
 
 test('delete queues behind the last write and exit waits for deletion without resurrecting the chat',async()=>{
@@ -292,4 +306,20 @@ test('late disk search cannot override a new query or edits in memory',async()=>
   assert.ok(filter.matches({id:'a',title:'',messages:[{content:'NEW text'}]}))
   filter.search('')
   assert.ok(filter.matches({id:'a',title:''}))
+})
+
+test('legacy workspace drafts and layout migrate once and keep newer writes',()=>{
+  const draft='ai.drafts.v1.a',sidebar='sidebar.macroActions'
+  const chat='workbench.plugin.8:rmt-chat.storage.'+draft
+  const macro='workbench.plugin.9:rmt-macro.storage.'+sidebar
+  const db={[draft]:'old',[sidebar]:'true',[macro]:'"new"',unrelated:'local',
+    getItem(key){return this[key]??null},setItem(key,value){this[key]=value}}
+  migrateWorkspaceStorage(db)
+  assert.equal(db[chat],'"old"')
+  assert.equal(db[macro],'"new"')
+  delete db[chat]
+  migrateWorkspaceStorage(db)
+  assert.equal(db[chat],undefined)
+  assert.equal(db[draft],'old')
+  assert.ok(!Object.keys(db).some(k=>k.endsWith('.unrelated')))
 })

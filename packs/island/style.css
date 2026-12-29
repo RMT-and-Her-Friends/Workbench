@@ -1,0 +1,9 @@
+[data-role=island-settings] {font-size:13px;color:var(--accent)}
+.island-settings {width:min(350px,90vw);padding:22px;max-height:85vh;overflow:auto}
+.island-settings h2 {font-size:18px;margin:0}
+.island-settings p,.island-settings h3 {font-size:13px;color:var(--soft);font-weight:400}
+.island-settings h3 {padding-top:14px;border-top:1px solid var(--line)}
+.island-settings label {display:flex;align-items:center;gap:10px;font-size:14px;min-height:38px}
+.island-settings input {width:16px;height:16px;accent-color:var(--accent)}
+.island-settings select {margin-left:auto;width:auto;background:var(--field);color:inherit;border:1px solid var(--line);border-radius:7px;padding:5px 8px;font:inherit}
+.island-settings button {display:flex;margin:15px 0 0 auto;padding-inline:18px}

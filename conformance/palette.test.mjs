@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {actionKey,customActions,palettePreferences,paletteRows} from '../ui/macro/palette.js'
+import {actionKey,customActions,palettePreferences,paletteRows} from '../packs/macro/palette.js'
 
 function memory(){
   const store=new Map()

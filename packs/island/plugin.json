@@ -1,0 +1,52 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "rmt-island",
+  "displayName": "桌面灵动岛",
+  "description": "在独立浮窗显示任务摘要，快速暂停、继续或停止任务。",
+  "version": "1.3.0",
+  "extensions": {
+    "local.rmt.workbench": {
+      "requires": {
+        "capabilities": [
+          "sdk.workbench.v1",
+          "tasks.v1",
+          "windows.overlay",
+          "sdk.workspace.v2"
+        ]
+      },
+      "frontend": {
+        "api": 1,
+        "permissions": [
+          "tasks.summary",
+          "tasks.control",
+          "windows.overlay",
+          "configuration"
+        ],
+        "views": [
+          "dialog"
+        ],
+        "commands": [
+          {
+            "id": "island.settings",
+            "slot": "tasks.toolbar",
+            "label": "灵动岛",
+            "role": "island-settings",
+            "settings": true
+          }
+        ],
+        "window": {
+          "feed": "tasks.summary",
+          "title": "若梦兔 · 灵动岛",
+          "width": 374,
+          "height": 64
+        },
+        "uses": {
+          "tasks.navigation": 1
+        },
+        "listens": [
+          "services.changed"
+        ]
+      }
+    }
+  }
+}

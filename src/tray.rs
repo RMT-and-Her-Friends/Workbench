@@ -35,6 +35,10 @@ pub struct Status {
 }
 
 impl Status {
+    pub fn new(waiting: u32, errors: u32) -> Self {
+        Self { waiting, errors }
+    }
+
     pub fn parse(raw: &str) -> Option<Self> {
         let (waiting, errors) = raw.split_once(',')?;
         Some(Self {

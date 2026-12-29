@@ -31,7 +31,7 @@ const notes=o.notes?read(o.notes):{
   'rmt-reader':'读取静态网页并提取正文、链接，供对话和宏使用。'
 }
 const bundled=read('packs/bundled.json').map(p=>p.name)
-const optional=['rmt-reader','rmt-spreadsheet','rmt-browser']
+const optional=[...read('packs/services.json'),'rmt-reader','rmt-spreadsheet','rmt-browser']
 const tar=path.join(process.env.SystemRoot,'System32','tar.exe')
 const extract=(file,entry)=>execFileSync(tar,['-xOf',file,entry],{windowsHide:true,maxBuffer:128*1024*1024})
 const run=(...args)=>execFileSync(process.execPath,['tools/sign-release.mjs',...args],{windowsHide:true})

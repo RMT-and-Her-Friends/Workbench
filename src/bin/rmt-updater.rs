@@ -49,6 +49,19 @@ fn unpack(stage: &Path, bytes: &[u8], version: &str) -> Result<Vec<String>> {
         return Err(BAD.into());
     }
     let mut required = expected();
+    let mut extensions = serde_json::from_str::<std::collections::BTreeMap<String, Vec<String>>>(
+        include_str!("../../packs/frontend.json"),
+    )?
+    .into_keys()
+    .map(|name| format!("plugins/{name}.zip"))
+    .collect::<BTreeSet<_>>();
+    for name in serde_json::from_str::<Vec<String>>(include_str!("../../packs/services.json"))? {
+        extensions.insert(format!("plugins/{name}/plugin.json"));
+        extensions.insert(format!("plugins/{name}/bin/{name}.exe"));
+    }
+    for file in ["plugin.json", "index.html", "shell.js"] {
+        extensions.insert(format!("plugins/rmt-workbench-ui/{file}"));
+    }
     let mut outputs = vec![];
     let mut budget = 768 * 1024 * 1024u64;
     fs::create_dir(stage)?;
@@ -56,6 +69,7 @@ fn unpack(stage: &Path, bytes: &[u8], version: &str) -> Result<Vec<String>> {
         let mut entry = archive.by_index(index)?;
         let name = entry.name()?.to_string();
         if !required.remove(&name)
+            && !extensions.remove(&name)
             && !matches!(
                 name.as_str(),
                 "README.md"
@@ -113,11 +127,15 @@ fn prepare(root: &Path, job: &Path, channel: &str) -> Result<(String, Vec<String
     if state.join("pending").try_exists()? {
         return Err("请先恢复未完成的插件更新".into());
     }
+    // Only MCP packages still use application-side install receipts.
+    // New service seeds belong to this host version, even after migration.
+    let managed = expected();
     let mut selected = vec![];
     for name in files.drain(..) {
         if let Some(id) = name
             .strip_prefix("plugins/")
             .and_then(|s| s.split('/').next())
+            && managed.contains(&name)
             && state.join(format!("{id}.json")).try_exists()?
         {
             continue;

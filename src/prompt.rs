@@ -2,6 +2,30 @@
 use tao::window::Window;
 
 #[cfg(windows)]
+pub fn startup_error(detail: &str) {
+    use windows::{
+        Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW},
+        core::{HSTRING, w},
+    };
+    let hint = if detail.contains("os error 5") || detail.contains("denied") {
+        "Windows 拒绝了文件访问。请将工作台完整解压到用户可写的目录后重试。请保留原有数据和锁文件。"
+    } else if detail.contains("alreadyRunning") || detail.contains("already running") {
+        "已有工作台实例正在使用数据目录。请先检查任务栏和系统托盘。"
+    } else {
+        "请保留下面的错误信息，以便排查。"
+    };
+    let message = HSTRING::from(format!("{hint}\n\n{detail}"));
+    unsafe {
+        MessageBoxW(
+            None,
+            &message,
+            w!("若梦兔工作台启动失败"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(windows)]
 pub fn pick_file(window: &Window, image_only: bool) -> Option<String> {
     use tao::platform::windows::WindowExtWindows;
     use windows::{

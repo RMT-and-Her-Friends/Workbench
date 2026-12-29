@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {pluginImpact} from '../ui/macro/plugin-impact.js'
-import {definitionMigration} from '../ui/macro/definition-migration.js'
+import {pluginImpact} from '../packs/macro/plugin-impact.js'
+import {definitionMigration} from '../packs/macro/definition-migration.js'
 
 const tool={kind:'tool',plugin:'widgets',rawName:'count',server:'counter',definition:'saved',args:{}}
 const spec={...tool,group:'external',macroDefinition:'current',definition:'full',equivalentMacroDefinition:'saved'}

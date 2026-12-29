@@ -1,8 +1,14 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tao::event_loop::EventLoopProxy;
+#[cfg(test)]
+#[path = "../packs/macro-service/inbox.rs"]
+pub(crate) mod executor_inbox;
 pub(crate) mod inbox;
+#[cfg(test)]
+#[path = "../packs/macro-service/receipts.rs"]
 mod receipts;
+mod tasks;
 mod workbench;
 use tokio::sync::oneshot;
 pub(crate) use workbench::serve;
@@ -11,6 +17,16 @@ pub(crate) use workbench::serve;
 pub enum Event {
     Window(crate::chrome::Action),
     CloseWindow,
+    Review(String, crate::review::Plan),
+    Reviewed(u64, bool),
+    #[cfg(windows)]
+    Surface(String),
+    #[cfg(windows)]
+    TaskWindows(Vec<Value>),
+    #[cfg(windows)]
+    SurfaceMessage(String, String),
+    ServiceTask(crate::services::Report),
+    PluginTask(crate::mcp::tasks::Report),
     #[cfg(windows)]
     Tray(crate::tray::Action),
     #[cfg(windows)]
@@ -36,7 +52,7 @@ pub fn failure(message: &str, code: &'static str) -> String {
 }
 pub(crate) type Proxy = EventLoopProxy<Event>;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 pub(crate) struct Request {
     pub epoch: String,
     pub id: u64,
@@ -57,11 +73,7 @@ fn response(epoch: &str, id: u64, result: Result<Value, String>) -> Value {
     match result {
         Ok(value) => json!({"value":value, "epoch":epoch, "id":id}),
         Err(detail) => {
-            let code = if detail == crate::macros::CONFLICT {
-                "macroConflict"
-            } else {
-                "ai"
-            };
+            let code = "requestFailed";
             json!({"error":{"code":code,"detail":detail}, "epoch":epoch, "id":id})
         }
     }

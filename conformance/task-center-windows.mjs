@@ -1,3 +1,4 @@
+import {trustFixtureMacro} from './windows.mjs'
 // Real Windows frame, tray callback and WebView2. The local model never
 // receives user data. Decline the only tool call before it can write a file.
 import assert from 'node:assert/strict'
@@ -6,14 +7,15 @@ import {mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import {getTargets,launch,nativeWindow,setValue,until} from './windows.mjs'
+import {getTargets,launch,nativeWindow,setValue,until,Cdp,waitTarget} from './windows.mjs'
 
+const panelOnly=process.argv.includes('--panel-only')
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-center-'))
 const port=9468
 const macro={kind:'macro',id:'hold',name:'后台等待',parent:null,steps:[
   {kind:'variable',id:'gate',scope:'shared',name:'放行',op:'wait',value:true,timeoutMs:120000}
 ]}
-let app,answer,count=0
+let app,answer,count=0,page,chat,macroPage
 const model=createServer(async(req,res)=>{
   for await(const _ of req){} // consume the request before delaying the reply
   if(++count===1)answer=()=>{
@@ -27,8 +29,8 @@ const model=createServer(async(req,res)=>{
   else if(count===2){res.writeHead(400);res.end()}
   // Keep the last request active until explicitly stopped from the center.
 })
-const ui=expr=>app.main.eval(expr)
-const wait=expr=>app.main.wait(expr)
+const ui=expr=>page.eval(expr)
+const wait=expr=>page.wait(expr)
 async function snapshot(name){
   if(!process.env.RMT_CENTER_SHOTS)return
   const {result}=await app.main.send('Page.captureScreenshot',{format:'png'})
@@ -36,11 +38,13 @@ async function snapshot(name){
 }
 const role=name=>'[data-role='+name+']'
 const el=selector=>'document.querySelector('+JSON.stringify(selector)+')'
-const fill=(name,value)=>setValue(app.main,role(name),value)
+const fill=(name,value)=>setValue(page,role(name),value)
 async function click(name,selector=role(name)){
   const target=el(selector)
-  await app.main.wait(target+'?.getClientRects().length && !'+target+'.disabled',{label:name})
+  await page.wait(target+'?.getClientRects().length && !'+target+'.disabled',{label:name})
   await ui(target+'.click();true')
+  if(name==='task-close')await wait('!document.querySelector("#macro-tasks[open]")')
+  if(name==='macro-tasks')await wait('!!document.querySelector("#macro-tasks[open]")')
 }
 async function key(key,modifiers=0){
   for(const type of ['rawKeyDown','keyUp'])await app.main.send('Input.dispatchKeyEvent',{
@@ -56,9 +60,15 @@ try{
   model.listen(0,'127.0.0.1')
   await once(model,'listening')
   app=await launch({home,port})
+  page=app.main
+  await ui(`window.taskErrors=[]
+    addEventListener('error',e=>taskErrors.push(e.error?.stack||e.message))
+    addEventListener('unhandledrejection',e=>taskErrors.push(e.reason?.stack||String(e.reason)));true`)
   await app.main.send('Emulation.setDeviceMetricsOverride',{width:760,height:500,deviceScaleFactor:1,mobile:false})
-  await wait('innerWidth===760 && '+el('#workbench-side')+'.hidden')
-  assert.equal(await ui('document.querySelector(".home-actions").getClientRects().length'),1)
+  chat=page=await app.main.workspace('rmt-chat')
+  await app.main.wait('innerWidth===760')
+  await wait('innerWidth<=1040 && '+el('#workbench-side')+'.hidden')
+  assert.equal(await ui('document.querySelector("[data-role=composer]").getClientRects().length'),1)
   assert.equal(await ui('document.querySelector("main").scrollHeight>document.querySelector("main").clientHeight'),false)
   await snapshot('home')
   await fill('composer','暂存，不能误发送')
@@ -82,6 +92,44 @@ try{
   await fill('composer','')
   console.log('PASS 760×500 sidebar cycles both Tab directions, Escape restores focus')
 
+  page=app.main
+  // An unrelated provider uses the same runtime and the unmodified task panel.
+  await ui(`import('./task-runtime.js').then(({taskService})=>{
+    const runs=['transfer-a','transfer-b'].map(id=>({id,state:'running'}))
+    const provider=taskService.register('fixture.transfer',{
+      describe:job=>({name:'同名传输',kind:'文件传输',state:job.state,canStop:job.state==='running'}),
+      control(job,action){
+        if(action!=='stop')throw Error(action)
+        job.state='stopping'
+        provider.update(job)
+      }
+    })
+    window.transferTest={runs,provider,states:[]}
+    transferTest.off=taskService.subscribe(s=>transferTest.states.push(s.revision))
+    runs.forEach(provider.update)
+    return true
+  })`)
+  const transfer=id=>'.task-active [data-task-id=transfer-'+id+']'
+  await click('macro-tasks')
+  await wait(el(transfer('b'))+'?.dataset.state==="running"')
+  assert.equal(await ui(el(transfer('a')+' '+role('task-pause'))+'===null'),true)
+  await click('stop transfer A',transfer('a')+' '+role('task-stop'))
+  await wait(el(transfer('a'))+'?.dataset.state==="stopping"')
+  assert.equal(await ui(el(transfer('b'))+'.dataset.state'),'running')
+  await click('island-settings')
+  await wait('!!document.querySelector(".island-settings[open]")')
+  await ui('document.querySelector(".island-settings button.primary").click();true')
+  await wait('!document.querySelector(".island-settings")')
+  await click('task-close')
+  await ui(`transferTest.provider.finish(transferTest.runs[0],{state:'success'})
+    transferTest.provider.finish(transferTest.runs[1],{state:'success'});true`)
+  await click('macro-tasks')
+  await wait('document.querySelectorAll(".task-history [data-state=success]").length===2')
+  assert.equal(await ui('transferTest.off();transferTest.states.every((v,i,a)=>!i||v>a[i-1])'),true)
+  await click('task-close')
+  console.log('PASS independent third provider, scoped stop, natural completion and resubscription')
+
+  page=chat
   await click('settings')
   await fill('base','http://127.0.0.1:'+model.address().port+'/v1')
   await fill('model','fixture')
@@ -93,77 +141,135 @@ try{
   await fill('composer','审批测试')
   await click('send')
   await until('local request',()=>!!answer)
+  macroPage=page=await app.main.workspace('rmt-macro')
+  if(await ui('document.body.classList.contains("collapsed")'))await click('sidebar-toggle')
   await click('macro','[data-macro-id=hold]')
+  await trustFixtureMacro(ui,'hold')
   await click('macro-run')
   await wait(el(role('macro-status'))+'.dataset.state==="running"')
-  await click('right-sidebar-toggle')
+  page=app.main
+  await wait("taskErrors.length||import('./task-runtime.js').then(({taskService})=>taskService.snapshot().active.some(t=>t.source==='macro'&&t.state==='running'))")
+  assert.deepEqual(await ui('taskErrors'),[])
+  page=macroPage
+  if(await ui(el('#workbench-side')+'.hidden'))await click('right-sidebar-toggle')
+  await wait('document.activeElement.matches("[data-role=macro-actions-tab]")')
   await key('Escape')
   await wait(el('#workbench-side')+'.hidden')
   assert.equal(await ui(el(role('macro-status'))+'.dataset.state'),'running')
   await click('sidebar-toggle')
-  await click('tray','.window-close[title="隐藏到系统托盘"]')
-  await until('hidden',()=>nativeWindow(app)==='hidden')
+  page=app.main
+  if(!panelOnly){
+    await click('tray','.window-close[title="隐藏到系统托盘"]')
+    await until('hidden',()=>nativeWindow(app)==='hidden')
+  }
   answer()
   await wait(pending)
-  assert.equal(nativeWindow(app,{clickTaskNotification:true}),'hidden')
-  await until('restored',()=>nativeWindow(app)==='visible')
+  if(panelOnly){
+    const target=await waitTarget(port,t=>t.type==='page'&&t.url.includes('overlay.localhost'))
+    const island=await Cdp.open(target.webSocketDebuggerUrl)
+    try{
+      await island.wait("document.querySelector('main').dataset.state==='approval'&&!!document.querySelector('.review')")
+      assert.equal(await island.eval("document.querySelector('#count').textContent"),'2')
+      if(process.env.RMT_CENTER_SHOTS){
+        const {result}=await island.send('Page.captureScreenshot',{format:'png'})
+        await writeFile(path.join(process.env.RMT_CENTER_SHOTS,'island-approval.png'),Buffer.from(result.data,'base64'))
+      }
+      await island.eval("document.querySelector('.review').click();true")
+      await wait('document.activeElement.dataset.state==="approval"')
+      console.log('PASS island prioritizes approval and opens the correct row')
+    }finally{island.close()}
+  }
+  else{
+    assert.equal(nativeWindow(app,{clickTaskNotification:true}),'hidden')
+    await until('restored',()=>nativeWindow(app)==='visible')
+    console.log('PASS hidden approval and native notification callback')
+  }
   await wait('!!document.querySelector("#macro-tasks[open]")')
   assert.equal(await ui('document.querySelectorAll(".task-active .task-row").length'),2)
   assert.equal(await ui(el(active)+'.dataset.state'),'approval')
   await snapshot('center')
+  if(process.argv.includes('--reconnect')){
+    const runs=()=>ui("import('./protocol.js').then(async ({request})=>(await request('tasks.snapshot',{})).active.map(t=>[t.id,t.state]).sort())")
+    const before=await runs()
+    await ui("window.beforeReload=true;setTimeout(()=>location.reload(),10);true")
+    await wait("!window.beforeReload&&document.documentElement.dataset.ready==='true'")
+    await wait(pending)
+    assert.deepEqual(await runs(),before)
+    chat=await app.main.workspace('rmt-chat',{select:false})
+    await click('macro-tasks')
+    await wait(el(active)+'.dataset.state==="approval"')
+    console.log('PASS active macro and pending AI approval retain their IDs after reload')
+  }
   await click('task-stop-all')
   await wait('!!document.querySelector(".task-history [data-state=stopped]")')
-  await click('approval',active+' '+role('task-chat'))
+  const pos=await ui('(()=>{const b='+el(active+' '+role('task-chat'))+';b.scrollIntoView({block:"center"});const r=b.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()')
+  for(const type of ['mousePressed','mouseReleased'])
+    await app.main.send('Input.dispatchMouseEvent',{...pos,type,button:'left',clickCount:1})
+  await wait('!document.querySelector("iframe[title=rmt-chat]").hidden')
+  page=chat
   await wait('document.activeElement.matches(".permission")')
-  assert.equal(await ui('document.body.classList.contains("collapsed")'),true)
+  assert.equal(await ui('document.querySelector(".permission").getClientRects().length'),1)
   assert.equal(count,1)
-  console.log('PASS hidden approval, native notification callback, mixed tasks, macro stop scope and approval jump')
+  console.log('PASS mixed tasks, macro stop scope and approval jump')
 
   await click('deny-tool')
+  page=app.main
   await wait('!'+pending)
   await wait(el(role('macro-tasks'))+'.classList.contains("task-failed")')
   await click('macro-tasks')
   await wait('!!document.querySelector(".task-history [data-chat-id][data-state=error]")')
   await click('task-close')
-  const skipped=n=>ui(`import('./protocol.js').then(({runtimeEvents})=>{
-    for(let i=0;i<${n};i++)runtimeEvents.dispatchEvent(new CustomEvent('macro.skipped',
-      {detail:{macroId:'hold',triggerId:'tick',reason:'忙碌'}}))
+  // Synthetic activity from a third provider exercises the generic history
+  // coalescer. Real macro skips are asserted in trigger-gate-windows.
+  const skipped=(n,unique=false)=>ui(`import('./protocol.js').then(async({request})=>{
+    for(let i=0;i<${n};i++)await request('tasks.report',{op:'activity',source:'test',state:'skipped',
+      id:${unique}?'other'+i:'tick',name:'计时',kind:'定时',result:'忙碌'})
   })`)
   for(const n of [49,1,450]){
     await skipped(n)
     assert.match(await ui(el(role('macro-tasks'))+'.textContent'),/失败 · 1/)
   }
   await click('macro-tasks')
-  await wait('document.querySelector(".task-history [data-state=skipped]").textContent.includes("500")')
+  await wait('document.querySelector(".task-history [data-state=skipped]")?.textContent.includes("500")')
   await click('task-close')
-  await ui(`import('./protocol.js').then(({runtimeEvents})=>{
-    for(let i=0;i<51;i++)runtimeEvents.dispatchEvent(new CustomEvent('macro.skipped',
-      {detail:{macroId:'hold',triggerId:'other'+i,reason:'忙碌'}}))
-  })`)
+  await skipped(51,true)
   await click('macro-tasks')
   await wait('document.querySelector(".task-history [data-chat-id][data-state=error] [data-role=task-ack]")')
   await click('task-ack')
+  await wait('!'+el(role('macro-tasks'))+'.classList.contains("task-failed")')
   assert.doesNotMatch(await ui(el(role('macro-tasks'))+'.textContent'),/失败/)
   await click('task-close')
   console.log('PASS 500 skips coalesce, opening the panel retains failure until explicit acknowledgement')
-  await click('new-chat-compact')
+  page=chat
+  await click(await ui('document.body.classList.contains("collapsed")')?'new-chat-compact':'new-chat')
   await fill('composer','停止测试')
   await click('send')
   await until('second turn',()=>count===3)
+  page=app.main
   await click('macro-tasks')
   await click('stop AI',active+' '+role('task-stop'))
   await wait('!!document.querySelector(".task-history [data-chat-id][data-state=stopped]")')
   await click('task-close')
+  page=chat
   await click('delete-chat')
   await click('confirm-delete')
   await wait('!document.querySelector("dialog[open]")')
+  page=app.main
   await click('macro-tasks')
   await wait('!document.querySelector(".task-history [data-chat-id][data-state=stopped]")')
   assert.equal(await ui('document.querySelectorAll(".task-history [data-chat-id][data-state=error]").length'),0)
   await click('task-close')
   console.log('PASS background failure counter, recent errors and independent AI stop')
-}catch(error){
-  if(app)console.error(await ui('({focus:document.activeElement.dataset.role,active:document.querySelector(".task-list").innerText.slice(0,300),title:document.querySelector(".top").innerText})').catch(()=>null),count)
+ }catch(error){
+  if(app)console.error(await app.main.eval('[document.activeElement.outerHTML.slice(0,150),document.hasFocus(),!!document.querySelector("dialog[open]")]'))
+  if(page&&page!==app?.main)console.error(await ui('[document.hasFocus(),document.querySelector(".permission")?.closest("[inert]")?.className,document.activeElement.outerHTML.slice(0,120),document.querySelector(".permission")?.outerHTML.slice(0,170),document.body.innerText.slice(0,100)]').catch(()=>null))
+  page=app?.main
+  if(app)console.error(await ui(`import('./task-runtime.js').then(({taskService})=>{
+    const {active,failures}=taskService.snapshot()
+    return {active:active.map(t=>[t.source,t.state]),failures:failures.map(t=>[t.source,t.result]),
+      macro:document.querySelector('[data-role=macro-status]')?.textContent}
+  })`).catch(()=>null))
+  if(app)console.error(await ui('({taskErrors,close:document.querySelector(".window-close")?.title,focus:document.activeElement.dataset.role,active:document.querySelector(".task-list").innerText.slice(0,300),title:document.querySelector(".top").innerText})').catch(()=>null),count)
   throw error
 }finally{
   try{await app?.close()}finally{

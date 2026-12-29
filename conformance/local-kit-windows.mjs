@@ -54,12 +54,15 @@ async function click(name){
 }
 try{
   await open()
-  assert.equal((await plugins()).filter(p=>p.bundled).length,12)
+  const initial=await plugins()
+  assert.equal(initial.filter(p=>p.bundled).length,12)
   console.log('PASS clean EXE start, 12 bundled plugins, sibling data, no automatic update check')
   await click('updates')
-  const extras=path.join(app,'可选插件')
-  const files=readdirSync(extras)
+  const extras=path.join(app,'plugins')
+  const files=readdirSync(extras).filter(name=>/-windows-x64\.(zip|rmtplugin)$/.test(name))
   assert.equal(files.length,4)
+  assert(!initial.some(p=>files.some(f=>f.startsWith(p.name+'-'))),
+    'Storing a standalone archive beside bundled plugins must not install it')
   assert.equal(files.filter(f=>f.endsWith('.rmtplugin')).length,existsSync(zip+'.sig')?3:0)
   for(const f of files){
     const file=path.join(extras,f)

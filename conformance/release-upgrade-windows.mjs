@@ -46,7 +46,7 @@ try {
         const catalog=await request('tools.catalog')
         const tool=catalog.tools.find(t=>t.plugin==='rmt-files'&&t.rawName==='read_file')
         const {stamp}=catalog.plugins.find(p=>p.name===tool.plugin)
-        await request('ai.policy',{plugin:tool.plugin,stamp,tool:tool.policyKey,definition:tool.definition,mode:'approve'})
+        await request('tools.policy',{plugin:tool.plugin,stamp,tool:tool.policyKey,definition:tool.definition,mode:'approve'})
       })`)
       await setValue(main,role('composer'),'旧版创建的问题')
       await button('send')

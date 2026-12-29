@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {variableLinks,renameVariable} from '../ui/macro/variable-links.js'
+import {variableLinks,renameVariable} from '../packs/macro/variable-links.js'
 
 const ref=$var=>({$var})
 const macro=(id,steps)=>({kind:'macro',id,steps})

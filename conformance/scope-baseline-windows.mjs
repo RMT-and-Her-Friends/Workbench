@@ -1,3 +1,4 @@
+import {trustFixtureMacro} from './windows.mjs'
 import assert from 'node:assert/strict'
 import { mkdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
@@ -24,16 +25,30 @@ async function permissions({ home, service, start, wait, ui, click, configure, s
 
   async function run(deny = false) {
     await click('[data-macro-id=local]')
+    if(!baseline){
+      const row=await ui("import('./protocol.js').then(async({request})=>{const {revision}=await request('macro.open');return (await request('macro.permissions',{revision})).rows.find(r=>r.id==='local')})")
+      if(deny){
+        assert.equal(row.trusted,false)
+        await click('macro-run')
+        await wait(element(role('macro-status')) + '.dataset.state==="error"')
+        assert.ok(!(await ui(element('.mc-log') + '.textContent')).includes('合成样本乙'))
+        return 'blocked'
+      }
+      if(row.needsTrust)await trustFixtureMacro(ui,'local')
+      await click('macro-run')
+      await wait(element(role('macro-status')) + '.dataset.state==="success"')
+      assert.ok((await ui(element('.mc-log') + '.textContent')).includes('合成样本乙'))
+      return row.needsTrust?'untrusted':'success'
+    }
     await click('macro-run')
     const status = element(role('macro-status')) + '.dataset.state'
     const log = element('.mc-log') + '.textContent'
-    const asked = await wait(visible(element(role(baseline?'macro-deny':'trust-scope'))) + ' ? "prompt" : ' +
-      '(' + status + ' === "success" && "success")')
+    const asked = await wait(visible(element(role('macro-deny'))) + ' ? "prompt" : (' + status + ' === "success" && "success")')
     if (asked === 'prompt') {
-      const prompt = await ui(element(baseline?'.mc-prompt':'.ai-review') + '.innerText')
+      const prompt = await ui(element('.mc-prompt') + '.innerText')
       assert.match(prompt, /read_file/)
       assert.ok(prompt.includes(b), prompt)
-      await click(baseline?(deny?'macro-deny':'macro-once'):(deny?'.ai-review[open] footer button:first-child':'trust-scope'))
+      await click(deny?'macro-deny':'macro-once')
     }
     await wait(status + ' === "' + (deny ? baseline?'error':'stopped' : 'success') + '"')
     assert.equal((await ui(log)).includes('合成样本乙'), !deny)
@@ -41,7 +56,7 @@ async function permissions({ home, service, start, wait, ui, click, configure, s
   }
   await start()
   await configure(server)
-  assert.equal(await run(true), 'prompt')
+  assert.equal(await run(true),baseline?'prompt':'blocked')
   await click('new-chat')
   await click('tool-toggle')
   await click('input[data-tool="read_file"]')
@@ -58,7 +73,7 @@ async function permissions({ home, service, start, wait, ui, click, configure, s
   const result = server.requests[1].messages.find(m => m.role === 'tool')
   assert.match(result.content, /合成样本甲/)
   assert.doesNotMatch(JSON.stringify(server.requests), /合成样本乙/)
-  assert.deepEqual([after, restarted], baseline ? ['success', 'success'] : ['prompt', 'success'],
+  assert.deepEqual([after, restarted], baseline ? ['success', 'success'] : ['untrusted', 'success'],
     '03 macro permission immediately after chat grant and after restart')
 }
 

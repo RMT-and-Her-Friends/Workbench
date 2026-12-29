@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {stepSelection,removeSteps,shiftSteps,moveSteps} from '../ui/macro/selection.js'
+import {stepSelection,removeSteps,shiftSteps,moveSteps} from '../packs/macro/selection.js'
 
 function fixture(){
   const [a,b,c,d,e,f,g]='abcdefg'.split('').map(id=>({id}))

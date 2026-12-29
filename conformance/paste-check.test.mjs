@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {pasteWarnings} from '../ui/macro/paste-check.js'
+import {pasteWarnings} from '../packs/macro/paste-check.js'
 
 const ref=$var=>({$var})
 const tool=(saveAs,...paths)=>({kind:'tool',saveAs,args:{data:paths.map(ref)}})

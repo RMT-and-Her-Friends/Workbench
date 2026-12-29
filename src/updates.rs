@@ -24,21 +24,18 @@ pub(crate) const IDLE: Duration = Duration::from_secs(10 * 60);
 fn check_handshake(api: u32, method: &str, params: &Value) -> Result<(), String> {
     const AVAILABLE: &[&str] = &[
         "tools.catalog",
-        "ai.history",
-        "ai.read",
-        "ai.search",
-        "macro.references.v2",
-        "macro.presets.byId",
+        "tasks.v1",
+        "sdk.workbench.v1",
+        "sdk.workspace.v1",
+        "sdk.workspace.v2",
         "tools.sourcePolicy",
-        "ai.delivery",
     ];
     if method != "updates.handshake" || api != frontend::UI_API || params["api"] != api {
         return Err("界面和宿主的接口版本不一致，请恢复内置界面。".into());
     }
     let required = params["requires"].as_array().ok_or(INVALID)?;
-    if !["tools.sourcePolicy", "ai.delivery"]
-        .iter()
-        .all(|name| required.iter().any(|s| s == *name))
+    if !required.iter().any(|s| s == "tools.sourcePolicy")
+        || !required.iter().any(|s| s == "sdk.workbench.v1")
         || required
             .iter()
             .any(|name| !name.as_str().is_some_and(|s| AVAILABLE.contains(&s)))
@@ -50,6 +47,7 @@ fn check_handshake(api: u32, method: &str, params: &Value) -> Result<(), String>
 
 pub(crate) struct Interface {
     page: Frontend,
+    pub(crate) modules: std::sync::Weak<crate::mcp::Registry>,
     pub(crate) confirmed: bool,
     rescued: bool,
 }
@@ -59,6 +57,7 @@ impl Interface {
         let confirmed = page.status()["builtin"] == true;
         Self {
             page,
+            modules: Default::default(),
             confirmed,
             rescued: false,
         }
@@ -73,6 +72,9 @@ impl Interface {
         self.confirmed = true;
     }
     pub(crate) fn asset(&self, path: &str) -> Option<std::borrow::Cow<'static, [u8]>> {
+        if path.starts_with("/sdk/") {
+            return rmt_workbench::shell::asset(path).map(std::borrow::Cow::Borrowed);
+        }
         self.page.asset(path)
     }
     fn status(&self) -> Value {
@@ -300,26 +302,27 @@ fn last_result() -> Option<String> {
     let path = program().ok()?.join(".rmt-update-result");
     String::from_utf8(rmt_workbench::storage::read(&path, 2048).ok()?).ok()
 }
-fn acknowledge() {
-    let Some(token) = std::env::args()
-        .nth(1)
-        .and_then(|v| v.strip_prefix("--updated=").map(str::to_owned))
-    else {
-        return;
-    };
-    if token.len() == 32
-        && token
+// During a trial the previous updater may leave independently updated
+// plugin directories untouched and their new files inside this job.
+pub(crate) fn trial_directory() -> Option<PathBuf> {
+    let arg = std::env::args_os().nth(1)?;
+    let token = arg.to_str()?.strip_prefix("--updated=")?;
+    if token.len() != 32
+        || !token
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
-        && let Ok(dir) = program()
     {
-        let job = dir.join(format!(".rmt-update-{token}"));
-        if dunce::canonicalize(&job).as_ref().ok() == Some(&job) {
-            let _ = rmt_workbench::storage::write(
-                &job.join("ready"),
-                format!("{}:{}", std::process::id(), env!("CARGO_PKG_VERSION")).as_bytes(),
-            );
-        }
+        return None;
+    }
+    let job = program().ok()?.join(format!(".rmt-update-{token}"));
+    (dunce::canonicalize(&job).ok()? == job).then_some(job)
+}
+fn acknowledge() {
+    if let Some(job) = trial_directory() {
+        let _ = rmt_workbench::storage::write(
+            &job.join("ready"),
+            format!("{}:{}", std::process::id(), env!("CARGO_PKG_VERSION")).as_bytes(),
+        );
     }
 }
 pub(crate) fn restart(slot: &Restart, epoch: &str, p: &Value) -> Result<(), String> {
@@ -356,18 +359,21 @@ mod tests {
     #[test]
     fn trial_confirmation_requires_matching_interface_and_available_operations() {
         let handshake = "updates.handshake";
-        let required = json!({"api":3,"requires":["tools.catalog","ai.history","ai.read","ai.search","ai.delivery","tools.sourcePolicy"]});
+        let required = json!({"api":3,"requires":["tools.catalog","sdk.workspace.v2","sdk.workbench.v1","tools.sourcePolicy"]});
         assert!(check_handshake(1, "updates.ready", &Value::Null).is_err());
         assert!(check_handshake(1, handshake, &required).is_err());
         assert!(check_handshake(2, "updates.ready", &Value::Null).is_err());
         assert!(check_handshake(2, handshake, &required).is_err());
         assert!(check_handshake(3, handshake, &required).is_ok());
+        let with_tasks =
+            json!({"api":3,"requires":["sdk.workbench.v1","tools.sourcePolicy","tasks.v1"]});
+        assert!(check_handshake(3, handshake, &with_tasks).is_ok());
         for bad in [
             json!({"api":1,"requires":["ai.read"]}),
             json!({"api":3}),
             json!({"api":3,"requires":[]}),
             json!({"api":3,"requires":["ai.read"]}),
-            json!({"api":3,"requires":["ai.delivery","tools.sourcePolicy","future"]}),
+            json!({"api":3,"requires":["sdk.workbench.v1","tools.sourcePolicy","future"]}),
         ] {
             assert!(check_handshake(3, handshake, &bad).is_err());
         }

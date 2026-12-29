@@ -1,6 +1,7 @@
+import {publishCatalog,changePlugin} from './plugin-runtime.js'
 import {h} from './dom.js'
-import {request,runtimeEvents} from './protocol.js'
-import {find,role,detail} from './ai/controls.js'
+import {request} from './protocol.js'
+import {find,role,detail} from './controls.js'
 
 const bytes=n=>n>=1048576?(n/1048576).toFixed(1)+' MiB':Math.ceil(n/1024)+' KiB'
 const paragraph=(text,warning=false)=>h('p',warning?'update-warning':'',text)
@@ -42,8 +43,8 @@ export async function openPluginUpdates(name){
 }
 // Keep the compact tool menu quick for unused plugins. A disable that can
 // interrupt work must go through the same review as a package update.
-export function reviewDisable(name){
-  const impact=pluginReview(name)
+export async function reviewDisable(name){
+  const impact=await pluginReview(name)
   if(impact&&!impact.macros.length&&!impact.running.length)return false
   openUpdates(name,true)
   return true
@@ -70,7 +71,7 @@ function impactView(impact){
   return section
 }
 
-export function initUpdates({review,checkTools,restart,notify}){
+export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
   pluginReview=review
   const dialog=find('#updates'),body=find('.updates-body'),status=find('.updates-status')
   const file=role('updates-file'),close=role('updates-close')
@@ -78,7 +79,7 @@ export function initUpdates({review,checkTools,restart,notify}){
   const tabs=['plugin','frontend','workbench']
   let config,feed={},section='installed',query='',background=false,prepared=null
   let autoProgress=''
-  const origin={bundled:'官方预装',optional:'官方可选',community:'社区',local:'本地'}
+  const origin={bundled:'官方预装',default:'随包安装',optional:'官方可选',community:'社区',local:'本地'}
   const scope=()=>kind==='plugin'?'plugins':kind
   const latest=()=>feed[scope()]||[]
   const available=r=>r?.available&&!r.problem
@@ -209,7 +210,7 @@ export function initUpdates({review,checkTools,restart,notify}){
       buttons(action('default','恢复默认源',()=>save(true)),action('save','保存设置',()=>save(),true)),
       result?paragraph(result):null)
   }
-  function details(p,item){
+  async function details(p,item){
     const data=item||p
     const requires=data.requires||{}
     body.replaceChildren(h('strong','',(data.displayName||data.name)+' · '+data.version),
@@ -217,7 +218,7 @@ export function initUpdates({review,checkTools,restart,notify}){
       item?paragraph(item.notes):null,
       paragraph('适用宿主 '+(requires.host||'不限')+'\n所需能力 '+(requires.capabilities?.join('、')||'无额外声明')+
         '\n运行依赖 '+(requires.runtime?.node?'Node.js '+requires.runtime.node:'无额外声明')),
-      ...(p?[paragraph(p.path),impactView(review(p.name))]:[]),
+      ...(p?[paragraph(p.path),impactView(await review(p.name))]:[]),
       ...(item?[h('code','update-hash','SHA-256 · '+item.sha256),paragraph(item.problem||'',true)]:[]),
       buttons(action('back','返回',back),available(item)?installButton(item,p):null))
   }
@@ -225,7 +226,7 @@ export function initUpdates({review,checkTools,restart,notify}){
   function trustOption(lines){
     const box=field('input','trust','安装后信任并启用')
     box.type='checkbox'
-    lines.push(h('label','update-trust',box,'安装后信任并启用本次核对的插件。插件可随工作台启动，以当前用户权限运行本地程序。'))
+    lines.push(h('label','update-trust',box,'安装后信任并启用本次核对的插件。插件可随工作台启动，以当前用户权限运行本地程序。界面插件可使用清单声明的服务、任务和工具权限。'))
     return box
   }
   async function enableInstalled(data){
@@ -234,8 +235,8 @@ export function initUpdates({review,checkTools,restart,notify}){
       throw new Error('文件已安装，插件来源变化，未启用。请重新检查。')
     await toggle(name,stamp,true)
   }
-  function reviewOnline(items){
-    const entries=items.map(item=>({item,p:catalog.plugins.find(p=>p.name===item.name),impact:review(item.name)}))
+  async function reviewOnline(items){
+    const entries=await Promise.all(items.map(async item=>({item,p:catalog.plugins.find(p=>p.name===item.name),impact:await review(item.name)})))
     const lines=[paragraph('通过目录签名和包校验后再安装。更新时会停用相关插件并保留上一版。默认仅安装文件。')]
     for(const {p,item,impact} of entries){
       lines.push(h('strong','',item.displayName+' · '+origin[item.origin]+' · '+(p?p.version+' → ':'')+item.version),
@@ -252,7 +253,7 @@ export function initUpdates({review,checkTools,restart,notify}){
           ticket=id
           if((info.installedStamp||null)!==(p?.stamp||null))throw new Error('安装状态已改变，请刷新')
           if(p){
-            const current=review(p.name)
+            const current=await review(p.name)
             if(!current||current.running.length||JSON.stringify(current)!==JSON.stringify(impact))throw new Error('关联任务或宏有变化，请结束任务并重新核对')
             if(info.enabled){
               await toggle(p.name,info.installedStamp,false)
@@ -262,7 +263,7 @@ export function initUpdates({review,checkTools,restart,notify}){
           }
           const data=await request('updates.install',{ticket})
           ticket=null
-          if(data.catalog)publish(data.catalog)
+          if(data.catalog)publishCatalog(data.catalog)
           if(data.warning)throw new Error(data.warning)
           if(trust.checked)await enableInstalled(data)
           done.push(item.name)
@@ -283,7 +284,7 @@ export function initUpdates({review,checkTools,restart,notify}){
   function removePlugin(p){
     confirm('确认卸载',[paragraph(p.displayName+' · '+p.version),paragraph('移出插件目录，保留插件数据和文件副本。')],async()=>{
       const data=await request('updates.uninstall',{name:p.name,stamp:p.stamp})
-      if(data.catalog)publish(data.catalog)
+      if(data.catalog)publishCatalog(data.catalog)
       delete feed.plugins
       await load()
       message(data.warning||'已卸载，文件移至 '+data.result.backup,!!data.warning)
@@ -399,6 +400,8 @@ export function initUpdates({review,checkTools,restart,notify}){
         ...(p.warnings||[]).map(text=>h('small','update-warning',text))))
       row.dataset.plugin=p.name
       row.dataset.keywords=(row.textContent+' '+(p.description||'')).toLowerCase()
+      const settings=p.enabled&&pluginsRuntime?.settings(p.name)
+      if(settings)row.append(action('settings','设置',()=>pluginsRuntime.execute(settings)))
       row.append(action('details','详情',()=>details(p,item)))
       if(available(item))row.append(installButton(item,p))
       else if(item?.available&&item.problem)row.firstChild.append(h('small','update-warning',item.problem))
@@ -406,7 +409,7 @@ export function initUpdates({review,checkTools,restart,notify}){
       if(p.runtime||p.enabled&&(p.services?.length||p.warnings?.length)){
         const retry=action('recheck','重新检测',()=>run(async()=>{
           message('正在重新检测运行环境并刷新已启用的服务…')
-          publish(await request('ai.refresh'))
+          publishCatalog(await request('plugins.refresh'))
           await load()
           const current=catalog.plugins.find(item=>item.name===p.name)
           if(!current)return message('未找到 '+p.name+'，请检查插件目录。',true)
@@ -439,11 +442,11 @@ export function initUpdates({review,checkTools,restart,notify}){
     filter()
   }
   function back(){message('');render()}
-  function confirm(label,lines,go,plugin){
+  async function confirm(label,lines,go,plugin){
     message('')
-    const impact=plugin&&review(plugin)
-    function proceed(){
-      if(plugin&&JSON.stringify(review(plugin))!==JSON.stringify(impact)){
+    const impact=plugin&&await review(plugin)
+    async function proceed(){
+      if(plugin&&JSON.stringify(await review(plugin))!==JSON.stringify(impact)){
         confirm(label,lines,go,plugin)
         message('任务或宏引用已变化，请核对最新影响范围后再确认。',true)
         return
@@ -462,9 +465,9 @@ export function initUpdates({review,checkTools,restart,notify}){
     }
     return row
   }
-  function reportPlugin(name){
+  async function reportPlugin(name){
     const row=locate(name)
-    const result=review(name)
+    const result=await review(name)
     if(!result)return message('暂时无法核对宏引用，请稍后重试。',true)
     if(!row||!result.macros.length)return
     const {macros,issues,changes}=result
@@ -491,13 +494,13 @@ export function initUpdates({review,checkTools,restart,notify}){
       message('已保存，请完全退出后重新启动工作台。')
     })
   }
-  const publish=data=>runtimeEvents.dispatchEvent(new CustomEvent('ai.tools',{detail:data}))
   async function toggle(name,stamp,enabled){
-    publish(await request('ai.plugin',{name,stamp,enabled}))
+    publishCatalog(await changePlugin({name,stamp,enabled}))
+    await pluginsRuntime.ready()
   }
-  function confirmPlugin(p,operation){
+  async function confirmPlugin(p,operation){
     const enable=operation==='enable',rollback=operation==='rollback'
-    const impact=review(p.name)
+    const impact=await review(p.name)
     if(!rollback&&((enable&&p.bundled)||(!enable&&impact&&!impact.macros.length&&!impact.running.length))){
       return run(async()=>{
         await toggle(p.name,p.stamp,enable)
@@ -510,7 +513,7 @@ export function initUpdates({review,checkTools,restart,notify}){
     confirm(label,[h('bdi','',p.name+' · '+p.version),paragraph(p.path),
       ...(enable&&p.runtime?[runtimeLine(p)]:[]),
       paragraph(rollback?'将插件文件切换到 '+p.previousVersion+'，保留当前数据。回退后需重新启用。':
-        enable?'启用后将信任整个目录。插件可随工作台启动，以当前用户权限运行本地程序。请先核对来源和目录内容。':
+        enable?'启用后将信任整个目录。插件可随工作台启动，以当前用户权限运行本地程序。界面插件可使用清单声明的服务、任务和工具权限。请先核对来源和目录内容。':
           '停用会中断该插件的服务。依赖它的任务和触发器可能停止，请确认相关任务已结束。',true)],async()=>{
       if(rollback)return apply('rollbackPlugin',{name:p.name,stamp:p.stamp})
       await toggle(p.name,p.stamp,enable)
@@ -522,7 +525,7 @@ export function initUpdates({review,checkTools,restart,notify}){
   }
   async function apply(method,params,trust=false){
     const data=await request('updates.'+method,params)
-    if(data.catalog)publish(data.catalog)
+    if(data.catalog)publishCatalog(data.catalog)
     if(trust&&!data.warning)await enableInstalled(data)
     delete feed[scope()]
     ticket=null

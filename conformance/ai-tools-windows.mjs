@@ -194,24 +194,25 @@ const server = createServer(async (req, res) => {
   }
 })
 
-let app
+let app,chat
 const role = id => '[data-role="' + id + '"]'
 const control = id => `[...document.querySelectorAll('${role(id)}')].find(el => el.getClientRects().length && !el.disabled)`
 const calls = `[...document.querySelectorAll('[data-role="tool-call"]')]`
 const states = `${calls}.map(el => el.dataset.state)`
 const toggle = `${control('tool-toggle')}?.getAttribute('aria-pressed')`
-const fill = (id, text) => setValue(app.main, role(id), text)
+const fill = (id, text) => setValue(chat, role(id), text)
 async function wait(label, expression) {
-  await until(label, () => serverError || app.main.eval(expression))
+  await until(label, () => serverError || chat.eval(expression))
   if (serverError) throw serverError
 }
 async function click(id) {
   await wait(id + ' available', `!!${control(id)}`)
-  await app.main.eval(`${control(id)}.click(); true`)
+  await chat.eval(`${control(id)}.click(); true`)
 }
 async function start(port) {
   assert.equal((await getTargets(port)).length, 0, 'debug port is occupied')
   app = await launch({ home, port })
+  chat = await app.main.workspace('rmt-chat')
   await wait('tool toggle ready', `!!${control('tool-toggle')}`)
 }
 async function close() {
@@ -220,10 +221,10 @@ async function close() {
   assert.equal(result?.code, 0, 'desktop exited cleanly')
 }
 async function enableTools(enabled) {
-  if (await app.main.eval(toggle) !== String(enabled)) await click('tool-toggle')
-  if (enabled && await app.main.eval("!!document.querySelector('#tool-menu:popover-open')")) {
+  if (await chat.eval(toggle) !== String(enabled)) await click('tool-toggle')
+  if (enabled && await chat.eval("!!document.querySelector('#tool-menu:popover-open')")) {
     for (const name of ['calculate','list_directory','read_file']) {
-      await app.main.eval(`document.querySelector('input[data-tool="${name}"]').click(); true`)
+      await chat.eval(`document.querySelector('input[data-tool="${name}"]').click(); true`)
     }
     await click('tool-done')
   }
@@ -257,7 +258,7 @@ try {
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   await start(9374)
-  assert.equal(await app.main.eval(toggle), 'false')
+  assert.equal(await chat.eval(toggle), 'false')
   await click('settings')
   await wait('connection settings', `!!${control('base')}`)
   await fill('base', 'http://127.0.0.1:' + server.address().port + '/v1')
@@ -275,8 +276,8 @@ try {
   await approval()
   await click('allow-once')
   await complete(0)
-  assert.deepEqual(await app.main.eval(states), ['success', 'success', 'success'])
-  assert.ok(await app.main.eval(`${calls}.every(el => {
+  assert.deepEqual(await chat.eval(states), ['success', 'success', 'success'])
+  assert.ok(await chat.eval(`${calls}.every(el => {
     const detail = el.closest('details') || el.querySelector('details')
     const heading = detail?.querySelector('summary')
     if (!heading?.textContent.trim()) return false
@@ -286,7 +287,7 @@ try {
     if (!expanded) heading.click()
     return hasDetail
   })`), 'each tool call has an expandable summary')
-  assert.ok(!await app.main.eval(`${calls}.some(el => el.textContent.includes(${JSON.stringify(content.split('\n').at(-1))}))`),
+  assert.ok(!await chat.eval(`${calls}.some(el => el.textContent.includes(${JSON.stringify(content.split('\n').at(-1))}))`),
     'tool summaries should not expose the full file content')
   await shot('ai-tools')
   console.log('PASS interleaved SSE, ordered tool results, real file, calculator and follow-up directory round')
@@ -297,7 +298,7 @@ try {
   await complete(1)
   await submit(2)
   await complete(2)
-  assert.equal(await app.main.eval(`!!document.querySelector('[data-test-markup]')`), false)
+  assert.equal(await chat.eval(`!!document.querySelector('[data-test-markup]')`), false)
   console.log('PASS one-time approval expires, denial and invalid calls return errors, markup stays inert')
 
   await submit(3)
@@ -318,16 +319,18 @@ try {
   await complete(5)
   // Withhold two revoke acknowledgements, including the retry on send.
   // An unacknowledged selection must not consume the draft or reach the model.
-  await app.main.eval(`import('./protocol.js').then(async ({request})=>{
-    await request('ai.macroEditor')
-    const receive=window.rmtReceive
+  await chat.eval(`import('./protocol.js').then(async ({request})=>{
+    const denied=await request('ai.macroEditor').then(()=>false,e=>e.detail?.includes('未授权'))
+    if(!denied)throw Error('chat must not inherit macro assistance privileges')
+    await request('ai.history')
     window.failedRevokes=0
-    window.rmtReceive=msg=>{
-      if(msg.id && msg.value===null){
-        if(++window.failedRevokes===2)window.rmtReceive=receive
-        return receive({...msg,error:{code:'stateBusy'}})
-      }
-      receive(msg)
+    const {services}=(await import('https://modules.invalid/sdk/workspace.js')).contextFor()
+    const call=services.call
+    services.call=async(...args)=>{
+      const result=await call(...args)
+      if(args[2]!=='revoke')return result
+      if(++window.failedRevokes===2)services.call=call
+      throw Object.assign(Error('stateBusy'),{code:'stateBusy'})
     }
   })`)
   await enableTools(false)
@@ -337,14 +340,14 @@ try {
   await fill('composer',questions[6])
   await click('send')
   await wait('retry rejected','window.failedRevokes===2')
-  assert.equal(await app.main.eval(control('composer')+'.value'),questions[6])
+  assert.equal(await chat.eval(control('composer')+'.value'),questions[6])
   assert.equal(count,beforeRetry)
   await submit(6)
   await approval()
   await click('allow-chat')
   await complete(6)
   const history = ['success','success','success','denied','error','error','stopped','success','success','success']
-  assert.deepEqual(await app.main.eval(states), history)
+  assert.deepEqual(await chat.eval(states), history)
   await close()
   const chats = path.join(home,'ai','chats')
   const files = (await readdir(chats)).filter(name => name.endsWith('.json'))
@@ -355,28 +358,28 @@ try {
   console.log('PASS same-file chat approval and revocation when tools are switched off')
 
   await start(9375)
-  if (!await app.main.eval(`!!${control('search')}`)) await click('sidebar-toggle')
+  if (!await chat.eval(`!!${control('search')}`)) await click('sidebar-toggle')
   await click('chat-item')
   await wait('tool history restored', `${calls}.length === ${history.length}`)
-  assert.deepEqual(await app.main.eval(states), history)
-  assert.ok(!await app.main.eval(`!!document.querySelector('[data-test-markup]') || !!${control('allow-once')}`))
+  assert.deepEqual(await chat.eval(states), history)
+  assert.ok(!await chat.eval(`!!document.querySelector('[data-test-markup]') || !!${control('allow-once')}`))
   await enableTools(true)
   await submit(7)
   await approval()
   await click('new-chat')
-  assert.equal(await app.main.eval(toggle),'false')
-  if(!await app.main.eval(`!!${control('chat-tools-tab')}`)) await click('right-sidebar-toggle')
+  assert.equal(await chat.eval(toggle),'false')
+  if(!await chat.eval(`!!${control('chat-tools-tab')}`)) await click('right-sidebar-toggle')
   const sideClock = `document.querySelector('input[data-side-tool="get_current_time"]')`
-  assert.equal(await app.main.eval(sideClock+'.checked'),false)
-  await app.main.eval(sideClock+'.click();true')
+  assert.equal(await chat.eval(sideClock+'.checked'),false)
+  await chat.eval(sideClock+'.click();true')
   await click('tool-manage')
   await wait('tool list opened',`document.querySelector('#tool-menu:popover-open input[data-tool="get_current_time"]') !== null`)
-  assert.ok(await app.main.eval(`document.querySelector('input[data-tool="get_current_time"]').checked`))
-  await app.main.eval(`document.querySelector('#tool-menu').hidePopover();true`)
+  assert.ok(await chat.eval(`document.querySelector('input[data-tool="get_current_time"]').checked`))
+  await chat.eval(`document.querySelector('#tool-menu').hidePopover();true`)
   await submit(8)
   await complete(8)
-  assert.deepEqual(await app.main.eval(states),['success','error'])
-  await app.main.eval(`document.querySelector('.approval-badge').closest('button').click(); true`)
+  assert.deepEqual(await chat.eval(states),['success','error'])
+  await chat.eval(`document.querySelector('.approval-badge').closest('button').click(); true`)
   await approval()
   console.log('PASS pending consent is isolated while a second conversation can use only its selected time tool')
   await click('deny-tool')
@@ -392,7 +395,7 @@ try {
   await enableTools(true)
   await submit(10)
   await approval()
-  assert.ok(await app.main.eval(`import('./protocol.js').then(({request}) =>
+  assert.ok(await chat.eval(`import('./protocol.js').then(({request}) =>
     request('ai.configure',{base:'',model:'invalid'}).then(() => false, error => error.code === 'ai'))`))
   await approval()
   assert.ok(!disconnected, 'failed settings save must leave existing work alone')
@@ -408,7 +411,7 @@ try {
   await fill('key', 'local-test-key')
   await click('save-settings')
   await wait('affected jobs listed before cancellation', `document.querySelector('.ai-review[open]')?.innerText.includes('1 个正在生成的对话、1 个等待确认的对话')`)
-  await app.main.eval("document.querySelector('.ai-review button').click()")
+  await chat.eval("document.querySelector('.ai-review button').click()")
   await wait('cancel leaves original settings editable', `!!${control('save-settings')}`)
   await approval()
   assert.ok(!disconnected)
@@ -416,7 +419,7 @@ try {
   await click('confirm-model-change')
   await wait('key change stops pending approval', `${states}.at(-1) === 'stopped' && ${stoppedReply}`)
   await until('key change closes background provider request', () => disconnected)
-  await app.main.eval(`[...document.querySelectorAll('.chat-item')].find(el => el.title === ${JSON.stringify(questions[0])}).click(); true`)
+  await chat.eval(`[...document.querySelectorAll('.chat-item')].find(el => el.title === ${JSON.stringify(questions[0])}).click(); true`)
   await wait('background reply stopped', stoppedReply)
   await fill('composer',questions[11])
   await click('send')
@@ -438,7 +441,7 @@ try {
   assert.equal(count, rounds.length)
   console.log('PASS unchanged saves and cancelled changes preserve jobs, confirmed changes stop old chats and revoke grants')
 } catch (error) {
-  if (app) console.error('Tool states:', await app.main.eval(states).catch(() => []))
+  if (app) console.error('Tool states:', await chat.eval(states).catch(() => []))
   throw serverError ?? error
 } finally {
   server.close()

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {extractAction,exportAction,importAction} from '../ui/macro/action-compose.js'
-import {targetIssue} from '../ui/macro/target.js'
+import {extractAction,exportAction,importAction} from '../packs/macro/action-compose.js'
+import {targetIssue} from '../packs/macro/target.js'
 
 let serial=0
 const uuid=()=>'new-'+(++serial)

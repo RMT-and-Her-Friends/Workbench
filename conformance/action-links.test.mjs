@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {findCalls,hasExecutable,macroToolSteps,planEdit,remap} from '../ui/macro/action-links.js'
+import {findCalls,hasExecutable,macroToolSteps,planEdit,remap} from '../packs/macro/action-links.js'
 
 const ref=$var=>({$var})
 const input=(name,type='number')=>({name,type})

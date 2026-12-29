@@ -1,6 +1,6 @@
 import {h,icon} from '../dom.js'
-import {role,find,tool} from '../ai/controls.js'
-import {scoped} from '../ai/source-policy.js'
+import {role,find,tool} from '../controls.js'
+import {scoped} from '../source-policy.js'
 import {request,runtimeEvents} from '../protocol.js'
 import {side,openSide,selectPanel,sideContext,dismissOverlay} from './sidebars.js'
 import {workbenchViews,renderView} from './widgets.js'
@@ -10,7 +10,7 @@ const PAGE='workbench.page',SIDE='workbench.sidebar',PANEL='workbench.panel'
 const kinds=new Map([[PAGE,['页面','screen']],[SIDE,['侧栏','sidebar']],[PANEL,['面板','layers']]])
 const keyOf=(plugin,id)=>JSON.stringify([plugin,id])
 
-export function initExtensions({suspendMacros,resize,commands}){
+export function initExtensions({suspend,resize,commands}){
   const page=find('#extension-page'),panel=find('#extension-panel'),sidebar=find('#side-extension')
   const picker=find('#extension-picker'),search=role('extension-search'),list=role('extension-list')
   const tab=role('extensions-tab'),select=role('extension-select')
@@ -110,7 +110,7 @@ export function initExtensions({suspendMacros,resize,commands}){
     if(target!==PANEL&&panel.open)close(PANEL)
     if(target===PAGE)runtimeEvents.dispatchEvent(new Event('open-plugin-page'))
     if(target===PAGE&&page.hidden){
-      resume=suspendMacros()
+      resume=suspend()
       document.body.classList.add('extension-mode')
       find('.chat-item[aria-current]')?.removeAttribute('aria-current')
       sideContext('extension')

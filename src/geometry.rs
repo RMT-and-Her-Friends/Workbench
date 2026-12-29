@@ -90,7 +90,7 @@ impl Geometry {
     }
 }
 
-fn work_area(monitor: &MonitorHandle) -> (f64, f64, f64, f64) {
+pub(crate) fn work_area(monitor: &MonitorHandle) -> (f64, f64, f64, f64) {
     #[cfg(windows)]
     {
         use tao::platform::windows::MonitorHandleExtWindows;

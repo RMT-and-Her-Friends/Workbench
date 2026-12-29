@@ -74,12 +74,13 @@ def verify(archive, signed=True, *, check_notices=False):
             binary = z.read(exe)
             require(PIN.encode() in binary and b"RMT-LOCAL-PACKAGE-V1" in binary,
                     exe + " 未内置正确的发布公钥或构建标记")
-        extras = [name for name in names if name.startswith("可选插件/")]
+        extras = [name for name in names if name.startswith("plugins/") and name.count("/") == 1
+                  and name.endswith(("-windows-x64.zip", "-windows-x64.rmtplugin"))]
         require(len(extras) == 4, "可选插件数量不正确")
         for plugin in sorted(OFFICIAL | {"text-utils"}):
             official = signed and plugin in OFFICIAL
             ext = ".rmtplugin" if official else ".zip"
-            items = [f for f in extras if f.startswith("可选插件/" + plugin + "-") and f.endswith(ext)]
+            items = [f for f in extras if f.startswith("plugins/" + plugin + "-") and f.endswith(ext)]
             require(len(items) == 1, "可选插件缺失或格式不符 " + plugin)
             data = z.read(items[0])
             if official:
@@ -90,7 +91,7 @@ def verify(archive, signed=True, *, check_notices=False):
                 if check_notices and plugin in OFFICIAL:
                     verify_notices(package.read("THIRD-PARTY-NOTICES.txt"), plugin)
                 elif check_notices:
-                    require(package.read("LICENSE") == (ROOT / "examples/LICENSE").read_bytes(),
+                    require(package.read("LICENSE") == (ROOT / "packs/examples/LICENSE").read_bytes(),
                             "示例插件的 MIT 许可不匹配 " + plugin)
                 require(json.loads(package.read("plugin.json"))["name"] == plugin and not package.testzip(),
                         "插件内容不符 " + plugin)
@@ -126,11 +127,11 @@ def build(args):
         subprocess.run(cmd, env=env, input=stdin, check=True)
 
     print("开始本地 Release 构建，使用 Cargo.toml 的优化配置。", flush=True)
-    browser = ROOT / "optional/browser"
+    browser = ROOT / "packs/browser"
     expected = json.loads((browser / "package-lock.json").read_bytes())["packages"]["node_modules/playwright-core"]["version"]
     installed = browser / "node_modules/playwright-core/package.json"
     if not installed.exists() or json.loads(installed.read_bytes())["version"] != expected:
-        run("npm.cmd", "ci", "--prefix", "optional/browser", "--omit=dev", "--ignore-scripts",
+        run("npm.cmd", "ci", "--prefix", "packs/browser", "--omit=dev", "--ignore-scripts",
             "--no-audit", "--no-fund", *(["--offline"] if args.offline else []))
     run("cargo", "build", "--workspace", "--release", "--locked", "--features", "local-package",
         *(["--offline"] if args.offline else []))

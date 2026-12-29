@@ -1,3 +1,4 @@
+import {trustFixtureMacro} from './windows.mjs'
 // Isolated Windows profile shared by the two macro reference suites.
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
@@ -73,6 +74,7 @@ async function isolated(items, test, historical) {
     async function run(id) {
       await select(id)
       await ui('window.referenceDone = null')
+      await trustFixtureMacro(ui,id)
       await click(role('macro-run'))
       const done = await wait('window.referenceDone')
       assert.ok(!done.error && !done.cancelled && !done.timedOut, id + ' ' + JSON.stringify(done))

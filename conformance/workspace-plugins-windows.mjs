@@ -1,0 +1,136 @@
+import assert from 'node:assert/strict'
+import {cp,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import {launch,getTargets,setValue} from './windows.mjs'
+
+const home=await mkdtemp(path.join(os.tmpdir(),'rmt-workspaces-')),port=9587
+let app,page
+const ui=expr=>page.eval(expr)
+const wait=expr=>page.wait(expr,{timeout:7000})
+const role=name=>'document.querySelector(\'[data-role='+name+']\')'
+const click=async name=>{
+  const target=role(name)
+  await wait(target+'?.getClientRects().length&&!'+target+'.disabled')
+  await ui(target+'.click();true')
+}
+const toggle=async(name,enabled)=>{
+  const root='document.querySelector(".update-row[data-plugin='+name+']")'
+  const action=enabled?'enable':'disable'
+  const btn=id=>root+'?.querySelector("[data-role=updates-'+id+']")'
+  page=app.main
+  await ui("document.querySelector('.workspace-tabs button')?.click();true")
+  await click('updates')
+  await wait(btn(action)+'?.getClientRects().length&&!'+btn(action)+'.disabled')
+  await ui(btn(action)+'.click();true')
+  if(enabled)await click('updates-confirm')
+  await wait(btn(enabled?'disable':'enable')+'?.getClientRects().length')
+  await click('updates-close')
+}
+const check=async(chat,macro)=>{
+  page=app.main
+  for(const [id,enabled] of [['rmt-chat',chat],['rmt-macro',macro]]){
+    const frame=`document.querySelector('iframe[title="${id}"]')`
+    await wait('!!'+frame+'==='+enabled)
+    if(enabled)assert.equal(await ui(frame+'.contentDocument===null&&'+frame+'.sandbox.value==="allow-scripts allow-forms"'),true)
+  }
+  assert.equal(await ui("document.querySelector('[data-role=composer],[data-role=macro-new]')===null"),true)
+  if(chat||macro)page=await app.main.workspace(chat&&!macro?'rmt-chat':'rmt-macro')
+}
+try{
+  assert.equal((await getTargets(port)).length,0)
+  app=await launch({home,port,readyTimeout:8000})
+  await check(true,true)
+  console.log('PASS four independent UI plugins mounted')
+  await setValue(await app.main.workspace('rmt-chat'),'[data-role=composer]','独立插件草稿')
+  await toggle('rmt-chat',false)
+  await check(false,true)
+  await click('home-example')
+  await click('macro-run')
+  await wait(role('macro-status')+'.dataset.state==="success"')
+  console.log('PASS create and run a macro without the chat plugin')
+  await toggle('rmt-macro',false)
+  await check(false,false)
+  await click('journal-toggle')
+  await click('journal-toggle')
+  await app.close()
+  app=await launch({home,port})
+  await check(false,false)
+  console.log('PASS standalone shell, journal, plugin manager and persisted choices')
+  await toggle('rmt-chat',true)
+  await check(true,false)
+  await wait("document.querySelector('[data-role=draft-item]')?.textContent.includes('独立插件草稿')||"+role('composer')+".value==='独立插件草稿'")
+  await click('new-chat')
+  await click('settings')
+  await wait("!!document.querySelector('#settings[open]')")
+  await ui("document.querySelector('#settings').close();true")
+  console.log('PASS chat drafts and settings without the macro plugin')
+  await toggle('rmt-macro',true)
+  await check(true,true)
+  await wait("!!document.querySelector('[data-macro-id]')")
+  await toggle('rmt-macro',false)
+  await toggle('rmt-macro',true)
+  await check(true,true)
+  await click('macro-launcher')
+  await wait("document.querySelectorAll('#macro-launcher').length===1")
+  console.log('PASS restored macro library and repeated workspace reload')
+  await toggle('rmt-macro',false)
+  await toggle('rmt-chat',false)
+  await app.close()
+  // No preinstallation or build-time registration. Only the disposable profile changes.
+  const copies=[['rmt-chat','example-chat'],['rmt-macro','example-editor']]
+  for(const [from,name] of copies){
+    const dest=path.join(home,'plugins',name)
+    await cp(path.join(home,'plugins',from),dest,{recursive:true})
+    const file=path.join(dest,'plugin.json'),spec=JSON.parse(await readFile(file,'utf8'))
+    spec.name=name
+    spec.version='2.0.0'
+    await writeFile(file,JSON.stringify(spec))
+  }
+  app=await launch({home,port})
+  for(const [,name] of copies){
+    await toggle(name,true)
+    page=await app.main.workspace(name)
+    assert.equal(await ui('typeof window.rmtPost'), 'undefined')
+    assert.equal(await ui('(()=>{try{return !!parent.document}catch{return false}})()'),false)
+  }
+  await wait("!!document.querySelector('[data-macro-id]')")
+  await ui("document.querySelector('[data-macro-id]').click();true")
+  await click('macro-run')
+  await wait(role('macro-status')+'.dataset.state==="success"')
+  page=await app.main.workspace('example-chat')
+  await wait('!!'+role('composer'))
+  assert.equal(await ui(role('composer')+'.value'),'')
+  await setValue(page,'[data-role=composer]','第三方草稿')
+  await toggle('example-chat',false)
+  await app.close()
+  const dir=path.join(home,'plugins','example-chat')
+  const manifest=path.join(dir,'plugin.json'),entry=path.join(dir,'main.js')
+  const spec=JSON.parse(await readFile(manifest,'utf8'))
+  spec.version='2.0.1'
+  await writeFile(manifest,JSON.stringify(spec))
+  await writeFile(entry,await readFile(entry,'utf8')+"\ndocument.body.dataset.version='2.0.1'\n")
+  app=await launch({home,port})
+  await toggle('example-chat',true)
+  page=await app.main.workspace('example-chat')
+  await wait("document.body.dataset.version==='2.0.1'")
+  await wait(role('draft-item')+"?.textContent.includes('第三方草稿')")
+  await click('draft-item')
+  await wait(role('composer')+".value==='第三方草稿'")
+  await click('settings')
+  await wait("!!document.querySelector('#settings[open]')")
+  console.log('PASS independent third-party identities, isolated storage and updated code without host rebuild')
+}catch(error){
+  if(app&&!app.main.closed){
+    page=app.main
+    console.error(await ui("[document.querySelector('.toast')?.textContent,document.body.innerText.slice(-450),[...document.querySelectorAll('[data-contribution]')].map(el=>el.dataset.contribution)]"))
+    if(process.env.RMT_CENTER_SHOTS){
+      const {result}=await app.main.send('Page.captureScreenshot',{format:'png'})
+      if(result)await writeFile(path.join(process.env.RMT_CENTER_SHOTS,'workspace.png'),Buffer.from(result.data,'base64'))
+    }
+  }
+  throw error
+}finally{
+  await app?.close()
+  await rm(home,{recursive:true,force:true,maxRetries:5,retryDelay:200})
+}

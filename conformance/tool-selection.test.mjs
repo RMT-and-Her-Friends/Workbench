@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {editSelection,presetGroups,toggleSelection} from '../ui/ai/tool-selection.js'
+import {editSelection,presetGroups,toggleSelection} from '../packs/chat/tool-selection.js'
 
 const catalog = [
   {group:'basic',name:'clock'},

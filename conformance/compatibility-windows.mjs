@@ -71,7 +71,7 @@ try{
   assert.ok(await ui(blocked+'.disabled && '+blocked+".closest('.plugin-row').textContent.includes('missing.feature')"))
   await click('trust probe','button[data-plugin="probe"][data-role="plugin-enable"]')
   await until('plugin ready',()=>ui('!!'+query('button[data-plugin="probe"][data-role="plugin-disable"]')))
-  const binding=async()=>(await request('ai.refresh')).tools.find(t=>t.plugin==='probe')
+  const binding=async()=>(await request('plugins.refresh')).tools.find(t=>t.plugin==='probe')
   const old=await binding()
   // The v1 hash cannot prove the original write risk. Only a saved full
   // definition or v2 contract can migrate this external write automatically.
@@ -121,8 +121,8 @@ try{
   await until('completed',()=>ui(query(role('macro-status'))+'.dataset.state==="success"'))
   console.log('PASS host requirements, preview, revision conflict, legacy snapshot, changed title and approved execution')
   const data=path.join(home,'plugin-data','p-probe')
-  const stamp=(await request('ai.refresh')).plugins.find(p=>p.name==='probe').stamp
-  await request('ai.policy',{plugin:'probe',stamp,tool:renamed.policyKey,definition:renamed.definition,source:'macro',mode:'approve'})
+  const stamp=(await request('plugins.refresh')).plugins.find(p=>p.name==='probe').stamp
+  await request('tools.policy',{plugin:'probe',stamp,tool:renamed.policyKey,definition:renamed.definition,source:'macro',mode:'approve'})
   assert.equal((await binding()).policies.macro.approval,false)
   const {revision}=await request('macro.open')
   const rejected=await ui(`import('./protocol.js').then(({request})=>request('macro.run',{

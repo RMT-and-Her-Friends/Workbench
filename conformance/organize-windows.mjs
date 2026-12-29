@@ -4,7 +4,7 @@ import {copyFile,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import {getTargets,launch,root,until} from './windows.mjs'
+import {getTargets,launch,root,until,macroModule} from './windows.mjs'
 
 const port=9406
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-organize-'))
@@ -51,7 +51,7 @@ async function startDraft(){
   await click('record-switch')
   // Supply deterministic events at the draft boundary. No keyboard or mouse
   // capture, model account, or screenshots of other windows are needed.
-  await ui(`import('./macro/steps.js').then(({recordingTools,toolNode})=>{
+  await ui(`${macroModule('steps.js')}.then(({recordingTools,toolNode})=>{
     const spec=recordingTools().find(s=>s.plugin==='rmt-input'&&s.rawName==='press_key')
     const field=recordingTools().find(s=>s.plugin==='rmt-uia'&&s.rawName==='set_control_value')
     const receive=window.rmtReceive
@@ -196,7 +196,7 @@ try{
   await click('macro-redo')
   assert.deepEqual(await saved(5),restored)
   console.log('PASS local plugin, explicit adoption, saved macro and original restoration')
-  const verified=await ui(`Promise.all([import('./macro/steps.js'),import('./macro/organize-rules.js')])
+  const verified=await ui(`Promise.all([${macroModule('steps.js')},${macroModule('organize-rules.js')}])
     .then(([{recordingTools,toolNode,validate},{candidates,materialize}])=>{
       const tools=recordingTools()
       let id=0

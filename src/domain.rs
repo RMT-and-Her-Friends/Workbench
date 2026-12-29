@@ -25,8 +25,8 @@ pub(crate) fn valid_tool_id(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
+pub(crate) static SESSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 pub(crate) fn window_session() -> Result<&'static str, String> {
-    static SESSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     SESSION
         .get_or_init(|| rmt_workbench::token().ok())
         .as_deref()
@@ -56,7 +56,7 @@ pub(crate) enum Effect {
 
 /// The host alone can invalidate a grant. Never derive this decision from
 /// plugin text, translated UI strings, or a plugin-supplied error code.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, serde::Serialize, Deserialize)]
 pub(crate) enum CallError {
     // The host rejected this action before handing it to the MCP client.
     // A failed read-only verification may itself have a plugin error.

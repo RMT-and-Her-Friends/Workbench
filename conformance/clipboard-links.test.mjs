@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {findCalls,planEdit} from '../ui/macro/action-links.js'
-import {definitionIssue} from '../ui/macro/action.js'
-import {snapshotClipboard,resolveClipboard} from '../ui/macro/clipboard-links.js'
-import {copySteps} from '../ui/macro/expand.js'
-import {stepHistory} from '../ui/macro/history.js'
+import {findCalls,planEdit} from '../packs/macro/action-links.js'
+import {definitionIssue} from '../packs/macro/action.js'
+import {snapshotClipboard,resolveClipboard} from '../packs/macro/clipboard-links.js'
+import {copySteps} from '../packs/macro/expand.js'
+import {stepHistory} from '../packs/macro/history.js'
 
 const ref=$var=>({$var})
 const input=(id,name,type='text')=>({id,name,type})

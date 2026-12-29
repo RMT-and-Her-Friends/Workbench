@@ -5,8 +5,8 @@ import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
-import {launch,setValue,until} from './windows.mjs'
-import {localStamp} from '../ui/macro/calendar.js'
+import {launch,setValue,until,macroModule} from './windows.mjs'
+import {localStamp} from '../packs/macro/calendar.js'
 
 const socket=createServer()
 await new Promise((resolve,reject)=>socket.once('error',reject).listen(0,'127.0.0.1',resolve))
@@ -45,7 +45,7 @@ async function recordingChoices(){
   }))
   const record=name=>'[data-role="record-'+name+'"]'
   const target=el(record('window'))
-  await ui(`import('./macro/record.js').then(({recordMacro})=>recordMacro({
+  await ui(`${macroModule('record.js')}.then(({recordMacro})=>recordMacro({
     name:'窗口范围',steps:[],stopPicker(){},windows:async()=>${JSON.stringify(rows)}
   }))`)
   await click(record('refresh'))
@@ -139,8 +139,8 @@ try{
     window.legacyOffers=0
     window.lostWrite=false
     window.rmtReceive=m=>{
-      if(m.event==='macro.trigger'){window.legacyOffers++;return}
-      if(m.event==='macro.started')window.nativeRuns.push(m.data.macroId)
+      if(m.event==='services.event.macro.trigger'){window.legacyOffers++;return}
+      if(m.event==='services.event.macro.started')window.nativeRuns.push(m.data.macroId)
       if(!window.lostWrite && m.value?.revision && m.value?.triggers){
         window.lostWrite=true
         return receive({...m,error:{code:'writeUnknown'}})

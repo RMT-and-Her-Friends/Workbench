@@ -8,8 +8,8 @@ import {launch,setValue,sleep} from './windows.mjs'
 
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-macro-access-'))
 const sample=path.join(home,'fixture.txt'),library=path.join(home,'macros','library.json')
-let app
-const ui=s=>app.main.eval(s),wait=s=>app.main.wait(s)
+let app,page
+const ui=s=>page.eval(s),wait=s=>page.wait(s)
 const role=r=>'[data-role="'+r+'"]'
 const el=s=>'document.querySelector('+JSON.stringify(s)+')'
 const call=(method,params)=>ui("import('./protocol.js').then(({request})=>request("+JSON.stringify(method)+","+JSON.stringify(params)+"))")
@@ -26,23 +26,20 @@ async function boot(){
   const {port}=socket.address()
   await new Promise(resolve=>socket.close(resolve))
   app=await launch({home,port})
+  page=await app.main.workspace("rmt-macro")
   await wait('!'+el(role('home-macro-new'))+'.disabled')
   await ui(`import('./protocol.js').then(({runtimeEvents})=>{
     window.trace={reviews:0,steps:[],done:[],started:[]}
     for(const key of ['step','done','started'])runtimeEvents.addEventListener('macro.'+key,({detail})=>trace[key==='step'?'steps':key].push(detail))
-    new MutationObserver(records=>{for(const r of records)for(const el of r.addedNodes)
-      if(el.querySelector?.('[data-role="trust-scope"]'))trace.reviews++
-    }).observe(document.body,{childList:true})
   })`)
 }
-async function run(review=false,expected=2){
-  const before=await ui('trace.reviews')
+async function run(expected=2){
+  const before=app.reviews.length
   await ui('trace.steps=[];trace.done=[];true')
   await click('macro-run')
-  if(review)await click('trust-scope')
   await wait('trace.done.length>0')
   const t=await ui('trace')
-  assert.equal(t.reviews-before,Number(review))
+  assert.equal(app.reviews.length,before)
   assert.ok(t.done.every(e=>!e.cancelled&&!e.error),JSON.stringify(t.done))
   assert.equal(t.steps.filter(e=>e.ticket).length,0)
   assert.equal(t.steps.filter(e=>e.step.name==='read_file'&&e.step.state==='success').length,expected)
@@ -61,7 +58,7 @@ try{
     const field='input[data-param="path"]'
     await wait('document.querySelectorAll('+JSON.stringify(field)+').length>0')
     await ui(`document.querySelectorAll('${field}')[document.querySelectorAll('${field}').length-1].dataset.testPath='${i}';true`)
-    await setValue(app.main,'[data-test-path="'+i+'"]',sample)
+    await setValue(page,'[data-test-path="'+i+'"]',sample)
   }
   await saved()
   await run()
@@ -82,27 +79,41 @@ try{
   const items=[{kind:'macro',name:'导入子宏',id:'child',trusted:true,source:'自建',steps:[read('a'),read('b')]},
     {kind:'macro',name:'父宏',id:'parent',steps:[{kind:'call',id:'sync',macroId:'child',args:{}},
       {kind:'call',id:'async',macroId:'child',mode:'async',args:{},saveAs:'task'}]}]
-  await call('macro.importPackage',{referenceVersion:2,revision,items,sharedNames:[],sharedReuse:[]})
+  const batch={referenceVersion:2,revision,items,sharedNames:[],sharedReuse:[]}
+  if(app.denyNextReview){
+    app.denyNextReview('import')
+    await assert.rejects(call('macro.importPackage',batch))
+    assert.equal((await call('macro.open')).revision,revision)
+    assert.equal(app.reviews.at(-1).kind,'import')
+    assert.ok(app.reviews.at(-1).text.includes('导入子宏'))
+  }
+  const beforeImport=app.reviews.length
+  await call('macro.importPackage',batch)
+  if(app.denyNextReview)assert.deepEqual(app.reviews.slice(beforeImport).map(r=>r.kind),['import'])
+  assert.equal((await call('macro.permissions',{revision:(await call('macro.open')).revision})).rows.find(m=>m.id==='child').source,'导入')
   await boot()
   await select('child')
-  await run(true)
+  await run()
   await run()
   await boot()
   await select('child')
   await run()
   assert.equal((await call('tools.catalog')).tools.find(t=>t.name==='read_file').policies.chat.approval,true)
-  await click('settings')
   await click('security')
-  await click('.security [data-macro-id="child"] '+role('permission-inspect'))
-  await wait('!!document.querySelector(".ai-review[open] pre")')
-  assert.equal(await ui('!!document.querySelector(".ai-review [data-role=trust-scope]")'),false)
-  await click('.ai-review footer button:first-child')
-  await click('.security [data-macro-id="child"] '+role('permission-revoke'))
-  await wait(el('.security [data-macro-id="child"]')+'.innerText.includes("运行前核对")')
+  const child='.security [data-macro-id="child"] '
+  await click(child+role('permission-revoke'))
+  await wait(el(child)+'.innerText.includes("未信任")')
+  const blocked=app.reviews.length
+  const rev=(await call('macro.open')).revision
+  for(const macroId of ['child','parent']){
+    await assert.rejects(call('macro.run',{macroId,id:'blocked-'+macroId,revision:rev}))
+  }
+  assert.equal(app.reviews.length,blocked)
+  await click(child+role('permission-trust'))
+  await wait(el(child)+'.innerText.includes("已信任")')
   await click('security-done')
-  await ui('document.querySelector("#settings").close();true')
-  await run(true)
-  console.log('PASS import first trust, repeat, restart, chat isolation, revocation and renewed trust')
+  await run()
+  console.log('PASS import-only trust, repeat, restart, chat isolation, revocation and renewed trust')
   await ui('trace.steps=[];trace.done=[];true')
   const live=await call('macro.open')
   await Promise.all(['child',id].map((macroId,i)=>call('macro.run',{macroId,id:'parallel'+i,revision:live.revision})))
@@ -111,23 +122,22 @@ try{
   assert.equal(await ui('trace.steps.filter(e=>e.step.name==="read_file"&&e.step.state==="success").length'),4)
   console.log('PASS two parallel macros complete four reads without approval')
   await select('parent')
+  const beforeTimer=app.reviews.length
   await click('macro-triggers')
   await click('trigger-add-interval')
-  await setValue(app.main,role('trigger-seconds'),'2')
-  await click('trigger-save')
-  await click('.ai-review footer button:first-child')
+  await setValue(page,role('trigger-seconds'),'2')
   await click('trigger-cancel')
   assert.equal(JSON.parse(await readFile(library,'utf8')).items.find(m=>m.id==='parent').triggers,undefined)
   await click('macro-triggers')
   await click('trigger-add-interval')
-  await setValue(app.main,role('trigger-seconds'),'2')
+  await setValue(page,role('trigger-seconds'),'2')
   await click('trigger-save')
   await ui('trace.steps=[];trace.done=[];true')
-  await click('trust-scope')
   await wait('!document.querySelector("#macro-triggers[open]")')
   await wait('trace.done.length>=4')
   const t=await ui('trace')
   assert.ok(t.started.length>=2)
+  assert.equal(app.reviews.length,beforeTimer)
   assert.equal(t.steps.filter(e=>e.ticket).length,0)
   assert.ok(t.done.every(e=>!e.error&&!e.cancelled))
   assert.ok(t.steps.filter(e=>e.step.state==='success'&&e.step.name==='read_file').length>=8)
@@ -135,21 +145,19 @@ try{
   await boot()
   await wait('trace.done.length>=2')
   assert.equal(await ui('trace.steps.some(s=>s.ticket)||trace.done.some(d=>d.error||d.cancelled)'),false)
-  await click('settings')
   await click('security')
   const parent='.security [data-macro-id="parent"] '
-  await click(parent+role('permission-stopAuto'))
-  await wait(el(parent)+'.innerText.includes("已暂停")')
+  await click(parent+role('permission-revoke'))
+  await wait(el(parent)+'.innerText.includes("未信任")')
   const stopped=await ui('trace.started.length')
   await sleep(2400)
   assert.equal(await ui('trace.started.length'),stopped)
-  assert.match(await ui(el(parent)+'.innerText'),/允许执行/)
-  await click(parent+role('permission-automatic'))
-  await click('trust-scope')
+  assert.match(await ui(el(parent)+'.innerText'),/未信任/)
+  await click(parent+role('permission-trust'))
   await wait('trace.started.length>'+stopped)
-  console.log('PASS read-only scope inspection, stop only automatic execution, renew and resume')
+  console.log('PASS revocation stops automatic execution, explicit trust restores it')
   await click('.security [data-macro-id="child"] '+role('permission-deny'))
-  await wait(el('.security [data-macro-id="parent"]')+'.innerText.includes("已暂停")')
+  await wait(el('.security [data-macro-id="parent"]')+'.innerText.includes("已禁止")')
   const count=await ui('trace.started.length')
   await sleep(2500)
   assert.equal(await ui('trace.started.length'),count)

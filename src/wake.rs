@@ -5,6 +5,7 @@ use crate::{host::Event, startup_fault as fault};
 use rmt_workbench::{
     config::{HOST_QUEUE, WAKE_POLL_MS, WAKE_TIMEOUT_MS},
     platform::transport,
+    session::open_lease,
     storage,
 };
 use std::{
@@ -29,28 +30,6 @@ const RETRY: Duration = Duration::from_millis(WAKE_POLL_MS as u64);
 
 fn startup_error(stage: &str, e: io::Error) -> io::Error {
     io::Error::new(e.kind(), format!("{stage} ({e})"))
-}
-
-// The lease owns a byte-range lock. Its contents are never written.
-#[cfg(windows)]
-fn open_lease(path: &Path) -> io::Result<File> {
-    match File::open(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => match File::create_new(path) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => File::open(path),
-            result => result,
-        },
-        result => result,
-    }
-}
-
-#[cfg(not(windows))]
-fn open_lease(path: &Path) -> io::Result<File> {
-    File::options()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path)
 }
 
 pub struct Owner {

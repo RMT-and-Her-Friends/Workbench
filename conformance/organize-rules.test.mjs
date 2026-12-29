@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {candidates,materialize,selected} from '../ui/macro/organize-rules.js'
+import {candidates,materialize,selected} from '../packs/macro/organize-rules.js'
 
 const spec=(server,rawName,extra={})=>({plugin:'rmt-'+server,server,rawName,definition:'v1',
   macro:{macro:true},...extra})

@@ -1,9 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {windowIssue,windowLabel,windowSelector,windowChoices} from '../ui/macro/window.js'
-import {validateArgs} from '../ui/macro/fields.js'
-import {actionIssue} from '../ui/macro/action.js'
-import {targetIssue,targetSummary} from '../ui/macro/target.js'
+import {windowIssue,windowLabel,windowSelector,windowChoices} from '../packs/macro/window.js'
+import {validateArgs} from '../packs/macro/fields.js'
+import {actionIssue} from '../packs/macro/action.js'
+import {targetIssue,targetSummary} from '../packs/macro/target.js'
 
 test('window conditions retain exact titles and never persist temporary window IDs',()=>{
   assert.equal(windowIssue('标题'),'')

@@ -1,13 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {currentDefinition,offerDefinition,sameDefinition,savedDefinition} from '../ui/macro/tool-definition.js'
-import {reviewContext,planReview} from '../ui/macro/assist-plan.js'
-import {convertSteps} from '../ui/macro/legacy-steps.js'
-import {candidates,materialize} from '../ui/macro/organize-rules.js'
-import {inspectPackage} from '../ui/macro/package-resources.js'
-import {backgroundVariant} from '../ui/macro/playback.js'
-import {targetIssue} from '../ui/macro/target.js'
-import {definitionMigration} from '../ui/macro/definition-migration.js'
+import {currentDefinition,offerDefinition,sameDefinition,savedDefinition} from '../ui/tool-definition.js'
+import {reviewContext,planReview} from '../packs/macro/assist-plan.js'
+import {convertSteps} from '../packs/macro/legacy-steps.js'
+import {candidates,materialize} from '../packs/macro/organize-rules.js'
+import {inspectPackage} from '../packs/macro/package-resources.js'
+import {backgroundVariant} from '../packs/macro/playback.js'
+import {targetIssue} from '../packs/macro/target.js'
+import {definitionMigration} from '../packs/macro/definition-migration.js'
 
 const tool=(server,rawName)=>({
   plugin:'rmt-'+server,server,rawName,definition:'full-'+rawName,macroDefinition:'v2:'+rawName,
@@ -212,4 +212,15 @@ test('recording rewrites accept both current fingerprints and stamp new playback
   rows[1].step.definition='v2:other'
   assert.deepEqual(candidates(rows,tools),[])
   assert.equal(backgroundVariant(rows[1],tools),undefined)
+})
+
+test('observed compatible definitions survive presentation updates without accepting new semantics',()=>{
+  const spec={...wait,group:'external',compatibleMacroDefinitions:['before']}
+  const node={kind:'tool',plugin:wait.plugin,server:wait.server,rawName:wait.rawName,definition:'before',args:{}}
+  assert.equal(currentDefinition(node,spec),true)
+  assert.equal(currentDefinition(node,{...spec,macro:{refreshWindows:true}}),false)
+  assert.equal(currentDefinition(node,{...spec,compatibleMacroDefinitions:[]}),false)
+  const plan=definitionMigration([{kind:'macro',steps:[node]}],[spec])
+  assert.equal(plan.issues.length,0)
+  assert.equal(plan.changes.length,1)
 })

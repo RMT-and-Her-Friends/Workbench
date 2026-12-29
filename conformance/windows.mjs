@@ -2,9 +2,10 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, rename, writeFile } from 'node:fs/promises'
 import path from 'node:path'
+import os from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { checkDesktopAvailable } from '../tools/windows-session.mjs'
 
@@ -22,7 +23,11 @@ if (process.platform !== 'win32') {
   process.exit(0)
 }
 const exe = process.env.RMT_WORKBENCH_EXE || path.join(root, 'target', 'debug', 'rmt-workbench.exe')
-const windowEndpoint = checkDesktopAvailable()
+// Only distribution-test binaries isolate the instance lease by profile.
+// Normal builds still require the production desktop to be free.
+const isolatedBuild=file=>readFileSync(file).includes('RMT-DISTRIBUTION-TEST-V1')
+const testOnly=process.env.RMT_TEST_DISTRIBUTION==='1'&&isolatedBuild(exe)
+const windowEndpoint=testOnly?undefined:checkDesktopAvailable()
 if (!existsSync(exe)) throw new Error(`Missing ${exe}. Build Workbench first.`)
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -86,6 +91,7 @@ class Cdp {
     this.wsUrl = wsUrl
     this.serial = 0
     this.pending = new Map()
+    this.contexts=new Map()
     this.closed = false
   }
   async connect() {
@@ -96,6 +102,11 @@ class Cdp {
     })
     this.ws.onmessage = event => {
       const message = JSON.parse(event.data)
+      if(message.method==='Runtime.executionContextCreated'&&!message.sessionId){
+        const {auxData,id}=message.params.context
+        if(auxData?.isDefault)this.contexts.set(auxData.frameId,id)
+      }
+      if(message.method==='Runtime.executionContextsCleared'&&!message.sessionId)this.contexts.clear()
       if (message.id === undefined) return
       const waiter = this.pending.get(message.id)
       if (waiter) {
@@ -109,15 +120,37 @@ class Cdp {
       this.pending.clear()
     }
   }
-  send(method, params = {}) {
+  // Test each workspace in its own WebView2 execution target. No test
+  // transport or same-origin exception is added to the production shell.
+  async workspace(name,{select=true}={}){
+    const selector=JSON.stringify('iframe[data-workspace="'+name+'"]')
+    if(select)await this.eval('document.querySelector('+JSON.stringify('button[data-workspace="'+name+'"]')+').click();true')
+    const response=await this.send('Runtime.evaluate',{expression:'document.querySelector('+selector+')'})
+    const objectId=response.result.result.objectId
+    if(!objectId)throw Error('Missing workspace '+name)
+    const {result:{node}}=await this.send('DOM.describeNode',{objectId})
+    await this.send('Runtime.releaseObject',{objectId})
+    await this.send('Runtime.enable')
+    const result=await until('workspace '+name,async()=>{
+      if(this.contexts.has(node.frameId))return {contextId:this.contexts.get(node.frameId)}
+      const packet=await this.send('Target.attachToTarget',{targetId:node.frameId,flatten:true})
+      return packet.result
+    },5000)
+    const client=Object.create(this)
+    client.send=(method,params)=>this.send(method,method==='Runtime.evaluate'&&result.contextId?{...params,contextId:result.contextId}:params,result.sessionId)
+    client.eval=expression=>Cdp.prototype.eval.call(client,expression.replaceAll("import('./protocol.js')","import('https://modules.invalid/sdk/frame-api.js')"))
+    return client
+  }
+  send(method, params = {},sessionId) {
     if (this.closed) return Promise.reject(new Error('CDP connection closed'))
     const id = ++this.serial
     const promise = new Promise(resolve => this.pending.set(id, resolve))
-    this.ws.send(JSON.stringify({ id, method, params }))
+    this.ws.send(JSON.stringify({ id, method, params,sessionId }))
     return promise
   }
   async eval(expression) {
     const response = await this.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
+    if(response.error)throw Error(response.error.message)
     const details = response.result?.exceptionDetails
     if (details) {
       const message = details.exception?.description ?? details.text ?? 'evaluation failed'
@@ -176,17 +209,19 @@ public static class McpConsoleCheck {
     {env:{...process.env,RMT_TEST_PID:String(app.child.pid)},windowsHide:true,encoding:'utf8',timeout:12000})
   if (result.status!==0) throw result.error ?? new Error(result.stderr)
   const expected=['basic','data','conversation','files','terminal','desktop','input','vision','ocr','uia','http','interaction'].map(n=>'rmt-'+n+'.exe')
+  expected.push('rmt-macro-service.exe','rmt-ai-service.exe')
   if (external) expected.push(path.basename(process.execPath))
   assert.deepEqual(result.stdout.trim().split(/\r?\n/).sort(),expected.sort())
-  console.log('PASS '+expected.length+' MCP processes running without consoles')
+  console.log('PASS '+expected.length+' background services running without consoles')
 }
 
 // The duplicate-launch tests must be able to pass an unused data path
 // without this helper creating it before the desktop elects an owner.
-function startProcess({ home, port, args = [] }) {
+function startProcess({ home, port, args = [], executable=exe }) {
+  if(testOnly&&(!path.isAbsolute(home)||!isolatedBuild(executable)))throw Error('Expected a distribution-test executable and absolute profile')
   const env = { ...process.env }
   for (const name of Object.keys(env)) if (/^(RMT_AI_|WEBVIEW2_USER_DATA_FOLDER$)/i.test(name)) delete env[name]
-  const child = spawn(exe, args, {
+  const child = spawn(executable, args, {
     cwd: root,
     env: {
       ...env,
@@ -208,23 +243,57 @@ function startProcess({ home, port, args = [] }) {
   return { child, logs, port, home, exit }
 }
 
-async function launch({ home, port, readyTimeout = 20000 }) {
+// Drive the isolated host review window only in an explicitly requested
+// distribution-test fixture. Production binaries and ordinary launches never
+// opt in. Every decision goes through the same window as a manual review.
+async function fixtureReviews(run){
+  const seen=new Set()
+  while(run.child.exitCode===null&&!run.child.killed){
+    await sleep(125)
+    for(const target of await getTargets(run.port)){
+      if(target.url!=='http://review.localhost/index.html'||seen.has(target.id))continue
+      let panel
+      try{
+        panel=await Cdp.open(target.webSocketDebuggerUrl)
+        const kind=await panel.eval("document.documentElement.dataset.kind")
+        if(!['enable','policy','import','permission','decision'].includes(kind))continue
+        const text=await panel.eval("document.querySelector('p')?.textContent")
+        if(!text)continue
+        const allow=kind!=='enable'||/插件　(?:rmt-[\w-]+|example-service|example-client|example-automation|example-model|example-chat|example-editor|alternative-workspace|build-test|task-demo|file-events|text-utils)\n/.test(text)
+        const deny=run.denyReview===kind
+        if(deny)delete run.denyReview
+        run.reviews.push({kind,text})
+        seen.add(target.id)
+        const action=!deny&&allow?'approve':'deny'
+        await panel.eval("document.querySelector('#"+action+"').click();true")
+      }catch{}finally{panel?.close()}
+    }
+  }
+}
+async function launch({ home, port, readyTimeout = 20000, executable=exe, recovery=false, readySelector }) {
   await mkdir(home, { recursive: true })
-  const run = startProcess({ home, port })
+  const run = startProcess({ home, port, executable })
   const { child, logs, exit } = run
+  const reviewFixture=testOnly&&process.env.RMT_REVIEW_FIXTURES==='1'&&path.resolve(home).startsWith(path.resolve(os.tmpdir())+path.sep)
+  run.reviews=[]
+  if(reviewFixture)void fixtureReviews(run)
   let main
   try {
     const target = await waitTarget(port, item => item.type === 'page' && item.url.includes('rmt.localhost'))
     main = await Cdp.open(target.webSocketDebuggerUrl)
-    await main.wait(`document.documentElement.dataset.ready === 'true' && !!document.querySelector('[data-role="composer"]')`,
-      { timeout: readyTimeout, label: 'AI workbench ready' })
+    await main.wait(readySelector?"document.documentElement.dataset.ready==='true' && !!document.querySelector("+JSON.stringify(readySelector)+")":recovery?"document.documentElement.dataset.ready==='true' && !!document.querySelector('#plugins')":`document.documentElement.dataset.ready === 'true' && !!document.querySelector('[data-role="updates"]')`,
+      { timeout: readyTimeout, label: 'workbench shell ready' })
   } catch (error) {
+    if(main&&!main.closed)logs.shell=await main.eval(
+      `({ready:document.documentElement.dataset.ready,toast:document.querySelector('.toast')?.textContent,status:document.querySelector('#status')?.textContent,
+        mounted:[...new Set([...document.querySelectorAll('[data-contribution]')].map(n=>n.dataset.contribution))]})`
+    ).catch(()=>undefined)
     main?.close()
     if (child.exitCode === null && !child.killed) child.kill()
     throw new Error(`${error.message}\nlogs=${JSON.stringify(logs)}`)
   }
   return {
-    ...run, main,
+    ...run, main,denyNextReview:reviewFixture?kind=>{run.denyReview=kind}:undefined,
     async close(graceful = true) {
       try {
         if (graceful && !main.closed) await Promise.race([main.eval('window.rmtRequestClose(); true'), sleep(1500)])
@@ -281,7 +350,7 @@ async function withBlockedEndpoint(fn) {
   }
 }
 
-function nativeWindow(app, {clickTaskNotification=false}={}) {
+function nativeWindow(app, {clickTaskNotification=false,island=false}={}) {
   // Query only frames belonging to this test process. Count duplicate frames
   // even if they share the first process and only one happens to be visible.
   const script = `
@@ -298,6 +367,7 @@ public static class TestWindow {
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr h, uint message, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     public static string Find(uint pid, bool clickTaskNotification) {
         var result = "missing";
         EnumWindows(delegate(IntPtr h, IntPtr arg) {
@@ -306,7 +376,8 @@ public static class TestWindow {
             if (owner != pid) return true;
             var title = new StringBuilder(120);
             GetWindowText(h, title, title.Capacity);
-            if (title.ToString() != "若梦兔 AI") return true;
+            if (title.ToString() != "${island?'若梦兔 · 灵动岛':'若梦兔 AI'}") return true;
+            ${island?'if (GetForegroundWindow() == h) { result = "focused"; return false; }':''}
             if (result != "missing") { result = "multiple"; return false; }
             result = !IsWindowVisible(h) ? "hidden" : IsIconic(h) ? "minimized" : "visible";
             // Replay NIN_BALLOONUSERCLICK for our own hidden test frame. The
@@ -331,4 +402,42 @@ public static class TestWindow {
 export {
   root, getTargets, waitTarget, Cdp, launch, setValue, sleep, until,
   startProcess, nativeWindow, windowEndpoint, withBlockedEndpoint,
+}
+
+// The workbench assigns a fresh module URL to every plugin activation.
+export function macroModule(file){
+  return `import(performance.getEntriesByType('resource').findLast(entry=>entry.name.endsWith('/${file}')).name)`
+}
+
+// These fixtures exercise individual approval and denial after the initial
+// scope review. Set only the macro policy in the temporary test profile.
+export async function promptMacroTools(main,plugin,rawName){
+  await main.eval(`import('./protocol.js').then(async ({request})=>{
+    const catalog=await request('tools.catalog')
+    const plugin=${JSON.stringify(plugin)}, rawName=${JSON.stringify(rawName)}
+    const {stamp}=catalog.plugins.find(p=>p.name===plugin)
+    const params={plugin,stamp,source:'macro',mode:'prompt'}
+    if(rawName){
+      const tool=catalog.tools.find(t=>t.plugin===plugin&&t.rawName===rawName)
+      Object.assign(params,{tool:tool.policyKey,definition:tool.definition})
+    }
+    const receipt=await request('tools.policy',params)
+    const {publishCatalog}=await import('./plugin-runtime.js')
+    publishCatalog(receipt)
+  })`)
+}
+
+// Explicit migration of one legacy test macro through the normal settings API.
+// Tests own their disposable profiles. Never infer trust from the library file.
+export async function trustFixtureMacro(ui,id){
+  return ui(`import('./protocol.js').then(async ({request})=>{
+    const {revision}=await request('macro.open')
+    const {rows}=await request('macro.permissions',{revision})
+    const row=rows.find(m=>m.id===${JSON.stringify(id)})
+    if(!row)throw Error('Missing fixture macro')
+    if(!row.needsTrust)return
+    const params={op:'trust',macroId:row.id,revision}
+    const {ticket}=await request('macro.permission',params)
+    await request('macro.permission',{...params,ticket})
+  })`)
 }

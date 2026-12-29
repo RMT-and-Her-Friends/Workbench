@@ -1,12 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
-import {argumentSizeIssue,controlOptions,defaults,validateArgs} from '../ui/macro/fields.js'
-import {targetIssue} from '../ui/macro/target.js'
-import {predicateIssue} from '../ui/macro/predicate.js'
-import {references,exportAction,importAction} from '../ui/macro/action-compose.js'
-import {replacementRows} from '../ui/macro/replace-fields.js'
-import {replacementChange,prepareReplacement} from '../ui/macro/replace-change.js'
+import {argumentSizeIssue,controlOptions,defaults,validateArgs} from '../packs/macro/fields.js'
+import {targetIssue} from '../packs/macro/target.js'
+import {predicateIssue} from '../packs/macro/predicate.js'
+import {references,exportAction,importAction} from '../packs/macro/action-compose.js'
+import {replacementRows} from '../packs/macro/replace-fields.js'
+import {replacementChange,prepareReplacement} from '../packs/macro/replace-change.js'
 
 // A third-party tool with unrelated names uses the same conditional form.
 const spec={

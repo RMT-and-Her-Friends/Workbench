@@ -25,7 +25,7 @@ function show(id) {
     image.hidden = true
     note.textContent = '正在读取当前画面…'
     try {
-      const result = await request('ai.sessionPreview',{id})
+      const result = await request('tools.sessionPreview',{id})
       if (!dialog.open) return
       image.src = 'data:image/png;base64,' + result.image
       await image.decode()

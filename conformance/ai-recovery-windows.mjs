@@ -14,6 +14,7 @@ const file = path.join(temp,'append.txt')
 const question = '在测试文件末尾追加一行'
 const marker = 'fixture-private-row\n'
 const requests = []
+const summaryGate=Promise.withResolvers()
 const model = 'fixture'
 const call = {id:'one',type:'function',function:{name:'append_file',arguments:JSON.stringify({path:file,content:marker})}}
 const server = createServer(async (req,res) => {
@@ -29,6 +30,7 @@ const server = createServer(async (req,res) => {
     return res.end('data: '+JSON.stringify({choices:[{index:0,delta:{content:'仅本机片段-8624'},finish_reason:null}]})+'\n\n'+
       'data: '+JSON.stringify({choices:[{index:0,delta:{},finish_reason:'length'}]})+'\n\ndata: [DONE]\n\n')
   }
+  if(n===4&&process.argv.includes('--reconnect'))await summaryGate.promise
   if (n === 5) return // keep the next chat running for the model picker check
   const wantsWrite = n === 1 || n === 3
   const message = wantsWrite ? {role:'assistant',content:null,tool_calls:[call]} :
@@ -98,6 +100,15 @@ try {
   await fill('composer','另一条未发送草稿')
   await click('recover-tools')
   await click('summarize-tools')
+  if(process.argv.includes('--reconnect')){
+    await until('summary in flight',()=>requests.length===4)
+    await ui("window.priorPage=true;setTimeout(()=>location.reload(),10);true")
+    await wait("!window.priorPage&&document.documentElement.dataset.ready==='true'")
+    await click('chat-item')
+    await wait('!'+el('stop')+'.hidden')
+    summaryGate.resolve()
+    console.log('PASS summary reattached to the original execution after reload')
+  }
   await wait('document.querySelector(".answer")?.textContent.includes("上一次追加已成功") && '+el('stop')+'.hidden')
   assert.equal(await ui(el('composer')+'.value'),'另一条未发送草稿')
   assert.equal(await ui('document.querySelectorAll("[data-author=user]").length'),1)

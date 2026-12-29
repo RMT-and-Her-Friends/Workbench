@@ -1,3 +1,4 @@
+import {trustFixtureMacro} from './windows.mjs'
 // Run the packaged plugins as external, opt-in plugins. No Excel installation,
 // user profile, public website or installed browser extension is involved.
 import assert from 'node:assert/strict'
@@ -7,9 +8,9 @@ import {cp,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import {launch,reviewFixtureTools,root} from './windows.mjs'
+import {launch,promptMacroTools,reviewFixtureTools,root} from './windows.mjs'
 
-const packages=path.resolve(process.env.RMT_OPTIONAL_ROOT||path.join(root,'target','debug','optional-plugins'))
+const packages=path.resolve(process.env.RMT_OPTIONAL_ROOT||path.join(root,'target','debug','plugins'))
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-optional-'))
 const library=path.join(home,'macros','library.json')
 const workbook=path.join(home,'核对表.xlsx')
@@ -69,6 +70,8 @@ async function enable(){
     await wait('!!'+el(role('plugin-disable')+plugin)+' && !!'+toolInput+' && !'+el(role('tool-refresh'))+'.disabled')
   }
   await ui('document.querySelector("#tool-menu").hidePopover();true')
+  await promptMacroTools(app.main,'rmt-browser')
+  await promptMacroTools(app.main,'rmt-spreadsheet','write_range')
   await ui(`import('./protocol.js').then(({runtimeEvents})=>{
     window.eventsLog=[]
     runtimeEvents.addEventListener('macro.step',({detail:{ticket,id,nodeId}})=>{
@@ -87,8 +90,13 @@ async function prompt(macroId,step,runId){
   await wait('!!'+el('.mc-prompt pre'))
   return event.id
 }
+const reviewed=new Set()
 async function begin(id,step,expected){
   await click(row(id))
+  if(!reviewed.has(id)){
+    await trustFixtureMacro(ui,id)
+    reviewed.add(id)
+  }
   await click(role('macro-run'))
   const runId=await prompt(id,step)
   assert.ok(await ui(el('.mc-prompt pre')+'.textContent.includes('+JSON.stringify(expected)+')'),expected)

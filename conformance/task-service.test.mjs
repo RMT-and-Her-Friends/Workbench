@@ -1,0 +1,129 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {setImmediate as tick} from 'node:timers/promises'
+import {createTasks} from '../sdk/tasks.mjs'
+import {readFileSync} from 'node:fs'
+const feed=readFileSync(new URL('../packs/island/window.html',import.meta.url),'utf8').match(/<script id="task-feed">([\s\S]*?)<\/script>/)[1]
+const {islandFeed}=await import('data:text/javascript,'+encodeURIComponent(feed+'\nexport {islandFeed}'))
+import {createTaskService} from '../ui/task-service.js'
+import {chatExecutor} from '../packs/chat/task-provider.js'
+import {macroExecutor} from '../packs/macro/task-provider.js'
+
+test('subscribers receive coalesced immutable snapshots and reuse unchanged history',async()=>{
+  const events=new EventTarget(),first=Promise.withResolvers(),reads=[],seen=[]
+  const service=createTaskService({events,report:assert.fail,request:async(method,params)=>{
+    assert.equal(method,'tasks.snapshot')
+    reads.push(params.historyRevision)
+    return reads.length===1?first.promise:{revision:3,active:[{id:'new'}],historyRevision:1}
+  }})
+  const off=service.subscribe(s=>seen.push(s))
+  for(const revision of [1,2,3])
+    events.dispatchEvent(new CustomEvent('tasks.changed',{detail:{revision}}))
+  first.resolve({revision:1,historyRevision:1,active:[],recent:[{id:'done'}],failures:[]})
+  await tick()
+  assert.deepEqual(reads,[undefined,1])
+  assert.deepEqual(seen.map(s=>s.revision),[0,1,3])
+  assert.equal(seen[1].recent,seen[2].recent)
+  assert.throws(()=>{seen[2].active[0].id='changed'},TypeError)
+  assert.throws(()=>seen[2].recent.pop(),TypeError)
+  off()
+  await service.refresh()
+  assert.equal(seen.length,3)
+})
+
+test('a third executor handles only the selected live run, even with a delayed control receipt',async()=>{
+  const reports=[],controls=[],late=Promise.withResolvers()
+  const service=createTaskService({events:new EventTarget(),report:assert.fail,request:async(method,p)=>{
+    if(method==='tasks.control')return p.id==='b'?late.promise:p
+    reports.push(p)
+  }})
+  const files=service.register('file',{
+    describe:()=>({name:'同名',kind:'导出',state:'running',canStop:true}),
+    control:(job,action)=>controls.push([job.id,action])
+  })
+  assert.throws(()=>service.register('file',{}))
+  const a={id:'a'},b={id:'b'}
+  files.update(a)
+  files.update(a)
+  files.update(b)
+  await service.control(reports[0],'stop')
+  const pending=service.control(reports[1],'stop')
+  files.finish(b,{state:'success'})
+  late.resolve({id:'b',source:'file',action:'stop'})
+  assert.equal(await pending,false)
+  assert.deepEqual(controls,[['a','stop']])
+  assert.deepEqual(reports.map(r=>r.op),['start','start','finish'])
+})
+
+test('native task views only supply local consent and navigation, never state or controls',async()=>{
+  const calls=[]
+  const service=createTaskService({events:new EventTarget(),report:assert.fail,request:async(method,p)=>calls.push({method,p})})
+  const chat=chatExecutor(service,{}),macro=macroExecutor(service,{consent:()=>['review']})
+  const job={id:'live',approval:{ticket:'secret'}}
+  const record={source:'macro',id:job.id}
+  macro.update(job)
+  assert.deepEqual(service.prompt(record),['review'])
+  macro.finish(job)
+  assert.deepEqual(service.prompt(record),[])
+  assert.equal(chat.update,undefined)
+  assert.equal(await service.control(record,'stop'),false)
+  assert.deepEqual(calls,[])
+})
+
+test('SDK control is per run, waits for cancellation and keeps earlier natural results',async()=>{
+  const reports=[],tasks=createTasks(m=>reports.push(m.params))
+  const control=(run,action)=>tasks.handle({method:'notifications/rmt/tasks/control',params:{id:run.id,action}})
+  const gate=Promise.withResolvers()
+  const a=tasks.start({name:'A',stop:()=>gate.promise})
+  const b=tasks.start({name:'A'})
+  assert.notEqual(a.id,b.id)
+  control(b,'stop')
+  assert.equal(reports.length,2)
+  control(a,'stop')
+  assert.equal(reports.at(-1).state,'stopping')
+  assert.equal(reports.at(-1).canStop,false)
+  a.finish('success')
+  gate.resolve()
+  await tick()
+  assert.deepEqual(reports.filter(t=>t.id===a.id).map(t=>t.state),['running','stopping','success'])
+  b.update({step:5})
+  assert.equal(reports.at(-1).step,5)
+  b.finish()
+  assert.equal(tasks.handle({method:'tools/call',id:1}),false)
+})
+
+test('island filters muted sources and sends only display fields, prioritizing approvals',()=>{
+  const messages=[]
+  const settings={enabled:true,muted:['plugin:quiet'],results:false}
+  const publish=islandFeed(data=>messages.push(data),settings)
+  const running={id:'a',state:'running',source:'macro',name:'One',canPause:true}
+  const approval={id:'b',state:'approval',source:'chat',result:'private',ticket:'secret',owner:'sensitive'}
+  publish({active:[running,{...running,id:'c',source:'plugin:quiet'},approval],revision:1,recent:[]})
+  const {items,focus}=messages.at(-1)
+  assert.equal(focus,'b')
+  assert.deepEqual(items.map(t=>t.id),['b','a'])
+  assert.doesNotMatch(JSON.stringify(items),/private|secret|sensitive/)
+  settings.enabled=false
+  publish({active:[running],recent:[],revision:2})
+  assert.equal(messages.at(-1),null)
+})
+
+test('reconnected UI adds an approval without reporting or controlling the native task twice',async()=>{
+  const job={id:'waiting',ticket:'one'},seen=[],requests=[]
+  const row={id:job.id,source:'worker',state:'approval',native:true}
+  const tasks=createTaskService({events:new EventTarget(),report:assert.fail,request:async method=>{
+    requests.push(method)
+    if(method==='tasks.snapshot')return {revision:4,active:[row]}
+    if(method==='tasks.control')return {dispatched:true}
+  }})
+  await tasks.refresh()
+  const view=tasks.register('worker',{describe:()=>row,control:assert.fail,
+    promptKey:job=>job.ticket,prompt:job=>[job.ticket]})
+  tasks.subscribe(()=>seen.push(tasks.prompt(row)))
+  view.update(job)
+  view.update(job)
+  assert.deepEqual(seen,[[],['one']])
+  assert.ok(await tasks.control(row,'stop'))
+  view.finish(job,{state:'stopped'})
+  assert.deepEqual(requests,['tasks.snapshot','tasks.control'])
+})

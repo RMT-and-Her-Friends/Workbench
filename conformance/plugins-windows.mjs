@@ -1,3 +1,4 @@
+import {trustFixtureMacro} from './windows.mjs'
 // Full local plugin lifecycle with a real WebView, a loopback model and a disposable stdio service.
 import assert from 'node:assert/strict'
 import {once} from 'node:events'
@@ -307,9 +308,9 @@ try {
   await complete('已回显独立对话')
   await click('open isolated macro','[data-macro-id="separate"]')
   await reviewFixtureTools(app.main,steps)
+  await trustFixtureMacro(ui,'separate')
   for (let i=0;i<2;i++) {
     await click('macro-run')
-    await click('macro-allow')
     await wait('macro completed',element(role('macro-status'))+'.dataset.state==="success"')
   }
   const trace = events().filter(e=>e.instance)

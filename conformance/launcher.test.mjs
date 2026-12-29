@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {launcherConfig,launcherState,macroLabels,resolveLauncher,wheelPosition,wheelSize} from '../ui/macro/launcher-model.js'
+import {launcherConfig,launcherState,macroLabels,resolveLauncher,wheelPosition,wheelSize} from '../packs/macro/launcher-model.js'
 
 test('macro paths are disambiguated by ID only when duplicated',()=>{
   const items=['A / 同名','B / 同名','A / 同名'].map((path,id)=>({kind:'macro',id:String(id),path}))

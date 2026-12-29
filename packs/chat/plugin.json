@@ -1,0 +1,76 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "rmt-chat",
+  "version": "1.3.0",
+  "displayName": "AI 对话",
+  "description": "管理对话历史、草稿、模型和工具调用。",
+  "extensions": {
+    "local.rmt.workbench": {
+      "requires": {
+        "capabilities": [
+          "tasks.v1",
+          "services.v1",
+          "sdk.workspace.v2"
+        ]
+      },
+      "frontend": {
+        "api": 1,
+        "permissions": [
+          "workspace",
+          "tasks.provide",
+          "storage",
+          "tools.catalog",
+          "tools.manage",
+          "clipboard.write",
+          "tasks.read"
+        ],
+        "taskSource": "chat",
+        "layout": true,
+        "views": [
+          "top-start",
+          "top-title",
+          "top-end",
+          "navigation",
+          "history",
+          "preferences",
+          "content",
+          "dock",
+          "side-tabs",
+          "side-panels",
+          "dialogs"
+        ],
+        "modules": [
+          "shortcuts.js",
+          "bridge.js",
+          "drafts.js",
+          "history.js",
+          "markdown.js",
+          "settings.js",
+          "task-provider.js",
+          "tool-selection.js",
+          "tools.js",
+          "trace.js"
+        ],
+        "requiresServices": {
+          "ai": 1
+        },
+        "uses": {},
+        "servicePermissions": {
+          "ai": [
+            "ai.models",
+            "ai.sessions",
+            "ai.agent"
+          ]
+        },
+        "workspace": {
+          "title": "AI 对话",
+          "order": 10
+        },
+        "calls": [
+          "tasks.warn",
+          "tasks.alert"
+        ]
+      }
+    }
+  }
+}

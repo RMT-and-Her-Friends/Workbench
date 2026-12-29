@@ -2,7 +2,13 @@
 
 Windows 整包的第三方软件声明附在本文末尾，包含工作台、更新器和预装插件的依赖版本、源码下载地址和许可原文。单独下载的官方插件请查看包内的 `THIRD-PARTY-NOTICES.txt`。
 
-Windows 整包在工作台程序旁的 `plugins\` 下预装 12 个独立插件。每个目录都是 [Agent Plugins 1.1.0](https://agent-plugins.org/specification) 格式，包含根目录的 `plugin.json`、`mcp.json` 和 `bin\` 下的服务程序。预装服务默认启用，可从「工具」右侧箭头打开「插件」管理。其他支持 MCP stdio 的客户端也能直接启动这些程序，无需运行若梦兔或安装专用 SDK。
+本目录统一存放插件源码，也包含供多个原生插件共享的 Rust 库。独立发布的插件可以直接放在 `packs/<目录名>/`，无需加入工作台的预装清单。只有随本体发布的插件才需要在 [bundled.json](bundled.json)（MCP 工具）、[services.json](services.json)（原生业务服务）或 [frontend.json](frontend.json)（界面 ZIP）中登记。开发构建和本地离线包统一使用 `plugins/` 目录，目录中的其他插件不会自动获得预装权限。
+
+[宏](macro/)、[AI 对话](chat/)、[任务中心](task-center/)和[桌面灵动岛](island/)通过 [frontend.json](frontend.json) 指定随包文件，附加脚本由各插件的 `plugin.json` 声明。运行 `npm run build` 后，四个独立 ZIP 和原生插件都在 `target/debug/plugins/`。
+
+[默认工作台](workbench/)、[宏服务](macro-service/)和 [AI 服务](ai-service/)分别放在程序旁的 `plugins/rmt-workbench-ui/`、`plugins/rmt-macro-service/` 和 `plugins/rmt-ai-service/`。两个服务目录用于随包交付。宿主核对内容后，将服务安装到用户数据目录下的 `plugins/`，和单独安装的服务使用相同的启停、更新、回退与卸载流程。`macro` 与 `ai` 可由其他插件提供，见[服务插件 SDK](../docs/服务插件SDK.md)。独立的[构建与测试插件](build-test/)和[示例](examples/)不预装。使用说明见[平台架构验收](../docs/平台架构验收.md)。
+
+Windows 整包还预装 12 个 MCP 工具插件。每个目录都是 [Agent Plugins 1.1.0](https://agent-plugins.org/specification) 格式，包含根目录的 `plugin.json`、`mcp.json` 和 `bin\` 下的服务程序。预装服务默认启用，可从「工具」右侧箭头打开「插件」管理。其他支持 MCP stdio 的客户端也能直接启动这些程序，无需运行若梦兔或安装专用 SDK。
 
 工作台整包只在主程序目录提供一份 VC 运行库。工作台启动插件时会把该目录加入子进程的 `PATH`，不修改系统环境变量。独立插件包不重复携带这些 DLL。通过其他 MCP 客户端单独运行时，需要系统已安装对应架构的 VC 运行库，或由该客户端提供运行库路径。
 
@@ -52,7 +58,7 @@ Add-WindowsCapability -Online -Name "Language.OCR~~~$tag~0.0.1.0" -Source $sourc
 
 0.9.2 可从「插件 → 发现插件」安装，分发和签名步骤见[在线分发](../docs/在线分发.md)。官方可选插件和社区插件都需要先确认信任，工具授权独立管理。
 
-[静态网页阅读](reader/README.md)、[浏览器自动化](../optional/browser/README.md)和[表格读写](spreadsheet/README.md)分别打包，按[外部插件方式安装和授权](../README.md#可选插件)，不计入预装清单。它们通过 MCP 提供工具，在清单中声明宏动作。两个网页插件都用 `instance: "isolated"` 隔离会话。
+[静态网页阅读](reader/README.md)、[浏览器自动化](browser/README.md)和[表格读写](spreadsheet/README.md)分别打包，按[外部插件方式安装和授权](../README.md#可选插件)，不计入预装清单。它们通过 MCP 提供工具，在清单中声明宏动作。两个网页插件都用 `instance: "isolated"` 隔离会话。
 
 ### 预装工具的宏用途
 
@@ -167,7 +173,7 @@ Windows 默认提供 88 项对话工具。宏动作库共 106 项，含 84 项 M
 - 返回 `structuredContent`，例如 `{"cursor":"rev-27","fired":true}`。游标为 1–4096 字节的 UTF-8 字符串。请为每个新事件提供不同于上次的游标，或用新游标配合 `false` 跳过一次变化。只有游标改变且 `fired` 为真才会触发，单次采样至多启动一次。首次采样、连接或授权改变、暂停恢复及错误恢复只记录当前位置。宏忙碌期间不积压事件。宏结束后，宿主会丢弃同一宏尚未完成的事件采样，尽快用空游标重新取得当前位置。重新采样前的变化计入基线，就绪后才会接收新事件。
 - 该工具只作为触发来源，不出现在宏步骤选择器。使用 `macroOnly` 还可在对话中隐藏。事件不携带可执行步骤或运行参数，宏仍使用用户在触发器里配置的参数。
 
-**本机试用**　安装 Node.js 后，将[文件事件示例](../examples/file-events)整个目录复制到 `<home>/plugins/file-events`，刷新插件列表并信任启用。在「宏 → 触发器 → 插件事件」中填写本机测试文件的绝对路径并保存。新建或修改文件可触发宏，删除只更新游标。示例仅检查文件状态，两次检测之间的多次写入可能合并。示例默认不安装。
+**本机试用**　安装 Node.js 后，将[文件事件示例](examples/file-events)整个目录复制到 `<home>/plugins/file-events`，刷新插件列表并信任启用。在「宏 → 触发器 → 插件事件」中填写本机测试文件的绝对路径并保存。新建或修改文件可触发宏，删除只更新游标。示例仅检查文件状态，两次检测之间的多次写入可能合并。示例默认不安装。
 
 ## 扩展宏录制
 
@@ -292,7 +298,7 @@ Windows 录制器支持动作映射、事件源和整理建议，可单独使用
 ```
 
 - `host` 和 `capabilities` 均可省略，同时声明时需要全部满足。`host` 使用 Cargo 的 SemVer 范围语法，建议写明确的比较符，精确版本写 `=0.5.0`。能力名区分大小写。
-- 可选的 `runtime` 说明插件的 MCP 服务需要的本机运行环境。浏览器插件的示例是 `"requires": {"runtime":{"node":">=22"}}`。目前仅支持 Node.js，值为不超过 128 个字节的 Cargo SemVer 范围。见 [requires 的 JSON Schema](requires.schema.json) 和 [完整插件示例](../optional/browser/plugin.json)。保留 Agent Plugins 标准的顶层 `$schema`。旧版工作台可能拒绝新增要求字段。
+- 可选的 `runtime` 说明插件的 MCP 服务需要的本机运行环境。浏览器插件的示例是 `"requires": {"runtime":{"node":">=22"}}`。目前仅支持 Node.js，值为不超过 128 个字节的 Cargo SemVer 范围。见 [requires 的 JSON Schema](requires.schema.json) 和 [完整插件示例](browser/plugin.json)。保留 Agent Plugins 标准的顶层 `$schema`。旧版工作台可能拒绝新增要求字段。
 - 在 `mcp.json` 中使用 `"command":"node"`。工作台仅从自身 PATH 的绝对目录解析 Node.js，忽略插件的 PATH 和工作目录。Windows 读取程序文件版本，Unix 在信任启用后才用宿主固定的 `node --version` 检测。声明不能指定探测命令、路径或参数。
 - 运行环境缺失、版本不符或无法确认版本时，用户仍可安装、信任和启用插件，MCP 服务暂停启动，技能保持原有启用规则。依赖就绪后在「更新」的插件行点击「重新检测」，工作台刷新插件目录和已启用的服务，仍按原有信任和授权规则处理。若修改了系统 PATH，请完全退出工作台并重启以加载新环境。独立实例通过服务发现后显示「服务已就绪，按需启动」，不表示已经打开浏览器窗口。
 - 省略 `requires` 保持原加载方式。未知必需能力、未知要求字段、错误类型或版本不满足时，插件留在列表中，宿主会阻止服务启动和技能使用。原信任记录不被覆盖。满足要求后仍执行原有的来源和授权检查。
@@ -325,7 +331,7 @@ Windows 录制器支持动作映射、事件源和整理建议，可单独使用
 
 ### 参数编辑器和界面贡献
 
-把以下内容放在 `plugin.json` 的 `extensions` → `local.rmt.workbench` 内。工具本身仍由 MCP 提供，示例要求 `size` 是有上下限的整数，`color` 是字符串。完整可运行示例见 [file-events](../examples/file-events/plugin.json)。
+把以下内容放在 `plugin.json` 的 `extensions` → `local.rmt.workbench` 内。工具本身仍由 MCP 提供，示例要求 `size` 是有上下限的整数，`color` 是字符串。完整可运行示例见 [file-events](examples/file-events/plugin.json)。
 
 ```json
 {
@@ -357,7 +363,7 @@ Windows 录制器支持动作映射、事件源和整理建议，可单独使用
 
 ### 独立页面、侧栏和面板
 
-在 `extensions` → `local.rmt.workbench` 声明所需能力和 `views`。下面的示例使用 [离线文本工具](../examples/text-utils/plugin.json) 的 `local` 服务。插件可单独发布，无需注册宏动作，也无需为特定插件修改工作台。用到哪种视图就声明相应的能力，使用工具块时再声明 `ui.toolActions`。
+在 `extensions` → `local.rmt.workbench` 声明所需能力和 `views`。下面的示例使用 [离线文本工具](examples/text-utils/plugin.json) 的 `local` 服务。插件可单独发布，无需注册宏动作，也无需为特定插件修改工作台。用到哪种视图就声明相应的能力，使用工具块时再声明 `ui.toolActions`。
 
 ```json
 {
@@ -402,7 +408,7 @@ Windows 可执行 `npm run test:views:e2e`。测试会将示例打成临时 ZIP�
 
 从工作台 0.9.0 起，界面包使用接口 3。宿主在加载前校验接口版本，接口 1、2 的独立界面需要重新适配对话发送和工具授权协议。若已安装的界面不兼容，工作台会恢复可用界面。界面包包含完整 `ui` 目录的入口、脚本和样式，总包上限 16 MiB。界面版本须高于内置和当前已安装版本，`host` 范围必须匹配实际宿主。独立界面与内置界面使用相同的宿主权限，发布前需要同等审查。
 
-入口和基础交互初始化成功后调用 `updates.handshake`，传入 `{"api":3,"requires":["tools.catalog","ai.history","ai.read","ai.search","macro.references.v2","macro.presets.byId","ai.delivery","tools.sourcePolicy"]}`。其中 `ai.delivery` 和 `tools.sourcePolicy` 为必需声明。参见[发送与授权协议](../docs/工作台架构.md#模型请求与来源授权)。不要等待对话等业务数据加载成功。宿主在 30 秒内未收到有效确认会按启动失败处理。
+入口和基础交互初始化成功后调用 `updates.handshake`，传入 `{"api":3,"requires":["tools.catalog","sdk.workbench.v1","tasks.v1","tools.sourcePolicy"]}`。其中 `sdk.workbench.v1` 和 `tools.sourcePolicy` 为必需声明。参见[发送与授权协议](../docs/工作台架构.md#模型请求与来源授权)。不要等待对话等业务数据加载成功。宿主在 30 秒内未收到有效确认会按启动失败处理。
 
 发布方使用自己保管的 Ed25519 PEM 私钥离线签名。私钥应存放在仓库和所有打包目录外。下列 PowerShell 示例中，`$key` 为私钥路径，`$zip` 为已构建的单个预装插件 ZIP 路径。
 

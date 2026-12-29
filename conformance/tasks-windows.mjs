@@ -1,3 +1,4 @@
+import {trustFixtureMacro} from './windows.mjs'
 // Isolated WebView and workers. Shared waits keep identical instances alive
 // until explicitly cancelled, independent of UI and process startup speed.
 import assert from 'node:assert/strict'
@@ -139,6 +140,7 @@ async function prepare(){
 }
 async function run(id,count){
   await select(id)
+  await trustFixtureMacro(ui,id)
   await ui('window.trace={tasks:[],done:{},ready:[]};true')
   await click(role('macro-run'))
   return wait('trace.tasks.length==='+count+' && trace.tasks')
@@ -171,7 +173,7 @@ async function panel(){
     assert.equal(data.detached,String(task.detached))
     assert.ok(await ui(el(row(task.id))+'.innerText.includes('+JSON.stringify(task.saveAs)+')'))
   }
-  const output=path.join(root,'dist','screenshots')
+  const output=process.env.RMT_REVIEW_SHOTS||path.join(root,'dist','screenshots')
   await mkdir(output,{recursive:true})
   const {result}=await app.main.send('Page.captureScreenshot',{format:'png'})
   await writeFile(path.join(output,'macro-tasks.png'),Buffer.from(result.data,'base64'))
@@ -267,6 +269,7 @@ async function results(){
 }
 async function handoff(){
   await select('publish')
+  await trustFixtureMacro(ui,'publish')
   await ui('window.trace={tasks:[],done:{},ready:[]};true')
   await click(role('macro-debug'))
   const paused=id=>wait(el('[data-node-id="'+id+'"][data-debug-paused=true]')+'?.getClientRects().length')
@@ -279,6 +282,7 @@ async function handoff(){
   await click(role('macro-debug-continue'))
   assert.equal((await finished(task.parentId)).error,null)
   await select('takeover')
+  await trustFixtureMacro(ui,'takeover')
   await click(role('macro-run'))
   const result=await wait('Object.values(trace.done).find(d=>!'+JSON.stringify([task.id,task.parentId])+'.includes(d.id))')
   assert.equal(result.error,null)
@@ -288,6 +292,7 @@ async function handoff(){
 }
 async function delayedStart(){
   await select('hold')
+  await trustFixtureMacro(ui,'hold')
   // Deliver the protocol's timeout notification before the success reply.
   // Keep all worker events, status queries and stop requests on the real host.
   await ui(`window.trace={tasks:[],done:{},ready:[]}
@@ -315,10 +320,9 @@ async function delayedStart(){
   console.log('PASS delayed startup stays controllable and chat Escape leaves the macro running')
 }
 async function policies(){
-  await select('policies')
-  await click(role('macro-triggers'))
-  await click('#macro-triggers .mt-permissions summary')
-  const selector=name=>el(role('trigger-policy')+'[data-tool="'+name+'"]')
+  await click(role('tool-manage'))
+  await fill(role('policy-source'),'macro','change')
+  const selector=name=>el(role('tool-policy')+'[data-source="macro"][data-tool="'+name+'"]')
   const calc=selector('calculate'),delay=selector('wait')
   for(const [first,second] of [['prompt','approve'],['inherit','inherit']]){
     await ui(`for(const [s,value] of [[${calc},'${first}'],[${delay},'${second}']]){
@@ -326,17 +330,16 @@ async function policies(){
     }true`)
     await wait(`!${el(role('tool-refresh'))}.disabled && ${calc}?.value==='${first}' && ${delay}?.value==='${second}' && !${delay}.disabled`)
   }
-  await click(role('trigger-cancel'))
+  await click(role('tool-done'))
   console.log('PASS two consecutive tool permission changes saved in order')
 }
 async function approvals(){
-  await select('ask')
-  await click(role('macro-triggers'))
-  await click('#macro-triggers .mt-permissions summary')
-  const policy=role('trigger-policy')+'[data-tool="calculate"]'
+  await click(role('tool-manage'))
+  await fill(role('policy-source'),'macro','change')
+  const policy=role('tool-policy')+'[data-source="macro"][data-tool="calculate"]'
   await fill(policy,'prompt','change')
   await wait('!'+el(role('tool-refresh'))+'.disabled && '+el(policy)+'.value==="prompt"')
-  await click(role('trigger-cancel'))
+  await click(role('tool-done'))
   const [first,second]=await run('ask',2)
   assert.equal((await finished(first.parentId)).error,null)
   await click(role('macro-tasks'))
@@ -345,9 +348,9 @@ async function approvals(){
   assert.ok(await ui(el(row(second.id)) + '.innerText.includes("19 * 2")'))
   await click(row(first.id)+' '+role('task-pause'))
   await wait(el(row(first.id)+' '+role('task-resume'))+'?.getClientRects().length')
-  await click(row(first.id)+' '+role('task-allow'))
+  await click(row(first.id)+' '+role('task-once'))
   await pausedRow(first.id)
-  assert.equal(await ui('!!'+el(row(first.id)+' '+role('task-allow'))),false)
+  assert.equal(await ui('!!'+el(row(first.id)+' '+role('task-once'))),false)
   await click(row(first.id)+' '+role('task-resume'))
   assert.equal(JSON.parse((await finished(first.id)).returnValue),42)
   assert.equal(await ui(el(row(second.id))+'.dataset.state'),'approval')
@@ -364,7 +367,7 @@ async function approvals(){
   assert.equal(expired.timedOut,true)
   assert.match(expired.error,/宏运行超时.*2 秒/)
   await wait(el(row(limited.id))+'?.dataset.state==="error"')
-  assert.equal(await ui('!!'+el(row(limited.id)+' '+role('task-allow'))),false)
+  assert.equal(await ui('!!'+el(row(limited.id)+' '+role('task-once'))),false)
   await click(role('task-close'))
   console.log('PASS async arguments and independent approvals for two instances after parent completion')
 }

@@ -1,0 +1,90 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "rmt-macro-service",
+  "version": "1.3.0",
+  "displayName": "宏服务",
+  "description": "宏库、录制、触发器和执行引擎。",
+  "extensions": {
+    "local.rmt.workbench": {
+      "requires": {
+        "capabilities": [
+          "services.capabilities.v1"
+        ]
+      },
+      "runtimeService": {
+        "api": 1,
+        "executable": "bin/rmt-macro-service.exe",
+        "permissions": [
+          "data.root",
+          "window.session",
+          "journal.write"
+        ],
+        "taskSource": "macro",
+        "provides": {
+          "macro": 1
+        },
+        "background": true,
+        "contract": {
+          "requires": [
+            "macro.v1"
+          ],
+          "operations": {
+            "image": {
+              "picker": "image",
+              "timeout": 600000
+            },
+            "file": {
+              "picker": "file",
+              "timeout": 600000
+            },
+            "decide": {
+              "approval": "decision",
+              "timeout": 120000
+            },
+            "permission": {
+              "approval": "permission",
+              "write": true,
+              "timeout": 120000,
+              "target": "macroId",
+              "itemLabel": "宏"
+            },
+            "importPackage": {
+              "approval": "import",
+              "write": true,
+              "timeout": 120000,
+              "itemKind": "macro",
+              "itemLabel": "宏"
+            },
+            "put": {
+              "write": true,
+              "timeout": 120000
+            },
+            "restore": {
+              "write": true
+            },
+            "exportAction": {
+              "write": true,
+              "timeout": 120000
+            },
+            "exportPackage": {
+              "write": true,
+              "timeout": 120000
+            },
+            "prepareImages": {
+              "timeout": 120000
+            },
+            "run": {
+              "timeout": 120000
+            }
+          },
+          "toolSets": {
+            "macro": "automation",
+            "monitor": "monitor",
+            "recording": "recording"
+          },
+          "shortcuts": true
+        }
+      }
+    }
+  }
+}

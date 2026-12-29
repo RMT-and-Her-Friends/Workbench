@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {exportPackage,importPackage} from '../ui/macro/package-graph.js'
-import {walkSteps} from '../ui/macro/action-links.js'
+import {exportPackage,importPackage} from '../packs/macro/package-graph.js'
+import {walkSteps} from '../packs/macro/action-links.js'
 
 const folder=(id,parent=null)=>({kind:'folder',id,name:id,parent})
 const macro=(id,steps=[],parent=null)=>({kind:'macro',id,name:id,parent,steps})

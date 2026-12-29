@@ -1,0 +1,153 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "rmt-ai-service",
+  "version": "1.3.0",
+  "displayName": "AI 服务",
+  "description": "模型连接、会话存储和 Agent 运行。",
+  "extensions": {
+    "local.rmt.workbench": {
+      "requires": {
+        "capabilities": [
+          "services.capabilities.v1"
+        ]
+      },
+      "runtimeService": {
+        "api": 1,
+        "executable": "bin/rmt-ai-service.exe",
+        "permissions": [
+          "data.root",
+          "window.session",
+          "journal.write",
+          "tools.catalog",
+          "tools.remember",
+          "model.environment"
+        ],
+        "taskSource": "chat",
+        "provides": {
+          "ai": 1
+        },
+        "contract": {
+          "requires": [
+            "ai.agent"
+          ],
+          "operations": {
+            "editMacro": {
+              "requires": [
+                "model.assistance"
+              ],
+              "timeout": 615000
+            },
+            "cancelEditMacro": {
+              "requires": [
+                "model.assistance"
+              ]
+            },
+            "organize": {
+              "requires": [
+                "model.assistance"
+              ],
+              "timeout": 615000
+            },
+            "organizers": {
+              "requires": [
+                "model.assistance"
+              ]
+            },
+            "cancelOrganize": {
+              "requires": [
+                "model.assistance"
+              ]
+            },
+            "repair": {
+              "requires": [
+                "model.assistance"
+              ],
+              "runAuthority": "macro",
+              "timeout": 615000
+            },
+            "repairers": {
+              "requires": [
+                "model.assistance"
+              ]
+            },
+            "repairScene": {
+              "requires": [
+                "model.assistance"
+              ],
+              "runAuthority": "macro"
+            },
+            "cancelRepair": {
+              "requires": [
+                "model.assistance"
+              ]
+            },
+            "macroEditor": {
+              "requires": [
+                "model.assistance"
+              ]
+            },
+            "models": {
+              "requires": [
+                "ai.models"
+              ],
+              "timeout": 45000
+            },
+            "configure": {
+              "requires": [
+                "ai.models"
+              ],
+              "write": true
+            },
+            "history": {
+              "requires": [
+                "ai.sessions"
+              ]
+            },
+            "read": {
+              "requires": [
+                "ai.sessions"
+              ]
+            },
+            "search": {
+              "requires": [
+                "ai.sessions"
+              ]
+            },
+            "put": {
+              "requires": [
+                "ai.sessions"
+              ],
+              "write": true,
+              "timeout": 120000
+            },
+            "delete": {
+              "requires": [
+                "ai.sessions"
+              ],
+              "write": true
+            },
+            "open": {
+              "requires": [
+                "ai.sessions",
+                "ai.models"
+              ]
+            },
+            "streams": {
+              "requires": [
+                "ai.sessions",
+                "ai.agent"
+              ]
+            },
+            "decide": {
+              "approval": "decision",
+              "timeout": 120000
+            }
+          },
+          "toolSets": {
+            "chat": "interactive"
+          }
+        }
+      }
+    }
+  }
+}

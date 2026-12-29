@@ -170,7 +170,7 @@ impl Calls {
                 // the originating request, without adding to chat or macro data.
                 let result = pending.entry.call(pending.args, &stop);
                 if stop.load(Ordering::Acquire) {
-                    reply(Err(crate::tool_executor::CANCELLED.into()));
+                    reply(Err(crate::domain::CANCELLED.into()));
                 } else {
                     reply(
                         result
@@ -421,7 +421,7 @@ mod tests {
                     .recv_timeout(Duration::from_secs(5))
                     .unwrap()
                     .unwrap_err(),
-                crate::tool_executor::CANCELLED
+                crate::domain::CANCELLED
             );
         }
         fs::write(data.join("release"), "").unwrap();

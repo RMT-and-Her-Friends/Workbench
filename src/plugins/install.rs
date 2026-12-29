@@ -8,7 +8,8 @@ mod switch;
 mod tests;
 
 use super::*;
-use archive::{Package, component, tree};
+pub(super) use archive::component;
+use archive::{Package, tree};
 pub(crate) use switch::recover;
 pub(super) use switch::revision;
 use switch::{Area, Receipt};
@@ -58,8 +59,8 @@ impl Target {
                 if area.bundled && path != root {
                     continue;
                 }
-                if let Ok(candidate) = Plugin::discover(path.clone(), area.bundled, home)
-                    && candidate.name == name
+                if let Ok(candidate) =
+                    Plugin::discover_named(path.clone(), area.bundled, home, Some(name))
                 {
                     if plugin.is_some() {
                         return Err(CONFLICT.into());
@@ -108,7 +109,10 @@ impl Target {
         if let Some(error) = new.compatibility_error {
             return Err(error);
         }
-        if (self.area.bundled || incoming.join("mcp.json").exists()) && new.launches.is_empty() {
+        if (self.area.bundled || incoming.join("mcp.json").exists())
+            && new.runtime.is_none()
+            && new.launches.is_empty()
+        {
             return Err("插件的 MCP 服务配置或可执行程序不可用。".into());
         }
         if self.fingerprint.as_ref() == Some(&new_hash) {
@@ -148,6 +152,12 @@ impl Target {
     }
 }
 
+// Package payloads can include large executables. Keep the same SHA-256
+// receipts for both unpacked directories and archives.
+pub(super) fn package_digest(bytes: &[u8]) -> String {
+    hex(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes).as_ref())
+}
+
 fn plan(
     home: &Path,
     bundled: &Path,
@@ -166,10 +176,16 @@ fn plan(
     if bundled_name(name) && !signed {
         return Err("预装插件只接受通过官方签名验证的插件包。".into());
     }
-    let requires = doc
+    let settings = doc
         .get("extensions")
-        .and_then(|v| v.get("local.rmt.workbench"))
-        .and_then(|v| v.get("requires"));
+        .and_then(|v| v.get("local.rmt.workbench"));
+    if let Some(spec) = settings.and_then(|m| m.get("runtimeService")) {
+        let entry = service::validate(spec)?;
+        if bundled_name(name) || !matches!(package.layout.get(Path::new(entry)), Some(Some(_))) {
+            return Err("服务入口缺失或不是独立服务插件。".into());
+        }
+    }
+    let requires = settings.and_then(|v| v.get("requires"));
     if let Some(requires) = requires {
         compat::check(requires)?;
     }
@@ -189,7 +205,7 @@ fn plan(
         "displayName":if display_name.is_empty(){name}else{display_name},
         "bundled":target.area.bundled,"signed":signed,"enabled":target.enabled,
         "installedVersion":installed.map(|p| &p.version),"installedStamp":installed.map(|p|&p.stamp),
-        "installedDigest":target.fingerprint,"sha256":digest(bytes),"size":package.size,"files":package.files});
+        "installedDigest":target.fingerprint,"sha256":package_digest(bytes),"size":package.size,"files":package.files});
     Ok((target, preview))
 }
 
@@ -222,7 +238,14 @@ pub(crate) fn install_from(
     expected: &Value,
     community: bool,
 ) -> Result<Value, String> {
-    let mut package = Package::open(bytes)?;
+    let source = if signed {
+        "optional"
+    } else if community {
+        "community"
+    } else {
+        "local"
+    };
+    let package = Package::open(bytes)?;
     let (target, preview) = plan(home, bundled, bytes, signed, &package)?;
     if preview != *expected {
         return Err(STALE.into());
@@ -230,6 +253,117 @@ pub(crate) fn install_from(
     if target.enabled {
         return Err(DISABLE.into());
     }
+    publish_zip(home, bundled, bytes, package, (target, preview), source)
+}
+
+// The original 0.9.2 builds recorded seeded UI packages as local ZIPs.
+// Migrate only exact shipped trees, never arbitrary same-name installations.
+fn default_copy(target: &Target, name: &str) -> Result<bool, String> {
+    let Some(r) = target.area.receipt(name)? else {
+        return Ok(false);
+    };
+    if r.folder != name
+        || r.name != name
+        || target.root != target.area.dir.join(name)
+        || target.fingerprint.as_ref() != Some(&r.current)
+    {
+        return Ok(false);
+    }
+    static LEGACY: LazyLock<BTreeMap<String, Vec<String>>> = LazyLock::new(|| {
+        serde_json::from_str(include_str!("legacy-defaults.json")).expect("default UI digests")
+    });
+    Ok(r.source == "default"
+        || (r.source == "local"
+            && r.backup.is_none()
+            && LEGACY
+                .get(name)
+                .is_some_and(|trees| trees.contains(&r.current))))
+}
+
+// Build metadata is not a release. An unparseable local version must never
+// turn an unknown installation into an automatic update candidate.
+pub(super) fn newer_default(incoming: &str, installed: &str) -> bool {
+    match (
+        semver::Version::parse(incoming),
+        semver::Version::parse(installed),
+    ) {
+        (Ok(new), Ok(old)) => new.cmp_precedence(&old).is_gt(),
+        _ => false,
+    }
+}
+
+// Old releases stored service choices against the application directory.
+// A disabled service used to have no profile copy. Preserve that choice
+// during migration, but never recreate a service the user removed here.
+pub(super) fn can_migrate_service(home: &Path, bundled: &Path, name: &str) -> Result<bool, String> {
+    let area = Area::new(home, bundled, false)?;
+    Ok(!exists(&area.dir.join(name))?
+        && !exists(&area.state.join(format!("{name}.removed")))?
+        && area.receipt(name)?.is_none())
+}
+
+// Called at startup before discovery. Only the caller that verified every
+// incoming file against this host's embedded defaults can use this path.
+pub(super) fn sync_default(
+    home: &Path,
+    bundled: &Path,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let package = Package::open(bytes)?;
+    let (target, preview) = plan(home, bundled, bytes, false, &package)?;
+    if preview["name"] != name || target.area.bundled {
+        return Err(CORRUPT.into());
+    }
+    let version = preview["version"].as_str().ok_or(CORRUPT)?;
+    semver::Version::parse(version).map_err(|_| "默认插件版本号无效。")?;
+    let settings = prefs(home)?;
+    let service = package
+        .doc
+        .get("extensions")
+        .and_then(|m| m.get("local.rmt.workbench"))
+        .and_then(|m| m.get("runtimeService"));
+    let mut enable = match (&target.plugin, settings.get(name)) {
+        (None, None) => true,
+        (None, Some(setting))
+            if service.is_some()
+                && (setting == "off" || hash(setting))
+                && can_migrate_service(home, bundled, name)? =>
+        {
+            setting != "off"
+        }
+        (Some(p), Some(setting))
+            if (setting == "off" || setting == &p.stamp)
+                && newer_default(version, &p.version)
+                && default_copy(&target, name)? =>
+        {
+            setting != "off"
+        }
+        _ => return Ok(()),
+    };
+    // Do not displace a provider already selected in this profile.
+    if enable && let Some(spec) = service {
+        enable = !service::has_other_provider(home, name, spec, &settings)?;
+    }
+    let result = publish_zip(home, bundled, bytes, package, (target, preview), "default")?;
+    if enable {
+        let stamp = result["stamp"].as_str().ok_or(CORRUPT)?;
+        let mut current = prefs(home)?;
+        current.insert(name.into(), stamp.into());
+        save_prefs(home, &current)?;
+    }
+    Ok(())
+}
+
+fn publish_zip(
+    home: &Path,
+    bundled: &Path,
+    bytes: &[u8],
+    mut package: Package<'_>,
+    (target, preview): (Target, Value),
+    source: &str,
+) -> Result<Value, String> {
+    let signed = source == "optional";
     let name = preview["name"].as_str().unwrap();
     let _lock = target.area.lock()?;
     let stage = target.area.stage(name, &package.layout)?;
@@ -237,23 +371,19 @@ pub(crate) fn install_from(
     let result = (|| {
         fs::create_dir(&incoming).map_err(|_| IO)?;
         package.unpack(Some(&incoming))?;
-        let (current, check) = plan(home, bundled, bytes, signed, &package)?;
+        let (mut current, check) = plan(home, bundled, bytes, signed, &package)?;
         if check != preview {
             return Err(STALE.into());
         }
-        current.publish(
-            home,
-            &incoming,
-            name,
-            None,
-            if signed {
-                "optional"
-            } else if community {
-                "community"
-            } else {
-                "local"
-            },
-        )
+        if source == "default" && current.plugin.is_some() {
+            if !default_copy(&current, name)? {
+                return Err(STALE.into());
+            }
+            // No active instances during startup. publish still disables
+            // the old stamp before switching and retains the rollback copy.
+            current.enabled = false;
+        }
+        current.publish(home, &incoming, name, None, source)
     })();
     if fs::remove_dir(&stage).is_ok() {
         let _ = fs::remove_file(stage.with_extension("owner"));
@@ -298,7 +428,11 @@ pub(crate) fn rollback(
         &backup,
         name,
         receipt.backup.as_deref(),
-        &receipt.previous_source,
+        if receipt.previous_source == "default" {
+            "rollback"
+        } else {
+            &receipt.previous_source
+        },
     )
 }
 
@@ -329,6 +463,7 @@ pub(crate) fn origin(home: &Path, bundled: &Path, name: &str) -> &'static str {
         Some(r.source)
     };
     match receipt().as_deref() {
+        Some("default" | "rollback") => "default",
         Some("optional") => "optional",
         Some("community") => "community",
         _ => "local",
@@ -362,6 +497,9 @@ pub(crate) fn uninstall(
     let dest = slot.join(name);
     let receipt = area.state.join(format!("{name}.json"));
     let managed = area.receipt(name)?.is_some();
+    if target.plugin.as_ref().is_some_and(|p| p.runtime.is_some()) {
+        storage::write(&area.state.join(format!("{name}.removed")), b"1").map_err(|_| IO)?;
+    }
     fs::rename(&target.root, &dest).map_err(|_| IO)?;
     if managed && fs::rename(receipt, slot.join("receipt.json")).is_err() {
         fs::rename(&dest, &target.root).map_err(|_| CORRUPT)?;

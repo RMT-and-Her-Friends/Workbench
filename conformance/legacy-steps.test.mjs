@@ -1,6 +1,6 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {convertSteps} from '../ui/macro/legacy-steps.js'
+import {convertSteps} from '../packs/macro/legacy-steps.js'
 
 const tools=Object.entries({
   basic:['wait','random_wait','repeat_count','wait_duration','random_integer','get_current_time'],

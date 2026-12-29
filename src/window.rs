@@ -22,9 +22,70 @@ use wry::{NewWindowResponse, WebContext, WebViewBuilder, http::Response};
 const TITLE: &str = "若梦兔 AI";
 const PAGE: &str = "rmt://localhost/ui/index.html";
 const WINDOWS_PAGE: &str = "http://rmt.localhost/ui/index.html";
-const POLICY: &str = "default-src 'none'; img-src data:; script-src 'self' rmt:; style-src 'self' rmt: 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const POLICY: &str = "default-src 'none'; frame-src 'self' rmt:; img-src data:; script-src 'self' rmt:; style-src 'self' rmt: 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+// WebView2 requires matching browser arguments for windows sharing a profile.
+pub(crate) fn webview(context: &mut WebContext) -> WebViewBuilder<'_> {
+    let builder = WebViewBuilder::new_with_web_context(context);
+    #[cfg(all(windows, feature = "sandbox-e2e"))]
+    use wry::WebViewBuilderExtWindows;
+    // The fixed WebView2 runtime in Windows Sandbox ignores the usual
+    // environment override. Only the sandbox test build accepts a port.
+    #[cfg(all(windows, feature = "sandbox-e2e"))]
+    let builder = if std::env::var("USERNAME").as_deref() == Ok("WDAGUtilityAccount")
+        && let Ok(args) = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
+        && let Some(port) = args
+            .strip_prefix("--remote-debugging-port=")
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|p| *p > 0)
+    {
+        builder.with_additional_browser_args(&format!("--remote-debugging-port={port}"))
+    } else {
+        builder
+    };
+    builder
+}
+
+// The frame bootstraps from embedded, public SDK assets only. Plugin bytes are
+// sent on the activation's private port after the opaque document has loaded.
+fn frame_document(workspace: bool) -> Vec<u8> {
+    let assets = if workspace {
+        serde_json::json!({
+            "html":include_str!("../sdk/workspace.html"),
+            "css":concat!(include_str!("../ui/styles/shell.css"),"\n",include_str!("../ui/styles/source-policy.css"),"\n",include_str!("../ui/styles/sidebars.css"),"\n",include_str!("../ui/styles/widgets.css"),"\n",include_str!("../ui/styles/journal.css")),
+            "scripts":{
+        "sdk/core.js":include_str!("../sdk/core.js"),
+        "sdk/workspace.js":include_str!("../sdk/workspace.js"),
+        "sdk/entry.js":include_str!("../sdk/entry.js"),
+        "sdk/frame-api.js":include_str!("../sdk/frame-api.js"),
+        "ui/tool-definition.js":include_str!("../ui/tool-definition.js"),
+        "ui/tool-dependencies.js":include_str!("../ui/tool-dependencies.js"),
+        "ui/workbench-state.js":include_str!("../ui/workbench-state.js"),
+        "ui/contributions.js":include_str!("../ui/contributions.js"),
+        "ui/dom.js":include_str!("../ui/dom.js"),
+        "ui/controls.js":include_str!("../ui/controls.js"),
+        "ui/source-policy.js":include_str!("../ui/source-policy.js"),
+        "ui/views/sidebars.js":include_str!("../ui/views/sidebars.js"),
+        "ui/security.js":include_str!("../ui/security.js"),
+        "ui/session-view.js":include_str!("../ui/session-view.js"),
+        "ui/tools.js":include_str!("../ui/tools.js"),
+        "ui/commands.js":include_str!("../ui/commands.js")
+            }
+        }).to_string().replace('<',"\\u003c")
+    } else {
+        "null".into()
+    };
+    format!("<!doctype html><html lang=zh-CN><meta charset=utf-8><body><script type=application/json id=assets>{assets}</script><script>{}</script>",include_str!("../sdk/isolated.js")).into_bytes()
+}
 
 fn resource(ui: &Interface, path: &str) -> Response<Cow<'static, [u8]>> {
+    if matches!(path, "/sdk/isolated.html" | "/sdk/workspace.html") {
+        return Response::builder()
+            .header("Content-Type","text/html; charset=utf-8")
+            .header("Content-Security-Policy","sandbox allow-scripts allow-forms; default-src 'none'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline'; img-src data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'")
+            .header("Cache-Control","no-store")
+            .body(Cow::Owned(frame_document(path=="/sdk/workspace.html"))).unwrap();
+    }
     let mime = match path.rsplit('.').next() {
         Some("js" | "mjs") => "text/javascript; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
@@ -42,7 +103,7 @@ fn resource(ui: &Interface, path: &str) -> Response<Cow<'static, [u8]>> {
         .unwrap()
 }
 
-fn show(window: &Window) {
+pub(crate) fn show(window: &Window) {
     window.set_visible(true);
     if window.is_minimized() {
         window.set_minimized(false);
@@ -91,23 +152,24 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
     let worker_proxy = proxy.clone();
     let mut endpoint = owner.listen(proxy.clone())?;
     let (tx, rx) = mpsc::sync_channel(HOST_QUEUE);
-    let stops = crate::macros::Stops::default();
-    let inbox = host::inbox::Inbox::new(stops.clone());
+    let inbox =
+        Rc::new(host::inbox::Inbox::default().with_events(proxy.clone(), &root, ui.clone()));
+    let task_inbox = inbox.clone();
     let tx = Rc::new(tx);
     let ipc = Rc::downgrade(&tx);
     let key = rmt_workbench::token().map_err(|e| std::io::Error::other(e.code))?;
     let init = format!(
-        "if(window===top && (location.href==='{PAGE}' || location.href==='{WINDOWS_PAGE}'))Object.defineProperty(window,'rmtPost',{{value:msg=>window.ipc.postMessage('{key}'+msg)}})"
+        "if(window===top && (location.href==='{PAGE}' || location.href==='{WINDOWS_PAGE}'))Object.defineProperty(window,'rmtRecovery',{{value:{builtin}}}),Object.defineProperty(window,'rmtPost',{{value:msg=>window.ipc.postMessage('{key}'+msg)}})"
     );
     let worker = thread::Builder::new()
         .name("rmt-host".into())
-        .spawn(move || host::serve(session, stops, rx, worker_proxy, updates))?;
+        .spawn(move || host::serve(session, rx, worker_proxy, updates))?;
     let mut worker = Some((tx, worker));
     let window =
         chrome::frame(geometry.builder(events.available_monitors(), TITLE)).build(&events)?;
     let mut context = WebContext::new(Some(root.join("webview")));
     let [r, g, b, a] = BACKGROUND;
-    let builder = WebViewBuilder::new_with_web_context(&mut context)
+    let builder = webview(&mut context)
         .with_background_color((r, g, b, a))
         .with_custom_protocol("rmt".into(), move |_, request| {
             resource(&assets.lock().unwrap(), request.uri().path())
@@ -121,6 +183,11 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
             let Some(message) = body.strip_prefix(&key) else {
                 return;
             };
+            #[cfg(windows)]
+            if let Some(raw) = message.strip_prefix("surface:") {
+                let _ = ipc_proxy.send_event(host::Event::Surface(raw.into()));
+                return;
+            }
             #[cfg(windows)]
             if let Some(raw) = message.strip_prefix("window:tasks:") {
                 if let Some(status) = crate::tray::Status::parse(raw) {
@@ -148,20 +215,6 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
     #[cfg(windows)]
     let builder = {
         use wry::WebViewBuilderExtWindows;
-        // The fixed WebView2 runtime in Windows Sandbox ignores the usual
-        // environment override. Only the sandbox test build accepts a port.
-        #[cfg(feature = "sandbox-e2e")]
-        let builder = if std::env::var("USERNAME").as_deref() == Ok("WDAGUtilityAccount")
-            && let Ok(args) = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
-            && let Some(port) = args
-                .strip_prefix("--remote-debugging-port=")
-                .and_then(|v| v.parse::<u16>().ok())
-                .filter(|p| *p > 0)
-        {
-            builder.with_additional_browser_args(&format!("--remote-debugging-port={port}"))
-        } else {
-            builder
-        };
         builder.with_browser_accelerator_keys(false)
     };
     #[cfg(target_os = "linux")]
@@ -177,9 +230,23 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
     let mut maximized = None;
     let mut closing = None;
     let timeout = Duration::from_millis(CLOSE_TIMEOUT_MS as u64);
-    events.run(move |event, _, flow| {
-        *flow = ControlFlow::Wait;
+    #[cfg(windows)]
+    let mut overlays = crate::overlay::Overlays::default();
+    #[cfg(windows)]
+    let mut task_windows = crate::overlay::TaskWindows::default();
+    let mut review: Option<crate::review::Pending> = None;
+    let mut review_serial = 0_u64;
+    events.run(move |event, _target, flow| {
+        if let Some(active)=&review && matches!(&event, Event::WindowEvent{window_id,event:WindowEvent::CloseRequested,..} if *window_id==active.window.id()){
+            let _=proxy.send_event(host::Event::Reviewed(active.id,false));
+            return;
+        }
         let _keep_alive = (&window, &context, &lease);
+        // A display surface must never close, resize or persist geometry for the main window.
+        if matches!(&event,Event::WindowEvent{window_id,..} if *window_id!=window.id()) {
+            return;
+        }
+        *flow = ControlFlow::Wait;
         let sync_frame = matches!(
             &event,
             Event::WindowEvent {
@@ -188,6 +255,21 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
             } | Event::UserEvent(host::Event::Window(_))
         );
         match event {
+            Event::UserEvent(host::Event::Review(raw,plan))=>{
+                if review.is_none() && closing.is_none(){
+                    review_serial+=1;
+                    if let Some(mut pending)=crate::review::Pending::open(_target,&proxy,review_serial,plan,&mut context){
+                        pending.raw=raw;
+                        review=Some(pending);
+                    }else{let _=proxy.send_event(host::Event::Reply(host::failure(&raw,"reviewUnavailable")));}
+                }else{let _=proxy.send_event(host::Event::Reply(host::failure(&raw,"stateBusy")));}
+            }
+            Event::UserEvent(host::Event::Reviewed(id,approved))=>{
+                if review.as_ref().is_some_and(|v|v.id==id) && let Some(pending)=review.take()
+                    && let Some((tx,_))=&worker && let Some(reply)=task_inbox.reviewed(tx,&pending.raw,approved&&Instant::now()<pending.deadline){
+                    let _=proxy.send_event(host::Event::Reply(reply));
+                }
+            }
             Event::UserEvent(host::Event::CheckInterface) if closing.is_none() => {
                 let mut active = ui.lock().unwrap();
                 if !active.confirmed {
@@ -274,6 +356,24 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
                 event: WindowEvent::Moved(_) | WindowEvent::Resized(_),
                 ..
             } => geometry.update(&window),
+            #[cfg(windows)]
+            Event::UserEvent(host::Event::Surface(raw)) => {
+                if !task_windows.configure(&raw) {
+                    overlays.update(&raw, _target, &mut context, &proxy, &window, &view)
+                }
+            }
+            #[cfg(windows)]
+            Event::UserEvent(host::Event::TaskWindows(list)) => {
+                task_windows.sync(list, _target, &mut context, &proxy);
+            }
+            #[cfg(windows)]
+            Event::UserEvent(host::Event::SurfaceMessage(key, raw)) => {
+                if !task_windows.message(&key, &raw, &window, &view, &task_inbox) {
+                    overlays.message(&key, &raw, &window, &view)
+                }
+            }
+            Event::UserEvent(host::Event::ServiceTask(report)) => task_inbox.service_task(report),
+            Event::UserEvent(host::Event::PluginTask(report)) => task_inbox.plugin_task(report),
             Event::UserEvent(host::Event::Reply(reply)) => {
                 if view
                     .evaluate_script(&format!("window.rmtReceive({reply})"))
@@ -308,6 +408,21 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
         }
         if let Some(deadline) = closing {
             *flow = ControlFlow::WaitUntil(deadline);
+        }
+        #[cfg(windows)]
+        if let Some(next) = overlays
+            .tick(&window)
+            .into_iter()
+            .chain(task_windows.tick(&window, &task_inbox))
+            .min()
+        {
+            *flow = ControlFlow::WaitUntil(closing.map_or(next, |deadline| deadline.min(next)));
+        }
+        if let Some(pending)=&review{
+            if Instant::now()>=pending.deadline{let _=proxy.send_event(host::Event::Reviewed(pending.id,false));}
+            else if !matches!(*flow,ControlFlow::WaitUntil(t) if t<=pending.deadline){
+                *flow=ControlFlow::WaitUntil(pending.deadline);
+            }
         }
         if sync_frame && maximized != Some(window.is_maximized()) {
             let state = window.is_maximized();

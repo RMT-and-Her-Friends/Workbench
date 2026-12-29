@@ -258,7 +258,7 @@ async function checkImport(){
 try{
   await mkdir(path.dirname(library))
   await writeFile(library,JSON.stringify({version:1,items:[item]}))
-  await cp(path.join(root,'examples','file-events'),path.join(home,'plugins','file-events'),{recursive:true})
+  await cp(path.join(root,'packs','examples','file-events'),path.join(home,'plugins','file-events'),{recursive:true})
   await start()
   await checkEvents()
   assert.ok(await app.close())

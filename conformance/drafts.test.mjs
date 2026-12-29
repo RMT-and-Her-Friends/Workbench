@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {randomUUID as uuid} from 'node:crypto'
-import {draftBook} from '../ui/ai/drafts.js'
+import {draftBook} from '../packs/chat/drafts.js'
 import {finishWrites} from '../ui/workbench-state.js'
 
 function profile() {

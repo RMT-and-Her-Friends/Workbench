@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {replacementRows} from '../ui/macro/replace-fields.js'
-import {replacementChange,prepareReplacement} from '../ui/macro/replace-change.js'
-import {stepHistory} from '../ui/macro/history.js'
+import {replacementRows} from '../packs/macro/replace-fields.js'
+import {replacementChange,prepareReplacement} from '../packs/macro/replace-change.js'
+import {stepHistory} from '../packs/macro/history.js'
 
 function fixture(){
   const items=['甲','乙'].map(id=>({kind:'macro',id,name:id,steps:[

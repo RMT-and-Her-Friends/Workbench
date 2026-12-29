@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {replacementRows,replacedText} from '../ui/macro/replace-fields.js'
+import {replacementRows,replacedText} from '../packs/macro/replace-fields.js'
 
 const macro=(...steps)=>({kind:'macro',steps})
 const comment=note=>({kind:'comment',note})

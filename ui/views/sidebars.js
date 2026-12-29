@@ -2,31 +2,34 @@
 const buttonFor=name=>document.querySelector('[data-role="'+name+'"]')
 const controlled=button=>document.getElementById(button.getAttribute('aria-controls'))
 function preference(key){
-  try{return localStorage.getItem('sidebar.'+key)!=='closed'}catch{return true}
+  try{return (globalThis.workspaceStorage??localStorage).getItem('sidebar.'+key)!=='closed'}catch{return true}
 }
 function remember(key,open){
-  try{localStorage.setItem('sidebar.'+key,open?'open':'closed')}catch{}
+  try{(globalThis.workspaceStorage??localStorage).setItem('sidebar.'+key,open?'open':'closed')}catch{}
 }
 function setGroup(button,open){
   controlled(button).hidden=!open
   button.ariaExpanded=String(open)
 }
-for(const button of document.querySelectorAll('.nav-heading [aria-controls]')){
-  setGroup(button,preference(button.dataset.role))
-  button.onclick=()=>{
-    const open=controlled(button).hidden
-    setGroup(button,open)
-    remember(button.dataset.role,open)
+function initGroups(){
+  for(const button of document.querySelectorAll('.nav-heading [aria-controls]')){
+    if(button.onclick)continue
+    setGroup(button,preference(button.dataset.role))
+    button.onclick=()=>{
+      const open=controlled(button).hidden
+      setGroup(button,open)
+      remember(button.dataset.role,open)
+    }
   }
 }
 export function revealGroup(name){
   const button=buttonFor(name)
-  if(controlled(button).hidden)button.click()
+  if(button&&controlled(button).hidden)button.click()
 }
 
 const toggle=buttonFor('right-sidebar-toggle')
 export const side=controlled(toggle)
-const tabs=[...side.querySelectorAll('.side-tabs button')]
+let tabs=[]
 const narrow=matchMedia('(max-width: 1040px)')
 let context
 export function selectPanel(id){
@@ -65,7 +68,18 @@ export function dismissOverlay(){
   return true
 }
 export const insideSide=target=>side.contains(target)||toggle.contains(target)
-for(const tab of tabs)tab.onclick=()=>selectPanel(controlled(tab).id)
+export function refreshLayout(){
+  initGroups()
+  const previous=tabs.find(tab=>tab.isConnected&&tab.ariaPressed==='true')
+  tabs=[...side.querySelectorAll('.side-tabs button')]
+  for(const tab of tabs){
+    tab.onclick=()=>selectPanel(controlled(tab).id)
+    tab.hidden=tab.hasAttribute('data-unavailable')||!!tab.dataset.sideFor&&tab.dataset.sideFor!==context
+  }
+  const preferred=tabs.find(tab=>!tab.hidden&&tab.dataset.sideFor===context)
+  selectPanel(controlled(preferred||previous||tabs.find(tab=>!tab.hidden)).id)
+  buttonFor('home-install').hidden=!!document.querySelector('.dock [data-contribution]')
+}
 toggle.onclick=()=>openSide(side.hidden)
 // On small windows the panel covers the editor and composer. Keep Tab within
 // visible controls, but let shortcuts and deliberate clicks leave the panel.
@@ -88,5 +102,6 @@ document.addEventListener('pointerdown',e=>{
   if(!insideSide(e.target))dismissOverlay()
 })
 narrow.onchange=()=>openSide(!narrow.matches&&preference('right'))
-sideContext('chat')
+context='home'
+refreshLayout()
 openSide(!narrow.matches&&preference('right'))

@@ -426,6 +426,7 @@ impl Process {
 }
 
 struct Child {
+    tasks: Option<super::tasks::Pipe>,
     transport: TokioChildProcess,
     pending: PendingCalls,
     log: Arc<SessionLog>,
@@ -442,8 +443,10 @@ impl ManagedChild {
         process: Process,
         log: Arc<SessionLog>,
         pending: PendingCalls,
+        tasks: Option<super::tasks::Pipe>,
     ) -> Self {
         Self(Some(Child {
+            tasks,
             transport,
             pending,
             log,
@@ -479,6 +482,7 @@ impl Transport<RoleClient> for ManagedChild {
                     Some(message) => {
                         child.pending.received(message);
                         child.log.observe(message);
+                        if let Some(tasks) = &child.tasks { tasks.observe(message); }
                     }
                     None => child.log.event("warn", "MCP 服务连接断开"),
                 }
@@ -489,6 +493,7 @@ impl Transport<RoleClient> for ManagedChild {
 
     async fn close(&mut self) -> std::io::Result<()> {
         if let Some(child) = &mut self.0 {
+            child.tasks.take();
             child.transport.graceful_shutdown().await.inspect_err(|_| {
                 child.log.event("warn", "MCP 服务未能正常退出");
             })?;
@@ -505,6 +510,7 @@ impl Drop for ManagedChild {
         // A cancelled handshake or failed close skips normal shutdown. Await
         // the process tree even here, and fail closed if exit can't be proven.
         if let Some(mut child) = self.0.take() {
+            child.tasks.take();
             tokio::spawn(async move {
                 if *child.process.retired.borrow() {
                     // Even a service interrupted during initialize may have

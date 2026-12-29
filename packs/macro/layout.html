@@ -1,0 +1,126 @@
+<template data-view="top-status">
+    <button data-role="macro-pause" data-icon="clock" title="暂停全部触发器，当前宏继续运行" hidden>暂停触发</button>
+    <button data-role="macro-resume" data-icon="play" title="触发器已暂停，点击恢复" hidden>恢复触发</button>
+    <button data-role="macro-live" data-icon="macro" hidden>宏运行中</button>
+</template>
+<template data-view="top-actions">
+    <button data-role="macro-stop-all" data-icon="stop" title="停止所有正在运行的宏，保留触发器" hidden>停止全部宏</button>
+</template>
+<template data-view="navigation-actions">
+    <button data-role="macro-new" data-icon="macro" disabled>新建宏</button>
+    <button data-role="macro-launcher" data-icon="layers" title="快捷启动 (Ctrl+Shift+L)" disabled>快捷启动<kbd>Ctrl Shift L</kbd></button>
+</template>
+<template data-view="libraries">
+      <div id="macro-library" class="nav-group">
+        <div class="nav-heading">
+          <button data-role="macro-library-toggle" data-icon="down" aria-expanded="true" aria-controls="macro-tree">宏库</button>
+          <button data-role="macro-versions" data-icon="clock" title="历史版本与回收站" aria-label="历史版本与回收站" disabled></button>
+          <button data-role="macro-export-all" data-icon="upload" title="导出整个宏库" aria-label="导出整个宏库" disabled></button>
+          <button data-role="macro-import" data-icon="download" title="导入宏包、自定义动作或旧版配置" aria-label="导入宏包、自定义动作或旧版配置" disabled></button>
+          <button data-role="macro-folder" data-icon="folder-plus" title="新建文件夹" aria-label="新建文件夹" disabled></button>
+        </div>
+        <div id="macro-tree" class="ml-tree"></div>
+      </div>
+</template>
+<template data-view="welcome">
+      <section class="home-automation" aria-label="本地自动化">
+        <div>
+          <strong>本地自动化</strong>
+          <p>无需配置模型，即可录制操作、编排步骤和运行宏。</p>
+        </div>
+        <div class="home-actions">
+          <button data-role="home-macro-new" data-icon="macro" class="primary" disabled>新建宏</button>
+          <button data-role="home-example" title="创建计算 23 × 37 的示例宏，点击运行后查看结果" disabled>创建示例宏</button>
+          <button data-role="home-launcher" data-icon="layers" aria-controls="macro-launcher" hidden>快捷启动</button>
+        </div>
+      </section>
+</template>
+<template data-view="workspace">
+  <section id="macro-workspace" aria-label="宏编辑器" tabindex="-1">
+    <div class="mc-toolbar">
+      <div class="mc-title"></div>
+      <div class="mc-history">
+        <button data-role="macro-undo" data-icon="undo" title="撤销 (Ctrl+Z)" aria-label="撤销" disabled></button>
+        <button data-role="macro-redo" data-icon="redo" title="重做 (Ctrl+Y)" aria-label="重做" disabled></button>
+      </div>
+      <button data-role="macro-triggers" data-icon="clock" hidden>触发器</button>
+      <button data-role="macro-save" data-icon="check">已保存</button>
+      <button data-role="macro-assist" aria-haspopup="dialog" title="生成草稿、修改选区或分析宏" hidden>AI 辅助</button>
+      <button data-role="macro-timeline" data-icon="clock" aria-haspopup="dialog" title="查看时间轴并调整间隔和轨迹" hidden>时间轴</button>
+      <button data-role="macro-record" aria-haspopup="dialog" title="录制窗口操作" hidden>录制</button>
+      <button data-role="macro-debug" data-icon="debug" title="调试会实际执行动作。点击步骤左侧圆点设置断点，没有断点时从第一步暂停。" hidden>调试</button>
+      <button data-role="macro-run" data-icon="play" class="primary">运行</button>
+      <button data-role="macro-run-pause" data-icon="pause" title="只暂停本次运行。正在执行的工具将先完成当前调用，最长运行时间继续计时。" hidden>暂停</button>
+      <button data-role="macro-run-resume" data-icon="play" class="primary" title="继续本次运行或撤回暂停请求" hidden>继续</button>
+      <button data-role="macro-debug-pause" data-icon="pause" title="在下一步执行前暂停" hidden>暂停</button>
+      <button data-role="macro-debug-continue" data-icon="play" class="primary" title="继续运行到下一个断点或结束" hidden>继续</button>
+      <button data-role="macro-debug-step" data-icon="step" title="执行当前步骤，遇到调用宏时进入子宏" hidden>单步</button>
+      <button data-role="macro-debug-over" data-icon="branch" title="单步跳过子宏，在下一步或子宏内的断点暂停" hidden>单步跳过</button>
+      <button data-role="macro-stop" data-icon="stop" class="danger" hidden>停止</button>
+    </div>
+    <div class="mc-find" role="search" aria-label="查找当前宏的步骤" hidden>
+      <div data-icon="search">
+        <input data-role="step-find" type="text" role="searchbox" placeholder="查找步骤、变量或备注" aria-label="查找步骤" autocomplete="off" spellcheck="false">
+        <span data-role="step-find-count" role="status"></span>
+        <button data-role="step-find-prev" data-icon="up" title="上一个 (Shift+Enter)" aria-label="上一个" disabled></button>
+        <button data-role="step-find-next" data-icon="down" title="下一个 (Enter)" aria-label="下一个" disabled></button>
+        <button data-role="step-find-close" data-icon="close" title="关闭 (Esc)" aria-label="关闭查找"></button>
+      </div>
+    </div>
+    <div class="mc-canvas">
+      <div data-role="macro-debug-stack" hidden></div>
+      <div class="mc-steps"></div>
+    </div>
+    <section class="mc-console" aria-label="运行记录">
+      <div class="mc-prompt"></div>
+      <button data-role="macro-status" data-state="idle" aria-expanded="false"></button>
+      <div class="mc-log" hidden></div>
+    </section>
+  </section>
+</template>
+<template data-view="side-actions">
+      <button data-role="macro-actions-tab" data-side-for="macro" aria-controls="ms-actions">动作库</button>
+      <button data-role="macro-vars-tab" data-side-for="macro" aria-controls="ms-vars">变量</button>
+</template>
+<template data-view="side-end">
+      <button data-role="library-find-tab" data-icon="search" aria-controls="ms-library-find" title="搜索宏库 (Ctrl+Shift+F)" aria-label="搜索宏库" aria-keyshortcuts="Control+Shift+F"></button>
+</template>
+<template data-view="side-views">
+    <div id="ms-actions" class="side-catalog" hidden>
+      <label class="side-search" data-icon="search">
+        <input type="search" data-role="macro-search" placeholder="搜索动作、文件夹或工具名" aria-label="搜索动作、文件夹或工具名" autocomplete="off">
+      </label>
+      <div class="ms-filters" role="group" aria-label="筛选动作">
+        <button data-role="macro-filter-all" aria-pressed="true">全部</button>
+        <button data-role="macro-filter-favorites" data-icon="star" aria-pressed="false">收藏</button>
+        <button data-role="macro-filter-recent" data-icon="clock" aria-pressed="false">最近使用</button>
+      </div>
+      <div class="ms-target" hidden><span></span><button data-icon="close" title="取消添加到分支" aria-label="取消添加到分支"></button></div>
+      <div class="ms-results side-results"></div>
+    </div>
+    <div id="ms-vars" hidden></div>
+    <section id="ms-library-find" class="side-catalog" aria-label="搜索宏库" hidden>
+      <div class="ml-search-head">
+        <strong>搜索宏库</strong>
+        <button data-role="library-find-close" data-icon="close" title="关闭搜索 (Esc)" aria-label="关闭搜索"></button>
+      </div>
+      <label class="side-search" data-icon="search">
+        <input type="search" data-role="library-find" placeholder="宏、文件夹、步骤、变量或备注" aria-label="搜索宏、文件夹、步骤、变量或备注" autocomplete="off" spellcheck="false">
+      </label>
+      <div data-role="library-count" role="status"></div>
+      <div class="side-results" data-role="library-results"></div>
+    </section>
+</template>
+<template data-view="utilities">
+  <dialog id="macro-pop" aria-labelledby="mc-heading"></dialog>
+</template>
+<template data-view="files">
+  <input type="file" hidden accept=".json,.rmt,.toml,.ini" data-role="macro-bundle">
+</template>
+
+<template data-view="plugin-actions">
+      <div class="plugin-title plugin-actions">
+        更新插件前后检查已有宏
+        <button data-role="macro-check-tools" disabled>核对宏工具</button>
+      </div>
+</template>

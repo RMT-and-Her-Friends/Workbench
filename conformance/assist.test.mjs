@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {reviewContext,planReview,automaticCaller} from '../ui/macro/assist-plan.js'
-import {validateArgs} from '../ui/macro/fields.js'
-import {stepHistory} from '../ui/macro/history.js'
+import {reviewContext,planReview,automaticCaller} from '../packs/macro/assist-plan.js'
+import {validateArgs} from '../packs/macro/fields.js'
+import {stepHistory} from '../packs/macro/history.js'
 
 const tool={plugin:'ext',server:'a',rawName:'wait',title:'等待',macro:{macro:true},definition:'trusted',
   parameters:{properties:{ms:{type:'integer',minimum:0},text:{type:'string'}},required:['ms']}}

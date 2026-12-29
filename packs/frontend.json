@@ -1,0 +1,25 @@
+{
+  "rmt-task-center": [
+    "plugin.json",
+    "main.js",
+    "style.css"
+  ],
+  "rmt-island": [
+    "plugin.json",
+    "main.js",
+    "style.css",
+    "window.html"
+  ],
+  "rmt-chat": [
+    "layout.html",
+    "main.js",
+    "plugin.json",
+    "style.css"
+  ],
+  "rmt-macro": [
+    "layout.html",
+    "main.js",
+    "plugin.json",
+    "style.css"
+  ]
+}

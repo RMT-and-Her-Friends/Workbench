@@ -19,9 +19,9 @@ from local_signing import read_key, save_key
 def test(parent):
     checkout = parent / "source"
     checkout.mkdir()
-    for name in ("Cargo.toml", "Cargo.lock", "README.md", "本地打包.cmd", "package.json"):
+    for name in ("Cargo.toml", "Cargo.lock", "build.rs", "README.md", "本地打包.cmd", "package.json"):
         shutil.copyfile(root / name, checkout / name)
-    for name in ("tools", "src", "conformance", "ui", "examples", "packs", "docs", "optional"):
+    for name in ("tools", "src", "conformance", "ui", "packs", "docs", "sdk"):
         shutil.copytree(root / name, checkout / name,
                         ignore=shutil.ignore_patterns("__pycache__", "*.pem", "*.key", "*.dpapi", ".git"))
     key = Ed25519PrivateKey.generate()

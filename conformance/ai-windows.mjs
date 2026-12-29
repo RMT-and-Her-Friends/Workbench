@@ -96,6 +96,7 @@ const server = createServer(async (req, res) => {
       res.end(JSON.stringify({ error: { message: privateDetail, type: 'authentication_error' } }))
       return
     }
+    if(completions===3&&process.argv.includes('--reconnect'))await retryGate.promise
     stream(res, step)
   } catch (error) {
     serverError ??= error
@@ -104,26 +105,27 @@ const server = createServer(async (req, res) => {
   }
 })
 
+const retryGate=Promise.withResolvers()
 const shots = path.join(root, 'dist', 'screenshots')
 const home = await mkdtemp(path.join(os.tmpdir(), 'rmt-ai-e2e-'))
-let app
+let app,chat
 const selector = role => '[data-role="' + role + '"]'
 const visible = role => `[...document.querySelectorAll('${selector(role)}')].filter(el => el.getClientRects().length)`
 const controls = role => `${visible(role)}.find(el => !el.disabled)`
 const field = role => `document.querySelector('${selector(role)}')`
-const wait = (label, expression) => app.main.wait(expression, { label })
-const fill = (role, value) => setValue(app.main, selector(role), value)
+const wait = (label, expression) => chat.wait(expression, { label })
+const fill = (role, value) => setValue(chat, selector(role), value)
 async function click(role) {
   const find = controls(role)
   await wait(role + ' ready', `!!${find}`)
-  await app.main.eval(`${find}.click(); true`)
+  await chat.eval(`${find}.click(); true`)
 }
 async function selectModel(id) {
   await click('model-picker')
   const name = JSON.stringify(id)
   const choice = `${visible('model-choice')}.find(el => !el.disabled && el.textContent.includes(${name}))`
   await wait('model choice ' + id, `!!${choice}`)
-  await app.main.eval(`${choice}.click(); true`)
+  await chat.eval(`${choice}.click(); true`)
   await wait('selected model ' + id, `${field('model-picker')}.textContent.includes(${name})`)
 }
 async function shot(name) {
@@ -135,6 +137,7 @@ async function shot(name) {
 async function start(port) {
   assert.equal((await getTargets(port)).length, 0, 'debug port is occupied')
   app = await launch({ home, port })
+  chat = await app.main.workspace('rmt-chat')
   assert.equal(app.child.exitCode, null)
   await wait('empty conversation ready', `!!${field('composer')} && !${visible('message')}.length`)
 }
@@ -179,7 +182,7 @@ async function done() {
 async function selectChat(label) {
   const item = `${visible('chat-item')}.find(el => el.textContent.includes(${JSON.stringify(label)}))`
   await wait('chat listed ' + label, `!!${item}`)
-  await app.main.eval(`${item}.click(); true`)
+  await chat.eval(`${item}.click(); true`)
   await wait('chat loaded ' + label, `${users}[0]?.includes(${JSON.stringify(label)})`)
 }
 async function deleteChat() {
@@ -199,7 +202,7 @@ try {
   await click('send')
   await wait('unconfigured send opens settings', `!!${controls('base')}`)
   // Reopen before the queued close event runs. It must not clear the new key.
-  assert.equal(await app.main.eval(`new Promise(resolve=>{
+  assert.equal(await chat.eval(`new Promise(resolve=>{
     const dialog=document.querySelector('#settings[open]')
     dialog.addEventListener('close',()=>queueMicrotask(()=>resolve(dialog.open && ${field('key')}.value==='new-test-input')),{once:true})
     dialog.querySelector('footer [data-dismiss]').click()
@@ -207,14 +210,14 @@ try {
     ${field('key')}.value='new-test-input'
     ${field('key')}.dispatchEvent(new Event('input'))
   })`),true)
-  await app.main.eval(`new Promise(resolve=>{
+  await chat.eval(`new Promise(resolve=>{
     const dialog=document.querySelector('#settings[open]')
     dialog.addEventListener('close',()=>resolve(true),{once:true})
     dialog.querySelector('footer [data-dismiss]').click()
   })`)
   await wait('cancel returns to draft', `!${visible('save-settings')}.length`)
-  assert.equal(await app.main.eval(`${field('composer')}.value`), first)
-  assert.equal(await app.main.eval(`${visible('message')}.length`), 0, 'unconfigured draft must not become a message')
+  assert.equal(await chat.eval(`${field('composer')}.value`), first)
+  assert.equal(await chat.eval(`${visible('message')}.length`), 0, 'unconfigured draft must not become a message')
   assert.equal(completions, 0, 'unconfigured send must not start a completion')
   await fill('composer', '')
   console.log('PASS unconfigured send opens settings and cancelling retains the unsent draft')
@@ -237,8 +240,8 @@ try {
   await submit(first)
   await reply('去掉重复项')
   console.log('PASS model switching retains the credential for the original model')
-  assert.ok(await app.main.eval(`!!${controls('stop')}`), 'partial text must render during streaming')
-  const sidebar = await app.main.eval(`import('./protocol.js').then(({request})=>request('ai.history'))`)
+  assert.ok(await chat.eval(`!!${controls('stop')}`), 'partial text must render during streaming')
+  const sidebar = await chat.eval(`import('./protocol.js').then(({request})=>request('ai.history'))`)
   assert.equal(sidebar.chats.length, 1)
   assert.ok(!('messages' in sidebar.chats[0]), 'the sidebar must not transfer the full conversation')
   finishFirst()
@@ -249,32 +252,43 @@ try {
 
   await submit(follow)
   await reply(interrupted)
-  // Lose the stop acknowledgement once. The UI must keep the job visible
-  // and allow another stop even if the provider already disconnected.
-  await app.main.eval(`import('./protocol.js').then(async ({request}) => {
-    await request('ai.macroEditor')
-    const receive=window.rmtReceive
-    window.rmtReceive=msg=>{
-      if(msg.id && msg.value===null){
-        window.rmtReceive=receive
-        return receive({...msg,error:{code:'stateBusy'}})
-      }
-      receive(msg)
+  // Fail one stop before dispatch. A real stop can independently settle via the service event.
+  await chat.eval(`import('./protocol.js').then(async ({request}) => {
+    await request('ai.history')
+    const {services}=(await import('https://modules.invalid/sdk/workspace.js')).contextFor()
+    const call=services.call
+    services.call=async(...args)=>{
+      if(args[2]!=='stop')return call(...args)
+      services.call=call
+      throw Object.assign(Error('stateBusy'),{code:'stateBusy'})
     }
     ${field('stop')}.click()
     return true
   })`)
   await wait('failed acknowledgement keeps stop available',
     `!!${controls('stop')} && document.querySelector('.toast').textContent.includes('未能确认停止')`)
-  assert.ok(!await app.main.eval(`${assistant}.textContent.includes('已停止生成')`))
+  assert.ok(!await chat.eval(`${assistant}.textContent.includes('已停止生成')`))
   await click('stop')
   await wait('stopped status', `${lastStatus}?.includes('已停止')`)
   await until('stopping closes the provider stream', () => cancelled)
   await submit()
+  if(process.argv.includes('--reconnect')){
+    const snapshot=()=>app.main.eval("import('./protocol.js').then(async m=>(await m.request('tasks.snapshot',{})).active.map(t=>t.id))")
+    const before=await snapshot()
+    assert.equal(before.length,1)
+    await app.main.eval("window.priorPage=true;setTimeout(()=>location.reload(),10);true")
+    await app.main.wait("!window.priorPage&&document.documentElement.dataset.ready==='true'")
+    chat=await app.main.workspace('rmt-chat')
+    await click('chat-item')
+    await wait('retry still generating',visible('stop')+'.length===1')
+    assert.deepEqual(await snapshot(),before)
+    retryGate.resolve()
+    console.log('PASS retry keeps its running ID and reconnects without another model request')
+  }
   await reply('第一次出现的位置')
   await done()
-  assert.equal(await app.main.eval(`${users}.length`), 2, 'retry must not duplicate the user turn')
-  assert.ok(!await app.main.eval(`${visible('message')}.some(el => el.textContent.includes(${JSON.stringify(interrupted)}))`))
+  assert.equal(await chat.eval(`${users}.length`), 2, 'retry must not duplicate the user turn')
+  assert.ok(!await chat.eval(`${visible('message')}.some(el => el.textContent.includes(${JSON.stringify(interrupted)}))`))
   console.log('PASS visible Chinese stream, Markdown, context, cancellation and clean retry')
 
   await click('new-chat')
@@ -282,12 +296,12 @@ try {
   await submit(second)
   await done()
   await wait('sanitized provider error', `/密钥|拒绝访问|401/.test(${lastStatus})`)
-  assert.ok(!await app.main.eval(`document.body.textContent.includes(${JSON.stringify(privateDetail)})`),
+  assert.ok(!await chat.eval(`document.body.textContent.includes(${JSON.stringify(privateDetail)})`),
     'the raw provider response must not be shown')
   await submit()
   await reply(checklist)
   await done()
-  assert.equal(await app.main.eval(`${users}.length`), 1)
+  assert.equal(await chat.eval(`${users}.length`), 1)
   console.log('PASS isolated new chat, sanitized HTTP failure and retry')
   await submit(shorten)
   await reply('截断的片段')
@@ -300,10 +314,10 @@ try {
   await submit()
   await reply(checklist)
   await done()
-  assert.equal(await app.main.eval(`${users}.length`), 3)
+  assert.equal(await chat.eval(`${users}.length`), 3)
   console.log('PASS truncated and filtered answers stay out of follow-up and retry context')
 
-  if (!await app.main.eval(`!!${controls('search')}`)) await click('sidebar-toggle')
+  if (!await chat.eval(`!!${controls('search')}`)) await click('sidebar-toggle')
   await wait('two conversations', `${visible('chat-item')}.length === 2`)
   await fill('search', '去重')
   await wait('matching conversation only', `${visible('chat-item')}.length === 1 && ${visible('chat-item')}[0].textContent.includes('去重')`)
@@ -319,7 +333,7 @@ try {
   console.log('PASS conversation search, switching, deletion and no plaintext key in JSON')
 
   await start(9372)
-  if (!await app.main.eval(`!!${controls('search')}`)) await click('sidebar-toggle')
+  if (!await chat.eval(`!!${controls('search')}`)) await click('sidebar-toggle')
   await wait('deleted conversation stays deleted', `${visible('chat-item')}.length === 1`)
   await fill('search', '第一次出现的位置')
   await wait('search unread message body on disk', `${visible('chat-item')}.length === 1 && ${visible('chat-item')}[0].textContent.includes('去重')`)
@@ -333,16 +347,16 @@ try {
   // the second save, restore the prior file and check the close-time retry.
   const dir=path.join(home,'ai','chats')
   const chatFile=path.join(dir,(await readdir(dir)).find(name=>name.endsWith('.json')))
-  await app.main.eval(`import('./protocol.js').then(async ({request}) => {
-    await request('ai.macroEditor')
-    const receive=window.rmtReceive
-    window.rmtReceive=msg=>{
-      if (!msg.id || typeof msg.value?.revision !== 'string') return receive(msg)
-      if (window.releaseSave) throw new Error('overlapping saves for one chat')
-      window.releaseSave=()=>{
-        window.rmtReceive=receive
-        receive(msg)
-      }
+  await chat.eval(`import('./protocol.js').then(async ({request}) => {
+    await request('ai.history')
+    const {services}=(await import('https://modules.invalid/sdk/workspace.js')).contextFor()
+    const call=services.call
+    services.call=async(...args)=>{
+      const result=await call(...args)
+      if(args[2]!=='put')return result
+      if(window.releaseSave)throw Error('overlapping saves for one chat')
+      await new Promise(resolve=>{window.releaseSave=()=>{services.call=call;resolve()}})
+      return result
     }
     for(const title of ['earlier','latest']){
       ${field('rename')}.click()
@@ -356,7 +370,7 @@ try {
   // Keep the original bytes, including the host revision. The second write
   // must fail if its predecessor disappears, then succeed on close after restore.
   await rename(chatFile,chatFile+'.held')
-  await app.main.eval('window.releaseSave();true')
+  await chat.eval('window.releaseSave();true')
   await wait('missing revision blocked write','document.querySelector(".toast")?.textContent.includes("更改或删除")')
   await rename(chatFile+'.held',chatFile)
   await close()
@@ -368,7 +382,7 @@ try {
   console.log('PASS clean restart restores settings, credential and exact conversation context')
 } catch (error) {
   if (app && !app.main.closed) {
-    const roles = await app.main.eval(`[...document.querySelectorAll('[data-role]')].filter(el => el.getClientRects().length).map(el => el.dataset.role)`).catch(() => [])
+    const roles = await chat.eval(`[...document.querySelectorAll('[data-role]')].filter(el => el.getClientRects().length).map(el => el.dataset.role)`).catch(() => [])
     console.error('Visible controls:', roles)
   }
   throw serverError ?? error

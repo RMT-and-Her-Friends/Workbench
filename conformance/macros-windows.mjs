@@ -25,7 +25,8 @@ const expression='(23 + 8) * 17'
 const text='若梦兔42'
 const data=async file=>JSON.parse(await readFile(file,'utf8'))
 const put=(file,value)=>writeFile(file,JSON.stringify(value,null,2))
-let app,fixture,ready=false
+let app,page,fixture,ready=false
+const editorOnly=process.argv.includes('--editor-only')
 const signals=[]
 
 function tool(server,rawName,title,args,saveAs='') {
@@ -92,12 +93,12 @@ async function receiver() {
   assert.ok(ready)
 }
 
-const ui=expr=>app.main.eval(expr)
+const ui=expr=>page.eval(expr)
 const role=name=>'[data-role="'+name+'"]'
 const el=selector=>'document.querySelector('+JSON.stringify(selector)+')'
 const visible=selector=>'[...document.querySelectorAll('+JSON.stringify(selector)+')].find(e=>!e.disabled&&!e.closest("[inert]")&&e.getClientRects().length)'
 async function click(name,selector=role(name)) {
-  await app.main.wait('!!'+visible(selector),{label:name})
+  await page.wait('!!'+visible(selector),{label:name})
   await ui(visible(selector)+'.click(); true')
 }
 async function shot(name) {
@@ -109,32 +110,31 @@ async function shot(name) {
 async function start() {
   assert.equal((await getTargets(port)).length,0)
   app=await launch({home,port})
+  page=await app.main.workspace('rmt-chat')
   assert.equal(await ui(el(role('tool-toggle'))+'.getAttribute("aria-pressed")'),'false')
+  page=await app.main.workspace("rmt-macro")
   assert.ok(!existsSync(path.join(home,'ai','settings.json')))
 }
-async function sharedNavigation() {
+async function independentNavigation() {
+  page=await app.main.workspace('rmt-chat')
   const existing='[data-macro-id="'+typing.id+'"]'
   const chat=visible(role('chat-item')),composer=visible(role('composer'))
   const library=visible(role('macro-library-toggle')),recent=visible(role('recent-toggle'))
   const side=visible('#workbench-side'),tools=visible(role('chat-tools-tab'))
   const actions=visible(role('macro-actions-tab')),plugins=visible('#side-plugins')
-  await app.main.wait('!!'+composer+' && !!'+chat+' && !!'+visible(existing),{label:'chat history and macro library together'})
-  await app.main.wait('!!'+tools+' && !!'+side+' && !'+actions,{label:'workbench tools in chat'})
+  await page.wait('!!'+composer+' && !!'+chat+' && !'+el(existing),{label:'chat history has no macro library'})
+  await page.wait('!!'+tools+' && !!'+side+' && !'+actions,{label:'workbench tools in chat'})
   const position=selector=>el(selector)+'.getBoundingClientRect()'
-  const column=['macro-new','macro-library-toggle'].map(role).concat(existing,role('recent-toggle'),role('chat-item'))
-  for(const [i,item] of column.slice(1).entries()){
-    assert.ok(await ui(position(column[i])+'.bottom <= '+position(item)+'.top'),column[i]+' above '+item)
-  }
   assert.ok(await ui(position('main')+'.right <= '+position('#workbench-side')+'.left'),'workbench sidebar to right of chat')
   await shot('chat')
   const calc='input[data-side-tool="calculate"]',wait='input[data-side-tool="wait"]'
   await click('select calculator in sidebar',calc)
-  await setValue(app.main,role('chat-tool-search'),'等待')
+  await setValue(page,role('chat-tool-search'),'等待')
   assert.ok(await ui('!'+visible(calc)+' && !!'+visible(wait)))
   await click('select filtered tool',wait)
-  await setValue(app.main,role('chat-tool-search'),'')
+  await setValue(page,role('chat-tool-search'),'')
   await click('side-tool-manage')
-  await app.main.wait('!!'+visible('#tool-menu:popover-open input[data-tool="wait"]'))
+  await page.wait('!!'+visible('#tool-menu:popover-open input[data-tool="wait"]'))
   const names=await ui('[...document.querySelectorAll("#tool-menu input[data-tool]")].map(t=>t.dataset.tool)')
   assert.deepEqual(names.sort(),chatTools,'chat must expose each non-flow tool exactly once')
   assert.ok(await ui(el('input[data-tool="calculate"]')+'.checked && '+el('input[data-tool="wait"]')+'.checked'))
@@ -145,64 +145,65 @@ async function sharedNavigation() {
   assert.equal(await ui(el(role('tool-toggle'))+'.ariaPressed'),'false')
   console.log('PASS shared tool selection, filtering and clearing')
 
-  await click('macro-library-toggle')
-  assert.ok(await ui(library+'.ariaExpanded==="false" && !'+visible(existing)+' && !!'+chat),'collapse library independently')
   await click('recent-toggle')
-  assert.ok(await ui(recent+'.ariaExpanded==="false" && !'+chat+' && !'+visible(existing)),'both groups collapsed')
-  await click('macro-library-toggle')
-  assert.ok(await ui(library+'.ariaExpanded==="true" && !!'+visible(existing)+' && !'+chat),'expand only the library')
+  assert.ok(await ui(recent+'.ariaExpanded==="false" && !'+chat))
   await ui(el(role('search'))+'.focus();true')
-  await setValue(app.main,role('search'),'图像识别')
-  await app.main.wait(recent+'.ariaExpanded==="true" && !!'+chat+' && !!'+visible(existing),{label:'search reopens recent chats'})
-  await setValue(app.main,role('search'),'')
-  console.log('PASS library above recent chats, independent collapse, search restores recent chats')
-
+  await setValue(page,role('search'),'图像识别')
+  await page.wait(recent+'.ariaExpanded==="true" && !!'+chat,{label:'search reopens recent chats'})
+  await setValue(page,role('search'),'')
   await click('side-plugins-tab')
-  await app.main.wait('!!'+plugins,{label:'plugins in chat'})
+  await page.wait('!!'+plugins,{label:'plugins in chat'})
   await shot('plugins')
   await click('chat-tools-tab')
   await click('right-sidebar-toggle')
   assert.ok(await ui('!'+side),'hide right sidebar in chat')
+  page=await app.main.workspace('rmt-macro')
+  await click('macro-library-toggle')
+  assert.ok(await ui(library+'.ariaExpanded==="false" && !'+visible(existing)))
+  await click('macro-library-toggle')
   await click(typing.name,existing)
-  await app.main.wait(visible(role('macro-title'))+'?.textContent.trim()==='+JSON.stringify(typing.name))
-  assert.ok(await ui('!!'+chat+' && !'+composer+' && !'+side),'sidebar stays closed entering a macro')
-  await click('right-sidebar-toggle')
-  await app.main.wait('!!'+side+' && !!'+actions+' && !'+tools,{label:'macro panels in workbench sidebar'})
+  await page.wait(visible(role('macro-title'))+'?.textContent.trim()==='+JSON.stringify(typing.name))
+  assert.ok(await ui('!'+chat+' && !'+composer),'no chat UI in macro editor')
+  await page.wait('!!'+side+' && !!'+actions+' && !'+tools,{label:'macro panels in workbench sidebar'})
   await click('side-plugins-tab')
-  await app.main.wait('!!'+plugins,{label:'plugins in macro editor'})
+  await page.wait('!!'+plugins,{label:'plugins in macro editor'})
   await click('macro-actions-tab')
+  page=await app.main.workspace('rmt-chat')
+  assert.ok(await ui('!'+side),'chat retains its own sidebar state')
+  await click('right-sidebar-toggle')
   await click('chat-item')
-  await app.main.wait('!!'+composer+' && !!'+visible('.messages .user')+' && !!'+side+' && !!'+tools+' && !'+actions)
-  await click(typing.name,existing)
+  await page.wait('!!'+composer+' && !!'+visible('.messages .user')+' && !!'+side+' && !!'+tools+' && !'+actions)
   await click('new-chat')
-  await app.main.wait('!!'+composer+' && !'+visible('.messages .user')+' && !!'+visible(existing))
-  console.log('PASS shared right sidebar, plugin tab and panel visibility across chat and macro navigation')
+  await page.wait('!!'+composer+' && !'+visible('.messages .user'))
+  page=await app.main.workspace('rmt-macro')
+  await page.wait(visible(role('macro-title'))+'?.textContent.trim()==='+JSON.stringify(typing.name))
+  console.log('PASS independent workspaces, sidebar choices and editor selection across navigation')
 }
 async function addCalculation() {
   await click('macro-library-toggle')
   await click('macro-new')
-  await app.main.wait(visible(role('macro-library-toggle'))+'.ariaExpanded==="true" && !!'+visible('[data-macro-id][aria-current=true]'),
+  await page.wait(visible(role('macro-library-toggle'))+'.ariaExpanded==="true" && !!'+visible('[data-macro-id][aria-current=true]'),
     {label:'new macro reveals library and selected row'})
   await click('macro-add')
   const action='[data-macro-tool="calculate"]'
   const search=visible(role('macro-search'))
-  await app.main.wait('!!'+search)
+  await page.wait('!!'+search)
   await click('right-sidebar-toggle')
-  await app.main.wait('!'+search+' && !'+visible(role('macro-actions-tab')))
+  await page.wait('!'+search+' && !'+visible(role('macro-actions-tab')))
   await click('right-sidebar-toggle')
-  await app.main.wait('!!'+search+' && !!'+visible(action))
+  await page.wait('!!'+search+' && !!'+visible(action))
   const actions=await ui('[...document.querySelectorAll("[data-macro-tool]")].map(b=>b.dataset.macroTool)')
   const builtins=['if','variable','while','try','break','continue','return','call','task-wait','task-query','task-pause','task-resume','task-stop','group','comment','target']
   assert.deepEqual(actions.sort(),[...macroActions,...builtins].sort(),'each macro action and flow should appear exactly once')
   assert.ok(await ui(visible(role('macro-add'))+'.getBoundingClientRect().right <= '+search+'.getBoundingClientRect().left'),
     'actions should appear to the right of the editor')
   await shot('actions')
-  await setValue(app.main,role('macro-search'),'计算')
+  await setValue(page,role('macro-search'),'计算')
   await click('calculate',action)
   const field='input[data-param="expression"],textarea[data-param="expression"]'
-  await app.main.wait('!!'+visible(field))
+  await page.wait('!!'+visible(field))
   assert.equal(await ui(search+'?.value'),'','action search should reset after inserting a step')
-  await setValue(app.main,field,expression)
+  await setValue(page,field,expression)
   await ui(el(field)+'.blur();true')
   await shot('editor')
   const card='.mc-steps .mc-card'
@@ -230,11 +231,11 @@ async function addCalculation() {
 async function addVision() {
   const name='查找并点击图标'
   await click('macro-folder')
-  await setValue(app.main,'#action input','窗口自动化')
+  await setValue(page,'#action input','窗口自动化')
   await click('macro-rename-ok')
   await click('macro-new')
   await click('macro-title')
-  await setValue(app.main,'#action input',name)
+  await setValue(page,'#action input',name)
   await click('macro-rename-ok')
   await click('macro-add')
   await click('find_image','[data-macro-tool="find_image"]')
@@ -242,11 +243,11 @@ async function addVision() {
   await click('choose window',param('find_image','window_id')+' + .mf-pick')
   await click('macro-once')
   const pick='[...document.querySelectorAll("#macro-pop[open] .mc-choices button")].find(b=>b.title==='+JSON.stringify(title)+')'
-  await app.main.wait('!!'+pick,{label:'fixture among enumerated windows'})
+  await page.wait('!!'+pick,{label:'fixture among enumerated windows'})
   await ui(pick+'.click(); true')
-  await app.main.wait(el(param('find_image','window_id'))+'.value==='+JSON.stringify(title))
-  await setValue(app.main,param('find_image','template_path'),marker)
-  await setValue(app.main,role('macro-variable'),'图标')
+  await page.wait(el(param('find_image','window_id'))+'.value==='+JSON.stringify(title))
+  await setValue(page,param('find_image','template_path'),marker)
+  await setValue(page,role('macro-variable'),'图标')
   await click('collapse image','[data-action=find_image] [data-role=macro-expand]')
   // The visible right sidebar also appends directly without opening a picker.
   await click('condition','[data-macro-tool="if"]')
@@ -257,7 +258,7 @@ async function addVision() {
   await click('click_window','[data-macro-tool="click_window"]')
   assert.ok(await ui('!'+visible('.ms-target')),'return to main flow after insertion')
   for(const [key,value] of Object.entries({mode:'background',backend:'window_message',window_id:title})){
-    assert.equal(await setValue(app.main,param('click_window',key),value),value)
+    assert.equal(await setValue(page,param('click_window',key),value),value)
   }
   for(const key of ['x','y']){
     const field='图标.center_'+key
@@ -295,11 +296,11 @@ async function addVision() {
   assert.deepEqual(created.steps[0].args.window_id,window_id)
   await click('macro-vars-tab')
   for(const key of ['found','center_x','center_y']) {
-    await app.main.wait('!!'+visible('[data-var-path="图标.'+key+'"]'),{label:'output field 图标.'+key})
+    await page.wait('!!'+visible('[data-var-path="图标.'+key+'"]'),{label:'output field 图标.'+key})
   }
   await shot('flow')
   await click('macro-actions-tab')
-  await app.main.wait('!!'+visible(role('macro-search')))
+  await page.wait('!!'+visible(role('macro-search')))
   console.log('PASS right sidebar collapse, reopen, action search and variable output fields')
   console.log('PASS folder, rename, picker, condition mapping and typed coordinate binding through the editor')
   return created
@@ -310,10 +311,13 @@ const status=el(role('macro-status'))
 async function runInTray(){
   await click(background.name,'[data-macro-id="'+background.id+'"]')
   await click('macro-run')
-  await app.main.wait(status+'.dataset.state==="running"')
+  await page.wait(status+'.dataset.state==="running"')
+  const editor=page
+  page=app.main
   await click('hide to tray','.window-close[title="隐藏到系统托盘"]')
+  page=editor
   await until('native window hidden',()=>nativeWindow(app)==='hidden')
-  await app.main.wait(status+'.dataset.state==="success" && document.querySelector(".mc-log").textContent.includes("837")')
+  await page.wait(status+'.dataset.state==="success" && document.querySelector(".mc-log").textContent.includes("837")')
   assert.equal(nativeWindow(app),'hidden')
   const wake=startProcess({home,port:9388})
   try {
@@ -338,10 +342,11 @@ async function run(item,stop=false) {
       await click('macro-stop')
     } else if(state.prompt) {
       if(item===typing&&!approvals) {
+        page=await app.main.workspace('rmt-chat')
         await click('chat-item')
-        await app.main.wait('!!'+visible(role('composer'))+' && !!'+visible(role('macro-live')))
-        await click('macro-live')
-        await app.main.wait('!!'+visible(role('macro-once'))+' && !'+visible(role('composer')))
+        await page.wait('!!'+visible(role('composer')))
+        page=await app.main.workspace('rmt-macro')
+        await page.wait('!!'+visible(role('macro-once'))+' && !'+visible(role('composer')))
         console.log('PASS switched to chat and resumed the pending macro approval')
       }
       assert.ok(!state.prompt.includes('前台 · 真实键鼠'),'test requires background input')
@@ -364,39 +369,42 @@ async function debugRelease(){
   await click('macro-debug')
   await click('macro-debug-continue')
   await click('macro-once') // Resolve the window.
-  await app.main.wait(el('.mc-prompt')+'.textContent.includes("后台 · window_message")')
+  await page.wait(el('.mc-prompt')+'.textContent.includes("后台 · window_message")')
   assert.ok(await ui(el('.mc-prompt')+'.textContent.includes('+JSON.stringify(title)+')'))
   await click('macro-once')
   await until('H pressed',()=>signal(256,72))
   await click('macro-debug-pause')
-  await app.main.wait(status+'.dataset.state==="paused"')
+  await page.wait(status+'.dataset.state==="paused"')
   await until('H released before debugging the next step',()=>signal(257,72),1000)
   assert.ok(!signal(256,75))
   assert.equal(await ui('document.querySelector("[data-debug-paused=true]").dataset.nodeId'),debugInput.steps[1].id)
   await shot('debug')
   await click('macro-stop')
-  await app.main.wait(status+'.dataset.state==="stopped"')
+  await page.wait(status+'.dataset.state==="stopped"')
   assert.ok(!signal(256,75))
   console.log('PASS debug approval and pause after background H release, stop before K')
 }
 
 async function editorAndTray(){
-  await sharedNavigation()
+  await independentNavigation()
   const saved=await addCalculation()
   await app.close()
   app=undefined
   await start()
   await run(saved)
-  await app.main.wait('[...document.querySelectorAll("[data-role=macro-result]")].some(e=>e.textContent.includes("527"))')
+  await page.wait('[...document.querySelectorAll("[data-role=macro-result]")].some(e=>e.textContent.includes("527"))')
   await shot('result')
   console.log('PASS UI search, copy, disable, move, delete, save/restart and result 527 without AI')
-  await runInTray()
+  if(!editorOnly)await runInTray()
 }
 
-try {
+async function runChecks(){
   await prepare()
   await start()
   if(!playbackOnly)await editorAndTray()
+  if(!editorOnly)await checkInput()
+}
+async function checkInput(){
   await receiver()
   await run(typing)
   await until('Enter up',()=>signal(257,13))
@@ -437,7 +445,8 @@ try {
   await run(resize)
   assert.deepEqual(JSON.parse(await ui('window.dimensions')),[490,260])
   console.log('PASS macro resolves a new window ID after resize and reads the actual dimensions')
-} catch (error) {
+}
+try {await runChecks()} catch (error) {
   if(app) {
     console.error('Macro status:',await ui(status+'?.textContent').catch(()=>null))
   }

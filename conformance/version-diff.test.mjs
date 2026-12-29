@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {stepChanges,callerIndex} from '../ui/macro/version-diff.js'
+import {stepChanges,callerIndex} from '../packs/macro/version-diff.js'
 
 const tool=args=>({id:'write',kind:'tool',plugin:'demo',server:'server',rawName:'write',args})
 const note=(id,text)=>({id,kind:'comment',note:text})

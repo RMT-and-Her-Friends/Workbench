@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {hotkeyName,sameScope} from '../ui/macro/hotkeys.js'
-import {intervalIssue,localStamp,parseStamp,nextInterval,calendarIssue,calendarName,calendarPreview,setRepeat} from '../ui/macro/calendar.js'
+import {hotkeyName,sameScope} from '../packs/macro/hotkeys.js'
+import {intervalIssue,localStamp,parseStamp,nextInterval,calendarIssue,calendarName,calendarPreview,setRepeat} from '../packs/macro/calendar.js'
 
 const now = new Date(2027,0,3,9,0,15)
 const daily = {kind:'daily',id:'t',time:'09:00',enabled:true,args:{answer:42}}

@@ -36,7 +36,7 @@ async function resize(width){
 function call(method,params={},publish=false){
   return ui("import('./protocol.js').then(async m=>{const data=await m.request("+
     JSON.stringify(method)+','+JSON.stringify(params)+');'+
-    (publish?'m.runtimeEvents.dispatchEvent(new CustomEvent("ai.tools",{detail:data}));':'')+'return data})')
+    (publish?'m.runtimeEvents.dispatchEvent(new CustomEvent("tools.changed",{detail:data}));':'')+'return data})')
 }
 async function execute(section,text,approve=true){
   await setValue(app.main,section+' [data-field=text]',text)
@@ -56,7 +56,7 @@ try{
   assert.equal((await getTargets(port)).length,0,'test port occupied')
   const archive=path.join(home,'text-utils.zip')
   execFileSync(path.join(process.env.SystemRoot,'System32','tar.exe'),
-    ['-a','-cf',archive,'plugin.json','mcp.json','server.mjs'],{cwd:path.join(root,'examples',plugin),windowsHide:true})
+    ['-a','-cf',archive,'plugin.json','mcp.json','server.mjs'],{cwd:path.join(root,'packs','examples',plugin),windowsHide:true})
   app=await launch({home,port})
   await resize(1280)
   if(await ui('document.body.classList.contains("collapsed")'))await button('sidebar-toggle')
@@ -71,7 +71,7 @@ try{
   await button('updates-confirm')
   await wait(shown('.update-row[data-plugin="'+plugin+'"] '+role('updates-disable')))
   await button('updates-close')
-  const catalog=await call('ai.refresh',{},true)
+  const catalog=await call('plugins.refresh',{},true)
   const stamp=catalog.plugins.find(p=>p.name===plugin).stamp
   const spec=catalog.tools.find(t=>t.plugin===plugin && t.rawName==='text_stats')
   assert.ok(spec?.definition)
@@ -84,7 +84,7 @@ try{
   await wait(shown(stat))
   assert.ok(!await ui(shown('main')))
   const input='A\nB\nA'
-  const viewPolicy=mode=>call('ai.policy',{plugin,stamp,source:'view',mode,tool:spec.policyKey,definition:spec.definition},true)
+  const viewPolicy=mode=>call('tools.policy',{plugin,stamp,source:'view',mode,tool:spec.policyKey,definition:spec.definition},true)
   await viewPolicy('prompt')
   await execute(stat,input,false)
   assert.equal(await ui(q(stat+' '+role('widget-result'))+'.textContent'),'')
@@ -139,16 +139,16 @@ try{
   await setValue(app.main,stat+' textarea',input)
   await click(stat+' '+role('widget-run'))
   await wait(shown('.ext-approval'))
-  await call('ai.policy',{plugin,stamp,source:'global',mode:'deny'},true)
+  await call('tools.policy',{plugin,stamp,source:'global',mode:'deny'},true)
   await wait('!'+q('.ext-approval'))
   await assert.rejects(call('views.run',{ticket:ticket.ticket,confirmed:true}))
   await wait(shown(stat+' [data-kind=unavailable]'))
-  await call('ai.policy',{plugin,stamp,source:'global',mode:'inherit'},true)
+  await call('tools.policy',{plugin,stamp,source:'global',mode:'inherit'},true)
   await wait(shown(stat+' textarea'))
   await setValue(app.main,stat+' textarea',input)
   await click(stat+' '+role('widget-run'))
   await wait(shown('.ext-approval'))
-  await call('ai.plugin',{name:plugin,stamp,enabled:false},true)
+  await call('plugins.setEnabled',{name:plugin,stamp,enabled:false},true)
   await wait('!'+q('.ext-approval')+' && '+q(page)+'.hidden && '+q(role('extensions-tab'))+'.hidden')
   assert.ok(await ui(q(role('extensions'))+'.hidden'))
   assert.ok(!await ui('!!'+q('.view-widgets')))

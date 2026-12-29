@@ -196,6 +196,15 @@ fn accepts(state: &State, source: &str, level: &str) -> bool {
     rank > 0 && rank <= state.thresholds[index].load(Relaxed) as usize
 }
 
+pub fn service_source(id: &str) -> &str {
+    if SOURCES.contains(&id) && !matches!(id, "app" | "mcp") {
+        id
+    } else {
+        "plugin"
+    }
+}
+
+#[cfg(test)]
 pub fn enabled(source: &str, level: &str) -> bool {
     CLIENT.try_read().is_ok_and(|slot| {
         slot.as_ref()

@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {inspectPackage,packImages,checkImages,unpackImages} from '../ui/macro/package-resources.js'
-import {macroToolSteps} from '../ui/macro/action-links.js'
-import {definitionMigration} from '../ui/macro/definition-migration.js'
+import {inspectPackage,packImages,checkImages,unpackImages} from '../packs/macro/package-resources.js'
+import {macroToolSteps} from '../packs/macro/action-links.js'
+import {definitionMigration} from '../packs/macro/definition-migration.js'
 
 test('trigger policies and packages cover nested locator fallbacks without migrating implicit tools',()=>{
   const locator={type:'plugin',plugin:'test',server:'test/detect',rawName:'locate',definition:'ok',args:{}}

@@ -1,3 +1,6 @@
+import {serviceContract} from './service-contracts.js'
+const platformWrites=new Set(['views.run','updates.uninstall','updates.restart','updates.install','updates.rollbackPlugin','updates.rollbackUI','updates.resetUI','journal.clear','journal.configure','journal.export'])
+
 const pending = new Map()
 let serial = 0
 const epoch = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-')
@@ -31,14 +34,26 @@ window.rmtDisconnect = () => {
 }
 window.addEventListener('pagehide',window.rmtDisconnect)
 
-export function request(method,params=null) {
+export function request(method,params=null,signal) {
   return new Promise((resolve,reject) => {
     const id = ++serial
-    const write = ['views.run','macro.permission','updates.uninstall','updates.restart','updates.install','updates.rollbackPlugin','updates.rollbackUI','updates.resetUI','ai.put','ai.delete','ai.configure','macro.put','macro.restore','macro.exportAction','macro.exportPackage','macro.importPackage','journal.clear','journal.configure','journal.export'].includes(method)
-    const timeout = ['ai.organize','ai.repair','ai.editMacro'].includes(method) ? 615000 : ['macro.image','macro.file'].includes(method) ? 600000 : method === 'ai.models' ? 45000 : (method.startsWith('journal.') && method!=='journal.status' || ['macro.exportAction','macro.exportPackage','macro.importPackage','macro.prepareImages'].includes(method)) ? 120000 : 20000
-    const timer = setTimeout(() => window.rmtReceive({id,error:{code:write?'writeUnknown':'hostTimeout'}}),
-      method==='views.run'?615000:method.startsWith('updates.')?120000:timeout)
-    pending.set(id,{resolve,reject,timer,write})
+    const service=method==='services.call'
+    const policy=service?serviceContract(params.service,params.operation):{}
+    const write=platformWrites.has(method)||policy.write
+    const timeout=method==='views.run'?615000:
+      ['plugins.setEnabled','tools.policy'].includes(method)?120000:
+      method.startsWith('updates.')||method.startsWith('journal.')&&method!=='journal.status'?120000:
+      policy.timeout??(service?30500:20000)
+    const timer=setTimeout(()=>window.rmtReceive({id,error:{code:write?'writeUnknown':'hostTimeout'}}),
+      service&&params.timeout?params.timeout+500:timeout)
+    const cancel=()=>{
+      if(!pending.has(id))return
+      window.rmtReceive({id,error:{code:'cancelled'}})
+      window.rmtPost(JSON.stringify({epoch,id:0,method:'services.cancel',params:{id}}))
+    }
+    signal?.addEventListener('abort',cancel,{once:true})
+    const settle=fn=>v=>{signal?.removeEventListener('abort',cancel);fn(v)}
+    pending.set(id,{resolve:settle(resolve),reject:settle(reject),timer,write})
     try { window.rmtPost(JSON.stringify({epoch,id,method,params})) }
     catch (error) { clearTimeout(timer);pending.delete(id);reject(error) }
   })

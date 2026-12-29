@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN" data-kind="KIND"><meta charset="utf-8"><title>若梦兔 · 宿主授权</title>
+<style>
+body{margin:0;color:#ecedf5;background:#191b22;font:14px/1.65 system-ui;display:flex;flex-direction:column;height:100vh}
+h1{font-size:17px;margin:20px 24px 0}p{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;margin:12px 24px;flex:1;color:#d5dae6}
+footer{display:flex;justify-content:flex-end;gap:12px;padding:12px 24px 18px}
+button{border:1px solid #687185;border-radius:6px;background:#242833;color:white;font:inherit;padding:6px 18px}
+#approve{background:#2655bb;border-color:#4a77dd}
+</style>
+<h1>请确认授权</h1><p>CONTENT</p>
+<footer><button autofocus id="deny">取消</button><button id="approve">确认授权</button></footer>
+<script>
+const kind=document.documentElement.dataset.kind
+if(kind==='import'||kind==='permission'){
+  document.querySelector('h1').textContent=kind==='import'?'信任并导入这些宏？':'信任这些宏？'
+  document.getElementById('approve').textContent=kind==='import'?'信任并导入':'信任'
+}
+const decide=msg=>window.ipc.postMessage(msg)
+document.getElementById('deny').onclick=()=>decide('deny')
+document.getElementById('approve').onclick=()=>decide('approve')
+onkeydown=e=>{if(e.key==='Escape')decide('deny')}
+</script></html>

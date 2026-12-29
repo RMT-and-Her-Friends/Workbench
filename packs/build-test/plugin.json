@@ -1,0 +1,1 @@
+{"$schema":"https://agent-plugins.org/schemas/1.1.0/plugin.schema.json","name":"build-test","version":"1.0.0","displayName":"构建与测试","extensions":{"local.rmt.workbench":{"frontend":{"api":1,"views":["titlebar","dialog"],"permissions":["process.run","tasks.read","tasks.control"]}}}}

@@ -4,7 +4,7 @@ import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
-import {launch,root,setValue,until} from './windows.mjs'
+import {launch,root,setValue,until,macroModule} from './windows.mjs'
 
 const socket=createServer()
 await new Promise((resolve,reject)=>socket.once('error',reject).listen(0,'127.0.0.1',resolve))
@@ -91,7 +91,7 @@ async function openPreview(){
   // Feed deterministic proposals into the normal preview after setup.
   await click(role('macro-record'))
   await app.main.wait(el(role('record-window'))+'?.value==="foreground"')
-  return ui(`Promise.all([import('./macro/record.js'),import('./macro/steps.js')]).then(([{preview},{recordingTools,toolNode}])=>{
+  return ui(`Promise.all([${macroModule('record.js')},${macroModule('steps.js')}]).then(([{preview},{recordingTools,toolNode}])=>{
     const d=document.querySelector('#macro-record')
     d.classList.add('mr-preview')
     let serial=0

@@ -74,7 +74,7 @@ async function start(readyTimeout){
 
 async function community(){
   const fixture=path.join(base,'example')
-  await cp('examples/file-events',fixture,{recursive:true})
+  await cp('packs/examples/file-events',fixture,{recursive:true})
   const v1=await zip(fixture,'1.1.0','server.mjs')
   const server=path.join(fixture,'server.mjs')
   const src=await readFile(server,'utf8')
@@ -121,9 +121,8 @@ async function community(){
   await button('close')
   await click('settings')
   await click('security')
-  await click('authorize schedule','.security [data-macro-id=scheduled] '+role('permission-automatic'))
-  await click('trust-scope')
-  await wait(q('.security [data-macro-id=scheduled]')+'.innerText.includes("自动触发已授权")')
+  await click('authorize schedule','.security [data-macro-id=scheduled] '+role('permission-trust'))
+  await wait(q('.security [data-macro-id=scheduled]')+'.innerText.includes("已信任")')
   await click('security-done')
   await ui('document.querySelector("#settings").close();true')
   await click('scheduled','[data-macro-id=scheduled]')
@@ -197,6 +196,9 @@ async function signedUpdates(){
   await copyFile(original,process.env.RMT_WORKBENCH_EXE)
   const basic=path.join(bin,'plugins','rmt-basic')
   await cp(path.join(path.dirname(original),'plugins','rmt-basic'),basic,{recursive:true})
+  for(const name of ['rmt-workbench-ui','rmt-macro-service','rmt-ai-service','rmt-chat.zip','rmt-macro.zip']){
+    await cp(path.join(path.dirname(original),'plugins',name),path.join(bin,'plugins',name),{recursive:true})
+  }
   const first=(await read(path.join(basic,'plugin.json'))).version
   const {privateKey}=generateKeyPairSync('ed25519')
   await writeFile(key,privateKey.export({format:'pem',type:'pkcs8'}),{mode:0o600})
@@ -251,6 +253,7 @@ async function signedUpdates(){
 
   const source=path.join(base,'ui')
   await cp('ui',source,{recursive:true})
+  for(const file of ['index.html','shell.js'])await copyFile(path.join('packs/workbench',file),path.join(source,file))
   const index=path.join(source,'index.html'),html=await readFile(index,'utf8')
   async function frontend(version){
     await writeFile(index,html.replace('<html ','<html data-fixture="'+version+'" '))
@@ -331,7 +334,7 @@ async function signedUpdates(){
   await confirm()
   await start()
   assert.equal(await ui('document.documentElement.dataset.fixture'),'100.0.1')
-  await writeFile(path.join(source,'ai','app.js'),'throw new Error("startup fixture")')
+  await writeFile(path.join(source,'shell.js'),'throw new Error("startup fixture")')
   await button('frontend')
   await choose(await frontend('100.0.3'))
   await confirm()

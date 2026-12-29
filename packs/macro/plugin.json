@@ -1,0 +1,128 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "rmt-macro",
+  "version": "1.3.0",
+  "displayName": "宏",
+  "description": "编辑、调试和运行宏，管理宏库与自动触发。",
+  "extensions": {
+    "local.rmt.workbench": {
+      "requires": {
+        "capabilities": [
+          "tasks.v1",
+          "services.v1",
+          "sdk.workspace.v2"
+        ]
+      },
+      "frontend": {
+        "api": 1,
+        "permissions": [
+          "workspace",
+          "tasks.provide",
+          "storage",
+          "tools.catalog",
+          "tools.manage",
+          "clipboard.write",
+          "tasks.read"
+        ],
+        "taskSource": "macro",
+        "layout": true,
+        "views": [
+          "top-status",
+          "top-actions",
+          "navigation-actions",
+          "libraries",
+          "welcome",
+          "workspace",
+          "side-actions",
+          "side-end",
+          "side-views",
+          "plugin-actions",
+          "utilities",
+          "files"
+        ],
+        "modules": [
+          "shortcuts.js",
+          "action-compose.js",
+          "action-library.js",
+          "action-links.js",
+          "action.js",
+          "array-rows.js",
+          "assist-plan.js",
+          "assist.js",
+          "batch.js",
+          "bridge.js",
+          "security.js",
+          "calendar.js",
+          "clipboard-links.js",
+          "definition-migration.js",
+          "editor-state.js",
+          "expand.js",
+          "failure.js",
+          "fields.js",
+          "groups.js",
+          "history.js",
+          "hotkeys.js",
+          "launcher-model.js",
+          "launcher.js",
+          "legacy-import.js",
+          "legacy-steps.js",
+          "legacy-trigger.js",
+          "library-find.js",
+          "organize-rules.js",
+          "organize.js",
+          "package-graph.js",
+          "package-resources.js",
+          "package-ui.js",
+          "palette.js",
+          "paste-check.js",
+          "playback.js",
+          "plugin-impact.js",
+          "predicate.js",
+          "record.js",
+          "repair.js",
+          "replace-change.js",
+          "replace-fields.js",
+          "replace.js",
+          "selection.js",
+          "sidebar.js",
+          "step-find.js",
+          "step-links.js",
+          "steps.js",
+          "target.js",
+          "task-provider.js",
+          "timeline.js",
+          "triggers.js",
+          "variable-links.js",
+          "variable-rename.js",
+          "variable-tools.js",
+          "variables.js",
+          "version-diff.js",
+          "versions.js",
+          "window.js"
+        ],
+        "calls": [
+          "tasks.warn",
+          "tasks.alert"
+        ],
+        "requiresServices": {
+          "macro": 1
+        },
+        "uses": {
+          "ai": 1
+        },
+        "servicePermissions": {
+          "ai": [
+            "model.assistance"
+          ],
+          "macro": [
+            "macro.v1"
+          ]
+        },
+        "workspace": {
+          "title": "宏",
+          "order": 20
+        }
+      }
+    }
+  }
+}

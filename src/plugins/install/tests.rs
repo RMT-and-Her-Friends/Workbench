@@ -572,3 +572,389 @@ fn locked_receipt_reverts_the_directory_swap_and_preserves_the_older_backup() {
     f.rollback().unwrap();
     assert_eq!(f.plugin().version, "1.0.0");
 }
+
+#[test]
+fn frontend_uses_granted_bytes_and_invalidates_changes() {
+    let f = Fixture::new();
+    let doc = json!({"$schema":SCHEMA,"name":"demo","version":"1.0.0",
+        "extensions":{"local.rmt.workbench":{"frontend":{"api":1,"permissions":["tasks.summary"]}}}});
+    f.install(
+        &zip(
+            doc,
+            &[
+                ("main.js", "export function activate(ctx){}"),
+                ("style.css", "body{}"),
+            ],
+        ),
+        false,
+    )
+    .unwrap();
+    assert!(!f.plugin().enabled);
+    f.toggle(true);
+    let approved = f.plugin();
+    assert!(approved.enabled);
+    assert_eq!(approved.view()["frontend"], true);
+    assert_eq!(approved.frontend.as_ref().unwrap()["isolated"], true);
+    assert!(approved.frontend.as_ref().unwrap().get("pinned").is_none());
+    fs::write(approved.root.join("main.js"), "changed").unwrap();
+    assert_eq!(
+        approved.frontend.unwrap()["scripts"]["main.js"],
+        "export function activate(ctx){}"
+    );
+    let changed = f.plugin();
+    assert!(!changed.enabled);
+    assert_ne!(changed.stamp, approved.stamp);
+}
+
+#[test]
+fn unverified_default_zip_cannot_bootstrap_trust() {
+    let f = Fixture::new();
+    let dir = &f.bundled;
+    let doc = json!({"$schema":SCHEMA,"name":"rmt-task-center","version":"1.0.0",
+        "extensions":{"local.rmt.workbench":{"frontend":{"api":1,"permissions":[]}}}});
+    fs::write(
+        dir.join("rmt-task-center.zip"),
+        zip(doc, &[("main.js", "changed"), ("style.css", "body{}")]),
+    )
+    .unwrap();
+    assert!(!frontend::seed(&f.home, &f.bundled).is_empty());
+    assert!(prefs(&f.home).unwrap().is_empty());
+    assert!(
+        Catalog::load(&f.home, &f.bundled, None)
+            .unwrap()
+            .plugins
+            .is_empty()
+    );
+}
+
+fn default_ui(version: &str, script: &str) -> Vec<u8> {
+    zip(
+        json!({"$schema":SCHEMA,"name":"rmt-macro","version":version,
+        "extensions":{"local.rmt.workbench":{"frontend":{"api":1,"permissions":["workspace"]}}}}),
+        &[("main.js", script)],
+    )
+}
+
+#[test]
+fn startup_updates_only_managed_defaults_and_preserves_user_choices() {
+    let old = default_ui("1.0.0", "old");
+    let new = default_ui("1.1.0", "new");
+    let f = Fixture::new();
+    let seed = |bytes: &[u8]| sync_default(&f.home, &f.bundled, "rmt-macro", bytes).unwrap();
+    seed(&old);
+    let first = f.plugin();
+    assert!(first.enabled);
+    seed(&default_ui("1.0.0", "changed bytes, no version bump"));
+    seed(&default_ui("1.0.0+other", "different build"));
+    assert_eq!(f.plugin().stamp, first.stamp);
+    assert_eq!(f.plugin().frontend.unwrap()["scripts"]["main.js"], "old");
+    seed(&new);
+    let updated = f.plugin();
+    assert!(updated.enabled);
+    assert_ne!(updated.stamp, first.stamp);
+    assert_eq!(updated.version, "1.1.0");
+    assert_eq!(
+        previous(&f.home, &f.bundled, "rmt-macro").as_deref(),
+        Some("1.0.0")
+    );
+    assert_eq!(updated.frontend.unwrap()["scripts"]["main.js"], "new");
+    seed(&new);
+    assert_eq!(updated.stamp, f.plugin().stamp);
+    f.toggle(false);
+    f.rollback().unwrap();
+    assert_eq!(origin(&f.home, &f.bundled, "rmt-macro"), "default");
+    seed(&new);
+    assert_eq!(f.plugin().frontend.unwrap()["scripts"]["main.js"], "old");
+    assert!(!f.plugin().enabled);
+
+    let f = Fixture::new();
+    let seed = |bytes: &[u8]| sync_default(&f.home, &f.bundled, "rmt-macro", bytes).unwrap();
+    seed(&old);
+    f.toggle(false);
+    seed(&new);
+    let disabled = f.plugin();
+    assert!(!disabled.enabled);
+    assert_eq!(disabled.frontend.unwrap()["scripts"]["main.js"], "new");
+    uninstall(&f.home, &f.bundled, "rmt-macro", &disabled.stamp).unwrap();
+    seed(&new);
+    assert!(!disabled.root.exists());
+}
+
+#[test]
+fn same_name_or_locally_edited_plugins_are_not_replaced_at_startup() {
+    for manual in [false, true] {
+        let f = Fixture::new();
+        let old = default_ui("1.0.0", "user copy");
+        if manual {
+            f.install(&old, false).unwrap();
+        } else {
+            sync_default(&f.home, &f.bundled, "rmt-macro", &old).unwrap();
+            fs::write(f.plugin().root.join("main.js"), "local edit").unwrap();
+        }
+        f.toggle(true);
+        let before = f.plugin();
+        sync_default(
+            &f.home,
+            &f.bundled,
+            "rmt-macro",
+            &default_ui("1.1.0", "new"),
+        )
+        .unwrap();
+        let after = f.plugin();
+        assert_eq!(before.stamp, after.stamp);
+        assert!(after.enabled);
+    }
+}
+
+#[test]
+fn default_upgrades_use_semver_precedence() {
+    assert!(newer_default("1.10.0", "1.9.9"));
+    assert!(newer_default("1.1.0", "1.1.0-rc.1"));
+    for (incoming, installed) in [
+        ("1.1.0", "1.1.0"),
+        ("1.1.0+2", "1.1.0+1"),
+        ("1.1.0", "2.0.0"),
+        ("1.1.0-rc.1", "1.1.0"),
+        ("invalid", "1.0.0"),
+        ("1.1.0", "unversioned"),
+    ] {
+        assert!(
+            !newer_default(incoming, installed),
+            "{incoming} vs {installed}"
+        );
+    }
+}
+
+#[test]
+fn an_installed_workspace_cannot_claim_shell_execution() {
+    let f = Fixture::new();
+    let doc = json!({"$schema":SCHEMA,"name":"demo","version":"1.0.0",
+        "extensions":{"local.rmt.workbench":{"frontend":{"api":1,"permissions":["workspace"],"execution":"shell"}}}});
+    let bytes = zip(doc, &[("main.js", "export function activate(ctx){}")]);
+    assert!(f.install(&bytes, false).is_err());
+}
+
+#[test]
+fn external_workspace_uses_public_layout_and_can_upgrade_without_a_new_host() {
+    let f = Fixture::new();
+    let package = |version: &str, permissions: Value, script: &str| {
+        let doc = json!({"$schema":SCHEMA,"name":"sample-editor","version":version,
+            "extensions":{"local.rmt.workbench":{"requires":{"capabilities":["sdk.workspace.v2"]},
+                "frontend":{"api":1,"permissions":permissions,"layout":true,"views":["content"]}}}});
+        zip(
+            doc,
+            &[
+                ("main.js", script),
+                (
+                    "layout.html",
+                    "<template data-view='content'>Editor</template>",
+                ),
+            ],
+        )
+    };
+    assert!(
+        f.install(&package("1.0.0", json!([]), "old"), false)
+            .is_err()
+    );
+    for (version, code) in [("1.0.0", "first"), ("1.0.1", "updated")] {
+        f.install(&package(version, json!(["workspace"]), code), false)
+            .unwrap();
+        let module = f.plugin().frontend.unwrap();
+        assert_eq!(module["isolated"], true);
+        assert_eq!(module["scripts"]["main.js"], code);
+        assert!(module.get("pinned").is_none());
+    }
+}
+
+fn service_doc(name: &str, id: &str, version: &str, source: &str) -> Value {
+    json!({"$schema":SCHEMA, "name":name, "version":version,
+        "extensions":{"local.rmt.workbench":{
+            "requires":{"capabilities":["services.capabilities.v1"]},
+            "runtimeService":{
+                "api":1, "provides":{(id):1},"taskSource":source,
+                "executable":format!("bin/engine{}",std::env::consts::EXE_SUFFIX),
+                "permissions":["window.session","data.root","journal.write","tools.catalog","tools.remember","model.environment"],
+                "background":true,"contract":{"requires":["service.read"],"shortcuts":true,
+                    "toolSets":{"actions":"automation"},
+                    "operations":{"pick":{"picker":"image"},"approve":{"approval":"decision"},
+                                  "lookup":{"runAuthority":"other"}}
+                }
+            }
+        }}
+    })
+}
+
+fn service_zip(doc: Value) -> Vec<u8> {
+    let entry = format!("bin/engine{}", std::env::consts::EXE_SUFFIX);
+    zip(doc, &[(&entry, "fixture")])
+}
+
+#[test]
+fn service_providers_are_normal_packages_bound_to_the_installed_bytes() {
+    for (name, id) in [("alternative", "macro"), ("rmt-ai-service", "ai")] {
+        let f = Fixture::new();
+        let package = |version| service_zip(service_doc(name, id, version, "job"));
+        f.install(&package("1.0.0"), false).unwrap();
+        let p = f.plugin();
+        assert!(!p.bundled && !p.enabled);
+        let verify = || validate_runtime_entry(&p.root, name, &p.stamp, &f.home);
+        assert!(verify().is_err());
+        f.toggle(true);
+        verify().unwrap();
+        assert!(f.install(&package("2.0.0"), false).is_err());
+        f.toggle(false);
+        f.install(&package("2.0.0"), false).unwrap();
+        assert_eq!(f.rollback().unwrap()["version"], "1.0.0");
+        f.toggle(true);
+        assert!(
+            verify().is_err(),
+            "restoring bytes must not restore an old grant"
+        );
+        let p = f.plugin();
+        fs::write(
+            p.root
+                .join(format!("bin/engine{}", std::env::consts::EXE_SUFFIX)),
+            "changed",
+        )
+        .unwrap();
+        assert!(validate_runtime_entry(&p.root, name, &p.stamp, &f.home).is_err());
+        assert!(!f.plugin().enabled);
+    }
+}
+
+#[test]
+fn service_entry_and_capability_claims_are_validated_before_installation() {
+    let f = Fixture::new();
+    let base = service_doc("third-party", "ai", "1.0.0", "chat");
+    for (key, value) in [
+        ("executable", json!("bin/../engine.exe")),
+        ("executable", json!("bin/sub/engine.exe")),
+        ("executable", json!("bin/NUL.exe")),
+        ("script", json!("server.mjs")),
+        ("permissions", json!(["tools.unknown"])),
+        ("provides", json!({"runtime":1})),
+        ("background", json!(1)),
+        ("taskSource", json!("fake.service")),
+        ("contract", json!({"requires":["read"],"shortcuts":1})),
+        (
+            "contract",
+            json!({"requires":["read"],"operations":{"op":{"picker":"unknown"}}}),
+        ),
+        (
+            "contract",
+            json!({"requires":["read"],"operations":{"op":{"approval":"unknown"}}}),
+        ),
+        (
+            "contract",
+            json!({"requires":["read"],"operations":{"op":{"runAuthority":false}}}),
+        ),
+    ] {
+        let mut doc = base.clone();
+        let spec = &mut doc["extensions"]["local.rmt.workbench"]["runtimeService"];
+        spec[key] = value;
+        assert!(service::validate(spec).is_err(), "{key}");
+        assert!(f.inspect(&service_zip(doc), false).is_err());
+    }
+    let mut script = base;
+    let spec = &mut script["extensions"]["local.rmt.workbench"]["runtimeService"];
+    spec.as_object_mut().unwrap().remove("executable");
+    spec["script"] = json!("server.mjs");
+    f.install(&zip(script, &[("server.mjs", "fixture")]), false)
+        .unwrap();
+}
+
+#[test]
+fn selected_service_cannot_be_displaced_by_a_default_or_a_duplicate_source() {
+    let f = Fixture::new();
+    let first = service_zip(service_doc("chosen", "macro", "1.0.0", "jobs"));
+    f.install(&first, false).unwrap();
+    f.toggle(true);
+    let seed = service_zip(service_doc("rmt-macro-service", "macro", "1.0.0", "other"));
+    sync_default(&f.home, &f.bundled, "rmt-macro-service", &seed).unwrap();
+    let same_source = service_zip(service_doc("another", "unrelated", "1.0.0", "jobs"));
+    f.install(&same_source, false).unwrap();
+    let load = |change| Catalog::load(&f.home, &f.bundled, change);
+    let catalog = load(None).unwrap();
+    let change = |name: &str, enabled| {
+        let p = catalog.plugins.iter().find(|p| p.name == name).unwrap();
+        Some(Change {
+            name: p.name.clone(),
+            stamp: p.stamp.clone(),
+            enabled,
+        })
+    };
+    assert_eq!(
+        catalog
+            .plugins
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["chosen"]
+    );
+    let before = prefs(&f.home).unwrap();
+    for duplicate in ["rmt-macro-service", "another"] {
+        assert!(load(change(duplicate, true)).is_err());
+        assert_eq!(prefs(&f.home).unwrap(), before);
+    }
+    load(change("chosen", false)).unwrap();
+    load(change("rmt-macro-service", true)).unwrap();
+    let mut old = prefs(&f.home).unwrap();
+    old.insert("chosen".to_owned(), change("chosen", true).unwrap().stamp);
+    save_prefs(&f.home, &old).unwrap();
+    assert!(load(None).unwrap().plugins.iter().all(|p| !p.enabled));
+    assert_eq!(prefs(&f.home).unwrap(), old);
+    load(change("chosen", true)).unwrap();
+    assert_eq!(prefs(&f.home).unwrap()["rmt-macro-service"], "off");
+    assert!(
+        load(None)
+            .unwrap()
+            .plugins
+            .iter()
+            .any(|p| p.name == "chosen" && p.enabled)
+    );
+}
+
+#[test]
+fn verified_service_defaults_migrate_old_choices_and_remember_uninstall() {
+    let name = "rmt-macro-service";
+    let doc = service_doc(name, "macro", "1.0.0", "macro").to_string();
+    let entry = format!("bin/engine{}", std::env::consts::EXE_SUFFIX);
+    let program = vec![0u8; 1024 * 1024 + 1];
+    let files = BTreeMap::from([
+        ("plugin.json".to_string(), digest(doc.as_bytes())),
+        (entry.clone(), digest(&program)),
+    ]);
+    for setting in [None, Some("off".to_owned()), Some("a".repeat(64))] {
+        let f = Fixture::new();
+        let source = f.bundled.join(name);
+        fs::create_dir_all(source.join("bin")).unwrap();
+        fs::write(source.join("plugin.json"), &doc).unwrap();
+        fs::write(source.join(&entry), "tampered").unwrap();
+        assert!(frontend::service_package(&source, &files).is_err());
+        fs::write(source.join(&entry), &program).unwrap();
+        let bytes = frontend::service_package(&source, &files).unwrap();
+        if let Some(s) = setting.clone() {
+            save_prefs(&f.home, &BTreeMap::from([(name.to_owned(), s)])).unwrap();
+        }
+        let seed = || sync_default(&f.home, &f.bundled, name, &bytes).unwrap();
+        seed();
+        let p = f.plugin();
+        assert_eq!(p.enabled, setting.as_deref() != Some("off"));
+        assert_eq!(p.root, f.home.join("plugins").join(name));
+        assert_eq!(origin(&f.home, &f.bundled, name), "default");
+        f.toggle(false);
+        uninstall(&f.home, &f.bundled, name, &p.stamp).unwrap();
+        seed();
+        assert!(
+            Catalog::load(&f.home, &f.bundled, None)
+                .unwrap()
+                .plugins
+                .is_empty()
+        );
+        f.install(&bytes, false).unwrap();
+        assert!(!f.plugin().enabled);
+        f.toggle(true);
+        assert!(f.plugin().enabled);
+    }
+}

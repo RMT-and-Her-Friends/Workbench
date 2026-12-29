@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {expandCall,expansionHistory} from '../ui/macro/expand.js'
+import {expandCall,expansionHistory} from '../packs/macro/expand.js'
 
 let sequence=0
 const uuid=()=>'new'+(++sequence)

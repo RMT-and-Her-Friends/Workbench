@@ -26,7 +26,7 @@ if ($archive.Count -ne 1) { throw 'Expected one x64 candidate archive' }
 Copy-Item -LiteralPath $archive[0].FullName -Destination "$inbox\candidate.zip"
 Copy-Item -LiteralPath (Get-Command node.exe).Source -Destination "$inbox\node.exe"
 Copy-Item -LiteralPath 'package.json' -Destination $inbox
-foreach ($folder in 'examples','conformance','tools') {
+foreach ($folder in 'packs/examples','conformance','tools') {
     git ls-files --cached --others --exclude-standard -- $folder | ForEach-Object {
         if ($_ -match '^[a-zA-Z0-9_./-]+\.(js|mjs|cs|json|ps1)$' -and (Test-Path -LiteralPath $_ -PathType Leaf)) {
             $out=Join-Path $inbox $_

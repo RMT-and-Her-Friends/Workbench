@@ -1,3 +1,4 @@
+import {trustFixtureMacro} from './windows.mjs'
 // Local model fixture only. Pass --preview to open a test page on this same server.
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
@@ -5,9 +6,9 @@ import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import { launch, reviewFixtureTools, root, setValue, until } from './windows.mjs'
+import { launch, promptMacroTools, reviewFixtureTools, root, setValue, until } from './windows.mjs'
 
-const packages = path.resolve(process.env.RMT_OPTIONAL_ROOT || path.join(root, 'target', 'debug', 'optional-plugins'))
+const packages = path.resolve(process.env.RMT_OPTIONAL_ROOT || path.join(root, 'target', 'debug', 'plugins'))
 const home = await mkdtemp(path.join(os.tmpdir(), 'rmt-browser-errors-'))
 const plugin = 'rmt-browser', rawName = 'browser_switch', args = { tab_id: 'expired' }
 const model = 'local-browser', answer = '切换失败。'
@@ -114,6 +115,8 @@ try {
   await ui('document.querySelector("#tool-menu").hidePopover(); true')
   await setValue(app.main, role('composer'), '切换到标签页 expired')
   await click(role('send'))
+  await wait(`!!document.querySelector('[data-role=allow-once]') || !!document.querySelector('.toast')?.textContent.includes('重新核对后发送')`)
+  assert.ok(round>0, 'No model request after send: '+await ui("document.querySelector('.toast')?.textContent"))
   await click(role('allow-once'))
   if (preview) {
     await wait('!!document.querySelector(".tool-step[data-state=success]")')
@@ -135,7 +138,9 @@ try {
   console.log('PASS browser hint visible in chat, generic error only for the model')
 
   await click('[data-macro-id="macro-check"]')
+  await promptMacroTools(app.main,'rmt-browser')
   await reviewFixtureTools(app.main, steps)
+  await trustFixtureMacro(ui,'macro-check')
   await click(role('macro-run'))
   await click(role('macro-once'))
   await checkHint('.mr-fault')

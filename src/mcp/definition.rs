@@ -10,6 +10,7 @@ pub(super) fn approval(spec: &Value, hints: Option<&ToolAnnotations>) -> String 
     plugins::digest(&bytes)
 }
 
+#[allow(dead_code)] // Consumed by service builds and conformance tests.
 pub(crate) fn current_definition(spec: &Value, saved: &str) -> bool {
     if saved.is_empty() {
         return false;
@@ -23,6 +24,9 @@ pub(crate) fn current_definition(spec: &Value, saved: &str) -> bool {
         return false;
     }
     spec["definition"] == saved
+        || spec["compatibleMacroDefinitions"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|old| old == saved))
         || spec["equivalentMacroDefinition"] == saved
         || (spec["legacyDefinition"] == saved && legacy_compatible(spec))
 }
