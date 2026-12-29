@@ -209,6 +209,7 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contract_tests::{event, validate};
     use std::{fs, sync::mpsc};
 
     #[test]
@@ -247,13 +248,22 @@ mod tests {
             if mode == "blocked" {
                 assert!(manager.triggers.status()["errors"]["t"].is_string());
                 let mut grant = json!({"macroId":"m","revision":revision,"op":"trust"});
+                validate("permission", "params", &grant);
                 let preview = manager
                     .permission_request(&root, &registry, "macro.permission", &grant)
                     .unwrap();
+                validate("permission", "result", &preview);
                 grant["ticket"] = preview["ticket"].clone();
-                manager
+                validate("permission", "params", &grant);
+                let granted = manager
                     .permission_request(&root, &registry, "macro.permission", &grant)
                     .unwrap();
+                validate("permission", "result", &granted);
+                assert!(
+                    manager
+                        .permission_request(&root, &registry, "macro.permission", &grant)
+                        .is_err()
+                );
             }
             let (tx, rx) = mpsc::channel();
             let cancel = stops.clone();
@@ -263,6 +273,7 @@ mod tests {
                 request["gateVersion"] =
                     json!(stops.gate("ui", revision.as_str(), mode == "blocked", None));
             }
+            validate("ready", "params", &request);
             let result = manager
                 .handle(
                     &root,
@@ -271,25 +282,31 @@ mod tests {
                     &request,
                     None,
                     move |name, data| {
+                        event(name, &data);
                         // Stop inside the first notification. The actual worker
                         // process must never be started by this unit test.
                         if name == "macro.started" {
-                            cancel.stop("ui", data["id"].as_str().unwrap()).unwrap();
+                            validate("stop", "params", &json!({"id":data["id"]}));
+                            let stopped = cancel.stop("ui", data["id"].as_str().unwrap()).unwrap();
+                            validate("stop", "result", &stopped);
                         }
                         tx.send((name.to_owned(), data)).is_ok()
                     },
                 )
                 .unwrap();
+            validate("ready", "result", &result);
             if mode == "legacy" {
                 assert!(result.is_null());
                 assert_eq!(rx.try_recv().unwrap().0, "macro.trigger");
+                assert!(rx.try_recv().is_err());
                 assert!(manager.runs.by_id.is_empty());
                 continue;
             }
             assert_eq!(result["hostTriggers"], true);
             if mode == "blocked" {
                 let gate = json!({"revision":revision,"blocked":false,"gateVersion":stops.gate("ui", revision.as_str(), false, None)});
-                manager
+                validate("triggerGate", "params", &gate);
+                let unblocked = manager
                     .handle(
                         &root,
                         &registry,
@@ -299,6 +316,7 @@ mod tests {
                         |_, _| true,
                     )
                     .unwrap();
+                validate("triggerGate", "result", &unblocked);
                 assert!(rx.try_recv().is_err());
                 assert!(manager.runs.by_id.is_empty());
             } else {

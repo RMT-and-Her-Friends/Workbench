@@ -12,6 +12,8 @@ use std::{sync::Arc, thread};
 mod inbox;
 mod macro_engine;
 pub use macro_engine::Engine;
+#[cfg(test)]
+mod contract_tests;
 mod macros;
 mod receipts;
 use domain::valid_id;

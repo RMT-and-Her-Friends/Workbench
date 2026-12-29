@@ -27,6 +27,7 @@ function shape(value){
   if(!value||typeof value!=='object')return value
   if(Array.isArray(value))return value.map(shape)
   const out=sortedMap(value,shape)
+  if(Array.isArray(out.anyOf))out.anyOf.sort((a,b)=>JSON.stringify(a)<JSON.stringify(b)?-1:JSON.stringify(a)>JSON.stringify(b)?1:0)
   for(const key of ['required','enum','type'])if(Array.isArray(out[key]))out[key]=set(out[key])
   return out
 }

@@ -1,6 +1,6 @@
 [package]
 name = "rmt-macro-service"
-version = "1.7.0"
+version = "1.8.0"
 edition = "2024"
 rust-version = "1.92"
 license.workspace = true
@@ -44,3 +44,6 @@ windows = { version = "0.62.2", features = [
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+rmt-service-contract.workspace = true

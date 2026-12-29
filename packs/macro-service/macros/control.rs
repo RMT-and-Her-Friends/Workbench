@@ -207,6 +207,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let emit: Emit = Arc::new(move |name, event| {
             assert_eq!(name, "macro.pauseState");
+            crate::contract_tests::event(name, &event);
             tx.send(event).is_ok()
         });
         (RunControl::new("job", &Arc::default(), seconds, &emit), rx)

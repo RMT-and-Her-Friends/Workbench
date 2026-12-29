@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04, macos-15-intel, windows-2022, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
@@ -33,7 +33,12 @@ jobs:
         run: cargo fetch --locked
       - name: Build the reduced source tree and run portable plugin checks
         run: |
-          uname -sm
+          node -p "process.platform + ' ' + require('node:os').release() + ' ' + process.arch"
           rustc -Vv
           node --version
           node conformance/independent-host.mjs
+      # Hosted runners validate real processes and storage, independently
+      # of the interactive desktop and physical input tests.
+      - name: Exercise two independent v1 consumers on Windows
+        if: runner.os == 'Windows'
+        run: cargo test --locked --offline -p rmt-macro-service -p rmt-ai-service --test consumer

@@ -90,6 +90,15 @@ pub fn remove(owner: &str) {
 pub fn resume(store: &Store, request: &host::Request) {
     // The snapshot is sent while holding the same lock as the next delta.
     let _lock = host::EVENTS.lock().unwrap();
+    host::reply(
+        &host::Proxy,
+        &request.epoch,
+        request.id,
+        Ok(snapshot(store)),
+    );
+}
+
+pub(crate) fn snapshot(store: &Store) -> Value {
     let current = LIVE.lock().unwrap();
     let mut rows = vec![];
     for (id, s) in current.iter() {
@@ -105,12 +114,7 @@ pub fn resume(store: &Store, request: &host::Request) {
             "approval":s.approval,"round":s.round,"done":s.end.as_ref().map(|(_,v)|v)
         }));
     }
-    host::reply(
-        &host::Proxy,
-        &request.epoch,
-        request.id,
-        Ok(Value::Array(rows)),
-    );
+    Value::Array(rows)
 }
 impl Stream {
     // Keep the published answer visible until an authenticated replacement

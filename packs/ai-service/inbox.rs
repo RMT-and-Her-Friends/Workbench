@@ -1,7 +1,7 @@
 //! Only the queued command and then its running generation own the stop flag.
 //! A late stop cannot overwrite an already settled generation's final event.
 use crate::{
-    ai::Command,
+    ai::{Command, GenerationEvents},
     domain,
     host::{self, Request},
 };
@@ -18,7 +18,7 @@ use std::{
 
 #[derive(Default)]
 pub struct Inbox {
-    live: HashMap<(String, String), Weak<AtomicBool>>,
+    live: HashMap<(String, String), Weak<GenerationEvents>>,
 }
 
 impl Inbox {
@@ -43,16 +43,18 @@ impl Inbox {
                 waiting = Some(check);
             }
             "ai.generate" if domain::valid_id(job) => {
-                if existing.is_some_and(|f| !f.load(Ordering::Acquire)) {
+                if existing.is_some_and(|f| !f.cancelled.load(Ordering::Acquire)) {
                     return Some(Err("该任务已经在运行".into()));
                 }
-                let flag = Arc::new(AtomicBool::new(false));
-                self.live.insert(key, Arc::downgrade(&flag));
-                stop = Some(flag);
+                let events = Arc::new(GenerationEvents::new(&request.epoch, job, |frame| {
+                    host::send(&host::Proxy, frame)
+                }));
+                self.live.insert(key, Arc::downgrade(&events));
+                stop = Some(events);
             }
             "ai.stop" => {
-                if let Some(flag) = existing {
-                    let settled = flag.swap(true, Ordering::AcqRel);
+                if let Some(events) = existing {
+                    let settled = events.stop();
                     return Some(Ok(if settled {
                         json!({"settled":true})
                     } else {
@@ -120,7 +122,7 @@ mod tests {
             flag.store(true, Ordering::Release);
             assert_eq!(queued.skip_cancelled(), !method.starts_with("ai.cancel"));
             if method == "ai.generate" {
-                assert!(!queued.stop.unwrap().load(Ordering::Acquire));
+                assert!(!queued.stop.unwrap().cancelled.load(Ordering::Acquire));
             }
         }
     }
@@ -139,8 +141,9 @@ mod tests {
                 )
                 .is_none()
         );
-        let flag = rx.recv().unwrap().stop.unwrap();
-        assert!(!flag.swap(true, Ordering::AcqRel));
+        let events = rx.recv().unwrap().stop.unwrap();
+        events.admit();
+        events.finish(json!({"error":null}), || {});
         assert_eq!(
             inbox
                 .dispatch(&tx, command("page", "ai.stop"), None, Default::default())
@@ -172,9 +175,16 @@ mod tests {
                     .unwrap(),
                 Value::Null
             );
-            assert_eq!(active.load(Ordering::Acquire), epoch == "a");
+            assert_eq!(active.cancelled.load(Ordering::Acquire), epoch == "a");
         }
-        assert!(rx.recv().unwrap().stop.unwrap().load(Ordering::Acquire));
+        assert!(
+            rx.recv()
+                .unwrap()
+                .stop
+                .unwrap()
+                .cancelled
+                .load(Ordering::Acquire)
+        );
     }
     #[test]
     fn rejected_enqueue_neither_leaves_a_live_job_nor_starts_an_idle_waiter() {

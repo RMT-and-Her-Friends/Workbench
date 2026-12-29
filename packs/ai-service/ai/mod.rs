@@ -1,6 +1,10 @@
 //! Chat IPC and lifetime management for in-flight generations.
 mod completion;
+#[cfg(test)]
+mod contracts;
 mod delivery;
+mod events;
+pub(crate) use events::GenerationEvents;
 mod macro_edit;
 mod organize;
 mod repair;
@@ -31,21 +35,13 @@ struct Generation {
     id: String,
     chat_id: String,
     approval: Arc<Approval>,
-    cancelled: Arc<AtomicBool>,
+    events: Arc<GenerationEvents>,
     thread: JoinHandle<()>,
 }
 
 impl Drop for Generation {
     fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
-    }
-}
-
-fn finish_generation(proxy: &Proxy, epoch: &str, id: &str, flag: &AtomicBool, mut data: Value) {
-    // Saving settings can race a normal completion. Only the winner notifies the UI.
-    if !flag.swap(true, Ordering::AcqRel) {
-        data["id"] = Value::from(id);
-        send(proxy, json!({"epoch":epoch,"event":"ai.done","data":data}));
+        self.events.stop();
     }
 }
 
@@ -107,10 +103,8 @@ fn confirmed_connection(store: &Store, params: &Value) -> Result<(String, String
 
 fn generate(
     candidate: &mut delivery::Candidate,
-    proxy: Proxy,
-    request: &Request,
     policies: &mut Policies,
-    stop: Option<Arc<AtomicBool>>,
+    events: Arc<GenerationEvents>,
 ) -> Result<(Generation, std::sync::mpsc::Sender<()>), String> {
     let (base, model, id) = candidate.identity();
     let key = std::mem::take(&mut candidate.key);
@@ -127,31 +121,18 @@ fn generate(
             .or_default()
             .clone()
     };
-    let cancelled = stop.unwrap_or_default();
+    let cancelled = events.cancelled.clone();
     let agent = Agent::new(selection, grants, entries, cancelled.clone())?;
     let (start, ready) = std::sync::mpsc::channel();
     let approval = agent.approval.clone();
-    let flag = cancelled.clone();
+    let stream = events.clone();
     let job = id.clone();
-    let epoch = request.epoch.clone();
     let thread = thread::Builder::new()
         .name("ai-chat".into())
         .spawn(move || {
-            if ready.recv().is_err() {
+            if ready.recv().is_err() || cancelled.load(Ordering::Acquire) {
                 return;
             }
-            if flag.load(Ordering::Acquire) {
-                send(
-                    &proxy,
-                    json!({"epoch":epoch,"event":"ai.done","data":{"id":job,"stopped":true}}),
-                );
-                return;
-            }
-            let event = |name: &str, mut data: Value| {
-                data["id"] = Value::String(job.clone());
-                !flag.load(Ordering::Acquire)
-                    && send(&proxy, json!({"epoch":epoch,"event":name,"data":data}))
-            };
             let mut output = Sha256::new();
             let result = tracked(&job, "chat", "对话生成", "model", || {
                 agent.run(
@@ -163,37 +144,29 @@ fn generate(
                             &model,
                             messages,
                             tools,
-                            flag.clone(),
+                            cancelled.clone(),
                             |text| {
                                 if completion.is_some() {
                                     output.update(text.as_bytes());
                                 }
-                                event("ai.delta", json!({"text":text}))
+                                stream.publish("ai.delta", json!({"text":text}))
                             },
                         )
                     },
                     |mut update| {
                         ai_store::bound_notice(&mut update["step"]["output"]);
-                        event("ai.tool", update)
+                        stream.publish("ai.tool", update)
                     },
                 )
             });
-            if result.is_ok()
-                && let Some(done) = completion
-            {
-                let _ = done.set(output.finalize().into());
-            }
+            let proof = completion.filter(|_| result.is_ok());
             let mut done = json!({"error":result.err()});
             ai_store::bound_notice(&mut done["error"]);
-            if flag.swap(true, Ordering::AcqRel) {
-                send(
-                    &proxy,
-                    json!({"epoch":epoch,"event":"ai.done","data":{"id":job,"stopped":true}}),
-                );
-            } else {
-                done["id"] = job.into();
-                send(&proxy, json!({"epoch":epoch,"event":"ai.done","data":done}));
-            }
+            stream.finish(done, || {
+                if let Some(proof) = proof {
+                    let _ = proof.set(output.finalize().into());
+                }
+            });
         })
         .map_err(|_| "无法启动模型请求。")?;
     Ok((
@@ -201,7 +174,7 @@ fn generate(
             id,
             chat_id,
             approval,
-            cancelled,
+            events,
             thread,
         },
         start,
@@ -243,7 +216,7 @@ pub(crate) struct Command {
     pub cancelled: Arc<AtomicBool>,
     pub idle: Option<std::sync::mpsc::Sender<bool>>,
     pub request: Request,
-    pub stop: Option<Arc<AtomicBool>>,
+    pub stop: Option<Arc<GenerationEvents>>,
     pub repair_owner: Option<String>,
 }
 
@@ -356,7 +329,9 @@ pub(crate) fn serve(
             delivery = delivery::Delivery::default();
             last_epoch.clone_from(&request.epoch);
         }
-        jobs.retain(|job| !job.cancelled.load(Ordering::Acquire) && !job.thread.is_finished());
+        jobs.retain(|job| {
+            !job.events.cancelled.load(Ordering::Acquire) && !job.thread.is_finished()
+        });
         assistance.retain(|_, job| !job.finished());
         let params = &request.params;
         let request_trace = matches!(
@@ -402,7 +377,7 @@ pub(crate) fn serve(
             Operation::Open => {
                 let result = store.load();
                 let mut catalog = registry.snapshot();
-                if result.is_err() {
+                if result.is_err() && catalog.is_object() {
                     // Macros and plugin views still need their catalog when chat storage is offline.
                     send(
                         &proxy,
@@ -478,12 +453,9 @@ pub(crate) fn serve(
                         delivery.invalidate();
                         // Workers hold their own Arc<Grants>, even when only the key changes.
                         for job in jobs.drain(..) {
-                            finish_generation(
-                                &proxy,
-                                &request.epoch,
-                                &job.id,
-                                &job.cancelled,
+                            job.events.finish(
                                 json!({"stopped":true,"error":"连接设置已更改，已停止生成。"}),
+                                || {},
                             );
                         }
                         policies.clear();
@@ -580,7 +552,10 @@ pub(crate) fn serve(
                 }
             }
             Operation::Generate => {
-                if stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire)) {
+                if stop
+                    .as_ref()
+                    .is_some_and(|s| s.cancelled.load(Ordering::Acquire))
+                {
                     // Stopped while queued. The IPC handler already acknowledged it.
                     Ok(Value::Null)
                 } else if jobs.len() >= 4
@@ -604,10 +579,8 @@ pub(crate) fn serve(
                                 }
                                 let (job, start) = generate(
                                     &mut candidate,
-                                    proxy.clone(),
-                                    &request,
                                     &mut policies,
-                                    stop,
+                                    stop.ok_or("请求编号无效。")?,
                                 )?;
                                 let receipt = candidate.commit(&store, &mut delivery)?;
                                 Ok((job, start, receipt))
@@ -620,8 +593,9 @@ pub(crate) fn serve(
                             turn["revision"] = receipt["revision"].clone();
                             turn["count"] = receipt["messageCount"].clone();
                             send(&proxy, json!({"event":"ai.lifecycle","data":turn}));
-                            jobs.push(job);
                             reply(&proxy, &request.epoch, request.id, Ok(receipt));
+                            job.events.admit();
+                            jobs.push(job);
                             let _ = start.send(());
                             continue;
                         }

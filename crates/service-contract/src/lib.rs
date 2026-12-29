@@ -54,11 +54,14 @@ pub fn validate(contract: &Value) -> Result<(), String> {
 
 // Only wire-relevant fields participate, never presentation labels,
 // executable paths, build versions or the local startup policy. Every array
-// in this subset is a set of ASCII names.
+// in this subset is an unordered set of ASCII names or shape alternatives.
 fn normalize(value: &mut Value) {
     match value {
         Value::Object(map) => map.values_mut().for_each(normalize),
-        Value::Array(items) => items.sort_unstable_by(|a, b| a.as_str().cmp(&b.as_str())),
+        Value::Array(items) => {
+            items.iter_mut().for_each(normalize);
+            items.sort_by_cached_key(Value::to_string);
+        }
         _ => (),
     }
 }
@@ -99,8 +102,8 @@ pub fn digest(contract: &Value) -> String {
             }
         }
     }
-    normalize(&mut wire);
     wire.sort_all_objects();
+    normalize(&mut wire);
     use std::fmt::Write;
     let mut hex = String::with_capacity(64);
     for b in Sha256::digest(wire.to_string().as_bytes()) {

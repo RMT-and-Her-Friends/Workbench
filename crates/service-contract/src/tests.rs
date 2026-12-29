@@ -97,3 +97,34 @@ fn schema_rejects_unimplemented_vocabulary_and_errors_never_include_payload() {
         assert!(validate(&c).is_err());
     }
 }
+
+#[test]
+fn bounded_alternatives_are_checked_and_match_the_node_digest() {
+    let mut c = json!({"contractId":"sample/v1","operations":{"lookup":{"result":{"anyOf":[{"type":"object","maxProperties":0},{"type":"string","enum":["yes","no"]},{"type":"null"}]}}}});
+    validate(&c).unwrap();
+    let expected = "cbeee998d014a43547fc90e2268aef9a298a8255f9d3f233a174ad6fab542026";
+    assert_eq!(digest(&c), expected);
+    let shape = &mut c["operations"]["lookup"]["result"];
+    for good in [json!({}), json!("yes"), Value::Null] {
+        check(shape, &good).unwrap();
+    }
+    for bad in [json!({"private":"secret"}), json!("private"), json!([])] {
+        assert!(!check(shape, &bad).unwrap_err().contains("private"));
+    }
+    shape["anyOf"][1]["enum"] = json!(["no", "yes"]);
+    shape["anyOf"].as_array_mut().unwrap().reverse();
+    assert_eq!(digest(&c), expected);
+    for bad in [
+        json!({"type":"object","maxProperties":-1}),
+        json!({"type":"object","maxProperties":129}),
+        json!({"type":"object","properties":{"x":{"type":"string"}},"required":["x"],"maxProperties":0}),
+        json!({"anyOf":[{"type":"null"}]}),
+        json!({"anyOf":[{"type":"number"},{"type":"number"}]}),
+        json!({"anyOf":[{"type":"string"},null]}),
+        json!({"anyOf":[{"type":"string"},{"type":"null"}],"type":"string"}),
+        json!({"anyOf":vec![json!({"type":"null"});9]}),
+    ] {
+        c["operations"]["lookup"]["result"] = bad;
+        assert!(validate(&c).is_err());
+    }
+}

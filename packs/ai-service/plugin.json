@@ -1,112 +1,1110 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "rmt-ai-service",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "displayName": "AI 服务",
   "description": "模型连接、会话存储和 Agent 运行。",
   "extensions": {
     "local.rmt.workbench": {
       "requires": {
-        "host": ">=1.0.0, <2.0.0",
-        "capabilities": [
-          "tools.callerPolicy.v1",
-          "mcp.metadata.v1",
-          "services.capabilities.v1",
-          "services.skills.v1",
-          "services.inputs.v1",
-          "services.approvals.v1",
-          "services.registration.v1"
-        ]
+        "host": ">=1.1.0, <2.0.0",
+        "capabilities": ["tools.callerPolicy.v1","mcp.metadata.v1","services.capabilities.v1","services.skills.v1","services.inputs.v1","services.approvals.v1","services.registration.v1","services.shapes.v2"]
       },
       "runtimeService": {
         "api": 1,
         "executable": "bin/rmt-ai-service.exe",
-        "permissions": [
-          "data.root",
-          "window.session",
-          "journal.write",
-          "tools.catalog",
-          "tools.remember",
-          "service.inputs"
-        ],
-        "inputs": [
-          "BASE_URL",
-          "MODEL",
-          "API_KEY"
-        ],
+        "permissions": ["data.root","window.session","journal.write","tools.catalog","tools.remember","service.inputs"],
+        "inputs": ["BASE_URL","MODEL","API_KEY"],
         "taskSource": "chat",
-        "provides": {
-          "ai": 1
-        },
+        "provides": {"ai":1},
         "contract": {
-          "requires": [
-            "ai.agent"
-          ],
+          "requires": ["ai.agent"],
           "operations": {
-            "prepare": {"result": {"type": "object", "properties": {"ticket": {"type": "string"}}, "required": ["ticket"]}},
-            "generate": {"write": true, "params": {"type": "object", "properties": {"id": {"type": "string"}, "chatId": {"type": "string"}, "ticket": {"type": "string"}}, "required": ["id", "chatId", "ticket"]}},
-            "stop": {"params": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
-            "discard": {},
-            "revoke": {"write": true},
-            "assistance": {"requires": ["model.assistance"], "optional": true},
-            "complete": {"requires": ["model.assistance"], "timeout": 615000, "optional": true},
-            "cancelComplete": {"requires": ["model.assistance"], "optional": true},
-            "editMacro": {"requires": ["model.assistance"], "timeout": 615000, "optional": true},
-            "cancelEditMacro": {"requires": ["model.assistance"], "optional": true},
-            "organize": {"requires": ["model.assistance"], "timeout": 615000, "optional": true},
-            "organizers": {"requires": ["model.assistance"], "optional": true},
-            "cancelOrganize": {"requires": ["model.assistance"], "optional": true},
-            "repair": {"requires": ["model.assistance"], "runAuthority": "macro", "timeout": 615000, "optional": true},
-            "repairers": {"requires": ["model.assistance"], "optional": true},
-            "repairScene": {
-              "requires": ["model.assistance"], "runAuthority": "macro", "optional": true,
-              "params": {"type": "object", "properties": {"id": {"type": "string"}, "runId": {"type": "string"}, "scope": {"type": "string", "enum": ["window", "foreground", "desktop"]}}, "required": ["id", "runId", "scope"]},
-              "result": {"type": "string"},
-              "approval": {"kind": "action", "field": "scope", "target": "windowTitle", "choices": {
-                "desktop": "截取整个桌面，仅返回给请求插件作本机预览",
-                "foreground": "读取窗口信息并截取当前前台窗口，仅返回给请求插件作本机预览",
-                "window": "读取窗口列表并按标题截取目标窗口，仅返回给请求插件作本机预览"
-              }}
+            "prepare": {
+              "result": {
+                "type": "object",
+                "properties": {
+                  "ticket": {"type":"string"},
+                  "preview": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "base": {"type":"string"},
+                          "model": {"type":"string"},
+                          "kind": {"type":"string","enum":["ask","retry","summary"]},
+                          "questions": {"type":"integer"},
+                          "answers": {"type":"integer"},
+                          "tools": {"type":"integer"},
+                          "skill": {"type":"boolean"},
+                          "summary": {"anyOf":[{"type":"string"},{"type":"null"}]}
+                        },
+                        "required": ["base","model","kind","questions","answers","tools","skill","summary"]
+                      },
+                      {"type":"null"}
+                    ]
+                  }
+                },
+                "required": ["ticket","preview"]
+              },
+              "params": {
+                "type": "object",
+                "properties": {
+                  "id": {"type":"string"},
+                  "chatId": {"type":"string"},
+                  "forkId": {"type":"string"},
+                  "kind": {"type":"string","enum":["ask","retry","summary"]},
+                  "base": {"type":"string"},
+                  "model": {"type":"string"},
+                  "tools": {"type":"array","items":{"type":"string"}},
+                  "content": {"type":"string"},
+                  "updated": {"type":"integer"},
+                  "revision": {"anyOf":[{"type":"string"},{"type":"null"}]}
+                },
+                "required": ["id","chatId","forkId","kind","base","model","tools","content","updated"]
+              }
             },
-            "cancelRepair": {"requires": ["model.assistance"], "optional": true},
-            "macroEditor": {"requires": ["model.assistance"], "optional": true},
-            "models": {"requires": ["ai.models"], "timeout": 45000},
-            "configure": {"requires": ["ai.models"], "write": true},
-            "history": {"requires": ["ai.sessions"], "result": {"type": "object", "properties": {"chats": {"type": "array"}, "settings": {"type": "object"}}, "required": ["chats", "settings"]}},
-            "read": {"requires": ["ai.sessions"], "params": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}, "result": {"type": "object", "properties": {"id": {"type": "string"}, "revision": {"type": "string"}, "messages": {"type": "array"}}, "required": ["id", "revision", "messages"]}},
-            "search": {"requires": ["ai.sessions"], "result": {"type": "array"}},
-            "writeStatus": {"receipt": "status", "requires": ["ai.sessions"], "params": {"type": "object", "properties": {"operationId": {"type": "string"}}, "required": ["operationId"]}, "result": {"type": "object", "properties": {"state": {"type": "string", "enum": ["committed", "failed", "unknown"]}, "revision": {"type": "string"}, "current": {"type": "boolean"}}, "required": ["state"]}},
-            "put": {"requires": ["ai.sessions"], "write": true, "timeout": 120000, "params": {"type": "object", "properties": {"id": {"type": "string"}, "messages": {"type": "array"}, "operationId": {"type": "string"}}, "required": ["id", "messages"]}, "result": {"type": "object", "properties": {"revision": {"type": "string"}}, "required": ["revision"]}},
-            "delete": {"requires": ["ai.sessions"], "write": true, "params": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
-            "open": {"requires": ["ai.sessions", "ai.models"], "optional": true},
-            "streams": {"requires": ["ai.sessions", "ai.agent"], "result": {"type": "array"}},
+            "generate": {
+              "write": true,
+              "params": {
+                "type": "object",
+                "properties": {
+                  "id": {"type":"string"},
+                  "chatId": {"type":"string"},
+                  "forkId": {"type":"string"},
+                  "kind": {"type":"string","enum":["ask","retry","summary"]},
+                  "base": {"type":"string"},
+                  "model": {"type":"string"},
+                  "tools": {"type":"array","items":{"type":"string"}},
+                  "content": {"type":"string"},
+                  "updated": {"type":"integer"},
+                  "ticket": {"type":"string"},
+                  "decision": {"type":"string","enum":["send","fresh","include"]},
+                  "revision": {"anyOf":[{"type":"string"},{"type":"null"}]}
+                },
+                "required": ["id","chatId","forkId","kind","base","model","tools","content","updated","ticket","decision"]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {"revision":{"type":"string"},"title":{"type":"string"},"messageCount":{"type":"integer"}},
+                    "required": ["revision","title","messageCount"]
+                  },
+                  {"type":"null"}
+                ]
+              }
+            },
+            "stop": {
+              "params": {"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},
+              "result": {
+                "anyOf": [
+                  {"type":"object","properties":{"settled":{"type":"boolean"}},"required":["settled"]},
+                  {"type":"null"}
+                ]
+              }
+            },
+            "discard": {
+              "params": {"type":"object","properties":{"ticket":{"type":"string"}},"required":["ticket"]},
+              "result": {"type":"null"}
+            },
+            "revoke": {
+              "write": true,
+              "params": {"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},
+              "result": {"type":"null"}
+            },
+            "assistance": {
+              "requires": ["model.assistance"],
+              "optional": true,
+              "params": {"anyOf":[{"type":"object","maxProperties":0},{"type":"null"}]},
+              "result": {
+                "type": "object",
+                "properties": {"base":{"type":"string"},"model":{"type":"string"}},
+                "required": ["base","model"]
+              }
+            },
+            "complete": {
+              "requires": ["model.assistance"],
+              "timeout": 615000,
+              "optional": true,
+              "params": {
+                "type": "object",
+                "properties": {
+                  "id": {"type":"string"},
+                  "base": {"type":"string"},
+                  "model": {"type":"string"},
+                  "prompt": {"type":"string"}
+                },
+                "required": ["id","base","model","prompt"]
+              },
+              "result": {"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}
+            },
+            "cancelComplete": {
+              "requires": ["model.assistance"],
+              "optional": true,
+              "params": {"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},
+              "result": {"type":"null"}
+            },
+            "editMacro": {
+              "requires": ["model.assistance"],
+              "timeout": 615000,
+              "optional": true,
+              "params": {
+                "type": "object",
+                "properties": {
+                  "id": {"type":"string"},
+                  "provider": {"type":"string","enum":["ai"]},
+                  "base": {"type":"string"},
+                  "model": {"type":"string"},
+                  "context": {
+                    "type": "object",
+                    "properties": {
+                      "mode": {"type":"string","enum":["draft","edit","diagnose","inspect"]},
+                      "instruction": {"type":"string"},
+                      "steps": {"type":"array","items":{"type":"object"}},
+                      "catalog": {"type":"array","items":{"type":"object"}},
+                      "failure": {"anyOf":[{"type":"string"},{"type":"null"}]}
+                    },
+                    "required": ["mode","instruction","steps","catalog"]
+                  }
+                },
+                "required": ["id","provider","base","model","context"]
+              },
+              "result": {
+                "type": "object",
+                "properties": {
+                  "summary": {"type":"string"},
+                  "steps": {"type":"array","items":{"type":"object"}},
+                  "changes": {"type":"array","items":{"type":"object"}}
+                },
+                "required": ["summary"]
+              }
+            },
+            "cancelEditMacro": {
+              "requires": ["model.assistance"],
+              "optional": true,
+              "params": {"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},
+              "result": {"type":"null"}
+            },
+            "organize": {
+              "requires": ["model.assistance"],
+              "timeout": 615000,
+              "optional": true,
+              "params": {
+                "type": "object",
+                "properties": {
+                  "id": {"type":"string"},
+                  "provider": {"type":"string"},
+                  "context": {
+                    "type": "object",
+                    "properties": {
+                      "events": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "index": {"type":"integer"},
+                            "action": {"type":"string"},
+                            "source": {"type":"string"},
+                            "gapMs": {"type":"integer"},
+                            "window": {"anyOf":[{"type":"string"},{"type":"null"}]},
+                            "detail": {"anyOf":[{"type":"string"},{"type":"null"}]},
+                            "control": {"anyOf":[{"type":"string"},{"type":"null"}]}
+                          },
+                          "required": ["index","action","source","gapMs"]
+                        }
+                      },
+                      "candidates": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "id": {"type":"string"},
+                            "kind": {"type":"string"},
+                            "start": {"type":"integer"},
+                            "end": {"type":"integer"},
+                            "title": {"type":"string"}
+                          },
+                          "required": ["id","kind","start","end","title"]
+                        }
+                      }
+                    },
+                    "required": ["events","candidates"]
+                  },
+                  "base": {"type":"string"},
+                  "model": {"type":"string"},
+                  "frames": {
+                    "anyOf": [
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {"index":{"type":"integer"},"image":{"type":"string"}},
+                          "required": ["index","image"]
+                        }
+                      },
+                      {"type":"null"}
+                    ]
+                  }
+                },
+                "required": ["id","provider","context"]
+              },
+              "result": {
+                "type": "object",
+                "properties": {
+                  "summary": {"type":"string"},
+                  "suggestions": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {"id":{"type":"string"},"reason":{"type":"string"}},
+                      "required": ["id","reason"]
+                    }
+                  }
+                },
+                "required": ["summary","suggestions"]
+              }
+            },
+            "organizers": {
+              "requires": ["model.assistance"],
+              "optional": true,
+              "params": {"anyOf":[{"type":"object","maxProperties":0},{"type":"null"}]},
+              "result": {
+                "type": "object",
+                "properties": {
+                  "base": {"type":"string"},
+                  "model": {"type":"string"},
+                  "plugins": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {"type":"string"},
+                        "title": {"type":"string"},
+                        "plugin": {"type":"string"},
+                        "argumentKiB": {"anyOf":[{"type":"integer"},{"type":"null"}]}
+                      },
+                      "required": ["id","title","plugin","argumentKiB"]
+                    }
+                  }
+                },
+                "required": ["base","model","plugins"]
+              }
+            },
+            "cancelOrganize": {
+              "requires": ["model.assistance"],
+              "optional": true,
+              "params": {"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},
+              "result": {"type":"null"}
+            },
+            "repair": {
+              "requires": ["model.assistance"],
+              "runAuthority": "macro",
+              "timeout": 615000,
+              "optional": true,
+              "params": {
+                "type": "object",
+                "properties": {
+                  "id": {"type":"string"},
+                  "provider": {"type":"string"},
+                  "runId": {"type":"string"},
+                  "context": {
+                    "type": "object",
+                    "properties": {
+                      "error": {"type":"string"},
+                      "scope": {"type":"string","enum":["window","foreground","desktop"]},
+                      "methods": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {"type":{"type":"string"},"label":{"anyOf":[{"type":"string"},{"type":"null"}]}},
+                          "required": ["type"]
+                        }
+                      },
+                      "candidates": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {"id":{"type":"string"},"title":{"type":"string"}},
+                          "required": ["id","title"]
+                        }
+                      }
+                    },
+                    "required": ["error","scope","methods","candidates"]
+                  },
+                  "base": {"type":"string"},
+                  "model": {"type":"string"},
+                  "image": {"anyOf":[{"type":"string"},{"type":"null"}]}
+                },
+                "required": ["id","provider","runId","context"]
+              },
+              "result": {
+                "type": "object",
+                "properties": {
+                  "summary": {"type":"string"},
+                  "suggestions": {
+                    "type": "array",
+                    "items": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "properties": {"id":{"type":"string"},"reason":{"type":"string"}},
+                          "required": ["id","reason"]
+                        },
+                        {
+                          "type": "object",
+                          "properties": {"text":{"type":"string"},"reason":{"type":"string"}},
+                          "required": ["text","reason"]
+                        }
+                      ]
+                    }
+                  }
+                },
+                "required": ["summary","suggestions"]
+              }
+            },
+            "repairers": {
+              "requires": ["model.assistance"],
+              "optional": true,
+              "params": {"anyOf":[{"type":"object","maxProperties":0},{"type":"null"}]},
+              "result": {
+                "type": "object",
+                "properties": {
+                  "base": {"type":"string"},
+                  "model": {"type":"string"},
+                  "plugins": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {"type":"string"},
+                        "title": {"type":"string"},
+                        "plugin": {"type":"string"},
+                        "argumentKiB": {"anyOf":[{"type":"integer"},{"type":"null"}]}
+                      },
+                      "required": ["id","title","plugin","argumentKiB"]
+                    }
+                  }
+                },
+                "required": ["base","model","plugins"]
+              }
+            },
+            "repairScene": {
+              "requires": ["model.assistance"],
+              "runAuthority": "macro",
+              "optional": true,
+              "params": {
+                "type": "object",
+                "properties": {
+                  "id": {"type":"string"},
+                  "runId": {"type":"string"},
+                  "scope": {"type":"string","enum":["window","foreground","desktop"]},
+                  "windowTitle": {
+                    "anyOf": [
+                      {"type":"string"},
+                      {
+                        "type": "object",
+                        "properties": {
+                          "title": {"type":"string"},
+                          "titleContains": {"type":"string"},
+                          "class": {"type":"string"},
+                          "process": {"type":"string"}
+                        }
+                      },
+                      {"type":"null"}
+                    ]
+                  }
+                },
+                "required": ["id","runId","scope"]
+              },
+              "result": {"type":"string"},
+              "approval": {
+                "kind": "action",
+                "field": "scope",
+                "target": "windowTitle",
+                "choices": {
+                  "desktop": "截取整个桌面，仅返回给请求插件作本机预览",
+                  "foreground": "读取窗口信息并截取当前前台窗口，仅返回给请求插件作本机预览",
+                  "window": "读取窗口列表并按标题截取目标窗口，仅返回给请求插件作本机预览"
+                }
+              }
+            },
+            "cancelRepair": {
+              "requires": ["model.assistance"],
+              "optional": true,
+              "params": {"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},
+              "result": {"type":"null"}
+            },
+            "macroEditor": {
+              "requires": ["model.assistance"],
+              "optional": true,
+              "params": {"anyOf":[{"type":"object","maxProperties":0},{"type":"null"}]},
+              "result": {
+                "type": "object",
+                "properties": {
+                  "base": {"type":"string"},
+                  "model": {"type":"string"},
+                  "plugins": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {"type":"string"},
+                        "title": {"type":"string"},
+                        "plugin": {"type":"string"},
+                        "argumentKiB": {"anyOf":[{"type":"integer"},{"type":"null"}]}
+                      },
+                      "required": ["id","title","plugin","argumentKiB"]
+                    }
+                  }
+                },
+                "required": ["base","model","plugins"]
+              }
+            },
+            "models": {
+              "requires": ["ai.models"],
+              "timeout": 45000,
+              "params": {
+                "type": "object",
+                "properties": {"base":{"type":"string"},"key":{"type":"string"}},
+                "required": ["base"]
+              },
+              "result": {"type":"array","items":{"type":"string"}}
+            },
+            "configure": {
+              "requires": ["ai.models"],
+              "write": true,
+              "params": {
+                "type": "object",
+                "properties": {
+                  "base": {"type":"string"},
+                  "model": {"type":"string"},
+                  "key": {"type":"string"},
+                  "confirmStop": {"type":"boolean"},
+                  "checkRunning": {"type":"boolean"}
+                },
+                "required": ["base","model"]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {"base":{"type":"string"},"model":{"type":"string"},"hasKey":{"type":"boolean"}},
+                    "required": ["base","model","hasKey"]
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "interrupts": {
+                        "type": "object",
+                        "properties": {
+                          "generating": {"type":"integer"},
+                          "waiting": {"type":"integer"},
+                          "assisting": {"type":"integer"}
+                        },
+                        "required": ["generating","waiting","assisting"]
+                      }
+                    },
+                    "required": ["interrupts"]
+                  }
+                ]
+              }
+            },
+            "history": {
+              "requires": ["ai.sessions"],
+              "result": {
+                "type": "object",
+                "properties": {
+                  "settings": {
+                    "type": "object",
+                    "properties": {"base":{"type":"string"},"model":{"type":"string"},"hasKey":{"type":"boolean"}},
+                    "required": ["base","model","hasKey"]
+                  },
+                  "chats": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {"type":"string"},
+                        "title": {"type":"string"},
+                        "created": {"type":"integer"},
+                        "updated": {"type":"integer"},
+                        "revision": {"type":"string"}
+                      },
+                      "required": ["id","title","created","updated","revision"]
+                    }
+                  },
+                  "warning": {"type":"string"}
+                },
+                "required": ["settings","chats"]
+              },
+              "params": {"anyOf":[{"type":"object","maxProperties":0},{"type":"null"}]}
+            },
+            "read": {
+              "requires": ["ai.sessions"],
+              "params": {"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},
+              "result": {
+                "type": "object",
+                "properties": {
+                  "id": {"type":"string"},
+                  "title": {"type":"string"},
+                  "created": {"type":"integer"},
+                  "updated": {"type":"integer"},
+                  "revision": {"type":"string"},
+                  "messages": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "role": {"type":"string","enum":["user","assistant"]},
+                        "content": {"type":"string"},
+                        "model": {"type":"string"},
+                        "error": {"type":"string"},
+                        "status": {"type":"string","enum":["streaming","stopped","error","done"]},
+                        "steps": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "seq": {"type":"integer"},
+                              "round": {"type":"integer"},
+                              "name": {"type":"string"},
+                              "state": {
+                                "type": "string",
+                                "enum": ["queued","approval","running","success","error","denied","stopped"]
+                              },
+                              "input": {"type":"string"},
+                              "output": {"type":"string"}
+                            },
+                            "required": ["seq","round","name","state","input","output"]
+                          }
+                        },
+                        "interrupted": {
+                          "type": "object",
+                          "properties": {
+                            "role": {"type":"string","enum":["assistant"]},
+                            "content": {"type":"string"},
+                            "model": {"type":"string"},
+                            "error": {"type":"string"},
+                            "status": {"type":"string","enum":["streaming","stopped","error"]}
+                          },
+                          "required": ["role","content"]
+                        }
+                      },
+                      "required": ["role","content"]
+                    }
+                  }
+                },
+                "required": ["id","title","created","updated","revision","messages"]
+              }
+            },
+            "search": {
+              "requires": ["ai.sessions"],
+              "result": {
+                "anyOf": [
+                  {"type":"array","items":{"type":"string"}},
+                  {
+                    "type": "object",
+                    "properties": {"ids":{"type":"array","items":{"type":"string"}},"skipped":{"type":"integer"}},
+                    "required": ["ids","skipped"]
+                  }
+                ]
+              },
+              "params": {
+                "type": "object",
+                "properties": {"query":{"type":"string"},"reportSkipped":{"type":"boolean"}},
+                "required": ["query"]
+              }
+            },
+            "writeStatus": {
+              "receipt": "status",
+              "requires": ["ai.sessions"],
+              "params": {"type":"object","properties":{"operationId":{"type":"string"}},"required":["operationId"]},
+              "result": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "state": {"type":"string","enum":["committed"]},
+                      "current": {"type":"boolean"},
+                      "method": {"type":"string"},
+                      "object": {"type":"string"},
+                      "baseRevision": {"type":"string"},
+                      "revision": {"type":"string"},
+                      "digest": {"type":"string"},
+                      "value": {
+                        "type": "object",
+                        "properties": {
+                          "revision": {"type":"string"},
+                          "interrupted": {
+                            "type": "object",
+                            "properties": {
+                              "role": {"type":"string","enum":["assistant"]},
+                              "content": {"type":"string"},
+                              "model": {"type":"string"},
+                              "error": {"type":"string"},
+                              "status": {"type":"string","enum":["streaming","stopped","error"]}
+                            },
+                            "required": ["role","content"]
+                          }
+                        },
+                        "required": ["revision"]
+                      }
+                    },
+                    "required": ["state","current","method","object","baseRevision","revision","digest"]
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "state": {"type":"string","enum":["failed"]},
+                      "code": {"type":"string"},
+                      "error": {"type":"string"}
+                    },
+                    "required": ["state","code","error"]
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "state": {"type":"string","enum":["unknown"]},
+                      "reason": {"type":"string","enum":["expired","unverified"]}
+                    },
+                    "required": ["state"]
+                  }
+                ]
+              }
+            },
+            "put": {
+              "requires": ["ai.sessions"],
+              "write": true,
+              "timeout": 120000,
+              "params": {
+                "type": "object",
+                "properties": {
+                  "id": {"type":"string"},
+                  "title": {"type":"string"},
+                  "created": {"type":"integer"},
+                  "updated": {"type":"integer"},
+                  "messages": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "role": {"type":"string","enum":["user","assistant"]},
+                        "content": {"type":"string"},
+                        "model": {"type":"string"},
+                        "error": {"type":"string"},
+                        "status": {"type":"string","enum":["streaming","stopped","error","done"]},
+                        "steps": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "seq": {"type":"integer"},
+                              "round": {"type":"integer"},
+                              "name": {"type":"string"},
+                              "state": {
+                                "type": "string",
+                                "enum": ["queued","approval","running","success","error","denied","stopped"]
+                              },
+                              "input": {"type":"string"},
+                              "output": {"type":"string"}
+                            },
+                            "required": ["seq","round","name","state","input","output"]
+                          }
+                        },
+                        "interrupted": {
+                          "type": "object",
+                          "properties": {
+                            "role": {"type":"string","enum":["assistant"]},
+                            "content": {"type":"string"},
+                            "model": {"type":"string"},
+                            "error": {"type":"string"},
+                            "status": {"type":"string","enum":["streaming","stopped","error"]}
+                          },
+                          "required": ["role","content"]
+                        }
+                      },
+                      "required": ["role","content"]
+                    }
+                  },
+                  "operationId": {"type":"string"},
+                  "revision": {"anyOf":[{"type":"string"},{"type":"null"}]}
+                },
+                "required": ["id","title","created","updated","messages"]
+              },
+              "result": {
+                "type": "object",
+                "properties": {
+                  "revision": {"type":"string"},
+                  "interrupted": {
+                    "type": "object",
+                    "properties": {
+                      "role": {"type":"string","enum":["assistant"]},
+                      "content": {"type":"string"},
+                      "model": {"type":"string"},
+                      "error": {"type":"string"},
+                      "status": {"type":"string","enum":["streaming","stopped","error"]}
+                    },
+                    "required": ["role","content"]
+                  }
+                },
+                "required": ["revision"]
+              }
+            },
+            "delete": {
+              "requires": ["ai.sessions"],
+              "write": true,
+              "params": {"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},
+              "result": {"type":"null"}
+            },
+            "open": {
+              "requires": ["ai.sessions","ai.models"],
+              "optional": true,
+              "params": {"anyOf":[{"type":"object","maxProperties":0},{"type":"null"}]},
+              "result": {
+                "type": "object",
+                "properties": {
+                  "settings": {
+                    "type": "object",
+                    "properties": {"base":{"type":"string"},"model":{"type":"string"},"hasKey":{"type":"boolean"}},
+                    "required": ["base","model","hasKey"]
+                  },
+                  "chats": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {"type":"string"},
+                        "title": {"type":"string"},
+                        "created": {"type":"integer"},
+                        "updated": {"type":"integer"},
+                        "revision": {"type":"string"},
+                        "messages": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "role": {"type":"string","enum":["user","assistant"]},
+                              "content": {"type":"string"},
+                              "model": {"type":"string"},
+                              "error": {"type":"string"},
+                              "status": {"type":"string","enum":["streaming","stopped","error","done"]},
+                              "steps": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "properties": {
+                                    "seq": {"type":"integer"},
+                                    "round": {"type":"integer"},
+                                    "name": {"type":"string"},
+                                    "state": {
+                                      "type": "string",
+                                      "enum": ["queued","approval","running","success","error","denied","stopped"]
+                                    },
+                                    "input": {"type":"string"},
+                                    "output": {"type":"string"}
+                                  },
+                                  "required": ["seq","round","name","state","input","output"]
+                                }
+                              },
+                              "interrupted": {
+                                "type": "object",
+                                "properties": {
+                                  "role": {"type":"string","enum":["assistant"]},
+                                  "content": {"type":"string"},
+                                  "model": {"type":"string"},
+                                  "error": {"type":"string"},
+                                  "status": {"type":"string","enum":["streaming","stopped","error"]}
+                                },
+                                "required": ["role","content"]
+                              }
+                            },
+                            "required": ["role","content"]
+                          }
+                        }
+                      },
+                      "required": ["id","title","created","updated","revision","messages"]
+                    }
+                  },
+                  "warning": {"type":"string"},
+                  "catalogRevision": {"anyOf":[{"type":"integer"},{"type":"null"}]},
+                  "pluginRevision": {"anyOf":[{"type":"integer"},{"type":"null"}]},
+                  "host": {"anyOf":[{"type":"object"},{"type":"null"}]},
+                  "tools": {"anyOf":[{"type":"array","items":{"type":"object"}},{"type":"null"}]},
+                  "policyDomains": {"anyOf":[{"type":"array","items":{"type":"object"}},{"type":"null"}]},
+                  "policyMigration": {"anyOf":[{"type":"array","items":{"type":"object"}},{"type":"null"}]},
+                  "servers": {"anyOf":[{"type":"array","items":{"type":"object"}},{"type":"null"}]},
+                  "plugins": {"anyOf":[{"type":"array","items":{"type":"object"}},{"type":"null"}]},
+                  "pluginWarnings": {"anyOf":[{"type":"array","items":{"type":"string"}},{"type":"null"}]},
+                  "pluginDir": {"anyOf":[{"type":"string"},{"type":"null"}]}
+                },
+                "required": ["settings","chats"]
+              }
+            },
+            "streams": {
+              "requires": ["ai.sessions","ai.agent"],
+              "result": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {"type":"string"},
+                    "chat": {
+                      "type": "object",
+                      "properties": {
+                        "id": {"type":"string"},
+                        "title": {"type":"string"},
+                        "created": {"type":"integer"},
+                        "updated": {"type":"integer"},
+                        "revision": {"type":"string"},
+                        "messages": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "role": {"type":"string","enum":["user","assistant"]},
+                              "content": {"type":"string"},
+                              "model": {"type":"string"},
+                              "error": {"type":"string"},
+                              "status": {"type":"string","enum":["streaming","stopped","error","done"]},
+                              "steps": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "properties": {
+                                    "seq": {"type":"integer"},
+                                    "round": {"type":"integer"},
+                                    "name": {"type":"string"},
+                                    "state": {
+                                      "type": "string",
+                                      "enum": ["queued","approval","running","success","error","denied","stopped"]
+                                    },
+                                    "input": {"type":"string"},
+                                    "output": {"type":"string"}
+                                  },
+                                  "required": ["seq","round","name","state","input","output"]
+                                }
+                              },
+                              "interrupted": {
+                                "type": "object",
+                                "properties": {
+                                  "role": {"type":"string","enum":["assistant"]},
+                                  "content": {"type":"string"},
+                                  "model": {"type":"string"},
+                                  "error": {"type":"string"},
+                                  "status": {"type":"string","enum":["streaming","stopped","error"]}
+                                },
+                                "required": ["role","content"]
+                              }
+                            },
+                            "required": ["role","content"]
+                          }
+                        }
+                      },
+                      "required": ["id","title","created","updated","revision","messages"]
+                    },
+                    "kind": {"type":"string","enum":["ask","retry","summary"]},
+                    "base": {"type":"string"},
+                    "model": {"type":"string"},
+                    "tools": {"type":"array","items":{"type":"string"}},
+                    "text": {"type":"string"},
+                    "steps": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "seq": {"type":"integer"},
+                          "round": {"type":"integer"},
+                          "name": {"type":"string"},
+                          "state": {
+                            "type": "string",
+                            "enum": ["queued","approval","running","success","error","denied","stopped"]
+                          },
+                          "input": {"type":"string"},
+                          "output": {"type":"string"}
+                        },
+                        "required": ["seq","round","name","state","input","output"]
+                      }
+                    },
+                    "approval": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "id": {"type":"string"},
+                            "step": {
+                              "type": "object",
+                              "properties": {
+                                "seq": {"type":"integer"},
+                                "round": {"type":"integer"},
+                                "name": {"type":"string"},
+                                "state": {
+                                  "type": "string",
+                                  "enum": ["queued","approval","running","success","error","denied","stopped"]
+                                },
+                                "input": {"type":"string"},
+                                "output": {"type":"string"}
+                              },
+                              "required": ["seq","round","name","state","input","output"]
+                            },
+                            "ticket": {"type":"string"},
+                            "question": {"type":"object"},
+                            "sessionPreview": {"type":"string"},
+                            "rememberable": {"type":"boolean"},
+                            "canSave": {"type":"boolean"},
+                            "chatPlugin": {"type":"boolean"},
+                            "groupTools": {"type":"array","items":{"type":"string"}},
+                            "preview": {"type":"string"},
+                            "sendPreview": {"anyOf":[{"type":"string"},{"type":"null"}]},
+                            "review": {
+                              "type": "object",
+                              "properties": {"ticket":{"type":"string"},"summary":{"type":"array","items":{"type":"string"}}},
+                              "required": ["ticket","summary"]
+                            }
+                          },
+                          "required": ["id","step"]
+                        },
+                        {"type":"null"}
+                      ]
+                    },
+                    "round": {"anyOf":[{"type":"integer"},{"type":"null"}]},
+                    "done": {
+                      "anyOf": [
+                        {
+                          "anyOf": [
+                            {
+                              "type": "object",
+                              "properties": {
+                                "id": {"type":"string"},
+                                "stopped": {"type":"boolean"},
+                                "error": {"anyOf":[{"type":"string"},{"type":"null"}]}
+                              },
+                              "required": ["id","stopped"]
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "id": {"type":"string"},
+                                "error": {"anyOf":[{"type":"string"},{"type":"null"}]},
+                                "stopped": {"type":"boolean"}
+                              },
+                              "required": ["id","error"]
+                            }
+                          ]
+                        },
+                        {"type":"null"}
+                      ]
+                    }
+                  },
+                  "required": ["id","chat","kind","base","model","tools","text","steps","approval","round","done"]
+                }
+              },
+              "params": {"anyOf":[{"type":"object","maxProperties":0},{"type":"null"}]}
+            },
             "decide": {
               "approval": {
-                "kind": "action", "field": "decision", "target": "id",
-                "choices": {
-                  "once": "仅此一次", "chat": "当前对话", "chat-plugin": "本次对话内的插件工具",
-                  "always": "始终允许此工具用于对话"
-                },
-                "skip": ["deny", "local", "choice-0", "choice-1", "choice-2", "choice-3", "choice-4"]
+                "kind": "action",
+                "field": "decision",
+                "target": "id",
+                "choices": {"once":"仅此一次","chat":"当前对话","chat-plugin":"本次对话内的插件工具","always":"始终允许此工具用于对话"},
+                "skip": ["deny","local","choice-0","choice-1","choice-2","choice-3","choice-4"]
               },
-              "timeout": 120000
+              "timeout": 120000,
+              "params": {
+                "type": "object",
+                "properties": {
+                  "id": {"type":"string"},
+                  "ticket": {"type":"string"},
+                  "decision": {
+                    "type": "string",
+                    "enum": ["once","chat","chat-plugin","always","deny","local","choice-0","choice-1","choice-2","choice-3","choice-4"]
+                  }
+                },
+                "required": ["id","ticket","decision"]
+              },
+              "result": {"type":"null"}
             }
           },
-          "policySources": {
-            "interactive": {
-              "label": "对话",
-              "title": "AI 工具",
-              "help": "勾选只决定本次对话可以申请哪些工具。右侧授权对所有对话生效，允许后结果可能发送至模型服务。"
-            }
-          },
-          "toolSets": {
-            "chat": "interactive"
-          },
+          "policySources": {"interactive":{"label":"对话","title":"AI 工具","help":"勾选只决定本次对话可以申请哪些工具。右侧授权对所有对话生效，允许后结果可能发送至模型服务。"}},
+          "toolSets": {"chat":"interactive"},
           "contractId": "rmt.ai/v1",
           "events": {
-            "done": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
-            "delta": {"type": "object", "properties": {"id": {"type": "string"}, "text": {"type": "string"}}, "required": ["id", "text"]},
-            "tool": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}
+            "done": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "id": {"type":"string"},
+                    "stopped": {"type":"boolean"},
+                    "error": {"anyOf":[{"type":"string"},{"type":"null"}]}
+                  },
+                  "required": ["id","stopped"]
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "id": {"type":"string"},
+                    "error": {"anyOf":[{"type":"string"},{"type":"null"}]},
+                    "stopped": {"type":"boolean"}
+                  },
+                  "required": ["id","error"]
+                }
+              ]
+            },
+            "delta": {
+              "type": "object",
+              "properties": {"id":{"type":"string"},"text":{"type":"string"}},
+              "required": ["id","text"]
+            },
+            "tool": {
+              "type": "object",
+              "properties": {
+                "id": {"type":"string"},
+                "step": {
+                  "type": "object",
+                  "properties": {
+                    "seq": {"type":"integer"},
+                    "round": {"type":"integer"},
+                    "name": {"type":"string"},
+                    "state": {"type":"string","enum":["queued","approval","running","success","error","denied","stopped"]},
+                    "input": {"type":"string"},
+                    "output": {"type":"string"}
+                  },
+                  "required": ["seq","round","name","state","input","output"]
+                },
+                "ticket": {"type":"string"},
+                "question": {"type":"object"},
+                "sessionPreview": {"type":"string"},
+                "rememberable": {"type":"boolean"},
+                "canSave": {"type":"boolean"},
+                "chatPlugin": {"type":"boolean"},
+                "groupTools": {"type":"array","items":{"type":"string"}},
+                "preview": {"type":"string"},
+                "sendPreview": {"anyOf":[{"type":"string"},{"type":"null"}]},
+                "review": {
+                  "type": "object",
+                  "properties": {"ticket":{"type":"string"},"summary":{"type":"array","items":{"type":"string"}}},
+                  "required": ["ticket","summary"]
+                }
+              },
+              "required": ["id","step"]
+            },
+            "tools": {
+              "type": "object",
+              "properties": {
+                "tools": {"type":"array","items":{"type":"object"}},
+                "plugins": {"type":"array","items":{"type":"object"}},
+                "catalogRevision": {"type":"integer"},
+                "pluginRevision": {"type":"integer"},
+                "host": {"type":"object"},
+                "policyDomains": {"type":"array","items":{"type":"object"}},
+                "policyMigration": {"type":"array","items":{"type":"object"}},
+                "servers": {"type":"array","items":{"type":"object"}},
+                "pluginWarnings": {"type":"array","items":{"type":"string"}},
+                "pluginDir": {"type":"string"}
+              },
+              "required": ["tools","plugins"]
+            }
           }
         }
       }

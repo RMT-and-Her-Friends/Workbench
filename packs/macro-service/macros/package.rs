@@ -452,7 +452,9 @@ mod tests {
         let Temp(ref root) = Temp::new();
         let mut data = json!({"format":"rmt-workbench-action","version":1,"root":"a",
             "items":[{"id":"a","kind":"macro","name":"测试","steps":[{"kind":"return","value":[1,2]}]}]});
+        crate::contract_tests::validate("exportAction", "params", &data);
         let exported = export_action(root, &data).unwrap();
+        crate::contract_tests::validate("exportAction", "result", &exported);
         let file = Path::new(exported["path"].as_str().unwrap());
         assert_eq!(fs::read(file).unwrap(), serde_json::to_vec(&data).unwrap());
         data["items"][0]["steps"][0]["value"] = Value::String("测".repeat(MAX_PACKAGE / 3));

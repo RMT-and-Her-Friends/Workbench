@@ -20,6 +20,16 @@ pub(super) fn valid(schema: &Value, depth: usize) -> bool {
     let Some(fields) = schema.as_object().filter(|_| depth <= 12) else {
         return false;
     };
+    if let Some(branches) = fields.get("anyOf") {
+        return fields.len() == 1
+            && branches.as_array().is_some_and(|list| {
+                (2..=8).contains(&list.len())
+                    && list
+                        .iter()
+                        .enumerate()
+                        .all(|(i, branch)| valid(branch, depth + 1) && !list[..i].contains(branch))
+            });
+    }
     let Some(kind @ ("object" | "array" | "integer" | "number" | "string" | "boolean" | "null")) =
         schema["type"].as_str()
     else {
@@ -27,6 +37,12 @@ pub(super) fn valid(schema: &Value, depth: usize) -> bool {
     };
     fields.iter().all(|(k, v)| match (kind, k.as_str()) {
         (_, "type") => true,
+        ("object", "maxProperties") => v.as_u64().is_some_and(|max| {
+            max <= 128
+                && schema["required"]
+                    .as_array()
+                    .is_none_or(|keys| keys.len() as u64 <= max)
+        }),
         ("object", "properties") => v.as_object().is_some_and(|map| {
             map.len() <= 128
                 && map
@@ -45,6 +61,13 @@ pub fn check(schema: &Value, value: &Value) -> Result<(), String> {
     if schema.is_null() {
         return Ok(());
     }
+    if let Some(list) = schema["anyOf"].as_array() {
+        return list
+            .iter()
+            .any(|branch| check(branch, value).is_ok())
+            .then_some(())
+            .ok_or_else(|| "不符合声明的任何一种结构".into());
+    }
     let mismatch = || {
         format!(
             "预期类型为 {}",
@@ -54,6 +77,12 @@ pub fn check(schema: &Value, value: &Value) -> Result<(), String> {
     match schema["type"].as_str() {
         Some("object") => {
             let obj = value.as_object().ok_or_else(mismatch)?;
+            if schema["maxProperties"]
+                .as_u64()
+                .is_some_and(|max| obj.len() as u64 > max)
+            {
+                return Err("对象字段数超过声明的上限".into());
+            }
             for name in schema["required"]
                 .as_array()
                 .into_iter()

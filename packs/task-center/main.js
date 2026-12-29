@@ -80,10 +80,42 @@ export function activate(ctx){
     b.classList.add('task-action')
     return b
   }
+  // The shell can still be dispatching a click when the frame serializes a
+  // newer snapshot. Keep the node ID for each continuously available control.
+  // Revocation retires that button, even if the same action later returns.
+  function control(entry,action,permission,label,glyph){
+    const {record,controls,el}=entry
+    let b=controls.get(action)
+    if(!record[permission]){
+      b?.remove()
+      controls.delete(action)
+      return
+    }
+    if(b)return
+    b=button('task-'+action,label,()=>{
+      const current=entry.record
+      if(panel.open&&rows.get(current.id)===entry&&controls.get(action)===b&&current[permission])
+        return service.control(current,action)
+    },glyph)
+    el.firstChild.insertBefore(b,controls.get('stop')??null)
+    controls.set(action,b)
+  }
   function render(record,finished=false,pinned=false){
-    const {state,id,step,stage}=record
-    const el=row(record,state),heading=el.firstChild
-    Object.assign(el.dataset,service.attributes(record))
+    const {state,id,step,stage,source,startedAt,owner,native,external,name,kind,parentId,parentName,detached,saveAs}=record
+    const attrs=service.attributes(record)
+    const old=!finished&&rows.get(id)
+    const key=JSON.stringify([source,startedAt,owner,native,external,name,kind,parentId,parentName,detached,saveAs,attrs])
+    const retained=old&&old.key===key
+    const el=retained?old.el:row(record,state),heading=el.firstChild
+    const expanded=!!old&&!!old.el.querySelector('details[open]')
+    if(retained){
+      el.dataset.state=state
+      heading.querySelector('.task-state').textContent=labels[state]
+      // Provider actions and approvals are bound to a specific presentation.
+      for(const child of heading.querySelectorAll('small,.task-action'))child.remove()
+      for(const child of el.querySelectorAll('.task-detail,.task-prompt'))child.remove()
+    }else Object.assign(el.dataset,attrs)
+    const before=heading.querySelector('button')
     if(finished){
       if(record.timedOut)heading.querySelector('.task-state').textContent='运行超时'
       const elapsed=record.ms!=null?' · '+record.ms+' ms':''
@@ -91,7 +123,7 @@ export function activate(ctx){
       heading.append(h('small','',new Date(record.endedAt).toLocaleTimeString('zh-CN')+elapsed+repeats))
       if(record.result)el.append(h('pre','',record.result))
     }else if(stage||step){
-      heading.append(h('small','',step?'第 '+step+' 步':stage))
+      heading.insertBefore(h('small','',step?'第 '+step+' 步':stage),before)
     }
     if(record.timeline?.length||record.artifacts?.length){
       const detail=h('details','task-detail')
@@ -99,30 +131,28 @@ export function activate(ctx){
       for(const event of record.timeline??[])detail.append(h('div','',
         new Date(event.at).toLocaleTimeString('zh-CN')+' · '+(event.stage||event.state)+(event.step?' · 第 '+event.step+' 步':'')))
       for(const path of record.artifacts??[])detail.append(h('pre','',path))
-      detail.open=!!rows.get(id)?.el.querySelector('details[open]')
+      detail.open=expanded
       el.append(detail)
     }
-    for(const action of service.actions(record,{finished,pinned}))heading.append(actionButton(action,true))
+    for(const action of service.actions(record,{finished,pinned}))heading.insertBefore(actionButton(action,true),before)
     if(pinned)heading.append(button('task-ack',record.count>1?'确认这 '+record.count+' 次失败':'确认失败',()=>service.acknowledge(record)))
     if(finished)return el
-    if(record.canPause||record.canResume){
-      const resume=record.canResume
-      const action=resume?'resume':'pause'
-      heading.append(button('task-'+action,resume?'继续':'暂停',()=>service.control(record,action),resume?'play':'pause'))
-    }
-    if(record.canStop)heading.append(button('task-stop','停止',()=>service.control(record,'stop'),'stop'))
+    const entry=retained?old:{key,el,controls:new Map()}
+    entry.record=record
+    control(entry,'pause','canPause','暂停','pause')
+    control(entry,'resume','canResume','继续','play')
+    control(entry,'stop','canStop','停止','stop')
     if(state==='approval'){
       const prompt=service.prompt(record)
       if(prompt.length)el.append(h('div','task-prompt',...prompt))
     }
-    const old=rows.get(id)
-    if(old){
+    if(!old)active.append(el)
+    else if(!retained){
       const focus=old.el.contains(document.activeElement)&&document.activeElement.dataset.role
       old.el.replaceWith(el)
       if(focus)el.querySelector('[data-role="'+CSS.escape(focus)+'"]')?.focus({preventScroll:true})
     }
-    else active.append(el)
-    rows.set(id,{el,revision:record.revision})
+    rows.set(id,entry)
   }
   function update({active:list,waiting,errors,recent,failures}){
     open.classList.toggle('task-waiting',waiting>0)
@@ -140,7 +170,7 @@ export function activate(ctx){
     for(const [id,{el}] of rows)if(!ids.has(id)){el.remove();rows.delete(id)}
     for(const record of list){
       const view=JSON.stringify([service.attributes(record),service.actions(record),service.version?.(record)])
-      if(rows.get(record.id)?.revision!==record.revision||rows.get(record.id)?.view!==view){
+      if(rows.get(record.id)?.record.revision!==record.revision||rows.get(record.id)?.view!==view){
         render(record)
         rows.get(record.id).view=view
       }

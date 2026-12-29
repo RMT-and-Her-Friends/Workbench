@@ -52,7 +52,8 @@
 }
 ```
 
-- 每份结构都需给出单一 `type`。对象支持 `properties` 与 `required`，数组支持 `items`，字符串支持由标识符组成的 `enum`。未声明的业务字段可扩展。启用注册后，未知结构关键字会在清单校验时报错。省略结构表示这部分没有机器校验。
+- 普通结构给出单一 `type`。对象支持 `properties` 与 `required`，数组支持 `items`，字符串支持由标识符组成的 `enum`。未声明的业务字段可扩展。启用注册后，未知结构关键字会在清单校验时报错。省略结构表示这部分没有机器校验。
+- 需要表达可空结果、多种历史格式或严格无参数方法时，在包的 `requires.capabilities` 中声明 `services.shapes.v2`，并要求宿主 1.1.0 或更高版本。用 `{"anyOf":[{"type":"null"},{"type":"string"}]}` 表示可为空的字符串。`anyOf` 独占该层，接受 2 至 8 个结构，至少命中一个即可。结构最大嵌套深度为 12。对象可设 `maxProperties`（整数 0 至 128），`{"type":"object","maxProperties":0}` 只接受空对象。分支、必填字段和枚举的次序均不影响握手摘要。省略这些约束的旧版契约继续有效。
 - Node 服务随包放置 [service.mjs](../sdk/service.mjs)。在 `activate` 返回前完成 `ctx.register` 和 `ctx.on`。SDK 从进程工作目录的 `plugin.json` 计算契约摘要，另从实际处理函数取注册表。抛出 `ctx.failure('macroConflict','修订已变化')` 可保留业务错误码。`notDispatched` 由宿主保留。Rust 使用 [service_methods! 和 connect_registered](../sdk/native/mod.rs)，将编译时的清单和实际分派表传入。
 - 宿主首帧带 `registration: 1` 时，`ready` 还需报告实现主版本 `version` 和 `registration` 对象。对象包含 `api: 1`、`contractId`、`digest`、不含服务名前缀的 `methods` 以及生命周期 `hooks`。摘要计算见[公共实现](../crates/service-contract/src/lib.rs)和 `contractDigest`。`picker` 由宿主处理，不能在服务端重复注册。声明了 `resume` 或 `quiesce` 的提供方须注册相应钩子。
 - `discover` 按需等待当前进程握手。`registration` 为 `verified` 表示主版本、声明摘要、实际注册表均已核对。旧服务显示 `legacy`，只核对已声明信息。诊断中的 `declared` 表示尚未核对，`rejected` 表示注册不符。`optional: true` 允许省略处理函数，调用方若将其列为必需，只有该调用方受到影响。替换提供方后应重新发现和确认。

@@ -983,19 +983,21 @@ mod tests {
         runs.by_id.get_mut("job1").unwrap().approval = engine.approval.clone();
         let asked = std::cell::Cell::new(false);
         engine
-            .run(|event| {
+            .run(|mut event| {
+                event["id"] = json!("job1");
+                crate::contract_tests::event("macro.step", &event);
                 if event["step"]["state"] == "approval" {
                     asked.set(true);
                     let decide = |id: &str, ticket: &str| {
-                        runs.control(
-                            "macro.decide",
-                            &json!({"id":id,"ticket":ticket,"decision":"once"}),
-                        )
+                        let params = json!({"id":id,"ticket":ticket,"decision":"once"});
+                        crate::contract_tests::validate("decide", "params", &params);
+                        runs.control("macro.decide", &params)
                     };
                     let ticket = event["ticket"].as_str().unwrap();
                     assert!(decide("job2", ticket).is_err());
                     assert!(decide("job1", "stale").is_err());
-                    decide("job1", ticket).unwrap();
+                    let accepted = decide("job1", ticket).unwrap();
+                    crate::contract_tests::validate("decide", "result", &accepted);
                     assert!(decide("job1", ticket).is_err());
                 }
                 true
@@ -1022,8 +1024,10 @@ mod tests {
             runs.by_id.get_mut(id).unwrap().repair = Some(engine.enable_repair());
             let tx = tx.clone();
             thread::spawn(move || {
-                engine.run(|event| {
+                engine.run(|mut event| {
                     if event["repair"] == true {
+                        event["id"] = json!(id);
+                        crate::contract_tests::event("macro.repair", &event);
                         tx.send((id, event["ticket"].clone())).unwrap();
                     }
                     true

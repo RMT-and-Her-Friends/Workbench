@@ -96,16 +96,19 @@ try{
   page=app.main
   // An unrelated provider uses the same runtime and the unmodified task panel.
   await ui(`import('./task-runtime.js').then(({taskService})=>{
-    const runs=['transfer-a','transfer-b'].map(id=>({id,state:'running'}))
+    const runs=['transfer-a','transfer-b'].map(id=>({id,state:'running',step:1}))
+    const controls=[]
     const provider=taskService.register('fixture.transfer',{
-      describe:job=>({name:'同名传输',kind:'文件传输',state:job.state,canStop:job.state==='running'}),
+      describe:job=>({name:'同名传输',kind:'文件传输',state:job.state,step:job.step,
+        canStop:!job.locked&&job.state!=='stopping',
+        canPause:job===runs[1]&&job.state==='running',canResume:job.state==='paused'}),
       control(job,action){
-        if(action!=='stop')throw Error(action)
-        job.state='stopping'
+        controls.push([job.id,action])
+        job.state={pause:'paused',resume:'running',stop:'stopping'}[action]
         provider.update(job)
       }
     })
-    window.transferTest={runs,provider,states:[]}
+    window.transferTest={runs,provider,controls,states:[]}
     // Repainting a provider's controls can deliver the same immutable host
     // snapshot. A different snapshot must always carry a newer revision.
     transferTest.off=taskService.subscribe(s=>transferTest.states.push(s))
@@ -116,9 +119,35 @@ try{
   await click('macro-tasks')
   await wait(el(transfer('b'))+'?.dataset.state==="running"')
   assert.equal(await ui(el(transfer('a')+' '+role('task-pause'))+'===null'),true)
-  await click('stop transfer A',transfer('a')+' '+role('task-stop'))
+  // Hold the actual shell nodes across a frame flush. Replacing a button in
+  // the hidden plugin loses an in-flight click even if its label is unchanged.
+  const control=(id,action)=>el(transfer(id)+' '+role('task-'+action))
+  const stopA=control('a','stop'),pauseB=control('b','pause'),stopB=control('b','stop')
+  const progress=async(id,step,locked=false)=>{
+    await ui(`transferTest.provider.update(Object.assign(transferTest.runs[${id==='a'?0:1}],{step:${step},locked:${locked}}));true`)
+    await wait(el(transfer(id)+' .task-heading small')+'?.textContent==="第 '+step+' 步"')
+  }
+  await ui(`Object.assign(transferTest,{stopA:${stopA},pauseB:${pauseB},stopB:${stopB}});transferTest.stopA.focus();true`)
+  await progress('a',2)
+  await progress('b',2)
+  assert.ok(await ui(`transferTest.stopA===${stopA}&&document.activeElement===transferTest.stopA&&transferTest.pauseB===${pauseB}`))
+  await ui('transferTest.pauseB.click();true')
+  await wait(el(transfer('b'))+'.dataset.state==="paused"')
+  await click('resume transfer B',transfer('b')+' '+role('task-resume'))
+  await wait(el(transfer('b'))+'.dataset.state==="running"')
+  await progress('b',3)
+  assert.ok(await ui(`transferTest.stopB===${stopB}&&transferTest.pauseB!==${pauseB}`))
+  await progress('b',4,true)
+  assert.equal(await ui(stopB),null)
+  await progress('b',5)
+  assert.ok(await ui(`!!${stopB}&&transferTest.stopB!==${stopB}&&!transferTest.stopB.isConnected`))
+  // A re-grant must not reactivate retired IDs. The still-live control uses
+  // the current revision, which the SDK requires for a frontend provider.
+  await ui('transferTest.stopB.click();transferTest.pauseB.click();transferTest.stopA.click();true')
   await wait(el(transfer('a'))+'?.dataset.state==="stopping"')
   assert.equal(await ui(el(transfer('b'))+'.dataset.state'),'running')
+  assert.deepEqual(await ui('transferTest.controls'),[['transfer-b','pause'],['transfer-b','resume'],['transfer-a','stop']])
+  console.log('PASS task controls survive progress, use current revisions and reject retired button IDs')
   await click('island-settings')
   await wait('!!document.querySelector(".island-settings[open]")')
   await ui('document.querySelector(".island-settings button.primary").click();true')

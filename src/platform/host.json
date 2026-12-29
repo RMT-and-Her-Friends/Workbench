@@ -17,6 +17,7 @@
       "services.capabilities.v1",
       "services.operations.v1",
       "services.registration.v1",
+      "services.shapes.v2",
       "services.requiredOperations.v1",
       "services.initializers.v1",
       "services.resume.v1",

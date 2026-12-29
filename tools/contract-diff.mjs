@@ -23,6 +23,36 @@ function compareShape(a,b,input,label,change){
   if(same(a,b))return
   if(!a||!b){change('review',label+' 的结构覆盖范围变化');return}
   const [accepted,offered]=input?[b,a]:[a,b]
+  if(a.anyOf||b.anyOf){
+    const choices=shape=>shape.anyOf??[shape]
+    const subset=(one,two)=>choices(one).every(x=>choices(two).some(y=>same(x,y)))
+    if(subset(offered,accepted)&&subset(accepted,offered))return
+    // Every possible value needs a receiver. Compare nested fields only
+    // within a matching type. Overlapping alternatives can jointly cover a
+    // branch, so do not claim a break on an ambiguous split without review.
+    const variants=shape=>choices(shape).flatMap(x=>x.anyOf?variants(x):[x])
+    const receivers=variants(accepted)
+    let review=false
+    for(const branch of variants(offered)){
+      const matches=receivers.filter(x=>x.type===branch.type||x.type==='number'&&branch.type==='integer')
+      const outcomes=matches.map(x=>{
+        const issues=new Set()
+        compareShape(input?branch:x,input?x:branch,input,label,level=>issues.add(level))
+        return issues.has('major')?'major':issues.has('review')?'review':'compatible'
+      })
+      if(outcomes.includes('compatible'))continue
+      if(!matches.length||matches.length===1&&outcomes[0]==='major'){
+        change('major',label+' 存在不再兼容的结构分支')
+        return
+      }
+      review=true
+    }
+    if(review)change('review',label+' 的结构分支需要逐项核对')
+    else change('minor',label+' 兼容的结构分支变化')
+    return
+  }
+  if(a.maxProperties!==b.maxProperties)
+    change((accepted.maxProperties??Infinity)<(offered.maxProperties??Infinity)?'major':'minor',label+' 对象字段数上限变化')
   if(!same(a.type,b.type)){
     if(!a.type||!b.type)change('review',label+' 的类型声明变化')
     else if(accepted.type==='number'&&offered.type==='integer')change('minor',label+' 兼容的数值范围变化')
@@ -48,7 +78,7 @@ function compareShape(a,b,input,label,change){
   for(const key of names(b.properties))if(!Object.hasOwn(a.properties??{},key)&&!b.required?.includes(key))
     change('minor',label+' 新增可选字段 '+key)
   if(a.items||b.items)compareShape(a.items,b.items,input,label+'[]',change)
-  const other=value=>without(value,['type','enum','required','properties','items'])
+  const other=value=>without(value,['type','enum','required','properties','items','maxProperties'])
   if(!same(other(a),other(b)))change('review',label+' 的其他值约束变化')
 }
 

@@ -12,7 +12,7 @@ const text=(value,limit)=>Array.from(String(value)).slice(0,limit).join('')
 // are ASCII and arrays are sets. Numeric-looking object keys need lexical
 // ordering even when the JS runtime enumerates them as integer indices.
 function canonical(value){
-  if(Array.isArray(value))return JSON.stringify([...value].sort())
+  if(Array.isArray(value))return '['+value.map(canonical).sort().join(',')+']'
   if(value===null||typeof value!=='object')return JSON.stringify(value)
   return '{'+Object.keys(value).sort().map(k=>JSON.stringify(k)+':'+canonical(value[k])).join(',')+'}'
 }

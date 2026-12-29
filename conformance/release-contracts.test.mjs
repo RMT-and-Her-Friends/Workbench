@@ -223,3 +223,30 @@ test('explicit delivery records its scope, fills missing snapshots and preserves
   for(const scope of [{},{only:host},{only:'clock',bundle:true}])
     assert.throws(()=>recordDelivered(check(full,{}),scope),/整包/)
 })
+
+test('alternative shapes match Rust and apply directional compatibility to inputs and outputs',()=>{
+  const contract={"contractId":"sample/v1","operations":{"lookup":{"result":{"anyOf":[{"type":"object","maxProperties":0},{"type":"string","enum":["yes","no"]},{"type":"null"}]}}}}
+  assert.equal(contractDigest(contract),'cbeee998d014a43547fc90e2268aef9a298a8255f9d3f233a174ad6fab542026')
+  const shape=contract.operations.lookup.result
+  const snapshot=()=>publicContract({runtimeService:{api:1,contract}})
+  const original=snapshot()
+  shape.anyOf[1].enum.reverse()
+  shape.anyOf.reverse()
+  assert.deepEqual(snapshot(),original)
+  assert.equal(contractDigest(contract),'cbeee998d014a43547fc90e2268aef9a298a8255f9d3f233a174ad6fab542026')
+  const compare=(key,from,to)=>difference(publicContract(service({lookup:{[key]:from}})),
+    publicContract(service({lookup:{[key]:to}}))).level
+  const nullable=value=>({anyOf:[{type:'null'},value]})
+  for(const [wider,narrower] of [
+    [shape,{type:'null'}],
+    [{type:'object'},{type:'object',maxProperties:0}],
+    [nullable({type:'object'}),nullable({type:'object',maxProperties:0})],
+    [nullable({type:'number'}),nullable({type:'integer'})],
+    [nullable({type:'string',enum:['open','closed']}),nullable({type:'string',enum:['open']})],
+  ]){
+    assert.equal(compare('params',wider,narrower),'major')
+    assert.equal(compare('params',narrower,wider),'minor')
+    assert.equal(compare('result',wider,narrower),'minor')
+    assert.equal(compare('result',narrower,wider),'major')
+  }
+})
