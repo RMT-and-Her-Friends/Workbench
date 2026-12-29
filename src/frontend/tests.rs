@@ -77,7 +77,17 @@ fn default_zip_is_repairable_offline_and_checks_every_asset() {
     let mut files = expected
         .into_keys()
         .map(|p| {
-            let raw = fs::read(dir.join(&p)).unwrap();
+            let file = dir.join(&p);
+            let raw = if file.exists() {
+                fs::read(file)
+            } else {
+                fs::read(
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("ui/kit")
+                        .join(&p),
+                )
+            }
+            .unwrap();
             (p, raw)
         })
         .collect();

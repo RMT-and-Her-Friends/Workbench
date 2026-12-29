@@ -1,8 +1,8 @@
 import {h,icon} from '../../../sdk/platform/dom.js'
-import {role,find,tool} from '../controls.js'
-import {scoped} from '../source-policy.js'
+import {role,find,tool} from '../ui-controls.js'
+import {scoped} from '../ui-source-policy.js'
 import {request,runtimeEvents} from '../../../sdk/platform/protocol.js'
-import {side,openSide,selectPanel,sideContext,dismissOverlay} from './sidebars.js'
+import {side,openSide,selectPanel,sideContext,dismissOverlay} from '../ui-sidebars.js'
 import {workbenchViews,renderView} from './widgets.js'
 import {viewActions} from './view-actions.js'
 

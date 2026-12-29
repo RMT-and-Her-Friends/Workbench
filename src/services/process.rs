@@ -43,10 +43,10 @@ impl Drop for Job {
     }
 }
 impl Pool {
-    pub fn sweep(&mut self, registry: &Registry) {
+    pub fn sweep(&mut self, catalog: &Catalog) {
         self.jobs.retain(|_, job| {
             job.worker.as_ref().is_some_and(|t| !t.is_finished())
-                && registry
+                && catalog
                     .with_frontend(&job.plugin, &job.stamp, |_| ())
                     .is_some()
         })
@@ -59,15 +59,15 @@ impl Pool {
     }
     pub fn handle(
         &mut self,
-        registry: &Registry,
-        proxy: &Proxy,
+        catalog: &Catalog,
+        delivery: &Output,
         root: &Path,
         req: &Request,
     ) -> Result<Value, String> {
         let p = &req.params;
         let plugin = p["caller"].as_str().ok_or("未指定插件")?;
         let stamp = p["stamp"].as_str().ok_or("未指定版本")?;
-        if !registry
+        if !catalog
             .with_frontend(plugin, stamp, |frontend| {
                 frontend["permissions"]
                     .as_array()
@@ -132,7 +132,7 @@ impl Pool {
             .map(|(_, p)| p)
             .ok_or("项目未授权")?;
         validate(&project)?;
-        self.sweep(registry);
+        self.sweep(catalog);
         let path = project.cwd.to_string_lossy().to_lowercase();
         if self.jobs.contains_key(&path) || self.jobs.len() >= 4 {
             return Err("项目已在执行或运行队列已满".into());
@@ -147,7 +147,7 @@ impl Pool {
             .map_err(|_| "无法记录构建归属")?;
         let (tx, rx) = mpsc::sync_channel(4);
         let channel = tx.clone();
-        let proxy = proxy.clone();
+        let delivery = delivery.clone();
         let source = format!("process:{plugin}");
         let run = id.clone();
         let owner = plugin.to_string();
@@ -156,7 +156,7 @@ impl Pool {
                 data["id"]=json!(run);
                 data["source"]=json!(source);
                 let event=Report{instance:run.clone(),channel:channel.clone().into(),data:Some(data)};
-                let _=proxy.send_event(crate::host::Event::ServiceTask(event));
+                delivery.task(event);
             };
             report(json!({
                 "start":true,"name":name,"owner":owner,"kind":"构建与测试",
@@ -239,40 +239,38 @@ fn execute(
             .stdin(Stdio::null())
             .stderr(file.try_clone().map_err(|_| "无法打开错误输出")?)
             .stdout(file);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-        let mut tree = tree::Tree::new(cmd.spawn().map_err(|e| e.to_string())?)?;
-        loop {
+        let mut tree = tree::Tree::spawn(&mut cmd)?;
+        let status = loop {
             if let Some(status) = tree.child.try_wait().map_err(|e| e.to_string())? {
-                if !status.success() {
-                    let mut tail = Vec::new();
-                    if let Ok(mut f) = fs::File::open(&log) {
-                        let offset = f
-                            .metadata()
-                            .map(|m| m.len().saturating_sub(2048))
-                            .unwrap_or_default();
-                        let _ = f.seek(std::io::SeekFrom::Start(offset));
-                        let _ = f.take(2048).read_to_end(&mut tail);
-                    }
-                    return Err(format!(
-                        "{} 失败，{status}\n{}",
-                        stage.name,
-                        String::from_utf8_lossy(&tail)
-                    ));
-                }
-                break;
+                break Some(status);
             }
             if rx.recv_timeout(Duration::from_millis(50)).is_ok() {
-                return Ok(false);
+                break None;
             }
+        };
+        // An artifact can still be changing after the stage leader exits.
+        // Close and verify the group before inspection or the next stage.
+        if !tree.reap() {
+            return Err("无法确认构建阶段的进程组已退出".into());
+        }
+        let Some(status) = status else {
+            return Ok(false);
+        };
+        if !status.success() {
+            let mut tail = Vec::new();
+            if let Ok(mut f) = fs::File::open(&log) {
+                let offset = f
+                    .metadata()
+                    .map(|m| m.len().saturating_sub(2048))
+                    .unwrap_or_default();
+                let _ = f.seek(std::io::SeekFrom::Start(offset));
+                let _ = f.take(2048).read_to_end(&mut tail);
+            }
+            return Err(format!(
+                "{} 失败，{status}\n{}",
+                stage.name,
+                String::from_utf8_lossy(&tail)
+            ));
         }
         for path in stage.artifacts {
             let path = dir.join(path);
@@ -283,4 +281,65 @@ fn execute(
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_completion_and_cancellation_share_the_process_owner() {
+        let dir = dunce::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("rmt-pipeline-{}", rmt_workbench::storage::unique()));
+        fs::create_dir(&dir).unwrap();
+        let node = rmt_workbench::platform::installed_program(if cfg!(windows) {
+            "node.exe"
+        } else {
+            "node"
+        })
+        .expect("Node.js is required for the build fixture");
+        let project = Project {
+            cwd: dir.clone(),
+            stages: [
+                (
+                    "emit",
+                    "require('node:fs').writeFileSync('output.txt','ready')",
+                ),
+                ("wait", "setTimeout(()=>process.exit(1),10000)"),
+                ("unreached", "process.exit(1)"),
+            ]
+            .into_iter()
+            .map(|(name, script)| Stage {
+                name: name.to_owned(),
+                exe: node.clone(),
+                args: vec!["-e".into(), script.into()],
+                artifacts: if name == "emit" {
+                    vec!["output.txt".into()]
+                } else {
+                    vec![]
+                },
+            })
+            .collect(),
+        };
+        validate(&project).unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut files = vec![];
+        let mut stages = vec![];
+        let completed = execute(project, &dir, &rx, &mut files, |i, name| {
+            stages.push(name.to_owned());
+            if i == 2 {
+                tx.send(json!({"control":"stop"})).unwrap();
+            }
+        })
+        .unwrap();
+        assert!(!completed);
+        assert_eq!(stages, ["emit", "wait"]);
+        assert_eq!(
+            files,
+            ["1.log", "output.txt", "2.log"].map(|name| dir.join(name))
+        );
+        assert_eq!(fs::read_to_string(&files[1]).unwrap(), "ready");
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

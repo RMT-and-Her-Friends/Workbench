@@ -1,4 +1,4 @@
-import {workbenchKeys} from '../packs/workbench/keymap.js'
+import {workbenchKeys} from '../ui/kit/ui-keymap.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {createCommands as registry,shortcut as dispatch} from '../sdk/platform/commands.js'

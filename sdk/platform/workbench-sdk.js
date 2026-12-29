@@ -2,7 +2,7 @@
 // verified module bytes. No plugin names or executor types belong here.
 import {dependentWorkspaces} from './lifecycle.js'
 
-export function createWorkbench({load,platform,tasks,report,activationTimeout=5000}) {
+export function createWorkbench({load,platform,tasks,report,activationTimeout=8000}) {
   const live=new Map(),commands=new Map(),services=new Map(),events=new Map()
   let queue=Promise.resolve(),catalog=[],closed=false,requested=new Map()
   const starting=new Map()
@@ -107,15 +107,28 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=50
       dependency(service,version)
       const list=await platform.serviceCatalog({caller:name,stamp},signal)
       check()
-      return handle(list,service,version)
+      return resolve(list,service,version)
+    }
+    async function resolve(list,service,version){
+      const candidate=handle(list,service,version)
+      if(!candidate||!['declared','rejected'].includes(candidate.registration))return candidate
+      // Pin discovery to this package revision. The host joins its handshake
+      // and returns a fresh, permission-filtered view of the actual table.
+      const verify={service,stamp:candidate.provider}
+      const current=await platform.serviceCatalog({caller:name,stamp,verify},signal)
+      check()
+      const verified=handle(current,service,version)
+      if(verified?.registration!=='verified'||verified.provider!==candidate.provider)
+        throw Error(service+' v'+version+' 提供方变化，请重新发现。')
+      return verified
     }
     function handle(list,service,version){
       const matches=list.filter(s=>s.name===service&&s.version===version)
       if(matches.length!==1||required.has(service)&&required.get(service)!==matches[0].stamp)return undefined
-      const {stamp:provider,operations:declared=[]}=matches[0]
+      const {stamp:provider,operations:declared=[],registration='legacy',contractId}=matches[0]
       const operations=Object.freeze([...declared])
       return Object.freeze({
-        version,provider,operations,supports:operation=>operations.includes(operation),
+        version,provider,registration,contractId,operations,supports:operation=>operations.includes(operation),
         call:(operation,params,options)=>call(service,version,operation,params,options,provider),
         on:(topic,fn)=>subscribe(service,version,topic,fn,provider)
       })
@@ -146,9 +159,13 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=50
       const requiredServices=Object.entries(manifest.requiresServices??{})
       const list=requiredServices.length?await platform.serviceCatalog({caller:name,stamp},signal):[]
       check()
-      for(const [id,v] of requiredServices){
+      const resolved=await Promise.all(requiredServices.map(([id,v])=>{
         dependency(id,v)
-        const service=handle(list,id,v)
+        return resolve(list,id,v)
+      }))
+      check()
+      for(const [index,[id,v]] of requiredServices.entries()){
+        const service=resolved[index]
         const missing=manifest.requiredOperations?.[id]?.filter(op=>!service?.supports(op))
         if(!service||missing?.length){
           waiting.set(name,{stamp,requires:manifest.requiresServices,incomplete:service&&{id,stamp:service.provider}})

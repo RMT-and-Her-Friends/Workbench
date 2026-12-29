@@ -1,4 +1,7 @@
 import {createInterface} from 'node:readline'
+import {readFileSync} from 'node:fs'
+
+const {name,version}=JSON.parse(readFileSync(new URL('./plugin.json',import.meta.url),'utf8'))
 
 const maxLength=16000
 const inputSchema={
@@ -41,7 +44,7 @@ for await(const line of createInterface({input:process.stdin})){
   if(id===undefined)continue
   const reply={jsonrpc:'2.0',id}
   if(method==='initialize')reply.result={
-    protocolVersion:'2025-11-25',capabilities:{tools:{}},serverInfo:{name:'text-utils',version:'1.0.0'}
+    protocolVersion:'2025-11-25',capabilities:{tools:{}},serverInfo:{name,version}
   }
   else if(method==='ping')reply.result={}
   else if(method==='tools/list')reply.result={tools}

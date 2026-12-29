@@ -1,11 +1,11 @@
 // Optional layout for independent workspace plugins. Runs inside their iframe.
-import {workbenchKeys} from './keymap.js'
-import * as controls from './controls.js'
-import * as tools from './tools.js'
-import * as panels from './views/sidebars.js'
-import {security} from './security.js'
-import {sessionButton} from './session-view.js'
-import {scoped} from './source-policy.js'
+import {workbenchKeys} from './ui-keymap.js'
+import * as controls from './ui-controls.js'
+import * as tools from './ui-tools.js'
+import * as panels from './ui-sidebars.js'
+import {security} from './ui-security.js'
+import {sessionButton} from './workspace-session-view.js'
+import {scoped} from './ui-source-policy.js'
 import {connectWorkspace,openPluginUpdates} from '../../sdk/workspace.js'
 
 export function setup(ctx,{title}){

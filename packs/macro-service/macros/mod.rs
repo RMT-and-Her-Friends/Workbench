@@ -5,7 +5,7 @@ mod control;
 mod hotkeys;
 mod inline;
 mod input_links;
-mod library;
+pub(crate) mod library;
 mod log;
 mod package;
 mod references;
@@ -357,6 +357,39 @@ struct Native {
     emit: tasks::Emit,
 }
 
+crate::native::service_methods! {
+    pub(crate) enum Operation("macro") {
+        BackupDraft => "backupDraft",
+        Calendar => "calendar",
+        Controls => "controls",
+        Debug => "debug",
+        Decide => "decide",
+        DismissReview => "dismissReview",
+        ImportPackage => "importPackage",
+        Locate => "locate",
+        Open => "open",
+        Pause => "pause",
+        PauseTriggers => "pauseTriggers",
+        Permission => "permission",
+        Permissions => "permissions",
+        Put => "put",
+        Ready => "ready",
+        #[cfg(windows)] Record => "record",
+        RefreshPermissions => "refreshPermissions",
+        Repair => "repair",
+        Restore => "restore",
+        Run => "run",
+        Running => "running",
+        Shared => "shared",
+        Stop => "stop",
+        StopAll => "stopAll",
+        TriggerGate => "triggerGate",
+        Version => "version",
+        Versions => "versions",
+        Windows => "windows",
+    }
+}
+
 #[derive(Default)]
 pub struct Manager {
     book: library::Book,
@@ -371,6 +404,14 @@ pub struct Manager {
     shared: Arc<Shared>,
 }
 impl Manager {
+    pub(crate) fn write_status(&self, root: &Path, params: &Value) -> Result<Value, String> {
+        let mut status = library::status(root, params)?;
+        if let Some(value) = status.get_mut("value") {
+            value["triggers"] = self.triggers.status();
+            value["pendingMigration"] = json!(self.access.pending());
+        }
+        Ok(status)
+    }
     pub(crate) fn new(stops: Stops) -> Self {
         let mut manager = Self::default();
         stops.bind("", &manager.runs.tasks);
@@ -389,6 +430,10 @@ impl Manager {
     pub(crate) fn has_trigger_gate(&self) -> bool {
         self.native.is_some()
     }
+    pub(crate) fn quiesce(&mut self, release: Arc<std::sync::atomic::AtomicBool>) -> bool {
+        !self.updating_blocked() && self.triggers.reserve(release)
+    }
+
     pub(crate) fn updating_blocked(&self) -> bool {
         #[cfg(windows)]
         if self.recording.is_some() {
@@ -506,7 +551,11 @@ impl Manager {
             if let Some(snapshot) = self.shared.update() {
                 emit("macro.shared", snapshot);
             }
-            if !self.triggers.active() && self.runs.by_id.is_empty() && !self.runs.tasks.running() {
+            if !self.triggers.active()
+                && !self.triggers.reserved()
+                && self.runs.by_id.is_empty()
+                && !self.runs.tasks.running()
+            {
                 self.triggers.arm(false);
                 return requests.recv().ok();
             }
@@ -515,6 +564,9 @@ impl Manager {
                 return None;
             }
             self.interrupted(&emit);
+            if self.triggers.release_cancelled() {
+                emit("macro.triggers", self.triggers.status());
+            }
             let mut due = Vec::new();
             self.triggers.tick(registry, &self.runs, |name, data| {
                 if name == "macro.trigger" && self.native.is_some() {
@@ -555,9 +607,14 @@ impl Manager {
         }
     }
 
-    fn put(&mut self, root: &Path, params: &Value) -> Result<Value, String> {
+    fn put(
+        &mut self,
+        write: &mut crate::native::receipts::Write,
+        root: &Path,
+        params: &Value,
+    ) -> Result<Value, String> {
         let mut save = || {
-            let (result, _) = self.book.save(root, params)?;
+            let (result, _) = self.book.save(write, root, params)?;
             Ok(result)
         };
         let result = if let Some(rename) = params.get("renameShared") {
@@ -581,8 +638,25 @@ impl Manager {
         start: Option<PendingStart>,
         emit: impl Fn(&str, Value) -> bool + Send + Sync + 'static,
     ) -> Result<Value, String> {
+        crate::receipts::apply(root, method, params, |write| {
+            self.dispatch(root, registry, (method, params), start, emit, write)
+        })
+    }
+
+    fn dispatch(
+        &mut self,
+        root: &Path,
+        registry: &Arc<Registry>,
+        (method, params): (&str, &Value),
+        start: Option<PendingStart>,
+        emit: impl Fn(&str, Value) -> bool + Send + Sync + 'static,
+        write: &mut crate::native::receipts::Write,
+    ) -> Result<Value, String> {
         self.interrupted(&emit);
         self.reap(&emit);
+        if self.triggers.reserved() {
+            return Err("正在准备停用或重启。".into());
+        }
         #[cfg(windows)]
         if self.recording.is_some() {
             match method {
@@ -599,12 +673,12 @@ impl Manager {
                 _ => {}
             }
         }
-        match method {
+        match Operation::parse(method).ok_or("无法识别此操作。")? {
             #[cfg(windows)]
-            "macro.record" => self.record(registry, params, emit),
-            "macro.calendar" => self.triggers.preview(params),
-            "macro.shared" => self.shared.handle(params),
-            "macro.ready" | "macro.triggerGate" => {
+            Operation::Record => self.record(registry, params, emit),
+            Operation::Calendar => self.triggers.preview(params),
+            Operation::Shared => self.shared.handle(params),
+            Operation::Ready | Operation::TriggerGate => {
                 let ready = method == "macro.ready";
                 let revision = params["revision"].as_str().unwrap_or_default();
                 let emit: tasks::Emit = Arc::new(emit);
@@ -689,15 +763,15 @@ impl Manager {
                 }
                 Ok(Value::Null)
             }
-            "macro.permissions"
-            | "macro.permission"
-            | "macro.refreshPermissions"
-            | "macro.dismissReview" => self.permission_request(root, registry, method, params),
-            "macro.versions" => library::list(root),
-            "macro.backupDraft" => {
+            Operation::Permissions
+            | Operation::Permission
+            | Operation::RefreshPermissions
+            | Operation::DismissReview => self.permission_request(root, registry, method, params),
+            Operation::Versions => library::list(root),
+            Operation::BackupDraft => {
                 library::backup_draft(root, &params["library"], &params["sharedIds"])
             }
-            "macro.version" => {
+            Operation::Version => {
                 let mut result = library::preview(root, params)?;
                 if params.get("item").is_some() && result["sharedKeys"].is_array() {
                     result["sharedVersions"] =
@@ -705,7 +779,8 @@ impl Manager {
                 }
                 Ok(result)
             }
-            "macro.open" | "macro.put" | "macro.restore" | "macro.importPackage" => {
+            Operation::Open if params["revisionOnly"] == true => library::revision(root),
+            Operation::Open | Operation::Put | Operation::Restore | Operation::ImportPackage => {
                 if method != "macro.open" && params["referenceVersion"] != 2 {
                     return Err("当前界面不支持宏引用，请恢复内置界面后再保存。".into());
                 }
@@ -714,15 +789,15 @@ impl Manager {
                 let previous = self.book.snapshot_before_edit();
                 let entries = registry.macro_entries();
                 let mut data = if method == "macro.put" {
-                    self.put(root, params)?
+                    self.put(write, root, params)?
                 } else if method == "macro.importPackage" {
-                    self.import_package(root, params)?
+                    self.import_package(write, root, params)?
                 } else {
                     let (data, _) = if method == "macro.restore" {
                         if self.runs.running() {
                             return Err("请等宏和异步任务结束后再恢复宏库。".into());
                         }
-                        self.book.restore(&self.shared, root, params)?
+                        self.book.restore(write, &self.shared, root, params)?
                     } else {
                         self.book.open(root, None)?
                     };
@@ -749,7 +824,7 @@ impl Manager {
                 data["triggers"] = self.triggers.status();
                 Ok(data)
             }
-            "macro.pauseTriggers" => {
+            Operation::PauseTriggers => {
                 let paused = params["paused"].as_bool().ok_or("无效的触发状态。")?;
                 if !paused
                     && !self
@@ -775,7 +850,7 @@ impl Manager {
                 );
                 Ok(self.triggers.status())
             }
-            "macro.run" | "macro.windows" | "macro.controls" | "macro.locate" => {
+            Operation::Run | Operation::Windows | Operation::Controls | Operation::Locate => {
                 if self.native.is_some() && params.get("trigger").is_some() {
                     return Err("此触发器已由工作台调度。".into());
                 }
@@ -791,15 +866,16 @@ impl Manager {
                     },
                 )
             }
-            "macro.running" => Ok(json!(self.runs.by_id.contains_key(key(&params["id"])?))),
-            "macro.stop" | "macro.pause" | "macro.decide" | "macro.debug" | "macro.repair" => {
-                self.runs.control(method, params)
-            }
-            "macro.stopAll" => {
+            Operation::Running => Ok(json!(self.runs.by_id.contains_key(key(&params["id"])?))),
+            Operation::Stop
+            | Operation::Pause
+            | Operation::Decide
+            | Operation::Debug
+            | Operation::Repair => self.runs.control(method, params),
+            Operation::StopAll => {
                 self.runs.stop_all();
                 Ok(Value::Null)
             }
-            _ => Err("无法识别此操作。".into()),
         }
     }
 }
@@ -1010,7 +1086,9 @@ mod tests {
             ]})
         };
         let mut params = json!({"revision":"","library":library("a")});
-        let first = manager.put(&root, &params).unwrap();
+        let first = manager
+            .put(&mut Default::default(), &root, &params)
+            .unwrap();
         assert!(first.get("shared").is_none());
         params["revision"] = first["revision"].clone();
         params["library"] = library("b");
@@ -1018,7 +1096,7 @@ mod tests {
         manager.runs.track("job", Some("m"));
         assert!(
             manager
-                .put(&root, &params)
+                .put(&mut Default::default(), &root, &params)
                 .unwrap_err()
                 .contains("异步任务")
         );
@@ -1027,7 +1105,9 @@ mod tests {
             library("a")
         );
         manager.runs.by_id.clear();
-        let absent = manager.put(&root, &params).unwrap();
+        let absent = manager
+            .put(&mut Default::default(), &root, &params)
+            .unwrap();
         assert_eq!(absent.get("sharedVersion"), Some(&Value::Null));
         assert_eq!(absent["shared"]["variables"], json!({}));
         let before = manager
@@ -1036,20 +1116,31 @@ mod tests {
             .unwrap();
         params["library"] = library("c");
         params["renameShared"] = json!({"from":"b","to":"c","expectedVersion":1});
-        assert_eq!(manager.put(&root, &params).unwrap_err(), CONFLICT);
+        assert_eq!(
+            manager
+                .put(&mut Default::default(), &root, &params)
+                .unwrap_err(),
+            CONFLICT
+        );
         assert_eq!(
             manager.shared.handle(&json!({"op":"list"})).unwrap(),
             before
         );
         params["revision"] = absent["revision"].clone();
         params["renameShared"]["expectedVersion"] = Value::Null;
-        assert!(manager.put(&root, &params).is_err());
+        assert!(
+            manager
+                .put(&mut Default::default(), &root, &params)
+                .is_err()
+        );
         assert_eq!(
             manager.book.open(&root, None).unwrap().0["library"],
             library("b")
         );
         params["renameShared"]["expectedVersion"] = json!(1);
-        let saved = manager.put(&root, &params).unwrap();
+        let saved = manager
+            .put(&mut Default::default(), &root, &params)
+            .unwrap();
         assert_eq!(saved["sharedVersion"], 2);
         assert_eq!(saved["shared"]["variables"], json!({"c":"42"}));
         assert_eq!(
@@ -1071,18 +1162,30 @@ mod tests {
         let lib = json!({"version":1,"items":[{"id":"f","kind":"folder","name":"分类"},{"id":"m","parent":"f","kind":"macro","name":"测试","steps":[]}]});
         let mut manager = Manager::default();
         let first = manager
-            .put(&root, &json!({"library":lib,"revision":""}))
+            .put(
+                &mut Default::default(),
+                &root,
+                &json!({"library":lib,"revision":""}),
+            )
             .unwrap();
         assert!(
             manager
-                .put(&root, &json!({"library":lib,"revision":""}))
+                .put(
+                    &mut Default::default(),
+                    &root,
+                    &json!({"library":lib,"revision":""})
+                )
                 .is_err()
         );
         let mut bad = lib.clone();
         bad["items"][0]["parent"] = json!("f");
         assert!(
             manager
-                .put(&root, &json!({"library":bad,"revision":first["revision"]}))
+                .put(
+                    &mut Default::default(),
+                    &root,
+                    &json!({"library":bad,"revision":first["revision"]})
+                )
                 .is_err()
         );
         assert_eq!(manager.book.open(&root, None).unwrap().0["library"], lib);
@@ -1091,6 +1194,7 @@ mod tests {
         assert!(
             manager
                 .put(
+                    &mut Default::default(),
                     &root,
                     &json!({"library":lib,"revision":crate::plugins::digest(b"bad")})
                 )

@@ -1,5 +1,6 @@
 pub use rmt_runtime::{Fault, Result, storage, token};
 
+pub mod deployment;
 pub mod distribution;
 pub mod platform;
 pub mod session;

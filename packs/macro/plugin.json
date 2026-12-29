@@ -1,19 +1,25 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "rmt-macro",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "displayName": "宏",
   "description": "编辑、调试和运行宏，管理宏库与自动触发。",
   "extensions": {
     "local.rmt.workbench": {
       "requires": {
-        "host": ">=0.9.8, <1.0.0",
+        "host": ">=0.10.0, <1.0.0",
+        "platform": {
+          "optionalDesktop": ["input.recording","window.automation","screen.capture","file.dialog"]
+        },
         "capabilities": [
+          "platform.requirements.v1",
           "tasks.v1",
+          "tasks.interruptions.v1",
           "services.v1",
           "services.requiredOperations.v1",
           "services.initializers.v1",
-          "sdk.workspace.v3"
+          "sdk.workspace.v3",
+          "sdk.workspace.initialize.v1"
         ]
       },
       "frontend": {
@@ -45,22 +51,25 @@
         ],
         "modules": [
           "workspace-theme.js",
+          "ui-platform.js",
           "workspace-layout.js",
-          "workspace-keymap.js",
-          "workspace-controls.js",
-          "workspace-source-policy.js",
-          "workspace-sidebars.js",
-          "workspace-security.js",
+          "ui-keymap.js",
+          "ui-controls.js",
+          "ui-source-policy.js",
+          "ui-sidebars.js",
+          "ui-security.js",
           "workspace-session-view.js",
-          "workspace-tools.js",
+          "ui-tools.js",
           "shortcuts.js",
           "action-compose.js",
           "action-library.js",
+          "features.js",
           "action-links.js",
           "action.js",
           "array-rows.js",
           "assist-plan.js",
           "assist.js",
+          "assistance-service.js",
           "batch.js",
           "bridge.js",
           "security.js",
@@ -68,6 +77,7 @@
           "clipboard-links.js",
           "definition-migration.js",
           "editor-state.js",
+          "runs.js",
           "expand.js",
           "failure.js",
           "fields.js",

@@ -14,8 +14,8 @@ export function workspaceDeck(){
     document.body.classList.toggle('workspace-active',!!name)
     if(user&&name){
       const frame=items.get(name)?.frame
+      // The iframe element observes modal and inert state in the shell.
       frame?.focus()
-      frame?.contentWindow?.focus()
     }
   }
   const home=()=>select(null)

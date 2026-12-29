@@ -1,13 +1,25 @@
 import {publishCatalog,changePlugin} from '../../sdk/platform/plugin-runtime.js'
 import {h} from '../../sdk/platform/dom.js'
 import {request} from '../../sdk/platform/protocol.js'
-import {find,role,detail} from './controls.js'
+import {describe,recoveryPlan} from './views/service-health.js'
+import {find,role,detail} from './ui-controls.js'
 
 const bytes=n=>n>=1048576?(n/1048576).toFixed(1)+' MiB':Math.ceil(n/1024)+' KiB'
 const paragraph=(text,warning=false)=>h('p',warning?'update-warning':'',text)
 const buttons=(...items)=>h('div','update-buttons',...items)
+function platformLines(p){
+  const current=p.platform, target=p.requires?.platform
+  if(!current)return []
+  const lines=[]
+  if(target)lines.push(h('small','','目标 '+(target.os||'任意系统')+' · '+(target.arch||'任意架构')+
+    '　当前 '+current.os+' · '+current.arch))
+  if(target?.desktop?.length)lines.push(h('small','','必需桌面能力 '+target.desktop.join('、')))
+  if(current.missingOptional?.length)lines.push(h('small','update-warning',
+    '部分功能不可用，缺少 '+current.missingOptional.join('、')))
+  return lines
+}
 function runtimeLine(p){
-  const node=p.runtime?.node
+  const node=p.platform?.runtime?.node??p.runtime?.node
   if(!node)return null
   const needed='需要 Node.js '+node.required
   const reason=node.status==='missing'?'工作台的 PATH 中未找到 Node.js':
@@ -75,7 +87,7 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
   pluginReview=review
   const dialog=find('#updates'),body=find('.updates-body'),status=find('.updates-status')
   const file=role('updates-file'),close=role('updates-close')
-  let kind='plugin',catalog,busy=false,ticket
+  let kind='plugin',catalog,busy=false,ticket,reservation,services=[]
   const tabs=['plugin','frontend','workbench']
   let config,feed={},section='installed',query='',background=false,prepared=null
   let autoProgress=''
@@ -218,6 +230,7 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       item?paragraph(item.notes):null,
       paragraph('适用宿主 '+(requires.host||'不限')+'\n所需能力 '+(requires.capabilities?.join('、')||'无额外声明')+
         '\n运行依赖 '+(requires.runtime?.node?'Node.js '+requires.runtime.node:'无额外声明')),
+      ...platformLines(data),runtimeLine(data),
       ...(p?[paragraph(p.path),impactView(await review(p.name))]:[]),
       ...(item?[h('code','update-hash','SHA-256 · '+item.sha256),paragraph(item.problem||'',true)]:[]),
       buttons(action('back','返回',back),available(item)?installButton(item,p):null))
@@ -296,6 +309,8 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
     status.textContent=text
   }
   function cancel(){
+    reservation?.cancel().catch(()=>{})
+    reservation=null
     if(ticket)request('updates.cancel',{ticket}).catch(()=>{})
     ticket=null
   }
@@ -321,7 +336,39 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
   async function load(){
     config=await request('updates.settings')
     catalog=await request('updates.status')
+    services=kind==='plugin'?await request('services.list'):[]
     render()
+  }
+  async function refreshService(name){
+    services=await request('services.list')
+    render()
+    locate(name)
+  }
+  function recoveryButton(service){
+    const plan=recoveryPlan(service)
+    if(!plan)return null
+    const button=action('recover',plan.label,()=>run(async()=>{
+      async function connect(proceed){
+        await proceed()
+        reservation=null
+        await refreshService(service.plugin)
+        message('已请求重新连接。请刷新状态并核对待确认的写入。')
+      }
+      if(plan.retry)return connect(plan.retry)
+      reservation=await plan.prepare()
+      const current=reservation
+      const impact=await review(service.plugin).catch(()=>null)
+      body.replaceChildren(h('strong','','恢复服务 · '+service.name),
+        ...describe(current.service),
+        paragraph(current.force?'服务持续无响应。确认后将关闭原进程组，正在执行的任务可能中断。':
+          '服务已通过空闲检查，确认后会关闭原实例并重新连接。',current.force),
+        paragraph('请先保留未保存的编辑。重新连接不会重发写入、运行或生成请求。'),
+        impactView(impact),buttons(action('back','取消',back),
+          action('confirm',current.force?'终止并恢复':'重新连接',()=>run(()=>connect(current.confirm)),true)))
+      dialog.scrollTop=0
+    }))
+    button.ariaLabel=plan.label+' '+service.name
+    return button
   }
   function render(){
     cancel()
@@ -396,8 +443,14 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       const row=h('div','update-row',h('div','',h('bdi','',p.displayName||p.name),
         h('small','',[p.name,p.version,origin[p.origin],p.compatible===false?'不兼容':p.enabled?'已启用':'已停用'].filter(Boolean).join(' · ')),
         p.compatibilityError?h('small','update-warning',p.compatibilityError):null,
-        runtimeLine(p),...serviceLines(p),
+        ...platformLines(p),runtimeLine(p),...serviceLines(p),
         ...(p.warnings||[]).map(text=>h('small','update-warning',text))))
+      for(const service of services.filter(s=>s.plugin===p.name&&s.stamp===p.stamp)){
+        row.firstChild.append(...describe(service))
+        const recover=recoveryButton(service)
+        if(recover)row.append(recover)
+        row.append(action('health','刷新状态',()=>run(()=>refreshService(p.name))))
+      }
       row.dataset.plugin=p.name
       row.dataset.keywords=(row.textContent+' '+(p.description||'')).toLowerCase()
       const settings=p.enabled&&pluginsRuntime?.settings(p.name)
@@ -557,7 +610,9 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       paragraph(plugin?'默认仅安装文件。'+(from?'将备份当前插件，插件目录内自行添加的文件不会合并到新版。':''):
         '适用工作台 '+info.host+'。下次启动生效，未能启动时将恢复可用界面。'),
       h('code','update-hash','SHA-256 · '+info.sha256)]
-    if(info.runtimeRequirement?.node)lines.push(paragraph('需要 Node.js '+info.runtimeRequirement.node+'，请安装后在插件列表中查看检测结果。'))
+    lines.push(...platformLines(info))
+    const runtime=runtimeLine(info)
+    if(runtime)lines.push(runtime)
     if(info.enabled)lines.push(paragraph('更新会先停用插件并中断服务。请确认关联任务已结束。',true))
     const trust=plugin&&trustOption(lines)
     confirm(from?'确认更新':'确认安装',lines,async()=>{

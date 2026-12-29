@@ -200,7 +200,8 @@ test('a competing revision pauses autosaves and must be backed up before reloadi
   t.mock.timers.tick(500)
   assert.equal(messages.length,1)
   const retry=editor.persist()
-  assert.equal(messages[1].method,'macro.versions')
+  assert.equal(messages[1].method,'macro.open')
+  assert.deepEqual(messages[1].params,{revisionOnly:true})
   reply(messages[1],{revision:'competing'})
   assert.equal(await retry,false)
   assert.equal(editor.revision,'before')
@@ -480,4 +481,52 @@ test('a delayed host reply after the service budget elapses never settles a writ
   await assert.rejects(write,{code:'writeUnknown'})
   assert.equal(sent[1].method,'services.cancel')
   assert.equal(sent[1].params.id,sent[0].id)
+})
+
+for(const change of [{current:false},{object:'elsewhere'},{baseRevision:'unrelated'},{value:{revision:'after',requiresReload:true}}]){
+  test('stale or session-bound receipt cannot apply a staged edit '+JSON.stringify(change),async t=>{
+    const {editor,messages,applied}=setup(t)
+    let mutated=false
+    const staged=editor.stage('macro.importPackage',{items:[]},()=>{mutated=true})
+    const [write]=messages
+    window.rmtReceive({epoch:write.epoch,id:write.id,error:{code:'disconnected'}})
+    await turn()
+    reply(messages[1],{...committed('after'),...change})
+    await assert.rejects(staged)
+    assert.equal(editor.revision,'before')
+    assert.equal(editor.conflict,true)
+    assert.equal(await editor.persist(),false)
+    assert.deepEqual(applied,[])
+    assert.equal(mutated,false)
+    assert.equal(messages.length,2)
+  })
+}
+
+test('the minimal editor contract can release a conflict without a history provider',async()=>{
+  const allowed=new Set(['open','put'])
+  let revision='other',calls=[]
+  const editor=editorState({
+    request:async(method,params)=>{
+      const name=method.slice('macro.'.length)
+      assert.ok(allowed.has(name))
+      calls.push(name)
+      if(name==='open'){
+        assert.deepEqual(params,{revisionOnly:true})
+        return {revision}
+      }
+      if(params.revision!==revision)throw Object.assign(Error('conflict'),{code:'macroConflict'})
+      assert.equal(params.library.items[0].name,'draft')
+      return {revision:'committed'}
+    },
+    uuid:()=>crypto.randomUUID(),library:()=>({items:[{name:'draft'}]}),onChange(){},onSaved(){},report(){}
+  })
+  editor.open('before')
+  editor.changed()
+  assert.equal(await editor.persist(),false)
+  assert.equal(await editor.persist(),false)
+  assert.deepEqual(calls,['put','open'])
+  revision='before'
+  assert.equal(await editor.persist(),true)
+  assert.equal(editor.revision,'committed')
+  assert.deepEqual(calls,['put','open','open','put'])
 })

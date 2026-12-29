@@ -5,20 +5,22 @@ import {mkdirSync,readFileSync,readdirSync,unlinkSync,writeFileSync} from 'node:
 import path from 'node:path'
 import {checkRelease} from './check-release-versions.mjs'
 import {parseArgs} from 'node:util'
+import {distributionVariant,validateVariants,targetName} from './release-variants.mjs'
 
 const {values:o}=parseArgs({options:{
-  input:{type:'string'},out:{type:'string'},key:{type:'string'},test:{type:'boolean'},
+  input:{type:'string',multiple:true},variants:{type:'boolean'},out:{type:'string'},key:{type:'string'},test:{type:'boolean'},
   channel:{type:'string',default:'beta'},layout:{type:'string',default:'github'},
   ui:{type:'string'},range:{type:'string'},notes:{type:'string'},
   only:{type:'string',default:'all'}
 }})
-const {input,out,channel,layout,only}=o,test=!!o.test
+const {input:inputs,out,channel,layout,only}=o,test=!!o.test
+const variants=!!o.variants||inputs?.length>1
 const draft=process.env.RMT_PRIVATE_DRAFT
 if(draft && (test || channel!=='beta' || layout!=='github' || !/^v[\d.]+-private-signed\.\d+$/.test(draft)))
   throw Error('Invalid private draft configuration')
-if(!input||!out||!o.key||!['github','static'].includes(layout)||!['stable','beta'].includes(channel)||
+if(!inputs?.length||!out||!o.key||!['github','static'].includes(layout)||!['stable','beta'].includes(channel)||
   !['all','workbench','frontend','plugins'].includes(only)||o.ui&&!test)
-  throw Error('Expected --input DIR --out NEW_DIR --key KEY.pem [--channel stable|beta] [--layout github|static] [--test [--ui VERSION]]')
+  throw Error('Expected --input DIR [--variants] [--input DIR ...] --out NEW_DIR --key KEY.pem [--channel stable|beta] [--layout github|static] [--test [--ui VERSION]]')
 if(!test)checkRelease(only==='frontend'?{only:'rmt-workbench-ui'}:{bundle:only==='workbench'||only==='all'})
 const github=layout==='github'
 const key=createPrivateKey(readFileSync(o.key))
@@ -63,89 +65,100 @@ function rewrite(source,dest,entry,doc,remove=''){
 }
 mkdirSync(out)
 const scopes={}
-function add(kind,doc,origin,requires,ext,build,suffix=''){
+function add(target,kind,doc,origin,requires,ext,build,suffix=''){
   const {name,version,displayName=name}=doc
   if(!/^[a-zA-Z0-9_-]+$/.test(name)||!/^\d+\.\d+\.\d+([-+][0-9a-zA-Z.-]+)?$/.test(version)||
     (channel==='stable'&&version.includes('-')))throw Error('Invalid name/version for '+channel)
   const scope=kind==='plugin'?'plugins':kind
   const list=scopes[scope]??=[]
-  if(list.some(p=>p.name===name))throw Error('Duplicate package '+name)
-  const file=name+'-'+version+'-windows-x64'+suffix+'.'+ext
+  const variant=distributionVariant(requires,target,variants)
+  const file=name+'-'+version+'-'+variant.suffix+suffix+'.'+ext
   const dir=github?'pkg-'+name+'-'+version:kind==='plugin'?'plugins/'+name+'/'+version:scope+'/releases/'+version
   const relative=dir+'/'+file
-  const target=ensure(path.join(out,relative))
-  build(target)
-  const bytes=readFileSync(target)
+  if(list.some(item=>item.path===relative))throw Error('Duplicate package variant '+relative)
+  const output=ensure(path.join(out,relative))
+  build(output)
+  const bytes=readFileSync(output)
   if(!bytes.length||bytes.length>({plugin:128,frontend:16,workbench:256})[kind]*1024*1024)throw Error('Oversized '+file)
   const sha256=createHash('sha256').update(bytes).digest('hex')
-  list.push({kind,name,displayName,version,origin,requires,path:relative,size:bytes.length,sha256,
+  list.push({kind,name,displayName,version,origin,requires:variant.requires,path:relative,size:bytes.length,sha256,
     notes:notes[name]??doc.description??displayName+' '+version})
 }
-let bundledShell
-if(['all','workbench'].includes(only)){
-  const meta=read(path.join(input,'rmt-version.json'))
-  if(meta.local||meta.test!==test||meta.arch!=='x64'||meta.draft!==draft||'workbenchZip' in meta)
-    throw Error('Expected a standard build with matching mode and architecture')
-  const zip=path.join(input,'rmt-workbench-'+meta.version+'-windows-x64.zip')
-  if(JSON.stringify(JSON.parse(extract(zip,'rmt-version.json')))!==JSON.stringify(meta))throw Error('Incorrect build marker')
-  for(const file of ['rmt-workbench.exe','rmt-updater.exe']){
-    const bytes=extract(zip,file)
-    if(!bytes.includes('RMT-DISTRIBUTION-'+(test?'TEST':'RELEASE')+'-V1')||(!test&&!bytes.includes(pub)))throw Error('Unexpected build or missing public key pin in '+file)
-  }
-  // 0.9.5 and 0.9.6 updaters reject new top-level plugin paths. Only the
-  // transition OTA carries the unmodified ZIP in the signed version marker.
-  // The manually installed archive always uses the regular plugin layout.
-  const bridge=meta.version==='0.9.7'
-  const host=o.range??(bridge?'>=0.9.5, <1.0.0':'>=0.9.7, <1.0.0')
-  if(bridge||only==='all'){
-    bundledShell=extract(zip,shellPath)
-    if(!bundledShell.length||bundledShell.length>16*1024*1024)throw Error('Invalid bundled workbench plugin')
-  }
-  add('workbench',{...meta,name:'rmt-workbench',displayName:'若梦兔 AI 工作台'},'official',{host},'zip',target=>{
-    if(!bridge)return write(target,readFileSync(zip))
-    rewrite(zip,target,'rmt-version.json',{...meta,workbenchZip:bundledShell.toString('base64')},shellPath)
-    const manual=path.join(path.dirname(target),path.basename(zip))
-    const bytes=readFileSync(zip)
-    write(manual,bytes)
-    write(manual+'.sig',sign(null,bytes,key))
-  },bridge?'-update':'')
-}
-if(only!=='workbench'){
-  for(const file of readdirSync(path.join(input,'plugins')).filter(name=>name.endsWith('.zip')).sort()){
-    if(only==='frontend'&&!file.startsWith(shell+'-'))continue
-    const zip=path.join(input,'plugins',file)
-    const doc=JSON.parse(extract(zip,'plugin.json'))
-    const ext=doc.extensions?.['local.rmt.workbench']
-    if(doc.name===shell){
-      if(only==='plugins')continue
-      const spec=ext?.workbench
-      if(file!==shell+'-'+doc.version+'-windows-x64.zip'||spec?.api!==3||spec.entry!=='index.html'||
-        !Array.isArray(spec.modules)||!spec.modules.length||typeof ext.requires?.host!=='string'||!ext.requires.host.trim())
-        throw Error('Invalid default workbench plugin '+file)
-      if(bundledShell&&!bundledShell.equals(readFileSync(zip)))
-        throw Error('The standalone and bundled workbench plugins do not match')
-      const version=o.ui??doc.version
-      add('frontend',{...doc,name:'frontend',version},'official',ext.requires,'rmtplugin',target=>{
-        if(version===doc.version)return run('plugin',zip,o.key,target)
-        // Fixture only: simulate an independently updated workbench plugin.
-        const fixture=target+'.zip'
-        rewrite(zip,fixture,'plugin.json',{...doc,version})
-        try{run('plugin',fixture,o.key,target)}finally{unlinkSync(fixture)}
-      })
-      continue
+function stage(input){
+  let bundledShell, bundleTarget, hasFrontend=false
+  if(['all','workbench'].includes(only)){
+    const meta=read(path.join(input,'rmt-version.json'))
+    if(meta.local||meta.test!==test||!['x64','x86','arm64'].includes(meta.arch)||meta.draft!==draft||'workbenchZip' in meta)
+      throw Error('Expected a standard build with matching mode and architecture')
+    bundleTarget={os:'windows',arch:meta.arch}
+    const zip=path.join(input,'rmt-workbench-'+meta.version+'-'+targetName(bundleTarget)+'.zip')
+    if(JSON.stringify(JSON.parse(extract(zip,'rmt-version.json')))!==JSON.stringify(meta))throw Error('Incorrect build marker')
+    for(const file of ['rmt-workbench.exe','rmt-updater.exe']){
+      const bytes=extract(zip,file)
+      if(!bytes.includes('RMT-DISTRIBUTION-'+(test?'TEST':'RELEASE')+'-V1')||(!test&&!bytes.includes(pub)))throw Error('Unexpected build or missing public key pin in '+file)
     }
-    if(only==='frontend')continue
-    const origin=bundled.includes(doc.name)?'bundled':optional.includes(doc.name)?'optional':'community'
-    if(origin==='community'&&doc.name!=='text-utils')throw Error('Unlisted community plugin '+doc.name)
-    const requires=ext?.requires??{}
-    if(doc.name==='text-utils')requires.runtime??={node:'>=22'}
-    add('plugin',doc,origin,requires,origin==='community'?'zip':'rmtplugin',
-      f=>origin==='community'?write(f,readFileSync(zip)):run('plugin',zip,o.key,f))
+    // 0.9.5 and 0.9.6 updaters reject new top-level plugin paths. Only the
+    // transition OTA carries the unmodified ZIP in the signed version marker.
+    // The manually installed archive always uses the regular plugin layout.
+    const bridge=meta.version==='0.9.7'
+    const host=o.range??(bridge?'>=0.9.5, <1.0.0':'>=0.9.7, <1.0.0')
+    if(bridge||only==='all'){
+      bundledShell=extract(zip,shellPath)
+      if(!bundledShell.length||bundledShell.length>16*1024*1024)throw Error('Invalid bundled workbench plugin')
+    }
+    add(bundleTarget,'workbench',{...meta,name:'rmt-workbench',displayName:'若梦兔 AI 工作台'},'official',{host},'zip',target=>{
+      if(!bridge)return write(target,readFileSync(zip))
+      rewrite(zip,target,'rmt-version.json',{...meta,workbenchZip:bundledShell.toString('base64')},shellPath)
+      const manual=target.replace(/-update\.zip$/,'.zip')
+      const bytes=readFileSync(zip)
+      write(manual,bytes)
+      write(manual+'.sig',sign(null,bytes,key))
+    },bridge?'-update':'')
   }
-  if(only!=='plugins'&&!scopes.frontend)throw Error('Missing default workbench plugin')
+  if(only!=='workbench'){
+    for(const file of readdirSync(path.join(input,'plugins')).filter(name=>name.endsWith('.zip')).sort()){
+      if(only==='frontend'&&!file.startsWith(shell+'-'))continue
+      const zip=path.join(input,'plugins',file)
+      const doc=JSON.parse(extract(zip,'plugin.json'))
+      const ext=doc.extensions?.['local.rmt.workbench']
+      const declared=ext?.requires?.platform
+      const arch=/-windows-(x64|arm64|x86)\.zip$/.exec(file)?.[1]
+      const target=arch?{os:'windows',arch}:declared?.os&&declared?.arch?declared:bundleTarget
+        ??(variants?{}:{os:'windows',arch:'x64'})
+      if(doc.name===shell){
+        if(only==='plugins')continue
+        const spec=ext?.workbench
+        if(file!==shell+'-'+doc.version+'-'+targetName(target)+'.zip'||spec?.api!==3||spec.entry!=='index.html'||
+          !Array.isArray(spec.modules)||!spec.modules.length||typeof ext.requires?.host!=='string'||!ext.requires.host.trim())
+          throw Error('Invalid default workbench plugin '+file)
+        if(bundledShell&&!bundledShell.equals(readFileSync(zip)))
+          throw Error('The standalone and bundled workbench plugins do not match')
+        hasFrontend=true
+        const version=o.ui??doc.version
+        add(target,'frontend',{...doc,name:'frontend',version},'official',ext.requires,'rmtplugin',target=>{
+          if(version===doc.version)return run('plugin',zip,o.key,target)
+          // Fixture only: simulate an independently updated workbench plugin.
+          const fixture=target+'.zip'
+          rewrite(zip,fixture,'plugin.json',{...doc,version})
+          try{run('plugin',fixture,o.key,target)}finally{unlinkSync(fixture)}
+        })
+        continue
+      }
+      if(only==='frontend')continue
+      const origin=bundled.includes(doc.name)?'bundled':optional.includes(doc.name)?'optional':'community'
+      if(origin==='community'&&doc.name!=='text-utils')throw Error('Unlisted community plugin '+doc.name)
+      const requires=ext?.requires??{}
+      add(target,'plugin',doc,origin,requires,origin==='community'?'zip':'rmtplugin',
+        f=>origin==='community'?write(f,readFileSync(zip)):run('plugin',zip,o.key,f))
+    }
+    if(only!=='plugins'&&!hasFrontend)throw Error('Missing default workbench plugin')
+  }
 }
+for(const input of inputs)stage(input)
 for(const [scope,items] of Object.entries(scopes)){
-  const payload=JSON.stringify({schema:1,test,draft,platform:'windows-x64',scope,channel,items})
+  const doc={schema:variants?2:1,test,draft,platform:variants?'variants':'windows-x64',scope,channel,items}
+  validateVariants(doc)
+  const payload=JSON.stringify(doc)
   const signature=sign(null,Buffer.from('RMTINDEX1\n'+payload),key).toString('base64')
   const dest=github?'rmt-'+scope+'-'+channel+'/index.json':
     scope+'/'+(scope==='plugins'&&channel==='stable'?'index':channel)+'.json'

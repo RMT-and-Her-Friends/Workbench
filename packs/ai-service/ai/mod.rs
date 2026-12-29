@@ -263,6 +263,40 @@ impl Command {
 
 // Chat storage, model requests and reviews have their own ordered inbox.
 // Slow chat writes cannot prevent the host from servicing macro controls.
+crate::native::service_methods! {
+    pub(crate) enum Operation("ai") {
+        Assistance => "assistance",
+        CancelComplete => "cancelComplete",
+        CancelEditMacro => "cancelEditMacro",
+        CancelOrganize => "cancelOrganize",
+        CancelRepair => "cancelRepair",
+        Complete => "complete",
+        Configure => "configure",
+        Decide => "decide",
+        Delete => "delete",
+        Discard => "discard",
+        EditMacro => "editMacro",
+        Generate => "generate",
+        History => "history",
+        MacroEditor => "macroEditor",
+        Models => "models",
+        Open => "open",
+        Organize => "organize",
+        Organizers => "organizers",
+        Prepare => "prepare",
+        Put => "put",
+        Read => "read",
+        Repair => "repair",
+        RepairScene => "repairScene",
+        Repairers => "repairers",
+        Revoke => "revoke",
+        Search => "search",
+        Stop => "stop",
+        Streams => "streams",
+        WriteStatus => "writeStatus",
+    }
+}
+
 pub(crate) fn serve(
     root: std::path::PathBuf,
     registry: Arc<Registry>,
@@ -287,7 +321,19 @@ pub(crate) fn serve(
             repair_owner,
         } = match rx.recv_timeout(std::time::Duration::from_secs(1)) {
             // Never discard explicit stop commands for previously accepted jobs.
-            Ok(cmd) if cmd.skip_cancelled() => continue,
+            Ok(cmd) if cmd.skip_cancelled() => {
+                let params = &cmd.request.params;
+                if cmd.request.method == "ai.put"
+                    && let Some(id) = params["id"].as_str()
+                    && let Ok(write) =
+                        crate::native::receipts::Write::begin(&store, "ai.put", id, params)
+                {
+                    let _ = write.run(&store, crate::service_error_code, |_| {
+                        Err("操作在开始前已取消。".into())
+                    });
+                }
+                continue;
+            }
             Ok(cmd) => cmd,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             Err(_) => {
@@ -295,10 +341,6 @@ pub(crate) fn serve(
                 break;
             }
         };
-        if request.method == "ai.streams" {
-            crate::streams::resume(&store, &request);
-            continue;
-        }
         if let Some(idle) = idle {
             let _ = idle.send(
                 jobs.iter().all(|j| j.thread.is_finished())
@@ -334,17 +376,30 @@ pub(crate) fn serve(
                 .unwrap_or_default()
                 .to_owned()
         });
-        let result = match request.method.as_str() {
-            "ai.search" => match search.submit(&request) {
+        let Some(operation) = Operation::parse(&request.method) else {
+            reply(
+                &proxy,
+                &request.epoch,
+                request.id,
+                Err("无法识别此操作。".into()),
+            );
+            continue;
+        };
+        let result = match operation {
+            Operation::Streams => {
+                crate::streams::resume(&store, &request);
+                continue;
+            }
+            Operation::Search => match search.submit(&request) {
                 Ok(()) => continue,
                 Err(error) => Err(error),
             },
             // Refreshing the sidebar in the current page must not interrupt
             // active turns or discard their grants. Page changes reset above.
-            "ai.history" => store.history(),
-            "ai.read" => store.read(params["id"].as_str().unwrap_or_default()),
+            Operation::History => store.history(),
+            Operation::Read => store.read(params["id"].as_str().unwrap_or_default()),
             // Older independently installed interfaces expect the full startup payload.
-            "ai.open" => {
+            Operation::Open => {
                 let result = store.load();
                 let mut catalog = registry.snapshot();
                 if result.is_err() {
@@ -370,13 +425,14 @@ pub(crate) fn serve(
                     data
                 })
             }
-            "ai.put" => delivery.put(&store, request.params.take()),
-            "ai.prepare" => delivery.prepare(&store, &registry, request.params.take()),
-            "ai.discard" => {
+            Operation::WriteStatus => store.write_status(params),
+            Operation::Put => delivery.put(&store, request.params.take()),
+            Operation::Prepare => delivery.prepare(&store, &registry, request.params.take()),
+            Operation::Discard => {
                 delivery.cancel(params);
                 Ok(Value::Null)
             }
-            "ai.delete" | "ai.revoke" => {
+            Operation::Delete | Operation::Revoke => {
                 let chat = params["id"].as_str().unwrap_or_default();
                 crate::streams::remove(chat);
                 delivery.forget(chat);
@@ -388,7 +444,7 @@ pub(crate) fn serve(
                     Ok(Value::Null)
                 }
             }
-            "ai.decide" => jobs
+            Operation::Decide => jobs
                 .iter()
                 .find(|job| params["id"] == job.id)
                 .ok_or_else(|| "该任务已结束。".to_owned())
@@ -399,7 +455,7 @@ pub(crate) fn serve(
                     )
                 })
                 .map(|_| Value::Null),
-            "ai.configure" => {
+            Operation::Configure => {
                 use ai_store::SettingsUpdate::*;
                 let assisting = assistance.values().filter(|job| job.uses_model).count();
                 let allow = (jobs.is_empty() && assisting == 0) || params["confirmStop"] == true;
@@ -431,22 +487,25 @@ pub(crate) fn serve(
                     }
                 })
             }
-            "ai.assistance" => completion::target(&store),
-            "ai.complete" => {
+            Operation::Assistance => completion::target(&store),
+            Operation::Complete => {
                 match completion::start(&store, &mut assistance, proxy.clone(), &request, cancelled)
                 {
                     Ok(()) => continue,
                     Err(error) => Err(error),
                 }
             }
-            "ai.cancelComplete" => completion::key(params).map(|key| {
+            Operation::CancelComplete => completion::key(params).map(|key| {
                 assistance.remove(&key);
                 Value::Null
             }),
-            "ai.macroEditor" => Ok(Edit.options(&store, &[])),
-            "ai.organizers" => Ok(Organize.options(&store, &registry.recording_entries())),
-            "ai.repairers" => Ok(Repair.options(&store, &registry.macro_entries())),
-            "ai.editMacro" | "ai.organize" | "ai.repair" | "ai.repairScene" => {
+            Operation::MacroEditor => Ok(Edit.options(&store, &[])),
+            Operation::Organizers => Ok(Organize.options(&store, &registry.recording_entries())),
+            Operation::Repairers => Ok(Repair.options(&store, &registry.macro_entries())),
+            Operation::EditMacro
+            | Operation::Organize
+            | Operation::Repair
+            | Operation::RepairScene => {
                 let _scope = repair_owner.as_deref().map(crate::trace::enter_scope);
                 let purpose = match request.method.as_str() {
                     "ai.editMacro" => Edit,
@@ -486,7 +545,7 @@ pub(crate) fn serve(
                     .into())
                 }
             }
-            "ai.cancelEditMacro" | "ai.cancelOrganize" | "ai.cancelRepair" => {
+            Operation::CancelEditMacro | Operation::CancelOrganize | Operation::CancelRepair => {
                 let purpose = match request.method.as_str() {
                     "ai.cancelEditMacro" => Edit,
                     "ai.cancelOrganize" => Organize,
@@ -501,7 +560,7 @@ pub(crate) fn serve(
                 }
                 Ok(Value::Null)
             }
-            "ai.models" => {
+            Operation::Models => {
                 if discovery.as_ref().is_some_and(|job| !job.is_finished()) {
                     Err("正在获取模型，请稍后重试。".into())
                 } else {
@@ -514,7 +573,7 @@ pub(crate) fn serve(
                     }
                 }
             }
-            "ai.generate" => {
+            Operation::Generate => {
                 if stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire)) {
                     // Stopped while queued. The IPC handler already acknowledged it.
                     Ok(Value::Null)
@@ -525,10 +584,10 @@ pub(crate) fn serve(
                 {
                     Err("当前请求较多，请稍后重试。".into())
                 } else {
-                    let turn = (
-                        request.params["kind"].clone(),
-                        request.params["model"].clone(),
-                    );
+                    let mut turn = json!({
+                        "kind":request.params["kind"],"model":request.params["model"],
+                        "base":request.params["base"],"tools":request.params["tools"]
+                    });
                     let proposal = request.params.take();
                     let launched =
                         delivery
@@ -549,10 +608,12 @@ pub(crate) fn serve(
                             });
                     match launched {
                         Ok((job, start, receipt)) => {
-                            send(
-                                &proxy,
-                                json!({"event":"ai.lifecycle","data":{"id":job.id,"owner":job.chat_id,"title":receipt["title"],"revision":receipt["revision"],"kind":turn.0,"model":turn.1,"count":receipt["messageCount"]}}),
-                            );
+                            turn["id"] = json!(job.id);
+                            turn["owner"] = json!(job.chat_id);
+                            turn["title"] = receipt["title"].clone();
+                            turn["revision"] = receipt["revision"].clone();
+                            turn["count"] = receipt["messageCount"].clone();
+                            send(&proxy, json!({"event":"ai.lifecycle","data":turn}));
                             jobs.push(job);
                             reply(&proxy, &request.epoch, request.id, Ok(receipt));
                             let _ = start.send(());
@@ -562,11 +623,10 @@ pub(crate) fn serve(
                     }
                 }
             }
-            "ai.stop" => {
+            Operation::Stop => {
                 jobs.retain(|job| params["id"] != job.id);
                 Ok(Value::Null)
             }
-            _ => Err("无法识别此操作。".into()),
         };
         match request.method.as_str() {
             "ai.history" | "ai.read" | "ai.open" | "ai.put" | "ai.delete" | "ai.configure"

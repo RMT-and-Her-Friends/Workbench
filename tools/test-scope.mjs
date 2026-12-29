@@ -1,11 +1,23 @@
 // null means the comparison is unavailable or a full check was requested.
 // A known empty comparison is different: there is nothing to check.
 import {execFileSync} from 'node:child_process'
+import {createHash} from 'node:crypto'
 import {existsSync,readFileSync,readdirSync,statSync} from 'node:fs'
+import {tmpdir} from 'node:os'
 import path from 'node:path'
 import {fileURLToPath} from 'node:url'
 
 export const root=fileURLToPath(new URL('../',import.meta.url))
+
+// Test-only binaries must never replace the regular debug or release output.
+// The private desktop redirects TEMP once inside this per-checkout directory.
+export function architectureTarget(isolated=false,inherited=process.env.CARGO_TARGET_DIR){
+  const name='rmt-architecture-'+createHash('sha256').update(root).digest('hex').slice(0,12)
+  if(!isolated)return path.join(tmpdir(),name)
+  if(!inherited||!path.isAbsolute(inherited)||path.basename(inherited)!==name)
+    throw Error('缺少独立构建目录')
+  return inherited
+}
 
 export function changes(base,ci,cwd=root){
   const git=(...args)=>execFileSync('git',args,{cwd,windowsHide:true,encoding:'utf8',
@@ -43,6 +55,8 @@ const contracts={
   'ai-service':['service-sdk','service-contracts','task-service'],
 }
 const frontend=Object.keys(JSON.parse(readFileSync(path.join(root,'packs/frontend.json'))))
+const hostInputs=new Set(Object.values(JSON.parse(readFileSync(path.join(root,'packs/host-inputs.json'))))
+  .flatMap(group=>Object.values(group)))
 const isTest=file=>file.endsWith('.test.mjs')
 
 export function pluginPath(name){
@@ -54,7 +68,7 @@ export function pluginPath(name){
 }
 
 export function select(files){
-  const js=['conformance','tools','sdk','packs'].flatMap(scripts).sort()
+  const js=['conformance','tools','sdk','ui','packs'].flatMap(scripts).sort()
   const tests=js.filter(isTest)
   const full={all:true,check:js,tests,rust:['.']}
   if(files===null)return full
@@ -68,6 +82,10 @@ export function select(files){
     }
     const match=/^packs\/(examples\/[^/]+|[^/]+)\//.exec(file)
     if(!match||file.endsWith('/Cargo.toml'))return full
+    if(hostInputs.has(file)){
+      rust.add('.')
+      selected.add('conformance/release-versions.test.mjs')
+    }
     const id=match[1],dir='packs/'+id
     if(!existsSync(path.join(root,dir)))return full
     plugins.add(id)
@@ -76,7 +94,6 @@ export function select(files){
     if(id==='workbench'){
       rust.add('.')
       selected.add('conformance/package-ui.test.mjs')
-      for(const consumer of ['macro','chat'])plugins.add(consumer)
     }
     if(frontend.includes('rmt-'+id)){
       selected.add('conformance/package-ui.test.mjs')

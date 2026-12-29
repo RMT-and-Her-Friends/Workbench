@@ -1,6 +1,6 @@
 //! Optional workbench extension to MCP stdio. Read in transport order so a
 //! fast finish or an immediate EOF cannot overtake the start notification.
-use crate::host::{Event, Proxy};
+pub(crate) type Sink = std::sync::Arc<dyn Fn(Report) + Send + Sync>;
 use rmcp::{
     RoleClient,
     model::{ClientNotification, CustomNotification, JsonRpcMessage, ServerNotification},
@@ -18,18 +18,18 @@ pub(crate) struct Report {
 }
 
 pub(super) struct Pipe {
-    proxy: Proxy,
+    output: Sink,
     plugin: String,
     instance: String,
     control: mpsc::Sender<Value>,
 }
 
 impl Pipe {
-    pub fn new(proxy: Proxy, plugin: String, instance: String) -> (Self, mpsc::Receiver<Value>) {
+    pub fn new(output: Sink, plugin: String, instance: String) -> (Self, mpsc::Receiver<Value>) {
         let (control, rx) = mpsc::channel(32);
         (
             Self {
-                proxy,
+                output,
                 plugin,
                 instance,
                 control,
@@ -54,12 +54,12 @@ impl Pipe {
     }
 
     fn post(&self, data: Option<Value>) {
-        let _ = self.proxy.send_event(Event::PluginTask(Report {
+        (self.output)(Report {
             plugin: self.plugin.clone(),
             instance: self.instance.clone(),
             control: self.control.downgrade(),
             data,
-        }));
+        });
     }
 
     pub fn observe(&self, message: &RxJsonRpcMessage<RoleClient>) {

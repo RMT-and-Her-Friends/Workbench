@@ -4,24 +4,20 @@ import {setImmediate as tick} from 'node:timers/promises'
 import assert from 'node:assert/strict'
 import {catalogOrder,migrateWorkspaceStorage} from '../sdk/platform/workbench-state.js'
 import {historyReader,historySearch} from '../packs/chat/history.js'
-import {draftBook,finishWrites} from '../packs/chat/drafts.js'
+import {draftBook} from '../packs/chat/drafts.js'
+import {conversationWrites,finishWrites} from '../packs/chat/conversation-writes.js'
 
-// Exercise the shipped event handlers without starting a WebView or model.
-// IPC snapshots the payload at dispatch, as protocol.js does via JSON.
-const app = readFileSync(new URL('../packs/chat/main.js',import.meta.url),'utf8')
-function handlers(from,to) {
-  const start = app.indexOf(from), end = app.indexOf(to,start+1)
-  assert.ok(start >= 0 && end > start,from)
-  return app.slice(start,end)
-}
+import {conversationSession} from '../packs/chat/conversation-session.js'
+
+// Exercise the same session used by the WebView. IPC snapshots the payload at dispatch.
 function conversation(host, reviewAction) {
   const chat = {id:'a',title:'example',created:1,updated:1,messages:[
     {role:'user',content:'question'}, {role:'assistant',content:'original',status:'done'}
   ]}
-  const noop = ()=>{}, button = {}, calls = [], disk = [], events = new Map()
+  const noop = ()=>{}, calls = [], disk = []
   const drafts = draftBook({storage:()=>({length:0,setItem:noop,removeItem:noop}),report:assert.fail})
-  let accept
-  const env = {
+  const composing=drafts.open(chat), composer={value:''}, profile={model:'local',base:'local'}
+  const session = conversationSession({
     request:async (method,params)=>{
       calls.push(method)
       const snapshot = structuredClone(params)
@@ -34,30 +30,16 @@ function conversation(host, reviewAction) {
       }
       return result
     },
-    active:chat,chats:[chat],composer:{value:'',focus:noop},history:{cancel:noop},search:{},nav:{},
-    editingPrompts:new WeakSet(),reviewAction,
-    writes:new Map(),unsaved:new Set(),deleting:new Set(),jobs:new Map(),drafts,composing:drafts.open(chat),
-    settings:{model:'local',base:'local'},follow:false,closing:false,notify:noop,detail:e=>e.message,
-    role:()=>button,confirmAction:action=>{accept=action.accept},pendingRevocation:()=>null,
-    uuid:()=>'turn',selectedTools:()=>[],cancelAnimationFrame:noop,requestAnimationFrame:()=>1,
-    updateStep:(job,step)=>{job.reply.steps=[step]},
-    interruptSteps:noop,messages:{lastElementChild:{replaceWith:noop}},renderMessage:noop,
-    chatTasks:{update:noop,finish:noop,remove:noop},selectedPlugins:()=>new Set(),
-    controls:noop,historyList:noop,show:noop,render:noop,bottom:noop,
-    runtimeEvents:{addEventListener:(name,fn)=>events.set(name,fn)}
-  }
-  const api = Function(...Object.keys(env),[
-    '"use strict"',
-    handlers('const preparing =','const history ='),
-    handlers('function toolSummary(',"role('rename').onclick"),
-    handlers("role('delete-chat').onclick",'const sidebar ='),
-    'return {save,send,stop}'
-  ].join('\n'))(...Object.values(env))
-  return {...env,...api,chat,calls,disk,
-    emit:(name,data)=>events.get(name)({detail:{id:'turn',...data}}),
-    remove:()=>{button.onclick();return accept()},
+    uuid:()=>'turn',drafts,reviewAction,notify:noop,detail:e=>e.message,
+    selection:()=>({owner:chat,item:composing,draft:composer.value,profile,closing:false}),
+    tools:{startTools:noop,pendingRevocation:()=>null,selectedTools:()=>[],selectedPlugins:()=>new Set()},
+    view:{admitted:({consume})=>{if(consume)composer.value=''}}
+  })
+  return {...session,chat,calls,disk,composing,composer,drafts,
+    emit:(name,data)=>session[name.slice(3)]({id:'turn',...data}),
+    remove:()=>session.remove(chat),
     async close(){
-      const ok=await finishWrites({...env,...api})
+      const ok=await session.flush()
       if(ok)calls.push('exit')
       return ok
     }
@@ -314,4 +296,26 @@ test('legacy workspace drafts and layout migrate once and keep newer writes',()=
   assert.equal(db[chat],undefined)
   assert.equal(db[draft],'old')
   assert.ok(!Object.keys(db).some(k=>k.endsWith('.unrelated')))
+})
+
+test('a malformed launch receipt preserves the prompt and requests exactly one stop',async()=>{
+  const f=conversation(async method=>method==='ai.generate'?{title:'missing revision'}:undefined)
+  f.composer.value='unsent'
+  f.drafts.edit(f.composing,'unsent')
+  await f.send()
+  assert.equal(f.composing.text,'unsent')
+  assert.equal(f.chat.messages.at(-1).content,'original')
+  assert.equal(f.jobs.size,0)
+  assert.deepEqual(f.calls,['ai.prepare','ai.generate','ai.stop'])
+})
+
+test('a deletion confirmed before the terminal event cannot be resurrected by stream delivery',async()=>{
+  const f=conversation(async method=>method==='ai.stop'?{settled:true}:undefined)
+  await f.send(true)
+  await f.remove()
+  f.emit('ai.delta',{text:'late'})
+  f.emit('ai.done',{})
+  assert.ok(await f.close())
+  assert.equal(f.jobs.size,0)
+  assert.deepEqual(f.calls,['ai.prepare','ai.generate','ai.stop','ai.delete','exit'])
 })

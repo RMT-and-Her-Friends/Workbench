@@ -52,7 +52,7 @@ impl Domain {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum ToolSet {
     Interactive,
@@ -70,12 +70,24 @@ impl ToolSet {
     }
 }
 
-#[derive(PartialEq, Eq, Hash, Deserialize, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Deserialize, Debug)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Tool {
     plugin: String,
     server: String,
     raw_name: String,
+}
+impl Tool {
+    fn valid(&self) -> bool {
+        valid_tool_id(&self.plugin) && valid_tool_id(&self.server) && valid_tool_id(&self.raw_name)
+    }
+    fn matches(&self, spec: &Value) -> bool {
+        spec["plugin"] == self.plugin
+            && spec["rawName"] == self.raw_name
+            && spec["server"].as_str().is_some_and(|id| {
+                id == self.server || id.split_once('/') == Some((&self.plugin, &self.server))
+            })
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -108,12 +120,7 @@ impl ToolGrant {
                         serde_json::from_value(declaration.clone()).map_err(|_| BAD)?;
                     let mut seen = HashSet::new();
                     if !(1..=256).contains(&tools.len())
-                        || !tools.iter().all(|t| {
-                            valid_tool_id(&t.plugin)
-                                && valid_tool_id(&t.server)
-                                && valid_tool_id(&t.raw_name)
-                                && seen.insert(t)
-                        })
+                        || !tools.iter().all(|t| t.valid() && seen.insert(t))
                     {
                         return Err(BAD.into());
                     }
@@ -173,21 +180,89 @@ impl ToolGrant {
         format!("调用宿主工具（{}）", descriptions.join("，"))
     }
     pub fn permits(&self, spec: &Value) -> bool {
-        self.only.as_ref().is_none_or(|tools| {
-            tools.iter().any(|t| {
-                // The manifest names the local mcpServers key. Catalog IDs
-                // for external servers can also carry their owning plugin.
-                spec["plugin"] == t.plugin
-                    && spec["rawName"] == t.raw_name
-                    && spec["server"].as_str().is_some_and(|id| {
-                        id == t.server || id.split_once('/') == Some((&t.plugin, &t.server))
-                    })
-            })
-        })
+        self.only
+            .as_ref()
+            .is_none_or(|tools| tools.iter().any(|t| t.matches(spec)))
     }
     #[cfg(test)]
     pub(crate) fn all(set: ToolSet) -> Self {
         Self { set, only: None }
+    }
+}
+
+/// Startup conditions are separate from grants. A named requirement must
+/// already fit an explicit alias. It never widens the grant or creates one.
+#[derive(Clone, Default)]
+pub(crate) struct Startup {
+    pub after_discovery: bool,
+    pub tools: Vec<Dependency>,
+}
+#[derive(Clone)]
+pub(crate) struct Dependency {
+    pub set: ToolSet,
+    tool: Tool,
+}
+impl Dependency {
+    pub fn matches(&self, spec: &Value) -> bool {
+        self.tool.matches(spec)
+    }
+    pub fn label(&self) -> String {
+        format!(
+            "{}/{}/{}",
+            self.tool.plugin, self.tool.server, self.tool.raw_name
+        )
+    }
+}
+impl Startup {
+    pub fn parse(contract: &Value) -> Result<Self, String> {
+        const BAD: &str = "启动依赖必须引用已授权的工具集和有效工具。";
+        let Some(raw) = contract.get("startup") else {
+            return Ok(Self::default());
+        };
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields, rename_all = "camelCase")]
+        struct Spec {
+            after_discovery: bool,
+            #[serde(default)]
+            required_tools: HashMap<String, Vec<Tool>>,
+        }
+        let spec: Spec = serde_json::from_value(raw.clone()).map_err(|_| BAD)?;
+        if !spec.after_discovery {
+            return Err(BAD.into());
+        }
+        let mut tools = vec![];
+        if !spec.required_tools.is_empty() {
+            let grants = ToolGrant::parse(&contract["toolSets"])?;
+            let mut unique = HashSet::new();
+            for (alias, items) in spec.required_tools {
+                let grant = grants
+                    .get(&alias)
+                    .filter(|g| g.set != ToolSet::Monitor)
+                    .ok_or(BAD)?;
+                if items.is_empty() || tools.len() + items.len() > 64 {
+                    return Err(BAD.into());
+                }
+                for tool in items {
+                    if !tool.valid()
+                        || grant
+                            .only
+                            .as_ref()
+                            .is_some_and(|allowed| !allowed.contains(&tool))
+                        || !unique.insert((grant.set, tool.clone()))
+                    {
+                        return Err(BAD.into());
+                    }
+                    tools.push(Dependency {
+                        set: grant.set,
+                        tool,
+                    });
+                }
+            }
+        }
+        Ok(Self {
+            after_discovery: true,
+            tools,
+        })
     }
 }
 
@@ -207,6 +282,19 @@ pub(crate) fn policy_scopes(spec: &Value) -> Vec<Domain> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn grants_do_not_schedule_startup_and_dependencies_cannot_expand_them() {
+        let tool = json!({"plugin":"editor","server":"local","rawName":"save"});
+        let mut c = json!({"toolSets":{"local":{"set":"interactive","tools":[tool]}}});
+        assert!(!Startup::parse(&c).unwrap().after_discovery);
+        c["startup"] = json!({"afterDiscovery":true,"requiredTools":{"local":[tool]}});
+        assert_eq!(Startup::parse(&c).unwrap().tools.len(), 1);
+        c["startup"]["requiredTools"]["local"][0]["rawName"] = json!("other");
+        assert!(Startup::parse(&c).is_err());
+        c["startup"] = json!({"afterDiscovery":true,"requiredTools":{"undeclared":[tool]}});
+        assert!(Startup::parse(&c).is_err());
+    }
+
     #[test]
     fn sources_keep_persisted_ids_and_monitor_shares_the_automation_policy() {
         for (domain, item) in DOMAINS.iter().zip(Domain::catalog().as_array().unwrap()) {

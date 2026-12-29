@@ -4,8 +4,78 @@ import {setUIContributions} from './platform/contributions.js'
 import {connectWorkspace} from './workspace.js'
 import * as api from './frame-api.js'
 
+// Registration establishes the activation contract. Cold data reads can then
+// run independently, with any declared dependencies and the same lifetime.
+export function workspaceStartup(signal,permissions,report){
+  const pending=new Map()
+  let active=false,toolsReady=false,paused=false
+  signal.addEventListener('abort',()=>pending.clear(),{once:true})
+  function run(){
+    if(!active||paused||signal.aborted)return
+    for(const [fn,tools] of pending){
+      if(tools&&!toolsReady)continue
+      pending.delete(fn)
+      Promise.resolve().then(()=>{
+        if(signal.aborted)return
+        if(paused){pending.set(fn,tools);return}
+        return fn(signal)
+      }).catch(error=>{if(!signal.aborted)report(error)})
+    }
+  }
+  return {
+    initialize(fn,{tools=false}={}){
+      if(active||typeof fn!=='function')throw Error('请在激活时注册工作区初始化函数。')
+      if(tools&&!permissions.includes('tools.catalog'))throw Error('初始化需要声明 tools.catalog。')
+      signal.throwIfAborted()
+      pending.set(fn,tools)
+    },
+    activate(){active=true;run()},
+    catalog(){toolsReady=true;run()},
+    pause(value){paused=value;run()}
+  }
+}
+
+// The shell can deliver a task action before WebView2 has transferred focus
+// or laid out this frame. Keep only the latest target for this activation.
+export function workspaceFocus(win,signal){
+  let pending
+  const layout=new win.ResizeObserver(apply)
+  function cancel(){
+    pending=undefined
+    layout.disconnect()
+  }
+  function apply(){
+    if(!pending)return
+    const {node,block}=pending
+    if(!node.isConnected)return cancel()
+    if(!win.document.hasFocus())return
+    if(!node.getClientRects().length){
+      layout.observe(node)
+      return
+    }
+    cancel()
+    node.focus({preventScroll:true})
+    node.scrollIntoView({block})
+  }
+  win.addEventListener('focus',apply,{signal})
+  win.addEventListener('blur',cancel,{signal})
+  for(const type of ['pointerdown','keydown'])win.addEventListener(type,cancel,{signal,capture:true})
+  signal.addEventListener('abort',cancel,{once:true})
+  return {
+    reveal(node,{block='nearest'}={}){
+      cancel()
+      if(signal.aborted)return
+      pending={node,block}
+      apply()
+    },
+    cancel
+  }
+}
+
 export function start(ctx,manifest,call,register,callback,drainWrites){
   api.connect(ctx,manifest,call)
+  const focus=workspaceFocus(window,ctx.signal)
+  const startup=workspaceStartup(ctx.signal,manifest.permissions,error=>ctx.notify(error?.detail||error?.message||String(error)))
   let hooks={},closing=false,previous
   const commands=createCommands()
   const events={
@@ -29,6 +99,7 @@ export function start(ctx,manifest,call,register,callback,drainWrites){
     if(next!==previous){previous=next;call('index',data).catch(ctx.notify)}
   }
   ctx.workspace={
+    initialize:startup.initialize,
     uuid:()=>crypto.randomUUID(),commands,events,request:api.request,listen:api.listen,
     get hooks(){return hooks},
     isClosing:()=>closing||ctx.signal.aborted,
@@ -38,8 +109,11 @@ export function start(ctx,manifest,call,register,callback,drainWrites){
       hooks=value
       const cb=callback(async(key,args)=>{
         if(key==='guardExit')return !!(await hooks.guardExit(()=>call('retryClose')))
-        if(key==='stop')closing=true
-        if(key==='resume')closing=false
+        if(key==='stop'||key==='resume'){
+          closing=key==='stop'
+          if(closing)focus.cancel()
+          startup.pause(closing)
+        }
         const result=await hooks[key](...args)
         if(['prepareDisable','flush','saved'].includes(key))await drainWrites()
         index()
@@ -62,7 +136,10 @@ export function start(ctx,manifest,call,register,callback,drainWrites){
   }
   globalThis.workspaceClipboard=ctx.workspace.clipboard
   connectWorkspace({...api,contextFor:()=>ctx})
-  api.listen(api.runtimeEvents,'catalog',({detail})=>setUIContributions(detail.plugins))
+  api.listen(api.runtimeEvents,'catalog',({detail})=>{
+    setUIContributions(detail.plugins)
+    startup.catalog()
+  })
   commands.listen(area=>({overlay:ctx.workspace.overlayOpen?.(),...hooks.commandState?.(area)}))
-  return api.publishCatalog
+  return {receiveCatalog:api.publishCatalog,activate:startup.activate,focus}
 }

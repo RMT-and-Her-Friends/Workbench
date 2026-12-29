@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
-import {execFileSync} from 'node:child_process'
-import {mkdirSync,mkdtempSync,readFileSync,readdirSync,rmSync,writeFileSync} from 'node:fs'
+import {execFileSync,spawnSync} from 'node:child_process'
+import {buildWorkspace,copySources} from './independent-ui.mjs'
+import {fileURLToPath,pathToFileURL} from 'node:url'
+import {appendFileSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -61,4 +63,77 @@ test('workbench packages use the same tool and reject files outside the manifest
   doc.extensions['local.rmt.workbench'].workbench.modules=['../outside.js']
   manifest()
   assert.throws(()=>packageUI(dir,dir),/Invalid UI plugin modules/)
+})
+
+test('each workspace passes its own version check and builds in a source tree with no shell',t=>{
+  const dir=mkdtempSync(path.join(tmpdir(),'rmt-ui-thin-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  for(const id of ['macro','chat']){
+    const zip=buildWorkspace(dir,id)
+    const names=contents(zip)
+    assert(names.includes('ui-platform.js')&&names.includes('workspace-layout.js'))
+    assert(!names.includes('ui-build.json')&&!names.includes('shell.js'))
+    const module=process.platform==='win32'?execFileSync('tar.exe',['-xOf',zip,'ui-controls.js']):
+      execFileSync('python3',['-c','import sys,zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read("ui-controls.js"))',zip])
+    assert.deepEqual(module,readFileSync(new URL('../ui/kit/ui-controls.js',import.meta.url)))
+  }
+})
+
+test('only actual consumers follow changes to UI implementation and adapters',async t=>{
+  const dir=mkdtempSync(path.join(tmpdir(),'rmt-ui-inputs-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  copySources(dir,['macro','chat','workbench','task-center'])
+  const {releaseSources,sourceInventory}=await import(pathToFileURL(path.join(dir,'tools/release-sources.mjs')))
+  const names=['rmt-macro','rmt-chat','rmt-workbench-ui','rmt-task-center']
+  const hash=()=>names.map(only=>releaseSources(sourceInventory({only})).get(only).sha256)
+  function affects(file,expected){
+    const before=hash()
+    appendFileSync(path.join(dir,file),'\n/* fixture */\n')
+    const after=hash()
+    assert.deepEqual(names.filter((id,i)=>before[i]!==after[i]),expected,file)
+  }
+  affects('packs/workbench/shell.js',['rmt-workbench-ui'])
+  affects('packs/workbench/styles/journal.css',['rmt-workbench-ui'])
+  affects('packs/workbench/ui-platform.js',['rmt-workbench-ui'])
+  affects('ui/kit/ui-controls.js',names.slice(0,3))
+  affects('ui/kit/styles/base.css',names.slice(0,3))
+  affects('ui/kit/ui-platform.js',names.slice(0,2))
+  affects('ui/kit/workspace.html',names.slice(0,2))
+  affects('packs/macro/main.js',['rmt-macro'])
+})
+
+test('the normal syntax pass links only packaged UI modules and never executes plugin code',t=>{
+  const root=mkdtempSync(path.join(tmpdir(),'rmt-ui-link-'))
+  t.after(()=>rmSync(root,{recursive:true,force:true}))
+  const dir=path.join(root,'packs/sample')
+  mkdirSync(dir,{recursive:true})
+  const other=path.join(root,'packs/other')
+  mkdirSync(other)
+  writeFileSync(path.join(other,'helper.js'),'export const value=42')
+  const write=(file,source)=>writeFileSync(path.join(dir,file),source)
+  const frontend={api:1,permissions:[],modules:[]}
+  const check=source=>{
+    write('main.js',source+'\nthrow Error("evaluated a plugin")')
+    write('plugin.json',JSON.stringify({extensions:{'local.rmt.workbench':{frontend}}}))
+    return spawnSync(process.execPath,['--experimental-vm-modules','--disable-warning=ExperimentalWarning',
+      fileURLToPath(new URL('../tools/check-scripts.mjs',import.meta.url)),'packs/sample/main.js'],
+    {cwd:root,encoding:'utf8',windowsHide:true})
+  }
+  write('helper.js','export const value=42')
+  const valid="import {value} from './helper.js'"
+  for(const source of [valid,"import {value} from '../other/helper.js'"]){
+    const result=check(source)
+    assert.notEqual(result.status,0)
+    assert.match(result.stderr,/未声明的模块/)
+  }
+  frontend.modules=['helper.js']
+  const missing=check("import {absent} from './helper.js'")
+  assert.notEqual(missing.status,0)
+  assert.match(missing.stderr,/absent/)
+  const ok=check(valid)
+  assert.equal(ok.status,0,ok.stderr)
+  write('helper.js',"import './main.js'\nexport const value=42")
+  const cycle=check(valid)
+  assert.equal(cycle.status,0,cycle.stderr)
+  assert.match(cycle.stderr,/静态导入环.*helper\.js.*main\.js/)
 })

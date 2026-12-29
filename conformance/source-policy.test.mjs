@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {policyOptions,scoped,policyLabels,sources} from '../packs/workbench/source-policy.js'
+import {policyOptions,scoped,policyLabels,sources} from '../ui/kit/ui-source-policy.js'
 import {migrationRows} from '../packs/macro/tool-policies.js'
 
 const plugin = {

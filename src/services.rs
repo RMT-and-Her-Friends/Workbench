@@ -2,6 +2,9 @@
 //! capability from a previous connection is reused after a restart.
 mod broker;
 mod control;
+mod discovery;
+mod health;
+mod recovery;
 pub(crate) use control::TaskChannel;
 mod legacy;
 mod process;
@@ -10,9 +13,13 @@ mod startup;
 mod tree;
 mod worker;
 use crate::{
-    host::{Proxy, Request, send},
     mcp::Registry,
+    plugins::{
+        Catalog, Directory,
+        service::{Access, Provider},
+    },
 };
+use rmt_protocol::Request;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -33,94 +40,31 @@ pub struct Report {
     pub channel: TaskChannel,
     pub data: Option<Value>,
 }
-type Sender = mpsc::SyncSender<Value>;
-#[derive(Clone)]
-pub struct Provider {
-    pub id: String,
-    pub name: String,
-    pub version: u64,
-    pub path: PathBuf,
-    pub stamp: String,
-    executable: Option<String>,
-    permissions: HashSet<String>,
-    environment: Vec<&'static str>,
-    task_source: Option<String>,
-    pub background: bool,
-    pub contract: Value,
-    pub node: Option<PathBuf>,
+/// Outbound service capabilities. Execution never owns a window or an
+/// event loop. The desktop and headless drivers supply their own receivers.
+pub(crate) trait Delivery: Send + Sync {
+    fn packet(&self, value: Value);
+    fn task(&self, report: Report);
+    fn review(&self, stamp: &str, value: &Value);
+    #[cfg(windows)]
+    fn pick(&self, epoch: String, id: u64, image: bool) -> Result<(), String>;
+    fn reject(&self, request: &Request, detail: String) {
+        self.packet(json!({"epoch":request.epoch,"id":request.id,"error":{"code":"requestFailed","detail":detail}}))
+    }
 }
-/// Resolve only audited service inputs. Neither an entry path nor a service
-/// identifier can grant access to any variable.
-pub(crate) fn environment(spec: &Value) -> Result<Vec<&'static str>, String> {
-    const INVALID: &str = "服务环境变量未获授权或声明无效。";
-    let has = |name: &str| {
-        spec["permissions"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|p| p == name))
-    };
-    if !has("service.environment") {
-        if spec.get("environment").is_some() {
-            return Err(INVALID.into());
-        }
-        return Ok(if has("model.environment") {
-            legacy::ENVIRONMENT.to_vec()
-        } else {
-            vec![]
-        });
-    }
-    if has("model.environment") {
-        return Err(INVALID.into());
-    }
-    let names = spec["environment"]
-        .as_array()
-        .filter(|a| !a.is_empty())
-        .ok_or(INVALID)?;
-    let mut allowed = vec![];
-    for name in names {
-        let key = legacy::ENVIRONMENT
-            .iter()
-            .copied()
-            .find(|k| name == *k)
-            .ok_or(INVALID)?;
-        if allowed.contains(&key) {
-            return Err(INVALID.into());
-        }
-        allowed.push(key);
-    }
-    Ok(allowed)
-}
+type Output = Arc<dyn Delivery>;
 
-// Capability grants belong to the approved package revision. An executable
-// and a script have the same wire format and the same set of possible grants.
+type Sender = mpsc::SyncSender<Value>;
 impl Provider {
-    pub(crate) fn from_spec(
-        name: &str,
-        stamp: &str,
-        path: &Path,
-        node: Option<PathBuf>,
-        spec: &Value,
-    ) -> Option<Self> {
-        let (id, version) = spec["provides"].as_object()?.iter().next()?;
-        let permissions = spec["permissions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_str().map(str::to_owned))
-            .collect();
-        Some(Self {
-            id: id.clone(),
-            name: name.into(),
-            version: version.as_u64()?,
-            path: path.to_owned(),
-            stamp: stamp.into(),
-            executable: spec["executable"].as_str().map(str::to_owned),
-            permissions,
-            environment: environment(spec).ok()?,
-            task_source: spec["taskSource"].as_str().map(str::to_owned),
-            background: spec["background"] == true,
-            contract: spec["contract"].clone(),
-            node,
-        })
+    fn startup_issue(
+        &self,
+        catalog: &crate::plugins::Publication,
+        tools: &Registry,
+    ) -> Option<String> {
+        if self.startup.after_discovery && !catalog.tools_ready() {
+            return Some("正在加载服务所需的工具。".into());
+        }
+        tools.missing_tool(catalog.revision, &self.startup.tools)
     }
     fn command(&self) -> Result<Command, String> {
         let mut cmd = if let Some(file) = &self.executable {
@@ -145,8 +89,6 @@ impl Provider {
         }
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
             if let Some(root) = std::env::var_os("SystemRoot") {
                 cmd.env("SystemRoot", root);
             }
@@ -163,16 +105,14 @@ impl Provider {
                 }
             }
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
         Ok(cmd)
     }
     fn hello(&self, root: &Path) -> Result<Value, String> {
-        let mut hello = json!({"api":1,"service":self.id,"version":self.version,
+        let mut hello = json!({"api":rmt_workbench::platform::RUNTIME_API,"service":self.id,"version":self.version,"ping":true,
             "permissions":self.permissions});
+        if self.contract["contractId"].is_string() {
+            hello["registration"] = json!(1);
+        }
         if let Some(source) = &self.task_source {
             hello["taskSource"] = json!(source);
         }
@@ -214,7 +154,7 @@ impl Provider {
     }
 }
 use startup::Background;
-pub(crate) use startup::Initializer;
+use startup::Initializer;
 use worker::{Destination, Page, Worker};
 
 /// A monotonic timestamp set by the native inbox before any review or queue.
@@ -244,7 +184,7 @@ fn deadline(req: &Request, spec: &Value) -> Result<Instant, String> {
 struct Check {
     request: Request,
     name: Option<String>,
-    probes: Vec<mpsc::Receiver<Value>>,
+    probes: Vec<worker::IdleProbe>,
     until: Instant,
 }
 impl Check {
@@ -252,22 +192,18 @@ impl Check {
         self.name.as_ref().is_none_or(|n| n == name)
     }
     fn ready(&mut self) -> Option<bool> {
-        let mut failed = false;
-        self.probes.retain(|rx| match rx.try_recv() {
-            Ok(value) if value["value"] == true => false,
-            Err(mpsc::TryRecvError::Empty) => true,
-            _ => {
-                failed = true;
-                false
-            }
-        });
-        if failed || Instant::now() >= self.until {
-            Some(false)
-        } else if self.probes.is_empty() {
-            Some(true)
-        } else {
-            None
+        if Instant::now() >= self.until {
+            return Some(false);
         }
+        let mut ready = true;
+        for probe in &mut self.probes {
+            match probe.poll() {
+                Some(true) => {}
+                Some(false) => return Some(false),
+                None => ready = false,
+            }
+        }
+        ready.then_some(true)
     }
 }
 /// The WebView thread only sets a flag and wakes the owning supervisor.
@@ -300,36 +236,46 @@ struct OwnerCheck {
 pub struct Hub {
     processes: process::Pool,
     root: PathBuf,
-    registry: Arc<Registry>,
-    proxy: Proxy,
+    directory: Arc<Directory>,
+    tools: Arc<Registry>,
+    output: Output,
     epoch: Arc<Mutex<String>>,
     workers: HashMap<String, Worker>,
+    monitors: HashMap<String, Arc<health::Monitor>>,
     background: HashMap<String, Background>,
     allow_background: bool,
     retiring: HashMap<String, PendingRetirement>,
+    recoveries: HashMap<String, recovery::Case>,
     check: Option<Check>,
     owners: Vec<OwnerCheck>,
+    inspections: Vec<discovery::Inspection>,
     maintenance: Instant,
 }
 impl Hub {
     pub fn new(
         root: PathBuf,
-        registry: Arc<Registry>,
-        proxy: Proxy,
+        directory: Arc<Directory>,
+        tools: Arc<Registry>,
+        output: Output,
         epoch: Arc<Mutex<String>>,
+        allow_background: bool,
     ) -> Self {
         let mut hub = Self {
             processes: process::Pool::default(),
             root,
-            registry,
-            proxy,
+            directory,
+            tools,
+            output,
             epoch,
             workers: HashMap::new(),
+            monitors: HashMap::new(),
             background: HashMap::new(),
-            allow_background: !std::env::args_os().any(|v| v == "--builtin-ui"),
+            allow_background,
             retiring: HashMap::new(),
+            recoveries: HashMap::new(),
             check: None,
             owners: Vec::new(),
+            inspections: Vec::new(),
             maintenance: Instant::now(),
         };
         hub.maintain();
@@ -337,6 +283,7 @@ impl Hub {
     }
     fn busy(&self, name: &str) -> bool {
         self.retiring.contains_key(name)
+            || self.recoveries.values().any(|r| r.provider == name)
             || self.check.as_ref().is_some_and(|check| check.blocks(name))
     }
     fn collect_retirements(&mut self) {
@@ -351,29 +298,54 @@ impl Hub {
             return Err("插件正在停用".into());
         }
         self.processes
-            .handle(&self.registry, &self.proxy, &self.root, req)
+            .handle(&self.directory.snapshot(), &self.output, &self.root, req)
     }
     fn worker(&mut self, p: Provider) -> Result<&mut Worker, String> {
         let id = p.id.clone();
+        if self
+            .monitors
+            .get(&id)
+            .is_some_and(|h| h.unconfirmed.load(Ordering::Acquire))
+        {
+            return Err("旧进程组退出状态未核实，请完全退出工作台后重试。".into());
+        }
         if let Some(w) = self.workers.get(&id) {
             if w.provider().stamp != p.stamp || w.provider().name != p.name || !w.live() {
                 return Err("服务正在替换，请重新发现".into());
             }
         } else {
-            self.workers.insert(id.clone(), Worker::start(p, self)?);
+            let monitor = Arc::new(health::Monitor::new(
+                &p.stamp,
+                self.monitors.get(&id).map(AsRef::as_ref),
+            ));
+            self.monitors.insert(id.clone(), monitor.clone());
+            self.workers
+                .insert(id.clone(), Worker::start(p, self, monitor)?);
         }
         Ok(self.workers.get_mut(&id).unwrap())
     }
     pub fn maintain(&mut self) {
         self.maintenance = Instant::now() + Duration::from_millis(500);
-        self.processes.sweep(&self.registry);
+        let catalog = self.directory.snapshot();
+        self.processes.sweep(&catalog);
         self.collect_retirements();
-        let all = self.registry.runtimes();
+        let all = catalog.runtimes();
+        self.monitors.retain(|id, record| {
+            record.unconfirmed.load(Ordering::Acquire)
+                || all.iter().any(|p| p.id == *id && p.stamp == record.stamp)
+        });
         self.workers.retain(|id, w| {
-            if !self.registry.runtime_enabled(w.provider()) {
+            if !catalog.runtime_enabled(w.provider()) {
                 w.stop();
             }
             if !w.finished() {
+                if self
+                    .recoveries
+                    .get(id)
+                    .is_none_or(recovery::Case::needs_heartbeat)
+                {
+                    w.poll_health();
+                }
                 return true;
             }
             let p = w.provider();
@@ -390,11 +362,21 @@ impl Hub {
                 .any(|p| p.background && p.id == *key && p.stamp == b.stamp)
         });
         for p in all {
-            if !p.background || self.busy(&p.name) {
+            if !p.background
+                || self.busy(&p.name)
+                || self
+                    .monitors
+                    .get(&p.id)
+                    .is_some_and(|m| m.stamp == p.stamp && m.rejection().is_some())
+            {
                 continue;
             }
             let key = p.id.clone();
-            let waiting = self.registry.initializer(&p).is_some();
+            if !self.workers.contains_key(&key) && p.startup_issue(&catalog, &self.tools).is_some()
+            {
+                continue;
+            }
+            let waiting = Initializer::for_provider(&catalog, &p).is_some();
             // An old worker may still be closing its pipes. Do not consume the
             // one startup opportunity before the new provider can accept it.
             if self
@@ -453,6 +435,10 @@ impl Hub {
         };
         let result = (|| {
             if self.check.is_some()
+                || self
+                    .recoveries
+                    .values()
+                    .any(|r| r.blocks_change(name.as_deref()))
                 || !self.processes.idle(name.as_deref())
                 || self
                     .retiring
@@ -472,7 +458,7 @@ impl Hub {
                     continue;
                 }
                 if w.live() {
-                    probes.push(w.probe("runtime.idle", Value::Null)?);
+                    probes.push(w.prepare()?);
                 }
             }
             Ok(probes)
@@ -486,21 +472,27 @@ impl Hub {
                     until: Instant::now() + Duration::from_millis(1250),
                 })
             }
-            Err(e) => crate::host::reply(&self.proxy, &request.epoch, request.id, Err(e)),
+            Err(e) => self.output.reject(&request, e),
         }
     }
     pub fn wait(&self) -> Duration {
         let delay = self.maintenance.saturating_duration_since(Instant::now());
-        if self.check.is_some() || !self.owners.is_empty() {
+        if self.check.is_some()
+            || !self.owners.is_empty()
+            || !self.inspections.is_empty()
+            || self.recoveries.values().any(recovery::Case::probing)
+        {
             delay.min(Duration::from_millis(10))
         } else {
             delay
         }
     }
-    pub fn poll(&mut self) -> Option<Request> {
+    pub fn poll(&mut self) -> Option<(Request, Vec<worker::IdleProbe>)> {
         if Instant::now() >= self.maintenance {
             self.maintain()
         }
+        self.poll_recovery();
+        self.poll_inspections();
         let owners = std::mem::take(&mut self.owners);
         for probe in owners {
             if probe.cancel.cancelled() {
@@ -521,54 +513,21 @@ impl Hub {
         let idle = self.check.as_mut()?.ready()?;
         let check = self.check.take().unwrap();
         if idle && self.processes.idle(check.name.as_deref()) {
-            return Some(check.request);
+            return Some((check.request, check.probes));
         }
         let detail = if check.name.is_some() {
             "请先结束该服务的任务与录制。"
         } else {
             "仍有任务、录制或对话进行中，请结束后再重启。"
         };
-        crate::host::reply(
-            &self.proxy,
-            &check.request.epoch,
-            check.request.id,
-            Err(detail.into()),
-        );
+        self.output.reject(&check.request, detail.into());
         None
     }
 
-    pub fn catalog(&mut self, request: &Request) -> Result<Value, String> {
-        self.maintain();
-        let providers = self.registry.runtimes();
-        let describe = |manifest: Option<&Value>| {
-            Value::Array(providers.iter().filter(|p|!self.retiring.contains_key(&p.name))
-                .filter_map(|p|{
-                    let mut info=json!({"name":p.id,"plugin":p.name,"version":p.version,
-                        "online":self.workers.get(&p.id).is_some_and(|w|w.online()&&w.provider().stamp==p.stamp)});
-                    if let Some(state) = self.background.get(&p.id).filter(|b| b.stamp == p.stamp) {
-                        info["background"] = json!(state.status());
-                    }
-                    if let Some(m)=manifest {
-                        if m["requiresServices"][&p.id]!=p.version && m["uses"][&p.id]!=p.version{return None}
-                        info["stamp"]=json!(p.stamp);
-                        info["operations"]=json!(operations(m,p));
-                    }
-                    Some(info)
-                }).collect())
-        };
-        if request.params.get("caller").is_none() {
-            return Ok(describe(None));
-        }
-        let caller = request.params["caller"].as_str().ok_or("缺少调用方")?;
-        let stamp = request.params["stamp"].as_str().ok_or("缺少实例")?;
-        self.registry
-            .with_frontend(caller, stamp, |m| describe(Some(m)))
-            .ok_or_else(|| "调用方插件已停用或内容发生变化".into())
-    }
     pub fn retire(&mut self, name: &Value, stamp: &Value) -> Option<Retirement> {
         let name = name.as_str()?;
         let stamp = stamp.as_str()?;
-        let spec = self.registry.runtime_spec(name, stamp)?;
+        let spec = self.directory.snapshot().runtime_spec(name, stamp)?;
         let service = spec["provides"].as_object()?.keys().next()?.clone();
         let worker = self
             .workers
@@ -591,6 +550,12 @@ impl Hub {
         );
         Some(Retirement { worker, result })
     }
+    pub fn stop_all(&self) {
+        for worker in self.workers.values() {
+            worker.stop();
+        }
+    }
+
     pub fn hide(&mut self) {
         for w in self
             .workers
@@ -601,8 +566,7 @@ impl Hub {
         }
     }
     fn reject(&self, req: &Request, detail: String) {
-        send(
-            &self.proxy,
+        self.output.packet(
             json!({"epoch":req.epoch,"id":req.id,"error":{"code":"notDispatched","detail":detail}}),
         );
     }
@@ -628,10 +592,15 @@ impl Hub {
             .ok_or("无效服务方法")?;
         let version = req.params["version"].as_u64().ok_or("缺少服务版本")?;
         let params = &req.params["params"];
-        let provider = self
-            .registry
+        let catalog = self.directory.snapshot();
+        let provider = catalog
             .runtime(name)
             .ok_or_else(|| format!("服务 {name} 未安装、已停用或存在冲突"))?;
+        if self.workers.get(name).is_none_or(Worker::finished)
+            && let Some(reason) = provider.startup_issue(&catalog, &self.tools)
+        {
+            return Err(reason);
+        }
         if self.workers.get(name).is_some_and(Worker::finished)
             || (provider.background
                 && self.allow_background
@@ -664,23 +633,29 @@ impl Hub {
         }
         let caller = req.params["caller"].as_str().ok_or("缺少调用方")?;
         let stamp = req.params["stamp"].as_str().ok_or("缺少实例")?;
-        self.registry
+        catalog
             .with_frontend(caller, stamp, |m| {
-                authorize(m, name, version, action, &provider.contract)
+                let registration = self
+                    .monitors
+                    .get(name)
+                    .filter(|h| {
+                        h.stamp == provider.stamp
+                            && self.workers.get(name).is_some_and(Worker::online)
+                    })
+                    .and_then(|h| h.registered());
+                let access = Access::new(m, &provider, registration);
+                access.required().and_then(|_| access.authorize(action))
             })
             .ok_or("调用方插件已停用或内容发生变化")??;
         let spec = &provider.contract["operations"][action];
+        if provider.contract["contractId"].is_string() {
+            rmt_service_contract::check(&spec["params"], params)
+                .map_err(|reason| format!("{name}.{action} 参数不符合契约，{reason}。"))?;
+        }
         let until = deadline(req, spec)?;
         #[cfg(windows)]
         if let Some(kind) = spec["picker"].as_str() {
-            return self
-                .proxy
-                .send_event(crate::host::Event::FilePicker(
-                    req.epoch.clone(),
-                    req.id,
-                    kind == "image",
-                ))
-                .map_err(|_| "窗口已关闭".into());
+            return self.output.pick(req.epoch.clone(), req.id, kind == "image");
         }
         if resolved_owner.is_none()
             && let Some(authority) = spec["runAuthority"].as_str()
@@ -706,8 +681,7 @@ impl Hub {
             .background
             .get(name)
             .filter(|_| {
-                self.registry
-                    .initializer(&provider)
+                Initializer::for_provider(&catalog, &provider)
                     .is_some_and(|init| init.matches(caller, stamp, action))
             })
             .map(|b| b.attempt.clone());
@@ -715,7 +689,13 @@ impl Hub {
             cancel,
             epoch: req.epoch.clone(),
             id: req.id,
+            operation: action.into(),
             write: spec["write"] == true,
+            receipt: params["operationId"]
+                .as_str()
+                .filter(|s| s.len() <= 128 && !s.is_empty())
+                .map(str::to_owned),
+            checking: spec["receipt"] == "status",
             caller: caller.into(),
             stamp: stamp.into(),
             initialize,
@@ -774,50 +754,19 @@ impl Retirement {
     }
 }
 
-fn authorize(
-    m: &Value,
-    name: &str,
-    version: u64,
-    method: &str,
-    contract: &Value,
-) -> Result<(), String> {
-    if m["requiresServices"][name] != version && m["uses"][name] != version {
-        return Err("未声明服务或版本不匹配".into());
-    }
-    let has = |scope: &str| {
-        m["servicePermissions"][name]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|x| x == scope))
-    };
-    let required = contract["operations"][method]
-        .get("requires")
-        .unwrap_or(&contract["requires"]);
-    if contract.is_null()
-        || required.as_array().is_some_and(|scopes| {
-            !scopes.is_empty() && scopes.iter().all(|s| s.as_str().is_some_and(has))
-        })
-    {
-        Ok(())
-    } else {
-        Err("未授权调用该服务方法".into())
-    }
-}
-
-// Discovery describes declared operations only. The actual request is always
-// re-authorized against the installed provider and the current consumer.
-fn operations<'a>(manifest: &Value, p: &'a Provider) -> Vec<&'a str> {
-    p.contract["operations"]
-        .as_object()
-        .into_iter()
-        .flat_map(|ops| ops.keys())
-        .filter(|op| authorize(manifest, &p.id, p.version, op, &p.contract).is_ok())
-        .map(String::as_str)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Hub {
+        // Drive the real transport with a synthetic greeting. The installed
+        // fixture, its process, and all admission checks remain unchanged.
+        pub(crate) fn start_fixture(&mut self, id: &str, setup: impl FnOnce(&mut Provider)) {
+            let mut provider = self.directory.snapshot().runtime(id).unwrap();
+            setup(&mut provider);
+            self.worker(provider).unwrap();
+        }
+    }
 
     fn provider(name: &str, spec: Value) -> Provider {
         Provider::from_spec(
@@ -866,32 +815,11 @@ mod tests {
             }}),
         );
         let mut m = json!({"uses":{"timer":1},"servicePermissions":{"timer":["timer.read"]}});
-        assert_eq!(operations(&m, &p), vec!["list"]);
+        assert_eq!(Access::new(&m, &p, None).operations(), vec!["list"]);
         m["servicePermissions"]["timer"] = json!(["timer.write"]);
-        assert_eq!(operations(&m, &p), vec!["start"]);
+        assert_eq!(Access::new(&m, &p, None).operations(), vec!["start"]);
         m["uses"]["timer"] = json!(2);
-        assert!(operations(&m, &p).is_empty());
-    }
-
-    #[test]
-    fn declared_environment_can_only_narrow_the_legacy_grant() {
-        let mut spec =
-            json!({"permissions":["service.environment"],"environment":["RMT_AI_MODEL"]});
-        assert_eq!(environment(&spec).unwrap(), ["RMT_AI_MODEL"]);
-        for invalid in [
-            json!(null),
-            json!([]),
-            json!(["PATH"]),
-            json!(["RMT_AI_MODEL", "RMT_AI_MODEL"]),
-        ] {
-            spec["environment"] = invalid;
-            assert!(environment(&spec).is_err());
-        }
-        assert!(environment(&json!({"environment":["RMT_AI_MODEL"]})).is_err());
-        assert_eq!(
-            environment(&json!({"permissions":["model.environment"]})).unwrap(),
-            legacy::ENVIRONMENT
-        );
+        assert!(Access::new(&m, &p, None).operations().is_empty());
     }
 
     #[test]
@@ -911,7 +839,7 @@ mod tests {
         assert_eq!(
             service.hello(root).unwrap(),
             json!({
-                "api":1,"service":"macro","version":1,"permissions":[]
+                "api":1,"service":"macro","version":1,"permissions":[],"ping":true
             })
         );
         assert!(

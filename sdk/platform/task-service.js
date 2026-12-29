@@ -5,6 +5,8 @@ export function createTaskService({request,events,report}){
   const empty=Object.freeze([])
   let current=Object.freeze({revision:0,active:empty,recent:empty,failures:empty,waiting:0,errors:0})
   let wanted=0,reading=false
+  // A view-only change (for example an approval) reuses the exact snapshot.
+  // Only the host can advance its revision or replace a record.
   function publish(){
     for(const listener of listeners){
       try{listener(current)}catch(error){report(error)}
@@ -31,7 +33,21 @@ export function createTaskService({request,events,report}){
     }catch(error){report(error)}
     finally{reading=false}
   }
-  events.addEventListener('tasks.changed',({detail:{revision}})=>{
+  // A snapshot can overtake its notification or omit old terminal rows.
+  // Consume host-confirmed interruptions independently of snapshot coalescing.
+  const delivered=new Set()
+  events.addEventListener('tasks.changed',({detail:{revision,interrupted}})=>{
+    if(interrupted?.length&&!delivered.has(revision)){
+      // An interruption for a different service may arrive out of order.
+      delivered.add(revision)
+      if(delivered.size>256)delivered.delete(delivered.values().next().value)
+      for(const {id,source} of interrupted){
+        const provider=providers.get(source)
+        if(!provider?.adapter.interrupted)continue
+        provider.live.delete(id)
+        try{provider.adapter.interrupted(id)}catch(error){report(error)}
+      }
+    }
     if(revision<=current.revision)return
     wanted=Math.max(wanted,revision)
     refresh()
@@ -46,6 +62,7 @@ export function createTaskService({request,events,report}){
     return {
       dispose(){if(providers.get(source)?.live===live){providers.delete(source);publish()}},
       refresh:publish,
+      lookup:id=>request('tasks.lookup',{source,id}),
       prompt(job){
         const prior=live.get(job.id)?.prompt
         if(prior===job.approval)return

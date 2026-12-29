@@ -2,6 +2,7 @@ use super::*;
 use crate::plugins;
 use rmt_workbench::{
     distribution::{self as dist, BAD, HOST, Item, TEST},
+    platform::Environment,
     storage,
 };
 use serde::{Deserialize, Serialize};
@@ -365,13 +366,15 @@ impl Service {
         )?;
         let items = dist::verify_index(key, &data, scope, &settings.channel)?;
         let installed = if scope == "plugins" {
-            self.registry.package_list()
+            self.extensions.package_list()
         } else {
             json!([])
         };
         let ui = frontend::status(&self.home);
         let mut list = vec![];
-        for item in &items {
+        let environment = Environment::default();
+        for selection in dist::select(&items, &environment) {
+            let item = selection.item;
             let plugin = installed
                 .as_array()
                 .unwrap()
@@ -387,7 +390,8 @@ impl Service {
                 _ => plugin.and_then(|p| p["version"].as_str()),
             };
             let mut row = json!(item);
-            let mut issue = compatible(item).err();
+            row["platform"] = selection.assessment.view();
+            let mut issue = selection.problem.or_else(|| check_origin(item).err());
             if let Some(old) = plugin
                 && !same_origin(&old["origin"], &item.origin)
             {
@@ -420,20 +424,22 @@ impl Service {
         {
             return Err("正在下载其他更新，请稍后重试。".into());
         }
-        let item = self
-            .online
-            .items
-            .iter()
-            .find(|i| p["sha256"] == i.sha256 && p["kind"] == i.kind && p["name"] == i.name)
+        let item = dist::select(&self.online.items, &Environment::default())
+            .into_iter()
+            .find(|s| p["kind"] == s.item.kind && p["name"] == s.item.name)
             .ok_or(EXPIRED)?
-            .clone();
-        compatible(&item)?;
+            .require()?;
+        if p["sha256"] != item.sha256 {
+            return Err(EXPIRED.into());
+        }
+        check_origin(item)?;
+        let item = item.clone();
         if item.kind == "workbench" {
             item.check_host()?
         }
         if item.kind == "plugin"
             && let Some(plugin) = self
-                .registry
+                .extensions
                 .package_list()
                 .as_array()
                 .and_then(|p| p.iter().find(|p| p["name"] == item.name))
@@ -513,12 +519,12 @@ impl Service {
             .as_ref()
             .filter(|(e, t, _)| e == epoch && p["ticket"] == *t)
             .ok_or(EXPIRED)?;
-        if !self
-            .online
-            .items
-            .iter()
-            .any(|i| i.kind == "workbench" && i.sha256 == item.sha256 && i.version == item.version)
-        {
+        let current = dist::select(&self.online.items, &Environment::default())
+            .into_iter()
+            .find(|s| s.item.kind == "workbench")
+            .ok_or(EXPIRED)?
+            .require()?;
+        if current.sha256 != item.sha256 || current.version != item.version {
             return Err(EXPIRED.into());
         }
         let root = super::program()?;
@@ -548,16 +554,13 @@ fn same_origin(installed: &Value, incoming: &str) -> bool {
     installed == incoming || (installed == "default" && incoming == "optional")
 }
 
-fn compatible(item: &Item) -> Result<(), String> {
-    if !cfg!(all(windows, target_arch = "x86_64")) {
-        return Err("此分发源仅适用 Windows x64。".into());
-    }
+fn check_origin(item: &Item) -> Result<(), String> {
     if item.kind == "plugin"
         && (item.origin == "bundled") != plugins::install::bundled_name(&item.name)
     {
         return Err(BAD.into());
     }
-    plugins::online_requirements(&item.requires)
+    Ok(())
 }
 
 #[cfg(all(test, not(feature = "distribution-test")))]

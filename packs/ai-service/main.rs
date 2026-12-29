@@ -15,8 +15,14 @@ mod ai_agent;
 mod ai_store;
 mod ai_transport;
 use std::sync::mpsc;
-fn service_error_code(_: &str) -> &'static str {
-    "ai"
+fn service_error_code(detail: &str) -> &'static str {
+    match detail {
+        ai_store::CONFLICT => "chatConflict",
+        native::receipts::USED => "operationUsed",
+        native::receipts::RECHECK => "writeUnknown",
+        native::receipts::MISMATCH => "operationMismatch",
+        _ => "ai",
+    }
 }
 fn main() -> Result<(), String> {
     host::set_hooks(
@@ -26,7 +32,15 @@ fn main() -> Result<(), String> {
         },
         service_error_code,
     );
-    let root = native::connect("ai")?;
+    let root = native::connect_registered(
+        "ai",
+        1,
+        include_str!("plugin.json"),
+        ai::Operation::METHODS,
+        &[],
+    )?
+    .root
+    .ok_or("未提供数据目录")?;
     let (tx, rx) = mpsc::sync_channel(rmt_protocol::HOST_QUEUE);
     let mut inbox = inbox::Inbox::default();
     native::listen_cancellable(move |mut v, cancelled| {

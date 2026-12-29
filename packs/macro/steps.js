@@ -121,13 +121,13 @@ function symbol(s){
   if(symbols.has(s?.macro?.icon))return s.macro.icon
   return s?.rawName==='wait'?'clock':({input:'keyboard',desktop:'screen',uia:'screen',basic:'tools',vision:'image-search',ocr:'scan',files:'folder',terminal:'code'})[s?.group]||'layers'
 }
-export function setCatalog({tools,flows=[],plugins}){
+export function setCatalog({tools,flows=[],plugins,targets}){
   lookup.clear()
   categories.clear()
   categories.set('流程控制',[{kind:'if',title:'条件判断',description:'根据变量值执行不同分支'},variableSpec,...flows,...controlSpecs])
   for(const spec of flows)lookup.set(identity(spec),spec)
   for(const label of Object.values(groupNames))categories.set(label,[])
-  if(navigator.platform.startsWith('Win'))categories.get(groupNames.input).push(targetSpec)
+  if(targets)categories.get(groupNames.input).push(targetSpec)
   const names=new Map(plugins.map(p=>[p.name,p.displayName]))
   for(const spec of tools){
     if(!spec.plugin || !spec.rawName || spec.group==='skill' || spec.group==='conversation') continue

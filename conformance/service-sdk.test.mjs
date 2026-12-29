@@ -244,3 +244,37 @@ test('a replacement service can restore state without invoking startup',{timeout
   assert.deepEqual(await next(),{id:1,value:{resumed:true,count:0}})
   await close()
 })
+
+test('quiescence reserves admission until the matching release and preserves prior user state',{timeout:8000},async t=>{
+  const {send,next,request,close}=await start(t,ctx=>{
+    let held=false
+    ctx.on('quiesce',({signal})=>{
+      held=true
+      signal.addEventListener('abort',()=>{held=false;ctx.emit('released',null)},{once:true})
+      return true
+    })
+    ctx.register('run',()=>held?'held':'ok')
+  })
+  send({id:11,method:'runtime.quiesce'})
+  assert.deepEqual(await next(),{id:11,value:true})
+  send({cancel:10})
+  request(12,'run')
+  assert.match((await next()).error.detail,/停用/)
+  send({cancel:11})
+  assert.equal((await next()).event,'sample.released')
+  request(13,'run')
+  assert.deepEqual(await next(),{id:13,value:'ok'})
+  await close()
+})
+
+test('a refused quiesce releases the tentative reservation and answers the caller',{timeout:8000},async t=>{
+  const {send,next,request,close}=await start(t,ctx=>{
+    ctx.on('quiesce',()=>false)
+    ctx.register('run',()=>true)
+  })
+  send({id:9,method:'runtime.quiesce'})
+  assert.deepEqual(await next(),{id:9,value:false})
+  request(10,'run')
+  assert.deepEqual(await next(),{id:10,value:true})
+  await close()
+})

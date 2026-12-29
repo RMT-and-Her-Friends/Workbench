@@ -80,6 +80,43 @@ fn community(version: &str, content: &str) -> Vec<u8> {
 }
 
 #[test]
+fn platform_assessment_agrees_across_preview_activation_and_diagnostics() {
+    let f = Fixture::new();
+    let host = rmt_workbench::platform::Platform::current();
+    let package = |platform: Value| {
+        zip(
+            json!({"$schema":SCHEMA,"name":"demo","version":"1.0.0",
+        "extensions":{"local.rmt.workbench":{"requires":{"platform":platform}}}}),
+            &[(
+                "skills/example/SKILL.md",
+                "---\nname: example\ndescription: example\n---\nhello",
+            )],
+        )
+    };
+    for invalid in [
+        json!({"os":"fictional"}),
+        json!({"arch":"other"}),
+        json!({"desktop":["no.hardware"]}),
+    ] {
+        let bytes = package(invalid);
+        assert!(f.inspect(&bytes, false).is_err());
+        assert!(f.install(&bytes, false).is_err());
+    }
+    let bytes = package(json!({"os":host.os,"arch":host.arch,"optionalDesktop":["no.hardware"]}));
+    let preview = f.inspect(&bytes, false).unwrap();
+    assert_eq!(
+        preview["platform"]["missingOptional"],
+        json!(["no.hardware"])
+    );
+    f.install(&bytes, false).unwrap();
+    f.toggle(true);
+    let on = f.plugin();
+    assert!(on.enabled && on.services_ready());
+    assert_eq!(on.view()["platform"], preview["platform"]);
+    assert_eq!(on.package_view()["platform"], preview["platform"]);
+}
+
+#[test]
 fn unmet_node_requirement_preserves_trust_but_never_enables_mcp() {
     let f = Fixture::new();
     let manifest = json!({"$schema":SCHEMA,"name":"demo","version":"1.0.0",
@@ -109,11 +146,13 @@ fn unmet_node_requirement_preserves_trust_but_never_enables_mcp() {
     );
     f.install(&bytes, false).unwrap();
     let off = f.plugin();
-    assert!(!off.enabled && off.compatibility_error.is_none());
+    assert!(!off.enabled && off.assessment.problem.is_none());
     assert_eq!(off.launches.len(), 1);
     f.toggle(true);
     let on = f.plugin();
     assert!(on.enabled && !on.services_ready());
+    assert_eq!(on.view()["platform"]["runtime"], on.view()["runtime"]);
+    assert_ne!(on.view()["runtime"]["node"]["status"], "ok");
     assert_eq!(on.stamp, off.stamp);
     assert_eq!(on.view()["servers"], json!(["demo"]));
     assert!(

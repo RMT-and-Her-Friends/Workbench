@@ -30,6 +30,17 @@ fn decode_legacy(params: &Value) -> Result<Value, String> {
     rmt_legacy_import::decode(&bytes)
 }
 
+crate::native::service_methods! {
+    pub(crate) enum Extra("macro") {
+        DecodeLegacy => "decodeLegacy",
+        ExportAction => "exportAction",
+        ExportPackage => "exportPackage",
+        Instances => "instances",
+        PrepareImages => "prepareImages",
+        WriteStatus => "writeStatus",
+    }
+}
+
 pub fn serve() -> Result<(), String> {
     if std::env::args().nth(1).as_deref() == Some("--macro-worker") {
         return macro_engine::worker::serve();
@@ -41,7 +52,16 @@ pub fn serve() -> Result<(), String> {
         },
         service_error_code,
     );
-    let root = native::connect("macro")?;
+    let methods = [Extra::METHODS, macros::Operation::METHODS].concat();
+    let root = native::connect_registered(
+        "macro",
+        1,
+        include_str!("plugin.json"),
+        &methods,
+        &["resume", "quiesce"],
+    )?
+    .root
+    .ok_or("未提供数据目录")?;
     let proxy = Proxy;
     let registry = Arc::new(mcp::Registry);
     let (tx, rx) = std::sync::mpsc::sync_channel(rmt_protocol::HOST_QUEUE);
@@ -64,7 +84,6 @@ pub fn serve() -> Result<(), String> {
             native::emit(r);
         }
     });
-    let mut receipts = receipts::Receipts::default();
     let mut macros = macros::Manager::new(stops.clone());
     macros.reload("runtime");
     let mut importer: Option<JoinHandle<()>> = None;
@@ -77,99 +96,113 @@ pub fn serve() -> Result<(), String> {
         if message.cancelled(&request) {
             // A subsequent status query must distinguish a cancelled queued
             // write from a commit whose reply was lost.
-            let _ = receipts.apply(&request.method, &request.params, || {
+            let _ = receipts::apply(&root, &request.method, &request.params, |_| {
                 Err("操作在开始前已取消。".into())
             });
             continue;
         }
-        if request.method == "macro.instances" {
-            tasks::instances(&request);
-            continue;
-        }
         let start = message.start;
         let params = &request.params;
-        let result = match request.method.as_str() {
-            // A late fallback must not open a gate closed by a dirty editor,
-            // even when the original ready receipt was lost in transit.
-            "runtime.background" if macros.has_trigger_gate() => Ok(Value::Null),
-            "runtime.background" | "runtime.resume" => {
-                let resuming = request.method == "runtime.resume";
-                if resuming {
-                    macros.prepare_resume();
+        let result = if let Some(op) = Extra::parse(&request.method) {
+            match op {
+                Extra::Instances => {
+                    tasks::instances(&request);
+                    continue;
                 }
-                // Without an editor the saved revision is the only candidate.
-                // All normal scope, trigger and emergency gates still apply.
-                let emit = |name: &str, data: Value| {
-                    send(&Proxy, json!({"epoch":"runtime","event":name,"data":data}))
-                };
-                macros
-                    .handle(&root, &registry, "macro.open", &json!({}), None, emit)
-                    .and_then(|book| {
-                        tasks::library(&book["library"]);
-                        let revision = book["revision"].as_str().ok_or(macros::CONFLICT)?;
-                        if resuming {
-                            emit("macro.triggers", book["triggers"].clone());
+                Extra::DecodeLegacy
+                | Extra::ExportPackage
+                | Extra::ExportAction
+                | Extra::PrepareImages => {
+                    if importer.as_ref().is_some_and(|job| !job.is_finished()) {
+                        Err("正在处理宏包、动作包或旧配置，请稍后重试。".into())
+                    } else {
+                        let target = proxy.clone();
+                        let data = request.params.take();
+                        let origin = request.epoch.clone();
+                        let id = request.id;
+                        let root = root.clone();
+                        let packages = macros.packages.clone();
+                        let method = request.method.clone();
+                        match thread::Builder::new().name("macro-transfer".into()).spawn(
+                            move || {
+                                let result = match method.as_str() {
+                                    "macro.decodeLegacy" => decode_legacy(&data),
+                                    "macro.exportAction" => {
+                                        crate::macros::export_action(&root, &data)
+                                    }
+                                    _ => packages.process(
+                                        &root,
+                                        data,
+                                        method == "macro.exportPackage",
+                                    ),
+                                };
+                                reply(&target, &origin, id, result);
+                            },
+                        ) {
+                            Ok(job) => {
+                                importer = Some(job);
+                                continue;
+                            }
+                            Err(_) => Err("无法启动宏包或旧配置处理。".into()),
                         }
-                        let gate = stops.gate("runtime", Some(revision), false, None);
-                        macros.handle(
-                            &root,
-                            &registry,
-                            "macro.ready",
-                            &json!({"revision":revision,"blocked":false,"gateVersion":gate}),
-                            None,
-                            emit,
-                        )
-                    })
-            }
-            "runtime.idle" => Ok(json!(
-                !macros.updating_blocked() && !importer.as_ref().is_some_and(|j| !j.is_finished())
-            )),
-            "runtime.owner" => Ok(json!(
-                macros.repair_owner(params["runId"].as_str().unwrap_or_default())
-            )),
-            #[cfg(windows)]
-            "runtime.hide" => {
-                macros.interrupt_recording(false);
-                Ok(Value::Null)
-            }
-            "macro.decodeLegacy"
-            | "macro.exportPackage"
-            | "macro.exportAction"
-            | "macro.prepareImages" => {
-                if importer.as_ref().is_some_and(|job| !job.is_finished()) {
-                    Err("正在处理宏包、动作包或旧配置，请稍后重试。".into())
-                } else {
-                    let target = proxy.clone();
-                    let data = request.params.take();
-                    let origin = request.epoch.clone();
-                    let id = request.id;
-                    let root = root.clone();
-                    let packages = macros.packages.clone();
-                    let method = request.method.clone();
-                    match thread::Builder::new()
-                        .name("macro-transfer".into())
-                        .spawn(move || {
-                            let result = match method.as_str() {
-                                "macro.decodeLegacy" => decode_legacy(&data),
-                                "macro.exportAction" => crate::macros::export_action(&root, &data),
-                                _ => packages.process(&root, data, method == "macro.exportPackage"),
-                            };
-                            reply(&target, &origin, id, result);
-                        }) {
-                        Ok(job) => {
-                            importer = Some(job);
-                            continue;
-                        }
-                        Err(_) => Err("无法启动宏包或旧配置处理。".into()),
                     }
                 }
+                Extra::WriteStatus => macros.write_status(&root, params),
             }
-            "macro.writeStatus" => Ok(receipts.status(params)),
-            method if method.starts_with("macro.") => {
-                let target = proxy.clone();
-                let origin = request.epoch.clone();
-                let response = receipts.apply(method, params, || {
-                    macros.handle(
+        } else {
+            match request.method.as_str() {
+                // A late fallback must not open a gate closed by a dirty editor,
+                // even when the original ready receipt was lost in transit.
+                "runtime.background" if macros.has_trigger_gate() => Ok(Value::Null),
+                "runtime.background" | "runtime.resume" => {
+                    let resuming = request.method == "runtime.resume";
+                    if resuming {
+                        macros.prepare_resume();
+                    }
+                    // Without an editor the saved revision is the only candidate.
+                    // All normal scope, trigger and emergency gates still apply.
+                    let emit = |name: &str, data: Value| {
+                        send(&Proxy, json!({"epoch":"runtime","event":name,"data":data}))
+                    };
+                    macros
+                        .handle(&root, &registry, "macro.open", &json!({}), None, emit)
+                        .and_then(|book| {
+                            tasks::library(&book["library"]);
+                            let revision = book["revision"].as_str().ok_or(macros::CONFLICT)?;
+                            if resuming {
+                                emit("macro.triggers", book["triggers"].clone());
+                            }
+                            let gate = stops.gate("runtime", Some(revision), false, None);
+                            macros.handle(
+                                &root,
+                                &registry,
+                                "macro.ready",
+                                &json!({"revision":revision,"blocked":false,"gateVersion":gate}),
+                                None,
+                                emit,
+                            )
+                        })
+                }
+                "runtime.quiesce" => Ok(json!(
+                    !importer.as_ref().is_some_and(|j| !j.is_finished())
+                        && macros.quiesce(message.cancelled)
+                )),
+                "runtime.idle" => Ok(json!(
+                    !macros.updating_blocked()
+                        && !importer.as_ref().is_some_and(|j| !j.is_finished())
+                )),
+                "runtime.owner" => Ok(json!(
+                    macros.repair_owner(params["runId"].as_str().unwrap_or_default())
+                )),
+                #[cfg(windows)]
+                "runtime.hide" => {
+                    macros.interrupt_recording(false);
+                    Ok(Value::Null)
+                }
+                method if method.starts_with("macro.") => {
+                    let target = proxy.clone();
+                    let origin = request.epoch.clone();
+                    let response = macros.handle(
                         &root,
                         &registry,
                         method,
@@ -178,39 +211,39 @@ pub fn serve() -> Result<(), String> {
                         move |name, data| {
                             send(&target, json!({"epoch":origin,"event":name,"data":data}))
                         },
-                    )
-                });
-                if response.is_err()
-                    && matches!(
-                        method,
-                        "macro.run"
-                            | "macro.open"
-                            | "macro.put"
-                            | "macro.importPackage"
-                            | "macro.restore"
-                    )
-                {
-                    let text = match method {
-                        "macro.run" => "宏未能启动",
-                        "macro.put" | "macro.importPackage" => "宏库保存失败",
-                        "macro.restore" => "宏库恢复失败",
-                        _ => "宏库读取失败",
-                    };
-                    crate::journal::record(
-                        "macro",
-                        "error",
-                        params["id"]
-                            .as_str()
-                            .filter(|v| valid_id(v))
-                            .unwrap_or_default(),
-                        text,
-                        json!({"itemId":params["macroId"].as_str().filter(|v|v.len()<=128&&v.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'-'|b'_')))}),
                     );
+                    if response.is_err()
+                        && matches!(
+                            method,
+                            "macro.run"
+                                | "macro.open"
+                                | "macro.put"
+                                | "macro.importPackage"
+                                | "macro.restore"
+                        )
+                    {
+                        let text = match method {
+                            "macro.run" => "宏未能启动",
+                            "macro.put" | "macro.importPackage" => "宏库保存失败",
+                            "macro.restore" => "宏库恢复失败",
+                            _ => "宏库读取失败",
+                        };
+                        crate::journal::record(
+                            "macro",
+                            "error",
+                            params["id"]
+                                .as_str()
+                                .filter(|v| valid_id(v))
+                                .unwrap_or_default(),
+                            text,
+                            json!({"itemId":params["macroId"].as_str().filter(|v|v.len()<=128&&v.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'-'|b'_')))}),
+                        );
+                    }
+                    response
                 }
-                response
-            }
 
-            _ => Err("未知服务方法".into()),
+                _ => Err("未知服务方法".into()),
+            }
         };
         if let Ok(data) = &result {
             if request.method == "macro.put" {

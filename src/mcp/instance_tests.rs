@@ -1,4 +1,5 @@
 use super::{DispatchCheck, Entry, Registry};
+use crate::extensions::Extensions;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -49,18 +50,18 @@ impl Drop for Home {
     }
 }
 
-fn fixture(policy: Value) -> (Home, Arc<Registry>) {
+fn fixture(policy: Value) -> (Home, Arc<Extensions>) {
     fixture_with_script(
         policy,
         include_str!("../../conformance/fixtures/instances.mjs"),
     )
 }
 
-fn fixture_with_script(policy: Value, script: &str) -> (Home, Arc<Registry>) {
+fn fixture_with_script(policy: Value, script: &str) -> (Home, Arc<Extensions>) {
     fixture_with_settings(json!({"services":{"worker":policy}}), script)
 }
 
-pub(super) fn fixture_with_settings(settings: Value, script: &str) -> (Home, Arc<Registry>) {
+pub(super) fn fixture_with_settings(settings: Value, script: &str) -> (Home, Arc<Extensions>) {
     fixture_notifying(settings, script, |_| {})
 }
 
@@ -68,7 +69,7 @@ fn fixture_notifying(
     settings: Value,
     script: &str,
     notify: impl Fn(Value) + Send + 'static,
-) -> (Home, Arc<Registry>) {
+) -> (Home, Arc<Extensions>) {
     let home = Home(
         dunce::canonicalize(std::env::temp_dir())
             .unwrap()
@@ -88,14 +89,176 @@ fn fixture_notifying(
     fs::write(root.join("plugin.json"), manifest.to_string()).unwrap();
     fs::write(root.join("mcp.json"), mcp.to_string()).unwrap();
     fs::write(root.join("instances.mjs"), script).unwrap();
-    let registry = Registry::open(&home.0, notify);
+    let registry = Extensions::open(&home.0, Default::default(), notify);
     let enabled = toggle_probe(&registry, true);
     assert_eq!(run(&registry).len(), 2, "{enabled}");
     (home, registry)
 }
 
-fn toggle_probe(registry: &Registry, enabled: bool) -> Value {
-    let snapshot = registry.snapshot();
+fn cold_probe() -> (Home, Arc<Extensions>, PathBuf, Receiver<Value>) {
+    let (home, first) = fixture(json!({"instance":"shared"}));
+    let raw = call(&run(&first)[0]);
+    let data = PathBuf::from(raw["identity"]["data"].as_str().unwrap());
+    first.tools.shutdown();
+    drop(first);
+    fs::write(data.join("hold-list"), "").unwrap();
+    let (send, events) = mpsc::channel();
+    let extensions = Extensions::open(&home.0, Default::default(), move |event| {
+        let _ = send.send(event);
+    });
+    until(|| data.join("listing").exists());
+    (home, extensions, data, events)
+}
+
+#[test]
+fn cold_scan_publishes_metadata_before_tools_and_notifies_on_completion() {
+    let (_home, extensions, data, events) = cold_probe();
+    let start = extensions.directory.snapshot();
+    assert!(start.plugins.iter().any(|p| p.name == "probe" && p.enabled));
+    assert!(!start.tools_ready());
+    let partial = extensions.tools.snapshot();
+    assert_eq!(partial["toolsReady"], false);
+    assert_eq!(partial["pluginRevision"], start.revision);
+    fs::remove_file(data.join("hold-list")).unwrap();
+    let ready = events.recv_timeout(LIMIT).unwrap();
+    assert_eq!(ready["toolsReady"], true);
+    assert_eq!(ready["pluginRevision"], start.revision);
+    assert!(ready["catalogRevision"].as_u64() > partial["catalogRevision"].as_u64());
+    assert!(start.tools_ready());
+    assert_eq!(run(&extensions).len(), 2);
+    extensions.tools.shutdown();
+}
+
+#[test]
+fn disabling_during_discovery_does_not_republish_the_retired_revision() {
+    let (_home, extensions, data, events) = cold_probe();
+    let old = extensions.directory.snapshot();
+    let off = toggle_probe(&extensions, false);
+    fs::remove_file(data.join("hold-list")).unwrap();
+    assert!(off["pluginRevision"].as_u64().unwrap() > old.revision);
+    assert_eq!(off["toolsReady"], true);
+    assert!(!extensions.tools.discover(&old));
+    assert!(!old.tools_ready());
+    assert!(run(&extensions).is_empty());
+    assert!(
+        events
+            .try_iter()
+            .all(|e| e["pluginRevision"] == off["pluginRevision"])
+    );
+    extensions.tools.shutdown();
+}
+
+#[test]
+fn an_unrelated_change_commits_during_refresh_and_a_shared_server_rejects_the_late_list() {
+    let (home, extensions) = fixture(json!({"instance":"shared"}));
+    let data = PathBuf::from(
+        call(&run(&extensions)[0])["identity"]["data"]
+            .as_str()
+            .unwrap(),
+    );
+    let client = home.0.join("plugins/example-client");
+    fs::create_dir(&client).unwrap();
+    fs::write(
+        client.join("plugin.json"),
+        include_str!("../../packs/examples/service-client/plugin.json"),
+    )
+    .unwrap();
+    fs::write(
+        client.join("main.js"),
+        include_str!("../../packs/examples/service-client/main.js"),
+    )
+    .unwrap();
+    for flag in ["hold-list", "stale-list", "hold-next"] {
+        fs::write(data.join(flag), "").unwrap();
+    }
+    thread::scope(|scope| {
+        let first = scope.spawn(|| extensions.reload(None).unwrap());
+        until(|| data.join("listing").exists());
+        let old = extensions.directory.snapshot();
+        let snapshot = extensions.tools.snapshot();
+        let client = snapshot["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "example-client")
+            .unwrap();
+        let change = json!({"name":"example-client","stamp":client["stamp"],"enabled":true});
+        let started = Instant::now();
+        let current = extensions
+            .reload(Some(serde_json::from_value(change).unwrap()))
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(current["toolsReady"], false);
+        assert!(current["pluginRevision"].as_u64().unwrap() > old.revision);
+        assert!(
+            current["plugins"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["name"] == "example-client" && p["enabled"] == true)
+        );
+        fs::remove_file(data.join("hold-list")).unwrap();
+        until(|| data.join("relisting").exists());
+        assert!(!old.tools_ready());
+        assert!(!extensions.directory.snapshot().tools_ready());
+        let tools = run(&extensions);
+        assert!(tools.iter().any(|e| e.spec["rawName"] == "second"));
+        assert!(!tools.iter().any(|e| e.spec["rawName"] == "obsolete"));
+        fs::write(data.join("changed"), "").unwrap();
+        fs::remove_file(data.join("hold-next")).unwrap();
+        let late = first.join().unwrap();
+        assert_eq!(late["pluginRevision"], current["pluginRevision"]);
+        until(|| extensions.directory.snapshot().tools_ready());
+        assert!(
+            run(&extensions)
+                .iter()
+                .any(|e| e.spec["rawName"] == "renamed")
+        );
+    });
+    extensions.tools.shutdown();
+}
+
+#[test]
+fn startup_requires_an_available_authorized_tool_on_the_current_publication() {
+    use crate::tool_grants::Startup;
+    let (_home, ext) = fixture(json!({"instance":"shared"}));
+    let revision = ext.directory.snapshot().revision;
+    let requires = |name: &str| {
+        Startup::parse(&json!({"toolSets":{"read":"interactive"},"startup":{
+        "afterDiscovery":true,"requiredTools":{"read":[{"plugin":"probe","server":"worker","rawName":name}]}
+    }})).unwrap()
+    };
+    let must = requires("first");
+    assert!(ext.tools.missing_tool(revision, &must.tools).is_none());
+    assert!(
+        ext.tools
+            .missing_tool(revision + 1, &must.tools)
+            .unwrap()
+            .contains("正在加载")
+    );
+    assert!(
+        ext.tools
+            .missing_tool(revision, &requires("absent").tools)
+            .unwrap()
+            .contains("未发现")
+    );
+    let mut first = run(&ext).remove(0).spec;
+    let stamp = first["sourceStamp"].take();
+    let change = json!({"source":"global","plugin":"probe","stamp":stamp,"mode":"deny"});
+    ext.tools
+        .set_policy(serde_json::from_value(change).unwrap())
+        .unwrap();
+    assert!(
+        ext.tools
+            .missing_tool(revision, &must.tools)
+            .unwrap()
+            .contains("权限")
+    );
+    ext.tools.shutdown();
+}
+
+fn toggle_probe(registry: &Extensions, enabled: bool) -> Value {
+    let snapshot = registry.tools.snapshot();
     let plugin = snapshot["plugins"]
         .as_array()
         .unwrap()
@@ -108,8 +271,9 @@ fn toggle_probe(registry: &Registry, enabled: bool) -> Value {
         .unwrap()
 }
 
-fn run(registry: &Arc<Registry>) -> Vec<Entry> {
+fn run(registry: &Arc<Extensions>) -> Vec<Entry> {
     registry
+        .tools
         .entries()
         .into_iter()
         .filter(|e| e.spec["plugin"] == "probe")
@@ -201,7 +365,7 @@ fn desktop_dispatch_gate_rechecks_cancellation_and_policy_after_the_locator_retu
     });
 }
 
-fn preview_fixture() -> (Home, Arc<Registry>) {
+fn preview_fixture() -> (Home, Arc<Extensions>) {
     fixture_with_script(
         json!({"instance":"isolated","sessionPreview":true,"concurrency":1}),
         r#"
@@ -231,10 +395,10 @@ fn preview_fixture() -> (Home, Arc<Registry>) {
     )
 }
 
-fn preview(registry: &Registry, id: &str) -> Reply {
+fn preview(registry: &Extensions, id: &str) -> Reply {
     let (tx, rx) = mpsc::channel();
     let sender = tx.clone();
-    if let Err(e) = registry.session_preview(id, move |reply| {
+    if let Err(e) = registry.tools.session_preview(id, move |reply| {
         let _ = sender.send(reply);
     }) {
         tx.send(Err(e)).unwrap();
@@ -256,9 +420,10 @@ fn chat_skill_survives_refresh_but_not_disable_reenable_or_change() {
     let file = dir.join("SKILL.md");
     let text = "---\nname: test\ndescription: hello\n---\nbody";
     fs::write(&file, text).unwrap();
-    let registry = Registry::open(&home.0, |_| {});
+    let registry = Extensions::open(&home.0, Default::default(), |_| {});
     let entry = || {
         registry
+            .tools
             .entries()
             .into_iter()
             .find(|item| item.spec["title"] == "/probe:test")
@@ -271,6 +436,7 @@ fn chat_skill_survives_refresh_but_not_disable_reenable_or_change() {
     assert_eq!(invoke(&original).unwrap()["instructions"], "body");
     // Even a concurrent reader retaining the old Arc must not extend a grant.
     let _retained = registry
+        .tools
         .active
         .lock()
         .unwrap()
@@ -290,7 +456,7 @@ fn chat_skill_survives_refresh_but_not_disable_reenable_or_change() {
     assert_eq!(invoke(&current), Err(super::CallError::Changed));
     toggle_probe(&registry, true);
     assert_eq!(invoke(&entry()).unwrap()["instructions"], "body changed");
-    registry.shutdown();
+    registry.tools.shutdown();
 }
 
 #[test]
@@ -309,6 +475,7 @@ fn hiding_a_picker_action_keeps_empty_v2_bindings_but_not_new_execution_rules() 
     };
     let first = || {
         registry
+            .tools
             .macro_entries()
             .into_iter()
             .find(|e| e.spec["plugin"] == "probe" && e.spec["rawName"] == "first")
@@ -320,7 +487,7 @@ fn hiding_a_picker_action_keeps_empty_v2_bindings_but_not_new_execution_rules() 
     let accepts = |key: &str| {
         let step = json!({"kind":"tool","id":"saved","plugin":"probe","server":visible["server"],
             "rawName":"first","args":{},"definition":visible[key]});
-        rmt_macro_service::Engine::new(&json!([step]), registry.macro_entries()).is_ok()
+        rmt_macro_service::Engine::new(&json!([step]), registry.tools.macro_entries()).is_ok()
     };
     update(json!({"macro":false}));
     let hidden = first();
@@ -334,10 +501,10 @@ fn hiding_a_picker_action_keeps_empty_v2_bindings_but_not_new_execution_rules() 
     update(json!({"macro":true,"refreshWindows":true}));
     assert!(!accepts("macroDefinition"));
     assert!(!accepts("equivalentMacroDefinition"));
-    registry.shutdown();
+    registry.tools.shutdown();
 }
 
-fn definition_fixture() -> (Home, Arc<Registry>) {
+fn definition_fixture() -> (Home, Arc<Extensions>) {
     fixture_with_script(
         json!({"instance":"shared"}),
         r#"
@@ -377,6 +544,7 @@ fn a_local_probe_cannot_inherit_an_unverified_condition_after_an_update() {
         registry.reload(None).unwrap();
         toggle_probe(&registry, true);
         let current = registry
+            .tools
             .macro_entries()
             .into_iter()
             .find(|e| e.spec["plugin"] == "probe" && e.spec["rawName"] == "second")
@@ -387,7 +555,7 @@ fn a_local_probe_cannot_inherit_an_unverified_condition_after_an_update() {
         let accepts = |saved: &Value| {
             let step = json!({"id":"probe","kind":"tool","plugin":"probe","server":current["server"],
                 "rawName":"second","args":{},"definition":saved});
-            rmt_macro_service::Engine::new(&json!([step]), registry.macro_entries()).is_ok()
+            rmt_macro_service::Engine::new(&json!([step]), registry.tools.macro_entries()).is_ok()
         };
         assert!(!accepts(&json!(legacy)));
         assert!(!accepts(&original["definition"]));
@@ -395,13 +563,13 @@ fn a_local_probe_cannot_inherit_an_unverified_condition_after_an_update() {
         assert!(accepts(&current["macroDefinition"]));
         previous = current["macroDefinition"].clone();
     }
-    registry.shutdown();
+    registry.tools.shutdown();
 }
 
 #[test]
 fn presentation_update_preserves_macro_binding_but_not_tool_approval() {
     let (home, registry) = definition_fixture();
-    let snapshot = registry.snapshot();
+    let snapshot = registry.tools.snapshot();
     let first = &run(&registry)[0];
     assert_eq!(first.spec["argumentKiB"], 16);
     assert_eq!(snapshot["host"], call(first));
@@ -413,7 +581,7 @@ fn presentation_update_preserves_macro_binding_but_not_tool_approval() {
         .find(|p| p["name"] == "probe")
         .unwrap()["stamp"];
     let allow = |definition: &Value| {
-        registry.set_policy(serde_json::from_value(json!({
+        registry.tools.set_policy(serde_json::from_value(json!({
         "plugin":"probe","stamp":stamp,"tool":first.spec["policyKey"],"definition":definition,"mode":"approve","source":"chat"
     })).unwrap())
     };
@@ -439,7 +607,7 @@ fn presentation_update_preserves_macro_binding_but_not_tool_approval() {
     assert_eq!(renamed["approval"], true);
     assert_eq!(renamed["macroDefinition"], *saved);
     let original = first.spec["definition"].as_str().unwrap();
-    let migrated = &registry.macro_entries()[0].spec;
+    let migrated = &registry.tools.macro_entries()[0].spec;
     assert!(super::current_definition(migrated, original));
     assert!(renamed.get("compatibleMacroDefinitions").is_none());
     let mut after_restart = renamed.clone();
@@ -482,11 +650,11 @@ fn presentation_update_preserves_macro_binding_but_not_tool_approval() {
     assert!(allow(&approved["definition"]).is_err());
     assert_ne!(changed["macroDefinition"], *saved);
     assert!(!super::current_definition(
-        &registry.macro_entries()[0].spec,
+        &registry.tools.macro_entries()[0].spec,
         original
     ));
     assert_ne!(change("schema")["macroDefinition"], *saved);
-    registry.shutdown();
+    registry.tools.shutdown();
 }
 
 #[test]
@@ -497,8 +665,10 @@ fn session_preview_is_bound_to_one_authorized_live_private_instance() {
     let id = a[0].spec["sessionPreview"].as_str().unwrap().to_owned();
     assert_eq!(a[1].spec["sessionPreview"], id);
     assert_ne!(b[0].spec["sessionPreview"], id);
-    assert!(!registry.snapshot().to_string().contains(&id));
-    let monitor = registry.monitor_entries(&a[0].spec, &mut super::Monitor::default());
+    assert!(!registry.tools.snapshot().to_string().contains(&id));
+    let monitor = registry
+        .tools
+        .monitor_entries(&a[0].spec, &mut super::Monitor::default());
     assert!(
         monitor
             .iter()
@@ -507,6 +677,7 @@ fn session_preview_is_bound_to_one_authorized_live_private_instance() {
     let read = |key| preview(&registry, key).recv_timeout(LIMIT).unwrap();
     assert!(read(&id).is_err());
     let server = registry
+        .tools
         .active
         .lock()
         .unwrap()
@@ -530,6 +701,7 @@ fn session_preview_is_bound_to_one_authorized_live_private_instance() {
     assert!(dir.join("read").exists());
     assert!(!other.join("read").exists());
     registry
+        .tools
         .set_policy(crate::permissions::Change {
             source: crate::permissions::Target::Global,
             keep: None,
@@ -672,7 +844,7 @@ fn direct_plugin_dispatch_checks_the_complete_utf8_object_before_sending() {
         2,
         "oversized arguments reached the plugin"
     );
-    registry.shutdown();
+    registry.tools.shutdown();
 }
 
 #[test]
@@ -686,6 +858,7 @@ fn cancelled_wire_call_keeps_shared_logs_ambiguous_until_its_reply() {
         let first = call(&entries[0]);
         let data = Path::new(first["identity"]["data"].as_str().unwrap());
         let log = registry
+            .tools
             .active
             .lock()
             .unwrap()
@@ -719,7 +892,7 @@ fn cancelled_wire_call_keeps_shared_logs_ambiguous_until_its_reply() {
             first["identity"]
         );
         assert_eq!(log.trace(), Default::default());
-        registry.shutdown();
+        registry.tools.shutdown();
     }
 }
 
@@ -767,7 +940,7 @@ fn interrupted_slot_waits_for_the_actual_reply_even_across_a_refresh() {
         let last = next.recv_timeout(LIMIT).unwrap().unwrap();
         assert_eq!(last["identity"], first["identity"]);
         assert_eq!(last["call"], 3);
-        registry.shutdown();
+        registry.tools.shutdown();
     }
 }
 
@@ -860,6 +1033,7 @@ fn a_silent_cancel_retires_only_after_other_shared_calls_complete() {
     until(|| data.join("entered-2").exists());
     let (_, next) = queued(entries[1].clone());
     let endpoint = registry
+        .tools
         .active
         .lock()
         .unwrap()
@@ -879,7 +1053,7 @@ fn a_silent_cancel_retires_only_after_other_shared_calls_complete() {
     assert_ne!(last["identity"]["instance"], first["identity"]["instance"]);
     assert_eq!(last["call"], 1);
     assert_eq!(call(&entries[1])["identity"], last["identity"]);
-    registry.shutdown();
+    registry.tools.shutdown();
 }
 
 #[test]
@@ -889,6 +1063,7 @@ fn disconnect_releases_the_interrupted_slot_without_retiring_the_new_connection(
     let first = call(&entries[0]);
     let recorder = || {
         registry
+            .tools
             .recording_entries()
             .into_iter()
             .find(|e| e.spec["plugin"] == "probe")
@@ -1007,7 +1182,7 @@ fn shutdown_waits_for_owned_directories_and_preserves_other_sessions() {
     let runtime = home.0.join("runtime");
     let foreign = runtime.join("another-session");
     fs::create_dir(&foreign).unwrap();
-    registry.shutdown();
+    registry.tools.shutdown();
     assert!(data.join(format!("cleaned-{id}")).exists());
     assert!(foreign.is_dir());
     assert_eq!(fs::read_dir(runtime).unwrap().count(), 1);
@@ -1055,7 +1230,7 @@ fn reenabling_waits_for_shared_exclusive_and_all_private_writers() {
                 .call(Default::default(), &AtomicBool::new(false))
                 .is_err()
         );
-        registry.shutdown();
+        registry.tools.shutdown();
     }
 }
 
@@ -1090,7 +1265,7 @@ fn retirement_timeout_preserves_preferences_and_package_until_exit() {
     let bytes = zip.finish().unwrap().into_inner();
     let report = registry.inspect_plugin(&bytes, false).unwrap();
     let install = || registry.change_package("probe", "", Some((&bytes, false, &report)));
-    registry.loading.lock().unwrap().wait_limit = Some(Duration::from_millis(15));
+    registry.wait_limit(Some(Duration::from_millis(15)));
     let enable =
         serde_json::from_value(json!({"name":"probe","stamp":stamp,"enabled":true})).unwrap();
     for result in [
@@ -1105,7 +1280,7 @@ fn retirement_timeout_preserves_preferences_and_package_until_exit() {
         (fs::read(&manifest).unwrap(), fs::read(&prefs).unwrap())
     );
     assert!(run(&registry).is_empty());
-    registry.loading.lock().unwrap().wait_limit = None;
+    registry.wait_limit(None);
     let updated = install().unwrap();
     assert!(!dir.exists());
     assert_eq!(updated["result"]["version"], "2.0.0");
@@ -1113,7 +1288,7 @@ fn retirement_timeout_preserves_preferences_and_package_until_exit() {
         updated["catalog"]["catalogRevision"].as_u64().unwrap()
             > off["catalogRevision"].as_u64().unwrap()
     );
-    registry.shutdown();
+    registry.tools.shutdown();
 }
 
 #[test]
@@ -1142,7 +1317,7 @@ fn retirement_covers_an_isolated_handshake_before_connection_publication() {
     assert!(data.join(format!("cleaned-{instance}")).exists());
     assert!(reply.recv_timeout(LIMIT).unwrap().is_err());
     assert_eq!(call(&run(&registry)[0])["call"], 1);
-    registry.shutdown();
+    registry.tools.shutdown();
 }
 
 #[test]
@@ -1178,6 +1353,7 @@ fn list_notifications_cannot_restart_a_failed_service_but_reload_can_recover_it(
     );
     let data = home.0.join("plugin-data/p-probe");
     let server = registry
+        .tools
         .active
         .lock()
         .unwrap()
@@ -1197,7 +1373,7 @@ fn list_notifications_cannot_restart_a_failed_service_but_reload_can_recover_it(
     // Wait for the queued notification and a separate catalog-only wake.
     // Neither is allowed to start another service.
     events.recv_timeout(LIMIT).unwrap();
-    registry.wake.try_send(()).unwrap();
+    registry.tools.wake.try_send(()).unwrap();
     events.recv_timeout(LIMIT).unwrap();
     assert!(server.state().connection.is_none());
     assert_eq!(
@@ -1223,7 +1399,7 @@ fn list_notifications_cannot_restart_a_failed_service_but_reload_can_recover_it(
             .iter()
             .any(|s| s["plugin"] == "probe" && s["rawName"] == "renamed")
     );
-    registry.shutdown();
+    registry.tools.shutdown();
 }
 
 #[test]
@@ -1237,7 +1413,9 @@ fn a_call_reconnecting_with_new_tools_publishes_a_versioned_catalog() {
         },
     );
     let entries = run(&registry);
-    let before = registry.snapshot()["catalogRevision"].as_u64().unwrap();
+    let before = registry.tools.snapshot()["catalogRevision"]
+        .as_u64()
+        .unwrap();
     let first = call(&entries[0])["identity"].clone();
     fs::write(
         Path::new(first["data"].as_str().unwrap()).join("changed"),
@@ -1270,6 +1448,7 @@ fn a_call_reconnecting_with_new_tools_publishes_a_versioned_catalog() {
         .find(|p| p["name"] == "probe")
         .unwrap();
     let policy = registry
+        .tools
         .set_policy(
             serde_json::from_value(json!({
                 "plugin":"probe","stamp":plugin["stamp"],"mode":"deny","source":"global"
@@ -1279,10 +1458,12 @@ fn a_call_reconnecting_with_new_tools_publishes_a_versioned_catalog() {
         .unwrap();
     assert!(policy["catalogRevision"].as_u64().unwrap() > published);
     assert!(
-        registry.snapshot()["catalogRevision"].as_u64().unwrap()
+        registry.tools.snapshot()["catalogRevision"]
+            .as_u64()
+            .unwrap()
             > policy["catalogRevision"].as_u64().unwrap()
     );
-    registry.shutdown();
+    registry.tools.shutdown();
 }
 
 #[test]
@@ -1303,7 +1484,7 @@ fn a_late_name_collision_invalidates_old_calls_and_grants_without_hiding_sibling
     // Simulate two published model names colliding. Qualified external names
     // normally prevent this, so no special server binary is required.
     {
-        let active = registry.active.lock().unwrap();
+        let active = registry.tools.active.lock().unwrap();
         let sibling = active
             .servers
             .iter()
@@ -1312,7 +1493,7 @@ fn a_late_name_collision_invalidates_old_calls_and_grants_without_hiding_sibling
         sibling.catalog.state.lock().unwrap().tools[0]["name"] = old.spec["name"].clone();
     }
     assert!(
-        registry.snapshot()["pluginWarnings"]
+        registry.tools.snapshot()["pluginWarnings"]
             .as_array()
             .unwrap()
             .iter()
@@ -1332,7 +1513,7 @@ fn a_late_name_collision_invalidates_old_calls_and_grants_without_hiding_sibling
     registry.reload(None).unwrap();
     assert_eq!(run(&registry).len(), 4);
     assert_eq!(call(old)["call"], 2);
-    registry.shutdown();
+    registry.tools.shutdown();
 }
 
 #[test]
@@ -1342,6 +1523,7 @@ fn cancelled_refresh_leaves_changes_pending_for_the_background_refresh() {
     let first = call(&entries[0]);
     let data = Path::new(first["identity"]["data"].as_str().unwrap());
     let server = registry
+        .tools
         .active
         .lock()
         .unwrap()
@@ -1362,7 +1544,7 @@ fn cancelled_refresh_leaves_changes_pending_for_the_background_refresh() {
         .fetch_add(1, Ordering::Release);
     let (cancel, reply) = start(entries[0].clone(), json!({}));
     until(|| data.join("listing").exists());
-    registry.wake.try_send(()).unwrap();
+    registry.tools.wake.try_send(()).unwrap();
     cancel.store(true, Ordering::Release);
     assert!(
         reply
@@ -1390,11 +1572,11 @@ fn remembered_chat_grant_does_not_reach_scheduled_macros_monitors_or_recordings(
             .find(|e| e.spec["definition"] == chat.spec["definition"])
             .unwrap()
     };
-    let before = matching(registry.macro_entries());
+    let before = matching(registry.tools.macro_entries());
     assert!(chat.spec["approval"] == true && before.spec["approval"] == true);
     chat.remember.as_ref().unwrap()().unwrap();
     assert_eq!(call(chat)["call"], 1);
-    let snapshot = registry.snapshot();
+    let snapshot = registry.tools.snapshot();
     let spec = snapshot["tools"]
         .as_array()
         .unwrap()
@@ -1421,9 +1603,15 @@ fn remembered_chat_grant_does_not_reach_scheduled_macros_monitors_or_recordings(
     assert_eq!(spec["policies"]["macro"]["approval"], true);
     assert_eq!(spec["policies"]["recording"]["approval"], true);
     assert_eq!(spec["policies"]["view"]["approval"], true);
-    let scheduled = matching(registry.macro_entries());
-    let recording = matching(registry.recording_entries());
-    let monitor = || matching(registry.monitor_entries(spec, &mut super::Monitor::default()));
+    let scheduled = matching(registry.tools.macro_entries());
+    let recording = matching(registry.tools.recording_entries());
+    let monitor = || {
+        matching(
+            registry
+                .tools
+                .monitor_entries(spec, &mut super::Monitor::default()),
+        )
+    };
     let probe = monitor();
     assert_eq!(scheduled.spec["grantId"], before.spec["grantId"]);
     assert_ne!(scheduled.spec["grantId"], probe.spec["grantId"]);
@@ -1440,6 +1628,7 @@ fn remembered_chat_grant_does_not_reach_scheduled_macros_monitors_or_recordings(
         .unwrap()["stamp"];
     let policy = |source, mode| {
         registry
+            .tools
             .set_policy(
                 serde_json::from_value(json!({
                     "plugin":"probe","stamp":stamp,"source":source,"mode":mode
@@ -1449,11 +1638,11 @@ fn remembered_chat_grant_does_not_reach_scheduled_macros_monitors_or_recordings(
             .unwrap()
     };
     policy("macro", "approve");
-    let granted = matching(registry.macro_entries());
+    let granted = matching(registry.tools.macro_entries());
     assert_eq!(granted.spec["approval"], false);
     assert_eq!(monitor().spec["approval"], false);
     assert_eq!(
-        matching(registry.recording_entries()).spec["approval"],
+        matching(registry.tools.recording_entries()).spec["approval"],
         true
     );
     policy("chat", "prompt");
@@ -1461,26 +1650,31 @@ fn remembered_chat_grant_does_not_reach_scheduled_macros_monitors_or_recordings(
     policy("global", "deny");
     assert!(run(&registry).is_empty());
     for entries in [
-        registry.macro_entries(),
-        registry.recording_entries(),
-        registry.monitor_entries(spec, &mut super::Monitor::default()),
+        registry.tools.macro_entries(),
+        registry.tools.recording_entries(),
+        registry
+            .tools
+            .monitor_entries(spec, &mut super::Monitor::default()),
     ] {
         assert!(entries.iter().all(|e| e.spec["plugin"] != "probe"));
     }
     policy("global", "inherit");
-    assert_eq!(matching(registry.macro_entries()).spec["approval"], false);
+    assert_eq!(
+        matching(registry.tools.macro_entries()).spec["approval"],
+        false
+    );
     assert_eq!(
         granted.call(Default::default(), &AtomicBool::new(false)),
         Err(super::CallError::Changed)
     );
-    registry.shutdown();
+    registry.tools.shutdown();
 }
 
 #[test]
 fn queued_macro_ignores_chat_changes_but_cannot_reuse_a_revoked_and_restored_grant() {
     let (_home, registry) = fixture(json!({"instance":"shared","concurrency":1}));
     let entries = run(&registry);
-    let snapshot = registry.snapshot();
+    let snapshot = registry.tools.snapshot();
     let stamp = &snapshot["plugins"]
         .as_array()
         .unwrap()
@@ -1490,6 +1684,7 @@ fn queued_macro_ignores_chat_changes_but_cannot_reuse_a_revoked_and_restored_gra
     let spec = &entries[1].spec;
     let change = |source, mode| {
         registry
+            .tools
             .set_policy(
                 serde_json::from_value(json!({
                     "plugin":"probe","stamp":stamp,"source":source,"mode":mode,
@@ -1501,6 +1696,7 @@ fn queued_macro_ignores_chat_changes_but_cannot_reuse_a_revoked_and_restored_gra
     };
     change("macro", "approve");
     let task = registry
+        .tools
         .macro_entries()
         .into_iter()
         .find(|e| e.spec["definition"] == spec["definition"])
@@ -1528,7 +1724,7 @@ fn queued_macro_ignores_chat_changes_but_cannot_reuse_a_revoked_and_restored_gra
         Err(super::CallError::Changed)
     );
     assert_eq!(call(&entries[0])["call"], 3);
-    registry.shutdown();
+    registry.tools.shutdown();
 }
 
 #[test]
@@ -1540,7 +1736,7 @@ fn queued_call_rechecks_permissions_before_dispatch() {
     let (_, busy) = start(entries[0].clone(), json!({"hold":1}));
     until(|| data.join("entered-1").exists());
     let (_, next) = queued(run(&registry)[1].clone());
-    let snapshot = registry.snapshot();
+    let snapshot = registry.tools.snapshot();
     let plugin = snapshot["plugins"]
         .as_array()
         .unwrap()
@@ -1549,6 +1745,7 @@ fn queued_call_rechecks_permissions_before_dispatch() {
         .unwrap();
     let spec = &entries[1].spec;
     registry
+        .tools
         .set_policy(
             serde_json::from_value(json!({
                 "plugin":"probe","stamp":plugin["stamp"],"mode":"deny","source":"global",
@@ -1584,7 +1781,7 @@ fn monitor_reuses_only_its_own_process_and_a_new_watch_starts_clean() {
     let node = run(&registry)[0].spec.clone();
     let mut monitor = super::Monitor::default();
     let probe = |monitor: &mut super::Monitor| {
-        let entries = registry.monitor_entries(&node, monitor);
+        let entries = registry.tools.monitor_entries(&node, monitor);
         call(
             entries
                 .iter()
@@ -1610,7 +1807,7 @@ fn disabling_a_plugin_cancels_the_holder_and_rejects_waiters_and_old_entries() {
     let (_, busy) = start(owner[0].clone(), json!({"hold":1}));
     until(|| data.join("entered-1").exists());
     let (_, waiting) = queued(run(&registry)[0].clone());
-    let snapshot = registry.snapshot();
+    let snapshot = registry.tools.snapshot();
     let plugin = snapshot["plugins"]
         .as_array()
         .unwrap()
@@ -1636,6 +1833,7 @@ fn revocation_cancels_the_pending_rpc_without_disabling_sibling_tools() {
     let data = Path::new(first["identity"]["data"].as_str().unwrap());
     let spec = &tools[0].spec;
     let stamp = registry
+        .tools
         .active
         .lock()
         .unwrap()
@@ -1648,6 +1846,7 @@ fn revocation_cancels_the_pending_rpc_without_disabling_sibling_tools() {
     let (_, reply) = start(tools[0].clone(), json!({"hold":1}));
     until(|| data.join("entered-1").exists());
     registry
+        .tools
         .set_policy(crate::permissions::Change {
             source: crate::permissions::Target::Global,
             keep: None,

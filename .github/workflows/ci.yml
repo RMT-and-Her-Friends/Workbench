@@ -43,7 +43,7 @@ jobs:
         with:
           node-version: 24
       - name: Check independent release versions
-        run: node tools/check-release-versions.mjs
+        run: node tools/check-release-versions.mjs --contracts enforce
       - name: Select affected tests
         if: github.event_name != 'workflow_dispatch'
         id: scope

@@ -1,6 +1,104 @@
 //! Service contracts are independent of provider identity and packaging.
+mod access;
 use super::*;
 use crate::domain::valid_tool_id;
+pub(crate) use access::Access;
+
+// The complete set previously allowed by model.environment. New services may
+// narrow this grant, never inherit arbitrary names from the user's environment.
+const ENVIRONMENT: &[&str] = &["RMT_AI_BASE_URL", "RMT_AI_MODEL", "RMT_AI_API_KEY"];
+
+#[derive(Clone)]
+pub struct Provider {
+    pub id: String,
+    pub name: String,
+    pub version: u64,
+    pub path: PathBuf,
+    pub stamp: String,
+    pub(crate) executable: Option<String>,
+    pub(crate) permissions: HashSet<String>,
+    pub(crate) environment: Vec<&'static str>,
+    pub(crate) task_source: Option<String>,
+    pub background: bool,
+    pub(crate) startup: crate::tool_grants::Startup,
+    pub contract: Value,
+    pub node: Option<PathBuf>,
+}
+/// Resolve only audited service inputs. Neither an entry path nor a service
+/// identifier can grant access to any variable.
+pub(crate) fn environment(spec: &Value) -> Result<Vec<&'static str>, String> {
+    const INVALID: &str = "服务环境变量未获授权或声明无效。";
+    let has = |name: &str| {
+        spec["permissions"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|p| p == name))
+    };
+    if !has("service.environment") {
+        if spec.get("environment").is_some() {
+            return Err(INVALID.into());
+        }
+        return Ok(if has("model.environment") {
+            ENVIRONMENT.to_vec()
+        } else {
+            vec![]
+        });
+    }
+    if has("model.environment") {
+        return Err(INVALID.into());
+    }
+    let names = spec["environment"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or(INVALID)?;
+    let mut allowed = vec![];
+    for name in names {
+        let key = ENVIRONMENT
+            .iter()
+            .copied()
+            .find(|k| name == *k)
+            .ok_or(INVALID)?;
+        if allowed.contains(&key) {
+            return Err(INVALID.into());
+        }
+        allowed.push(key);
+    }
+    Ok(allowed)
+}
+
+// Capability grants belong to the approved package revision. An executable
+// and a script have the same wire format and the same set of possible grants.
+impl Provider {
+    pub(crate) fn from_spec(
+        name: &str,
+        stamp: &str,
+        path: &Path,
+        node: Option<PathBuf>,
+        spec: &Value,
+    ) -> Option<Self> {
+        let (id, version) = spec["provides"].as_object()?.iter().next()?;
+        let permissions = spec["permissions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        Some(Self {
+            id: id.clone(),
+            name: name.into(),
+            version: version.as_u64()?,
+            path: path.to_owned(),
+            stamp: stamp.into(),
+            executable: spec["executable"].as_str().map(str::to_owned),
+            permissions,
+            environment: environment(spec).ok()?,
+            task_source: spec["taskSource"].as_str().map(str::to_owned),
+            background: spec["background"] == true,
+            startup: crate::tool_grants::Startup::parse(&spec["contract"]).ok()?,
+            contract: spec["contract"].clone(),
+            node,
+        })
+    }
+}
 
 const BAD: &str = "服务标识、版本或入口无效。";
 const POLICY: &str = "服务调用策略无效。";
@@ -28,6 +126,9 @@ fn valid_operation(rule: &Value) -> bool {
     if !rule.is_object()
         || rule.get("requires").is_some_and(|v| !valid_scopes(v))
         || rule.get("write").is_some_and(|v| !v.is_boolean())
+        || rule
+            .get("receipt")
+            .is_some_and(|v| v != "status" || rule["write"] == true || rule.get("picker").is_some())
         || rule
             .get("timeout")
             .is_some_and(|v| !matches!(v.as_u64(), Some(100..=1_800_000)))
@@ -59,8 +160,10 @@ fn validate_contract(c: &Value) -> Result<(), String> {
         return Err(POLICY.into());
     }
     if let Some(sets) = c.get("toolSets") {
-        crate::permissions::ToolGrant::parse(sets)?;
+        crate::tool_grants::ToolGrant::parse(sets)?;
     }
+    crate::tool_grants::Startup::parse(c)?;
+    rmt_service_contract::validate(c)?;
     if let Some(ops) = c.get("operations") {
         for (op, rule) in ops.as_object().ok_or(POLICY)? {
             if !valid_tool_id(op) || !valid_operation(rule) {
@@ -85,7 +188,7 @@ fn executable(path: &str) -> bool {
 
 pub(super) fn validate(spec: &Value) -> Result<&str, String> {
     let provides = spec["provides"].as_object().ok_or(BAD)?;
-    if spec["api"] != 1
+    if spec["api"] != rmt_workbench::platform::RUNTIME_API
         || provides.len() != 1
         // runtime.* carries lifecycle probes on every provider connection.
         || provides.contains_key("runtime")
@@ -103,18 +206,24 @@ pub(super) fn validate(spec: &Value) -> Result<&str, String> {
             }
         }
     }
-    crate::services::environment(spec)?;
+    environment(spec)?;
     if let Some(contract) = spec.get("contract") {
         validate_contract(contract)?;
-        if let Some(resume) = contract.get("resume")
-            && (!resume.is_boolean() || spec["background"] != true)
-        {
-            return Err(POLICY.into());
+        for field in ["resume", "quiesce"] {
+            if let Some(flag) = contract.get(field)
+                && (!flag.is_boolean() || spec["background"] != true)
+            {
+                return Err(POLICY.into());
+            }
         }
         if let Some(value) = contract.get("initializer") {
             let op = value.as_str().ok_or(POLICY)?;
             let rule = &contract["operations"][op];
-            if spec["background"] != true || !rule.is_object() || rule.get("picker").is_some() {
+            if spec["background"] != true
+                || !rule.is_object()
+                || rule["optional"] == true
+                || rule.get("picker").is_some()
+            {
                 return Err(POLICY.into());
             }
         }
@@ -174,7 +283,7 @@ pub(super) fn has_other_provider(
         };
         if claims(service).any(|key| claims(spec).any(|k| k == key))
             && let Ok(plugin) = Plugin::discover(root, false, home)
-            && plugin.compatibility_error.is_none()
+            && plugin.assessment.problem.is_none()
             && plugin.trusted(settings.get(other))
         {
             return Ok(true);
@@ -235,4 +344,29 @@ pub(super) fn resolve(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod environment_tests {
+    use super::*;
+    #[test]
+    fn declared_environment_can_only_narrow_the_legacy_grant() {
+        let mut spec =
+            json!({"permissions":["service.environment"],"environment":["RMT_AI_MODEL"]});
+        assert_eq!(environment(&spec).unwrap(), ["RMT_AI_MODEL"]);
+        for invalid in [
+            json!(null),
+            json!([]),
+            json!(["PATH"]),
+            json!(["RMT_AI_MODEL", "RMT_AI_MODEL"]),
+        ] {
+            spec["environment"] = invalid;
+            assert!(environment(&spec).is_err());
+        }
+        assert!(environment(&json!({"environment":["RMT_AI_MODEL"]})).is_err());
+        assert_eq!(
+            environment(&json!({"permissions":["model.environment"]})).unwrap(),
+            ENVIRONMENT
+        );
+    }
 }

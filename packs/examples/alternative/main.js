@@ -1,7 +1,6 @@
 // Only the public activation context is used. No shell or editor imports.
 export async function activate(ctx){
   const macro=await ctx.services.discover('macro',1)
-  const ai=await ctx.services.discover('ai',1)
   const {h,mount}=ctx.views
   const uid=()=>crypto.randomUUID()
   const open=h('button','','独立服务')
@@ -23,7 +22,7 @@ export async function activate(ctx){
     }
     return b
   }
-  const tasks=h('section')
+  const tasks=h('section'),chat=h('section')
   ctx.tasks.subscribe(snapshot=>{
     tasks.replaceChildren(...snapshot.active.map(t=>run('stop-'+t.id,'停止 '+t.name,()=>ctx.tasks.control(t,'stop'))))
   })
@@ -36,7 +35,8 @@ export async function activate(ctx){
       const run={id:uid(),macroId,revision:saved.revision,debug:true}
       await macro.call('run',run)
     }
-  }),tasks,h('h3','','本机模拟模型'),base,model,question,run('ask','发送',async()=>{
+  }),tasks,chat,status,run('alternative-close','关闭',()=>dialog.close()))
+  const send=ai=>run('ask','发送',async()=>{
     const profile={base:base.value,model:model.value}
     if(!/^http:\/\/127\.0\.0\.1:\d+\/v1$/.test(profile.base))throw Error('仅用于本机测试')
     await ai.call('configure',{...profile,key:'',checkRunning:true})
@@ -44,10 +44,31 @@ export async function activate(ctx){
     const {ticket,preview}=await ai.call('prepare',turn)
     if(preview)throw Error('需要先核对历史记录')
     await ai.call('generate',{...turn,ticket,decision:'send'})
-  }),status,run('alternative-close','关闭',()=>dialog.close()))
-  ai.on('delta',({text})=>{status.textContent+=text})
-  ai.on('done',({error})=>{if(error)status.textContent=error})
+  })
+  // Discover the optional service on each opening. Its absence or a slow
+  // handshake must not withhold the editor or bind a later click to a new provider.
+  let generation=0
+  const listeners=[]
+  dialog.onclose=()=>{
+    generation++
+    for(const off of listeners.splice(0))off()
+    chat.replaceChildren()
+  }
   mount('titlebar',open)
   mount('dialog',dialog)
-  open.onclick=()=>dialog.showModal()
+  open.onclick=async()=>{
+    dialog.showModal()
+    const current=++generation
+    const ai=await ctx.services.discover('ai',1).catch(()=>undefined)
+    if(current!==generation||ctx.signal.aborted||!dialog.open)return
+    if(!ai||!['configure','prepare','generate'].every(ai.supports)){
+      const unavailable=h('p','','本机模型服务不可用，仍可编辑和调试宏。')
+      unavailable.dataset.role='ai-unavailable'
+      chat.replaceChildren(unavailable)
+      return
+    }
+    listeners.push(ai.on('delta',({text})=>{status.textContent+=text}),
+      ai.on('done',({error})=>{if(error)status.textContent=error}))
+    chat.replaceChildren(h('h3','','本机模拟模型'),base,model,question,send(ai))
+  }
 }

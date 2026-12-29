@@ -30,6 +30,35 @@
 
 这个示例适用于同时声明 `start` 和 `stop` 的服务。下节示例通过任务通道停止，只有 `start` 是服务方法。可选依赖继续使用 `uses` 与 `supports()`。声明方法不会扩大授权。运行时派发仍核对调用方、提供方和权限。
 
+### 核对进程实际注册的能力
+
+从宿主 `0.10.0` 起，提供方可在 `requires.capabilities` 声明 `services.registration.v1`，并在 `runtimeService.contract` 写入 `contractId`、`operations` 和按需声明的 `events`。数据结构采用[受支持的 JSON Schema 子集](../crates/service-contract/src/shape.rs)。以下为 `contract` 片段。
+
+```json
+{
+  "contractId": "example.timer/v1",
+  "requires": ["timer.use"],
+  "operations": {
+    "start": {
+      "write": true,
+      "params": {"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},
+      "result": {"type":"boolean"}
+    },
+    "preview": {"optional":true}
+  },
+  "events": {
+    "elapsed": {"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}
+  }
+}
+```
+
+- 每份结构都需给出单一 `type`。对象支持 `properties` 与 `required`，数组支持 `items`，字符串支持由标识符组成的 `enum`。未声明的业务字段可扩展。启用注册后，未知结构关键字会在清单校验时报错。省略结构表示这部分没有机器校验。
+- Node 服务随包放置 [service.mjs](../sdk/service.mjs)。在 `activate` 返回前完成 `ctx.register` 和 `ctx.on`。SDK 从进程工作目录的 `plugin.json` 计算契约摘要，另从实际处理函数取注册表。抛出 `ctx.failure('macroConflict','修订已变化')` 可保留业务错误码。`notDispatched` 由宿主保留。Rust 使用 [service_methods! 和 connect_registered](../sdk/native/mod.rs)，将编译时的清单和实际分派表传入。
+- 宿主首帧带 `registration: 1` 时，`ready` 还需报告实现主版本 `version` 和 `registration` 对象。对象包含 `api: 1`、`contractId`、`digest`、不含服务名前缀的 `methods` 以及生命周期 `hooks`。摘要计算见[公共实现](../crates/service-contract/src/lib.rs)和 `contractDigest`。`picker` 由宿主处理，不能在服务端重复注册。声明了 `resume` 或 `quiesce` 的提供方须注册相应钩子。
+- `discover` 按需等待当前进程握手。`registration` 为 `verified` 表示主版本、声明摘要、实际注册表均已核对。旧服务显示 `legacy`，只核对已声明信息。诊断中的 `declared` 表示尚未核对，`rejected` 表示注册不符。`optional: true` 允许省略处理函数，调用方若将其列为必需，只有该调用方受到影响。替换提供方后应重新发现和确认。
+- 参数不符时宿主在业务派发前拒绝。已派发写入的返回结构不符按 `writeUnknown` 处理。读操作的错误结果走 `serviceProtocol`。不符合已声明结构的事件被丢弃并计入诊断。握手无法证明行为、事件先后顺序或存储格式一致，仍需独立实现验收。
+- 宏编辑器用 `macro.open({revisionOnly:true})` 只读核对当前修订，返回 `{revision}`。不得在该分支切换编辑对象、开通触发或重新处理启动任务。普通 `open` 还需提供 `referenceVersion:2` 与宏库。历史、录制、调试、导入导出依赖见[功能分组](../packs/macro/features.js)。
+
 ## 写一个可停止的计时服务
 
 把 `plugin.json`、`server.mjs` 和 [service.mjs](../sdk/service.mjs) 放在同一个目录。将这三个文件直接打成 ZIP，再从插件中心安装并启用。只需使用 Node.js 自带模块。
@@ -171,6 +200,14 @@ async function generate(ctx, prompt, confirmSend, stopButton) {
 - `writeUnknown` 表示无法确认写入结果。按业务操作编号查询回执。仍无法核实时先备份本地编辑，再读取已保存版本。禁止自动重放写入。
 - 启动请求和已接收的后台任务有不同的寿命。后者通过运行 ID 停止。页面重载或取消一次查询不会代替任务停止命令。
 
+### 核对写入与启动
+
+[原生 SDK](../sdk/native/receipts.rs)提供 `Write::begin`、`run`、`publish` 和 `status`。同一存储入口串行核对操作 ID、业务对象、请求摘要和基准修订。先记录提交意图和暂存数据，再发布正文。重复提交同一编号被拒绝。`write-receipts.json` 保留最近 256 条、最长 30 天的详细证据。清理后用分桶的已消费编号防止复用。回执文件和正文必须一起备份。中断和清理边界见[验收说明](平台架构第二轮验收.md)。
+
+[会话](../packs/chat/conversation-writes.js)与[宏编辑器](../packs/macro/editor-state.js)均通过 `writeStatus({operationId})` 核对原操作。`committed` 返回修订及必要结果，`current:false` 时不能用旧结果覆盖当前版本。`failed` 携带 `code` 和 `error`。`unknown` 且已过期或证据损坏时保留编辑并人工核对。旧服务无持久证据时，对话仅在允许的范围内比对完整快照。共享变量等未随正文提交的状态需另行恢复。
+
+启动类写操作应另有运行 ID。[宏编辑器](../packs/macro/task-provider.js)对 `macro.run` 的不确定结果，先在同一服务队列中查询 `macro.running`，再按需向宿主查询任务终态。保留停止入口，等待尚在传递中的终态。查不到历史时提示无法确认，避免再次启动。
+
 ## 选择入口与授权
 
 `runtimeService` 的 `provides` 只声明一个服务名和正整数主版本。`runtime` 用于宿主生命周期消息。入口二选一。
@@ -204,12 +241,36 @@ async function generate(ctx, prompt, confirmSend, stopButton) {
 
 例如服务声明 `"background": true`，在 `contract` 内写入 `"initializer": "ready"` 和 `"operations": {"ready": {}}`。工作区声明 `"requiresServices": {"timer": 1}` 和 `"initializesServices": {"timer": "ready"}` 并申请操作所需权限。两边都声明宿主能力 `services.initializers.v1`。宿主最多等候 12 秒，只有指定工作区的成功回执能免去后台回调。普通消费者不会推迟启动。工作区声明的必需方法还须出现在该调用方可见的服务方法列表中。服务仍需使初始化幂等，处理回执丢失与延迟到达。
 
+### 显式声明启动条件
+
+需要等待工具发现的进程声明 `services.startup.v1` 和 `contract.startup.afterDiscovery: true`。必须使用特定工具时，在 `contract.startup.requiredTools` 按 `toolSets` 别名列出 `{plugin,server,rawName}` 数组。宿主分别核对发现状态、工具存在和授权策略。单独拥有工具权限不会让服务等待整轮发现。工具刷新期间仍可变更其他插件，旧目录的迟到结果会被丢弃。
+
+### 自动调度服务的停用和重启
+
+`runtime.idle` 只报告查询时刻的空闲情况。能自行启动任务的服务需要在检查后继续阻止新调度。声明宿主能力 `services.quiesce.v1`、`background: true` 和 `contract.quiesce: true`。Node.js 服务注册以下回调，示例中的 `scheduler` 由插件提供。
+
+```js
+ctx.on('quiesce', ({signal}) => {
+  // 同一个调度循环内检查并暂停，保留用户手动暂停的状态
+  const hold = scheduler.tryHoldIfIdle()
+  if (!hold) return false
+  signal.addEventListener('abort', () => {
+    if (!ctx.signal.aborted) hold.release({skipMissed: true})
+  }, {once: true})
+  return true
+})
+```
+
+SDK 在等待和持有期间拒绝普通方法和新任务。插件负责同步暂停自身的定时器或事件源。返回 `true` 后继续持有，直到宿主提交停用并关闭连接，或在原连接上用相同请求 ID 撤销。未能在停用检查时限内完成、其他服务拒绝及后续操作失败都要释放已取得的暂停。撤销只解除这次停用带来的暂停，跳过期间已错过的触发。进程关闭时 `ctx.signal` 会先终止。原生实现见[宏服务](../packs/macro-service/lib.rs)和[触发调度](../packs/macro-service/macros/triggers.rs)。
+
 ### 进程断线与恢复
 
 - 入队失败和宿主确认尚未派发的失败可延后重试。间隔由 2 秒递增至最多 60 秒。服务不能自行返回 `notDispatched` 来要求宿主重发。已派发但回执不明的启动操作不会在新进程上重放。
 - 支持恢复的后台服务声明 `services.resume.v1`、`background: true` 和 `contract.resume: true`。Node.js 服务注册 `ctx.on('resume', fn)`。原生服务实现 `runtime.resume`。该方法只恢复必要状态，不重做启动动作。宿主等待它成功后才接收普通调用。未声明恢复的服务在启动可能已经派发后不自动重启后台任务。
 - `services.list` 的 `online` 描述连接，`background` 描述后台状态。取值包括等候工作区 `waiting`、初始化 `starting`、已确认 `ready`、退避 `retry`、恢复中 `resuming`、失败 `failed`、需要人工处理 `manual`。旧进程的回执不能确认新进程的状态。恢复失败时先核对任务结果和日志，再决定是否重新启用。
 - 宏服务恢复时读取已保存的宏库，跳过启动宏并保持自动触发暂停。确认草稿、运行记录和触发条件后，使用宏编辑器恢复自动触发。恢复前会复核保存版本，编辑中的草稿或版本冲突会阻止恢复。
+
+单次超时只取消该请求。持续无响应时宿主暂停向该实例派发新请求。插件中心显示健康状态、待核对写入数量和限量诊断分类。先正常停用，必要时由用户确认终止该实例的进程组，回收确认后再连接。人工恢复也只走恢复钩子。诊断不会保留服务的原始标准错误内容。
 
 ### 控制消息的顺序
 
@@ -257,13 +318,13 @@ try {
 
 | 消息 | 处理方式 |
 | --- | --- |
-| 宿主握手 | 读取 `api`、`service`、`version`、`permissions` 和按声明提供的 `taskSource`、`root`、`window`。核对后发送 `{"op":"ready","api":1,"service":"timer"}` |
+| 宿主握手 | 读取 `api`、`service`、`version`、`permissions` 和按声明提供的 `taskSource`、`root`、`window`。旧协议核对后发送 `{"op":"ready","api":1,"service":"timer"}`。请求 `registration: 1` 时按[注册协议](#核对进程实际注册的能力)补充版本和注册表 |
 | 调用 | 读取 `id`、`method`（如 `timer.start`）、`params` 和可选 `owner`。回复 `{"id":1,"value":...}` 或 `{"id":1,"error":{"code":"service","detail":"..."}}`。无返回数据时显式发送 `value: null`。缺失结果不能确认写入成功，`notDispatched` 仅由宿主判定 |
 | 服务事件 | 发送 `{"event":"timer.elapsed","data":...}`。事件名以服务名及点号开头 |
 | 原生任务 | 发送 `{"op":"task","start":true,"id":"…","name":"倒计时","kind":"服务任务","state":"running","canStop":true}`。之后按同一 ID 上报阶段或终态，省略 `start`。宿主按声明绑定来源和连接 |
 | 控制与取消 | `{"control":"stop","run":"…"}` 针对一次运行。`{"cancel":1}` 针对调用 ID。两者分开处理 |
 | 宿主代理 | 服务通过 `op` 和连接内唯一的 `rpc` 请求平台能力。宿主返回相同 `rpc` 与 `result` 或 `error`。`rpc` 和方法请求的 `id` 分开管理 |
-| 生命周期 | 处理 `runtime.background`、声明支持时的 `runtime.resume`、`runtime.hide`、`runtime.idle`、`runtime.owner` 请求。收到 `{"shutdown":true}` 或输入流关闭后释放资源并退出 |
+| 生命周期 | 处理 `runtime.background`、声明支持时的 `runtime.resume`、`runtime.hide`、`runtime.idle`、声明支持时的 `runtime.quiesce` 和 `runtime.owner` 请求。收到 `{"shutdown":true}` 或输入流关闭后释放资源并退出 |
 
 0.9.6 的新服务使用通用的 `skill` 请求。旧版已安装服务的 `expand` 请求与 `model.environment` 授权仅用于延续旧协议。新服务在清单显式列出需要的变量，宿主目前接受 `RMT_AI_BASE_URL`、`RMT_AI_MODEL` 和 `RMT_AI_API_KEY` 的非空子集。
 

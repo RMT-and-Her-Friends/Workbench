@@ -9,6 +9,7 @@ mod recipient;
 mod records;
 use base64::prelude::*;
 use records::read_chat;
+pub(crate) use records::{CONFLICT, Edit};
 use rmt_runtime::storage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

@@ -23,3 +23,35 @@ export function migrateWorkspaceStorage(db,id,{keys=[],prefixes=[]}){
   }
   db.setItem(marker,'1')
 }
+
+// Frontend and service discovery may already be useful during a cold scan.
+// Tool consumers only receive completed catalogs, including an empty result.
+export function toolCatalog(events,current){
+  function ready(detail){return detail&&detail.toolsReady!==false}
+  function watch(handler,signal){
+    const listener=({detail})=>{if(ready(detail))handler(detail)}
+    events.addEventListener('catalog',listener,{signal})
+    return ()=>events.removeEventListener('catalog',listener)
+  }
+  return {
+    subscribe(fn,signal){
+      watch(fn,signal)
+      const detail=current()
+      if(ready(detail))return detail
+    },
+    async read(signal){
+      signal.throwIfAborted()
+      const detail=current()
+      if(ready(detail))return detail
+      return new Promise((resolve,reject)=>{
+        const stop=watch(value=>{
+          stop()
+          signal.removeEventListener('abort',cancel)
+          resolve(value)
+        },signal)
+        const cancel=()=>{stop();reject(signal.reason)}
+        signal.addEventListener('abort',cancel,{once:true})
+      })
+    }
+  }
+}

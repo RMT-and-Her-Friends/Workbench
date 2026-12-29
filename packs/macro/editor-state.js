@@ -23,7 +23,14 @@ export function editorState({request,uuid,library,onChange,onSaved,report,getBin
     try{status=await request('macro.writeStatus',{operationId})}
     catch{return}
     if(status?.state==='failed')throw failure(status.error,status.code)
-    if(status?.state==='committed')return status.value
+    if(status?.state==='committed'){
+      if(status.current===false||status.value?.requiresReload||
+        status.baseRevision!==undefined&&status.baseRevision!==revision||
+        status.method&&status.method!==pending.method||status.object&&status.object!=='library'||
+        status.revision!==undefined&&status.revision!==status.value?.revision)
+        throw failure(conflict,'committedElsewhere')
+      return status.value
+    }
   }
   async function send(method,params,operationId){
     try{
@@ -31,7 +38,7 @@ export function editorState({request,uuid,library,onChange,onSaved,report,getBin
       return await request(method,{...params,...(ids?.length?{created:ids}:{}),operationId,referenceVersion:2})
     }
     catch(e){
-      if(e.code!=='writeUnknown')throw e
+      if(!['writeUnknown','operationUsed'].includes(e.code))throw e
       return receipt(operationId)
     }
   }
@@ -39,7 +46,7 @@ export function editorState({request,uuid,library,onChange,onSaved,report,getBin
     if(blocked===external){
       // An operator can restore the exact base on disk and retry. Never
       // substitute a competing revision under the current editor objects.
-      if((await request('macro.versions')).revision!==revision)throw failure(blocked)
+      if((await request('macro.open',{revisionOnly:true})).revision!==revision)throw failure(blocked)
       blocked=error=''
     }
     while(first||!clean()){
@@ -48,10 +55,10 @@ export function editorState({request,uuid,library,onChange,onSaved,report,getBin
       if(pending)response=receipt(pending.operationId)
       else{
         const operationId=uuid()
-        pending={operationId,target:version,apply:first?.apply}
+        pending={operationId,target:version,apply:first?.apply,method:first?.method??'macro.put'}
         const params=first?.params??(dirty?{updates:[...dirty]}:{library:library()})
         dirty=new Set()
-        response=send(first?.method??'macro.put',{revision,...params},operationId)
+        response=send(pending.method,{revision,...params},operationId)
         first=null
       }
       let result
@@ -61,8 +68,8 @@ export function editorState({request,uuid,library,onChange,onSaved,report,getBin
         // save must also include edits made while the failed write ran.
         if(!pending.apply)dirty=null
         pending=null
-        if(e.code==='macroConflict'){
-          blocked=external
+        if(['macroConflict','committedElsewhere','operationMismatch'].includes(e.code)){
+          blocked=e.code==='macroConflict'?external:conflict
           clearTimeout(timer)
         }
         throw e

@@ -1,13 +1,16 @@
 //! Local Agent Plugins 1.1.0. Discovery never executes a plugin.
+#[cfg(test)]
 mod compat;
+mod directory;
 pub(crate) mod frontend;
 pub(crate) mod install;
-mod runtime;
-mod service;
+pub(crate) mod service;
+pub(crate) use directory::{Directory, Publication, Publisher};
 mod skill;
 pub(crate) mod stdio;
 
-pub(crate) use compat::host_info;
+pub(crate) use rmt_workbench::platform::host_info;
+use rmt_workbench::platform::{Assessment, Environment, Node};
 use rmt_workbench::storage;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -126,11 +129,13 @@ impl Change {
     }
 }
 
+#[derive(Clone)]
 pub struct Catalog {
     pub plugins: Vec<Plugin>,
     pub dir: PathBuf,
     pub warnings: Vec<String>,
 }
+#[derive(Clone)]
 pub struct Plugin {
     pub name: String,
     pub enabled: bool,
@@ -148,8 +153,7 @@ pub struct Plugin {
     description: String,
     version: String,
     requires: Option<Map<String, Value>>,
-    node: Option<runtime::Node>,
-    compatibility_error: Option<String>,
+    assessment: Assessment,
     pub stamp: String,
     pub(crate) frontend: Option<Value>,
     pub(crate) runtime: Option<Value>,
@@ -299,7 +303,7 @@ pub(crate) fn validate_runtime_entry(
 ) -> Result<(), String> {
     let p = Plugin::discover_named(root.to_path_buf(), false, home, Some(name))?;
     if p.runtime.is_none()
-        || p.compatibility_error.is_some()
+        || p.assessment.problem.is_some()
         || p.stamp != stamp
         || !p.trusted(prefs(home)?.get(name))
     {
@@ -385,7 +389,12 @@ fn error_hints(settings: &Value, warnings: &mut Vec<String>) -> BTreeMap<String,
 
 impl Plugin {
     pub(crate) fn runtime_node(&self) -> Option<PathBuf> {
-        self.node.as_ref().filter(|n| n.ready())?.path.clone()
+        self.assessment
+            .node
+            .as_ref()
+            .filter(|n| n.ready())?
+            .path
+            .clone()
     }
     fn trusted(&self, setting: Option<&String>) -> bool {
         if self.bundled && !self.managed {
@@ -460,18 +469,21 @@ impl Plugin {
                 return Err("服务入口缺失".into());
             }
         }
-        let frontend =
-            frontend::read_module(&root, settings, bundled, &mut stamp, expected.is_some())?;
         let requires = settings.get("requires");
-        let node = requires
-            .and_then(|r| r.get("runtime"))
-            .and_then(runtime::Node::detect);
+        let mut assessment = Environment::default().assess(requires.unwrap_or(&json!({})));
+        assessment.problem = integrity.or(assessment.problem);
+        let mut frontend =
+            frontend::read_module(&root, settings, bundled, &mut stamp, expected.is_some())?;
+        if let Some(module) = &mut frontend {
+            module["platform"] = json!(assessment.platform);
+        }
         let mut launches = vec![];
         if config.exists() {
             match read(&config) {
                 Ok(raw) => {
                     stamp.update(Sha256::digest(&raw));
-                    launches = stdio::parse(&raw, &root, &data, node.as_ref(), &mut warnings);
+                    launches =
+                        stdio::parse(&raw, &root, &data, assessment.node.as_ref(), &mut warnings);
                 }
                 Err(e) => warnings.push(format!("mcp.json 读取失败。{e}")),
             }
@@ -548,9 +560,7 @@ impl Plugin {
             display_name,
             version: field("version"),
             requires: requires.and_then(Value::as_object).cloned(),
-            node,
-            compatibility_error: integrity
-                .or_else(|| requires.and_then(|value| compat::check(value).err())),
+            assessment,
             description: field("description"),
             enabled: false,
             bundled,
@@ -602,7 +612,7 @@ impl Plugin {
     }
 
     pub(crate) fn services_ready(&self) -> bool {
-        self.enabled && self.node.as_ref().is_none_or(runtime::Node::ready)
+        self.enabled && self.assessment.ready().is_ok()
     }
 
     // Only a declared tool block can name a service. Never infer a service
@@ -610,7 +620,7 @@ impl Plugin {
     pub(crate) fn view_tool(&self, id: &str, index: usize) -> Option<(String, &str)> {
         if !self.services_ready()
             || self.bundled
-            || self.compatibility_error.is_some()
+            || self.assessment.problem.is_some()
             || !crate::domain::valid_tool_id(id)
             || !id.as_bytes()[0].is_ascii_alphabetic()
             || matches!(id, "constructor" | "prototype")
@@ -648,23 +658,23 @@ impl Plugin {
     pub(crate) fn package_view(&self) -> Value {
         json!({"name":self.name,"displayName":self.display_name,"version":self.version,"frontend":self.frontend.is_some(),"runtimeService":self.runtime,
             "description":self.description,"requires":self.requires,
-              "runtime":self.node.as_ref().map(runtime::Node::view),"warnings":self.warnings,
-            "compatible":self.compatibility_error.is_none(),"compatibilityError":self.compatibility_error,
+              "platform":self.assessment.view(),"runtime":self.assessment.node.as_ref().map(Node::view),"warnings":self.warnings,
+            "compatible":self.assessment.problem.is_none(),"compatibilityError":self.assessment.problem,
             "path":self.root,"enabled":self.enabled,"bundled":self.bundled,"stamp":self.stamp})
     }
     pub fn view(&self) -> Value {
         let mut warnings = self.warnings.clone();
         if self.enabled
-            && let Some(node) = self.node.as_ref().filter(|n| !n.ready())
+            && let Some(node) = self.assessment.node.as_ref().filter(|n| !n.ready())
         {
             warnings.push(node.warning());
         }
         json!({"name":self.name,"displayName":self.display_name,"version":self.version,"frontend":self.frontend.is_some(),"runtimeService":self.runtime,
             "activation":self.frontend.as_ref().filter(|_| self.enabled).map(frontend::activation),
             "editors":self.enabled.then_some(&self.editors),"views":self.enabled.then_some(&self.views),
-            "compatible":self.compatibility_error.is_none(),"requires":self.requires,
-            "runtime":self.node.as_ref().map(runtime::Node::view),
-            "compatibilityError":self.compatibility_error,
+            "compatible":self.assessment.problem.is_none(),"requires":self.requires,
+            "platform":self.assessment.view(),"runtime":self.assessment.node.as_ref().map(Node::view),
+            "compatibilityError":self.assessment.problem,
             "description":self.description,"path":self.root,"enabled":self.enabled,"bundled":self.bundled,
             "stamp":self.stamp,"warnings":warnings,
             "servers":self.launches.iter().map(|(id,_)|id).collect::<Vec<_>>(),
@@ -705,8 +715,7 @@ impl Catalog {
                     "services":plugin.launches.len(),"skills":plugin.skills.len()}),
                 );
             }
-            let warnings =
-                plugin.warnings.len() + usize::from(plugin.compatibility_error.is_some());
+            let warnings = plugin.warnings.len() + usize::from(plugin.assessment.problem.is_some());
             if warnings > 0 {
                 record(
                     "plugin",
@@ -800,7 +809,7 @@ impl Catalog {
                         return Err(STALE.into());
                     }
                     if c.enabled
-                        && let Some(error) = &plugin.compatibility_error
+                        && let Some(error) = &plugin.assessment.problem
                     {
                         return Err(error.clone());
                     }
@@ -810,10 +819,10 @@ impl Catalog {
                 }
                 // Keep the trust record intact across host upgrades and downgrades.
                 // Both service launch and skill lookup use this effective state.
-                plugin.enabled &= plugin.compatibility_error.is_none();
+                plugin.enabled &= plugin.assessment.problem.is_none();
                 #[cfg(unix)]
                 if plugin.enabled
-                    && let Some(node) = &mut plugin.node
+                    && let Some(node) = &mut plugin.assessment.node
                 {
                     node.probe_enabled(&home, bundled);
                 }
@@ -877,16 +886,6 @@ impl Catalog {
             .ok_or("该技能未启用或不允许手动调用。")?
             .instructions()
     }
-}
-
-pub(crate) fn online_requirements(requires: &Value) -> Result<(), String> {
-    compat::check(requires)?;
-    if let Some(node) = runtime::Node::detect(&requires["runtime"])
-        && !node.ready()
-    {
-        return Err(node.warning());
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1082,9 +1081,9 @@ mod tests {
         plugin.bundled = true;
         assert!(plugin.view_tool("Start_1", 0).is_none());
         plugin.bundled = false;
-        plugin.compatibility_error = Some("unsupported".into());
+        plugin.assessment.problem = Some("unsupported".into());
         assert!(plugin.view_tool("Start_1", 0).is_none());
-        plugin.compatibility_error = None;
+        plugin.assessment.problem = None;
         plugin
             .macro_tools
             .insert("probe/read".into(), json!({"macro":true,"macroOnly":true}));

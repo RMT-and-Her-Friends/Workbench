@@ -1,9 +1,10 @@
+import {buildWorkspace} from './independent-ui.mjs'
 import {packageUI} from '../tools/stage-plugins.mjs'
 // Use a one-off development signing identity, never a user's installation.
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
 import {generateKeyPairSync} from 'node:crypto'
-import {mkdir,copyFile,cp,readFile,writeFile,mkdtemp} from 'node:fs/promises'
+import {mkdir,copyFile,cp,readFile,writeFile,mkdtemp,rm} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import {launch,root} from './windows.mjs'
@@ -14,7 +15,8 @@ const executable=path.join(bin,'rmt-workbench.exe')
 const src=path.dirname(process.env.RMT_WORKBENCH_EXE||path.join(root,'target/debug/rmt-workbench.exe'))
 await mkdir(path.join(bin,'plugins'),{recursive:true})
 for(const f of ['rmt-workbench.exe','vcruntime140.dll','vcruntime140_1.dll'])await copyFile(path.join(src,f),path.join(bin,f))
-for(const f of ['rmt-task-center.zip','rmt-island.zip','rmt-chat.zip','rmt-macro.zip'])await copyFile(path.join(src,'plugins',f),path.join(bin,'plugins',f))
+for(const f of ['rmt-task-center.zip','rmt-island.zip'])await copyFile(path.join(src,'plugins',f),path.join(bin,'plugins',f))
+for(const id of ['macro','chat'])await copyFile(buildWorkspace(dir,id),path.join(bin,'plugins','rmt-'+id+'.zip'))
 for(const name of ['rmt-ai-service','rmt-macro-service','rmt-basic'])
   await cp(path.join(src,'plugins',name),path.join(bin,'plugins',name),{recursive:true})
 const sign=(...args)=>execFileSync(process.execPath,['tools/sign-release.mjs',...args],{cwd:root,windowsHide:true})
@@ -53,7 +55,7 @@ try{
   await editor.eval("document.querySelector('[data-role=macro-run]').click();true")
   await editor.wait("document.querySelector('[data-role=macro-status]').dataset.state==='success'")
   await ui("document.querySelector('.workspace-tabs button').click();true")
-  console.log('PASS unmodified chat and macro workspaces on replacement shell without default layout')
+  console.log('PASS independently compiled chat and macro workspaces on replacement shell without default layout')
   await app.main.wait("!!document.querySelector('[data-task-center]')")
   await ui("document.querySelector('[data-task-center]').click();true")
   await app.main.wait("!!document.querySelector('.task-center[open] [data-role=island-settings]')")
@@ -70,4 +72,10 @@ try{
   app=await launch({home,port,executable})
   assert.ok(await ui("!!document.querySelector('[data-task-center]')"))
   console.log('PASS SDK-only compact shell mounts task center and island, then restores default shell')
-}finally{await app?.close()}
+}finally{
+  try{await app?.close()}finally{
+    assert.equal(path.dirname(dir),path.resolve(os.tmpdir()))
+    assert.ok(path.basename(dir).startsWith('replacement-'))
+    await rm(dir,{recursive:true,force:true,maxRetries:10,retryDelay:300})
+  }
+}

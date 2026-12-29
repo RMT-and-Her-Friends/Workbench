@@ -71,6 +71,7 @@ try{
   assert.equal(await ui('document.querySelector("[data-role=composer]").getClientRects().length'),1)
   assert.equal(await ui('document.querySelector("main").scrollHeight>document.querySelector("main").clientHeight'),false)
   await snapshot('home')
+  await wait('!'+el(role('composer'))+'.disabled')
   await fill('composer','暂存，不能误发送')
   await click('right-sidebar-toggle')
   await wait('document.activeElement.matches("[data-role=chat-tools-tab]")')
@@ -105,7 +106,9 @@ try{
       }
     })
     window.transferTest={runs,provider,states:[]}
-    transferTest.off=taskService.subscribe(s=>transferTest.states.push(s.revision))
+    // Repainting a provider's controls can deliver the same immutable host
+    // snapshot. A different snapshot must always carry a newer revision.
+    transferTest.off=taskService.subscribe(s=>transferTest.states.push(s))
     runs.forEach(provider.update)
     return true
   })`)
@@ -125,7 +128,12 @@ try{
     transferTest.provider.finish(transferTest.runs[1],{state:'success'});true`)
   await click('macro-tasks')
   await wait('document.querySelectorAll(".task-history [data-state=success]").length===2')
-  assert.equal(await ui('transferTest.off();transferTest.states.every((v,i,a)=>!i||v>a[i-1])'),true)
+  const revisions=await ui(`(()=>{
+    transferTest.off()
+    const distinct=transferTest.states.filter((s,i,a)=>s!==a[i-1])
+    return distinct.map(s=>s.revision)
+  })()`)
+  assert.ok(revisions.length>=4&&revisions.every((v,i,a)=>!i||v>a[i-1]),JSON.stringify(revisions))
   await click('task-close')
   console.log('PASS independent third provider, scoped stop, natural completion and resubscription')
 
@@ -202,15 +210,33 @@ try{
   }
   await click('task-stop-all')
   await wait('!!document.querySelector(".task-history [data-state=stopped]")')
-  const pos=await ui('(()=>{const b='+el(active+' '+role('task-chat'))+';b.scrollIntoView({block:"center"});const r=b.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()')
-  for(const type of ['mousePressed','mouseReleased'])
-    await app.main.send('Input.dispatchMouseEvent',{...pos,type,button:'left',clickCount:1})
-  await wait('!document.querySelector("iframe[title=rmt-chat]").hidden')
-  page=chat
-  await wait('document.activeElement.matches(".permission")')
+  // Exercise both orders of the handoff. Keep the chat frame inert until the
+  // approval target has rendered, then repeat through ordinary shell navigation.
+  const chatFrame=el('iframe[title=rmt-chat]')
+  async function revealApproval(){
+    const pos=await ui('(()=>{const b='+el(active+' '+role('task-chat'))+';b.scrollIntoView({block:"center"});const r=b.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()')
+    for(const type of ['mousePressed','mouseReleased'])
+      await app.main.send('Input.dispatchMouseEvent',{...pos,type,button:'left',clickCount:1})
+    await wait('!'+chatFrame+'.hidden && !document.querySelector("#macro-tasks[open]")')
+    page=chat
+  }
+  await ui(chatFrame+'.inert=true')
+  await revealApproval()
+  await wait('!!document.querySelector(".permission[tabindex]")')
+  await ui('new Promise(resolve=>requestAnimationFrame(()=>resolve(true)))')
+  assert.equal(await ui('document.hasFocus()'),false)
+  await app.main.eval(chatFrame+'.inert=false;'+chatFrame+'.focus();true')
+  const focused='document.hasFocus() && document.activeElement.matches(".permission")'
+  await wait(focused)
+  await app.main.workspace('rmt-macro')
+  page=app.main
+  await click('macro-tasks')
+  await wait(el(active)+'.dataset.state==="approval"')
+  await revealApproval()
+  await wait(focused)
   assert.equal(await ui('document.querySelector(".permission").getClientRects().length'),1)
   assert.equal(count,1)
-  console.log('PASS mixed tasks, macro stop scope and approval jump')
+  console.log('PASS mixed tasks, macro stop scope and approval focus with delayed and normal activation')
 
   await click('deny-tool')
   page=app.main

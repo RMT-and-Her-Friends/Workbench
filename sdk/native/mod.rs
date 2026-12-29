@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 mod cancellation;
+pub mod receipts;
 pub use cancellation::listen_cancellable;
 pub mod host;
 pub mod mcp;
@@ -126,13 +127,38 @@ pub struct ServiceContext {
     pub window: Option<String>,
 }
 
-fn handshake(name: &str, version: u64, needs_root: bool) -> Result<ServiceContext, String> {
+/// The same declaration generates the registration and the parser used by
+/// an exhaustive match in the provider. No second list of claimed handlers.
+#[macro_export]
+macro_rules! service_methods {
+    ($vis:vis enum $ty:ident ($name:literal) { $( $(#[$attr:meta])* $variant:ident => $op:literal ),+ $(,)? }) => {
+        $vis enum $ty { $( $(#[$attr])* $variant ),+ }
+        impl $ty {
+            $vis const METHODS: &'static [&'static str]=&[$( $(#[$attr])* $op ),+];
+            $vis fn parse(method:&str) -> Option<Self> {
+                match method {
+                    $( $(#[$attr])* concat!($name,".",$op)=>Some(Self::$variant), )+
+                    _=>None
+                }
+            }
+        }
+    };
+}
+
+fn handshake(
+    name: &str,
+    version: u64,
+    needs_root: bool,
+    registration: Option<Value>,
+) -> Result<ServiceContext, String> {
     if std::env::args().nth(1).as_deref() != Some("--serve") {
         return Err("请通过工作台启动服务".into());
     }
     let Some(msg) = read(&mut io::stdin().lock()) else {
         return Err("握手失败".into());
     };
+    let ping = msg["ping"] == true;
+    let requested = msg["registration"] == 1;
     let ctx: ServiceContext = serde_json::from_value(msg).map_err(|_| "服务握手无效")?;
     if ctx.api != 1 || ctx.service != name || ctx.version != version {
         return Err("服务版本不匹配".into());
@@ -141,7 +167,15 @@ fn handshake(name: &str, version: u64, needs_root: bool) -> Result<ServiceContex
         return Err("服务需要声明 data.root".into());
     }
     let _ = domain::SESSION.set(ctx.window.clone());
-    if !emit(json!({"op":"ready","api":1,"service":name})) {
+    let mut ready = json!({"op":"ready","api":1,"service":name});
+    if requested {
+        ready["version"] = json!(version);
+        ready["registration"] = registration.ok_or("服务尚未声明注册表。")?;
+    }
+    if ping {
+        ready["ping"] = json!(true);
+    }
+    if !emit(ready) {
         return Err("平台已断开".into());
     }
     Ok(ctx)
@@ -149,14 +183,32 @@ fn handshake(name: &str, version: u64, needs_root: bool) -> Result<ServiceContex
 
 /// Services without data.root or window.session can still serve requests.
 pub fn connect_service(name: &str, version: u64) -> Result<ServiceContext, String> {
-    handshake(name, version, false)
+    handshake(name, version, false, None)
 }
 
 /// Convenience entry for v1 services which require persistent workbench data.
 pub fn connect(name: &str) -> Result<std::path::PathBuf, String> {
-    handshake(name, 1, true)?
+    handshake(name, 1, true, None)?
         .root
         .ok_or("未提供数据目录".into())
+}
+
+/// Read the provider's compiled contract, independently of the installed
+/// manifest inspected by the host. Transport negotiation stays on API 1.
+pub fn connect_registered(
+    name: &str,
+    version: u64,
+    manifest: &str,
+    methods: &[&str],
+    hooks: &[&str],
+) -> Result<ServiceContext, String> {
+    let doc: Value = serde_json::from_str(manifest).map_err(|_| "内置服务清单无效。")?;
+    let spec = &doc["extensions"]["local.rmt.workbench"]["runtimeService"];
+    if spec["provides"][name] != version {
+        return Err("内置服务版本不符。".into());
+    }
+    let registration = rmt_service_contract::registration(&spec["contract"], methods, hooks)?;
+    handshake(name, version, false, Some(registration))
 }
 
 pub fn listen(dispatch: impl FnMut(Value) + Send + 'static) {
@@ -184,6 +236,14 @@ fn listen_frames(mut dispatch: impl FnMut(Value) + Send + 'static) {
         while let Some(v) = read(&mut input) {
             if v["shutdown"] == true {
                 break;
+            }
+            if v["method"] == "runtime.ping"
+                && let Some(id) = v["id"].as_u64()
+            {
+                if !emit(json!({"id":id,"value":true})) {
+                    break;
+                }
+                continue;
             }
             if let Some(id) = v["rpc"].as_u64() {
                 if let Some(tx) = PENDING.lock().unwrap().get(&id) {

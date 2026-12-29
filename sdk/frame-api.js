@@ -5,7 +5,7 @@ export class Failure extends Error {
 export const runtimeEvents=new EventTarget()
 let send,client,manifest,current
 export function publishCatalog(detail){
-  if(!detail||current&&current.catalogRevision>=detail.catalogRevision)return
+  if(!detail||detail.toolsReady===false||current&&current.catalogRevision>=detail.catalogRevision)return
   current=detail
   runtimeEvents.dispatchEvent(new CustomEvent('catalog',{detail}))
 }

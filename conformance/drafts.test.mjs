@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {randomUUID as uuid} from 'node:crypto'
 import {draftBook} from '../packs/chat/drafts.js'
-import {finishWrites} from '../packs/chat/drafts.js'
+import {finishWrites} from '../packs/chat/conversation-writes.js'
 
 function profile() {
   const data = new Map(), warnings = []
@@ -88,4 +88,51 @@ test('exit flushes the last keystroke and remains blocked while changes only exi
   book.edit(second,'最后一次输入')
   assert.equal(await close(),true)
   assert.deepEqual(load().list(),[second])
+})
+
+test('drafts leave the frame on first input, coalesce only outstanding writes and drain the last edit', async()=>{
+  const {load,storage,data,warnings}=profile()
+  const store=storage.setItem, deleteItem=storage.removeItem
+  const calls=[]
+  storage.setItem=(key,value)=>new Promise((resolve,reject)=>calls.push({
+    value:JSON.parse(value).text,ok:()=>{store(key,value);resolve()},reject}))
+  storage.removeItem=key=>new Promise(resolve=>calls.push({value:null,ok:()=>{deleteItem(key);resolve()}}))
+  const book=load(), first=book.open(), second=book.open()
+  book.edit(first,'one')
+  assert.equal(calls[0].value,'one')
+  for(let i=0;i<200;i++)book.edit(first,'next'+i)
+  book.edit(first,'latest')
+  book.edit(second,'unrelated')
+  assert.equal(calls.length,2)
+  assert.ok(!book.saved())
+  book.edit(second,'')
+  let done=false
+  const flush=finishWrites({flushDrafts:book.flush,writes:new Map(),unsaved:new Set(),save:assert.fail}).then(ok=>done=ok)
+  calls[0].ok()
+  calls[1].ok()
+  await Promise.resolve()
+  assert.deepEqual(calls.map(c=>c.value),['one','unrelated','latest',null])
+  assert.equal(done,false)
+  calls[3].ok()
+  calls[2].ok()
+  assert.ok(await flush)
+  assert.equal(data.size,1)
+  assert.ok(book.saved())
+  assert.equal(load().list()[0].text,'latest')
+  assert.deepEqual(warnings,[])
+})
+
+test('a rejected async draft remains unsaved until an explicit flush succeeds',async()=>{
+  const {load,storage,warnings}=profile()
+  const real=storage.setItem
+  const book=load(), draft=book.open()
+  storage.setItem=()=>Promise.reject(Error('full'))
+  book.edit(draft,'保留原文')
+  assert.equal(await book.flush(),false)
+  assert.equal(await finishWrites({flushDrafts:book.flush,writes:new Map(),unsaved:new Set(),save:assert.fail}),false)
+  assert.equal(warnings.length,1)
+  assert.ok(!book.saved())
+  storage.setItem=real
+  assert.equal(await book.flush(),true)
+  assert.equal(load().list()[0].text,'保留原文')
 })

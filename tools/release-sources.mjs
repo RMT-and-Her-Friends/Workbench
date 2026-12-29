@@ -4,7 +4,7 @@ import {createHash} from 'node:crypto'
 import {existsSync,lstatSync,readFileSync,readdirSync} from 'node:fs'
 import path from 'node:path'
 import {fileURLToPath} from 'node:url'
-import {workspaceAssets} from './workspace-assets.mjs'
+import {uiModules,workspaceAssets} from './workspace-assets.mjs'
 
 const root=fileURLToPath(new URL('../',import.meta.url))
 const read=file=>readFileSync(path.join(root,file),'utf8').replaceAll('\r\n','\n')
@@ -20,13 +20,27 @@ const files=(folder,filter)=>{
   }
   return entries
 }
-function fingerprint(entries){
+export function fingerprint(entries){
   const hash=createHash('sha256')
   for(const file of [...entries.keys()].sort()){
     const text=entries.get(file)??read(file)
     hash.update(JSON.stringify([file,text])).update('\n')
   }
   return hash.digest('hex')
+}
+
+function hostInputs(){
+  const manifest='packs/host-inputs.json',rules=json(manifest)
+  const packages={storage:Object.keys(json('packs/frontend.json')),capabilities:json('packs/services.json')}
+  const inputs=[manifest]
+  for(const [kind,paths] of Object.entries(rules)){
+    for(const [owner,file] of Object.entries(paths)){
+      if(!packages[kind]?.includes(owner)||!/^packs\/[-\w]+\/[-\w]+\.json$/.test(file))
+        throw Error('无效的宿主输入 '+owner+' '+file)
+      inputs.push(file)
+    }
+  }
+  return inputs
 }
 
 function cargoPackages(){
@@ -52,14 +66,37 @@ function cargoPackages(){
       for(const match of section.matchAll(/^(rmt-[\w-]+)(?:\.workspace)?\s*=/gm))deps.push(match[1])
     }
     const sources=name===host?['build.rs',...files('src',/\.(?:rs|js|html|css|json)$/),...files('sdk',/\.js$/),
-      'packs/frontend.json','packs/services.json','packs/bundled.json']:files(dir,/\.rs$|^macro\.json$/)
+      'packs/frontend.json','packs/services.json','packs/bundled.json',...hostInputs()]:files(dir,/\.rs$|^macro\.json$/)
     if(name==='rmt-tool-contract')sources.push('packs/bundled.json')
     packages.set(name,{name,version,sources:[file,...sources],deps})
   }
   return packages
 }
 
-export function releaseSources(){
+function uiPackage(name,base){
+  const dir='packs/'+(name==='rmt-workbench-ui'?'workbench':name.replace(/^rmt-/,''))
+  const manifest=json(dir+'/plugin.json')
+  if(manifest.name!==name)throw Error(dir+'/plugin.json 的包名不匹配')
+  const {workbench,frontend}=manifest.extensions['local.rmt.workbench']
+  const modules=uiModules({workbench,frontend})
+  const generated=workspaceAssets(path.join(root,dir),workbench??frontend)
+  const entries=new Map()
+  for(const file of [...base,...modules]){
+    if(!/^(?:[-\w]+\/)*[-\w]+\.[\w]+$/.test(file))throw Error('无效模块 '+file)
+    const key=dir+'/'+file
+    if(!generated.has(file)&&!lstatSync(path.join(root,key)).isFile())throw Error('缺少模块 '+key)
+    entries.set(key,generated.get(file)?.toString('utf8').replaceAll('\r\n','\n')??null)
+  }
+  return {version:manifest.version,entries,bundled:name!=='plugin-studio'}
+}
+
+export function sourceInventory({only}={}){
+  const ui={...json('packs/frontend.json'),
+    'plugin-studio':['plugin.json','main.js','layout.html','style.css','StudioPackages.cs']}
+  // A standalone workspace can be built with neither the desktop sources
+  // nor a checkout of the default shell or any other installed provider.
+  if(only&&Object.hasOwn(ui,only))return new Map([[only,uiPackage(only,ui[only])]])
+
   const cargo=cargoPackages(),result=new Map()
   const native=name=>{
     const found=new Set([name]),entries=new Map()
@@ -73,7 +110,7 @@ export function releaseSources(){
   }
   function add(name,version,entries,bundled){
     if(!name||!version||result.has(name))throw Error('缺少或重复的交付包 '+name)
-    result.set(name,{version,sha256:fingerprint(entries),bundled})
+    result.set(name,{version,entries,bundled})
   }
   add(host,cargo.get(host).version,native(host),true)
   for(const {name,displayName} of json('packs/bundled.json')){
@@ -86,23 +123,15 @@ export function releaseSources(){
     const file='packs/'+name.slice(4)+'/plugin.json',manifest=json(file)
     if(manifest.name!==name||manifest.version!==cargo.get(name)?.version)
       throw Error(file+' 与对应 Cargo.toml 的包名或版本不一致')
-    add(name,manifest.version,native(name).set(file,null),true)
+    // Match the actual Windows release target. Alternative variants are
+    // selected at distribution time and must retain their own metadata.
+    const target={os:'windows',arch:'x64'}
+    add(name,manifest.version,native(name).set(file,null).set('distributionTarget',JSON.stringify(target)),true)
+    result.get(name).target=target
   }
-  for(const [name,base] of Object.entries({...json('packs/frontend.json'),
-    'plugin-studio':['plugin.json','main.js','layout.html','style.css','StudioPackages.cs']})){
-    const dir='packs/'+(name==='rmt-workbench-ui'?'workbench':name.replace(/^rmt-/,''))
-    const manifest=json(dir+'/plugin.json')
-    if(manifest.name!==name)throw Error(dir+'/plugin.json 的包名不匹配')
-    const {workbench,frontend}=manifest.extensions['local.rmt.workbench']
-    const generated=frontend?workspaceAssets(path.join(root,dir),frontend):new Map()
-    const entries=new Map()
-    for(const file of [...base,...((workbench??frontend).modules??[])]){
-      if(!/^(?:[-\w]+\/)*[-\w]+\.[\w]+$/.test(file))throw Error('无效模块 '+file)
-      const key=dir+'/'+file
-      if(!generated.has(file)&&!lstatSync(path.join(root,key)).isFile())throw Error('缺少模块 '+key)
-      entries.set(key,generated.get(file)?.toString('utf8')??null)
-    }
-    add(name,manifest.version,entries,name!=='plugin-studio')
+  for(const [name,base] of Object.entries(ui)){
+    const item=uiPackage(name,base)
+    add(name,item.version,item.entries,item.bundled)
   }
   const browser=json('packs/browser/plugin.json'),npm=json('packs/browser/package.json')
   if(browser.name!==npm.name||browser.version!==npm.version||
@@ -114,4 +143,9 @@ export function releaseSources(){
   const example=json('packs/examples/text-utils/plugin.json')
   add(example.name,example.version,new Map(['plugin.json','mcp.json','server.mjs'].map(f=>['packs/examples/text-utils/'+f,null])),false)
   return result
+}
+
+export function releaseSources(inventory=sourceInventory()){
+  return new Map([...inventory].map(([name,{version,entries,bundled}])=>
+    [name,{version,sha256:fingerprint(entries),bundled}]))
 }

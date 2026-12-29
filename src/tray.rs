@@ -1,7 +1,6 @@
 //! The Windows notification icon belongs to the same UI thread as the WebView.
-use crate::host::Event;
 use std::sync::OnceLock;
-use tao::{event_loop::EventLoopProxy, platform::windows::WindowExtWindows, window::Window};
+use tao::{platform::windows::WindowExtWindows, window::Window};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
@@ -15,7 +14,7 @@ const ICON_ID: u32 = 1;
 const KEY_SELECT: u32 = NIN_SELECT | NINF_KEY;
 // Tao has a single process-wide event loop. No Rust pointer crosses the window
 // procedure boundary or needs to stay borrowed during a modal menu.
-static EVENTS: OnceLock<EventLoopProxy<Event>> = OnceLock::new();
+static EVENTS: OnceLock<Box<dyn Fn(Action) + Send + Sync>> = OnceLock::new();
 
 #[derive(Debug)]
 pub enum Action {
@@ -84,7 +83,10 @@ fn unavailable(stage: &str) {
 }
 
 impl Tray {
-    pub fn install(window: &Window, proxy: EventLoopProxy<Event>) -> Option<Self> {
+    pub fn install(
+        window: &Window,
+        notify: impl Fn(Action) + Send + Sync + 'static,
+    ) -> Option<Self> {
         // Never publish a test notification to the user's Explorer. The full
         // tray integration test uses an independent Windows Sandbox session.
         #[cfg(feature = "distribution-test")]
@@ -110,7 +112,7 @@ impl Tray {
             szTip: wide(&Status::default().title()),
             ..Default::default()
         };
-        EVENTS.set(proxy).ok()?;
+        EVENTS.set(Box::new(notify)).ok()?;
         // Subclass only our own top-level window, on its owning thread.
         let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) } as usize;
         if taskbar_created == 0
@@ -204,7 +206,7 @@ unsafe extern "system" fn callback(
         return unsafe { DefSubclassProc(hwnd, msg, wp, lp) };
     };
     if let (Some(action), Some(events)) = (action, EVENTS.get()) {
-        let _ = events.send_event(Event::Tray(action));
+        events(action);
     }
     LRESULT(0)
 }

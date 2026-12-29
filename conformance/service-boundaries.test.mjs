@@ -4,7 +4,7 @@ import {checkBoundaries} from '../tools/check-service-boundaries.mjs'
 
 function workspace(){
   const packages=['workbench','macro-service','ai-service','protocol','runtime',
-    'tool-contract','tool-executor','service-sdk'].map(n=>({name:'rmt-'+n,dependencies:[]}))
+    'service-contract','tool-contract','tool-executor','service-sdk'].map(n=>({name:'rmt-'+n,dependencies:[]}))
   const link=(from,name,kind=null)=>packages.find(p=>p.name==='rmt-'+from).dependencies.push({name,kind})
   link('workbench','rmt-macro-service','dev')
   link('ai-service','rmt-runtime')

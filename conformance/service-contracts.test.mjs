@@ -86,3 +86,31 @@ test('required operations use the authorized subset before mounting and retry on
   assert.deepEqual(mounted,['client'])
   sdk.dispose()
 })
+
+test('an installed declaration is inspected before the workspace mounts',async()=>{
+  const client={name:'client',stamp:'c',frontend:true,enabled:true}
+  const provider={name:'clock',stamp:'p',enabled:true,runtimeService:{provides:{clock:1}}}
+  const list={stamp:'p',name:'clock',version:1,contractId:'clock/v1'}
+  const events=[]
+  let ctx
+  const sdk=createWorkbench({
+    load:async()=>({manifest:{permissions:[],requiresServices:{clock:1},requiredOperations:{clock:['read']}}}),
+    report:assert.fail,
+    platform:{context:()=>({}),isolate:api=>{ctx=api;events.push('mounted')},serviceCatalog:async args=>{
+      if(!args.verify){
+        events.push('catalog')
+        return [{...list,registration:'declared',operations:['read','extra']}]
+      }
+      assert.deepEqual(args.verify,{service:'clock',stamp:'p'})
+      events.push('inspected')
+      return [{...list,registration:'verified',operations:['read']}]
+    }}
+  })
+  await sdk.sync([client,provider])
+  assert.deepEqual(events,['catalog','inspected','mounted'])
+  const clock=await ctx.services.discover('clock',1)
+  assert.equal(clock.registration,'verified')
+  assert.equal(clock.contractId,'clock/v1')
+  assert.equal(clock.supports('extra'),false)
+  sdk.dispose()
+})

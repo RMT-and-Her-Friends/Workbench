@@ -1,11 +1,36 @@
 // SPDX-License-Identifier: MPL-2.0
 // Runtime Service API v1. The process owns stdout. All requests, task controls
 // and broker replies share one reader, even while a method awaits the host.
-import {randomUUID} from 'node:crypto'
+import {randomUUID,createHash} from 'node:crypto'
+import {readFileSync} from 'node:fs'
 import {createInterface} from 'node:readline'
 
 const identifier=value=>typeof value==='string'&&/^[a-zA-Z0-9_-]{1,64}$/.test(value)
 const text=(value,limit)=>Array.from(String(value)).slice(0,limit).join('')
+
+// Same projection as rmt-service-contract. Identifiers in this vocabulary
+// are ASCII and arrays are sets. Numeric-looking object keys need lexical
+// ordering even when the JS runtime enumerates them as integer indices.
+function canonical(value){
+  if(Array.isArray(value))return JSON.stringify([...value].sort())
+  if(value===null||typeof value!=='object')return JSON.stringify(value)
+  return '{'+Object.keys(value).sort().map(k=>JSON.stringify(k)+':'+canonical(value[k])).join(',')+'}'
+}
+function pick(object,keys){
+  return Object.fromEntries(keys.filter(key=>Object.hasOwn(object,key)).map(key=>[key,object[key]]))
+}
+export function contractDigest(contract){
+  const wire=pick(contract,['contractId','requires','initializer','resume','quiesce','events'])
+  wire.operations=Object.fromEntries(Object.entries(contract.operations).map(([name,rule])=>[name,
+    pick(rule,['optional','params','result','requires','write','receipt','picker','approval','runAuthority','target','itemKind'])]))
+  return createHash('sha256').update(canonical(wire)).digest('hex')
+}
+function registration(handlers,hooks){
+  const manifest=JSON.parse(readFileSync('plugin.json','utf8').replace(/^\uFEFF/,''))
+  const {contract}=manifest.extensions['local.rmt.workbench'].runtimeService
+  return {api:1,contractId:contract.contractId,digest:contractDigest(contract),
+    methods:[...handlers.keys()].sort(),hooks:[...hooks.keys()].sort()}
+}
 
 function taskProvider(source,send){
   const live=new Map()
@@ -169,7 +194,14 @@ export async function serve(name,version,activate){
   const cleanups=[]
   const input=createInterface({input:process.stdin,crlfDelay:Infinity})
   const lifetime=new AbortController()
-  let started=false
+  let started=false,reservation,frozen=false
+  const failures=new WeakMap()
+  function failure(code,detail){
+    if(!identifier(code)||code==='notDispatched')throw TypeError('服务错误代码无效')
+    const error=Error(text(detail,512))
+    failures.set(error,code)
+    return error
+  }
   function send(value){
     if(!started)throw Error('请在服务就绪后调用平台')
     if(!lifetime.signal.aborted)process.stdout.write(JSON.stringify(value)+'\n')
@@ -181,7 +213,7 @@ export async function serve(name,version,activate){
     send({event:name+'.'+topic,data})
   }
   function register(map,key,fn){
-    if(!identifier(key)||map.has(key)||typeof fn!=='function')throw Error('无效或重复的服务方法 '+key)
+    if(frozen||!identifier(key)||map.has(key)||typeof fn!=='function')throw Error('无效或重复的服务方法 '+key)
     map.set(key,fn)
   }
   async function init(hello){
@@ -189,7 +221,7 @@ export async function serve(name,version,activate){
     tasks=taskProvider(hello.taskSource,send)
     const permissions=new Set(hello.permissions)
     const dispose=await activate({
-      id:name,version,signal:lifetime.signal,root:hello.root,windowSession:hello.window,
+      id:name,version,failure,signal:lifetime.signal,root:hello.root,windowSession:hello.window,
       taskSource:hello.taskSource,permissions:Object.freeze([...permissions]),
       onDispose(fn){
         if(typeof fn!=='function')throw TypeError('需要清理函数')
@@ -197,7 +229,7 @@ export async function serve(name,version,activate){
       },
       register:(method,fn)=>register(handlers,method,fn),emit,
       on(event,fn){
-        if(!['background','resume','hide','idle','owner','emergency'].includes(event))throw Error('未知服务事件')
+        if(!['background','resume','hide','idle','quiesce','owner','emergency'].includes(event))throw Error('未知服务事件')
         register(hooks,event,fn)
       },
       log(level,message,{trace='',scope='',detail=null}={}){
@@ -205,11 +237,24 @@ export async function serve(name,version,activate){
         if(!['error','warn','info','debug'].includes(level))throw Error('未知日志级别')
         send({op:'log',level,message,trace,scope,detail,source:name})
       },
-      tasks:tasks.api,tools:platform.tools,shortcuts:platform.shortcuts
+      tasks:{...tasks.api,start(info){
+        if(reservation)throw Error('正在准备停用或重启')
+        return tasks.api.start(info)
+      }},tools:platform.tools,shortcuts:platform.shortcuts
     })
     if(typeof dispose==='function')cleanups.push(dispose)
+    const ready={op:'ready',api:1,service:name}
+    if(hello.ping===true)ready.ping=true
+    frozen=hello.registration===1
+    if(frozen)Object.assign(ready,{version,registration:registration(handlers,hooks)})
     started=true
-    send({op:'ready',api:1,service:name})
+    send(ready)
+  }
+  function release(id){
+    if(!reservation||reservation.id!==id)return
+    const {controller}=reservation
+    reservation=undefined
+    controller.abort()
   }
   async function dispatch({method,id,params,owner}){
     const controller=new AbortController()
@@ -217,9 +262,21 @@ export async function serve(name,version,activate){
     running.set(id,controller)
     try{
       let value
-      if(method==='runtime.idle'){
-        const idle=()=>running.size===1&&tasks.idle()&&platform.idle()
-        value=idle()&&(!hooks.has('idle')||await hooks.get('idle')()===true&&idle())
+      const idle=()=>running.size===1&&tasks.idle()&&platform.idle()
+      if(method==='runtime.quiesce'){
+        // The release signal lives past a successful reply until this exact
+        // reservation is cancelled, or the service lifetime ends.
+        value=false
+        if(!reservation&&idle()&&hooks.has('quiesce')){
+          reservation={id,controller:new AbortController()}
+          try{
+            value=await hooks.get('quiesce')({signal:reservation.controller.signal})===true&&!signal.aborted&&idle()
+          }finally{
+            if(!value)release(id)
+          }
+        }
+      }else if(method==='runtime.idle'){
+        value=!reservation&&idle()&&(!hooks.has('idle')||await hooks.get('idle')()===true&&idle())
       }else if(method==='runtime.resume'){
         const resume=hooks.get('resume')
         if(!resume)throw Error('未注册后台恢复方法')
@@ -227,13 +284,14 @@ export async function serve(name,version,activate){
       }else if(['runtime.background','runtime.hide','runtime.owner'].includes(method)){
         value=await hooks.get(method.slice(8))?.(params)
       }else{
+        if(reservation)throw Error('正在准备停用或重启')
         const fn=handlers.get(method.slice(name.length+1))
         if(!fn||!method.startsWith(name+'.'))throw Error('未知方法')
         value=await fn(params,{signal,owner,emit(topic,data){signal.throwIfAborted();emit(topic,data)}})
       }
       if(!signal.aborted)send({id,value:value??null})
     }catch(error){
-      if(!signal.aborted)send({id,error:{code:'service',detail:error?.message??String(error)}})
+      if(!signal.aborted)send({id,error:{code:failures.get(error)??'service',detail:error?.message??String(error)}})
     }finally{running.delete(id)}
   }
   try{
@@ -241,19 +299,21 @@ export async function serve(name,version,activate){
       const msg=JSON.parse(line)
       if(!started){await init(msg);continue}
       if(msg.shutdown===true)break
-      if(msg.cancel!=null){running.get(msg.cancel)?.abort();continue}
+      if(msg.cancel!=null){release(msg.cancel);running.get(msg.cancel)?.abort();continue}
       if(msg.rpc!=null){void platform.receive(msg);continue}
       if(msg.control!=null){void tasks.control(msg.run,msg.control);continue}
       if(msg.emergency===true){
         Promise.resolve().then(()=>hooks.get('emergency')?.()).catch(()=>console.error('急停处理失败'))
         continue
       }
-      if(!Number.isSafeInteger(msg.id)||running.has(msg.id)||typeof msg.method!=='string')throw Error('无效服务请求')
+      if(!Number.isSafeInteger(msg.id)||running.has(msg.id)||reservation?.id===msg.id||typeof msg.method!=='string')throw Error('无效服务请求')
+      if(msg.method==='runtime.ping'){send({id:msg.id,value:true});continue}
       void dispatch(msg)
     }
   }finally{
     input.close()
     lifetime.abort()
+    if(reservation)release(reservation.id)
     for(const controller of running.values())controller.abort()
     platform.close()
     for(const cleanup of cleanups.reverse()){

@@ -1,6 +1,6 @@
 import {isolate} from './isolated.js'
 import {canSubscribe,updateServiceContracts} from './service-contracts.js'
-import {migrateWorkspaceStorage,catalogOrder} from './workbench-state.js'
+import {migrateWorkspaceStorage,catalogOrder,toolCatalog} from './workbench-state.js'
 import {setUIContributions} from './contributions.js'
 import {createWorkbench} from './workbench-sdk.js'
 import {createLifecycle} from './lifecycle.js'
@@ -10,6 +10,7 @@ import {request,runtimeEvents} from './protocol.js'
 // Receipts, background updates and the initial catalog share one revision.
 const accept=catalogOrder()
 let latest,runtime
+const tools=toolCatalog(runtimeEvents,()=>latest)
 export async function changePlugin(params){
   const send=()=>request('plugins.setEnabled',params)
   try{return await (runtime?runtime.change(params,send):send())}
@@ -89,12 +90,11 @@ export function initPlugins(tasks,notify,uuid,shell){
         closeAgain(){require('workspace');window.rmtRequestClose?.()},
         catalog(fn){
           require('tools.catalog')
-          runtimeEvents.addEventListener('catalog',({detail})=>{if(available())fn(detail)},{signal})
-          return latest
+          return tools.subscribe(detail=>{if(available())fn(detail)},signal)
         },
         async tools(method,params){
           require('tools.catalog')
-          if(method==='tools.catalog')return latest
+          if(method==='tools.catalog')return tools.read(signal)
           if(method==='tools.sessionPreview')return request(method,params)
           require('tools.manage')
           if(!['plugins.refresh','tools.policy'].includes(method))throw Error('未声明工具操作')

@@ -1,5 +1,5 @@
 import {h} from '../../sdk/core.js'
-import {request} from './bridge.js'
+import {assistant} from './bridge.js'
 import {detail} from '../../sdk/workspace.js'
 import {button,dialog,stepTitle,contributions,replacementIssue} from './steps.js'
 import {automaticCaller,planReview,reviewContext} from './assist-plan.js'
@@ -55,10 +55,10 @@ export function assist({item,items,selected,targets,uuid,failure,current,commit}
   const d=dialog('宏辅助编辑 · '+item.name,h('div','mx-editor',
     h('div','mx-line',mode,to),intro,local,input,opt,peek,status,result,
     h('footer','',button('assist-close','关闭',()=>d.close()),cancel,send,apply)))
-  let config,configError,job,review,plan
+  let service,config,configError,job,review,plan
   const live=()=>d.open&&mode.isConnected
   function stop(){
-    if(job)request('ai.cancelEditMacro',{id:job}).catch(()=>{})
+    if(job)service.cancel(job).catch(()=>{})
     job=null
   }
   function busy(flag){
@@ -118,8 +118,7 @@ export function assist({item,items,selected,targets,uuid,failure,current,commit}
     result.replaceChildren()
     message('正在分析…')
     try{
-      const {base,model}=config
-      const answer=await request('ai.editMacro',{id,provider:'ai',base,model,context:review.context})
+      const answer=await service.execute({id,provider:'ai',context:review.context})
       if(!live()||job!==id)return
       if(!current())throw new Error('宏或工具已变化，请重新打开辅助编辑。')
       const proposal=planReview(review,answer,uuid,node=>replacementIssue(node,targets))
@@ -161,7 +160,9 @@ export function assist({item,items,selected,targets,uuid,failure,current,commit}
   to.textContent='正在读取模型设置…'
   refresh()
   input.focus()
-  request('ai.macroEditor').then(data=>{config=data},e=>{configError=detail(e)}).then(()=>{
+  assistant('edit').then(api=>{service=api;config=api.settings},e=>{
+    configError=(e.detail||e.message||detail(e))+' 本地引用检查仍可用。'
+  }).then(()=>{
     if(!live())return
     to.textContent=config?.model?config.model+' · '+config.base:configError||'请先在设置中选择模型。本地引用检查仍可用。'
     refresh()

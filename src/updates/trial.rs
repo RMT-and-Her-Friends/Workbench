@@ -1,0 +1,233 @@
+//! Application/profile transaction. No normal service, extension activation,
+//! profile migration or independently selected UI starts until the updater
+//! makes its final decision. A lost host can finish the same decision later.
+use super::{Interface, check_handshake, frontend, program};
+use crate::plugins::{frontend::Defaults, install::defaults::Batch};
+use base64::prelude::*;
+use rmt_protocol::Request;
+use rmt_workbench::{
+    deployment::{BAD, Job, PLAN},
+    distribution::HOST,
+    storage,
+};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+pub(crate) struct Probe {
+    pub ui: Interface,
+    pub context: std::path::PathBuf,
+    catalog: Value,
+    epoch: Option<String>,
+    phase: Phase,
+}
+#[derive(PartialEq, Debug)]
+enum Phase {
+    Opening,
+    Linked,
+    Listed,
+    Inspected,
+    Usable,
+}
+
+impl Probe {
+    pub fn usable(&self) -> bool {
+        self.phase == Phase::Usable
+    }
+    pub fn handle(&mut self, request: &Request) -> std::result::Result<Value, String> {
+        let Request {
+            epoch,
+            method,
+            params,
+            ..
+        } = request;
+        if self
+            .epoch
+            .as_ref()
+            .is_some_and(|expected| expected != epoch)
+        {
+            return Err(BAD.into());
+        }
+        match (&self.phase, method.as_str()) {
+            (Phase::Opening, "updates.handshake") => {
+                check_handshake(self.ui.page.api(), method, params)?;
+                self.epoch = Some(epoch.clone());
+                self.phase = Phase::Linked;
+                Ok(json!({"trial":true}))
+            }
+            (Phase::Linked, "tools.catalog") => {
+                interrupt("handshake", self.context.parent().ok_or(BAD)?);
+                self.phase = Phase::Listed;
+                Ok(self.catalog.clone())
+            }
+            (Phase::Listed, "updates.status") => {
+                self.phase = Phase::Inspected;
+                let recovery = ["/ui/index.html", "/ui/recovery.js"]
+                    .iter()
+                    .all(|path| rmt_workbench::shell::asset(path).is_some_and(|b| !b.is_empty()));
+                Ok(json!({"recovery":recovery,"frontend":self.ui.status()}))
+            }
+            (Phase::Inspected, "updates.usable")
+                if params["revision"] == self.catalog["revision"] =>
+            {
+                self.phase = Phase::Usable;
+                Ok(Value::Null)
+            }
+            _ => Err("试运行仅允许检查工作台和插件兼容性。".into()),
+        }
+    }
+}
+
+// The short-lived 0.9.5/6 format embeds the shell in the version marker.
+// Read it without changing either application file before the decision.
+fn embedded(root: &Path) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    let raw = storage::read(&root.join("rmt-version.json"), 24 * 1024 * 1024).map_err(|_| BAD)?;
+    let mut meta: Value = serde_json::from_slice(&raw)?;
+    if meta["version"] != HOST {
+        return Err(BAD.into());
+    }
+    let Some(value) = meta.as_object_mut().and_then(|m| m.remove("workbenchZip")) else {
+        return Ok(None);
+    };
+    let bytes = BASE64_STANDARD.decode(value.as_str().ok_or(BAD)?)?;
+    frontend::verify_default(&bytes)?;
+    Ok(Some((bytes, serde_json::to_vec(&meta)?)))
+}
+
+fn activate(job: &Job, home: &Path) -> Result<()> {
+    let bundled = job.root.join("plugins");
+    let staged = job.dir.join("stage/plugins");
+    if dunce::canonicalize(&bundled)? != bundled {
+        return Err(BAD.into());
+    }
+    if let Some((bytes, meta)) = embedded(&job.root)? {
+        storage::write(&bundled.join("rmt-workbench-ui.zip"), &bytes).map_err(|_| BAD)?;
+        storage::write(&job.root.join("rmt-version.json"), &meta).map_err(|_| BAD)?;
+    }
+    let expected =
+        String::from_utf8(storage::read(&job.dir.join("managed"), 64).map_err(|_| BAD)?)?;
+    let defaults = Defaults::new(&bundled, Some(&staged));
+    let pending = Batch::pending(home, &bundled)?;
+    if pending.is_none() && Batch::completed(home, &bundled, &expected)? {
+        job.finish()?;
+        return Ok(());
+    }
+    let batch = if let Some(pending) = pending {
+        pending
+    } else {
+        let (batch, warnings) = defaults.prepare(home, job.token.clone())?;
+        if !warnings.is_empty() {
+            return Err(warnings.join("\n").into());
+        }
+        batch
+    };
+    if batch.digest() != expected {
+        return Err("试运行之后安装组合已变化，已保留插件和启用状态。".into());
+    }
+    batch.commit(home, &bundled, |name| defaults.package(name))?;
+    job.finish()?;
+    Ok(())
+}
+
+pub(crate) fn startup(home: &Path, probe: impl FnOnce(Probe) -> Result<()>) -> Result<()> {
+    let root = program()?;
+    let token = std::env::args_os()
+        .nth(1)
+        .and_then(|arg| arg.to_str()?.strip_prefix("--updated=").map(str::to_owned));
+    let Some(token) = token else {
+        if let Some(job) = Job::active(&root)? {
+            let lease = job.lease()?;
+            lease
+                .try_lock()
+                .map_err(|_| "工作台正在升级，请稍候再试。")?;
+            if !job.committed(HOST)? {
+                return Err(job.recovery_hint().into());
+            }
+            activate(&job, home)?;
+        }
+        return Ok(());
+    };
+    let job = Job::at(&root, &token)?;
+    let lease = job.lease()?;
+    if !matches!(lease.try_lock(), Err(fs::TryLockError::WouldBlock)) {
+        return Err("试运行缺少更新器。".into());
+    }
+    let bundled = root.join("plugins");
+    let staged = job.dir.join("stage/plugins");
+    let defaults = Defaults::new(&bundled, Some(&staged));
+    if Batch::pending(home, &bundled)?.is_some() {
+        return Err("请先完成先前的插件安装。".into());
+    }
+    let (batch, warnings) = defaults.prepare(home, token)?;
+    if !warnings.is_empty() {
+        return Err(warnings.join("\n").into());
+    }
+    let catalog = batch.preview(home, &job.dir.join("preview"), |name| {
+        defaults.package(name)
+    })?;
+    let shell = embedded(&root)?;
+    let ui = Interface {
+        page: frontend::Frontend::trial(shell.as_ref().map(|(bytes, _)| bytes.as_slice()))?,
+        confirmed: false,
+        modules: Default::default(),
+    };
+    storage::write(&job.dir.join("managed"), batch.digest().as_bytes()).map_err(|_| BAD)?;
+    interrupt("before-handshake", &job.dir);
+    probe(Probe {
+        ui,
+        context: job.dir.join("webview"),
+        catalog,
+        epoch: None,
+        phase: Phase::Opening,
+    })?;
+    // A failed old updater cannot clear a new-format locator. A subsequent
+    // verified 0.9.7 trial may supersede that exact uncommitted attempt.
+    if let Some(prior) = Job::active(&root)?
+        && prior.token != job.token
+        && !prior.dir.join(PLAN).try_exists()?
+    {
+        let old = prior.lease()?;
+        old.try_lock()?;
+        if !prior.committed(HOST)? {
+            prior.finish()?;
+        }
+    }
+    job.begin()?;
+    storage::write(
+        &job.dir.join("ready"),
+        format!("{}:{HOST}", std::process::id()).as_bytes(),
+    )
+    .map_err(|_| BAD)?;
+    interrupt("ready", &job.dir);
+    let start = Instant::now();
+    loop {
+        match lease.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) if start.elapsed() < Duration::from_secs(90) => {
+                thread::sleep(Duration::from_millis(80))
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if !job.committed(HOST)? {
+        return Err(job.recovery_hint().into());
+    }
+    activate(&job, home)
+}
+
+fn interrupt(_point: &str, _job: &Path) {
+    #[cfg(all(feature = "architecture-e2e", debug_assertions, windows))]
+    if std::env::var("RMT_TEST_TRIAL_EXIT").as_deref() == Ok(_point)
+        && std::env::var_os("RMT_ARCHITECTURE_DESKTOP").is_some()
+        && std::env::current_exe().is_ok_and(|p| p.starts_with(std::env::temp_dir()))
+    {
+        let _ = fs::write(_job.join("test-exit"), _point);
+        std::process::exit(77);
+    }
+}

@@ -65,6 +65,7 @@ struct File {
 pub(super) struct Package {
     pub record: Record,
     pub host: String,
+    pub requires: Value,
     pub api: u32,
     pub files: HashMap<String, String>,
 }
@@ -152,9 +153,13 @@ fn workbench(
     {
         return Err("工作台插件入口、接口版本或文件清单无效。".into());
     }
-    if let Some(requires) = ext.get("requires") {
-        crate::plugins::online_requirements(requires)?;
-    }
+    let requires = ext
+        .get("requires")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    rmt_workbench::platform::Environment::default()
+        .assess(&requires)
+        .ready()?;
     let host = ext["requires"]["host"].as_str().unwrap_or("*").to_owned();
     let name = archive.doc["name"].as_str().ok_or(FORMAT)?.to_owned();
     let release = archive
@@ -181,7 +186,7 @@ fn workbench(
             text: String::from_utf8(raw).map_err(|_| FORMAT)?,
         });
     }
-    snapshot(
+    let mut package = snapshot(
         Manifest {
             version: release,
             host,
@@ -191,7 +196,9 @@ fn workbench(
         bytes,
         Some(name),
         expected.is_some(),
-    )
+    )?;
+    package.requires = requires;
+    Ok(package)
 }
 
 fn valid_path(path: &str) -> bool {
@@ -271,6 +278,7 @@ fn snapshot(
             name,
             pinned,
         },
+        requires: serde_json::json!({"host":manifest.host}),
         host: manifest.host,
         api: manifest.api,
         files,

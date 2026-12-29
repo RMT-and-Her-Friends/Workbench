@@ -1,7 +1,7 @@
 //! The page proposes one turn. Only the chat service assembles model history.
 //! No message bodies, credentials or grants are kept in the preview cache.
 use super::{Registry, Store, confirmed_connection, valid_id};
-use crate::{domain::Entry, plugins::digest};
+use crate::{domain::Entry, native::receipts::Write, plugins::digest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -422,6 +422,19 @@ impl Delivery {
         Ok(candidate)
     }
     pub fn put(&mut self, store: &Store, mut chat: Value) -> Result<Value, String> {
+        let id = chat["id"].as_str().filter(|id| valid_id(id)).ok_or(STALE)?;
+        let write = Write::begin(store, "ai.put", id, &chat)?;
+        chat.as_object_mut().ok_or(STALE)?.remove("operationId");
+        write.run(store, crate::service_error_code, |txn| {
+            self.publish(store, txn, chat)
+        })
+    }
+    fn publish(
+        &mut self,
+        store: &Store,
+        write: &mut Write,
+        mut chat: Value,
+    ) -> Result<Value, String> {
         let expected = chat.as_object_mut().ok_or(STALE)?.remove("revision");
         let id = chat["id"].as_str().ok_or(STALE)?.to_owned();
         let retry = self.retries.get(&id);
@@ -444,7 +457,13 @@ impl Delivery {
                     .ok_or(STALE)?;
                 reply["interrupted"] = original.clone();
                 *last = reply;
-                let revision = store.save(&stored, Some(&revision), Some(recipient))?;
+                let revision = store.write_record(
+                    write,
+                    &stored,
+                    Some(&revision),
+                    Some(recipient),
+                    crate::ai_store::Edit::Summary,
+                )?;
                 self.retries.remove(&id);
                 return Ok(json!({"revision":revision,"interrupted":original}));
             }
@@ -455,6 +474,7 @@ impl Delivery {
                 .is_some_and(|m| m.len() > r.count)
         });
         let revision = store.save_reply(
+            write,
             &chat,
             expected.as_ref().and_then(Value::as_str),
             bind.or(provisional.then_some("")),
@@ -615,7 +635,11 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("interrupted");
-        assert!(store.save_reply(&saved, Some(&rev), None).is_err());
+        assert!(
+            store
+                .save_reply(&mut Write::default(), &saved, Some(&rev), None)
+                .is_err()
+        );
         let file = copy.join(format!("{id}.json"));
         assert!(file.is_file());
         store.delete(id).unwrap();

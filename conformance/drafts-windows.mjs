@@ -61,7 +61,9 @@ async function select(title,expected) {
 try {
   server.listen(0,'127.0.0.1')
   await once(server,'listening')
-  await mkdir(path.dirname(chats),{recursive:true})
+  // Local drafts can be closed before the history service even opens the directory.
+  // Start it empty and assert no conversation was created before the first send.
+  await mkdir(chats,{recursive:true})
   await writeFile(path.join(home,'ai','settings.json'),JSON.stringify({
     base:'http://127.0.0.1:'+server.address().port+'/v1',model:'fixture',protectedKey:''
   }))

@@ -1,14 +1,13 @@
 //! Keep filesystem replacement and registry reload within a single loading lock.
 //! Plugin startup and grants still go through the normal discovery path.
-use super::{Registry, Value, json};
+use super::{Extensions, Value, json};
 use crate::plugins::install;
 
-impl Registry {
+impl Extensions {
     pub(crate) fn package_list(&self) -> Value {
         let mut plugins = {
-            let active = self.active.lock().unwrap();
-            active
-                .catalog
+            let catalog = self.directory.snapshot();
+            catalog
                 .plugins
                 .iter()
                 .map(|p| {
@@ -18,13 +17,8 @@ impl Registry {
                             .iter()
                             .map(|(key, _)| {
                                 let id = p.server_id(key);
-                                active
-                                    .servers
-                                    .iter()
-                                    .find(|s| {
-                                        s.plugin == p.name && s.stamp == p.stamp && s.id == id
-                                    })
-                                    .map(|s| s.service_view(&s.catalog.state.lock().unwrap()))
+                                self.tools
+                                    .status(p, &id)
                                     .unwrap_or_else(|| json!({"id":id, "online":false}))
                             })
                             .collect(),
@@ -53,9 +47,8 @@ impl Registry {
             .try_lock()
             .map_err(|_| "插件正在刷新，请稍后重试。")?;
         let mut report = install::inspect(&self.root, &self.bundled, bytes, signed)?;
-        let active = self.active.lock().unwrap();
-        if active
-            .catalog
+        let catalog = self.directory.snapshot();
+        if catalog
             .plugins
             .iter()
             .any(|p| p.name == report["name"] && p.enabled)
@@ -97,16 +90,12 @@ impl Registry {
             .try_lock()
             .map_err(|_| "插件正在刷新，请稍后重试。")?;
         {
-            let active = self.active.lock().unwrap();
-            if *self.closing.borrow() {
+            let catalog = self.directory.snapshot();
+            if self.tools.closing() {
                 return Err("工作台正在关闭。".into());
             }
-            if active
-                .catalog
-                .plugins
-                .iter()
-                .any(|p| p.name == name && p.enabled)
-                || active.servers.iter().any(|s| s.plugin == name)
+            if catalog.plugins.iter().any(|p| p.name == name && p.enabled)
+                || self.tools.serving(name)
             {
                 return Err("请先停用插件，再更新或回退。".into());
             }
@@ -114,10 +103,7 @@ impl Registry {
         if package.is_some_and(|(_, _, preview)| preview["name"] != name) {
             return Err("插件包名称已变更，请重新检查。".into());
         }
-        retired.wait(&self.rt, name)?;
-        if *self.closing.borrow() {
-            return Err("工作台正在关闭。".into());
-        }
+        self.tools.prepare(&mut retired, Some(name))?;
         let result = match package {
             None if remove => install::uninstall(&self.root, &self.bundled, name, stamp)?,
             Some((bytes, false, report)) if community => {
@@ -128,8 +114,10 @@ impl Registry {
             }
             None => install::rollback(&self.root, &self.bundled, name, stamp)?,
         };
-        match self.reload_locked(None, &mut retired) {
-            Ok(catalog) => Ok(json!({"result":result,"catalog":catalog})),
+        let scan = self.scan(None, &mut retired, &mut vec![]);
+        drop(retired);
+        match scan {
+            Ok(publication) => Ok(json!({"result":result,"catalog":self.after_scan(publication)})),
             Err(error) => Ok(
                 json!({"result":result,"warning":format!("文件已更换，插件列表刷新失败。{error}")}),
             ),

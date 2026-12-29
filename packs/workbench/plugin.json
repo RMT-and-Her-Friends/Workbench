@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "rmt-workbench-ui",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "displayName": "默认工作台",
   "extensions": {
     "local.rmt.workbench": {
@@ -10,23 +10,27 @@
         "entry": "index.html",
         "modules": [
           "shell.js",
-          "controls.js",
+          "ui-platform.js",
+          "ui-controls.js",
           "journal.js",
-          "keymap.js",
-          "security.js",
-          "source-policy.js",
+          "ui-keymap.js",
+          "ui-security.js",
+          "ui-source-policy.js",
           "styles/extensions.css",
           "styles/journal.css",
+          "styles/base.css",
           "styles/shell.css",
+          "styles/navigation.css",
           "styles/sidebars.css",
           "styles/source-policy.css",
           "styles/updates.css",
           "styles/widgets.css",
           "styles/window.css",
-          "tools.js",
+          "ui-tools.js",
           "updates.js",
           "views/extensions.js",
-          "views/sidebars.js",
+          "views/service-health.js",
+          "ui-sidebars.js",
           "views/view-actions.js",
           "views/widgets.js",
           "views/window.js",
@@ -34,7 +38,7 @@
         ]
       },
       "requires": {
-        "host": ">=0.9.8, <1.0.0",
+        "host": ">=0.10.0, <1.0.0",
         "capabilities": [
           "sdk.workbench.v1",
           "sdk.workspace.v3",

@@ -8,7 +8,6 @@ mod instances;
 mod logging;
 use rmt_tool_contract::history::History;
 mod names;
-mod packages;
 mod preview;
 pub(crate) mod tasks;
 pub(crate) mod views;
@@ -17,8 +16,9 @@ use crate::domain::{
     window_session,
 };
 use crate::journal;
-use crate::permissions::{self, Book, Domain, Target, ToolGrant, ToolSet, policy_scopes};
-use crate::plugins::{self, Catalog, Change, Instance, Launch};
+use crate::permissions::{self, Book, Target};
+use crate::plugins::{self, Catalog, Instance, Launch, Publication};
+use crate::tool_grants::{Domain, ToolGrant, ToolSet, policy_scopes};
 pub(crate) use instances::Monitor;
 use instances::{Binding, CallTracker, Endpoint, InstanceData, ManagedChild, Processes};
 use logging::{SessionLog, label};
@@ -210,7 +210,7 @@ struct Server {
     instance: String,
     external: bool,
     launch: Launch,
-    task_events: Option<crate::host::Proxy>,
+    task_events: Option<tasks::Sink>,
     wake: mpsc::SyncSender<()>,
     runtime: PathBuf,
     catalog: Arc<Endpoint>,
@@ -386,7 +386,7 @@ impl Server {
         let (pipe, controls) = self
             .task_events
             .as_ref()
-            .map(|proxy| tasks::Pipe::new(proxy.clone(), self.plugin.clone(), data.id.clone()))
+            .map(|output| tasks::Pipe::new(output.clone(), self.plugin.clone(), data.id.clone()))
             .unzip();
         let child = ManagedChild::new(transport, data, process, log.clone(), pending, pipe);
         let pid = pid.ok_or("无法确定服务进程。")?;
@@ -494,6 +494,7 @@ impl Server {
         endpoint: &Endpoint,
         reason: Refresh,
         trace: &str,
+        publication: Option<&Publication>,
     ) -> Result<State, CallError> {
         let _guard = endpoint.sync.lock().await;
         if self.processes.retired() {
@@ -589,7 +590,16 @@ impl Server {
             && (next.tools != current.tools
                 || next.error != current.error
                 || next.version != current.version);
-        *endpoint.state.lock().unwrap() = next;
+        let commit = || {
+            *endpoint.state.lock().unwrap() = next;
+        };
+        if let Some(publication) = publication {
+            if !publication.if_current(commit) {
+                return Err(CallError::Changed);
+            }
+        } else {
+            commit();
+        }
         // A notification during the first listing may have been consumed
         // before the newly connected service became visible to the observer.
         let pending = live.is_none() && !isolated && self.pending_change().is_some();
@@ -657,7 +667,7 @@ impl Server {
             .await
             .map_err(|_| CallError::Timeout("等待服务并发空位超时。".into()))??;
             check()?;
-            let snapshot = self.refresh(&endpoint, Refresh::Call, &trace).await?;
+            let snapshot = self.refresh(&endpoint, Refresh::Call, &trace, None).await?;
             Ok::<_, CallError>((permit, busy, snapshot))
         };
         // Reconnect only before a call. A broken response never causes the
@@ -853,23 +863,10 @@ enum Refresh {
 
 struct Inventory {
     history: History,
-    catalog: Catalog,
+    catalog: Arc<Publication>,
     rules: Book,
     servers: Vec<Arc<Server>>,
     revision: u64,
-}
-
-impl Inventory {
-    fn runtime_plugin(&self, id: &str) -> Option<&plugins::Plugin> {
-        let mut matches = self.catalog.plugins.iter().filter(|p| {
-            p.services_ready()
-                && p.runtime
-                    .as_ref()
-                    .is_some_and(|spec| spec["provides"].get(id).is_some())
-        });
-        let p = matches.next()?;
-        matches.next().is_none().then_some(p)
-    }
 }
 
 enum Selection<'a> {
@@ -881,13 +878,31 @@ enum Selection<'a> {
 // package may still have transports cleaning up after its last generation.
 // Keep the barrier on timeout so neither a retry nor a rollback can bypass it.
 #[derive(Default)]
-struct Retired {
+pub(crate) struct Retired {
     pending: BTreeMap<String, Vec<Processes>>,
     #[cfg(test)]
-    wait_limit: Option<Duration>,
+    pub(crate) wait_limit: Option<Duration>,
 }
 
+pub(crate) struct Bindings(Vec<Arc<Server>>);
+impl Bindings {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn exclude(&mut self, name: &str, retired: &mut Retired) {
+        self.0.retain(|s| {
+            if s.plugin != name {
+                return true;
+            }
+            retired.retire(s);
+            false
+        });
+    }
+}
 impl Retired {
+    pub(crate) fn holds(&self, name: &str) -> bool {
+        self.pending.contains_key(name)
+    }
     fn retire(&mut self, server: &Server) {
         server.retire();
         self.pending
@@ -927,10 +942,8 @@ impl Retired {
 
 pub struct Registry {
     root: PathBuf,
-    bundled: PathBuf,
     active: Mutex<Inventory>,
-    loading: Mutex<Retired>,
-    task_events: Option<crate::host::Proxy>,
+    task_events: Option<tasks::Sink>,
     wake: mpsc::SyncSender<()>,
     closing: watch::Sender<bool>,
     policy_updates: watch::Sender<()>,
@@ -938,15 +951,11 @@ pub struct Registry {
     rt: Runtime,
 }
 impl Registry {
-    #[cfg(test)]
-    pub fn open(root: &Path, notify: impl Fn(Value) + Send + 'static) -> Arc<Self> {
-        Self::with_tasks(root, None, notify)
-    }
-    pub fn with_tasks(
+    pub(crate) fn new(
         root: &Path,
-        task_events: Option<crate::host::Proxy>,
-        notify: impl Fn(Value) + Send + 'static,
-    ) -> Arc<Self> {
+        catalog: Arc<Publication>,
+        task_events: Option<tasks::Sink>,
+    ) -> (Arc<Self>, mpsc::Receiver<()>) {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -954,22 +963,15 @@ impl Registry {
             .build()
             .expect("MCP runtime");
         let (wake, events) = mpsc::sync_channel(1);
-        let exe = std::env::current_exe().expect("workbench path");
         let this = Arc::new(Self {
             root: root.to_owned(),
-            bundled: exe.with_file_name("plugins"),
             active: Mutex::new(Inventory {
                 history: History::open(root),
                 rules: Book::open(root),
-                catalog: Catalog {
-                    plugins: vec![],
-                    dir: root.join("plugins"),
-                    warnings: vec![],
-                },
+                catalog,
                 servers: vec![],
                 revision: 0,
             }),
-            loading: Mutex::default(),
             task_events,
             wake,
             closing: watch::Sender::new(false),
@@ -977,33 +979,44 @@ impl Registry {
             preview_slots: Arc::new(Semaphore::new(2)),
             rt,
         });
-        let weak = Arc::downgrade(&this);
-        std::thread::spawn(move || {
-            while events.recv().is_ok() {
-                std::thread::sleep(Duration::from_millis(50));
-                let Some(registry) = weak.upgrade() else {
-                    break;
-                };
-                registry.refresh(Server::pending_change);
-                notify(registry.snapshot());
-            }
-        });
-        let warnings =
-            if this.task_events.is_some() && !std::env::args_os().any(|a| a == "--builtin-ui") {
-                plugins::frontend::seed(root, &this.bundled)
-            } else {
-                vec![]
-            };
-        if let Err(e) = this.reload(None) {
-            this.active.lock().unwrap().catalog.warnings.push(e);
+        (this, events)
+    }
+
+    pub(crate) fn closing(&self) -> bool {
+        *self.closing.borrow()
+    }
+
+    pub(crate) fn prepare(
+        &self,
+        retired: &mut Retired,
+        enabling: Option<&str>,
+    ) -> Result<(), String> {
+        retired.prune();
+        if let Some(name) = enabling {
+            retired.wait(&self.rt, name)?;
         }
-        this.active
+        if self.closing() {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn serving(&self, name: &str) -> bool {
+        self.active
             .lock()
             .unwrap()
-            .catalog
-            .warnings
-            .extend(warnings);
-        this
+            .servers
+            .iter()
+            .any(|s| s.plugin == name)
+    }
+
+    pub(crate) fn status(&self, plugin: &plugins::Plugin, id: &str) -> Option<Value> {
+        let active = self.active.lock().unwrap();
+        let server = active
+            .servers
+            .iter()
+            .find(|s| s.plugin == plugin.name && s.stamp == plugin.stamp && s.id == id)?;
+        Some(server.service_view(&server.catalog.state.lock().unwrap()))
     }
 
     pub fn shutdown(&self) {
@@ -1026,42 +1039,14 @@ impl Registry {
         });
     }
 
-    pub fn reload(&self, change: Option<Change>) -> Result<Value, String> {
-        let mut retired = self
-            .loading
-            .try_lock()
-            .map_err(|_| "插件正在刷新，请稍后重试。")?;
-        self.reload_locked(change, &mut retired)
-    }
-    fn reload_locked(
+    // Prepare transports, without publishing plugin metadata or granting
+    // permissions. The coordinator owns both the barrier and final commit.
+    pub(crate) fn plan(
         &self,
-        change: Option<Change>,
+        catalog: &Catalog,
         retired: &mut Retired,
-    ) -> Result<Value, String> {
-        retired.prune();
-        // Catalog::load persists explicit consent. Wait before it can write.
-        if let Some(name) = change.as_ref().and_then(Change::enabling) {
-            retired.wait(&self.rt, name)?;
-        }
-        if *self.closing.borrow() {
-            return Err(CHANGED.into());
-        }
-        let recovery = plugins::install::recover(&self.root, &self.bundled).err();
-        let trace = crate::trace::current();
-        let mut catalog =
-            Catalog::load(&self.root, &self.bundled, change).inspect_err(|reason| {
-                journal::record(
-                    "plugin",
-                    "error",
-                    &trace,
-                    "插件列表刷新失败",
-                    json!({"reason":reason}),
-                );
-            })?;
-        if let Some(reason) = recovery {
-            catalog.warnings.push(format!("插件替换恢复失败。{reason}"));
-        }
-        let mut active = self.active.lock().unwrap();
+    ) -> Result<Bindings, String> {
+        let active = self.active.lock().unwrap();
         if *self.closing.borrow() {
             return Err(CHANGED.into());
         }
@@ -1119,50 +1104,66 @@ impl Registry {
                 retired.retire(old);
             }
         }
-        // A plain rescan can replace an enabled server in one operation
-        // (manifest change, restored preferences, or a different executable).
-        // Do not publish any replacement while a predecessor is still alive.
-        if catalog
-            .plugins
-            .iter()
-            .any(|p| p.enabled && retired.pending.contains_key(&p.name))
-        {
-            active.servers.retain(|s| !s.processes.retired());
-            for plugin in &mut active.catalog.plugins {
-                if retired.pending.contains_key(&plugin.name) {
-                    plugin.enabled = false;
-                }
-            }
-            drop(active);
-            for plugin in catalog.plugins.iter_mut().filter(|p| p.enabled) {
-                if let Err(reason) = retired.wait(&self.rt, &plugin.name) {
-                    plugin.enabled = false;
-                    catalog.warnings.push(reason);
-                    servers.retain(|s| {
-                        if s.plugin != plugin.name {
-                            return true;
-                        }
-                        retired.retire(s);
-                        false
-                    });
-                }
-            }
-            active = self.active.lock().unwrap();
-            if *self.closing.borrow() {
-                return Err(CHANGED.into());
-            }
+        Ok(Bindings(servers))
+    }
+    pub(crate) fn retained(&self) -> Bindings {
+        Bindings(
+            self.active
+                .lock()
+                .unwrap()
+                .servers
+                .iter()
+                .filter(|s| !s.processes.retired())
+                .cloned()
+                .collect(),
+        )
+    }
+    pub(crate) fn attach(
+        &self,
+        catalog: Arc<Publication>,
+        bindings: Bindings,
+    ) -> Result<impl Drop + '_, String> {
+        let mut active = self.active.lock().unwrap();
+        if self.closing() {
+            return Err(CHANGED.into());
         }
-        catalog.reuse_skills(&active.catalog);
-        catalog.log_changes(&active.catalog, &trace);
+        active.servers = bindings.0;
         active.catalog = catalog;
-        active.servers = servers;
-        drop(active);
-        self.refresh(|_| Some(Refresh::Reload));
-        Ok(self.snapshot())
+        Ok(active)
+    }
+    pub(crate) fn request_discovery(&self) {
+        let _ = self.wake.try_send(());
+    }
+    pub(crate) fn discover(&self, catalog: &Arc<Publication>) -> bool {
+        if catalog.tools_ready() || self.closing() {
+            return false;
+        }
+        let servers = {
+            let active = self.active.lock().unwrap();
+            if !Arc::ptr_eq(catalog, &active.catalog) {
+                return false;
+            }
+            active.servers.clone()
+        };
+        self.refresh(catalog, servers, |_| Some(Refresh::Reload));
+        let active = self.active.lock().unwrap();
+        Arc::ptr_eq(catalog, &active.catalog) && !self.closing()
     }
 
-    fn refresh(&self, select: impl Fn(&Server) -> Option<Refresh>) {
-        let servers = self.active.lock().unwrap().servers.clone();
+    pub(crate) fn refresh_changed(&self) {
+        let (catalog, servers) = {
+            let active = self.active.lock().unwrap();
+            (active.catalog.clone(), active.servers.clone())
+        };
+        self.refresh(&catalog, servers, Server::pending_change);
+    }
+
+    fn refresh(
+        &self,
+        catalog: &Arc<Publication>,
+        servers: Vec<Arc<Server>>,
+        select: impl Fn(&Server) -> Option<Refresh>,
+    ) {
         let trace = crate::trace::current();
         self.rt.block_on(async {
             let mut tasks = tokio::task::JoinSet::new();
@@ -1171,8 +1172,11 @@ impl Registry {
                     continue;
                 };
                 let trace = trace.clone();
+                let publication = catalog.clone();
                 tasks.spawn(async move {
-                    let _ = server.refresh(&server.catalog, reason, &trace).await;
+                    let _ = server
+                        .refresh(&server.catalog, reason, &trace, Some(&publication))
+                        .await;
                 });
             }
             while let Some(result) = tasks.join_next().await {
@@ -1181,10 +1185,13 @@ impl Registry {
                 }
             }
         });
-        // Refresh is serialized by the loader. Never hold the registry lock
+        // Discovery owns history writes. Never hold the registry lock
         // while publishing a history snapshot to disk.
         let snapshot = {
             let mut active = self.active.lock().unwrap();
+            if !Arc::ptr_eq(catalog, &active.catalog) || self.closing() {
+                return;
+            }
             let mut history = std::mem::take(&mut active.history);
             let mut changed = false;
             for (server, state) in active.tools(None) {
@@ -1251,148 +1258,6 @@ impl Registry {
         Ok(self.snapshot())
     }
 
-    #[cfg(windows)]
-    pub(crate) fn task_windows(&self, last: &mut Vec<String>) -> Option<Vec<Value>> {
-        let active = self.active.lock().unwrap();
-        let list: Vec<_> = active
-            .catalog
-            .plugins
-            .iter()
-            .filter(|p| p.enabled)
-            .filter_map(|p| {
-                let module = p.frontend.as_ref()?;
-                let m = &module["manifest"];
-                let permissions = m["permissions"].as_array()?;
-                let has = |name: &str| permissions.iter().any(|v| v == name);
-                (m["window"]["feed"] == "tasks.summary"
-                    && has("tasks.summary")
-                    && has("windows.overlay")
-                    && module["html"].is_string())
-                .then_some((&p.stamp, module, has("tasks.control")))
-            })
-            .take(16)
-            .collect();
-        if last.iter().eq(list.iter().map(|(stamp, _, _)| *stamp)) {
-            return None;
-        }
-        *last = list.iter().map(|(stamp, _, _)| (*stamp).clone()).collect();
-        Some(
-            list.into_iter()
-                .map(|(stamp, m, control)| {
-                    json!({"stamp":stamp,"options":m["manifest"]["window"],
-            "html":m["html"],"control":control})
-                })
-                .collect(),
-        )
-    }
-    pub(crate) fn initializer(
-        &self,
-        provider: &crate::services::Provider,
-    ) -> Option<crate::services::Initializer> {
-        let active = self.active.lock().unwrap();
-        let mut owners = active
-            .catalog
-            .plugins
-            .iter()
-            .filter(|p| p.enabled)
-            .filter_map(|p| {
-                let manifest = &p.frontend.as_ref()?["manifest"];
-                crate::services::Initializer::from_manifest(&p.name, &p.stamp, manifest, provider)
-            });
-        let owner = owners.next()?;
-        owners.next().is_none().then_some(owner)
-    }
-    // Permission and liveness checks do not read or clone installed UI bytes.
-    pub(crate) fn with_frontend<T>(
-        &self,
-        name: &str,
-        stamp: &str,
-        read: impl FnOnce(&Value) -> T,
-    ) -> Option<T> {
-        let active = self.active.lock().unwrap();
-        let module = active
-            .catalog
-            .plugins
-            .iter()
-            .find(|p| p.enabled && p.name == name && p.stamp == stamp)?
-            .frontend
-            .as_ref()?;
-        Some(read(&module["manifest"]))
-    }
-    // An enable prompt uses the discovered revision, even while it is disabled.
-    pub(crate) fn runtime_spec(&self, name: &str, stamp: &str) -> Option<Value> {
-        self.active
-            .lock()
-            .unwrap()
-            .catalog
-            .plugins
-            .iter()
-            .find(|p| p.name == name && p.stamp == stamp)?
-            .runtime
-            .clone()
-    }
-    // Called on the reader path for each message. Never clone the full catalog
-    // or keep using a channel after its provider has lost the grant.
-    pub(crate) fn runtime_enabled(&self, provider: &crate::services::Provider) -> bool {
-        self.active
-            .lock()
-            .unwrap()
-            .runtime_plugin(&provider.id)
-            .is_some_and(|p| p.name == provider.name && p.stamp == provider.stamp)
-    }
-    /// Ordinary RPCs need a single contract. Do not clone the other providers
-    /// or assemble a full catalog on the WebView thread.
-    pub(crate) fn runtime(&self, id: &str) -> Option<crate::services::Provider> {
-        let active = self.active.lock().unwrap();
-        let p = active.runtime_plugin(id)?;
-        crate::services::Provider::from_spec(
-            &p.name,
-            &p.stamp,
-            &p.root,
-            p.runtime_node(),
-            p.runtime.as_ref()?,
-        )
-    }
-    pub(crate) fn runtimes(&self) -> Vec<crate::services::Provider> {
-        self.active
-            .lock()
-            .unwrap()
-            .catalog
-            .plugins
-            .iter()
-            .filter(|p| p.services_ready())
-            .filter_map(|p| {
-                crate::services::Provider::from_spec(
-                    &p.name,
-                    &p.stamp,
-                    &p.root,
-                    p.runtime_node(),
-                    p.runtime.as_ref()?,
-                )
-            })
-            .collect()
-    }
-    pub fn frontend(&self, name: &str, stamp: &str) -> Result<Value, String> {
-        let active = self.active.lock().unwrap();
-        let mut module = active
-            .catalog
-            .plugins
-            .iter()
-            .find(|p| p.enabled && p.name == name && p.stamp == stamp)
-            .and_then(|p| p.frontend.as_ref())
-            .cloned()
-            .ok_or_else(|| "插件已停用或内容发生变化，请刷新。".to_owned())?;
-        let migrations: Value = serde_json::from_str(include_str!(concat!(
-            env!("OUT_DIR"),
-            "/storage-migrations.json"
-        )))
-        .expect("compiled workspace storage rules");
-        if let Some(rules) = migrations.get(name) {
-            module["storageMigration"] = rules.clone();
-        }
-        Ok(module)
-    }
-
     pub fn snapshot(&self) -> Value {
         let mut active = self.active.lock().unwrap();
         // Serialize receipts and background events at the point of capture.
@@ -1445,16 +1310,70 @@ impl Registry {
         if let Some(w) = active.rules.warning() {
             warnings.push(w.into());
         }
-        json!({"catalogRevision":active.revision,"host":plugins::host_info(),"tools":tools,"flows":flows,"servers":servers,"pluginWarnings":warnings,"pluginDir":catalog.dir,
+        json!({"catalogRevision":active.revision, "pluginRevision":catalog.revision,"toolsReady":catalog.tools_ready(),"host":plugins::host_info(),"tools":tools,"flows":flows,"servers":servers,"pluginWarnings":warnings,"pluginDir":catalog.dir,
             "policyMigration":active.rules.migration(),
             "policyDomains":Domain::catalog(),
-            "plugins":catalog.plugins.iter().map(|p|active.rules.view(p)).collect::<Vec<_>>()})
+            "plugins":catalog.plugins.iter().map(|p|{
+                let mut view=p.view();
+                if let Value::Object(policy)=active.rules.plugin_policy(&p.name,&p.stamp){
+                    view.as_object_mut().unwrap().extend(policy);
+                }
+                view
+            }).collect::<Vec<_>>()})
     }
 
     pub fn skill(&self, command: &str) -> Result<String, String> {
         self.active.lock().unwrap().catalog.skill(command)
     }
 
+    // Consult the same audience and policy used for an actual dispatch.
+    // Discovering a server does not guarantee a particular tool is usable.
+    pub(crate) fn missing_tool(
+        &self,
+        revision: u64,
+        needs: &[crate::tool_grants::Dependency],
+    ) -> Option<String> {
+        if needs.is_empty() {
+            return None;
+        }
+        let active = self.active.lock().unwrap();
+        if active.catalog.revision != revision || !active.catalog.tools_ready() {
+            return Some("正在加载服务所需的工具。".into());
+        }
+        let discovered = active.tools(None).as_slice().to_vec();
+        for dep in needs {
+            let domain = dep.set.domain();
+            let mut blocked = false;
+            let found = discovered.iter().any(|(server, state)| {
+                server.service_view(state)["online"] == true
+                    && state.tools.iter().any(|spec| {
+                        if !dep.matches(spec)
+                            || !domain.audience().accepts(spec, server.action(spec), None)
+                        {
+                            return false;
+                        }
+                        if active
+                            .rules
+                            .access(domain, &server.plugin, &server.stamp, spec)
+                            .blocked
+                        {
+                            blocked = true;
+                            return false;
+                        }
+                        true
+                    })
+            });
+            if !found {
+                let reason = if blocked {
+                    "权限已禁用"
+                } else {
+                    "未发现可用工具"
+                };
+                return Some(format!("服务启动等待 {} · {reason}", dep.label()));
+            }
+        }
+        None
+    }
     pub(crate) fn service_entries(
         self: &Arc<Self>,
         grant: &ToolGrant,

@@ -1,10 +1,12 @@
 // No builds, tests, git history or network are needed to check a source tree.
-import {createHash} from 'node:crypto'
-import {readFileSync,writeFileSync} from 'node:fs'
+import {createHash,randomUUID} from 'node:crypto'
+import {readFileSync,renameSync,rmSync,writeFileSync} from 'node:fs'
 import path from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {parseArgs} from 'node:util'
-import {releaseSources} from './release-sources.mjs'
+import {releaseSources,sourceInventory} from './release-sources.mjs'
+import {assessContracts,report,snapshots} from './release-contracts.mjs'
+import {contractErrors} from './contract-diff.mjs'
 
 const ledger=new URL('./release-baseline.json',import.meta.url)
 const host='rmt-workbench'
@@ -65,26 +67,67 @@ export function compareRelease(current,baseline,{only,bundle=false,previousBundl
   return changed
 }
 
+export function checkContracts(rows,mode){
+  if(mode==='report-only')return
+  if(mode!=='enforce')throw Error('契约检查模式需要 report-only 或 enforce')
+  const errors=contractErrors(rows,compareVersions)
+  if(errors.length)throw Error(errors.join('\n')+'\n详见 docs/版本交付.md 的版本方案')
+}
+
 export function checkRelease(options={}){
   const baseline=JSON.parse(readFileSync(ledger,'utf8'))
   if(baseline.schema!==1||!baseline.packages?.[host]||!/^[a-f0-9]{64}$/.test(baseline.bundle))throw Error('缺少有效的版本基线')
-  const current=releaseSources()
+  const inventory=sourceInventory(options)
+  const current=releaseSources(inventory)
+  const contracts=snapshots(inventory)
+  const reference=JSON.parse(readFileSync(new URL('./contract-reference-707ea76.json',import.meta.url)))
+  const impacts=JSON.parse(readFileSync(new URL('./release-impact.json',import.meta.url)))
+  const rows=assessContracts(current,baseline.packages,contracts,{...options,reference,impacts})
+  if(options.contracts)report(rows)
   const changes=compareRelease(current,baseline.packages,{...options,previousBundle:baseline.bundle})
-  return {current,changes,baseline}
+  checkContracts(rows,options.contracts??'enforce')
+  return {current,changes,baseline,contracts,rows}
+}
+
+// The only transition from a source reference to delivery evidence is
+// explicit confirmation of the exact selection. A reused, byte-identical
+// archive may acquire its first snapshot, never a different previous one.
+export function recordDelivered({current,changes,baseline,contracts},{only,bundle=false}={}){
+  if(!!only===!!bundle||only===host||only&&!current.has(only)||bundle&&!current.has(host))
+    throw Error('必须指定整包或已核对的单个插件')
+  const packages={...baseline.packages}
+  for(const [name,{version,sha256,bundled}] of current){
+    if(only?only!==name:!bundled)continue
+    const previous=packages[name],contract=contracts.get(name)
+    if(changes.includes(name))packages[name]={version,sha256,...(contract&&{contract})}
+    else if(contract&&!previous?.contract&&previous?.version===version&&previous.sha256===sha256)
+      packages[name]={...previous,contract}
+  }
+  return {...baseline,packages,bundle:bundle?bundleFingerprint(current):baseline.bundle}
+}
+
+function saveLedger(previous,next){
+  if(JSON.stringify(previous)===JSON.stringify(next))return
+  const tmp=new URL('.release-'+randomUUID()+'.tmp',ledger)
+  try{
+    writeFileSync(tmp,JSON.stringify(next,null,2)+'\n',{flag:'wx',flush:true})
+    renameSync(tmp,ledger)
+  }finally{
+    rmSync(tmp,{force:true})
+  }
 }
 
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
-  const {values}=parseArgs({options:{only:{type:'string'},bundle:{type:'boolean'},record:{type:'boolean'}}})
+  const {values}=parseArgs({options:{only:{type:'string'},bundle:{type:'boolean'},record:{type:'boolean'},contracts:{type:'string',default:'enforce'}}})
   if(values.bundle&&values.only!==undefined||values.only==='')throw Error('请选择 --bundle 或 --only 包名')
   if(values.record&&values.only===host)throw Error('记录宿主版本时必须使用 --bundle')
   if(values.record&&!values.bundle&&!values.only)throw Error('记录已交付内容时必须明确指定 --bundle 或 --only 包名')
-  const {current,changes,baseline}=checkRelease(values)
+  if(values.record&&values.contracts==='report-only')throw Error('记录实际交付需执行契约检查')
+  const checked=checkRelease(values)
+  const {current,changes,baseline}=checked
   for(const name of changes){
-    const {version,sha256}=current.get(name)
-    console.log(name+'  '+(baseline.packages[name]?.version??'新增')+' → '+version)
-    if(values.record)baseline.packages[name]={version,sha256}
+    console.log(name+'  '+(baseline.packages[name]?.version??'新增')+' → '+current.get(name).version)
   }
-  if(values.record&&values.bundle)baseline.bundle=bundleFingerprint(current)
-  if(values.record&&changes.length)writeFileSync(ledger,JSON.stringify(baseline,null,2)+'\n')
+  if(values.record)saveLedger(baseline,recordDelivered(checked,values))
   console.log(values.record?'已记录交付基线，请复核差异':'版本检查通过，范围为 '+(values.only??(values.bundle?'宿主和预装组件':current.size+' 个交付包')))
 }

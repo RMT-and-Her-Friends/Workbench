@@ -83,17 +83,8 @@ function externalTool(name) {
   if (!item && separator > 0) return {server:name.slice(0,separator),rawName:name.slice(separator+2)}
 }
 
-export function updateStep(job,step,ticket,{rememberable,canSave,chatPlugin,groupTools,sendPreview,preview,receipt,question,sessionPreview}) {
-  if (sessionPreview) job.sessionPreview = sessionPreview
-  const reply = job.reply
-  reply.steps ??= []
-  // Only the final response goes into later turns. A model may stream an
-  // interim introduction before it decides to request a tool.
-  if (step.round !== job.round) {
-    job.round = step.round
-    reply.content = ''
-  }
-  reply.steps[step.seq-1] = step
+// Keep receipts and expansion state out of the saved conversation.
+export function traceReceipt(reply,step,receipt) {
   const external = externalTool(step.name)
   if (receipt && !external) {
     receipts.set(step,receipt)
@@ -102,14 +93,7 @@ export function updateStep(job,step,ticket,{rememberable,canSave,chatPlugin,grou
       for (const previous of reply.steps) if (previous !== step && previous.name === 'update_plan') expanded.delete(previous)
     }
   }
-  if (ticket) job.approval = {seq:step.seq,ticket,rememberable,canSave,chatPlugin,groupTools,sendPreview,preview,question,external}
-  else if (job.approval?.seq === step.seq) job.approval = null
-}
-
-export function interruptSteps(message) {
-  for (const step of message.steps ?? []) {
-    if (['queued','running','approval'].includes(step.state)) step.state = 'stopped'
-  }
+  return external
 }
 
 function approvalView(step,job) {

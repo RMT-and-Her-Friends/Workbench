@@ -1,6 +1,6 @@
 //! Desktop session owner. Business runtimes are connected through the service hub.
 use super::{Event, Proxy, Request, inbox, reply, send};
-use crate::mcp::Registry;
+use crate::extensions::Extensions;
 use rmt_workbench::session::Session;
 use serde_json::{Value, json};
 use std::{
@@ -8,6 +8,25 @@ use std::{
     thread,
     time::Instant,
 };
+
+struct Desktop(Proxy);
+impl crate::services::Delivery for Desktop {
+    fn packet(&self, value: Value) {
+        send(&self.0, value);
+    }
+    fn task(&self, report: crate::services::Report) {
+        let _ = self.0.send_event(Event::ServiceTask(report));
+    }
+    fn review(&self, stamp: &str, value: &Value) {
+        crate::review::remember(stamp, value);
+    }
+    #[cfg(windows)]
+    fn pick(&self, epoch: String, id: u64, image: bool) -> Result<(), String> {
+        self.0
+            .send_event(Event::FilePicker(epoch, id, image))
+            .map_err(|_| "窗口已关闭".into())
+    }
+}
 
 pub(crate) fn serve(
     session: Session,
@@ -26,14 +45,24 @@ pub(crate) fn serve(
     let epoch = Arc::new(Mutex::new(String::new()));
     let events = epoch.clone();
     let event_proxy = proxy.clone();
-    let registry = Registry::with_tasks(&session.root, Some(proxy.clone()), move |data| {
+    let tasks = proxy.clone();
+    let recovery_shell = std::env::args_os().any(|arg| arg == "--builtin-ui");
+    let options = crate::extensions::Open {
+        tasks: Some(Arc::new(move |report| {
+            let _ = tasks.send_event(Event::PluginTask(report));
+        })),
+        defaults: !recovery_shell,
+    };
+    let extensions = Extensions::open(&session.root, options, move |data| {
         let current = events.lock().unwrap().clone();
         send(
             &event_proxy,
             json!({"epoch":current,"event":"tools.changed","data":data}),
         );
     });
-    ui.lock().unwrap().modules = Arc::downgrade(&registry);
+    let directory = extensions.directory.clone();
+    let registry = extensions.tools.clone();
+    ui.lock().unwrap().modules = Arc::downgrade(&directory);
     let (log_tx, log_rx) = std::sync::mpsc::sync_channel::<Request>(8);
     // Keep archive validation, staging and rollback off the live macro/approval loop.
     let (update_tx, update_rx) = std::sync::mpsc::sync_channel::<Request>(4);
@@ -41,7 +70,7 @@ pub(crate) fn serve(
     // event loop explicitly when an independent interface misses its deadline.
     let mut startup = (!ui.lock().unwrap().confirmed)
         .then(|| Instant::now() + std::time::Duration::from_secs(30));
-    let mut service = crate::updates::Service::new(session.root.clone(), ui, registry.clone());
+    let mut service = crate::updates::Service::new(session.root.clone(), ui, extensions.clone());
     let restart = service.restart_slot();
     let update_proxy = proxy.clone();
     let updater = thread::Builder::new()
@@ -94,7 +123,7 @@ pub(crate) fn serve(
         });
     // Keep history scans and exports off the host loop handling live approvals.
     let log_proxy = proxy.clone();
-    let log_registry = registry.clone();
+    let log_directory = directory.clone();
     let reader = thread::Builder::new()
         .name("log-queries".into())
         .spawn(move || {
@@ -107,7 +136,8 @@ pub(crate) fn serve(
                 {
                     crate::journal::describe_sources(
                         settings,
-                        log_registry
+                        log_directory
+                            .snapshot()
                             .runtimes()
                             .into_iter()
                             .map(|provider| provider.id),
@@ -119,20 +149,24 @@ pub(crate) fn serve(
     let mut views = crate::mcp::views::Calls::default();
     let mut hub = crate::services::Hub::new(
         session.root.clone(),
+        directory.clone(),
         registry.clone(),
-        proxy.clone(),
+        Arc::new(Desktop(proxy.clone())),
         epoch.clone(),
+        !recovery_shell,
     );
     #[cfg(windows)]
     let mut windows = Vec::new();
     #[cfg(windows)]
-    let allow_windows = !std::env::args_os().any(|v| v == "--builtin-ui");
+    let allow_windows = !recovery_shell;
     loop {
         #[cfg(windows)]
-        if allow_windows && let Some(list) = registry.task_windows(&mut windows) {
+        if allow_windows && let Some(list) = directory.snapshot().task_windows(&mut windows) {
             let _ = proxy.send_event(Event::TaskWindows(list));
         }
-        let request = if let Some(approved) = hub.poll() {
+        // Keep all successful reservations alive through the commit, including
+        // the updater's final checks. Every refusal drops them together.
+        let (request, _reservations) = if let Some(approved) = hub.poll() {
             approved
         } else {
             let message = match rx.recv_timeout(hub.wait()) {
@@ -160,7 +194,7 @@ pub(crate) fn serve(
                 hub.prepare(request);
                 continue;
             }
-            request
+            (request, Vec::new())
         };
         if matches!(
             request.method.as_str(),
@@ -196,6 +230,7 @@ pub(crate) fn serve(
                 } else {
                     match crate::updates::restart(&restart, &request.epoch, params) {
                         Ok(()) => {
+                            hub.stop_all();
                             let _ = proxy.send_event(Event::Exit);
                             break;
                         }
@@ -237,7 +272,7 @@ pub(crate) fn serve(
                 }
                 continue;
             }
-            "plugins.frontend" => registry.frontend(
+            "plugins.frontend" => directory.snapshot().frontend(
                 params["name"].as_str().unwrap_or_default(),
                 params["stamp"].as_str().unwrap_or_default(),
             ),
@@ -264,7 +299,7 @@ pub(crate) fn serve(
                     } else {
                         None
                     };
-                let registry = registry.clone();
+                let extensions = extensions.clone();
                 let proxy = proxy.clone();
                 std::thread::spawn(move || {
                     if let Some(retirement) = retirement.as_mut() {
@@ -277,7 +312,7 @@ pub(crate) fn serve(
                     } else {
                         Ok(None)
                     };
-                    let result = change.and_then(|c| registry.reload(c));
+                    let result = change.and_then(|c| extensions.reload(c));
                     if let Some(retirement) = retirement {
                         retirement.complete(result.is_ok());
                     }
@@ -292,7 +327,15 @@ pub(crate) fn serve(
                 continue;
             }
             "process.projects" | "process.run" | "process.output" => hub.process(&request),
+            "services.list" if params.get("verify").is_some() => {
+                hub.inspect(request);
+                continue;
+            }
             "services.list" => hub.catalog(&request),
+            "services.recover" => {
+                hub.recovery(request);
+                continue;
+            }
             _ => Err("无法识别此操作。".into()),
         };
         reply(&proxy, &request.epoch, request.id, result);

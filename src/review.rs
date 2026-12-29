@@ -1,7 +1,7 @@
 //! Privilege increases require a decision outside the replaceable workbench.
 //! Only the host retains the request. The confirmation window can reply once
 //! and cannot supply a request body, an operation or another window's token.
-use crate::host::{self, Request};
+use rmt_protocol::Request;
 use serde_json::Value;
 use std::time::{Duration, Instant};
 use tao::window::Window;
@@ -100,7 +100,7 @@ fn enable_message(p: &Value, runtime: &Value) -> String {
     let mut grants = vec![];
     let environment = format!(
         "读取环境变量（可能含 API 密钥） {}",
-        crate::services::environment(runtime)
+        crate::plugins::service::environment(runtime)
             .unwrap_or_default()
             .join(", ")
     );
@@ -118,7 +118,7 @@ fn enable_message(p: &Value, runtime: &Value) -> String {
     let c = &runtime["contract"];
     let tools = c
         .get("toolSets")
-        .map(crate::permissions::ToolGrant::review)
+        .map(crate::tool_grants::ToolGrant::review)
         .unwrap_or_default();
     for (enabled, text) in [
         (runtime["background"] == true, "后台启动"),
@@ -156,6 +156,14 @@ pub fn plan(req: &Request, contract: &Value) -> Option<Plan> {
     let p = &req.params;
     let (kind, text) = match req.method.as_str() {
         "plugins.setEnabled" if p["enabled"] == true => ("enable", enable_message(p, contract)),
+        "services.recover" if p["action"] == "confirm" => (
+            "recovery",
+            format!(
+                "确认关闭并重新连接这个服务？\n服务　{}\n实例　{}\n\n仍未响应的进程将被终止。正在执行的任务可能中断。未确认的写入请先核对结果，不会自动重发。",
+                label(&p["service"]),
+                label(&p["instance"])
+            ),
+        ),
         "tools.policy"
             if p["mode"] == "approve" || p["keep"].as_array().is_some_and(|v| !v.is_empty()) =>
         {
@@ -274,22 +282,19 @@ impl Drop for Pending {
 impl Pending {
     pub fn open(
         window: &Window,
-        proxy: &host::Proxy,
+        reply: impl Fn(bool) + Send + 'static,
         id: u64,
         plan: Plan,
         raw: String,
     ) -> Result<Self, String> {
         let title = match plan.kind {
             "enable" => "若梦兔 · 启用插件",
+            "recovery" => "若梦兔 · 恢复服务",
             "policy" => "若梦兔 · 保存授权",
             "import" => "若梦兔 · 信任并导入",
             "permission" => "若梦兔 · 确认信任",
             "decision" => "若梦兔 · 工具授权",
             _ => return Err(raw),
-        };
-        let tx = proxy.clone();
-        let reply = move |approved| {
-            let _ = tx.send_event(host::Event::Reviewed(id, approved));
         };
         #[cfg(all(windows, debug_assertions, feature = "architecture-e2e"))]
         let review = fixture::review(id, plan.kind, plan.text, reply);

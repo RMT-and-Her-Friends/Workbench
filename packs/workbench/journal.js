@@ -1,6 +1,6 @@
 import {h,icon} from '../../sdk/platform/dom.js'
 import {request} from '../../sdk/platform/protocol.js'
-import {role,tool,notify,confirmAction,detail} from './controls.js'
+import {role,tool,notify,confirmAction,detail} from './ui-controls.js'
 
 const sources={app:'工作台',plugin:'插件',mcp:'MCP'}
 const levels={error:'错误',warn:'警告',info:'信息',debug:'调试'}

@@ -5,7 +5,8 @@ const validKey = /^(new|chat)\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-
 
 export function draftBook({uuid,report,storage = () => globalThis.workspaceStorage}) {
   const records = new Map(), dirty = new Set()
-  let timer, warned = false
+  const pending = new Map()
+  let warned = false
   try {
     const db = storage()
     let damaged = false
@@ -27,21 +28,43 @@ export function draftBook({uuid,report,storage = () => globalThis.workspaceStora
     const key = chat ? 'chat.'+chat.id : 'new.'+uuid()
     return records.get(key) ?? {key,text:'',updated:0}
   }
-  function flush() {
-    clearTimeout(timer)
-    for (const key of dirty) {
-      try {
-        const record = records.get(key)
-        if (record) storage().setItem(prefix+key,JSON.stringify({text:record.text,updated:record.updated}))
-        else storage().removeItem(prefix+key)
-        dirty.delete(key)
-      } catch {
-        if (!warned) report('未能保存草稿变更，请检查本机存储空间。')
-        warned = true
-      }
+  // A navigation can destroy the frame before a debounce timer runs.
+  // Give the first edit to the owner of local storage immediately. While
+  // waiting for its acknowledgement keep only the latest value per key.
+  const saved = () => !dirty.size && !pending.size
+  function failed(key) {
+    dirty.add(key)
+    if (!warned) report('未能保存草稿变更，请检查本机存储空间。')
+    warned = true
+  }
+  function write(key) {
+    if (pending.has(key)) return
+    dirty.delete(key)
+    const record = records.get(key)
+    let result
+    try {
+      result = record ? storage().setItem(prefix+key,JSON.stringify({text:record.text,updated:record.updated}))
+        : storage().removeItem(prefix+key)
+    } catch { failed(key); return }
+    if (!result?.then) {
+      if (saved()) warned = false
+      return
     }
-    if (!dirty.size) warned = false
-    return !dirty.size
+    function settle(ok) {
+      pending.delete(key)
+      if (dirty.has(key)) write(key)
+      else if (!ok) failed(key)
+      else if (saved()) warned = false
+    }
+    pending.set(key,Promise.resolve(result).then(()=>settle(true),()=>settle(false)))
+  }
+  async function drain() {
+    while (pending.size) await Promise.all(pending.values())
+    return saved()
+  }
+  function flush() {
+    for (const key of [...dirty]) write(key)
+    return pending.size ? drain() : saved()
   }
   function edit(record,text) {
     if (record.text === text) return
@@ -50,23 +73,13 @@ export function draftBook({uuid,report,storage = () => globalThis.workspaceStora
     if (text) records.set(record.key,record)
     else records.delete(record.key)
     dirty.add(record.key)
-    clearTimeout(timer)
-    if (text) timer = setTimeout(flush,250)
-    else flush()
+    write(record.key)
   }
   return {
-    open,edit,flush,
+    open,edit,flush,saved,
     snapshot:()=>[...records.values()],
     has:chat => records.has('chat.'+chat.id),
     list:query => [...records.values()].filter(item => item.key.startsWith('new.') &&
       (!query || item.text.toLowerCase().includes(query))).sort((a,b) => b.updated - a.updated)
   }
-}
-
-// Wait for the current writes, retry unsaved conversations, then check again
-// in the same turn. Each workspace is responsible for its own pending work.
-export async function finishWrites({flushDrafts,writes,unsaved,deleting,save}){
-  await Promise.all(writes.values())
-  await Promise.all([...unsaved].map(save))
-  return flushDrafts?.()!==false&&!writes.size&&!unsaved.size&&!deleting?.size
 }

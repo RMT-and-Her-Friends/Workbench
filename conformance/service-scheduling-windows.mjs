@@ -4,6 +4,8 @@ import {execFileSync} from 'node:child_process'
 import {copyFile,cp,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import {installStalled,exerciseRecovery} from './service-recovery.mjs'
+import {registrations,installRegistrations,checkRegistrations} from './service-registration.mjs'
 import {launch,root,getTargets} from './windows.mjs'
 
 const tmp=await mkdtemp(path.join(os.tmpdir(),'rmt-scheduling-'))
@@ -17,7 +19,10 @@ assert.equal((await getTargets(port)).length,0)
 const app=await launch({home,port,executable})
 const ui=expr=>app.main.eval(expr)
 const rpc=(method,params={})=>ui("import('./protocol.js').then(m=>m.request("+JSON.stringify(method)+","+JSON.stringify(params)+").catch(e=>({failure:e.code,detail:e.detail})))")
+const installed=new Set()
 async function install(example,name,modify){
+  assert.ok(!installed.has(name),'duplicate fixture package '+name)
+  installed.add(name)
   const folder=path.join(home,'plugins',name)
   const studio=example==='plugin-studio'
   const src=path.join(root,'packs',studio?'':'examples',example)
@@ -61,6 +66,7 @@ try{
         ctx.on('idle',async()=>{
           ctx.emit('probing',{})
           await delay(2200)
+          ctx.emit('probed',{})
           return true
         })
         ctx.register('starts',()=>starts)
@@ -104,8 +110,36 @@ try{
     assert.ok(request?.text.includes('交互仅 text-utils/local/text_stats'))
     console.log('PASS isolated approval pipe received the exact tool scope without a native dialog')
   }
+  await install('service-provider','example-guard',async({runtimeService:spec},folder)=>{
+    spec.background=true
+    spec.provides={guard:1}
+    spec.taskSource='guard'
+    spec.contract={requires:['guard.read'],quiesce:true,operations:{counts:{},run:{write:true}}}
+    await writeFile(path.join(folder,'server.mjs'),`
+      import {serve} from './service.mjs'
+      await serve('guard',1,ctx=>{
+        let reserved=0,released=0
+        ctx.on('quiesce',({signal})=>{
+          reserved++
+          ctx.emit('held',{reserved})
+          signal.addEventListener('abort',()=>{released++;ctx.emit('resumed',{released})},{once:true})
+          return true
+        })
+        ctx.register('counts',()=>({reserved,released}))
+        ctx.register('run',({id})=>{ctx.tasks.start({id,name:'本机测试任务',stop(){}});return id})
+      })
+    `)
+  })
+  const mode=await installStalled(install,tmp)
+  await installRegistrations(install,tmp)
   const stamp=await install('service-client','example-client',({frontend})=>{
-    frontend.uses={slow:1}
+    frontend.uses={slow:1,guard:1,stall:1}
+    for(const service of registrations){
+      frontend.uses[service]=1
+      frontend.servicePermissions[service]=['sample.read']
+    }
+    frontend.servicePermissions.stall=['stall.read']
+    frontend.servicePermissions.guard=['guard.read']
     frontend.servicePermissions.slow=['slow.read']
   })
   const args={caller:'example-client',stamp,service:'slow',version:1,params:{}}
@@ -158,6 +192,7 @@ try{
   assert.deepEqual(await slow('list'),[['text-utils','text-utils/local','text_stats']])
   console.log('PASS exact tool selection limits an external service to one of three installed tools')
   await ui(`import('./protocol.js').then(m=>{
+    m.runtimeEvents.addEventListener('services.event.echo.probed',()=>{window.probed=true},{once:true})
     m.runtimeEvents.addEventListener('services.event.echo.probing',()=>{window.probing=true},{once:true})
     window.disableResult=m.request('plugins.setEnabled',{name:'example-service',stamp:${JSON.stringify(echoStamp)},enabled:false})
       .then(()=>true,e=>e.detail)
@@ -172,10 +207,27 @@ try{
   assert.equal(await starts(),1)
   assert.deepEqual(await echo(),{text:'ok'})
   console.log('PASS one background start, bounded idle probe, unrelated provider still responsive, no disable on timeout')
-  assert.equal(await slow('record'),1)
+  // The timed-out legacy probe still owns a handler until it returns.
+  await app.main.wait('window.probed===true')
+  const counts=()=>rpc('services.call',{...args,service:'guard',operation:'counts'})
+  assert.deepEqual(await counts(),{reserved:0,released:0})
+  await ui(`import('./protocol.js').then(m=>{
+    m.runtimeEvents.addEventListener('services.event.guard.held',()=>{window.guardHeld=true},{once:true})
+    m.runtimeEvents.addEventListener('services.event.guard.resumed',()=>{window.guardResumed=true},{once:true})
+    window.restartRejected=m.request('updates.restart',{ticket:'fixture',confirmed:true}).then(()=>false,e=>e.detail)
+    return true
+  })`)
+  await app.main.wait('window.guardHeld===true')
+  assert.equal((await counts()).failure,'notDispatched')
+  assert.match(await ui('window.restartRejected'),/结束后再重启/)
+  await app.main.wait('window.guardResumed===true')
+  assert.deepEqual(await counts(),{reserved:1,released:1})
+  console.log('PASS peer idle timeout releases the acknowledged reservation on the original connection')
+  await exerciseRecovery({app,ui,rpc,args,slow,counts,mode})
   assert.equal((await slow('lost')).failure,'writeUnknown')
   assert.deepEqual(await echo(),{text:'ok'})
   console.log('PASS write outcome remains unknown on provider loss and the other service stays live')
+  await checkRegistrations({rpc,ui,stamp,tmp})
   await install('independent-model','example-model')
   const consumer={caller:'plugin-studio',stamp:await install('plugin-studio','plugin-studio')}
   const services=await rpc('services.list',consumer)

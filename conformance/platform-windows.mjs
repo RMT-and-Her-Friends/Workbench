@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import {createServer} from 'node:http'
 import {once} from 'node:events'
-import {launch,root,getTargets} from './windows.mjs'
+import {launch,root,getTargets,setValue} from './windows.mjs'
 
 const folder=await mkdtemp(path.join(os.tmpdir(),'rmt-architecture-'))
 const home=path.join(folder,'home'),appDir=path.join(folder,'app'),plugins=path.join(appDir,'plugins')
@@ -84,6 +84,17 @@ async function install(from,name,files=[],taskMode=false){
   const result=await call('plugins.setEnabled',{name,stamp:p.stamp,enabled:true})
   assert.ok(!result.failure,result.failure)
   return p.stamp
+}
+async function reload(){
+  await ui('window.beforeReload=true;setTimeout(()=>location.reload(),20);true')
+  await wait('!window.beforeReload&&document.documentElement.dataset.ready==="true"')
+}
+async function enableAI(enabled){
+  const name='rmt-ai-service'
+  const {stamp}=(await call('tools.catalog')).plugins.find(p=>p.name===name)
+  const result=await call('plugins.setEnabled',{name,stamp,enabled})
+  assert.ok(!result.failure,result.failure)
+  assert.equal((await call('services.list')).some(s=>s.name==='ai'),enabled)
 }
 const snapshot=()=>call('tasks.snapshot')
 const checkTasks=expr=>wait("import('./protocol.js').then(async m=>{const {active,recent}=await m.request('tasks.snapshot',{});return "+expr+"})")
@@ -199,9 +210,7 @@ try{
   const [a,b]=(await snapshot()).active
   assert.equal(a.name,b.name)
   assert.notEqual(a.id,b.id)
-  await ui('setTimeout(()=>location.reload(),20);true')
-  await new Promise(r=>setTimeout(r,1000))
-  await wait('document.documentElement.dataset.ready==="true"')
+  await reload()
   await click('alternative')
   assert.deepEqual((await snapshot()).active.map(t=>t.id).sort(),[a.id,b.id].sort())
   await click('stop-'+a.id)
@@ -210,29 +219,70 @@ try{
   await click('stop-'+b.id)
   await checkTasks('active.length===0')
   console.log('PASS same-name runs survive page reload, scoped control via alternative workspace')
+  await wait('!!'+role('ask'))
   for(const [key,value] of Object.entries({base:'http://127.0.0.1:'+server.address().port+'/v1',model:'local',question:'你好'})){
     await ui("document.querySelector('[data-field="+key+"]').value="+JSON.stringify(value))
   }
   await click('ask')
   await checkTasks('active.length===1&&active[0].source==="chat"')
-  await ui('setTimeout(()=>location.reload(),20);true')
-  await new Promise(r=>setTimeout(r,900))
+  await reload()
   await click('alternative')
   await wait("document.querySelector('dialog[open] pre')?.textContent.includes('本机模型回答')")
   await click('alternative-close')
-  await new Promise(r=>setTimeout(r,3300))
+  await checkTasks('active.length===0')
   console.log('PASS public AI generation and stream without official chat')
+  await enableAI(false)
+  await reload()
+  await click('alternative')
+  await wait('!!'+role('ai-unavailable'))
+  assert.equal(await ui('!!'+role('ask')),false)
+  await click('save-run')
+  await checkTasks('active.length===2')
+  const pair=(await snapshot()).active
+  assert.equal(pair[0].name,pair[1].name)
+  for(const job of pair){
+    await click('stop-'+job.id)
+    await checkTasks('recent.some(t=>t.id==='+JSON.stringify(job.id)+'&&t.state==="stopped")')
+  }
+  await checkTasks('active.length===0')
+  await click('alternative-close')
+  await enableAI(true)
+  console.log('PASS independent macro save, run and stop with the AI service disabled')
   await stop()
   await stage(['rmt-macro.zip','rmt-chat.zip','rmt-task-center.zip','rmt-island.zip'])
   await start()
   const editor=await app.main.workspace('rmt-macro')
-  await editor.wait("document.querySelectorAll('[data-macro-id]').length>=2")
+  await editor.wait("document.querySelectorAll('[data-macro-id]').length>=4")
   const chat=await app.main.workspace('rmt-chat')
   await chat.wait("!!document.querySelector('[data-role=chat-item]')")
   await chat.eval("document.querySelector('[data-role=chat-item]').click();true")
   await chat.wait("document.querySelector('.messages')?.textContent.includes('本机模型回答')")
   assert.ok((await snapshot()).recent.some(t=>t.id===a.id&&t.state==='stopped'))
+  for(const job of pair)assert.ok((await snapshot()).recent.some(t=>t.id===job.id&&t.state==='stopped'))
   console.log('PASS official workspaces restore the same library, conversation and task history')
+  const draft='保留在本机的后续草稿'
+  await setValue(chat,'[data-role=composer]',draft)
+  await click('alternative')
+  await click('save-run')
+  await checkTasks('active.length===2')
+  const live=(await snapshot()).active
+  assert.equal(live[0].name,live[1].name)
+  await reload()
+  const restored=await app.main.workspace('rmt-chat')
+  await restored.wait("!!document.querySelector('[data-role=chat-item]')")
+  await restored.eval("document.querySelector('[data-role=chat-item]').click();true")
+  await restored.wait("document.querySelector('[data-role=composer]').value==="+JSON.stringify(draft))
+  assert.deepEqual((await snapshot()).active.map(t=>t.id).sort(),live.map(t=>t.id).sort())
+  await click('alternative')
+  await click('stop-'+live[1].id)
+  await checkTasks('active.length===1')
+  assert.equal((await snapshot()).active[0].id,live[0].id)
+  await click('stop-'+live[0].id)
+  await checkTasks('active.length===0')
+  for(const job of live)assert.equal((await snapshot()).recent.filter(t=>t.id===job.id&&t.state==='stopped').length,1)
+  await click('alternative-close')
+  await setValue(restored,'[data-role=composer]','')
+  console.log('PASS unsent follow-up, two equal task names and unique terminal records after reload on the same profile')
 }catch(e){
   console.error(folder)
   if(app)console.error(await ui("({dialog:document.querySelector('dialog[open] pre')?.textContent,toast:document.querySelector('.toast')?.textContent})").catch(()=>null))

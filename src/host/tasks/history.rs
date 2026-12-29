@@ -234,9 +234,7 @@ impl Service {
         for mut t in self.active.clone() {
             t.state = State::Error;
             t.result = "上次退出时未收到执行结果，运行已中断。".into();
-            if self.report("finish", t).is_ok() {
-                self.revision += 1;
-            }
+            let _ = self.report("finish", t);
         }
         self.history_revision = self.revision;
         self.store = Some(HistoryWriter::new(path, migrate.then_some(bytes)));

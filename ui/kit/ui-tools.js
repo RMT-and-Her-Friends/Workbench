@@ -1,14 +1,12 @@
-import {publishCatalog,changePlugin} from '../../sdk/platform/plugin-runtime.js'
-import {reviewDisable} from './updates.js'
+import {publishCatalog,changePlugin,reviewDisable,request} from './ui-platform.js'
 import {h,icon} from '../../sdk/platform/dom.js'
-import {request} from '../../sdk/platform/protocol.js'
 import {pluginViews} from '../../sdk/platform/contributions.js'
-import {find,role,notify,detail} from './controls.js'
-import {sources,policyLabels,policyOptions} from './source-policy.js'
-export {sources as policySources,help as policyHelp,modes as policyModes} from './source-policy.js'
+import {find,role,notify,detail} from './ui-controls.js'
+import {sources,policyLabels,policyOptions} from './ui-source-policy.js'
+export {sources as policySources,help as policyHelp,modes as policyModes} from './ui-source-policy.js'
 
 export const catalog = new Map()
-let actions = []
+let actions = [],discovering=false
 export const pluginsByName = new Map()
 const refresh = role('tool-refresh'), serversView = role('tool-servers')
 const pluginsView = role('plugins'), pluginList = find('.plugin-list')
@@ -74,7 +72,7 @@ function capabilityNames(value) {
 function hostDetails(host) {
   const version = typeof host?.version === 'string' ? host.version.trim() : ''
   const names = capabilityNames(host?.capabilities)
-  const title = '工作台 '+(version || '版本未知')
+  const title = '工作台 '+(version || '版本未知')+(host?.platform?' · '+host.platform.os+' '+host.platform.arch:'')
   if (!names.length) return h('div','',title)
   const details = h('details','host-capabilities',
     h('summary','',icon('down'),title,h('span','',names.length+' 项能力')),
@@ -89,6 +87,8 @@ function pluginRequirements(p,host) {
   const lines = []
   if (version) lines.push(h('div','','需要工作台 ',h('bdi','',version)))
   if (names.length) lines.push(h('div','','所需能力　',h('bdi','',names.join('、'))))
+  const missingDesktop=capabilityNames(p.platform?.missingOptional)
+  if (missingDesktop.length) lines.push(h('div','','缺少可选桌面能力　',h('bdi','',missingDesktop.join('、'))))
   if (p.compatible === false) {
     const reason = typeof p.compatibilityError === 'string' ? p.compatibilityError.trim() : ''
     const available = capabilityNames(host?.capabilities)
@@ -109,7 +109,8 @@ function renderPluginViews(plugin,target) {
   })
 }
 
-export function initTools({tools,flows=[],servers:services,plugins,pluginWarnings,pluginDir,host,policyDomains=[]}) {
+export function initTools({tools,toolsReady=true,flows=[],servers:services,plugins,pluginWarnings,pluginDir,host,policyDomains=[]}) {
+  discovering=!toolsReady
   actions=[...tools,...flows]
   catalog.clear()
   for(const item of tools)catalog.set(item.name,item)
@@ -171,15 +172,16 @@ function renderSidePlugins(plugins,warnings,host) {
   for (const p of plugins) {
     const ids = p.servers.map(id => p.bundled || id === p.name ? id : p.name+'/'+id)
     const services = servers.filter(s => ids.includes(s.id))
-    const offline = services.some(s=>!s.online)
+    const pending=discovering&&services.length>0
+    const offline = !pending&&services.some(s=>!s.online)
     const incompatible = p.compatible === false
-    const status = h('small','',incompatible ? '不兼容' : !p.enabled ? '已停用' : offline ? '离线' : p.warnings.length ? '有提示' : '已启用')
+    const status = h('small','',incompatible ? '不兼容' : !p.enabled ? '已停用' : pending ? '正在加载' : offline ? '离线' : p.warnings.length ? '有提示' : '已启用')
     status.dataset.status = incompatible ? 'warning' : !p.enabled ? 'off' : offline || p.warnings.length ? 'warning' : 'online'
     const header = h('summary','',icon('down'),h('span','',p.displayName || p.name),status)
     const info = h('div','side-info',h('div','',[p.name,p.version].filter(Boolean).join(' · ')))
     if (p.description) info.append(h('div','',p.description))
     info.append(...pluginRequirements(p,host))
-    for (const s of services) info.append(h('div','',s.id+' · '+servicePolicy(s)+' · '+(s.online ? s.count+' 个工具' : s.error || '离线')))
+    for (const s of services) info.append(h('div','',s.id+' · '+servicePolicy(s)+' · '+(pending ? '正在加载' : s.online ? s.count+' 个工具' : s.error || '离线')))
     for (const detail of p.warnings) info.append(h('div','',detail))
     info.append(...renderPluginViews(p,'plugin.sidebar'))
     const group = h('details','',header,info)
@@ -191,17 +193,17 @@ function renderSidePlugins(plugins,warnings,host) {
 
 export function serverList() {
   const online = servers.filter(s => s.online).length
-  const offline = online < servers.length
+  const offline = !discovering&&online < servers.length
   serversView.dataset.offline = String(offline)
-  serversView.querySelector('summary span').textContent = servers.length ? online + '/' + servers.length + ' 可用' : '暂无服务'
+  serversView.querySelector('summary span').textContent = discovering ? '正在加载工具…' : servers.length ? online + '/' + servers.length + ' 可用' : '暂无服务'
   refresh.querySelector('span').textContent = refresh.disabled ? '正在刷新…' : offline ? '刷新并重连' : '刷新列表'
   find('.server-list').replaceChildren(...servers.map(s => {
     const name = h('bdi','',s.name || s.id)
     const meta = [s.external ? '外部' : '', s.id !== name.textContent ? s.id : '', s.version, servicePolicy(s)].filter(Boolean)
-    const row = h('div','server-row',name,h('span','',meta.join(' · ')),h('small','',s.online ? s.count + ' 个工具' : '离线'))
+    const row = h('div','server-row',name,h('span','',meta.join(' · ')),h('small','',discovering ? '正在加载' : s.online ? s.count + ' 个工具' : '离线'))
     row.dataset.role = 'tool-server'
     row.dataset.server = s.id
-    row.dataset.online = String(s.online)
+    if(!discovering)row.dataset.online = String(s.online)
     if (!s.online && s.error) row.append(h('div','server-error',s.error))
     return row
   }))

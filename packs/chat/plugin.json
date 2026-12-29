@@ -1,18 +1,20 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "rmt-chat",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "displayName": "AI 对话",
   "description": "管理对话历史、草稿、模型和工具调用。",
   "extensions": {
     "local.rmt.workbench": {
       "requires": {
-        "host": ">=0.9.8, <1.0.0",
+        "host": ">=0.10.0, <1.0.0",
         "capabilities": [
           "tasks.v1",
+          "tasks.interruptions.v1",
           "services.v1",
           "services.requiredOperations.v1",
-          "sdk.workspace.v3"
+          "sdk.workspace.v3",
+          "sdk.workspace.initialize.v1"
         ]
       },
       "frontend": {
@@ -44,17 +46,21 @@
         ],
         "modules": [
           "workspace-theme.js",
+          "ui-platform.js",
           "workspace-layout.js",
-          "workspace-keymap.js",
-          "workspace-controls.js",
-          "workspace-source-policy.js",
-          "workspace-sidebars.js",
-          "workspace-security.js",
+          "ui-keymap.js",
+          "ui-controls.js",
+          "ui-source-policy.js",
+          "ui-sidebars.js",
+          "ui-security.js",
           "workspace-session-view.js",
-          "workspace-tools.js",
+          "ui-tools.js",
           "shortcuts.js",
           "bridge.js",
           "drafts.js",
+          "conversation-writes.js",
+          "conversation-session.js",
+          "generations.js",
           "history.js",
           "markdown.js",
           "review.js",
@@ -74,6 +80,7 @@
             "search",
             "streams",
             "put",
+            "writeStatus",
             "delete",
             "revoke",
             "models",

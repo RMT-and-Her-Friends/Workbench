@@ -1,6 +1,6 @@
 //! Non-activating plugin windows. Each gets a private message channel
 //! without access to the main WebView IPC bridge.
-use crate::{geometry::work_area, host};
+use crate::{chrome, geometry::work_area, host};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -16,7 +16,7 @@ use windows::Win32::{
         GetForegroundWindow, GetWindowRect, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow,
     },
 };
-use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilderExtWindows};
+use wry::{WebContext, WebView, WebViewBuilderExtWindows};
 
 #[derive(Default)]
 pub struct Overlays(HashMap<String, Overlay>);
@@ -49,7 +49,7 @@ impl Overlays {
         };
         let key = request["key"].as_str().unwrap_or_default().to_owned();
         match request["op"].as_str() {
-            Some("showMain") => crate::window::show(main),
+            Some("showMain") => chrome::show(main),
             Some("dispose") => {
                 self.0.remove(&key);
             }
@@ -147,7 +147,7 @@ impl Surface {
             .with_inner_size(LogicalSize::new(width, height))
             .build(target)
             .ok()?;
-        let view = crate::window::webview(context)
+        let view = chrome::webview(context)
             .with_custom_protocol("overlay".into(), move |_, _| {
                 wry::http::Response::builder()
                     .header("Content-Type", "text/html; charset=utf-8")
@@ -164,7 +164,6 @@ impl Surface {
                 url == "overlay://localhost/index.html"
                     || url == "http://overlay.localhost/index.html"
             })
-            .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
             .with_ipc_handler(move |req| {
                 let body = req.into_body();
                 if body.len() <= 2048 {
@@ -432,7 +431,7 @@ impl TaskWindows {
                             .iter()
                             .any(|r| row(&r)))
                 {
-                    crate::window::show(main);
+                    chrome::show(main);
                     let _ = view.evaluate_script(&format!("window.rmtShowTasks?.({})", msg["id"]));
                 }
             } else if w.control

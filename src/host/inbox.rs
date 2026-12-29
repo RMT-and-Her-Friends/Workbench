@@ -78,23 +78,21 @@ impl Inbox {
         #[cfg(windows)]
         let counts = tasks.counts();
         let result = f(&mut tasks);
-        if old != tasks.revision()
-            && let Some(proxy) = &self.events
-        {
+        if let Some(change) = tasks.changes_since(old) {
             tasks.persist();
-            let (waiting, errors) = tasks.counts();
-            #[cfg(windows)]
-            if counts != (waiting, errors) {
-                let _ = proxy.send_event(host::Event::Tray(crate::tray::Action::Status(
-                    crate::tray::Status::new(waiting, errors),
-                )));
-            }
-            if !tasks.epoch().is_empty() {
-                host::send(
-                    proxy,
-                    json!({"epoch":tasks.epoch(),"event":"tasks.changed",
-                "data":{"revision":tasks.revision(),"waiting":waiting,"errors":errors}}),
-                );
+            if let Some(proxy) = &self.events {
+                #[cfg(windows)]
+                if counts != (change.waiting, change.errors) {
+                    let _ = proxy.send_event(host::Event::Tray(crate::tray::Action::Status(
+                        crate::tray::Status::new(change.waiting, change.errors),
+                    )));
+                }
+                if !tasks.epoch().is_empty() {
+                    host::send(
+                        proxy,
+                        json!({"epoch":tasks.epoch(),"event":"tasks.changed","data":change}),
+                    );
+                }
             }
         }
         result
@@ -164,10 +162,18 @@ impl Inbox {
         if !self.finish_review(serial) {
             return None;
         }
-        let req = serde_json::from_str::<host::Request>(raw).ok()?;
+        let mut req = serde_json::from_str::<host::Request>(raw).ok()?;
         if approved && self.tasks.borrow().epoch() == req.epoch {
             self.forward(tx, raw, (req.method == "services.call").then_some(&req))
         } else {
+            if req.method == "services.recover" && req.params["action"] == "confirm" {
+                // Release immediately even if the user closed the originating
+                // page. A zero id cannot resolve the original UI request.
+                req.params["action"] = json!("cancel");
+                let mut cancel = req.clone();
+                cancel.id = 0;
+                let _ = self.forward(tx, &json!(cancel).to_string(), None);
+            }
             Some(
                 host::response(
                     &req.epoch,
@@ -186,9 +192,10 @@ impl Inbox {
             if req.method == "plugins.setEnabled" && req.params["enabled"] == true {
                 // Obtain requested runtime capabilities from the installed package.
                 // The calling page cannot supply or hide the list in the prompt.
-                let registry = self.ui.as_ref()?.lock().ok()?.modules.upgrade();
-                if let Some(spec) = registry.and_then(|r| {
-                    r.runtime_spec(req.params["name"].as_str()?, req.params["stamp"].as_str()?)
+                let directory = self.ui.as_ref()?.lock().ok()?.modules.upgrade();
+                if let Some(spec) = directory.and_then(|r| {
+                    r.snapshot()
+                        .runtime_spec(req.params["name"].as_str()?, req.params["stamp"].as_str()?)
                 }) {
                     contract = spec;
                 }
@@ -211,9 +218,9 @@ impl Inbox {
             }
             if req.method == "services.call" {
                 let admitted = crate::services::tick();
-                let registry = self.ui.as_ref()?.lock().ok()?.modules.upgrade();
-                let provider = registry.and_then(|registry| {
-                    registry
+                let directory = self.ui.as_ref()?.lock().ok()?.modules.upgrade();
+                let provider = directory.and_then(|r| {
+                    r.snapshot()
                         .runtime(req.params["service"].as_str()?)
                         .filter(|p| req.params["version"] == p.version)
                 });
@@ -279,7 +286,7 @@ impl Inbox {
                     call.cancel();
                     false
                 });
-                self.tasks.borrow_mut().begin(&req.epoch)
+                self.change_tasks(|tasks| tasks.begin(&req.epoch))
             }
             return self.forward(tx, raw, (req.method == "services.call").then_some(&req));
         }

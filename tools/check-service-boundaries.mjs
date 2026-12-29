@@ -7,7 +7,7 @@ import {root} from './test-scope.mjs'
 const host='rmt-workbench'
 const services=['rmt-macro-service','rmt-ai-service']
 const ui=['tao','wry','webview2-com','webview2-com-sys']
-const shared=['rmt-protocol','rmt-runtime','rmt-tool-contract','rmt-tool-executor','rmt-service-sdk']
+const shared=['rmt-protocol','rmt-service-contract','rmt-runtime','rmt-tool-contract','rmt-tool-executor','rmt-service-sdk']
 const rules=new Map([
   [host,[...services,'rmt-tool-executor','rmt-service-sdk']],
   ...services.map(name=>[name,[host,...services.filter(other=>other!==name),...ui]]),

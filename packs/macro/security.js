@@ -1,4 +1,4 @@
-import {request} from './bridge.js'
+import {request,features} from './bridge.js'
 import {h} from '../../sdk/core.js'
 
 export function trustPanel(state,monitor){
@@ -15,7 +15,8 @@ export function trustPanel(state,monitor){
       const rows=data.rows.map(row=>{
         const action=(op,label)=>button('permission-'+op,label,()=>change(row,op,revision))
         const line=h('div','access-buttons')
-        if(row.blocked)line.append(action('unblock','解除禁止'))
+        if(!features.editTrust)line.append(h('small','','当前宏服务仅支持查看'))
+        else if(row.blocked)line.append(action('unblock','解除禁止'))
         else{
           if(row.needsTrust)line.append(action('trust','信任'))
           if(row.trusted)line.append(action('revoke','撤销信任'))
@@ -30,6 +31,7 @@ export function trustPanel(state,monitor){
       return rows
     },
     async apply(row,op,revision,active){
+      if(!features.editTrust)throw Error('当前宏服务仅支持查看。')
       const params={macroId:row.id,revision,op}
       if(op==='trust'){
         const {ticket}=await request('macro.permission',params)

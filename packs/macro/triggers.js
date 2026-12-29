@@ -2,7 +2,7 @@ import {h,icon} from '../../sdk/core.js'
 import {bindingIssue,offerDefinition,savedDefinition} from './tool-definition.js'
 import {detail,tool} from '../../sdk/workspace.js'
 import {macroPolicies} from './tool-policies.js'
-import {request,runtimeEvents} from './bridge.js'
+import {request,runtimeEvents,features} from './bridge.js'
 import {fields, validateArgs} from './fields.js'
 import {actionFields, actionIssue} from './action.js'
 import {button, canProbe, toolNode} from './steps.js'
@@ -194,6 +194,10 @@ function calendar(t) {
     const current = ++revision
     preview.textContent = t.enabled ? calendarIssue(t) : '已停用'
     if (preview.textContent) return
+    if(!features.calendar){
+      preview.textContent='当前宏服务不支持预览，请核对已有计划。'
+      return
+    }
     try {
       const result = await request('macro.calendar',t)
       if (current === revision) preview.textContent = calendarPreview(result)
@@ -391,7 +395,7 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
     dialog.inert = true
     try {
       for (const [i,t] of draft.entries()) {
-        if (!t.enabled || t.kind !== 'schedule') continue
+        if (!features.calendar || !t.enabled || t.kind !== 'schedule') continue
         if (!(await request('macro.calendar',t)).empty) continue
         const old = item.triggers?.find(rule => rule.id === t.id)
         if (old?.enabled && ['kind','repeat','date','time','day','weekdays','startDate','endDate']
@@ -417,6 +421,7 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
     if(t.kind==='poll')t.edge = edge === 'falling' ? edge : 'rising'
   }
   for (const [kind,[title]] of Object.entries(types)) {
+    if(kind==='daily'&&!features.calendar)continue
     const b = button('trigger-add-'+kind,title,() => {
       const t = {id:uuid(),enabled:true,kind}
       if (kind === 'hotkey') t.key = 'F8'

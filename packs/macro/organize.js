@@ -1,7 +1,7 @@
 import {h} from '../../sdk/core.js'
 import {windowLabel} from './window.js'
 import {argumentSizeIssue} from './fields.js'
-import {request} from './bridge.js'
+import {assistant} from './bridge.js'
 import {detail} from '../../sdk/workspace.js'
 import {button,validate} from './steps.js'
 import {candidates,gap,materialize,selected} from './organize-rules.js'
@@ -58,7 +58,7 @@ export function organizer({list,rows,tools,names,steps,uuid,submit,timeline,hint
     h('p','','默认仅发送勾选项的动作类型、来源、间隔、窗口代号和候选列表。'),
     controls.label,details.label,images.label,h('div','mr-send',send,stop))
   panel.append(external,status,result)
-  let mode='raw',options,error,job,events=[],offers=[],timing
+  let mode='raw',service,options,error,job,events=[],offers=[],timing
   const accepted=new Set()
   const tabs=new Map()
   function tab(id,label){
@@ -75,15 +75,16 @@ export function organizer({list,rows,tools,names,steps,uuid,submit,timeline,hint
   tab('raw','原始录制')
   tab('local','本地整理')
   tab('ai','AI 整理')
-  if(rows.length)request('ai.organizers').then(data=>{
+  if(rows.length)assistant('organize').then(api=>{
     if(!dialog.open)return
-    options=data
-    for(const p of data.plugins)tab(p.id,p.title+' · '+p.plugin)
+    service=api
+    options=api.settings
+    for(const p of options.plugins)tab(p.id,p.title+' · '+p.plugin)
     if(mode==='ai')refresh()
-  },e=>{error=detail(e);if(dialog.open&&mode==='ai')refresh()})
+  },e=>{error=(e.detail||e.message||detail(e))+' 可切换到本地整理。';if(dialog.open&&mode==='ai')refresh()})
 
   function cancel(){
-    if(job)request('ai.cancelOrganize',{id:job}).catch(()=>{})
+    if(job)service.cancel(job).catch(()=>{})
     job=null
   }
   function footer(){
@@ -170,12 +171,11 @@ export function organizer({list,rows,tools,names,steps,uuid,submit,timeline,hint
     if(job||send.disabled)return
     const id=job=uuid()
     refresh('正在整理…')
-    const {base,model}=options
     const context=contextFor(events,offers,timing,details.input.checked,controls.input.checked)
     const frames=mode==='ai'&&images.input.checked?
       events.map(({index})=>({index,image:rows[index-1].frame})).filter(f=>f.image):[]
     try{
-      const data=await request('ai.organize',{id,base,model,provider:mode,context,frames})
+      const data=await service.execute({id,provider:mode,context,frames})
       if(job===id)show(data.suggestions,data.summary)
     }catch(e){
       if(job===id)status.textContent=detail(e)+' 可切换到本地整理。'

@@ -380,7 +380,12 @@ impl Drop for Installation {
 }
 
 impl Manager {
-    pub(super) fn import_package(&mut self, root: &Path, params: &Value) -> Result<Value, String> {
+    pub(super) fn import_package(
+        &mut self,
+        write: &mut crate::native::receipts::Write,
+        root: &Path,
+        params: &Value,
+    ) -> Result<Value, String> {
         let revision = params["revision"].as_str().ok_or(CONFLICT)?;
         let (mut current, _) = self.book.open(root, Some(revision))?;
         let incoming = check_items(&params["items"])?;
@@ -402,7 +407,7 @@ impl Manager {
         request["library"] = library;
         let (result, _) = self
             .shared
-            .with_unused(&reserved, || self.book.save(root, &request))?;
+            .with_unused(&reserved, || self.book.save(write, root, &request))?;
         installation.dir = None;
         Ok(result)
     }
@@ -460,7 +465,9 @@ mod tests {
         let Temp(ref root) = Temp::new();
         let mut manager = Manager::default();
         let (params, path) = prepare(&manager, root);
-        let saved = manager.import_package(root, &params).unwrap();
+        let saved = manager
+            .import_package(&mut Default::default(), root, &params)
+            .unwrap();
         let (opened, _) = manager
             .book
             .open(root, Some(saved["revision"].as_str().unwrap()))
@@ -473,7 +480,11 @@ mod tests {
             1
         );
         assert!(manager.packages.take(&params["ticket"]).is_err());
-        assert!(manager.import_package(root, &params).is_err());
+        assert!(
+            manager
+                .import_package(&mut Default::default(), root, &params)
+                .is_err()
+        );
         assert!(path.exists());
     }
 
@@ -489,14 +500,23 @@ mod tests {
             .shared
             .handle(&json!({"op":"set","name":"count_导入","value":1}))
             .unwrap();
-        let err = manager.import_package(root, &params).unwrap_err();
+        let err = manager
+            .import_package(&mut Default::default(), root, &params)
+            .unwrap_err();
         assert!(err.contains("共享变量名称已变化"));
         assert!(!root.join("macros/library.json").exists());
         // An omitted reservation cannot silently turn into a shared binding.
         params["sharedNames"] = json!([]);
-        assert_eq!(manager.import_package(root, &params).unwrap_err(), STALE);
+        assert_eq!(
+            manager
+                .import_package(&mut Default::default(), root, &params)
+                .unwrap_err(),
+            STALE
+        );
         params["sharedReuse"] = json!(["count_导入"]);
-        manager.import_package(root, &params).unwrap();
+        manager
+            .import_package(&mut Default::default(), root, &params)
+            .unwrap();
     }
 
     #[test]
@@ -512,7 +532,11 @@ mod tests {
         ]});
         let (saved, _) = manager
             .book
-            .save(root, &json!({"revision":"","library":lib}))
+            .save(
+                &mut Default::default(),
+                root,
+                &json!({"revision":"","library":lib}),
+            )
             .unwrap();
         let mut params = json!({"revision":saved["revision"],"sharedNames":[],
         "items":[{"kind":"macro","id":"new","name":"新宏","steps":[
@@ -524,7 +548,7 @@ mod tests {
         ]}]});
         assert!(
             manager
-                .import_package(root, &params)
+                .import_package(&mut Default::default(), root, &params)
                 .unwrap_err()
                 .contains("缺少引用")
         );
@@ -532,7 +556,11 @@ mod tests {
         for (field, value) in [("id", "dangling"), ("parent", "dir"), ("name", "原有")] {
             let mut bad = params.clone();
             bad["items"][0][field] = json!(value);
-            assert!(manager.import_package(root, &bad).is_err());
+            assert!(
+                manager
+                    .import_package(&mut Default::default(), root, &bad)
+                    .is_err()
+            );
         }
         assert_eq!(manager.book.open(root, None).unwrap().0["library"], lib);
     }
@@ -544,12 +572,16 @@ mod tests {
         let mut params = json!({"revision":"","sharedNames":[],
             "items":[{"kind":"macro","id":"first","name":"动作","steps":[],
                 "action":{"inputs":[{"name":"数量","type":"number"}]}}]});
-        let saved = manager.import_package(root, &params).unwrap();
+        let saved = manager
+            .import_package(&mut Default::default(), root, &params)
+            .unwrap();
         let (before, _) = Book::default().open(root, None).unwrap();
         params["revision"] = saved["revision"].clone();
         params["items"][0]["id"] = json!("second");
         params["items"][0]["name"] = json!("动作 2");
-        manager.import_package(root, &params).unwrap();
+        manager
+            .import_package(&mut Default::default(), root, &params)
+            .unwrap();
         let (after, _) = Book::default().open(root, None).unwrap();
         let items = &after["library"]["items"];
         assert_eq!(items[0], before["library"]["items"][0]);
@@ -582,8 +614,15 @@ mod tests {
         let mut omitted = params.clone();
         omitted["sharedNames"] = json!(["忽略"]);
         omitted["items"][1]["steps"] = json!([]);
-        assert_eq!(manager.import_package(root, &omitted).unwrap_err(), STALE);
-        let saved = manager.import_package(root, &params).unwrap();
+        assert_eq!(
+            manager
+                .import_package(&mut Default::default(), root, &omitted)
+                .unwrap_err(),
+            STALE
+        );
+        let saved = manager
+            .import_package(&mut Default::default(), root, &params)
+            .unwrap();
         let (opened, triggers) = Book::default().open(root, None).unwrap();
         assert!(triggers.is_empty());
         assert_eq!(opened["library"]["items"], params["items"]);
@@ -597,13 +636,15 @@ mod tests {
                 "action":{"output":"共享.包内.值"}}]});
         assert!(
             manager
-                .import_package(root, &again)
+                .import_package(&mut Default::default(), root, &again)
                 .unwrap_err()
                 .contains("当前宏库已有")
         );
         again["sharedNames"] = json!([]);
         again["sharedReuse"] = json!(["包内"]);
-        let reused = manager.import_package(root, &again).unwrap();
+        let reused = manager
+            .import_package(&mut Default::default(), root, &again)
+            .unwrap();
         assert_eq!(reused["sharedIds"], saved["sharedIds"]);
     }
 
@@ -632,7 +673,11 @@ mod tests {
                         .unwrap();
                 }
             }
-            assert!(manager.import_package(root, &params).is_err());
+            assert!(
+                manager
+                    .import_package(&mut Default::default(), root, &params)
+                    .is_err()
+            );
             assert!(!path.parent().unwrap().exists());
             assert!(!root.join("macros/library.json").exists());
         }

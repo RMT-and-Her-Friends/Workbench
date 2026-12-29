@@ -191,7 +191,7 @@ mod tests {
     use crate::mcp::instance_tests::{Home, fixture_with_settings, until};
     use std::{fs, sync::mpsc};
 
-    fn fixture() -> (Home, Arc<Registry>, Value) {
+    fn fixture() -> (Home, Arc<crate::extensions::Extensions>, Value) {
         let (home, registry) = fixture_with_settings(
             json!({
                 "services":{"worker":{"instance":"shared"}},
@@ -205,7 +205,7 @@ mod tests {
             }),
             include_str!("../../conformance/fixtures/instances.mjs"),
         );
-        let catalog = registry.snapshot();
+        let catalog = registry.tools.snapshot();
         let plugin = catalog["plugins"]
             .as_array()
             .unwrap()
@@ -225,12 +225,12 @@ mod tests {
 
     fn sync(
         calls: &mut Calls,
-        registry: &Arc<Registry>,
+        registry: &Arc<crate::extensions::Extensions>,
         method: &str,
         params: Value,
     ) -> Result<Value, String> {
         calls
-            .handle(registry, "one", method, params, |_| {
+            .handle(&registry.tools, "one", method, params, |_| {
                 panic!("unexpected dispatch")
             })
             .map(Option::unwrap)
@@ -238,14 +238,14 @@ mod tests {
 
     fn start(
         calls: &mut Calls,
-        registry: &Arc<Registry>,
+        registry: &Arc<crate::extensions::Extensions>,
         ticket: &Value,
     ) -> mpsc::Receiver<Result<Value, String>> {
         let (tx, rx) = mpsc::channel();
         assert!(
             calls
                 .handle(
-                    registry,
+                    &registry.tools,
                     "one",
                     "views.run",
                     json!({"ticket":ticket,"confirmed":true}),
@@ -264,7 +264,7 @@ mod tests {
         let (_home, registry, params) = fixture();
         let mut calls = Calls::default();
         calls.reset("one");
-        let tools = registry.entries();
+        let tools = registry.tools.entries();
         let second = tools
             .iter()
             .find(|e| e.spec["plugin"] == "probe" && e.spec["rawName"] == "second")
@@ -309,7 +309,7 @@ mod tests {
         let run = json!({"ticket":ticket});
         assert!(
             calls
-                .handle(&registry, "another", "views.run", run.clone(), |_| {})
+                .handle(&registry.tools, "another", "views.run", run.clone(), |_| {})
                 .is_err()
         );
         assert!(
@@ -343,7 +343,7 @@ mod tests {
             .is_err()
         );
         drop(tools);
-        registry.shutdown();
+        registry.tools.shutdown();
     }
 
     #[test]
@@ -353,6 +353,7 @@ mod tests {
         calls.reset("one");
         let policy = |mode| {
             registry
+                .tools
                 .set_policy(
                     serde_json::from_value(json!({
                         "plugin":"probe","stamp":params["stamp"],"mode":mode,"source":"global"
@@ -384,7 +385,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
         assert_eq!(result.unwrap_err(), crate::domain::CHANGED);
-        registry.shutdown();
+        registry.tools.shutdown();
     }
 
     #[test]
@@ -425,6 +426,6 @@ mod tests {
             );
         }
         fs::write(data.join("release"), "").unwrap();
-        registry.shutdown();
+        registry.tools.shutdown();
     }
 }

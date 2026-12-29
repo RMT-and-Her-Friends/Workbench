@@ -1,6 +1,6 @@
 import {publishCatalog,openPluginUpdates,detail,notify} from '../../sdk/workspace.js'
 import {h} from '../../sdk/core.js'
-import {request,runtimeEvents} from './bridge.js'
+import {request,runtimeEvents,features} from './bridge.js'
 import {bindingTools,button,stepTitle,describe} from './steps.js'
 import {walkSteps} from './action-links.js'
 import {exportPackage,importPackage} from './package-graph.js'
@@ -176,6 +176,7 @@ export function packageTools({items,uuid,preview,sharedNames,snapshot,appendPack
     const info=inspectPackage(plan.items,tools,inventory)
     const resources=data.resources===undefined?[]:data.resources
     const external=checkImages(info.images,resources)
+    if(resources.length&&!features.importImages)throw Error('当前宏服务无法导入带图片资源的宏包。')
     const panel=overview(plan.items,info,true)
     if(resources.length)panel.append(h('p','',resources.length+' 张图片将在确认时校验，另存到新的宏资源目录并更新引用。'))
     if(external.length)panel.append(section('未附带图片 · '+external.length+' 个原路径需核对',external,true))

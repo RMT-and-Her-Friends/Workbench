@@ -1,5 +1,5 @@
 import {h} from '../../sdk/core.js'
-import {request} from './bridge.js'
+import {assistant,features} from './bridge.js'
 import {confirmAction} from '../../sdk/workspace.js'
 import {button} from './steps.js'
 import {targetEditor,targetIssue,targetSummary} from './target.js'
@@ -114,7 +114,7 @@ function analysis({original,message,runId,controls,uuid,accept}){
   provider.dataset.role='repair-provider'
   provider.ariaLabel='分析服务'
   status.role='status'
-  let config,image,pending,closed=false
+  let service,config,image,pending,closed=false
   const stop=action('cancel','取消',()=>{cancel();status.textContent='已取消。'})
   stop.hidden=true
   root.append(stop)
@@ -124,7 +124,7 @@ function analysis({original,message,runId,controls,uuid,accept}){
     stop.hidden=true
   }
   function cancel(){
-    if(pending)request('ai.cancelRepair',{id:pending}).catch(()=>{})
+    if(pending)service.cancel(pending).catch(()=>{})
     settle()
   }
   async function run(message,work,done){
@@ -185,11 +185,11 @@ function analysis({original,message,runId,controls,uuid,accept}){
     run(wait?'请切到目标画面，3 秒后截图…':'正在截图…',async id=>{
       if(wait)await delay(3000)
       if(id!==pending||!root.isConnected)return
-      return request('ai.repairScene',{id,runId,scope,windowTitle})
+      return service.capture({id,runId,scope,windowTitle})
     },url=>{image=url;update()})
   })
-  const send=action('send','发送并分析',()=>run('正在分析…',id=>request('ai.repair',{
-    id,runId,base:config.base,model:config.model,provider:provider.value,context,
+  const send=action('send','发送并分析',()=>run('正在分析…',id=>service.execute({
+    id,runId,provider:provider.value,context,
     image:provider.value==='ai'?image:undefined
   }),({summary,suggestions})=>{
     result.append(h('div','mr-feedback',summary))
@@ -205,13 +205,14 @@ function analysis({original,message,runId,controls,uuid,accept}){
   function select(){
     const ai=provider.value==='ai'
     send.textContent=ai?'发送并分析':'交给插件分析'
-    capture.hidden=!ai||!navigator.platform.startsWith('Win')
+    capture.hidden=!ai||!service.capture||!features.capture
     image=null
     update()
   }
-  request('ai.repairers').then(options=>{
+  assistant('repair').then(api=>{
     if(closed)return
-    config=options
+    service=api
+    const options=config=api.settings
     provider.add(new Option('AI 模型','ai'))
     for(const p of options.plugins)provider.add(new Option(p.title+' · '+p.plugin,p.id))
     if(!options.model&&options.plugins.length)provider.selectedIndex=1
@@ -220,6 +221,6 @@ function analysis({original,message,runId,controls,uuid,accept}){
     form.append(info,h('details','',h('summary','','查看将发送的错误、定位描述和可选控件'),preview),
       scene,buttons(read,clear,capture,send))
     select()
-  }).catch(e=>{status.textContent=errorText(e)})
+  }).catch(e=>{if(!closed)status.textContent=errorText(e)+' 可手动重新定位。'})
   return {root,cancel(){closed=true;cancel();image=null;scene.replaceChildren()}}
 }

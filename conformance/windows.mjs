@@ -255,9 +255,9 @@ function startProcess({ home, port, args = [], executable=exe }) {
 }
 
 function reviewDecision(run,{kind,text}){
-  if(!['enable','policy','import','permission','decision'].includes(kind)||typeof text!=='string')return false
+  if(!['enable','policy','import','permission','decision','recovery'].includes(kind)||typeof text!=='string')return false
   text=text.replaceAll('\r\n','\n')
-  const allow=kind!=='enable'||/插件　(?:rmt-[\w-]+|example-service|example-client|example-automation|example-model|example-chat|example-editor|plain-editor|alternative-workspace|build-test|task-demo|file-events|text-utils|plugin-studio)\n/.test(text)
+  const allow=kind==='recovery'?/服务　(?:guard|stall)\n/.test(text):kind!=='enable'||/插件　(?:rmt-[\w-]+|example-service|example-client|example-automation|example-guard|example-observer|example-scheduler|slow-list|example-model|example-chat|example-editor|plain-editor|alternative-workspace|build-test|task-demo|file-events|text-utils|plugin-studio)\n/.test(text)
   const deny=run.denyReview===kind
   if(deny)delete run.denyReview
   run.reviews.push({kind,text})

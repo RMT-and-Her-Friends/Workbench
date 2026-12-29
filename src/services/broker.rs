@@ -2,7 +2,7 @@
 //! their connection. A click guard is re-entered at dispatch, never cached.
 use super::*;
 use crate::domain::{CallError, Dispatch, Entry};
-use crate::permissions::{ToolGrant, ToolSet};
+use crate::tool_grants::{ToolGrant, ToolSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 struct Flight {
     cancel: Arc<AtomicBool>,

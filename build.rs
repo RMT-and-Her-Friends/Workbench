@@ -20,6 +20,24 @@ fn main() {
         println!("cargo:rerun-if-changed=packs/frontend.json");
         serde_json::from_slice(&fs::read("packs/frontend.json").unwrap()).unwrap()
     };
+    // Only explicitly registered compatibility data is part of a host.
+    // The release inventory consumes this same set of inputs.
+    println!("cargo:rerun-if-changed=packs/host-inputs.json");
+    let inputs: BTreeMap<String, BTreeMap<String, String>> =
+        serde_json::from_slice(&fs::read("packs/host-inputs.json").unwrap()).unwrap();
+    assert_eq!(inputs.len(), 2);
+    assert!(
+        minimal
+            || inputs["storage"]
+                .keys()
+                .all(|name| files.contains_key(name))
+    );
+    let kit = if minimal {
+        serde_json::Value::Null
+    } else {
+        println!("cargo:rerun-if-changed=ui/kit");
+        serde_json::from_slice(&fs::read("ui/kit/library.json").unwrap()).unwrap()
+    };
     let mut hashes = BTreeMap::new();
     let mut migrations = BTreeMap::new();
     let mut shell_version = None;
@@ -37,11 +55,11 @@ fn main() {
         };
         // Pre-namespace storage is owned by the original distribution. Only
         // accept migration rules compiled with this host, never from a ZIP.
-        let rules = format!("{dir}/legacy-storage.json");
         println!("cargo:rerun-if-changed={dir}");
-        if std::path::Path::new(&rules).exists() {
+        if let Some(rules) = inputs["storage"].get(&name) {
+            println!("cargo:rerun-if-changed={rules}");
             let fields: BTreeMap<String, Vec<String>> =
-                serde_json::from_slice(&fs::read(&rules).unwrap()).unwrap();
+                serde_json::from_slice(&fs::read(rules).unwrap()).unwrap();
             assert!(fields.iter().all(|(kind, keys)| {
                 matches!(kind.as_str(), "keys" | "prefixes")
                     && keys
@@ -58,18 +76,44 @@ fn main() {
         if let Some(modules) = frontend["modules"].as_array() {
             paths.extend(modules.iter().map(|v| v.as_str().unwrap().to_owned()));
         }
+        let config = PathBuf::from(&dir).join("ui-build.json");
+        let uses_kit = config.exists();
+        if uses_kit {
+            let descriptor: serde_json::Value =
+                serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+            assert_eq!(descriptor["library"], kit["name"]);
+        }
         let mut package = BTreeMap::new();
         for path in paths {
-            let file = format!("{dir}/{path}");
-            let hash = if let Some(hash) = generated.get(&name).and_then(|m| m.get(&path)) {
-                hash.clone()
-            } else if path.starts_with("workspace-")
-                && !std::path::Path::new(&file).exists()
-                && env::var_os("RMT_STAGED_SERVICES").is_none()
-            {
-                continue 'plugin;
+            let local = PathBuf::from(&dir).join(&path);
+            let shared = uses_kit && !local.exists();
+            let hash = if shared {
+                let workspace = frontend["layout"] == true;
+                if workspace && kit["theme"]["module"] == path {
+                    // Only the theme is serialized during packaging. A bare
+                    // build cannot bless a package without that generated input.
+                    let Some(hash) = generated.get(&name).and_then(|m| m.get(&path)) else {
+                        assert!(env::var_os("RMT_STAGED_SERVICES").is_none());
+                        continue 'plugin;
+                    };
+                    hash.clone()
+                } else {
+                    let extra = if workspace {
+                        &kit["workspace"]
+                    } else {
+                        &kit["theme"]["styles"]
+                    };
+                    assert!(
+                        [&kit["shared"], extra].into_iter().any(|set| set
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|f| f == &path))
+                    );
+                    digest(&fs::read(PathBuf::from("ui/kit").join(&path)).unwrap())
+                }
             } else {
-                digest(&fs::read(&file).unwrap_or_else(|e| panic!("{file}: {e}")))
+                digest(&fs::read(&local).unwrap_or_else(|e| panic!("{}: {e}", local.display())))
             };
             assert!(package.insert(path, hash).is_none());
         }
@@ -101,17 +145,14 @@ fn main() {
     // They never grant a service or plugin access to a resource.
     let mut legacy = std::collections::BTreeSet::new();
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
-    for name in &services {
-        let dir = name.strip_prefix("rmt-").unwrap_or(name);
-        let file = format!("packs/{dir}/legacy-capabilities.json");
-        if std::path::Path::new(&file).exists() {
-            println!("cargo:rerun-if-changed={file}");
-            let names: BTreeMap<String, Vec<String>> =
-                serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-            for (platform, ids) in names {
-                if platform == "all" || platform == os {
-                    legacy.extend(ids);
-                }
+    for (name, file) in &inputs["capabilities"] {
+        assert!(services.contains(name));
+        println!("cargo:rerun-if-changed={file}");
+        let names: BTreeMap<String, Vec<String>> =
+            serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        for (platform, ids) in names {
+            if platform == "all" || platform == os {
+                legacy.extend(ids);
             }
         }
     }
@@ -145,11 +186,7 @@ fn main() {
         }
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    fs::write(
-        out.join("legacy-capabilities.json"),
-        serde_json::to_vec(&legacy).unwrap(),
-    )
-    .unwrap();
+    compile_host_contract(&out, &os, legacy);
     fs::write(
         out.join("storage-migrations.json"),
         serde_json::to_vec(&migrations).unwrap(),
@@ -165,4 +202,53 @@ fn main() {
         serde_json::to_vec(&hashes).unwrap(),
     )
     .unwrap();
+}
+
+// Release checks and runtime dispatch consume the same public declaration.
+// The host uses only the selected platform and explicit legacy contributions.
+fn compile_host_contract(
+    out: &std::path::Path,
+    os: &str,
+    mut legacy: std::collections::BTreeSet<String>,
+) {
+    const PATH: &str = "src/platform/host.json";
+    println!("cargo:rerun-if-changed={PATH}");
+    let doc: serde_json::Value = serde_json::from_slice(&fs::read(PATH).unwrap()).unwrap();
+    let mut constants = String::new();
+    for (field, id) in [
+        ("frontend", "FRONTEND_API"),
+        ("workbench", "WORKBENCH_API"),
+        ("runtimeService", "RUNTIME_API"),
+    ] {
+        let version = doc["api"][field]
+            .as_u64()
+            .filter(|v| *v > 0 && *v <= u32::MAX as u64)
+            .unwrap();
+        constants.push_str(&format!("pub const {id}:u32={version};\n"));
+    }
+    let platform = |field: &str| {
+        let lists: BTreeMap<String, Vec<String>> =
+            serde_json::from_value(doc[field].clone()).unwrap();
+        lists
+            .into_iter()
+            .filter(|(name, _)| name == "all" || name == os)
+            .flat_map(|(_, items)| items)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    legacy.extend(platform("capabilities"));
+    let available: Vec<String> =
+        serde_json::from_value(doc["workbenchHandshake"]["available"].clone()).unwrap();
+    let required: Vec<String> =
+        serde_json::from_value(doc["workbenchHandshake"]["required"].clone()).unwrap();
+    assert!(!required.is_empty() && required.iter().all(|n| available.contains(n)));
+    for (name, items) in [
+        ("CAPABILITIES", legacy),
+        ("DESKTOP", platform("desktop")),
+        ("SHELL_AVAILABLE", available.into_iter().collect()),
+        ("SHELL_REQUIRED", required.into_iter().collect()),
+    ] {
+        let set: Vec<_> = items.into_iter().collect();
+        constants.push_str(&format!("pub const {name}:&[&str]=&{set:?};\n"));
+    }
+    fs::write(out.join("host-contract.rs"), constants).unwrap();
 }

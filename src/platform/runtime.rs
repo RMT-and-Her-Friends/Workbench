@@ -17,27 +17,67 @@ pub(super) fn requirement(runtime: &Value) -> Result<&str, &'static str> {
         .ok_or("requires.runtime 仅支持 node 字段，值为 Cargo 版本范围，例如 >=22。")
 }
 
-pub(super) struct Node {
-    pub(super) path: Option<PathBuf>,
+#[derive(Clone)]
+pub struct Node {
+    pub path: Option<PathBuf>,
     required: String,
     version: Option<Version>,
 }
 
-impl Node {
-    pub(super) fn detect(runtime: &Value) -> Option<Self> {
-        let required = requirement(runtime).ok()?.to_owned();
-        let path = super::stdio::node_executable();
+// Resolution is shared with stdio. The application PATH is read once per
+// assessment batch. Neither the index nor a plugin can provide the probe.
+pub fn installed_program(name: &str) -> Option<PathBuf> {
+    if name.is_empty() || name.contains(['/', '\\', ':']) {
+        return None;
+    }
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|p| runnable(p))
+        .and_then(|p| dunce::canonicalize(p).ok())
+        .filter(|p| runnable(p))
+}
+
+pub fn runnable(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        path.is_file()
+            && path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("com")
+            })
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+}
+
+pub(super) struct Installation {
+    pub(super) path: Option<PathBuf>,
+    pub(super) version: Option<Version>,
+}
+
+impl Installation {
+    pub(super) fn detect() -> Self {
+        let path = installed_program(if cfg!(windows) { "node.exe" } else { "node" });
         #[cfg(windows)]
         let version = path.as_deref().and_then(file_version);
         #[cfg(unix)]
         let version = None;
-        Some(Self {
-            required,
-            path,
-            version,
-        })
+        Self { path, version }
     }
+    pub(super) fn check(&self, required: &str) -> Node {
+        Node {
+            required: required.to_owned(),
+            path: self.path.clone(),
+            version: self.version.clone(),
+        }
+    }
+}
 
+impl Node {
     fn status(&self) -> &'static str {
         if self.path.is_none() {
             "missing"
@@ -52,16 +92,16 @@ impl Node {
         }
     }
 
-    pub(super) fn ready(&self) -> bool {
+    pub fn ready(&self) -> bool {
         self.status() == "ok"
     }
 
-    pub(super) fn view(&self) -> Value {
+    pub fn view(&self) -> Value {
         json!({"node":{"required":self.required,"status":self.status(),
             "version":self.version.as_ref().map(ToString::to_string)}})
     }
 
-    pub(super) fn warning(&self) -> String {
+    pub fn warning(&self) -> String {
         let reason = match self.status() {
             "missing" => "未在工作台的 PATH 中找到 Node.js".to_owned(),
             "outdated" => format!("当前 Node.js 版本为 {}", self.version.as_ref().unwrap()),
@@ -76,7 +116,7 @@ impl Node {
     // Unix executables lack a standard version resource. Only after explicit
     // trust, use the fixed host binary and no plugin args, cwd or environment.
     #[cfg(unix)]
-    pub(super) fn probe_enabled(&mut self, home: &Path, bundled: &Path) {
+    pub fn probe_enabled(&mut self, home: &Path, bundled: &Path) {
         use std::{
             io::Read,
             process::{Command, Stdio},

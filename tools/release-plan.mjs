@@ -3,6 +3,7 @@ import {readFileSync,readdirSync} from 'node:fs'
 import {createHash,createPublicKey,verify} from 'node:crypto'
 import path from 'node:path'
 import assert from 'node:assert/strict'
+import {validateVariants} from './release-variants.mjs'
 const [dir,repo='RMT-and-Her-Friends/Workbench']=process.argv.slice(2)
 assert.match(repo,/^[\w.-]+\/[\w.-]+$/)
 const pin=Buffer.from(process.env.RMT_RELEASE_PUBLIC_KEY||'','base64')
@@ -16,8 +17,7 @@ for(const tag of readdirSync(dir).filter(s=>s.startsWith('rmt-'))){
   const doc=JSON.parse(payload)
   assert.equal(doc.test,false,'Test releases cannot be published')
   assert.equal(doc.draft,process.env.RMT_PRIVATE_DRAFT,'Unexpected private draft')
-  assert.equal(doc.schema,1)
-  assert.equal(doc.platform,'windows-x64')
+  validateVariants(doc)
   assert.match(tag,/^rmt-(frontend|plugins|workbench)-(stable|beta)$/)
   assert.equal(tag,'rmt-'+doc.scope+'-'+doc.channel)
   for(const item of doc.items){
@@ -37,7 +37,9 @@ for(const tag of readdirSync(dir).filter(s=>s.startsWith('rmt-'))){
       assert(verify(null,readFileSync(file),key,readFileSync(file+'.sig')))
       files+=' '+manual+' '+manual+'.sig'
     }
-    packages.set(files,item.sha256)
+    const group=item.path.split('/')[0]
+    if(!packages.has(group))packages.set(group,[])
+    packages.get(group).push({files,hash:item.sha256})
   }
   indexes.push({tag,rel})
 }
@@ -47,7 +49,8 @@ if(process.env.RMT_PRIVATE_DRAFT){
   process.exit(0)
 }
 console.log('# Run from the output directory only after approval. Verify existing assets by SHA-256 and skip identical versions.')
-for(const [file,hash] of packages)console.log('gh release create '+file.split('/')[0]+' '+file+' --repo '+repo+' --latest=false --generate-notes # '+hash)
+for(const [tag,assets] of packages)console.log('gh release create '+tag+' '+assets.map(a=>a.files).join(' ')+
+  ' --repo '+repo+' --latest=false --generate-notes # '+assets.map(a=>a.hash).join(' '))
 console.log('# Create missing channel tags first. Replace the index only after checking all package downloads.')
 for(const {tag,rel} of indexes){
   console.log('# gh release create '+tag+' --repo '+repo+' --latest=false --notes "Signed channel index"')

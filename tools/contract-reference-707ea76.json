@@ -1,0 +1,1533 @@
+{
+  "commit": "707ea7676422880fe33f7bb5f213a9ea0239455a",
+  "origin": "source",
+  "packages": {
+    "rmt-workbench": {
+      "version": "0.9.7",
+      "sha256": "09bfea802b033e6f2841943261e12dca5cb6d68ba7ac59546711b7546826de8e",
+      "contract": {
+        "api": {
+          "frontend": 1,
+          "runtimeService": 1,
+          "workbench": 3
+        },
+        "calls": [],
+        "capabilities": [
+          "macro.actions",
+          "macro.definition.v2",
+          "macro.flows",
+          "macro.locators",
+          "macro.repair",
+          "macro.triggers",
+          "mcp.errorEffect",
+          "mcp.tools",
+          "plugin.instances",
+          "plugin.packages",
+          "process.v1",
+          "sdk.workbench.v1",
+          "sdk.workspace.v1",
+          "sdk.workspace.v2",
+          "sdk.workspace.v3",
+          "services.capabilities.v1",
+          "services.contracts.v1",
+          "services.environment.v1",
+          "services.skills.v1",
+          "services.v1",
+          "session.preview",
+          "skills",
+          "tasks.v1",
+          "ui.contributions",
+          "ui.editors",
+          "ui.packages",
+          "ui.pages",
+          "ui.panels",
+          "ui.sidebars",
+          "ui.toolActions"
+        ],
+        "commands": [],
+        "coverage": [
+          "宿主仅覆盖已声明的协议及平台能力，SDK 行为及历史迁移另行核对"
+        ],
+        "dependencies": {
+          "capabilities": []
+        },
+        "events": {},
+        "handshake": {
+          "available": [
+            "sdk.workbench.v1",
+            "sdk.workspace.v1",
+            "sdk.workspace.v2",
+            "sdk.workspace.v3",
+            "tasks.v1",
+            "tools.catalog",
+            "tools.sourcePolicy"
+          ],
+          "required": [
+            "sdk.workbench.v1",
+            "tools.sourcePolicy"
+          ]
+        },
+        "initializesServices": {},
+        "lifecycle": {},
+        "listens": [],
+        "methods": {},
+        "permissions": {
+          "authorization": [],
+          "environment": [],
+          "frontend": [],
+          "grants": {},
+          "service": [],
+          "shortcuts": false,
+          "toolSets": {}
+        },
+        "platformCapabilities": {
+          "all": [
+            "macro.actions",
+            "macro.definition.v2",
+            "macro.flows",
+            "macro.locators",
+            "macro.repair",
+            "macro.triggers",
+            "mcp.errorEffect",
+            "mcp.tools",
+            "plugin.instances",
+            "plugin.packages",
+            "process.v1",
+            "sdk.workbench.v1",
+            "sdk.workspace.v1",
+            "sdk.workspace.v2",
+            "sdk.workspace.v3",
+            "services.capabilities.v1",
+            "services.contracts.v1",
+            "services.environment.v1",
+            "services.skills.v1",
+            "services.v1",
+            "session.preview",
+            "skills",
+            "tasks.v1",
+            "ui.contributions",
+            "ui.editors",
+            "ui.packages",
+            "ui.pages",
+            "ui.panels",
+            "ui.sidebars",
+            "ui.toolActions"
+          ],
+          "windows": [
+            "macro.recording",
+            "windows.overlay"
+          ]
+        },
+        "provides": {},
+        "requiredOperations": {},
+        "requiresServices": {},
+        "runtimeProvides": {},
+        "schema": 1,
+        "tools": [],
+        "uses": {}
+      }
+    },
+    "rmt-basic": {
+      "version": "0.3.0",
+      "sha256": "ef75554d7f5362bf811d7f112d26c4f6e7bd938ecf44debf26f70f26db79ba08",
+      "contract": {
+        "api": {},
+        "calls": [],
+        "capabilities": [],
+        "commands": [],
+        "coverage": [
+          "未提供可验证的插件协议",
+          "MCP 运行时发现和工具结构待核对"
+        ],
+        "dependencies": {
+          "capabilities": []
+        },
+        "events": {},
+        "initializesServices": {},
+        "lifecycle": {},
+        "listens": [],
+        "methods": {},
+        "permissions": {
+          "authorization": [],
+          "environment": [],
+          "frontend": [],
+          "grants": {},
+          "service": [],
+          "shortcuts": false,
+          "toolSets": {}
+        },
+        "provides": {},
+        "requiredOperations": {},
+        "requiresServices": {},
+        "runtimeProvides": {},
+        "schema": 1,
+        "tools": [
+          "add_time",
+          "calculate",
+          "calculate_expression",
+          "date_to_timestamp",
+          "format_date",
+          "get_current_time",
+          "random_integer",
+          "random_wait",
+          "repeat_count",
+          "time_difference",
+          "timestamp_to_date",
+          "wait",
+          "wait_condition",
+          "wait_duration",
+          "wait_until",
+          "while_condition"
+        ],
+        "uses": {},
+        "distributionTarget": {
+          "os": "all"
+        }
+      }
+    },
+    "rmt-data": {
+      "version": "0.1.0",
+      "sha256": "beaf15c3bbcddfe4ac2cb20e20b94bf41e52bf40c331c58c8f52accae279a1b7",
+      "contract": {
+        "api": {},
+        "calls": [],
+        "capabilities": [],
+        "commands": [],
+        "coverage": [
+          "未提供可验证的插件协议",
+          "MCP 运行时发现和工具结构待核对"
+        ],
+        "dependencies": {
+          "capabilities": []
+        },
+        "events": {},
+        "initializesServices": {},
+        "lifecycle": {},
+        "listens": [],
+        "methods": {},
+        "permissions": {
+          "authorization": [],
+          "environment": [],
+          "frontend": [],
+          "grants": {},
+          "service": [],
+          "shortcuts": false,
+          "toolSets": {}
+        },
+        "provides": {},
+        "requiredOperations": {},
+        "requiresServices": {},
+        "runtimeProvides": {},
+        "schema": 1,
+        "tools": [
+          "array_count",
+          "array_edit",
+          "array_find",
+          "array_get",
+          "for_each",
+          "json_parse",
+          "json_stringify",
+          "text_extract",
+          "text_join",
+          "text_replace",
+          "text_split",
+          "text_to_number",
+          "text_transform"
+        ],
+        "uses": {},
+        "distributionTarget": {
+          "os": "all"
+        }
+      }
+    },
+    "rmt-conversation": {
+      "version": "0.1.0",
+      "sha256": "749ddf7129a431970603c2c5cd4b1596d699c18b80b2c2bc5141d521b0a2be87",
+      "contract": {
+        "api": {},
+        "calls": [],
+        "capabilities": [],
+        "commands": [],
+        "coverage": [
+          "未提供可验证的插件协议",
+          "MCP 运行时发现和工具结构待核对"
+        ],
+        "dependencies": {
+          "capabilities": []
+        },
+        "events": {},
+        "initializesServices": {},
+        "lifecycle": {},
+        "listens": [],
+        "methods": {},
+        "permissions": {
+          "authorization": [],
+          "environment": [],
+          "frontend": [],
+          "grants": {},
+          "service": [],
+          "shortcuts": false,
+          "toolSets": {}
+        },
+        "provides": {},
+        "requiredOperations": {},
+        "requiresServices": {},
+        "runtimeProvides": {},
+        "schema": 1,
+        "tools": [
+          "ask_user",
+          "update_plan"
+        ],
+        "uses": {},
+        "distributionTarget": {
+          "os": "all"
+        }
+      }
+    },
+    "rmt-files": {
+      "version": "0.1.1",
+      "sha256": "7c268327108f90cc174d8fed7e803d14047bce15aa597bd52b54c8b25054b5c9",
+      "contract": {
+        "api": {},
+        "calls": [],
+        "capabilities": [],
+        "commands": [],
+        "coverage": [
+          "未提供可验证的插件协议",
+          "MCP 运行时发现和工具结构待核对"
+        ],
+        "dependencies": {
+          "capabilities": []
+        },
+        "events": {},
+        "initializesServices": {},
+        "lifecycle": {},
+        "listens": [],
+        "methods": {},
+        "permissions": {
+          "authorization": [],
+          "environment": [],
+          "frontend": [],
+          "grants": {},
+          "service": [],
+          "shortcuts": false,
+          "toolSets": {}
+        },
+        "provides": {},
+        "requiredOperations": {},
+        "requiresServices": {},
+        "runtimeProvides": {},
+        "schema": 1,
+        "tools": [
+          "append_file",
+          "edit_file",
+          "list_directory",
+          "read_file",
+          "search_files",
+          "view_image",
+          "write_file"
+        ],
+        "uses": {},
+        "distributionTarget": {
+          "os": "all"
+        }
+      }
+    },
+    "rmt-http": {
+      "version": "0.1.0",
+      "sha256": "2959bc64eebb0015dea056e29542251a523c4f8dbd34b3eb0946df74e81642e7",
+      "contract": {
+        "api": {},
+        "calls": [],
+        "capabilities": [],
+        "commands": [],
+        "coverage": [
+          "未提供可验证的插件协议",
+          "MCP 运行时发现和工具结构待核对"
+        ],
+        "dependencies": {
+          "capabilities": []
+        },
+        "events": {},
+        "initializesServices": {},
+        "lifecycle": {},
+        "listens": [],
+        "methods": {},
+        "permissions": {
+          "authorization": [],
+          "environment": [],
+          "frontend": [],
+          "grants": {},
+          "service": [],
+          "shortcuts": false,
+          "toolSets": {}
+        },
+        "provides": {},
+        "requiredOperations": {},
+        "requiresServices": {},
+        "runtimeProvides": {},
+        "schema": 1,
+        "tools": [
+          "http_request"
+        ],
+        "uses": {},
+        "distributionTarget": {
+          "os": "all"
+        }
+      }
+    },
+    "rmt-interaction": {
+      "version": "0.1.0",
+      "sha256": "956273ba8a8468dd03ee3e629d4a54739ed8dc002e2f3446a740189705466ae1",
+      "contract": {
+        "api": {},
+        "calls": [],
+        "capabilities": [],
+        "commands": [],
+        "coverage": [
+          "未提供可验证的插件协议",
+          "MCP 运行时发现和工具结构待核对"
+        ],
+        "dependencies": {
+          "capabilities": []
+        },
+        "events": {},
+        "initializesServices": {},
+        "lifecycle": {},
+        "listens": [],
+        "methods": {},
+        "permissions": {
+          "authorization": [],
+          "environment": [],
+          "frontend": [],
+          "grants": {},
+          "service": [],
+          "shortcuts": false,
+          "toolSets": {}
+        },
+        "provides": {},
+        "requiredOperations": {},
+        "requiresServices": {},
+        "runtimeProvides": {},
+        "schema": 1,
+        "tools": [
+          "request_input"
+        ],
+        "uses": {},
+        "distributionTarget": {
+          "os": "windows"
+        }
+      }
+    },
+    "rmt-desktop": {
+      "version": "0.2.1",
+      "sha256": "fbd0056ca204e5f92aea076fb23cd824f591ca7efcc9df0d0148be180a6e57fd",
+      "contract": {
+        "api": {},
+        "calls": [],
+        "capabilities": [],
+        "commands": [],
+        "coverage": [
+          "未提供可验证的插件协议",
+          "MCP 运行时发现和工具结构待核对"
+        ],
+        "dependencies": {
+          "capabilities": []
+        },
+        "events": {},
+        "initializesServices": {},
+        "lifecycle": {},
+        "listens": [],
+        "methods": {},
+        "permissions": {
+          "authorization": [],
+          "environment": [],
+          "frontend": [],
+          "grants": {},
+          "service": [],
+          "shortcuts": false,
+          "toolSets": {}
+        },
+        "provides": {},
+        "requiredOperations": {},
+        "requiresServices": {},
+        "runtimeProvides": {},
+        "schema": 1,
+        "tools": [
+          "capture_window",
+          "list_windows",
+          "read_clipboard",
+          "window_exists",
+          "write_clipboard"
+        ],
+        "uses": {},
+        "distributionTarget": {
+          "os": "windows"
+        }
+      }
+    },
+    "rmt-terminal": {
+      "version": "0.1.0",
+      "sha256": "54cf0477048c32e7eed33f44e503961f67c407987965333491b9edc0a1d5f80d",
+      "contract": {
+        "api": {},
+        "calls": [],
+        "capabilities": [],
+        "commands": [],
+        "coverage": [
+          "未提供可验证的插件协议",
+          "MCP 运行时发现和工具结构待核对"
+        ],
+        "dependencies": {
+          "capabilities": []
+        },
+        "events": {},
+        "initializesServices": {},
+        "lifecycle": {},
+        "listens": [],
+        "methods": {},
+        "permissions": {
+          "authorization": [],
+          "environment": [],
+          "frontend": [],
+          "grants": {},
+          "service": [],
+          "shortcuts": false,
+          "toolSets": {}
+        },
+        "provides": {},
+        "requiredOperations": {},
+        "requiresServices": {},
+        "runtimeProvides": {},
+        "schema": 1,
+        "tools": [
+          "list_processes",
+          "run_command",
+          "run_program"
+        ],
+        "uses": {},
+        "distributionTarget": {
+          "os": "windows"
+        }
+      }
+    },
+    "rmt-input": {
+      "version": "0.2.1",
+      "sha256": "936d7fab54f81f6941483380d4d0d3f61eabe6505a0eb36b12c1daf1ed709111",
+      "contract": {
+        "api": {},
+        "calls": [],
+        "capabilities": [],
+        "commands": [],
+        "coverage": [
+          "未提供可验证的插件协议",
+          "MCP 运行时发现和工具结构待核对"
+        ],
+        "dependencies": {
+          "capabilities": []
+        },
+        "events": {},
+        "initializesServices": {},
+        "lifecycle": {},
+        "listens": [],
+        "methods": {},
+        "permissions": {
+          "authorization": [],
+          "environment": [],
+          "frontend": [],
+          "grants": {},
+          "service": [],
+          "shortcuts": false,
+          "toolSets": {}
+        },
+        "provides": {},
+        "requiredOperations": {},
+        "requiresServices": {},
+        "runtimeProvides": {},
+        "schema": 1,
+        "tools": [
+          "input_track",
+          "screen_track"
+        ],
+        "uses": {},
+        "distributionTarget": {
+          "os": "windows"
+        }
+      }
+    },
+    "rmt-vision": {
+      "version": "0.1.1",
+      "sha256": "0eb8116b91e094dcfa43cb1625b7b3c875c10dc88765bef89958e54337457228",
+      "contract": {
+        "api": {},
+        "calls": [],
+        "capabilities": [],
+        "commands": [],
+        "coverage": [
+          "未提供可验证的插件协议",
+          "MCP 运行时发现和工具结构待核对"
+        ],
+        "dependencies": {
+          "capabilities": []
+        },
+        "events": {},
+        "initializesServices": {},
+        "lifecycle": {},
+        "listens": [],
+        "methods": {},
+        "permissions": {
+          "authorization": [],
+          "environment": [],
+          "frontend": [],
+          "grants": {},
+          "service": [],
+          "shortcuts": false,
+          "toolSets": {}
+        },
+        "provides": {},
+        "requiredOperations": {},
+        "requiresServices": {},
+        "runtimeProvides": {},
+        "schema": 1,
+        "tools": [
+          "find_color_pattern",
+          "find_combination",
+          "find_image",
+          "find_images",
+          "find_scaled_image"
+        ],
+        "uses": {},
+        "distributionTarget": {
+          "os": "windows"
+        }
+      }
+    },
+    "rmt-ocr": {
+      "version": "0.1.1",
+      "sha256": "c5ea70570f37a54465db8acf39c4eeaabd17e3a03d409951dc6280941e48691c",
+      "contract": {
+        "api": {},
+        "calls": [],
+        "capabilities": [],
+        "commands": [],
+        "coverage": [
+          "未提供可验证的插件协议",
+          "MCP 运行时发现和工具结构待核对"
+        ],
+        "dependencies": {
+          "capabilities": []
+        },
+        "events": {},
+        "initializesServices": {},
+        "lifecycle": {},
+        "listens": [],
+        "methods": {},
+        "permissions": {
+          "authorization": [],
+          "environment": [],
+          "frontend": [],
+          "grants": {},
+          "service": [],
+          "shortcuts": false,
+          "toolSets": {}
+        },
+        "provides": {},
+        "requiredOperations": {},
+        "requiresServices": {},
+        "runtimeProvides": {},
+        "schema": 1,
+        "tools": [
+          "find_text",
+          "list_ocr_languages",
+          "read_text"
+        ],
+        "uses": {},
+        "distributionTarget": {
+          "os": "windows"
+        }
+      }
+    },
+    "rmt-uia": {
+      "version": "0.1.0",
+      "sha256": "b9a8657f872fad30cde5d5081741d4060537d0dbbae38ac0359ffeb842578d77",
+      "contract": {
+        "api": {},
+        "calls": [],
+        "capabilities": [],
+        "commands": [],
+        "coverage": [
+          "未提供可验证的插件协议",
+          "MCP 运行时发现和工具结构待核对"
+        ],
+        "dependencies": {
+          "capabilities": []
+        },
+        "events": {},
+        "initializesServices": {},
+        "lifecycle": {},
+        "listens": [],
+        "methods": {},
+        "permissions": {
+          "authorization": [],
+          "environment": [],
+          "frontend": [],
+          "grants": {},
+          "service": [],
+          "shortcuts": false,
+          "toolSets": {}
+        },
+        "provides": {},
+        "requiredOperations": {},
+        "requiresServices": {},
+        "runtimeProvides": {},
+        "schema": 1,
+        "tools": [
+          "find_control",
+          "invoke_control",
+          "list_controls",
+          "read_control",
+          "set_control_state",
+          "set_control_value"
+        ],
+        "uses": {},
+        "distributionTarget": {
+          "os": "windows"
+        }
+      }
+    },
+    "rmt-reader": {
+      "version": "0.1.0",
+      "sha256": "c6fb00d8c70ce3a5be578aa76c161ec9ec9c5b23e1d4cabf4be9e09d16a78cc4",
+      "contract": {
+        "api": {},
+        "calls": [],
+        "capabilities": [],
+        "commands": [],
+        "coverage": [
+          "未提供可验证的插件协议",
+          "MCP 运行时发现和工具结构待核对"
+        ],
+        "dependencies": {
+          "capabilities": []
+        },
+        "events": {},
+        "initializesServices": {},
+        "lifecycle": {},
+        "listens": [],
+        "methods": {},
+        "permissions": {
+          "authorization": [],
+          "environment": [],
+          "frontend": [],
+          "grants": {},
+          "service": [],
+          "shortcuts": false,
+          "toolSets": {}
+        },
+        "provides": {},
+        "requiredOperations": {},
+        "requiresServices": {},
+        "runtimeProvides": {},
+        "schema": 1,
+        "tools": [
+          "reader/reader_open",
+          "reader/reader_read"
+        ],
+        "uses": {}
+      }
+    },
+    "rmt-spreadsheet": {
+      "version": "0.1.1",
+      "sha256": "82b50fcbe5abe82220f52add185f2083ef4011c71a058a32d43fb668b3ad28ba",
+      "contract": {
+        "api": {},
+        "calls": [],
+        "capabilities": [],
+        "commands": [],
+        "coverage": [
+          "未提供可验证的插件协议",
+          "MCP 运行时发现和工具结构待核对"
+        ],
+        "dependencies": {
+          "capabilities": []
+        },
+        "events": {},
+        "initializesServices": {},
+        "lifecycle": {},
+        "listens": [],
+        "methods": {},
+        "permissions": {
+          "authorization": [],
+          "environment": [],
+          "frontend": [],
+          "grants": {},
+          "service": [],
+          "shortcuts": false,
+          "toolSets": {}
+        },
+        "provides": {},
+        "requiredOperations": {},
+        "requiresServices": {},
+        "runtimeProvides": {},
+        "schema": 1,
+        "tools": [
+          "spreadsheet/append_range",
+          "spreadsheet/find_cell",
+          "spreadsheet/list_sheets",
+          "spreadsheet/read_range",
+          "spreadsheet/write_range"
+        ],
+        "uses": {}
+      }
+    },
+    "rmt-macro-service": {
+      "version": "1.4.0",
+      "sha256": "170f7c783ec7c0f6fc79e0219896e75a4b88b3c6db7544908ef7c0425e0a6c5c",
+      "contract": {
+        "api": {
+          "runtimeService": 1
+        },
+        "calls": [],
+        "capabilities": [],
+        "commands": [],
+        "coverage": [
+          "参数和返回结构仅覆盖已声明部分",
+          "清单只列出可验证的方法规则，实际注册集合未核对",
+          "未提供完整事件结构"
+        ],
+        "dependencies": {
+          "capabilities": [
+            "services.capabilities.v1"
+          ]
+        },
+        "events": {},
+        "initializesServices": {},
+        "lifecycle": {
+          "background": true,
+          "taskSource": "macro"
+        },
+        "listens": [],
+        "methods": {
+          "decide": {
+            "approval": "decision",
+            "timeout": 120000
+          },
+          "exportAction": {
+            "timeout": 120000,
+            "write": true
+          },
+          "exportPackage": {
+            "timeout": 120000,
+            "write": true
+          },
+          "file": {
+            "picker": "file",
+            "timeout": 600000
+          },
+          "image": {
+            "picker": "image",
+            "timeout": 600000
+          },
+          "importPackage": {
+            "approval": "import",
+            "itemKind": "macro",
+            "timeout": 120000,
+            "write": true
+          },
+          "permission": {
+            "approval": "permission",
+            "target": "macroId",
+            "timeout": 120000,
+            "write": true
+          },
+          "prepareImages": {
+            "timeout": 120000
+          },
+          "put": {
+            "timeout": 120000,
+            "write": true
+          },
+          "restore": {
+            "write": true
+          },
+          "run": {
+            "timeout": 120000
+          }
+        },
+        "permissions": {
+          "authorization": [
+            "macro.v1"
+          ],
+          "environment": [],
+          "frontend": [],
+          "grants": {},
+          "service": [
+            "data.root",
+            "journal.write",
+            "window.session"
+          ],
+          "shortcuts": true,
+          "toolSets": {
+            "macro": "automation",
+            "monitor": "monitor",
+            "recording": "recording"
+          }
+        },
+        "provides": {
+          "macro": 1
+        },
+        "requiredOperations": {},
+        "requiresServices": {},
+        "runtimeProvides": {
+          "macro": 1
+        },
+        "schema": 1,
+        "tools": [],
+        "uses": {}
+      }
+    },
+    "rmt-ai-service": {
+      "version": "1.5.0",
+      "sha256": "ac4ca02e076da95927ff8f405808e9c31b0e1402a9b7c5e1cb99ebbabf3f24de",
+      "contract": {
+        "api": {
+          "runtimeService": 1
+        },
+        "calls": [],
+        "capabilities": [],
+        "commands": [],
+        "coverage": [
+          "参数和返回结构仅覆盖已声明部分",
+          "清单只列出可验证的方法规则，实际注册集合未核对",
+          "未提供完整事件结构"
+        ],
+        "dependencies": {
+          "capabilities": [
+            "services.capabilities.v1",
+            "services.environment.v1",
+            "services.skills.v1"
+          ]
+        },
+        "events": {},
+        "initializesServices": {},
+        "lifecycle": {
+          "taskSource": "chat"
+        },
+        "listens": [],
+        "methods": {
+          "assistance": {
+            "requires": [
+              "model.assistance"
+            ]
+          },
+          "cancelComplete": {
+            "requires": [
+              "model.assistance"
+            ]
+          },
+          "cancelEditMacro": {
+            "requires": [
+              "model.assistance"
+            ]
+          },
+          "cancelOrganize": {
+            "requires": [
+              "model.assistance"
+            ]
+          },
+          "cancelRepair": {
+            "requires": [
+              "model.assistance"
+            ]
+          },
+          "complete": {
+            "requires": [
+              "model.assistance"
+            ],
+            "timeout": 615000
+          },
+          "configure": {
+            "requires": [
+              "ai.models"
+            ],
+            "write": true
+          },
+          "decide": {
+            "approval": "decision",
+            "timeout": 120000
+          },
+          "delete": {
+            "requires": [
+              "ai.sessions"
+            ],
+            "write": true
+          },
+          "editMacro": {
+            "requires": [
+              "model.assistance"
+            ],
+            "timeout": 615000
+          },
+          "history": {
+            "requires": [
+              "ai.sessions"
+            ]
+          },
+          "macroEditor": {
+            "requires": [
+              "model.assistance"
+            ]
+          },
+          "models": {
+            "requires": [
+              "ai.models"
+            ],
+            "timeout": 45000
+          },
+          "open": {
+            "requires": [
+              "ai.models",
+              "ai.sessions"
+            ]
+          },
+          "organize": {
+            "requires": [
+              "model.assistance"
+            ],
+            "timeout": 615000
+          },
+          "organizers": {
+            "requires": [
+              "model.assistance"
+            ]
+          },
+          "put": {
+            "requires": [
+              "ai.sessions"
+            ],
+            "timeout": 120000,
+            "write": true
+          },
+          "read": {
+            "requires": [
+              "ai.sessions"
+            ]
+          },
+          "repair": {
+            "requires": [
+              "model.assistance"
+            ],
+            "runAuthority": "macro",
+            "timeout": 615000
+          },
+          "repairScene": {
+            "requires": [
+              "model.assistance"
+            ],
+            "runAuthority": "macro"
+          },
+          "repairers": {
+            "requires": [
+              "model.assistance"
+            ]
+          },
+          "search": {
+            "requires": [
+              "ai.sessions"
+            ]
+          },
+          "streams": {
+            "requires": [
+              "ai.agent",
+              "ai.sessions"
+            ]
+          }
+        },
+        "permissions": {
+          "authorization": [
+            "ai.agent"
+          ],
+          "environment": [
+            "RMT_AI_API_KEY",
+            "RMT_AI_BASE_URL",
+            "RMT_AI_MODEL"
+          ],
+          "frontend": [],
+          "grants": {},
+          "service": [
+            "data.root",
+            "journal.write",
+            "service.environment",
+            "tools.catalog",
+            "tools.remember",
+            "window.session"
+          ],
+          "shortcuts": false,
+          "toolSets": {
+            "chat": "interactive"
+          }
+        },
+        "provides": {
+          "ai": 1
+        },
+        "requiredOperations": {},
+        "requiresServices": {},
+        "runtimeProvides": {
+          "ai": 1
+        },
+        "schema": 1,
+        "tools": [],
+        "uses": {}
+      }
+    },
+    "rmt-workbench-ui": {
+      "version": "1.5.0",
+      "sha256": "3f99ef0074422b723bf306fe868e5972652e1a78aa7958b2eb5736d1bb7a51e8",
+      "contract": {
+        "api": {
+          "workbench": 3
+        },
+        "calls": [],
+        "capabilities": [],
+        "commands": [],
+        "coverage": [],
+        "dependencies": {
+          "capabilities": [
+            "sdk.workbench.v1",
+            "sdk.workspace.v3",
+            "tasks.v1"
+          ],
+          "host": "<1.0.0,>=0.9.7"
+        },
+        "events": {},
+        "initializesServices": {},
+        "lifecycle": {},
+        "listens": [],
+        "methods": {},
+        "permissions": {
+          "authorization": [],
+          "environment": [],
+          "frontend": [],
+          "grants": {},
+          "service": [],
+          "shortcuts": false,
+          "toolSets": {}
+        },
+        "provides": {},
+        "requiredOperations": {},
+        "requiresServices": {},
+        "runtimeProvides": {},
+        "schema": 1,
+        "tools": [],
+        "uses": {}
+      }
+    },
+    "rmt-task-center": {
+      "version": "1.3.0",
+      "sha256": "4324eb356ccb00d3e328e8026cccf5889877349f6c50d13e6fe166723ded3785",
+      "contract": {
+        "api": {
+          "frontend": 1
+        },
+        "calls": [],
+        "capabilities": [],
+        "commands": [
+          "tasks.alert",
+          "tasks.open",
+          "tasks.warn"
+        ],
+        "coverage": [
+          "界面服务没有机器可读的方法表"
+        ],
+        "dependencies": {
+          "capabilities": [
+            "sdk.workbench.v1",
+            "sdk.workspace.v2",
+            "tasks.v1"
+          ]
+        },
+        "events": {},
+        "initializesServices": {},
+        "lifecycle": {},
+        "listens": [
+          "commands.changed"
+        ],
+        "methods": {},
+        "permissions": {
+          "authorization": [],
+          "environment": [],
+          "frontend": [
+            "tasks.control",
+            "tasks.read"
+          ],
+          "grants": {},
+          "service": [],
+          "shortcuts": false,
+          "toolSets": {}
+        },
+        "provides": {
+          "tasks.navigation": 1
+        },
+        "requiredOperations": {},
+        "requiresServices": {},
+        "runtimeProvides": {},
+        "schema": 1,
+        "tools": [],
+        "uses": {}
+      }
+    },
+    "rmt-island": {
+      "version": "1.3.0",
+      "sha256": "048616e35735636b9fda558b504b4544b93b8ac4f675b5cfded721635b69dc64",
+      "contract": {
+        "api": {
+          "frontend": 1
+        },
+        "calls": [],
+        "capabilities": [],
+        "commands": [
+          "island.settings"
+        ],
+        "coverage": [],
+        "dependencies": {
+          "capabilities": [
+            "sdk.workbench.v1",
+            "sdk.workspace.v2",
+            "tasks.v1",
+            "windows.overlay"
+          ]
+        },
+        "events": {},
+        "initializesServices": {},
+        "lifecycle": {},
+        "listens": [
+          "services.changed"
+        ],
+        "methods": {},
+        "permissions": {
+          "authorization": [],
+          "environment": [],
+          "frontend": [
+            "configuration",
+            "tasks.control",
+            "tasks.summary",
+            "windows.overlay"
+          ],
+          "grants": {},
+          "service": [],
+          "shortcuts": false,
+          "toolSets": {}
+        },
+        "provides": {},
+        "requiredOperations": {},
+        "requiresServices": {},
+        "runtimeProvides": {},
+        "schema": 1,
+        "tools": [],
+        "uses": {
+          "tasks.navigation": 1
+        }
+      }
+    },
+    "rmt-chat": {
+      "version": "1.5.0",
+      "sha256": "0715dce4eb0f60af31192167ac7976a5812d04012ee83df2ef166aa8d5e338cf",
+      "contract": {
+        "api": {
+          "frontend": 1
+        },
+        "calls": [
+          "tasks.alert",
+          "tasks.warn"
+        ],
+        "capabilities": [],
+        "commands": [],
+        "coverage": [],
+        "dependencies": {
+          "capabilities": [
+            "sdk.workspace.v3",
+            "services.v1",
+            "tasks.v1"
+          ],
+          "host": "<1.0.0,>=0.9.7"
+        },
+        "events": {},
+        "initializesServices": {},
+        "lifecycle": {
+          "taskSource": "chat"
+        },
+        "listens": [],
+        "methods": {},
+        "permissions": {
+          "authorization": [],
+          "environment": [],
+          "frontend": [
+            "clipboard.write",
+            "storage",
+            "tasks.provide",
+            "tasks.read",
+            "tools.catalog",
+            "tools.manage",
+            "workspace"
+          ],
+          "grants": {
+            "ai": [
+              "ai.agent",
+              "ai.models",
+              "ai.sessions"
+            ]
+          },
+          "service": [],
+          "shortcuts": false,
+          "toolSets": {}
+        },
+        "provides": {},
+        "requiredOperations": {},
+        "requiresServices": {
+          "ai": 1
+        },
+        "runtimeProvides": {},
+        "schema": 1,
+        "tools": [],
+        "uses": {}
+      }
+    },
+    "rmt-macro": {
+      "version": "1.5.0",
+      "sha256": "4188ccf8b3c4e98b751de83a2f4afc9000ef030453b25f5c7e39dbaa750a4641",
+      "contract": {
+        "api": {
+          "frontend": 1
+        },
+        "calls": [
+          "tasks.alert",
+          "tasks.warn"
+        ],
+        "capabilities": [],
+        "commands": [],
+        "coverage": [],
+        "dependencies": {
+          "capabilities": [
+            "sdk.workspace.v3",
+            "services.v1",
+            "tasks.v1"
+          ],
+          "host": "<1.0.0,>=0.9.7"
+        },
+        "events": {},
+        "initializesServices": {},
+        "lifecycle": {
+          "taskSource": "macro"
+        },
+        "listens": [],
+        "methods": {},
+        "permissions": {
+          "authorization": [],
+          "environment": [],
+          "frontend": [
+            "clipboard.write",
+            "storage",
+            "tasks.provide",
+            "tasks.read",
+            "tools.catalog",
+            "tools.manage",
+            "workspace"
+          ],
+          "grants": {
+            "ai": [
+              "model.assistance"
+            ],
+            "macro": [
+              "macro.v1"
+            ]
+          },
+          "service": [],
+          "shortcuts": false,
+          "toolSets": {}
+        },
+        "provides": {},
+        "requiredOperations": {},
+        "requiresServices": {
+          "macro": 1
+        },
+        "runtimeProvides": {},
+        "schema": 1,
+        "tools": [],
+        "uses": {
+          "ai": 1
+        }
+      }
+    },
+    "plugin-studio": {
+      "version": "1.1.1",
+      "sha256": "761c1e6d70bfdb6d1042c56a6d4c69ab3a9839146c78148bada4b8f30ca75177",
+      "contract": {
+        "api": {
+          "frontend": 1,
+          "runtimeService": 1
+        },
+        "calls": [],
+        "capabilities": [],
+        "commands": [],
+        "coverage": [
+          "参数和返回结构仅覆盖已声明部分",
+          "清单只列出可验证的方法规则，实际注册集合未核对",
+          "未提供完整事件结构"
+        ],
+        "dependencies": {
+          "capabilities": [
+            "sdk.workspace.v3",
+            "services.capabilities.v1"
+          ],
+          "host": "<1.0.0,>=0.9.7"
+        },
+        "events": {},
+        "initializesServices": {},
+        "lifecycle": {},
+        "listens": [],
+        "methods": {
+          "check": {},
+          "pack": {
+            "timeout": 300000,
+            "write": true
+          },
+          "unpack": {}
+        },
+        "permissions": {
+          "authorization": [
+            "studiozip.files"
+          ],
+          "environment": [],
+          "frontend": [
+            "clipboard.write",
+            "storage",
+            "workspace"
+          ],
+          "grants": {
+            "ai": [
+              "model.assistance"
+            ],
+            "studiozip": [
+              "studiozip.files"
+            ]
+          },
+          "service": [],
+          "shortcuts": false,
+          "toolSets": {}
+        },
+        "provides": {
+          "studiozip": 1
+        },
+        "requiredOperations": {},
+        "requiresServices": {},
+        "runtimeProvides": {
+          "studiozip": 1
+        },
+        "schema": 1,
+        "tools": [],
+        "uses": {
+          "ai": 1,
+          "studiozip": 1
+        }
+      }
+    },
+    "rmt-browser": {
+      "version": "1.0.1",
+      "sha256": "36cbfd801241b45ae92f1e25ea07595b67a1c12607b9734d3cbc1590b9b88220",
+      "contract": {
+        "api": {},
+        "calls": [],
+        "capabilities": [],
+        "commands": [],
+        "coverage": [
+          "未提供可验证的插件协议",
+          "MCP 运行时发现和工具结构待核对"
+        ],
+        "dependencies": {
+          "capabilities": [
+            "plugin.instances",
+            "session.preview"
+          ],
+          "runtime": {
+            "node": ">=22"
+          }
+        },
+        "events": {},
+        "initializesServices": {},
+        "lifecycle": {},
+        "listens": [],
+        "methods": {},
+        "permissions": {
+          "authorization": [],
+          "environment": [],
+          "frontend": [],
+          "grants": {},
+          "service": [],
+          "shortcuts": false,
+          "toolSets": {}
+        },
+        "provides": {},
+        "requiredOperations": {},
+        "requiresServices": {},
+        "runtimeProvides": {},
+        "schema": 1,
+        "tools": [
+          "browser/browser_click",
+          "browser/browser_close",
+          "browser/browser_extract",
+          "browser/browser_fill",
+          "browser/browser_find",
+          "browser/browser_open",
+          "browser/browser_pick",
+          "browser/browser_switch",
+          "browser/browser_tabs",
+          "browser/browser_wait"
+        ],
+        "uses": {}
+      }
+    },
+    "text-utils": {
+      "version": "1.0.0",
+      "sha256": "575de9a88e3761d2a640b96fcf2f4b9c593569a922f2791e5f2c9281ccf4fe67",
+      "contract": {
+        "api": {},
+        "calls": [],
+        "capabilities": [],
+        "commands": [],
+        "coverage": [
+          "未提供可验证的插件协议",
+          "MCP 运行时发现和工具结构待核对"
+        ],
+        "dependencies": {
+          "capabilities": [
+            "ui.pages",
+            "ui.panels",
+            "ui.sidebars",
+            "ui.toolActions"
+          ]
+        },
+        "events": {},
+        "initializesServices": {},
+        "lifecycle": {},
+        "listens": [],
+        "methods": {},
+        "permissions": {
+          "authorization": [],
+          "environment": [],
+          "frontend": [],
+          "grants": {},
+          "service": [],
+          "shortcuts": false,
+          "toolSets": {}
+        },
+        "provides": {},
+        "requiredOperations": {},
+        "requiresServices": {},
+        "runtimeProvides": {},
+        "schema": 1,
+        "tools": [],
+        "uses": {}
+      }
+    }
+  }
+}

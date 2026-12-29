@@ -3,7 +3,7 @@ import {execFileSync} from 'node:child_process'
 import {createHash} from 'node:crypto'
 import {tmpdir} from 'node:os'
 import {checkRelease} from './check-release-versions.mjs'
-import {workspaceAssets} from './workspace-assets.mjs'
+import {uiModules,workspaceAssets} from './workspace-assets.mjs'
 import {copyFileSync, mkdtempSync, rmSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs'
 import path from 'node:path'
 import {fileURLToPath} from 'node:url'
@@ -67,12 +67,9 @@ export function packageUI(cwd,dir,bundled){
     if(frontend.window)files.push('window.html')
     if(existsSync(path.join(cwd,'style.css')))files.push('style.css')
   }
-  const modules=(workbench??frontend).modules??[]
-  const pattern=workbench?/^(?:[-\w]+\/)*[-\w]+\.(?:m?js|css)$/:/^[-A-Za-z0-9_]{1,80}\.js$/
-  if(!Array.isArray(modules)||modules.some(f=>typeof f!=='string'||!pattern.test(f)))
-    throw new Error('Invalid UI plugin modules')
+  const modules=uiModules({frontend,workbench})
   const entries=[...files,...modules]
-  const generated=frontend?workspaceAssets(cwd,frontend):new Map()
+  const generated=workspaceAssets(cwd,workbench??frontend)
   if(new Set(entries.map(f=>f.toLowerCase())).size!==entries.length)throw new Error('Duplicate UI plugin file')
   for(const file of entries){
     if(generated.has(file))continue
@@ -91,10 +88,11 @@ export function packageUI(cwd,dir,bundled){
     if(temp){
       for(const file of entries){
         const data=generated.get(file)??readFileSync(path.join(cwd,file))
+        mkdirSync(path.dirname(path.join(temp,file)),{recursive:true})
         writeFileSync(path.join(temp,file),data,{flag:'wx'})
       }
       if(bundled?.generated)bundled.generated[name]=Object.fromEntries(
-        [...generated].map(([file,data])=>[file,createHash('sha256').update(data).digest('hex')]))
+        [...generated].filter(([file])=>file===frontend?.workspace?.theme).map(([file,data])=>[file,createHash('sha256').update(data).digest('hex')]))
     }
     const options={cwd:temp??cwd,windowsHide:true}
     if(windows)execFileSync('tar.exe',['-a','-cf',zip,'--',...entries],options)
@@ -116,11 +114,12 @@ export function stageServices(output){
     const doc=JSON.parse(readFileSync(manifest,'utf8'))
     const spec=doc.extensions?.['local.rmt.workbench']?.runtimeService
     if(doc.name!==name||spec?.executable!=='bin/'+name+'.exe')throw new Error('Service manifest mismatch')
-    if(windows)copyFileSync(manifest,destination(dir,'plugin.json'))
-    else{
-      spec.executable='bin/'+exe
-      writeFileSync(destination(dir,'plugin.json'),JSON.stringify(doc,null,2)+'\n')
-    }
+    if(windows){
+      // A native service is bound to the architecture of the staged binary.
+      const requires=doc.extensions['local.rmt.workbench'].requires
+      requires.platform={...requires.platform,os:'windows',arch:machine(path.join(output,exe))}
+    }else spec.executable='bin/'+exe
+    writeFileSync(destination(dir,'plugin.json'),JSON.stringify(doc,null,2)+'\n')
     copyFileSync(path.join(output,exe),destination(bin,exe))
     return ['plugins/'+name+'/plugin.json','plugins/'+name+'/bin/'+exe]
   })

@@ -1,0 +1,9 @@
+{
+  "storage": {
+    "rmt-chat": "packs/chat/legacy-storage.json",
+    "rmt-macro": "packs/macro/legacy-storage.json"
+  },
+  "capabilities": {
+    "rmt-macro-service": "packs/macro-service/legacy-capabilities.json"
+  }
+}

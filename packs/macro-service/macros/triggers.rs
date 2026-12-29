@@ -384,6 +384,7 @@ pub(super) struct Scheduler {
     // session. Recording temporarily suspends triggers for its own lifetime.
     user_paused: bool,
     recording: bool,
+    reservation: Option<Arc<AtomicBool>>,
     offers: HashMap<String, Offer>,
 }
 
@@ -403,7 +404,37 @@ impl Scheduler {
     }
 
     fn paused(&self) -> bool {
-        self.user_paused || self.recording
+        self.user_paused || self.recording || self.reserved()
+    }
+
+    pub(super) fn reserved(&self) -> bool {
+        self.reservation.is_some()
+    }
+
+    // Hold the original request's cancellation flag past its positive reply.
+    // A later request cannot release an earlier reservation by mistake.
+    pub(super) fn reserve(&mut self, release: Arc<AtomicBool>) -> bool {
+        self.release_cancelled();
+        if self.reserved() || release.load(Ordering::Acquire) {
+            return false;
+        }
+        let paused = self.paused();
+        self.reservation = Some(release);
+        self.update_pause(paused, false);
+        true
+    }
+
+    pub(super) fn release_cancelled(&mut self) -> bool {
+        if self
+            .reservation
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            self.reservation = None;
+            self.update_pause(true, false);
+            return true;
+        }
+        false
     }
 
     pub fn active(&self) -> bool {
@@ -1618,6 +1649,31 @@ mod tests {
         let mut invalid = lib;
         invalid["items"][0]["maxRunSeconds"] = json!(604801);
         assert!(bindings(&invalid).is_err());
+    }
+
+    #[test]
+    fn reservation_suspends_scheduling_until_its_own_release_and_preserves_user_pause() {
+        for paused in [false, true] {
+            let mut scheduler = Scheduler::default();
+            scheduler.configure(
+                vec![watch(Source::Interval(Duration::from_secs(1))).binding],
+                false,
+            );
+            scheduler.pause(paused, false);
+            let first = Arc::new(AtomicBool::new(false));
+            let second = Arc::new(AtomicBool::new(false));
+            assert!(scheduler.reserve(first.clone()));
+            assert!(!scheduler.active());
+            assert!(!scheduler.reserve(second.clone()));
+            second.store(true, Ordering::Release);
+            assert!(!scheduler.release_cancelled());
+            assert!(!scheduler.active());
+            first.store(true, Ordering::Release);
+            assert!(scheduler.release_cancelled());
+            assert_eq!(scheduler.active(), !paused);
+            assert!(!scheduler.reserve(first));
+            assert!(!scheduler.reserved());
+        }
     }
 
     #[test]

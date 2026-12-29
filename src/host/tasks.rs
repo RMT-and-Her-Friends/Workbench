@@ -104,8 +104,25 @@ impl Task {
     }
 }
 
+// Interruption is an edge, not a diff of two paginated task snapshots.
+// Only the host can emit it, after matching and removing the original route.
+#[derive(Serialize, Debug, PartialEq)]
+pub(super) struct Interruption {
+    id: String,
+    source: String,
+}
+#[derive(Serialize)]
+pub(super) struct Change {
+    revision: u64,
+    pub waiting: u32,
+    pub errors: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    interrupted: Vec<Interruption>,
+}
+
 #[derive(Default)]
 pub(super) struct Service {
+    interrupted: Vec<Interruption>,
     epoch: String,
     store: Option<HistoryWriter>,
     native_routes: HashMap<String, (String, crate::services::TaskChannel, u64)>,
@@ -120,6 +137,26 @@ pub(super) struct Service {
 }
 
 impl Service {
+    fn commit(&mut self, history: bool) {
+        self.revision += 1;
+        if history {
+            self.history_revision = self.revision;
+        }
+    }
+
+    pub fn changes_since(&mut self, previous: u64) -> Option<Change> {
+        if self.revision == previous {
+            return None;
+        }
+        let (waiting, errors) = self.counts();
+        Some(Change {
+            revision: self.revision,
+            waiting,
+            errors,
+            interrupted: std::mem::take(&mut self.interrupted),
+        })
+    }
+
     pub fn native(&mut self, report: crate::services::Report) {
         let instance = report.instance;
         let Some(patch) = report.data else {
@@ -130,13 +167,15 @@ impl Service {
                 .map(|(id, _)| id.clone())
                 .collect();
             for id in ids {
-                self.native_routes.remove(&id);
+                if let Some((_, channel, _)) = self.native_routes.remove(&id) {
+                    channel.accepted(false);
+                }
                 if let Some(mut task) = self.active.iter().find(|t| t.id == id).cloned() {
                     task.state = State::Error;
                     task.result = "执行服务已断开，任务中断。".into();
+                    let source = task.source.clone();
                     if self.report("finish", task).is_ok() {
-                        self.revision += 1;
-                        self.history_revision = self.revision;
+                        self.interrupted.push(Interruption { id, source });
                     }
                 }
             }
@@ -146,10 +185,7 @@ impl Service {
             if let Ok(mut item) = serde_json::from_value::<Task>(patch) {
                 item.native = true;
                 item.external = false;
-                if self.report("activity", item).is_ok() {
-                    self.revision += 1;
-                    self.history_revision = self.revision;
-                }
+                let _ = self.report("activity", item);
             }
             return;
         }
@@ -200,14 +236,15 @@ impl Service {
         if self.report(op, task).is_err() {
             return;
         }
-        self.revision += 1;
         if start {
+            report.channel.accepted(true);
             self.native_routes
                 .insert(id.clone(), (instance, report.channel, 0));
         }
-        if op == "finish" {
-            self.native_routes.remove(&id);
-            self.history_revision = self.revision;
+        if op == "finish"
+            && let Some((_, channel, _)) = self.native_routes.remove(&id)
+        {
+            channel.accepted(false);
         }
     }
     pub fn begin(&mut self, epoch: &str) {
@@ -215,11 +252,19 @@ impl Service {
             self.epoch = epoch.into();
             // MCP processes outlive a WebView reload. Their local run IDs and
             // return channels remain bound to the original stdio connection.
-            self.active.retain(|t| t.external || t.native);
-            Arc::make_mut(&mut self.recent).retain(|t| t.external || t.native);
-            Arc::make_mut(&mut self.failures).retain(|t| t.external || t.native);
-            self.errors = self.failures.iter().map(|t| t.count).sum();
-            self.history_revision = self.revision;
+            let keep = |t: &Task| t.external || t.native;
+            let active = self.active.len();
+            let history = (self.recent.len(), self.failures.len());
+            self.active.retain(keep);
+            Arc::make_mut(&mut self.recent).retain(keep);
+            Arc::make_mut(&mut self.failures).retain(keep);
+            let history_changed = history != (self.recent.len(), self.failures.len());
+            if history_changed {
+                self.errors = self.failures.iter().map(|t| t.count).sum();
+            }
+            if history_changed || active != self.active.len() {
+                self.commit(history_changed);
+            }
         }
     }
 
@@ -240,10 +285,7 @@ impl Service {
             for mut t in pending {
                 t.state = State::Error;
                 t.result = "插件连接已断开，未收到执行结果。".into();
-                if self.report("finish", t).is_ok() {
-                    self.revision += 1;
-                    self.history_revision = self.revision;
-                }
+                let _ = self.report("finish", t);
             }
             return;
         };
@@ -311,10 +353,6 @@ impl Service {
         if op == "start" {
             self.routes.insert(instance, report.control);
         }
-        self.revision += 1;
-        if op == "finish" {
-            self.history_revision = self.revision;
-        }
     }
 
     pub fn revision(&self) -> u64 {
@@ -372,6 +410,22 @@ impl Service {
         }
         match request.method.as_str() {
             "tasks.snapshot" => return Ok(self.snapshot(p["historyRevision"].as_u64())),
+            "tasks.lookup" => {
+                // The run can finish before a lost start receipt is checked.
+                // Absence is not a rejection: history is bounded.
+                let task = self
+                    .active
+                    .iter()
+                    .chain(self.recent.iter())
+                    .chain(self.failures.iter())
+                    .find(|t| t.native && t.id == id && p["source"] == t.source);
+                return Ok(task.map_or(Value::Null, |t| {
+                    json!({
+                        "state":t.state,"terminal":t.state.terminal(),
+                        "result":t.result,"ms":t.ms,"timedOut":t.timed_out
+                    })
+                }));
+            }
             "tasks.report" => {
                 let op = p["op"].as_str().ok_or(INVALID)?.to_owned();
                 // Only the owning service connection can update or finish its runs.
@@ -386,9 +440,7 @@ impl Service {
                 task.artifacts.clear();
                 task.timeline.clear();
                 self.report(&op, task)?;
-                if matches!(op.as_str(), "activity" | "finish") {
-                    self.history_revision = self.revision + 1;
-                }
+                return Ok(json!({"revision":self.revision}));
             }
             "tasks.control" => {
                 // Dispatch only to the registered instance, never by macro name or chat ID.
@@ -417,7 +469,6 @@ impl Service {
                         task.can_pause = false;
                         task.can_resume = false;
                         self.report("update", task)?;
-                        self.revision += 1;
                     }
                     return Ok(json!({"dispatched":true}));
                 }
@@ -438,7 +489,6 @@ impl Service {
                         next.can_resume = false;
                         next.can_stop = false;
                         self.report("update", next)?;
-                        self.revision += 1;
                     }
                     return Ok(json!({"dispatched":true}));
                 }
@@ -482,17 +532,18 @@ impl Service {
             }
             _ => return Err(INVALID.into()),
         }
-        if matches!(
-            request.method.as_str(),
-            "tasks.ack" | "tasks.rename" | "tasks.remove"
-        ) {
-            self.history_revision = self.revision + 1;
-        }
-        self.revision += 1;
+        // Only ack, rename and remove reach this point.
+        self.commit(true);
         Ok(json!({"revision":self.revision}))
     }
 
-    fn report(&mut self, op: &str, mut t: Task) -> Result<(), String> {
+    fn report(&mut self, op: &str, task: Task) -> Result<(), String> {
+        self.apply(op, task)?;
+        self.commit(matches!(op, "activity" | "finish"));
+        Ok(())
+    }
+
+    fn apply(&mut self, op: &str, mut t: Task) -> Result<(), String> {
         if !t.valid_identity() {
             return Err(INVALID.into());
         }
@@ -671,8 +722,10 @@ mod tests {
         for id in ["a", "b"] {
             s.native(report("first",Some(json!({"source":"test","id":id,"name":"同名","kind":"模拟","state":"running","canPause":true,"canStop":true,"start":true}))));
         }
+        let before = s.revision();
         s.begin("next");
         s.begin("page");
+        assert!(s.changes_since(before).is_none());
         assert_eq!(s.active.len(), 2);
         assert!(
             call(
@@ -698,7 +751,24 @@ mod tests {
         assert_eq!(s.recent.len(), 1);
         assert_eq!(s.recent[0].state, State::Success);
         assert_eq!(s.recent[0].timeline.len(), 3);
+        assert_eq!(
+            call(&mut s, "lookup", json!({"source":"test","id":"a"})).unwrap()["state"],
+            "success"
+        );
+        assert_eq!(
+            call(&mut s, "lookup", json!({"source":"other","id":"a"})).unwrap(),
+            Value::Null
+        );
+        let before = s.revision();
         s.native(report("first", None));
+        let delta = s.changes_since(before).unwrap();
+        assert_eq!(
+            json!(delta)["interrupted"],
+            json!([{"source":"test","id":"b"}])
+        );
+        let after = s.revision();
+        s.native(report("first", None));
+        assert!(s.changes_since(after).is_none());
         assert!(s.active.is_empty());
         assert_eq!(s.recent[0].state, State::Error);
         s.native(report("second", Some(json!({"source":"test","id":"c","name":"同名","kind":"模拟","state":"running","canStop":true,"start":true}))));
@@ -821,7 +891,16 @@ mod tests {
         for secret in ["secret", "private", "ticket", "args", "messages"] {
             assert!(!snapshot.to_string().contains(secret));
         }
+        let revision = s.revision();
+        let history = s.history_revision;
         s.begin("other");
+        let delta = s.changes_since(revision).unwrap();
+        assert_eq!(delta.revision, revision + 1);
+        assert_eq!((delta.waiting, delta.errors), (0, 0));
+        assert_eq!(s.snapshot(Some(history))["recent"], json!([]));
+        let revision = s.revision();
+        s.begin("other");
+        assert!(s.changes_since(revision).is_none());
         assert!(call(&mut s, "snapshot", Value::Null).is_err());
         assert_eq!(s.counts(), (0, 0));
         assert!(s.active.is_empty() && s.recent.is_empty());

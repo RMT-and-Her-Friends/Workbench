@@ -1,5 +1,5 @@
 //! The registry chooses the caller. A policy change only names the setting to edit.
-use crate::plugins::Plugin;
+use crate::tool_grants::{DOMAINS, Domain};
 use rmt_workbench::storage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -13,10 +13,6 @@ const SAVE_ERROR: &str = "无法保存授权设置，未改变权限。";
 const BAD_CHANGE: &str = "授权策略无效。";
 const CHANGED: &str = "旧授权已变化，请刷新后重新确认。";
 const LIMIT: usize = 1024 * 1024;
-
-mod sources;
-use sources::DOMAINS;
-pub(crate) use sources::{Domain, ToolGrant, ToolSet, policy_scopes};
 
 #[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -335,14 +331,14 @@ impl Book {
         rows
     }
 
-    pub fn view(&self, p: &Plugin) -> Value {
-        let mut view = p.view();
-        let rules = self.file.plugins.get(&p.name);
+    pub fn plugin_policy(&self, name: &str, stamp: &str) -> Value {
+        let mut view = json!({});
+        let rules = self.file.plugins.get(name);
         let blocked = self.invalid || rules.is_some_and(|r| r.default.deny);
         view["globalDeny"] = json!(blocked);
         for domain in DOMAINS {
             let mode = rules
-                .and_then(|r| r.default.setting(domain, r.stamp == p.stamp))
+                .and_then(|r| r.default.setting(domain, r.stamp == stamp))
                 .unwrap_or(Mode::Auto);
             view["policies"][domain.name()] = json!({"policy":mode,"blocked":blocked});
             if domain == Domain::Interactive {

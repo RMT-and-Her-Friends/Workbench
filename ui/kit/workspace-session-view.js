@@ -1,5 +1,5 @@
 import {h,icon} from '../../sdk/platform/dom.js'
-import {request} from '../../sdk/platform/protocol.js'
+import {request} from './ui-platform.js'
 
 // The handle belongs to a live job. Keep it off saved messages and DOM attributes.
 export function sessionButton(job) {

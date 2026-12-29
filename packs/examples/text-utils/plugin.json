@@ -3,10 +3,10 @@
   "name": "text-utils",
   "displayName": "离线文本工具",
   "description": "在本机统计文本、查找重复行并生成去重清单。",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "extensions": {
     "local.rmt.workbench": {
-      "requires": {"capabilities": ["ui.pages", "ui.sidebars", "ui.panels", "ui.toolActions"]},
+      "requires": {"runtime": {"node": ">=22"}, "capabilities": ["ui.pages", "ui.sidebars", "ui.panels", "ui.toolActions"]},
       "views": {
         "overview": {
           "target": "workbench.page",

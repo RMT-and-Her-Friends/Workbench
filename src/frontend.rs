@@ -19,7 +19,7 @@ use std::{
 const HOST: &str = env!("CARGO_PKG_VERSION");
 pub(crate) const DEFAULT_VERSION: &str = env!("RMT_WORKBENCH_UI_VERSION");
 // API 3 binds generation to a reviewed turn and scopes tool grants by caller.
-pub(crate) const UI_API: u32 = 3;
+pub(crate) use rmt_workbench::platform::WORKBENCH_API as UI_API;
 const IO: &str = "无法读写界面更新目录，请检查权限或磁盘空间。";
 const BROKEN: &str = "保存的界面更新记录无效，可选择恢复默认工作台。";
 
@@ -206,6 +206,22 @@ pub(crate) struct Frontend {
 }
 
 impl Frontend {
+    // Exercise the exact fallback shell from the incoming distribution
+    // before changing any pending independently installed shell selection.
+    pub(crate) fn trial(embedded: Option<&[u8]>) -> Result<Self, String> {
+        let default = if let Some(bytes) = embedded {
+            release::pinned(bytes)?
+        } else {
+            default_workbench().ok_or("试运行缺少已校验的默认工作台。")?
+        };
+        Ok(Self {
+            default: Some(default),
+            package: None,
+            trust: key().is_ok(),
+            warning: None,
+        })
+    }
+
     fn active(&self) -> Option<&Package> {
         self.package.as_ref().or(self.default.as_ref())
     }
@@ -385,6 +401,8 @@ fn preview(
         "kind":"frontend","name":package.record.name,
         "signed":!package.record.pinned,"pinned":package.record.pinned,
         "version":package.record.version,"host":package.host,"api":package.api,
+        "requires":package.requires,
+        "platform":rmt_workbench::platform::Environment::default().assess(&package.requires).view(),
         "files":package.files.len(),"bytes":bytes.len(),"sha256":package.record.sha256,
         "installedVersion":state.installed.as_ref().map(|r| &r.version)
     });

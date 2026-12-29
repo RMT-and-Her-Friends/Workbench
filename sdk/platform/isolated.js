@@ -124,7 +124,7 @@ function renderer(ctx,send,style){
   }
 }
 
-export function isolate(ctx,{manifest,scripts,style,layout:markup}){
+export function isolate(ctx,{manifest,scripts,style,layout:markup,platform}){
   const layout=manifest.layout===true
   const frame=document.createElement('iframe')
   frame.hidden=true
@@ -194,11 +194,12 @@ export function isolate(ctx,{manifest,scripts,style,layout:markup}){
   const registered=ctx.workspace.commands(ids=>send({commands:ids}))
   const catalog=manifest.permissions.includes('tools.catalog')?ctx.workspace.catalog(value=>send({catalog:value})):undefined
   const methods={
-    present(source,label,cb){
+    present(source,label,cb,interrupted){
       if(view||!ctx.tasks?.snapshot)throw Error('需要任务读取权限')
       decoration={cb,rows:[],toolbar:[]}
       view=ctx.tasks.present(source,{
         label,
+        interrupted:id=>{if(interrupted&&ctx.available())invoke(interrupted,id)},
         attributes:t=>latestRow(t)?.attributes??{},
         actions:t=>localActions(latestRow(t)?.actions),
         toolbar:()=>localActions(decoration.toolbar),
@@ -229,6 +230,7 @@ export function isolate(ctx,{manifest,scripts,style,layout:markup}){
       view.prompt({id,approval:true,nodes})
       view.refresh()
     },
+    lookup(id){return view.lookup(id)},
     editRecord(op,id,value){
       if(!['rename','remove'].includes(op))throw Error('未知任务操作')
       return view[op](id,value)
@@ -311,7 +313,7 @@ export function isolate(ctx,{manifest,scripts,style,layout:markup}){
     notify:message=>ctx.notify(String(message)),
     async discover(id,v){
       const service=await ctx.services.discover(id,v)
-      return service&&{operations:service.operations,provider:service.provider}
+      return service&&{operations:service.operations,provider:service.provider,registration:service.registration,contractId:service.contractId}
     },
     async call(id,v,op,data,timeout,token,provider){
       const stop=new AbortController()
@@ -375,7 +377,7 @@ export function isolate(ctx,{manifest,scripts,style,layout:markup}){
     frame.onload=()=>{
       frame.onload=null
       if(ctx.signal.aborted)return
-      frame.contentWindow.postMessage({navigation:!!ctx.navigation,name:ctx.id,manifest,scripts,style,layout:markup,registered,catalog,initial,stores,presentation:presentation(initial),available:available(),sources:ctx.tasks?.sources?.()},'*',[port2])
+      frame.contentWindow.postMessage({navigation:!!ctx.navigation,name:ctx.id,manifest,scripts,style,platform,layout:markup,registered,catalog,initial,stores,presentation:presentation(initial),available:available(),sources:ctx.tasks?.sources?.()},'*',[port2])
     }
     frame.src=layout?'/sdk/workspace.html':'/sdk/isolated.html'
     if(layout)activate=ctx.workspace.mount(frame)

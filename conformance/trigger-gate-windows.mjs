@@ -1,10 +1,10 @@
 // Real WebView2 and native timers, isolated library. No tools or simulated input.
 import assert from 'node:assert/strict'
-import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
+import {copyFile,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
-import {launch,setValue,sleep} from './windows.mjs'
+import {launch,root,setValue,sleep} from './windows.mjs'
 
 const socket=createServer()
 await new Promise((resolve,reject)=>socket.once('error',reject).listen(0,'127.0.0.1',resolve))
@@ -38,10 +38,56 @@ async function close(action){
   await wait('!'+el(dialog))
 }
 
+// A second provider stalls restart long enough for the native one-second
+// timer to become due. Only install it on the isolated approval desktop.
+async function restartPeer(){
+  const name='example-guard',folder=path.join(home,'plugins',name)
+  await mkdir(folder,{recursive:true})
+  await copyFile(path.join(root,'sdk/service.mjs'),path.join(folder,'service.mjs'))
+  const doc=JSON.parse(await readFile(path.join(root,'packs/examples/service-provider/plugin.json')))
+  doc.name=name
+  const spec=doc.extensions['local.rmt.workbench'].runtimeService
+  spec.background=true
+  await writeFile(path.join(folder,'plugin.json'),JSON.stringify(doc))
+  await writeFile(path.join(folder,'server.mjs'),`
+    import {serve} from './service.mjs'
+    import {setTimeout as delay} from 'node:timers/promises'
+    await serve('echo',1,ctx=>{
+      ctx.on('background',()=>true)
+      ctx.on('idle',async()=>{await delay(1900);return false})
+      ctx.register('say',()=>true)
+    })
+  `)
+  const rpc=(method,params)=>app.main.eval("import('./protocol.js').then(m=>m.request("+JSON.stringify(method)+","+JSON.stringify(params??{})+"))")
+  const {stamp}=(await rpc('plugins.refresh')).plugins.find(p=>p.name===name)
+  await rpc('plugins.setEnabled',{name,stamp,enabled:true})
+  await app.main.wait("import('./protocol.js').then(m=>m.request('services.list')).then(list=>list.some(s=>s.name==='echo'&&s.background==='ready'))")
+}
+
+async function checkReservation(){
+  const old=await app.main.eval('timers.done.b')
+  await app.main.wait('timers.done.b>'+old)
+  // Wait for the next scheduler tick to retire the just-completed run.
+  await sleep(90)
+  const before=await app.main.eval('timers.started')
+  const result=await app.main.eval(`import('./protocol.js').then(async m=>{
+    const started=performance.now()
+    const reason=await m.request('updates.restart',{ticket:'fixture',confirmed:true}).then(()=>'',e=>e.detail)
+    return {reason,elapsed:performance.now()-started}
+  })`)
+  assert.match(result.reason,/结束后再重启/)
+  assert.ok(result.elapsed>=1000,'the peer did not hold the restart')
+  assert.deepEqual(await app.main.eval('timers.started'),before,'timer started during restart')
+  await app.main.wait('timers.done.b>'+before.b)
+  assert.equal(await app.main.eval('timers.started.b'),before.b+1)
+  console.log('PASS native timer skipped its due time during restart and resumed after a peer timeout')
+}
+
 try{
   await mkdir(path.dirname(library))
   await writeFile(library,JSON.stringify({version:1,items}))
   app=await launch({home,port})
+  if(process.env.RMT_ARCHITECTURE_DESKTOP)await restartPeer()
   page=await app.main.workspace('rmt-macro')
   await wait(el('[data-macro-id=b]')+'?.getClientRects().length')
   await app.main.eval(`import('./protocol.js').then(({runtimeEvents})=>{
@@ -72,6 +118,7 @@ try{
     }
   })`)
   await app.main.wait('timers.done.a && timers.done.b')
+  if(process.env.RMT_ARCHITECTURE_DESKTOP)await checkReservation()
   await edit('b')
   const first=await app.main.eval('timers')
   await app.main.wait('timers.done.a>'+first.done.a)

@@ -1,9 +1,10 @@
 //! Only the workbench UI can submit an update. Nothing here is an MCP tool.
 //! A single worker owns a bounded upload and the exact bytes reviewed by the user.
 mod online;
+pub(crate) mod trial;
 use crate::{
+    extensions::Extensions,
     frontend::{self, Frontend},
-    mcp::Registry,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -22,25 +23,17 @@ pub(crate) const IDLE: Duration = Duration::from_secs(10 * 60);
 // Check the interface contract, not the availability of user data, providers
 // or individual tools. Never confirm an incompatible trial installation.
 fn check_handshake(api: u32, method: &str, params: &Value) -> Result<(), String> {
-    const AVAILABLE: &[&str] = &[
-        "tools.catalog",
-        "tasks.v1",
-        "sdk.workbench.v1",
-        "sdk.lifecycle.v1",
-        "sdk.workspace.v1",
-        "sdk.workspace.v2",
-        "sdk.workspace.v3",
-        "tools.sourcePolicy",
-    ];
+    use rmt_workbench::platform::{SHELL_AVAILABLE, SHELL_REQUIRED};
     if method != "updates.handshake" || api != frontend::UI_API || params["api"] != api {
         return Err("界面和宿主的接口版本不一致，请恢复默认工作台。".into());
     }
     let required = params["requires"].as_array().ok_or(INVALID)?;
-    if !required.iter().any(|s| s == "tools.sourcePolicy")
-        || !required.iter().any(|s| s == "sdk.workbench.v1")
+    if !SHELL_REQUIRED
+        .iter()
+        .all(|name| required.iter().any(|s| s == name))
         || required
             .iter()
-            .any(|name| !name.as_str().is_some_and(|s| AVAILABLE.contains(&s)))
+            .any(|name| !name.as_str().is_some_and(|s| SHELL_AVAILABLE.contains(&s)))
     {
         return Err("当前宿主不支持界面所需的操作，请升级工作台。".into());
     }
@@ -49,7 +42,7 @@ fn check_handshake(api: u32, method: &str, params: &Value) -> Result<(), String>
 
 pub(crate) struct Interface {
     page: Frontend,
-    pub(crate) modules: std::sync::Weak<crate::mcp::Registry>,
+    pub(crate) modules: std::sync::Weak<crate::plugins::Directory>,
     pub(crate) confirmed: bool,
 }
 impl Interface {
@@ -159,16 +152,20 @@ impl Upload {
 pub(crate) struct Service {
     home: PathBuf,
     ui: Arc<Mutex<Interface>>,
-    registry: Arc<Registry>,
+    extensions: Arc<Extensions>,
     upload: Option<Upload>,
     online: online::Online,
 }
 impl Service {
-    pub(crate) fn new(home: PathBuf, ui: Arc<Mutex<Interface>>, registry: Arc<Registry>) -> Self {
+    pub(crate) fn new(
+        home: PathBuf,
+        ui: Arc<Mutex<Interface>>,
+        extensions: Arc<Extensions>,
+    ) -> Self {
         Self {
             home,
             ui,
-            registry,
+            extensions,
             upload: None,
             online: online::Online::default(),
         }
@@ -191,9 +188,7 @@ impl Service {
             "updates.ready" | "updates.handshake" => {
                 let mut ui = self.ui.lock().unwrap();
                 check_handshake(ui.page.api(), method, p)?;
-                let status = ui.ready(&self.home)?;
-                acknowledge();
-                return Ok(status);
+                return ui.ready(&self.home);
             }
             "updates.settings" => return self.settings(p),
             "updates.check" => return self.check(p),
@@ -201,7 +196,7 @@ impl Service {
             "updates.progress" => return self.progress(epoch, p),
             "updates.prepare" => return self.prepare(epoch, p),
             "updates.uninstall" => {
-                return self.registry.uninstall(
+                return self.extensions.uninstall(
                     p["name"].as_str().ok_or(INVALID)?,
                     p["stamp"].as_str().ok_or(INVALID)?,
                 );
@@ -209,7 +204,7 @@ impl Service {
             "updates.status" => {
                 let ui = self.ui.lock().unwrap().status();
                 return Ok(json!({"ui":ui,
-                "frontend":frontend::status(&self.home),"plugins":self.registry.package_list()}));
+                "frontend":frontend::status(&self.home),"plugins":self.extensions.package_list()}));
             }
             "updates.begin" => {
                 let upload = Upload::begin(epoch, p)?;
@@ -220,7 +215,7 @@ impl Service {
             "updates.rollbackPlugin" => {
                 let name = p["name"].as_str().ok_or(INVALID)?;
                 let stamp = p["stamp"].as_str().ok_or(INVALID)?;
-                return self.registry.change_package(name, stamp, None);
+                return self.extensions.change_package(name, stamp, None);
             }
             "updates.rollbackUI" => return frontend::rollback(&self.home),
             "updates.resetUI" => return frontend::reset(&self.home),
@@ -248,7 +243,7 @@ impl Service {
                     if frontend::release::is_workbench(bytes)? {
                         frontend::inspect(&self.home, &upload.bytes)?
                     } else {
-                        self.registry.inspect_plugin(bytes, signed)?
+                        self.extensions.inspect_plugin(bytes, signed)?
                     }
                 };
                 if let Some(item) = &upload.online {
@@ -273,10 +268,8 @@ impl Service {
                         {
                             return Err("已安装相同或更高版本。".into());
                         }
-                        if let Some(runtime) = info["runtimeRequirement"].as_object() {
-                            crate::plugins::online_requirements(&json!({"runtime":runtime}))?;
-                        }
                     }
+                    item.validate_package(&info["requires"])?;
                 }
                 upload.preview = Some(info.clone());
                 upload.touched = Instant::now();
@@ -291,9 +284,9 @@ impl Service {
                 let (bytes, signed) = upload.plugin()?;
                 let name = info["name"].as_str().ok_or(INVALID)?;
                 if upload.online.is_some() && !signed {
-                    return self.registry.community(name, bytes, info);
+                    return self.extensions.community(name, bytes, info);
                 }
-                self.registry
+                self.extensions
                     .change_package(name, "", Some((bytes, signed, info)))
             }
             _ => Err(INVALID.into()),
@@ -311,29 +304,6 @@ fn program() -> Result<PathBuf, String> {
 fn last_result() -> Option<String> {
     let path = program().ok()?.join(".rmt-update-result");
     String::from_utf8(rmt_workbench::storage::read(&path, 2048).ok()?).ok()
-}
-// During a trial the previous updater may leave independently updated
-// plugin directories untouched and their new files inside this job.
-pub(crate) fn trial_directory() -> Option<PathBuf> {
-    let arg = std::env::args_os().nth(1)?;
-    let token = arg.to_str()?.strip_prefix("--updated=")?;
-    if token.len() != 32
-        || !token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
-    {
-        return None;
-    }
-    let job = program().ok()?.join(format!(".rmt-update-{token}"));
-    (dunce::canonicalize(&job).ok()? == job).then_some(job)
-}
-fn acknowledge() {
-    if let Some(job) = trial_directory() {
-        let _ = rmt_workbench::storage::write(
-            &job.join("ready"),
-            format!("{}:{}", std::process::id(), env!("CARGO_PKG_VERSION")).as_bytes(),
-        );
-    }
 }
 pub(crate) fn restart(slot: &Restart, epoch: &str, p: &Value) -> Result<(), String> {
     use std::process::{Command, Stdio};

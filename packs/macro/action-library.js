@@ -1,6 +1,6 @@
 import {h} from '../../sdk/core.js'
 import {role,notify,detail} from '../../sdk/workspace.js'
-import {request} from './bridge.js'
+import {request,features} from './bridge.js'
 import {dialog,button,branches,isLoop,stepTitle,describe,contributions} from './steps.js'
 import {packageTools} from './package-ui.js'
 import {planLegacy} from './legacy-import.js'
@@ -173,7 +173,7 @@ function confirmImpact(plan){
 
 export function actionLibrary({items,uuid,pickers,select,reveal,commit,path,triggerName,snapshot,appendPackage}){
   const packages=packageTools({items,uuid,preview,sharedNames,snapshot,appendPackage})
-  role('macro-export-all').onclick=()=>packages.exportPackage(null)
+  if(features.exportPackage)role('macro-export-all').onclick=()=>packages.exportPackage(null)
   function references(item){
     const calls=findCalls(items(),item)
     const count=new Set(calls.map(c=>c.owner)).size
@@ -222,13 +222,18 @@ export function actionLibrary({items,uuid,pickers,select,reveal,commit,path,trig
   }
 
   const file=role('macro-bundle')
-  role('macro-import').onclick=()=>file.click()
+  if(!features.legacy){
+    file.accept='.json'
+    role('macro-import').title='导入宏包或自定义动作'
+  }
+  if(features.importPackage)role('macro-import').onclick=()=>file.click()
   file.onchange=async()=>{
     const source=file.files[0]
     file.value=''
     if(!source)return
     try{
       if(/\.(rmt|ini|toml)$/i.test(source.name)){
+        if(!features.legacy)throw Error('当前宏服务未提供旧版配置导入。')
         const message=h('p','','正在本机检查配置和子宏引用…')
         const progress=dialog('读取旧版配置',message)
         progress.oncancel=null

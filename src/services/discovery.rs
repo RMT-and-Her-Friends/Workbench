@@ -1,0 +1,183 @@
+//! Catalog reads never eagerly start optional providers. An explicit
+//! inspection joins one specific worker handshake on the existing hub loop.
+use super::*;
+
+pub(super) struct Inspection {
+    request: Request,
+    provider: Provider,
+    monitor: Option<Arc<health::Monitor>>,
+    until: Instant,
+}
+
+impl Hub {
+    pub fn inspect(&mut self, request: Request) {
+        let verify = &request.params["verify"];
+        let catalog = self.directory.snapshot();
+        let Some(provider) = verify["service"]
+            .as_str()
+            .and_then(|id| catalog.runtime(id))
+            .filter(|p| verify["stamp"] == p.stamp && p.contract["contractId"].is_string())
+        else {
+            return self
+                .output
+                .reject(&request, "服务已变化，请重新发现。".into());
+        };
+        if self.inspections.len() >= 128 {
+            return self
+                .output
+                .reject(&request, "正在核对的服务过多，请稍后重试。".into());
+        }
+        self.inspections.push(Inspection {
+            request,
+            provider,
+            monitor: None,
+            until: Instant::now() + Duration::from_secs(6),
+        });
+    }
+
+    fn inspect_step(&mut self, inspection: &mut Inspection) -> Result<Option<Value>, String> {
+        let Inspection {
+            request,
+            provider: p,
+            monitor,
+            until,
+        } = inspection;
+        let catalog = self.directory.snapshot();
+        if !catalog.runtime_enabled(p) || self.busy(&p.name) {
+            return Err("服务已变化或正在停用，请重新发现。".into());
+        }
+        if *until <= Instant::now() {
+            return Err(format!("核对 {} 的运行时注册超时。", p.id));
+        }
+        let caller = request.params["caller"].as_str().ok_or("缺少调用方")?;
+        let stamp = request.params["stamp"].as_str().ok_or("缺少实例")?;
+        catalog
+            .with_frontend(caller, stamp, |m| {
+                let access = Access::new(m, p, None);
+                if !access.listed() || access.operations().is_empty() {
+                    return Err("未声明或未授权访问该服务。".into());
+                }
+                access.required()
+            })
+            .ok_or("调用方插件已停用或变化")??;
+        if monitor.is_none() {
+            if !self.workers.contains_key(&p.id) {
+                if p.startup.after_discovery && !catalog.tools_ready() {
+                    return Ok(None);
+                }
+                if let Some(reason) = p.startup_issue(&catalog, &self.tools) {
+                    return Err(reason);
+                }
+            }
+            self.worker(p.clone())?;
+            *monitor = self.monitors.get(&p.id).cloned();
+        }
+        let evidence = monitor.as_ref().ok_or("服务未连接")?;
+        if let Some(reason) = evidence.rejection() {
+            return Err(reason.into());
+        }
+        let worker = self
+            .workers
+            .get(&p.id)
+            .filter(|w| w.live() && w.instance() == evidence.instance)
+            .ok_or("服务连接中断或实例已变化。")?;
+        if !worker.online() {
+            return Ok(None);
+        }
+        self.describe(request).map(Some)
+    }
+    pub(super) fn poll_inspections(&mut self) {
+        for mut pending in std::mem::take(&mut self.inspections) {
+            if pending.request.epoch != *self.epoch.lock().unwrap() {
+                continue;
+            }
+            match self.inspect_step(&mut pending) {
+                Ok(None) => self.inspections.push(pending),
+                Ok(Some(value)) => self.output.packet(
+                    json!({"epoch":pending.request.epoch,"id":pending.request.id,"value":value}),
+                ),
+                Err(detail) => self.output.reject(&pending.request, detail),
+            }
+        }
+    }
+    pub fn catalog(&mut self, request: &Request) -> Result<Value, String> {
+        self.maintain();
+        self.describe(request)
+    }
+
+    fn describe(&self, request: &Request) -> Result<Value, String> {
+        let catalog = self.directory.snapshot();
+        let providers = catalog.runtimes();
+        let describe = |consumer: Option<&Value>| {
+            Value::Array(
+                providers
+                    .iter()
+                    .filter(|p| !self.retiring.contains_key(&p.name))
+                    .filter_map(|p| self.describe_provider(&catalog, p, consumer))
+                    .collect(),
+            )
+        };
+        if request.params.get("caller").is_none() {
+            return Ok(describe(None));
+        }
+        let caller = request.params["caller"].as_str().ok_or("缺少调用方")?;
+        let stamp = request.params["stamp"].as_str().ok_or("缺少实例")?;
+        catalog
+            .with_frontend(caller, stamp, |m| describe(Some(m)))
+            .ok_or_else(|| "调用方插件已停用或内容发生变化".into())
+    }
+
+    fn describe_provider(
+        &self,
+        catalog: &crate::plugins::Publication,
+        p: &Provider,
+        consumer: Option<&Value>,
+    ) -> Option<Value> {
+        let worker = self
+            .workers
+            .get(&p.id)
+            .filter(|w| w.provider().stamp == p.stamp);
+        let online = worker.is_some_and(Worker::online);
+        let evidence = self.monitors.get(&p.id).filter(|h| h.stamp == p.stamp);
+        let registration = evidence.filter(|_| online).and_then(|h| h.registered());
+        let rejected = evidence.and_then(|h| h.rejection());
+        let status = if registration.is_some_and(|r| r.verified()) {
+            "verified"
+        } else if rejected.is_some() {
+            "rejected"
+        } else if p.contract["contractId"].is_string() {
+            "declared"
+        } else {
+            "legacy"
+        };
+        let mut info = json!({"name":p.id,"plugin":p.name,"version":p.version,"stamp":p.stamp,
+            "online":online,"registration":status,"contractId":p.contract["contractId"]});
+        if let Some(state) = self.background.get(&p.id).filter(|b| b.stamp == p.stamp) {
+            info["background"] = json!(state.status());
+        }
+        if let Some(manifest) = consumer {
+            let access = Access::new(manifest, p, registration);
+            if !access.listed() {
+                return None;
+            }
+            info["operations"] = json!(access.operations());
+            return Some(info);
+        }
+        // Health, diagnostics and native recovery belong to the shell only.
+        if let Some(reason) = rejected {
+            info["startupIssue"] = json!(reason);
+        } else if worker.is_none()
+            && let Some(reason) = p.startup_issue(catalog, &self.tools)
+        {
+            info["startupIssue"] = json!(reason);
+        }
+        info["health"] = worker
+            .map(Worker::diagnostics)
+            .or_else(|| evidence.map(|h| h.view("terminated", 0, 0)))
+            .unwrap_or_else(|| json!({"phase":"dormant","status":"dormant"}));
+        if let Some(case) = self.recoveries.get(&p.id).filter(|r| r.stamp == p.stamp) {
+            info["health"]["recovery"] = json!(case.status());
+        }
+        Some(info)
+    }
+}

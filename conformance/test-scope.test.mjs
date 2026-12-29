@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {changes,pluginPath,select} from '../tools/test-scope.mjs'
+import {architectureTarget,changes,pluginPath,select} from '../tools/test-scope.mjs'
 
 test('plugin checks include shared contracts and fixtures without unrelated builds',()=>{
   const ui=select([pluginPath('chat')+'main.js',pluginPath('task-center')+'style.css'])
@@ -24,4 +24,19 @@ test('unknown comparisons and shared changes run the full suite while docs skip 
   const docs=select(['docs/版本交付.md','README.md'])
   assert(!docs.check.length&&!docs.tests.length&&!docs.rust.length)
   assert.throws(()=>pluginPath('../src'))
+})
+
+test('a compiled plugin rule selects the host and its version tests',()=>{
+  for(const file of ['packs/macro-service/legacy-capabilities.json','packs/chat/legacy-storage.json']){
+    const result=select([file])
+    assert.ok(result.rust.includes('.'))
+    assert.ok(result.tests.includes('conformance/release-versions.test.mjs'))
+  }
+})
+
+test('fault injection builds use the same private cache inside or outside the desktop suite',()=>{
+  const cache=architectureTarget(false,'target')
+  assert.match(cache,/rmt-architecture-[a-f0-9]{12}$/)
+  assert.equal(architectureTarget(true,cache),cache)
+  for(const dir of ['', 'target', cache+'-other'])assert.throws(()=>architectureTarget(true,dir),/独立构建目录/)
 })

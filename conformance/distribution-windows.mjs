@@ -200,6 +200,7 @@ try{
     assert.equal((await plugin(name)).enabled,true)
     if(name==='rmt-reader')await action('discover')
   }
+  const originalTextVersion=(await plugin('text-utils')).version
   const catalog=await rpc('tools.catalog')
   assert(catalog.tools.some(t=>t.plugin==='rmt-reader'))
   const tool=catalog.tools.find(t=>t.plugin==='text-utils'&&t.rawName==='text_stats')
@@ -223,7 +224,7 @@ try{
   }
   await action('rollback-plugin','text-utils')
   await action('confirm')
-  assert.equal((await plugin('text-utils')).version,'1.0.0')
+  assert.equal((await plugin('text-utils')).version,originalTextVersion)
   await action('check')
   await action('online','text-utils')
   await action('confirm')

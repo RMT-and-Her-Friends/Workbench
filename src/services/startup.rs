@@ -11,19 +11,19 @@ pub(crate) struct Initializer {
     operation: String,
 }
 
-fn supports_required_operations(manifest: &Value, provider: &Provider) -> bool {
-    let Some(required) = manifest["requiredOperations"].get(&provider.id) else {
-        return true;
-    };
-    let visible = operations(manifest, provider);
-    required.as_array().is_some_and(|methods| {
-        methods
-            .iter()
-            .all(|op| op.as_str().is_some_and(|id| visible.contains(&id)))
-    })
-}
-
 impl Initializer {
+    pub(super) fn for_provider(catalog: &Catalog, provider: &Provider) -> Option<Self> {
+        let mut owners = catalog
+            .plugins
+            .iter()
+            .filter(|p| p.enabled)
+            .filter_map(|p| {
+                let manifest = &p.frontend.as_ref()?["manifest"];
+                Self::from_manifest(&p.name, &p.stamp, manifest, provider)
+            });
+        let owner = owners.next()?;
+        owners.next().is_none().then_some(owner)
+    }
     pub(crate) fn from_manifest(
         name: &str,
         stamp: &str,
@@ -31,13 +31,14 @@ impl Initializer {
         p: &Provider,
     ) -> Option<Self> {
         let service = &p.id;
+        let access = Access::new(manifest, p, None);
         let operation = p.contract["initializer"].as_str()?;
         if !p.background
             || manifest["layout"] != true
             || manifest["requiresServices"][service] != p.version
             || manifest["initializesServices"][service] != operation
-            || authorize(manifest, service, p.version, operation, &p.contract).is_err()
-            || !supports_required_operations(manifest, p)
+            || access.authorize(operation).is_err()
+            || access.required().is_err()
         {
             return None;
         }
@@ -136,6 +137,18 @@ impl Background {
         }
     }
 
+    // An explicit restart may reconnect an existing runtime, never invoke
+    // the first-start hook or reuse an earlier attempt's completion flag.
+    pub fn reconnect(&mut self, resumable: bool) -> Option<Arc<Attempt>> {
+        self.mode = if resumable {
+            Mode::Resume
+        } else {
+            Mode::Manual
+        };
+        self.initiated = true;
+        self.attempt = Arc::default();
+        resumable.then(|| self.attempt.clone())
+    }
     pub fn accepts_calls(&self) -> bool {
         // A replacement must process its recovery hook before normal calls.
         self.mode != Mode::Resume || self.attempt.confirmed.load(Ordering::Acquire)

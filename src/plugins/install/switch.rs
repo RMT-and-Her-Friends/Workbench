@@ -223,11 +223,14 @@ impl Area {
             }
             None
         };
-        // Never restore an old enable entry, even on an interrupted update.
-        // Keep unrelated preferences and refuse to overwrite unreadable data.
-        let mut settings = prefs(home)?;
-        settings.insert(r.name.clone(), "off".into());
-        save_prefs(home, &settings)?;
+        // A managed replacement invalidates the old stamp through its new
+        // receipt. Its coordinator publishes all new grants in one write.
+        // Manual switches always revoke the grant before changing files.
+        if r.source != "default" {
+            let mut settings = prefs(home)?;
+            settings.insert(r.name.clone(), "off".into());
+            save_prefs(home, &settings)?;
+        }
         let pending = self.state.join("pending");
         storage::write(&pending, &serde_json::to_vec(r).unwrap()).map_err(|_| IO)?;
         let publish = (|| {

@@ -4,6 +4,7 @@
 use std::sync::LazyLock;
 mod archive;
 mod cleanup;
+pub(crate) mod defaults;
 mod switch;
 #[cfg(test)]
 mod tests;
@@ -36,6 +37,20 @@ fn exists(path: &Path) -> Result<bool, String> {
 
 pub(crate) fn bundled_name(name: &str) -> bool {
     BUNDLED.iter().any(|item| item.name == name)
+}
+
+#[derive(Clone, Copy)]
+struct Publication<'a> {
+    source: &'a str,
+    revision: Option<&'a str>,
+}
+impl<'a> Publication<'a> {
+    fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            revision: None,
+        }
+    }
 }
 
 struct Target {
@@ -78,7 +93,7 @@ impl Target {
         let settings = prefs(home)?;
         let enabled = plugin
             .as_ref()
-            .is_some_and(|p| p.compatibility_error.is_none() && p.trusted(settings.get(name)));
+            .is_some_and(|p| p.assessment.problem.is_none() && p.trusted(settings.get(name)));
         let fingerprint = plugin.as_ref().map(|_| tree(&root)).transpose()?;
         Ok(Self {
             area,
@@ -95,7 +110,7 @@ impl Target {
         incoming: &Path,
         name: &str,
         expected_digest: Option<&str>,
-        source: &str,
+        publication: Publication<'_>,
     ) -> Result<Value, String> {
         if self.enabled {
             return Err(DISABLE.into());
@@ -108,7 +123,7 @@ impl Target {
         if new.name != name {
             return Err(CORRUPT.into());
         }
-        if let Some(error) = new.compatibility_error {
+        if let Some(error) = new.assessment.problem {
             return Err(error);
         }
         if (self.area.bundled || incoming.join("mcp.json").exists())
@@ -127,14 +142,16 @@ impl Target {
             .ok_or(UNSAFE)?;
         let old = self.area.receipt(name)?;
         let receipt = Receipt {
-            source: source.to_owned(),
+            source: publication.source.to_owned(),
             previous_source: old
                 .filter(|r| Some(&r.current) == self.fingerprint.as_ref())
                 .map(|r| r.source)
                 .unwrap_or_default(),
             name: name.to_owned(),
             folder: folder.into(),
-            revision: storage::unique(),
+            revision: publication
+                .revision
+                .map_or_else(storage::unique, str::to_owned),
             current: new_hash,
             backup: self.fingerprint.clone(),
             version: self.plugin.as_ref().map(|p| p.version.clone()),
@@ -188,9 +205,8 @@ fn plan(
         }
     }
     let requires = settings.and_then(|v| v.get("requires"));
-    if let Some(requires) = requires {
-        compat::check(requires)?;
-    }
+    let assessment = Environment::default().assess(requires.unwrap_or(&json!({})));
+    assessment.compatible()?;
     let target = Target::find(home, bundled, name)?;
     let installed = target.plugin.as_ref();
     if let Some(p) = installed
@@ -203,6 +219,7 @@ fn plan(
         return Err("插件包版本低于已安装版本，请使用回退。".into());
     }
     let preview = json!({"name":name,"version":version,
+        "requires":requires,"platform":assessment.view(),
         "runtimeRequirement":requires.and_then(|v|v.get("runtime")),
         "displayName":if display_name.is_empty(){name}else{display_name},
         "bundled":target.area.bundled,"signed":signed,"enabled":target.enabled,
@@ -255,7 +272,14 @@ pub(crate) fn install_from(
     if target.enabled {
         return Err(DISABLE.into());
     }
-    publish_zip(home, bundled, bytes, package, (target, preview), source)
+    publish_zip(
+        home,
+        bundled,
+        bytes,
+        package,
+        (target, preview),
+        Publication::new(source),
+    )
 }
 
 // The original 0.9.2 builds recorded seeded UI packages as local ZIPs.
@@ -304,57 +328,11 @@ pub(super) fn can_migrate_service(home: &Path, bundled: &Path, name: &str) -> Re
         && area.receipt(name)?.is_none())
 }
 
-// Called at startup before discovery. Only the caller that verified every
-// incoming file against this host's embedded defaults can use this path.
-pub(super) fn sync_default(
-    home: &Path,
-    bundled: &Path,
-    name: &str,
-    bytes: &[u8],
-) -> Result<(), String> {
-    let package = Package::open(bytes)?;
-    let (target, preview) = plan(home, bundled, bytes, false, &package)?;
-    if preview["name"] != name || target.area.bundled {
-        return Err(CORRUPT.into());
-    }
-    let version = preview["version"].as_str().ok_or(CORRUPT)?;
-    semver::Version::parse(version).map_err(|_| "默认插件版本号无效。")?;
-    let settings = prefs(home)?;
-    let service = package
-        .doc
-        .get("extensions")
-        .and_then(|m| m.get("local.rmt.workbench"))
-        .and_then(|m| m.get("runtimeService"));
-    let mut enable = match (&target.plugin, settings.get(name)) {
-        (None, None) => true,
-        (None, Some(setting))
-            if service.is_some()
-                && (setting == "off" || hash(setting))
-                && can_migrate_service(home, bundled, name)? =>
-        {
-            setting != "off"
-        }
-        (Some(p), Some(setting))
-            if (setting == "off" || setting == &p.stamp)
-                && newer_default(version, &p.version)
-                && default_copy(&target, name)? =>
-        {
-            setting != "off"
-        }
-        _ => return Ok(()),
-    };
-    // Do not displace a provider already selected in this profile.
-    if enable && let Some(spec) = service {
-        enable = !service::has_other_provider(home, name, spec, &settings)?;
-    }
-    let result = publish_zip(home, bundled, bytes, package, (target, preview), "default")?;
-    if enable {
-        let stamp = result["stamp"].as_str().ok_or(CORRUPT)?;
-        let mut current = prefs(home)?;
-        current.insert(name.into(), stamp.into());
-        save_prefs(home, &current)?;
-    }
-    Ok(())
+#[cfg(test)]
+fn sync_default(home: &Path, bundled: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let mut batch = defaults::Batch::new(storage::unique());
+    batch.offer(home, bundled, name, bytes)?;
+    batch.commit(home, bundled, |_| Ok(bytes.to_vec()))
 }
 
 fn publish_zip(
@@ -363,8 +341,9 @@ fn publish_zip(
     bytes: &[u8],
     mut package: Package<'_>,
     (target, preview): (Target, Value),
-    source: &str,
+    publication: Publication<'_>,
 ) -> Result<Value, String> {
+    let source = publication.source;
     let signed = source == "optional";
     let name = preview["name"].as_str().unwrap();
     let _lock = target.area.lock()?;
@@ -381,11 +360,11 @@ fn publish_zip(
             if !default_copy(&current, name)? {
                 return Err(STALE.into());
             }
-            // No active instances during startup. publish still disables
-            // the old stamp before switching and retains the rollback copy.
+            // No active instances during startup. The new receipt invalidates
+            // the old stamp until the whole batch publishes its preferences.
             current.enabled = false;
         }
-        current.publish(home, &incoming, name, None, source)
+        current.publish(home, &incoming, name, None, publication)
     })();
     if fs::remove_dir(&stage).is_ok() {
         let _ = fs::remove_file(stage.with_extension("owner"));
@@ -430,11 +409,11 @@ pub(crate) fn rollback(
         &backup,
         name,
         receipt.backup.as_deref(),
-        if receipt.previous_source == "default" {
+        Publication::new(if receipt.previous_source == "default" {
             "rollback"
         } else {
             &receipt.previous_source
-        },
+        }),
     )
 }
 

@@ -1,0 +1,99 @@
+use super::*;
+
+fn contract() -> Value {
+    json!({"contractId":"example/v2","requires":["b","a"],"operations":{
+        "save":{"write":true,"params":{"type":"object","required":["item","label"],
+          "properties":{"item":{"type":"array","items":{"type":"integer"}},"label":{"type":"string"}}}},
+        "select":{"picker":"file"},"export":{"optional":true}}})
+}
+
+fn ready() -> Value {
+    json!({"api":1,"service":"example","version":2,"op":"ready",
+        "registration":registration(&contract(),&["save"],&[]).unwrap()})
+}
+
+#[test]
+fn missing_optional_and_legacy_are_distinct() {
+    let c = contract();
+    let r = negotiate("example", 2, &c, &ready()).unwrap();
+    assert!(r.verified());
+    assert!(r.supports("save", &c["operations"]["save"]));
+    assert!(!r.supports("export", &c["operations"]["export"]));
+    assert_eq!(
+        r.supports("select", &c["operations"]["select"]),
+        cfg!(windows)
+    );
+    let old = json!({"api":1,"op":"ready","service":"example"});
+    assert!(
+        !negotiate("example", 2, &Value::Null, &old)
+            .unwrap()
+            .verified()
+    );
+    assert!(negotiate("example", 2, &c, &old).is_err());
+}
+
+#[test]
+fn reject_before_dispatch_even_if_version_or_digest_alone_would_match() {
+    let c = contract();
+    for (pointer, value, reason) in [
+        ("/version", json!(3), "v2"),
+        ("/registration/contractId", json!("other"), "标识"),
+        ("/registration/digest", json!("other"), "摘要"),
+        ("/registration/methods", json!(["export"]), "example.save"),
+        ("/registration/methods", json!(["save", "save"]), "重复"),
+        ("/registration/methods", json!(["save", "select"]), "宿主"),
+        ("/registration/methods", json!(["save", "other"]), "未声明"),
+    ] {
+        let mut r = ready();
+        *r.pointer_mut(pointer).unwrap() = value;
+        assert!(
+            negotiate("example", 2, &c, &r)
+                .unwrap_err()
+                .contains(reason)
+        );
+    }
+    let mut c = c;
+    c["resume"] = json!(true);
+    let mut r = ready();
+    r["registration"]["digest"] = json!(digest(&c));
+    assert!(
+        negotiate("example", 2, &c, &r)
+            .unwrap_err()
+            .contains("runtime.resume")
+    );
+}
+
+#[test]
+fn signatures_ignore_order_and_labels_but_retain_structure() {
+    let mut c = contract();
+    let expected = digest(&c);
+    c["requires"] = json!(["a", "b"]);
+    c["operations"]["save"]["params"]["required"] = json!(["label", "item"]);
+    c["operations"]["save"]["itemLabel"] = json!("标签");
+    assert_eq!(digest(&c), expected);
+    c["operations"]["save"]["params"]["properties"]["item"]["items"]["type"] = json!("number");
+    assert_ne!(digest(&c), expected);
+}
+
+#[test]
+fn schema_rejects_unimplemented_vocabulary_and_errors_never_include_payload() {
+    let mut c = contract();
+    let shape = &c["operations"]["save"]["params"];
+    check(shape, &json!({"label":"ok","item":[1,2],"future":true})).unwrap();
+    let bad = check(shape, &json!({"label":"ok","item":[1,"private"]})).unwrap_err();
+    assert!(bad.contains("item") && !bad.contains("private"));
+    assert!(
+        check(shape, &json!({"item":[]}))
+            .unwrap_err()
+            .contains("label")
+    );
+    for shape in [
+        json!({"type":"string","pattern":"a"}),
+        json!({"type":"integer","items":{}}),
+        json!({"type":"string","enum":["a","a"]}),
+        json!({"type":"object","required":["absent"]}),
+    ] {
+        c["operations"]["save"]["params"] = shape;
+        assert!(validate(&c).is_err());
+    }
+}

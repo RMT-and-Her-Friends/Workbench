@@ -1,8 +1,8 @@
 import {h} from '../../sdk/platform/dom.js'
-import {runtimeEvents} from '../../sdk/platform/protocol.js'
-import {find,detail} from './controls.js'
-import {policyPanel} from './tools.js'
-import {titles,help} from './source-policy.js'
+import {runtimeEvents} from './ui-platform.js'
+import {find,detail} from './ui-controls.js'
+import {policyPanel} from './ui-tools.js'
+import {titles,help} from './ui-source-policy.js'
 
 function button(name,label,fn){
   const b=h('button','',label)

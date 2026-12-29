@@ -17,6 +17,18 @@ impl From<Sender> for TaskChannel {
 }
 
 impl TaskChannel {
+    // The task ledger acknowledges accepted routes. Do not count raw,
+    // duplicated, late or malformed task frames as running work.
+    pub(crate) fn accepted(&self, started: bool) {
+        if let Self::Service(c) = self {
+            if started {
+                c.runs.fetch_add(1, Ordering::AcqRel);
+            } else {
+                c.runs.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+
     pub(crate) fn dispatch(&self, run: &str, action: &str) -> Result<(), ()> {
         match self {
             // Each local process already owns a dedicated stop channel.
@@ -47,6 +59,7 @@ pub(crate) struct Controls {
     emergency: AtomicBool,
     closed: AtomicBool,
     pending: Mutex<Pending>,
+    pub(super) runs: std::sync::atomic::AtomicUsize,
 }
 
 impl Controls {
@@ -56,6 +69,7 @@ impl Controls {
             emergency: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             pending: Mutex::default(),
+            runs: Default::default(),
         }
     }
 

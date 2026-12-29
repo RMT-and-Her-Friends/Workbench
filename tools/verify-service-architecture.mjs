@@ -1,25 +1,20 @@
 // The review fixture is restricted to test builds with a temporary profile.
 // Keep its build artifacts separate from both normal debug and release output.
 import {spawnSync} from 'node:child_process'
-import {createHash} from 'node:crypto'
-import {tmpdir} from 'node:os'
 import {mkdirSync,readFileSync} from 'node:fs'
 import path from 'node:path'
 import {parseArgs} from 'node:util'
-import {root} from './test-scope.mjs'
+import {architectureTarget,root} from './test-scope.mjs'
 
 if(process.platform!=='win32')throw Error('工作台窗口验收需要 Windows 和 WebView2')
 const {values:flags}=parseArgs({options:{
-  isolated:{type:'boolean'},'desktop-check':{type:'boolean'},'checks-only':{type:'boolean'},
-  'close-without-tray':{type:'boolean'}
+  isolated:{type:'boolean'},'desktop-check':{type:'boolean'},suite:{type:'string'},'checks-only':{type:'boolean'},
+  'close-without-tray':{type:'boolean'},'upgrade-from':{type:'string'},'upgrade-to':{type:'string'},'online-upgrade':{type:'boolean'}
 }})
 // Build scripts are executable files. A Windows checkout can have a low
 // integrity label that propagates to target/. Use a per-checkout temp cache
 // without changing permissions on source files or the user's regular target.
-const cache='rmt-architecture-'+createHash('sha256').update(root).digest('hex').slice(0,12)
-const target=flags.isolated?process.env.CARGO_TARGET_DIR:path.join(tmpdir(),cache)
-if(!target||!path.isAbsolute(target)||path.basename(target)!==cache)
-  throw Error('缺少独立构建目录')
+const target=architectureTarget(flags.isolated)
 if(!flags.isolated)console.log('Architecture cache',target)
 const temp=path.join(target,'tmp')
 mkdirSync(temp,{recursive:true})
@@ -42,11 +37,24 @@ if(!flags.isolated){
   run(compiler,'/nologo','/utf8output','/target:exe','/out:'+desktop,path.join(root,'conformance','ArchitectureDesktop.cs'))
   env.RMT_ARCHITECTURE_MODE=flags['desktop-check']?'check':flags['checks-only']?'checks':
     flags['close-without-tray']?'no-tray':'normal'
+  if(flags['upgrade-from']||flags['upgrade-to']){
+    env.RMT_ARCHITECTURE_MODE=flags['online-upgrade']?'online-upgrade':'upgrade'
+    env.RMT_TEST_PREVIOUS=path.resolve(flags['upgrade-from'])
+    env.RMT_TEST_CANDIDATE=path.resolve(flags['upgrade-to'])
+  }
+  if(flags.suite)env.RMT_TEST_SUITE=flags.suite
+  else delete env.RMT_TEST_SUITE
   run(desktop,node)
   process.exit(0)
 }
 run(desktop,'--check')
 if(env.RMT_ARCHITECTURE_MODE==='check')process.exit(0)
+if(['upgrade','online-upgrade'].includes(env.RMT_ARCHITECTURE_MODE)){
+  Object.assign(env,{RMT_TEST_DISTRIBUTION:'1',RMT_REVIEW_FIXTURES:'1'})
+  const suite=env.RMT_ARCHITECTURE_MODE==='upgrade'?'upgrade-recovery':'platform-upgrade'
+  run(node,'conformance/'+suite+'-windows.mjs',env.RMT_TEST_PREVIOUS,env.RMT_TEST_CANDIDATE)
+  process.exit(0)
+}
 if(env.RMT_ARCHITECTURE_MODE==='checks'){
   run(node,'tools/verify.mjs','--quick')
   const host=['--locked','-p','rmt-workbench','--bin','rmt-workbench']
@@ -56,6 +64,8 @@ if(env.RMT_ARCHITECTURE_MODE==='checks'){
   process.exit(0)
 }
 run(node,'tools/check-service-boundaries.mjs')
+// Build fault-injection services separately. Restage the ordinary build before UI tests.
+if(!env.RMT_TEST_SUITE)run(node,'conformance/commit-recovery.mjs')
 run(cargo,'build','--workspace','--locked','--features','architecture-e2e')
 run(node,'tools/stage-plugins.mjs')
 const exe=path.join(target,'debug','rmt-workbench.exe')
@@ -63,10 +73,15 @@ const binary=readFileSync(exe)
 if(!binary.includes('RMT-DISTRIBUTION-TEST-V1')||!binary.includes('RMT-ARCHITECTURE-REVIEW-V1'))
   throw Error('需要带有独立审批测试通道的调试构建，已停止窗口验收')
 Object.assign(env,{RMT_WORKBENCH_EXE:exe,RMT_TEST_DISTRIBUTION:'1',RMT_REVIEW_FIXTURES:'1'})
-run(node,'conformance/native-cancellation.mjs')
-run(node,'conformance/mcp-interop.mjs','--debug')
-for(const name of ['service-scheduling','service-replacement','platform','workspace-plugins',
-  'recovery','drafts','task-center','trigger-gate','macro-access','source-policy','journal']){
+const suites=['service-scheduling','workspace-resilience','service-replacement','platform','compact-shell','workspace-plugins',
+  'recovery','drafts','task-center','trigger-gate','macro-access','source-policy','journal']
+const suite=env.RMT_TEST_SUITE
+if(suite&&!suites.includes(suite))throw Error('未知验收场景 '+suite)
+if(!suite){
+  run(node,'conformance/native-cancellation.mjs')
+  run(node,'conformance/mcp-interop.mjs','--debug')
+}
+for(const name of suite?[suite]:suites){
   const args=[]
   if(name==='drafts'&&env.RMT_ARCHITECTURE_MODE==='no-tray')args.push('--close-without-tray')
   if(name==='task-center')args.push('--reconnect','--panel-only')

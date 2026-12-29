@@ -19,6 +19,8 @@ struct Stream {
     revision: String,
     kind: String,
     model: String,
+    base: String,
+    selection: Vec<Value>,
     count: usize,
 }
 static LIVE: LazyLock<Mutex<HashMap<String, Stream>>> = LazyLock::new(Default::default);
@@ -36,6 +38,8 @@ pub fn observe(event: &str, d: &Value) {
                 revision: d["revision"].as_str().unwrap_or_default().into(),
                 kind: d["kind"].as_str().unwrap_or("ask").into(),
                 model: d["model"].as_str().unwrap_or_default().into(),
+                base: d["base"].as_str().unwrap_or_default().into(),
+                selection: d["tools"].as_array().cloned().unwrap_or_default(),
                 count: d["count"].as_u64().unwrap_or_default() as usize,
                 ..Default::default()
             },
@@ -95,7 +99,11 @@ pub fn resume(store: &Store, request: &host::Request) {
         if chat["revision"] != s.revision || !s.prepare(&mut chat) {
             continue;
         }
-        rows.push(json!({"id":id,"chat":chat,"kind":s.kind,"model":s.model,"text":s.content,"steps":s.tools,"approval":s.approval,"round":s.round,"done":s.end.as_ref().map(|(_,v)|v)}));
+        rows.push(json!({
+            "id":id,"chat":chat,"kind":s.kind,"model":s.model,
+            "base":s.base,"tools":s.selection,"text":s.content,"steps":s.tools,
+            "approval":s.approval,"round":s.round,"done":s.end.as_ref().map(|(_,v)|v)
+        }));
     }
     host::reply(
         &host::Proxy,

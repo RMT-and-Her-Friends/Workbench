@@ -1,0 +1,97 @@
+//! Apply the same consumer policy in the upgrade preview, startup, discovery
+//! and at the final dispatch boundary. Registration can only narrow it.
+use super::Provider;
+use rmt_service_contract::Registration;
+use serde_json::Value;
+
+pub(crate) struct Access<'a> {
+    consumer: &'a Value,
+    id: &'a str,
+    version: u64,
+    contract: &'a Value,
+    registration: Option<&'a Registration>,
+}
+
+impl<'a> Access<'a> {
+    pub fn declared(consumer: &'a Value, id: &'a str, version: u64, contract: &'a Value) -> Self {
+        Self {
+            consumer,
+            id,
+            version,
+            contract,
+            registration: None,
+        }
+    }
+    pub fn new(
+        consumer: &'a Value,
+        p: &'a Provider,
+        registration: Option<&'a Registration>,
+    ) -> Self {
+        Self {
+            consumer,
+            id: &p.id,
+            version: p.version,
+            contract: &p.contract,
+            registration,
+        }
+    }
+    pub fn listed(&self) -> bool {
+        self.consumer["requiresServices"][self.id] == self.version
+            || self.consumer["uses"][self.id] == self.version
+    }
+    pub fn authorize(&self, method: &str) -> Result<(), String> {
+        if !self.listed() {
+            return Err("未声明服务或版本不匹配".into());
+        }
+        let rule = &self.contract["operations"][method];
+        if self.contract["contractId"].is_string() && !rule.is_object() {
+            return Err("方法未在服务契约中声明。".into());
+        }
+        let granted = &self.consumer["servicePermissions"][self.id];
+        if !self.contract.is_null()
+            && !rule
+                .get("requires")
+                .unwrap_or(&self.contract["requires"])
+                .as_array()
+                .is_some_and(|scopes| {
+                    !scopes.is_empty()
+                        && granted
+                            .as_array()
+                            .is_some_and(|g| scopes.iter().all(|s| s.is_string() && g.contains(s)))
+                })
+        {
+            return Err("未授权调用该服务方法".into());
+        }
+        if rule["picker"].is_string() && !cfg!(windows)
+            || self.registration.is_some_and(|r| !r.supports(method, rule))
+        {
+            return Err(format!("服务未提供 {}.{method}。", self.id));
+        }
+        Ok(())
+    }
+    pub fn required(&self) -> Result<(), String> {
+        for op in self.consumer["requiredOperations"][self.id]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let name = op.as_str().ok_or("无效的必需方法。")?;
+            if !self.contract["operations"][name].is_object() || self.authorize(name).is_err() {
+                return Err(format!(
+                    "{} v{} 缺少已授权的必需方法 {name}。",
+                    self.id, self.version
+                ));
+            }
+        }
+        Ok(())
+    }
+    pub fn operations(&self) -> Vec<&str> {
+        self.contract["operations"]
+            .as_object()
+            .into_iter()
+            .flat_map(|ops| ops.keys())
+            .filter(|op| self.authorize(op).is_ok())
+            .map(String::as_str)
+            .collect()
+    }
+}

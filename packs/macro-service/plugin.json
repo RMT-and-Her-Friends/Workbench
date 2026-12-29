@@ -1,17 +1,20 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "rmt-macro-service",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "displayName": "宏服务",
   "description": "宏库、录制、触发器和执行引擎。",
   "extensions": {
     "local.rmt.workbench": {
       "requires": {
-        "host": ">=0.9.8, <1.0.0",
+        "host": ">=0.10.0, <1.0.0",
         "capabilities": [
           "services.capabilities.v1",
           "services.initializers.v1",
-          "services.resume.v1"
+          "services.resume.v1",
+          "services.quiesce.v1",
+          "services.startup.v1",
+          "services.registration.v1"
         ]
       },
       "runtimeService": {
@@ -31,87 +34,49 @@
           "requires": [
             "macro.v1"
           ],
+          "startup": {
+            "afterDiscovery": true
+          },
           "initializer": "ready",
           "resume": true,
+          "quiesce": true,
           "operations": {
-            "open": {},
-            "instances": {},
-            "ready": {},
-            "triggerGate": {},
-            "writeStatus": {},
-            "decodeLegacy": {},
-            "record": {},
-            "calendar": {},
-            "shared": {
-              "write": true
-            },
+            "open": {"result": {"type": "object", "properties": {"revision": {"type": "string"}, "library": {"type": "object"}, "referenceVersion": {"type": "integer"}}, "required": ["revision"]}},
+            "instances": {"result": {"type": "array"}},
+            "ready": {"params": {"type": "object", "properties": {"revision": {"type": "string"}}, "required": ["revision"]}},
+            "triggerGate": {"params": {"type": "object", "properties": {"revision": {"type": "string"}, "blocked": {"type": "boolean"}}, "required": ["revision", "blocked"]}},
+            "writeStatus": {"receipt": "status", "params": {"type": "object", "properties": {"operationId": {"type": "string"}}, "required": ["operationId"]}, "result": {"type": "object", "properties": {"state": {"type": "string", "enum": ["committed", "failed", "unknown"]}, "revision": {"type": "string"}, "current": {"type": "boolean"}}, "required": ["state"]}},
+            "decodeLegacy": {"optional": true},
+            "record": {"optional": true},
+            "calendar": {"optional": true},
+            "shared": {"write": true},
             "permissions": {},
-            "refreshPermissions": {},
-            "dismissReview": {
-              "write": true
-            },
-            "versions": {},
-            "version": {},
-            "backupDraft": {
-              "write": true
-            },
-            "pauseTriggers": {},
-            "windows": {},
-            "controls": {},
-            "locate": {},
-            "running": {},
-            "stop": {},
+            "refreshPermissions": {"optional": true},
+            "dismissReview": {"write": true, "optional": true},
+            "versions": {"optional": true, "result": {"type": "object", "properties": {"revision": {"type": "string"}, "versions": {"type": "array"}}, "required": ["revision", "versions"]}},
+            "version": {"optional": true},
+            "backupDraft": {"write": true, "params": {"type": "object", "properties": {"library": {"type": "object"}}, "required": ["library"]}, "result": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
+            "pauseTriggers": {"params": {"type": "object", "properties": {"paused": {"type": "boolean"}}, "required": ["paused"]}},
+            "windows": {"optional": true},
+            "controls": {"optional": true},
+            "locate": {"optional": true},
+            "running": {"params": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}, "result": {"type": "boolean"}},
+            "stop": {"params": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
             "stopAll": {},
-            "pause": {},
-            "debug": {},
-            "repair": {},
-            "image": {
-              "picker": "image",
-              "timeout": 600000
-            },
-            "file": {
-              "picker": "file",
-              "timeout": 600000
-            },
-            "decide": {
-              "approval": "decision",
-              "timeout": 120000
-            },
-            "permission": {
-              "approval": "permission",
-              "write": true,
-              "timeout": 120000,
-              "target": "macroId",
-              "itemLabel": "宏"
-            },
-            "importPackage": {
-              "approval": "import",
-              "write": true,
-              "timeout": 120000,
-              "itemKind": "macro",
-              "itemLabel": "宏"
-            },
-            "put": {
-              "write": true,
-              "timeout": 120000
-            },
-            "restore": {
-              "write": true
-            },
-            "exportAction": {
-              "write": true,
-              "timeout": 120000
-            },
-            "exportPackage": {
-              "write": true,
-              "timeout": 120000
-            },
-            "prepareImages": {
-              "timeout": 120000
-            },
-            "run": {
-              "timeout": 120000
-            }
+            "pause": {"optional": true},
+            "debug": {"optional": true},
+            "repair": {"optional": true},
+            "image": {"picker": "image", "timeout": 600000, "optional": true},
+            "file": {"picker": "file", "timeout": 600000, "optional": true},
+            "decide": {"approval": "decision", "timeout": 120000},
+            "permission": {"approval": "permission", "write": true, "timeout": 120000, "target": "macroId", "itemLabel": "宏", "optional": true},
+            "importPackage": {"approval": "import", "write": true, "timeout": 120000, "itemKind": "macro", "itemLabel": "宏", "optional": true, "params": {"type": "object", "properties": {"revision": {"type": "string"}, "operationId": {"type": "string"}}, "required": ["revision"]}, "result": {"type": "object", "properties": {"revision": {"type": "string"}}, "required": ["revision"]}},
+            "put": {"write": true, "timeout": 120000, "params": {"type": "object", "properties": {"revision": {"type": "string"}, "operationId": {"type": "string"}, "library": {"type": "object"}, "updates": {"type": "array"}}, "required": ["revision"]}, "result": {"type": "object", "properties": {"revision": {"type": "string"}}, "required": ["revision"]}},
+            "restore": {"write": true, "optional": true, "params": {"type": "object", "properties": {"revision": {"type": "string"}, "id": {"type": "string"}, "operationId": {"type": "string"}}, "required": ["revision", "id"]}, "result": {"type": "object", "properties": {"revision": {"type": "string"}}, "required": ["revision"]}},
+            "exportAction": {"write": true, "timeout": 120000, "optional": true},
+            "exportPackage": {"write": true, "timeout": 120000, "optional": true},
+            "prepareImages": {"timeout": 120000, "optional": true},
+            "run": {"write": true, "timeout": 120000, "params": {"type": "object", "properties": {"id": {"type": "string"}, "revision": {"type": "string"}, "macroId": {"type": "string"}}, "required": ["id", "revision", "macroId"]}}
           },
           "policySources": {
             "automation": {
@@ -129,7 +94,13 @@
             "monitor": "monitor",
             "recording": "recording"
           },
-          "shortcuts": true
+          "shortcuts": true,
+          "contractId": "rmt.macro/v1",
+          "events": {
+            "done": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+            "started": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+            "step": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}
+          }
         }
       }
     }

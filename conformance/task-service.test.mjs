@@ -31,6 +31,24 @@ test('subscribers receive coalesced immutable snapshots and reuse unchanged hist
   assert.equal(seen.length,3)
 })
 
+test('provider refreshes retain the host snapshot and only a new revision replaces it',async()=>{
+  const events=new EventTarget(),seen=[]
+  let revision=1
+  const tasks=createTaskService({events,report:assert.fail,request:async()=>({revision,active:[]})})
+  const provider=tasks.present('worker',{})
+  tasks.subscribe(s=>seen.push(s))
+  await tasks.refresh()
+  provider.refresh()
+  await tasks.refresh()
+  revision=2
+  await tasks.refresh()
+  provider.dispose()
+  assert.deepEqual(seen.map(s=>s.revision),[0,1,1,2,2])
+  assert.equal(seen[1],seen[2])
+  assert.equal(seen[3],seen[4])
+  assert.notEqual(seen[2],seen[3])
+})
+
 test('a third executor handles only the selected live run, even with a delayed control receipt',async()=>{
   const reports=[],controls=[],late=Promise.withResolvers()
   const service=createTaskService({events:new EventTarget(),report:assert.fail,request:async(method,p)=>{
@@ -126,4 +144,39 @@ test('reconnected UI adds an approval without reporting or controlling the nativ
   assert.ok(await tasks.control(row,'stop'))
   view.finish(job,{state:'stopped'})
   assert.deepEqual(requests,['tasks.snapshot','tasks.control'])
+})
+
+test('loss of a native executor is routed once by run and source even after a newer snapshot',async()=>{
+  const events=new EventTarget(),seen=[]
+  const tasks=createTaskService({events,report:assert.fail,request:async()=>({
+    revision:100,historyRevision:100,active:[],recent:[],failures:[]
+  })})
+  const macro=macroExecutor(tasks,{consent:()=>['stale'],interrupted:id=>seen.push(['macro',id])})
+  chatExecutor(tasks,{interrupted:id=>seen.push(['chat',id])})
+  macro.update({id:'parent',approval:{ticket:1}})
+  await tasks.refresh()
+  assert.deepEqual(seen,[])
+  const interrupted=[{source:'macro',id:'parent'},{source:'macro',id:'child'},{source:'chat',id:'turn'}]
+  for(let i=0;i<2;i++)events.dispatchEvent(new CustomEvent('tasks.changed',{detail:{revision:99,interrupted}}))
+  events.dispatchEvent(new CustomEvent('tasks.changed',{detail:{revision:98,interrupted:[{source:'chat',id:'other'}]}}))
+  assert.deepEqual(seen,[['macro','parent'],['macro','child'],['chat','turn'],['chat','other']])
+  assert.deepEqual(tasks.prompt({source:'macro',id:'parent'}),[])
+})
+
+test('unknown macro start checks the ordered service before deciding a terminal outcome',async()=>{
+  const order=[]
+  const service=createTaskService({events:new EventTarget(),report:assert.fail,request:async(method,{source,id})=>{
+    assert.equal(method,'tasks.lookup')
+    assert.equal(source,'macro')
+    order.push('lookup:'+id)
+    if(id==='settling')return {state:'running',terminal:false}
+    return id==='ended'?{state:'success',terminal:true,ms:42}:null
+  }})
+  const macro=macroExecutor(service,{})
+  const running=id=>{order.push('barrier:'+id);return id==='live'}
+  assert.deepEqual(await macro.resolveStart('live',running),{state:'running'})
+  assert.deepEqual(await macro.resolveStart('settling',running),{state:'checking'})
+  assert.deepEqual(await macro.resolveStart('ended',running),{state:'success',terminal:true,ms:42})
+  assert.deepEqual(await macro.resolveStart('lost',running),{state:'unknown'})
+  assert.deepEqual(order,['barrier:live','barrier:settling','lookup:settling','barrier:ended','lookup:ended','barrier:lost','lookup:lost'])
 })

@@ -1,4 +1,36 @@
+//! Native window and browser defaults shared by the main window, trial and overlays.
 use tao::window::{ResizeDirection, Window, WindowBuilder};
+use wry::{NewWindowResponse, WebContext, WebViewBuilder};
+
+// WebView2 requires matching browser arguments for windows sharing a profile.
+pub(crate) fn webview(context: &mut WebContext) -> WebViewBuilder<'_> {
+    let builder = WebViewBuilder::new_with_web_context(context);
+    #[cfg(all(windows, feature = "sandbox-e2e"))]
+    use wry::WebViewBuilderExtWindows;
+    // The fixed WebView2 runtime in Windows Sandbox ignores the usual
+    // environment override. Only the sandbox test build accepts a port.
+    #[cfg(all(windows, feature = "sandbox-e2e"))]
+    let builder = if std::env::var("USERNAME").as_deref() == Ok("WDAGUtilityAccount")
+        && let Ok(args) = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
+        && let Some(port) = args
+            .strip_prefix("--remote-debugging-port=")
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|p| *p > 0)
+    {
+        builder.with_additional_browser_args(&format!("--remote-debugging-port={port}"))
+    } else {
+        builder
+    };
+    builder.with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+}
+
+pub(crate) fn show(window: &Window) {
+    window.set_visible(true);
+    if window.is_minimized() {
+        window.set_minimized(false);
+    }
+    window.set_focus();
+}
 
 #[derive(Debug)]
 pub enum Action {

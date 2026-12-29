@@ -17,11 +17,16 @@ createInterface({input: process.stdin}).on('line', async line => {
     protocolVersion: params.protocolVersion, capabilities: {tools: {}}, serverInfo: {name: 'probe', version: '1'}
   }
   if (method === 'tools/list') {
-    if (existsSync(join(data, 'hold-list'))) {
+    const held=existsSync(join(data,'hold-list'))
+    if (held) {
       writeFileSync(join(data, 'listing'), '')
       while (existsSync(join(data, 'hold-list'))) await delay(10)
+    }else if(existsSync(join(data,'hold-next'))){
+      writeFileSync(join(data,'relisting'),'')
+      while(existsSync(join(data,'hold-next')))await delay(10)
     }
-    const second = existsSync(join(data, 'changed')) ? 'renamed' : 'second'
+    const second = held&&existsSync(join(data,'stale-list'))?'obsolete':
+      existsSync(join(data, 'changed')) ? 'renamed' : 'second'
     result.tools = ['first', second].map(name => ({
       name, inputSchema: {type: 'object', properties: {hold: {type: 'integer'}, checkPid: {type: 'integer'}, crash: {type:'boolean'}}}
     }))

@@ -1,7 +1,11 @@
 //! The editor can send only the edited macros. The on-disk file remains
 //! self-contained and is published by a single atomic replacement.
 use super::{CONFLICT, DAMAGED, key, references, triggers::Binding, validate};
-use crate::plugins::digest;
+use crate::{
+    native::receipts::{self, Write},
+    plugins::digest,
+    receipts::Library,
+};
 use rmt_runtime::storage;
 use serde_json::{Value, json};
 use std::{
@@ -19,7 +23,7 @@ const MAX_COPIES: usize = 20;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const PERIOD: Duration = Duration::from_secs(5 * 60);
 
-fn directory(path: PathBuf) -> Result<PathBuf, String> {
+pub(crate) fn directory(path: PathBuf) -> Result<PathBuf, String> {
     if !path.try_exists().map_err(|_| DAMAGED)? {
         fs::create_dir(&path).map_err(|_| "无法创建本地宏库目录。")?;
     }
@@ -190,6 +194,13 @@ pub(super) fn backup_draft(root: &Path, lib: &Value, shared: &Value) -> Result<V
         remove_version(&path);
     }
     Ok(json!({"id":snapshot.path.file_name().unwrap().to_string_lossy()}))
+}
+
+// A conflict probe must not change the active book, permissions, startup
+// state or scheduler while the editor still owns an unsaved revision.
+pub(super) fn revision(root: &Path) -> Result<Value, String> {
+    let disk = Disk::read(root, None)?;
+    Ok(json!({"revision":disk.revision}))
 }
 
 pub(super) fn list(root: &Path) -> Result<Value, String> {
@@ -501,7 +512,7 @@ impl Book {
         Ok((result, bindings))
     }
 
-    pub(super) fn save(&mut self, root: &Path, params: &Value) -> Loaded {
+    pub(super) fn save(&mut self, write: &mut Write, root: &Path, params: &Value) -> Loaded {
         let expected = params["revision"].as_str().ok_or(CONFLICT)?;
         let disk = Disk::read(root, Some(expected))?;
         let current = self.resolve(&disk)?;
@@ -522,11 +533,22 @@ impl Book {
             _ if references::has_symbols(&lib) && !references::has_symbols(&current) => "bulk",
             _ => "auto",
         };
-        self.commit(disk, &lib, reason)
+        self.commit(
+            write,
+            disk,
+            &lib,
+            reason,
+            if params.get("renameShared").is_some() {
+                "session"
+            } else {
+                ""
+            },
+        )
     }
 
     pub(super) fn restore(
         &mut self,
+        write: &mut Write,
         shared: &super::Shared,
         root: &Path,
         params: &Value,
@@ -542,7 +564,7 @@ impl Book {
             }
             let (saved, bindings) =
                 shared.with_restore_versions(&plan["sharedKeys"], params, || {
-                    self.commit(disk, &lib, "restore")
+                    self.commit(write, disk, &lib, "restore", "")
                 })?;
             plan["revision"] = saved["revision"].clone();
             Ok((plan, bindings))
@@ -558,48 +580,81 @@ impl Book {
                 // Preserve the original separately. It is not a usable version.
                 let name = format!("library-damaged-{}.json", storage::unique());
                 storage::write(&disk.dir.join(&name), &disk.bytes).map_err(|_| BACKUP)?;
-                let mut saved = self.commit(disk, &copy, "damaged")?;
+                let mut saved = self.commit(write, disk, &copy, "damaged", &name)?;
                 saved.0["preserved"] = json!(name);
                 saved
             } else {
-                self.commit(disk, &copy, "restore")?
+                self.commit(write, disk, &copy, "restore", "")?
             };
             result.0["library"] = references::projection(copy);
             Ok(result)
         }
     }
 
-    fn commit(&mut self, disk: Disk, lib: &Value, reason: &str) -> Loaded {
+    fn commit(
+        &mut self,
+        write: &mut Write,
+        disk: Disk,
+        lib: &Value,
+        reason: &str,
+        reference: &str,
+    ) -> Loaded {
         let bindings = validate(lib)?;
         let data = references::encode(lib)?;
-        if data != disk.bytes {
-            let due = self.automatic.is_none_or(|last| last.elapsed() >= PERIOD);
-            let checkpoint =
-                !disk.revision.is_empty() && reason != "damaged" && (reason != "auto" || due);
-            let snapshot = checkpoint.then(|| disk.snapshot(reason)).transpose()?;
-            if storage::write(&disk.dir.join("library.json"), &data).is_err() {
+        let due = self.automatic.is_none_or(|last| last.elapsed() >= PERIOD);
+        let checkpoint = data != disk.bytes
+            && !disk.revision.is_empty()
+            && reason != "damaged"
+            && (reason != "auto" || due);
+        let snapshot = checkpoint.then(|| disk.snapshot(reason)).transpose()?;
+        let revision = match write.publish(
+            &Library(&disk.dir),
+            "library",
+            &disk.revision,
+            &data,
+            reference,
+            CONFLICT,
+        ) {
+            Ok(revision) => revision,
+            Err(e) => {
                 if let Some(snapshot) = snapshot {
                     remove_version(&snapshot.path);
                 }
-                return Err(WRITE_ERROR.into());
+                return Err(if e == CONFLICT { e } else { WRITE_ERROR.into() });
             }
-            if let Some(snapshot) = snapshot {
-                self.automatic = Some(Instant::now());
-                // A cleanup failure cannot turn a published change into a failed save.
-                for path in snapshot.expired {
-                    remove_version(&path);
-                }
+        };
+        if let Some(snapshot) = snapshot {
+            self.automatic = Some(Instant::now());
+            for path in snapshot.expired {
+                remove_version(&path);
             }
-            self.verified(digest(&data));
-        } else {
-            self.verified(disk.revision);
         }
+        self.verified(revision);
         self.resolved = Some(Arc::new(lib.clone()));
         Ok((
             json!({"revision":self.verified,"sharedIds":lib["bindings"]["shared"]}),
             bindings,
         ))
     }
+}
+
+/// Reuse the validated immutable revision. Loading the library here does
+/// not run startup hooks, schedule triggers or grant access. A restore can
+/// always rebuild the full library, including a partial item recovery.
+pub(crate) fn status(root: &Path, params: &Value) -> Result<Value, String> {
+    let dir = directory(root.join("macros"))?;
+    receipts::status(&Library(&dir), params, |commit| {
+        let (mut value, _) = Book::default().open(root, Some(commit.revision))?;
+        if commit.method != "macro.restore" {
+            value.as_object_mut().unwrap().remove("library");
+        }
+        if commit.reference == "session" {
+            value["requiresReload"] = json!(true);
+        } else if commit.reference.starts_with("library-damaged-") {
+            value["preserved"] = json!(commit.reference);
+        }
+        Ok(value)
+    })
 }
 
 fn disable_triggers(item: &mut Value) {
@@ -662,10 +717,10 @@ mod tests {
         next["items"][0]["steps"][0]["name"] = json!("报销总额");
         let mut req = json!({"revision":opened["revision"],"checkpoint":"bulk","library":next,
             "renameShared":{"from":"总额","to":"报销总额"}});
-        assert!(book.save(root, &req).is_err());
+        assert!(book.save(&mut Default::default(), root, &req).is_err());
         assert_eq!(fs::read(&path).unwrap(), bytes);
         req["library"]["items"][1]["steps"][0]["value"]["$var"] = json!("共享.报销总额");
-        let saved = book.save(root, &req).unwrap().0;
+        let saved = book.save(&mut Default::default(), root, &req).unwrap().0;
         let old = list(root).unwrap()["versions"][0]["id"].clone();
         assert_eq!(
             fs::read(dir.join("versions").join(old.as_str().unwrap())).unwrap(),
@@ -677,6 +732,7 @@ mod tests {
         edit["steps"][0]["value"] = json!(99);
         let updated = book
             .save(
+                &mut Default::default(),
                 root,
                 &json!({"revision":saved["revision"],"updates":[edit]}),
             )
@@ -694,7 +750,7 @@ mod tests {
             .handle(&json!({"op":"set","name":"报销总额","value":80}))
             .unwrap();
         assert!(
-            book.restore(&shared, root, &query)
+            book.restore(&mut Default::default(), &shared, root, &query)
                 .err()
                 .unwrap()
                 .contains("已变化")
@@ -704,7 +760,10 @@ mod tests {
         shared
             .handle(&json!({"op":"set","name":"无关","value":0}))
             .unwrap();
-        let restored = book.restore(&shared, root, &query).unwrap().0;
+        let restored = book
+            .restore(&mut Default::default(), &shared, root, &query)
+            .unwrap()
+            .0;
         assert_eq!(
             shared.handle(&json!({"op":"list"})).unwrap()["variables"]["报销总额"],
             "80"
@@ -733,6 +792,7 @@ mod tests {
             .unwrap();
         let saved = book
             .save(
+                &mut Default::default(),
                 root,
                 &json!({"revision":opened["revision"],"library":opened["library"]}),
             )
@@ -749,6 +809,7 @@ mod tests {
         let id = &list(root).unwrap()["versions"][0]["id"];
         let rolled = book
             .restore(
+                &mut Default::default(),
                 &Shared::default(),
                 root,
                 &json!({"id":id,"revision":saved["revision"]}),
@@ -773,7 +834,11 @@ mod tests {
         let root = &Temp::new().0;
         let mut book = Book::default();
         let (initial, _) = book
-            .save(root, &json!({"revision":"","library":fixture()}))
+            .save(
+                &mut Default::default(),
+                root,
+                &json!({"revision":"","library":fixture()}),
+            )
             .unwrap();
         let mut draft = fixture();
         draft["items"][1]["name"] = json!("本地");
@@ -783,7 +848,12 @@ mod tests {
         let file = root.join("macros/library.json");
         fs::write(&file, &bytes).unwrap();
         let stale = json!({"revision":initial["revision"],"library":draft});
-        assert_eq!(book.save(root, &stale).err().as_deref(), Some(CONFLICT));
+        assert_eq!(
+            book.save(&mut Default::default(), root, &stale)
+                .err()
+                .as_deref(),
+            Some(CONFLICT)
+        );
         let saved = backup_draft(root, &draft, &Value::Null).unwrap();
         assert_eq!(backup_draft(root, &draft, &Value::Null).unwrap(), saved);
         assert_eq!(fs::read(&file).unwrap(), bytes);
@@ -793,7 +863,8 @@ mod tests {
         assert_eq!(loaded["library"], external);
         let params =
             json!({"revision":loaded["revision"],"id":saved["id"],"item":"m","replace":true});
-        book.restore(&Shared::default(), root, &params).unwrap();
+        book.restore(&mut Default::default(), &Shared::default(), root, &params)
+            .unwrap();
         let (restored, _) = book.open(root, None).unwrap();
         assert_eq!(restored["library"]["items"][0]["name"], "外部");
         assert_eq!(restored["library"]["items"][1]["name"], "本地");
@@ -819,7 +890,11 @@ mod tests {
             {"kind":"return","id":"result","value":1}
         ]);
         let (saved, _) = book
-            .save(root, &json!({"revision":"","library":lib}))
+            .save(
+                &mut Default::default(),
+                root,
+                &json!({"revision":"","library":lib}),
+            )
             .unwrap();
         let revision = saved["revision"].as_str().unwrap();
         let first = book.program(root, revision).unwrap();
@@ -830,7 +905,11 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &book.program(root, revision).unwrap()));
         lib["items"][1]["steps"][1]["value"] = json!(2);
         let (changed, _) = book
-            .save(root, &json!({"revision":revision,"library":lib}))
+            .save(
+                &mut Default::default(),
+                root,
+                &json!({"revision":revision,"library":lib}),
+            )
             .unwrap();
         let revision = changed["revision"].as_str().unwrap();
         let next = book.program(root, revision).unwrap();
@@ -851,18 +930,25 @@ mod tests {
         let mut book = Book::default();
         let lib = fixture();
         let (mut saved, _) = book
-            .save(root, &json!({"revision":"","library":lib}))
+            .save(
+                &mut Default::default(),
+                root,
+                &json!({"revision":"","library":lib}),
+            )
             .unwrap();
         let mut edit = lib["items"][1].clone();
         for i in 0..3 {
             edit["steps"] = json!([{"kind":"comment","note":i.to_string(),"id":"note"}]);
             let params = json!({"revision":saved["revision"],"updates":[edit]});
-            (saved, _) = book.save(root, &params).unwrap();
-            assert!(book.save(root, &params).is_err());
+            (saved, _) = book.save(&mut Default::default(), root, &params).unwrap();
+            assert!(book.save(&mut Default::default(), root, &params).is_err());
         }
         let change = json!({"revision":saved["revision"],"updates":[edit],"checkpoint":"bulk"});
         // No-op does not rotate backups, even if requested explicitly.
-        assert_eq!(book.save(root, &change).unwrap().0, saved);
+        assert_eq!(
+            book.save(&mut Default::default(), root, &change).unwrap().0,
+            saved
+        );
         assert_eq!(list(root).unwrap()["versions"].as_array().unwrap().len(), 1);
         for bad in [
             json!([edit, edit]),
@@ -870,8 +956,12 @@ mod tests {
             json!([{"id":"m","kind":"macro"}]),
         ] {
             assert!(
-                book.save(root, &json!({"revision":saved["revision"],"updates":bad}))
-                    .is_err()
+                book.save(
+                    &mut Default::default(),
+                    root,
+                    &json!({"revision":saved["revision"],"updates":bad})
+                )
+                .is_err()
             );
         }
         let current = book.open(root, None).unwrap().0;
@@ -885,10 +975,15 @@ mod tests {
         let root = &Temp::new().0;
         let mut book = Book::default();
         let (first, _) = book
-            .save(root, &json!({"revision":"","library":fixture()}))
+            .save(
+                &mut Default::default(),
+                root,
+                &json!({"revision":"","library":fixture()}),
+            )
             .unwrap();
         let (last, _) = book
             .save(
+                &mut Default::default(),
                 root,
                 &json!({"revision":first["revision"],"checkpoint":"delete",
             "library":{"version":1,"items":[]}}),
@@ -901,18 +996,27 @@ mod tests {
             true
         );
         let mut params = json!({"id":v["id"],"revision":first["revision"],"item":"m"});
-        assert!(book.restore(&Shared::default(), root, &params).is_err());
+        assert!(
+            book.restore(&mut Default::default(), &Shared::default(), root, &params)
+                .is_err()
+        );
         params["revision"] = last["revision"].clone();
-        let (saved, bindings) = book.restore(&Shared::default(), root, &params).unwrap();
+        let (saved, bindings) = book
+            .restore(&mut Default::default(), &Shared::default(), root, &params)
+            .unwrap();
         assert!(bindings.is_empty());
         assert!(saved["item"]["parent"].is_null());
         assert_eq!(saved["item"]["triggers"][0]["enabled"], false);
         params["revision"] = saved["revision"].clone();
-        assert!(book.restore(&Shared::default(), root, &params).is_err());
+        assert!(
+            book.restore(&mut Default::default(), &Shared::default(), root, &params)
+                .is_err()
+        );
         let dir = root.join("macros");
         fs::write(dir.join("library.json"), b"!").unwrap();
         let (restored, bindings) = book
             .restore(
+                &mut Default::default(),
                 &Shared::default(),
                 root,
                 &json!({"id":v["id"],"revision":digest(b"!")}),
@@ -967,10 +1071,18 @@ mod tests {
             ],"triggers":[timer("ot")]}
         ]});
         let (first, _) = book
-            .save(root, &json!({"revision":"","library":historical}))
+            .save(
+                &mut Default::default(),
+                root,
+                &json!({"revision":"","library":historical}),
+            )
             .unwrap();
         let (saved, _) = book
-            .save(root, &json!({"revision":first["revision"],"library":live}))
+            .save(
+                &mut Default::default(),
+                root,
+                &json!({"revision":first["revision"],"library":live}),
+            )
             .unwrap();
         let v = &list(root).unwrap()["versions"][0];
         let mut params =
@@ -987,9 +1099,14 @@ mod tests {
         assert_eq!(plan["also"][2]["id"], "top");
         assert_eq!(plan["also"][2]["triggers"][0]["enabled"], false);
         assert_eq!(book.open(root, None).unwrap().0["library"], live);
-        let (mut rolled, bindings) = book.restore(&Shared::default(), root, &params).unwrap();
+        let (mut rolled, bindings) = book
+            .restore(&mut Default::default(), &Shared::default(), root, &params)
+            .unwrap();
         assert_eq!(bindings.len(), 1);
-        assert!(book.restore(&Shared::default(), root, &params).is_err());
+        assert!(
+            book.restore(&mut Default::default(), &Shared::default(), root, &params)
+                .is_err()
+        );
         assert!(preview(root, &params).is_err());
         params["revision"] = rolled["revision"].take();
         rolled.as_object_mut().unwrap().remove("revision");
@@ -1004,7 +1121,10 @@ mod tests {
         assert_eq!(checkpoint["reason"], "restore");
         assert_eq!(preview(root, checkpoint).unwrap(), live);
         params["item"] = json!("skip");
-        assert!(book.restore(&Shared::default(), root, &params).is_err());
+        assert!(
+            book.restore(&mut Default::default(), &Shared::default(), root, &params)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1019,9 +1139,14 @@ mod tests {
                 .is_none()
         );
         let (saved, _) = book
-            .save(root, &json!({"revision":"","library":fixture()}))
+            .save(
+                &mut Default::default(),
+                root,
+                &json!({"revision":"","library":fixture()}),
+            )
             .unwrap();
         book.save(
+            &mut Default::default(),
             root,
             &json!({"revision":saved["revision"],"library":{"version":1,"items":[]}}),
         )
@@ -1040,10 +1165,15 @@ mod tests {
         assert_eq!(old, fixture());
         let path = root.join("macros/versions").join(&id);
         fs::write(&path, br#"{"version":1,"items":[]}"#).unwrap();
-        assert!(book.restore(&Shared::default(), root, &params).is_err());
+        assert!(
+            book.restore(&mut Default::default(), &Shared::default(), root, &params)
+                .is_err()
+        );
         assert!(!file.exists());
         fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
-        let (restored, triggers) = book.restore(&Shared::default(), root, &params).unwrap();
+        let (restored, triggers) = book
+            .restore(&mut Default::default(), &Shared::default(), root, &params)
+            .unwrap();
         assert!(triggers.is_empty());
         assert_eq!(
             restored["library"]["items"][1]["triggers"][0]["enabled"],
@@ -1071,7 +1201,8 @@ mod tests {
         for n in 0..=MAX_COPIES {
             lib["items"][0]["name"] = json!(n.to_string());
             let params = json!({"library":lib,"revision":revision,"checkpoint":"bulk"});
-            revision = book.save(root, &params).unwrap().0["revision"].take();
+            revision =
+                book.save(&mut Default::default(), root, &params).unwrap().0["revision"].take();
         }
         let before = list(root).unwrap();
         let oldest = before["versions"].as_array().unwrap().last().unwrap();
@@ -1088,7 +1219,7 @@ mod tests {
         let lock = hold(root.join("macros/library.json"));
         for _ in 0..2 {
             assert_eq!(
-                book.restore(&Shared::default(), root, &restore)
+                book.restore(&mut Default::default(), &Shared::default(), root, &restore)
                     .err()
                     .as_deref(),
                 Some(WRITE_ERROR)
@@ -1103,7 +1234,9 @@ mod tests {
         // acknowledged. The next checkpoint should reclaim the extra copy.
         let dir = root.join("macros/versions");
         let old = hold(dir.join(oldest["id"].as_str().unwrap()));
-        let (restored, _) = book.restore(&Shared::default(), root, &restore).unwrap();
+        let (restored, _) = book
+            .restore(&mut Default::default(), &Shared::default(), root, &restore)
+            .unwrap();
         assert_eq!(restored["library"]["items"][0], expected["items"][0]);
         assert_eq!(versions(&dir).unwrap().len(), MAX_COPIES + 1);
         assert_eq!(
@@ -1112,7 +1245,7 @@ mod tests {
         );
         drop(old);
         let save = json!({"revision":restored["revision"],"library":lib,"checkpoint":"bulk"});
-        book.save(root, &save).unwrap();
+        book.save(&mut Default::default(), root, &save).unwrap();
         assert_eq!(versions(&dir).unwrap().len(), MAX_COPIES);
     }
 
@@ -1121,7 +1254,11 @@ mod tests {
         let root = &Temp::new().0;
         let mut book = Book::default();
         let (mut saved, _) = book
-            .save(root, &json!({"revision":"","library":fixture()}))
+            .save(
+                &mut Default::default(),
+                root,
+                &json!({"revision":"","library":fixture()}),
+            )
             .unwrap();
         let dir = root.join("macros/versions");
         fs::write(&dir, b"unrelated").unwrap();
@@ -1129,6 +1266,7 @@ mod tests {
         lib["items"].as_array_mut().unwrap().pop();
         assert!(
             book.save(
+                &mut Default::default(),
                 root,
                 &json!({"revision":saved["revision"],"library":lib,"checkpoint":"delete"})
             )
@@ -1142,6 +1280,7 @@ mod tests {
             lib["items"][0]["name"] = json!(i.to_string());
             (saved, _) = book
                 .save(
+                    &mut Default::default(),
                     root,
                     &json!({"revision":saved["revision"],"library":lib,"checkpoint":"bulk"}),
                 )

@@ -1,11 +1,11 @@
 //! Agent Plugins 1.1.0 mcp.json. Only stdio entries become launches.
 //! https://agent-plugins.org/specification (§4, §7.2, §9)
-use super::{Launch, runtime::Node};
+use super::Launch;
+use rmt_workbench::platform::{Node, installed_program, runnable};
 use serde_json::{Map, Value};
-use std::{
-    env,
-    path::{Path, PathBuf},
-};
+#[cfg(any(windows, test))]
+use std::env;
+use std::path::{Path, PathBuf};
 
 const ROOT: &str = "PLUGIN_ROOT";
 const DATA: &str = "PLUGIN_DATA";
@@ -157,11 +157,6 @@ fn contained(base: &Path, suffix: &str) -> Result<PathBuf, &'static str> {
     Ok(path)
 }
 
-pub(super) fn node_executable() -> Option<PathBuf> {
-    // The fixed bare name never uses the plugin folder.
-    executable(Path::new(""), "node").ok()
-}
-
 fn executable(root: &Path, command: &str) -> Result<PathBuf, &'static str> {
     let relative = command.strip_prefix("./");
     let name = relative.unwrap_or(command);
@@ -186,33 +181,12 @@ fn executable(root: &Path, command: &str) -> Result<PathBuf, &'static str> {
         contained(root, name)?
     } else {
         // Use the host's search path, never the plugin cwd or its env.PATH.
-        env::split_paths(&env::var_os("PATH").unwrap_or_default())
-            .filter(|dir| dir.is_absolute())
-            .map(|dir| dir.join(name))
-            .find(|p| runnable(p))
-            .and_then(|p| dunce::canonicalize(p).ok())
-            .ok_or("未在系统 PATH 中找到可执行程序。")?
+        installed_program(name).ok_or("未在系统 PATH 中找到可执行程序。")?
     };
     if !runnable(&path) {
         return Err(PATH_ERROR);
     }
     Ok(path)
-}
-
-fn runnable(path: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        path.is_file()
-            && path.extension().is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("com")
-            })
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        path.metadata()
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    }
 }
 
 // Only the child receives the shared Windows runtime directory. Resolve the

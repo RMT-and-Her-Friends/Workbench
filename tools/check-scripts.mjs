@@ -1,7 +1,8 @@
-// Parse ES modules in a single process without linking or running them.
+// Parse scripts and link each selected UI package without evaluating any code.
 import {readFileSync} from 'node:fs'
 import {spawnSync} from 'node:child_process'
 import {SourceTextModule} from 'node:vm'
+import {checkInterfaces} from './check-ui-modules.mjs'
 
 for(const file of process.argv.slice(2)){
   try{
@@ -13,3 +14,4 @@ for(const file of process.argv.slice(2)){
     process.exitCode=1
   }
 }
+if(!process.exitCode)await checkInterfaces(process.argv.slice(2))

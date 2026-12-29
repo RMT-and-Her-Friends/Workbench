@@ -4,10 +4,10 @@ addEventListener('message',async function init(event){
   if(event.source!==parent||!event.ports[0])return
   removeEventListener('message',init)
   const port=event.ports[0],post=message=>port.postMessage(message)
-  const {name,manifest,scripts,style,initial,stores,available,layout:markup}=event.data
+  const {name,manifest,scripts,style,platform,initial,stores,available,layout:markup}=event.data
   const layout=manifest.layout===true
   const assets=JSON.parse(document.getElementById('assets').textContent)
-  let catalog=event.data.catalog,commands=event.data.registered,receiveCatalog
+  let catalog=event.data.catalog,commands=event.data.registered,workspace
   const registrations=[]
   let activating=true
   function register(promise){
@@ -71,7 +71,11 @@ addEventListener('message',async function init(event){
       return el
     },
     icon(name){const el=document.createElement('span');el.dataset.glyph=name;return el},
-    reveal(node){if(layout){node.focus();node.scrollIntoView({block:"nearest"});return}focus=node;render()},
+    reveal(node,options){
+      if(layout)return workspace.focus.reveal(node,options)
+      focus=node
+      render()
+    },
     copyTaskId:id=>call('copyTaskId',id),
     mount(slot,node){
       if(!manifest.views?.includes(slot))throw Error('未声明视图')
@@ -98,6 +102,7 @@ addEventListener('message',async function init(event){
       return
     }
     if(!layout)return
+    workspace?.focus.cancel()
     // Keep the draft inside its original opaque frame. Do not forward it to a
     // replacement package, the catalog, persistent storage or diagnostics.
     recovery=document.createElement('section')
@@ -123,7 +128,7 @@ addEventListener('message',async function init(event){
     try{
       if(typeof m.suspended==='boolean'){recover(m.suspended);return}
       if(m.commands){commands=m.commands;return}
-      if(m.catalog){catalog=m.catalog;receiveCatalog?.(catalog);return}
+      if(m.catalog){catalog=m.catalog;workspace?.receiveCatalog(catalog);return}
       if(m.dispose){
         abort.abort()
         for(const fn of cleanups.reverse())await fn()
@@ -191,7 +196,7 @@ addEventListener('message',async function init(event){
       const info=await call('discover',id,v)
       if(!info)return undefined
       const operations=Object.freeze(info.operations)
-      return Object.freeze({version:v,operations,supports:op=>operations.includes(op),
+      return Object.freeze({version:v,registration:info.registration,contractId:info.contractId,operations,supports:op=>operations.includes(op),
         call:(op,data,opts)=>services.call(id,v,op,data,opts,info.provider),
         on:(topic,fn)=>services.subscribe(id,v,topic,fn,info.provider)})
     },
@@ -212,6 +217,7 @@ addEventListener('message',async function init(event){
     }
   }
   const ctx={id:name,signal:abort.signal,views,services,onDispose:own,subscriptions:{add:own},
+    platform:Object.freeze({os:platform?.os,arch:platform?.arch,desktop:Object.freeze([...(platform?.desktop??[])])}),
     notify:message=>call('notify',String(message)),
     storage:store('storage'),configuration:store('configuration'),
     commands:{
@@ -255,7 +261,8 @@ addEventListener('message',async function init(event){
         return {...meta,action}
       })
       const cb=callback(key=>(actions.get(key)??prompts.get(key))?.())
-      register(call('present',source,adapter.label,cb))
+      const interrupted=adapter.interrupted&&callback(id=>{clear(id);adapter.interrupted(id)})
+      register(call('present',source,adapter.label,cb,interrupted))
       ctx.tasks.subscribe(s=>{
         const active=s.active.filter(t=>t.source===source)
         const pinned=new Set(s.failures.map(t=>t.id))
@@ -286,6 +293,7 @@ addEventListener('message',async function init(event){
           for(const [key,fn] of local)prompts.set(key,fn)
           call('mark',job.id,nodes.length?nodes:null).catch(fail)
         },
+        lookup:id=>call('lookup',id),
         forget(id){clear(id);call('mark',id,null).catch(fail)},
         rename:(id,name)=>call('editRecord','rename',id,name),
         remove:id=>call('editRecord','remove',id)
@@ -360,7 +368,7 @@ addEventListener('message',async function init(event){
     document.head.append(map)
     if(layout){
       const entry=await import(base+'sdk/entry.js')
-      receiveCatalog=entry.start(ctx,manifest,call,register,callback,()=>Promise.all(writes.values()))
+      workspace=entry.start(ctx,manifest,call,register,callback,()=>Promise.all(writes.values()))
       const {theme,setup}=manifest.workspace??{}
       mountLayout(theme?await load(theme):null)
       if(style)document.head.append(views.h('style','',style))
@@ -369,7 +377,7 @@ addEventListener('message',async function init(event){
         if(typeof mod.setup!=='function')throw Error('工作区初始化模块需要导出 setup 函数')
         await mod.setup(ctx,manifest.workspace)
       }
-      if(catalog)receiveCatalog(catalog)
+      if(catalog)workspace.receiveCatalog(catalog)
     }else if(style)document.head.append(views.h('style','',style))
     const plugin=await load('main.js')
     const off=await plugin.activate(ctx)
@@ -378,5 +386,6 @@ addEventListener('message',async function init(event){
     activating=false
     if(!layout)flush()
     post({ready:true})
+    workspace?.activate()
   }catch(e){fail(e)}
 })

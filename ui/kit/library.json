@@ -1,0 +1,26 @@
+{
+  "name": "rmt.ui.v1",
+  "shared": [
+    "ui-controls.js",
+    "ui-keymap.js",
+    "ui-security.js",
+    "ui-sidebars.js",
+    "ui-source-policy.js",
+    "ui-tools.js"
+  ],
+  "workspace": [
+    "workspace-layout.js",
+    "workspace-session-view.js",
+    "ui-platform.js"
+  ],
+  "theme": {
+    "module": "workspace-theme.js",
+    "layout": "workspace.html",
+    "styles": [
+      "styles/base.css",
+      "styles/source-policy.css",
+      "styles/sidebars.css",
+      "styles/navigation.css"
+    ]
+  }
+}

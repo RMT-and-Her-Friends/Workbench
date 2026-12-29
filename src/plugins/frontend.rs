@@ -75,7 +75,7 @@ pub(super) fn read_module(
         return Ok(None);
     };
     let invalid = "界面插件清单无效或 SDK 版本不支持。";
-    if bundled || manifest["api"] != 1 {
+    if bundled || manifest["api"] != rmt_workbench::platform::FRONTEND_API {
         return Err(invalid.into());
     }
     let permissions = manifest["permissions"].as_array().ok_or(invalid)?;
@@ -249,6 +249,7 @@ pub(super) fn service_package(root: &Path, expected: &Files) -> Result<Vec<u8>, 
         };
         let options = SimpleFileOptions::default()
             .compression_method(method)
+            .last_modified_time(zip::DateTime::default())
             .unix_permissions(mode);
         writer.start_file(file, options).map_err(|_| invalid)?;
         writer.write_all(&bytes).map_err(|_| invalid)?;
@@ -256,83 +257,99 @@ pub(super) fn service_package(root: &Path, expected: &Files) -> Result<Vec<u8>, 
     Ok(writer.finish().map_err(|_| invalid)?.into_inner())
 }
 
-pub(crate) fn seed(home: &Path, bundled: &Path) -> Vec<String> {
-    let defaults: BTreeMap<String, DefaultPackage> =
-        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/defaults.json"))).unwrap();
-    seed_packages(home, bundled, defaults)
+pub(crate) struct Defaults<'a> {
+    bundled: &'a Path,
+    staged: Option<&'a Path>,
+    packages: BTreeMap<String, DefaultPackage>,
 }
 
-fn seed_packages(
-    home: &Path,
-    bundled: &Path,
-    defaults: BTreeMap<String, DefaultPackage>,
-) -> Vec<String> {
-    let Ok(settings) = prefs(home) else {
-        return vec![];
-    };
-    let mut warnings = vec![];
-    // An older updater skips service folders with independent install
-    // receipts. The staged copy must pass the same embedded hash checks.
-    let staged = crate::updates::trial_directory().map(|dir| dir.join("stage/plugins"));
-    for (
-        name,
-        DefaultPackage {
-            version,
-            files,
-            service,
-        },
-    ) in defaults
-    {
-        if !cfg!(windows) && files.contains_key("window.html") {
-            continue;
-        }
-        let path = if service {
-            staged
-                .as_ref()
-                .map(|dir| dir.join(&name))
-                .filter(|path| path.join("plugin.json").is_file())
-                .unwrap_or_else(|| bundled.join(&name))
-        } else {
-            bundled.join(format!("{name}.zip"))
-        };
-        if !path.exists() {
-            continue;
-        }
-        // Most launches only need one small manifest read per installed plugin.
-        if settings.contains_key(&name) {
-            let manifest_path = home.join("plugins").join(&name).join("plugin.json");
-            if let Ok(raw) = read(&manifest_path) {
-                let Ok(doc) = manifest(&raw, &mut vec![]) else {
-                    continue;
-                };
-                let Some(installed) = doc.get("version").and_then(Value::as_str) else {
-                    continue;
-                };
-                if !install::newer_default(&version, installed) {
-                    continue;
-                }
-            } else if !service
-                || !install::can_migrate_service(home, bundled, &name).unwrap_or(false)
-            {
-                continue;
-            }
-        }
-        let sync = || -> Result<(), String> {
-            if service {
-                let bytes = service_package(&path, &files)?;
-                return install::sync_default(home, bundled, &name, &bytes);
-            }
-            let bytes = read(&path)?;
-            if !verified(&bytes, &files) {
-                return Err("默认插件校验失败，已跳过。".into());
-            }
-            install::sync_default(home, bundled, &name, &bytes)
-        };
-        if let Err(e) = sync() {
-            warnings.push(format!("{name} · {e}"));
+impl<'a> Defaults<'a> {
+    pub fn new(bundled: &'a Path, staged: Option<&'a Path>) -> Self {
+        let packages =
+            serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/defaults.json"))).unwrap();
+        Self {
+            bundled,
+            staged,
+            packages,
         }
     }
-    warnings
+    fn path(&self, name: &str, spec: &DefaultPackage) -> std::path::PathBuf {
+        if !spec.service {
+            return self.bundled.join(format!("{name}.zip"));
+        }
+        self.staged
+            .map(|dir| dir.join(name))
+            .filter(|p| p.join("plugin.json").is_file())
+            .unwrap_or_else(|| self.bundled.join(name))
+    }
+    pub fn package(&self, name: &str) -> Result<Vec<u8>, String> {
+        let spec = self.packages.get(name).ok_or("默认插件不属于当前宿主。")?;
+        let path = self.path(name, spec);
+        if spec.service {
+            return service_package(&path, &spec.files);
+        }
+        let bytes = read(&path)?;
+        if !verified(&bytes, &spec.files) {
+            return Err("默认插件校验失败，已跳过。".into());
+        }
+        Ok(bytes)
+    }
+    pub fn prepare(
+        &self,
+        home: &Path,
+        id: String,
+    ) -> Result<(install::defaults::Batch, Vec<String>), String> {
+        let settings = prefs(home)?;
+        let mut warnings = vec![];
+        let mut batch = install::defaults::Batch::new(id);
+        for (name, spec) in &self.packages {
+            if !cfg!(windows) && spec.files.contains_key("window.html") {
+                continue;
+            }
+            let path = self.path(name, spec);
+            if !path.exists() {
+                continue;
+            }
+            if settings.contains_key(name) {
+                let manifest_path = home.join("plugins").join(name).join("plugin.json");
+                if let Ok(raw) = read(&manifest_path) {
+                    let Ok(doc) = manifest(&raw, &mut vec![]) else {
+                        continue;
+                    };
+                    let Some(installed) = doc.get("version").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if !install::newer_default(&spec.version, installed) {
+                        continue;
+                    }
+                } else if !spec.service
+                    || !install::can_migrate_service(home, self.bundled, name).unwrap_or(false)
+                {
+                    continue;
+                }
+            }
+            if let Err(e) = self
+                .package(name)
+                .and_then(|bytes| batch.offer(home, self.bundled, name, &bytes))
+            {
+                warnings.push(format!("{name} · {e}"));
+            }
+        }
+        Ok((batch, warnings))
+    }
+}
+
+pub(crate) fn seed(home: &Path, bundled: &Path) -> Vec<String> {
+    let defaults = Defaults::new(bundled, None);
+    let seed = || -> Result<Vec<String>, String> {
+        if let Some(previous) = install::defaults::Batch::pending(home, bundled)? {
+            previous.commit(home, bundled, |name| defaults.package(name))?;
+        }
+        let (batch, warnings) = defaults.prepare(home, storage::unique())?;
+        batch.commit(home, bundled, |name| defaults.package(name))?;
+        Ok(warnings)
+    };
+    seed().unwrap_or_else(|reason| vec![reason])
 }
 
 #[cfg(test)]

@@ -2,13 +2,17 @@
 //! writes to a pipe. A call becomes "sent" only when the pipe writer takes
 //! ownership, so cancellation during startup can discard it without replay.
 use super::*;
+use std::sync::atomic::AtomicU8;
 use std::sync::mpsc::{Receiver, SyncSender};
 
 pub(super) struct Page {
     pub cancel: Arc<Cancellation>,
     pub epoch: String,
     pub id: u64,
+    pub operation: String,
     pub write: bool,
+    pub receipt: Option<String>,
+    pub checking: bool,
     pub caller: String,
     pub stamp: String,
     pub initialize: Option<Arc<startup::Attempt>>,
@@ -19,7 +23,7 @@ pub(super) enum Destination {
     Background(Arc<startup::Attempt>),
 }
 impl Destination {
-    fn complete(self, proxy: &Proxy, mut message: Value) {
+    fn complete(self, output: &Output, mut message: Value) {
         match self {
             Self::Page(page) => {
                 if page.cancel.cancelled() {
@@ -32,7 +36,7 @@ impl Destination {
                 }
                 message["epoch"] = page.epoch.into();
                 message["id"] = page.id.into();
-                send(proxy, message);
+                output.packet(message);
             }
             Self::Internal(tx) => {
                 let _ = tx.send(message);
@@ -79,6 +83,29 @@ struct Flight {
     sent: bool,
 }
 impl Flight {
+    fn uncertain(&self, monitor: &health::Monitor) {
+        if self.sent
+            && let Destination::Page(page) = &self.dest
+            && page.write
+        {
+            monitor.uncertain(page.receipt.clone());
+        }
+    }
+    fn settle(&self, monitor: &health::Monitor, message: &Value) {
+        if let Destination::Page(page) = &self.dest
+            && page.checking
+            && let Some(id) = page.receipt.as_deref()
+            && matches!(
+                message["value"]["state"].as_str(),
+                Some("committed" | "failed")
+            )
+        {
+            monitor.resolved(id);
+        }
+        if message["error"]["code"] == "writeUnknown" {
+            self.uncertain(monitor);
+        }
+    }
     fn cancelled(&self) -> bool {
         matches!(&self.dest,Destination::Page(page) if page.cancel.cancelled())
     }
@@ -92,23 +119,66 @@ impl Flight {
         };
         json!({"error":{"code":code,"detail":detail}})
     }
-    fn fail(self, proxy: &Proxy, code: &str, detail: &str) {
+    fn fail(self, output: &Output, code: &str, detail: &str) {
         let error = self.error(code, detail);
-        self.dest.complete(proxy, error)
+        self.dest.complete(output, error)
     }
 }
 
 type Pending = Mutex<HashMap<u64, Flight>>;
+
+// A closed pipe fences new dispatch immediately. Only the supervisor can
+// release the provider after the process tree and both I/O threads are gone.
+// Publish that transition before any disconnect callback can submit a read
+// or a checkpoint against the next connection.
+#[derive(Default)]
+struct Phase(AtomicU8);
+
+impl Phase {
+    const STARTING: u8 = 0;
+    const ONLINE: u8 = 1;
+    const CLOSING: u8 = 2;
+    const RELEASED: u8 = 3;
+
+    fn live(&self) -> bool {
+        self.0.load(Ordering::Acquire) < Self::CLOSING
+    }
+    fn online(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::ONLINE
+    }
+    fn handshake(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::STARTING,
+                Self::ONLINE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+    fn close(&self) {
+        self.0.fetch_max(Self::CLOSING, Ordering::AcqRel);
+    }
+    fn release(&self) {
+        self.0.store(Self::RELEASED, Ordering::Release);
+    }
+    fn released(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::RELEASED
+    }
+}
+
 struct Connection {
+    monitor: Arc<health::Monitor>,
     provider: Provider,
     tx: Sender,
     pending: Pending,
     controls: Arc<control::Controls>,
-    live: AtomicBool,
-    online: AtomicBool,
+    phase: Phase,
+    ping: AtomicBool,
     wake: SyncSender<()>,
-    proxy: Proxy,
-    registry: Arc<Registry>,
+    output: Output,
+    directory: Arc<Directory>,
+    tools: Arc<Registry>,
     epoch: Arc<Mutex<String>>,
 }
 
@@ -117,15 +187,33 @@ impl Connection {
         let _ = self.wake.try_send(());
     }
     fn stop(&self) {
+        self.phase.close();
         self.controls.close();
-        self.live.store(false, Ordering::Release);
         self.wake()
     }
-    fn drain(&self, detail: &str) {
+    fn report(&self, data: Option<Value>) {
+        self.output.task(Report {
+            instance: self.monitor.instance.clone(),
+            channel: TaskChannel::Service(self.controls.clone()),
+            data,
+        });
+    }
+    fn disconnect(&self, detail: &str) {
         self.stop();
-        let mut pending = std::mem::take(&mut *self.pending.lock().unwrap());
-        for (_, flight) in pending.drain() {
-            flight.fail(&self.proxy, "disconnected", detail);
+        let pending = std::mem::take(&mut *self.pending.lock().unwrap());
+        for flight in pending.values() {
+            flight.uncertain(&self.monitor);
+        }
+        if self.provider.task_source.is_some() {
+            self.report(None);
+        }
+        self.phase.release();
+        for flight in pending.into_values() {
+            flight.fail(
+                &self.output,
+                "disconnected",
+                self.monitor.rejection().unwrap_or(detail),
+            );
         }
     }
     fn expire(&self, now: Instant) -> Duration {
@@ -145,8 +233,16 @@ impl Connection {
         for (id, flight) in expired {
             if flight.sent {
                 self.controls.cancel(id);
+                flight.uncertain(&self.monitor);
+                if !flight.cancelled() {
+                    self.monitor.timeout(match flight.dest {
+                        Destination::Internal(_) => "control",
+                        Destination::Background(_) => "initialization",
+                        Destination::Page(_) => "response",
+                    });
+                }
             }
-            flight.fail(&self.proxy, "hostTimeout", "服务调用超时");
+            flight.fail(&self.output, "hostTimeout", "服务调用超时");
         }
         wait
     }
@@ -157,22 +253,33 @@ impl Connection {
             let pending = self.pending.lock().unwrap();
             match pending.get(&id).map(|f| &f.dest) {
                 None => return false,
-                Some(Destination::Page(page)) => {
-                    Some((page.caller.clone(), page.stamp.clone(), page.epoch.clone()))
-                }
+                Some(Destination::Page(page)) => Some((
+                    page.caller.clone(),
+                    page.stamp.clone(),
+                    page.epoch.clone(),
+                    page.operation.clone(),
+                )),
                 Some(_) => None,
             }
         };
-        if !self.registry.runtime_enabled(&self.provider) {
+        let catalog = self.directory.snapshot();
+        if !catalog.runtime_enabled(&self.provider) {
             self.stop();
             return false;
         }
-        let stale = caller.is_some_and(|(name, stamp, epoch)| {
-            self.registry.with_frontend(&name, &stamp, |_| ()).is_none()
-                || *self.epoch.lock().unwrap() != epoch
+        let issue = caller.and_then(|(name, stamp, epoch, op)| {
+            let current = *self.epoch.lock().unwrap() == epoch;
+            catalog
+                .with_frontend(&name, &stamp, |manifest| {
+                    let access = Access::new(manifest, &self.provider, self.monitor.registered());
+                    access.required().and_then(|_| access.authorize(&op))
+                })
+                .filter(|_| current)
+                .unwrap_or_else(|| Err("调用方已停用或发生变化".into()))
+                .err()
         });
         let mut pending = self.pending.lock().unwrap();
-        if !self.live.load(Ordering::Acquire) {
+        if !self.phase.live() {
             return false;
         }
         let Some(flight) = pending.get_mut(&id) else {
@@ -182,17 +289,23 @@ impl Connection {
             pending.remove(&id);
             return false;
         }
-        if stale || flight.until <= Instant::now() {
+        if self.monitor.frozen() && matches!(flight.dest, Destination::Page(_)) {
             let flight = pending.remove(&id).unwrap();
             drop(pending);
             flight.fail(
-                &self.proxy,
+                &self.output,
+                "notDispatched",
+                "服务持续无响应，已暂停新请求。",
+            );
+            return false;
+        }
+        if issue.is_some() || flight.until <= Instant::now() {
+            let flight = pending.remove(&id).unwrap();
+            drop(pending);
+            flight.fail(
+                &self.output,
                 "hostTimeout",
-                if stale {
-                    "调用方已停用或发生变化"
-                } else {
-                    "服务调用在派发前超时"
-                },
+                issue.as_deref().unwrap_or("服务调用在派发前超时"),
             );
             return false;
         }
@@ -209,7 +322,7 @@ impl Connection {
     }
     fn write(self: Arc<Self>, mut input: std::process::ChildStdin, rx: Receiver<Value>) {
         'writing: for msg in rx {
-            if !self.live.load(Ordering::Acquire) && msg["shutdown"] != true {
+            if !self.phase.live() && msg["shutdown"] != true {
                 break;
             }
             while let Some(control) = self.controls.next() {
@@ -247,17 +360,7 @@ impl Connection {
         let review = p.contract["operations"]
             .as_object()
             .is_some_and(|ops| ops.values().any(|rule| rule["approval"].is_string()));
-        let instance = rmt_workbench::storage::unique();
-        let report = |data| {
-            let _ = self
-                .proxy
-                .send_event(crate::host::Event::ServiceTask(Report {
-                    instance: instance.clone(),
-                    channel: TaskChannel::Service(self.controls.clone()),
-                    data,
-                }));
-        };
-        while self.live.load(Ordering::Acquire) {
+        while self.phase.live() {
             let mut buf = Vec::new();
             if reader
                 .by_ref()
@@ -266,29 +369,44 @@ impl Connection {
                 .is_err()
                 || buf.last() != Some(&b'\n')
             {
+                if self.phase.live() {
+                    self.monitor.failed(if self.phase.online() {
+                        "transportClosed"
+                    } else {
+                        "handshakeClosed"
+                    });
+                }
                 break;
             }
             let Ok(v) = serde_json::from_slice::<Value>(&buf) else {
+                self.monitor.failed("invalidFrame");
                 break;
             };
-            if !self.live.load(Ordering::Acquire) || !self.registry.runtime_enabled(p) {
+            if !self.phase.live() || !self.directory.snapshot().runtime_enabled(p) {
                 break;
             }
-            if !self.online.load(Ordering::Acquire) {
-                if v["op"] != "ready" || v["api"] != 1 || v["service"] != p.id {
+            if !self.phase.online() {
+                let negotiated = rmt_service_contract::negotiate(&p.id, p.version, &p.contract, &v);
+                let rejected = negotiated.is_err();
+                if self.monitor.registration.set(negotiated).is_err() || rejected {
+                    self.monitor.failed("handshakeRejected");
                     break;
                 }
-                self.online.store(true, Ordering::Release);
+                self.ping.store(v["ping"] == true, Ordering::Release);
+                self.monitor.responded();
+                if !self.phase.handshake() {
+                    break;
+                }
                 self.wake();
                 continue;
             }
             if v["op"].is_string() {
                 if v["op"] == "task" {
                     if let Some(data) = p.task(v) {
-                        report(Some(data));
+                        self.report(Some(data));
                     }
                 } else {
-                    if !broker.handle(&self.registry, &self.tx, &self.controls, v) {
+                    if !broker.handle(&self.tools, &self.tx, &self.controls, v) {
                         break;
                     }
                 }
@@ -301,38 +419,64 @@ impl Connection {
                     pending.remove(&id).unwrap()
                 };
                 if flight.cancelled() {
+                    flight.uncertain(&self.monitor);
                     continue;
                 }
                 if flight.until <= Instant::now() {
-                    flight.fail(&self.proxy, "hostTimeout", "服务调用超时");
+                    flight.uncertain(&self.monitor);
+                    self.monitor.timeout("response");
+                    flight.fail(&self.output, "hostTimeout", "服务调用超时");
                     continue;
                 }
                 let Some(msg) = service_reply(v) else {
-                    flight.fail(&self.proxy, "serviceProtocol", "服务未返回有效的调用结果");
+                    flight.uncertain(&self.monitor);
+                    flight.fail(&self.output, "serviceProtocol", "服务未返回有效的调用结果");
                     continue;
                 };
-                if review {
-                    crate::review::remember(&p.stamp, &msg["value"]);
+                if let Destination::Page(page) = &flight.dest
+                    && p.contract["contractId"].is_string()
+                    && let Some(value) = msg.get("value")
+                    && let Err(reason) = rmt_service_contract::check(
+                        &p.contract["operations"][&page.operation]["result"],
+                        value,
+                    )
+                {
+                    self.monitor.failed("invalidResult");
+                    flight.uncertain(&self.monitor);
+                    let detail =
+                        format!("{}.{} 返回结果不符合契约，{reason}。", p.id, page.operation);
+                    flight.fail(&self.output, "serviceProtocol", &detail);
+                    continue;
                 }
-                flight.dest.complete(&self.proxy, msg);
+                self.monitor.responded();
+                flight.settle(&self.monitor, &msg);
+                if review {
+                    self.output.review(&p.stamp, &msg["value"]);
+                }
+                flight.dest.complete(&self.output, msg);
             } else if let Some(event) = v["event"].as_str()
                 && event.starts_with(&format!("{}.", p.id))
                 && event.len() < 128
             {
-                if review {
-                    crate::review::remember(&p.stamp, &v["data"]);
+                if p.contract["contractId"].is_string()
+                    && rmt_service_contract::check(
+                        &p.contract["events"][&event[p.id.len() + 1..]],
+                        &v["data"],
+                    )
+                    .is_err()
+                {
+                    self.monitor.failed("invalidEvent");
+                    continue;
                 }
-                send(
-                    &self.proxy,
-                    json!({"epoch":*self.epoch.lock().unwrap(),
+                if review {
+                    self.output.review(&p.stamp, &v["data"]);
+                }
+                self.output.packet(json!({"epoch":*self.epoch.lock().unwrap(),
                     "event":format!("services.event.{event}"),"providerStamp":p.stamp,"data":v["data"]}),
                 );
             }
         }
         self.stop();
-        if p.task_source.is_some() {
-            report(None)
-        }
     }
 
     fn supervise(
@@ -343,55 +487,71 @@ impl Connection {
     ) -> Result<(), String> {
         let p = &self.provider;
         crate::plugins::validate_runtime_entry(&p.path, &p.name, &p.stamp, root)?;
-        if !self.live.load(Ordering::Acquire) || !self.registry.runtime_enabled(p) {
+        if !self.phase.live() || !self.directory.snapshot().runtime_enabled(p) {
             return Err("服务已停用或提供方冲突".into());
         }
         let hello = p.hello(root)?;
-        let mut tree = tree::Tree::new(
+        let mut tree = tree::Tree::spawn(
             p.command()?
                 .current_dir(&p.path)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| format!("无法启动服务 {}，{e}", p.name))?,
-        )?;
+                .stderr(Stdio::piped()),
+        )
+        .map_err(|e| format!("无法启动服务 {}，{e}", p.name))?;
+        let stderr = tree.child.stderr.take().unwrap();
+        let monitor = self.monitor.clone();
+        let errors = thread::spawn(move || monitor.drain(stderr));
         let mut input = tree.child.stdin.take().unwrap();
         let output = tree.child.stdout.take().unwrap();
-        writeln!(input, "{hello}")
-            .and_then(|_| input.flush())
-            .map_err(|_| "服务启动失败")?;
-        let reader = self.clone();
-        let reader = thread::spawn(move || reader.read(output));
+        // The supervisor must own the deadline before the first potentially
+        // blocking write. Only start accepting frames after hello was flushed.
+        // The queue stays closed until the reader verifies the registration.
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut pipes = Some((input, rx));
-        let mut writer = None;
+        let (permit, admitted) = mpsc::sync_channel(1);
+        let mut gate = Some(permit);
+        let pipe = self.clone();
+        let io = thread::spawn(move || {
+            if writeln!(input, "{hello}")
+                .and_then(|_| input.flush())
+                .is_err()
+            {
+                pipe.monitor.failed("handshakeClosed");
+                pipe.stop();
+                return Err("服务启动失败".to_owned());
+            }
+            let peer = pipe.clone();
+            let reader = thread::spawn(move || peer.read(output));
+            if admitted.recv().is_ok() {
+                pipe.write(input, rx);
+            }
+            reader.join().map_err(|_| "服务读取线程中断".to_owned())
+        });
         let mut result = Ok(());
-        while self.live.load(Ordering::Acquire) {
+        while self.phase.live() {
             let now = Instant::now();
             let mut delay = self.expire(now);
-            if let Some((input, rx)) = pipes.take() {
-                if self.online.load(Ordering::Acquire) {
-                    let connection = self.clone();
-                    writer = Some(thread::spawn(move || connection.write(input, rx)));
-                } else if now >= deadline {
-                    result = Err(format!("{} 握手超时", p.name));
-                    break;
+            if let Some(permit) = gate.take() {
+                if self.phase.online() {
+                    if permit.send(()).is_err() {
+                        break;
+                    }
                 } else {
-                    pipes = Some((input, rx));
+                    gate = Some(permit);
+                    if now >= deadline {
+                        self.monitor.failed("handshakeTimeout");
+                        result = Err(format!("{} 握手超时", p.name));
+                        break;
+                    }
                     delay = delay.min(deadline - now);
                 }
             }
             let _ = wake.recv_timeout(delay);
         }
-        self.drain(
-            result
-                .as_ref()
-                .err()
-                .map(String::as_str)
-                .unwrap_or("服务已断开"),
-        );
-        if writer.is_some() && self.tx.try_send(json!({"shutdown":true})).is_ok() {
+        self.stop();
+        let connected = gate.is_none();
+        drop(gate);
+        if connected && self.tx.try_send(json!({"shutdown":true})).is_ok() {
             let deadline = Instant::now() + Duration::from_millis(600);
             while Instant::now() < deadline {
                 if matches!(tree.child.try_wait(), Ok(Some(_))) {
@@ -400,13 +560,14 @@ impl Connection {
                 thread::sleep(Duration::from_millis(10));
             }
         }
-        drop(tree);
-        drop(pipes);
-        if let Some(writer) = writer {
-            let _ = writer.join();
+        if !tree.reap() {
+            self.monitor.unconfirmed.store(true, Ordering::Release);
         }
-        let _ = reader.join();
-        result
+        let transport = io
+            .join()
+            .unwrap_or_else(|_| Err("服务写入线程中断".to_owned()));
+        let _ = errors.join();
+        result.and(transport)
     }
 }
 
@@ -414,24 +575,95 @@ pub(super) struct Worker {
     connection: Arc<Connection>,
     supervisor: Option<thread::JoinHandle<()>>,
     next: u64,
+    health_probe: Option<(u64, Receiver<Value>)>,
 }
 impl Worker {
+    pub fn instance(&self) -> &str {
+        &self.connection.monitor.instance
+    }
+    pub fn idle(&self) -> bool {
+        self.connection.controls.runs.load(Ordering::Acquire) == 0
+            && self
+                .connection
+                .pending
+                .lock()
+                .unwrap()
+                .values()
+                .all(|flight| matches!(flight.dest, Destination::Internal(_)))
+    }
+    pub fn frozen(&self) -> bool {
+        self.connection.monitor.frozen()
+    }
+    pub fn diagnostics(&self) -> Value {
+        let phase = if self.finished() {
+            "terminated"
+        } else if !self.live() {
+            "disconnected"
+        } else if self.online() {
+            "online"
+        } else {
+            "starting"
+        };
+        let calls = self
+            .connection
+            .pending
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|f| !matches!(f.dest, Destination::Internal(_)))
+            .count();
+        self.connection.monitor.view(
+            phase,
+            calls,
+            self.connection.controls.runs.load(Ordering::Acquire),
+        )
+    }
+    pub fn poll_health(&mut self) {
+        if !self.online() {
+            return;
+        }
+        if let Some((seq, rx)) = self.health_probe.take() {
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.health_probe = Some((seq, rx));
+                    return;
+                }
+                Ok(reply) if reply.get("value").is_some() => (),
+                _ => self.connection.monitor.missed(seq),
+            }
+        }
+        if let Some(seq) = self.connection.monitor.due() {
+            let method = if self.connection.ping.load(Ordering::Acquire) {
+                "runtime.ping"
+            } else {
+                "runtime.idle"
+            };
+            match self.probe(method, Value::Null) {
+                Ok(rx) => self.health_probe = Some((seq, rx)),
+                Err(_) => self.connection.monitor.missed(seq),
+            }
+        }
+    }
     pub fn provider(&self) -> &Provider {
         &self.connection.provider
     }
     pub fn live(&self) -> bool {
-        self.connection.live.load(Ordering::Acquire)
+        self.connection.phase.live()
     }
     pub fn online(&self) -> bool {
-        self.live() && self.connection.online.load(Ordering::Acquire)
+        self.connection.phase.online()
     }
     pub fn finished(&self) -> bool {
-        self.supervisor.as_ref().is_none_or(|t| t.is_finished())
+        self.connection.phase.released() || self.supervisor.as_ref().is_none_or(|t| t.is_finished())
     }
     pub fn stop(&self) {
         self.connection.stop()
     }
-    pub fn start(provider: Provider, context: &Hub) -> Result<Self, String> {
+    pub fn start(
+        provider: Provider,
+        context: &Hub,
+        monitor: Arc<health::Monitor>,
+    ) -> Result<Self, String> {
         let (tx, rx) = mpsc::sync_channel(256);
         let (wake, signal) = mpsc::sync_channel(1);
         let root = context.root.clone();
@@ -441,18 +673,30 @@ impl Worker {
             tx,
             wake,
             pending: Pending::default(),
-            live: AtomicBool::new(true),
-            online: AtomicBool::new(false),
-            proxy: context.proxy.clone(),
-            registry: context.registry.clone(),
+            monitor,
+            phase: Phase::default(),
+            ping: AtomicBool::new(false),
+            output: context.output.clone(),
+            directory: context.directory.clone(),
+            tools: context.tools.clone(),
             epoch: context.epoch.clone(),
         });
         let runner = connection.clone();
         let supervisor = thread::Builder::new()
             .name(format!("service-{}", runner.provider.id))
             .spawn(move || {
-                if let Err(error) = runner.supervise(&root, rx, signal) {
-                    runner.drain(&error);
+                let result = runner.supervise(&root, rx, signal);
+                if result.is_err() {
+                    runner.monitor.failed("startupFailed");
+                }
+                runner.disconnect(
+                    result
+                        .as_ref()
+                        .err()
+                        .map(String::as_str)
+                        .unwrap_or("服务已断开"),
+                );
+                if let Err(error) = result {
                     crate::journal::record(
                         "app",
                         "error",
@@ -467,6 +711,7 @@ impl Worker {
             connection,
             supervisor: Some(supervisor),
             next: 1,
+            health_probe: None,
         })
     }
     pub fn issue(
@@ -484,6 +729,9 @@ impl Worker {
             return Err("请求已超时，未派发到服务".into());
         }
         if let Destination::Page(page) = &dest {
+            if c.monitor.frozen() {
+                return Err("服务持续无响应，请在插件中心检查并恢复。".into());
+            }
             let _ = page.cancel.wake.set(c.wake.clone());
             if page.cancel.cancelled() {
                 return Ok(());
@@ -509,6 +757,22 @@ impl Worker {
         c.wake();
         Ok(())
     }
+    pub fn prepare(&mut self) -> Result<IdleProbe, String> {
+        let reserve = self.provider().contract["quiesce"] == true;
+        let id = self.next;
+        let method = if reserve {
+            "runtime.quiesce"
+        } else {
+            "runtime.idle"
+        };
+        let reply = self.probe(method, Value::Null)?;
+        Ok(IdleProbe {
+            connection: self.connection.clone(),
+            reply: Some(reply),
+            hold: reserve.then_some(id),
+        })
+    }
+
     pub fn probe(&mut self, method: &str, params: Value) -> Result<Receiver<Value>, String> {
         let (tx, rx) = mpsc::channel();
         self.issue(
@@ -521,6 +785,49 @@ impl Worker {
         Ok(rx)
     }
 }
+// A positive quiesce reply is a reservation on this exact connection.
+// Dropping an uncommitted change releases it via the priority cancellation
+// queue. A committed change closes the worker with the reservation held.
+pub(crate) struct IdleProbe {
+    connection: Arc<Connection>,
+    reply: Option<Receiver<Value>>,
+    hold: Option<u64>,
+}
+
+impl IdleProbe {
+    pub(super) fn poll(&mut self) -> Option<bool> {
+        if !self.connection.phase.live() {
+            return Some(false);
+        }
+        let Some(reply) = &self.reply else {
+            return Some(true);
+        };
+        match reply.try_recv() {
+            Ok(message) if message["value"] == true => {
+                self.reply = None;
+                Some(true)
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+            _ => Some(false),
+        }
+    }
+}
+
+impl Drop for IdleProbe {
+    fn drop(&mut self) {
+        let Some(id) = self.hold else { return };
+        let connection = &self.connection;
+        if !connection.phase.live() {
+            return;
+        }
+        // If still queued, remove it before a cancellation can overtake it.
+        let flight = connection.pending.lock().unwrap().remove(&id);
+        if flight.is_none_or(|f| f.sent) {
+            connection.controls.cancel(id);
+        }
+    }
+}
+
 impl Drop for Worker {
     fn drop(&mut self) {
         self.stop();
@@ -532,6 +839,25 @@ impl Drop for Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pipe_closing_is_not_a_reusable_provider() {
+        for established in [false, true] {
+            let phase = Phase::default();
+            assert!(phase.live());
+            if established {
+                assert!(phase.handshake());
+                assert!(phase.online());
+            }
+            phase.close();
+            assert!(!phase.live() && !phase.online() && !phase.released());
+            assert!(!phase.handshake());
+            phase.release();
+            phase.close();
+            assert!(phase.released());
+            assert!(!phase.handshake() && !phase.live());
+        }
+    }
     #[test]
     fn only_an_explicit_result_can_acknowledge_initialization_or_a_commit() {
         for invalid in [
@@ -562,7 +888,10 @@ mod tests {
                             cancel: Default::default(),
                             epoch: "test".into(),
                             id: 1,
+                            operation: "save".into(),
                             write,
+                            receipt: None,
+                            checking: false,
                             caller: "consumer".into(),
                             stamp: "a".into(),
                             initialize: None,

@@ -1,17 +1,17 @@
 import {workspaceDeck} from './views/workspaces.js'
-import {workbenchKeys} from './keymap.js'
+import {workbenchKeys} from './ui-keymap.js'
 import {mountWindow} from './views/window.js'
-import {find,role,detail,notify,confirmAction} from './controls.js'
+import {find,role,detail,notify,confirmAction} from './ui-controls.js'
 import {request,runtimeEvents,exit} from '../../sdk/platform/protocol.js'
 import {initPlugins,publishCatalog} from '../../sdk/platform/plugin-runtime.js'
 import {taskService} from '../../sdk/platform/task-runtime.js'
 import {initUpdates} from './updates.js'
-import {initTools} from './tools.js'
+import {initTools} from './ui-tools.js'
 import {initJournal} from './journal.js'
 import {initExtensions} from './views/extensions.js'
-import {dismissOverlay,overlayOpen,refreshLayout} from './views/sidebars.js'
+import {dismissOverlay,overlayOpen,refreshLayout} from './ui-sidebars.js'
 import {createCommands} from '../../sdk/platform/commands.js'
-import {security} from './security.js'
+import {security} from './ui-security.js'
 
 mountWindow(find('header'),()=>notify('窗口操作失败，请重试。'))
 const commands=createCommands(), workspaces=new Map()
@@ -86,6 +86,17 @@ window.rmtClose=window.rmtRequestClose=()=>plugins.close({
 collapse(window.innerWidth<800)
 async function boot(){
   const info=await request('updates.handshake',{api:3,requires:['tools.catalog','sdk.workbench.v1','tools.sourcePolicy','tasks.v1','sdk.workspace.v3','sdk.lifecycle.v1']})
+  if(info?.trial){
+    // The host exposes only read-only startup operations on this page.
+    // Do not mount workspaces, subscribe to events or start any service.
+    const catalog=await request('tools.catalog')
+    const status=await request('updates.status')
+    if(!Array.isArray(catalog.plugins)||!status.recovery||
+       !['sidebar-toggle','updates','software','home-install'].every(name=>typeof role(name)?.onclick==='function')||
+       !role('journal-toggle')||!role('updates-frontend'))throw Error('工作台基本入口不完整')
+    await request('updates.usable',{revision:catalog.revision})
+    return
+  }
   if(info?.warning)notify(info.warning)
   const load=request('tools.catalog').then(data=>{publishCatalog(data);return plugins.ready()})
   await Promise.all([load,taskService.refresh()])

@@ -15,7 +15,7 @@ use std::sync::{
 pub(crate) struct Message {
     pub raw: String,
     pub start: Option<PendingStart>,
-    cancelled: Arc<AtomicBool>,
+    pub(crate) cancelled: Arc<AtomicBool>,
     gate: Option<u64>,
     emergency_version: Option<u64>,
 }
@@ -86,6 +86,8 @@ struct Job<'a> {
     revision: Option<&'a str>,
     #[serde(default, rename = "macroId")]
     macro_id: Option<&'a str>,
+    #[serde(default, rename = "revisionOnly")]
+    revision_only: bool,
 }
 
 #[derive(Default)]
@@ -111,7 +113,7 @@ impl Inbox {
             let job = cmd.params.unwrap_or_default();
             let answer = |result| Some(host::response(cmd.epoch, cmd.id, result).to_string());
             match cmd.method {
-                "macro.open" => self.macros.begin_page(cmd.epoch),
+                "macro.open" if !job.revision_only => self.macros.begin_page(cmd.epoch),
                 "macro.stop" => return answer(self.macros.stop(cmd.epoch, job.id)),
                 "macro.stopAll" => return answer(self.macros.stop_all(cmd.epoch)),
                 "macro.pauseTriggers" => {

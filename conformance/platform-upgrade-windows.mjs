@@ -5,7 +5,7 @@ import {execFileSync} from 'node:child_process'
 import {generateKeyPairSync,sign,createHash} from 'node:crypto'
 import {createServer} from 'node:http'
 import {once} from 'node:events'
-import {readFileSync,writeFileSync,mkdirSync,mkdtempSync,rmSync,readdirSync,existsSync,statSync} from 'node:fs'
+import {cpSync,readFileSync,writeFileSync,mkdirSync,mkdtempSync,rmSync,readdirSync,existsSync,statSync} from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 assert.ok(process.argv[2]&&process.argv[3],'用法 npm run test:platform-upgrade:e2e -- <旧测试包目录> <新测试包目录>')
@@ -84,7 +84,7 @@ async function action(n,p,error=false){
 const check=()=>rpc('updates.check',{scope:'workbench'})
 async function reconnect(old){
   await until('old WebView released',async()=>old.closed)
-  const target=await waitTarget(port,t=>t.type==='page'&&t.url.includes('rmt.localhost'),40000)
+  const target=await waitTarget(port,t=>t.type==='page'&&t.url.includes('rmt.localhost')&&!t.url.includes('?trial'),80000)
   const main=await Cdp.open(target.webSocketDebuggerUrl)
   app={main,close:async()=>{
     await main.eval('window.rmtRequestClose();true').catch(()=>{})
@@ -97,6 +97,63 @@ async function confirmRestart(){
   const old=app.main
   await click('updates-confirm')
   await reconnect(old)
+}
+// Build two same-name community ZIPs with inert skill text. No plugin code
+// is executed. This exercises real indexing, selection and preview over IPC.
+async function verifyVariants(){
+  const out=path.join(base,'variants')
+  const args=['tools/distribute.mjs','--out',out,'--key',key,'--test','--only','plugins']
+  for(const [os,arch] of [['linux','arm64'],['windows','x64']]){
+    const input=path.join(base,'input-'+os),folder=path.join(input,'plugins')
+    mkdirSync(folder,{recursive:true})
+    mkdirSync(path.join(input,'skills','demo'),{recursive:true})
+    const platform={os,arch,optionalDesktop:['future.desktop']}
+    put(path.join(input,'plugin.json'),{$schema:'https://agent-plugins.org/schemas/1.1.0/plugin.schema.json',
+      name:'text-utils',version:'2.0.0',extensions:{'local.rmt.workbench':{requires:{platform,runtime:{node:'>=22'}}}}})
+    writeFileSync(path.join(input,'skills/demo/SKILL.md'),'---\nname: demo\ndescription: demo\n---\nfixture')
+    run(tar,['-acf',path.join(folder,'text-utils.zip'),'plugin.json','skills/demo/SKILL.md'],input)
+    args.push('--input',input)
+  }
+  run(process.execPath,args)
+  for(const name of readdirSync(out))cpSync(path.join(out,name),path.join(github,name),{recursive:true})
+  const file=index('plugins'),original=read(file)
+  const doc=JSON.parse(original.payload)
+  assert.equal(doc.schema,2)
+  assert.equal(doc.items.length,2)
+  const catalog=async()=>{
+    const rows=await rpc('updates.check',{scope:'plugins'})
+    assert.equal(rows.length,1,JSON.stringify(rows))
+    return rows[0]
+  }
+  const selected=await catalog()
+  assert.equal(selected.problem,null)
+  assert.equal(selected.requires.platform.arch,'x64')
+  assert.equal(selected.platform.os,'windows')
+  assert.deepEqual(selected.platform.missingOptional,['future.desktop'])
+  const {ticket}=await rpc('updates.download',selected)
+  assert.ok(ticket)
+  let preview
+  await until('variant preview',async()=>{
+    const status=await rpc('updates.progress',{ticket})
+    if(status.error)throw Error(status.error)
+    preview=status.info
+    return status.done
+  })
+  assert.deepEqual(preview.platform,selected.platform)
+  assert.equal(preview.signed,false)
+  patch('plugins',items=>{
+    const win=items.find(i=>i.requires.platform.os==='windows')
+    items.push({...win,path:win.path+'.second'})
+  })
+  assert.match((await catalog()).problem,/2 个可用/)
+  assert.match((await rpc('updates.download',selected)).error,/2 个可用/)
+  put(file,original)
+  patch('plugins',items=>{for(const p of items)p.requires.runtime.node='>=9999'})
+  assert.match((await catalog()).problem,/Node\.js/)
+  assert.match((await rpc('updates.download',selected)).error,/Node\.js/)
+  put(file,original)
+  assert.equal((await catalog()).problem,null)
+  console.log('PASS signed multi-target catalog, real Windows x64 ZIP preview, optional desktop, ambiguity and runtime recheck')
 }
 async function bootstrap(){
   await until('free test port',async()=>!(await getTargets(port)).length)
@@ -169,6 +226,7 @@ try{
     return existsSync(backup)&&hash(readFileSync(backup))===oldHash
   }))
   console.log('PASS signed test update '+original+' -> '+version+', original library, plugin activation and executable backup')
+  await verifyVariants()
   const good=hash(readFileSync(exe))
   const broken=path.join(base,'broken')
   unpack(after,broken)

@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import {spawn} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
 import {once} from 'node:events'
-import {mkdtemp,rm} from 'node:fs/promises'
+import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
+import {conversationWrites} from '../packs/chat/conversation-writes.js'
 import {createServer} from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
@@ -43,19 +44,7 @@ try{
   server.listen(0,'127.0.0.1')
   await once(server,'listening')
   const base='http://127.0.0.1:'+server.address().port+'/v1'
-  child=spawn(exe,['--serve'],{cwd:home,windowsHide:true,stdio:['pipe','pipe','inherit'],
-    env:{...process.env,RMT_AI_BASE_URL:base,RMT_AI_MODEL:model,RMT_AI_API_KEY:''}})
-  exited=once(child,'close')
-  await once(child,'spawn')
-  const pending=new Map(),ready=Promise.withResolvers()
-  createInterface({input:child.stdout}).on('line',line=>{
-    const v=JSON.parse(line)
-    if(v.op==='ready')ready.resolve(v)
-    if(v.epoch==='runtime'&&pending.has(v.id)){
-      pending.get(v.id)(v)
-      pending.delete(v.id)
-    }
-  })
+  const pending=new Map()
   let serial=0
   const send=value=>child.stdin.write(JSON.stringify(value)+'\n')
   function call(method,params){
@@ -64,8 +53,30 @@ try{
     send({epoch:'runtime',id,method,params})
     return {id,reply}
   }
-  send({api:1,service:'ai',version:1,permissions:['data.root'],root:home})
-  assert.equal((await within('ready',ready.promise)).service,'ai')
+  async function connect(){
+    child=spawn(exe,['--serve'],{cwd:home,windowsHide:true,stdio:['pipe','pipe','inherit'],
+      env:{...process.env,RMT_AI_BASE_URL:base,RMT_AI_MODEL:model,RMT_AI_API_KEY:''}})
+    exited=once(child,'close')
+    await once(child,'spawn')
+    const ready=Promise.withResolvers()
+    createInterface({input:child.stdout}).on('line',line=>{
+      const v=JSON.parse(line)
+      if(v.op==='ready')ready.resolve(v)
+      if(v.epoch==='runtime'&&pending.has(v.id)){
+        pending.get(v.id)(v)
+        pending.delete(v.id)
+      }
+    })
+    send({api:1,service:'ai',version:1,permissions:['data.root'],root:home})
+    assert.equal((await within('ready',ready.promise)).service,'ai')
+  }
+  async function disconnect(){
+    send({shutdown:true})
+    child.stdin.end()
+    assert.deepEqual(await within('shutdown',exited),[0,null])
+    assert.equal(pending.size,0)
+  }
+  await connect()
   for(const [method,url] of [['ai.complete','/v1/chat/completions'],['ai.models','/v1/models']]){
     const {started,closed}=blocked={started:Promise.withResolvers(),closed:Promise.withResolvers()}
     const params={id:randomUUID(),model,base,prompt:'local-only'}
@@ -82,9 +93,52 @@ try{
     console.log('PASS '+method+' cancelled in '+elapsed+' ms, socket closed, next request succeeded')
   }
   assert.equal(requests,4)
-  send({shutdown:true})
-  child.stdin.end()
-  assert.deepEqual(await within('shutdown',exited),[0,null])
+  const id=randomUUID(),chatFile=path.join(home,'ai','chats',id+'.json')
+  await mkdir(path.dirname(chatFile),{recursive:true})
+  await writeFile(chatFile,JSON.stringify({id,title:'first',created:1,updated:2,messages:[
+    {role:'user',content:'question'},{role:'assistant',content:'answer',model,status:'done'}
+  ]}))
+  async function request(method,params){
+    const result=await within(method,call(method,params).reply)
+    if(result.error)throw Object.assign(Error(result.error.detail),result.error)
+    return result.value
+  }
+  const initial=await request('ai.read',{id}),chat=structuredClone(initial)
+  const puts=[],checks=[]
+  const writer=conversationWrites({
+    uuid:randomUUID,record:value=>value,blocked:()=>false,report:assert.fail,
+    async request(method,params){
+      const result=await request(method,params)
+      if(method==='ai.put'){
+        puts.push(params.operationId)
+        if(puts.length===2){
+          // The bytes have been published, but this process will never
+          // deliver the write receipt or answer the subsequent query.
+          await disconnect()
+          await connect()
+        }
+        throw Object.assign(Error('lost reply'),{code:'writeUnknown'})
+      }
+      if(method==='ai.writeStatus')checks.push(result.state)
+      return result
+    }
+  })
+  for(const title of ['acknowledged','after restart']){
+    chat.title=title
+    assert.ok(await writer.save(chat))
+    assert.deepEqual(await request('ai.read',{id}),chat)
+    assert.equal(Object.hasOwn(JSON.parse(await readFile(chatFile,'utf8')),'operationId'),false)
+  }
+  assert.deepEqual(checks,['committed','committed'])
+  assert.equal(puts.length,2)
+  const operationId=randomUUID()
+  await assert.rejects(request('ai.put',{...initial,operationId}),{code:'chatConflict'})
+  const failure=await request('ai.writeStatus',{operationId})
+  assert.equal(failure.state,'failed')
+  assert.equal(failure.code,'chatConflict')
+  assert.deepEqual(await request('ai.read',{id}),chat)
+  console.log('PASS chat writer with native receipts, service restart, disk confirmation and stale-revision rejection')
+  await disconnect()
 }finally{
   if(child?.pid&&child.exitCode===null&&child.signalCode===null){
     child.kill()

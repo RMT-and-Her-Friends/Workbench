@@ -1,16 +1,21 @@
 //! Compare and publish the chat and its private binding as one record.
 use super::{BAD_CHAT, CHAT_LIMIT, Store, directory, exists, valid_chat, valid_id};
+use crate::native::receipts::{self, Documents, Write};
 use base64::prelude::*;
 use rmt_runtime::storage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path, sync::Mutex};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 // Session owns the cross-process data lease. Serialize competing Store
 // instances in that session from revision comparison through publication.
 static WRITER: Mutex<()> = Mutex::new(());
-const CONFLICT: &str = "会话已更改或删除，请重新打开会话后再试。";
+pub(crate) const CONFLICT: &str = "会话已更改或删除，请重新打开会话后再试。";
 const SAVE_ERROR: &str = "无法保存会话，请检查磁盘空间和目录权限。";
 
 pub(super) type Snapshot = (Value, String, Option<String>);
@@ -91,7 +96,50 @@ pub(super) fn read_chat(path: &Path, id: &str) -> Result<Option<Value>, String> 
     }))
 }
 
+impl Documents for Store {
+    fn area(&self) -> Result<PathBuf, String> {
+        directory(&self.0)?;
+        Ok(self.0.clone())
+    }
+    fn document(&self, id: &str) -> Result<PathBuf, String> {
+        if !valid_id(id) {
+            return Err(BAD_CHAT.into());
+        }
+        Ok(self.chats()?.join(format!("{id}.json")))
+    }
+    fn revision(&self, bytes: &[u8]) -> String {
+        revision(bytes)
+    }
+    fn limit(&self) -> usize {
+        CHAT_LIMIT
+    }
+}
+
+pub(crate) enum Edit {
+    Admission,
+    Reply,
+    Summary,
+}
 impl Store {
+    pub(crate) fn write_status(&self, params: &Value) -> Result<Value, String> {
+        let _guard = WRITER.lock().map_err(|_| SAVE_ERROR)?;
+        receipts::status(self, params, |commit| {
+            let mut result = serde_json::json!({"revision":commit.revision});
+            if commit.reference == "summary" {
+                let (chat, revision, _) = self.snapshot(commit.object)?.ok_or(CONFLICT)?;
+                if revision != commit.revision {
+                    return Err(CONFLICT.into());
+                }
+                let original = chat["messages"]
+                    .as_array()
+                    .and_then(|m| m.last())
+                    .and_then(|row| row.get("interrupted"))
+                    .ok_or(BAD_CHAT)?;
+                result["interrupted"] = original.clone();
+            }
+            Ok(result)
+        })
+    }
     pub fn snapshot(&self, id: &str) -> Result<Option<Snapshot>, String> {
         if !valid_id(id) {
             return Err("会话编号无效。".into());
@@ -105,27 +153,30 @@ impl Store {
         expected: Option<&str>,
         bind: Option<&str>,
     ) -> Result<String, String> {
-        self.write_record(chat, expected, bind, false)
+        self.write_record(&mut Write::default(), chat, expected, bind, Edit::Admission)
     }
 
     // Only admission of a reviewed turn can add a question. Progress saves
     // can update the title and the current answer, including a retry trace.
     pub fn save_reply(
         &self,
+        write: &mut Write,
         chat: &Value,
         expected: Option<&str>,
         bind: Option<&str>,
     ) -> Result<String, String> {
-        self.write_record(chat, expected, bind, true)
+        self.write_record(write, chat, expected, bind, Edit::Reply)
     }
 
-    fn write_record(
+    pub(crate) fn write_record(
         &self,
+        write: &mut Write,
         chat: &Value,
         expected: Option<&str>,
         bind: Option<&str>,
-        reply: bool,
+        edit: Edit,
     ) -> Result<String, String> {
+        let reply = matches!(edit, Edit::Reply);
         let id = chat["id"]
             .as_str()
             .filter(|id| valid_id(id))
@@ -196,8 +247,19 @@ impl Store {
                 return Err(CONFLICT.into());
             }
         }
-        storage::write(&path, &bytes).map_err(|_| SAVE_ERROR)?;
-        let revision = revision(&bytes);
+        let reference = if matches!(edit, Edit::Summary) {
+            "summary"
+        } else {
+            ""
+        };
+        let revision = write.publish(
+            self,
+            id,
+            expected.unwrap_or_default(),
+            &bytes,
+            reference,
+            CONFLICT,
+        )?;
         if chat["messages"]
             .as_array()
             .and_then(|a| a.last())
@@ -213,6 +275,7 @@ impl Store {
             return Err("会话编号无效。".into());
         }
         let _guard = WRITER.lock().map_err(|_| "无法删除会话。")?;
+        receipts::invalidate(self, id)?;
         let path = self.chats()?.join(format!("{id}.json"));
         if read_snapshot(&path, id)?.is_some() {
             // Do not retain a second copy of a conversation the user deletes.
