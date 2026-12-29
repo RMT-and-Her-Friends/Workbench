@@ -6,6 +6,7 @@ import {mkdirSync,mkdtempSync,readFileSync,readdirSync,rmSync,writeFileSync} fro
 import path from 'node:path'
 import os from 'node:os'
 import {fileURLToPath} from 'node:url'
+import {stageExtensions,copyUIArchives} from '../tools/stage-plugins.mjs'
 
 const {privateKey,publicKey}=generateKeyPairSync('ed25519')
 const pem=privateKey.export({type:'pkcs8',format:'pem'})
@@ -44,6 +45,74 @@ test('Actions pins only the public key and removes temporary PEM on failure',t=>
   assert.deepEqual(readdirSync(dir),['runner-env'])
 })
 
+test('selected UI plugins have independently signed copies and reject substitutions',
+  {skip:process.platform!=='win32'},t=>{
+  const dir=mkdtempSync(path.join(os.tmpdir(),'rmt-ui-release-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const input=path.join(dir,'input'),plugins=path.join(input,'plugins')
+  const tar=(cwd,...args)=>execFileSync('tar.exe',args,{cwd,windowsHide:true})
+  const key=path.join(dir,'temporary.pem')
+  writeFileSync(key,pem)
+  mkdirSync(plugins,{recursive:true})
+  const inventory={}
+  const entries=stageExtensions(dir,inventory)
+  writeFileSync(path.join(dir,'plugins','unlisted.zip'),'unselected')
+  copyUIArchives(dir,inventory,plugins,'x64')
+  assert.equal(readdirSync(plugins).length,entries.length)
+  const marker=JSON.stringify({version:'1.0.0',arch:'x64',test:true})
+  for(const target of [dir,input])writeFileSync(path.join(target,'rmt-version.json'),marker)
+  const programs=['rmt-workbench.exe','rmt-updater.exe']
+  for(const name of programs)writeFileSync(path.join(dir,name),'RMT-DISTRIBUTION-TEST-V1')
+  const bundle=path.join(input,'rmt-workbench-1.0.0-windows-x64.zip')
+  tar(dir,'-acf',bundle,'rmt-version.json',...programs,...entries)
+  const env={...process.env}
+  delete env.RMT_PRIVATE_DRAFT
+  const invoke=(out,selection='all')=>spawnSync(process.execPath,
+    ['tools/distribute.mjs','--input',input,'--out',path.join(dir,out),'--key',key,'--test','--only',selection],
+    {env,encoding:'utf8',windowsHide:true})
+  const result=invoke('complete')
+  assert.equal(result.status,0,result.stderr)
+  const index=(out,scope='plugins')=>JSON.parse(JSON.parse(readFileSync(path.join(dir,out,'rmt-'+scope+'-beta/index.json'))).payload).items
+  assert.equal(index('complete','workbench')[0].requires.host,'>=0.9.7, <2.0.0')
+  assert.equal(index('complete','frontend')[0].requires.host,'>=1.0.0, <2.0.0')
+  const items=index('complete')
+  assert.deepEqual(items.map(i=>i.name).sort(),Object.keys(inventory).filter(n=>n!=='rmt-workbench-ui').sort())
+  for(const item of items){
+    assert.equal(item.origin,'optional')
+    const manifest=JSON.parse(tar(dir,'-xOf','plugins/'+item.name+'.zip','plugin.json'))
+    assert.deepEqual(item.requires,manifest.extensions['local.rmt.workbench'].requires??{})
+    const signed=readFileSync(path.join(dir,'complete',item.path))
+    assert(verify(null,signed.subarray(0,-64),publicKey,signed.subarray(-64)))
+    assert.deepEqual(signed.subarray(11,-64),tar(dir,'-xOf',bundle,'plugins/'+item.name+'.zip'))
+  }
+
+  const sample=items.find(item=>item.name==='rmt-task-center')
+  const archive=path.join(plugins,sample.name+'-'+sample.version+'-windows-x64.zip')
+  for(const file of readdirSync(plugins))if(path.join(plugins,file)!==archive)rmSync(path.join(plugins,file))
+  const standalone=invoke('standalone','plugins')
+  assert.equal(standalone.status,0,standalone.stderr)
+  assert.deepEqual(index('standalone').map(i=>i.name),[sample.name])
+  const edited=path.join(dir,'edited')
+  mkdirSync(edited)
+  tar(edited,'-xf',archive)
+  writeFileSync(path.join(edited,'main.js'),'modified')
+  const files=Object.keys(inventory[sample.name].files)
+  tar(edited,'-acf',archive,...files)
+  const rejected=(out,reason,only='plugins')=>{
+    const result=invoke(out,only)
+    assert.notEqual(result.status,0)
+    assert.match(result.stderr,reason)
+  }
+  rejected('changed',/UI release content mismatch/)
+  rejected('different',/Standalone UI differs from the distribution/,'all')
+  writeFileSync(path.join(edited,'unexpected.txt'),'extra')
+  tar(edited,'-acf',archive,...files,'unexpected.txt')
+  rejected('extra',/Unexpected UI release files/)
+  writeFileSync(path.join(edited,'plugin.json'),JSON.stringify({name:'unregistered-ui',version:'1.0.0'}))
+  tar(edited,'-acf',archive,...files)
+  rejected('unknown',/Unlisted community plugin/)
+})
+
 test('Windows signs the packaged workbench plugin once and preserves it in the transition update',
   {skip:process.platform!=='win32'},t=>{
   const dir=mkdtempSync(path.join(os.tmpdir(),'rmt-release-'))
@@ -77,6 +146,7 @@ test('Windows signs the packaged workbench plugin once and preserves it in the t
   invoke('tools/release-plan.mjs',file('out'))
   const item=scope=>JSON.parse(JSON.parse(readFileSync(file('out/rmt-'+scope+'-beta/index.json'))).payload).items[0]
   const frontend=item('frontend')
+  assert.equal(item('workbench').requires.host,'>=0.9.5, <1.0.0')
   assert.equal(frontend.version,'1.5.0')
   assert.deepEqual(frontend.requires,requires)
   const signed=readFileSync(file('out/'+frontend.path))

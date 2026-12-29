@@ -3,13 +3,13 @@ import assert from 'node:assert/strict'
 import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import {getTargets,launch,until} from './windows.mjs'
+import {policySource,getTargets,launch,promptMacroTools,trustFixtureMacro,until} from './windows.mjs'
 
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-compat-')),port=9486
 const schema='https://agent-plugins.org/schemas/1.1.0/'
 const file=path.join(home,'macros','library.json')
 const read=async()=>JSON.parse(await readFile(file,'utf8'))
-const ui=expression=>app.main.eval(expression)
+const ui=expression=>editor.eval(expression)
 const query=selector=>'document.querySelector('+JSON.stringify(selector)+')'
 const role=name=>'[data-role="'+name+'"]'
 async function click(name,selector=role(name)){
@@ -20,8 +20,13 @@ async function click(name,selector=role(name)){
 const request=(method,params=null)=>ui("import('./protocol.js').then(({request})=>request("+
   JSON.stringify(method)+','+JSON.stringify(params)+'))')
 async function plugins(){
-  await click('tool-manage')
-  await ui(query(role('plugins'))+'.open=true;true')
+  await ui('document.querySelector("#tool-menu").showPopover();'+query(role('plugins'))+'.open=true;true')
+}
+async function start(){
+  app=await launch({home,port})
+  editor=await app.main.workspace('rmt-macro')
+  await editor.wait(query(role('macro-check-tools'))+'?.disabled===false')
+  if(await ui('document.body.classList.contains("collapsed")'))await click('sidebar-toggle')
 }
 async function server(){
   const {createInterface}=await import('node:readline')
@@ -47,7 +52,7 @@ async function server(){
     process.stdout.write(JSON.stringify({id,jsonrpc:'2.0',result})+'\n')
   }
 }
-let app
+let app,editor
 try{
   assert.equal((await getTargets(port)).length,0,'test port occupied')
   for(const name of ['probe','future']){
@@ -64,14 +69,25 @@ try{
     }))
     await writeFile(path.join(dir,'probe.mjs'),'await ('+server.toString()+')()\n')
   }
-  app=await launch({home,port})
+  await start()
   await plugins()
-  assert.ok(await ui(query('.host-capabilities')+".textContent.includes('macro.definition.v2')"))
+  assert.ok(!await ui(query('.host-capabilities')+".textContent.includes('macro.definition.v2')"))
+  assert.ok(await ui(query('.host-capabilities')+".textContent.includes('mcp.errorEffect')"))
   const blocked=query('button[data-plugin="future"][data-role="plugin-enable"]')
   assert.ok(await ui(blocked+'.disabled && '+blocked+".closest('.plugin-row').textContent.includes('missing.feature')"))
-  await click('trust probe','button[data-plugin="probe"][data-role="plugin-enable"]')
+  await app.main.eval(`import('./protocol.js').then(async ({request})=>{
+    const {stamp}=(await request('plugins.refresh')).plugins.find(p=>p.name==='probe')
+    await request('plugins.setEnabled',{name:'probe',stamp,enabled:true})
+  })`)
+  await promptMacroTools(app.main,'probe')
   await until('plugin ready',()=>ui('!!'+query('button[data-plugin="probe"][data-role="plugin-disable"]')))
-  const binding=async()=>(await request('plugins.refresh')).tools.find(t=>t.plugin==='probe')
+  const binding=async()=>{
+    const tool=(await request('plugins.refresh')).tools.find(t=>t.plugin==='probe')
+    assert.ok(!Object.hasOwn(tool,'macroDefinition'))
+    const binding=(await request('macro.catalog',{})).find(b=>b.definition===tool.definition)
+    assert.ok(binding)
+    return {...tool,...binding}
+  }
   const old=await binding()
   // The v1 hash cannot prove the original write risk. Only a saved full
   // definition or v2 contract can migrate this external write automatically.
@@ -87,7 +103,7 @@ try{
   const original={version:1,items:[item('exact',node),item('unknown',{...node,definition:'unknown'}),item('unsigned',unsigned)]}
   await mkdir(path.dirname(file),{recursive:true})
   await writeFile(file,JSON.stringify(original))
-  app=await launch({home,port})
+  await start()
   await plugins()
   await click('macro-check-tools')
   await until('migration preview',()=>ui('!!'+query(role('macro-migrate-tools'))))
@@ -116,15 +132,20 @@ try{
   assert.notEqual(renamed.definition,old.definition)
   assert.equal(renamed.macroDefinition,old.macroDefinition)
   await click('open migrated macro','[data-macro-id="exact"]')
+  const {revision}=await request('macro.open')
+  const {rows}=await request('macro.permissions',{revision})
+  assert.ok(rows.every(r=>!r.trusted),'repairing a reference must never trust a legacy macro')
+  await trustFixtureMacro(ui,'exact')
   await click('macro-run')
-  await click('macro-allow')
+  await click('macro-once')
   await until('completed',()=>ui(query(role('macro-status'))+'.dataset.state==="success"'))
   console.log('PASS host requirements, preview, revision conflict, legacy snapshot, changed title and approved execution')
   const data=path.join(home,'plugin-data','p-probe')
   const stamp=(await request('plugins.refresh')).plugins.find(p=>p.name==='probe').stamp
-  await request('tools.policy',{plugin:'probe',stamp,tool:renamed.policyKey,definition:renamed.definition,source:'macro',mode:'approve'})
-  assert.equal((await binding()).policies.macro.approval,false)
-  const {revision}=await request('macro.open')
+  const source=await policySource(app.main)
+  await request('tools.policy',{plugin:'probe',stamp,tool:renamed.policyKey,definition:renamed.definition,source,mode:'approve'})
+  assert.equal((await binding()).policies[source].approval,false)
+  await trustFixtureMacro(ui,'unsigned')
   const rejected=await ui(`import('./protocol.js').then(({request})=>request('macro.run',{
     id:'10000000-0000-4000-8000-000000000001',macroId:'unsigned',args:{},revision:${JSON.stringify(revision)},repair:false
   }).then(()=>'',e=>e.detail))`)
@@ -145,7 +166,7 @@ try{
   const changed=await binding()
   assert.ok(!Object.hasOwn(changed,'legacyDefinition'))
   assert.notEqual(changed.definition,renamed.definition)
-  assert.equal(changed.policies.macro.approval,true)
+  assert.equal(changed.policies[source].approval,true)
   console.log('PASS applied write is retried only after review, new destructive hint revokes approval')
 }finally{
   try{await app?.close()}finally{

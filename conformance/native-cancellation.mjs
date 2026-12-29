@@ -55,7 +55,8 @@ try{
   }
   async function connect(){
     child=spawn(exe,['--serve'],{cwd:home,windowsHide:true,stdio:['pipe','pipe','inherit'],
-      env:{...process.env,RMT_AI_BASE_URL:base,RMT_AI_MODEL:model,RMT_AI_API_KEY:''}})
+      env:{SystemRoot:process.env.SystemRoot,TEMP:home,TMP:home,TMPDIR:home,
+        RMT_INPUT_BASE_URL:base,RMT_INPUT_MODEL:model,RMT_INPUT_API_KEY:''}})
     exited=once(child,'close')
     await once(child,'spawn')
     const ready=Promise.withResolvers()
@@ -67,7 +68,8 @@ try{
         pending.delete(v.id)
       }
     })
-    send({api:1,service:'ai',version:1,permissions:['data.root'],root:home})
+    send({api:1,service:'ai',version:1,registration:1,providerStamp:'b'.repeat(64),
+      permissions:['data.root','service.inputs'],root:home})
     assert.equal((await within('ready',ready.promise)).service,'ai')
   }
   async function disconnect(){

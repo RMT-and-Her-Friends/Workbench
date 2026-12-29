@@ -60,16 +60,10 @@ fn inventory(stage: Option<&Path>, bytes: &[u8], version: Option<&str>) -> Resul
         return Err(BAD.into());
     }
     let mut required = expected();
-    let mut extensions = serde_json::from_str::<std::collections::BTreeMap<String, Vec<String>>>(
-        include_str!("../../packs/frontend.json"),
-    )?
-    .into_keys()
-    .map(|name| format!("plugins/{name}.zip"))
-    .collect::<BTreeSet<_>>();
-    for name in serde_json::from_str::<Vec<String>>(include_str!("../../packs/services.json"))? {
-        extensions.insert(format!("plugins/{name}/plugin.json"));
-        extensions.insert(format!("plugins/{name}/bin/{name}.exe"));
-    }
+    let mut extensions: BTreeSet<String> = serde_json::from_str(include_str!(concat!(
+        env!("OUT_DIR"),
+        "/distribution-extensions.json"
+    )))?;
     let mut outputs = Inventory::new();
     let mut marker = None;
     let mut budget = 768 * 1024 * 1024u64;

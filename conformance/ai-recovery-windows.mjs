@@ -6,7 +6,7 @@ import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises'
 import {createServer} from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import {getTargets, launch, setValue, until} from './windows.mjs'
+import {getTargets, launch, policySource, setValue, until} from './windows.mjs'
 
 const temp = await mkdtemp(path.join(os.tmpdir(),'rmt-ai-recovery-'))
 const home = path.join(temp,'profile')
@@ -39,18 +39,37 @@ const server = createServer(async (req,res) => {
   res.end(JSON.stringify({id:'test',object:'chat.completion',model,
     choices:[{index:0,message,finish_reason:wantsWrite?'tool_calls':'stop'}]}))
 })
-let app
+let app,chat,source
 const el = role => 'document.querySelector("[data-role='+role+']")'
-const wait = expr => app.main.wait(expr)
-const ui = expr => app.main.eval(expr)
-const fill = (role,value) => setValue(app.main,'[data-role='+role+']',value)
+const wait = expr => chat.wait(expr)
+const ui = expr => chat.eval(expr)
+const fill = (role,value) => setValue(chat,'[data-role='+role+']',value)
 async function click(role) {
   await wait(el(role)+'?.getClientRects().length && !'+el(role)+'.disabled')
   await ui(el(role)+'.click()')
 }
+async function attach() {
+  chat=await app.main.workspace('rmt-chat')
+  await wait(el('model-picker')+'?.disabled===false')
+  if(await ui('document.body.classList.contains("collapsed")'))await click('sidebar-toggle')
+  const id=await policySource(chat,'ai','interactive')
+  if(source)assert.equal(id,source,'the installed caller changed on restart')
+  source=id
+  const {caller,callerStamp,policy}=await ui(`import('./protocol.js').then(async ({request})=>{
+    const {tools,policyDomains}=await request('tools.catalog')
+    const domain=policyDomains.find(d=>d.id===${JSON.stringify(id)})
+    const tool=tools.find(t=>t.name==='append_file')
+    return {...domain,policy:tool.policies[domain.id]}
+  })`)
+  const provider=await app.main.eval("import('./protocol.js').then(async({request})=>(await request('services.list')).find(s=>s.name==='ai'))")
+  assert.equal(caller,provider.plugin)
+  assert.equal(callerStamp,provider.stamp)
+  assert.ok(policy.approval&&!policy.blocked,'one-time consent must never persist as a tool grant')
+}
 async function start() {
-  assert.equal((await getTargets(9396)).length,0)
+  await until('free debugging port',async()=>!(await getTargets(9396)).length)
   app = await launch({home,port:9396})
+  await attach()
 }
 async function close() {
   assert.equal((await app.close()).code,0)
@@ -67,12 +86,17 @@ try {
   await click('save-settings')
   await wait('!document.querySelector("#settings[open]")')
   await click('tool-toggle')
+  await wait('!!document.querySelector(\'#tool-menu:popover-open input[data-tool="append_file"]\')')
   await ui('document.querySelector(\'input[data-tool="append_file"]\').click()')
   await click('tool-done')
   await fill('composer',question)
   await click('send')
   await click('allow-once')
   await wait(el('recover-tools')+' && '+el('tool-call')+'.dataset.state==="success"')
+  if(app.denyNextReview){
+    const review=app.reviews.findLast(r=>r.kind==='decision')
+    assert.ok(review?.text.includes('append_file')&&review.text.includes('仅此一次'),review?.text)
+  }
   assert.deepEqual(requests[0].tools.map(tool=>tool.function.name),['append_file'])
   assert.equal(JSON.parse(requests[1].messages.at(-1).content).ok,true)
   assert.equal(await readFile(file,'utf8'),marker)
@@ -102,8 +126,9 @@ try {
   await click('summarize-tools')
   if(process.argv.includes('--reconnect')){
     await until('summary in flight',()=>requests.length===4)
-    await ui("window.priorPage=true;setTimeout(()=>location.reload(),10);true")
-    await wait("!window.priorPage&&document.documentElement.dataset.ready==='true'")
+    await app.main.eval("window.priorPage=true;setTimeout(()=>location.reload(),10);true")
+    await app.main.wait("!window.priorPage&&document.documentElement.dataset.ready==='true'")
+    await attach()
     await click('chat-item')
     await wait('!'+el('stop')+'.hidden')
     summaryGate.resolve()
@@ -140,6 +165,7 @@ try {
   console.log('PASS model picker also confirms interruption before switching')
   await close()
 } finally {
+  summaryGate.resolve()
   server.close()
   server.closeAllConnections()
   if (app) await app.close()

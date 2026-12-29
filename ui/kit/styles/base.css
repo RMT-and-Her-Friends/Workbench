@@ -161,6 +161,7 @@ dialog {
 .security {width:min(740px,94vw);max-height:90vh;overflow:auto}
 .security nav,.access-buttons {display:flex;flex-wrap:wrap;gap:5px;margin:12px 0}
 .security button {font-size:13px;height:30px;padding-inline:10px;background:var(--field)}
+.security nav button {height:auto;min-height:30px;white-space:normal;overflow-wrap:anywhere;max-width:100%}
 .security button[aria-pressed=true],.security button:hover {color:var(--accent);background:#8bdbbf15}
 .security .access-list {overflow:auto;max-height:50vh;margin-top:12px}
 .security section {border-top:1px solid var(--line);padding:12px 4px;overflow-wrap:anywhere;font-size:14px}
@@ -171,21 +172,17 @@ dialog {
 .security .access-control bdi {margin-right:auto;overflow-wrap:anywhere}
 .security select {background:var(--panel);color:var(--text);border:1px solid var(--line);padding:4px;border-radius:6px}
 .security select:disabled {opacity:.5}
-#settings [data-role=security] {margin-left:auto;color:var(--accent)}
 dialog::backdrop {background: #08090a8a}
 dialog h2 {margin: 0; font-weight: 600; font-size: 19px}
 dialog p {margin: 6px 0 16px; color: var(--soft); font-size: 13px; overflow-wrap: anywhere}
 dialog p:empty {display: none}
-.dialog-title,.key-heading,.model-row {display: flex; align-items: center; justify-content: space-between; gap: 10px}
+.dialog-title {display: flex; align-items: center; justify-content: space-between; gap: 10px}
 .dialog-title button {margin-right: -8px; color: var(--soft)}
 dialog label {font-size: 13px; display: block; padding-bottom: 7px}
 dialog small {color: var(--muted); margin-left: 5px; font-size: 12px}
 dialog input {display: block; background: var(--field); border: 1px solid #ffffff1c; border-radius: 10px; height: 40px; padding: 0 12px; width: 100%; font-size: 14px}
 dialog input:focus {border-color: #8bdbbfa1}
-#base,#key {margin-bottom: 17px}
 #action input {margin-top: 16px}
-.key-heading button {font-size: 12px; height: 22px; margin: 0 0 6px; padding: 0 4px; color: var(--accent)}
-.model-row button {flex: none; font-size: 13px; height: 40px; background: #ffffff0c; padding-inline: 14px; border: 1px solid var(--line)}
 .feedback {margin: 7px 0 0; color: var(--accent); font-size: 12.5px}
 .picker {position: fixed; inset: auto; margin: 0; width: 288px; border: 1px solid #ffffff20; border-radius: 15px; color: var(--text); background: #2e3033; padding: 7px; box-shadow: 0 10px 44px #0004}
 .picker-header {display: flex; align-items: center; padding: 0 0 4px 10px; gap: 8px; color: var(--soft); font-size: 12px}
@@ -196,9 +193,7 @@ dialog input:focus {border-color: #8bdbbfa1}
 .options .icon {width: 16px; margin-left: auto; visibility: hidden}
 .options [aria-pressed=true] {background: #86d7b910; color: var(--accent)}
 .options [aria-pressed=true] .icon {visibility: visible}
-#models:not(:empty) {margin-top: 7px; font-size: 13px; border-radius: 8px; background: var(--field); padding: 4px}
 .picker .options {border-bottom: 1px solid var(--line); padding-bottom: 6px; margin-bottom: 5px}
-.privacy {margin-top: 18px; font-size: 12px; color: #a2a4aa; line-height: 1.75}
 footer {display: flex; justify-content: end; margin-top: 22px; gap: 8px}
 footer button {min-width: 70px; height: 36px}
 .primary {font-weight: 600; background: var(--accent); color: var(--ink)}

@@ -106,8 +106,9 @@ const server = createServer(async (req, res) => {
 })
 
 const retryGate=Promise.withResolvers()
-const shots = path.join(root, 'dist', 'screenshots')
 const home = await mkdtemp(path.join(os.tmpdir(), 'rmt-ai-e2e-'))
+const shots = process.env.RMT_ARCHITECTURE_DESKTOP
+  ? path.join(home, 'screenshots') : path.join(root, 'dist', 'screenshots')
 let app,chat
 const selector = role => '[data-role="' + role + '"]'
 const visible = role => `[...document.querySelectorAll('${selector(role)}')].filter(el => el.getClientRects().length)`
@@ -344,7 +345,7 @@ try {
   await reply(testCase)
   await done()
   // Hold the first save receipt while another rename is requested. Reject
-  // the second save, restore the prior file and check the close-time retry.
+  // the second save before dispatch and check the close-time retry.
   const dir=path.join(home,'ai','chats')
   const chatFile=path.join(dir,(await readdir(dir)).find(name=>name.endsWith('.json')))
   await chat.eval(`import('./protocol.js').then(async ({request}) => {
@@ -352,10 +353,14 @@ try {
     const {services}=(await import('https://modules.invalid/sdk/workspace.js')).contextFor()
     const call=services.call
     services.call=async(...args)=>{
+      if(args[2]==='put'&&window.rejectNextSave){
+        services.call=call
+        throw Object.assign(Error('保存尚未派发'),{code:'notDispatched',detail:'保存尚未派发'})
+      }
       const result=await call(...args)
       if(args[2]!=='put')return result
       if(window.releaseSave)throw Error('overlapping saves for one chat')
-      await new Promise(resolve=>{window.releaseSave=()=>{services.call=call;resolve()}})
+      await new Promise(resolve=>{window.releaseSave=()=>{window.rejectNextSave=true;resolve()}})
       return result
     }
     for(const title of ['earlier','latest']){
@@ -367,15 +372,35 @@ try {
   await wait('first write receipt held','!!window.releaseSave')
   const saved=JSON.parse(await readFile(chatFile,'utf8'))
   assert.equal(saved.title,'earlier')
-  // Keep the original bytes, including the host revision. The second write
-  // must fail if its predecessor disappears, then succeed on close after restore.
-  await rename(chatFile,chatFile+'.held')
   await chat.eval('window.releaseSave();true')
-  await wait('missing revision blocked write','document.querySelector(".toast")?.textContent.includes("更改或删除")')
-  await rename(chatFile+'.held',chatFile)
+  await wait('second save not dispatched',`!${field('check-save')}.hidden && ${field('check-save')}.textContent==='核对保存'`)
+  assert.equal(JSON.parse(await readFile(chatFile,'utf8')).title,'earlier')
   await close()
   assert.equal(JSON.parse(await readFile(chatFile,'utf8')).title,'latest')
   console.log('PASS stop acknowledgement failure and serialized save retry on close')
+
+  // A revision conflict is different. Even restoring the previous file
+  // cannot authorize an automatic overwrite of that conversation.
+  await start(9372)
+  if (!await chat.eval(`!!${controls('search')}`)) await click('sidebar-toggle')
+  await wait('latest saved rename',`${visible('chat-item')}[0]?.textContent.includes('latest')`)
+  await chat.eval(`${visible('chat-item')}[0].click();true`)
+  await wait('latest reopened',`${users}[0]?.includes(${JSON.stringify(first)})`)
+  const original=await readFile(chatFile)
+  await rename(chatFile,chatFile+'.held')
+  await click('rename')
+  await chat.eval('document.querySelector("#action input").value="conflict";true')
+  await click('confirm-rename')
+  await wait('missing revision blocked write',`!${field('check-save')}.hidden && ${field('check-save')}.textContent==='处理冲突'`)
+  await rename(chatFile+'.held',chatFile)
+  assert.equal(await app.main.eval('window.rmtRequestClose()'),false)
+  await app.main.wait('!!document.querySelector("#action[open] [data-role=exit]")')
+  assert.deepEqual(await readFile(chatFile),original)
+  await app.main.eval('document.querySelector("#action[open] [data-role=exit]").click();true').catch(()=>{})
+  assert.equal((await app.close(false))?.code,0)
+  app=undefined
+  assert.deepEqual(await readFile(chatFile),original)
+  console.log('PASS unresolved revision conflict vetoes automatic exit and never overwrites restored bytes')
   await checkStorage()
   if (serverError) throw serverError
   assert.equal(completions, requests.length)

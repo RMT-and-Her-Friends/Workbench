@@ -30,22 +30,22 @@ test('a plugin-only release does not advance the full archive identity',()=>{
   assert.throws(()=>compareRelease(both,recorded,{only:'missing'}),/未登记/)
 })
 
-test('compiled migration rules are host inputs and change the host identity independently',()=>{
+test('frozen migration data is independent of current plugin files and definitions',()=>{
   const inventory=sourceInventory()
   const {entries}=inventory.get(host),before=fingerprint(entries)
-  const file='packs/host-inputs.json'
-  const rules=JSON.parse(readFileSync(new URL('../'+file,import.meta.url)))
-  const paths=Object.values(rules).flatMap(group=>Object.values(group))
-  for(const path of ['packs/chat/legacy-storage.json','packs/macro/legacy-storage.json','packs/macro-service/legacy-capabilities.json'])
-    assert.ok(paths.includes(path),path)
+  const paths=['workspace-storage','metadata-requirements','default-trees','profile-entries'].map(name=>'migrations/'+name+'.json')
+  assert.ok(![...entries.keys()].some(path=>/^packs\/(chat|macro|ai-service|macro-service)\//.test(path)))
+  assert.ok(inventory.get('rmt-macro-service').entries.has('packs/macro-service/saved-definitions.json'))
+  const rules=JSON.parse(readFileSync(new URL('../migrations/workspace-storage.json',import.meta.url)))
+  assert.deepEqual(rules['rmt-chat'].prefixes,['ai.drafts.v1.'])
+  assert.ok(rules['rmt-macro'].keys.includes('sidebar.macroActions'))
   const prior={...baseline[host],sha256:before}
   function assertChanged(changed){
     const next={...prior,sha256:fingerprint(changed)}
     assert.notEqual(next.sha256,before)
     assert.throws(()=>compareRelease(new Map([[host,next]]),{[host]:prior}),/rmt-workbench/)
   }
-  assertChanged(new Map(entries).set('packs/test/legacy-storage.json','{}'))
-  for(const path of [file,...paths]){
+  for(const path of paths){
     assert.ok(entries.has(path),path)
     assertChanged(new Map(entries).set(path,'{}'))
     const removed=new Map(entries)
@@ -53,4 +53,15 @@ test('compiled migration rules are host inputs and change the host identity inde
     assertChanged(removed)
     for(const [name,pkg] of inventory)if(name!==host)assert.ok(!pkg.entries.has(path),name+' '+path)
   }
+})
+
+test('native tool extension declarations are required inputs of the provider only',()=>{
+  const inventory=sourceInventory()
+  const source='packs/basic/workbench.json'
+  assert.ok(inventory.get('rmt-basic').entries.has(source))
+  for(const name of ['rmt-workbench','rmt-ai-service','rmt-macro-service']){
+    assert.ok(!inventory.get(name).entries.has(source),name)
+  }
+  assert.ok(inventory.get('rmt-macro-service').entries.has('packs/macro-service/saved-definitions.json'))
+  assert.ok(!inventory.get('rmt-workbench').entries.has('packs/macro-service/saved-definitions.json'))
 })

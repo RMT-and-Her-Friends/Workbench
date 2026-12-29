@@ -64,7 +64,7 @@ pub(crate) fn serve(
     let registry = extensions.tools.clone();
     ui.lock().unwrap().modules = Arc::downgrade(&directory);
     let (log_tx, log_rx) = std::sync::mpsc::sync_channel::<Request>(8);
-    // Keep archive validation, staging and rollback off the live macro/approval loop.
+    // Keep archive validation, staging and rollback off the live task and approval loop.
     let (update_tx, update_rx) = std::sync::mpsc::sync_channel::<Request>(4);
     // An idle or hidden WebView may not drive another window event. Wake the
     // event loop explicitly when an independent interface misses its deadline.
@@ -226,7 +226,7 @@ pub(crate) fn serve(
             }
             "updates.restart" => {
                 if views.busy() {
-                    Err("仍有任务、录制或对话进行中，请结束后再重启。".into())
+                    Err("仍有任务或服务正在运行，请结束相关操作后再重启。".into())
                 } else {
                     match crate::updates::restart(&restart, &request.epoch, params) {
                         Ok(()) => {

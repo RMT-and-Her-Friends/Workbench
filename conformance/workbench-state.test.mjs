@@ -284,8 +284,8 @@ test('legacy workspace drafts and layout migrate once and keep newer writes',()=
   const macro='workbench.plugin.9:rmt-macro.storage.'+sidebar
   const db={[draft]:'old',[sidebar]:'true',[macro]:'"new"',unrelated:'local',
     getItem(key){return this[key]??null},setItem(key,value){this[key]=value}}
-  const migrate=name=>migrateWorkspaceStorage(db,'rmt-'+name,JSON.parse(readFileSync(
-    new URL('../packs/'+name+'/legacy-storage.json',import.meta.url),'utf8')))
+  const rules=JSON.parse(readFileSync(new URL('../migrations/workspace-storage.json',import.meta.url),'utf8'))
+  const migrate=name=>migrateWorkspaceStorage(db,'rmt-'+name,rules['rmt-'+name])
   migrate('macro')
   assert.equal(db[chat],undefined)
   migrate('chat')

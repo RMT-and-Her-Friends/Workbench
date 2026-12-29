@@ -1,0 +1,13 @@
+# 旧版发行数据
+
+这里记录过去已发布的路径、来源凭据和元数据格式。构建将这些静态数据归入宿主版本。安装包没有登记或修改本表的接口。新插件直接使用自己的数据目录、命名空间和服务契约。
+
+| 文件 | 消费位置与限制 |
+|---|---|
+| [profile-entries.json](profile-entries.json) | [旧目录导入](../src/data_home.rs)仅在默认目录不存在且旧目录没有完成标志时执行。整批暂存后发布，保留原件，遇到链接或复制错误即停止 |
+| [default-trees.json](default-trees.json) | [安装器](../src/plugins/install.rs)用精确目录摘要识别 0.9.2 把默认包记为本地安装的历史副本。已有备份、内容变化或回执不符时，保留独立安装 |
+| [workspace-storage.json](workspace-storage.json) | [插件发现](../src/plugins.rs)核对安装回执、内容和存储权限后，才向工作区加载器提供旧键。只复制缺失项，旧值保留，完成后不重复导入 |
+| [metadata-requirements.json](metadata-requirements.json) | [环境检查](../src/platform/requirements.rs)按操作系统识别旧清单中表示工具元数据格式的要求。它们不进入公开宿主能力列表 |
+| [tool-metadata.json](tool-metadata.json) | [工具元数据导入](../src/plugins/tool_metadata.rs)把旧声明映射为命名空间数据，只允许缩小调用范围。服务各自解释内容 |
+
+历史记录不能授予工具调用权、恢复旧进程输入或更改用户的启用选择。安装回执和工具授权账本各自验证，旧副本的哈希相等不代表用户已批准当前调用。

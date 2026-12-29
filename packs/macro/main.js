@@ -1,3 +1,4 @@
+import {actionCatalog} from './action-catalog.js'
 import * as keymap from './shortcuts.js'
 import {trustPanel} from './security.js'
 import {listen,features,discoverFeatures} from './bridge.js'
@@ -634,7 +635,7 @@ function actions(){
   triggerButtons()
   saveState()
 }
-let catalogReady=false,pendingMigration=false,workspaceSignal
+let catalogReady=false,workspaceSignal
 function readyForStartup(){
   role('macro-check-tools').disabled=!library||!catalogReady
   role('home-example').disabled=!library||!catalogReady
@@ -649,7 +650,6 @@ async function loadLibrary(){
     if(loaded.referenceVersion!==2)throw new Error('请升级工作台主程序后再编辑宏库。')
     const instances=await request('macro.instances')
     if(workspaceSignal.aborted)return
-    pendingMigration=!!loaded.pendingMigration
     if(loaded.accessWarning)notify(loaded.accessWarning)
     sharedIds=loaded.sharedIds??{}
     library=loaded.library
@@ -1712,20 +1712,29 @@ export function initMacros(config){
     runs.record(active).expanded=!log.hidden
     setState(status.dataset.state,status.title)
   }
-  runtimeEvents.addEventListener('catalog',({detail})=>{
-    catalogVersion++
-    migration.catalog({rules:detail.policyMigration??[],tools:[...detail.tools,...(detail.flows??[])],plugins:pluginsByName})
-    const macroSpec=spec=>scoped(spec,'macro')
-    setCatalog({...detail,targets:features.targets,tools:detail.tools.map(macroSpec),flows:detail.flows.map(macroSpec)})
+  runtimeEvents.addEventListener('catalog',async({detail:snapshot})=>{
+    const version=++catalogVersion
+    catalogReady=false
+    let bindings=[]
+    try{
+      if(features.catalog)bindings=await request('macro.catalog',{})
+    }catch(error){
+      if(version===catalogVersion&&!workspaceSignal.aborted)notify('无法核对工具定义。'+detail(error))
+    }
+    if(workspaceSignal.aborted||version!==catalogVersion)return
+    const detailCatalog={...snapshot,...actionCatalog(snapshot.tools,bindings)}
+    const source=snapshot.policyDomains?.find(d=>d.service==='macro'&&d.set==='automation')?.id
+    migration.catalog({source,rules:snapshot.policyMigration??[],tools:[...detailCatalog.tools,...detailCatalog.flows],plugins:pluginsByName})
+    const macroSpec=spec=>scoped(spec,source)
+    setCatalog({...detailCatalog,targets:features.targets,tools:detailCatalog.tools.map(macroSpec),flows:detailCatalog.flows.map(macroSpec)})
     globalFind.invalidate()
     edit.sidebar.catalog()
     if(library&&!running())render()
     catalogReady=true
-    if(features.refreshTrust&&library&&state.saved&&(pendingMigration||library.items.some(i=>enabled(i).length))){
+    if(features.refreshTrust&&library&&state.saved&&library.items.some(i=>enabled(i).length)){
       const revision=state.revision
       request('macro.refreshPermissions',{revision}).then(data=>{
         if(state.revision===revision){
-          pendingMigration=!!data.pendingMigration
           applyMonitoring(data.triggers)
         }
       }).catch(e=>{if(state.revision===revision&&state.saved)notify(detail(e))})

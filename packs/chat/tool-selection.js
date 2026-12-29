@@ -1,9 +1,9 @@
 // Group actions take a snapshot of the current catalog. A refresh must never
 // opt a chat into newly installed tools, skills or external services.
-export function presetGroups(items) {
+export function presetGroups(items,source) {
   const groups = new Map()
   for (const item of items) {
-    if (item.blocked || item.group === 'external' || item.group === 'skill' || item.policyScopes&&!item.policyScopes.includes('chat')) continue
+    if (item.blocked || item.group === 'external' || item.group === 'skill' || item.policyScopes&&!item.policyScopes.includes(source)) continue
     if (!groups.has(item.group)) groups.set(item.group,[])
     groups.get(item.group).push(item.name)
   }

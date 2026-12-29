@@ -1,17 +1,19 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "rmt-macro",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "displayName": "宏",
   "description": "编辑、调试和运行宏，管理宏库与自动触发。",
   "extensions": {
     "local.rmt.workbench": {
       "requires": {
-        "host": ">=0.10.0, <1.0.0",
+        "host": ">=1.0.0, <2.0.0",
         "platform": {
           "optionalDesktop": ["input.recording","window.automation","screen.capture","file.dialog"]
         },
         "capabilities": [
+          "tools.callerPolicy.v1",
+          "mcp.metadata.v1",
           "platform.requirements.v1",
           "tasks.v1",
           "tasks.interruptions.v1",
@@ -64,6 +66,7 @@
           "action-compose.js",
           "action-library.js",
           "features.js",
+          "action-catalog.js",
           "action-links.js",
           "action.js",
           "array-rows.js",

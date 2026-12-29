@@ -161,6 +161,6 @@ export function create(kind,name,title){
     {api:1,permissions:['tasks.summary'],views:['titlebar'],uses:{'tasks.navigation':1}}
   const doc={$schema:'https://agent-plugins.org/schemas/1.1.0/plugin.schema.json',
     name,displayName:title,version:'1.0.0',
-    extensions:{'local.rmt.workbench':{requires:{host:'>=0.9.7, <1.0.0',capabilities},frontend}}}
+    extensions:{'local.rmt.workbench':{requires:{host:'>=1.0.0, <2.0.0',capabilities},frontend}}}
   return {'plugin.json':JSON.stringify(doc,null,2)+'\n',...{counter,note,tasks,blank}[kind]}
 }

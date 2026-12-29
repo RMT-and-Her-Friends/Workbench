@@ -280,7 +280,14 @@ fn decide(approval: &Approval, params: &Value) -> Result<Value, String> {
     if !matches!(decision, "once" | "chat" | "deny") {
         return Err("无效的运行授权。".into());
     }
-    approval.decide(params["ticket"].as_str().unwrap_or_default(), decision)?;
+    approval.decide(
+        params["ticket"].as_str().unwrap_or_default(),
+        if decision == "chat" {
+            "session"
+        } else {
+            decision
+        },
+    )?;
     Ok(Value::Null)
 }
 
@@ -408,12 +415,14 @@ impl Manager {
         let mut status = library::status(root, params)?;
         if let Some(value) = status.get_mut("value") {
             value["triggers"] = self.triggers.status();
-            value["pendingMigration"] = json!(self.access.pending());
         }
         Ok(status)
     }
-    pub(crate) fn new(stops: Stops) -> Self {
-        let mut manager = Self::default();
+    pub(crate) fn new(stops: Stops, stamp: String) -> Self {
+        let mut manager = Self {
+            access: access::Ledger::for_provider(stamp),
+            ..Self::default()
+        };
         stops.bind("", &manager.runs.tasks);
         manager.triggers.stops = stops;
         manager
@@ -804,19 +813,14 @@ impl Manager {
                     data
                 };
                 let lib = self.book.current().ok_or(CONFLICT)?;
-                if let Err(error) = self.access.reconcile_with_tools(
-                    root,
-                    lib,
-                    method,
-                    params,
-                    previous.as_deref(),
-                    &entries,
-                ) {
+                if let Err(error) =
+                    self.access
+                        .reconcile(root, lib, method, params, previous.as_deref())
+                {
                     // The library write already succeeded. Never let a ledger
                     // failure trigger a replay of an import or a restore.
                     data["accessWarning"] = json!(error);
                 }
-                data["pendingMigration"] = json!(self.access.pending());
                 self.schedule(&entries, triggers::bindings(lib)?);
                 if first {
                     self.triggers.startup_revision = data["revision"].as_str().map(str::to_owned);

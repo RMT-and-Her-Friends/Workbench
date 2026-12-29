@@ -7,6 +7,7 @@ import {once} from 'node:events'
 import {copyFileSync,renameSync,readFileSync,writeFileSync,mkdirSync,mkdtempSync,rmSync,readdirSync,existsSync,statSync} from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import {upgradeRange} from '../tools/release-variants.mjs'
 assert.match(process.env.RMT_ARCHITECTURE_DESKTOP||'',/^RmtArchitecture-/)
 const base=mkdtempSync(path.join(os.tmpdir(),'rmt-upgrade-recovery-'))
 const home=path.join(base,'profile')
@@ -37,7 +38,7 @@ const {until,Cdp,waitTarget,getTargets,sleep,setValue}=await import('./windows.m
 const port=9523
 const env={...process.env,RMT_WORKBENCH_HOME:home,
   WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--remote-debugging-port='+port+' --mute-audio'}
-for(const name of Object.keys(env))if(/^(RMT_AI_|WEBVIEW2_USER_DATA_FOLDER$)/i.test(name))delete env[name]
+for(const name of Object.keys(env))if(/^(RMT_AI_|RMT_SERVICE_INPUT_|RMT_INPUT_|WEBVIEW2_USER_DATA_FOLDER$)/i.test(name))delete env[name]
 function run(exe,args=[],extra={},cwd=path.dirname(exe)){
   const child=spawn(exe,args,{cwd,env:{...env,...extra},stdio:['ignore','pipe','pipe'],windowsHide:true})
   child.stdout.resume()
@@ -140,7 +141,7 @@ try{
     copyFileSync(candidate.zip,path.join(job,'package.zip'))
     const payload=JSON.stringify({schema:1,test:true,channel:'beta',scope:'workbench',platform:'windows-x64',items:[{
       kind:'workbench',name:'rmt-workbench',version:candidate.version,displayName:'RMT',origin:'official',
-      requires:{host:'>=0.9.7, <1.0.0'},path:'workbench/fixture.zip',notes:'',size:statSync(candidate.zip).size,sha256:digest(candidate.zip)
+      requires:{host:upgradeRange(candidate.version)},path:'workbench/fixture.zip',notes:'',size:statSync(candidate.zip).size,sha256:digest(candidate.zip)
     }]})
     put(path.join(job,'index.json'),{payload,signature:sign(null,Buffer.from('RMTINDEX1\n'+payload),privateKey).toString('base64')})
     return job

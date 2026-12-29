@@ -299,7 +299,10 @@ export async function verifyPack(pack) {
     send('notifications/initialized')
     const {tools} = await request('tools/list',{})
     assert.deepEqual(tools.map(t=>t.name).sort(), [...names].sort())
-    const macro = manifest.extensions?.['local.rmt.workbench']
+    const settings = manifest.extensions?.['local.rmt.workbench']
+    const macro = {tools:settings?.toolMetadata?.['local.rmt.actions.v1'],flows:settings?.toolMetadata?.['local.rmt.flows.v1']}
+    const saved=JSON.parse(readFileSync(new URL('../packs/macro-service/saved-definitions.json',import.meta.url),'utf8'))
+    for(const id of Object.keys(macro.flows??{}))assert.deepEqual(settings.toolAudiences[id],['automation','recording'])
     verifyManifest(pack,macro)
     const bundled=JSON.parse(readFileSync(new URL('../packs/bundled.json',import.meta.url),'utf8'))
     const policy=bundled.find(p=>p.name===name)
@@ -310,8 +313,8 @@ export async function verifyPack(pack) {
       const {readOnlyHint,destructiveHint,openWorldHint}=tool.annotations
       for(const flag of [readOnlyHint,destructiveHint,openWorldHint])assert.equal(typeof flag,'boolean',tool.name)
       const rule=policy.tools?.[tool.name]
-      verifySavedMacro(pack,tool,rule?.savedMacro)
-      if(rule?.auto||rule?.sendPreview)assert.deepEqual([readOnlyHint,destructiveHint,openWorldHint],[true,false,false],tool.name)
+      verifySavedMacro(pack,tool,saved[pack+'/'+tool.name])
+      if(rule?.auto||['view_image','capture_window','read_clipboard','list_processes','read_text','find_text','list_controls','find_control','read_control'].includes(tool.name))assert.deepEqual([readOnlyHint,destructiveHint,openWorldHint],[true,false,false],tool.name)
       assert.equal(openWorldHint,['run_command','run_program','http_request'].includes(tool.name),tool.name)
       assert.equal(destructiveHint,!readOnlyHint&&!['write_file','create_directory','copy_path'].includes(tool.name),tool.name)
       assert.equal(tool.inputSchema.type,'object')
@@ -324,7 +327,7 @@ export async function verifyPack(pack) {
         assert.equal(tool.annotations.openWorldHint,true)
       }
       if(pack==='interaction'){
-        assert.equal(macro.tools[pack+'/'+tool.name].macroOnly,true)
+        assert.deepEqual(settings.toolAudiences[pack+'/'+tool.name],['automation','recording','monitor'])
         assert.equal(tool.annotations.readOnlyHint,false)
       }
       if(pack==='terminal'&&['close_process','process_exists','list_processes'].includes(tool.name)){
@@ -368,7 +371,7 @@ export async function verifyPack(pack) {
       if (pack==='uia') {
         const readOnly = ['list_windows','list_controls','find_control','read_control'].includes(tool.name)
         assert.equal(tool.annotations.readOnlyHint,readOnly)
-        const hint = manifest.extensions['local.rmt.workbench'].tools['uia/'+tool.name]
+        const hint = macro.tools['uia/'+tool.name]
         if (tool.name==='list_windows') {
           assert.equal(hint,undefined)
           continue

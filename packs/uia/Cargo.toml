@@ -1,10 +1,11 @@
 [package]
 name = "rmt-uia"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.92"
 license.workspace = true
 publish = false
+metadata.workbench.extension = true
 
 [target.'cfg(windows)'.dependencies]
 rmt-mcp-server = { path = "../server", version = "0.1.0" }

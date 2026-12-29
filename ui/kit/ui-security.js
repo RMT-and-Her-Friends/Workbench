@@ -1,7 +1,7 @@
 import {h} from '../../sdk/platform/dom.js'
 import {runtimeEvents} from './ui-platform.js'
 import {find,detail} from './ui-controls.js'
-import {policyPanel} from './ui-tools.js'
+import {policyPanel,pendingPolicies} from './ui-tools.js'
 import {titles,help} from './ui-source-policy.js'
 
 function button(name,label,fn){
@@ -63,18 +63,25 @@ export function security(panel){
         focus=null
       }
     }
-    for(const [key,label] of Object.entries({...panel&&{library:panel.title},plugins:'插件信任',...titles,global:'全局禁止'})){
-      const b=button('security-'+key,label,()=>{
-        if(busy)return
-        selected=key
-        search.value=''
-        body.replaceChildren()
-        render().catch(fail)
-      })
-      b.dataset.tab=key
-      tabs.append(b)
+    const refresh=()=>{
+      if(busy)return
+      const choices={...panel&&{library:panel.title},plugins:'插件信任',...titles,global:'全局禁止'}
+      if(pendingPolicies.length)choices.legacy='旧授权 · '+pendingPolicies.length
+      if(!Object.hasOwn(choices,selected))selected='plugins'
+      tabs.replaceChildren()
+      for(const [key,label] of Object.entries(choices)){
+        const b=button('security-'+key,label,()=>{
+          if(busy)return
+          selected=key
+          search.value=''
+          body.replaceChildren()
+          render().catch(fail)
+        })
+        b.dataset.tab=key
+        tabs.append(b)
+      }
+      render().catch(fail)
     }
-    const refresh=()=>{if(!busy)render().catch(fail)}
     runtimeEvents.addEventListener('catalog',refresh)
     d.onclose=()=>{runtimeEvents.removeEventListener('catalog',refresh);d.remove()}
     document.body.append(d)

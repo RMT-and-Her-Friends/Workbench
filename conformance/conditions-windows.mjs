@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import {getTargets,launch,replaceTestFrame,setValue,sleep} from './windows.mjs'
+import {policySource,getTargets,launch,replaceTestFrame,setValue,sleep} from './windows.mjs'
 
 const port=9387
 const temp=await mkdtemp(path.join(os.tmpdir(),'rmt-conditions-'))
@@ -41,7 +41,7 @@ async function prepare(){
   await writeFile(template,hit,'base64')
   await display(miss)
   await click(role('tool-manage'))
-  await fill(role('policy-source'),'macro','change')
+  await fill(role('policy-source'),await policySource(app.main),'change')
   const policy=role('tool-policy')+'[data-tool="find_image"]'
   await fill(policy,'approve','change')
   await wait('!'+el(role('tool-refresh'))+'.disabled && '+el(policy)+'.value==="approve"')

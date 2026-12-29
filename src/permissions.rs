@@ -1,10 +1,10 @@
 //! The registry chooses the caller. A policy change only names the setting to edit.
-use crate::tool_grants::{DOMAINS, Domain};
+use crate::tool_grants::{DOMAINS, Domain, Source, Sources};
 use rmt_workbench::storage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -14,13 +14,13 @@ const BAD_CHANGE: &str = "授权策略无效。";
 const CHANGED: &str = "旧授权已变化，请刷新后重新确认。";
 const LIMIT: usize = 1024 * 1024;
 
-#[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Target {
     Global,
     Legacy,
     #[serde(untagged)]
-    Domain(Domain),
+    Domain(Source),
 }
 
 #[derive(Deserialize)]
@@ -32,10 +32,20 @@ pub struct Change {
     pub definition: Option<String>,
     pub mode: String,
     pub source: Target,
-    pub keep: Option<Vec<Domain>>,
+    pub keep: Option<Vec<Source>>,
 }
 
 impl Change {
+    pub fn eligible(&self, sources: &Sources, tool: Option<&Value>) -> bool {
+        match &self.source {
+            Target::Global => self.keep.is_none(),
+            Target::Legacy => self
+                .keep
+                .as_ref()
+                .is_some_and(|keep| keep.iter().all(|source| sources.permits(source, tool))),
+            Target::Domain(source) => self.keep.is_none() && sources.permits(source, tool),
+        }
+    }
     // A removed plugin or obsolete definition may only lose its old grant.
     pub fn discarding(&self) -> bool {
         self.source == Target::Legacy && self.keep.as_deref() == Some(&[])
@@ -73,8 +83,11 @@ struct Policy {
     deny: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pending: Option<Mode>,
-    // Explicit inheritance must also win over a later migration decision.
-    modes: BTreeMap<Domain, Option<Mode>>,
+    // Old files have no caller evidence. An unanswered old exception, or
+    // an old source-specific decision, always falls back to a strict prompt.
+    restricted: BTreeSet<Domain>,
+    unresolved: BTreeSet<Domain>,
+    modes: BTreeMap<Source, Option<Mode>>,
 }
 
 impl Policy {
@@ -82,11 +95,12 @@ impl Policy {
         let mut policy = Self::default();
         match mode {
             Mode::Deny => policy.deny = true,
-            // An explicit "auto" exception can bypass an otherwise mandatory
-            // prompt. Plain first-run defaults do not represent an old grant.
-            Mode::Auto if default == Some(Mode::Prompt) => policy.pending = Some(mode),
-            Mode::Approve | Mode::Writes => policy.pending = Some(mode),
-            Mode::Prompt | Mode::Auto => policy.modes = DOMAINS.map(|d| (d, Some(mode))).into(),
+            Mode::Auto if default.is_none() => (),
+            Mode::Prompt => policy.restricted.extend(DOMAINS),
+            Mode::Auto | Mode::Approve | Mode::Writes => {
+                policy.pending = Some(mode);
+                policy.unresolved.extend(DOMAINS);
+            }
         }
         policy
     }
@@ -94,63 +108,68 @@ impl Policy {
     fn valid(&self, tool: bool) -> bool {
         (matches!(self.pending, None | Some(Mode::Approve | Mode::Writes))
             || (tool && self.pending == Some(Mode::Auto)))
+            && self.pending.is_some() != self.unresolved.is_empty()
+            && self.restricted.is_disjoint(&self.unresolved)
             && self
                 .modes
                 .values()
                 .all(|m| *m != Some(Mode::Deny) && (tool || m.is_some()))
     }
 
-    fn setting(&self, domain: Domain, current: bool) -> Option<Mode> {
-        let mode = self
-            .modes
-            .get(&domain)
-            .copied()
-            .unwrap_or_else(|| self.pending.map(|_| Mode::Prompt));
-        mode.map(|m| if current { m } else { Mode::Prompt })
+    fn setting(&self, source: &Source, current: bool) -> Option<Mode> {
+        if let Some(mode) = self.modes.get(source) {
+            return mode.map(|m| if current { m } else { Mode::Prompt });
+        }
+        (self.restricted.contains(&source.domain)
+            || self.unresolved.contains(&source.domain)
+            || self
+                .modes
+                .iter()
+                .any(|(other, m)| m.is_some() && other.same_caller(source)))
+        .then_some(Mode::Prompt)
     }
 
     fn invalidate(&mut self) {
-        for domain in DOMAINS {
-            if self.setting(domain, false).is_some() {
-                self.modes.insert(domain, Some(Mode::Prompt));
-            }
+        self.restricted.append(&mut self.unresolved);
+        for mode in self.modes.values_mut().flatten() {
+            *mode = Mode::Prompt;
         }
         self.pending = None;
     }
 
-    fn edit(&mut self, change: &Change) -> Result<Vec<Domain>, String> {
+    fn set(&mut self, source: &Source, mode: Option<Mode>) {
+        self.modes.retain(|other, _| !other.same_caller(source));
+        self.modes.insert(source.clone(), mode);
+    }
+
+    fn edit(&mut self, change: &Change) -> Result<(), String> {
         if change.source != Target::Legacy && change.keep.is_some() {
             return Err(BAD_CHANGE.into());
         }
-        match change.source {
+        match &change.source {
             Target::Global => {
                 self.deny = match change.mode.as_str() {
                     "deny" => true,
                     "inherit" => false,
                     _ => return Err(BAD_CHANGE.into()),
                 };
-                Ok(DOMAINS.to_vec())
             }
             Target::Legacy => {
                 let mode = self.pending.take().ok_or(CHANGED)?;
                 if json!(mode) != change.mode {
                     return Err(CHANGED.into());
                 }
-                let keep = change.keep.as_ref().ok_or(BAD_CHANGE)?;
-                let mut changed = vec![];
-                for domain in DOMAINS {
-                    self.modes.entry(domain).or_insert_with(|| {
-                        changed.push(domain);
-                        Some(if keep.contains(&domain) {
-                            mode
-                        } else {
-                            Mode::Prompt
-                        })
-                    });
+                for source in change.keep.as_ref().ok_or(BAD_CHANGE)? {
+                    // Never override a decision made after import, including
+                    // explicit inheritance and strict prompts in a v2 file.
+                    if self.unresolved.contains(&source.domain) && !self.modes.contains_key(source)
+                    {
+                        self.set(source, Some(mode));
+                    }
                 }
-                Ok(changed)
+                self.restricted.append(&mut self.unresolved);
             }
-            Target::Domain(domain) => {
+            Target::Domain(source) => {
                 let mode = match change.mode.as_str() {
                     "inherit" if change.tool.is_some() => None,
                     "auto" => Some(Mode::Auto),
@@ -159,10 +178,10 @@ impl Policy {
                     "approve" => Some(Mode::Approve),
                     _ => return Err(BAD_CHANGE.into()),
                 };
-                self.modes.insert(domain, mode);
-                Ok(vec![domain])
+                self.set(source, mode);
             }
         }
+        Ok(())
     }
 }
 
@@ -189,12 +208,16 @@ struct File {
 
 impl File {
     fn parse(bytes: &[u8]) -> Option<(Self, bool)> {
-        if let Ok(file) = serde_json::from_slice::<Self>(bytes) {
-            return (file.version == 2
-                && file.plugins.values().all(|r| {
-                    r.default.valid(false) && r.tools.values().all(|t| t.policy.valid(true))
-                }))
+        if let Ok(file) = serde_json::from_slice::<Self>(bytes)
+            && file.version == 3
+        {
+            return (file.plugins.values().all(|r| {
+                r.default.valid(false) && r.tools.values().all(|t| t.policy.valid(true))
+            }))
             .then_some((file, false));
+        }
+        if let Ok(old) = serde_json::from_slice::<v2::File>(bytes) {
+            return old.import().map(|file| (file, true));
         }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -238,11 +261,119 @@ impl File {
             .collect();
         Some((
             Self {
-                version: 2,
+                version: 3,
                 plugins,
             },
             true,
         ))
+    }
+}
+
+// Read-only importer for the last unbound authorization format. No v2
+// source identifier is valid in a live policy change or a v3 file.
+mod v2 {
+    use super::{BTreeMap, DOMAINS, Deserialize, Domain, Mode, Override, Rules};
+    #[derive(Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+    #[serde(rename_all = "lowercase")]
+    enum Key {
+        Chat,
+        Macro,
+        Recording,
+        View,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Policy {
+        deny: bool,
+        pending: Option<Mode>,
+        modes: BTreeMap<Key, Option<Mode>>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Entry {
+        definition: String,
+        policy: Policy,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Plugin {
+        stamp: String,
+        default: Policy,
+        tools: BTreeMap<String, Entry>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct File {
+        version: u32,
+        plugins: BTreeMap<String, Plugin>,
+    }
+    impl Policy {
+        fn import(self, tool: bool) -> Option<super::Policy> {
+            if !matches!(self.pending, None | Some(Mode::Approve | Mode::Writes))
+                && !(tool && self.pending == Some(Mode::Auto))
+            {
+                return None;
+            }
+            let mut result = super::Policy {
+                deny: self.deny,
+                ..Default::default()
+            };
+            if self.pending.is_some() {
+                result.unresolved.extend(DOMAINS);
+            }
+            for (key, mode) in self.modes {
+                let domain = match key {
+                    Key::Chat => Domain::Interactive,
+                    Key::Macro => Domain::Automation,
+                    Key::Recording => Domain::Recording,
+                    Key::View => Domain::View,
+                };
+                result.unresolved.remove(&domain);
+                match mode {
+                    None if tool => (),
+                    None | Some(Mode::Deny) => return None,
+                    Some(_) => {
+                        result.restricted.insert(domain);
+                    }
+                }
+            }
+            if !result.unresolved.is_empty() {
+                result.pending = self.pending;
+            }
+            Some(result)
+        }
+    }
+    impl File {
+        pub(super) fn import(self) -> Option<super::File> {
+            if self.version != 2 {
+                return None;
+            }
+            let mut plugins = BTreeMap::new();
+            for (name, r) in self.plugins {
+                let mut tools = BTreeMap::new();
+                for (key, item) in r.tools {
+                    tools.insert(
+                        key,
+                        Override {
+                            definition: item.definition,
+                            policy: item.policy.import(true)?,
+                        },
+                    );
+                }
+                plugins.insert(
+                    name,
+                    Rules {
+                        stamp: r.stamp,
+                        default: r.default.import(false)?,
+                        tools,
+                    },
+                );
+            }
+            Some(super::File {
+                version: 3,
+                plugins,
+            })
+        }
     }
 }
 
@@ -252,7 +383,7 @@ pub struct Book {
     legacy: bool,
     file: File,
     revision: u64,
-    changed: BTreeMap<(Domain, String, String), u64>,
+    changed: BTreeMap<(Option<Source>, String, String), u64>,
     invalid: bool,
 }
 
@@ -271,6 +402,7 @@ impl Access {
         spec["blocked"] = json!(self.blocked);
         spec["approval"] = json!(self.ask);
         spec["strict"] = json!(self.strict);
+        spec["legacyApproval"] = json!(self.legacy);
     }
 }
 
@@ -289,7 +421,7 @@ impl Book {
         let path = root.join("plugins.permissions.json");
         // Only a genuinely absent file gets first-run defaults.
         let empty = || File {
-            version: 2,
+            version: 3,
             plugins: BTreeMap::new(),
         };
         let saved = Self::read(&path);
@@ -331,43 +463,39 @@ impl Book {
         rows
     }
 
-    pub fn plugin_policy(&self, name: &str, stamp: &str) -> Value {
-        let mut view = json!({});
+    pub fn plugin_policy(&self, sources: &Sources, name: &str, stamp: &str) -> Value {
         let rules = self.file.plugins.get(name);
         let blocked = self.invalid || rules.is_some_and(|r| r.default.deny);
-        view["globalDeny"] = json!(blocked);
-        for domain in DOMAINS {
+        let mut view = json!({"globalDeny":blocked});
+        for source in sources.iter() {
             let mode = rules
-                .and_then(|r| r.default.setting(domain, r.stamp == stamp))
+                .and_then(|r| r.default.setting(source, r.stamp == stamp))
                 .unwrap_or(Mode::Auto);
-            view["policies"][domain.name()] = json!({"policy":mode,"blocked":blocked});
-            if domain == Domain::Interactive {
-                view["policy"] = if blocked { json!("deny") } else { json!(mode) };
-            }
+            view["policies"][source.id()] = json!({"policy":mode,"blocked":blocked});
         }
         view
     }
 
-    pub fn decorate(&self, plugin: &str, stamp: &str, spec: &mut Value) {
+    pub fn decorate(&self, sources: &Sources, plugin: &str, stamp: &str, spec: &mut Value) {
         let tool = self
             .file
             .plugins
             .get(plugin)
             .and_then(|r| r.tools.get(spec["policyKey"].as_str()?));
         spec["globalDeny"] = json!(tool.is_some_and(|t| t.policy.deny));
-        for domain in DOMAINS {
-            let access = self.access(domain, plugin, stamp, spec);
-            access.decorate(&mut spec["policies"][domain.name()]);
-            if domain == Domain::Interactive {
-                access.decorate(spec);
+        let mut scopes = vec![];
+        for source in sources.iter() {
+            if !sources.permits(source, Some(spec)) {
+                continue;
             }
-            if domain == Domain::Automation {
-                spec["legacyApproval"] = json!(access.legacy);
-            }
+            let access = self.access(source, plugin, stamp, spec);
+            access.decorate(&mut spec["policies"][source.id()]);
+            scopes.push(source);
         }
+        spec["policyScopes"] = json!(scopes);
     }
 
-    pub fn access(&self, domain: Domain, plugin: &str, stamp: &str, spec: &Value) -> Access {
+    pub fn access(&self, source: &Source, plugin: &str, stamp: &str, spec: &Value) -> Access {
         let key = spec["policyKey"].as_str().unwrap();
         let rules = self.file.plugins.get(plugin);
         let current = rules.is_some_and(|r| r.stamp == stamp);
@@ -376,9 +504,9 @@ impl Book {
         let blocked = self.invalid
             || rules.is_some_and(|r| r.default.deny)
             || tool.is_some_and(|t| t.policy.deny);
-        let mode = tool.and_then(|t| t.policy.setting(domain, exact));
+        let mode = tool.and_then(|t| t.policy.setting(source, exact));
         let default = rules
-            .and_then(|r| r.default.setting(domain, current))
+            .and_then(|r| r.default.setting(source, current))
             .unwrap_or(Mode::Auto);
         let ask = !blocked && mode.unwrap_or(default).asks(spec);
         let legacy = ask
@@ -386,18 +514,25 @@ impl Book {
             && if mode.is_some() {
                 exact
                     && tool.is_some_and(|t| {
-                        !t.policy.modes.contains_key(&domain)
+                        !t.policy.modes.contains_key(source)
+                            && t.policy.unresolved.contains(&source.domain)
                             && t.policy.pending.is_some_and(|m| !m.asks(spec))
                     })
             } else {
                 rules.is_some_and(|r| {
-                    !r.default.modes.contains_key(&domain)
+                    !r.default.modes.contains_key(source)
+                        && r.default.unresolved.contains(&source.domain)
                         && r.default.pending.is_some_and(|m| !m.asks(spec))
                 })
             };
-        let revision = ["", key]
+        let revision = [None, Some(source.clone())]
             .into_iter()
-            .filter_map(|k| self.changed.get(&(domain, plugin.into(), k.into())))
+            .flat_map(|scope| {
+                ["", key]
+                    .into_iter()
+                    .map(move |k| (scope.clone(), plugin.to_owned(), k.to_owned()))
+            })
+            .filter_map(|k| self.changed.get(&k))
             .copied()
             .max()
             .unwrap_or_default();
@@ -436,7 +571,7 @@ impl Book {
             }
             rules.stamp.clone_from(&change.stamp);
         }
-        let domains = if let (Some(key), Some(definition)) = (&change.tool, &change.definition) {
+        if let (Some(key), Some(definition)) = (&change.tool, &change.definition) {
             let item = rules.tools.entry(key.clone()).or_insert_with(|| Override {
                 definition: definition.clone(),
                 policy: Policy::default(),
@@ -463,7 +598,7 @@ impl Book {
             && let Some(original) = &self.saved
         {
             crate::upgrade::preserve(
-                &self.path.with_file_name("plugins.permissions.pre-v2.json"),
+                &self.path.with_file_name("plugins.permissions.pre-v3.json"),
                 original,
                 "工具授权",
             )?;
@@ -476,16 +611,14 @@ impl Book {
         self.legacy = false;
         self.file = next;
         self.revision += 1;
-        for domain in domains {
-            self.changed.insert(
-                (
-                    domain,
-                    change.plugin.clone(),
-                    change.tool.clone().unwrap_or_default(),
-                ),
-                self.revision,
-            );
-        }
+        let scope = match change.source {
+            Target::Domain(source) => Some(source),
+            Target::Global | Target::Legacy => None,
+        };
+        self.changed.insert(
+            (scope, change.plugin, change.tool.unwrap_or_default()),
+            self.revision,
+        );
         Ok(())
     }
 }
@@ -495,12 +628,19 @@ mod tests {
     use super::*;
     use std::fs;
 
+    fn source(domain: Domain) -> Source {
+        if domain == Domain::View {
+            Source::view()
+        } else {
+            Source::service(domain, "consumer", &"a".repeat(64))
+        }
+    }
     fn change(mode: &str, tool: bool) -> Change {
         Change {
             source: if mode == "deny" {
                 Target::Global
             } else {
-                Target::Domain(Domain::Interactive)
+                Target::Domain(source(Domain::Interactive))
             },
             keep: None,
             plugin: "demo".into(),
@@ -524,23 +664,50 @@ mod tests {
         let temp = workspace();
         let mut book = Book::open(&temp);
         let mut tool = spec();
-        assert!(book.access(Domain::Interactive, "demo", "v1", &tool).ask);
+        assert!(
+            book.access(&source(Domain::Interactive), "demo", "v1", &tool)
+                .ask
+        );
         tool["readOnly"] = json!(true);
-        assert!(book.access(Domain::Interactive, "demo", "v1", &tool).ask);
+        assert!(
+            book.access(&source(Domain::Interactive), "demo", "v1", &tool)
+                .ask
+        );
         tool["localOnly"] = json!(true);
-        assert!(!book.access(Domain::Interactive, "demo", "v1", &tool).ask);
+        assert!(
+            !book
+                .access(&source(Domain::Interactive), "demo", "v1", &tool)
+                .ask
+        );
         tool["group"] = json!("files");
-        tool["confirm"] = json!("chat");
-        assert!(book.access(Domain::Interactive, "demo", "v1", &tool).ask);
+        tool["confirm"] = json!("session");
+        assert!(
+            book.access(&source(Domain::Interactive), "demo", "v1", &tool)
+                .ask
+        );
         book.set(change("writes", false)).unwrap();
-        assert!(!book.access(Domain::Interactive, "demo", "v1", &tool).ask);
+        assert!(
+            !book
+                .access(&source(Domain::Interactive), "demo", "v1", &tool)
+                .ask
+        );
         tool["readOnly"] = json!(false);
-        assert!(book.access(Domain::Interactive, "demo", "v1", &tool).ask);
+        assert!(
+            book.access(&source(Domain::Interactive), "demo", "v1", &tool)
+                .ask
+        );
         book.set(change("prompt", false)).unwrap();
         tool["confirm"] = json!("none");
-        assert!(book.access(Domain::Interactive, "demo", "v1", &tool).ask);
+        assert!(
+            book.access(&source(Domain::Interactive), "demo", "v1", &tool)
+                .ask
+        );
         tool["confirm"] = json!("question");
-        assert!(!book.access(Domain::Interactive, "demo", "v1", &tool).ask);
+        assert!(
+            !book
+                .access(&source(Domain::Interactive), "demo", "v1", &tool)
+                .ask
+        );
         fs::remove_dir_all(temp).unwrap();
     }
 
@@ -550,16 +717,25 @@ mod tests {
         let mut book = Book::open(&temp);
         let mut tool = spec();
         book.set(change("approve", true)).unwrap();
-        let granted = book.access(Domain::Interactive, "demo", "v1", &tool);
+        let granted = book.access(&source(Domain::Interactive), "demo", "v1", &tool);
         assert!(!granted.ask && !granted.blocked);
-        assert!(book.access(Domain::Interactive, "demo", "v2", &tool).ask);
-        assert!(book.access(Domain::Interactive, "other", "v1", &tool).ask);
+        assert!(
+            book.access(&source(Domain::Interactive), "demo", "v2", &tool)
+                .ask
+        );
+        assert!(
+            book.access(&source(Domain::Interactive), "other", "v1", &tool)
+                .ask
+        );
         tool["definition"] = json!("changed");
-        assert!(book.access(Domain::Interactive, "demo", "v1", &tool).ask);
+        assert!(
+            book.access(&source(Domain::Interactive), "demo", "v1", &tool)
+                .ask
+        );
         tool["definition"] = json!("first");
         book.set(change("deny", false)).unwrap();
         assert!(
-            book.access(Domain::Interactive, "demo", "v1", &tool)
+            book.access(&source(Domain::Interactive), "demo", "v1", &tool)
                 .blocked
         );
         book.set(Change {
@@ -568,15 +744,18 @@ mod tests {
         })
         .unwrap();
         book.set(change("prompt", false)).unwrap();
-        let reactivated = book.access(Domain::Interactive, "demo", "v1", &tool);
+        let reactivated = book.access(&source(Domain::Interactive), "demo", "v1", &tool);
         assert!(reactivated.revision > granted.revision && !reactivated.ask);
         book.set(change("inherit", true)).unwrap();
-        assert!(book.access(Domain::Interactive, "demo", "v1", &tool).ask);
+        assert!(
+            book.access(&source(Domain::Interactive), "demo", "v1", &tool)
+                .ask
+        );
         book.set(change("approve", false)).unwrap();
         book.set(change("deny", true)).unwrap();
         assert!(
             Book::open(&temp)
-                .access(Domain::Interactive, "demo", "v1", &tool)
+                .access(&source(Domain::Interactive), "demo", "v1", &tool)
                 .blocked
         );
         assert!(book.set(change("inherit", false)).is_err());
@@ -587,7 +766,7 @@ mod tests {
     fn policy_upgrade_rechecks_input_and_resumes_only_from_the_same_backup() {
         let temp = workspace();
         let path = temp.join("plugins.permissions.json");
-        let backup = temp.join("plugins.permissions.pre-v2.json");
+        let backup = temp.join("plugins.permissions.pre-v3.json");
         let original = br#"{ "demo":{"stamp":"v1","default":"approve","tools":{}} }"#;
         fs::write(&path, original).unwrap();
         let mut book = Book::open(&temp);
@@ -607,7 +786,7 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), replaced);
         assert!(
             Book::open(&temp)
-                .access(Domain::Automation, "demo", "v1", &spec())
+                .access(&source(Domain::Automation), "demo", "v1", &spec())
                 .blocked
         );
         fs::remove_dir_all(temp).unwrap();
@@ -630,7 +809,7 @@ mod tests {
             let mut tool = spec();
             tool["policyKey"] = json!(key);
             tool["readOnly"] = json!(read);
-            book.access(domain, "demo", "v1", &tool)
+            book.access(&source(domain), "demo", "v1", &tool)
         };
         for domain in DOMAINS {
             assert!(access(&book, domain, "key", false).legacy);
@@ -648,19 +827,23 @@ mod tests {
             params["keep"] = keep;
             serde_json::from_value::<Change>(params).unwrap()
         };
-        let mut stale = choose(&rows[1], json!(["macro"]));
+        let mut stale = choose(&rows[1], json!([source(Domain::Automation)]));
         stale.definition = Some("changed".into());
         assert!(book.set(stale).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         book.set(change("prompt", true)).unwrap();
-        book.set(choose(&rows[0], json!(["recording"]))).unwrap();
+        book.set(choose(&rows[0], json!([source(Domain::Recording)])))
+            .unwrap();
         let mut book = Book::open(&temp);
         assert_eq!(book.migration(), rows[1..]);
         assert!(!access(&book, Domain::Recording, "other", true).ask);
         assert!(access(&book, Domain::Recording, "other", false).ask);
         assert!(access(&book, Domain::Automation, "other", true).ask);
-        book.set(choose(&rows[1], json!(["chat", "macro"])))
-            .unwrap();
+        book.set(choose(
+            &rows[1],
+            json!([source(Domain::Interactive), source(Domain::Automation)]),
+        ))
+        .unwrap();
         assert!(book.set(choose(&rows[1], json!(["view"]))).is_err());
         let book = Book::open(&temp);
         assert!(book.migration().is_empty());
@@ -693,7 +876,10 @@ mod tests {
         tool["readOnly"] = json!(true);
         tool["localOnly"] = json!(true);
         let mut book = Book::open(&temp);
-        assert!(book.access(Domain::Automation, "demo", "v1", &tool).legacy);
+        assert!(
+            book.access(&source(Domain::Automation), "demo", "v1", &tool)
+                .legacy
+        );
         assert_eq!(book.migration().len(), 1);
         let mut choice = book.migration().pop().unwrap();
         choice["source"] = json!("legacy");
@@ -704,9 +890,12 @@ mod tests {
         let book = Book::open(&temp);
         assert!(book.migration().is_empty());
         for domain in DOMAINS {
-            let access = book.access(domain, "demo", "v1", &tool);
+            let access = book.access(&source(domain), "demo", "v1", &tool);
             assert!(access.ask && !access.legacy);
-            assert!(book.access(domain, "disabled", "new", &tool).blocked);
+            assert!(
+                book.access(&source(domain), "disabled", "new", &tool)
+                    .blocked
+            );
         }
         fs::remove_dir_all(temp).unwrap();
     }
@@ -717,7 +906,7 @@ mod tests {
         let mut book = Book::open(&temp);
         book.set(change("approve", true)).unwrap();
         book.set(Change {
-            source: Target::Domain(Domain::Automation),
+            source: Target::Domain(source(Domain::Automation)),
             ..change("approve", true)
         })
         .unwrap();
@@ -729,19 +918,26 @@ mod tests {
         })
         .unwrap();
         let mut book = Book::open(&temp);
-        assert!(!book.access(Domain::Interactive, "demo", "v1", &tool).ask);
-        assert!(book.access(Domain::Automation, "demo", "v1", &tool).ask);
-        book.set(change("deny", false)).unwrap();
-        book.decorate("demo", "v1", &mut tool);
-        assert_eq!(tool["policies"]["chat"]["policy"], "approve");
-        assert_eq!(tool["policies"]["macro"]["policy"], "prompt");
         assert!(
-            tool["policies"]
-                .as_object()
-                .unwrap()
-                .values()
-                .all(|v| v["blocked"] == true)
+            !book
+                .access(&source(Domain::Interactive), "demo", "v1", &tool)
+                .ask
         );
+        assert!(
+            book.access(&source(Domain::Automation), "demo", "v1", &tool)
+                .ask
+        );
+        book.set(change("deny", false)).unwrap();
+        for domain in DOMAINS {
+            let access = book.access(&source(domain), "demo", "v1", &tool);
+            assert!(access.blocked);
+            if domain == Domain::Interactive {
+                assert_eq!(access.mode, Some(Mode::Approve))
+            }
+            if domain == Domain::Automation {
+                assert_eq!(access.mode, Some(Mode::Prompt))
+            }
+        }
         fs::remove_dir_all(temp).unwrap();
     }
 
@@ -749,17 +945,31 @@ mod tests {
     fn unscoped_writes_unknown_domains_and_invalid_v2_data_are_rejected() {
         let temp = workspace();
         let path = temp.join("plugins.permissions.json");
-        for source in [None, Some("monitor"), Some("unknown")] {
+        for source in [
+            None,
+            Some("chat"),
+            Some("macro"),
+            Some("recording"),
+            Some("automation"),
+            Some("interactive"),
+            Some("monitor"),
+            Some("unknown"),
+        ] {
             let mut data = json!({"plugin":"demo","stamp":"v1","mode":"approve"});
             if let Some(value) = source {
                 data["source"] = json!(value);
             }
+            assert!(serde_json::from_value::<Change>(data.clone()).is_err());
+            data["source"] = json!("legacy");
+            data["keep"] = json!([source]);
             assert!(serde_json::from_value::<Change>(data).is_err());
         }
         for data in [
             json!({"version":2,"plugins":{"demo":{"stamp":"v1","default":{
                 "deny":false,"modes":{"chat":"deny"}},"tools":{}}}}),
-            json!({"version":3,"plugins":{}}),
+            json!({"version":3,"plugins":{"demo":{"stamp":"v1","default":{
+                "deny":false,"modes":{"automation":"approve"},"restricted":[],"unresolved":[]},"tools":{}}}}),
+            json!({"version":4,"plugins":{}}),
         ] {
             let raw = data.to_string();
             fs::write(&path, &raw).unwrap();
@@ -767,6 +977,66 @@ mod tests {
             assert!(book.warning().is_some());
             assert!(book.set(change("approve", false)).is_err());
             assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        }
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn v2_import_never_authorizes_new_callers_or_weakens_existing_restrictions() {
+        let temp = workspace();
+        let path = temp.join("plugins.permissions.json");
+        let original=json!({"version":2,"plugins":{"demo":{
+            "stamp":"v1","default":{"deny":false,"modes":{"chat":"approve","macro":"prompt","view":"writes"}},
+            "tools":{"key":{"definition":"first","policy":{"deny":false,"modes":{"recording":"approve"}}},
+                     "off":{"definition":"first","policy":{"deny":true,"modes":{}}},
+                     "unanswered":{"definition":"first","policy":{"deny":false,"pending":"approve","modes":{"chat":"prompt"}}}}
+        }}}).to_string();
+        fs::write(&path, &original).unwrap();
+        let mut book = Book::open(&temp);
+        assert!(book.warning().is_none());
+        let mut item = spec();
+        item["localOnly"] = json!(true);
+        item["readOnly"] = json!(true);
+        for domain in DOMAINS {
+            let access = book.access(&source(domain), "demo", "v1", &item);
+            assert!(access.ask && access.strict);
+            let mut denied = item.clone();
+            denied["policyKey"] = json!("off");
+            assert!(book.access(&source(domain), "demo", "v1", &denied).blocked);
+        }
+        let mut choice = book.migration().pop().unwrap();
+        choice["source"] = json!("legacy");
+        choice["keep"] = json!([source(Domain::Interactive), source(Domain::Automation)]);
+        book.set(serde_json::from_value(choice).unwrap()).unwrap();
+        assert_eq!(
+            fs::read_to_string(temp.join("plugins.permissions.pre-v3.json")).unwrap(),
+            original
+        );
+        let current: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(current["version"], 3);
+        let mut book = Book::open(&temp);
+        item["policyKey"] = json!("unanswered");
+        assert!(
+            book.access(&source(Domain::Interactive), "demo", "v1", &item)
+                .strict
+        );
+        assert!(
+            !book
+                .access(&source(Domain::Automation), "demo", "v1", &item)
+                .ask
+        );
+        item["policyKey"] = json!("key");
+        book.set(change("approve", true)).unwrap();
+        let another = Source::service(Domain::Interactive, "other", &"b".repeat(64));
+        let updated = Source::service(Domain::Interactive, "consumer", &"b".repeat(64));
+        let book = Book::open(&temp);
+        assert!(
+            !book
+                .access(&source(Domain::Interactive), "demo", "v1", &item)
+                .ask
+        );
+        for source in [another, updated] {
+            assert!(book.access(&source, "demo", "v1", &item).strict);
         }
         fs::remove_dir_all(temp).unwrap();
     }
@@ -818,7 +1088,7 @@ mod tests {
             let mut book = Book::open(&temp);
             assert!(book.warning().is_some());
             assert!(
-                book.access(Domain::Interactive, "demo", "v1", &spec())
+                book.access(&source(Domain::Interactive), "demo", "v1", &spec())
                     .blocked
             );
             assert!(book.set(change("approve", false)).is_err());
@@ -835,7 +1105,7 @@ mod tests {
         let mut book = Book::open(&temp);
         assert!(book.warning().is_some());
         assert!(
-            book.access(Domain::Interactive, "demo", "v1", &spec())
+            book.access(&source(Domain::Interactive), "demo", "v1", &spec())
                 .blocked
         );
         assert!(book.set(change("approve", false)).is_err());

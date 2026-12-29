@@ -1,6 +1,6 @@
 .policy-source {display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:5px 8px;position:sticky;top:-14px;background:#2c2d30;z-index:1;border-bottom:1px solid var(--line);font-size:12px;color:var(--soft)}
 .policy-source label {margin-right:auto}
-.policy-source select[data-role] {background:var(--field);border-color:var(--line);color:var(--text);margin-left:4px}
+.policy-source select[data-role] {max-width:min(52vw,30em);background:var(--field);border-color:var(--line);color:var(--text);margin-left:4px}
 .policy-source button {height:26px;border-radius:7px;background:var(--hover);font-size:12px}
 .policy-source [data-role=policy-review] {color:#e4c48b}
 .policy-source [data-role=tool-done] {color:var(--accent);background:#8bdbbf14}

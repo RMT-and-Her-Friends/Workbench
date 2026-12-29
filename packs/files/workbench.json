@@ -1,0 +1,38 @@
+{
+  "requires": {"capabilities":["mcp.metadata.v1"]},
+  "toolMetadata": {
+    "local.rmt.actions.v1": {
+      "files/file_info": {
+        "macro": true, "category": "文件管理", "icon": "search",
+        "condition": {"field": "exists", "equals": true},
+        "trigger": {"mode": "poll", "interval": 1000, "edge": "rising"}
+      },
+      "files/list_directory": {"macro": true, "category": "文件管理", "icon": "folder"},
+      "files/search_files": {
+        "macro": true, "category": "文件管理", "icon": "search", "fieldOrder": ["path", "query"]
+      },
+      "files/read_file": {"macro": true, "category": "文件管理", "icon": "folder"},
+      "files/write_file": {
+        "macro": true, "category": "文件管理", "icon": "pen",
+        "fieldOrder": ["path", "content"], "editors": {"content": "multiline"}
+      },
+      "files/edit_file": {
+        "macro": true, "category": "文件管理", "icon": "pen",
+        "fieldOrder": ["path", "old_text", "new_text"],
+        "editors": {"old_text": "multiline", "new_text": "multiline"}
+      },
+      "files/append_file": {
+        "macro": true, "category": "文件管理", "icon": "pen",
+        "fieldOrder": ["path", "content"], "editors": {"content": "multiline"}
+      },
+      "files/create_directory": {"macro": true, "category": "文件管理", "icon": "folder"},
+      "files/copy_path": {
+        "macro": true, "category": "文件管理", "icon": "layers", "fieldOrder": ["path", "destination"]
+      },
+      "files/move_path": {
+        "macro": true, "category": "文件管理", "icon": "folder", "fieldOrder": ["path", "destination"]
+      },
+      "files/recycle_path": {"macro": true, "category": "文件管理", "icon": "tools"}
+    }
+  }
+}

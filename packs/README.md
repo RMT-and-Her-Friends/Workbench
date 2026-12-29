@@ -1,8 +1,8 @@
 # 若梦兔预装插件与 MCP 工具包
 
-Windows 整包的第三方软件声明附在本文末尾，包含工作台、更新器和预装插件的依赖版本、源码下载地址和许可原文。单独下载的官方插件请查看包内的 `THIRD-PARTY-NOTICES.txt`。
+Windows 整包的第三方软件声明附在本文末尾，包含工作台、更新器和预装插件的依赖版本、源码下载地址和许可原文。单独下载的官方原生插件请查看包内的 `THIRD-PARTY-NOTICES.txt`。
 
-本目录统一存放插件源码，也包含供多个原生插件共享的 Rust 库。独立发布的插件可以直接放在 `packs/<目录名>/`，无需加入工作台的预装清单。只有随本体发布的插件才需要在 [bundled.json](bundled.json)（MCP 工具）、[services.json](services.json)（原生业务服务）或 [frontend.json](frontend.json)（界面 ZIP）中登记。开发构建和本地离线包统一使用 `plugins/` 目录，目录中的其他插件不会自动获得预装权限。
+本目录统一存放插件源码，也包含供多个原生插件共享的 Rust 库。独立开发的界面和脚本插件可放在 `packs/examples/<目录名>/`，无需加入 Cargo 工作区或预装清单。根工作区按目录发现 `packs/*` 的 Rust 包，新增非 Rust 一级目录时需要在 Cargo 的 `exclude` 中排除。只有随本体发布的插件才需要在 [bundled.json](bundled.json)（MCP 工具）、[services.json](services.json)（原生业务服务）或 [frontend.json](frontend.json)（界面 ZIP）中登记。开发构建和本地离线包统一使用 `plugins/` 目录，目录中的其他插件不会自动获得预装权限。
 
 [默认工作台](workbench/)、[宏](macro/)、[AI 对话](chat/)、[任务中心](task-center/)和[桌面灵动岛](island/)通过 [frontend.json](frontend.json) 指定随包文件，附加脚本和样式由各插件的 `plugin.json` 声明。运行 `npm run build` 后，五个独立 ZIP 和原生插件都在 `target/debug/plugins/`。
 
@@ -18,7 +18,7 @@ Windows 整包还预装 12 个 MCP 工具插件。每个目录都是 [Agent Plug
 | `rmt-data.exe` | 文本分割、提取、替换、拼接、转换及文本转数字，数组编辑、取值、查找和长度，JSON 解析与生成，以及遍历数组宏流程 |
 | `rmt-conversation.exe` | 校验并返回计划、问题与选项 |
 | `rmt-http.exe` | 发送 HTTP 或 HTTPS 请求，返回状态码和文本 |
-| `rmt-interaction.exe` | Windows 用户输入、文件和目录选择、临时通知，工作台仅在宏中提供 |
+| `rmt-interaction.exe` | Windows 用户输入、文件和目录选择、临时通知，仅向自动化、录制和监测通道开放 |
 | `rmt-files.exe` | 查询文件或目录、列目录、读写和追加文本、精确替换、搜索、查看图片、新建目录、复制、移动、重命名和移入 Windows 回收站 |
 | `rmt-terminal.exe` | Windows PowerShell 命令、直接运行本机 .exe、进程检测与查询、请求关闭程序 |
 | `rmt-desktop.exe` | 窗口列表、存在检查、信息查询、激活、移动、调整大小、最小化、最大化、还原、置顶、请求关闭、截图与导出、取色、找色，以及系统剪贴板的文本格式检查、文本读写和清空 |
@@ -62,7 +62,7 @@ Add-WindowsCapability -Online -Name "Language.OCR~~~$tag~0.0.1.0" -Source $sourc
 
 ### 预装工具的宏用途
 
-Windows 默认提供 88 项对话工具。宏动作库共 106 项，含 84 项 MCP 动作、6 项插件流程和 16 项内置动作。列出窗口、查看本地图片、执行 PowerShell 命令等对话工具没有声明为宏动作。插件提供具体操作和流程决策，工作台负责解析变量、运行分支、检查授权和响应停止。
+默认组合中，列出窗口、查看本地图片、执行 PowerShell 命令等对话工具没有声明为宏动作。MCP 插件提供具体操作和流程决策，宏服务解析变量、执行分支并响应停止，宏编辑器展示可用动作。宿主核对调用方、用途、当前工具定义和授权。实际可用的动作取决于当前启用的插件及其契约。
 
 - [窗口管理](desktop/src/desktop/management.rs)的 `window_exists` 按完整标题 `title` 或标题片段 `titleContains`、窗口类 `class` 和进程文件名 `process` 的组合查找。至少填写一项，完整标题与标题片段互斥。检查包括最小化窗口，任意一个满足全部条件即返回 `exists=true`。操作具体窗口仍需唯一定位。位置和尺寸使用屏幕物理像素，指窗口外框。移动或调整大小前先还原，尺寸变化后重新枚举。`close_window` 只发送关闭请求，应用可能提示保存或拒绝。
 - `clipboard_has_text` 仅检查文本格式。它与 `window_exists`、`file_info` 都可用于「等待条件」「条件循环」和条件监测。读取正文、操作窗口、修改文件需另行调用相应工具。文件不存在时 `exists=false`，路径受限或无权访问会报错。
@@ -72,7 +72,7 @@ Windows 默认提供 88 项对话工具。宏动作库共 106 项，含 84 项 M
 - `key_state` 接收一个 `key`，返回当前桌面的 `pressed`。短按可能在两次采样间结束。它和进程检测、组合搜索都支持条件监测，需先允许免确认读取。
 - `export_screenshot` 选择 `window_id` 或 `desktop:true`。可用 `region` 指定相对客户区或虚拟桌面左上角的范围。`destination` 为 `file` 时在 `output_path` 指定本机已有目录下的新 PNG 绝对路径，为 `clipboard` 时替换整个剪贴板。结果不含图片。
 - `http_request` 接收完整 `url`，支持 GET、POST、PUT、PATCH、DELETE、HEAD 和 OPTIONS。仅 POST、PUT、PATCH 可发送 `body`。请求头 `headers` 为字符串值对象，最多 32 项、合计 16 KiB。请求和响应正文各限 64 KiB UTF-8。默认超时 10 秒，最长 20 秒。不跟随重定向，不使用环境代理，不自动携带凭据。非 2xx 返回 `ok=false`、`status` 和 `body`。停止无法撤回已发送的请求。
-- [交互插件](interaction/macro.json)的两项动作默认需要授权。`request_input` 等待 1–300 秒，默认 180 秒。单选和多选提供 2–16 个不同选项，多选按选项顺序返回数组。取消或超时返回 `accepted=false`、`value=null` 和 `reason`（`cancel` 或 `timeout`）。`show_notification` 默认显示 3 秒，可用 `countdown` 显示倒计时，用 `wait` 等待通知结束。
+- [交互插件](interaction/workbench.json)的两项动作默认需要授权。`request_input` 等待 1–300 秒，默认 180 秒。单选和多选提供 2–16 个不同选项，多选按选项顺序返回数组。取消或超时返回 `accepted=false`、`value=null` 和 `reason`（`cancel` 或 `timeout`）。`show_notification` 默认显示 3 秒，可用 `countdown` 显示倒计时，用 `wait` 等待通知结束。
 
 ### 同帧组合匹配
 
@@ -112,27 +112,40 @@ Windows 默认提供 88 项对话工具。宏动作库共 106 项，含 84 项 M
 
 - 预装名录和打包顺序共用 [bundled.json](bundled.json)。宿主在编译时嵌入这份清单。用户安装的插件沿用标准 MCP 声明，不能通过自己的清单增加宿主信任。
 - 预装服务的每项工具定义都要提供顶层 `risk`。可选值为 `localRead`（本地只读）、`localCreate`（本地新增、不覆盖）、`localWrite`（本地修改）、`openWrite`（可能访问外部系统或执行程序）。共享服务入口将其转成 MCP 工具注解，缺失或拼错时拒绝启动该服务。风险声明不授予权限。
-- 普通新动作使用工具标题、参数定义和临时确认预览。仅在需要宿主特例时配置清单中的 `tools`。默认策略下，`auto` 只对已列明的本地只读工具生效。可选的 `argumentKiB` 和 `timeoutSeconds` 分别调整输入上限和调用时限。`sendPreview` 提供本机预览及发送按钮文案，`receipt` 启用临时结果展示，`summaryOnly` 限制宏记录只显示摘要。涉及窗口身份、真实输入或敏感资源时仍须由宿主校验。
+- `bundled.json` 中的 `tools` 是随程序编译的预装工具策略。默认策略下，`auto` 只对已列明的本地只读工具生效。`argumentKiB` 和 `timeoutSeconds` 分别限制输入大小和调用时限。声明互操作数据请使用下文的 `toolMetadata`。结果展示、外发确认和记录摘要由消费工具的插件按各自契约处理。
 - 工具返回标准 MCP 错误时，可在 `_meta` 中提供 `"local.rmt/errorCode": "timeout"`。预装工具可直接返回 `ToolError::Timeout`。宿主仅识别这一超时标记，不接受插件自行声明授权或取消状态。外部工具的错误正文仍然不会传给模型。
 - 工具失败时可在 `_meta` 中提供 `"local.rmt/effect": "none"`（确定没有生效）、`"applied"`（已经生效）或 `"unknown"`（结果不明或部分生效）。Rust 工具可用 `ToolError::from(message).with_effect(Effect::Applied)`，也可组合超时和静态提示。只有确认未生效的写操作才能按宏的重试设置重放。缺省时只读调用按 `none` 处理，其他调用按 `unknown` 处理。无法识别的值按 `unknown` 处理。此字段不改变授权、停止或错误分类。
 
+## 声明工具互操作数据
+
+把以下示例合并到 `plugin.json` 的 `extensions["local.rmt.workbench"]` 中。原生工具包使用同目录的 `workbench.json` 存放这一段，制包时写入 `plugin.json`。保留原来的要求，在 `requires.capabilities` 中加入 `mcp.metadata.v1`，使不支持该协议的宿主拒绝启用。
+
+`toolMetadata` 以命名空间区分不同插件约定，下一层键是 `mcp.json` 中的服务键、斜杠和工具原名。宿主把数据放入对应工具的 `metadata`，不解释其中的业务字段。宏服务读取 `local.rmt.actions.v1` 和 `local.rmt.flows.v1`。其他插件可以独立约定命名空间，例如 `org.example.stats.v1`。同一个工具可同时提供多份数据。
+
+`toolAudiences` 使用相同的工具键。省略某项时沿用原有范围，列出通道只能收窄范围，空数组关闭全部通道。`interactive`、`automation`、`recording`、`monitor` 和 `view` 分别对应交互、自动化、录制、监测和手动视图。可见性不授予调用权。监测仍只允许当前绑定的工具及经过核对的辅助工具，视图仍只能调用本插件的普通外部工具。旧清单仅按[冻结规则](../migrations/tool-metadata.json)导入，迁移时应明确保留这些限制，同一工具不要重复声明新旧格式。
+
 ## 扩展定位点击
 
-本地 MCP 插件可以提供定位算法。给工具声明 `readOnlyHint: true`、`destructiveHint: false`、`openWorldHint: false`。在 `plugin.json` 的 `extensions.local.rmt.workbench.tools` 中加入声明。
+本地 MCP 插件可以提供定位算法。给工具声明 `readOnlyHint: true`、`destructiveHint: false`、`openWorldHint: false`。
 
 ```json
 {
-  "worker/locate": {"macro": true, "locator": {"space": "screen"}}
+  "requires": {"capabilities": ["mcp.metadata.v1"]},
+  "toolMetadata": {
+    "local.rmt.actions.v1": {
+      "worker/locate": {"macro": true, "locator": {"space": "screen"}}
+    }
+  }
 }
 ```
 
 `screen` 返回物理屏幕坐标，支持负数。`client` 返回窗口客户区坐标。编辑器按当前范围列出兼容工具，并从工具的输入定义生成表单。插件只收到用户填写的参数，不会自动收到窗口句柄、截图或其他定位方式的结果。需要特定目标信息时请声明相应参数。
 
-命中时返回 MCP `structuredContent`，例如 `{"found":true,"center_x":320,"center_y":180}`，坐标必须为整数。明确未命中返回 `{"found":false}`。多处命中无法区分时应报告错误。查找可能重复执行，插件应只读取信息，点击由工作台另行调用。只使用可信插件，工具注解由插件作者声明。
+命中时返回 MCP `structuredContent`，例如 `{"found":true,"center_x":320,"center_y":180}`，坐标必须为整数。明确未命中返回 `{"found":false}`。多处命中无法区分时应报告错误。查找可能重复执行，插件应只读取信息，宏服务另行请求点击工具。只使用可信插件，工具注解由插件作者声明。
 
 ## 扩展定位修复
 
-本地只读 MCP 工具可以为失败的点击提供修复建议。按上节设置只读和本地工具注解，在 `plugin.json` 的 `extensions.local.rmt.workbench.tools` 中声明工具。
+本地只读 MCP 工具可以为失败的点击提供修复建议。沿用上节的能力要求和只读、本地工具注解，在 `toolMetadata["local.rmt.actions.v1"]` 中加入以下条目。
 
 ```json
 {
@@ -146,7 +159,7 @@ Windows 默认提供 88 项对话工具。宏动作库共 106 项，含 84 项 M
 {"context":{"error":"未找到控件","scope":"window","methods":[{"type":"control","label":"控件 · 提交"}],"candidates":[{"id":"C1","title":"Button · 确认提交"}]}}
 ```
 
-通过 MCP `structuredContent` 返回说明和建议。每条建议使用候选中的原始 `id` 或一行 OCR 查找文字 `text`，二选一。没有合适建议时返回空数组。工作台在本地解析候选，用户可以先测试定位，再决定是否应用。
+通过 MCP `structuredContent` 返回说明和建议。每条建议使用候选中的原始 `id` 或一行 OCR 查找文字 `text`，二选一。没有合适建议时返回空数组。宏插件在本地解析候选，用户可以先测试定位，再决定是否应用。
 
 ```json
 {"summary":"按钮名称可能已变化","suggestions":[{"id":"C1","reason":"控件名称与原操作相符"},{"text":"确认提交","reason":"可以尝试按文字定位"}]}
@@ -154,30 +167,33 @@ Windows 默认提供 88 项对话工具。宏动作库共 106 项，含 84 项 M
 
 ## 扩展宏触发器
 
-插件可以把一个本机只读工具声明为事件来源。工作台生成设置表单，按每条规则的间隔调用工具，负责授权检查、暂停、恢复和启动宏。插件自己判断哪些变化算作新事件。
-
-在 `plugin.json` 的 `extensions.local.rmt.workbench.tools` 中按服务名和工具名声明。
+插件可以把一个本机只读工具声明为事件来源。宏编辑器生成设置表单，宏服务按每条规则的间隔请求工具，负责暂停、恢复和启动宏。宿主逐次核对权限。提供工具的插件判断哪些变化算作新事件。
 
 ```json
 {
-  "local/file_updated": {
-    "macro": true,
-    "macroOnly": true,
-    "trigger": {"mode":"event","interval":1000}
+  "requires": {"capabilities": ["mcp.metadata.v1"]},
+  "toolAudiences": {"local/file_updated": ["automation", "recording", "monitor"]},
+  "toolMetadata": {
+    "local.rmt.actions.v1": {
+      "local/file_updated": {
+        "macro": true,
+        "trigger": {"mode":"event","interval":1000}
+      }
+    }
   }
 }
 ```
 
 - MCP 工具设置 `readOnlyHint: true`、`destructiveHint: false`、`openWorldHint: false`。只信任来源可靠的插件，这些注解由插件自报。需要每次询问时，后台检测会停止并提示检查授权。
-- 输入结构声明字符串 `cursor`，其余参数由用户填写固定值。工作台首次传空字符串，以后传上次返回的游标。间隔为 500–60000 毫秒，省略时默认 500 毫秒。游标不会写入宏库。
-- 返回 `structuredContent`，例如 `{"cursor":"rev-27","fired":true}`。游标为 1–4096 字节的 UTF-8 字符串。请为每个新事件提供不同于上次的游标，或用新游标配合 `false` 跳过一次变化。只有游标改变且 `fired` 为真才会触发，单次采样至多启动一次。首次采样、连接或授权改变、暂停恢复及错误恢复只记录当前位置。宏忙碌期间不积压事件。宏结束后，宿主会丢弃同一宏尚未完成的事件采样，尽快用空游标重新取得当前位置。重新采样前的变化计入基线，就绪后才会接收新事件。
-- 该工具只作为触发来源，不出现在宏步骤选择器。使用 `macroOnly` 还可在对话中隐藏。事件不携带可执行步骤或运行参数，宏仍使用用户在触发器里配置的参数。
+- 输入结构声明字符串 `cursor`，其余参数由用户填写固定值。宏服务首次传空字符串，以后传上次返回的游标。间隔为 500–60000 毫秒，省略时默认 500 毫秒。游标不会写入宏库。
+- 返回 `structuredContent`，例如 `{"cursor":"rev-27","fired":true}`。游标为 1–4096 字节的 UTF-8 字符串。请为每个新事件提供不同于上次的游标，或用新游标配合 `false` 跳过一次变化。只有游标改变且 `fired` 为真才会触发，单次采样至多启动一次。首次采样、连接或授权改变、暂停恢复及错误恢复只记录当前位置。宏忙碌期间不积压事件。宏结束后，宏服务会丢弃同一宏尚未完成的事件采样，尽快用空游标重新取得当前位置。重新采样前的变化计入基线，就绪后才会接收新事件。
+- 宏编辑器只将该工具列为触发来源。示例保留 `monitor` 供采样，排除了交互和手动视图。事件不携带可执行步骤或运行参数，宏仍使用用户在触发器里配置的参数。
 
 **本机试用**　安装 Node.js 后，将[文件事件示例](examples/file-events)整个目录复制到 `<home>/plugins/file-events`，刷新插件列表并信任启用。在「宏 → 触发器 → 插件事件」中填写本机测试文件的绝对路径并保存。新建或修改文件可触发宏，删除只更新游标。示例仅检查文件状态，两次检测之间的多次写入可能合并。示例默认不安装。
 
 ## 扩展宏录制
 
-Windows 录制器支持动作映射、事件源和整理建议，可单独使用。下面是 `plugin.json` 中 `extensions.local.rmt.workbench.tools` 的内容，`worker` 对应本插件的 MCP 服务名。
+Windows 录制器支持动作映射、事件源和整理建议，可单独使用。下面是 `toolMetadata["local.rmt.actions.v1"]` 的内容，`worker` 对应本插件的 MCP 服务名。请保留 `mcp.metadata.v1` 能力要求。如需限制范围，录制期间调用的工具须允许 `recording`，实际回放的动作须允许 `automation`。
 
 ```json
 {
@@ -202,7 +218,7 @@ Windows 录制器支持动作映射、事件源和整理建议，可单独使用
 }
 ```
 
-**动作映射**。窗口标题等于「订单」，录制器识别到 `invoke_control`，且其参数与非空 `match` 中的每个字段完全相符时，预览可改选插件的 `save` 动作，参数为 `{"id":"A"}`。也可匹配 `click_window`、`drag_mouse`、`scroll_mouse`、`press_key` 或 `key_chord`。匹配由工作台在本机完成，插件收不到录制内容。
+**动作映射**。窗口标题等于「订单」，录制器识别到 `invoke_control`，且其参数与非空 `match` 中的每个字段完全相符时，预览可改选插件的 `save` 动作，参数为 `{"id":"A"}`。也可匹配 `click_window`、`drag_mouse`、`scroll_mouse`、`press_key` 或 `key_chord`。匹配由宏插件在本机完成，动作提供者收不到录制内容。
 
 **插件事件源**。只使用可信的本机插件。为 `observe` 声明字符串入参 `cursor`，工具注解设为 `readOnlyHint: true`、`destructiveHint: false` 和 `openWorldHint: false`。这些是插件声明，工作台无法保证外部程序的实际行为。用户勾选后，窗口模式仅在目标窗口处于前台时轮询，整个桌面模式无需窗口。间隔默认为 500 毫秒，范围为 200 至 60000 毫秒。每次只传该来源自己的游标。
 
@@ -212,7 +228,7 @@ Windows 录制器支持动作映射、事件源和整理建议，可单独使用
 {"cursor":"42","events":[{"action":"save","args":{"id":"A"}}]}
 ```
 
-游标应为非空字符串，最多 512 字节。游标不变时忽略事件，每批最多 64 条。动作须来自同一插件、同一服务并声明 `macro: true`，不能引用来源工具自身。仅接收符合动作参数定义的字面量对象，最多 8192 字节，不能包含工作台变量绑定。事件默认未勾选，用户可核对后插入，运行时仍需照常授权。
+游标应为非空字符串，最多 512 字节。游标不变时忽略事件，每批最多 64 条。动作须来自同一插件、同一服务并声明 `macro: true`，不能引用来源工具自身。仅接收符合动作参数定义的字面量对象，最多 8192 字节，不能包含宏变量绑定。事件默认未勾选，用户可核对后插入，运行时仍需照常授权。
 
 **整理建议**。为 `review` 声明对象入参 `context`，使用与事件源相同的本机只读注解。用户在录制预览里明确选择插件并发送后，工具才会收到以下形式的参数。
 
@@ -236,7 +252,7 @@ Windows 录制器支持动作映射、事件源和整理建议，可单独使用
 {"summary":"连续触发同一按键","suggestions":[{"id":"key-1-2","reason":"按键和目标一致，可以合为一步。"}]}
 ```
 
-摘要最多 300 字，理由最多 120 字，均须非空。按推荐顺序列出候选编号。无合适项时返回空数组。重复或未知编号、额外字段都会导致整份回复被拒绝。步骤和参数由工作台根据本地录制生成。
+摘要最多 300 字，理由最多 120 字，均须非空。按推荐顺序列出候选编号。无合适项时返回空数组。重复或未知编号、额外字段都会导致整份回复被拒绝。步骤和参数由宏插件根据本地录制生成。
 
 ## 接入本地 MCP 服务
 
@@ -271,15 +287,15 @@ Windows 录制器支持动作映射、事件源和整理建议，可单独使用
 - `command` 使用 `./` 开头的插件内路径或系统 `PATH` 中的单个程序名。Windows 可直接启动 `.exe` 和 `.com`。运行 Node.js 脚本时可写 `"command": "node", "args": ["${PLUGIN_ROOT}/server.mjs"]`。脚本和运行环境需自行准备。
 - 默认工作目录为插件根目录。服务通过环境变量 `PLUGIN_ROOT` 和 `PLUGIN_DATA` 获取插件根目录及持久化数据目录 `<home>\plugin-data\p-<插件名>`。在 `args` 和 `env` 的值中可使用 `${PLUGIN_ROOT}` 和 `${PLUGIN_DATA}`。可设置 `"cwd": "${PLUGIN_DATA}"` 让服务在数据目录中工作。配置文件是明文，请勿写入密钥。
 
-点击「工具」右侧箭头，选择「刷新列表」，展开「插件」。核对来源、路径和内容后点击「信任并启用」。此选择保存在 `<home>\plugins.enabled.json`。启用会立即以当前用户权限运行服务，关闭对话工具也不会阻止服务启动。**工作台信任整个插件目录，不提供进程沙箱，也不逐一校验脚本和依赖。** 更新前请先停用插件。修改 `plugin.json`、`mcp.json` 或 `SKILL.md` 后，刷新并重新信任。
+点击「工具」右侧箭头，选择「刷新列表」，展开「插件」。核对来源、路径和内容后点击「信任并启用」。此选择保存在 `<home>\plugins.enabled.json`。工作台按安装路径、清单、文件内容和回执核对安装指纹。**插件进程以当前用户权限运行，工作台不提供进程沙箱。** 关闭对话工具不会阻止服务启动。更新前请先停用插件，修改插件文件后刷新并重新核对来源。
 
-在「外部工具 · 手动选择」中勾选要提供给模型的工具。插件默认授权和单项授权均由宿主保存，插件无需修改标准清单。外部服务的 `tools/list` 可提供 MCP `annotations`。在自动判断模式下，工作台只对已信任、已勾选、声明 `readOnlyHint: true` 且 `openWorldHint: false` 的外部工具免确认。仅写入询问模式只要求明确只读。若同时声明 `destructiveHint: true`，两种模式都会询问。工具定义变化会使原有单项允许失效。
+提供给模型的工具由 AI 插件选择。在「安全与权限」按调用包、安装指纹、用途和目标工具配置[调用授权](../docs/工具授权与迁移.md)。外部服务的 `tools/list` 可提供 MCP `annotations`。自动判断模式下，免确认的外部工具须声明 `readOnlyHint: true` 且 `openWorldHint: false`。仅写入询问模式要求明确只读。若同时声明 `destructiveHint: true`，两种模式都会询问。更换调用插件、安装修订或工具定义后需要重新核对授权。
 
 手动使用技能时，在输入框开头键入 `/插件名:技能名`，也可以在「技能 · 模型可按需读取正文，工具需单独授权」中勾选技能。读取技能无需再次确认，不会给工具授权。
 
 ## 工作台版本与能力
 
-工作台 0.5.0 起支持以下可选声明。顶层 `version` 是插件自己的版本，`extensions.local.rmt.workbench.requires` 约束运行环境。只依赖某项能力时只写 `capabilities`，不必跟随工作台每次发版。
+工作台 0.5.0 起支持以下可选声明。顶层 `version` 是插件自己的版本，`extensions["local.rmt.workbench"].requires` 约束运行环境。只依赖某项能力时只写 `capabilities`，不必跟随工作台每次发版。
 
 ```json
 {
@@ -289,8 +305,8 @@ Windows 录制器支持动作映射、事件源和整理建议，可单独使用
   "extensions": {
     "local.rmt.workbench": {
       "requires": {
-        "host": ">=0.5.0, <1.0.0",
-        "capabilities": ["macro.actions", "plugin.instances"]
+        "host": ">=1.0.0, <2.0.0",
+        "capabilities": ["mcp.tools", "plugin.instances"]
       }
     }
   }
@@ -302,32 +318,31 @@ Windows 录制器支持动作映射、事件源和整理建议，可单独使用
 - 在 `mcp.json` 中使用 `"command":"node"`。工作台仅从自身 PATH 的绝对目录解析 Node.js，忽略插件的 PATH 和工作目录。Windows 读取程序文件版本，Unix 在信任启用后才用宿主固定的 `node --version` 检测。声明不能指定探测命令、路径或参数。
 - 运行环境缺失、版本不符或无法确认版本时，用户仍可安装、信任和启用插件，MCP 服务暂停启动，技能保持原有启用规则。依赖就绪后在「更新」的插件行点击「重新检测」，工作台刷新插件目录和已启用的服务，仍按原有信任和授权规则处理。若修改了系统 PATH，请完全退出工作台并重启以加载新环境。独立实例通过服务发现后显示「服务已就绪，按需启动」，不表示已经打开浏览器窗口。
 - 省略 `requires` 保持原加载方式。未知必需能力、未知要求字段、错误类型或版本不满足时，插件留在列表中，宿主会阻止服务启动和技能使用。原信任记录不被覆盖。满足要求后仍执行原有的来源和授权检查。
-- 运行时可读取宿主注入的环境变量 `RMT_WORKBENCH_HOST`，内容为 JSON 对象 `{ "version": "0.5.0", "capabilities": [...] }`。它与插件页使用同一份声明。可选功能按能力是否存在决定是否展示。旧工作台和其他 MCP 客户端可能没有该变量，也可能忽略 `requires`。依赖新宿主才能安全执行的服务应在自身启动时复查。
+- MCP 进程可读取宿主注入的 `RMT_WORKBENCH_HOST`，其中包含宿主版本、能力和平台。旧工作台和其他 MCP 客户端可能没有该变量，也可能忽略 `requires`。依赖新宿主才能安全执行的服务应在自身启动时复查。
+- 原生 `runtimeService` 如需配置输入，应声明 `services.inputs.v1` 能力、`service.inputs` 权限和 `runtimeService.inputs` 槽名。用户为[当前安装显式绑定输入](../docs/服务插件SDK.md#为一次安装指定输入)。槽名不能用来索取任意环境变量，旧变量、旧授权和其他安装的绑定不会自动生效。
 - 工作台对外部工具的单次调用参数总量限制为 16 KiB，按 UTF-8 JSON 计算。工具列表中的 `argumentKiB` 由宿主提供，编辑器用它提前提示。宿主在派发前核对最终参数对象，包括流程的 `_flow`、录制整理和定位修复的 `context`。插件可设置更小的业务限额，不能通过清单放宽宿主限制。
 
 | 能力 | 含义 |
 | --- | --- |
 | `mcp.tools`、`skills` | 本地 MCP 工具、技能 |
+| `mcp.metadata.v1` | 按命名空间传递工具元数据，按 `toolAudiences` 限制可用通道 |
+| `tools.callerPolicy.v1` | 按调用包、修订、用途与目标核对工具授权 |
 | `mcp.errorEffect` | 识别工具失败后的生效状态，限制自动重试 |
-| `macro.actions`、`macro.flows` | 普通动作、插件流程 |
-| `macro.triggers`、`macro.recording` | 触发来源、录制来源，录制仅 Windows |
-| `macro.locators`、`macro.repair` | 定位器、定位修复建议 |
 | `plugin.instances`、`session.preview` | 服务实例策略、独立会话本地预览 |
-| `macro.definition.v2` | 支持新版宏引用和旧定义迁移 |
 | `ui.editors`、`ui.contributions` | 0.6.0 起支持插件声明参数编辑器和动作表单 |
 | `ui.packages`、`plugin.packages` | 0.6.0 起支持本地界面与插件安装包 |
 | `ui.pages`、`ui.sidebars`、`ui.panels` | 0.7.0 起支持独立页面、右侧栏和弹出面板 |
 | `ui.toolActions` | 0.7.0 起支持用户在视图中手动调用本插件的普通外部 MCP 工具 |
 
-能力表示宿主理解相应协议，不保证某个具体插件已安装、启用或获准运行。
+能力表示宿主理解相应协议，不保证某个具体插件已安装、启用或获准运行。旧版宏工具的动作、流程、触发、录制、定位和定义等[元数据名称](../migrations/metadata-requirements.json)仅在读取旧要求时识别。宿主不再公布这些名称。新界面插件依赖具体服务时请使用 `requiresServices` 和 `requiredOperations`，可选服务用 `uses`。实际功能和授权以运行时服务发现结果为准。
 
 ### 工具定义与已有宏
 
-宿主根据实际工具目录生成授权和宏兼容性标识。完整的 `definition` 包含原始风险声明，用于授权和运行中变更检查。旧版指纹无法区分普通写入和破坏性写入，仅对本地只读工具和宿主已核对风险的内置历史绑定提供 `legacyDefinition`，用于旧宏匹配和迁移。外部工具声明了检测条件、触发模式、定位坐标系或要求刷新窗口列表时，只有 `macroDefinition` 能核对这些执行规则。即使工具只读，旧宏也需要在首次使用前核对未记录这些规则的绑定。
+宿主按当前工具定义生成完整指纹 `definition`，覆盖原始风险声明、元数据和调用范围。宿主用它核对授权及运行中变更。宏服务从这份目录提取动作和流程，经可选的 `catalog` 方法向宏编辑器提供绑定信息。编辑器按完整指纹关联结果。旧版指纹无法区分普通写入和破坏性写入，宏服务只为本机只读工具及已核实风险的内置历史绑定提供 `legacyDefinition`。
 
-新宏保存的 `definition` 取自目录中的 `macroDefinition`，带 `v2:` 前缀。标题、说明及参数和输出字段的展示文字可以变化，工具身份、输入输出结构、默认值、风险、流程定义、检测条件、触发模式和定位坐标系仍参与校验。没有执行提示时，宿主也识别早期 v2 对空提示的另一种编码。等价标识仅用于宏绑定，不能恢复授权。宿主不接受插件自行声明旧指纹等价。
+新宏步骤的 `definition` 保存宏服务计算的 `macroDefinition`，带 `v2:` 前缀。标题、说明及参数和输出字段的展示文字可以变化，工具身份、输入输出结构、默认值、风险和流程定义仍参与校验。外部动作的检测条件、触发模式、定位坐标系和刷新窗口要求也参与校验。旧步骤缺少这些依据时，即使工具只读，也需要重新核对。宏服务认可的历史等价关系只用于匹配步骤，不能恢复授权。
 
-[更新前的批量迁移](../README.md#升级插件与迁移已有宏)只处理完整定义一致或宿主已核实的历史绑定，保留历史参数限制。无旧指纹或有破坏性变化时需要逐处检查。发布不兼容的新动作时，可以保留旧工具名和旧接口，用新工具名提供新行为，方便用户分批升级。相同接口背后的业务行为变化无法仅靠指纹识别。
+[更新前的批量迁移](../README.md#升级插件与迁移已有宏)只处理定义一致或宏服务已核实的历史绑定，保留历史参数限制。无旧指纹或有破坏性变化时需要逐处检查。发布不兼容的新动作时，可以保留旧工具名和旧接口，用新工具名提供新行为，方便用户分批升级。相同接口背后的业务行为变化无法仅靠指纹识别。
 
 ### 参数编辑器和界面贡献
 
@@ -335,7 +350,7 @@ Windows 录制器支持动作映射、事件源和整理建议，可单独使用
 
 ```json
 {
-  "requires": {"capabilities": ["ui.editors", "ui.contributions"]},
+  "requires": {"capabilities": ["mcp.metadata.v1", "ui.editors", "ui.contributions"]},
   "editors": {
     "fontSize": {"type": "slider", "step": 1},
     "ink": {"type": "color"}
@@ -347,16 +362,19 @@ Windows 录制器支持动作映射、事件源和整理建议，可单独使用
       "presets": [{"title": "醒目", "values": {"size": 24, "color": "#c85036"}}]
     }
   },
-  "tools": {
-    "local/file_label": {
-      "macro": true, "macroOnly": true, "view": "label",
-      "editors": {"size": "fontSize", "color": "ink"}
+  "toolAudiences": {"local/file_label": ["automation", "recording", "monitor"]},
+  "toolMetadata": {
+    "local.rmt.actions.v1": {
+      "local/file_label": {
+        "macro": true, "view": "label",
+        "editors": {"size": "fontSize", "color": "ink"}
+      }
     }
   }
 }
 ```
 
-- 每个插件只引用自己清单内的编辑器与视图。启用且兼容时生效，停用或刷新后随目录一起重建。工作台只接收声明数据，插件不能向主界面插入脚本、HTML、样式或任意按钮回调。
+- `"view": "label"` 引用的是宏动作表单。示例没有开放 `view` 手动调用通道。每个插件只引用自己清单内的编辑器与视图。启用且兼容时生效，停用或刷新后随目录一起重建。声明不能向主界面插入脚本、HTML、样式或任意按钮回调。
 - 不提供宏动作的插件也可贡献界面。比如在 `views` 中加入 `"setup": {"target":"plugin.details","title":"开始使用","steps":["选择数据目录","打开工具列表"]}`。目标 `plugin.details` 对应插件详情，`plugin.sidebar` 对应插件侧栏。每处最多展示 4 项，每项可写 `title`、`description` 和最多 8 步纯文本说明。省略 `target` 或写 `macro.form` 的视图仅用于动作表单。
 - 字符串支持 `text`、`multiline`、`path`、`color`，可写 `placeholder`。数字滑块 `slider` 读取参数的 `minimum`、`maximum`，`step` 默认 1。枚举用 `select`，`labels` 按 `enum` 顺序逐项对应。编辑器与参数类型不匹配时使用默认输入框。请避开内置名称 `bindings`、`image-picker`、`window-picker`、`rows`、`multiline`。
 - 每个视图最多显示 32 个分组和 16 个预设。未分组字段仍会显示。预设可一次填入至多 32 个符合约束的简单值，不能覆盖变量绑定或未完成的输入。应用预设只修改参数，支持一次撤销，不运行工具。展示变化不改变宏的执行约束或授权规则。
@@ -396,27 +414,27 @@ Windows 录制器支持动作映射、事件源和整理建议，可单独使用
 
 - 视图 ID 以英文字母开头，只含英文字母、数字、下划线或短横线，最多 64 个字符。保留 `constructor` 和 `prototype`。同名视图在不同插件中独立。标题必填，最多 60 个 UTF-16 代码单元。可选的 `description` 最多 500 个。每个插件最多展示 24 个工作台视图，每个视图读取前 32 个块。
 - `text` 展示最多 2000 个代码单元的纯文本。`open` 只跳转到本插件的视图。`tool` 通过 `服务名/工具原名` 选择本插件的普通外部 MCP 工具。工作台使用工具输入结构生成表单，支持文本、数字、枚举、布尔值和 JSON。结构化对象、表格和文本结果由工作台显示。表格最多预览 12 列和 100 行，超出时可查看 JSON。
-- 插件声明不能插入 HTML、脚本、外部网页、样式、隐藏参数或自定义回调。不能通过工具块使用其他插件、预装特权工具、技能、流程、事件源或仅供宏使用的工具。工作台的「禁止」规则仍生效。视图不会继承对话和宏的免确认授权，也不会获得工作台的数据或会话句柄。
-- 用户点击运行后，宿主根据已启用的清单和当前工具目录生成单次确认请求，固定插件版本标识、工具定义和参数。确认有效期 3 分钟，每个窗口最多保留 4 个待确认或执行中的请求。提交时复核服务和权限。调用沿用 MCP 实例策略和并发限制，输入按序列化后的 JSON 计算，普通外部工具上限 16 KiB，返回值上限 256 KiB。插件进程仍按当前用户权限运行，只启用可信插件。
+- 插件声明不能插入 HTML、脚本、外部网页、样式、隐藏参数或自定义回调。工具块只能调用本插件允许 `view` 的普通外部 MCP 工具，不能使用其他插件、预装特权工具或技能。流程、事件源和仅用于自动化的工具应在 `toolAudiences` 中明确排除 `view`。宿主不会从业务元数据推断用途。全局禁止规则仍生效，视图不会继承交互和自动化的免确认授权，也不会获得工作台的数据或会话句柄。
+- 用户点击运行后，宿主根据已启用的清单和当前工具目录生成单次请求，固定插件版本标识、工具定义和参数。是否需要确认由当前视图策略和工具风险决定。请求有效期 3 分钟，每个窗口最多保留 4 个待确认或执行中的请求。提交时复核服务和权限。调用沿用 MCP 实例策略和并发限制，输入按序列化后的 JSON 计算，普通外部工具上限 16 KiB，返回值上限 256 KiB。插件进程仍按当前用户权限运行，只启用可信插件。
 - 视图随插件停用、替换或页面重载清理。工作台不会把视图操作写进对话、宏或模型上下文。独立功能应把持久状态放在插件自己的 `PLUGIN_DATA`。界面表现由官方前端包实现，增加宿主调用类型或改变授权规则仍需升级本体。
 
 Windows 可执行 `npm run test:views:e2e`。测试会将示例打成临时 ZIP，在独立数据目录验证安装、切换、权限变化和退出清理。
 
 ### 独立更新包的制作与签名
 
-社区 ZIP 根目录直接放 `plugin.json` 和服务、技能等文件，清单填写非空 `version`，推荐使用 SemVer。支持存储和 Deflate 压缩，包上限 128 MiB，展开后上限 256 MiB、4096 项、32 层，不支持链接或加密包。插件持久数据放在 `PLUGIN_DATA`。打包和安装均不执行插件业务。预装插件保留名称只能通过签名包更新。安装器不会给新版本自动授予旧版的免确认权限。
+社区 ZIP 根目录直接放 `plugin.json` 和服务、技能等文件，清单填写非空 `version`，推荐使用 SemVer。支持存储和 Deflate 压缩，包上限 128 MiB，展开后上限 256 MiB、4096 项、32 层，不支持链接或加密包。插件持久数据放在 `PLUGIN_DATA`。打包和安装均不执行插件业务。[内置 MCP 工具](bundled.json)的保留名称只能通过签名包更新。随包工作区和业务服务仍按普通插件安装、停用或卸载。安装器不会给新版本自动授予旧版的免确认权限。
 
 工作台与普通界面插件共用 ZIP、根目录 `plugin.json` 和 `.rmtplugin` 签名格式。工作台通过 `extensions["local.rmt.workbench"].workbench` 声明 `api: 3`、入口 `index.html` 和所有相对路径脚本与样式。单个工作台包上限 16 MiB。同一工作台升级时递增插件版本，宿主版本须落在 `requires.host` 范围。替代工作台与默认工作台具有相同的宿主访问能力，必须经过发布方签名。无公钥时只接受与当前宿主记录逐文件相符的默认工作台 ZIP。旧版签名 `.rmtui` 仅供兼容读取。
 
-入口和基础交互初始化成功后调用 `updates.handshake`，传入 `{"api":3,"requires":["tools.catalog","sdk.workbench.v1","tasks.v1","tools.sourcePolicy"]}`。其中 `sdk.workbench.v1` 和 `tools.sourcePolicy` 为必需声明。参见[发送与授权协议](../docs/工作台架构.md#模型请求与来源授权)。不要等待对话等业务数据加载成功。宿主在 30 秒内未收到有效确认会按启动失败处理。
+入口和基础交互初始化成功后调用 `updates.handshake`，传入 `{"api":3,"requires":["tools.catalog","sdk.workbench.v1","tasks.v1","tools.sourcePolicy","tools.callerPolicy.v1"]}`。其中 `sdk.workbench.v1` 和 `tools.sourcePolicy` 为必需声明。管理调用方授权还需 `tools.callerPolicy.v1`，参见[工具授权与迁移](../docs/工具授权与迁移.md)。不要等待对话等业务数据加载成功。宿主在 30 秒内未收到有效确认会按启动失败处理。
 
-发布方使用自己保管的 Ed25519 PEM 私钥离线签名。私钥应存放在仓库和所有打包目录外。下列 PowerShell 示例中，`$key` 为私钥路径，`$zip` 为已构建的单个预装插件 ZIP 路径。
+发布方使用自己保管的 Ed25519 PEM 私钥离线签名。私钥应存放在仓库和所有打包目录外。下列 Windows x64 示例中，`$key` 为私钥路径，`$zip` 为已构建的单个预装插件 ZIP 路径。工作台独立归档直接使用同次整包构建的副本。
 
 ```powershell
 $env:RMT_RELEASE_PUBLIC_KEY = node tools/sign-release.mjs public $key
 npm run package:windows
-npm run package:ui-plugin -- workbench
-node tools/sign-release.mjs plugin dist/plugins/rmt-workbench-ui-1.6.0.zip $key dist/workbench-1.6.0.rmtplugin
+$uiVersion = (Get-Content -Raw -LiteralPath packs/workbench/plugin.json | ConvertFrom-Json).version
+node tools/sign-release.mjs plugin "dist/plugins/rmt-workbench-ui-$uiVersion-windows-x64.zip" $key "dist/workbench-$uiVersion.rmtplugin"
 node tools/sign-release.mjs plugin $zip $key dist/basic.rmtplugin
 ```
 
@@ -476,17 +494,20 @@ node tools/sign-release.mjs plugin $zip $key dist/basic.rmtplugin
 
 ## 声明宏动作
 
-标准 MCP 工具照常出现在对话工具列表中。要让某个工具也出现在宏动作库，在插件根目录的 `plugin.json` 中增加以下字段。示例使用 `mcp.json` 中的服务键 `translate` 和该服务返回的工具原名 `translate_text`。
+要让宏插件识别某个工具，在 `plugin.json` 中加入以下声明。示例使用 `mcp.json` 中的服务键 `translate` 和该服务返回的工具原名 `translate_text`。工具仍须通过 MCP `tools/list` 提供实际定义。
 
 ```json
 {
   "extensions": {
     "local.rmt.workbench": {
-      "tools": {
-        "translate/translate_text": {
-          "macro": true,
-          "category": "翻译",
-          "fieldOrder": ["text", "language"]
+      "requires": {"capabilities": ["mcp.metadata.v1"]},
+      "toolMetadata": {
+        "local.rmt.actions.v1": {
+          "translate/translate_text": {
+            "macro": true,
+            "category": "翻译",
+            "fieldOrder": ["text", "language"]
+          }
         }
       }
     }
@@ -494,15 +515,15 @@ node tools/sign-release.mjs plugin $zip $key dist/basic.rmtplugin
 }
 ```
 
-只需布尔值 `"macro": true` 即可加入。分类、图标、`fieldOrder` 和 `editors` 均可省略。列出的输入字段按指定顺序排列，其余字段仍会显示。用途和编辑提示留在清单里，不发给 MCP 服务，也不授予执行权限。宏动作库的可见性不改变对话中的选择或已有宏的绑定。修改后刷新插件列表，核对内容并重新信任。
+`"macro": true` 是 `local.rmt.actions.v1` 中约定的动作标记，由宏服务和编辑器解释。分类、图标、`fieldOrder` 和 `editors` 均可省略。列出的输入字段按指定顺序排列，其余字段仍会显示。元数据不作为调用参数发给 MCP 工具。宏动作库的可见性不改变对话中的选择或已有宏的绑定。修改后刷新插件列表，核对内容并重新信任。
 
 启动程序、调整窗口大小等操作可能让缓存的窗口编号失效。可在工具声明中设置 `"refreshWindows": true`，使后续按窗口条件定位的步骤重新获取窗口列表。此声明不会主动枚举窗口、自动重试动作或绕过授权。下一次定位仍要求匹配结果唯一。
 
-同时设置 `"macro":true` 和 `"macroOnly":true` 可让工作台只向宏提供该动作，对话模型无法选用。其他 MCP 客户端仍能直接发现和调用该工具。此设置不授予执行权限。
+如果该动作只供自动化运行，在 `toolMetadata` 同层加入 `"toolAudiences": {"translate/translate_text": ["automation"]}`。若原工具还用于录制和监测，应保留 `["automation", "recording", "monitor"]`，排除交互和手动视图。此范围不限定具体调用插件，也不授予执行权限。其他 MCP 客户端有自己的发现与授权规则。
 
 ### 多行输入与条件字段
 
-在工具声明中可用 `editors` 为字符串指定多行输入框，用 `fieldWhen` 按另一个枚举字段的值显示可选参数。例如[数据处理插件](data/macro.json)的「文本提取」仅在正则模式下要求填写表达式。
+在工具声明中可用 `editors` 为字符串指定多行输入框，用 `fieldWhen` 按另一个枚举字段的值显示可选参数。例如[数据处理插件](data/workbench.json)的「文本提取」仅在正则模式下要求填写表达式。
 
 ```json
 {
@@ -515,15 +536,15 @@ node tools/sign-release.mjs plugin $zip $key dist/basic.rmtplugin
 
 ### 分项编辑数组
 
-[组合搜索](vision/macro.json)设置 `"editors":{"targets":"rows"}`。在工具的输入结构中将 `targets` 声明为数组，用 `items.oneOf` 列出对象类型。每种对象的 `properties.type.const` 使用唯一非空字符串，例如 `image`、`color` 或 `text`。编辑器据此显示各类型的参数表单。也可展开「编辑 JSON」直接修改数组，插件仍需自行校验。
+[组合搜索](vision/workbench.json)设置 `"editors":{"targets":"rows"}`。在工具的输入结构中将 `targets` 声明为数组，用 `items.oneOf` 列出对象类型。每种对象的 `properties.type.const` 使用唯一非空字符串，例如 `image`、`color` 或 `text`。编辑器据此显示各类型的参数表单。也可展开「编辑 JSON」直接修改数组，插件仍需自行校验。
 
 ### 在对象中插入变量绑定
 
-可为对象字段声明 `"editors":{"variables":"bindings"}`。例如[变量计算](basic/macro.json)的表达式为 `单价 * 数量`，宏参数可写成 `{"variables":{"单价":{"$var":"宏.价格"},"数量":2},"expression":"单价 * 数量"}`。工作台先解析路径，插件只收到表达式和显式传入的值。独立 MCP 客户端直接传数字。
+可为对象字段声明 `"editors":{"variables":"bindings"}`。例如[变量计算](basic/workbench.json)的表达式为 `单价 * 数量`，宏参数可写成 `{"variables":{"单价":{"$var":"宏.价格"},"数量":2},"expression":"单价 * 数量"}`。宏服务先解析路径，插件只收到表达式和显式传入的值。独立 MCP 客户端直接传数字。
 
 ### 声明条件监测
 
-适合反复调用的只读工具可同时声明监测用途。下面的条目放在 `extensions.local.rmt.workbench.tools` 对象中。MCP 工具需声明只读，成功时返回含有对应字段的结构化结果。
+适合反复调用的只读工具可同时声明监测用途。在 `requires.capabilities` 中加入 `mcp.metadata.v1`，把下面的条目放在 `toolMetadata["local.rmt.actions.v1"]` 中。若配置 `toolAudiences`，应保留 `monitor` 供后台监测，宏运行中检测还需 `automation`。MCP 工具需声明只读，成功时返回含有对应字段的结构化结果。
 
 ```json
 {
@@ -539,17 +560,21 @@ node tools/sign-release.mjs plugin $zip $key dist/basic.rmtplugin
 
 ## 声明宏流程
 
-在 `plugin.json` 中把 `flows` 放在 `tools` 旁边。键为 `mcp.json` 中的服务名和工具原名。标题、说明和参数来自 MCP 工具定义。工作台把该工具放到宏的「流程控制」中，对话工具列表不会展示它。
+在 `plugin.json` 的 `toolMetadata` 中使用 `local.rmt.flows.v1` 命名空间。键为 `mcp.json` 中的服务键和工具原名。标题、说明和参数来自 MCP 工具定义。宏服务校验分支和 `_flow`，编辑器将有效流程放入「流程控制」。与[次数循环](basic/workbench.json)一样，示例将调用范围限制为自动化和录制，排除交互、监测和手动视图。
 
 ```json
 {
   "extensions": {
     "local.rmt.workbench": {
-      "flows": {
-        "basic/repeat_count": {
-          "icon": "branch",
-          "loop": true,
-          "branches": { "body": "重复执行" }
+      "requires": {"capabilities": ["mcp.metadata.v1"]},
+      "toolAudiences": {"basic/repeat_count": ["automation", "recording"]},
+      "toolMetadata": {
+        "local.rmt.flows.v1": {
+          "basic/repeat_count": {
+            "icon": "branch",
+            "loop": true,
+            "branches": { "body": "重复执行" }
+          }
         }
       }
     }
@@ -559,7 +584,7 @@ node tools/sign-release.mjs plugin $zip $key dist/basic.rmtplugin
 
 分支名使用 1 至 64 个字母、数字、下划线或短横线。每个分支都可以放入其他插件的动作、条件或流程。更新声明后，原有宏保留参数和分支，用户需核对变化后才能继续使用。
 
-工具的 `inputSchema.properties` 中须声明 `"_flow": {"type":"object"}`。工作台隐藏并填写这个参数，其余参数沿用普通工具表单。首次请求示例如下。
+工具的 `inputSchema.properties` 中须声明 `"_flow": {"type":"object"}`。宏编辑器隐藏这个参数，由宏服务在执行时填写，其余参数沿用普通工具表单。首次请求示例如下。
 
 ```json
 {"count":3,"_flow":{"state":null,"previous":null,"result":null}}
@@ -567,7 +592,7 @@ node tools/sign-release.mjs plugin $zip $key dist/basic.rmtplugin
 
 每次调用在 MCP 的 `structuredContent` 中返回一条指令。
 
-| 返回示例 | 工作台行为 |
+| 返回示例 | 宏服务行为 |
 | --- | --- |
 | `{"op":"run","branch":"body","state":1,"value":1}` | 将 `value` 绑定到用户设置的本轮变量，执行指定分支，完成后再次调用流程工具。 |
 | `{"op":"wait","milliseconds":500,"state":1}` | 等待正整数毫秒后再次调用。停止宏会中断等待。 |
@@ -580,16 +605,16 @@ node tools/sign-release.mjs plugin $zip $key dist/basic.rmtplugin
 可在流程声明中加入 `"loop": true`，让该流程支持「继续循环」和「跳出循环」。省略时，分支里的循环跳转交由最近一层声明了 `loop` 的外层循环处理。两种跳转都跳过本轮剩余动作及分支回传。
 
 - 「继续循环」会再次调用普通循环工具，保留上次的 `state`，`previous` 为刚才的分支名，`result` 为 `null`。逐项遍历直接进入下一项。
-- 「跳出循环」会直接离开该循环，结果为 `null`，工作台不会再调用该次循环的控制器。
-- 「结束宏」在任何分支都能直接结束本次运行。返回值只交给工作台，流程工具不会收到该值。
+- 「跳出循环」会直接离开该循环，结果为 `null`，宏服务不再调用该次循环的控制器。
+- 「结束宏」在任何分支都能直接结束本次运行。宏服务将返回值交给调用方，流程工具不会收到该值。
 
 工作台会在每次调用前检查插件和工具授权。允许一次只覆盖这次决策，选择「本次运行允许此工具」可覆盖同一宏接下来的决策。每个子动作仍单独检查授权。控制器可按[服务实例与并发](#服务实例与并发)配置隔离模式。
 
-可参考[基础插件的次数循环](basic/src/main.rs)和[外部双分支测试插件](../conformance/fixtures/flows.mjs)，后者的清单与操作示例在[实机测试](../conformance/flows-windows.mjs)中。
+可参考[基础插件的次数循环](basic/src/main.rs)和[外部双分支测试插件](../conformance/fixtures/flows.mjs)，新清单参照[流程声明](basic/workbench.json)。
 
 ### 逐项遍历
 
-任何流程工具都可在 `flows` 中声明 `each: true`，同时须设置 `loop: true`，不能启用 `probe` 或配置分支回传。例如[遍历数组](data/src/array.rs)的声明如下。
+在 `toolMetadata["local.rmt.flows.v1"]` 的流程条目中声明 `each: true` 时，还须设置 `loop: true`，不能启用 `probe` 或配置分支回传。例如[遍历数组](data/workbench.json)的声明如下，调用范围与上例相同。
 
 ```json
 {"data/for_each":{"branches":{"body":"循环体"},"loop":true,"each":true}}
@@ -597,11 +622,11 @@ node tools/sign-release.mjs plugin $zip $key dist/basic.rmtplugin
 
 工具接收普通流程的首次 `_flow` 参数，在 `structuredContent` 中返回 `{"op":"each","branch":"body","items":["甲","乙"]}`，失败时可返回 `error`。分支必须已声明，`items` 必须是最多 4096 项的数组。只有声明了 `each` 的流程可返回该指令，且成功时只能返回该指令。
 
-工作台只调用一次流程工具，按顺序执行指定分支。首轮变量为 `{"item":"甲","index":1,"count":2}`。子动作照常检查授权，支持断点、单步和停止。正常结束返回总项数，空数组返回 0，跳出循环返回 `null`。
+宏服务只调用一次流程工具，按顺序执行指定分支。首轮变量为 `{"item":"甲","index":1,"count":2}`。子动作照常检查授权，支持断点、单步和停止。正常结束返回总项数，空数组返回 0，跳出循环返回 `null`。
 
 ### 在流程中检测条件
 
-在某一项流程声明中加入 `"probe": true`，编辑器会让用户选择[支持轮询的只读动作](#声明条件监测)。以下片段放在 `flows` 中。
+在某一项流程声明中加入 `"probe": true`，编辑器会让用户选择[支持轮询的只读动作](#声明条件监测)。以下片段放在 `toolMetadata["local.rmt.flows.v1"]` 中，调用范围与上例相同。
 
 ```json
 {
@@ -612,9 +637,9 @@ node tools/sign-release.mjs plugin $zip $key dist/basic.rmtplugin
 }
 ```
 
-这类流程的 `_flow` 额外包含 `matched` 和 `elapsedMs`。首次调用时分别为 `null` 和 `0`。返回 `{"op":"check"}` 后，工作台校验检测动作与权限，对照该动作的 `condition` 判断结果。紧接着的调用会收到布尔值 `matched`，其他调用中该值为 `null`。从首次检测成功返回开始，`elapsedMs` 表示已过的毫秒数。检测错误会中断执行。
+这类流程的 `_flow` 额外包含 `matched` 和 `elapsedMs`。首次调用时分别为 `null` 和 `0`。返回 `{"op":"check"}` 后，宏服务校验检测动作，宿主核对调用授权，宏服务再对照该动作的 `condition` 判断结果。紧接着的调用会收到布尔值 `matched`，其他调用中该值为 `null`。从首次检测成功返回开始，`elapsedMs` 表示已过的毫秒数。检测错误会中断执行。
 
-完整检测结果保存在宏执行进程中。至少完成一次 `check` 后才能使用 `useSample`，提前引用会产生可捕获的流程错误。返回 `{"op":"run","branch":"matched","useSample":true}` 可把最近一次检测结果绑定到本轮变量。返回 `{"op":"done","useSample":true}` 可把它作为流程的最终输出。流程工具默认只得到判断结果。只有用户主动在参数或分支回传中引用具体数据时，工作台才将其传给对应的工具。
+完整检测结果保存在宏执行进程中。至少完成一次 `check` 后才能使用 `useSample`，提前引用会产生可捕获的流程错误。返回 `{"op":"run","branch":"matched","useSample":true}` 可把最近一次检测结果绑定到本轮变量。返回 `{"op":"done","useSample":true}` 可把它作为流程的最终输出。流程工具默认只得到判断结果。只有用户主动在参数或分支回传中引用具体数据时，宏服务才将其传给对应的工具。
 
 ## 定位与输入
 
@@ -686,7 +711,7 @@ node tools/sign-release.mjs plugin $zip $key dist/basic.rmtplugin
 
 后台目标可以被遮挡，必须可见且未最小化。工具不主动激活目标，也不移动系统指针。部分应用可能忽略消息或自行激活，检测到后台目标切到前台后会停止后续操作。结果会返回 `mode`、实际 `backend` 和 `verified: false`。后台的 `delivery: "posted"` 仅说明消息已投递。判断业务是否成功还需要检查目标应用的状态。
 
-工作台读取 `%USERPROFILE%\.rmt\rmt-input.json`，自定义数据目录时读取 `RMT_WORKBENCH_HOME` 下的同名文件。独立客户端可将键鼠服务的环境变量 `RMT_INPUT_CONFIG` 指向配置文件的绝对路径。配置文件使用 UTF-8，修改后重启键鼠服务或工作台。缺少文件时使用以下默认值，文件格式或设备编号错误时拒绝输入。
+预装键鼠插件通过 `RMT_INPUT_CONFIG` 读取 `%USERPROFILE%\.rmt\rmt-input.json`，自定义数据目录时读取 `RMT_WORKBENCH_HOME` 下的同名文件。独立客户端可将键鼠服务的环境变量 `RMT_INPUT_CONFIG` 指向配置文件的绝对路径。配置文件使用 UTF-8，修改后重启键鼠服务或工作台。缺少文件时使用以下默认值，文件格式或设备编号错误时拒绝输入。
 
 ```json
 {
@@ -712,14 +737,14 @@ node tools/sign-release.mjs plugin $zip $key dist/basic.rmtplugin
 
 ## 独立构建与更新
 
-在源码仓库根目录执行 `npm run build` 或 `npm run build:release`，分别在 `target\debug\plugins\` 或 `target\release\plugins\` 组装预装插件。版本来自各自的 `Cargo.toml`。已有完整构建时，可单独编译某项服务再重新组装，例如更新发布版文件插件。
+在源码仓库根目录执行 `npm run build` 或 `npm run build:release`，分别在 `target\debug\plugins\` 或 `target\release\plugins\` 组装预装插件。界面插件版本取自 `plugin.json`，原生工具取自各自的 `Cargo.toml`，原生服务的两份声明必须一致。已有完整构建时，可单独编译某项服务再重新组装，例如更新发布版文件插件。
 
 ```powershell
 cargo build --locked --release -p rmt-files
 node tools/stage-plugins.mjs --release
 ```
 
-`npm run package:windows` 在 `dist\` 下生成整包，在 `dist\plugins\` 下为每个预装插件生成独立 ZIP。独立 ZIP 根目录包含 `plugin.json`、`mcp.json`、`bin\<程序名>.exe` 和本说明。打包仅收录指定文件，不包含第三方插件、可选驱动和本机数据。
+`npm run package:windows` 在 `dist\` 下生成整包，在 `dist\plugins\` 下为随包插件生成独立 ZIP。MCP 工具 ZIP 包含 `plugin.json`、`mcp.json`、`bin\<程序名>.exe` 和本说明。原生服务包含清单、程序和第三方声明。界面插件与整包内对应 ZIP 逐字节相同。打包仅收录指定文件，不包含私下添加的插件、可选驱动和本机数据。
 
 工作台 0.6.0 起优先用[已签名的预装插件包](#独立更新包的制作与签名)，在「更新」里安装和回退。请确认来源、系统和架构匹配。使用 AHI 时需另行放回已核对的 DLL，回退前请移出。
 

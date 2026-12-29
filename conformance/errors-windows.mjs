@@ -5,7 +5,7 @@ import {createServer} from 'node:http'
 import {once} from 'node:events'
 import os from 'node:os'
 import path from 'node:path'
-import {getTargets,launch,replaceTestFrame,setValue} from './windows.mjs'
+import {policySource,getTargets,launch,replaceTestFrame,setValue} from './windows.mjs'
 
 const port=9403
 const temp=await mkdtemp(path.join(os.tmpdir(),'rmt-errors-'))
@@ -77,7 +77,7 @@ async function select(id){
 }
 async function policy(name,value){
   await click(role('tool-manage'))
-  await fill(role('policy-source'),value==='deny'?'global':'macro','change')
+  await fill(role('policy-source'),value==='deny'?'global':await policySource(app.main),'change')
   const input=role('tool-policy')+'[data-tool="'+name+'"]'
   await fill(input,value,'change')
   await wait('!'+el(role('tool-refresh'))+'.disabled && '+el(input)+'.value==='+JSON.stringify(value))

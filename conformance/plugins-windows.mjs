@@ -1,4 +1,4 @@
-import {trustFixtureMacro} from './windows.mjs'
+import {policySource,trustFixtureMacro} from './windows.mjs'
 // Full local plugin lifecycle with a real WebView, a loopback model and a disposable stdio service.
 import assert from 'node:assert/strict'
 import {once} from 'node:events'
@@ -265,7 +265,7 @@ try {
   await setValue(app.main,role('policy-source'),'global','change')
   await setValue(app.main,echoPolicy,'deny','change')
   await wait('global denial persisted',`!${element(role('tool-refresh'))}.disabled && ${element(echoPolicy)}?.value === 'deny' && !${element(echoPolicy)}.disabled`)
-  await setValue(app.main,role('policy-source'),'chat','change')
+  await setValue(app.main,role('policy-source'),await policySource(app.main,'ai','interactive'),'change')
   await wait('denied tool cannot be selected',`${element(echoBox)}?.disabled && !${element(echoBox)}.checked`)
   console.log('PASS chat-scoped approval, persistent permission across restart, revocation and blocked selection')
 

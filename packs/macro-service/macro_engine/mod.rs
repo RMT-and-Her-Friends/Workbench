@@ -2,7 +2,7 @@
 //! variables, window list and temporary permissions. It never enters the chat loop.
 use crate::{
     domain::Entry,
-    tool_executor::{Approval, Grants, Origin, Step, TargetStep, ToolSession},
+    tool_executor::{Approval, Grants, Options, Step, TargetStep, ToolSession},
     tools,
 };
 mod calls;
@@ -28,6 +28,43 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 pub use variables::Shared;
+
+fn execution_options() -> Options<'static> {
+    Options {
+        source: "macro",
+        remember_session: true,
+        return_hints: true,
+        report: Some(|group, name, value| {
+            let text = if matches!(
+                (group, name),
+                ("files", "view_image")
+                    | ("http", "http_request")
+                    | ("interaction", "request_input")
+                    | ("desktop", "capture_window")
+            ) {
+                crate::tool_executor::tools::summary(name, value)
+            } else {
+                let text = value.to_string();
+                let mut chars = text.chars();
+                let mut part: String = chars.by_ref().take(4096).collect();
+                if chars.next().is_some() {
+                    part.push('…');
+                }
+                part
+            };
+            let mut details = json!({"result":text});
+            if name == "list_windows" {
+                details["windows"] = value["windows"].clone();
+                details["truncated"] = value["truncated"].clone();
+            } else if name == "list_controls" && group == "uia" {
+                details["controls"] = value["controls"].clone();
+                details["truncated"] = value["truncated"].clone();
+            }
+            details
+        }),
+        ..Default::default()
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 struct Node {
@@ -246,7 +283,7 @@ impl Engine {
         stop: &'a AtomicBool,
     ) -> Run<'a> {
         Run {
-            tools: ToolSession::new(&self.approval, stop, grants, Origin::Macro),
+            tools: ToolSession::new(&self.approval, stop, grants, execution_options()),
             report,
             entries: &self.entries,
             list: self.list,
@@ -1468,11 +1505,7 @@ mod tests {
 
     #[test]
     fn previous_window_definition_only_accepts_original_title_argument() {
-        let pair = crate::plugins::bundled_tool("desktop", "window_exists")
-            .unwrap()
-            .saved_macro
-            .as_ref()
-            .unwrap();
+        let pair = &crate::mcp::definition::SAVED["desktop/window_exists"];
         let mut probe = entry("window_exists", |_| panic!("compile only"));
         probe.spec["definition"] = json!(pair.current);
         probe.spec["previousDefinition"] = json!(pair.previous);
@@ -1493,11 +1526,7 @@ mod tests {
 
     #[test]
     fn every_older_control_definition_requires_review_before_matching_a_path() {
-        let pair = crate::plugins::bundled_tool("uia", "find_control")
-            .unwrap()
-            .saved_macro
-            .as_ref()
-            .unwrap();
+        let pair = &crate::mcp::definition::SAVED["uia/find_control"];
         let mut probe = entry("find_control", |_| panic!("compile only"));
         probe.spec["group"] = json!("uia");
         probe.spec["definition"] = json!(pair.current);
@@ -1529,11 +1558,7 @@ mod tests {
 
     #[test]
     fn saved_macro_alias_keeps_current_parameters_and_grants() {
-        let pair = crate::plugins::bundled_tool("files", "write_file")
-            .unwrap()
-            .saved_macro
-            .as_ref()
-            .unwrap();
+        let pair = &crate::mcp::definition::SAVED["files/write_file"];
         let mut writer = entry("write_file", |_| panic!("compile only"));
         writer.spec = json!({"name":"write_file","plugin":"rmt-files","server":"files","group":"files",
             "rawName":"write_file","definition":pair.current,"previousDefinition":pair.previous,
@@ -2739,7 +2764,10 @@ mod tests {
             )
             .is_err()
         );
-        assert!(tools::prepare(&input, &simple.to_string(), &HashMap::new()).is_err());
+        assert!(
+            crate::tool_executor::tools::prepare(&input, &simple.to_string(), &HashMap::new())
+                .is_err()
+        );
         let mut other = input.clone();
         other.spec["group"] = json!("external");
         assert!(compile(simple.clone(), other).is_err());
@@ -3134,7 +3162,7 @@ mod tests {
                 .map(|i| action(&format!("n{i}"), "action", json!({})))
                 .collect(),
         );
-        for mode in ["chat", "deny", "stop"] {
+        for mode in ["session", "deny", "stop"] {
             let engine = Engine::new(&steps, vec![tool.clone()]).unwrap();
             let approval = engine.approval.clone();
             let cancelled = engine.cancelled.clone();
@@ -3155,7 +3183,7 @@ mod tests {
                 true
             });
             assert_eq!(asked.get(), 1);
-            assert_eq!(result.is_ok(), mode == "chat");
+            assert_eq!(result.is_ok(), mode == "session");
             assert_eq!(executed.load(Ordering::SeqCst), 30);
         }
     }

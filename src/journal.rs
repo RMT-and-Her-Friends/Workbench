@@ -472,11 +472,7 @@ impl<'a> Filter<'a> {
             source: text("source"),
             level: text("level"),
             trace: text("trace"),
-            item_id: id(if params.get("itemId").is_some() {
-                "itemId"
-            } else {
-                "macroId"
-            })?,
+            item_id: id("itemId")?,
             node_id: id("nodeId")?,
             q: text("q").trim().to_lowercase(),
             from: number("from", 0)?,

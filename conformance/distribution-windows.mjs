@@ -8,6 +8,7 @@ import {once} from 'node:events'
 import {readFileSync,writeFileSync,mkdirSync,mkdtempSync,cpSync,rmSync,readdirSync,existsSync,statSync} from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import {upgradeRange} from '../tools/release-variants.mjs'
 const base=mkdtempSync(path.join(os.tmpdir(),'rmt-distribution-'))
 const bin=path.join(base,'bin'),home=path.join(base,'profile'),github=path.join(base,'github'),mirror=path.join(base,'mirror')
 const before=path.resolve(process.argv[2]||'dist/online-bootstrap'),after=path.resolve(process.argv[3]||'dist/online-beta')
@@ -128,7 +129,7 @@ try{
   writeFileSync(path.join(bin,'rmt-test-source.txt'),baseUrl+'/releases/download/')
   writeFileSync(path.join(bin,'rmt-test.pub'),Buffer.from(publicKey.export({format:'jwk'}).x,'base64url').toString('base64'))
   for(const [layout,out,channel] of [['github',github,'beta'],['static',mirror,'stable']]){
-    run(process.execPath,['tools/distribute.mjs','--input',after,'--out',out,'--key',key,'--layout',layout,'--channel',channel,'--ui','9.0.0','--range','>=0.9.1, <1.0.0','--test'])
+    run(process.execPath,['tools/distribute.mjs','--input',after,'--out',out,'--key',key,'--layout',layout,'--channel',channel,'--ui','9.0.0','--range',upgradeRange(version,'0.9.1'),'--test'])
   }
   const seed=path.join(base,'seed')
   mkdirSync(path.join(seed,'macros'),{recursive:true})

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import {createHash} from 'node:crypto'
 import {execFileSync,spawnSync} from 'node:child_process'
 import {buildWorkspace,copySources} from './independent-ui.mjs'
 import {fileURLToPath,pathToFileURL} from 'node:url'
@@ -33,10 +34,20 @@ test('standalone UI package only ships declared files and stays out of the host'
   const dir=path.join(root,'plugins')
   mkdirSync(dir)
   writeFileSync(path.join(dir,name),readFileSync(zip))
-  const host=stageExtensions(root)
+  const inventory={}
+  const host=stageExtensions(root,inventory)
   assert(readdirSync(dir).includes(name))
   assert(!host.includes('plugins/'+name))
   assert(host.includes('plugins/rmt-workbench-ui.zip'))
+  assert.equal(host.length,Object.keys(inventory).length)
+  for(const [id,{files}] of Object.entries(inventory)){
+    const archive=path.join(dir,id+'.zip')
+    assert.deepEqual(Object.keys(files).sort(),contents(archive))
+    const entry=id==='rmt-chat'?'workspace-theme.js':'plugin.json'
+    const bytes=process.platform==='win32'?execFileSync('tar.exe',['-xOf',archive,entry]):
+      execFileSync('python3',['-c','import zipfile,sys; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]))',archive,entry])
+    assert.equal(createHash('sha256').update(bytes).digest('hex'),files[entry])
+  }
   const shell=contents(path.join(dir,'rmt-workbench-ui.zip'))
   assert(shell.includes('views/window.js')&&shell.includes('styles/shell.css')&&shell.includes('updates.js'))
   assert(!shell.some(file=>file.startsWith('workspace-')||file==='workspace.html'||file.includes('sdk/')||file==='protocol.js'))

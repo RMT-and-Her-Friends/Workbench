@@ -94,13 +94,13 @@ fn valid_key(key: &str) -> bool {
 // Require both endpoint and model. A standalone key must never be forwarded
 // to the default endpoint. Local services often need no key.
 fn defaults(get: impl Fn(&str) -> Option<String>) -> (String, String, String) {
-    if let Some(base) = get("RMT_AI_BASE_URL")
+    if let Some(base) = get("RMT_INPUT_BASE_URL")
         && let Ok(base) = validate_base(base.trim())
-        && let Some(model) = get("RMT_AI_MODEL")
+        && let Some(model) = get("RMT_INPUT_MODEL")
         && !model.trim().is_empty()
         && valid_model(&model)
     {
-        let key = get("RMT_AI_API_KEY").unwrap_or_default();
+        let key = get("RMT_INPUT_API_KEY").unwrap_or_default();
         if valid_key(&key) {
             return (base, model.trim().to_owned(), key);
         }
@@ -813,9 +813,9 @@ mod tests {
         let fallback = (LOCAL.to_owned(), String::new(), String::new());
         let profile = |base: Option<&str>, model: Option<&str>, key: Option<&str>| {
             defaults(|name| match name {
-                "RMT_AI_BASE_URL" => base.map(str::to_owned),
-                "RMT_AI_MODEL" => model.map(str::to_owned),
-                "RMT_AI_API_KEY" => key.map(str::to_owned),
+                "RMT_INPUT_BASE_URL" => base.map(str::to_owned),
+                "RMT_INPUT_MODEL" => model.map(str::to_owned),
+                "RMT_INPUT_API_KEY" => key.map(str::to_owned),
                 _ => panic!("unexpected variable"),
             })
         };

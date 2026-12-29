@@ -1,15 +1,19 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "rmt-macro-service",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "displayName": "宏服务",
   "description": "宏库、录制、触发器和执行引擎。",
   "extensions": {
     "local.rmt.workbench": {
       "requires": {
-        "host": ">=0.10.0, <1.0.0",
+        "host": ">=1.0.0, <2.0.0",
         "capabilities": [
+          "tools.callerPolicy.v1",
+          "mcp.metadata.v1",
           "services.capabilities.v1",
+          "services.approvals.v1",
+          "services.identity.v1",
           "services.initializers.v1",
           "services.resume.v1",
           "services.quiesce.v1",
@@ -23,6 +27,7 @@
         "permissions": [
           "data.root",
           "window.session",
+          "tools.catalog",
           "journal.write"
         ],
         "taskSource": "macro",
@@ -42,6 +47,7 @@
           "quiesce": true,
           "operations": {
             "open": {"result": {"type": "object", "properties": {"revision": {"type": "string"}, "library": {"type": "object"}, "referenceVersion": {"type": "integer"}}, "required": ["revision"]}},
+            "catalog": {"optional": true, "params": {"type":"object"}, "result": {"type":"array","items":{"type":"object","properties":{"definition":{"type":"string"},"macroDefinition":{"type":"string"}},"required":["definition","macroDefinition"]}}},
             "instances": {"result": {"type": "array"}},
             "ready": {"params": {"type": "object", "properties": {"revision": {"type": "string"}}, "required": ["revision"]}},
             "triggerGate": {"params": {"type": "object", "properties": {"revision": {"type": "string"}, "blocked": {"type": "boolean"}}, "required": ["revision", "blocked"]}},
@@ -68,9 +74,29 @@
             "repair": {"optional": true},
             "image": {"picker": "image", "timeout": 600000, "optional": true},
             "file": {"picker": "file", "timeout": 600000, "optional": true},
-            "decide": {"approval": "decision", "timeout": 120000},
-            "permission": {"approval": "permission", "write": true, "timeout": 120000, "target": "macroId", "itemLabel": "宏", "optional": true},
-            "importPackage": {"approval": "import", "write": true, "timeout": 120000, "itemKind": "macro", "itemLabel": "宏", "optional": true, "params": {"type": "object", "properties": {"revision": {"type": "string"}, "operationId": {"type": "string"}}, "required": ["revision"]}, "result": {"type": "object", "properties": {"revision": {"type": "string"}}, "required": ["revision"]}},
+            "decide": {
+              "approval": {
+                "kind": "action", "field": "decision", "target": "id",
+                "choices": {"once": "仅此一次", "chat": "本次运行允许此工具"},
+                "skip": ["deny"]
+              },
+              "timeout": 120000
+            },
+            "permission": {
+              "approval": {
+                "kind": "action", "field": "op", "target": "macroId", "onTicket": true,
+                "choices": {"trust": "信任以下宏。它们可按已设置的触发器自动运行，之后不再重复询问。"},
+                "skip": ["deny", "revoke", "unblock"]
+              },
+              "write": true, "timeout": 120000, "optional": true
+            },
+            "importPackage": {
+              "approval": {
+                "kind": "import", "field": "items", "itemKind": "macro", "itemLabel": "宏",
+                "notice": "导入不会立即执行，触发器默认关闭。以后运行时可操作桌面、文件或执行命令，不会再次询问信任。"
+              },
+              "write": true, "timeout": 120000, "optional": true, "params": {"type": "object", "properties": {"revision": {"type": "string"}, "operationId": {"type": "string"}}, "required": ["revision"]}, "result": {"type": "object", "properties": {"revision": {"type": "string"}}, "required": ["revision"]}
+            },
             "put": {"write": true, "timeout": 120000, "params": {"type": "object", "properties": {"revision": {"type": "string"}, "operationId": {"type": "string"}, "library": {"type": "object"}, "updates": {"type": "array"}}, "required": ["revision"]}, "result": {"type": "object", "properties": {"revision": {"type": "string"}}, "required": ["revision"]}},
             "restore": {"write": true, "optional": true, "params": {"type": "object", "properties": {"revision": {"type": "string"}, "id": {"type": "string"}, "operationId": {"type": "string"}}, "required": ["revision", "id"]}, "result": {"type": "object", "properties": {"revision": {"type": "string"}}, "required": ["revision"]}},
             "exportAction": {"write": true, "timeout": 120000, "optional": true},

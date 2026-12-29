@@ -29,20 +29,6 @@ export function fingerprint(entries){
   return hash.digest('hex')
 }
 
-function hostInputs(){
-  const manifest='packs/host-inputs.json',rules=json(manifest)
-  const packages={storage:Object.keys(json('packs/frontend.json')),capabilities:json('packs/services.json')}
-  const inputs=[manifest]
-  for(const [kind,paths] of Object.entries(rules)){
-    for(const [owner,file] of Object.entries(paths)){
-      if(!packages[kind]?.includes(owner)||!/^packs\/[-\w]+\/[-\w]+\.json$/.test(file))
-        throw Error('无效的宿主输入 '+owner+' '+file)
-      inputs.push(file)
-    }
-  }
-  return inputs
-}
-
 function cargoPackages(){
   // The workspace uses explicit [package] names and versions. Follow path
   // and inherited workspace dependencies without running cargo or build.rs.
@@ -60,13 +46,17 @@ function cargoPackages(){
     if(!name||!version||versions.get(name)!==version||packages.has(name))
       throw Error(file+' 的包名或版本与 Cargo.lock 不一致')
     const dir=path.posix.dirname(file)
+    const extension=dir+'/workbench.json'
+    const declared=/^metadata\.workbench\.extension\s*=\s*true\s*$/m.test(meta)
+    if(declared!==existsSync(path.join(root,extension)))throw Error(name+' 的扩展清单与 Cargo 声明不一致')
     const deps=[]
     for(const section of toml.split(/(?=^\[)/m)){
       if(!/^\[(?:target\..+\.)?(?:build-)?dependencies\]/.test(section))continue
       for(const match of section.matchAll(/^(rmt-[\w-]+)(?:\.workspace)?\s*=/gm))deps.push(match[1])
     }
     const sources=name===host?['build.rs',...files('src',/\.(?:rs|js|html|css|json)$/),...files('sdk',/\.js$/),
-      'packs/frontend.json','packs/services.json','packs/bundled.json',...hostInputs()]:files(dir,/\.rs$|^macro\.json$/)
+      'tools/stage-plugins.mjs','packs/frontend.json','packs/services.json','packs/bundled.json',
+      ...files('migrations',/\.json$/)]:files(dir,/\.(?:rs|json)$/)
     if(name==='rmt-tool-contract')sources.push('packs/bundled.json')
     packages.set(name,{name,version,sources:[file,...sources],deps})
   }

@@ -15,16 +15,15 @@ pub fn resolve(legacy: &Path) -> io::Result<PathBuf> {
 
 // Only import data used by this workbench. Leave runtime locks, WebView caches
 // and unrelated files belonging to previous applications in place.
-const DATA: &[&str] = &[
-    "ai",
-    "macros",
-    "plugins",
-    "plugin-data",
-    "plugins.enabled.json",
-    "plugins.permissions.json",
-    "rmt-input.json",
-    "window.json",
-];
+fn profile_entries() -> Vec<&'static str> {
+    let entries: Vec<&str> =
+        serde_json::from_str(include_str!("../migrations/profile-entries.json"))
+            .expect("frozen profile entries");
+    assert!(entries.iter().all(|entry| {
+        !entry.contains(['/', '\\', ':']) && Path::new(entry).file_name().is_some()
+    }));
+    entries
+}
 
 fn default_home(profile: &Path, legacy: &Path) -> io::Result<PathBuf> {
     let home = profile.join(".rmt");
@@ -34,7 +33,7 @@ fn default_home(profile: &Path, legacy: &Path) -> io::Result<PathBuf> {
     }
 
     let mut entries = Vec::new();
-    for name in DATA {
+    for name in profile_entries() {
         if legacy.join(name).try_exists()? {
             entries.push(name);
         }
@@ -136,6 +135,7 @@ mod tests {
             "ai/chats/chat.json",
             "ai/settings.json",
             "macros/library.json",
+            "macro-tool-contracts.json",
             "plugins/test/plugin.json",
             "plugin-data/test/config",
             "plugins.enabled.json",
@@ -150,7 +150,7 @@ mod tests {
             fs::write(file, path).unwrap();
         }
         assert_eq!(default_home(&profile, &old).unwrap(), home);
-        for name in DATA {
+        for name in profile_entries() {
             assert!(home.join(name).exists());
             assert!(old.join(name).exists());
         }

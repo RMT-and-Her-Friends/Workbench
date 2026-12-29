@@ -1,7 +1,7 @@
 // Each group is a complete UI action. Partial providers keep the basic
 // editor and unrelated actions, including local AI-independent inspection.
 export const optionalOperations=Object.freeze(Object.fromEntries(Object.entries({
-  versions:['versions','version','restore'],
+  catalog:['catalog'],versions:['versions','version','restore'],
   recording:['record','windows'],
   windowPicker:['windows'],controlPicker:['windows','controls'],locate:['locate'],
   filePicker:['file'],imagePicker:['image'],debug:['debug'],repair:['repair'],pause:['pause'],

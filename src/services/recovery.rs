@@ -5,7 +5,7 @@ use super::*;
 use worker::IdleProbe;
 
 const STALE: &str = "服务连接或恢复请求已变化，请刷新服务状态。";
-const BUSY: &str = "服务仍在处理任务，请先正常结束运行或录制。";
+const BUSY: &str = "服务仍在处理任务，请先正常结束相关操作。";
 const EXPIRED: &str = "恢复确认已过期，请重新检查服务。";
 
 enum Step {

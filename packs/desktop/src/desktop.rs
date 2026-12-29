@@ -248,8 +248,10 @@ mod tests {
     #[test]
     fn every_action_needs_individual_confirmation() {
         let entries = catalog();
-        let metadata: Value = serde_json::from_str(include_str!("../macro.json")).unwrap();
-        let actions = metadata["tools"].as_object().unwrap();
+        let metadata: Value = serde_json::from_str(include_str!("../workbench.json")).unwrap();
+        let actions = metadata["toolMetadata"]["local.rmt.actions.v1"]
+            .as_object()
+            .unwrap();
         assert_eq!(entries.len(), actions.len() + 1);
         for spec in entries {
             let name = spec["name"].as_str().unwrap();

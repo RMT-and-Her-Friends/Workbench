@@ -414,7 +414,9 @@ pub(crate) fn serve(
                         "catalogRevision",
                         "host",
                         "tools",
-                        "flows",
+                        "policyDomains",
+                        "policyMigration",
+                        "pluginRevision",
                         "servers",
                         "plugins",
                         "pluginWarnings",
@@ -451,7 +453,11 @@ pub(crate) fn serve(
                 .and_then(|job| {
                     job.approval.decide(
                         params["ticket"].as_str().unwrap_or_default(),
-                        params["decision"].as_str().unwrap_or_default(),
+                        match params["decision"].as_str().unwrap_or_default() {
+                            "chat" => "session",
+                            "chat-plugin" => "session-plugin",
+                            other => other,
+                        },
                     )
                 })
                 .map(|_| Value::Null),
@@ -500,8 +506,8 @@ pub(crate) fn serve(
                 Value::Null
             }),
             Operation::MacroEditor => Ok(Edit.options(&store, &[])),
-            Operation::Organizers => Ok(Organize.options(&store, &registry.recording_entries())),
-            Operation::Repairers => Ok(Repair.options(&store, &registry.macro_entries())),
+            Operation::Organizers => Ok(Organize.options(&store, &registry.entries())),
+            Operation::Repairers => Ok(Repair.options(&store, &registry.entries())),
             Operation::EditMacro
             | Operation::Organize
             | Operation::Repair

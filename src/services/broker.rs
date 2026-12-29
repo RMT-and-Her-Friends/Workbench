@@ -2,7 +2,7 @@
 //! their connection. A click guard is re-entered at dispatch, never cached.
 use super::*;
 use crate::domain::{CallError, Dispatch, Entry};
-use crate::tool_grants::{ToolGrant, ToolSet};
+use crate::tool_grants::{Source, ToolGrant, ToolSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 struct Flight {
     cancel: Arc<AtomicBool>,
@@ -16,6 +16,8 @@ impl Drop for Flight {
 #[derive(Default)]
 pub(super) struct Broker {
     service: String,
+    caller: String,
+    stamp: String,
     permissions: HashSet<String>,
     tool_sets: HashMap<String, ToolGrant>,
     input: Option<DesktopKeys>,
@@ -78,6 +80,8 @@ impl Broker {
     pub fn new(provider: &Provider) -> Self {
         Self {
             service: provider.id.clone(),
+            caller: provider.name.clone(),
+            stamp: provider.stamp.clone(),
             permissions: provider.permissions.clone(),
             tool_sets: ToolGrant::parse(&provider.contract["toolSets"]).unwrap_or_default(),
             input: (provider.contract["shortcuts"] == true).then(DesktopKeys::default),
@@ -88,7 +92,7 @@ impl Broker {
     }
     fn authorize(&self, op: &str) -> Result<(), String> {
         let permission = match op {
-            "snapshot" | "skill" | "expand" => "tools.catalog",
+            "snapshot" | "skill" => "tools.catalog",
             "remember" => "tools.remember",
             "log" => "journal.write",
             // Entries and shortcuts are checked against the precise grant below.
@@ -139,7 +143,6 @@ impl Broker {
                     let command = v["command"].as_str().ok_or("缺少技能指令")?;
                     Ok(Some(Value::String(registry.skill(command)?)))
                 }
-                "expand" => super::legacy::expand(registry, v["messages"].take()).map(Some),
                 "entries" => {
                     let mode = v["mode"].as_str().ok_or("缺少工具集")?;
                     if self.batches.len() >= 256 && !self.batches.contains_key(&key) {
@@ -152,7 +155,8 @@ impl Broker {
                     } else {
                         None
                     };
-                    let entries = registry.service_entries(grant, monitor)?;
+                    let source = Source::service(grant.set.domain(), &self.caller, &self.stamp);
+                    let entries = registry.service_entries(source, grant, monitor)?;
                     let list = entries
                         .iter()
                         .map(|e| json!({"spec":e.spec,"remember":self.permissions.contains("tools.remember") && e.remember.is_some()}))
@@ -277,7 +281,7 @@ mod tests {
         let limited = Broker::new(&provider);
         assert_eq!(limited.tool_sets["selected"].set, ToolSet::Automation);
         assert!(limited.input.is_none());
-        for op in ["log", "snapshot", "skill", "expand", "remember"] {
+        for op in ["log", "snapshot", "skill", "remember"] {
             assert!(limited.authorize(op).is_err());
         }
         provider.permissions.insert("tools.catalog".into());
@@ -287,7 +291,6 @@ mod tests {
         assert!(richer.input.is_some());
         assert!(richer.authorize("log").is_ok());
         assert!(richer.authorize("snapshot").is_ok());
-        assert!(richer.authorize("expand").is_ok());
         assert!(richer.authorize("skill").is_ok());
         assert!(richer.authorize("remember").is_err());
         assert!(limited.authorize("snapshot").is_err());

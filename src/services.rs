@@ -6,7 +6,6 @@ mod discovery;
 mod health;
 mod recovery;
 pub(crate) use control::TaskChannel;
-mod legacy;
 mod process;
 mod shortcuts;
 mod startup;
@@ -64,9 +63,20 @@ impl Provider {
         if self.startup.after_discovery && !catalog.tools_ready() {
             return Some("正在加载服务所需的工具。".into());
         }
-        tools.missing_tool(catalog.revision, &self.startup.tools)
+        tools.missing_tool(
+            catalog.revision,
+            &self.startup.tools,
+            &self.name,
+            &self.stamp,
+        )
     }
     fn command(&self) -> Result<Command, String> {
+        self.command_with(|name| std::env::var_os(name))
+    }
+    fn command_with(
+        &self,
+        binding: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> Result<Command, String> {
         let mut cmd = if let Some(file) = &self.executable {
             let mut c = Command::new(self.path.join(file));
             c.arg("--serve");
@@ -82,9 +92,11 @@ impl Provider {
                 cmd.env(key, value);
             }
         }
-        for key in &self.environment {
-            if let Some(value) = std::env::var_os(key) {
-                cmd.env(key, value);
+        // The verified installation stamp includes the path, manifest, contents
+        // and install revision. No value enters the hello, catalog or logs.
+        for slot in &self.inputs {
+            if let Some(value) = binding(&format!("RMT_SERVICE_INPUT_{}_{slot}", self.stamp)) {
+                cmd.env(format!("RMT_INPUT_{slot}"), value);
             }
         }
         #[cfg(windows)]
@@ -109,7 +121,7 @@ impl Provider {
     }
     fn hello(&self, root: &Path) -> Result<Value, String> {
         let mut hello = json!({"api":rmt_workbench::platform::RUNTIME_API,"service":self.id,"version":self.version,"ping":true,
-            "permissions":self.permissions});
+            "providerStamp":self.stamp,"permissions":self.permissions});
         if self.contract["contractId"].is_string() {
             hello["registration"] = json!(1);
         }
@@ -516,9 +528,9 @@ impl Hub {
             return Some((check.request, check.probes));
         }
         let detail = if check.name.is_some() {
-            "请先结束该服务的任务与录制。"
+            "该服务仍在使用中，请先结束相关操作。"
         } else {
-            "仍有任务、录制或对话进行中，请结束后再重启。"
+            "仍有任务或服务正在运行，请结束相关操作后再重启。"
         };
         self.output.reject(&check.request, detail.into());
         None
@@ -827,26 +839,114 @@ mod tests {
         let root = Path::new("profile");
         let exe = format!("bin/engine{}", std::env::consts::EXE_SUFFIX);
         let service = provider(
-            "rmt-macro-service",
+            "cache-service",
             json!({
-                "provides":{"macro":1},"executable":exe
+                "provides":{"cache":1},"executable":exe
             }),
         );
         let cmd = service.command().unwrap();
         assert_eq!(cmd.get_program(), service.path.join(&exe));
         assert_eq!(cmd.get_args().next().unwrap(), "--serve");
-        assert!(cmd.get_envs().all(|(key, _)| key != "RMT_AI_API_KEY"));
+        assert!(
+            cmd.get_envs()
+                .all(|(key, _)| !key.to_string_lossy().starts_with("RMT_INPUT_"))
+        );
         assert_eq!(
             service.hello(root).unwrap(),
             json!({
-                "api":1,"service":"macro","version":1,"permissions":[],"ping":true
+                "api":1,"service":"cache","version":1,"permissions":[],"ping":true,"providerStamp":"grant"
             })
         );
         assert!(
             service
-                .task(json!({"id":"demo","source":"macro"}))
+                .task(json!({"id":"demo","source":"cache"}))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn independent_service_process_receives_only_slots_bound_to_its_installation() {
+        use std::fs;
+        let home = dunce::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("rmt-inputs-{}", rmt_workbench::storage::unique()));
+        let bundled = home.join("app");
+        let root = home.join("plugins").join("example-service");
+        fs::create_dir_all(&bundled).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let mut doc: Value = serde_json::from_str(include_str!(
+            "../packs/examples/service-provider/plugin.json"
+        ))
+        .unwrap();
+        let ext = &mut doc["extensions"]["local.rmt.workbench"];
+        ext["requires"]["capabilities"] = json!(["services.inputs.v1"]);
+        ext["runtimeService"]["permissions"] = json!(["service.inputs"]);
+        ext["runtimeService"]["inputs"] = json!(["REGION", "PATH"]);
+        fs::write(root.join("plugin.json"), doc.to_string()).unwrap();
+        fs::write(
+            root.join("server.mjs"),
+            r#"
+            const slots = Object.keys(process.env).filter(k=>/^RMT_(SERVICE_)?INPUT_/i.test(k))
+            process.stdout.write(JSON.stringify({slots,region:process.env.RMT_INPUT_REGION}))
+        "#,
+        )
+        .unwrap();
+        let activate = || {
+            let p = Catalog::load(&home, &bundled, None)
+                .unwrap()
+                .plugins
+                .remove(0);
+            assert!(!p.enabled);
+            let change =
+                serde_json::from_value(json!({"name":p.name,"stamp":p.stamp,"enabled":true}))
+                    .unwrap();
+            Catalog::load(&home, &bundled, Some(change))
+                .unwrap()
+                .runtime("echo")
+                .unwrap()
+        };
+        let p = activate();
+        let bindings = HashMap::from([
+            (format!("RMT_SERVICE_INPUT_{}_REGION", p.stamp), "north"),
+            (format!("RMT_SERVICE_INPUT_{}_SECRET", p.stamp), "private"),
+            (
+                format!("RMT_SERVICE_INPUT_{}_PATH", "a".repeat(64)),
+                "other",
+            ),
+            ("PATH".to_owned(), "ambient"),
+        ]);
+        let probe = |service: &Provider| {
+            crate::plugins::validate_runtime_entry(&root, &service.name, &service.stamp, &home)
+                .unwrap();
+            let output = service
+                .command_with(|key| bindings.get(key).map(Into::into))
+                .unwrap()
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "fixture returned {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()
+        };
+        assert_eq!(
+            probe(&p),
+            json!({"slots":["RMT_INPUT_REGION"],"region":"north"})
+        );
+        assert!(!p.hello(&home).unwrap().to_string().contains("north"));
+        doc["version"] = json!("2.0.0");
+        fs::write(root.join("plugin.json"), doc.to_string()).unwrap();
+        let revised = activate();
+        assert_ne!(p.stamp, revised.stamp);
+        assert_eq!(probe(&revised), json!({"slots":[]}));
+        doc["name"] = json!("example-other");
+        fs::write(root.join("plugin.json"), doc.to_string()).unwrap();
+        let other = activate();
+        assert_ne!(p.stamp, other.stamp);
+        assert_eq!(probe(&other), json!({"slots":[]}));
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -856,7 +956,7 @@ mod tests {
             json!({"script":"server.mjs"}),
             json!({"executable":"bin/custom.exe"}),
         ] {
-            let mut spec = json!({"provides":{"ai":1},"taskSource":"chat","background":true,
+            let mut spec = json!({"provides":{"sync":1},"taskSource":"transfer","background":true,
                 "permissions":["data.root","window.session","tools.catalog"]});
             spec.as_object_mut()
                 .unwrap()
@@ -865,15 +965,15 @@ mod tests {
             let handshake = p.hello(root).unwrap();
             assert_eq!(handshake["root"], json!(root));
             assert!(handshake["window"].is_string());
-            assert_eq!(handshake["taskSource"], "chat");
+            assert_eq!(handshake["taskSource"], "transfer");
             assert!(p.background);
-            assert!(p.task(json!({"id":"a","source":"macro"})).is_none());
+            assert!(p.task(json!({"id":"a","source":"other"})).is_none());
             assert!(p.task(json!({"id":"ext:foreign:run"})).is_none());
             assert_eq!(
                 p.task(json!({"id":"a","external":true,"timeline":[1],
                 "artifacts":["forged"],"count":17,"revision":42}))
                     .unwrap(),
-                json!({"id":"a","source":"chat"})
+                json!({"id":"a","source":"transfer"})
             );
         }
     }

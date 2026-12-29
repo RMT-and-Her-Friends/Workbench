@@ -1,5 +1,5 @@
 //! One service binding per caller. All tools in the same invocation of the
-//! macro engine or agent share it. Entries do not keep retired services alive.
+//! service or workspace share it. Entries do not keep retired services alive.
 use super::{
     CallError, Connection, Server, State,
     logging::{Call, CallTrace, SessionLog},

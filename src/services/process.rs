@@ -216,6 +216,54 @@ fn validate(project: &Project) -> Result<(), String> {
 fn artifacts_for_stage(dir: &Path, step: usize) -> Vec<PathBuf> {
     vec![dir.join(format!("{step}.log"))]
 }
+// Local project grants select the exact commands. They do not grant those
+// commands access to service inputs or unrelated ambient credentials.
+fn build_environment(cmd: &mut Command) {
+    cmd.env_clear();
+    for key in [
+        "PATH",
+        "PATHEXT",
+        "SystemRoot",
+        "SystemDrive",
+        "ComSpec",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "COMMONPROGRAMFILES",
+        "USERPROFILE",
+        "HOME",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "LANG",
+        "LC_ALL",
+        "USERNAME",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "OS",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "RUSTUP_TOOLCHAIN",
+        "VSINSTALLDIR",
+        "VCINSTALLDIR",
+        "VCToolsInstallDir",
+        "VCToolsRedistDir",
+        "WindowsSdkDir",
+        "WindowsSDKVersion",
+        "INCLUDE",
+        "LIB",
+        "LIBPATH",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+}
 fn execute(
     project: Project,
     dir: &Path,
@@ -232,6 +280,7 @@ fn execute(
         artifacts.push(log.clone());
         on_step(i + 1, &stage.name);
         let mut cmd = Command::new(stage.exe);
+        build_environment(&mut cmd);
         cmd.current_dir(&project.cwd)
             .args(stage.args)
             .env("RMT_BUILD_OUTPUT", dir)
@@ -286,6 +335,19 @@ fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_commands_cannot_inherit_service_bindings() {
+        let mut cmd = Command::new("unused");
+        cmd.env("RMT_SERVICE_INPUT_example_TOKEN", "sensitive")
+            .env("RMT_INPUT_TOKEN", "sensitive")
+            .env("UNRELATED_KEY", "sensitive");
+        build_environment(&mut cmd);
+        assert!(
+            cmd.get_envs()
+                .all(|(_, v)| v.is_none_or(|v| v != "sensitive"))
+        );
+    }
 
     #[test]
     fn stage_completion_and_cancellation_share_the_process_owner() {

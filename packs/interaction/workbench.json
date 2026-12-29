@@ -1,0 +1,32 @@
+{
+  "requires": {"capabilities":["mcp.metadata.v1"]},
+  "toolAudiences": {
+    "interaction/request_input": [
+      "automation",
+      "recording",
+      "monitor"
+    ],
+    "interaction/show_notification": [
+      "automation",
+      "recording",
+      "monitor"
+    ]
+  },
+  "toolMetadata": {
+    "local.rmt.actions.v1": {
+      "interaction/request_input": {
+        "macro": true, "category": "交互与通知", "icon": "pen",
+        "fieldOrder": ["mode","prompt","initial","options","timeout_ms"],
+        "fieldWhen": {
+          "options": {"field":"mode","values":["单选","多选"],"required":true},
+          "initial": {"field":"mode","values":["文本","数字"]}
+        }
+      },
+      "interaction/show_notification": {
+        "macro": true, "category": "交互与通知", "icon": "clock",
+        "fieldOrder": ["text","duration_ms","countdown","wait"],
+        "editors":{"text":"multiline"}
+      }
+    }
+  }
+}

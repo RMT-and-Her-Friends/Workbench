@@ -66,8 +66,19 @@ async function permissions({ home, service, start, wait, ui, click, configure, s
   assert.equal(server.requests.length, 1)
   await click('allow-always')
   await received('甲文件读取完毕')
+  async function checkSources() {
+    if(baseline)return
+    const {policyDomains,tools}=await ui("import('./protocol.js').then(({request})=>request('tools.catalog'))")
+    const read=tools.find(t=>t.plugin==='rmt-files'&&t.rawName==='read_file')
+    const selected=(service,set)=>read.policies[policyDomains.find(d=>d.service===service&&d.set===set).id]
+    assert.equal(selected('ai','interactive').approval,false)
+    assert.equal(selected('macro','automation').approval,true)
+    assert.equal(selected('macro','recording').approval,true)
+  }
+  await checkSources()
   const after = await run()
   await start()
+  await checkSources()
   const restarted = await run()
   assert.equal(server.requests.length, 2)
   const result = server.requests[1].messages.find(m => m.role === 'tool')

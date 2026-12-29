@@ -8,7 +8,7 @@ import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import {createInterface} from 'node:readline'
-import {getTargets,launch,nativeWindow,replaceTestFrame,root,setValue,sleep,startProcess,until} from './windows.mjs'
+import {policySource,getTargets,launch,nativeWindow,replaceTestFrame,root,setValue,sleep,startProcess,until} from './windows.mjs'
 
 const temp=await mkdtemp(path.join(os.tmpdir(),'rmt-triggers-'))
 const home=path.join(temp,'profile'),library=path.join(home,'macros','library.json')
@@ -216,7 +216,7 @@ async function backgroundInput(){
 async function policy(mode){
   await click('new-chat')
   await click('tool-manage')
-  await setValue(app.main,role('policy-source'),'macro','change')
+  await setValue(app.main,role('policy-source'),await policySource(app.main),'change')
   const selector=role('tool-policy')+'[data-tool="find_image"]'
   await setValue(app.main,selector,mode,'change')
   await wait('!'+el(role('tool-refresh'))+'.disabled && '+el(selector)+'.value==="'+mode+'"')

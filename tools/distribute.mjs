@@ -4,8 +4,9 @@ import {execFileSync} from 'node:child_process'
 import {mkdirSync,readFileSync,readdirSync,unlinkSync,writeFileSync} from 'node:fs'
 import path from 'node:path'
 import {checkRelease} from './check-release-versions.mjs'
+import {uiModules,workspaceAssets} from './workspace-assets.mjs'
 import {parseArgs} from 'node:util'
-import {distributionVariant,validateVariants,targetName} from './release-variants.mjs'
+import {distributionVariant,validateVariants,targetName,upgradeRange} from './release-variants.mjs'
 
 const {values:o}=parseArgs({options:{
   input:{type:'string',multiple:true},variants:{type:'boolean'},out:{type:'string'},key:{type:'string'},test:{type:'boolean'},
@@ -43,6 +44,27 @@ const ensure=file=>{mkdirSync(path.dirname(file),{recursive:true});return file}
 const write=(file,bytes)=>writeFileSync(ensure(file),bytes,{flag:'wx'})
 const shell='rmt-workbench-ui'
 const shellPath='plugins/'+shell+'.zip'
+const frontends=read('packs/frontend.json')
+
+// A package name alone is not evidence of an official UI build. Check every
+// source and generated file even when publishing without a host archive.
+function verifyFrontend(name,zip,hostZip){
+  const dir=path.join('packs',name.slice(4))
+  const manifest=read(path.join(dir,'plugin.json'))
+  const ext=manifest.extensions?.['local.rmt.workbench']
+  if(manifest.name!==name||ext?.frontend?.api!==1||ext.workbench||ext.runtimeService)
+    throw Error('Invalid UI release source '+name)
+  if(hostZip&&!extract(hostZip,'plugins/'+name+'.zip').equals(readFileSync(zip)))
+    throw Error('Standalone UI differs from the distribution: '+name)
+  const expected=[...frontends[name],...uiModules(ext)].sort()
+  const files=execFileSync(tar,['-tf',zip],{encoding:'utf8',windowsHide:true}).trimEnd().split(/\r?\n/).sort()
+  if(JSON.stringify(files)!==JSON.stringify(expected))throw Error('Unexpected UI release files: '+name)
+  const generated=workspaceAssets(dir,ext.frontend)
+  for(const file of expected){
+    const bytes=generated.get(file)??readFileSync(path.join(dir,file))
+    if(!extract(zip,file).equals(bytes))throw Error('UI release content mismatch: '+name+'/'+file)
+  }
+}
 
 // Edit only a new copy. Keep entry timestamps stable so both channels can
 // reference the same immutable archive. Do not extract a release into a tree.
@@ -85,13 +107,14 @@ function add(target,kind,doc,origin,requires,ext,build,suffix=''){
     notes:notes[name]??doc.description??displayName+' '+version})
 }
 function stage(input){
-  let bundledShell, bundleTarget, hasFrontend=false
+  let bundledShell, bundleTarget, hostZip, hasFrontend=false
   if(['all','workbench'].includes(only)){
     const meta=read(path.join(input,'rmt-version.json'))
     if(meta.local||meta.test!==test||!['x64','x86','arm64'].includes(meta.arch)||meta.draft!==draft||'workbenchZip' in meta)
       throw Error('Expected a standard build with matching mode and architecture')
     bundleTarget={os:'windows',arch:meta.arch}
     const zip=path.join(input,'rmt-workbench-'+meta.version+'-'+targetName(bundleTarget)+'.zip')
+    hostZip=zip
     if(JSON.stringify(JSON.parse(extract(zip,'rmt-version.json')))!==JSON.stringify(meta))throw Error('Incorrect build marker')
     for(const file of ['rmt-workbench.exe','rmt-updater.exe']){
       const bytes=extract(zip,file)
@@ -101,7 +124,9 @@ function stage(input){
     // transition OTA carries the unmodified ZIP in the signed version marker.
     // The manually installed archive always uses the regular plugin layout.
     const bridge=meta.version==='0.9.7'
-    const host=o.range??(bridge?'>=0.9.5, <1.0.0':'>=0.9.7, <1.0.0')
+    // The historical private 0.9.2 rehearsal had its own 0.9.1 bootstrap.
+    const bootstrap=draft&&only==='all'&&meta.version==='0.9.2'?'0.9.1':undefined
+    const host=o.range??upgradeRange(meta.version,bootstrap)
     if(bridge||only==='all'){
       bundledShell=extract(zip,shellPath)
       if(!bundledShell.length||bundledShell.length>16*1024*1024)throw Error('Invalid bundled workbench plugin')
@@ -145,7 +170,9 @@ function stage(input){
         continue
       }
       if(only==='frontend')continue
-      const origin=bundled.includes(doc.name)?'bundled':optional.includes(doc.name)?'optional':'community'
+      const frontend=Object.hasOwn(frontends,doc.name)
+      if(frontend)verifyFrontend(doc.name,zip,hostZip)
+      const origin=bundled.includes(doc.name)?'bundled':optional.includes(doc.name)||frontend?'optional':'community'
       if(origin==='community'&&doc.name!=='text-utils')throw Error('Unlisted community plugin '+doc.name)
       const requires=ext?.requires??{}
       add(target,'plugin',doc,origin,requires,origin==='community'?'zip':'rmtplugin',

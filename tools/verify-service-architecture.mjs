@@ -21,11 +21,15 @@ mkdirSync(temp,{recursive:true})
 const env={...process.env,CARGO_TARGET_DIR:target,TEMP:temp,TMP:temp,
   CARGO_BUILD_JOBS:'1',RUST_TEST_THREADS:'1',CARGO_PROFILE_DEV_DEBUG:'0'}
 const node=process.execPath
-function run(command,...args){
+function execute(command,...args){
   console.log('RUN',path.basename(command),...args)
   const result=spawnSync(command,args,{cwd:root,env,stdio:'inherit',windowsHide:true})
   if(result.error)throw result.error
-  if(result.status!==0)process.exit(result.status??1)
+  return result.status??1
+}
+function run(...args){
+  const code=execute(...args)
+  if(code!==0)process.exit(code)
 }
 
 // windowsHide alone only hides the console. A real WebView can still take
@@ -74,16 +78,20 @@ if(!binary.includes('RMT-DISTRIBUTION-TEST-V1')||!binary.includes('RMT-ARCHITECT
   throw Error('需要带有独立审批测试通道的调试构建，已停止窗口验收')
 Object.assign(env,{RMT_WORKBENCH_EXE:exe,RMT_TEST_DISTRIBUTION:'1',RMT_REVIEW_FIXTURES:'1'})
 const suites=['service-scheduling','workspace-resilience','service-replacement','platform','compact-shell','workspace-plugins',
-  'recovery','drafts','task-center','trigger-gate','macro-access','source-policy','journal']
+  'recovery','drafts','task-center','trigger-gate','macro-access','macro-upgrade','source-policy','journal','compatibility','flows','ai','ai-tools','ai-recovery']
 const suite=env.RMT_TEST_SUITE
-if(suite&&!suites.includes(suite))throw Error('未知验收场景 '+suite)
+const selected=suite?suite.split(','):suites
+for(const name of selected)if(!suites.includes(name))throw Error('未知验收场景 '+name)
 if(!suite){
   run(node,'conformance/native-cancellation.mjs')
   run(node,'conformance/mcp-interop.mjs','--debug')
 }
-for(const name of suite?[suite]:suites){
+const failed=[]
+for(const name of selected){
   const args=[]
   if(name==='drafts'&&env.RMT_ARCHITECTURE_MODE==='no-tray')args.push('--close-without-tray')
   if(name==='task-center')args.push('--reconnect','--panel-only')
-  run(node,'conformance/'+name+'-windows.mjs',...args)
+  if(name==='ai-recovery')args.push('--reconnect')
+  if(execute(node,'conformance/'+name+'-windows.mjs',...args)!==0)failed.push(name)
 }
+if(failed.length)throw Error('验收失败 '+failed.join(', '))

@@ -42,14 +42,17 @@ impl Registry {
             }
             let private = server.private.try_lock().ok()?;
             let state = private.get(&key)?.state.try_lock().ok()?;
-            let (definition, domain, revision) = state.preview_definition.as_ref()?;
+            let (definition, source, revision) = state.preview_definition.as_ref()?;
+            if !active.source_active(source) {
+                return None;
+            }
             let tool = state
                 .tools
                 .iter()
                 .find(|tool| tool["definition"] == *definition)?;
             let access = active
                 .rules
-                .access(*domain, &server.plugin, &server.stamp, tool);
+                .access(source, &server.plugin, &server.stamp, tool);
             if access.blocked || access.revision != *revision {
                 return None;
             }

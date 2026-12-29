@@ -404,10 +404,13 @@ mod tests {
     #[test]
     fn state_and_read_tools_require_selectors_and_separate_permissions() {
         let specs = catalog();
-        let macros: Value = serde_json::from_str(include_str!("../macro.json")).unwrap();
+        let macros: Value = serde_json::from_str(include_str!("../workbench.json")).unwrap();
         for name in ["read_control", "set_control_state"] {
             let spec = specs.iter().find(|s| s["name"] == name).unwrap();
-            assert_eq!(macros["tools"][format!("uia/{name}")]["macro"], true);
+            assert_eq!(
+                macros["toolMetadata"]["local.rmt.actions.v1"][format!("uia/{name}")]["macro"],
+                true
+            );
             assert!(Args::parse(name, r#"{"window_id":"x"}"#).is_err());
             assert!(Args::parse(name, r#"{"window_id":"x","name":"a","value":"b"}"#).is_err());
             let raw = r#"{"window_id":"x","name":"a"}"#;

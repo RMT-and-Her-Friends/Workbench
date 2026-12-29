@@ -1,0 +1,9 @@
+{
+  "rmt-chat": {
+    "keys": ["sidebar.recent-toggle"],
+    "prefixes": ["ai.drafts.v1."]
+  },
+  "rmt-macro": {
+    "keys": ["sidebar.macroLauncher", "sidebar.macroActions", "sidebar.macro-library-toggle"]
+  }
+}

@@ -8,7 +8,7 @@ import {copyFile,mkdtemp,mkdir,readFile,writeFile,rm} from 'node:fs/promises'
 import {createServer} from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import {launch,until,getTargets,setValue} from './windows.mjs'
+import {launch,until,getTargets,setValue,trustFixtureMacro} from './windows.mjs'
 
 const root=await mkdtemp(path.join(os.tmpdir(),'rmt-services-'))
 const home=path.join(root,'data'),port=9612
@@ -116,7 +116,7 @@ try{
     const text=app.reviews.at(-1).text
     assert.ok(text.includes('提供服务　'+id)&&text.includes('调用宿主工具'),text)
     if(id==='macro')assert.ok(text.includes('后台启动'))
-    else for(const grant of ['读取环境变量','API 密钥','RMT_AI_BASE_URL','RMT_AI_MODEL','RMT_AI_API_KEY']){
+    else for(const grant of ['本次安装专属的输入槽','密钥','BASE_URL','MODEL','API_KEY']){
       assert.ok(text.includes(grant),'missing declared grant '+grant)
     }
   }
@@ -125,6 +125,13 @@ try{
   const replaced=await workspace('macro')
   await replaced.wait("!!document.querySelector('[data-macro-id]')")
   await replaced.eval("document.querySelector('[data-macro-id]').click();true")
+  const macroId=await replaced.eval("document.querySelector('[data-macro-id]').dataset.macroId")
+  const trust=()=>trustFixtureMacro(expression=>replaced.eval(expression),macroId)
+  app.denyNextReview('permission')
+  await assert.rejects(trust())
+  assert.equal(app.reviews.at(-1).kind,'permission')
+  await trust()
+  assert.equal(app.reviews.at(-1).kind,'permission')
   await click(replaced,'macro-run')
   await replaced.wait(control('macro-status')+'.dataset.state==="success"')
   assert.equal(await checksum(book),original)
@@ -154,6 +161,10 @@ try{
   await expectProviders()
   for(const [id] of pairs)assert.equal(await get('rmt-'+id+'-service'),undefined)
   assert.equal((await get('example-model')).version,'2.1.0')
+  const reopened=await workspace('macro')
+  const reviewed=app.reviews.length
+  await trustFixtureMacro(expression=>reopened.eval(expression),macroId)
+  assert.equal(app.reviews.length,reviewed)
   const restored=await workspace('chat')
   await click(restored,'chat-item')
   await restored.wait("document.querySelector('.messages').textContent.includes('第三方服务正常')")

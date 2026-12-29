@@ -27,19 +27,21 @@ pub(super) enum Purpose {
 
 impl Purpose {
     fn provider(self, spec: &Value) -> bool {
+        let action = &spec["metadata"]["local.rmt.actions.v1"];
         let declared = match self {
             Self::Edit => return false,
-            Self::Organize => spec["macro"]["recording"]["mode"] == "organize",
-            Self::Repair => spec["macro"]["repair"]["mode"] == "suggest",
+            Self::Organize => action["recording"]["mode"] == "organize",
+            Self::Repair => action["repair"]["mode"] == "suggest",
         };
         spec["group"] == "external"
             && spec["readOnly"] == true
             && spec["localOnly"] == true
-            && spec["macro"]["macro"] == true
+            && action["macro"] == true
             && declared
             && spec["parameters"]["properties"]["context"]["type"] == "object"
-            && spec.get("flow").is_none()
+            && spec["metadata"].get("local.rmt.flows.v1").is_none()
             && spec["blocked"] != true
+            && spec["approval"] != true
     }
 
     pub(super) fn options(self, store: &Store, tools: &[Entry]) -> Value {
@@ -292,10 +294,7 @@ impl Purpose {
             let (base, model, key) = confirmed_connection(store, params)?;
             Provider::Model(base, model, key)
         } else {
-            let entries = match self {
-                Self::Organize => registry.recording_entries(),
-                Self::Repair | Self::Edit => registry.macro_entries(),
-            };
+            let entries = registry.entries();
             let tool = entries
                 .into_iter()
                 .find(|t| self.provider(&t.spec) && t.spec["grantId"] == selection)
@@ -413,21 +412,30 @@ mod tests {
     fn providers_require_a_matching_unblocked_local_read_only_extension() {
         let spec = json!({"group":"external","readOnly":true,"localOnly":true,
             "parameters":{"properties":{"context":{"type":"object"}}},
-            "macro":{"macro":true,"recording":{"mode":"organize"}}});
+            "metadata":{"local.rmt.actions.v1":{"macro":true,"recording":{"mode":"organize"}}}});
         let mut repair = spec.clone();
-        repair["macro"] = json!({"macro":true,"repair":{"mode":"suggest"}});
+        repair["metadata"]["local.rmt.actions.v1"] =
+            json!({"macro":true,"repair":{"mode":"suggest"}});
         assert!(!Purpose::Repair.provider(&spec));
         assert!(!Purpose::Organize.provider(&repair));
         for (purpose, spec, mode) in [
-            (Purpose::Organize, spec, "/macro/recording/mode"),
-            (Purpose::Repair, repair, "/macro/repair/mode"),
+            (
+                Purpose::Organize,
+                spec,
+                "/metadata/local.rmt.actions.v1/recording/mode",
+            ),
+            (
+                Purpose::Repair,
+                repair,
+                "/metadata/local.rmt.actions.v1/repair/mode",
+            ),
         ] {
             assert!(purpose.provider(&spec));
             for (path, value) in [
                 ("/group", json!("desktop")),
                 ("/readOnly", json!(false)),
                 ("/localOnly", json!(false)),
-                ("/macro/macro", json!(false)),
+                ("/metadata/local.rmt.actions.v1/macro", json!(false)),
                 (mode, json!("events")),
                 ("/parameters", json!({})),
             ] {
@@ -435,9 +443,13 @@ mod tests {
                 *invalid.pointer_mut(path).unwrap() = value;
                 assert!(!purpose.provider(&invalid));
             }
-            for key in ["blocked", "flow"] {
+            for key in ["blocked", "approval", "flow"] {
                 let mut invalid = spec.clone();
-                invalid[key] = json!(true);
+                if key == "flow" {
+                    invalid["metadata"]["local.rmt.flows.v1"] = json!({});
+                } else {
+                    invalid[key] = json!(true);
+                }
                 assert!(!purpose.provider(&invalid));
             }
         }

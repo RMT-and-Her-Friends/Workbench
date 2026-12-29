@@ -94,8 +94,6 @@ pub fn digest(contract: &Value) -> String {
                             | "picker"
                             | "approval"
                             | "runAuthority"
-                            | "target"
-                            | "itemKind"
                     )
                 });
             }

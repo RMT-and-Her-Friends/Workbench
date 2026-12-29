@@ -199,7 +199,7 @@ mod tests {
     use super::*;
     use crate::{
         domain::Entry,
-        tool_executor::{Approval, Grants, Origin, Step, ToolSession},
+        tool_executor::{Approval, Grants, Options, Step, ToolSession},
     };
     use std::{sync::mpsc, thread};
 
@@ -261,7 +261,7 @@ mod tests {
             let grants = Grants::default();
             let check = || worker.checkpoint();
             let mut session =
-                ToolSession::new(&approval, &worker.cancelled, &grants, Origin::Macro);
+                ToolSession::new(&approval, &worker.cancelled, &grants, Options::default());
             session.set_checkpoint(&check);
             let report = |event: Value| {
                 if let Some(ticket) = event["ticket"].as_str() {
@@ -292,7 +292,7 @@ mod tests {
             let grants = Grants::default();
             let check = || worker.checkpoint();
             let mut session =
-                ToolSession::new(&approval, &worker.cancelled, &grants, Origin::Macro);
+                ToolSession::new(&approval, &worker.cancelled, &grants, Options::default());
             session.set_checkpoint(&check);
             let start = session.now();
             session.delay(Duration::from_millis(20)).unwrap();

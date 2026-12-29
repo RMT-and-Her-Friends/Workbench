@@ -9,7 +9,7 @@ test('plugin checks include shared contracts and fixtures without unrelated buil
   assert(ui.tests.includes('conformance/task-service.test.mjs'))
   assert(ui.tests.includes('conformance/package-ui.test.mjs'))
   assert(!ui.tests.includes('conformance/fields.test.mjs'))
-  const native=select([pluginPath('input')+'macro.json',pluginPath('macro-service')+'main.rs'])
+  const native=select([pluginPath('input')+'workbench.json',pluginPath('macro-service')+'main.rs'])
   assert(native.tests.includes('conformance/fields.test.mjs'))
   assert(native.rust.includes('packs/input'))
   assert(native.rust.includes('packs/macro-service'))
@@ -26,8 +26,8 @@ test('unknown comparisons and shared changes run the full suite while docs skip 
   assert.throws(()=>pluginPath('../src'))
 })
 
-test('a compiled plugin rule selects the host and its version tests',()=>{
-  for(const file of ['packs/macro-service/legacy-capabilities.json','packs/chat/legacy-storage.json']){
+test('frozen migrations select the host and its version tests',()=>{
+  for(const file of ['migrations/metadata-requirements.json','migrations/workspace-storage.json']){
     const result=select([file])
     assert.ok(result.rust.includes('.'))
     assert.ok(result.tests.includes('conformance/release-versions.test.mjs'))

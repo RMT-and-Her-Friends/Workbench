@@ -348,6 +348,8 @@ mod tests {
         let with_tasks =
             json!({"api":3,"requires":["sdk.workbench.v1","tools.sourcePolicy","tasks.v1"]});
         assert!(check_handshake(3, handshake, &with_tasks).is_ok());
+        let with_callers = json!({"api":3,"requires":["sdk.workbench.v1","tools.sourcePolicy","tools.callerPolicy.v1"]});
+        assert!(check_handshake(3, handshake, &with_callers).is_ok());
         for bad in [
             json!({"api":1,"requires":["ai.read"]}),
             json!({"api":3}),

@@ -295,15 +295,46 @@ fn default_copy(target: &Target, name: &str) -> Result<bool, String> {
     {
         return Ok(false);
     }
-    static LEGACY: LazyLock<BTreeMap<String, Vec<String>>> = LazyLock::new(|| {
-        serde_json::from_str(include_str!("legacy-defaults.json")).expect("default UI digests")
-    });
-    Ok(r.source == "default"
-        || (r.source == "local"
-            && r.backup.is_none()
+    Ok(r.source == "default" || r.legacy_default())
+}
+
+impl Receipt {
+    fn legacy_default(&self) -> bool {
+        static LEGACY: LazyLock<BTreeMap<String, Vec<String>>> = LazyLock::new(|| {
+            serde_json::from_str(include_str!("../../migrations/default-trees.json"))
+                .expect("default UI digests")
+        });
+        self.source == "local"
+            && self.backup.is_none()
             && LEGACY
-                .get(name)
-                .is_some_and(|trees| trees.contains(&r.current))))
+                .get(&self.name)
+                .is_some_and(|trees| trees.contains(&self.current))
+    }
+
+    // Only an unchanged managed publication can claim pre-namespace keys.
+    // Use the same receipt and tree digest that participate in the stamp.
+    pub(super) fn storage_migration(&self, root: &Path, content: &str) -> Option<Value> {
+        static RULES: LazyLock<BTreeMap<String, BTreeMap<String, Vec<String>>>> =
+            LazyLock::new(|| {
+                serde_json::from_str(include_str!("../../migrations/workspace-storage.json"))
+                    .expect("frozen workspace storage rules")
+            });
+        let fields = RULES.get(&self.name)?;
+        if self.current != content
+            || root.file_name()?.to_str()? != self.folder
+            || !(matches!(self.source.as_str(), "default" | "optional" | "rollback")
+                || self.legacy_default())
+            || !fields.iter().all(|(kind, keys)| {
+                matches!(kind.as_str(), "keys" | "prefixes")
+                    && keys
+                        .iter()
+                        .all(|key| !key.is_empty() && !key.starts_with("workbench."))
+            })
+        {
+            return None;
+        }
+        Some(json!(fields))
+    }
 }
 
 // Build metadata is not a release. An unparseable local version must never
@@ -473,14 +504,21 @@ pub(crate) fn uninstall(
     let mut settings = prefs(home)?;
     settings.insert(name.into(), "off".into());
     save_prefs(home, &settings)?;
-    let slot = area.state.join(format!("removed-{}", storage::unique()));
+    let removal = storage::unique();
+    let slot = area.state.join(format!("removed-{removal}"));
     fs::create_dir(&slot).map_err(|_| IO)?;
     let dest = slot.join(name);
     let receipt = area.state.join(format!("{name}.json"));
     let managed = area.receipt(name)?.is_some();
-    if target.plugin.as_ref().is_some_and(|p| p.runtime.is_some()) {
-        storage::write(&area.state.join(format!("{name}.removed")), b"1").map_err(|_| IO)?;
-    }
+    // Retire this installation before moving any files. This also covers
+    // manual installs, which have no receipt to retire. If the move fails,
+    // leave the disabled package on the safe side of the trust boundary.
+    let generation = package_digest(format!("{name}/{stamp}/{removal}").as_bytes());
+    storage::write(
+        &area.state.join(format!("{name}.removed")),
+        generation.as_bytes(),
+    )
+    .map_err(|_| IO)?;
     fs::rename(&target.root, &dest).map_err(|_| IO)?;
     if managed && fs::rename(receipt, slot.join("receipt.json")).is_err() {
         fs::rename(&dest, &target.root).map_err(|_| CORRUPT)?;

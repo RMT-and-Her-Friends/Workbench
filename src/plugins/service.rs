@@ -1,12 +1,10 @@
 //! Service contracts are independent of provider identity and packaging.
 mod access;
+mod approval;
 use super::*;
 use crate::domain::valid_tool_id;
 pub(crate) use access::Access;
-
-// The complete set previously allowed by model.environment. New services may
-// narrow this grant, never inherit arbitrary names from the user's environment.
-const ENVIRONMENT: &[&str] = &["RMT_AI_BASE_URL", "RMT_AI_MODEL", "RMT_AI_API_KEY"];
+pub(crate) use approval::Approval;
 
 #[derive(Clone)]
 pub struct Provider {
@@ -17,52 +15,55 @@ pub struct Provider {
     pub stamp: String,
     pub(crate) executable: Option<String>,
     pub(crate) permissions: HashSet<String>,
-    pub(crate) environment: Vec<&'static str>,
+    pub(crate) inputs: Vec<String>,
     pub(crate) task_source: Option<String>,
     pub background: bool,
     pub(crate) startup: crate::tool_grants::Startup,
     pub contract: Value,
     pub node: Option<PathBuf>,
 }
-/// Resolve only audited service inputs. Neither an entry path nor a service
-/// identifier can grant access to any variable.
-pub(crate) fn environment(spec: &Value) -> Result<Vec<&'static str>, String> {
-    const INVALID: &str = "服务环境变量未获授权或声明无效。";
-    let has = |name: &str| {
-        spec["permissions"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|p| p == name))
-    };
-    if !has("service.environment") {
-        if spec.get("environment").is_some() {
-            return Err(INVALID.into());
+/// Slot names are never environment variable names. Only an external binding
+/// for the exact installation can give a slot a value at process launch.
+pub(crate) fn inputs(spec: &Value) -> Result<Vec<String>, String> {
+    const INVALID: &str = "服务输入槽声明无效或未声明 service.inputs 权限。";
+    let mut permissions = HashSet::new();
+    if let Some(list) = spec.get("permissions") {
+        for permission in list.as_array().ok_or(POLICY)? {
+            if !valid_permission(permission) || !permissions.insert(permission.as_str().unwrap()) {
+                return Err("服务声明了未知或重复的权限，请更新插件。".into());
+            }
         }
-        return Ok(if has("model.environment") {
-            ENVIRONMENT.to_vec()
+    }
+    if spec.get("environment").is_some() {
+        return Err("服务仍使用已停用的环境变量声明，请更新插件。".into());
+    }
+    if !permissions.contains("service.inputs") {
+        return if spec.get("inputs").is_none() {
+            Ok(vec![])
         } else {
-            vec![]
-        });
+            Err(INVALID.into())
+        };
     }
-    if has("model.environment") {
-        return Err(INVALID.into());
-    }
-    let names = spec["environment"]
+    let names = spec["inputs"]
         .as_array()
-        .filter(|a| !a.is_empty())
+        .filter(|a| (1..=16).contains(&a.len()))
         .ok_or(INVALID)?;
-    let mut allowed = vec![];
+    let mut slots = vec![];
+    let mut seen = HashSet::new();
     for name in names {
-        let key = ENVIRONMENT
-            .iter()
-            .copied()
-            .find(|k| name == *k)
-            .ok_or(INVALID)?;
-        if allowed.contains(&key) {
+        let slot = name.as_str().ok_or(INVALID)?;
+        if !(1..=48).contains(&slot.len())
+            || !slot.as_bytes()[0].is_ascii_uppercase()
+            || !slot
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            || !seen.insert(slot)
+        {
             return Err(INVALID.into());
         }
-        allowed.push(key);
+        slots.push(slot.to_owned());
     }
-    Ok(allowed)
+    Ok(slots)
 }
 
 // Capability grants belong to the approved package revision. An executable
@@ -90,7 +91,7 @@ impl Provider {
             stamp: stamp.into(),
             executable: spec["executable"].as_str().map(str::to_owned),
             permissions,
-            environment: environment(spec).ok()?,
+            inputs: inputs(spec).ok()?,
             task_source: spec["taskSource"].as_str().map(str::to_owned),
             background: spec["background"] == true,
             startup: crate::tool_grants::Startup::parse(&spec["contract"]).ok()?,
@@ -116,8 +117,7 @@ fn valid_permission(value: &Value) -> bool {
                 | "journal.write"
                 | "tools.catalog"
                 | "tools.remember"
-                | "service.environment"
-                | "model.environment"
+                | "service.inputs"
         )
     )
 }
@@ -141,18 +141,8 @@ fn valid_operation(rule: &Value) -> bool {
     {
         return false;
     }
-    let Some(approval) = rule.get("approval") else {
-        return true;
-    };
-    let has_label = rule["itemLabel"].as_str().is_some_and(|s| {
-        !s.trim().is_empty() && s.chars().count() <= 64 && !s.chars().any(char::is_control)
-    });
-    match approval.as_str() {
-        Some("decision") => true,
-        Some("permission") => has_label && identifier(&rule["target"]),
-        Some("import") => has_label && identifier(&rule["itemKind"]),
-        _ => false,
-    }
+    rule.get("approval")
+        .is_none_or(|a| Approval::parse(a).is_some())
 }
 
 fn validate_contract(c: &Value) -> Result<(), String> {
@@ -187,6 +177,14 @@ fn executable(path: &str) -> bool {
 }
 
 pub(super) fn validate(spec: &Value) -> Result<&str, String> {
+    let program = entry(spec)?;
+    policy(spec)?;
+    Ok(program)
+}
+
+// Discovery must still identify an installed package whose former grants
+// are unsupported. It may be inspected, uninstalled or upgraded, never run.
+pub(super) fn entry(spec: &Value) -> Result<&str, String> {
     let provides = spec["provides"].as_object().ok_or(BAD)?;
     if spec["api"] != rmt_workbench::platform::RUNTIME_API
         || provides.len() != 1
@@ -198,15 +196,18 @@ pub(super) fn validate(spec: &Value) -> Result<&str, String> {
     {
         return Err(BAD.into());
     }
-    if let Some(permissions) = spec.get("permissions") {
-        let mut seen = HashSet::new();
-        for permission in permissions.as_array().ok_or(POLICY)? {
-            if !valid_permission(permission) || !seen.insert(permission.as_str()) {
-                return Err("服务声明了未知或重复的权限。".into());
-            }
-        }
+    match (spec.get("script"), spec.get("executable")) {
+        (Some(v), None) if v == "server.mjs" => Ok("server.mjs"),
+        (None, Some(v)) => v
+            .as_str()
+            .filter(|path| executable(path))
+            .ok_or_else(|| BAD.into()),
+        _ => Err(BAD.into()),
     }
-    environment(spec)?;
+}
+
+pub(super) fn policy(spec: &Value) -> Result<(), String> {
+    inputs(spec)?;
     if let Some(contract) = spec.get("contract") {
         validate_contract(contract)?;
         for field in ["resume", "quiesce"] {
@@ -228,14 +229,7 @@ pub(super) fn validate(spec: &Value) -> Result<&str, String> {
             }
         }
     }
-    match (spec.get("script"), spec.get("executable")) {
-        (Some(v), None) if v == "server.mjs" => Ok("server.mjs"),
-        (None, Some(v)) => v
-            .as_str()
-            .filter(|path| executable(path))
-            .ok_or_else(|| BAD.into()),
-        _ => Err(BAD.into()),
-    }
+    Ok(())
 }
 
 fn claims(spec: &Value) -> impl Iterator<Item = (&'static str, &str)> {
@@ -281,9 +275,10 @@ pub(super) fn has_other_provider(
         else {
             continue;
         };
+        // A selected but currently incompatible installation still belongs
+        // to the user. A default must not silently take over its service.
         if claims(service).any(|key| claims(spec).any(|k| k == key))
             && let Ok(plugin) = Plugin::discover(root, false, home)
-            && plugin.assessment.problem.is_none()
             && plugin.trusted(settings.get(other))
         {
             return Ok(true);
@@ -347,26 +342,29 @@ pub(super) fn resolve(
 }
 
 #[cfg(test)]
-mod environment_tests {
+mod input_tests {
     use super::*;
     #[test]
-    fn declared_environment_can_only_narrow_the_legacy_grant() {
-        let mut spec =
-            json!({"permissions":["service.environment"],"environment":["RMT_AI_MODEL"]});
-        assert_eq!(environment(&spec).unwrap(), ["RMT_AI_MODEL"]);
+    fn slots_require_explicit_permission_and_bounded_unambiguous_names() {
+        let mut spec = json!({"permissions":["service.inputs"],"inputs":["REGION","PORT_2"]});
+        assert_eq!(inputs(&spec).unwrap(), ["REGION", "PORT_2"]);
         for invalid in [
             json!(null),
             json!([]),
-            json!(["PATH"]),
-            json!(["RMT_AI_MODEL", "RMT_AI_MODEL"]),
+            json!(["REGION", "REGION"]),
+            json!(["lower"]),
+            json!(["1A"]),
+            json!(["A=B"]),
+            json!(["B\u{0000}"]),
+            json!(["X".repeat(49)]),
+            json!((0..17).map(|n| format!("TEST{n}")).collect::<Vec<_>>()),
         ] {
-            spec["environment"] = invalid;
-            assert!(environment(&spec).is_err());
+            spec["inputs"] = invalid;
+            assert!(inputs(&spec).is_err());
         }
-        assert!(environment(&json!({"environment":["RMT_AI_MODEL"]})).is_err());
-        assert_eq!(
-            environment(&json!({"permissions":["model.environment"]})).unwrap(),
-            ENVIRONMENT
-        );
+        assert!(inputs(&json!({"inputs":["REGION"]})).is_err());
+        assert!(inputs(&json!({"permissions":["service.inputs"]})).is_err());
+        assert!(inputs(&json!({"environment":["PATH"]})).is_err());
+        assert!(inputs(&json!({"permissions":["service.environment"]})).is_err());
     }
 }

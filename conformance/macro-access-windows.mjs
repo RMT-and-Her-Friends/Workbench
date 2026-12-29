@@ -4,7 +4,7 @@ import {mkdtemp,writeFile,readFile,rm} from 'node:fs/promises'
 import {createServer} from 'node:net'
 import path from 'node:path'
 import os from 'node:os'
-import {launch,setValue,sleep} from './windows.mjs'
+import {policySource,launch,setValue,sleep} from './windows.mjs'
 
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-macro-access-'))
 const sample=path.join(home,'fixture.txt'),library=path.join(home,'macros','library.json')
@@ -98,7 +98,7 @@ try{
   await boot()
   await select('child')
   await run()
-  assert.equal((await call('tools.catalog')).tools.find(t=>t.name==='read_file').policies.chat.approval,true)
+  assert.equal((await call('tools.catalog')).tools.find(t=>t.name==='read_file').policies[await policySource(page,'ai','interactive')].approval,true)
   await click('security')
   const child='.security [data-macro-id="child"] '
   await click(child+role('permission-revoke'))

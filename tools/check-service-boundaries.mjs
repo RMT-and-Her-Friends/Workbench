@@ -1,11 +1,12 @@
 // Check the whole workspace, including optional and platform-specific paths.
-// Dev-only integration tests may use a service without linking it into the host.
+// Dev and build dependencies also force Cargo to open the other manifests.
 import {execFileSync} from 'node:child_process'
+import {readFileSync} from 'node:fs'
 import {fileURLToPath} from 'node:url'
 import {root} from './test-scope.mjs'
 
 const host='rmt-workbench'
-const services=['rmt-macro-service','rmt-ai-service']
+const services=JSON.parse(readFileSync(new URL('../packs/services.json',import.meta.url)))
 const ui=['tao','wry','webview2-com','webview2-com-sys']
 const shared=['rmt-protocol','rmt-service-contract','rmt-runtime','rmt-tool-contract','rmt-tool-executor','rmt-service-sdk']
 const rules=new Map([
@@ -15,7 +16,7 @@ const rules=new Map([
 ])
 
 export function checkBoundaries(packages){
-  const graph=new Map(packages.map(p=>[p.name,p.dependencies.filter(d=>d.kind!=='dev').map(d=>d.name)]))
+  const graph=new Map(packages.map(p=>[p.name,p.dependencies.map(d=>d.name)]))
   for(const [start,banned] of rules){
     if(!graph.has(start))throw new Error('缺少独立 Cargo 包 '+start)
     const seen=new Set([start]),queue=[[start]]

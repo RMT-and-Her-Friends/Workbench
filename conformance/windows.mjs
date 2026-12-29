@@ -228,7 +228,7 @@ function startProcess({ home, port, args = [], executable=exe }) {
     ||!readFileSync(executable).includes('RMT-ARCHITECTURE-REVIEW-V1')))
     throw Error('调试审批通道要求独立验收桌面、临时配置和对应的测试程序')
   const env = { ...process.env }
-  for (const name of Object.keys(env)) if (/^(RMT_AI_|WEBVIEW2_USER_DATA_FOLDER$)/i.test(name)) delete env[name]
+  for (const name of Object.keys(env)) if (/^(RMT_AI_|RMT_SERVICE_INPUT_|RMT_INPUT_|WEBVIEW2_USER_DATA_FOLDER$)/i.test(name)) delete env[name]
   const child = spawn(executable, args, {
     windowsHide:true,
     cwd: root,
@@ -257,7 +257,7 @@ function startProcess({ home, port, args = [], executable=exe }) {
 function reviewDecision(run,{kind,text}){
   if(!['enable','policy','import','permission','decision','recovery'].includes(kind)||typeof text!=='string')return false
   text=text.replaceAll('\r\n','\n')
-  const allow=kind==='recovery'?/服务　(?:guard|stall)\n/.test(text):kind!=='enable'||/插件　(?:rmt-[\w-]+|example-service|example-client|example-automation|example-guard|example-observer|example-scheduler|slow-list|example-model|example-chat|example-editor|plain-editor|alternative-workspace|build-test|task-demo|file-events|text-utils|plugin-studio)\n/.test(text)
+  const allow=kind==='recovery'?/服务　(?:guard|stall)\n/.test(text):kind!=='enable'||/插件　(?:rmt-[\w-]+|example-service|example-client|example-automation|example-guard|example-observer|example-scheduler|slow-list|example-model|example-chat|example-editor|plain-editor|alternative-workspace|build-test|task-demo|file-events|text-utils|plugin-studio|probe)\n/.test(text)
   const deny=run.denyReview===kind
   if(deny)delete run.denyReview
   run.reviews.push({kind,text})
@@ -303,7 +303,7 @@ function fixtureReviews(run){
       [System.Runtime.InteropServices.DllImport("user32.dll")]
       public static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
 '@
-    $kinds=@{'若梦兔 · 启用插件'='enable';'若梦兔 · 保存授权'='policy';'若梦兔 · 信任并导入'='import';'若梦兔 · 确认信任'='permission';'若梦兔 · 工具授权'='decision'}
+    $kinds=@{'若梦兔 · 启用插件'='enable';'若梦兔 · 保存授权'='policy';'若梦兔 · 信任并导入'='import';'若梦兔 · 确认信任'='permission';'若梦兔 · 确认授权'='decision'}
     while(!$owner.HasExited){
       Start-Sleep -Milliseconds 100
       try{
@@ -476,6 +476,14 @@ export function macroModule(file){
   return `import(performance.getEntriesByType('resource').findLast(entry=>entry.name.endsWith('/${file}')).name)`
 }
 
+// Resolve the active revision rather than guessing a provider name.
+export async function policySource(page,service='macro',set='automation'){
+  const domains=await page.eval("import('./protocol.js').then(async({request})=>(await request('tools.catalog')).policyDomains)")
+  const matches=domains.filter(d=>d.service===service&&d.set===set)
+  if(matches.length!==1)throw Error('No unique source for '+service+' / '+set)
+  return matches[0].id
+}
+
 // These fixtures exercise individual approval and denial after the initial
 // scope review. Set only the macro policy in the temporary test profile.
 export async function promptMacroTools(main,plugin,rawName){
@@ -483,7 +491,8 @@ export async function promptMacroTools(main,plugin,rawName){
     const catalog=await request('tools.catalog')
     const plugin=${JSON.stringify(plugin)}, rawName=${JSON.stringify(rawName)}
     const {stamp}=catalog.plugins.find(p=>p.name===plugin)
-    const params={plugin,stamp,source:'macro',mode:'prompt'}
+    const source=catalog.policyDomains.find(d=>d.service==='macro'&&d.set==='automation').id
+    const params={plugin,stamp,source,mode:'prompt'}
     if(rawName){
       const tool=catalog.tools.find(t=>t.plugin===plugin&&t.rawName===rawName)
       Object.assign(params,{tool:tool.policyKey,definition:tool.definition})

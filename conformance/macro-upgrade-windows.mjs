@@ -6,7 +6,7 @@ import {mkdir,mkdtemp,readFile,writeFile,rm} from 'node:fs/promises'
 import {createServer} from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
-import {launch} from './windows.mjs'
+import {launch,sleep,trustFixtureMacro} from './windows.mjs'
 
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-legacy-grants-'))
 const dir=path.join(home,'macros')
@@ -39,25 +39,39 @@ try{
     await new Promise(resolve=>socket.close(resolve))
     const app=await launch({home,port})
     try{
-      const rows=await app.main.eval(`import('./protocol.js').then(async ({runtimeEvents,request})=>{
+      const editor=await app.main.workspace('rmt-macro')
+      const rows=await editor.eval(`import('./protocol.js').then(async ({runtimeEvents,request})=>{
         window.completed=[]
         runtimeEvents.addEventListener('macro.done',({detail})=>completed.push(detail.returnValue))
         const {revision}=await request('macro.open')
         return (await request('macro.permissions',{revision})).rows
       })`)
       assert.deepEqual(rows.map(r=>[r.id,r.trusted,r.needsTrust,r.blocked]),[
-        ['allowed',true,false,false],['manual',true,true,false],
+        ['allowed',round===2,round===1,false],['manual',false,true,false],
         ['blocked',false,false,true],['unknown',false,true,false]
       ])
-      await app.main.wait('completed.length>=2')
-      assert.deepEqual(await app.main.eval('Array.from(new Set(completed))'),['1'])
       assert.equal(app.reviews.length,0)
+      if(round===1){
+        const trust=()=>trustFixtureMacro(expression=>editor.eval(expression),'allowed')
+        if(app.denyNextReview){
+          app.denyNextReview('permission')
+          await assert.rejects(trust())
+          assert.ok(app.reviews.at(-1).text.includes('已开启的后台触发器'))
+        }
+        await sleep(2200)
+        assert.deepEqual(await editor.eval('completed'),[])
+        await trust()
+        assert.equal(app.reviews.at(-1).kind,'permission')
+      }
+      await editor.wait('completed.length>=2')
+      assert.deepEqual(await editor.eval('Array.from(new Set(completed))'),['1'])
       assert.equal(await readFile(data,'utf8'),library)
-      assert.equal(await readFile(path.join(dir,'access.pre-trust.json'),'utf8'),original)
+      const backup='access.before-'+createHash('sha256').update(original).digest('hex')+'.json'
+      assert.equal(await readFile(path.join(dir,backup),'utf8'),original)
       const migrated=await readFile(access,'utf8')
       if(previous)assert.equal(migrated,previous)
       previous=migrated
-      console.log('PASS migration launch',round,'only the approved timer ran, no prompts, unchanged library')
+      console.log('PASS migration launch',round,'only the explicitly reauthorized timer ran, unchanged library')
     }finally{await app.close()}
   }
 }finally{

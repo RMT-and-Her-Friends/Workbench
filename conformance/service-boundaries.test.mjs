@@ -6,17 +6,18 @@ function workspace(){
   const packages=['workbench','macro-service','ai-service','protocol','runtime',
     'service-contract','tool-contract','tool-executor','service-sdk'].map(n=>({name:'rmt-'+n,dependencies:[]}))
   const link=(from,name,kind=null)=>packages.find(p=>p.name==='rmt-'+from).dependencies.push({name,kind})
-  link('workbench','rmt-macro-service','dev')
   link('ai-service','rmt-runtime')
   link('macro-service','rmt-tool-executor')
   return {packages,link}
 }
 
-test('integration tests can use a service but a production or build dependency cannot',()=>{
-  const {packages,link}=workspace()
-  checkBoundaries(packages)
-  link('workbench','rmt-ai-service','build')
-  assert.throws(()=>checkBoundaries(packages),/rmt-workbench → rmt-ai-service/)
+test('the host needs no service implementation even in tests and build scripts',()=>{
+  for(const kind of [null,'dev','build']){
+    const {packages,link}=workspace()
+    checkBoundaries(packages)
+    link('workbench','rmt-ai-service',kind)
+    assert.throws(()=>checkBoundaries(packages),/rmt-workbench → rmt-ai-service/)
+  }
 })
 test('reject indirect links to the UI and cross-service implementation imports',()=>{
   const {packages,link}=workspace()

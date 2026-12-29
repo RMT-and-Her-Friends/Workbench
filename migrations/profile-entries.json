@@ -1,0 +1,11 @@
+[
+  "ai",
+  "macros",
+  "macro-tool-contracts.json",
+  "plugins",
+  "plugin-data",
+  "plugins.enabled.json",
+  "plugins.permissions.json",
+  "rmt-input.json",
+  "window.json"
+]

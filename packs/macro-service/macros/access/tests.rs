@@ -47,7 +47,7 @@ fn external(calls: Arc<Mutex<Vec<String>>>) -> Entry {
 fn dynamic_arguments_are_reviewed_together_and_execute_without_interaction_after_restart() {
     let Temp(ref root) = Temp::new();
     let mut lib = program();
-    let mut ledger = Ledger::default();
+    let mut ledger = Ledger::for_provider("a".repeat(64));
     ledger
         .reconcile(root, &lib, "macro.open", &Value::Null, None)
         .unwrap();
@@ -68,7 +68,7 @@ fn dynamic_arguments_are_reviewed_together_and_execute_without_interaction_after
     let t = ledger.issue(binding.clone(), &p).unwrap();
     ledger.consume(&t["ticket"], &binding).unwrap();
     ledger.trust(root, &p).unwrap();
-    let mut ledger = Ledger::default();
+    let mut ledger = Ledger::for_provider("a".repeat(64));
     ledger
         .reconcile(root, &lib, "macro.open", &Value::Null, None)
         .unwrap();
@@ -119,7 +119,7 @@ fn only_authored_additions_are_local_and_external_changes_invalidate_ancestors()
     let empty = json!({"version":1,"items":[]});
     let mut lib = program();
     lib["items"][1]["steps"] = json!([{"kind":"return","id":"ret","value":1}]);
-    let mut book = Ledger::default();
+    let mut book = Ledger::for_provider("a".repeat(64));
     book.reconcile(
         root,
         &lib,
@@ -154,7 +154,7 @@ fn only_authored_additions_are_local_and_external_changes_invalidate_ancestors()
     .unwrap();
     assert!(book.plan(&lib, "parent", &[], None).is_err());
     for method in ["macro.importPackage", "macro.restore", "macro.put"] {
-        let mut b = Ledger::default();
+        let mut b = Ledger::for_provider("a".repeat(64));
         b.reconcile(root, &lib, method, &Value::Null, Some(&empty))
             .unwrap();
         assert_ne!(b.rows["child"].source, "自建");
@@ -184,7 +184,7 @@ fn monitoring_includes_implicit_window_listing_and_a_separate_detector_grant() {
     let mut windows = detector.clone();
     windows.spec["group"] = json!("desktop");
     windows.spec["rawName"] = json!("list_windows");
-    let mut ledger = Ledger::default();
+    let mut ledger = Ledger::for_provider("a".repeat(64));
     ledger.rows.insert("parent".into(), Row::default());
     let rules = json!([{"kind":"poll","enabled":true,"node":{"plugin":"demo","server":"demo/test","rawName":"write",
         "args":{"window_id":{"$window":"测试"}}}}]);
@@ -213,7 +213,7 @@ fn imported_and_local_sources_allow_edits_and_triggers_without_run_grants() {
     let empty = json!({"version":1,"items":[]});
     let tools = vec![external(Arc::default())];
     for method in ["macro.put", "macro.importPackage"] {
-        let mut book = Ledger::default();
+        let mut book = Ledger::for_provider("a".repeat(64));
         book.reconcile(
             root,
             &lib,
@@ -247,79 +247,81 @@ fn imported_and_local_sources_allow_edits_and_triggers_without_run_grants() {
     }
 }
 
-// Construct the previous release's exact scoped permission format. The parent
-// can call its child, but that never authorizes running the child separately.
-fn scoped_fixture(root: &Path, lib: &Value, entries: &[Entry]) -> Value {
-    let mut old = Ledger::default();
+// Both an earlier scoped grant and a pre-identity trusted flag lack the
+// installation evidence required to resume either a manual run or a timer.
+fn legacy(root: &Path, lib: &Value, tools: &[Entry]) -> Value {
+    let mut old = Ledger::for_provider("a".repeat(64));
     old.reconcile(root, lib, "macro.open", &Value::Null, None)
         .unwrap();
     let mut disk = serde_json::to_value(&old.rows).unwrap();
-    for row in disk.as_object_mut().unwrap().values_mut() {
-        row.as_object_mut().unwrap().remove("trusted");
-        row["revoked"] = json!(false);
-        row["source"] = json!("导入");
-    }
-    disk["parent"]["manual"] = json!(old.plan(lib, "parent", entries, None).unwrap().scope);
-    disk["parent"]["automatic"] = json!(
-        old.plan(lib, "parent", entries, Some(&lib["items"][0]["triggers"]))
-            .unwrap()
-            .scope
-    );
+    let ts = &lib["items"][0]["triggers"];
+    disk["parent"].as_object_mut().unwrap().remove("trusted");
+    disk["parent"]["source"] = json!("导入");
+    disk["parent"]["manual"] = json!(old.plan(lib, "parent", tools, None).unwrap().scope);
+    disk["parent"]["automatic"] = json!(old.plan(lib, "parent", tools, Some(ts)).unwrap().scope);
+    disk["child"]["source"] = json!("自建");
+    disk["child"]["trusted"] = json!(true);
     disk
 }
 
+fn backup(root: &Path, bytes: &[u8]) -> std::path::PathBuf {
+    root.join(format!(
+        "macros/access.before-{}.json",
+        crate::plugins::digest(bytes)
+    ))
+}
+
 #[test]
-fn verified_scopes_survive_restart_and_compatible_plugin_updates_without_widening() {
+fn legacy_and_other_service_grants_never_arm_existing_timers() {
     let Temp(ref root) = Temp::new();
     let lib = program();
-    let mut tools = vec![external(Arc::default())];
-    let original = serde_json::to_vec_pretty(&scoped_fixture(root, &lib, &tools)).unwrap();
+    let tools = vec![external(Arc::default())];
+    let original = serde_json::to_vec_pretty(&legacy(root, &lib, &tools)).unwrap();
     let file = root.join("macros/access.json");
-    let backup = root.join("macros/access.pre-trust.json");
     fs::write(&file, &original).unwrap();
-    let open = |entries: &[Entry]| {
-        let mut book = Ledger::default();
-        book.reconcile_with_tools(root, &lib, "macro.open", &Value::Null, None, entries)
+    let open = |stamp: &str| {
+        let mut book = Ledger::for_provider(stamp.repeat(64));
+        book.reconcile(root, &lib, "macro.open", &Value::Null, None)
             .unwrap();
         book
     };
-    // A disconnected plugin at first open must not discard its old grant.
-    let mut offline = open(&[]);
-    assert!(offline.pending());
-    assert!(!offline.pin_contracts(&lib, &[]));
-    assert!(offline.pin_contracts(&lib, &tools));
-    assert!(!offline.pending());
-    offline.save(root).unwrap();
-    assert_eq!(fs::read(&backup).unwrap(), original);
-    let book = open(&tools);
-    let ts = &lib["items"][0]["triggers"];
-    let allowed = |b: &Ledger, entries: &[Entry], auto: bool| {
-        !b.plan(&lib, "parent", entries, auto.then_some(ts))
-            .unwrap()
-            .needs_review
+    let require_review = |book: &Ledger, expected: bool| {
+        for ts in [None, Some(&lib["items"][0]["triggers"])] {
+            assert_eq!(
+                book.plan(&lib, "parent", &tools, ts).unwrap().needs_review,
+                expected
+            );
+        }
+        assert_eq!(
+            book.plan(&lib, "child", &tools, None).unwrap().needs_review,
+            expected
+        );
     };
-    assert!(allowed(&book, &tools, true) && allowed(&book, &tools, false));
-    assert!(book.plan(&lib, "child", &tools, None).unwrap().needs_review);
-    let migrated = fs::read(&file).unwrap();
-    tools[0].spec["sourceStamp"] = json!("new-package");
-    tools[0].spec["definition"] = json!("new-presentation");
-    let mut book = open(&tools);
-    assert_eq!(fs::read(&file).unwrap(), migrated);
-    assert!(allowed(&book, &tools, false) && allowed(&book, &tools, true));
-    let mut changed = ts.clone();
-    changed[0]["seconds"] = json!(30);
+    let mut current = open("b");
+    require_review(&current, true);
+    assert_eq!(current.rows["child"].source, "自建");
+    assert_eq!(current.rows["parent"].source, "导入");
+    assert_eq!(fs::read(backup(root, &original)).unwrap(), original);
+    let plan = current.plan(&lib, "parent", &tools, None).unwrap();
+    let binding = plan.binding("revision", "parent", "trust");
+    let review = current.issue(binding.clone(), &plan).unwrap();
     assert!(
-        book.plan(&lib, "parent", &tools, Some(&changed))
-            .unwrap()
-            .needs_review
+        review["summary"][0]
+            .as_str()
+            .is_some_and(|s| s.contains("将信任") || s.contains("触发器"))
     );
-    let mut incompatible = tools.clone();
-    incompatible[0].spec["macroDefinition"] = json!("v2:other");
-    assert!(!allowed(&book, &incompatible, false));
-    book.rows.get_mut("child").unwrap().reset();
-    book.save(root).unwrap();
-    assert!(!allowed(&open(&tools), &tools, true));
-    assert_eq!(fs::read(&backup).unwrap(), original);
+    current.consume(&review["ticket"], &binding).unwrap();
+    current.trust(root, &plan).unwrap();
+    let granted = fs::read(&file).unwrap();
+    for _ in 0..3 {
+        require_review(&open("b"), false);
+        assert_eq!(fs::read(&file).unwrap(), granted);
+    }
+    // A replacement with the same library and tool metadata has no grant.
+    require_review(&open("c"), true);
+    assert_eq!(fs::read(backup(root, &granted)).unwrap(), granted);
+    require_review(&open("b"), true);
+    assert_eq!(fs::read(backup(root, &original)).unwrap(), original);
 }
 
 #[test]
@@ -333,41 +335,41 @@ fn migration_preserves_revocation_and_detects_changes_and_backup_conflicts() {
         "content",
         "backup",
         "unknown",
+        "owner",
+        "revision",
     ] {
         let Temp(ref root) = Temp::new();
-        let mut disk = scoped_fixture(root, &lib, &tools);
+        let mut disk = legacy(root, &lib, &tools);
         let file = root.join("macros/access.json");
         match mode {
-            "backup" => fs::write(root.join("macros/access.pre-trust.json"), b"unrelated").unwrap(),
-            "content" => disk["child"]["content"] = json!("changed"),
-            "unknown" => {
-                disk.as_object_mut().unwrap().remove("parent");
-            }
-            _ => disk["parent"][mode] = json!(true),
+            "content" => disk["parent"]["content"] = json!("other"),
+            "owner" => disk = json!({"version":1,"providerStamp":"","rows":{}}),
+            "revision" => disk = json!({"version":2,"providerStamp":"a".repeat(64),"rows":{}}),
+            "backup" => (),
+            flag => disk["parent"][flag] = json!(true),
         }
         let original = serde_json::to_vec(&disk).unwrap();
         fs::write(&file, &original).unwrap();
-        let mut book = Ledger::default();
-        let result =
-            book.reconcile_with_tools(root, &lib, "macro.open", &Value::Null, None, &tools);
         if mode == "backup" {
+            fs::write(backup(root, &original), b"unrelated").unwrap();
+        }
+        let mut book = Ledger::for_provider("a".repeat(64));
+        let result = book.reconcile(root, &lib, "macro.open", &Value::Null, None);
+        if matches!(mode, "backup" | "unknown" | "owner" | "revision") {
             assert!(result.is_err() && !book.valid);
-            assert_eq!(fs::read(file).unwrap(), original);
+            assert_eq!(fs::read(&file).unwrap(), original);
             continue;
         }
         result.unwrap();
         for _ in 0..2 {
-            let manual = book.plan(&lib, "parent", &tools, None);
-            assert_eq!(
-                manual.is_ok_and(|p| !p.needs_review),
-                mode == "auto_revoked",
-                "{mode}"
-            );
-            assert!(
-                !book
-                    .plan(&lib, "parent", &tools, Some(&lib["items"][0]["triggers"]))
-                    .is_ok_and(|p| !p.needs_review)
-            );
+            assert_eq!(book.rows["parent"].blocked, mode == "blocked");
+            for ts in [None, Some(&lib["items"][0]["triggers"])] {
+                assert!(
+                    !book
+                        .plan(&lib, "parent", &tools, ts)
+                        .is_ok_and(|p| !p.needs_review)
+                );
+            }
             book.reconcile(root, &lib, "macro.open", &Value::Null, None)
                 .unwrap();
         }

@@ -443,7 +443,7 @@ impl Service {
                 return Ok(json!({"revision":self.revision}));
             }
             "tasks.control" => {
-                // Dispatch only to the registered instance, never by macro name or chat ID.
+                // Dispatch only to the registered instance, never by an unscoped task ID.
                 let t = self.active.iter().find(|t| t.id == id).ok_or(INVALID)?;
                 let action = p["action"].as_str().ok_or(INVALID)?;
                 let allowed = match action {

@@ -3,10 +3,10 @@
   "name": "file-events",
   "displayName": "文件事件示例",
   "description": "文件新建或修改后触发宏，也可根据文件路径生成标签。不会读取文件正文。",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "extensions": {
     "local.rmt.workbench": {
-      "requires": {"capabilities": ["ui.editors", "ui.contributions"]},
+      "requires": {"capabilities": ["mcp.metadata.v1","ui.editors", "ui.contributions"]},
       "editors": {
         "localFile": {"type": "path", "placeholder": "输入本机文件的完整路径，或选择已有文件"},
         "nameFormat": {"type": "select", "labels": ["文件名", "不含扩展名"]},
@@ -37,18 +37,30 @@
           ]
         }
       },
-      "tools": {
-        "local/file_updated": {
-          "macro": true,
-          "macroOnly": true,
-          "editors": {"file": "localFile"},
-          "trigger": {"mode": "event", "interval": 1000}
-        },
-        "local/file_label": {
-          "macro": true,
-          "macroOnly": true,
-          "view": "label",
-          "editors": {"file": "localFile", "mode": "nameFormat", "size": "fontSize", "color": "ink", "note": "annotation"}
+      "toolAudiences": {
+        "local/file_updated": [
+          "automation",
+          "recording",
+          "monitor"
+        ],
+        "local/file_label": [
+          "automation",
+          "recording",
+          "monitor"
+        ]
+      },
+      "toolMetadata": {
+        "local.rmt.actions.v1": {
+          "local/file_updated": {
+            "macro": true,
+            "editors": {"file": "localFile"},
+            "trigger": {"mode": "event", "interval": 1000}
+          },
+          "local/file_label": {
+            "macro": true,
+            "view": "label",
+            "editors": {"file": "localFile", "mode": "nameFormat", "size": "fontSize", "color": "ink", "note": "annotation"}
+          }
         }
       }
     }

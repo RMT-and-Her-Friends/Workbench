@@ -11,33 +11,48 @@ pub const BUNDLED_MANIFEST: &str = include_str!("../../../packs/bundled.json");
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct BundledTool {
     pub auto: bool,
+    pub png: bool,
+    pub recheck: Option<Recheck>,
     pub confirmation: Option<Confirmation>,
     pub shared_servers: Vec<String>,
     pub monitor_dependency: bool,
-    pub send_preview: Option<String>,
-    pub receipt: bool,
-    pub summary_only: bool,
     pub timeout_seconds: Option<u64>,
-    pub saved_macro: Option<SavedMacro>,
     #[serde(rename = "argumentKiB")]
     pub argument_kib: Option<usize>,
 }
 
-// Audited definitions for saved steps, never an approval.
+// Only the release's audited providers can participate in OS dispatch.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SavedMacro {
-    pub current: String,
-    pub previous: String,
-    #[serde(default, rename = "additionalPrevious")]
-    pub additional_previous: Vec<String>,
-    pub destructive: bool,
-    #[serde(default, rename = "previousFields")]
-    pub previous_fields: Option<Vec<String>>,
+#[serde(rename_all = "camelCase")]
+pub enum Foreground {
+    Present(String),
+    Unless { field: String, equals: String },
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TargetBinding {
+    Verify(String),
+    Inject(String),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Recheck {
+    pub field: String,
+    pub equals: String,
+    pub target: TargetBinding,
+    pub minimum_version: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BundledPlugin {
+    #[serde(default)]
+    pub window_session: bool,
+    #[serde(default)]
+    pub config_files: BTreeMap<String, String>,
+    pub foreground: Option<Foreground>,
     pub name: String,
     #[serde(default, rename = "interactiveOnly")]
     interactive_only: bool,
@@ -61,19 +76,21 @@ pub fn manages_children(external: bool, plugin: &str, server: &str) -> bool {
             .any(|p| p.name == plugin && p.manages_children)
 }
 
-pub fn bundled_tool(server: &str, name: &str) -> Option<&'static BundledTool> {
+pub fn provider(server: &str) -> Option<&'static BundledPlugin> {
     BUNDLED
         .iter()
-        .find(|p| p.name.strip_prefix("rmt-") == Some(server))?
-        .tools
-        .get(name)
+        .find(|p| p.name.strip_prefix("rmt-") == Some(server))
+}
+
+pub fn bundled_tool(server: &str, name: &str) -> Option<&'static BundledTool> {
+    provider(server)?.tools.get(name)
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Confirmation {
     Question,
-    Chat,
+    Session,
 }
 
 pub fn interactive_only(group: &str) -> bool {
@@ -108,7 +125,7 @@ pub fn classify<'a>(
     let rule = bundled_tool(server, raw);
     let confirm = match rule.and_then(|r| r.confirmation.as_ref()) {
         Some(Confirmation::Question) => "question",
-        Some(Confirmation::Chat) if read_only && local_only => "chat",
+        Some(Confirmation::Session) if read_only && local_only => "session",
         _ if read_only && local_only && rule.is_some_and(|r| r.auto) => "none",
         _ => "once",
     };
@@ -122,7 +139,7 @@ pub fn bundled_owner(tool: &str) -> Option<&'static str> {
         .map(|p| p.name.as_str())
 }
 
-// Streaming calls carry the globally unique model name, before dispatch.
+// Streaming calls carry the globally unique public name, before dispatch.
 pub fn argument_limit(name: &str) -> usize {
     BUNDLED
         .iter()

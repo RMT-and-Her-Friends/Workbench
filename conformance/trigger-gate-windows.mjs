@@ -75,7 +75,7 @@ async function checkReservation(){
     const reason=await m.request('updates.restart',{ticket:'fixture',confirmed:true}).then(()=>'',e=>e.detail)
     return {reason,elapsed:performance.now()-started}
   })`)
-  assert.match(result.reason,/结束后再重启/)
+  assert.equal(result.reason,'仍有任务或服务正在运行，请结束相关操作后再重启。')
   assert.ok(result.elapsed>=1000,'the peer did not hold the restart')
   assert.deepEqual(await app.main.eval('timers.started'),before,'timer started during restart')
   await app.main.wait('timers.done.b>'+before.b)

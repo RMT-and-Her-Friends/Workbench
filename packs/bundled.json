@@ -38,74 +38,81 @@
   },
   {"name":"rmt-conversation","interactiveOnly":true,"displayName":"任务协作","platform":"all","stageOrder":3,
     "tools":{
-      "update_plan":{"auto":true,"receipt":true},
-      "ask_user":{"confirmation":"question","receipt":true}
+      "update_plan":{"auto":true},
+      "ask_user":{"confirmation":"question"}
     }
   },
   {"name":"rmt-files","displayName":"文件","platform":"all","stageOrder":4,
     "tools":{
-      "list_directory":{"confirmation":"chat","savedMacro":{"current":"1c7fe94023344aa8ada01b666c288ba32e1ff091bd1fb40f3bd0fd6de102716d","previous":"2dc8cb1777e025ad366e1d827ef4ae3a04d7a625350f77d65549a9ded80285e7","destructive":false}},
-      "read_file":{"confirmation":"chat","savedMacro":{"current":"1c62a4289d74f77ada6a3aedc5f2474d74c20b8ec98aa8739fdd225ba160e419","previous":"e2692ec42a63da583155c6bd23c20c0f135689bf8b09d75cb462040437a33aeb","destructive":false}},
-      "write_file":{"argumentKiB":224,"savedMacro":{"current":"91307f3909c04814d2695b1ddfff113d7939b225e7990b2ecda9aed1ac6ec87d","previous":"cca64611dab3cc6fa1984d75a3bd828ca09225a2909570f7df97b7ea99cf094e","destructive":false}},
-      "edit_file":{"argumentKiB":224,"savedMacro":{"current":"b4e87f40f7a18507578f51ae96bc9b8fcba2230dcc08cfc65e7ed65e1334ea04","previous":"4140b458982530611a18b778db3437da11ae39c9a0a9075afa8e2e472c138f4d","destructive":true}},
+      "list_directory":{"confirmation":"session"},
+      "read_file":{"confirmation":"session"},
+      "write_file":{"argumentKiB":224},
+      "edit_file":{"argumentKiB":224},
       "append_file":{"argumentKiB":224},
-      "view_image":{"sendPreview":"读取并发送","summaryOnly":true},
-      "search_files":{"receipt":true,"savedMacro":{"current":"5b27b266f3bdc520bc7eb451d2f1711724c5829aef4139e8c27ecbdcf136aac1","previous":"242d344561e25aca4fa9e9f42b878a3fcaad953b27561241dfc0b49e55234a47","destructive":false}}
+      "view_image":{"png":true},
+      "search_files":{}
     }
   },
   {"name":"rmt-http","displayName":"HTTP 请求","platform":"all","stageOrder":5,
     "tools":{
-      "http_request":{"argumentKiB":224,"summaryOnly":true}
+      "http_request":{"argumentKiB":224}
     }
   },
   {"name":"rmt-interaction","displayName":"交互与通知","platform":"windows","stageOrder":12,
     "tools":{
-      "request_input":{"timeoutSeconds":310,"summaryOnly":true}
+      "request_input":{"timeoutSeconds":310}
     }
   },
-  {"name":"rmt-desktop","displayName":"窗口与取色","platform":"windows","stageOrder":6,
+  {"name":"rmt-desktop","windowSession":true,"displayName":"窗口与取色","platform":"windows","stageOrder":6,
+    "foreground":{"present":"window_id"},
     "tools":{
-      "window_exists":{"savedMacro":{"current":"b79d8bfe2f44e0ad92fa7fde897a8daa98802fbffeb4f3d7ffc2c8f37f577a3b","previous":"4db41880aade55c0c59577976924a6357af16bde8ccdef68847ea88effffb5e0","destructive":false,"previousFields":["title"]}},
+      "window_exists":{},
       "write_clipboard":{"argumentKiB":32},
-      "capture_window":{"sendPreview":"截图并发送","summaryOnly":true},
-      "read_clipboard":{"sendPreview":"读取并发送"},
-      "list_windows":{"receipt":true,"sharedServers":["desktop","input","vision","ocr","uia"],"monitorDependency":true}
+      "capture_window":{"png":true},
+      "read_clipboard":{},
+      "list_windows":{"sharedServers":["desktop","input","vision","ocr","uia"],"monitorDependency":true}
     }
   },
   {"name":"rmt-terminal","managesChildren":true,"displayName":"终端","platform":"windows","stageOrder":11,
     "tools":{
-      "list_processes":{"sendPreview":"列出并发送"},
-      "run_command":{"receipt":true},
-      "run_program":{"receipt":true}
+      "list_processes":{},
+      "run_command":{},
+      "run_program":{}
     }
   },
-  {"name":"rmt-input","managesChildren":true,"displayName":"键鼠输入","platform":"windows","stageOrder":7,
-    "tools":{"input_track":{"argumentKiB":64},"screen_track":{"argumentKiB":64}}
-  },
-  {"name":"rmt-vision","displayName":"图像识别","platform":"windows","stageOrder":8,
+  {"name":"rmt-input","windowSession":true,"managesChildren":true,"displayName":"键鼠输入","platform":"windows","stageOrder":7,
+    "configFiles":{"RMT_INPUT_CONFIG":"rmt-input.json"},
+    "foreground":{"unless":{"field":"mode","equals":"background"}},
     "tools":{
-      "find_combination":{"receipt":true},
-      "find_image":{"receipt":true},
-      "find_scaled_image":{"receipt":true},
-      "find_images":{"receipt":true},
-      "find_color_pattern":{"receipt":true}
+      "click_window":{"recheck":{"field":"mode","equals":"foreground","target":{"verify":"window_id"}}},
+      "screen_mouse":{"recheck":{"field":"action","equals":"click","target":{"inject":"_rmt_target"},"minimumVersion":"0.2.1"}},
+      "input_track":{"argumentKiB":64},"screen_track":{"argumentKiB":64}
     }
   },
-  {"name":"rmt-ocr","displayName":"文字识别","platform":"windows","stageOrder":9,
+  {"name":"rmt-vision","windowSession":true,"displayName":"图像识别","platform":"windows","stageOrder":8,
     "tools":{
-      "read_text":{"sendPreview":"识别并发送"},
-      "find_text":{"sendPreview":"查找并发送"},
-      "list_ocr_languages":{"receipt":true}
+      "find_combination":{},
+      "find_image":{},
+      "find_scaled_image":{},
+      "find_images":{},
+      "find_color_pattern":{}
     }
   },
-  {"name":"rmt-uia","displayName":"控件树","platform":"windows","stageOrder":10,
+  {"name":"rmt-ocr","windowSession":true,"displayName":"文字识别","platform":"windows","stageOrder":9,
     "tools":{
-      "set_control_value":{"argumentKiB":128,"savedMacro":{"current":"32a00e51acecb4c9329a64d56a08c901b694e7b8f1611edfb6371dd981b2fa97","previous":"8e3033b8743dccd947e49dfc7e7c133fd6a9db3292069dbbd25db2144178178f","destructive":true,"previousFields":["automation_id","control_type","name","parent_id","parent_name","value","window_id"]}},
-      "list_controls":{"sendPreview":"列出并发送","savedMacro":{"current":"52b9101f303c1f9977d872e1ab44fadd4423ad62406140665c98b409de104431","previous":"d485bab3f77d477c05baf38544bc0deee40407d0608f0b89f92803979e10accc","destructive":false}},
-      "find_control":{"sendPreview":"查找并发送","savedMacro":{"current":"5210aa6d8e969c5b5a53e713c22225738db46f047af95bfce60c5967cf12a8b6","previous":"a4eac583592a85049b4390e323b3a5f8ad4aef29426c7febefea025cbab3fb11","additionalPrevious":["ccd4710d4eec1c4e078c2376add2fb594015d9f6ec3e14808c5da4da3dbb15fa"],"destructive":false,"previousFields":["automation_id","control_type","name","parent_id","parent_name","window_id"]}},
-      "read_control":{"sendPreview":"读取并发送","savedMacro":{"current":"261b3a63f6a8bbff7ad175bbdd1e40be67231dc259b4f0fe3b78499e834fc49b","previous":"4c8f9bd9a59763461ffe5fb1348c8ca216debdd8e2edf75d3ca5d740e3d0a799","destructive":false,"previousFields":["automation_id","control_type","name","parent_id","parent_name","window_id"]}},
-      "invoke_control":{"savedMacro":{"current":"a934f05b7a30b9df2268e946148ae364fe7403a6b3566547510984602e78a839","previous":"ae618113ec9d37eec3aef207a37c51cb1b94dd2b904b05ca33046ea5e89a4aef","destructive":true,"previousFields":["automation_id","control_type","name","parent_id","parent_name","window_id"]}},
-      "set_control_state":{"savedMacro":{"current":"8d0d3133d3a821646accdcd581c60061b80784a09931aebb517209fe03ff3bb7","previous":"628fc5094dc6111867a533e37756698103d95258a5e9749ee13c9140200fedc3","destructive":true,"previousFields":["action","automation_id","control_type","name","parent_id","parent_name","window_id"]}}
+      "read_text":{},
+      "find_text":{},
+      "list_ocr_languages":{}
+    }
+  },
+  {"name":"rmt-uia","windowSession":true,"displayName":"控件树","platform":"windows","stageOrder":10,
+    "tools":{
+      "set_control_value":{"argumentKiB":128},
+      "list_controls":{},
+      "find_control":{},
+      "read_control":{},
+      "invoke_control":{},
+      "set_control_state":{}
     }
   }
 ]

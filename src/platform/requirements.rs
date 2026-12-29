@@ -4,12 +4,28 @@ use super::runtime::{self, Installation, Node};
 use super::{CAPABILITIES, DESKTOP};
 use semver::{Version, VersionReq};
 use serde_json::{Value, json};
-use std::{collections::HashSet, sync::OnceLock};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{LazyLock, OnceLock},
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn host_info() -> Value {
     json!({"version":VERSION,"capabilities":CAPABILITIES,"platform":Platform::current()})
+}
+
+// Older manifests used requires.capabilities to declare the format of
+// their tool annotations. Accept only the frozen names on their original
+// platforms. They do not promise an installed service or confer access.
+fn legacy_metadata(name: &str, os: &str) -> bool {
+    static FORMATS: LazyLock<HashMap<String, HashSet<String>>> = LazyLock::new(|| {
+        serde_json::from_str(include_str!("../../migrations/metadata-requirements.json"))
+            .expect("frozen metadata requirements")
+    });
+    ["all", os]
+        .iter()
+        .any(|key| FORMATS.get(*key).is_some_and(|set| set.contains(name)))
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
@@ -114,7 +130,7 @@ impl Environment {
                     .as_str()
                     .filter(|s| !s.trim().is_empty())
                     .ok_or(INVALID)?;
-                if !CAPABILITIES.contains(&name) {
+                if !CAPABILITIES.contains(&name) && !legacy_metadata(name, self.platform.os) {
                     return Err(format!("当前工作台不支持插件所需的能力「{name:.80}」。"));
                 }
             }
@@ -185,10 +201,24 @@ mod tests {
     }
 
     #[test]
+    fn an_ota_transition_does_not_extend_plugin_host_ranges() {
+        check(&json!({"host":">=0.9.7, <2.0.0"})).unwrap();
+        check(&json!({"host":">=1.0.0, <2.0.0"})).unwrap();
+        for range in [">=0.9.7, <1.0.0", ">=2.0.0"] {
+            let error = check(&json!({"host":range})).unwrap_err();
+            assert!(error.contains(VERSION));
+        }
+    }
+
+    #[test]
     fn published_capabilities_and_cargo_ranges_match_the_loader() {
         let info = host_info();
         assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(CAPABILITIES.contains(&"macro.recording"), cfg!(windows));
+        assert!(!CAPABILITIES.iter().any(|name| name.starts_with("macro.")));
+        assert!(legacy_metadata("macro.recording", "windows"));
+        assert!(!legacy_metadata("macro.recording", "linux"));
+        check(&json!({"capabilities":["macro.definition.v2","mcp.tools"]})).unwrap();
+        assert!(check(&json!({"capabilities":["macro.future"]})).is_err());
         check(&json!({})).unwrap();
         check(&json!({"runtime":{"node":">=22"}})).unwrap();
         check(&json!({"host":format!(">={VERSION}, <9999.0.0"),

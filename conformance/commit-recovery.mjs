@@ -21,11 +21,13 @@ if(!built)execFileSync(process.env.CARGO||'cargo',
   {stdio:'inherit',cwd:root,windowsHide:true,env:{...process.env,CARGO_TARGET_DIR:target}})
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-receipts-'))
 const debug=path.join(target,'debug')
+const stamps={macro:'a'.repeat(64),ai:'b'.repeat(64)}
 async function run(service,point,test){
   const bin=path.join(debug,'rmt-'+service+'-service'+(process.platform==='win32'?'.exe':''))
   assert.ok((await readFile(bin)).includes('RMT_RECEIPT_TEST_EXIT'),'expected instrumented service')
   const child=spawn(bin,['--serve'],{cwd:home,windowsHide:true,stdio:['pipe','pipe','inherit'],
-    env:{...process.env,RMT_AI_API_KEY:'',RMT_RECEIPT_TEST_HOME:home,RMT_RECEIPT_TEST_EXIT:point}})
+    env:{SystemRoot:process.env.SystemRoot,TEMP:os.tmpdir(),TMP:os.tmpdir(),TMPDIR:os.tmpdir(),
+      RMT_RECEIPT_TEST_HOME:home,RMT_RECEIPT_TEST_EXIT:point}})
   const exit=once(child,'close')
   const ready=Promise.withResolvers()
   const inbox=new Map()
@@ -45,7 +47,7 @@ async function run(service,point,test){
         inbox.delete(msg.id)
       }
     })
-    send({api:1,version:1,registration:1,service,root:home,permissions:['data.root']})
+    send({api:1,version:1,registration:1,service,providerStamp:stamps[service],root:home,permissions:['data.root']})
     const result=await Promise.race([exit,ready.promise])
     assert.equal(result.service,service)
     assert.equal(result.version,1)
@@ -111,6 +113,13 @@ try{
     const opened=await call('open')
     assert.equal(opened.revision,imported)
     assert.deepEqual(opened.library.items,first.items)
+    // Publication raced the ledger write. Resolving a receipt must never
+    // synthesize an authorization from the contents of a recovered library.
+    const {rows:[row]}=await call('permissions',{revision:imported})
+    assert.ok(row.needsTrust&&!row.trusted)
+    const ledger=JSON.parse(await readFile(path.join(home,'macros','access.json'),'utf8'))
+    assert.equal(ledger.providerStamp,stamps.macro)
+    assert.equal(ledger.rows.single.trusted,false)
     await assert.rejects(call('importPackage',first),{code:'operationUsed'})
     await assert.rejects(call('importPackage',{...first,items:[]}),{code:'operationMismatch'})
     opened.library.items[0].name='后续修改'

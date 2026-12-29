@@ -1,6 +1,7 @@
 //! Privilege increases require a decision outside the replaceable workbench.
 //! Only the host retains the request. The confirmation window can reply once
 //! and cannot supply a request body, an operation or another window's token.
+use crate::plugins::service::Approval;
 use rmt_protocol::Request;
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -38,17 +39,7 @@ pub fn remember(stamp: &str, data: &Value) {
         return;
     };
     let text = if let Some(rows) = d["summary"].as_array() {
-        let important = |v: &&Value| {
-            v.as_str()
-                .is_some_and(|s| s.starts_with("将信任") || s.contains("已开启的后台触发器"))
-        };
-        let mut lines = rows
-            .iter()
-            .filter(important)
-            .chain(rows.iter().filter(|r| !important(r)))
-            .take(40)
-            .map(label)
-            .collect::<Vec<_>>();
+        let mut lines = rows.iter().take(40).map(label).collect::<Vec<_>>();
         if rows.len() > 40 {
             lines.push(format!(
                 "另有 {} 条，请在原请求中核对完整范围。",
@@ -56,12 +47,6 @@ pub fn remember(stamp: &str, data: &Value) {
             ));
         }
         lines.join("\n")
-    } else if d["step"]["name"].is_string() {
-        format!(
-            "工具　{}\n请求　{}",
-            label(&d["step"]["name"]),
-            label(&d["preview"])
-        )
     } else {
         return;
     };
@@ -98,9 +83,9 @@ fn enable_message(p: &Value, runtime: &Value) -> String {
         );
     };
     let mut grants = vec![];
-    let environment = format!(
-        "读取环境变量（可能含 API 密钥） {}",
-        crate::plugins::service::environment(runtime)
+    let inputs = format!(
+        "读取本次安装专属的输入槽（可能含密钥） {}",
+        crate::plugins::service::inputs(runtime)
             .unwrap_or_default()
             .join(", ")
     );
@@ -111,7 +96,7 @@ fn enable_message(p: &Value, runtime: &Value) -> String {
             Some("journal.write") => "写入日志",
             Some("tools.catalog") => "读取工具目录",
             Some("tools.remember") => "保存工具授权",
-            Some("model.environment" | "service.environment") => environment.as_str(),
+            Some("service.inputs") => inputs.as_str(),
             _ => "其他平台权限",
         });
     }
@@ -137,7 +122,7 @@ fn enable_message(p: &Value, runtime: &Value) -> String {
     ] {
         if c["operations"]
             .as_object()
-            .is_some_and(|ops| ops.values().any(|op| op[field].is_string()))
+            .is_some_and(|ops| ops.values().any(|op| op.get(field).is_some()))
         {
             grants.push(text)
         }
@@ -165,15 +150,46 @@ pub fn plan(req: &Request, contract: &Value) -> Option<Plan> {
             ),
         ),
         "tools.policy"
-            if p["mode"] == "approve" || p["keep"].as_array().is_some_and(|v| !v.is_empty()) =>
+            if p["keep"].as_array().is_some_and(|keep| !keep.is_empty())
+                || (p["source"] != "legacy"
+                    && matches!(
+                        p["mode"].as_str(),
+                        Some("approve" | "writes" | "auto" | "inherit")
+                    )) =>
         {
+            let source = |v: &Value| {
+                serde_json::from_value::<crate::tool_grants::Source>(v.clone())
+                    .map(|s| s.review())
+                    .unwrap_or_else(|_| "调用来源无效，请取消。".into())
+            };
+            let scope = match p["source"].as_str() {
+                Some("legacy") => p["keep"]
+                    .as_array()?
+                    .iter()
+                    .map(source)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                Some("global") => "所有来源".into(),
+                _ => source(&p["source"]),
+            };
+            let mode = match p["mode"].as_str() {
+                Some("approve") => "始终允许",
+                Some("writes") => "仅写入询问",
+                Some("auto") => "自动判断",
+                Some("inherit") if p["source"] == "global" => "解除全局禁用，恢复各来源原有策略",
+                Some("inherit") => "跟随插件默认授权",
+                _ => "无效授权，请取消。",
+            };
+            let tool = if p["tool"].is_string() {
+                label(&p["tool"])
+            } else {
+                "插件默认授权".into()
+            };
             (
                 "policy",
                 format!(
-                    "保存工具授权？\n插件　{}\n来源　{}\n工具　{}\n内容指纹　{}\n请核对授权范围，后续调用可能无需再次询问。",
+                    "保存工具授权？\n工具包　{}\n内容指纹　{}\n工具　{tool}\n策略　{mode}\n调用来源\n{scope}\n\n请核对授权范围，后续调用可能无需再次询问。",
                     label(&p["plugin"]),
-                    label(&p["source"]),
-                    label(&p["tool"]),
                     label(&p["stamp"])
                 ),
             )
@@ -183,77 +199,76 @@ pub fn plan(req: &Request, contract: &Value) -> Option<Plan> {
             let op = p["operation"].as_str()?;
             let args = &p["params"];
             let spec = &contract["operations"][op];
-            let rule = match spec["approval"].as_str()? {
-                "import" => "import",
-                "permission" => "permission",
-                "decision" => "decision",
-                _ => return None,
-            };
-            let item_label = label(&spec["itemLabel"]);
-            if rule == "import" {
-                let items = args["items"].as_array();
-                let selected = items
-                    .into_iter()
-                    .flatten()
-                    .filter(|m| m["kind"] == spec["itemKind"])
-                    .collect::<Vec<_>>();
-                let mut names = selected
-                    .iter()
-                    .take(12)
-                    .map(|m| format!("• {}", label(&m["name"])))
-                    .collect::<Vec<_>>();
-                if selected.len() > 12 {
-                    names.push(format!("另有 {} 个{item_label}", selected.len() - 12));
+            let approval = spec.get("approval")?;
+            // Installation rejects malformed rules. Should one ever reach this
+            // boundary, do not convert failed parsing into silent permission.
+            match Approval::parse(approval) {
+                Some(Approval::Import {
+                    field,
+                    item_kind,
+                    item_label,
+                    notice,
+                }) => {
+                    let selected = args[&field]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|item| item["kind"] == item_kind)
+                        .collect::<Vec<_>>();
+                    let mut names = selected
+                        .iter()
+                        .take(12)
+                        .map(|item| format!("• {}", label(&item["name"])))
+                        .collect::<Vec<_>>();
+                    if selected.len() > 12 {
+                        names.push(format!("另有 {} 个{item_label}", selected.len() - 12));
+                    }
+                    (
+                        "import",
+                        format!(
+                            "即将导入 {} 个{item_label}。请仅导入你信任的来源。\n\n{}\n\n{notice}\n\n请求插件　{}\n服务　{name}.{op}",
+                            selected.len(),
+                            names.join("\n"),
+                            label(&p["caller"])
+                        ),
+                    )
                 }
-                return Some(Plan {
-                    kind: rule,
-                    text: format!(
-                        "即将导入 {} 个{item_label}。请仅导入你信任的来源。\n\n{}\n\n导入不会立即执行，触发器默认关闭。以后运行时可操作桌面、文件或执行命令，不会再次询问信任。\n\n请求插件　{}",
-                        selected.len(),
-                        names.join("\n"),
-                        label(&p["caller"])
-                    ),
-                });
-            }
-            if rule == "permission" && args["op"] == "trust" && args["ticket"].is_string() {
-                let summary = preview(p);
-                return Some(Plan {
-                    kind: rule,
-                    text: format!(
-                        "信任后，以下{item_label}可按已设置的触发器自动运行，之后不再重复询问。\n\n{summary}\n\n请求插件　{}\n{item_label} ID　{}",
-                        label(&p["caller"]),
-                        label(&args[spec["target"].as_str()?])
-                    ),
-                });
-            }
-            let (title, target) = match rule {
-                "decision"
-                    if matches!(
-                        args["decision"].as_str(),
-                        Some("once" | "chat" | "chat-plugin" | "always")
-                    ) =>
-                {
-                    ("确认本次工具授权？", &args["id"])
+                Some(Approval::Action {
+                    field,
+                    target,
+                    choices,
+                    skip,
+                    on_ticket,
+                }) => {
+                    let action = args[&field].as_str();
+                    if action.is_some_and(|value| skip.iter().any(|key| key == value)) {
+                        return None;
+                    }
+                    let scope = action.and_then(|value| choices.get(value));
+                    // A two-step method first issues a preview and a one-use
+                    // ticket. Only the matching commit can change permissions.
+                    if on_ticket && scope.is_some() && args.get("ticket").is_none() {
+                        return None;
+                    }
+                    let kind = if on_ticket { "permission" } else { "decision" };
+                    (
+                        kind,
+                        format!(
+                            "确认本次授权？\n请求插件　{}\n服务　{name}.{op}\n目标　{}\n范围　{}\n{}\n如果没有主动核对本次请求，请选择取消。",
+                            label(&p["caller"]),
+                            label(&args[&target]),
+                            scope
+                                .map(String::as_str)
+                                .unwrap_or("未声明的选择，请取消操作。"),
+                            preview(p)
+                        ),
+                    )
                 }
-                _ => return None,
-            };
-            (
-                rule,
-                format!(
-                    "{title}\n请求插件　{}\n服务　{name}.{op}\n目标　{}\n范围　{}\n{}\n如果没有主动核对本次请求，请选择取消。",
-                    label(&p["caller"]),
-                    label(target),
-                    match args["decision"].as_str() {
-                        Some("always") => "始终允许",
-                        Some("once") => "仅此一次",
-                        Some("chat") => "当前运行或对话",
-                        Some("chat-plugin") => "本次对话内的插件工具",
-
-                        _ => "当前执行范围",
-                    },
-                    preview(p)
+                None => (
+                    "decision",
+                    format!("服务 {name}.{op} 的确认声明无效，请取消操作。"),
                 ),
-            )
+            }
         }
         _ => return None,
     };
@@ -293,7 +308,7 @@ impl Pending {
             "policy" => "若梦兔 · 保存授权",
             "import" => "若梦兔 · 信任并导入",
             "permission" => "若梦兔 · 确认信任",
-            "decision" => "若梦兔 · 工具授权",
+            "decision" => "若梦兔 · 确认授权",
             _ => return Err(raw),
         };
         #[cfg(all(windows, debug_assertions, feature = "architecture-e2e"))]
@@ -320,16 +335,44 @@ mod tests {
     use serde_json::json;
 
     fn plan(req: &Request) -> Option<Plan> {
-        let source = match req.params["service"].as_str()? {
-            "macro" => include_str!("../packs/macro-service/plugin.json"),
-            "ai" => include_str!("../packs/ai-service/plugin.json"),
-            _ => return None,
+        let contract = json!({"operations":{
+            "decide":{"approval":{"kind":"action","field":"choice","target":"id",
+                "choices":{"once":"当前文件","folder":"整个目录"},"skip":["reject"]}},
+            "permission":{"approval":{"kind":"action","field":"op","target":"reportId",
+                "choices":{"publish":"允许自动发布"},"skip":["revoke"],"onTicket":true}},
+            "importPackage":{"approval":{"kind":"import","field":"entries","itemKind":"report",
+                "itemLabel":"报表","notice":"导入后可以发布到团队目录。"}}
+        }});
+        super::plan(req, &contract)
+    }
+
+    #[test]
+    fn policy_review_names_every_confirmed_caller_and_its_revision() {
+        let first = format!("interactive/alpha/{}", "1".repeat(64));
+        let second = format!("automation/beta/{}", "2".repeat(64));
+        let check = |params: Value| {
+            plan(&Request {
+                epoch: "e".into(),
+                id: 1,
+                method: "tools.policy".into(),
+                params,
+            })
         };
-        let v: Value = serde_json::from_str(source).unwrap();
-        super::plan(
-            req,
-            &v["extensions"]["local.rmt.workbench"]["runtimeService"]["contract"],
-        )
+        let message = check(json!({"source":"legacy","keep":[first,second],"mode":"approve"}))
+            .unwrap()
+            .text;
+        assert!(
+            message.contains("交互工具 · alpha")
+                && message.contains("自动化 · beta")
+                && message.contains(&"2".repeat(64))
+        );
+        for mode in ["approve", "writes", "auto", "inherit"] {
+            assert!(check(json!({"source":first,"mode":mode})).is_some());
+        }
+        for mode in ["deny", "prompt"] {
+            assert!(check(json!({"source":first,"mode":mode})).is_none());
+        }
+        assert!(check(json!({"source":"legacy","keep":[],"mode":"approve"})).is_none());
     }
 
     #[test]
@@ -337,7 +380,11 @@ mod tests {
         let ticket = "test-private-token";
         remember(
             "provider-a",
-            &json!({"ticket":ticket, "step":{"name":"read-file"},"preview":"sample.txt"}),
+            &json!({"review":{"ticket":ticket,"summary":["read-file","sample.txt"]}}),
+        );
+        remember(
+            "provider-a",
+            &json!({"ticket":ticket,"step":{"name":"not-review"},"preview":"other event"}),
         );
         remember(
             "provider-b",
@@ -351,22 +398,27 @@ mod tests {
             preview(&json!({"providerStamp":"unknown","params":{"ticket":ticket}})),
             ""
         );
-        for decision in ["once", "chat", "chat-plugin", "always", "deny", "invalid"] {
+        for decision in ["once", "folder", "reject", "invalid"] {
             let req = Request {
                 epoch: "e".into(),
                 id: 1,
                 method: "services.call".into(),
                 params: json!({
-                    "providerStamp":"provider-a","service":"ai","operation":"decide","caller":"test","params":{
-                        "decision":decision,"ticket":ticket,"preview":"page-provided","summary":["ignore-me"]
+                    "providerStamp":"provider-a","service":"reports","operation":"decide","caller":"test","params":{
+                        "choice":decision,"ticket":ticket,"preview":"page-provided","summary":["ignore-me"]
                     }
                 }),
             };
-            if matches!(decision, "deny" | "invalid") {
+            if decision == "reject" {
                 assert!(plan(&req).is_none());
                 continue;
             }
             let message = plan(&req).unwrap().text;
+            assert!(message.contains(match decision {
+                "once" => "当前文件",
+                "folder" => "整个目录",
+                _ => "未声明的选择",
+            }));
             assert!(message.contains("read-file") && message.contains("sample.txt"));
             assert!(
                 !message.contains(ticket)
@@ -377,18 +429,18 @@ mod tests {
     }
 
     #[test]
-    fn only_import_or_explicit_trust_can_grant_macro_trust() {
+    fn service_contract_controls_import_and_ticketed_review() {
         let call = |operation: &str, params: Value| {
             plan(&Request {
                 epoch: "page".into(),
                 id: 1,
                 method: "services.call".into(),
-                params: json!({"service":"macro","operation":operation,"params":params}),
+                params: json!({"service":"reports","operation":operation,"params":params}),
             })
         };
         let p = call(
             "importPackage",
-            json!({"items":[{"kind":"macro","name":"Example","steps":[{"value":"private"}]}]}),
+            json!({"entries":[{"kind":"report","name":"Example","steps":[{"value":"private"}]}]}),
         )
         .unwrap();
         assert_eq!(p.kind, "import");
@@ -396,21 +448,24 @@ mod tests {
         assert!(call("run", json!({"review":"old"})).is_none());
         assert!(call("put", json!({"automation":{"ticket":"old"}})).is_none());
         assert!(call("permission", json!({"op":"revoke"})).is_none());
-        assert!(call("permission", json!({"op":"trust","ticket":"test"})).is_some());
+        assert!(call("permission", json!({"op":"publish"})).is_none());
+        let approved = call(
+            "permission",
+            json!({"op":"publish","reportId":"today","ticket":"test"}),
+        )
+        .unwrap();
+        assert!(approved.text.contains("允许自动发布") && approved.text.contains("today"));
+        assert!(call("permission", json!({"op":"other"})).is_some());
+        assert!(call("permission", json!({"op":"publish","ticket":null})).is_some());
     }
 
     #[test]
     fn activation_summary_uses_registered_grants_only() {
         let p =
             json!({"name":"test","stamp":"fresh","permissions":["data.root"],"service":"wrong"});
-        let spec = json!({"provides":{"test":1},"permissions":["model.environment"],"contract":{"shortcuts":true}});
+        let spec = json!({"provides":{"test":1},"permissions":["service.inputs"],"inputs":["REGION"],"contract":{"shortcuts":true}});
         let text = enable_message(&p, &spec);
-        assert!(text.contains("API 密钥") && text.contains("全局快捷键"));
-        let narrow = enable_message(
-            &p,
-            &json!({"provides":{"test":1},"permissions":["service.environment"],"environment":["RMT_AI_MODEL"]}),
-        );
-        assert!(narrow.contains("RMT_AI_MODEL") && !narrow.contains("RMT_AI_API_KEY"));
+        assert!(text.contains("输入槽") && text.contains("REGION") && text.contains("全局快捷键"));
         assert!(!text.contains("数据目录") && !text.contains("wrong"));
     }
 

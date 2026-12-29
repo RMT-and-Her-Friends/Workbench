@@ -1,12 +1,8 @@
 //! Workbench MCP client. Only the host decides what a selected tool may do.
-use rmt_tool_contract::definition;
 #[cfg(test)]
 mod instance_tests;
-#[cfg(test)]
-pub(crate) use definition::current_definition;
 mod instances;
 mod logging;
-use rmt_tool_contract::history::History;
 mod names;
 mod preview;
 pub(crate) mod tasks;
@@ -18,7 +14,7 @@ use crate::domain::{
 use crate::journal;
 use crate::permissions::{self, Book, Target};
 use crate::plugins::{self, Catalog, Instance, Launch, Publication};
-use crate::tool_grants::{Domain, ToolGrant, ToolSet, policy_scopes};
+use crate::tool_grants::{Domain, Source, Sources, ToolGrant, ToolSet};
 pub(crate) use instances::Monitor;
 use instances::{Binding, CallTracker, Endpoint, InstanceData, ManagedChild, Processes};
 use logging::{SessionLog, label};
@@ -28,7 +24,7 @@ use rmcp::{
     service::{NotificationContext, RunningService},
     transport::TokioChildProcess,
 };
-use rmt_tool_contract::{catalog::Audience, definition::valid_flow};
+use rmt_tool_contract::catalog::Audience;
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -59,7 +55,7 @@ const EXTERNAL_FAILURE: &str = "外部服务报告工具执行失败。";
 trait DispatchCheck {
     fn prepare_click(
         &self,
-        bundled_input_version: Option<&str>,
+        provider: Option<(&str, &str)>,
         name: &str,
         args: &mut Arguments,
         check: impl FnOnce() -> Result<(), CallError>,
@@ -69,7 +65,7 @@ trait DispatchCheck {
 impl DispatchCheck for Dispatch<'_> {
     fn prepare_click(
         &self,
-        bundled_input_version: Option<&str>,
+        provider: Option<(&str, &str)>,
         name: &str,
         args: &mut Arguments,
         check: impl FnOnce() -> Result<(), CallError>,
@@ -77,25 +73,27 @@ impl DispatchCheck for Dispatch<'_> {
         let Some(verify) = self.before_click else {
             return Ok(());
         };
-        let version = bundled_input_version.ok_or(CallError::Changed)?;
-        let field = |key: &str| args.get(key).and_then(Value::as_str);
-        let window = match name {
-            "click_window" if field("mode") == Some("foreground") => {
-                Some(field("window_id").ok_or(CallError::Changed)?)
+        let (server, version) = provider.ok_or(CallError::Changed)?;
+        let rule = plugins::bundled_tool(server, name)
+            .and_then(|tool| tool.recheck.as_ref())
+            .ok_or(CallError::Changed)?;
+        if args.get(&rule.field).and_then(Value::as_str) != Some(rule.equals.as_str()) {
+            return Err(CallError::Changed);
+        }
+        if let Some(minimum) = &rule.minimum_version {
+            let min = semver::Version::parse(minimum).map_err(|_| CallError::Changed)?;
+            if !semver::Version::parse(version).is_ok_and(|v| v >= min) {
+                return Err(format!(
+                    "请将工具服务 {server} 更新至 {minimum} 或更高版本，再使用目标复核。"
+                )
+                .into());
             }
-            "screen_mouse" if field("action") == Some("click") => {
-                if !semver::Version::parse(version)
-                    .is_ok_and(|v| v >= semver::Version::new(0, 2, 1))
-                {
-                    return Err(
-                        "请将键鼠插件 rmt-input 更新至 0.2.1 或更高版本，再使用桌面定位点击。"
-                            .into(),
-                    );
-                }
-                None
-            }
-            _ => return Err(CallError::Changed),
-        };
+        }
+        if let plugins::TargetBinding::Verify(field) = &rule.target
+            && !args.get(field).is_some_and(Value::is_string)
+        {
+            return Err(CallError::Changed);
+        }
         // The input slot and foreground lock are held. Only the original
         // read-only locator can run here. It never takes either lock and
         // never asks for approval. Its synchronous entry re-enters our
@@ -105,12 +103,15 @@ impl DispatchCheck for Dispatch<'_> {
             return Err(CallError::Cancelled);
         }
         check()?;
-        if let Some(id) = window {
-            if id != stamp {
-                return Err(CallError::Changed);
+        match &rule.target {
+            plugins::TargetBinding::Verify(field) => {
+                if args.get(field).and_then(Value::as_str) != Some(&stamp) {
+                    return Err(CallError::Changed);
+                }
             }
-        } else {
-            args.insert("_rmt_target".into(), Value::String(stamp));
+            plugins::TargetBinding::Inject(field) => {
+                args.insert(field.clone(), Value::String(stamp));
+            }
         }
         Ok(())
     }
@@ -132,7 +133,7 @@ fn window_dispatch_requires_the_original_foreground_binding_and_live_permission(
         .unwrap();
     runtime.block_on(async {
         let verify = |args: &mut Arguments, policy| {
-            dispatch.prepare_click(Some("0.2.0"), "click_window", args, || policy)
+            dispatch.prepare_click(Some(("input", "0.2.0")), "click_window", args, || policy)
         };
         verify(&mut args, Ok(())).unwrap();
         assert_eq!(json!(args), original);
@@ -194,7 +195,7 @@ impl Connection {
 #[derive(Default, Clone)]
 struct State {
     connection: Option<Arc<Connection>>,
-    preview_definition: Option<(String, Domain, u64)>,
+    preview_definition: Option<(String, Source, u64)>,
     revision: u64,
     version: Option<String>,
     tools: Vec<Value>,
@@ -202,8 +203,7 @@ struct State {
 }
 struct Server {
     id: String,
-    flows: Map<String, Value>,
-    macro_tools: Map<String, Value>,
+    contributions: Map<String, Value>,
     error_hints: Arc<BTreeMap<String, String>>,
     plugin: String,
     stamp: String,
@@ -221,16 +221,6 @@ struct Server {
     processes: Processes,
 }
 impl Server {
-    fn action(&self, spec: &Value) -> Option<&Value> {
-        self.macro_tools.get(spec["rawName"].as_str()?)
-    }
-
-    fn describe_action(&self, spec: &mut Value) {
-        if let Some(hint) = self.action(spec) {
-            spec["macro"] = hint.clone();
-        }
-    }
-
     fn service_view(&self, state: &State) -> Value {
         let policy = self.launch.policy;
         let online = if policy.instance == Instance::Isolated {
@@ -336,12 +326,7 @@ impl Server {
         let data = InstanceData::create(&self.runtime)?;
         cmd.env("PLUGIN_INSTANCE_ID", &data.id)
             .env("PLUGIN_INSTANCE_DATA", &data.dir);
-        if !self.external
-            && matches!(
-                self.id.as_str(),
-                "desktop" | "input" | "vision" | "ocr" | "uia"
-            )
-        {
+        if !self.external && plugins::provider(&self.id).is_some_and(|p| p.window_session) {
             // Share opaque window IDs across our preinstalled packages only.
             // No handles, window titles or pixel buffers travel via the environment.
             cmd.env("RMT_HOST_PID", std::process::id().to_string());
@@ -433,7 +418,7 @@ impl Server {
             || raw.is_empty()
             || tool.input_schema.get("type").and_then(Value::as_str) != Some("object")
         {
-            return Err("工具名称或输入结构无法用于当前模型。".into());
+            return Err("工具名称或输入结构无法用于工具调用。".into());
         }
         // Preserve a positive declaration separately from the host's default policy.
         let hints = tool.annotations.as_ref();
@@ -449,11 +434,14 @@ impl Server {
             "plugin":self.plugin,"policyKey":policy_key,"readOnly":read_only,"localOnly":local_only,
             "title":title,"description":description,"parameters":tool.input_schema.as_ref(),
             "outputSchema":tool.output_schema.as_deref(),"confirm":confirm,
-            "approval":matches!(confirm,"once"|"chat")});
-        if let Some(flow) = self.flows.get(raw) {
-            spec["flow"] = flow.clone();
+            "approval":matches!(confirm,"once"|"session")});
+        if let Some(contribution) = self.contributions.get(raw) {
+            spec["metadata"] = contribution["metadata"].clone();
+            spec["audiences"] = contribution["audiences"].clone();
         }
-        definition::bind(&mut spec, hints, self.macro_tools.get(raw), self.external);
+        spec["annotations"] = json!(hints);
+        // Bind the complete declaration, before any live policy decoration.
+        spec["definition"] = json!(plugins::digest(&serde_json::to_vec(&spec).unwrap()));
         // Host policy is presentation metadata, outside both plugin fingerprints.
         if self.external {
             spec["ordinaryView"] =
@@ -616,7 +604,7 @@ impl Server {
         expected: &Value,
         mut args: Arguments,
         dispatch: Dispatch<'_>,
-        check: impl Fn() -> Result<(Domain, u64), CallError>,
+        check: impl Fn() -> Result<(Source, u64), CallError>,
         mut policy_updates: watch::Receiver<()>,
     ) -> Result<Result<Value, CallError>, CallError> {
         let cancelled = dispatch.cancelled;
@@ -688,17 +676,18 @@ impl Server {
         let name = expected["rawName"].as_str().ok_or(CallError::Changed)?;
         #[cfg(windows)]
         let foreground = if !self.external
-            && ((self.id == "desktop"
-                && expected["readOnly"] != true
-                && args.contains_key("window_id"))
-                || (self.id == "input"
-                    && expected["readOnly"] != true
-                    && args
-                        .get("mode")
-                        .unwrap_or(&expected["parameters"]["properties"]["mode"]["default"])
-                        != "background"))
-        {
-            // Prevent a concurrent chat from changing focus during a sequence.
+            && expected["readOnly"] != true
+            && plugins::provider(&self.id)
+                .and_then(|p| p.foreground.as_ref())
+                .is_some_and(|rule| match rule {
+                    plugins::Foreground::Present(field) => args.contains_key(field),
+                    plugins::Foreground::Unless { field, equals } => {
+                        args.get(field)
+                            .unwrap_or(&expected["parameters"]["properties"][field]["default"])
+                            != equals.as_str()
+                    }
+                }) {
+            // Prevent a concurrent request from changing focus during a sequence.
             static FOREGROUND: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
             let guard = tokio::select! {
                 biased;
@@ -715,7 +704,7 @@ impl Server {
             None
         };
         dispatch.prepare_click(
-            (!self.external && self.id == "input").then_some(session.version.as_str()),
+            (!self.external).then_some((self.id.as_str(), session.version.as_str())),
             name,
             &mut args,
             || check().map(drop),
@@ -741,7 +730,7 @@ impl Server {
                 return Err("当前平台不支持窗口定位。".into());
             }
         }
-        // Recorder and repair plugins can bypass chat's argument preparation.
+        // All clients must respect the same wire limit.
         // Check the final object using the host's qualified name, never a raw
         // plugin name that could inherit a bundled tool's larger allowance.
         crate::tools::check_argument_size(
@@ -768,13 +757,13 @@ impl Server {
                 .unwrap_or(CALL_LIMIT)
         };
         let mut params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
-        let (domain, revision) = check()?;
+        let (source, revision) = check()?;
         if binding.preview_id().is_some() {
             // Bind the resource to an actual approved dispatch, not just a
             // successful handshake. A later denial also revokes this view.
             endpoint.state.lock().unwrap().preview_definition = expected["definition"]
                 .as_str()
-                .map(|d| (d.to_owned(), domain, revision));
+                .map(|d| (d.to_owned(), source, revision));
         }
         let key = session.tracker.begin(&mut params, trace);
         let result = tokio::select! {
@@ -791,14 +780,21 @@ impl Server {
             session.service.cancellation_token().cancel();
         }
         session.tracker.finish(key, permit, &session, &endpoint);
-        Ok(result.and_then(|reply| decode(reply, self.external, name, &self.error_hints)))
+        Ok(result.and_then(|reply| {
+            decode(
+                reply,
+                self.external,
+                plugins::bundled_tool(&self.id, name).is_some_and(|p| p.png),
+                &self.error_hints,
+            )
+        }))
     }
 }
 
 fn decode(
     result: CallToolResult,
     external: bool,
-    name: &str,
+    png: bool,
     hints: &BTreeMap<String, String>,
 ) -> Result<Value, CallError> {
     if result.is_error == Some(true) {
@@ -840,7 +836,7 @@ fn decode(
         "text":result.content.iter().filter_map(|b|b.as_text()).map(|t|t.text.as_str()).collect::<Vec<_>>().join("\n")
     }));
     if !external
-        && matches!(name, "capture_window" | "view_image")
+        && png
         && let Some(image) = result.content.iter().find_map(|b| b.as_image())
     {
         if image.mime_type != "image/png" || image.data.len() > 4 * 1024 * 1024 {
@@ -862,15 +858,38 @@ enum Refresh {
 }
 
 struct Inventory {
-    history: History,
     catalog: Arc<Publication>,
     rules: Book,
     servers: Vec<Arc<Server>>,
     revision: u64,
 }
 
+// This publication is the authority for provider availability. The policy
+// ledger only receives verified identities and explicit tool grants.
+fn policy_sources(catalog: &Catalog) -> Sources {
+    let mut sources = Sources::new();
+    for provider in catalog.runtimes() {
+        let Ok(grants) = ToolGrant::parse(&provider.contract["toolSets"]) else {
+            continue;
+        };
+        for grant in grants.into_values() {
+            sources.add(&provider.name, &provider.stamp, &provider.id, grant);
+        }
+    }
+    sources
+}
+
+impl Inventory {
+    fn source_active(&self, source: &Source) -> bool {
+        source.domain == Domain::View
+            || self.catalog.plugins.iter().any(|p| {
+                source.matches(&p.name, &p.stamp) && p.services_ready() && p.runtime.is_some()
+            })
+    }
+}
+
 enum Selection<'a> {
-    Service(&'a ToolGrant, Option<(&'a Value, &'a mut Monitor)>),
+    Service(Source, &'a ToolGrant, Option<(&'a Value, &'a mut Monitor)>),
     View(&'a views::Request),
 }
 
@@ -966,7 +985,6 @@ impl Registry {
         let this = Arc::new(Self {
             root: root.to_owned(),
             active: Mutex::new(Inventory {
-                history: History::open(root),
                 rules: Book::open(root),
                 catalog,
                 servers: vec![],
@@ -1056,14 +1074,13 @@ impl Registry {
                 let mut launch = launch.clone();
                 let external = !plugin.bundled;
                 let id = plugin.server_id(server);
-                if !external && server == "input" {
-                    launch.env.insert(
-                        "RMT_INPUT_CONFIG".into(),
-                        self.root
-                            .join("rmt-input.json")
-                            .to_string_lossy()
-                            .into_owned(),
-                    );
+                if !external && let Some(provider) = plugins::provider(server) {
+                    for (key, file) in &provider.config_files {
+                        launch.env.insert(
+                            key.clone(),
+                            self.root.join(file).to_string_lossy().into_owned(),
+                        );
+                    }
                 }
                 if let Some(live) = active.servers.iter().find(|s| {
                     s.id == id
@@ -1078,8 +1095,7 @@ impl Registry {
                         .then(|| Arc::new(Semaphore::new(1)));
                     servers.push(Arc::new(Server {
                         id,
-                        flows: plugin.flows_for(server),
-                        macro_tools: plugin.macro_tools_for(server),
+                        contributions: plugin.contributions_for(server),
                         error_hints: plugin.error_hints.clone(),
                         plugin: plugin.name.clone(),
                         stamp: plugin.stamp.clone(),
@@ -1185,33 +1201,6 @@ impl Registry {
                 }
             }
         });
-        // Discovery owns history writes. Never hold the registry lock
-        // while publishing a history snapshot to disk.
-        let snapshot = {
-            let mut active = self.active.lock().unwrap();
-            if !Arc::ptr_eq(catalog, &active.catalog) || self.closing() {
-                return;
-            }
-            let mut history = std::mem::take(&mut active.history);
-            let mut changed = false;
-            for (server, state) in active.tools(None) {
-                for mut spec in state.tools {
-                    server.describe_action(&mut spec);
-                    changed |= history.remember(&spec);
-                }
-            }
-            active.history = history;
-            changed.then(|| active.history.clone())
-        };
-        if snapshot.is_some_and(|history| history.save(&self.root).is_err()) {
-            journal::record(
-                "mcp",
-                "warn",
-                "",
-                "未能保存工具兼容记录，已保存的操作未改动。",
-                Value::Null,
-            );
-        }
     }
 
     pub fn set_policy(&self, change: permissions::Change) -> Result<Value, String> {
@@ -1230,6 +1219,7 @@ impl Registry {
         if let Some(keep) = &change.keep {
             detail["keep"] = json!(keep);
         }
+        let sources = policy_sources(&active.catalog);
         if let Some(key) = change.tool.as_deref()
             && !change.discarding()
         {
@@ -1242,8 +1232,13 @@ impl Registry {
                         && t["definition"].as_str() == change.definition.as_deref()
                 })
                 .ok_or(CHANGED)?;
+            if !change.eligible(&sources, Some(&tool)) {
+                return Err(CHANGED.into());
+            }
             detail["server"] = json!(label(tool["server"].as_str().unwrap_or_default(), 160));
             detail["tool"] = tool["name"].clone();
+        } else if !change.eligible(&sources, None) {
+            return Err(CHANGED.into());
         }
         active.rules.set(change)?;
         drop(active);
@@ -1263,46 +1258,18 @@ impl Registry {
         // Serialize receipts and background events at the point of capture.
         // Delivery can be reordered by the IPC workers.
         active.revision += 1;
+        let sources = policy_sources(&active.catalog);
         let mut tools = vec![];
-        let mut flows = vec![];
         let mut warnings = active.catalog.warnings.clone();
         let mut servers = vec![];
         for (server, state) in active.tools(Some(&mut warnings)) {
             let service = server.service_view(&state);
-            let online = service["online"] == true;
             servers.push(service);
-            for raw in server.flows.keys() {
-                if online && !state.tools.iter().any(|s| s["rawName"] == *raw) {
-                    warnings.push(format!("找不到流程工具「{}/{raw}」。", server.id));
-                }
-            }
             for mut spec in state.tools {
-                server.describe_action(&mut spec);
-                spec["policyScopes"] = json!(policy_scopes(&spec));
-                active.history.decorate(&mut spec);
                 active
                     .rules
-                    .decorate(&server.plugin, &server.stamp, &mut spec);
-                if spec.get("flow").is_some() {
-                    if !valid_flow(&spec) {
-                        warnings.push(format!(
-                            "流程「{}/{}」不可用，请检查分支和 _flow 参数。",
-                            server.id,
-                            spec["rawName"].as_str().unwrap_or_default()
-                        ));
-                        continue;
-                    }
-                    // Protocol state is injected at runtime, never editable.
-                    if let Some(fields) = spec["parameters"]["properties"].as_object_mut() {
-                        fields.remove("_flow");
-                    }
-                    if let Some(required) = spec["parameters"]["required"].as_array_mut() {
-                        required.retain(|k| k != "_flow");
-                    }
-                    flows.push(spec);
-                } else {
-                    tools.push(spec);
-                }
+                    .decorate(&sources, &server.plugin, &server.stamp, &mut spec);
+                tools.push(spec);
             }
         }
         let catalog = &active.catalog;
@@ -1310,12 +1277,12 @@ impl Registry {
         if let Some(w) = active.rules.warning() {
             warnings.push(w.into());
         }
-        json!({"catalogRevision":active.revision, "pluginRevision":catalog.revision,"toolsReady":catalog.tools_ready(),"host":plugins::host_info(),"tools":tools,"flows":flows,"servers":servers,"pluginWarnings":warnings,"pluginDir":catalog.dir,
+        json!({"catalogRevision":active.revision, "pluginRevision":catalog.revision,"toolsReady":catalog.tools_ready(),"host":plugins::host_info(),"tools":tools,"servers":servers,"pluginWarnings":warnings,"pluginDir":catalog.dir,
             "policyMigration":active.rules.migration(),
-            "policyDomains":Domain::catalog(),
+            "policyDomains":sources.catalog(),
             "plugins":catalog.plugins.iter().map(|p|{
                 let mut view=p.view();
-                if let Value::Object(policy)=active.rules.plugin_policy(&p.name,&p.stamp){
+                if let Value::Object(policy)=active.rules.plugin_policy(&sources,&p.name,&p.stamp){
                     view.as_object_mut().unwrap().extend(policy);
                 }
                 view
@@ -1332,6 +1299,8 @@ impl Registry {
         &self,
         revision: u64,
         needs: &[crate::tool_grants::Dependency],
+        caller: &str,
+        stamp: &str,
     ) -> Option<String> {
         if needs.is_empty() {
             return None;
@@ -1343,18 +1312,20 @@ impl Registry {
         let discovered = active.tools(None).as_slice().to_vec();
         for dep in needs {
             let domain = dep.set.domain();
+            let source = Source::service(domain, caller, stamp);
+            if !active.source_active(&source) {
+                return Some(CHANGED.into());
+            }
             let mut blocked = false;
             let found = discovered.iter().any(|(server, state)| {
                 server.service_view(state)["online"] == true
                     && state.tools.iter().any(|spec| {
-                        if !dep.matches(spec)
-                            || !domain.audience().accepts(spec, server.action(spec), None)
-                        {
+                        if !dep.matches(spec) || !domain.audience().accepts(spec, None) {
                             return false;
                         }
                         if active
                             .rules
-                            .access(domain, &server.plugin, &server.stamp, spec)
+                            .access(&source, &server.plugin, &server.stamp, spec)
                             .blocked
                         {
                             blocked = true;
@@ -1376,20 +1347,24 @@ impl Registry {
     }
     pub(crate) fn service_entries(
         self: &Arc<Self>,
+        source: Source,
         grant: &ToolGrant,
         monitor: Option<(&Value, &mut Monitor)>,
     ) -> Result<Vec<Entry>, String> {
-        if (grant.set == ToolSet::Monitor) != monitor.is_some() {
+        if source.domain != grant.set.domain()
+            || (grant.set == ToolSet::Monitor) != monitor.is_some()
+        {
             return Err("监控参数与授权的工具集不匹配".into());
         }
-        Ok(self.collect_entries(Selection::Service(grant, monitor)))
+        Ok(self.collect_entries(Selection::Service(source, grant, monitor)))
     }
 
     fn collect_entries(self: &Arc<Self>, selection: Selection<'_>) -> Vec<Entry> {
-        let (domain, grant, mut monitor, view) = match selection {
-            Selection::Service(grant, monitor) => (grant.set.domain(), Some(grant), monitor, None),
-            Selection::View(request) => (Domain::View, None, None, Some(request)),
+        let (source, grant, mut monitor, view) = match selection {
+            Selection::Service(source, grant, monitor) => (source, Some(grant), monitor, None),
+            Selection::View(request) => (Source::view(), None, None, Some(request)),
         };
+        let domain = source.domain;
         // Opaque cursors and view selections belong to a single connection.
         let audience = if monitor.is_some() {
             Audience::Monitor
@@ -1399,6 +1374,9 @@ impl Registry {
         let pin = audience.pin_connection();
         let active = self.active.lock().unwrap();
         let mut entries = vec![];
+        if !active.source_active(&source) {
+            return entries;
+        }
         let manual = view.is_some();
         for (server, state) in active.tools(None) {
             let selected = match view {
@@ -1418,18 +1396,16 @@ impl Registry {
                 }) {
                     continue;
                 }
-                let hint = server.action(&spec);
-                if !audience.accepts(&spec, hint, monitor.as_ref().map(|(target, _)| *target)) {
+                if !audience.accepts(&spec, monitor.as_ref().map(|(target, _)| *target)) {
                     continue;
                 }
                 let access = active
                     .rules
-                    .access(domain, &server.plugin, &server.stamp, &spec);
+                    .access(&source, &server.plugin, &server.stamp, &spec);
                 if access.blocked {
                     continue;
                 }
                 let binding = spec.clone();
-                audience.decorate(&mut spec, hint, &active.history);
                 let monitoring = monitor.is_some();
                 let connection = state
                     .connection
@@ -1441,9 +1417,10 @@ impl Registry {
                 }
                 access.decorate(&mut spec);
                 spec["sourceStamp"] = json!(server.stamp);
-                let source = if monitoring { "monitor" } else { domain.name() };
+                let source = source.clone();
+                let principal = source.id();
                 spec["grantId"] = json!(format!(
-                    "{source}:{}:{}:{}",
+                    "{principal}:{monitoring}:{}:{}:{}",
                     server.instance, spec["definition"], access.revision
                 ));
                 // Only the entry that saved a grant can dispatch on its new
@@ -1454,20 +1431,22 @@ impl Registry {
                     let registry = self.clone();
                     let server = Arc::downgrade(server);
                     let expected = binding.clone();
+                    let source = source.clone();
                     let save = move || {
                         let server = server.upgrade().ok_or(CHANGED)?;
                         let mut active = registry.active.lock().unwrap();
-                        if !active.current(&server, &expected, None)
+                        if !active.source_active(&source)
+                            || !active.current(&server, &expected, None)
                             || active
                                 .rules
-                                .access(domain, &server.plugin, &server.stamp, &expected)
+                                .access(&source, &server.plugin, &server.stamp, &expected)
                                 .revision
                                 != access.revision
                         {
                             return Err(CHANGED.into());
                         }
                         active.rules.set(permissions::Change {
-                            source: Target::Domain(domain),
+                            source: Target::Domain(source.clone()),
                             keep: None,
                             plugin: server.plugin.clone(),
                             stamp: server.stamp.clone(),
@@ -1478,7 +1457,7 @@ impl Registry {
                         revision.store(
                             active
                                 .rules
-                                .access(domain, &server.plugin, &server.stamp, &expected)
+                                .access(&source, &server.plugin, &server.stamp, &expected)
                                 .revision,
                             Ordering::Release,
                         );
@@ -1489,7 +1468,7 @@ impl Registry {
                             "info",
                             &crate::trace::current(),
                             "已记住工具授权",
-                            json!({"plugin":server.plugin,"server":label(&server.id,160),"tool":expected["name"],"mode":"approve","source":domain}),
+                            json!({"plugin":server.plugin,"server":label(&server.id,160),"tool":expected["name"],"mode":"approve","source":source}),
                         );
                         let _ = registry.wake.try_send(());
                         Ok(())
@@ -1511,20 +1490,21 @@ impl Registry {
                 let server = Arc::downgrade(server);
                 let invoke = Arc::new(move |args: Arguments, dispatch: Dispatch<'_>| {
                     let server = server.upgrade().ok_or(CallError::Changed)?;
-                    // Recheck after any reconnect, including approvals pending in another conversation.
+                    // Recheck after any reconnect, including approvals pending in other callers.
                     let check = || {
                         let active = registry.active.lock().unwrap();
                         let current =
                             active
                                 .rules
-                                .access(domain, &server.plugin, &server.stamp, &binding);
-                        if !active.current(&server, &binding, connection)
+                                .access(&source, &server.plugin, &server.stamp, &binding);
+                        if !active.source_active(&source)
+                            || !active.current(&server, &binding, connection)
                             || current.blocked
                             || current.revision != revision.load(Ordering::Acquire)
                         {
                             return Err(CallError::Changed);
                         }
-                        Ok((domain, current.revision))
+                        Ok((source.clone(), current.revision))
                     };
                     let updates = registry.policy_updates.subscribe();
                     check()?;
@@ -1552,19 +1532,17 @@ impl Registry {
             }
             let skill = Arc::downgrade(skill);
             let registry = self.clone();
+            let source = source.clone();
             let invoke = Arc::new(move |_: Arguments, _: Dispatch<'_>| {
                 let skill = skill.upgrade().ok_or(CallError::Changed)?;
                 // An in-flight read may keep a retired skill alive.
-                if !registry
-                    .active
-                    .lock()
-                    .unwrap()
-                    .catalog
-                    .skills()
-                    .any(|s| Arc::ptr_eq(s, &skill))
+                let active = registry.active.lock().unwrap();
+                if !active.source_active(&source)
+                    || !active.catalog.skills().any(|s| Arc::ptr_eq(s, &skill))
                 {
                     return Err(CallError::Changed);
                 }
+                drop(active);
                 let body = skill.instructions()?;
                 Ok(json!({"instructions":body}))
             });

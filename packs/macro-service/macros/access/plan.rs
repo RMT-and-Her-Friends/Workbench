@@ -8,24 +8,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[derive(Default)]
 pub(super) struct Plan {
     pub scope: Scope,
-    pub contracts: BTreeMap<String, String>,
-    pub inherited: bool,
-    sensitive: bool,
+    pub warnings: BTreeSet<String>,
     pub summary: BTreeSet<String>,
     pub owners: BTreeSet<String>,
     pub needs_review: bool,
     pub interactive: BTreeSet<String>,
     pub tools: BTreeMap<String, bool>,
     pub monitors: BTreeSet<String>,
-}
-
-impl Plan {
-    pub(super) fn compatible_scope(&self) -> Scope {
-        self.scope
-            .iter()
-            .map(|s| self.contracts.get(s).unwrap_or(s).clone())
-            .collect()
-    }
 }
 
 pub(in crate::macros) fn identity(s: &Value) -> String {
@@ -180,27 +169,9 @@ impl Builder<'_> {
             }
             boundary
         };
-        p.sensitive |= sensitive && !strict;
-        let exact = hash(&(owner, id, monitor, &boundary));
-        // The host computes the macro contract from schema, execution hints
-        // and risk. Running instances and new reviews still pin the full source.
-        if let Some(contract) = spec["macroDefinition"]
-            .as_str()
-            .filter(|v| v.starts_with("v2:"))
-        {
-            let stable = hash(&(
-                "macro-v2",
-                owner,
-                &spec["plugin"],
-                &spec["server"],
-                &spec["rawName"],
-                contract,
-                monitor,
-                &boundary,
-            ));
-            p.contracts.insert(exact.clone(), stable);
-        }
-        p.scope.insert(exact);
+        // A review binds the actual tool, its installation and the request.
+        // Compatibility aliases can repair saved steps but never grant access.
+        p.scope.insert(hash(&(owner, id, monitor, &boundary)));
         let mut line = format!(
             "{} / {} · {}",
             label(&spec["plugin"]),
@@ -330,10 +301,10 @@ impl Ledger {
                 b.plan.needs_review = true;
                 let name = label(&item["name"]);
                 b.plan
-                    .summary
+                    .warnings
                     .insert(format!("将信任「{name}」 · {}", row.source));
                 if super::enabled(&item["triggers"]) {
-                    b.plan.summary.insert(format!(
+                    b.plan.warnings.insert(format!(
                         "「{name}」包含已开启的后台触发器，信任后可自动运行。"
                     ));
                 }
@@ -410,30 +381,6 @@ impl Ledger {
                         .collect::<Vec<_>>()
                         .join("、")
                 ));
-            }
-        }
-        if b.plan.needs_review
-            && let Some(grant) = &self.rows[id].inherited
-        {
-            let allowed = if triggers.is_some() {
-                &grant.automatic
-            } else {
-                &grant.manual
-            };
-            let local = triggers.is_none()
-                && grant.local_manual
-                && !b.plan.sensitive
-                && b.plan
-                    .owners
-                    .iter()
-                    .all(|owner| owner == id || self.rows[owner].trusted());
-            if local
-                || allowed.as_ref().is_some_and(|s| {
-                    b.plan.scope.is_subset(s) || b.plan.compatible_scope().is_subset(s)
-                })
-            {
-                b.plan.needs_review = false;
-                b.plan.inherited = true;
             }
         }
         Ok(b.plan)

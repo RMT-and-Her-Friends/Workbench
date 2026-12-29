@@ -34,6 +34,7 @@
     "test:all": "node tools/verify.mjs --quick",
     "test:commands:e2e": "node conformance/commands-windows.mjs",
     "test:architecture:receipts": "node conformance/commit-recovery.mjs",
+    "test:architecture:independent": "node conformance/independent-host.mjs",
     "test:architecture:checks": "node tools/verify-service-architecture.mjs --checks-only",
     "test:architecture:services": "node tools/verify-service-architecture.mjs",
     "test:architecture:boundaries": "node tools/check-service-boundaries.mjs && cargo test --locked -p rmt-workbench --test host_boundaries",

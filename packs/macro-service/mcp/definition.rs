@@ -1,6 +1,23 @@
 //! Saved actions can survive presentation edits. Permissions, manual views
 //! and session grants only accept the complete current definition.
-use crate::policy;
+use rmt_tool_contract::policy;
+use std::{collections::BTreeMap, sync::LazyLock};
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct SavedMacro {
+    pub(crate) current: String,
+    pub(crate) previous: String,
+    #[serde(default)]
+    pub(crate) additional_previous: Vec<String>,
+    destructive: bool,
+    pub(crate) previous_fields: Option<Vec<String>>,
+}
+
+pub(crate) static SAVED: LazyLock<BTreeMap<String, SavedMacro>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../saved-definitions.json"))
+        .expect("invalid saved tool definitions")
+});
 use rmcp::model::ToolAnnotations;
 use serde_json::{Value, json};
 
@@ -46,7 +63,7 @@ fn execution_hints(action: &Value) -> Option<Hints<'_>> {
 }
 
 // The v1 digest only proves positive read-only and local declarations.
-// A bundled write also needs a host-audited history with pinned risk hints.
+// A bundled write also needs a audited history with pinned risk hints.
 fn legacy_compatible(spec: &Value) -> bool {
     spec["localOnly"] == true
         && (spec["readOnly"] == true
@@ -140,13 +157,12 @@ fn saved_macro_definition(
     external: bool,
     spec: &Value,
     hints: Option<&ToolAnnotations>,
-) -> Option<&'static policy::SavedMacro> {
+) -> Option<&'static SavedMacro> {
     if external {
         return None;
     }
-    let policy = policy::bundled_tool(spec["server"].as_str()?, spec["rawName"].as_str()?)?
-        .saved_macro
-        .as_ref()?;
+    let id = format!("{}/{}", spec["server"].as_str()?, spec["rawName"].as_str()?);
+    let policy = SAVED.get(&id)?;
     let hints = hints?;
     (spec["legacyDefinition"] == policy.current
         && hints.read_only_hint == spec["readOnly"].as_bool()
@@ -197,16 +213,47 @@ fn saved_steps_only_accept_an_audited_builtin_definition_pair() {
     }
 }
 
-/// Attach the full authorization fingerprint before calculating any aliases
-/// that affect loading saved actions. An alias never authorizes a live call.
-pub fn bind(
-    spec: &mut Value,
-    hints: Option<&ToolAnnotations>,
-    action: Option<&Value>,
-    external: bool,
-) {
-    // Both current fingerprints precede historical exceptions to the v1 hash.
-    let approval = approval(spec, hints);
+// Reconstruct the exact pre-decoration fields used by released editors.
+// Never compare this older fingerprint when issuing or checking a grant.
+pub(super) fn project(source: &Value) -> Option<Value> {
+    let action = source["metadata"]
+        .get("local.rmt.actions.v1")
+        .filter(|v| v["macro"] == true);
+    let flow = source["metadata"].get("local.rmt.flows.v1");
+    let mut binding = json!({});
+    for field in [
+        "name",
+        "rawName",
+        "server",
+        "group",
+        "plugin",
+        "policyKey",
+        "readOnly",
+        "localOnly",
+        "title",
+        "description",
+        "parameters",
+        "outputSchema",
+        "confirm",
+    ] {
+        binding[field] = source.get(field)?.clone();
+    }
+    if binding["confirm"] == "session" {
+        binding["confirm"] = json!("chat");
+    }
+    binding["approval"] = json!(matches!(binding["confirm"].as_str(), Some("once" | "chat")));
+    if let Some(value) = flow {
+        binding["flow"] = value.clone();
+        if !valid_flow(&binding) {
+            return None;
+        }
+    }
+    let raw: Option<ToolAnnotations> =
+        serde_json::from_value(source["annotations"].clone()).ok()?;
+    let hints = raw.as_ref();
+    let external = binding["group"] == "external";
+    let old = approval(&binding, hints);
+    let spec = &mut binding;
     let (saved, equivalent) = contract(spec, hints, action);
     // For the bundled loops this adds a host capability only. Keep the
     // previous tool signature for saved macros. External definitions still
@@ -250,14 +297,31 @@ pub fn bind(
     if !legacy_compatible(spec) || (external && equivalent.is_none()) {
         spec.as_object_mut().unwrap().remove("legacyDefinition");
     }
-    spec["definition"] = Value::String(approval);
-    spec["macroDefinition"] = Value::String(saved);
-    if let Some(equivalent) = equivalent {
-        spec["equivalentMacroDefinition"] = Value::String(equivalent);
+    let mut result = json!({"definition":source.get("definition")?,"macroDefinition":saved,"group":source["group"],"localOnly":source["localOnly"],"readOnly":source["readOnly"]});
+    for key in [
+        "legacyDefinition",
+        "previousDefinition",
+        "additionalPrevious",
+        "previousFields",
+        "flow",
+    ] {
+        if let Some(value) = spec.get(key) {
+            result[key] = value.clone();
+        }
     }
+    if let Some(equivalent) = equivalent {
+        result["equivalentMacroDefinition"] = json!(equivalent);
+    }
+    if let Some(value) = action {
+        result["macro"] = value.clone();
+    }
+    if result["definition"] != old && (!external || action.and_then(execution_hints).is_none()) {
+        result["compatibleMacroDefinitions"] = json!([old]);
+    }
+    Some(result)
 }
 
-pub fn valid_flow(spec: &Value) -> bool {
+fn valid_flow(spec: &Value) -> bool {
     spec["parameters"]["properties"]["_flow"]["type"] == "object"
         && spec["flow"].get("probe").is_none_or(Value::is_boolean)
         && spec["flow"].get("loop").is_none_or(Value::is_boolean)
@@ -290,6 +354,37 @@ mod tests {
                 "other":{"default":{"title":"value"},"enum":[{"description":"value"}]}
             },"required":["title"]},"outputSchema":{"properties":{"value":{"type":"string","title":"结果"}}},
             "flow":{"branches":{"body":"循环体"},"loop":true}})
+    }
+
+    #[test]
+    fn catalog_ignores_policy_fields_and_unrelated_namespaces_but_pins_execution() {
+        let mut raw = tool();
+        raw.as_object_mut().unwrap().remove("flow");
+        raw["group"] = json!("external");
+        raw["confirm"] = json!("once");
+        raw["policyKey"] = json!("key");
+        raw["approval"] = json!(true);
+        let previous = approval(&raw, None);
+        raw["definition"] = json!("a".repeat(64));
+        raw["metadata"] = json!({"org.example.test":{"macro":true,"condition":"untrusted"}});
+        raw["approval"] = json!(false);
+        let binding = project(&raw).unwrap();
+        assert!(current_definition(&binding, &previous));
+        assert!(binding.get("macro").is_none());
+        assert!(binding.get("approval").is_none());
+        raw["metadata"]["local.rmt.actions.v1"] =
+            json!({"macro":true,"condition":{"field":"value","equals":true}});
+        let revised = project(&raw).unwrap();
+        assert_ne!(binding["macroDefinition"], revised["macroDefinition"]);
+        assert!(!current_definition(&revised, &previous));
+        assert!(!current_definition(
+            &revised,
+            raw["definition"].as_str().unwrap()
+        ));
+        raw["metadata"]["local.rmt.flows.v1"] = json!({"branches":{"body":"branch"}});
+        assert!(project(&raw).is_none());
+        raw["parameters"]["properties"]["_flow"] = json!({"type":"object"});
+        assert_eq!(project(&raw).unwrap()["flow"]["branches"]["body"], "branch");
     }
 
     #[test]

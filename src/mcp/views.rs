@@ -96,12 +96,8 @@ impl Calls {
             .collect_entries(super::Selection::View(&request))
             .pop()
             .ok_or("此视图的工具已变更、被禁止或不可用。")?;
-        let args = tools::prepare(
-            &entry,
-            &serde_json::to_string(&request.args).map_err(|_| INVALID)?,
-            &HashMap::new(),
-        )?
-        .args;
+        let args = request.args;
+        tools::check_view(&entry.spec, &args)?;
         let ticket = rmt_workbench::token().map_err(|_| "无法创建视图确认请求。")?;
         let mut review = json!({"ticket":ticket, "plugin":entry.spec["plugin"],
             "server":entry.spec["server"], "rawName":entry.spec["rawName"], "args":args});
@@ -167,7 +163,7 @@ impl Calls {
             .name("plugin-view".into())
             .spawn(move || {
                 // External tool results are capped by MCP decode. Send only to
-                // the originating request, without adding to chat or macro data.
+                // the originating request, without adding to service data.
                 let result = pending.entry.call(pending.args, &stop);
                 if stop.load(Ordering::Acquire) {
                     reply(Err(crate::domain::CANCELLED.into()));

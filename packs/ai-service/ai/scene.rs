@@ -16,7 +16,7 @@ pub(super) fn capture(
 ) -> Result<String, String> {
     use native::*;
     check(stop)?;
-    let tools = registry.macro_entries();
+    let tools = registry.entries();
     let readable = |name: &str| tools.iter().find(|e| allowed(&e.spec, name));
     let capture = readable("capture_window").ok_or("请启用桌面插件并允许截取窗口。")?;
     let scope = params["scope"].as_str();
@@ -41,7 +41,7 @@ pub(super) fn capture(
     check(stop)?;
     // Listing can wait for a service restart. A revoked or replaced tool
     // must not authorize the subsequent local capture.
-    let current = registry.macro_entries();
+    let current = registry.entries();
     for original in [list, capture] {
         if !current
             .iter()
@@ -76,12 +76,15 @@ mod native {
         Ok(())
     }
 
+    // The operation requires a one-use native review covering the requested
+    // scope. A policy denial or changed tool still aborts this capture.
     pub(super) fn allowed(spec: &Value, name: &str) -> bool {
         spec["group"] == "desktop"
             && spec["rawName"] == name
             && spec["readOnly"] == true
             && spec["blocked"] != true
-            && spec.get("flow").is_none()
+            && spec["metadata"].get("local.rmt.flows.v1").is_none()
+            && spec["localOnly"] == true
             && (name == "list_windows"
                 || (spec["plugin"] == "rmt-desktop" && spec["server"] == "desktop"))
     }
@@ -163,7 +166,7 @@ mod native {
         #[test]
         fn only_enabled_read_only_builtins_and_unique_titles() {
             let mut spec = json!({"group":"desktop","rawName":"capture_window",
-                "server":"desktop","plugin":"rmt-desktop","readOnly":true});
+                "server":"desktop","plugin":"rmt-desktop","readOnly":true,"localOnly":true,"approval":true});
             assert!(allowed(&spec, "capture_window"));
             spec["blocked"] = json!(true);
             assert!(!allowed(&spec, "capture_window"));

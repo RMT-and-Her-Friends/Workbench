@@ -1,4 +1,4 @@
-import {trustFixtureMacro} from './windows.mjs'
+import {policySource,trustFixtureMacro} from './windows.mjs'
 // Companion to scope-baseline-windows. The baseline exercises a real local
 // chat approval. This suite uses the policy editor, native timer and MCP.
 import assert from 'node:assert/strict'
@@ -34,7 +34,8 @@ const workspace=async id=>{
 }
 const catalog=()=>app.main.eval("import('./protocol.js').then(({request})=>request('tools.catalog'))")
 const policy=async()=>(await catalog()).tools.find(t=>t.name==='read_file')
-const source=value=>setValue(page,role('policy-source'),value,'change')
+const source=async value=>setValue(page,role('policy-source'),value==='global'?value:
+  value==='macro'?await policySource(app.main):await policySource(app.main,'ai','interactive'),'change')
 async function click(selector){
   const node=el(selector)
   await wait(node+'?.getClientRects().length && !'+node+'.disabled && !'+node+'.closest("[inert]")')
@@ -83,6 +84,11 @@ try{
   await click(role('tool-manage'))
   await click('input[data-tool="read_file"]')
   await change(read,'approve')
+  if(app.denyNextReview){
+    const source=(await catalog()).policyDomains.find(d=>d.service==='ai'&&d.set==='interactive')
+    const review=app.reviews.findLast(r=>r.kind==='policy')
+    assert.ok(review.text.includes(source.caller)&&review.text.includes(source.callerStamp))
+  }
   await source('macro')
   assert.equal(await ui(el(read)+'.value'),'inherit')
   assert.equal(await ui('!!'+el('input[data-tool="read_file"]')),false)
@@ -117,7 +123,7 @@ try{
   await reviewShot(app,'source-policy-macro')
   await click(role('plugins')+' summary')
   await change(plugin,'approve')
-  assert.equal((await policy()).policies.macro.approval,false)
+  assert.equal((await policy()).policies[await policySource(app.main)].approval,false)
   await source('global')
   await change(read,'deny')
   assert.ok(Object.values((await policy()).policies).every(p=>p.blocked))
@@ -128,7 +134,7 @@ try{
   await change(plugin,'deny')
   assert.ok(Object.values((await policy()).policies).every(p=>p.blocked))
   await change(plugin,'inherit')
-  assert.equal((await policy()).policies.macro.approval,false)
+  assert.equal((await policy()).policies[await policySource(app.main)].approval,false)
   await click(role('tool-done'))
   await run(false)
   console.log('PASS tool and plugin bans override every source and preserve independent defaults')
@@ -148,12 +154,18 @@ try{
   await run(true)
   await workspace('macro')
   await click(role('policy-review'))
-  await click(migration+' input[value=macro]')
+  await click(migration+' input[value="'+await policySource(app.main)+'"]')
   await click(role('policy-migrate'))
   await wait('!'+el(migration))
+  if(app.denyNextReview){
+    const source=(await catalog()).policyDomains.find(d=>d.service==='macro'&&d.set==='automation')
+    const review=app.reviews.findLast(r=>r.kind==='policy')
+    assert.ok(review.text.includes(source.caller)&&review.text.includes(source.callerStamp))
+  }
   const after=await policy()
-  assert.equal(after.policies.macro.policy,'approve')
-  for(const key of ['chat','view','recording'])assert.equal(after.policies[key].policy,'prompt')
+  assert.equal(after.policies[await policySource(app.main)].policy,'approve')
+  for(const key of [await policySource(app.main,'ai','interactive'),await policySource(app.main,'macro','recording')])assert.equal(after.policies[key].policy,'prompt')
+  assert.ok(!after.policyScopes.includes('view'))
   assert.equal((await catalog()).policyMigration.length,0)
   parent.triggers[0].seconds=1
   await start([child,parent])

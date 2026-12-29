@@ -6,16 +6,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-// These are persisted keys, also used by existing workspaces and grants.
+// Domains classify risk and connection behavior. A domain alone is never a
+// principal. Each service source is bound to one enabled package revision.
 #[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
 pub enum Domain {
-    #[serde(rename = "chat")]
     Interactive,
-    #[serde(rename = "macro")]
     Automation,
-    #[serde(rename = "recording")]
     Recording,
-    #[serde(rename = "view")]
     View,
 }
 pub(super) const DOMAINS: [Domain; 4] = [
@@ -34,21 +32,152 @@ impl Domain {
             Self::View => Audience::View,
         }
     }
-    pub fn name(self) -> &'static str {
+    fn name(self) -> &'static str {
         match self {
-            Self::Interactive => "chat",
-            Self::Automation => "macro",
+            Self::Interactive => "interactive",
+            Self::Automation => "automation",
             Self::Recording => "recording",
             Self::View => "view",
         }
     }
-    pub fn catalog() -> Value {
-        json!([
-            {"id":Self::Interactive,"set":ToolSet::Interactive,"label":"交互工具"},
-            {"id":Self::Automation,"set":ToolSet::Automation,"label":"自动化"},
-            {"id":Self::Recording,"set":ToolSet::Recording,"label":"录制"},
-            {"id":Self::View,"label":"插件视图"}
-        ])
+    fn label(self) -> &'static str {
+        match self {
+            Self::Interactive => "交互工具",
+            Self::Automation => "自动化",
+            Self::Recording => "采集",
+            Self::View => "插件视图",
+        }
+    }
+}
+
+// Opaque outside the host. Including the stamp in the ID also prevents a
+// stale settings page from applying a decision to a replacement provider.
+// A view can call only its own package; the target stamp already binds it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Source {
+    pub domain: Domain,
+    caller: String,
+    stamp: String,
+}
+impl Source {
+    pub fn service(domain: Domain, caller: &str, stamp: &str) -> Self {
+        Self {
+            domain,
+            caller: caller.into(),
+            stamp: stamp.into(),
+        }
+    }
+    pub fn view() -> Self {
+        Self::service(Domain::View, "", "")
+    }
+    pub fn id(&self) -> String {
+        if self.domain == Domain::View {
+            "view".into()
+        } else {
+            format!("{}/{}/{}", self.domain.name(), self.caller, self.stamp)
+        }
+    }
+    pub fn review(&self) -> String {
+        if self.domain == Domain::View {
+            "仅此插件自身的视图".into()
+        } else {
+            format!(
+                "{} · {}（修订 {}）",
+                self.domain.label(),
+                self.caller,
+                self.stamp
+            )
+        }
+    }
+    pub fn same_caller(&self, other: &Self) -> bool {
+        self.domain == other.domain && self.caller == other.caller
+    }
+    pub fn matches(&self, caller: &str, stamp: &str) -> bool {
+        self.caller == caller && self.stamp == stamp
+    }
+}
+impl From<Source> for String {
+    fn from(source: Source) -> Self {
+        source.id()
+    }
+}
+impl TryFrom<String> for Source {
+    type Error = &'static str;
+    fn try_from(id: String) -> Result<Self, Self::Error> {
+        const BAD: &str = "无效的工具调用来源。";
+        if id == "view" {
+            return Ok(Self::view());
+        }
+        let (domain, rest) = id.split_once('/').ok_or(BAD)?;
+        let domain = DOMAINS
+            .into_iter()
+            .find(|d| *d != Domain::View && d.name() == domain)
+            .ok_or(BAD)?;
+        let (caller, stamp) = rest.split_once('/').ok_or(BAD)?;
+        if !(1..=64).contains(&caller.len())
+            || !caller
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+            || stamp.len() != 64
+            || !stamp.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(BAD);
+        }
+        Ok(Self::service(domain, caller, stamp))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Sources(BTreeMap<Source, (String, Vec<ToolGrant>)>);
+impl Sources {
+    pub fn new() -> Self {
+        let mut sources = Self::default();
+        sources.0.insert(Source::view(), Default::default());
+        sources
+    }
+    pub fn add(&mut self, caller: &str, stamp: &str, service: &str, grant: ToolGrant) {
+        let source = Source::service(grant.set.domain(), caller, stamp);
+        self.0
+            .entry(source)
+            .or_insert_with(|| (service.to_owned(), vec![]))
+            .1
+            .push(grant);
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &Source> {
+        self.0.keys()
+    }
+    pub fn permits(&self, source: &Source, tool: Option<&Value>) -> bool {
+        let Some((_, grants)) = self.0.get(source) else {
+            return false;
+        };
+        let Some(tool) = tool else { return true };
+        if source.domain == Domain::View {
+            return Audience::View.visible(tool);
+        }
+        grants.iter().any(|g| {
+            let audience = if g.set == ToolSet::Monitor {
+                Audience::Monitor
+            } else {
+                source.domain.audience()
+            };
+            audience.visible(tool) && g.permits(tool)
+        })
+    }
+    pub fn catalog(&self) -> Vec<Value> {
+        self.0
+            .iter()
+            .map(|(source, (service, _))| {
+                let mut row = json!({"id":source, "label":source.domain.label()});
+                if source.domain != Domain::View {
+                    row["set"] = json!(source.domain);
+                    row["caller"] = json!(source.caller);
+                    row["callerStamp"] = json!(source.stamp);
+                    row["service"] = json!(service);
+                }
+                row
+            })
+            .collect()
     }
 }
 
@@ -266,19 +395,6 @@ impl Startup {
     }
 }
 
-// Presentation only. Never derive grants from source labels or tool metadata.
-pub(crate) fn policy_scopes(spec: &Value) -> Vec<Domain> {
-    [
-        Domain::Interactive,
-        Domain::View,
-        Domain::Automation,
-        Domain::Recording,
-    ]
-    .into_iter()
-    .filter(|domain| domain.audience().visible(spec, spec.get("macro")))
-    .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,14 +412,28 @@ mod tests {
     }
 
     #[test]
-    fn sources_keep_persisted_ids_and_monitor_shares_the_automation_policy() {
-        for (domain, item) in DOMAINS.iter().zip(Domain::catalog().as_array().unwrap()) {
-            assert_eq!(json!(domain), domain.name());
-            assert_eq!(item["id"], domain.name());
+    fn only_scoped_service_ids_and_the_self_view_can_roundtrip() {
+        for domain in DOMAINS {
+            let source = if domain == Domain::View {
+                Source::view()
+            } else {
+                Source::service(domain, "sample.consumer", &"a".repeat(64))
+            };
+            assert_eq!(json!(source), source.id());
             assert_eq!(
-                serde_json::from_value::<Domain>(item["id"].clone()).unwrap(),
-                *domain
+                serde_json::from_value::<Source>(json!(source)).unwrap(),
+                source
             );
+        }
+        for raw in [
+            "chat",
+            "macro",
+            "interactive",
+            "automation",
+            "view/a/b",
+            "interactive/a/v1",
+        ] {
+            assert!(serde_json::from_value::<Source>(json!(raw)).is_err());
         }
         assert_eq!(ToolSet::Monitor.domain(), Domain::Automation);
         assert!(ToolGrant::parse(&json!({"local":"view"})).is_err());

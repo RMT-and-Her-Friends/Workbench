@@ -3,10 +3,10 @@
   "name": "rmt-browser",
   "displayName": "浏览器自动化",
   "description": "在独立的 Moli、Edge、Chrome 或 Chromium 会话中显示或后台操作网页。可访问网络、读取网页、输入文字和提交表单。",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "extensions": {
     "local.rmt.workbench": {
-      "requires": {"capabilities":["plugin.instances","session.preview"],"runtime":{"node":">=22"}},
+      "requires": {"capabilities":["mcp.metadata.v1","plugin.instances","session.preview"],"runtime":{"node":">=22"}},
       "services": {"browser":{"instance":"isolated","concurrency":1,"sessionPreview":true}},
       "errorHints": {
         "browser_missing": "未找到可用浏览器。请安装 Edge、Chrome 或 Chromium，或在“打开网页”中选择已安装的 Moli。",
@@ -45,17 +45,19 @@
         "result_large": "网页结果过大。请缩小选择器范围或减少提取条数。",
         "busy": "浏览器正在执行另一项操作。请等待上一步完成后再调用。"
       },
-      "tools": {
-        "browser/browser_open": {"macro":true,"fieldOrder":["url","engine","mode","tab_id"]},
-        "browser/browser_tabs": {"macro":true},
-        "browser/browser_switch": {"macro":true},
-        "browser/browser_close": {"macro":true},
-        "browser/browser_pick": {"macro":true},
-        "browser/browser_find": {"macro":true},
-        "browser/browser_click": {"macro":true},
-        "browser/browser_fill": {"macro":true},
-        "browser/browser_wait": {"macro":true},
-        "browser/browser_extract": {"macro":true}
+      "toolMetadata": {
+        "local.rmt.actions.v1": {
+          "browser/browser_open": {"macro":true,"fieldOrder":["url","engine","mode","tab_id"]},
+          "browser/browser_tabs": {"macro":true},
+          "browser/browser_switch": {"macro":true},
+          "browser/browser_close": {"macro":true},
+          "browser/browser_pick": {"macro":true},
+          "browser/browser_find": {"macro":true},
+          "browser/browser_click": {"macro":true},
+          "browser/browser_fill": {"macro":true},
+          "browser/browser_wait": {"macro":true},
+          "browser/browser_extract": {"macro":true}
+        }
       }
     }
   }

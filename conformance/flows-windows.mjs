@@ -5,7 +5,7 @@ import {existsSync} from 'node:fs'
 import {copyFile,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import {getTargets,launch,root,setValue,sleep,until} from './windows.mjs'
+import {getTargets,launch,promptMacroTools,root,setValue,sleep,until} from './windows.mjs'
 
 const port=9384
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-flows-'))
@@ -19,9 +19,14 @@ const branch=name=>'[data-branch="'+name+'"]'
 const el=selector=>'document.querySelector('+JSON.stringify(selector)+')'
 const status=el(role('macro-status'))
 const scenario=card('decide')+' [data-param="scenario"]'
-let app
-const ui=expr=>app.main.eval(expr)
-const wait=expr=>app.main.wait(expr)
+let app,page
+const ui=expr=>page.eval(expr)
+const wait=expr=>page.wait(expr)
+async function workspace(id){
+  page=await app.main.workspace('rmt-'+id)
+  await wait(el(role(id==='macro'?'home-macro-new':'composer'))+'?.disabled===false')
+  if(await ui('document.body.classList.contains("collapsed")'))await click('sidebar-toggle')
+}
 async function click(name,selector=role(name)){
   const target=el(selector)
   await wait(target+'?.getClientRects().length && !'+target+'.disabled && !'+target+'.closest("[inert]")')
@@ -29,7 +34,7 @@ async function click(name,selector=role(name)){
 }
 async function fill(selector,value){
   await wait(el(selector)+'?.getClientRects().length')
-  assert.equal(await setValue(app.main,selector,value),value)
+  assert.equal(await setValue(page,selector,value),value)
 }
 async function save(){
   const id=await ui(el('[data-macro-id][aria-current=true]')+'.dataset.macroId')
@@ -39,7 +44,7 @@ async function save(){
   return items.find(item=>item.id===id)
 }
 async function finish(expected,timeout=15000){
-  const state=await app.main.wait('["success","error","stopped"].includes('+status+'.dataset.state) && '+status+'.dataset.state',{timeout})
+  const state=await page.wait('["success","error","stopped"].includes('+status+'.dataset.state) && '+status+'.dataset.state',{timeout})
   assert.equal(state,expected,await ui(status+'.textContent'))
 }
 async function calculations(expected){
@@ -67,13 +72,18 @@ async function prepare(){
   }))
   assert.equal((await getTargets(port)).length,0,'test port occupied')
   app=await launch({home,port})
+  await app.main.eval(`import('./protocol.js').then(async ({request})=>{
+    const {stamp}=(await request('plugins.refresh')).plugins.find(p=>p.name==='probe')
+    await request('plugins.setEnabled',{name:'probe',stamp,enabled:true})
+  })`)
+  await promptMacroTools(app.main,'probe')
+  await workspace('chat')
   await click('tool-manage')
-  await ui(el('details'+role('plugins'))+'.open=true')
-  await click('enable fixture','button[data-plugin="probe"]'+role('plugin-enable'))
   await wait('!!'+el('button[data-plugin="probe"]'+role('plugin-disable')))
   assert.equal(await ui(el('input[data-tool$="__decide"],input[data-tool$="__visit"],input[data-tool="repeat_count"],input[data-tool="for_each"]')),null,
     'flow controllers should not be exposed as chat tools')
-  await ui('document.querySelector("#tool-menu").hidePopover();true')
+  await click('tool-done')
+  await workspace('macro')
 }
 
 async function addCalculation(key,expression,variable){
@@ -104,6 +114,7 @@ async function repeat(){
   await app.close()
   app=undefined
   app=await launch({home,port})
+  await workspace('macro')
   await click('reopen repeat','[data-macro-id="'+saved.id+'"]')
   await wait('!!'+el('[data-macro-tool="repeat_count"]')+' && !!'+el('[data-macro-tool="calculate"]'))
   await wait('!!'+el(branch('body')+' '+card('calculate')))
@@ -140,21 +151,26 @@ async function buildExternal(){
   assert.equal(node.saveAs,'最终')
   for(const key of ['a','b'])assert.equal(node.branches[key][0].rawName,'calculate')
 }
-async function startExternal(mode,decision='macro-allow'){
+async function approveController(mode){
+  await wait(el(role('macro-once'))+'?.getClientRects().length&&!'+el(role('macro-once'))+'.closest("[inert]")')
+  assert.equal(await ui('!!'+el(role('macro-allow'))),false,'strict policy cannot be remembered across loop iterations')
+  const prompt=await ui(el('.mc-prompt')+'.textContent')
+  assert.ok(prompt.includes('decide')&&prompt.includes(mode),prompt)
+  await click('macro-once')
+}
+async function startExternal(mode,invocations=1){
   await fill(scenario,mode)
   await click('macro-run')
-  await wait('!!'+el('.mc-prompt pre'))
-  const prompt=await ui(el('.mc-prompt pre')+'.textContent')
-  assert.ok(prompt.includes('decide')&&prompt.includes(mode),prompt)
-  await click(decision)
+  if(!invocations)return click('macro-deny')
+  for(let i=0;i<invocations;i++)await approveController(mode)
 }
 const initial={state:null,previous:null,result:null}
 async function external(){
   await buildExternal()
-  await startExternal('pair','macro-deny')
+  await startExternal('pair',0)
   await finish('error')
   assert.deepEqual(await calls(),[],'plugin invoked despite refusal')
-  await startExternal('pair')
+  await startExternal('pair',3)
   await finish('success')
   await calculations([57,84,39])
   assert.deepEqual(await calls(),[
@@ -189,12 +205,13 @@ async function external(){
   await click('macro-debug-step')
   await wait('!!'+el('.mc-prompt pre'))
   assert.deepEqual(await calls(),before)
-  await click('macro-allow')
+  await approveController('pair')
   const vars=el(role('macro-debug-vars'))
   for(const [key,expr] of [['a','19 * 3'],['b','12 * 7']]){
     await wait('!!'+el(branch(key)+' [data-debug-paused=true]'))
     assert.ok(await ui(vars+'.textContent.includes('+JSON.stringify(expr)+')'))
     await click('macro-debug-step')
+    await approveController('pair')
   }
   await wait(status+'.dataset.state==="paused" && '+vars+'.textContent.includes("27 + 12")')
   assert.ok(!(await ui(vars+'.textContent')).includes('本轮'))
@@ -218,7 +235,7 @@ async function external(){
     await addCalculation(key,'1 + 2','跳过')
   }
   await addCalculation(null,'13 * 3')
-  await startExternal('pair')
+  await startExternal('pair',2)
   await finish('success')
   await calculations([39])
   assert.deepEqual((await calls()).slice(offset),[
@@ -240,7 +257,7 @@ async function externalEach(){
   for(const decision of ['macro-deny','macro-once']){
     await click('macro-run')
     await wait('!!'+el('.mc-prompt pre'))
-    assert.match(await ui(el('.mc-prompt pre')+'.textContent'),/visit/)
+    assert.match(await ui(el('.mc-prompt')+'.textContent'),/visit/)
     assert.deepEqual(await calls(),before)
     await click(decision)
     await finish(decision==='macro-deny'?'error':'success')

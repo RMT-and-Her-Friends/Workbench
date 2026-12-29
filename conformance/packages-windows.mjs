@@ -105,7 +105,7 @@ try{
   const extra=saved.items.slice(4)
   const main=extra.find(i=>i.name==='订单'),sub=extra.find(i=>i.name==='核对')
   if(app.denyNextReview)assert.deepEqual(app.reviews.map(r=>r.kind),['import'])
-  const trust=JSON.parse(await readFile(path.join(home,'macros','access.json'),'utf8'))
+  const {rows:trust}=JSON.parse(await readFile(path.join(home,'macros','access.json'),'utf8'))
   for(const macro of [main,sub]){
     assert.equal(trust[macro.id].trusted,true)
     assert.equal(trust[macro.id].source,'导入')

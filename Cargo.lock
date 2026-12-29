@@ -2007,7 +2007,7 @@ dependencies = [
 
 [[package]]
 name = "rmt-ai-service"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -2029,7 +2029,7 @@ dependencies = [
 
 [[package]]
 name = "rmt-basic"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "getrandom 0.3.4",
  "jiff",
@@ -2062,7 +2062,7 @@ dependencies = [
 
 [[package]]
 name = "rmt-data"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "regex",
  "rmt-mcp-server",
@@ -2073,7 +2073,7 @@ dependencies = [
 
 [[package]]
 name = "rmt-desktop"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "base64",
  "png",
@@ -2088,7 +2088,7 @@ dependencies = [
 
 [[package]]
 name = "rmt-files"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64",
  "dunce",
@@ -2105,7 +2105,7 @@ dependencies = [
 
 [[package]]
 name = "rmt-http"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rmt-mcp-server",
  "serde",
@@ -2125,7 +2125,7 @@ dependencies = [
 
 [[package]]
 name = "rmt-input"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "rmt-mcp-server",
  "rmt-window",
@@ -2136,7 +2136,7 @@ dependencies = [
 
 [[package]]
 name = "rmt-interaction"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rmt-mcp-server",
  "serde",
@@ -2164,7 +2164,7 @@ dependencies = [
 
 [[package]]
 name = "rmt-macro-service"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "base64",
  "dunce",
@@ -2172,6 +2172,7 @@ dependencies = [
  "libc",
  "png",
  "regex",
+ "rmcp",
  "rmt-image",
  "rmt-legacy-import",
  "rmt-local-path",
@@ -2201,7 +2202,7 @@ dependencies = [
 
 [[package]]
 name = "rmt-ocr"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "rmt-mcp-server",
  "rmt-ocr-core",
@@ -2231,7 +2232,7 @@ dependencies = [
 
 [[package]]
 name = "rmt-reader"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dom_query",
  "rmt-mcp-server",
@@ -2275,7 +2276,7 @@ dependencies = [
 
 [[package]]
 name = "rmt-spreadsheet"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "dunce",
  "flate2",
@@ -2289,7 +2290,7 @@ dependencies = [
 
 [[package]]
 name = "rmt-terminal"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "rmt-local-path",
@@ -2303,14 +2304,9 @@ dependencies = [
 name = "rmt-tool-contract"
 version = "0.1.0"
 dependencies = [
- "rmcp",
- "rmt-protocol",
- "rmt-runtime",
- "rmt-window",
  "serde",
  "serde_json",
  "sha2",
- "url",
 ]
 
 [[package]]
@@ -2322,11 +2318,12 @@ dependencies = [
  "rmt-tool-contract",
  "rmt-window",
  "serde_json",
+ "url",
 ]
 
 [[package]]
 name = "rmt-uia"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rmt-mcp-server",
  "rmt-window",
@@ -2344,7 +2341,7 @@ dependencies = [
 
 [[package]]
 name = "rmt-vision"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "dunce",
  "png",
@@ -2380,7 +2377,7 @@ dependencies = [
 
 [[package]]
 name = "rmt-workbench"
-version = "0.10.0"
+version = "1.0.0"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -2395,12 +2392,10 @@ dependencies = [
  "regex",
  "rmcp",
  "rmt-local-path",
- "rmt-macro-service",
  "rmt-protocol",
  "rmt-runtime",
  "rmt-service-contract",
  "rmt-tool-contract",
- "rmt-tool-executor",
  "rmt-window",
  "semver",
  "serde",

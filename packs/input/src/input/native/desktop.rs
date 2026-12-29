@@ -320,8 +320,8 @@ fn desktop_cancel_releases_drag() {
 
 #[test]
 fn screen_mouse_form_matches_the_native_parser_for_each_action() {
-    let hints: Value = serde_json::from_str(include_str!("../../../macro.json")).unwrap();
-    let rules = &hints["tools"]["input/screen_mouse"]["fieldWhen"];
+    let hints: Value = serde_json::from_str(include_str!("../../../workbench.json")).unwrap();
+    let rules = &hints["toolMetadata"]["local.rmt.actions.v1"]["input/screen_mouse"]["fieldWhen"];
     let tool = crate::input::catalog()
         .into_iter()
         .find(|tool| tool["name"] == "screen_mouse")

@@ -216,7 +216,7 @@ mod tests {
         let dir = std::env::temp_dir().join(rmt_runtime::storage::unique());
         fs::create_dir(&dir).unwrap();
         let root = dunce::canonicalize(&dir).unwrap();
-        let registry = Arc::new(Registry);
+        let registry = Arc::new(Registry::open(&root));
         let lib = json!({"version":1,"items":[{"kind":"macro","id":"m","name":"startup",
             "steps":[{"id":"r","kind":"return","value":42}],
             "triggers":[{"id":"t","kind":"startup","enabled":true}]}]});
@@ -231,7 +231,7 @@ mod tests {
         let revision = &saved["revision"];
         for mode in ["blocked", "legacy", "native"] {
             let stops = Stops::default();
-            let mut manager = Manager::new(stops.clone());
+            let mut manager = Manager::new(stops.clone(), "a".repeat(64));
             manager.reload("ui");
             manager
                 .handle(

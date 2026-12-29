@@ -3,17 +3,19 @@ import {scoped,policyItems,policyModes as modes,policySources as sources} from '
 import {macroToolSteps} from './tool-dependencies.js'
 import {toolIdentity} from './tool-definition.js'
 
+let automationSource
+
 // Show only macro dependencies, including submacros and monitoring probes.
 export function macroPolicies(steps,items) {
   const used = new Set()
-  const tools=policyItems('macro')
+  const tools=policyItems(automationSource)
   for (const n of macroToolSteps(steps,items)) {
-    const spec=tools.find(t=>!!t.flow===(n.kind==='flow')&&
+    const spec=tools.find(t=>!!t.metadata?.['local.rmt.flows.v1']===(n.kind==='flow')&&
       t.plugin===n.plugin&&t.server===n.server&&t.rawName===n.rawName)
     if(spec)used.add(spec)
   }
   return [...used].map(item => {
-    const access = scoped(item,'macro')
+    const access = scoped(item,automationSource)
     const status = access.blocked ? '全局禁用' : access.strict ? '要求逐次询问，无法自动化' : '可用'
     const row = h('label','mt-policy',h('span','',item.title),h('small','',status))
     row.title = item.plugin+' / '+item.rawName
@@ -57,7 +59,7 @@ export function migrationDialog(review,save) {
   const list = h('div','legacy-list')
   const error = h('p','server-error')
   const dialog = h('dialog','policy-migration',h('h2','','核对旧版工具授权'),
-    h('p','','旧版授权没有区分调用来源。请先核对自动触发的宏，再逐项选择保留范围。未选范围改为每次询问，已有的新设置优先。暂不处理时，依赖旧授权的监测或定时任务可能暂停。'),
+    h('p','','旧版授权没有绑定调用包。请先核对自动触发的宏，再为当前调用包逐项确认。未选范围改为每次询问，已有的新设置优先。暂不处理时，依赖旧授权的监测或定时任务可能暂停。'),
     list,error,h('footer','',later))
   dialog.ariaLabel = '核对旧版工具授权'
   dialog.dataset.role = 'policy-migration'
@@ -86,11 +88,13 @@ export function migrationDialog(review,save) {
     const key = JSON.stringify([rule.plugin,rule.stamp,rule.tool,rule.definition,rule.mode])
     if (!valid) selections.delete(key)
     const keep = selections.get(key) ?? new Set()
+    for(const id of keep)if(!Object.hasOwn(sources,id)||spec&&!spec.policyScopes?.includes(id))keep.delete(id)
     const sync = () => {
       submit.textContent = keep.size ? '保留所选范围' : '放弃旧授权'
       submit.disabled = !library()
     }
     if (valid) for (const [source,label] of Object.entries(sources)) {
+      if(spec&&!spec.policyScopes?.includes(source))continue
       const input = h('input')
       input.type = 'checkbox'
       input.value = source
@@ -123,7 +127,7 @@ export function migrationDialog(review,save) {
     offered = true
     error.textContent = ''
     const {rules,plugins,tools} = data
-    list.replaceChildren(...migrationRows(rules,plugins,tools,library()).map(entry))
+    list.replaceChildren(...migrationRows(rules,plugins,tools.map(spec=>scoped(spec,automationSource)),library()).map(entry))
     if (!dialog.open) dialog.showModal()
   }
   review.onclick = open
@@ -139,7 +143,7 @@ export function migrationDialog(review,save) {
     else if (library && (!offered || dialog.open)) open()
   }
   return {
-    catalog(next) { data = next; update() },
+    catalog(next) { automationSource=next.source;data = next; update() },
     library(getItems) { library = getItems; update() },
   }
 }

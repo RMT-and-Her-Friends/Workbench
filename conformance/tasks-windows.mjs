@@ -1,4 +1,4 @@
-import {trustFixtureMacro} from './windows.mjs'
+import {policySource,trustFixtureMacro} from './windows.mjs'
 // Isolated WebView and workers. Shared waits keep identical instances alive
 // until explicitly cancelled, independent of UI and process startup speed.
 import assert from 'node:assert/strict'
@@ -321,8 +321,9 @@ async function delayedStart(){
 }
 async function policies(){
   await click(role('tool-manage'))
-  await fill(role('policy-source'),'macro','change')
-  const selector=name=>el(role('tool-policy')+'[data-source="macro"][data-tool="'+name+'"]')
+  const source=await policySource(app.main)
+  await fill(role('policy-source'),source,'change')
+  const selector=name=>el(role('tool-policy')+'[data-source="'+source+'"][data-tool="'+name+'"]')
   const calc=selector('calculate'),delay=selector('wait')
   for(const [first,second] of [['prompt','approve'],['inherit','inherit']]){
     await ui(`for(const [s,value] of [[${calc},'${first}'],[${delay},'${second}']]){
@@ -335,8 +336,9 @@ async function policies(){
 }
 async function approvals(){
   await click(role('tool-manage'))
-  await fill(role('policy-source'),'macro','change')
-  const policy=role('tool-policy')+'[data-source="macro"][data-tool="calculate"]'
+  const source=await policySource(app.main)
+  await fill(role('policy-source'),source,'change')
+  const policy=role('tool-policy')+'[data-source="'+source+'"][data-tool="calculate"]'
   await fill(policy,'prompt','change')
   await wait('!'+el(role('tool-refresh'))+'.disabled && '+el(policy)+'.value==="prompt"')
   await click(role('tool-done'))

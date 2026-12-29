@@ -13,10 +13,10 @@ const pluginsView = role('plugins'), pluginList = find('.plugin-list')
 const toolList = find('.tool-list')
 const sourcePicker = role('policy-source')
 const sideRefresh = role('side-refresh')
-export let servers=[]
+export let servers=[],pendingPolicies=[]
 export const savePolicy=params=>reloadTools('tools.policy',params)
 export function policyItems(source){
-  return actions.filter(item=>item.policyScopes?.length&&(source==='global'||item.policyScopes.includes(source)))
+  return actions.filter(item=>source==='global'?!!item.policyKey:item.policyScopes?.includes(source))
 }
 export function policySelect(plugin,item,source = sourcePicker.value) {
   const select = h('select')
@@ -44,6 +44,19 @@ export function policySelect(plugin,item,source = sourcePicker.value) {
 }
 
 export function policyPanel(source){
+  // Legacy decisions can always be retired without a particular workspace.
+  // Allowing a specific caller is an explicit setting on its own tab.
+  if(source==='legacy')return pendingPolicies.map(rule=>{
+    const item=rule.tool&&actions.find(t=>t.plugin===rule.plugin&&t.policyKey===rule.tool&&t.definition===rule.definition)
+    const name=rule.tool?item?item.server+' / '+item.rawName:rule.tool:'插件默认授权'
+    const discard=h('button','','放弃旧授权')
+    discard.onclick=async()=>{
+      discard.disabled=true
+      await savePolicy({...rule,source:'legacy',keep:[]})
+      if(discard.isConnected)discard.disabled=false
+    }
+    return h('section','',h('div','access-control',h('bdi','',rule.plugin+' · '+name),discard))
+  })
   const items=policyItems(source)
   return [...pluginsByName.values()].map(p=>{
     const label=h('bdi','',p.displayName||p.name)
@@ -109,9 +122,10 @@ function renderPluginViews(plugin,target) {
   })
 }
 
-export function initTools({tools,toolsReady=true,flows=[],servers:services,plugins,pluginWarnings,pluginDir,host,policyDomains=[]}) {
+export function initTools({tools,toolsReady=true,servers:services,plugins,pluginWarnings,pluginDir,host,policyDomains=[],policyMigration=[]}) {
+  pendingPolicies=policyMigration
   discovering=!toolsReady
-  actions=[...tools,...flows]
+  actions=tools
   catalog.clear()
   for(const item of tools)catalog.set(item.name,item)
   policyLabels(policyDomains,plugins)

@@ -1,6 +1,6 @@
 [package]
 name = "rmt-macro-service"
-version = "1.6.0"
+version = "1.7.0"
 edition = "2024"
 rust-version = "1.92"
 license.workspace = true
@@ -16,9 +16,10 @@ path = "main.rs"
 [dependencies]
 rmt-protocol.workspace = true
 rmt-runtime.workspace = true
-rmt-service-sdk.workspace = true
+rmt-service-sdk = { path = "../../sdk/native" }
 rmt-tool-contract.workspace = true
-rmt-tool-executor.workspace = true
+rmcp.workspace = true
+rmt-tool-executor = { path = "../../crates/tool-executor" }
 rmt-window = { path = "../window" }
 base64 = "0.23"
 serde = { version = "1", features = ["derive"] }

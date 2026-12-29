@@ -4,7 +4,7 @@ import {h} from '../../sdk/core.js'
 export function trustPanel(state,monitor){
   return {
     title:'宏信任',
-    hint:'自建宏和已确认导入的宏可直接运行。撤销信任会停止相关运行和触发器。',
+    hint:'当前安装下自建或确认导入的宏可直接运行。更新或更换宏服务后需重新信任。撤销信任会停止相关运行和触发器。',
     empty:'还没有宏。新建或导入后可在这里管理。',
     async rows({current,button,change}){
       if(!await state.persist())throw new Error(state.error)
@@ -22,7 +22,7 @@ export function trustPanel(state,monitor){
           if(row.trusted)line.append(action('revoke','撤销信任'))
           line.append(action('deny','禁止'))
         }
-        const label=row.blocked?'已禁止':row.inherited?(row.needsTrust?'沿用手动授权 · 自动触发未授权':'沿用旧授权'):row.needsTrust&&row.trusted?'包含未信任的子宏':row.trusted?'已信任':'未信任'
+        const label=row.blocked?'已禁止':row.needsTrust&&row.trusted?'包含未信任的子宏':row.trusted?'已信任':'未信任'
         const el=h('section','',h('strong','',h('bdi','',row.name)),h('small','',row.source+' · '+label),
           row.problem&&!row.blocked?h('p','access-error',row.problem):null,line)
         el.dataset.macroId=el.dataset.itemId=row.id

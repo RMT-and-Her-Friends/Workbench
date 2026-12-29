@@ -5,6 +5,7 @@ import {copyFileSync,existsSync,readFileSync,mkdtempSync,writeFileSync,mkdirSync
 import os from 'node:os'
 import path from 'node:path'
 import assert from 'node:assert/strict'
+import {upgradeRange} from './release-variants.mjs'
 const [before,after,output]=process.argv.slice(2).map(v=>path.resolve(v))
 const run=(cmd,args,cwd)=>execFileSync(cmd,args,{cwd,windowsHide:true,stdio:'inherit'})
 const tar=path.join(process.env.SystemRoot,'System32','tar.exe')
@@ -26,7 +27,7 @@ try{
   for(const channel of ['beta','stable']){
     const out=channel==='beta'?site:path.join(tmp,'stable')
     run(process.execPath,['tools/distribute.mjs','--input',after,'--out',out,'--key',key,'--test',
-      '--channel',channel,'--ui','9.0.0','--range','>='+old.version+', <1.0.0'])
+      '--channel',channel,'--ui','9.0.0','--range',upgradeRange(next.version,old.version)])
     if(channel==='stable')for(const dir of readdirSync(out).filter(n=>n.endsWith('-stable')))cpSync(path.join(out,dir),path.join(site,dir),{recursive:true})
   }
 }finally{rmSync(tmp,{recursive:true,force:true})}

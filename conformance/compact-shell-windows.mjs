@@ -40,7 +40,8 @@ async function install(data,version,pinned){
 }
 try{
   app=await launch({home,port,executable,recovery:true})
-  await install(await readFile(pkg),'1.0.0',false)
+  const compact=JSON.parse(await readFile('packs/examples/compact-workbench/plugin.json','utf8'))
+  await install(await readFile(pkg),compact.version,false)
   await app.close()
   console.log('PASS install a signed replacement from recovery with no default workbench')
   app=await launch({home,port,executable,readySelector:'#restore'})

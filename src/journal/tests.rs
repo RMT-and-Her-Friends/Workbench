@@ -222,7 +222,7 @@ fn pages_cross_cache_boundary_and_restart_without_repeats_and_export_ignores_cur
     let time = last["items"][0]["time"].as_u64().unwrap();
     let filtered = store
         .query(
-            &json!({"macroId":"m1","nodeId":"19","from":time,"to":time,"level":"error"}),
+            &json!({"itemId":"m1","nodeId":"19","from":time,"to":time,"level":"error"}),
             false,
         )
         .unwrap();

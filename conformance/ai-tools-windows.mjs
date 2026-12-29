@@ -15,7 +15,8 @@ const directory = path.join(temp, '项目资料')
 const file = path.join(directory, '进度记录.txt')
 const literal = '<span data-test-markup>原样文本</span>'
 const content = '已完成 20 项。\n' + literal + '\n' + randomUUID()
-const screenshots = path.join(root, 'dist', 'screenshots')
+const screenshots = process.env.RMT_ARCHITECTURE_DESKTOP
+  ? path.join(temp, 'screenshots') : path.join(root, 'dist', 'screenshots')
 const model = 'local-tools'
 const questions = [
   '核对项目进度，计算 (2 + 3) × 4，读取进度记录并列出同目录的文件。',

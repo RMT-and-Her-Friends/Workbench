@@ -1,7 +1,0 @@
-{
-  "services": {"reader": {"instance": "isolated", "concurrency": 1}},
-  "tools": {
-    "reader/reader_open": {"macro": true, "category": "网页阅读"},
-    "reader/reader_read": {"macro": true, "category": "网页阅读", "fieldOrder": ["page_id", "query", "offset", "link_offset"]}
-  }
-}

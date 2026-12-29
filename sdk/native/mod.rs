@@ -120,6 +120,9 @@ pub struct ServiceContext {
     pub api: u32,
     pub service: String,
     pub version: u64,
+    /// Installation identity from the host, independent of the service name.
+    /// Older hosts do not supply a stamp. It is not an authorization token.
+    pub provider_stamp: Option<String>,
     #[serde(default)]
     pub permissions: Vec<String>,
     pub task_source: Option<String>,

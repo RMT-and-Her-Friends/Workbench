@@ -13,6 +13,15 @@ const root = fileURLToPath(new URL('../', import.meta.url))
 const schema = 'https://agent-plugins.org/schemas/1.1.0/'
 const windows = process.platform === 'win32'
 
+function recordPackage(inventory, name, version, dir, files, service=false){
+  if(!inventory)return
+  if(Object.hasOwn(inventory,name))throw Error('Duplicate distribution package: '+name)
+  const hashes=Object.fromEntries(files.map(file=>[
+    file,createHash('sha256').update(readFileSync(path.join(dir,file))).digest('hex')
+  ]))
+  inventory[name]={version,files:hashes,...(service&&{service})}
+}
+
 // Only update known artifacts. Refuse links into another plugin or user data.
 export function directory(parent, name) {
   const dir = path.join(parent,name)
@@ -29,14 +38,20 @@ export function destination(dir, name) {
   return file
 }
 
-export function stagePlugins(profile) {
+export function stagePlugins(profile,{verifyPins=false}={}) {
   const builtins = JSON.parse(readFileSync(path.join(root,'packs','bundled.json'),'utf8'))
     .filter(({platform}) => platform === 'all' || (windows && platform === 'windows'))
     .sort((a,b) => a.stageOrder - b.stageOrder)
   const staged=stageNative(profile, builtins, {includeHost:true})
-  const generated={}
-  const extensions=[...stageExtensions(staged.output,generated),...stageServices(staged.output)]
-  // Only the host needs the digests of the final, independently built services.
+  const inventory=Object.create(null)
+  const extensions=[...stageExtensions(staged.output,inventory),...stageServices(staged.output,inventory)]
+  const {'rmt-workbench-ui':workbench,...plugins}=inventory
+  if(!workbench)throw Error('Missing default workbench')
+  const os=windows?'windows':process.platform==='darwin'?'macos':process.platform
+  const manifest=destination(staged.output,'rmt-distribution.json')
+  writeFileSync(manifest,JSON.stringify({schema:1,host:staged.host.version,os,workbench,plugins}))
+  // Compile the pins and the updater's file allowlist from the same selection.
+  // This build input stays outside the package and is never read at runtime.
   // Keep the feature set of the first build, including isolated test packages.
   const binary=readFileSync(path.join(staged.output,staged.host.exe))
   const features=[
@@ -45,14 +60,27 @@ export function stagePlugins(profile) {
     ['RMT-LOCAL-PACKAGE-V1','local-package'],
     ['RMT-BUILD-SANDBOX-V1','sandbox-e2e']
   ].filter(([marker])=>binary.includes(marker)).map(([,feature])=>feature)
-  execFileSync(process.env.CARGO||'cargo',['build','--offline','--locked','--bin','rmt-workbench',
-    ...(profile==='release'?['--release']:[]),...(features.length?['--features',features.join(',')]:[])],
-    {cwd:root,windowsHide:true,stdio:'inherit',env:{...process.env,RMT_STAGED_MODULES:JSON.stringify(generated),RMT_STAGED_SERVICES:path.join(staged.output,'plugins')}})
-  return {...staged,extensions}
+  const args=['--offline','--locked','-p','rmt-workbench',
+    ...(profile==='release'?['--release']:[]),...(features.length?['--features',features.join(',')]:[])]
+  const options={cwd:root,windowsHide:true,stdio:'inherit',env:{...process.env,RMT_DISTRIBUTION_MANIFEST:manifest}}
+  execFileSync(process.env.CARGO||'cargo',['build',...args,'--bins'],options)
+  if(verifyPins)execFileSync(process.env.CARGO||'cargo',['test',...args,'--bin','rmt-workbench','--',
+    'only_staged_default_zip','unverified_default_zip'],options)
+  return {...staged,extensions,inventory}
 }
 
-// A standalone UI package only needs its own plugin.json. The host build
-// passes its explicit file list so its approved hashes match exactly.
+// Reuse exactly the ZIPs selected and pinned by this build. Other files in
+// the output directory may be third-party or left over from an earlier build.
+export function copyUIArchives(output,inventory,plugins,arch){
+  for(const [name,{version,service}] of Object.entries(inventory)){
+    if(service)continue
+    copyFileSync(path.join(output,'plugins',name+'.zip'),
+      destination(plugins,name+'-'+version+'-windows-'+arch+'.zip'))
+  }
+}
+
+// A standalone UI package needs only its own plugin.json. For a distribution
+// hash the complete input set, including the generated library modules.
 export function packageUI(cwd,dir,bundled){
   if(!lstatSync(cwd).isDirectory())throw new Error('Invalid plugin directory')
   const {name,version,extensions}=JSON.parse(readFileSync(path.join(cwd,'plugin.json'),'utf8'))
@@ -91,10 +119,9 @@ export function packageUI(cwd,dir,bundled){
         mkdirSync(path.dirname(path.join(temp,file)),{recursive:true})
         writeFileSync(path.join(temp,file),data,{flag:'wx'})
       }
-      if(bundled?.generated)bundled.generated[name]=Object.fromEntries(
-        [...generated].filter(([file])=>file===frontend?.workspace?.theme).map(([file,data])=>[file,createHash('sha256').update(data).digest('hex')]))
     }
     const options={cwd:temp??cwd,windowsHide:true}
+    recordPackage(bundled?.inventory,name,version,options.cwd,entries)
     if(windows)execFileSync('tar.exe',['-a','-cf',zip,'--',...entries],options)
     else execFileSync('python3',['-c',
       'import sys,zipfile\nwith zipfile.ZipFile(sys.argv[1],"w",zipfile.ZIP_DEFLATED) as z:\n for f in sys.argv[2:]: z.write(f,f)',
@@ -105,7 +132,7 @@ export function packageUI(cwd,dir,bundled){
   return path.basename(zip)
 }
 
-export function stageServices(output){
+export function stageServices(output,inventory){
   const plugins=directory(output,'plugins')
   return JSON.parse(readFileSync(path.join(root,'packs/services.json'),'utf8')).flatMap(name=>{
     const dir=directory(plugins,name),bin=directory(dir,'bin')
@@ -113,7 +140,7 @@ export function stageServices(output){
     const manifest=path.join(root,'packs',name.slice(4),'plugin.json')
     const doc=JSON.parse(readFileSync(manifest,'utf8'))
     const spec=doc.extensions?.['local.rmt.workbench']?.runtimeService
-    if(doc.name!==name||spec?.executable!=='bin/'+name+'.exe')throw new Error('Service manifest mismatch')
+    if(doc.name!==name||spec?.executable!=='bin/'+name+'.exe'||!doc.version)throw new Error('Service manifest mismatch')
     if(windows){
       // A native service is bound to the architecture of the staged binary.
       const requires=doc.extensions['local.rmt.workbench'].requires
@@ -121,18 +148,19 @@ export function stageServices(output){
     }else spec.executable='bin/'+exe
     writeFileSync(destination(dir,'plugin.json'),JSON.stringify(doc,null,2)+'\n')
     copyFileSync(path.join(output,exe),destination(bin,exe))
+    recordPackage(inventory,name,doc.version,dir,['plugin.json','bin/'+exe],true)
     return ['plugins/'+name+'/plugin.json','plugins/'+name+'/bin/'+exe]
   })
 }
 
-export function stageExtensions(output,generated={}) {
+export function stageExtensions(output,inventory) {
   const dir=directory(output,'plugins')
   const defaults=JSON.parse(readFileSync(path.join(root,'packs/frontend.json'),'utf8'))
   const entries=[]
   for(const [name,files] of Object.entries(defaults)){
     if(!windows&&files.includes('window.html'))continue
     const cwd=path.join(root,'packs',name==='rmt-workbench-ui'?'workbench':name.slice(4))
-    entries.push('plugins/'+packageUI(cwd,dir,{name,files,generated}))
+    entries.push('plugins/'+packageUI(cwd,dir,{name,files,inventory}))
   }
   console.log('Staged '+entries.length+' UI plugins in '+path.relative(root,dir))
   return entries
@@ -149,7 +177,7 @@ export function stageNative(profile, packages, {includeHost=false}={}) {
     if (!pkg) throw new Error('Missing binary package: ' + name)
     const exe = windows ? name + '.exe' : name
     if (!lstatSync(path.join(output,exe)).isFile()) throw new Error('Expected binary: ' + exe)
-    return {name,version:pkg.version,exe}
+    return {name,version:pkg.version,exe,extension:pkg.metadata?.workbench?.extension===true}
   }
   const host = includeHost ? binary('rmt-workbench') : undefined
   if (host && windows) {
@@ -177,8 +205,16 @@ export function stageNative(profile, packages, {includeHost=false}={}) {
       if (!windows || error.code !== 'EBUSY' || !readFileSync(source).equals(readFileSync(target))) throw error
     }
     const manifest = {$schema:schema + 'plugin.schema.json', name, displayName, version}
-    const hints = path.join(root,'packs',id,'macro.json')
-    if (existsSync(hints)) manifest.extensions = {'local.rmt.workbench':JSON.parse(readFileSync(hints,'utf8'))}
+    // Omitting a manifest can also drop audience restrictions. Never stage
+    // a partial package when a declared extension is missing or unreadable.
+    const extension=path.join(root,'packs',id,'workbench.json')
+    if(pack.extension!==existsSync(extension))throw Error('Native extension declaration mismatch: '+name)
+    if(pack.extension){
+      if(!lstatSync(extension).isFile())throw Error('Invalid extension file: '+name)
+      const settings=JSON.parse(readFileSync(extension,'utf8'))
+      if(!settings||typeof settings!=='object'||Array.isArray(settings))throw Error('Invalid extension: '+name)
+      manifest.extensions={'local.rmt.workbench':settings}
+    }
     const servers = {$schema:schema + 'mcp.schema.json',
       mcpServers:{[id]:{type:'stdio', command:'./bin/' + exe}}}
     writeFileSync(destination(dir,'plugin.json'),JSON.stringify(manifest,null,2) + '\n')
@@ -198,5 +234,5 @@ if (process.argv[1] && path.relative(process.argv[1],fileURLToPath(import.meta.u
     if(Object.hasOwn(defaults,name))checkRelease({only:name})
     const dir=directory(directory(root,'dist'),'plugins')
     console.log(path.join(dir,packageUI(path.join(root,'packs',folder),dir)))
-  }else stagePlugins(process.argv.includes('--release') ? 'release' : 'debug')
+  }else stagePlugins(process.argv.includes('--release') ? 'release' : 'debug',{verifyPins:process.argv.includes('--verify-pins')})
 }

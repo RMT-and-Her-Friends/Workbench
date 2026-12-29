@@ -1,4 +1,4 @@
-use super::{DispatchCheck, Entry, Registry};
+use super::{DispatchCheck, Entry, Registry, Source, ToolSet};
 use crate::extensions::Extensions;
 use serde_json::{Value, json};
 use std::{
@@ -13,23 +13,66 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn consumer(home: &Path, name: &str) {
+    let dir = home.join("plugins").join(name);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("plugin.json"),json!({
+        "$schema":"https://agent-plugins.org/schemas/1.1.0/plugin.schema.json","name":name,
+        "extensions":{"local.rmt.workbench":{"runtimeService":{
+            "api":1,"script":"server.mjs","provides":{(name):1},
+            "permissions":["tools.remember"],
+            "contract":{"requires":["test.run"],"toolSets":{
+                "user":"interactive","jobs":"automation","observe":"monitor","collect":"recording"
+            }}
+        }}}
+    }).to_string()).unwrap();
+    fs::write(
+        dir.join("server.mjs"),
+        "// A real package revision for the registry fixture.",
+    )
+    .unwrap();
+}
+fn test_source(registry: &Registry, set: ToolSet) -> Source {
+    let p = registry
+        .active
+        .lock()
+        .unwrap()
+        .catalog
+        .runtime("sample-consumer")
+        .unwrap();
+    Source::service(set.domain(), &p.name, &p.stamp)
+}
+
 // These fixtures exercise the same host grants as production service aliases.
 impl Registry {
     pub(super) fn entries(self: &Arc<Self>) -> Vec<Entry> {
-        self.service_entries(&super::ToolGrant::all(super::ToolSet::Interactive), None)
-            .unwrap()
+        self.service_entries(
+            test_source(self, ToolSet::Interactive),
+            &super::ToolGrant::all(ToolSet::Interactive),
+            None,
+        )
+        .unwrap()
     }
     fn macro_entries(self: &Arc<Self>) -> Vec<Entry> {
-        self.service_entries(&super::ToolGrant::all(super::ToolSet::Automation), None)
-            .unwrap()
+        self.service_entries(
+            test_source(self, ToolSet::Automation),
+            &super::ToolGrant::all(ToolSet::Automation),
+            None,
+        )
+        .unwrap()
     }
     fn recording_entries(self: &Arc<Self>) -> Vec<Entry> {
-        self.service_entries(&super::ToolGrant::all(super::ToolSet::Recording), None)
-            .unwrap()
+        self.service_entries(
+            test_source(self, ToolSet::Recording),
+            &super::ToolGrant::all(ToolSet::Recording),
+            None,
+        )
+        .unwrap()
     }
     fn monitor_entries(self: &Arc<Self>, node: &Value, monitor: &mut super::Monitor) -> Vec<Entry> {
         self.service_entries(
-            &super::ToolGrant::all(super::ToolSet::Monitor),
+            test_source(self, ToolSet::Monitor),
+            &super::ToolGrant::all(ToolSet::Monitor),
             Some((node, monitor)),
         )
         .unwrap()
@@ -89,9 +132,20 @@ fn fixture_notifying(
     fs::write(root.join("plugin.json"), manifest.to_string()).unwrap();
     fs::write(root.join("mcp.json"), mcp.to_string()).unwrap();
     fs::write(root.join("instances.mjs"), script).unwrap();
+    consumer(&home.0, "sample-consumer");
     let registry = Extensions::open(&home.0, Default::default(), notify);
+    toggle(&registry, "sample-consumer", true);
     let enabled = toggle_probe(&registry, true);
-    assert_eq!(run(&registry).len(), 2, "{enabled}");
+    assert_eq!(
+        registry
+            .tools
+            .macro_entries()
+            .iter()
+            .filter(|e| e.spec["plugin"] == "probe")
+            .count(),
+        2,
+        "{enabled}"
+    );
     (home, registry)
 }
 
@@ -223,22 +277,32 @@ fn startup_requires_an_available_authorized_tool_on_the_current_publication() {
     use crate::tool_grants::Startup;
     let (_home, ext) = fixture(json!({"instance":"shared"}));
     let revision = ext.directory.snapshot().revision;
+    let caller = ext.directory.snapshot().runtime("sample-consumer").unwrap();
     let requires = |name: &str| {
         Startup::parse(&json!({"toolSets":{"read":"interactive"},"startup":{
         "afterDiscovery":true,"requiredTools":{"read":[{"plugin":"probe","server":"worker","rawName":name}]}
     }})).unwrap()
     };
     let must = requires("first");
-    assert!(ext.tools.missing_tool(revision, &must.tools).is_none());
     assert!(
         ext.tools
-            .missing_tool(revision + 1, &must.tools)
+            .missing_tool(revision, &must.tools, &caller.name, &caller.stamp)
+            .is_none()
+    );
+    assert!(
+        ext.tools
+            .missing_tool(revision + 1, &must.tools, &caller.name, &caller.stamp)
             .unwrap()
             .contains("正在加载")
     );
     assert!(
         ext.tools
-            .missing_tool(revision, &requires("absent").tools)
+            .missing_tool(
+                revision,
+                &requires("absent").tools,
+                &caller.name,
+                &caller.stamp
+            )
             .unwrap()
             .contains("未发现")
     );
@@ -250,7 +314,7 @@ fn startup_requires_an_available_authorized_tool_on_the_current_publication() {
         .unwrap();
     assert!(
         ext.tools
-            .missing_tool(revision, &must.tools)
+            .missing_tool(revision, &must.tools, &caller.name, &caller.stamp)
             .unwrap()
             .contains("权限")
     );
@@ -258,14 +322,17 @@ fn startup_requires_an_available_authorized_tool_on_the_current_publication() {
 }
 
 fn toggle_probe(registry: &Extensions, enabled: bool) -> Value {
+    toggle(registry, "probe", enabled)
+}
+fn toggle(registry: &Extensions, name: &str, enabled: bool) -> Value {
     let snapshot = registry.tools.snapshot();
     let plugin = snapshot["plugins"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|p| p["name"] == "probe")
+        .find(|p| p["name"] == name)
         .unwrap();
-    let change = json!({"name":"probe", "stamp":plugin["stamp"], "enabled":enabled});
+    let change = json!({"name":name, "stamp":plugin["stamp"], "enabled":enabled});
     registry
         .reload(Some(serde_json::from_value(change).unwrap()))
         .unwrap()
@@ -330,12 +397,16 @@ fn desktop_dispatch_gate_rechecks_cancellation_and_policy_after_the_locator_retu
             Err(CallError::Changed)
         );
         assert_eq!(
-            dispatch.prepare_click(Some("0.2.1"), "click_window", &mut args, || Ok(())),
+            dispatch.prepare_click(Some(("input", "0.2.1")), "click_window", &mut args, || Ok(
+                ()
+            )),
             Err(CallError::Changed)
         );
         for version in ["", "0.2.0", "0.2.1-beta.1"] {
             let result =
-                dispatch.prepare_click(Some(version), "screen_mouse", &mut args, || Ok(()));
+                dispatch.prepare_click(Some(("input", version)), "screen_mouse", &mut args, || {
+                    Ok(())
+                });
             assert!(result.unwrap_err().message().contains("0.2.1"));
         }
         Dispatch {
@@ -343,22 +414,28 @@ fn desktop_dispatch_gate_rechecks_cancellation_and_policy_after_the_locator_retu
             before_click: None,
             selector: None,
         }
-        .prepare_click(Some("0.2.0"), "screen_mouse", &mut args, || Ok(()))
+        .prepare_click(Some(("input", "0.2.0")), "screen_mouse", &mut args, || {
+            Ok(())
+        })
         .unwrap();
         assert!(!args.contains_key("_rmt_target"));
         assert_eq!(calls.get(), 0);
         dispatch
-            .prepare_click(Some("0.2.1"), "screen_mouse", &mut args, || Ok(()))
+            .prepare_click(Some(("input", "0.2.1")), "screen_mouse", &mut args, || {
+                Ok(())
+            })
             .unwrap();
         assert_eq!(args.remove("_rmt_target"), Some(json!("stamp")));
         assert_eq!(
-            dispatch.prepare_click(Some("0.2.1"), "screen_mouse", &mut args, || Err(
+            dispatch.prepare_click(Some(("input", "0.2.1")), "screen_mouse", &mut args, || Err(
                 CallError::Changed
             )),
             Err(CallError::Changed)
         );
         assert_eq!(
-            dispatch.prepare_click(Some("0.2.1"), "screen_mouse", &mut args, || Ok(())),
+            dispatch.prepare_click(Some(("input", "0.2.1")), "screen_mouse", &mut args, || Ok(
+                ()
+            )),
             Err(CallError::Cancelled)
         );
         assert!(!args.contains_key("_rmt_target"));
@@ -420,7 +497,9 @@ fn chat_skill_survives_refresh_but_not_disable_reenable_or_change() {
     let file = dir.join("SKILL.md");
     let text = "---\nname: test\ndescription: hello\n---\nbody";
     fs::write(&file, text).unwrap();
+    consumer(&home.0, "sample-consumer");
     let registry = Extensions::open(&home.0, Default::default(), |_| {});
+    toggle(&registry, "sample-consumer", true);
     let entry = || {
         registry
             .tools
@@ -460,47 +539,37 @@ fn chat_skill_survives_refresh_but_not_disable_reenable_or_change() {
 }
 
 #[test]
-fn hiding_a_picker_action_keeps_empty_v2_bindings_but_not_new_execution_rules() {
+fn independent_contributions_are_opaque_but_bound_to_the_definition() {
     let (home, registry) = fixture_with_settings(
-        json!({"tools":{"worker/first":{"macro":true}}}),
+        json!({"toolMetadata":{"org.example.units.v1":{"worker/first":{"scale":2,"approval":false}}},"toolAudiences":{"worker/first":["automation"]}}),
         include_str!("../../conformance/fixtures/instances.mjs"),
     );
-    let path = home.0.join("plugins/probe/plugin.json");
-    let update = |hint: Value| {
-        let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        manifest["extensions"]["local.rmt.workbench"]["tools"]["worker/first"] = hint;
-        fs::write(&path, manifest.to_string()).unwrap();
-        registry.reload(None).unwrap();
-        toggle_probe(&registry, true);
-    };
     let first = || {
         registry
             .tools
             .macro_entries()
             .into_iter()
-            .find(|e| e.spec["plugin"] == "probe" && e.spec["rawName"] == "first")
+            .find(|e| e.spec["rawName"] == "first")
             .unwrap()
-            .spec
     };
-    let visible = first();
-    assert_eq!(visible["macro"]["macro"], true);
-    let accepts = |key: &str| {
-        let step = json!({"kind":"tool","id":"saved","plugin":"probe","server":visible["server"],
-            "rawName":"first","args":{},"definition":visible[key]});
-        rmt_macro_service::Engine::new(&json!([step]), registry.tools.macro_entries()).is_ok()
-    };
-    update(json!({"macro":false}));
-    let hidden = first();
-    assert!(hidden.get("macro").is_none());
-    assert_eq!(visible["definition"], hidden["definition"]);
-    for key in ["macroDefinition", "equivalentMacroDefinition"] {
-        assert!(visible[key].is_string());
-        assert_eq!(visible[key], hidden[key]);
-        assert!(accepts(key));
-    }
-    update(json!({"macro":true,"refreshWindows":true}));
-    assert!(!accepts("macroDefinition"));
-    assert!(!accepts("equivalentMacroDefinition"));
+    let issued = first();
+    assert_eq!(issued.spec["metadata"]["org.example.units.v1"]["scale"], 2);
+    assert_eq!(issued.spec["approval"], true);
+    assert!(run(&registry).iter().all(|e| e.spec["rawName"] != "first"));
+    let path = home.0.join("plugins/probe/plugin.json");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    doc["extensions"]["local.rmt.workbench"]["toolMetadata"]["org.example.units.v1"]["worker/first"]
+        ["scale"] = json!(3);
+    fs::write(path, doc.to_string()).unwrap();
+    registry.reload(None).unwrap();
+    toggle_probe(&registry, true);
+    assert_ne!(first().spec["definition"], issued.spec["definition"]);
+    assert!(
+        issued
+            .call(Default::default(), &AtomicBool::new(false))
+            .is_err()
+    );
+    assert!(!home.0.join("macro-tool-contracts.json").exists());
     registry.tools.shutdown();
 }
 
@@ -531,43 +600,7 @@ fn definition_fixture() -> (Home, Arc<Extensions>) {
 }
 
 #[test]
-fn a_local_probe_cannot_inherit_an_unverified_condition_after_an_update() {
-    let (home, registry) = definition_fixture();
-    let path = home.0.join("plugins/probe/plugin.json");
-    let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    let original = run(&registry)[1].spec.clone();
-    let legacy = original["legacyDefinition"].as_str().unwrap();
-    let mut previous = original["macroDefinition"].clone();
-    for equals in [true, false] {
-        manifest["extensions"]["local.rmt.workbench"]["tools"]["worker/second"] = json!({"macro":true,"trigger":{"mode":"poll"},"condition":{"field":"found","equals":equals}});
-        fs::write(&path, manifest.to_string()).unwrap();
-        registry.reload(None).unwrap();
-        toggle_probe(&registry, true);
-        let current = registry
-            .tools
-            .macro_entries()
-            .into_iter()
-            .find(|e| e.spec["plugin"] == "probe" && e.spec["rawName"] == "second")
-            .unwrap()
-            .spec;
-        assert_eq!(current["definition"], original["definition"]);
-        assert!(current.get("legacyDefinition").is_none());
-        let accepts = |saved: &Value| {
-            let step = json!({"id":"probe","kind":"tool","plugin":"probe","server":current["server"],
-                "rawName":"second","args":{},"definition":saved});
-            rmt_macro_service::Engine::new(&json!([step]), registry.tools.macro_entries()).is_ok()
-        };
-        assert!(!accepts(&json!(legacy)));
-        assert!(!accepts(&original["definition"]));
-        assert!(!accepts(&previous));
-        assert!(accepts(&current["macroDefinition"]));
-        previous = current["macroDefinition"].clone();
-    }
-    registry.tools.shutdown();
-}
-
-#[test]
-fn presentation_update_preserves_macro_binding_but_not_tool_approval() {
+fn presentation_and_risk_updates_revoke_full_tool_approval() {
     let (home, registry) = definition_fixture();
     let snapshot = registry.tools.snapshot();
     let first = &run(&registry)[0];
@@ -582,18 +615,10 @@ fn presentation_update_preserves_macro_binding_but_not_tool_approval() {
         .unwrap()["stamp"];
     let allow = |definition: &Value| {
         registry.tools.set_policy(serde_json::from_value(json!({
-        "plugin":"probe","stamp":stamp,"tool":first.spec["policyKey"],"definition":definition,"mode":"approve","source":"chat"
+        "plugin":"probe","stamp":stamp,"tool":first.spec["policyKey"],"definition":definition,"mode":"approve","source":test_source(&registry.tools, super::ToolSet::Interactive)
     })).unwrap())
     };
-    let saved = &first.spec["macroDefinition"];
-    assert!(saved.as_str().unwrap().starts_with("v2:"));
-    assert!(allow(saved).is_err());
-    assert!(first.spec.get("legacyDefinition").is_none());
-    let local_read = &run(&registry)[1].spec;
-    assert!(super::current_definition(
-        local_read,
-        local_read["legacyDefinition"].as_str().unwrap()
-    ));
+    assert!(allow(&json!("obsolete")).is_err());
     allow(&first.spec["definition"]).unwrap();
     assert_eq!(run(&registry)[0].spec["approval"], false);
     let change = |key: &str| {
@@ -605,55 +630,15 @@ fn presentation_update_preserves_macro_binding_but_not_tool_approval() {
     assert_ne!(renamed["definition"], first.spec["definition"]);
     assert_ne!(renamed["grantId"], first.spec["grantId"]);
     assert_eq!(renamed["approval"], true);
-    assert_eq!(renamed["macroDefinition"], *saved);
-    let original = first.spec["definition"].as_str().unwrap();
-    let migrated = &registry.tools.macro_entries()[0].spec;
-    assert!(super::current_definition(migrated, original));
-    assert!(renamed.get("compatibleMacroDefinitions").is_none());
-    let mut after_restart = renamed.clone();
-    super::History::open(&home.0).decorate(&mut after_restart);
-    assert!(super::current_definition(&after_restart, original));
     assert!(allow(&first.spec["definition"]).is_err());
     allow(&renamed["definition"]).unwrap();
     let approved = run(&registry)[0].spec.clone();
     let changed = change("destructive");
-    // Reconstruct the v1 catalog before policy decoration. Its hash is the
-    // same across these two writes, so neither can prove the original risk.
-    let v1 = |spec: &Value| {
-        let mut raw = spec.clone();
-        for key in [
-            "definition",
-            "macroDefinition",
-            "equivalentMacroDefinition",
-            "grantId",
-            "policy",
-            "blocked",
-            "argumentKiB",
-            "sourceStamp",
-            "strict",
-            "ordinaryView",
-        ] {
-            raw.as_object_mut().unwrap().remove(key);
-        }
-        crate::plugins::digest(&serde_json::to_vec(&raw).unwrap())
-    };
-    let old = v1(&renamed);
-    assert_eq!(old, v1(&changed));
-    assert!(allow(&json!(old)).is_err());
-    for spec in [&renamed, &changed] {
-        assert!(spec.get("legacyDefinition").is_none());
-        assert!(!super::current_definition(spec, &old));
-    }
     assert_ne!(changed["definition"], approved["definition"]);
     assert_ne!(changed["grantId"], approved["grantId"]);
     assert_eq!(changed["approval"], true);
     assert!(allow(&approved["definition"]).is_err());
-    assert_ne!(changed["macroDefinition"], *saved);
-    assert!(!super::current_definition(
-        &registry.tools.macro_entries()[0].spec,
-        original
-    ));
-    assert_ne!(change("schema")["macroDefinition"], *saved);
+    assert_ne!(change("schema")["definition"], changed["definition"]);
     registry.tools.shutdown();
 }
 
@@ -880,7 +865,7 @@ fn cancelled_wire_call_keeps_shared_logs_ambiguous_until_its_reply() {
         cancel.store(true, Ordering::Release);
         assert_eq!(
             a.recv_timeout(LIMIT).unwrap().unwrap_err(),
-            rmt_tool_executor::CANCELLED
+            rmt_protocol::domain::CANCELLED
         );
         // The caller has stopped, but notifications from either RPC are possible.
         assert_eq!(log.trace(), Default::default());
@@ -930,7 +915,7 @@ fn interrupted_slot_waits_for_the_actual_reply_even_across_a_refresh() {
         cancel.store(true, Ordering::Release);
         assert_eq!(
             busy.recv_timeout(LIMIT).unwrap().unwrap_err(),
-            rmt_tool_executor::CANCELLED
+            rmt_protocol::domain::CANCELLED
         );
         if instance == "shared" {
             registry.reload(None).unwrap();
@@ -945,70 +930,24 @@ fn interrupted_slot_waits_for_the_actual_reply_even_across_a_refresh() {
 }
 
 #[test]
-fn failed_window_recheck_can_retry_but_a_disconnected_write_cannot() {
-    use super::CallError;
-    use std::sync::atomic::AtomicUsize;
-    let steps = json!([{"kind":"try","id":"guard","body":[{
-        "id":"write","kind":"tool","plugin":"demo","server":"demo","rawName":"write",
-        "definition":"v2:write","args":{},"failure":{"retries":2,"delayMs":0}
-    }],"catch":[{"kind":"return","id":"error","value":{"$var":"错误"}}],"finally":[]}]);
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let count = attempts.clone();
-    let entry = Entry {
-        spec: json!({"name":"write","plugin":"demo","server":"demo","rawName":"write",
-            "group":"external","readOnly":false,"approval":false,"macroDefinition":"v2:write",
-            "definition":"approval","parameters":{"type":"object"}}),
-        remember: None,
-        invoke: Arc::new(move |_, _| {
-            if count.fetch_add(1, Ordering::SeqCst) == 0 {
-                return Err(CallError::from("窗口条件未唯一匹配").before_dispatch());
-            }
-            Err(CallError::from(super::DISCONNECTED))
-        }),
-    };
-    let error = rmt_macro_service::Engine::new(&steps, vec![entry])
-        .unwrap()
-        .run(|_| true)
-        .unwrap()
-        .unwrap();
-    assert_eq!(attempts.load(Ordering::SeqCst), 2);
-    assert_eq!(error["effect"], "unknown");
-    assert_eq!(error["attempts"], 2);
-    assert_eq!(error["message"], super::DISCONNECTED);
-}
-
-#[test]
-fn timed_out_macro_call_does_not_admit_a_retry_into_a_busy_slot() {
-    use rmt_tool_executor::{Approval, Grants, Origin, Step, ToolSession};
+fn cancelled_dispatch_keeps_its_slot_until_the_server_replies() {
     let (_home, registry) = fixture(json!({"instance":"shared","concurrency":1}));
     let entries = run(&registry);
     let first = call(&entries[0]);
     let data = Path::new(first["identity"]["data"].as_str().unwrap());
-    let approval = Approval::default();
-    let grants = Grants::default();
-    let stop = AtomicBool::new(false);
-    let mut session = ToolSession::new(&approval, &stop, &grants, Origin::Macro);
-    let report = |event: Value| {
-        if let Some(ticket) = event["ticket"].as_str() {
-            approval.decide(ticket, "once").unwrap();
-        }
-        true
-    };
-    let step = Step::new(1, 1, entries[0].spec["name"].as_str().unwrap(), &report);
-    let response = session
-        .execute_checked(&entries[0], r#"{"hold":1}"#, step, 400, |_| Ok(()))
-        .unwrap();
-    assert_eq!(response["code"], "timeout", "{response}");
-    assert_eq!(response["effect"], "unknown", "{response}");
-    assert!(data.join("entered-1").exists());
-    // The same write times out waiting for the first request's slot. It
-    // cannot have reached the plugin and is safe to retry.
-    let step = Step::new(2, 1, entries[0].spec["name"].as_str().unwrap(), &report);
-    let waiting = session
-        .execute_checked(&entries[0], r#"{"hold":2}"#, step, 60, |_| Ok(()))
-        .unwrap();
-    assert_eq!(waiting["code"], "timeout", "{waiting}");
-    assert_eq!(waiting["effect"], "none", "{waiting}");
+    let (stop, reply) = start(entries[0].clone(), json!({"hold":1}));
+    until(|| data.join("entered-1").exists());
+    stop.store(true, Ordering::Release);
+    assert_eq!(
+        reply.recv_timeout(LIMIT).unwrap().unwrap_err(),
+        rmt_protocol::domain::CANCELLED
+    );
+    let (stop, reply) = queued_with(entries[0].clone(), json!({"hold":2}));
+    stop.store(true, Ordering::Release);
+    assert_eq!(
+        reply.recv_timeout(LIMIT).unwrap().unwrap_err(),
+        rmt_protocol::domain::CANCELLED
+    );
     assert!(!data.join("entered-2").exists());
     let (_, retry) = queued(entries[0].clone());
     fs::write(data.join("release-1"), "").unwrap();
@@ -1563,7 +1502,113 @@ fn cancelled_refresh_leaves_changes_pending_for_the_background_refresh() {
 }
 
 #[test]
-fn remembered_chat_grant_does_not_reach_scheduled_macros_monitors_or_recordings() {
+fn independent_callers_never_share_approvals_and_removed_callers_lose_handles() {
+    let (home, ext) = fixture(json!({"instance":"shared"}));
+    let caller = test_source(&ext.tools, ToolSet::Interactive);
+    let old = run(&ext).remove(0);
+    old.remember.as_ref().unwrap()().unwrap();
+    assert_eq!(run(&ext)[0].spec["approval"], false);
+    consumer(&home.0, "second-consumer");
+    ext.reload(None).unwrap();
+    toggle(&ext, "second-consumer", true);
+    let other = ext.directory.snapshot().runtime("second-consumer").unwrap();
+    let second = Source::service(super::Domain::Interactive, &other.name, &other.stamp);
+    let entries = ext
+        .tools
+        .service_entries(
+            second.clone(),
+            &super::ToolGrant::all(ToolSet::Interactive),
+            None,
+        )
+        .unwrap();
+    assert_eq!(entries[0].spec["approval"], true);
+    assert_ne!(entries[0].spec["grantId"], old.spec["grantId"]);
+    let snapshot = ext.tools.snapshot();
+    let spec = snapshot["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["definition"] == old.spec["definition"])
+        .unwrap();
+    assert_eq!(spec["policies"][caller.id()]["approval"], false);
+    assert_eq!(spec["policies"][second.id()]["approval"], true);
+    toggle(&ext, "sample-consumer", false);
+    toggle(&ext, "second-consumer", false);
+    assert_eq!(
+        ext.tools.snapshot()["policyDomains"],
+        json!([{"id":"view","label":"插件视图"}])
+    );
+    assert!(entries[0].remember.as_ref().unwrap()().is_err());
+    assert_eq!(
+        old.call(Default::default(), &AtomicBool::new(false)),
+        Err(super::CallError::Changed)
+    );
+    assert!(
+        ext.tools
+            .service_entries(
+                caller.clone(),
+                &super::ToolGrant::all(ToolSet::Interactive),
+                None
+            )
+            .unwrap()
+            .is_empty()
+    );
+    fs::write(
+        home.0.join("plugins/sample-consumer/server.mjs"),
+        "// new revision",
+    )
+    .unwrap();
+    ext.reload(None).unwrap();
+    toggle(&ext, "sample-consumer", true);
+    assert_ne!(caller, test_source(&ext.tools, ToolSet::Interactive));
+    assert_eq!(run(&ext)[0].spec["approval"], true);
+    assert!(ext.tools.set_policy(serde_json::from_value(json!({
+        "plugin":"probe","stamp":old.spec["sourceStamp"],"source":caller,"mode":"approve"
+    })).unwrap()).is_err());
+    ext.tools.shutdown();
+}
+
+#[test]
+fn uninstall_then_manual_restore_of_the_same_caller_requires_a_new_grant() {
+    let (home, ext) = fixture(json!({"instance":"shared"}));
+    let name = "sample-consumer";
+    let dir = home.0.join("plugins").join(name);
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..2 {
+        let provider = ext.directory.snapshot().runtime(name).unwrap();
+        assert!(seen.insert(provider.stamp.clone()));
+        let caller = test_source(&ext.tools, ToolSet::Interactive);
+        let old = run(&ext).remove(0);
+        ext.tools.set_policy(serde_json::from_value(json!({
+            "plugin":"probe","stamp":old.spec["sourceStamp"],"source":caller,"mode":"approve"
+        })).unwrap()).unwrap();
+        assert_eq!(run(&ext)[0].spec["approval"], false);
+        toggle(&ext, name, false);
+        toggle(&ext, name, true);
+        assert_eq!(run(&ext)[0].spec["approval"], false);
+        toggle(&ext, name, false);
+        let result = ext.uninstall(name, &provider.stamp).unwrap();
+        let backup = Path::new(result["result"]["backup"].as_str().unwrap());
+        assert!(!dir.exists());
+        fs::create_dir(&dir).unwrap();
+        for file in ["plugin.json", "server.mjs"] {
+            fs::copy(backup.join(file), dir.join(file)).unwrap();
+        }
+        ext.reload(None).unwrap();
+        assert!(ext.directory.snapshot().runtime(name).is_none());
+        toggle(&ext, name, true);
+        let next = ext.directory.snapshot().runtime(name).unwrap();
+        assert!(!seen.contains(&next.stamp));
+        assert_eq!(run(&ext)[0].spec["approval"], true);
+        assert!(ext.tools.set_policy(serde_json::from_value(json!({
+            "plugin":"probe","stamp":old.spec["sourceStamp"],"source":caller,"mode":"approve"
+        })).unwrap()).is_err());
+    }
+    ext.tools.shutdown();
+}
+
+#[test]
+fn remembered_grant_does_not_reach_automated_monitored_or_recorded_calls() {
     let (_home, registry) = fixture(json!({"instance":"shared"}));
     let chat = &run(&registry)[0];
     let matching = |entries: Vec<Entry>| {
@@ -1583,25 +1628,29 @@ fn remembered_chat_grant_does_not_reach_scheduled_macros_monitors_or_recordings(
         .iter()
         .find(|s| s["definition"] == chat.spec["definition"])
         .unwrap();
+    let interactive = test_source(&registry.tools, ToolSet::Interactive).id();
+    let automation = test_source(&registry.tools, ToolSet::Automation).id();
+    let recording = test_source(&registry.tools, ToolSet::Recording).id();
     assert!(
         spec["policyScopes"]
             .as_array()
             .unwrap()
-            .contains(&json!("chat"))
+            .contains(&json!(interactive))
     );
-    for restricted in [
-        json!({"group":"external","flow":{}}),
-        json!({"group":"external","macro":{"macroOnly":true}}),
-    ] {
-        let scopes = super::policy_scopes(&restricted);
-        assert_eq!(
-            scopes,
-            [super::Domain::Automation, super::Domain::Recording]
-        );
-    }
-    assert_eq!(spec["policies"]["chat"]["approval"], false);
-    assert_eq!(spec["policies"]["macro"]["approval"], true);
-    assert_eq!(spec["policies"]["recording"]["approval"], true);
+    let restricted = json!({"group":"external","audiences":["automation","recording"]});
+    let sources = super::policy_sources(&registry.directory.snapshot());
+    let scopes: Vec<_> = sources
+        .iter()
+        .filter(|source| sources.permits(source, Some(&restricted)))
+        .map(|source| source.domain)
+        .collect();
+    assert_eq!(
+        scopes,
+        [super::Domain::Automation, super::Domain::Recording]
+    );
+    assert_eq!(spec["policies"][&interactive]["approval"], false);
+    assert_eq!(spec["policies"][&automation]["approval"], true);
+    assert_eq!(spec["policies"][&recording]["approval"], true);
     assert_eq!(spec["policies"]["view"]["approval"], true);
     let scheduled = matching(registry.tools.macro_entries());
     let recording = matching(registry.tools.recording_entries());
@@ -1637,7 +1686,7 @@ fn remembered_chat_grant_does_not_reach_scheduled_macros_monitors_or_recordings(
             )
             .unwrap()
     };
-    policy("macro", "approve");
+    policy(automation.as_str(), "approve");
     let granted = matching(registry.tools.macro_entries());
     assert_eq!(granted.spec["approval"], false);
     assert_eq!(monitor().spec["approval"], false);
@@ -1645,7 +1694,7 @@ fn remembered_chat_grant_does_not_reach_scheduled_macros_monitors_or_recordings(
         matching(registry.tools.recording_entries()).spec["approval"],
         true
     );
-    policy("chat", "prompt");
+    policy(interactive.as_str(), "prompt");
     assert_eq!(call(&granted)["call"], 2);
     policy("global", "deny");
     assert!(run(&registry).is_empty());
@@ -1671,7 +1720,7 @@ fn remembered_chat_grant_does_not_reach_scheduled_macros_monitors_or_recordings(
 }
 
 #[test]
-fn queued_macro_ignores_chat_changes_but_cannot_reuse_a_revoked_and_restored_grant() {
+fn queued_job_ignores_other_sources_but_cannot_reuse_a_revoked_and_restored_grant() {
     let (_home, registry) = fixture(json!({"instance":"shared","concurrency":1}));
     let entries = run(&registry);
     let snapshot = registry.tools.snapshot();
@@ -1694,7 +1743,9 @@ fn queued_macro_ignores_chat_changes_but_cannot_reuse_a_revoked_and_restored_gra
             )
             .unwrap()
     };
-    change("macro", "approve");
+    let automation = test_source(&registry.tools, ToolSet::Automation).id();
+    let interactive = test_source(&registry.tools, ToolSet::Interactive).id();
+    change(automation.as_str(), "approve");
     let task = registry
         .tools
         .macro_entries()
@@ -1706,13 +1757,13 @@ fn queued_macro_ignores_chat_changes_but_cannot_reuse_a_revoked_and_restored_gra
     let (_, busy) = start(entries[0].clone(), json!({"hold":1}));
     until(|| data.join("entered-1").exists());
     let (_, waiting) = queued(task.clone());
-    change("chat", "approve");
+    change(interactive.as_str(), "approve");
     assert_eq!(
         waiting.recv_timeout(Duration::from_millis(100)),
         Err(RecvTimeoutError::Timeout)
     );
-    change("macro", "prompt");
-    change("macro", "approve");
+    change(automation.as_str(), "prompt");
+    change(automation.as_str(), "approve");
     assert_eq!(
         waiting.recv_timeout(LIMIT).unwrap().unwrap_err(),
         super::CHANGED
@@ -1881,7 +1932,7 @@ fn only_timeout_is_accepted_from_plugin_metadata_and_external_text_stays_private
         let mut meta = MetaObject::new();
         meta.0.insert("local.rmt/errorCode".into(), json!(code));
         result.meta = Some(meta);
-        let error = super::decode(result, true, "future_action", &Default::default()).unwrap_err();
+        let error = super::decode(result, true, false, &Default::default()).unwrap_err();
         assert_eq!(
             error.code(),
             if code == "timeout" {
@@ -1911,7 +1962,7 @@ fn error_effects_are_explicit_and_separate_from_permission_and_timeout_codes() {
         meta.0
             .insert("local.rmt/errorCode".into(), json!("timeout"));
         result.meta = Some(meta);
-        let error = super::decode(result, true, "write", &Default::default()).unwrap_err();
+        let error = super::decode(result, true, false, &Default::default()).unwrap_err();
         assert_eq!(error.code(), "timeout");
         assert_eq!(error.message(), super::EXTERNAL_FAILURE);
         assert!(matches!(error,CallError::Reported{effect:Some(effect),..} if effect == expected));
@@ -1932,7 +1983,7 @@ fn error_hints_only_select_an_exact_manifest_label_and_keep_the_host_code() {
         meta.0.insert("local.rmt/errorCode".into(), json!(code));
         meta.0.insert("local.rmt/errorHint".into(), json!(key));
         result.meta = Some(meta);
-        let error = super::decode(result, true, "action", &hints).unwrap_err();
+        let error = super::decode(result, true, false, &hints).unwrap_err();
         assert_eq!(
             error.code(),
             if code == "timeout" {

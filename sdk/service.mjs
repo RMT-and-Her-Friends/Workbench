@@ -22,7 +22,7 @@ function pick(object,keys){
 export function contractDigest(contract){
   const wire=pick(contract,['contractId','requires','initializer','resume','quiesce','events'])
   wire.operations=Object.fromEntries(Object.entries(contract.operations).map(([name,rule])=>[name,
-    pick(rule,['optional','params','result','requires','write','receipt','picker','approval','runAuthority','target','itemKind'])]))
+    pick(rule,['optional','params','result','requires','write','receipt','picker','approval','runAuthority'])]))
   return createHash('sha256').update(canonical(wire)).digest('hex')
 }
 function registration(handlers,hooks){
@@ -222,6 +222,7 @@ export async function serve(name,version,activate){
     const permissions=new Set(hello.permissions)
     const dispose=await activate({
       id:name,version,failure,signal:lifetime.signal,root:hello.root,windowSession:hello.window,
+      providerStamp:hello.providerStamp,
       taskSource:hello.taskSource,permissions:Object.freeze([...permissions]),
       onDispose(fn){
         if(typeof fn!=='function')throw TypeError('需要清理函数')

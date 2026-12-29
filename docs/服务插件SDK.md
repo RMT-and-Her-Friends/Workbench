@@ -226,9 +226,52 @@ async function generate(ctx, prompt, confirmSend, stopButton) {
 | `journal.write` | `ctx.log(level, message, {trace, scope, detail})` 写入日志，等级为 `error`、`warn`、`info` 或 `debug` |
 | `tools.catalog` | `await ctx.tools.snapshot()` 读取目录，`await ctx.tools.skill(command)` 只读取允许手动调用的技能正文，命令示例为 `/plugin:name`。需要 `services.skills.v1`，正文的使用和消息格式由调用方决定 |
 | `tools.remember` | 在支持保存授权的工具上提供 `await tool.remember()`，仅在用户确认后调用 |
-| `service.environment` | 配合 `services.environment.v1` 和 `runtimeService.environment` 名称数组，仅读取宿主允许且用户同意的变量。可能含密钥，禁止将值写入日志或事件 |
+| `service.inputs` | 配合 `services.inputs.v1` 和 `runtimeService.inputs` 声明所需的输入槽。仅本次安装的明确绑定生效 |
 
 `contract.operations` 以方法名为键，可覆盖 `requires`，标注 `write` 或配置 `timeout`，单位为毫秒。默认 30000，范围 100 至 1800000。`approval` 可声明宿主检查的决定、授权或导入，`picker` 可使用系统文件或图片选择器，`runAuthority` 指向负责核实运行归属的服务。具体字段见[清单校验](../src/plugins/service.rs)。
+
+### 识别当前安装
+
+`services.identity.v1` 在握手中给出当前安装的 `providerStamp`。Node.js 从 `ctx.providerStamp` 读取，Rust 从 `ServiceContext.provider_stamp` 读取。它由宿主在校验本次安装后给出，同一次安装跨重启稳定。服务若自行持久化执行信任，应声明这项能力，以安装指纹绑定该记录。指纹缺失或已变化时，仅保留数据和禁止项，重新取得用户确认后再启用自动操作。指纹本身不授予工具权限。
+
+### 为一次安装指定输入
+
+在 `requires.capabilities` 添加 `services.inputs.v1`。例如独立的天气服务可在 `runtimeService` 中声明 `"permissions": ["service.inputs"], "inputs": ["REGION", "TOKEN"]`。槽名须以大写英文字母开头，仅含大写英文字母、下划线和数字，每个不超过 48 字符，共 1 至 16 个，不得重复。未声明权限时省略 `inputs`。
+
+1. 核对插件来源、完整安装指纹和启用提示中的槽名。安装指纹是插件目录中该包的 `stamp`，可从工作台的 `tools.catalog` 结果取得。它包括安装位置、清单、文件内容与安装回执。请勿使用下载包的 SHA-256 或服务名称代替。
+2. 退出工作台。在启动工作台的进程中设置 `RMT_SERVICE_INPUT_<完整 stamp>_<槽名>`。例如在 PowerShell 将 `$stamp` 设为上述值，再执行 `Set-Item -LiteralPath "Env:RMT_SERVICE_INPUT_${stamp}_REGION" -Value "north"`，从同一进程启动工作台。敏感值请从私密来源注入，避免写入命令历史或项目文件。
+3. 该服务在启动时从 `RMT_INPUT_REGION` 取得 `north`。未绑定的 `RMT_INPUT_TOKEN` 不存在。脚本和原生服务走同一入口。宿主不会按槽名查找同名的系统变量，也不会在握手、目录或确认界面给出值。服务不得把秘密放进日志、事件、任务或回执。
+
+更换提供方、升级、回退或重新安装后，应核对新的 `stamp` 并按需重新指定输入。撤销时清除外部绑定，完全退出并重新启动工作台。停用可停止派发并回收服务，无法收回已交给进程的数据。同一系统用户启动的本机程序仍需用户信任。另行获准的项目构建阶段仅继承固定的系统、目录和编译工具链变量，服务输入不随构建授权传递。
+
+### 让宿主确认敏感操作
+
+在 `requires.capabilities` 添加 `services.approvals.v1`，将确认规则写入操作的 `approval` 对象。例如报表服务可以声明以下两项操作。
+
+```json
+{
+  "publish": {
+    "write": true,
+    "approval": {
+      "kind": "action", "field": "mode", "target": "reportId",
+      "choices": {"send": "发布到团队目录", "schedule": "每天自动发布"},
+      "skip": ["cancel"]
+    }
+  },
+  "loadReports": {
+    "write": true,
+    "approval": {
+      "kind": "import", "field": "items", "itemKind": "report",
+      "itemLabel": "报表", "notice": "导入后可向团队公开。"
+    }
+  }
+}
+```
+
+- `action` 按 `field` 指定的参数值精确查找 `choices`，只显示已核验的静态说明和 `target` 对应的目标标识。只有明确列入 `skip` 的非授权动作可直接处理。缺失或未知选择保留确认。选项和免确认值须互斥，合计最多 32 个。声明不合法时禁止启用。
+- 两步确认可以声明 `"onTicket": true`。对已列入 `choices` 的操作，未传 `ticket` 的第一次调用仅可返回预览，后续带票调用才经独立确认。服务须保证首步无副作用，将一次性票据绑定到原目标、动作、参数和数据版本，提交时再次核验。以 `{ticket, summary}` 返回预览，事件也可以携带 `review: {ticket, summary}`。需要核对的主要风险放在 `summary` 数组开头，宿主按顺序展示至多 40 条。页面提交的摘要不参与确认。
+- `import` 每次确认。宿主从 `field` 指定的数组按 `kind` 精确匹配 `itemKind`，显示数量、最多 12 个条目的 `name` 及静态说明。服务须检查真实导入范围。
+- 宿主保留原请求，审核窗口只能答复一次。确认并不赋予额外工具、数据或进程权限。未确认、超时或取消不派发敏感请求。
 
 ## 任务和生命周期
 
@@ -291,6 +334,8 @@ try {
 }
 ```
 
+工作台 1.0.0 起，工具长期授权区分调用包修订。多个服务可使用相同的用途分类，服务名和工具集别名不能代替调用包身份。需要读取来源设置的工作区请声明 `tools.callerPolicy.v1`，按[工具授权与迁移](工具授权与迁移.md)读取当前目录。
+
 可选的 `contract.policySources` 按授权域提供 `label`、`title`、`help` 等说明。工具集映射与授权仍由宿主检查。Rust 服务使用 `Registry::tools(alias)`、`monitored_tools(alias, node, monitor)` 和 `skill(command)`。
 
 每个工具有 `spec` 和 `invoke`。需要监控时，调用 `ctx.tools.entries(mode, {monitor: node})`。调用选项可包含 `trace`、`scope`、`selector` 和 `beforeClick(signal)`。宿主要求再次校验时，回调应返回最新校验字符串，校验失败则抛错。工具失败时查看异常的 `cause`，执行结果未知时勿自动重试写操作。工具只对当前服务连接和当前批次有效。
@@ -326,6 +371,6 @@ try {
 | 宿主代理 | 服务通过 `op` 和连接内唯一的 `rpc` 请求平台能力。宿主返回相同 `rpc` 与 `result` 或 `error`。`rpc` 和方法请求的 `id` 分开管理 |
 | 生命周期 | 处理 `runtime.background`、声明支持时的 `runtime.resume`、`runtime.hide`、`runtime.idle`、声明支持时的 `runtime.quiesce` 和 `runtime.owner` 请求。收到 `{"shutdown":true}` 或输入流关闭后释放资源并退出 |
 
-0.9.6 的新服务使用通用的 `skill` 请求。旧版已安装服务的 `expand` 请求与 `model.environment` 授权仅用于延续旧协议。新服务在清单显式列出需要的变量，宿主目前接受 `RMT_AI_BASE_URL`、`RMT_AI_MODEL` 和 `RMT_AI_API_KEY` 的非空子集。
+1.0.0 起，服务自行调用 `skill` 并处理正文。宿主不再接受 `expand` 请求。旧环境权限、`environment` 名称清单和字符串形式的 `approval` 已停用。旧安装保留文件和启用偏好，可在目录查看兼容性问题、升级或卸载。更新至新协议前无法启动。旧输入、旧授权不会转换成新绑定。若升级预演发现用户独立安装且启用的包不兼容，请先更新或停用该包。默认预装不会自动接管已选择的其他服务。
 
 Rust 服务可通过 Cargo 路径依赖 [rmt-service-sdk](../sdk/native/Cargo.toml)，无需编译工作台。调用 `connect_service(name, version)` 获取可选上下文字段。需要根目录的 v1 服务可直接使用 `connect(name)`。`listen_with_cancel(dispatch, cancel)` 将请求取消交给单独的回调，运行控制仍由 `dispatch` 按运行 ID 路由。也可以用 `listen_cancellable` 接收每个调用独立的 `Arc<AtomicBool>`。入队时传递标记，处理前和执行耗时操作时检查标记，已接受的长任务使用自己的停止控制。回调内不要阻塞读取线程等待宿主回复。

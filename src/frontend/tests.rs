@@ -67,12 +67,27 @@ fn archive(files: &std::collections::BTreeMap<String, Vec<u8>>) -> Vec<u8> {
     zip.finish().unwrap().into_inner()
 }
 
-#[cfg(feature = "native-services")]
 #[test]
-fn default_zip_is_repairable_offline_and_checks_every_asset() {
+fn only_staged_default_zip_is_repairable_offline_and_checks_every_asset() {
     let f = Fixture::new();
     let expected: std::collections::BTreeMap<String, String> =
         serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/workbench.json"))).unwrap();
+    if expected.is_empty() {
+        assert_eq!(DEFAULT_VERSION, "0.0.0");
+        let candidate = archive(&std::collections::BTreeMap::from([
+            ("plugin.json".into(), serde_json::to_vec(&json!({
+                "$schema":"https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+                "name":"rmt-workbench-ui","version":"1.0.0","extensions":{"local.rmt.workbench":{
+                    "workbench":{"api":UI_API,"entry":"index.html","modules":["main.js"]}
+                }}
+            })).unwrap()),
+            ("index.html".into(), b"<script type=module src='./main.js'></script>".to_vec()),
+            ("main.js".into(), b"export const ok=true".to_vec()),
+        ]));
+        assert!(verify_default(&candidate).is_err());
+        assert!(preview(&State::default(), &candidate, Err("missing key")).is_err());
+        return;
+    }
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("packs/workbench");
     let mut files = expected
         .into_keys()

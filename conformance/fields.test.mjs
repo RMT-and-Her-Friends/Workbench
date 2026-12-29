@@ -116,9 +116,9 @@ test('conditional defaults and validation follow the selected enum even when omi
 })
 
 test('screen mouse starts without branch defaults and validates action switches without losing values',()=>{
-  const manifest=JSON.parse(readFileSync(new URL('../packs/input/macro.json',import.meta.url),'utf8'))
+  const manifest=JSON.parse(readFileSync(new URL('../packs/input/workbench.json',import.meta.url),'utf8'))
   const integer={type:'integer'}
-  const mouse={group:'input',macro:manifest.tools['input/screen_mouse'],parameters:{
+  const mouse={group:'input',macro:manifest.toolMetadata['local.rmt.actions.v1']['input/screen_mouse'],parameters:{
     required:['action','x','y'],properties:{
       action:{type:'string',enum:['click','move','drag','scroll']},x:integer,y:integer,
       button:{type:'string',default:'left'},duration_ms:{...integer,default:0},

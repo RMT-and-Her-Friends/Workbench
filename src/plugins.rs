@@ -8,6 +8,7 @@ pub(crate) mod service;
 pub(crate) use directory::{Directory, Publication, Publisher};
 mod skill;
 pub(crate) mod stdio;
+mod tool_metadata;
 
 pub(crate) use rmt_workbench::platform::host_info;
 use rmt_workbench::platform::{Assessment, Environment, Node};
@@ -141,13 +142,12 @@ pub struct Plugin {
     pub enabled: bool,
     pub bundled: bool,
     managed: bool,
-    pub launches: Vec<(String, Launch)>,
+    pub(crate) launches: Vec<(String, Launch)>,
     pub skills: Vec<Arc<Skill>>,
     pub(crate) error_hints: Arc<BTreeMap<String, String>>,
-    macro_tools: Map<String, Value>,
+    contributions: Map<String, Value>,
     editors: Value,
     views: Value,
-    flows: Map<String, Value>,
     pub(crate) root: PathBuf,
     display_name: String,
     description: String,
@@ -438,13 +438,18 @@ impl Plugin {
         let mut stamp = Sha256::new();
         stamp.update(root.to_str().ok_or(UNSAFE)?.as_bytes());
         stamp.update(Sha256::digest(&raw));
-        let managed = install::revision(&root, &name, bundled, &mut stamp)?;
+        let receipt = install::revision(&root, &name, bundled, &mut stamp)?;
+        let managed = receipt.is_some();
+        let mut storage_migration = None;
         // A script or bundled dependency can change without any edits to
         // plugin.json or mcp.json. Do not revive trust on the old manifest.
         let integrity = if !bundled {
             match install::contents(&root) {
                 Ok(content) => {
                     stamp.update(content.as_bytes());
+                    storage_migration = receipt
+                        .as_ref()
+                        .and_then(|r| r.storage_migration(&root, &content));
                     None
                 }
                 Err(e) => Some(format!("无法核对插件目录内容，已停用。{e}")),
@@ -463,7 +468,7 @@ impl Plugin {
             if bundled {
                 return Err("运行时服务必须作为独立插件安装。".into());
             }
-            let program = root.join(service::validate(spec)?);
+            let program = root.join(service::entry(spec)?);
             check_path(&program)?;
             if !program.is_file() {
                 return Err("服务入口缺失".into());
@@ -471,11 +476,22 @@ impl Plugin {
         }
         let requires = settings.get("requires");
         let mut assessment = Environment::default().assess(requires.unwrap_or(&json!({})));
-        assessment.problem = integrity.or(assessment.problem);
+        assessment.problem = integrity.or(assessment.problem).or_else(|| {
+            runtime
+                .as_ref()
+                .and_then(|spec| service::policy(spec).err())
+        });
         let mut frontend =
             frontend::read_module(&root, settings, bundled, &mut stamp, expected.is_some())?;
         if let Some(module) = &mut frontend {
             module["platform"] = json!(assessment.platform);
+            if let Some(rules) = storage_migration
+                && module["manifest"]["permissions"]
+                    .as_array()
+                    .is_some_and(|p| p.iter().any(|v| v == "storage"))
+            {
+                module["storageMigration"] = rules;
+            }
         }
         let mut launches = vec![];
         if config.exists() {
@@ -506,26 +522,7 @@ impl Plugin {
             }
         }
         service_policies(settings, &mut launches, &mut warnings);
-        let macro_tools = settings
-            .get("tools")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let flows = settings
-            .get("flows")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        if settings.get("flows").is_some_and(|v| !v.is_object()) {
-            warnings.push("flows 必须按 服务名/工具名 声明。".into());
-        }
-        for id in flows.keys() {
-            if !id.split_once('/').is_some_and(|(service, tool)| {
-                !tool.is_empty() && launches.iter().any(|(name, _)| name == service)
-            }) {
-                warnings.push(format!("流程「{id}」未引用有效的服务和工具。"));
-            }
-        }
+        let contributions = tool_metadata::read(settings)?;
         let mut skills = vec![];
         let dir = root.join("skills");
         if dir.exists() {
@@ -572,7 +569,7 @@ impl Plugin {
             warnings,
             launches,
             skills,
-            macro_tools,
+            contributions,
             editors: settings
                 .get("editors")
                 .filter(|v| v.is_object())
@@ -583,7 +580,6 @@ impl Plugin {
                 .filter(|v| v.is_object())
                 .cloned()
                 .unwrap_or(Value::Null),
-            flows,
         })
     }
     fn for_server(metadata: &Map<String, Value>, server: &str) -> Map<String, Value> {
@@ -595,13 +591,8 @@ impl Plugin {
             })
             .collect()
     }
-    pub fn flows_for(&self, server: &str) -> Map<String, Value> {
-        Self::for_server(&self.flows, server)
-    }
-    pub fn macro_tools_for(&self, server: &str) -> Map<String, Value> {
-        let mut tools = Self::for_server(&self.macro_tools, server);
-        tools.retain(|_, hint| hint["macro"] == true);
-        tools
+    pub fn contributions_for(&self, server: &str) -> Map<String, Value> {
+        Self::for_server(&self.contributions, server)
     }
     pub(crate) fn server_id(&self, server: &str) -> String {
         if self.bundled || server == self.name {
@@ -645,10 +636,10 @@ impl Plugin {
             || tool.encode_utf16().count() > 256
             || [server, raw].iter().any(|v| v.is_empty() || v.trim() != *v)
             || !self.launches.iter().any(|(id, _)| id == server)
-            || !rmt_tool_contract::catalog::manual_action(
-                self.flows.contains_key(tool),
-                self.macro_tools.get(tool),
-            )
+            || self
+                .contributions
+                .get(tool)
+                .is_some_and(|item| !rmt_tool_contract::catalog::Audience::View.permitted(item))
         {
             return None;
         }
@@ -1085,11 +1076,8 @@ mod tests {
         assert!(plugin.view_tool("Start_1", 0).is_none());
         plugin.assessment.problem = None;
         plugin
-            .macro_tools
-            .insert("probe/read".into(), json!({"macro":true,"macroOnly":true}));
-        assert!(plugin.view_tool("Start_1", 0).is_none());
-        plugin.macro_tools.clear();
-        plugin.flows.insert("probe/read".into(), json!({}));
+            .contributions
+            .insert("probe/read".into(), json!({"audiences":["automation"]}));
         assert!(plugin.view_tool("Start_1", 0).is_none());
     }
 

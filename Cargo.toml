@@ -1,14 +1,11 @@
 [workspace]
-# Rust build targets only. Standalone plugins in packs/ need no workspace entry.
-members = [
-    "crates/protocol", "crates/service-contract", "crates/runtime", "crates/tool-contract", "crates/tool-executor",
-    "sdk/native", "packs/ai-service", "packs/macro-service",
-    "packs/basic", "packs/browser-view", "packs/conversation", "packs/data",
-    "packs/desktop", "packs/files", "packs/http", "packs/image", "packs/input",
-    "packs/interaction", "packs/legacy-import", "packs/local-path", "packs/ocr",
-    "packs/ocr-core", "packs/reader", "packs/server", "packs/spreadsheet",
-    "packs/terminal", "packs/uia", "packs/value", "packs/vision",
-    "packs/vision-source", "packs/window",
+# Collect the Rust crates actually present in this checkout. The product
+# distribution selects plugins separately and must check its own inventory.
+members = ["crates/*", "packs/*"]
+exclude = [
+    "packs/browser", "packs/build-test", "packs/chat", "packs/examples",
+    "packs/island", "packs/macro", "packs/plugin-studio", "packs/task-center",
+    "packs/workbench",
 ]
 resolver = "3"
 
@@ -18,15 +15,13 @@ license = "MPL-2.0"
 [workspace.dependencies]
 rmt-protocol = { path = "crates/protocol" }
 rmt-runtime = { path = "crates/runtime" }
-rmt-service-sdk = { path = "sdk/native" }
 rmt-service-contract = { path = "crates/service-contract" }
 rmt-tool-contract = { path = "crates/tool-contract" }
-rmt-tool-executor = { path = "crates/tool-executor" }
 rmcp = { version = "3.17.0", default-features = false }
 
 [package]
 name = "rmt-workbench"
-version = "0.10.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.92"
 license.workspace = true
@@ -34,7 +29,6 @@ publish = false
 default-run = "rmt-workbench"
 
 [build-dependencies]
-sha2 = "0.11"
 serde_json = "1"
 
 [dependencies]
@@ -85,12 +79,8 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["NSS
 
 [dev-dependencies]
 syn = { version = "2", features = ["full", "visit"] }
-rmt-macro-service = { path = "packs/macro-service" }
-rmt-tool-executor.workspace = true
 
 [features]
-default = ["native-services"]
-native-services = []
 sandbox-e2e = []
 distribution-test = ["windows/Win32_System_StationsAndDesktops"]
 architecture-e2e = ["distribution-test"]

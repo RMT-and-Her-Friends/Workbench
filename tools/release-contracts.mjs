@@ -31,7 +31,7 @@ function shape(value){
   return out
 }
 function operation(rule){
-  const result=pick(rule,['approval','target','itemKind','runAuthority','picker','timeout','receipt','cancel','effect'])
+  const result=pick(rule,['approval','runAuthority','picker','timeout','receipt','cancel','effect'])
   if(rule.optional)result.optional=true
   for(const field of ['params','result'])if(rule[field])result[field]=shape(rule[field])
   if(rule.write)result.write=true
@@ -67,17 +67,19 @@ export function publicContract(extension={},platform={}){
   if(r.api&&!contract.contractId)coverage.push('清单只列出可验证的方法规则，实际注册集合未核对')
   if(r.api&&!contract.events)coverage.push('未提供完整事件结构')
   if(f.provides)coverage.push('界面服务没有机器可读的方法表')
-  if(extension.services||platform.tools||extension.views||extension.tools)coverage.push('MCP 运行时发现和工具结构待核对')
+  if(extension.services||platform.tools||extension.views||extension.tools||extension.toolMetadata)coverage.push('MCP 运行时发现和工具结构待核对')
   return ordered({
     schema:1,api:platform.api??api,capabilities:set(platform.capabilities),
     provides:{...f.provides,...r.provides},runtimeProvides:r.provides??{},
     requiresServices:f.requiresServices??{},uses:f.uses??{},
     requiredOperations:scopes(f.requiredOperations),initializesServices:f.initializesServices??{},
     dependencies,permissions:{frontend:set(f.permissions),service:set(r.permissions),environment:set(r.environment),
+      ...(r.inputs?{inputs:set(r.inputs)}:{}),
       grants:scopes(f.servicePermissions),authorization:set(contract.requires),toolSets:toolGrants(contract.toolSets),shortcuts:!!contract.shortcuts},
     methods:operations,events:sortedMap(contract.events,shape),
     commands:set(f.commands?.map(v=>v.id)),calls:set(f.calls),listens:set(f.listens),
-    tools:set(platform.tools??Object.keys(extension.tools??{})),
+    tools:set(platform.tools??[...Object.keys(extension.tools??{}),...Object.values(extension.toolMetadata??{}).flatMap(Object.keys)]),
+    ...(extension.toolAudiences?{toolAudiences:scopes(extension.toolAudiences)}:{}),
     lifecycle,
     ...(contract.contractId?{registrationDigest:contractDigest(contract)}:{}),
     coverage
@@ -88,11 +90,6 @@ function hostContract(json){
   const host=json('src/platform/host.json')
   if(!host)return
   const capabilities=scopes(host.capabilities)
-  for(const file of Object.values(json('packs/host-inputs.json')?.capabilities??{})){
-    const legacy=json(file)
-    if(!legacy)throw Error('缺少声明的兼容能力 '+file)
-    for(const [os,ids] of Object.entries(legacy))capabilities[os]=set([...(capabilities[os]??[]),...ids])
-  }
   const doc=publicContract({},{api:host.api,capabilities:capabilities.all})
   doc.platformCapabilities=capabilities
   if(host.desktop)doc.desktop=scopes(host.desktop)
@@ -122,8 +119,8 @@ export function snapshots(inventory=sourceInventory(),read=source){
       continue
     }
     const pack=bundled.get(name)
-    const hints=json('packs/'+name.replace(/^rmt-/,'')+'/macro.json')
-    const doc=publicContract(hints,{tools:Object.keys(pack?.tools??hints?.tools??{})})
+    const settings=json('packs/'+name.replace(/^rmt-/,'')+'/workbench.json')
+    const doc=publicContract(settings,pack?{tools:Object.keys(pack.tools??{})}:{})
     if(pack?.platform)doc.distributionTarget={os:pack.platform}
     out.set(name,doc)
   }

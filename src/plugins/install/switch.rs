@@ -15,7 +15,7 @@ pub(super) struct Area {
 }
 
 #[derive(serde::Serialize, Deserialize)]
-pub(super) struct Receipt {
+pub(in crate::plugins) struct Receipt {
     #[serde(default)]
     pub source: String,
     #[serde(default)]
@@ -32,16 +32,16 @@ fn state_dir(base: &Path, bundled: bool) -> PathBuf {
     base.join(if bundled { HOST_STATE } else { USER_STATE })
 }
 
-// A new installation of identical manifests must not restore previous tool
-// approvals. Manual packages retain their original stamps until first managed.
+// A managed publication has a fresh receipt. A manual copy uses the last
+// workbench removal of this name as its installation boundary.
 pub(in crate::plugins) fn revision(
     root: &Path,
     name: &str,
     bundled: bool,
     stamp: &mut Sha256,
-) -> Result<bool, String> {
+) -> Result<Option<Receipt>, String> {
     let Some(base) = root.parent().and_then(Path::parent) else {
-        return Ok(false);
+        return Ok(None);
     };
     let state = state_dir(base, bundled);
     let pending = state.join("pending");
@@ -54,7 +54,19 @@ pub(in crate::plugins) fn revision(
     }
     let receipt = state.join(format!("{name}.json"));
     if !exists(&receipt)? {
-        return Ok(false);
+        let removal = state.join(format!("{name}.removed"));
+        if !bundled && exists(&removal)? {
+            let raw = read(&removal)?;
+            // Before installation generations, "1" only suppressed reseeding.
+            if raw != b"1" {
+                if !std::str::from_utf8(&raw).is_ok_and(hash) {
+                    return Err(CORRUPT.into());
+                }
+                stamp.update(b"manual-after-removal/");
+                stamp.update(raw);
+            }
+        }
+        return Ok(None);
     }
     let raw = read(&receipt)?;
     let parsed: Receipt = serde_json::from_slice(&raw).map_err(|_| CORRUPT)?;
@@ -62,7 +74,7 @@ pub(in crate::plugins) fn revision(
         return Err(CORRUPT.into());
     }
     stamp.update(Sha256::digest(&raw));
-    Ok(true)
+    Ok(Some(parsed))
 }
 
 impl Area {

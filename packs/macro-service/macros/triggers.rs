@@ -1741,9 +1741,9 @@ mod tests {
         let dir = std::env::temp_dir().join(storage::unique());
         std::fs::create_dir(&dir).unwrap();
         let root = dunce::canonicalize(&dir).unwrap();
-        let registry = Arc::new(Registry);
+        let registry = Arc::new(Registry::open(&root));
         let stops = Stops::default();
-        let mut manager = super::super::Manager::new(stops.clone());
+        let mut manager = super::super::Manager::new(stops.clone(), "a".repeat(64));
         manager
             .triggers
             .watches

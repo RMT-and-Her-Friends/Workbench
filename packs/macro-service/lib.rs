@@ -36,6 +36,7 @@ crate::native::service_methods! {
         ExportAction => "exportAction",
         ExportPackage => "exportPackage",
         Instances => "instances",
+        Catalog => "catalog",
         PrepareImages => "prepareImages",
         WriteStatus => "writeStatus",
     }
@@ -53,17 +54,20 @@ pub fn serve() -> Result<(), String> {
         service_error_code,
     );
     let methods = [Extra::METHODS, macros::Operation::METHODS].concat();
-    let root = native::connect_registered(
+    let context = native::connect_registered(
         "macro",
         1,
         include_str!("plugin.json"),
         &methods,
         &["resume", "quiesce"],
-    )?
-    .root
-    .ok_or("未提供数据目录")?;
+    )?;
+    let root = context.root.ok_or("未提供数据目录")?;
+    let stamp = context
+        .provider_stamp
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("无法核对服务安装指纹，请更新工作台。")?;
     let proxy = Proxy;
-    let registry = Arc::new(mcp::Registry);
+    let registry = Arc::new(mcp::Registry::open(&root));
     let (tx, rx) = std::sync::mpsc::sync_channel(rmt_protocol::HOST_QUEUE);
     let stops = macros::Stops::default();
     stops.begin_page("runtime");
@@ -84,7 +88,7 @@ pub fn serve() -> Result<(), String> {
             native::emit(r);
         }
     });
-    let mut macros = macros::Manager::new(stops.clone());
+    let mut macros = macros::Manager::new(stops.clone(), stamp);
     macros.reload("runtime");
     let mut importer: Option<JoinHandle<()>> = None;
     while let Some(message) = macros.receive(&rx, &registry, |name, data| {
@@ -105,6 +109,7 @@ pub fn serve() -> Result<(), String> {
         let params = &request.params;
         let result = if let Some(op) = Extra::parse(&request.method) {
             match op {
+                Extra::Catalog => registry.catalog(),
                 Extra::Instances => {
                     tasks::instances(&request);
                     continue;

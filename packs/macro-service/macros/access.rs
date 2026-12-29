@@ -1,4 +1,4 @@
-//! Trust belongs to the local copy of a macro. Imported programs never supply
+//! Trust belongs to this installation and the local copy of a macro. Imported programs never supply
 //! their own trust. One review covers the listed dependencies and triggers.
 mod plan;
 #[cfg(test)]
@@ -32,65 +32,93 @@ struct Row {
     content: String,
     generation: String,
     blocked: bool,
-    // An explicit source decision takes precedence over legacy fields.
-    #[serde(default)]
-    trusted: Option<bool>,
-    #[serde(default, skip_serializing)]
-    revoked: bool,
-    #[serde(default, skip_serializing)]
-    auto_revoked: bool,
-    #[serde(default, skip_serializing)]
-    manual: Option<Scope>,
-    #[serde(default, skip_serializing)]
-    automatic: Option<Scope>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    inherited: Option<Inherited>,
+    trusted: bool,
 }
 
-#[derive(Serialize, Deserialize, Default, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-struct Inherited {
-    manual: Option<Scope>,
-    automatic: Option<Scope>,
-    #[serde(default)]
-    local_manual: bool,
-    pending: bool,
-}
 impl Row {
     fn trusted(&self) -> bool {
-        !self.blocked
-            && self
-                .trusted
-                .unwrap_or_else(|| self.source == "自建" && !self.revoked && !self.auto_revoked)
-    }
-    fn inherit(&mut self) {
-        if self.trusted.is_some() || self.blocked || self.revoked {
-            return;
-        }
-        // A revoked schedule must not suppress legitimate manual use or
-        // silently become enabled again via the new source-based default.
-        let local = self.source == "自建";
-        if local && !self.auto_revoked && self.manual.is_none() && self.automatic.is_none() {
-            return;
-        }
-        let manual = self.manual.take();
-        let automatic = self.automatic.take().filter(|_| !self.auto_revoked);
-        if local || manual.is_some() || automatic.is_some() {
-            self.inherited = Some(Inherited {
-                pending: manual.is_some() || automatic.is_some(),
-                local_manual: local && manual.is_none(),
-                manual,
-                automatic,
-            });
-            self.trusted = Some(false);
-        }
+        !self.blocked && self.trusted
     }
     fn reset(&mut self) {
-        self.inherited = None;
         self.generation = storage::unique();
-        self.trusted = Some(false);
+        self.trusted = false;
     }
 }
+
+type Rows = BTreeMap<String, Row>;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Document<S, R> {
+    version: u8,
+    provider_stamp: S,
+    rows: R,
+}
+
+// A previous release stored either scoped exceptions or source-based trust.
+// Neither identifies the service installation. Preserve the original bytes
+// and import only provenance, content and explicit prohibitions.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Legacy {
+    source: String,
+    content: String,
+    generation: String,
+    blocked: bool,
+    #[serde(rename = "trusted")]
+    _trusted: Option<bool>,
+    #[serde(rename = "revoked")]
+    _revoked: Option<bool>,
+    #[serde(rename = "auto_revoked")]
+    _auto_revoked: Option<bool>,
+    #[serde(rename = "manual")]
+    _manual: Option<Scope>,
+    #[serde(rename = "automatic")]
+    _automatic: Option<Scope>,
+    #[serde(rename = "inherited")]
+    _inherited: Option<serde_json::Map<String, Value>>,
+}
+
+fn load(root: &Path, stamp: &str, bytes: &[u8]) -> Result<Rows, String> {
+    let mut rows = if let Ok(doc) = serde_json::from_slice::<Document<String, Rows>>(bytes) {
+        if doc.version != 1
+            || doc.provider_stamp.len() != 64
+            || !doc.provider_stamp.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(INVALID.into());
+        }
+        if doc.provider_stamp == stamp {
+            return Ok(doc.rows);
+        }
+        doc.rows
+    } else {
+        let old: BTreeMap<String, Legacy> = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
+        old.into_iter()
+            .map(|(id, row)| {
+                (
+                    id,
+                    Row {
+                        source: row.source,
+                        content: row.content,
+                        generation: row.generation,
+                        blocked: row.blocked,
+                        trusted: false,
+                    },
+                )
+            })
+            .collect()
+    };
+    let backup = format!(
+        "macros/access.before-{}.json",
+        crate::plugins::digest(bytes)
+    );
+    crate::upgrade::preserve(&root.join(backup), bytes, "宏授权")?;
+    for row in rows.values_mut() {
+        row.reset();
+    }
+    Ok(rows)
+}
+
 struct Review {
     at: Instant,
     binding: String,
@@ -98,7 +126,8 @@ struct Review {
 
 #[derive(Default)]
 pub(super) struct Ledger {
-    rows: BTreeMap<String, Row>,
+    stamp: String,
+    rows: Rows,
     saved: Option<String>,
     valid: bool,
     reviews: HashMap<String, Review>,
@@ -141,34 +170,24 @@ impl Permit {
     }
 }
 impl Ledger {
-    #[cfg(test)]
-    fn reconcile(
-        &mut self,
-        root: &Path,
-        lib: &Value,
-        method: &str,
-        params: &Value,
-        previous: Option<&Value>,
-    ) -> Result<(), String> {
-        self.reconcile_with_tools(root, lib, method, params, previous, &[])
+    pub(super) fn for_provider(stamp: String) -> Self {
+        Self {
+            stamp,
+            ..Default::default()
+        }
     }
-    pub(super) fn reconcile_with_tools(
+
+    pub(super) fn reconcile(
         &mut self,
         root: &Path,
         lib: &Value,
         method: &str,
         params: &Value,
         previous: Option<&Value>,
-        entries: &[Entry],
     ) -> Result<(), String> {
         let result = self
             .sync(root, lib, method, params, previous)
-            .and_then(|_| {
-                if method == "macro.open" {
-                    self.pin_contracts(lib, entries);
-                }
-                self.save(root)
-            });
+            .and_then(|_| self.save(root));
         if result.is_err() {
             self.valid = false;
         }
@@ -188,7 +207,12 @@ impl Ledger {
         let checked = self.check(root);
         self.valid = false;
         checked?;
-        let bytes = serde_json::to_vec(&self.rows).map_err(|_| INVALID)?;
+        let bytes = serde_json::to_vec(&Document {
+            version: 1,
+            provider_stamp: self.stamp.as_str(),
+            rows: &self.rows,
+        })
+        .map_err(|_| INVALID)?;
         let stamp = crate::plugins::digest(&bytes);
         if self.saved.as_ref() != Some(&stamp) && !(self.saved.is_none() && self.rows.is_empty()) {
             if bytes.len() > 16 * 1024 * 1024 {
@@ -213,20 +237,14 @@ impl Ledger {
         let open = method == "macro.open";
         if open || !self.valid {
             self.valid = false;
+            if self.stamp.len() != 64 || !self.stamp.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(INVALID.into());
+            }
             let bytes = read(root)?;
             self.rows = match &bytes {
-                Some(b) => serde_json::from_slice(b).map_err(|_| INVALID)?,
+                Some(b) => load(root, &self.stamp, b)?,
                 None => BTreeMap::new(),
             };
-            if let Some(original) = &bytes
-                && self.rows.values().any(|row| row.trusted.is_none())
-            {
-                crate::upgrade::preserve(
-                    &root.join("macros/access.pre-trust.json"),
-                    original,
-                    "宏授权",
-                )?;
-            }
             self.saved = bytes.as_deref().map(crate::plugins::digest);
             self.valid = true;
             self.reset_reviews();
@@ -266,59 +284,17 @@ impl Ledger {
                 .into();
                 // importPackage runs only after the host confirms the exact
                 // request. Package validation requires fresh IDs and disabled triggers.
-                row.trusted = Some(
-                    local
+                row.trusted = !row.blocked
+                    && (local
                         || (method == "macro.importPackage"
                             && before.is_none()
-                            && previous.is_some()),
-                );
+                            && previous.is_some()));
             }
-            row.inherit();
             row.content = content;
-            row.trusted = Some(row.trusted());
             rows.insert(id.into(), row);
         }
         self.rows = rows;
         Ok(())
-    }
-
-    // Verify the old plugin-specific grant before carrying it across a
-    // compatible replacement. Offline tools keep their original scope.
-    pub(super) fn pending(&self) -> bool {
-        self.rows
-            .values()
-            .any(|r| r.inherited.as_ref().is_some_and(|g| g.pending))
-    }
-
-    fn pin_contracts(&mut self, lib: &Value, entries: &[Entry]) -> bool {
-        let mut changed = false;
-        for (id, item) in macros(lib) {
-            if !self.rows[id].inherited.as_ref().is_some_and(|g| g.pending) {
-                continue;
-            }
-            let mut grant = self.rows[id].inherited.clone().unwrap();
-            grant.pending = false;
-            for (auto, scope) in [(false, &mut grant.manual), (true, &mut grant.automatic)] {
-                let Some(scope) = scope else { continue };
-                if auto && !enabled(&item["triggers"]) {
-                    continue;
-                }
-                let Ok(p) = self.plan(lib, id, entries, auto.then_some(&item["triggers"])) else {
-                    grant.pending = true;
-                    continue;
-                };
-                if p.scope.is_subset(scope) {
-                    *scope = p.compatible_scope();
-                } else if !p.compatible_scope().is_subset(scope) {
-                    grant.pending = true;
-                }
-            }
-            if self.rows[id].inherited.as_ref() != Some(&grant) {
-                self.rows.get_mut(id).unwrap().inherited = Some(grant);
-                changed = true;
-            }
-        }
-        changed
     }
 
     fn issue(&mut self, binding: String, plan: &Plan) -> Result<Value, String> {
@@ -334,7 +310,10 @@ impl Ledger {
                 at: Instant::now(),
             },
         );
-        Ok(json!({"ticket":ticket,"summary":plan.summary}))
+        // Keep trust and automatic execution warnings ahead of details when
+        // the native confirmation window has to bound its display.
+        let summary: Vec<_> = plan.warnings.iter().chain(&plan.summary).collect();
+        Ok(json!({"ticket":ticket,"summary":summary}))
     }
     fn consume(&mut self, ticket: &Value, binding: &str) -> Result<(), String> {
         let r = self
@@ -352,8 +331,7 @@ impl Ledger {
             if row.blocked {
                 return Err(STALE.into());
             }
-            row.inherited = None;
-            row.trusted = Some(true);
+            row.trusted = true;
         }
         self.reset_reviews();
         self.save(root)
@@ -476,7 +454,6 @@ impl Manager {
                 let row = self.access.rows.get(id).ok_or(CONFLICT)?;
                 let auto = enabled(&item["triggers"]);
                 let plan = self.access.plan(lib, id, &entries, None);
-                let inherited = plan.as_ref().is_ok_and(|p| p.inherited);
                 let automatic =
                     auto.then(|| self.access.plan(lib, id, &entries, Some(&item["triggers"])));
                 let needs_trust = plan.as_ref().is_ok_and(|p| p.needs_review)
@@ -486,19 +463,11 @@ impl Manager {
                 let problem = plan.err().or_else(|| automatic.and_then(Result::err));
                 rows.push(
                     json!({"id":id,"name":item["name"],"source":row.source,"blocked":row.blocked,
-                    "trusted":row.trusted() || inherited,"inherited":inherited,"needsTrust":needs_trust,"enabled":auto,"problem":problem}),
+                    "trusted":row.trusted(),"needsTrust":needs_trust,"enabled":auto,"problem":problem}),
                 )
             }
             data["rows"] = json!(rows);
-        } else if method == "macro.refreshPermissions" {
-            if self.access.pin_contracts(lib, &entries)
-                && let Err(error) = self.access.save(root)
-            {
-                self.schedule(&entries, triggers::bindings(lib)?);
-                return Err(error);
-            }
-            data["pendingMigration"] = json!(self.access.pending());
-        } else {
+        } else if method != "macro.refreshPermissions" {
             let id = key(&params["macroId"])?;
             if !self.access.rows.contains_key(id) {
                 return Err(CONFLICT.into());
@@ -507,7 +476,7 @@ impl Manager {
             match op {
                 "trust" => {
                     let p = self.access.plan(lib, id, &entries, None)?;
-                    if !p.needs_review && !p.inherited {
+                    if !p.needs_review {
                         return Err(STALE.into());
                     }
                     let binding = p.binding(rev, id, op);

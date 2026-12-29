@@ -1,11 +1,11 @@
 // Package the same release executables for the workbench and standalone clients.
 import {execFileSync} from 'node:child_process'
-import {copyFileSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs'
+import {mkdirSync,readFileSync,writeFileSync} from 'node:fs'
 import path from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {checkRelease} from './check-release-versions.mjs'
 import {stageOptional} from './stage-optional.mjs'
-import {stagePlugins,directory,destination} from './stage-plugins.mjs'
+import {stagePlugins,copyUIArchives,directory,destination} from './stage-plugins.mjs'
 import {noticesFor} from './third-party-notices.mjs'
 import {machine} from './windows-runtime.mjs'
 
@@ -17,7 +17,7 @@ if(debug&&!process.argv.includes('--test')&&!process.argv.some(a=>/^--out=[a-z0-
   throw Error('Use --out=<new-folder> for a local debug build')
 if(!debug&&!process.argv.includes('--test'))checkRelease({bundle:!optional})
 const profile=debug?'debug':'release'
-const {output,host,packs,extensions} = optional ? stageOptional(profile) : stagePlugins(profile)
+const {output,host,packs,extensions,inventory} = optional ? stageOptional(profile) : stagePlugins(profile)
 // Local candidate builds never replace the versioned distribution archive.
 const candidate = process.argv.includes('--candidate')
 const folder=process.argv.find(a=>a.startsWith('--out='))?.slice(6)
@@ -68,10 +68,8 @@ if (optional) {
   for (const pack of packs) bundle(pack,plugins,['-C',pack.dir,...pack.files,pack.notices])
   process.exit(0)
 }
-// The separately distributed workbench uses the exact same bytes as the default.
-const shell=JSON.parse(readFileSync(path.join(cwd,'packs/workbench/plugin.json'),'utf8'))
-copyFileSync(path.join(output,'plugins',shell.name+'.zip'),
-  destination(plugins,shell.name+'-'+shell.version+'-windows-'+arch+'.zip'))
+copyUIArchives(output,inventory,plugins,arch)
+const services=Object.keys(inventory).filter(name=>inventory[name].service)
 const test=process.argv.includes('--test')
 const local=process.argv.includes('--local')
 for(const name of [host.exe,'rmt-updater.exe']){
@@ -86,14 +84,15 @@ writeFileSync(marker,JSON.stringify({version:host.version,arch,test,draft:proces
 // Older updaters accept only the original paths. Keep the combined notices
 // in the existing packs README, without changing the source document.
 const docs=directory(output,'distribution-docs')
-const combined=projectLicense+notices([host.name,...packs.map(p=>p.name)])
+const combined=projectLicense+notices([host.name,...packs.map(p=>p.name),...services])
 writeFileSync(destination(directory(docs,'packs'),'README.md'),
   readFileSync(path.join(cwd,'packs/README.md'),'utf8')+'\n\n'+combined)
 // Keep the service guide inside a documentation path older updaters accept.
 const guide=readFileSync(path.join(cwd,'docs/插件开发.md'),'utf8')
   .replaceAll('(服务插件SDK.md#','(#').replaceAll('(服务插件SDK.md)','(#服务插件-sdk)')
 writeFileSync(destination(directory(docs,'docs'),'插件开发.md'),
-  guide+'\n\n'+readFileSync(path.join(cwd,'docs/服务插件SDK.md'),'utf8'))
+  [guide,...['服务插件SDK','工具授权与迁移'].map(name=>readFileSync(path.join(cwd,'docs',name+'.md'),'utf8'))]
+    .join('\n\n').replaceAll('(工具授权与迁移.md)','(#工具授权与迁移)'))
 const entries = ['README.md','-C',docs,'packs/README.md','docs/插件开发.md','-C',cwd,'docs/工作台架构.md','docs/宏设计.md',
   'docs/版本交付.md','docs/在线分发.md','-C',dist,'rmt-version.json','-C',output,host.exe,'rmt-updater.exe',...host.runtime,...extensions]
 for (const pack of packs) {
@@ -101,12 +100,12 @@ for (const pack of packs) {
   bundle(pack,plugins,['-C',path.join(cwd,'packs'),'README.md','-C',pack.dir,...pack.files,pack.notices])
   entries.push(...pack.files.map(file => 'plugins/' + pack.name + '/' + file))
 }
-for (const name of JSON.parse(readFileSync(path.join(cwd,'packs/services.json'),'utf8'))){
+for (const name of services){
   const dir=path.join(output,'plugins',name)
   const doc=JSON.parse(readFileSync(path.join(dir,'plugin.json'),'utf8'))
   if(machine(path.join(dir,'bin',name+'.exe'))!==arch)throw Error('Mixed architectures for '+name)
   const file='THIRD-PARTY-NOTICES.txt'
-  writeFileSync(destination(dir,file),combined)
+  writeFileSync(destination(dir,file),projectLicense+notices([name]))
   bundle(doc,plugins,['-C',dir,'plugin.json','bin/'+name+'.exe',file])
 }
 if(process.argv.includes('--minimal')){

@@ -28,8 +28,7 @@ function main(){
     const file=path.join(tmp,'key.pem')
     writeFileSync(file,pem+'\n',{flag:'wx',mode:0o600})
     execFileSync(process.execPath,['tools/distribute.mjs','--input','dist/release-input',
-      '--out','dist/signed','--channel',channel,'--key',file,
-      ...(process.env.RMT_PRIVATE_DRAFT?['--range','>=0.9.1, <1.0.0']:[])],{stdio:'inherit'})
+      '--out','dist/signed','--channel',channel,'--key',file],{stdio:'inherit'})
     if(process.env.RMT_PRIVATE_DRAFT)
       execFileSync(process.execPath,['tools/distribute.mjs','--input','dist/release-input/bootstrap',
         '--only','workbench','--out','dist/bootstrap-signed','--channel',channel,'--key',file],{stdio:'inherit'})

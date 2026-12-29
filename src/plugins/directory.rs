@@ -195,21 +195,11 @@ impl Catalog {
             .collect()
     }
     pub fn frontend(&self, name: &str, stamp: &str) -> Result<Value, String> {
-        let mut module = self
-            .plugins
+        self.plugins
             .iter()
             .find(|p| p.enabled && p.name == name && p.stamp == stamp)
             .and_then(|p| p.frontend.as_ref())
             .cloned()
-            .ok_or_else(|| "插件已停用或内容发生变化，请刷新。".to_owned())?;
-        let migrations: Value = serde_json::from_str(include_str!(concat!(
-            env!("OUT_DIR"),
-            "/storage-migrations.json"
-        )))
-        .expect("compiled workspace storage rules");
-        if let Some(rules) = migrations.get(name) {
-            module["storageMigration"] = rules.clone();
-        }
-        Ok(module)
+            .ok_or_else(|| "插件已停用或内容发生变化，请刷新。".to_owned())
     }
 }

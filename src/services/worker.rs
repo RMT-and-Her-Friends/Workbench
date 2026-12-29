@@ -359,7 +359,7 @@ impl Connection {
         let mut broker = broker::Broker::new(p);
         let review = p.contract["operations"]
             .as_object()
-            .is_some_and(|ops| ops.values().any(|rule| rule["approval"].is_string()));
+            .is_some_and(|ops| ops.values().any(|rule| rule["approval"].is_object()));
         while self.phase.live() {
             let mut buf = Vec::new();
             if reader

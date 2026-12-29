@@ -1,0 +1,55 @@
+// Build from real, physically reduced sources. Never edit the input workspace,
+// run the user's installed applications or create a second Cargo target tree.
+import assert from 'node:assert/strict'
+import {execFileSync} from 'node:child_process'
+import {cpSync,existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,rmSync} from 'node:fs'
+import path from 'node:path'
+import {fileURLToPath} from 'node:url'
+
+const root=fileURLToPath(new URL('../',import.meta.url))
+const target=path.resolve(root,process.env.CARGO_TARGET_DIR||'target')
+const temp=path.join(root,'target')
+mkdirSync(temp,{recursive:true})
+const cwd=mkdtempSync(path.join(temp,'independent-host-'))
+const env={...process.env,CARGO_TARGET_DIR:target}
+delete env.RMT_DISTRIBUTION_MANIFEST
+const cargo=(...args)=>execFileSync(env.CARGO||'cargo',args,{
+  cwd,env,encoding:'utf8',windowsHide:true,stdio:['ignore','pipe','inherit']
+})
+const read=(base,file)=>readFileSync(path.join(base,file),'utf8')
+const removed=['ai-service','macro-service','chat','macro']
+const omitted=['sdk/native','crates/tool-executor','ui/kit','packs/workbench','packs/services.json','packs/frontend.json',...removed.map(name=>'packs/'+name)]
+// Cargo prunes unused packages from a partial workspace. The selection must
+// never add a dependency, change its source, update its version or checksum.
+function identities(text){
+  return new Set(text.split('[[package]]').slice(1).map(section=>
+    section.split(/\r?\n/).filter(line=>/^(name|version|source|checksum) = /.test(line)).join('\n')))
+}
+
+try{
+  const paths=['Cargo.toml','Cargo.lock','build.rs','src','crates','sdk','migrations',
+    'packs/bundled.json','packs/examples/service-client','packs/examples/service-provider','conformance/fixtures']
+  for(const name of readdirSync(path.join(root,'packs'))){
+    if(!removed.includes(name)&&existsSync(path.join(root,'packs',name,'Cargo.toml')))paths.push('packs/'+name)
+  }
+  for(const file of paths)cpSync(path.join(root,file),path.join(cwd,file),{
+    recursive:true,filter:file=>!['target','node_modules','.git'].includes(path.basename(file))&&
+      !omitted.includes(path.relative(root,file).split(path.sep).join('/'))
+  })
+  for(const file of omitted)assert.ok(!existsSync(path.join(cwd,file)),file)
+  const args=['--offline','-p','rmt-workbench']
+  const graph=cargo('tree',...args,'--edges','normal,build,dev','--prefix','none')
+  for(const id of [...removed,'service-sdk','tool-executor'])assert.ok(!graph.includes('rmt-'+id+' '),id)
+  const original=identities(read(root,'Cargo.lock'))
+  for(const id of identities(read(cwd,'Cargo.lock')))assert.ok(original.has(id),id)
+  assert.equal(read(cwd,'Cargo.toml'),read(root,'Cargo.toml'))
+  cargo('build',...args,'--locked','--bins')
+  const test='host::headless::starts_and_settles_one_run_without_a_window'
+  const output=cargo('test',...args,'--locked','--bin','rmt-workbench','--','--exact',test)
+  process.stdout.write(output)
+  assert.match(output,/test result: ok\. 1 passed/)
+  assert.ok(output.includes(test))
+  console.log('PASS 独立宿主与更新器、示例服务及任务回执。未复制 '+omitted.join('、'))
+}finally{
+  rmSync(cwd,{recursive:true,force:true})
+}

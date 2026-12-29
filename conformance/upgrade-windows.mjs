@@ -35,7 +35,7 @@ await isolated(async ({ home, service, start, close, ui, wait, click, send, rece
   const chat = path.join(home, 'ai/chats', id + '.json')
   const chatBackup = path.join(home, 'ai/chat-upgrade', id + '.json')
   const policy = path.join(home, 'plugins.permissions.json')
-  const policyBackup = path.join(home, 'plugins.permissions.pre-v2.json')
+  const policyBackup = path.join(home, 'plugins.permissions.pre-v3.json')
   const library = path.join(home, 'macros/library.json')
   const sample = path.join(home, 'sample.txt')
   const draft = '升级前未发送的追问'
@@ -64,8 +64,11 @@ await isolated(async ({ home, service, start, close, ui, wait, click, send, rece
     const data = await catalog(ui)
     assert.equal(data.policyMigration.length, upgraded ? 0 : 1)
     const read = tool(data, 'read_file'), append = tool(data, 'append_file')
-    for (const source of ['chat', 'macro', 'view', 'recording']) {
-      const granted = upgraded && source === 'macro'
+    const automation=data.policyDomains.find(d=>d.service==='macro'&&d.set==='automation').id
+    assert.ok(read.policyScopes.includes(automation))
+    assert.ok(!read.policyScopes.includes('view'))
+    for (const source of read.policyScopes) {
+      const granted = upgraded && source === automation
       assert.equal(read.policies[source].policy, granted ? 'approve' : 'prompt', source)
       assert.equal(read.policies[source].approval, !granted, source)
       assert.equal(append.policies[source].blocked, true, source)
@@ -84,7 +87,8 @@ await isolated(async ({ home, service, start, close, ui, wait, click, send, rece
     assert.equal(await ui('!!' + element(migration + ' input:checked')), false)
     await unchanged()
     for (const file of [chatBackup, policyBackup]) await assert.rejects(stat(file), { code: 'ENOENT' })
-    await click(migration + ' input[value=macro]')
+    const source=(await catalog(ui)).policyDomains.find(d=>d.service==='macro'&&d.set==='automation').id
+    await click(migration+' input[value="'+source+'"]')
   }
   async function confirmHistory() {
     await wait(review + '?.innerText.includes("带历史继续")')
@@ -121,7 +125,7 @@ await isolated(async ({ home, service, start, close, ui, wait, click, send, rece
   await click('policy-migrate')
   await wait('!' + element(migration))
   await checkPolicy(true)
-  assert.equal((await json(policy)).version, 2)
+  assert.equal((await json(policy)).version, 3)
   assert.equal(await text(policyBackup), oldPolicy)
   await click('chat-item')
   await received('旧版答复')

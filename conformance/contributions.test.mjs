@@ -9,7 +9,8 @@ import {defaults,parameterView,presetIssue,validateArgs} from '../packs/macro/fi
 
 const example=new URL('../packs/examples/file-events/',import.meta.url)
 const manifest=JSON.parse(readFileSync(new URL('plugin.json',example),'utf8'))
-const {editors,views,tools}=manifest.extensions['local.rmt.workbench']
+const {editors,views,toolMetadata}=manifest.extensions['local.rmt.workbench']
+const tools=toolMetadata['local.rmt.actions.v1']
 const plugin={name:manifest.name,enabled:true,editors,views}
 const spec={plugin:plugin.name,group:'external',macro:tools['local/file_label'],parameters:{
   properties:{size:{type:'integer',minimum:10,maximum:48},mode:{type:'string',enum:['name','stem']},

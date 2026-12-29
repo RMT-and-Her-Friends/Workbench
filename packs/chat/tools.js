@@ -1,9 +1,9 @@
 import {h,icon} from '../../sdk/core.js'
-import {find,role,notify,detail,dismissOverlay,policyItems,servers,pluginsByName,policySelect,serverList,policyHelp as help} from '../../sdk/workspace.js'
+import {find,role,notify,detail,dismissOverlay,scoped,policyItems,servers,pluginsByName,policySelect,serverList,policyHelp as help} from '../../sdk/workspace.js'
 import {request,runtimeEvents} from './bridge.js'
 import {editSelection,presetGroups,toggleSelection} from './tool-selection.js'
 export const catalog=new Map()
-let presets = new Map(), bundled = [], manualSkills=[]
+let presets = new Map(), bundled = [], manualSkills=[], interactiveSource
 const preferences = new WeakMap()
 // A failed revoke must survive switching chats and toggling tools back on.
 // Each chat has at most one outstanding revoke, or null to retry on send.
@@ -28,9 +28,13 @@ export function attachToolPicker(){
   sideSearch.oninput=filterSideTools
   sideManage.onclick=()=>{dismissOverlay();manage.click()}
   role('tool-done').onclick=()=>{menu.hidePopover();composer.focus()}
-  runtimeEvents.addEventListener('catalog',({detail:{tools,plugins}})=>{
+  runtimeEvents.addEventListener('catalog',({detail:{tools,plugins,policyDomains}})=>{
+    interactiveSource=policyDomains?.find(d=>d.service==='ai'&&d.set==='interactive')?.id
     catalog.clear()
-    for(const item of tools)if(item.group==='skill'||item.policyScopes?.includes('chat'))catalog.set(item.name,item)
+    for(const item of tools){
+      if(item.group==='skill')catalog.set(item.name,item)
+      else if(interactiveSource&&item.policyScopes?.includes(interactiveSource))catalog.set(item.name,scoped(item,interactiveSource))
+    }
     manualSkills=plugins.filter(p=>p.enabled).flatMap(p=>p.skills??[]).filter(s=>s.manual)
     if(manualSkills.length)pluginList.prepend(h('div','','在输入框键入 / 选择技能，发送时加载正文。'))
     for(const row of pluginList.querySelectorAll('.plugin-row')){
@@ -41,7 +45,7 @@ export function attachToolPicker(){
       const skills=pluginsByName.get(row.dataset.name)?.skills
       if(skills?.length)row.querySelector('.side-info').append(h('div','',skills.map(s=>s.command).join('、')))
     }
-    presets=presetGroups(catalog.values())
+    presets=presetGroups(catalog.values(),interactiveSource)
     bundled=[...presets.values()].flat()
     lastQuery=undefined
     changed=true
@@ -225,7 +229,7 @@ export function toolControls(chat,busy) {
     changed = false
     serverList()
     const source = sourcePicker.value
-    const chatTools = source === 'chat'
+    const chatTools = source === interactiveSource
     selection.hidden = !chatTools
     find('.policy-help').textContent = help[source]
     find('.policy-note').textContent = source === 'global' ? '全局禁用不会移除各来源保存的策略。' :
@@ -307,7 +311,7 @@ export function toolControls(chat,busy) {
     menu.scrollTop = 0
   }
   manage.onclick = () => {
-    sourcePicker.value = 'chat'
+    sourcePicker.value = interactiveSource ?? 'global'
     renderMenu()
     syncMenu()
     if (!catalog.size || servers.some(s => !s.online)) serversView.open = true

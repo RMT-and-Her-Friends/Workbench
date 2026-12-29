@@ -1,0 +1,110 @@
+{
+  "requires": {"capabilities":["mcp.metadata.v1"]},
+  "toolMetadata": {
+    "local.rmt.actions.v1": {
+      "desktop/window_exists": {
+        "refreshWindows": true,
+        "macro": true, "category": "窗口与取色", "icon": "screen",
+        "editors": {"title": "window-picker"},
+        "fieldOrder": ["title", "titleContains", "process", "class"],
+        "trigger": {"mode": "poll", "interval": 500, "edge": "rising"},
+        "condition": {"field": "exists", "equals": true}
+      },
+      "desktop/get_window_info": {
+        "macro": true, "category": "窗口与取色", "icon": "screen",
+        "editors": {"window_id": "window-picker"}
+      },
+      "desktop/move_window": {
+        "refreshWindows": true,
+        "macro": true, "category": "窗口与取色", "icon": "screen",
+        "fieldOrder": ["window_id", "x", "y"], "editors": {"window_id": "window-picker"}
+      },
+      "desktop/resize_window": {
+        "refreshWindows": true,
+        "macro": true, "category": "窗口与取色", "icon": "screen",
+        "fieldOrder": ["window_id", "width", "height"], "editors": {"window_id": "window-picker"}
+      },
+      "desktop/minimize_window": {
+        "refreshWindows": true,
+        "macro": true, "category": "窗口与取色", "icon": "screen",
+        "editors": {"window_id": "window-picker"}
+      },
+      "desktop/maximize_window": {
+        "refreshWindows": true,
+        "macro": true, "category": "窗口与取色", "icon": "screen",
+        "editors": {"window_id": "window-picker"}
+      },
+      "desktop/restore_window": {
+        "refreshWindows": true,
+        "macro": true, "category": "窗口与取色", "icon": "screen",
+        "editors": {"window_id": "window-picker"}
+      },
+      "desktop/set_window_topmost": {
+        "macro": true, "category": "窗口与取色", "icon": "screen",
+        "editors": {"window_id": "window-picker"}
+      },
+      "desktop/close_window": {
+        "refreshWindows": true,
+        "macro": true, "category": "窗口与取色", "icon": "screen",
+        "editors": {"window_id": "window-picker"}
+      },
+      "desktop/clipboard_has_text": {
+        "macro": true, "category": "剪贴板", "icon": "clip",
+        "trigger": {"mode": "poll", "interval": 500, "edge": "rising"},
+        "condition": {"field": "has_text", "equals": true}
+      },
+      "desktop/read_clipboard": {"macro": true, "category": "剪贴板", "icon": "clip"},
+      "desktop/write_clipboard": {
+        "macro": true, "category": "剪贴板", "icon": "clip", "editors": {"text": "multiline"}
+      },
+      "desktop/clear_clipboard": {"macro": true, "category": "剪贴板", "icon": "clip"},
+      "desktop/focus_window": {
+        "refreshWindows": true,
+        "macro": true,
+        "category": "窗口与取色",
+        "icon": "screen",
+        "editors": {
+          "window_id": "window-picker"
+        }
+      },
+      "desktop/capture_window": {
+        "macro": true,
+        "category": "窗口与取色",
+        "icon": "screen",
+        "editors": {
+          "window_id": "window-picker"
+        }
+      },
+      "desktop/export_screenshot": {
+        "macro": true, "category": "窗口与取色", "icon": "screen",
+        "fieldOrder": ["desktop", "window_id", "region", "destination", "output_path"],
+        "editors": {"window_id": "window-picker"},
+        "fieldWhen": {
+          "window_id": {"field":"desktop","values":[false],"required":true},
+          "output_path": {"field":"destination","values":["file"],"required":true}
+        }
+      },
+      "desktop/get_pixel_color": {
+        "macro": true,
+        "category": "窗口与取色",
+        "icon": "screen",
+        "editors": {
+          "window_id": "window-picker"
+        }
+      },
+      "desktop/find_color": {
+        "macro": true,
+        "category": "窗口与取色",
+        "icon": "screen",
+        "editors": {
+          "window_id": "window-picker"
+        },
+        "trigger": { "mode": "poll", "interval": 500, "edge": "rising" },
+        "condition": {
+          "field": "found",
+          "equals": true
+        }
+      }
+    }
+  }
+}

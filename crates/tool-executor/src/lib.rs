@@ -1,10 +1,11 @@
-//! Shared, host-managed consent and dispatch for a chat generation or a local macro run.
-//! The caller resolves an entry from the native registry. Tool data never supplies code.
+//! Callers own result disclosure and presentation. All sessions use the
+//! same revocable handles and one-use approval tickets.
+pub mod tools;
 use rmt_service_sdk::{
     domain::{CallError, ClickCheck, Dispatch, Effect, Entry},
     journal, trace,
 };
-use rmt_tool_contract::{policy, tools};
+
 use serde_json::{Value, json};
 use std::{
     cell::Cell,
@@ -49,7 +50,7 @@ enum Decision {
 #[derive(Clone, Copy)]
 enum Prompt {
     Tool {
-        chat: bool,
+        session: bool,
         save: bool,
         group: bool,
         preview: bool,
@@ -69,6 +70,18 @@ struct Pending {
 pub struct Approval(Mutex<Option<Pending>>);
 
 impl Approval {
+    pub fn choose(
+        &self,
+        cancelled: &AtomicBool,
+        count: usize,
+        show: impl FnOnce(String) -> Result<(), String>,
+    ) -> Result<Option<usize>, String> {
+        Ok(match self.ask(cancelled, Prompt::Question(count), show)? {
+            Some(Decision::Choice(n)) => Some(n),
+            _ => None,
+        })
+    }
+
     pub fn waiting(&self) -> bool {
         self.0.lock().is_ok_and(|pending| pending.is_some())
     }
@@ -90,8 +103,8 @@ impl Approval {
                 Decision::Choice(index)
             }
             (Prompt::Tool { .. }, "once") => Decision::Once,
-            (Prompt::Tool { chat: true, .. }, "chat") => Decision::Remember,
-            (Prompt::Tool { group: true, .. }, "chat-plugin") => Decision::RememberPlugin,
+            (Prompt::Tool { session: true, .. }, "session") => Decision::Remember,
+            (Prompt::Tool { group: true, .. }, "session-plugin") => Decision::RememberPlugin,
             (Prompt::Tool { save: true, .. }, "always") => Decision::Always,
             (Prompt::Tool { preview: true, .. }, "local") => Decision::LocalPreview,
             _ => return Err("无效的授权选择。".into()),
@@ -181,7 +194,7 @@ impl Permission {
             )
         } else if desktop {
             Scope::Desktop
-        } else if spec["name"] == "http_request" || spec["confirm"] == "chat" {
+        } else if spec["name"] == "http_request" || spec["confirm"] == "session" {
             // Prepared HTTP method + origin, or the specific file/directory path.
             Scope::Resource(input.to_owned())
         } else {
@@ -191,7 +204,7 @@ impl Permission {
     }
 }
 
-// One instance per conversation or per macro execution. Never shared between them.
+// One instance per independent execution scope.
 #[derive(Default)]
 pub struct Grants {
     permissions: Mutex<HashSet<Permission>>,
@@ -241,9 +254,22 @@ impl Grants {
     }
 }
 
-pub enum Origin<'a> {
-    Chat(&'a [Entry]),
-    Macro,
+type Answer = fn(&mut Value, &Approval, &AtomicBool, &Step<'_>) -> Result<Option<String>, String>;
+type Preview = fn(&str, &str) -> Option<&'static str>;
+/// Callers select retention, disclosure and reporting rules. They cannot
+/// override strict prompts or create missing persistent grants.
+#[derive(Default)]
+pub struct Options<'a> {
+    pub source: &'a str,
+    pub peers: &'a [Entry],
+    pub input_limit: Option<usize>,
+    pub remember_session: bool,
+    pub persistent: bool,
+    pub return_hints: bool,
+    pub preview: Option<Preview>,
+    pub summary: Option<fn(&str, &str, &Value) -> String>,
+    pub report: Option<fn(&str, &str, &Value) -> Value>,
+    pub answer: Option<Answer>,
 }
 
 pub struct ToolSession<'a> {
@@ -252,7 +278,7 @@ pub struct ToolSession<'a> {
     checkpoint: Option<&'a dyn Fn() -> Checkpoint>,
     paused: Cell<Duration>,
     grants: &'a Grants,
-    origin: Origin<'a>,
+    options: Options<'a>,
     denied: HashSet<Permission>,
     // Successful permanent saves bridge only this generation's old catalog.
     // Future generations load the live policy and dispatch still rechecks it.
@@ -264,7 +290,7 @@ impl<'a> ToolSession<'a> {
         approval: &'a Approval,
         cancelled: &'a AtomicBool,
         grants: &'a Grants,
-        origin: Origin<'a>,
+        options: Options<'a>,
     ) -> Self {
         Self {
             approval,
@@ -272,7 +298,7 @@ impl<'a> ToolSession<'a> {
             checkpoint: None,
             paused: Cell::default(),
             grants,
-            origin,
+            options,
             denied: HashSet::new(),
             saved: HashSet::new(),
         }
@@ -410,7 +436,6 @@ impl<'a> ToolSession<'a> {
         validate: impl FnOnce(&Value) -> Result<(), String>,
     ) -> Result<Value, String> {
         let name = step.name;
-        let local = matches!(self.origin, Origin::Macro);
         self.check()?;
         let mut action = match tools::prepare(
             entry,
@@ -420,7 +445,11 @@ impl<'a> ToolSession<'a> {
             Ok(action) => action,
             Err(message) => return step.error("invalid_arguments", &message),
         };
-        if !local && action.input.len() > rmt_service_sdk::domain::STEP_INPUT_LIMIT {
+        if self
+            .options
+            .input_limit
+            .is_some_and(|limit| action.input.len() > limit)
+        {
             return step.error(
                 "invalid_arguments",
                 "工具参数过长，无法完整显示和保存，请缩短后重试。",
@@ -442,9 +471,7 @@ impl<'a> ToolSession<'a> {
             }
             TargetStep::None => None,
         };
-        let bundled = entry.spec["group"]
-            .as_str()
-            .and_then(|group| policy::bundled_tool(group, name));
+        let group_id = entry.spec["group"].as_str().unwrap_or_default();
         let mut local_preview = false;
         if entry.spec["approval"] == true {
             let key = Permission::for_action(entry, &step.input, &action.args);
@@ -452,17 +479,13 @@ impl<'a> ToolSession<'a> {
                 return step.error("denied", "本次任务中已拒绝该请求。");
             }
             let strict = entry.spec["strict"] == true;
-            let rememberable = !strict && (local || entry.spec["confirm"] == "chat");
-            let can_save = !strict && !local && entry.remember.is_some();
+            let rememberable =
+                !strict && (self.options.remember_session || entry.spec["confirm"] == "session");
+            let can_save = !strict && self.options.persistent && entry.remember.is_some();
             if strict || (!self.saved.contains(&key.tool) && !self.grants.permits(&key)) {
-                let send_preview = bundled
-                    .filter(|_| !local)
-                    .and_then(|p| p.send_preview.as_deref());
+                let send_preview = self.options.preview.and_then(|f| f(group_id, name));
                 let preview = send_preview.is_some();
-                let peers = match self.origin {
-                    Origin::Chat(entries) => entries,
-                    Origin::Macro => &[],
-                };
+                let peers = self.options.peers;
                 let siblings: Vec<_> = peers
                     .iter()
                     .filter(|other| {
@@ -485,7 +508,7 @@ impl<'a> ToolSession<'a> {
                     })
                     .collect();
                 let prompt = Prompt::Tool {
-                    chat: can_save || rememberable,
+                    session: can_save || rememberable,
                     save: can_save,
                     preview,
                     group,
@@ -494,8 +517,8 @@ impl<'a> ToolSession<'a> {
                     step.emit(
                         "approval",
                         "",
-                        json!({"ticket":ticket,"rememberable":rememberable,"canSave":can_save,
-                        "chatPlugin":group,"groupTools":group_tools,"preview":action.preview,"sendPreview":send_preview}),
+                        json!({"ticket":ticket,"review":{"ticket":ticket,"summary":[format!("工具　{name}"),format!("请求　{}",action.preview)]},"rememberable":rememberable,"canSave":can_save,
+                        "sessionPlugin":group,"groupTools":group_tools,"preview":action.preview,"sendPreview":send_preview}),
                     ).map_err(Into::into)
                 })?;
                 self.check()?;
@@ -571,7 +594,7 @@ impl<'a> ToolSession<'a> {
         };
         if journal::enabled("mcp", level) {
             let mut meta = json!({"plugin":entry.spec["plugin"],"server":entry.spec["server"],"name":name,"seq":step.seq,
-                "elapsedMs":started.elapsed().as_millis(),"origin":if local {"macro"}else{"ai"}});
+                "elapsedMs":started.elapsed().as_millis(),"origin":self.options.source});
             if let Ok(Ok(value)) = &result
                 && journal::enabled("mcp", "debug")
             {
@@ -599,9 +622,12 @@ impl<'a> ToolSession<'a> {
                 Effect::Unknown => "操作可能已生效，请先核对结果。不会自动重试。",
             };
             // Keep localized guidance out of the original error binding.
-            // A chat model never receives a manifest label or raw plugin text.
             step.show("error", &format!("{warning}{display}"))?;
-            let error = if local { display } else { message };
+            let error = if self.options.return_hints {
+                display
+            } else {
+                message
+            };
             Ok(json!({"ok":false,"code":code,"error":error,"effect":effect}))
         };
         match result {
@@ -618,28 +644,20 @@ impl<'a> ToolSession<'a> {
                     }
                 }
                 if entry.spec["confirm"] == "question" {
-                    let count = value["options"].as_array().ok_or(STALE)?.len();
-                    if !(2..=5).contains(&count) {
-                        return step.error("execution_error", "问题选项无效。");
-                    }
-                    let answer =
-                        self.approval
-                            .ask(self.cancelled, Prompt::Question(count), |ticket| {
-                                step.emit("approval", "", json!({"ticket":ticket,"question":value}))
-                                    .map_err(Into::into)
-                            })?;
-                    match answer {
-                        Some(Decision::Choice(index)) => {
-                            value["choice"] = value["options"][index].clone()
-                        }
-                        None => return step.error("denied", "等待选择超时。"),
-                        _ => return step.error("denied", "用户跳过了这个问题。"),
+                    let Some(answer) = self.options.answer else {
+                        return step.error("denied", "缺少交互处理器。");
+                    };
+                    if let Some(error) = answer(&mut value, self.approval, self.cancelled, &step)? {
+                        return step.error("denied", &error);
                     }
                 }
                 if let Err(message) = validate(&value) {
                     return failed("condition_failed", &message, None, fallback);
                 }
-                let mut summary = tools::summary(name, &value);
+                let mut summary = self.options.summary.map_or_else(
+                    || tools::summary(name, &value),
+                    |format| format(group_id, name, &value),
+                );
                 if entry.spec["group"] == "input"
                     && value["mode"] == "foreground"
                     && let Some(backend) = value["backend"].as_str()
@@ -649,33 +667,11 @@ impl<'a> ToolSession<'a> {
                 if local_preview {
                     summary.push_str(" · 仅本机");
                 }
-                if local {
-                    // Only a short preview reaches the macro UI. Bindings retain the native value.
-                    let text = if bundled.is_some_and(|p| p.summary_only) {
-                        summary.clone()
-                    } else {
-                        let value = value.to_string();
-                        let mut chars = value.chars();
-                        let mut text: String = chars.by_ref().take(4096).collect();
-                        if chars.next().is_some() {
-                            text.push('…');
-                        }
-                        text
-                    };
-                    let mut details = json!({"result":text});
-                    if name == "list_windows" {
-                        details["windows"] = value["windows"].clone();
-                        details["truncated"] = value["truncated"].clone();
-                    } else if name == "list_controls" && entry.spec["group"] == "uia" {
-                        details["controls"] = value["controls"].clone();
-                        details["truncated"] = value["truncated"].clone();
-                    }
-                    step.emit("success", &summary, details)?;
-                } else if bundled.is_some_and(|p| p.receipt || p.send_preview.is_some()) {
-                    step.emit("success", &summary, json!({"receipt":value}))?;
-                } else {
-                    step.show("success", &summary)?;
-                }
+                let details = self
+                    .options
+                    .report
+                    .map_or_else(|| json!({}), |report| report(group_id, name, &value));
+                step.emit("success", &summary, details)?;
                 if local_preview {
                     value = json!({"local_preview_only":true});
                 }
@@ -760,6 +756,20 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    fn sample() -> Options<'static> {
+        Options {
+            source: "test",
+            persistent: true,
+            input_limit: Some(rmt_service_sdk::domain::STEP_INPUT_LIMIT),
+            preview: Some(|_, name| {
+                matches!(name, "read_clipboard" | "list_controls" | "find_control")
+                    .then_some("test")
+            }),
+            report: Some(|_, _, value| json!({"receipt":value})),
+            ..Default::default()
+        }
+    }
+
     fn tool(run: impl Fn(&AtomicBool) -> Result<Value, String> + Send + Sync + 'static) -> Entry {
         Entry {
             spec: json!({"name":"demo","server":"test","rawName":"demo","group":"external"}),
@@ -790,7 +800,7 @@ mod tests {
         let grants = Grants::default();
         let cancelled = AtomicBool::default();
         let mut entry = http_tool();
-        let mut session = ToolSession::new(&approval, &cancelled, &grants, Origin::Chat(&[]));
+        let mut session = ToolSession::new(&approval, &cancelled, &grants, sample());
         let prompts = Cell::new(0);
         let report = |event: Value| {
             if let Some(ticket) = event["ticket"].as_str() {
@@ -823,7 +833,7 @@ mod tests {
             "permission_error"
         );
         assert_eq!(prompts.get(), 2);
-        let mut fresh = ToolSession::new(&approval, &cancelled, &grants, Origin::Chat(&[]));
+        let mut fresh = ToolSession::new(&approval, &cancelled, &grants, sample());
         assert_eq!(call(&mut fresh, &entry, url)["ok"], true);
         entry.spec["grantId"] = json!("http:request:2");
         assert_eq!(call(&mut session, &entry, url)["ok"], true);
@@ -840,7 +850,7 @@ mod tests {
         let report = |event: Value| {
             if let Some(ticket) = event["ticket"].as_str() {
                 prompts.set(prompts.get() + 1);
-                approval.decide(ticket, "chat").unwrap();
+                approval.decide(ticket, "session").unwrap();
             }
             true
         };
@@ -850,7 +860,7 @@ mod tests {
             ("POST", "https://one.test/b", 2),
             ("GET", "https://two.test/b", 3),
         ] {
-            let mut session = ToolSession::new(&approval, &cancelled, &grants, Origin::Chat(&[]));
+            let mut session = ToolSession::new(&approval, &cancelled, &grants, sample());
             let args = json!({"url":url,"method":method}).to_string();
             let reply = session
                 .execute(&entry, &args, Step::new(1, 1, "http_request", &report))
@@ -867,7 +877,7 @@ mod tests {
         let key = |entry: &Entry, input: &str, args: Value| {
             Permission::for_action(entry, input, args.as_object().unwrap())
         };
-        entry.spec = json!({"group":"files","name":"read_file","confirm":"chat"});
+        entry.spec = json!({"group":"files","name":"read_file","confirm":"session"});
         grants.allow(key(&entry, "", json!({}))).unwrap();
         assert!(!grants.permits(&key(&entry, "other.txt", json!({}))));
 
@@ -892,7 +902,7 @@ mod tests {
         let approval = Approval::default();
         let grants = Grants::default();
         let cancelled = AtomicBool::new(false);
-        let mut session = ToolSession::new(&approval, &cancelled, &grants, Origin::Chat(&[]));
+        let mut session = ToolSession::new(&approval, &cancelled, &grants, sample());
         let mut entry = tool(|_| unreachable!());
         entry.spec = json!({"name":"write_file","group":"files","approval":true,
             "parameters":{"properties":{"path":{},"content":{}}}});
@@ -915,7 +925,7 @@ mod tests {
         let approval = Approval::default();
         let grants = Grants::default();
         let cancelled = AtomicBool::new(false);
-        let mut session = ToolSession::new(&approval, &cancelled, &grants, Origin::Chat(&[]));
+        let mut session = ToolSession::new(&approval, &cancelled, &grants, sample());
         let mut entry = tool(|_| unreachable!());
         entry.spec["sessionPreview"] = json!("local-preview-id");
         entry.invoke = Arc::new(|_, _| {
@@ -958,7 +968,7 @@ mod tests {
         let approval = Approval::default();
         let grants = Grants::default();
         let cancelled = AtomicBool::new(false);
-        let mut session = ToolSession::new(&approval, &cancelled, &grants, Origin::Chat(&[]));
+        let mut session = ToolSession::new(&approval, &cancelled, &grants, sample());
         grants
             .windows
             .lock()
@@ -1010,7 +1020,7 @@ mod tests {
         let approval = Approval::default();
         let grants = Grants::default();
         let cancelled = AtomicBool::new(false);
-        let mut session = ToolSession::new(&approval, &cancelled, &grants, Origin::Chat(&[]));
+        let mut session = ToolSession::new(&approval, &cancelled, &grants, sample());
         let name = "set_control_value";
         let mut entry = tool(|_| Ok(json!({"updated":true})));
         entry.spec = json!({"name":name,"group":"uia","approval":true,"confirm":"once"});
@@ -1079,7 +1089,7 @@ mod tests {
             Grants::default(),
             AtomicBool::new(false),
         );
-        let mut session = ToolSession::new(&approval, &cancelled, &grants, Origin::Macro);
+        let mut session = ToolSession::new(&approval, &cancelled, &grants, Options::default());
         let cleaned_up = Arc::new(AtomicBool::new(false));
         let done = cleaned_up.clone();
         let slow = tool(move |stop| {
@@ -1122,7 +1132,7 @@ mod tests {
             Grants::default(),
             AtomicBool::new(false),
         );
-        let mut session = ToolSession::new(&approval, &cancelled, &grants, Origin::Macro);
+        let mut session = ToolSession::new(&approval, &cancelled, &grants, Options::default());
         let mut entry = tool(|_| unreachable!());
         entry.invoke = Arc::new(|_, dispatch| {
             wait_for_stop(dispatch.cancelled);
@@ -1143,7 +1153,7 @@ mod tests {
             Grants::default(),
             Arc::new(AtomicBool::new(false)),
         );
-        let mut session = ToolSession::new(&approval, &cancelled, &grants, Origin::Macro);
+        let mut session = ToolSession::new(&approval, &cancelled, &grants, Options::default());
         let abort = cancelled.clone();
         let entry = tool(move |stop| {
             abort.store(true, Ordering::Release);
@@ -1167,7 +1177,7 @@ mod tests {
             Grants::default(),
             AtomicBool::new(false),
         );
-        let mut session = ToolSession::new(&approval, &cancelled, &grants, Origin::Macro);
+        let mut session = ToolSession::new(&approval, &cancelled, &grants, Options::default());
         let mut entry = tool(|_| Ok(json!(42)));
         entry.spec["approval"] = json!(true);
         for (decision, expected) in [("once", "success"), ("deny", "denied")] {
@@ -1196,21 +1206,21 @@ mod tests {
             .ask(
                 &AtomicBool::new(false),
                 Prompt::Tool {
-                    chat: false,
+                    session: false,
                     save: false,
                     group: false,
                     preview: false,
                 },
                 |ticket| {
-                    assert!(first.decide(&ticket, "chat").is_err());
-                    assert!(first.decide(&ticket, "chat-plugin").is_err());
+                    assert!(first.decide(&ticket, "session").is_err());
+                    assert!(first.decide(&ticket, "session-plugin").is_err());
                     assert!(first.decide(&ticket, "always").is_err());
                     assert!(first.decide(&ticket, "local").is_err());
                     assert!(second.decide(&ticket, "once").is_err());
                     assert!(first.decide("forged", "once").is_err());
                     assert!(first.decide(&ticket, "invalid").is_err());
                     first.decide(&ticket, "deny")?;
-                    assert!(first.decide(&ticket, "chat").is_err());
+                    assert!(first.decide(&ticket, "session").is_err());
                     Ok(())
                 },
             )
@@ -1226,8 +1236,8 @@ mod tests {
             .ask(&cancelled, Prompt::Question(2), |ticket| {
                 for invalid in [
                     "once",
-                    "chat",
-                    "chat-plugin",
+                    "session",
+                    "session-plugin",
                     "always",
                     "local",
                     "choice-2",
@@ -1242,13 +1252,13 @@ mod tests {
         assert_eq!(answer, Some(Decision::Choice(1)));
         for prompt in [
             Prompt::Tool {
-                chat: true,
+                session: true,
                 save: true,
                 group: false,
                 preview: true,
             },
             Prompt::Tool {
-                chat: true,
+                session: true,
                 save: true,
                 group: true,
                 preview: false,

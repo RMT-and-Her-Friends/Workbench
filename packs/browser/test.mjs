@@ -156,7 +156,7 @@ test('manifest, stdio discovery and invalid inputs never launch a browser', asyn
   assert.equal(tools.length, 10)
   assert.equal(Object.keys(settings.tools).length, tools.length)
   for (const tool of tools) {
-    assert.equal(settings.tools['browser/' + tool.name].macro, true)
+    assert.equal(settings.toolMetadata['local.rmt.actions.v1']['browser/' + tool.name].macro, true)
     assert.equal(tool.inputSchema.additionalProperties, false)
     assert.ok(Object.keys(tool.outputSchema.properties).length)
     assert.equal(tool.annotations.openWorldHint, true)

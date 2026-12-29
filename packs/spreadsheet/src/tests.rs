@@ -22,18 +22,24 @@ fn call(path: &Path, name: &str, mut args: Value) -> Result<Value, ToolError> {
 
 #[test]
 fn declarations_and_validation() {
-    let manifest: Value = serde_json::from_str(include_str!("../macro.json")).unwrap();
+    let manifest: Value = serde_json::from_str(include_str!("../workbench.json")).unwrap();
     assert!(
         manifest["errorHints"]["save_failed"]
             .as_str()
             .unwrap()
             .contains(".rmt-")
     );
-    assert_eq!(manifest["tools"].as_object().unwrap().len(), 5);
+    assert_eq!(
+        manifest["toolMetadata"]["local.rmt.actions.v1"]
+            .as_object()
+            .unwrap()
+            .len(),
+        5
+    );
     for spec in catalog::catalog() {
         let name = spec["name"].as_str().unwrap();
         assert_eq!(
-            manifest["tools"][format!("spreadsheet/{name}")]["macro"],
+            manifest["toolMetadata"]["local.rmt.actions.v1"][format!("spreadsheet/{name}")]["macro"],
             true
         );
         assert_eq!(

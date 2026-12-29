@@ -44,7 +44,7 @@ if(targets.length){
 }
 if (!flags.quick&&!changed&&plugin===undefined) {
   run(cargo, 'build', '--workspace', '--locked', ...(release ? ['--release'] : []))
-  run(process.execPath,'tools/stage-plugins.mjs',...(release ? ['--release'] : []))
+  run(process.execPath,'tools/stage-plugins.mjs','--verify-pins',...(release ? ['--release'] : []))
   const output=path.resolve(root,process.env.CARGO_TARGET_DIR||'target',release?'release':'debug')
   process.env.RMT_WORKBENCH_EXE=path.join(output,process.platform==='win32'?'rmt-workbench.exe':'rmt-workbench')
   run(process.execPath,'conformance/native-cancellation.mjs',...(release ? ['--release'] : []))

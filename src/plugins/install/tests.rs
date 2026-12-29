@@ -333,6 +333,45 @@ fn padded_versions_match_preview_and_cannot_bypass_downgrade_checks() {
 }
 
 #[test]
+fn removal_generations_rotate_manual_stamps_and_leave_managed_receipts_in_charge() {
+    let f = Fixture::new();
+    let dir = f.home.join("plugins/custom folder");
+    let manifest = json!({"$schema":SCHEMA,"name":"demo","version":"1.0.0"}).to_string();
+    let restore = || {
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("plugin.json"), &manifest).unwrap();
+    };
+    restore();
+    let area = Area::new(&f.home, &f.bundled, false).unwrap();
+    fs::create_dir_all(&area.state).unwrap();
+    let marker = area.state.join("demo.removed");
+    let original = f.plugin().stamp;
+    fs::write(&marker, b"1").unwrap();
+    assert_eq!(original, f.plugin().stamp);
+    uninstall(&f.home, &f.bundled, "demo", &original).unwrap();
+    restore();
+    let restored = f.plugin();
+    assert!(!restored.enabled);
+    assert_ne!(original, restored.stamp);
+    let generation = fs::read(&marker).unwrap();
+    fs::write(&marker, b"invalid").unwrap();
+    assert!(Plugin::discover(dir.clone(), false, &f.home).is_err());
+    fs::write(&marker, &generation).unwrap();
+    assert_eq!(restored.stamp, f.plugin().stamp);
+    f.install(&community("2.0.0", "two"), false).unwrap();
+    let updated = f.plugin().stamp;
+    fs::remove_file(&marker).unwrap();
+    assert_eq!(updated, f.plugin().stamp);
+    fs::write(&marker, generation).unwrap();
+    f.rollback().unwrap();
+    let previous = f.plugin();
+    assert_eq!(previous.version, "1.0.0");
+    assert!(!previous.enabled);
+    assert_ne!(previous.stamp, restored.stamp);
+    assert_ne!(previous.stamp, original);
+}
+
+#[test]
 fn manual_folder_stale_preview_duplicate_and_rollback() {
     let f = Fixture::new();
     let old = f.home.join("plugins/my manual install");
@@ -656,7 +695,13 @@ fn unverified_default_zip_cannot_bootstrap_trust() {
         zip(doc, &[("main.js", "changed"), ("style.css", "body{}")]),
     )
     .unwrap();
-    assert!(!frontend::seed(&f.home, &f.bundled).is_empty());
+    let warnings = frontend::seed(&f.home, &f.bundled);
+    let defaults: Value =
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/defaults.json"))).unwrap();
+    assert_eq!(
+        !warnings.is_empty(),
+        defaults.get("rmt-task-center").is_some()
+    );
     assert!(prefs(&f.home).unwrap().is_empty());
     assert!(
         Catalog::load(&f.home, &f.bundled, None)
@@ -672,6 +717,43 @@ fn default_ui(version: &str, script: &str) -> Vec<u8> {
         "extensions":{"local.rmt.workbench":{"frontend":{"api":1,"permissions":["workspace"]}}}}),
         &[("main.js", script)],
     )
+}
+
+#[test]
+fn workspace_history_needs_storage_permission_and_an_exact_trusted_receipt() {
+    let name = "rmt-chat";
+    let package = |permissions: Value| {
+        zip(
+            json!({"$schema":SCHEMA,"name":name,"version":"1.0.0",
+        "extensions":{"local.rmt.workbench":{"frontend":{"api":1,"permissions":permissions}}}}),
+            &[("main.js", "workspace")],
+        )
+    };
+    let has_rules = |f: &Fixture| {
+        let plugin = f.plugin();
+        let catalog = Catalog::load(&f.home, &f.bundled, None).unwrap();
+        catalog
+            .frontend(name, &plugin.stamp)
+            .unwrap()
+            .get("storageMigration")
+            .is_some()
+    };
+    let bytes = package(json!(["storage"]));
+    for signed in [true, false] {
+        let f = Fixture::new();
+        f.install(&bytes, signed).unwrap();
+        f.toggle(true);
+        assert_eq!(has_rules(&f), signed);
+    }
+    let f = Fixture::new();
+    sync_default(&f.home, &f.bundled, name, &bytes).unwrap();
+    assert!(has_rules(&f));
+    fs::write(f.plugin().root.join("main.js"), "edited").unwrap();
+    f.toggle(true);
+    assert!(!has_rules(&f));
+    let f = Fixture::new();
+    sync_default(&f.home, &f.bundled, name, &package(json!([]))).unwrap();
+    assert!(!has_rules(&f));
 }
 
 #[test]
@@ -812,10 +894,11 @@ fn service_doc(name: &str, id: &str, version: &str, source: &str) -> Value {
             "runtimeService":{
                 "api":1, "provides":{(id):1},"taskSource":source,
                 "executable":format!("bin/engine{}",std::env::consts::EXE_SUFFIX),
-                "permissions":["window.session","data.root","journal.write","tools.catalog","tools.remember","model.environment"],
+                "permissions":["window.session","data.root","journal.write","tools.catalog","tools.remember","service.inputs"],
+                "inputs":["REGION"],
                 "background":true,"contract":{"requires":["service.read"],"shortcuts":true,
                     "toolSets":{"actions":"automation"},
-                    "operations":{"pick":{"picker":"image"},"approve":{"approval":"decision"},
+                    "operations":{"pick":{"picker":"image"},"approve":{"approval":{"kind":"action","field":"mode","target":"id","choices":{"apply":"应用"}}},
                                   "lookup":{"runAuthority":"other"}}
                 }
             }
@@ -826,6 +909,73 @@ fn service_doc(name: &str, id: &str, version: &str, source: &str) -> Value {
 fn service_zip(doc: Value) -> Vec<u8> {
     let entry = format!("bin/engine{}", std::env::consts::EXE_SUFFIX);
     zip(doc, &[(&entry, "fixture")])
+}
+
+#[test]
+fn retired_grants_block_execution_until_an_independently_verified_upgrade() {
+    let name = "example-weather";
+    for enabled in [true, false] {
+        let f = Fixture::new();
+        let mut doc = service_doc(name, "weather", "1.0.0", "forecasts");
+        let spec = &mut doc["extensions"]["local.rmt.workbench"]["runtimeService"];
+        spec.as_object_mut().unwrap().remove("inputs");
+        spec["permissions"] = json!(["service.environment"]);
+        spec["environment"] = json!(["REGION"]);
+        spec["contract"]["operations"]["approve"]["approval"] = json!("decision");
+        let old = service_zip(doc);
+        assert!(f.inspect(&old, false).is_err());
+        // Reproduce a prior installation without asking the current installer
+        // to accept a retired capability. Its original receipt binds all bytes.
+        let area = Area::new(&f.home, &f.bundled, false).unwrap();
+        let path = area.dir.join(name);
+        fs::create_dir_all(&path).unwrap();
+        fs::create_dir_all(&area.state).unwrap();
+        Package::open(&old).unwrap().unpack(Some(&path)).unwrap();
+        let receipt = json!({"name":name,"folder":name,"revision":"prior","source":"default",
+            "current":tree(&path).unwrap(),"backup":null,"version":null});
+        fs::write(area.state.join(format!("{name}.json")), receipt.to_string()).unwrap();
+        let stamp = f.plugin().stamp;
+        let setting = if enabled { stamp.clone() } else { "off".into() };
+        save_prefs(&f.home, &BTreeMap::from([(name.into(), setting.clone())])).unwrap();
+        let legacy = f.plugin();
+        assert!(!legacy.enabled && legacy.assessment.problem.is_some());
+        assert!(validate_runtime_entry(&path, name, &stamp, &f.home).is_err());
+        assert!(
+            Catalog::load(
+                &f.home,
+                &f.bundled,
+                Some(Change {
+                    name: name.into(),
+                    stamp: stamp.clone(),
+                    enabled: true
+                })
+            )
+            .is_err()
+        );
+        assert_eq!(prefs(&f.home).unwrap()[name], setting);
+        let alternative = service_doc("preinstalled", "weather", "1.0.0", "other");
+        assert_eq!(
+            service::has_other_provider(
+                &f.home,
+                "preinstalled",
+                &alternative["extensions"]["local.rmt.workbench"]["runtimeService"],
+                &prefs(&f.home).unwrap(),
+            )
+            .unwrap(),
+            enabled
+        );
+        let new = service_zip(service_doc(name, "weather", "2.0.0", "forecasts"));
+        sync_default(&f.home, &f.bundled, name, &new).unwrap();
+        let p = f.plugin();
+        assert_ne!(p.stamp, stamp);
+        assert_eq!(p.version, "2.0.0");
+        assert_eq!(p.enabled, enabled);
+        assert_eq!(
+            previous(&f.home, &f.bundled, name).as_deref(),
+            Some("1.0.0")
+        );
+        assert!(validate_runtime_entry(&path, name, &stamp, &f.home).is_err());
+    }
 }
 
 #[test]

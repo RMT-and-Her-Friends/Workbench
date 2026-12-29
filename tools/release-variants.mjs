@@ -3,6 +3,17 @@
 import {createHash} from 'node:crypto'
 
 const id=/^[a-z][a-z0-9._-]{0,63}$/
+// This range belongs to the incoming host archive. A plugin's declared
+// host range is always signed verbatim. Review each new updater generation.
+export function upgradeRange(version,legacyFloor){
+  if(version.startsWith('1.'))return '>=0.9.7, <2.0.0'
+  if(version.startsWith('0.')){
+    const floor=legacyFloor??(version==='0.9.7'?'0.9.5':'0.9.7')
+    return '>='+floor+', <1.0.0'
+  }
+  throw Error('No reviewed updater range for '+version)
+}
+
 export function targetName({os,arch}){
   if(![os,arch].every(s=>typeof s==='string'&&id.test(s)))throw Error('Missing or invalid package target')
   return os+'-'+arch

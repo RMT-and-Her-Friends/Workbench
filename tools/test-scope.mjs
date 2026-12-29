@@ -55,8 +55,6 @@ const contracts={
   'ai-service':['service-sdk','service-contracts','task-service'],
 }
 const frontend=Object.keys(JSON.parse(readFileSync(path.join(root,'packs/frontend.json'))))
-const hostInputs=new Set(Object.values(JSON.parse(readFileSync(path.join(root,'packs/host-inputs.json'))))
-  .flatMap(group=>Object.values(group)))
 const isTest=file=>file.endsWith('.test.mjs')
 
 export function pluginPath(name){
@@ -82,10 +80,6 @@ export function select(files){
     }
     const match=/^packs\/(examples\/[^/]+|[^/]+)\//.exec(file)
     if(!match||file.endsWith('/Cargo.toml'))return full
-    if(hostInputs.has(file)){
-      rust.add('.')
-      selected.add('conformance/release-versions.test.mjs')
-    }
     const id=match[1],dir='packs/'+id
     if(!existsSync(path.join(root,dir)))return full
     plugins.add(id)
