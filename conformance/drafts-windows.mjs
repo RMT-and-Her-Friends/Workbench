@@ -21,20 +21,29 @@ const server = createServer(async (req,res) => {
   res.end(JSON.stringify({id:'test',object:'chat.completion',model:'fixture',
     choices:[{index:0,message:{role:'assistant',content:'收到草稿乙'},finish_reason:'stop'}]}))
 })
-let app
+let app,chat
 async function start(profile = home) {
   assert.equal((await getTargets(port)).length,0)
   app = await launch({home:profile,port})
+  chat = await app.main.workspace('rmt-chat')
+  await wait(el('composer')+'?.disabled===false')
 }
-async function close() {
-  assert.equal((await app.close()).code,0)
+async function close(viaButton=false) {
+  if(viaButton){
+    const unavailable=await app.main.eval(`import('./protocol.js').then(async ({request})=>
+      (await request('journal.list',{source:'app'})).items.some(item=>item.message.includes('系统托盘不可用')))`)
+    assert.ok(unavailable,'This check requires a desktop without a working notification icon')
+    await app.main.wait('document.querySelector(".window-close").title==="关闭"')
+    await app.main.eval('document.querySelector(".window-close").click();true')
+  }
+  assert.equal((await app.close(!viaButton))?.code,0)
   app = null
 }
 const el = role => 'document.querySelector("[data-role='+role+']")'
 const all = role => '[...document.querySelectorAll("[data-role='+role+']")]'
-const ui = expr => app.main.eval(expr)
-const wait = expr => app.main.wait(expr)
-const fill = text => setValue(app.main,'[data-role=composer]',text)
+const ui = expr => chat.eval(expr)
+const wait = expr => chat.wait(expr)
+const fill = text => setValue(chat,'[data-role=composer]',text)
 const value = () => ui(el('composer')+'.value')
 const count = () => ui(all('draft-item')+'.length')
 const draft = title => all('draft-item')+'.find(b=>b.title.includes('+JSON.stringify(title)+'))'
@@ -72,7 +81,8 @@ try {
   await select('草稿乙',second)
   assert.equal(await count(),2)
   assert.equal(await ui(all('chat-item')+'.length'),0)
-  await close()
+  await close(process.argv.includes('--close-without-tray'))
+  if(process.argv.includes('--close-without-tray'))console.log('PASS unavailable tray falls back to graceful close with pending drafts')
   assert.deepEqual(await readdir(chats),[])
   assert.equal(requests.length,0)
   await start(path.join(temp,'unrelated'))

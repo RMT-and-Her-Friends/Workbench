@@ -1,18 +1,5 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-#[cfg(test)]
-#[path = "../packs/ai-service/ai/mod.rs"]
-#[allow(dead_code)]
-mod ai;
-#[cfg(test)]
-#[path = "../packs/ai-service/ai_agent.rs"]
-mod ai_agent;
-#[cfg(test)]
-#[path = "../packs/ai-service/ai_store/mod.rs"]
-mod ai_store;
-#[cfg(test)]
-#[path = "../packs/ai-service/ai_transport.rs"]
-mod ai_transport;
 mod chrome;
 mod data_home;
 #[cfg_attr(not(test), allow(dead_code))]
@@ -21,13 +8,6 @@ mod frontend;
 mod geometry;
 mod host;
 mod journal;
-#[cfg(test)]
-#[path = "../packs/macro-service/macro_engine/mod.rs"]
-mod macro_engine;
-#[cfg(test)]
-#[path = "../packs/macro-service/macros/mod.rs"]
-#[allow(dead_code, unused_imports)]
-mod macros;
 mod mcp;
 #[cfg(windows)]
 mod overlay;
@@ -36,17 +16,12 @@ mod plugins;
 mod prompt;
 mod review;
 mod services;
-#[cfg(test)]
-#[allow(dead_code)]
-mod tool_executor;
-// Client and broker use different parts of the shared wire contract.
-#[cfg_attr(not(test), allow(dead_code))]
-mod tools;
-mod trace;
+use rmt_protocol::trace;
+use rmt_tool_contract::tools;
 #[cfg(windows)]
 mod tray;
 mod updates;
-mod upgrade;
+use rmt_runtime::upgrade;
 mod wake;
 #[cfg(windows)]
 mod webview_runtime;
@@ -59,13 +34,60 @@ fn startup_fault(e: rmt_workbench::Fault) -> std::io::Error {
     })
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(test)]
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--macro-worker")) {
-        return macro_engine::worker::serve().map_err(Into::into);
+#[cfg(all(windows, feature = "distribution-test"))]
+fn check_test_desktop() -> Result<(), Box<dyn std::error::Error>> {
+    use windows::Win32::{
+        Foundation::HANDLE,
+        System::{
+            StationsAndDesktops::{GetThreadDesktop, GetUserObjectInformationW, UOI_NAME},
+            Threading::GetCurrentThreadId,
+        },
+    };
+    let Some(expected) = std::env::var_os("RMT_ARCHITECTURE_DESKTOP") else {
+        if cfg!(all(debug_assertions, feature = "architecture-e2e")) {
+            return Err("该调试构建只能从独立验收桌面启动。".into());
+        }
+        return Ok(());
+    };
+    #[cfg(all(debug_assertions, feature = "architecture-e2e"))]
+    {
+        let home =
+            std::path::PathBuf::from(std::env::var_os("RMT_WORKBENCH_HOME").ok_or("缺少测试目录")?)
+                .canonicalize()?;
+        let temp = std::env::temp_dir().canonicalize()?;
+        if home == temp
+            || !home.starts_with(temp)
+            || std::env::var("RMT_REVIEW_FIXTURES").as_deref() != Ok("1")
+            || std::env::var("RMT_TEST_DISTRIBUTION").as_deref() != Ok("1")
+        {
+            return Err("需要独立的临时验收配置。".into());
+        }
     }
+    let mut name = [0u16; 256];
+    // The thread owns this borrowed desktop handle. The name is checked
+    // before session startup, native dialogs, tray registration or WebView.
+    unsafe {
+        let desktop = GetThreadDesktop(GetCurrentThreadId())?;
+        GetUserObjectInformationW(
+            HANDLE(desktop.0),
+            UOI_NAME,
+            Some(name.as_mut_ptr().cast()),
+            std::mem::size_of_val(&name) as u32,
+            None,
+        )?;
+    }
+    let actual = String::from_utf16(name.split(|v| *v == 0).next().unwrap_or_default())?;
+    if !actual.starts_with("RmtArchitecture-") || expected != actual.as_str() {
+        return Err("测试程序未继承独立桌面，已取消启动。".into());
+    }
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(all(windows, feature = "distribution-test"))]
+    check_test_desktop()?;
     let result = launch();
-    #[cfg(windows)]
+    #[cfg(all(windows, not(all(debug_assertions, feature = "architecture-e2e"))))]
     if let Err(error) = &result {
         use std::os::windows::io::AsRawHandle;
         // Explorer has no stderr. Keep redirected CLI and test launches non-modal.

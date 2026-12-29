@@ -3,7 +3,7 @@
 use super::{CONFLICT, Manager, library::Book, references, shared_links};
 use crate::plugins::digest;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use rmt_workbench::storage;
+use rmt_runtime::storage;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashSet},

@@ -25,12 +25,16 @@ const el=selector=>'document.querySelector('+JSON.stringify(selector)+')'
 const read=role('tool-policy')+'[data-tool="read_file"]'
 const plugin=role('plugin-policy')+'[data-plugin="rmt-files"]'
 const migration=role('policy-migration')+'[open]'
-let app
-const ui=expression=>app.main.eval(expression)
-const wait=expression=>app.main.wait(expression)
-const catalog=()=>ui("import('./protocol.js').then(({request})=>request('tools.catalog'))")
+let app,page
+const ui=expression=>page.eval(expression)
+const wait=expression=>page.wait(expression)
+const workspace=async id=>{
+  page=await app.main.workspace('rmt-'+id)
+  await wait(el(role(id==='macro'?'home-macro-new':'composer'))+'?.disabled===false')
+}
+const catalog=()=>app.main.eval("import('./protocol.js').then(({request})=>request('tools.catalog'))")
 const policy=async()=>(await catalog()).tools.find(t=>t.name==='read_file')
-const source=value=>setValue(app.main,role('policy-source'),value,'change')
+const source=value=>setValue(page,role('policy-source'),value,'change')
 async function click(selector){
   const node=el(selector)
   await wait(node+'?.getClientRects().length && !'+node+'.disabled && !'+node+'.closest("[inert]")')
@@ -40,7 +44,7 @@ async function start(items){
   if(app)await app.close()
   if(items)await writeFile(library,JSON.stringify({version:1,items}))
   app=await launch({home,port})
-  await wait(el(role('home-macro-new'))+'?.disabled===false')
+  await workspace('macro')
   await ui(`import('./protocol.js').then(({runtimeEvents})=>{
     window.policyTrace={steps:[],done:[]}
     runtimeEvents.addEventListener('macro.step',({detail:{step,result}})=>policyTrace.steps.push({step,result}))
@@ -51,10 +55,11 @@ async function change(selector,value){
   const target=el(selector)
   await wait(target+' && !'+target+'.disabled && !'+target+'.closest("[inert]")')
   await ui(target+'.dataset.old="true";true')
-  await setValue(app.main,selector,value,'change')
+  await setValue(page,selector,value,'change')
   await wait('!'+el(role('tool-refresh'))+'.disabled && '+target+'?.value==="'+value+'" && !'+target+'.dataset.old')
 }
 async function run(asks){
+  await workspace('macro')
   await trustFixtureMacro(ui,'child')
   await click('[data-macro-id="child"]')
   await ui('policyTrace.steps=[];policyTrace.done=[];true')
@@ -65,12 +70,14 @@ async function run(asks){
   const end=await wait('policyTrace.done[0]')
   assert.ok(!end.error && !end.cancelled,JSON.stringify(end))
   assert.ok(await ui('JSON.stringify(policyTrace.steps).includes("合成样本乙")'))
+  await workspace('chat')
   await click(role('new-chat'))
 }
 try{
   await mkdir(path.dirname(library))
   await writeFile(sample,'合成样本乙')
   await start([child])
+  await workspace('chat')
   const files=(await catalog()).plugins.find(p=>p.name==='rmt-files')
   const before=await policy()
   await click(role('tool-manage'))
@@ -139,7 +146,7 @@ try{
   await click(role('policy-later'))
   assert.equal(await readFile(file,'utf8'),old)
   await run(true)
-  await click(role('tool-manage'))
+  await workspace('macro')
   await click(role('policy-review'))
   await click(migration+' input[value=macro]')
   await click(role('policy-migrate'))
@@ -150,7 +157,6 @@ try{
   assert.equal((await catalog()).policyMigration.length,0)
   parent.triggers[0].seconds=1
   await start([child,parent])
-  await click(role('settings'))
   await click(role('security'))
   await click('.security [data-macro-id="parent"] '+role('permission-trust'))
   await wait(el('.security [data-macro-id="parent"]')+'.innerText.includes("已信任")')

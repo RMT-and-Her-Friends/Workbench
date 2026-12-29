@@ -3,6 +3,67 @@
 use super::*;
 use std::io::{Cursor, Read, Write};
 
+// Publish only the edges needed for scheduling. Script bytes stay behind
+// plugins.frontend and the caller's current stamp.
+pub(super) fn activation(module: &Value) -> Value {
+    let manifest = &module["manifest"];
+    let ids = |field: &str, key: Option<&str>| {
+        manifest[field]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| key.map_or(entry, |k| &entry[k]).as_str())
+            .collect::<Vec<_>>()
+    };
+    json!({"uses":manifest["uses"],"provides":manifest["provides"],
+        "commands":ids("commands", Some("id")), "calls":ids("calls", None)})
+}
+
+fn validate_required_operations(manifest: &Value) -> Result<(), String> {
+    let Some(required) = manifest.get("requiredOperations") else {
+        return Ok(());
+    };
+    let invalid = "必需方法必须属于 requiresServices，且方法名有效、非空、不重复。";
+    for (service, methods) in required.as_object().ok_or(invalid)? {
+        let methods = methods.as_array().ok_or(invalid)?;
+        let mut seen = std::collections::HashSet::new();
+        if !crate::domain::valid_tool_id(service)
+            || !matches!(manifest["requiresServices"][service].as_u64(), Some(1..))
+            || methods.is_empty()
+            || !methods.iter().all(|op| {
+                op.as_str()
+                    .is_some_and(|id| crate::domain::valid_tool_id(id) && seen.insert(id))
+            })
+        {
+            return Err(invalid.into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_initializers(manifest: &Value) -> Result<(), String> {
+    let Some(initializers) = manifest.get("initializesServices") else {
+        return Ok(());
+    };
+    let invalid = "只有工作区可以通过已声明的必需服务方法接管后台初始化。";
+    if manifest["layout"] != true
+        || !manifest["permissions"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|s| s == "workspace"))
+    {
+        return Err(invalid.into());
+    }
+    for (id, op) in initializers.as_object().ok_or(invalid)? {
+        if !crate::domain::valid_tool_id(id)
+            || !op.as_str().is_some_and(crate::domain::valid_tool_id)
+            || !matches!(manifest["requiresServices"][id].as_u64(), Some(1..))
+        {
+            return Err(invalid.into());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn read_module(
     root: &Path,
     settings: &Value,
@@ -18,6 +79,8 @@ pub(super) fn read_module(
         return Err(invalid.into());
     }
     let permissions = manifest["permissions"].as_array().ok_or(invalid)?;
+    validate_required_operations(manifest)?;
+    validate_initializers(manifest)?;
     if !inventory_only
         && !permissions.iter().all(|p| {
             matches!(
@@ -270,4 +333,41 @@ fn seed_packages(
         }
     }
     warnings
+}
+
+#[cfg(test)]
+mod manifest_tests {
+    use super::*;
+
+    #[test]
+    fn required_operations_bind_only_to_declared_hard_dependencies() {
+        let mut manifest = json!({"requiresServices":{"test":1},"uses":{"extra":1}});
+        assert!(validate_required_operations(&manifest).is_ok());
+        for invalid in [
+            json!({"extra":["save"]}),
+            json!({"missing":["read"]}),
+            json!({"test":[]}),
+            json!({"test":["read","read"]}),
+            json!({"test":["bad.name"]}),
+            json!({"test":[42]}),
+            json!(null),
+        ] {
+            manifest["requiredOperations"] = invalid;
+            assert!(validate_required_operations(&manifest).is_err());
+        }
+        manifest["requiredOperations"] = json!({"test":["read","save"]});
+        assert!(validate_required_operations(&manifest).is_ok());
+    }
+
+    #[test]
+    fn activation_catalog_exposes_only_dependency_edges() {
+        let module = json!({"manifest":{"commands":[{"id":"open","label":"private"}],
+            "calls":["go"],"provides":{"demo":1},"uses":{"example":2},"permissions":["storage"]},
+            "scripts":{"main.js":"not for catalog"}});
+        assert_eq!(
+            activation(&module),
+            json!({"commands":["open"],"calls":["go"],
+            "provides":{"demo":1},"uses":{"example":2}})
+        );
+    }
 }

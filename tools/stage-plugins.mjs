@@ -2,6 +2,7 @@
 import {execFileSync} from 'node:child_process'
 import {createHash} from 'node:crypto'
 import {tmpdir} from 'node:os'
+import {checkRelease} from './check-release-versions.mjs'
 import {workspaceAssets} from './workspace-assets.mjs'
 import {copyFileSync, mkdtempSync, rmSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs'
 import path from 'node:path'
@@ -40,6 +41,7 @@ export function stagePlugins(profile) {
   const binary=readFileSync(path.join(staged.output,staged.host.exe))
   const features=[
     ['RMT-DISTRIBUTION-TEST-V1','distribution-test'],
+    ['RMT-ARCHITECTURE-REVIEW-V1','architecture-e2e'],
     ['RMT-LOCAL-PACKAGE-V1','local-package'],
     ['RMT-BUILD-SANDBOX-V1','sandbox-e2e']
   ].filter(([marker])=>binary.includes(marker)).map(([,feature])=>feature)
@@ -192,6 +194,9 @@ if (process.argv[1] && path.relative(process.argv[1],fileURLToPath(import.meta.u
   if(process.argv[2]==='--ui'){
     const folder=process.argv[3]
     if(!folder||!/^(?:examples\/)?[-A-Za-z0-9_]+$/.test(folder))throw new Error('Expected a folder name under packs/')
+    const defaults=JSON.parse(readFileSync(path.join(root,'packs/frontend.json'),'utf8'))
+    const name=folder==='workbench'?'rmt-workbench-ui':'rmt-'+folder
+    if(Object.hasOwn(defaults,name))checkRelease({only:name})
     const dir=directory(directory(root,'dist'),'plugins')
     console.log(path.join(dir,packageUI(path.join(root,'packs',folder),dir)))
   }else stagePlugins(process.argv.includes('--release') ? 'release' : 'debug')

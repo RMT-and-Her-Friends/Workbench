@@ -416,7 +416,7 @@ Windows 可执行 `npm run test:views:e2e`。测试会将示例打成临时 ZIP�
 $env:RMT_RELEASE_PUBLIC_KEY = node tools/sign-release.mjs public $key
 npm run package:windows
 npm run package:ui-plugin -- workbench
-node tools/sign-release.mjs plugin dist/plugins/rmt-workbench-ui-1.5.0.zip $key dist/workbench-1.5.0.rmtplugin
+node tools/sign-release.mjs plugin dist/plugins/rmt-workbench-ui-1.6.0.zip $key dist/workbench-1.6.0.rmtplugin
 node tools/sign-release.mjs plugin $zip $key dist/basic.rmtplugin
 ```
 

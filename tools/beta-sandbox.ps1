@@ -36,17 +36,7 @@ foreach ($folder in 'packs/examples','conformance','tools') {
     }
 }
 if ($InputTests) {
-    $build=cargo test --locked -p rmt-input -p rmt-workbench --bins --no-run --message-format=json
-    Assert-BuildSuccess
-    foreach ($line in $build) {
-        $event=ConvertFrom-Json $line
-        if ($event.executable -and $event.profile.test) {
-            Copy-Item -LiteralPath $event.executable -Destination "$inbox\$($event.target.name)-test.exe"
-        }
-    }
-    foreach ($bin in 'rmt-input-test.exe','rmt-workbench-test.exe') {
-        if (!(Test-Path -LiteralPath "$inbox\$bin")) { throw "Missing $bin" }
-    }
+    & "$PSScriptRoot\stage-input-tests.ps1" -Destination $inbox
 }
 $src=[System.Security.SecurityElement]::Escape($inbox)
 $dst=[System.Security.SecurityElement]::Escape($logs)

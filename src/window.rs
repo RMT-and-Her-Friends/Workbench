@@ -225,7 +225,6 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
     #[cfg(windows)]
     let mut task_windows = crate::overlay::TaskWindows::default();
     let mut review: Option<crate::review::Pending> = None;
-    let mut review_serial = 0_u64;
     events.run(move |event, _target, flow| {
         let _keep_alive = (&window, &context, &lease);
         // A display surface must never close, resize or persist geometry for the main window.
@@ -241,12 +240,14 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
             } | Event::UserEvent(host::Event::Window(_))
         );
         match event {
-            Event::UserEvent(host::Event::Review(raw, plan)) => {
-                if review.is_none() && closing.is_none() {
-                    review_serial += 1;
+            Event::UserEvent(host::Event::Review(review_serial, raw, plan)) => {
+                if !task_inbox.reviewing(review_serial) {
+                    // The request was cancelled before the prompt opened.
+                } else if review.is_none() && closing.is_none() {
                     match crate::review::Pending::open(&window, &proxy, review_serial, plan, raw) {
                         Ok(pending) => review = Some(pending),
                         Err(raw) => {
+                            task_inbox.finish_review(review_serial);
                             let _ = proxy.send_event(host::Event::Reply(host::failure(
                                 &raw,
                                 "reviewUnavailable",
@@ -254,6 +255,7 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
                         }
                     }
                 } else {
+                    task_inbox.finish_review(review_serial);
                     let _ = proxy.send_event(host::Event::Reply(host::failure(&raw, "stateBusy")));
                 }
             }
@@ -262,6 +264,7 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
                     && let Some(pending) = review.take()
                     && let Some((tx, _)) = &worker
                     && let Some(reply) = task_inbox.reviewed(
+                        id,
                         tx,
                         &pending.raw,
                         approved && Instant::now() < pending.deadline,

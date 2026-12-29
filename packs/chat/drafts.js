@@ -56,6 +56,7 @@ export function draftBook({uuid,report,storage = () => globalThis.workspaceStora
   }
   return {
     open,edit,flush,
+    snapshot:()=>[...records.values()],
     has:chat => records.has('chat.'+chat.id),
     list:query => [...records.values()].filter(item => item.key.startsWith('new.') &&
       (!query || item.text.toLowerCase().includes(query))).sort((a,b) => b.updated - a.updated)

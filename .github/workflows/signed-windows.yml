@@ -47,6 +47,8 @@ jobs:
       - run: python -I tools/openssh-release.py pin
         env:
           RELEASE_PUBLIC_KEY: ${{ secrets.RELEASE_PUBLIC_KEY }}
+      - run: node tools/check-release-versions.mjs
+      - run: node tools/check-release-versions.mjs --bundle
       - run: rustup default stable
       - run: npm ci --prefix packs/browser --omit=dev --ignore-scripts --no-audit --no-fund
       - run: cargo build --workspace --release --locked

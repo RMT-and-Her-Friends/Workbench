@@ -407,7 +407,7 @@ export async function activate(ctx){
         chat.revision = receipt.revision
         chat.title = receipt.title
       } catch (error) {
-        if (error.code === 'hostTimeout' || error.code === 'disconnected') {
+        if (['writeUnknown','hostTimeout','disconnected'].includes(error.code)) {
           await request('ai.stop',{id:turn.id}).catch(()=>{})
           return notify('未能确认生成已启动，已请求停止。草稿已保留，请核对历史后再试。')
         }
@@ -734,6 +734,7 @@ export async function activate(ctx){
   }
   ctx.workspace.register({
     resize,
+    recovery:()=>({drafts:drafts.snapshot(),unsaved:[...new Set([...unsaved,...writes.keys()])]}),
     review:plugin=>({running:[...jobs.values()].filter(job=>job.plugins.has(plugin)).map(job=>'对话已选择相关工具 · '+job.chat.title+' · '+job.id)}),
     async prepareDisable(){
       if(dispatches.size||preparing.size||[...jobs.values()].some(job=>job.publishing))throw new Error('请先完成发送或重试。')

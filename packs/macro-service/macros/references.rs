@@ -3,7 +3,7 @@
 //! Loading v2 verifies the projection before it can become a run snapshot.
 use super::{DAMAGED, input_links, key, shared_links};
 use crate::plugins::digest;
-use rmt_workbench::storage;
+use rmt_runtime::storage;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 

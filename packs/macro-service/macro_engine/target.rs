@@ -562,6 +562,20 @@ impl Target {
                 )?)
             }
         };
+        // Unit tests of repair and retry use a stable, synthetic desktop.
+        // The real desktop can have no foreground window in a CI session.
+        #[cfg(test)]
+        if window.is_none()
+            && let Some(stamp) = run.desktop_fixture
+        {
+            let area = Area {
+                left: 0,
+                top: 0,
+                width: 800,
+                height: 600,
+            };
+            return self.act_in_area(run, None, area, emit, |_, _| Ok(stamp.into()));
+        }
         let (area, _) = geometry(window, run)?;
         #[cfg(windows)]
         let stop = run.stop;

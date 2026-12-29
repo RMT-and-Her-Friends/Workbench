@@ -1,9 +1,10 @@
 //! Shared, host-managed consent and dispatch for a chat generation or a local macro run.
 //! The caller resolves an entry from the native registry. Tool data never supplies code.
-use crate::{
+use rmt_service_sdk::{
     domain::{CallError, ClickCheck, Dispatch, Effect, Entry},
-    tools,
+    journal, trace,
 };
+use rmt_tool_contract::{policy, tools};
 use serde_json::{Value, json};
 use std::{
     cell::Cell,
@@ -18,14 +19,14 @@ use std::{
 };
 
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(180);
-pub(crate) use crate::domain::CANCELLED;
+pub use rmt_service_sdk::domain::CANCELLED;
 // A failed checkpoint or disconnected reporter aborts the host operation.
 // Keep this signal distinct from arbitrary text supplied by tools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Cancelled;
+pub struct Cancelled;
 
 // Only time actually spent paused is excluded from action deadlines.
-pub(crate) type Checkpoint = Result<Option<std::ops::Range<Instant>>, Cancelled>;
+pub type Checkpoint = Result<Option<std::ops::Range<Instant>>, Cancelled>;
 
 impl From<Cancelled> for String {
     fn from(_: Cancelled) -> Self {
@@ -109,7 +110,7 @@ impl Approval {
         prompt: Prompt,
         show: impl FnOnce(String) -> Result<(), String>,
     ) -> Result<Option<Decision>, String> {
-        let ticket = rmt_workbench::token().map_err(|_| "无法创建授权请求。")?;
+        let ticket = rmt_runtime::token().map_err(|_| "无法创建授权请求。")?;
         let (tx, rx) = mpsc::channel();
         *self.0.lock().map_err(|_| STALE)? = Some(Pending {
             ticket: ticket.clone(),
@@ -199,7 +200,7 @@ pub struct Grants {
 
 // One implicit ID lives for the whole action, including its automatic
 // retries. Explicit list_windows IDs retain their separate listing lifetime.
-pub(crate) struct ForegroundWindow<'a> {
+pub struct ForegroundWindow<'a> {
     grants: &'a Grants,
     id: String,
 }
@@ -323,7 +324,8 @@ impl<'a> ToolSession<'a> {
     #[cfg(windows)]
     pub fn foreground_window(&self) -> Result<ForegroundWindow<'a>, String> {
         self.check()?;
-        let (id, title) = rmt_window::foreground_window(crate::domain::window_session()?)?;
+        let (id, title) =
+            rmt_window::foreground_window(rmt_service_sdk::domain::window_session()?)?;
         self.grants.bind_foreground(id, title)
     }
 
@@ -418,7 +420,7 @@ impl<'a> ToolSession<'a> {
             Ok(action) => action,
             Err(message) => return step.error("invalid_arguments", &message),
         };
-        if !local && action.input.len() > crate::domain::STEP_INPUT_LIMIT {
+        if !local && action.input.len() > rmt_service_sdk::domain::STEP_INPUT_LIMIT {
             return step.error(
                 "invalid_arguments",
                 "工具参数过长，无法完整显示和保存，请缩短后重试。",
@@ -442,7 +444,7 @@ impl<'a> ToolSession<'a> {
         };
         let bundled = entry.spec["group"]
             .as_str()
-            .and_then(|group| crate::plugins::bundled_tool(group, name));
+            .and_then(|group| policy::bundled_tool(group, name));
         let mut local_preview = false;
         if entry.spec["approval"] == true {
             let key = Permission::for_action(entry, &step.input, &action.args);
@@ -534,15 +536,15 @@ impl<'a> ToolSession<'a> {
             step.show("running", "")?;
         }
         self.check()?;
-        let trace = crate::trace::current();
-        if crate::journal::enabled("mcp", "debug") {
+        let trace = trace::current();
+        if journal::enabled("mcp", "debug") {
             let fields: Vec<_> = action
                 .args
                 .keys()
                 .filter(|k| entry.spec["parameters"]["properties"].get(k).is_some())
                 .take(32)
                 .collect();
-            crate::journal::record(
+            journal::record(
                 "mcp",
                 "debug",
                 &trace,
@@ -567,11 +569,11 @@ impl<'a> ToolSession<'a> {
             Ok(Ok(_)) => ("info", "调用完成"),
             _ => ("error", "调用失败"),
         };
-        if crate::journal::enabled("mcp", level) {
+        if journal::enabled("mcp", level) {
             let mut meta = json!({"plugin":entry.spec["plugin"],"server":entry.spec["server"],"name":name,"seq":step.seq,
                 "elapsedMs":started.elapsed().as_millis(),"origin":if local {"macro"}else{"ai"}});
             if let Ok(Ok(value)) = &result
-                && crate::journal::enabled("mcp", "debug")
+                && journal::enabled("mcp", "debug")
             {
                 for field in ["found", "matched", "invoked", "updated"] {
                     if let Some(flag) = value[field].as_bool() {
@@ -579,7 +581,7 @@ impl<'a> ToolSession<'a> {
                     }
                 }
             }
-            crate::journal::record("mcp", level, &trace, &format!("{name} · {state}"), meta);
+            journal::record("mcp", level, &trace, &format!("{name} · {state}"), meta);
         }
         let result = result?;
         self.check()?;
@@ -701,7 +703,7 @@ impl<'a> ToolSession<'a> {
 }
 
 #[derive(Default, Clone, Copy)]
-pub(crate) enum TargetStep<'a> {
+pub enum TargetStep<'a> {
     #[default]
     None,
     Lookup,
@@ -714,8 +716,8 @@ pub struct Step<'a> {
     name: &'a str,
     input: String,
     report: &'a dyn Fn(Value) -> bool,
-    pub(crate) target: TargetStep<'a>,
-    pub(crate) selector: Option<&'a Value>,
+    pub target: TargetStep<'a>,
+    pub selector: Option<&'a Value>,
 }
 
 impl<'a> Step<'a> {

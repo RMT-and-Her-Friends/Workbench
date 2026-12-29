@@ -1,0 +1,45 @@
+[package]
+name = "rmt-macro-service"
+version = "1.5.0"
+edition = "2024"
+rust-version = "1.92"
+license.workspace = true
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[[bin]]
+name = "rmt-macro-service"
+path = "main.rs"
+
+[dependencies]
+rmt-protocol.workspace = true
+rmt-runtime.workspace = true
+rmt-service-sdk.workspace = true
+rmt-tool-contract.workspace = true
+rmt-tool-executor.workspace = true
+rmt-window = { path = "../window" }
+base64 = "0.23"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+rmt-image = { path = "../image" }
+rmt-legacy-import = { path = "../legacy-import" }
+rmt-local-path = { path = "../local-path" }
+rmt-value = { path = "../value" }
+dunce = "1"
+jiff = { version = "1.1", default-features = false, features = ["std"] }
+regex = "1"
+
+[target.'cfg(windows)'.dependencies]
+png = "0.18"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_SystemInformation", "Win32_System_Com", "Win32_UI_Accessibility",
+    "Win32_System_SystemServices",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

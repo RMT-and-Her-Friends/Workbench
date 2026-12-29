@@ -1,13 +1,7 @@
-use serde::Deserialize;
+pub use rmt_protocol::{Request, failure};
 use serde_json::{Value, json};
 use tao::event_loop::EventLoopProxy;
-#[cfg(test)]
-#[path = "../packs/macro-service/inbox.rs"]
-pub(crate) mod executor_inbox;
 pub(crate) mod inbox;
-#[cfg(test)]
-#[path = "../packs/macro-service/receipts.rs"]
-mod receipts;
 mod tasks;
 mod workbench;
 use tokio::sync::oneshot;
@@ -17,7 +11,7 @@ pub(crate) use workbench::serve;
 pub enum Event {
     Window(crate::chrome::Action),
     CloseWindow,
-    Review(String, crate::review::Plan),
+    Review(u64, String, crate::review::Plan),
     Reviewed(u64, bool),
     #[cfg(windows)]
     Surface(String),
@@ -38,28 +32,7 @@ pub enum Event {
     Exit,
 }
 
-pub fn failure(message: &str, code: &'static str) -> String {
-    // A rejected IPC request can contain chat history or credentials. Only
-    // deserialize the two fields needed to route the failure to its caller.
-    #[derive(Default, Deserialize)]
-    struct Envelope {
-        epoch: String,
-        id: u64,
-    }
-
-    let Envelope { epoch, id } = serde_json::from_str(message).unwrap_or_default();
-    json!({"epoch":epoch,"id":id,"error":{"code":code}}).to_string()
-}
 pub(crate) type Proxy = EventLoopProxy<Event>;
-
-#[derive(Deserialize, serde::Serialize)]
-pub(crate) struct Request {
-    pub epoch: String,
-    pub id: u64,
-    pub method: String,
-    #[serde(default)]
-    pub params: Value,
-}
 
 pub(crate) fn send(proxy: &Proxy, value: Value) -> bool {
     proxy.send_event(Event::Reply(value.to_string())).is_ok()

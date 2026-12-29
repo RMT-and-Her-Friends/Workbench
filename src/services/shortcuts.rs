@@ -257,3 +257,121 @@ impl Hotkeys {
         Vec::new()
     }
 }
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_9, VK_A, VK_F24, VK_NUMPAD9, VK_Q};
+
+    #[test]
+    fn private_notification_reaches_the_emergency_listener() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            System::Threading::GetCurrentThreadId,
+            UI::WindowsAndMessaging::PostThreadMessageW,
+        };
+        let (stop, stopped) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        // A private thread notification exercises the same drain path as
+        // RegisterHotKey without registering a shortcut or synthesizing input.
+        let _listener = Emergency::spawn(
+            move || stop.send(()).unwrap(),
+            move |keys| {
+                keys.drain();
+                keys.ids.get_mut().insert(0x4000, Some(STOP.into()));
+                tx.send(unsafe { GetCurrentThreadId() }).is_ok()
+            },
+        )
+        .unwrap();
+        let thread = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        unsafe { PostThreadMessageW(thread, WM_HOTKEY, WPARAM(0x4000), LPARAM(0)).unwrap() };
+        stopped.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn a_queued_press_cannot_follow_a_shortcut_to_its_new_window() {
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            System::Threading::GetCurrentThreadId,
+            UI::WindowsAndMessaging::PostThreadMessageW,
+        };
+        // Only post notifications to this test thread. No system shortcuts
+        // are registered, and no key events are sent to other applications.
+        let mut keys = Hotkeys::default();
+        keys.drain(); // Create the thread message queue.
+        let post = |id| unsafe {
+            PostThreadMessageW(GetCurrentThreadId(), WM_HOTKEY, WPARAM(id), LPARAM(0)).unwrap()
+        };
+        post(0x4000);
+        keys.ids.get_mut().insert(0x4000, None);
+        keys.ids.get_mut().insert(0x4001, Some("F15".into()));
+        post(0x4001);
+        let events = keys.drain();
+        assert!(!keys.ids.get_mut().contains_key(&0x4000));
+        keys.ids.get_mut().clear();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].key, "F15");
+        assert!(keys.drain().is_empty());
+    }
+
+    #[test]
+    fn canonical_shortcuts_include_no_repeat_and_emergency_stop() {
+        assert_eq!(parse("F1"), Some((MOD_NOREPEAT, VK_F1)));
+        assert_eq!(parse("F24"), Some((MOD_NOREPEAT, VK_F24)));
+        assert_eq!(
+            parse("Ctrl+Alt+End"),
+            Some((MOD_NOREPEAT | MOD_CONTROL | MOD_ALT, VK_END))
+        );
+        assert_eq!(
+            parse("Ctrl+Alt+Shift+A"),
+            Some((MOD_NOREPEAT | MOD_CONTROL | MOD_ALT | MOD_SHIFT, VK_A))
+        );
+        assert_eq!(
+            parse("Shift+Numpad9"),
+            Some((MOD_NOREPEAT | MOD_SHIFT, VK_NUMPAD9))
+        );
+        assert_ne!(parse("Alt+9"), parse("Alt+Numpad9"));
+    }
+
+    #[test]
+    fn bare_keys_keep_no_repeat() {
+        for (key, vk) in [
+            ("Q", VK_Q),
+            ("9", VK_9),
+            ("Numpad9", VK_NUMPAD9),
+            ("Space", VK_SPACE),
+            ("End", VK_END),
+            ("ArrowUp", VK_UP),
+            ("Esc", VK_ESCAPE),
+        ] {
+            assert_eq!(parse(key), Some((MOD_NOREPEAT, vk)), "{key}");
+        }
+    }
+
+    #[test]
+    fn reject_noncanonical_shortcuts() {
+        for key in [
+            "",
+            "q",
+            "Ctrl",
+            "Numpad10",
+            "F0",
+            "F01",
+            "F+1",
+            "Ctrl+F25",
+            "Alt+Ctrl+F1",
+            "Ctrl+Ctrl+A",
+            "Ctrl+",
+            "Ctrl++A",
+            "Ctrl+a",
+            "Ctrl+Numpad10",
+            "Alt+Esc ",
+            "shift+Space",
+            "Ctrl+未知",
+        ] {
+            assert_eq!(parse(key), None, "{key}");
+        }
+    }
+}

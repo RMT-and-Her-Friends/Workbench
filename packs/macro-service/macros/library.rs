@@ -2,7 +2,7 @@
 //! self-contained and is published by a single atomic replacement.
 use super::{CONFLICT, DAMAGED, key, references, triggers::Binding, validate};
 use crate::plugins::digest;
-use rmt_workbench::storage;
+use rmt_runtime::storage;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},

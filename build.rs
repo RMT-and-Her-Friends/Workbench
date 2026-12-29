@@ -13,12 +13,15 @@ fn digest(bytes: &[u8]) -> String {
 fn main() {
     // Only the allowlist ships in the executable. The ZIPs can be removed,
     // installed or updated independently through the normal plugin manager.
-    println!("cargo:rerun-if-changed=packs/frontend.json");
-    let files: BTreeMap<String, Vec<String>> =
-        serde_json::from_slice(&fs::read("packs/frontend.json").unwrap()).unwrap();
+    let minimal = env::var_os("CARGO_FEATURE_NATIVE_SERVICES").is_none();
+    let files: BTreeMap<String, Vec<String>> = if minimal {
+        BTreeMap::new()
+    } else {
+        println!("cargo:rerun-if-changed=packs/frontend.json");
+        serde_json::from_slice(&fs::read("packs/frontend.json").unwrap()).unwrap()
+    };
     let mut hashes = BTreeMap::new();
     let mut migrations = BTreeMap::new();
-    let minimal = env::var_os("CARGO_FEATURE_NATIVE_SERVICES").is_none();
     let mut shell_version = None;
     let mut workbench = BTreeMap::new();
     // The staging tool hashes generated JS before archiving. A bare cargo
@@ -28,9 +31,6 @@ fn main() {
         .map(|s| serde_json::from_str(&s).unwrap())
         .unwrap_or_default();
     'plugin: for (name, mut paths) in files {
-        if minimal {
-            continue;
-        }
         let dir = match name.as_str() {
             "rmt-workbench-ui" => "packs/workbench".to_owned(),
             _ => format!("packs/{}", name.strip_prefix("rmt-").unwrap()),

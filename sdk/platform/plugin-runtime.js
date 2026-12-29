@@ -3,18 +3,17 @@ import {canSubscribe,updateServiceContracts} from './service-contracts.js'
 import {migrateWorkspaceStorage,catalogOrder} from './workbench-state.js'
 import {setUIContributions} from './contributions.js'
 import {createWorkbench} from './workbench-sdk.js'
+import {createLifecycle} from './lifecycle.js'
 import {h,icon} from './dom.js'
 import {request,runtimeEvents} from './protocol.js'
 
 // Receipts, background updates and the initial catalog share one revision.
 const accept=catalogOrder()
-let latest,workspaces
+let latest,runtime
 export async function changePlugin(params){
-  if(!params.enabled){
-    try{await workspaces.get(params.name)?.prepareDisable?.()}
-    catch(error){throw Object.assign(error,{detail:error.detail||error.message})}
-  }
-  return request('plugins.setEnabled',params)
+  const send=()=>request('plugins.setEnabled',params)
+  try{return await (runtime?runtime.change(params,send):send())}
+  catch(error){throw Object.assign(error,{detail:error.detail||error.message})}
 }
 export function publishCatalog(detail){
   if(!accept(detail.catalogRevision))return
@@ -26,24 +25,25 @@ export function publishCatalog(detail){
 runtimeEvents.addEventListener('tools.changed',({detail})=>publishCatalog(detail))
 
 export function initPlugins(tasks,notify,uuid,shell){
-  workspaces=shell.workspaces
+  const workspaces=shell.workspaces
+  const lifecycle=createLifecycle(workspaces,{notify})
   const surfaces=new Map(),commandListeners=new Set()
 
   const send=message=>window.rmtPost('surface:'+JSON.stringify(message))
   window.rmtSurfaceMessage=(key,data)=>surfaces.get(key)?.(data)
   const platform={
-    isolate,
+    isolate,lifecycle,
     commandsChanged:()=>{for(const fn of commandListeners)fn()},
-    serviceCatalog:()=>request('services.list'),
+    serviceCatalog:(consumer,signal)=>request('services.list',consumer,signal),
     callService:(args,signal)=>request('services.call',args,signal),
     canSubscribe,
     watchService(topic,listener,signal){
-      runtimeEvents.addEventListener('services.event.'+topic,({detail})=>listener(detail),{signal})
+      runtimeEvents.addEventListener('services.event.'+topic,({detail,providerStamp})=>listener(detail,providerStamp),{signal})
     },
-    context({name,stamp,manifest,html,signal,own,require}){
+    context({name,stamp,manifest,html,signal,own,require,available}){
       const nodes=new Set()
       function mount(slot,el){
-        if(signal.aborted||!manifest.views?.includes(slot))throw new Error('未声明视图 '+slot)
+        if(!available()||!manifest.views?.includes(slot))throw new Error('未声明视图 '+slot)
         const anchor=document.querySelector('template[data-slot="'+CSS.escape(slot)+'"]')
         const parent=Object.hasOwn(shell.slots??{},slot)&&shell.slots[slot]
         if(parent instanceof Element)parent.append(el)
@@ -89,7 +89,7 @@ export function initPlugins(tasks,notify,uuid,shell){
         closeAgain(){require('workspace');window.rmtRequestClose?.()},
         catalog(fn){
           require('tools.catalog')
-          runtimeEvents.addEventListener('catalog',({detail})=>fn(detail),{signal})
+          runtimeEvents.addEventListener('catalog',({detail})=>{if(available())fn(detail)},{signal})
           return latest
         },
         async tools(method,params){
@@ -109,7 +109,7 @@ export function initPlugins(tasks,notify,uuid,shell){
         },
         commands(fn){
           const ids=()=>manifest.calls?.filter(id=>sdk.has(id))??[]
-          const handle=()=>fn(ids())
+          const handle=()=>{if(available())fn(ids())}
           commandListeners.add(handle)
           own(()=>commandListeners.delete(handle))
           return ids()
@@ -144,7 +144,7 @@ export function initPlugins(tasks,notify,uuid,shell){
                !/^(?:Ctrl|Meta|Alt)\+(?:Shift\+)?(?:Key[A-Z]|Digit[0-9]|Enter)$/.test(chord))
               throw Error('未声明或无效的工作区快捷键')
             const fn=e=>{
-              if(e.defaultPrevented||e.repeat||e.isComposing||document.body.inert||
+              if(!available()||e.defaultPrevented||e.repeat||e.isComposing||document.body.inert||
                 e.target?.closest?.('dialog,input,textarea,select,[contenteditable]'))return
               const actual=[e.ctrlKey&&'Ctrl',e.metaKey&&'Meta',e.altKey&&'Alt',e.shiftKey&&'Shift',e.code].filter(Boolean).join('+')
               if(actual===chord){e.preventDefault();run()}
@@ -180,6 +180,7 @@ export function initPlugins(tasks,notify,uuid,shell){
             created=true
             const key=uuid()
             surfaces.set(key,data=>{
+              if(!available())return
               if(data?.error)return notify(name+' 无法创建桌面窗口。')
               try{onMessage(data)}catch(e){notify(e.message)}
             })
@@ -191,8 +192,9 @@ export function initPlugins(tasks,notify,uuid,shell){
     }
   }
   const sdk=createWorkbench({tasks,platform,report:e=>notify(e.message),
-    async load(name,stamp){
-      const mod=await request('plugins.frontend',{name,stamp})
+    async load(name,stamp,signal){
+      const mod=await request('plugins.frontend',{name,stamp},signal)
+      signal.throwIfAborted()
       if(mod.storageMigration){
         try{migrateWorkspaceStorage(localStorage,name,mod.storageMigration)}
         catch{notify('旧工作区设置暂未迁移，请检查本地存储。')}
@@ -206,5 +208,8 @@ export function initPlugins(tasks,notify,uuid,shell){
     if(target&&!target.native&&!target.external&&['pause','resume','stop'].includes(action))tasks.control(target,action)
   }
   window.rmtShowTasks=id=>sdk.has('tasks.open')?sdk.execute('tasks.open',id):notify('请先启用提供任务详情的插件。')
-  return sdk
+  runtime=sdk
+  return {...sdk,lifecycle,
+    restart:ticket=>lifecycle.change([...workspaces.keys()],()=>request('updates.restart',{ticket,confirmed:true})),
+    close:options=>lifecycle.close({post:message=>window.rmtPost(message),exit:()=>window.rmtPost('close'),...options})}
 }

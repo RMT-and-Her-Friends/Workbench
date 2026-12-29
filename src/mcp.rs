@@ -1,12 +1,12 @@
 //! Workbench MCP client. Only the host decides what a selected tool may do.
-mod definition;
+use rmt_tool_contract::definition;
 #[cfg(test)]
 mod instance_tests;
 #[cfg(test)]
 pub(crate) use definition::current_definition;
 mod instances;
 mod logging;
-mod macro_history;
+use rmt_tool_contract::history::History;
 mod names;
 mod packages;
 mod preview;
@@ -17,17 +17,18 @@ use crate::domain::{
     window_session,
 };
 use crate::journal;
-use crate::permissions::{self, Book, Domain, Target};
+use crate::permissions::{self, Book, Domain, Target, ToolGrant, ToolSet, policy_scopes};
 use crate::plugins::{self, Catalog, Change, Instance, Launch};
 pub(crate) use instances::Monitor;
 use instances::{Binding, CallTracker, Endpoint, InstanceData, ManagedChild, Processes};
 use logging::{SessionLog, label};
 use rmcp::{
     ClientHandler, RoleClient, ServiceExt,
-    model::{CallToolRequestParams, CallToolResult, PaginatedRequestParams, Tool, ToolAnnotations},
+    model::{CallToolRequestParams, CallToolResult, PaginatedRequestParams, Tool},
     service::{NotificationContext, RunningService},
     transport::TokioChildProcess,
 };
+use rmt_tool_contract::{catalog::Audience, definition::valid_flow};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -53,7 +54,19 @@ const CALL_LIMIT: Duration = Duration::from_secs(35);
 const DISCONNECTED: &str = "工具服务断开，操作可能已经执行，未自动重试。";
 const EXTERNAL_FAILURE: &str = "外部服务报告工具执行失败。";
 
-impl Dispatch<'_> {
+// A transport request carries the check, but only the host can bind it to
+// an approved input provider and revalidate the target immediately before use.
+trait DispatchCheck {
+    fn prepare_click(
+        &self,
+        bundled_input_version: Option<&str>,
+        name: &str,
+        args: &mut Arguments,
+        check: impl FnOnce() -> Result<(), CallError>,
+    ) -> Result<(), CallError>;
+}
+
+impl DispatchCheck for Dispatch<'_> {
     fn prepare_click(
         &self,
         bundled_input_version: Option<&str>,
@@ -135,102 +148,6 @@ fn window_dispatch_requires_the_original_foreground_binding_and_live_permission(
     });
 }
 
-// Compatibility only affects saved macro steps. Pin the entire new definition,
-// including outputs, before exposing a specific predecessor. The historical
-// fingerprint folds destructiveHint into readOnly, so verify it separately.
-fn saved_macro_definition(
-    external: bool,
-    spec: &Value,
-    hints: Option<&ToolAnnotations>,
-) -> Option<&'static plugins::SavedMacro> {
-    if external {
-        return None;
-    }
-    let policy = plugins::bundled_tool(spec["server"].as_str()?, spec["rawName"].as_str()?)?
-        .saved_macro
-        .as_ref()?;
-    let hints = hints?;
-    (spec["legacyDefinition"] == policy.current
-        && hints.read_only_hint == spec["readOnly"].as_bool()
-        && hints.open_world_hint == Some(false)
-        && hints.destructive_hint == Some(policy.destructive))
-    .then_some(policy)
-}
-
-#[test]
-fn saved_steps_only_accept_an_audited_builtin_definition_pair() {
-    let mut spec = json!({
-        "plugin":"rmt-files","server":"files","group":"files",
-        "name":"read_file","rawName":"read_file","title":"读取文本文件",
-        "description":"经用户批准，读取指定本机绝对路径的 UTF-8 文本文件，最大 16 KiB。禁止访问敏感文件和链接。",
-        "policyKey":plugins::digest(&serde_json::to_vec(&("files", "read_file")).unwrap()),
-        "readOnly":true,"localOnly":true,"confirm":"chat","approval":true,
-        "parameters":{"type":"object","additionalProperties":false,"required":["path"],
-            "properties":{"path":{"type":"string","minLength":1,"maxLength":1024}}},
-        "outputSchema":null
-    });
-    let digest = |value: &Value| plugins::digest(&serde_json::to_vec(value).unwrap());
-    let old = digest(&spec);
-    spec["parameters"]["properties"]["path"]["title"] = json!("文件路径");
-    spec["outputSchema"] = json!({"type":"object","additionalProperties":false,"required":["text"],
-        "properties":{"text":{"type":"string","title":"正文"}}});
-    let hints = ToolAnnotations::new()
-        .read_only(true)
-        .destructive(false)
-        .open_world(false);
-    let check = |mut spec: Value, external, hints| {
-        spec["legacyDefinition"] = json!(digest(&spec));
-        saved_macro_definition(external, &spec, hints).map(|policy| policy.previous.as_str())
-    };
-    assert_eq!(check(spec.clone(), false, Some(&hints)), Some(old.as_str()));
-    assert_eq!(check(spec.clone(), true, Some(&hints)), None);
-    assert_eq!(check(spec.clone(), false, None), None);
-    let destructive = hints.clone().destructive(true);
-    assert_eq!(check(spec.clone(), false, Some(&destructive)), None);
-    for (path, value) in [
-        ("/plugin", json!("other")),
-        ("/parameters/properties/path/maxLength", json!(2048)),
-        ("/outputSchema/properties/text/type", json!("array")),
-        ("/confirm", json!("once")),
-    ] {
-        let mut changed = spec.clone();
-        *changed.pointer_mut(path).unwrap() = value;
-        assert_eq!(check(changed, false, Some(&hints)), None);
-    }
-}
-
-// Presentation only. Never derive grants from source labels or tool metadata.
-fn policy_scopes(spec: &Value) -> Vec<Domain> {
-    let mut sources = vec![];
-    if spec.get("flow").is_none() && spec["macro"]["macroOnly"] != true {
-        sources.push(Domain::Chat);
-        if spec["group"] == "external" && spec["macro"]["trigger"]["mode"] != "event" {
-            sources.push(Domain::View);
-        }
-    }
-    if spec["group"] != "conversation" {
-        sources.extend([Domain::Macro, Domain::Recording]);
-    }
-    sources
-}
-
-fn valid_flow(spec: &Value) -> bool {
-    spec["parameters"]["properties"]["_flow"]["type"] == "object"
-        && spec["flow"].get("probe").is_none_or(Value::is_boolean)
-        && spec["flow"].get("loop").is_none_or(Value::is_boolean)
-        && spec["flow"].get("each").is_none_or(|each| {
-            each == false
-                || (each == true && spec["flow"]["loop"] == true && spec["flow"]["probe"] != true)
-        })
-        && spec["flow"]["branches"]
-            .as_object()
-            .is_some_and(|branches| {
-                !branches.is_empty()
-                    && branches.iter().all(|(id, label)| {
-                        valid_id(id) && label.as_str().is_some_and(|s| !s.trim().is_empty())
-                    })
-            })
-}
 fn external_name(id: &str, raw: &str) -> String {
     let name = format!("{id}__{raw}");
     if valid_id(&name) && !id.contains("__") && !raw.contains("__") && id != "skill" {
@@ -304,6 +221,16 @@ struct Server {
     processes: Processes,
 }
 impl Server {
+    fn action(&self, spec: &Value) -> Option<&Value> {
+        self.macro_tools.get(spec["rawName"].as_str()?)
+    }
+
+    fn describe_action(&self, spec: &mut Value) {
+        if let Some(hint) = self.action(spec) {
+            spec["macro"] = hint.clone();
+        }
+    }
+
     fn service_view(&self, state: &State) -> Value {
         let policy = self.launch.policy;
         let online = if policy.instance == Instance::Isolated {
@@ -513,26 +440,8 @@ impl Server {
         let read_only = hints
             .is_some_and(|a| a.read_only_hint == Some(true) && a.destructive_hint != Some(true));
         let local_only = hints.is_some_and(|a| a.open_world_hint == Some(false));
-        let confirm = match (self.id.as_str(), raw) {
-            _ if self.external => "once",
-            ("conversation", "ask_user") => "question",
-            ("files", "read_file" | "list_directory") if read_only && local_only => "chat",
-            (server, tool)
-                if read_only
-                    && local_only
-                    && plugins::bundled_tool(server, tool).is_some_and(|p| p.auto) =>
-            {
-                "none"
-            }
-            _ => "once",
-        };
-        let group = if self.external {
-            "external"
-        } else if raw == "list_windows" {
-            "desktop"
-        } else {
-            self.id.as_str()
-        };
+        let (group, confirm) =
+            plugins::classify(&self.id, raw, self.external, read_only, local_only);
         let description = tool.description.as_deref().unwrap_or(raw);
         let title = tool.title.as_deref().unwrap_or(raw);
         let policy_key = plugins::digest(&serde_json::to_vec(&(&self.id, raw)).unwrap());
@@ -544,56 +453,7 @@ impl Server {
         if let Some(flow) = self.flows.get(raw) {
             spec["flow"] = flow.clone();
         }
-        // Both current fingerprints precede historical exceptions to the v1 hash.
-        let approval = definition::approval(&spec, hints);
-        let (saved, equivalent) = definition::contract(&spec, hints, self.macro_tools.get(raw));
-        // For the bundled loops this adds a host capability only. Keep the
-        // previous tool signature for saved macros. External definitions still
-        // include the entire flow declaration in their approval boundary.
-        let builtin_loop = !self.external && spec["flow"]["loop"] == true;
-        if builtin_loop {
-            spec["flow"].as_object_mut().unwrap().remove("loop");
-        }
-        // Do not invalidate saved window/file searches when the only change
-        // was adding the optional desktop source. Grants always use the full spec.
-        let previous = if read_only
-            && local_only
-            && matches!(group, "ocr" | "vision")
-            && spec["parameters"]["properties"]["desktop"]["type"] == "boolean"
-        {
-            let mut old = spec.clone();
-            old["parameters"]["properties"]
-                .as_object_mut()
-                .unwrap()
-                .remove("desktop");
-            Some(plugins::digest(&serde_json::to_vec(&old).unwrap()))
-        } else {
-            None
-        };
-        spec["legacyDefinition"] = json!(plugins::digest(&serde_json::to_vec(&spec).unwrap()));
-        if let Some(previous) = previous {
-            spec["previousDefinition"] = json!(previous);
-        } else if let Some(policy) = saved_macro_definition(self.external, &spec, hints) {
-            spec["previousDefinition"] = json!(policy.previous);
-            if !policy.additional_previous.is_empty() {
-                spec["additionalPrevious"] = json!(policy.additional_previous);
-            }
-            if let Some(fields) = &policy.previous_fields {
-                spec["previousFields"] = json!(fields);
-            }
-        }
-        if builtin_loop {
-            spec["flow"]["loop"] = json!(true);
-        }
-        // Also keep older editor clients from migrating unverifiable v1 bindings.
-        if !definition::legacy_compatible(&spec) || (self.external && equivalent.is_none()) {
-            spec.as_object_mut().unwrap().remove("legacyDefinition");
-        }
-        spec["definition"] = Value::String(approval);
-        spec["macroDefinition"] = Value::String(saved);
-        if let Some(equivalent) = equivalent {
-            spec["equivalentMacroDefinition"] = Value::String(equivalent);
-        }
+        definition::bind(&mut spec, hints, self.macro_tools.get(raw), self.external);
         // Host policy is presentation metadata, outside both plugin fingerprints.
         if self.external {
             spec["ordinaryView"] =
@@ -992,18 +852,28 @@ enum Refresh {
 }
 
 struct Inventory {
-    history: macro_history::History,
+    history: History,
     catalog: Catalog,
     rules: Book,
     servers: Vec<Arc<Server>>,
     revision: u64,
 }
 
+impl Inventory {
+    fn runtime_plugin(&self, id: &str) -> Option<&plugins::Plugin> {
+        let mut matches = self.catalog.plugins.iter().filter(|p| {
+            p.services_ready()
+                && p.runtime
+                    .as_ref()
+                    .is_some_and(|spec| spec["provides"].get(id).is_some())
+        });
+        let p = matches.next()?;
+        matches.next().is_none().then_some(p)
+    }
+}
+
 enum Selection<'a> {
-    Chat,
-    Macro,
-    Recording,
-    Monitor(&'a Value, &'a mut Monitor),
+    Service(&'a ToolGrant, Option<(&'a Value, &'a mut Monitor)>),
     View(&'a views::Request),
 }
 
@@ -1089,7 +959,7 @@ impl Registry {
             root: root.to_owned(),
             bundled: exe.with_file_name("plugins"),
             active: Mutex::new(Inventory {
-                history: macro_history::History::open(root),
+                history: History::open(root),
                 rules: Book::open(root),
                 catalog: Catalog {
                     plugins: vec![],
@@ -1311,7 +1181,30 @@ impl Registry {
                 }
             }
         });
-        self.active.lock().unwrap().remember_macro_tools(&self.root);
+        // Refresh is serialized by the loader. Never hold the registry lock
+        // while publishing a history snapshot to disk.
+        let snapshot = {
+            let mut active = self.active.lock().unwrap();
+            let mut history = std::mem::take(&mut active.history);
+            let mut changed = false;
+            for (server, state) in active.tools(None) {
+                for mut spec in state.tools {
+                    server.describe_action(&mut spec);
+                    changed |= history.remember(&spec);
+                }
+            }
+            active.history = history;
+            changed.then(|| active.history.clone())
+        };
+        if snapshot.is_some_and(|history| history.save(&self.root).is_err()) {
+            journal::record(
+                "mcp",
+                "warn",
+                "",
+                "未能保存工具兼容记录，已保存的操作未改动。",
+                Value::Null,
+            );
+        }
     }
 
     pub fn set_policy(&self, change: permissions::Change) -> Result<Value, String> {
@@ -1392,13 +1285,39 @@ impl Registry {
                 .collect(),
         )
     }
-    pub(crate) fn has_workspace(&self, service: &str) -> bool {
-        self.active.lock().unwrap().catalog.plugins.iter().any(|p| {
-            p.enabled
-                && p.frontend
-                    .as_ref()
-                    .is_some_and(|m| m["manifest"]["requiresServices"][service].is_number())
-        })
+    pub(crate) fn initializer(
+        &self,
+        provider: &crate::services::Provider,
+    ) -> Option<crate::services::Initializer> {
+        let active = self.active.lock().unwrap();
+        let mut owners = active
+            .catalog
+            .plugins
+            .iter()
+            .filter(|p| p.enabled)
+            .filter_map(|p| {
+                let manifest = &p.frontend.as_ref()?["manifest"];
+                crate::services::Initializer::from_manifest(&p.name, &p.stamp, manifest, provider)
+            });
+        let owner = owners.next()?;
+        owners.next().is_none().then_some(owner)
+    }
+    // Permission and liveness checks do not read or clone installed UI bytes.
+    pub(crate) fn with_frontend<T>(
+        &self,
+        name: &str,
+        stamp: &str,
+        read: impl FnOnce(&Value) -> T,
+    ) -> Option<T> {
+        let active = self.active.lock().unwrap();
+        let module = active
+            .catalog
+            .plugins
+            .iter()
+            .find(|p| p.enabled && p.name == name && p.stamp == stamp)?
+            .frontend
+            .as_ref()?;
+        Some(read(&module["manifest"]))
     }
     // An enable prompt uses the discovered revision, even while it is disabled.
     pub(crate) fn runtime_spec(&self, name: &str, stamp: &str) -> Option<Value> {
@@ -1415,17 +1334,24 @@ impl Registry {
     // Called on the reader path for each message. Never clone the full catalog
     // or keep using a channel after its provider has lost the grant.
     pub(crate) fn runtime_enabled(&self, provider: &crate::services::Provider) -> bool {
-        let active = self.active.lock().unwrap();
-        let mut matches = active.catalog.plugins.iter().filter(|p| {
-            p.services_ready()
-                && p.runtime
-                    .as_ref()
-                    .is_some_and(|spec| spec["provides"].get(&provider.id).is_some())
-        });
-        matches
-            .next()
+        self.active
+            .lock()
+            .unwrap()
+            .runtime_plugin(&provider.id)
             .is_some_and(|p| p.name == provider.name && p.stamp == provider.stamp)
-            && matches.next().is_none()
+    }
+    /// Ordinary RPCs need a single contract. Do not clone the other providers
+    /// or assemble a full catalog on the WebView thread.
+    pub(crate) fn runtime(&self, id: &str) -> Option<crate::services::Provider> {
+        let active = self.active.lock().unwrap();
+        let p = active.runtime_plugin(id)?;
+        crate::services::Provider::from_spec(
+            &p.name,
+            &p.stamp,
+            &p.root,
+            p.runtime_node(),
+            p.runtime.as_ref()?,
+        )
     }
     pub(crate) fn runtimes(&self) -> Vec<crate::services::Provider> {
         self.active
@@ -1486,12 +1412,7 @@ impl Registry {
                 }
             }
             for mut spec in state.tools {
-                if let Some(hint) = spec["rawName"]
-                    .as_str()
-                    .and_then(|raw| server.macro_tools.get(raw))
-                {
-                    spec["macro"] = hint.clone();
-                }
+                server.describe_action(&mut spec);
                 spec["policyScopes"] = json!(policy_scopes(&spec));
                 active.history.decorate(&mut spec);
                 active
@@ -1526,12 +1447,7 @@ impl Registry {
         }
         json!({"catalogRevision":active.revision,"host":plugins::host_info(),"tools":tools,"flows":flows,"servers":servers,"pluginWarnings":warnings,"pluginDir":catalog.dir,
             "policyMigration":active.rules.migration(),
-            "policyDomains":[
-                {"id":Domain::Chat,"set":"interactive","label":"交互工具"},
-                {"id":Domain::Macro,"set":"automation","label":"自动化"},
-                {"id":Domain::Recording,"set":"recording","label":"录制"},
-                {"id":Domain::View,"label":"插件视图"}
-            ],
+            "policyDomains":Domain::catalog(),
             "plugins":catalog.plugins.iter().map(|p|active.rules.view(p)).collect::<Vec<_>>()})
     }
 
@@ -1539,37 +1455,29 @@ impl Registry {
         self.active.lock().unwrap().catalog.skill(command)
     }
 
-    pub fn entries(self: &Arc<Self>) -> Vec<Entry> {
-        self.collect_entries(Selection::Chat)
-    }
-
-    pub fn macro_entries(self: &Arc<Self>) -> Vec<Entry> {
-        self.collect_entries(Selection::Macro)
-    }
-
-    pub fn recording_entries(self: &Arc<Self>) -> Vec<Entry> {
-        self.collect_entries(Selection::Recording)
-    }
-
-    // Only offer the selected detector and its optional window resolver. The
-    // server binding stays identical to the one used by chat and manual runs.
-    pub fn monitor_entries(self: &Arc<Self>, node: &Value, monitor: &mut Monitor) -> Vec<Entry> {
-        self.collect_entries(Selection::Monitor(node, monitor))
+    pub(crate) fn service_entries(
+        self: &Arc<Self>,
+        grant: &ToolGrant,
+        monitor: Option<(&Value, &mut Monitor)>,
+    ) -> Result<Vec<Entry>, String> {
+        if (grant.set == ToolSet::Monitor) != monitor.is_some() {
+            return Err("监控参数与授权的工具集不匹配".into());
+        }
+        Ok(self.collect_entries(Selection::Service(grant, monitor)))
     }
 
     fn collect_entries(self: &Arc<Self>, selection: Selection<'_>) -> Vec<Entry> {
-        // Monitors, recorders and manual views must never carry state (in
-        // particular an opaque cursor) into a different shared connection.
-        let pin = !matches!(selection, Selection::Chat | Selection::Macro);
-        let (domain, include_flows, mut monitor, view) = match selection {
-            Selection::Chat => (Domain::Chat, false, None, None),
-            Selection::Macro => (Domain::Macro, true, None, None),
-            Selection::Recording => (Domain::Recording, true, None, None),
-            Selection::Monitor(node, monitor) => {
-                (Domain::Macro, false, Some((node, monitor)), None)
-            }
-            Selection::View(request) => (Domain::View, false, None, Some(request)),
+        let (domain, grant, mut monitor, view) = match selection {
+            Selection::Service(grant, monitor) => (grant.set.domain(), Some(grant), monitor, None),
+            Selection::View(request) => (Domain::View, None, None, Some(request)),
         };
+        // Opaque cursors and view selections belong to a single connection.
+        let audience = if monitor.is_some() {
+            Audience::Monitor
+        } else {
+            domain.audience()
+        };
+        let pin = audience.pin_connection();
         let active = self.active.lock().unwrap();
         let mut entries = vec![];
         let manual = view.is_some();
@@ -1583,20 +1491,16 @@ impl Registry {
             };
             let mut scope = None;
             for mut spec in state.tools {
+                if grant.is_some_and(|grant| !grant.permits(&spec)) {
+                    continue;
+                }
                 if selected.is_some_and(|(raw, definition)| {
                     spec["rawName"] != raw || spec["definition"] != definition
                 }) {
                     continue;
                 }
-                if spec.get("flow").is_some() && (!include_flows || !valid_flow(&spec)) {
-                    continue;
-                }
-                if let Some((node, _)) = &monitor
-                    && !(spec["group"] == "desktop" && spec["name"] == "list_windows")
-                    && !["plugin", "server", "rawName"]
-                        .iter()
-                        .all(|key| spec[*key] == node[*key])
-                {
+                let hint = server.action(&spec);
+                if !audience.accepts(&spec, hint, monitor.as_ref().map(|(target, _)| *target)) {
                     continue;
                 }
                 let access = active
@@ -1606,20 +1510,8 @@ impl Registry {
                     continue;
                 }
                 let binding = spec.clone();
-                if let Some(hint) = spec["rawName"]
-                    .as_str()
-                    .and_then(|raw| server.macro_tools.get(raw))
-                {
-                    if include_flows || monitor.is_some() {
-                        spec["macro"] = hint.clone();
-                    } else if hint["macroOnly"] == true {
-                        continue;
-                    }
-                }
+                audience.decorate(&mut spec, hint, &active.history);
                 let monitoring = monitor.is_some();
-                if matches!(domain, Domain::Macro) {
-                    active.history.decorate(&mut spec);
-                }
                 let connection = state
                     .connection
                     .as_ref()
@@ -1638,7 +1530,7 @@ impl Registry {
                 // Only the entry that saved a grant can dispatch on its new
                 // revision. Revoke + reapprove cannot revive other queued calls.
                 let revision = Arc::new(AtomicU64::new(access.revision));
-                let remember = if access.ask && !access.strict && domain == Domain::Chat {
+                let remember = if access.ask && !access.strict && domain == Domain::Interactive {
                     let revision = revision.clone();
                     let registry = self.clone();
                     let server = Arc::downgrade(server);
@@ -1736,6 +1628,9 @@ impl Registry {
             let Some(spec) = skill.tool() else {
                 continue;
             };
+            if grant.is_some_and(|grant| !grant.permits(&spec)) {
+                continue;
+            }
             let skill = Arc::downgrade(skill);
             let registry = self.clone();
             let invoke = Arc::new(move |_: Arguments, _: Dispatch<'_>| {

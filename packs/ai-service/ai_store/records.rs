@@ -1,7 +1,7 @@
 //! Compare and publish the chat and its private binding as one record.
 use super::{BAD_CHAT, CHAT_LIMIT, Store, directory, exists, valid_chat, valid_id};
 use base64::prelude::*;
-use rmt_workbench::storage;
+use rmt_runtime::storage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -154,7 +154,7 @@ impl Store {
             _ => return Err(CONFLICT.into()),
         };
         let host = Metadata {
-            nonce: rmt_workbench::token().map_err(|_| SAVE_ERROR)?,
+            nonce: rmt_runtime::token().map_err(|_| SAVE_ERROR)?,
             recipient: match bind {
                 None => previous,
                 Some("") => None, // A limited disclosure grants no future history access.

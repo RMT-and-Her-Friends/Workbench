@@ -36,16 +36,16 @@
       "json_stringify":{"auto":true,"argumentKiB":64}
     }
   },
-  {"name":"rmt-conversation","displayName":"任务协作","platform":"all","stageOrder":3,
+  {"name":"rmt-conversation","interactiveOnly":true,"displayName":"任务协作","platform":"all","stageOrder":3,
     "tools":{
       "update_plan":{"auto":true,"receipt":true},
-      "ask_user":{"receipt":true}
+      "ask_user":{"confirmation":"question","receipt":true}
     }
   },
   {"name":"rmt-files","displayName":"文件","platform":"all","stageOrder":4,
     "tools":{
-      "list_directory":{"savedMacro":{"current":"1c7fe94023344aa8ada01b666c288ba32e1ff091bd1fb40f3bd0fd6de102716d","previous":"2dc8cb1777e025ad366e1d827ef4ae3a04d7a625350f77d65549a9ded80285e7","destructive":false}},
-      "read_file":{"savedMacro":{"current":"1c62a4289d74f77ada6a3aedc5f2474d74c20b8ec98aa8739fdd225ba160e419","previous":"e2692ec42a63da583155c6bd23c20c0f135689bf8b09d75cb462040437a33aeb","destructive":false}},
+      "list_directory":{"confirmation":"chat","savedMacro":{"current":"1c7fe94023344aa8ada01b666c288ba32e1ff091bd1fb40f3bd0fd6de102716d","previous":"2dc8cb1777e025ad366e1d827ef4ae3a04d7a625350f77d65549a9ded80285e7","destructive":false}},
+      "read_file":{"confirmation":"chat","savedMacro":{"current":"1c62a4289d74f77ada6a3aedc5f2474d74c20b8ec98aa8739fdd225ba160e419","previous":"e2692ec42a63da583155c6bd23c20c0f135689bf8b09d75cb462040437a33aeb","destructive":false}},
       "write_file":{"argumentKiB":224,"savedMacro":{"current":"91307f3909c04814d2695b1ddfff113d7939b225e7990b2ecda9aed1ac6ec87d","previous":"cca64611dab3cc6fa1984d75a3bd828ca09225a2909570f7df97b7ea99cf094e","destructive":false}},
       "edit_file":{"argumentKiB":224,"savedMacro":{"current":"b4e87f40f7a18507578f51ae96bc9b8fcba2230dcc08cfc65e7ed65e1334ea04","previous":"4140b458982530611a18b778db3437da11ae39c9a0a9075afa8e2e472c138f4d","destructive":true}},
       "append_file":{"argumentKiB":224},
@@ -69,7 +69,7 @@
       "write_clipboard":{"argumentKiB":32},
       "capture_window":{"sendPreview":"截图并发送","summaryOnly":true},
       "read_clipboard":{"sendPreview":"读取并发送"},
-      "list_windows":{"receipt":true}
+      "list_windows":{"receipt":true,"sharedServers":["desktop","input","vision","ocr","uia"],"monitorDependency":true}
     }
   },
   {"name":"rmt-terminal","managesChildren":true,"displayName":"终端","platform":"windows","stageOrder":11,

@@ -14,26 +14,9 @@ const BAD_CHANGE: &str = "授权策略无效。";
 const CHANGED: &str = "旧授权已变化，请刷新后重新确认。";
 const LIMIT: usize = 1024 * 1024;
 
-#[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "lowercase")]
-pub enum Domain {
-    Chat,
-    Macro,
-    Recording,
-    View,
-}
-const DOMAINS: [Domain; 4] = [Domain::Chat, Domain::Macro, Domain::Recording, Domain::View];
-
-impl Domain {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Chat => "chat",
-            Self::Macro => "macro",
-            Self::Recording => "recording",
-            Self::View => "view",
-        }
-    }
-}
+mod sources;
+use sources::DOMAINS;
+pub(crate) use sources::{Domain, ToolGrant, ToolSet, policy_scopes};
 
 #[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -362,7 +345,7 @@ impl Book {
                 .and_then(|r| r.default.setting(domain, r.stamp == p.stamp))
                 .unwrap_or(Mode::Auto);
             view["policies"][domain.name()] = json!({"policy":mode,"blocked":blocked});
-            if domain == Domain::Chat {
+            if domain == Domain::Interactive {
                 view["policy"] = if blocked { json!("deny") } else { json!(mode) };
             }
         }
@@ -379,10 +362,10 @@ impl Book {
         for domain in DOMAINS {
             let access = self.access(domain, plugin, stamp, spec);
             access.decorate(&mut spec["policies"][domain.name()]);
-            if domain == Domain::Chat {
+            if domain == Domain::Interactive {
                 access.decorate(spec);
             }
-            if domain == Domain::Macro {
+            if domain == Domain::Automation {
                 spec["legacyApproval"] = json!(access.legacy);
             }
         }
@@ -521,7 +504,7 @@ mod tests {
             source: if mode == "deny" {
                 Target::Global
             } else {
-                Target::Domain(Domain::Chat)
+                Target::Domain(Domain::Interactive)
             },
             keep: None,
             plugin: "demo".into(),
@@ -545,23 +528,23 @@ mod tests {
         let temp = workspace();
         let mut book = Book::open(&temp);
         let mut tool = spec();
-        assert!(book.access(Domain::Chat, "demo", "v1", &tool).ask);
+        assert!(book.access(Domain::Interactive, "demo", "v1", &tool).ask);
         tool["readOnly"] = json!(true);
-        assert!(book.access(Domain::Chat, "demo", "v1", &tool).ask);
+        assert!(book.access(Domain::Interactive, "demo", "v1", &tool).ask);
         tool["localOnly"] = json!(true);
-        assert!(!book.access(Domain::Chat, "demo", "v1", &tool).ask);
+        assert!(!book.access(Domain::Interactive, "demo", "v1", &tool).ask);
         tool["group"] = json!("files");
         tool["confirm"] = json!("chat");
-        assert!(book.access(Domain::Chat, "demo", "v1", &tool).ask);
+        assert!(book.access(Domain::Interactive, "demo", "v1", &tool).ask);
         book.set(change("writes", false)).unwrap();
-        assert!(!book.access(Domain::Chat, "demo", "v1", &tool).ask);
+        assert!(!book.access(Domain::Interactive, "demo", "v1", &tool).ask);
         tool["readOnly"] = json!(false);
-        assert!(book.access(Domain::Chat, "demo", "v1", &tool).ask);
+        assert!(book.access(Domain::Interactive, "demo", "v1", &tool).ask);
         book.set(change("prompt", false)).unwrap();
         tool["confirm"] = json!("none");
-        assert!(book.access(Domain::Chat, "demo", "v1", &tool).ask);
+        assert!(book.access(Domain::Interactive, "demo", "v1", &tool).ask);
         tool["confirm"] = json!("question");
-        assert!(!book.access(Domain::Chat, "demo", "v1", &tool).ask);
+        assert!(!book.access(Domain::Interactive, "demo", "v1", &tool).ask);
         fs::remove_dir_all(temp).unwrap();
     }
 
@@ -571,30 +554,33 @@ mod tests {
         let mut book = Book::open(&temp);
         let mut tool = spec();
         book.set(change("approve", true)).unwrap();
-        let granted = book.access(Domain::Chat, "demo", "v1", &tool);
+        let granted = book.access(Domain::Interactive, "demo", "v1", &tool);
         assert!(!granted.ask && !granted.blocked);
-        assert!(book.access(Domain::Chat, "demo", "v2", &tool).ask);
-        assert!(book.access(Domain::Chat, "other", "v1", &tool).ask);
+        assert!(book.access(Domain::Interactive, "demo", "v2", &tool).ask);
+        assert!(book.access(Domain::Interactive, "other", "v1", &tool).ask);
         tool["definition"] = json!("changed");
-        assert!(book.access(Domain::Chat, "demo", "v1", &tool).ask);
+        assert!(book.access(Domain::Interactive, "demo", "v1", &tool).ask);
         tool["definition"] = json!("first");
         book.set(change("deny", false)).unwrap();
-        assert!(book.access(Domain::Chat, "demo", "v1", &tool).blocked);
+        assert!(
+            book.access(Domain::Interactive, "demo", "v1", &tool)
+                .blocked
+        );
         book.set(Change {
             source: Target::Global,
             ..change("inherit", false)
         })
         .unwrap();
         book.set(change("prompt", false)).unwrap();
-        let reactivated = book.access(Domain::Chat, "demo", "v1", &tool);
+        let reactivated = book.access(Domain::Interactive, "demo", "v1", &tool);
         assert!(reactivated.revision > granted.revision && !reactivated.ask);
         book.set(change("inherit", true)).unwrap();
-        assert!(book.access(Domain::Chat, "demo", "v1", &tool).ask);
+        assert!(book.access(Domain::Interactive, "demo", "v1", &tool).ask);
         book.set(change("approve", false)).unwrap();
         book.set(change("deny", true)).unwrap();
         assert!(
             Book::open(&temp)
-                .access(Domain::Chat, "demo", "v1", &tool)
+                .access(Domain::Interactive, "demo", "v1", &tool)
                 .blocked
         );
         assert!(book.set(change("inherit", false)).is_err());
@@ -625,7 +611,7 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), replaced);
         assert!(
             Book::open(&temp)
-                .access(Domain::Macro, "demo", "v1", &spec())
+                .access(Domain::Automation, "demo", "v1", &spec())
                 .blocked
         );
         fs::remove_dir_all(temp).unwrap();
@@ -676,7 +662,7 @@ mod tests {
         assert_eq!(book.migration(), rows[1..]);
         assert!(!access(&book, Domain::Recording, "other", true).ask);
         assert!(access(&book, Domain::Recording, "other", false).ask);
-        assert!(access(&book, Domain::Macro, "other", true).ask);
+        assert!(access(&book, Domain::Automation, "other", true).ask);
         book.set(choose(&rows[1], json!(["chat", "macro"])))
             .unwrap();
         assert!(book.set(choose(&rows[1], json!(["view"]))).is_err());
@@ -685,7 +671,7 @@ mod tests {
         for domain in DOMAINS {
             assert_eq!(
                 access(&book, domain, "key", false).ask,
-                domain != Domain::Macro
+                domain != Domain::Automation
             );
             assert!(access(&book, domain, "off", true).blocked);
         }
@@ -711,7 +697,7 @@ mod tests {
         tool["readOnly"] = json!(true);
         tool["localOnly"] = json!(true);
         let mut book = Book::open(&temp);
-        assert!(book.access(Domain::Macro, "demo", "v1", &tool).legacy);
+        assert!(book.access(Domain::Automation, "demo", "v1", &tool).legacy);
         assert_eq!(book.migration().len(), 1);
         let mut choice = book.migration().pop().unwrap();
         choice["source"] = json!("legacy");
@@ -735,7 +721,7 @@ mod tests {
         let mut book = Book::open(&temp);
         book.set(change("approve", true)).unwrap();
         book.set(Change {
-            source: Target::Domain(Domain::Macro),
+            source: Target::Domain(Domain::Automation),
             ..change("approve", true)
         })
         .unwrap();
@@ -747,8 +733,8 @@ mod tests {
         })
         .unwrap();
         let mut book = Book::open(&temp);
-        assert!(!book.access(Domain::Chat, "demo", "v1", &tool).ask);
-        assert!(book.access(Domain::Macro, "demo", "v1", &tool).ask);
+        assert!(!book.access(Domain::Interactive, "demo", "v1", &tool).ask);
+        assert!(book.access(Domain::Automation, "demo", "v1", &tool).ask);
         book.set(change("deny", false)).unwrap();
         book.decorate("demo", "v1", &mut tool);
         assert_eq!(tool["policies"]["chat"]["policy"], "approve");
@@ -835,7 +821,10 @@ mod tests {
             assert_eq!(file.exists(), !dangling);
             let mut book = Book::open(&temp);
             assert!(book.warning().is_some());
-            assert!(book.access(Domain::Chat, "demo", "v1", &spec()).blocked);
+            assert!(
+                book.access(Domain::Interactive, "demo", "v1", &spec())
+                    .blocked
+            );
             assert!(book.set(change("approve", false)).is_err());
             assert!(fs::read_link(&file).is_ok());
         }
@@ -849,7 +838,10 @@ mod tests {
         fs::write(&file, b"broken").unwrap();
         let mut book = Book::open(&temp);
         assert!(book.warning().is_some());
-        assert!(book.access(Domain::Chat, "demo", "v1", &spec()).blocked);
+        assert!(
+            book.access(Domain::Interactive, "demo", "v1", &spec())
+                .blocked
+        );
         assert!(book.set(change("approve", false)).is_err());
         assert_eq!(fs::read(file).unwrap(), b"broken");
         fs::remove_dir_all(temp).unwrap();

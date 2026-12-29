@@ -37,6 +37,7 @@ if(scope.check.length)run(process.execPath,'--experimental-vm-modules','--disabl
   'tools/check-scripts.mjs',...scope.check)
 if(scope.tests.length)run(process.execPath,'--test',...scope.tests)
 if(targets.length){
+  run(process.execPath,'tools/check-service-boundaries.mjs')
   run(cargo,'fmt',...(targets[0]==='--workspace'?['--all']:targets),'--','--check')
   run(cargo,'test',...targets,'--locked','--all-targets')
   run(cargo,'clippy',...targets,'--locked','--all-targets','--','-D','warnings')
@@ -44,9 +45,11 @@ if(targets.length){
 if (!flags.quick&&!changed&&plugin===undefined) {
   run(cargo, 'build', '--workspace', '--locked', ...(release ? ['--release'] : []))
   run(process.execPath,'tools/stage-plugins.mjs',...(release ? ['--release'] : []))
+  const output=path.resolve(root,process.env.CARGO_TARGET_DIR||'target',release?'release':'debug')
+  process.env.RMT_WORKBENCH_EXE=path.join(output,process.platform==='win32'?'rmt-workbench.exe':'rmt-workbench')
+  run(process.execPath,'conformance/native-cancellation.mjs',...(release ? ['--release'] : []))
   run(process.execPath,'conformance/mcp-interop.mjs',...(release ? [] : ['--debug']))
   if (process.platform === 'win32') {
-    process.env.RMT_WORKBENCH_EXE = path.join(root, 'target', release ? 'release' : 'debug', 'rmt-workbench.exe')
     run(process.execPath, 'conformance/ai-windows.mjs')
     run(process.execPath, 'conformance/ai-tools-windows.mjs')
     run(process.execPath, 'conformance/ai-recovery-windows.mjs')

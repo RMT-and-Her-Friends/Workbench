@@ -2,6 +2,7 @@
 //! their connection. A click guard is re-entered at dispatch, never cached.
 use super::*;
 use crate::domain::{CallError, Dispatch, Entry};
+use crate::permissions::{ToolGrant, ToolSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 struct Flight {
     cancel: Arc<AtomicBool>,
@@ -16,7 +17,7 @@ impl Drop for Flight {
 pub(super) struct Broker {
     service: String,
     permissions: HashSet<String>,
-    tool_sets: Value,
+    tool_sets: HashMap<String, ToolGrant>,
     input: Option<DesktopKeys>,
     batches: HashMap<u64, Arc<Vec<Entry>>>,
     monitors: HashMap<u64, crate::mcp::Monitor>,
@@ -34,16 +35,14 @@ struct DesktopKeys {
     registered: std::collections::HashSet<String>,
 }
 impl DesktopKeys {
-    fn handle(&mut self, out: &Sender, v: &Value) -> Result<Value, String> {
+    fn handle(&mut self, controls: &Arc<control::Controls>, v: &Value) -> Result<Value, String> {
         let key = v["key"].as_str().unwrap_or_default();
         match v["action"].as_str() {
             Some("arm") if self.listener.is_none() => {
-                let tx = out.clone();
+                let controls = controls.clone();
                 self.listener = Some(
-                    shortcuts::Emergency::listen(move || {
-                        let _ = tx.send(json!({"emergency":true}));
-                    })
-                    .ok_or("急停快捷键不可用")?,
+                    shortcuts::Emergency::listen(move || controls.emergency())
+                        .ok_or("急停快捷键不可用")?,
                 );
             }
             Some("release") => self.listener = None,
@@ -80,7 +79,7 @@ impl Broker {
         Self {
             service: provider.id.clone(),
             permissions: provider.permissions.clone(),
-            tool_sets: provider.contract["toolSets"].clone(),
+            tool_sets: ToolGrant::parse(&provider.contract["toolSets"]).unwrap_or_default(),
             input: (provider.contract["shortcuts"] == true).then(DesktopKeys::default),
             batches: HashMap::new(),
             monitors: HashMap::new(),
@@ -101,7 +100,15 @@ impl Broker {
         }
         Ok(())
     }
-    pub fn handle(&mut self, registry: &Arc<Registry>, out: &Sender, mut v: Value) {
+    // A full reply queue means this connection can no longer make progress.
+    // End it instead of blocking the protocol reader and losing cancellation.
+    pub fn handle(
+        &mut self,
+        registry: &Arc<Registry>,
+        out: &Sender,
+        controls: &Arc<control::Controls>,
+        mut v: Value,
+    ) -> bool {
         let reply = v["rpc"].is_u64();
         let id = v["rpc"].as_u64().unwrap_or_default();
         let key = v["batch"].as_u64().unwrap_or_default();
@@ -113,7 +120,7 @@ impl Broker {
                     .input
                     .as_mut()
                     .ok_or("未授权系统输入")?
-                    .handle(out, &v)
+                    .handle(controls, &v)
                     .map(Some),
                 "log" => {
                     let s = |k: &str| v[k].as_str().unwrap_or_default();
@@ -138,18 +145,14 @@ impl Broker {
                     if self.batches.len() >= 256 && !self.batches.contains_key(&key) {
                         return Err("未释放的工具集过多".into());
                     }
-                    let entries = match self.tool_sets[mode].as_str() {
-                        Some("interactive") => registry.entries(),
-                        Some("automation") => registry.macro_entries(),
-                        Some("recording") => registry.recording_entries(),
-                        Some("monitor") => registry.monitor_entries(
-                            &v["monitor"][0],
-                            self.monitors
-                                .entry(v["monitor"][1].as_u64().ok_or("监控参数无效")?)
-                                .or_default(),
-                        ),
-                        _ => return Err("未知工具集".into()),
+                    let grant = self.tool_sets.get(mode).ok_or("未知工具集")?;
+                    let monitor = if grant.set == ToolSet::Monitor {
+                        let id = v["monitor"][1].as_u64().ok_or("监控参数无效")?;
+                        Some((&v["monitor"][0], self.monitors.entry(id).or_default()))
+                    } else {
+                        None
                     };
+                    let entries = registry.service_entries(grant, monitor)?;
                     let list = entries
                         .iter()
                         .map(|e| json!({"spec":e.spec,"remember":self.permissions.contains("tools.remember") && e.remember.is_some()}))
@@ -246,13 +249,11 @@ impl Broker {
             }
         })();
         let msg = match result {
-            Ok(None) => return,
+            Ok(None) => return true,
             Ok(Some(value)) => json!({"rpc":id,"result":value}),
             Err(error) => json!({"rpc":id,"error":error}),
         };
-        if reply {
-            let _ = out.send(msg);
-        }
+        !reply || out.try_send(msg).is_ok()
     }
 }
 
@@ -274,7 +275,7 @@ mod tests {
         )
         .unwrap();
         let limited = Broker::new(&provider);
-        assert_eq!(limited.tool_sets["selected"], "automation");
+        assert_eq!(limited.tool_sets["selected"].set, ToolSet::Automation);
         assert!(limited.input.is_none());
         for op in ["log", "snapshot", "skill", "expand", "remember"] {
             assert!(limited.authorize(op).is_err());

@@ -1,10 +1,8 @@
-use serde::Serialize;
-use std::io;
+pub use rmt_runtime::{Fault, Result, storage, token};
 
 pub mod distribution;
 pub mod platform;
 pub mod session;
-pub mod storage;
 
 pub mod config {
     pub const NAME: &str = "RMT";
@@ -14,7 +12,7 @@ pub mod config {
     pub const MIN_HEIGHT: f64 = 500.0;
     pub const BACKGROUND: [u8; 4] = [32, 33, 35, 255];
     pub const STATE_LIMIT: usize = 64 * 1024;
-    pub const HOST_QUEUE: usize = 32;
+    pub use rmt_protocol::HOST_QUEUE;
     pub const WAKE_POLL_MS: u32 = 50;
     pub const WAKE_TIMEOUT_MS: u32 = 3000;
     pub const CLOSE_TIMEOUT_MS: u32 = 14000;
@@ -54,6 +52,7 @@ pub mod shell {
                 "contributions.js",
                 "dom.js",
                 "isolated.js",
+                "lifecycle.js",
                 "plugin-runtime.js",
                 "protocol.js",
                 "service-contracts.js",
@@ -65,43 +64,3 @@ pub mod shell {
         }
     }
 }
-
-pub fn token() -> Result<String> {
-    use base64::prelude::*;
-    let mut bytes = [0; 24];
-    getrandom::fill(&mut bytes).map_err(|_| "ioError")?;
-    Ok(BASE64_URL_SAFE_NO_PAD.encode(bytes))
-}
-
-#[derive(Debug, Serialize, Clone)]
-pub struct Fault {
-    pub code: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-}
-
-impl From<&'static str> for Fault {
-    fn from(code: &'static str) -> Self {
-        Self { code, detail: None }
-    }
-}
-
-impl From<io::Error> for Fault {
-    fn from(error: io::Error) -> Self {
-        let code = match error.kind() {
-            io::ErrorKind::NotFound => "notFound",
-            io::ErrorKind::PermissionDenied => "denied",
-            io::ErrorKind::AlreadyExists => "exists",
-            io::ErrorKind::CrossesDevices => "crossDevice",
-            io::ErrorKind::InvalidInput => "invalidName",
-            io::ErrorKind::StorageFull => "diskFull",
-            _ => "ioError",
-        };
-        Self {
-            code,
-            detail: Some(error.to_string()),
-        }
-    }
-}
-
-pub type Result<T> = std::result::Result<T, Fault>;

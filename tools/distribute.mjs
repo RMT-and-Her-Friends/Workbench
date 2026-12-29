@@ -3,6 +3,7 @@ import {createHash,createPrivateKey,createPublicKey,sign} from 'node:crypto'
 import {execFileSync} from 'node:child_process'
 import {mkdirSync,readFileSync,readdirSync,unlinkSync,writeFileSync} from 'node:fs'
 import path from 'node:path'
+import {checkRelease} from './check-release-versions.mjs'
 import {parseArgs} from 'node:util'
 
 const {values:o}=parseArgs({options:{
@@ -18,6 +19,7 @@ if(draft && (test || channel!=='beta' || layout!=='github' || !/^v[\d.]+-private
 if(!input||!out||!o.key||!['github','static'].includes(layout)||!['stable','beta'].includes(channel)||
   !['all','workbench','frontend','plugins'].includes(only)||o.ui&&!test)
   throw Error('Expected --input DIR --out NEW_DIR --key KEY.pem [--channel stable|beta] [--layout github|static] [--test [--ui VERSION]]')
+if(!test)checkRelease(only==='frontend'?{only:'rmt-workbench-ui'}:{bundle:only==='workbench'||only==='all'})
 const github=layout==='github'
 const key=createPrivateKey(readFileSync(o.key))
 if(key.asymmetricKeyType!=='ed25519')throw Error('Expected Ed25519')

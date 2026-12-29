@@ -1,7 +1,7 @@
 //! Preserve verified historical names of the same executable contract.
 //! These aliases never participate in policy decisions or live dispatch.
-use super::{Inventory, definition::current_definition};
-use rmt_workbench::storage;
+use crate::definition::current_definition;
+use rmt_runtime::storage;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 
@@ -10,15 +10,15 @@ const LIMIT: usize = 4 * 1024 * 1024;
 const PER_TOOL: usize = 16;
 const MAX_TOOLS: usize = 1536;
 
-#[derive(Default)]
-pub(super) struct History(BTreeMap<String, Vec<String>>);
+#[derive(Default, Clone)]
+pub struct History(BTreeMap<String, Vec<String>>);
 
 fn digest(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 impl History {
-    pub(super) fn open(root: &Path) -> Self {
+    pub fn open(root: &Path) -> Self {
         let Some(mut data) = storage::read(&root.join(FILE), LIMIT)
             .ok()
             .and_then(|b| serde_json::from_slice::<BTreeMap<String, Vec<String>>>(&b).ok())
@@ -36,7 +36,7 @@ impl History {
         Self(data)
     }
 
-    fn remember(&mut self, spec: &Value) -> bool {
+    pub fn remember(&mut self, spec: &Value) -> bool {
         // The v2 digest already binds plugin, server, raw name, schema,
         // execution semantics and risk. Do not learn from unverified aliases.
         let Some(key) = spec["macroDefinition"].as_str() else {
@@ -65,7 +65,7 @@ impl History {
         changed
     }
 
-    pub(super) fn decorate(&self, spec: &mut Value) {
+    pub fn decorate(&self, spec: &mut Value) {
         let Some(values) = spec["macroDefinition"].as_str().and_then(|k| self.0.get(k)) else {
             return;
         };
@@ -79,34 +79,12 @@ impl History {
     }
 }
 
-impl Inventory {
-    pub(super) fn remember_macro_tools(&mut self, root: &Path) {
-        let mut changed = false;
-        let mut history = std::mem::take(&mut self.history);
-        for (server, state) in self.tools(None) {
-            for mut spec in state.tools {
-                if let Some(hint) = spec["rawName"]
-                    .as_str()
-                    .and_then(|raw| server.macro_tools.get(raw))
-                {
-                    spec["macro"] = hint.clone();
-                }
-                changed |= history.remember(&spec);
-            }
+impl History {
+    pub fn save(&self, root: &Path) -> rmt_runtime::Result<()> {
+        let bytes = serde_json::to_vec(&self.0).expect("tool contract history");
+        if bytes.len() > LIMIT {
+            return Err("stateTooLarge".into());
         }
-        self.history = history;
-        if !changed {
-            return;
-        }
-        let bytes = serde_json::to_vec(&self.history.0).expect("tool contract history");
-        if bytes.len() > LIMIT || storage::write(&root.join(FILE), &bytes).is_err() {
-            crate::journal::record(
-                "macro",
-                "warn",
-                "",
-                "未能保存工具兼容记录，宏库未改动。",
-                Value::Null,
-            );
-        }
+        storage::write(&root.join(FILE), &bytes)
     }
 }

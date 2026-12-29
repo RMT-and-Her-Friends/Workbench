@@ -46,7 +46,9 @@ impl Pool {
     pub fn sweep(&mut self, registry: &Registry) {
         self.jobs.retain(|_, job| {
             job.worker.as_ref().is_some_and(|t| !t.is_finished())
-                && registry.frontend(&job.plugin, &job.stamp).is_ok()
+                && registry
+                    .with_frontend(&job.plugin, &job.stamp, |_| ())
+                    .is_some()
         })
     }
     pub fn idle(&self, name: Option<&str>) -> bool {
@@ -65,10 +67,13 @@ impl Pool {
         let p = &req.params;
         let plugin = p["caller"].as_str().ok_or("未指定插件")?;
         let stamp = p["stamp"].as_str().ok_or("未指定版本")?;
-        let frontend = registry.frontend(plugin, stamp)?;
-        if !frontend["manifest"]["permissions"]
-            .as_array()
-            .is_some_and(|list| list.iter().any(|p| p == "process.run"))
+        if !registry
+            .with_frontend(plugin, stamp, |frontend| {
+                frontend["permissions"]
+                    .as_array()
+                    .is_some_and(|list| list.iter().any(|p| p == "process.run"))
+            })
+            .unwrap_or(false)
         {
             return Err("未声明进程权限".into());
         }
@@ -150,7 +155,7 @@ impl Pool {
             let report=|mut data:Value|{
                 data["id"]=json!(run);
                 data["source"]=json!(source);
-                let event=Report{instance:run.clone(),channel:channel.clone(),data:Some(data)};
+                let event=Report{instance:run.clone(),channel:channel.clone().into(),data:Some(data)};
                 let _=proxy.send_event(crate::host::Event::ServiceTask(event));
             };
             report(json!({

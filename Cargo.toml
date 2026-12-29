@@ -1,6 +1,8 @@
 [workspace]
 # Rust build targets only. Standalone plugins in packs/ need no workspace entry.
 members = [
+    "crates/protocol", "crates/runtime", "crates/tool-contract", "crates/tool-executor",
+    "sdk/native", "packs/ai-service", "packs/macro-service",
     "packs/basic", "packs/browser-view", "packs/conversation", "packs/data",
     "packs/desktop", "packs/files", "packs/http", "packs/image", "packs/input",
     "packs/interaction", "packs/legacy-import", "packs/local-path", "packs/ocr",
@@ -14,11 +16,16 @@ resolver = "3"
 license = "MPL-2.0"
 
 [workspace.dependencies]
+rmt-protocol = { path = "crates/protocol" }
+rmt-runtime = { path = "crates/runtime" }
+rmt-service-sdk = { path = "sdk/native" }
+rmt-tool-contract = { path = "crates/tool-contract" }
+rmt-tool-executor = { path = "crates/tool-executor" }
 rmcp = { version = "3.17.0", default-features = false }
 
 [package]
 name = "rmt-workbench"
-version = "0.9.7"
+version = "0.9.8"
 edition = "2024"
 rust-version = "1.92"
 license.workspace = true
@@ -30,18 +37,17 @@ sha2 = "0.11"
 serde_json = "1"
 
 [dependencies]
+rmt-protocol.workspace = true
+rmt-runtime.workspace = true
+rmt-tool-contract.workspace = true
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
 zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
 flate2 = { version = "1", features = ["rust_backend"] }
-rmt-image = { path = "packs/image" }
 rmt-local-path = { path = "packs/local-path" }
 rmt-window = { path = "packs/window" }
-rmt-value = { path = "packs/value" }
-rmt-legacy-import = { path = "packs/legacy-import", optional = true }
-jiff = { version = "1.1", default-features = false, features = ["std"] }
 regex = "1"
 semver = "1"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
 sha2 = "0.11"
@@ -49,7 +55,6 @@ url = "2"
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 dunce = "1"
 base64 = "0.23"
-getrandom = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "sync", "macros", "io-util", "process"] }
 rmcp = { workspace = true, features = ["client", "transport-child-process"] }
 tao = { version = "0.38", default-features = false, features = ["rwh_06", "x11"] }
@@ -57,7 +62,6 @@ wry = "0.58"
 dirs = "7"
 
 [target.'cfg(windows)'.dependencies]
-png = "0.18"
 windows = { version = "0.62.2", features = [
     "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Graphics_Gdi",
     "Win32_Security_Authorization", "Win32_Security_Cryptography",
@@ -77,23 +81,16 @@ block2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAlert", "NSButton", "NSWindow", "block2"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSString"] }
 
-[[bin]]
-name = "rmt-macro-service"
-path = "packs/macro-service/main.rs"
-test = false
-required-features = ["native-services"]
-
-[[bin]]
-name = "rmt-ai-service"
-path = "packs/ai-service/main.rs"
-test = false
-required-features = ["native-services"]
+[dev-dependencies]
+rmt-macro-service = { path = "packs/macro-service" }
+rmt-tool-executor.workspace = true
 
 [features]
 default = ["native-services"]
-native-services = ["dep:rmt-legacy-import"]
+native-services = []
 sandbox-e2e = []
-distribution-test = []
+distribution-test = ["windows/Win32_System_StationsAndDesktops"]
+architecture-e2e = ["distribution-test"]
 local-package = []
 
 [profile.release]

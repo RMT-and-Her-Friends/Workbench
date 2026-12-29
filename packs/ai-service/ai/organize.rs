@@ -283,6 +283,7 @@ impl Purpose {
         registry: &Arc<Registry>,
         proxy: Proxy,
         request: &mut Request,
+        cancelled: Arc<AtomicBool>,
     ) -> Result<Job, String> {
         let params = &mut request.params;
         let selection = params["provider"].as_str().ok_or("请选择模型或插件。")?;
@@ -309,18 +310,29 @@ impl Purpose {
                     proxy,
                     request,
                     uses_model,
+                    cancelled,
                     "recording-review",
                     move |stop| provider.run(context, frames, stop),
                 )
             }
-            Self::Edit => Job::spawn(proxy, request, uses_model, "macro-edit", move |stop| {
-                super::macro_edit::run(provider, context, stop)
-            }),
+            Self::Edit => Job::spawn(
+                proxy,
+                request,
+                uses_model,
+                cancelled,
+                "macro-edit",
+                move |stop| super::macro_edit::run(provider, context, stop),
+            ),
             Self::Repair => {
                 let image = params["image"].take();
-                Job::spawn(proxy, request, uses_model, "target-repair", move |stop| {
-                    repair::run(provider, context, image, stop)
-                })
+                Job::spawn(
+                    proxy,
+                    request,
+                    uses_model,
+                    cancelled,
+                    "target-repair",
+                    move |stop| repair::run(provider, context, image, stop),
+                )
             }
         }
     }
@@ -335,6 +347,7 @@ impl Job {
         proxy: Proxy,
         request: &Request,
         uses_model: bool,
+        stop: Arc<AtomicBool>,
         name: &str,
         run: impl FnOnce(&Arc<AtomicBool>) -> Result<Value, String> + Send + 'static,
     ) -> Result<Self, String> {
@@ -345,7 +358,6 @@ impl Job {
             .to_owned();
         let epoch = request.epoch.clone();
         let serial = request.id;
-        let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let macro_id = crate::trace::scope();
         let trace = if macro_id.is_empty() {
@@ -522,7 +534,7 @@ mod tests {
     #[test]
     fn model_and_endpoint_must_still_match_the_reviewed_settings() {
         let root =
-            std::env::temp_dir().join(format!("rmt-review-{}", rmt_workbench::storage::unique()));
+            std::env::temp_dir().join(format!("rmt-review-{}", rmt_runtime::storage::unique()));
         std::fs::create_dir(&root).unwrap();
         let store = Store::new(&root);
         let expected = json!({"base":"http://127.0.0.1:11434/v1","model":"test","key":""});

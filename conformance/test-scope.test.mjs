@@ -12,7 +12,9 @@ test('plugin checks include shared contracts and fixtures without unrelated buil
   const native=select([pluginPath('input')+'macro.json',pluginPath('macro-service')+'main.rs'])
   assert(native.tests.includes('conformance/fields.test.mjs'))
   assert(native.rust.includes('packs/input'))
-  assert(native.rust.includes('.'))
+  assert(native.rust.includes('packs/macro-service'))
+  assert(!native.rust.includes('.'))
+  assert.deepEqual(select([pluginPath('ai-service')+'main.rs']).rust,['packs/ai-service'])
 })
 
 test('unknown comparisons and shared changes run the full suite while docs skip it',()=>{

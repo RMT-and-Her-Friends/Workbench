@@ -79,7 +79,13 @@ fn desktop_roundtrip() {
         invoke: Arc::new(|_, _| panic!()),
         remember: None,
     };
-    let session=Session::start(&json!({"id":"test","windowId":"desktop","content":{"click":true,"drag":true,"wheel":true,"movement":true},"sources":[]}),vec![entry.clone()]).unwrap();
+    // This process is the fixture, without a host stdio connection. Pass a
+    // local window namespace only to the desktop recorder under test.
+    let session = Session::start(
+        &json!({"id":"test","windowId":"desktop","content":{"click":true,"drag":true,"wheel":true,"movement":true},"sources":[]}),
+        vec![entry.clone()],
+        "sandbox-desktop",
+    ).unwrap();
     let sleep = |ms| thread::sleep(Duration::from_millis(ms));
     sleep(400);
     let mut id = 2;

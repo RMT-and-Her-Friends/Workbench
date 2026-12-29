@@ -269,6 +269,8 @@ try{
     return {active:active.map(t=>[t.source,t.state]),failures:failures.map(t=>[t.source,t.result]),
       macro:document.querySelector('[data-role=macro-status]')?.textContent}
   })`).catch(()=>null))
+  if(app&&!panelOnly)console.error(await app.main.eval(`import('./protocol.js').then(async ({request})=>
+    (await request('journal.list',{source:'app'})).items.filter(item=>item.message.includes('托盘')))`).catch(()=>null))
   if(app)console.error(await ui('({taskErrors,close:document.querySelector(".window-close")?.title,focus:document.activeElement.dataset.role,active:document.querySelector(".task-list").innerText.slice(0,300),title:document.querySelector(".top").innerText})').catch(()=>null),count)
   throw error
 }finally{

@@ -1,0 +1,33 @@
+[package]
+name = "rmt-ai-service"
+version = "1.6.0"
+edition = "2024"
+rust-version = "1.92"
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "rmt-ai-service"
+path = "main.rs"
+
+[dependencies]
+rmt-protocol.workspace = true
+rmt-runtime.workspace = true
+rmt-service-sdk.workspace = true
+rmt-tool-contract.workspace = true
+rmt-tool-executor.workspace = true
+rmt-window = { path = "../window" }
+base64 = "0.23"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
+getrandom = "0.3"
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+png = "0.18"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security_Cryptography",
+] }

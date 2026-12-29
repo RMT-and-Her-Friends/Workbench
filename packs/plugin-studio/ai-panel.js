@@ -93,7 +93,9 @@ export function setupAI(ctx,{manager,snapshot,apply,run}){
     $('aiRefresh').disabled=true
     try{
       const api=await ctx.services.discover('ai',1)
-      if(!api)throw Error('请在插件中心安装并启用 AI 服务 1.5.0 或更高版本。')
+      if(!api)throw Error('请在插件中心安装并启用支持单次生成的 AI 服务。')
+      if(!['assistance','complete','cancelComplete'].every(op=>api.supports(op)))
+        throw Error('当前服务缺少单次生成或取消能力，请更换服务或检查模型调用权限。')
       const target=await api.call('assistance',{})
       if(serial!==loading)return
       if(!target?.model)throw Error('请先在 AI 对话中配置模型，然后点击刷新。')
@@ -104,8 +106,7 @@ export function setupAI(ctx,{manager,snapshot,apply,run}){
     }catch(error){
       if(serial!==loading)return
       $('aiModel').textContent='模型暂不可用'
-      const reason=errorText(error)
-      status(/未授权|未知方法|不支持/.test(reason)?'当前 AI 服务不支持单次生成，请更新到 1.5.0 或更高版本。':reason,'warn')
+      status(errorText(error),'warn')
     }finally{if(serial===loading)update()}
   }
   function prompt(){

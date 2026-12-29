@@ -14,28 +14,34 @@ export class Failure extends Error {
 }
 
 export const runtimeEvents = new EventTarget()
-window.rmtReceive = ({epoch:origin,id,value,error,event,data}) => {
+window.rmtReceive = ({epoch:origin,id,value,error,event,data,providerStamp}) => {
   if (origin!==undefined && origin!==epoch) return
   if (event) {
-    runtimeEvents.dispatchEvent(new CustomEvent(event,{detail:data}))
+    const message=new CustomEvent(event,{detail:data})
+    if(providerStamp!==undefined)Object.defineProperty(message,'providerStamp',{value:providerStamp})
+    runtimeEvents.dispatchEvent(message)
     return
   }
   const task = pending.get(id)
   if (!task) return
   pending.delete(id)
   clearTimeout(task.timer)
-  if (error) task.reject(new Failure(error.code,error.detail))
-  else task.resolve(value)
+  if (error) {
+    // A transport failure is not evidence that a dispatched write failed.
+    // Keep explicit rejections, including notDispatched, distinguishable.
+    const unknown=task.write&&['disconnected','hostTimeout','serviceTimeout','cancelled'].includes(error.code)
+    task.reject(new Failure(unknown?'writeUnknown':error.code,error.detail))
+  } else task.resolve(value)
 }
 
 window.rmtDisconnect = () => {
-  for (const [id,task] of pending)
-    window.rmtReceive({id,error:{code:task.write?'writeUnknown':'disconnected'}})
+  for (const task of [...pending.values()])task.stop('disconnected')
 }
 window.addEventListener('pagehide',window.rmtDisconnect)
 
 export function request(method,params=null,signal) {
   return new Promise((resolve,reject) => {
+    signal?.throwIfAborted()
     const id = ++serial
     const service=method==='services.call'
     const policy=service?serviceContract(params.service,params.operation):{}
@@ -43,19 +49,20 @@ export function request(method,params=null,signal) {
     const timeout=method==='views.run'?615000:
       ['plugins.setEnabled','tools.policy'].includes(method)?120000:
       method.startsWith('updates.')||method.startsWith('journal.')&&method!=='journal.status'?120000:
-      policy.timeout??(service?30500:20000)
-    const timer=setTimeout(()=>window.rmtReceive({id,error:{code:write?'writeUnknown':'hostTimeout'}}),
-      service&&params.timeout?params.timeout+500:timeout)
-    const cancel=()=>{
+      service?Math.max(100,Math.min(1800000,Number.isSafeInteger(params.timeout)&&params.timeout>=0?
+        params.timeout:(policy.timeout??30000)))+500:20000
+    const stop=code=>{
       if(!pending.has(id))return
-      window.rmtReceive({id,error:{code:'cancelled'}})
-      window.rmtPost(JSON.stringify({epoch,id:0,method:'services.cancel',params:{id}}))
+      window.rmtReceive({id,error:{code}})
+      if(service)try{window.rmtPost(JSON.stringify({epoch,id:0,method:'services.cancel',params:{id}}))}catch{}
     }
+    const timer=setTimeout(()=>stop('hostTimeout'),timeout)
+    const cancel=()=>stop('cancelled')
     signal?.addEventListener('abort',cancel,{once:true})
     const settle=fn=>v=>{signal?.removeEventListener('abort',cancel);fn(v)}
-    pending.set(id,{resolve:settle(resolve),reject:settle(reject),timer,write})
+    pending.set(id,{resolve:settle(resolve),reject:settle(reject),timer,write,stop})
     try { window.rmtPost(JSON.stringify({epoch,id,method,params})) }
-    catch (error) { clearTimeout(timer);pending.delete(id);reject(error) }
+    catch (error) { clearTimeout(timer);pending.delete(id);settle(reject)(error) }
   })
 }
 

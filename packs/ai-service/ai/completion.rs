@@ -3,7 +3,10 @@ use super::{
     Assistance, Proxy, Request, Store, ai_transport, confirmed_connection, organize::Job, valid_id,
 };
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{Arc, atomic::AtomicBool},
+};
 
 const MAX_PROMPT: usize = 400 * 1024;
 
@@ -36,6 +39,7 @@ pub(super) fn start(
     active: &mut HashMap<Assistance, Job>,
     proxy: Proxy,
     request: &Request,
+    cancelled: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let key = key(&request.params)?;
     if active.contains_key(&key) {
@@ -51,18 +55,25 @@ pub(super) fn start(
     }
     let input = messages(&request.params)?;
     let (base, model, credential) = confirmed_connection(store, &request.params)?;
-    let job = Job::spawn(proxy, request, true, "text-completion", move |stop| {
-        let answer = ai_transport::chat_cancellable(
-            &base,
-            &credential,
-            &model,
-            &input,
-            &[],
-            stop.clone(),
-            |_| true,
-        )?;
-        Ok(json!({"text":answer.content}))
-    })?;
+    let job = Job::spawn(
+        proxy,
+        request,
+        true,
+        cancelled,
+        "text-completion",
+        move |stop| {
+            let answer = ai_transport::chat_cancellable(
+                &base,
+                &credential,
+                &model,
+                &input,
+                &[],
+                stop.clone(),
+                |_| true,
+            )?;
+            Ok(json!({"text":answer.content}))
+        },
+    )?;
     active.insert(key, job);
     Ok(())
 }

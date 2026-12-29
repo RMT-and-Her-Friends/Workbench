@@ -1,8 +1,16 @@
 // Runtime for isolated UI plugins. The host supplies platform adapters and
 // verified module bytes. No plugin names or executor types belong here.
+import {dependentWorkspaces} from './lifecycle.js'
+
 export function createWorkbench({load,platform,tasks,report,activationTimeout=5000}) {
   const live=new Map(),commands=new Map(),services=new Map(),events=new Map()
-  let queue=Promise.resolve()
+  let queue=Promise.resolve(),catalog=[],closed=false,requested=new Map()
+  const starting=new Map()
+  const waiting=new Map()
+  function currentProvider(service,version){
+    const matches=catalog.filter(p=>p.enabled&&p.runtimeService?.provides?.[service]===version)
+    return matches.length===1?matches[0]:undefined
+  }
   const guarded=fn=>(...args)=>{
     try{return fn(...args)?.catch?.(report)}catch(error){report(error)}
   }
@@ -10,22 +18,37 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=50
     if(topic==='commands.changed')platform.commandsChanged?.()
     for(const fn of [...events.get(topic)??[]])fn(data)
   }
-  function execute(id,...args){
+  function command(id){
     const item=commands.get(id)
+    return item?.available()?item:undefined
+  }
+  function execute(id,...args){
+    const item=command(id)
     if(!item)throw new Error('命令不可用 '+id)
     return item.run(...args)
   }
   function menu(slot){
-    return [...commands.values()].filter(c=>c.slot===slot).map(({id,label,role,icon})=>
+    return [...commands.values()].filter(c=>c.available()&&c.slot===slot).map(({id,label,role,icon})=>
       ({id,label,role,icon,run:()=>execute(id)}))
   }
   async function start(plugin){
     const {name,stamp}=plugin
-    const module=await load(name,stamp)
-    const {manifest,html}=module
+    if(closed||requested.get(name)?.stamp!==stamp)return
     const controller=new AbortController(),{signal}=controller
-    const close=[]
-    const check=()=>{if(signal.aborted)throw new Error(name+' 已停用')}
+    const close=[],availability=new Set()
+    let suspended=false,manifest,dependencies,timer
+    const available=()=>!signal.aborted&&!suspended
+    const check=()=>{if(!available())throw new Error(name+' 已停用')}
+    function suspend(value){
+      if(suspended===value)return
+      suspended=value
+      if(!value)for(const fn of availability)guarded(fn)(false)
+      for(const [id,item] of commands)if(item.owner===name)emit('commands.changed',id)
+      for(const [id,item] of services)if(item.available===available)emit('services.changed',id)
+    }
+    function preserve(){
+      if(suspended)for(const fn of availability)guarded(fn)(true)
+    }
     function own(fn){
       if(typeof fn!=='function')throw new Error('需要清理函数')
       if(signal.aborted)guarded(fn)()
@@ -33,14 +56,15 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=50
       return fn
     }
     function dispose(){
+      if(signal.aborted)return
       controller.abort()
       for(const fn of close.reverse())guarded(fn)()
-      live.delete(name)
+      if(live.get(name)?.dispose===dispose)live.delete(name)
     }
     function on(topic,fn){
       check()
       if(!topic.startsWith(name+'.')&&!manifest.listens?.includes(topic))throw new Error('未声明事件 '+topic)
-      const listener=guarded(data=>{if(!signal.aborted)return fn(data)})
+      const listener=guarded(data=>{if(available())return fn(data)})
       if(!events.has(topic))events.set(topic,new Set())
       const listeners=events.get(topic)
       listeners.add(listener)
@@ -52,8 +76,8 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=50
       check()
       const meta=manifest.commands?.find(c=>c.id===id)
       if(!meta||commands.has(id)||typeof run!=='function')throw new Error('命令未声明或重复 '+id)
-      commands.set(id,{...meta,run,owner:name})
-      own(()=>{commands.delete(id);emit('commands.changed',id)})
+      commands.set(id,{...meta,run,owner:name,available})
+      own(()=>{commands.delete(id);if(!suspended)emit('commands.changed',id)})
       emit('commands.changed',id)
     }
     function provide(id,version,api){
@@ -61,17 +85,19 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=50
       if(!Number.isInteger(version)||version<1||manifest.provides?.[id]!==version||services.has(id))
         throw new Error('服务未声明或重复 '+id)
       const scoped=Object.fromEntries(Object.entries(api).map(([key,fn])=>[key,(...args)=>{check();return fn(...args)}]))
-      services.set(id,{version,api:Object.freeze(scoped)})
-      own(()=>{services.delete(id);emit('services.changed',id)})
+      services.set(id,{version,api:Object.freeze(scoped),available})
+      own(()=>{services.delete(id);if(!suspended)emit('services.changed',id)})
       emit('services.changed',id)
     }
     function get(id,version){
       check()
       if(!Number.isInteger(version)||manifest.uses?.[id]!==version)throw new Error('服务依赖未声明 '+id)
       const service=services.get(id)
-      return service?.version===version?service.api:undefined
+      return service?.available()&&service.version===version?service.api:undefined
     }
-    const dependencies={...manifest.uses,...manifest.requiresServices}
+    // A required service belongs to this activation. Do not flush an existing
+    // draft into a replacement that happens to advertise the same version.
+    const required=new Map()
     function dependency(service,version){
       check()
       if(!Number.isSafeInteger(version)||version<1||dependencies[service]!==version)
@@ -79,39 +105,64 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=50
     }
     async function discover(service,version){
       dependency(service,version)
-      const matches=(await platform.serviceCatalog()).filter(s=>s.name===service&&s.version===version)
+      const list=await platform.serviceCatalog({caller:name,stamp},signal)
       check()
-      if(matches.length!==1)return undefined
+      return handle(list,service,version)
+    }
+    function handle(list,service,version){
+      const matches=list.filter(s=>s.name===service&&s.version===version)
+      if(matches.length!==1||required.has(service)&&required.get(service)!==matches[0].stamp)return undefined
+      const {stamp:provider,operations:declared=[]}=matches[0]
+      const operations=Object.freeze([...declared])
       return Object.freeze({
-        version,call:(operation,params,options)=>call(service,version,operation,params,options),
-        on:(topic,fn)=>subscribe(service,version,topic,fn)
+        version,provider,operations,supports:operation=>operations.includes(operation),
+        call:(operation,params,options)=>call(service,version,operation,params,options,provider),
+        on:(topic,fn)=>subscribe(service,version,topic,fn,provider)
       })
     }
-    function call(service,version,operation,params,options={}){
+    function call(service,version,operation,params,options={},expectedProvider){
       dependency(service,version)
       const stop=options.signal?AbortSignal.any([signal,options.signal]):signal
       stop.throwIfAborted()
-      return platform.callService({caller:name,stamp,service,version,operation,params,timeout:options.timeout},stop)
+      return platform.callService({caller:name,stamp,service,version,operation,params,timeout:options.timeout,
+        expectedProvider:expectedProvider??required.get(service)},stop)
     }
-    function subscribe(service,version,topic,fn){
+    function subscribe(service,version,topic,fn,expectedProvider){
       dependency(service,version)
       if(!/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(topic))throw new Error('无效事件')
-      const permitted=()=>!platform.canSubscribe||platform.canSubscribe(service,version,manifest.servicePermissions?.[service])
+      const bound=expectedProvider??required.get(service)
+      const permitted=origin=>(origin===undefined||bound===undefined||origin===bound)&&
+        (!platform.canSubscribe||platform.canSubscribe(service,version,manifest.servicePermissions?.[service],origin??bound))
       if(!permitted())throw new Error('未授权订阅该服务')
       const channel=new AbortController()
-      platform.watchService(service+'.'+topic,guarded(data=>{if(permitted())return fn(data)}),channel.signal)
+      platform.watchService(service+'.'+topic,guarded((data,origin)=>{if(available()&&permitted(origin))return fn(data)}),channel.signal)
       return own(()=>channel.abort())
     }
-    try{
-      for(const [id,v] of Object.entries(manifest.requiresServices??{})){
-        if(!await discover(id,v))throw new Error('请安装并启用 '+id+' v'+v)
+    async function activate(){
+      const module=await load(name,stamp,signal)
+      check()
+      manifest=module.manifest
+      dependencies={...manifest.uses,...manifest.requiresServices}
+      const requiredServices=Object.entries(manifest.requiresServices??{})
+      const list=requiredServices.length?await platform.serviceCatalog({caller:name,stamp},signal):[]
+      check()
+      for(const [id,v] of requiredServices){
+        dependency(id,v)
+        const service=handle(list,id,v)
+        const missing=manifest.requiredOperations?.[id]?.filter(op=>!service?.supports(op))
+        if(!service||missing?.length){
+          waiting.set(name,{stamp,requires:manifest.requiresServices,incomplete:service&&{id,stamp:service.provider}})
+          if(!service)throw new Error('请安装并启用 '+id+' v'+v)
+          throw new Error(id+' v'+v+' 缺少已授权的必需方法 '+missing.join('、'))
+        }
+        required.set(id,service.provider)
       }
-      const ctx={id:name,signal,onDispose:own,subscriptions:{add:own},
+      const ctx={id:name,signal,available,onAvailability:fn=>availability.add(fn),onDispose:own,subscriptions:{add:own},
         commands:{register,execute:(id,...args)=>{
           check()
           if(commands.get(id)?.owner!==name&&!manifest.calls?.includes(id))throw new Error('未声明命令调用 '+id)
           return execute(id,...args)
-        },has:id=>commands.has(id),menu:slot=>{
+        },has:id=>available()&&!!command(id),menu:slot=>{
           check()
           if(!manifest.menus?.includes(slot))throw new Error('未声明菜单 '+slot)
           return menu(slot).map(item=>({...item,run:()=>{check();return item.run()}}))
@@ -122,7 +173,7 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=50
           if(!topic.startsWith(name+'.'))throw new Error('事件必须使用插件命名空间')
           emit(topic,data)
         }},
-        ...platform.context({name,stamp,manifest,html,signal,own,require})}
+        ...platform.context({name,stamp,manifest,html:module.html,signal,own,require,available})}
       if(allowed('tasks.read')||allowed('tasks.summary')){
         const read=snapshot=>allowed('tasks.read')?snapshot:summaries(snapshot)
         ctx.tasks={snapshot:()=>{check();return read(tasks.snapshot())},
@@ -130,7 +181,7 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=50
           subscribe:fn=>{
             check()
             const listener=guarded(fn)
-            return own(tasks.subscribe(data=>{if(!signal.aborted)listener(read(data))}))
+            return own(tasks.subscribe(data=>{if(available())listener(read(data))}))
           },
           control:(record,action)=>{
             require('tasks.control')
@@ -161,27 +212,141 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=50
           return provider
         }
       }
-      let timer
-      try{
-        await Promise.race([platform.isolate(ctx,module),new Promise((_,reject)=>{
-          timer=setTimeout(()=>reject(new Error('激活超时')),activationTimeout)
-        })])
-        live.set(name,{stamp,dispose,requires:manifest.requiresServices})
-      }finally{clearTimeout(timer)}
-    }catch(error){dispose();throw error}
-  }
-  async function reconcile(list){
-    const wanted=new Map(list.filter(p=>p.enabled&&p.frontend).map(p=>[p.name,p]))
-    for(const [id,item] of live)if(wanted.get(id)?.stamp!==item.stamp||
-      Object.entries(item.requires??{}).some(([service,v])=>!list.some(p=>p.enabled&&p.runtimeService?.provides?.[service]===v)))item.dispose()
-    for(const plugin of wanted.values())if(!live.has(plugin.name)){
-      try{await start(plugin)}catch(error){report(new Error(plugin.name+' 启动失败，'+error.message))}
+      await platform.isolate(ctx,module)
+      check()
+      waiting.delete(name)
+      live.set(name,{stamp,dispose,suspend,preserve,requires:manifest.requiresServices,required})
+    }
+    starting.set(name,{stamp,dispose})
+    try{
+      // One deadline covers module loading, discovery and isolate startup.
+      const deadline=new Promise((_,reject)=>{
+        timer=setTimeout(()=>reject(Error('激活超时')),activationTimeout)
+        signal.addEventListener('abort',()=>reject(Error('已取消激活')),{once:true})
+      })
+      await Promise.race([activate(),deadline])
+    }catch(error){
+      dispose()
+      if(!closed&&requested.get(name)?.stamp===stamp)report(Error(name+' 启动失败，'+error.message))
+    }finally{
+      clearTimeout(timer)
+      starting.delete(name)
     }
   }
-  return {execute,menu,has:id=>commands.has(id),
-    settings:name=>[...commands.values()].find(c=>c.owner===name&&c.settings)?.id,
-    sync:list=>queue=queue.then(()=>reconcile(list)),
-    ready:()=>queue,dispose:()=>{for(const item of live.values())item.dispose()}}
+  // All ordinary unmounts pass through the same save/veto boundary. Page
+  // destruction and partial activations are terminal cleanups, not reloads.
+  function unmount(names,commit,removed){
+    const run=async()=>{
+      const result=await commit?.()
+      for(const name of names){
+        const item=live.get(name)
+        if(item&&name!==removed)waiting.set(name,{stamp:item.stamp,requires:item.requires})
+        item?.dispose()
+      }
+      return result
+    }
+    return platform.lifecycle?platform.lifecycle.change(names,run):run()
+  }
+  function change(params,commit){
+    // Run after activation, before a reload notification can dispose a frame.
+    // A failed save must leave the graph usable for a subsequent retry.
+    const result=queue.then(async()=>{
+      if(params.enabled)return commit()
+      const target=catalog.find(p=>p.name===params.name&&p.enabled)
+      if(!target||target.stamp!==params.stamp)throw Error('插件内容已变化，请刷新后重试。')
+      return unmount(dependentWorkspaces(live,target),commit,target.name)
+    })
+    queue=result.catch(()=>{})
+    return result
+  }
+  function sync(list){
+    if(closed)return queue
+    const wanted=new Map(list.filter(p=>p.enabled&&p.frontend).map(p=>[p.name,p]))
+    requested=wanted
+    // A slow activation must never extend a revoked grant. Re-enable only
+    // after the serialized reconciliation sees the identical approved stamp.
+    for(const [id,item] of starting)if(wanted.get(id)?.stamp!==item.stamp)item.dispose()
+    for(const [id,item] of live)if(wanted.get(id)?.stamp!==item.stamp)item.suspend(true)
+    queue=queue.then(()=>{if(!closed&&requested===wanted)return reconcile(list,wanted)})
+    return queue
+  }
+  async function reconcile(list,wanted){
+    catalog=list
+    for(const [id,item] of waiting)if(wanted.get(id)?.stamp!==item.stamp)waiting.delete(id)
+    for(const [id,item] of live)item.suspend(wanted.get(id)?.stamp!==item.stamp)
+    for(const [id,item] of live){
+      if(requested!==wanted||closed)return
+      const removed=wanted.get(id)?.stamp!==item.stamp
+      const changed=Object.entries(item.requires??{}).some(([service,v])=>{
+        const provider=currentProvider(service,v)
+        return !provider||provider.stamp!==item.required.get(service)
+      })
+      if(!removed&&!changed)continue
+      try{await unmount([id],null,removed?id:undefined)}
+      catch(error){
+        if(removed)item.preserve()
+        const why=removed?'已失效，已保留工作区供本地恢复。':' 的依赖已变化，已保留工作区。'
+        report(Error(id+why+error.message))
+      }
+    }
+    if(requested!==wanted||closed)return
+    const pending=[...wanted.values()].filter(plugin=>{
+      if(live.has(plugin.name))return false
+      const blocked=waiting.get(plugin.name)
+      return !blocked||Object.entries(blocked.requires).every(([id,v])=>{
+        const provider=currentProvider(id,v)
+        return provider&&!(blocked.incomplete?.id===id&&blocked.incomplete.stamp===provider.stamp)
+      })
+    })
+    await activatePlugins(pending,start)
+  }
+  return {execute,menu,change,has:id=>!!command(id),
+    settings:name=>[...commands.values()].find(c=>c.available()&&c.owner===name&&c.settings)?.id,
+    sync,
+    ready:()=>queue,dispose:()=>{
+      closed=true
+      for(const {dispose} of starting.values())dispose()
+      for(const item of live.values())item.dispose()
+    }}
+}
+
+// Only in-page services and commands need their provider's UI to be ready.
+// Runtime services have a separate lifecycle. Optional cycles are broken in
+// catalog order so one participant can start and observe later registrations.
+async function activatePlugins(plugins,start){
+  const providers=new Map(),commands=new Map(),scheduled=new Map(),visiting=new Set()
+  // Leave capacity in the host's bounded request queue for interactive work.
+  // A consumer waiting on a provider never holds a slot.
+  const waiting=[]
+  const versions=entries=>Object.entries(entries??{}).filter(([,v])=>Number.isSafeInteger(v)&&v>0)
+  let slots=6
+  async function run(plugin){
+    if(slots)slots--
+    else await new Promise(resolve=>waiting.push(resolve))
+    try{await start(plugin)}
+    finally{
+      if(waiting.length)waiting.shift()()
+      else slots++
+    }
+  }
+  for(const p of plugins){
+    for(const [id,v] of versions(p.activation?.provides))providers.set(id+'@'+v,p)
+    for(const id of p.activation?.commands??[])commands.set(id,p)
+  }
+  function schedule(p){
+    if(!p||visiting.has(p))return
+    if(scheduled.has(p))return scheduled.get(p)
+    visiting.add(p)
+    const dependencies=[
+      ...versions(p.activation?.uses).map(([id,v])=>providers.get(id+'@'+v)),
+      ...(p.activation?.calls??[]).map(id=>commands.get(id))
+    ]
+    const ready=Promise.all(dependencies.map(schedule)).then(()=>run(p))
+    scheduled.set(p,ready)
+    visiting.delete(p)
+    return ready
+  }
+  await Promise.all(plugins.map(schedule))
 }
 
 function summaries({active,recent,revision}){

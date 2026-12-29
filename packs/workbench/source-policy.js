@@ -9,7 +9,7 @@ export function policyLabels(domains,plugins){
   for(const map of [sources,titles,help,inherited])for(const key of Object.keys(map))delete map[key]
   for(const {id,set,label} of domains){
     const providers=set?plugins.filter(p=>p.enabled&&p.compatible!==false&&
-      Object.values(p.runtimeService?.contract?.toolSets??{}).includes(set)):[]
+      Object.values(p.runtimeService?.contract?.toolSets??{}).some(grant=>(grant?.set??grant)===set)):[]
     const info=providers.length===1?providers[0].runtimeService.contract.policySources?.[set]:null
     sources[id]=text(info?.label,40)||label
     titles[id]=text(info?.title,40)||sources[id]

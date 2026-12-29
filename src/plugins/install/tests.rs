@@ -838,6 +838,14 @@ fn service_entry_and_capability_claims_are_validated_before_installation() {
         ("contract", json!({"requires":["read"],"shortcuts":1})),
         (
             "contract",
+            json!({"requires":["read"],"initializer":"missing","operations":{}}),
+        ),
+        (
+            "contract",
+            json!({"requires":["read"],"initializer":"pick","operations":{"pick":{"picker":"file"}}}),
+        ),
+        (
+            "contract",
             json!({"requires":["read"],"operations":{"op":{"picker":"unknown"}}}),
         ),
         (

@@ -1,7 +1,7 @@
 //! The chat file remains authoritative. Cache only sidebar metadata,
 //! invalidate it on replacement, and validate the full record before use.
 use super::{BAD_CHAT, CHAT_LIMIT, Store, directory, exists, read_chat, valid_id};
-use rmt_workbench::storage;
+use rmt_runtime::storage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{

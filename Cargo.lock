@@ -2006,6 +2006,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "rmt-ai-service"
+version = "1.6.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64",
+ "getrandom 0.3.4",
+ "png",
+ "rmt-protocol",
+ "rmt-runtime",
+ "rmt-service-sdk",
+ "rmt-tool-contract",
+ "rmt-tool-executor",
+ "rmt-window",
+ "serde",
+ "serde_json",
+ "sha2",
+ "ureq",
+ "url",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "rmt-basic"
 version = "0.3.0"
 dependencies = [
@@ -2141,6 +2163,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "rmt-macro-service"
+version = "1.5.0"
+dependencies = [
+ "base64",
+ "dunce",
+ "jiff",
+ "libc",
+ "png",
+ "regex",
+ "rmt-image",
+ "rmt-legacy-import",
+ "rmt-local-path",
+ "rmt-protocol",
+ "rmt-runtime",
+ "rmt-service-sdk",
+ "rmt-tool-contract",
+ "rmt-tool-executor",
+ "rmt-value",
+ "rmt-window",
+ "serde",
+ "serde_json",
+ "sha2",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "rmt-mcp-server"
 version = "0.1.0"
 dependencies = [
@@ -2174,6 +2222,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rmt-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rmt-reader"
 version = "0.1.0"
 dependencies = [
@@ -2183,6 +2239,26 @@ dependencies = [
  "serde_json",
  "ureq",
  "url",
+]
+
+[[package]]
+name = "rmt-runtime"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "getrandom 0.3.4",
+ "rmt-local-path",
+ "serde",
+]
+
+[[package]]
+name = "rmt-service-sdk"
+version = "0.1.0"
+dependencies = [
+ "rmt-protocol",
+ "serde",
+ "serde_json",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -2209,6 +2285,31 @@ dependencies = [
  "serde",
  "serde_json",
  "windows 0.62.2",
+]
+
+[[package]]
+name = "rmt-tool-contract"
+version = "0.1.0"
+dependencies = [
+ "rmcp",
+ "rmt-protocol",
+ "rmt-runtime",
+ "rmt-window",
+ "serde",
+ "serde_json",
+ "sha2",
+ "url",
+]
+
+[[package]]
+name = "rmt-tool-executor"
+version = "0.1.0"
+dependencies = [
+ "rmt-runtime",
+ "rmt-service-sdk",
+ "rmt-tool-contract",
+ "rmt-window",
+ "serde_json",
 ]
 
 [[package]]
@@ -2267,7 +2368,7 @@ dependencies = [
 
 [[package]]
 name = "rmt-workbench"
-version = "0.9.7"
+version = "0.9.8"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -2275,19 +2376,18 @@ dependencies = [
  "dirs",
  "dunce",
  "flate2",
- "getrandom 0.3.4",
  "gtk",
- "jiff",
  "libc",
  "objc2-app-kit",
  "objc2-foundation",
- "png",
  "regex",
  "rmcp",
- "rmt-image",
- "rmt-legacy-import",
  "rmt-local-path",
- "rmt-value",
+ "rmt-macro-service",
+ "rmt-protocol",
+ "rmt-runtime",
+ "rmt-tool-contract",
+ "rmt-tool-executor",
  "rmt-window",
  "semver",
  "serde",

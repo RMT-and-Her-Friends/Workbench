@@ -26,6 +26,7 @@ fn check_handshake(api: u32, method: &str, params: &Value) -> Result<(), String>
         "tools.catalog",
         "tasks.v1",
         "sdk.workbench.v1",
+        "sdk.lifecycle.v1",
         "sdk.workspace.v1",
         "sdk.workspace.v2",
         "sdk.workspace.v3",

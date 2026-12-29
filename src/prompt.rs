@@ -4,7 +4,7 @@ use tao::window::Window;
 /// Dropping a pending review calls this on the UI thread, including on timeout.
 pub type Dismiss = Box<dyn FnOnce()>;
 
-#[cfg(windows)]
+#[cfg(all(windows, not(all(debug_assertions, feature = "architecture-e2e"))))]
 pub fn review(
     _: &Window,
     title: &'static str,
@@ -115,7 +115,7 @@ pub fn review(
     }))
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(all(debug_assertions, feature = "architecture-e2e"))))]
 pub fn startup_error(detail: &str) {
     use windows::{
         Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW},
@@ -139,7 +139,13 @@ pub fn startup_error(detail: &str) {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, debug_assertions, feature = "architecture-e2e"))]
+pub fn pick_file(_: &Window, _: bool) -> Option<String> {
+    eprintln!("Unexpected file picker in isolated test");
+    None
+}
+
+#[cfg(all(windows, not(all(debug_assertions, feature = "architecture-e2e"))))]
 pub fn pick_file(window: &Window, image_only: bool) -> Option<String> {
     use tao::platform::windows::WindowExtWindows;
     use windows::{
@@ -170,7 +176,13 @@ pub fn pick_file(window: &Window, image_only: bool) -> Option<String> {
     String::from_utf16(&path[..path.iter().position(|&c| c == 0)?]).ok()
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, debug_assertions, feature = "architecture-e2e"))]
+pub fn confirm(_: &Window, _: &str, _: [&str; 3]) -> bool {
+    eprintln!("Unexpected exit confirmation in isolated test");
+    false
+}
+
+#[cfg(all(windows, not(all(debug_assertions, feature = "architecture-e2e"))))]
 pub fn confirm(window: &Window, title: &str, [message, ..]: [&str; 3]) -> bool {
     use tao::platform::windows::WindowExtWindows;
     use windows::{

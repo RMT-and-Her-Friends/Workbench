@@ -375,7 +375,7 @@ impl Delivery {
     ) -> Result<Value, String> {
         self.tickets.retain(|_, t| t.created.elapsed() < TTL);
         let candidate = Candidate::build(store, registry, params)?;
-        let ticket = rmt_workbench::token().map_err(|_| "无法创建发送确认。")?;
+        let ticket = rmt_runtime::token().map_err(|_| "无法创建发送确认。")?;
         if self.tickets.len() >= 32
             && let Some(old) = self
                 .tickets
@@ -459,7 +459,6 @@ impl Delivery {
             expected.as_ref().and_then(Value::as_str),
             bind.or(provisional.then_some("")),
         )?;
-        #[cfg(not(test))]
         if let Some(before) = expected.as_ref().and_then(Value::as_str)
             && chat["messages"]
                 .as_array()
@@ -574,7 +573,7 @@ mod tests {
 
     #[test]
     fn summary_publication_is_atomic_local_and_bound_to_the_generated_text() {
-        let root = std::env::temp_dir().join(rmt_workbench::storage::unique());
+        let root = std::env::temp_dir().join(rmt_runtime::storage::unique());
         std::fs::create_dir(&root).unwrap();
         let store = Store::new(&root);
         let id = "723ab9cf-0e6d-4ced-92e6-b028024370a2";

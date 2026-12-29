@@ -208,7 +208,12 @@ fn generate(
     ))
 }
 
-fn discover(store: &Store, proxy: Proxy, request: &Request) -> Result<JoinHandle<()>, String> {
+fn discover(
+    store: &Store,
+    proxy: Proxy,
+    request: &Request,
+    cancelled: Arc<AtomicBool>,
+) -> Result<JoinHandle<()>, String> {
     let base = ai_transport::validate_base(request.params["base"].as_str().unwrap_or_default())?;
     let key = match request.params.get("key") {
         Some(key) => key.as_str().ok_or("密钥格式无效。")?.to_owned(),
@@ -222,9 +227,9 @@ fn discover(store: &Store, proxy: Proxy, request: &Request) -> Result<JoinHandle
     thread::Builder::new()
         .name("ai-models".into())
         .spawn(move || {
-            let trace = rmt_workbench::token().unwrap_or_default();
+            let trace = rmt_runtime::token().unwrap_or_default();
             let result = tracked(&trace, "models", "获取模型列表", "model", || {
-                ai_transport::models(&base, &key).map(|models| json!(models))
+                ai_transport::models(&base, &key, &cancelled).map(|models| json!(models))
             });
             reply(&proxy, &epoch, id, result);
         })
@@ -235,10 +240,25 @@ mod search;
 use search::Search;
 
 pub(crate) struct Command {
+    pub cancelled: Arc<AtomicBool>,
     pub idle: Option<std::sync::mpsc::Sender<bool>>,
     pub request: Request,
     pub stop: Option<Arc<AtomicBool>>,
     pub repair_owner: Option<String>,
+}
+
+impl Command {
+    pub(crate) fn skip_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+            && !matches!(
+                self.request.method.as_str(),
+                "ai.stop"
+                    | "ai.cancelComplete"
+                    | "ai.cancelRepair"
+                    | "ai.cancelEditMacro"
+                    | "ai.cancelOrganize"
+            )
+    }
 }
 
 // Chat storage, model requests and reviews have their own ordered inbox.
@@ -258,23 +278,23 @@ pub(crate) fn serve(
     let mut delivery = delivery::Delivery::default();
     let mut assistance = HashMap::<Assistance, organize::Job>::new();
     loop {
-        #[cfg(not(test))]
         crate::streams::checkpoint(&store, false, |draft| delivery.put(&store, draft));
         let Command {
+            cancelled,
             mut request,
             idle,
             stop,
             repair_owner,
         } = match rx.recv_timeout(std::time::Duration::from_secs(1)) {
+            // Never discard explicit stop commands for previously accepted jobs.
+            Ok(cmd) if cmd.skip_cancelled() => continue,
             Ok(cmd) => cmd,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             Err(_) => {
-                #[cfg(not(test))]
                 crate::streams::checkpoint(&store, true, |draft| delivery.put(&store, draft));
                 break;
             }
         };
-        #[cfg(not(test))]
         if request.method == "ai.streams" {
             crate::streams::resume(&store, &request);
             continue;
@@ -358,7 +378,6 @@ pub(crate) fn serve(
             }
             "ai.delete" | "ai.revoke" => {
                 let chat = params["id"].as_str().unwrap_or_default();
-                #[cfg(not(test))]
                 crate::streams::remove(chat);
                 delivery.forget(chat);
                 policies.retain(|(id, _, _), _| id != chat);
@@ -414,7 +433,8 @@ pub(crate) fn serve(
             }
             "ai.assistance" => completion::target(&store),
             "ai.complete" => {
-                match completion::start(&store, &mut assistance, proxy.clone(), &request) {
+                match completion::start(&store, &mut assistance, proxy.clone(), &request, cancelled)
+                {
                     Ok(()) => continue,
                     Err(error) => Err(error),
                 }
@@ -443,11 +463,12 @@ pub(crate) fn serve(
                             proxy.clone(),
                             &request,
                             false,
+                            cancelled,
                             "repair-scene",
                             move |stop| scene::capture(&registry, &params, stop).map(Value::String),
                         )
                     } else {
-                        purpose.start(&store, &registry, proxy.clone(), &mut request)
+                        purpose.start(&store, &registry, proxy.clone(), &mut request, cancelled)
                     };
                     match job {
                         Ok(job) => {
@@ -484,7 +505,7 @@ pub(crate) fn serve(
                 if discovery.as_ref().is_some_and(|job| !job.is_finished()) {
                     Err("正在获取模型，请稍后重试。".into())
                 } else {
-                    match discover(&store, proxy.clone(), &request) {
+                    match discover(&store, proxy.clone(), &request, cancelled) {
                         Ok(handle) => {
                             discovery = Some(handle);
                             continue;
@@ -504,7 +525,6 @@ pub(crate) fn serve(
                 {
                     Err("当前请求较多，请稍后重试。".into())
                 } else {
-                    #[cfg(not(test))]
                     let turn = (
                         request.params["kind"].clone(),
                         request.params["model"].clone(),
@@ -529,7 +549,6 @@ pub(crate) fn serve(
                             });
                     match launched {
                         Ok((job, start, receipt)) => {
-                            #[cfg(not(test))]
                             send(
                                 &proxy,
                                 json!({"event":"ai.lifecycle","data":{"id":job.id,"owner":job.chat_id,"title":receipt["title"],"revision":receipt["revision"],"kind":turn.0,"model":turn.1,"count":receipt["messageCount"]}}),

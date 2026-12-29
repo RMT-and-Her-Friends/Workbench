@@ -107,7 +107,7 @@ export function editorState({request,uuid,library,onChange,onSaved,report,getBin
     return run()
   }
   async function recover(apply){
-    if(!blocked||writing||recovering)throw failure('宏库已变化，请重新核对。')
+    if((!blocked&&!pending)||writing||recovering)throw failure('宏库已变化，请重新核对。')
     const target=version
     clearTimeout(timer)
     recovering=true
@@ -121,6 +121,7 @@ export function editorState({request,uuid,library,onChange,onSaved,report,getBin
       if(!loaded?.library||typeof loaded.revision!=='string')throw failure('未能确认磁盘版本。')
       if(target!==version)throw failure('当前草稿又有修改，请重新备份。')
       apply(loaded.library)
+      pending=null
       revision=loaded.revision
       dirty=new Set()
       saved=++version

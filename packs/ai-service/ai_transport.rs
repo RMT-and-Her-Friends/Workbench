@@ -238,12 +238,50 @@ fn request(
     }
 }
 
-pub fn models(base: &str, key: &str) -> Result<Vec<String>, String> {
-    let bytes = request(&agent(30), base, key, None)?
-        .into_with_config()
-        .limit(MAX_MODELS_BYTES)
-        .read_to_vec()
-        .map_err(transport_error)?;
+fn with_cancellation<T>(
+    seconds: u64,
+    cancelled: &Arc<AtomicBool>,
+    run: impl FnOnce(&Agent) -> Result<T, String>,
+) -> Result<T, String> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(CANCELLED.into());
+    }
+    // A private agent lets Stop interrupt a blocked header or body read
+    // without waiting for another delta or affecting another conversation.
+    let client = agent(seconds);
+    let stop = client.clone();
+    let flag = cancelled.clone();
+    let (done, wait) = mpsc::channel::<()>();
+    let watcher = thread::Builder::new()
+        .spawn(move || {
+            while let Err(mpsc::RecvTimeoutError::Timeout) =
+                wait.recv_timeout(Duration::from_millis(75))
+            {
+                if flag.load(Ordering::Acquire) {
+                    stop.shutdown();
+                    break;
+                }
+            }
+        })
+        .map_err(|_| "无法启动模型请求。")?;
+    let result = run(&client);
+    drop(done);
+    let _ = watcher.join();
+    if cancelled.load(Ordering::Acquire) {
+        Err(CANCELLED.into())
+    } else {
+        result
+    }
+}
+
+pub fn models(base: &str, key: &str, cancelled: &Arc<AtomicBool>) -> Result<Vec<String>, String> {
+    let bytes = with_cancellation(30, cancelled, |client| {
+        request(client, base, key, None)?
+            .into_with_config()
+            .limit(MAX_MODELS_BYTES)
+            .read_to_vec()
+            .map_err(transport_error)
+    })?;
     let result: Value = serde_json::from_slice(&bytes).map_err(|_| INVALID_REPLY)?;
     let data = result["data"].as_array().ok_or(INVALID_REPLY)?;
     let mut ids = Vec::new();
@@ -503,24 +541,6 @@ pub fn chat_cancellable(
         return Err(CANCELLED.into());
     }
     let payload = Chat::new(base, model, messages, tools);
-    // A private agent lets Stop interrupt a blocked header or body read
-    // without waiting for another delta or affecting another conversation.
-    let client = agent(600);
-    let stop = client.clone();
-    let flag = cancelled.clone();
-    let (done, wait) = mpsc::channel::<()>();
-    let watcher = thread::Builder::new()
-        .spawn(move || {
-            while let Err(mpsc::RecvTimeoutError::Timeout) =
-                wait.recv_timeout(Duration::from_millis(75))
-            {
-                if flag.load(Ordering::Acquire) {
-                    stop.shutdown();
-                    break;
-                }
-            }
-        })
-        .map_err(|_| "无法启动模型请求。")?;
     let trace = crate::trace::current();
     let started = Instant::now();
     crate::journal::record(
@@ -532,17 +552,14 @@ pub fn chat_cancellable(
             "messageCount":messages.len(),"toolCount":tools.len()}),
     );
     let mut detail = json!({"operation":"completion"});
-    let mut result = request(&client, base, key, Some((&payload, &cancelled))).and_then(|body| {
-        let reader = body.into_with_config().limit(MAX_STREAM_BYTES).reader();
-        read_chat(reader, !tools.is_empty(), &mut detail, |text| {
-            !cancelled.load(Ordering::Acquire) && emit(text)
+    let result = with_cancellation(600, &cancelled, |client| {
+        request(client, base, key, Some((&payload, &cancelled))).and_then(|body| {
+            let reader = body.into_with_config().limit(MAX_STREAM_BYTES).reader();
+            read_chat(reader, !tools.is_empty(), &mut detail, |text| {
+                !cancelled.load(Ordering::Acquire) && emit(text)
+            })
         })
     });
-    drop(done);
-    let _ = watcher.join();
-    if cancelled.load(Ordering::Acquire) {
-        result = Err(CANCELLED.into());
-    }
     let (level, status, message) = match &result {
         Ok(_) => ("info", "completed", "模型请求完成"),
         Err(e) if e == CANCELLED => ("warn", "cancelled", "模型请求已取消"),
@@ -972,7 +989,12 @@ mod tests {
     #[test]
     fn list_models_uses_bearer_token_and_deduplicates_ids() {
         assert_eq!(
-            models("http://localhost/v1", "fixture\r\nInjected: header").unwrap_err(),
+            models(
+                "http://localhost/v1",
+                "fixture\r\nInjected: header",
+                &Arc::default()
+            )
+            .unwrap_err(),
             INVALID_KEY
         );
         let (base, server) = serve(|mut socket, headers, _| {
@@ -986,7 +1008,7 @@ mod tests {
             )
             .unwrap();
         });
-        let result = models(&base, "fixture");
+        let result = models(&base, "fixture", &Arc::default());
         server.join().unwrap();
         assert_eq!(result.unwrap(), ["qwen:7b", "mini"]);
     }
@@ -1097,7 +1119,7 @@ mod tests {
                 )
                 .unwrap();
             });
-            let error = models(&base, "fixture").unwrap_err();
+            let error = models(&base, "fixture", &Arc::default()).unwrap_err();
             server.join().unwrap();
             assert!(error.contains(expected));
             assert!(!error.contains("secret") && !error.contains("fixture"));

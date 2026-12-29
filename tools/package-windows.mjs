@@ -3,6 +3,7 @@ import {execFileSync} from 'node:child_process'
 import {copyFileSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs'
 import path from 'node:path'
 import {fileURLToPath} from 'node:url'
+import {checkRelease} from './check-release-versions.mjs'
 import {stageOptional} from './stage-optional.mjs'
 import {stagePlugins,directory,destination} from './stage-plugins.mjs'
 import {noticesFor} from './third-party-notices.mjs'
@@ -14,6 +15,7 @@ const optional = process.argv.includes('--optional')
 const debug=process.argv.includes('--debug')
 if(debug&&!process.argv.includes('--test')&&!process.argv.some(a=>/^--out=[a-z0-9_-]+$/i.test(a)))
   throw Error('Use --out=<new-folder> for a local debug build')
+if(!debug&&!process.argv.includes('--test'))checkRelease({bundle:!optional})
 const profile=debug?'debug':'release'
 const {output,host,packs,extensions} = optional ? stageOptional(profile) : stagePlugins(profile)
 // Local candidate builds never replace the versioned distribution archive.
@@ -89,7 +91,7 @@ writeFileSync(destination(directory(docs,'packs'),'README.md'),
   readFileSync(path.join(cwd,'packs/README.md'),'utf8')+'\n\n'+combined)
 // Keep the service guide inside a documentation path older updaters accept.
 const guide=readFileSync(path.join(cwd,'docs/插件开发.md'),'utf8')
-  .replace('(服务插件SDK.md)','(#服务插件-sdk)')
+  .replaceAll('(服务插件SDK.md#','(#').replaceAll('(服务插件SDK.md)','(#服务插件-sdk)')
 writeFileSync(destination(directory(docs,'docs'),'插件开发.md'),
   guide+'\n\n'+readFileSync(path.join(cwd,'docs/服务插件SDK.md'),'utf8'))
 const entries = ['README.md','-C',docs,'packs/README.md','docs/插件开发.md','-C',cwd,'docs/工作台架构.md','docs/宏设计.md',

@@ -28,6 +28,9 @@ const exe = process.env.RMT_WORKBENCH_EXE || path.join(root, 'target', 'debug', 
 // Normal builds still require the production desktop to be free.
 const isolatedBuild=file=>readFileSync(file).includes('RMT-DISTRIBUTION-TEST-V1')
 const testOnly=process.env.RMT_TEST_DISTRIBUTION==='1'&&isolatedBuild(exe)
+const reviewPipe=testOnly&&readFileSync(exe).includes('RMT-ARCHITECTURE-REVIEW-V1')
+if(process.env.RMT_ARCHITECTURE_DESKTOP&&!reviewPipe)
+  throw Error('拒绝在独立测试桌面调用系统授权弹框')
 const windowEndpoint=testOnly?undefined:checkDesktopAvailable()
 if (!existsSync(exe)) throw new Error(`Missing ${exe}. Build Workbench first.`)
 
@@ -220,19 +223,26 @@ public static class McpConsoleCheck {
 // without this helper creating it before the desktop elects an owner.
 function startProcess({ home, port, args = [], executable=exe }) {
   if(testOnly&&(!path.isAbsolute(home)||!isolatedBuild(executable)))throw Error('Expected a distribution-test executable and absolute profile')
+  if(reviewPipe&&(!process.env.RMT_ARCHITECTURE_DESKTOP||process.env.RMT_REVIEW_FIXTURES!=='1'
+    ||!path.resolve(home).startsWith(path.resolve(os.tmpdir())+path.sep)
+    ||!readFileSync(executable).includes('RMT-ARCHITECTURE-REVIEW-V1')))
+    throw Error('调试审批通道要求独立验收桌面、临时配置和对应的测试程序')
   const env = { ...process.env }
   for (const name of Object.keys(env)) if (/^(RMT_AI_|WEBVIEW2_USER_DATA_FOLDER$)/i.test(name)) delete env[name]
   const child = spawn(executable, args, {
+    windowsHide:true,
     cwd: root,
     env: {
       ...env,
       RMT_WORKBENCH_HOME: home,
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
+      // Applies only to the private test WebView. Native prompts are excluded
+      // separately by the architecture-e2e build, before the window opens.
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}${reviewPipe?' --mute-audio':''}`,
     },
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: [reviewPipe?'pipe':'ignore', 'pipe', 'pipe'],
   })
   const logs = { stdout: '', stderr: '' }
-  child.stdout.on('data', chunk => { logs.stdout += chunk })
+  if(!reviewPipe)child.stdout.on('data', chunk => { logs.stdout += chunk })
   child.stderr.on('data', chunk => { logs.stderr += chunk })
   const exit = new Promise(resolve => {
     child.once('error', error => {
@@ -242,6 +252,29 @@ function startProcess({ home, port, args = [], executable=exe }) {
     child.once('exit', (code, signal) => resolve({ code, signal }))
   })
   return { child, logs, port, home, exit }
+}
+
+function reviewDecision(run,{kind,text}){
+  if(!['enable','policy','import','permission','decision'].includes(kind)||typeof text!=='string')return false
+  text=text.replaceAll('\r\n','\n')
+  const allow=kind!=='enable'||/插件　(?:rmt-[\w-]+|example-service|example-client|example-automation|example-model|example-chat|example-editor|plain-editor|alternative-workspace|build-test|task-demo|file-events|text-utils|plugin-studio)\n/.test(text)
+  const deny=run.denyReview===kind
+  if(deny)delete run.denyReview
+  run.reviews.push({kind,text})
+  return !deny&&allow
+}
+
+// One pipe per temporary debug process. No native dialog, simulated button,
+// keyboard event or OS notification is involved in this test path.
+function fixtureStream(run){
+  const prefix='RMT_TEST_REVIEW '
+  run.child.stdin.on('error',error=>{if(!run.child.killed)run.logs.stderr+=error.message})
+  createInterface({input:run.child.stdout}).on('line',line=>{
+    if(!line.startsWith(prefix)){run.logs.stdout+=line+'\n';return}
+    const data=JSON.parse(line.slice(prefix.length))
+    if(!Number.isSafeInteger(data.id)||data.id<1||!run.child.stdin.writable)return
+    run.child.stdin.write(JSON.stringify({id:data.id,approved:reviewDecision(run,data)})+'\n')
+  })
 }
 
 // Only the explicitly requested distribution-test process with a disposable
@@ -300,13 +333,7 @@ function fixtureReviews(run){
   driver.stdin.on('error',error=>{if(!driver.killed)run.logs.stderr+=error.message})
   createInterface({input:driver.stdout}).on('line',line=>{
     if(run.child.exitCode!==null||run.child.killed)return
-    const data=JSON.parse(line)
-    const kind=data.kind,text=data.text.replaceAll('\r\n','\n')
-    const allow=kind!=='enable'||/插件　(?:rmt-[\w-]+|example-service|example-client|example-automation|example-model|example-chat|example-editor|plain-editor|alternative-workspace|build-test|task-demo|file-events|text-utils)\n/.test(text)
-    const deny=run.denyReview===kind
-    if(deny)delete run.denyReview
-    run.reviews.push({kind,text})
-    driver.stdin.write(!deny&&allow?'approve\n':'deny\n')
+    driver.stdin.write(reviewDecision(run,JSON.parse(line))?'approve\n':'deny\n')
   })
 }
 async function launch({ home, port, readyTimeout = 20000, executable=exe, recovery=false, readySelector }) {
@@ -315,7 +342,8 @@ async function launch({ home, port, readyTimeout = 20000, executable=exe, recove
   const { child, logs, exit } = run
   const reviewFixture=testOnly&&process.env.RMT_REVIEW_FIXTURES==='1'&&path.resolve(home).startsWith(path.resolve(os.tmpdir())+path.sep)
   run.reviews=[]
-  if(reviewFixture)void fixtureReviews(run)
+  if(reviewPipe)fixtureStream(run)
+  else if(reviewFixture)void fixtureReviews(run)
   let main
   try {
     const target = await waitTarget(port, item => item.type === 'page' && item.url.includes('rmt.localhost'))

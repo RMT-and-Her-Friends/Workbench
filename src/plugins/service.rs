@@ -59,16 +59,7 @@ fn validate_contract(c: &Value) -> Result<(), String> {
         return Err(POLICY.into());
     }
     if let Some(sets) = c.get("toolSets") {
-        for (key, value) in sets.as_object().ok_or(POLICY)? {
-            if !valid_tool_id(key)
-                || !matches!(
-                    value.as_str(),
-                    Some("interactive" | "automation" | "recording" | "monitor")
-                )
-            {
-                return Err(POLICY.into());
-            }
-        }
+        crate::permissions::ToolGrant::parse(sets)?;
     }
     if let Some(ops) = c.get("operations") {
         for (op, rule) in ops.as_object().ok_or(POLICY)? {
@@ -115,6 +106,18 @@ pub(super) fn validate(spec: &Value) -> Result<&str, String> {
     crate::services::environment(spec)?;
     if let Some(contract) = spec.get("contract") {
         validate_contract(contract)?;
+        if let Some(resume) = contract.get("resume")
+            && (!resume.is_boolean() || spec["background"] != true)
+        {
+            return Err(POLICY.into());
+        }
+        if let Some(value) = contract.get("initializer") {
+            let op = value.as_str().ok_or(POLICY)?;
+            let rule = &contract["operations"][op];
+            if spec["background"] != true || !rule.is_object() || rule.get("picker").is_some() {
+                return Err(POLICY.into());
+            }
+        }
     }
     match (spec.get("script"), spec.get("executable")) {
         (Some(v), None) if v == "server.mjs" => Ok("server.mjs"),

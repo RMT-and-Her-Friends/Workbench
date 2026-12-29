@@ -20,9 +20,9 @@ const items=['a','b'].map((id,index)=>({
 const dialog='#macro-triggers[open]'
 const seconds=dialog+' [data-role=trigger-seconds]'
 const el=selector=>'document.querySelector('+JSON.stringify(selector)+')'
-let app
-const ui=expr=>app.main.eval(expr)
-const wait=expr=>app.main.wait(expr)
+let app,page
+const ui=expr=>page.eval(expr)
+const wait=expr=>page.wait(expr)
 async function click(selector){
   const target=el(selector)
   await wait(target+'?.getClientRects().length && !'+target+'.disabled && !'+target+'.closest("[inert]")')
@@ -42,15 +42,17 @@ try{
   await mkdir(path.dirname(library))
   await writeFile(library,JSON.stringify({version:1,items}))
   app=await launch({home,port})
-  await ui(`import('./protocol.js').then(({runtimeEvents})=>{
+  page=await app.main.workspace('rmt-macro')
+  await wait(el('[data-macro-id=b]')+'?.getClientRects().length')
+  await app.main.eval(`import('./protocol.js').then(({runtimeEvents})=>{
     window.timers={started:{a:0,b:0},done:{a:0,b:0},errors:[]}
     const jobs=new Map()
-    runtimeEvents.addEventListener('macro.started',({detail:{id,macroId}})=>{
+    runtimeEvents.addEventListener('services.event.macro.started',({detail:{id,macroId}})=>{
       jobs.set(id,macroId)
       timers.started[macroId]++
     })
-    runtimeEvents.addEventListener('macro.triggerError',({detail})=>timers.errors.push(detail))
-    runtimeEvents.addEventListener('macro.done',({detail})=>{
+    runtimeEvents.addEventListener('services.event.macro.triggerError',({detail})=>timers.errors.push(detail))
+    runtimeEvents.addEventListener('services.event.macro.done',({detail})=>{
       const owner=jobs.get(detail.id)
       if(!owner)return
       jobs.delete(detail.id)
@@ -69,44 +71,47 @@ try{
       await request('macro.permission',{...params,ticket})
     }
   })`)
-  await wait('timers.done.a && timers.done.b')
+  await app.main.wait('timers.done.a && timers.done.b')
   await edit('b')
-  const first=await ui('timers')
-  await wait('timers.done.a>'+first.done.a)
-  await setValue(app.main,seconds,'17')
-  await wait('timers.done.a>='+ (first.done.a+3))
-  assert.equal(await ui('timers.started.b'),first.started.b,'B started while its trigger draft was open')
+  const first=await app.main.eval('timers')
+  await app.main.wait('timers.done.a>'+first.done.a)
+  await setValue(page,seconds,'17')
+  await app.main.wait('timers.done.a>='+ (first.done.a+3))
+  assert.equal(await app.main.eval('timers.started.b'),first.started.b,'B started while its trigger draft was open')
   assert.equal(await ui(el(seconds)+'.value'),'17','a background run replaced the draft')
   await close('cancel')
+  const editor=page
+  page=app.main
   await click('[data-role=macro-tasks]')
   await wait('Array.from(document.querySelectorAll(".task-history [data-state=skipped]")).some(el=>el.textContent.includes("计时器 b")&&el.textContent.includes("自动运行"))')
   await click('[data-role=task-close]')
+  page=editor
   console.log('PASS skipped triggers visible in the task center with owner and reason')
-  await wait('timers.done.b>'+first.done.b)
+  await app.main.wait('timers.done.b>'+first.done.b)
   assert.equal(JSON.parse(await readFile(library,'utf8')).items[1].triggers[0].seconds,1)
 
   await edit('a')
-  const second=await ui('timers')
-  await setValue(app.main,seconds,'2')
-  await wait('timers.done.b>='+ (second.done.b+2))
-  assert.equal(await ui('timers.started.a'),second.started.a,'A started while its own triggers were being edited')
+  const second=await app.main.eval('timers')
+  await setValue(page,seconds,'2')
+  await app.main.wait('timers.done.b>='+ (second.done.b+2))
+  assert.equal(await app.main.eval('timers.started.a'),second.started.a,'A started while its own triggers were being edited')
   await close('save')
-  await wait('timers.done.a>'+second.done.a+' && timers.done.b>'+ (second.done.b+2))
+  await app.main.wait('timers.done.a>'+second.done.a+' && timers.done.b>'+ (second.done.b+2))
   assert.equal(JSON.parse(await readFile(library,'utf8')).items[0].triggers[0].seconds,2)
 
   await click('[data-role=macro-pause]')
   await wait(el('[data-macro-id=b]')+'.dataset.triggerState==="paused"')
-  const paused=await ui('timers.started')
+  const paused=await app.main.eval('timers.started')
   await edit('b')
   await sleep(2200)
   await close('cancel')
-  assert.deepEqual(await ui('timers.started'),paused,'editing bypassed the global pause')
+  assert.deepEqual(await app.main.eval('timers.started'),paused,'editing bypassed the global pause')
   await click('[data-role=macro-resume]')
-  await wait('timers.done.b>'+paused.b)
-  assert.deepEqual(await ui('timers.errors'),[])
+  await app.main.wait('timers.done.b>'+paused.b)
+  assert.deepEqual(await app.main.eval('timers.errors'),[])
   console.log('PASS native timers run during unrelated trigger edits, protect their owner and respect pause, cancel and save')
 }catch(error){
-  if(app)console.error(await ui("[window.timers,document.querySelector('dialog[open]')?.textContent.slice(-240),document.querySelector('.toast')?.textContent]").catch(()=>null))
+  if(page)console.error(await app.main.eval("window.timers").catch(()=>null),await ui("[document.querySelector('dialog[open]')?.textContent.slice(-240),document.querySelector('.toast')?.textContent]").catch(()=>null))
   throw error
 }finally{
   try{await app?.close()}finally{

@@ -29,7 +29,7 @@ impl Store {
     #[cfg(windows)]
     fn recipient_secret(&self) -> Result<[u8; 32], String> {
         use super::{directory, dpapi, exists};
-        use rmt_workbench::storage;
+        use rmt_runtime::storage;
         use std::sync::Mutex;
 
         const PURPOSE: &str = "rmt-workbench/ai/recipient/v1";

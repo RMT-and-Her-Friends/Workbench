@@ -49,6 +49,9 @@ test('service descriptions follow enabled tool sets without defining authorizati
   }}}
   policyLabels(domains,[service])
   assert.deepEqual(Object.entries(sources),[['test','自定义']])
+  service.runtimeService.contract.toolSets.selected={set:'interactive',tools:[{plugin:'text-utils',server:'local',rawName:'text_stats'}]}
+  policyLabels(domains,[service])
+  assert.deepEqual(Object.entries(sources),[['test','自定义']])
   for(const providers of [[],[{...service,enabled:false}],[service,service],
     [{enabled:true,runtimeService:{contract:{policySources:service.runtimeService.contract.policySources}}}]]){
     policyLabels(domains,providers)

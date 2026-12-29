@@ -1,6 +1,4 @@
-#[path = "../sdk/native/domain.rs"]
-mod wire;
-pub(crate) use wire::*;
+pub(crate) use rmt_protocol::domain::*;
 
 pub(crate) static SESSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 pub(crate) fn window_session() -> Result<&'static str, String> {

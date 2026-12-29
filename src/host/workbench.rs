@@ -132,21 +132,35 @@ pub(crate) fn serve(
         if allow_windows && let Some(list) = registry.task_windows(&mut windows) {
             let _ = proxy.send_event(Event::TaskWindows(list));
         }
-        let message = match rx.recv_timeout(std::time::Duration::from_millis(500)) {
-            Ok(msg) => msg,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                hub.maintain();
+        let request = if let Some(approved) = hub.poll() {
+            approved
+        } else {
+            let message = match rx.recv_timeout(hub.wait()) {
+                Ok(msg) => msg,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    continue;
+                }
+                Err(_) => break,
+            };
+            if message.raw == "record:hide" {
+                hub.hide();
                 continue;
             }
-            Err(_) => break,
-        };
-        if message.raw == "record:hide" {
-            hub.hide();
-            continue;
-        }
-        let Ok(request) = message.request() else {
-            let _ = proxy.send_event(Event::Reply(super::failure(&message.raw, "invalid")));
-            continue;
+            let Ok(request) = message.request() else {
+                let _ = proxy.send_event(Event::Reply(super::failure(&message.raw, "invalid")));
+                continue;
+            };
+            if let Some(cancellation) = message.service {
+                hub.route(&request, cancellation);
+                continue;
+            }
+            if request.method == "updates.restart"
+                || (request.method == "plugins.setEnabled" && request.params["enabled"] == false)
+            {
+                hub.prepare(request);
+                continue;
+            }
+            request
         };
         if matches!(
             request.method.as_str(),
@@ -177,7 +191,7 @@ pub(crate) fn serve(
                 }
             }
             "updates.restart" => {
-                if views.busy() || !hub.idle(None) {
+                if views.busy() {
                     Err("仍有任务、录制或对话进行中，请结束后再重启。".into())
                 } else {
                     match crate::updates::restart(&restart, &request.epoch, params) {
@@ -243,13 +257,8 @@ pub(crate) fn serve(
                     Err(error) => Err(error),
                 }
             }
-            "plugins.setEnabled"
-                if params["enabled"] == false && !hub.idle(params["name"].as_str()) =>
-            {
-                Err("请先结束该服务的任务与录制。".into())
-            }
             "plugins.refresh" | "plugins.setEnabled" => {
-                let retirement =
+                let mut retirement =
                     if request.method == "plugins.setEnabled" && params["enabled"] == false {
                         hub.retire(&params["name"], &params["stamp"])
                     } else {
@@ -258,6 +267,9 @@ pub(crate) fn serve(
                 let registry = registry.clone();
                 let proxy = proxy.clone();
                 std::thread::spawn(move || {
+                    if let Some(retirement) = retirement.as_mut() {
+                        retirement.finish();
+                    }
                     let change = if request.method == "plugins.setEnabled" {
                         serde_json::from_value(request.params)
                             .map(Some)
@@ -266,7 +278,9 @@ pub(crate) fn serve(
                         Ok(None)
                     };
                     let result = change.and_then(|c| registry.reload(c));
-                    drop(retirement);
+                    if let Some(retirement) = retirement {
+                        retirement.complete(result.is_ok());
+                    }
                     if let Ok(catalog) = &result {
                         send(
                             &proxy,
@@ -278,15 +292,7 @@ pub(crate) fn serve(
                 continue;
             }
             "process.projects" | "process.run" | "process.output" => hub.process(&request),
-            "services.cancel" => {
-                hub.cancel(&request);
-                continue;
-            }
-            "services.list" => Ok(hub.catalog()),
-            "services.call" => match hub.route(&request) {
-                Ok(()) => continue,
-                Err(e) => Err(e),
-            },
+            "services.list" => hub.catalog(&request),
             _ => Err("无法识别此操作。".into()),
         };
         reply(&proxy, &request.epoch, request.id, result);

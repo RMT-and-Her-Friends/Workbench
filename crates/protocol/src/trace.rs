@@ -1,4 +1,4 @@
-//! A logical task can make several tool calls. Scope the ID to the thread
+//! Shared trace context for the host and native services. A logical task can make several tool calls. Scope the ID to the thread
 //! actually dispatching them and restore the caller even on cancellation.
 use std::cell::RefCell;
 

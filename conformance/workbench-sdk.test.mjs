@@ -115,3 +115,87 @@ test('workspace bindings work without a document and accept partial catalog refr
   assert.deepEqual(workspace.catalog,['next'])
   assert.equal(workspace.openSide,undefined)
 })
+
+test('independent plugins activate during a slow load, consumers wait for their declared provider',async()=>{
+  const trace=[],errors=[]
+  let release
+  const slow=new Promise(resolve=>{release=resolve})
+  const runtime=createWorkbench({activationTimeout:1000,report:e=>errors.push(e.message),
+    load:async name=>{
+      if(name==='provider')await slow
+      return {manifest:{permissions:[],commands:[{id:'open'}],calls:['open'],provides:{example:1},uses:{example:1}}}
+    },
+    platform:{context:()=>({}),isolate:async ctx=>{
+      trace.push(ctx.id)
+      if(ctx.id==='independent')release()
+      if(ctx.id==='provider'){
+        ctx.services.provide('example',1,{value:()=>42})
+        ctx.commands.register('open',()=>true)
+      }
+      if(ctx.id==='caller')assert.equal(ctx.commands.execute('open'),true)
+      if(ctx.id==='consumer')assert.equal(ctx.services.get('example',1).value(),42)
+    }}})
+  const plugin=(name,activation)=>({name,activation,stamp:name,frontend:true,enabled:true})
+  await runtime.sync([plugin('consumer',{uses:{example:1}}),plugin('caller',{calls:['open']}),
+    plugin('provider',{provides:{example:1},commands:['open']}),plugin('independent')])
+  assert.deepEqual(errors,[])
+  assert.deepEqual(trace.slice(0,2),['independent','provider'])
+  assert.deepEqual(trace.slice(2).sort(),['caller','consumer'])
+  runtime.dispose()
+})
+
+test('one deadline covers both module loading and discovery, and late results cannot mount',async()=>{
+  for(const pending of ['load','discovery']){
+    let finish,signal,mounted=false
+    const errors=[],later=new Promise(resolve=>{finish=resolve})
+    const module={manifest:{permissions:[],requiresServices:{backend:1}}}
+    const runtime=createWorkbench({activationTimeout:15,report:e=>errors.push(e.message),
+      load:async(_name,_stamp,stop)=>{
+        signal=stop
+        return pending==='load'?later:module
+      },
+      platform:{context:()=>({}),serviceCatalog:(_caller,stop)=>{signal=stop;return later},
+        isolate:()=>{mounted=true}}})
+    await runtime.sync([{name:'slow',enabled:true,frontend:true,stamp:'a'}])
+    assert.ok(signal.aborted)
+    assert.match(errors[0],/超时/)
+    finish(pending==='load'?module:[{name:'backend',version:1,stamp:'p'}])
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(mounted,false)
+    runtime.dispose()
+  }
+})
+
+test('a new catalog revokes an in-progress activation without waiting for its deadline',async()=>{
+  let entered
+  const loaded=new Promise(resolve=>{entered=resolve})
+  const {runtime,plugin,errors}=harness()
+  const stale=plugin('stale',ctx=>{entered(ctx);return new Promise(()=>{})})
+  const initial=runtime.sync([stale])
+  const before=await loaded
+  const removed=runtime.sync([])
+  assert.ok(before.signal.aborted)
+  await Promise.all([initial,removed])
+  assert.deepEqual(errors,[])
+  runtime.dispose()
+})
+
+test('bounded startup leaves slots for independent work and breaks optional cycles',async()=>{
+  const {runtime,plugin,errors}=harness()
+  let active=0,peak=0,done=0
+  const entries=Array.from({length:15},(_,i)=>{
+    const item=plugin('p'+i,async()=>{
+      peak=Math.max(peak,++active)
+      await new Promise(resolve=>setImmediate(resolve))
+      active--
+      done++
+    })
+    if(i<2)item.activation={provides:{['s'+i]:1},uses:{['s'+(1-i)]:1}}
+    return item
+  })
+  await runtime.sync(entries)
+  assert.equal(done,15)
+  assert.equal(peak,6)
+  assert.deepEqual(errors,[])
+  runtime.dispose()
+})

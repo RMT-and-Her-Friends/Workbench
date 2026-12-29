@@ -1,0 +1,39 @@
+// Check the whole workspace, including optional and platform-specific paths.
+// Dev-only integration tests may use a service without linking it into the host.
+import {execFileSync} from 'node:child_process'
+import {fileURLToPath} from 'node:url'
+import {root} from './test-scope.mjs'
+
+const host='rmt-workbench'
+const services=['rmt-macro-service','rmt-ai-service']
+const ui=['tao','wry','webview2-com','webview2-com-sys']
+const shared=['rmt-protocol','rmt-runtime','rmt-tool-contract','rmt-tool-executor','rmt-service-sdk']
+const rules=new Map([
+  [host,[...services,'rmt-tool-executor','rmt-service-sdk']],
+  ...services.map(name=>[name,[host,...services.filter(other=>other!==name),...ui]]),
+  ...shared.map(name=>[name,[host,...services,...ui]])
+])
+
+export function checkBoundaries(packages){
+  const graph=new Map(packages.map(p=>[p.name,p.dependencies.filter(d=>d.kind!=='dev').map(d=>d.name)]))
+  for(const [start,banned] of rules){
+    if(!graph.has(start))throw new Error('缺少独立 Cargo 包 '+start)
+    const seen=new Set([start]),queue=[[start]]
+    for(const route of queue){
+      for(const dep of graph.get(route.at(-1))??[]){
+        if(banned.includes(dep))throw new Error('跨越服务构建边界 '+[...route,dep].join(' → '))
+        if(seen.has(dep)||!graph.has(dep))continue
+        seen.add(dep)
+        queue.push([...route,dep])
+      }
+    }
+  }
+}
+
+if(process.argv[1]===fileURLToPath(import.meta.url)){
+  const {packages}=JSON.parse(execFileSync(process.env.CARGO||'cargo',
+    ['metadata','--format-version','1','--no-deps','--offline','--locked'],
+    {cwd:root,encoding:'utf8',windowsHide:true}))
+  checkBoundaries(packages)
+  console.log('通过宿主、共享库和原生服务的 Cargo 工作区依赖检查')
+}

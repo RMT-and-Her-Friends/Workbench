@@ -15,11 +15,15 @@ function Invoke-Check([string]$label,[string]$exe,[string]$parameters) {
     $run=Start-Process -FilePath "$work\$exe" -ArgumentList $parameters -WorkingDirectory $work -WindowStyle Hidden -PassThru -Wait -RedirectStandardOutput "$work\$label.out" -RedirectStandardError "$work\$label.err"
     Copy-Item -LiteralPath "$work\$label.out","$work\$label.err" -Destination C:\Results
     Add-Content -LiteralPath $results -Value "$label exit=$($run.ExitCode)"
+    if ($label -in 'roundtrip','drag' -and ($run.ExitCode -ne 0 -or
+        !(Select-String -LiteralPath "$work\$label.out" -SimpleMatch '1 passed; 0 failed' -Quiet))) {
+        throw "The isolated input check $label did not run exactly one passing test"
+    }
 }
 if (Test-Path -LiteralPath .\rmt-input-test.exe) {
     Copy-Item -LiteralPath target\release\plugins\rmt-input\bin\rmt-input.exe -Destination .
     Invoke-Check drag rmt-input-test.exe '--ignored desktop_cancel_releases_drag --nocapture'
-    Invoke-Check roundtrip rmt-workbench-test.exe '--ignored desktop_roundtrip --nocapture'
+    Invoke-Check roundtrip rmt-macro-service-test.exe '--ignored desktop_roundtrip --nocapture'
 }
 Invoke-Check candidate node.exe 'conformance/candidate-windows.mjs'
 Copy-Item -LiteralPath .\test-host.exe -Destination $env:RMT_WORKBENCH_EXE -Force

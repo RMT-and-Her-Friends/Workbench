@@ -207,14 +207,6 @@ pub fn service_source(id: &str) -> &str {
     }
 }
 
-#[cfg(test)]
-pub fn enabled(source: &str, level: &str) -> bool {
-    CLIENT.try_read().is_ok_and(|slot| {
-        slot.as_ref()
-            .is_some_and(|client| accepts(&client.state, source, level))
-    })
-}
-
 pub fn record(source: &str, level: &str, trace: &str, message: &str, mut detail: Value) {
     let Ok(slot) = CLIENT.try_read() else { return };
     let Some(client) = slot.as_ref() else { return };

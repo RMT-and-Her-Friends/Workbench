@@ -1,9 +1,9 @@
 //! Preserve the exact input to a format change. Publication and recovery stay
 //! in the owning service. A retry may reuse only an identical original.
-use rmt_workbench::storage;
+use crate::storage;
 use std::{fs, io, path::Path, sync::atomic::AtomicBool};
 
-pub(crate) fn preserve(path: &Path, original: &[u8], label: &str) -> Result<(), String> {
+pub fn preserve(path: &Path, original: &[u8], label: &str) -> Result<(), String> {
     let error = || {
         format!(
             "无法核对或创建{label}升级前备份，原文件未改动。请检查 {} 的内容和写入权限。",

@@ -171,7 +171,7 @@ impl Repair {
         stop: &super::AtomicBool,
         emit: &dyn Fn(Value) -> bool,
     ) -> Result<Decision, &'static str> {
-        let ticket = rmt_workbench::token().map_err(|_| "无法创建修复请求。")?;
+        let ticket = rmt_runtime::token().map_err(|_| "无法创建修复请求。")?;
         let replace = can_replace(node, &self.entries);
         let (tx, rx) = mpsc::channel();
         *self.pending.lock().map_err(|_| STALE)? = Some(Pending {
@@ -357,12 +357,18 @@ mod tests {
             {"id":"two","kind":"call","macroId":"child","args":{}},
             click()]},{"id":"child","kind":"macro","name":"子宏","steps":[click()]}]});
         let mut engine = Engine::from_library(&lib, "main", vec![tool]).unwrap();
+        engine.desktop_fixture = Some("repair-test-screen");
+        let retried = Cell::new(false);
         let repair = engine.enable_repair();
         let approval = engine.approval.clone();
         let prompts = Cell::new(0);
         engine
             .run(|event| {
                 if event["repair"] == true {
+                    assert!(
+                        !retried.replace(true),
+                        "unexpected second repair request: {event}"
+                    );
                     assert_eq!(event["canReplace"], true);
                     assert_eq!(event["stack"][0]["callId"], "one");
                     let replace = |target: Value| {

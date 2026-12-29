@@ -588,13 +588,12 @@ impl Drop for Session {
 }
 
 impl Session {
-    fn start(params: &Value, tools: Vec<Entry>) -> Result<Self, String> {
+    fn start(params: &Value, tools: Vec<Entry>, session: &'static str) -> Result<Self, String> {
         let id = key(&params["id"])?.to_owned();
         let window_id = params["windowId"]
             .as_str()
             .ok_or("请先选择目标窗口。")?
             .to_owned();
-        let session = window_session()?;
         let desktop = window_id == "desktop";
         let fixed = if desktop {
             None
@@ -756,7 +755,8 @@ impl Manager {
             }
             // A shared event source's cursor is meaningful only on the connection
             // that issued it. Pin that connection when starting the session.
-            let mut session = Session::start(params, registry.recording_entries())?;
+            let mut session =
+                Session::start(params, registry.recording_entries(), window_session()?)?;
             self.triggers.stops.recording(Some(&session.state.stop));
             session.emergency = self.triggers.set_recording(true);
             let status = session.status();

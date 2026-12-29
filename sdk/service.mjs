@@ -197,7 +197,7 @@ export async function serve(name,version,activate){
       },
       register:(method,fn)=>register(handlers,method,fn),emit,
       on(event,fn){
-        if(!['background','hide','idle','owner','emergency'].includes(event))throw Error('未知服务事件')
+        if(!['background','resume','hide','idle','owner','emergency'].includes(event))throw Error('未知服务事件')
         register(hooks,event,fn)
       },
       log(level,message,{trace='',scope='',detail=null}={}){
@@ -220,6 +220,10 @@ export async function serve(name,version,activate){
       if(method==='runtime.idle'){
         const idle=()=>running.size===1&&tasks.idle()&&platform.idle()
         value=idle()&&(!hooks.has('idle')||await hooks.get('idle')()===true&&idle())
+      }else if(method==='runtime.resume'){
+        const resume=hooks.get('resume')
+        if(!resume)throw Error('未注册后台恢复方法')
+        value=await resume(params)
       }else if(['runtime.background','runtime.hide','runtime.owner'].includes(method)){
         value=await hooks.get(method.slice(8))?.(params)
       }else{

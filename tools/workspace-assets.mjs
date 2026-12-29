@@ -5,7 +5,7 @@ import {lstatSync,readFileSync} from 'node:fs'
 import path from 'node:path'
 
 const source=new URL('../packs/workbench/',import.meta.url)
-const read=file=>readFileSync(new URL(file,source),'utf8')
+const read=file=>readFileSync(new URL(file,source),'utf8').replaceAll('\r\n','\n')
 const styles=['shell','source-policy','sidebars','widgets','journal']
 const parts=['keymap.js','controls.js','source-policy.js','views/sidebars.js','security.js','session-view.js','tools.js']
 const files=new Map(parts.map(file=>['workspace-'+path.basename(file),file]))

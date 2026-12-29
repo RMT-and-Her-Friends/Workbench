@@ -1,6 +1,7 @@
 //! Local and verified online packages. Registry serializes these operations with catalog changes.
 //! Inspection never writes files or starts a service. The caller verifies the
 //! signature over the exact ZIP bytes before passing signed=true.
+use std::sync::LazyLock;
 mod archive;
 mod cleanup;
 mod switch;

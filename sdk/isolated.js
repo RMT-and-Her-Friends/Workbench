@@ -87,8 +87,41 @@ addEventListener('message',async function init(event){
       return ()=>{mounts.delete(node);node.remove();render()}
     }
   }
+  let recovery
+  function recover(suspended){
+    recovery?.remove()
+    if(!suspended){
+      // The host only resumes this frame for the exact original stamp.
+      // Retry local mutations it explicitly refused before dispatch. Never
+      // replay service calls or writes whose outcome was uncertain.
+      for(const retry of [...deferred.values()])retry()
+      return
+    }
+    if(!layout)return
+    // Keep the draft inside its original opaque frame. Do not forward it to a
+    // replacement package, the catalog, persistent storage or diagnostics.
+    recovery=document.createElement('section')
+    recovery.style.cssText='position:fixed;inset:0;z-index:2147483647;padding:24px;background:Canvas;color:CanvasText;overflow:auto'
+    const note=document.createElement('p')
+    note.textContent='工作区已失效，已暂停外部调用。请恢复原插件后刷新，或先复制需要保留的内容。'
+    recovery.append(note)
+    let draft
+    try{draft=JSON.stringify(ctx.workspace?.hooks?.recovery?.(),null,2)}catch{}
+    if(draft&&draft!=='null'){
+      const text=document.createElement('textarea')
+      text.readOnly=true
+      text.setAttribute('aria-label','本地草稿备份')
+      text.style.cssText='width:100%;height:65vh'
+      text.value=draft
+      recovery.append(text)
+    }else{
+      recovery.style.inset='auto 0 0'
+    }
+    document.body.append(recovery)
+  }
   port.onmessage=async({data:m})=>{
     try{
+      if(typeof m.suspended==='boolean'){recover(m.suspended);return}
       if(m.commands){commands=m.commands;return}
       if(m.catalog){catalog=m.catalog;receiveCatalog?.(catalog);return}
       if(m.dispose){
@@ -123,10 +156,15 @@ addEventListener('message',async function init(event){
   }
   // Local reads stay synchronous. A lifecycle callback must not acknowledge
   // shutdown until every local storage mutation has actually reached the host.
-  const writes=new Map()
+  const writes=new Map(),deferred=new Map()
   function persist(kind,key,operation){
     const id=JSON.stringify([kind,key])
-    const receipt=operation.then(()=>{if(writes.get(id)===receipt)writes.delete(id)})
+    deferred.delete(id)
+    const receipt=operation().then(()=>{if(writes.get(id)===receipt)writes.delete(id)},error=>{
+      if(writes.get(id)===receipt&&error.code==='notDispatched')
+        deferred.set(id,()=>persist(kind,key,operation))
+      throw error
+    })
     writes.set(id,receipt)
     receipt.catch(fail)
     return receipt
@@ -134,8 +172,12 @@ addEventListener('message',async function init(event){
   function store(kind){
     const data=new Map(stores[kind])
     return {keys:()=>[...data.keys()],get:key=>structuredClone(data.get(key)??null),
-      set(key,value){data.set(key,structuredClone(value));return persist(kind,key,call('set',kind,key,value))},
-      delete(key){data.delete(key);return persist(kind,key,call('delete',kind,key))}}
+      set(key,value){
+        const saved=structuredClone(value)
+        data.set(key,saved)
+        return persist(kind,key,()=>call('set',kind,key,saved))
+      },
+      delete(key){data.delete(key);return persist(kind,key,()=>call('delete',kind,key))}}
   }
   const action=key=>{
     // Commit dialog dismissal before transferring focus to another plugin.
@@ -146,18 +188,22 @@ addEventListener('message',async function init(event){
   const services={
     provide(id,v,api){return register(call('provide',id,v,Object.entries(api).map(([key,fn])=>[key,callback(fn)])))},
     async discover(id,v){
-      if(!await call('discover',id,v))return undefined
-      return {version:v,call:(op,data,opts)=>services.call(id,v,op,data,opts),on:(topic,fn)=>services.subscribe(id,v,topic,fn)}
+      const info=await call('discover',id,v)
+      if(!info)return undefined
+      const operations=Object.freeze(info.operations)
+      return Object.freeze({version:v,operations,supports:op=>operations.includes(op),
+        call:(op,data,opts)=>services.call(id,v,op,data,opts,info.provider),
+        on:(topic,fn)=>services.subscribe(id,v,topic,fn,info.provider)})
     },
-    async call(id,v,op,data,{timeout,signal}={}){
+    async call(id,v,op,data,{timeout,signal}={},provider){
       signal?.throwIfAborted()
       const token=++serial
       const cancel=()=>call('cancel',token).catch(fail)
       signal?.addEventListener('abort',cancel,{once:true})
-      try{return await call('call',id,v,op,data,timeout,token)}
+      try{return await call('call',id,v,op,data,timeout,token,provider)}
       finally{signal?.removeEventListener('abort',cancel)}
     },
-    subscribe:(id,v,topic,fn)=>listen('subscribe',[id,v,topic],fn),
+    subscribe:(id,v,topic,fn,provider)=>listen('subscribe',[id,v,topic,provider],fn),
     get(id,v){
       if(manifest.uses?.[id]!==v)throw Error('服务依赖未声明 '+id)
       const api=available[id]

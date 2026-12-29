@@ -19,7 +19,8 @@ use windows::{
     core::w,
 };
 
-use rmt_workbench::platform::recording::{self, MouseSink, mouse_packet};
+mod recording;
+use recording::{MouseSink, mouse_packet};
 pub(super) fn hit(target: &Target, mut point: POINT) -> Option<(i32, i32)> {
     unsafe {
         if !target.owns_child(WindowFromPoint(point))

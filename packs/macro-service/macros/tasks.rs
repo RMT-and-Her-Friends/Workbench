@@ -401,7 +401,7 @@ impl Context {
         stop: &AtomicBool,
     ) -> Result<Value, Fault> {
         let name = self.name(macro_id)?.to_owned();
-        let id = rmt_workbench::token().map_err(|_| "无法创建任务 ID。")?;
+        let id = rmt_runtime::token().map_err(|_| "无法创建任务 ID。")?;
         let mut engine = Engine::prepare_target(
             &self.program.library,
             macro_id,

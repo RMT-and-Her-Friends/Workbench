@@ -104,6 +104,9 @@ def build(args):
         require(shutil.which(tool), "未找到 " + tool)
     require(int(subprocess.check_output(["node", "-p", "process.versions.node.split('.')[0]"])) >= 24,
             "需要 Node.js 24 或更新版本")
+    # Validate the release inputs before requesting a key or starting a build.
+    subprocess.run(["node", "tools/check-release-versions.mjs"], cwd=ROOT, check=True)
+    subprocess.run(["node", "tools/check-release-versions.mjs", "--bundle"], cwd=ROOT, check=True)
     key = None
     if not args.unsigned:
         from local_signing import select_key

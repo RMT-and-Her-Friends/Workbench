@@ -211,10 +211,10 @@ mod tests {
 
     #[test]
     fn startup_runs_natively_once_and_registers_the_stop_before_its_first_event() {
-        let dir = std::env::temp_dir().join(rmt_workbench::storage::unique());
+        let dir = std::env::temp_dir().join(rmt_runtime::storage::unique());
         fs::create_dir(&dir).unwrap();
         let root = dunce::canonicalize(&dir).unwrap();
-        let registry = Registry::open(&root, |_| {});
+        let registry = Arc::new(Registry);
         let lib = json!({"version":1,"items":[{"kind":"macro","id":"m","name":"startup",
             "steps":[{"id":"r","kind":"return","value":42}],
             "triggers":[{"id":"t","kind":"startup","enabled":true}]}]});
@@ -323,7 +323,6 @@ mod tests {
                 .unwrap();
             assert!(rx.try_recv().is_err());
         }
-        registry.shutdown();
         fs::remove_dir_all(dir).unwrap();
     }
 }

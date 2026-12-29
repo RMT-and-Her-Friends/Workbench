@@ -38,7 +38,7 @@ function scripts(dir){
 // with fs. Contracts exercised through a host adapter need extra coverage.
 const contracts={
   'task-center':['task-service'],
-  'workbench':['workbench-sdk','workbench-state','commands'],
+  'workbench':['workbench-sdk','workbench-state','commands','lifecycle'],
   'macro-service':['service-sdk','service-contracts','task-service'],
   'ai-service':['service-sdk','service-contracts','task-service'],
 }
@@ -72,8 +72,6 @@ export function select(files){
     if(!existsSync(path.join(root,dir)))return full
     plugins.add(id)
     if(existsSync(path.join(root,dir,'Cargo.toml')))rust.add(dir)
-    // These are bin targets. Their unit tests live in the host test harness.
-    else if(id==='macro-service'||id==='ai-service')rust.add('.')
     else if(file.endsWith('.rs'))return full
     if(id==='workbench'){
       rust.add('.')

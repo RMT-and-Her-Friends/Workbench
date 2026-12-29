@@ -1,4 +1,4 @@
-use super::{Entry, Registry};
+use super::{DispatchCheck, Entry, Registry};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -11,6 +11,29 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+// These fixtures exercise the same host grants as production service aliases.
+impl Registry {
+    pub(super) fn entries(self: &Arc<Self>) -> Vec<Entry> {
+        self.service_entries(&super::ToolGrant::all(super::ToolSet::Interactive), None)
+            .unwrap()
+    }
+    fn macro_entries(self: &Arc<Self>) -> Vec<Entry> {
+        self.service_entries(&super::ToolGrant::all(super::ToolSet::Automation), None)
+            .unwrap()
+    }
+    fn recording_entries(self: &Arc<Self>) -> Vec<Entry> {
+        self.service_entries(&super::ToolGrant::all(super::ToolSet::Recording), None)
+            .unwrap()
+    }
+    fn monitor_entries(self: &Arc<Self>, node: &Value, monitor: &mut super::Monitor) -> Vec<Entry> {
+        self.service_entries(
+            &super::ToolGrant::all(super::ToolSet::Monitor),
+            Some((node, monitor)),
+        )
+        .unwrap()
+    }
+}
 
 const LIMIT: Duration = Duration::from_secs(5);
 
@@ -297,7 +320,7 @@ fn hiding_a_picker_action_keeps_empty_v2_bindings_but_not_new_execution_rules() 
     let accepts = |key: &str| {
         let step = json!({"kind":"tool","id":"saved","plugin":"probe","server":visible["server"],
             "rawName":"first","args":{},"definition":visible[key]});
-        crate::macro_engine::Engine::new(&json!([step]), registry.macro_entries()).is_ok()
+        rmt_macro_service::Engine::new(&json!([step]), registry.macro_entries()).is_ok()
     };
     update(json!({"macro":false}));
     let hidden = first();
@@ -364,7 +387,7 @@ fn a_local_probe_cannot_inherit_an_unverified_condition_after_an_update() {
         let accepts = |saved: &Value| {
             let step = json!({"id":"probe","kind":"tool","plugin":"probe","server":current["server"],
                 "rawName":"second","args":{},"definition":saved});
-            crate::macro_engine::Engine::new(&json!([step]), registry.macro_entries()).is_ok()
+            rmt_macro_service::Engine::new(&json!([step]), registry.macro_entries()).is_ok()
         };
         assert!(!accepts(&json!(legacy)));
         assert!(!accepts(&original["definition"]));
@@ -420,7 +443,7 @@ fn presentation_update_preserves_macro_binding_but_not_tool_approval() {
     assert!(super::current_definition(migrated, original));
     assert!(renamed.get("compatibleMacroDefinitions").is_none());
     let mut after_restart = renamed.clone();
-    super::macro_history::History::open(&home.0).decorate(&mut after_restart);
+    super::History::open(&home.0).decorate(&mut after_restart);
     assert!(super::current_definition(&after_restart, original));
     assert!(allow(&first.spec["definition"]).is_err());
     allow(&renamed["definition"]).unwrap();
@@ -684,7 +707,7 @@ fn cancelled_wire_call_keeps_shared_logs_ambiguous_until_its_reply() {
         cancel.store(true, Ordering::Release);
         assert_eq!(
             a.recv_timeout(LIMIT).unwrap().unwrap_err(),
-            crate::tool_executor::CANCELLED
+            rmt_tool_executor::CANCELLED
         );
         // The caller has stopped, but notifications from either RPC are possible.
         assert_eq!(log.trace(), Default::default());
@@ -734,7 +757,7 @@ fn interrupted_slot_waits_for_the_actual_reply_even_across_a_refresh() {
         cancel.store(true, Ordering::Release);
         assert_eq!(
             busy.recv_timeout(LIMIT).unwrap().unwrap_err(),
-            crate::tool_executor::CANCELLED
+            rmt_tool_executor::CANCELLED
         );
         if instance == "shared" {
             registry.reload(None).unwrap();
@@ -770,7 +793,7 @@ fn failed_window_recheck_can_retry_but_a_disconnected_write_cannot() {
             Err(CallError::from(super::DISCONNECTED))
         }),
     };
-    let error = crate::macro_engine::Engine::new(&steps, vec![entry])
+    let error = rmt_macro_service::Engine::new(&steps, vec![entry])
         .unwrap()
         .run(|_| true)
         .unwrap()
@@ -783,7 +806,7 @@ fn failed_window_recheck_can_retry_but_a_disconnected_write_cannot() {
 
 #[test]
 fn timed_out_macro_call_does_not_admit_a_retry_into_a_busy_slot() {
-    use crate::tool_executor::{Approval, Grants, Origin, Step, ToolSession};
+    use rmt_tool_executor::{Approval, Grants, Origin, Step, ToolSession};
     let (_home, registry) = fixture(json!({"instance":"shared","concurrency":1}));
     let entries = run(&registry);
     let first = call(&entries[0]);
@@ -1389,7 +1412,10 @@ fn remembered_chat_grant_does_not_reach_scheduled_macros_monitors_or_recordings(
         json!({"group":"external","macro":{"macroOnly":true}}),
     ] {
         let scopes = super::policy_scopes(&restricted);
-        assert_eq!(scopes, [super::Domain::Macro, super::Domain::Recording]);
+        assert_eq!(
+            scopes,
+            [super::Domain::Automation, super::Domain::Recording]
+        );
     }
     assert_eq!(spec["policies"]["chat"]["approval"], false);
     assert_eq!(spec["policies"]["macro"]["approval"], true);

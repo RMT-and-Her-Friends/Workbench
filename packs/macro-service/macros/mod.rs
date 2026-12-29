@@ -378,6 +378,17 @@ impl Manager {
         manager
     }
 
+    // A replaced process lost both its editor gate and its emergency state.
+    // Never arm startup or silently lift a previous pause during recovery.
+    pub(crate) fn prepare_resume(&mut self) {
+        self.opened = true;
+        self.triggers.startup_revision = None;
+        self.triggers.pause(true, self.runs.running());
+    }
+
+    pub(crate) fn has_trigger_gate(&self) -> bool {
+        self.native.is_some()
+    }
     pub(crate) fn updating_blocked(&self) -> bool {
         #[cfg(windows)]
         if self.recording.is_some() {
@@ -796,7 +807,7 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rmt_workbench::storage;
+    use rmt_runtime::storage;
     use std::fs;
     use std::sync::atomic::{AtomicBool, Ordering};
 

@@ -151,13 +151,15 @@ pub struct Engine {
     pub approval: Arc<Approval>,
     pub cancelled: Arc<AtomicBool>,
     pub shared: Arc<Shared>,
-    pub tasks: Option<crate::macros::tasks::Context>,
+    pub(crate) tasks: Option<crate::macros::tasks::Context>,
     parameters: Option<Value>,
     nodes: Vec<Node>,
     children: calls::Children,
     pub(crate) entries: Arc<[Entry]>,
     list: Option<usize>,
     repair: Option<Arc<Repair>>,
+    #[cfg(test)]
+    desktop_fixture: Option<&'static str>,
 }
 
 // Expanded calls have run-only IDs. Tool logs and macro navigation belong to
@@ -213,6 +215,8 @@ impl Engine {
             entries: entries.into(),
             list,
             repair: None,
+            #[cfg(test)]
+            desktop_fixture: None,
         }
     }
     pub fn run(self, report: impl Fn(Value) -> bool) -> Result<Option<Value>, String> {
@@ -250,6 +254,8 @@ impl Engine {
             windows: None,
             debugging: false,
             repair: self.repair.as_deref(),
+            #[cfg(test)]
+            desktop_fixture: self.desktop_fixture,
             replacements: HashMap::new(),
             children: &self.children,
             tasks: self.tasks.as_ref(),
@@ -902,6 +908,8 @@ struct Run<'a> {
     windows: Option<Value>,
     debugging: bool,
     repair: Option<&'a Repair>,
+    #[cfg(test)]
+    desktop_fixture: Option<&'static str>,
     replacements: HashMap<(Option<String>, String), Arc<target::Target>>,
     shared: &'a Shared,
     stop: &'a AtomicBool,

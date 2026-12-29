@@ -24,6 +24,8 @@ pub fn public_key(dir: &std::path::Path) -> Result<Key, &'static str> {
         "RMT-DISTRIBUTION-RELEASE-V1"
     };
     std::hint::black_box(marker);
+    #[cfg(all(windows, debug_assertions, feature = "architecture-e2e"))]
+    std::hint::black_box("RMT-ARCHITECTURE-REVIEW-V1");
     #[cfg(feature = "sandbox-e2e")]
     std::hint::black_box("RMT-BUILD-SANDBOX-V1");
     if LOCAL {

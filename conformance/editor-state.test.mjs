@@ -19,6 +19,7 @@ function setup(t){
   t.mock.timers.enable({apis:['setTimeout']})
   const messages=[],errors=[],applied=[]
   window.rmtPost=raw=>{
+    if(JSON.parse(raw).method==='services.cancel')return
     const {epoch,id,params:{service,operation,params}}=JSON.parse(raw)
     messages.push({epoch,id,method:service+'.'+operation,params})
   }
@@ -32,6 +33,72 @@ function setup(t){
   return {editor,item,library,messages,errors,applied}
 }
 
+for(const code of ['disconnected','serviceTimeout','writeUnknown']){
+  test('a dispatched write keeps its operation ID after '+code,async t=>{
+    const {editor,messages}=setup(t)
+    editor.changed()
+    const pending=editor.persist()
+    const [write]=messages
+    window.rmtReceive({epoch:write.epoch,id:write.id,error:{code}})
+    await turn()
+    assert.equal(messages[1]?.method,'macro.writeStatus')
+    reply(messages[1],{state:'unknown'})
+    assert.equal(await pending,false)
+    assert.equal(editor.unknown,true)
+    const retry=editor.persist()
+    assert.equal(messages[2].method,'macro.writeStatus')
+    reply(messages[2],committed('reconciled'))
+    assert.equal(await retry,true)
+    assert.equal(new Set(messages.map(m=>m.params.operationId)).size,1)
+  })
+}
+
+test('a rejected write before dispatch does not wait for an impossible receipt',async t=>{
+  const {editor,messages}=setup(t)
+  editor.changed()
+  const pending=editor.persist()
+  const [write]=messages
+  window.rmtReceive({epoch:write.epoch,id:write.id,error:{code:'notDispatched'}})
+  assert.equal(await pending,false)
+  assert.equal(editor.unknown,false)
+  assert.equal(messages.length,1)
+})
+
+test('a lost receipt after restart can be resolved only by a confirmed backup and a fresh read',async t=>{
+  const {editor,messages,library}=setup(t)
+  editor.changed()
+  const saving=editor.persist()
+  const [write]=messages
+  window.rmtReceive({epoch:write.epoch,id:write.id,error:{code:'disconnected'}})
+  await turn()
+  reply(messages[1],{state:'unknown'})
+  assert.equal(await saving,false)
+  const retry=editor.persist()
+  assert.equal(messages[2].method,'macro.writeStatus')
+  reply(messages[2],{state:'unknown'})
+  assert.equal(await retry,false)
+  const failed=editor.recover(assert.fail)
+  assert.equal(messages[3].method,'macro.backupDraft')
+  reply(messages[3],{})
+  await assert.rejects(failed,/备份/)
+  assert.equal(editor.unknown,true)
+  assert.equal(editor.saved,false)
+  let active=library
+  const recovery=editor.recover(book=>active=book)
+  assert.equal(messages[4].method,'macro.backupDraft')
+  assert.deepEqual(messages[4].params.library,library)
+  reply(messages[4],{id:'recovery-point'})
+  await turn()
+  assert.equal(messages[5].method,'macro.open')
+  const fresh={items:[{id:'on-disk'}]}
+  reply(messages[5],{revision:'disk',library:fresh})
+  assert.equal(await recovery,'recovery-point')
+  assert.deepEqual(active,fresh)
+  assert.equal(editor.saved,true)
+  assert.equal(editor.unknown,false)
+  assert.equal(messages.filter(m=>m.method==='macro.put').length,1)
+})
+
 test('a timed-out trigger edit is saved only after confirmation of that operation',async t=>{
   const {editor,item,messages,applied}=setup(t)
   const triggers=[{id:'t1',enabled:true,kind:'startup'}]
@@ -40,7 +107,7 @@ test('a timed-out trigger edit is saved only after confirmation of that operatio
   const [write]=messages
   assert.deepEqual(write.params.library,{items:[{...item,triggers,maxRunSeconds:10}]})
   assert.match(write.params.operationId,/^[a-f0-9-]{36}$/)
-  t.mock.timers.tick(runtimeService.contract.operations.put.timeout)
+  t.mock.timers.tick(runtimeService.contract.operations.put.timeout+500)
   await turn()
   assert.equal(messages[1].method,'macro.writeStatus')
   assert.deepEqual(messages[1].params,{operationId:write.params.operationId})
@@ -234,7 +301,7 @@ test('closing joins autosave and drains edits made during receipt recovery befor
   editor.changed(item)
   t.mock.timers.tick(240)
   const closing=editor.persist()
-  t.mock.timers.tick(runtimeService.contract.operations.put.timeout)
+  t.mock.timers.tick(runtimeService.contract.operations.put.timeout+500)
   await turn()
   item.steps[0].name='last edit'
   editor.changed(item)
@@ -313,7 +380,7 @@ test('a readiness retry suppresses all startup actions before restoring a draft 
   assert.deepEqual(messages[2].params,{revision:'r',blocked:true,macroId:'b'})
   window.rmtReceive({...messages[2],error:{code:'macroConflict'}})
   await turn()
-  t.mock.timers.tick(runtimeService.contract.operations.put.timeout)
+  t.mock.timers.tick(runtimeService.contract.operations.put.timeout+500)
   assert.equal(messages.length,3)
 })
 
@@ -382,7 +449,35 @@ test('failed or delayed unblocks cannot reopen a newer dialog, even during autom
   gate('c',true)
   reply(messages[5],null)
   await turn()
-  t.mock.timers.tick(runtimeService.contract.operations.put.timeout)
+  t.mock.timers.tick(runtimeService.contract.operations.put.timeout+500)
   assert.equal(messages.length,6)
   assert.deepEqual(messages.at(-1).params,{revision:'c',blocked:true})
+})
+
+test('page disconnect cancels outstanding calls exactly once with their original epoch',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const sent=[]
+  window.rmtPost=raw=>sent.push(JSON.parse(raw))
+  const write=request('macro.put',{}), read=request('macro.open',{})
+  window.rmtDisconnect()
+  window.rmtDisconnect()
+  await assert.rejects(write,{code:'writeUnknown'})
+  await assert.rejects(read,{code:'disconnected'})
+  t.mock.timers.tick(300000)
+  assert.equal(sent.length,4)
+  assert.deepEqual(sent.slice(2),sent.slice(0,2).map(({epoch,id})=>({epoch,id:0,method:'services.cancel',params:{id}})))
+})
+
+test('a delayed host reply after the service budget elapses never settles a write twice',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const sent=[]
+  window.rmtPost=raw=>sent.push(JSON.parse(raw))
+  const write=send('services.call',{service:'macro',operation:'put',params:{},timeout:200})
+  t.mock.timers.tick(699)
+  assert.equal(sent.length,1)
+  t.mock.timers.tick(1)
+  reply(sent[0],{revision:'late'})
+  await assert.rejects(write,{code:'writeUnknown'})
+  assert.equal(sent[1].method,'services.cancel')
+  assert.equal(sent[1].params.id,sent[0].id)
 })

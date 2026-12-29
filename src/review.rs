@@ -116,11 +116,15 @@ fn enable_message(p: &Value, runtime: &Value) -> String {
         });
     }
     let c = &runtime["contract"];
+    let tools = c
+        .get("toolSets")
+        .map(crate::permissions::ToolGrant::review)
+        .unwrap_or_default();
     for (enabled, text) in [
         (runtime["background"] == true, "后台启动"),
         (runtime["taskSource"].is_string(), "上报和控制自身任务"),
         (c["shortcuts"] == true, "全局快捷键"),
-        (c["toolSets"].is_object(), "调用宿主工具"),
+        (!tools.is_empty(), tools.as_str()),
     ] {
         if enabled {
             grants.push(text)
@@ -247,6 +251,13 @@ pub fn plan(req: &Request, contract: &Value) -> Option<Plan> {
     };
     Some(Plan { kind, text })
 }
+// Only a private desktop debug build can use this test transport. The
+// normal host never reads decisions from stdin. Pass out the review text,
+// never the raw request, and accept just one matching serial per decision.
+#[cfg(all(windows, debug_assertions, feature = "architecture-e2e"))]
+#[path = "../conformance/architecture_review.rs"]
+mod fixture;
+
 pub struct Pending {
     dismiss: Option<crate::prompt::Dismiss>,
     pub raw: String,
@@ -277,9 +288,16 @@ impl Pending {
             _ => return Err(raw),
         };
         let tx = proxy.clone();
-        let Some(dismiss) = crate::prompt::review(window, title, plan.text, move |approved| {
+        let reply = move |approved| {
             let _ = tx.send_event(host::Event::Reviewed(id, approved));
-        }) else {
+        };
+        #[cfg(all(windows, debug_assertions, feature = "architecture-e2e"))]
+        let review = fixture::review(id, plan.kind, plan.text, reply);
+        #[cfg(all(windows, debug_assertions, feature = "architecture-e2e"))]
+        let _ = (window, title);
+        #[cfg(not(all(windows, debug_assertions, feature = "architecture-e2e")))]
+        let review = crate::prompt::review(window, title, plan.text, reply);
+        let Some(dismiss) = review else {
             return Err(raw);
         };
         Ok(Self {
@@ -389,5 +407,20 @@ mod tests {
         );
         assert!(narrow.contains("RMT_AI_MODEL") && !narrow.contains("RMT_AI_API_KEY"));
         assert!(!text.contains("数据目录") && !text.contains("wrong"));
+    }
+
+    #[test]
+    fn enable_dialog_describes_the_effective_union_of_tool_filters() {
+        let p = json!({"name":"test","stamp":"fresh","toolSets":{"fake":"recording"}});
+        let filter = json!({"set":"interactive","tools":[{"plugin":"calc","server":"local","rawName":"sum"}]});
+        let mut spec = json!({"provides":{"test":1},"contract":{"toolSets":{"a":filter,"b":filter,"c":"monitor"}}});
+        let narrow = enable_message(&p, &spec);
+        assert!(narrow.contains("交互仅 calc/local/sum") && narrow.contains("监控未限定工具清单"));
+        assert!(!narrow.contains("录制"));
+        spec["contract"]["toolSets"]["a"]["tools"][0]["rawName"] = json!("avg");
+        assert!(enable_message(&p, &spec).contains("交互限 2 项"));
+        spec["contract"]["toolSets"]["all"] = json!("interactive");
+        let broad = enable_message(&p, &spec);
+        assert!(broad.contains("交互未限定工具清单") && !broad.contains("交互限 2 项"));
     }
 }

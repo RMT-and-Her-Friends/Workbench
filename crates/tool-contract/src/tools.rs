@@ -1,6 +1,6 @@
 //! Host-side consent and presentation for discovered MCP tools. No tool
 //! implementation or executable path is supplied by the model or the WebView.
-use crate::domain::Entry;
+use rmt_protocol::domain::Entry;
 use serde::{
     Deserialize, Deserializer,
     de::{Error, MapAccess, Visitor},
@@ -11,8 +11,8 @@ use std::{collections::HashMap, fmt};
 pub const MAX_WIRE_ARGUMENTS: usize = 224 * 1024;
 const BAD: &str = "工具参数格式不正确。";
 
-pub(crate) fn check_argument_size(name: &str, arguments: &str) -> Result<(), String> {
-    let limit = crate::plugins::argument_limit(name);
+pub fn check_argument_size(name: &str, arguments: &str) -> Result<(), String> {
+    let limit = crate::policy::argument_limit(name);
     if arguments.len() > limit {
         return Err(format!(
             "单次工具参数合计最多 {} KiB（UTF-8 JSON），请缩小范围或分批处理。",

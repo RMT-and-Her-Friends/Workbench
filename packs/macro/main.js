@@ -198,8 +198,17 @@ function applyMonitoring(next,refreshTree=true){
   }
 }
 async function setPaused(paused){
-  try{applyMonitoring(await request('macro.pauseTriggers',{paused}))}
-  catch(error){notify(detail(error))}
+  try{
+    if(!paused){
+      if(!library||!catalogReady||triggerBlock().blocked)return notify('请先保存宏库并结束当前编辑操作，再恢复触发。')
+      // A reconnected service has no record of the previous editor gate.
+      // Check the saved revision again before lifting its pause.
+      const revision=state.revision
+      await request('macro.triggerGate',{revision,blocked:false})
+      if(state.revision!==revision||triggerBlock().blocked)return notify('宏库已变化，请核对后再恢复触发。')
+    }
+    applyMonitoring(await request('macro.pauseTriggers',{paused}))
+  }catch(error){notify(detail(error))}
 }
 const blockingDialogs='#macro-pop[open],#macro-record[open],#macro-timeline[open],#macro-action[open],#macro-run-args[open],#action[open] [data-role^="macro-"]'
 function triggerBlock(){
@@ -228,8 +237,14 @@ function saveState(){
   b.disabled=(!library&&!state.unknown)||state.writing||state.saved
   syncTriggerGate()
 }
-function saveDraft(){
-  if(!state.conflict)return persist()
+async function saveDraft(){
+  if(!state.conflict){
+    const checking=state.unknown
+    const saved=await persist()
+    // A new service instance may no longer have the original receipt.
+    // Only an explicit check can offer a backup and reload. Never resubmit.
+    if(!checking||!state.unknown||isClosing())return saved
+  }
   const text=h('textarea')
   text.readOnly=true
   text.rows=6
@@ -258,7 +273,7 @@ function saveDraft(){
       })
       notify('已重载磁盘版本。本地草稿可从「历史版本与回收站」的「冲突草稿」找回。')
     }catch(error){
-      if(state.conflict&&!isClosing()){
+      if((state.conflict||state.unknown)&&!isClosing()){
         message.textContent=detail(error)
         d.showModal()
       }else notify(detail(error))
@@ -1648,6 +1663,7 @@ export function initMacros(config){
   config.register({
     leave:leaveMacros,suspend:suspendMacros,commandState:area=>area==='editor'?macroCommandState():{},
     guardExit:guardRecordingExit,flush:flushMacros,saved:macrosSaved,
+    recovery:()=>library&&({library,revision:state.revision,sharedIds}),
     async prepareDisable(){
       if(recordingActive())throw new Error('请先结束录制。')
       if(!await saveForUpdate()||!macrosSaved())throw new Error('请先保存宏库。')

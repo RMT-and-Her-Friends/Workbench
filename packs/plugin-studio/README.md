@@ -1,10 +1,10 @@
 # 插件开发助手
 
-适用于 Windows 上的若梦兔工作台 0.9.7。助手通过公开 SDK 运行，独立打包，暂不随工作台预装。使用已打包的插件无需安装 Node.js 或 Rust。
+适用于 Windows 上的若梦兔工作台 0.9.8 及兼容版本。助手通过公开 SDK 运行，独立打包，暂不随工作台预装。使用已打包的插件无需安装 Node.js 或 Rust。
 
 ## 安装与第一次导出
 
-1. 打开工作台的「插件中心」，选择 `plugin-studio-1.1.1.zip` 并安装。旧版已启用时先停用旧版。
+1. 打开工作台的「插件中心」，选择 `plugin-studio-1.2.0.zip` 并安装。旧版已启用时先停用旧版。
 2. 确认插件来源与权限，再启用。助手带有一个未签名的本机程序 `bin/packager.exe`，会以当前 Windows 用户身份运行。它通过工作台服务接口进行 ZIP 读取和保存。工作台会单独提示启用本机服务。
 3. 打开「插件开发」。首次使用时会创建并预览「轻计数」。也可选择「新建」，从随手记、任务计数、空白工作区开始。
 4. 修改 `main.js`、`layout.html`、`style.css` 或 `plugin.json`。左侧齿轮修改显示名称、标识和版本，文件列表旁的加号可以添加脚本模块。按 Ctrl+S 保存，按 Ctrl+F 查找，按 Ctrl+Enter 重新预览。
@@ -39,6 +39,8 @@
 
 ```powershell
 $ErrorActionPreference = 'Stop'
+node tools/check-release-versions.mjs --only plugin-studio
+if ($LASTEXITCODE -ne 0) { throw "版本检查失败" }
 $root = (Resolve-Path 'packs/plugin-studio').Path
 $manifest = Get-Content -LiteralPath "$root/plugin.json" -Raw -Encoding UTF8 | ConvertFrom-Json
 $out = Join-Path (Get-Location).Path "dist/plugin-studio/$([guid]::NewGuid())"

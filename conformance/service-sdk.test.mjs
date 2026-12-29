@@ -233,3 +233,14 @@ test('only the declared source is reported and shutdown aborts a pending host ca
   assert.equal((await next()).value,false)
   await close()
 })
+
+test('a replacement service can restore state without invoking startup',{timeout:8000},async t=>{
+  const {send,next,close}=await start(t,ctx=>{
+    let count=0
+    ctx.on('background',()=>++count)
+    ctx.on('resume',()=>({resumed:true,count}))
+  })
+  send({id:1,method:'runtime.resume'})
+  assert.deepEqual(await next(),{id:1,value:{resumed:true,count:0}})
+  await close()
+})

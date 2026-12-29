@@ -10,14 +10,14 @@ use std::{
     },
     time::Duration,
 };
+mod cancellation;
+pub use cancellation::listen_cancellable;
 pub mod host;
 pub mod mcp;
 pub mod shortcuts;
-pub mod trace;
-#[path = "domain.rs"]
-mod wire;
+pub use rmt_protocol::trace;
 pub mod domain {
-    pub use super::wire::*;
+    pub use rmt_protocol::domain::*;
     pub(super) static SESSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     pub fn window_session() -> Result<&'static str, String> {
         SESSION
@@ -29,9 +29,12 @@ pub mod domain {
 pub mod journal {
     use super::*;
     pub fn enabled(_: &str, _: &str) -> bool {
-        true
+        domain::SESSION.get().is_some()
     }
     pub fn record(source: &str, level: &str, trace: &str, message: &str, detail: Value) {
+        if !enabled(source, level) {
+            return;
+        }
         emit(
             json!({"op":"log","source":source,"level":level,"trace":trace,"message":message,"detail":detail,"scope":trace::scope()}),
         );
@@ -45,10 +48,16 @@ fn next() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 pub fn emit(data: Value) -> bool {
+    if domain::SESSION.get().is_none() || CLOSED.load(Ordering::Acquire) {
+        return false;
+    }
     let mut out = io::stdout().lock();
     writeln!(out, "{data}").and_then(|_| out.flush()).is_ok()
 }
 fn rpc(mut data: Value, dispatch: Option<&domain::Dispatch>) -> Result<Value, String> {
+    if domain::SESSION.get().is_none() {
+        return Err("尚未连接工作台".into());
+    }
     let id = next();
     let (tx, rx) = mpsc::channel();
     data["rpc"] = id.into();
@@ -160,15 +169,21 @@ pub fn listen_with_cancel(
     mut dispatch: impl FnMut(Value) + Send + 'static,
     mut cancel: impl FnMut(u64) + Send + 'static,
 ) {
+    listen_frames(move |v| {
+        if let Some(id) = v["cancel"].as_u64() {
+            cancel(id)
+        } else {
+            dispatch(v)
+        }
+    });
+}
+
+fn listen_frames(mut dispatch: impl FnMut(Value) + Send + 'static) {
     std::thread::spawn(move || {
         let mut input = io::stdin().lock();
         while let Some(v) = read(&mut input) {
             if v["shutdown"] == true {
                 break;
-            }
-            if let Some(id) = v["cancel"].as_u64() {
-                cancel(id);
-                continue;
             }
             if let Some(id) = v["rpc"].as_u64() {
                 if let Some(tx) = PENDING.lock().unwrap().get(&id) {

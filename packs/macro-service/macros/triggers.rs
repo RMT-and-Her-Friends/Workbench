@@ -14,7 +14,7 @@ use crate::{
 };
 use calendar::{Calendar, LocalMinute, local_minute};
 use period::{Period, wall_ms};
-use rmt_workbench::storage;
+use rmt_runtime::storage;
 use serde_json::{Value, json};
 use shortcuts::{Gesture, Shortcut, Shortcuts};
 use std::{
@@ -425,14 +425,7 @@ impl Scheduler {
     pub fn arm(&mut self, running: bool) -> bool {
         let needed = self.active() || running || self.recording;
         if needed && !self.emergency {
-            #[cfg(not(test))]
-            {
-                self.listener = Emergency::listen(self.stops.clone());
-            }
-            #[cfg(test)]
-            {
-                self.listener = Emergency::listen(|| {});
-            }
+            self.listener = Emergency::listen();
             self.emergency = self.listener.is_some();
         } else if !needed && self.emergency {
             self.listener = None;
@@ -1686,13 +1679,13 @@ mod tests {
 
     #[test]
     fn queued_resumes_cannot_undo_a_later_emergency() {
-        use crate::host::executor_inbox::Inbox;
+        use crate::inbox::Inbox;
         use std::sync::mpsc;
 
         let dir = std::env::temp_dir().join(storage::unique());
         std::fs::create_dir(&dir).unwrap();
         let root = dunce::canonicalize(&dir).unwrap();
-        let registry = Registry::open(&root, |_| {});
+        let registry = Arc::new(Registry);
         let stops = Stops::default();
         let mut manager = super::super::Manager::new(stops.clone());
         manager
@@ -1715,7 +1708,7 @@ mod tests {
         let inbox = Inbox::new(stops.clone());
         let resume = || {
             let raw = r#"{"epoch":"","id":1,"method":"macro.pauseTriggers","params":{"paused":false,"emergencyVersion":2}}"#;
-            assert!(inbox.dispatch(&tx, raw).is_none());
+            assert!(inbox.dispatch(&tx, raw, Default::default()).is_none());
         };
         resume();
         stops.emergency();
@@ -1750,7 +1743,6 @@ mod tests {
         assert!(manager.triggers.paused());
         drop(release);
         drop(manager);
-        registry.shutdown();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

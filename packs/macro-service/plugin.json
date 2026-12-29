@@ -1,14 +1,17 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "rmt-macro-service",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "displayName": "宏服务",
   "description": "宏库、录制、触发器和执行引擎。",
   "extensions": {
     "local.rmt.workbench": {
       "requires": {
+        "host": ">=0.9.8, <1.0.0",
         "capabilities": [
-          "services.capabilities.v1"
+          "services.capabilities.v1",
+          "services.initializers.v1",
+          "services.resume.v1"
         ]
       },
       "runtimeService": {
@@ -28,7 +31,40 @@
           "requires": [
             "macro.v1"
           ],
+          "initializer": "ready",
+          "resume": true,
           "operations": {
+            "open": {},
+            "instances": {},
+            "ready": {},
+            "triggerGate": {},
+            "writeStatus": {},
+            "decodeLegacy": {},
+            "record": {},
+            "calendar": {},
+            "shared": {
+              "write": true
+            },
+            "permissions": {},
+            "refreshPermissions": {},
+            "dismissReview": {
+              "write": true
+            },
+            "versions": {},
+            "version": {},
+            "backupDraft": {
+              "write": true
+            },
+            "pauseTriggers": {},
+            "windows": {},
+            "controls": {},
+            "locate": {},
+            "running": {},
+            "stop": {},
+            "stopAll": {},
+            "pause": {},
+            "debug": {},
+            "repair": {},
             "image": {
               "picker": "image",
               "timeout": 600000

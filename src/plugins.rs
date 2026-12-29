@@ -16,7 +16,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock},
+    sync::Arc,
 };
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, serde::Serialize, PartialEq)]
@@ -94,7 +94,7 @@ fn service_policies(
 }
 
 const SCHEMA: &str = "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json";
-include!("builtin_policy.rs");
+pub(crate) use rmt_tool_contract::policy::*;
 
 fn valid_scopes(v: &Value) -> bool {
     v.as_array().is_some_and(|a| {
@@ -635,11 +635,10 @@ impl Plugin {
             || tool.encode_utf16().count() > 256
             || [server, raw].iter().any(|v| v.is_empty() || v.trim() != *v)
             || !self.launches.iter().any(|(id, _)| id == server)
-            || self.flows.contains_key(tool)
-            || self
-                .macro_tools
-                .get(tool)
-                .is_some_and(|hint| hint["macroOnly"] == true || hint["trigger"]["mode"] == "event")
+            || !rmt_tool_contract::catalog::manual_action(
+                self.flows.contains_key(tool),
+                self.macro_tools.get(tool),
+            )
         {
             return None;
         }
@@ -661,6 +660,7 @@ impl Plugin {
             warnings.push(node.warning());
         }
         json!({"name":self.name,"displayName":self.display_name,"version":self.version,"frontend":self.frontend.is_some(),"runtimeService":self.runtime,
+            "activation":self.frontend.as_ref().filter(|_| self.enabled).map(frontend::activation),
             "editors":self.enabled.then_some(&self.editors),"views":self.enabled.then_some(&self.views),
             "compatible":self.compatibility_error.is_none(),"requires":self.requires,
             "runtime":self.node.as_ref().map(runtime::Node::view),

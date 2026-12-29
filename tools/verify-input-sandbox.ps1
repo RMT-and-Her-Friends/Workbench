@@ -7,26 +7,14 @@ if (!$IsWindows -or (Get-Location).Path -ne $root) { throw 'Run in the repositor
 $kit=Join-Path $root ('dist\input-sandbox-'+[guid]::NewGuid().ToString('N'))
 $inbox=(New-Item -ItemType Directory -Path "$kit\input").FullName
 $logs=(New-Item -ItemType Directory -Path "$kit\logs").FullName
-function Assert-BuildSuccess {
-    if ($LASTEXITCODE -ne 0) { throw "Build failed ($LASTEXITCODE)" }
-}
+$target=if ($env:CARGO_TARGET_DIR) {$env:CARGO_TARGET_DIR} else {'target'}
 Copy-Item -LiteralPath 'tools/input-guest.cmd' -Destination $inbox
 foreach ($file in 'rmt-input.exe','vcruntime140.dll','vcruntime140_1.dll'){
-    Copy-Item -LiteralPath "target\debug\$file" -Destination $inbox
+    Copy-Item -LiteralPath "$target\debug\$file" -Destination $inbox
 }
 Write-Output $kit
 
-$build=cargo test --locked -p rmt-input -p rmt-workbench --bins --no-run --message-format=json
-Assert-BuildSuccess
-foreach ($line in $build) {
-    $event=ConvertFrom-Json $line
-    if ($event.executable -and $event.profile.test -and $event.target.name -in 'rmt-input','rmt-workbench') {
-        Copy-Item -LiteralPath $event.executable -Destination "$inbox\$($event.target.name)-test.exe"
-    }
-}
-foreach ($bin in 'rmt-input-test.exe','rmt-workbench-test.exe') {
-    if (!(Test-Path -LiteralPath "$inbox\$bin")) { throw "Missing $bin" }
-}
+& "$PSScriptRoot\stage-input-tests.ps1" -Destination $inbox
 $src=[System.Security.SecurityElement]::Escape($inbox)
 $dst=[System.Security.SecurityElement]::Escape($logs)
 @"

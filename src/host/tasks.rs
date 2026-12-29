@@ -3,6 +3,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+mod history;
+use history::HistoryWriter;
 
 const HISTORY: usize = 50;
 const INVALID: &str = "任务状态无效或已过期。";
@@ -88,104 +92,34 @@ struct Task {
     revision: u64,
 }
 
-// Coalesce rapid progress updates but never discard the last terminal snapshot.
-struct HistoryWriter {
-    latest: std::sync::Arc<std::sync::Mutex<Option<Value>>>,
-    wake: Option<std::sync::mpsc::SyncSender<()>>,
-    worker: Option<std::thread::JoinHandle<()>>,
-}
-impl HistoryWriter {
-    fn new(path: std::path::PathBuf) -> Self {
-        let latest = std::sync::Arc::new(std::sync::Mutex::new(None::<Value>));
-        let pending = latest.clone();
-        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
-        let worker = std::thread::spawn(move || {
-            while rx.recv().is_ok() {
-                let data = pending.lock().unwrap().take();
-                if let Some(data) = data
-                    && let Ok(bytes) = serde_json::to_vec(&data)
-                    && rmt_workbench::storage::write(&path, &bytes).is_err()
-                {
-                    crate::journal::record("app", "error", "", "任务历史写入失败", Value::Null);
-                }
-            }
-        });
-        Self {
-            latest,
-            wake: Some(tx),
-            worker: Some(worker),
-        }
-    }
-    fn enqueue(&self, data: Value) {
-        *self.latest.lock().unwrap() = Some(data);
-        if let Some(tx) = &self.wake {
-            let _ = tx.try_send(());
-        }
+impl Task {
+    fn valid_identity(&self) -> bool {
+        (1..=256).contains(&self.id.len())
+            && (1..=72).contains(&self.source.len())
+            && !(self.can_pause && self.can_resume)
+            && [&self.owner, &self.parent_id, &self.trace_id]
+                .into_iter()
+                .flatten()
+                .all(|id| id.len() <= 256)
     }
 }
-impl Drop for HistoryWriter {
-    fn drop(&mut self) {
-        self.wake.take();
-        if let Some(t) = self.worker.take() {
-            let _ = t.join();
-        }
-    }
-}
+
 #[derive(Default)]
 pub(super) struct Service {
     epoch: String,
     store: Option<HistoryWriter>,
-    native_routes: HashMap<String, (String, std::sync::mpsc::SyncSender<Value>, u64)>,
+    native_routes: HashMap<String, (String, crate::services::TaskChannel, u64)>,
     revision: u64,
     history_revision: u64,
     active: Vec<Task>,
     routes: HashMap<String, tokio::sync::mpsc::WeakSender<Value>>,
-    recent: VecDeque<Task>,
-    failures: VecDeque<Task>,
+    recent: Arc<VecDeque<Task>>,
+    failures: Arc<VecDeque<Task>>,
     // The count is independent of the 50 most recent activities.
     errors: u64,
 }
 
 impl Service {
-    pub fn restore(&mut self, root: &std::path::Path) {
-        use rmt_workbench::storage;
-        let path = root.join("task-history.json");
-
-        if let Ok(bytes) = storage::read(&path, 8 * 1024 * 1024)
-            && let Ok(mut data) = serde_json::from_slice::<Value>(&bytes)
-        {
-            self.recent = serde_json::from_value(data["recent"].take()).unwrap_or_default();
-            self.failures = serde_json::from_value(data["failures"].take()).unwrap_or_default();
-            self.revision = data["revision"]
-                .as_u64()
-                .unwrap_or_default()
-                .min(u64::MAX / 2)
-                + 1;
-            self.errors = self
-                .failures
-                .iter()
-                .map(|t| t.count)
-                .fold(0, u64::saturating_add);
-            self.active = serde_json::from_value(data["active"].take()).unwrap_or_default();
-            for mut t in self.active.clone() {
-                t.state = State::Error;
-                t.result = "上次退出时未收到执行结果，运行已中断。".into();
-                if self.report("finish", t).is_ok() {
-                    self.revision += 1;
-                }
-            }
-            self.history_revision = self.revision;
-        }
-        self.store = Some(HistoryWriter::new(path));
-        self.persist();
-    }
-    pub fn persist(&self) {
-        if let Some(tx) = &self.store {
-            let mut data = self.snapshot(None);
-            data["failures"] = json!(self.failures);
-            tx.enqueue(data);
-        }
-    }
     pub fn native(&mut self, report: crate::services::Report) {
         let instance = report.instance;
         let Some(patch) = report.data else {
@@ -282,8 +216,8 @@ impl Service {
             // MCP processes outlive a WebView reload. Their local run IDs and
             // return channels remain bound to the original stdio connection.
             self.active.retain(|t| t.external || t.native);
-            self.recent.retain(|t| t.external || t.native);
-            self.failures.retain(|t| t.external || t.native);
+            Arc::make_mut(&mut self.recent).retain(|t| t.external || t.native);
+            Arc::make_mut(&mut self.failures).retain(|t| t.external || t.native);
             self.errors = self.failures.iter().map(|t| t.count).sum();
             self.history_revision = self.revision;
         }
@@ -475,10 +409,7 @@ impl Service {
                 }
                 if t.native {
                     let route = self.native_routes.get(id).ok_or(INVALID)?;
-                    route
-                        .1
-                        .try_send(json!({"control":action,"run":id}))
-                        .map_err(|_| INVALID)?;
+                    route.1.dispatch(id, action).map_err(|_| INVALID)?;
                     if action == "stop" {
                         let mut task = t.clone();
                         task.state = State::Stopping;
@@ -524,9 +455,10 @@ impl Service {
                     .filter(|n| *n > 0 && *n <= self.failures[index].count)
                     .ok_or(INVALID)?;
                 self.errors -= count;
-                self.failures[index].count -= count;
-                if self.failures[index].count == 0 {
-                    self.failures.remove(index);
+                let failures = Arc::make_mut(&mut self.failures);
+                failures[index].count -= count;
+                if failures[index].count == 0 {
+                    failures.remove(index);
                 }
             }
             "tasks.rename" => {
@@ -534,8 +466,8 @@ impl Service {
                 for t in self
                     .active
                     .iter_mut()
-                    .chain(&mut self.recent)
-                    .chain(&mut self.failures)
+                    .chain(Arc::make_mut(&mut self.recent))
+                    .chain(Arc::make_mut(&mut self.failures))
                 {
                     if matches_owner(t) {
                         t.name = name.chars().take(512).collect();
@@ -544,8 +476,8 @@ impl Service {
                 }
             }
             "tasks.remove" => {
-                self.recent.retain(|t| !matches_owner(t));
-                self.failures.retain(|t| !matches_owner(t));
+                Arc::make_mut(&mut self.recent).retain(|t| !matches_owner(t));
+                Arc::make_mut(&mut self.failures).retain(|t| !matches_owner(t));
                 self.errors = self.failures.iter().map(|t| t.count).sum();
             }
             _ => return Err(INVALID.into()),
@@ -561,16 +493,7 @@ impl Service {
     }
 
     fn report(&mut self, op: &str, mut t: Task) -> Result<(), String> {
-        if t.id.is_empty()
-            || t.id.len() > 256
-            || t.source.is_empty()
-            || t.source.len() > 72
-            || t.can_pause && t.can_resume
-            || [&t.owner, &t.parent_id, &t.trace_id]
-                .into_iter()
-                .flatten()
-                .any(|id| id.len() > 256)
-        {
+        if !t.valid_identity() {
             return Err(INVALID.into());
         }
         let now = std::time::SystemTime::now()
@@ -604,7 +527,7 @@ impl Service {
                 if self
                     .recent
                     .iter()
-                    .chain(&self.failures)
+                    .chain(self.failures.iter())
                     .any(|a| a.id == t.id)
                 {
                     return Err(INVALID.into());
@@ -641,7 +564,7 @@ impl Service {
         t.result = t.result.chars().take(4096).collect();
         t.count = 1;
         if t.state == State::Skipped
-            && let Some(prev) = self.recent.front_mut()
+            && let Some(prev) = Arc::make_mut(&mut self.recent).front_mut()
             && prev.state == State::Skipped
             && prev.id == t.id
             && prev.source == t.source
@@ -655,21 +578,27 @@ impl Service {
             if self.failures.iter().any(|old| old.id == t.id) {
                 return Ok(());
             }
-            self.errors += 1;
-            if self.failures.len() >= 100
-                && let Some(old) = self.failures.iter_mut().find(|old| {
-                    old.source == t.source && old.owner == t.owner && old.name == t.name
+            self.errors = self.errors.saturating_add(1);
+            let failures = Arc::make_mut(&mut self.failures);
+            if failures.len() >= 100
+                && let Some(old) = failures.iter_mut().find(|old| {
+                    old.source == t.source
+                        && old.owner == t.owner
+                        && old.name == t.name
+                        && (old.native || old.external) == (t.native || t.external)
                 })
             {
-                old.count += 1;
+                old.count = old.count.saturating_add(1);
             } else {
                 let mut failure = t.clone();
                 failure.result = failure.result.chars().take(1024).collect();
-                self.failures.push_back(failure);
+                failures.push_back(failure);
+                history::bound(failures);
             }
         }
-        self.recent.push_front(t);
-        self.recent.truncate(HISTORY);
+        let recent = Arc::make_mut(&mut self.recent);
+        recent.push_front(t);
+        recent.truncate(HISTORY);
         Ok(())
     }
 }
@@ -711,7 +640,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         s.native(crate::services::Report {
             instance: "new".into(),
-            channel: tx,
+            channel: tx.into(),
             data: Some(
                 json!({"id":"a","source":"transfer","name":"different","kind":"test",
                 "start":true,"state":"running","canStop":true}),
@@ -736,7 +665,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::sync_channel(4);
         let report = |instance: &str, data| crate::services::Report {
             instance: instance.into(),
-            channel: tx.clone(),
+            channel: tx.clone().into(),
             data,
         };
         for id in ["a", "b"] {
@@ -928,5 +857,155 @@ mod tests {
         assert!(call(&mut s, "ack", json!({"id":"b","count":2})).is_err());
         call(&mut s, "ack", json!({"id":"b","count":1})).unwrap();
         assert_eq!(s.counts(), (0, 0));
+    }
+
+    struct HistoryDir(std::path::PathBuf);
+    impl HistoryDir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("rmt-tasks-{}", rmt_workbench::storage::unique()));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for HistoryDir {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn failed_restore_never_publishes_an_empty_history_over_the_original() {
+        for bytes in [
+            b"{broken".to_vec(),
+            br#"{"revision":4,"active":[],"recent":[],"failures":[false]}"#.to_vec(),
+            vec![b' '; 8 * 1024 * 1024 + 1],
+        ] {
+            let root = HistoryDir::new();
+            let file = root.0.join("task-history.json");
+            std::fs::write(&file, &bytes).unwrap();
+            let mut s = Service::default();
+            s.restore(&root.0);
+            drop(s);
+            assert!(std::fs::read(&file).unwrap() == bytes);
+        }
+    }
+
+    impl HistoryDir {
+        fn history(&self) -> std::path::PathBuf {
+            self.0.join("task-history.json")
+        }
+        fn load(&self) -> Service {
+            let mut s = Service::default();
+            s.restore(&self.0);
+            s.begin("page");
+            s
+        }
+        fn backups(&self) -> Vec<std::path::PathBuf> {
+            std::fs::read_dir(&self.0)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| {
+                    p.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("task-history.backup-")
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn damaged_history_is_backed_up_byte_for_byte_before_the_first_real_change() {
+        let root = HistoryDir::new();
+        let original = b"{\xffbroken\n";
+        std::fs::write(root.history(), original).unwrap();
+        let mut s = root.load();
+        assert!(root.backups().is_empty());
+        for id in ["new-a", "new-b"] {
+            let task = serde_json::from_value(json!({"id":id,"name":"待核对",
+                "kind":"test","source":"sample","state":"error","native":true}))
+            .unwrap();
+            s.report("activity", task).unwrap();
+            s.persist();
+        }
+        drop(s);
+        let backups = root.backups();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), original);
+        assert_eq!(root.load().counts(), (0, 2));
+    }
+
+    #[test]
+    fn oversized_legacy_history_migrates_and_marks_interrupted_work_only_once() {
+        let root = HistoryDir::new();
+        let original = serde_json::to_vec(&json!({"revision":42,
+            "active":[{"id":"running","name":"进行中","kind":"test","source":"sample",
+                "state":"running","native":true,"startedAt":100}],
+            "recent":[],
+            "failures":[{"id":"old","name":"旧记录","kind":"test","source":"sample","state":"error",
+                "count":41,"native":true,"result":"x".repeat(8*1024*1024)}]}))
+        .unwrap();
+        std::fs::write(root.history(), &original).unwrap();
+        {
+            let s = root.load();
+            assert_eq!(s.counts(), (0, 42));
+            assert!(s.active.is_empty());
+            assert_eq!(s.recent[0].id, "running");
+            assert!(s.recent[0].result.contains("中断"));
+        }
+        assert!(root.history().metadata().unwrap().len() <= 8 * 1024 * 1024);
+        let backups = root.backups();
+        assert_eq!(backups.len(), 1);
+        assert!(std::fs::read(&backups[0]).unwrap() == original);
+        let mut s = root.load();
+        assert_eq!(s.counts(), (0, 42));
+        assert_eq!(s.recent.len(), 1);
+        call(&mut s, "ack", json!({"id":"old","count":41})).unwrap();
+        s.persist();
+        drop(s);
+        let restored = root.load();
+        assert_eq!(restored.counts(), (0, 1));
+        assert_eq!(restored.failures[0].id, "running");
+        assert_eq!(root.backups(), backups);
+    }
+
+    #[test]
+    fn unreadable_legacy_file_blocks_further_writes_for_the_session() {
+        let root = HistoryDir::new();
+        let size = 64 * 1024 * 1024 + 1;
+        let file = std::fs::File::create(root.history()).unwrap();
+        file.set_len(size).unwrap();
+        drop(file);
+        let mut s = root.load();
+        report(&mut s, "timer", "tick", "activity", "skipped").unwrap();
+        s.persist();
+        drop(s);
+        assert_eq!(root.history().metadata().unwrap().len(), size);
+        assert!(root.backups().is_empty());
+    }
+
+    #[test]
+    fn failure_backlog_fits_the_reader_and_preserves_counts_and_recent_tasks() {
+        let root = HistoryDir::new();
+        let mut s = Service::default();
+        s.restore(&root.0);
+        for i in 0..2800 {
+            let item = serde_json::from_value(json!({"id":format!("id{i}"),"name":format!("job{i}"),
+                "kind":"test","source":"sample","state":"error","native":true,"result":"错".repeat(1024)})).unwrap();
+            s.report("activity", item).unwrap();
+        }
+        s.persist();
+        drop(s);
+        assert!(root.0.join("task-history.json").metadata().unwrap().len() <= 8 * 1024 * 1024);
+        let mut s = Service::default();
+        s.restore(&root.0);
+        s.begin("page");
+        assert_eq!(s.counts(), (0, 2800));
+        assert_eq!(s.recent.len(), HISTORY);
+        assert_eq!(s.recent[0].id, "id2799");
+        let first = s.failures[0].clone();
+        call(&mut s, "ack", json!({"id":first.id,"count":1})).unwrap();
+        assert_eq!(s.counts(), (0, 2799));
     }
 }

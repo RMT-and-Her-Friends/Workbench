@@ -37,7 +37,7 @@ export function start(ctx,manifest,call,register,callback,drainWrites){
     register(value){
       hooks=value
       const cb=callback(async(key,args)=>{
-        if(key==='guardExit')return !!hooks.guardExit(()=>call('retryClose'))
+        if(key==='guardExit')return !!(await hooks.guardExit(()=>call('retryClose')))
         if(key==='stop')closing=true
         if(key==='resume')closing=false
         const result=await hooks[key](...args)

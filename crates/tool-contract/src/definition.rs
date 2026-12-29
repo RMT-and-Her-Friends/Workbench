@@ -1,17 +1,18 @@
 //! Saved actions can survive presentation edits. Permissions, manual views
 //! and session grants only accept the complete current definition.
-use super::{ToolAnnotations, Value, plugins};
+use crate::policy;
+use rmcp::model::ToolAnnotations;
+use serde_json::{Value, json};
 
-pub(super) fn approval(spec: &Value, hints: Option<&ToolAnnotations>) -> String {
+fn approval(spec: &Value, hints: Option<&ToolAnnotations>) -> String {
     // Include the raw declarations, including omitted vs explicit hints.
     // The old digest collapsed ordinary and destructive writes. Old allows
     // must require confirmation again, even when the binary did not change.
     let bytes = serde_json::to_vec(&(spec, hints)).expect("serializable tool definition");
-    plugins::digest(&bytes)
+    policy::digest(&bytes)
 }
 
-#[allow(dead_code)] // Consumed by service builds and conformance tests.
-pub(crate) fn current_definition(spec: &Value, saved: &str) -> bool {
+pub fn current_definition(spec: &Value, saved: &str) -> bool {
     if saved.is_empty() {
         return false;
     }
@@ -46,7 +47,7 @@ fn execution_hints(action: &Value) -> Option<Hints<'_>> {
 
 // The v1 digest only proves positive read-only and local declarations.
 // A bundled write also needs a host-audited history with pinned risk hints.
-pub(super) fn legacy_compatible(spec: &Value) -> bool {
+fn legacy_compatible(spec: &Value) -> bool {
     spec["localOnly"] == true
         && (spec["readOnly"] == true
             || (spec["group"] != "external" && spec["previousDefinition"].is_string()))
@@ -98,7 +99,7 @@ fn strip_labels(schema: &mut Value) {
     }
 }
 
-pub(super) fn contract(
+fn contract(
     spec: &Value,
     hints: Option<&ToolAnnotations>,
     action: Option<&Value>,
@@ -122,7 +123,7 @@ pub(super) fn contract(
     let fingerprint = |semantics| {
         let bytes =
             serde_json::to_vec(&(&binding, risk, semantics)).expect("serializable tool definition");
-        format!("v2:{}", plugins::digest(&bytes))
+        format!("v2:{}", policy::digest(&bytes))
     };
     // Older v2 catalogs encoded absent hints as null for a hidden tool and
     // [null,null,null,false] for a visible one. Alias only that empty case.
@@ -132,6 +133,148 @@ pub(super) fn contract(
     )
 }
 
+// Compatibility only affects saved macro steps. Pin the entire new definition,
+// including outputs, before exposing a specific predecessor. The historical
+// fingerprint folds destructiveHint into readOnly, so verify it separately.
+fn saved_macro_definition(
+    external: bool,
+    spec: &Value,
+    hints: Option<&ToolAnnotations>,
+) -> Option<&'static policy::SavedMacro> {
+    if external {
+        return None;
+    }
+    let policy = policy::bundled_tool(spec["server"].as_str()?, spec["rawName"].as_str()?)?
+        .saved_macro
+        .as_ref()?;
+    let hints = hints?;
+    (spec["legacyDefinition"] == policy.current
+        && hints.read_only_hint == spec["readOnly"].as_bool()
+        && hints.open_world_hint == Some(false)
+        && hints.destructive_hint == Some(policy.destructive))
+    .then_some(policy)
+}
+
+#[test]
+fn saved_steps_only_accept_an_audited_builtin_definition_pair() {
+    let mut spec = json!({
+        "plugin":"rmt-files","server":"files","group":"files",
+        "name":"read_file","rawName":"read_file","title":"读取文本文件",
+        "description":"经用户批准，读取指定本机绝对路径的 UTF-8 文本文件，最大 16 KiB。禁止访问敏感文件和链接。",
+        "policyKey":policy::digest(&serde_json::to_vec(&("files", "read_file")).unwrap()),
+        "readOnly":true,"localOnly":true,"confirm":"chat","approval":true,
+        "parameters":{"type":"object","additionalProperties":false,"required":["path"],
+            "properties":{"path":{"type":"string","minLength":1,"maxLength":1024}}},
+        "outputSchema":null
+    });
+    let digest = |value: &Value| policy::digest(&serde_json::to_vec(value).unwrap());
+    let old = digest(&spec);
+    spec["parameters"]["properties"]["path"]["title"] = json!("文件路径");
+    spec["outputSchema"] = json!({"type":"object","additionalProperties":false,"required":["text"],
+        "properties":{"text":{"type":"string","title":"正文"}}});
+    let hints = ToolAnnotations::new()
+        .read_only(true)
+        .destructive(false)
+        .open_world(false);
+    let check = |mut spec: Value, external, hints| {
+        spec["legacyDefinition"] = json!(digest(&spec));
+        saved_macro_definition(external, &spec, hints).map(|policy| policy.previous.as_str())
+    };
+    assert_eq!(check(spec.clone(), false, Some(&hints)), Some(old.as_str()));
+    assert_eq!(check(spec.clone(), true, Some(&hints)), None);
+    assert_eq!(check(spec.clone(), false, None), None);
+    let destructive = hints.clone().destructive(true);
+    assert_eq!(check(spec.clone(), false, Some(&destructive)), None);
+    for (path, value) in [
+        ("/plugin", json!("other")),
+        ("/parameters/properties/path/maxLength", json!(2048)),
+        ("/outputSchema/properties/text/type", json!("array")),
+        ("/confirm", json!("once")),
+    ] {
+        let mut changed = spec.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        assert_eq!(check(changed, false, Some(&hints)), None);
+    }
+}
+
+/// Attach the full authorization fingerprint before calculating any aliases
+/// that affect loading saved actions. An alias never authorizes a live call.
+pub fn bind(
+    spec: &mut Value,
+    hints: Option<&ToolAnnotations>,
+    action: Option<&Value>,
+    external: bool,
+) {
+    // Both current fingerprints precede historical exceptions to the v1 hash.
+    let approval = approval(spec, hints);
+    let (saved, equivalent) = contract(spec, hints, action);
+    // For the bundled loops this adds a host capability only. Keep the
+    // previous tool signature for saved macros. External definitions still
+    // include the entire flow declaration in their approval boundary.
+    let builtin_loop = !external && spec["flow"]["loop"] == true;
+    if builtin_loop {
+        spec["flow"].as_object_mut().unwrap().remove("loop");
+    }
+    // Do not invalidate saved window/file searches when the only change
+    // was adding the optional desktop source. Grants always use the full spec.
+    let previous = if spec["readOnly"] == true
+        && spec["localOnly"] == true
+        && matches!(spec["group"].as_str(), Some("ocr" | "vision"))
+        && spec["parameters"]["properties"]["desktop"]["type"] == "boolean"
+    {
+        let mut old = spec.clone();
+        old["parameters"]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("desktop");
+        Some(policy::digest(&serde_json::to_vec(&old).unwrap()))
+    } else {
+        None
+    };
+    spec["legacyDefinition"] = json!(policy::digest(&serde_json::to_vec(spec).unwrap()));
+    if let Some(previous) = previous {
+        spec["previousDefinition"] = json!(previous);
+    } else if let Some(policy) = saved_macro_definition(external, spec, hints) {
+        spec["previousDefinition"] = json!(policy.previous);
+        if !policy.additional_previous.is_empty() {
+            spec["additionalPrevious"] = json!(policy.additional_previous);
+        }
+        if let Some(fields) = &policy.previous_fields {
+            spec["previousFields"] = json!(fields);
+        }
+    }
+    if builtin_loop {
+        spec["flow"]["loop"] = json!(true);
+    }
+    // Also keep older editor clients from migrating unverifiable v1 bindings.
+    if !legacy_compatible(spec) || (external && equivalent.is_none()) {
+        spec.as_object_mut().unwrap().remove("legacyDefinition");
+    }
+    spec["definition"] = Value::String(approval);
+    spec["macroDefinition"] = Value::String(saved);
+    if let Some(equivalent) = equivalent {
+        spec["equivalentMacroDefinition"] = Value::String(equivalent);
+    }
+}
+
+pub fn valid_flow(spec: &Value) -> bool {
+    spec["parameters"]["properties"]["_flow"]["type"] == "object"
+        && spec["flow"].get("probe").is_none_or(Value::is_boolean)
+        && spec["flow"].get("loop").is_none_or(Value::is_boolean)
+        && spec["flow"].get("each").is_none_or(|each| {
+            each == false
+                || (each == true && spec["flow"]["loop"] == true && spec["flow"]["probe"] != true)
+        })
+        && spec["flow"]["branches"]
+            .as_object()
+            .is_some_and(|branches| {
+                !branches.is_empty()
+                    && branches.iter().all(|(id, label)| {
+                        rmt_protocol::domain::valid_tool_id(id)
+                            && label.as_str().is_some_and(|s| !s.trim().is_empty())
+                    })
+            })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,8 +307,8 @@ mod tests {
             contract(&update, None, None)
         );
         assert_ne!(
-            plugins::digest(&serde_json::to_vec(&original).unwrap()),
-            plugins::digest(&serde_json::to_vec(&update).unwrap())
+            policy::digest(&serde_json::to_vec(&original).unwrap()),
+            policy::digest(&serde_json::to_vec(&update).unwrap())
         );
     }
 

@@ -11,15 +11,10 @@ fn provider(server: &Server) -> Provider<'_> {
 // The lookup key is the model name. For bundled services it is always the
 // original MCP name. External services already use qualified model names.
 fn resolve<'a>(name: &str, claims: &[Provider<'a>]) -> (Option<Provider<'a>>, bool) {
-    if name == "list_windows" {
-        // The five trusted window packages intentionally share one entry.
+    if let Some(servers) = plugins::shared_servers(name) {
         let rank = |&(plugin, server): &Provider<'_>| {
             (plugin.strip_prefix("rmt-") == Some(server))
-                .then(|| {
-                    ["desktop", "input", "vision", "ocr", "uia"]
-                        .iter()
-                        .position(|id| *id == server)
-                })
+                .then(|| servers.iter().position(|id| *id == server))
                 .flatten()
         };
         let winner = claims

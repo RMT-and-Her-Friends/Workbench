@@ -7,7 +7,7 @@ use super::{CONFLICT, Manager, Registry, key, triggers};
 use crate::domain::Entry;
 use plan::Plan;
 pub(super) use plan::identity;
-use rmt_workbench::storage;
+use rmt_runtime::storage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -326,7 +326,7 @@ impl Ledger {
         if self.reviews.len() >= 64 {
             return Err("请完成已有的授权核对。".into());
         }
-        let ticket = rmt_workbench::token().map_err(|_| STALE)?;
+        let ticket = rmt_runtime::token().map_err(|_| STALE)?;
         self.reviews.insert(
             ticket.clone(),
             Review {

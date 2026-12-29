@@ -1,36 +1,31 @@
-//! The WebView owns only weak cancellation handles. The queued message and
-//! then the running agent own the same flag, including during startup.
+//! Stop and trigger-gate updates bypass the bounded macro work queue.
 use crate::{
     host,
     macros::{PendingStart, Stops},
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::{
-    cell::RefCell,
-    collections::HashMap,
-    sync::{
-        Arc, Weak,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{SyncSender, TrySendError},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{SyncSender, TrySendError},
 };
 
 #[derive(Debug)]
 pub(crate) struct Message {
     pub raw: String,
     pub start: Option<PendingStart>,
+    cancelled: Arc<AtomicBool>,
     gate: Option<u64>,
     emergency_version: Option<u64>,
-    pub stop: Option<Arc<AtomicBool>>,
 }
 
 impl From<&str> for Message {
     fn from(raw: &str) -> Self {
         Self {
             raw: raw.into(),
-            stop: None,
             start: None,
+            cancelled: Default::default(),
             gate: None,
             emergency_version: None,
         }
@@ -38,6 +33,22 @@ impl From<&str> for Message {
 }
 
 impl Message {
+    pub(crate) fn cancelled(&self, request: &host::Request) -> bool {
+        // These commands have already changed the safety gate or control a
+        // previously accepted task. Never undo them on a page disconnect.
+        self.cancelled.load(Ordering::Acquire)
+            && match request.method.as_str() {
+                "macro.ready"
+                | "macro.triggerGate"
+                | "macro.pauseTriggers"
+                | "macro.stop"
+                | "macro.stopAll" => false,
+                "macro.record" => {
+                    !matches!(request.params["op"].as_str(), Some("stop" | "discard"))
+                }
+                _ => true,
+            }
+    }
     pub(crate) fn request(&self) -> serde_json::Result<host::Request> {
         let mut request: host::Request = serde_json::from_str(&self.raw)?;
         // Only stamps taken by the inbox can authorize queued state changes.
@@ -79,44 +90,28 @@ struct Job<'a> {
 
 #[derive(Default)]
 pub(crate) struct Inbox {
-    chats: RefCell<HashMap<(String, String), Weak<AtomicBool>>>,
     macros: Stops,
 }
 impl Inbox {
     pub fn new(macros: Stops) -> Self {
-        Self {
-            macros,
-            ..Self::default()
-        }
+        Self { macros }
     }
-    // Lifecycle bookkeeping and cancellation bypass the FIFO. Never run an operation, send
-    // model data or wait for a worker on the UI thread.
-    pub fn dispatch(&self, tx: &SyncSender<Message>, raw: &str) -> Option<String> {
-        let mut stop = None;
+    pub fn dispatch(
+        &self,
+        tx: &SyncSender<Message>,
+        raw: &str,
+        cancelled: Arc<AtomicBool>,
+    ) -> Option<String> {
         let mut start = None;
         let mut gate = None;
         let mut emergency_version = None;
-        if (raw.contains(r#""macro."#)
-            || raw.contains(r#""ai.open""#)
-            || raw.contains(r#""ai.history""#)
-            || raw.contains(r#""tools.catalog""#))
+        if raw.contains(r#""macro."#)
             && let Ok(cmd) = serde_json::from_str::<Command>(raw)
         {
             let job = cmd.params.unwrap_or_default();
             let answer = |result| Some(host::response(cmd.epoch, cmd.id, result).to_string());
             match cmd.method {
-                "macro.open" | "ai.open" | "ai.history" | "tools.catalog" => {
-                    self.macros.begin_page(cmd.epoch);
-                    self.chats.borrow_mut().retain(|(epoch, _), flag| {
-                        if epoch == cmd.epoch {
-                            return true;
-                        }
-                        if let Some(flag) = flag.upgrade() {
-                            flag.store(true, Ordering::Release);
-                        }
-                        false
-                    });
-                }
+                "macro.open" => self.macros.begin_page(cmd.epoch),
                 "macro.stop" => return answer(self.macros.stop(cmd.epoch, job.id)),
                 "macro.stopAll" => return answer(self.macros.stop_all(cmd.epoch)),
                 "macro.pauseTriggers" => {
@@ -145,41 +140,9 @@ impl Inbox {
                 _ => {}
             }
         }
-        if (raw.contains(r#""ai.generate""#) || raw.contains(r#""ai.stop""#))
-            && let Ok(cmd) = serde_json::from_str::<Command>(raw)
-            && let Some(job) = cmd.params
-            && crate::domain::valid_id(job.id)
-        {
-            let key = (cmd.epoch.to_owned(), job.id.to_owned());
-            let mut live = self.chats.borrow_mut();
-            live.retain(|_, weak| weak.strong_count() > 0);
-            let existing = live.get(&key).and_then(Weak::upgrade);
-            match (cmd.method, existing) {
-                ("ai.generate", existing) => {
-                    if existing.is_some_and(|flag| !flag.load(Ordering::Acquire)) {
-                        return Some(host::failure(raw, "stateBusy"));
-                    }
-                    let flag = Arc::new(AtomicBool::new(false));
-                    live.insert(key, Arc::downgrade(&flag));
-                    stop = Some(flag);
-                }
-                ("ai.stop", Some(flag)) => {
-                    // A completed generation already owns its ai.done event.
-                    // A late stop must not replace it with a synthetic stop.
-                    if flag.swap(true, Ordering::AcqRel) {
-                        return Some(
-                            host::response(cmd.epoch, cmd.id, Ok(json!({"settled":true})))
-                                .to_string(),
-                        );
-                    }
-                    return Some(json!({"epoch":cmd.epoch,"id":cmd.id,"value":null}).to_string());
-                }
-                _ => {}
-            }
-        }
         match tx.try_send(Message {
             raw: raw.into(),
-            stop,
+            cancelled,
             start,
             gate,
             emergency_version,
@@ -197,6 +160,35 @@ mod tests {
     use std::sync::mpsc::sync_channel;
 
     #[test]
+    fn abandoned_work_releases_reservations_but_stop_and_gates_survive() {
+        let inbox = Inbox::default();
+        let (tx, rx) = sync_channel(1);
+        for (method, op, skip) in [
+            ("macro.run", "", true),
+            ("macro.run", "", true),
+            ("macro.put", "", true),
+            ("macro.record", "start", true),
+            ("macro.record", "stop", false),
+            ("macro.record", "discard", false),
+            ("macro.triggerGate", "", false),
+            ("macro.pauseTriggers", "", false),
+        ] {
+            let flag = Arc::new(AtomicBool::new(false));
+            let raw = json!({"epoch":"","id":2,"method":method,"params":{"id":"job","op":op,"blocked":true}});
+            assert!(
+                inbox
+                    .dispatch(&tx, &raw.to_string(), flag.clone())
+                    .is_none()
+            );
+            let message = rx.recv().unwrap();
+            let request = message.request().unwrap();
+            assert!(!message.cancelled(&request));
+            flag.store(true, Ordering::Release);
+            assert_eq!(message.cancelled(&request), skip, "{method}/{op}");
+        }
+    }
+
+    #[test]
     fn queued_macro_can_be_cancelled_even_with_a_full_inbox() {
         let inbox = Inbox::default();
         let (tx, rx) = sync_channel(1);
@@ -204,6 +196,7 @@ mod tests {
             inbox.dispatch(
                 &tx,
                 &json!({"epoch":"","id":2,"method":method,"params":{"id":id}}).to_string(),
+                Default::default(),
             )
         };
         assert!(send("macro.run", "first").is_none());
@@ -213,54 +206,5 @@ mod tests {
         drop(rx.recv().unwrap());
         assert!(send("macro.run", "second").is_none());
         assert!(rx.recv().unwrap().start.is_some());
-    }
-
-    #[test]
-    fn stop_does_not_override_an_already_settled_generation() {
-        let inbox = Inbox::default();
-        let (tx, rx) = sync_channel(1);
-        let send = |method: &str| {
-            inbox.dispatch(
-                &tx,
-                &json!({
-                    "epoch":"page","id":2,"method":method,
-                    "params":{"id":"10000000-0000-4000-8000-000000000001"}
-                })
-                .to_string(),
-            )
-        };
-        assert!(send("ai.generate").is_none());
-        let flag = rx.recv().unwrap().stop.unwrap();
-        assert!(!flag.swap(true, Ordering::AcqRel));
-        let reply = send("ai.stop").unwrap();
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&reply).unwrap()["value"]["settled"],
-            true
-        );
-    }
-
-    #[test]
-    fn stop_reaches_only_the_selected_generation_even_when_full() {
-        let stops = Inbox::default();
-        let (tx, rx) = sync_channel(1);
-        let command = |epoch: &str, method: &str| {
-            json!({
-                "epoch":epoch,"id":7,"method":method,
-                "params":{"id":"10000000-0000-4000-8000-000000000001"}
-            })
-            .to_string()
-        };
-        assert!(stops.dispatch(&tx, &command("a", "ai.generate")).is_none());
-        let active = rx.recv().unwrap().stop.unwrap();
-        assert!(stops.dispatch(&tx, &command("b", "ai.generate")).is_none());
-        for epoch in ["b", "a"] {
-            let reply = stops.dispatch(&tx, &command(epoch, "ai.stop")).unwrap();
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(&reply).unwrap(),
-                json!({"epoch":epoch,"id":7,"value":null})
-            );
-            assert_eq!(active.load(Ordering::Acquire), epoch == "a");
-        }
-        assert!(rx.recv().unwrap().stop.unwrap().load(Ordering::Acquire));
     }
 }

@@ -128,15 +128,20 @@ export function isolate(ctx,{manifest,scripts,style,layout:markup}){
   const layout=manifest.layout===true
   const frame=document.createElement('iframe')
   frame.hidden=true
+  frame.inert=true
   frame.setAttribute('sandbox',layout?'allow-scripts allow-forms':'allow-scripts')
   frame.title=ctx.id
   const {port1:port,port2}=new MessageChannel()
-  const send=data=>{if(!ctx.signal.aborted)port.postMessage(data)}
+  const send=data=>{if(!ctx.signal.aborted&&(ctx.available()||data.reply||data.failure))port.postMessage(data)}
+  ctx.onAvailability(suspended=>port.postMessage({suspended}))
   const draw=renderer(ctx,send,layout?null:style)
   const subs=new Map(),pending=new Map()
-  let serial=0,started=false
+  let serial=0,started=false,lifecycleCallback
+  const cleanupHooks=new Set(['prepareDisable','flush','saved','guardExit','stop','failure'])
   const invoke=(callback,...args)=>send({callback,args})
   const ask=(callback,...args)=>new Promise((resolve,reject)=>{
+    if(!ctx.available()&&(callback!==lifecycleCallback||!cleanupHooks.has(args[0])))
+      return reject(Error('工作区已失效'))
     const reply=++serial
     const timer=setTimeout(()=>{pending.delete(reply);reject(Error('插件回调超时'))},30000)
     pending.set(reply,(value,error)=>{clearTimeout(timer);if(error)reject(Error(error));else resolve(value)})
@@ -230,6 +235,7 @@ export function isolate(ctx,{manifest,scripts,style,layout:markup}){
     },
     hooks(names,cb){
       if(!activate)throw Error('请声明工作区布局')
+      lifecycleCallback=cb
       const api={}
       for(const key of names){
         if(!lifecycle.has(key))continue
@@ -303,15 +309,18 @@ export function isolate(ctx,{manifest,scripts,style,layout:markup}){
       if([...s.active,...s.recent,...s.failures].some(t=>t.id===id))return navigator.clipboard.writeText(id)
     },
     notify:message=>ctx.notify(String(message)),
-    discover:async(id,v)=>!!await ctx.services.discover(id,v),
-    async call(id,v,op,data,timeout,token){
+    async discover(id,v){
+      const service=await ctx.services.discover(id,v)
+      return service&&{operations:service.operations,provider:service.provider}
+    },
+    async call(id,v,op,data,timeout,token,provider){
       const stop=new AbortController()
       requests.set(token,stop)
-      try{return await ctx.services.call(id,v,op,data,{timeout,signal:stop.signal})}
+      try{return await ctx.services.call(id,v,op,data,{timeout,signal:stop.signal},provider)}
       finally{requests.delete(token)}
     },
     cancel(token){requests.get(token)?.abort()},
-    subscribe(id,v,topic,cb){subs.set(cb,ctx.services.subscribe(id,v,topic,data=>invoke(cb,data)))},
+    subscribe(id,v,topic,provider,cb){subs.set(cb,ctx.services.subscribe(id,v,topic,data=>invoke(cb,data),provider))},
     local(id,v,key,args){
       const api=ctx.services.get(id,v)
       if(!api||!Object.hasOwn(api,key))throw Error('服务不可用')
@@ -336,13 +345,18 @@ export function isolate(ctx,{manifest,scripts,style,layout:markup}){
     port.onmessage=async({data:m})=>{
       if(ctx.signal.aborted)return
       try{
-        if(m.ready){started=true;resolve();return}
+        if(m.reply){pending.get(m.reply)?.(m.result,m.failure);pending.delete(m.reply);return}
+        if(!ctx.available()){
+          if(m.id)send({id:m.id,failure:'工作区已失效，仅可在本地恢复草稿。',code:'notDispatched'})
+          return
+        }
+        if(m.ready){started=true;frame.inert=false;resolve();return}
         if(m.error)throw Error(String(m.error))
         if(m.views&&!layout){draw(m.views,m.focus);return}
-        if(m.reply){pending.get(m.reply)?.(m.result,m.failure);pending.delete(m.reply);return}
         if(!Object.hasOwn(methods,m.method)||!Array.isArray(m.args))throw Error('未知插件调用')
         const value=await methods[m.method](...m.args)
-        send({id:m.id,value})
+        if(ctx.available())send({id:m.id,value})
+        else send({id:m.id,failure:'工作区失效，无法交付回执。',code:m.method==='call'?'writeUnknown':'cancelled'})
       }catch(e){
         const failure=String(e.detail||e.message)
         if(m.id)send({id:m.id,failure,code:e.code})
@@ -351,7 +365,7 @@ export function isolate(ctx,{manifest,scripts,style,layout:markup}){
       }
     }
     ctx.onDispose(()=>{
-      for(const finish of pending.values())finish()
+      for(const finish of pending.values())finish(undefined,'插件已停用')
       pending.clear()
       port.postMessage({dispose:true})
       port.close()
@@ -360,6 +374,7 @@ export function isolate(ctx,{manifest,scripts,style,layout:markup}){
     })
     frame.onload=()=>{
       frame.onload=null
+      if(ctx.signal.aborted)return
       frame.contentWindow.postMessage({navigation:!!ctx.navigation,name:ctx.id,manifest,scripts,style,layout:markup,registered,catalog,initial,stores,presentation:presentation(initial),available:available(),sources:ctx.tasks?.sources?.()},'*',[port2])
     }
     frame.src=layout?'/sdk/workspace.html':'/sdk/isolated.html'

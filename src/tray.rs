@@ -72,10 +72,34 @@ pub struct Tray {
     _icon: Owned<HICON>,
 }
 
+fn unavailable(stage: &str) {
+    let os_code = std::io::Error::last_os_error().raw_os_error();
+    crate::journal::record(
+        "app",
+        "warn",
+        "",
+        "系统托盘不可用，关闭按钮将退出工作台",
+        serde_json::json!({"stage":stage,"osCode":os_code}),
+    );
+}
+
 impl Tray {
     pub fn install(window: &Window, proxy: EventLoopProxy<Event>) -> Option<Self> {
+        // Never publish a test notification to the user's Explorer. The full
+        // tray integration test uses an independent Windows Sandbox session.
+        #[cfg(feature = "distribution-test")]
+        if std::env::var_os("RMT_ARCHITECTURE_DESKTOP").is_some() {
+            crate::journal::record(
+                "app",
+                "info",
+                "",
+                "独立测试桌面系统托盘不可用，关闭按钮将退出工作台",
+                serde_json::json!({"stage":"isolatedDesktop"}),
+            );
+            return None;
+        }
         let hwnd = HWND(window.hwnd() as _);
-        let icon = rabbit().ok()?;
+        let icon = rabbit().inspect_err(|_| unavailable("CreateIcon")).ok()?;
         let data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -84,9 +108,6 @@ impl Tray {
             uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP,
             hIcon: *icon,
             szTip: wide(&Status::default().title()),
-            Anonymous: NOTIFYICONDATAW_0 {
-                uVersion: NOTIFYICON_VERSION_4,
-            },
             ..Default::default()
         };
         EVENTS.set(proxy).ok()?;
@@ -95,6 +116,7 @@ impl Tray {
         if taskbar_created == 0
             || !unsafe { SetWindowSubclass(hwnd, Some(callback), taskbar_created, 0) }.as_bool()
         {
+            unavailable("SetWindowSubclass");
             return None;
         }
         let tray = Self {
@@ -103,7 +125,7 @@ impl Tray {
             taskbar_created,
             _icon: icon,
         };
-        tray.ensure_visible().then_some(tray)
+        tray.add().then_some(tray)
     }
 
     pub fn update(&mut self, status: Status, background: bool) {
@@ -129,14 +151,26 @@ impl Tray {
         }
     }
 
+    fn add(&self) -> bool {
+        unsafe {
+            if !Shell_NotifyIconW(NIM_ADD, &self.data).as_bool() {
+                unavailable("NIM_ADD");
+                return false;
+            }
+            let mut version = self.data;
+            version.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            if !Shell_NotifyIconW(NIM_SETVERSION, &version).as_bool() {
+                unavailable("NIM_SETVERSION");
+                return false;
+            }
+            true
+        }
+    }
+
     // Also called before hiding. Explorer may have been restarted since
     // registration, and an unreachable background window is worse than no tray.
     pub fn ensure_visible(&self) -> bool {
-        unsafe {
-            (Shell_NotifyIconW(NIM_MODIFY, &self.data).as_bool()
-                || Shell_NotifyIconW(NIM_ADD, &self.data).as_bool())
-                && Shell_NotifyIconW(NIM_SETVERSION, &self.data).as_bool()
-        }
+        (unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.data).as_bool() }) || self.add()
     }
 }
 

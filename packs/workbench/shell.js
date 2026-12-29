@@ -17,7 +17,6 @@ mountWindow(find('header'),()=>notify('窗口操作失败，请重试。'))
 const commands=createCommands(), workspaces=new Map()
 const all=()=>[...workspaces.values()]
 const sidebar=role('sidebar-toggle')
-let closing=false
 function uuid(){
   const bytes=crypto.getRandomValues(new Uint8Array(16))
   bytes[6]=(bytes[6]&15)|64
@@ -68,65 +67,25 @@ document.addEventListener('click',e=>{
 })
 runtimeEvents.addEventListener('tasks.error',e=>notify(detail(e.detail)))
 runtimeEvents.addEventListener('catalog',e=>{initTools(e.detail)})
-const plugins=initPlugins(taskService,notify,uuid,{...workspaceDeck(),commands,workspaces,journal,collapse,refreshLayout,isClosing:()=>closing})
+const plugins=initPlugins(taskService,notify,uuid,{...workspaceDeck(),commands,workspaces,journal,collapse,refreshLayout,isClosing:()=>plugins.lifecycle.closing})
 initUpdates({pluginsRuntime:plugins,review,notify,
   checkTools:(owner,name)=>workspaces.get(owner)?.checkTools?.(name),
-  async restart(ticket){
-    if(closing)throw new Error('正在退出工作台。')
-    document.activeElement?.blur()
-    document.body.inert=true
-    try{
-      for(const w of all())await w.prepareDisable?.()
-      if((await Promise.all(all().map(w=>w.saved?.()))).includes(false))throw new Error('仍有未保存的修改，请保存后再升级。')
-      await request('updates.restart',{ticket,confirmed:true})
-    }finally{document.body.inert=false}
+  restart:plugins.restart
+})
+
+window.rmtClose=window.rmtRequestClose=()=>plugins.close({
+  stopViews:()=>views.stop(),
+  unsaved(failure){
+    find('dialog[open]')?.close()
+    confirmAction({title:failure||'部分内容未能保存',
+      description:failure?'可以取消并重试删除。仍然退出会丢失未保存的修改。':'退出会丢失未保存的修改。可以取消并检查本地存储空间。',
+      label:'仍然退出',action:'exit',accept:exit})
   }
 })
 
-window.rmtClose=window.rmtRequestClose=async()=>{
-  if(closing)return
-  if((await Promise.all(all().map(w=>w.guardExit?.()))).some(Boolean)){
-    window.rmtPost('close:prompt')
-    return
-  }
-  document.activeElement?.blur()
-  closing=true
-  window.rmtPost('close:pending')
-  const dialogs=[...document.querySelectorAll('dialog[open]')].filter(el=>!el.inert)
-  function freeze(value){
-    document.body.inert=value
-    for(const dialog of dialogs)dialog.inert=value
-  }
-  freeze(true)
-  let exiting=false
-  try{
-    views.stop()
-    for(const w of all())if(await w.stop?.()===false)return
-    const saved=await Promise.all(all().map(w=>w.flush?.()))
-    if(!saved.includes(false)&&!(await Promise.all(all().map(w=>w.saved?.()))).includes(false)){
-      exit()
-      exiting=true
-      return
-    }
-  }catch(error){notify(detail(error))}
-  finally{
-    if(!exiting){
-      closing=false
-      for(const w of all())w.resume?.()
-      freeze(false)
-      window.rmtPost('close:prompt')
-    }
-  }
-  find('dialog[open]')?.close()
-  const failure=(await Promise.all(all().map(w=>w.failure?.()))).find(Boolean)
-  confirmAction({title:failure||'部分内容未能保存',
-    description:failure?'可以取消并重试删除。仍然退出会丢失未保存的修改。':'退出会丢失未保存的修改。可以取消并检查本地存储空间。',
-    label:'仍然退出',action:'exit',accept:exit})
-}
-
 collapse(window.innerWidth<800)
 async function boot(){
-  const info=await request('updates.handshake',{api:3,requires:['tools.catalog','sdk.workbench.v1','tools.sourcePolicy','tasks.v1','sdk.workspace.v3']})
+  const info=await request('updates.handshake',{api:3,requires:['tools.catalog','sdk.workbench.v1','tools.sourcePolicy','tasks.v1','sdk.workspace.v3','sdk.lifecycle.v1']})
   if(info?.warning)notify(info.warning)
   const load=request('tools.catalog').then(data=>{publishCatalog(data);return plugins.ready()})
   await Promise.all([load,taskService.refresh()])

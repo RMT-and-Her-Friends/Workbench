@@ -126,7 +126,7 @@ impl Worker {
 }
 
 impl Engine {
-    pub fn run_in_worker(
+    pub(crate) fn run_in_worker(
         self,
         debug: Option<&Debugger>,
         control: &RunControl,
