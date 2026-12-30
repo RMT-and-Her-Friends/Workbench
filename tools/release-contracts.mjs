@@ -55,6 +55,7 @@ function serviceSurface(spec){
     methods:sortedMap(contract.operations,operation),events:sortedMap(contract.events,shape),lifecycle,
     permissions:{service:set(spec.permissions),environment:set(spec.environment),
       ...(spec.inputs?{inputs:set(spec.inputs)}:{}),
+      ...(spec.links?{links:sortedMap(spec.links,ref=>({...ref,permissions:set(ref.permissions),operations:set(ref.operations)}))}:{}),
       authorization:set(contract.requires),toolSets:toolGrants(contract.toolSets),shortcuts:!!contract.shortcuts},
     ...(contract.contractId?{registrationDigest:contractDigest(contract)}:{})
   }
@@ -178,6 +179,11 @@ function consumers(name,old,graph){
     for(const command of old?.commands??[])if(contract.calls.includes(command))links.push(command)
     for(const [id,part] of Object.entries(contract.channels??{'':contract})){
       const prefix=id?id+' · ':''
+      for(const [target,link] of Object.entries(part.permissions.links??{})){
+        const offered=(old?.channels?.[target]??old)?.lifecycle
+        if(old?.runtimeProvides?.[target]===link.version&&offered?.publisher===link.publisher&&offered.contractId===link.contractId)
+          links.push(prefix+'服务依赖 '+target+' v'+link.version+' · '+link.operations.join('/'))
+      }
       for(const [alias,tools] of Object.entries(part.lifecycle.startup?.requiredTools??{}))
         if(tools.some(tool=>tool.plugin===name))links.push(prefix+'启动工具 '+alias)
       for(const [alias,set] of Object.entries(part.permissions.toolSets))

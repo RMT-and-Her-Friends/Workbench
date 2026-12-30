@@ -1,6 +1,7 @@
 //! Each logical connection has one provider. The host never waits for a cold start or
 //! writes to a pipe. A call becomes "sent" only when the pipe writer takes
 //! ownership, so cancellation during startup can discard it without replay.
+pub(super) mod clients;
 mod impact;
 mod transport;
 use super::*;
@@ -17,9 +18,6 @@ pub(super) struct Page {
     pub epoch: String,
     pub id: u64,
     pub operation: String,
-    pub write: bool,
-    pub receipt: Option<String>,
-    pub checking: bool,
     pub caller: Activation,
     pub initialize: Option<Arc<startup::Attempt>>,
 }
@@ -35,12 +33,21 @@ impl Page {
 }
 pub(super) enum Destination {
     Page(Page),
+    Peer(Box<clients::Peer>),
     Internal(mpsc::Sender<Value>),
     Background(Arc<startup::Attempt>, crate::plugins::AdmissionWindow),
 }
 impl Destination {
+    fn operation(&self) -> Option<&str> {
+        match self {
+            Self::Page(p) => Some(&p.operation),
+            Self::Peer(p) => Some(&p.operation),
+            _ => None,
+        }
+    }
     fn complete(self, output: &Output, mut message: Value) {
         match self {
+            Self::Peer(peer) => peer.complete(message),
             Self::Page(page) => {
                 if page.cancel.cancelled() {
                     return;
@@ -96,7 +103,38 @@ fn service_reply(mut message: Value) -> Option<Value> {
     Some(message)
 }
 
+// The pipe writer and the receipt ledger must see the same declaration
+// regardless of whether the request arrived from a page or another service.
+enum Effect {
+    Plain,
+    Write(Option<String>),
+    Status(String),
+}
+impl Effect {
+    fn capture(dest: &Destination, provider: &Provider, params: &Value) -> Self {
+        let Some(op) = dest.operation() else {
+            return Self::Plain;
+        };
+        let rule = &provider.contract["operations"][op];
+        let id = || {
+            params["operationId"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 128)
+                .map(str::to_owned)
+        };
+        if rule["write"] == true {
+            Self::Write(id())
+        } else if rule["receipt"] == "status" {
+            id().map_or(Self::Plain, Self::Status)
+        } else {
+            Self::Plain
+        }
+    }
+}
+
 struct Flight {
+    effect: Effect,
+    children: clients::Children,
     dest: Destination,
     until: Instant,
     sent: bool,
@@ -116,6 +154,7 @@ impl Flight {
         };
         let allowed = || match &self.dest {
             Destination::Page(page) => activation.accept(&page.generation, commit),
+            Destination::Peer(peer) => peer.accept(activation, commit),
             Destination::Background(_, window) => activation.accept(window, commit),
             Destination::Internal(_) => {
                 // Lifecycle and health probes stay on the original connection.
@@ -133,16 +172,13 @@ impl Flight {
 
     fn uncertain(&self, monitor: &health::Monitor) {
         if self.sent
-            && let Destination::Page(page) = &self.dest
-            && page.write
+            && let Effect::Write(id) = &self.effect
         {
-            monitor.uncertain(page.receipt.clone());
+            monitor.uncertain(id.clone());
         }
     }
     fn settle(&self, monitor: &health::Monitor, message: &Value) {
-        if let Destination::Page(page) = &self.dest
-            && page.checking
-            && let Some(id) = page.receipt.as_deref()
+        if let Effect::Status(id) = &self.effect
             && matches!(
                 message["value"]["state"].as_str(),
                 Some("committed" | "failed")
@@ -155,12 +191,16 @@ impl Flight {
         }
     }
     fn cancelled(&self) -> bool {
-        matches!(&self.dest,Destination::Page(page) if page.cancel.cancelled())
+        match &self.dest {
+            Destination::Page(p) => p.cancel.cancelled(),
+            Destination::Peer(p) => p.cancelled(),
+            _ => false,
+        }
     }
     fn error(&self, code: &str, detail: &str) -> Value {
         let code = if !self.sent {
             "notDispatched"
-        } else if matches!(&self.dest,Destination::Page(p) if p.write) {
+        } else if matches!(&self.effect, Effect::Write(_)) {
             "writeUnknown"
         } else {
             code
@@ -223,6 +263,7 @@ impl Phase {
 }
 
 struct Connection {
+    client: Option<clients::Port>,
     monitor: Arc<health::Monitor>,
     provider: Provider,
     tx: control::Mailbox,
@@ -333,11 +374,15 @@ impl Connection {
                     self.monitor.timeout(match flight.dest {
                         Destination::Internal(_) => "control",
                         Destination::Background(..) => "initialization",
-                        Destination::Page(_) => "response",
+                        Destination::Page(_) | Destination::Peer(_) => "response",
                     });
                 }
             }
-            flight.fail(self, "hostTimeout", "服务调用超时");
+            if flight.cancelled() {
+                flight.fail(self, "cancelled", "原调用已取消。");
+            } else {
+                flight.fail(self, "hostTimeout", "服务调用超时");
+            }
         }
         wait
     }
@@ -405,15 +450,23 @@ impl Connection {
                 return false;
             };
             if flight.cancelled() {
-                pending.remove(&id);
+                let flight = pending.remove(&id).unwrap();
+                drop(pending);
+                flight.fail(self, "cancelled", "调用方已取消等待。");
                 return false;
             }
-            if self.monitor.frozen() && matches!(flight.dest, Destination::Page(_)) {
+            if self.monitor.frozen() && flight.dest.operation().is_some() {
                 let flight = pending.remove(&id).unwrap();
                 drop(pending);
                 flight.fail(self, "notDispatched", "服务持续无响应，已暂停新请求。");
                 return false;
             }
+            let issue = issue.or_else(|| match &flight.dest {
+                Destination::Peer(peer) if !peer.current(&catalog, self) => {
+                    Some("服务调用链已发生变化。".into())
+                }
+                _ => None,
+            });
             if issue.is_some() || flight.until <= Instant::now() {
                 let flight = pending.remove(&id).unwrap();
                 drop(pending);
@@ -495,7 +548,13 @@ impl Connection {
             })
             .is_ok()
     }
-    fn receive(&self, v: Value, broker: &mut Option<broker::Broker>, review: bool) -> bool {
+    fn receive(
+        self: &Arc<Self>,
+        v: Value,
+        broker: &mut Option<broker::Broker>,
+        review: bool,
+        bytes: usize,
+    ) -> bool {
         let p = &self.provider;
         let catalog = self.directory.snapshot();
         if !self.phase.live() || !catalog.runtime_enabled(p) {
@@ -537,6 +596,15 @@ impl Connection {
                 }
                 return true;
             };
+            if v["op"] == "service" {
+                return self.service(v, bytes);
+            }
+            if v["op"] == "cancel"
+                && let Some(rpc) = v["rpc"].as_u64()
+                && self.client.as_ref().is_some_and(|port| port.cancel(rpc))
+            {
+                return true;
+            }
             if v["op"] == "task" {
                 if let Some(data) = p.task(v) {
                     self.report(Some(data));
@@ -575,6 +643,12 @@ impl Connection {
                 );
                 return true;
             }
+            if let Destination::Peer(peer) = &flight.dest
+                && !peer.current(&catalog, self)
+            {
+                flight.fail(self, "callerChanged", "原调用链已变化，请核对先前操作。");
+                return true;
+            }
             let accepted = v["acceptedHandover"]
                 .as_str()
                 .filter(|s| s.len() <= 256)
@@ -595,16 +669,16 @@ impl Connection {
                     }
                 }
             }
-            if let Destination::Page(page) = &flight.dest
+            if let Some(operation) = flight.dest.operation()
                 && p.contract["contractId"].is_string()
                 && let Some(value) = msg.get("value")
                 && let Err(reason) = rmt_service_contract::check(
-                    &p.contract["operations"][&page.operation]["result"],
+                    &p.contract["operations"][operation]["result"],
                     value,
                 )
             {
                 self.monitor.failed("invalidResult");
-                let detail = format!("{}.{} 返回结果不符合契约，{reason}。", p.id, page.operation);
+                let detail = format!("{}.{operation} 返回结果不符合契约，{reason}。", p.id);
                 flight.fail(self, "serviceProtocol", &detail);
                 return true;
             }
@@ -629,7 +703,7 @@ impl Connection {
             };
             self.monitor.responded();
             flight.settle(&self.monitor, &msg);
-            if review && !handover {
+            if review && !handover && matches!(flight.dest, Destination::Page(_)) {
                 self.output.review(p, &msg["value"]);
             }
             flight.dest.complete(&self.output, msg);
@@ -773,8 +847,18 @@ impl Worker {
                 return Ok(());
             }
         }
+        let effect = Effect::capture(&dest, &c.provider, &params);
         let mut msg =
             json!({"epoch":"runtime","id":id,"method":method,"params":params,"owner":owner});
+        if let Destination::Peer(peer) = &dest {
+            peer.attach(&c.wake);
+            if peer.cancelled() || c.monitor.frozen() {
+                return Err("原服务请求已取消或目标未响应。".into());
+            }
+        }
+        if c.client.is_some() && dest.operation().is_some() {
+            msg["serviceClient"] = json!(true);
+        }
         if let Destination::Page(page) = &dest
             && let Some(lease) = &page.delegation
         {
@@ -806,6 +890,8 @@ impl Worker {
         pending.insert(
             id,
             Flight {
+                effect,
+                children: Default::default(),
                 dest,
                 until,
                 sent: false,
@@ -982,6 +1068,12 @@ mod tests {
     }
     fn page_flight(provider: &Activation, write: bool, sent: bool) -> Flight {
         Flight {
+            effect: if write {
+                Effect::Write(None)
+            } else {
+                Effect::Plain
+            },
+            children: Default::default(),
             dest: Destination::Page(Page {
                 delegation: None,
                 skills: None,
@@ -991,9 +1083,6 @@ mod tests {
                 epoch: "test".into(),
                 id: 1,
                 operation: "save".into(),
-                write,
-                receipt: None,
-                checking: false,
                 caller: Activation::sample("consumer", "a"),
                 initialize: None,
             }),

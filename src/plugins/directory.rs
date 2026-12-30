@@ -322,6 +322,42 @@ impl Publication {
         })?;
         self.provider(plugin)
     }
+    fn client_plugin(&self, source: &Provider) -> Option<&Plugin> {
+        if !self.active(&source.activation) {
+            return None;
+        }
+        let (p, entry) = self.runtime_plugin(&source.id, |p, entry| {
+            p.name == source.activation.name
+                && p.stamp == source.activation.stamp
+                && entry.version == source.version
+        })?;
+        entry.policy.get("links").map(|_| p)
+    }
+
+    pub(crate) fn service_client(&self, source: &Provider) -> bool {
+        self.client_plugin(source).is_some()
+    }
+
+    pub(crate) fn linked(&self, source: &Provider, service: &str) -> Option<Provider> {
+        let plugin = self.client_plugin(source)?;
+        let choice = plugin.linked_installation(&source.id, service)?;
+        let target = self.installed_service(service, &choice.stamp)?;
+        plugin.link_access(&source.id, &target, None)?;
+        Some(target)
+    }
+
+    pub(crate) fn linked_operations(
+        &self,
+        source: &Provider,
+        target: &Provider,
+        registration: Option<&rmt_service_contract::Registration>,
+    ) -> Option<Vec<String>> {
+        if !self.runtime_enabled(target) {
+            return None;
+        }
+        self.client_plugin(source)?
+            .link_access(&source.id, target, registration)
+    }
 
     pub(crate) fn service_for(&self, params: &Value, id: &str) -> Option<Provider> {
         self.serving(self.caller(params)?, id)

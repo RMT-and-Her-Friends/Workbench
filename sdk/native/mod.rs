@@ -23,6 +23,7 @@ pub fn caller_scope(frame: &Value) -> Option<&str> {
 }
 pub mod host;
 pub mod mcp;
+pub mod services;
 pub mod shortcuts;
 pub mod skills;
 pub mod tasks;

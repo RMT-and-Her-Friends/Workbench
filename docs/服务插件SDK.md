@@ -123,6 +123,38 @@ await serveChannels({
 - 本版 JavaScript SDK 提供 `serveChannels`。Rust SDK 的 `connect_registered` 仍管理一个进程级连接。原生多能力程序需自行实现上述帧的路由，不能多次调用单连接入口。
 - 具体的任务、事件、权限和故障验证见[双能力示例](../conformance/service-channels.mjs)与[同包多能力验收](同包多能力与共享进程验收.md)。
 
+## 服务调用其他服务
+
+使用 `services.clients.v1` 和 `services.bindings.v1`。在调用方的 `runtimeService` 下声明 `links`。共享进程把它放在对应的 `channels.<id>` 下。以下片段允许显示服务只读取选定仪表的读数。
+
+```json
+{
+  "links": {
+    "meter": {
+      "version": 1, "publisher": "sample.lab", "contractId": "meter",
+      "permissions": ["meter.read"], "operations": ["read"]
+    }
+  }
+}
+```
+
+先安装、启用目标。在插件管理中打开仍停用的调用方，选择服务提供方。确认时核对调用通道、双方安装、契约、方法及权限，再启用调用方。页面、同包另一服务和同名其他实现的选择相互独立。唯一候选也需选择。缺少选择或目标停用时，发现可以返回空；原实现失效不会改投。
+
+```js
+ctx.register('report', async (params, request) => {
+  const meter = await request.services.discover('meter', 1)
+  if (!meter) return {available: false}
+  return {available: true, reading: await meter.call('read', {})}
+})
+```
+
+Rust 服务先在原始请求帧上使用 `rmt_service_sdk::services::Services::from_frame(&frame)`，取得句柄后在工作线程中调用 `services.discover("meter", 1, &stop)`，再用 `meter.call("read", json!({}), &stop)`。接收线程必须继续处理回执和取消。两套 SDK 都只在当前请求内有效。保留服务选择请使用平台的绑定，不能把上次调用的句柄带到下一次。
+
+- 目标须有发布者和可协商的契约。每项所列方法都要注册、有权调用并声明参数及结果结构。依赖视为可选，所列方法是使用该项依赖的完整条件。需要宿主确认、文件选择、任务交互、委托、技能或初始化的操作不能通过普通服务调用替代。调用方不能借用上游的工具、任务、页面身份或其他授权。
+- 仅在活动的页面请求或它产生的下级调用中开放。最多向下 6 跳，同一安装不能递归进入。各通道至多有 16 个未完成的服务请求。单个请求帧最大 16 MiB，待处理请求帧合计最大 64 MiB。发现不超过 10 秒。下游期限不晚于原请求，取消和连接退出会沿原调用链传递。超时不表示下游没有产生效果。
+- 发现返回原安装和连接的标识以及方法集合。宿主在派发时重查授权和激活实例，回传前核对调用链与结果结构。写入丢失回执按 `writeUnknown` 处理，只有 `notDispatched` 证明没有派发到该服务。下游服务发生的错误不改变上游 RPC 自身的派发事实。
+- 线协议中宿主仅在允许的原调用外层附 `serviceClient: true`。服务发送 `{"op":"service","rpc":7,"request":2,"service":"meter","version":1}`，其中 `request` 为本通道原调用号。实际调用另附返回的 `instance`、`operation` 和 `params`。结果装在 `result.value`，错误在 `result.error`。取消仍以本通道的 `rpc` 为准。完整示例见[独立测量实现和三级调用](../src/host/headless/providers/clients.rs)。
+
 ## 按调用方发现能力
 
 依赖下列方法清单的界面应在 `requires.capabilities` 中声明 `services.operations.v1`。必需服务写入 `frontend.requiresServices`，可选服务写入 `frontend.uses`。两者都要单独声明 `frontend.servicePermissions`。缺少必需服务时先等待，缺少可选服务时保留工作区并禁用相关操作。

@@ -289,6 +289,10 @@ fn grant_summary(runtime: &Value) -> String {
         .map(crate::tool_grants::ToolGrant::review)
         .unwrap_or_default();
     for (enabled, text) in [
+        (
+            runtime.get("links").is_some(),
+            "在原请求内调用单独绑定的服务",
+        ),
         (runtime["background"] == true, "后台启动"),
         (runtime["taskSource"].is_string(), "上报和控制自身任务"),
         (c["shortcuts"] == true, "全局快捷键"),

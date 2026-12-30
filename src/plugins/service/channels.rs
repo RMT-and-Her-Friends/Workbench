@@ -99,8 +99,12 @@ pub(super) fn validate_policy(runtime: &Value) -> Result<(), String> {
         let spec = entry.policy;
         let contract = entry.contract();
         if !spec.as_object().is_some_and(|s| {
-            s.keys()
-                .all(|key| matches!(key.as_str(), "contract" | "taskSource" | "permissions"))
+            s.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "contract" | "taskSource" | "permissions" | "links"
+                )
+            })
         }) || spec.get("taskSource").is_some_and(|v| !identifier(v))
             || contract.get("publisher").is_none()
         {

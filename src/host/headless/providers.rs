@@ -2,6 +2,7 @@
 //! client or process must not make it the implicit owner of the other.
 use super::*;
 mod channels;
+mod clients;
 mod skills;
 
 fn home() -> Home {

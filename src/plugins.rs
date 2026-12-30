@@ -201,7 +201,7 @@ pub struct Plugin {
     pub stamp: String,
     pub(crate) frontend: Option<Value>,
     pub(crate) runtime: Option<Value>,
-    selections: service::selection::Choices,
+    selections: service::selection::Bindings,
     warnings: Vec<String>,
 }
 
@@ -712,7 +712,7 @@ impl Plugin {
         }
         json!({"name":self.name,"displayName":self.display_name,"version":self.version,"frontend":self.frontend.is_some(),"runtimeService":self.runtime,
             "activation":self.frontend.as_ref().filter(|_| self.enabled).map(frontend::activation),
-            "serviceBindings":self.enabled.then_some(&self.selections),
+            "serviceBindings":self.enabled.then_some(&self.selections.page),
             "editors":self.enabled.then_some(&self.editors),"views":self.enabled.then_some(&self.views),
             "compatible":self.assessment.problem.is_none(),"requires":self.requires,
             "platform":self.assessment.view(),"runtime":self.assessment.node.as_ref().map(Node::view),

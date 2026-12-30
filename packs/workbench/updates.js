@@ -365,6 +365,7 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
     return run(async()=>{
       const selection={consumer:client.name,stamp:client.stamp,service:need.service,
         previous:need.selected,provider:provider&&{plugin:provider.plugin,stamp:provider.stamp}}
+      if(need.channel)selection.channel=need.channel
       publishCatalog(await request('services.bind',selection))
       await pluginsRuntime.ready()
       await load()
@@ -447,18 +448,22 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       const line=selected?'已选 '+selected.plugin+' · '+selected.stamp.slice(0,12)+
         (available?'':'（原安装不可用，未改用其他提供方）'):'尚未选择'
       const clear=selected&&!client.enabled?action('unbind','解除选择',()=>selectProvider(client,need,null)):null
-      const header=h('div','update-row',h('div','',h('strong','',service+' v'+version+' · '+(required?'必需':'可选')),
-        h('small','',publisher+' / '+contractId),h('small',available?'':'update-warning',line)),clear)
+      const title=need.channel?'服务 '+need.channel+' 使用 '+service:service
+      const scope=need.channel?h('small','','允许 '+need.operations.join('、')+'　权限 '+need.permissions.join('、')):null
+      const header=h('div','update-row',h('div','',h('strong','',title+' v'+version+' · '+(required?'必需':'可选')),
+        h('small','',publisher+' / '+contractId),scope,h('small',available?'':'update-warning',line)),clear)
       header.dataset.service=service
+      if(need.channel)header.dataset.channel=need.channel
       list.append(header)
       if(!choices.length)list.append(paragraph('没有可选择的实现。请先启用提供相应契约且满足方法权限的插件。'))
       for(const p of choices){
         const choose=action('bind',current(p)?'已选择':'选择',()=>selectProvider(client,need,p))
         choose.disabled=client.enabled||current(p)
-        choose.ariaLabel=(current(p)?'已选择 ':'为 '+service+' 选择 ')+p.plugin
+        choose.ariaLabel=(current(p)?'已选择 ':'为 '+title+' 选择 ')+p.plugin
         const row=h('div','update-row',h('div','',h('bdi','',p.plugin+' · '+p.version),
           h('small','',p.stamp)),choose)
         row.dataset.service=service
+        if(need.channel)row.dataset.channel=need.channel
         row.dataset.candidate=p.plugin
         list.append(row)
       }

@@ -355,3 +355,23 @@ test('task origin and continuation restrictions participate in contract and serv
     assert.ok(difference(initial,changed).breaks.includes('service'))
   }
 })
+
+test('service clients report changes and affected peers by channel, publisher, contract and version',()=>{
+  const clock=service()
+  clock.runtimeService.contract.publisher='time.lab'
+  const channel=publisher=>({contract:{publisher:'display.lab',contractId:'view',requires:['display.read'],operations:{draw:{}}},
+    links:{clock:{publisher,contractId:'clock/v1',version:1,operations:['stop','read'],permissions:['time.read']}}})
+  const dashboard={runtimeService:{api:1,provides:{left:1,right:1},channels:{left:channel('time.lab'),right:channel('other.lab')}}}
+  const before=publicContract(dashboard)
+  const methods=dashboard.runtimeService.channels.left.links.clock.operations
+  methods.reverse()
+  assert.deepEqual(before,publicContract(dashboard))
+  methods.push('resume')
+  assert.ok(difference(before,publicContract(dashboard)).reviews.some(m=>m.includes('left')&&m.includes('resume')))
+  const published={clock:{...sample('1.0.0','a'),contract:publicContract(clock)},dashboard:{...sample('1.0.0','b'),contract:before}}
+  const report=assessContracts(new Map([['clock',sample('1.0.1','c')]]),published,new Map([['clock',publicContract(clock)]]))
+  const entry=report.find(v=>v.name==='clock')
+  const affected=entry.consumers.find(v=>v.name==='dashboard')
+  assert.equal(affected.links.length,1)
+  assert.match(affected.links[0],/left.*clock v1.*read.*stop/)
+})

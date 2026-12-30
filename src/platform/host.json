@@ -43,6 +43,7 @@
       "services.storage.v1",
       "services.identity.v1",
       "services.callerScope.v1",
+      "services.clients.v1",
       "services.approvals.v1",
       "process.v1",
       "sdk.workbench.v1",

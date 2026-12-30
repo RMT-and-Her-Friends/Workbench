@@ -44,6 +44,11 @@ impl Supervisor {
             let (frames, rx) = mpsc::sync_channel(256);
             let tx = control::Mailbox::new(frames, writer.clone());
             let connection = Arc::new(Connection {
+                client: context
+                    .directory
+                    .snapshot()
+                    .service_client(&provider)
+                    .then(|| context.clients.port()),
                 controls: Arc::new(control::Controls::for_provider(tx.clone(), &provider)),
                 provider,
                 monitor,
@@ -281,7 +286,7 @@ impl Process {
             if !c.phase.live() {
                 continue;
             }
-            if !c.receive(frame, broker, *review) {
+            if !c.receive(frame, broker, *review, buf.len()) {
                 if c.provider.multiplexed && c.monitor.rejection().is_some() {
                     c.reject();
                     continue;

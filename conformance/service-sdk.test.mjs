@@ -923,3 +923,45 @@ test('obsolete, unauthorized or inconsistent storage handshakes never activate a
     assert.deepEqual(await next(),{refused:true})
   }
 })
+
+test('service discovery and invocation stay on the original request, retain evidence and forward no upstream state',{timeout:8000},async t=>{
+  const {send,next,request,close}=await start(t,ctx=>{
+    let current
+    ctx.register('read',async ({mode},context)=>{
+      if(!context.services)return 'unavailable'
+      try{
+        if(mode!=='stale')current=await context.services.discover('meter',1)
+        if(!current)return 'unbound'
+        if(!current.supports('read')||!Object.isFrozen(current.operations))throw Error('unexpected grant')
+        return await current.call(mode==='extra'?'save':'read',{size:2})
+      }catch(e){return {failure:e.code}}
+    })
+  })
+  request(1,'read',{serviceClient:true})
+  assert.deepEqual(await next(),{id:1,value:'unavailable'})
+  const startCall=(id,mode)=>send({id,method:'sample.read',serviceClient:true,
+    params:{mode,task:'forged'},callerScope:'f'.repeat(64),owner:'private'})
+  const discover=async id=>{
+    const req=await next()
+    assert.deepEqual(req,{op:'service',request:id,rpc:req.rpc,service:'meter',version:1})
+    return req.rpc
+  }
+  const binding={service:'meter',version:1,plugin:'north',stamp:'s',activation:'one',instance:'n',operations:['read']}
+  startCall(2,'read')
+  send({rpc:await discover(2),result:{value:null}})
+  assert.deepEqual(await next(),{id:2,value:'unbound'})
+  startCall(3,'extra')
+  send({rpc:await discover(3),result:{value:binding}})
+  assert.deepEqual(await next(),{id:3,value:{failure:'notDispatched'}})
+  startCall(4,'stale')
+  assert.deepEqual(await next(),{id:4,value:{failure:'notDispatched'}})
+  for(const [id,code] of [[5,'writeUnknown'],[6,'serviceProtocol'],[7,null]]){
+    startCall(id,'read')
+    send({rpc:await discover(id),result:{value:binding}})
+    const req=await next()
+    assert.deepEqual(req,{op:'service',rpc:req.rpc,request:id,service:'meter',version:1,instance:'n',operation:'read',params:{size:2}})
+    send({rpc:req.rpc,result:code?{error:{code}}:{value:0}})
+    assert.deepEqual(await next(),{id,value:code?{failure:code}:0})
+  }
+  await close()
+})

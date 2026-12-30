@@ -201,7 +201,7 @@ function compareSurface(before,after){
 
 // Compare package declarations once. For transitions to and from a shared
 // process compare the same service, even if the old snapshot predates channels.
-const servicePermissions=['service','environment','inputs','authorization','toolSets','shortcuts']
+const servicePermissions=['service','environment','inputs','links','authorization','toolSets','shortcuts']
 function packageSurface(doc){
   return {...without(doc,['methods','events','lifecycle']),
     permissions:without(doc.permissions??{},servicePermissions)}

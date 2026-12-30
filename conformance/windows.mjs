@@ -336,11 +336,20 @@ function reviewDecision(run,{kind,text}){
       if(text.includes('插件　meter-transfer\n'))return text.includes('提供服务　transfer v1 · example.lab / transfer')
       return text.includes('插件　meter-sender\n')
     }
+    if(kind==='enable'&&/插件　meter-(?:relay|gauge)\n/.test(text)){
+      run.reviews.push({kind,text})
+      if(text.includes('插件　meter-relay\n'))return text.includes('提供服务　display v1 · sample.lab / dashboard\n申请能力　在原请求内调用单独绑定的服务\n')
+      return text.includes('display.read')&&!text.includes('meter.read')
+    }
     if(kind==='binding'||kind==='enable'&&/插件　meter-(?:north|south|east|other|left|right|pair|assistant|client-(?:measure|export))\n/.test(text)){
       run.reviews.push({kind,text})
       if(kind==='enable')return true
       const deny=run.denyReview===kind
       if(deny)delete run.denyReview
+      if(/消费方　meter-gauge　[a-f0-9]{64}\n服务　display v1\n契约　sample.lab \/ dashboard\n/.test(text))
+        return !deny&&/新选择　meter-relay　[a-f0-9]{64}\n/.test(text)
+      if(/消费方　meter-relay　[a-f0-9]{64}\n服务通道　display\n权限　\["meter.read"\]\n方法　\["read"\]\n服务　meter v1\n契约　sample.lab \/ meter\n/.test(text))
+        return !deny&&/新选择　meter-south　[a-f0-9]{64}\n/.test(text)
       if(/消费方　meter-sender　[a-f0-9]{64}\n服务　transfer v1\n契约　example.lab \/ transfer\n/.test(text))
         return !deny&&/新选择　meter-transfer　[a-f0-9]{64}\n/.test(text)
       if(/消费方　meter-assistant　[a-f0-9]{64}\n服务　measure v1\n契约　sample.lab \/ measure\n/.test(text))

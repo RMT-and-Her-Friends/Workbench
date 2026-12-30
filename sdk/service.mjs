@@ -282,7 +282,7 @@ function broker(send){
     const {promise,resolve,reject}=Promise.withResolvers()
     const cancel=()=>send({op:'cancel',rpc})
     const timeout=setTimeout(()=>{
-      if(op==='invoke')cancel()
+      if(op==='invoke'||op==='service')cancel()
       reject(Error('平台调用超时，执行结果未知'))
     },1800000)
     pending.set(rpc,{resolve,reject,signal,beforeClick})
@@ -361,6 +361,31 @@ function broker(send){
   }
   const shortcut=(action,key)=>call('shortcuts',{action,key})
   return {receive,close,idle:()=>pending.size===0,
+    services(request,signal,live){
+      async function exchange(data,scope){
+        const active=scope?AbortSignal.any([scope,signal]):signal
+        active.throwIfAborted()
+        if(!live())throw Object.assign(Error('原服务调用已结束'),{code:'notDispatched'})
+        const reply=await call('service',{request,...data},{signal:active})
+        if(!reply||typeof reply!=='object')throw Error('服务调用未收到有效回执')
+        if(reply.error)throw Object.assign(Error(reply.error.detail||'服务调用失败'),{code:reply.error.code})
+        if(!Object.hasOwn(reply,'value'))throw Error('服务调用结果未知')
+        return reply.value
+      }
+      return Object.freeze({async discover(service,version,{signal}={}){
+        if(!identifier(service)||!Number.isSafeInteger(version)||version<1)throw TypeError('无效的服务或版本')
+        const ref=await exchange({service,version},signal)
+        if(ref===null)return undefined
+        if(ref.service!==service||ref.version!==version||!ref.instance||!Array.isArray(ref.operations))
+          throw Error('目标服务注册无效')
+        const operations=Object.freeze(ref.operations)
+        return Object.freeze({...ref,operations,supports:name=>operations.includes(name),
+          async call(operation,params={},{signal}={}){
+            if(!operations.includes(operation))throw Object.assign(Error('目标服务未开放该方法'),{code:'notDispatched'})
+            return exchange({service,version,instance:ref.instance,operation,params},signal)
+          }})
+      }})
+    },
     async delegate(request,token,signal){
       const result=await call('delegate',{request,token},{signal})
       if(result!==null)throw Error('工具委托确认无效。')
@@ -441,7 +466,7 @@ function endpoint(name,version,activate,write,channel){
     reservation=undefined
     controller.abort()
   }
-  async function dispatch({method,id,params,owner,delegation,taskOrigin,continuation,handover,skills,callerScope}){
+  async function dispatch({method,id,params,owner,delegation,taskOrigin,continuation,handover,skills,callerScope,serviceClient}){
     const controller=new AbortController()
     const {signal}=controller
     running.set(id,controller)
@@ -483,6 +508,7 @@ function endpoint(name,version,activate,write,channel){
         const fn=handlers.get(method.slice(name.length+1))
         if(!fn||!method.startsWith(name+'.'))throw Error('未知方法')
         const context={signal,owner,emit(topic,data){signal.throwIfAborted();emit(topic,data)}}
+        if(serviceClient===true)context.services=platform.services(id,signal,()=>running.get(id)===controller)
         if(typeof callerScope==='string'&&/^[a-f0-9]{64}$/i.test(callerScope))context.callerScope=callerScope
         if(skills!==undefined){
           if(!Array.isArray(skills)||!skills.length||skills.length>8||skills.some(s=>

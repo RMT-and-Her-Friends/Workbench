@@ -301,6 +301,7 @@ struct OwnerCheck {
 }
 
 pub struct Hub {
+    clients: worker::clients::Router,
     processes: process::Pool,
     root: PathBuf,
     directory: Arc<Directory>,
@@ -331,6 +332,7 @@ impl Hub {
         allow_background: bool,
     ) -> Self {
         let mut hub = Self {
+            clients: Default::default(),
             processes: process::Pool::default(),
             root,
             directory,
@@ -611,6 +613,7 @@ impl Hub {
     pub fn wait(&self) -> Duration {
         let delay = self.maintenance.saturating_duration_since(Instant::now());
         if self.check.is_some()
+            || self.clients_pending()
             || self.drains.values().any(drain::Wait::polling)
             || !self.owners.is_empty()
             || !self.inspections.is_empty()
@@ -626,6 +629,7 @@ impl Hub {
             self.maintain()
         }
         self.poll_recovery();
+        self.poll_clients();
         self.poll_inspections();
         if let Some(confirmed) = self.poll_drains() {
             // The wait continues to own its reservations until retirement.
@@ -899,12 +903,6 @@ impl Hub {
             epoch: req.epoch.clone(),
             id: req.id,
             operation: action.into(),
-            write: spec["write"] == true,
-            receipt: params["operationId"]
-                .as_str()
-                .filter(|s| s.len() <= 128 && !s.is_empty())
-                .map(str::to_owned),
-            checking: spec["receipt"] == "status",
             caller: binding.caller,
             initialize,
         };

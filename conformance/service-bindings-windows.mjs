@@ -41,7 +41,7 @@ async function setup(){
     await install(site,{requires:{...requires,runtime:{node:'>=22'}},runtimeService:{
       api:1,script:'server.mjs',provides:{meter:version},taskSource:'meter',
       contract:{...reference,publisher:site==='other'?'second.lab':reference.publisher,requires:['meter.read'],toolSets:{browse:'interactive'},
-        operations:{read:{result:{type:'string'}},save:{write:true}},events:{sample:{type:'string'}}}
+        operations:{read:{params:{type:'object'},result:{type:'string'}},save:{write:true}},events:{sample:{type:'string'}}}
     }},`import {serve} from './service.mjs'
       let serial=0
       await serve('meter',${version},ctx=>{
@@ -53,6 +53,25 @@ async function setup(){
         })
       })`)
   }
+  const dashboard={publisher:'sample.lab',contractId:'dashboard'}
+  await install('relay',{requires:{runtime:{node:'>=22'},capabilities:['services.bindings.v1','services.clients.v1']},
+    runtimeService:{api:1,script:'server.mjs',provides:{display:1},
+      links:{meter:{...reference,version:1,permissions:['meter.read'],operations:['read']}},
+      contract:{...dashboard,requires:['display.read'],operations:{show:{params:{type:'object'},result:{type:'string'}}}}
+    }},`import {serve} from './service.mjs'
+      await serve('display',1,ctx=>ctx.register('show',async (_,{services})=>{
+        const selected=await services.discover('meter',1)
+        return selected?selected.plugin+' / '+await selected.call('read',{}):'unbound'
+      }))`)
+  await install('gauge',{requires,frontend:{api:1,permissions:[],views:['titlebar'],
+    requiresServices:{display:1},serviceContracts:{display:dashboard},servicePermissions:{display:['display.read']}}},`
+    export async function activate(ctx){
+      const api=await ctx.services.discover('display',1)
+      const read=ctx.views.h('button','','Read relay')
+      read.dataset.role='meter-gauge'
+      read.onclick=async()=>{read.textContent=await api.call('show',{})}
+      ctx.views.mount('titlebar',read)
+    }`)
   for(const side of ['left','right']){
     await install(side,{requires,frontend:{api:1,permissions:['tools.catalog'],views:['titlebar'],
       requiresServices:{meter:1},serviceContracts:{meter:reference},
@@ -92,7 +111,11 @@ async function choose(side,site,deny=false){
   await click(role('updates'))
   await click('[data-plugin="meter-'+side+'"] '+role('updates-providers'))
   const options=await ui('[...document.querySelectorAll("[data-candidate]")].map(p=>p.dataset.candidate).sort()')
-  assert.deepEqual(options,['meter-north','meter-south'])
+  assert.deepEqual(options,side==='gauge'?['meter-relay']:['meter-north','meter-south'])
+  if(side==='relay'){
+    const scope=await ui('document.querySelector("[data-channel=display]").textContent')
+    assert.match(scope,/display.*meter.*meter\.read/)
+  }
   if(deny)app.denyNextReview('binding')
   await click(site?'[data-candidate="meter-'+site+'"] '+role('updates-bind'):role('updates-unbind'))
   await wait(idle+' && document.querySelector(".updates-status").textContent.length')
@@ -182,6 +205,22 @@ try{
   console.log('PASS explicit switch, shared provider event, cleared selection stays empty while the peer remains live')
   await toggle('right',false)
   await toggle('left',false)
+  await choose('relay','north',true)
+  await toggle('relay',true)
+  await choose('gauge','relay')
+  await toggle('gauge',true)
+  await click(role('meter-gauge'))
+  await wait(readButton('gauge')+'?.textContent==="unbound"')
+  await toggle('gauge',false)
+  await toggle('relay',false)
+  await choose('relay','south')
+  await toggle('relay',true)
+  await toggle('gauge',true)
+  await click(role('meter-gauge'))
+  await wait(readButton('gauge')+'?.textContent.startsWith("meter-south / south-")')
+  console.log('PASS pure service selection shows channel and permissions, native refusal, then independent service dispatch')
+  await toggle('gauge',false)
+  await toggle('relay',false)
   await checkIndicator({ui,port,rpc,toggle,click,role,el,wait,idle})
   await checkChannels({app,ui,rpc,toggle,role,el,click,wait,idle})
 }catch(error){

@@ -4,6 +4,7 @@ mod approval;
 mod channels;
 pub(crate) use channels::{Declaration, Grant as ChannelGrant};
 pub(crate) mod delegation;
+mod links;
 pub(crate) mod selection;
 use super::*;
 use crate::domain::valid_tool_id;
@@ -12,6 +13,7 @@ pub(crate) use approval::Approval;
 
 pub(super) fn package(settings: &Value) -> Result<(), String> {
     delegation::package(settings)?;
+    links::package(settings)?;
     selection::package(settings)?;
     let runtime = &settings["runtimeService"];
     let requires = |cap: &str| {
@@ -343,6 +345,7 @@ pub(super) fn policy(spec: &Value) -> Result<(), String> {
 
 fn capability_policy(spec: &Value) -> Result<(), String> {
     inputs(spec)?;
+    links::validate(spec)?;
     delegation::provider(spec)?;
     skill::policy::provider(spec)?;
     if let Some(contract) = spec.get("contract") {

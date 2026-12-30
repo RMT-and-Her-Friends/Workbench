@@ -100,6 +100,30 @@ impl Activation {
         }
     }
 
+    // A nested call crosses several admission windows. Always acquire their
+    // gates in the same order, including when two chains run in reverse.
+    pub(crate) fn accept_chain(
+        mut gates: Vec<(&Self, &AdmissionWindow)>,
+        commit: impl FnOnce(),
+    ) -> bool {
+        gates.sort_unstable_by_key(|(a, _)| Arc::as_ptr(&a.life));
+        let mut held = Vec::with_capacity(gates.len());
+        let mut previous = None;
+        for (activation, window) in gates {
+            if previous == Some(activation) {
+                return false;
+            }
+            previous = Some(activation);
+            let guard = activation.life.intake.lock().unwrap();
+            if guard.paused || !Arc::ptr_eq(&guard.period, &window.0) {
+                return false;
+            }
+            held.push(guard);
+        }
+        commit();
+        true
+    }
+
     #[cfg(test)]
     pub(crate) fn sample(name: &str, stamp: &str) -> Self {
         Self::new(name, stamp)
@@ -109,6 +133,39 @@ impl Activation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn every_original_window_must_remain_open_through_nested_dispatch() {
+        let a = Activation::sample("a", "a");
+        let b = Activation::sample("b", "b");
+        let old = a.admission().unwrap();
+        let target = b.admission().unwrap();
+        assert!(Activation::accept_chain(
+            vec![(&a, &old), (&b, &target)],
+            || {}
+        ));
+        assert!(Activation::accept_chain(
+            vec![(&b, &target), (&a, &old)],
+            || {}
+        ));
+        assert!(!Activation::accept_chain(
+            vec![(&a, &old), (&a, &old)],
+            || panic!("cycle")
+        ));
+        let pause = a.pause_admission().unwrap();
+        assert!(!Activation::accept_chain(
+            vec![(&a, &old), (&b, &target)],
+            || panic!("pause")
+        ));
+        drop(pause);
+        assert!(!Activation::accept_chain(
+            vec![(&b, &target), (&a, &old)],
+            || panic!("stale")
+        ));
+        assert!(Activation::accept_chain(
+            vec![(&b, &target), (&a, &a.admission().unwrap())],
+            || {}
+        ));
+    }
 
     #[test]
     fn pausing_preserves_live_identity_but_cancelling_cannot_revalidate_queued_work() {
