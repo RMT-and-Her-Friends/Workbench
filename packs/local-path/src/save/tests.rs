@@ -3,11 +3,18 @@ use super::*;
 #[cfg(windows)]
 #[test]
 fn creation_and_replacement_preserve_conflict_checks_in_long_directories() {
-    let root = std::env::temp_dir().join(format!("rmt-long-{:016x}", getrandom::u64().unwrap()));
-    let folder = root.join("first".repeat(20)).join("second".repeat(20));
+    use std::os::windows::ffi::OsStrExt;
+    // TEMP can use an 8.3 user name, which is intentionally not an
+    // approvable location. Use the same root as the other publish tests.
+    let root = std::env::current_exe()
+        .unwrap()
+        .with_file_name(format!("rmt-long-{:016x}", getrandom::u64().unwrap()));
+    let folder = root.join("first".repeat(26)).join("second".repeat(22));
     fs::create_dir_all(&folder).unwrap();
     let path = folder.join("资料.csv");
-    assert!(path.as_os_str().len() > 260);
+    assert!(path.as_os_str().encode_wide().count() > 260);
+    assert!(crate::validate_mutation(path.to_str().unwrap()).is_ok());
+    assert!(!crate::allowed_name("Users", "RUNNER~1"));
     let cancel = AtomicBool::new(false);
     save(&path, b"first", None, &cancel).unwrap();
     assert!(matches!(
