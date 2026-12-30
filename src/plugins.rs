@@ -175,6 +175,7 @@ pub struct Catalog {
 #[derive(Clone)]
 pub struct Plugin {
     pub name: String,
+    owner: install::data::Owner,
     pub enabled: bool,
     pub bundled: bool,
     managed: bool,
@@ -497,24 +498,30 @@ impl Plugin {
         stamp.update(Sha256::digest(&raw));
         let receipt = install::revision(&root, &name, bundled, &mut stamp)?;
         let managed = receipt.is_some();
-        let mut storage_migration = None;
-        // A script or bundled dependency can change without any edits to
-        // plugin.json or mcp.json. Do not revive trust on the old manifest.
-        let integrity = if !bundled {
-            match install::contents(&root) {
-                Ok(content) => {
-                    stamp.update(content.as_bytes());
-                    storage_migration = receipt
-                        .as_ref()
-                        .and_then(|r| r.storage_migration(&root, &content));
-                    None
-                }
-                Err(e) => Some(format!("无法核对插件目录内容，已停用。{e}")),
+        // Include the installed bytes when resolving data ownership, even
+        // when an executable lives in the application's tools directory.
+        let (tree, integrity) = match install::contents(&root) {
+            Ok(tree) => {
+                stamp.update(tree.as_bytes());
+                (tree, None)
             }
-        } else {
-            None
+            Err(e) => (
+                String::new(),
+                Some(format!("无法核对插件目录内容，已停用。{e}")),
+            ),
         };
-        let data = home.join("plugin-data").join(format!("p-{name}"));
+        let owner = install::data::Owner::resolve(
+            &name,
+            &root,
+            receipt.as_ref(),
+            &tree,
+            &hex(&stamp.clone().finalize()),
+            home,
+        );
+        let data = owner.tools();
+        let storage_migration = receipt
+            .as_ref()
+            .and_then(|r| r.storage_migration(&root, &tree));
         let config = root.join("mcp.json");
         let settings = doc
             .get("extensions")
@@ -622,6 +629,7 @@ impl Plugin {
             enabled: false,
             bundled,
             managed,
+            owner,
             stamp: hex(&stamp.finalize()),
             frontend,
             runtime,
@@ -736,6 +744,16 @@ impl Plugin {
 }
 
 impl Catalog {
+    #[cfg(test)]
+    pub(crate) fn fixture_tool_data(&self, name: &str) -> PathBuf {
+        let plugin = self
+            .plugins
+            .iter()
+            .find(|p| p.name == name)
+            .expect("fixture package");
+        PathBuf::from(&plugin.launches[0].1.env["PLUGIN_DATA"])
+    }
+
     /// Compare published catalogs only. A failed save must not look like a
     /// successful trust change. Warnings can contain paths and manifest text.
     pub(crate) fn log_changes(&self, previous: &Self, trace: &str) {
@@ -878,14 +896,12 @@ impl Catalog {
                 {
                     node.probe_enabled(&home, bundled);
                 }
-                if plugin.services_ready() && !plugin.launches.is_empty() {
-                    let data = home.join("plugin-data");
-                    if let Err(e) = ensure_dir(&data)
-                        .and_then(|_| ensure_dir(&data.join(format!("p-{}", plugin.name))))
-                    {
-                        plugin.warnings.push(format!("无法打开插件数据目录。{e}"));
-                        plugin.launches.clear();
-                    }
+                if plugin.services_ready()
+                    && !plugin.launches.is_empty()
+                    && let Err(e) = plugin.owner.prepare_tools()
+                {
+                    plugin.warnings.push(format!("无法打开插件数据目录。{e}"));
+                    plugin.launches.clear();
                 }
                 plugins.push(plugin);
             }

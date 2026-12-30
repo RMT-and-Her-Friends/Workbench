@@ -1,5 +1,6 @@
 // Same service, writer and manifests as the headless test. Here the two
 // callers run inside real isolated frames and only use the public frontend SDK.
+import {fixtureData} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {access,copyFile,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
@@ -18,7 +19,7 @@ if(native){
   manifest.relay.runtimeService.executable='bin/relay.exe'
 }
 const schema='https://agent-plugins.org/schemas/1.1.0/'
-const rows=path.join(home,'plugin-data','p-writer','rows')
+const rows=()=>path.join(fixtureData(home,'writer'),'rows')
 let app
 const ui=code=>app.main.eval(code)
 const wait=code=>app.main.wait(code,{timeout:13000})
@@ -92,12 +93,12 @@ try{
   app.denyNextReview('delegation')
   assert.equal(await send('client-a',true),'blocked')
   assert.equal(approvals().length,1)
-  await assert.rejects(access(rows),{code:'ENOENT'})
+  await assert.rejects(access(rows()),{code:'ENOENT'})
   assert.deepEqual(JSON.parse(await send('client-a',true)),{artifact:'stored:client-a'})
   assert.equal(approvals().length,2)
   assert.equal(await send('client-b',false),'blocked')
   assert.equal(approvals().length,2)
-  assert.equal(await readFile(rows,'utf8'),'client-a\n')
+  assert.equal(await readFile(rows(),'utf8'),'client-a\n')
   assert.ok(!JSON.stringify(approvals()).includes('private-ticket'))
   console.log('PASS',native?'Rust':'JavaScript','relay, two isolated SDK consumers, one approved write, artifact only, no borrowed approval')
 } catch(error){

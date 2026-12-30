@@ -1,4 +1,5 @@
 // Explicitly opt in to this real-input fixture. Only its WPF receiver gets input.
+import {fixtureData} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {execFileSync,spawn} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
@@ -237,7 +238,7 @@ async function run(){
   await until('replayed button',()=>clicks()>before)
   assert.equal(clicks(),before+1)
   console.log('PASS local organizer replaces coordinates with a captured control and replays once after approval')
-  const data=path.join(home,'plugin-data','p-probe')
+  const data=fixtureData(home,'probe')
   const trace=()=>readFile(path.join(data,'calls.jsonl'),'utf8')
   await assert.rejects(trace(),{code:'ENOENT'})
   await start(true)

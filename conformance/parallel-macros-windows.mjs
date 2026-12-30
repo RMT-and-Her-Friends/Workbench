@@ -1,5 +1,6 @@
 // Real WebView and worker processes. Only arithmetic and a disposable, file-gated
 // MCP fixture run here. No model, simulated input or user plugins are needed.
+import {fixtureData} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
 import {existsSync} from 'node:fs'
@@ -12,9 +13,9 @@ import {getTargets,launch,reviewFixtureTools,root,until} from './windows.mjs'
 const port=9385
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-parallel-'))
 const plugin=path.join(home,'plugins','probe')
-const data=path.join(home,'plugin-data','p-probe')
-const entered=id=>path.join(data,'entered-'+id)
-const release=path.join(data,'release')
+const data=()=>fixtureData(home,'probe')
+const entered=id=>path.join(data(),'entered-'+id)
+const release=()=>path.join(data(),'release')
 const ids=[101,202]
 const marker=id=>id*100001
 const calc=(id,n)=>({id,kind:'tool',plugin:'rmt-basic',server:'basic',rawName:'calculate',args:{expression:String(n)}})
@@ -113,7 +114,7 @@ async function check(id,state){
 
 async function pair(mode){
   const [a,b]=ids
-  for(const file of [release,entered(a),entered(b)])await rm(file,{force:true})
+  for(const file of [release(),entered(a),entered(b)])await rm(file,{force:true})
   await select(a)
   await click('macro-run')
   await prompt(a)
@@ -150,7 +151,7 @@ async function pair(mode){
       const remaining=workers()
       return remaining.length===1 && remaining[0]===other
     })
-    await writeFile(release,'')
+    await writeFile(release(),'')
     await check(b,'success')
     await check(a,mode==='crash'?'error':'stopped')
   }

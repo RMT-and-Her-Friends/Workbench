@@ -1,4 +1,5 @@
 use super::*;
+mod data;
 use std::io::{Cursor, Write};
 use zip::{ZipWriter, write::SimpleFileOptions};
 
@@ -575,6 +576,8 @@ fn finishing_a_swapped_update_retires_only_the_verified_old_backup() {
         let incoming = stage.join("demo");
         package.unpack(Some(&incoming)).unwrap();
         let next = Receipt {
+            data: None,
+            previous_data: None,
             source: String::new(),
             previous_source: String::new(),
             name: "demo".into(),

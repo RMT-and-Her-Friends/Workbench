@@ -386,9 +386,9 @@ mod tests {
 
     #[test]
     fn cancellation_and_epoch_change_stop_outstanding_calls() {
-        let (home, registry, mut params) = fixture();
+        let (_home, registry, mut params) = fixture();
         let mut calls = Calls::default();
-        let data = home.0.join("plugin-data/p-probe");
+        let data = registry.directory.snapshot().fixture_tool_data("probe");
         for hold in [1, 2] {
             calls.reset("one");
             params["args"] = json!({"hold":hold});

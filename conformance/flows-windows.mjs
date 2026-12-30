@@ -1,5 +1,6 @@
 // Exercise the real editor, worker and MCP services using only arithmetic and
 // an isolated test plugin. No AI endpoint, real input or user profile.
+import {fixtureData} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {existsSync} from 'node:fs'
 import {copyFile,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
@@ -10,9 +11,9 @@ import {getTargets,launch,promptMacroTools,root,setValue,sleep,until} from './wi
 const port=9384
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-flows-'))
 const plugin=path.join(home,'plugins','probe')
-const trace=path.join(home,'plugin-data','p-probe','calls.jsonl')
+const trace=()=>path.join(fixtureData(home,'probe'),'calls.jsonl')
 const library=path.join(home,'macros','library.json')
-const calls=async()=>existsSync(trace)?(await readFile(trace,'utf8')).trim().split('\n').map(s=>JSON.parse(s)):[]
+const calls=async()=>existsSync(trace())?(await readFile(trace(),'utf8')).trim().split('\n').map(s=>JSON.parse(s)):[]
 const role=name=>'[data-role="'+name+'"]'
 const card=name=>'[data-action="'+name+'"]'
 const branch=name=>'[data-branch="'+name+'"]'

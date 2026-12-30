@@ -96,7 +96,13 @@ impl Fixture {
         value
     }
     fn rows(&self) -> String {
-        match fs::read_to_string(self.home.0.join("plugin-data/p-writer/rows")) {
+        match fs::read_to_string(
+            self.ext
+                .directory
+                .snapshot()
+                .fixture_tool_data("writer")
+                .join("rows"),
+        ) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => panic!("{e}"),

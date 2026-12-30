@@ -605,7 +605,7 @@ fn definition_fixture() -> (Home, Arc<Extensions>) {
 
 #[test]
 fn presentation_and_risk_updates_revoke_full_tool_approval() {
-    let (home, registry) = definition_fixture();
+    let (_home, registry) = definition_fixture();
     let snapshot = registry.tools.snapshot();
     let first = &run(&registry)[0];
     assert_eq!(first.spec["argumentKiB"], 16);
@@ -626,7 +626,15 @@ fn presentation_and_risk_updates_revoke_full_tool_approval() {
     allow(&first.spec["definition"]).unwrap();
     assert_eq!(run(&registry)[0].spec["approval"], false);
     let change = |key: &str| {
-        fs::write(home.0.join("plugin-data/p-probe").join(key), []).unwrap();
+        fs::write(
+            registry
+                .directory
+                .snapshot()
+                .fixture_tool_data("probe")
+                .join(key),
+            [],
+        )
+        .unwrap();
         registry.reload(None).unwrap();
         run(&registry)[0].spec.clone()
     };
@@ -1245,8 +1253,8 @@ fn retirement_covers_an_isolated_handshake_before_connection_publication() {
             await delay(10000)
         }"#,
     );
-    let (home, registry) = fixture_with_script(json!({"instance":"isolated"}), &script);
-    let data = home.0.join("plugin-data/p-probe");
+    let (_home, registry) = fixture_with_script(json!({"instance":"isolated"}), &script);
+    let data = registry.directory.snapshot().fixture_tool_data("probe");
     fs::write(data.join("hold-init"), "").unwrap();
     let (_, reply) = start(run(&registry)[0].clone(), json!({}));
     until(|| fs::read_to_string(data.join("starting")).is_ok_and(|s| !s.is_empty()));
@@ -1287,14 +1295,14 @@ fn list_notifications_cannot_restart_a_failed_service_but_reload_can_recover_it(
         "#,
         );
     let (send, events) = mpsc::channel();
-    let (home, registry) = fixture_notifying(
+    let (_home, registry) = fixture_notifying(
         json!({"services":{"worker":{"instance":"shared"}}}),
         &script,
         move |snapshot| {
             let _ = send.send(snapshot);
         },
     );
-    let data = home.0.join("plugin-data/p-probe");
+    let data = registry.directory.snapshot().fixture_tool_data("probe");
     let server = registry
         .tools
         .active

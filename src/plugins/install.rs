@@ -4,6 +4,7 @@
 use std::sync::LazyLock;
 mod archive;
 mod cleanup;
+pub(super) mod data;
 pub(crate) mod defaults;
 mod switch;
 #[cfg(test)]
@@ -43,12 +44,14 @@ pub(crate) fn bundled_name(name: &str) -> bool {
 struct Publication<'a> {
     source: &'a str,
     revision: Option<&'a str>,
+    data: Option<&'a data::Lineage>,
 }
 impl<'a> Publication<'a> {
     fn new(source: &'a str) -> Self {
         Self {
             source,
             revision: None,
+            data: None,
         }
     }
 }
@@ -142,9 +145,15 @@ impl Target {
             .ok_or(UNSAFE)?;
         let old = self.area.receipt(name)?;
         let receipt = Receipt {
+            data: publication.data.cloned(),
+            previous_data: self.plugin.as_ref().map(|p| p.owner.lineage.clone()),
             source: publication.source.to_owned(),
             previous_source: old
-                .filter(|r| Some(&r.current) == self.fingerprint.as_ref())
+                .filter(|r| {
+                    self.fingerprint
+                        .as_ref()
+                        .is_some_and(|t| r.matches_tree(&self.root, t))
+                })
                 .map(|r| r.source)
                 .unwrap_or_default(),
             name: name.to_owned(),
@@ -323,8 +332,7 @@ impl Receipt {
                     .expect("frozen workspace storage rules")
             });
         let fields = RULES.get(&self.name)?;
-        if self.current != content
-            || root.file_name()?.to_str()? != self.folder
+        if !self.matches_tree(root, content)
             || !(matches!(self.source.as_str(), "default" | "optional" | "rollback")
                 || self.legacy_default())
             || !fields.iter().all(|(kind, keys)| {
@@ -443,11 +451,14 @@ pub(crate) fn rollback(
         &backup,
         name,
         receipt.backup.as_deref(),
-        Publication::new(if receipt.previous_source == "default" {
-            "rollback"
-        } else {
-            &receipt.previous_source
-        }),
+        Publication {
+            data: receipt.previous_data.as_ref(),
+            ..Publication::new(if receipt.previous_source == "default" {
+                "rollback"
+            } else {
+                &receipt.previous_source
+            })
+        },
     )
 }
 

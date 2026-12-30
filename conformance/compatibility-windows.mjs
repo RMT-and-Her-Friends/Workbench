@@ -1,4 +1,5 @@
 // Two launches, one private plugin. No account data, model or desktop inputs.
+import {fixtureData} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
@@ -127,7 +128,7 @@ try{
   const previous=(await request('macro.versions')).versions.find(v=>v.reason==='bulk')
   assert.ok(previous)
   assert.deepEqual((await request('macro.version',{id:previous.id})).items,original.items)
-  await writeFile(path.join(home,'plugin-data','p-probe','rename'),'')
+  await writeFile(path.join(fixtureData(home,'probe'),'rename'),'')
   const renamed=await binding()
   assert.notEqual(renamed.definition,old.definition)
   assert.equal(renamed.macroDefinition,old.macroDefinition)
@@ -140,7 +141,7 @@ try{
   await click('macro-once')
   await until('completed',()=>ui(query(role('macro-status'))+'.dataset.state==="success"'))
   console.log('PASS host requirements, preview, revision conflict, legacy snapshot, changed title and approved execution')
-  const data=path.join(home,'plugin-data','p-probe')
+  const data=fixtureData(home,'probe')
   const stamp=(await request('plugins.refresh')).plugins.find(p=>p.name==='probe').stamp
   const source=await policySource(app.main)
   await request('tools.policy',{plugin:'probe',stamp,tool:renamed.policyKey,definition:renamed.definition,source,mode:'approve'})

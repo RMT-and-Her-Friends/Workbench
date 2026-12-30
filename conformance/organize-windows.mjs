@@ -1,4 +1,5 @@
 // Exercise the real preview, IPC, plugin and save path without sending keys.
+import {fixtureData} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {copyFile,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:http'
@@ -173,7 +174,7 @@ try{
   await ui('document.querySelector(".mr-modes button:last-child").click();true')
   await click('organize-send')
   await status('整理重复输入')
-  const call=JSON.parse(await readFile(path.join(home,'plugin-data','p-probe','calls.jsonl'),'utf8'))
+  const call=JSON.parse(await readFile(path.join(fixtureData(home,'probe'),'calls.jsonl'),'utf8'))
   assert.deepEqual(call.arguments,{context})
   await click('organize-accept')
   await click('record-insert')

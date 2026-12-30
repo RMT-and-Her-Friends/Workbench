@@ -283,6 +283,7 @@ impl Batch {
                 Publication {
                     source: "default",
                     revision: Some(&entry.revision),
+                    data: None,
                 },
             )?;
             #[cfg(all(feature = "architecture-e2e", debug_assertions, windows))]

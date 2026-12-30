@@ -1,5 +1,6 @@
 // The same faulty provider is reached through both packaged services.
 // Count actual rows, model requests and persisted attempts independently.
+import {fixtureData} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
 import {once} from 'node:events'
@@ -11,7 +12,7 @@ import {installWriter} from './fixtures/writer-package.mjs'
 import {getTargets,launch,promptMacroTools,setValue,trustFixtureMacro,until} from './windows.mjs'
 
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-operation-evidence-'))
-const rows=()=>readFile(path.join(home,'plugin-data','p-writer','rows'),'utf8')
+const rows=()=>readFile(path.join(fixtureData(home,'writer'),'rows'),'utf8')
 const model='operation-test'
 let app,page,tool,providerFailure,turns=0
 const server=createServer(async(req,res)=>{

@@ -1,0 +1,96 @@
+//! Data ownership is stable for verified updates from one authority. A
+//! self-declared publisher, package name, version, approval or activation
+//! cannot establish that relationship. Unverified installs get an isolated
+//! copy. Only a checked rollback can recover a previous copy's identity.
+use super::{Receipt, ensure_dir, hash, package_digest};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(in crate::plugins) enum Lineage {
+    Distribution,
+    Copy(String),
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::plugins) struct Owner {
+    pub(in crate::plugins) lineage: Lineage,
+    location: PathBuf,
+}
+
+impl Receipt {
+    pub(super) fn matches_tree(&self, root: &Path, tree: &str) -> bool {
+        self.current == tree && root.file_name().and_then(|v| v.to_str()) == Some(&self.folder)
+    }
+    fn verified(&self) -> bool {
+        matches!(self.source.as_str(), "default" | "optional" | "rollback") || self.legacy_default()
+    }
+
+    pub(super) fn validate_ownership(&self) -> bool {
+        let valid = |proof: &Lineage| match proof {
+            Lineage::Distribution => true,
+            Lineage::Copy(anchor) => hash(anchor),
+        };
+        self.data.as_ref().is_none_or(valid)
+            && self
+                .previous_data
+                .as_ref()
+                .is_none_or(|proof| self.backup.is_some() && valid(proof))
+    }
+}
+
+impl Owner {
+    pub(in crate::plugins) fn resolve(
+        name: &str,
+        root: &Path,
+        receipt: Option<&Receipt>,
+        tree: &str,
+        stamp: &str,
+        home: &Path,
+    ) -> Self {
+        let proof = receipt.filter(|r| r.name == name && r.matches_tree(root, tree));
+        let lineage = if proof.is_some_and(Receipt::verified) {
+            Lineage::Distribution
+        } else {
+            proof
+                .and_then(|r| r.data.clone())
+                .unwrap_or_else(|| Lineage::Copy(stamp.to_owned()))
+        };
+        let binding = match &lineage {
+            Lineage::Distribution => ("release", ""),
+            Lineage::Copy(seed) => ("copy", seed.as_str()),
+        };
+        let content = if matches!(lineage, Lineage::Copy(_)) {
+            tree
+        } else {
+            ""
+        };
+        let key = package_digest(
+            &serde_json::to_vec(&("plugin-data/v1", name, binding, content)).unwrap(),
+        );
+        let location = home
+            .join("plugin-data")
+            .join(format!("v1-{name}"))
+            .join(key);
+        Self { lineage, location }
+    }
+
+    pub(in crate::plugins) fn tools(&self) -> PathBuf {
+        self.location.join("tools")
+    }
+
+    pub(in crate::plugins) fn prepare(&self) -> Result<(), String> {
+        // Validate the directory before creating any children. Both location
+        // components are derived from the validated installation above.
+        let bucket = self.location.parent().expect("package bucket");
+        ensure_dir(bucket.parent().expect("data directory"))?;
+        ensure_dir(bucket)?;
+        ensure_dir(&self.location)
+    }
+
+    pub(in crate::plugins) fn prepare_tools(&self) -> Result<(), String> {
+        self.prepare()?;
+        ensure_dir(&self.tools())
+    }
+}

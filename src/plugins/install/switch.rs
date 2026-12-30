@@ -16,6 +16,10 @@ pub(super) struct Area {
 
 #[derive(serde::Serialize, Deserialize)]
 pub(in crate::plugins) struct Receipt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<data::Lineage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_data: Option<data::Lineage>,
     #[serde(default)]
     pub source: String,
     #[serde(default)]
@@ -70,7 +74,7 @@ pub(in crate::plugins) fn revision(
     }
     let raw = read(&receipt)?;
     let parsed: Receipt = serde_json::from_slice(&raw).map_err(|_| CORRUPT)?;
-    if parsed.name != name || !hash(&parsed.current) {
+    if parsed.name != name || !hash(&parsed.current) || !parsed.validate_ownership() {
         return Err(CORRUPT.into());
     }
     stamp.update(Sha256::digest(&raw));
@@ -118,7 +122,8 @@ impl Area {
     pub(super) fn parse(&self, path: &Path) -> Result<Receipt, String> {
         check_path(&self.state)?;
         let r: Receipt = serde_json::from_slice(&read(path)?).map_err(|_| CORRUPT)?;
-        if !component(&r.name)
+        if !r.validate_ownership()
+            || !component(&r.name)
             || !component(&r.revision)
             || !component(&r.folder)
             || self.bundled != bundled_name(&r.name)
