@@ -68,6 +68,12 @@ impl Plan {
             text: lines.join("\n"),
         }
     }
+    pub(crate) fn storage(text: String) -> Self {
+        Self {
+            kind: "storage",
+            text,
+        }
+    }
     pub(crate) fn selection(text: &str) -> Self {
         Self {
             kind: "binding",
@@ -475,6 +481,7 @@ impl Pending {
     ) -> Result<Self, String> {
         let title = match plan.kind {
             "enable" => "若梦兔 · 启用插件",
+            "storage" => "若梦兔 · 迁入留存资料",
             "recovery" => "若梦兔 · 恢复服务",
             "termination" => "若梦兔 · 强制结束服务",
             "policy" => "若梦兔 · 保存授权",

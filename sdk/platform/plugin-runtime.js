@@ -1,6 +1,6 @@
 import {isolate} from './isolated.js'
 import {canSubscribe,updateServiceContracts} from './service-contracts.js'
-import {migrateWorkspaceStorage,catalogOrder,toolCatalog} from './workbench-state.js'
+import {legacyWorkspaceValues,workspaceStores,catalogOrder,toolCatalog} from './workbench-state.js'
 import {setUIContributions} from './contributions.js'
 import {createWorkbench} from './workbench-sdk.js'
 import {createLifecycle} from './lifecycle.js'
@@ -25,10 +25,36 @@ export function publishCatalog(detail){
 }
 runtimeEvents.addEventListener('tools.changed',({detail})=>publishCatalog(detail))
 
+// Only the platform sees the browser snapshot. The shell receives counts and
+// identifiers, and must ask the native host to approve one exact transfer.
+async function retained({name,stamp}){
+  const target={name,stamp}
+  const {permissions,rules}=await request('plugins.storage.history',target)
+  const snapshot=()=>legacyWorkspaceValues(localStorage,name,permissions,rules??{})
+  let legacy,browserUnavailable=false
+  try{legacy=snapshot()}catch{browserUnavailable=true}
+  const {offers,unavailable,unreadable}=await request('plugins.storage.sources',{...target,legacy})
+  return {unavailable,unreadable,browserUnavailable,offers:offers.map(offer=>({
+    ...offer,
+    async apply(){
+      const params={...target,offer}
+      if(offer.source==='browser')params.legacy=snapshot()
+      try{return await request('plugins.storage.transfer',params)}
+      catch(error){
+        if(error.code!=='writeUnknown')throw error
+        const receipt=await request('plugins.storage.receipt',{...target,operation:offer.operation})
+        if(!receipt)throw error
+        return receipt
+      }
+    }
+  }))}
+}
+
 export function initPlugins(tasks,notify,uuid,shell){
   const workspaces=shell.workspaces
   const lifecycle=createLifecycle(workspaces,{notify})
   const surfaces=new Map(),commandListeners=new Set()
+  const warned=new Set()
 
   const send=message=>window.rmtPost('surface:'+JSON.stringify(message))
   window.rmtSurfaceMessage=(key,data)=>surfaces.get(key)?.(data)
@@ -41,7 +67,7 @@ export function initPlugins(tasks,notify,uuid,shell){
     watchService(topic,listener,signal){
       runtimeEvents.addEventListener('services.event.'+topic,({detail,providerStamp,providerActivation})=>listener(detail,providerStamp,providerActivation),{signal})
     },
-    context({name,stamp,activationId,manifest,html,signal,own,require,available}){
+    context({name,stamp,activationId,manifest,html,stores,signal,own,require,available}){
       const nodes=new Set()
       function mount(slot,el){
         if(!available()||!manifest.views?.includes(slot))throw new Error('未声明视图 '+slot)
@@ -115,18 +141,8 @@ export function initPlugins(tasks,notify,uuid,shell){
           return ids()
         }
       }
-      const prefix='workbench.plugin.'+name.length+':'+name+'.'
-      function store(permission){
-        const path=key=>prefix+permission+'.'+key
-        return {
-          get(key){
-            require(permission)
-            try{return JSON.parse(localStorage.getItem(path(key)))}catch{return null}
-          },
-          set(key,value){require(permission);localStorage.setItem(path(key),JSON.stringify(value))},
-          delete(key){require(permission);localStorage.removeItem(path(key))}
-        }
-      }
+      const storage=workspaceStores(stores,require,change=>
+        request('plugins.storage.write',{caller:name,stamp,callerActivation:activationId,change},signal))
       let created=false
       const processCall=(method,project)=>{
         require('process.run')
@@ -161,7 +177,7 @@ export function initPlugins(tasks,notify,uuid,shell){
             return {offset:result.offset,bytes:Uint8Array.from(atob(result.data),c=>c.charCodeAt(0))}
           }
         },
-        configuration:store('configuration'),storage:store('storage'),
+        ...storage,
         windows:{
           taskPreferences(data){
             require('windows.overlay')
@@ -192,12 +208,19 @@ export function initPlugins(tasks,notify,uuid,shell){
     }
   }
   const sdk=createWorkbench({tasks,platform,report:e=>notify(e.message),
-    async load(name,stamp,signal){
+    async load(name,stamp,signal,activationId){
       const mod=await request('plugins.frontend',{name,stamp},signal)
       signal.throwIfAborted()
-      if(mod.storageMigration){
-        try{migrateWorkspaceStorage(localStorage,name,mod.storageMigration)}
-        catch{notify('旧工作区设置暂未迁移，请检查本地存储。')}
+      if(mod.manifest.permissions?.some(kind=>kind==='storage'||kind==='configuration')){
+        mod.stores=await request('plugins.storage',{caller:name,stamp,callerActivation:activationId},signal)
+        if(!mod.stores.browserImported&&!warned.has(stamp)){
+          warned.add(stamp)
+          try{
+            const old=legacyWorkspaceValues(localStorage,name,mod.manifest.permissions,mod.storageMigration)
+            if(old.storage.length||old.configuration.length||old.unreadable)
+              notify(name+' 有旧版资料。请在插件管理中停用该插件，打开“留存资料”核对后迁入。')
+          }catch{notify('暂时无法检查旧版浏览器资料。')}
+        }
       }
       return mod
     }})
@@ -209,7 +232,7 @@ export function initPlugins(tasks,notify,uuid,shell){
   }
   window.rmtShowTasks=id=>sdk.has('tasks.open')?sdk.execute('tasks.open',id):notify('请先启用提供任务详情的插件。')
   runtime=sdk
-  return {...sdk,lifecycle,
+  return {...sdk,lifecycle,retained,
     restart:ticket=>lifecycle.change([...workspaces.keys()],()=>request('updates.restart',{ticket,confirmed:true})),
     close:options=>lifecycle.close({post:message=>window.rmtPost(message),exit:()=>window.rmtPost('close'),...options})}
 }

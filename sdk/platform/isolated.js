@@ -159,8 +159,7 @@ export function isolate(ctx,{manifest,scripts,style,layout:markup,platform}){
   const stores={}
   for(const kind of ['storage','configuration']){
     if(!manifest.permissions.includes(kind))continue
-    const prefix='workbench.plugin.'+ctx.id.length+':'+ctx.id+'.'+kind+'.'
-    stores[kind]=Object.keys(localStorage).filter(k=>k.startsWith(prefix)).map(k=>[k.slice(prefix.length),ctx[kind].get(k.slice(prefix.length))])
+    stores[kind]=ctx[kind].entries()
   }
   const actions=new Map()
   function describe(list,key){

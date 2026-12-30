@@ -195,7 +195,7 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
       return own(()=>channel.abort())
     }
     async function activate(){
-      const module=await load(name,stamp,signal)
+      const module=await load(name,stamp,signal,activationId)
       check()
       manifest=module.manifest
       dependencies={...manifest.uses,...manifest.requiresServices}
@@ -235,7 +235,7 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
           if(!topic.startsWith(name+'.'))throw new Error('事件必须使用插件命名空间')
           emit(topic,data)
         }},
-        ...platform.context({name,stamp,activationId,manifest,html:module.html,signal,own,require,available})}
+        ...platform.context({name,stamp,activationId,manifest,html:module.html,stores:module.stores,signal,own,require,available})}
       const detail=allowed('tasks.read')||allowed('tasks.own')||allowed('tasks.service')
       const readable=detail||allowed('tasks.summary')
       const binding=required.get(manifest.taskService)

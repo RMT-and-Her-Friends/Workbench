@@ -3,6 +3,7 @@ import {cp,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import {launch,getTargets,setValue} from './windows.mjs'
+import {fixtureData} from './plugin-data.mjs'
 
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-workspaces-')),port=9587
 let app,page
@@ -25,6 +26,29 @@ const toggle=async(name,enabled)=>{
   await ui(btn(action)+'.click();true')
   if(enabled)await click('updates-confirm')
   await wait(btn(enabled?'disable':'enable')+'?.getClientRects().length')
+  await click('updates-close')
+}
+async function transfer(name,source,deny=false){
+  page=app.main
+  const row='document.querySelector(".update-row[data-plugin='+name+']")'
+  const enabled=row+'?.querySelector("[data-role=updates-enable]")'
+  await ui("document.querySelector('.workspace-tabs button')?.click();true")
+  await click('updates')
+  const button=row+'?.querySelector("[data-role=updates-retained]")'
+  await wait(button+'?.getClientRects().length')
+  await ui(button+'.click();true')
+  const choice=`document.querySelector('[data-origin="${source}"] [data-role=updates-transfer]')`
+  await wait(choice+'?.getClientRects().length')
+  const reviews=()=>app.reviews.filter(r=>r.kind==='storage')
+  const before=reviews().length
+  if(deny)app.denyNextReview('storage')
+  await ui(choice+'.click();true')
+  await wait(enabled+'?.getClientRects().length')
+  if(app.denyNextReview){
+    assert.equal(reviews().length,before+1)
+    assert.ok(reviews().at(-1).text.includes('目标插件　'+name))
+    assert.ok(!reviews().at(-1).text.includes('第三方草稿'))
+  }
   await click('updates-close')
 }
 const check=async(chat,macro)=>{
@@ -80,13 +104,13 @@ try{
   // No preinstallation or build-time registration. Only the disposable profile changes.
   const plain=path.join(home,'plugins','plain-editor')
   await mkdir(plain)
-  const frontend={api:1,layout:true,permissions:['workspace'],views:['content'],workspace:{title:'笔记'}}
+  const frontend={api:1,layout:true,permissions:['workspace','storage'],views:['content'],workspace:{title:'笔记'}}
   await writeFile(path.join(plain,'plugin.json'),JSON.stringify({
     $schema:'https://agent-plugins.org/schemas/1.1.0/plugin.schema.json',
     name:'plain-editor',version:'1.0.0',extensions:{'local.rmt.workbench':{frontend}}
   }))
   await writeFile(path.join(plain,'layout.html'),'<template data-view="content"><textarea id="note"></textarea></template>')
-  await writeFile(path.join(plain,'main.js'),"export function activate(ctx){document.querySelector('#note').value=ctx.id}")
+  await writeFile(path.join(plain,'main.js'),"export function activate(ctx){document.querySelector('#note').value=ctx.storage.get('note')||ctx.id}")
   const copies=[['rmt-chat','example-chat'],['rmt-macro','example-editor']]
   for(const [from,name] of copies){
     const dest=path.join(home,'plugins',name)
@@ -97,11 +121,20 @@ try{
     await writeFile(file,JSON.stringify(spec))
   }
   app=await launch({home,port})
+  const legacy='workbench.plugin.12:plain-editor.storage.note'
+  await app.main.eval(`localStorage.setItem('${legacy}',JSON.stringify('历史文稿'));true`)
   await toggle('plain-editor',true)
   page=await app.main.workspace('plain-editor')
   await wait("document.querySelector('#note')?.value==='plain-editor'")
   assert.equal(await ui("document.querySelector('.wordmark,#workbench-side')===null"),true)
   await toggle('plain-editor',false)
+  await transfer('plain-editor','browser')
+  await toggle('plain-editor',true)
+  page=await app.main.workspace('plain-editor')
+  await wait("document.querySelector('#note')?.value==='历史文稿'")
+  assert.equal(await app.main.eval(`JSON.parse(localStorage.getItem('${legacy}'))`),'历史文稿')
+  await toggle('plain-editor',false)
+  console.log('PASS browser records remain private until explicit transfer, originals retained')
   for(const [,name] of copies){
     await toggle(name,true)
     page=await app.main.workspace(name)
@@ -118,6 +151,10 @@ try{
   await setValue(page,'[data-role=composer]','第三方草稿')
   await toggle('example-chat',false)
   await app.close()
+  const original=fixtureData(home,'example-chat','workspace.json')
+  const owner=path.basename(path.dirname(original))
+  const bytes=await readFile(original,'utf8')
+  assert.ok(bytes.includes('第三方草稿'))
   const dir=path.join(home,'plugins','example-chat')
   const manifest=path.join(dir,'plugin.json'),entry=path.join(dir,'main.js')
   const spec=JSON.parse(await readFile(manifest,'utf8'))
@@ -128,6 +165,26 @@ try{
   await toggle('example-chat',true)
   page=await app.main.workspace('example-chat')
   await wait("document.body.dataset.version==='2.0.1'")
+  const isolated=async()=>{
+    await wait('!!'+role('composer'))
+    assert.equal(await ui(role('composer')+'.value'),'')
+    assert.equal(await ui("document.body.innerText.includes('第三方草稿')"),false)
+  }
+  await isolated()
+  await toggle('example-chat',false)
+  if(app.denyNextReview){
+    await transfer('example-chat',owner,true)
+    await toggle('example-chat',true)
+    page=await app.main.workspace('example-chat')
+    await isolated()
+    await toggle('example-chat',false)
+    console.log('PASS denied transfer leaves the original draft private after reactivation')
+  }
+  await transfer('example-chat',owner)
+  await toggle('example-chat',true)
+  page=await app.main.workspace('example-chat')
+  assert.equal(await readFile(original,'utf8'),bytes)
+  console.log('PASS changed code gets no drafts by name, approved transfer preserves the old file')
   await wait(role('draft-item')+"?.textContent.includes('第三方草稿')")
   await click('draft-item')
   await wait(role('composer')+".value==='第三方草稿'")

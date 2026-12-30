@@ -70,6 +70,29 @@ pub(crate) fn serve(
         runtime.tasks.clone(),
     ));
     let (log_tx, log_rx) = std::sync::mpsc::sync_channel::<Request>(8);
+    // Serialize edits with imports, away from the task and hotkey loop.
+    let (store_tx, store_rx) = std::sync::mpsc::sync_channel::<(
+        Request,
+        Option<Box<crate::plugins::workspace_data::Transfer>>,
+    )>(16);
+    let store_directory = directory.clone();
+    let store_proxy = proxy.clone();
+    let pages = runtime.tasks.clone();
+    let writer = thread::Builder::new()
+        .name("workspace-storage".into())
+        .spawn(move || {
+            while let Ok((request, approval)) = store_rx.recv() {
+                let catalog = store_directory.snapshot();
+                let result = if !pages.in_epoch(&request.epoch) {
+                    Err("原工作区页面已关闭。".into())
+                } else if let Some(transfer) = approval {
+                    transfer.apply(&catalog)
+                } else {
+                    catalog.workspace(&request.method, &request.params)
+                };
+                reply(&store_proxy, &request.epoch, request.id, result);
+            }
+        });
     // Keep archive validation, staging and rollback off the live task and approval loop.
     let (update_tx, update_rx) = std::sync::mpsc::sync_channel::<Request>(4);
     // An idle or hidden WebView may not drive another window event. Wake the
@@ -196,6 +219,23 @@ pub(crate) fn serve(
             };
             if let Some(admission) = message.service {
                 hub.route(&request, admission);
+                continue;
+            }
+            if request.method == "plugins.storage" || request.method.starts_with("plugins.storage.")
+            {
+                // A raw transfer without its native review cannot invoke apply.
+                if let Err(error) = store_tx.try_send((request, message.transfer)) {
+                    let (req, _) = match error {
+                        std::sync::mpsc::TrySendError::Full(job)
+                        | std::sync::mpsc::TrySendError::Disconnected(job) => job,
+                    };
+                    reply(
+                        &proxy,
+                        &req.epoch,
+                        req.id,
+                        Err("工作区存储繁忙或不可用，请稍后重试。".into()),
+                    );
+                }
                 continue;
             }
             if let Some(proposal) = message.selection {
@@ -369,6 +409,10 @@ pub(crate) fn serve(
             _ => Err("无法识别此操作。".into()),
         };
         reply(&proxy, &request.epoch, request.id, result);
+    }
+    drop(store_tx);
+    if let Ok(writer) = writer {
+        let _ = writer.join();
     }
     drop(views);
     drop(hub);

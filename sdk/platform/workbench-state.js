@@ -10,18 +10,60 @@ export function catalogOrder() {
   }
 }
 
-// Only the host build supplies the legacy keys. An installed manifest cannot
-// request access to a different plugin's namespace or shared browser storage.
-export function migrateWorkspaceStorage(db,id,{keys=[],prefixes=[]}){
-  const oldMarker='workbench.migrated.workspace.v2'
-  const marker=oldMarker+'.'+id
-  if(db.getItem(oldMarker)||db.getItem(marker))return
-  const dest='workbench.plugin.'+id.length+':'+id+'.storage.'
-  for(const key of Object.keys(db)){
-    if(!keys.includes(key)&&!prefixes.some(prefix=>key.startsWith(prefix)))continue
-    if(db.getItem(dest+key)===null)db.setItem(dest+key,JSON.stringify(db.getItem(key)))
+const categories=['storage','configuration']
+
+// The browser is now a read-only historical source. Raw (pre-namespace)
+// keys must come from the host's frozen, verified migration rules.
+export function legacyWorkspaceValues(db,id,permissions,{keys=[],prefixes=[]}={}){
+  const marker='workbench.migrated.workspace.v2'
+  const raw=permissions.includes('storage')&&!db.getItem(marker)&&!db.getItem(marker+'.'+id)
+  const prefix='workbench.plugin.'+id.length+':'+id+'.'
+  const values={storage:new Map(),configuration:new Map()}
+  let unreadable=0
+  for(const key of Object.keys(db).sort()){
+    const value=db.getItem(key)
+    if(value===null)continue
+    if(raw&&(keys.includes(key)||prefixes.some(p=>key.startsWith(p)))&&!values.storage.has(key))
+      values.storage.set(key,value)
+    for(const kind of categories){
+      if(!permissions.includes(kind)||!key.startsWith(prefix+kind+'.'))continue
+      const name=key.slice(prefix.length+kind.length+1)
+      try{values[kind].set(name,JSON.parse(value))}
+      catch{values[kind].delete(name);unreadable++}
+    }
   }
-  db.setItem(marker,'1')
+  return {storage:[...values.storage],configuration:[...values.configuration],unreadable}
+}
+
+// One host revision covers both permissions. Queue the second write only
+// after the first receipt is known, including during lifecycle flushes.
+export function workspaceStores(snapshot,require,write){
+  let tail=Promise.resolve(),revision=snapshot?.revision
+  function open(kind){
+    const data=new Map(snapshot?.[kind])
+    function commit(op,key,value){
+      require(kind)
+      const next=tail.then(async()=>{
+        require(kind)
+        const change={op,kind,key,expected:revision}
+        if(op==='set')change.value=value
+        const receipt=await write(change)
+        if(!receipt?.revision)throw Error('缺少工作区保存回执，请重新打开工作区核实。')
+        revision=receipt.revision
+        if(op==='set')data.set(key,value)
+        else data.delete(key)
+      })
+      tail=next.catch(()=>{})
+      return next
+    }
+    return {
+      entries(){require(kind);return structuredClone([...data])},
+      get(key){require(kind);return structuredClone(data.get(key)??null)},
+      set(key,value){return commit('set',key,structuredClone(value))},
+      delete(key){return commit('delete',key)}
+    }
+  }
+  return {configuration:open('configuration'),storage:open('storage')}
 }
 
 // Frontend and service discovery may already be useful during a cold scan.

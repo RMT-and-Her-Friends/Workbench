@@ -80,6 +80,10 @@ impl Owner {
         self.location.join("tools")
     }
 
+    pub(in crate::plugins) fn location(&self) -> &Path {
+        &self.location
+    }
+
     pub(in crate::plugins) fn prepare(&self) -> Result<(), String> {
         // Validate the directory before creating any children. Both location
         // components are derived from the validated installation above.

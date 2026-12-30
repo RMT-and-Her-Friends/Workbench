@@ -371,6 +371,32 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       message((provider?'已选择 '+provider.plugin:'已解除选择')+'。'+client.name+' 仍已停用。')
     })
   }
+  async function showRetained(plugin){
+    const {offers,unavailable,unreadable,browserUnavailable}=await pluginsRuntime.retained(plugin)
+    const list=h('div','update-list')
+    for(const offer of offers){
+      const origin=offer.source==='browser'?'早期浏览器资料 · 来源无法核实':'其他安装 · '+offer.source.slice(0,12)
+      const counts='工作区存储 '+offer.storage+' 项 · 配置 '+offer.configuration+' 项'
+      const row=h('div','update-row',h('div','',h('bdi','',origin),
+        h('small','',counts),h('small','','资料指纹 '+offer.fingerprint)),
+        action('transfer','核对并迁入',()=>run(async()=>{
+          const done=await offer.apply()
+          render()
+          locate(plugin.name)
+          message('已迁入 '+(done.storage+done.configuration)+' 项。原件已保留，插件仍处于停用状态。')
+        })))
+      row.dataset.origin=offer.source
+      list.append(row)
+    }
+    if(!offers.length)list.append(paragraph('没有可补充的资料。'))
+    if(unavailable)list.append(paragraph(unavailable+' 份资料无法核实，已保留原件。',true))
+    if(unreadable)list.append(paragraph('已跳过 '+unreadable+' 条不可读的浏览器记录。',true))
+    if(browserUnavailable)list.append(paragraph('无法访问早期浏览器资料，请检查本地存储。',true))
+    body.replaceChildren(h('strong','',plugin.name+' · 迁入留存资料'),
+      paragraph('仅补充当前安装缺少的项目。迁入后，此插件可读取原来的草稿和个人设置。请核对来源和目标。',true),
+      list,buttons(action('back','返回',back)))
+    dialog.scrollTop=0
+  }
   function showProviders(client){
     message('')
     const list=h('div','update-list')
@@ -579,6 +605,8 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       row.dataset.keywords=(row.textContent+' '+(p.description||'')).toLowerCase()
       const settings=p.enabled&&pluginsRuntime?.settings(p.name)
       if(settings)row.append(action('settings','设置',()=>pluginsRuntime.execute(settings)))
+      if(!p.enabled&&p.workspaceStorage&&pluginsRuntime?.retained)
+        row.append(action('retained','留存资料',()=>run(()=>showRetained(p))))
       if(p.serviceRequirements?.length){
         const missing=p.serviceRequirements.filter(need=>need.required&&!need.choices.some(c=>
           c.plugin===need.selected?.plugin&&c.stamp===need.selected.stamp))
@@ -621,7 +649,7 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
     list.append(empty)
     const all=section==='available'&&updates.length?action('all','全部更新',()=>reviewOnline(updates),true):null
     body.replaceChildren(nav,h('div','plugin-toolbar',search,checkButton(),choose,all),
-      h('small','',sourceName()+' · '+channelName()+' · 停用插件后可回退或卸载'),list)
+      h('small','',sourceName()+' · '+channelName()+' · 停用插件后可迁入留存资料、回退或卸载'),list)
     filter()
   }
   function back(){message('');render()}

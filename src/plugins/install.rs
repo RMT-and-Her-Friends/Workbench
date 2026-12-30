@@ -388,6 +388,11 @@ fn publish_zip(
     let source = publication.source;
     let signed = source == "optional";
     let name = preview["name"].as_str().unwrap();
+    let mut publication = publication;
+    if source == "local" && frontend::Defaults::new(bundled, None).identifies_frontend(name, bytes)
+    {
+        publication.data = Some(&data::Lineage::Distribution);
+    }
     let _lock = target.area.lock()?;
     let stage = target.area.stage(name, &package.layout)?;
     let incoming = stage.join(name);

@@ -2,7 +2,7 @@ import test from 'node:test'
 import {readFileSync} from 'node:fs'
 import {setImmediate as tick} from 'node:timers/promises'
 import assert from 'node:assert/strict'
-import {catalogOrder,migrateWorkspaceStorage} from '../sdk/platform/workbench-state.js'
+import {catalogOrder,legacyWorkspaceValues} from '../sdk/platform/workbench-state.js'
 import {historyReader,historySearch} from '../packs/chat/history.js'
 import {draftBook} from '../packs/chat/drafts.js'
 import {conversationWrites,finishWrites} from '../packs/chat/conversation-writes.js'
@@ -278,24 +278,21 @@ test('late disk search cannot override a new query or edits in memory',async t=>
   assert.ok(filter.matches({id:'a',title:''}))
 })
 
-test('legacy workspace drafts and layout migrate once and keep newer writes',()=>{
+test('frozen legacy rules preserve newer records and respect an earlier migration marker',()=>{
   const draft='ai.drafts.v1.a',sidebar='sidebar.macroActions'
   const chat='workbench.plugin.8:rmt-chat.storage.'+draft
   const macro='workbench.plugin.9:rmt-macro.storage.'+sidebar
   const db={[draft]:'old',[sidebar]:'true',[macro]:'"new"',unrelated:'local',
-    getItem(key){return this[key]??null},setItem(key,value){this[key]=value}}
+    getItem(key){return this[key]??null},setItem:assert.fail}
   const rules=JSON.parse(readFileSync(new URL('../migrations/workspace-storage.json',import.meta.url),'utf8'))
-  const migrate=name=>migrateWorkspaceStorage(db,'rmt-'+name,rules['rmt-'+name])
-  migrate('macro')
+  const read=name=>legacyWorkspaceValues(db,'rmt-'+name,['storage'],rules['rmt-'+name]).storage
+  assert.deepEqual(read('macro'),[[sidebar,'new']])
+  assert.deepEqual(read('chat'),[[draft,'old']])
   assert.equal(db[chat],undefined)
-  migrate('chat')
-  assert.equal(db[chat],'"old"')
-  assert.equal(db[macro],'"new"')
-  delete db[chat]
-  migrate('chat')
-  assert.equal(db[chat],undefined)
+  assert.deepEqual(legacyWorkspaceValues(db,'other',['storage']).storage,[])
+  db['workbench.migrated.workspace.v2.rmt-chat']='1'
+  assert.deepEqual(read('chat'),[])
   assert.equal(db[draft],'old')
-  assert.ok(!Object.keys(db).some(k=>k.endsWith('.unrelated')))
 })
 
 test('a malformed launch receipt preserves the prompt and requests exactly one stop',async()=>{

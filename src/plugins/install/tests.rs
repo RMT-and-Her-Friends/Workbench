@@ -1,5 +1,6 @@
 use super::*;
 mod data;
+mod workspace;
 use std::io::{Cursor, Write};
 use zip::{ZipWriter, write::SimpleFileOptions};
 

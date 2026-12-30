@@ -304,6 +304,15 @@ impl<'a> Defaults<'a> {
             packages,
         }
     }
+    // The archive transport does not determine storage ownership. A local
+    // reinstall can independently prove the exact distributed frontend by
+    // verifying every file against the compiled distribution inventory.
+    pub(super) fn identifies_frontend(&self, name: &str, bytes: &[u8]) -> bool {
+        self.packages
+            .get(name)
+            .is_some_and(|spec| !spec.service && verified(bytes, &spec.files))
+    }
+
     fn path(&self, name: &str, spec: &DefaultPackage) -> std::path::PathBuf {
         if !spec.service {
             return self.bundled.join(format!("{name}.zip"));

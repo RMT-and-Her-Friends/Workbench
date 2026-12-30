@@ -1,6 +1,6 @@
 use crate::{
     host,
-    plugins::service::selection::Proposal,
+    plugins::{service::selection::Proposal, workspace_data::Transfer},
     services::{Admission, Cancellation, Gateway},
 };
 use serde_json::json;
@@ -17,6 +17,7 @@ pub(crate) struct Message {
     pub raw: String,
     pub service: Option<Admission>,
     pub selection: Option<Box<Proposal>>,
+    pub transfer: Option<Box<Transfer>>,
 }
 impl From<&str> for Message {
     fn from(raw: &str) -> Self {
@@ -24,6 +25,7 @@ impl From<&str> for Message {
             raw: raw.into(),
             service: None,
             selection: None,
+            transfer: None,
         }
     }
 }
@@ -37,6 +39,7 @@ enum ReviewTarget {
     Request(Option<Admission>),
     Handover(Admission),
     Selection(Box<Proposal>),
+    Transfer(Box<Transfer>),
 }
 
 struct Review {
@@ -175,6 +178,14 @@ impl Inbox {
                     admission.approve_handover();
                     self.forward(tx, raw, Some((&req, admission)))
                 }
+                ReviewTarget::Transfer(proposal) => {
+                    if req.method != "plugins.storage.transfer" {
+                        return Some(host::failure(raw, "invalid"));
+                    }
+                    let mut message = Message::from(raw);
+                    message.transfer = Some(proposal);
+                    Self::send(tx, raw, message)
+                }
                 ReviewTarget::Selection(proposal) => {
                     if req.method != "services.bind" {
                         return Some(host::failure(raw, "invalid"));
@@ -216,6 +227,22 @@ impl Inbox {
             let mut recovery = None;
             let bound;
             let mut raw = raw;
+            let transfer = if req.method == "plugins.storage.transfer" {
+                if self.events.is_none() {
+                    return Some(host::failure(raw, "notDispatched"));
+                }
+                let Some(catalog) = self.runtime.gateway.get().and_then(Gateway::snapshot) else {
+                    return Some(host::failure(raw, "disconnected"));
+                };
+                match Transfer::review(&catalog, &req.params) {
+                    Ok(transfer) => Some(transfer),
+                    Err(detail) => {
+                        return Some(host::response(&req.epoch, req.id, Err(detail)).to_string());
+                    }
+                }
+            } else {
+                None
+            };
             let selection = if req.method == "services.bind" {
                 let Some(catalog) = self.runtime.gateway.get().and_then(Gateway::snapshot) else {
                     return Some(host::failure(raw, "disconnected"));
@@ -325,6 +352,11 @@ impl Inbox {
             if let Some(events) = &self.events
                 && let Some(plan) = recovery
                     .or_else(|| {
+                        transfer
+                            .as_ref()
+                            .map(|p| crate::review::Plan::storage(p.text()))
+                    })
+                    .or_else(|| {
                         selection
                             .as_ref()
                             .map(|p| crate::review::Plan::selection(&p.text))
@@ -343,12 +375,16 @@ impl Inbox {
                     })
                     .or_else(|| crate::review::plan(&req, &contract))
             {
-                let target = match (selection, admission) {
-                    (Some(p), _) => ReviewTarget::Selection(p),
-                    (None, Some(call)) if call.handover_text().is_some() => {
-                        ReviewTarget::Handover(call)
+                let target = if let Some(transfer) = transfer {
+                    ReviewTarget::Transfer(transfer)
+                } else {
+                    match (selection, admission) {
+                        (Some(p), _) => ReviewTarget::Selection(p),
+                        (None, Some(call)) if call.handover_text().is_some() => {
+                            ReviewTarget::Handover(call)
+                        }
+                        (None, call) => ReviewTarget::Request(call),
                     }
-                    (None, call) => ReviewTarget::Request(call),
                 };
                 let Some(serial) = self.start_review(&req, target) else {
                     return Some(host::failure(raw, "stateBusy"));
@@ -426,6 +462,16 @@ impl Inbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_browser_cannot_confirm_its_own_transfer_when_native_review_is_unavailable() {
+        let inbox = Inbox::default();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let raw = r#"{"epoch":"page","id":8,"method":"plugins.storage.transfer","params":{"confirmed":true}}"#;
+        let error = inbox.dispatch(&tx, raw).unwrap();
+        assert!(error.contains("notDispatched"));
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn cancelled_prompt_cannot_forward_a_late_approval_or_steal_the_next_prompt() {

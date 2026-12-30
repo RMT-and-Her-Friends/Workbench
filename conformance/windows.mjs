@@ -255,6 +255,15 @@ function startProcess({ home, port, args = [], executable=exe }) {
 }
 
 function reviewDecision(run,{kind,text}){
+  if(kind==='storage'){
+    text=String(text).replaceAll('\r\n','\n')
+    if(!reviewPipe||process.env.RMT_TEST_SUITE!=='workspace-plugins'||
+       !/\n目标插件　(?:example-chat|plain-editor)\n目标内容指纹　[a-f0-9]{64}\n/.test(text))return false
+    run.reviews.push({kind,text})
+    const deny=run.denyReview===kind
+    if(deny)delete run.denyReview
+    return !deny
+  }
   if(reviewPipe&&process.env.RMT_TEST_SUITE==='service-bindings'&&typeof text==='string'){
     text=text.replaceAll('\r\n','\n')
     if(kind==='handover'&&text.includes('原工作区　meter-client-measure　')&&text.includes('接管工作区　meter-assistant　')&&

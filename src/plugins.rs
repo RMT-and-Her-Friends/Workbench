@@ -11,6 +11,7 @@ pub(crate) use directory::{Directory, Publication, Publisher};
 mod skill;
 pub(crate) mod stdio;
 mod tool_metadata;
+pub(crate) mod workspace_data;
 
 pub(crate) use rmt_workbench::platform::host_info;
 use rmt_workbench::platform::{Assessment, Environment, Node};
@@ -717,6 +718,7 @@ impl Plugin {
 
     pub(crate) fn package_view(&self) -> Value {
         json!({"name":self.name,"displayName":self.display_name,"version":self.version,"frontend":self.frontend.is_some(),"runtimeService":self.runtime,
+            "workspaceStorage":self.workspace_storage(),
             "description":self.description,"requires":self.requires,
               "platform":self.assessment.view(),"runtime":self.assessment.node.as_ref().map(Node::view),"warnings":self.warnings,
             "compatible":self.assessment.problem.is_none(),"compatibilityError":self.assessment.problem,
