@@ -75,6 +75,25 @@ await connect({taskIdentity:1,taskAdmission:1},async({send,begin,next})=>{
 })
 console.log('PASS native service task admission, query, cancellation, delayed frames and disconnect')
 
+for(const enabled of [false,true]){
+  await connect({taskIdentity:1,taskAdmission:1,taskContinuation:1,...(enabled?{taskIndicator:1}:{})},async({send,next})=>{
+    send({method:'echo.admitted',taskOrigin:true,id:13,params:{indicator:true}})
+    if(!enabled){
+      assert.match((await next()).error.detail,/tasks\.indicator\.v1/)
+      return
+    }
+    const registration=await next()
+    assert.equal(registration.indicator,true)
+    assert.equal(registration.fromCall,13)
+    send({taskAdmission:{request:registration.id,state:'active',taskId:'proof'}})
+    assert.equal((await next()).state,'running')
+    assert.equal((await next()).value.taskId,'proof')
+    send({control:'stop',run:registration.id})
+    assert.equal((await next()).state,'stopped')
+  })
+}
+console.log('PASS native service requires continuous indication on the original call and refuses an old peer')
+
 await connect({taskIdentity:1,taskAdmission:1,taskContinuation:1},async({send,next})=>{
   send({method:'echo.admitted',taskOrigin:true,id:20})
   const first=await next()

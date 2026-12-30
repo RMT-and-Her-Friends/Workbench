@@ -67,6 +67,11 @@ function taskProvider(hello,send,lifetime,reserved){
     if(reserved())throw Error('正在准备停用或重启')
     lifetime.throwIfAborted()
     const id=runId(info.id),meta=metadata(info)
+    if(info.indicator!==undefined&&typeof info.indicator!=='boolean')throw TypeError('持续提示要求无效')
+    if(info.indicator===true){
+      if(!admission||hello.taskIndicator!==1)throw Error('持续提示需要 tasks.indicator.v1 与确认登记')
+      meta.indicator=true
+    }
     const wire=admission??(separateHandles?randomUUID():id)
     const binding={id:wire,...(separateHandles?{runId:id}:{})}
     const {stop,pause,resume}=info

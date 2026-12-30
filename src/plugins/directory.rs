@@ -37,6 +37,55 @@ impl Deref for Publication {
 }
 
 impl Publication {
+    #[cfg(windows)]
+    pub(crate) fn task_window_active(&self, id: &str) -> bool {
+        self.activations.values().any(|a| a.id() == id)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn task_windows(&self, last: &mut Vec<String>) -> Option<Vec<Value>> {
+        let list: Vec<_> = self
+            .plugins
+            .iter()
+            .filter(|p| p.enabled)
+            .filter_map(|p| {
+                let module = p.frontend.as_ref()?;
+                let m = &module["manifest"];
+                let permissions = m["permissions"].as_array()?;
+                let has = |name: &str| permissions.iter().any(|v| v == name);
+                let id = self.activation(&p.name, &p.stamp)?.id();
+                (m["window"]["feed"] == "tasks.summary"
+                    && has("tasks.summary")
+                    && has("windows.overlay")
+                    && module["html"].is_string())
+                .then_some((
+                    id,
+                    &p.stamp,
+                    module,
+                    has("tasks.control"),
+                    has("tasks.indicator"),
+                ))
+            })
+            .take(16)
+            .collect();
+        if last
+            .iter()
+            .map(String::as_str)
+            .eq(list.iter().map(|row| row.0))
+        {
+            return None;
+        }
+        *last = list.iter().map(|row| row.0.to_owned()).collect();
+        Some(
+            list.into_iter()
+                .map(|(id, stamp, m, control, indicator)| {
+                    json!({"activation":id,"stamp":stamp,"options":m["manifest"]["window"],
+              "html":m["html"],"control":control,"indicator":indicator})
+                })
+                .collect(),
+        )
+    }
+
     /// Preserve a live activation across unrelated scans. Re-enabling even
     /// byte-for-byte identical content must not recover an old approval.
     pub fn activation(&self, name: &str, stamp: &str) -> Option<&Activation> {
@@ -162,38 +211,6 @@ impl Catalog {
             });
         let p = matches.next()?;
         matches.next().is_none().then_some(p)
-    }
-    #[cfg(windows)]
-    pub(crate) fn task_windows(&self, last: &mut Vec<String>) -> Option<Vec<Value>> {
-        let list: Vec<_> = self
-            .plugins
-            .iter()
-            .filter(|p| p.enabled)
-            .filter_map(|p| {
-                let module = p.frontend.as_ref()?;
-                let m = &module["manifest"];
-                let permissions = m["permissions"].as_array()?;
-                let has = |name: &str| permissions.iter().any(|v| v == name);
-                (m["window"]["feed"] == "tasks.summary"
-                    && has("tasks.summary")
-                    && has("windows.overlay")
-                    && module["html"].is_string())
-                .then_some((&p.stamp, module, has("tasks.control")))
-            })
-            .take(16)
-            .collect();
-        if last.iter().eq(list.iter().map(|(stamp, _, _)| *stamp)) {
-            return None;
-        }
-        *last = list.iter().map(|(stamp, _, _)| (*stamp).clone()).collect();
-        Some(
-            list.into_iter()
-                .map(|(stamp, m, control)| {
-                    json!({"stamp":stamp,"options":m["manifest"]["window"],
-            "html":m["html"],"control":control})
-                })
-                .collect(),
-        )
     }
     // Permission and liveness checks do not read or clone installed UI bytes.
     pub(crate) fn with_frontend<T>(

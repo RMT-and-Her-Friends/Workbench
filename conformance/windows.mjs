@@ -280,11 +280,19 @@ function reviewDecision(run,{kind,text}){
         text.includes('服务　measure\n')
       return !deny&&expected&&text.includes('Sample export')&&text.includes('Sample measure')
     }
+    if(kind==='enable'&&/插件　meter-(?:transfer|sender|screen)\n/.test(text)){
+      run.reviews.push({kind,text})
+      if(text.includes('插件　meter-screen\n'))return text.includes('确认正在持续显示任务状态')&&!text.includes('控制可见任务的暂停、继续和停止')
+      if(text.includes('插件　meter-transfer\n'))return text.includes('提供服务　transfer v1 · example.lab / transfer')
+      return text.includes('插件　meter-sender\n')
+    }
     if(kind==='binding'||kind==='enable'&&/插件　meter-(?:north|south|east|other|left|right|pair|assistant|client-(?:measure|export))\n/.test(text)){
       run.reviews.push({kind,text})
       if(kind==='enable')return true
       const deny=run.denyReview===kind
       if(deny)delete run.denyReview
+      if(/消费方　meter-sender　[a-f0-9]{64}\n服务　transfer v1\n契约　example.lab \/ transfer\n/.test(text))
+        return !deny&&/新选择　meter-transfer　[a-f0-9]{64}\n/.test(text)
       if(/消费方　meter-assistant　[a-f0-9]{64}\n服务　measure v1\n契约　sample.lab \/ measure\n/.test(text))
         return !deny&&/新选择　meter-pair　[a-f0-9]{64}\n/.test(text)
       if(/消费方　meter-client-(measure|export)　[a-f0-9]{64}\n服务　\1 v[12]\n契约　sample.lab \/ \1\n/.test(text))

@@ -17,6 +17,7 @@
       "tasks.v1",
       "tasks.admission.v1",
       "tasks.visibility.v1",
+      "tasks.indicator.v1",
       "tasks.continuation.v1",
       "tasks.handover.v1",
       "services.v1",

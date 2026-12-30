@@ -1,5 +1,6 @@
 //! Non-activating plugin windows. Each gets a private message channel
 //! without access to the main WebView IPC bridge.
+mod indicator;
 use crate::{chrome, geometry::work_area, host};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -311,6 +312,8 @@ pub struct TaskWindows {
 struct TaskWindow {
     surface: Surface,
     stamp: String,
+    activation: String,
+    indicator: Option<indicator::Indicator>,
     control: bool,
     subscription: Option<Value>,
     placement: Option<Value>,
@@ -324,14 +327,21 @@ impl TaskWindows {
         target: &EventLoopWindowTarget<host::Event>,
         context: &mut WebContext,
         proxy: &host::Proxy,
+        inbox: &host::inbox::Inbox,
     ) {
-        self.live
-            .retain(|_, w| list.iter().any(|m| m["stamp"] == w.stamp));
+        self.live.retain(|key, w| {
+            let keep = list.iter().any(|m| m["activation"] == w.activation);
+            if !keep && let Some(probe) = &mut w.indicator {
+                probe.withdraw(key, inbox);
+            }
+            keep
+        });
         for m in list {
-            let Some(stamp) = m["stamp"].as_str() else {
+            let (Some(stamp), Some(activation)) = (m["stamp"].as_str(), m["activation"].as_str())
+            else {
                 continue;
             };
-            if self.live.values().any(|w| w.stamp == stamp) {
+            if self.live.values().any(|w| w.activation == activation) {
                 continue;
             }
             let key = format!("feed:{}", rmt_workbench::storage::unique());
@@ -348,6 +358,8 @@ impl TaskWindows {
                     TaskWindow {
                         surface,
                         stamp: stamp.into(),
+                        activation: activation.into(),
+                        indicator: (m["indicator"] == true).then(indicator::Indicator::default),
                         control: m["control"] == true,
                         subscription: None,
                         placement: None,
@@ -391,7 +403,13 @@ impl TaskWindows {
         let Some(w) = self.live.get_mut(key) else {
             return key.starts_with("feed:");
         };
+        if !inbox.task_window_active(&w.activation) {
+            return true;
+        }
         if raw == "ready" {
+            if let Some(probe) = &mut w.indicator {
+                probe.withdraw(key, inbox);
+            }
             w.surface.ready = true;
             w.dirty = true;
             return true;
@@ -399,7 +417,11 @@ impl TaskWindows {
         let Ok(msg) = serde_json::from_str::<Value>(raw) else {
             return true;
         };
-        if let Some(h) = msg["height"].as_u64() {
+        if msg.get("indicator").is_some() {
+            if let Some(probe) = &mut w.indicator {
+                probe.answer(key, &w.surface, &msg, inbox);
+            }
+        } else if let Some(h) = msg["height"].as_u64() {
             let height = h.clamp(32, 720) as f64;
             if height != w.surface.height {
                 w.surface.height = height;
@@ -411,6 +433,9 @@ impl TaskWindows {
         } else if let Some(show) = msg["visible"].as_bool() {
             w.placement = show.then_some(msg);
             if !show {
+                if let Some(probe) = &mut w.indicator {
+                    probe.withdraw(key, inbox);
+                }
                 w.surface.visible(false)
             }
             w.next = show.then(Instant::now);
@@ -456,8 +481,15 @@ impl TaskWindows {
     pub fn tick(&mut self, main: &Window, inbox: &host::inbox::Inbox) -> Option<Instant> {
         let now = Instant::now();
         self.live
-            .values_mut()
-            .filter_map(|w| {
+            .iter_mut()
+            .filter_map(|(key, w)| {
+                if !inbox.task_window_active(&w.activation) {
+                    if let Some(probe) = &mut w.indicator {
+                        probe.withdraw(key, inbox);
+                    }
+                    w.surface.visible(false);
+                    return None;
+                }
                 if !w.surface.ready {
                     return None;
                 }
@@ -491,7 +523,10 @@ impl TaskWindows {
                     w.surface.visible(visible);
                     w.next = Some(now + Duration::from_millis(750));
                 }
-                w.next
+                let poll = w.indicator.as_mut().and_then(|probe| {
+                    probe.poll(key, &w.surface, w.subscription.as_ref(), inbox, now)
+                });
+                w.next.into_iter().chain(poll).min()
             })
             .min()
     }

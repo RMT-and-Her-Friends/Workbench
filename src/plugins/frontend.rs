@@ -81,6 +81,14 @@ pub(super) fn read_module(
     let permissions = manifest["permissions"].as_array().ok_or(invalid)?;
     validate_required_operations(manifest)?;
     validate_initializers(manifest)?;
+    if permissions.iter().any(|p| p == "tasks.indicator")
+        && (manifest["window"]["feed"] != "tasks.summary"
+            || !["tasks.summary", "windows.overlay"]
+                .iter()
+                .all(|key| permissions.iter().any(|p| p == *key)))
+    {
+        return Err("持续提示需要独立的任务摘要窗口。".into());
+    }
     if permissions.iter().any(|p| p == "tasks.render")
         && !permissions.iter().any(|p| p == "tasks.read")
     {
@@ -108,6 +116,7 @@ pub(super) fn read_module(
                         | "tasks.own"
                         | "tasks.service"
                         | "tasks.render"
+                        | "tasks.indicator"
                         | "tasks.summary"
                         | "tasks.control"
                         | "tasks.handover"

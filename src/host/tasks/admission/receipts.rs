@@ -33,9 +33,15 @@ impl Service {
         n: u64,
         patch: Value,
     ) {
+        self.check_indicators(std::time::Instant::now());
         let status = self
             .register_or_query(key, &channel, n, patch)
             .unwrap_or(AdmissionState::Rejected);
+        if let AdmissionState::Active { task_id } = &status
+            && self.admissions.indicators.waiting(task_id)
+        {
+            return;
+        }
         let response = AdmissionReceipt { request: n, status };
         channel.reply(json!({"taskAdmission":response}));
     }
@@ -109,11 +115,15 @@ impl Service {
                 return None;
             }
             let task_id = live.task.clone();
-            return Some(if self.current(&key)?.state == State::Stopping {
-                AdmissionState::Stopping { task_id }
-            } else {
-                AdmissionState::Active { task_id }
-            });
+            return Some(
+                if self.current(&key)?.state == State::Stopping
+                    || self.admissions.indicators.lost(&task_id)
+                {
+                    AdmissionState::Stopping { task_id }
+                } else {
+                    AdmissionState::Active { task_id }
+                },
+            );
         }
         if let Some((id, original)) = self
             .admissions

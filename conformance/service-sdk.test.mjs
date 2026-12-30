@@ -855,3 +855,42 @@ test('an accepted handover is an explicit proposal for a live task, never a page
   assert.ok((await next()).error)
   await close()
 })
+
+test('a continuous indicator is negotiated before work and has no one-way fallback',{timeout:8000},async t=>{
+  for(const enabled of [false,true]){
+    const {request,send,next,close}=await start(t,ctx=>{
+      let effects=0
+      const info={id:'same',name:'sync',indicator:true,stop(){}}
+      ctx.register('direct',()=>ctx.tasks.start(info).id)
+      ctx.register('launch',async()=>{
+        const job=await ctx.tasks.admit(info)
+        effects++
+        return job.taskId
+      })
+      ctx.register('effects',()=>effects)
+    },{taskSource:'test',taskIdentity:1,taskAdmission:1,...(enabled?{taskIndicator:1}:{})})
+    request(1,'direct')
+    assert.match((await next()).error.detail,/tasks\.indicator\.v1/)
+    request(2,'launch')
+    if(enabled){
+      const pending=await next()
+      assert.equal(pending.indicator,true)
+      assert.equal(pending.state,'queued')
+      request(3,'effects')
+      assert.equal((await next()).value,0)
+      send({taskAdmission:{request:pending.id,state:'rejected'}})
+      assert.ok((await next()).error)
+      request(4,'launch')
+      const second=await next()
+      send({taskAdmission:{request:second.id,state:'active',taskId:'visible'}})
+      assert.equal((await next()).state,'running')
+      assert.equal((await next()).value,'visible')
+      send({control:'stop',run:second.id})
+      assert.equal((await next()).state,'stopping')
+      assert.equal((await next()).state,'stopped')
+    }else assert.match((await next()).error.detail,/tasks\.indicator\.v1/)
+    request(5,'effects')
+    assert.equal((await next()).value,enabled?1:0)
+    await close()
+  }
+})

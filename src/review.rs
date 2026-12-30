@@ -273,6 +273,10 @@ fn describe_enable(params: &Value, approved: &Value) -> String {
         ("tasks.read", "查看所有来源的任务详情，包括结果和失败记录"),
         ("tasks.control", "控制可见任务的暂停、继续和停止"),
         ("tasks.render", "展示工作区提供的业务操作和确认界面"),
+        (
+            "tasks.indicator",
+            "确认正在持续显示任务状态，可能影响这些任务的启动和停止",
+        ),
         ("tasks.provide", "发布本页面执行的任务"),
         (
             "tasks.handover",

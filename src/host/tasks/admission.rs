@@ -1,6 +1,7 @@
 //! The host's task ID names one admission. A producer's run ID is a
 //! correlation value. Its private connection handle is only for the return
 //! path; it never enters task history, a snapshot or a control request.
+mod indicator;
 mod receipts;
 use super::{INVALID, Service, State, Task};
 use crate::services::TaskChannel;
@@ -16,7 +17,7 @@ pub(super) enum Producer {
     View(String, Option<String>),
 }
 
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Key {
     producer: Producer,
     wire: TaskHandle,
@@ -69,6 +70,7 @@ impl Drop for Live {
 
 #[derive(Default)]
 pub(super) struct Admissions {
+    pub(super) indicators: indicator::Indicators,
     live: HashMap<Key, Live>,
     receipts: HashMap<Producer, receipts::Book>,
 }
@@ -153,6 +155,12 @@ impl Service {
             }
             _ => {}
         }
+        if task.indicator
+            && !(matches!(endpoint, Endpoint::Native(_))
+                && matches!(key.wire, TaskHandle::Admission(_)))
+        {
+            return Err(INVALID.into());
+        }
         let from_call = match &endpoint {
             Endpoint::Native(channel) => channel.origin().map(|o| o.call()),
             _ => None,
@@ -167,12 +175,16 @@ impl Service {
         }
         task.identify()?;
         let id = task.id.clone();
+        let indicator = task.indicator;
         if let Endpoint::Native(channel) = &endpoint {
             task.audience = super::access::Audience::native(channel);
             let name = task.name.clone();
             channel.admit(&id, &name, || self.report("start", task))?;
         } else {
             self.report("start", task)?;
+        }
+        if indicator {
+            self.admissions.indicators.expect(id.clone(), key.clone());
         }
         self.admissions.live.insert(
             key,
@@ -187,6 +199,9 @@ impl Service {
     }
 
     pub(super) fn activity(&mut self, mut task: Task) -> Result<(), String> {
+        if task.indicator {
+            return Err(INVALID.into());
+        }
         task.identify()?;
         self.report("activity", task)
     }
@@ -208,7 +223,9 @@ impl Service {
         }
         let old = self.current(key).ok_or(INVALID)?;
         let terminal = task.state.terminal();
-        if (old.state == State::Stopping && !terminal)
+        if (self.admissions.indicators.waiting(&old.id)
+            && !matches!(task.state, State::Error | State::Stopped))
+            || (old.state == State::Stopping && !terminal)
             || task.run_id.as_deref().is_some_and(|run| run != old.run())
             || old.native != task.native
             || old.external != task.external

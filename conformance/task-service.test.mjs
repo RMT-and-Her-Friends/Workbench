@@ -118,12 +118,13 @@ test('island filters muted sources and sends only display fields, prioritizing a
   const messages=[]
   const settings={enabled:true,muted:['plugin:quiet'],results:false}
   const publish=islandFeed(data=>messages.push(data),settings)
-  const running={id:'a',state:'running',source:'macro',name:'One',canPause:true}
+  const running={id:'a',state:'running',source:'macro',name:'One',canPause:true,indicator:true}
   const approval={id:'b',state:'approval',source:'chat',result:'private',ticket:'secret',owner:'sensitive'}
   publish({active:[running,{...running,id:'c',source:'plugin:quiet'},approval],revision:1,recent:[]})
   const {items,focus}=messages.at(-1)
   assert.equal(focus,'b')
   assert.deepEqual(items.map(t=>t.id),['b','a'])
+  assert.equal(items[1].indicator,true)
   assert.doesNotMatch(JSON.stringify(items),/private|secret|sensitive/)
   settings.enabled=false
   publish({active:[running],recent:[],revision:2})

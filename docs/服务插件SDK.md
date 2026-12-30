@@ -434,6 +434,16 @@ Rust 的工作线程调用 `ctx.admit_task(run_id, name, &cancelled, timeout)`�
 
 新登记按发送次序严格递增，最大序号为 9007199254740991。相同内容重复登记沿用已接纳的任务，内容冲突会被拒绝。连接保留活动登记和最多 128 份已结束的登记回执，优先保留较大序号。超出保留范围后查询可能返回未知，旧序号仍不能重新登记。断线后不能拿另一条连接续发旧登记。需要跨重启核实业务结果时另查操作回执。完整验证见[任务登记与控制验收](任务登记与控制验收.md)。
 
+### 持续状态提示
+
+持续展示是单项任务的启动条件。用它约束需要用户随时看见状态的工作。独立服务声明 `tasks.indicator.v1`、`tasks.admission.v1` 与 `taskSource`。JavaScript 在 `ctx.tasks.admit` 或原调用的 `admitTask` 中传入 `indicator: true` 和停止回调。Rust 用 `ctx.task_client().require_indicator()?`，按需调用 `for_request`，再用 `admit`。必须等到成功回执才能开始工作。旧宿主、仅有单向上报能力或没能确认登记时都应取消。普通任务不用声明此要求。
+
+其他语言先核对握手中的 `taskIndicator: 1`，只在上述数字登记帧里加入 `"indicator":true`。排队时会出现在摘要，首个合格窗口确认显示后才交付 `active`。查询、重发登记和进度上报均不能跳过等待。当前实现允许 3 秒完成首次显示。最后一处显示消失时，宿主按原登记请求停止，执行器完成清理后报告真实结果。不要把请求停止记作已停止。
+
+独立展示插件声明[窗口权限](插件开发.md#任务权限)。宿主向私有窗口推送 `window.onTasks(snapshot,config)`，需持续显示的活动记录带有 `indicator: true`。展示方收到 `window.onTaskIndicator(token)` 后，核对当前帧可见的任务，调用 `window.ipc.postMessage(JSON.stringify({indicator:token,ids}))`。仅回复本窗口正在显示的公开任务号，空数组撤回本窗口的全部确认。不要使用上次结果或包含已折叠、静音、隐藏、超出显示区域的行。窗口无法继续展示时立即发送 `{visible:false}`。宿主核对窗口、启用期、一次性标识及任务范围。超过 2 秒没有续报，原确认失效。工作区与任务中心的普通订阅不会取得这项资格。
+
+参见[灵动岛](../packs/island/window.html)、[独立服务和第二个展示窗口](../conformance/task-indicator.mjs)与[原生示例](../sdk/native/examples/admitted_task.rs)。这里的确认依赖获准运行的窗口如实报告所绘内容。它不能证明用户实际看见了某个像素，也不能代替用户确认操作。
+
 ### 显式声明启动条件
 
 需要等待工具发现的进程声明 `services.startup.v1` 和 `contract.startup.afterDiscovery: true`。必须使用特定工具时，在 `contract.startup.requiredTools` 按 `toolSets` 别名列出 `{plugin,server,rawName}` 数组。宿主分别核对发现状态、工具存在和授权策略。单独拥有工具权限不会让服务等待整轮发现。工具刷新期间仍可变更其他插件，旧目录的迟到结果会被丢弃。

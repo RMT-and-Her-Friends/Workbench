@@ -152,6 +152,7 @@ impl Drop for Task {
 #[derive(Clone, Copy)]
 pub struct Client {
     enabled: bool,
+    indicator: Option<bool>,
     continuation: bool,
     handover: bool,
     from_call: Option<u64>,
@@ -163,6 +164,7 @@ impl ServiceContext {
             enabled: self.task_source.is_some()
                 && self.task_identity == Some(1)
                 && self.task_admission == Some(1),
+            indicator: (self.task_indicator == Some(1)).then_some(false),
             continuation: self.task_continuation == Some(1),
             handover: self.task_handover == Some(1),
             from_call: None,
@@ -207,6 +209,16 @@ impl ServiceContext {
 }
 
 impl Client {
+    /// Require a continuous visible indication for jobs registered by this
+    /// client. A legacy host cannot silently drop the requirement.
+    pub fn require_indicator(mut self) -> Result<Self, String> {
+        *self
+            .indicator
+            .as_mut()
+            .ok_or("持续提示需要 tasks.indicator.v1。")? = true;
+        Ok(self)
+    }
+
     pub fn for_request(mut self, frame: &Value) -> Result<Self, String> {
         let call = frame["id"]
             .as_u64()
@@ -288,6 +300,9 @@ impl Client {
                 can_handover: self.handover,
             };
             let mut record = description.queued();
+            if self.indicator == Some(true) {
+                record["indicator"] = json!(true);
+            }
             if let Some(call) = from_call {
                 record["fromCall"] = json!(call)
             }

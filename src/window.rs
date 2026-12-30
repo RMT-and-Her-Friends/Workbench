@@ -347,7 +347,7 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
             }
             #[cfg(windows)]
             Event::UserEvent(host::Event::TaskWindows(list)) => {
-                task_windows.sync(list, _target, &mut context, &proxy);
+                task_windows.sync(list, _target, &mut context, &proxy, &task_inbox);
             }
             #[cfg(windows)]
             Event::UserEvent(host::Event::SurfaceMessage(key, raw)) => {

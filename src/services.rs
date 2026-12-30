@@ -135,6 +135,7 @@ impl Provider {
             hello["taskSource"] = json!(source);
             hello["taskIdentity"] = json!(1);
             hello["taskAdmission"] = json!(1);
+            hello["taskIndicator"] = json!(1);
             if self.contract["operations"]
                 .as_object()
                 .is_some_and(|ops| ops.values().any(|r| r.get("task").is_some()))
@@ -1215,6 +1216,7 @@ mod tests {
             assert_eq!(handshake["taskSource"], "transfer");
             assert_eq!(handshake["taskIdentity"], 1);
             assert_eq!(handshake["taskAdmission"], 1);
+            assert_eq!(handshake["taskIndicator"], 1);
             assert!(p.task(json!({"id":"a","runId":false})).is_none());
             assert!(p.background);
             assert!(p.task(json!({"id":"a","source":"other"})).is_none());

@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::{
     path::Path,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Default)]
@@ -18,6 +19,7 @@ pub(crate) struct Registry {
 struct State {
     tasks: Service,
     pending: Option<Notice>,
+    watching: bool,
 }
 
 pub(crate) struct Notice {
@@ -36,12 +38,50 @@ impl Registry {
         }
     }
 
+    // The display event loop itself may freeze. Keep one watchdog only
+    // while this ledger has work requiring a visible indicator. Starting
+    // and retiring it use the same lock as the first and last admission.
+    fn watch(&self, state: &mut State) {
+        if state.watching || !state.tasks.admissions.indicators.watching() {
+            return;
+        }
+        let weak = Arc::downgrade(&self.state);
+        let wake = self.wake.as_ref().map(Arc::downgrade);
+        let worker = std::thread::Builder::new()
+            .name("task-indicators".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_millis(125));
+                    let Some(state) = weak.upgrade() else {
+                        break;
+                    };
+                    let registry = Self {
+                        state,
+                        wake: wake.as_ref().and_then(|w| w.upgrade()),
+                    };
+                    registry.change(|tasks| tasks.check_indicators(Instant::now()));
+                    let mut state = registry.state.lock().unwrap();
+                    if !state.tasks.admissions.indicators.watching() {
+                        state.watching = false;
+                        break;
+                    }
+                }
+            });
+        state.watching = worker.is_ok();
+        if !state.watching {
+            // No receipt may be issued if we cannot supervise the entry.
+            state.tasks.unmonitored();
+        }
+    }
+
     fn change<T>(&self, apply: impl FnOnce(&mut Service) -> T) -> T {
         let mut state = self.state.lock().unwrap();
         let tasks = &mut state.tasks;
         let revision = tasks.revision();
         let counts = tasks.counts();
         let result = apply(tasks);
+        self.watch(&mut state);
+        let tasks = &mut state.tasks;
         let Some(mut change) = tasks.changes_since(revision) else {
             return result;
         };
@@ -105,6 +145,10 @@ impl Registry {
             catalog.if_current(|| response = tasks.handle_as(req, &access));
             response
         })
+    }
+    #[cfg(windows)]
+    pub fn shown(&self, surface: &str, ids: &[&str]) {
+        self.change(|tasks| tasks.shown(surface, ids, Instant::now()));
     }
     #[cfg(windows)]
     pub fn summary(&self, known: Option<u64>, control: bool) -> Option<Value> {

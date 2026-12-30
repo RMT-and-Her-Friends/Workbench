@@ -163,10 +163,14 @@ impl Access {
 }
 
 pub(super) fn brief(t: &Task, control: bool) -> Value {
-    json!({"native":t.native,"external":t.external,"id":t.id,"source":t.source,"revision":t.revision,"name":t.name,
+    let mut row = json!({"native":t.native,"external":t.external,"id":t.id,"source":t.source,"revision":t.revision,"name":t.name,
         "state":t.state,"stage":t.stage,"kind":t.kind,"step":t.step,
         "startedAt":t.started_at,"endedAt":t.ended_at,"ms":t.ms,
-        "canPause":control&&t.can_pause,"canResume":control&&t.can_resume,"canStop":control&&t.can_stop})
+        "canPause":control&&t.can_pause,"canResume":control&&t.can_resume,"canStop":control&&t.can_stop});
+    if t.indicator && !t.state.terminal() {
+        row["indicator"] = json!(true);
+    }
+    row
 }
 
 impl Service {

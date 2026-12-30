@@ -99,6 +99,18 @@ impl Inbox {
         }
     }
     #[cfg(windows)]
+    pub fn task_window_active(&self, id: &str) -> bool {
+        self.runtime
+            .gateway
+            .get()
+            .and_then(Gateway::snapshot)
+            .is_some_and(|catalog| catalog.task_window_active(id))
+    }
+    #[cfg(windows)]
+    pub fn shown(&self, surface: &str, ids: &[&str]) {
+        self.runtime.tasks.shown(surface, ids)
+    }
+    #[cfg(windows)]
     pub fn summary(&self, known: Option<u64>, control: bool) -> Option<serde_json::Value> {
         self.runtime.tasks.summary(known, control)
     }

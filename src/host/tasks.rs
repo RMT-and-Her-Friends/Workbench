@@ -62,6 +62,8 @@ struct Task {
     external: bool,
     #[serde(default)]
     native: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    indicator: bool,
     #[serde(default)]
     timeline: Vec<Value>,
     #[serde(default)]
@@ -445,16 +447,13 @@ impl Service {
                 {
                     return Err(INVALID.into());
                 }
-                if !self.admissions.dispatch(id, action)? {
-                    return Ok(json!({"id":id,"source":t.source,"action":action}));
-                }
-                if action == "stop" {
-                    let mut next = t.clone();
-                    next.state = State::Stopping;
-                    next.can_pause = false;
-                    next.can_resume = false;
-                    next.can_stop = false;
-                    self.report("update", next)?;
+                let dispatched = if action == "stop" {
+                    self.request_stop(id)?
+                } else {
+                    self.admissions.dispatch(id, action)?
+                };
+                if !dispatched {
+                    return Ok(json!({"id":id,"source":source,"action":action}));
                 }
                 return Ok(json!({"dispatched":true}));
             }
@@ -499,6 +498,28 @@ impl Service {
         // Only ack, rename and remove reach this point.
         self.commit(true);
         Ok(json!({"revision":self.revision}))
+    }
+
+    fn request_stop(&mut self, id: &str) -> Result<bool, String> {
+        if self.admissions.indicators.waiting(id) {
+            self.reject_before_start(id);
+            return Ok(true);
+        }
+        let mut next = self
+            .active
+            .iter()
+            .find(|t| t.id == id)
+            .ok_or(INVALID)?
+            .clone();
+        if !self.admissions.dispatch(id, "stop")? {
+            return Ok(false);
+        }
+        next.state = State::Stopping;
+        next.can_pause = false;
+        next.can_resume = false;
+        next.can_stop = false;
+        self.report("update", next)?;
+        Ok(true)
     }
 
     fn report(&mut self, op: &str, task: Task) -> Result<(), String> {
@@ -558,6 +579,10 @@ impl Service {
                     return Err(INVALID.into());
                 }
                 t.audience.clone_from(&old.audience);
+                t.indicator = old.indicator;
+                if t.indicator && (t.state.terminal() || t.state == State::Stopping) {
+                    self.admissions.indicators.remove(&t.id);
+                }
                 t.started_at = old.started_at;
                 if op == "update" {
                     self.active[i] = t;

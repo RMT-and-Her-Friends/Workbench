@@ -62,6 +62,16 @@ impl TaskChannel {
             Self::Service(c, _) => !c.closed.load(Ordering::Acquire),
         }
     }
+    // A delayed receipt is a second point where work could begin.
+    pub(crate) fn can_admit(&self) -> bool {
+        match self {
+            Self::Process(..) => true,
+            Self::Service(c, origin) => {
+                let runs = c.runs.lock().unwrap();
+                self.open() && !runs.reserved && origin.as_ref().is_none_or(TaskOrigin::can_admit)
+            }
+        }
+    }
     // Only the host ledger can publish an admission. The same lock binds
     // the review of affected public IDs to closing dispatch on confirmation.
     pub(crate) fn admit(

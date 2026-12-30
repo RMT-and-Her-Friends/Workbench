@@ -116,7 +116,20 @@ fn main() -> Result<(), String> {
             Some("echo.say") => Ok(frame["params"]["text"].clone()),
             Some("echo.admitted") if job.is_none() => {
                 let timeout = Duration::from_secs(2);
-                if ctx.task_continuation == Some(1) {
+                if frame["params"]["indicator"] == true {
+                    ctx.task_client()
+                        .require_indicator()
+                        .and_then(|client| client.for_request(&frame))
+                        .and_then(|client| {
+                            client.admit(
+                                "1",
+                                rmt_service_sdk::tasks::Description::new("登记测试", "示例"),
+                                &cancel,
+                                timeout,
+                                |_| {},
+                            )
+                        })
+                } else if ctx.task_continuation == Some(1) {
                     ctx.admit_task_for(&frame, "1", "登记测试", &cancel, timeout)
                 } else {
                     ctx.admit_task("1", "登记测试", &cancel, timeout)

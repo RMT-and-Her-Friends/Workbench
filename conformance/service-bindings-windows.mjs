@@ -7,6 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import {getTargets,launch,root} from './windows.mjs'
 import {installChannels,checkChannels} from './service-channels.mjs'
+import {installIndicator,checkIndicator} from './task-indicator.mjs'
 
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-bindings-'))
 const port=9427
@@ -25,13 +26,14 @@ async function click(selector){
   await wait(node+'?.getClientRects().length && !'+node+'.disabled && !'+node+'.closest("[inert]")')
   await ui(node+'.click();true')
 }
-async function install(name,extension,source){
+async function install(name,extension,source,window){
   const dir=path.join(home,'plugins','meter-'+name)
   await mkdir(dir,{recursive:true})
   const doc={$schema:'https://agent-plugins.org/schemas/1.1.0/plugin.schema.json',name:'meter-'+name,
     version:'1.0.0',extensions:{'local.rmt.workbench':extension}}
   await writeFile(path.join(dir,'plugin.json'),JSON.stringify(doc))
   if(extension.runtimeService)await copyFile(path.join(root,'sdk','service.mjs'),path.join(dir,'service.mjs'))
+  if(window)await writeFile(path.join(dir,'window.html'),window)
   await writeFile(path.join(dir,extension.runtimeService?'server.mjs':'main.js'),source)
 }
 async function setup(){
@@ -79,10 +81,11 @@ async function setup(){
   }
 }
 async function toggle(short,enabled){
-  const name='meter-'+short
+  const name=short.startsWith('rmt-')?short:'meter-'+short
   const stamp=(await rpc('tools.catalog')).plugins.find(p=>p.name===name).stamp
   await ui(`import('./plugin-runtime.js').then(async ({changePlugin,publishCatalog})=>{
-    publishCatalog(await changePlugin(${JSON.stringify({name,stamp,enabled})}))
+    try{publishCatalog(await changePlugin(${JSON.stringify({name,stamp,enabled})}))}
+    catch(e){throw new Error(${JSON.stringify(name)}+' '+(e.detail||e.message))}
   })`)
 }
 async function choose(side,site,deny=false){
@@ -122,6 +125,7 @@ try{
   assert.equal((await getTargets(port)).length,0)
   await setup()
   await installChannels(install)
+  await installIndicator(install)
   app=await launch({home,port})
   assert.ok(app.denyNextReview)
   await click('.workspace-tabs button')
@@ -178,6 +182,7 @@ try{
   console.log('PASS explicit switch, shared provider event, cleared selection stays empty while the peer remains live')
   await toggle('right',false)
   await toggle('left',false)
+  await checkIndicator({ui,port,rpc,toggle,click,role,el,wait,idle})
   await checkChannels({app,ui,rpc,toggle,role,el,click,wait,idle})
 }catch(error){
   if(app)console.error(app.reviews.slice(-2),await ui('document.querySelector("#updates")?.innerText?.slice(0,370)').catch(()=>null))

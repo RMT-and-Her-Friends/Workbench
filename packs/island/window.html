@@ -44,6 +44,9 @@ em{color:var(--tone);font-style:normal}
 #list small{margin-left:auto;flex:none}
 #list i{width:6px;height:6px;flex:none;border-radius:50%;background:#707d8f}
 #list .selected i{background:#70dbb3}
+#signals button{width:100%;gap:10px;height:32px;padding:0 23px;border-top:1px solid #ffffff16}
+#signals span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#signals small{flex:none;margin-left:auto;color:#92eacc}
 </style>
 <main hidden>
 <header>
@@ -56,6 +59,7 @@ em{color:var(--tone);font-style:normal}
 <button id="count" title="切换任务" aria-expanded="false"></button>
 <div id="controls"></div>
 </header>
+<div id="signals" aria-label="持续提示"></div>
 <div id="list" hidden></div>
 </main>
 <script id="task-feed">
@@ -70,8 +74,8 @@ function islandFeed(send,settings){
     const pending=active.filter(t=>t.state==='approval')
     const rows=[...pending,...active.filter(t=>t.state!=='approval')]
     if(notice&&settings.results&&allowed(notice)&&!pending.length)rows.push(notice)
-    const items=rows.map(({id,revision,name,kind,state,stage,step,startedAt,ms,canStop,canPause,canResume})=>
-      ({id,revision,name,kind,state,stage,step,startedAt,ms,canStop,canPause,canResume}))
+    const items=rows.map(({id,revision,name,kind,state,stage,step,startedAt,ms,canStop,canPause,canResume,indicator})=>
+      ({id,revision,name,kind,state,stage,step,startedAt,ms,canStop,canPause,canResume,indicator}))
     const data=settings.enabled&&items.length?{items,count:active.length,position:settings.position,fullscreen:settings.fullscreen}:null
     const key=JSON.stringify(data)
     if(last===key&&!focus)return
@@ -122,10 +126,34 @@ function clock(){
   $('#elapsed').textContent=' · '+Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0')
 }
 let ticker
+// Keep required rows on screen even when the switcher is collapsed.
+// A task outside the native viewport is never counted as displayed.
+const signals=$('#signals')
+window.onTaskIndicator=indicator=>requestAnimationFrame(()=>requestAnimationFrame(()=>{
+  const ids=[]
+  function shown(el){
+    const r=el.getBoundingClientRect()
+    return r.height>0&&r.width>0&&r.top>=0&&r.bottom<=innerHeight&&r.left>=0&&r.right<=innerWidth
+  }
+  if(!document.hidden&&!main.hidden){
+    if(selected?.indicator&&shown($('header')))ids.push(selected.id)
+    for(const row of signals.children)if(shown(row))ids.push(row.dataset.id)
+  }
+  send({indicator,ids})
+}))
 function draw(){
   main.hidden=!selected
   if(!selected)return
   const t=selected
+  signals.replaceChildren(...items.slice(0,activeCount).filter(item=>item.indicator&&item.id!==t.id).slice(0,12).map(item=>{
+    const button=document.createElement('button'),name=document.createElement('span'),state=document.createElement('small')
+    button.dataset.id=item.id
+    name.textContent=item.name
+    state.textContent=labels[item.state]+' · '+item.id.slice(-6)
+    button.append(name,state)
+    button.onclick=()=>{selected=item;draw()}
+    return button
+  }))
   main.dataset.state=t.state
   main.dataset.id=t.id
   $('b').textContent=t.name

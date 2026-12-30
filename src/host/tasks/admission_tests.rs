@@ -1,6 +1,8 @@
 use super::*;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 
+mod indicator;
+
 struct Producer {
     instance: &'static str,
     source: &'static str,
