@@ -16,23 +16,7 @@ pub(super) struct Snapshot {
 const MAX_ENTRIES: u64 = 200_000;
 const MAX_DEPTH: usize = 48;
 
-pub(super) fn metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) if rmt_local_path::ordinary(&m) && (m.is_file() || m.is_dir()) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        _ => return Err(INVALID.into()),
-    };
-    check_path(path)?;
-    Ok(Some(meta))
-}
-pub(super) fn file(path: &Path) -> Result<fs::File, String> {
-    let file = fs::File::open(path).map_err(|_| IO)?;
-    if !file.metadata().map_err(|_| IO)?.is_file() {
-        return Err(INVALID.into());
-    }
-    rmt_local_path::identity(&file)?;
-    Ok(file)
-}
+pub(super) use super::super::private_files::{file, metadata};
 struct Capture<'a> {
     base: &'a Path,
     output: Option<&'a Path>,

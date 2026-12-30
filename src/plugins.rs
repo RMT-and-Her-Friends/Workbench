@@ -3,9 +3,11 @@ mod activation;
 #[cfg(test)]
 mod compat;
 mod directory;
+pub(crate) mod erasure;
 pub(crate) mod execution;
 pub(crate) mod frontend;
 pub(crate) mod install;
+mod private_files;
 pub(crate) mod service;
 pub(crate) mod service_storage;
 pub(crate) use activation::{Activation, AdmissionWindow, Pause};
@@ -215,19 +217,21 @@ fn valid_extensions(value: &Value) -> bool {
         .is_some_and(|m| m.values().all(Value::is_object))
 }
 
+fn package_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && !name.contains("..")
+        && !name.contains("--")
+        && !name.starts_with(['.', '-'])
+        && !name.ends_with(['.', '-'])
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+}
+
 fn manifest(bytes: &[u8], warnings: &mut Vec<String>) -> Result<Map<String, Value>, String> {
     let mut obj: Map<String, Value> = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
     let name = obj.get("name").and_then(Value::as_str).ok_or(INVALID)?;
-    if obj.get("$schema").and_then(Value::as_str) != Some(SCHEMA)
-        || !(1..=64).contains(&name.len())
-        || name.contains("..")
-        || name.contains("--")
-        || name.starts_with(['.', '-'])
-        || name.ends_with(['.', '-'])
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
-    {
+    if obj.get("$schema").and_then(Value::as_str) != Some(SCHEMA) || !package_name(name) {
         return Err(INVALID.into());
     }
     for (k, v) in &obj {
@@ -607,6 +611,9 @@ impl Plugin {
             }
         }
         service_policies(settings, &mut launches, &mut warnings);
+        if let Err(issue) = erasure::last_clear(owner.location()) {
+            assessment.problem.get_or_insert(issue);
+        }
         let contributions = declarations(settings).unwrap_or_else(|issue| {
             assessment.problem.get_or_insert(issue);
             Map::new()

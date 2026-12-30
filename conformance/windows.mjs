@@ -261,6 +261,14 @@ const offeredPackages=new Set([
   ...packaged('services')
 ])
 function reviewDecision(run,{kind,text}){
+  if(kind==='erase'){
+    if(!reviewPipe||process.env.RMT_TEST_SUITE!=='workspace-plugins')return false
+    const exact=/^永久清除这一份插件私有资料？\n插件　plain-editor\n资料来源　已卸载\n资料归属　[a-f0-9]{64}\n当前安装指纹　未安装\n范围　1 个文件，共 [0-9]+ 字节\n操作　[a-f0-9]{64}\n/.test(text)
+    const denied=run.denyReview===kind
+    if(denied)delete run.denyReview
+    run.reviews.push({kind,text})
+    return exact&&!denied
+  }
   if(kind==='execution'){
     const lines=String(text).replaceAll('\r\n','\n').trim().split('\n')
     const names=lines.slice(2,-2).map(line=>/^([a-z0-9-]+) [0-9]+\.[0-9]+\.[0-9]+ · [a-f0-9]{12} · .+$/.exec(line)?.[1])

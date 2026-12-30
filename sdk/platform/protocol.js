@@ -1,5 +1,5 @@
 import {serviceContract} from './service-contracts.js'
-const platformWrites=new Set(['plugins.storage.write','plugins.storage.transfer','plugins.approvePending','plugins.declinePending','plugins.setEnabled','services.drain','services.bind','views.run','updates.uninstall','updates.restart','updates.install','updates.rollbackPlugin','updates.rollbackUI','updates.resetUI','journal.clear','journal.configure','journal.export'])
+const platformWrites=new Set(['plugins.storage.erase','plugins.storage.resumeErase','plugins.storage.write','plugins.storage.transfer','plugins.approvePending','plugins.declinePending','plugins.setEnabled','services.drain','services.bind','views.run','updates.uninstall','updates.restart','updates.install','updates.rollbackPlugin','updates.rollbackUI','updates.resetUI','journal.clear','journal.configure','journal.export'])
 
 const pending = new Map()
 let serial = 0
@@ -47,7 +47,7 @@ export function request(method,params=null,signal) {
     const service=method==='services.call'
     const policy=service?serviceContract(params.service,params.operation,params):{}
     const write=platformWrites.has(method)||policy.write||method==='services.recover'&&params?.action==='confirm'
-    const timeout=method==='views.run'?615000:
+    const timeout=['views.run','plugins.storage.erase','plugins.storage.resumeErase','plugins.storage.erasePreview'].includes(method)?615000:
       ['plugins.storage.transfer','plugins.approvePending','plugins.declinePending','plugins.setEnabled','tools.policy','services.bind','services.drain','services.recover'].includes(method)?120000:
       method.startsWith('updates.')||method.startsWith('journal.')&&method!=='journal.status'?120000:
       service?Math.max(100,Math.min(1800000,Number.isSafeInteger(params.timeout)&&params.timeout>=0?

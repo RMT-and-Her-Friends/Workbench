@@ -1,6 +1,8 @@
 use crate::{
     host,
-    plugins::{Change, execution, service::selection::Proposal, workspace_data::Transfer},
+    plugins::{
+        Change, erasure::Erasure, execution, service::selection::Proposal, workspace_data::Transfer,
+    },
     services::{Admission, Cancellation, Gateway},
 };
 use serde_json::json;
@@ -17,7 +19,7 @@ pub(crate) struct Message {
     pub raw: String,
     pub service: Option<Admission>,
     pub management: Option<Management>,
-    pub transfer: Option<Box<Transfer>>,
+    pub storage: Option<StorageChange>,
 }
 impl From<&str> for Message {
     fn from(raw: &str) -> Self {
@@ -25,7 +27,7 @@ impl From<&str> for Message {
             raw: raw.into(),
             service: None,
             management: None,
-            transfer: None,
+            storage: None,
         }
     }
 }
@@ -53,11 +55,31 @@ impl Management {
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum StorageChange {
+    Import(Box<Transfer>),
+    Clear(Box<Erasure>),
+}
+impl StorageChange {
+    fn method(&self) -> &'static str {
+        match self {
+            Self::Import(_) => "plugins.storage.transfer",
+            Self::Clear(_) => "plugins.storage.erase",
+        }
+    }
+    fn plan(&self) -> crate::review::Plan {
+        match self {
+            Self::Import(transfer) => crate::review::Plan::storage(transfer.text()),
+            Self::Clear(erase) => crate::review::Plan::erase(erase.text()),
+        }
+    }
+}
+
 enum ReviewTarget {
     Request(Option<Admission>),
     Handover(Admission),
     Management(Management),
-    Transfer(Box<Transfer>),
+    Storage(StorageChange),
 }
 
 struct Review {
@@ -196,12 +218,12 @@ impl Inbox {
                     admission.approve_handover();
                     self.forward(tx, raw, Some((&req, admission)))
                 }
-                ReviewTarget::Transfer(proposal) => {
-                    if req.method != "plugins.storage.transfer" {
+                ReviewTarget::Storage(proposal) => {
+                    if req.method != proposal.method() {
                         return Some(host::failure(raw, "invalid"));
                     }
                     let mut message = Message::from(raw);
-                    message.transfer = Some(proposal);
+                    message.storage = Some(proposal);
                     Self::send(tx, raw, message)
                 }
                 ReviewTarget::Management(decision) => {
@@ -245,15 +267,23 @@ impl Inbox {
             let mut recovery = None;
             let bound;
             let mut raw = raw;
-            let transfer = if req.method == "plugins.storage.transfer" {
+            let storage = if matches!(
+                req.method.as_str(),
+                "plugins.storage.transfer" | "plugins.storage.erase"
+            ) {
                 if self.events.is_none() {
                     return Some(host::failure(raw, "notDispatched"));
                 }
                 let Some(catalog) = self.runtime.gateway.get().and_then(Gateway::snapshot) else {
                     return Some(host::failure(raw, "disconnected"));
                 };
-                match Transfer::review(&catalog, &req.params) {
-                    Ok(transfer) => Some(transfer),
+                let change = if req.method == "plugins.storage.transfer" {
+                    Transfer::review(&catalog, &req.params).map(StorageChange::Import)
+                } else {
+                    Erasure::review(&catalog, &req.params).map(StorageChange::Clear)
+                };
+                match change {
+                    Ok(change) => Some(change),
                     Err(detail) => {
                         return Some(host::response(&req.epoch, req.id, Err(detail)).to_string());
                     }
@@ -395,11 +425,7 @@ impl Inbox {
             }
             if let Some(events) = &self.events
                 && let Some(plan) = recovery
-                    .or_else(|| {
-                        transfer
-                            .as_ref()
-                            .map(|p| crate::review::Plan::storage(p.text()))
-                    })
+                    .or_else(|| storage.as_ref().map(StorageChange::plan))
                     .or(approval)
                     .or_else(|| {
                         admission
@@ -415,8 +441,8 @@ impl Inbox {
                     })
                     .or_else(|| crate::review::plan(&req, &contract))
             {
-                let target = if let Some(transfer) = transfer {
-                    ReviewTarget::Transfer(transfer)
+                let target = if let Some(change) = storage {
+                    ReviewTarget::Storage(change)
                 } else {
                     match (management, admission) {
                         (Some(p), _) => ReviewTarget::Management(p),
@@ -516,6 +542,15 @@ mod tests {
             assert!(inbox.dispatch(&tx, &raw).unwrap().contains("notDispatched"));
             assert!(rx.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn a_browser_cannot_clear_private_data_without_a_native_review() {
+        let inbox = Inbox::default();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let raw = r#"{"epoch":"page","id":9,"method":"plugins.storage.erase","params":{"approved":true}}"#;
+        assert!(inbox.dispatch(&tx, raw).unwrap().contains("notDispatched"));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

@@ -37,6 +37,24 @@ impl Deref for Publication {
 }
 
 impl Publication {
+    /// The storage worker serializes requests for a single profile. A new
+    /// import or retirement can only enter through its typed native approval.
+    pub(crate) fn storage_request(&self, method: &str, params: &Value) -> Result<Value, String> {
+        match method {
+            "plugins.storage.resumeErase" => super::erasure::resume(self, params),
+            "plugins.storage.retained"
+            | "plugins.storage.erasePreview"
+            | "plugins.storage.eraseReceipt" => {
+                let result = super::erasure::inspect(self, method, params)?;
+                if !self.if_current(|| {}) {
+                    return Err(super::STALE.into());
+                }
+                Ok(result)
+            }
+            _ => self.workspace(method, params),
+        }
+    }
+
     #[cfg(windows)]
     pub(crate) fn task_window_active(&self, id: &str) -> bool {
         self.activations.values().any(|a| a.id() == id)

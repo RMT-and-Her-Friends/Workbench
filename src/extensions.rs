@@ -112,6 +112,24 @@ impl Extensions {
         Ok(self.after_scan(publication))
     }
 
+    pub(crate) fn clear_private_data(
+        &self,
+        catalog: &Publication,
+        decision: &plugins::erasure::Erasure,
+        page_current: impl FnOnce() -> bool,
+    ) -> Result<Value, String> {
+        decision.apply_guarded(catalog, || {
+            let lock = self
+                .loading
+                .try_lock()
+                .map_err(|_| "插件正在刷新，请稍后重试。".to_owned())?;
+            if !page_current() {
+                return Err("原工作区页面已关闭。".into());
+            }
+            Ok(lock)
+        })
+    }
+
     pub(crate) fn decide_pending(
         &self,
         proposal: plugins::execution::Proposal,

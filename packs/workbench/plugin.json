@@ -43,6 +43,7 @@
         "capabilities": [
           "sdk.workbench.v1",
           "plugins.execution.v1",
+          "plugins.storage.clear.v1",
           "tools.callerPolicy.v1",
           "sdk.workspace.v3",
           "tasks.v1",

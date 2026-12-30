@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import {launch,getTargets,setValue} from './windows.mjs'
 import {workspaceManagement} from './workspace-management.mjs'
+import {verifyPrivateDataRemoval} from './workspace-erasure.mjs'
 import {fixtureData} from './plugin-data.mjs'
 
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-workspaces-')),port=9587
@@ -102,6 +103,7 @@ try{
   assert.equal(await app.main.eval(`JSON.parse(localStorage.getItem('${legacy}'))`),'历史文稿')
   await toggle('plain-editor',false)
   console.log('PASS browser records remain private until explicit transfer, originals retained')
+  if(process.env.RMT_ARCHITECTURE_DESKTOP)await verifyPrivateDataRemoval(app,legacy)
   for(const [,name] of copies){
     await toggle(name,true)
     page=await app.main.workspace(name)

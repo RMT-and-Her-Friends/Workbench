@@ -185,6 +185,51 @@ fn importing_a_browser_snapshot_binds_its_exact_contents_and_does_not_revive_a_d
 }
 
 #[test]
+fn a_cleared_workspace_cannot_replay_an_earlier_transfer_or_its_receipt() {
+    use crate::plugins::erasure::Erasure;
+    let (f, publisher, _) = setup();
+    f.toggle(false);
+    let c = publish(&f, &publisher);
+    let mut request = target(&c);
+    request["legacy"] = json!({"storage":[["draft","old note"]],"configuration":[],"unreadable":0});
+    let offers = c
+        .storage_request("plugins.storage.sources", &request)
+        .unwrap();
+    request["offer"] = offers["offers"][0].clone();
+    let historic = Transfer::review(&c, &request).unwrap();
+    let first = historic.apply(&c).unwrap();
+    let p = &c.plugins[0];
+    let item =
+        json!({"name":p.name,"owner":p.owner.location().file_name().unwrap().to_str().unwrap()});
+    let offer = c
+        .storage_request("plugins.storage.erasePreview", &item)
+        .unwrap();
+    Erasure::review(&c, &offer).unwrap().apply(&c).unwrap();
+    assert!(
+        historic.apply(&c).is_err(),
+        "an old import must not repopulate the store"
+    );
+    assert!(!p.owner.location().join("workspace.json").exists());
+    let fresh = c
+        .storage_request("plugins.storage.sources", &request)
+        .unwrap();
+    assert_ne!(
+        fresh["offers"][0]["destination"],
+        request["offer"]["destination"]
+    );
+    request["offer"] = fresh["offers"][0].clone();
+    let second = Transfer::review(&c, &request).unwrap().apply(&c).unwrap();
+    assert_ne!(first["operation"], second["operation"]);
+    request["operation"] = first["operation"].clone();
+    assert!(
+        c.storage_request("plugins.storage.receipt", &request)
+            .unwrap()
+            .is_null()
+    );
+    assert!(historic.apply(&c).is_err());
+}
+
+#[test]
 fn damaged_and_future_records_are_never_treated_as_empty() {
     let (_f, _publisher, live) = setup();
     let request = save(&live, "storage", "draft", json!("original"));

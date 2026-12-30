@@ -69,17 +69,17 @@ impl Source {
             return Err(DENIED.into());
         }
         let path = p.owner.location().with_file_name(id);
+        crate::plugins::erasure::last_clear(&path)?;
         if !rmt_local_path::ordinary(&fs::symlink_metadata(&path).map_err(|_| INVALID)?) {
             return Err(INVALID.into());
         }
-        let Some(old) = Store::read(&path, &p.name, id)? else {
+        let Some((doc, revision)) = Store::read(&path, &p.name, id)? else {
             return Ok(None);
         };
-        let doc = old.document;
         Ok(Some(Self {
             id: id.into(),
             writer: Some(doc.stamp),
-            revision: old.revision,
+            revision,
             storage: doc.storage,
             configuration: doc.configuration,
             unreadable: 0,
@@ -114,7 +114,7 @@ impl Source {
             &serde_json::to_vec(&(
                 "workspace-copy/v1",
                 &p.name,
-                p.workspace_owner(),
+                &dest.namespace,
                 &self.id,
                 &self.revision,
                 access,

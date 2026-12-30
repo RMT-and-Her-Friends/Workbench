@@ -1,5 +1,6 @@
 use super::*;
 mod authorization;
+mod clear;
 mod data;
 mod workspace;
 use std::io::{Cursor, Write};

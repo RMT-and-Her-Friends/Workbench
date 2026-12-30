@@ -36,7 +36,7 @@ fn history() -> &'static BTreeMap<String, Vec<String>> {
     &HISTORY
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Grant {
     owner: Owner,
     home: PathBuf,
@@ -157,7 +157,7 @@ impl Grant {
         Ok(Some(dir))
     }
 
-    fn resume(&self) -> Result<Option<String>, String> {
+    fn resume(&self, entries: &[String]) -> Result<Option<String>, String> {
         let state = self.state();
         let live = self.live();
         let exists = metadata(&live)?.is_some();
@@ -194,7 +194,7 @@ impl Grant {
         if !journal.committed {
             // The stage rename was the commit. No service has received this
             // directory yet. Check that the complete copy is present.
-            copy::verify_copy(&live.join("data"), &self.entries, &p.source)?;
+            copy::verify_copy(&live.join("data"), entries, &p.source)?;
             journal.committed = true;
             write(&state, &journal)?;
         }
@@ -203,10 +203,11 @@ impl Grant {
 
     fn first(
         &self,
+        entries: &[String],
         available: impl FnOnce(&Path) -> Result<u64, String>,
         check: impl Fn(Checkpoint) -> Result<(), String>,
     ) -> Result<String, String> {
-        let source = capture(&self.home, &self.entries, None)?;
+        let source = capture(&self.home, entries, None)?;
         let space = source
             .bytes
             .saturating_add(source.entries.saturating_mul(4096))
@@ -235,12 +236,10 @@ impl Grant {
         let data = stage.join("data");
         fs::create_dir(&data).map_err(|_| IO)?;
         check_path(&data)?;
-        let copied = capture(&self.home, &self.entries, Some(&data))?;
+        let copied = capture(&self.home, entries, Some(&data))?;
         check(Checkpoint::Copied)?;
-        copy::verify_copy(&data, &self.entries, &journal.publication.source)?;
-        if copied != journal.publication.source
-            || capture(&self.home, &self.entries, None)? != copied
-        {
+        copy::verify_copy(&data, entries, &journal.publication.source)?;
+        if copied != journal.publication.source || capture(&self.home, entries, None)? != copied {
             return Err(CHANGED.into());
         }
         write(&stage.join("receipt.json"), &journal.publication)?;
@@ -259,7 +258,7 @@ impl Grant {
         available: impl FnOnce(&Path) -> Result<u64, String>,
         check: impl Fn(Checkpoint) -> Result<(), String>,
     ) -> Result<Storage, String> {
-        self.owner.prepare()?;
+        let cleared = self.owner.prepare()?.is_some();
         let path = self.owner.location().join("service-storage.lock");
         if metadata(&path)?.is_some_and(|m| !m.is_file()) {
             return Err(INVALID.into());
@@ -273,9 +272,12 @@ impl Grant {
             .map_err(|_| IO)?;
         rmt_local_path::identity(&lock)?;
         lock.try_lock().map_err(|_| BUSY)?;
-        let id = match self.resume()? {
+        // A rollback profile can contain originals. An empty post-clear
+        // generation must never bootstrap itself from those files.
+        let entries: &[String] = if cleared { &[] } else { &self.entries };
+        let id = match self.resume(entries)? {
             Some(id) => id,
-            None => self.first(available, check)?,
+            None => self.first(entries, available, check)?,
         };
         Ok(Storage {
             version: 1,

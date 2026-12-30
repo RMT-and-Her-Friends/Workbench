@@ -2,12 +2,36 @@ import test from 'node:test'
 import {readFileSync} from 'node:fs'
 import {setImmediate as tick} from 'node:timers/promises'
 import assert from 'node:assert/strict'
-import {catalogOrder,legacyWorkspaceValues,executionChoices} from '../sdk/platform/workbench-state.js'
+import {catalogOrder,legacyWorkspaceValues,executionChoices,privateDataManagement} from '../sdk/platform/workbench-state.js'
 import {historyReader,historySearch} from '../packs/chat/history.js'
 import {draftBook} from '../packs/chat/drafts.js'
 import {conversationWrites,finishWrites} from '../packs/chat/conversation-writes.js'
 
 import {conversationSession} from '../packs/chat/conversation-session.js'
+
+test('a missing clear acknowledgement queries the exact owner and never repeats the destructive request',async()=>{
+  const target={name:'notes',owner:'a'.repeat(64)}
+  const query={...target,operation:'b'.repeat(64)}
+  const offer={...query,files:3,bytes:276}
+  for(const state of ['committed','detached','complete',null]){
+    const calls=[]
+    const error=Object.assign(Error('lost'),{code:'writeUnknown'})
+    const ledger=privateDataManagement(async(method,params)=>{
+      calls.push([method,params])
+      if(method==='plugins.storage.erasePreview')return offer
+      if(method==='plugins.storage.eraseReceipt')return state&&{...query,state}
+      throw error
+    })
+    if(state)assert.equal((await ledger.clear({...target,ignored:'x'})).state,state)
+    else await assert.rejects(ledger.clear(target),error)
+    assert.deepEqual(calls,[['plugins.storage.erasePreview',target],['plugins.storage.erase',offer],['plugins.storage.eraseReceipt',query]])
+    calls.length=0
+    if(state==='committed'){
+      assert.equal((await ledger.resume({...target,last:{...query,state}})).state,state)
+      assert.deepEqual(calls,[['plugins.storage.resumeErase',query],['plugins.storage.eraseReceipt',query]])
+    }
+  }
+})
 
 test('startup offers only new proposals and never remembers a grant in browser state',()=>{
   const old={name:'weather',stamp:'a'.repeat(64),pendingReview:'proposed',enabled:false}

@@ -33,6 +33,8 @@ struct Document {
 struct Store {
     document: Document,
     revision: String,
+    // Stable across edits, different after a permanent retirement.
+    namespace: String,
 }
 
 impl Plugin {
@@ -53,7 +55,7 @@ impl Plugin {
 }
 
 impl Store {
-    fn read(path: &Path, name: &str, owner: &str) -> Result<Option<Self>, String> {
+    fn read(path: &Path, name: &str, owner: &str) -> Result<Option<(Document, String)>, String> {
         check_path(path)?;
         let file = path.join("workspace.json");
         let meta = match fs::symlink_metadata(&file) {
@@ -85,30 +87,35 @@ impl Store {
         {
             return Err(INVALID.into());
         }
-        Ok(Some(Self {
-            document,
-            revision: package_digest(&bytes),
-        }))
+        Ok(Some((document, package_digest(&bytes))))
     }
 
     fn open(p: &Plugin) -> Result<Self, String> {
-        p.owner.prepare()?;
         let owner = p.workspace_owner();
-        Ok(
-            Self::read(p.owner.location(), &p.name, owner)?.unwrap_or_else(|| Self {
-                revision: package_digest(owner.as_bytes()),
-                document: Document {
-                    schema: 1,
-                    name: p.name.clone(),
-                    owner: owner.into(),
-                    stamp: p.stamp.clone(),
-                    generation: String::new(),
-                    storage: Entries::new(),
-                    configuration: Entries::new(),
-                    imports: BTreeMap::new(),
-                },
-            }),
-        )
+        // A retirement operation already binds the owner and its preceding
+        // generation. Preserve existing import ids for never-cleared stores.
+        let namespace = p.owner.prepare()?.unwrap_or_else(|| owner.to_owned());
+        let (document, revision) =
+            Self::read(p.owner.location(), &p.name, owner)?.unwrap_or_else(|| {
+                (
+                    Document {
+                        schema: 1,
+                        name: p.name.clone(),
+                        owner: owner.into(),
+                        stamp: p.stamp.clone(),
+                        generation: String::new(),
+                        storage: Entries::new(),
+                        configuration: Entries::new(),
+                        imports: BTreeMap::new(),
+                    },
+                    package_digest(namespace.as_bytes()),
+                )
+            });
+        Ok(Self {
+            document,
+            revision,
+            namespace,
+        })
     }
 
     fn snapshot(&self, p: &Plugin) -> Value {
@@ -194,7 +201,7 @@ impl Document {
 }
 
 impl Publication {
-    pub(crate) fn workspace(&self, method: &str, params: &Value) -> Result<Value, String> {
+    pub(super) fn workspace(&self, method: &str, params: &Value) -> Result<Value, String> {
         let result = match method {
             "plugins.storage" | "plugins.storage.write" => {
                 let current = self

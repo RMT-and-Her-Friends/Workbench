@@ -120,6 +120,12 @@ impl Plan {
             text,
         }
     }
+    pub(crate) fn erase(text: String) -> Self {
+        Self {
+            kind: "erase",
+            text,
+        }
+    }
     pub(crate) fn selection(text: &str) -> Self {
         Self {
             kind: "binding",
@@ -576,6 +582,7 @@ impl Pending {
             "execution" => "若梦兔 · 核对本次安装与执行范围",
             "enable" => "若梦兔 · 启用插件",
             "storage" => "若梦兔 · 迁入留存资料",
+            "erase" => "若梦兔 · 永久清除一份私有资料",
             "recovery" => "若梦兔 · 恢复服务",
             "termination" => "若梦兔 · 强制结束服务",
             "policy" => "若梦兔 · 保存授权",

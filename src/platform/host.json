@@ -15,6 +15,7 @@
       "skills",
       "plugin.instances",
       "plugins.execution.v1",
+      "plugins.storage.clear.v1",
       "tasks.v1",
       "tasks.admission.v1",
       "tasks.visibility.v1",
@@ -77,6 +78,7 @@
   "workbenchHandshake": {
     "available": [
       "plugins.execution.v1",
+      "plugins.storage.clear.v1",
       "tools.catalog",
       "tasks.v1",
       "sdk.workbench.v1",

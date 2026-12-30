@@ -84,13 +84,16 @@ impl Owner {
         &self.location
     }
 
-    pub(in crate::plugins) fn prepare(&self) -> Result<(), String> {
+    /// The last permanent retirement separates stores with the same owner.
+    pub(in crate::plugins) fn prepare(&self) -> Result<Option<String>, String> {
         // Validate the directory before creating any children. Both location
         // components are derived from the validated installation above.
         let bucket = self.location.parent().expect("package bucket");
         ensure_dir(bucket.parent().expect("data directory"))?;
         ensure_dir(bucket)?;
-        ensure_dir(&self.location)
+        let generation = crate::plugins::erasure::last_clear(&self.location)?;
+        ensure_dir(&self.location)?;
+        Ok(generation)
     }
 
     pub(in crate::plugins) fn prepare_tools(&self) -> Result<(), String> {

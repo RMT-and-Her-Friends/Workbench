@@ -53,6 +53,37 @@ fn capacity_is_checked_in_the_actual_long_owner_directory() {
 }
 
 #[test]
+fn cleared_owner_does_not_restore_old_records_or_purge_user_exports() {
+    use crate::plugins::{Directory, erasure::Erasure};
+    let f = Fixture::new();
+    let mut grant = f.grant();
+    grant.exchange = true;
+    let first = grant.open().unwrap();
+    let exported = first.exchange.unwrap().join("keep.txt");
+    fs::write(&exported, "mine").unwrap();
+    assert_eq!(fs::read(first.directory.join("history")).unwrap(), b"copy");
+    let catalog = Directory::open(&f.home).0.snapshot();
+    let offer = catalog
+        .storage_request(
+            "plugins.storage.erasePreview",
+            &serde_json::json!({"name":"example","owner":grant.key()}),
+        )
+        .unwrap();
+    let approval = Erasure::review(&catalog, &offer).unwrap();
+    let receipt = approval.apply(&catalog).unwrap();
+    let reopened = grant.open().unwrap();
+    assert_ne!(first.id, reopened.id);
+    assert!(fs::read_dir(&reopened.directory).unwrap().next().is_none());
+    assert_eq!(fs::read(f.home.join("history")).unwrap(), b"copy");
+    assert_eq!(fs::read(exported).unwrap(), b"mine");
+    let new_record = reopened.directory.join("history");
+    fs::write(&new_record, "fresh").unwrap();
+    assert_eq!(approval.apply(&catalog).unwrap(), receipt);
+    assert_eq!(fs::read(new_record).unwrap(), b"fresh");
+    assert_eq!(grant.open().unwrap().id, reopened.id);
+}
+
+#[test]
 fn unknown_installs_cannot_claim_historical_paths_or_request_a_shared_root() {
     let f = Fixture::new();
     for name in history().keys() {

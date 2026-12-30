@@ -71,11 +71,10 @@ pub(crate) fn serve(
     ));
     let (log_tx, log_rx) = std::sync::mpsc::sync_channel::<Request>(8);
     // Serialize edits with imports, away from the task and hotkey loop.
-    let (store_tx, store_rx) = std::sync::mpsc::sync_channel::<(
-        Request,
-        Option<Box<crate::plugins::workspace_data::Transfer>>,
-    )>(16);
+    let (store_tx, store_rx) =
+        std::sync::mpsc::sync_channel::<(Request, Option<inbox::StorageChange>)>(16);
     let store_directory = directory.clone();
+    let store_extensions = extensions.clone();
     let store_proxy = proxy.clone();
     let pages = runtime.tasks.clone();
     let writer = thread::Builder::new()
@@ -85,10 +84,13 @@ pub(crate) fn serve(
                 let catalog = store_directory.snapshot();
                 let result = if !pages.in_epoch(&request.epoch) {
                     Err("原工作区页面已关闭。".into())
-                } else if let Some(transfer) = approval {
+                } else if let Some(inbox::StorageChange::Import(transfer)) = approval {
                     transfer.apply(&catalog)
+                } else if let Some(inbox::StorageChange::Clear(decision)) = approval {
+                    store_extensions
+                        .clear_private_data(&catalog, &decision, || pages.in_epoch(&request.epoch))
                 } else {
-                    catalog.workspace(&request.method, &request.params)
+                    catalog.storage_request(&request.method, &request.params)
                 };
                 reply(&store_proxy, &request.epoch, request.id, result);
             }
@@ -223,8 +225,8 @@ pub(crate) fn serve(
             }
             if request.method == "plugins.storage" || request.method.starts_with("plugins.storage.")
             {
-                // A raw transfer without its native review cannot invoke apply.
-                if let Err(error) = store_tx.try_send((request, message.transfer)) {
+                // Raw requests cannot invoke a transfer or commit a clear.
+                if let Err(error) = store_tx.try_send((request, message.storage)) {
                     let (req, _) = match error {
                         std::sync::mpsc::TrySendError::Full(job)
                         | std::sync::mpsc::TrySendError::Disconnected(job) => job,

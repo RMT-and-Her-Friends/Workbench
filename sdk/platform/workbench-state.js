@@ -22,6 +22,30 @@ export function executionChoices({plugins},presented){
     .map(({name,stamp})=>({name,stamp})).sort((a,b)=>a.name.localeCompare(b.name)).slice(0,32)
 }
 
+// A retry can finish only a durable retirement. Never obtain another
+// preview as a substitute for the lost receipt of an earlier decision.
+export function privateDataManagement(send){
+  async function commit(method,offer){
+    const {name,owner,operation}=offer
+    try{return await send(method,offer)}
+    catch(error){
+      const receipt=await send('plugins.storage.eraseReceipt',{name,owner,operation}).catch(()=>null)
+      if(!receipt)throw error
+      return receipt
+    }
+  }
+  return {
+    list:()=>send('plugins.storage.retained'),
+    async clear({name,owner}){
+      const offer=await send('plugins.storage.erasePreview',{name,owner})
+      return commit('plugins.storage.erase',offer)
+    },
+    resume({name,owner,last}){
+      return commit('plugins.storage.resumeErase',{name,owner,operation:last.operation})
+    }
+  }
+}
+
 const categories=['storage','configuration']
 
 // The browser is now a read-only historical source. Raw (pre-namespace)

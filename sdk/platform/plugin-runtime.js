@@ -1,6 +1,6 @@
 import {isolate} from './isolated.js'
 import {canSubscribe,updateServiceContracts} from './service-contracts.js'
-import {legacyWorkspaceValues,workspaceStores,catalogOrder,toolCatalog,executionChoices} from './workbench-state.js'
+import {legacyWorkspaceValues,workspaceStores,catalogOrder,toolCatalog,executionChoices,privateDataManagement} from './workbench-state.js'
 import {setUIContributions} from './contributions.js'
 import {createWorkbench} from './workbench-sdk.js'
 import {createLifecycle} from './lifecycle.js'
@@ -255,7 +255,7 @@ export function initPlugins(tasks,notify,uuid,shell){
   }
   window.rmtShowTasks=id=>sdk.has('tasks.open')?sdk.execute('tasks.open',id):notify('请先启用提供任务详情的插件。')
   runtime=sdk
-  return {...sdk,lifecycle,retained,
+  return {...sdk,lifecycle,retained,privateData:privateDataManagement(request),
     restart:ticket=>lifecycle.change([...workspaces.keys()],()=>request('updates.restart',{ticket,confirmed:true})),
     close:options=>lifecycle.close({post:message=>window.rmtPost(message),exit:()=>window.rmtPost('close'),...options})}
 }

@@ -372,6 +372,45 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       message((provider?'已选择 '+provider.plugin:'已解除选择')+'。'+client.name+' 仍已停用。')
     })
   }
+  async function showPrivateData(){
+    const ledger=pluginsRuntime.privateData
+    const {items,unavailable}=await ledger.list()
+    const list=h('div','update-list')
+    for(const item of items){
+      const pending=item.last&&item.last.state!=='complete'
+      const source=!item.installed?'已卸载':item.current?'当前安装':'其他安装'
+      const status=pending?'待继续清理':item.exists?'留存中':'已清除'
+      const target=source+' · '+status+' · 资料归属 '+item.owner
+      const row=h('div','update-row',h('div','',h('bdi','',item.name),h('small','',target),
+        item.last?h('small','', (pending?'已提交':'上次已清除')+' · '+item.last.files+' 个文件 · '+item.last.bytes+' 字节 · 回执 '+item.last.operation):null,
+        item.enabled&&item.exists?h('small','','请先停用插件。'):null))
+      row.dataset.store=item.name
+      row.dataset.owner=item.owner
+      row.dataset.state=pending?'pending':item.exists?'retained':'cleared'
+      if(!item.enabled&&(item.exists||pending)){
+        const remove=action(pending?'resume-erase':'erase',pending?'继续清理':'核对并清除',()=>run(async()=>{
+          message(pending?'正在按原回执继续清理…':'正在核对文件，请在本机确认窗口检查清除范围…')
+          const result=await (pending?ledger.resume(item):ledger.clear(item))
+          let stale=false
+          if(result.state==='complete'&&item.current){
+            try{publishCatalog(await request('plugins.refresh'))}
+            catch{stale=true}
+          }
+          await showPrivateData()
+          if(result.state!=='complete')return message('仍有资料待清理。请检查磁盘或文件占用，再按原回执继续。',true)
+          message(item.name+' 的这份私有资料已清除。回执 '+result.operation+(stale?'。插件状态未刷新，请重新扫描后再启用。':''),stale)
+        }))
+        remove.ariaLabel=(pending?'继续清理 ':'核对并清除 ')+item.name+' '+item.owner.slice(0,12)
+        row.append(remove)
+      }
+      list.append(row)
+    }
+    if(!items.length)list.append(paragraph('没有留存的插件私有资料。'))
+    if(unavailable)list.append(paragraph(unavailable+' 处资料无法核实，已保留原件。',true))
+    body.replaceChildren(h('strong','','插件私有资料'),
+      paragraph('按安装来源分别管理。清除会移除所选资料中的草稿、配置、工具和服务数据，保留独立导出、旧版原件及其他来源。确认后无法撤销。',true),
+      list,buttons(action('back','返回',()=>run(load)),action('refresh-stores','刷新',()=>run(showPrivateData))))
+  }
   async function showRetained(plugin){
     const {offers,unavailable,unreadable,browserUnavailable}=await pluginsRuntime.retained(plugin)
     const list=h('div','update-list')
@@ -663,7 +702,8 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       }finally{await load()}
       message('已核对 '+choices.length+' 个插件。请在列表中检查启用和服务状态。')
     }),true):null
-    body.replaceChildren(nav,h('div','plugin-toolbar',search,checkButton(),choose,all,pending),
+    const stores=section==='installed'&&pluginsRuntime?.privateData?action('private-data','管理私有资料',()=>run(showPrivateData)):null
+    body.replaceChildren(nav,h('div','plugin-toolbar',search,checkButton(),choose,all,pending,stores),
       h('small','',sourceName()+' · '+channelName()+' · 停用插件后可迁入留存资料、回退或卸载'),list)
     filter()
   }
