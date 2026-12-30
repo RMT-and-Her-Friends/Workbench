@@ -64,9 +64,23 @@ test('publishing a host ZIP binds every entry to the checked bytes, even on repl
     writeFileSync(files[1].file,'checked-1')
     const success=build()
     assert.equal(success.status,0,success.stderr)
-    const read=()=>execFileSync(path.join(process.env.SystemRoot,'System32','tar.exe'),['-xOf',zip,names[1]],{windowsHide:true,encoding:'utf8'})
-    assert.equal(read(),'checked-1')
+    // Windows tar may reject a UTF-8 name outside the runner's active code
+    // page, even when extracting an unrelated ASCII entry. Verify all names.
+    const read=()=>JSON.parse(execFileSync('pwsh.exe',['-NoProfile','-NonInteractive','-Command',`
+      $ErrorActionPreference='Stop'
+      [Console]::OutputEncoding=[Text.Encoding]::UTF8
+      $zip=[IO.Compression.ZipFile]::OpenRead($env:RMT_TEST_ARCHIVE)
+      try {
+        $zip.Entries | ForEach-Object {
+          $reader=[IO.StreamReader]::new($_.Open())
+          try { [PSCustomObject]@{name=$_.FullName;contents=$reader.ReadToEnd()} }
+          finally { $reader.Dispose() }
+        } | ConvertTo-Json -AsArray -Compress
+      } finally { $zip.Dispose() }
+    `],{windowsHide:true,encoding:'utf8',env:{...process.env,RMT_TEST_ARCHIVE:zip}}))
+    const expected=names.map((name,i)=>({name,contents:'checked-'+i}))
+    assert.deepEqual(read(),expected)
     assert.notEqual(build().status,0)
-    assert.equal(read(),'checked-1')
+    assert.deepEqual(read(),expected)
     assert.equal(readdirSync(root).length,4)
   })
