@@ -93,6 +93,10 @@ for(const name of selected){
   // A review fixture may only recognize the exact scenario in this process.
   env.RMT_TEST_SUITE=name
   const args=[]
+  if(name==='platform'){
+    run(cargo,'build','--locked','-p','rmt-service-sdk','--example','admitted_task')
+    run(node,'conformance/native-admission.mjs')
+  }
   if(name==='drafts'&&env.RMT_ARCHITECTURE_MODE==='no-tray')args.push('--close-without-tray')
   if(name==='task-center')args.push('--reconnect','--panel-only')
   if(name==='ai-recovery')args.push('--reconnect')

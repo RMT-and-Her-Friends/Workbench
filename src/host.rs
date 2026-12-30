@@ -21,8 +21,7 @@ pub enum Event {
     TaskWindows(Vec<Value>),
     #[cfg(windows)]
     SurfaceMessage(String, String),
-    ServiceTask(crate::services::Report),
-    PluginTask(crate::mcp::tasks::Report),
+    TasksChanged,
     #[cfg(windows)]
     Tray(crate::tray::Action),
     #[cfg(windows)]
@@ -35,6 +34,23 @@ pub enum Event {
 }
 
 pub(crate) type Proxy = EventLoopProxy<Event>;
+
+#[derive(Clone, Default)]
+pub(crate) struct Runtime {
+    reviews: std::sync::Arc<std::sync::OnceLock<crate::services::delegation::ReviewSource>>,
+    tasks: tasks::Registry,
+}
+
+impl Runtime {
+    pub fn open(root: &std::path::Path, proxy: Proxy) -> Self {
+        Self {
+            reviews: Default::default(),
+            tasks: tasks::Registry::open(root, move || {
+                let _ = proxy.send_event(Event::TasksChanged);
+            }),
+        }
+    }
+}
 
 pub(crate) fn send(proxy: &Proxy, value: Value) -> bool {
     proxy.send_event(Event::Reply(value.to_string())).is_ok()

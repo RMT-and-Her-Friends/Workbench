@@ -52,8 +52,11 @@ test('provider refreshes retain the host snapshot and only a new revision replac
 test('a third executor handles only the selected live run, even with a delayed control receipt',async()=>{
   const reports=[],controls=[],late=Promise.withResolvers()
   const service=createTaskService({events:new EventTarget(),report:assert.fail,request:async(method,p)=>{
-    if(method==='tasks.control')return p.id==='b'?late.promise:p
-    reports.push(p)
+    if(method==='tasks.control')return p.id==='host-b'?late.promise:p
+    const taskId='host-'+p.runId
+    assert.notEqual(p.id,p.runId)
+    reports.push({...p,id:taskId})
+    return {taskId}
   }})
   const files=service.register('file',{
     describe:()=>({name:'同名',kind:'导出',state:'running',canStop:true}),
@@ -66,8 +69,9 @@ test('a third executor handles only the selected live run, even with a delayed c
   files.update(b)
   await service.control(reports[0],'stop')
   const pending=service.control(reports[1],'stop')
+  await tick()
   files.finish(b,{state:'success'})
-  late.resolve({id:'b',source:'file',action:'stop'})
+  late.resolve({id:'host-b',source:'file',action:'stop'})
   assert.equal(await pending,false)
   assert.deepEqual(controls,[['a','stop']])
   assert.deepEqual(reports.map(r=>r.op),['start','start','finish'])
@@ -179,4 +183,137 @@ test('unknown macro start checks the ordered service before deciding a terminal 
   assert.deepEqual(await macro.resolveStart('ended',running),{state:'success',terminal:true,ms:42})
   assert.deepEqual(await macro.resolveStart('lost',running),{state:'unknown'})
   assert.deepEqual(order,['barrier:live','barrier:settling','lookup:settling','barrier:ended','lookup:ended','barrier:lost','lookup:lost'])
+})
+
+test('presentation uses local correlation but a replaced task never inherits a prompt or a late interruption',async()=>{
+  const events=new EventTarget(),seen=[]
+  let row={id:'old',runId:'1',source:'alpha',native:true,state:'approval'}
+  let revision=1
+  const tasks=createTaskService({events,report:assert.fail,request:async()=>({revision,active:[row],recent:[],failures:[]})})
+  const view=tasks.present('alpha',{interrupted:id=>seen.push(id),prompt:job=>[job.approval]})
+  await tasks.refresh()
+  view.prompt({id:'1',approval:'first'})
+  assert.deepEqual(tasks.prompt(row),['first'])
+  row={...row,id:'new'}
+  revision++
+  await tasks.refresh()
+  assert.deepEqual(tasks.prompt(row),[])
+  view.prompt({id:'1',approval:'second'})
+  events.dispatchEvent(new CustomEvent('tasks.changed',{detail:{revision:1,interrupted:[{source:'alpha',id:'1',taskId:'old'}]}}))
+  assert.deepEqual(seen,[])
+  assert.deepEqual(tasks.prompt(row),['second'])
+  events.dispatchEvent(new CustomEvent('tasks.changed',{detail:{revision:2,interrupted:[{source:'alpha',id:'1',taskId:'new'}]}}))
+  assert.deepEqual(seen,['1'])
+  assert.deepEqual(tasks.prompt(row),[])
+})
+
+test('a UI control goes to the local job only while the host task and callback are still bound',async()=>{
+  const calls=[],pending=Promise.withResolvers()
+  const tasks=createTaskService({events:new EventTarget(),report:assert.fail,request:async(method,p)=>{
+    if(method==='tasks.control'){
+      assert.equal(p.id,'public-1')
+      return p.action==='pause'?pending.promise:p
+    }
+    return {taskId:'public-1'}
+  }})
+  const provider=tasks.register('ui',{describe:()=>({state:'running'}),control:(job,action)=>{calls.push([job.tag,action]);return true}})
+  const item={id:'1',tag:'first'}
+  provider.update(item)
+  const row={source:'ui',id:'public-1',runId:'1',revision:37}
+  assert.equal(await tasks.control(row,'stop'),true)
+  const old=tasks.control(row,'pause')
+  await tick()
+  provider.finish(item,{state:'success'})
+  provider.update({id:'1',tag:'second'})
+  pending.resolve({id:'public-1',source:'ui',action:'pause'})
+  assert.equal(await old,false)
+  assert.deepEqual(calls,[['first','stop']])
+})
+
+test('disposal during UI registration prevents a delayed control from being submitted',async()=>{
+  const seen=[],registration=Promise.withResolvers()
+  const tasks=createTaskService({events:new EventTarget(),report:assert.fail,request:(method,p)=>{
+    seen.push(method)
+    if(method==='tasks.report')return registration.promise
+    return Promise.resolve(p)
+  }})
+  const provider=tasks.register('ui',{describe:()=>({state:'running'}),control:assert.fail})
+  provider.update({id:'1'})
+  const requested=tasks.control({source:'ui',id:'public',runId:'1',revision:4},'stop')
+  provider.dispose()
+  registration.resolve({taskId:'public'})
+  assert.equal(await requested,false)
+  assert.deepEqual(seen,['tasks.report'])
+})
+
+test('an independent UI executor sharing the service source and number owns its own callback',async()=>{
+  const native={id:'host-service',source:'sample',runId:'1',native:true,state:'running'}
+  const page={id:'host-page',source:'sample',runId:'1',native:false,state:'running'}
+  const reports=[],calls=[],events=new EventTarget()
+  const tasks=createTaskService({events,report:assert.fail,request:async(method,p)=>{
+    if(method==='tasks.snapshot')return {revision:1,active:[native],recent:[],failures:[]}
+    if(method==='tasks.control')return p.id===native.id?{dispatched:true}:p
+    reports.push(p.op)
+    return {taskId:page.id}
+  }})
+  await tasks.refresh()
+  const job={id:'1'}
+  const provider=tasks.register('sample',{
+    describe:()=>({name:'page',state:'running',canStop:true}),
+    control:(selected,action)=>{calls.push([selected,action]);return true},
+    interrupted:assert.fail
+  })
+  provider.update(job)
+  assert.deepEqual(reports,['start'])
+  assert.equal(await tasks.control(native,'stop'),true)
+  assert.deepEqual(calls,[])
+  events.dispatchEvent(new CustomEvent('tasks.changed',{detail:{revision:1,interrupted:[
+    {id:'1',taskId:native.id,source:'sample'}
+  ]}}))
+  assert.equal(await tasks.control(page,'stop'),true)
+  assert.deepEqual(calls,[[job,'stop']])
+  provider.finish(job,{state:'stopped'})
+  assert.deepEqual(reports,['start','finish'])
+})
+
+test('a prompt with an explicit admission cannot be rebound by a newer snapshot',async()=>{
+  const first={id:'host-1',source:'sample',runId:'1',native:true,state:'approval'}
+  const second={...first,id:'host-2'}
+  const tasks=createTaskService({events:new EventTarget(),report:assert.fail,
+    request:async()=>({revision:5,active:[second],recent:[first],failures:[]})})
+  const view=tasks.present('sample',{prompt:job=>[job.approval]})
+  await tasks.refresh()
+  view.prompt({id:'1',taskId:first.id,approval:'old'})
+  assert.deepEqual(tasks.prompt(second),[])
+  view.prompt({id:'1',taskId:second.id,approval:'new'})
+  assert.deepEqual(tasks.prompt(second),['new'])
+  assert.deepEqual(tasks.prompt(first),[])
+})
+
+test('explicit admissions preserve two concurrent prompts with the same local correlation',async()=>{
+  const events=new EventTarget(),interrupted=[]
+  const a={id:'a',runId:'same',source:'sample',native:true,state:'approval'}
+  const b={...a,id:'b'}
+  const legacy={id:'same',source:'sample',native:true,state:'error'}
+  const tasks=createTaskService({events,report:assert.fail,
+    request:async()=>({revision:1,active:[a,b],recent:[legacy],failures:[]})})
+  const view=tasks.present('sample',{prompt:job=>[job.approval],
+    interrupted:(run,taskId)=>interrupted.push([run,taskId])})
+  await tasks.refresh()
+  view.prompt({id:'same',approval:'ambiguous'})
+  for(const row of [a,b,legacy])assert.deepEqual(tasks.prompt(row),[])
+  view.prompt({id:'same',taskId:a.id,approval:'first'})
+  view.prompt({id:'same',taskId:b.id,approval:'second'})
+  assert.deepEqual(tasks.prompt(a),['first'])
+  assert.deepEqual(tasks.prompt(b),['second'])
+  events.dispatchEvent(new CustomEvent('tasks.changed',{detail:{revision:1,interrupted:[
+    {id:'same',taskId:a.id,source:'sample'}
+  ]}}))
+  assert.deepEqual(interrupted,[['same','a']])
+  assert.deepEqual(tasks.prompt(a),[])
+  assert.deepEqual(tasks.prompt(b),['second'])
+  view.forget('same',a.id)
+  assert.deepEqual(tasks.prompt(b),['second'])
+  view.forget('same',b.id)
+  assert.deepEqual(tasks.prompt(b),[])
 })

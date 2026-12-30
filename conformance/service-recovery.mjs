@@ -129,8 +129,9 @@ export async function exerciseRecovery({app,ui,rpc,args,slow,counts,mode}){
     assert.equal(await slow('record'),turn)
     const other='independent-'+turn
     assert.equal(await rpc('services.call',{...args,service:'guard',operation:'run',params:{id:other}}),other)
-    await until(()=>lookup('guard',other),s=>s?.state==='running','unrelated task started')
-    await rpc('tasks.control',{source:'guard',id:other,action:'stop'})
+    const admitted=await until(()=>lookup('guard',other),s=>s?.state==='running','unrelated task started')
+    assert.ok(admitted.taskId&&admitted.taskId!==other)
+    await rpc('tasks.control',{source:'guard',id:admitted.taskId,action:'stop'})
     await until(()=>lookup('guard',other),s=>s?.state==='stopped','unrelated task stopped')
     if(turn===1){
       assert.equal((await recover(frozen,'cancel',check.ticket)).state,'cancelled')
@@ -161,7 +162,7 @@ export async function exerciseRecovery({app,ui,rpc,args,slow,counts,mode}){
     gone(sample.helper)
     assert.equal((await lookup('stall',id)).state,'error')
     const ledger=await rpc('tasks.snapshot')
-    assert.equal(ledger.recent.filter(item=>item.id===id).length,1)
+    assert.equal(ledger.recent.filter(item=>item.source==='stall'&&item.runId===id).length,1)
     assert.equal((await get('guard')).health.instance,guard.health.instance)
     assert.equal(await slow('count'),turn)
     console.log('PASS recovery '+turn+' reaped both processes, preserved unknown writes, one interrupted task and no restart replay')

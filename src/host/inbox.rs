@@ -45,83 +45,51 @@ pub(crate) struct Inbox {
     next_review: Cell<u64>,
     calls: RefCell<HashMap<(String, u64), Weak<Cancellation>>>,
     review: RefCell<Option<Review>>,
-    tasks: RefCell<super::tasks::Service>,
     events: Option<super::Proxy>,
-    runtime: Runtime,
+    runtime: host::Runtime,
 }
 
-pub(crate) type Runtime = Arc<std::sync::OnceLock<ReviewSource>>;
-
 impl Inbox {
-    pub fn with_events(
-        mut self,
-        proxy: super::Proxy,
-        root: &std::path::Path,
-        runtime: Runtime,
-    ) -> Self {
-        self.runtime = runtime;
-        self.tasks.get_mut().restore(root);
-        self.events = Some(proxy);
-        self
+    pub fn new(proxy: super::Proxy, runtime: host::Runtime) -> Self {
+        Self {
+            runtime,
+            events: Some(proxy),
+            ..Self::default()
+        }
     }
 
-    // Preserve WebView ordering even while
-    // the work queue is saturated; never send a second copy of tool inputs.
     fn task_request(&self, req: host::Request) -> String {
         let epoch = req.epoch.clone();
         let id = req.id;
-        let result = self.change_tasks(|tasks| tasks.handle(req));
+        let result = self.runtime.tasks.handle(req);
         host::response(&epoch, id, result).to_string()
     }
 
-    pub fn service_task(&self, report: crate::services::Report) {
-        self.change_tasks(|tasks| tasks.native(report));
-    }
-    pub fn plugin_task(&self, report: crate::mcp::tasks::Report) {
-        self.change_tasks(|tasks| tasks.plugin(report));
-    }
-
-    fn change_tasks<T>(&self, f: impl FnOnce(&mut super::tasks::Service) -> T) -> T {
-        let mut tasks = self.tasks.borrow_mut();
-        let old = tasks.revision();
+    pub fn task_notice(&self) {
+        let (Some(proxy), Some(notice)) = (&self.events, self.runtime.tasks.take_notice()) else {
+            return;
+        };
+        let change = notice.change;
         #[cfg(windows)]
-        let counts = tasks.counts();
-        let result = f(&mut tasks);
-        if let Some(change) = tasks.changes_since(old) {
-            tasks.persist();
-            if let Some(proxy) = &self.events {
-                #[cfg(windows)]
-                if counts != (change.waiting, change.errors) {
-                    let _ = proxy.send_event(host::Event::Tray(crate::tray::Action::Status(
-                        crate::tray::Status::new(change.waiting, change.errors),
-                    )));
-                }
-                if !tasks.epoch().is_empty() {
-                    host::send(
-                        proxy,
-                        json!({"epoch":tasks.epoch(),"event":"tasks.changed","data":change}),
-                    );
-                }
-            }
+        if notice.counts_changed {
+            let _ = proxy.send_event(host::Event::Tray(crate::tray::Action::Status(
+                crate::tray::Status::new(change.waiting, change.errors),
+            )));
         }
-        result
+        if !notice.epoch.is_empty() && self.runtime.tasks.in_epoch(&notice.epoch) {
+            host::send(
+                proxy,
+                json!({"epoch":notice.epoch,"event":"tasks.changed","data":change}),
+            );
+        }
     }
     #[cfg(windows)]
     pub fn summary(&self, known: Option<u64>, control: bool) -> Option<serde_json::Value> {
-        let tasks = self.tasks.borrow();
-        (known != Some(tasks.revision())).then(|| tasks.summary(control))
+        self.runtime.tasks.summary(known, control)
     }
     #[cfg(windows)]
     pub fn control(&self, params: serde_json::Value) -> bool {
-        self.change_tasks(|tasks| {
-            tasks.handle(host::Request {
-                epoch: tasks.epoch().into(),
-                id: 0,
-                method: "tasks.control".into(),
-                params,
-            })
-        })
-        .is_ok_and(|result| result["dispatched"] == true)
+        self.runtime.tasks.control(params)
     }
     // A service call can spend its whole budget in the native prompt. Mark
     // cancellation here, before forwarding work to a provider or a host queue.
@@ -171,7 +139,7 @@ impl Inbox {
     ) -> Option<String> {
         let review = self.review.borrow_mut().take_if(|r| r.serial == serial)?;
         let mut req = serde_json::from_str::<host::Request>(raw).ok()?;
-        if approved && self.tasks.borrow().epoch() == req.epoch {
+        if approved && self.runtime.tasks.in_epoch(&req.epoch) {
             self.forward_reviewed(
                 tx,
                 raw,
@@ -206,7 +174,7 @@ impl Inbox {
             if req.method == "plugins.setEnabled" && req.params["enabled"] == true {
                 // Obtain requested runtime capabilities from the installed package.
                 // The calling page cannot supply or hide the list in the prompt.
-                let catalog = self.runtime.get().and_then(ReviewSource::snapshot);
+                let catalog = self.runtime.reviews.get().and_then(ReviewSource::snapshot);
                 if let Some(spec) = catalog.and_then(|r| {
                     r.runtime_spec(req.params["name"].as_str()?, req.params["stamp"].as_str()?)
                 }) {
@@ -231,7 +199,7 @@ impl Inbox {
             }
             if req.method == "services.call" {
                 let admitted = crate::services::tick();
-                let catalog = self.runtime.get().and_then(ReviewSource::snapshot);
+                let catalog = self.runtime.reviews.get().and_then(ReviewSource::snapshot);
                 let provider = catalog.as_ref().and_then(|r| {
                     r.runtime(req.params["service"].as_str()?)
                         .filter(|p| req.params["version"] == p.version)
@@ -252,7 +220,11 @@ impl Inbox {
                     req.params["providerStamp"] = json!(p.stamp);
                     req.params["admittedAt"] = json!(admitted);
                     if crate::plugins::service::delegation::enabled(&p.contract) {
-                        let prepared = self.runtime.get()?.prepare(catalog.as_ref()?, &p, &req);
+                        let prepared =
+                            self.runtime
+                                .reviews
+                                .get()?
+                                .prepare(catalog.as_ref()?, &p, &req);
                         match prepared {
                             Ok(proposal) if self.events.is_some() => offer = Some(proposal),
                             Ok(_) => return Some(host::failure(raw, "notDispatched")),
@@ -315,7 +287,7 @@ impl Inbox {
                     call.cancel();
                     false
                 });
-                self.change_tasks(|tasks| tasks.begin(&req.epoch))
+                self.runtime.tasks.begin(&req.epoch)
             }
             return self.forward(tx, raw, (req.method == "services.call").then_some(&req));
         }
@@ -365,7 +337,7 @@ mod tests {
     fn cancelled_prompt_cannot_forward_a_late_approval_or_steal_the_next_prompt() {
         let inbox = Inbox::default();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        inbox.tasks.borrow_mut().begin("page");
+        inbox.runtime.tasks.begin("page");
         let raw = r#"{"epoch":"page","id":7,"method":"services.call"}"#;
         let req: host::Request = serde_json::from_str(raw).unwrap();
         let first = inbox.start_review(&req, None).unwrap();

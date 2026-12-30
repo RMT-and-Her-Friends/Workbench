@@ -121,7 +121,12 @@ try{
     runs.forEach(provider.update)
     return true
   })`)
-  const transfer=id=>'.task-active [data-task-id=transfer-'+id+']'
+  const admitted='transferTest.states.at(-1).active.filter(row=>row.source==="fixture.transfer")'
+  await wait(admitted+'.length===2')
+  const publicIds=await ui('Object.fromEntries('+admitted+'.map(t=>[t.runId,t.id]))')
+  assert.deepEqual(Object.keys(publicIds).sort(),['transfer-a','transfer-b'])
+  assert.notEqual(publicIds['transfer-a'],publicIds['transfer-b'])
+  const transfer=id=>'.task-active [data-task-id="'+publicIds['transfer-'+id]+'"]'
   await click('macro-tasks')
   await wait(el(transfer('b'))+'?.dataset.state==="running"')
   assert.equal(await ui(el(transfer('a')+' '+role('task-pause'))+'===null'),true)

@@ -76,7 +76,7 @@
     "local.rmt.workbench": {
       "requires": {
         "runtime": { "node": ">=22" },
-        "capabilities": ["services.capabilities.v1", "tasks.v1"]
+        "capabilities": ["services.capabilities.v1", "tasks.v1", "tasks.admission.v1"]
       },
       "runtimeService": {
         "api": 1,
@@ -94,33 +94,34 @@
 }
 ```
 
-`server.mjs` 在连接就绪后按请求创建计时器。每次运行各自持有停止回调，两个同名任务互不影响。
+`server.mjs` 先等宿主确认登记，再创建计时器。每次运行各自持有停止回调，两个同名任务互不影响。
 
 ```js
 import {serve} from './service.mjs'
 
 await serve('timer', 1, ctx => {
   const timers = new Set()
-  ctx.register('start', ({seconds}) => {
+  ctx.register('start', async ({seconds}, {signal}) => {
     if (!Number.isInteger(seconds) || seconds < 1 || seconds > 3600) {
       throw Error('时长应为 1 至 3600 秒')
     }
-    const task = ctx.tasks.start({
+    let timer
+    const task = await ctx.tasks.admit({
       name: '倒计时',
       stage: '等待结束',
       stop() {
         clearTimeout(timer)
         timers.delete(timer)
       }
-    })
-    const timer = setTimeout(() => {
+    }, {signal})
+    timer = setTimeout(() => {
       timers.delete(timer)
       task.finish('success', '计时完成')
       ctx.emit('elapsed', {id: task.id})
     }, seconds * 1000)
     timers.add(timer)
     ctx.log('info', '已启动计时器', {trace: task.id})
-    return {id: task.id}
+    return {id: task.id, taskId: task.taskId}
   })
   ctx.onDispose(() => {
     for (const timer of timers) clearTimeout(timer)
@@ -278,12 +279,38 @@ async function generate(ctx, prompt, confirmSend, stopButton) {
 
 - `serve(name, version, activate)` 先检查握手。`activate` 只做注册与本地初始化。宿主收到就绪消息后才会处理平台调用。在服务方法或后台回调里调用工具、创建任务及写日志。
 - `ctx.register(method, (params, {signal, owner, emit}) => ...)` 注册方法。`signal` 对应该次请求，`owner` 来自宿主对运行归属的查询。在请求中用 `emit(topic, data)`，后台工作用 `ctx.emit(topic, data)`。SDK 自动加上服务名前缀。
-- 声明 `taskSource` 后，用 `ctx.tasks.start({name, kind, stage, step, stop, pause, resume})` 创建任务，默认生成运行 ID。若调用方已分配唯一运行 ID，可传 `id`。`task.update({stage, step, state})` 上报进度。未知总量时只传真实阶段。`task.finish('success' | 'error' | 'stopped', result)` 提交实际结果。
+- 声明 `taskSource` 后，对依赖宿主控制的工作用 `await ctx.tasks.admit(info, {signal})`。旧的 `ctx.tasks.start(info)` 只上报，不等待接纳。`info` 可指定 `id`，默认生成本地运行 ID。`task.update({stage, step, state})` 上报进度。未知总量时只传真实阶段。`task.finish('success' | 'error' | 'stopped', result)` 提交实际结果。
 - 停止回调完成后才会标记已停止。停止异步操作时，回调应等待执行器确认。若等待期间任务已经自然完成，保留完成结果。暂停和继续需成对提供。`ctx.tasks.activity({name, state: 'skipped', result})` 可记录跳过的触发。
 - `ctx.on('background', fn)` 接收后台初始化请求。需声明 `background: true`。只有服务的 `contract.initializer` 与工作区的 `frontend.initializesServices` 双方声明一致，且唯一工作区有权限并要求相同主版本时，宿主才会等待工作区。`ctx.on('hide', fn)` 在工作台隐藏时处理后台服务的临时资源。`ctx.on('idle', fn)` 可额外检查是否允许停用，返回布尔值。
 - `ctx.on('owner', ({runId}) => ...)` 为运行返回归属标识，未知时返回 `null`。`ctx.signal` 在服务关闭或连接中断时触发。用 `ctx.onDispose(fn)` 或从 `activate` 返回清理函数。及时保存重要修改，进程退出时的清理时间有限。
 
 例如服务声明 `"background": true`，在 `contract` 内写入 `"initializer": "ready"` 和 `"operations": {"ready": {}}`。工作区声明 `"requiresServices": {"timer": 1}` 和 `"initializesServices": {"timer": "ready"}` 并申请操作所需权限。两边都声明宿主能力 `services.initializers.v1`。宿主最多等候 12 秒，只有指定工作区的成功回执能免去后台回调。普通消费者不会推迟启动。工作区声明的必需方法还须出现在该调用方可见的服务方法列表中。服务仍需使初始化幂等，处理回执丢失与延迟到达。
+
+### 登记与核对任务
+
+宿主 1.2.0 提供 `tasks.admission.v1`。依赖它的服务在 `requires.capabilities` 声明此项，并给出 `runtimeService.taskSource`。登记只确认宿主已建立任务记录和停止通道。业务授权、持久提交、持续可见的提示和执行结果各需自己的依据。缺少必要入口时不要启动。
+
+| 对象 | 身份与用法 |
+| --- | --- |
+| 执行器 | `task.id` 是本地运行编号，最长 256 字节。同一 SDK 连接内的在途编号不得重复。结束后可再次使用。 |
+| 宿主 | `admit` 返回的 `task.taskId` 对应快照中这一行的 `id`。完整记录另有 `runId` 用于关联。控制传入当前快照记录。旧按钮、旧连接和裸运行编号都不能定位新的接纳。 |
+| 传输 | SDK 私下分配连接内的正整数登记序号。业务参数和可见记录都不应依赖该序号。它与方法请求的 `id`、工具的 `rpc` 和旧任务的字符串编号分别处理。 |
+
+Node.js 的 `info` 需有非空 `name` 和可等待的 `stop` 回调。可选 `timeout` 为每次等待的毫秒数，范围 20～30000，默认 5000。第一次超时只查询原登记一次。等待时被取消或停止、收到拒绝或终态、查询仍未确认都使 Promise 失败，不能退回 `start` 或另发一次业务请求。取得任务后由执行器响应停止，停止请求本身不能证明执行已结束。
+
+Rust 的工作线程调用 `ctx.admit_task(run_id, name, &cancelled, timeout)`。保持 `listen_cancellable` 或 `listen` 的输入线程可读。取得任务后使用 `task_id()` 和 `run_id()`，在提交前和耗时工作中检查 `stop_requested()`，确认结束后调用 `finish(Outcome::Stopped, "已停止")` 或按实际结果提交成功、失败。丢弃未结算的任务会报告结果未确认。见[原生样本](../sdk/native/examples/admitted_task.rs)。同一连接的数字登记序号应由一个实现分配。
+
+下表描述其他语言可使用的协议。宿主握手应同时提供 `taskIdentity: 1`、`taskAdmission: 1` 和任务来源。首个登记和后续查询都走同一连接。
+
+| 顺序 | 线上消息 |
+| --- | --- |
+| 登记 | `{"op":"task","id":1,"runId":"export-7","name":"导出","kind":"报表","start":true,"state":"queued","canStop":true}` |
+| 宿主确认 | `{"taskAdmission":{"request":1,"state":"active","taskId":"…"}}`。仅匹配原请求的有效 `active` 可放行等待中的任务一次。 |
+| 遗失时查询 | `{"op":"task","id":1,"runId":"export-7","query":true}`。返回 `stopping` 或 `terminal` 时附原任务身份，`unknown` 或 `rejected` 不附身份。 |
+| 开始与控制 | `{"op":"task","id":1,"runId":"export-7","state":"running"}`。宿主发送 `{"control":"stop","run":1}`。不要把数字转成字符串。 |
+| 执行器结算 | `{"op":"task","id":1,"runId":"export-7","state":"stopped"}`。自然完成或失败改用相应终态。 |
+
+新登记按发送次序严格递增，最大序号为 9007199254740991。相同内容重复登记沿用已接纳的任务，内容冲突会被拒绝。连接保留活动登记和最多 128 份已结束的登记回执，优先保留较大序号。超出保留范围后查询可能返回未知，旧序号仍不能重新登记。断线后不能拿另一条连接续发旧登记。需要跨重启核实业务结果时另查操作回执。完整验证见[任务登记与控制验收](任务登记与控制验收.md)。
 
 ### 显式声明启动条件
 
@@ -426,7 +453,7 @@ ctx.register('save', async (_params, {delegate}) => {
 | 宿主握手 | 读取 `api`、`service`、`version`、`permissions` 和按声明提供的 `taskSource`、`root`、`window`。旧协议核对后发送 `{"op":"ready","api":1,"service":"timer"}`。请求 `registration: 1` 时按[注册协议](#核对进程实际注册的能力)补充版本和注册表 |
 | 调用 | 读取 `id`、`method`（如 `timer.start`）、`params` 和可选 `owner`。回复 `{"id":1,"value":...}` 或 `{"id":1,"error":{"code":"service","detail":"..."}}`。无返回数据时显式发送 `value: null`。缺失结果不能确认写入成功，`notDispatched` 仅由宿主判定 |
 | 服务事件 | 发送 `{"event":"timer.elapsed","data":...}`。事件名以服务名及点号开头 |
-| 原生任务 | 发送 `{"op":"task","start":true,"id":"…","name":"倒计时","kind":"服务任务","state":"running","canStop":true}`。之后按同一 ID 上报阶段或终态，省略 `start`。宿主按声明绑定来源和连接 |
+| 原生任务 | 需确认时按[登记协议](#登记与核对任务)执行。旧上报使用字符串 `id`，例如 `{"op":"task","start":true,"id":"…","name":"倒计时","kind":"服务任务","state":"running","canStop":true}`。后续使用同一字符串，省略 `start`。旧协议不会收到登记回执，连接内每次执行须使用新的字符串。 |
 | 控制与取消 | `{"control":"stop","run":"…"}` 针对一次运行。`{"cancel":1}` 针对调用 ID。两者分开处理 |
 | 宿主代理 | 服务通过 `op` 和连接内唯一的 `rpc` 请求平台能力。宿主返回相同 `rpc` 与 `result` 或 `error`。`rpc` 和方法请求的 `id` 分开管理 |
 | 生命周期 | 处理 `runtime.background`、声明支持时的 `runtime.resume`、`runtime.hide`、`runtime.idle`、声明支持时的 `runtime.quiesce` 和 `runtime.owner` 请求。收到 `{"shutdown":true}` 或输入流关闭后释放资源并退出 |

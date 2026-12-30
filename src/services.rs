@@ -129,6 +129,8 @@ impl Provider {
         }
         if let Some(source) = &self.task_source {
             hello["taskSource"] = json!(source);
+            hello["taskIdentity"] = json!(1);
+            hello["taskAdmission"] = json!(1);
         }
         if self.permissions.contains("data.root") {
             hello["root"] = json!(root);
@@ -140,10 +142,12 @@ impl Provider {
     }
     fn task(&self, mut data: Value) -> Option<Value> {
         let source = self.task_source.as_ref()?;
-        let id = data["id"].as_str()?;
-        if id.is_empty()
-            || id.len() > 256
-            || id.starts_with("ext:")
+        let handle = rmt_protocol::tasks::TaskHandle::parse(&data["id"])?;
+        if (matches!(handle, rmt_protocol::tasks::TaskHandle::Admission(_))
+            && data.get("runId").is_none())
+            || data
+                .get("runId")
+                .is_some_and(|run| !run.as_str().is_some_and(|s| (1..=256).contains(&s.len())))
             || data.get("source").is_some_and(|s| s != source)
         {
             return None;
@@ -982,6 +986,9 @@ mod tests {
             assert_eq!(handshake["root"], json!(root));
             assert!(handshake["window"].is_string());
             assert_eq!(handshake["taskSource"], "transfer");
+            assert_eq!(handshake["taskIdentity"], 1);
+            assert_eq!(handshake["taskAdmission"], 1);
+            assert!(p.task(json!({"id":"a","runId":false})).is_none());
             assert!(p.background);
             assert!(p.task(json!({"id":"a","source":"other"})).is_none());
             assert!(p.task(json!({"id":"ext:foreign:run"})).is_none());

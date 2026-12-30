@@ -199,7 +199,7 @@ export function isolate(ctx,{manifest,scripts,style,layout:markup,platform}){
       decoration={cb,rows:[],toolbar:[]}
       view=ctx.tasks.present(source,{
         label,
-        interrupted:id=>{if(interrupted&&ctx.available())invoke(interrupted,id)},
+        interrupted:(id,taskId)=>{if(interrupted&&ctx.available())invoke(interrupted,id,taskId)},
         attributes:t=>latestRow(t)?.attributes??{},
         actions:t=>localActions(latestRow(t)?.actions),
         toolbar:()=>localActions(decoration.toolbar),
@@ -212,8 +212,8 @@ export function isolate(ctx,{manifest,scripts,style,layout:markup,platform}){
       decoration.toolbar=toolbar
       view.refresh()
     },
-    mark(id,data){
-      if(!data){view.forget(id);view.refresh();return}
+    mark(id,data,taskId){
+      if(!data){view.forget(id,taskId);view.refresh();return}
       const nodes=data.map(item=>{
         const el=document.createElement(item.buttons?'div':'pre')
         el.textContent=item.text??''
@@ -227,10 +227,10 @@ export function isolate(ctx,{manifest,scripts,style,layout:markup,platform}){
         }
         return el
       })
-      view.prompt({id,approval:true,nodes})
+      view.prompt({id,taskId,approval:true,nodes})
       view.refresh()
     },
-    lookup(id){return view.lookup(id)},
+    lookup(id,taskId){return view.lookup(id,taskId)},
     editRecord(op,id,value){
       if(!['rename','remove'].includes(op))throw Error('未知任务操作')
       return view[op](id,value)
@@ -270,23 +270,25 @@ export function isolate(ctx,{manifest,scripts,style,layout:markup,platform}){
       if(source!==ctx.id&&!source?.startsWith(ctx.id+'.'))throw Error('任务来源需要使用插件名称或其子命名空间')
       provider=ctx.tasks.register(source,{
         label:String(label||source),describe:job=>job.info,
-        control:(job,action)=>ask(cb,job.id,action)
+        control:(job,action)=>ask(cb,job.id,action,job.execution)
       })
       ctx.onDispose(()=>{
         for(const job of jobs.values())provider.finish(job,{state:'error',result:'执行插件已停用，结果未知'})
         jobs.clear()
       })
     },
-    report(op,id,info,outcome){
+    report(op,id,info,outcome,execution){
       if(!provider)throw Error('未注册任务')
       if(op==='activity')return provider.activity(info)
       if(op==='rename')return provider.rename(id,info)
       if(op==='remove')return provider.remove(id)
+      const current=jobs.get(id)
+      if(!Number.isSafeInteger(execution)||execution<1||current&&current.execution!==execution)
+        throw Error('任务运行已变更')
       if(op==='finish'){
-        const job=jobs.get(id)
-        if(job){jobs.delete(id);job.info=info;provider.finish(job,outcome)}
+        if(current){jobs.delete(id);current.info=info;provider.finish(current,outcome)}
       }else if(op==='update'){
-        const job=jobs.get(id)??{id}
+        const job=current??{id,execution}
         job.info=info
         jobs.set(id,job)
         provider.update(job)

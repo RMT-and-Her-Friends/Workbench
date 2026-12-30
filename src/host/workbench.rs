@@ -9,20 +9,23 @@ use std::{
     time::Instant,
 };
 
-struct Desktop(Proxy);
+struct Desktop {
+    proxy: Proxy,
+    tasks: super::tasks::Registry,
+}
 impl crate::services::Delivery for Desktop {
     fn packet(&self, value: Value) {
-        send(&self.0, value);
+        send(&self.proxy, value);
     }
     fn task(&self, report: crate::services::Report) {
-        let _ = self.0.send_event(Event::ServiceTask(report));
+        self.tasks.native(report);
     }
     fn review(&self, stamp: &str, value: &Value) {
         crate::review::remember(stamp, value);
     }
     #[cfg(windows)]
     fn pick(&self, epoch: String, id: u64, image: bool) -> Result<(), String> {
-        self.0
+        self.proxy
             .send_event(Event::FilePicker(epoch, id, image))
             .map_err(|_| "窗口已关闭".into())
     }
@@ -33,7 +36,7 @@ pub(crate) fn serve(
     rx: Receiver<inbox::Message>,
     proxy: Proxy,
     ui: Arc<Mutex<crate::updates::Interface>>,
-    runtime: inbox::Runtime,
+    runtime: super::Runtime,
 ) {
     let _journal = crate::journal::start(&session.root);
     crate::journal::record(
@@ -46,12 +49,10 @@ pub(crate) fn serve(
     let epoch = Arc::new(Mutex::new(String::new()));
     let events = epoch.clone();
     let event_proxy = proxy.clone();
-    let tasks = proxy.clone();
+    let tasks = runtime.tasks.clone();
     let recovery_shell = std::env::args_os().any(|arg| arg == "--builtin-ui");
     let options = crate::extensions::Open {
-        tasks: Some(Arc::new(move |report| {
-            let _ = tasks.send_event(Event::PluginTask(report));
-        })),
+        tasks: Some(Arc::new(move |report| tasks.plugin(report))),
         defaults: !recovery_shell,
     };
     let extensions = Extensions::open(&session.root, options, move |data| {
@@ -63,9 +64,11 @@ pub(crate) fn serve(
     });
     let directory = extensions.directory.clone();
     let registry = extensions.tools.clone();
-    let _ = runtime.set(crate::services::delegation::ReviewSource::new(
-        &directory, &registry,
-    ));
+    let _ = runtime
+        .reviews
+        .set(crate::services::delegation::ReviewSource::new(
+            &directory, &registry,
+        ));
     let (log_tx, log_rx) = std::sync::mpsc::sync_channel::<Request>(8);
     // Keep archive validation, staging and rollback off the live task and approval loop.
     let (update_tx, update_rx) = std::sync::mpsc::sync_channel::<Request>(4);
@@ -154,7 +157,10 @@ pub(crate) fn serve(
         session.root.clone(),
         directory.clone(),
         registry.clone(),
-        Arc::new(Desktop(proxy.clone())),
+        Arc::new(Desktop {
+            proxy: proxy.clone(),
+            tasks: runtime.tasks,
+        }),
         epoch.clone(),
         !recovery_shell,
     );

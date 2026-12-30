@@ -49,6 +49,10 @@ try{
   process.stdout.write(output)
   assert.match(output,/test result: ok\. \d+ passed; 0 failed/)
   for(const scenario of ['starts_and_settles_one_run_without_a_window','portable_provider_computes_and_isolates_consecutive_calls',
+    'admission::admitted_service_reconciles_a_lost_receipt_without_starting_a_second_task',
+    'admission::unresponsive_view_cannot_block_registration_or_consume_an_interruption',
+    'admission::unconfirmed_project_registration_cannot_create_output_or_start_a_command',
+    'admission::a_registration_that_never_reached_the_host_does_not_start_work',
     'delegation::verified_delegation_executes_only_the_reviewed_action_and_delivers_only_the_artifact',
     'delegation::two_authorized_callers_on_one_connection_keep_separate_results_and_cancellation',
     'delegation::revocation_during_handshake_prevents_delivery_of_the_reviewed_input_itself',

@@ -261,7 +261,11 @@ addEventListener('message',async function init(event){
         return {...meta,action}
       })
       const cb=callback(key=>(actions.get(key)??prompts.get(key))?.())
-      const interrupted=adapter.interrupted&&callback(id=>{clear(id);adapter.interrupted(id)})
+      const interrupted=adapter.interrupted&&callback((id,taskId)=>{
+        if(ids.has(promptKey(id,taskId)))clear(id,taskId)
+        else clear(id)
+        adapter.interrupted(id,taskId)
+      })
       register(call('present',source,adapter.label,cb,interrupted))
       ctx.tasks.subscribe(s=>{
         const active=s.active.filter(t=>t.source===source)
@@ -280,39 +284,50 @@ addEventListener('message',async function init(event){
         call('decorate',rows,toolbar).catch(fail)
       })
       const ids=new Map()
-      function clear(id){for(const key of ids.get(id)??[])prompts.delete(key);ids.delete(id)}
+      const promptKey=(id,taskId)=>JSON.stringify([id,taskId])
+      function clear(id,taskId){
+        const name=promptKey(id,taskId)
+        for(const key of ids.get(name)??[])prompts.delete(key)
+        ids.delete(name)
+      }
       return {
         prompt(job){
-          clear(job.id)
+          clear(job.id,job.taskId)
           const local=new Map()
           const nodes=(adapter.prompt?.(job)??[]).map(node=>{
             const items=[...node.querySelectorAll('button')]
             return items.length?{buttons:describe(items.map(b=>({role:b.dataset.role,label:b.textContent,disabled:b.disabled||node.inert,run:()=>b.click()})),[job.id,++serial],local)}:{text:node.textContent}
           })
-          ids.set(job.id,[...local.keys()])
+          ids.set(promptKey(job.id,job.taskId),[...local.keys()])
           for(const [key,fn] of local)prompts.set(key,fn)
-          call('mark',job.id,nodes.length?nodes:null).catch(fail)
+          call('mark',job.id,nodes.length?nodes:null,job.taskId).catch(fail)
         },
-        lookup:id=>call('lookup',id),
-        forget(id){clear(id);call('mark',id,null).catch(fail)},
+        lookup:(id,taskId)=>call('lookup',id,taskId),
+        forget(id,taskId){clear(id,taskId);call('mark',id,null,taskId).catch(fail)},
         rename:(id,name)=>call('editRecord','rename',id,name),
         remove:id=>call('editRecord','remove',id)
       }
     }
     ctx.tasks.register=(source,adapter)=>{
       const jobs=new Map()
-      const control=callback((id,action)=>jobs.has(id)&&adapter.control(jobs.get(id),action))
+      const control=callback((id,action,execution)=>{
+        const current=jobs.get(id)
+        return !!current&&current.execution===execution&&adapter.control(current.job,action)
+      })
       register(call('register',source,adapter.label,control))
       return {
         update(job){
-          if(jobs.has(job.id)&&jobs.get(job.id)!==job)return
-          jobs.set(job.id,job)
-          call('report','update',job.id,adapter.describe(job)).catch(fail)
+          const current=jobs.get(job.id)
+          if(current&&current.job!==job)return
+          const entry=current??{job,execution:++serial}
+          jobs.set(job.id,entry)
+          call('report','update',job.id,adapter.describe(job),null,entry.execution).catch(fail)
         },
         finish(job,outcome){
-          if(jobs.get(job.id)!==job)return
+          const current=jobs.get(job.id)
+          if(current?.job!==job)return
           jobs.delete(job.id)
-          call('report','finish',job.id,adapter.describe(job),outcome).catch(fail)
+          call('report','finish',job.id,adapter.describe(job),outcome,current.execution).catch(fail)
         },
         activity:info=>call('report','activity',null,info),
         rename:(id,name)=>call('report','rename',id,name),

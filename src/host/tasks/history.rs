@@ -1,13 +1,16 @@
 //! Only the writer serializes snapshots. A progress tick shares the two
 //! history lists, and a newer tick can supersede it before any encoding.
 use super::{HISTORY, Service, State, Task};
+use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine};
+use rmt_local_path::save::{SaveError, lock_source, save};
 use rmt_workbench::storage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashSet, VecDeque},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, atomic::AtomicBool, mpsc},
     thread,
 };
 
@@ -16,13 +19,35 @@ const LIMIT: usize = 8 * 1024 * 1024;
 // preserving the full original before publishing a smaller snapshot.
 const LEGACY_LIMIT: usize = 64 * 1024 * 1024;
 const DETAILS: usize = 1024;
+const VERSION: u8 = 2;
+
+fn legacy_version() -> u8 {
+    1
+}
 
 #[derive(Serialize, Deserialize)]
 struct Snapshot {
+    #[serde(default = "legacy_version")]
+    version: u8,
     revision: u64,
     active: Vec<Task>,
     recent: Arc<VecDeque<Task>>,
     failures: Arc<VecDeque<Task>>,
+}
+
+// A later writer may no longer have any of our fields. Check the header
+// independently before treating an unfamiliar document as damaged.
+fn unsupported_version(bytes: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Header {
+        #[serde(default = "legacy")]
+        version: Value,
+    }
+    fn legacy() -> Value {
+        json!(legacy_version())
+    }
+    serde_json::from_slice::<Header>(bytes)
+        .is_ok_and(|h| h.version != legacy_version() && h.version != VERSION)
 }
 
 impl Snapshot {
@@ -140,6 +165,35 @@ fn log(message: &str, data: Value) {
     crate::journal::record("app", "error", "", message, data);
 }
 
+// Only the first change to an older or damaged document takes this path.
+// A retry can reuse an identical backup but cannot displace a changed file.
+fn migrate(path: &Path, previous: &[u8], bytes: &[u8]) -> Result<(), String> {
+    if !Snapshot::decode(bytes).is_some_and(|s| s.version == VERSION)
+        || storage::read(path, LEGACY_LIMIT).as_deref().ok() != Some(previous)
+    {
+        return Err("原任务历史已变更或转换结果无效，暂停改写。".into());
+    }
+    let cancel = AtomicBool::new(false);
+    let mut handles = rmt_local_path::open_path(path, false, &cancel)?;
+    let source = lock_source(path, handles.pop().ok_or("无法核对原任务历史。")?)?;
+    let digest = BASE64_URL_SAFE_NO_PAD.encode(Sha256::digest(previous));
+    let name = format!("task-history.backup-{digest}.json");
+    crate::upgrade::preserve(&path.with_file_name(&name), previous, "任务历史")?;
+    match save(path, bytes, Some((&source, previous)), &cancel) {
+        Ok(()) => {}
+        Err(SaveError::Applied(message)) => log(&message, json!({"file":name})),
+        Err(SaveError::Unchanged(message) | SaveError::Unknown(message)) => return Err(message),
+    }
+    crate::journal::record(
+        "app",
+        "info",
+        "",
+        "已升级任务历史并保留原始备份",
+        json!({"file":name,"version":VERSION}),
+    );
+    Ok(())
+}
+
 impl HistoryWriter {
     fn new(path: PathBuf, mut original: Option<Vec<u8>>) -> Self {
         let latest = Arc::new(Mutex::new(None::<Snapshot>));
@@ -155,19 +209,11 @@ impl HistoryWriter {
                     continue;
                 };
                 if let Some(previous) = original.as_ref() {
-                    let name = format!("task-history.backup-{}.json", storage::unique());
-                    if storage::write(&path.with_file_name(&name), previous).is_err() {
-                        log("任务历史备份失败，保留原文件", Value::Null);
-                        continue;
+                    match migrate(&path, previous, &bytes) {
+                        Ok(()) => original = None,
+                        Err(message) => log("任务历史未能安全升级", json!({"detail":message})),
                     }
-                    crate::journal::record(
-                        "app",
-                        "info",
-                        "",
-                        "已保留原始任务历史备份",
-                        json!({"file":name}),
-                    );
-                    original = None;
+                    continue;
                 }
                 if storage::write(&path, &bytes).is_err() {
                     log("任务历史写入失败", Value::Null);
@@ -215,6 +261,10 @@ impl Service {
                 return;
             }
         };
+        if unsupported_version(&bytes) {
+            log("任务历史版本不受支持，已暂停写入并保留原文件", Value::Null);
+            return;
+        }
         let Some(snapshot) = Snapshot::decode(&bytes) else {
             log("任务历史格式异常，下次写入前将备份原文件", Value::Null);
             self.store = Some(HistoryWriter::new(path, Some(bytes)));
@@ -237,7 +287,8 @@ impl Service {
             let _ = self.report("finish", t);
         }
         self.history_revision = self.revision;
-        self.store = Some(HistoryWriter::new(path, migrate.then_some(bytes)));
+        let backup = migrate || snapshot.version < VERSION;
+        self.store = Some(HistoryWriter::new(path, backup.then_some(bytes)));
         if migrate || interrupted {
             self.persist();
         }
@@ -245,6 +296,7 @@ impl Service {
     pub fn persist(&self) {
         if let Some(tx) = &self.store {
             tx.enqueue(Snapshot {
+                version: VERSION,
                 revision: self.revision,
                 active: self.active.clone(),
                 recent: self.recent.clone(),

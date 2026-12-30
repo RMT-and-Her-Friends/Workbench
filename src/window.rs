@@ -113,9 +113,8 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
     let worker_proxy = proxy.clone();
     let mut endpoint = owner.listen(proxy.clone())?;
     let (tx, rx) = mpsc::sync_channel(HOST_QUEUE);
-    let runtime = host::inbox::Runtime::default();
-    let inbox =
-        Rc::new(host::inbox::Inbox::default().with_events(proxy.clone(), &root, runtime.clone()));
+    let runtime = host::Runtime::open(&root, proxy.clone());
+    let inbox = Rc::new(host::inbox::Inbox::new(proxy.clone(), runtime.clone()));
     let task_inbox = inbox.clone();
     let tx = Rc::new(tx);
     let ipc = Rc::downgrade(&tx);
@@ -356,8 +355,7 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
                     overlays.message(&key, &raw, &window, &view)
                 }
             }
-            Event::UserEvent(host::Event::ServiceTask(report)) => task_inbox.service_task(report),
-            Event::UserEvent(host::Event::PluginTask(report)) => task_inbox.plugin_task(report),
+            Event::UserEvent(host::Event::TasksChanged) => task_inbox.task_notice(),
             Event::UserEvent(host::Event::Reply(reply)) => {
                 if view
                     .evaluate_script(&format!("window.rmtReceive({reply})"))

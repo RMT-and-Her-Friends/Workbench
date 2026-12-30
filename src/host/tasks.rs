@@ -1,11 +1,18 @@
 //! Session task state. Executors own their work and approval tickets. Only
 //! bounded, displayable records cross this boundary, never execution handles.
+use rmt_protocol::tasks::TaskHandle;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
+mod admission;
 mod history;
+mod registry;
+use admission::{Admissions, Endpoint, Producer};
+pub(super) use registry::Registry;
+#[cfg(test)]
+mod admission_tests;
 use history::HistoryWriter;
 
 const HISTORY: usize = 50;
@@ -40,6 +47,8 @@ impl State {
 #[serde(rename_all = "camelCase")]
 struct Task {
     id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_id: Option<String>,
     source: String,
     name: String,
     kind: String,
@@ -95,6 +104,10 @@ struct Task {
 impl Task {
     fn valid_identity(&self) -> bool {
         (1..=256).contains(&self.id.len())
+            && self
+                .run_id
+                .as_ref()
+                .is_none_or(|run| (1..=256).contains(&run.len()))
             && (1..=72).contains(&self.source.len())
             && !(self.can_pause && self.can_resume)
             && [&self.owner, &self.parent_id, &self.trace_id]
@@ -107,8 +120,10 @@ impl Task {
 // Interruption is an edge, not a diff of two paginated task snapshots.
 // Only the host can emit it, after matching and removing the original route.
 #[derive(Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Interruption {
     id: String,
+    task_id: String,
     source: String,
 }
 #[derive(Serialize)]
@@ -125,11 +140,10 @@ pub(super) struct Service {
     interrupted: Vec<Interruption>,
     epoch: String,
     store: Option<HistoryWriter>,
-    native_routes: HashMap<String, (String, crate::services::TaskChannel, u64)>,
+    admissions: Admissions,
     revision: u64,
     history_revision: u64,
     active: Vec<Task>,
-    routes: HashMap<String, tokio::sync::mpsc::WeakSender<Value>>,
     recent: Arc<VecDeque<Task>>,
     failures: Arc<VecDeque<Task>>,
     // The count is independent of the 50 most recent activities.
@@ -158,98 +172,58 @@ impl Service {
     }
 
     pub fn native(&mut self, report: crate::services::Report) {
-        let instance = report.instance;
-        let Some(patch) = report.data else {
-            let ids: Vec<_> = self
-                .native_routes
-                .iter()
-                .filter(|(_, r)| r.0 == instance)
-                .map(|(id, _)| id.clone())
-                .collect();
-            for id in ids {
-                if let Some((_, channel, _)) = self.native_routes.remove(&id) {
-                    channel.accepted(false);
-                }
-                if let Some(mut task) = self.active.iter().find(|t| t.id == id).cloned() {
-                    task.state = State::Error;
-                    task.result = "执行服务已断开，任务中断。".into();
-                    let source = task.source.clone();
-                    if self.report("finish", task).is_ok() {
-                        self.interrupted.push(Interruption { id, source });
-                    }
-                }
-            }
-            return;
+        let producer = Producer::Native(report.instance);
+        let Some(mut patch) = report.data else {
+            return self.disconnect(producer);
         };
-        if patch["activity"] == true {
-            if let Ok(mut item) = serde_json::from_value::<Task>(patch) {
-                item.native = true;
-                item.external = false;
-                let _ = self.report("activity", item);
-            }
-            return;
-        }
-        let Some(id) = patch["id"].as_str().map(str::to_owned) else {
+        let Some(handle) = TaskHandle::parse(&patch["id"]) else {
             return;
         };
         let start = patch["start"] == true;
-        let old = self.active.iter().find(|t| t.id == id);
-        if start {
-            // Services and UI executors own separate runs. A matching ID and
-            // source alone cannot transfer a live run to a new connection.
-            if old.is_some() || self.native_routes.contains_key(&id) {
+        let activity = patch["activity"] == true;
+        if let TaskHandle::Admission(n) = handle {
+            if activity || !patch["runId"].is_string() {
                 return;
             }
+            patch["id"] = patch["runId"].clone();
+            if start || patch["query"] == true {
+                return self.registration(producer.address(handle), report.channel, n, patch);
+            }
+        } else if patch.get("query").is_some() {
+            return;
+        }
+        let key = producer.address(handle);
+        let sequence = patch["sequence"].as_u64();
+        let data = if start || activity {
+            patch
         } else {
-            let Some(route) = self.native_routes.get_mut(&id) else {
+            let Some(old) = self.current(&key) else {
                 return;
             };
-            if route.0 != instance {
+            let mut record = json!(old);
+            let Some(fields) = patch.as_object() else {
                 return;
-            }
-            if let Some(seq) = patch["sequence"].as_u64() {
-                if route.2 >= seq {
-                    return;
-                }
-                route.2 = seq;
-            }
-        }
-        let mut record = old.map(|t| json!(t)).unwrap_or(json!({}));
-        record
-            .as_object_mut()
-            .unwrap()
-            .extend(patch.as_object().unwrap().clone());
-        let Ok(mut task) = serde_json::from_value::<Task>(record) else {
+            };
+            record.as_object_mut().unwrap().extend(fields.clone());
+            record
+        };
+        let Ok(mut task) = serde_json::from_value::<Task>(data) else {
             return;
         };
-        if old.is_some_and(|t| t.state == State::Stopping) && !task.state.terminal() {
-            return;
-        }
         task.native = true;
-        let op = if task.state.terminal() {
-            "finish"
-        } else if old.is_none() {
-            "start"
+        task.external = false;
+        if activity {
+            let _ = self.activity(task);
+        } else if start {
+            let _ = self.admit(key, Endpoint::Native(report.channel), task);
         } else {
-            "update"
-        };
-        if self.report(op, task).is_err() {
-            return;
-        }
-        if start {
-            report.channel.accepted(true);
-            self.native_routes
-                .insert(id.clone(), (instance, report.channel, 0));
-        }
-        if op == "finish"
-            && let Some((_, channel, _)) = self.native_routes.remove(&id)
-        {
-            channel.accepted(false);
+            let _ = self.advance(&key, task, sequence);
         }
     }
     pub fn begin(&mut self, epoch: &str) {
         if self.epoch != epoch {
             self.epoch = epoch.into();
+            self.admissions.release_views();
             // MCP processes outlive a WebView reload. Their local run IDs and
             // return channels remain bound to the original stdio connection.
             let keep = |t: &Task| t.external || t.native;
@@ -273,21 +247,9 @@ impl Service {
     }
 
     pub fn plugin(&mut self, report: crate::mcp::tasks::Report) {
-        let instance = report.instance;
+        let producer = Producer::Plugin(report.instance);
         let Some(data) = report.data else {
-            self.routes.remove(&instance);
-            let pending: Vec<_> = self
-                .active
-                .iter()
-                .filter(|t| t.external && t.owner.as_ref() == Some(&instance))
-                .cloned()
-                .collect();
-            for mut t in pending {
-                t.state = State::Error;
-                t.result = "插件连接已断开，未收到执行结果。".into();
-                let _ = self.report("finish", t);
-            }
-            return;
+            return self.disconnect(producer);
         };
         let (Some(id), Some(op)) = (data["id"].as_str(), data["op"].as_str()) else {
             return;
@@ -306,7 +268,7 @@ impl Service {
             return;
         }
         // The sender never chooses its source, public ID, parent or trace.
-        let mut value = json!({"id":format!("ext:{instance}:{id}"),"source":source,"owner":instance,
+        let mut value = json!({"id":id,"source":source,
             "kind":report.plugin,"state":data["state"],"name":data["name"]});
         for key in [
             "stage",
@@ -338,20 +300,15 @@ impl Service {
         {
             return;
         }
-        if !task.state.terminal()
-            && self
-                .active
-                .iter()
-                .any(|t| t.id == task.id && t.state == State::Stopping)
-        {
+        if (op == "finish") != task.state.terminal() {
             return;
         }
         task.external = true;
-        if self.report(op, task).is_err() {
-            return;
-        }
+        let key = producer.key(id);
         if op == "start" {
-            self.routes.insert(instance, report.control);
+            let _ = self.admit(key, Endpoint::Plugin(report.control), task);
+        } else {
+            let _ = self.advance(&key, task, None);
         }
     }
 
@@ -410,37 +367,27 @@ impl Service {
         }
         match request.method.as_str() {
             "tasks.snapshot" => return Ok(self.snapshot(p["historyRevision"].as_u64())),
-            "tasks.lookup" => {
-                // The run can finish before a lost start receipt is checked.
-                // Absence is not a rejection: history is bounded.
-                let task = self
-                    .active
-                    .iter()
-                    .chain(self.recent.iter())
-                    .chain(self.failures.iter())
-                    .find(|t| t.native && t.id == id && p["source"] == t.source);
-                return Ok(task.map_or(Value::Null, |t| {
-                    json!({
-                        "state":t.state,"terminal":t.state.terminal(),
-                        "result":t.result,"ms":t.ms,"timedOut":t.timed_out
-                    })
-                }));
-            }
+            "tasks.lookup" => return Ok(self.lookup(&p)),
             "tasks.report" => {
                 let op = p["op"].as_str().ok_or(INVALID)?.to_owned();
-                // Only the owning service connection can update or finish its runs.
-                if self.native_routes.contains_key(id)
-                    || self.recent.iter().any(|t| t.native && t.id == id)
-                {
-                    return Ok(json!({"revision":self.revision}));
-                }
                 let mut task: Task = serde_json::from_value(p).map_err(|_| INVALID)?;
                 task.external = false;
                 task.native = false;
                 task.artifacts.clear();
                 task.timeline.clear();
-                self.report(&op, task)?;
-                return Ok(json!({"revision":self.revision}));
+                let key = Producer::View(task.source.clone()).key(&task.id);
+                let task_id = match op.as_str() {
+                    "start" => Some(self.admit(key, Endpoint::View, task)?),
+                    "activity" => {
+                        self.activity(task)?;
+                        None
+                    }
+                    "finish" | "update" if (op == "finish") == task.state.terminal() => {
+                        Some(self.advance(&key, task, None)?)
+                    }
+                    _ => return Err(INVALID.into()),
+                };
+                return Ok(json!({"revision":self.revision,"taskId":task_id}));
             }
             "tasks.control" => {
                 // Dispatch only to the registered instance, never by an unscoped task ID.
@@ -459,40 +406,18 @@ impl Service {
                 {
                     return Err(INVALID.into());
                 }
-                if t.native {
-                    let route = self.native_routes.get(id).ok_or(INVALID)?;
-                    route.1.dispatch(id, action).map_err(|_| INVALID)?;
-                    if action == "stop" {
-                        let mut task = t.clone();
-                        task.state = State::Stopping;
-                        task.can_stop = false;
-                        task.can_pause = false;
-                        task.can_resume = false;
-                        self.report("update", task)?;
-                    }
-                    return Ok(json!({"dispatched":true}));
+                if !self.admissions.dispatch(id, action)? {
+                    return Ok(json!({"id":id,"source":t.source,"action":action}));
                 }
-                if t.external {
-                    let route = self
-                        .routes
-                        .get(t.owner.as_ref().ok_or(INVALID)?)
-                        .and_then(|s| s.upgrade())
-                        .ok_or(INVALID)?;
-                    let local = id.rsplit_once(':').ok_or(INVALID)?.1;
-                    route
-                        .try_send(json!({"id":local,"action":action}))
-                        .map_err(|_| INVALID)?;
-                    if action == "stop" {
-                        let mut next = t.clone();
-                        next.state = State::Stopping;
-                        next.can_pause = false;
-                        next.can_resume = false;
-                        next.can_stop = false;
-                        self.report("update", next)?;
-                    }
-                    return Ok(json!({"dispatched":true}));
+                if action == "stop" {
+                    let mut next = t.clone();
+                    next.state = State::Stopping;
+                    next.can_pause = false;
+                    next.can_resume = false;
+                    next.can_stop = false;
+                    self.report("update", next)?;
                 }
-                return Ok(json!({"id":id,"source":t.source,"action":action}));
+                return Ok(json!({"dispatched":true}));
             }
             "tasks.ack" => {
                 let index = self
@@ -617,7 +542,10 @@ impl Service {
         if t.state == State::Skipped
             && let Some(prev) = Arc::make_mut(&mut self.recent).front_mut()
             && prev.state == State::Skipped
-            && prev.id == t.id
+            && prev.run() == t.run()
+            && prev.owner == t.owner
+            && prev.native == t.native
+            && prev.external == t.external
             && prev.source == t.source
             && prev.result == t.result
         {
@@ -655,436 +583,4 @@ impl Service {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn call(service: &mut Service, method: &str, params: Value) -> Result<Value, String> {
-        service.handle(crate::host::Request {
-            epoch: "page".into(),
-            id: 7,
-            method: format!("tasks.{method}"),
-            params,
-        })
-    }
-
-    fn report(
-        service: &mut Service,
-        source: &str,
-        id: &str,
-        op: &str,
-        state: &str,
-    ) -> Result<Value, String> {
-        call(
-            service,
-            "report",
-            json!({"id":id,"source":source,"name":"同名","kind":"测试","op":op,
-            "owner":"owner","state":state,"canStop":true,"canPause":source=="macro","ticket":"secret",
-            "content":"private","messages":["private"],"args":{"key":"private"}}),
-        )
-    }
-
-    #[test]
-    fn service_start_cannot_adopt_a_live_ui_task() {
-        let mut s = Service::default();
-        s.begin("page");
-        report(&mut s, "transfer", "a", "start", "running").unwrap();
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        s.native(crate::services::Report {
-            instance: "new".into(),
-            channel: tx.into(),
-            data: Some(
-                json!({"id":"a","source":"transfer","name":"different","kind":"test",
-                "start":true,"state":"running","canStop":true}),
-            ),
-        });
-        let response = call(
-            &mut s,
-            "control",
-            json!({"id":"a","source":"transfer","action":"stop"}),
-        )
-        .unwrap();
-        assert_eq!(response["action"], "stop");
-        assert!(rx.try_recv().is_err());
-        assert!(!s.active[0].native);
-        assert!(s.native_routes.is_empty());
-    }
-
-    #[test]
-    fn service_runs_survive_pages_and_route_to_one_instance() {
-        let mut s = Service::default();
-        s.begin("page");
-        let (tx, rx) = std::sync::mpsc::sync_channel(4);
-        let report = |instance: &str, data| crate::services::Report {
-            instance: instance.into(),
-            channel: tx.clone().into(),
-            data,
-        };
-        for id in ["a", "b"] {
-            s.native(report("first",Some(json!({"source":"test","id":id,"name":"同名","kind":"模拟","state":"running","canPause":true,"canStop":true,"start":true}))));
-        }
-        let before = s.revision();
-        s.begin("next");
-        s.begin("page");
-        assert!(s.changes_since(before).is_none());
-        assert_eq!(s.active.len(), 2);
-        assert!(
-            call(
-                &mut s,
-                "control",
-                json!({"id":"a","source":"test","revision":0,"action":"pause"})
-            )
-            .is_err()
-        );
-        call(
-            &mut s,
-            "control",
-            json!({"id":"a","source":"test","revision":0,"action":"stop"}),
-        )
-        .unwrap();
-        assert_eq!(rx.try_recv().unwrap()["run"], "a");
-        assert_eq!(s.active[0].state, State::Stopping);
-        assert_eq!(s.active[1].state, State::Running);
-        s.native(report("foreign", Some(json!({"id":"a","state":"stopped"}))));
-        assert_eq!(s.active.len(), 2);
-        s.native(report("first", Some(json!({"id":"a","state":"success"}))));
-        s.native(report("first", Some(json!({"id":"a","state":"stopped"}))));
-        assert_eq!(s.recent.len(), 1);
-        assert_eq!(s.recent[0].state, State::Success);
-        assert_eq!(s.recent[0].timeline.len(), 3);
-        assert_eq!(
-            call(&mut s, "lookup", json!({"source":"test","id":"a"})).unwrap()["state"],
-            "success"
-        );
-        assert_eq!(
-            call(&mut s, "lookup", json!({"source":"other","id":"a"})).unwrap(),
-            Value::Null
-        );
-        let before = s.revision();
-        s.native(report("first", None));
-        let delta = s.changes_since(before).unwrap();
-        assert_eq!(
-            json!(delta)["interrupted"],
-            json!([{"source":"test","id":"b"}])
-        );
-        let after = s.revision();
-        s.native(report("first", None));
-        assert!(s.changes_since(after).is_none());
-        assert!(s.active.is_empty());
-        assert_eq!(s.recent[0].state, State::Error);
-        s.native(report("second", Some(json!({"source":"test","id":"c","name":"同名","kind":"模拟","state":"running","canStop":true,"start":true}))));
-        s.native(report("first", Some(json!({"id":"c","state":"stopped"}))));
-        assert!(
-            call(
-                &mut s,
-                "control",
-                json!({"id":"b","source":"test","revision":0,"action":"stop"})
-            )
-            .is_err()
-        );
-        assert!(rx.try_recv().is_err());
-        assert_eq!(s.active.len(), 1);
-        assert_eq!(s.active[0].state, State::Running);
-    }
-
-    #[test]
-    fn plugin_controls_are_scoped_to_the_originating_connection() {
-        let mut s = Service::default();
-        let (a, mut first) = tokio::sync::mpsc::channel(1);
-        let (b, mut second) = tokio::sync::mpsc::channel(1);
-        let event = |instance: &str, tx: &tokio::sync::mpsc::Sender<Value>, data| {
-            crate::mcp::tasks::Report {
-                plugin: "demo".into(),
-                instance: instance.into(),
-                control: tx.downgrade(),
-                data,
-            }
-        };
-        let start = json!({"op":"start","id":"local","name":"任务","state":"running","source":"chat",
-            "traceId":"injected","owner":"other","canStop":true,"parentId":"another"});
-        s.plugin(event("one", &a, Some(start.clone())));
-        s.plugin(event("two", &b, Some(start.clone())));
-        s.begin("page");
-        assert_eq!(s.active.len(), 2);
-        assert_eq!(s.active[0].owner.as_deref(), Some("one"));
-        assert!(s.active[0].trace_id.is_none() && s.active[0].parent_id.is_none());
-        assert!(
-            call(
-                &mut s,
-                "control",
-                json!({"id":"ext:one:local","action":"stop","source":"chat"})
-            )
-            .is_err()
-        );
-        assert!(
-            call(
-                &mut s,
-                "report",
-                json!({"id":"ext:one:local","op":"finish","name":"spoof",
-            "state":"success","source":"plugin:demo","owner":"one","kind":"demo"})
-            )
-            .is_err()
-        );
-        let result = call(
-            &mut s,
-            "control",
-            json!({"id":"ext:one:local","action":"stop","source":"plugin:demo"}),
-        )
-        .unwrap();
-        assert_eq!(result["dispatched"], true);
-        assert_eq!(
-            first.try_recv().unwrap(),
-            json!({"id":"local","action":"stop"})
-        );
-        assert!(second.try_recv().is_err());
-        s.plugin(event("one", &a, None));
-        assert_eq!(s.active[0].id, "ext:two:local");
-        assert_eq!(s.failures.len(), 1);
-        s.plugin(event(
-            "two",
-            &b,
-            Some(json!({"op":"finish","id":"local","name":"任务","state":"success"})),
-        ));
-        assert!(s.active.is_empty());
-        assert_eq!(s.recent[0].state, State::Success);
-    }
-
-    #[test]
-    fn independent_controls_and_terminal_outcomes() {
-        let mut s = Service::default();
-        s.begin("page");
-        report(&mut s, "macro", "a", "start", "running").unwrap();
-        report(&mut s, "chat", "b", "start", "approval").unwrap();
-        assert_eq!(s.counts(), (1, 0));
-        assert!(report(&mut s, "chat", "a", "start", "running").is_err());
-        assert!(report(&mut s, "chat", "a", "finish", "error").is_err());
-        assert!(
-            call(
-                &mut s,
-                "control",
-                json!({"source":"chat","id":"b","action":"pause","revision":2})
-            )
-            .is_err()
-        );
-        assert!(
-            call(
-                &mut s,
-                "control",
-                json!({"source":"macro","id":"a","action":"pause","revision":0})
-            )
-            .is_err()
-        );
-        let stop = json!({"source":"macro","id":"a","action":"stop","revision":1});
-        assert_eq!(call(&mut s, "control", stop.clone()).unwrap()["id"], "a");
-        report(&mut s, "macro", "a", "update", "stopping").unwrap();
-        assert!(call(&mut s, "control", stop.clone()).is_err());
-        assert_eq!(s.snapshot(None)["active"][1]["state"], "approval");
-        report(&mut s, "macro", "a", "finish", "success").unwrap();
-        assert!(call(&mut s, "control", stop).is_err());
-        assert!(report(&mut s, "macro", "a", "finish", "stopped").is_err());
-        let snapshot = s.snapshot(None);
-        let known = snapshot["historyRevision"].as_u64();
-        report(&mut s, "chat", "b", "update", "running").unwrap();
-        assert!(s.snapshot(known).get("recent").is_none());
-        report(&mut s, "chat", "b", "finish", "error").unwrap();
-        assert_eq!(s.snapshot(known)["failures"][0]["id"], "b");
-        assert_eq!(snapshot["recent"][0]["state"], "success");
-        for secret in ["secret", "private", "ticket", "args", "messages"] {
-            assert!(!snapshot.to_string().contains(secret));
-        }
-        let revision = s.revision();
-        let history = s.history_revision;
-        s.begin("other");
-        let delta = s.changes_since(revision).unwrap();
-        assert_eq!(delta.revision, revision + 1);
-        assert_eq!((delta.waiting, delta.errors), (0, 0));
-        assert_eq!(s.snapshot(Some(history))["recent"], json!([]));
-        let revision = s.revision();
-        s.begin("other");
-        assert!(s.changes_since(revision).is_none());
-        assert!(call(&mut s, "snapshot", Value::Null).is_err());
-        assert_eq!(s.counts(), (0, 0));
-        assert!(s.active.is_empty() && s.recent.is_empty());
-    }
-
-    #[test]
-    fn failures_are_independent_of_recent_history_and_owner_namespaces() {
-        let mut s = Service::default();
-        s.begin("page");
-        for (source, id) in [("chat", "a"), ("macro", "b")] {
-            report(&mut s, source, id, "start", "running").unwrap();
-            report(&mut s, source, id, "finish", "error").unwrap();
-        }
-        for _ in 0..500 {
-            report(&mut s, "timer", "tick", "activity", "skipped").unwrap();
-        }
-        assert_eq!(s.snapshot(None)["recent"][0]["count"], 500);
-        for i in 0..55 {
-            report(&mut s, "timer", &format!("tick{i}"), "activity", "skipped").unwrap();
-        }
-        assert_eq!(s.recent.len(), 50);
-        assert_eq!(s.counts(), (0, 2));
-        call(
-            &mut s,
-            "rename",
-            json!({"source":"chat","id":"owner","name":"新标题"}),
-        )
-        .unwrap();
-        assert_eq!(s.failures[0].name, "新标题");
-        assert_eq!(s.failures[1].name, "同名");
-        call(&mut s, "remove", json!({"source":"chat","id":"owner"})).unwrap();
-        assert_eq!(s.counts(), (0, 1));
-        assert!(call(&mut s, "ack", json!({"id":"b","count":2})).is_err());
-        call(&mut s, "ack", json!({"id":"b","count":1})).unwrap();
-        assert_eq!(s.counts(), (0, 0));
-    }
-
-    struct HistoryDir(std::path::PathBuf);
-    impl HistoryDir {
-        fn new() -> Self {
-            let dir = std::env::temp_dir()
-                .join(format!("rmt-tasks-{}", rmt_workbench::storage::unique()));
-            std::fs::create_dir(&dir).unwrap();
-            Self(dir)
-        }
-    }
-    impl Drop for HistoryDir {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
-
-    #[test]
-    fn failed_restore_never_publishes_an_empty_history_over_the_original() {
-        for bytes in [
-            b"{broken".to_vec(),
-            br#"{"revision":4,"active":[],"recent":[],"failures":[false]}"#.to_vec(),
-            vec![b' '; 8 * 1024 * 1024 + 1],
-        ] {
-            let root = HistoryDir::new();
-            let file = root.0.join("task-history.json");
-            std::fs::write(&file, &bytes).unwrap();
-            let mut s = Service::default();
-            s.restore(&root.0);
-            drop(s);
-            assert!(std::fs::read(&file).unwrap() == bytes);
-        }
-    }
-
-    impl HistoryDir {
-        fn history(&self) -> std::path::PathBuf {
-            self.0.join("task-history.json")
-        }
-        fn load(&self) -> Service {
-            let mut s = Service::default();
-            s.restore(&self.0);
-            s.begin("page");
-            s
-        }
-        fn backups(&self) -> Vec<std::path::PathBuf> {
-            std::fs::read_dir(&self.0)
-                .unwrap()
-                .map(|e| e.unwrap().path())
-                .filter(|p| {
-                    p.file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .starts_with("task-history.backup-")
-                })
-                .collect()
-        }
-    }
-
-    #[test]
-    fn damaged_history_is_backed_up_byte_for_byte_before_the_first_real_change() {
-        let root = HistoryDir::new();
-        let original = b"{\xffbroken\n";
-        std::fs::write(root.history(), original).unwrap();
-        let mut s = root.load();
-        assert!(root.backups().is_empty());
-        for id in ["new-a", "new-b"] {
-            let task = serde_json::from_value(json!({"id":id,"name":"待核对",
-                "kind":"test","source":"sample","state":"error","native":true}))
-            .unwrap();
-            s.report("activity", task).unwrap();
-            s.persist();
-        }
-        drop(s);
-        let backups = root.backups();
-        assert_eq!(backups.len(), 1);
-        assert_eq!(std::fs::read(&backups[0]).unwrap(), original);
-        assert_eq!(root.load().counts(), (0, 2));
-    }
-
-    #[test]
-    fn oversized_legacy_history_migrates_and_marks_interrupted_work_only_once() {
-        let root = HistoryDir::new();
-        let original = serde_json::to_vec(&json!({"revision":42,
-            "active":[{"id":"running","name":"进行中","kind":"test","source":"sample",
-                "state":"running","native":true,"startedAt":100}],
-            "recent":[],
-            "failures":[{"id":"old","name":"旧记录","kind":"test","source":"sample","state":"error",
-                "count":41,"native":true,"result":"x".repeat(8*1024*1024)}]}))
-        .unwrap();
-        std::fs::write(root.history(), &original).unwrap();
-        {
-            let s = root.load();
-            assert_eq!(s.counts(), (0, 42));
-            assert!(s.active.is_empty());
-            assert_eq!(s.recent[0].id, "running");
-            assert!(s.recent[0].result.contains("中断"));
-        }
-        assert!(root.history().metadata().unwrap().len() <= 8 * 1024 * 1024);
-        let backups = root.backups();
-        assert_eq!(backups.len(), 1);
-        assert!(std::fs::read(&backups[0]).unwrap() == original);
-        let mut s = root.load();
-        assert_eq!(s.counts(), (0, 42));
-        assert_eq!(s.recent.len(), 1);
-        call(&mut s, "ack", json!({"id":"old","count":41})).unwrap();
-        s.persist();
-        drop(s);
-        let restored = root.load();
-        assert_eq!(restored.counts(), (0, 1));
-        assert_eq!(restored.failures[0].id, "running");
-        assert_eq!(root.backups(), backups);
-    }
-
-    #[test]
-    fn unreadable_legacy_file_blocks_further_writes_for_the_session() {
-        let root = HistoryDir::new();
-        let size = 64 * 1024 * 1024 + 1;
-        let file = std::fs::File::create(root.history()).unwrap();
-        file.set_len(size).unwrap();
-        drop(file);
-        let mut s = root.load();
-        report(&mut s, "timer", "tick", "activity", "skipped").unwrap();
-        s.persist();
-        drop(s);
-        assert_eq!(root.history().metadata().unwrap().len(), size);
-        assert!(root.backups().is_empty());
-    }
-
-    #[test]
-    fn failure_backlog_fits_the_reader_and_preserves_counts_and_recent_tasks() {
-        let root = HistoryDir::new();
-        let mut s = Service::default();
-        s.restore(&root.0);
-        for i in 0..2800 {
-            let item = serde_json::from_value(json!({"id":format!("id{i}"),"name":format!("job{i}"),
-                "kind":"test","source":"sample","state":"error","native":true,"result":"错".repeat(1024)})).unwrap();
-            s.report("activity", item).unwrap();
-        }
-        s.persist();
-        drop(s);
-        assert!(root.0.join("task-history.json").metadata().unwrap().len() <= 8 * 1024 * 1024);
-        let mut s = Service::default();
-        s.restore(&root.0);
-        s.begin("page");
-        assert_eq!(s.counts(), (0, 2800));
-        assert_eq!(s.recent.len(), HISTORY);
-        assert_eq!(s.recent[0].id, "id2799");
-        let first = s.failures[0].clone();
-        call(&mut s, "ack", json!({"id":first.id,"count":1})).unwrap();
-        assert_eq!(s.counts(), (0, 2799));
-    }
-}
+mod tests;

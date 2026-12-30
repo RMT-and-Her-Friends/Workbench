@@ -40,18 +40,31 @@ async function install(from,name,files=[],taskMode=false){
   if(taskMode){
     const file=path.join(dir,'plugin.json'),spec=JSON.parse(await readFile(file,'utf8'))
     const runtime=spec.extensions['local.rmt.workbench'].runtimeService
+    spec.extensions['local.rmt.workbench'].requires.capabilities=['tasks.admission.v1']
     runtime.taskSource='example-echo'
-    runtime.permissions=['journal.write','tools.catalog']
-    await writeFile(file,JSON.stringify(spec))
-    const entry=path.join(dir,'server.mjs')
-    await writeFile(entry,(await readFile(entry,'utf8')).replace("ctx.register('say'",`
+    if(taskMode==='rust'){
+      delete spec.extensions['local.rmt.workbench'].requires.runtime
+      delete runtime.script
+      runtime.executable='bin/echo.exe'
+      await mkdir(path.join(dir,'bin'),{recursive:true})
+      await copyFile(path.join(process.env.CARGO_TARGET_DIR,'debug','examples','admitted_task.exe'),path.join(dir,runtime.executable))
+    }else{
+      runtime.permissions=['journal.write','tools.catalog']
+      const entry=path.join(dir,'server.mjs')
+      await writeFile(entry,(await readFile(entry,'utf8')).replace("ctx.register('say'",`
       ctx.register('transfer',async()=>{
         const catalog=await ctx.tools.snapshot()
         if(!catalog.plugins||ctx.root||ctx.windowSession)throw Error('unexpected access')
         ctx.log('info','测试服务就绪')
         return ctx.tasks.start({name:'SDK 传输',stop:async()=>{}}).id
       })
+      ctx.register('admitted',async(_,{signal})=>{
+        const job=await ctx.tasks.admit({id:'1',name:'登记测试',stop:()=>{}},{signal})
+        return {runId:job.id,taskId:job.taskId}
+      })
       ctx.register('say'`))
+    }
+    await writeFile(file,JSON.stringify(spec))
   }
   if(name==='example-client'){
     // Exercise a UI executor through the same opaque frame as the service consumer.
@@ -144,14 +157,44 @@ try{
   assert.equal(typeof runId,'string',JSON.stringify(runId))
   await checkTasks('active.some(t=>t.source==="example-echo"&&t.canStop)')
   const jobFromService=(await snapshot()).active.find(t=>t.source==='example-echo')
-  assert.equal(jobFromService.id,runId)
+  assert.equal(jobFromService.runId,runId)
+  assert.notEqual(jobFromService.id,runId)
+  assert.ok((await call('tasks.control',{id:runId,source:jobFromService.source,action:'stop'})).failure)
   assert.equal((await call('tasks.control',{...jobFromService,action:'stop'})).dispatched,true)
   await checkTasks('recent.some(t=>t.source==="example-echo"&&t.state==="stopped")')
   console.log('PASS third-party script service uses catalog and native task protocol without data or session grants')
-  await checkTasks("active.some(t=>t.source==='example-client')")
-  const retired=await call('plugins.setEnabled',{name:'example-service',stamp:upgraded,enabled:false})
-  assert.ok(!retired.failure,retired.failure)
-  await checkTasks('!active.some(t=>t.source==="example-client")')
+  let previous
+  for(const kind of ['JavaScript','Rust']){
+    const revision=kind==='JavaScript'?upgraded:await install('examples/service-provider','example-service',[],'rust')
+    if(kind==='Rust')assert.notEqual(revision,upgraded)
+    for(let i=0;i<2;i++){
+      const response=await call('services.call',{...args,operation:'admitted',params:{}})
+      assert.equal(typeof response.taskId,'string',JSON.stringify(response))
+      assert.equal(response.runId,'1')
+      const key=JSON.stringify(response.taskId)
+      await checkTasks(`active.some(t=>t.id===${key}&&t.state==="running"&&t.canStop)`)
+      const row=(await snapshot()).active.find(t=>t.id===response.taskId)
+      assert.equal(row.runId,'1')
+      assert.equal(row.source,'example-echo')
+      if(previous){
+        assert.notEqual(row.id,previous.id)
+        assert.ok((await call('tasks.control',{...previous,action:'stop'})).failure)
+        const {active,recent}=await snapshot()
+        assert.equal(active.find(t=>t.id===row.id)?.state,'running')
+        assert.equal(recent.filter(t=>t.id===previous.id&&t.state==='stopped').length,1)
+        assert.equal(await call('tasks.lookup',{source:row.source,id:'1'}),null)
+        assert.equal((await call('tasks.lookup',{source:row.source,taskId:previous.id})).state,'stopped')
+      }
+      assert.equal((await call('tasks.control',{...row,action:'stop'})).dispatched,true)
+      await checkTasks(`recent.some(t=>t.id===${key}&&t.state==="stopped")`)
+      previous=row
+    }
+    console.log('PASS',kind,'service admission survives local ID reuse and rejects a delayed stop for the old task')
+    await checkTasks("active.some(t=>t.source==='example-client')")
+    const retired=await call('plugins.setEnabled',{name:'example-service',stamp:revision,enabled:false})
+    assert.ok(!retired.failure,retired.failure)
+    await checkTasks('!active.some(t=>t.source==="example-client")')
+  }
   const build=await install('build-test','build-test')
   const entry={caller:'build-test',stamp:build,project:'verify'}
   assert.ok((await call('process.run',entry)).failure)
@@ -165,6 +208,8 @@ try{
   for(const project of Object.keys(projects)){
     const run=await call('process.run',{...entry,project})
     assert.ok(run.id,run.failure)
+    assert.equal(typeof run.taskId,'string')
+    assert.notEqual(run.taskId,run.id)
     let descendant
     if(project==='cancel'){
       await checkTasks('active.length===1')
@@ -181,8 +226,10 @@ try{
       const [job]=(await snapshot()).active
       assert.equal((await call('tasks.control',{...job,action:'stop'})).dispatched,true)
     }
-    await checkTasks('recent[0]?.id==='+JSON.stringify(run.id))
+    await checkTasks('recent[0]?.runId==='+JSON.stringify(run.id))
     const [done]=(await snapshot()).recent
+    assert.equal(done.id,run.taskId)
+    assert.equal(done.timeline[0].state,'queued')
     assert.equal(done.state,{verify:'success',fail:'error',cancel:'stopped'}[project])
     assert.equal(done.artifacts.length,1)
     if(project==='cancel'){

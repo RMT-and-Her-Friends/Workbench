@@ -1,5 +1,6 @@
 //! Uses the production directory, hub, service SDK, and task ledger without a
 //! desktop, WebView or event loop. No access to the user's installed plugins.
+mod admission;
 mod delegation;
 use super::{Request, tasks};
 use crate::{
@@ -49,6 +50,30 @@ fn request(id: u64, method: &str, params: Value) -> Request {
         params,
     }
 }
+fn enable(ext: &Extensions, name: &str) -> Value {
+    let snapshot = ext.tools.snapshot();
+    let plugin = snapshot["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == name)
+        .unwrap_or_else(|| panic!("cannot find {name} {snapshot}"));
+    let stamp = plugin["stamp"].clone();
+    let change = json!({"name":name,"stamp":stamp,"enabled":true});
+    ext.reload(Some(serde_json::from_value(change).unwrap()))
+        .unwrap();
+    stamp
+}
+
+fn package(home: &Home, name: &str, settings: Value) -> PathBuf {
+    let dir = home.0.join("plugins").join(name);
+    fs::create_dir_all(&dir).unwrap();
+    let doc = json!({"$schema":"https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+        "name":name,"version":"1.0.0","extensions":{"local.rmt.workbench":settings}});
+    fs::write(dir.join("plugin.json"), doc.to_string()).unwrap();
+    dir
+}
+
 fn run(script: &str, check: impl FnOnce(&mut Hub, Request, &mpsc::Receiver<Output>)) {
     let home = Home(
         dunce::canonicalize(std::env::temp_dir())
@@ -83,22 +108,8 @@ fn run(script: &str, check: impl FnOnce(&mut Hub, Request, &mpsc::Receiver<Outpu
     )
     .unwrap();
     let ext = Extensions::open(&home.0, Default::default(), |_| {});
-    let enable = |name: &str| {
-        let view = ext.tools.snapshot();
-        let entry = view["plugins"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["name"] == name)
-            .unwrap_or_else(|| panic!("missing {name} {view}"));
-        let stamp = entry["stamp"].clone();
-        let change = json!({"name":name,"stamp":stamp,"enabled":true});
-        ext.reload(Some(serde_json::from_value(change).unwrap()))
-            .unwrap();
-        stamp
-    };
-    let source = enable("example-service");
-    let caller = enable("example-client");
+    let source = enable(&ext, "example-service");
+    let caller = enable(&ext, "example-client");
     let (tx, rx) = mpsc::channel();
     let mut hub = Hub::new(
         home.0.clone(),

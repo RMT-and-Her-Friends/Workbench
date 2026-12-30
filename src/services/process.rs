@@ -1,5 +1,6 @@
 //! The plugin selects a named pipeline, never executable paths, arguments or
 //! shell text. Grants are local, tied to the exact installed plugin stamp.
+mod task;
 use super::*;
 use serde::Deserialize;
 use std::{fs, io::Seek, path::Path};
@@ -137,59 +138,67 @@ impl Pool {
         if self.jobs.contains_key(&path) || self.jobs.len() >= 4 {
             return Err("项目已在执行或运行队列已满".into());
         }
-        let id = rmt_workbench::storage::unique();
-        let dir = root.join("builds").join(&id);
-        fs::create_dir_all(&dir).map_err(|_| "无法准备独立输出目录")?;
-        if dunce::canonicalize(&dir).as_ref().ok() != Some(&dir) {
-            return Err("输出目录必须是普通本地目录".into());
+        let run = task::Run::admit(delivery, plugin, &name)?;
+        let response = json!({"id":run.id,"taskId":run.task_id});
+        let dir = root.join("builds").join(&run.id);
+        if let Err(detail) = prepare_output(&dir, plugin, stamp) {
+            run.report(json!({"state":"error","result":detail}));
+            return Err(detail);
         }
-        rmt_workbench::storage::write(&dir.join("owner"), format!("{plugin}:{stamp}").as_bytes())
-            .map_err(|_| "无法记录构建归属")?;
-        let (tx, rx) = mpsc::sync_channel(4);
-        let channel = tx.clone();
-        let delivery = delivery.clone();
-        let source = format!("process:{plugin}");
-        let run = id.clone();
-        let owner = plugin.to_string();
-        let worker=thread::Builder::new().name("project-pipeline".into()).spawn(move||{
-            let report=|mut data:Value|{
-                data["id"]=json!(run);
-                data["source"]=json!(source);
-                let event=Report{instance:run.clone(),channel:channel.clone().into(),data:Some(data)};
-                delivery.task(event);
-            };
-            report(json!({
-                "start":true,"name":name,"owner":owner,"kind":"构建与测试",
-                "state":"running","canStop":true,"stage":"准备","traceId":run
-            }));
-            let mut artifacts=Vec::new();
-            let result=execute(project,&dir,&rx,&mut artifacts,|step,label|{
-                let data=json!({"plugin":owner,"step":step,"stage":label});
-                crate::journal::record("app","info",&run,"执行已授权项目阶段",data);
-                report(json!({"step":step,"stage":label,"artifacts":artifacts_for_stage(&dir,step)}));
-            });
-            let (state,summary)=match result{
-                Ok(true)=>("success","全部阶段通过".to_owned()),
-                Ok(false)=>("stopped","执行已停止".to_owned()),
-                Err(e)=>("error",e)
-            };
-            let level=if state=="error"{"error"}else{"info"};
-            let data=json!({"plugin":owner,"state":state});
-            crate::journal::record("app",level,&run,"项目执行结束",data);
-            report(json!({"state":state,"result":summary,"stage":"结束","artifacts":artifacts}));
-        }).map_err(|_|"无法启动项目执行器")?;
+        let stop = run.control.clone();
+        let owner = plugin.to_owned();
+        let worker = thread::Builder::new()
+            .name("project-pipeline".into())
+            .spawn(move || run_project(run, owner, project, dir))
+            .map_err(|_| "无法启动项目执行器")?;
         self.jobs.insert(
             path,
             Job {
                 plugin: plugin.into(),
                 stamp: stamp.into(),
-                stop: tx,
+                stop,
                 worker: Some(worker),
             },
         );
-        Ok(json!({"id":id}))
+        Ok(response)
     }
 }
+fn prepare_output(dir: &Path, plugin: &str, stamp: &str) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|_| "无法准备独立输出目录")?;
+    if dunce::canonicalize(dir).ok().as_deref() != Some(dir) {
+        return Err("输出目录必须是普通本地目录".into());
+    }
+    rmt_workbench::storage::write(&dir.join("owner"), format!("{plugin}:{stamp}").as_bytes())
+        .map_err(|_| "无法记录构建归属".into())
+}
+
+fn run_project(run: task::Run, owner: String, project: Project, dir: PathBuf) {
+    run.report(json!({"state":"running"}));
+    let mut artifacts = Vec::new();
+    let result = execute(
+        project,
+        &dir,
+        &run.commands,
+        &mut artifacts,
+        |step, label| {
+            let data = json!({"plugin":owner,"step":step,"stage":label});
+            crate::journal::record("app", "info", &run.id, "执行已授权项目阶段", data);
+            run.report(
+                json!({"step":step,"stage":label,"artifacts":artifacts_for_stage(&dir,step)}),
+            );
+        },
+    );
+    let (state, summary) = match result {
+        Ok(true) => ("success", "全部阶段通过".to_owned()),
+        Ok(false) => ("stopped", "执行已停止".to_owned()),
+        Err(e) => ("error", e),
+    };
+    let level = if state == "error" { "error" } else { "info" };
+    let data = json!({"plugin":owner,"state":state});
+    crate::journal::record("app", level, &run.id, "项目执行结束", data);
+    run.report(json!({"state":state,"result":summary,"stage":"结束","artifacts":artifacts}));
+}
+
 fn validate(project: &Project) -> Result<(), String> {
     if !project.cwd.is_absolute()
         || dunce::canonicalize(&project.cwd).as_ref().ok() != Some(&project.cwd)

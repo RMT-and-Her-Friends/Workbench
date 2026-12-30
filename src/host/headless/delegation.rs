@@ -2,30 +2,6 @@
 //! actual rows, not just what the service reports to the requesting client.
 use super::*;
 
-fn enable(ext: &Extensions, name: &str) -> Value {
-    let snapshot = ext.tools.snapshot();
-    let plugin = snapshot["plugins"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["name"] == name)
-        .unwrap_or_else(|| panic!("cannot find {name} {snapshot}"));
-    let stamp = plugin["stamp"].clone();
-    let change = json!({"name":name,"stamp":stamp,"enabled":true});
-    ext.reload(Some(serde_json::from_value(change).unwrap()))
-        .unwrap();
-    stamp
-}
-
-fn package(home: &Home, name: &str, settings: Value) -> PathBuf {
-    let dir = home.0.join("plugins").join(name);
-    fs::create_dir_all(&dir).unwrap();
-    let doc = json!({"$schema":"https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
-        "name":name,"version":"1.0.0","extensions":{"local.rmt.workbench":settings}});
-    fs::write(dir.join("plugin.json"), doc.to_string()).unwrap();
-    dir
-}
-
 struct Fixture {
     hub: Hub,
     rx: mpsc::Receiver<Output>,

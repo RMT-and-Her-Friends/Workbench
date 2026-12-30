@@ -2,9 +2,10 @@
 //! only a nonblocking wakeup, never the control itself. Only the pipe writer
 //! serializes frames, so control cannot split an in-progress JSON line.
 use super::*;
+use rmt_protocol::tasks::TaskHandle;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum TaskChannel {
     Process(Sender),
     Service(Arc<Controls>),
@@ -17,6 +18,22 @@ impl From<Sender> for TaskChannel {
 }
 
 impl TaskChannel {
+    // Receipts are ordinary bounded replies. Emergency and stop always
+    // overtake them. A lost receipt is resolved by querying the same key.
+    pub(crate) fn reply(&self, frame: Value) {
+        let tx = match self {
+            Self::Process(tx) => tx,
+            Self::Service(c) => &c.wake,
+        };
+        let _ = tx.try_send(frame);
+    }
+
+    pub(crate) fn open(&self) -> bool {
+        match self {
+            Self::Process(_) => true,
+            Self::Service(c) => !c.closed.load(Ordering::Acquire),
+        }
+    }
     // The task ledger acknowledges accepted routes. Do not count raw,
     // duplicated, late or malformed task frames as running work.
     pub(crate) fn accepted(&self, started: bool) {
@@ -29,7 +46,7 @@ impl TaskChannel {
         }
     }
 
-    pub(crate) fn dispatch(&self, run: &str, action: &str) -> Result<(), ()> {
+    pub(crate) fn dispatch(&self, run: &TaskHandle, action: &str) -> Result<(), ()> {
         match self {
             // Each local process already owns a dedicated stop channel.
             Self::Process(tx) => tx
@@ -42,9 +59,9 @@ impl TaskChannel {
 
 #[derive(Default, Debug)]
 struct Pending {
-    stops: BTreeSet<String>,
+    stops: BTreeSet<TaskHandle>,
     cancels: VecDeque<u64>,
-    changes: BTreeMap<String, &'static str>,
+    changes: BTreeMap<TaskHandle, &'static str>,
 }
 
 impl Pending {
@@ -100,7 +117,7 @@ impl Controls {
         }
     }
 
-    fn task(&self, run: &str, action: &str) -> Result<(), ()> {
+    fn task(&self, run: &TaskHandle, action: &str) -> Result<(), ()> {
         if self.closed.load(Ordering::Acquire) {
             return Err(());
         }
@@ -109,11 +126,11 @@ impl Controls {
         match action {
             "stop" => {
                 pending.changes.remove(run);
-                pending.stops.insert(run.into());
+                pending.stops.insert(run.clone());
             }
             "pause" | "resume" if !pending.stops.contains(run) => {
                 pending.changes.insert(
-                    run.into(),
+                    run.clone(),
                     if action == "pause" { "pause" } else { "resume" },
                 );
             }
@@ -156,11 +173,23 @@ mod tests {
         let channel = TaskChannel::Service(controls.clone());
         controls.cancel(1);
         controls.cancel(2);
-        channel.dispatch("a", "pause").unwrap();
-        channel.dispatch("b", "pause").unwrap();
-        channel.dispatch("b", "resume").unwrap();
-        channel.dispatch("a", "stop").unwrap();
-        assert!(channel.dispatch("a", "resume").is_err());
+        channel
+            .dispatch(&TaskHandle::Report("a".into()), "pause")
+            .unwrap();
+        channel
+            .dispatch(&TaskHandle::Report("b".into()), "pause")
+            .unwrap();
+        channel
+            .dispatch(&TaskHandle::Report("b".into()), "resume")
+            .unwrap();
+        channel
+            .dispatch(&TaskHandle::Report("a".into()), "stop")
+            .unwrap();
+        assert!(
+            channel
+                .dispatch(&TaskHandle::Report("a".into()), "resume")
+                .is_err()
+        );
         controls.emergency();
         controls.emergency();
         assert_eq!(controls.next(), Some(json!({"emergency":true})));
@@ -175,6 +204,10 @@ mod tests {
         assert_eq!(controls.next(), Some(json!({"cancel":3})));
         assert!(rx.try_recv().is_err());
         controls.close();
-        assert!(channel.dispatch("b", "stop").is_err());
+        assert!(
+            channel
+                .dispatch(&TaskHandle::Report("b".into()), "stop")
+                .is_err()
+        );
     }
 }
