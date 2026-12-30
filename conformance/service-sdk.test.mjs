@@ -382,3 +382,136 @@ test('delegation accepts only a null acknowledgement and never forwards a broker
   }
   await close()
 })
+
+test('a delayed service control cannot follow a reused local run ID on the same connection',{timeout:8000},async t=>{
+  const {request,send,next,close}=await start(t,ctx=>{
+    let current,stopped=0
+    ctx.register('begin',()=>{
+      current=ctx.tasks.start({id:'1',name:'sample',stop(){stopped++}})
+      return current.id
+    })
+    ctx.register('complete',()=>current.finish())
+    ctx.register('count',()=>stopped)
+  },{taskSource:'sample',taskIdentity:1})
+  request(1,'begin')
+  const first=await next()
+  assert.equal(first.runId,'1')
+  assert.notEqual(first.id,'1')
+  assert.equal((await next()).value,'1')
+  request(2,'complete')
+  assert.equal((await next()).id,first.id)
+  assert.equal((await next()).id,2)
+  request(3,'begin')
+  const second=await next()
+  assert.equal(second.runId,'1')
+  assert.notEqual(second.id,first.id)
+  assert.equal((await next()).value,'1')
+  send({run:first.id,control:'stop'})
+  send({run:'1',control:'stop'})
+  request(4,'count')
+  assert.deepEqual(await next(),{id:4,value:0})
+  send({run:second.id,control:'stop'})
+  assert.equal((await next()).state,'stopping')
+  assert.equal((await next()).state,'stopped')
+  request(5,'count')
+  assert.deepEqual(await next(),{id:5,value:1})
+  await close()
+})
+
+test('an admitted task waits for a confirmed receipt, queries after loss and ignores late approvals',{timeout:8000},async t=>{
+  const {request,send,next,close}=await start(t,ctx=>{
+    let actions=0
+    ctx.register('begin',async(_,{signal})=>{
+      const job=await ctx.tasks.admit({id:'1',name:'export',stop(){}},{signal,timeout:120})
+      actions++
+      job.finish('success','done')
+      return job.taskId
+    })
+    ctx.register('count',()=>actions)
+  },{taskSource:'sample',taskIdentity:1,taskAdmission:1})
+  const ack=(request,state,taskId)=>send({taskAdmission:{request,state,taskId}})
+  request(1,'begin')
+  const initial=await next()
+  assert.equal(initial.state,'queued')
+  assert.equal(initial.runId,'1')
+  assert.equal(initial.id,1)
+  const query=await next()
+  assert.equal(query.query,true)
+  assert.equal(query.id,1)
+  assert.equal(query.start,undefined)
+  ack(1,'active','task-one')
+  assert.equal((await next()).state,'running')
+  assert.equal((await next()).state,'success')
+  assert.deepEqual(await next(),{id:1,value:'task-one'})
+  for(const [n,state] of [[2,'rejected'],[3,'unknown'],[4,'terminal'],[5,'stopping']]){
+    request(n,'begin')
+    assert.equal((await next()).id,n)
+    ack(1,'active','late')
+    ack(n,state)
+    const reply=await next()
+    assert.ok((reply.op==='task'?await next():reply).error)
+  }
+  request(6,'begin')
+  const last=await next()
+  send({control:'stop',run:last.id})
+  assert.equal((await next()).state,'stopped')
+  assert.ok((await next()).error)
+  ack(6,'active','late')
+  request(7,'count')
+  assert.deepEqual(await next(),{id:7,value:1})
+  await close()
+})
+
+test('required admission never falls back to unacknowledged work on a legacy host',{timeout:8000},async t=>{
+  const {request,next,close}=await start(t,ctx=>{
+    ctx.register('begin',async()=>ctx.tasks.admit({id:'1',name:'export',stop(){}}))
+  },{taskSource:'sample'})
+  request(1,'begin')
+  assert.match((await next()).error.detail,/tasks\.admission\.v1/)
+  await close()
+})
+
+test('a missing query reply or cancellation releases the waiting task without running it',{timeout:8000},async t=>{
+  const {request,send,next,close}=await start(t,ctx=>{
+    let started=0
+    ctx.register('begin',async({timeout},{signal})=>{
+      const task=await ctx.tasks.admit({id:'1',name:'sample',stop(){}},{signal,timeout})
+      started++
+      task.finish()
+    })
+    ctx.register('count',()=>started)
+  },{taskSource:'sample',taskIdentity:1,taskAdmission:1})
+  request(1,'begin',{timeout:60})
+  assert.equal((await next()).state,'queued')
+  assert.deepEqual(await next(),{op:'task',source:'sample',id:1,runId:'1',query:true})
+  assert.equal((await next()).state,'stopped')
+  assert.match((await next()).error.detail,/没有开始/)
+  request(2,'begin',{timeout:5000})
+  const second=await next()
+  assert.equal(second.id,2)
+  send({taskAdmission:{request:1,state:'active',taskId:'expired'}})
+  send({cancel:2})
+  assert.equal((await next()).state,'stopped')
+  send({taskAdmission:{request:2,state:'active',taskId:'cancelled'}})
+  request(3,'count')
+  assert.deepEqual(await next(),{id:3,value:0})
+  send({id:4,method:'runtime.idle'})
+  assert.deepEqual(await next(),{id:4,value:true})
+  request(5,'begin',{timeout:30000})
+  assert.equal((await next()).state,'queued')
+  await close()
+})
+
+test('a pending quiesce blocks new task admissions even from a background hook',{timeout:8000},async t=>{
+  const {send,next,close}=await start(t,ctx=>{
+    ctx.on('quiesce',async()=>{
+      try{await ctx.tasks.admit({id:'1',name:'sample',stop(){}})}
+      catch(error){return /停用/.test(error.message)}
+      return false
+    })
+  },{taskSource:'sample',taskIdentity:1,taskAdmission:1})
+  send({id:11,method:'runtime.quiesce'})
+  assert.deepEqual(await next(),{id:11,value:true})
+  send({cancel:11})
+  await close()
+})

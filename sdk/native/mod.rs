@@ -16,6 +16,7 @@ pub use cancellation::listen_cancellable;
 pub mod host;
 pub mod mcp;
 pub mod shortcuts;
+pub mod tasks;
 pub use rmt_protocol::trace;
 pub mod domain {
     pub use rmt_protocol::domain::*;
@@ -131,6 +132,8 @@ pub struct ServiceContext {
     #[serde(default)]
     pub permissions: Vec<String>,
     pub task_source: Option<String>,
+    pub task_identity: Option<u64>,
+    pub task_admission: Option<u64>,
     pub root: Option<std::path::PathBuf>,
     pub window: Option<String>,
 }
@@ -257,11 +260,12 @@ fn listen_frames(mut dispatch: impl FnMut(Value) + Send + 'static) {
                 if let Some(tx) = PENDING.lock().unwrap().get(&id) {
                     let _ = tx.send(v);
                 }
-            } else {
+            } else if !tasks::receive(&v) {
                 dispatch(v)
             }
         }
         CLOSED.store(true, Ordering::Release);
         PENDING.lock().unwrap().clear();
+        tasks::disconnect();
     });
 }

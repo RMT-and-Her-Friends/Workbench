@@ -2,6 +2,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 pub mod domain;
+pub mod tasks;
 pub mod trace;
 
 pub const HOST_QUEUE: usize = 32;

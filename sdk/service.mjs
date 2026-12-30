@@ -34,8 +34,13 @@ function registration(handlers,hooks){
     methods:[...handlers.keys()].sort(),hooks:[...hooks.keys()].sort()}
 }
 
-function taskProvider(source,send){
-  const live=new Map()
+function taskProvider(hello,send,lifetime,reserved){
+  const {taskSource:source}=hello,separateHandles=hello.taskIdentity===1
+  const waiting=new Map()
+  let serial=0
+  // A producer's run number can be reused. Each new execution has its own
+  // private handle on a connection that negotiated taskIdentity.
+  const live=new Map(),controlsByHandle=new Map()
   function runId(id=randomUUID()){
     if(typeof id!=='string'||!id||Buffer.byteLength(id)>256||id.startsWith('ext:')||live.has(id))
       throw TypeError('运行 ID 无效或已占用')
@@ -57,15 +62,19 @@ function taskProvider(source,send){
     if(!['skipped','error'].includes(state))throw TypeError('无效的任务记录')
     report({...metadata(info),id:runId(info.id),activity:true,state,result:text(result,4096)})
   }
-  function start(info){
+  function prepare(info,admission){
+    if(reserved())throw Error('正在准备停用或重启')
+    lifetime.throwIfAborted()
     const id=runId(info.id),meta=metadata(info)
+    const wire=admission??(separateHandles?randomUUID():id)
+    const binding={id:wire,...(separateHandles?{runId:id}:{})}
     const {stop,pause,resume}=info
     const controls={stop,pause,resume}
     const pausable=typeof pause==='function'&&typeof resume==='function'
     let state='running',busy=false,closed=false
     function publish(patch){
       const ready=!busy&&!closed
-      report({id,state,canPause:ready&&pausable&&state==='running',
+      report({...binding,state,canPause:ready&&pausable&&state==='running',
         canResume:ready&&pausable&&state==='paused',
         canStop:!closed&&state!=='stopping'&&typeof stop==='function',...patch})
     }
@@ -86,6 +95,7 @@ function taskProvider(source,send){
       state=outcome
       closed=true
       live.delete(id)
+      controlsByHandle.delete(wire)
       publish({result:text(result,4096)})
     }
     async function control(action){
@@ -108,11 +118,58 @@ function taskProvider(source,send){
         if(stopping||state!=='stopping')finish('error','任务控制失败，请核对实际执行情况。')
       }
     }
-    publish({start:true,...meta,...progress(info)})
-    live.set(id,control)
-    return {id,update,finish}
+    const initial=progress(info)
+    function begin(taskId){
+      publish(admission?initial:{start:true,...meta,...initial})
+      live.set(id,wire)
+      controlsByHandle.set(wire,control)
+      return {id,update,finish,...(admission?{taskId}:{})}
+    }
+    return {id,wire,binding,meta,begin,finish,canStop:typeof stop==='function'}
   }
-  return {api:{start,activity},idle:()=>live.size===0,control:(id,action)=>live.get(id)?.(action)}
+  const start=info=>prepare(info).begin()
+  // Waiting for permission to begin and running a job are disjoint.
+  // A timeout asks about the original request once; it never starts a second job.
+  async function admit(info,{signal,timeout=5000}={}){
+    if(!source||!separateHandles||hello.taskAdmission!==1)throw Error('需要 tasks.admission.v1 和 taskSource')
+    if(!Number.isSafeInteger(timeout)||timeout<20||timeout>30000)throw Error('任务登记等待时间无效')
+    if(!Number.isSafeInteger(++serial))throw Error('任务登记序号已用尽')
+    const request=serial,job=prepare(info,request)
+    if(!job.canStop)throw Error('任务登记需要停止回调')
+    const cancelled=signal?AbortSignal.any([signal,lifetime]):lifetime
+    cancelled.throwIfAborted()
+    return new Promise((resolve,reject)=>{
+      let timer
+      function receive(receipt){
+        if(!waiting.delete(request))return
+        clearTimeout(timer)
+        cancelled.removeEventListener('abort',abort)
+        live.delete(job.id)
+        controlsByHandle.delete(job.wire)
+        const {state,taskId}=receipt
+        if(!cancelled.aborted&&state==='active'&&typeof taskId==='string'&&taskId.length&&taskId.length<=256){
+          try{resolve(job.begin(taskId));return}catch(error){reject(error);return}
+        }
+        if(!['rejected','terminal'].includes(state))job.finish('stopped','任务未开始')
+        reject(Error(state==='rejected'?'宿主拒绝任务登记':'未能确认任务登记或任务已停止，没有开始执行。'))
+      }
+      const abort=()=>receive({state:'stopping'})
+      waiting.set(request,receive)
+      live.set(job.id,job.wire)
+      controlsByHandle.set(job.wire,action=>{if(action==='stop')abort()})
+      cancelled.addEventListener('abort',abort,{once:true})
+      timer=setTimeout(()=>{
+        try{report({...job.binding,query:true})}
+        catch{return receive({state:'unknown'})}
+        timer=setTimeout(()=>receive({state:'unknown'}),timeout)
+      },timeout)
+      try{report({...job.binding,...job.meta,start:true,state:'queued',canStop:true})}
+      catch{receive({state:'rejected'})}
+    })
+  }
+  return {api:{start,admit,activity},idle:()=>live.size===0,
+    receipt:ack=>waiting.get(ack?.request)?.(ack),
+    control:(wire,action)=>controlsByHandle.get(wire)?.(action)}
 }
 
 function validAttempt(a,i,attempts){
@@ -275,7 +332,7 @@ export async function serve(name,version,activate){
   }
   async function init(hello){
     if(hello.api!==1||hello.service!==name||hello.version!==version)throw Error('服务版本不匹配')
-    tasks=taskProvider(hello.taskSource,send)
+    tasks=taskProvider(hello,send,lifetime.signal,()=>!!reservation)
     const permissions=new Set(hello.permissions)
     const dispose=await activate({
       id:name,version,failure,signal:lifetime.signal,root:hello.root,windowSession:hello.window,
@@ -295,10 +352,7 @@ export async function serve(name,version,activate){
         if(!['error','warn','info','debug'].includes(level))throw Error('未知日志级别')
         send({op:'log',level,message,trace,scope,detail,source:name})
       },
-      tasks:{...tasks.api,start(info){
-        if(reservation)throw Error('正在准备停用或重启')
-        return tasks.api.start(info)
-      }},tools:platform.tools,shortcuts:platform.shortcuts
+      tasks:tasks.api,tools:platform.tools,shortcuts:platform.shortcuts
     })
     if(typeof dispose==='function')cleanups.push(dispose)
     const ready={op:'ready',api:1,service:name}
@@ -361,6 +415,7 @@ export async function serve(name,version,activate){
       if(msg.shutdown===true)break
       if(msg.cancel!=null){release(msg.cancel);running.get(msg.cancel)?.abort();continue}
       if(msg.rpc!=null){void platform.receive(msg);continue}
+      if(msg.taskAdmission!=null){tasks.receipt(msg.taskAdmission);continue}
       if(msg.control!=null){void tasks.control(msg.run,msg.control);continue}
       if(msg.emergency===true){
         Promise.resolve().then(()=>hooks.get('emergency')?.()).catch(()=>console.error('急停处理失败'))
