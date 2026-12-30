@@ -89,6 +89,10 @@ impl RunControl {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub(super) fn cancellation(&self) -> &AtomicBool {
+        &self.cancelled
+    }
+
     pub(super) fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }

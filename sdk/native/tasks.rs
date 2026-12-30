@@ -1,8 +1,10 @@
 //! Confirmed task registration on the service's existing stdio connection.
 //! Only the SDK reader delivers receipts. The caller waits on a worker.
 mod handover;
+mod report;
 use super::{CLOSED, ServiceContext, emit};
 pub use handover::{Handover, Workspace};
+pub use report::{Control, Description, Progress, State};
 pub use rmt_protocol::tasks::{AdmissionReceipt, AdmissionState, TaskHandle};
 use serde_json::{Value, json};
 use std::{
@@ -17,7 +19,10 @@ use std::{
 
 const UNCONFIRMED: &str = "未确认任务登记或已收到停止请求，没有开始执行。";
 
+type Handler = Arc<dyn Fn(Control) + Send + Sync>;
+
 struct Slot {
+    control: Option<Handler>,
     run: String,
     receipt: Option<mpsc::SyncSender<AdmissionState>>,
     stop: Arc<AtomicBool>,
@@ -56,9 +61,24 @@ pub(super) fn receive(frame: &Value) -> bool {
                 .map_or(AdmissionState::Unknown, |receipt| receipt.status);
             let _ = tx.try_send(result);
         }
-    } else if frame["control"] == "stop" {
-        slot.stop.store(true, Ordering::Release);
-        slot.receipt.take();
+    } else {
+        let action = match frame["control"].as_str() {
+            Some("stop") => {
+                if slot.stop.swap(true, Ordering::AcqRel) {
+                    return true;
+                }
+                slot.receipt.take();
+                Control::Stop
+            }
+            Some("pause") if slot.receipt.is_none() => Control::Pause,
+            Some("resume") if slot.receipt.is_none() => Control::Resume,
+            _ => return true,
+        };
+        let handler = slot.control.clone();
+        drop(routes);
+        if let Some(handler) = handler {
+            handler(action);
+        }
     }
     true
 }
@@ -112,19 +132,6 @@ impl Task {
         data["runId"] = json!(self.run);
         emit(data)
     }
-    pub fn progress(&self, stage: &str, step: u64) -> bool {
-        !self.stop_requested() && self.send(json!({"state":"running","stage":stage,"step":step}))
-    }
-    /// Consume the execution handle. A stop request alone is not a result.
-    pub fn finish(mut self, outcome: Outcome, result: &str) -> bool {
-        let state = match outcome {
-            Outcome::Success => "success",
-            Outcome::Stopped => "stopped",
-            Outcome::Error => "error",
-        };
-        self.finished = true;
-        self.send(json!({"state":state,"result":result}))
-    }
 }
 
 impl Drop for Task {
@@ -140,7 +147,27 @@ impl Drop for Task {
     }
 }
 
+/// A copy of the negotiated task capabilities without the other services,
+/// permissions, window or data directory from the handshake.
+#[derive(Clone, Copy)]
+pub struct Client {
+    enabled: bool,
+    continuation: bool,
+    handover: bool,
+    from_call: Option<u64>,
+}
+
 impl ServiceContext {
+    pub fn task_client(&self) -> Client {
+        Client {
+            enabled: self.task_source.is_some()
+                && self.task_identity == Some(1)
+                && self.task_admission == Some(1),
+            continuation: self.task_continuation == Some(1),
+            handover: self.task_handover == Some(1),
+            from_call: None,
+        }
+    }
     /// Call from a worker while listen_cancellable (or listen) owns stdin.
     /// On timeout, query the original registration once. Never resubmit it.
     pub fn admit_task(
@@ -150,7 +177,13 @@ impl ServiceContext {
         cancel: &AtomicBool,
         timeout: Duration,
     ) -> Result<Task, String> {
-        self.register_task(run, name, cancel, timeout, None)
+        self.task_client().register(
+            run,
+            Description::new(name, "服务任务"),
+            cancel,
+            timeout,
+            None,
+        )
     }
 
     /// Attach this job to the current originating service request. Never
@@ -163,36 +196,61 @@ impl ServiceContext {
         cancel: &AtomicBool,
         timeout: Duration,
     ) -> Result<Task, String> {
+        self.task_client().for_request(frame)?.register(
+            run,
+            Description::new(name, "服务任务"),
+            cancel,
+            timeout,
+            None,
+        )
+    }
+}
+
+impl Client {
+    pub fn for_request(mut self, frame: &Value) -> Result<Self, String> {
         let call = frame["id"]
             .as_u64()
             .filter(|id| {
                 *id != 0
-                    && self.task_continuation == Some(1)
+                    && self.continuation
                     && frame["taskOrigin"] == true
                     && frame.get("continuation").is_none()
             })
             .ok_or("需要 tasks.continuation.v1 和有效的原始服务调用。")?;
-        self.register_task(run, name, cancel, timeout, Some(call))
+        self.from_call = Some(call);
+        Ok(self)
     }
 
-    fn register_task(
+    /// The callback runs on the connection reader. Only signal the original
+    /// worker here. Do not wait for the host, another frame or a worker.
+    pub fn admit(
         &self,
         run: &str,
-        name: &str,
+        description: Description<'_>,
         cancel: &AtomicBool,
         timeout: Duration,
-        from_call: Option<u64>,
+        control: impl Fn(Control) + Send + Sync + 'static,
     ) -> Result<Task, String> {
-        if self.task_source.is_none()
-            || self.task_identity != Some(1)
-            || self.task_admission != Some(1)
-        {
+        self.register(run, description, cancel, timeout, Some(Arc::new(control)))
+    }
+
+    fn register(
+        &self,
+        run: &str,
+        description: Description<'_>,
+        cancel: &AtomicBool,
+        timeout: Duration,
+        control: Option<Handler>,
+    ) -> Result<Task, String> {
+        let from_call = self.from_call;
+        if !self.enabled {
             return Err("需要 tasks.admission.v1 和 taskSource。".into());
         }
         if !(Duration::from_millis(20)..=Duration::from_secs(30)).contains(&timeout)
             || !(1..=256).contains(&run.len())
             || run.starts_with("ext:")
-            || name.trim().is_empty()
+            || description.name.trim().is_empty()
+            || description.kind.trim().is_empty()
         {
             return Err("任务登记参数无效。".into());
         }
@@ -214,6 +272,7 @@ impl ServiceContext {
                 request,
                 Slot {
                     run: run.into(),
+                    control,
                     receipt: Some(tx),
                     stop: stop.clone(),
                 },
@@ -226,10 +285,9 @@ impl ServiceContext {
                 stop,
                 finished: false,
                 linked: from_call.is_some(),
-                can_handover: self.task_handover == Some(1),
+                can_handover: self.handover,
             };
-            let mut record = json!({"start":true,"state":"queued","canStop":true,
-                "name":name.chars().take(512).collect::<String>(),"kind":"服务任务"});
+            let mut record = description.queued();
             if let Some(call) = from_call {
                 record["fromCall"] = json!(call)
             }

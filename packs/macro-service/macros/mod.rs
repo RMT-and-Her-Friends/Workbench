@@ -188,7 +188,7 @@ impl Drop for Run {
     }
 }
 
-#[derive(Default)]
+#[cfg_attr(test, derive(Default))]
 struct Runs {
     by_id: HashMap<String, Run>,
     tasks: Arc<tasks::Pool>,
@@ -200,6 +200,13 @@ impl Drop for Runs {
 }
 
 impl Runs {
+    fn new(admission: tasks::Admission) -> Self {
+        Self {
+            by_id: HashMap::new(),
+            tasks: Arc::new(tasks::Pool::new(admission)),
+        }
+    }
+
     fn running(&self) -> bool {
         self.by_id.values().any(|run| run.owner.is_some()) || self.tasks.running()
     }
@@ -407,7 +414,7 @@ crate::native::service_methods! {
     }
 }
 
-#[derive(Default)]
+#[cfg_attr(test, derive(Default))]
 pub struct Manager {
     book: library::Book,
     access: access::Ledger,
@@ -428,10 +435,18 @@ impl Manager {
         }
         Ok(status)
     }
-    pub(crate) fn new(stops: Stops, stamp: String) -> Self {
+    pub(crate) fn new(stops: Stops, stamp: String, admission: tasks::Admission) -> Self {
         let mut manager = Self {
+            book: Default::default(),
             access: access::Ledger::for_provider(stamp),
-            ..Self::default()
+            packages: Default::default(),
+            opened: false,
+            #[cfg(windows)]
+            recording: None,
+            runs: Runs::new(admission),
+            triggers: Default::default(),
+            native: None,
+            shared: Default::default(),
         };
         stops.bind("", &manager.runs.tasks);
         manager.triggers.stops = stops;
@@ -475,7 +490,7 @@ impl Manager {
         self.packages = package::Packages::default();
         self.native = None;
         self.access.reset_reviews();
-        self.runs = Runs::default();
+        self.runs = Runs::new(self.runs.tasks.admission);
         self.triggers.reload();
         self.triggers.stops.bind(epoch, &self.runs.tasks);
     }

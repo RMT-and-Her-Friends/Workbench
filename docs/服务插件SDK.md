@@ -418,6 +418,10 @@ Node.js 的 `info` 需有非空 `name` 和可等待的 `stop` 回调。可选 `t
 
 Rust 的工作线程调用 `ctx.admit_task(run_id, name, &cancelled, timeout)`。保持 `listen_cancellable` 或 `listen` 的输入线程可读。取得任务后使用 `task_id()` 和 `run_id()`，在提交前和耗时工作中检查 `stop_requested()`，确认结束后调用 `finish(Outcome::Stopped, "已停止")` 或按实际结果提交成功、失败。丢弃未结算的任务会报告结果未确认。见[原生样本](../sdk/native/examples/admitted_task.rs)。同一连接的数字登记序号应由一个实现分配。
 
+需要响应暂停、继续或主动唤醒工作线程时，从 `ctx.task_client()` 取得协商后的任务能力，调用 `client.admit(run_id, description, &cancelled, timeout, signal)`。需要关联发起方时先调用 `client.for_request(&frame)?`。使用 [Description](../sdk/native/tasks/report.rs) 声明显示信息和父任务，用 `update(Progress { … })` 报告进展。未填的字段保留原值。执行器实际暂停后再报告暂停，结束时由同一个任务句柄调用 `finish` 或 `finish_with_timing`。
+
+`signal` 从读线程接收 `Control::Stop`、`Pause` 或 `Resume`，只通知原执行器。不要按可复用的业务编号重新查找，也不要在回调里等待其他输入、工作线程结束或宿主应答。用弱引用避免执行器和登记记录互相保活。登记等待发生在工作线程，不能持有收件线程、发布事件或停止任务所需的锁。
+
 下表描述其他语言可使用的协议。宿主握手应同时提供 `taskIdentity: 1`、`taskAdmission: 1` 和任务来源。首个登记和后续查询都走同一连接。
 
 | 顺序 | 线上消息 |

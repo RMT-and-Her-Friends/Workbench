@@ -27,25 +27,25 @@ fn service_error_code(detail: &str) -> &'static str {
 fn main() -> Result<(), String> {
     host::set_hooks(
         |event, data| {
-            tasks::observe(event, data);
+            streams::observe(event, data);
             event != "ai.lifecycle"
         },
         service_error_code,
     );
-    let root = native::connect_registered(
+    let context = native::connect_registered(
         "ai",
         1,
         include_str!("plugin.json"),
         ai::Operation::METHODS,
         &[],
-    )?
-    .root
-    .ok_or("未提供数据目录")?;
+    )?;
+    let client = context.task_client();
+    let root = context.root.ok_or("未提供数据目录")?;
     let (tx, rx) = mpsc::sync_channel(rmt_protocol::HOST_QUEUE);
     let mut inbox = inbox::Inbox::default();
-    native::listen_cancellable(move |mut v, cancelled| {
+    native::listen_cancellable(move |v, cancelled| {
         if v.get("control").is_some() {
-            v = tasks::command(&v);
+            return;
         }
 
         let repair_owner = v["owner"].as_str().map(str::to_owned);
@@ -57,6 +57,6 @@ fn main() -> Result<(), String> {
             reply(&Proxy, "runtime", id, result)
         }
     });
-    ai::serve(root, Arc::new(mcp::Registry), Proxy, rx);
+    ai::serve(root, Arc::new(mcp::Registry), Proxy, rx, client);
     Ok(())
 }

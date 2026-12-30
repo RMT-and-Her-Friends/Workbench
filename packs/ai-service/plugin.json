@@ -1,14 +1,14 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "rmt-ai-service",
-  "version": "1.10.0",
+  "version": "1.11.0",
   "displayName": "AI 服务",
   "description": "模型连接、会话存储和 Agent 运行。",
   "extensions": {
     "local.rmt.workbench": {
       "requires": {
         "host": ">=1.2.0, <2.0.0",
-        "capabilities": ["tools.callerPolicy.v1","tools.operationEvidence.v1","mcp.metadata.v1","services.capabilities.v1","services.skills.v1","services.inputs.v1","services.approvals.v1","services.registration.v1","services.shapes.v2"]
+        "capabilities": ["tools.callerPolicy.v1","tools.operationEvidence.v1","mcp.metadata.v1","services.capabilities.v1","services.skills.v1","services.inputs.v1","services.approvals.v1","services.registration.v1","services.shapes.v2","tasks.admission.v1"]
       },
       "runtimeService": {
         "api": 1,

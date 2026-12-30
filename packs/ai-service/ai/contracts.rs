@@ -354,7 +354,7 @@ fn accepted_turn_live_recovery_and_lost_save_reply_follow_the_published_contract
         streams::observe(topic, &frame["data"]);
         true
     });
-    events.admit();
+    events.admit(None);
     let update = |event: &str, data: Value| {
         assert!(events.publish(&format!("ai.{event}"), data));
         let rows = streams::snapshot(&store);

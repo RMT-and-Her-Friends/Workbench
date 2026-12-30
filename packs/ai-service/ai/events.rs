@@ -1,16 +1,16 @@
 //! A turn is observable only after the durable admission receipt. A stop
 //! closes an admitted stream independently of network shutdown. The worker
 //! may still be unwinding a blocked read or an in-flight tool request.
+use crate::{native::tasks::Task, tasks};
 use serde_json::{Value, json};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 
-#[derive(PartialEq)]
 enum Phase {
     Queued,
-    Active,
+    Active(Option<Task>),
     Closed,
 }
 
@@ -39,16 +39,16 @@ impl GenerationEvents {
 
     // Called only after the stream snapshot exists AND the receipt was sent.
     // A stop racing the disk commit must publish after those two steps.
-    pub fn admit(&self) {
+    pub fn admit(&self, task: Option<Task>) {
         let mut phase = self.phase.lock().unwrap();
-        if *phase != Phase::Queued {
+        if !matches!(*phase, Phase::Queued) {
             return;
         }
         if self.cancelled.load(Ordering::Acquire) {
             *phase = Phase::Closed;
-            self.send("ai.done", json!({"stopped":true}));
+            self.done(task, json!({"stopped":true}));
         } else {
-            *phase = Phase::Active;
+            *phase = Phase::Active(task);
         }
     }
 
@@ -58,9 +58,10 @@ impl GenerationEvents {
         if self.cancelled.swap(true, Ordering::AcqRel) {
             return true;
         }
-        if *phase == Phase::Active {
+        if let Phase::Active(task) = &mut *phase {
+            let task = task.take();
             *phase = Phase::Closed;
-            self.send("ai.done", json!({"stopped":true}));
+            self.done(task, json!({"stopped":true}));
         }
         false
     }
@@ -69,12 +70,20 @@ impl GenerationEvents {
     // it for a response that lost the race against Stop or reconfiguration.
     pub fn finish(&self, data: Value, commit: impl FnOnce()) -> bool {
         let mut phase = self.phase.lock().unwrap();
-        if *phase != Phase::Active {
+        let Phase::Active(task) = &mut *phase else {
             return false;
-        }
+        };
+        let task = task.take();
         *phase = Phase::Closed;
         self.cancelled.store(true, Ordering::Release);
         commit();
+        self.done(task, data)
+    }
+
+    fn done(&self, task: Option<Task>, data: Value) -> bool {
+        if let Some(task) = task {
+            tasks::finish(task, &data);
+        }
         self.send("ai.done", data)
     }
 
@@ -82,7 +91,15 @@ impl GenerationEvents {
         // Include emission in the critical section so the terminal frame
         // cannot overtake a delta that has already passed its check.
         let phase = self.phase.lock().unwrap();
-        *phase == Phase::Active && self.send(name, data)
+        let Phase::Active(task) = &*phase else {
+            return false;
+        };
+        if name == "ai.tool"
+            && let Some(task) = task
+        {
+            tasks::tool(task, &data);
+        }
+        self.send(name, data)
     }
 
     fn send(&self, name: &str, mut data: Value) -> bool {
@@ -102,7 +119,7 @@ mod tests {
         for (first, second) in [(&interrupted, &completed), (&completed, &interrupted)] {
             let (tx, rx) = std::sync::mpsc::channel();
             let events = GenerationEvents::new("page", "job", move |v| tx.send(v).is_ok());
-            events.admit();
+            events.admit(None);
             assert!(events.publish("ai.delta", json!({"text":"partial"})));
             assert!(events.finish(first.clone(), || {}));
             assert!(events.cancelled.load(Ordering::Acquire));
@@ -128,12 +145,12 @@ mod tests {
             let events = GenerationEvents::new("page", "job", move |v| tx.send(v).is_ok());
             assert!(!events.publish("ai.delta", json!({"text":"early"})));
             if !during_commit {
-                events.admit();
+                events.admit(None);
             }
             assert!(!events.stop());
             if during_commit {
                 assert!(rx.try_recv().is_err());
-                events.admit();
+                events.admit(None);
             }
             assert_eq!(
                 rx.try_recv().unwrap()["data"],

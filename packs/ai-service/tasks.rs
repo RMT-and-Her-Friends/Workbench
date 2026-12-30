@@ -1,24 +1,94 @@
-use serde_json::{Value, json};
-pub fn observe(event: &str, d: &Value) {
-    crate::streams::observe(event, d);
-    let Some(id) = d["id"].as_str() else { return };
-    let mut t = match event {
-        "ai.lifecycle" => {
-            json!({"start":true,"name":d["title"].as_str().unwrap_or("AI 对话"),"owner":d["owner"],"traceId":id,"kind":"AI 对话","state":"running","stage":"生成回复","canStop":true})
-        }
-        "ai.tool" => {
-            json!({"state":if d["ticket"].is_null(){"running"}else{"approval"},"stage":if d["ticket"].is_null(){"调用工具"}else{"等待工具确认"},"step":d["step"]["seq"]})
-        }
-        "ai.done" => {
-            json!({"state":if d["stopped"]==true{"stopped"}else if d["error"].is_string(){"error"}else{"success"},"result":if d["error"].is_string(){"生成失败，请查看对话日志"}else{""}})
-        }
-        _ => return,
+//! A chat job owns its platform receipt. Business events stay in the
+//! generation, including its single, ordered terminal decision.
+use crate::ai::GenerationEvents;
+use crate::native::tasks::{Client, Control, Description, Outcome, Progress, State, Task};
+use serde_json::Value;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+pub fn register(
+    client: Client,
+    id: &str,
+    chat: &str,
+    events: &Arc<GenerationEvents>,
+    cancel: &AtomicBool,
+) -> Result<Task, String> {
+    let target = Arc::downgrade(events);
+    // Never publish the proposed question as the title before its commit.
+    let description = Description {
+        owner: Some(chat),
+        trace_id: Some(id),
+        ..Description::new("AI 对话", "AI 对话")
     };
-    t["op"] = "task".into();
-    t["source"] = "chat".into();
-    t["id"] = id.into();
-    crate::native::emit(t);
+    let task = client.admit(
+        id,
+        description,
+        cancel,
+        Duration::from_secs(2),
+        move |control| {
+            if control == Control::Stop
+                && let Some(events) = target.upgrade()
+            {
+                events.stop();
+            }
+        },
+    )?;
+    if events.cancelled.load(Ordering::Acquire)
+        || task.stop_requested()
+        || cancel.load(Ordering::Acquire)
+    {
+        task.finish(Outcome::Stopped, "任务未开始");
+        return Err("生成在写入前已取消。".into());
+    }
+    Ok(task)
 }
-pub fn command(v: &Value) -> Value {
-    json!({"epoch":"runtime","id":0,"method":"ai.stop","params":{"id":v["run"]}})
+
+pub fn started(task: &Task, receipt: &Value) {
+    task.update(Progress {
+        name: receipt["title"].as_str().filter(|s| !s.trim().is_empty()),
+        stage: Some("生成回复"),
+        ..Default::default()
+    });
+}
+
+pub fn tool(task: &Task, data: &Value) {
+    let pending = !data["ticket"].is_null();
+    task.update(Progress {
+        state: if pending {
+            State::Approval
+        } else {
+            State::Running
+        },
+        stage: Some(if pending {
+            "等待工具确认"
+        } else {
+            "调用工具"
+        }),
+        step: data["step"]["seq"].as_u64(),
+        ..Default::default()
+    });
+}
+
+pub fn finish(task: Task, data: &Value) {
+    let failed = data["error"].is_string();
+    let outcome = if data["stopped"] == true {
+        Outcome::Stopped
+    } else if failed {
+        Outcome::Error
+    } else {
+        Outcome::Success
+    };
+    task.finish(
+        outcome,
+        if failed {
+            "生成失败，请查看对话日志"
+        } else {
+            ""
+        },
+    );
 }

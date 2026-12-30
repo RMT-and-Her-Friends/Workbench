@@ -31,6 +31,8 @@ struct Client {
     contract: Value,
     events: Vec<Value>,
     serial: u64,
+    reject_next: bool,
+    tasks: Vec<Value>,
 }
 
 impl Drop for Client {
@@ -74,8 +76,11 @@ impl Client {
             contract: service["contract"].clone(),
             events: vec![],
             serial: 0,
+            reject_next: false,
+            tasks: vec![],
         };
         client.send(json!({"api":1,"service":"ai","version":1,"registration":1,
+            "taskSource":"chat","taskIdentity":1,"taskAdmission":1,
             "providerStamp":"d".repeat(64),"permissions":service["permissions"],"root":root}));
         let ready = client.next();
         assert!(
@@ -100,7 +105,27 @@ impl Client {
                     panic!("waiting for service after request {}: {error}", self.serial)
                 });
             match frame["op"].as_str() {
-                Some("log" | "task") => continue,
+                Some("log") => continue,
+                Some("task") => {
+                    let n = frame["id"].as_u64().expect("missing admission number");
+                    assert!(n > 0);
+                    if frame["start"] == true {
+                        assert_eq!(frame["state"], "queued");
+                        assert_eq!(frame["owner"], CHAT);
+                        assert!(!self.tasks.iter().any(|t| t["id"] == n));
+                        let receipt = if std::mem::take(&mut self.reject_next) {
+                            json!({"request":n,"state":"rejected"})
+                        } else {
+                            json!({"request":n,"state":"active","taskId":format!("host-{n}")})
+                        };
+                        self.send(json!({"taskAdmission":receipt}));
+                    } else {
+                        assert!(self.tasks.iter().any(|t| t["start"] == true
+                            && t["id"] == n
+                            && t["runId"] == frame["runId"]));
+                    }
+                    self.tasks.push(frame);
+                }
                 Some("snapshot") => self.send(
                     json!({"rpc":frame["rpc"],"result":{"tools":[],"plugins":[],"servers":[]}}),
                 ),
@@ -128,6 +153,11 @@ impl Client {
     }
 
     fn call(&mut self, operation: &str, params: Value) -> Value {
+        self.request(operation, params)
+            .unwrap_or_else(|error| panic!("{operation}: {error}"))
+    }
+
+    fn request(&mut self, operation: &str, params: Value) -> Result<Value, Value> {
         let rule = &self.contract["operations"][operation];
         assert!(rule.is_object());
         check(&rule["params"], &params).unwrap();
@@ -144,14 +174,12 @@ impl Client {
                 continue;
             }
             assert_eq!(frame["id"], self.serial);
-            assert!(
-                frame.get("error").is_none(),
-                "{operation}: {}",
-                frame["error"]
-            );
+            if let Some(error) = frame.get("error") {
+                return Err(error.clone());
+            }
             let result = frame.get("value").expect("absent result");
             check(&self.contract["operations"][operation]["result"], result).unwrap();
-            return result.clone();
+            return Ok(result.clone());
         }
     }
 
@@ -216,7 +244,7 @@ fn partial_response(listener: &TcpListener, client: &Client) -> TcpStream {
 
 #[test]
 fn real_provider_admits_before_streaming_stops_once_and_restores_legacy_and_current_reads() {
-    for ending in ["success", "stop", "settings"] {
+    for ending in ["success", "stop", "host", "settings"] {
         let profile = Profile(
             std::env::temp_dir().join(format!("ai-client-{}", rmt_runtime::storage::unique())),
         );
@@ -229,10 +257,28 @@ fn real_provider_admits_before_streaming_stops_once_and_restores_legacy_and_curr
         assert_eq!(client.call("history", Value::Null)["chats"], json!([]));
         let mut turn = json!({"id":JOB,"chatId":CHAT,"forkId":"ffa3d5be-a51b-48f1-b51b-871413b9bda8",
             "kind":"ask","content":"question","base":base,"model":"fixture","tools":[],"updated":1});
+        let mut blocked = turn.clone();
+        blocked["id"] = json!("1ae58172-690b-4ab6-83c4-82e2523015c0");
+        let blocked_proposal = client.call("prepare", blocked.clone());
+        blocked["ticket"] = blocked_proposal["ticket"].clone();
+        blocked["decision"] = json!("send");
+        client.reject_next = true;
+        client.request("generate", blocked.clone()).unwrap_err();
+        assert_eq!(client.tasks.len(), 1);
+        assert_eq!(client.tasks[0]["runId"], blocked["id"]);
+        assert_eq!(client.call("history", Value::Null)["chats"], json!([]));
+        assert_eq!(client.call("streams", Value::Null), json!([]));
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         let proposal = client.call("prepare", turn.clone());
         turn["ticket"] = proposal["ticket"].clone();
         turn["decision"] = json!("send");
         let admitted = client.call("generate", turn);
+        assert_eq!(client.tasks[1]["runId"], JOB);
+        let n = client.tasks[1]["id"].clone();
         assert_eq!(admitted["messageCount"], 2);
         let mut socket = partial_response(&listener, &client);
         let first = client.next();
@@ -244,6 +290,11 @@ fn real_provider_admits_before_streaming_stops_once_and_restores_legacy_and_curr
         assert!(live[0]["done"].is_null());
         match ending {
             "success" => socket.write_all(b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n").unwrap(),
+            "host" => {
+                client.send(json!({"control":"stop","run":n}));
+                let done = client.next();
+                client.event(done);
+            }
             "stop" => assert_eq!(client.call("stop",json!({"id":JOB})),Value::Null),
             _ => {
                 settings["model"]=json!("replacement");
@@ -280,6 +331,24 @@ fn real_provider_admits_before_streaming_stops_once_and_restores_legacy_and_curr
         let done = &client.events.last().unwrap()["data"];
         assert_eq!(done["stopped"] == true, ending != "success");
         assert_eq!(done["error"].is_string(), ending == "settings");
+        let last = client.tasks.last().unwrap();
+        assert_eq!(last["id"], n);
+        assert_eq!(
+            last["state"],
+            if ending == "success" {
+                "success"
+            } else {
+                "stopped"
+            }
+        );
+        assert_eq!(
+            client
+                .tasks
+                .iter()
+                .filter(|t| matches!(t["state"].as_str(), Some("success" | "stopped" | "error")))
+                .count(),
+            1
+        );
         client.shutdown();
         drop(socket);
 

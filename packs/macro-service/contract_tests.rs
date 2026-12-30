@@ -64,7 +64,8 @@ fn save_recover_and_reconcile_through_the_declared_wire_shapes() {
     std::fs::create_dir(&dir).unwrap();
     let root = dunce::canonicalize(&dir).unwrap();
     let registry = Arc::new(mcp::Registry::open(&root));
-    let mut service = macros::Manager::new(macros::Stops::default(), "a".repeat(64));
+    let mut service =
+        macros::Manager::new(macros::Stops::default(), "a".repeat(64), Default::default());
     service.reload("ui");
     let mut call = |name: &str, params: Value| {
         validate(name, "params", &params);

@@ -129,13 +129,76 @@ impl State {
     }
 }
 
-#[derive(Default)]
+// The service must supply a connected registrar. Isolated engine tests have
+// no service process or host and exercise the same scheduling paths locally.
+#[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Default))]
+pub(crate) enum Admission {
+    Connected(crate::native::tasks::Client),
+    #[cfg(test)]
+    #[default]
+    Local,
+}
+
+impl From<crate::native::tasks::Client> for Admission {
+    fn from(client: crate::native::tasks::Client) -> Self {
+        Self::Connected(client)
+    }
+}
+
+#[cfg_attr(test, derive(Default))]
 pub(super) struct Pool {
+    pub(super) admission: Admission,
     state: Mutex<State>,
     changed: Condvar,
 }
 
 impl Pool {
+    pub(super) fn new(admission: Admission) -> Self {
+        Self {
+            admission,
+            state: Mutex::default(),
+            changed: Condvar::new(),
+        }
+    }
+
+    pub(super) fn admit(
+        self: &Arc<Self>,
+        data: &Value,
+        control: &Arc<RunControl>,
+    ) -> Result<(), String> {
+        use crate::native::tasks::Control;
+        let id = data["id"].as_str().ok_or("缺少任务编号。")?.to_owned();
+        let pausable = data["mode"] != "debug";
+        let target = Arc::downgrade(control);
+        let pool = Arc::downgrade(self);
+        let signal = move |action| {
+            let Some(target) = target.upgrade() else {
+                return;
+            };
+            match action {
+                Control::Stop => {
+                    if target.stop()
+                        && let Some(pool) = pool.upgrade()
+                    {
+                        pool.stop_descendants(&id);
+                    }
+                }
+                Control::Pause | Control::Resume if pausable => {
+                    target.pause(action == Control::Pause);
+                }
+                _ => {}
+            }
+        };
+        match self.admission {
+            Admission::Connected(client) => {
+                crate::tasks::admit(client, data, control.cancellation(), signal)
+            }
+            #[cfg(test)]
+            Admission::Local => Ok(()),
+        }
+    }
+
     pub(super) fn revoke(&self, id: &str, auto: bool) {
         for task in self
             .lock()
@@ -462,7 +525,13 @@ impl Context {
         let started = Instant::now();
         let event = json!({"id":id,"name":name,"macroId":macro_id,"parentId":self.id,
             "parentName":self.name,"detached":detached,"saveAs":save_as});
+        // No pool or event lock may span a host round trip.
+        if let Err(error) = self.pool.admit(&event, &control) {
+            self.pool.finish(&id, Err(error.clone()));
+            return Err(error.into());
+        }
         if !emit("macro.task", event) {
+            crate::tasks::unstarted(&id);
             self.pool.finish(&id, Err(CANCELLED.into()));
             return Err(Cancelled.into());
         }

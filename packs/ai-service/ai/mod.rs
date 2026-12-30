@@ -275,6 +275,7 @@ pub(crate) fn serve(
     registry: Arc<Registry>,
     proxy: Proxy,
     rx: Receiver<Command>,
+    client: crate::native::tasks::Client,
 ) {
     let store = Store::new(&root);
     let search = Search::new(Store::new(&root), proxy.clone());
@@ -582,11 +583,28 @@ pub(crate) fn serve(
                                     &mut policies,
                                     stop.ok_or("请求编号无效。")?,
                                 )?;
-                                let receipt = candidate.commit(&store, &mut delivery)?;
-                                Ok((job, start, receipt))
+                                let task = crate::tasks::register(
+                                    client,
+                                    &job.id,
+                                    &job.chat_id,
+                                    &job.events,
+                                    &cancelled,
+                                )?;
+                                let receipt = match candidate.commit(&store, &mut delivery) {
+                                    Ok(receipt) => receipt,
+                                    Err(error) => {
+                                        task.finish(
+                                            crate::native::tasks::Outcome::Error,
+                                            "对话写入失败，未发起生成",
+                                        );
+                                        return Err(error);
+                                    }
+                                };
+                                Ok((job, start, receipt, task))
                             });
                     match launched {
-                        Ok((job, start, receipt)) => {
+                        Ok((job, start, receipt, task)) => {
+                            crate::tasks::started(&task, &receipt);
                             turn["id"] = json!(job.id);
                             turn["owner"] = json!(job.chat_id);
                             turn["title"] = receipt["title"].clone();
@@ -594,7 +612,7 @@ pub(crate) fn serve(
                             turn["count"] = receipt["messageCount"].clone();
                             send(&proxy, json!({"event":"ai.lifecycle","data":turn}));
                             reply(&proxy, &request.epoch, request.id, Ok(receipt));
-                            job.events.admit();
+                            job.events.admit(Some(task));
                             jobs.push(job);
                             let _ = start.send(());
                             continue;

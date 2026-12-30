@@ -45,6 +45,8 @@ struct Client {
     frames: mpsc::Receiver<String>,
     deadline: Instant,
     serial: u64,
+    reject_owner: Option<&'static str>,
+    tasks: Vec<Value>,
     events: Vec<Value>,
 }
 
@@ -84,10 +86,13 @@ impl Client {
             frames,
             deadline: Instant::now() + Duration::from_secs(30),
             serial: 0,
+            reject_owner: None,
+            tasks: vec![],
             events: Vec::new(),
         };
         client.send(
             json!({"api":1,"service":"macro","version":1,"registration":1,
+            "taskSource":"macro","taskIdentity":1,"taskAdmission":1,
             "providerStamp":stamp,"root":home.0,"permissions":["data.root"]}),
         );
         let ready = client.read();
@@ -113,6 +118,31 @@ impl Client {
                 Some("entries" | "shortcuts")
             ));
             self.send(json!({"rpc":rpc,"result":[]}));
+        } else if frame["op"] == "task" && frame["activity"] != true {
+            let n = frame["id"].as_u64().expect("missing admission number");
+            assert!(n > 0);
+            if frame["start"] == true {
+                assert_eq!(frame["state"], "queued");
+                assert_eq!(frame["canStop"], true);
+                assert!(!self.tasks.iter().any(|t| t["id"] == n));
+                let receipt = if self
+                    .reject_owner
+                    .is_some_and(|owner| frame["owner"] == owner)
+                {
+                    self.reject_owner = None;
+                    json!({"request":n,"state":"rejected"})
+                } else {
+                    json!({"request":n,"state":"active","taskId":format!("host-{n}")})
+                };
+                self.send(json!({"taskAdmission":receipt}));
+            } else {
+                assert!(
+                    self.tasks.iter().any(|t| t["start"] == true
+                        && t["id"] == n
+                        && t["runId"] == frame["runId"])
+                );
+            }
+            self.tasks.push(frame);
         } else if let Some(topic) = frame["event"].as_str() {
             let name = topic.strip_prefix("macro.").unwrap();
             let shape = &CONTRACT["events"][name];
@@ -185,6 +215,21 @@ fn old_and_current_clients_see_one_execution_and_can_stop_before_the_first_step(
         )
         .unwrap_err();
     assert_eq!(stale["code"], "macroConflict");
+    assert!(
+        client.tasks.is_empty(),
+        "conflicting revision reached admission"
+    );
+    client.reject_owner = Some("demo");
+    client
+        .request(
+            "run",
+            json!({"id":"blocked","macroId":"demo","revision":revision}),
+        )
+        .unwrap_err();
+    assert_eq!(client.tasks.len(), 1);
+    assert_eq!(client.tasks[0]["runId"], "blocked");
+    assert_eq!(client.request("instances", Value::Null).unwrap(), json!([]));
+    assert!(client.events.is_empty());
     let id = "10000000-0000-4000-8000-000000000001";
     client
         .request(
@@ -197,7 +242,12 @@ fn old_and_current_clients_see_one_execution_and_can_stop_before_the_first_step(
     assert_eq!(paused["id"], id);
     let snapshot = client.request("instances", json!({})).unwrap();
     assert_eq!(snapshot[0]["debug"], paused);
-    assert!(client.request("stop", json!({"id":id})).unwrap().is_null());
+    let registered = &client.tasks[1];
+    assert_eq!(registered["runId"], id);
+    assert_eq!(registered["kind"], "调试");
+    assert_eq!(registered["owner"], "demo");
+    let n = registered["id"].clone();
+    client.send(json!({"control":"stop","run":n}));
     let stopped = client.wait_for("macro.done");
     assert_eq!(stopped["cancelled"], true);
     assert_eq!(stopped["returned"], false);
@@ -207,6 +257,31 @@ fn old_and_current_clients_see_one_execution_and_can_stop_before_the_first_step(
             .iter()
             .all(|e| e["data"]["id"] == id && e["event"] != "macro.step")
     );
+    let result = client.tasks.last().unwrap();
+    assert_eq!(result["state"], "stopped");
+    assert_eq!(result["id"], n);
+    client.events.clear();
+    let another = "10000000-0000-4000-8000-000000000002";
+    client
+        .request(
+            "run",
+            json!({"id":another,"macroId":"demo","revision":revision,"debug":true}),
+        )
+        .unwrap();
+    assert_eq!(client.wait_for("macro.debug")["id"], another);
+    client.send(json!({"control":"stop","run":n}));
+    client.send(json!({"control":"stop","run":another}));
+    assert_eq!(
+        client.request("instances", Value::Null).unwrap()[0]["start"]["id"],
+        another
+    );
+    assert!(
+        client
+            .request("stop", json!({"id":another}))
+            .unwrap()
+            .is_null()
+    );
+    assert_eq!(client.wait_for("macro.done")["cancelled"], true);
     client.finish();
 
     for legacy in [true, false] {
@@ -238,6 +313,13 @@ fn old_and_current_clients_see_one_execution_and_can_stop_before_the_first_step(
             assert_eq!(&start["revision"], revision);
         }
         let done = client.wait_for("macro.done");
+        assert_eq!(client.tasks[0]["runId"], start["id"]);
+        assert_eq!(client.tasks[0]["kind"], "自动触发");
+        assert_eq!(client.tasks.last().unwrap()["state"], "success");
+        assert_eq!(
+            client.tasks.iter().filter(|t| t["start"] == true).count(),
+            1
+        );
         assert_eq!(done["returnValue"], "42");
         assert_eq!(done["returned"], true);
         assert_eq!(done["cancelled"], false);
@@ -290,4 +372,96 @@ fn old_and_current_clients_see_one_execution_and_can_stop_before_the_first_step(
         Some("macro.started" | "macro.step" | "macro.done" | "macro.trigger")
     )));
     replacement.finish();
+}
+
+#[test]
+fn asynchronous_child_needs_its_own_admission_before_publication_or_execution() {
+    for reject in [true, false] {
+        let home = Home::new();
+        let mut client = Client::connect(&home, &"c".repeat(64));
+        let book = client.request("open", Value::Null).unwrap();
+        let items = json!([
+            {"kind":"macro","id":"parent","name":"Parent","steps":[
+                {"kind":"call","id":"launch","macroId":"child","args":{},"mode":"async","saveAs":"task"},
+                {"kind":"task","id":"wait","op":"wait","taskId":{"$var":"task"},"timeoutMs":0,"saveAs":"answer"},
+                {"kind":"return","id":"result","value":{"$var":"answer"}}
+            ]},
+            {"kind":"macro","id":"child","name":"Child","steps":[
+                {"kind":"return","id":"ret","value":42}
+            ], "action":{"enabled":true,"inputs":[]}}
+        ]);
+        let saved = client
+            .request(
+                "put",
+                json!({"revision":book["revision"],"referenceVersion":2,
+            "library":{"version":1,"items":items},"created":["parent","child"]}),
+            )
+            .unwrap();
+        if reject {
+            client.reject_owner = Some("child");
+        }
+        client
+            .request(
+                "run",
+                json!({"id":"test","macroId":"parent","revision":saved["revision"]}),
+            )
+            .unwrap();
+        let terminal = loop {
+            if let Some(e) = client
+                .events
+                .iter()
+                .find(|e| e["event"] == "macro.done" && e["data"]["id"] == "test")
+            {
+                break e["data"].clone();
+            }
+            assert!(client.receive().is_none());
+        };
+        let starts: Vec<_> = client.tasks.iter().filter(|t| t["start"] == true).collect();
+        assert_eq!(starts.len(), 2, "{:?}", client.events);
+        let child = starts[1];
+        assert_eq!(child["parentId"], "test");
+        assert_eq!(child["owner"], "child");
+        assert_eq!(child["kind"], "跟随父任务");
+        assert_eq!(child["saveAs"], "task");
+        let child_id = child["runId"].clone();
+        assert_ne!(starts[0]["id"], child["id"]);
+        if reject {
+            assert!(terminal["error"].is_string());
+            assert!(
+                !client
+                    .events
+                    .iter()
+                    .any(|e| e["event"] == "macro.task" || e["data"]["id"] == child_id)
+            );
+            assert_eq!(
+                client
+                    .tasks
+                    .iter()
+                    .filter(|t| t["runId"] == child_id)
+                    .count(),
+                1
+            );
+        } else {
+            assert_eq!(terminal["returnValue"], "42");
+            let child_done = client.wait_for("macro.task");
+            assert_eq!(child_done["id"], child_id);
+            while !client
+                .events
+                .iter()
+                .any(|e| e["event"] == "macro.done" && e["data"]["id"] == child_id)
+            {
+                assert!(client.receive().is_none());
+            }
+            assert_eq!(
+                client
+                    .tasks
+                    .iter()
+                    .filter(|t| t["state"] == "success")
+                    .count(),
+                2
+            );
+        }
+        assert_eq!(client.request("instances", Value::Null).unwrap(), json!([]));
+        client.finish();
+    }
 }

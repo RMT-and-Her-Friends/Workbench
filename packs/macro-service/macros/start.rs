@@ -122,8 +122,7 @@ impl Manager {
             .as_ref()
             .map(|ctx| ctx.name.as_str())
             .unwrap_or("");
-        #[cfg(not(test))]
-        let registration = (!picker).then(|| (emit.clone(), json!({"id":id,"name":name,"macroId":owner,"mode":mode,"revision":params["revision"]})));
+        let registration = (!picker).then(|| json!({"id":id,"name":name,"macroId":owner,"mode":mode,"revision":params["revision"]}));
         let related = params["runId"]
             .as_str()
             .filter(|_| picker)
@@ -155,6 +154,7 @@ impl Manager {
                     && !emit("macro.started", event)
                 {
                     worker_control.stop();
+                    crate::tasks::unstarted(&job);
                     return;
                 }
                 let start = std::time::Instant::now();
@@ -179,6 +179,15 @@ impl Manager {
                 self.triggers.arm(self.runs.running());
                 "无法启动宏。"
             })?;
+        // The worker is parked. Failure drops the release sender, so it
+        // cannot emit a start, run a step, or ask for tool approval.
+        if let Some(summary) = registration
+            && let Err(error) = self.runs.tasks.admit(&summary, &control)
+        {
+            control.stop();
+            self.triggers.arm(self.runs.running());
+            return Err(error);
+        }
         if let Some(owner) = owner {
             self.triggers
                 .started_job(owner, &id, params.get("trigger").is_some());
@@ -195,12 +204,6 @@ impl Manager {
                 thread,
             },
         );
-        // Publish ownership before either the start receipt or a worker event
-        // can leave the service, including when the process dies immediately.
-        #[cfg(not(test))]
-        if let Some((publish, summary)) = registration {
-            publish("macro.lifecycle", summary);
-        }
         let _ = release.send(());
         Ok(Value::Null)
     }
@@ -232,7 +235,7 @@ mod tests {
         let revision = &saved["revision"];
         for mode in ["blocked", "legacy", "native"] {
             let stops = Stops::default();
-            let mut manager = Manager::new(stops.clone(), "a".repeat(64));
+            let mut manager = Manager::new(stops.clone(), "a".repeat(64), Default::default());
             manager.reload("ui");
             manager
                 .handle(

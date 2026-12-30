@@ -51,7 +51,7 @@ pub fn serve() -> Result<(), String> {
     host::set_hooks(
         |event, data| {
             tasks::observe(event, data);
-            event != "macro.lifecycle"
+            true
         },
         service_error_code,
     );
@@ -63,6 +63,7 @@ pub fn serve() -> Result<(), String> {
         &methods,
         &["resume", "quiesce"],
     )?;
+    let client = context.task_client();
     let root = context.root.ok_or("未提供数据目录")?;
     let stamp = context
         .provider_stamp
@@ -75,13 +76,13 @@ pub fn serve() -> Result<(), String> {
     stops.begin_page("runtime");
     let inbox = inbox::Inbox::new(stops.clone());
     let emergency = stops.clone();
-    native::listen_cancellable(move |mut v, cancelled| {
+    native::listen_cancellable(move |v, cancelled| {
         if v["emergency"] == true {
             emergency.emergency();
             return;
         }
         if v.get("control").is_some() {
-            v = tasks::command(&v);
+            return;
         }
 
         if let Some(response) = inbox.dispatch(&tx, &v.to_string(), cancelled)
@@ -90,7 +91,7 @@ pub fn serve() -> Result<(), String> {
             native::emit(r);
         }
     });
-    let mut macros = macros::Manager::new(stops.clone(), stamp);
+    let mut macros = macros::Manager::new(stops.clone(), stamp, client.into());
     macros.reload("runtime");
     let mut importer: Option<JoinHandle<()>> = None;
     while let Some(message) = macros.receive(&rx, &registry, |name, data| {

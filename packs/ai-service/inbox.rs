@@ -142,7 +142,7 @@ mod tests {
                 .is_none()
         );
         let events = rx.recv().unwrap().stop.unwrap();
-        events.admit();
+        events.admit(None);
         events.finish(json!({"error":null}), || {});
         assert_eq!(
             inbox
