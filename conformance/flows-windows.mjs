@@ -89,6 +89,17 @@ async function prepare(){
 async function addCalculation(key,expression,variable){
   if(key)await click('add to '+key,branch(key)+' > .mc-list > '+role('macro-branch-add'))
   else await click('macro-add')
+  if(key==='body'){
+    // A tool notification may redraw the editor between choosing a branch
+    // and choosing an action. Wait for a real redraw, without timing sleeps.
+    await ui(el(branch(key))+".dataset.beforeRefresh='1'")
+    await app.main.eval(`import('./protocol.js').then(async ({request})=>{
+      const {publishCatalog}=await import('./plugin-runtime.js')
+      publishCatalog(await request('plugins.refresh'))
+    })`)
+    await wait(el(branch(key))+' && !'+el(branch(key))+'.dataset.beforeRefresh')
+    assert.equal(await ui(el('.ms-target')+'.hidden'),false,'refresh discarded the selected flow branch')
+  }
   await click('calculate','[data-macro-tool="calculate"]')
   const scope=(key?branch(key)+' ':'.mc-steps > .mc-list > .mc-group > ')+card('calculate')+' '
   if(expression.$var)await click('bind expression',scope+'[data-bind="expression"]')
@@ -100,6 +111,12 @@ async function repeat(){
   await click('macro-add')
   await click('repeat','[data-macro-tool="repeat_count"]')
   const loop=card('repeat_count')
+  await click('select branch',branch('body')+' > .mc-list > '+role('macro-branch-add'))
+  await click('remove selected branch',loop+' button[title="删除步骤"]')
+  await click('calculate','[data-macro-tool="calculate"]')
+  assert.equal(await ui('!!'+el(card('calculate'))),false,'deleted branch silently selected the root list')
+  await click('macro-add')
+  await click('repeat','[data-macro-tool="repeat_count"]')
   assert.equal(await ui(el(loop+' strong')+'.textContent'),'次数循环')
   assert.equal(await ui(el(loop+' [data-param="count"]')+'.value'),'3')
   assert.equal(await ui(el('[data-param="_flow"]')),null)
@@ -121,7 +138,7 @@ async function repeat(){
   await click('macro-run')
   await finish('success')
   await calculations([391,391,391])
-  console.log('PASS saved and reopened UI repeat_count, three child calculations without approval')
+  console.log('PASS branch removal blocked insertion, catalog refresh preserved target, reopened repeat_count ran three child calculations')
 }
 
 async function buildExternal(){

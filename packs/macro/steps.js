@@ -614,13 +614,13 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro,getBind
     change()
     reveal(n)
   }
-  function section(list,targets,prior=[],prefix='',target='',inLoop=false){
+  function section(list,targets,prior=[],prefix='',target='',inLoop=false,positions=new Map()){
     if(!prefix)callTargets=targets
     const area=h('div','mc-list')
     const sources=prior.slice()
     const insert=spec=>create(list,variables(sources),spec)
-    if(!prefix)sidebar.bind(insert,list)
-    const add=button(prefix?'macro-branch-add':'macro-add','添加动作',()=>sidebar.pick(insert,target,inLoop),'plus')
+    positions.set(list,{insert,label:target,inLoop})
+    const add=button(prefix?'macro-branch-add':'macro-add','添加动作',()=>sidebar.pick(list),'plus')
     if(!prefix&&!list.length)area.append(h('div','mc-empty',icon('layers'),h('h3','','添加第一个动作'),h('p','','从已启用的工具中选择，按步骤顺序执行。')))
     for(const [index,n] of list.entries()){
       const group=h('div','mc-group'),spec=get(n),isIf=n.kind==='if'
@@ -816,7 +816,7 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro,getBind
       for(const {key,label,steps,suffix} of branches(n)){
         const prior=n.kind==='inline'?[]:n.kind==='flow'?[...sources,{node:n,item:true}]:
           n.kind==='try'?[...sources,{node:n,branch:key}]:sources
-        const sub=section(steps,targets,prior,order+suffix,order+' · '+label,n.kind!=='inline'&&(inLoop||isLoop(n)))
+        const sub=section(steps,targets,prior,order+suffix,order+' · '+label,n.kind!=='inline'&&(inLoop||isLoop(n)),positions)
         const branch=h('div','mc-branch',folder?null:h('div','mc-caption',label,batch.appendButton(steps)),sub)
         branch.dataset.branch=key
         if(folder){
@@ -831,7 +831,10 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro,getBind
       area.append(group)
     }
     area.append(add)
-    if(!prefix)area.append(batch.appendButton(list))
+    if(!prefix){
+      area.append(batch.appendButton(list))
+      sidebar.bind(list,positions)
+    }
     batch.dropTarget(add,list,list.length)
     return area
   }

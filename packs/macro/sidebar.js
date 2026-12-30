@@ -86,7 +86,10 @@ export function macroSidebar({categories,symbol,output,branches,stepTitle,links}
     for(const tab of filters)tab.ariaPressed=String(tab===button)
     catalog()
   }
-  let append,branch,steps,field,snapshot,finished
+  // A redraw replaces the insertion callbacks and their variable scopes.
+  // Keep only the user's choice of list across renders, never a callback.
+  const removed=Symbol('removed branch')
+  let destinations=new Map(),branch,steps,field,snapshot,finished
   const loopButtons=new Map()
   const isolated=new WeakMap()
   function scope(){
@@ -106,16 +109,20 @@ export function macroSidebar({categories,symbol,output,branches,stepTitle,links}
   live.dataset.role='macro-shared-vars'
 
   function updateLoopButtons(){
+    const inLoop=destinations.get(branch)?.inLoop
     for(const [button,spec] of loopButtons){
-      button.disabled=!!spec.blocked||!branch?.inLoop
+      button.disabled=!!spec.blocked||!inLoop
       button.title=button.disabled?'请先点击循环内的「添加动作」。\n'+spec.description:spec.description
     }
   }
-  function cancel(){
-    branch=null
-    target.hidden=true
+  function selectBranch(list){
+    branch=list===steps?null:list
+    if(branch&&!destinations.has(branch))branch=removed
+    target.hidden=!branch
+    if(branch)target.firstChild.textContent=branch===removed?'原分支已移除，请重新选择添加位置':'添加到 '+destinations.get(branch).label
     updateLoopButtons()
   }
+  function cancel(){selectBranch(null)}
   function dismiss(){
     const handled=!!branch
     cancel()
@@ -132,25 +139,21 @@ export function macroSidebar({categories,symbol,output,branches,stepTitle,links}
     if(insideSide(e.target))return
     if(field&&field!==e.target){field=null;refreshVariables()}
   })
-  function pick(insert,destination,inLoop){
+  function pick(list){
     openSide()
     selectPanel('ms-actions')
-    branch=null
-    target.hidden=!destination
-    if(destination){
-      branch={insert,inLoop}
-      target.firstChild.textContent='添加到 '+destination
-    }
-    updateLoopButtons()
+    selectBranch(list)
     search.focus()
     search.select()
   }
   function choose(spec,id){
-    const insert=branch?.insert||append
-    if(!insert||actions.inert)return
+    if(actions.inert)return
+    const destination=destinations.get(branch??steps)
+    if(!destination)return notify('请先选择添加动作的位置。')
+    if(spec.loopOnly&&!destination.inLoop)return
     cancel()
     dismissOverlay()
-    insert(spec)
+    destination.insert(spec)
     prefs.remember(id)
     if(search.value||mode==='recent'){
       search.value=''
@@ -484,10 +487,10 @@ export function macroSidebar({categories,symbol,output,branches,stepTitle,links}
       customActions=items
       catalog()
     },
-    bind(insert,list){
-      cancel()
-      append=insert
+    bind(list,positions){
       steps=list
+      destinations=positions
+      selectBranch(branch)
       field=null
       refreshVariables()
     },
