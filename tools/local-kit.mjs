@@ -47,7 +47,7 @@ const files=readdirSync(out,{recursive:true,withFileTypes:true}).filter(e=>e.isF
   const file=path.join(e.parentPath,e.name)
   const name=path.relative(out,file).replaceAll('\\','/')
   assert(!/\.(pem|cmd|pdb|key|ps1)$/i.test(name))
-  return {name,file}
+  return {name,file,sha256:hash(file)}
 })
 execFileSync('pwsh.exe',['-NoProfile','-NonInteractive','-File',path.resolve('tools/package-host.ps1')],{
   windowsHide:true,input:Buffer.from(JSON.stringify({zip,files})).toString('base64')})

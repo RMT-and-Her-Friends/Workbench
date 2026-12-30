@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
-import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
+import {existsSync,mkdirSync,mkdtempSync,readdirSync,rmSync,writeFileSync} from 'node:fs'
+import {createHash} from 'node:crypto'
+import {execFileSync,spawnSync} from 'node:child_process'
 import {tmpdir} from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -38,3 +40,33 @@ test('a 32-bit build needs only the base runtime',t=>{
   const x86=fixture(t)('x86-only','x86','vcruntime140.dll',0x14c)
   assert.deepEqual(runtimeFiles('x86',[x86]).map(file=>path.basename(file)),['vcruntime140.dll'])
 })
+
+test('publishing a host ZIP binds every entry to the checked bytes, even on replacement at the same path',
+  {skip:process.platform!=='win32'},t=>{
+    const root=mkdtempSync(path.join(tmpdir(),'rmt-package-'))
+    t.after(()=>rmSync(root,{recursive:true,force:true}))
+    const zip=path.join(root,'workbench.zip')
+    const names=['rmt-workbench.exe','rmt-updater.exe','docs/资料.md']
+    const files=names.map((name,i)=>{
+      const file=path.join(root,'source-'+i)
+      const bytes=Buffer.from('checked-'+i)
+      writeFileSync(file,bytes)
+      return {name,file,sha256:createHash('sha256').update(bytes).digest('hex')}
+    })
+    const build=()=>spawnSync('pwsh.exe',['-NoProfile','-NonInteractive','-File',path.resolve('tools/package-host.ps1')],{
+      windowsHide:true,encoding:'utf8',input:Buffer.from(JSON.stringify({zip,files})).toString('base64')})
+    writeFileSync(files[1].file,'changed-1')
+    const failed=build()
+    assert.notEqual(failed.status,0)
+    assert.match(failed.stderr,/rmt-updater\.exe/)
+    assert.equal(existsSync(zip),false)
+    assert.equal(readdirSync(root).length,3)
+    writeFileSync(files[1].file,'checked-1')
+    const success=build()
+    assert.equal(success.status,0,success.stderr)
+    const read=()=>execFileSync(path.join(process.env.SystemRoot,'System32','tar.exe'),['-xOf',zip,names[1]],{windowsHide:true,encoding:'utf8'})
+    assert.equal(read(),'checked-1')
+    assert.notEqual(build().status,0)
+    assert.equal(read(),'checked-1')
+    assert.equal(readdirSync(root).length,4)
+  })

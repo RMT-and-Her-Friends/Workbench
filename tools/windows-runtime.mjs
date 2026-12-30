@@ -4,8 +4,7 @@ import {execFileSync} from 'node:child_process'
 import {existsSync,readFileSync,readdirSync} from 'node:fs'
 import path from 'node:path'
 
-export function machine(filename) {
-  const file = readFileSync(filename)
+export function machine(filename,file=readFileSync(filename)) {
   const arch = new Map([[0x8664,'x64'],[0xaa64,'arm64'],[0x14c,'x86']]).get(file.readUInt16LE(file.readUInt32LE(60)+4))
   if (!arch) throw new Error('Unknown PE architecture for ' + filename)
   return arch

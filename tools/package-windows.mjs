@@ -1,5 +1,6 @@
 // Package the same release executables for the workbench and standalone clients.
 import {execFileSync} from 'node:child_process'
+import {createHash} from 'node:crypto'
 import {mkdirSync,readFileSync,writeFileSync} from 'node:fs'
 import path from 'node:path'
 import {fileURLToPath} from 'node:url'
@@ -43,6 +44,8 @@ for(const pack of packs){
   writeFileSync(destination(pack.dir,file),projectLicense+notices([name]))
   pack.notices=file
 }
+const digest=bytes=>createHash('sha256').update(bytes).digest('hex')
+const checked=new Map()
 function bundle(pkg, dir, entries) {
   const zip = path.join(dir,`${pkg.name}-${pkg.version}-windows-${arch}.zip`)
   if(pkg===host){
@@ -55,7 +58,8 @@ function bundle(pkg, dir, entries) {
       const name=entries[i].replaceAll('\\','/')
       if(!name||name.startsWith('/')||name.includes(':')||name.split('/').includes('..')||
          files.some(f=>f.name===name))throw Error('Invalid workbench archive entry')
-      files.push({name,file:path.join(base,name)})
+      const file=path.join(base,name)
+      files.push({name,file,sha256:checked.get(file)??digest(readFileSync(file))})
     }
     execFileSync('pwsh.exe',['-NoProfile','-NonInteractive','-File',path.join(cwd,'tools/package-host.ps1')],{
       cwd,windowsHide:true,input:Buffer.from(JSON.stringify({zip,files})).toString('base64')})
@@ -74,13 +78,17 @@ const test=process.argv.includes('--test')
 const local=process.argv.includes('--local')
 for(const name of [host.exe,'rmt-updater.exe']){
   const file=path.join(output,name)
-  if(readFileSync(file).includes('RMT-LOCAL-PACKAGE-V1')!==local)
+  const bytes=readFileSync(file)
+  if(bytes.includes('RMT-LOCAL-PACKAGE-V1')!==local)
     throw new Error('Build --features local-package and package --local together')
-  if(machine(file)!==arch||!readFileSync(file).includes('RMT-DISTRIBUTION-'+(test?'TEST':'RELEASE')+'-V1'))
+  if(machine(file,bytes)!==arch||!bytes.includes('RMT-DISTRIBUTION-'+(test?'TEST':'RELEASE')+'-V1'))
     throw new Error('Wrong architecture or build mode in '+name)
+  checked.set(file,digest(bytes))
 }
 const marker=path.join(dist,'rmt-version.json')
-writeFileSync(marker,JSON.stringify({version:host.version,arch,test,draft:process.env.RMT_PRIVATE_DRAFT,local:local||undefined}))
+const metadata=JSON.stringify({version:host.version,arch,test,draft:process.env.RMT_PRIVATE_DRAFT,local:local||undefined})
+writeFileSync(marker,metadata)
+checked.set(marker,digest(metadata))
 // Older updaters accept only the original paths. Keep the combined notices
 // in the existing packs README, without changing the source document.
 const docs=directory(output,'distribution-docs')
