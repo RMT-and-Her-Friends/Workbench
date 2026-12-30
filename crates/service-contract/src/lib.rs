@@ -1,11 +1,13 @@
 //! Shared by manifest validation, protocol negotiation and native services.
 //! Registration describes a dispatch table. Only the host grants access.
 mod shape;
+mod task;
 use rmt_protocol::domain::valid_tool_id;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 pub use shape::check;
 use std::collections::BTreeSet;
+pub use task::{TaskRole, task_role};
 
 const INVALID: &str = "服务契约标识、注册方法或数据结构无效。";
 const MAX_METHODS: usize = 512;
@@ -45,6 +47,7 @@ pub fn validate(contract: &Value) -> Result<(), String> {
     {
         return Err("停用等待须绑定可协商的服务契约。".into());
     }
+    task::validate(contract)?;
     // Legacy manifests have no negotiated schema vocabulary.
     let Some(id) = contract.get("contractId") else {
         return Ok(());
@@ -143,6 +146,7 @@ pub fn digest(contract: &Value) -> String {
                             | "approval"
                             | "runAuthority"
                             | "delegation"
+                            | "task"
                     )
                 });
             }

@@ -49,6 +49,7 @@ struct Registration {
     source: String,
     run: String,
     digest: [u8; 32],
+    from_call: Option<u64>,
 }
 
 struct Live {
@@ -73,6 +74,16 @@ pub(super) struct Admissions {
 }
 
 impl Admissions {
+    pub(super) fn origin(&self, id: &str) -> Option<crate::services::TaskOrigin> {
+        let live = self.live.values().find(|l| l.task == id)?;
+        let Endpoint::Native(channel) = &live.endpoint else {
+            return None;
+        };
+        if !channel.open() {
+            return None;
+        }
+        channel.origin().cloned()
+    }
     pub fn release_views(&mut self) {
         self.live
             .retain(|key, _| !matches!(key.producer, Producer::View(_)));
@@ -102,12 +113,13 @@ impl Admissions {
 }
 
 impl Task {
-    fn registration(&self) -> Registration {
+    fn registration(&self, from_call: Option<u64>) -> Registration {
         let bytes = serde_json::to_vec(self).expect("serializable task");
         Registration {
             source: self.source.clone(),
             run: self.run().into(),
             digest: Sha256::digest(bytes).into(),
+            from_call,
         }
     }
 
@@ -141,7 +153,11 @@ impl Service {
             }
             _ => {}
         }
-        let registration = task.registration();
+        let from_call = match &endpoint {
+            Endpoint::Native(channel) => channel.origin().map(|o| o.call()),
+            _ => None,
+        };
+        let registration = task.registration(from_call);
         if let Some(live) = self.admissions.live.get(&key) {
             return if live.registration == registration {
                 Ok(live.task.clone())

@@ -323,3 +323,18 @@ test('a breaking change inside a shared provider affects precisely its own contr
     serviceContracts:{one:{publisher,contractId:'one'}}}})
   assert.ok(difference(client('sample.lab'),client('unrelated.lab')).reviews.length)
 })
+
+test('task origin and continuation restrictions participate in contract and service version checks',()=>{
+  const surface=(group='export',field='job')=>publicContract({runtimeService:{api:1,provides:{meter:1},
+    taskSource:'sample',contract:{contractId:'sample',operations:{
+      start:{task:{opens:group}},
+      decide:{params:{type:'object',required:['job','other'],properties:{job:{type:'string'},other:{type:'string'}}},
+        task:{continues:group,field}}
+    }}}})
+  const initial=surface()
+  for(const changed of [surface('draft'),surface('export','other')]){
+    assert.notEqual(changed.registrationDigest,initial.registrationDigest)
+    assert.equal(difference(initial,changed).level,'major')
+    assert.ok(difference(initial,changed).breaks.includes('service'))
+  }
+})

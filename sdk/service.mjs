@@ -22,7 +22,7 @@ function pick(object,keys){
 export function contractDigest(contract){
   const wire=pick(contract,['publisher','contractId','requires','initializer','resume','quiesce','drain','events'])
   wire.operations=Object.fromEntries(Object.entries(contract.operations).map(([name,rule])=>[name,
-    pick(rule,['optional','params','result','requires','write','receipt','picker','approval','runAuthority','delegation'])]))
+    pick(rule,['optional','params','result','requires','write','receipt','picker','approval','runAuthority','delegation','task'])]))
   if(Object.values(wire.operations).some(rule=>Object.hasOwn(rule,'delegation'))&&Object.hasOwn(contract,'toolSets'))
     wire.toolSets=contract.toolSets
   return createHash('sha256').update(canonical(wire)).digest('hex')
@@ -37,7 +37,7 @@ function registration(handlers,hooks,channel){
 
 function taskProvider(hello,send,lifetime,reserved){
   const {taskSource:source}=hello,separateHandles=hello.taskIdentity===1
-  const waiting=new Map()
+  const waiting=new Map(),origins=new Map()
   let serial=0
   // A producer's run number can be reused. Each new execution has its own
   // private handle on a connection that negotiated taskIdentity.
@@ -97,6 +97,7 @@ function taskProvider(hello,send,lifetime,reserved){
       closed=true
       live.delete(id)
       controlsByHandle.delete(wire)
+      origins.delete(wire)
       publish({result:text(result,4096)})
     }
     async function control(action){
@@ -131,7 +132,7 @@ function taskProvider(hello,send,lifetime,reserved){
   const start=info=>prepare(info).begin()
   // Waiting for permission to begin and running a job are disjoint.
   // A timeout asks about the original request once; it never starts a second job.
-  async function admit(info,{signal,timeout=5000}={}){
+  async function registerTask(info,{signal,timeout=5000}={},fromCall){
     if(!source||!separateHandles||hello.taskAdmission!==1)throw Error('需要 tasks.admission.v1 和 taskSource')
     if(!Number.isSafeInteger(timeout)||timeout<20||timeout>30000)throw Error('任务登记等待时间无效')
     if(!Number.isSafeInteger(++serial))throw Error('任务登记序号已用尽')
@@ -149,7 +150,12 @@ function taskProvider(hello,send,lifetime,reserved){
         controlsByHandle.delete(job.wire)
         const {state,taskId}=receipt
         if(!cancelled.aborted&&state==='active'&&typeof taskId==='string'&&taskId.length&&taskId.length<=256){
-          try{resolve(job.begin(taskId));return}catch(error){reject(error);return}
+          try{
+            const handle=job.begin(taskId)
+            if(fromCall!==undefined)origins.set(request,Object.freeze({id:job.id,taskId}))
+            resolve(handle)
+          }catch(error){reject(error)}
+          return
         }
         if(!['rejected','terminal'].includes(state))job.finish('stopped','任务未开始')
         reject(Error(state==='rejected'?'宿主拒绝任务登记':'未能确认任务登记或任务已停止，没有开始执行。'))
@@ -164,11 +170,18 @@ function taskProvider(hello,send,lifetime,reserved){
         catch{return receive({state:'unknown'})}
         timer=setTimeout(()=>receive({state:'unknown'}),timeout)
       },timeout)
-      try{report({...job.binding,...job.meta,start:true,state:'queued',canStop:true})}
+      try{report({...job.binding,...job.meta,fromCall,start:true,state:'queued',canStop:true})}
       catch{receive({state:'rejected'})}
     })
   }
-  return {api:{start,admit,activity},idle:()=>live.size===0,
+  const admit=(info,options)=>registerTask(info,options)
+  return {api:{start,admit,activity},idle:()=>live.size===0,linked:hello.taskContinuation===1,
+    admitFrom:(id,info,options)=>registerTask(info,options,id),
+    lookup({admission,taskId}){
+      const task=origins.get(admission)
+      if(!task||task.taskId!==taskId)throw Error('原任务已结束或任务身份无效')
+      return task
+    },
     receipt:ack=>waiting.get(ack?.request)?.(ack),
     control:(wire,action)=>controlsByHandle.get(wire)?.(action)}
 }
@@ -374,7 +387,7 @@ function endpoint(name,version,activate,write,channel){
     reservation=undefined
     controller.abort()
   }
-  async function dispatch({method,id,params,owner,delegation}){
+  async function dispatch({method,id,params,owner,delegation,taskOrigin,continuation}){
     const controller=new AbortController()
     const {signal}=controller
     running.set(id,controller)
@@ -411,10 +424,18 @@ function endpoint(name,version,activate,write,channel){
       }else if(['runtime.background','runtime.hide','runtime.owner'].includes(method)){
         value=await hooks.get(method.slice(8))?.(params)
       }else{
-        if(reservation)throw Error('正在准备停用或重启')
+        const task=tasks.linked&&continuation?tasks.lookup(continuation):undefined
+        if(reservation&&(!reservation.draining||!task))throw Error('正在准备停用或重启')
         const fn=handlers.get(method.slice(name.length+1))
         if(!fn||!method.startsWith(name+'.'))throw Error('未知方法')
         const context={signal,owner,emit(topic,data){signal.throwIfAborted();emit(topic,data)}}
+        if(task)context.task=task
+        if(tasks.linked&&taskOrigin===true&&!task){
+          context.admitTask=(info,{timeout}={})=>{
+            if(running.get(id)!==controller)throw Error('原服务调用已结束')
+            return tasks.admitFrom(id,info,{signal,timeout})
+          }
+        }
         if(typeof delegation==='string')context.delegate=()=>platform.delegate(id,delegation,signal)
         value=await fn(params,context)
       }

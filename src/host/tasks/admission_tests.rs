@@ -308,3 +308,20 @@ fn missing_visible_identity_cannot_reserve_a_controllable_task() {
     }
     assert!(s.active.is_empty());
 }
+
+#[test]
+fn task_numbers_cannot_attach_an_invented_service_call_or_relabel_an_existing_receipt() {
+    let mut s = begin();
+    let p = Producer::new("conn", "sample");
+    let mut claimed = reservation(1);
+    claimed["fromCall"] = json!(17);
+    assert_eq!(receipt(&p, &mut s, claimed)["state"], "rejected");
+    assert_eq!(receipt(&p, &mut s, reservation(1))["state"], "rejected");
+    let accepted = receipt(&p, &mut s, reservation(2));
+    assert_eq!(accepted["state"], "active");
+    let mut changed = reservation(2);
+    changed["fromCall"] = json!(18);
+    assert_eq!(receipt(&p, &mut s, changed)["state"], "rejected");
+    assert_eq!(receipt(&p, &mut s, reservation(2)), accepted);
+    assert_eq!(s.active.len(), 1);
+}

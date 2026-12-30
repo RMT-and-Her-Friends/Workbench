@@ -452,6 +452,43 @@ ctx.on('quiesce', ({signal}) => {
 
 SDK 在等待和持有期间拒绝普通方法和新任务。插件负责同步暂停自身的定时器或事件源。返回 `true` 后继续持有，直到宿主提交停用并关闭连接，或在原连接上用相同请求 ID 撤销。未能在停用检查时限内完成、其他服务拒绝及后续操作失败都要释放已取得的暂停。撤销只解除这次停用带来的暂停，跳过期间已错过的触发。进程关闭时 `ctx.signal` 会先终止。原生实现见[宏服务](../packs/macro-service/lib.rs)和[触发调度](../packs/macro-service/macros/triggers.rs)。
 
+### 只跟进已经接纳的任务
+
+如果工作区刷新后需要找回待决定事项，或在停用等待中需要完成一项业务操作，提供方须声明 `tasks.admission.v1` 与 `tasks.continuation.v1` 两项必需能力、任务来源 `taskSource` 和带 `contractId` 的契约。下面是 `operations` 中的一组方法，完整的[清单扩展](../sdk/native/examples/admitted-task.json)和[独立实现](../sdk/native/examples/admitted_task.rs)使用相同规则。
+
+```json
+{
+  "start": {"task": {"opens": "transfer"}, "result": {"type": "string"}},
+  "inspect": {
+    "task": {"continues": "transfer", "field": "job"},
+    "params": {
+      "type": "object", "required": ["job"],
+      "properties": {"job": {"type": "string"}}
+    },
+    "result": {"type": "string"}
+  }
+}
+```
+
+在同一契约内，`opens` 定义可以发起工作的组，`continues` 只跟进该组内的一项工作。组名由提供方定义。`field` 必须对应参数对象中必填的顶层字符串。此类方法不能同时要求文件选择器、运行授权或委托。普通方法不受影响。修改已有组、将普通方法限制为只能跟进或更换身份字段都要按破坏性变更处理。
+
+在 `activate(ctx)` 中注册方法。调用方保存返回的宿主任务号，刷新后再通过原能力调用 `inspect`。宿主按启用期核对发起方、原提供方、能力、连接和任务，照常核对方法权限、参数、必要的可信确认和结果。单次跟进从宿主接收时起最多等待 30 秒，可信确认和排队计入时限。超时后先核对原操作，写入结果不明时不自动重发。任务号用于查找记录，单独持有该号没有跟进资格。
+
+```js
+ctx.register('start', async (_, {admitTask}) => {
+  const job = await admitTask({id: 'transfer-1', name: '等待核对', stop() {}})
+  return job.taskId
+})
+ctx.register('inspect', ({job}, {task}) => {
+  if (task?.taskId !== job) throw Error('原任务已失效')
+  return task.id
+})
+```
+
+示例用本地编号定位一个可停止的等待项。实际服务应在接纳后启动工作，在停止回调中完成真实清理，并在自然结束时调用 `job.finish()`。只有发起方法能得到本次调用的 `admitTask`。普通 `ctx.tasks.admit` 不建立业务关联。跟进方法收到的 `task` 是只读的 `{id, taskId}`。有业务副作用时，服务仍须核对当前业务凭据、决定版本和是否已经处理。用[独立样本](../conformance/service-channels.mjs)核对拒绝、同意、过期和终态。工作区被停用、替换后再启用不会恢复旧资格。
+
+原生协议通过 `hello.taskContinuation: 1` 协商。发起调用的顶层 `taskOrigin: true` 允许在首次任务登记中附 `fromCall` 指向当前请求号。跟进帧的顶层 `continuation` 同时包含宿主 `taskId` 和连接内的 `admission`。Rust 提供 `ServiceContext::admit_task_for` 与 `Task::matches_continuation`。业务参数内同名字段无效。终态和断线销毁关联，历史记录不能用来重建它。详见[已接纳任务的跟进](停用等待与任务收尾验收.md#原工作区跟进已接纳的任务)。
+
 ### 等待任务收尾后停用
 
 独立服务插件可在 `requires.capabilities` 加入 `services.drain.v1`，在有 `contractId` 的服务契约声明 `drain: true`，并注册 `drain` 钩子。共享进程须让每个有效连接都支持等待。仍可分别声明 `quiesce` 用于空闲检查。两种检查的成功条件不同，已有任务运行时，暂停新工作可以成功，空闲检查必须失败。
@@ -473,7 +510,7 @@ ctx.signal.addEventListener('abort', () => clearInterval(timer), {once: true})
 ```
 
 - 返回 `true` 前先关掉新工作的入口。暂停失败可返回 `false`。异步准备时先监听撤销信号，并在任何等待点后核对信号，避免迟到的完成回调覆盖新状态。撤销仅释放此信号对应的一次暂停，不能重播错过的触发。
-- 暂停期间 SDK 拒绝新任务、普通方法和后台启动。已接纳的任务可以自然完成或响应控制，已有调用可回复。服务不能利用已取得的工具目录发起新调用。释放资源、既有取消与确认、核对已有操作和报告终态仍能继续。需要额外业务请求才能收尾的实现应先保留原停用流程。
+- 暂停期间 SDK 拒绝新任务、普通方法和后台启动。已接纳的任务可以自然完成或响应控制，已有调用可回复。服务不能利用已取得的工具目录发起新调用。释放资源、既有取消与确认、核对已有操作和报告终态仍能继续。需要新请求的业务交互只能走[已接纳任务的跟进](#只跟进已经接纳的任务)。无法限制到原工作范围时应保留原停用流程。
 - 原生协议在原连接用 `runtime.drain` 请求暂停。以其请求编号作为持有凭据，`runtime.drained` 携带 `{"reservation":原请求编号}`，只对仍持有且工作已经收尾的连接返回 `true`。撤销帧的 `cancel` 对应原暂停请求。查询本身的请求号不能解除暂停。仅声明能力或原生进程只实现空闲检查均不足以启用此流程。
 - 宿主核对全部连接、在途请求和任务记录。30 秒后由用户选择继续等待、撤销或核对强制结束。强制结束不会自动停用或重启。等待状态由宿主会话持有，插件不得把它写作用户暂停偏好。更多场景见[停用等待与任务收尾](停用等待与任务收尾验收.md)。
 

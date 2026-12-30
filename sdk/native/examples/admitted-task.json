@@ -1,0 +1,36 @@
+{
+  "extensions": {
+    "local.rmt.workbench": {
+      "requires": {
+        "capabilities": ["tasks.admission.v1", "tasks.continuation.v1", "services.drain.v1"]
+      },
+      "runtimeService": {
+        "api": 1,
+        "provides": {"echo": 1},
+        "executable": "bin/echo.exe",
+        "taskSource": "example-echo",
+        "contract": {
+          "contractId": "echo",
+          "requires": ["echo.read"],
+          "drain": true,
+          "operations": {
+            "say": {"timeout": 30000},
+            "admitted": {
+              "task": {"opens": "check"},
+              "result": {
+                "type": "object",
+                "required": ["runId", "taskId"],
+                "properties": {"runId": {"type": "string"}, "taskId": {"type": "string"}}
+              }
+            },
+            "inspectTask": {
+              "task": {"continues": "check", "field": "taskId"},
+              "params": {"type": "object", "required": ["taskId"], "properties": {"taskId": {"type": "string"}}},
+              "result": {"type": "string"}
+            }
+          }
+        }
+      }
+    }
+  }
+}

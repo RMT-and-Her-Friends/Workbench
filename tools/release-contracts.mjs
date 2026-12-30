@@ -32,7 +32,7 @@ function shape(value){
   return out
 }
 function operation(rule){
-  const result=pick(rule,['approval','runAuthority','picker','timeout','receipt','cancel','effect','delegation'])
+  const result=pick(rule,['approval','runAuthority','picker','timeout','receipt','cancel','effect','delegation','task'])
   if(rule.optional)result.optional=true
   for(const field of ['params','result'])if(rule[field])result[field]=shape(rule[field])
   if(rule.write)result.write=true

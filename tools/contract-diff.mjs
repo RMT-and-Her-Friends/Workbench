@@ -118,7 +118,11 @@ function contractChanges(before,after,record){
           if(now[name].optional)add('major',label+' 不再保证注册')
           else add('minor',label+' 新增必需注册保证')
         }
-        const behavior=rule=>without(rule,checked?['params','result','optional']:['params','result'])
+        if(!same(old[name].task,now[name].task)){
+          if(!old[name].task&&now[name].task?.opens)add('minor',label+' 新增任务发起关联')
+          else add('major',label+' 的任务关联范围或跟进条件变化')
+        }
+        const behavior=rule=>without(rule,checked?['params','result','optional','task']:['params','result','task'])
         if(!same(behavior(old[name]),behavior(now[name])))add('review',label+' 的授权、派发或执行语义变化')
       }
     }

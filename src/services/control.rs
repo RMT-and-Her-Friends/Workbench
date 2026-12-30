@@ -37,7 +37,7 @@ impl Mailbox {
 #[derive(Clone, Debug)]
 pub(crate) enum TaskChannel {
     Process(Sender),
-    Service(Arc<Controls>),
+    Service(Arc<Controls>, Option<TaskOrigin>),
 }
 
 impl From<Sender> for TaskChannel {
@@ -52,14 +52,14 @@ impl TaskChannel {
     pub(crate) fn reply(&self, frame: Value) {
         let _ = match self {
             Self::Process(tx) => tx.try_send(frame),
-            Self::Service(c) => c.wake.try_send(frame),
+            Self::Service(c, _) => c.wake.try_send(frame),
         };
     }
 
     pub(crate) fn open(&self) -> bool {
         match self {
             Self::Process(_) => true,
-            Self::Service(c) => !c.closed.load(Ordering::Acquire),
+            Self::Service(c, _) => !c.closed.load(Ordering::Acquire),
         }
     }
     // Only the host ledger can publish an admission. The same lock binds
@@ -70,11 +70,15 @@ impl TaskChannel {
         name: &str,
         register: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
-        let Self::Service(c) = self else {
+        let Self::Service(c, _) = self else {
             return register();
         };
         let mut runs = c.runs.lock().unwrap();
-        if !self.open() || runs.reserved || runs.active.contains_key(id) {
+        if !self.open()
+            || runs.reserved
+            || runs.active.contains_key(id)
+            || self.origin().is_some_and(|o| !o.can_admit())
+        {
             return Err("任务登记入口已关闭、正在停用或编号重复。".into());
         }
         register()?;
@@ -83,8 +87,17 @@ impl TaskChannel {
         Ok(())
     }
 
+    pub(crate) fn origin(&self) -> Option<&TaskOrigin> {
+        match self {
+            Self::Service(_, origin) => origin.as_ref(),
+            Self::Process(_) => None,
+        }
+    }
     pub(crate) fn release(&self, id: &str) {
-        if let Self::Service(c) = self {
+        if let Self::Service(c, origin) = self {
+            if let Some(right) = origin {
+                right.revoke();
+            }
             c.runs.lock().unwrap().active.remove(id);
         }
     }
@@ -95,7 +108,7 @@ impl TaskChannel {
             Self::Process(tx) => tx
                 .try_send(json!({"control":action,"run":run}))
                 .map_err(|_| ()),
-            Self::Service(controls) => controls.task(run, action),
+            Self::Service(controls, _) => controls.task(run, action),
         }
     }
 }
@@ -268,7 +281,7 @@ mod tests {
     fn only_an_empty_ledger_can_close_new_admissions_until_commit_or_abort() {
         let (tx, _rx) = mpsc::sync_channel(1);
         let c = Arc::new(Controls::new(Mailbox::new(tx, mpsc::sync_channel(1).0)));
-        let channel = TaskChannel::Service(c.clone());
+        let channel = TaskChannel::Service(c.clone(), None);
         channel.admit("first", "test", || Ok(())).unwrap();
         assert!(c.reserve().is_none());
         let wait = c.begin_drain().unwrap();
@@ -306,7 +319,7 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(1);
         tx.try_send(json!({"id":3})).unwrap();
         let controls = Arc::new(Controls::new(Mailbox::new(tx, mpsc::sync_channel(1).0)));
-        let channel = TaskChannel::Service(controls.clone());
+        let channel = TaskChannel::Service(controls.clone(), None);
         controls.cancel(1);
         controls.cancel(2);
         channel

@@ -178,3 +178,37 @@ fn draining_while_busy_requires_an_explicit_negotiated_hook() {
     c["drain"] = json!("yes");
     assert!(validate(&c).is_err());
 }
+
+#[test]
+fn a_follow_up_requires_a_matching_origin_and_a_required_typed_task_key() {
+    let mut spec = json!({"contractId":"meters", "operations":{
+        "start":{"task":{"opens":"export"}},
+        "confirm":{"task":{"continues":"export","field":"job"},
+            "params":{"type":"object","required":["job"],"properties":{"job":{"type":"string"}}}}
+    }});
+    validate(&spec).unwrap();
+    let original = digest(&spec);
+    for change in [
+        json!({"continues":"another","field":"job"}),
+        json!({"continues":"export","field":"not_required"}),
+        json!({"opens":"export","continues":"export","field":"job"}),
+        json!({"continues":"export","field":"job","allowOthers":true}),
+        json!(null),
+    ] {
+        let mut bad = spec.clone();
+        bad["operations"]["confirm"]["task"] = change;
+        assert!(validate(&bad).is_err(), "{bad}");
+        assert_ne!(digest(&bad), original);
+    }
+    let mut bad = spec.clone();
+    bad["operations"]["confirm"]["params"]["properties"]["job"]["type"] = json!("integer");
+    assert!(validate(&bad).is_err());
+    bad["operations"]["confirm"]["params"]["properties"]["job"]["type"] = json!("string");
+    bad["operations"]["confirm"]["params"]["required"] = json!([]);
+    assert!(validate(&bad).is_err());
+    let mut bad = spec.clone();
+    bad["operations"]["start"]["task"] = json!({"opens":"export","field":"job"});
+    assert!(validate(&bad).is_err());
+    spec.as_object_mut().unwrap().remove("contractId");
+    assert!(validate(&spec).is_err());
+}

@@ -257,6 +257,13 @@ function startProcess({ home, port, args = [], executable=exe }) {
 function reviewDecision(run,{kind,text}){
   if(reviewPipe&&process.env.RMT_TEST_SUITE==='service-bindings'&&typeof text==='string'){
     text=text.replaceAll('\r\n','\n')
+    if(kind==='decision'&&text.includes('请求插件　meter-client-measure\n服务　measure.decide\n')&&
+      text.includes('服务插件　meter-pair · measure v1\n')&&text.includes('契约　sample.lab / measure')){
+      run.reviews.push({kind,text})
+      const deny=run.denyReview===kind
+      if(deny)delete run.denyReview
+      return !deny&&text.includes('范围　Record sample\n')
+    }
     if((kind==='recovery'||kind==='termination')&&text.includes('插件　meter-pair\n')){
       run.reviews.push({kind,text})
       const deny=run.denyReview===kind

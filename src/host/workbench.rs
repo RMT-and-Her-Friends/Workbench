@@ -64,9 +64,11 @@ pub(crate) fn serve(
     });
     let directory = extensions.directory.clone();
     let registry = extensions.tools.clone();
-    let _ = runtime
-        .gateway
-        .set(crate::services::Gateway::new(&directory, &registry));
+    let _ = runtime.gateway.set(crate::services::Gateway::new(
+        &directory,
+        &registry,
+        runtime.tasks.clone(),
+    ));
     let (log_tx, log_rx) = std::sync::mpsc::sync_channel::<Request>(8);
     // Keep archive validation, staging and rollback off the live task and approval loop.
     let (update_tx, update_rx) = std::sync::mpsc::sync_channel::<Request>(4);

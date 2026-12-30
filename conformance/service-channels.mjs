@@ -10,25 +10,42 @@ export async function installChannels(install){
   const channels=Object.fromEntries(abilities.map(([id])=>[id,{
     taskSource:'shared',permissions:id==='measure'?['journal.write']:['tools.catalog'],
     contract:{...reference(id),drain:true,requires:[id+'.read'],toolSets:{browse:'interactive'},
-      operations:{read:{},start:{write:true},block:{write:true}},events:{sample:{type:'string'}}}
+      operations:{read:{},start:{write:true,task:{opens:'sample'}},block:{write:true},
+        pending:{task:{continues:'sample',field:'job'},params:{type:'object',required:['job'],properties:{job:{type:'string'}}},
+          result:{type:'integer'}},
+        decide:{write:true,task:{continues:'sample',field:'job'},
+          approval:{kind:'action',field:'choice',target:'job',choices:{record:'Record sample'}},
+          params:{type:'object',required:['job','choice','revision'],properties:{
+            job:{type:'string'},choice:{type:'string'},revision:{type:'integer'}}},result:{type:'string'}}
+      },events:{sample:{type:'string'}}}
   }]))
   await install('pair',{
-    requires:{runtime:{node:'>=22'},capabilities:['services.bindings.v1','services.channels.v1','services.drain.v1']},
+    requires:{runtime:{node:'>=22'},capabilities:['services.bindings.v1','services.channels.v1','services.drain.v1','tasks.admission.v1','tasks.continuation.v1']},
     runtimeService:{api:1,script:'server.mjs',provides:Object.fromEntries(abilities),channels}
   },`import {serveChannels} from './service.mjs'
     function implement(version){
       return {version,activate(ctx){
-        let serial=0
+        let serial=0,revision=0,accepted=0
         ctx.on('drain',()=>true)
         ctx.register('read',()=>{
           const value=ctx.id+'-'+(++serial)
           ctx.emit('sample',value)
           return value
         })
-        ctx.register('start',async(_,{signal})=>{
-          const task=await ctx.tasks.admit({id:'local',name:'Sample '+ctx.id,stop(){}},{signal})
+        ctx.register('start',async(_,{admitTask})=>{
+          const task=await admitTask({id:'local',name:'Sample '+ctx.id,stop(){}})
+          revision++
           task.update({state:'running'})
           return task.taskId
+        })
+        ctx.register('pending',({job},{task})=>{
+          if(task.taskId!==job)throw Error('wrong job')
+          return revision
+        })
+        ctx.register('decide',({job,choice,revision:seen},{task})=>{
+          if(task.taskId!==job||choice!=='record'||revision!==seen||accepted===seen)throw Error('stale decision')
+          accepted=seen
+          return 'recorded-'+seen
         })
         ctx.register('block',()=>Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,45000))
       }}
@@ -37,7 +54,7 @@ export async function installChannels(install){
   for(const [id,v] of abilities){
     await install('client-'+id,{
       requires:{capabilities:['services.bindings.v1']},
-      frontend:{api:1,permissions:['tools.catalog'],views:['titlebar'],requiresServices:{[id]:v},
+      frontend:{api:1,permissions:['tools.catalog','storage'],views:['titlebar'],requiresServices:{[id]:v},
         serviceContracts:{[id]:reference(id)},servicePermissions:{[id]:[id+'.read']}}
     },`export async function activate(ctx){
         const name='${id}',offered=await ctx.services.discover(name,${v})
@@ -48,12 +65,25 @@ export async function installChannels(install){
         await offered.on('sample',v=>{button.title=v})
         button.onclick=async()=>{
           const method=operations.shift()||'read'
-          try{button.textContent=await offered.call(method,{},{timeout:method==='block'?800:7000})}
+          try{
+            const value=await offered.call(method,{},{timeout:method==='block'?800:7000})
+            if(method==='start')await ctx.storage.set('sample',value)
+            button.textContent=value
+          }
           catch(e){button.textContent=e.code||e.message}
           button.dataset.state=operations[0]||'read'
         }
         button.dataset.state='read'
-        ctx.views.mount('titlebar',button)
+        const answer=ctx.views.h('button','','decide')
+        answer.dataset.role='answer-'+name
+        answer.onclick=async()=>{
+          try{
+            const job=await ctx.storage.get('sample')
+            const revision=await offered.call('pending',{job})
+            answer.textContent=await offered.call('decide',{job,revision,choice:'record'})
+          }catch(e){answer.textContent=e.code||e.message}
+        }
+        ctx.views.mount('titlebar',ctx.views.h('div','',button,answer))
       }`)
   }
 }
@@ -214,6 +244,20 @@ export async function checkChannels({app,ui,rpc,toggle,role,el,click,wait,idle})
   const first=await open(true)
   await click(role('updates-close'))
   await reload()
+  const answer=role('answer-measure')
+  const decisions=()=>app.reviews.filter(r=>r.kind==='decision')
+  const count=decisions().length
+  app.denyNextReview('decision')
+  await click(answer)
+  await until(()=>ui(el(answer)+'.textContent'),v=>v!=='decide','denied follow-up')
+  assert.equal(decisions().length,count+1)
+  assert.ok(decisions().at(-1).text.includes(tasks.get('measure')))
+  await click(answer)
+  await wait(el(answer)+'.textContent==="recorded-1"')
+  assert.equal(decisions().length,count+2)
+  await click(answer)
+  await wait(el(answer)+'.textContent==="service"')
+  assert.equal(decisions().length,count+3)
   assert.equal(await open(false),first)
   const jobs=(await rpc('tasks.snapshot')).active
   for(const taskId of tasks.values()){
@@ -226,6 +270,10 @@ export async function checkChannels({app,ui,rpc,toggle,role,el,click,wait,idle})
   await wait(idle+'&&'+el(pair+role('updates-disable'))+'?.getClientRects().length')
   assert.ok((await status()).every(s=>!s.drain&&s.canDrain&&next.some(t=>t.health.instance===s.health.instance)))
   await click(role('updates-close'))
+  await click(answer)
+  await wait(el(answer)+'.textContent==="notDispatched"')
+  assert.equal(decisions().length,count+3)
+  console.log('PASS original workspace reload, denied then confirmed continuation, stale decision refused and terminal task no longer prompts')
   console.log('PASS service pause survives close and reload, allows both stops, cancel preserves the exact connection')
   await startBoth()
   const second=await open(true)

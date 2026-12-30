@@ -239,6 +239,37 @@ mod tests {
     }
 
     #[test]
+    fn linked_tasks_require_the_source_on_their_own_channel_and_both_host_capabilities() {
+        let mut spec = runtime();
+        spec["channels"]["one"]["contract"]["operations"]["read"]["task"] =
+            json!({"opens":"entry"});
+        let required = [
+            "services.bindings.v1",
+            CAPABILITY,
+            "tasks.continuation.v1",
+            "tasks.admission.v1",
+        ];
+        let check = |runtime: &Value, list: &[&str]| {
+            super::super::package(
+                &json!({"runtimeService":runtime,"requires":{"capabilities":list}}),
+            )
+        };
+        check(&spec, &required).unwrap();
+        for missing in ["tasks.admission.v1", "tasks.continuation.v1"] {
+            let partial = required
+                .into_iter()
+                .filter(|id| *id != missing)
+                .collect::<Vec<_>>();
+            assert!(check(&spec, &partial).is_err());
+        }
+        spec["channels"]["one"]
+            .as_object_mut()
+            .unwrap()
+            .remove("taskSource");
+        assert!(check(&spec, &required).is_err());
+    }
+
+    #[test]
     fn shared_capabilities_cannot_merge_launch_authority_or_borrow_sibling_inputs() {
         let spec = runtime();
         assert!(validate(&spec).is_ok());

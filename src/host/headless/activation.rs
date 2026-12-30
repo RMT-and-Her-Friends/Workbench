@@ -52,7 +52,8 @@ fn queued_calls_cannot_follow_either_plugin_into_a_new_activation() {
         writeFileSync("../../started","yes")
         await serve("echo",1,ctx=>ctx.register("say",()=>true))"#,
         |hub, mut req, rx, ext, home| {
-            let gateway = services::Gateway::new(&ext.directory, &ext.tools);
+            let gateway =
+                services::Gateway::new(&ext.directory, &ext.tools, tasks::Registry::default());
             let mut replacement = req.clone();
             replacement.params["expectedProvider"] = json!("different");
             assert!(

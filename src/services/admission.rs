@@ -8,15 +8,21 @@ use std::sync::Weak;
 pub(crate) struct Gateway {
     directory: Weak<Directory>,
     tools: Weak<Registry>,
+    tasks: Box<dyn TaskReader>,
 }
 
 const CHANGED: &str = "服务或调用方已发生变化，请重新发现。";
 
 impl Gateway {
-    pub(crate) fn new(directory: &Arc<Directory>, tools: &Arc<Registry>) -> Self {
+    pub(crate) fn new(
+        directory: &Arc<Directory>,
+        tools: &Arc<Registry>,
+        tasks: impl TaskReader + 'static,
+    ) -> Self {
         Self {
             directory: Arc::downgrade(directory),
             tools: Arc::downgrade(tools),
+            tasks: Box::new(tasks),
         }
     }
 
@@ -37,7 +43,8 @@ impl Gateway {
         req.params["providerActivation"] = json!(provider.activation.id());
         req.params["providerName"] = json!(provider.activation.name);
         req.params["admittedAt"] = json!(admitted);
-        let mut admission = Admission::capture(&catalog, &provider, req)?;
+        let mut admission =
+            Admission::capture(&catalog, &provider, req, Some(self.tasks.as_ref()))?;
         if crate::plugins::service::delegation::enabled(&provider.contract) {
             admission.reviewed = Some(delegation::Offer::prepare(
                 &catalog,
@@ -85,7 +92,9 @@ pub(crate) struct Admission {
 pub(super) struct Binding {
     pub caller: Activation,
     provider: Activation,
-    generation: crate::plugins::AdmissionWindow,
+    pub(super) generation: crate::plugins::AdmissionWindow,
+    pub(super) continuation: Option<Box<Continuation>>,
+    operation: String,
     service: String,
     version: u64,
 }
@@ -94,6 +103,11 @@ impl Binding {
     pub fn current(&self, catalog: &Publication, provider: &Provider, req: &Request) -> bool {
         provider.activation == self.provider
             && self.provider.accept(&self.generation, || {})
+            && req.params["operation"] == self.operation
+            && self
+                .continuation
+                .as_ref()
+                .is_none_or(|scope| scope.current(provider, &self.caller, req))
             && provider.id == self.service
             && provider.version == self.version
             && req.params["caller"] == self.caller.name
@@ -104,7 +118,12 @@ impl Binding {
 }
 
 impl Admission {
-    fn capture(catalog: &Publication, provider: &Provider, req: &Request) -> Result<Self, String> {
+    fn capture(
+        catalog: &Publication,
+        provider: &Provider,
+        req: &Request,
+        tasks: Option<&dyn TaskReader>,
+    ) -> Result<Self, String> {
         let p = &req.params;
         if p.get("expectedProvider")
             .is_some_and(|s| s != &provider.activation.stamp)
@@ -125,13 +144,21 @@ impl Admission {
             return Err("服务已变化，请重新发现。".into());
         }
         let caller = catalog.caller(p).ok_or("调用方已停用或发生变化。")?.clone();
+        let continuation = Continuation::capture(tasks, catalog, provider, &caller, req)?;
+        let generation = if continuation.is_some() {
+            provider.activation.continuation_window()
+        } else {
+            provider.activation.admission()?
+        };
         Ok(Self {
             cancel: Default::default(),
             reviewed: None,
             binding: Binding {
                 caller,
                 provider: provider.activation.clone(),
-                generation: provider.activation.admission()?,
+                generation,
+                continuation,
+                operation: p["operation"].as_str().ok_or(CHANGED)?.to_string(),
                 service: provider.id.clone(),
                 version: provider.version,
             },
@@ -147,6 +174,8 @@ impl Admission {
             binding: Binding {
                 caller: Activation::sample("client", "caller"),
                 generation: provider.admission().unwrap(),
+                operation: "read".into(),
+                continuation: None,
                 provider,
                 service: "test".into(),
                 version: 1,
@@ -162,7 +191,7 @@ impl Hub {
         let provider = catalog
             .service_for(&req.params, req.params["service"].as_str().unwrap())
             .unwrap();
-        Admission::capture(&catalog, &provider, req).unwrap()
+        Admission::capture(&catalog, &provider, req, None).unwrap()
     }
     pub(crate) fn call(&mut self, req: &Request) {
         self.route(req, self.capture(req));

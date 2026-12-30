@@ -39,16 +39,16 @@ async function install(from,name,files=[],taskMode=false){
   for(const file of files)await copyFile(path.join(root,'sdk',file),path.join(dir,file))
   if(taskMode){
     const file=path.join(dir,'plugin.json'),spec=JSON.parse(await readFile(file,'utf8'))
-    const runtime=spec.extensions['local.rmt.workbench'].runtimeService
-    spec.extensions['local.rmt.workbench'].requires.capabilities=['tasks.admission.v1']
-    runtime.taskSource='example-echo'
     if(taskMode==='rust'){
-      delete spec.extensions['local.rmt.workbench'].requires.runtime
-      delete runtime.script
-      runtime.executable='bin/echo.exe'
-      await mkdir(path.join(dir,'bin'),{recursive:true})
-      await copyFile(path.join(process.env.CARGO_TARGET_DIR,'debug','examples','admitted_task.exe'),path.join(dir,runtime.executable))
+      const linked=JSON.parse(await readFile(path.join(root,'sdk/native/examples/admitted-task.json'),'utf8'))
+      spec.extensions=linked.extensions
+      const {executable}=spec.extensions['local.rmt.workbench'].runtimeService
+      await mkdir(path.dirname(path.join(dir,executable)),{recursive:true})
+      await copyFile(path.join(process.env.CARGO_TARGET_DIR,'debug','examples','admitted_task.exe'),path.join(dir,executable))
     }else{
+      const {runtimeService:runtime,requires}=spec.extensions['local.rmt.workbench']
+      requires.capabilities=['tasks.admission.v1']
+      runtime.taskSource='example-echo'
       runtime.permissions=['journal.write','tools.catalog']
       const entry=path.join(dir,'server.mjs')
       await writeFile(entry,(await readFile(entry,'utf8')).replace("ctx.register('say'",`
@@ -202,8 +202,27 @@ try{
         assert.equal(await call('tasks.lookup',{source:row.source,id:'1'}),null)
         assert.equal((await call('tasks.lookup',{source:row.source,taskId:previous.id})).state,'stopped')
       }
+      let release
+      const inspect=id=>call('services.call',{...args,operation:'inspectTask',params:{taskId:id}})
+      if(kind==='Rust'){
+        const service=(await call('services.list')).find(p=>p.name==='echo')
+        assert.equal(service.registration,'verified')
+        assert.equal(service.canDrain,true)
+        const base={name:service.plugin,stamp:revision,instance:service.health.instance,service:'echo',activationId:service.activationId}
+        const wait=await call('services.drain',{...base,action:'begin'})
+        assert.ok(wait.waitId,JSON.stringify(wait))
+        assert.ok((await call('services.call',args)).failure)
+        assert.ok((await inspect(previous.id)).failure)
+        assert.equal(await inspect(row.id),'1')
+        release=()=>call('services.drain',{...base,action:'cancel',waitId:wait.waitId})
+      }
       assert.equal((await call('tasks.control',{...row,action:'stop'})).dispatched,true)
       await checkTasks(`recent.some(t=>t.id===${key}&&t.state==="stopped")`)
+      if(release){
+        assert.ok((await inspect(row.id)).failure)
+        assert.equal((await release()).phase,'cancelled')
+        assert.equal(await call('services.call',args),'test')
+      }
       previous=row
     }
     console.log('PASS',kind,'service admission survives local ID reuse and rejects a delayed stop for the old task')

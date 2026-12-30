@@ -80,6 +80,7 @@ pub struct Task {
     id: String,
     stop: Arc<AtomicBool>,
     finished: bool,
+    linked: bool,
 }
 
 impl Task {
@@ -88,6 +89,16 @@ impl Task {
     }
     pub fn task_id(&self) -> &str {
         &self.id
+    }
+    /// Only the host envelope can identify this admission. Callers must
+    /// still validate business state and any user decision in the payload.
+    pub fn matches_continuation(&self, frame: &Value) -> bool {
+        let link = &frame["continuation"];
+        self.linked
+            && !self.finished
+            && !self.id.is_empty()
+            && link["admission"] == self.request
+            && link["taskId"] == self.id
     }
     pub fn stop_requested(&self) -> bool {
         self.stop.load(Ordering::Acquire) || CLOSED.load(Ordering::Acquire)
@@ -136,6 +147,39 @@ impl ServiceContext {
         cancel: &AtomicBool,
         timeout: Duration,
     ) -> Result<Task, String> {
+        self.register_task(run, name, cancel, timeout, None)
+    }
+
+    /// Attach this job to the current originating service request. Never
+    /// fall back to an unowned registration when the feature is unavailable.
+    pub fn admit_task_for(
+        &self,
+        frame: &Value,
+        run: &str,
+        name: &str,
+        cancel: &AtomicBool,
+        timeout: Duration,
+    ) -> Result<Task, String> {
+        let call = frame["id"]
+            .as_u64()
+            .filter(|id| {
+                *id != 0
+                    && self.task_continuation == Some(1)
+                    && frame["taskOrigin"] == true
+                    && frame.get("continuation").is_none()
+            })
+            .ok_or("需要 tasks.continuation.v1 和有效的原始服务调用。")?;
+        self.register_task(run, name, cancel, timeout, Some(call))
+    }
+
+    fn register_task(
+        &self,
+        run: &str,
+        name: &str,
+        cancel: &AtomicBool,
+        timeout: Duration,
+        from_call: Option<u64>,
+    ) -> Result<Task, String> {
         if self.task_source.is_none()
             || self.task_identity != Some(1)
             || self.task_admission != Some(1)
@@ -178,10 +222,14 @@ impl ServiceContext {
                 id: String::new(),
                 stop,
                 finished: false,
+                linked: from_call.is_some(),
             };
-            if !task.send(json!({"start":true,"state":"queued","canStop":true,
-                "name":name.chars().take(512).collect::<String>(),"kind":"服务任务"}))
-            {
+            let mut record = json!({"start":true,"state":"queued","canStop":true,
+                "name":name.chars().take(512).collect::<String>(),"kind":"服务任务"});
+            if let Some(call) = from_call {
+                record["fromCall"] = json!(call)
+            }
+            if !task.send(record) {
                 return Err(UNCONFIRMED.into());
             }
             task

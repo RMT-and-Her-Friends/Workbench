@@ -10,6 +10,8 @@ use std::sync::mpsc::{Receiver, SyncSender};
 
 pub(super) struct Page {
     pub delegation: Option<Box<delegation::Lease>>,
+    pub continuation: Option<Box<Continuation>>,
+    pub generation: crate::plugins::AdmissionWindow,
     pub cancel: Arc<Cancellation>,
     pub epoch: String,
     pub id: u64,
@@ -23,7 +25,7 @@ pub(super) struct Page {
 pub(super) enum Destination {
     Page(Page),
     Internal(mpsc::Sender<Value>),
-    Background(Arc<startup::Attempt>),
+    Background(Arc<startup::Attempt>, crate::plugins::AdmissionWindow),
 }
 impl Destination {
     fn complete(self, output: &Output, mut message: Value) {
@@ -44,7 +46,7 @@ impl Destination {
             Self::Internal(tx) => {
                 let _ = tx.send(message);
             }
-            Self::Background(attempt) => {
+            Self::Background(attempt, _) => {
                 attempt.complete(&message);
                 if let Some(error) = message.get("error") {
                     crate::journal::record(
@@ -82,7 +84,6 @@ fn service_reply(mut message: Value) -> Option<Value> {
 
 struct Flight {
     dest: Destination,
-    generation: Option<crate::plugins::AdmissionWindow>,
     until: Instant,
     sent: bool,
 }
@@ -90,7 +91,7 @@ impl Flight {
     fn dispatch(&mut self, activation: &Activation) -> bool {
         let mut commit = || {
             match &self.dest {
-                Destination::Background(attempt) => attempt.dispatched(),
+                Destination::Background(attempt, _) => attempt.dispatched(),
                 Destination::Page(Page {
                     initialize: Some(attempt),
                     ..
@@ -99,14 +100,21 @@ impl Flight {
             }
             self.sent = true;
         };
-        match &self.generation {
-            Some(window) => activation.accept(window, commit),
-            None => {
+        let allowed = || match &self.dest {
+            Destination::Page(page) => activation.accept(&page.generation, commit),
+            Destination::Background(_, window) => activation.accept(window, commit),
+            Destination::Internal(_) => {
                 // Lifecycle and health probes stay on the original connection.
                 commit();
                 true
             }
+        };
+        if let Destination::Page(page) = &self.dest
+            && let Some(scope) = &page.continuation
+        {
+            return scope.dispatch(allowed);
         }
+        allowed()
     }
 
     fn uncertain(&self, monitor: &health::Monitor) {
@@ -217,10 +225,35 @@ impl Connection {
         self.controls.close();
         self.wake()
     }
+    fn origin(&self, data: &Value) -> Option<TaskOrigin> {
+        if data["start"] != true || data["activity"] == true {
+            return None;
+        }
+        let call = data.get("fromCall")?.as_u64()?;
+        let admission = data["id"].as_u64()?;
+        let pending = self.pending.lock().unwrap();
+        let flight = pending.get(&call)?;
+        let Destination::Page(ref page) = flight.dest else {
+            return None;
+        };
+        if !flight.sent || flight.cancelled() || flight.until <= Instant::now() {
+            return None;
+        }
+        TaskOrigin::opened(
+            &self.provider,
+            &self.monitor,
+            page,
+            call,
+            admission,
+            &self.directory,
+            flight.until,
+        )
+    }
     fn report(&self, data: Option<Value>) {
+        let origin = data.as_ref().and_then(|v| self.origin(v));
         self.output.task(Report {
             instance: self.monitor.instance.clone(),
-            channel: TaskChannel::Service(self.controls.clone()),
+            channel: TaskChannel::Service(self.controls.clone(), origin),
             data,
         });
     }
@@ -278,7 +311,7 @@ impl Connection {
                 if !flight.cancelled() {
                     self.monitor.timeout(match flight.dest {
                         Destination::Internal(_) => "control",
-                        Destination::Background(_) => "initialization",
+                        Destination::Background(..) => "initialization",
                         Destination::Page(_) => "response",
                     });
                 }
@@ -678,18 +711,29 @@ impl Worker {
         {
             msg["delegation"] = json!(lease.token);
         }
+        if let Destination::Page(page) = &dest {
+            if let Some(scope) = &page.continuation {
+                if !scope.original(self) {
+                    return Err("原任务所在的服务连接已关闭。".into());
+                }
+                msg["continuation"] = scope.frame();
+            } else if matches!(
+                rmt_service_contract::task_role(
+                    &c.provider.contract["operations"][&page.operation]
+                ),
+                Some(rmt_service_contract::TaskRole::Opens(_))
+            ) {
+                msg["taskOrigin"] = json!(true);
+            }
+        }
         let mut pending = c.pending.lock().unwrap();
         if !self.live() || pending.len() >= 256 {
             return Err("服务繁忙或已断开".into());
         }
-        let generation = (!matches!(dest, Destination::Internal(_)))
-            .then(|| c.provider.activation.admission())
-            .transpose()?;
         pending.insert(
             id,
             Flight {
                 dest,
-                generation,
                 until,
                 sent: false,
             },
@@ -865,9 +909,10 @@ mod tests {
     }
     fn page_flight(provider: &Activation, write: bool, sent: bool) -> Flight {
         Flight {
-            generation: Some(provider.admission().unwrap()),
             dest: Destination::Page(Page {
                 delegation: None,
+                continuation: None,
+                generation: provider.admission().unwrap(),
                 cancel: Default::default(),
                 epoch: "test".into(),
                 id: 1,

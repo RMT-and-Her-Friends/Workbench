@@ -109,3 +109,9 @@ impl Registry {
         .is_ok_and(|result| result["dispatched"] == true)
     }
 }
+
+impl crate::services::TaskReader for Registry {
+    fn task_origin(&self, id: &str) -> Option<crate::services::TaskOrigin> {
+        self.state.lock().unwrap().tasks.admissions.origin(id)
+    }
+}

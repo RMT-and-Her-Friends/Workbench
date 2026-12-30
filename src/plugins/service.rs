@@ -14,12 +14,26 @@ pub(super) fn package(settings: &Value) -> Result<(), String> {
     delegation::package(settings)?;
     selection::package(settings)?;
     let runtime = &settings["runtimeService"];
-    if Declaration::all(runtime).any(|entry| entry.contract()["drain"] == true)
-        && !settings["requires"]["capabilities"]
+    let requires = |cap: &str| {
+        settings["requires"]["capabilities"]
             .as_array()
-            .is_some_and(|list| list.iter().any(|v| v == "services.drain.v1"))
-    {
-        return Err("停用等待须声明 services.drain.v1。".into());
+            .is_some_and(|list| list.iter().any(|v| v == cap))
+    };
+    for entry in Declaration::all(runtime) {
+        if entry.contract()["drain"] == true && !requires("services.drain.v1") {
+            return Err("停用等待须声明 services.drain.v1。".into());
+        }
+        if entry.contract()["operations"]
+            .as_object()
+            .is_some_and(|ops| ops.values().any(|rule| rule.get("task").is_some()))
+            && (!entry.policy["taskSource"].is_string()
+                || !requires("tasks.admission.v1")
+                || !requires("tasks.continuation.v1"))
+        {
+            return Err(
+                "任务关联须声明 taskSource、tasks.admission.v1 和 tasks.continuation.v1。".into(),
+            );
+        }
     }
     Ok(())
 }

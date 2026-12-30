@@ -68,6 +68,14 @@ impl Service {
             book.highest = book.highest.max(n);
             fresh
         };
+        let from_call = if let Some(call) = patch.get("fromCall") {
+            if query {
+                return None;
+            }
+            Some(call.as_u64()?)
+        } else {
+            None
+        };
         let source = patch["source"].as_str()?.to_owned();
         let run = patch["runId"].as_str()?.to_owned();
         let task = if query {
@@ -92,7 +100,9 @@ impl Service {
         let matches = |expected: &Registration| {
             expected.source == source
                 && expected.run == run
-                && task.as_ref().is_none_or(|t| t.registration() == *expected)
+                && task
+                    .as_ref()
+                    .is_none_or(|t| t.registration(from_call) == *expected)
         };
         if let Some(live) = self.admissions.live.get(&key) {
             if !matches(&live.registration) {
@@ -118,7 +128,7 @@ impl Service {
         let Some(task) = task else {
             return Some(AdmissionState::Unknown);
         };
-        if !fresh {
+        if !fresh || from_call != channel.origin().map(|o| o.call()) {
             return None;
         }
         let id = self

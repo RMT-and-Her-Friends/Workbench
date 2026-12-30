@@ -1,6 +1,7 @@
 //! No private callbacks in the provider. Use real stdio, public SDK task
 //! admission and the same dispatch/commit paths as the desktop driver.
 use super::*;
+mod continuation;
 use std::time::Instant;
 
 fn action(site: &Value, action: &str, wait: Option<&Value>) -> Request {

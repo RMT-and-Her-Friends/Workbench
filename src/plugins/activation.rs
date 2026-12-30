@@ -15,7 +15,13 @@ pub(crate) struct Activation {
 struct Life {
     id: String,
     // Pausing discards the prior generation. Reopening creates a fresh one.
-    intake: Mutex<Option<Arc<()>>>,
+    intake: Mutex<Intake>,
+}
+
+#[derive(Debug, Default)]
+struct Intake {
+    period: Arc<()>,
+    paused: bool,
 }
 
 impl PartialEq for Activation {
@@ -32,7 +38,7 @@ pub(crate) struct Pause(Arc<Life>);
 
 impl Drop for Pause {
     fn drop(&mut self) {
-        *self.0.intake.lock().unwrap() = Some(Arc::new(()));
+        *self.0.intake.lock().unwrap() = Intake::default();
     }
 }
 
@@ -43,7 +49,7 @@ impl Activation {
             stamp: stamp.into(),
             life: Arc::new(Life {
                 id: rmt_workbench::storage::unique(),
-                intake: Mutex::new(Some(Arc::new(()))),
+                intake: Mutex::default(),
             }),
         }
     }
@@ -57,17 +63,28 @@ impl Activation {
     }
 
     pub fn admission(&self) -> Result<AdmissionWindow, String> {
-        self.life
-            .intake
-            .lock()
-            .unwrap()
-            .clone()
-            .map(AdmissionWindow)
-            .ok_or_else(|| "服务正在等待停用，不再接收新工作。".into())
+        let current = self.life.intake.lock().unwrap();
+        if current.paused {
+            return Err("服务正在等待停用，不再接收新工作。".into());
+        }
+        Ok(AdmissionWindow(current.period.clone()))
+    }
+
+    // This snapshot grants no admission. A continuation must also hold
+    // the capability of the exact live task through dispatch.
+    pub fn continuation_window(&self) -> AdmissionWindow {
+        AdmissionWindow(self.life.intake.lock().unwrap().period.clone())
     }
 
     pub fn pause_admission(&self) -> Option<Pause> {
-        self.life.intake.lock().unwrap().take()?;
+        let mut current = self.life.intake.lock().unwrap();
+        if current.paused {
+            return None;
+        }
+        *current = Intake {
+            period: Arc::new(()),
+            paused: true,
+        };
         Some(Pause(self.life.clone()))
     }
 
@@ -75,7 +92,7 @@ impl Activation {
     // or call plugin code while making this decision.
     pub fn accept(&self, window: &AdmissionWindow, commit: impl FnOnce()) -> bool {
         let state = self.life.intake.lock().unwrap();
-        if state.as_ref().is_some_and(|v| Arc::ptr_eq(v, &window.0)) {
+        if Arc::ptr_eq(&state.period, &window.0) {
             commit();
             true
         } else {

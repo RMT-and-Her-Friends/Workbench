@@ -5,8 +5,11 @@ mod broker;
 mod control;
 pub(crate) mod delegation;
 pub(crate) use admission::{Admission, Gateway};
+mod continuation;
 mod discovery;
 mod drain;
+use continuation::Continuation;
+pub(crate) use continuation::{TaskOrigin, TaskReader};
 mod health;
 mod recovery;
 pub(crate) use control::TaskChannel;
@@ -132,6 +135,12 @@ impl Provider {
             hello["taskSource"] = json!(source);
             hello["taskIdentity"] = json!(1);
             hello["taskAdmission"] = json!(1);
+            if self.contract["operations"]
+                .as_object()
+                .is_some_and(|ops| ops.values().any(|r| r.get("task").is_some()))
+            {
+                hello["taskContinuation"] = json!(1);
+            }
         }
         if self.permissions.contains("data.root") {
             hello["root"] = json!(root);
@@ -195,6 +204,15 @@ fn deadline(req: &Request, spec: &Value) -> Result<Instant, String> {
         .or_else(|| spec["timeout"].as_u64())
         .unwrap_or(30_000)
         .clamp(100, 1_800_000);
+    // An existing task does not grant an unbounded new service call.
+    let timeout = if matches!(
+        rmt_service_contract::task_role(spec),
+        Some(rmt_service_contract::TaskRole::Continues { .. })
+    ) {
+        timeout.min(30_000)
+    } else {
+        timeout
+    };
     let start = req.params["admittedAt"]
         .as_u64()
         .ok_or("请求缺少接收时间")?;
@@ -488,7 +506,7 @@ impl Hub {
                     method,
                     Value::Null,
                     None,
-                    Destination::Background(attempt),
+                    Destination::Background(attempt, worker.provider().activation.admission()?),
                     now + Duration::from_secs(30),
                 )
             });
@@ -752,7 +770,19 @@ impl Hub {
         if provider.version != version {
             return Err(format!("服务 {name} 版本不匹配"));
         }
-        if self.busy(&provider.activation.name) {
+        let continuing = admission.binding.continuation.as_ref();
+        if let Some(scope) = continuing
+            && !self.workers.get(&slot).is_some_and(|w| scope.original(w))
+        {
+            return Err("原任务所在的服务连接已关闭。".into());
+        }
+        if self.busy(&provider.activation.name)
+            && !(continuing.is_some()
+                && self
+                    .drains
+                    .get(&provider.activation.name)
+                    .is_some_and(drain::Wait::allows_continuation))
+        {
             return Err("服务正在停用".into());
         }
         if req.params["providerStamp"] != provider.activation.stamp
@@ -836,6 +866,8 @@ impl Hub {
             })
             .map(|b| b.attempt.clone());
         let page = Page {
+            generation: binding.generation,
+            continuation: binding.continuation,
             delegation,
             cancel,
             epoch: req.epoch.clone(),
@@ -850,7 +882,14 @@ impl Hub {
             caller: binding.caller,
             initialize,
         };
-        self.worker(provider)?.issue(
+        let worker = if page.continuation.is_some() {
+            self.workers
+                .get_mut(&slot)
+                .ok_or("原任务所在的服务连接已关闭。")?
+        } else {
+            self.worker(provider)?
+        };
+        worker.issue(
             &format!("{name}.{action}"),
             params.clone(),
             owner,

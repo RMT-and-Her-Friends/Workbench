@@ -3,17 +3,36 @@
 import assert from 'node:assert/strict'
 import {spawn} from 'node:child_process'
 import {once} from 'node:events'
+import {mkdtemp,readFile,writeFile,rm} from 'node:fs/promises'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
 import {createInterface} from 'node:readline'
 import test from 'node:test'
 
 const sdk=new URL('../sdk/service.mjs',import.meta.url).href
-function transport(t,code,cwd){
+async function serviceHome(t,prefix){
+  const dir=await mkdtemp(join(tmpdir(),prefix)),children=[]
+  // On Windows a child's working directory stays locked until exit. Use
+  // one cleanup so a failed assertion cannot skip the child shutdown.
+  t.after(async()=>{
+    await Promise.all(children.map(stop=>stop()))
+    await rm(dir,{recursive:true,force:true,maxRetries:5})
+  })
+  return {dir,children}
+}
+function transport(t,code,home){
+  const cwd=home?.dir
   const child=spawn(process.execPath,['--input-type=module','--eval',code],{windowsHide:true,cwd})
   const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]()
   const exit=once(child,'close')
   let stderr=''
   child.stderr.setEncoding('utf8').on('data',s=>stderr+=s)
-  t.after(()=>{if(child.exitCode===null)child.kill()})
+  async function stop(){
+    if(child.exitCode===null&&child.signalCode===null)child.kill()
+    await exit
+  }
+  if(home)home.children.push(stop)
+  else t.after(stop)
   const send=message=>child.stdin.write(JSON.stringify(message)+'\n')
   const request=(id,operation,params={},owner=null)=>send({id,method:'sample.'+operation,params,owner})
   async function next(){
@@ -522,11 +541,7 @@ test('a pending quiesce blocks new task admissions even from a background hook',
 })
 
 test('shared transport keeps registration, failure, cancellation and shutdown local to each channel',{timeout:8000},async t=>{
-  const {mkdtemp,writeFile,rm}=await import('node:fs/promises')
-  const {tmpdir}=await import('node:os')
-  const {join}=await import('node:path')
-  const dir=await mkdtemp(join(tmpdir(),'workbench-service-channels-'))
-  t.after(()=>rm(dir,{recursive:true,force:true,maxRetries:5}))
+  const home=await serviceHome(t,'workbench-service-channels-'),{dir}=home
   const names=['one','two','broken']
   const channels=Object.fromEntries(names.map(id=>[id,{contract:{
     publisher:'example',contractId:id,requires:['read'],operations:{show:{},wait:{}}
@@ -542,7 +557,7 @@ test('shared transport keeps registration, failure, cancellation and shutdown lo
     await serveChannels({
       one:{version:1,activate},two:{version:2,activate},
       broken:{version:1,activate(){throw Error('private startup data')}}
-    })`,dir)
+    })`,home)
   send({api:1,channels:Object.fromEntries(names.map(service=>[service,
     {api:1,registration:1,service,version:service==='two'?2:1}]))})
   const frames=new Map()
@@ -579,11 +594,7 @@ function serviceExample(source){
 }
 
 test('the documented two-service manifest can grant both channels or just one',{timeout:8000},async t=>{
-  const {mkdtemp,readFile,writeFile,rm}=await import('node:fs/promises')
-  const {tmpdir}=await import('node:os')
-  const {join}=await import('node:path')
-  const dir=await mkdtemp(join(tmpdir(),'workbench-sdk-example-'))
-  t.after(()=>rm(dir,{recursive:true,force:true,maxRetries:5}))
+  const home=await serviceHome(t,'workbench-sdk-example-'),{dir}=home
   const doc=await readFile(new URL('../docs/服务插件SDK.md',import.meta.url),'utf8')
   const {raw,code}=serviceExample(doc)
   for(const newline of ['\n','\r\n']){
@@ -594,7 +605,7 @@ test('the documented two-service manifest can grant both channels or just one',{
   assert.deepEqual(plugin.requires.capabilities,['services.bindings.v1','services.channels.v1'])
   const {provides}=plugin.runtimeService
   for(const allowed of [['export','measure'],['measure']]){
-    const {send,next,close}=transport(t,code,dir)
+    const {send,next,close}=transport(t,code,home)
     send({api:1,channels:Object.fromEntries(allowed.map(service=>[service,
       {api:1,registration:1,service,version:provides[service]}]))})
     const opened=new Set()
@@ -686,7 +697,6 @@ test('cancelled drain callbacks cannot release a newer hold or acknowledge it ea
 })
 
 test('the documented scheduler holds autonomous ticks without clearing the user pause',{timeout:12000},async t=>{
-  const {readFile}=await import('node:fs/promises')
   const doc=(await readFile(new URL('../docs/服务插件SDK.md',import.meta.url),'utf8')).replaceAll('\r\n','\n')
   const section=doc.split('### 等待任务收尾后停用\n')[1].split('\n### ')[0]
   const example=section.split('```js\n')[1].split('\n```')[0]
@@ -722,5 +732,75 @@ test('the documented scheduler holds autonomous ticks without clearing the user 
   await hold(6)
   send({cancel:6})
   await sample(7,false)
+  await close()
+})
+
+test('a task continuation is pinned to the live admission and cannot create a sibling while draining',{timeout:8000},async t=>{
+  const {send,next,request,close}=await start(t,ctx=>{
+    let job
+    ctx.on('drain',()=>true)
+    ctx.register('launch',async (_,{admitTask})=>{
+      job=await admitTask({id:'local',name:'export',stop(){}})
+      return job.taskId
+    })
+    ctx.register('respond',({finish},{task})=>{
+      if(!task||task.id!==job.id||task.taskId!==job.taskId)throw Error('wrong task')
+      const current=task.taskId
+      if(finish)job.finish()
+      return current
+    })
+  },{taskAdmission:1,taskIdentity:1,taskSource:'test',taskContinuation:1})
+  send({id:17,method:'sample.launch',taskOrigin:true})
+  const report=await next()
+  assert.equal(report.fromCall,17)
+  assert.equal(report.id,1)
+  send({taskAdmission:{request:report.id,state:'active',taskId:'live-17'}})
+  assert.equal((await next()).state,'running')
+  assert.deepEqual(await next(),{id:17,value:'live-17'})
+  send({id:18,method:'runtime.drain'})
+  assert.equal((await next()).value,true)
+  const sendTo=(id,admission,taskId,finish=false)=>send({
+    id,method:'sample.respond',params:{finish},continuation:{admission,taskId}
+  })
+  request(19,'respond',{continuation:{admission:1,taskId:'live-17'}})
+  assert.ok((await next()).error)
+  sendTo(20,2,'live-17')
+  assert.ok((await next()).error)
+  sendTo(21,1,'wrong')
+  assert.ok((await next()).error)
+  sendTo(22,1,'live-17')
+  assert.deepEqual(await next(),{id:22,value:'live-17'})
+  sendTo(23,1,'live-17',true)
+  assert.equal((await next()).state,'success')
+  assert.deepEqual(await next(),{id:23,value:'live-17'})
+  sendTo(24,1,'live-17')
+  assert.ok((await next()).error)
+  await close()
+})
+
+test('the documented task continuation uses the host number and retires after stop',{timeout:8000},async t=>{
+  const doc=(await readFile(new URL('../docs/服务插件SDK.md',import.meta.url),'utf8')).replaceAll('\r\n','\n')
+  const section=doc.split('### 只跟进已经接纳的任务\n')[1].split('\n### ')[0]
+  const sample=language=>section.split('```'+language+'\n')[1].split('\n```')[0]
+  const {start:open,inspect}=JSON.parse(sample('json'))
+  assert.equal(open.task.opens,inspect.task.continues)
+  const {send,next,close}=await start(t,'ctx=>{'+sample('js')+'}',{
+    taskAdmission:1,taskIdentity:1,taskSource:'example',taskContinuation:1
+  })
+  send({id:4,method:'sample.start',taskOrigin:true})
+  const queued=await next()
+  assert.equal(queued.fromCall,4)
+  const taskId='host-57',admission=queued.id
+  send({taskAdmission:{request:admission,state:'active',taskId}})
+  assert.equal((await next()).state,'running')
+  assert.deepEqual(await next(),{id:4,value:taskId})
+  const lookup=id=>send({id,method:'sample.inspect',params:{[inspect.task.field]:taskId},continuation:{admission,taskId}})
+  lookup(5)
+  assert.deepEqual(await next(),{id:5,value:queued.runId})
+  send({control:'stop',run:admission})
+  assert.equal((await next()).state,'stopping')
+  assert.equal((await next()).state,'stopped')
+  lookup(6)
+  assert.ok((await next()).error)
   await close()
 })

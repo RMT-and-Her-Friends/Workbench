@@ -85,7 +85,7 @@ fn names_and_task_labels_do_not_override_explicit_contracts() {
         "services.call",
         json!({"caller":"left","stamp":stamp,"service":"meter","version":1,"operation":"read","params":{}}),
     );
-    let gateway = services::Gateway::new(&ext.directory, &ext.tools);
+    let gateway = services::Gateway::new(&ext.directory, &ext.tools, tasks::Registry::default());
     assert!(
         gateway.admit(&mut call).is_err(),
         "no choice, no candidate may be borrowed"
@@ -154,11 +154,14 @@ struct Desk {
 }
 impl Desk {
     fn open(ext: &Extensions, home: &Home) -> Self {
+        Self::with_tasks(ext, home, tasks::Registry::default())
+    }
+    fn with_tasks(ext: &Extensions, home: &Home, ledger: tasks::Registry) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
             rx,
             closed: vec![],
-            gateway: services::Gateway::new(&ext.directory, &ext.tools),
+            gateway: services::Gateway::new(&ext.directory, &ext.tools, ledger),
             seq: 0,
             hub: Hub::new(
                 home.0.clone(),

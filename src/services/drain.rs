@@ -54,6 +54,9 @@ enum Phase {
 }
 
 impl Wait {
+    pub(super) fn allows_continuation(&self) -> bool {
+        self.commit.is_none() && matches!(self.phase, Phase::Preparing(_) | Phase::Waiting)
+    }
     fn timed_out(&self) -> bool {
         matches!(self.phase, Phase::Waiting) && Instant::now() >= self.deadline
     }
