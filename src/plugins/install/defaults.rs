@@ -149,6 +149,8 @@ impl Batch {
             plugin.enabled = entry.enable;
             proposed.push(plugin);
         }
+        let mut warnings = vec![];
+        service::selection::attach(home, &mut proposed, &mut warnings);
         service::resolve(&mut proposed, None, &mut settings.clone())?;
         for p in &proposed {
             if self.entries.get(&p.name).is_some_and(|e| e.enable) && !p.enabled {
@@ -165,11 +167,12 @@ impl Batch {
                 .into_iter()
                 .flatten()
             {
-                let provider = proposed
-                    .iter()
-                    .filter(|p| p.enabled)
-                    .filter_map(|p| p.runtime.as_ref())
-                    .find(|spec| spec["provides"].get(id).is_some());
+                let provider = proposed.iter().filter(|p| p.enabled).find_map(|candidate| {
+                    let spec = candidate.runtime.as_ref()?;
+                    (spec["provides"].get(id).is_some()
+                        && p.routes_to(id, &candidate.name, &candidate.stamp, &spec["contract"]))
+                    .then_some(spec)
+                });
                 let Some(spec) = provider else { continue }; // user may have deliberately disabled this dependency
                 if spec["provides"][id] != *version
                     || service::Access::declared(
@@ -187,7 +190,7 @@ impl Batch {
         }
         Ok(
             json!({"plugins":proposed.iter().map(|p|json!({"name":p.name,"enabled":p.enabled,"version":p.version})).collect::<Vec<_>>(),
-            "warnings":[],"revision":self.digest()}),
+            "warnings":warnings,"revision":self.digest()}),
         )
     }
 

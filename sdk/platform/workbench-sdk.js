@@ -12,8 +12,15 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
   let queue=Promise.resolve(),catalog=[],closed=false,requested=new Map()
   const starting=new Map()
   const waiting=new Map()
-  function currentProvider(service,version){
-    const matches=catalog.filter(p=>p.enabled&&p.runtimeService?.provides?.[service]===version)
+  function currentProvider(service,version,client,reference){
+    const selected=client?.serviceBindings?.[service]
+    const matches=catalog.filter(p=>{
+      if(!p.enabled||p.runtimeService?.provides?.[service]!==version)return false
+      const contract=p.runtimeService.contract
+      if(!reference)return !contract?.publisher
+      return selected&&selected.plugin===p.name&&selected.stamp===p.stamp&&
+        contract?.publisher===reference.publisher&&contract.contractId===reference.contractId
+    })
     return matches.length===1?matches[0]:undefined
   }
   const guarded=fn=>(...args)=>{
@@ -99,6 +106,7 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
     function get(id,version){
       check()
       if(!Number.isInteger(version)||manifest.uses?.[id]!==version)throw new Error('服务依赖未声明 '+id)
+      if(manifest.serviceContracts?.[id])return undefined
       const service=services.get(id)
       return service?.available()&&service.version===version?service.api:undefined
     }
@@ -132,11 +140,18 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
     function handle(list,service,version){
       const matches=list.filter(s=>s.name===service&&s.version===version)
       if(matches.length!==1||required.has(service)&&!sameActivation(required.get(service),matches[0]))return undefined
-      const {stamp:provider,operations:declared=[],registration='legacy',contractId}=matches[0]
+      const {stamp:provider,operations:declared=[],registration='legacy',contractId,publisher,plugin:providerName}=matches[0]
+      const reference=manifest.serviceContracts?.[service]
+      if(reference){
+        const current=currentProvider(service,version,plugin,reference)
+        if(!sameActivation(current,matches[0])||current.name!==providerName||
+          publisher!==reference.publisher||contractId!==reference.contractId)return undefined
+      }else if(publisher)return undefined
       const binding=identity(matches[0])
       const operations=Object.freeze([...declared])
+      const toolSources=Object.freeze({...matches[0].toolSources})
       return Object.freeze({
-        version,provider,binding,registration,contractId,operations,supports:operation=>operations.includes(operation),
+        version,provider,providerName,binding,registration,contractId,publisher,toolSources,operations,supports:operation=>operations.includes(operation),
         call:(operation,params,options)=>call(service,version,operation,params,options,binding),
         on:(topic,fn)=>subscribe(service,version,topic,fn,binding)
       })
@@ -145,7 +160,12 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
       const binding=typeof selected==='string'?{stamp:selected}:selected
       const pinned=required.get(service)
       if(pinned&&binding&&!sameActivation(pinned,binding))throw Error('服务已变化，请重新发现。')
-      return pinned??binding
+      const reference=manifest.serviceContracts?.[service]
+      if(!reference)return pinned??binding
+      const current=currentProvider(service,dependencies[service],plugin,reference)
+      if(!current||pinned&&!sameActivation(current,pinned)||binding&&!sameActivation(current,binding))
+        throw Error('服务提供方未选择或已变化，请核对绑定。')
+      return identity(current)
     }
     function call(service,version,operation,params,options={},selection){
       dependency(service,version)
@@ -160,7 +180,8 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
       if(!/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(topic))throw new Error('无效事件')
       const bound=target(service,selection)
       const permitted=(origin,activation)=>!platform.canSubscribe||
-        platform.canSubscribe(service,version,manifest.servicePermissions?.[service],origin,activation)
+        platform.canSubscribe(service,version,manifest.servicePermissions?.[service],origin,activation,
+          manifest.serviceContracts?.[service]??null)
       if(!permitted(bound?.stamp,bound?.activationId))throw new Error('未授权订阅该服务')
       const channel=new AbortController()
       platform.watchService(service+'.'+topic,guarded((data,origin,activation)=>{
@@ -187,7 +208,9 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
         const service=resolved[index]
         const missing=manifest.requiredOperations?.[id]?.filter(op=>!service?.supports(op))
         if(!service||missing?.length){
-          waiting.set(name,{...client,requires:manifest.requiresServices,incomplete:service&&{id,...service.binding}})
+          waiting.set(name,{...client,requires:manifest.requiresServices,contracts:manifest.serviceContracts,
+            incomplete:service&&{id,...service.binding}})
+          if(!service&&manifest.serviceContracts?.[id])throw Error('请在插件管理中核对 '+id+' v'+v+' 的提供方选择。')
           if(!service)throw new Error('请安装并启用 '+id+' v'+v)
           throw new Error(id+' v'+v+' 缺少已授权的必需方法 '+missing.join('、'))
         }
@@ -251,7 +274,7 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
       await platform.isolate(ctx,module)
       check()
       waiting.delete(name)
-      live.set(name,{...client,dispose,suspend,preserve,requires:manifest.requiresServices,required})
+      live.set(name,{...client,dispose,suspend,preserve,requires:manifest.requiresServices,contracts:manifest.serviceContracts,required})
     }
     starting.set(name,{...client,dispose})
     try{
@@ -276,7 +299,7 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
       const result=await commit?.()
       for(const name of names){
         const item=live.get(name)
-        if(item&&name!==removed)waiting.set(name,{...identity(item),requires:item.requires})
+        if(item&&name!==removed)waiting.set(name,{...identity(item),requires:item.requires,contracts:item.contracts})
         item?.dispose()
       }
       return result
@@ -312,7 +335,7 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
       if(requested!==wanted||closed)return
       const removed=!sameActivation(wanted.get(id),item)
       const changed=Object.entries(item.requires??{}).some(([service,v])=>{
-        const provider=currentProvider(service,v)
+        const provider=currentProvider(service,v,wanted.get(id),item.contracts?.[service])
         return !sameActivation(provider,item.required.get(service))
       })
       if(!removed&&!changed)continue
@@ -328,7 +351,7 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
       if(live.has(plugin.name))return false
       const blocked=waiting.get(plugin.name)
       return !blocked||Object.entries(blocked.requires).every(([id,v])=>{
-        const provider=currentProvider(id,v)
+        const provider=currentProvider(id,v,plugin,blocked.contracts?.[id])
         return provider&&!(blocked.incomplete?.id===id&&sameActivation(blocked.incomplete,provider))
       })
     })

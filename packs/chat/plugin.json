@@ -1,18 +1,19 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "rmt-chat",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "displayName": "AI 对话",
   "description": "管理对话历史、草稿、模型和工具调用。",
   "extensions": {
     "local.rmt.workbench": {
       "requires": {
-        "host": ">=1.0.0, <2.0.0",
+        "host": ">=1.2.0, <2.0.0",
         "capabilities": [
           "tools.callerPolicy.v1",
           "tasks.v1",
           "tasks.interruptions.v1",
           "services.v1",
+          "services.bindings.v1",
           "services.requiredOperations.v1",
           "sdk.workspace.v3",
           "sdk.workspace.initialize.v1"

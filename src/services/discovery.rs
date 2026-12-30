@@ -16,7 +16,7 @@ impl Hub {
         let catalog = self.directory.snapshot();
         let Some(provider) = verify["service"]
             .as_str()
-            .and_then(|id| catalog.runtime(id))
+            .and_then(|id| catalog.service_for(&request.params, id))
             .filter(|p| {
                 verify["stamp"] == p.activation.stamp
                     && p.activation.matches_hint(verify.get("activationId"))
@@ -55,7 +55,9 @@ impl Hub {
             until,
         } = inspection;
         let catalog = self.directory.snapshot();
-        if !catalog.active(caller) || !catalog.runtime_enabled(p) || self.busy(&p.activation.name) {
+        let slot = p.slot();
+        if !catalog.bound(caller, p) || !catalog.runtime_enabled(p) || self.busy(&p.activation.name)
+        {
             return Err("服务已变化或正在停用，请重新发现。".into());
         }
         if *until <= Instant::now() {
@@ -71,7 +73,7 @@ impl Hub {
             })
             .ok_or("调用方插件已停用或变化")??;
         if monitor.is_none() {
-            if !self.workers.contains_key(&p.id) {
+            if !self.workers.contains_key(&slot) {
                 if p.startup.after_discovery && !catalog.tools_ready() {
                     return Ok(None);
                 }
@@ -80,7 +82,7 @@ impl Hub {
                 }
             }
             self.worker(p.clone())?;
-            *monitor = self.monitors.get(&p.id).cloned();
+            *monitor = self.monitors.get(&slot).cloned();
         }
         let evidence = monitor.as_ref().ok_or("服务未连接")?;
         if let Some(reason) = evidence.rejection() {
@@ -88,7 +90,7 @@ impl Hub {
         }
         let worker = self
             .workers
-            .get(&p.id)
+            .get(&slot)
             .filter(|w| w.live() && w.instance() == evidence.instance)
             .ok_or("服务连接中断或实例已变化。")?;
         if !worker.online() {
@@ -118,12 +120,27 @@ impl Hub {
     fn describe(&self, request: &Request) -> Result<Value, String> {
         let catalog = self.directory.snapshot();
         let providers = catalog.runtimes();
-        let describe = |consumer: Option<&Value>| {
+        let describe = |consumer: Option<(&Activation, &Value)>| {
+            let sources = consumer
+                .filter(|(_, m)| {
+                    m["permissions"]
+                        .as_array()
+                        .is_some_and(|perms| perms.iter().any(|v| v == "tools.catalog"))
+                })
+                .map(|_| crate::mcp::policy_sources(&catalog));
             Value::Array(
                 providers
                     .iter()
                     .filter(|p| !self.retiring.contains_key(&p.activation.name))
-                    .filter_map(|p| self.describe_provider(&catalog, p, consumer))
+                    .filter(|p| consumer.is_none_or(|(caller, _)| catalog.bound(caller, p)))
+                    .filter_map(|p| {
+                        self.describe_provider(
+                            &catalog,
+                            p,
+                            consumer.map(|(_, m)| m),
+                            sources.as_ref(),
+                        )
+                    })
                     .collect(),
             )
         };
@@ -134,7 +151,7 @@ impl Hub {
             .caller(&request.params)
             .ok_or("调用方已停用或发生变化。")?;
         catalog
-            .with_frontend(&caller.name, &caller.stamp, |m| describe(Some(m)))
+            .with_frontend(&caller.name, &caller.stamp, |m| describe(Some((caller, m))))
             .ok_or_else(|| "调用方插件已停用或内容发生变化".into())
     }
 
@@ -143,15 +160,17 @@ impl Hub {
         catalog: &crate::plugins::Publication,
         p: &Provider,
         consumer: Option<&Value>,
+        sources: Option<&crate::tool_grants::Sources>,
     ) -> Option<Value> {
+        let slot = p.slot();
         let worker = self
             .workers
-            .get(&p.id)
+            .get(&slot)
             .filter(|w| w.provider().same_endpoint(p));
         let online = worker.is_some_and(Worker::online);
         let evidence = self
             .monitors
-            .get(&p.id)
+            .get(&slot)
             .filter(|h| h.activation == p.activation);
         let registration = evidence.filter(|_| online).and_then(|h| h.registered());
         let rejected = evidence.and_then(|h| h.rejection());
@@ -165,10 +184,10 @@ impl Hub {
             "legacy"
         };
         let mut info = json!({"name":p.id,"plugin":p.activation.name,"version":p.version,"stamp":p.activation.stamp, "activationId":p.activation.id(),
-            "online":online,"registration":status,"contractId":p.contract["contractId"]});
+            "online":online,"registration":status,"contractId":p.contract["contractId"],"publisher":p.contract["publisher"]});
         if let Some(state) = self
             .background
-            .get(&p.id)
+            .get(&slot)
             .filter(|b| b.activation == p.activation)
         {
             info["background"] = json!(state.status());
@@ -179,6 +198,10 @@ impl Hub {
                 return None;
             }
             info["operations"] = json!(access.operations());
+            if let Some(sources) = sources {
+                info["toolSources"] =
+                    sources.for_service(&p.activation.name, &p.activation.stamp, &p.id, p.version);
+            }
             return Some(info);
         }
         // Health, diagnostics and native recovery belong to the shell only.
@@ -193,15 +216,12 @@ impl Hub {
             .map(Worker::diagnostics)
             .or_else(|| evidence.map(|h| h.view("terminated", 0, 0)))
             .unwrap_or_else(|| {
-                let blocked = self
-                    .monitors
-                    .get(&p.id)
-                    .is_some_and(|m| m.unconfirmed.load(Ordering::Acquire));
+                let blocked = self.unconfirmed(&slot);
                 self.outcomes.dormant(p, blocked)
             });
         if let Some(case) = self
             .recoveries
-            .get(&p.id)
+            .get(&slot)
             .filter(|r| r.activation == p.activation)
         {
             info["health"]["recovery"] = json!(case.status());

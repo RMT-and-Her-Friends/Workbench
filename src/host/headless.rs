@@ -3,6 +3,7 @@
 mod activation;
 mod admission;
 mod delegation;
+mod providers;
 use super::{Request, tasks};
 use crate::{
     extensions::Extensions,

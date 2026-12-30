@@ -12,6 +12,7 @@ impl Extensions {
                 .iter()
                 .map(|p| {
                     let mut view = p.package_view();
+                    view["serviceRequirements"] = p.service_requirements(&catalog);
                     view["services"] = Value::Array(
                         p.launches
                             .iter()

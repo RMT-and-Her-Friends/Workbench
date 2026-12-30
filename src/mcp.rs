@@ -874,7 +874,7 @@ struct Inventory {
 
 // This publication is the authority for provider availability. The policy
 // ledger only receives verified identities and explicit tool grants.
-fn policy_sources(catalog: &Publication) -> Sources {
+pub(crate) fn policy_sources(catalog: &Publication) -> Sources {
     let mut sources = Sources::new();
     for provider in catalog.runtimes() {
         if plugins::service::delegation::enabled(&provider.contract) {
@@ -884,11 +884,17 @@ fn policy_sources(catalog: &Publication) -> Sources {
         let Ok(grants) = ToolGrant::parse(&provider.contract["toolSets"]) else {
             continue;
         };
+        let endpoint = crate::tool_grants::Endpoint {
+            service: provider.id,
+            version: provider.version,
+            publisher: provider.contract["publisher"].as_str().map(str::to_owned),
+            contract_id: provider.contract["contractId"].as_str().map(str::to_owned),
+        };
         for grant in grants.into_values() {
             sources.add(
                 &provider.activation.name,
                 &provider.activation.stamp,
-                &provider.id,
+                &endpoint,
                 grant,
             );
         }

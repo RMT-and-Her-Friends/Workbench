@@ -1,5 +1,6 @@
 use crate::{
     host,
+    plugins::service::selection::Proposal,
     services::{Admission, Cancellation, Gateway},
 };
 use serde_json::json;
@@ -15,12 +16,14 @@ use std::{
 pub(crate) struct Message {
     pub raw: String,
     pub service: Option<Admission>,
+    pub selection: Option<Box<Proposal>>,
 }
 impl From<&str> for Message {
     fn from(raw: &str) -> Self {
         Self {
             raw: raw.into(),
             service: None,
+            selection: None,
         }
     }
 }
@@ -30,8 +33,13 @@ impl Message {
     }
 }
 
+enum ReviewTarget {
+    Request(Option<Admission>),
+    Selection(Box<Proposal>),
+}
+
 struct Review {
-    admission: Option<Admission>,
+    target: ReviewTarget,
     serial: u64,
     epoch: String,
     service_call: Option<u64>,
@@ -90,7 +98,7 @@ impl Inbox {
     }
     // A service call can spend its whole budget in the native prompt. Mark
     // cancellation here, before forwarding work to a provider or a host queue.
-    fn start_review(&self, req: &host::Request, admission: Option<Admission>) -> Option<u64> {
+    fn start_review(&self, req: &host::Request, target: ReviewTarget) -> Option<u64> {
         let mut current = self.review.borrow_mut();
         if current.is_some() {
             return None;
@@ -98,7 +106,7 @@ impl Inbox {
         let serial = self.next_review.get() + 1;
         self.next_review.set(serial);
         *current = Some(Review {
-            admission,
+            target,
             serial,
             epoch: req.epoch.clone(),
             service_call: (req.method == "services.call").then_some(req.id),
@@ -136,8 +144,20 @@ impl Inbox {
     ) -> Option<String> {
         let review = self.review.borrow_mut().take_if(|r| r.serial == serial)?;
         let mut req = serde_json::from_str::<host::Request>(raw).ok()?;
-        if approved && self.runtime.tasks.in_epoch(&req.epoch) {
-            self.forward(tx, raw, review.admission.map(|a| (&req, a)))
+        if approved && review.epoch == req.epoch && self.runtime.tasks.in_epoch(&req.epoch) {
+            match review.target {
+                ReviewTarget::Request(admission) => {
+                    self.forward(tx, raw, admission.map(|a| (&req, a)))
+                }
+                ReviewTarget::Selection(proposal) => {
+                    if req.method != "services.bind" {
+                        return Some(host::failure(raw, "invalid"));
+                    }
+                    let mut message = Message::from(raw);
+                    message.selection = Some(proposal);
+                    Self::send(tx, raw, message)
+                }
+            }
         } else {
             if req.method == "services.recover" && req.params["action"] == "confirm" {
                 // Release immediately even if the user closed the originating
@@ -163,6 +183,22 @@ impl Inbox {
             let mut admission = None;
             let bound;
             let mut raw = raw;
+            let selection = if req.method == "services.bind" {
+                let Some(catalog) = self.runtime.gateway.get().and_then(Gateway::snapshot) else {
+                    return Some(host::failure(raw, "disconnected"));
+                };
+                if self.events.is_none() {
+                    return Some(host::failure(raw, "notDispatched"));
+                }
+                match Proposal::prepare(&catalog, &req.params) {
+                    Ok(proposal) => Some(proposal),
+                    Err(detail) => {
+                        return Some(host::response(&req.epoch, req.id, Err(detail)).to_string());
+                    }
+                }
+            } else {
+                None
+            };
             if req.method == "plugins.setEnabled" && req.params["enabled"] == true {
                 // Obtain requested runtime capabilities from the installed package.
                 // The calling page cannot supply or hide the list in the prompt.
@@ -232,13 +268,22 @@ impl Inbox {
                 raw = &bound;
             }
             if let Some(events) = &self.events
-                && let Some(plan) = admission
+                && let Some(plan) = selection
                     .as_ref()
-                    .and_then(|call| call.reviewed.as_ref())
-                    .map(|o| crate::review::Plan::delegation(o.text()))
+                    .map(|p| crate::review::Plan::selection(&p.text))
+                    .or_else(|| {
+                        admission
+                            .as_ref()
+                            .and_then(|call| call.reviewed.as_ref())
+                            .map(|o| crate::review::Plan::delegation(o.text()))
+                    })
                     .or_else(|| crate::review::plan(&req, &contract))
             {
-                let Some(serial) = self.start_review(&req, admission) else {
+                let target = match selection {
+                    Some(p) => ReviewTarget::Selection(p),
+                    None => ReviewTarget::Request(admission),
+                };
+                let Some(serial) = self.start_review(&req, target) else {
                     return Some(host::failure(raw, "stateBusy"));
                 };
                 if events
@@ -288,7 +333,6 @@ impl Inbox {
         service: Option<(&host::Request, Admission)>,
     ) -> Option<String> {
         let mut message = Message::from(raw);
-        let is_call = service.is_some();
         if let Some((req, admission)) = service {
             let mut calls = self.calls.borrow_mut();
             calls.retain(|_, weak| weak.strong_count() > 0);
@@ -299,6 +343,10 @@ impl Inbox {
             calls.insert(key, Arc::downgrade(&admission.cancel));
             message.service = Some(admission);
         }
+        Self::send(tx, raw, message)
+    }
+    fn send(tx: &SyncSender<Message>, raw: &str, message: Message) -> Option<String> {
+        let is_call = message.service.is_some() || message.selection.is_some();
         match tx.try_send(message) {
             Ok(()) => None,
             Err(_) if is_call => Some(host::failure(raw, "notDispatched")),
@@ -319,10 +367,12 @@ mod tests {
         inbox.runtime.tasks.begin("page");
         let raw = r#"{"epoch":"page","id":7,"method":"services.call"}"#;
         let req: host::Request = serde_json::from_str(raw).unwrap();
-        let first = inbox.start_review(&req, Some(Admission::sample())).unwrap();
+        let first = inbox
+            .start_review(&req, ReviewTarget::Request(Some(Admission::sample())))
+            .unwrap();
         assert!(
             inbox
-                .start_review(&req, Some(Admission::sample()))
+                .start_review(&req, ReviewTarget::Request(Some(Admission::sample())))
                 .is_none()
         );
         assert!(
@@ -334,7 +384,9 @@ mod tests {
                 .is_none()
         );
         assert!(!inbox.reviewing(first));
-        let second = inbox.start_review(&req, Some(Admission::sample())).unwrap();
+        let second = inbox
+            .start_review(&req, ReviewTarget::Request(Some(Admission::sample())))
+            .unwrap();
         assert!(inbox.reviewed(first, &tx, raw, true).is_none());
         assert!(rx.try_recv().is_err());
         assert!(inbox.reviewing(second));
@@ -383,7 +435,7 @@ mod tests {
         let serial = inbox
             .start_review(
                 &serde_json::from_str(raw).unwrap(),
-                Some(Admission::sample()),
+                ReviewTarget::Request(Some(Admission::sample())),
             )
             .unwrap();
         inbox.dispatch(&tx, r#"{"epoch":"new","id":1,"method":"tools.catalog"}"#);

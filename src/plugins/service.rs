@@ -2,10 +2,28 @@
 mod access;
 mod approval;
 pub(crate) mod delegation;
+pub(crate) mod selection;
 use super::*;
 use crate::domain::valid_tool_id;
 pub(crate) use access::Access;
 pub(crate) use approval::Approval;
+
+/// One service endpoint within an installed package. Kept stable until a
+/// retiring process is reaped. A slot alone never authorizes a request.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Slot {
+    pub package: String,
+    pub service: String,
+    pub major: u64,
+    pub legacy: bool,
+}
+
+impl Slot {
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.package == other.package
+            || (self.legacy && other.legacy && self.service == other.service)
+    }
+}
 
 #[derive(Clone)]
 pub struct Provider {
@@ -69,6 +87,15 @@ pub(crate) fn inputs(spec: &Value) -> Result<Vec<String>, String> {
 // Capability grants belong to the approved package revision. An executable
 // and a script have the same wire format and the same set of possible grants.
 impl Provider {
+    pub(crate) fn slot(&self) -> Slot {
+        Slot {
+            package: self.activation.name.clone(),
+            service: self.id.clone(),
+            major: self.version,
+            legacy: self.contract.get("publisher").is_none(),
+        }
+    }
+
     pub(crate) fn same_endpoint(&self, other: &Self) -> bool {
         self.activation == other.activation && self.id == other.id && self.version == other.version
     }
@@ -235,16 +262,20 @@ pub(super) fn policy(spec: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn claims(spec: &Value) -> impl Iterator<Item = (&'static str, &str)> {
+// Only old, unqualified declarations own a global name. Published
+// contracts are reachable solely through a reviewed installation pair.
+fn legacy_claims(spec: &Value) -> impl Iterator<Item = (&'static str, &str)> {
     let providers = spec["provides"]
         .as_object()
         .into_iter()
         .flat_map(|m| m.keys().map(|id| ("服务", id.as_str())));
-    providers.chain(
-        spec["taskSource"]
-            .as_str()
-            .map(|source| ("任务来源", source)),
-    )
+    providers
+        .chain(
+            spec["taskSource"]
+                .as_str()
+                .map(|source| ("任务来源", source)),
+        )
+        .filter(move |_| spec["contract"].get("publisher").is_none())
 }
 
 pub(super) fn has_other_provider(
@@ -280,7 +311,7 @@ pub(super) fn has_other_provider(
         };
         // A selected but currently incompatible installation still belongs
         // to the user. A default must not silently take over its service.
-        if claims(service).any(|key| claims(spec).any(|k| k == key))
+        if legacy_claims(service).any(|key| legacy_claims(spec).any(|k| k == key))
             && let Ok(plugin) = Plugin::discover(root, false, home)
             && plugin.trusted(settings.get(other))
         {
@@ -300,7 +331,7 @@ pub(super) fn resolve(
     let mut owners = BTreeMap::new();
     for (index, p) in plugins.iter().enumerate().filter(|(_, p)| p.enabled) {
         let Some(spec) = &p.runtime else { continue };
-        for (kind, id) in claims(spec) {
+        for (kind, id) in legacy_claims(spec) {
             owners
                 .entry((kind, id.to_owned()))
                 .or_insert_with(Vec::new)

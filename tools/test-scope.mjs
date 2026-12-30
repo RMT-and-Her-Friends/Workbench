@@ -50,7 +50,7 @@ function scripts(dir){
 // with fs. Contracts exercised through a host adapter need extra coverage.
 const contracts={
   'task-center':['task-service'],
-  'workbench':['workbench-sdk','workbench-state','commands','lifecycle'],
+  'workbench':['workbench-sdk','workbench-state','commands','lifecycle','service-bindings','service-contracts'],
   'macro-service':['service-sdk','service-contracts','task-service'],
   'ai-service':['service-sdk','service-contracts','task-service'],
 }

@@ -4,15 +4,56 @@
 
 ## 替换现有服务
 
-在插件中心停用旧提供方，再安装、核对权限并启用新提供方。同一服务名或任务来源只能有一个启用的提供方。服务进程使用当前系统用户权限运行，宿主的权限检查只约束平台提供的接口。请只启用可信的程序。
+旧清单未声明 `contract.publisher` 时，同一旧服务名或任务来源只能有一个启用的提供方。在插件中心停用旧提供方，再安装、核对权限并启用新提供方。采用下节的发布者与显式选择后，同一契约可由多个安装同时提供。服务进程使用当前系统用户权限运行，宿主的权限检查只约束平台提供的接口。请只启用可信的程序。
 
 若要沿用原界面，按[宏服务清单](../packs/macro-service/plugin.json)或 [AI 服务清单](../packs/ai-service/plugin.json)实现相同的接口主版本、方法、事件与权限约定。原界面按 `macro` 或 `ai` 发现服务。要继续管理原数据，还需兼容相应的存储格式，替换前请做好备份。服务可以另取包名和程序名，无需登记到工作台源码。`packs/services.json` 仅列出随工作台分发的服务。
+
+## 同一契约的多个实现
+
+宿主 1.2.0 起可按界面插件分别选择提供方。服务和消费方都在各自的 `extensions["local.rmt.workbench"].requires.capabilities` 中声明 `services.bindings.v1`。服务的 `runtimeService` 示例为
+
+```json
+{
+  "api": 1,
+  "script": "server.mjs",
+  "provides": { "meter": 1 },
+  "contract": {
+    "publisher": "sample.lab",
+    "contractId": "meter",
+    "requires": ["meter.read"],
+    "operations": { "read": { "result": { "type": "string" } } },
+    "events": { "sample": { "type": "string" } }
+  }
+}
+```
+
+`publisher` 是契约的发布命名空间，使用小写英文、数字、连字符组成的段，点号分隔，段首尾不能用连字符，整串最多 128 字节。它参与注册摘要。不同安装可实现相同的发布者、契约标识及主版本。发布者字符串不能证明安装来源，仍须独立核对实现、行为和权限。新契约禁止用旧的 `runAuthority` 按服务名查询运行归属。
+
+在消费方的 `frontend` 中合并以下字段，把 `meter` 作为必需服务。只在某项功能中使用时改用 `uses` 并主动处理不可用状态，移除 `requiredOperations` 中对应的条目。
+
+```json
+{
+  "requiresServices": { "meter": 1 },
+  "serviceContracts": { "meter": { "publisher": "sample.lab", "contractId": "meter" } },
+  "servicePermissions": { "meter": ["meter.read"] },
+  "requiredOperations": { "meter": ["read"] }
+}
+```
+
+1. 在插件中心分别安装并启用提供方。消费方保持停用，打开它的「服务提供方」，核对候选版本与安装修订。选择后核对宿主弹窗，确认后再启用消费方。缺少绑定时，即使只有一个候选也不会自动使用。
+2. 调用 `await ctx.services.discover('meter', 1)`。句柄的 `publisher`、`contractId`、`version` 描述契约，`providerName`、`provider` 分别给出实际包名和安装修订。使用 `await service.on('sample', receive)` 和 `await service.call('read', {})`。缺少必需方法或授权时不得改用同名候选。
+3. 界面另有 `tools.catalog` 权限且服务声明了工具集合时，可从句柄只读的 `toolSources` 按用途取得授权来源标识。用它与工具目录中 `policyDomains[].id` 精确匹配。标识不包含授权决定，不得按同名服务猜测、拼接或借用另一个来源。没有对应来源时关闭相关授权操作。
+4. 更换提供方前按原连接收尾，停用消费方并显式更改选择。选择保存在 `service-bindings.json`。任一端的安装修订改变时，重新核对后再选。停用、重启、撤销与升级不转移业务数据、工具授权或运行中的任务。
+
+自定义工作台从安装目录中读取 `serviceRequirements` 来展示候选。调用 `services.bind` 时提交消费方包名 `consumer`、其安装修订 `stamp`、服务名 `service`、原值 `previous` 与新值 `provider`。原值与新值使用 `{plugin, stamp}` 或显式的 `null`，不接收客户端自报的批准。宿主在原生确认后重新核对双方和之前的选择。结果未知时先刷新目录。
+
+完整的两个实现和两个独立界面见[公开 SDK 验收样本](../conformance/service-bindings-windows.mjs)。目前一个运行时服务包提供一个能力，进程和连接按安装区分。[多提供方验收](多提供方选择与连接隔离验收.md)列出重启、故障及升级边界。
 
 ## 按调用方发现能力
 
 依赖下列方法清单的界面应在 `requires.capabilities` 中声明 `services.operations.v1`。必需服务写入 `frontend.requiresServices`，可选服务写入 `frontend.uses`。两者都要单独声明 `frontend.servicePermissions`。缺少必需服务时先等待，缺少可选服务时保留工作区并禁用相关操作。
 
-`await ctx.services.discover(id, version)` 返回绑定到当前提供方的句柄。找不到唯一、版本匹配的可用提供方时返回 `undefined`。只读数组 `operations` 仅包含提供方在 `contract.operations` 中声明、且当前界面有权限调用的方法名。`supports(name)` 用于决定是否提供某个功能。方法的 `requires` 覆盖服务的默认要求。事件订阅仍使用服务默认权限。旧清单未列出的操作不会自动出现在数组中，直接调用仍按默认权限处理。
+`await ctx.services.discover(id, version)` 返回绑定到当前提供方的句柄。在当前消费方的绑定范围内找不到唯一、版本匹配的可用提供方时返回 `undefined`。只读数组 `operations` 仅包含提供方在 `contract.operations` 中声明、且当前界面有权限调用的方法名。`supports(name)` 用于决定是否提供某个功能。方法的 `requires` 覆盖服务的默认要求。事件订阅仍使用服务默认权限。旧清单未列出的操作不会自动出现在数组中，直接调用仍按默认权限处理。
 
 宿主在实际派发时再次核对界面、提供方版本和授权。已取得的句柄不会自动指向同名替代服务，旧事件订阅也不会接收新提供方的事件。切换服务后重新发现并订阅。涉及写入或发送数据时，让用户重新核对目标。
 
@@ -156,7 +197,7 @@ button.onclick = async () => {
 }
 ```
 
-同一服务名只允许一个提供方处于启用状态。`taskSource` 也必须唯一。更换服务时先停用原提供方，再启用替代插件。替代插件须实现调用方所依赖的方法、事件和数据格式。查看[宏服务](../packs/macro-service/plugin.json)与 [AI 服务](../packs/ai-service/plugin.json)的真实清单。
+计时器示例仍使用旧式声明，服务名和 `taskSource` 在旧提供方中各自唯一。替换它时先停用原提供方，再启用替代插件。需要并存的实现请用[显式绑定](#同一契约的多个实现)。替代插件须实现调用方所依赖的方法、事件和数据格式。查看[宏服务](../packs/macro-service/plugin.json)与 [AI 服务](../packs/ai-service/plugin.json)的真实清单。
 
 ## 让任意插件调用模型
 
@@ -236,7 +277,7 @@ async function generate(ctx, prompt, confirmSend, stopButton) {
 | `tools.remember` | 在支持保存授权的工具上提供 `await tool.remember()`，仅在用户确认后调用 |
 | `service.inputs` | 配合 `services.inputs.v1` 和 `runtimeService.inputs` 声明所需的输入槽。仅本次安装的明确绑定生效 |
 
-`contract.operations` 以方法名为键，可覆盖 `requires`，标注 `write` 或配置 `timeout`，单位为毫秒。默认 30000，范围 100 至 1800000。`approval` 可声明宿主检查的决定、授权或导入，`picker` 可使用系统文件或图片选择器，`runAuthority` 指向负责核实运行归属的服务。具体字段见[清单校验](../src/plugins/service.rs)。
+`contract.operations` 以方法名为键，可覆盖 `requires`，标注 `write` 或配置 `timeout`，单位为毫秒。默认 30000，范围 100 至 1800000。`approval` 可声明宿主检查的决定、授权或导入，`picker` 可使用系统文件或图片选择器，旧契约的 `runAuthority` 指向负责核实运行归属的旧服务。具体字段见[清单校验](../src/plugins/service.rs)。
 
 ### 识别当前安装
 
@@ -285,6 +326,7 @@ async function generate(ctx, prompt, confirmSend, stopButton) {
 
 - `serve(name, version, activate)` 先检查握手。`activate` 只做注册与本地初始化。宿主收到就绪消息后才会处理平台调用。在服务方法或后台回调里调用工具、创建任务及写日志。
 - `ctx.register(method, (params, {signal, owner, emit}) => ...)` 注册方法。`signal` 对应该次请求，`owner` 来自宿主对运行归属的查询。在请求中用 `emit(topic, data)`，后台工作用 `ctx.emit(topic, data)`。SDK 自动加上服务名前缀。
+- 使用 `publisher` 时，`taskSource` 是当前实现内部的声明。平台生成 `service:` 开头的来源，任务控制仍以快照中的公共任务 ID 和原连接为准。
 - 声明 `taskSource` 后，对依赖宿主控制的工作用 `await ctx.tasks.admit(info, {signal})`。旧的 `ctx.tasks.start(info)` 只上报，不等待接纳。`info` 可指定 `id`，默认生成本地运行 ID。`task.update({stage, step, state})` 上报进度。未知总量时只传真实阶段。`task.finish('success' | 'error' | 'stopped', result)` 提交实际结果。
 - 停止回调完成后才会标记已停止。停止异步操作时，回调应等待执行器确认。若等待期间任务已经自然完成，保留完成结果。暂停和继续需成对提供。`ctx.tasks.activity({name, state: 'skipped', result})` 可记录跳过的触发。
 - `ctx.on('background', fn)` 接收后台初始化请求。需声明 `background: true`。只有服务的 `contract.initializer` 与工作区的 `frontend.initializesServices` 双方声明一致，且唯一工作区有权限并要求相同主版本时，宿主才会等待工作区。`ctx.on('hide', fn)` 在工作台隐藏时处理后台服务的临时资源。`ctx.on('idle', fn)` 可额外检查是否允许停用，返回布尔值。

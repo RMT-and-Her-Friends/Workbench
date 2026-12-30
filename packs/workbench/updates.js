@@ -344,9 +344,53 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
     render()
     locate(name)
   }
+  function selectProvider(client,need,provider){
+    return run(async()=>{
+      const selection={consumer:client.name,stamp:client.stamp,service:need.service,
+        previous:need.selected,provider:provider&&{plugin:provider.plugin,stamp:provider.stamp}}
+      publishCatalog(await request('services.bind',selection))
+      await pluginsRuntime.ready()
+      await load()
+      locate(client.name)
+      message((provider?'已选择 '+provider.plugin:'已解除选择')+'。'+client.name+' 仍已停用。')
+    })
+  }
+  function showProviders(client){
+    message('')
+    const list=h('div','update-list')
+    for(const need of client.serviceRequirements){
+      const {service,version,publisher,contractId,required,choices,selected}=need
+      const current=p=>p.plugin===selected?.plugin&&p.stamp===selected.stamp
+      const available=choices.some(current)
+      const line=selected?'已选 '+selected.plugin+' · '+selected.stamp.slice(0,12)+
+        (available?'':'（原安装不可用，未改用其他提供方）'):'尚未选择'
+      const clear=selected&&!client.enabled?action('unbind','解除选择',()=>selectProvider(client,need,null)):null
+      const header=h('div','update-row',h('div','',h('strong','',service+' v'+version+' · '+(required?'必需':'可选')),
+        h('small','',publisher+' / '+contractId),h('small',available?'':'update-warning',line)),clear)
+      header.dataset.service=service
+      list.append(header)
+      if(!choices.length)list.append(paragraph('没有可选择的实现。请先启用提供相应契约且满足方法权限的插件。'))
+      for(const p of choices){
+        const choose=action('bind',current(p)?'已选择':'选择',()=>selectProvider(client,need,p))
+        choose.disabled=client.enabled||current(p)
+        choose.ariaLabel=(current(p)?'已选择 ':'为 '+service+' 选择 ')+p.plugin
+        const row=h('div','update-row',h('div','',h('bdi','',p.plugin+' · '+p.version),
+          h('small','',p.stamp)),choose)
+        row.dataset.service=service
+        row.dataset.candidate=p.plugin
+        list.append(row)
+      }
+    }
+    body.replaceChildren(h('strong','',client.name+' · 服务提供方'),
+      paragraph(client.enabled?'请先停用此消费方，再更改选择。':'按服务选择安装。更换后需要重新启用消费方。'),
+      paragraph('以下候选按清单和方法权限列出。实际注册将在连接时核验。更换提供方不会转移数据或授权。'),
+      list,buttons(action('back','返回',()=>{back();locate(client.name)})))
+    dialog.scrollTop=0
+  }
   function recoveryButton(service){
     const plan=recoveryPlan(service)
     if(!plan)return null
+    const target=service.plugin+' · '+service.name+' v'+service.version
     const button=action('recover',plan.label,()=>run(async()=>{
       async function connect(proceed){
         await proceed()
@@ -358,7 +402,8 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       reservation=await plan.prepare()
       const current=reservation
       const impact=await review(service.plugin).catch(()=>null)
-      body.replaceChildren(h('strong','','恢复服务 · '+service.name),
+      body.replaceChildren(h('strong','','恢复服务 · '+target),
+        paragraph('安装修订 '+service.stamp.slice(0,12)+' · 实例 '+service.health.instance.slice(0,12)),
         ...describe(current.service),
         paragraph(current.force?'服务持续无响应。确认后将关闭原进程组，正在执行的任务可能中断。':
           '服务已通过空闲检查，确认后会关闭原实例并重新连接。',current.force),
@@ -367,7 +412,7 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
           action('confirm',current.force?'终止并恢复':'重新连接',()=>run(()=>connect(current.confirm)),true)))
       dialog.scrollTop=0
     }))
-    button.ariaLabel=plan.label+' '+service.name
+    button.ariaLabel=plan.label+' '+target
     return button
   }
   function render(){
@@ -455,6 +500,12 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       row.dataset.keywords=(row.textContent+' '+(p.description||'')).toLowerCase()
       const settings=p.enabled&&pluginsRuntime?.settings(p.name)
       if(settings)row.append(action('settings','设置',()=>pluginsRuntime.execute(settings)))
+      if(p.serviceRequirements?.length){
+        const missing=p.serviceRequirements.filter(need=>need.required&&!need.choices.some(c=>
+          c.plugin===need.selected?.plugin&&c.stamp===need.selected.stamp))
+        if(missing.length)row.firstChild.append(h('small','update-warning','请核对必需的服务提供方 · '+missing.map(n=>n.service).join('、')))
+        row.append(action('providers','服务提供方',()=>showProviders(p)))
+      }
       row.append(action('details','详情',()=>details(p,item)))
       if(available(item))row.append(installButton(item,p))
       else if(item?.available&&item.problem)row.firstChild.append(h('small','update-warning',item.problem))

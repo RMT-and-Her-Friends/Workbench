@@ -100,11 +100,11 @@ fn service_policies(
 const SCHEMA: &str = "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json";
 pub(crate) use rmt_tool_contract::policy::*;
 
-// Preview and discovery must agree on the effective tool contract. A bad
-// declaration rejects a new package but leaves an installed copy available
-// for diagnosis, replacement or removal, with every capability disabled.
-fn tool_declarations(settings: &Value) -> Result<Map<String, Value>, String> {
+// Validate cross-contribution constraints in both preview and discovery.
+// An incompatible installed revision remains inspectable and removable.
+fn declarations(settings: &Value) -> Result<Map<String, Value>, String> {
     service::delegation::package(settings)?;
+    service::selection::package(settings)?;
     tool_metadata::read(settings)
 }
 
@@ -165,6 +165,7 @@ pub struct Plugin {
     pub stamp: String,
     pub(crate) frontend: Option<Value>,
     pub(crate) runtime: Option<Value>,
+    selections: service::selection::Choices,
     warnings: Vec<String>,
 }
 #[derive(PartialEq)]
@@ -530,7 +531,7 @@ impl Plugin {
             }
         }
         service_policies(settings, &mut launches, &mut warnings);
-        let contributions = tool_declarations(settings).unwrap_or_else(|issue| {
+        let contributions = declarations(settings).unwrap_or_else(|issue| {
             assessment.problem.get_or_insert(issue);
             Map::new()
         });
@@ -576,6 +577,7 @@ impl Plugin {
             stamp: hex(&stamp.finalize()),
             frontend,
             runtime,
+            selections: Default::default(),
             error_hints: Arc::new(error_hints(settings, &mut warnings)),
             warnings,
             launches,
@@ -673,6 +675,7 @@ impl Plugin {
         }
         json!({"name":self.name,"displayName":self.display_name,"version":self.version,"frontend":self.frontend.is_some(),"runtimeService":self.runtime,
             "activation":self.frontend.as_ref().filter(|_| self.enabled).map(frontend::activation),
+            "serviceBindings":self.enabled.then_some(&self.selections),
             "editors":self.enabled.then_some(&self.editors),"views":self.enabled.then_some(&self.views),
             "compatible":self.assessment.problem.is_none(),"requires":self.requires,
             "platform":self.assessment.view(),"runtime":self.assessment.node.as_ref().map(Node::view),
@@ -840,6 +843,7 @@ impl Catalog {
                 plugins.push(plugin);
             }
         }
+        service::selection::attach(&home, &mut plugins, &mut warnings);
         service::resolve(&mut plugins, change.as_ref(), &mut prefs)?;
         if let Some(c) = change {
             if !seen.contains(&c.name) {

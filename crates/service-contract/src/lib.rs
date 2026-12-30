@@ -9,17 +9,42 @@ use std::collections::BTreeSet;
 
 const INVALID: &str = "服务契约标识、注册方法或数据结构无效。";
 const MAX_METHODS: usize = 512;
+/// A publisher identifies the namespace of a contract. It authenticates
+/// neither an installed package nor its right to execute a method.
+pub fn valid_reference(publisher: &str, id: &str) -> bool {
+    (1..=128).contains(&publisher.len())
+        && publisher.split('.').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        })
+        && valid_id(id)
+}
+
+fn valid_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-./".contains(&c))
+}
+
 pub fn validate(contract: &Value) -> Result<(), String> {
+    if let Some(publisher) = contract.get("publisher")
+        && !publisher
+            .as_str()
+            .zip(contract["contractId"].as_str())
+            .is_some_and(|(p, id)| valid_reference(p, id))
+    {
+        return Err(INVALID.into());
+    }
     // Legacy manifests have no negotiated schema vocabulary.
     let Some(id) = contract.get("contractId") else {
         return Ok(());
     };
-    if !id.as_str().is_some_and(|s| {
-        !s.is_empty()
-            && s.len() <= 128
-            && s.bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"_-./".contains(&c))
-    }) {
+    if !id.as_str().is_some_and(valid_id) {
         return Err(INVALID.into());
     }
     let operations = contract["operations"]
@@ -27,6 +52,11 @@ pub fn validate(contract: &Value) -> Result<(), String> {
         .filter(|m| !m.is_empty() && m.len() <= MAX_METHODS)
         .ok_or(INVALID)?;
     for (name, rule) in operations {
+        // The old owner probe identifies its target by a bare service name.
+        // A published contract must never consult a legacy singleton this way.
+        if contract.get("publisher").is_some() && rule.get("runAuthority").is_some() {
+            return Err(format!("方法 {name} 不能按旧服务名查询运行归属。"));
+        }
         if !valid_tool_id(name)
             || !rule.is_object()
             || rule.get("optional").is_some_and(|v| !v.is_boolean())
@@ -81,6 +111,7 @@ pub fn digest(contract: &Value) -> String {
                 || matches!(
                     key.as_str(),
                     "contractId"
+                        | "publisher"
                         | "requires"
                         | "initializer"
                         | "resume"

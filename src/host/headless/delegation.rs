@@ -130,7 +130,7 @@ fn a_shared_service_does_not_gain_an_ambient_grant_from_a_delegated_method() {
 impl Fixture {
     fn proposal(&self, req: &Request) -> Result<Box<services::delegation::Offer>, String> {
         let catalog = self.ext.directory.snapshot();
-        let provider = catalog.runtime("relay").unwrap();
+        let provider = catalog.legacy_runtime("relay").unwrap();
         services::delegation::Offer::prepare(&catalog, &self.ext.tools, &provider, req)
     }
     fn approve(&self) -> services::Admission {
@@ -328,7 +328,7 @@ fn delegated_service_has_no_direct_tool_handle_or_receipt_even_with_a_matching_s
     f.hub.route(&f.a, admission);
     assert_eq!(f.reply()["value"]["artifact"], "stored:client-a");
     let catalog = f.ext.directory.snapshot();
-    let provider = catalog.runtime("relay").unwrap();
+    let provider = catalog.legacy_runtime("relay").unwrap();
     let grants = ToolGrant::parse(&provider.contract["toolSets"]).unwrap();
     let grant = &grants["send"];
     let record = fs::read_dir(f.home.0.join("tool-receipts"))

@@ -131,6 +131,12 @@ impl Publisher {
     ) -> Result<Arc<Publication>, String> {
         let previous = self.0.snapshot();
         let revision = previous.revision + 1;
+        let prior_choices: BTreeMap<_, _> = previous
+            .plugins
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| (&p.name, &p.selections))
+            .collect();
         let activations = catalog
             .plugins
             .iter()
@@ -138,6 +144,7 @@ impl Publisher {
             .map(|p| {
                 let activation = previous
                     .activation(&p.name, &p.stamp)
+                    .filter(|_| prior_choices.get(&p.name).copied() == Some(&p.selections))
                     .cloned()
                     .unwrap_or_else(|| Activation::new(&p.name, &p.stamp));
                 (p.name.clone(), activation)
@@ -164,12 +171,16 @@ impl Publisher {
 }
 
 impl Catalog {
-    fn runtime_plugin(&self, id: &str) -> Option<&Plugin> {
+    fn runtime_plugin(
+        &self,
+        id: &str,
+        accepts: impl Fn(&Plugin, &Value) -> bool,
+    ) -> Option<&Plugin> {
         let mut matches = self.plugins.iter().filter(|p| {
             p.services_ready()
                 && p.runtime
                     .as_ref()
-                    .is_some_and(|spec| spec["provides"].get(id).is_some())
+                    .is_some_and(|spec| spec["provides"].get(id).is_some() && accepts(p, spec))
         });
         let p = matches.next()?;
         matches.next().is_none().then_some(p)
@@ -252,14 +263,49 @@ impl Publication {
     // or keep using a channel after its provider has lost the grant.
     pub(crate) fn runtime_enabled(&self, provider: &Provider) -> bool {
         self.active(&provider.activation)
-            && self.runtime_plugin(&provider.id).is_some_and(|p| {
-                p.name == provider.activation.name && p.stamp == provider.activation.stamp
-            })
+            && self
+                .runtime_plugin(&provider.id, |p, spec| {
+                    p.name == provider.activation.name
+                        && p.stamp == provider.activation.stamp
+                        && spec["provides"][&provider.id] == provider.version
+                })
+                .is_some()
     }
-    /// Ordinary RPCs need a single contract. Do not clone the other providers
-    /// or assemble a full catalog on the WebView thread.
-    pub(crate) fn runtime(&self, id: &str) -> Option<Provider> {
-        self.provider(self.runtime_plugin(id)?)
+
+    fn consumer(&self, caller: &Activation) -> Option<&Plugin> {
+        if !self.active(caller) {
+            return None;
+        }
+        self.plugins
+            .iter()
+            .find(|p| p.name == caller.name && p.frontend.is_some())
+    }
+
+    pub(crate) fn bound(&self, caller: &Activation, provider: &Provider) -> bool {
+        self.consumer(caller).is_some_and(|p| p.bound_to(provider))
+    }
+
+    pub(crate) fn serving(&self, caller: &Activation, id: &str) -> Option<Provider> {
+        let consumer = self.consumer(caller)?;
+        let plugin = self.runtime_plugin(id, |p, spec| {
+            consumer.routes_to(id, &p.name, &p.stamp, &spec["contract"])
+        })?;
+        self.provider(plugin)
+    }
+
+    pub(crate) fn service_for(&self, params: &Value, id: &str) -> Option<Provider> {
+        self.serving(self.caller(params)?, id)
+    }
+
+    pub(crate) fn installed_service(&self, id: &str, stamp: &str) -> Option<Provider> {
+        self.provider(self.runtime_plugin(id, |p, _| p.stamp == stamp)?)
+    }
+    /// Legacy runAuthority has no publisher, version or binding. A newly
+    /// installed published contract must never answer one of its probes.
+    pub(crate) fn legacy_runtime(&self, id: &str) -> Option<Provider> {
+        self.provider(
+            self.runtime_plugin(id, |_, spec| spec["contract"].get("publisher").is_none())?,
+        )
     }
     pub(crate) fn runtimes(&self) -> Vec<Provider> {
         self.plugins

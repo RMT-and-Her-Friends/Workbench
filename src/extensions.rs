@@ -112,6 +112,24 @@ impl Extensions {
         Ok(self.after_scan(publication))
     }
 
+    pub(crate) fn select_provider(
+        &self,
+        proposal: plugins::service::selection::Proposal,
+    ) -> Result<Value, String> {
+        let mut retired = self
+            .loading
+            .try_lock()
+            .map_err(|_| "插件正在刷新，请稍后重试。")?;
+        self.tools.prepare(&mut retired, None)?;
+        let mut catalog = Catalog::load(&self.root, &self.bundled, None)?;
+        proposal.apply(&self.directory.snapshot(), &mut catalog, &self.root)?;
+        let publication = self
+            .publish(catalog, &mut retired)
+            .map_err(|_| "选择已写入，发布目录失败。请刷新核对，暂勿启用消费方。")?;
+        drop(retired);
+        Ok(self.after_scan(publication))
+    }
+
     fn after_scan(&self, publication: Arc<Publication>) -> Value {
         if !publication.tools_ready() {
             self.probe(&publication);

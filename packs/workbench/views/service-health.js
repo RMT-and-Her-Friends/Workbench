@@ -24,12 +24,16 @@ export function describe(service){
   const evidence={legacy:'旧协议，仅能核对清单',verified:'已核对版本、契约和注册方法',declared:'尚未核对进程注册',rejected:'服务注册不符合声明'}
   if(evidence[service.registration])result.push(line(evidence[service.registration],service.registration==='rejected'))
   if(service.startupIssue)result.push(line(service.startupIssue,true))
+  // Uncertain outcomes belong to the installation even between connections.
+  if(d.unknownWrites||d.moreUnknown){
+    const count=d.moreUnknown?(d.unknownWrites?'至少 '+d.unknownWrites+' 个':''):d.unknownWrites+' 个'
+    result.push(line('最近半小时有 '+count+'写入待核对，请保留草稿。',true))
+  }
   if(!d.instance)return result
   const actions=[d.runs+' 个运行',d.calls+' 个请求']
   if(d.lastResponseMs!=null)actions.push('上次响应在'+ago(d.lastResponseMs))
   if(d.lastTimeout)actions.push(ago(d.lastTimeout.ageMs)+(causes[d.lastTimeout.kind]||'超时'))
   result.push(line(actions.join(' · ')))
-  if(d.unknownWrites)result.push(line('最近半小时有 '+d.unknownWrites+(d.moreUnknown?'+':'')+' 个写入待核对，请保留草稿。',true))
   if(background==='failed')result.push(line('后台初始化或恢复失败，请核对原任务后再恢复服务。',true))
   if(background==='resuming')result.push(line('正在等待后台恢复确认。'))
   if(background==='manual')result.push(line('后台初始化需要人工处理。请先核对上次操作结果。',true))

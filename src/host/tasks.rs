@@ -358,10 +358,9 @@ impl Service {
         let matches_owner =
             |t: &Task| !id.is_empty() && t.owner.as_deref() == Some(id) && p["source"] == t.source;
         if request.method != "tasks.control"
-            && (p["source"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("plugin:") || s.starts_with("process:"))
-                || (request.method == "tasks.report" && id.starts_with("ext:")))
+            && (p["source"].as_str().is_some_and(|s| {
+                s.starts_with("plugin:") || s.starts_with("process:") || s.starts_with("service:")
+            }) || (request.method == "tasks.report" && id.starts_with("ext:")))
         {
             return Err(INVALID.into());
         }

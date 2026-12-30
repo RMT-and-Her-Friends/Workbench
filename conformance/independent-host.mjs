@@ -49,6 +49,9 @@ try{
   process.stdout.write(output)
   assert.match(output,/test result: ok\. \d+ passed; 0 failed/)
   for(const scenario of ['starts_and_settles_one_run_without_a_window','portable_provider_computes_and_isolates_consecutive_calls',
+    'providers::separate_clients_keep_their_selected_process_through_refresh_disable_and_restart',
+    'providers::same_contract_cannot_share_recovery_tickets_or_unconfirmed_writes',
+    'providers::changing_either_installation_requires_a_new_choice',
     'admission::admitted_service_reconciles_a_lost_receipt_without_starting_a_second_task',
     'admission::unresponsive_view_cannot_block_registration_or_consume_an_interruption',
     'admission::unconfirmed_project_registration_cannot_create_output_or_start_a_command',
@@ -58,7 +61,7 @@ try{
     'delegation::revocation_during_handshake_prevents_delivery_of_the_reviewed_input_itself',
     'rejected_handshake_never_sends_a_business_request_or_raw_stderr','blocked_first_write_obeys_the_handshake_deadline'])
     assert.ok(output.includes(test+scenario+' ... ok'),scenario)
-  console.log('PASS 独立宿主与更新器、示例服务、任务回执和逐次委托。未复制 '+omitted.join('、'))
+  console.log('PASS 独立宿主与更新器、示例服务、多提供方、任务回执和逐次委托。未复制 '+omitted.join('、'))
 }finally{
   rmSync(cwd,{recursive:true,force:true})
 }

@@ -18,7 +18,7 @@ use crate::{
     mcp::Registry,
     plugins::{
         Activation, Catalog, Directory, Publication,
-        service::{Access, Provider},
+        service::{Access, Provider, Slot},
     },
 };
 use rmt_protocol::Request;
@@ -151,7 +151,11 @@ impl Provider {
         {
             return None;
         }
-        data["source"] = json!(source);
+        data["source"] = if self.contract["publisher"].is_string() {
+            json!(format!("service:{}", self.activation.name))
+        } else {
+            json!(source)
+        };
         // Preserve host-owned routing, timestamps and history. Service input
         // never gets to impersonate a process pipeline or attach its files.
         let record = data.as_object_mut()?;
@@ -258,13 +262,13 @@ pub struct Hub {
     tools: Arc<Registry>,
     output: Output,
     epoch: Arc<Mutex<String>>,
-    workers: HashMap<String, Worker>,
-    monitors: HashMap<String, Arc<health::Monitor>>,
+    workers: HashMap<Slot, Worker>,
+    monitors: HashMap<Slot, Arc<health::Monitor>>,
     outcomes: health::Outcomes,
-    background: HashMap<String, Background>,
+    background: HashMap<Slot, Background>,
     allow_background: bool,
     retiring: HashMap<String, PendingRetirement>,
-    recoveries: HashMap<String, recovery::Case>,
+    recoveries: HashMap<Slot, recovery::Case>,
     check: Option<Check>,
     owners: Vec<OwnerCheck>,
     inspections: Vec<discovery::Inspection>,
@@ -320,17 +324,29 @@ impl Hub {
         self.processes
             .handle(&self.directory, &self.output, &self.root, req)
     }
+    fn unconfirmed(&self, slot: &Slot) -> bool {
+        self.monitors
+            .iter()
+            .any(|(id, h)| id.overlaps(slot) && h.unconfirmed.load(Ordering::Acquire))
+    }
     fn worker(&mut self, p: Provider) -> Result<&mut Worker, String> {
-        let id = p.id.clone();
-        if self.retiring.values().any(|old| old.service == id) {
+        let id = p.slot();
+        if self
+            .retiring
+            .values()
+            .any(|old| old.slots.iter().any(|s| s.key.overlaps(&id)))
+        {
             return Err("旧服务仍在停用，请重新发现。".into());
         }
-        if self
-            .monitors
-            .get(&id)
-            .is_some_and(|h| h.unconfirmed.load(Ordering::Acquire))
-        {
+        if self.unconfirmed(&id) {
             return Err("旧进程组退出状态未核实，请完全退出工作台后重试。".into());
+        }
+        if self
+            .workers
+            .iter()
+            .any(|(key, w)| key.overlaps(&id) && w.provider().activation != p.activation)
+        {
+            return Err("服务正在替换，请重新发现".into());
         }
         if let Some(w) = self.workers.get(&id) {
             if !w.provider().same_endpoint(&p) || !w.live() {
@@ -378,11 +394,14 @@ impl Hub {
         // discard its monitor while either owner can still be finishing.
         self.monitors.retain(|id, record| {
             self.workers.contains_key(id)
-                || self.retiring.values().any(|old| old.service == *id)
+                || self
+                    .retiring
+                    .values()
+                    .any(|old| old.slots.iter().any(|s| s.key == *id))
                 || record.unconfirmed.load(Ordering::Acquire)
                 || all
                     .iter()
-                    .any(|p| p.id == *id && p.activation == record.activation)
+                    .any(|p| p.slot() == *id && p.activation == record.activation)
         });
         self.outcomes.prune(Instant::now());
         if !self.allow_background {
@@ -390,19 +409,19 @@ impl Hub {
         }
         self.background.retain(|key, b| {
             all.iter()
-                .any(|p| p.background && p.id == *key && p.activation == b.activation)
+                .any(|p| p.background && p.slot() == *key && p.activation == b.activation)
         });
         for p in all {
             if !p.background
                 || self.busy(&p.activation.name)
                 || self
                     .monitors
-                    .get(&p.id)
+                    .get(&p.slot())
                     .is_some_and(|m| m.activation == p.activation && m.rejection().is_some())
             {
                 continue;
             }
-            let key = p.id.clone();
+            let key = p.slot();
             if !self.workers.contains_key(&key) && p.startup_issue(&catalog, &self.tools).is_some()
             {
                 continue;
@@ -445,7 +464,7 @@ impl Hub {
                     "error",
                     "",
                     "后台服务启动失败",
-                    json!({"service":key,"error":error}),
+                    json!({"plugin":key.package,"service":key.service,"version":key.major,"error":error}),
                 );
             }
         }
@@ -563,28 +582,38 @@ impl Hub {
         let stamp = stamp.as_str()?;
         let catalog = self.directory.snapshot();
         let activation = catalog.activation(name, stamp)?.clone();
-        let spec = catalog.runtime_spec(name, stamp)?;
-        let service = spec["provides"].as_object()?.keys().next()?.clone();
-        let worker = self
-            .workers
-            .extract_if(|_, w| w.provider().activation == activation)
-            .next()
-            .map(|(_, w)| {
-                w.stop();
-                w
+        let mut slots = Vec::new();
+        let mut workers = Vec::new();
+        for provider in catalog
+            .runtimes()
+            .into_iter()
+            .filter(|p| p.activation == activation)
+        {
+            let key = provider.slot();
+            let worker = self.workers.remove(&key);
+            slots.push(RetiringSlot {
+                key,
+                stopped: worker.is_some(),
+                resumable: provider.contract["resume"] == true,
             });
+            if let Some(w) = worker {
+                w.stop();
+                workers.push(w);
+            }
+        }
+        if slots.is_empty() {
+            return None;
+        }
         let (result, outcome) = mpsc::channel();
         self.retiring.insert(
             name.into(),
             PendingRetirement {
-                service,
                 activation,
-                stopped: worker.is_some(),
-                resumable: spec["contract"]["resume"] == true,
+                slots,
                 outcome,
             },
         );
-        Some(Retirement { worker, result })
+        Some(Retirement { workers, result })
     }
     pub fn stop_all(&self) {
         for worker in self.workers.values() {
@@ -630,29 +659,30 @@ impl Hub {
         let params = &req.params["params"];
         let catalog = self.directory.snapshot();
         let provider = catalog
-            .runtime(name)
+            .serving(&admission.binding.caller, name)
             .ok_or_else(|| format!("服务 {name} 未安装、已停用或存在冲突"))?;
+        let slot = provider.slot();
         if !admission.binding.current(&catalog, &provider, req) {
             return Err("服务或调用方已重新启用，请重新发起调用。".into());
         }
-        if self.workers.get(name).is_none_or(Worker::finished)
+        if self.workers.get(&slot).is_none_or(Worker::finished)
             && let Some(reason) = provider.startup_issue(&catalog, &self.tools)
         {
             return Err(reason);
         }
-        if self.workers.get(name).is_some_and(Worker::finished)
+        if self.workers.get(&slot).is_some_and(Worker::finished)
             || (provider.background
                 && self.allow_background
                 && !self
                     .background
-                    .get(name)
+                    .get(&slot)
                     .is_some_and(|b| b.activation == provider.activation))
         {
             self.maintain();
         }
         if self
             .background
-            .get(name)
+            .get(&slot)
             .is_some_and(|b| b.activation == provider.activation && !b.accepts_calls())
         {
             return Err("后台服务正在恢复或恢复失败，请查看服务状态。".into());
@@ -666,7 +696,7 @@ impl Hub {
         if req.params["providerStamp"] != provider.activation.stamp
             || self
                 .workers
-                .get(name)
+                .get(&slot)
                 .is_some_and(|w| !w.provider().same_endpoint(&provider))
         {
             return Err("服务已变化，请重试".into());
@@ -677,10 +707,10 @@ impl Hub {
             .with_frontend(caller, stamp, |m| {
                 let registration = self
                     .monitors
-                    .get(name)
+                    .get(&slot)
                     .filter(|h| {
                         h.activation == provider.activation
-                            && self.workers.get(name).is_some_and(Worker::online)
+                            && self.workers.get(&slot).is_some_and(Worker::online)
                     })
                     .and_then(|h| h.registered());
                 let access = Access::new(m, &provider, registration);
@@ -702,7 +732,8 @@ impl Hub {
         }
         if resolved_owner.is_none()
             && let Some(authority) = spec["runAuthority"].as_str()
-            && let Some(worker) = self.workers.get_mut(authority)
+            && let Some(source) = catalog.legacy_runtime(authority)
+            && let Some(worker) = self.workers.get_mut(&source.slot())
         {
             if self.owners.len() >= 128 {
                 return Err("等待服务确认的请求过多".into());
@@ -736,7 +767,7 @@ impl Hub {
             .map(str::to_owned);
         let initialize = self
             .background
-            .get(name)
+            .get(&slot)
             .filter(|_| {
                 Initializer::for_provider(&catalog, &provider)
                     .is_some_and(|init| init.matches(caller, stamp, action))
@@ -769,28 +800,33 @@ impl Hub {
 
 // Stopping a worker precedes the catalog transaction. A failed commit must
 // not create a fresh opportunity to replay startup on that same revision.
-struct PendingRetirement {
-    service: String,
-    activation: Activation,
+struct RetiringSlot {
+    key: Slot,
     stopped: bool,
     resumable: bool,
+}
+struct PendingRetirement {
+    activation: Activation,
+    slots: Vec<RetiringSlot>,
     outcome: mpsc::Receiver<bool>,
 }
 impl PendingRetirement {
-    fn apply(&self, states: &mut HashMap<String, Background>, now: Instant) -> bool {
+    fn apply(&self, states: &mut HashMap<Slot, Background>, now: Instant) -> bool {
         let committed = match self.outcome.try_recv() {
             Err(mpsc::TryRecvError::Empty) => return false,
             Err(mpsc::TryRecvError::Disconnected) => false,
             Ok(value) => value,
         };
-        if let Some(state) = states
-            .get_mut(&self.service)
-            .filter(|s| s.activation == self.activation)
-        {
-            if committed {
-                states.remove(&self.service);
-            } else if self.stopped {
-                state.disconnected(self.resumable, now);
+        for slot in &self.slots {
+            if let Some(state) = states
+                .get_mut(&slot.key)
+                .filter(|s| s.activation == self.activation)
+            {
+                if committed {
+                    states.remove(&slot.key);
+                } else if slot.stopped {
+                    state.disconnected(slot.resumable, now);
+                }
             }
         }
         true
@@ -798,13 +834,13 @@ impl PendingRetirement {
 }
 
 pub struct Retirement {
-    worker: Option<Worker>,
+    workers: Vec<Worker>,
     result: mpsc::Sender<bool>,
 }
 impl Retirement {
     pub fn finish(&mut self) {
         // Called by the reload thread before it publishes a new catalog.
-        drop(self.worker.take());
+        self.workers.clear();
     }
     pub fn complete(self, committed: bool) {
         let _ = self.result.send(committed);
@@ -819,14 +855,15 @@ mod tests {
         // The process group API can fail to verify termination. Retain the
         // original monitor as a real supervisor would while finishing.
         pub(crate) fn delayed_exit_failure(&self, id: &str) -> impl FnOnce() + use<> {
-            let record = self.monitors[id].clone();
+            let slot = self.directory.snapshot().legacy_runtime(id).unwrap().slot();
+            let record = self.monitors[&slot].clone();
             move || record.unconfirmed.store(true, Ordering::Release)
         }
 
         // Drive the real transport with a synthetic greeting. The installed
         // fixture, its process, and all admission checks remain unchanged.
         pub(crate) fn start_fixture(&mut self, id: &str, setup: impl FnOnce(&mut Provider)) {
-            let mut provider = self.directory.snapshot().runtime(id).unwrap();
+            let mut provider = self.directory.snapshot().legacy_runtime(id).unwrap();
             setup(&mut provider);
             self.worker(provider).unwrap();
         }
@@ -849,13 +886,21 @@ mod tests {
             let activation = Activation::sample("test", "s");
             let state = Background::new(&activation, now);
             state.attempt.dispatched();
-            let mut states = HashMap::from([("example".into(), state)]);
+            let key = Slot {
+                package: "test".into(),
+                service: "example".into(),
+                major: 1,
+                legacy: true,
+            };
+            let mut states = HashMap::from([(key.clone(), state)]);
             let (tx, outcome) = mpsc::channel();
             let pending = PendingRetirement {
-                service: "example".into(),
                 activation,
-                stopped: true,
-                resumable: true,
+                slots: vec![RetiringSlot {
+                    key: key.clone(),
+                    stopped: true,
+                    resumable: true,
+                }],
                 outcome,
             };
             assert!(!pending.apply(&mut states, now));
@@ -864,8 +909,8 @@ mod tests {
             if success {
                 assert!(states.is_empty());
             } else {
-                assert_eq!(states["example"].method(), "runtime.resume");
-                assert!(!states["example"].accepts_calls());
+                assert_eq!(states[&key].method(), "runtime.resume");
+                assert!(!states[&key].accepts_calls());
             }
         }
     }
@@ -960,7 +1005,7 @@ mod tests {
                     |_| Ok(()),
                 )
                 .unwrap()
-                .runtime("echo")
+                .legacy_runtime("echo")
                 .unwrap()
         };
         let p = activate();
@@ -987,18 +1032,31 @@ mod tests {
                 &home,
             )
             .unwrap();
-            let output = service
-                .command_with(|key| bindings.get(key).map(Into::into))
+            // Launch through the production process group. Command::output
+            // attaches the child to the test runner's console on Windows.
+            use std::{io::Read, process::Stdio};
+            let mut child = tree::Tree::spawn(
+                service
+                    .command_with(|key| bindings.get(key).map(Into::into))
+                    .unwrap()
+                    .current_dir(&root)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped()),
+            )
+            .unwrap();
+            let mut bytes = Vec::new();
+            child
+                .child
+                .stdout
+                .take()
                 .unwrap()
-                .output()
+                .take(4096)
+                .read_to_end(&mut bytes)
                 .unwrap();
-            assert!(
-                output.status.success(),
-                "fixture returned {}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            );
-            serde_json::from_slice::<Value>(&output.stdout).unwrap()
+            let status = child.child.wait().unwrap();
+            assert!(child.reap(), "fixture group did not exit");
+            assert!(status.success(), "fixture returned {status}");
+            serde_json::from_slice::<Value>(&bytes).unwrap()
         };
         assert_eq!(
             probe(&p),

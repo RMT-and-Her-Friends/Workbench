@@ -142,24 +142,51 @@ impl TryFrom<String> for Source {
     }
 }
 
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Endpoint {
+    pub service: String,
+    pub version: u64,
+    pub publisher: Option<String>,
+    pub contract_id: Option<String>,
+}
 #[derive(Default)]
-pub(crate) struct Sources(BTreeMap<Source, (String, Vec<ToolGrant>)>);
+pub(crate) struct Sources(BTreeMap<Source, (Endpoint, Vec<ToolGrant>)>);
 impl Sources {
     pub fn new() -> Self {
         let mut sources = Self::default();
         sources.0.insert(Source::view(), Default::default());
         sources
     }
-    pub fn add(&mut self, caller: &str, stamp: &str, service: &str, grant: ToolGrant) {
+    pub fn add(&mut self, caller: &str, stamp: &str, endpoint: &Endpoint, grant: ToolGrant) {
         let source = Source::service(grant.set.domain(), caller, stamp);
         self.0
             .entry(source)
-            .or_insert_with(|| (service.to_owned(), vec![]))
+            .or_insert_with(|| (endpoint.clone(), vec![]))
             .1
             .push(grant);
     }
     pub fn iter(&self) -> impl Iterator<Item = &Source> {
         self.0.keys()
+    }
+    pub(crate) fn for_service(
+        &self,
+        caller: &str,
+        stamp: &str,
+        service: &str,
+        version: u64,
+    ) -> Value {
+        Value::Object(
+            self.0
+                .iter()
+                .filter(|(source, (endpoint, _))| {
+                    source.matches(caller, stamp)
+                        && endpoint.service == service
+                        && endpoint.version == version
+                })
+                .map(|(source, _)| (source.domain.name().to_owned(), json!(source)))
+                .collect(),
+        )
     }
     pub fn permits(&self, source: &Source, tool: Option<&Value>) -> bool {
         let Some((_, grants)) = self.0.get(source) else {
@@ -181,13 +208,18 @@ impl Sources {
     pub fn catalog(&self) -> Vec<Value> {
         self.0
             .iter()
-            .map(|(source, (service, _))| {
+            .map(|(source, (endpoint, _))| {
                 let mut row = json!({"id":source, "label":source.domain.label()});
                 if source.domain != Domain::View {
                     row["set"] = json!(source.domain);
                     row["caller"] = json!(source.caller);
                     row["callerStamp"] = json!(source.stamp);
-                    row["service"] = json!(service);
+                    // An old name-only consumer may see only its original
+                    // singleton. Never alias another installation to it.
+                    if endpoint.publisher.is_none() {
+                        row["service"] = json!(endpoint.service);
+                    }
+                    row["endpoint"] = json!(endpoint);
                 }
                 row
             })

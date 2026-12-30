@@ -302,3 +302,14 @@ fn failures_are_independent_of_recent_history_and_owner_namespaces() {
     call(&mut s, "ack", json!({"id":id,"count":1})).unwrap();
     assert_eq!(s.counts(), (0, 0));
 }
+
+#[test]
+fn page_cannot_claim_reserved_service_task_origins() {
+    let mut s = Service::default();
+    s.begin("page");
+    for source in ["service:north", "plugin:left", "process:app"] {
+        assert!(report(&mut s, source, "a", "start", "running").is_err());
+    }
+    assert_eq!(s.counts(), (0, 0));
+    report(&mut s, "meter", "a", "start", "running").unwrap();
+}

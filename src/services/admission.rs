@@ -27,8 +27,11 @@ impl Gateway {
     pub(crate) fn admit(&self, req: &mut Request) -> Result<(Admission, Value), String> {
         let admitted = tick();
         let catalog = self.snapshot().ok_or(CHANGED)?;
+        let caller = catalog
+            .caller(&req.params)
+            .ok_or("调用方已停用或发生变化。")?;
         let provider = catalog
-            .runtime(req.params["service"].as_str().ok_or("缺少服务名")?)
+            .serving(caller, req.params["service"].as_str().ok_or("缺少服务名")?)
             .ok_or("找不到可用服务，请重新发现。")?;
         req.params["providerStamp"] = json!(provider.activation.stamp);
         req.params["admittedAt"] = json!(admitted);
@@ -55,7 +58,7 @@ impl Gateway {
             && let Some(verify) = params.get_mut("verify")
         {
             let provider = catalog
-                .runtime(verify["service"].as_str().ok_or(CHANGED)?)
+                .serving(caller, verify["service"].as_str().ok_or(CHANGED)?)
                 .filter(|p| {
                     verify["stamp"] == p.activation.stamp
                         && p.activation.matches_hint(verify.get("activationId"))
@@ -91,7 +94,7 @@ impl Binding {
             && provider.version == self.version
             && req.params["caller"] == self.caller.name
             && req.params["stamp"] == self.caller.stamp
-            && catalog.active(&self.caller)
+            && catalog.bound(&self.caller, provider)
             && catalog.runtime_enabled(provider)
     }
 }
@@ -150,7 +153,7 @@ impl Hub {
     pub(crate) fn capture(&self, req: &Request) -> Admission {
         let catalog = self.directory.snapshot();
         let provider = catalog
-            .runtime(req.params["service"].as_str().unwrap())
+            .service_for(&req.params, req.params["service"].as_str().unwrap())
             .unwrap();
         Admission::capture(&catalog, &provider, req).unwrap()
     }

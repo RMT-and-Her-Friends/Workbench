@@ -20,7 +20,7 @@ function pick(object,keys){
   return Object.fromEntries(keys.filter(key=>Object.hasOwn(object,key)).map(key=>[key,object[key]]))
 }
 export function contractDigest(contract){
-  const wire=pick(contract,['contractId','requires','initializer','resume','quiesce','events'])
+  const wire=pick(contract,['publisher','contractId','requires','initializer','resume','quiesce','events'])
   wire.operations=Object.fromEntries(Object.entries(contract.operations).map(([name,rule])=>[name,
     pick(rule,['optional','params','result','requires','write','receipt','picker','approval','runAuthority','delegation'])]))
   if(Object.values(wire.operations).some(rule=>Object.hasOwn(rule,'delegation'))&&Object.hasOwn(contract,'toolSets'))

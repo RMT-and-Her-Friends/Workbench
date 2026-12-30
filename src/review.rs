@@ -12,6 +12,12 @@ pub struct Plan {
     pub text: String,
 }
 impl Plan {
+    pub(crate) fn selection(text: &str) -> Self {
+        Self {
+            kind: "binding",
+            text: text.into(),
+        }
+    }
     pub(crate) fn delegation(text: &str) -> Self {
         Self {
             kind: "delegation",
@@ -322,6 +328,7 @@ impl Pending {
             "permission" => "若梦兔 · 确认信任",
             "decision" => "若梦兔 · 确认授权",
             "delegation" => "若梦兔 · 确认一次工具委托",
+            "binding" => "若梦兔 · 选择服务提供方",
             _ => return Err(raw),
         };
         #[cfg(all(windows, debug_assertions, feature = "architecture-e2e"))]

@@ -196,7 +196,8 @@ addEventListener('message',async function init(event){
       const info=await call('discover',id,v)
       if(!info)return undefined
       const operations=Object.freeze(info.operations)
-      return Object.freeze({version:v,registration:info.registration,contractId:info.contractId,operations,supports:op=>operations.includes(op),
+      return Object.freeze({version:v,registration:info.registration,contractId:info.contractId,
+        providerName:info.providerName,publisher:info.publisher,toolSources:Object.freeze({...info.toolSources}),operations,supports:op=>operations.includes(op),
         call:(op,data,opts)=>services.call(id,v,op,data,opts,info.provider),
         on:(topic,fn)=>services.subscribe(id,v,topic,fn,info.provider)})
     },

@@ -13,11 +13,14 @@ import {markdown} from './markdown.js'
 import {draftBook} from './drafts.js'
 import {conversationSession} from './conversation-session.js'
 
-export function activate(ctx){
+export async function activate(ctx){
+  const provider=await ctx.services.discover('ai',1)
+  ctx.signal.throwIfAborted()
+  if(!provider)throw Error('对话服务已变化，请重新打开工作区。')
   ctx.workspace.bindKeys(keymap)
   const {uuid,commands,collapse}=ctx.workspace
   const taskService=ctx.tasks
-  ctx.onDispose(attachToolPicker())
+  ctx.onDispose(attachToolPicker(provider.toolSources.interactive))
   role('model-picker').append(glyph('down'))
   role('rename').append(glyph('pen'))
   const main = find('main'), thread = find('.thread'), messages = find('.messages'), nav = find('nav')

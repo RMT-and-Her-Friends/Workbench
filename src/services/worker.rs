@@ -271,7 +271,7 @@ impl Connection {
             let issue = caller
                 .as_ref()
                 .and_then(|(activation, epoch, op, authority)| {
-                    if !catalog.active(activation) {
+                    if !catalog.bound(activation, &self.provider) {
                         return Some("调用方已停用或发生变化。".into());
                     }
                     if authority.as_ref().is_some_and(|grant| !grant.current()) {
@@ -506,7 +506,8 @@ impl Connection {
                     continue;
                 }
                 if let Destination::Page(page) = &flight.dest
-                    && (!catalog.active(&page.caller) || *self.epoch.lock().unwrap() != page.epoch)
+                    && (!catalog.bound(&page.caller, p)
+                        || *self.epoch.lock().unwrap() != page.epoch)
                 {
                     flight.uncertain(&self.monitor);
                     flight.fail(

@@ -86,9 +86,9 @@ impl Hub {
         let provider = self
             .directory
             .snapshot()
-            .runtime(id)
-            .filter(|pvd| p["stamp"] == pvd.activation.stamp)
+            .installed_service(id, p["stamp"].as_str().ok_or(STALE)?)
             .ok_or(STALE)?;
+        let id = &provider.slot();
         let action = p["action"].as_str().ok_or(STALE)?;
         match action {
             "prepare" => {
@@ -115,7 +115,7 @@ impl Hub {
                 }
                 let probe = worker.prepare()?;
                 self.recoveries.insert(
-                    id.into(),
+                    id.clone(),
                     Case {
                         activation: provider.activation,
                         instance: worker.instance().into(),
@@ -192,7 +192,7 @@ impl Hub {
         }
         let attempt = self
             .background
-            .get_mut(&provider.id)
+            .get_mut(&provider.slot())
             .filter(|b| b.activation == provider.activation)
             .and_then(|b| b.reconnect(provider.contract["resume"] == true));
         let worker = self.worker(provider)?;
@@ -218,7 +218,7 @@ impl Hub {
             let Some(provider) = self
                 .directory
                 .snapshot()
-                .runtime(&id)
+                .installed_service(&id.service, &case.activation.stamp)
                 .filter(|p| p.activation == case.activation)
             else {
                 if let Step::Checking { request, .. } = &case.step {
@@ -280,7 +280,7 @@ impl Hub {
                     if worker.is_some_and(Worker::online)
                         && background.is_none_or(Background::accepts_calls)
                     {
-                        self.output.packet(json!({"epoch":epoch,"event":"services.recovered","data":{"service":id,"stamp":case.activation.stamp}}));
+                        self.output.packet(json!({"epoch":epoch,"event":"services.recovered","data":{"service":id.service,"stamp":case.activation.stamp}}));
                         continue;
                     }
                     if worker.is_none()

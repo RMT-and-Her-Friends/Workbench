@@ -199,7 +199,7 @@ fn plan(
         .get("extensions")
         .and_then(|v| v.get("local.rmt.workbench"));
     if let Some(settings) = settings {
-        tool_declarations(settings)?;
+        declarations(settings)?;
     }
     if let Some(spec) = settings.and_then(|m| m.get("runtimeService")) {
         let entry = service::validate(spec)?;

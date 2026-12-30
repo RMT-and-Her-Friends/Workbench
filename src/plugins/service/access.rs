@@ -36,8 +36,9 @@ impl<'a> Access<'a> {
         }
     }
     pub fn listed(&self) -> bool {
-        self.consumer["requiresServices"][self.id] == self.version
-            || self.consumer["uses"][self.id] == self.version
+        (self.consumer["requiresServices"][self.id] == self.version
+            || self.consumer["uses"][self.id] == self.version)
+            && super::selection::accepts(self.consumer, self.id, self.contract)
     }
     pub fn authorize(&self, method: &str) -> Result<(), String> {
         self.authorized_tool(method).map(drop)

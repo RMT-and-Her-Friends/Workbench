@@ -128,3 +128,33 @@ fn bounded_alternatives_are_checked_and_match_the_node_digest() {
         assert!(validate(&c).is_err());
     }
 }
+
+#[test]
+fn publisher_is_part_of_registration_and_cannot_claim_an_unqualified_authority() {
+    let mut c = contract();
+    for invalid in [
+        "",
+        "Sample.lab",
+        ".sample",
+        "bad..lab",
+        "-bad",
+        "sample-",
+        "a/b",
+    ] {
+        c["publisher"] = json!(invalid);
+        assert!(validate(&c).is_err(), "{invalid}");
+    }
+    assert!(validate(&json!({"publisher":"sample.lab"})).is_err());
+    c["publisher"] = json!("sample.lab");
+    validate(&c).unwrap();
+    let mut advertised = ready();
+    advertised["registration"] = registration(&c, &["save"], &[]).unwrap();
+    negotiate("example", 2, &c, &advertised).unwrap();
+    assert!(negotiate("example", 2, &c, &ready()).is_err());
+    c["publisher"] = json!("other.lab");
+    assert!(negotiate("example", 2, &c, &advertised).is_err());
+    c["operations"]["save"]["runAuthority"] = json!("old");
+    assert!(validate(&c).is_err());
+    c.as_object_mut().unwrap().remove("publisher");
+    validate(&c).unwrap();
+}

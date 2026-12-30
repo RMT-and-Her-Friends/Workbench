@@ -17,7 +17,8 @@ const selection = find('.tool-selection'), selectAll = role('tool-select-all'), 
 const sourcePicker = role('policy-source')
 const sideChecks = new Map()
 let toggle,manage,sideTools,sideSearch,sideManage,composer,hints
-export function attachToolPicker(){
+export function attachToolPicker(source){
+  interactiveSource=source
   toggle=role('tool-toggle')
   manage=role('tool-manage')
   sideTools=find('#chat-tool-list')
@@ -28,8 +29,7 @@ export function attachToolPicker(){
   sideSearch.oninput=filterSideTools
   sideManage.onclick=()=>{dismissOverlay();manage.click()}
   role('tool-done').onclick=()=>{menu.hidePopover();composer.focus()}
-  runtimeEvents.addEventListener('catalog',({detail:{tools,plugins,policyDomains}})=>{
-    interactiveSource=policyDomains?.find(d=>d.service==='ai'&&d.set==='interactive')?.id
+  runtimeEvents.addEventListener('catalog',({detail:{tools,plugins}})=>{
     catalog.clear()
     for(const item of tools){
       if(item.group==='skill')catalog.set(item.name,item)

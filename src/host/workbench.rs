@@ -195,6 +195,23 @@ pub(crate) fn serve(
                 hub.route(&request, admission);
                 continue;
             }
+            if let Some(proposal) = message.selection {
+                // A raw JSON message never reaches this mutation. Only the
+                // native review path can supply the pending binding change.
+                let extensions = extensions.clone();
+                let proxy = proxy.clone();
+                std::thread::spawn(move || {
+                    let result = extensions.select_provider(*proposal);
+                    if let Ok(catalog) = &result {
+                        send(
+                            &proxy,
+                            json!({"epoch":request.epoch,"event":"tools.changed","data":catalog}),
+                        );
+                    }
+                    reply(&proxy, &request.epoch, request.id, result);
+                });
+                continue;
+            }
             if request.method == "updates.restart"
                 || (request.method == "plugins.setEnabled" && request.params["enabled"] == false)
             {

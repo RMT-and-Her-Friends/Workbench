@@ -4,7 +4,11 @@ export function dependentWorkspaces(live,plugin){
   const provides=plugin.runtimeService?.provides
   const names=[]
   if(provides)for(const [name,item] of live){
-    if(name!==plugin.name&&Object.entries(item.requires??{}).some(([id,v])=>provides[id]===v))names.push(name)
+    if(name!==plugin.name&&Object.entries(item.requires??{}).some(([id,v])=>{
+      const selected=item.required?.get(id)
+      return provides[id]===v&&(!selected||
+        selected.stamp===plugin.stamp&&selected.activationId===plugin.activationId)
+    }))names.push(name)
   }
   if(live.has(plugin.name))names.push(plugin.name)
   return names

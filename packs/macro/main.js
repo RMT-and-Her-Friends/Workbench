@@ -1730,7 +1730,7 @@ export function initMacros(config){
     }
     if(workspaceSignal.aborted||version!==catalogVersion)return
     const detailCatalog={...snapshot,...actionCatalog(snapshot.tools,bindings)}
-    const source=snapshot.policyDomains?.find(d=>d.service==='macro'&&d.set==='automation')?.id
+    const source=config.toolSources.automation
     migration.catalog({source,rules:snapshot.policyMigration??[],tools:[...detailCatalog.tools,...detailCatalog.flows],plugins:pluginsByName})
     const macroSpec=spec=>scoped(spec,source)
     setCatalog({...detailCatalog,targets:features.targets,tools:detailCatalog.tools.map(macroSpec),flows:detailCatalog.flows.map(macroSpec)})
@@ -1776,7 +1776,7 @@ export function initMacros(config){
 }
 
 export async function activate(ctx){
-  await discoverFeatures(ctx.platform)
+  const toolSources=await discoverFeatures(ctx.platform)
   ctx.signal.throwIfAborted()
   ctx.workspace.bindKeys(keymap)
   const taskMessages={
@@ -1788,7 +1788,7 @@ export async function activate(ctx){
     migration.library(undefined)
     document.getElementById('macro-launcher')?.remove()
   })
-  const load=initMacros({...ctx.workspace,signal:ctx.signal,onDispose:ctx.onDispose,taskService:ctx.tasks,taskMessages})
+  const load=initMacros({...ctx.workspace,signal:ctx.signal,onDispose:ctx.onDispose,taskService:ctx.tasks,taskMessages,toolSources})
   tree.replaceChildren(h('p','','正在加载工具…'))
   ctx.workspace.initialize(load,{tools:true})
 }

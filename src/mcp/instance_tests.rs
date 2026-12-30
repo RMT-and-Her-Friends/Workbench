@@ -38,7 +38,7 @@ fn test_activation(registry: &Registry) -> super::Activation {
         .lock()
         .unwrap()
         .catalog
-        .runtime("sample-consumer")
+        .legacy_runtime("sample-consumer")
         .unwrap()
         .activation
 }
@@ -281,7 +281,11 @@ fn startup_requires_an_available_authorized_tool_on_the_current_publication() {
     use crate::tool_grants::Startup;
     let (_home, ext) = fixture(json!({"instance":"shared"}));
     let revision = ext.directory.snapshot().revision;
-    let caller = ext.directory.snapshot().runtime("sample-consumer").unwrap();
+    let caller = ext
+        .directory
+        .snapshot()
+        .legacy_runtime("sample-consumer")
+        .unwrap();
     let requires = |name: &str| {
         Startup::parse(&json!({"toolSets":{"read":"interactive"},"startup":{
         "afterDiscovery":true,"requiredTools":{"read":[{"plugin":"probe","server":"worker","rawName":name}]}
@@ -1556,7 +1560,11 @@ fn independent_callers_never_share_approvals_and_removed_callers_lose_handles() 
     consumer(&home.0, "second-consumer");
     ext.reload(None).unwrap();
     toggle(&ext, "second-consumer", true);
-    let other = ext.directory.snapshot().runtime("second-consumer").unwrap();
+    let other = ext
+        .directory
+        .snapshot()
+        .legacy_runtime("second-consumer")
+        .unwrap();
     let second = Source::service(
         super::Domain::Interactive,
         &other.activation.name,
@@ -1624,7 +1632,7 @@ fn uninstall_then_manual_restore_of_the_same_caller_requires_a_new_grant() {
     let dir = home.0.join("plugins").join(name);
     let mut seen = std::collections::BTreeSet::new();
     for _ in 0..2 {
-        let provider = ext.directory.snapshot().runtime(name).unwrap();
+        let provider = ext.directory.snapshot().legacy_runtime(name).unwrap();
         assert!(seen.insert(provider.activation.stamp.clone()));
         let caller = test_source(&ext.tools, ToolSet::Interactive);
         let old = run(&ext).remove(0);
@@ -1644,9 +1652,9 @@ fn uninstall_then_manual_restore_of_the_same_caller_requires_a_new_grant() {
             fs::copy(backup.join(file), dir.join(file)).unwrap();
         }
         ext.reload(None).unwrap();
-        assert!(ext.directory.snapshot().runtime(name).is_none());
+        assert!(ext.directory.snapshot().legacy_runtime(name).is_none());
         toggle(&ext, name, true);
-        let next = ext.directory.snapshot().runtime(name).unwrap();
+        let next = ext.directory.snapshot().legacy_runtime(name).unwrap();
         assert!(!seen.contains(&next.activation.stamp));
         assert_eq!(run(&ext)[0].spec["approval"], true);
         assert!(ext.tools.set_policy(serde_json::from_value(json!({

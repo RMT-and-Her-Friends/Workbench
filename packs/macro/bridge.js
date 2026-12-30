@@ -7,6 +7,7 @@ export async function discoverFeatures(platform){
   const service=await services.discover('macro',1)
   if(!service)throw Error('宏服务已变化，请重新打开工作区。')
   features=macroFeatures(service,platform)
+  return service.toolSources
 }
 
 const {workspace,services}=contextFor(import.meta.url)

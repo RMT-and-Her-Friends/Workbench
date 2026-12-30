@@ -6,9 +6,9 @@ const text=(value,max)=>typeof value==='string'&&value.length<=max?value.trim():
 // the caller separately from its presentation label.
 export function policyLabels(domains,plugins){
   for(const map of [sources,titles,help,inherited])for(const key of Object.keys(map))delete map[key]
-  for(const {id,set,label,caller,callerStamp,service} of domains){
+  for(const {id,set,label,caller,callerStamp,service,endpoint} of domains){
     const providers=set&&caller&&callerStamp?plugins.filter(p=>p.enabled&&p.compatible!==false&&
-      p.name===caller&&p.stamp===callerStamp&&Object.hasOwn(p.runtimeService?.provides??{},service)):[]
+      p.name===caller&&p.stamp===callerStamp&&Object.hasOwn(p.runtimeService?.provides??{},endpoint?.service??service)):[]
     const info=providers.length===1?providers[0].runtimeService.contract?.policySources?.[set]:null
     const name=text(info?.label,40)||label
     const suffix=caller?' · '+caller:''

@@ -16,7 +16,7 @@ impl Initializer {
         let mut owners = catalog
             .plugins
             .iter()
-            .filter(|p| p.enabled)
+            .filter(|p| p.enabled && p.bound_to(provider))
             .filter_map(|p| {
                 let manifest = &p.frontend.as_ref()?["manifest"];
                 Self::from_manifest(&p.name, &p.stamp, manifest, provider)
