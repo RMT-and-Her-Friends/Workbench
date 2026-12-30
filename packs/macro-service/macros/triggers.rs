@@ -1769,7 +1769,11 @@ mod tests {
         let inbox = Inbox::new(stops.clone());
         let resume = || {
             let raw = r#"{"epoch":"","id":1,"method":"macro.pauseTriggers","params":{"paused":false,"emergencyVersion":2}}"#;
-            assert!(inbox.dispatch(&tx, raw, Default::default()).is_none());
+            assert!(
+                inbox
+                    .dispatch(&tx, &serde_json::from_str(raw).unwrap(), Default::default())
+                    .is_none()
+            );
         };
         resume();
         stops.emergency();

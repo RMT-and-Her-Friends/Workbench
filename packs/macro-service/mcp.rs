@@ -53,9 +53,6 @@ impl Registry {
     fn adapt(&self, mut entries: Vec<Entry>) -> Vec<Entry> {
         let history = self.history.lock().unwrap();
         entries.retain_mut(|entry| {
-            if entry.spec["group"] == "skill" {
-                return true;
-            }
             let Some(mut projection) = definition::project(&entry.spec) else {
                 return false;
             };
@@ -72,8 +69,33 @@ impl Registry {
     pub fn macro_entries(&self) -> Vec<Entry> {
         self.adapt(Host.tools("macro"))
     }
+    /// Capture definitions without acquiring any execution leases.
+    pub fn action_specs(&self) -> Result<Vec<Value>, String> {
+        let mut snapshot = Host.snapshot();
+        let mut specs = std::mem::take(
+            snapshot
+                .get_mut("tools")
+                .and_then(Value::as_array_mut)
+                .ok_or("工具目录不可用。")?,
+        );
+        let history = self.history.lock().unwrap();
+        specs.retain_mut(|spec| {
+            let Some(mut projection) = definition::project(spec) else {
+                return false;
+            };
+            history.decorate(&mut projection);
+            spec.as_object_mut()
+                .unwrap()
+                .extend(std::mem::take(projection.as_object_mut().unwrap()));
+            true
+        });
+        Ok(specs)
+    }
     pub fn recording_entries(&self) -> Vec<Entry> {
         self.adapt(Host.tools("recording"))
+    }
+    pub fn assistants(&self) -> Vec<Entry> {
+        Host.tools("assistance")
     }
     pub fn monitor_entries(&self, node: &Value, monitor: &mut Monitor) -> Vec<Entry> {
         self.adapt(Host.monitored_tools("monitor", node, monitor))

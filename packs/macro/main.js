@@ -1492,6 +1492,10 @@ export function initMacros(config){
     if(item?.kind!=='macro'||running(item)||linkedSave||find('dialog[open]'))return
     const stamp=state.version,catalog=catalogVersion,record=runs.record(item)
     assist({item,items:library.items,selected:edit.batch.selected(),targets:callTargets(item),uuid,
+      revision(){
+        if(!state.saved)throw Error('当前修改尚未保存，请先核对保存状态。')
+        return state.revision
+      },
       failure:record?.state==='error'?record.message:undefined,
       current:()=>active===item&&parent(item.id)===item&&!running(item)&&!isClosing()&&!linkedSave&&
         state.version===stamp&&catalogVersion===catalog,

@@ -23,6 +23,16 @@ pub(super) struct Page {
     pub caller: Activation,
     pub initialize: Option<Arc<startup::Attempt>>,
 }
+impl Page {
+    // A page may correlate a preview with its follow-up on this receiving
+    // channel only. This opaque value never authorizes a call by itself.
+    fn scope(&self, provider: &Activation, channel: &str) -> String {
+        crate::plugins::digest(
+            &serde_json::to_vec(&(self.caller.id(), &self.epoch, provider.id(), channel))
+                .expect("serializable activation scope"),
+        )
+    }
+}
 pub(super) enum Destination {
     Page(Page),
     Internal(mpsc::Sender<Value>),
@@ -771,6 +781,7 @@ impl Worker {
             msg["delegation"] = json!(lease.token);
         }
         if let Destination::Page(page) = &dest {
+            msg["callerScope"] = json!(page.scope(&c.provider.activation, &c.provider.id));
             if let Some(scope) = &page.continuation {
                 if !scope.original(self) {
                     return Err("原任务所在的服务连接已关闭。".into());
@@ -989,6 +1000,28 @@ mod tests {
             until: Instant::now(),
             sent,
         }
+    }
+
+    #[test]
+    fn scope_only_correlates_the_same_caller_page_and_receiving_activation() {
+        let provider = Activation::sample("provider", "a");
+        let Destination::Page(mut page) = page_flight(&provider, false, false).dest else {
+            unreachable!()
+        };
+        let first = page.scope(&provider, "meter");
+        page.id += 1;
+        page.operation = "commit".into();
+        assert_eq!(page.scope(&provider, "meter"), first);
+        assert_ne!(page.scope(&provider, "other"), first);
+        assert_ne!(
+            page.scope(&Activation::sample("provider", "a"), "meter"),
+            first
+        );
+        page.epoch = "reloaded".into();
+        assert_ne!(page.scope(&provider, "meter"), first);
+        page.epoch = "test".into();
+        page.caller = Activation::sample("consumer", "a");
+        assert_ne!(page.scope(&provider, "meter"), first);
     }
 
     #[test]

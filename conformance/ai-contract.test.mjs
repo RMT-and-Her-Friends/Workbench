@@ -41,7 +41,6 @@ function notebook(t,{grants=['ai.agent','ai.sessions','ai.models'],must=['read',
         assert.equal(request.expectedProvider,selected.stamp)
         assert.ok(advertised.includes(request.operation),'unavailable operation dispatched')
         calls.push(request)
-        if(request.operation==='repairers')return {base:'local',model:'fixture',plugins:[]}
         if(request.operation==='search')return ['document']
         return null
       }
@@ -111,14 +110,11 @@ test('provider replacement detaches old events before another client resumes a m
   assert.deepEqual(app.calls,[])
 })
 
-test('repair support does not imply screen capture or access to generation events',async t=>{
+test('an old AI-only repair provider cannot receive current macro requests or generation events',async t=>{
   const app=notebook(t,{grants:['model.assistance'],must:['repairers','repair','cancelRepair']})
   const ctx=await app.install('review-only',['repairers','repair','cancelRepair'])
   const api=await ctx.services.discover('ai',1)
   assert.throws(()=>api.on('delta',assert.fail),/未授权/)
-  const helper=await openAssistant(ctx.services,'repair')
-  assert.equal(helper.capture,undefined)
-  await helper.cancel('job')
-  await assert.rejects(openAssistant(ctx.services,'edit'),/未提供完整/)
-  assert.deepEqual(app.calls.map(r=>r.operation),['repairers','cancelRepair'])
+  for(const action of ['edit','organize','repair'])await assert.rejects(openAssistant(ctx.services,action))
+  assert.deepEqual(app.calls,[])
 })

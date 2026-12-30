@@ -116,6 +116,15 @@ fn can_replace(node: &Node, entries: &[Entry]) -> bool {
 }
 
 impl Repair {
+    // A preview never consumes the live decision or retains the blocked
+    // worker. A later failure in the same run has a different ticket.
+    pub(crate) fn reviewing(&self, ticket: &str) -> bool {
+        self.pending.lock().is_ok_and(|pending| {
+            pending
+                .as_ref()
+                .is_some_and(|p| p.ticket == ticket && p.replace_id.is_some())
+        })
+    }
     fn replacement(&self, id: &str, value: &Value) -> Result<Arc<Target>, String> {
         if value["kind"] != "target"
             || !value.as_object().is_some_and(|obj| {

@@ -486,6 +486,9 @@ impl Manager {
         run.repair.as_ref()?;
         run.owner.as_deref()
     }
+    pub fn pending_repair(&self, id: &str) -> Option<std::sync::Weak<Repair>> {
+        self.runs.by_id.get(id)?.repair.as_ref().map(Arc::downgrade)
+    }
     // A WebView reload replaces jobs and hotkeys, not the workbench session.
     pub fn reload(&mut self, epoch: &str) {
         #[cfg(windows)]

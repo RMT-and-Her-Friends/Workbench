@@ -13,6 +13,14 @@ use std::{
 mod cancellation;
 pub mod receipts;
 pub use cancellation::listen_cancellable;
+/// Correlate calls on the same page and receiving channel. Never use this
+/// opaque value to authorize a different operation or to identify a user.
+pub fn caller_scope(frame: &Value) -> Option<&str> {
+    frame
+        .get("callerScope")?
+        .as_str()
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
 pub mod host;
 pub mod mcp;
 pub mod shortcuts;

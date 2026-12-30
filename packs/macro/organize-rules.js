@@ -210,6 +210,30 @@ export function candidates(rows,tools,names=[],timing='keep',macroSteps=[]){
   return result.sort((a,b)=>a.start-b.start||a.end-b.end)
 }
 
+// Resolve the service's ordered recording plan strictly against the choices
+// the user saw. Only the recorder has the original values and definitions.
+export function recordingChoices(rows,accepted,{recording}){
+  const invalid=()=>{throw Error('采纳的建议与所选内容不符。')}
+  const pending=new Map(accepted.map(c=>[c.id,c])),result=[]
+  if(!Array.isArray(recording)||pending.size!==accepted.length)invalid()
+  let at=0
+  for(const part of recording){
+    if(!part||typeof part!=='object'||at>=rows.length)invalid()
+    if(Object.hasOwn(part,'index')){
+      if(Object.keys(part).length!==1||part.index!==rows[at++].index)invalid()
+      continue
+    }
+    const choice=pending.get(part.id)
+    if(!choice||Object.keys(part).length!==3||part.start!==choice.start||part.end!==choice.end||
+      rows[at].index!==part.start||rows[at+part.end-part.start]?.index!==part.end)invalid()
+    at+=part.end-part.start+1
+    pending.delete(part.id)
+    result.push(choice)
+  }
+  if(at!==rows.length||pending.size)invalid()
+  return result
+}
+
 export function materialize(rows,accepted,tools,uuid,timing='keep',macroSteps){
   const {wait,repeat,until,find}=catalog(tools)
   const output=[]

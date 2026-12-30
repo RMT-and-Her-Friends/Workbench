@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "rmt-macro-service",
-  "version": "1.11.0",
+  "version": "1.12.0",
   "displayName": "宏服务",
   "description": "宏库、录制、触发器和执行引擎。",
   "extensions": {
@@ -15,6 +15,7 @@
           "services.capabilities.v1",
           "services.approvals.v1",
           "services.identity.v1",
+          "services.callerScope.v1",
           "services.initializers.v1",
           "services.resume.v1",
           "services.quiesce.v1",
@@ -39,6 +40,419 @@
           "resume": true,
           "quiesce": true,
           "operations": {
+            "advisors": {
+              "requires": ["macro.v1","macro.assistance"],
+              "optional": true,
+              "params": {
+                "type": "object",
+                "properties": {"id":{"type":"string"},"purpose":{"type":"string","enum":["edit","organize","repair"]}},
+                "required": ["id","purpose"]
+              },
+              "result": {
+                "type": "object",
+                "properties": {
+                  "plugins": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {"type":"string"},
+                        "title": {"type":"string"},
+                        "plugin": {"type":"string"},
+                        "argumentKiB": {"anyOf":[{"type":"integer"},{"type":"null"}]}
+                      },
+                      "required": ["id","title","plugin"]
+                    }
+                  }
+                },
+                "required": ["plugins"]
+              }
+            },
+            "suggest": {
+              "requires": ["macro.v1","macro.assistance"],
+              "optional": true,
+              "timeout": 615000,
+              "params": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "id": {"type":"string"},
+                      "provider": {"type":"string"},
+                      "purpose": {"type":"string","enum":["edit"]},
+                      "context": {
+                        "type": "object",
+                        "properties": {
+                          "mode": {"type":"string","enum":["draft","edit","diagnose","inspect"]},
+                          "instruction": {"type":"string"},
+                          "steps": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "index": {"type":"integer"},
+                                "order": {"type":"string"},
+                                "action": {"type":"string"},
+                                "disabled": {"type":"boolean"},
+                                "op": {"type":"string"},
+                                "saveAs": {"type":"string"},
+                                "args": {"type":"object"},
+                                "value": {
+                                  "anyOf": [
+                                    {"type":"string"},
+                                    {"type":"boolean"},
+                                    {"type":"null"},
+                                    {"type":"number"},
+                                    {"type":"object"},
+                                    {"type":"array"}
+                                  ]
+                                }
+                              },
+                              "required": ["index","order","action"]
+                            }
+                          },
+                          "catalog": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "action": {"type":"string"},
+                                "title": {"type":"string"},
+                                "fields": {"type":"object"},
+                                "required": {"type":"array","items":{"type":"string"}},
+                                "results": {"type":"array","items":{"type":"string"}},
+                                "branches": {"type":"array","items":{"type":"string"}},
+                                "itemAs": {"type":"string"}
+                              },
+                              "required": ["action","fields","results"]
+                            }
+                          },
+                          "relations": {
+                            "type": "object",
+                            "properties": {
+                              "variables": {"type":"array","items":{"type":"object"}},
+                              "calls": {"type":"array","items":{"type":"object"}},
+                              "callers": {"type":"array","items":{"type":"object"}}
+                            },
+                            "required": ["variables","calls","callers"]
+                          },
+                          "failure": {"type":"string"}
+                        },
+                        "required": ["mode","instruction","steps","catalog"]
+                      },
+                      "working": {
+                        "type": "object",
+                        "properties": {
+                          "revision": {"type":"string"},
+                          "macroId": {"type":"string"},
+                          "targets": {"type":"array","items":{"type":"string"}}
+                        },
+                        "required": ["revision","macroId","targets"]
+                      }
+                    },
+                    "required": ["id","provider","purpose","context"]
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "id": {"type":"string"},
+                      "provider": {"type":"string"},
+                      "purpose": {"type":"string","enum":["organize"]},
+                      "context": {
+                        "type": "object",
+                        "properties": {
+                          "events": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "index": {"type":"integer"},
+                                "action": {"type":"string"},
+                                "source": {"type":"string"},
+                                "gapMs": {"type":"integer"},
+                                "window": {"anyOf":[{"type":"string"},{"type":"null"}]},
+                                "detail": {"anyOf":[{"type":"string"},{"type":"null"}]},
+                                "control": {"anyOf":[{"type":"string"},{"type":"null"}]}
+                              },
+                              "required": ["index","action","source","gapMs"]
+                            }
+                          },
+                          "candidates": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "id": {"type":"string"},
+                                "kind": {"type":"string"},
+                                "start": {"type":"integer"},
+                                "end": {"type":"integer"},
+                                "title": {"type":"string"}
+                              },
+                              "required": ["id","kind","start","end","title"]
+                            }
+                          }
+                        },
+                        "required": ["events","candidates"]
+                      },
+                      "frames": {
+                        "anyOf": [
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {"index":{"type":"integer"},"image":{"type":"string"}},
+                              "required": ["index","image"]
+                            }
+                          },
+                          {"type":"null"}
+                        ]
+                      }
+                    },
+                    "required": ["id","provider","purpose","context"]
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "id": {"type":"string"},
+                      "provider": {"type":"string"},
+                      "purpose": {"type":"string","enum":["repair"]},
+                      "context": {
+                        "type": "object",
+                        "properties": {
+                          "error": {"type":"string"},
+                          "scope": {"type":"string","enum":["window","foreground","desktop"]},
+                          "methods": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {"type":{"type":"string"},"label":{"anyOf":[{"type":"string"},{"type":"null"}]}},
+                              "required": ["type"]
+                            }
+                          },
+                          "candidates": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {"id":{"type":"string"},"title":{"type":"string"}},
+                              "required": ["id","title"]
+                            }
+                          }
+                        },
+                        "required": ["error","scope","methods","candidates"]
+                      },
+                      "runId": {"type":"string"},
+                      "failureTicket": {"type":"string"},
+                      "image": {"anyOf":[{"type":"string"},{"type":"null"}]},
+                      "selectors": {"type":"object"}
+                    },
+                    "required": ["id","provider","purpose","context","runId","failureTicket","selectors"]
+                  }
+                ]
+              },
+              "result": {
+                "type": "object",
+                "properties": {
+                  "ticket": {"type":"string"},
+                  "summary": {"type":"string"},
+                  "plan": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "append": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {"id":{"type":"string"},"kind":{"type":"string","enum":["if","variable","return","tool","flow"]}},
+                              "required": ["id","kind"]
+                            }
+                          }
+                        },
+                        "required": ["append"]
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "replacements": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "index": {"type":"integer"},
+                                "id": {"type":"string"},
+                                "field": {"type":"string","enum":["value","args"]},
+                                "value": {
+                                  "anyOf": [
+                                    {"type":"string"},
+                                    {"type":"boolean"},
+                                    {"type":"null"},
+                                    {"type":"number"},
+                                    {"type":"object"},
+                                    {"type":"array"}
+                                  ]
+                                }
+                              },
+                              "required": ["index","id","field","value"]
+                            }
+                          }
+                        },
+                        "required": ["replacements"]
+                      }
+                    ]
+                  },
+                  "selection": {"type":"array","items":{"type":"integer"}},
+                  "suggestions": {
+                    "type": "array",
+                    "items": {
+                      "anyOf": [
+                        {"type":"object","properties":{"id":{"type":"string"},"reason":{"type":"string"}},"required":["id","reason"]},
+                        {
+                          "type": "object",
+                          "properties": {"text":{"type":"string"},"reason":{"type":"string"}},
+                          "required": ["text","reason"]
+                        }
+                      ]
+                    }
+                  }
+                },
+                "required": ["summary"]
+              }
+            },
+            "adoptSuggestion": {
+              "requires": ["macro.v1","macro.assistance"],
+              "optional": true,
+              "params": {
+                "type": "object",
+                "properties": {
+                  "id": {"type":"string"},
+                  "ticket": {"type":"string"},
+                  "selection": {"anyOf":[{"type":"array","items":{"type":"integer"}},{"type":"array","items":{"type":"string"}}]}
+                },
+                "required": ["id","ticket","selection"]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "append": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {"id":{"type":"string"},"kind":{"type":"string","enum":["if","variable","return","tool","flow"]}},
+                          "required": ["id","kind"]
+                        }
+                      }
+                    },
+                    "required": ["append"]
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "replacements": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "index": {"type":"integer"},
+                            "id": {"type":"string"},
+                            "field": {"type":"string","enum":["value","args"]},
+                            "value": {
+                              "anyOf": [
+                                {"type":"string"},
+                                {"type":"boolean"},
+                                {"type":"null"},
+                                {"type":"number"},
+                                {"type":"object"},
+                                {"type":"array"}
+                              ]
+                            }
+                          },
+                          "required": ["index","id","field","value"]
+                        }
+                      }
+                    },
+                    "required": ["replacements"]
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "recording": {
+                        "type": "array",
+                        "items": {
+                          "anyOf": [
+                            {"type":"object","properties":{"index":{"type":"integer"}},"required":["index"]},
+                            {
+                              "type": "object",
+                              "properties": {"id":{"type":"string"},"start":{"type":"integer"},"end":{"type":"integer"}},
+                              "required": ["id","start","end"]
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    "required": ["recording"]
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "locator": {
+                        "type": "object",
+                        "properties": {"type":{"type":"string","enum":["control","text"]},"args":{"type":"object"}},
+                        "required": ["type","args"]
+                      }
+                    },
+                    "required": ["locator"]
+                  }
+                ]
+              }
+            },
+            "cancelSuggestion": {
+              "requires": ["macro.v1","macro.assistance"],
+              "optional": true,
+              "params": {"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},
+              "result": {"type":"null"}
+            },
+            "captureSuggestion": {
+              "requires": ["macro.v1","macro.assistance"],
+              "optional": true,
+              "approval": {
+                "kind": "action",
+                "field": "scope",
+                "target": "windowTitle",
+                "choices": {
+                  "desktop": "截取整个桌面，仅返回给请求插件作本机预览",
+                  "foreground": "读取窗口信息并截取当前前台窗口，仅返回给请求插件作本机预览",
+                  "window": "读取窗口列表并按标题截取目标窗口，仅返回给请求插件作本机预览"
+                }
+              },
+              "params": {
+                "type": "object",
+                "properties": {
+                  "id": {"type":"string"},
+                  "runId": {"type":"string"},
+                  "scope": {"type":"string","enum":["window","foreground","desktop"]},
+                  "windowTitle": {
+                    "anyOf": [
+                      {"type":"string"},
+                      {
+                        "type": "object",
+                        "properties": {
+                          "title": {"type":"string"},
+                          "titleContains": {"type":"string"},
+                          "class": {"type":"string"},
+                          "process": {"type":"string"}
+                        }
+                      },
+                      {"type":"null"}
+                    ]
+                  },
+                  "failureTicket": {"type":"string"}
+                },
+                "required": ["id","runId","scope","failureTicket"]
+              },
+              "result": {"type":"string"}
+            },
             "open": {
               "result": {
                 "anyOf": [
@@ -1467,10 +1881,11 @@
             }
           },
           "policySources": {
+            "interactive": {"label":"宏辅助","title":"本地辅助工具","help":"仅向你选择的本地只读插件发送本次预览内容。截图预览另需单次确认。"},
             "automation": {"label":"宏与监测","help":"已信任的宏直接运行。禁止和你主动设置的询问规则仍有效。","inherited":"跟随宏信任"},
             "recording": {"label":"录制","help":"录制时仍需明确勾选本次采集的内容和来源。回放录制生成的步骤时使用「宏与监测」授权。"}
           },
-          "toolSets": {"macro":"automation","monitor":"monitor","recording":"recording"},
+          "toolSets": {"assistance":"interactive","macro":"automation","monitor":"monitor","recording":"recording"},
           "shortcuts": true,
           "contractId": "rmt.macro/v1",
           "events": {

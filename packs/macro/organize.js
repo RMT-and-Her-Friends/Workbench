@@ -4,7 +4,7 @@ import {argumentSizeIssue} from './fields.js'
 import {assistant} from './bridge.js'
 import {detail} from '../../sdk/workspace.js'
 import {button,validate} from './steps.js'
-import {candidates,gap,materialize,selected} from './organize-rules.js'
+import {candidates,gap,materialize,selected,recordingChoices} from './organize-rules.js'
 
 // Construct a fresh, minimal payload. Never serialize the draft, alternative
 // arguments, suggestion descriptions or the original images by default.
@@ -58,7 +58,7 @@ export function organizer({list,rows,tools,names,steps,uuid,submit,timeline,hint
     h('p','','默认仅发送勾选项的动作类型、来源、间隔、窗口代号和候选列表。'),
     controls.label,details.label,images.label,h('div','mr-send',send,stop))
   panel.append(external,status,result)
-  let mode='raw',service,options,error,job,events=[],offers=[],timing
+  let mode='raw',service,options,job,preview,events=[],offers=[],timing
   const accepted=new Set()
   const tabs=new Map()
   function tab(id,label){
@@ -74,18 +74,20 @@ export function organizer({list,rows,tools,names,steps,uuid,submit,timeline,hint
   }
   tab('raw','原始录制')
   tab('local','本地整理')
-  tab('ai','AI 整理')
   if(rows.length)assistant('organize').then(api=>{
     if(!dialog.open)return
     service=api
     options=api.settings
     for(const p of options.plugins)tab(p.id,p.title+' · '+p.plugin)
-    if(mode==='ai')refresh()
-  },e=>{error=(e.detail||e.message||detail(e))+' 可切换到本地整理。';if(dialog.open&&mode==='ai')refresh()})
+  },e=>{
+    if(dialog.open&&mode==='raw')hint.textContent=(e.detail||e.message||detail(e))+' 仍可选择本地整理。'
+  })
 
   function cancel(){
-    if(job)service.cancel(job).catch(()=>{})
-    job=null
+    const id=job||preview?.id
+    if(id)service.cancel(id).catch(()=>{})
+    job=preview=null
+    panel.inert=false
   }
   function footer(){
     submit.disabled=!events.length||timing===null||!!job
@@ -101,7 +103,7 @@ export function organizer({list,rows,tools,names,steps,uuid,submit,timeline,hint
     panel.hidden=mode==='raw'
     result.replaceChildren()
     if(panel.hidden)return
-    const local=mode==='local',ai=mode==='ai'
+    const local=mode==='local'
     external.hidden=local
     stop.hidden=!job
     send.hidden=!!job
@@ -113,11 +115,10 @@ export function organizer({list,rows,tools,names,steps,uuid,submit,timeline,hint
       return
     }
     const plugin=options?.plugins.find(p=>p.id===mode)
-    destination.textContent=ai?(options?.model?options.model+' · '+options.base:
-      error||(options?'请先在设置中选择模型。':'正在读取模型设置…')):'整理插件 · '+plugin.title+'（'+plugin.plugin+'）'
+    destination.textContent=plugin?.destination||'整理插件 · '+plugin.title+'（'+plugin.plugin+'）'
     controls.label.hidden=!events.some(e=>e.variants.some(v=>v.source==='control'||v.source==='text'))
-    images.label.hidden=!ai||!events.some(e=>rows[e.index-1].frame)
-    send.disabled=!valid||!(ai?options?.model:plugin)
+    images.label.hidden=!plugin?.images||!events.some(e=>rows[e.index-1].frame)
+    send.disabled=!valid||!plugin
     if(valid&&plugin){
       const context=contextFor(events,offers,timing,details.input.checked,controls.input.checked)
       const issue=argumentSizeIssue(plugin,{context})
@@ -126,7 +127,7 @@ export function organizer({list,rows,tools,names,steps,uuid,submit,timeline,hint
         status.textContent=issue+'。请减少勾选项或关闭详情，也可以切换到本地整理。'
       }
     }
-    send.textContent=ai?'发送并整理':'交给插件整理'
+    send.textContent=plugin?.destination?'发送并整理':'交给插件整理'
   }
   function show(suggestions,summary){
     status.textContent=(summary?'操作意图 · '+summary+'\n':'')+
@@ -169,14 +170,18 @@ export function organizer({list,rows,tools,names,steps,uuid,submit,timeline,hint
   }
   async function run(){
     if(job||send.disabled)return
+    cancel()
     const id=job=uuid()
     refresh('正在整理…')
     const context=contextFor(events,offers,timing,details.input.checked,controls.input.checked)
-    const frames=mode==='ai'&&images.input.checked?
+    const frames=!images.label.hidden&&images.input.checked?
       events.map(({index})=>({index,image:rows[index-1].frame})).filter(f=>f.image):[]
     try{
       const data=await service.execute({id,provider:mode,context,frames})
-      if(job===id)show(data.suggestions,data.summary)
+      if(job===id){
+        if(data.adopt)preview={id,adopt:data.adopt}
+        show(data.suggestions,data.summary)
+      }
     }catch(e){
       if(job===id)status.textContent=detail(e)+' 可切换到本地整理。'
     }finally{
@@ -203,17 +208,35 @@ export function organizer({list,rows,tools,names,steps,uuid,submit,timeline,hint
       refresh()
     },
     dispose:cancel,
-    commit(apply=insert){
+    async commit(apply=insert){
       if(submit.disabled)return
+      const current=preview
       try{
-        const nodes=materialize(events,[...accepted],tools,uuid,timing,steps)
-        if(accepted.size){
+        let choices=[...accepted]
+        if(choices.length&&mode!=='local'){
+          if(!current)throw Error('建议已过期，请重新整理。')
+          job=current.id
+          panel.inert=true
+          footer()
+          const ids=choices.map(c=>c.id)
+          const resolved=await current.adopt(ids)
+          if(!dialog.open||job!==current.id||current!==preview)return
+          choices=recordingChoices(events,choices,resolved)
+        }
+        const nodes=materialize(events,choices,tools,uuid,timing,steps)
+        if(choices.length){
           const invalid=validate(nodes,new Map())
           if(invalid)throw Error(invalid.msg)
         }
-        apply(nodes,accepted.size?materialize(events,[],tools,uuid,timing):null)
+        apply(nodes,choices.length?materialize(events,[],tools,uuid,timing):null)
       }catch(e){
-        dialog.querySelector('.mt-error').textContent=e.message
+        if(dialog.open&&(!current||preview===current))dialog.querySelector('.mt-error').textContent=e.detail||e.message||detail(e)
+      }finally{
+        if(current&&preview===current&&job===current.id){
+          job=preview=null
+          panel.inert=false
+          if(dialog.open)refresh('如需更改选择，请重新整理。')
+        }
       }
     }
   }

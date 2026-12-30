@@ -24,7 +24,12 @@ pub(crate) fn event(name: &str, data: &Value) {
 
 #[test]
 fn dispatch_registers_all_core_methods_without_requiring_optional_features() {
-    let methods = [Extra::METHODS, macros::Operation::METHODS].concat();
+    let methods = [
+        Extra::METHODS,
+        macros::Operation::METHODS,
+        crate::assistance::Operation::METHODS,
+    ]
+    .concat();
     let operations = CONTRACT["operations"].as_object().unwrap();
     let handshake = |methods: &[&str]| {
         let registration = registration(&CONTRACT, methods, &["resume", "quiesce"]).unwrap();
@@ -41,7 +46,11 @@ fn dispatch_registers_all_core_methods_without_requiring_optional_features() {
         );
         assert_eq!(
             full.supports(name, rule),
-            cfg!(windows) || !matches!(name.as_str(), "image" | "file" | "record"),
+            cfg!(windows)
+                || !matches!(
+                    name.as_str(),
+                    "image" | "file" | "record" | "captureSuggestion"
+                ),
             "{name}"
         );
     }

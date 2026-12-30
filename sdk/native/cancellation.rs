@@ -52,6 +52,18 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn correlation_uses_only_the_envelope_and_requires_a_full_scope() {
+        use super::super::caller_scope;
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let mut frame = json!({"params":{"callerScope":a}});
+        assert_eq!(caller_scope(&frame), None);
+        frame["callerScope"] = json!("truncated");
+        assert_eq!(caller_scope(&frame), None);
+        frame["callerScope"] = json!(b);
+        assert_eq!(caller_scope(&frame), Some(b.as_str()));
+    }
+    #[test]
     fn cancel_is_scoped_to_one_call_and_disconnect_releases_other_waiters() {
         let mut calls = Calls::default();
         let a = calls.frame(&json!({"id":1})).unwrap();

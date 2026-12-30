@@ -22,7 +22,10 @@ test('the independently shipped v1 editor only needs core operations and a singl
   assert.equal(provides.macro,1)
   assert.equal(editor.frontend.requiresServices.macro,provides.macro)
   assert.equal(editor.frontend.initializesServices.macro,contract.initializer)
-  assert.deepEqual(editor.frontend.servicePermissions.macro,contract.requires)
+  assert.deepEqual(contract.requires,['macro.v1'])
+  assert.deepEqual(editor.frontend.requiresServices,{macro:1})
+  assert.equal(editor.frontend.uses?.ai,undefined)
+  assert.deepEqual(editor.frontend.servicePermissions,{macro:['macro.v1','macro.assistance']})
   assert.deepEqual(new Set(editor.frontend.requiredOperations.macro),new Set(required))
   assert.ok(service.requires.capabilities.includes('services.shapes.v2'))
   const minimal=features(new Set(required))
@@ -30,6 +33,24 @@ test('the independently shipped v1 editor only needs core operations and a singl
   for(const op of ['run','stop','stopAll','put','writeStatus','backupDraft']){
     assert.ok(required.includes(op),op)
   }
+})
+
+test('only optional assistance needs the extra scope and capture keeps a separate native review',()=>{
+  const assistance=['advisors','suggest','adoptSuggestion','cancelSuggestion','captureSuggestion']
+  assert.deepEqual(operations.filter(([,rule])=>rule.requires?.includes('macro.assistance')).map(([op])=>op),assistance)
+  for(const name of assistance){
+    const rule=contract.operations[name]
+    assert.equal(rule.optional,true)
+    assert.deepEqual(rule.requires,['macro.v1','macro.assistance'])
+    assert.ok(rule.params&&rule.result&&!rule.write&&!rule.delegation)
+    assert.equal(rule.runAuthority,undefined)
+  }
+  const approval=contract.operations.captureSuggestion.approval
+  assert.equal(approval.kind,'action')
+  assert.equal(approval.field,'scope')
+  assert.equal(approval.target,'windowTitle')
+  assert.deepEqual(Object.keys(approval.choices).sort(),['desktop','foreground','window'])
+  assert.ok(service.requires.capabilities.includes('services.callerScope.v1'))
 })
 
 test('losing an optional operation disables only the UI actions that depend on it',()=>{

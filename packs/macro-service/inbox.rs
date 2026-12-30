@@ -14,6 +14,7 @@ use std::sync::{
 #[derive(Debug)]
 pub(crate) struct Message {
     pub raw: String,
+    pub scope: Option<String>,
     pub start: Option<PendingStart>,
     pub(crate) cancelled: Arc<AtomicBool>,
     gate: Option<u64>,
@@ -24,6 +25,7 @@ impl From<&str> for Message {
     fn from(raw: &str) -> Self {
         Self {
             raw: raw.into(),
+            scope: None,
             start: None,
             cancelled: Default::default(),
             gate: None,
@@ -101,15 +103,13 @@ impl Inbox {
     pub fn dispatch(
         &self,
         tx: &SyncSender<Message>,
-        raw: &str,
+        frame: &serde_json::Value,
         cancelled: Arc<AtomicBool>,
     ) -> Option<String> {
         let mut start = None;
         let mut gate = None;
         let mut emergency_version = None;
-        if raw.contains(r#""macro."#)
-            && let Ok(cmd) = serde_json::from_str::<Command>(raw)
-        {
+        if let Ok(cmd) = Command::deserialize(frame) {
             let job = cmd.params.unwrap_or_default();
             let answer = |result| Some(host::response(cmd.epoch, cmd.id, result).to_string());
             match cmd.method {
@@ -143,15 +143,16 @@ impl Inbox {
             }
         }
         match tx.try_send(Message {
-            raw: raw.into(),
+            raw: frame.to_string(),
+            scope: crate::native::caller_scope(frame).map(str::to_owned),
             cancelled,
             start,
             gate,
             emergency_version,
         }) {
             Ok(()) => None,
-            Err(TrySendError::Full(_)) => Some(host::failure(raw, "stateBusy")),
-            Err(TrySendError::Disconnected(_)) => Some(host::failure(raw, "disconnected")),
+            Err(TrySendError::Full(msg)) => Some(host::failure(&msg.raw, "stateBusy")),
+            Err(TrySendError::Disconnected(msg)) => Some(host::failure(&msg.raw, "disconnected")),
         }
     }
 }
@@ -177,11 +178,7 @@ mod tests {
         ] {
             let flag = Arc::new(AtomicBool::new(false));
             let raw = json!({"epoch":"","id":2,"method":method,"params":{"id":"job","op":op,"blocked":true}});
-            assert!(
-                inbox
-                    .dispatch(&tx, &raw.to_string(), flag.clone())
-                    .is_none()
-            );
+            assert!(inbox.dispatch(&tx, &raw, flag.clone()).is_none());
             let message = rx.recv().unwrap();
             let request = message.request().unwrap();
             assert!(!message.cancelled(&request));
@@ -197,7 +194,7 @@ mod tests {
         let send = |method: &str, id: &str| {
             inbox.dispatch(
                 &tx,
-                &json!({"epoch":"","id":2,"method":method,"params":{"id":id}}).to_string(),
+                &json!({"epoch":"","id":2,"method":method,"params":{"id":id}}),
                 Default::default(),
             )
         };

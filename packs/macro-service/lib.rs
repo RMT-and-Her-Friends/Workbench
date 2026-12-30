@@ -5,6 +5,7 @@ use rmt_tool_executor as tool_executor;
 mod tasks;
 use host::{Proxy, reply, send};
 use native::{domain, host, journal, trace};
+mod assistance;
 mod mcp;
 
 use serde_json::{Value, json};
@@ -55,7 +56,12 @@ pub fn serve() -> Result<(), String> {
         },
         service_error_code,
     );
-    let methods = [Extra::METHODS, macros::Operation::METHODS].concat();
+    let methods = [
+        Extra::METHODS,
+        macros::Operation::METHODS,
+        assistance::Operation::METHODS,
+    ]
+    .concat();
     let context = native::connect_registered(
         "macro",
         1,
@@ -87,7 +93,7 @@ pub fn serve() -> Result<(), String> {
             return;
         }
 
-        if let Some(response) = inbox.dispatch(&tx, &v.to_string(), cancelled)
+        if let Some(response) = inbox.dispatch(&tx, &v, cancelled)
             && let Ok(r) = serde_json::from_str(&response)
         {
             native::emit(r);
@@ -96,6 +102,7 @@ pub fn serve() -> Result<(), String> {
     let mut macros = macros::Manager::new(stops.clone(), stamp, storage.id, client.into());
     macros.reload("runtime");
     let mut importer: Option<JoinHandle<()>> = None;
+    let mut advisors = assistance::Advisors::new(&root, registry.clone());
     while let Some(message) = macros.receive(&rx, &registry, |name, data| {
         send(&proxy, json!({"epoch":"runtime","event":name,"data":data}));
     }) {
@@ -108,6 +115,20 @@ pub fn serve() -> Result<(), String> {
             let _ = receipts::apply(&root, &request.method, &request.params, |_| {
                 Err("操作在开始前已取消。".into())
             });
+            continue;
+        }
+        if let Some(operation) = assistance::Operation::parse(&request.method) {
+            match advisors.dispatch(
+                operation,
+                &mut request,
+                message.scope,
+                message.cancelled,
+                &macros,
+            ) {
+                Ok(None) => {}
+                Ok(Some(data)) => reply(&proxy, &request.epoch, request.id, Ok(data)),
+                Err(error) => reply(&proxy, &request.epoch, request.id, Err(error)),
+            }
             continue;
         }
         let start = message.start;
@@ -196,11 +217,13 @@ pub fn serve() -> Result<(), String> {
                         })
                 }
                 "runtime.quiesce" => Ok(json!(
-                    !importer.as_ref().is_some_and(|j| !j.is_finished())
+                    advisors.idle()
+                        && !importer.as_ref().is_some_and(|j| !j.is_finished())
                         && macros.quiesce(message.cancelled)
                 )),
                 "runtime.idle" => Ok(json!(
-                    !macros.updating_blocked()
+                    advisors.idle()
+                        && !macros.updating_blocked()
                         && !importer.as_ref().is_some_and(|j| !j.is_finished())
                 )),
                 "runtime.owner" => Ok(json!(

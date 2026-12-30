@@ -1,6 +1,6 @@
 import {walkSteps,findCalls} from './action-links.js'
 import {variableLinks} from './variable-links.js'
-import {defaults} from './fields.js'
+import {samePreview} from './assistance-service.js'
 import {actionKey as keyOf,savedDefinition} from './tool-definition.js'
 
 const own=(o,key)=>Object.hasOwn(o,key)
@@ -9,7 +9,7 @@ const safeKey=k=>!['__proto__','prototype','constructor'].includes(k)
 const name=s=>typeof s==='string'&&s&&s.length<=128&&s.trim()===s&&safeKey(s)&&!/[.\p{Cc}]/u.test(s)
 const usable=t=>!t.blocked&&(t.flow||t.macro)&&t.macro?.trigger?.mode!=='event'
 const editable=n=>['tool','flow','return'].includes(n.kind)||n.kind==='variable'&&!['delete','read'].includes(n.op)
-function check(ok,message='模型建议中的步骤格式无效。'){
+function check(ok,message='宏服务返回的步骤格式无效。'){
   if(!ok)throw new Error(message)
 }
 function only(obj,keys){
@@ -26,8 +26,7 @@ function checkData(v,depth=0){
   }
 }
 
-// A model can only name a published tool. Keep definitions, identities and
-// executable nodes on this side of the transport.
+// Descriptions are data. Saved definitions and selection identities stay local.
 function describeTool(t){
   const props=t.parameters?.properties??{}
   const fields=Object.fromEntries(Object.entries(props).map(([key,rule])=>{
@@ -104,95 +103,83 @@ export function reviewContext({mode,item,items,selected,tools,instruction,detail
   return {context,targets,catalog}
 }
 
-function params(spec,args){
-  check(record(args)&&Object.keys(args).every(k=>own(spec.parameters?.properties??{},k)),'工具名称或参数不在当前动作定义中。')
-  return args
-}
-function draft(list,catalog,uuid){
-  let count=0
-  function build(arr,depth){
-    check(Array.isArray(arr)&&depth<=8,'步骤分支无效或超过 8 层。')
-    return arr.map(o=>{
-      check(++count<=64&&record(o)&&typeof o.action==='string','草稿格式无效或超过 64 步。')
-      const id=uuid()
-      if(o.action==='set'){
-        only(o,['action','name','value'])
-        check(name(o.name)&&own(o,'value'))
-        return {id,kind:'variable',scope:'macro',op:'set',name:o.name,value:o.value}
-      }
-      if(o.action==='return'){
-        only(o,['action','value'])
-        check(own(o,'value'))
-        return {id,kind:'return',value:o.value}
-      }
-      if(o.action==='if'){
-        only(o,['action','left','op','right','then','else'])
-        check(own(o,'right')&&typeof o.op==='string'&&typeof o.left==='string')
-        return {id,kind:'if',left:o.left,op:o.op,right:o.right,
-          then:build(o.then,depth+1),else:build(o.else,depth+1)}
-      }
-      const spec=catalog.get(o.action)
-      check(spec&&!spec.flow?.probe,'未知或不可用的动作。')
-      only(o,spec.flow?['action','args','saveAs','branches']:['action','args','saveAs'])
-      const {plugin,server,rawName,title}=spec
-      const node={id,kind:'tool',plugin,server,rawName,title:title||rawName,definition:savedDefinition(spec),
-        args:defaults(spec,params(spec,o.args))}
-      if(own(o,'saveAs')){
-        check(name(o.saveAs),'请检查结果名称。')
-        node.saveAs=o.saveAs
-      }
-      if(spec.flow){
-        const keys=Object.keys(spec.flow.branches)
-        only(o.branches,keys)
-        node.kind='flow'
-        node.branches=Object.fromEntries(keys.map(k=>[k,build(o.branches[k],depth+1)]))
-        if(spec.flow.each)node.itemAs='本轮'
-      }
-      return node
-    })
-  }
-  return build(list,1)
-}
-
-export function planReview(review,answer,uuid,issue){
-  const {context,targets,catalog}=review
-  const mode=context.mode
-  checkData(answer)
-  only(answer,mode==='draft'?['summary','steps']:mode==='edit'?['summary','changes']:['summary'])
-  const body=mode==='draft'?answer.steps:answer.changes
-  if(body===undefined)return
-  check(Array.isArray(body)&&body.length<=64)
-  if(!body.length)return
+// Display a change to the current working copy. The macro service has already
+// resolved the tool definitions, defaults, branch nodes and result bindings.
+// A mismatched reply cannot replace a different selection or hidden field.
+export function planReview({context,targets,catalog},plan,issue){
+  if(!plan)return
+  checkData(plan)
   const rows=[]
   function validate(n){
     const problem=issue(n)
     if(problem)throw new Error(problem)
   }
-  if(mode==='draft'){
-    const nodes=draft(body,catalog,uuid)
+  if(context.mode==='draft'){
+    only(plan,['append'])
+    const nodes=plan.append,ids=new Set()
+    check(Array.isArray(nodes)&&nodes.length>0)
     walkSteps(nodes,(node,order)=>{
+      check(typeof node.id==='string'&&node.id&&!ids.has(node.id)&&ids.size<64)
+      ids.add(node.id)
+      const common=['id','kind']
+      if(node.kind==='tool'||node.kind==='flow'){
+        const spec=catalog.get(keyOf(node))
+        check(spec&&!!spec.flow===(node.kind==='flow')&&node.definition===savedDefinition(spec))
+        only(node,[...common,'plugin','server','rawName','title','definition','args','saveAs',
+          ...(spec.flow?['branches','itemAs']:[])])
+        check(record(node.args)&&Object.keys(node.args).every(k=>own(spec.parameters?.properties??{},k)))
+        if(own(node,'saveAs'))check(name(node.saveAs))
+        if(spec.flow){
+          const keys=Object.keys(spec.flow.branches)
+          only(node.branches,keys)
+          check(keys.every(k=>Array.isArray(node.branches[k])))
+        }
+      }else if(node.kind==='variable'){
+        only(node,[...common,'scope','op','name','value'])
+        check(node.scope==='macro'&&node.op==='set'&&name(node.name)&&own(node,'value'))
+      }else if(node.kind==='if'){
+        only(node,[...common,'left','op','right','then','else'])
+        check(Array.isArray(node.then)&&Array.isArray(node.else))
+      }else{
+        only(node,[...common,'value'])
+        check(node.kind==='return'&&own(node,'value'))
+      }
       validate(node)
       rows.push({order,after:node})
     })
     return {rows,apply(item){item.steps.push(...nodes)}}
   }
+  check(context.mode==='edit')
+  only(plan,['replacements'])
+  check(Array.isArray(plan.replacements))
   const seen=new Set()
-  for(const change of body){
-    check(record(change)&&Number.isInteger(change.index)&&!seen.has(change.index),'修改序号无效或重复。')
-    seen.add(change.index)
-    const before=targets[change.index-1]
-    check(before,'不可修改未选中的步骤。')
-    const args=['tool','flow'].includes(before.kind),field=args?'args':'value'
-    only(change,['index',field])
-    check(own(change,field))
-    const next=args?{...before.args,...params(catalog.get(keyOf(before)),change.args)}:change.value
-    if(JSON.stringify(before[field])===JSON.stringify(next))continue
-    const after={...before,[field]:next}
+  for(const change of plan.replacements){
+    only(change,['index','id','field','value'])
+    const {index,id,field,value}=change
+    check(Number.isInteger(index)&&!seen.has(index)&&own(change,'value'))
+    seen.add(index)
+    const before=targets[index-1]
+    check(before&&id===before.id,'宏步骤已变化，请重新预览。')
+    const args=['tool','flow'].includes(before.kind)
+    check(field===(args?'args':'value'))
+    if(args){
+      const spec=catalog.get(keyOf(before))
+      check(spec&&record(value)&&Object.keys(value).every(k=>own(spec.parameters?.properties??{},k)))
+      check(Object.keys(before.args).every(k=>own(value,k)),'建议不能删除未提及的参数。')
+    }
+    const after={...before,[field]:value}
     validate(after)
-    rows.push({order:context.steps[change.index-1].order,before,after,field})
+    rows.push({order:context.steps[index-1].order,before,after,field})
   }
   if(!rows.length)return
   return {rows,apply(){
     for(const {before,after,field} of rows)before[field]=after[field]
   }}
+}
+
+export async function acceptedPlan(review,preview,issue){
+  check(typeof preview.adopt==='function'&&Array.isArray(preview.selection))
+  const result=await preview.adopt(preview.selection)
+  check(samePreview(result,preview.plan),'拟应用的更改与预览不一致，请重新核对。')
+  return planReview(review,result,issue)
 }

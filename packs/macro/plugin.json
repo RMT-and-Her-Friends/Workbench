@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "rmt-macro",
-  "version": "1.10.0",
+  "version": "1.11.0",
   "displayName": "宏",
   "description": "编辑、调试和运行宏，管理宏库与自动触发。",
   "extensions": {
@@ -160,15 +160,10 @@
         "initializesServices": {
           "macro": "ready"
         },
-        "uses": {
-          "ai": 1
-        },
         "servicePermissions": {
-          "ai": [
-            "model.assistance"
-          ],
           "macro": [
-            "macro.v1"
+            "macro.v1",
+            "macro.assistance"
           ]
         },
         "workspace": {

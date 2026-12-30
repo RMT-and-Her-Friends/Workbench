@@ -197,7 +197,7 @@ test('plugin locators require a current definition even in packages with compati
   }
 })
 
-test('local conversion and AI drafts bind tools and nested flows from the host catalog',()=>{
+test('local conversion and reviewed drafts bind tools and nested flows from the host catalog',()=>{
   const loop={...tool('basic','repeat_count'),flow:{branches:{body:'执行'}}}
   const tools=[wait,loop]
   const row={key:'Normal.Module1.Macro1',source:'间隔_100',meta:{LoopCount:2}}
@@ -205,10 +205,13 @@ test('local conversion and AI drafts bind tools and nested flows from the host c
   const item={kind:'macro',steps:[]}
   const review=reviewContext({mode:'draft',item,tools,instruction:'草稿'})
   assert.doesNotMatch(JSON.stringify(review.context),/v2:|full-/)
-  const child={action:'rmt-basic/basic/wait',args:{}}
-  const parent={action:'rmt-basic/basic/repeat_count',args:{},branches:{body:[child]}}
-  const plan=steps=>planReview(review,{steps},uuid,()=>'')
+  const display=(t,id)=>({id,kind:t.flow?'flow':'tool',plugin:t.plugin,server:t.server,rawName:t.rawName,
+    definition:t.macroDefinition,args:{}})
+  const child=display(wait,'child')
+  const parent={...display(loop,'loop'),branches:{body:[child]}}
+  const plan=append=>planReview(review,{append},()=>'')
   assert.throws(()=>plan([{...child,macroDefinition:'v2:fake'}]))
+  assert.throws(()=>plan([{...child,definition:'v2:fake'}]))
   plan([parent]).apply(item)
   for(const node of [converted,item.steps[0]]){
     assert.equal(node.definition,loop.macroDefinition)

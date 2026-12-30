@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {candidates,materialize,selected} from '../packs/macro/organize-rules.js'
+import {candidates,materialize,selected,recordingChoices} from '../packs/macro/organize-rules.js'
 
 const spec=(server,rawName,extra={})=>({plugin:'rmt-'+server,server,rawName,definition:'v1',
   macro:{macro:true},...extra})
@@ -29,6 +29,18 @@ const gesture=(name,gapMs,gapsWithoutGestureMs)=>({
   ...recordingRow(variant('input',name,{window_id:undefined},'screen'),gapMs,false),gapsWithoutGestureMs
 })
 const playback=(draft,timing)=>apply(selected(draft),[],timing).map(n=>n.args.milliseconds??n.args.window_id?.$window??n.rawName)
+
+test('a recording plan covers each selected row once, in order, with only the approved local rewrites',()=>{
+  const events=[{index:1},{index:3},{index:4},{index:5}]
+  const accepted=[{id:'B',start:5,end:5},{id:'A',start:3,end:4}]
+  const [b,a]=accepted
+  const resolve=recording=>recordingChoices(events,accepted,{recording})
+  assert.deepEqual(resolve([{index:1},a,b]),[a,b])
+  for(const forged of [[a,b],[{index:1},b,a],[{index:1},a,a],[{index:1},a,{index:5}],
+    [{index:1},{...a,start:2},b],[{index:1},a,{...b,args:{secret:1}}],[{index:1},a,b,{index:6}]]){
+    assert.throws(()=>resolve(forged),/不符/)
+  }
+})
 
 test('a cross-window gesture only consumes elapsed time while selected',()=>{
   for(const name of ['screen_mouse','screen_track']){

@@ -441,7 +441,7 @@ function endpoint(name,version,activate,write,channel){
     reservation=undefined
     controller.abort()
   }
-  async function dispatch({method,id,params,owner,delegation,taskOrigin,continuation,handover,skills}){
+  async function dispatch({method,id,params,owner,delegation,taskOrigin,continuation,handover,skills,callerScope}){
     const controller=new AbortController()
     const {signal}=controller
     running.set(id,controller)
@@ -483,6 +483,7 @@ function endpoint(name,version,activate,write,channel){
         const fn=handlers.get(method.slice(name.length+1))
         if(!fn||!method.startsWith(name+'.'))throw Error('未知方法')
         const context={signal,owner,emit(topic,data){signal.throwIfAborted();emit(topic,data)}}
+        if(typeof callerScope==='string'&&/^[a-f0-9]{64}$/i.test(callerScope))context.callerScope=callerScope
         if(skills!==undefined){
           if(!Array.isArray(skills)||!skills.length||skills.length>8||skills.some(s=>
             !['manual','read','automatic'].includes(s?.mode)||typeof s.instructions!=='string'||!Array.isArray(s.resources)))

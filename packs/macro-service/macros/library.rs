@@ -203,6 +203,35 @@ pub(super) fn revision(root: &Path) -> Result<Value, String> {
     Ok(json!({"revision":disk.revision}))
 }
 
+/// Read the reviewed revision without changing the live book, permissions
+/// or startup gate. Only the local editor needs access to the original.
+pub(crate) fn assistance_item(
+    root: &Path,
+    working: &Value,
+    adopting: bool,
+) -> Result<Value, String> {
+    let disk = Disk::read(root, Some(working["revision"].as_str().ok_or(CONFLICT)?))?;
+    let lib = disk.parse()?;
+    validate(&lib)?;
+    let mut lib = references::projection(lib);
+    let items = lib["items"].as_array_mut().ok_or(DAMAGED)?;
+    let current: HashMap<_, _> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m["kind"] == "macro")
+        .map(|(i, m)| (m["id"].as_str().unwrap().to_owned(), i))
+        .collect();
+    let index = *current
+        .get(working["macroId"].as_str().ok_or(CONFLICT)?)
+        .ok_or(CONFLICT)?;
+    if adopting
+        && (triggered(&items[index]) || !triggered_callers(items, &current, vec![index]).is_empty())
+    {
+        return Err("请先关闭本宏和调用方的自动触发，再应用建议。".into());
+    }
+    Ok(items.swap_remove(index))
+}
+
 pub(super) fn list(root: &Path) -> Result<Value, String> {
     let disk = Disk::read(root, None)?;
     let dir = directory(disk.dir.join("versions"))?;
@@ -360,7 +389,11 @@ fn recover(lib: &mut Value, copy: &Value, params: &Value) -> Result<Value, Strin
     let related = references::related(&original, items, &restored);
     let mut also = restored[1..].to_vec();
     if items[target]["kind"] == "macro" {
-        also.extend(disable_callers(items, &current, restored));
+        let paused = triggered_callers(items, &current, restored);
+        for &i in &paused {
+            disable_triggers(&mut items[i]);
+        }
+        also.extend(paused);
     }
     let also: Vec<_> = also.iter().map(|&j| &items[j]).collect();
     let unchanged = replace && original["items"][target] == items[target];
@@ -371,9 +404,15 @@ fn recover(lib: &mut Value, copy: &Value, params: &Value) -> Result<Value, Strin
     Ok(plan)
 }
 
-// A timer on a caller could otherwise run restored code immediately.
-fn disable_callers(
-    items: &mut [Value],
+fn triggered(item: &Value) -> bool {
+    item["triggers"]
+        .as_array()
+        .is_some_and(|ts| ts.iter().any(|t| t["enabled"] == true))
+}
+
+// A caller could otherwise run restored or suggested code immediately.
+fn triggered_callers(
+    items: &[Value],
     current: &HashMap<String, usize>,
     mut pending: Vec<usize>,
 ) -> Vec<usize> {
@@ -395,11 +434,7 @@ fn disable_callers(
         for &j in callers.get(&i).into_iter().flatten() {
             if affected.insert(j) {
                 pending.push(j);
-                if items[j]["triggers"]
-                    .as_array()
-                    .is_some_and(|ts| ts.iter().any(|t| t["enabled"] == true))
-                {
-                    disable_triggers(&mut items[j]);
+                if triggered(&items[j]) {
                     paused.push(j);
                 }
             }
@@ -1034,6 +1069,50 @@ mod tests {
         assert_eq!(
             book.open(root, None).unwrap().0["library"],
             restored["library"]
+        );
+    }
+
+    #[test]
+    fn assistance_checks_live_revision_and_indirect_automatic_callers_without_writing() {
+        let root = &Temp::new().0;
+        let path = directory(root.join("macros")).unwrap().join("library.json");
+        let call = |target: &str| json!({"kind":"call","id":target,"macroId":target,"args":{}});
+        let mut lib = fixture();
+        let items = lib["items"].as_array_mut().unwrap();
+        items[1]["steps"] =
+            json!([{"kind":"try","id":"try","body":[],"catch":[],"finally":[call("mid")]}]);
+        items.push(json!({"id":"mid","kind":"macro","name":"中间","steps":[call("leaf")]}));
+        items.push(json!({"id":"leaf","kind":"macro","name":"编辑","steps":[]}));
+        items.push(json!({"id":"free","kind":"macro","name":"无关","steps":[]}));
+        let bytes = serde_json::to_vec_pretty(&lib).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let mut book = Book::default();
+        let opened = book.open(root, None).unwrap().0;
+        let work = |id: &str| json!({"revision":opened["revision"],"macroId":id});
+        assert_eq!(
+            assistance_item(root, &work("leaf"), false).unwrap()["name"],
+            "编辑"
+        );
+        for id in ["m", "mid", "leaf"] {
+            assert!(
+                assistance_item(root, &work(id), true)
+                    .unwrap_err()
+                    .contains("自动触发")
+            );
+        }
+        assert!(assistance_item(root, &work("free"), true).is_ok());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        lib["items"][1]["triggers"][0]["enabled"] = json!(false);
+        fs::write(&path, serde_json::to_vec(&lib).unwrap()).unwrap();
+        assert!(assistance_item(root, &work("leaf"), true).is_err());
+        let fresh = book.open(root, None).unwrap().0;
+        assert!(
+            assistance_item(
+                root,
+                &json!({"macroId":"leaf","revision":fresh["revision"]}),
+                true
+            )
+            .is_ok()
         );
     }
 

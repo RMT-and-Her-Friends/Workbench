@@ -207,7 +207,7 @@ test('tool operation evidence travels outside arguments and the SDK queries with
 test('broker multiplexes service calls, checks, tool errors, cancellation and lease release',{timeout:8000},async t=>{
   const {send,next,request,close}=await start(t,ctx=>{
     ctx.register('catalog',()=>ctx.tools.snapshot())
-    ctx.register('read',(_,context)=>({legacy:typeof ctx.tools.skill,chosen:context.skills??[]}))
+    ctx.register('read',(_,context)=>({legacy:typeof ctx.tools.skill,chosen:context.skills??[],scope:context.callerScope}))
     ctx.register('run',async({fail},{signal})=>{
       const batch=await ctx.tools.entries('actions')
       try{
@@ -225,10 +225,10 @@ test('broker multiplexes service calls, checks, tool errors, cancellation and le
   send({rpc:snapshot.rpc,result:{tools:[]}})
   assert.deepEqual(await next(),{id:2,value:{tools:[]}})
   const guide={mode:'manual',instructions:'skill body',resources:[]}
-  request(6,'read',{command:'/sample:manual',skills:[guide]})
+  request(6,'read',{command:'/sample:manual',skills:[guide],callerScope:'a'.repeat(64)})
   assert.deepEqual(await next(),{id:6,value:{legacy:'undefined',chosen:[]}})
-  send({id:7,method:'sample.read',params:{},skills:[guide]})
-  assert.deepEqual(await next(),{id:7,value:{legacy:'undefined',chosen:[guide]}})
+  send({id:7,method:'sample.read',params:{callerScope:'a'.repeat(64)},skills:[guide],callerScope:'b'.repeat(64)})
+  assert.deepEqual(await next(),{id:7,value:{legacy:'undefined',chosen:[guide],scope:'b'.repeat(64)}})
   async function invoke(lease){
     send({rpc:lease.rpc,result:[{spec:{id:'demo'}}]})
     const invocation=await next()

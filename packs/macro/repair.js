@@ -1,5 +1,6 @@
 import {h} from '../../sdk/core.js'
 import {assistant,features} from './bridge.js'
+import {samePreview} from './assistance-service.js'
 import {confirmAction} from '../../sdk/workspace.js'
 import {button} from './steps.js'
 import {targetEditor,targetIssue,targetSummary} from './target.js'
@@ -58,23 +59,23 @@ export function repairPanel({data,path,node,tools,uuid,pickers,controls,decide})
   }
   const retry=action('retry','重试',()=>submit('retry'))
   const manual=action('edit','重新定位',()=>open('edit'))
-  const ai=action('ai','AI 修复',()=>open('ai'))
+  const assist=action('assist','辅助修复',()=>open('assist'))
   const end=action('fail','结束',()=>submit('fail'))
   actions.append(retry)
-  if(original)actions.append(manual,ai)
+  if(original)actions.append(manual,assist)
   actions.append(end)
   function open(next){
     review?.cancel()
     review=null
     mode=mode===next?null:next
     manual.ariaExpanded=String(mode==='edit')
-    ai.ariaExpanded=String(mode==='ai')
+    assist.ariaExpanded=String(mode==='assist')
     retry.textContent=mode?'按原设置重试':'重试'
     feedback.textContent=''
     content.replaceChildren()
-    if(mode==='ai'){
+    if(mode==='assist'){
       const source=draft||original
-      review=analysis({original:source,message:data.message,runId:data.id,controls,uuid,accept(locator){
+      review=analysis({original:source,message:data.message,runId:data.id,failureTicket:data.ticket,controls,uuid,accept(locator){
         draft=structuredClone(source)
         draft.locators[0]=locator
         open('edit')
@@ -101,7 +102,7 @@ export function repairPanel({data,path,node,tools,uuid,pickers,controls,decide})
   }}
 }
 
-function analysis({original,message,runId,controls,uuid,accept}){
+function analysis({original,message,runId,failureTicket,controls,uuid,accept}){
   const {scope,windowTitle}=original
   const methods=original.locators.map(l=>({
     type:l.type,label:targetSummary({scope,locators:[l]})
@@ -114,21 +115,25 @@ function analysis({original,message,runId,controls,uuid,accept}){
   provider.dataset.role='repair-provider'
   provider.ariaLabel='分析服务'
   status.role='status'
-  let service,config,image,pending,closed=false
+  let service,config,image,pending,review,closed=false
+  const chosen=()=>config?.plugins.find(p=>p.id===provider.value)
   const stop=action('cancel','取消',()=>{cancel();status.textContent='已取消。'})
   stop.hidden=true
   root.append(stop)
   function settle(){
     pending=null
-    form.inert=false
+    form.inert=result.inert=false
     stop.hidden=true
   }
   function cancel(){
-    if(pending)service.cancel(pending).catch(()=>{})
+    const id=pending||review?.id
+    if(id)service.cancel(id).catch(()=>{})
+    review=null
     settle()
   }
   async function run(message,work,done){
     if(pending||closed)return
+    cancel()
     const id=pending=uuid()
     form.inert=true
     stop.hidden=false
@@ -138,17 +143,17 @@ function analysis({original,message,runId,controls,uuid,accept}){
       const value=await work(id)
       if(pending!==id)return
       status.textContent=''
-      done(value)
+      done(value,id)
     }catch(e){if(pending===id)status.textContent=errorText(e)}
     finally{if(pending===id)settle()}
   }
   function update(){
+    if(review)cancel()
     preview.textContent=JSON.stringify(context,null,2)
-    const plugin=config.plugins.find(p=>p.id===provider.value)
+    const plugin=chosen()
     const issue=argumentSizeIssue(plugin,{context})
-    info.textContent=plugin?issue||'插件只接收下方的文字信息。':
-      config.model?config.model+' · '+config.base:'请先在设置中配置模型，或手动重新定位。'
-    send.disabled=plugin?!!issue:!config.model
+    info.textContent=plugin?issue||plugin.destination||'所选插件只接收下方的文字信息。':'暂无可用辅助服务，可手动重新定位。'
+    send.disabled=!plugin||!!issue
     clear.hidden=!issue||!context.candidates.length
     result.replaceChildren()
     status.textContent=''
@@ -185,27 +190,51 @@ function analysis({original,message,runId,controls,uuid,accept}){
     run(wait?'请切到目标画面，3 秒后截图…':'正在截图…',async id=>{
       if(wait)await delay(3000)
       if(id!==pending||!root.isConnected)return
-      return service.capture({id,runId,scope,windowTitle})
+      return service.capture({id,runId,failureTicket,scope,windowTitle})
     },url=>{image=url;update()})
   })
   const send=action('send','发送并分析',()=>run('正在分析…',id=>service.execute({
-    id,runId,provider:provider.value,context,
-    image:provider.value==='ai'?image:undefined
-  }),({summary,suggestions})=>{
+    id,runId,failureTicket,provider:provider.value,context,
+    selectors:Object.fromEntries(selectors),
+    image:chosen()?.images?image:undefined
+  }),({summary,suggestions,adopt},id)=>{
     result.append(h('div','mr-feedback',summary))
-    for(const s of suggestions){
-      const locator=s.id?{type:'control',args:selectors.get(s.id)}:{type:'text',args:{text:s.text}}
-      if(!locator.args)continue
-      const label=s.id?context.candidates.find(c=>c.id===s.id).title:'查找文字 · '+s.text
-      result.append(h('div','mr-suggestion',action('accept','采用',()=>accept(locator)),
-        h('div','',label,h('div','',h('small','',s.reason)))))
+    if(!suggestions.length||!adopt){
+      result.append(h('small','','没有可用的建议，可以手动重新定位。'))
+      return
     }
-    if(!suggestions.length)result.append(h('small','','没有可用的建议，可以手动重新定位。'))
+    review={id,adopt}
+    for(const [index,s] of suggestions.entries()){
+      const label=s.id?context.candidates.find(c=>c.id===s.id)?.title:'查找文字 · '+s.text
+      if(!label)continue
+      result.append(h('div','mr-suggestion',action('accept','采用',async()=>{
+        if(closed||pending||review?.id!==id)return
+        pending=id
+        form.inert=result.inert=true
+        stop.hidden=false
+        try{
+          const {locator}=await review.adopt([index+1])
+          if(closed||pending!==id)return
+          const expected=s.id?selectors.get(s.id):{text:s.text}
+          if(!expected||locator?.type!==(s.id?'control':'text')||!samePreview(locator.args,expected))
+            throw Error('实际定位与建议不一致，请重新核对。')
+          review=null
+          settle()
+          accept(locator)
+        }catch(e){
+          if(!closed&&pending===id){
+            cancel()
+            result.replaceChildren()
+            status.textContent=errorText(e)
+          }
+        }
+      }),h('div','',label,h('div','',h('small','',s.reason)))))
+    }
   }))
   function select(){
-    const ai=provider.value==='ai'
-    send.textContent=ai?'发送并分析':'交给插件分析'
-    capture.hidden=!ai||!service.capture||!features.capture
+    const target=chosen()
+    send.textContent=target?.destination?'发送并分析':'交给插件分析'
+    capture.hidden=!target?.images||!service.capture||!features.capture
     image=null
     update()
   }
@@ -213,9 +242,7 @@ function analysis({original,message,runId,controls,uuid,accept}){
     if(closed)return
     service=api
     const options=config=api.settings
-    provider.add(new Option('AI 模型','ai'))
     for(const p of options.plugins)provider.add(new Option(p.title+' · '+p.plugin,p.id))
-    if(!options.model&&options.plugins.length)provider.selectedIndex=1
     provider.onchange=select
     if(options.plugins.length)form.append(h('div','mf-control',provider))
     form.append(info,h('details','',h('summary','','查看将发送的错误、定位描述和可选控件'),preview),

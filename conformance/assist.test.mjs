@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {reviewContext,planReview,automaticCaller} from '../packs/macro/assist-plan.js'
+import {reviewContext,planReview,acceptedPlan,automaticCaller} from '../packs/macro/assist-plan.js'
 import {validateArgs} from '../packs/macro/fields.js'
 import {stepHistory} from '../packs/macro/history.js'
 
@@ -16,24 +16,22 @@ const call=macroId=>({kind:'call',id:'call',macroId,args:{}})
 function review(item,selected=[],mode='edit',details=false,items=[item]){
   return reviewContext({item,items,selected:new Set(selected),mode,instruction:'要求',details,tools})
 }
-let serial=0
-const plan=(r,result)=>planReview(r,{summary:'建议',...result},()=>String(++serial),
-  n=>n.args?validateArgs(n,tool):'')
-const draft={action:'ext/a/wait',args:{ms:4}}
+const plan=(r,result)=>planReview(r,result,n=>n.args?validateArgs(n,tool):'')
+const draft={id:'new',kind:'tool',plugin:'ext',server:'a',rawName:'wait',definition:'trusted',args:{ms:4}}
+const replace=(index,id,field,value)=>({index,id,field,value})
 
-test('draft defaults follow provided selectors and never erase explicit incompatible arguments',()=>{
-  const conditional={...tool,macro:{macro:true,fieldWhen:{ms:{field:'mode',values:['wait']}}},
-    parameters:{required:['mode'],properties:{
-      mode:{type:'string',enum:['wait','skip'],default:'wait'},ms:{type:'integer',default:10}
-    }}}
-  const item=macro('m',[])
-  const r=reviewContext({item,items:[item],mode:'draft',instruction:'生成',tools:[conditional]})
-  const make=(...params)=>planReview(r,{steps:params.map(args=>({...draft,args}))},
-    ()=>String(++serial),n=>validateArgs(n,conditional))
-  assert.throws(()=>make({mode:'skip',ms:10}),/不使用/)
-  const bound={mode:{$var:'动作'}}
-  make({mode:'skip'},{mode:'wait'},{mode:'wait',ms:0},bound).apply(item)
-  assert.deepEqual(item.steps.map(n=>n.args),[{mode:'skip'},{mode:'wait',ms:10},{mode:'wait',ms:0},bound])
+test('the displayed plan is inert and only an identical adopted response can reach the editor',async()=>{
+  const item=macro('m',[]),r=review(item,[],'draft')
+  const approved={append:[draft]}
+  const preview={plan:approved,selection:[1],adopt:async()=>({append:[{...draft,args:{ms:5}}]})}
+  await assert.rejects(acceptedPlan(r,preview,()=>''),/不一致/)
+  await assert.rejects(acceptedPlan(r,{...preview,adopt:undefined},()=>''))
+  assert.equal(item.steps.length,0)
+  preview.adopt=async selection=>{assert.deepEqual(selection,[1]);return structuredClone(approved)}
+  const change=await acceptedPlan(r,preview,()=>'')
+  assert.equal(item.steps.length,0)
+  change.apply(item)
+  assert.deepEqual(item.steps,[draft])
 })
 
 test('assistant keeps server, action and literal escape sequences distinct in edits and drafts',()=>{
@@ -46,16 +44,16 @@ test('assistant keeps server, action and literal escape sequences distinct in ed
   const edit=reviewContext({...options,mode:'edit'})
   assert.deepEqual(edit.context.catalog.map(t=>t.title),[first.title])
   assert.deepEqual(Object.keys(edit.context.catalog[0].fields),['ms','text'])
-  assert.throws(()=>plan(edit,{changes:[{index:1,args:{seconds:1}}]}))
-  plan(edit,{changes:[{index:1,args:{ms:5}}]}).apply(item)
+  assert.throws(()=>plan(edit,{replacements:[replace(1,'wait','args',{seconds:1})]}))
+  plan(edit,{replacements:[replace(1,'wait','args',{ms:5,text:'private'})]}).apply(item)
   assert.equal(step.args.ms,5)
   assert.throws(()=>reviewContext({...options,mode:'edit',tools:[second,literal]}),/未启用/)
   const r=reviewContext({...options,mode:'draft'})
   const actions=r.context.catalog.map(t=>t.action)
   assert.equal(new Set(actions).size,3)
-  assert.throws(()=>plan(r,{steps:[{action:'ext/a/worker/wait',args:{ms:1}}]}))
-  const steps=actions.map((action,i)=>({action,args:i===1?{seconds:2}:{ms:1}}))
-  planReview(r,{steps},()=>String(++serial),()=>'').apply(item)
+  assert.throws(()=>plan(r,{append:[{action:'ext/a/worker/wait',args:{ms:1}}]}))
+  const append=options.tools.map(({plugin,server,rawName,definition},i)=>({id:'s'+i,kind:'tool',plugin,server,rawName,definition,args:i===1?{seconds:2}:{ms:1}}))
+  planReview(r,{append},()=>'').apply(item)
   assert.deepEqual(item.steps.slice(1).map(n=>[n.server,n.rawName,n.definition]),
     options.tools.map(t=>[t.server,t.rawName,t.definition]))
 })
@@ -64,8 +62,8 @@ test('draft only uses currently contributed actions, local definitions and fresh
   const item=macro('m',[node]),r=review(item,[],'draft')
   assert.deepEqual(r.context.catalog.map(s=>s.action),['ext/a/wait','ext/a/loop'])
   assert.doesNotMatch(JSON.stringify(r.context),/trusted|private|breakpoint/)
-  const p=plan(r,{steps:[{action:'ext/a/loop',args:{ms:3},branches:{body:[draft]}},
-    {action:'set',name:'结果',value:1},{action:'return',value:{$var:'宏.结果'}}]})
+  const p=plan(r,{append:[{...draft,id:'loop',kind:'flow',rawName:'loop',args:{ms:3},branches:{body:[draft]}},
+    {id:'v',kind:'variable',op:'set',scope:'macro',name:'结果',value:1},{id:'r',kind:'return',value:{$var:'宏.结果'}}]})
   assert.equal(item.steps.length,1)
   p.apply(item)
   const loop=item.steps[1],child=loop.branches.body[0]
@@ -78,15 +76,15 @@ test('draft only uses currently contributed actions, local definitions and fresh
 
 test('unauthorized actions, links, non-finite values, hidden metadata and malformed branches fail closed',()=>{
   const r=review(macro('m',[]),[],'draft')
-  for(const x of [{...draft,id:'old'},{...draft,definition:'fake'},{...draft,action:'ext/a/source'},
-    {...draft,action:'ext/a/blocked'},{...draft,args:{ms:3,unknown:5}},{...draft,args:{ms:-1}},
+  for(const x of [{...draft,id:''},{...draft,definition:'fake'},{...draft,rawName:'source'},
+    {...draft,rawName:'blocked'},{...draft,args:{ms:3,unknown:5}},{...draft,args:{ms:-1}},
     {...draft,args:{ms:Infinity}},{...draft,args:{ms:{$var:'x..y'}}},
-    {action:'return',value:JSON.parse('{"__proto__":1}')},{action:'ext/a/loop',args:{ms:1},branches:{}},
-    {action:'set',name:'x',value:1,scope:'shared'}]){
-    assert.throws(()=>plan(r,{steps:[x]}))
+    {id:'a',kind:'return',value:JSON.parse('{"__proto__":1}')},{...draft,kind:'flow',rawName:'loop',args:{ms:1},branches:{}},
+    {id:'s',kind:'variable',op:'set',name:'x',value:1,scope:'shared'}]){
+    assert.throws(()=>plan(r,{append:[x]}))
   }
-  assert.throws(()=>plan(r,{steps:Array(65).fill(draft)}))
-  assert.throws(()=>plan(r,{steps:[draft],triggers:[]}))
+  assert.throws(()=>plan(r,{append:Array(65).fill(draft)}))
+  assert.throws(()=>plan(r,{append:[draft],triggers:[]}))
 })
 
 test('nested selections expose only opted-in fields, patch atomically and undo/redo together',()=>{
@@ -97,12 +95,13 @@ test('nested selections expose only opted-in fields, patch atomically and undo/r
   assert.equal(review(item,chosen,'edit',true).context.steps[0].args.text,'private')
   assert.doesNotMatch(JSON.stringify(review(item,chosen,'edit',true).context),/never/)
   h.watch(item)
-  const one={index:1,args:{ms:20}}
-  for(const invalid of [one,{index:2,args:{}},{index:3,value:0},{index:0,value:1},{index:2,value:0,disabled:false}]){
-    assert.throws(()=>plan(r,{changes:[one,invalid]}))
+  const one=replace(1,'wait','args',{ms:20,text:'private'})
+  for(const invalid of [one,replace(2,'r','args',{}),replace(3,'hidden','value',0),replace(0,'r','value',1),
+    {...replace(2,'r','value',0),disabled:false},replace(2,'other','value',0)]){
+    assert.throws(()=>plan(r,{replacements:[one,invalid]}))
     assert.equal(first.args.ms,2)
   }
-  const p=plan(r,{changes:[one,{index:2,value:false}]})
+  const p=plan(r,{replacements:[one,replace(2,'r','value',false)]})
   assert.equal(first.args.ms,2)
   p.apply(item)
   h.record(item)
@@ -127,7 +126,7 @@ test('local variable and call analysis traverses groups without leaking values, 
   assert.equal(calls[0].target,null)
   assert.equal(callers[0].name,'b')
   assert.doesNotMatch(JSON.stringify(analysis.context),/secret/)
-  assert.throws(()=>plan(analysis,{steps:[draft]}))
+  assert.throws(()=>plan(analysis,{append:[draft]}))
   assert.equal(automaticCaller(item,items),a)
   b.steps[0].disabled=true
   assert.equal(automaticCaller(item,items),undefined)

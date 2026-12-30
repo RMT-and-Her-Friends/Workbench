@@ -632,6 +632,28 @@ fn check_values(
     Ok(())
 }
 
+// Edit proposals and the interpreter must agree on implicit arguments and
+// pre-substitution types. This check does not grant an execution binding.
+pub(crate) fn check_action_args(
+    spec: &Value,
+    args: &mut Map<String, Value>,
+    is_flow: bool,
+) -> Result<(), String> {
+    let implicit = if is_flow {
+        if args.contains_key("_flow") {
+            return Err("请移除流程参数中的保留字段 _flow。".into());
+        }
+        Some("_flow")
+    } else {
+        use_foreground(spec, args)?.then_some("window_id")
+    };
+    let raw_name = spec["rawName"].as_str().unwrap_or_default();
+    tools::check_fields(&spec["parameters"], args, implicit)
+        .map_err(|_| format!("请检查动作 {raw_name} 的必填参数和参数名称。"))?;
+    check_values(&spec["parameters"], args, true)
+        .map_err(|message| format!("动作 {raw_name} 的{message}"))
+}
+
 #[derive(Clone, Copy, Default)]
 struct Block {
     in_loop: bool,
@@ -827,18 +849,7 @@ impl Call {
                 format!("动作 {raw_name} 的变量名不能包含点号、控制字符或首尾空格。").into(),
             );
         }
-        let implicit = if is_flow {
-            if args.contains_key("_flow") {
-                return Err("请移除流程参数中的保留字段 _flow。".into());
-            }
-            Some("_flow")
-        } else {
-            use_foreground(spec, args)?.then_some("window_id")
-        };
-        tools::check_fields(&spec["parameters"], args, implicit)
-            .map_err(|_| format!("请检查动作 {raw_name} 的必填参数和参数名称。"))?;
-        check_values(&spec["parameters"], args, true)
-            .map_err(|message| format!("动作 {raw_name} 的{message}"))?;
+        check_action_args(spec, args, is_flow)?;
         for value in args.values_mut() {
             bindings(value, &check)?;
         }
