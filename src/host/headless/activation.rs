@@ -225,7 +225,7 @@ fn reactivating_the_caller_during_startup_blocks_old_parameters() {
 fn invalidated_write_results_stay_uncertain_across_disabling_the_provider() {
     run_with_service(
         &GATE.replace("BEFORE_SEND", "false"),
-        |service| service["contract"]["operations"]["say"]["write"] = json!(true),
+        |plugin| plugin["runtimeService"]["contract"]["operations"]["say"]["write"] = json!(true),
         |hub, mut req, rx, ext, home| {
             req.params["params"]["operationId"] = json!("work-1");
             hub.call(&req);

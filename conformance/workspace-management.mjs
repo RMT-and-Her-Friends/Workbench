@@ -46,5 +46,11 @@ export function workspaceManagement(app){
     }
     await click('updates-close')
   }
-  return {toggle,transfer}
+  async function reviewPending(){
+    await click('updates')
+    await click('updates-review-pending')
+    await wait('!'+role('updates-review-pending')+'&&!!'+role('updates-disable'))
+    await click('updates-close')
+  }
+  return {toggle,transfer,reviewPending}
 }

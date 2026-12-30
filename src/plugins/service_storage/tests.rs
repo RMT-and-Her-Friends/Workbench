@@ -42,6 +42,17 @@ impl Drop for Fixture {
 }
 
 #[test]
+#[cfg(windows)]
+fn capacity_is_checked_in_the_actual_long_owner_directory() {
+    use std::os::windows::ffi::OsStrExt;
+    let f = Fixture::new();
+    let dir = f.home.join("north".repeat(25)).join("south".repeat(29));
+    fs::create_dir_all(&dir).unwrap();
+    assert!(dir.as_os_str().encode_wide().count() > 260);
+    assert!(copy::available(&dir).is_ok());
+}
+
+#[test]
 fn unknown_installs_cannot_claim_historical_paths_or_request_a_shared_root() {
     let f = Fixture::new();
     for name in history().keys() {

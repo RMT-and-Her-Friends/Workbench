@@ -12,7 +12,10 @@ fn independent_provider_writes_only_to_its_assigned_store_and_exchange() {
           writeFileSync(join(ctx.storage.exchange,'shared.txt'),'export')
           return {version:ctx.storage.version,identity:ctx.storage.id}
         }))"#,
-        |service| service["permissions"] = json!(["data.private", "data.exchange"]),
+        |plugin| {
+            plugin["requires"]["capabilities"] = json!(["services.storage.v1"]);
+            plugin["runtimeService"]["permissions"] = json!(["data.private", "data.exchange"]);
+        },
         |hub, req, rx, _, home| {
             fs::write(home.0.join("entry.txt"), "unrelated").unwrap();
             hub.call(&req);

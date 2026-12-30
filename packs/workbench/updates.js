@@ -1,4 +1,5 @@
-import {publishCatalog,changePlugin} from '../../sdk/platform/plugin-runtime.js'
+import {publishCatalog,changePlugin,reviewPending} from '../../sdk/platform/plugin-runtime.js'
+import {executionChoices} from '../../sdk/platform/workbench-state.js'
 import {h} from '../../sdk/platform/dom.js'
 import {request} from '../../sdk/platform/protocol.js'
 import {describe,recoveryPlan,processImpact} from './views/service-health.js'
@@ -584,7 +585,7 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       const item=remote.find(i=>i.name===p.name)
       if(section==='discover'||section==='available'&&!available(item))continue
       const row=h('div','update-row',h('div','',h('bdi','',p.displayName||p.name),
-        h('small','',[p.name,p.version,origin[p.origin],p.compatible===false?'不兼容':p.enabled?'已启用':'已停用'].filter(Boolean).join(' · ')),
+        h('small','',[p.name,p.version,origin[p.origin],p.compatible===false?'不兼容':p.enabled?'已启用':p.pendingReview?'待确认':'已停用'].filter(Boolean).join(' · ')),
         p.compatibilityError?h('small','update-warning',p.compatibilityError):null,
         ...platformLines(p),runtimeLine(p),...serviceLines(p),
         ...(p.warnings||[]).map(text=>h('small','update-warning',text))))
@@ -643,12 +644,26 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       const toggle=action(p.enabled?'disable':'enable',p.enabled?'停用':p.bundled?'启用':'信任并启用',
         ()=>confirmPlugin(p,p.enabled?'disable':'enable'))
       toggle.disabled=!p.enabled&&p.compatible===false
+      if(p.pendingReview&&!p.enabled)row.append(action('stay-off','保持停用',()=>run(async()=>{
+        publishCatalog(await request('plugins.declinePending',{name:p.name,stamp:p.stamp}))
+        await load()
+        locate(p.name)
+        message(p.name+' 保持停用。')
+      })))
       if(!waiting)row.append(toggle)
       list.append(row)
     }
     list.append(empty)
     const all=section==='available'&&updates.length?action('all','全部更新',()=>reviewOnline(updates),true):null
-    body.replaceChildren(nav,h('div','plugin-toolbar',search,checkButton(),choose,all),
+    const choices=section==='installed'?executionChoices(catalog):[]
+    const pending=choices.length?action('review-pending','核对待确认项（'+choices.length+'）',()=>run(async()=>{
+      try{
+        await reviewPending(choices)
+        await pluginsRuntime.ready()
+      }finally{await load()}
+      message('已核对 '+choices.length+' 个插件。请在列表中检查启用和服务状态。')
+    }),true):null
+    body.replaceChildren(nav,h('div','plugin-toolbar',search,checkButton(),choose,all,pending),
       h('small','',sourceName()+' · '+channelName()+' · 停用插件后可迁入留存资料、回退或卸载'),list)
     filter()
   }

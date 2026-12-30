@@ -254,7 +254,25 @@ function startProcess({ home, port, args = [], executable=exe }) {
   return { child, logs, port, home, exit }
 }
 
+const packaged=name=>JSON.parse(readFileSync(path.join(root,'packs',name+'.json'),'utf8'))
+const offeredPackages=new Set([
+  ...packaged('bundled').map(p=>p.name),
+  ...Object.keys(packaged('frontend')).filter(p=>p!=='rmt-workbench-ui'),
+  ...packaged('services')
+])
 function reviewDecision(run,{kind,text}){
+  if(kind==='execution'){
+    const lines=String(text).replaceAll('\r\n','\n').trim().split('\n')
+    const names=lines.slice(2,-2).map(line=>/^([a-z0-9-]+) [0-9]+\.[0-9]+\.[0-9]+ · [a-f0-9]{12} · .+$/.exec(line)?.[1])
+    const valid=names.length>0&&names.length<=32&&lines[0]==='允许以下 '+names.length+' 个插件在本机运行？'&&
+      names.length===new Set(names).size&&names.every(name=>offeredPackages.has(name))
+    const denied=run.denyReview===kind
+    if(denied)delete run.denyReview
+    const approved=valid&&run.approveStartup&&!denied
+    run.startupReviews.push({kind,text,names,approved})
+    if(!valid)run.logs.stderr+='Unexpected installation review '+JSON.stringify(lines)+'\n'
+    return approved
+  }
   if(kind==='storage'){
     text=String(text).replaceAll('\r\n','\n')
     const permitted=process.env.RMT_TEST_SUITE==='upgrade-recovery'?['rmt-chat']:
@@ -371,7 +389,7 @@ function fixtureReviews(run){
       [System.Runtime.InteropServices.DllImport("user32.dll")]
       public static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
 '@
-    $kinds=@{'若梦兔 · 启用插件'='enable';'若梦兔 · 保存授权'='policy';'若梦兔 · 信任并导入'='import';'若梦兔 · 确认信任'='permission';'若梦兔 · 确认授权'='decision'}
+    $kinds=@{'若梦兔 · 核对本次安装与执行范围'='execution';'若梦兔 · 启用插件'='enable';'若梦兔 · 保存授权'='policy';'若梦兔 · 信任并导入'='import';'若梦兔 · 确认信任'='permission';'若梦兔 · 确认授权'='decision'}
     while(!$owner.HasExited){
       Start-Sleep -Milliseconds 100
       try{
@@ -404,12 +422,14 @@ function fixtureReviews(run){
     driver.stdin.write(reviewDecision(run,JSON.parse(line))?'approve\n':'deny\n')
   })
 }
-async function launch({ home, port, readyTimeout = 20000, executable=exe, recovery=false, readySelector }) {
+async function launch({ home, port, readyTimeout = 20000, executable=exe, recovery=false, readySelector, approveStartup=true }) {
   await mkdir(home, { recursive: true })
   const run = startProcess({ home, port, executable })
   const { child, logs, exit } = run
   const reviewFixture=testOnly&&process.env.RMT_REVIEW_FIXTURES==='1'&&path.resolve(home).startsWith(path.resolve(os.tmpdir())+path.sep)
   run.reviews=[]
+  run.startupReviews=[]
+  run.approveStartup=reviewFixture&&approveStartup===true
   if(reviewPipe)fixtureStream(run)
   else if(reviewFixture)void fixtureReviews(run)
   let main

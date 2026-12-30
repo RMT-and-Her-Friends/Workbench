@@ -255,7 +255,26 @@ try{
       resumed=run(previous.exe)
     }
     const main=await connect()
-    try{await check(main,target,rolledBack||!browserDraft.length)}
+    try{
+      if(rolledBack)await check(main,target)
+      else {
+        // The updater has no authority to confirm execution. Even after
+        // resuming the interrupted switch, only installation is committed.
+        const {plugins}=await rpc(main,'tools.catalog')
+        for(const name of ['rmt-macro','rmt-chat','rmt-ai-service','rmt-macro-service']){
+          const p=plugins.find(p=>p.name===name)
+          assert.equal(p?.enabled,false,name)
+          assert.equal(p.pendingReview,'proposed',name)
+          assert.equal(read(profile(prefs))[name],'pending.v1/'+p.stamp)
+        }
+        assert.deepEqual(await rpc(main,'services.list'),[])
+        assert.deepEqual(await originalDraft(main),browserDraft)
+        assert.equal(digest(profile(library)),before[library])
+        assert.equal(digest(profile(chatFile)),before[chatFile])
+        assert.equal(existsSync(profile('plugin-data/v1-rmt-macro-service')),false)
+        console.log('PASS interrupted switch cannot inherit legacy execution, background or browser grants')
+      }
+    }
     finally{
       await main.eval('window.rmtRequestClose();true').catch(()=>{})
       await until('shell closed',()=>main.closed)
@@ -264,6 +283,16 @@ try{
     if(resumed)await resumed.exit
     if(rolledBack)assert.deepEqual(snapshot(),before)
     else{
+      await free()
+      const approved=await launch({home,port,executable:previous.exe})
+      try{
+        assert.deepEqual(approved.startupReviews,[])
+        await workspaceManagement(approved).reviewPending()
+        assert.equal(approved.startupReviews.length,1)
+        assert.equal(approved.startupReviews[0].approved,true)
+        assert.ok(!approved.startupReviews[0].names.includes('rmt-island'))
+        await check(approved.main,candidate,!browserDraft.length)
+      }finally{assert.equal((await approved.close())?.code,0)}
       const after=snapshot()
       assert.equal(digest(macroFile(home,'library.json')),before[library])
       assert.equal(digest(aiFile(home,'chats',chatId+'.json')),before[chatFile])

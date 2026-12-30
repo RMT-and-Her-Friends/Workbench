@@ -247,7 +247,7 @@ impl Catalog {
         }
         let ui=plugin.frontend.as_ref().map(|module| {
             let manifest=&module["manifest"];
-            json!({"permissions":manifest["permissions"],"taskService":manifest["taskService"],"taskSource":manifest["taskSource"]})
+            json!({"permissions":manifest["permissions"],"taskService":manifest["taskService"],"taskSource":manifest["taskSource"],"servicePermissions":manifest["servicePermissions"]})
         });
         Ok(json!({"runtime":runtime,"frontend":ui}))
     }

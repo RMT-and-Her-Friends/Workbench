@@ -24,10 +24,17 @@ function mountWorkspace({name,title,frame,own}){
   return ()=>select(name)
 }
 const shell=await startWorkbench({notify,mountWorkspace,slots:{titlebar:document.querySelector('#actions')}})
-window.rmtClose=window.rmtRequestClose=shell.exit
-document.querySelector('#exit').onclick=shell.exit
-document.querySelector('#restore').onclick=async()=>{
-  await shell.restore()
-  notify('已选择默认工作台，重新启动后生效。')
+if(!shell.trial)connect()
+function connect(){
+  window.rmtClose=window.rmtRequestClose=shell.exit
+  document.querySelector('#review').onclick=async()=>{
+    try{notify(await shell.reviewInstallations()?'已核对执行范围。':'没有待集体确认的插件。')}
+    catch(error){notify(error.detail||'未完成确认。')}
+  }
+  document.querySelector('#exit').onclick=shell.exit
+  document.querySelector('#restore').onclick=async()=>{
+    await shell.restore()
+    notify('已选择默认工作台，重新启动后生效。')
+  }
+  if(status.textContent==='正在连接平台…')notify('已连接。使用上方任务按钮查看执行记录。')
 }
-notify('已连接。使用上方任务按钮查看执行记录。')

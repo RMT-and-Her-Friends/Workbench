@@ -196,6 +196,9 @@ pub(super) fn discard(stage: &Path) -> Result<(), String> {
 pub(super) fn available(dir: &Path) -> Result<u64, String> {
     use windows::{Win32::Storage::FileSystem::GetDiskFreeSpaceExW, core::HSTRING};
     let mut free = 0;
+    // Preserve the extended local drive path across the Win32 boundary.
+    // The directory has already passed the owner and ancestor checks.
+    let dir = fs::canonicalize(dir).map_err(|_| IO)?;
     // SAFETY: an existing canonical directory and one live u64 output.
     unsafe { GetDiskFreeSpaceExW(&HSTRING::from(dir.as_os_str()), Some(&mut free), None, None) }
         .map_err(|_| IO)?;

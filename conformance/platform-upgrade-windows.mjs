@@ -1,6 +1,7 @@
 // Real, isolated Windows update from the bootstrap ZIP to a newer test build.
 // No production keys, public repositories, user profile data or input devices.
 import {macroFile} from './plugin-data.mjs'
+import {workspaceManagement} from './workspace-management.mjs'
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
 import {generateKeyPairSync,sign,createHash} from 'node:crypto'
@@ -206,6 +207,22 @@ try{
   assert.equal(hash(readFileSync(shell)),expectedShell)
   assert.equal(read(path.join(bin,'rmt-version.json')).workbenchZip,undefined)
   assert.equal((await rpc('updates.status')).frontend.builtinVersion,shellVersion)
+  const pending=(await rpc('tools.catalog')).plugins
+  for(const name of ['rmt-chat','rmt-macro','rmt-island','rmt-task-center','rmt-ai-service','rmt-macro-service']){
+    const plugin=pending.find(p=>p.name===name)
+    assert.equal(plugin?.enabled,false,name+' unexpectedly activated')
+    assert.equal(plugin.pendingReview,'proposed',name)
+  }
+  assert.deepEqual(await rpc('services.list'),[])
+  assert.equal(hash(readFileSync(library)),digest)
+  await app.close()
+  await until('free test port',async()=>!(await getTargets(port)).length)
+  app=await launch({home,port})
+  assert.deepEqual(app.startupReviews,[])
+  await workspaceManagement(app).reviewPending()
+  assert.equal(app.startupReviews.length,1)
+  assert.equal(app.startupReviews[0].approved,true)
+  console.log('PASS updater installed files without executing them, user approved exact new revisions separately')
   if(await ui("!!document.querySelector('iframe[title=rmt-macro]')")){
     await (await app.main.workspace('rmt-macro')).wait('!!'+q('[data-macro-id=hold]'))
     await ui("document.querySelector('.workspace-tabs button').click();true")

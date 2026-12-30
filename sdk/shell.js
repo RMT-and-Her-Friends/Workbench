@@ -4,18 +4,31 @@
 import {request} from './platform/protocol.js'
 import {createCommands} from './platform/commands.js'
 import {taskService} from './platform/task-runtime.js'
-import {initPlugins,publishCatalog} from './platform/plugin-runtime.js'
+import {initPlugins,reviewPending,startCatalog} from './platform/plugin-runtime.js'
+import {executionChoices} from './platform/workbench-state.js'
 
 export async function startWorkbench({notify,slots={},mountWorkspace,openManager,navigation,collapse=()=>{},journal,workspaces=new Map(),isClosing=()=>false}){
   if(typeof notify!=='function')throw Error('需要通知入口')
   const commands=createCommands()
   const plugins=initPlugins(taskService,notify,()=>crypto.randomUUID(),{slots,mountWorkspace,openManager,navigation,workspaces,commands,journal,collapse,isClosing})
-  const info=await request('updates.handshake',{api:3,requires:['sdk.workbench.v1','tools.sourcePolicy','tasks.v1']})
+  const info=await request('updates.handshake',{api:3,requires:['sdk.workbench.v1','plugins.execution.v1','tools.sourcePolicy','tasks.v1']})
   if(info.warning)notify(info.warning)
-  const catalog=await request('tools.catalog')
-  publishCatalog(catalog)
+  if(info.trial){
+    const catalog=await request('tools.catalog')
+    if(!Array.isArray(catalog.plugins))throw Error('无法读取插件目录')
+    await request('updates.usable',{revision:catalog.revision})
+    return {trial:true}
+  }
+  await startCatalog(notify)
   await Promise.all([plugins.ready(),taskService.refresh()])
   document.documentElement.dataset.ready='true'
   window.rmtClose=window.rmtRequestClose=()=>plugins.close()
-  return {plugins,commands,workspaces,exit:window.rmtClose,restore:()=>request('updates.resetUI')}
+  async function reviewInstallations(){
+    const items=executionChoices(await request('tools.catalog'))
+    if(!items.length)return false
+    await reviewPending(items)
+    await plugins.ready()
+    return true
+  }
+  return {plugins,commands,workspaces,reviewInstallations,exit:window.rmtClose,restore:()=>request('updates.resetUI')}
 }

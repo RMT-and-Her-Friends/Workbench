@@ -111,7 +111,7 @@ fn run_with_service(
     ))
     .unwrap();
     doc["extensions"]["local.rmt.workbench"]["runtimeService"]["taskSource"] = json!("headless");
-    configure(&mut doc["extensions"]["local.rmt.workbench"]["runtimeService"]);
+    configure(&mut doc["extensions"]["local.rmt.workbench"]);
     fs::write(provider.join("plugin.json"), doc.to_string()).unwrap();
     fs::write(
         provider.join("service.mjs"),

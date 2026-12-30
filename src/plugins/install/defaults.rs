@@ -1,6 +1,5 @@
-//! Managed packages share one activation boundary. Never rewrite an
-//! unrelated grant. A resumed switch must match this batch's receipt and
-//! verified package before the replacement stamp can be activated.
+//! A managed batch commits installation choices only. Execution requires
+//! the same platform confirmation as any individually installed package.
 use super::*;
 use serde::Serialize;
 const CHANGED: &str = "升级期间插件、启用记录或安装回执已变动。已保留原文件，请检查后继续。";
@@ -50,7 +49,7 @@ fn propose(
             setting != "off"
         }
         (Some(p), Some(setting))
-            if (setting == "off" || setting == &p.stamp)
+            if p.managed_preference(setting)
                 && newer_default(version, &p.version)
                 && default_copy(&target, name)? =>
         {
@@ -232,7 +231,7 @@ impl Batch {
     }
 
     // A switch journal settles one directory. The batch outlives it until
-    // every new publication can be attributed and all grants are durable.
+    // every new publication can be attributed and all preferences are durable.
     pub fn commit(
         &self,
         home: &Path,
@@ -310,12 +309,20 @@ impl Batch {
                 return Err(CHANGED.into());
             }
             let next = if entry.enable {
-                plugin.stamp.clone()
-            } else {
+                execution::pending(&plugin.stamp)
+            } else if entry.previous.as_deref() == Some("off") {
                 "off".into()
+            } else {
+                // A provider conflict or required channel selection is not
+                // a user opt-out. Keep the package out of the group review.
+                execution::individual(&plugin.stamp)
             };
             let actual = settings.get(name);
-            if actual != entry.previous.as_ref() && actual != Some(&next) {
+            // A previous installer could persist a plain digest and then
+            // stop before publishing the batch marker. The verified receipt
+            // above allows us to downgrade only that digest to pending.
+            let legacy = entry.enable && actual == Some(&plugin.stamp);
+            if actual != entry.previous.as_ref() && actual != Some(&next) && !legacy {
                 return Err(CHANGED.into());
             }
             settings.insert(name.clone(), next);

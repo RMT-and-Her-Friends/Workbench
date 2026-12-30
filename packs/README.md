@@ -8,7 +8,7 @@ Windows 整包的第三方软件声明附在本文末尾，包含工作台、更
 
 [默认工作台](workbench/)、[宏服务](macro-service/)和 [AI 服务](ai-service/)分别放在程序旁的 `plugins/rmt-workbench-ui.zip`、`plugins/rmt-macro-service/` 和 `plugins/rmt-ai-service/`。两个服务目录用于随包交付。宿主核对内容后，将服务安装到用户数据目录下的 `plugins/`，和单独安装的服务使用相同的启停、更新、回退与卸载流程。`macro` 与 `ai` 可由其他插件提供，见[服务插件 SDK](../docs/服务插件SDK.md)。独立的[构建与测试插件](build-test/)和[示例](examples/)不预装。使用说明见[平台架构验收](../docs/平台架构验收.md)。
 
-Windows 整包还预装 12 个 MCP 工具插件。每个目录都是 [Agent Plugins 1.1.0](https://agent-plugins.org/specification) 格式，包含根目录的 `plugin.json`、`mcp.json` 和 `bin\` 下的服务程序。预装服务默认启用，可从「工具」右侧箭头打开「插件」管理。其他支持 MCP stdio 的客户端也能直接启动这些程序，无需运行若梦兔或安装专用 SDK。
+Windows 整包还预装 12 个 MCP 工具插件。每个目录都是 [Agent Plugins 1.1.0](https://agent-plugins.org/specification) 格式，包含根目录的 `plugin.json`、`mcp.json` 和 `bin\` 下的服务程序。首次启动或预装服务更新时，需在本机核对运行范围。取消后可从「工具」右侧箭头打开「插件」管理，逐项选择。其他支持 MCP stdio 的客户端也能直接启动这些程序，无需运行若梦兔或安装专用 SDK。
 
 工作台整包只在主程序目录提供一份 VC 运行库。工作台启动插件时会把该目录加入子进程的 `PATH`，不修改系统环境变量。独立插件包不重复携带这些 DLL。通过其他 MCP 客户端单独运行时，需要系统已安装对应架构的 VC 运行库，或由该客户端提供运行库路径。
 

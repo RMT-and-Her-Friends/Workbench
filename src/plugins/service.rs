@@ -30,6 +30,17 @@ pub(super) fn package(settings: &Value) -> Result<(), String> {
         return Err("接管交互的服务和工作区须声明 tasks.handover.v1。".into());
     }
     for entry in Declaration::all(runtime) {
+        let permissions = entry.policy["permissions"].as_array();
+        for (permission, capability) in [
+            ("data.private", "services.storage.v1"),
+            ("service.inputs", "services.inputs.v1"),
+        ] {
+            if permissions.is_some_and(|items| items.iter().any(|v| v == permission))
+                && !requires(capability)
+            {
+                return Err(format!("{permission} 须同时声明 {capability}。"));
+            }
+        }
         if entry.contract()["drain"] == true && !requires("services.drain.v1") {
             return Err("停用等待须声明 services.drain.v1。".into());
         }
@@ -385,7 +396,7 @@ pub(super) fn has_other_provider(
         let Some(other) = doc["name"].as_str() else {
             continue;
         };
-        if other == name || !settings.get(other).is_some_and(|s| hash(s)) {
+        if other == name || settings.get(other).is_none_or(|s| s == "off") {
             continue;
         }
         let Some(service) = doc
@@ -399,7 +410,9 @@ pub(super) fn has_other_provider(
         // to the user. A default must not silently take over its service.
         if legacy_claims(service).any(|key| legacy_claims(spec).any(|k| k == key))
             && let Ok(plugin) = Plugin::discover(root, false, home)
-            && plugin.trusted(settings.get(other))
+            // A provider the user selected still occupies its place while
+            // awaiting review. This check must never start that provider.
+            && settings.get(other).is_some_and(|choice| plugin.requested_before(choice))
         {
             return Ok(true);
         }
@@ -426,7 +439,12 @@ pub(super) fn resolve(
     }
     // Older versions allowed multiple enabled providers. Selecting one of
     // those already approved copies is the only way to resolve that tie.
-    if let Some(c) = change.filter(|c| c.enabled && prefs.get(&c.name) == Some(&c.stamp)) {
+    if let Some(c) = change.filter(|c| {
+        c.enabled
+            && plugins
+                .iter()
+                .any(|p| p.name == c.name && p.trusted(prefs.get(&p.name)))
+    }) {
         for indices in owners.values() {
             if indices.iter().any(|&i| plugins[i].name == c.name) {
                 for &i in indices {

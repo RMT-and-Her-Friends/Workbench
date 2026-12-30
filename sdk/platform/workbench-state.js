@@ -10,6 +10,18 @@ export function catalogOrder() {
   }
 }
 
+// Remember only which prompts have already been shown. This browser value
+// can suppress a prompt, but is never sent to the host as a permission.
+export function executionChoices({plugins},presented){
+  const seen=new Map()
+  try{
+    const entries=JSON.parse(presented)
+    if(Array.isArray(entries))for(const item of entries)if(item)seen.set(item.name,item.stamp)
+  }catch{}
+  return plugins.filter(p=>p.pendingReview==='proposed'&&!p.enabled&&p.compatible!==false&&seen.get(p.name)!==p.stamp)
+    .map(({name,stamp})=>({name,stamp})).sort((a,b)=>a.name.localeCompare(b.name)).slice(0,32)
+}
+
 const categories=['storage','configuration']
 
 // The browser is now a read-only historical source. Raw (pre-namespace)

@@ -15,6 +15,52 @@ pub struct Plan {
     pub text: String,
 }
 impl Plan {
+    pub(crate) fn execution(plugins: &[&crate::plugins::Plugin]) -> Result<Self, String> {
+        let mut lines = vec![
+            format!("允许以下 {} 个插件在本机运行？", plugins.len()),
+            "每行列出包名、版本、安装指纹前 12 位和申请范围。更新后须重新核对。".into(),
+        ];
+        for p in plugins {
+            let mut grants = Vec::new();
+            if !p.launches.is_empty() {
+                grants.push("本机工具".to_owned());
+            }
+            if !p.skills.is_empty() {
+                grants.push("技能".to_owned());
+            }
+            if let Some(module) = &p.frontend {
+                grants.push(frontend_scope(&module["manifest"]));
+            }
+            if let Some(runtime) = &p.runtime {
+                for entry in Declaration::all(runtime) {
+                    grants.push(format!(
+                        "服务 {} v{} · {}",
+                        entry.id,
+                        entry.version,
+                        grant_summary(entry.policy)
+                    ));
+                }
+            }
+            let version = label(&p.package_view()["version"]);
+            lines.push(format!(
+                "{} {} · {} · {}",
+                p.name,
+                version,
+                &p.stamp[..12],
+                grants.join("，")
+            ));
+        }
+        lines.push("本机工具和服务以当前系统用户权限运行。具体操作仍须单独核权。".into());
+        lines.push("取消后可在插件管理中逐项核对。".into());
+        let text = lines.join("\n");
+        if plugins.is_empty() || text.chars().count() > 3000 {
+            return Err("请在插件管理中分批核对执行范围。".into());
+        }
+        Ok(Self {
+            kind: "execution",
+            text,
+        })
+    }
     pub(crate) fn recovery(summary: &Value) -> Self {
         let terminating = summary["terminate"] == true;
         let title = if terminating {
@@ -260,12 +306,58 @@ fn grant_summary(runtime: &Value) -> String {
     }
 }
 
+fn frontend_scope(frontend: &Value) -> String {
+    let mut grants = frontend["permissions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|permission| match permission.as_str().unwrap_or_default() {
+            "workspace" => "工作区".into(),
+            "storage" => "私有资料".into(),
+            "configuration" => "配置".into(),
+            "tools.catalog" => "工具目录".into(),
+            "tools.manage" => "管理工具".into(),
+            "clipboard.write" => "写剪贴板".into(),
+            "tasks.service" => format!("管理 {} 任务", label(&frontend["taskService"])),
+            "tasks.own" => "自身任务".into(),
+            "tasks.read" => "任务详情".into(),
+            "tasks.summary" => "任务摘要".into(),
+            "tasks.control" => "控制任务".into(),
+            "tasks.indicator" => "持续提示".into(),
+            "tasks.render" => "展示任务交互".into(),
+            "tasks.handover" => "申请任务接管".into(),
+            "tasks.provide" => "发布任务".into(),
+            "windows.overlay" => "悬浮窗口".into(),
+            _ => label(permission),
+        })
+        .collect::<Vec<_>>();
+    for (service, permissions) in frontend["servicePermissions"]
+        .as_object()
+        .into_iter()
+        .flatten()
+    {
+        let scopes = permissions
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(label)
+            .collect::<Vec<_>>();
+        grants.push(format!("{service}（{}）", scopes.join("、")));
+    }
+    if grants.is_empty() {
+        "界面".into()
+    } else {
+        grants.join("、")
+    }
+}
+
 fn describe_enable(params: &Value, approved: &Value) -> String {
     let mut text = enable_message(params, &approved["runtime"]);
     let frontend = &approved["frontend"];
     let Some(permissions) = frontend["permissions"].as_array() else {
         return text;
     };
+    text.push_str(&format!("\n界面申请　{}", frontend_scope(frontend)));
     let has = |name: &str| permissions.iter().any(|v| v == name);
     let mut lines = Vec::new();
     if has("tasks.service") {
@@ -481,6 +573,7 @@ impl Pending {
         raw: String,
     ) -> Result<Self, String> {
         let title = match plan.kind {
+            "execution" => "若梦兔 · 核对本次安装与执行范围",
             "enable" => "若梦兔 · 启用插件",
             "storage" => "若梦兔 · 迁入留存资料",
             "recovery" => "若梦兔 · 恢复服务",

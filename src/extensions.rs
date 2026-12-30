@@ -112,6 +112,25 @@ impl Extensions {
         Ok(self.after_scan(publication))
     }
 
+    pub(crate) fn decide_pending(
+        &self,
+        proposal: plugins::execution::Proposal,
+    ) -> Result<Value, String> {
+        let mut retired = self
+            .loading
+            .try_lock()
+            .map_err(|_| "插件正在刷新，请稍后重试。")?;
+        for name in proposal.names() {
+            self.tools.prepare(&mut retired, Some(name))?;
+        }
+        proposal.apply(&self.directory.snapshot(), &self.root, &self.bundled)?;
+        let publication = self
+            .scan(None, &mut retired, &mut vec![])
+            .map_err(|_| "选择已写入，刷新插件目录失败。请重新打开插件管理核对状态。")?;
+        drop(retired);
+        Ok(self.after_scan(publication))
+    }
+
     pub(crate) fn select_provider(
         &self,
         proposal: plugins::service::selection::Proposal,

@@ -3,7 +3,7 @@ import {workbenchKeys} from './ui-keymap.js'
 import {mountWindow} from './views/window.js'
 import {find,role,detail,notify,confirmAction} from './ui-controls.js'
 import {request,runtimeEvents,exit} from '../../sdk/platform/protocol.js'
-import {initPlugins,publishCatalog} from '../../sdk/platform/plugin-runtime.js'
+import {initPlugins,startCatalog} from '../../sdk/platform/plugin-runtime.js'
 import {taskService} from '../../sdk/platform/task-runtime.js'
 import {initUpdates} from './updates.js'
 import {initTools} from './ui-tools.js'
@@ -94,7 +94,7 @@ window.rmtClose=window.rmtRequestClose=()=>plugins.close({
 
 collapse(window.innerWidth<800)
 async function boot(){
-  const info=await request('updates.handshake',{api:3,requires:['tools.catalog','sdk.workbench.v1','tools.sourcePolicy','tools.callerPolicy.v1','tasks.v1','sdk.workspace.v3','sdk.lifecycle.v1']})
+  const info=await request('updates.handshake',{api:3,requires:['tools.catalog','sdk.workbench.v1','plugins.execution.v1','tools.sourcePolicy','tools.callerPolicy.v1','tasks.v1','sdk.workspace.v3','sdk.lifecycle.v1']})
   if(info?.trial){
     // The host exposes only read-only startup operations on this page.
     // Do not mount workspaces, subscribe to events or start any service.
@@ -107,7 +107,7 @@ async function boot(){
     return
   }
   if(info?.warning)notify(info.warning)
-  const load=request('tools.catalog').then(data=>{publishCatalog(data);return plugins.ready()})
+  const load=startCatalog(notify).then(()=>plugins.ready())
   await Promise.all([load,taskService.refresh()])
   document.documentElement.dataset.ready='true'
 }

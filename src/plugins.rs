@@ -3,6 +3,7 @@ mod activation;
 #[cfg(test)]
 mod compat;
 mod directory;
+pub(crate) mod execution;
 pub(crate) mod frontend;
 pub(crate) mod install;
 pub(crate) mod service;
@@ -127,7 +128,7 @@ const INVALID: &str = "plugin.json 不符合 Agent Plugins 1.1.0。";
 const STALE: &str = "插件已变化，请刷新后重新确认。";
 const UNSAFE: &str = "路径无效、不可访问或指向包外。";
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Change {
     name: String,
@@ -178,6 +179,7 @@ pub struct Catalog {
 pub struct Plugin {
     pub name: String,
     owner: install::data::Owner,
+    pending_review: Option<execution::Review>,
     pub enabled: bool,
     pub bundled: bool,
     managed: bool,
@@ -326,12 +328,12 @@ fn prefs(home: &Path) -> Result<BTreeMap<String, String>, String> {
     let raw = read(&path).map_err(|_| PREFS_ERROR)?;
     let settings: BTreeMap<String, String> =
         serde_json::from_slice(&raw).map_err(|_| PREFS_ERROR)?;
-    // Bundled defaults accept stamps from earlier host releases. Arbitrary
-    // strings must not be interpreted as consent if an "off" entry broke.
+    // Validate historical choices as well. Reading a record never upgrades
+    // an old digest into a receipt for execution.
     if BUNDLED
         .iter()
         .filter_map(|p| settings.get(&p.name))
-        .any(|s| s != "off" && !hash(s) && !service::ChannelGrant::valid_record(s))
+        .any(|s| !execution::valid(s))
     {
         return Err(PREFS_ERROR.into());
     }
@@ -481,17 +483,6 @@ impl Plugin {
             }
         }
     }
-    fn trusted(&self, setting: Option<&String>) -> bool {
-        if self.shared_services() {
-            return service::ChannelGrant::restore(self, setting).is_some();
-        }
-        if self.bundled && !self.managed {
-            setting.is_none_or(|s| hash(s))
-        } else {
-            setting == Some(&self.stamp)
-        }
-    }
-
     fn discover(root: PathBuf, bundled: bool, home: &Path) -> Result<Self, String> {
         Self::discover_named(root, bundled, home, None)
     }
@@ -657,6 +648,7 @@ impl Plugin {
             assessment,
             description: field("description"),
             enabled: false,
+            pending_review: None,
             bundled,
             managed,
             owner,
@@ -751,7 +743,7 @@ impl Plugin {
             "description":self.description,"requires":self.requires,
               "platform":self.assessment.view(),"runtime":self.assessment.node.as_ref().map(Node::view),"warnings":self.warnings,
             "compatible":self.assessment.problem.is_none(),"compatibilityError":self.assessment.problem,
-            "path":self.root,"enabled":self.enabled,"bundled":self.bundled,"stamp":self.stamp})
+            "path":self.root,"enabled":self.enabled,"pendingReview":self.pending_review,"bundled":self.bundled,"stamp":self.stamp})
     }
     pub fn view(&self) -> Value {
         let mut warnings = self.warnings.clone();
@@ -768,7 +760,7 @@ impl Plugin {
             "platform":self.assessment.view(),"runtime":self.assessment.node.as_ref().map(Node::view),
             "compatibilityError":self.assessment.problem,
             "description":self.description,"path":self.root,"enabled":self.enabled,"bundled":self.bundled,
-            "stamp":self.stamp,"warnings":warnings,
+            "stamp":self.stamp,"warnings":warnings,"pendingReview":self.pending_review,
             "servers":self.launches.iter().map(|(id,_)|id).collect::<Vec<_>>(),
             "skills":self.skills.iter().map(|s|s.view()).collect::<Vec<_>>()})
     }
@@ -910,10 +902,19 @@ impl Catalog {
                 let mut grant = service::ChannelGrant::restore(&plugin, setting);
                 if let Some(c) = change.as_ref().filter(|c| c.name == plugin.name) {
                     grant = c.grant(&plugin)?;
-                    approved = grant.as_ref().map(|g| g.encode(&c.stamp));
+                    approved = Some(
+                        grant
+                            .as_ref()
+                            .map_or_else(|| plugin.execution_receipt(), |g| g.encode(&c.stamp)),
+                    );
                     plugin.enabled = c.enabled;
-                } else if !plugin.enabled && setting.is_some_and(|s| s != "off") {
-                    plugin.warnings.push(STALE.into());
+                } else if readable {
+                    plugin.pending_review = plugin.needs_review(setting);
+                    if plugin.pending_review.is_some() {
+                        plugin
+                            .warnings
+                            .push("尚未批准此安装修订的执行范围，请核对后启用。".into());
+                    }
                 }
                 if let Some(scope) = grant {
                     plugin.apply_channel_grant(&scope);
@@ -946,7 +947,7 @@ impl Catalog {
             prefs.insert(
                 c.name,
                 if c.enabled {
-                    approved.unwrap_or(c.stamp)
+                    approved.ok_or(STALE)?
                 } else {
                     "off".into()
                 },

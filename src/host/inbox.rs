@@ -1,6 +1,6 @@
 use crate::{
     host,
-    plugins::{service::selection::Proposal, workspace_data::Transfer},
+    plugins::{Change, execution, service::selection::Proposal, workspace_data::Transfer},
     services::{Admission, Cancellation, Gateway},
 };
 use serde_json::json;
@@ -16,7 +16,7 @@ use std::{
 pub(crate) struct Message {
     pub raw: String,
     pub service: Option<Admission>,
-    pub selection: Option<Box<Proposal>>,
+    pub management: Option<Management>,
     pub transfer: Option<Box<Transfer>>,
 }
 impl From<&str> for Message {
@@ -24,7 +24,7 @@ impl From<&str> for Message {
         Self {
             raw: raw.into(),
             service: None,
-            selection: None,
+            management: None,
             transfer: None,
         }
     }
@@ -35,10 +35,28 @@ impl Message {
     }
 }
 
+// No deserialization path. The worker accepts a privilege increase only
+// from the in-memory decision kept while the native prompt was open.
+#[derive(Debug)]
+pub(crate) enum Management {
+    Selection(Box<Proposal>),
+    Enabled(Change),
+    Pending(Box<execution::Proposal>),
+}
+impl Management {
+    fn method(&self) -> &'static str {
+        match self {
+            Self::Selection(_) => "services.bind",
+            Self::Enabled(_) => "plugins.setEnabled",
+            Self::Pending(_) => "plugins.approvePending",
+        }
+    }
+}
+
 enum ReviewTarget {
     Request(Option<Admission>),
     Handover(Admission),
-    Selection(Box<Proposal>),
+    Management(Management),
     Transfer(Box<Transfer>),
 }
 
@@ -186,12 +204,12 @@ impl Inbox {
                     message.transfer = Some(proposal);
                     Self::send(tx, raw, message)
                 }
-                ReviewTarget::Selection(proposal) => {
-                    if req.method != "services.bind" {
+                ReviewTarget::Management(decision) => {
+                    if req.method != decision.method() {
                         return Some(host::failure(raw, "invalid"));
                     }
                     let mut message = Message::from(raw);
-                    message.selection = Some(proposal);
+                    message.management = Some(decision);
                     Self::send(tx, raw, message)
                 }
             }
@@ -243,31 +261,57 @@ impl Inbox {
             } else {
                 None
             };
-            let selection = if req.method == "services.bind" {
-                let Some(catalog) = self.runtime.gateway.get().and_then(Gateway::snapshot) else {
-                    return Some(host::failure(raw, "disconnected"));
-                };
+            let mut management = None;
+            let mut approval = None;
+            if matches!(
+                req.method.as_str(),
+                "services.bind" | "plugins.approvePending"
+            ) || (req.method == "plugins.setEnabled" && req.params["enabled"] != false)
+            {
                 if self.events.is_none() {
                     return Some(host::failure(raw, "notDispatched"));
                 }
-                match Proposal::prepare(&catalog, &req.params) {
-                    Ok(proposal) => Some(proposal),
+                let Some(catalog) = self.runtime.gateway.get().and_then(Gateway::snapshot) else {
+                    return Some(host::failure(raw, "disconnected"));
+                };
+                let prepare = || -> Result<_, String> {
+                    match req.method.as_str() {
+                        "services.bind" => {
+                            let item = Proposal::prepare(&catalog, &req.params)?;
+                            let decision = crate::review::Plan::selection(&item.text);
+                            Ok((Management::Selection(item), decision))
+                        }
+                        "plugins.approvePending" => {
+                            let item = execution::Proposal::review(&catalog, &req.params)?;
+                            let decision =
+                                crate::review::Plan::execution(&item.members(&catalog)?)?;
+                            Ok((Management::Pending(item), decision))
+                        }
+                        _ => {
+                            let permissions = catalog.review_change(&req.params)?;
+                            let change = serde_json::from_value(req.params.clone())
+                                .map_err(|_| "插件操作无效。")?;
+                            let decision = crate::review::plan(&req, &permissions)
+                                .ok_or("无法核对此插件的执行权限。")?;
+                            Ok((Management::Enabled(change), decision))
+                        }
+                    }
+                };
+                match prepare() {
+                    Ok((action, plan)) => {
+                        management = Some(action);
+                        approval = Some(plan);
+                    }
                     Err(detail) => {
                         return Some(host::response(&req.epoch, req.id, Err(detail)).to_string());
                     }
                 }
-            } else {
-                None
-            };
-            if req.method == "plugins.setEnabled" {
+            } else if req.method == "plugins.setEnabled" {
                 let Some(catalog) = self.runtime.gateway.get().and_then(Gateway::snapshot) else {
                     return Some(host::failure(raw, "disconnected"));
                 };
-                match catalog.review_change(&req.params) {
-                    Ok(approved) => contract = approved,
-                    Err(reason) => {
-                        return Some(host::response(&req.epoch, req.id, Err(reason)).to_string());
-                    }
+                if let Err(reason) = catalog.review_change(&req.params) {
+                    return Some(host::response(&req.epoch, req.id, Err(reason)).to_string());
                 }
             }
             if matches!(req.method.as_str(), "services.recover" | "services.drain")
@@ -356,11 +400,7 @@ impl Inbox {
                             .as_ref()
                             .map(|p| crate::review::Plan::storage(p.text()))
                     })
-                    .or_else(|| {
-                        selection
-                            .as_ref()
-                            .map(|p| crate::review::Plan::selection(&p.text))
-                    })
+                    .or(approval)
                     .or_else(|| {
                         admission
                             .as_ref()
@@ -378,8 +418,8 @@ impl Inbox {
                 let target = if let Some(transfer) = transfer {
                     ReviewTarget::Transfer(transfer)
                 } else {
-                    match (selection, admission) {
-                        (Some(p), _) => ReviewTarget::Selection(p),
+                    match (management, admission) {
+                        (Some(p), _) => ReviewTarget::Management(p),
                         (None, Some(call)) if call.handover_text().is_some() => {
                             ReviewTarget::Handover(call)
                         }
@@ -449,7 +489,7 @@ impl Inbox {
         Self::send(tx, raw, message)
     }
     fn send(tx: &SyncSender<Message>, raw: &str, message: Message) -> Option<String> {
-        let is_call = message.service.is_some() || message.selection.is_some();
+        let is_call = message.service.is_some() || message.management.is_some();
         match tx.try_send(message) {
             Ok(()) => None,
             Err(_) if is_call => Some(host::failure(raw, "notDispatched")),
@@ -462,6 +502,21 @@ impl Inbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_browser_cannot_issue_its_own_execution_receipt() {
+        let inbox = Inbox::default();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        for (method, params) in [
+            ("plugins.approvePending", r#"{"items":[],"approved":true}"#),
+            ("plugins.setEnabled", r#"{"enabled":true,"approved":true}"#),
+            ("plugins.setEnabled", r#"{"enabled":1}"#),
+        ] {
+            let raw = format!(r#"{{"epoch":"page","id":7,"method":"{method}","params":{params}}}"#);
+            assert!(inbox.dispatch(&tx, &raw).unwrap().contains("notDispatched"));
+            assert!(rx.try_recv().is_err());
+        }
+    }
 
     #[test]
     fn a_browser_cannot_confirm_its_own_transfer_when_native_review_is_unavailable() {

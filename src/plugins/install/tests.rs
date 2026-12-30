@@ -1,4 +1,5 @@
 use super::*;
+mod authorization;
 mod data;
 mod workspace;
 use std::io::{Cursor, Write};
@@ -191,7 +192,10 @@ fn broken_preferences_pause_plugins_without_overwriting_the_users_choices() {
         .unpack(Some(&bundled))
         .unwrap();
     let original = f.plugin();
-    assert!(original.enabled && !path.exists());
+    assert!(!original.enabled && !path.exists());
+    assert_eq!(original.pending_review, Some(execution::Review::Proposed));
+    f.toggle(true);
+    assert!(f.plugin().enabled);
     f.toggle(false);
     f.install(&community("1.0.0", "one"), false).unwrap();
     let load = |change| Catalog::load(&f.home, &f.bundled, change);
@@ -755,12 +759,15 @@ fn workspace_history_needs_storage_permission_and_an_exact_trusted_receipt() {
     }
     let f = Fixture::new();
     sync_default(&f.home, &f.bundled, name, &bytes).unwrap();
+    assert!(!f.plugin().enabled);
+    f.toggle(true);
     assert!(has_rules(&f));
     fs::write(f.plugin().root.join("main.js"), "edited").unwrap();
     f.toggle(true);
     assert!(!has_rules(&f));
     let f = Fixture::new();
     sync_default(&f.home, &f.bundled, name, &package(json!([]))).unwrap();
+    f.toggle(true);
     assert!(!has_rules(&f));
 }
 
@@ -772,14 +779,20 @@ fn startup_updates_only_managed_defaults_and_preserves_user_choices() {
     let seed = |bytes: &[u8]| sync_default(&f.home, &f.bundled, "rmt-macro", bytes).unwrap();
     seed(&old);
     let first = f.plugin();
-    assert!(first.enabled);
+    assert!(!first.enabled);
+    assert_eq!(first.pending_review, Some(execution::Review::Proposed));
+    f.toggle(true);
+    assert!(f.plugin().enabled);
     seed(&default_ui("1.0.0", "changed bytes, no version bump"));
     seed(&default_ui("1.0.0+other", "different build"));
     assert_eq!(f.plugin().stamp, first.stamp);
     assert_eq!(f.plugin().frontend.unwrap()["scripts"]["main.js"], "old");
     seed(&new);
     let updated = f.plugin();
-    assert!(updated.enabled);
+    assert!(!updated.enabled);
+    assert_eq!(updated.pending_review, Some(execution::Review::Proposed));
+    f.toggle(true);
+    assert!(f.plugin().enabled);
     assert_ne!(updated.stamp, first.stamp);
     assert_eq!(updated.version, "1.1.0");
     assert_eq!(
@@ -803,6 +816,7 @@ fn startup_updates_only_managed_defaults_and_preserves_user_choices() {
     seed(&new);
     let disabled = f.plugin();
     assert!(!disabled.enabled);
+    assert!(disabled.pending_review.is_none());
     assert_eq!(disabled.frontend.unwrap()["scripts"]["main.js"], "new");
     uninstall(&f.home, &f.bundled, "rmt-macro", &disabled.stamp).unwrap();
     seed(&new);
@@ -898,7 +912,7 @@ fn external_workspace_uses_public_layout_and_can_upgrade_without_a_new_host() {
 fn service_doc(name: &str, id: &str, version: &str, source: &str) -> Value {
     json!({"$schema":SCHEMA, "name":name, "version":version,
         "extensions":{"local.rmt.workbench":{
-            "requires":{"capabilities":["services.capabilities.v1"]},
+            "requires":{"capabilities":["services.capabilities.v1","services.storage.v1","services.inputs.v1"]},
             "runtimeService":{
                 "api":1, "provides":{(id):1},"taskSource":source,
                 "executable":format!("bin/engine{}",std::env::consts::EXE_SUFFIX),
@@ -979,7 +993,12 @@ fn retired_grants_block_execution_until_an_independently_verified_upgrade() {
         let p = f.plugin();
         assert_ne!(p.stamp, stamp);
         assert_eq!(p.version, "2.0.0");
-        assert_eq!(p.enabled, enabled);
+        assert!(!p.enabled);
+        assert_eq!(p.pending_review.is_some(), enabled);
+        if enabled {
+            f.toggle(true);
+            assert!(f.plugin().enabled);
+        }
         assert_eq!(
             previous(&f.home, &f.bundled, name).as_deref(),
             Some("1.0.0")
@@ -1082,6 +1101,19 @@ fn selected_service_cannot_be_displaced_by_a_default_or_a_duplicate_source() {
     f.install(&same_source, false).unwrap();
     let load = |change| Catalog::load(&f.home, &f.bundled, change);
     let catalog = load(None).unwrap();
+    let proposed = catalog
+        .plugins
+        .iter()
+        .find(|p| p.name == "rmt-macro-service")
+        .unwrap();
+    assert_eq!(proposed.pending_review, Some(execution::Review::Individual));
+    assert!(
+        execution::Proposal::review(
+            &catalog,
+            &json!({"items":[{"name":proposed.name,"stamp":proposed.stamp}]})
+        )
+        .is_err()
+    );
     let change = |name: &str, enabled| {
         let p = catalog.plugins.iter().find(|p| p.name == name).unwrap();
         Some(Change {
@@ -1110,6 +1142,17 @@ fn selected_service_cannot_be_displaced_by_a_default_or_a_duplicate_source() {
     load(change("rmt-macro-service", true)).unwrap();
     let mut old = prefs(&f.home).unwrap();
     old.insert("chosen".to_owned(), change("chosen", true).unwrap().stamp);
+    save_prefs(&f.home, &old).unwrap();
+    assert!(
+        load(None)
+            .unwrap()
+            .plugins
+            .iter()
+            .any(|p| p.name == "rmt-macro-service" && p.enabled)
+    );
+    assert!(load(change("chosen", true)).is_err());
+    // Exercise an actual tie between two explicitly granted revisions.
+    old.insert("chosen".to_owned(), before["chosen"].clone());
     save_prefs(&f.home, &old).unwrap();
     assert!(load(None).unwrap().plugins.iter().all(|p| !p.enabled));
     assert_eq!(prefs(&f.home).unwrap(), old);
@@ -1149,7 +1192,11 @@ fn verified_service_defaults_migrate_old_choices_and_remember_uninstall() {
         let seed = || sync_default(&f.home, &f.bundled, name, &bytes).unwrap();
         seed();
         let p = f.plugin();
-        assert_eq!(p.enabled, setting.as_deref() != Some("off"));
+        assert!(!p.enabled);
+        assert_eq!(
+            p.pending_review.is_some(),
+            setting.as_deref() != Some("off")
+        );
         assert_eq!(p.root, f.home.join("plugins").join(name));
         assert_eq!(origin(&f.home, &f.bundled, name), "default");
         f.toggle(false);

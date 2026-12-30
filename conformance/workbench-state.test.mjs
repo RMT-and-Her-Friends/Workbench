@@ -2,12 +2,28 @@ import test from 'node:test'
 import {readFileSync} from 'node:fs'
 import {setImmediate as tick} from 'node:timers/promises'
 import assert from 'node:assert/strict'
-import {catalogOrder,legacyWorkspaceValues} from '../sdk/platform/workbench-state.js'
+import {catalogOrder,legacyWorkspaceValues,executionChoices} from '../sdk/platform/workbench-state.js'
 import {historyReader,historySearch} from '../packs/chat/history.js'
 import {draftBook} from '../packs/chat/drafts.js'
 import {conversationWrites,finishWrites} from '../packs/chat/conversation-writes.js'
 
 import {conversationSession} from '../packs/chat/conversation-session.js'
+
+test('startup offers only new proposals and never remembers a grant in browser state',()=>{
+  const old={name:'weather',stamp:'a'.repeat(64),pendingReview:'proposed',enabled:false}
+  const other={...old,name:'maps',stamp:'b'.repeat(64)}
+  const catalog={plugins:[old,{...old,name:'manual',pendingReview:'individual'},
+    {...old,name:'disabled',pendingReview:null},{...old,name:'incompatible',compatible:false},
+    {...old,name:'active',enabled:true},other]}
+  assert.deepEqual(executionChoices(catalog),[{name:'maps',stamp:other.stamp},{name:'weather',stamp:old.stamp}])
+  const saved=JSON.stringify(executionChoices(catalog))
+  assert.deepEqual(executionChoices({plugins:[old]},saved),[])
+  assert.deepEqual(executionChoices({plugins:[{...old,stamp:other.stamp}]},saved),[{name:'weather',stamp:other.stamp}])
+  for(const unreadable of ['{','null','[null]','{}'])
+    assert.deepEqual(executionChoices(catalog,unreadable),executionChoices(catalog))
+  assert.equal(executionChoices({plugins:Array.from({length:41},(_,i)=>({...old,name:'test-'+i}))}).length,32)
+  assert.equal(old.enabled,false)
+})
 
 // Exercise the same session used by the WebView. IPC snapshots the payload at dispatch.
 function conversation(host, reviewAction) {

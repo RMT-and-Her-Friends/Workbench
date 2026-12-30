@@ -1,6 +1,6 @@
 import {isolate} from './isolated.js'
 import {canSubscribe,updateServiceContracts} from './service-contracts.js'
-import {legacyWorkspaceValues,workspaceStores,catalogOrder,toolCatalog} from './workbench-state.js'
+import {legacyWorkspaceValues,workspaceStores,catalogOrder,toolCatalog,executionChoices} from './workbench-state.js'
 import {setUIContributions} from './contributions.js'
 import {createWorkbench} from './workbench-sdk.js'
 import {createLifecycle} from './lifecycle.js'
@@ -11,6 +11,29 @@ import {request,runtimeEvents} from './protocol.js'
 const accept=catalogOrder()
 let latest,runtime
 const tools=toolCatalog(runtimeEvents,()=>latest)
+export async function reviewPending(items){
+  if(!items.length)return
+  const catalog=await request('plugins.approvePending',{items})
+  publishCatalog(catalog)
+  return catalog
+}
+export async function startCatalog(notify){
+  const catalog=await request('tools.catalog')
+  const key='workbench.execution.presented.v1'
+  let previous
+  try{previous=localStorage.getItem(key)}catch{}
+  const items=executionChoices(catalog,previous)
+  if(!items.length)return publishCatalog(catalog)
+  try{localStorage.setItem(key,JSON.stringify(executionChoices(catalog)))}catch{}
+  try{await reviewPending(items)}
+  catch(error){
+    // This page must remain usable after cancellation, an interrupted
+    // review, or a lost reply. Read state once, never replay a decision.
+    publishCatalog(await request('tools.catalog').catch(()=>catalog))
+    notify(error.code==='writeUnknown'?'未收到确认回执，请在插件管理中核对当前状态。':
+      (error.detail||'已跳过本次确认。')+' 可在插件管理中继续核对。')
+  }
+}
 export async function changePlugin(params){
   const send=()=>request('plugins.setEnabled',params)
   try{return await (runtime?runtime.change(params,send):send())}

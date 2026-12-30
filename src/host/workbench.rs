@@ -238,13 +238,33 @@ pub(crate) fn serve(
                 }
                 continue;
             }
-            if let Some(proposal) = message.selection {
-                // A raw JSON message never reaches this mutation. Only the
-                // native review path can supply the pending binding change.
+            let management = if request.method == "plugins.declinePending" {
+                match crate::plugins::execution::Proposal::decline(
+                    &directory.snapshot(),
+                    &request.params,
+                ) {
+                    Ok(proposal) => Some(inbox::Management::Pending(proposal)),
+                    Err(reason) => {
+                        reply(&proxy, &request.epoch, request.id, Err(reason));
+                        continue;
+                    }
+                }
+            } else {
+                message.management
+            };
+            if let Some(action) = management {
                 let extensions = extensions.clone();
                 let proxy = proxy.clone();
                 std::thread::spawn(move || {
-                    let result = extensions.select_provider(*proposal);
+                    let result = match action {
+                        inbox::Management::Selection(proposal) => {
+                            extensions.select_provider(*proposal)
+                        }
+                        inbox::Management::Pending(proposal) => {
+                            extensions.decide_pending(*proposal)
+                        }
+                        inbox::Management::Enabled(change) => extensions.reload(Some(change)),
+                    };
                     if let Ok(catalog) = &result {
                         send(
                             &proxy,
@@ -253,6 +273,17 @@ pub(crate) fn serve(
                     }
                     reply(&proxy, &request.epoch, request.id, result);
                 });
+                continue;
+            }
+            if request.method == "plugins.approvePending"
+                || (request.method == "plugins.setEnabled" && request.params["enabled"] != false)
+            {
+                reply(
+                    &proxy,
+                    &request.epoch,
+                    request.id,
+                    Err("需要本机授权确认。".into()),
+                );
                 continue;
             }
             if request.method == "updates.restart"
@@ -369,12 +400,14 @@ pub(crate) fn serve(
                 let extensions = extensions.clone();
                 let proxy = proxy.clone();
                 std::thread::spawn(move || {
-                    let change = if request.method == "plugins.setEnabled" {
-                        serde_json::from_value(request.params)
-                            .map(Some)
-                            .map_err(|_| "插件操作无效。".to_owned())
-                    } else {
-                        Ok(None)
+                    let change = match request.method.as_str() {
+                        "plugins.setEnabled" if request.params["enabled"] == false => {
+                            serde_json::from_value(request.params)
+                                .map(Some)
+                                .map_err(|_| "插件操作无效。".to_owned())
+                        }
+                        "plugins.refresh" => Ok(None),
+                        _ => Err("需要本机授权确认。".into()),
                     };
                     let publish = || change.and_then(|c| extensions.reload(c));
                     let result = match retirement {
