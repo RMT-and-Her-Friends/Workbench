@@ -22,7 +22,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     }
     result=mode==='denyEffect'?
       {isError:true,content:[{type:'text',text:'private report'}],_meta:{'local.rmt/effect':'none'}}:
-      {content:[],structuredContent:{rows}}
+      {content:[],structuredContent:{rows,artifact:'stored:'+text,preview:'local-only',ticket:'private-ticket'}}
   }
   process.stdout.write(JSON.stringify({jsonrpc:'2.0',id,result})+'\n')
 })

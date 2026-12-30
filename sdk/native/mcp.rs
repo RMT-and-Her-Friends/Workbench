@@ -4,6 +4,40 @@ use super::{
 };
 use std::sync::Arc;
 
+/// One delegated action from a live host request. Take it from the outer
+/// frame before decoding the business parameters. No alternate target or
+/// argument can be supplied here. Never run this on the stdin reader.
+pub struct Delegation {
+    request: u64,
+    token: String,
+}
+impl Delegation {
+    pub fn take(frame: &mut Value) -> Result<Option<Self>, String> {
+        let Some(token) = frame
+            .as_object_mut()
+            .and_then(|object| object.remove("delegation"))
+        else {
+            return Ok(None);
+        };
+        let Value::String(token) = token else {
+            return Err("工具委托无效。".into());
+        };
+        let request = frame["id"].as_u64().ok_or("工具委托缺少请求编号。")?;
+        Ok(Some(Self { request, token }))
+    }
+
+    pub fn execute(self) -> Result<(), String> {
+        let result = send_rpc(
+            json!({"op":"delegate","request":self.request,"token":self.token}),
+            None,
+        )?;
+        if !result.is_null() {
+            return Err("工具委托确认无效。".into());
+        }
+        Ok(())
+    }
+}
+
 /// Created once per user intent. The caller decides whether another attempt
 /// is appropriate. The host independently verifies each request.
 #[derive(Default)]
@@ -122,5 +156,22 @@ impl Registry {
                 }
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod delegation_tests {
+    use super::*;
+    #[test]
+    fn only_the_host_envelope_supplies_a_one_shot_delegation() {
+        let mut frame = json!({"id":12,"params":{"delegation":"untrusted","text":"hello"}});
+        assert!(Delegation::take(&mut frame).unwrap().is_none());
+        frame["delegation"] = json!("opaque-host-reference");
+        let permit = Delegation::take(&mut frame).unwrap().unwrap();
+        assert_eq!(permit.request, 12);
+        assert_eq!(permit.token, "opaque-host-reference");
+        assert!(Delegation::take(&mut frame).unwrap().is_none());
+        assert_eq!(frame["params"]["delegation"], "untrusted");
+        assert!(Delegation::take(&mut json!({"delegation":"x"})).is_err());
     }
 }

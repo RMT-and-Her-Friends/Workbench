@@ -2,6 +2,8 @@
 //! capability from a previous connection is reused after a restart.
 mod broker;
 mod control;
+pub(crate) mod delegation;
+pub(crate) use delegation::Admission;
 mod discovery;
 mod health;
 mod recovery;
@@ -518,7 +520,14 @@ impl Hub {
                 }
                 _ => Value::Null,
             };
-            if let Err(error) = self.route_inner(&probe.request, Some(value), probe.cancel) {
+            if let Err(error) = self.route_inner(
+                &probe.request,
+                Some(value),
+                Admission {
+                    cancel: probe.cancel,
+                    reviewed: None,
+                },
+            ) {
                 self.reject(&probe.request, error)
             }
         }
@@ -582,8 +591,8 @@ impl Hub {
             json!({"epoch":req.epoch,"id":req.id,"error":{"code":"notDispatched","detail":detail}}),
         );
     }
-    pub fn route(&mut self, req: &Request, cancel: Arc<Cancellation>) {
-        if let Err(error) = self.route_inner(req, None, cancel) {
+    pub fn route(&mut self, req: &Request, admission: Admission) {
+        if let Err(error) = self.route_inner(req, None, admission) {
             self.reject(req, error)
         }
     }
@@ -591,8 +600,9 @@ impl Hub {
         &mut self,
         req: &Request,
         resolved_owner: Option<Value>,
-        cancel: Arc<Cancellation>,
+        admission: Admission,
     ) -> Result<(), String> {
+        let Admission { cancel, reviewed } = admission;
         if cancel.cancelled() {
             return Ok(());
         }
@@ -665,6 +675,11 @@ impl Hub {
                 .map_err(|reason| format!("{name}.{action} 参数不符合契约，{reason}。"))?;
         }
         let until = deadline(req, spec)?;
+        let delegation = match (spec.get("delegation"), reviewed) {
+            (None, None) => None,
+            (Some(_), Some(offer)) => Some(Box::new(offer.bind(req, cancel.clone())?)),
+            _ => return Err("没有与当前请求匹配的委托确认。".into()),
+        };
         #[cfg(windows)]
         if let Some(kind) = spec["picker"].as_str() {
             return self.output.pick(req.epoch.clone(), req.id, kind == "image");
@@ -698,6 +713,7 @@ impl Hub {
             })
             .map(|b| b.attempt.clone());
         let page = Page {
+            delegation,
             cancel,
             epoch: req.epoch.clone(),
             id: req.id,

@@ -10,6 +10,7 @@
       "mcp.metadata.v1",
       "tools.callerPolicy.v1",
       "tools.operationEvidence.v1",
+      "tools.delegation.v1",
       "mcp.errorEffect",
       "skills",
       "plugin.instances",

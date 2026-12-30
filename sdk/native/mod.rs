@@ -56,14 +56,17 @@ pub fn emit(data: Value) -> bool {
     writeln!(out, "{data}").and_then(|_| out.flush()).is_ok()
 }
 fn rpc(mut data: Value, dispatch: Option<&domain::Dispatch>) -> Result<Value, String> {
+    data["trace"] = trace::current().into();
+    data["scope"] = trace::scope().into();
+    send_rpc(data, dispatch)
+}
+fn send_rpc(mut data: Value, dispatch: Option<&domain::Dispatch>) -> Result<Value, String> {
     if domain::SESSION.get().is_none() {
         return Err("尚未连接工作台".into());
     }
     let id = next();
     let (tx, rx) = mpsc::channel();
     data["rpc"] = id.into();
-    data["trace"] = trace::current().into();
-    data["scope"] = trace::scope().into();
     {
         let mut pending = PENDING.lock().unwrap();
         if CLOSED.load(Ordering::Acquire) {
@@ -89,8 +92,10 @@ fn rpc(mut data: Value, dispatch: Option<&domain::Dispatch>) -> Result<Value, St
                 Ok(mut v) => {
                     break if let Some(s) = v["error"].as_str() {
                         Err(s.into())
+                    } else if let Some(result) = v.get_mut("result") {
+                        Ok(result.take())
                     } else {
-                        Ok(v["result"].take())
+                        Err("平台未返回调用结果。".into())
                     };
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) if std::time::Instant::now() < deadline => {}

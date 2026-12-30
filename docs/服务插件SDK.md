@@ -381,6 +381,42 @@ return acceptReply(operation.id, result)
 
 `tools` 需包含 1 至 256 个互不重复的三元组。使用插件清单中的服务名和工具原名。宿主先按来源授权和工具清单筛选，再绑定当前定义与实例。`monitor` 共用自动化授权，视图权限不能通过服务别名取得。自定义别名不会产生新的用户授权。启用确认按工具集展示所有别名合并后的申请范围。如果同一工具集的任一别名没有限制清单，确认框会明确提示该范围未限定工具清单。读取完整目录需要另行申请 `tools.catalog`。
 
+### 逐次确认的工具委托
+
+适用于前台插件请共享服务执行一次确定的工具调用。例如甲、乙都能使用同一个整理服务，只有甲可请求写出一个约定产物。服务能决定是否执行，工具目标、完整参数和结果范围由宿主按本次原始请求固定。发起方和服务都要声明宿主能力 `tools.delegation.v1`，最低宿主版本为 1.2.0。
+
+见[可运行的三方声明](../conformance/fixtures/delegation.json)。每项内容放在相应包的 `extensions["local.rmt.workbench"]` 下。
+
+| 角色 | 声明及责任 |
+| --- | --- |
+| 发起插件 | 照常声明服务依赖和方法权限。另在 `frontend.toolDelegations.relay.save` 填写完整的 `tool` 三元组和 `deliver` 字段列表。未声明、目标不同或少一个交付字段都不能调用。 |
+| 共享服务 | 使用带 `contractId` 的契约。每个方法声明 `write: true`、`delegation: {"toolSet":"send"}`、`params` 和 `result`。别名只指向一个明确的 `interactive` 工具。不能同时开放普通方法、目录、记住授权、快捷键、主动事件、日志、任务、自动启动或后台执行。 |
+| 工具包 | 在 `delegatedOutputs` 中按 `服务端名称/工具原名` 列出允许交付的顶层字段。工具仍须对交互调用开放。实际交付范围取方法约定的字段，超出工具声明时拒绝。 |
+
+发起插件沿用服务发现与调用入口。返回对象由宿主从真实工具结果提取。
+
+```js
+const relay = await ctx.services.discover('relay', 1)
+if (!relay?.supports('save')) throw Error('当前调用方不能申请写入')
+const {artifact} = await relay.call('save', {text: '一条记录'})
+```
+
+服务处理器只消费本次许可。允许执行时调用 `delegate()`，成功应答为 `null`，不带工具原文。服务转交自选字段、额外参数或再次执行都无法扩大许可。
+
+```js
+ctx.register('save', async (_params, {delegate}) => {
+  if (!delegate) throw Error('当前请求缺少委托')
+  await delegate()
+})
+```
+
+原生服务在解析业务参数前用 `mcp::Delegation::take(&mut frame)` 从宿主信封取出许可。在工作线程调用 `execute(self)`，保留标准输入线程处理应答与取消。成功后向原请求返回 `value: null`。参见 [Rust 示例](../sdk/native/examples/delegated_relay.rs)和 [JavaScript 对照样本](../conformance/fixtures/delegation.mjs)。
+
+- 参数及产物各为含 1 至 8 项必填字段的扁平对象。字段名沿用工具标识符规则。值限字符串、数字、整数或布尔值。输入必须能完整出现在确认窗口，序列化后最多 768 字节，拒绝控制字符及影响文字方向的隐藏字符。产物每个字符串最多 4096 字节。
+- 每次请求分别确认。许可只属于原发起插件、页面、请求、当前服务和工具。换目标、重连、更换修订、停用后恢复、撤权后再允许都不能复用旧许可。无可信确认入口时不派发。取消不会撤回已经发生的外部效果。
+- 结果缺字段、结构不符、服务伪造结果、执行后失去交付资格等情况均不交付产物。已交给服务且无法核实时按 `writeUnknown` 处理，先核对原目标。委托调用方不能借助 `ctx.tools.status` 读取底层回执。
+- 现有直接授权与逐次委托分开使用。改变已有方法的委托要求、工具目标或交付字段会影响旧客户端，须升级服务契约主版本。默认宏和 AI 服务仍按自身声明取得直接工具权限。跨任务委托、任意多跳转交与执行后取回历史产物均未开放。
+
 ## 原生服务协议
 
 其他语言同样可按每行一个 UTF-8 JSON 对象通信。标准输出只写协议消息，诊断写标准错误。参考 [Rust 连接代码](../sdk/native/mod.rs)、[工具代理](../sdk/native/mcp.rs) 和 [Node.js 协议测试](../conformance/service-sdk.test.mjs)。

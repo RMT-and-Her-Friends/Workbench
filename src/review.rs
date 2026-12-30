@@ -11,6 +11,14 @@ pub struct Plan {
     kind: &'static str,
     pub text: String,
 }
+impl Plan {
+    pub(crate) fn delegation(text: &str) -> Self {
+        Self {
+            kind: "delegation",
+            text: text.into(),
+        }
+    }
+}
 fn label(v: &Value) -> String {
     v.as_str()
         .unwrap_or("—")
@@ -116,6 +124,10 @@ fn enable_message(p: &Value, runtime: &Value) -> String {
         }
     }
     for (field, text) in [
+        (
+            "delegation",
+            "仅按本次确认的参数执行一次工具委托，每次重新确认",
+        ),
         ("approval", "请求授权确认"),
         ("picker", "文件选择"),
         ("runAuthority", "查询运行归属"),
@@ -309,6 +321,7 @@ impl Pending {
             "import" => "若梦兔 · 信任并导入",
             "permission" => "若梦兔 · 确认信任",
             "decision" => "若梦兔 · 确认授权",
+            "delegation" => "若梦兔 · 确认一次工具委托",
             _ => return Err(raw),
         };
         #[cfg(all(windows, debug_assertions, feature = "architecture-e2e"))]

@@ -3,6 +3,7 @@
 use super::{Catalog, Plugin, service::Provider};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     ops::Deref,
     path::Path,
     sync::{
@@ -19,6 +20,7 @@ pub(crate) struct Publisher(Arc<Directory>);
 
 pub(crate) struct Publication {
     pub revision: u64,
+    activations: BTreeMap<String, (String, u64)>,
     catalog: Catalog,
     discovered: AtomicBool,
     current: RwLock<bool>,
@@ -32,6 +34,15 @@ impl Deref for Publication {
 }
 
 impl Publication {
+    /// Preserve a live activation across unrelated scans. Re-enabling even
+    /// byte-for-byte identical content must not recover an old approval.
+    pub fn activation(&self, name: &str, stamp: &str) -> Option<u64> {
+        self.activations
+            .get(name)
+            .filter(|(s, _)| s == stamp)
+            .map(|(_, id)| *id)
+    }
+
     pub fn tools_ready(&self) -> bool {
         self.discovered.load(Ordering::Acquire)
     }
@@ -51,6 +62,7 @@ impl Directory {
     pub fn open(root: &Path) -> (Arc<Self>, Publisher) {
         let directory = Arc::new(Self(RwLock::new(Arc::new(Publication {
             revision: 0,
+            activations: BTreeMap::new(),
             catalog: Catalog {
                 plugins: vec![],
                 dir: root.join("plugins"),
@@ -76,8 +88,20 @@ impl Publisher {
         ready: bool,
         attach: impl FnOnce(Arc<Publication>) -> Result<G, String>,
     ) -> Result<Arc<Publication>, String> {
+        let previous = self.0.snapshot();
+        let revision = previous.revision + 1;
+        let activations = catalog
+            .plugins
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| {
+                let activation = previous.activation(&p.name, &p.stamp).unwrap_or(revision);
+                (p.name.clone(), (p.stamp.clone(), activation))
+            })
+            .collect();
         let candidate = Arc::new(Publication {
-            revision: self.0.snapshot().revision + 1,
+            revision,
+            activations,
             catalog,
             discovered: AtomicBool::new(ready),
             current: RwLock::new(true),

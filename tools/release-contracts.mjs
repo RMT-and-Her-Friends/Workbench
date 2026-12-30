@@ -32,7 +32,7 @@ function shape(value){
   return out
 }
 function operation(rule){
-  const result=pick(rule,['approval','runAuthority','picker','timeout','receipt','cancel','effect'])
+  const result=pick(rule,['approval','runAuthority','picker','timeout','receipt','cancel','effect','delegation'])
   if(rule.optional)result.optional=true
   for(const field of ['params','result'])if(rule[field])result[field]=shape(rule[field])
   if(rule.write)result.write=true
@@ -76,6 +76,9 @@ export function publicContract(extension={},platform={}){
     requiredOperations:scopes(f.requiredOperations),initializesServices:f.initializesServices??{},
     dependencies,permissions:{frontend:set(f.permissions),service:set(r.permissions),environment:set(r.environment),
       ...(r.inputs?{inputs:set(r.inputs)}:{}),
+      ...(f.toolDelegations?{toolDelegations:sortedMap(f.toolDelegations,methods=>
+        sortedMap(methods,grant=>({tool:grant.tool,deliver:set(grant.deliver)})))}:{}),
+      ...(extension.delegatedOutputs?{delegatedOutputs:scopes(extension.delegatedOutputs)}:{}),
       grants:scopes(f.servicePermissions),authorization:set(contract.requires),toolSets:toolGrants(contract.toolSets),shortcuts:!!contract.shortcuts},
     methods:operations,events:sortedMap(contract.events,shape),
     commands:set(f.commands?.map(v=>v.id)),calls:set(f.calls),listens:set(f.listens),

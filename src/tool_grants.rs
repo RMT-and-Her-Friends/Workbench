@@ -23,6 +23,20 @@ pub(super) const DOMAINS: [Domain; 4] = [
     Domain::View,
 ];
 
+/// Scoped to one host-admitted request. This is deliberately not a Source:
+/// neither the policy file nor a service can mint or remember one.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct Delegator {
+    pub caller: String,
+    pub stamp: String,
+    pub caller_activation: u64,
+    pub service_activation: u64,
+    pub epoch: String,
+    pub id: u64,
+    pub service: String,
+    pub method: String,
+}
+
 impl Domain {
     pub fn audience(self) -> Audience {
         match self {
@@ -201,13 +215,13 @@ impl ToolSet {
 
 #[derive(Clone, PartialEq, Eq, Hash, Deserialize, Debug)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Tool {
-    plugin: String,
-    server: String,
-    raw_name: String,
+pub(crate) struct Tool {
+    pub plugin: String,
+    pub server: String,
+    pub raw_name: String,
 }
 impl Tool {
-    fn valid(&self) -> bool {
+    pub fn valid(&self) -> bool {
         valid_tool_id(&self.plugin) && valid_tool_id(&self.server) && valid_tool_id(&self.raw_name)
     }
     fn matches(&self, spec: &Value) -> bool {
@@ -225,12 +239,18 @@ struct Selection {
     tools: Vec<Tool>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ToolGrant {
     pub set: ToolSet,
     only: Option<Vec<Tool>>,
 }
 impl ToolGrant {
+    pub(crate) fn single_interactive(&self) -> Option<&Tool> {
+        match (self.set, self.only.as_deref()) {
+            (ToolSet::Interactive, Some([only])) => Some(only),
+            _ => None,
+        }
+    }
     pub fn parse(value: &Value) -> Result<HashMap<String, Self>, String> {
         const BAD: &str = "服务工具集无效。";
         value

@@ -1,0 +1,52 @@
+{
+  "writer": {
+    "delegatedOutputs": {"store/append":["artifact"]}
+  },
+  "relay": {
+    "requires": {"runtime":{"node":">=22"},"capabilities":["tools.delegation.v1"]},
+    "runtimeService": {
+      "api": 1,
+      "script": "server.mjs",
+      "provides": {"relay":1},
+      "contract": {
+        "contractId": "sample.relay/v1",
+        "requires": ["relay.send"],
+        "toolSets": {
+          "send": {"set":"interactive","tools":[{"plugin":"writer","server":"store","rawName":"append"}]}
+        },
+        "operations": {
+          "save": {
+            "write": true,
+            "delegation": {"toolSet":"send"},
+            "params": {"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"maxProperties":1},
+            "result": {"type":"object","properties":{"artifact":{"type":"string"}},"required":["artifact"]}
+          }
+        }
+      }
+    }
+  },
+  "client-a": {
+    "requires": {"capabilities":["tools.delegation.v1"]},
+    "frontend": {
+      "api": 1,
+      "permissions": [],
+      "views": ["titlebar"],
+      "requiresServices": {"relay":1},
+      "servicePermissions": {"relay":["relay.send"]},
+      "toolDelegations": {"relay":{"save":{
+        "tool":{"plugin":"writer","server":"store","rawName":"append"},
+        "deliver":["artifact"]
+      }}}
+    }
+  },
+  "client-b": {
+    "requires": {"capabilities":["tools.delegation.v1"]},
+    "frontend": {
+      "api": 1,
+      "permissions": [],
+      "views": ["titlebar"],
+      "requiresServices": {"relay":1},
+      "servicePermissions": {"relay":["relay.send"]}
+    }
+  }
+}

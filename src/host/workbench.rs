@@ -33,6 +33,7 @@ pub(crate) fn serve(
     rx: Receiver<inbox::Message>,
     proxy: Proxy,
     ui: Arc<Mutex<crate::updates::Interface>>,
+    runtime: inbox::Runtime,
 ) {
     let _journal = crate::journal::start(&session.root);
     crate::journal::record(
@@ -62,7 +63,9 @@ pub(crate) fn serve(
     });
     let directory = extensions.directory.clone();
     let registry = extensions.tools.clone();
-    ui.lock().unwrap().modules = Arc::downgrade(&directory);
+    let _ = runtime.set(crate::services::delegation::ReviewSource::new(
+        &directory, &registry,
+    ));
     let (log_tx, log_rx) = std::sync::mpsc::sync_channel::<Request>(8);
     // Keep archive validation, staging and rollback off the live task and approval loop.
     let (update_tx, update_rx) = std::sync::mpsc::sync_channel::<Request>(4);
@@ -184,8 +187,8 @@ pub(crate) fn serve(
                 let _ = proxy.send_event(Event::Reply(super::failure(&message.raw, "invalid")));
                 continue;
             };
-            if let Some(cancellation) = message.service {
-                hub.route(&request, cancellation);
+            if let Some(admission) = message.service {
+                hub.route(&request, admission);
                 continue;
             }
             if request.method == "updates.restart"

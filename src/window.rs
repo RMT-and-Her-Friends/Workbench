@@ -113,8 +113,9 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
     let worker_proxy = proxy.clone();
     let mut endpoint = owner.listen(proxy.clone())?;
     let (tx, rx) = mpsc::sync_channel(HOST_QUEUE);
+    let runtime = host::inbox::Runtime::default();
     let inbox =
-        Rc::new(host::inbox::Inbox::default().with_events(proxy.clone(), &root, ui.clone()));
+        Rc::new(host::inbox::Inbox::default().with_events(proxy.clone(), &root, runtime.clone()));
     let task_inbox = inbox.clone();
     let tx = Rc::new(tx);
     let ipc = Rc::downgrade(&tx);
@@ -124,7 +125,7 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
     );
     let worker = thread::Builder::new()
         .name("rmt-host".into())
-        .spawn(move || host::serve(session, rx, worker_proxy, updates))?;
+        .spawn(move || host::serve(session, rx, worker_proxy, updates, runtime))?;
     let mut worker = Some((tx, worker));
     let window =
         chrome::frame(geometry.builder(events.available_monitors(), TITLE)).build(&events)?;

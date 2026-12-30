@@ -79,22 +79,27 @@ const binary=readFileSync(exe)
 if(!binary.includes('RMT-DISTRIBUTION-TEST-V1')||!binary.includes('RMT-ARCHITECTURE-REVIEW-V1'))
   throw Error('需要带有独立审批测试通道的调试构建，已停止窗口验收')
 Object.assign(env,{RMT_WORKBENCH_EXE:exe,RMT_TEST_DISTRIBUTION:'1',RMT_REVIEW_FIXTURES:'1'})
-const suites=['independent-plugin','service-scheduling','workspace-resilience','service-replacement','platform','compact-shell','workspace-plugins',
+const suites=['independent-plugin','delegation','operation-evidence','errors','service-scheduling','workspace-resilience','service-replacement','platform','compact-shell','workspace-plugins',
   'recovery','drafts','task-center','task-plugin','trigger-gate','macro-access','macro-upgrade','source-policy','journal','compatibility','flows','ai','ai-tools','ai-recovery']
 const suite=env.RMT_TEST_SUITE
 const selected=suite?suite.split(','):suites
-const available=new Set([...suites,'errors'])
-for(const name of selected)if(!available.has(name))throw Error('未知验收场景 '+name)
+for(const name of selected)if(!suites.includes(name))throw Error('未知验收场景 '+name)
 if(!suite){
   run(node,'conformance/native-cancellation.mjs')
   run(node,'conformance/mcp-interop.mjs','--debug')
 }
 const failed=[]
 for(const name of selected){
+  // A review fixture may only recognize the exact scenario in this process.
+  env.RMT_TEST_SUITE=name
   const args=[]
   if(name==='drafts'&&env.RMT_ARCHITECTURE_MODE==='no-tray')args.push('--close-without-tray')
   if(name==='task-center')args.push('--reconnect','--panel-only')
   if(name==='ai-recovery')args.push('--reconnect')
   if(execute(node,'conformance/'+name+'-windows.mjs',...args)!==0)failed.push(name)
+  if(name==='delegation'){
+    run(cargo,'build','--locked','-p','rmt-service-sdk','--example','delegated_relay')
+    if(execute(node,'conformance/delegation-windows.mjs','--native')!==0)failed.push('delegation (Rust)')
+  }
 }
 if(failed.length)throw Error('验收失败 '+failed.join(', '))

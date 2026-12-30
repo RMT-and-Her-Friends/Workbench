@@ -255,8 +255,19 @@ function startProcess({ home, port, args = [], executable=exe }) {
 }
 
 function reviewDecision(run,{kind,text}){
-  if(!['enable','policy','import','permission','decision','recovery'].includes(kind)||typeof text!=='string')return false
+  if(!['enable','policy','import','permission','decision','recovery','delegation'].includes(kind)||typeof text!=='string')return false
   text=text.replaceAll('\r\n','\n')
+  if(kind==='delegation'||kind==='enable'&&/插件　(?:writer|relay|client-a|client-b)\n/.test(text)){
+    const suite=process.env.RMT_TEST_SUITE
+    const writer=kind==='enable'&&text.includes('插件　writer\n')&&suite==='operation-evidence'
+    if(!reviewPipe||(!writer&&suite!=='delegation'))return false
+    run.reviews.push({kind,text})
+    if(kind==='enable')return true
+    const denied=run.denyReview===kind
+    if(denied)delete run.denyReview
+    return !denied&&text.includes('发起插件　client-a（')&&text.includes('服务　relay · relay.save（')&&
+      text.includes('工具　writer · store/append（')&&text.includes('完整参数　{"text":"client-a"}\n仅交付　artifact\n')
+  }
   const allow=kind==='recovery'?/服务　(?:guard|stall)\n/.test(text):kind!=='enable'||/插件　(?:rmt-[\w-]+|example-service|example-client|example-automation|example-guard|example-observer|example-scheduler|slow-list|example-model|example-chat|example-editor|plain-editor|alternative-workspace|build-test|task-demo|file-events|text-utils|plugin-studio|probe)\n/.test(text)
   const deny=run.denyReview===kind
   if(deny)delete run.denyReview

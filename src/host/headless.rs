@@ -1,5 +1,6 @@
 //! Uses the production directory, hub, service SDK, and task ledger without a
 //! desktop, WebView or event loop. No access to the user's installed plugins.
+mod delegation;
 use super::{Request, tasks};
 use crate::{
     extensions::Extensions,

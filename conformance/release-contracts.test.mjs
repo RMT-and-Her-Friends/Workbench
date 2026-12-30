@@ -250,3 +250,37 @@ test('alternative shapes match Rust and apply directional compatibility to input
     assert.equal(compare('result',narrower,wider),'major')
   }
 })
+
+test('one-shot delegation changes the registration and the binding required by old callers',()=>{
+  const docs=JSON.parse(read('conformance/fixtures/delegation.json'))
+  const runtime=docs.relay.runtimeService
+  const original=publicContract(docs.relay)
+  assert.equal(original.registrationDigest,'894cd949b4572965a2c553a3478cd601690ae12647435365a245f50f623e73a3')
+  const direct=structuredClone(docs.relay)
+  delete direct.runtimeService.contract.operations.save.delegation
+  assert.notEqual(original.registrationDigest,publicContract(direct).registrationDigest)
+  for(const [a,b] of [[direct,docs.relay],[docs.relay,direct]]){
+    const change=difference(publicContract(a),publicContract(b))
+    assert.equal(change.level,'major')
+    assert.deepEqual(change.breaks,['service'])
+  }
+  const alias=structuredClone(docs.relay)
+  alias.runtimeService.contract.toolSets={another:runtime.contract.toolSets.send}
+  alias.runtimeService.contract.operations.save.delegation.toolSet='another'
+  assert.notEqual(difference(original,publicContract(alias)).level,'major')
+  const other=structuredClone(docs.relay)
+  other.runtimeService.contract.toolSets.send.tools[0].rawName='replace'
+  assert.notEqual(original.registrationDigest,publicContract(other).registrationDigest)
+  assert.equal(difference(original,publicContract(other)).level,'major')
+  const extra=structuredClone(docs.relay)
+  const shape=extra.runtimeService.contract.operations.save.result
+  shape.properties.second={type:'string'}
+  shape.required.push('second')
+  assert.equal(difference(original,publicContract(extra)).level,'major')
+  const caller=publicContract(docs['client-a'])
+  const change=difference(publicContract(docs['client-b']),caller)
+  assert.ok(change.reviews.some(r=>r.includes('toolDelegations')))
+  const writer=publicContract(docs.writer)
+  assert.equal(difference(writer,publicContract({})).level,'major')
+  assert.ok(difference(publicContract({}),writer).reviews.some(r=>r.includes('delegatedOutputs')))
+})

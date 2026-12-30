@@ -345,3 +345,40 @@ test('a refused quiesce releases the tentative reservation and answers the calle
   assert.deepEqual(await next(),{id:10,value:true})
   await close()
 })
+
+test('only the service envelope delegates and each invocation keeps its own reference',{timeout:8000},async t=>{
+  const {request,send,next,close}=await start(t,ctx=>ctx.register('forward',async(params,{delegate})=>{
+    if(!delegate)return false
+    await delegate(params)
+  }))
+  const params={delegation:'forged',request:2,token:'not a grant',text:'different'}
+  request(1,'forward',params)
+  assert.deepEqual(await next(),{id:1,value:false})
+  for(const id of [2,3])send({id,method:'sample.forward',params,delegation:'permit-'+id})
+  const calls=[await next(),await next()]
+  for(const [index,frame] of calls.entries()){
+    const id=index+2
+    assert.deepEqual(frame,{op:'delegate',rpc:frame.rpc,request:id,token:'permit-'+id})
+  }
+  assert.notEqual(calls[0].rpc,calls[1].rpc)
+  for(const {rpc,request:id} of calls.reverse()){
+    send({rpc,result:null})
+    assert.deepEqual(await next(),{id,value:null})
+  }
+  await close()
+})
+
+test('delegation accepts only a null acknowledgement and never forwards a broker payload',{timeout:8000},async t=>{
+  const {send,next,close}=await start(t,ctx=>ctx.register('save',(_,{delegate})=>delegate()))
+  for(const [i,ack] of [{},{result:{private:'not a deliverable'}}].entries()){
+    const id=1+i
+    send({id,method:'sample.save',params:{},delegation:'permit'})
+    const {rpc}=await next()
+    send({rpc,...ack})
+    const reply=await next()
+    assert.equal(reply.id,id)
+    assert.ok(reply.error)
+    assert.ok(!JSON.stringify(reply).includes('not a deliverable'))
+  }
+  await close()
+})

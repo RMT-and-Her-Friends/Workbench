@@ -3,7 +3,7 @@ import {trustFixtureMacro} from './windows.mjs'
 // receives user data. Decline the only tool call before it can write a file.
 import assert from 'node:assert/strict'
 import {once} from 'node:events'
-import {mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises'
+import {access,mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
@@ -16,18 +16,24 @@ const macro={kind:'macro',id:'hold',name:'后台等待',parent:null,steps:[
   {kind:'variable',id:'gate',scope:'shared',name:'放行',op:'wait',value:true,timeoutMs:120000}
 ]}
 let app,answer,count=0,page,chat,macroPage
+const prompts=[]
+const file=path.join(home,'unused.txt')
 const model=createServer(async(req,res)=>{
-  for await(const _ of req){} // consume the request before delaying the reply
+  const chunks=[]
+  for await(const part of req)chunks.push(part)
+  const {messages}=JSON.parse(Buffer.concat(chunks))
+  prompts.push(messages.findLast(message=>message.role==='user')?.content)
   if(++count===1)answer=()=>{
     const call={id:'confirm',type:'function',function:{name:'append_file',
-      arguments:JSON.stringify({path:path.join(home,'unused.txt'),content:'test'})}}
+      arguments:JSON.stringify({path:file,content:'test'})}}
     res.writeHead(200,{'Content-Type':'application/json'})
     res.end(JSON.stringify({id:'local',object:'chat.completion',model:'fixture',choices:[
       {index:0,finish_reason:'tool_calls',message:{role:'assistant',content:null,tool_calls:[call]}}
     ]}))
   }
-  else if(count===2){res.writeHead(400);res.end()}
-  // Keep the last request active until explicitly stopped from the center.
+  // Only an independently requested turn can run after the denial.
+  // Leave it pending until the user explicitly stops it from the center.
+  else if(count!==2||prompts.at(-1)!=='停止测试'){res.writeHead(400);res.end()}
 })
 const ui=expr=>page.eval(expr)
 const wait=expr=>page.wait(expr)
@@ -315,11 +321,14 @@ try{
   assert.doesNotMatch(await ui(el(role('macro-tasks'))+'.textContent'),/失败/)
   await click('task-close')
   console.log('PASS 500 skips coalesce, opening the panel retains failure until explicit acknowledgement')
+  assert.deepEqual(prompts,['审批测试'],'denial ends the original turn')
+  await assert.rejects(access(file),{code:'ENOENT'})
   page=chat
   await click(await ui('document.body.classList.contains("collapsed")')?'new-chat-compact':'new-chat')
   await fill('composer','停止测试')
   await click('send')
-  await until('second turn',()=>count===3)
+  await until('second independent turn',()=>count>=2)
+  assert.deepEqual(prompts,['审批测试','停止测试'])
   page=app.main
   await click('macro-tasks')
   await click('stop AI',active+' '+role('task-stop'))
@@ -334,7 +343,9 @@ try{
   await wait('!document.querySelector(".task-history [data-chat-id][data-state=stopped]")')
   assert.equal(await ui('document.querySelectorAll(".task-history [data-chat-id][data-state=error]").length'),0)
   await click('task-close')
-  console.log('PASS background failure counter, recent errors and independent AI stop')
+  assert.equal(count,2)
+  await assert.rejects(access(file),{code:'ENOENT'})
+  console.log('PASS denial without a follow-up or file, background failure counter and independent AI stop')
  }catch(error){
   if(app)console.error(await app.main.eval('[document.activeElement.outerHTML.slice(0,150),document.hasFocus(),!!document.querySelector("dialog[open]")]'))
   if(page&&page!==app?.main)console.error(await ui('[document.hasFocus(),document.querySelector(".permission")?.closest("[inert]")?.className,document.activeElement.outerHTML.slice(0,120),document.querySelector(".permission")?.outerHTML.slice(0,170),document.body.innerText.slice(0,100)]').catch(()=>null))

@@ -22,7 +22,9 @@ function pick(object,keys){
 export function contractDigest(contract){
   const wire=pick(contract,['contractId','requires','initializer','resume','quiesce','events'])
   wire.operations=Object.fromEntries(Object.entries(contract.operations).map(([name,rule])=>[name,
-    pick(rule,['optional','params','result','requires','write','receipt','picker','approval','runAuthority'])]))
+    pick(rule,['optional','params','result','requires','write','receipt','picker','approval','runAuthority','delegation'])]))
+  if(Object.values(wire.operations).some(rule=>Object.hasOwn(rule,'delegation'))&&Object.hasOwn(contract,'toolSets'))
+    wire.toolSets=contract.toolSets
   return createHash('sha256').update(canonical(wire)).digest('hex')
 }
 function registration(handlers,hooks){
@@ -234,6 +236,11 @@ function broker(send){
   }
   const shortcut=(action,key)=>call('shortcuts',{action,key})
   return {receive,close,idle:()=>pending.size===0,
+    async delegate(request,token,signal){
+      const result=await call('delegate',{request,token},{signal})
+      if(result!==null)throw Error('工具委托确认无效。')
+      return null
+    },
     tools:{entries,operation,status,snapshot:()=>call('snapshot'),skill:command=>call('skill',{command})},
     shortcuts:{register:key=>shortcut('register',key),unregister:key=>shortcut('unregister',key),
       held:key=>shortcut('held',key),drain:()=>shortcut('drain'),arm:()=>shortcut('arm'),release:()=>shortcut('release')}}
@@ -307,7 +314,7 @@ export async function serve(name,version,activate){
     reservation=undefined
     controller.abort()
   }
-  async function dispatch({method,id,params,owner}){
+  async function dispatch({method,id,params,owner,delegation}){
     const controller=new AbortController()
     const {signal}=controller
     running.set(id,controller)
@@ -338,7 +345,9 @@ export async function serve(name,version,activate){
         if(reservation)throw Error('正在准备停用或重启')
         const fn=handlers.get(method.slice(name.length+1))
         if(!fn||!method.startsWith(name+'.'))throw Error('未知方法')
-        value=await fn(params,{signal,owner,emit(topic,data){signal.throwIfAborted();emit(topic,data)}})
+        const context={signal,owner,emit(topic,data){signal.throwIfAborted();emit(topic,data)}}
+        if(typeof delegation==='string')context.delegate=()=>platform.delegate(id,delegation,signal)
+        value=await fn(params,context)
       }
       if(!signal.aborted)send({id,value:value??null})
     }catch(error){

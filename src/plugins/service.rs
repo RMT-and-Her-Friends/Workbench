@@ -1,6 +1,7 @@
 //! Service contracts are independent of provider identity and packaging.
 mod access;
 mod approval;
+pub(crate) mod delegation;
 use super::*;
 use crate::domain::valid_tool_id;
 pub(crate) use access::Access;
@@ -208,6 +209,7 @@ pub(super) fn entry(spec: &Value) -> Result<&str, String> {
 
 pub(super) fn policy(spec: &Value) -> Result<(), String> {
     inputs(spec)?;
+    delegation::provider(spec)?;
     if let Some(contract) = spec.get("contract") {
         validate_contract(contract)?;
         for field in ["resume", "quiesce"] {

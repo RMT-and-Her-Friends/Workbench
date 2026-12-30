@@ -1,4 +1,10 @@
-use crate::{host, services::Cancellation};
+use crate::{
+    host,
+    services::{
+        Admission, Cancellation,
+        delegation::{Offer, ReviewSource},
+    },
+};
 use serde_json::json;
 use std::{
     cell::{Cell, RefCell},
@@ -11,7 +17,7 @@ use std::{
 #[derive(Debug)]
 pub(crate) struct Message {
     pub raw: String,
-    pub service: Option<Arc<Cancellation>>,
+    pub service: Option<Admission>,
 }
 impl From<&str> for Message {
     fn from(raw: &str) -> Self {
@@ -28,6 +34,7 @@ impl Message {
 }
 
 struct Review {
+    offer: Option<Box<Offer>>,
     serial: u64,
     epoch: String,
     service_call: Option<u64>,
@@ -40,17 +47,19 @@ pub(crate) struct Inbox {
     review: RefCell<Option<Review>>,
     tasks: RefCell<super::tasks::Service>,
     events: Option<super::Proxy>,
-    ui: Option<std::sync::Arc<std::sync::Mutex<crate::updates::Interface>>>,
+    runtime: Runtime,
 }
+
+pub(crate) type Runtime = Arc<std::sync::OnceLock<ReviewSource>>;
 
 impl Inbox {
     pub fn with_events(
         mut self,
         proxy: super::Proxy,
         root: &std::path::Path,
-        ui: std::sync::Arc<std::sync::Mutex<crate::updates::Interface>>,
+        runtime: Runtime,
     ) -> Self {
-        self.ui = Some(ui);
+        self.runtime = runtime;
         self.tasks.get_mut().restore(root);
         self.events = Some(proxy);
         self
@@ -116,7 +125,7 @@ impl Inbox {
     }
     // A service call can spend its whole budget in the native prompt. Mark
     // cancellation here, before forwarding work to a provider or a host queue.
-    fn start_review(&self, req: &host::Request) -> Option<u64> {
+    fn start_review(&self, req: &host::Request, offer: Option<Box<Offer>>) -> Option<u64> {
         let mut current = self.review.borrow_mut();
         if current.is_some() {
             return None;
@@ -124,6 +133,7 @@ impl Inbox {
         let serial = self.next_review.get() + 1;
         self.next_review.set(serial);
         *current = Some(Review {
+            offer,
             serial,
             epoch: req.epoch.clone(),
             service_call: (req.method == "services.call").then_some(req.id),
@@ -159,12 +169,15 @@ impl Inbox {
         raw: &str,
         approved: bool,
     ) -> Option<String> {
-        if !self.finish_review(serial) {
-            return None;
-        }
+        let review = self.review.borrow_mut().take_if(|r| r.serial == serial)?;
         let mut req = serde_json::from_str::<host::Request>(raw).ok()?;
         if approved && self.tasks.borrow().epoch() == req.epoch {
-            self.forward(tx, raw, (req.method == "services.call").then_some(&req))
+            self.forward_reviewed(
+                tx,
+                raw,
+                (req.method == "services.call").then_some(&req),
+                review.offer,
+            )
         } else {
             if req.method == "services.recover" && req.params["action"] == "confirm" {
                 // Release immediately even if the user closed the originating
@@ -187,15 +200,15 @@ impl Inbox {
     pub fn dispatch(&self, tx: &SyncSender<Message>, raw: &str) -> Option<String> {
         if let Ok(mut req) = serde_json::from_str::<host::Request>(raw) {
             let mut contract = serde_json::Value::Null;
+            let mut offer = None;
             let bound;
             let mut raw = raw;
             if req.method == "plugins.setEnabled" && req.params["enabled"] == true {
                 // Obtain requested runtime capabilities from the installed package.
                 // The calling page cannot supply or hide the list in the prompt.
-                let directory = self.ui.as_ref()?.lock().ok()?.modules.upgrade();
-                if let Some(spec) = directory.and_then(|r| {
-                    r.snapshot()
-                        .runtime_spec(req.params["name"].as_str()?, req.params["stamp"].as_str()?)
+                let catalog = self.runtime.get().and_then(ReviewSource::snapshot);
+                if let Some(spec) = catalog.and_then(|r| {
+                    r.runtime_spec(req.params["name"].as_str()?, req.params["stamp"].as_str()?)
                 }) {
                     contract = spec;
                 }
@@ -218,10 +231,9 @@ impl Inbox {
             }
             if req.method == "services.call" {
                 let admitted = crate::services::tick();
-                let directory = self.ui.as_ref()?.lock().ok()?.modules.upgrade();
-                let provider = directory.and_then(|r| {
-                    r.snapshot()
-                        .runtime(req.params["service"].as_str()?)
+                let catalog = self.runtime.get().and_then(ReviewSource::snapshot);
+                let provider = catalog.as_ref().and_then(|r| {
+                    r.runtime(req.params["service"].as_str()?)
                         .filter(|p| req.params["version"] == p.version)
                 });
                 if let Some(p) = provider {
@@ -237,9 +249,23 @@ impl Inbox {
                             .to_string(),
                         );
                     }
-                    contract = p.contract;
                     req.params["providerStamp"] = json!(p.stamp);
                     req.params["admittedAt"] = json!(admitted);
+                    if crate::plugins::service::delegation::enabled(&p.contract) {
+                        let prepared = self.runtime.get()?.prepare(catalog.as_ref()?, &p, &req);
+                        match prepared {
+                            Ok(proposal) if self.events.is_some() => offer = Some(proposal),
+                            Ok(_) => return Some(host::failure(raw, "notDispatched")),
+                            Err(detail) => {
+                                return Some(
+                                    json!({"epoch":req.epoch,"id":req.id,
+                                "error":{"code":"notDispatched","detail":detail}})
+                                    .to_string(),
+                                );
+                            }
+                        }
+                    }
+                    contract = p.contract;
                 } else if let Some(params) = req.params.as_object_mut() {
                     params.remove("providerStamp");
                 }
@@ -247,9 +273,12 @@ impl Inbox {
                 raw = &bound;
             }
             if let Some(events) = &self.events
-                && let Some(plan) = crate::review::plan(&req, &contract)
+                && let Some(plan) = offer
+                    .as_ref()
+                    .map(|o| crate::review::Plan::delegation(o.text()))
+                    .or_else(|| crate::review::plan(&req, &contract))
             {
-                let Some(serial) = self.start_review(&req) else {
+                let Some(serial) = self.start_review(&req, offer) else {
                     return Some(host::failure(raw, "stateBusy"));
                 };
                 if events
@@ -298,6 +327,15 @@ impl Inbox {
         raw: &str,
         service: Option<&host::Request>,
     ) -> Option<String> {
+        self.forward_reviewed(tx, raw, service, None)
+    }
+    fn forward_reviewed(
+        &self,
+        tx: &SyncSender<Message>,
+        raw: &str,
+        service: Option<&host::Request>,
+        reviewed: Option<Box<Offer>>,
+    ) -> Option<String> {
         let mut message = Message::from(raw);
         if let Some(req) = service {
             let mut calls = self.calls.borrow_mut();
@@ -308,7 +346,7 @@ impl Inbox {
             }
             let cancel = Arc::new(Cancellation::default());
             calls.insert(key, Arc::downgrade(&cancel));
-            message.service = Some(cancel);
+            message.service = Some(Admission { cancel, reviewed });
         }
         match tx.try_send(message) {
             Ok(()) => None,
@@ -330,8 +368,8 @@ mod tests {
         inbox.tasks.borrow_mut().begin("page");
         let raw = r#"{"epoch":"page","id":7,"method":"services.call"}"#;
         let req: host::Request = serde_json::from_str(raw).unwrap();
-        let first = inbox.start_review(&req).unwrap();
-        assert!(inbox.start_review(&req).is_none());
+        let first = inbox.start_review(&req, None).unwrap();
+        assert!(inbox.start_review(&req, None).is_none());
         assert!(
             inbox
                 .dispatch(
@@ -341,7 +379,7 @@ mod tests {
                 .is_none()
         );
         assert!(!inbox.reviewing(first));
-        let second = inbox.start_review(&req).unwrap();
+        let second = inbox.start_review(&req, None).unwrap();
         assert!(inbox.reviewed(first, &tx, raw, true).is_none());
         assert!(rx.try_recv().is_err());
         assert!(inbox.reviewing(second));
@@ -364,13 +402,13 @@ mod tests {
                 .is_none()
         );
         let first = rx.recv().unwrap();
-        assert!(!first.service.as_ref().unwrap().cancelled());
+        assert!(!first.service.as_ref().unwrap().cancel.cancelled());
         tx.try_send(first).unwrap();
         assert!(inbox.dispatch(&tx, cancel).is_none());
-        assert!(rx.recv().unwrap().service.unwrap().cancelled());
+        assert!(rx.recv().unwrap().service.unwrap().cancel.cancelled());
         assert!(inbox.forward(&tx, raw, Some(&req)).is_none());
         inbox.dispatch(&tx, r#"{"epoch":"next","id":1,"method":"tools.catalog"}"#);
-        assert!(rx.recv().unwrap().service.unwrap().cancelled());
+        assert!(rx.recv().unwrap().service.unwrap().cancel.cancelled());
         assert!(inbox.calls.borrow().is_empty());
     }
 
@@ -380,7 +418,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let raw = r#"{"epoch":"old","id":6,"method":"services.call"}"#;
         let serial = inbox
-            .start_review(&serde_json::from_str(raw).unwrap())
+            .start_review(&serde_json::from_str(raw).unwrap(), None)
             .unwrap();
         inbox.dispatch(&tx, r#"{"epoch":"new","id":1,"method":"tools.catalog"}"#);
         assert!(!inbox.reviewing(serial));

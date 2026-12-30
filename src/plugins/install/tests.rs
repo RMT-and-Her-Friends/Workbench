@@ -1155,3 +1155,66 @@ fn verified_service_defaults_migrate_old_choices_and_remember_uninstall() {
         assert!(f.plugin().enabled);
     }
 }
+
+#[test]
+fn invalid_delegation_never_hides_a_package_or_restores_execute_permission_on_repair() {
+    let examples: Value = serde_json::from_str(include_str!(
+        "../../../conformance/fixtures/delegation.json"
+    ))
+    .unwrap();
+    for name in ["relay", "client-a", "writer"] {
+        let f = Fixture::new();
+        let make = |version: &str, settings: &Value| {
+            zip(
+                json!({"$schema":SCHEMA,"name":name,"version":version,
+                "extensions":{"local.rmt.workbench":settings}}),
+                &[
+                    ("main.js", "export function activate(){}"),
+                    ("server.mjs", "export {}"),
+                ],
+            )
+        };
+        let mut damaged = examples[name].clone();
+        if name == "writer" {
+            damaged["delegatedOutputs"]["store/append"] = json!(["artifact", "artifact"]);
+        } else {
+            damaged["requires"]["capabilities"] = json!([]);
+        }
+        let original = make("1.0.0", &damaged);
+        assert!(
+            f.inspect(&original, false).is_err(),
+            "{name}: invalid package preview"
+        );
+        let root = f.home.join("plugins").join(name);
+        fs::create_dir_all(&root).unwrap();
+        Package::open(&original)
+            .unwrap()
+            .unpack(Some(&root))
+            .unwrap();
+        let bytes = fs::read(root.join("plugin.json")).unwrap();
+        let data = f.home.join("plugin-data").join(format!("p-{name}"));
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("original"), b"untouched").unwrap();
+        let pending = f.plugin();
+        assert_eq!(pending.name, name);
+        assert!(pending.assessment.problem.is_some());
+        let old = pending.stamp;
+        save_prefs(&f.home, &BTreeMap::from([(name.to_owned(), old.clone())])).unwrap();
+        assert!(!f.plugin().enabled);
+        let enable = Change {
+            name: name.into(),
+            stamp: old.clone(),
+            enabled: true,
+        };
+        assert!(Catalog::load(&f.home, &f.bundled, Some(enable)).is_err());
+        assert_eq!(prefs(&f.home).unwrap()[name], old);
+        assert_eq!(fs::read(root.join("plugin.json")).unwrap(), bytes);
+        let repaired = make("1.1.0", &examples[name]);
+        f.install(&repaired, false).unwrap();
+        let current = f.plugin();
+        assert!(current.assessment.problem.is_none(), "{name}");
+        assert_ne!(current.stamp, old);
+        assert!(!current.enabled);
+        assert_eq!(fs::read(data.join("original")).unwrap(), b"untouched");
+    }
+}

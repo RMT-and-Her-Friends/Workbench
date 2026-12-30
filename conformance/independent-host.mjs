@@ -49,9 +49,12 @@ try{
   process.stdout.write(output)
   assert.match(output,/test result: ok\. \d+ passed; 0 failed/)
   for(const scenario of ['starts_and_settles_one_run_without_a_window','portable_provider_computes_and_isolates_consecutive_calls',
+    'delegation::verified_delegation_executes_only_the_reviewed_action_and_delivers_only_the_artifact',
+    'delegation::two_authorized_callers_on_one_connection_keep_separate_results_and_cancellation',
+    'delegation::revocation_during_handshake_prevents_delivery_of_the_reviewed_input_itself',
     'rejected_handshake_never_sends_a_business_request_or_raw_stderr','blocked_first_write_obeys_the_handshake_deadline'])
     assert.ok(output.includes(test+scenario+' ... ok'),scenario)
-  console.log('PASS 独立宿主与更新器、示例服务及任务回执。未复制 '+omitted.join('、'))
+  console.log('PASS 独立宿主与更新器、示例服务、任务回执和逐次委托。未复制 '+omitted.join('、'))
 }finally{
   rmSync(cwd,{recursive:true,force:true})
 }

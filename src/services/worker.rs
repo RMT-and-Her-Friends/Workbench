@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicU8;
 use std::sync::mpsc::{Receiver, SyncSender};
 
 pub(super) struct Page {
+    pub delegation: Option<Box<delegation::Lease>>,
     pub cancel: Arc<Cancellation>,
     pub epoch: String,
     pub id: u64,
@@ -258,6 +259,7 @@ impl Connection {
                     page.stamp.clone(),
                     page.epoch.clone(),
                     page.operation.clone(),
+                    page.delegation.as_ref().map(|lease| lease.authority()),
                 )),
                 Some(_) => None,
             }
@@ -267,7 +269,10 @@ impl Connection {
             self.stop();
             return false;
         }
-        let issue = caller.and_then(|(name, stamp, epoch, op)| {
+        let issue = caller.and_then(|(name, stamp, epoch, op, authority)| {
+            if authority.is_some_and(|grant| !grant.current()) {
+                return Some("委托范围已经变化，未向服务发送参数。".into());
+            }
             let current = *self.epoch.lock().unwrap() == epoch;
             catalog
                 .with_frontend(&name, &stamp, |manifest| {
@@ -353,10 +358,50 @@ impl Connection {
         self.stop();
     }
 
+    fn delegated_call(&self, v: &Value) -> bool {
+        let Some(rpc) = v["rpc"].as_u64() else {
+            return false;
+        };
+        let execution = (|| {
+            if v.as_object()?.len() != 4 {
+                return None;
+            }
+            let id = v["request"].as_u64()?;
+            let token = v["token"].as_str()?;
+            let epoch = self.epoch.lock().ok()?.clone();
+            let mut pending = self.pending.lock().ok()?;
+            let flight = pending.get_mut(&id)?;
+            if !flight.sent || flight.until <= Instant::now() || flight.cancelled() {
+                return None;
+            }
+            let Destination::Page(page) = &mut flight.dest else {
+                return None;
+            };
+            page.delegation.as_mut()?.claim(token, &epoch)
+        })();
+        let Some(job) = execution else {
+            return self
+                .tx
+                .try_send(json!({"rpc":rpc,"error":"本次委托已失效或被使用。"}))
+                .is_ok();
+        };
+        let tx = self.tx.clone();
+        thread::Builder::new()
+            .name("delegated-tool".into())
+            .spawn(move || {
+                let reply = match job.run() {
+                    Ok(()) => json!({"rpc":rpc,"result":null}),
+                    Err(error) => json!({"rpc":rpc,"error":error}),
+                };
+                let _ = tx.send(reply);
+            })
+            .is_ok()
+    }
     fn read(self: Arc<Self>, output: std::process::ChildStdout) {
         let p = &self.provider;
         let mut reader = BufReader::new(output);
-        let mut broker = broker::Broker::new(p);
+        let mut broker = (!crate::plugins::service::delegation::enabled(&p.contract))
+            .then(|| broker::Broker::new(p));
         let review = p.contract["operations"]
             .as_object()
             .is_some_and(|ops| ops.values().any(|rule| rule["approval"].is_object()));
@@ -401,6 +446,25 @@ impl Connection {
                 continue;
             }
             if v["op"].is_string() {
+                let Some(broker) = &mut broker else {
+                    // This connection has no ambient broker, task, logging
+                    // or approval channel. Cancellation follows the Page.
+                    if v["op"] == "delegate" {
+                        if !self.delegated_call(&v) {
+                            break;
+                        }
+                    } else if let Some(rpc) = v["rpc"].as_u64()
+                        && self
+                            .tx
+                            .try_send(
+                                json!({"rpc":rpc,"error":"委托服务只能执行当前请求已确认的操作。"}),
+                            )
+                            .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                };
                 if v["op"] == "task" {
                     if let Some(data) = p.task(v) {
                         self.report(Some(data));
@@ -428,11 +492,24 @@ impl Connection {
                     flight.fail(&self.output, "hostTimeout", "服务调用超时");
                     continue;
                 }
-                let Some(msg) = service_reply(v) else {
+                let Some(mut msg) = service_reply(v) else {
                     flight.uncertain(&self.monitor);
                     flight.fail(&self.output, "serviceProtocol", "服务未返回有效的调用结果");
                     continue;
                 };
+                if let Destination::Page(page) = &flight.dest
+                    && let Some(lease) = &page.delegation
+                {
+                    let epoch = self.epoch.lock().unwrap().clone();
+                    match lease.deliver(&msg, &self.directory.snapshot(), &epoch) {
+                        Ok(value) => msg = json!({"value":value}),
+                        Err(detail) => {
+                            flight.uncertain(&self.monitor);
+                            flight.fail(&self.output, "delegationUnresolved", detail);
+                            continue;
+                        }
+                    }
+                }
                 if let Destination::Page(page) = &flight.dest
                     && p.contract["contractId"].is_string()
                     && let Some(value) = msg.get("value")
@@ -454,7 +531,8 @@ impl Connection {
                     self.output.review(&p.stamp, &msg["value"]);
                 }
                 flight.dest.complete(&self.output, msg);
-            } else if let Some(event) = v["event"].as_str()
+            } else if broker.is_some()
+                && let Some(event) = v["event"].as_str()
                 && event.starts_with(&format!("{}.", p.id))
                 && event.len() < 128
             {
@@ -737,7 +815,13 @@ impl Worker {
                 return Ok(());
             }
         }
-        let msg = json!({"epoch":"runtime","id":id,"method":method,"params":params,"owner":owner});
+        let mut msg =
+            json!({"epoch":"runtime","id":id,"method":method,"params":params,"owner":owner});
+        if let Destination::Page(page) = &dest
+            && let Some(lease) = &page.delegation
+        {
+            msg["delegation"] = json!(lease.token);
+        }
         let mut pending = c.pending.lock().unwrap();
         if !self.live() || pending.len() >= 256 {
             return Err("服务繁忙或已断开".into());
@@ -885,6 +969,7 @@ mod tests {
                 for sent in [true, false] {
                     let flight = Flight {
                         dest: Destination::Page(Page {
+                            delegation: None,
                             cancel: Default::default(),
                             epoch: "test".into(),
                             id: 1,

@@ -82,6 +82,14 @@ function compareShape(a,b,input,label,change){
   if(!same(other(a),other(b)))change('review',label+' 的其他值约束变化')
 }
 
+// A client binds the actual tool and the exact set of delivered fields.
+// Renaming an internal alias alone does not invalidate that declaration.
+function delegation(contract,method){
+  if(!method.delegation)return null
+  return {selection:contract.permissions?.toolSets?.[method.delegation.toolSet],
+    fields:method.result?.required}
+}
+
 function contractChanges(before,after,record){
   for(const key of ['api','provides','methods','events']){
     const old=before[key]??{},now=after[key]??{}
@@ -111,6 +119,17 @@ function contractChanges(before,after,record){
       }
     }
     for(const name of names(now))if(!Object.hasOwn(old,name))record('minor','新增 '+key+'.'+name)
+  }
+  // The alias can stay unchanged while its target changes in permissions.
+  for(const name of names(before.methods)){
+    if(!Object.hasOwn(after.methods??{},name))continue
+    if(!same(delegation(before,before.methods[name]),delegation(after,after.methods[name])))
+      record('major','methods.'+name+' 的委托条件、工具目标或交付字段不再匹配旧调用方','service')
+  }
+  const oldOutputs=before.permissions?.delegatedOutputs,newOutputs=after.permissions?.delegatedOutputs
+  for(const tool of names(oldOutputs)){
+    for(const field of absent(oldOutputs[tool],newOutputs?.[tool]))
+      record('major','取消委托交付 '+tool+' 的 '+field,'tools')
   }
   const compareSet=(key,old,now,family)=>{
     for(const id of absent(old,now))record('major','删除 '+key+'.'+id,family)

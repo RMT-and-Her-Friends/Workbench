@@ -175,7 +175,6 @@ pub(crate) fn startup(home: &Path, probe: impl FnOnce(Probe) -> Result<()>) -> R
     let ui = Interface {
         page: frontend::Frontend::trial(shell.as_ref().map(|(bytes, _)| bytes.as_slice()))?,
         confirmed: false,
-        modules: Default::default(),
     };
     storage::write(&job.dir.join("managed"), batch.digest().as_bytes()).map_err(|_| BAD)?;
     interrupt("before-handshake", &job.dir);

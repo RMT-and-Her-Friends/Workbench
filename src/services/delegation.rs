@@ -1,0 +1,311 @@
+//! A native review owns the exact tool handle and input. Nothing in the
+//! plugin's JSON can turn a service request into a reviewed one.
+use super::*;
+use crate::domain::{Arguments, Dispatch, Entry, OperationAttempt};
+use crate::plugins::{Publication, service::delegation::outputs};
+use crate::tool_grants::{Delegator, Domain, Source};
+use std::collections::BTreeSet;
+use std::sync::{OnceLock, Weak};
+
+const DENIED: &str = "当前请求没有有效的工具委托。";
+const UNCERTAIN: &str = "未能取得约定产物，请核对原操作。本次委托不会重发。";
+
+/// Read-only access for the native review endpoint. Neither installing
+/// plugins nor changing policy belongs to the window or the updater.
+pub(crate) struct ReviewSource {
+    directory: Weak<Directory>,
+    tools: Weak<Registry>,
+}
+
+impl ReviewSource {
+    pub(crate) fn new(directory: &Arc<Directory>, tools: &Arc<Registry>) -> Self {
+        Self {
+            directory: Arc::downgrade(directory),
+            tools: Arc::downgrade(tools),
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> Option<Arc<Publication>> {
+        Some(self.directory.upgrade()?.snapshot())
+    }
+
+    pub(crate) fn prepare(
+        &self,
+        catalog: &Publication,
+        provider: &Provider,
+        req: &Request,
+    ) -> Result<Box<Offer>, String> {
+        Offer::prepare(catalog, &self.tools.upgrade().ok_or(DENIED)?, provider, req)
+    }
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct Admission {
+    pub cancel: Arc<Cancellation>,
+    pub reviewed: Option<Box<Offer>>,
+}
+
+struct Action {
+    entry: Entry,
+    args: Arguments,
+    fields: BTreeSet<String>,
+    shape: Value,
+    attempt: OperationAttempt,
+}
+
+pub(crate) struct Offer {
+    authority: Arc<crate::mcp::ActionGrant>,
+    request: String,
+    actor: Delegator,
+    action: Action,
+    text: String,
+}
+impl std::fmt::Debug for Offer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Offer")
+            .field("actor", &self.actor)
+            .finish_non_exhaustive()
+    }
+}
+
+fn fingerprint(req: &Request) -> String {
+    crate::plugins::digest(&serde_json::to_vec(req).expect("JSON request"))
+}
+
+// The native prompt must include each scalar exactly as dispatched. Do
+// not let an unknown field, a line break or a text-direction control move
+// the actual target outside the reviewable text.
+fn reviewable_input(shape: &Value, args: &Value) -> Result<Arguments, String> {
+    rmt_service_contract::check(shape, args)?;
+    let fields = outputs(&shape["required"])?;
+    let input = args.as_object().ok_or(DENIED)?;
+    fn hidden(c: char) -> bool {
+        c.is_control()
+            || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{feff}')
+    }
+    if args.to_string().len() > 768
+        || input.len() != fields.len()
+        || input.iter().any(|(name, value)| {
+            !fields.contains(name)
+                || match value {
+                    Value::String(text) => text.chars().any(hidden),
+                    Value::Number(_) | Value::Bool(_) => false,
+                    _ => true,
+                }
+        })
+    {
+        return Err("无法完整确认委托参数，请缩小请求范围。".into());
+    }
+    Ok(input.clone())
+}
+
+impl Offer {
+    fn prepare(
+        catalog: &Publication,
+        registry: &Arc<Registry>,
+        provider: &Provider,
+        req: &Request,
+    ) -> Result<Box<Self>, String> {
+        let p = &req.params;
+        let caller = p["caller"].as_str().ok_or(DENIED)?;
+        let stamp = p["stamp"].as_str().ok_or(DENIED)?;
+        let method = p["operation"].as_str().ok_or(DENIED)?;
+        let spec = &provider.contract["operations"][method];
+        if req.method != "services.call"
+            || req.epoch.is_empty()
+            || p["service"] != provider.id
+            || p["version"] != provider.version
+            || p["providerStamp"] != provider.stamp
+            || !catalog.runtime_enabled(provider)
+            || !spec["delegation"].is_object()
+        {
+            return Err(DENIED.into());
+        }
+        let grant = catalog
+            .with_frontend(caller, stamp, |consumer| {
+                let access = Access::new(consumer, provider, None);
+                access.required()?;
+                access
+                    .authorized_tool(method)?
+                    .ok_or_else(|| DENIED.to_owned())
+            })
+            .ok_or(DENIED)??;
+        let args = &p["params"];
+        let input = reviewable_input(&spec["params"], args)?;
+        let fields = outputs(&spec["result"]["required"])?;
+        let actor = Delegator {
+            caller_activation: catalog.activation(caller, stamp).ok_or(DENIED)?,
+            service_activation: catalog
+                .activation(&provider.name, &provider.stamp)
+                .ok_or(DENIED)?,
+            caller: caller.into(),
+            stamp: stamp.into(),
+            method: method.into(),
+            service: provider.id.clone(),
+            epoch: req.epoch.clone(),
+            id: req.id,
+        };
+        let source = Source::service(Domain::Interactive, &provider.name, &provider.stamp);
+        let (entry, authority) = registry.delegated_entry(source, &grant, &actor)?;
+        if !authority.current() {
+            return Err(DENIED.into());
+        }
+        let tool = grant.single_interactive().ok_or(DENIED)?;
+        let target = &entry.spec;
+        if !fields.is_subset(&outputs(&target["delegatedOutputs"])?) {
+            return Err("工具未允许交付所需的委托字段。".into());
+        }
+        let revision = target["sourceStamp"].as_str().ok_or(DENIED)?;
+        let definition = target["definition"].as_str().ok_or(DENIED)?;
+        let text = format!(
+            "仅允许本次工具委托？\n发起插件　{caller}（{stamp}）\n服务　{} · {}.{method}（{}）\n工具　{} · {}/{}（{revision}）\n定义　{definition}\n完整参数　{args}\n仅交付　{}\n请核对发起方和实际目标。本次允许不会保存为长期授权。",
+            provider.name,
+            provider.id,
+            provider.stamp,
+            tool.plugin,
+            tool.server,
+            tool.raw_name,
+            fields.iter().cloned().collect::<Vec<_>>().join("、")
+        );
+        let attempt = OperationAttempt {
+            id: rmt_workbench::token().map_err(|_| DENIED)?,
+            number: 1,
+        };
+        Ok(Box::new(Self {
+            authority,
+            request: fingerprint(req),
+            actor,
+            text,
+            action: Action {
+                entry,
+                args: input,
+                fields,
+                shape: spec["result"].clone(),
+                attempt,
+            },
+        }))
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub(super) fn bind(self, req: &Request, cancel: Arc<Cancellation>) -> Result<Lease, String> {
+        if self.request != fingerprint(req) || cancel.cancelled() || !self.authority.current() {
+            return Err(DENIED.into());
+        }
+        Ok(Lease {
+            authority: self.authority,
+            token: rmt_workbench::token().map_err(|_| DENIED)?,
+            actor: self.actor,
+            action: Some(self.action),
+            cancel,
+            artifact: Arc::default(),
+        })
+    }
+}
+
+// Owned by exactly one pending Page in one provider connection. Dropping
+// that page withdraws an in-flight dispatch as well as unused authority.
+pub(super) struct Lease {
+    authority: Arc<crate::mcp::ActionGrant>,
+    pub token: String,
+    actor: Delegator,
+    action: Option<Action>,
+    cancel: Arc<Cancellation>,
+    artifact: Arc<OnceLock<Value>>,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.cancel.cancel()
+    }
+}
+
+impl Lease {
+    // The supervisor checks this after a cold handshake, without locking
+    // the queue across a catalog or policy lookup.
+    pub fn authority(&self) -> Arc<crate::mcp::ActionGrant> {
+        self.authority.clone()
+    }
+
+    pub fn claim(&mut self, token: &str, epoch: &str) -> Option<Execution> {
+        if self.token != token || self.actor.epoch != epoch || self.cancel.cancelled() {
+            return None;
+        }
+        Some(Execution {
+            action: self.action.take()?,
+            cancel: self.cancel.clone(),
+            artifact: self.artifact.clone(),
+        })
+    }
+
+    // Neither service-supplied success data nor error text is an artifact.
+    pub fn deliver(
+        &self,
+        reply: &Value,
+        catalog: &Catalog,
+        epoch: &str,
+    ) -> Result<Value, &'static str> {
+        if reply.get("value") != Some(&Value::Null)
+            || reply.get("error").is_some()
+            || self.actor.epoch != epoch
+            || self.cancel.cancelled()
+            || !self.authority.current()
+            || catalog
+                .with_frontend(&self.actor.caller, &self.actor.stamp, |_| ())
+                .is_none()
+        {
+            return Err(UNCERTAIN);
+        }
+        self.artifact.get().cloned().ok_or(UNCERTAIN)
+    }
+}
+
+pub(super) struct Execution {
+    action: Action,
+    cancel: Arc<Cancellation>,
+    artifact: Arc<OnceLock<Value>>,
+}
+
+impl Execution {
+    pub fn run(self) -> Result<(), &'static str> {
+        let Action {
+            entry,
+            args,
+            fields,
+            shape,
+            attempt,
+        } = self.action;
+        if self.cancel.cancelled() {
+            return Err(DENIED);
+        }
+        let raw = (entry.invoke)(
+            args,
+            Dispatch {
+                cancelled: &self.cancel.cancelled,
+                operation: Some(&attempt),
+                before_click: None,
+                selector: None,
+            },
+        )
+        .map_err(|_| UNCERTAIN)?;
+        let mut projection = Value::Object(Default::default());
+        for field in fields {
+            let value = raw.get(&field).ok_or(UNCERTAIN)?;
+            if value.is_object()
+                || value.is_array()
+                || value.as_str().is_some_and(|s| s.len() > 4096)
+            {
+                return Err(UNCERTAIN);
+            }
+            projection[field] = value.clone()
+        }
+        rmt_service_contract::check(&shape, &projection).map_err(|_| UNCERTAIN)?;
+        if self.cancel.cancelled() {
+            return Err(UNCERTAIN);
+        }
+        self.artifact.set(projection).map_err(|_| UNCERTAIN)
+    }
+}

@@ -42,7 +42,6 @@ fn check_handshake(api: u32, method: &str, params: &Value) -> Result<(), String>
 
 pub(crate) struct Interface {
     page: Frontend,
-    pub(crate) modules: std::sync::Weak<crate::plugins::Directory>,
     pub(crate) confirmed: bool,
 }
 impl Interface {
@@ -51,11 +50,7 @@ impl Interface {
         // Even the shipped workbench is now an independent plugin. Only
         // the embedded recovery page is exempt from the startup handshake.
         let confirmed = page.recovery();
-        Self {
-            page,
-            modules: Default::default(),
-            confirmed,
-        }
+        Self { page, confirmed }
     }
     pub(crate) fn fallback(&mut self, root: &Path) {
         if self.confirmed {

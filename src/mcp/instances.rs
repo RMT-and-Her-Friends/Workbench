@@ -262,12 +262,12 @@ pub(super) struct Binding {
 }
 
 impl Binding {
-    pub fn new(server: &Arc<Server>, monitoring: bool) -> Arc<Self> {
+    pub fn new(server: &Arc<Server>, allow_preview: bool) -> Arc<Self> {
         let policy = server.launch.policy;
         Arc::new(Self {
             server: Arc::downgrade(server),
             private_id: (policy.instance == Instance::Isolated).then(|| {
-                if !monitoring
+                if allow_preview
                     && policy.session_preview
                     && let Ok(id) = rmt_workbench::token()
                 {
@@ -332,7 +332,7 @@ pub(crate) struct Monitor {
 impl Monitor {
     pub(super) fn binding(&mut self, server: &Arc<Server>) -> Arc<Binding> {
         if server.launch.policy.instance != Instance::Isolated {
-            return Binding::new(server, true);
+            return Binding::new(server, false);
         }
         self.bindings.retain(|b| b.server.strong_count() > 0);
         if let Some(b) = self
@@ -342,7 +342,7 @@ impl Monitor {
         {
             return b.clone();
         }
-        let binding = Binding::new(server, true);
+        let binding = Binding::new(server, false);
         self.bindings.push(binding.clone());
         binding
     }

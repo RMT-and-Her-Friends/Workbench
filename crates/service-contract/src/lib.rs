@@ -67,19 +67,27 @@ fn normalize(value: &mut Value) {
 }
 
 pub fn digest(contract: &Value) -> String {
+    // An alias on a delegated method is part of an exact client binding.
+    // Direct services keep the older digest when local grants change.
+    let delegated = contract["operations"].as_object().is_some_and(|methods| {
+        methods
+            .values()
+            .any(|rule| rule.get("delegation").is_some())
+    });
     let mut wire = contract.clone();
     if let Some(fields) = wire.as_object_mut() {
         fields.retain(|key, _| {
-            matches!(
-                key.as_str(),
-                "contractId"
-                    | "requires"
-                    | "initializer"
-                    | "resume"
-                    | "quiesce"
-                    | "operations"
-                    | "events"
-            )
+            (delegated && key == "toolSets")
+                || matches!(
+                    key.as_str(),
+                    "contractId"
+                        | "requires"
+                        | "initializer"
+                        | "resume"
+                        | "quiesce"
+                        | "operations"
+                        | "events"
+                )
         });
     }
     if let Some(ops) = wire["operations"].as_object_mut() {
@@ -97,6 +105,7 @@ pub fn digest(contract: &Value) -> String {
                             | "picker"
                             | "approval"
                             | "runAuthority"
+                            | "delegation"
                     )
                 });
             }

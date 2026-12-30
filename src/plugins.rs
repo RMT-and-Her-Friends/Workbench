@@ -100,6 +100,14 @@ fn service_policies(
 const SCHEMA: &str = "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json";
 pub(crate) use rmt_tool_contract::policy::*;
 
+// Preview and discovery must agree on the effective tool contract. A bad
+// declaration rejects a new package but leaves an installed copy available
+// for diagnosis, replacement or removal, with every capability disabled.
+fn tool_declarations(settings: &Value) -> Result<Map<String, Value>, String> {
+    service::delegation::package(settings)?;
+    tool_metadata::read(settings)
+}
+
 fn valid_scopes(v: &Value) -> bool {
     v.as_array().is_some_and(|a| {
         !a.is_empty()
@@ -522,7 +530,10 @@ impl Plugin {
             }
         }
         service_policies(settings, &mut launches, &mut warnings);
-        let contributions = tool_metadata::read(settings)?;
+        let contributions = tool_declarations(settings).unwrap_or_else(|issue| {
+            assessment.problem.get_or_insert(issue);
+            Map::new()
+        });
         let mut skills = vec![];
         let dir = root.join("skills");
         if dir.exists() {

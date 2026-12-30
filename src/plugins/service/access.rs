@@ -40,6 +40,14 @@ impl<'a> Access<'a> {
             || self.consumer["uses"][self.id] == self.version
     }
     pub fn authorize(&self, method: &str) -> Result<(), String> {
+        self.authorized_tool(method).map(drop)
+    }
+    /// Only an authorized delegated method can yield a tool selection.
+    /// All discovery and dispatch paths share the same decision.
+    pub(crate) fn authorized_tool(
+        &self,
+        method: &str,
+    ) -> Result<Option<crate::tool_grants::ToolGrant>, String> {
         if !self.listed() {
             return Err("未声明服务或版本不匹配".into());
         }
@@ -67,7 +75,17 @@ impl<'a> Access<'a> {
         {
             return Err(format!("服务未提供 {}.{method}。", self.id));
         }
-        Ok(())
+        if rule.get("delegation").is_some() {
+            return super::delegation::resolve(self.contract, self.consumer, self.id, method)
+                .map(Some);
+        }
+        if self.consumer["toolDelegations"][self.id]
+            .get(method)
+            .is_some()
+        {
+            return Err("该服务版本不支持请求的委托范围。".into());
+        }
+        Ok(None)
     }
     pub fn required(&self) -> Result<(), String> {
         for op in self.consumer["requiredOperations"][self.id]

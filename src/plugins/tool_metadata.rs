@@ -40,6 +40,19 @@ fn record<'a>(out: &'a mut Map<String, Value>, key: &str) -> Result<&'a mut Valu
 
 pub(super) fn read(doc: &Value) -> Result<Map<String, Value>, String> {
     let mut out = Map::new();
+    if let Some(all) = doc.get("delegatedOutputs") {
+        use rmt_protocol::domain::valid_tool_id;
+        for (key, fields) in all.as_object().ok_or(INVALID)? {
+            if !key
+                .split_once('/')
+                .is_some_and(|(server, raw)| valid_tool_id(server) && valid_tool_id(raw))
+            {
+                return Err(INVALID.into());
+            }
+            super::service::delegation::outputs(fields)?;
+            record(&mut out, key)?["delegatedOutputs"] = fields.clone();
+        }
+    }
     if let Some(all) = doc.get("toolMetadata") {
         for (namespace, entries) in all.as_object().ok_or(INVALID)? {
             if namespace.len() > 128
@@ -110,6 +123,9 @@ mod tests {
         assert_eq!(item["audiences"], json!(["automation"]));
         assert!(read(&json!({"toolAudiences":{"s/t":["typo"]}})).is_err());
         assert!(read(&json!({"toolMetadata":{"bad":{"s/t":{}}}})).is_err());
+        for key in ["s/*", "s", "s/group/tool", "/tool", "s/"] {
+            assert!(read(&json!({"delegatedOutputs":{(key):["artifact"]}})).is_err());
+        }
         let old = read(&json!({"flows":{"s/x":{}}})).unwrap();
         assert_eq!(old["s/x"]["audiences"], json!(["automation", "recording"]));
     }
