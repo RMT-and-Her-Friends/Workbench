@@ -1,6 +1,6 @@
 use rmt_runtime::upgrade;
 use rmt_service_sdk as native;
-use rmt_tool_contract::{policy as plugins, tools};
+use rmt_tool_contract::policy as plugins;
 use rmt_tool_executor as tool_executor;
 mod streams;
 mod tasks;
@@ -13,7 +13,7 @@ use std::sync::Arc;
 mod ai;
 mod ai_agent;
 mod ai_store;
-mod ai_transport;
+use rmt_model_transport as ai_transport;
 use std::sync::mpsc;
 fn service_error_code(detail: &str) -> &'static str {
     match detail {

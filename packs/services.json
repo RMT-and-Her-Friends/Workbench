@@ -1,4 +1,5 @@
 [
   "rmt-macro-service",
-  "rmt-ai-service"
+  "rmt-ai-service",
+  "rmt-model-service"
 ]

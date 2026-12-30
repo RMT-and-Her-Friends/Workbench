@@ -1,4 +1,9 @@
-//! Blocking, per-request transport for the desktop chat worker.
+//! Provider-side model transport. This module has no conversation, tool
+//! execution, workspace or macro state.
+mod interruptible;
+pub mod secrets;
+use rmt_service_sdk::{journal, trace};
+use rmt_tool_contract::tools;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -133,8 +138,8 @@ pub fn validate_base(base: &str) -> Result<String, String> {
     Ok(normalized.to_owned())
 }
 
-fn agent(seconds: u64) -> Agent {
-    Agent::config_builder()
+fn agent(seconds: u64, stop: Arc<AtomicBool>) -> Agent {
+    let config = Agent::config_builder()
         .proxy(None)
         .max_redirects(0)
         .http_status_as_error(false)
@@ -142,8 +147,9 @@ fn agent(seconds: u64) -> Agent {
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_per_read(Some(Duration::from_secs(90)))
         .timeout_global(Some(Duration::from_secs(seconds)))
-        .build()
-        .new_agent()
+        .timeout_per_write(Some(Duration::from_secs(15)))
+        .build();
+    interruptible::client(config, stop)
 }
 
 // Neither transport errors nor remote error bodies are suitable for display.
@@ -248,7 +254,7 @@ fn with_cancellation<T>(
     }
     // A private agent lets Stop interrupt a blocked header or body read
     // without waiting for another delta or affecting another conversation.
-    let client = agent(seconds);
+    let client = agent(seconds, cancelled.clone());
     let stop = client.clone();
     let flag = cancelled.clone();
     let (done, wait) = mpsc::channel::<()>();
@@ -1126,6 +1132,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_slow_read_continues_the_same_request_across_multiple_checks() {
+        let (base, server) = serve(move |mut socket, _, _| {
+            thread::sleep(Duration::from_millis(585));
+            let list = r#"{"data":[{"id":"local"}]}"#;
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{list}",
+                list.len()
+            )
+            .unwrap();
+        });
+        assert_eq!(models(&base, "", &Arc::default()).unwrap(), vec!["local"]);
+        server.join().unwrap();
+    }
+    #[test]
+    fn a_plain_loopback_peer_cannot_receive_https_headers_or_body() {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let base = format!("https://{}/v1", server.local_addr().unwrap());
+        let worker = thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut start = [0; 3];
+            socket.read_exact(&mut start).unwrap();
+            assert_eq!(&start[..2], &[0x16, 0x03]);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+        assert!(models(&base, "fixture", &Arc::default()).is_err());
+        worker.join().unwrap();
+    }
     #[test]
     fn stop_interrupts_waiting_for_headers_or_another_chunk() {
         for after_delta in [false, true] {

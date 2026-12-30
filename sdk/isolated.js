@@ -16,7 +16,7 @@ addEventListener('message',async function init(event){
     return promise
   }
   const abort=new AbortController(),cleanups=[],requests=new Map(),callbacks=new Map()
-  let serial=0,scheduled=false,snapshot=initial,focus,presentation=event.data.presentation
+  let serial=0,edit=0,scheduled=false,snapshot=initial,focus,presentation=event.data.presentation
   const own=fn=>(cleanups.push(fn),fn)
   const callback=fn=>{const id=++serial;callbacks.set(id,fn);return id}
   function call(method,...args){
@@ -46,7 +46,7 @@ addEventListener('message',async function init(event){
     scheduled=false
     nodes.clear()
     const views=[...mounts].map(([node,slot])=>[slot,serialize(node)])
-    post({views,focus:ids.get(focus)})
+    post({views,focus:ids.get(focus),edit})
     focus=null
   }
   function render(){if(!layout&&!scheduled){scheduled=true;queueMicrotask(flush)}}
@@ -135,6 +135,7 @@ addEventListener('message',async function init(event){
         return
       }
       if(m.event){
+        edit=m.edit??0
         for(const [id,value,checked] of m.inputs){
           const el=nodes.get(id)
           if(el){el.value=value;el.checked=checked}

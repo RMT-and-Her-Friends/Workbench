@@ -1,7 +1,7 @@
 // A real external stdio server with its own SDK copy, in a disposable profile.
 import assert from 'node:assert/strict'
 import {taskDemoArchives} from './task-demo-archive.mjs'
-import {mkdtemp,rm,writeFile} from 'node:fs/promises'
+import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import {getTargets,launch,root,Cdp,waitTarget,nativeWindow} from './windows.mjs'
@@ -24,7 +24,10 @@ try{
       await m.request('plugins.setEnabled',${JSON.stringify({name,stamp,enabled})})
     })`)
   }
-  assert.deepEqual(catalog.plugins.filter(p=>p.enabled&&p.frontend).map(p=>p.name).sort(),['rmt-chat',display,'rmt-macro',center])
+  const uiDefaults=JSON.parse(await readFile(new URL('../packs/frontend.json',import.meta.url),'utf8'))
+  const frontends=Object.keys(uiDefaults).filter(name=>name!=='rmt-workbench-ui').sort()
+  assert.ok(frontends.includes(display)&&frontends.includes(center))
+  assert.deepEqual(catalog.plugins.filter(p=>p.enabled&&p.frontend).map(p=>p.name).sort(),frontends)
   assert.ok(catalog.host.capabilities.includes('tasks.v1'))
   const button=async name=>{
     const target='document.querySelector("[data-role='+name+']")'

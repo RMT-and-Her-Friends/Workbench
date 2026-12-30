@@ -3,6 +3,7 @@ import {execFileSync} from 'node:child_process'
 import {createHash} from 'node:crypto'
 import {tmpdir} from 'node:os'
 import {checkRelease} from './check-release-versions.mjs'
+import {nativeServices} from './release-sources.mjs'
 import {uiModules,workspaceAssets} from './workspace-assets.mjs'
 import {copyFileSync, mkdtempSync, rmSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs'
 import path from 'node:path'
@@ -134,7 +135,7 @@ export function packageUI(cwd,dir,bundled){
 
 export function stageServices(output,inventory){
   const plugins=directory(output,'plugins')
-  return JSON.parse(readFileSync(path.join(root,'packs/services.json'),'utf8')).flatMap(name=>{
+  return nativeServices().flatMap(name=>{
     const dir=directory(plugins,name),bin=directory(dir,'bin')
     const exe=name+(windows?'.exe':'')
     const manifest=path.join(root,'packs',name.slice(4),'plugin.json')

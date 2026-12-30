@@ -1,18 +1,17 @@
 // Check the whole workspace, including optional and platform-specific paths.
 // Dev and build dependencies also force Cargo to open the other manifests.
 import {execFileSync} from 'node:child_process'
-import {readFileSync} from 'node:fs'
+import {servicePackages as services} from './service-packages.mjs'
 import {fileURLToPath} from 'node:url'
 import {root} from './test-scope.mjs'
 
 const host='rmt-workbench'
-const services=JSON.parse(readFileSync(new URL('../packs/services.json',import.meta.url)))
 const ui=['tao','wry','webview2-com','webview2-com-sys']
 const shared=['rmt-protocol','rmt-service-contract','rmt-runtime','rmt-tool-contract','rmt-tool-executor','rmt-service-sdk']
 const rules=new Map([
-  [host,[...services,'rmt-tool-executor','rmt-service-sdk']],
+  [host,[...services,'rmt-tool-executor','rmt-service-sdk','rmt-model-transport']],
   ...services.map(name=>[name,[host,...services.filter(other=>other!==name),...ui]]),
-  ...shared.map(name=>[name,[host,...services,...ui]])
+  ...shared.map(name=>[name,[host,...services,...ui,'rmt-model-transport']])
 ])
 
 export function checkBoundaries(packages){

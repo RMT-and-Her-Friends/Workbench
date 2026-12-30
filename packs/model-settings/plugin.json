@@ -1,0 +1,25 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "rmt-model-settings",
+  "version": "1.0.0",
+  "displayName": "模型连接",
+  "description": "管理模型地址、凭据和可用能力。通过「插件设置」打开。",
+  "extensions": {
+    "local.rmt.workbench": {
+      "requires": {
+        "host": ">=1.2.0, <2.0.0",
+        "capabilities": ["sdk.workbench.v1","services.v1","services.bindings.v1","services.requiredOperations.v1"]
+      },
+      "frontend": {
+        "api": 1,
+        "views": ["dialog"],
+        "permissions": ["storage"],
+        "commands": [{"id":"model.settings","label":"模型连接","settings":true}],
+        "uses": {"model":1},
+        "serviceContracts": {"model":{"publisher":"local.rmt","contractId":"rmt.model/v1"}},
+        "servicePermissions": {"model":["model.manage"]},
+        "modules": ["connections.js"]
+      }
+    }
+  }
+}

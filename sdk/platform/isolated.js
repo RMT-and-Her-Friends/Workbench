@@ -27,7 +27,18 @@ function renderer(ctx,send,style){
   let elements=new Map()
   const mounts=new Map(),closing=new WeakMap()
   const inputs=()=>[...elements].filter(([,el])=>el.matches('input,textarea,select')).map(([id,el])=>[id,el.value,el.checked])
-  const dispatch=(event,target)=>send({event,target,inputs:inputs()})
+  // Render replies cross a MessagePort. A previous reply can arrive after
+  // focus has already moved to another control. Preserve each live edit
+  // until the frame has processed that edit, even for unfocused controls.
+  let edit=0
+  const edited=new WeakMap()
+  function dispatch(event,target){
+    if(event==='input'||event==='change'){
+      const field=elements.get(target)
+      if(field)edited.set(field,++edit)
+    }
+    send({event,target,inputs:inputs(),edit})
+  }
   function listen(el,id){
     for(const name of ['click','input','change','close']){
       el.addEventListener(name,e=>{
@@ -42,7 +53,7 @@ function renderer(ctx,send,style){
     }
   }
   ctx.onDispose(()=>{for(const off of mounts.values())off();mounts.clear();elements.clear()})
-  return (views,focus)=>{
+  return (views,focus,acknowledged=0)=>{
     const next=new Map(),wanted=new Set()
     let count=0
     function draw(n,depth){
@@ -74,7 +85,8 @@ function renderer(ctx,send,style){
       el.hidden=!!n.hidden
       el.title=String(n.title??'')
       if('disabled' in el)el.disabled=!!n.disabled
-      if(n.tag==='input'){
+      const current=(edited.get(el)??0)<=acknowledged
+      if(n.tag==='input'&&current){
         el.type=['checkbox','number','search','text','password'].includes(n.type)?n.type:'text'
         el.checked=!!n.checked
       }
@@ -95,7 +107,7 @@ function renderer(ctx,send,style){
         else el.insertBefore(child,old)
       }
       while(el.childNodes.length>children.length)el.lastChild.remove()
-      if(el.matches('input,select,textarea,option')&&document.activeElement!==el)el.value=String(n.value??'')
+      if(current&&el.matches('input,select,textarea,option')&&document.activeElement!==el)el.value=String(n.value??'')
       return el
     }
     for(const [slot,node] of views){
@@ -355,7 +367,7 @@ export function isolate(ctx,{manifest,scripts,style,layout:markup,platform}){
         }
         if(m.ready){started=true;frame.inert=false;resolve();return}
         if(m.error)throw Error(String(m.error))
-        if(m.views&&!layout){draw(m.views,m.focus);return}
+        if(m.views&&!layout){draw(m.views,m.focus,m.edit);return}
         if(!Object.hasOwn(methods,m.method)||!Array.isArray(m.args))throw Error('未知插件调用')
         const value=await methods[m.method](...m.args)
         if(ctx.available())send({id:m.id,value})

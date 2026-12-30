@@ -5,7 +5,7 @@ members = ["crates/*", "packs/*"]
 exclude = [
     "packs/browser", "packs/build-test", "packs/chat", "packs/examples",
     "packs/island", "packs/macro", "packs/plugin-studio", "packs/task-center",
-    "packs/workbench",
+    "packs/workbench", "packs/model-settings",
 ]
 resolver = "3"
 

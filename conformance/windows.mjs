@@ -305,6 +305,14 @@ function reviewDecision(run,{kind,text}){
     if(deny)delete run.denyReview
     return !deny
   }
+  if(reviewPipe&&process.env.RMT_TEST_SUITE==='model-settings'&&kind==='binding'&&typeof text==='string'){
+    text=text.replaceAll('\r\n','\n')
+    const exact=/\n消费方　(?:rmt-model-settings|probe)　[a-f0-9]{64}\n服务　model v1\n契约　local\.rmt \/ rmt\.model\/v1\n原选择　未选择\n新选择　rmt-model-service　[a-f0-9]{64}\n/.test(text)
+    run.reviews.push({kind,text})
+    const deny=run.denyReview===kind
+    if(deny)delete run.denyReview
+    return exact&&!deny
+  }
   if(reviewPipe&&process.env.RMT_TEST_SUITE==='service-bindings'&&typeof text==='string'){
     text=text.replaceAll('\r\n','\n')
     if(kind==='handover'&&text.includes('原工作区　meter-client-measure　')&&text.includes('接管工作区　meter-assistant　')&&

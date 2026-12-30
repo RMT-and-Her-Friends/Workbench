@@ -9,6 +9,15 @@ import {uiModules,workspaceAssets} from './workspace-assets.mjs'
 const root=fileURLToPath(new URL('../',import.meta.url))
 const read=file=>readFileSync(path.join(root,file),'utf8').replaceAll('\r\n','\n')
 const json=file=>JSON.parse(read(file))
+
+// Only native distribution commands require this file. A UI package
+// remains buildable with its own sources and no native inventory.
+export function nativeServices(){
+  const names=json('packs/services.json')
+  if(!Array.isArray(names)||new Set(names).size!==names.length||
+    !names.every(id=>typeof id==='string'&&/^rmt-[a-z][a-z0-9-]*$/.test(id)))throw Error('原生服务清单无效。')
+  return names
+}
 const host='rmt-workbench'
 const files=(folder,filter)=>{
   const entries=[]
@@ -55,7 +64,7 @@ function cargoPackages(){
       for(const match of section.matchAll(/^(rmt-[\w-]+)(?:\.workspace)?\s*=/gm))deps.push(match[1])
     }
     const sources=name===host?['build.rs',...files('src',/\.(?:rs|js|html|css|json)$/),...files('sdk',/\.js$/),
-      'tools/stage-plugins.mjs','packs/frontend.json','packs/services.json','packs/bundled.json',
+      'tools/stage-plugins.mjs','tools/service-packages.mjs','packs/frontend.json','packs/services.json','packs/bundled.json',
       ...files('migrations',/\.json$/)]:files(dir,/\.(?:rs|json)$/)
     if(name==='rmt-tool-contract')sources.push('packs/bundled.json')
     packages.set(name,{name,version,sources:[file,...sources],deps})
@@ -109,7 +118,7 @@ export function sourceInventory({only}={}){
     add(name,cargo.get(name).version,entries,true)
   }
   for(const name of ['rmt-reader','rmt-spreadsheet'])add(name,cargo.get(name).version,native(name),false)
-  for(const name of json('packs/services.json')){
+  for(const name of nativeServices()){
     const file='packs/'+name.slice(4)+'/plugin.json',manifest=json(file)
     if(manifest.name!==name||manifest.version!==cargo.get(name)?.version)
       throw Error(file+' 与对应 Cargo.toml 的包名或版本不一致')

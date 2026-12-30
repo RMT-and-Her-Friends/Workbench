@@ -17,7 +17,7 @@ const cargo=(...args)=>execFileSync(env.CARGO||'cargo',args,{
   cwd,env,encoding:'utf8',windowsHide:true,stdio:['ignore','pipe','inherit']
 })
 const read=(base,file)=>readFileSync(path.join(base,file),'utf8')
-const removed=['ai-service','macro-service','chat','macro']
+const removed=['ai-service','macro-service','chat','macro','model-service','model-transport','model-settings']
 const omitted=['sdk/native','crates/tool-executor','ui/kit','packs/workbench','packs/services.json','packs/frontend.json',...removed.map(name=>'packs/'+name)]
 // Cargo prunes unused packages from a partial workspace. The selection must
 // never add a dependency, change its source, update its version or checksum.
