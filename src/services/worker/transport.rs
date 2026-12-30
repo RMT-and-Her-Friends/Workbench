@@ -44,6 +44,7 @@ impl Supervisor {
             let (frames, rx) = mpsc::sync_channel(256);
             let tx = control::Mailbox::new(frames, writer.clone());
             let connection = Arc::new(Connection {
+                prepared: context.prepared_reviews.clone(),
                 client: context
                     .directory
                     .snapshot()

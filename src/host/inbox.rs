@@ -76,6 +76,7 @@ impl StorageChange {
 }
 
 enum ReviewTarget {
+    Prepared(Admission),
     Request(Option<Admission>),
     Handover(Admission),
     Skills(Admission),
@@ -212,6 +213,10 @@ impl Inbox {
         let mut req = serde_json::from_str::<host::Request>(raw).ok()?;
         if approved && review.epoch == req.epoch && self.runtime.tasks.in_epoch(&req.epoch) {
             match review.target {
+                ReviewTarget::Prepared(mut admission) => {
+                    admission.approve_prepared();
+                    self.forward(tx, raw, Some((&req, admission)))
+                }
                 ReviewTarget::Request(admission) => {
                     self.forward(tx, raw, admission.map(|a| (&req, a)))
                 }
@@ -399,7 +404,14 @@ impl Inbox {
                     {
                         return Some(host::failure(raw, "notDispatched"));
                     }
-                    Ok((call, spec)) => {
+                    Ok((mut call, spec)) => {
+                        match call.prepare_review(&self.runtime.prepared_reviews, &req, &spec) {
+                            Ok(Some(text)) if self.events.is_some() => {
+                                approval = Some(crate::review::Plan::prepared(text))
+                            }
+                            Ok(None) => {}
+                            _ => return Some(host::failure(raw, "notDispatched")),
+                        }
                         admission = Some(call);
                         contract = spec;
                     }
@@ -459,6 +471,7 @@ impl Inbox {
                 } else {
                     match (management, admission) {
                         (Some(p), _) => ReviewTarget::Management(p),
+                        (None, Some(call)) if call.has_prepared() => ReviewTarget::Prepared(call),
                         (None, Some(call)) if call.skill_text().is_some() => {
                             ReviewTarget::Skills(call)
                         }

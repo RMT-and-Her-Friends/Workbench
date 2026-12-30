@@ -93,6 +93,7 @@ impl Gateway {
 
 #[derive(Debug)]
 pub(crate) struct Admission {
+    pub(super) prepared: Option<Box<prepared::Proof>>,
     pub cancel: Arc<Cancellation>,
     pub reviewed: Option<Box<delegation::Offer>>,
     pub(super) skills: Option<Box<skills::Offer>>,
@@ -104,15 +105,18 @@ pub(crate) struct Admission {
 #[derive(Debug)]
 pub(super) struct Binding {
     pub caller: Activation,
-    provider: Activation,
+    pub(super) provider: Activation,
     pub(super) generation: crate::plugins::AdmissionWindow,
     pub(super) continuation: Option<Box<Continuation>>,
     operation: String,
-    service: String,
+    pub(super) service: String,
     version: u64,
 }
 
 impl Binding {
+    pub(super) fn page_scope(&self, epoch: &str) -> String {
+        prepared::scope(&self.caller, epoch, &self.provider, &self.service)
+    }
     pub fn current(&self, catalog: &Publication, provider: &Provider, req: &Request) -> bool {
         provider.activation == self.provider
             && self.provider.accept(&self.generation, || {})
@@ -184,6 +188,7 @@ impl Admission {
         };
         Ok(Self {
             cancel: Default::default(),
+            prepared: None,
             reviewed: None,
             skills: None,
             binding: Binding {
@@ -203,6 +208,7 @@ impl Admission {
         let provider = Activation::sample("provider", "source");
         Self {
             cancel: Default::default(),
+            prepared: None,
             reviewed: None,
             skills: None,
             binding: Binding {

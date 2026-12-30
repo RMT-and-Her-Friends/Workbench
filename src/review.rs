@@ -9,12 +9,38 @@ use rmt_protocol::Request;
 use serde_json::Value;
 use std::time::{Duration, Instant};
 use tao::window::Window;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Kind {
+    Execution,
+    Enable,
+    Storage,
+    Erase,
+    Recovery,
+    Termination,
+    Policy,
+    Import,
+    Permission,
+    Decision,
+    Delegation,
+    Binding,
+    Handover,
+    Skills,
+    Prepared,
+}
+
 #[derive(Debug)]
 pub struct Plan {
-    kind: &'static str,
+    kind: Kind,
     pub text: String,
 }
 impl Plan {
+    pub(crate) fn prepared(text: String) -> Self {
+        Self {
+            kind: Kind::Prepared,
+            text,
+        }
+    }
     pub(crate) fn execution(plugins: &[&crate::plugins::Plugin]) -> Result<Self, String> {
         let mut lines = vec![
             format!("允许以下 {} 个插件在本机运行？", plugins.len()),
@@ -57,7 +83,7 @@ impl Plan {
             return Err("请在插件管理中分批核对执行范围。".into());
         }
         Ok(Self {
-            kind: "execution",
+            kind: Kind::Execution,
             text,
         })
     }
@@ -107,46 +133,46 @@ impl Plan {
         lines.push("请先核对未确认的写入。宿主不会自动重发请求。".into());
         Self {
             kind: if terminating {
-                "termination"
+                Kind::Termination
             } else {
-                "recovery"
+                Kind::Recovery
             },
             text: lines.join("\n"),
         }
     }
     pub(crate) fn storage(text: String) -> Self {
         Self {
-            kind: "storage",
+            kind: Kind::Storage,
             text,
         }
     }
     pub(crate) fn erase(text: String) -> Self {
         Self {
-            kind: "erase",
+            kind: Kind::Erase,
             text,
         }
     }
     pub(crate) fn selection(text: &str) -> Self {
         Self {
-            kind: "binding",
+            kind: Kind::Binding,
             text: text.into(),
         }
     }
     pub(crate) fn handover(text: &str) -> Self {
         Self {
-            kind: "handover",
+            kind: Kind::Handover,
             text: text.into(),
         }
     }
     pub(crate) fn skills(text: &str) -> Self {
         Self {
-            kind: "skills",
+            kind: Kind::Skills,
             text: text.into(),
         }
     }
     pub(crate) fn delegation(text: &str) -> Self {
         Self {
-            kind: "delegation",
+            kind: Kind::Delegation,
             text: text.into(),
         }
     }
@@ -423,7 +449,9 @@ fn describe_enable(params: &Value, approved: &Value) -> String {
 pub fn plan(req: &Request, contract: &Value) -> Option<Plan> {
     let p = &req.params;
     let (kind, text) = match req.method.as_str() {
-        "plugins.setEnabled" if p["enabled"] == true => ("enable", describe_enable(p, contract)),
+        "plugins.setEnabled" if p["enabled"] == true => {
+            (Kind::Enable, describe_enable(p, contract))
+        }
         "tools.policy"
             if p["keep"].as_array().is_some_and(|keep| !keep.is_empty())
                 || (p["source"] != "legacy"
@@ -461,7 +489,7 @@ pub fn plan(req: &Request, contract: &Value) -> Option<Plan> {
                 "插件默认授权".into()
             };
             (
-                "policy",
+                Kind::Policy,
                 format!(
                     "保存工具授权？\n工具包　{}\n内容指纹　{}\n工具　{tool}\n策略　{mode}\n调用来源\n{scope}\n\n请核对授权范围，后续调用可能无需再次询问。",
                     label(&p["plugin"]),
@@ -478,6 +506,8 @@ pub fn plan(req: &Request, contract: &Value) -> Option<Plan> {
             // Installation rejects malformed rules. Should one ever reach this
             // boundary, do not convert failed parsing into silent permission.
             match Approval::parse(approval) {
+                // Already checked and consumed by the page admission path.
+                Some(Approval::Prepared { .. }) => return None,
                 Some(Approval::Import {
                     field,
                     item_kind,
@@ -499,7 +529,7 @@ pub fn plan(req: &Request, contract: &Value) -> Option<Plan> {
                         names.push(format!("另有 {} 个{item_label}", selected.len() - 12));
                     }
                     (
-                        "import",
+                        Kind::Import,
                         format!(
                             "即将导入 {} 个{item_label}。请仅导入你信任的来源。\n\n{}\n\n{notice}\n\n请求插件　{}\n服务　{name}.{op}",
                             selected.len(),
@@ -525,7 +555,11 @@ pub fn plan(req: &Request, contract: &Value) -> Option<Plan> {
                     if on_ticket && scope.is_some() && args.get("ticket").is_none() {
                         return None;
                     }
-                    let kind = if on_ticket { "permission" } else { "decision" };
+                    let kind = if on_ticket {
+                        Kind::Permission
+                    } else {
+                        Kind::Decision
+                    };
                     (
                         kind,
                         format!(
@@ -540,7 +574,7 @@ pub fn plan(req: &Request, contract: &Value) -> Option<Plan> {
                     )
                 }
                 None => (
-                    "decision",
+                    Kind::Decision,
                     format!("服务 {name}.{op} 的确认声明无效，请取消操作。"),
                 ),
             }
@@ -597,21 +631,21 @@ impl Pending {
         raw: String,
     ) -> Result<Self, String> {
         let title = match plan.kind {
-            "execution" => "若梦兔 · 核对本次安装与执行范围",
-            "enable" => "若梦兔 · 启用插件",
-            "storage" => "若梦兔 · 迁入留存资料",
-            "erase" => "若梦兔 · 永久清除一份私有资料",
-            "recovery" => "若梦兔 · 恢复服务",
-            "termination" => "若梦兔 · 强制结束服务",
-            "policy" => "若梦兔 · 保存授权",
-            "import" => "若梦兔 · 信任并导入",
-            "permission" => "若梦兔 · 确认信任",
-            "decision" => "若梦兔 · 确认授权",
-            "delegation" => "若梦兔 · 确认一次工具委托",
-            "binding" => "若梦兔 · 选择服务提供方",
-            "handover" => "若梦兔 · 接管任务交互",
-            "skills" => "若梦兔 · 仅本次交付技能",
-            _ => return Err(raw),
+            Kind::Execution => "若梦兔 · 核对本次安装与执行范围",
+            Kind::Enable => "若梦兔 · 启用插件",
+            Kind::Storage => "若梦兔 · 迁入留存资料",
+            Kind::Erase => "若梦兔 · 永久清除一份私有资料",
+            Kind::Recovery => "若梦兔 · 恢复服务",
+            Kind::Termination => "若梦兔 · 强制结束服务",
+            Kind::Policy => "若梦兔 · 保存授权",
+            Kind::Import => "若梦兔 · 信任并导入",
+            Kind::Permission => "若梦兔 · 确认信任",
+            Kind::Decision => "若梦兔 · 确认授权",
+            Kind::Delegation => "若梦兔 · 确认一次工具委托",
+            Kind::Binding => "若梦兔 · 选择服务提供方",
+            Kind::Handover => "若梦兔 · 接管任务交互",
+            Kind::Skills => "若梦兔 · 仅本次交付技能",
+            Kind::Prepared => "若梦兔 · 核对本次操作",
         };
         #[cfg(all(windows, debug_assertions, feature = "architecture-e2e"))]
         let review = fixture::review(id, plan.kind, plan.text, reply);
@@ -768,7 +802,7 @@ mod tests {
             json!({"entries":[{"kind":"report","name":"Example","steps":[{"value":"private"}]}]}),
         )
         .unwrap();
-        assert_eq!(p.kind, "import");
+        assert_eq!(p.kind, Kind::Import);
         assert!(p.text.contains("Example") && !p.text.contains("private"));
         assert!(call("run", json!({"review":"old"})).is_none());
         assert!(call("put", json!({"automation":{"ticket":"old"}})).is_none());

@@ -9,7 +9,7 @@ pub(crate) mod selection;
 use super::*;
 use crate::domain::valid_tool_id;
 pub(crate) use access::Access;
-pub(crate) use approval::Approval;
+pub(crate) use approval::{Approval, text as review_text};
 
 pub(super) fn package(settings: &Value) -> Result<(), String> {
     delegation::package(settings)?;
@@ -40,6 +40,7 @@ pub(super) fn package(settings: &Value) -> Result<(), String> {
         return Err("接管交互的服务和工作区须声明 tasks.handover.v1。".into());
     }
     for entry in Declaration::all(runtime) {
+        approval::validate_pairs(entry.contract(), requires("services.prepared.v1"))?;
         let permissions = entry.policy["permissions"].as_array();
         for (permission, capability) in [
             ("data.private", "services.storage.v1"),

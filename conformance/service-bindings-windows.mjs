@@ -38,13 +38,20 @@ async function install(name,extension,source,window){
 }
 async function setup(){
   for(const [site,version] of [['north',1],['south',1],['east',2],['other',1]]){
-    await install(site,{requires:{...requires,runtime:{node:'>=22'}},runtimeService:{
+    const prepared={requires:['meter.publish'],params:{type:'object'},result:{type:'object'}}
+    await install(site,{requires:{capabilities:[...requires.capabilities,'services.prepared.v1'],runtime:{node:'>=22'}},runtimeService:{
       api:1,script:'server.mjs',provides:{meter:version},taskSource:'meter',
       contract:{...reference,publisher:site==='other'?'second.lab':reference.publisher,requires:['meter.read'],toolSets:{browse:'interactive'},
-        operations:{read:{params:{type:'object'},result:{type:'string'}},save:{write:true}},events:{sample:{type:'string'}}}
+        operations:{read:{params:{type:'object'},result:{type:'string'}},save:{write:true},
+          preview:prepared,publish:{...prepared,approval:{kind:'prepared',from:'preview',notice:'发布所选读数'},
+            params:{type:'object',properties:{ticket:{type:'string'}},required:['ticket'],maxProperties:1},result:{type:'integer'}}},
+          events:{sample:{type:'string'}}}
     }},`import {serve} from './service.mjs'
-      let serial=0
+      import {randomUUID} from 'node:crypto'
+      let serial=0,changes=0
       await serve('meter',${version},ctx=>{
+        ctx.register('preview',p=>({review:{ticket:randomUUID(),summary:p.invalid?[]:['测点 ${site}','读数 15']}}))
+        ctx.register('publish',()=>++changes)
         ctx.register('save',()=>process.exit(19))
         ctx.register('read',()=>{
           const result='${site}-'+(++serial)
@@ -75,7 +82,7 @@ async function setup(){
   for(const side of ['left','right']){
     await install(side,{requires,frontend:{api:1,permissions:['tools.catalog'],views:['titlebar'],
       requiresServices:{meter:1},serviceContracts:{meter:reference},
-      servicePermissions:{meter:['meter.read']},requiredOperations:{meter:['read']}}},`
+      servicePermissions:{meter:['meter.read',...side==='left'?['meter.publish']:[]]},requiredOperations:{meter:['read']}}},`
       export async function activate(ctx){
         const service=await ctx.services.discover('meter',1)
         const button=ctx.views.h('button','','Read')
@@ -96,6 +103,22 @@ async function setup(){
           try{await service.call('save',{})}catch(error){test.textContent=error.code}
         }
         ctx.views.mount('titlebar',test)
+        if(service.supports('publish')){
+          let last
+          const submit=ctx.views.h('button','','Publish')
+          submit.dataset.role='publish-reading'
+          submit.onclick=async()=>{
+            const attempt=async p=>{try{return await service.call('publish',p)}catch{return 'refused'}}
+            const {review:{ticket}}=await service.call('preview',{})
+            const {review:bad}=await service.call('preview',{invalid:true})
+            const tests=[await attempt({ticket:bad.ticket}),await attempt({ticket,extra:'forged'})]
+            if(last)tests.push(await attempt({ticket:last}))
+            tests.push(await attempt({ticket}),await attempt({ticket}))
+            last=ticket
+            submit.textContent=tests.join('/')
+          }
+          ctx.views.mount('titlebar',submit)
+        }
       }`)
   }
 }
@@ -160,6 +183,16 @@ try{
   for(const side of ['left','right'])await toggle(side,true)
   await read('left','north-1',1)
   await read('right','south-1',1)
+  const publish=role('publish-reading')
+  app.denyNextReview('prepared')
+  await click(publish)
+  await wait(el(publish)+'.textContent==="refused/refused/refused/refused"')
+  await click(publish)
+  await wait(el(publish)+'.textContent==="refused/refused/refused/1/refused"')
+  const proofs=app.reviews.filter(r=>r.kind==='prepared')
+  assert.equal(proofs.length,2)
+  assert.ok(proofs.every(r=>!r.text.includes('forged')&&!/[a-f0-9]{8}-[a-f0-9]{4}-4/.test(r.text)))
+  console.log('PASS only the checked page proposal reaches native review, rejection and replay never publish')
   assert.equal(await ui(readButton('left')+'.dataset.events'),'1')
   await rpc('plugins.refresh')
   await read('right','south-2',2)

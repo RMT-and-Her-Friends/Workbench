@@ -190,6 +190,7 @@ pub(crate) fn serve(
         !recovery_shell,
     );
     hub.recovery_reviews = runtime.recovery_reviews;
+    hub.prepared_reviews = runtime.prepared_reviews;
     #[cfg(windows)]
     let mut windows = Vec::new();
     #[cfg(windows)]

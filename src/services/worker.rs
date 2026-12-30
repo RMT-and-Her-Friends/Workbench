@@ -25,10 +25,7 @@ impl Page {
     // A page may correlate a preview with its follow-up on this receiving
     // channel only. This opaque value never authorizes a call by itself.
     fn scope(&self, provider: &Activation, channel: &str) -> String {
-        crate::plugins::digest(
-            &serde_json::to_vec(&(self.caller.id(), &self.epoch, provider.id(), channel))
-                .expect("serializable activation scope"),
-        )
+        prepared::scope(&self.caller, &self.epoch, provider, channel)
     }
 }
 pub(super) enum Destination {
@@ -263,6 +260,7 @@ impl Phase {
 }
 
 struct Connection {
+    prepared: PreparedReviews,
     client: Option<clients::Port>,
     monitor: Arc<health::Monitor>,
     provider: Provider,
@@ -703,7 +701,24 @@ impl Connection {
             };
             self.monitor.responded();
             flight.settle(&self.monitor, &msg);
-            if review && !handover && matches!(flight.dest, Destination::Page(_)) {
+            if review
+                && !handover
+                && let Destination::Page(page) = &flight.dest
+                && let Some(ops) = p.contract["operations"].as_object()
+                && let Some((method, _)) = ops.iter().find(|(_, rule)| {
+                    rule["approval"]["kind"] == "prepared"
+                        && rule["approval"]["from"] == page.operation
+                })
+            {
+                self.prepared.remember(
+                    page.scope(&p.activation, &p.id),
+                    &self.monitor.instance,
+                    method,
+                    &msg["value"]["review"],
+                );
+            } else if review && !handover && matches!(flight.dest, Destination::Page(_)) {
+                // Legacy optional action previews have a different scope.
+                // Never duplicate a page-bound proposal into that cache.
                 self.output.review(p, &msg["value"]);
             }
             flight.dest.complete(&self.output, msg);

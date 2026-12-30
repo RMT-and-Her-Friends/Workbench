@@ -1,6 +1,8 @@
 //! Versioned stdio services. Plugin identity is assigned at discovery. No
 //! capability from a previous connection is reused after a restart.
 mod admission;
+mod prepared;
+pub(crate) use prepared::Reviews as PreparedReviews;
 mod broker;
 mod control;
 pub(crate) mod delegation;
@@ -317,6 +319,7 @@ pub struct Hub {
     drains: HashMap<String, drain::Wait>,
     recoveries: HashMap<Slot, recovery::Case>,
     pub(crate) recovery_reviews: RecoveryReviews,
+    pub(crate) prepared_reviews: PreparedReviews,
     check: Option<Check>,
     owners: Vec<OwnerCheck>,
     inspections: Vec<discovery::Inspection>,
@@ -348,6 +351,7 @@ impl Hub {
             drains: HashMap::new(),
             recoveries: HashMap::new(),
             recovery_reviews: RecoveryReviews::default(),
+            prepared_reviews: PreparedReviews::default(),
             check: None,
             owners: Vec::new(),
             inspections: Vec::new(),
@@ -838,6 +842,21 @@ impl Hub {
                 .map_err(|reason| format!("{name}.{action} 参数不符合契约，{reason}。"))?;
         }
         let until = deadline(req, spec)?;
+        if spec["approval"]["kind"] == "prepared" {
+            let scope = admission.binding.page_scope(&req.epoch);
+            let Some(worker) = self.workers.get(&slot).filter(|w| w.online()) else {
+                return Err("原预览服务连接已关闭。".into());
+            };
+            if !admission
+                .prepared
+                .as_ref()
+                .is_some_and(|proof| proof.matches(worker.instance(), &scope, action, params))
+            {
+                return Err("本次操作未取得有效的原服务确认。".into());
+            }
+        } else if admission.prepared.is_some() {
+            return Err("预览目标已变化。".into());
+        }
         if spec.get("delegation").is_some() != admission.reviewed.is_some() {
             return Err("没有与当前请求匹配的委托确认。".into());
         }
@@ -867,6 +886,7 @@ impl Hub {
             return Ok(());
         }
         let Admission {
+            prepared,
             cancel,
             reviewed,
             skills,
@@ -906,7 +926,7 @@ impl Hub {
             caller: binding.caller,
             initialize,
         };
-        let worker = if page.continuation.is_some() {
+        let worker = if page.continuation.is_some() || prepared.is_some() {
             self.workers
                 .get_mut(&slot)
                 .ok_or("原任务所在的服务连接已关闭。")?

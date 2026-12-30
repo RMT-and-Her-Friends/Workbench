@@ -315,6 +315,12 @@ function reviewDecision(run,{kind,text}){
   }
   if(reviewPipe&&process.env.RMT_TEST_SUITE==='service-bindings'&&typeof text==='string'){
     text=text.replaceAll('\r\n','\n')
+    if(kind==='prepared'){
+      run.reviews.push({kind,text})
+      const deny=run.denyReview===kind
+      if(deny)delete run.denyReview
+      return !deny&&/^确认本次操作？\n请求插件　meter-left\n服务　meter\.publish\n服务插件　meter-north\n内容指纹　[a-f0-9]{64}\n发布所选读数\n测点 north\n读数 15\n\n如果没有主动核对本次请求，请选择取消。$/.test(text)
+    }
     if(kind==='handover'&&text.includes('原工作区　meter-client-measure　')&&text.includes('接管工作区　meter-assistant　')&&
       text.includes('服务插件　meter-pair　')&&text.includes('服务　measure v1\n')&&text.includes('任务组　sample\n')){
       run.reviews.push({kind,text})

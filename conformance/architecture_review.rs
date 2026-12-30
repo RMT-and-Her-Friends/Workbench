@@ -17,7 +17,7 @@ fn accepted(id: u64, line: &str) -> bool {
 
 pub(super) fn review(
     id: u64,
-    kind: &'static str,
+    kind: super::Kind,
     text: String,
     reply: impl FnOnce(bool) + Send + 'static,
 ) -> Option<crate::prompt::Dismiss> {
