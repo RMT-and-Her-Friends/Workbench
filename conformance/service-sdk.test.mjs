@@ -563,6 +563,21 @@ test('shared transport keeps registration, failure, cancellation and shutdown lo
   await close()
 })
 
+function serviceExample(source){
+  const doc=source.replace(/\r\n?/g,'\n')
+  const heading='## 同包提供多项服务\n'
+  const begin=doc.indexOf(heading)
+  assert.notEqual(begin,-1,'服务插件 SDK 缺少同包提供多项服务章节')
+  const section=doc.slice(begin+heading.length).split('\n## ')[0]
+  function extract(language){
+    const fence='```'
+    const body=section.split(fence+language+'\n')[1]
+    assert.ok(body?.includes('\n'+fence),'示例缺少完整的 '+language+' 代码块')
+    return body.split('\n'+fence)[0]
+  }
+  return {raw:extract('json'),code:extract('js').replace('./service.mjs',sdk)}
+}
+
 test('the documented two-service manifest can grant both channels or just one',{timeout:8000},async t=>{
   const {mkdtemp,readFile,writeFile,rm}=await import('node:fs/promises')
   const {tmpdir}=await import('node:os')
@@ -570,9 +585,10 @@ test('the documented two-service manifest can grant both channels or just one',{
   const dir=await mkdtemp(join(tmpdir(),'workbench-sdk-example-'))
   t.after(()=>rm(dir,{recursive:true,force:true,maxRetries:5}))
   const doc=await readFile(new URL('../docs/服务插件SDK.md',import.meta.url),'utf8')
-  const example=doc.split('## 同包提供多项服务\n')[1].split('\n## ')[0]
-  const raw=example.split('```json\n')[1].split('```')[0]
-  const code=example.split('```js\n')[1].split('```')[0].replace('./service.mjs',sdk)
+  const {raw,code}=serviceExample(doc)
+  for(const newline of ['\n','\r\n']){
+    assert.deepEqual(serviceExample(doc.replace(/\r?\n/g,newline)),{raw,code})
+  }
   await writeFile(join(dir,'plugin.json'),raw)
   const plugin=JSON.parse(raw).extensions['local.rmt.workbench']
   assert.deepEqual(plugin.requires.capabilities,['services.bindings.v1','services.channels.v1'])
