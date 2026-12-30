@@ -39,6 +39,7 @@ impl Manager {
             .map(|id| self.runs.tasks.instances.acquire(id))
             .transpose()?;
         let armed = !picker && self.triggers.arm(true);
+        let stop_keys = self.triggers.status()["stopKeys"].clone();
         let mut entries = registry.macro_entries();
         let mut permit = access::Permit::default();
         if picker {
@@ -85,6 +86,7 @@ impl Manager {
                 .program(root, params["revision"].as_str().ok_or(CONFLICT)?)?;
             let macro_id = key(&params["macroId"])?;
             self.check_run(root, macro_id, params, &mut entries, &mut permit)?;
+            permit.check_stop_key(armed)?;
             let mut engine = self
                 .triggers
                 .prepare(params, macro_id, &library, |args, limit| {
@@ -162,7 +164,10 @@ impl Manager {
                 }
                 let start = std::time::Instant::now();
                 if !picker && cfg!(windows) {
-                    emit("macro.hotkey", json!({"id":job,"enabled":armed}));
+                    emit(
+                        "macro.hotkey",
+                        json!({"id":job,"enabled":armed,"stopKeys":stop_keys}),
+                    );
                 }
                 let (mut result, review) = execute(
                     engine,

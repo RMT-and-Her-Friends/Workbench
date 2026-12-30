@@ -426,3 +426,29 @@ fn a_copied_or_unbound_macro_ledger_keeps_prohibitions_but_not_authority() {
         assert_eq!(fs::read(backup(root, &bytes)).unwrap(), bytes);
     }
 }
+
+#[test]
+fn automatic_input_requires_a_stop_key_even_inside_a_child() {
+    let Temp(ref root) = Temp::new();
+    let lib = program();
+    let mut ledger = Ledger::for_provider("a".repeat(64), "e".repeat(64));
+    ledger
+        .reconcile(root, &lib, "macro.open", &Value::Null, None)
+        .unwrap();
+    let calls = Arc::new(Mutex::new(vec![]));
+    let mut tool = external(calls.clone());
+    tool.spec["group"] = json!("input");
+    let plan = ledger
+        .plan(&lib, "parent", &[tool], Some(&lib["items"][0]["triggers"]))
+        .unwrap();
+    let mut permit = Permit {
+        automatic: true,
+        input: plan.input,
+        ..Default::default()
+    };
+    assert!(permit.check_stop_key(false).is_err());
+    assert!(permit.check_stop_key(true).is_ok());
+    permit.automatic = false;
+    assert!(permit.check_stop_key(false).is_ok());
+    assert!(calls.lock().unwrap().is_empty());
+}

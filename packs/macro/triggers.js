@@ -395,6 +395,7 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
         return '按键时间需在 50 至 10000 毫秒之间。'
       const parts = t.key.split('+')
       if (!keys.includes(parts.at(-1))) return '请选择主键。'
+      if(t.enabled&&t.key===library.settings?.backupStop)return '此键已用于备用急停，请在宏设置中核对。'
       if (t.key === 'Ctrl+Alt+End') return 'Ctrl+Alt+End 用于紧急停止，请换一个组合。'
 
     }
@@ -494,4 +495,68 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
   document.body.append(dialog)
   dialog.showModal()
   return dialog
+}
+
+
+export function triggerSettings({library,monitoring,path,dialog,describeTrigger,edit,save}){
+  const settings={...library.settings}
+  const limits=new Map()
+  const error=h('p','mt-error')
+  error.role='alert'
+  const body=h('div','mt-settings')
+  const current=monitoring.stopKeys?.join('、')||'暂无（运行或启用触发后注册）'
+  body.append(h('strong','','全局急停 · Ctrl+Alt+End'),h('p','','当前已注册 '+current),
+    h('p','','急停会停止运行和录制，暂停自动触发。重新打开后仍需手动恢复。'))
+  const parts=settings.backupStop?.split('+')??[]
+  const mods=modifiers.map(name=>input('backup-'+name.toLowerCase(),'checkbox',parts.includes(name),changed))
+  const main=select('backup','备用急停键',[['','不设置'],...keys.map(k=>[k,k])],parts.at(-1)??'',changed)
+  body.append(h('div','mt-line','备用键',...mods.map((m,i)=>h('label','',m,modifiers[i])),main))
+  const controls=[]
+  const rows=[]
+  const parents=new Map(library.items.map(m=>[m.id,m]))
+  function changed(){
+    for(const {open} of rows)open.disabled=true
+    for(const {item,label} of rows){
+      let cur=item
+      while(cur&&(limits.has(cur)?limits.get(cur):cur.maxInstances)===undefined)cur=parents.get(cur.parent)
+      const n=cur?(limits.has(cur)?limits.get(cur):cur.maxInstances):settings.maxInstances??1
+      label.textContent='并发 '+n+' · '+(cur?cur.name:'宏默认')
+    }
+  }
+  function field(item){
+    const el=input('max-instances','number',(item??settings).maxInstances??'',n=>{
+      const value=el.value===''?undefined:n
+      if(item)limits.set(item,value)
+      else settings.maxInstances=value
+      changed()
+    })
+    el.min=1
+    el.max=32
+    el.placeholder=item?'继承':'1'
+    el.ariaLabel=(item?.name??'默认')+'并发上限'
+    controls.push(el)
+    return el
+  }
+  body.append(h('label','mt-line','同宏默认并发上限',field(null)),h('p','','范围 1～32。留空跟随上级。修改设置后请先保存，再编辑触发器。'))
+  for(const m of library.items){
+    const label=h('small')
+    const open=button('manage-rules','编辑触发器',()=>{d.close();edit(m)})
+    open.hidden=m.kind!=='macro'
+    rows.push({item:m,label,open})
+    const row=h('section','mt-card',h('strong','',path(m).join(' / ')),h('div','mt-line',field(m),label,open))
+    for(const t of m.triggers??[])row.append(h('p','',describeTrigger(t)+' · '+(!t.enabled?'已停用':monitoring.errors[t.id]??(monitoring.paused?'已暂停':'已启用'))))
+    body.append(row)
+  }
+  changed()
+  for(const {open} of rows)open.disabled=false
+  const submit=button('save-settings','保存设置',async()=>{
+    if(controls.some(el=>!el.validity.valid)){error.textContent='并发上限应为 1 至 32 的整数。';return}
+    if(main.value)settings.backupStop=[...modifiers.filter((_,i)=>mods[i].checked),main.value].join('+')
+    else delete settings.backupStop
+    d.inert=true
+    try{await save(library,settings,limits);d.close()}
+    catch(e){error.textContent=detail(e)}
+    finally{d.inert=false}
+  })
+  const d=dialog('宏设置与触发管理',body,error,h('footer','',button('cancel-settings','取消',()=>d.close()),submit))
 }

@@ -12,6 +12,7 @@ pub(super) struct Plan {
     pub summary: BTreeSet<String>,
     pub owners: BTreeSet<String>,
     pub needs_review: bool,
+    pub input: bool,
     pub interactive: BTreeSet<String>,
     pub tools: BTreeMap<String, bool>,
     pub monitors: BTreeSet<String>,
@@ -117,6 +118,7 @@ impl Builder<'_> {
         let p = &mut self.plan;
         let id = identity(spec);
         let group = spec["group"].as_str().unwrap_or("");
+        p.input |= group == "input" && spec["readOnly"] != true;
         let args = &node["args"];
         let sensitive = match group {
             "basic" | "data" | "input" | "vision" | "ocr" | "uia" | "interaction" => false,

@@ -168,8 +168,16 @@ fn enabled(ts: &Value) -> bool {
 pub(super) struct Permit {
     owners: Arc<BTreeSet<String>>,
     automatic: bool,
+    input: bool,
 }
 impl Permit {
+    pub(super) fn check_stop_key(&self, armed: bool) -> Result<(), String> {
+        if self.automatic && self.input && !armed {
+            return Err("没有可用的急停键，已暂缓自动输入。".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn matches(&self, id: &str, auto: bool) -> bool {
         (!auto || self.automatic) && self.owners.contains(id)
     }
@@ -390,6 +398,7 @@ impl Manager {
         *permit = Permit {
             owners: Arc::new(p.owners),
             automatic: auto,
+            input: p.input,
         };
         Ok(())
     }
@@ -401,6 +410,7 @@ impl Manager {
         let mut grants = HashMap::new();
         if let Some(lib) = self.book.current() {
             self.runs.tasks.instances.configure(lib);
+            self.triggers.update_backup(lib, self.runs.running());
             for (id, m) in macros(lib).filter(|(_, m)| enabled(&m["triggers"])) {
                 let result = if self.access.valid {
                     self.access

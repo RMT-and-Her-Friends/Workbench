@@ -779,6 +779,7 @@
                         "properties": {
                           "paused": {"type":"boolean"},
                           "emergency": {"type":"boolean"},
+                          "pauseWriteFailed": {"type":"boolean"},
                           "stopKeys": {"type":"array","items":{"type":"string"}},
                           "errors": {"type":"object"},
                           "pending": {"type":"array","items":{"type":"string"}},
@@ -991,6 +992,7 @@
                             "properties": {
                               "paused": {"type":"boolean"},
                               "emergency": {"type":"boolean"},
+                              "pauseWriteFailed": {"type":"boolean"},
                               "stopKeys": {"type":"array","items":{"type":"string"}},
                               "errors": {"type":"object"},
                               "pending": {"type":"array","items":{"type":"string"}},
@@ -1230,6 +1232,7 @@
                     "properties": {
                       "paused": {"type":"boolean"},
                       "emergency": {"type":"boolean"},
+                      "pauseWriteFailed": {"type":"boolean"},
                       "stopKeys": {"type":"array","items":{"type":"string"}},
                       "errors": {"type":"object"},
                       "pending": {"type":"array","items":{"type":"string"}},
@@ -1270,6 +1273,7 @@
                     "properties": {
                       "paused": {"type":"boolean"},
                       "emergency": {"type":"boolean"},
+                      "pauseWriteFailed": {"type":"boolean"},
                       "stopKeys": {"type":"array","items":{"type":"string"}},
                       "errors": {"type":"object"},
                       "pending": {"type":"array","items":{"type":"string"}},
@@ -1506,6 +1510,7 @@
                 "properties": {
                   "paused": {"type":"boolean"},
                   "emergency": {"type":"boolean"},
+                  "pauseWriteFailed": {"type":"boolean"},
                   "stopKeys": {"type":"array","items":{"type":"string"}},
                   "errors": {"type":"object"},
                   "pending": {"type":"array","items":{"type":"string"}},
@@ -1671,6 +1676,7 @@
                         "properties": {
                           "paused": {"type":"boolean"},
                           "emergency": {"type":"boolean"},
+                          "pauseWriteFailed": {"type":"boolean"},
                           "stopKeys": {"type":"array","items":{"type":"string"}},
                           "errors": {"type":"object"},
                           "pending": {"type":"array","items":{"type":"string"}},
@@ -1745,6 +1751,7 @@
                     "properties": {
                       "paused": {"type":"boolean"},
                       "emergency": {"type":"boolean"},
+                      "pauseWriteFailed": {"type":"boolean"},
                       "stopKeys": {"type":"array","items":{"type":"string"}},
                       "errors": {"type":"object"},
                       "pending": {"type":"array","items":{"type":"string"}},
@@ -1882,6 +1889,7 @@
                     "properties": {
                       "paused": {"type":"boolean"},
                       "emergency": {"type":"boolean"},
+                      "pauseWriteFailed": {"type":"boolean"},
                       "stopKeys": {"type":"array","items":{"type":"string"}},
                       "errors": {"type":"object"},
                       "pending": {"type":"array","items":{"type":"string"}},
@@ -1924,6 +1932,7 @@
                         "properties": {
                           "paused": {"type":"boolean"},
                           "emergency": {"type":"boolean"},
+                          "pauseWriteFailed": {"type":"boolean"},
                           "stopKeys": {"type":"array","items":{"type":"string"}},
                           "errors": {"type":"object"},
                           "pending": {"type":"array","items":{"type":"string"}},
@@ -1991,6 +2000,7 @@
                         "properties": {
                           "paused": {"type":"boolean"},
                           "emergency": {"type":"boolean"},
+                          "pauseWriteFailed": {"type":"boolean"},
                           "stopKeys": {"type":"array","items":{"type":"string"}},
                           "errors": {"type":"object"},
                           "pending": {"type":"array","items":{"type":"string"}},
@@ -2276,6 +2286,7 @@
               "properties": {
                 "paused": {"type":"boolean"},
                 "emergency": {"type":"boolean"},
+                "pauseWriteFailed": {"type":"boolean"},
                 "stopKeys": {"type":"array","items":{"type":"string"}},
                 "errors": {"type":"object"},
                 "pending": {"type":"array","items":{"type":"string"}},
@@ -2296,7 +2307,7 @@
               "properties": {"variables":{"type":"object"},"truncated":{"type":"boolean"},"versions":{"type":"object"},"version":{"type":"integer"}},
               "required": ["variables","truncated","versions","version"]
             },
-            "hotkey": {"type":"object","properties":{"id":{"type":"string"},"enabled":{"type":"boolean"}},"required":["id","enabled"]},
+            "hotkey": {"type":"object","properties":{"id":{"type":"string"},"enabled":{"type":"boolean"},"stopKeys":{"type":"array","items":{"type":"string"}}},"required":["id","enabled"]},
             "task": {
               "type": "object",
               "properties": {

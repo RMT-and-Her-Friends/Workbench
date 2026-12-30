@@ -22,7 +22,7 @@ import {migrationDialog} from './tool-policies.js'
 import {prepareRename} from './variable-rename.js'
 import {repairPanel} from './repair.js'
 import {controlOptions} from './fields.js'
-import {editTriggers} from './triggers.js'
+import {editTriggers,triggerSettings} from './triggers.js'
 import {calendarName} from './calendar.js'
 import {hotkeyName} from './hotkeys.js'
 import {runArgs,actionIssue,definitionIssue} from './action.js'
@@ -185,13 +185,14 @@ function triggerButtons(){
   const any=library?.items.some(item=>enabled(item).some(t=>!monitoring.expired?.includes(t.id)))
   role('macro-resume').hidden=!monitoring.paused
   role('macro-pause').hidden=!any||monitoring.paused
-  role('macro-pause').title=monitoring.emergency?'暂停全部触发器，已启动的宏继续运行。Ctrl+Alt+End 可紧急停止。':'暂停全部触发器。全局急停键不可用，请返回工作台停止。'
+  role('macro-pause').title=monitoring.emergency?'暂停全部触发器，已启动的宏继续运行。急停键 '+(monitoring.stopKeys??['Ctrl+Alt+End']).join('、'):'暂停全部触发器。全局急停键不可用，请返回工作台停止。'
 }
 function applyMonitoring(next,refreshTree=true){
   if(!next)return
   next={errors:{},pending:[],...next}
   const prev=monitoring
   monitoring=next
+  if(next.pauseWriteFailed&&!prev.pauseWriteFailed)notify('暂停状态读写失败，当前保持暂停。请检查存储并重新确认。')
   triggerButtons()
   if(refreshTree&&JSON.stringify(prev)!==JSON.stringify(next))libraryTree()
   if(!find('#macro-record[open]')){
@@ -606,7 +607,7 @@ function actions(){
     b.disabled=busy||!features.debug
   }
   find('.mc-title').inert=busy
-  for(const name of ['macro-new','macro-folder','macro-import','macro-launcher','home-macro-new'])role(name).disabled=!library
+  for(const name of ['macro-new','macro-settings','macro-folder','macro-import','macro-launcher','home-macro-new'])role(name).disabled=!library
   role('home-launcher').hidden=!library?.items.some(item=>item.kind==='macro')
   role('home-example').hidden=!role('home-launcher').hidden
   role('home-example').disabled=!library||!catalogReady
@@ -1648,6 +1649,26 @@ export function initMacros(config){
   role('macro-stop-all').onclick=stopAll
   role('macro-pause').onclick=()=>setPaused(true)
   role('macro-resume').onclick=()=>setPaused(false)
+  role('macro-settings').onclick=()=>triggerSettings({
+    library,monitoring,describeTrigger,path,dialog,
+    edit:item=>{
+      select(item,true)
+      role('macro-triggers').click()
+    },
+    save:async (source,settings,limits)=>exclusively(async()=>{
+      if(library!==source)throw new Error('宏库已变化，请重新打开设置。')
+      const items=source.items.map(item=>limits.has(item)?{...item,maxInstances:limits.get(item)}:item)
+      await stage('macro.put',{library:{...source,settings,items}},()=>{
+        source.settings=settings
+        for(const [item,n] of limits){
+          if(n===undefined)delete item.maxInstances
+          else item.maxInstances=n
+        }
+        libraryTree()
+        triggerButtons()
+      })
+    })
+  })
   role('macro-triggers').onclick=()=>{
     if(running()||active?.kind!=='macro')return
     const item=active
@@ -1761,7 +1782,8 @@ export function initMacros(config){
   })
   runtimeEvents.addEventListener('macro.hotkey',({detail})=>{
     const job=runs.editor(detail.id)
-    if(job)job.shortcut=detail.enabled?'Esc 停止当前 · Ctrl + Alt + End 全部急停':'全局快捷键不可用 · 返回工作台按 Esc'
+    if(job&&!detail.enabled)notify('全局急停键不可用，请通过运行面板的停止按钮结束本次运行。')
+    if(job)job.shortcut=detail.enabled?'Esc 停止当前 · 全部急停 '+(detail.stopKeys??['Ctrl+Alt+End']).join('、'):'全局快捷键不可用 · 返回工作台按 Esc'
   })
   runtimeEvents.addEventListener('macro.task',({detail})=>startedTask(detail))
   runtimeEvents.addEventListener('macro.pauseState',({detail})=>pauseState(detail))

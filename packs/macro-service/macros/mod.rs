@@ -862,6 +862,7 @@ impl Manager {
                     // failure trigger a replay of an import or a restore.
                     data["accessWarning"] = json!(error);
                 }
+                self.triggers.load_pause(root, self.runs.running());
                 self.schedule(&entries, triggers::bindings(lib)?);
                 if first {
                     self.triggers.startup_revision = data["revision"].as_str().map(str::to_owned);
@@ -884,7 +885,16 @@ impl Manager {
                     self.interrupted(&emit);
                     return Ok(self.triggers.status());
                 }
-                self.triggers.pause(paused, self.runs.running());
+                if paused {
+                    self.triggers.pause(true, self.runs.running());
+                }
+                library::directory(root.join("macros"))?;
+                self.triggers.load_pause(root, self.runs.running());
+                if let Err(error) = self.triggers.set_user_pause(paused, self.runs.running()) {
+                    emit("macro.triggers", self.triggers.status());
+                    return Err(error);
+                }
+                self.interrupted(&emit);
                 crate::journal::record(
                     "macro",
                     "info",

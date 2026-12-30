@@ -2,6 +2,7 @@
 //! scheduling owns its hotkeys; the emergency listener runs independently.
 mod calendar;
 mod period;
+mod preferences;
 mod shortcuts;
 use super::{
     Runs, Stops,
@@ -86,6 +87,7 @@ fn empty_calendar(b: &Binding) -> bool {
 }
 
 pub(super) fn bindings(lib: &Value) -> Result<Vec<Binding>, String> {
+    let backup = preferences::backup(lib)?;
     let mut result = vec![];
     let mut ids = HashSet::new();
     for item in lib["items"].as_array().ok_or(INVALID)? {
@@ -119,6 +121,9 @@ pub(super) fn bindings(lib: &Value) -> Result<Vec<Binding>, String> {
                 }
                 Some("hotkey") => {
                     let shortcut = Shortcut::parse(t)?;
+                    if enabled && backup == Some(shortcut.name.as_str()) {
+                        return Err("此快捷键已设为备用急停键。".into());
+                    }
                     if enabled && shortcut.name.eq_ignore_ascii_case(STOP) {
                         return Err(format!("快捷键 {STOP} 保留给紧急停止。"));
                     }
@@ -369,8 +374,8 @@ pub(super) struct Scheduler {
     calendar_tick: Option<Instant>,
     samples: Vec<Sample>,
     emergency: bool,
-    // A user pause (including emergency stop) belongs to the workbench
-    // session. Recording temporarily suspends triggers for its own lifetime.
+    pause_file: Option<std::path::PathBuf>,
+    pause_error: bool,
     user_paused: bool,
     recording: bool,
     reservation: Option<Arc<AtomicBool>>,
@@ -387,10 +392,14 @@ impl Drop for Scheduler {
 impl Scheduler {
     pub(super) fn reload(&mut self) {
         let user_paused = self.user_paused;
+        let pause_file = self.pause_file.take();
+        let pause_error = self.pause_error;
         let stops = self.stops.clone();
         *self = Self::default();
         self.stops = stops;
         self.user_paused = user_paused;
+        self.pause_file = pause_file;
+        self.pause_error = pause_error;
     }
 
     fn paused(&self) -> bool {
@@ -445,7 +454,10 @@ impl Scheduler {
     }
     pub fn arm(&mut self, running: bool) -> bool {
         let needed = self.active() || running || self.recording;
-        if !needed || !self.emergency {
+        if !needed
+            || !self.emergency
+            || (self.backup_stop.is_some() && self.listener.keys().len() < 2)
+        {
             self.emergency = self.listener.set(needed, self.backup_stop.as_deref());
         }
         self.emergency
@@ -607,7 +619,7 @@ impl Scheduler {
                 pending.push(&w.binding.id);
             }
         }
-        json!({"paused":self.paused(),"emergency":self.emergency,"stopKeys":self.listener.keys(),"errors":errors,"pending":pending,"expired":expired,"next":next})
+        json!({"paused":self.paused(),"emergency":self.emergency,"stopKeys":self.listener.keys(),"pauseWriteFailed":self.pause_error,"errors":errors,"pending":pending,"expired":expired,"next":next})
     }
 
     fn accept(&mut self, id: &str, owner: &str) -> Option<Offer> {
@@ -939,8 +951,8 @@ impl Scheduler {
         if emergency {
             crate::journal::record("macro", "warn", "", "已紧急停止全部宏", Value::Null);
         }
-        if emergency && !self.watches.is_empty() {
-            self.pause(true, runs.running());
+        if emergency {
+            let _ = self.set_user_pause(true, runs.running());
             emit("macro.triggers", self.status());
         }
     }
