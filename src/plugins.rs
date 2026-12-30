@@ -12,7 +12,8 @@ pub(crate) mod service;
 pub(crate) mod service_storage;
 pub(crate) use activation::{Activation, AdmissionWindow, Pause};
 pub(crate) use directory::{Directory, Publication, Publisher};
-mod skill;
+pub(crate) mod skill;
+use skill::Skill;
 pub(crate) mod stdio;
 mod tool_metadata;
 pub(crate) mod workspace_data;
@@ -203,13 +204,6 @@ pub struct Plugin {
     selections: service::selection::Choices,
     warnings: Vec<String>,
 }
-#[derive(PartialEq)]
-pub struct Skill {
-    command: String,
-    info: skill::Skill,
-    path: PathBuf,
-    digest: String,
-}
 
 fn valid_extensions(value: &Value) -> bool {
     value
@@ -387,52 +381,6 @@ pub(crate) fn validate_runtime_entry(
     Ok(RuntimeEntry { channels, storage })
 }
 
-impl Skill {
-    fn discover(dir: &Path, plugin: &str, stamp: &mut Sha256) -> Result<Self, String> {
-        check_path(dir)?;
-        let folder = dir.file_name().and_then(|s| s.to_str()).ok_or(UNSAFE)?;
-        let path = dir.join("SKILL.md");
-        let raw = read(&path)?;
-        let digest = digest(&raw);
-        stamp.update(digest.as_bytes());
-        let (info, _) = skill::parse(
-            folder,
-            std::str::from_utf8(&raw).map_err(|_| "SKILL.md 需要 UTF-8 编码。")?,
-        )?;
-        let command = format!("/{plugin}:{}", info.name);
-        Ok(Self {
-            command,
-            info,
-            path,
-            digest,
-        })
-    }
-    pub fn instructions(&self) -> Result<String, String> {
-        let raw = read(&self.path)?;
-        if digest(&raw) != self.digest {
-            return Err(STALE.into());
-        }
-        skill::parse(
-            &self.info.name,
-            std::str::from_utf8(&raw).map_err(|_| STALE)?,
-        )
-        .map(|(_, body)| body)
-    }
-    pub fn tool(&self) -> Option<Value> {
-        self.info.automatic.then(|| {
-            let name = format!("skill__{}", &digest(self.command.as_bytes())[..24]);
-            json!({"name":name,"title":self.command,"group":"skill",
-                "description":format!("加载技能 {}。{}",self.command,self.info.description),
-                "parameters":{"type":"object","properties":{},"additionalProperties":false},
-                "confirm":"none","approval":false})
-        })
-    }
-    fn view(&self) -> Value {
-        json!({"command":self.command,"description":self.info.description,
-            "manual":self.info.manual,"automatic":self.info.automatic})
-    }
-}
-
 // Only text from the trusted manifest can be shown as a plugin's diagnosis.
 // An error response can select a key, never provide text or substitutions.
 fn error_hints(settings: &Value, warnings: &mut Vec<String>) -> BTreeMap<String, String> {
@@ -463,6 +411,9 @@ fn error_hints(settings: &Value, warnings: &mut Vec<String>) -> BTreeMap<String,
 }
 
 impl Plugin {
+    pub(crate) fn source_id(&self) -> &str {
+        self.owner.key()
+    }
     pub(crate) fn runtime_node(&self) -> Option<PathBuf> {
         self.assessment
             .node
@@ -769,7 +720,7 @@ impl Plugin {
             "description":self.description,"path":self.root,"enabled":self.enabled,"bundled":self.bundled,
             "stamp":self.stamp,"warnings":warnings,"pendingReview":self.pending_review,
             "servers":self.launches.iter().map(|(id,_)|id).collect::<Vec<_>>(),
-            "skills":self.skills.iter().map(|s|s.view()).collect::<Vec<_>>()})
+            "skillCount":self.skills.len()})
     }
 }
 
@@ -968,38 +919,12 @@ impl Catalog {
         })
     }
 
-    // Chat entries keep weak references. Preserve their identity across a
-    // no-op scan only while the same trusted package remains enabled.
-    pub(crate) fn reuse_skills(&mut self, previous: &Self) {
-        for plugin in self
-            .plugins
-            .iter_mut()
-            .filter(|p| p.enabled && !p.skills.is_empty())
-        {
-            if let Some(old) = previous.plugins.iter().find(|p| {
-                p.enabled
-                    && p.name == plugin.name
-                    && p.bundled == plugin.bundled
-                    && p.stamp == plugin.stamp
-                    && p.skills == plugin.skills
-            }) {
-                plugin.skills.clone_from(&old.skills);
-            }
-        }
-    }
-
+    #[cfg(test)]
     pub fn skills(&self) -> impl Iterator<Item = &Arc<Skill>> {
         self.plugins
             .iter()
             .filter(|p| p.enabled)
             .flat_map(|p| p.skills.iter())
-    }
-
-    pub fn skill(&self, command: &str) -> Result<String, String> {
-        self.skills()
-            .find(|s| s.command == command && s.info.manual)
-            .ok_or("该技能未启用或不允许手动调用。")?
-            .instructions()
     }
 }
 
@@ -1258,7 +1183,7 @@ mod tests {
         };
         let active = load(change()).unwrap();
         let skill = active.skills().next().unwrap();
-        assert!(!skill.tool().unwrap().to_string().contains("private body"));
+        assert!(!skill.view().to_string().contains("private body"));
         assert_eq!(skill.instructions().unwrap(), "private body");
         assert_eq!(load(None).unwrap().skills().count(), 1);
         fs::write(file, format!("{text} changed")).unwrap();

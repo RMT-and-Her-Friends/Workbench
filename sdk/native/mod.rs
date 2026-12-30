@@ -16,6 +16,7 @@ pub use cancellation::listen_cancellable;
 pub mod host;
 pub mod mcp;
 pub mod shortcuts;
+pub mod skills;
 pub mod tasks;
 pub use rmt_protocol::trace;
 pub mod domain {

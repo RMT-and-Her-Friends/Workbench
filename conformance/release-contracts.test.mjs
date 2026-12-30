@@ -251,6 +251,23 @@ test('alternative shapes match Rust and apply directional compatibility to input
   }
 })
 
+test('skills remain optional for plain calls, but narrowing a mode or changing its tool scope breaks selection',()=>{
+  const describe=(modes,scope='interactive',selection='names')=>{
+    const skills={toolSet:'available',selection,modes}
+    const contract={contractId:'demo/1',toolSets:{available:scope},operations:{read:modes?{skills}:{}}}
+    return publicContract({runtimeService:{provides:{guide:1},contract}})
+  }
+  const plain=describe(null),one=describe(['manual']),both=describe(['manual','automatic'])
+  assert.notEqual(one.registrationDigest,plain.registrationDigest)
+  assert.equal(difference(plain,one).level,'minor')
+  assert.equal(difference(one,both).level,'minor')
+  assert.equal(difference(both,one).level,'major')
+  assert.equal(difference(one,plain).level,'major')
+  assert.equal(difference(one,describe(['manual'],'automation')).level,'major')
+  assert.equal(difference(one,describe(['manual'],'interactive','other')).level,'major')
+  assert.equal(difference(both,describe(['automatic','manual'])).level,'patch')
+})
+
 test('one-shot delegation changes the registration and the binding required by old callers',()=>{
   const docs=JSON.parse(read('conformance/fixtures/delegation.json'))
   const runtime=docs.relay.runtimeService

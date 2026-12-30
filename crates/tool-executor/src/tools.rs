@@ -105,7 +105,6 @@ pub fn prepare(
     let mut input = String::new();
     let mut preview = String::new();
     match item["group"].as_str().ok_or(BAD)? {
-        "skill" if item["approval"] == false => input = item["title"].as_str().ok_or(BAD)?.into(),
         "external" => {
             input = format!(
                 "{} · {}",
@@ -400,9 +399,6 @@ pub fn prepare(
 }
 
 pub fn summary(name: &str, v: &Value) -> String {
-    if name.starts_with("skill__") {
-        return "已加载技能".into();
-    }
     if v["mode"] == "background" && v["backend"] == "window_message" && v["delivery"] == "posted" {
         return "后台消息已投递，未确认应用是否处理".into();
     }

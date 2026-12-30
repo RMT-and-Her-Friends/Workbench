@@ -261,6 +261,19 @@ const offeredPackages=new Set([
   ...packaged('services')
 ])
 function reviewDecision(run,{kind,text}){
+  if(reviewPipe&&process.env.RMT_TEST_SUITE==='plugins'&&typeof text==='string'){
+    if(kind==='enable'&&/\n插件　demo\n内容指纹　[a-f0-9]{64}\n/.test(text)){
+      run.reviews.push({kind,text})
+      return true
+    }
+    if(kind==='skills'){
+      const exact=/^仅为本次请求交付以下技能内容？\n发起插件　rmt-chat（[a-f0-9]{64}）\n接收服务　rmt-ai-service · ai\.generate（[a-f0-9]{64}）\n(?:手选使用|允许自动选择)　\/demo:summarize　内容版本 [a-f0-9]{64}\n来源　demo（[a-f0-9]{64}）\n仅本次交付正文及列明的资料。接收服务可读取这些内容，涉及联网时请核对接收方。工具执行仍须单独授权。$/.test(text)
+      run.reviews.push({kind,text})
+      const deny=run.denyReview===kind
+      if(deny)delete run.denyReview
+      return exact&&!deny
+    }
+  }
   if(kind==='erase'){
     if(!reviewPipe||process.env.RMT_TEST_SUITE!=='workspace-plugins')return false
     const exact=/^永久清除这一份插件私有资料？\n插件　plain-editor\n资料来源　已卸载\n资料归属　[a-f0-9]{64}\n当前安装指纹　未安装\n范围　1 个文件，共 [0-9]+ 字节\n操作　[a-f0-9]{64}\n/.test(text)

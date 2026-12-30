@@ -21,10 +21,10 @@ export function listen(target,topic,fn,opts){
   target.addEventListener(topic,fn,{...typeof opts==='boolean'?{capture:opts}:opts,signal:client.signal})
   if(target===runtimeEvents&&topic==='catalog'&&current)fn({detail:current})
 }
-export async function request(method,params){
+export async function request(method,params,options){
   if(['tools.catalog','tools.policy','plugins.refresh','tools.sessionPreview'].includes(method))
     return send('tools',method,params)
   const [id,op]=method.split('.')
   const version=manifest.requiresServices?.[id]??manifest.uses?.[id]
-  return client.services.call(id,version,op,params)
+  return client.services.call(id,version,op,params,options)
 }

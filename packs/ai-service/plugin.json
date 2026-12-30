@@ -1,19 +1,19 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "rmt-ai-service",
-  "version": "1.12.0",
+  "version": "1.13.0",
   "displayName": "AI 服务",
   "description": "模型连接、会话存储和 Agent 运行。",
   "extensions": {
     "local.rmt.workbench": {
       "requires": {
         "host": ">=1.2.0, <2.0.0",
-        "capabilities": ["tools.callerPolicy.v1","tools.operationEvidence.v1","mcp.metadata.v1","services.capabilities.v1","services.skills.v1","services.inputs.v1","services.storage.v1","services.approvals.v1","services.registration.v1","services.shapes.v2","tasks.admission.v1"]
+        "capabilities": ["tools.callerPolicy.v1","tools.operationEvidence.v1","mcp.metadata.v1","services.capabilities.v1","skills.access.v1","services.inputs.v1","services.storage.v1","services.approvals.v1","services.registration.v1","services.shapes.v2","tasks.admission.v1"]
       },
       "runtimeService": {
         "api": 1,
         "executable": "bin/rmt-ai-service.exe",
-        "permissions": ["data.private","window.session","journal.write","tools.catalog","tools.remember","service.inputs"],
+        "permissions": ["data.private","window.session","journal.write","tools.catalog","tools.remember","service.inputs","skills.read","skills.manual","skills.automatic"],
         "inputs": ["BASE_URL","MODEL","API_KEY"],
         "taskSource": "chat",
         "provides": {"ai":1},
@@ -57,6 +57,17 @@
                   "base": {"type":"string"},
                   "model": {"type":"string"},
                   "tools": {"type":"array","items":{"type":"string"}},
+                  "skills": {"type":"array","items":{
+                    "type":"object",
+                    "properties":{
+                      "id":{"type":"string"},
+                      "context":{"type":"string"},
+                      "revision":{"type":"string"},
+                      "mode":{"type":"string","enum":["manual","automatic"]},
+                      "resources":{"type":"array","items":{"type":"string"}}
+                    },
+                    "required":["id","context","revision","mode"]
+                  }},
                   "content": {"type":"string"},
                   "updated": {"type":"integer"},
                   "revision": {"anyOf":[{"type":"string"},{"type":"null"}]}
@@ -66,6 +77,7 @@
             },
             "generate": {
               "write": true,
+              "skills": {"modes":["manual","automatic"],"toolSet":"chat","selection":"tools"},
               "params": {
                 "type": "object",
                 "properties": {
@@ -76,6 +88,17 @@
                   "base": {"type":"string"},
                   "model": {"type":"string"},
                   "tools": {"type":"array","items":{"type":"string"}},
+                  "skills": {"type":"array","items":{
+                    "type":"object",
+                    "properties":{
+                      "id":{"type":"string"},
+                      "context":{"type":"string"},
+                      "revision":{"type":"string"},
+                      "mode":{"type":"string","enum":["manual","automatic"]},
+                      "resources":{"type":"array","items":{"type":"string"}}
+                    },
+                    "required":["id","context","revision","mode"]
+                  }},
                   "content": {"type":"string"},
                   "updated": {"type":"integer"},
                   "ticket": {"type":"string"},

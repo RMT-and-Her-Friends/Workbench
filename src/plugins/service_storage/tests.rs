@@ -66,7 +66,7 @@ fn cleared_owner_does_not_restore_old_records_or_purge_user_exports() {
     let offer = catalog
         .storage_request(
             "plugins.storage.erasePreview",
-            &serde_json::json!({"name":"example","owner":grant.key()}),
+            &serde_json::json!({"name":"example","owner":grant.owner.key()}),
         )
         .unwrap();
     let approval = Erasure::review(&catalog, &offer).unwrap();

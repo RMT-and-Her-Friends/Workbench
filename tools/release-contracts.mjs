@@ -33,6 +33,7 @@ function shape(value){
 }
 function operation(rule){
   const result=pick(rule,['approval','runAuthority','picker','timeout','receipt','cancel','effect','delegation','task'])
+  if(rule.skills)result.skills={...rule.skills,modes:set(rule.skills.modes)}
   if(rule.optional)result.optional=true
   for(const field of ['params','result'])if(rule[field])result[field]=shape(rule[field])
   if(rule.write)result.write=true

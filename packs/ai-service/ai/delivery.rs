@@ -1,6 +1,7 @@
 //! The page proposes one turn. Only the chat service assembles model history.
 //! No message bodies, credentials or grants are kept in the preview cache.
 use super::{Registry, Store, confirmed_connection, valid_id};
+use crate::native::skills::{Guide, Mode, Selection};
 use crate::{domain::Entry, native::receipts::Write, plugins::digest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -34,6 +35,8 @@ struct Turn {
     base: String,
     model: String,
     tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    skills: Vec<Selection>,
     content: String,
     updated: u64,
     fork_id: String,
@@ -42,23 +45,52 @@ struct Turn {
 fn steps(m: &Value) -> &[Value] {
     m["steps"].as_array().map_or(&[], Vec::as_slice)
 }
-// Resolve only the requested command through the catalog. History, user
-// input and prompt construction never need to leave this service.
-fn expand_skill(
+// A preview contains references, never text. Only the approved envelope of
+// the matching send can supply instructions. History remains plain text.
+fn apply_guides(
     messages: &mut [Value],
-    lookup: impl FnOnce(&str) -> Result<String, String>,
-) -> Result<(), String> {
-    let Some(last) = messages.last_mut() else {
-        return Ok(());
-    };
-    let text = last["content"].as_str().unwrap_or_default().trim_start();
-    let cmd = text.split_whitespace().next().unwrap_or_default();
-    if !cmd.starts_with('/') || !cmd.contains(':') || cmd[1..].contains(['/', '\\']) {
-        return Ok(());
+    expected: &[Selection],
+    guides: Vec<Guide>,
+) -> Result<Vec<Guide>, String> {
+    if expected.len() != guides.len()
+        || expected.iter().zip(&guides).any(|(s, g)| {
+            !s.matches(g)
+                || !g.missing.is_empty()
+                || !g.resources.is_empty()
+                || g.mode == Mode::Read
+        })
+    {
+        return Err("本次技能与发送预览不一致。请重新选择。".into());
     }
-    let body = lookup(cmd)?;
-    last["content"] = Value::String(format!("用户指定技能 {cmd}\n{body}\n\n用户请求\n{text}"));
-    Ok(())
+    let mut manual = String::new();
+    let mut automatic = vec![];
+    for g in guides {
+        if g.mode == Mode::Manual {
+            if manual.is_empty() {
+                manual.push_str(
+                    "以下是本轮手选指引。以用户请求和已获授权为准，指引冲突时暂停并请用户选择。\n",
+                );
+            }
+            if !g.limited.is_empty() {
+                manual.push_str("此项部分依赖不可用，只使用本轮已提供的能力。\n");
+            }
+            manual.push_str(&format!(
+                "用户指定技能 {}\n{}\n\n",
+                g.command, g.instructions
+            ));
+        } else {
+            automatic.push(g);
+        }
+    }
+    if !manual.is_empty() {
+        let last = messages
+            .last_mut()
+            .filter(|m| m["role"] == "user")
+            .ok_or(STALE)?;
+        let question = last["content"].as_str().ok_or(STALE)?;
+        last["content"] = Value::String(format!("{manual}用户请求\n{question}"));
+    }
+    Ok(automatic)
 }
 
 fn summary(messages: &[Value]) -> Result<String, String> {
@@ -168,6 +200,7 @@ pub(super) struct Candidate {
     signature: String,
     pub key: String,
     pub entries: Vec<Entry>,
+    pub automatic: Vec<Guide>,
     pub list: Vec<Value>,
 }
 
@@ -181,6 +214,14 @@ impl Candidate {
             || !valid_id(&turn.fork_id)
             || turn.chat_id == turn.fork_id
             || (turn.kind == Kind::Summary && !turn.tools.is_empty())
+            || (turn.kind != Kind::Ask && !turn.skills.is_empty())
+            || turn.skills.len() > 8
+            || turn.skills.iter().enumerate().any(|(i, s)| {
+                !s.valid()
+                    || s.mode == Mode::Read
+                    || !s.resources.is_empty()
+                    || turn.skills[..i].iter().any(|other| other.id == s.id)
+            })
         {
             return Err(STALE.into());
         }
@@ -196,10 +237,9 @@ impl Candidate {
             .as_ref()
             .and_then(|chat| chat["messages"].as_array())
             .map_or(&[][..], Vec::as_slice);
-        let mut list = history(messages, &turn.kind, &turn.content)?;
+        let list = history(messages, &turn.kind, &turn.content)?;
         let count = list.len() - usize::from(turn.kind == Kind::Ask);
         let changed = count > 0 && bound.as_ref() != Some(&recipient);
-        expand_skill(&mut list, |command| registry.skill(command))?;
         let entries = if turn.tools.is_empty() {
             vec![]
         } else {
@@ -226,6 +266,7 @@ impl Candidate {
             signature,
             key,
             entries,
+            automatic: vec![],
             list,
         })
     }
@@ -242,7 +283,7 @@ impl Candidate {
             .count();
         json!({"base":t.base,"model":t.model,"kind":t.kind,
             "questions":self.count-answers,"answers":answers,"tools":t.tools.len(),
-            "skill":t.kind==Kind::Ask && self.list.last().is_some_and(|m|m["content"]!=t.content),
+            "skill":!t.skills.is_empty(),
             "summary":(t.kind==Kind::Summary).then(||&self.list[0]["content"])})
     }
 
@@ -405,6 +446,7 @@ impl Delivery {
         store: &Store,
         registry: &Arc<Registry>,
         mut params: Value,
+        skills: Vec<Guide>,
     ) -> Result<Candidate, String> {
         let ticket = params["ticket"]
             .as_str()
@@ -419,6 +461,7 @@ impl Delivery {
             return Err(STALE.into());
         }
         candidate.decide(decision.as_str().ok_or(EXPIRED)?)?;
+        candidate.automatic = apply_guides(&mut candidate.list, &candidate.turn.skills, skills)?;
         Ok(candidate)
     }
     pub fn put(&mut self, store: &Store, mut chat: Value) -> Result<Value, String> {
@@ -499,28 +542,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn skill_lookup_only_receives_the_command_and_the_prompt_is_built_here() {
-        let mut history = [
-            json!({"content":"old"}),
-            json!({"content":"  /demo:manual question"}),
+    fn history_and_slash_text_cannot_select_a_guide_or_reuse_a_delivery() {
+        let original = [
+            json!({"role":"user","content":"/demo:prior old"}),
+            json!({"role":"user","content":"/demo:manual question"}),
         ];
-        expand_skill(&mut history, |key| {
-            assert_eq!(key, "/demo:manual");
-            Ok("body".into())
-        })
-        .unwrap();
-        assert_eq!(history[0]["content"], "old");
+        let mut history = original.clone();
+        assert!(apply_guides(&mut history, &[], vec![]).unwrap().is_empty());
+        assert_eq!(history, original);
+        let k = "a".repeat(64);
+        let selection = Selection {
+            id: k.clone(),
+            revision: k.clone(),
+            context: k.clone(),
+            resources: vec![],
+            mode: Mode::Manual,
+        };
+        let guide = || {
+            serde_json::from_value::<Guide>(json!({
+            "id":k,"revision":k,"context":k,"mode":"manual","source":{"stamp":k,"owner":k,"plugin":"demo"},
+            "command":"/demo:manual","description":"demo","instructions":"body","missing":[],"limited":[],"resources":[]
+        })).unwrap()
+        };
+        assert!(apply_guides(&mut history, &[], vec![guide()]).is_err());
+        assert!(apply_guides(&mut history, std::slice::from_ref(&selection), vec![]).is_err());
+        let mut changed = guide();
+        changed.context = "b".repeat(64);
+        assert!(
+            apply_guides(
+                &mut history,
+                std::slice::from_ref(&selection),
+                vec![changed]
+            )
+            .is_err()
+        );
+        assert_eq!(history, original);
+        assert!(
+            apply_guides(&mut history, &[selection], vec![guide()])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(history[0], original[0]);
         assert_eq!(
             history[1]["content"],
-            "用户指定技能 /demo:manual\nbody\n\n用户请求\n/demo:manual question"
+            "以下是本轮手选指引。以用户请求和已获授权为准，指引冲突时暂停并请用户选择。\n用户指定技能 /demo:manual\nbody\n\n用户请求\n/demo:manual question"
         );
-        expand_skill(&mut history, |_| {
-            panic!("ordinary text must not trigger an RPC")
-        })
-        .unwrap();
-        let mut denied = [json!({"content":"/demo:blocked"})];
-        assert!(expand_skill(&mut denied, |_| Err("denied".into())).is_err());
-        assert_eq!(denied[0]["content"], "/demo:blocked");
     }
 
     #[test]

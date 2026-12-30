@@ -123,9 +123,6 @@ impl Grant {
         }
     }
 
-    fn key(&self) -> &str {
-        self.owner.location().file_name().unwrap().to_str().unwrap()
-    }
     fn live(&self) -> PathBuf {
         self.owner.location().join("service")
     }
@@ -152,7 +149,7 @@ impl Grant {
         ensure_dir(&files)?;
         let bucket = files.join(format!("v1-{}", self.name));
         ensure_dir(&bucket)?;
-        let dir = bucket.join(self.key());
+        let dir = bucket.join(self.owner.key());
         ensure_dir(&dir)?;
         Ok(Some(dir))
     }
@@ -171,7 +168,7 @@ impl Grant {
         let p = &journal.publication;
         if p.schema != 1
             || p.name != self.name
-            || p.owner != self.key()
+            || p.owner != self.owner.key()
             || !hash(&p.id)
             || !hash(&p.source.digest)
         {
@@ -223,7 +220,7 @@ impl Grant {
             publication: Publication {
                 schema: 1,
                 name: self.name.clone(),
-                owner: self.key().into(),
+                owner: self.owner.key().into(),
                 id: id.clone(),
                 source,
             },

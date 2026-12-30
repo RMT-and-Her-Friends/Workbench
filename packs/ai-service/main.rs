@@ -43,17 +43,22 @@ fn main() -> Result<(), String> {
     let storage = context.storage.ok_or("未提供服务存储")?;
     let (tx, rx) = mpsc::sync_channel(rmt_protocol::HOST_QUEUE);
     let mut inbox = inbox::Inbox::default();
-    native::listen_cancellable(move |v, cancelled| {
+    native::listen_cancellable(move |mut v, cancelled| {
         if v.get("control").is_some() {
             return;
         }
 
         let repair_owner = v["owner"].as_str().map(str::to_owned);
+        let selected = native::skills::take(&mut v);
         let Ok(request) = serde_json::from_value::<host::Request>(v) else {
             return;
         };
         let id = request.id;
-        if let Some(result) = inbox.dispatch(&tx, request, repair_owner, cancelled) {
+        let selected = match selected {
+            Ok(skills) if skills.is_empty() || request.method == "ai.generate" => skills,
+            _ => return reply(&Proxy, "runtime", id, Err("本次技能使用范围无效。".into())),
+        };
+        if let Some(result) = inbox.dispatch(&tx, request, repair_owner, cancelled, selected) {
             reply(&Proxy, "runtime", id, result)
         }
     });

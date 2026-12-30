@@ -488,7 +488,7 @@ fn preview(registry: &Extensions, id: &str) -> Reply {
 }
 
 #[test]
-fn chat_skill_survives_refresh_but_not_disable_reenable_or_change() {
+fn content_only_skills_never_publish_tool_entries_or_directory_data() {
     let home =
         Home(std::env::temp_dir().join(format!("rmt-skill-{}", rmt_workbench::storage::unique())));
     let root = home.0.join("plugins/probe");
@@ -504,41 +504,33 @@ fn chat_skill_survives_refresh_but_not_disable_reenable_or_change() {
     consumer(&home.0, "sample-consumer");
     let registry = Extensions::open(&home.0, Default::default(), |_| {});
     toggle(&registry, "sample-consumer", true);
-    let entry = || {
-        registry
-            .tools
-            .entries()
-            .into_iter()
-            .find(|item| item.spec["title"] == "/probe:test")
-            .unwrap()
+    let no_entry = || {
+        assert!(
+            !registry
+                .tools
+                .entries()
+                .iter()
+                .any(|item| item.spec["title"] == "/probe:test")
+        );
+        assert!(
+            !registry
+                .tools
+                .snapshot()
+                .to_string()
+                .contains("/probe:test")
+        );
     };
-    let invoke = |e: &Entry| e.call(Default::default(), &AtomicBool::new(false));
     toggle_probe(&registry, true);
-    let original = entry();
+    no_entry();
     registry.reload(None).unwrap();
-    assert_eq!(invoke(&original).unwrap()["instructions"], "body");
-    // Even a concurrent reader retaining the old Arc must not extend a grant.
-    let _retained = registry
-        .tools
-        .active
-        .lock()
-        .unwrap()
-        .catalog
-        .skills()
-        .find(|s| s.tool().is_some_and(|v| v["title"] == "/probe:test"))
-        .unwrap()
-        .clone();
+    no_entry();
     toggle_probe(&registry, false);
-    assert_eq!(invoke(&original), Err(super::CallError::Changed));
     toggle_probe(&registry, true);
-    assert_eq!(invoke(&original), Err(super::CallError::Changed));
-    let current = entry();
+    no_entry();
     fs::write(&file, format!("{text} changed")).unwrap();
-    assert!(invoke(&current).is_err());
     registry.reload(None).unwrap();
-    assert_eq!(invoke(&current), Err(super::CallError::Changed));
     toggle_probe(&registry, true);
-    assert_eq!(invoke(&entry()).unwrap()["instructions"], "body changed");
+    no_entry();
     registry.tools.shutdown();
 }
 

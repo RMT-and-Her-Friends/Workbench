@@ -153,8 +153,11 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
       const binding=identity(matches[0])
       const operations=Object.freeze([...declared])
       const toolSources=Object.freeze({...matches[0].toolSources})
+      const skillOperations=Object.freeze((matches[0].skillOperations??[]).filter(op=>operations.includes(op)))
       return Object.freeze({
         version,provider,providerName,binding,registration,contractId,publisher,toolSources,operations,supports:operation=>operations.includes(operation),
+        skillOperations,
+        skills:(op,options)=>skills(service,version,op,options,{...binding,skillOperations}),
         call:(operation,params,options)=>call(service,version,operation,params,options,binding),
         on:(topic,fn)=>subscribe(service,version,topic,fn,binding)
       })
@@ -170,12 +173,26 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
         throw Error('服务提供方未选择或已变化，请核对绑定。')
       return identity(current)
     }
+    async function skills(service,version,operation,{tools=[],automatic=false}={},selection){
+      dependency(service,version)
+      check()
+      if(!manifest.permissions.includes('skills.catalog')||automatic&&!manifest.permissions.includes('skills.discover'))
+        throw Error('未获技能目录或自动发现权限')
+      const bound=target(service,selection)
+      if(!bound?.activationId||!selection?.skillOperations?.includes(operation))throw Error('该方法未声明技能访问')
+      const skillsFor={service,version,operation,stamp:bound.stamp,activationId:bound.activationId,tools,automatic}
+      const entries=await platform.serviceCatalog({...caller,skillsFor},signal)
+      check()
+      if(!Array.isArray(entries))throw Error('技能目录响应无效')
+      return entries
+    }
     function call(service,version,operation,params,options={},selection){
       dependency(service,version)
       const stop=options.signal?AbortSignal.any([signal,options.signal]):signal
       stop.throwIfAborted()
       const bound=target(service,selection)
       return platform.callService({...caller,service,version,operation,params,timeout:options.timeout,
+        ...(options.skills===undefined?{}:{skills:options.skills}),
         expectedProvider:bound?.stamp,expectedActivation:bound?.activationId},stop)
     }
     function subscribe(service,version,topic,fn,selection){
@@ -229,7 +246,7 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
           if(!manifest.menus?.includes(slot))throw new Error('未声明菜单 '+slot)
           return menu(slot).map(item=>({...item,run:()=>{check();return item.run()}}))
         }},
-        services:{provide,get,discover,call,subscribe},
+        services:{provide,get,discover,call,subscribe,skills},
         events:{on,emit:(topic,data)=>{
           check()
           if(!topic.startsWith(name+'.'))throw new Error('事件必须使用插件命名空间')

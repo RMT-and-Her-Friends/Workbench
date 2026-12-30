@@ -327,6 +327,28 @@ fn accepted_turn_live_recovery_and_lost_save_reply_follow_the_published_contract
     accepts("configure", "result", &store.configure(&settings).unwrap());
     let mut turn = json!({"id":JOB,"chatId":CHAT,"forkId":"cca54930-bad4-40d5-bc00-25c97fb87376",
         "base":settings["base"],"model":"fixture","kind":"ask","content":"question","tools":[],"updated":5});
+    let k = "a".repeat(64);
+    let mut guided = turn.clone();
+    guided["skills"] = json!([{"id":k,"revision":k,"context":k,"mode":"manual","resources":[]}]);
+    accepts("prepare", "params", &guided);
+    for case in ["missing", "changed", "dropped"] {
+        let proposal = delivery.prepare(&store, &registry, guided.clone()).unwrap();
+        let mut send = guided.clone();
+        send["ticket"] = proposal["ticket"].clone();
+        send["decision"] = json!("send");
+        accepts("generate", "params", &send);
+        let mut guides = vec![];
+        if case == "changed" {
+            guides.push(serde_json::from_value(json!({
+                "id":k,"revision":k,"context":"b".repeat(64),"mode":"manual","source":{"stamp":k,"owner":k,"plugin":"demo"},
+                "command":"/demo:check","description":"check","instructions":"private","missing":[],"limited":[],"resources":[]
+            })).unwrap());
+        } else if case == "dropped" {
+            send.as_object_mut().unwrap().remove("skills");
+        }
+        assert!(delivery.accept(&store, &registry, send, guides).is_err());
+        assert!(store.snapshot(CHAT).unwrap().is_none());
+    }
     accepts("prepare", "params", &turn);
     let proposal = delivery.prepare(&store, &registry, turn.clone()).unwrap();
     accepts("prepare", "result", &proposal);
@@ -337,8 +359,14 @@ fn accepted_turn_live_recovery_and_lost_save_reply_follow_the_published_contract
     let mut wrong = turn.clone();
     wrong["tools"] = json!([1]);
     rejects("generate", "params", wrong);
-    let mut candidate = delivery.accept(&store, &registry, turn.clone()).unwrap();
-    assert!(delivery.accept(&store, &registry, turn.clone()).is_err());
+    let mut candidate = delivery
+        .accept(&store, &registry, turn.clone(), vec![])
+        .unwrap();
+    assert!(
+        delivery
+            .accept(&store, &registry, turn.clone(), vec![])
+            .is_err()
+    );
     let receipt = candidate.commit(&store, &mut delivery).unwrap();
     accepts("generate", "result", &receipt);
     assert_eq!(receipt["messageCount"], 2);

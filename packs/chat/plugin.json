@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "rmt-chat",
-  "version": "1.10.0",
+  "version": "1.11.0",
   "displayName": "AI 对话",
   "description": "管理对话历史、草稿、模型和工具调用。",
   "extensions": {
@@ -10,6 +10,7 @@
         "host": ">=1.2.0, <2.0.0",
         "capabilities": [
           "tools.callerPolicy.v1",
+          "skills.access.v1",
           "tasks.v1",
           "tasks.visibility.v1",
           "tasks.interruptions.v1",
@@ -28,6 +29,11 @@
           "storage",
           "tools.catalog",
           "tools.manage",
+          "skills.catalog",
+          "skills.read",
+          "skills.manual",
+          "skills.discover",
+          "skills.automatic",
           "clipboard.write"
         ],
         "taskService": "ai",
@@ -70,6 +76,8 @@
           "settings.js",
           "task-provider.js",
           "tool-selection.js",
+          "skill-selection.js",
+          "skill-picker.js",
           "tools.js",
           "trace.js"
         ],

@@ -18,9 +18,6 @@ impl Registry {
             .map(str::to_owned);
         if let Some(tools) = snapshot.get_mut("tools").and_then(Value::as_array_mut) {
             tools.retain_mut(|tool| {
-                if tool["group"] == "skill" {
-                    return true;
-                }
                 let Some(policy) = source
                     .as_ref()
                     .and_then(|id| tool["policies"].get(id))
@@ -34,9 +31,6 @@ impl Registry {
             });
         }
         snapshot
-    }
-    pub fn skill(&self, command: &str) -> Result<String, String> {
-        Host.skill(command)
     }
     pub fn entries(&self) -> Vec<Entry> {
         Host.tools("chat")

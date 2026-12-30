@@ -312,12 +312,14 @@ export function isolate(ctx,{manifest,scripts,style,layout:markup,platform}){
     async discover(id,v){
       const service=await ctx.services.discover(id,v)
       return service&&{operations:service.operations,provider:service.binding,registration:service.registration,
-        providerName:service.providerName,publisher:service.publisher,contractId:service.contractId,toolSources:service.toolSources}
+        providerName:service.providerName,publisher:service.publisher,contractId:service.contractId,toolSources:service.toolSources,
+        skillOperations:service.skillOperations}
     },
-    async call(id,v,op,data,timeout,token,provider){
+    skills:(id,v,op,options,provider)=>ctx.services.skills(id,v,op,options,provider),
+    async call(id,v,op,data,timeout,token,provider,skills){
       const stop=new AbortController()
       requests.set(token,stop)
-      try{return await ctx.services.call(id,v,op,data,{timeout,signal:stop.signal},provider)}
+      try{return await ctx.services.call(id,v,op,data,{timeout,signal:stop.signal,skills},provider)}
       finally{requests.delete(token)}
     },
     cancel(token){requests.get(token)?.abort()},

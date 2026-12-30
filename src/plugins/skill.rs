@@ -1,12 +1,18 @@
 //! Parse a single Agent Skill. Discovery and permissions belong to the host.
+mod contribution;
+pub(crate) mod policy;
+mod spec;
+pub(crate) use contribution::Skill;
 use serde_yaml_ng::{Mapping, Value};
+pub(crate) use spec::Needs;
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct Skill {
+struct Header {
     pub(super) name: String,
     pub(super) description: String,
     pub(super) manual: bool,
     pub(super) automatic: bool,
+    pub(super) spec: spec::Spec,
 }
 
 const HEADER: &str = "SKILL.md 缺少完整的 YAML 文件头。";
@@ -29,7 +35,7 @@ fn split(text: &str) -> Result<(&str, &str), String> {
     Err(HEADER.into())
 }
 
-pub(super) fn parse(folder: &str, text: &str) -> Result<(Skill, String), String> {
+fn parse(folder: &str, text: &str) -> Result<(Header, String), String> {
     let (header, body) = split(text)?;
     // Never expose YAML diagnostics containing a plugin's source to the UI.
     let fields: Mapping = serde_yaml_ng::from_str(header).map_err(|_| INVALID)?;
@@ -74,11 +80,12 @@ pub(super) fn parse(folder: &str, text: &str) -> Result<(Skill, String), String>
         None => Ok(default),
         Some(value) => value.as_bool().ok_or(INVALID),
     };
-    let skill = Skill {
+    let skill = Header {
         name: name.to_owned(),
         description: description.trim().to_owned(),
         manual: flag("user-invocable", true)?,
         automatic: !flag("disable-model-invocation", false)?,
+        spec: spec::Spec::parse(fields.get("x-workbench"))?,
     };
     Ok((skill, body.to_owned()))
 }
@@ -86,6 +93,41 @@ pub(super) fn parse(folder: &str, text: &str) -> Result<(Skill, String), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resource_changes_invalidate_the_guide_without_exposing_file_names() {
+        let home =
+            std::env::temp_dir().join(format!("rmt-guide-{}", rmt_workbench::storage::unique()));
+        std::fs::create_dir_all(home.join("guide/examples")).unwrap();
+        let home = dunce::canonicalize(home).unwrap();
+        let dir = home.join("guide");
+        let file = dir.join("examples/first.json");
+        let text = "---\nname: guide\ndescription: Outline\nx-workbench:\n  version: 1.0.0\n  resources: [{id: sample, kind: example, path: examples/first.json, version: 1.0.0}]\n---\nprivate instructions";
+        std::fs::write(dir.join("SKILL.md"), text).unwrap();
+        std::fs::write(&file, "private example").unwrap();
+        let discover = || super::super::Skill::discover(&dir, "editor", &mut Default::default());
+        let old = discover().unwrap();
+        let view = old.view();
+        assert_eq!(view["resources"][0]["id"], "sample");
+        for hidden in ["private", "first.json", "examples/"] {
+            assert!(!view.to_string().contains(hidden))
+        }
+        assert_eq!(old.load(&[]).unwrap()["resources"], serde_json::json!([]));
+        assert_eq!(
+            old.load(&["sample".into()]).unwrap()["resources"][0]["text"],
+            "private example"
+        );
+        assert!(old.load(&["examples/first.json".into()]).is_err());
+        std::fs::write(&file, "updated example").unwrap();
+        assert!(old.load(&[]).is_err());
+        let fresh = discover().unwrap();
+        assert_ne!(fresh.view()["revision"], view["revision"]);
+        let extra = home.join("other");
+        std::fs::hard_link(&file, &extra).unwrap();
+        assert!(fresh.load(&["sample".into()]).is_err());
+        assert!(discover().is_err());
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn preserves_markdown_and_multiline_yaml() {
@@ -115,6 +157,36 @@ mod tests {
         assert!(!b.manual && b.automatic);
         assert!(read("disable-model-invocation: maybe").is_err());
         assert!(read("user-invocable: true\nuser-invocable: false").is_err());
+    }
+
+    #[test]
+    fn typed_requirements_and_resources_are_not_permissions_or_executables() {
+        let sample = |spec: &str| {
+            parse(
+                "guide",
+                &format!(
+                    "---\nname: guide\ndescription: Outline\nx-workbench:\n{spec}\n---\nprivate instructions"
+                ),
+            )
+        };
+        let good = "  version: 1.2.3\n  resources: [{id: example, kind: example, path: examples/a.json, version: 1.0.0}]\n  requires:\n    services: [{name: format, version: 1, publisher: example.lab, contractId: format}]\n  optional:\n    tools: [{plugin: examples, server: core, rawName: spell}]";
+        assert!(sample(good).is_ok());
+        for bad in [
+            good.replace("version: 1.2.3", "version: latest"),
+            good.replace("kind: example", "kind: script"),
+            good.replace("path: examples/a.json", "path: ../a.json"),
+            good.replace("path: examples/a.json", "path: examples/a.bat"),
+            good.replace("kind: example", "kind: example, run: true"),
+            good.replace("rawName: spell", "rawName: '*'"),
+            good.replace("publisher: example.lab", "publisher: ''"),
+            good.replace("version: 1,", "version: 0,"),
+            "  permissions: [system]".to_string(),
+        ] {
+            assert!(
+                sample(&bad).is_err(),
+                "invalid specification accepted: {bad}"
+            );
+        }
     }
 
     #[test]

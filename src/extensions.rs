@@ -186,9 +186,8 @@ impl Extensions {
         self.tools.discover(catalog) && self.publisher.discovered(catalog)
     }
 
-    fn commit(&self, mut catalog: Catalog, bindings: Bindings) -> Result<Arc<Publication>, String> {
+    fn commit(&self, catalog: Catalog, bindings: Bindings) -> Result<Arc<Publication>, String> {
         let previous = self.directory.snapshot();
-        catalog.reuse_skills(&previous);
         catalog.log_changes(&previous, &crate::trace::current());
         self.publisher
             .commit(catalog, bindings.is_empty(), |revision| {

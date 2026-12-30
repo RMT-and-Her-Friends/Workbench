@@ -71,7 +71,7 @@
     "test:library-find:e2e": "node conformance/find-windows.mjs --library",
     "test:replace:e2e": "node conformance/find-windows.mjs --replace",
     "test:palette:e2e": "node conformance/palette-windows.mjs",
-    "test:plugins:e2e": "node conformance/plugins-windows.mjs",
+    "test:plugins:e2e": "node tools/verify-service-architecture.mjs --suite plugins",
     "test:compat:e2e": "node conformance/compatibility-windows.mjs",
     "test:updates:e2e": "node conformance/updates-windows.mjs",
     "test:plugin-runtime:e2e": "node conformance/plugin-runtime-windows.mjs",

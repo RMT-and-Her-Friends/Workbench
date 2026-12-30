@@ -1,9 +1,11 @@
 import {h,icon} from '../../sdk/core.js'
 import {find,role,notify,detail,dismissOverlay,scoped,policyItems,servers,pluginsByName,policySelect,serverList,policyHelp as help} from '../../sdk/workspace.js'
-import {request,runtimeEvents} from './bridge.js'
+import {isAuto} from './skill-selection.js'
+import {skillPicker} from './skill-picker.js'
+import {request,runtimeEvents,listen} from './bridge.js'
 import {editSelection,presetGroups,toggleSelection} from './tool-selection.js'
 export const catalog=new Map()
-let presets = new Map(), bundled = [], manualSkills=[], interactiveSource
+let presets = new Map(), bundled = [], picker, interactiveSource, activeChat, activeBusy
 const preferences = new WeakMap()
 // A failed revoke must survive switching chats and toggling tools back on.
 // Each chat has at most one outstanding revoke, or null to retry on send.
@@ -11,14 +13,14 @@ const revocations = new WeakMap()
 const groups = {basic:'基础', data:'数据处理', files:'文件', http:'网络请求', terminal:'终端', desktop:'窗口与取色', input:'键鼠输入', vision:'图像识别', ocr:'文字识别 · OCR', uia:'控件树', conversation:'任务协作', skill:'技能 · 模型可按需读取正文，工具需单独授权', external:'外部工具 · 手动选择'}
 const menu = find('#tool-menu')
 const refresh = role('tool-refresh'), serversView = role('tool-servers')
-const pluginsView = role('plugins'), pluginList = find('.plugin-list')
+const pluginList = find('.plugin-list')
 const toolList = find('.tool-list')
 const selection = find('.tool-selection'), selectAll = role('tool-select-all'), clear = role('tool-clear')
 const sourcePicker = role('policy-source')
 const sideChecks = new Map()
 let toggle,manage,sideTools,sideSearch,sideManage,composer,hints
-export function attachToolPicker(source){
-  interactiveSource=source
+export function attachToolPicker(provider){
+  interactiveSource=provider.toolSources.interactive
   toggle=role('tool-toggle')
   manage=role('tool-manage')
   sideTools=find('#chat-tool-list')
@@ -29,29 +31,26 @@ export function attachToolPicker(source){
   sideSearch.oninput=filterSideTools
   sideManage.onclick=()=>{dismissOverlay();manage.click()}
   role('tool-done').onclick=()=>{menu.hidePopover();composer.focus()}
-  runtimeEvents.addEventListener('catalog',({detail:{tools,plugins}})=>{
+  picker=skillPicker(provider,composer,hints,items=>{
+    for(const name of catalog.keys())if(isAuto(name))catalog.delete(name)
+    for(const item of items)catalog.set(item.name,item)
+    changed=true
+    renderSideTools()
+    toolControls(activeChat,activeBusy)
+  })
+  listen(runtimeEvents,'catalog',({detail:{tools}})=>{
+    picker.invalidate()
     catalog.clear()
     for(const item of tools){
-      if(item.group==='skill')catalog.set(item.name,item)
-      else if(interactiveSource&&item.policyScopes?.includes(interactiveSource))catalog.set(item.name,scoped(item,interactiveSource))
-    }
-    manualSkills=plugins.filter(p=>p.enabled).flatMap(p=>p.skills??[]).filter(s=>s.manual)
-    if(manualSkills.length)pluginList.prepend(h('div','','在输入框键入 / 选择技能，发送时加载正文。'))
-    for(const row of pluginList.querySelectorAll('.plugin-row')){
-      const skills=pluginsByName.get(row.querySelector('[data-plugin]')?.dataset.plugin)?.skills
-      if(skills?.length)row.append(h('div','','技能　',h('bdi','',skills.map(s=>s.command).join('、'))))
-    }
-    for(const row of find('#side-plugin-list').querySelectorAll('details[data-name]')){
-      const skills=pluginsByName.get(row.dataset.name)?.skills
-      if(skills?.length)row.querySelector('.side-info').append(h('div','',skills.map(s=>s.command).join('、')))
+      if(interactiveSource&&item.policyScopes?.includes(interactiveSource))catalog.set(item.name,scoped(item,interactiveSource))
     }
     presets=presetGroups(catalog.values(),interactiveSource)
     bundled=[...presets.values()].flat()
-    lastQuery=undefined
     changed=true
     renderSideTools()
   })
   return ()=>{
+    picker.invalidate()
     if(menu.matches(':popover-open'))menu.hidePopover()
     toggle=manage=sideTools=sideSearch=sideManage=composer=hints=undefined
     role('tool-done').onclick=null
@@ -61,7 +60,7 @@ export function attachToolPicker(source){
     toolList.onchange=sourcePicker.onchange=selectAll.onclick=clear.onclick=null
   }
 }
-let lastQuery,changed=true
+let changed=true
 let draft = {enabled:false, names:[]}
 
 // Each unsent conversation has its own ephemeral selection. Restored text
@@ -120,33 +119,20 @@ function filterSideTools() {
   sideTools.lastElementChild.hidden = total > 0
   sideTools.scrollTop = 0
 }
-function skillHints() {
-  const query = /^\/\S*$/.test(composer.value) ? composer.value.slice(1).toLowerCase() : null
-  if (query === lastQuery) return
-  lastQuery = query
-  const matches = query === null ? [] : manualSkills.filter(s =>
-    s.command.toLowerCase().includes(query) || s.description.toLowerCase().includes(query))
-  hints.replaceChildren(...matches.map(({command,description}) => {
-    const button = h('button','',h('span','',command),h('span','',description))
-    button.dataset.skill = command
-    button.title = description
-    button.onclick = () => {
-      composer.value = command+' '
-      composer.focus()
-      composer.dispatchEvent(new Event('input'))
-    }
-    return button
-  }))
+export function planTurn(chat,kind) {
+  return picker.selection(options(chat),kind,selectedTools(chat))
+}
+
+export function consumeSkills(chat,skills) {
+  if(!skills)return
+  const prefs=options(chat)
+  const used=new Set(skills.filter(s=>s.mode==='manual').map(s=>s.context))
+  prefs.manual=prefs.manual?.filter(g=>!used.has(g.context))
 }
 
 export function startTools(chat,from) {
-  if (from) {
-    const {enabled,names} = options(from)
-    preferences.set(chat,{enabled,names:[...names]})
-    return
-  }
-  preferences.set(chat,draft)
-  draft = {enabled:false,names:[]}
+  const {enabled,names,automatic} = options(from)
+  preferences.set(chat,{enabled,names:[...names],automatic:automatic?.slice()})
 }
 
 function selectable(name) {
@@ -183,26 +169,30 @@ export function pendingRevocation(chat) {
 
 export function toolControls(chat,busy) {
   if(!composer)return
-  skillHints()
+  activeChat=chat
+  activeBusy=busy
   const prefs = options(chat)
+  picker.update(selectedTools(chat))
+  const keep=name=>selectable(name)||picker.loading&&isAuto(name)
   // Revocation cancels the current reply. Reconcile selection once it ends.
   // The host still checks each tool definition immediately before execution.
-  if (!busy && prefs.names.some(name => !selectable(name))) {
+  if (!busy && prefs.names.some(name => !keep(name))) {
     if (prefs.enabled) revoke(chat)
-    prefs.names = prefs.names.filter(selectable)
+    prefs.names = prefs.names.filter(keep)
     if (!prefs.names.length) prefs.enabled = false
   }
+  picker.render(prefs,busy)
   if (busy && menu.matches(':popover-open')) menu.hidePopover()
   toggle.disabled = busy || !catalog.size
   manage.disabled = sideManage.disabled = busy
   const selected = new Set(selectedTools(chat))
   for (const [name,check] of sideChecks) {
     check.checked = selected.has(name)
-    check.disabled = busy || !selectable(name)
+    check.disabled = busy || !selectable(name) || isAuto(name)&&picker.loading
   }
   // Both selectors update the same chat-scoped choice, including filtered rows.
   const choose = (names,checked) => {
-    if (busy || refresh.disabled || !names.length || !names.every(selectable)) return
+    if (busy || refresh.disabled || !names.length || !names.every(selectable) || picker.loading&&names.some(isAuto)) return
     Object.assign(prefs,editSelection(selected,names,checked))
     revoke(chat)
     toolControls(chat,false)
@@ -268,7 +258,7 @@ export function toolControls(chat,busy) {
         label.prepend(check)
       }
       label.title = item.description
-      const policy = item.group === 'skill' ? h('small','', '无需确认') : policySelect(plugin,item)
+      const policy = item.group === 'skill' ? h('small','', item.blocked?'不可用':'本次确认') : policySelect(plugin,item)
       sections.get(key).append(h('div','tool-row',label,policy))
     }
     const column = (...keys) => h('div','',...keys.map(key => sections.get(key)))
@@ -290,7 +280,11 @@ export function toolControls(chat,busy) {
     selectAll.onclick = () => choose(bundled,true)
     clear.disabled = !selected.size
     clear.onclick = () => choose([...selected],false)
-    for (const check of toolList.querySelectorAll('input[data-tool]')) check.checked = selected.has(check.dataset.tool)
+    for (const check of toolList.querySelectorAll('input[data-tool]')) {
+      const name=check.dataset.tool
+      check.checked=selected.has(name)
+      check.disabled=!selectable(name)||isAuto(name)&&picker.loading
+    }
     for (const button of toolList.querySelectorAll('button[data-tool-group]')) {
       const group = button.dataset.toolGroup, names = presets.get(group)
       const count = names.filter(name => selected.has(name)).length

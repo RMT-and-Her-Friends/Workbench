@@ -16,6 +16,7 @@ pub(crate) use control::{TaskChannel, TaskProducer};
 pub(crate) use recovery::Reviews as RecoveryReviews;
 mod process;
 mod shortcuts;
+mod skills;
 mod startup;
 mod tree;
 mod worker;
@@ -864,8 +865,14 @@ impl Hub {
         let Admission {
             cancel,
             reviewed,
+            skills,
             binding,
         } = admission;
+        let skills = match (req.params.get("skills"), skills) {
+            (None, None) => None,
+            (Some(_), Some(offer)) => Some(offer.bind(req)?),
+            _ => return Err("未确认本次技能选择。".into()),
+        };
         let delegation = match (spec.get("delegation"), reviewed) {
             (None, None) => None,
             (Some(_), Some(offer)) => Some(Box::new(offer.bind(req, cancel.clone())?)),
@@ -884,6 +891,7 @@ impl Hub {
             })
             .map(|b| b.attempt.clone());
         let page = Page {
+            skills,
             generation: binding.generation,
             continuation: binding.continuation,
             delegation,

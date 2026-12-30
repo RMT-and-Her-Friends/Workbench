@@ -84,6 +84,13 @@ impl Owner {
         &self.location
     }
 
+    pub(in crate::plugins) fn key(&self) -> &str {
+        self.location
+            .file_name()
+            .and_then(|part| part.to_str())
+            .expect("owner digest")
+    }
+
     /// The last permanent retirement separates stores with the same owner.
     pub(in crate::plugins) fn prepare(&self) -> Result<Option<String>, String> {
         // Validate the directory before creating any children. Both location

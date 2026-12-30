@@ -65,7 +65,7 @@ fn target<'a>(catalog: &'a Publication, params: &Value) -> Result<&'a Plugin, St
 
 impl Source {
     fn previous(p: &Plugin, id: &str) -> Result<Option<Self>, String> {
-        if !hash(id) || id == p.workspace_owner() {
+        if !hash(id) || id == p.source_id() {
             return Err(DENIED.into());
         }
         let path = p.owner.location().with_file_name(id);
@@ -175,7 +175,7 @@ pub(super) fn inspect(
             .file_name()
             .to_str()
             .map(str::to_owned)
-            .filter(|id| hash(id) && id != p.workspace_owner())
+            .filter(|id| hash(id) && id != p.source_id())
         else {
             continue;
         };
@@ -217,10 +217,7 @@ impl Transfer {
             || (o.configuration > 0 && !p.storage_permission("configuration"))
             || !match &o.writer {
                 Some(w) => {
-                    hash(w)
-                        && hash(&o.source)
-                        && o.source != p.workspace_owner()
-                        && o.unreadable == 0
+                    hash(w) && hash(&o.source) && o.source != p.source_id() && o.unreadable == 0
                 }
                 None => o.source == BROWSER && params["legacy"].is_object(),
             }

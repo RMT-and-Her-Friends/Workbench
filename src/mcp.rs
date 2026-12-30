@@ -349,12 +349,12 @@ impl Server {
                 CommandWrap, CreationFlags, KillOnDrop,
             };
             let mut wrapped = CommandWrap::from(cmd);
-            const DETACHED_PROCESS: u32 = 0x00000008;
+            use windows::Win32::System::Threading::DETACHED_PROCESS;
             // The Windows job checks for this wrapper, not Tokio's raw
             // kill_on_drop flag. Closing the host handle on a crash must
             // also stop in-flight tools. Self-managed services have no job.
             wrapped
-                .wrap(CreationFlags(DETACHED_PROCESS))
+                .wrap(CreationFlags(DETACHED_PROCESS.0))
                 .wrap(KillOnDrop);
             wrapped
         };
@@ -1289,7 +1289,6 @@ impl Registry {
             }
         }
         let catalog = &active.catalog;
-        tools.extend(catalog.skills().filter_map(|s| s.tool()));
         if let Some(w) = active.rules.warning() {
             warnings.push(w.into());
         }
@@ -1306,10 +1305,6 @@ impl Registry {
                 }
                 view
             }).collect::<Vec<_>>()})
-    }
-
-    pub fn skill(&self, command: &str) -> Result<String, String> {
-        self.active.lock().unwrap().catalog.skill(command)
     }
 
     // Consult the same audience and policy used for an actual dispatch.
@@ -1640,41 +1635,6 @@ impl Registry {
                     Some(authority),
                 ));
             }
-        }
-        if monitor.is_some() || manual || delegator.is_some() {
-            return entries;
-        }
-        for skill in active.catalog.skills() {
-            let Some(spec) = skill.tool() else {
-                continue;
-            };
-            if grant.is_some_and(|grant| !grant.permits(&spec)) {
-                continue;
-            }
-            let skill = Arc::downgrade(skill);
-            let registry = self.clone();
-            let source = source.clone();
-            let invoke = Arc::new(move |_: Arguments, _: Dispatch<'_>| {
-                let skill = skill.upgrade().ok_or(CallError::Changed)?;
-                // An in-flight read may keep a retired skill alive.
-                let active = registry.active.lock().unwrap();
-                if !source.active(&active.catalog, None)
-                    || !active.catalog.skills().any(|s| Arc::ptr_eq(s, &skill))
-                {
-                    return Err(CallError::Changed);
-                }
-                drop(active);
-                let body = skill.instructions()?;
-                Ok(json!({"instructions":body}))
-            });
-            entries.push((
-                Entry {
-                    spec,
-                    invoke,
-                    remember: None,
-                },
-                None,
-            ));
         }
         entries
     }

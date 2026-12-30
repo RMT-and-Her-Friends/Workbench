@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicU8;
 use std::sync::mpsc::{Receiver, SyncSender};
 
 pub(super) struct Page {
+    pub skills: Option<Arc<skills::Lease>>,
     pub delegation: Option<Box<delegation::Lease>>,
     pub continuation: Option<Box<Continuation>>,
     pub generation: crate::plugins::AdmissionWindow,
@@ -330,7 +331,7 @@ impl Connection {
         }
         wait
     }
-    fn dispatchable(&self, id: u64) -> bool {
+    fn dispatchable(&self, id: u64, frame: &mut Value) -> bool {
         // Never hold the pending lock across a catalog lookup. Cancellation
         // and expiration must still be able to remove this call during reload.
         let caller = {
@@ -342,6 +343,7 @@ impl Connection {
                     page.epoch.clone(),
                     page.operation.clone(),
                     page.delegation.as_ref().map(|lease| lease.authority()),
+                    page.skills.clone(),
                 )),
                 Some(_) => None,
             }
@@ -354,7 +356,7 @@ impl Connection {
             }
             let issue = caller
                 .as_ref()
-                .and_then(|(activation, epoch, op, authority)| {
+                .and_then(|(activation, epoch, op, authority, _)| {
                     if !catalog.bound(activation, &self.provider) {
                         return Some("调用方已停用或发生变化。".into());
                     }
@@ -372,6 +374,19 @@ impl Connection {
                         .unwrap_or_else(|| Err("调用方已停用或发生变化".into()))
                         .err()
                 });
+            // No catalog, pending or review lock is held while reading files.
+            let issue = issue.or_else(|| {
+                let (activation, _, _, _, Some(skills)) = caller.as_ref()? else {
+                    return None;
+                };
+                match skills.load(&catalog, &self.tools, activation, &self.provider) {
+                    Ok(data) => {
+                        frame["skills"] = data;
+                        None
+                    }
+                    Err(error) => Some(error),
+                }
+            });
             let mut pending = self.pending.lock().unwrap();
             if !self.phase.live() {
                 return false;
@@ -394,7 +409,11 @@ impl Connection {
                 drop(pending);
                 flight.fail(
                     self,
-                    "hostTimeout",
+                    if issue.is_some() {
+                        "notDispatched"
+                    } else {
+                        "hostTimeout"
+                    },
                     issue.as_deref().unwrap_or("服务调用在派发前超时"),
                 );
                 return false;
@@ -405,8 +424,14 @@ impl Connection {
             let mut dispatched = false;
             if catalog.if_current(|| {
                 if let Destination::Page(page) = &flight.dest
-                    && let Some(scope) = &page.continuation
-                    && !scope.same_participants(&catalog)
+                    && (page
+                        .continuation
+                        .as_ref()
+                        .is_some_and(|scope| !scope.same_participants(&catalog))
+                        || page
+                            .skills
+                            .as_ref()
+                            .is_some_and(|selection| !selection.current(&catalog)))
                 {
                     return;
                 }
@@ -948,6 +973,7 @@ mod tests {
         Flight {
             dest: Destination::Page(Page {
                 delegation: None,
+                skills: None,
                 continuation: None,
                 generation: provider.admission().unwrap(),
                 cancel: Default::default(),

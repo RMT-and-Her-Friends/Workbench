@@ -19,6 +19,14 @@ pub(super) fn package(settings: &Value) -> Result<(), String> {
             .as_array()
             .is_some_and(|list| list.iter().any(|v| v == cap))
     };
+    let frontend = &settings["frontend"]["permissions"];
+    skill::policy::frontend(frontend)?;
+    if (skill::policy::requests(frontend)
+        || Declaration::all(runtime).any(|d| skill::policy::requests(&d.policy["permissions"])))
+        && !requires(skill::policy::CAPABILITY)
+    {
+        return Err("消费技能的服务和工作区须声明 skills.access.v1。".into());
+    }
     let takes_over = settings["frontend"]["permissions"]
         .as_array()
         .is_some_and(|p| p.iter().any(|v| v == "tasks.handover"));
@@ -237,6 +245,9 @@ fn valid_permission(value: &Value) -> bool {
                 | "journal.write"
                 | "tools.catalog"
                 | "tools.remember"
+                | "skills.read"
+                | "skills.manual"
+                | "skills.automatic"
                 | "service.inputs"
         )
     )
@@ -333,6 +344,7 @@ pub(super) fn policy(spec: &Value) -> Result<(), String> {
 fn capability_policy(spec: &Value) -> Result<(), String> {
     inputs(spec)?;
     delegation::provider(spec)?;
+    skill::policy::provider(spec)?;
     if let Some(contract) = spec.get("contract") {
         validate_contract(contract)?;
         for field in ["resume", "quiesce"] {

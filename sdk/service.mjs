@@ -41,8 +41,8 @@ function pick(object,keys){
 export function contractDigest(contract){
   const wire=pick(contract,['publisher','contractId','requires','initializer','resume','quiesce','drain','events'])
   wire.operations=Object.fromEntries(Object.entries(contract.operations).map(([name,rule])=>[name,
-    pick(rule,['optional','params','result','requires','write','receipt','picker','approval','runAuthority','delegation','task'])]))
-  if(Object.values(wire.operations).some(rule=>Object.hasOwn(rule,'delegation'))&&Object.hasOwn(contract,'toolSets'))
+    pick(rule,['optional','params','result','requires','write','receipt','picker','approval','runAuthority','delegation','skills','task'])]))
+  if(Object.values(wire.operations).some(rule=>Object.hasOwn(rule,'delegation')||rule.skills?.toolSet)&&Object.hasOwn(contract,'toolSets'))
     wire.toolSets=contract.toolSets
   return createHash('sha256').update(canonical(wire)).digest('hex')
 }
@@ -366,7 +366,7 @@ function broker(send){
       if(result!==null)throw Error('工具委托确认无效。')
       return null
     },
-    tools:{entries,operation,status,snapshot:()=>call('snapshot'),skill:command=>call('skill',{command})},
+    tools:{entries,operation,status,snapshot:()=>call('snapshot')},
     shortcuts:{register:key=>shortcut('register',key),unregister:key=>shortcut('unregister',key),
       held:key=>shortcut('held',key),drain:()=>shortcut('drain'),arm:()=>shortcut('arm'),release:()=>shortcut('release')}}
 }
@@ -441,7 +441,7 @@ function endpoint(name,version,activate,write,channel){
     reservation=undefined
     controller.abort()
   }
-  async function dispatch({method,id,params,owner,delegation,taskOrigin,continuation,handover}){
+  async function dispatch({method,id,params,owner,delegation,taskOrigin,continuation,handover,skills}){
     const controller=new AbortController()
     const {signal}=controller
     running.set(id,controller)
@@ -483,6 +483,12 @@ function endpoint(name,version,activate,write,channel){
         const fn=handlers.get(method.slice(name.length+1))
         if(!fn||!method.startsWith(name+'.'))throw Error('未知方法')
         const context={signal,owner,emit(topic,data){signal.throwIfAborted();emit(topic,data)}}
+        if(skills!==undefined){
+          if(!Array.isArray(skills)||!skills.length||skills.length>8||skills.some(s=>
+            !['manual','read','automatic'].includes(s?.mode)||typeof s.instructions!=='string'||!Array.isArray(s.resources)))
+            throw Error('技能交付无效')
+          context.skills=Object.freeze(skills)
+        }
         if(task){
           if(continuation.interaction!==undefined){
             if(!tasks.handover||typeof continuation.interaction!=='string'||!continuation.interaction)

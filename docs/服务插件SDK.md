@@ -117,7 +117,7 @@ await serveChannels({
 
 外壳调用 `plugins.setEnabled` 启用多能力包时，在 `name`、`stamp` 和 `enabled: true` 之外提供 `allowServices: ["measure"]`。不得省略、留空、重复、填入未声明能力或默认全选。宿主用当前清单生成确认内容。停用、单服务和无服务的包均省略该字段。外壳预览停用影响时可向 `services.list` 传入 `reviewPlugin` 指定包名，查看相应连接 `health.tasks` 中的公开编号和登记名。日常发现和普通消费方看不到这份任务清单。预览没有停止权限，最终操作重新核对当前连接。
 
-- 一个入口最多声明 16 项。`provides` 和 `channels` 的键集合必须相同。权限、任务来源、方法、事件、工具集合和审批逐项声明。共享进程目前支持按需连接，显式平台权限可选 `journal.write`、`tools.catalog`、`tools.remember`。启动依赖、后台钩子、全局快捷键、输入槽、窗口会话和数据根目录需使用独立服务。逐次委托与直接调用不能合并到同一进程。
+- 一个入口最多声明 16 项。`provides` 和 `channels` 的键集合必须相同。权限、任务来源、方法、事件、工具集合和审批逐项声明。共享进程目前支持按需连接，显式平台权限可选 `journal.write`、`tools.catalog`、`tools.remember`、`skills.read`、`skills.manual`、`skills.automatic`。启动依赖、后台钩子、全局快捷键、输入槽、窗口会话和数据根目录需使用独立服务。逐次委托与直接调用不能合并到同一进程。
 - 安装包中的代码能共享内存、文件和操作系统权限。只有相互信任的实现才适合共用进程。一个同步阻塞的处理器可能阻塞同进程的所有能力。任务身份、回执和注册错误按连接区分，不能提供进程级保密。
 - 原生实现也可使用这一线协议。宿主先发送一行 `{"api":1,"channels":{"measure":…,"export":…}}`，每项均为原来的完整握手。每条注册、调用、响应、事件及控制帧使用 `{"channel":"measure","frame":…}` 封装。不同通道可以使用相同的请求号。收到封装的 `{"shutdown":true}` 时只关闭对应的服务，收到顶层关闭指令时退出整个进程。原有单服务握手、响应和关闭帧保持原格式。
 - 本版 JavaScript SDK 提供 `serveChannels`。Rust SDK 的 `connect_registered` 仍管理一个进程级连接。原生多能力程序需自行实现上述帧的路由，不能多次调用单连接入口。
@@ -348,7 +348,8 @@ async function generate(ctx, prompt, confirmSend, stopButton) {
 | `data.exchange` | 与 `data.private` 一起声明。额外提供 `ctx.storage.exchange` 目录，用于用户可管理的导出及交换文件 |
 | `window.session` | `ctx.windowSession` 提供本次窗口会话标识 |
 | `journal.write` | `ctx.log(level, message, {trace, scope, detail})` 写入日志，等级为 `error`、`warn`、`info` 或 `debug` |
-| `tools.catalog` | `await ctx.tools.snapshot()` 读取目录，`await ctx.tools.skill(command)` 只读取允许手动调用的技能正文，命令示例为 `/plugin:name`。需要 `services.skills.v1`，正文的使用和消息格式由调用方决定 |
+| `tools.catalog` | `await ctx.tools.snapshot()` 读取已授权的工具目录 |
+| `skills.read`、`skills.manual`、`skills.automatic` | 分别声明接收本次选中的阅读、手选和自动使用内容，见[按请求交付技能](#按请求交付技能) |
 | `tools.remember` | 在支持保存授权的工具上提供 `await tool.remember()`，仅在用户确认后调用 |
 | `service.inputs` | 配合 `services.inputs.v1` 和 `runtimeService.inputs` 声明所需的输入槽。仅本次安装的明确绑定生效 |
 
@@ -613,9 +614,61 @@ try {
 
 工作台 1.0.0 起，工具长期授权区分调用包修订。多个服务可使用相同的用途分类，服务名和工具集别名不能代替调用包身份。需要读取来源设置的工作区请声明 `tools.callerPolicy.v1`，按[工具授权与迁移](工具授权与迁移.md)读取当前目录。
 
-可选的 `contract.policySources` 按授权域提供 `label`、`title`、`help` 等说明。工具集映射与授权仍由宿主检查。Rust 服务使用 `Registry::tools(alias)`、`monitored_tools(alias, node, monitor)` 和 `skill(command)`。
+可选的 `contract.policySources` 按授权域提供 `label`、`title`、`help` 等说明。工具集映射与授权仍由宿主检查。Rust 服务使用 `Registry::tools(alias)` 和 `monitored_tools(alias, node, monitor)`。
 
 每个工具有 `spec` 和 `invoke`。需要监控时，调用 `ctx.tools.entries(mode, {monitor: node})`。调用选项可包含 `trace`、`scope`、`selector` 和 `beforeClick(signal)`。宿主要求再次校验时，回调应返回最新校验字符串，校验失败则抛错。工具只对当前服务连接和当前批次有效。
+
+### 按请求交付技能
+
+技能包只需提供 `skills/<name>/SKILL.md`，可以没有代码。示例由一个文书工作区和排版服务使用。相对路径由提供方声明，调用方只选择资料 ID。
+
+```yaml
+---
+name: outline
+description: 检查标题层级和目录次序
+x-workbench:
+  version: 1.0.0
+  requires:
+    capabilities: [skills.access.v1]
+  optional:
+    services: [{name: index, version: 1, publisher: sample.lab, contractId: index}]
+    tools: [{plugin: spelling, server: words, rawName: check}]
+  resources:
+    - {id: styles, kind: reference, version: 1.0.0, path: references/styles.md}
+---
+先列出层级缺口。只有选中拼写检查工具时才建议检查拼写。
+```
+
+`requires` 和 `optional` 可列宿主能力、已绑定服务和本次工具范围。消费方的服务声明、发布者、契约、主版本和可调用方法均参与核对。必需项缺失时仍可查看说明，有阅读权限时可单独阅读原文，禁止按指引执行。可选项缺失由消费方按 `limited` 降级。每份技能最多 32 项资源，类型为 `reference`、`template`、`example`。只接受 `references`、`templates`、`examples`、`assets` 目录中的 UTF-8 文本，扩展名限小写 md、txt、csv、json、yaml、yml。单文件至多 1 MiB，单份技能含资料至多 4 MiB。目录不返回文件路径或正文。
+
+工作区和接收服务分别声明 `requires.capabilities` 含 `skills.access.v1`。公共 SDK 只运送数据。正文的作用、同轮合并和冲突解释属于消费方。
+
+| 目的 | 工作区权限 | 服务方法与权限 |
+| --- | --- | --- |
+| 查看说明 | `skills.catalog` | 目标方法声明 `skills`，且调用方原本可调用该方法 |
+| 阅读原文 | 额外声明 `skills.read` | `modes` 含 `read`，服务声明 `skills.read` |
+| 手动使用 | 额外声明 `skills.read`、`skills.manual` | `modes` 含 `manual`，服务声明 `skills.read`、`skills.manual` |
+| 发现自动候选 | 额外声明 `skills.discover` | 只能列出允许自动选择的候选 |
+| 自动使用 | 额外声明 `skills.read`、`skills.discover`、`skills.automatic` | `modes` 含 `automatic`，服务声明 `skills.read`、`skills.automatic` |
+
+例如，排版服务为 `contract.operations.format.skills` 声明 `{"modes":["manual"],"toolSet":"review","selection":"tools"}`。其中 `review` 是该服务已有的 `contract.toolSets` 别名，`tools` 是实际入参中的工具名数组。两项可一并省略，此时没有可用工具。接收方法须有可注册的契约，不能同时承接审批、工具委托、文件选择、旧运行归属、接管交互或回执查询。共享进程的权限和契约逐项声明。
+
+```js
+const provider = await ctx.services.discover('typeset', 1)
+if (!provider?.skillOperations.includes('format')) return
+const entries = await provider.skills('format', {tools, automatic:false})
+// 仅在用户点选当前目录的一项并指定附件后调用
+async function submit(picked) {
+  if (!entries.includes(picked) || !picked.modes.includes('manual')) return
+  const {id, revision, context} = picked
+  const skills = [{id, revision, context, mode:'manual', resources:['styles']}]
+  return provider.call('format', {tools, text}, {skills})
+}
+```
+
+普通调用省略 `skills`。选用时最多 8 项。提交记录含来源身份、版本摘要、当前授权范围、模式和资源 ID。手选优先，同组保持请求顺序。同一技能的重复选择不会扩大附件范围。发起方、接收服务、方法、技能及资料会进入本次宿主确认。拒绝、超时、无审批通道或提交前依赖变化都会阻止交付。一次交付的正文和资料合计按 JSON 字节数限制为 4 MiB。
+
+JavaScript 服务在每次处理函数的第二参数读取 `context.skills`。Rust 服务在解码业务参数前调用 `rmt_service_sdk::skills::take(&mut frame)?`。服务只使用本轮外层消息提供的 `instructions` 和 `resources[].text`，业务参数中的同名字段没有交付资格。技能不能提升工具权限。旧的 `services.skills.v1` 与按命令查正文的接口已撤除，依赖此能力的插件需更新清单和处理函数，旧授权不会转成新选择。示例测试见[两个独立消费方](../src/host/headless/providers/skills.rs)。
 
 ### 写操作与核对
 

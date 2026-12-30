@@ -45,6 +45,15 @@ impl Gateway {
         req.params["admittedAt"] = json!(admitted);
         let mut admission =
             Admission::capture(&catalog, &provider, req, Some(self.tasks.as_ref()))?;
+        if req.params.get("skills").is_some() {
+            admission.skills = Some(skills::Offer::prepare(
+                &catalog,
+                &self.tools.upgrade().ok_or(CHANGED)?,
+                &admission.binding.caller,
+                &provider,
+                req,
+            )?);
+        }
         if crate::plugins::service::delegation::enabled(&provider.contract) {
             admission.reviewed = Some(delegation::Offer::prepare(
                 &catalog,
@@ -63,6 +72,9 @@ impl Gateway {
         let params = &mut req.params;
         let caller = catalog.caller(params).ok_or(CHANGED)?;
         params["callerActivation"] = json!(caller.id());
+        if params.get("skillsFor").is_some() && params.get("verify").is_some() {
+            return Err("技能目录不能同时启动或检查服务。".into());
+        }
         if req.method == "services.list"
             && let Some(verify) = params.get_mut("verify")
         {
@@ -83,6 +95,7 @@ impl Gateway {
 pub(crate) struct Admission {
     pub cancel: Arc<Cancellation>,
     pub reviewed: Option<Box<delegation::Offer>>,
+    pub(super) skills: Option<Box<skills::Offer>>,
     pub(super) binding: Binding,
 }
 
@@ -118,6 +131,14 @@ impl Binding {
 }
 
 impl Admission {
+    pub(crate) fn skill_text(&self) -> Option<&str> {
+        self.skills.as_ref().map(|p| p.text())
+    }
+    pub(crate) fn approve_skills(&mut self) {
+        if let Some(p) = &mut self.skills {
+            p.approve()
+        }
+    }
     pub(crate) fn handover_text(&self) -> Option<&str> {
         self.binding.continuation.as_ref()?.handover_text()
     }
@@ -164,6 +185,7 @@ impl Admission {
         Ok(Self {
             cancel: Default::default(),
             reviewed: None,
+            skills: None,
             binding: Binding {
                 caller,
                 provider: provider.activation.clone(),
@@ -182,6 +204,7 @@ impl Admission {
         Self {
             cancel: Default::default(),
             reviewed: None,
+            skills: None,
             binding: Binding {
                 caller: Activation::sample("client", "caller"),
                 generation: provider.admission().unwrap(),

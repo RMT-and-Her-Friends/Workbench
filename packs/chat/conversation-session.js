@@ -5,7 +5,7 @@ import {conversationWrites} from './conversation-writes.js'
 // to the draft and destination admitted at dispatch, even if focus has moved.
 export function conversationSession({request,uuid,drafts,selection,tools,notify,detail,
   reviewAction,confirmHistory,trace,view={}}) {
-  const {selectedTools,selectedPlugins,startTools,pendingRevocation} = tools
+  const {selectedTools,selectedPlugins,startTools,pendingRevocation,planTurn,consumeSkills} = tools
   const deleting = new Set(), editingPrompts = new WeakSet()
   const preparing = new Set(), dispatches = new Set()
   const failedDeletes = new WeakSet()
@@ -84,12 +84,12 @@ export function conversationSession({request,uuid,drafts,selection,tools,notify,
     } else if (recoveryOnly) return
     if (!unchanged()) return
     const kind = summary ? 'summary' : retry ? 'retry' : 'ask'
-    const tools = summary ? [] : selectedTools(owner)
+    const plan = planTurn(owner,kind)
     const turn = {id:uuid(),chatId:owner?.id ?? uuid(),forkId:uuid(),revision:owner?.revision,
-      kind,content:retry?'':content,tools,base:profile.base,model:profile.model,updated:Date.now()}
+      kind,content:retry?'':content,...plan,base:profile.base,model:profile.model,updated:Date.now()}
     const current = () => unchanged() && owner?.revision === turn.revision &&
       !writer.saving(owner) && !writer.unresolved(owner) && !pendingRevocation(owner) &&
-      (summary || JSON.stringify(tools) === JSON.stringify(selectedTools(owner)))
+      JSON.stringify(plan) === JSON.stringify(planTurn(owner,kind))
     const {ticket,preview} = await request('ai.prepare',turn)
     let dispatched = false
     try {
@@ -102,7 +102,7 @@ export function conversationSession({request,uuid,drafts,selection,tools,notify,
       const creating = !owner || fresh
       const chat = creating ? {id:fresh?turn.forkId:turn.chatId,created:turn.updated,messages:[]} : owner
       // The host persists this turn and acknowledges it before releasing model events.
-      const dispatch = request('ai.generate',{...turn,ticket,decision})
+      const dispatch = request('ai.generate',{...turn,ticket,decision},plan.skills?{skills:plan.skills}:undefined)
       dispatched = true
       dispatches.add(dispatch)
       try {
@@ -119,7 +119,8 @@ export function conversationSession({request,uuid,drafts,selection,tools,notify,
         throw error
       } finally { dispatches.delete(dispatch) }
       if (previous) editingPrompts.delete(previous)
-      if (creating) startTools(chat,owner)
+      consumeSkills(owner??item,plan.skills)
+      if (creating) startTools(chat,owner??item)
       failedDeletes.delete(chat)
       live.begin(chat,turn,previous)
       const consume = !retry || (summary && !recoveryOnly)

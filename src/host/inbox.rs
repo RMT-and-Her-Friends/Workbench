@@ -78,6 +78,7 @@ impl StorageChange {
 enum ReviewTarget {
     Request(Option<Admission>),
     Handover(Admission),
+    Skills(Admission),
     Management(Management),
     Storage(StorageChange),
 }
@@ -216,6 +217,10 @@ impl Inbox {
                 }
                 ReviewTarget::Handover(mut admission) => {
                     admission.approve_handover();
+                    self.forward(tx, raw, Some((&req, admission)))
+                }
+                ReviewTarget::Skills(mut admission) => {
+                    admission.approve_skills();
                     self.forward(tx, raw, Some((&req, admission)))
                 }
                 ReviewTarget::Storage(proposal) => {
@@ -387,7 +392,9 @@ impl Inbox {
                     .and_then(|gateway| gateway.admit(&mut req));
                 match result {
                     Ok((call, _))
-                        if (call.reviewed.is_some() || call.handover_text().is_some())
+                        if (call.reviewed.is_some()
+                            || call.handover_text().is_some()
+                            || call.skill_text().is_some())
                             && self.events.is_none() =>
                     {
                         return Some(host::failure(raw, "notDispatched"));
@@ -430,6 +437,12 @@ impl Inbox {
                     .or_else(|| {
                         admission
                             .as_ref()
+                            .and_then(Admission::skill_text)
+                            .map(crate::review::Plan::skills)
+                    })
+                    .or_else(|| {
+                        admission
+                            .as_ref()
                             .and_then(|call| call.reviewed.as_ref())
                             .map(|o| crate::review::Plan::delegation(o.text()))
                     })
@@ -446,6 +459,9 @@ impl Inbox {
                 } else {
                     match (management, admission) {
                         (Some(p), _) => ReviewTarget::Management(p),
+                        (None, Some(call)) if call.skill_text().is_some() => {
+                            ReviewTarget::Skills(call)
+                        }
                         (None, Some(call)) if call.handover_text().is_some() => {
                             ReviewTarget::Handover(call)
                         }

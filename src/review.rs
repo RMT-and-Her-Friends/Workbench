@@ -138,6 +138,12 @@ impl Plan {
             text: text.into(),
         }
     }
+    pub(crate) fn skills(text: &str) -> Self {
+        Self {
+            kind: "skills",
+            text: text.into(),
+        }
+    }
     pub(crate) fn delegation(text: &str) -> Self {
         Self {
             kind: "delegation",
@@ -270,6 +276,9 @@ fn grant_summary(runtime: &Value) -> String {
             Some("journal.write") => "写入日志",
             Some("tools.catalog") => "读取工具目录",
             Some("tools.remember") => "保存工具授权",
+            Some("skills.read") => "读取逐次核准的技能与资源",
+            Some("skills.manual") => "使用本次手选的技能",
+            Some("skills.automatic") => "在本次确认范围内自动选择技能",
             Some("service.inputs") => inputs.as_str(),
             _ => "其他平台权限",
         });
@@ -323,6 +332,11 @@ fn frontend_scope(frontend: &Value) -> String {
             "configuration" => "配置".into(),
             "tools.catalog" => "工具目录".into(),
             "tools.manage" => "管理工具".into(),
+            "skills.catalog" => "查看技能目录".into(),
+            "skills.discover" => "发现可自动匹配的技能".into(),
+            "skills.read" => "请求将选定技能与资源交给服务".into(),
+            "skills.manual" => "提出本次手选技能".into(),
+            "skills.automatic" => "提出本次自动选择范围".into(),
             "clipboard.write" => "写剪贴板".into(),
             "tasks.service" => format!("管理 {} 任务", label(&frontend["taskService"])),
             "tasks.own" => "自身任务".into(),
@@ -592,6 +606,7 @@ impl Pending {
             "delegation" => "若梦兔 · 确认一次工具委托",
             "binding" => "若梦兔 · 选择服务提供方",
             "handover" => "若梦兔 · 接管任务交互",
+            "skills" => "若梦兔 · 仅本次交付技能",
             _ => return Err(raw),
         };
         #[cfg(all(windows, debug_assertions, feature = "architecture-e2e"))]

@@ -1,3 +1,4 @@
+import {workspaceManagement} from './workspace-management.mjs'
 import {aiFile} from './plugin-data.mjs'
 import {policySource,trustFixtureMacro} from './windows.mjs'
 // Full local plugin lifecycle with a real WebView, a loopback model and a disposable stdio service.
@@ -47,7 +48,19 @@ const description = '概括用户的输入'
 const command = '/demo:summarize 你好'
 const schema = 'https://agent-plugins.org/schemas/1.1.0/'
 const args = {text:'本机回显'}
-let app, failure, turn = 0
+let app, page, failure, turn = 0
+const workspace=async id=>{
+  page=await app.main.workspace('rmt-'+id)
+  await wait('workspace '+id,element(role(id==='macro'?'home-macro-new':'composer'))+'?.disabled===false')
+}
+const start=async profile=>{
+  app=await launch({home:profile,port})
+  await workspace('chat')
+}
+async function toggleDemo(enabled){
+  await workspaceManagement(app).toggle('demo',enabled)
+  await workspace('chat')
+}
 
 function respond({messages,tools}) {
   const last = messages.at(-1)
@@ -108,7 +121,7 @@ const provider = createServer(async (req,res)=>{
   } catch (error) { failure ??= error; res.writeHead(400).end() }
 })
 
-const ui = expression => app.main.eval(expression)
+const ui = expression => page.eval(expression)
 const role = name => '[data-role="'+name+'"]'
 const element = selector => `document.querySelector(${JSON.stringify(selector)})`
 const visible = selector => `[...document.querySelectorAll(${JSON.stringify(selector)})].find(e=>!e.disabled && e.getClientRects().length)`
@@ -121,14 +134,13 @@ async function click(name,selector=role(name)) {
   await ui(visible(selector)+'.click(); true')
 }
 async function send(value,expected) {
-  await setValue(app.main,role('composer'),value)
+  await setValue(page,role('composer'),value)
   await click('send')
   if (expected) await complete(expected)
 }
 const complete = expected => wait(expected,`!${visible(role('stop'))} &&
     document.querySelector('.messages article:last-child')?.textContent.includes(${JSON.stringify(expected)})`)
-const plugin = action => 'button[data-plugin="demo"]'+role('plugin-'+action)
-const skillBox = 'input[data-tool^="skill__"]', echoBox = 'input[data-tool$="__echo"]'
+const skillBox = 'input[data-tool^="@skill/"]', echoBox = 'input[data-tool$="__echo"]'
 const echoPolicy = 'select[data-role="tool-policy"][data-tool$="__echo"]'
 const skillHint = 'button[data-skill="/demo:summarize"]'
 async function plugins() {
@@ -167,20 +179,20 @@ try {
   provider.listen(0,'127.0.0.1')
   await once(provider,'listening')
   assert.equal((await getTargets(port)).length,0,'test port occupied')
-  app = await launch({home,port})
+  await start(home)
   await click('settings')
   await wait('settings opened','!!'+visible(role('base')))
-  await setValue(app.main,role('base'),'http://127.0.0.1:'+provider.address().port+'/v1')
-  await setValue(app.main,role('model'),'local-plugins')
+  await setValue(page,role('base'),'http://127.0.0.1:'+provider.address().port+'/v1')
+  await setValue(page,role('model'),'local-plugins')
   await click('save-settings')
   await wait('settings closed','!'+visible(role('save-settings')))
   await plugins()
-  await wait('plugin discovered disabled','!!'+visible(plugin('enable')))
-  const trust = await ui(element(plugin('enable'))+'.closest(".plugin-row").textContent')
-  assert.ok(trust.includes('信任并启用') && trust.includes(root) && trust.includes('local') && trust.includes('当前用户权限'))
   assert.deepEqual(events(),[])
   assert.ok(!await ui(`!!${element(skillBox+','+echoBox)}`))
-  await click('trust demo',plugin('enable'))
+  await hide()
+  await toggleDemo(true)
+  assert.ok(app.reviews.some(row=>row.kind==='enable'&&row.text.includes('插件　demo')))
+  await plugins()
   await wait('enabled components',`!!${element(skillBox)} && !!${element(echoBox)}`)
   const [started] = events()
   assert.equal(started.cwd,root)
@@ -193,33 +205,49 @@ try {
   await hide()
   console.log('PASS opt-in, portable stdio variables and working directory, unsupported transport isolated')
 
+  await workspace('macro')
   await click('macro-new')
   await click('macro-add')
   const echoAction = '[data-macro-tool$="__echo"]'
   await wait('declared macro action','!!'+visible(echoAction))
   assert.equal(await ui(element(echoAction)+'.closest("details").querySelector("summary span").textContent'),'示例')
   assert.ok(!await ui('!!'+element('[data-macro-tool$="__chat_only"]')),'undeclared tool must be absent from macro actions')
+  await workspace('chat')
   await click('new chat',role('new-chat')+','+role('new-chat-compact'))
   await wait('return from macro editor','!!'+visible(role('composer')))
   assert.deepEqual(events(),[started],'browsing actions must not call the plugin')
   console.log('PASS plugin tools in chat and explicit per-tool macro actions')
 
-  await setValue(app.main,role('composer'),'/概括')
+  await setValue(page,role('composer'),'/概括')
   await click('manual skill',skillHint)
   assert.equal(await ui(element(role('composer'))+'.value'),'/demo:summarize ')
   assert.equal(turn,0)
+  const skillReviews=()=>app.reviews.filter(r=>r.kind==='skills')
+  app.denyNextReview('skills')
+  await send(command)
+  await until('declined skill request',()=>skillReviews().length===1)
+  await wait('draft after denial',element(role('send'))+'.disabled===false')
+  assert.equal(await ui(element(role('composer'))+'.value'),command)
+  assert.equal(turn,0)
   await send(command,'已手动加载')
-  await send('下一轮','普通回答')
+  assert.equal(skillReviews().length,2)
+  assert.ok(skillReviews()[1].text.includes('手选使用'))
+  await send('/demo:summarize 下一轮','普通回答')
+  assert.equal(skillReviews().length,2,'plain text may not request skills')
   await click('tool-toggle')
   await click('tool-select-all')
   assert.ok(!await ui(`${element(skillBox)}.checked || ${element(echoBox)}.checked`))
   await click('tool-clear')
   await click('skill',skillBox)
   await click('external',echoBox)
+  await wait('skill scope refreshed',element(skillBox)+'?.checked && !'+element(skillBox)+'.disabled')
   await hide()
   await send('启用技能并调用回显')
   await wait('external approval','!!'+visible(role('allow-once')))
-  assert.equal(turn,4,'loading skill must not prompt or grant execution rights')
+  assert.equal(turn,4)
+  assert.equal(skillReviews().length,3)
+  assert.ok(skillReviews()[2].text.includes('允许自动选择'))
+  assert.ok(skillReviews().every(r=>!r.text.includes(instructions)))
   assert.equal(events().length,1,'tool ran before approval')
   await click('allow-once')
   await complete('插件调用完成')
@@ -233,9 +261,9 @@ try {
   assert.equal(saved.length,1)
   const history = readFileSync(path.join(chats,saved[0]),'utf8')
   assert.ok(history.includes(command) && !history.includes(instructions))
-  app = await launch({home,port})
+  await start(home)
   await plugins()
-  await wait('enabled after restart','!!'+visible(plugin('disable')))
+  await wait('enabled after restart','!!'+visible(echoBox))
   assert.deepEqual(events().slice(2),[started])
   assert.equal(turn,5)
   await click('external',echoBox)
@@ -249,7 +277,7 @@ try {
   await echo('新对话重新确认','allow-always')
   assert.equal((await app.close()).code,0)
   app = undefined
-  app = await launch({home,port})
+  await start(home)
   await click('tool-manage')
   await wait('persisted tool policy',`${element(echoPolicy)}?.value === 'approve'`)
   await click('external',echoBox)
@@ -257,23 +285,25 @@ try {
   await echo('重启后沿用授权')
   await click('tool-manage')
   await ui(`${element(echoPolicy)}.dataset.beforeChange = 'true'`)
-  await setValue(app.main,echoPolicy,'prompt','change')
+  await setValue(page,echoPolicy,'prompt','change')
   await wait('prompt policy applied',`${element(echoPolicy)}?.value === 'prompt' &&
     !${element(echoPolicy)}.dataset.beforeChange && ${element(echoBox)}.checked`)
   await hide()
   await echo('恢复每次询问','allow-once')
   await plugins()
-  await setValue(app.main,role('policy-source'),'global','change')
-  await setValue(app.main,echoPolicy,'deny','change')
+  await setValue(page,role('policy-source'),'global','change')
+  await setValue(page,echoPolicy,'deny','change')
   await wait('global denial persisted',`!${element(role('tool-refresh'))}.disabled && ${element(echoPolicy)}?.value === 'deny' && !${element(echoPolicy)}.disabled`)
-  await setValue(app.main,role('policy-source'),await policySource(app.main,'ai','interactive'),'change')
+  await setValue(page,role('policy-source'),await policySource(app.main,'ai','interactive'),'change')
   await wait('denied tool cannot be selected',`${element(echoBox)}?.disabled && !${element(echoBox)}.checked`)
   console.log('PASS chat-scoped approval, persistent permission across restart, revocation and blocked selection')
 
-  await click('disable demo',plugin('disable'))
-  await wait('disabled components',`!!${element(plugin('enable'))} && !${element(skillBox+','+echoBox)}`)
   await hide()
-  await setValue(app.main,role('composer'),'/')
+  await toggleDemo(false)
+  await plugins()
+  await wait('disabled components',`!${element(skillBox+','+echoBox)}`)
+  await hide()
+  await setValue(page,role('composer'),'/')
   assert.ok(!await ui('!!'+element(skillHint)))
   assert.equal(turn,15)
   assert.equal((await app.close()).code,0)
@@ -294,21 +324,31 @@ try {
   const steps = ['第一步','第二步'].map((text,i)=>({
     id:'step'+i,kind:'tool',plugin:'demo',server:'demo/separate',rawName:'echo',args:{text}
   }))
-  await mkdir(path.join(home,'macros'),{recursive:true})
-  await writeFile(path.join(home,'macros','library.json'),JSON.stringify({version:1,items:[
+  const isolated=path.join(temp,'isolated')
+  const {cp}=await import('node:fs/promises')
+  await cp(root,path.join(isolated,'plugins','demo'),{recursive:true})
+  await mkdir(path.join(isolated,'macros'),{recursive:true})
+  await writeFile(path.join(isolated,'macros','library.json'),JSON.stringify({version:1,items:[
     {id:'separate',kind:'macro',parent:null,name:'独立实例',steps}
   ]}))
-  app = await launch({home,port})
+  await start(isolated)
+  await click('settings')
+  await wait('settings opened','!!'+visible(role('base')))
+  await setValue(page,role('base'),'http://127.0.0.1:'+provider.address().port+'/v1')
+  await setValue(page,role('model'),'local-plugins')
+  await click('save-settings')
+  await wait('settings closed','!'+visible(role('save-settings')))
+  await toggleDemo(true)
   await plugins()
-  await click('trust isolated service',plugin('enable'))
   await wait('isolated service policy visible',`${element('[data-server="demo/separate"]')}?.textContent.includes('独立 · 按需启动 · 并发上限 1')`)
   await click('external',echoBox)
   await hide()
   await send('独立对话')
   await click('allow-once')
   await complete('已回显独立对话')
+  await workspace('macro')
   await click('open isolated macro','[data-macro-id="separate"]')
-  await reviewFixtureTools(app.main,steps)
+  await reviewFixtureTools(page,steps)
   await trustFixtureMacro(ui,'separate')
   for (let i=0;i<2;i++) {
     await click('macro-run')

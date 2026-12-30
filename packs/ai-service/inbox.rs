@@ -28,6 +28,7 @@ impl Inbox {
         request: Request,
         repair_owner: Option<String>,
         cancelled: Arc<AtomicBool>,
+        skills: Vec<crate::native::skills::Guide>,
     ) -> Option<Result<Value, String>> {
         let job = request.params["id"].as_str().unwrap_or_default();
         self.live.retain(|_, weak| weak.strong_count() > 0);
@@ -72,6 +73,7 @@ impl Inbox {
                 request,
                 stop,
                 repair_owner,
+                skills,
             })
             .is_err()
         {
@@ -114,7 +116,7 @@ mod tests {
             let flag = Arc::new(AtomicBool::new(false));
             assert!(
                 inbox
-                    .dispatch(&tx, command("page", method), None, flag.clone())
+                    .dispatch(&tx, command("page", method), None, flag.clone(), vec![])
                     .is_none()
             );
             let queued = rx.recv().unwrap();
@@ -137,7 +139,8 @@ mod tests {
                     &tx,
                     command("page", "ai.generate"),
                     None,
-                    Default::default()
+                    Default::default(),
+                    vec![]
                 )
                 .is_none()
         );
@@ -146,7 +149,13 @@ mod tests {
         events.finish(json!({"error":null}), || {});
         assert_eq!(
             inbox
-                .dispatch(&tx, command("page", "ai.stop"), None, Default::default())
+                .dispatch(
+                    &tx,
+                    command("page", "ai.stop"),
+                    None,
+                    Default::default(),
+                    vec![]
+                )
                 .unwrap()
                 .unwrap(),
             json!({"settled":true})
@@ -158,19 +167,37 @@ mod tests {
         let mut inbox = Inbox::default();
         assert!(
             inbox
-                .dispatch(&tx, command("a", "ai.generate"), None, Default::default())
+                .dispatch(
+                    &tx,
+                    command("a", "ai.generate"),
+                    None,
+                    Default::default(),
+                    vec![]
+                )
                 .is_none()
         );
         let active = rx.recv().unwrap().stop.unwrap();
         assert!(
             inbox
-                .dispatch(&tx, command("b", "ai.generate"), None, Default::default())
+                .dispatch(
+                    &tx,
+                    command("b", "ai.generate"),
+                    None,
+                    Default::default(),
+                    vec![]
+                )
                 .is_none()
         );
         for epoch in ["b", "a"] {
             assert_eq!(
                 inbox
-                    .dispatch(&tx, command(epoch, "ai.stop"), None, Default::default())
+                    .dispatch(
+                        &tx,
+                        command(epoch, "ai.stop"),
+                        None,
+                        Default::default(),
+                        vec![]
+                    )
                     .unwrap()
                     .unwrap(),
                 Value::Null
@@ -192,13 +219,19 @@ mod tests {
         let mut inbox = Inbox::default();
         assert!(
             inbox
-                .dispatch(&tx, command("a", "ai.read"), None, Default::default())
+                .dispatch(
+                    &tx,
+                    command("a", "ai.read"),
+                    None,
+                    Default::default(),
+                    vec![]
+                )
                 .is_none()
         );
         for op in ["ai.generate", "runtime.idle"] {
             assert!(
                 inbox
-                    .dispatch(&tx, command("a", op), None, Default::default())
+                    .dispatch(&tx, command("a", op), None, Default::default(), vec![])
                     .unwrap()
                     .is_err()
             );
@@ -206,7 +239,13 @@ mod tests {
         drop(rx.recv().unwrap());
         assert!(
             inbox
-                .dispatch(&tx, command("a", "ai.generate"), None, Default::default())
+                .dispatch(
+                    &tx,
+                    command("a", "ai.generate"),
+                    None,
+                    Default::default(),
+                    vec![]
+                )
                 .is_none()
         );
         assert!(rx.recv().unwrap().stop.is_some());

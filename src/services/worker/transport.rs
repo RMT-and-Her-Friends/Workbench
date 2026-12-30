@@ -208,7 +208,7 @@ impl Process {
                 if !c.phase.online() {
                     continue;
                 }
-                let Ok(frame) = q.frames.try_recv() else {
+                let Ok(mut frame) = q.frames.try_recv() else {
                     continue;
                 };
                 progressed = true;
@@ -217,7 +217,7 @@ impl Process {
                 }
                 if frame["epoch"] == "runtime"
                     && let Some(id) = frame["id"].as_u64()
-                    && !c.dispatchable(id)
+                    && !c.dispatchable(id, &mut frame)
                 {
                     continue;
                 }

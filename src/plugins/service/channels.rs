@@ -112,7 +112,14 @@ pub(super) fn validate_policy(runtime: &Value) -> Result<(), String> {
             items.iter().any(|v| {
                 !matches!(
                     v.as_str(),
-                    Some("journal.write" | "tools.catalog" | "tools.remember")
+                    Some(
+                        "journal.write"
+                            | "tools.catalog"
+                            | "tools.remember"
+                            | "skills.read"
+                            | "skills.manual"
+                            | "skills.automatic"
+                    )
                 )
             })
         }) || contract.get("startup").is_some()

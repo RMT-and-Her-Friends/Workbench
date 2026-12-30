@@ -87,12 +87,14 @@ impl<'a> Broker<'a> {
     }
     fn authorize(&self, op: &str) -> Result<(), String> {
         let permission = match op {
-            "snapshot" | "skill" => "tools.catalog",
+            "snapshot" => "tools.catalog",
             "remember" => "tools.remember",
             "log" => "journal.write",
             // Entries and shortcuts are checked against the precise grant below.
             // An invocation can only reference a batch issued on this connection.
-            _ => return Ok(()),
+            "shortcuts" | "entries" | "invoke" | "toolStatus" | "checked" | "cancel"
+            | "release" => return Ok(()),
+            _ => return Err("未知平台操作".into()),
         };
         if !self.provider.permissions.contains(permission) {
             return Err(format!("未声明服务权限 {permission}"));
@@ -152,10 +154,6 @@ impl<'a> Broker<'a> {
                     Ok(None)
                 }
                 "snapshot" => Ok(Some(registry.snapshot())),
-                "skill" => {
-                    let command = v["command"].as_str().ok_or("缺少技能指令")?;
-                    Ok(Some(Value::String(registry.skill(command)?)))
-                }
                 "toolStatus" => {
                     let mode = v["mode"].as_str().ok_or("缺少工具集")?;
                     let grant = self.tool_sets.get(mode).ok_or("未知工具集")?;
@@ -409,7 +407,7 @@ mod tests {
         assert!(richer.input.is_some());
         assert!(richer.authorize("log").is_ok());
         assert!(richer.authorize("snapshot").is_ok());
-        assert!(richer.authorize("skill").is_ok());
+        assert!(richer.authorize("skill").is_err());
         assert!(richer.authorize("remember").is_err());
         assert!(limited.authorize("snapshot").is_err());
     }

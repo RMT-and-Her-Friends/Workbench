@@ -100,14 +100,6 @@ impl Registry {
     pub fn snapshot(&self) -> Value {
         rpc(json!({"op":"snapshot"}), None).unwrap_or(Value::Null)
     }
-    /// Fetch the body of a manual skill. Callers own their input format.
-    pub fn skill(&self, command: &str) -> Result<String, String> {
-        let value = rpc(json!({"op":"skill","command":command}), None)?;
-        value
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| "技能响应无效".into())
-    }
     /// The mode is an alias in this service's contract.toolSets.
     pub fn tools(&self, mode: &str) -> Vec<Entry> {
         self.collect(mode, None)

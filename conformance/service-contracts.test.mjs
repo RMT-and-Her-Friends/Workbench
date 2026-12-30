@@ -194,3 +194,35 @@ test('an installed declaration is inspected before the workspace mounts',async()
   assert.equal(clock.supports('extra'),false)
   sdk.dispose()
 })
+
+test('a skill directory is pinned to the declared method and choices travel outside business data',async()=>{
+  let client
+  const queries=[],calls=[]
+  const runtime=createWorkbench({
+    load:async()=>({manifest:{permissions:['skills.catalog','skills.read','skills.manual'],
+      uses:{format:1},servicePermissions:{format:['format.read']}}}),
+    report:assert.fail,platform:{context:()=>({}),isolate:ctx=>{client=ctx},
+      serviceCatalog:async q=>{
+        if(q.skillsFor){queries.push(q);return [{id:'sample',revision:'v1'}]}
+        return [{name:'format',version:1,stamp:'program',activationId:'worker',operations:['run','status'],skillOperations:['run']}]
+      },
+      callService:args=>calls.push(args)
+    }
+  })
+  await runtime.sync([{name:'editor',stamp:'v3',enabled:true,frontend:true,activationId:'activated'}])
+  const api=await client.services.discover('format',1)
+  assert.deepEqual(api.skillOperations,['run'])
+  assert.deepEqual(await api.skills('run',{tools:['spell']}),[{id:'sample',revision:'v1'}])
+  assert.deepEqual(queries,[{caller:'editor',stamp:'v3',callerActivation:'activated',skillsFor:{
+    service:'format',version:1,operation:'run',stamp:'program',activationId:'worker',automatic:false,tools:['spell']}}])
+  await assert.rejects(api.skills('status'))
+  await assert.rejects(api.skills('run',{automatic:true}))
+  const selection=[{id:'sample',mode:'manual',revision:'v1'}]
+  await api.call('run',{text:'word'},{skills:selection})
+  await api.call('run',{skills:selection})
+  assert.deepEqual(calls[0].skills,selection)
+  assert.deepEqual(calls[0].params,{text:'word'})
+  assert.equal(Object.hasOwn(calls[1],'skills'),false)
+  assert.equal(queries.length,1)
+  await runtime.dispose()
+})

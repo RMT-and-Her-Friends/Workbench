@@ -6,7 +6,7 @@ import {request,runtimeEvents,listen} from './bridge.js'
 import {chatExecutor} from './task-provider.js'
 import {find,role,detail,tool,glyph,notify,confirmAction,side,revealGroup,dismissOverlay,sideContext} from '../../sdk/workspace.js'
 import {editSettings,pickModel} from './settings.js'
-import {attachToolPicker,switchDraftTools,startTools,selectedTools,selectedPlugins,pendingRevocation,toolControls} from './tools.js'
+import {attachToolPicker,switchDraftTools,startTools,selectedTools,selectedPlugins,pendingRevocation,toolControls,planTurn,consumeSkills} from './tools.js'
 import {traceReceipt,toolTrace} from './trace.js'
 import {interruptSteps} from './generations.js'
 import {markdown} from './markdown.js'
@@ -20,7 +20,7 @@ export async function activate(ctx){
   ctx.workspace.bindKeys(keymap)
   const {uuid,commands,collapse}=ctx.workspace
   const taskService=ctx.tasks
-  ctx.onDispose(attachToolPicker(provider.toolSources.interactive))
+  ctx.onDispose(attachToolPicker(provider))
   role('model-picker').append(glyph('down'))
   role('rename').append(glyph('pen'))
   const main = find('main'), thread = find('.thread'), messages = find('.messages'), nav = find('nav')
@@ -48,7 +48,7 @@ export async function activate(ctx){
   const session = conversationSession({
     request,uuid,drafts,notify,detail,reviewAction,confirmHistory,trace:traceReceipt,
     selection:()=>({owner:active,item:composing,profile:settings,draft:composer.value,closing}),
-    tools:{selectedTools,selectedPlugins,startTools,pendingRevocation},
+    tools:{selectedTools,selectedPlugins,startTools,pendingRevocation,planTurn,consumeSkills},
     view:{
       configure,history:historyList,dispatch:()=>history.cancel(),
       controls:chat=>{if (chat===active) controls()},
@@ -191,7 +191,7 @@ export async function activate(ctx){
 
   function controls() {
     const job = jobs.get(active), busy = !!job
-    toolControls(active,busy)
+    toolControls(active,busy||preparing.has(active))
     const stopButton = role('stop')
     stopButton.hidden = !busy
     stopButton.disabled = !!job?.stopping
@@ -352,7 +352,7 @@ export async function activate(ctx){
   }
 
   runtimeEvents.addEventListener('catalog',({detail}) => {
-    if (settings) toolControls(active,jobs.has(active))
+    if (settings) toolControls(active,jobs.has(active)||preparing.has(active))
   })
   runtimeEvents.addEventListener('ai.tool',({detail})=>session.tool(detail))
   runtimeEvents.addEventListener('ai.delta',({detail})=>session.delta(detail))

@@ -90,6 +90,10 @@ function delegation(contract,method){
     fields:method.result?.required}
 }
 
+function skillScope(contract,rule){
+  return {selection:rule.selection,tools:contract.permissions?.toolSets?.[rule.toolSet]}
+}
+
 function contractChanges(before,after,record){
   if((before.lifecycle?.publisher||after.lifecycle?.publisher)&&
     (before.lifecycle?.publisher!==after.lifecycle?.publisher||
@@ -133,6 +137,11 @@ function contractChanges(before,after,record){
     if(!Object.hasOwn(after.methods??{},name))continue
     if(!same(delegation(before,before.methods[name]),delegation(after,after.methods[name])))
       record('major','methods.'+name+' 的委托条件、工具目标或交付字段不再匹配旧调用方','service')
+    const old=before.methods[name].skills,now=after.methods[name].skills
+    if(old&&(!now||absent(old.modes,now.modes).length||!same(skillScope(before,old),skillScope(after,now))))
+      record('major','methods.'+name+' 不再接受原技能模式或原工具选择范围','service')
+    else if(now&&(!old||absent(now.modes,old.modes).length))
+      record('minor','methods.'+name+' 新增可选技能交付模式','service')
   }
   const oldOutputs=before.permissions?.delegatedOutputs,newOutputs=after.permissions?.delegatedOutputs
   for(const tool of names(oldOutputs)){

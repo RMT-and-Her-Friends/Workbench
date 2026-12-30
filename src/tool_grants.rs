@@ -274,7 +274,7 @@ impl ToolSet {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash, Deserialize, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Deserialize, serde::Serialize, Debug)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Tool {
     pub plugin: String,
@@ -285,7 +285,7 @@ impl Tool {
     pub fn valid(&self) -> bool {
         valid_tool_id(&self.plugin) && valid_tool_id(&self.server) && valid_tool_id(&self.raw_name)
     }
-    fn matches(&self, spec: &Value) -> bool {
+    pub(crate) fn matches(&self, spec: &Value) -> bool {
         spec["plugin"] == self.plugin
             && spec["rawName"] == self.raw_name
             && spec["server"].as_str().is_some_and(|id| {

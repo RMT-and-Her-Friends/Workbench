@@ -38,7 +38,7 @@
       "services.recovery.v1",
       "tasks.interruptions.v1",
       "services.toolFilters.v1",
-      "services.skills.v1",
+      "skills.access.v1",
       "services.inputs.v1",
       "services.storage.v1",
       "services.identity.v1",

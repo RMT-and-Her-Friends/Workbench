@@ -196,17 +196,19 @@ addEventListener('message',async function init(event){
       const info=await call('discover',id,v)
       if(!info)return undefined
       const operations=Object.freeze(info.operations)
+      const skillOperations=Object.freeze(info.skillOperations??[])
       return Object.freeze({version:v,registration:info.registration,contractId:info.contractId,
+        skillOperations,skills:(op,options)=>call('skills',id,v,op,options,{...info.provider,skillOperations}),
         providerName:info.providerName,publisher:info.publisher,toolSources:Object.freeze({...info.toolSources}),operations,supports:op=>operations.includes(op),
         call:(op,data,opts)=>services.call(id,v,op,data,opts,info.provider),
         on:(topic,fn)=>services.subscribe(id,v,topic,fn,info.provider)})
     },
-    async call(id,v,op,data,{timeout,signal}={},provider){
+    async call(id,v,op,data,{timeout,signal,skills}={},provider){
       signal?.throwIfAborted()
       const token=++serial
       const cancel=()=>call('cancel',token).catch(fail)
       signal?.addEventListener('abort',cancel,{once:true})
-      try{return await call('call',id,v,op,data,timeout,token,provider)}
+      try{return await call('call',id,v,op,data,timeout,token,provider,skills)}
       finally{signal?.removeEventListener('abort',cancel)}
     },
     subscribe:(id,v,topic,fn,provider)=>listen('subscribe',[id,v,topic,provider],fn),

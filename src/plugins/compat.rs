@@ -84,7 +84,6 @@ fn incompatible_plugins_stay_visible_without_granting_or_erasing_trust() {
     let restored = load(None).unwrap();
     assert!(!restored.plugins[1].enabled);
     assert_eq!(restored.skills().count(), 0);
-    assert!(restored.skill("/demo:test").is_err());
     assert!(load(change(plugin.stamp.clone())).is_err());
     assert_eq!(fs::read_to_string(&prefs).unwrap(), saved);
 
@@ -98,6 +97,9 @@ fn incompatible_plugins_stay_visible_without_granting_or_erasing_trust() {
         load(change(plugin.stamp.clone())).unwrap().skills().count(),
         1
     );
-    load(None).unwrap().skill("/demo:test").unwrap();
+    assert_eq!(
+        load(None).unwrap().skills().next().unwrap().command,
+        "/demo:test"
+    );
     fs::remove_dir_all(home).unwrap();
 }

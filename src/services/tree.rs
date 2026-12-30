@@ -69,7 +69,9 @@ mod platform {
     use windows::Win32::{Foundation::HANDLE, System::JobObjects::*};
 
     pub fn configure(command: &mut Command) {
-        command.creation_flags(0x08000000);
+        // Every managed command has explicit stdio. CREATE_NO_WINDOW still
+        // allocates an attachable console, unlike a detached MCP transport.
+        command.creation_flags(windows::Win32::System::Threading::DETACHED_PROCESS.0);
     }
 
     pub struct Group(OwnedHandle);

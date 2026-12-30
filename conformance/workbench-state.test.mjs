@@ -50,7 +50,7 @@ test('startup offers only new proposals and never remembers a grant in browser s
 })
 
 // Exercise the same session used by the WebView. IPC snapshots the payload at dispatch.
-function conversation(host, reviewAction) {
+function conversation(host, reviewAction, choices={}) {
   const chat = {id:'a',title:'example',created:1,updated:1,messages:[
     {role:'user',content:'question'}, {role:'assistant',content:'original',status:'done'}
   ]}
@@ -58,10 +58,10 @@ function conversation(host, reviewAction) {
   const drafts = draftBook({storage:()=>({length:0,setItem:noop,removeItem:noop}),report:assert.fail})
   const composing=drafts.open(chat), composer={value:''}, profile={model:'local',base:'local'}
   const session = conversationSession({
-    request:async (method,params)=>{
+    request:async (method,params,options)=>{
       calls.push(method)
       const snapshot = structuredClone(params)
-      const result = await host(method,snapshot)
+      const result = await host(method,snapshot,structuredClone(options))
       if (method === 'ai.prepare') return result ?? {ticket:'one-use'}
       if (method === 'ai.generate') return result ?? {title:chat.title,revision:'started'}
       if (method === 'ai.put') {
@@ -72,7 +72,8 @@ function conversation(host, reviewAction) {
     },
     uuid:()=>'turn',drafts,reviewAction,notify:noop,detail:e=>e.message,
     selection:()=>({owner:chat,item:composing,draft:composer.value,profile,closing:false}),
-    tools:{startTools:noop,pendingRevocation:()=>null,selectedTools:()=>[],selectedPlugins:()=>new Set()},
+    tools:{startTools:noop,pendingRevocation:()=>null,selectedTools:()=>[],selectedPlugins:()=>new Set(),
+      planTurn:()=>({tools:[]}),consumeSkills:noop,...choices},
     view:{admitted:({consume})=>{if(consume)composer.value=''}}
   })
   return {...session,chat,calls,disk,composing,composer,drafts,
@@ -85,6 +86,36 @@ function conversation(host, reviewAction) {
     }
   }
 }
+
+test('skill choices accompany only the reviewed send and are consumed after the receipt',async()=>{
+  for(const result of ['changed','denied','ok']){
+    const skill={id:'sample',context:'first',revision:'one',mode:'manual',resources:[]}
+    let current=skill, consumed=0
+    const f=conversation(async (method,params,options)=>{
+      if(method==='ai.prepare'){
+        assert.deepEqual(params.skills,[skill])
+        assert.equal(options,undefined)
+        if(result==='changed')current={...skill,context:'second'}
+      }
+      if(method==='ai.generate'){
+        assert.equal(consumed,0)
+        assert.deepEqual(params.skills,[skill])
+        assert.deepEqual(options,{skills:[skill]})
+        if(result==='denied')throw Error('cancel')
+      }
+    },undefined,{
+      planTurn:(_chat,kind)=>kind==='ask'?{tools:[],skills:[current]}:{tools:[]},
+      consumeSkills:(owner,skills)=>{assert.equal(owner,f.chat);assert.deepEqual(skills,[skill]);consumed++}
+    })
+    f.composer.value='/demo:check question'
+    await f.send()
+    assert.deepEqual(f.calls,result==='changed'?['ai.prepare','ai.discard']:['ai.prepare','ai.generate'])
+    assert.equal(consumed,result==='ok'?1:0)
+    assert.equal(f.composer.value,result==='ok'?'':'/demo:check question')
+    assert.equal(JSON.stringify(f.chat).includes('first'),false)
+    if(result==='ok')f.emit('ai.done',{})
+  }
+})
 
 test('interrupted tool turns require a decision and do not duplicate the instruction on explicit resend',async()=>{
   for (const decision of ['', 'resend-tools', 'summarize-tools']) {

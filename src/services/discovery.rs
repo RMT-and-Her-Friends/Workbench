@@ -119,6 +119,9 @@ impl Hub {
 
     fn describe(&self, request: &Request) -> Result<Value, String> {
         let catalog = self.directory.snapshot();
+        if request.params.get("skillsFor").is_some() {
+            return skills::list(&catalog, &self.tools, &request.params);
+        }
         let providers = catalog.runtimes();
         let describe = |consumer: Option<(&Activation, &Value)>| {
             let sources = consumer
@@ -200,7 +203,20 @@ impl Hub {
             if !access.listed() {
                 return None;
             }
-            info["operations"] = json!(access.operations());
+            let operations = access.operations();
+            if manifest["permissions"]
+                .as_array()
+                .is_some_and(|p| p.iter().any(|v| v == "skills.catalog"))
+            {
+                info["skillOperations"] = json!(
+                    operations
+                        .iter()
+                        .copied()
+                        .filter(|op| p.contract["operations"][*op].get("skills").is_some())
+                        .collect::<Vec<_>>()
+                );
+            }
+            info["operations"] = json!(operations);
             if let Some(sources) = sources {
                 info["toolSources"] =
                     sources.for_service(&p.activation.name, &p.activation.stamp, &p.id, p.version);

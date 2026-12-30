@@ -110,7 +110,7 @@ pub fn digest(contract: &Value) -> String {
     let delegated = contract["operations"].as_object().is_some_and(|methods| {
         methods
             .values()
-            .any(|rule| rule.get("delegation").is_some())
+            .any(|rule| rule.get("delegation").is_some() || rule["skills"].get("toolSet").is_some())
     });
     let mut wire = contract.clone();
     if let Some(fields) = wire.as_object_mut() {
@@ -146,6 +146,7 @@ pub fn digest(contract: &Value) -> String {
                             | "approval"
                             | "runAuthority"
                             | "delegation"
+                            | "skills"
                             | "task"
                     )
                 });

@@ -49,9 +49,6 @@ impl Plugin {
                 .and_then(|m| m["manifest"]["permissions"].as_array())
                 .is_some_and(|p| p.iter().any(|v| v == kind))
     }
-    fn workspace_owner(&self) -> &str {
-        self.owner.location().file_name().unwrap().to_str().unwrap()
-    }
 }
 
 impl Store {
@@ -91,7 +88,7 @@ impl Store {
     }
 
     fn open(p: &Plugin) -> Result<Self, String> {
-        let owner = p.workspace_owner();
+        let owner = p.source_id();
         // A retirement operation already binds the owner and its preceding
         // generation. Preserve existing import ids for never-cleared stores.
         let namespace = p.owner.prepare()?.unwrap_or_else(|| owner.to_owned());

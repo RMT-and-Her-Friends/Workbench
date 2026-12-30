@@ -122,7 +122,8 @@ fn generate(
             .clone()
     };
     let cancelled = events.cancelled.clone();
-    let agent = Agent::new(selection, grants, entries, cancelled.clone())?;
+    let agent = Agent::new(selection, grants, entries, cancelled.clone())?
+        .with_guides(std::mem::take(&mut candidate.automatic))?;
     let (start, ready) = std::sync::mpsc::channel();
     let approval = agent.approval.clone();
     let stream = events.clone();
@@ -218,6 +219,7 @@ pub(crate) struct Command {
     pub request: Request,
     pub stop: Option<Arc<GenerationEvents>>,
     pub repair_owner: Option<String>,
+    pub skills: Vec<crate::native::skills::Guide>,
 }
 
 impl Command {
@@ -292,6 +294,7 @@ pub(crate) fn serve(
             idle,
             stop,
             repair_owner,
+            skills,
         } = match rx.recv_timeout(std::time::Duration::from_secs(1)) {
             // Never discard explicit stop commands for previously accepted jobs.
             Ok(cmd) if cmd.skip_cancelled() => {
@@ -570,37 +573,36 @@ pub(crate) fn serve(
                         "base":request.params["base"],"tools":request.params["tools"]
                     });
                     let proposal = request.params.take();
-                    let launched =
-                        delivery
-                            .accept(&store, &registry, proposal)
-                            .and_then(|mut candidate| {
-                                if jobs.iter().any(|j| j.chat_id == candidate.chat_id()) {
-                                    return Err("对话正在生成。".into());
+                    let launched = delivery
+                        .accept(&store, &registry, proposal, skills)
+                        .and_then(|mut candidate| {
+                            if jobs.iter().any(|j| j.chat_id == candidate.chat_id()) {
+                                return Err("对话正在生成。".into());
+                            }
+                            let (job, start) = generate(
+                                &mut candidate,
+                                &mut policies,
+                                stop.ok_or("请求编号无效。")?,
+                            )?;
+                            let task = crate::tasks::register(
+                                client,
+                                &job.id,
+                                &job.chat_id,
+                                &job.events,
+                                &cancelled,
+                            )?;
+                            let receipt = match candidate.commit(&store, &mut delivery) {
+                                Ok(receipt) => receipt,
+                                Err(error) => {
+                                    task.finish(
+                                        crate::native::tasks::Outcome::Error,
+                                        "对话写入失败，未发起生成",
+                                    );
+                                    return Err(error);
                                 }
-                                let (job, start) = generate(
-                                    &mut candidate,
-                                    &mut policies,
-                                    stop.ok_or("请求编号无效。")?,
-                                )?;
-                                let task = crate::tasks::register(
-                                    client,
-                                    &job.id,
-                                    &job.chat_id,
-                                    &job.events,
-                                    &cancelled,
-                                )?;
-                                let receipt = match candidate.commit(&store, &mut delivery) {
-                                    Ok(receipt) => receipt,
-                                    Err(error) => {
-                                        task.finish(
-                                            crate::native::tasks::Outcome::Error,
-                                            "对话写入失败，未发起生成",
-                                        );
-                                        return Err(error);
-                                    }
-                                };
-                                Ok((job, start, receipt, task))
-                            });
+                            };
+                            Ok((job, start, receipt, task))
+                        });
                     match launched {
                         Ok((job, start, receipt, task)) => {
                             crate::tasks::started(&task, &receipt);
