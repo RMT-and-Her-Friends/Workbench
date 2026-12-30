@@ -88,6 +88,9 @@ impl TaskOrigin {
         });
         allowed
     }
+    pub(crate) fn initiator(&self) -> &str {
+        self.0.caller.id()
+    }
     pub(crate) fn call(&self) -> u64 {
         self.0.call
     }

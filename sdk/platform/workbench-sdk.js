@@ -236,40 +236,56 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
           emit(topic,data)
         }},
         ...platform.context({name,stamp,activationId,manifest,html:module.html,signal,own,require,available})}
-      if(allowed('tasks.read')||allowed('tasks.summary')){
-        const read=snapshot=>allowed('tasks.read')?snapshot:summaries(snapshot)
-        ctx.tasks={snapshot:()=>{check();return read(tasks.snapshot())},
-          sources:()=>{check();return tasks.sources()},
+      const detail=allowed('tasks.read')||allowed('tasks.own')||allowed('tasks.service')
+      const readable=detail||allowed('tasks.summary')
+      const binding=required.get(manifest.taskService)
+      if(allowed('tasks.service')&&!binding?.activationId)throw Error('任务服务未绑定')
+      const identity={...caller,providerActivation:binding?.activationId}
+      if(allowed('tasks.read')&&allowed('tasks.provide'))identity.required=Object.fromEntries(
+        [...required].map(([id,info])=>[id,info.activationId]))
+      const channel=(readable||allowed('tasks.provide'))&&tasks.connect
+        ?await tasks.connect(identity,signal,readable):tasks
+      check()
+      if((allowed('tasks.own')||allowed('tasks.service'))&&channel===tasks)throw Error('宿主不支持任务范围核验')
+      if(readable){
+        const read=snapshot=>detail?snapshot:summaries(snapshot,allowed('tasks.control'))
+        ctx.tasks={snapshot:()=>{check();return read(channel.snapshot())},
+          sources:()=>{check();return channel.sources()},
           subscribe:fn=>{
             check()
             const listener=guarded(fn)
-            return own(tasks.subscribe(data=>{if(available())listener(read(data))}))
+            return own(channel.subscribe(data=>{if(available())listener(read(data))}))
           },
           control:(record,action)=>{
             require('tasks.control')
-            const target=tasks.snapshot().active.find(t=>t.id===record.id&&t.source===record.source&&(t.revision===record.revision||action==='stop'&&t.canStop&&(t.external||t.native)))
+            const target=channel.snapshot().active.find(t=>t.id===record.id&&t.source===record.source&&(t.revision===record.revision||action==='stop'&&t.canStop&&(t.external||t.native)))
             if(!target||!['pause','resume','stop'].includes(action))return false
-            return tasks.control(target,action)
+            return channel.control(target,action)
           }}
+        if(detail)ctx.tasks.refresh=()=>{check();return channel.refresh()}
         if(allowed('tasks.read')){
-          ctx.tasks.refresh=()=>{check();return tasks.refresh()}
-          for(const key of ['actions','attributes','prompt','toolbar','acknowledge'])
-            ctx.tasks[key]=(...args)=>{require('tasks.control');return tasks[key](...args)}
+          ctx.tasks.acknowledge=record=>{require('tasks.control');return channel.acknowledge(record)}
+          if(allowed('tasks.render')){
+            for(const key of ['actions','attributes','prompt','toolbar'])
+              ctx.tasks[key]=(...args)=>{require('tasks.render');return channel[key](...args)}
+          }
+        }
+      }
+      if(allowed('tasks.service')||allowed('tasks.read')&&allowed('tasks.provide')){
+        ctx.tasks.present=(source,adapter)=>{
+          check()
+          if(source!==manifest.taskSource)throw new Error('未声明任务来源 '+source)
+          const view=channel.present(source,adapter)
+          own(()=>view.dispose())
+          return view
         }
       }
       if(allowed('tasks.provide')){
         ctx.tasks??={}
-        ctx.tasks.present=(source,adapter)=>{
-          require('tasks.provide')
-          if(source!==manifest.taskSource)throw new Error('未声明任务来源 '+source)
-          const binding=tasks.present(source,adapter)
-          own(()=>binding.dispose())
-          return binding
-        }
         ctx.tasks.register=(source,adapter)=>{
           require('tasks.provide')
           if(source!==manifest.taskSource)throw new Error('未声明任务来源 '+source)
-          const provider=tasks.register(source,adapter)
+          const provider=channel.register(source,adapter)
           own(()=>{provider.dispose();return platform.releaseSource?.(source)})
           return provider
         }
@@ -409,8 +425,8 @@ async function activatePlugins(plugins,start){
   await Promise.all(plugins.map(schedule))
 }
 
-function summaries({active,recent,revision}){
+function summaries({active,recent,revision},control){
   const brief=({id,revision,source,native,external,name,kind,state,stage,step,startedAt,endedAt,ms,canStop,canPause,canResume})=>
-    ({id,revision,source,native,external,name,kind,state,stage,step,startedAt,endedAt,ms,canStop,canPause,canResume})
+    ({id,revision,source,native,external,name,kind,state,stage,step,startedAt,endedAt,ms,canStop:control&&canStop,canPause:control&&canPause,canResume:control&&canResume})
   return {revision,active:active.map(brief),recent:recent.map(brief)}
 }

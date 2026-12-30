@@ -2,6 +2,7 @@
 //! must not let the other reader answer its business question.
 use super::*;
 mod handover;
+mod visibility;
 
 const EXPORT: &str = r#"
 import {serve} from './service.mjs'
@@ -31,6 +32,14 @@ struct Session {
 
 impl Session {
     fn open(home: &Home) -> Self {
+        Self::install_service(home);
+        for name in ["left", "right"] {
+            install_reader(home, name, 1);
+        }
+        Self::connect(home, &["left", "right"])
+    }
+
+    fn install_service(home: &Home) {
         let follow = |group: &str| {
             json!({"write":true, "task":{"continues":group,"field":"job"},
             "params":{"type":"object","required":["job"],"properties":{"job":{"type":"string"},"finish":{"type":"boolean"}}}})
@@ -57,10 +66,6 @@ impl Session {
         )
         .unwrap();
         fs::write(dir.join("server.mjs"), EXPORT).unwrap();
-        for name in ["left", "right"] {
-            install_reader(home, name, 1);
-        }
-        Self::connect(home, &["left", "right"])
     }
     fn connect(home: &Home, readers: &[&str]) -> Self {
         let ext = Extensions::open(&home.0, Default::default(), |_| {});

@@ -173,7 +173,7 @@ export function isolate(ctx,{manifest,scripts,style,layout:markup,platform}){
   function presentation(snapshot){
     actions.clear()
     const menus=Object.fromEntries((manifest.menus??[]).map(slot=>[slot,describe(ctx.commands.menu(slot),['menu',slot])]))
-    if(!ctx.tasks?.actions||!manifest.permissions.includes('tasks.control'))return {menus}
+    if(!ctx.tasks?.actions||!manifest.permissions.includes('tasks.render'))return {menus}
     const rows=Object.create(null)
     const pinned=new Set(snapshot.failures.map(t=>t.id))
     const recent=snapshot.recent.filter(t=>!pinned.has(t.id))
@@ -272,10 +272,7 @@ export function isolate(ctx,{manifest,scripts,style,layout:markup,platform}){
         label:String(label||source),describe:job=>job.info,
         control:(job,action)=>ask(cb,job.id,action,job.execution)
       })
-      ctx.onDispose(()=>{
-        for(const job of jobs.values())provider.finish(job,{state:'error',result:'执行插件已停用，结果未知'})
-        jobs.clear()
-      })
+      ctx.onDispose(()=>jobs.clear())
     },
     report(op,id,info,outcome,execution){
       if(!provider)throw Error('未注册任务')
@@ -308,7 +305,7 @@ export function isolate(ctx,{manifest,scripts,style,layout:markup,platform}){
     action(key){return actions.get(key)?.()},
     acknowledge(record){return ctx.tasks.acknowledge(record)},
     copyTaskId(id){
-      if(!manifest.permissions.includes('tasks.control')||!ctx.tasks?.actions)throw Error('未授权')
+      if(!manifest.permissions.includes('tasks.control')||!manifest.permissions.includes('tasks.read'))throw Error('未授权')
       const s=ctx.tasks.snapshot()
       if([...s.active,...s.recent,...s.failures].some(t=>t.id===id))return navigator.clipboard.writeText(id)
     },

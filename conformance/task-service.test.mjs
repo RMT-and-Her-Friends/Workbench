@@ -317,3 +317,45 @@ test('explicit admissions preserve two concurrent prompts with the same local co
   view.forget('same',b.id)
   assert.deepEqual(tasks.prompt(b),[])
 })
+
+test('isolated clients subscribe and control through the host under one immutable activation',async()=>{
+  const events=new EventTarget(),seen=[],deliveries=[]
+  const identity={caller:'editor',stamp:'editor-1',callerActivation:'open',providerActivation:'current'}
+  const row={id:'owned',source:'service:studio',revision:1,native:true,canStop:true}
+  const pending=Promise.withResolvers()
+  const service=createTaskService({events,report:assert.fail,request:async(method,p)=>{
+    if(method==='tasks.snapshot')return {revision:2,active:[row,{id:'other',result:'private'}],recent:[],failures:[{id:'unknown'}]}
+    assert.equal(method,'tasks.client')
+    seen.push(structuredClone(p))
+    if(p.op==='control')return {dispatched:true}
+    if(p.op==='lookup')return {state:'running'}
+    return seen.length===1?{revision:1,historyRevision:1,active:[row],recent:[],failures:[],taskSource:row.source}:pending.promise
+  }})
+  const abort=new AbortController()
+  const client=await service.connect({...identity},abort.signal)
+  const unsubscribe=client.subscribe(snapshot=>deliveries.push(snapshot))
+  const interrupts=[]
+  const view=client.present('sample',{interrupted:(id,task)=>interrupts.push([id,task])})
+  assert.equal(client.snapshot().taskSource,row.source)
+  assert.equal((await view.lookup('run')).state,'running')
+  assert.equal(seen.at(-1).params.source,row.source)
+  assert.equal(await client.control(row,'stop'),true)
+  events.dispatchEvent(new CustomEvent('tasks.changed',{detail:{revision:2,interrupted:[
+    {source:row.source,id:'old',taskId:'gone',providerActivation:'retired'},
+    {source:row.source,id:'run',taskId:'owned',providerActivation:'current'}
+  ]}}))
+  assert.deepEqual(interrupts,[['run','owned']])
+  await tick()
+  assert.ok(seen.length>=4)
+  assert.ok(seen.every(({client})=>JSON.stringify(client)===JSON.stringify(identity)))
+  assert.ok(deliveries.every(s=>s.active.length===1&&s.active[0].id==='owned'&&!s.failures.length))
+  abort.abort()
+  const before=deliveries.length
+  pending.resolve({revision:2,historyRevision:1,active:[]})
+  await tick()
+  assert.equal(deliveries.length,before)
+  assert.equal(client.snapshot().active.length,0)
+  await assert.rejects(view.lookup('run'))
+  unsubscribe()
+  view.dispose()
+})

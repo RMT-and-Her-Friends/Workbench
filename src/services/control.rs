@@ -36,13 +36,13 @@ impl Mailbox {
 
 #[derive(Clone, Debug)]
 pub(crate) enum TaskChannel {
-    Process(Sender),
+    Process(Sender, Option<String>),
     Service(Arc<Controls>, Option<TaskOrigin>),
 }
 
 impl From<Sender> for TaskChannel {
     fn from(tx: Sender) -> Self {
-        Self::Process(tx)
+        Self::Process(tx, None)
     }
 }
 
@@ -51,14 +51,14 @@ impl TaskChannel {
     // overtake them. A lost receipt is resolved by querying the same key.
     pub(crate) fn reply(&self, frame: Value) {
         let _ = match self {
-            Self::Process(tx) => tx.try_send(frame),
+            Self::Process(tx, _) => tx.try_send(frame),
             Self::Service(c, _) => c.wake.try_send(frame),
         };
     }
 
     pub(crate) fn open(&self) -> bool {
         match self {
-            Self::Process(_) => true,
+            Self::Process(..) => true,
             Self::Service(c, _) => !c.closed.load(Ordering::Acquire),
         }
     }
@@ -87,10 +87,24 @@ impl TaskChannel {
         Ok(())
     }
 
+    pub(crate) fn initiator(&self) -> Option<&str> {
+        match self {
+            Self::Process(_, owner) => owner.as_deref(),
+            Self::Service(_, origin) => origin.as_ref().map(TaskOrigin::initiator),
+        }
+    }
+
+    pub(crate) fn producer(&self) -> Option<&TaskProducer> {
+        match self {
+            Self::Service(c, _) => c.producer.as_ref(),
+            Self::Process(..) => None,
+        }
+    }
+
     pub(crate) fn origin(&self) -> Option<&TaskOrigin> {
         match self {
             Self::Service(_, origin) => origin.as_ref(),
-            Self::Process(_) => None,
+            Self::Process(..) => None,
         }
     }
     pub(crate) fn release(&self, id: &str) {
@@ -105,7 +119,7 @@ impl TaskChannel {
     pub(crate) fn dispatch(&self, run: &TaskHandle, action: &str) -> Result<(), ()> {
         match self {
             // Each local process already owns a dedicated stop channel.
-            Self::Process(tx) => tx
+            Self::Process(tx, _) => tx
                 .try_send(json!({"control":action,"run":run}))
                 .map_err(|_| ()),
             Self::Service(controls, _) => controls.task(run, action),
@@ -126,8 +140,26 @@ impl Pending {
     }
 }
 
+/// Installed endpoint identity. A channel and its sibling on the same
+/// process have different task scopes even if their display labels match.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TaskProducer {
+    pub activation: String,
+    pub service: String,
+}
+
+impl From<&Provider> for TaskProducer {
+    fn from(provider: &Provider) -> Self {
+        Self {
+            activation: provider.activation.id().into(),
+            service: provider.id.clone(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Controls {
+    producer: Option<TaskProducer>,
     wake: Mailbox,
     emergency: AtomicBool,
     closed: AtomicBool,
@@ -192,8 +224,16 @@ impl Controls {
         runs.reserved = true;
         Some(Hold(self.clone()))
     }
+    pub(super) fn for_provider(wake: Mailbox, provider: &Provider) -> Self {
+        Self {
+            producer: Some(provider.into()),
+            ..Self::new(wake)
+        }
+    }
+
     pub(super) fn new(wake: Mailbox) -> Self {
         Self {
+            producer: None,
             wake,
             emergency: AtomicBool::new(false),
             closed: AtomicBool::new(false),

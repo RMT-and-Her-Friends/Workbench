@@ -64,6 +64,7 @@ test('summary permission strips results and control routes only current revision
   ])
   const item=summary.active[0]
   assert.ok(!('result' in item))
+  assert.equal(item.canStop,false,'a read-only summary must not advertise a stop control')
   assert.equal(read.prompt,undefined)
   assert.throws(()=>read.control(item,'stop'))
   assert.equal(write.control({...item,revision:0},'stop'),false)
@@ -198,4 +199,20 @@ test('bounded startup leaves slots for independent work and breaks optional cycl
   assert.equal(peak,6)
   assert.deepEqual(errors,[])
   runtime.dispose()
+})
+
+test('cross-source control does not transfer presentation or business interaction rights',async()=>{
+  const {plugin,runtime,errors}=harness()
+  let dashboard,observer
+  await runtime.sync([
+    plugin('observer',ctx=>{observer=ctx.tasks},{permissions:['tasks.read','tasks.control']}),
+    plugin('dashboard',ctx=>{dashboard=ctx.tasks},{permissions:['tasks.read','tasks.render']})
+  ])
+  assert.deepEqual(errors,[])
+  for(const key of ['actions','toolbar','prompt','attributes']){
+    assert.equal(observer[key],undefined)
+    assert.equal(typeof dashboard[key],'function')
+  }
+  assert.throws(()=>dashboard.control({id:'a'},'stop'),/tasks.control/)
+  assert.throws(()=>dashboard.acknowledge({id:'a',count:1}),/tasks.control/)
 })

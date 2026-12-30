@@ -136,7 +136,7 @@ impl Pool {
         if self.jobs.contains_key(&path) || self.jobs.len() >= 4 {
             return Err("项目已在执行或运行队列已满".into());
         }
-        let run = task::Run::admit(delivery, plugin, &name)?;
+        let run = task::Run::admit(delivery, activation, &name)?;
         if run.stopped(Duration::ZERO) || !directory.snapshot().active(activation) {
             run.report(json!({"state":"stopped","result":"任务已停止或原调用方已停用"}));
             return Err("任务已停止或原调用方已停用，项目未启动。".into());

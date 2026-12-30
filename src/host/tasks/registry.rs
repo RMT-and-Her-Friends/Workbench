@@ -90,6 +90,22 @@ impl Registry {
     pub fn handle(&self, req: Request) -> Result<Value, String> {
         self.change(|tasks| tasks.handle(req))
     }
+    pub(crate) fn client(
+        &self,
+        mut req: Request,
+        catalog: &crate::plugins::Publication,
+    ) -> Result<Value, String> {
+        let denied = "任务权限或工作区已变化。";
+        let access =
+            super::access::Access::resolve(catalog, &req.params["client"]).ok_or(denied)?;
+        req.method = format!("tasks.{}", req.params["op"].as_str().ok_or(denied)?);
+        req.params = req.params["params"].take();
+        self.change(|tasks| {
+            let mut response = Err(denied.to_owned());
+            catalog.if_current(|| response = tasks.handle_as(req, &access));
+            response
+        })
+    }
     #[cfg(windows)]
     pub fn summary(&self, known: Option<u64>, control: bool) -> Option<Value> {
         let state = self.state.lock().unwrap();

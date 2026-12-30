@@ -67,7 +67,16 @@ impl Inbox {
     fn task_request(&self, req: host::Request) -> String {
         let epoch = req.epoch.clone();
         let id = req.id;
-        let result = self.runtime.tasks.handle(req);
+        let result = if req.method == "tasks.client" {
+            self.runtime
+                .gateway
+                .get()
+                .and_then(Gateway::snapshot)
+                .ok_or_else(|| "任务目录不可用。".to_owned())
+                .and_then(|catalog| self.runtime.tasks.client(req, &catalog))
+        } else {
+            self.runtime.tasks.handle(req)
+        };
         host::response(&epoch, id, result).to_string()
     }
 

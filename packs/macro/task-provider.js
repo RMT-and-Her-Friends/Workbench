@@ -3,7 +3,7 @@ export function macroExecutor(service,{consent,stopAll,permissions,journal,inter
     label:'宏',interrupted,
     prompt:job=>job.approval&&!job.stopping?consent(job,'task'):[],
     toolbar:records=>[{role:'task-stop-all',label:'停止全部宏',icon:'stop',
-      title:'停止所有宏和独立任务，保留触发器',disabled:!records.some(t=>t.canStop),run:stopAll}],
+      title:'停止所有宏和独立任务，保留触发器',disabled:!records.some(t=>t.state!=='stopping'),run:stopAll}],
     actions(record,{finished,pinned}){
       const actions=[]
       if(finished&&record.traceId)actions.push({role:'task-journal',label:'日志',icon:'journal',run:()=>journal(record.traceId)})

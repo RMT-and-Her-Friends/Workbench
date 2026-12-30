@@ -1,10 +1,14 @@
 // The host owns task records. Only the executor bridge holds live jobs,
 // callbacks and one-use approvals. Subscribers see immutable summaries.
+import {taskFeed} from './task-feed.js'
+
 export function createTaskService({request,events,report}){
-  const listeners=new Set(),providers=new Map()
-  const empty=Object.freeze([])
-  let current=Object.freeze({revision:0,active:empty,recent:empty,failures:empty,waiting:0,errors:0})
-  let wanted=0,reading=false
+  const providers=new Map(),readers=new Set()
+  const feed=taskFeed({load:p=>request('tasks.snapshot',p),report,accept:snapshot=>{
+    current=snapshot
+    bindPrompts()
+  }})
+  let current=feed.snapshot()
   const run=record=>record.runId??record.id
   function admission(source,id){
     const rows=current.active.filter(t=>t.native&&t.source===source&&run(t)===id)
@@ -19,31 +23,8 @@ export function createTaskService({request,events,report}){
   // A view-only change (for example an approval) reuses the exact snapshot.
   // Only the host can advance its revision or replace a record.
   function publish(){
-    for(const listener of listeners){
-      try{listener(current)}catch(error){report(error)}
-    }
-  }
-  async function refresh(){
-    if(reading)return
-    reading=true
-    try{
-      do{
-        const next=await request('tasks.snapshot',{historyRevision:current.historyRevision})
-        if(next.revision>current.revision){
-          next.recent??=current.recent
-          next.failures??=current.failures
-          for(const list of [next.active,next.recent,next.failures]){
-            if(Object.isFrozen(list))continue
-            list.forEach(Object.freeze)
-            Object.freeze(list)
-          }
-          current=Object.freeze(next)
-          bindPrompts()
-          publish()
-        }
-      }while(current.revision<wanted)
-    }catch(error){report(error)}
-    finally{reading=false}
+    feed.notify()
+    for(const reader of readers)reader.notify()
   }
   // A snapshot can overtake its notification or omit old terminal rows.
   // Consume host-confirmed interruptions independently of snapshot coalescing.
@@ -53,9 +34,9 @@ export function createTaskService({request,events,report}){
       // An interruption for a different service may arrive out of order.
       delivered.add(revision)
       if(delivered.size>256)delivered.delete(delivered.values().next().value)
-      for(const {id,source,taskId} of interrupted){
+      for(const {id,source,taskId,providerActivation} of interrupted){
         const provider=providers.get(source)
-        if(!provider?.adapter.interrupted||provider.live.get(id)?.wire)continue
+        if(!provider?.adapter.interrupted||provider.live.get(id)?.wire||provider.activation&&provider.activation!==providerActivation)continue
         const explicit=provider.byTask?.get(taskId)
         if(explicit){
           if(explicit.job.id!==id)continue
@@ -69,21 +50,22 @@ export function createTaskService({request,events,report}){
         try{provider.adapter.interrupted(id,taskId)}catch(error){report(error)}
       }
     }
-    if(revision<=current.revision)return
-    wanted=Math.max(wanted,revision)
-    refresh()
+    feed.changed(revision)
+    for(const reader of readers)reader.changed(revision)
   })
-  const send=(method,params)=>request('tasks.'+method,params).catch(report)
+  const direct=(op,params)=>request('tasks.'+op,params)
+  const send=(method,params)=>direct(method,params).catch(report)
   // View contributions enrich a service record. They cannot create a task,
   // supply a cancellation callback or change the executor's terminal state.
-  function present(source,adapter){
+  function present(source,adapter,ask=direct,activation){
+    const send=(op,params)=>ask(op,params).catch(report)
     if(!source||providers.has(source))throw new Error('任务来源重复')
     const live=new Map(),byTask=new Map()
-    providers.set(source,{live,byTask,adapter})
+    providers.set(source,{live,byTask,adapter,activation})
     return {
       dispose(){if(providers.get(source)?.live===live){providers.delete(source);publish()}},
       refresh:publish,
-      lookup:(id,taskId)=>request('tasks.lookup',{source,id,...(taskId===undefined?{}:{taskId})}),
+      lookup:(id,taskId)=>ask('lookup',{source,id,...(taskId===undefined?{}:{taskId})}),
       prompt(job){
         const index=job.taskId==null?live:byTask
         const key=job.taskId??job.id
@@ -101,7 +83,8 @@ export function createTaskService({request,events,report}){
       remove:id=>send('remove',{id,source})
     }
   }
-  function register(source,adapter){
+  function register(source,adapter,ask=direct,activation){
+    const send=(op,params)=>ask(op,params).catch(report)
     if(!source||providers.has(source))throw new Error('任务来源重复')
     const live=new Map()
     providers.set(source,{live,adapter})
@@ -142,21 +125,27 @@ export function createTaskService({request,events,report}){
     }
     return {
       dispose(){
-        if(providers.get(source)?.live===live){providers.delete(source);publish()}
+        if(providers.get(source)?.live!==live)return
+        providers.delete(source)
+        if(activation)for(const {wire} of live.values()){
+          if(wire)direct('detach',{source,activation,id:wire}).catch(report)
+        }
+        live.clear()
+        publish()
       },
       update,finish,activity:record=>send('report',{...record,source,op:'activity'}),
       rename:(id,name)=>send('rename',{id,name,source}),
       remove:id=>send('remove',{id,source})
     }
   }
-  async function control(record,action){
+  async function control(record,action,ask=direct){
     const provider=providers.get(record.source)
     const local=run(record),target=provider?.live.get(local)
     const inPage=!record.external&&!record.native
     if(inPage&&!target?.ready)return false
     try{
       if(inPage&&(await target.ready!==record.id||providers.get(record.source)!==provider||provider.live.get(local)!==target))return false
-      const {id,source,action:accepted,dispatched}=await request('tasks.control',{id:record.id,source:record.source,revision:record.revision,action})
+      const {id,source,action:accepted,dispatched}=await ask('control',{id:record.id,source:record.source,revision:record.revision,action})
       if(dispatched||record.native||record.external)return dispatched===true
       if(source!==record.source||id!==record.id||accepted!==action||providers.get(source)!==provider||provider.live.get(local)!==target)return false
       return await provider.adapter.control(target.job,action)
@@ -165,11 +154,49 @@ export function createTaskService({request,events,report}){
       return false
     }
   }
-  return {
-    present,register,control,refresh,
-    snapshot:()=>current,
+  // Identity comes from the platform activation. No isolated plugin can
+  // supply its own reader, provider binding or permission list.
+  async function connect(identity,signal,readable=true){
+    const client=Object.freeze({...identity})
+    const ask=async(op,params)=>{
+      signal.throwIfAborted()
+      const result=await request('tasks.client',{client,op,params})
+      signal.throwIfAborted()
+      return result
+    }
+    let activation
+    const load=async p=>{
+      const {providerActivation,...snapshot}=await ask('snapshot',p)
+      activation=providerActivation??client.providerActivation
+      return snapshot
+    }
+    const reader=taskFeed({load,signal,report})
+    if(readable){
+      readers.add(reader)
+      signal.addEventListener('abort',()=>readers.delete(reader),{once:true})
+      try{await reader.refresh()}catch(error){readers.delete(reader);throw error}
+    }
+    const source=reader.snapshot().taskSource
+    return {
+      ...api, snapshot:reader.snapshot,subscribe:reader.subscribe,refresh:()=>reader.refresh(),
+      control:(record,action)=>control(record,action,ask),
+      acknowledge:({id,count})=>ask('ack',{id,count}).catch(report),
+      present:(alias,adapter)=>{
+        if(!source||!activation)throw Error('缺少已绑定的任务服务')
+        return present(source,adapter,ask,activation)
+      },
+      register:(name,adapter)=>register(name,adapter,ask,client.callerActivation),
+      sources:()=>{
+        const s=reader.snapshot()
+        const visible=new Set([...s.active,...s.recent,...s.failures].map(t=>t.source))
+        return api.sources().filter(([name])=>name===source||visible.has(name))
+      }
+    }
+  }
+  const api={
+    present,register,control,connect,refresh:()=>feed.refresh()?.catch(report),
+    snapshot:feed.snapshot,subscribe:feed.subscribe,
     sources:()=>[...providers].map(([source,{adapter}])=>[source,adapter.label||source]),
-    subscribe(fn){listeners.add(fn);fn(current);return ()=>listeners.delete(fn)},
     acknowledge:({id,count})=>send('ack',{id,count}),
     actions:(record,context)=>providers.get(record.source)?.adapter.actions?.(record,context)??[],
     attributes:record=>providers.get(record.source)?.adapter.attributes?.(record)??{},
@@ -185,4 +212,5 @@ export function createTaskService({request,events,report}){
       return provider.adapter.prompt?.(item.job)??[]
     }
   }
+  return api
 }

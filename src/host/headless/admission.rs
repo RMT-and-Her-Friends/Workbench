@@ -261,7 +261,17 @@ fn project_interruption(when: Interrupt) {
                 (self.when, kind),
                 (Interrupt::DuringAdmission, "start") | (Interrupt::BeforeSpawn, "stage")
             ) {
+                let own = || {
+                    let catalog = self.ext.directory.snapshot();
+                    let activation = catalog
+                        .activation("builder", self.stamp.as_str().unwrap())
+                        .unwrap();
+                    self.tasks.client(request(4,"tasks.client",json!({"op":"snapshot","params":{},
+                        "client":{"caller":"builder","stamp":self.stamp,"callerActivation":activation.id()}})),&catalog).unwrap()
+                };
+                assert_eq!(own()["active"][0]["source"], "process:builder");
                 super::activation::reactivate(&self.ext, "builder", &self.stamp);
+                assert_eq!(own()["active"], json!([]));
             }
         }
         fn review(&self, _: &crate::plugins::service::Provider, _: &Value) {
@@ -283,7 +293,7 @@ fn project_interruption(when: Interrupt) {
     let dir = package(
         &home,
         "builder",
-        json!({"frontend":{"api":1,"views":["titlebar"],"permissions":["process.run"]}}),
+        json!({"frontend":{"api":1,"views":["titlebar"],"permissions":["process.run","tasks.own"]}}),
     );
     fs::write(dir.join("main.js"), "export function activate(){}").unwrap();
     let ext = Extensions::open(&home.0, Default::default(), |_| {});

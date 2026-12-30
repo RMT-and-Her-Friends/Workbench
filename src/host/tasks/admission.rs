@@ -13,7 +13,7 @@ use std::collections::HashMap;
 pub(super) enum Producer {
     Native(String),
     Plugin(String),
-    View(String),
+    View(String, Option<String>),
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -86,7 +86,7 @@ impl Admissions {
     }
     pub fn release_views(&mut self) {
         self.live
-            .retain(|key, _| !matches!(key.producer, Producer::View(_)));
+            .retain(|key, _| !matches!(key.producer, Producer::View(..)));
     }
 
     // A control request is addressed exclusively by the public admission.
@@ -168,6 +168,7 @@ impl Service {
         task.identify()?;
         let id = task.id.clone();
         if let Endpoint::Native(channel) = &endpoint {
+            task.audience = super::access::Audience::native(channel);
             let name = task.name.clone();
             channel.admit(&id, &name, || self.report("start", task))?;
         } else {
@@ -256,6 +257,11 @@ impl Service {
             }
             .into();
             let notification = task.native.then(|| super::Interruption {
+                provider_activation: task
+                    .audience
+                    .producer
+                    .as_ref()
+                    .map(|p| p.activation.clone()),
                 id: task.run().into(),
                 task_id: id,
                 source: task.source.clone(),
@@ -270,13 +276,13 @@ impl Service {
 
     // A local correlation may be ambiguous after replacement or reuse.
     // Never turn an arbitrary matching row into proof of completion.
-    pub(super) fn lookup(&self, params: &Value) -> Value {
+    pub(super) fn lookup(&self, params: &Value, access: &super::access::Access) -> Value {
         let mut matches = self
             .active
             .iter()
             .chain(self.recent.iter())
             .chain(self.failures.iter())
-            .filter(|t| t.native && params["source"] == t.source)
+            .filter(|t| t.native && params["source"] == t.source && access.manages(t))
             .filter(|t| match params.get("taskId") {
                 Some(id) => id == &t.id && params.get("id").is_none_or(|run| run == t.run()),
                 None => params["id"] == t.run(),

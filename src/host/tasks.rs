@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+mod access;
 mod admission;
 mod history;
 mod registry;
@@ -46,6 +47,10 @@ impl State {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct Task {
+    // Derived by the host on admission. Never supplied by a producer,
+    // serialized into history or recovered as a grant on the next boot.
+    #[serde(skip)]
+    audience: access::Audience,
     id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     run_id: Option<String>,
@@ -122,6 +127,8 @@ impl Task {
 #[derive(Serialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Interruption {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider_activation: Option<String>,
     id: String,
     task_id: String,
     source: String,
@@ -213,6 +220,7 @@ impl Service {
         task.native = true;
         task.external = false;
         if activity {
+            task.audience = access::Audience::native(&report.channel);
             let _ = self.activity(task);
         } else if start {
             let _ = self.admit(key, Endpoint::Native(report.channel), task);
@@ -328,12 +336,7 @@ impl Service {
 
     #[cfg(windows)]
     pub(super) fn summary(&self, control: bool) -> Value {
-        let brief = |t: &Task| {
-            json!({"native":t.native,"external":t.external,"id":t.id,"source":t.source,"revision":t.revision,"name":t.name,
-            "state":t.state,"stage":t.stage,"kind":t.kind,"step":t.step,
-            "startedAt":t.started_at,"endedAt":t.ended_at,"ms":t.ms,
-            "canPause":control&&t.can_pause,"canResume":control&&t.can_resume,"canStop":control&&t.can_stop})
-        };
+        let brief = |t: &Task| access::brief(t, control);
         json!({"revision":self.revision,"active":self.active.iter().map(brief).collect::<Vec<_>>(),
             "recent":self.recent.iter().map(brief).collect::<Vec<_>>()})
     }
@@ -350,31 +353,55 @@ impl Service {
     }
 
     pub fn handle(&mut self, request: super::Request) -> Result<Value, String> {
+        self.handle_as(request, &access::Access::Platform)
+    }
+
+    fn handle_as(
+        &mut self,
+        request: super::Request,
+        access: &access::Access,
+    ) -> Result<Value, String> {
         if request.epoch != self.epoch {
             return Err(INVALID.into());
         }
         let p = request.params;
         let id = p["id"].as_str().unwrap_or_default();
-        let matches_owner =
-            |t: &Task| !id.is_empty() && t.owner.as_deref() == Some(id) && p["source"] == t.source;
-        if request.method != "tasks.control"
-            && (p["source"].as_str().is_some_and(|s| {
-                s.starts_with("plugin:") || s.starts_with("process:") || s.starts_with("service:")
-            }) || (request.method == "tasks.report" && id.starts_with("ext:")))
+        let source = p["source"].as_str().unwrap_or_default();
+        let matches_owner = |t: &Task| {
+            !id.is_empty()
+                && t.owner.as_deref() == Some(id)
+                && source == t.source
+                && access.manages(t)
+        };
+        let reserved = source.starts_with("plugin:")
+            || source.starts_with("process:")
+            || source.starts_with("service:");
+        if reserved
+            && request.method != "tasks.control"
+            && !(source.starts_with("service:")
+                && matches!(access, access::Access::Frontend(_))
+                && access.presenter(source)
+                && matches!(
+                    request.method.as_str(),
+                    "tasks.lookup" | "tasks.rename" | "tasks.remove"
+                ))
         {
             return Err(INVALID.into());
         }
         match request.method.as_str() {
-            "tasks.snapshot" => return Ok(self.snapshot(p["historyRevision"].as_u64())),
-            "tasks.lookup" => return Ok(self.lookup(&p)),
-            "tasks.report" => {
+            "tasks.snapshot" => return self.visible(access, p["historyRevision"].as_u64()),
+            "tasks.lookup" if access.presenter(source) => return Ok(self.lookup(&p, access)),
+            "tasks.report" if !id.starts_with("ext:") => {
+                let audience = access.page(source)?;
                 let op = p["op"].as_str().ok_or(INVALID)?.to_owned();
                 let mut task: Task = serde_json::from_value(p).map_err(|_| INVALID)?;
+                task.audience = audience;
                 task.external = false;
                 task.native = false;
                 task.artifacts.clear();
                 task.timeline.clear();
-                let key = Producer::View(task.source.clone()).key(&task.id);
+                let key = Producer::View(task.source.clone(), task.audience.initiator.clone())
+                    .key(&task.id);
                 let task_id = match op.as_str() {
                     "start" => Some(self.admit(key, Endpoint::View, task)?),
                     "activity" => {
@@ -388,6 +415,18 @@ impl Service {
                 };
                 return Ok(json!({"revision":self.revision,"taskId":task_id}));
             }
+            // A retired iframe can no longer make client requests. Only the
+            // platform bridge still owns the original, private page wire.
+            "tasks.detach" if matches!(access, access::Access::Platform) => {
+                let activation = p["activation"].as_str().ok_or(INVALID)?;
+                let key = Producer::View(source.into(), Some(activation.into())).key(id);
+                if let Some(mut task) = self.current(&key).cloned() {
+                    task.state = State::Error;
+                    task.result = "执行插件已停用，结果未知".into();
+                    self.advance(&key, task, None)?;
+                }
+                return Ok(Value::Null);
+            }
             "tasks.control" => {
                 // Dispatch only to the registered instance, never by an unscoped task ID.
                 let t = self.active.iter().find(|t| t.id == id).ok_or(INVALID)?;
@@ -399,6 +438,7 @@ impl Service {
                     _ => false,
                 };
                 if !allowed
+                    || !access.control(t)
                     || t.state == State::Stopping
                     || p["source"] != t.source
                     || (action != "stop" && p["revision"] != t.revision)
@@ -418,7 +458,7 @@ impl Service {
                 }
                 return Ok(json!({"dispatched":true}));
             }
-            "tasks.ack" => {
+            "tasks.ack" if access.acknowledge() => {
                 let index = self
                     .failures
                     .iter()
@@ -435,7 +475,7 @@ impl Service {
                     failures.remove(index);
                 }
             }
-            "tasks.rename" => {
+            "tasks.rename" if access.edits(source) => {
                 let name = p["name"].as_str().ok_or(INVALID)?;
                 for t in self
                     .active
@@ -449,7 +489,7 @@ impl Service {
                     }
                 }
             }
-            "tasks.remove" => {
+            "tasks.remove" if access.edits(source) => {
                 Arc::make_mut(&mut self.recent).retain(|t| !matches_owner(t));
                 Arc::make_mut(&mut self.failures).retain(|t| !matches_owner(t));
                 self.errors = self.failures.iter().map(|t| t.count).sum();
@@ -517,6 +557,7 @@ impl Service {
                 if old.source != t.source || old.owner != t.owner {
                     return Err(INVALID.into());
                 }
+                t.audience.clone_from(&old.audience);
                 t.started_at = old.started_at;
                 if op == "update" {
                     self.active[i] = t;
@@ -546,6 +587,7 @@ impl Service {
             && prev.native == t.native
             && prev.external == t.external
             && prev.source == t.source
+            && prev.audience == t.audience
             && prev.result == t.result
         {
             prev.count += 1;
@@ -561,6 +603,7 @@ impl Service {
             if failures.len() >= 100
                 && let Some(old) = failures.iter_mut().find(|old| {
                     old.source == t.source
+                        && old.audience == t.audience
                         && old.owner == t.owner
                         && old.name == t.name
                         && (old.native || old.external) == (t.native || t.external)

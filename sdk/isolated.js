@@ -251,7 +251,7 @@ addEventListener('message',async function init(event){
     acknowledge:t=>call('acknowledge',t),
     prompt(t){const el=views.h('div');el.dataset.prompt=t.id;return [el]}
   }
-  if(manifest.permissions.includes('tasks.provide')){
+  if(manifest.permissions.includes('tasks.service')||manifest.permissions.includes('tasks.provide')&&manifest.permissions.includes('tasks.read')){
     ctx.tasks??={}
     ctx.tasks.present=(source,adapter)=>{
       const actions=new Map(),prompts=new Map()
@@ -269,11 +269,12 @@ addEventListener('message',async function init(event){
       })
       register(call('present',source,adapter.label,cb,interrupted))
       ctx.tasks.subscribe(s=>{
-        const active=s.active.filter(t=>t.source===source)
+        const actual=s.taskSource??source
+        const active=s.active.filter(t=>t.source===actual)
         const pinned=new Set(s.failures.map(t=>t.id))
         const records=[...active,...s.failures,...s.recent.filter(t=>!pinned.has(t.id))]
         actions.clear()
-        const rows=records.filter(t=>t.source===source).map(t=>{
+        const rows=records.filter(t=>t.source===actual).map(t=>{
           const flags={finished:!active.includes(t),pinned:pinned.has(t.id)}
           return {id:t.id,revision:t.revision,attributes:adapter.attributes?.(t),
             actions:describe(adapter.actions?.(t,flags)??[],[t.id,t.revision],actions)}
@@ -309,6 +310,9 @@ addEventListener('message',async function init(event){
         remove:id=>call('editRecord','remove',id)
       }
     }
+  }
+  if(manifest.permissions.includes('tasks.provide')){
+    ctx.tasks??={}
     ctx.tasks.register=(source,adapter)=>{
       const jobs=new Map()
       const control=callback((id,action,execution)=>{

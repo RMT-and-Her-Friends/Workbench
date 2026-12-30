@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "rmt-macro",
-  "version": "1.9.0",
+  "version": "1.10.0",
   "displayName": "宏",
   "description": "编辑、调试和运行宏，管理宏库与自动触发。",
   "extensions": {
@@ -16,6 +16,7 @@
           "mcp.metadata.v1",
           "platform.requirements.v1",
           "tasks.v1",
+          "tasks.visibility.v1",
           "tasks.interruptions.v1",
           "services.v1",
           "services.bindings.v1",
@@ -29,13 +30,13 @@
         "api": 1,
         "permissions": [
           "workspace",
-          "tasks.provide",
+          "tasks.service",
           "storage",
           "tools.catalog",
           "tools.manage",
-          "clipboard.write",
-          "tasks.read"
+          "clipboard.write"
         ],
+        "taskService": "macro",
         "taskSource": "macro",
         "layout": true,
         "views": [

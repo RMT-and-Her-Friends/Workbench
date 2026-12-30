@@ -81,12 +81,33 @@ pub(super) fn read_module(
     let permissions = manifest["permissions"].as_array().ok_or(invalid)?;
     validate_required_operations(manifest)?;
     validate_initializers(manifest)?;
+    if permissions.iter().any(|p| p == "tasks.render")
+        && !permissions.iter().any(|p| p == "tasks.read")
+    {
+        return Err("展示任务交互需要任务详情权限。".into());
+    }
+    if permissions.iter().any(|p| p == "tasks.service") {
+        let service = manifest["taskService"].as_str().ok_or(invalid)?;
+        if !crate::domain::valid_tool_id(service)
+            || !matches!(manifest["requiresServices"][service].as_u64(), Some(1..))
+            || !manifest["taskSource"]
+                .as_str()
+                .is_some_and(crate::domain::valid_tool_id)
+        {
+            return Err("服务任务展示须指定必需的任务服务和来源。".into());
+        }
+    } else if manifest.get("taskService").is_some() {
+        return Err("任务服务声明需要 tasks.service 权限。".into());
+    }
     if !inventory_only
         && !permissions.iter().all(|p| {
             matches!(
                 p.as_str(),
                 Some(
                     "tasks.read"
+                        | "tasks.own"
+                        | "tasks.service"
+                        | "tasks.render"
                         | "tasks.summary"
                         | "tasks.control"
                         | "tasks.handover"

@@ -489,8 +489,8 @@ fn denied_capability_never_activates_or_inherits_a_tool_source_after_restart() {
         "name":"instruments","stamp":stamp,"enabled":true,"allowServices":["measure"]
     });
     let projected = catalog.review_change(&change).unwrap();
-    assert_eq!(projected["provides"], json!({"measure":1}));
-    assert!(projected["channels"].get("export").is_none());
+    assert_eq!(projected["runtime"]["provides"], json!({"measure":1}));
+    assert!(projected["runtime"]["channels"].get("export").is_none());
     for (field, value) in [
         ("stamp", json!("other")),
         ("name", json!("other")),

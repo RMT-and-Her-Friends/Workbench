@@ -57,6 +57,7 @@ pub mod shell {
                 "plugin-runtime.js",
                 "protocol.js",
                 "service-contracts.js",
+                "task-feed.js",
                 "task-runtime.js",
                 "task-service.js",
                 "workbench-sdk.js",

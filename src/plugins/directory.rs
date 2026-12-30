@@ -228,7 +228,11 @@ impl Catalog {
         if let Some(grant) = grant {
             grant.project(&mut runtime);
         }
-        Ok(runtime)
+        let ui=plugin.frontend.as_ref().map(|module| {
+            let manifest=&module["manifest"];
+            json!({"permissions":manifest["permissions"],"taskService":manifest["taskService"],"taskSource":manifest["taskSource"]})
+        });
+        Ok(json!({"runtime":runtime,"frontend":ui}))
     }
 
     pub fn frontend(&self, name: &str, stamp: &str) -> Result<Value, String> {

@@ -12,7 +12,7 @@ use continuation::Continuation;
 pub(crate) use continuation::{TaskOrigin, TaskReader};
 mod health;
 mod recovery;
-pub(crate) use control::TaskChannel;
+pub(crate) use control::{TaskChannel, TaskProducer};
 pub(crate) use recovery::Reviews as RecoveryReviews;
 mod process;
 mod shortcuts;
@@ -153,6 +153,16 @@ impl Provider {
         }
         Ok(hello)
     }
+    pub(crate) fn task_label(&self) -> Option<String> {
+        let source = self.task_source.as_ref()?;
+        Some(if self.multiplexed {
+            format!("service:{}:{}", self.activation.name, self.id)
+        } else if self.contract["publisher"].is_string() {
+            format!("service:{}", self.activation.name)
+        } else {
+            source.clone()
+        })
+    }
     fn task(&self, mut data: Value) -> Option<Value> {
         let source = self.task_source.as_ref()?;
         let handle = rmt_protocol::tasks::TaskHandle::parse(&data["id"])?;
@@ -165,13 +175,7 @@ impl Provider {
         {
             return None;
         }
-        data["source"] = if self.multiplexed {
-            json!(format!("service:{}:{}", self.activation.name, self.id))
-        } else if self.contract["publisher"].is_string() {
-            json!(format!("service:{}", self.activation.name))
-        } else {
-            json!(source)
-        };
+        data["source"] = json!(self.task_label()?);
         // Preserve host-owned routing, timestamps and history. Service input
         // never gets to impersonate a process pipeline or attach its files.
         let record = data.as_object_mut()?;

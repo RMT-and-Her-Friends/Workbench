@@ -253,10 +253,50 @@ fn grant_summary(runtime: &Value) -> String {
     }
 }
 
+fn describe_enable(params: &Value, approved: &Value) -> String {
+    let mut text = enable_message(params, &approved["runtime"]);
+    let frontend = &approved["frontend"];
+    let Some(permissions) = frontend["permissions"].as_array() else {
+        return text;
+    };
+    let has = |name: &str| permissions.iter().any(|v| v == name);
+    let mut lines = Vec::new();
+    if has("tasks.service") {
+        lines.push(format!(
+            "查看和展示所选服务 {} 的任务，管理该来源的任务名称和历史记录",
+            label(&frontend["taskService"])
+        ));
+    }
+    for (key, message) in [
+        ("tasks.own", "查看本次启用期间由此界面发起的任务"),
+        ("tasks.summary", "查看所有来源的任务摘要，包括名称和进度"),
+        ("tasks.read", "查看所有来源的任务详情，包括结果和失败记录"),
+        ("tasks.control", "控制可见任务的暂停、继续和停止"),
+        ("tasks.render", "展示工作区提供的业务操作和确认界面"),
+        ("tasks.provide", "发布本页面执行的任务"),
+        (
+            "tasks.handover",
+            "可申请接管单项任务的业务交互，每次须另行确认",
+        ),
+    ] {
+        if has(key) {
+            lines.push(message.to_string());
+        }
+    }
+    if has("tasks.read") && has("tasks.control") {
+        lines.push("将任务失败提醒标记为已处理".into());
+    }
+    if !lines.is_empty() {
+        text.push_str("\n\n界面申请的任务权限\n• ");
+        text.push_str(&lines.join("\n• "));
+    }
+    text
+}
+
 pub fn plan(req: &Request, contract: &Value) -> Option<Plan> {
     let p = &req.params;
     let (kind, text) = match req.method.as_str() {
-        "plugins.setEnabled" if p["enabled"] == true => ("enable", enable_message(p, contract)),
+        "plugins.setEnabled" if p["enabled"] == true => ("enable", describe_enable(p, contract)),
         "tools.policy"
             if p["keep"].as_array().is_some_and(|keep| !keep.is_empty())
                 || (p["source"] != "legacy"
@@ -611,6 +651,31 @@ mod tests {
         assert!(approved.text.contains("允许自动发布") && approved.text.contains("today"));
         assert!(call("permission", json!({"op":"other"})).is_some());
         assert!(call("permission", json!({"op":"publish","ticket":null})).is_some());
+    }
+
+    #[test]
+    fn task_grants_are_presented_from_the_resolved_frontend_and_never_the_request() {
+        let request = json!({"name":"panel","stamp":"active","permissions":["tasks.read","tasks.render","tasks.control"]});
+        let manifest = json!({"frontend":{"permissions":["tasks.service"],"taskService":"sample"}});
+        let narrow = describe_enable(&request, &manifest);
+        assert!(narrow.contains("所选服务 sample"));
+        assert!(
+            !narrow.contains("所有来源")
+                && !narrow.contains("业务操作")
+                && !narrow.contains("已处理")
+        );
+        let reader = describe_enable(
+            &request,
+            &json!({"frontend":{"permissions":["tasks.summary","tasks.control"]}}),
+        );
+        assert!(reader.contains("摘要") && reader.contains("暂停"));
+        assert!(!reader.contains("详情") && !reader.contains("已处理"));
+        let dashboard = describe_enable(&request, &json!({"frontend":request}));
+        assert!(
+            dashboard.contains("详情")
+                && dashboard.contains("业务操作")
+                && dashboard.contains("已处理")
+        );
     }
 
     #[test]

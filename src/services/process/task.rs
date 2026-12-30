@@ -10,16 +10,23 @@ pub(super) struct Run {
     pub control: Sender,
     commands: mpsc::Receiver<Value>,
     source: String,
+    initiator: String,
     output: Output,
 }
 
 impl Run {
-    pub fn admit(output: &Output, plugin: &str, name: &str) -> Result<Self, String> {
+    pub fn admit(
+        output: &Output,
+        caller: &crate::plugins::Activation,
+        name: &str,
+    ) -> Result<Self, String> {
+        let plugin = &caller.name;
         let (control, commands) = mpsc::sync_channel(4);
         let mut run = Self {
             id: rmt_workbench::storage::unique(),
             task_id: String::new(),
             source: format!("process:{plugin}"),
+            initiator: caller.id().into(),
             output: output.clone(),
             control,
             commands,
@@ -65,7 +72,10 @@ impl Run {
     fn deliver(&self, data: Option<Value>) {
         self.output.task(Report {
             instance: self.id.clone(),
-            channel: self.control.clone().into(),
+            channel: crate::services::TaskChannel::Process(
+                self.control.clone(),
+                Some(self.initiator.clone()),
+            ),
             data,
         });
     }

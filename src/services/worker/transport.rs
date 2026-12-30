@@ -44,10 +44,10 @@ impl Supervisor {
             let (frames, rx) = mpsc::sync_channel(256);
             let tx = control::Mailbox::new(frames, writer.clone());
             let connection = Arc::new(Connection {
+                controls: Arc::new(control::Controls::for_provider(tx.clone(), &provider)),
                 provider,
                 monitor,
-                tx: tx.clone(),
-                controls: Arc::new(control::Controls::new(tx)),
+                tx,
                 pending: Pending::default(),
                 phase: Phase::default(),
                 ping: AtomicBool::new(false),
