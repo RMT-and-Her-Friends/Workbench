@@ -5,7 +5,7 @@ mod directory;
 pub(crate) mod frontend;
 pub(crate) mod install;
 pub(crate) mod service;
-pub(crate) use directory::{Directory, Publication, Publisher};
+pub(crate) use directory::{Activation, Directory, Publication, Publisher};
 mod skill;
 pub(crate) mod stdio;
 mod tool_metadata;

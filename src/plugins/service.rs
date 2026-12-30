@@ -10,10 +10,9 @@ pub(crate) use approval::Approval;
 #[derive(Clone)]
 pub struct Provider {
     pub id: String,
-    pub name: String,
+    pub(crate) activation: Activation,
     pub version: u64,
     pub path: PathBuf,
-    pub stamp: String,
     pub(crate) executable: Option<String>,
     pub(crate) permissions: HashSet<String>,
     pub(crate) inputs: Vec<String>,
@@ -70,9 +69,12 @@ pub(crate) fn inputs(spec: &Value) -> Result<Vec<String>, String> {
 // Capability grants belong to the approved package revision. An executable
 // and a script have the same wire format and the same set of possible grants.
 impl Provider {
+    pub(crate) fn same_endpoint(&self, other: &Self) -> bool {
+        self.activation == other.activation && self.id == other.id && self.version == other.version
+    }
+
     pub(crate) fn from_spec(
-        name: &str,
-        stamp: &str,
+        activation: Activation,
         path: &Path,
         node: Option<PathBuf>,
         spec: &Value,
@@ -86,10 +88,9 @@ impl Provider {
             .collect();
         Some(Self {
             id: id.clone(),
-            name: name.into(),
+            activation,
             version: version.as_u64()?,
             path: path.to_owned(),
-            stamp: stamp.into(),
             executable: spec["executable"].as_str().map(str::to_owned),
             permissions,
             inputs: inputs(spec).ok()?,

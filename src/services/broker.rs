@@ -4,7 +4,7 @@ use super::*;
 use crate::domain::{
     CallError, DISPATCH_EVIDENCE_VERSION, Dispatch, Effect, Entry, OperationAttempt,
 };
-use crate::tool_grants::{Source, ToolGrant, ToolSet};
+use crate::tool_grants::{ToolGrant, ToolSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 struct Flight {
     cancel: Arc<AtomicBool>,
@@ -15,11 +15,9 @@ impl Drop for Flight {
         self.cancel.store(true, Ordering::Release)
     }
 }
-#[derive(Default)]
 pub(super) struct Broker {
     service: String,
-    caller: String,
-    stamp: String,
+    activation: Activation,
     permissions: HashSet<String>,
     tool_sets: HashMap<String, ToolGrant>,
     input: Option<DesktopKeys>,
@@ -82,8 +80,7 @@ impl Broker {
     pub fn new(provider: &Provider) -> Self {
         Self {
             service: provider.id.clone(),
-            caller: provider.name.clone(),
-            stamp: provider.stamp.clone(),
+            activation: provider.activation.clone(),
             permissions: provider.permissions.clone(),
             tool_sets: ToolGrant::parse(&provider.contract["toolSets"]).unwrap_or_default(),
             input: (provider.contract["shortcuts"] == true).then(DesktopKeys::default),
@@ -148,9 +145,12 @@ impl Broker {
                 "toolStatus" => {
                     let mode = v["mode"].as_str().ok_or("缺少工具集")?;
                     let grant = self.tool_sets.get(mode).ok_or("未知工具集")?;
-                    let source = Source::service(grant.set.domain(), &self.caller, &self.stamp);
                     let id = v["operationId"].as_str().ok_or("缺少工具操作编号")?;
-                    Ok(Some(json!(registry.operation_status(source, grant, id)?)))
+                    Ok(Some(json!(registry.operation_status(
+                        &self.activation,
+                        grant,
+                        id
+                    )?)))
                 }
                 "entries" => {
                     let mode = v["mode"].as_str().ok_or("缺少工具集")?;
@@ -164,8 +164,7 @@ impl Broker {
                     } else {
                         None
                     };
-                    let source = Source::service(grant.set.domain(), &self.caller, &self.stamp);
-                    let entries = registry.service_entries(source, grant, monitor)?;
+                    let entries = registry.service_entries(&self.activation, grant, monitor)?;
                     let list = entries
                         .iter()
                         .map(|e| json!({"spec":e.spec,"remember":self.permissions.contains("tools.remember") && e.remember.is_some()}))
@@ -291,6 +290,19 @@ impl Broker {
 mod tests {
     use super::*;
 
+    fn provider() -> Provider {
+        Provider::from_spec(
+            Activation::sample("sample", "stamp"),
+            Path::new("package"),
+            None,
+            &json!({"provides":{"transfer":1},"contract":{
+                "requires":["transfer.run"],
+                "toolSets":{"selected":"automation"}
+            }}),
+        )
+        .unwrap()
+    }
+
     #[test]
     fn only_evidence_aware_consumers_receive_a_raw_no_effect_report_for_a_write() {
         let root = std::env::temp_dir().join(rmt_workbench::storage::unique());
@@ -298,7 +310,7 @@ mod tests {
         let (registry, _) = Registry::new(&root, directory.snapshot(), None);
         let (tx, rx) = mpsc::sync_channel(8);
         let controls = Arc::new(control::Controls::new(tx.clone()));
-        let mut broker = Broker::default();
+        let mut broker = Broker::new(&provider());
         let entry = Entry {
             spec: json!({"readOnly":false}),
             invoke: Arc::new(|_, _| {
@@ -325,17 +337,7 @@ mod tests {
 
     #[test]
     fn broker_grants_are_scoped_to_the_current_provider() {
-        let mut provider = Provider::from_spec(
-            "sample",
-            "stamp",
-            Path::new("package"),
-            None,
-            &json!({"provides":{"transfer":1},"contract":{
-                "requires":["transfer.run"],
-                "toolSets":{"selected":"automation"}
-            }}),
-        )
-        .unwrap();
+        let mut provider = provider();
         let limited = Broker::new(&provider);
         assert_eq!(limited.tool_sets["selected"].set, ToolSet::Automation);
         assert!(limited.input.is_none());

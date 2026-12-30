@@ -2,6 +2,11 @@
 // verified module bytes. No plugin names or executor types belong here.
 import {dependentWorkspaces} from './lifecycle.js'
 
+// A package can be disabled and enabled between two catalog notifications.
+// Older hosts expose only the installation stamp.
+const sameActivation=(a,b)=>!!a&&!!b&&a.stamp===b.stamp&&a.activationId===b.activationId
+const identity=({stamp,activationId})=>Object.freeze(activationId===undefined?{stamp}:{stamp,activationId})
+
 export function createWorkbench({load,platform,tasks,report,activationTimeout=8000}) {
   const live=new Map(),commands=new Map(),services=new Map(),events=new Map()
   let queue=Promise.resolve(),catalog=[],closed=false,requested=new Map()
@@ -32,8 +37,10 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
       ({id,label,role,icon,run:()=>execute(id)}))
   }
   async function start(plugin){
-    const {name,stamp}=plugin
-    if(closed||requested.get(name)?.stamp!==stamp)return
+    const {name,stamp,activationId}=plugin
+    const client=identity(plugin)
+    const caller=activationId===undefined?{caller:name,stamp}:{caller:name,stamp,callerActivation:activationId}
+    if(closed||!sameActivation(requested.get(name),client))return
     const controller=new AbortController(),{signal}=controller
     const close=[],availability=new Set()
     let suspended=false,manifest,dependencies,timer
@@ -105,7 +112,7 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
     }
     async function discover(service,version){
       dependency(service,version)
-      const list=await platform.serviceCatalog({caller:name,stamp},signal)
+      const list=await platform.serviceCatalog({...caller},signal)
       check()
       return resolve(list,service,version)
     }
@@ -114,41 +121,53 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
       if(!candidate||!['declared','rejected'].includes(candidate.registration))return candidate
       // Pin discovery to this package revision. The host joins its handshake
       // and returns a fresh, permission-filtered view of the actual table.
-      const verify={service,stamp:candidate.provider}
-      const current=await platform.serviceCatalog({caller:name,stamp,verify},signal)
+      const verify={service,...candidate.binding}
+      const current=await platform.serviceCatalog({...caller,verify},signal)
       check()
       const verified=handle(current,service,version)
-      if(verified?.registration!=='verified'||verified.provider!==candidate.provider)
+      if(verified?.registration!=='verified'||!sameActivation(verified.binding,candidate.binding))
         throw Error(service+' v'+version+' 提供方变化，请重新发现。')
       return verified
     }
     function handle(list,service,version){
       const matches=list.filter(s=>s.name===service&&s.version===version)
-      if(matches.length!==1||required.has(service)&&required.get(service)!==matches[0].stamp)return undefined
+      if(matches.length!==1||required.has(service)&&!sameActivation(required.get(service),matches[0]))return undefined
       const {stamp:provider,operations:declared=[],registration='legacy',contractId}=matches[0]
+      const binding=identity(matches[0])
       const operations=Object.freeze([...declared])
       return Object.freeze({
-        version,provider,registration,contractId,operations,supports:operation=>operations.includes(operation),
-        call:(operation,params,options)=>call(service,version,operation,params,options,provider),
-        on:(topic,fn)=>subscribe(service,version,topic,fn,provider)
+        version,provider,binding,registration,contractId,operations,supports:operation=>operations.includes(operation),
+        call:(operation,params,options)=>call(service,version,operation,params,options,binding),
+        on:(topic,fn)=>subscribe(service,version,topic,fn,binding)
       })
     }
-    function call(service,version,operation,params,options={},expectedProvider){
+    function target(service,selected){
+      const binding=typeof selected==='string'?{stamp:selected}:selected
+      const pinned=required.get(service)
+      if(pinned&&binding&&!sameActivation(pinned,binding))throw Error('服务已变化，请重新发现。')
+      return pinned??binding
+    }
+    function call(service,version,operation,params,options={},selection){
       dependency(service,version)
       const stop=options.signal?AbortSignal.any([signal,options.signal]):signal
       stop.throwIfAborted()
-      return platform.callService({caller:name,stamp,service,version,operation,params,timeout:options.timeout,
-        expectedProvider:expectedProvider??required.get(service)},stop)
+      const bound=target(service,selection)
+      return platform.callService({...caller,service,version,operation,params,timeout:options.timeout,
+        expectedProvider:bound?.stamp,expectedActivation:bound?.activationId},stop)
     }
-    function subscribe(service,version,topic,fn,expectedProvider){
+    function subscribe(service,version,topic,fn,selection){
       dependency(service,version)
       if(!/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(topic))throw new Error('无效事件')
-      const bound=expectedProvider??required.get(service)
-      const permitted=origin=>(origin===undefined||bound===undefined||origin===bound)&&
-        (!platform.canSubscribe||platform.canSubscribe(service,version,manifest.servicePermissions?.[service],origin??bound))
-      if(!permitted())throw new Error('未授权订阅该服务')
+      const bound=target(service,selection)
+      const permitted=(origin,activation)=>!platform.canSubscribe||
+        platform.canSubscribe(service,version,manifest.servicePermissions?.[service],origin,activation)
+      if(!permitted(bound?.stamp,bound?.activationId))throw new Error('未授权订阅该服务')
       const channel=new AbortController()
-      platform.watchService(service+'.'+topic,guarded((data,origin)=>{if(available()&&permitted(origin))return fn(data)}),channel.signal)
+      platform.watchService(service+'.'+topic,guarded((data,origin,activation)=>{
+        const source=origin??(activation===undefined?bound?.stamp:undefined)
+        if(bound&&(source!==bound.stamp||activation!==bound.activationId))return
+        if(available()&&permitted(source,activation))return fn(data)
+      }),channel.signal)
       return own(()=>channel.abort())
     }
     async function activate(){
@@ -157,7 +176,7 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
       manifest=module.manifest
       dependencies={...manifest.uses,...manifest.requiresServices}
       const requiredServices=Object.entries(manifest.requiresServices??{})
-      const list=requiredServices.length?await platform.serviceCatalog({caller:name,stamp},signal):[]
+      const list=requiredServices.length?await platform.serviceCatalog({...caller},signal):[]
       check()
       const resolved=await Promise.all(requiredServices.map(([id,v])=>{
         dependency(id,v)
@@ -168,11 +187,11 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
         const service=resolved[index]
         const missing=manifest.requiredOperations?.[id]?.filter(op=>!service?.supports(op))
         if(!service||missing?.length){
-          waiting.set(name,{stamp,requires:manifest.requiresServices,incomplete:service&&{id,stamp:service.provider}})
+          waiting.set(name,{...client,requires:manifest.requiresServices,incomplete:service&&{id,...service.binding}})
           if(!service)throw new Error('请安装并启用 '+id+' v'+v)
           throw new Error(id+' v'+v+' 缺少已授权的必需方法 '+missing.join('、'))
         }
-        required.set(id,service.provider)
+        required.set(id,service.binding)
       }
       const ctx={id:name,signal,available,onAvailability:fn=>availability.add(fn),onDispose:own,subscriptions:{add:own},
         commands:{register,execute:(id,...args)=>{
@@ -190,7 +209,7 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
           if(!topic.startsWith(name+'.'))throw new Error('事件必须使用插件命名空间')
           emit(topic,data)
         }},
-        ...platform.context({name,stamp,manifest,html:module.html,signal,own,require,available})}
+        ...platform.context({name,stamp,activationId,manifest,html:module.html,signal,own,require,available})}
       if(allowed('tasks.read')||allowed('tasks.summary')){
         const read=snapshot=>allowed('tasks.read')?snapshot:summaries(snapshot)
         ctx.tasks={snapshot:()=>{check();return read(tasks.snapshot())},
@@ -232,9 +251,9 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
       await platform.isolate(ctx,module)
       check()
       waiting.delete(name)
-      live.set(name,{stamp,dispose,suspend,preserve,requires:manifest.requiresServices,required})
+      live.set(name,{...client,dispose,suspend,preserve,requires:manifest.requiresServices,required})
     }
-    starting.set(name,{stamp,dispose})
+    starting.set(name,{...client,dispose})
     try{
       // One deadline covers module loading, discovery and isolate startup.
       const deadline=new Promise((_,reject)=>{
@@ -244,7 +263,7 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
       await Promise.race([activate(),deadline])
     }catch(error){
       dispose()
-      if(!closed&&requested.get(name)?.stamp===stamp)report(Error(name+' 启动失败，'+error.message))
+      if(!closed&&sameActivation(requested.get(name),client))report(Error(name+' 启动失败，'+error.message))
     }finally{
       clearTimeout(timer)
       starting.delete(name)
@@ -257,7 +276,7 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
       const result=await commit?.()
       for(const name of names){
         const item=live.get(name)
-        if(item&&name!==removed)waiting.set(name,{stamp:item.stamp,requires:item.requires})
+        if(item&&name!==removed)waiting.set(name,{...identity(item),requires:item.requires})
         item?.dispose()
       }
       return result
@@ -280,23 +299,21 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
     if(closed)return queue
     const wanted=new Map(list.filter(p=>p.enabled&&p.frontend).map(p=>[p.name,p]))
     requested=wanted
-    // A slow activation must never extend a revoked grant. Re-enable only
-    // after the serialized reconciliation sees the identical approved stamp.
-    for(const [id,item] of starting)if(wanted.get(id)?.stamp!==item.stamp)item.dispose()
-    for(const [id,item] of live)if(wanted.get(id)?.stamp!==item.stamp)item.suspend(true)
+    for(const [id,item] of starting)if(!sameActivation(wanted.get(id),item))item.dispose()
+    for(const [id,item] of live)if(!sameActivation(wanted.get(id),item))item.suspend(true)
     queue=queue.then(()=>{if(!closed&&requested===wanted)return reconcile(list,wanted)})
     return queue
   }
   async function reconcile(list,wanted){
     catalog=list
-    for(const [id,item] of waiting)if(wanted.get(id)?.stamp!==item.stamp)waiting.delete(id)
-    for(const [id,item] of live)item.suspend(wanted.get(id)?.stamp!==item.stamp)
+    for(const [id,item] of waiting)if(!sameActivation(wanted.get(id),item))waiting.delete(id)
+    for(const [id,item] of live)item.suspend(!sameActivation(wanted.get(id),item))
     for(const [id,item] of live){
       if(requested!==wanted||closed)return
-      const removed=wanted.get(id)?.stamp!==item.stamp
+      const removed=!sameActivation(wanted.get(id),item)
       const changed=Object.entries(item.requires??{}).some(([service,v])=>{
         const provider=currentProvider(service,v)
-        return !provider||provider.stamp!==item.required.get(service)
+        return !sameActivation(provider,item.required.get(service))
       })
       if(!removed&&!changed)continue
       try{await unmount([id],null,removed?id:undefined)}
@@ -312,7 +329,7 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
       const blocked=waiting.get(plugin.name)
       return !blocked||Object.entries(blocked.requires).every(([id,v])=>{
         const provider=currentProvider(id,v)
-        return provider&&!(blocked.incomplete?.id===id&&blocked.incomplete.stamp===provider.stamp)
+        return provider&&!(blocked.incomplete?.id===id&&sameActivation(blocked.incomplete,provider))
       })
     })
     await activatePlugins(pending,start)

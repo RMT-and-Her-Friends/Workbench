@@ -14,11 +14,12 @@ export class Failure extends Error {
 }
 
 export const runtimeEvents = new EventTarget()
-window.rmtReceive = ({epoch:origin,id,value,error,event,data,providerStamp}) => {
+window.rmtReceive = ({epoch:origin,id,value,error,event,data,providerStamp,providerActivation}) => {
   if (origin!==undefined && origin!==epoch) return
   if (event) {
     const message=new CustomEvent(event,{detail:data})
     if(providerStamp!==undefined)Object.defineProperty(message,'providerStamp',{value:providerStamp})
+    if(providerActivation!==undefined)Object.defineProperty(message,'providerActivation',{value:providerActivation})
     runtimeEvents.dispatchEvent(message)
     return
   }

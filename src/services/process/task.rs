@@ -8,7 +8,7 @@ pub(super) struct Run {
     pub id: String,
     pub task_id: String,
     pub control: Sender,
-    pub commands: mpsc::Receiver<Value>,
+    commands: mpsc::Receiver<Value>,
     source: String,
     output: Output,
 }
@@ -53,6 +53,13 @@ impl Run {
         data["source"] = json!(self.source);
         data["runId"] = json!(self.id);
         self.deliver(Some(data));
+    }
+
+    pub fn stopped(&self, wait: std::time::Duration) -> bool {
+        !matches!(
+            self.commands.recv_timeout(wait),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        )
     }
 
     fn deliver(&self, data: Option<Value>) {

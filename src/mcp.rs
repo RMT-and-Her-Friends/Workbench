@@ -1,6 +1,7 @@
 //! Workbench MCP client. Only the host decides what a selected tool may do.
 mod access;
 pub(crate) use access::ActionGrant;
+use access::LiveSource;
 #[cfg(test)]
 mod instance_tests;
 mod instances;
@@ -16,7 +17,7 @@ use crate::domain::{
 };
 use crate::journal;
 use crate::permissions::{self, Book, Target};
-use crate::plugins::{self, Catalog, Instance, Launch, Publication};
+use crate::plugins::{self, Activation, Catalog, Instance, Launch, Publication};
 use crate::tool_grants::{Delegator, Domain, Source, Sources, ToolGrant, ToolSet};
 pub(crate) use instances::Monitor;
 use instances::{Binding, CallTracker, Endpoint, InstanceData, ManagedChild, Processes};
@@ -199,7 +200,7 @@ impl Connection {
 #[derive(Default, Clone)]
 struct State {
     connection: Option<Arc<Connection>>,
-    preview_definition: Option<(String, Source, u64)>,
+    preview_definition: Option<(String, LiveSource, u64)>,
     revision: u64,
     version: Option<String>,
     tools: Vec<Value>,
@@ -611,7 +612,7 @@ impl Server {
         expected: &Value,
         mut args: Arguments,
         dispatch: Dispatch<'_>,
-        check: impl Fn() -> Result<(Source, u64), CallError>,
+        check: impl Fn() -> Result<(LiveSource, u64), CallError>,
         mut policy_updates: watch::Receiver<()>,
     ) -> Result<Result<Value, CallError>, CallError> {
         let cancelled = dispatch.cancelled;
@@ -873,7 +874,7 @@ struct Inventory {
 
 // This publication is the authority for provider availability. The policy
 // ledger only receives verified identities and explicit tool grants.
-fn policy_sources(catalog: &Catalog) -> Sources {
+fn policy_sources(catalog: &Publication) -> Sources {
     let mut sources = Sources::new();
     for provider in catalog.runtimes() {
         if plugins::service::delegation::enabled(&provider.contract) {
@@ -884,40 +885,24 @@ fn policy_sources(catalog: &Catalog) -> Sources {
             continue;
         };
         for grant in grants.into_values() {
-            sources.add(&provider.name, &provider.stamp, &provider.id, grant);
+            sources.add(
+                &provider.activation.name,
+                &provider.activation.stamp,
+                &provider.id,
+                grant,
+            );
         }
     }
     sources
 }
 
-impl Inventory {
-    fn source_active(&self, source: &Source) -> bool {
-        self.chain_active(source, None)
-    }
-
-    fn chain_active(&self, source: &Source, upstream: Option<&Delegator>) -> bool {
-        if source.domain == Domain::View {
-            return upstream.is_none();
-        }
-        self.catalog.plugins.iter().any(|p| {
-            source.matches(&p.name, &p.stamp)
-                && p.services_ready()
-                && p.runtime.as_ref().is_some_and(|runtime| {
-                    plugins::service::delegation::enabled(&runtime["contract"])
-                        == upstream.is_some()
-                })
-                && upstream.is_none_or(|origin| {
-                    self.catalog.activation(&p.name, &p.stamp) == Some(origin.service_activation)
-                        && self.catalog.activation(&origin.caller, &origin.stamp)
-                            == Some(origin.caller_activation)
-                })
-        })
-    }
-}
-
 enum Selection<'a> {
-    Service(Source, &'a ToolGrant, Option<(&'a Value, &'a mut Monitor)>),
-    Delegated(Source, &'a ToolGrant, &'a Delegator),
+    Service(
+        LiveSource,
+        &'a ToolGrant,
+        Option<(&'a Value, &'a mut Monitor)>,
+    ),
+    Delegated(LiveSource, &'a ToolGrant, &'a Delegator),
     View(&'a views::Request),
 }
 
@@ -1312,6 +1297,9 @@ impl Registry {
             "policyDomains":sources.catalog(),
             "plugins":catalog.plugins.iter().map(|p|{
                 let mut view=p.view();
+                if let Some(a)=catalog.activation(&p.name,&p.stamp) {
+                    view["activationId"]=json!(a.id());
+                }
                 if let Value::Object(policy)=active.rules.plugin_policy(&sources,&p.name,&p.stamp){
                     view.as_object_mut().unwrap().extend(policy);
                 }
@@ -1329,8 +1317,7 @@ impl Registry {
         &self,
         revision: u64,
         needs: &[crate::tool_grants::Dependency],
-        caller: &str,
-        stamp: &str,
+        caller: &Activation,
     ) -> Option<String> {
         if needs.is_empty() {
             return None;
@@ -1342,8 +1329,8 @@ impl Registry {
         let discovered = active.tools(None).as_slice().to_vec();
         for dep in needs {
             let domain = dep.set.domain();
-            let source = Source::service(domain, caller, stamp);
-            if !active.source_active(&source) {
+            let source = LiveSource::service(caller, domain);
+            if !source.active(&active.catalog, None) {
                 return Some(CHANGED.into());
             }
             let mut blocked = false;
@@ -1355,7 +1342,7 @@ impl Registry {
                         }
                         if active
                             .rules
-                            .access(&source, &server.plugin, &server.stamp, spec)
+                            .access(&source.policy, &server.plugin, &server.stamp, spec)
                             .blocked
                         {
                             blocked = true;
@@ -1377,28 +1364,31 @@ impl Registry {
     }
     pub(crate) fn service_entries(
         self: &Arc<Self>,
-        source: Source,
+        caller: &Activation,
         grant: &ToolGrant,
         monitor: Option<(&Value, &mut Monitor)>,
     ) -> Result<Vec<Entry>, String> {
-        if source.domain != grant.set.domain()
-            || (grant.set == ToolSet::Monitor) != monitor.is_some()
-        {
+        if (grant.set == ToolSet::Monitor) != monitor.is_some() {
             return Err("监控参数与授权的工具集不匹配".into());
         }
-        Ok(self.collect_entries(Selection::Service(source, grant, monitor)))
+        Ok(self.collect_entries(Selection::Service(
+            LiveSource::service(caller, grant.set.domain()),
+            grant,
+            monitor,
+        )))
     }
 
     pub(crate) fn operation_status(
         self: &Arc<Self>,
-        source: Source,
+        caller: &Activation,
         grant: &ToolGrant,
         id: &str,
     ) -> Result<crate::domain::OperationReceipt, String> {
         // Resolve the current batch from host grants. A caller-provided
         // provider name or a historical batch is never proof of access.
+        let source = Source::service(grant.set.domain(), &caller.name, &caller.stamp);
         let owners = self
-            .service_entries(source.clone(), grant, None)?
+            .service_entries(caller, grant, None)?
             .iter()
             .filter_map(|entry| {
                 Some(operations::owner(
@@ -1413,14 +1403,18 @@ impl Registry {
 
     pub(crate) fn delegated_entry(
         self: &Arc<Self>,
-        source: Source,
+        caller: &Activation,
         grant: &ToolGrant,
         upstream: &Delegator,
     ) -> Result<(Entry, Arc<ActionGrant>), String> {
-        if source.domain != Domain::Interactive || grant.single_interactive().is_none() {
+        if grant.single_interactive().is_none() {
             return Err("委托工具范围无效。".into());
         }
-        let mut entries = self.resolve_entries(Selection::Delegated(source, grant, upstream));
+        let mut entries = self.resolve_entries(Selection::Delegated(
+            LiveSource::service(caller, Domain::Interactive),
+            grant,
+            upstream,
+        ));
         if entries.len() != 1 {
             return Err("委托工具不可用、已禁止或目标不唯一。".into());
         }
@@ -1446,9 +1440,9 @@ impl Registry {
             Selection::Delegated(source, grant, upstream) => {
                 (source, Some(grant), None, None, Some(upstream))
             }
-            Selection::View(request) => (Source::view(), None, None, Some(request), None),
+            Selection::View(request) => (LiveSource::view(), None, None, Some(request), None),
         };
-        let domain = source.domain;
+        let domain = source.policy.domain;
         // Opaque cursors and view selections belong to a single connection.
         let audience = if monitor.is_some() {
             Audience::Monitor
@@ -1458,7 +1452,7 @@ impl Registry {
         let pin = audience.pin_connection() || delegator.is_some();
         let active = self.active.lock().unwrap();
         let mut entries = vec![];
-        if !active.chain_active(&source, delegator) {
+        if !source.active(&active.catalog, delegator) {
             return entries;
         }
         let manual = view.is_some();
@@ -1483,9 +1477,10 @@ impl Registry {
                 if !audience.accepts(&spec, monitor.as_ref().map(|(target, _)| *target)) {
                     continue;
                 }
-                let access = active
-                    .rules
-                    .access(&source, &server.plugin, &server.stamp, &spec);
+                let access =
+                    active
+                        .rules
+                        .access(&source.policy, &server.plugin, &server.stamp, &spec);
                 if access.blocked {
                     continue;
                 }
@@ -1504,8 +1499,8 @@ impl Registry {
                 let source = source.clone();
                 let upstream = delegator.cloned();
                 let principal = match &upstream {
-                    Some(owner) => operations::fingerprint(&(&source, owner)),
-                    None => source.id(),
+                    Some(owner) => operations::fingerprint(&(&source.policy, owner)),
+                    None => source.live_id(),
                 };
                 spec["grantId"] = json!(format!(
                     "{principal}:{monitoring}:{}:{}:{}",
@@ -1527,18 +1522,18 @@ impl Registry {
                     let save = move || {
                         let server = server.upgrade().ok_or(CHANGED)?;
                         let mut active = registry.active.lock().unwrap();
-                        if !active.source_active(&source)
+                        if !source.active(&active.catalog, None)
                             || !active.current(&server, &expected, None)
                             || active
                                 .rules
-                                .access(&source, &server.plugin, &server.stamp, &expected)
+                                .access(&source.policy, &server.plugin, &server.stamp, &expected)
                                 .revision
                                 != access.revision
                         {
                             return Err(CHANGED.into());
                         }
                         active.rules.set(permissions::Change {
-                            source: Target::Domain(source.clone()),
+                            source: Target::Domain(source.policy.clone()),
                             keep: None,
                             plugin: server.plugin.clone(),
                             stamp: server.stamp.clone(),
@@ -1549,7 +1544,7 @@ impl Registry {
                         revision.store(
                             active
                                 .rules
-                                .access(&source, &server.plugin, &server.stamp, &expected)
+                                .access(&source.policy, &server.plugin, &server.stamp, &expected)
                                 .revision,
                             Ordering::Release,
                         );
@@ -1560,7 +1555,7 @@ impl Registry {
                             "info",
                             &crate::trace::current(),
                             "已记住工具授权",
-                            json!({"plugin":server.plugin,"server":label(&server.id,160),"tool":expected["name"],"mode":"approve","source":source}),
+                            json!({"plugin":server.plugin,"server":label(&server.id,160),"tool":expected["name"],"mode":"approve","source":source.policy}),
                         );
                         let _ = registry.wake.try_send(());
                         Ok(())
@@ -1608,7 +1603,8 @@ impl Registry {
                     if binding["readOnly"] == true {
                         return issue(args, dispatch);
                     }
-                    let owner = operations::owner(&dispatch_grant.source, &server.stamp, binding);
+                    let owner =
+                        operations::owner(&dispatch_grant.source.policy, &server.stamp, binding);
                     let owner = match &dispatch_grant.upstream {
                         Some(origin) => operations::fingerprint(&(&owner, origin)),
                         None => owner,
@@ -1661,7 +1657,7 @@ impl Registry {
                 let skill = skill.upgrade().ok_or(CallError::Changed)?;
                 // An in-flight read may keep a retired skill alive.
                 let active = registry.active.lock().unwrap();
-                if !active.source_active(&source)
+                if !source.active(&active.catalog, None)
                     || !active.catalog.skills().any(|s| Arc::ptr_eq(s, &skill))
                 {
                     return Err(CallError::Changed);

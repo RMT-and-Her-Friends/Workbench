@@ -30,8 +30,7 @@ pub(super) struct Pool {
     jobs: HashMap<String, Job>,
 }
 struct Job {
-    plugin: String,
-    stamp: String,
+    activation: Activation,
     stop: Sender,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -44,30 +43,29 @@ impl Drop for Job {
     }
 }
 impl Pool {
-    pub fn sweep(&mut self, catalog: &Catalog) {
+    pub fn sweep(&mut self, catalog: &Publication) {
         self.jobs.retain(|_, job| {
-            job.worker.as_ref().is_some_and(|t| !t.is_finished())
-                && catalog
-                    .with_frontend(&job.plugin, &job.stamp, |_| ())
-                    .is_some()
+            job.worker.as_ref().is_some_and(|t| !t.is_finished()) && catalog.active(&job.activation)
         })
     }
     pub fn idle(&self, name: Option<&str>) -> bool {
         self.jobs.values().all(|job| {
-            name.is_some_and(|n| job.plugin != n)
+            name.is_some_and(|n| job.activation.name != n)
                 || job.worker.as_ref().is_none_or(|t| t.is_finished())
         })
     }
     pub fn handle(
         &mut self,
-        catalog: &Catalog,
+        directory: &Arc<Directory>,
         delivery: &Output,
         root: &Path,
         req: &Request,
     ) -> Result<Value, String> {
+        let catalog = directory.snapshot();
         let p = &req.params;
         let plugin = p["caller"].as_str().ok_or("未指定插件")?;
         let stamp = p["stamp"].as_str().ok_or("未指定版本")?;
+        let activation = catalog.caller(p).ok_or("调用方已停用或发生变化。")?;
         if !catalog
             .with_frontend(plugin, stamp, |frontend| {
                 frontend["permissions"]
@@ -133,12 +131,16 @@ impl Pool {
             .map(|(_, p)| p)
             .ok_or("项目未授权")?;
         validate(&project)?;
-        self.sweep(catalog);
+        self.sweep(&catalog);
         let path = project.cwd.to_string_lossy().to_lowercase();
         if self.jobs.contains_key(&path) || self.jobs.len() >= 4 {
             return Err("项目已在执行或运行队列已满".into());
         }
         let run = task::Run::admit(delivery, plugin, &name)?;
+        if run.stopped(Duration::ZERO) || !directory.snapshot().active(activation) {
+            run.report(json!({"state":"stopped","result":"任务已停止或原调用方已停用"}));
+            return Err("任务已停止或原调用方已停用，项目未启动。".into());
+        }
         let response = json!({"id":run.id,"taskId":run.task_id});
         let dir = root.join("builds").join(&run.id);
         if let Err(detail) = prepare_output(&dir, plugin, stamp) {
@@ -146,16 +148,16 @@ impl Pool {
             return Err(detail);
         }
         let stop = run.control.clone();
-        let owner = plugin.to_owned();
+        let owner = activation.clone();
+        let directory = directory.clone();
         let worker = thread::Builder::new()
             .name("project-pipeline".into())
-            .spawn(move || run_project(run, owner, project, dir))
+            .spawn(move || run_project(run, owner, directory, project, dir))
             .map_err(|_| "无法启动项目执行器")?;
         self.jobs.insert(
             path,
             Job {
-                plugin: plugin.into(),
-                stamp: stamp.into(),
+                activation: activation.clone(),
                 stop,
                 worker: Some(worker),
             },
@@ -172,16 +174,22 @@ fn prepare_output(dir: &Path, plugin: &str, stamp: &str) -> Result<(), String> {
         .map_err(|_| "无法记录构建归属".into())
 }
 
-fn run_project(run: task::Run, owner: String, project: Project, dir: PathBuf) {
+fn run_project(
+    run: task::Run,
+    owner: Activation,
+    directory: Arc<Directory>,
+    project: Project,
+    dir: PathBuf,
+) {
     run.report(json!({"state":"running"}));
     let mut artifacts = Vec::new();
     let result = execute(
         project,
         &dir,
-        &run.commands,
+        |wait| run.stopped(wait) || !directory.snapshot().active(&owner),
         &mut artifacts,
         |step, label| {
-            let data = json!({"plugin":owner,"step":step,"stage":label});
+            let data = json!({"plugin":owner.name,"step":step,"stage":label});
             crate::journal::record("app", "info", &run.id, "执行已授权项目阶段", data);
             run.report(
                 json!({"step":step,"stage":label,"artifacts":artifacts_for_stage(&dir,step)}),
@@ -194,7 +202,7 @@ fn run_project(run: task::Run, owner: String, project: Project, dir: PathBuf) {
         Err(e) => ("error", e),
     };
     let level = if state == "error" { "error" } else { "info" };
-    let data = json!({"plugin":owner,"state":state});
+    let data = json!({"plugin":owner.name,"state":state});
     crate::journal::record("app", level, &run.id, "项目执行结束", data);
     run.report(json!({"state":state,"result":summary,"stage":"结束","artifacts":artifacts}));
 }
@@ -276,12 +284,12 @@ fn build_environment(cmd: &mut Command) {
 fn execute(
     project: Project,
     dir: &Path,
-    rx: &mpsc::Receiver<Value>,
+    stopped: impl Fn(Duration) -> bool,
     artifacts: &mut Vec<PathBuf>,
     mut on_step: impl FnMut(usize, &str),
 ) -> Result<bool, String> {
     for (i, stage) in project.stages.into_iter().enumerate() {
-        if rx.try_recv().is_ok() {
+        if stopped(Duration::ZERO) {
             return Ok(false);
         }
         let log = artifacts_for_stage(dir, i + 1).remove(0);
@@ -297,12 +305,17 @@ fn execute(
             .stdin(Stdio::null())
             .stderr(file.try_clone().map_err(|_| "无法打开错误输出")?)
             .stdout(file);
+        // Progress delivery can take long enough for a stop, disable
+        // and even a re-enable of the exact same package to finish.
+        if stopped(Duration::ZERO) {
+            return Ok(false);
+        }
         let mut tree = tree::Tree::spawn(&mut cmd)?;
         let status = loop {
             if let Some(status) = tree.child.try_wait().map_err(|e| e.to_string())? {
                 break Some(status);
             }
-            if rx.recv_timeout(Duration::from_millis(50)).is_ok() {
+            if stopped(Duration::from_millis(50)) {
                 break None;
             }
         };
@@ -397,12 +410,18 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(1);
         let mut files = vec![];
         let mut stages = vec![];
-        let completed = execute(project, &dir, &rx, &mut files, |i, name| {
-            stages.push(name.to_owned());
-            if i == 2 {
-                tx.send(json!({"control":"stop"})).unwrap();
-            }
-        })
+        let completed = execute(
+            project,
+            &dir,
+            |wait| rx.recv_timeout(wait).is_ok(),
+            &mut files,
+            |i, name| {
+                stages.push(name.to_owned());
+                if i == 2 {
+                    tx.send(json!({"control":"stop"})).unwrap();
+                }
+            },
+        )
         .unwrap();
         assert!(!completed);
         assert_eq!(stages, ["emit", "wait"]);

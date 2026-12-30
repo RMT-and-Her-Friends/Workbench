@@ -89,7 +89,7 @@ enum Mode {
 }
 
 pub(super) struct Background {
-    pub stamp: String,
+    pub activation: Activation,
     deadline: Instant,
     initiated: bool,
     retry_after: Instant,
@@ -99,9 +99,9 @@ pub(super) struct Background {
 }
 
 impl Background {
-    pub fn new(stamp: &str, now: Instant) -> Self {
+    pub fn new(activation: &Activation, now: Instant) -> Self {
         Self {
-            stamp: stamp.to_owned(),
+            activation: activation.clone(),
             deadline: now + GRACE,
             initiated: false,
             retry_after: now,
@@ -197,8 +197,7 @@ mod tests {
     #[test]
     fn consumers_and_wrong_versions_do_not_claim_startup() {
         let p = Provider::from_spec(
-            "calculator",
-            "s",
+            Activation::sample("calculator", "s"),
             Path::new("service"),
             None,
             &json!({"provides":{"calc":1},"background":true,"contract":{"initializer":"ready",
@@ -228,7 +227,7 @@ mod tests {
     #[test]
     fn a_full_queue_can_retry_after_backoff_but_a_late_ack_wins() {
         let now = Instant::now();
-        let mut state = Background::new("a", now);
+        let mut state = Background::new(&Activation::sample("test", "a"), now);
         assert!(state.launch(false, now));
         state.rejected(now);
         assert!(!state.launch(false, now));
@@ -240,14 +239,14 @@ mod tests {
     #[test]
     fn only_acknowledged_startup_suppresses_fallback_and_no_case_replays() {
         let now = Instant::now();
-        let mut state = Background::new("a", now);
+        let mut state = Background::new(&Activation::sample("test", "a"), now);
         assert!(!state.launch(true, now));
         assert!(state.launch(true, now + GRACE));
         assert!(!state.launch(false, now + GRACE));
-        let mut state = Background::new("b", now);
+        let mut state = Background::new(&Activation::sample("test", "b"), now);
         assert!(state.launch(false, now));
         assert!(!state.launch(false, now));
-        let mut state = Background::new("c", now);
+        let mut state = Background::new(&Activation::sample("test", "c"), now);
         state.attempt.confirmed.store(true, Ordering::Release);
         assert!(!state.launch(true, now + GRACE));
         assert!(!state.launch(false, now + GRACE));
@@ -256,7 +255,7 @@ mod tests {
     #[test]
     fn recovery_is_separate_from_startup_and_old_receipts_have_no_authority() {
         let now = Instant::now();
-        let mut state = Background::new("a", now);
+        let mut state = Background::new(&Activation::sample("test", "a"), now);
         assert!(state.launch(false, now));
         state
             .attempt
@@ -287,13 +286,13 @@ mod tests {
     #[test]
     fn failed_handshake_is_retryable_but_a_dispatched_editor_initializer_is_not() {
         let now = Instant::now();
-        let mut state = Background::new("b", now);
+        let mut state = Background::new(&Activation::sample("test", "b"), now);
         assert!(state.launch(false, now));
         state.disconnected(false, now);
         assert!(!state.launch(false, now));
         assert!(state.launch(false, now + GRACE));
         assert_eq!(state.method(), "runtime.background");
-        let mut state = Background::new("c", now);
+        let mut state = Background::new(&Activation::sample("test", "c"), now);
         state.attempt.dispatched();
         state.disconnected(true, now);
         assert!(state.launch(true, now + Duration::from_secs(2)));

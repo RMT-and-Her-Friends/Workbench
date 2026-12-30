@@ -29,8 +29,8 @@ pub(super) const DOMAINS: [Domain; 4] = [
 pub(crate) struct Delegator {
     pub caller: String,
     pub stamp: String,
-    pub caller_activation: u64,
-    pub service_activation: u64,
+    pub caller_activation: String,
+    pub service_activation: String,
     pub epoch: String,
     pub id: u64,
     pub service: String,

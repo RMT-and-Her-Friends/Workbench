@@ -1,9 +1,10 @@
 //! Versioned stdio services. Plugin identity is assigned at discovery. No
 //! capability from a previous connection is reused after a restart.
+mod admission;
 mod broker;
 mod control;
 pub(crate) mod delegation;
-pub(crate) use delegation::Admission;
+pub(crate) use admission::{Admission, Gateway};
 mod discovery;
 mod health;
 mod recovery;
@@ -16,7 +17,7 @@ mod worker;
 use crate::{
     mcp::Registry,
     plugins::{
-        Catalog, Directory,
+        Activation, Catalog, Directory, Publication,
         service::{Access, Provider},
     },
 };
@@ -65,12 +66,7 @@ impl Provider {
         if self.startup.after_discovery && !catalog.tools_ready() {
             return Some("正在加载服务所需的工具。".into());
         }
-        tools.missing_tool(
-            catalog.revision,
-            &self.startup.tools,
-            &self.name,
-            &self.stamp,
-        )
+        tools.missing_tool(catalog.revision, &self.startup.tools, &self.activation)
     }
     fn command(&self) -> Result<Command, String> {
         self.command_with(|name| std::env::var_os(name))
@@ -97,7 +93,10 @@ impl Provider {
         // The verified installation stamp includes the path, manifest, contents
         // and install revision. No value enters the hello, catalog or logs.
         for slot in &self.inputs {
-            if let Some(value) = binding(&format!("RMT_SERVICE_INPUT_{}_{slot}", self.stamp)) {
+            if let Some(value) = binding(&format!(
+                "RMT_SERVICE_INPUT_{}_{slot}",
+                self.activation.stamp
+            )) {
                 cmd.env(format!("RMT_INPUT_{slot}"), value);
             }
         }
@@ -123,7 +122,7 @@ impl Provider {
     }
     fn hello(&self, root: &Path) -> Result<Value, String> {
         let mut hello = json!({"api":rmt_workbench::platform::RUNTIME_API,"service":self.id,"version":self.version,"ping":true,
-            "providerStamp":self.stamp,"permissions":self.permissions});
+            "providerStamp":self.activation.stamp,"permissions":self.permissions});
         if self.contract["contractId"].is_string() {
             hello["registration"] = json!(1);
         }
@@ -245,7 +244,8 @@ impl Cancellation {
 }
 
 struct OwnerCheck {
-    cancel: Arc<Cancellation>,
+    admission: Admission,
+    authority: Activation,
     request: Request,
     probe: mpsc::Receiver<Value>,
     until: Instant,
@@ -260,6 +260,7 @@ pub struct Hub {
     epoch: Arc<Mutex<String>>,
     workers: HashMap<String, Worker>,
     monitors: HashMap<String, Arc<health::Monitor>>,
+    outcomes: health::Outcomes,
     background: HashMap<String, Background>,
     allow_background: bool,
     retiring: HashMap<String, PendingRetirement>,
@@ -287,6 +288,7 @@ impl Hub {
             epoch,
             workers: HashMap::new(),
             monitors: HashMap::new(),
+            outcomes: health::Outcomes::default(),
             background: HashMap::new(),
             allow_background,
             retiring: HashMap::new(),
@@ -301,7 +303,7 @@ impl Hub {
     }
     fn busy(&self, name: &str) -> bool {
         self.retiring.contains_key(name)
-            || self.recoveries.values().any(|r| r.provider == name)
+            || self.recoveries.values().any(|r| r.activation.name == name)
             || self.check.as_ref().is_some_and(|check| check.blocks(name))
     }
     fn collect_retirements(&mut self) {
@@ -316,10 +318,13 @@ impl Hub {
             return Err("插件正在停用".into());
         }
         self.processes
-            .handle(&self.directory.snapshot(), &self.output, &self.root, req)
+            .handle(&self.directory, &self.output, &self.root, req)
     }
     fn worker(&mut self, p: Provider) -> Result<&mut Worker, String> {
         let id = p.id.clone();
+        if self.retiring.values().any(|old| old.service == id) {
+            return Err("旧服务仍在停用，请重新发现。".into());
+        }
         if self
             .monitors
             .get(&id)
@@ -328,14 +333,11 @@ impl Hub {
             return Err("旧进程组退出状态未核实，请完全退出工作台后重试。".into());
         }
         if let Some(w) = self.workers.get(&id) {
-            if w.provider().stamp != p.stamp || w.provider().name != p.name || !w.live() {
+            if !w.provider().same_endpoint(&p) || !w.live() {
                 return Err("服务正在替换，请重新发现".into());
             }
         } else {
-            let monitor = Arc::new(health::Monitor::new(
-                &p.stamp,
-                self.monitors.get(&id).map(AsRef::as_ref),
-            ));
+            let monitor = Arc::new(self.outcomes.connect(&p));
             self.monitors.insert(id.clone(), monitor.clone());
             self.workers
                 .insert(id.clone(), Worker::start(p, self, monitor)?);
@@ -348,10 +350,6 @@ impl Hub {
         self.processes.sweep(&catalog);
         self.collect_retirements();
         let all = catalog.runtimes();
-        self.monitors.retain(|id, record| {
-            record.unconfirmed.load(Ordering::Acquire)
-                || all.iter().any(|p| p.id == *id && p.stamp == record.stamp)
-        });
         self.workers.retain(|id, w| {
             if !catalog.runtime_enabled(w.provider()) {
                 w.stop();
@@ -367,25 +365,40 @@ impl Hub {
                 return true;
             }
             let p = w.provider();
-            if let Some(state) = self.background.get_mut(id).filter(|b| b.stamp == p.stamp) {
+            if let Some(state) = self
+                .background
+                .get_mut(id)
+                .filter(|b| b.activation == p.activation)
+            {
                 state.disconnected(p.contract["resume"] == true, Instant::now());
             }
             false
         });
+        // Reaping can publish an unconfirmed exit *after* disable. Do not
+        // discard its monitor while either owner can still be finishing.
+        self.monitors.retain(|id, record| {
+            self.workers.contains_key(id)
+                || self.retiring.values().any(|old| old.service == *id)
+                || record.unconfirmed.load(Ordering::Acquire)
+                || all
+                    .iter()
+                    .any(|p| p.id == *id && p.activation == record.activation)
+        });
+        self.outcomes.prune(Instant::now());
         if !self.allow_background {
             return;
         }
         self.background.retain(|key, b| {
             all.iter()
-                .any(|p| p.background && p.id == *key && p.stamp == b.stamp)
+                .any(|p| p.background && p.id == *key && p.activation == b.activation)
         });
         for p in all {
             if !p.background
-                || self.busy(&p.name)
+                || self.busy(&p.activation.name)
                 || self
                     .monitors
                     .get(&p.id)
-                    .is_some_and(|m| m.stamp == p.stamp && m.rejection().is_some())
+                    .is_some_and(|m| m.activation == p.activation && m.rejection().is_some())
             {
                 continue;
             }
@@ -400,7 +413,7 @@ impl Hub {
             if self
                 .workers
                 .get(&key)
-                .is_some_and(|w| !w.live() || w.provider().stamp != p.stamp)
+                .is_some_and(|w| !w.live() || !w.provider().same_endpoint(&p))
             {
                 continue;
             }
@@ -408,7 +421,7 @@ impl Hub {
             let state = self
                 .background
                 .entry(key.clone())
-                .or_insert_with(|| Background::new(&p.stamp, now));
+                .or_insert_with(|| Background::new(&p.activation, now));
             if !state.launch(waiting, now) {
                 continue;
             }
@@ -469,10 +482,9 @@ impl Hub {
             for w in self.workers.values_mut() {
                 let p = w.provider();
                 // A request-only service may be disconnected on explicit disable.
-                if name
-                    .as_ref()
-                    .is_some_and(|n| p.name != *n || (!p.background && p.task_source.is_none()))
-                {
+                if name.as_ref().is_some_and(|n| {
+                    p.activation.name != *n || (!p.background && p.task_source.is_none())
+                }) {
                     continue;
                 }
                 if w.live() {
@@ -513,7 +525,11 @@ impl Hub {
         self.poll_inspections();
         let owners = std::mem::take(&mut self.owners);
         for probe in owners {
-            if probe.cancel.cancelled() {
+            if probe.admission.cancel.cancelled() {
+                continue;
+            }
+            if !self.directory.snapshot().active(&probe.authority) {
+                self.reject(&probe.request, "运行归属服务已变化，请重新核对。".into());
                 continue;
             }
             let value = match probe.probe.try_recv() {
@@ -524,14 +540,7 @@ impl Hub {
                 }
                 _ => Value::Null,
             };
-            if let Err(error) = self.route_inner(
-                &probe.request,
-                Some(value),
-                Admission {
-                    cancel: probe.cancel,
-                    reviewed: None,
-                },
-            ) {
+            if let Err(error) = self.route_inner(&probe.request, Some(value), probe.admission) {
                 self.reject(&probe.request, error)
             }
         }
@@ -552,11 +561,13 @@ impl Hub {
     pub fn retire(&mut self, name: &Value, stamp: &Value) -> Option<Retirement> {
         let name = name.as_str()?;
         let stamp = stamp.as_str()?;
-        let spec = self.directory.snapshot().runtime_spec(name, stamp)?;
+        let catalog = self.directory.snapshot();
+        let activation = catalog.activation(name, stamp)?.clone();
+        let spec = catalog.runtime_spec(name, stamp)?;
         let service = spec["provides"].as_object()?.keys().next()?.clone();
         let worker = self
             .workers
-            .extract_if(|_, w| w.provider().name == name && w.provider().stamp == stamp)
+            .extract_if(|_, w| w.provider().activation == activation)
             .next()
             .map(|(_, w)| {
                 w.stop();
@@ -567,7 +578,7 @@ impl Hub {
             name.into(),
             PendingRetirement {
                 service,
-                stamp: stamp.into(),
+                activation,
                 stopped: worker.is_some(),
                 resumable: spec["contract"]["resume"] == true,
                 outcome,
@@ -606,8 +617,7 @@ impl Hub {
         resolved_owner: Option<Value>,
         admission: Admission,
     ) -> Result<(), String> {
-        let Admission { cancel, reviewed } = admission;
-        if cancel.cancelled() {
+        if admission.cancel.cancelled() {
             return Ok(());
         }
         self.collect_retirements();
@@ -622,6 +632,9 @@ impl Hub {
         let provider = catalog
             .runtime(name)
             .ok_or_else(|| format!("服务 {name} 未安装、已停用或存在冲突"))?;
+        if !admission.binding.current(&catalog, &provider, req) {
+            return Err("服务或调用方已重新启用，请重新发起调用。".into());
+        }
         if self.workers.get(name).is_none_or(Worker::finished)
             && let Some(reason) = provider.startup_issue(&catalog, &self.tools)
         {
@@ -633,27 +646,28 @@ impl Hub {
                 && !self
                     .background
                     .get(name)
-                    .is_some_and(|b| b.stamp == provider.stamp))
+                    .is_some_and(|b| b.activation == provider.activation))
         {
             self.maintain();
         }
         if self
             .background
             .get(name)
-            .is_some_and(|b| b.stamp == provider.stamp && !b.accepts_calls())
+            .is_some_and(|b| b.activation == provider.activation && !b.accepts_calls())
         {
             return Err("后台服务正在恢复或恢复失败，请查看服务状态。".into());
         }
         if provider.version != version {
             return Err(format!("服务 {name} 版本不匹配"));
         }
-        if self.busy(&provider.name) {
+        if self.busy(&provider.activation.name) {
             return Err("服务正在停用".into());
         }
-        if req.params["providerStamp"] != provider.stamp
-            || self.workers.get(name).is_some_and(|w| {
-                w.provider().stamp != provider.stamp || w.provider().name != provider.name
-            })
+        if req.params["providerStamp"] != provider.activation.stamp
+            || self
+                .workers
+                .get(name)
+                .is_some_and(|w| !w.provider().same_endpoint(&provider))
         {
             return Err("服务已变化，请重试".into());
         }
@@ -665,7 +679,7 @@ impl Hub {
                     .monitors
                     .get(name)
                     .filter(|h| {
-                        h.stamp == provider.stamp
+                        h.activation == provider.activation
                             && self.workers.get(name).is_some_and(Worker::online)
                     })
                     .and_then(|h| h.registered());
@@ -679,11 +693,9 @@ impl Hub {
                 .map_err(|reason| format!("{name}.{action} 参数不符合契约，{reason}。"))?;
         }
         let until = deadline(req, spec)?;
-        let delegation = match (spec.get("delegation"), reviewed) {
-            (None, None) => None,
-            (Some(_), Some(offer)) => Some(Box::new(offer.bind(req, cancel.clone())?)),
-            _ => return Err("没有与当前请求匹配的委托确认。".into()),
-        };
+        if spec.get("delegation").is_some() != admission.reviewed.is_some() {
+            return Err("没有与当前请求匹配的委托确认。".into());
+        }
         #[cfg(windows)]
         if let Some(kind) = spec["picker"].as_str() {
             return self.output.pick(req.epoch.clone(), req.id, kind == "image");
@@ -695,15 +707,29 @@ impl Hub {
             if self.owners.len() >= 128 {
                 return Err("等待服务确认的请求过多".into());
             }
+            if !catalog.runtime_enabled(worker.provider()) {
+                return Err("运行归属服务已变化，请重新核对。".into());
+            }
             let probe = worker.probe("runtime.owner", json!({"runId":params["runId"]}))?;
             self.owners.push(OwnerCheck {
-                cancel,
+                admission,
+                authority: worker.provider().activation.clone(),
                 request: req.clone(),
                 probe,
                 until: until.min(Instant::now() + Duration::from_millis(1200)),
             });
             return Ok(());
         }
+        let Admission {
+            cancel,
+            reviewed,
+            binding,
+        } = admission;
+        let delegation = match (spec.get("delegation"), reviewed) {
+            (None, None) => None,
+            (Some(_), Some(offer)) => Some(Box::new(offer.bind(req, cancel.clone())?)),
+            _ => return Err("没有与当前请求匹配的委托确认。".into()),
+        };
         let owner = resolved_owner
             .as_ref()
             .and_then(Value::as_str)
@@ -728,8 +754,7 @@ impl Hub {
                 .filter(|s| s.len() <= 128 && !s.is_empty())
                 .map(str::to_owned),
             checking: spec["receipt"] == "status",
-            caller: caller.into(),
-            stamp: stamp.into(),
+            caller: binding.caller,
             initialize,
         };
         self.worker(provider)?.issue(
@@ -746,7 +771,7 @@ impl Hub {
 // not create a fresh opportunity to replay startup on that same revision.
 struct PendingRetirement {
     service: String,
-    stamp: String,
+    activation: Activation,
     stopped: bool,
     resumable: bool,
     outcome: mpsc::Receiver<bool>,
@@ -760,7 +785,7 @@ impl PendingRetirement {
         };
         if let Some(state) = states
             .get_mut(&self.service)
-            .filter(|s| s.stamp == self.stamp)
+            .filter(|s| s.activation == self.activation)
         {
             if committed {
                 states.remove(&self.service);
@@ -791,6 +816,13 @@ mod tests {
     use super::*;
 
     impl Hub {
+        // The process group API can fail to verify termination. Retain the
+        // original monitor as a real supervisor would while finishing.
+        pub(crate) fn delayed_exit_failure(&self, id: &str) -> impl FnOnce() + use<> {
+            let record = self.monitors[id].clone();
+            move || record.unconfirmed.store(true, Ordering::Release)
+        }
+
         // Drive the real transport with a synthetic greeting. The installed
         // fixture, its process, and all admission checks remain unchanged.
         pub(crate) fn start_fixture(&mut self, id: &str, setup: impl FnOnce(&mut Provider)) {
@@ -802,8 +834,7 @@ mod tests {
 
     fn provider(name: &str, spec: Value) -> Provider {
         Provider::from_spec(
-            name,
-            "grant",
+            Activation::sample(name, "grant"),
             Path::new("package"),
             Some("node".into()),
             &spec,
@@ -815,13 +846,14 @@ mod tests {
     fn retirement_only_forgets_startup_after_a_successful_catalog_commit() {
         for success in [true, false] {
             let now = Instant::now();
-            let state = Background::new("s", now);
+            let activation = Activation::sample("test", "s");
+            let state = Background::new(&activation, now);
             state.attempt.dispatched();
             let mut states = HashMap::from([("example".into(), state)]);
             let (tx, outcome) = mpsc::channel();
             let pending = PendingRetirement {
                 service: "example".into(),
-                stamp: "s".into(),
+                activation,
                 stopped: true,
                 resumable: true,
                 outcome,
@@ -920,15 +952,27 @@ mod tests {
             let change =
                 serde_json::from_value(json!({"name":p.name,"stamp":p.stamp,"enabled":true}))
                     .unwrap();
-            Catalog::load(&home, &bundled, Some(change))
+            let (_, publisher) = Directory::open(&home);
+            publisher
+                .commit(
+                    Catalog::load(&home, &bundled, Some(change)).unwrap(),
+                    true,
+                    |_| Ok(()),
+                )
                 .unwrap()
                 .runtime("echo")
                 .unwrap()
         };
         let p = activate();
         let bindings = HashMap::from([
-            (format!("RMT_SERVICE_INPUT_{}_REGION", p.stamp), "north"),
-            (format!("RMT_SERVICE_INPUT_{}_SECRET", p.stamp), "private"),
+            (
+                format!("RMT_SERVICE_INPUT_{}_REGION", p.activation.stamp),
+                "north",
+            ),
+            (
+                format!("RMT_SERVICE_INPUT_{}_SECRET", p.activation.stamp),
+                "private",
+            ),
             (
                 format!("RMT_SERVICE_INPUT_{}_PATH", "a".repeat(64)),
                 "other",
@@ -936,8 +980,13 @@ mod tests {
             ("PATH".to_owned(), "ambient"),
         ]);
         let probe = |service: &Provider| {
-            crate::plugins::validate_runtime_entry(&root, &service.name, &service.stamp, &home)
-                .unwrap();
+            crate::plugins::validate_runtime_entry(
+                &root,
+                &service.activation.name,
+                &service.activation.stamp,
+                &home,
+            )
+            .unwrap();
             let output = service
                 .command_with(|key| bindings.get(key).map(Into::into))
                 .unwrap()
@@ -959,12 +1008,12 @@ mod tests {
         doc["version"] = json!("2.0.0");
         fs::write(root.join("plugin.json"), doc.to_string()).unwrap();
         let revised = activate();
-        assert_ne!(p.stamp, revised.stamp);
+        assert_ne!(p.activation.stamp, revised.activation.stamp);
         assert_eq!(probe(&revised), json!({"slots":[]}));
         doc["name"] = json!("example-other");
         fs::write(root.join("plugin.json"), doc.to_string()).unwrap();
         let other = activate();
-        assert_ne!(p.stamp, other.stamp);
+        assert_ne!(p.activation.stamp, other.activation.stamp);
         assert_eq!(probe(&other), json!({"slots":[]}));
         fs::remove_dir_all(home).unwrap();
     }

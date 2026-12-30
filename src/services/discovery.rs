@@ -5,6 +5,7 @@ use super::*;
 pub(super) struct Inspection {
     request: Request,
     provider: Provider,
+    caller: Activation,
     monitor: Option<Arc<health::Monitor>>,
     until: Instant,
 }
@@ -16,11 +17,20 @@ impl Hub {
         let Some(provider) = verify["service"]
             .as_str()
             .and_then(|id| catalog.runtime(id))
-            .filter(|p| verify["stamp"] == p.stamp && p.contract["contractId"].is_string())
+            .filter(|p| {
+                verify["stamp"] == p.activation.stamp
+                    && p.activation.matches_hint(verify.get("activationId"))
+                    && p.contract["contractId"].is_string()
+            })
         else {
             return self
                 .output
                 .reject(&request, "服务已变化，请重新发现。".into());
+        };
+        let Some(caller) = catalog.caller(&request.params).cloned() else {
+            return self
+                .output
+                .reject(&request, "调用方已停用或发生变化。".into());
         };
         if self.inspections.len() >= 128 {
             return self
@@ -30,6 +40,7 @@ impl Hub {
         self.inspections.push(Inspection {
             request,
             provider,
+            caller,
             monitor: None,
             until: Instant::now() + Duration::from_secs(6),
         });
@@ -39,20 +50,19 @@ impl Hub {
         let Inspection {
             request,
             provider: p,
+            caller,
             monitor,
             until,
         } = inspection;
         let catalog = self.directory.snapshot();
-        if !catalog.runtime_enabled(p) || self.busy(&p.name) {
+        if !catalog.active(caller) || !catalog.runtime_enabled(p) || self.busy(&p.activation.name) {
             return Err("服务已变化或正在停用，请重新发现。".into());
         }
         if *until <= Instant::now() {
             return Err(format!("核对 {} 的运行时注册超时。", p.id));
         }
-        let caller = request.params["caller"].as_str().ok_or("缺少调用方")?;
-        let stamp = request.params["stamp"].as_str().ok_or("缺少实例")?;
         catalog
-            .with_frontend(caller, stamp, |m| {
+            .with_frontend(&caller.name, &caller.stamp, |m| {
                 let access = Access::new(m, p, None);
                 if !access.listed() || access.operations().is_empty() {
                     return Err("未声明或未授权访问该服务。".into());
@@ -112,7 +122,7 @@ impl Hub {
             Value::Array(
                 providers
                     .iter()
-                    .filter(|p| !self.retiring.contains_key(&p.name))
+                    .filter(|p| !self.retiring.contains_key(&p.activation.name))
                     .filter_map(|p| self.describe_provider(&catalog, p, consumer))
                     .collect(),
             )
@@ -120,10 +130,11 @@ impl Hub {
         if request.params.get("caller").is_none() {
             return Ok(describe(None));
         }
-        let caller = request.params["caller"].as_str().ok_or("缺少调用方")?;
-        let stamp = request.params["stamp"].as_str().ok_or("缺少实例")?;
+        let caller = catalog
+            .caller(&request.params)
+            .ok_or("调用方已停用或发生变化。")?;
         catalog
-            .with_frontend(caller, stamp, |m| describe(Some(m)))
+            .with_frontend(&caller.name, &caller.stamp, |m| describe(Some(m)))
             .ok_or_else(|| "调用方插件已停用或内容发生变化".into())
     }
 
@@ -136,9 +147,12 @@ impl Hub {
         let worker = self
             .workers
             .get(&p.id)
-            .filter(|w| w.provider().stamp == p.stamp);
+            .filter(|w| w.provider().same_endpoint(p));
         let online = worker.is_some_and(Worker::online);
-        let evidence = self.monitors.get(&p.id).filter(|h| h.stamp == p.stamp);
+        let evidence = self
+            .monitors
+            .get(&p.id)
+            .filter(|h| h.activation == p.activation);
         let registration = evidence.filter(|_| online).and_then(|h| h.registered());
         let rejected = evidence.and_then(|h| h.rejection());
         let status = if registration.is_some_and(|r| r.verified()) {
@@ -150,9 +164,13 @@ impl Hub {
         } else {
             "legacy"
         };
-        let mut info = json!({"name":p.id,"plugin":p.name,"version":p.version,"stamp":p.stamp,
+        let mut info = json!({"name":p.id,"plugin":p.activation.name,"version":p.version,"stamp":p.activation.stamp, "activationId":p.activation.id(),
             "online":online,"registration":status,"contractId":p.contract["contractId"]});
-        if let Some(state) = self.background.get(&p.id).filter(|b| b.stamp == p.stamp) {
+        if let Some(state) = self
+            .background
+            .get(&p.id)
+            .filter(|b| b.activation == p.activation)
+        {
             info["background"] = json!(state.status());
         }
         if let Some(manifest) = consumer {
@@ -174,8 +192,18 @@ impl Hub {
         info["health"] = worker
             .map(Worker::diagnostics)
             .or_else(|| evidence.map(|h| h.view("terminated", 0, 0)))
-            .unwrap_or_else(|| json!({"phase":"dormant","status":"dormant"}));
-        if let Some(case) = self.recoveries.get(&p.id).filter(|r| r.stamp == p.stamp) {
+            .unwrap_or_else(|| {
+                let blocked = self
+                    .monitors
+                    .get(&p.id)
+                    .is_some_and(|m| m.unconfirmed.load(Ordering::Acquire));
+                self.outcomes.dormant(p, blocked)
+            });
+        if let Some(case) = self
+            .recoveries
+            .get(&p.id)
+            .filter(|r| r.activation == p.activation)
+        {
             info["health"]["recovery"] = json!(case.status());
         }
         Some(info)

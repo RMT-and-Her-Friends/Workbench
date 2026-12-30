@@ -1,5 +1,6 @@
 //! Uses the production directory, hub, service SDK, and task ledger without a
 //! desktop, WebView or event loop. No access to the user's installed plugins.
+mod activation;
 mod admission;
 mod delegation;
 use super::{Request, tasks};
@@ -75,6 +76,21 @@ fn package(home: &Home, name: &str, settings: Value) -> PathBuf {
 }
 
 fn run(script: &str, check: impl FnOnce(&mut Hub, Request, &mpsc::Receiver<Output>)) {
+    run_with_directory(script, |hub, req, rx, _, _| check(hub, req, rx))
+}
+
+fn run_with_directory(
+    script: &str,
+    check: impl FnOnce(&mut Hub, Request, &mpsc::Receiver<Output>, &Extensions, &Home),
+) {
+    run_with_service(script, |_| {}, check);
+}
+
+fn run_with_service(
+    script: &str,
+    configure: impl FnOnce(&mut Value),
+    check: impl FnOnce(&mut Hub, Request, &mpsc::Receiver<Output>, &Extensions, &Home),
+) {
     let home = Home(
         dunce::canonicalize(std::env::temp_dir())
             .unwrap()
@@ -90,6 +106,7 @@ fn run(script: &str, check: impl FnOnce(&mut Hub, Request, &mpsc::Receiver<Outpu
     ))
     .unwrap();
     doc["extensions"]["local.rmt.workbench"]["runtimeService"]["taskSource"] = json!("headless");
+    configure(&mut doc["extensions"]["local.rmt.workbench"]["runtimeService"]);
     fs::write(provider.join("plugin.json"), doc.to_string()).unwrap();
     fs::write(
         provider.join("service.mjs"),
@@ -125,7 +142,7 @@ fn run(script: &str, check: impl FnOnce(&mut Hub, Request, &mpsc::Receiver<Outpu
         json!({"caller":"example-client","stamp":caller,"providerStamp":source,
         "operation":"say","params":{"id":"headless-run"},"version":1,"service":"echo","admittedAt":services::tick()}),
     );
-    check(&mut hub, req, &rx);
+    check(&mut hub, req, &rx, &ext, &home);
     drop(hub);
     ext.tools.shutdown();
 }
@@ -143,7 +160,7 @@ fn starts_and_settles_one_run_without_a_window() {
         |hub, req, rx| {
             let mut ledger = tasks::Service::default();
             ledger.begin("test");
-            hub.route(&req, Default::default());
+            hub.call(&req);
             let mut reports = 0;
             loop {
                 match rx.recv_timeout(LIMIT).unwrap() {
@@ -199,7 +216,7 @@ fn portable_provider_computes_and_isolates_consecutive_calls() {
                 req.id = id;
                 req.params["params"] = json!({"items":items});
                 req.params["admittedAt"] = json!(services::tick());
-                hub.route(&req, Default::default());
+                hub.call(&req);
                 let Output::Packet(value) = rx.recv_timeout(LIMIT).unwrap() else {
                     panic!("unexpected task or provider exit")
                 };
@@ -216,7 +233,7 @@ fn rejected_handshake_never_sends_a_business_request_or_raw_stderr() {
        process.stdout.write(JSON.stringify({op:"ready",api:99,service:"echo"})+"\n")
        process.stdin.resume()"#,
         |hub, req, rx| {
-            hub.route(&req, Default::default());
+            hub.call(&req);
             let Output::Task(end) = rx.recv_timeout(LIMIT).unwrap() else {
                 panic!("connection must be retired before rejecting pending calls")
             };
@@ -244,7 +261,7 @@ fn blocked_first_write_obeys_the_handshake_deadline() {
         hub.start_fixture("echo", |p| {
             p.permissions.insert("x".repeat(2 * 1024 * 1024));
         });
-        hub.route(&req, Default::default());
+        hub.call(&req);
         let Output::Task(end) = rx.recv_timeout(LIMIT).expect("supervisor stalled in hello") else {
             panic!("expected termination before pending callbacks")
         };

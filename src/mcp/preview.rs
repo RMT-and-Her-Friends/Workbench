@@ -43,7 +43,7 @@ impl Registry {
             let private = server.private.try_lock().ok()?;
             let state = private.get(&key)?.state.try_lock().ok()?;
             let (definition, source, revision) = state.preview_definition.as_ref()?;
-            if !active.source_active(source) {
+            if !source.active(&active.catalog, None) {
                 return None;
             }
             let tool = state
@@ -52,7 +52,7 @@ impl Registry {
                 .find(|tool| tool["definition"] == *definition)?;
             let access = active
                 .rules
-                .access(source, &server.plugin, &server.stamp, tool);
+                .access(&source.policy, &server.plugin, &server.stamp, tool);
             if access.blocked || access.revision != *revision {
                 return None;
             }

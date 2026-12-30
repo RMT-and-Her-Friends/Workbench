@@ -315,7 +315,7 @@ export function isolate(ctx,{manifest,scripts,style,layout:markup,platform}){
     notify:message=>ctx.notify(String(message)),
     async discover(id,v){
       const service=await ctx.services.discover(id,v)
-      return service&&{operations:service.operations,provider:service.provider,registration:service.registration,contractId:service.contractId}
+      return service&&{operations:service.operations,provider:service.binding,registration:service.registration,contractId:service.contractId}
     },
     async call(id,v,op,data,timeout,token,provider){
       const stop=new AbortController()

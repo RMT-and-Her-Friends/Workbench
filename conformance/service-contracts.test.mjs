@@ -62,6 +62,86 @@ test('discovered operations are immutable and a revision change detaches stale s
   runtime.dispose()
 })
 
+test('activation changes detach old subscriptions and keep discovered calls bound to the original provider',async()=>{
+  const client={name:'client',stamp:'c',activationId:'consumer-1',frontend:true,enabled:true}
+  const source=activationId=>({name:'source',stamp:'same',activationId,enabled:true,
+    runtimeService:{provides:{clock:1},contract:{requires:['clock.read']}}})
+  const calls=[],heard=[],listeners=[]
+  let ctx,active='first'
+  const runtime=createWorkbench({
+    load:async()=>({manifest:{permissions:[],uses:{clock:1},servicePermissions:{clock:['clock.read']}}}),
+    report:assert.fail,platform:{context:()=>({}),isolate:api=>{ctx=api},canSubscribe,
+      serviceCatalog:async()=>[{name:'clock',version:1,stamp:'same',activationId:active,operations:['read']}],
+      watchService:(_,fn)=>listeners.push(fn),callService:args=>calls.push(args)}
+  })
+  const sync=async()=>{
+    const list=[client,source(active)]
+    updateServiceContracts(list)
+    await runtime.sync(list)
+  }
+  await sync()
+  const first=await ctx.services.discover('clock',1)
+  first.on('tick',v=>heard.push(v))
+  listeners[0](1,'same','first')
+  active='second'
+  await sync()
+  const next=await ctx.services.discover('clock',1)
+  next.on('tick',v=>heard.push(v))
+  for(const fn of listeners){
+    fn(0)
+    fn(0,'same')
+    fn(2,'same','first')
+    fn(3,'same','second')
+  }
+  assert.deepEqual(heard,[1,3])
+  await first.call('read',{})
+  await next.call('read',{})
+  assert.deepEqual(calls.map(x=>[x.callerActivation,x.expectedProvider,x.expectedActivation]),
+    [['consumer-1','same','first'],['consumer-1','same','second']])
+  runtime.dispose()
+})
+
+test('one coalesced catalog update replaces the old required service or client even when the stamp is unchanged',async()=>{
+  const client=activationId=>({name:'client',stamp:'c',activationId,frontend:true,enabled:true})
+  const provider=activationId=>({name:'source',stamp:'p',activationId,enabled:true,runtimeService:{provides:{clock:1}}})
+  let active='first'
+  const mounted=[],requests=[]
+  const runtime=createWorkbench({
+    load:async()=>({manifest:{permissions:[],requiresServices:{clock:1}}}),report:assert.fail,
+    platform:{context:()=>({}),isolate:api=>mounted.push(api),callService:args=>requests.push(args),
+      serviceCatalog:async()=>[{name:'clock',stamp:'p',activationId:active,version:1,operations:['read']}]}
+  })
+  await runtime.sync([client('one'),provider(active)])
+  await runtime.sync([client('one'),provider(active)])
+  assert.equal(mounted.length,1)
+  active='second'
+  await runtime.sync([client('one'),provider(active)])
+  assert.equal(mounted[0].signal.aborted,true)
+  await runtime.sync([client('two'),provider(active)])
+  assert.equal(mounted[1].signal.aborted,true)
+  assert.equal(mounted.length,3)
+  await mounted[2].services.call('clock',1,'read',{})
+  assert.deepEqual([requests[0].callerActivation,requests[0].expectedActivation],['two','second'])
+  assert.throws(()=>mounted[0].services.call('clock',1,'read',{}))
+  runtime.dispose()
+})
+
+test('an inspection cannot finish against the next activation of identical bytes',async()=>{
+  let api,seen
+  const runtime=createWorkbench({
+    load:async()=>({manifest:{permissions:[],uses:{clock:1}}}),report:assert.fail,
+    platform:{context:()=>({}),isolate:ctx=>{api=ctx},serviceCatalog:async({verify})=>{
+      if(verify)seen=verify
+      return [{name:'clock',version:1,stamp:'p',operations:['read'],registration:verify?'verified':'declared',
+        activationId:verify?'next':'original'}]
+    }}
+  })
+  await runtime.sync([{enabled:true,frontend:true,name:'example',stamp:'e',activationId:'one'}])
+  await assert.rejects(api.services.discover('clock',1),/重新发现/)
+  assert.equal(seen.activationId,'original')
+  runtime.dispose()
+})
+
 test('required operations use the authorized subset before mounting and retry on provider change',async()=>{
   const errors=[],mounted=[]
   const client={name:'client',stamp:'c',frontend:true,enabled:true}

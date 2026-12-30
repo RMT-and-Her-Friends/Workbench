@@ -115,7 +115,7 @@ fn a_shared_service_does_not_gain_an_ambient_grant_from_a_delegated_method() {
         }))"#,
     );
     for request in [&f.b, &f.a] {
-        f.hub.route(request, Default::default());
+        f.hub.call(request);
         let reply = f.reply();
         assert_eq!(f.rows(), "", "{reply}");
         assert_eq!(reply["error"]["code"], "notDispatched", "{reply}");
@@ -129,10 +129,9 @@ fn a_shared_service_does_not_gain_an_ambient_grant_from_a_delegated_method() {
 
 impl Fixture {
     fn proposal(&self, req: &Request) -> Result<Box<services::delegation::Offer>, String> {
-        let context = services::delegation::ReviewSource::new(&self.ext.directory, &self.ext.tools);
-        let catalog = context.snapshot().unwrap();
+        let catalog = self.ext.directory.snapshot();
         let provider = catalog.runtime("relay").unwrap();
-        context.prepare(&catalog, &provider, req)
+        services::delegation::Offer::prepare(&catalog, &self.ext.tools, &provider, req)
     }
     fn approve(&self) -> services::Admission {
         let offer = self.proposal(&self.a).unwrap();
@@ -141,10 +140,9 @@ impl Fixture {
                 && offer.text().contains("writer")
                 && offer.text().contains("artifact")
         );
-        services::Admission {
-            cancel: Default::default(),
-            reviewed: Some(offer),
-        }
+        let mut call = self.hub.capture(&self.a);
+        call.reviewed = Some(offer);
+        call
     }
 }
 
@@ -162,7 +160,7 @@ fn verified_delegation_executes_only_the_reviewed_action_and_delivers_only_the_a
         json!({"id":1,"epoch":"test","value":{"artifact":"stored:client-a"}})
     );
     assert_eq!(f.rows(), "client-a\n");
-    f.hub.route(&f.b, Default::default());
+    f.hub.call(&f.b);
     assert_eq!(f.reply()["error"]["code"], "notDispatched");
     assert_eq!(f.rows(), "client-a\n");
     f.ext.tools.shutdown();
@@ -324,14 +322,13 @@ fn revoke_after_effect_withholds_the_artifact_without_repeating_or_forgetting_th
 
 #[test]
 fn delegated_service_has_no_direct_tool_handle_or_receipt_even_with_a_matching_source() {
-    use crate::tool_grants::{Domain, Source, ToolGrant};
+    use crate::tool_grants::ToolGrant;
     let mut f = Fixture::new(ONCE);
     let admission = f.approve();
     f.hub.route(&f.a, admission);
     assert_eq!(f.reply()["value"]["artifact"], "stored:client-a");
     let catalog = f.ext.directory.snapshot();
     let provider = catalog.runtime("relay").unwrap();
-    let source = Source::service(Domain::Interactive, &provider.name, &provider.stamp);
     let grants = ToolGrant::parse(&provider.contract["toolSets"]).unwrap();
     let grant = &grants["send"];
     let record = fs::read_dir(f.home.0.join("tool-receipts"))
@@ -344,13 +341,13 @@ fn delegated_service_has_no_direct_tool_handle_or_receipt_even_with_a_matching_s
     assert!(
         f.ext
             .tools
-            .operation_status(source.clone(), grant, id)
+            .operation_status(&provider.activation, grant, id)
             .is_err()
     );
     assert!(
         f.ext
             .tools
-            .service_entries(source, grant, None)
+            .service_entries(&provider.activation, grant, None)
             .unwrap()
             .is_empty()
     );
@@ -407,10 +404,8 @@ fn two_authorized_callers_on_one_connection_keep_separate_results_and_cancellati
         let mut f = Fixture::clients(script, true);
         let first = f.approve();
         let cancel = first.cancel.clone();
-        let second = services::Admission {
-            reviewed: Some(f.proposal(&f.b).unwrap()),
-            ..Default::default()
-        };
+        let mut second = f.hub.capture(&f.b);
+        second.reviewed = Some(f.proposal(&f.b).unwrap());
         let wait = |name: &str| {
             let start = std::time::Instant::now();
             while !f.home.0.join(name).exists() {

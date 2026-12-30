@@ -18,9 +18,44 @@ pub(crate) struct Directory(RwLock<Arc<Publication>>);
 /// (including the discovery engine) receive read handles only.
 pub(crate) struct Publisher(Arc<Directory>);
 
+/// An enabled interval of one installed package. A catalog revision alone
+/// cannot identify it: multiple packages may become active together, and
+/// unrelated rescans must leave an existing connection intact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Activation {
+    pub name: String,
+    pub stamp: String,
+    id: String,
+}
+
+impl Activation {
+    fn new(name: &str, stamp: &str) -> Self {
+        Self {
+            name: name.into(),
+            stamp: stamp.into(),
+            // An opaque correlation label. Its only use on the wire is
+            // to reject stale clients, never to confer permission.
+            id: rmt_workbench::storage::unique(),
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn matches_hint(&self, expected: Option<&Value>) -> bool {
+        expected.is_none_or(|v| v == self.id())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sample(name: &str, stamp: &str) -> Self {
+        Self::new(name, stamp)
+    }
+}
+
 pub(crate) struct Publication {
     pub revision: u64,
-    activations: BTreeMap<String, (String, u64)>,
+    activations: BTreeMap<String, Activation>,
     catalog: Catalog,
     discovered: AtomicBool,
     current: RwLock<bool>,
@@ -36,11 +71,17 @@ impl Deref for Publication {
 impl Publication {
     /// Preserve a live activation across unrelated scans. Re-enabling even
     /// byte-for-byte identical content must not recover an old approval.
-    pub fn activation(&self, name: &str, stamp: &str) -> Option<u64> {
-        self.activations
-            .get(name)
-            .filter(|(s, _)| s == stamp)
-            .map(|(_, id)| *id)
+    pub fn activation(&self, name: &str, stamp: &str) -> Option<&Activation> {
+        self.activations.get(name).filter(|id| id.stamp == stamp)
+    }
+
+    pub fn caller(&self, params: &Value) -> Option<&Activation> {
+        self.activation(params["caller"].as_str()?, params["stamp"].as_str()?)
+            .filter(|a| a.matches_hint(params.get("callerActivation")))
+    }
+
+    pub fn active(&self, expected: &Activation) -> bool {
+        self.activations.get(&expected.name) == Some(expected)
     }
 
     pub fn tools_ready(&self) -> bool {
@@ -95,8 +136,11 @@ impl Publisher {
             .iter()
             .filter(|p| p.enabled)
             .map(|p| {
-                let activation = previous.activation(&p.name, &p.stamp).unwrap_or(revision);
-                (p.name.clone(), (p.stamp.clone(), activation))
+                let activation = previous
+                    .activation(&p.name, &p.stamp)
+                    .cloned()
+                    .unwrap_or_else(|| Activation::new(&p.name, &p.stamp));
+                (p.name.clone(), activation)
             })
             .collect();
         let candidate = Arc::new(Publication {
@@ -185,39 +229,6 @@ impl Catalog {
             .runtime
             .clone()
     }
-    // Called on the reader path for each message. Never clone the full catalog
-    // or keep using a channel after its provider has lost the grant.
-    pub(crate) fn runtime_enabled(&self, provider: &Provider) -> bool {
-        self.runtime_plugin(&provider.id)
-            .is_some_and(|p| p.name == provider.name && p.stamp == provider.stamp)
-    }
-    /// Ordinary RPCs need a single contract. Do not clone the other providers
-    /// or assemble a full catalog on the WebView thread.
-    pub(crate) fn runtime(&self, id: &str) -> Option<Provider> {
-        let p = self.runtime_plugin(id)?;
-        Provider::from_spec(
-            &p.name,
-            &p.stamp,
-            &p.root,
-            p.runtime_node(),
-            p.runtime.as_ref()?,
-        )
-    }
-    pub(crate) fn runtimes(&self) -> Vec<Provider> {
-        self.plugins
-            .iter()
-            .filter(|p| p.services_ready())
-            .filter_map(|p| {
-                Provider::from_spec(
-                    &p.name,
-                    &p.stamp,
-                    &p.root,
-                    p.runtime_node(),
-                    p.runtime.as_ref()?,
-                )
-            })
-            .collect()
-    }
     pub fn frontend(&self, name: &str, stamp: &str) -> Result<Value, String> {
         self.plugins
             .iter()
@@ -225,5 +236,36 @@ impl Catalog {
             .and_then(|p| p.frontend.as_ref())
             .cloned()
             .ok_or_else(|| "插件已停用或内容发生变化，请刷新。".to_owned())
+    }
+}
+
+impl Publication {
+    fn provider(&self, p: &Plugin) -> Option<Provider> {
+        Provider::from_spec(
+            self.activation(&p.name, &p.stamp)?.clone(),
+            &p.root,
+            p.runtime_node(),
+            p.runtime.as_ref()?,
+        )
+    }
+    // Called on the reader path for each message. Never clone the full catalog
+    // or keep using a channel after its provider has lost the grant.
+    pub(crate) fn runtime_enabled(&self, provider: &Provider) -> bool {
+        self.active(&provider.activation)
+            && self.runtime_plugin(&provider.id).is_some_and(|p| {
+                p.name == provider.activation.name && p.stamp == provider.activation.stamp
+            })
+    }
+    /// Ordinary RPCs need a single contract. Do not clone the other providers
+    /// or assemble a full catalog on the WebView thread.
+    pub(crate) fn runtime(&self, id: &str) -> Option<Provider> {
+        self.provider(self.runtime_plugin(id)?)
+    }
+    pub(crate) fn runtimes(&self) -> Vec<Provider> {
+        self.plugins
+            .iter()
+            .filter(|p| p.services_ready())
+            .filter_map(|p| self.provider(p))
+            .collect()
     }
 }

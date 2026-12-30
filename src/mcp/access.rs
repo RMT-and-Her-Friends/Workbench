@@ -3,10 +3,64 @@
 use super::*;
 use std::sync::Weak;
 
+/// A durable rule names an installation. An invocation, pending prompt or
+/// session preview additionally belongs to one uninterrupted activation.
+/// Keep this identity out of policy serialization and receipt ownership.
+#[derive(Clone)]
+pub(super) struct LiveSource {
+    pub(super) policy: Source,
+    activation: Option<Activation>,
+}
+
+impl LiveSource {
+    pub(super) fn service(current: &Activation, domain: Domain) -> Self {
+        Self {
+            policy: Source::service(domain, &current.name, &current.stamp),
+            activation: Some(current.clone()),
+        }
+    }
+
+    pub(super) fn view() -> Self {
+        Self {
+            policy: Source::view(),
+            activation: None,
+        }
+    }
+
+    pub(super) fn live_id(&self) -> String {
+        let id = self.policy.id();
+        match &self.activation {
+            Some(active) => format!("{id}:{}", active.id()),
+            None => id,
+        }
+    }
+
+    pub(super) fn active(&self, catalog: &Publication, upstream: Option<&Delegator>) -> bool {
+        let Some(provider) = &self.activation else {
+            return self.policy.domain == Domain::View && upstream.is_none();
+        };
+        catalog.active(provider)
+            && catalog.plugins.iter().any(|p| {
+                self.policy.matches(&p.name, &p.stamp)
+                    && p.services_ready()
+                    && p.runtime.as_ref().is_some_and(|runtime| {
+                        plugins::service::delegation::enabled(&runtime["contract"])
+                            == upstream.is_some()
+                    })
+                    && upstream.is_none_or(|origin| {
+                        provider.id() == origin.service_activation
+                            && catalog
+                                .activation(&origin.caller, &origin.stamp)
+                                .is_some_and(|client| client.id() == origin.caller_activation)
+                    })
+            })
+    }
+}
+
 pub(crate) struct ActionGrant {
     pub(super) registry: Arc<Registry>,
     pub(super) server: Weak<Server>,
-    pub(super) source: Source,
+    pub(super) source: LiveSource,
     pub(super) binding: Value,
     pub(super) connection: Option<u64>,
     pub(super) revision: Arc<AtomicU64>,
@@ -14,13 +68,15 @@ pub(crate) struct ActionGrant {
 }
 
 impl ActionGrant {
-    pub(super) fn check(&self, server: &Arc<Server>) -> Result<(Source, u64), CallError> {
+    pub(super) fn check(&self, server: &Arc<Server>) -> Result<(LiveSource, u64), CallError> {
         let active = self.registry.active.lock().unwrap();
-        let current =
-            active
-                .rules
-                .access(&self.source, &server.plugin, &server.stamp, &self.binding);
-        if !active.chain_active(&self.source, self.upstream.as_ref())
+        let current = active.rules.access(
+            &self.source.policy,
+            &server.plugin,
+            &server.stamp,
+            &self.binding,
+        );
+        if !self.source.active(&active.catalog, self.upstream.as_ref())
             || !active.current(server, &self.binding, self.connection)
             || current.blocked
             || current.revision != self.revision.load(Ordering::Acquire)

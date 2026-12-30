@@ -3,47 +3,12 @@
 use super::*;
 use crate::domain::{Arguments, Dispatch, Entry, OperationAttempt};
 use crate::plugins::{Publication, service::delegation::outputs};
-use crate::tool_grants::{Delegator, Domain, Source};
+use crate::tool_grants::Delegator;
 use std::collections::BTreeSet;
-use std::sync::{OnceLock, Weak};
+use std::sync::OnceLock;
 
 const DENIED: &str = "当前请求没有有效的工具委托。";
 const UNCERTAIN: &str = "未能取得约定产物，请核对原操作。本次委托不会重发。";
-
-/// Read-only access for the native review endpoint. Neither installing
-/// plugins nor changing policy belongs to the window or the updater.
-pub(crate) struct ReviewSource {
-    directory: Weak<Directory>,
-    tools: Weak<Registry>,
-}
-
-impl ReviewSource {
-    pub(crate) fn new(directory: &Arc<Directory>, tools: &Arc<Registry>) -> Self {
-        Self {
-            directory: Arc::downgrade(directory),
-            tools: Arc::downgrade(tools),
-        }
-    }
-
-    pub(crate) fn snapshot(&self) -> Option<Arc<Publication>> {
-        Some(self.directory.upgrade()?.snapshot())
-    }
-
-    pub(crate) fn prepare(
-        &self,
-        catalog: &Publication,
-        provider: &Provider,
-        req: &Request,
-    ) -> Result<Box<Offer>, String> {
-        Offer::prepare(catalog, &self.tools.upgrade().ok_or(DENIED)?, provider, req)
-    }
-}
-
-#[derive(Default, Debug)]
-pub(crate) struct Admission {
-    pub cancel: Arc<Cancellation>,
-    pub reviewed: Option<Box<Offer>>,
-}
 
 struct Action {
     entry: Entry,
@@ -101,7 +66,7 @@ fn reviewable_input(shape: &Value, args: &Value) -> Result<Arguments, String> {
 }
 
 impl Offer {
-    fn prepare(
+    pub(crate) fn prepare(
         catalog: &Publication,
         registry: &Arc<Registry>,
         provider: &Provider,
@@ -116,7 +81,7 @@ impl Offer {
             || req.epoch.is_empty()
             || p["service"] != provider.id
             || p["version"] != provider.version
-            || p["providerStamp"] != provider.stamp
+            || p["providerStamp"] != provider.activation.stamp
             || !catalog.runtime_enabled(provider)
             || !spec["delegation"].is_object()
         {
@@ -135,10 +100,12 @@ impl Offer {
         let input = reviewable_input(&spec["params"], args)?;
         let fields = outputs(&spec["result"]["required"])?;
         let actor = Delegator {
-            caller_activation: catalog.activation(caller, stamp).ok_or(DENIED)?,
-            service_activation: catalog
-                .activation(&provider.name, &provider.stamp)
-                .ok_or(DENIED)?,
+            caller_activation: catalog
+                .activation(caller, stamp)
+                .ok_or(DENIED)?
+                .id()
+                .to_owned(),
+            service_activation: provider.activation.id().to_owned(),
             caller: caller.into(),
             stamp: stamp.into(),
             method: method.into(),
@@ -146,8 +113,7 @@ impl Offer {
             epoch: req.epoch.clone(),
             id: req.id,
         };
-        let source = Source::service(Domain::Interactive, &provider.name, &provider.stamp);
-        let (entry, authority) = registry.delegated_entry(source, &grant, &actor)?;
+        let (entry, authority) = registry.delegated_entry(&provider.activation, &grant, &actor)?;
         if !authority.current() {
             return Err(DENIED.into());
         }
@@ -160,9 +126,9 @@ impl Offer {
         let definition = target["definition"].as_str().ok_or(DENIED)?;
         let text = format!(
             "仅允许本次工具委托？\n发起插件　{caller}（{stamp}）\n服务　{} · {}.{method}（{}）\n工具　{} · {}/{}（{revision}）\n定义　{definition}\n完整参数　{args}\n仅交付　{}\n请核对发起方和实际目标。本次允许不会保存为长期授权。",
-            provider.name,
+            provider.activation.name,
             provider.id,
-            provider.stamp,
+            provider.activation.stamp,
             tool.plugin,
             tool.server,
             tool.raw_name,

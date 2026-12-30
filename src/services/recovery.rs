@@ -25,8 +25,7 @@ enum Step {
     Manual,
 }
 pub(super) struct Case {
-    pub provider: String,
-    pub stamp: String,
+    pub activation: Activation,
     instance: String,
     epoch: String,
     ticket: String,
@@ -43,7 +42,7 @@ impl Case {
         }
     }
     pub fn blocks_change(&self, name: Option<&str>) -> bool {
-        !matches!(self.step, Step::Manual) && name.is_none_or(|n| n == self.provider)
+        !matches!(self.step, Step::Manual) && name.is_none_or(|n| n == self.activation.name)
     }
     // Keep checking a stalled connection during review. If it revives, the
     // previous request to force a stop is invalid, even with a valid ticket.
@@ -62,7 +61,7 @@ impl Case {
     fn bound(&self, req: &Request) -> bool {
         self.epoch == req.epoch
             && req.params["instance"] == self.instance
-            && req.params["stamp"] == self.stamp
+            && req.params["stamp"] == self.activation.stamp
             && req.params["ticket"] == self.ticket
     }
 }
@@ -88,7 +87,7 @@ impl Hub {
             .directory
             .snapshot()
             .runtime(id)
-            .filter(|pvd| p["stamp"] == pvd.stamp)
+            .filter(|pvd| p["stamp"] == pvd.activation.stamp)
             .ok_or(STALE)?;
         let action = p["action"].as_str().ok_or(STALE)?;
         match action {
@@ -99,14 +98,14 @@ impl Hub {
                     .filter(|w| {
                         w.online()
                             && p["instance"] == w.instance()
-                            && w.provider().stamp == provider.stamp
+                            && w.provider().same_endpoint(&provider)
                     })
                     .ok_or(STALE)?;
-                if self.retiring.contains_key(&provider.name)
+                if self.retiring.contains_key(&provider.activation.name)
                     || self
                         .check
                         .as_ref()
-                        .is_some_and(|check| check.blocks(&provider.name))
+                        .is_some_and(|check| check.blocks(&provider.activation.name))
                     || self
                         .recoveries
                         .get(id)
@@ -118,8 +117,7 @@ impl Hub {
                 self.recoveries.insert(
                     id.into(),
                     Case {
-                        provider: provider.name,
-                        stamp: provider.stamp,
+                        activation: provider.activation,
                         instance: worker.instance().into(),
                         epoch: request.epoch.clone(),
                         ticket: rmt_workbench::token().map_err(|_| STALE)?,
@@ -136,7 +134,7 @@ impl Hub {
                 let case = self
                     .recoveries
                     .get_mut(id)
-                    .filter(|case| case.bound(request))
+                    .filter(|case| case.activation == provider.activation && case.bound(request))
                     .ok_or(STALE)?;
                 let Step::Ready { reservation, until } = &case.step else {
                     return Err(STALE.into());
@@ -152,7 +150,7 @@ impl Hub {
                     .filter(|w| {
                         w.online()
                             && w.instance() == case.instance
-                            && w.provider().stamp == case.stamp
+                            && w.provider().activation == case.activation
                     })
                     .ok_or(STALE)?;
                 if Instant::now() >= *until || force && !worker.frozen() || !force && !worker.idle()
@@ -170,7 +168,7 @@ impl Hub {
                     .recoveries
                     .get_mut(id)
                     .filter(|case| {
-                        matches!(case.step, Step::Manual) && case.stamp == provider.stamp
+                        matches!(case.step, Step::Manual) && case.activation == provider.activation
                     })
                     .ok_or(STALE)?;
                 if self.workers.contains_key(id)
@@ -195,7 +193,7 @@ impl Hub {
         let attempt = self
             .background
             .get_mut(&provider.id)
-            .filter(|b| b.stamp == provider.stamp)
+            .filter(|b| b.activation == provider.activation)
             .and_then(|b| b.reconnect(provider.contract["resume"] == true));
         let worker = self.worker(provider)?;
         if let Some(attempt) = attempt {
@@ -221,7 +219,7 @@ impl Hub {
                 .directory
                 .snapshot()
                 .runtime(&id)
-                .filter(|p| p.stamp == case.stamp)
+                .filter(|p| p.activation == case.activation)
             else {
                 if let Step::Checking { request, .. } = &case.step {
                     self.output.reject(request, STALE.into());
@@ -282,7 +280,7 @@ impl Hub {
                     if worker.is_some_and(Worker::online)
                         && background.is_none_or(Background::accepts_calls)
                     {
-                        self.output.packet(json!({"epoch":epoch,"event":"services.recovered","data":{"service":id,"stamp":case.stamp}}));
+                        self.output.packet(json!({"epoch":epoch,"event":"services.recovered","data":{"service":id,"stamp":case.activation.stamp}}));
                         continue;
                     }
                     if worker.is_none()

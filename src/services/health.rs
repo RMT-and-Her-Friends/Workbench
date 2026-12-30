@@ -69,6 +69,58 @@ impl Outstanding {
     }
 }
 
+// A connection can be closed before its last write gets a result. Keep
+// only bounded outcome counts/IDs for the installation and contract. No
+// handshake, endpoint or recovery ticket is transferred with them.
+#[derive(PartialEq, Eq, Hash)]
+struct Owner {
+    package: String,
+    stamp: String,
+    service: String,
+    version: u64,
+}
+impl From<&Provider> for Owner {
+    fn from(provider: &Provider) -> Self {
+        Self {
+            package: provider.activation.name.clone(),
+            stamp: provider.activation.stamp.clone(),
+            service: provider.id.clone(),
+            version: provider.version,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Outcomes(HashMap<Owner, Arc<Mutex<Outstanding>>>);
+impl Outcomes {
+    pub fn connect(&mut self, provider: &Provider) -> Monitor {
+        let outstanding = self.0.entry(provider.into()).or_default().clone();
+        Monitor::new(&provider.activation, outstanding)
+    }
+
+    pub fn prune(&mut self, now: Instant) {
+        self.0.retain(|_, record| {
+            let mut pending = record.lock().unwrap();
+            pending.prune(now);
+            Arc::strong_count(record) > 1
+                || !pending.writes.is_empty()
+                || pending.overflow.is_some()
+        });
+    }
+
+    pub fn dormant(&self, provider: &Provider, blocked: bool) -> Value {
+        let phase = if blocked { "unconfirmed" } else { "dormant" };
+        let mut health = json!({"phase":phase,"status":phase});
+        if let Some(record) = self.0.get(&provider.into()) {
+            let mut pending = record.lock().unwrap();
+            pending.prune(Instant::now());
+            health["unknownWrites"] = json!(pending.writes.len());
+            health["moreUnknown"] = json!(pending.overflow.is_some());
+        }
+        health
+    }
+}
+
 #[derive(Default)]
 struct Errors {
     lines: VecDeque<(Instant, &'static str)>,
@@ -115,7 +167,7 @@ impl Errors {
 pub(super) struct Monitor {
     pub registration: std::sync::OnceLock<Result<rmt_service_contract::Registration, String>>,
     pub instance: String,
-    pub stamp: String,
+    pub activation: Activation,
     pub unconfirmed: AtomicBool,
     pulse: Mutex<Pulse>,
     errors: Mutex<Errors>,
@@ -123,16 +175,15 @@ pub(super) struct Monitor {
 }
 
 impl Monitor {
-    pub fn new(stamp: &str, previous: Option<&Self>) -> Self {
-        let previous = previous.filter(|p| p.stamp == stamp);
+    fn new(activation: &Activation, outstanding: Arc<Mutex<Outstanding>>) -> Self {
         Self {
             registration: Default::default(),
             instance: rmt_workbench::storage::unique(),
-            stamp: stamp.into(),
+            activation: activation.clone(),
             unconfirmed: AtomicBool::new(false),
             pulse: Mutex::default(),
             errors: Mutex::default(),
-            outstanding: previous.map(|p| p.outstanding.clone()).unwrap_or_default(),
+            outstanding,
         }
     }
     pub fn rejection(&self) -> Option<&str> {
@@ -244,7 +295,7 @@ mod tests {
     }
     #[test]
     fn stderr_is_bounded_redacted_and_short_lived() {
-        let health = Monitor::new("a", None);
+        let health = Monitor::new(&Activation::sample("test", "a"), Default::default());
         let input = "secret-ticket\nSyntaxError: request body\n".repeat(10000)
             + "&key=".repeat(100000).as_str();
         health.drain(input.as_bytes());
@@ -264,19 +315,43 @@ mod tests {
     }
     #[test]
     fn pending_evidence_survives_only_reconnects_to_the_same_provider() {
-        let health = Monitor::new("a", None);
+        let source = |stamp: &str, version: u64| {
+            Provider::from_spec(
+                Activation::sample("test", stamp),
+                Path::new("package"),
+                None,
+                &json!({"provides":{"sample":version},"contract":{}}),
+            )
+            .unwrap()
+        };
+        let mut outcomes = Outcomes::default();
+        let health = outcomes.connect(&source("a", 1));
         for n in 0..150 {
             health.uncertain(Some(n.to_string()));
         }
         health.uncertain(Some("149".into()));
-        let next = Monitor::new("a", Some(&health));
+        let next = outcomes.connect(&source("a", 1));
         assert_ne!(next.instance, health.instance);
+        assert_ne!(next.activation, health.activation);
         assert_eq!(next.view("online", 0, 0)["unknownWrites"], 128);
         next.resolved("149");
         assert_eq!(next.view("online", 0, 0)["unknownWrites"], 127);
         assert_eq!(
-            Monitor::new("b", Some(&next)).view("online", 0, 0)["unknownWrites"],
+            outcomes.connect(&source("b", 1)).view("online", 0, 0)["unknownWrites"],
             0
         );
+        assert_eq!(
+            outcomes.connect(&source("a", 2)).view("online", 0, 0)["unknownWrites"],
+            0
+        );
+        drop((health, next));
+        outcomes.prune(Instant::now());
+        assert_eq!(outcomes.0.len(), 1);
+        let dormant = outcomes.dormant(&source("a", 1), true);
+        assert_eq!(dormant["phase"], "unconfirmed");
+        assert_eq!(dormant["unknownWrites"], 127);
+        assert!(dormant.get("instance").is_none());
+        outcomes.prune(Instant::now() + OUTCOME_TTL);
+        assert!(outcomes.0.is_empty());
     }
 }

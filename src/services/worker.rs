@@ -14,8 +14,7 @@ pub(super) struct Page {
     pub write: bool,
     pub receipt: Option<String>,
     pub checking: bool,
-    pub caller: String,
-    pub stamp: String,
+    pub caller: Activation,
     pub initialize: Option<Arc<startup::Attempt>>,
 }
 pub(super) enum Destination {
@@ -256,7 +255,6 @@ impl Connection {
                 None => return false,
                 Some(Destination::Page(page)) => Some((
                     page.caller.clone(),
-                    page.stamp.clone(),
                     page.epoch.clone(),
                     page.operation.clone(),
                     page.delegation.as_ref().map(|lease| lease.authority()),
@@ -264,66 +262,80 @@ impl Connection {
                 Some(_) => None,
             }
         };
-        let catalog = self.directory.snapshot();
-        if !catalog.runtime_enabled(&self.provider) {
-            self.stop();
-            return false;
-        }
-        let issue = caller.and_then(|(name, stamp, epoch, op, authority)| {
-            if authority.is_some_and(|grant| !grant.current()) {
-                return Some("委托范围已经变化，未向服务发送参数。".into());
+        loop {
+            let catalog = self.directory.snapshot();
+            if !catalog.runtime_enabled(&self.provider) {
+                self.stop();
+                return false;
             }
-            let current = *self.epoch.lock().unwrap() == epoch;
-            catalog
-                .with_frontend(&name, &stamp, |manifest| {
-                    let access = Access::new(manifest, &self.provider, self.monitor.registered());
-                    access.required().and_then(|_| access.authorize(&op))
-                })
-                .filter(|_| current)
-                .unwrap_or_else(|| Err("调用方已停用或发生变化".into()))
-                .err()
-        });
-        let mut pending = self.pending.lock().unwrap();
-        if !self.phase.live() {
-            return false;
+            let issue = caller
+                .as_ref()
+                .and_then(|(activation, epoch, op, authority)| {
+                    if !catalog.active(activation) {
+                        return Some("调用方已停用或发生变化。".into());
+                    }
+                    if authority.as_ref().is_some_and(|grant| !grant.current()) {
+                        return Some("委托范围已经变化，未向服务发送参数。".into());
+                    }
+                    let current = *self.epoch.lock().unwrap() == *epoch;
+                    catalog
+                        .with_frontend(&activation.name, &activation.stamp, |manifest| {
+                            let access =
+                                Access::new(manifest, &self.provider, self.monitor.registered());
+                            access.required().and_then(|_| access.authorize(op))
+                        })
+                        .filter(|_| current)
+                        .unwrap_or_else(|| Err("调用方已停用或发生变化".into()))
+                        .err()
+                });
+            let mut pending = self.pending.lock().unwrap();
+            if !self.phase.live() {
+                return false;
+            }
+            let Some(flight) = pending.get_mut(&id) else {
+                return false;
+            };
+            if flight.cancelled() {
+                pending.remove(&id);
+                return false;
+            }
+            if self.monitor.frozen() && matches!(flight.dest, Destination::Page(_)) {
+                let flight = pending.remove(&id).unwrap();
+                drop(pending);
+                flight.fail(
+                    &self.output,
+                    "notDispatched",
+                    "服务持续无响应，已暂停新请求。",
+                );
+                return false;
+            }
+            if issue.is_some() || flight.until <= Instant::now() {
+                let flight = pending.remove(&id).unwrap();
+                drop(pending);
+                flight.fail(
+                    &self.output,
+                    "hostTimeout",
+                    issue.as_deref().unwrap_or("服务调用在派发前超时"),
+                );
+                return false;
+            }
+            // Linearize ownership of the pipe write against publication.
+            // Never hold this guard over I/O. A concurrent rescan retries
+            // authorization without consuming or duplicating the request.
+            if catalog.if_current(|| {
+                match &flight.dest {
+                    Destination::Background(attempt) => attempt.dispatched(),
+                    Destination::Page(Page {
+                        initialize: Some(attempt),
+                        ..
+                    }) => attempt.dispatched(),
+                    _ => {}
+                }
+                flight.sent = true;
+            }) {
+                return true;
+            }
         }
-        let Some(flight) = pending.get_mut(&id) else {
-            return false;
-        };
-        if flight.cancelled() {
-            pending.remove(&id);
-            return false;
-        }
-        if self.monitor.frozen() && matches!(flight.dest, Destination::Page(_)) {
-            let flight = pending.remove(&id).unwrap();
-            drop(pending);
-            flight.fail(
-                &self.output,
-                "notDispatched",
-                "服务持续无响应，已暂停新请求。",
-            );
-            return false;
-        }
-        if issue.is_some() || flight.until <= Instant::now() {
-            let flight = pending.remove(&id).unwrap();
-            drop(pending);
-            flight.fail(
-                &self.output,
-                "hostTimeout",
-                issue.as_deref().unwrap_or("服务调用在派发前超时"),
-            );
-            return false;
-        }
-        match &flight.dest {
-            Destination::Background(attempt) => attempt.dispatched(),
-            Destination::Page(Page {
-                initialize: Some(attempt),
-                ..
-            }) => attempt.dispatched(),
-            _ => {}
-        }
-        flight.sent = true;
-        true
     }
     fn write(self: Arc<Self>, mut input: std::process::ChildStdin, rx: Receiver<Value>) {
         'writing: for msg in rx {
@@ -427,7 +439,8 @@ impl Connection {
                 self.monitor.failed("invalidFrame");
                 break;
             };
-            if !self.phase.live() || !self.directory.snapshot().runtime_enabled(p) {
+            let catalog = self.directory.snapshot();
+            if !self.phase.live() || !catalog.runtime_enabled(p) {
                 break;
             }
             if !self.phase.online() {
@@ -492,6 +505,17 @@ impl Connection {
                     flight.fail(&self.output, "hostTimeout", "服务调用超时");
                     continue;
                 }
+                if let Destination::Page(page) = &flight.dest
+                    && (!catalog.active(&page.caller) || *self.epoch.lock().unwrap() != page.epoch)
+                {
+                    flight.uncertain(&self.monitor);
+                    flight.fail(
+                        &self.output,
+                        "callerChanged",
+                        "调用方已停用或发生变化，请核对先前操作。",
+                    );
+                    continue;
+                }
                 let Some(mut msg) = service_reply(v) else {
                     flight.uncertain(&self.monitor);
                     flight.fail(&self.output, "serviceProtocol", "服务未返回有效的调用结果");
@@ -528,7 +552,7 @@ impl Connection {
                 self.monitor.responded();
                 flight.settle(&self.monitor, &msg);
                 if review {
-                    self.output.review(&p.stamp, &msg["value"]);
+                    self.output.review(&p.activation.stamp, &msg["value"]);
                 }
                 flight.dest.complete(&self.output, msg);
             } else if broker.is_some()
@@ -547,10 +571,10 @@ impl Connection {
                     continue;
                 }
                 if review {
-                    self.output.review(&p.stamp, &v["data"]);
+                    self.output.review(&p.activation.stamp, &v["data"]);
                 }
                 self.output.packet(json!({"epoch":*self.epoch.lock().unwrap(),
-                    "event":format!("services.event.{event}"),"providerStamp":p.stamp,"data":v["data"]}),
+                    "event":format!("services.event.{event}"),"providerStamp":p.activation.stamp,"providerActivation":p.activation.id(),"data":v["data"]}),
                 );
             }
         }
@@ -564,7 +588,12 @@ impl Connection {
         wake: Receiver<()>,
     ) -> Result<(), String> {
         let p = &self.provider;
-        crate::plugins::validate_runtime_entry(&p.path, &p.name, &p.stamp, root)?;
+        crate::plugins::validate_runtime_entry(
+            &p.path,
+            &p.activation.name,
+            &p.activation.stamp,
+            root,
+        )?;
         if !self.phase.live() || !self.directory.snapshot().runtime_enabled(p) {
             return Err("服务已停用或提供方冲突".into());
         }
@@ -576,7 +605,7 @@ impl Connection {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped()),
         )
-        .map_err(|e| format!("无法启动服务 {}，{e}", p.name))?;
+        .map_err(|e| format!("无法启动服务 {}，{e}", p.activation.name))?;
         let stderr = tree.child.stderr.take().unwrap();
         let monitor = self.monitor.clone();
         let errors = thread::spawn(move || monitor.drain(stderr));
@@ -618,7 +647,7 @@ impl Connection {
                     gate = Some(permit);
                     if now >= deadline {
                         self.monitor.failed("handshakeTimeout");
-                        result = Err(format!("{} 握手超时", p.name));
+                        result = Err(format!("{} 握手超时", p.activation.name));
                         break;
                     }
                     delay = delay.min(deadline - now);
@@ -964,7 +993,7 @@ mod tests {
     }
     #[test]
     fn only_dispatched_writes_are_unknown_on_transport_loss() {
-        for code in ["disconnected", "hostTimeout"] {
+        for code in ["disconnected", "hostTimeout", "callerChanged"] {
             for write in [true, false] {
                 for sent in [true, false] {
                     let flight = Flight {
@@ -977,8 +1006,7 @@ mod tests {
                             write,
                             receipt: None,
                             checking: false,
-                            caller: "consumer".into(),
-                            stamp: "a".into(),
+                            caller: Activation::sample("consumer", "a"),
                             initialize: None,
                         }),
                         until: Instant::now(),

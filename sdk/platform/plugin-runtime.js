@@ -39,9 +39,9 @@ export function initPlugins(tasks,notify,uuid,shell){
     callService:(args,signal)=>request('services.call',args,signal),
     canSubscribe,
     watchService(topic,listener,signal){
-      runtimeEvents.addEventListener('services.event.'+topic,({detail,providerStamp})=>listener(detail,providerStamp),{signal})
+      runtimeEvents.addEventListener('services.event.'+topic,({detail,providerStamp,providerActivation})=>listener(detail,providerStamp,providerActivation),{signal})
     },
-    context({name,stamp,manifest,html,signal,own,require,available}){
+    context({name,stamp,activationId,manifest,html,signal,own,require,available}){
       const nodes=new Set()
       function mount(slot,el){
         if(!available()||!manifest.views?.includes(slot))throw new Error('未声明视图 '+slot)
@@ -130,7 +130,7 @@ export function initPlugins(tasks,notify,uuid,shell){
       let created=false
       const processCall=(method,project)=>{
         require('process.run')
-        return request(method,{caller:name,stamp,project})
+        return request(method,{caller:name,stamp,callerActivation:activationId,project})
       }
       return {notify,workspace,views:{h,icon,mount},
         navigation:shell.navigation?Object.freeze({
@@ -157,7 +157,7 @@ export function initPlugins(tasks,notify,uuid,shell){
           projects:()=>processCall('process.projects'),run:project=>processCall('process.run',project),
           async output(id,step,offset=0){
             require('process.run')
-            const result=await request('process.output',{caller:name,stamp,id,step,offset})
+            const result=await request('process.output',{caller:name,stamp,callerActivation:activationId,id,step,offset})
             return {offset:result.offset,bytes:Uint8Array.from(atob(result.data),c=>c.charCodeAt(0))}
           }
         },

@@ -15,7 +15,7 @@ fn admitted_service_reconciles_a_lost_receipt_without_starting_a_second_task() {
         |hub, req, rx| {
             let mut ledger = tasks::Service::default();
             ledger.begin("test");
-            hub.route(&req, Default::default());
+            hub.call(&req);
             let mut order = Vec::new();
             let mut original = Value::Null;
             loop {
@@ -86,7 +86,7 @@ fn a_registration_that_never_reached_the_host_does_not_start_work() {
         |hub, req, rx| {
             let mut ledger = tasks::Service::default();
             ledger.begin("test");
-            hub.route(&req, Default::default());
+            hub.call(&req);
             let mut starts = 0;
             let mut queries = 0;
             loop {
@@ -209,11 +209,35 @@ fn unresponsive_view_cannot_block_registration_or_consume_an_interruption() {
 
 #[test]
 fn unconfirmed_project_registration_cannot_create_output_or_start_a_command() {
-    struct LostReplies {
+    project_interruption(Interrupt::LostReceipt);
+}
+
+#[test]
+fn a_project_cannot_start_after_reactivation_during_admission() {
+    project_interruption(Interrupt::DuringAdmission);
+}
+
+#[test]
+fn a_project_cannot_spawn_a_stage_after_reactivation_during_progress_delivery() {
+    project_interruption(Interrupt::BeforeSpawn);
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Interrupt {
+    LostReceipt,
+    DuringAdmission,
+    BeforeSpawn,
+}
+
+fn project_interruption(when: Interrupt) {
+    struct Observer {
+        when: Interrupt,
+        ext: Arc<Extensions>,
+        stamp: Value,
         tasks: tasks::Registry,
         frames: Mutex<Vec<&'static str>>,
     }
-    impl Delivery for LostReplies {
+    impl Delivery for Observer {
         fn packet(&self, _: Value) {
             panic!("unexpected business response")
         }
@@ -222,13 +246,23 @@ fn unconfirmed_project_registration_cannot_create_output_or_start_a_command() {
                 Some(data) if data["start"] == true => "start",
                 Some(data) if data["query"] == true => "query",
                 Some(data) if data["state"] == "stopped" => "stopped",
+                Some(data) if data["step"] == 1 => "stage",
+                Some(data) if data["state"] == "running" => "running",
+                Some(_) => "other",
                 None => "closed",
-                _ => panic!("business ran without registration"),
             };
             self.frames.lock().unwrap().push(kind);
-            let (tx, _rx) = mpsc::sync_channel(0);
-            report.channel = tx.into();
+            if self.when == Interrupt::LostReceipt {
+                let (tx, _rx) = mpsc::sync_channel(0);
+                report.channel = tx.into();
+            }
             self.tasks.native(report);
+            if matches!(
+                (self.when, kind),
+                (Interrupt::DuringAdmission, "start") | (Interrupt::BeforeSpawn, "stage")
+            ) {
+                super::activation::reactivate(&self.ext, "builder", &self.stamp);
+            }
         }
         fn review(&self, _: &str, _: &Value) {
             panic!("unexpected review")
@@ -261,7 +295,10 @@ fn unconfirmed_project_registration_cannot_create_output_or_start_a_command() {
         "name":"sample","exe":exe,"args":["-e","require('node:fs').writeFileSync('started.txt','wrong')"]
     }]}}}});
     fs::write(home.0.join("process-grants.json"), grants.to_string()).unwrap();
-    let out = Arc::new(LostReplies {
+    let out = Arc::new(Observer {
+        when,
+        ext: ext.clone(),
+        stamp: stamp.clone(),
         tasks: tasks::Registry::default(),
         frames: Default::default(),
     });
@@ -279,13 +316,30 @@ fn unconfirmed_project_registration_cannot_create_output_or_start_a_command() {
         "process.run",
         json!({"caller":"builder","stamp":stamp,"project":"demo"}),
     );
-    assert!(hub.process(&req).unwrap_err().contains("未确认任务登记"));
+    let result = hub.process(&req);
+    let expected: &[&str] = match when {
+        Interrupt::LostReceipt => {
+            assert!(result.unwrap_err().contains("未确认任务登记"));
+            &["start", "query", "stopped", "closed"]
+        }
+        Interrupt::DuringAdmission => {
+            assert!(result.is_err(), "{result:?}");
+            &["start", "stopped", "closed"]
+        }
+        Interrupt::BeforeSpawn => {
+            result.unwrap();
+            let start = std::time::Instant::now();
+            while !out.frames.lock().unwrap().contains(&"closed") {
+                assert!(start.elapsed() < LIMIT);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            &["start", "running", "stage", "stopped", "closed"]
+        }
+    };
     drop(hub);
     ext.tools.shutdown();
-    assert_eq!(
-        *out.frames.lock().unwrap(),
-        ["start", "query", "stopped", "closed"]
-    );
+    assert!(!home.0.join("started.txt").exists());
+    assert_eq!(*out.frames.lock().unwrap(), expected);
     let state = out
         .tasks
         .handle(request(2, "tasks.snapshot", json!({})))
@@ -293,6 +347,7 @@ fn unconfirmed_project_registration_cannot_create_output_or_start_a_command() {
     assert_eq!(state["active"], json!([]));
     assert_eq!(state["recent"].as_array().unwrap().len(), 1);
     assert_eq!(state["recent"][0]["state"], "stopped");
-    assert!(!home.0.join("builds").exists());
-    assert!(!home.0.join("started.txt").exists());
+    if when != Interrupt::BeforeSpawn {
+        assert!(!home.0.join("builds").exists());
+    }
 }
