@@ -1,5 +1,6 @@
 // Exercise real timers and the previous release's scoped authorization files.
 // Only return literals in an isolated profile. No input events or external IO.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
 import {mkdir,mkdtemp,readFile,writeFile,rm} from 'node:fs/promises'
@@ -66,9 +67,11 @@ try{
       await editor.wait('completed.length>=2')
       assert.deepEqual(await editor.eval('Array.from(new Set(completed))'),['1'])
       assert.equal(await readFile(data,'utf8'),library)
+      assert.equal(await readFile(access,'utf8'),original)
+      assert.equal(await readFile(macroFile(home,'library.json'),'utf8'),library)
       const backup='access.before-'+createHash('sha256').update(original).digest('hex')+'.json'
-      assert.equal(await readFile(path.join(dir,backup),'utf8'),original)
-      const migrated=await readFile(access,'utf8')
+      assert.equal(await readFile(macroFile(home,backup),'utf8'),original)
+      const migrated=await readFile(macroFile(home,'access.json'),'utf8')
       if(previous)assert.equal(migrated,previous)
       previous=migrated
       console.log('PASS migration launch',round,'only the explicitly reauthorized timer ran, unchanged library')

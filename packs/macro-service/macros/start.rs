@@ -235,7 +235,12 @@ mod tests {
         let revision = &saved["revision"];
         for mode in ["blocked", "legacy", "native"] {
             let stops = Stops::default();
-            let mut manager = Manager::new(stops.clone(), "a".repeat(64), Default::default());
+            let mut manager = Manager::new(
+                stops.clone(),
+                "a".repeat(64),
+                "b".repeat(64),
+                Default::default(),
+            );
             manager.reload("ui");
             manager
                 .handle(

@@ -1,5 +1,5 @@
 // Two launches, one private plugin. No account data, model or desktop inputs.
-import {fixtureData} from './plugin-data.mjs'
+import {fixtureData,macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
@@ -8,8 +8,7 @@ import {policySource,getTargets,launch,promptMacroTools,trustFixtureMacro,until}
 
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-compat-')),port=9486
 const schema='https://agent-plugins.org/schemas/1.1.0/'
-const file=path.join(home,'macros','library.json')
-const read=async()=>JSON.parse(await readFile(file,'utf8'))
+const read=async()=>JSON.parse(await readFile(macroFile(home,'library.json'),'utf8'))
 const ui=expression=>editor.eval(expression)
 const query=selector=>'document.querySelector('+JSON.stringify(selector)+')'
 const role=name=>'[data-role="'+name+'"]'
@@ -102,8 +101,8 @@ try{
   const unsigned=structuredClone(node)
   delete unsigned.definition
   const original={version:1,items:[item('exact',node),item('unknown',{...node,definition:'unknown'}),item('unsigned',unsigned)]}
-  await mkdir(path.dirname(file),{recursive:true})
-  await writeFile(file,JSON.stringify(original))
+  await mkdir(macroFile(home),{recursive:true})
+  await writeFile(macroFile(home,'library.json'),JSON.stringify(original))
   await start()
   await plugins()
   await click('macro-check-tools')
@@ -113,11 +112,11 @@ try{
   // A concurrent writer must win. The in-memory preview remains retryable.
   const competing=structuredClone(original)
   competing.items[0].name='外部修改'
-  await writeFile(file,JSON.stringify(competing))
+  await writeFile(macroFile(home,'library.json'),JSON.stringify(competing))
   await click('macro-migrate-tools')
   await until('revision conflict',()=>ui(query('.toast')+".textContent.includes('磁盘上的宏库已变更')"))
   assert.deepEqual(await read(),competing)
-  await writeFile(file,JSON.stringify(original))
+  await writeFile(macroFile(home,'library.json'),JSON.stringify(original))
   await plugins()
   await click('macro-check-tools')
   await click('macro-migrate-tools')

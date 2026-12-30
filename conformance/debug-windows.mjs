@@ -1,4 +1,5 @@
 // Real editor, workers and built-in arithmetic only. No AI, input or user data.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
@@ -81,7 +82,7 @@ async function prepare(){
   }
   await ui(el(role('macro-save'))+'.click();true')
   await wait(el(role('macro-save'))+'.textContent.includes("已保存")')
-  const book=JSON.parse(await readFile(library,'utf8'))
+  const book=JSON.parse(await readFile(macroFile(home,'library.json'),'utf8'))
   const loop=book.items.find(item=>item.id==='loop').steps[1]
   assert.equal(loop.breakpoint,true)
   assert.equal(loop.branches.body[1].breakpoint,true)

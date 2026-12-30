@@ -1,5 +1,6 @@
 // No AI endpoint, chat tools or user plugins. Use a temporary profile and the
 // installed MCP services, with input confined to our private background window.
+import {macroFile,aiFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {execFileSync,spawn} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
@@ -113,7 +114,7 @@ async function start() {
   page=await app.main.workspace('rmt-chat')
   assert.equal(await ui(el(role('tool-toggle'))+'.getAttribute("aria-pressed")'),'false')
   page=await app.main.workspace("rmt-macro")
-  assert.ok(!existsSync(path.join(home,'ai','settings.json')))
+  assert.ok(!existsSync(aiFile(home,'settings.json')))
 }
 async function independentNavigation() {
   page=await app.main.workspace('rmt-chat')
@@ -216,7 +217,7 @@ async function addCalculation() {
   assert.equal(await ui(el(card)+'.dataset.nodeId'),original)
   await ui(visible(role('macro-save'))+'?.click();true')
   const saved=await until('saved calculation',async()=>{
-    const book=await data(library)
+    const book=await data(macroFile(home,'library.json'))
     return book.items.find(item=>item.steps?.length===1&&item.steps[0].id===original&&item.steps[0].args.expression===expression)
   })
   const step=saved.steps[0]
@@ -285,7 +286,7 @@ async function addVision() {
   console.log('PASS compact click parameters, height '+geometry.height+' CSS px')
   await click('collapse click','[data-action=click_window] [data-role=macro-expand]')
   const created=await until('saved UI-built image action',async()=>{
-    const book=await data(library)
+    const book=await data(macroFile(home,'library.json'))
     return book.items.find(it=>it.name===name&&it.steps[1]?.then?.[0]?.args?.y?.$var==='图标.center_y')
   })
   assert.ok(created.parent)
@@ -437,7 +438,7 @@ async function checkInput(){
   assert.ok(delay<2000)
   assert.ok(!signal(256,75),'another input ran after Stop')
   assert.ok(signals.every(s=>Number.isFinite(s[0])),'background receiver became active')
-  assert.ok(!existsSync(path.join(home,'ai','settings.json')))
+  assert.ok(!existsSync(aiFile(home,'settings.json')))
   await shot('stopped')
   console.log('PASS Stop, key released within '+delay+'ms, no subsequent input or focus change')
   await debugRelease()

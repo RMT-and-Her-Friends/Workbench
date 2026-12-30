@@ -1,5 +1,30 @@
 use super::*;
 
+#[cfg(windows)]
+#[test]
+fn creation_and_replacement_preserve_conflict_checks_in_long_directories() {
+    let root = std::env::temp_dir().join(format!("rmt-long-{:016x}", getrandom::u64().unwrap()));
+    let folder = root.join("first".repeat(20)).join("second".repeat(20));
+    fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("资料.csv");
+    assert!(path.as_os_str().len() > 260);
+    let cancel = AtomicBool::new(false);
+    save(&path, b"first", None, &cancel).unwrap();
+    assert!(matches!(
+        save(&path, b"second", None, &cancel),
+        Err(SaveError::Unchanged(_))
+    ));
+    assert_eq!(fs::read(&path).unwrap(), b"first");
+    let mut handles = open_path(&path, false, &cancel).unwrap();
+    let source = lock_source(&path, handles.pop().unwrap()).unwrap();
+    save(&path, b"last", Some((&source, b"first")), &cancel).unwrap();
+    drop(source);
+    drop(handles);
+    assert_eq!(fs::read(&path).unwrap(), b"last");
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
 // Inject the competing operation after the final source check and use the
 // real OS exchange. Never rely on thread scheduling to hit this narrow gap.
 fn race(

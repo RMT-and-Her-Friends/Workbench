@@ -340,7 +340,8 @@ async function generate(ctx, prompt, confirmSend, stopButton) {
 
 | 服务权限 | 可用能力 |
 | --- | --- |
-| `data.root` | `ctx.root` 返回工作台数据根目录。需要与旧版本共享数据时保留原存储格式 |
+| `data.private` | 同时要求 `services.storage.v1`。通过 `ctx.storage.directory` 读写当前服务的私有资料。无需存储时不声明 |
+| `data.exchange` | 与 `data.private` 一起声明。额外提供 `ctx.storage.exchange` 目录，用于用户可管理的导出及交换文件 |
 | `window.session` | `ctx.windowSession` 提供本次窗口会话标识 |
 | `journal.write` | `ctx.log(level, message, {trace, scope, detail})` 写入日志，等级为 `error`、`warn`、`info` 或 `debug` |
 | `tools.catalog` | `await ctx.tools.snapshot()` 读取目录，`await ctx.tools.skill(command)` 只读取允许手动调用的技能正文，命令示例为 `/plugin:name`。需要 `services.skills.v1`，正文的使用和消息格式由调用方决定 |
@@ -348,6 +349,14 @@ async function generate(ctx, prompt, confirmSend, stopButton) {
 | `service.inputs` | 配合 `services.inputs.v1` 和 `runtimeService.inputs` 声明所需的输入槽。仅本次安装的明确绑定生效 |
 
 `contract.operations` 以方法名为键，可覆盖 `requires`，标注 `write` 或配置 `timeout`，单位为毫秒。默认 30000，范围 100 至 1800000。`approval` 可声明宿主检查的决定、授权或导入，`picker` 可使用系统文件或图片选择器，旧契约的 `runAuthority` 指向负责核实运行归属的旧服务。具体字段见[清单校验](../src/plugins/service.rs)。
+
+### 取得服务资料
+
+在宿主能力要求中加入 `services.storage.v1`，在 `runtimeService.permissions` 中列出所需的目录权限。旧版 `data.root` 已撤除。新清单不允许请求工作台根目录，也不能指定旧资料位置。没有存储权限时，握手不含 `storage`。多服务共享进程目前不能申请私有目录。
+
+Node.js 的 `ctx.storage` 和 Rust 的 `ServiceContext.storage` 对应同一份握手记录。版本 `version` 为 1，`directory` 是服务的绝对路径，`exchange` 仅在获准后存在。不要向上推导目录，不要把凭据和执行许可写进交换文件。业务格式、备份及校验由服务负责。发现不支持的格式时保留原文件，禁止以空记录覆盖。
+
+`id` 是这份存储实例的 64 位十六进制标识。确认执行或外发时，服务需要同时核对当前安装、存储实例和对应的业务对象。已核实的同来源更新可以接续资料，但仍需核对当前修订的许可。服务收到的路径只说明平台交给它哪些目录。原生程序另有当前操作系统账户的访问能力。
 
 ### 识别当前安装
 

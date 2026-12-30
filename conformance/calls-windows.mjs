@@ -1,4 +1,5 @@
 // Real editor and workers in an isolated profile. Only variables, calls and returns.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
@@ -77,7 +78,7 @@ async function prepare(){
   await app.close()
   app=undefined
 
-  const book=JSON.parse(await readFile(library,'utf8'))
+  const book=JSON.parse(await readFile(macroFile(home,'library.json'),'utf8'))
   const steps=book.items.find(m=>m.id==='parent').steps
   const node=steps[1]
   assert.equal(node.kind,'call')
@@ -99,7 +100,7 @@ async function prepare(){
       {...answer,value:{$var:'answer.value'}}
     ]}
   )
-  await writeFile(library,JSON.stringify(book))
+  await writeFile(macroFile(home,'library.json'),JSON.stringify(book))
   await open()
   if(!await ui('!!'+el(role('call-target'))))await click(call+' '+role('macro-expand'))
   assert.equal(await ui(el(role('call-target'))+'.value'),'child')

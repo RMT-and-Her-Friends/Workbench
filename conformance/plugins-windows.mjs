@@ -1,3 +1,4 @@
+import {aiFile} from './plugin-data.mjs'
 import {policySource,trustFixtureMacro} from './windows.mjs'
 // Full local plugin lifecycle with a real WebView, a loopback model and a disposable stdio service.
 import assert from 'node:assert/strict'
@@ -227,7 +228,7 @@ try {
 
   assert.equal((await app.close()).code,0)
   app = undefined
-  const chats = path.join(home,'ai','chats')
+  const chats = aiFile(home,'chats')
   const saved = (await readdir(chats)).filter(file=>file.endsWith('.json'))
   assert.equal(saved.length,1)
   const history = readFileSync(path.join(chats,saved[0]),'utf8')

@@ -286,26 +286,44 @@ enum Exchange {
 }
 
 #[cfg(windows)]
-fn create(temp: &Path, target: &Path) -> Result<(), String> {
-    use windows::{
-        Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW},
-        core::HSTRING,
+fn native_path(path: &Path) -> windows::core::HSTRING {
+    use std::{
+        ffi::OsString,
+        os::windows::ffi::OsStrExt,
+        path::{Component, Prefix},
     };
-    let temp = HSTRING::from(temp.as_os_str());
-    let target = HSTRING::from(target.as_os_str());
+    use windows::core::HSTRING;
+    // std::fs handles long paths for staging. Its normalization does not
+    // carry over to raw Win32 calls. Apply extended syntax only to a local,
+    // absolute drive path and only at the API boundary, after validation.
+    if path.is_absolute()
+        && path.as_os_str().encode_wide().count() >= 260
+        && let Some(Component::Prefix(p)) = path.components().next()
+        && matches!(p.kind(), Prefix::Disk(_))
+        && let Ok(absolute) = std::path::absolute(path)
+    {
+        let mut extended = OsString::from(r"\\?\");
+        extended.push(absolute);
+        return HSTRING::from(extended.as_os_str());
+    }
+    HSTRING::from(path.as_os_str())
+}
+
+#[cfg(windows)]
+fn create(temp: &Path, target: &Path) -> Result<(), String> {
+    use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    let temp = native_path(temp);
+    let target = native_path(target);
     // SAFETY: both strings are NUL-terminated. No replacement flag.
     unsafe { MoveFileExW(&temp, &target, MOVEFILE_WRITE_THROUGH) }.map_err(|_| CREATE_ERROR.into())
 }
 
 #[cfg(windows)]
 fn exchange(temp: &Path, target: &Path, backup: &Path) -> Exchange {
-    use windows::{
-        Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW},
-        core::HSTRING,
-    };
-    let temp = HSTRING::from(temp.as_os_str());
-    let target = HSTRING::from(target.as_os_str());
-    let displaced = HSTRING::from(backup.as_os_str());
+    use windows::Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW};
+    let temp = native_path(temp);
+    let target = native_path(target);
+    let displaced = native_path(backup);
     // SAFETY: the owned strings outlive the call. Let Windows preserve ACLs
     // and retain the file actually replaced, not a copy made before the call.
     let result = unsafe {

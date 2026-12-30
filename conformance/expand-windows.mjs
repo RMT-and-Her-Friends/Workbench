@@ -1,4 +1,5 @@
 // Real WebView and macro workers, with only the temporary library modified.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
@@ -48,7 +49,7 @@ const items=[
 const role=name=>'[data-role="'+name+'"]'
 const card=id=>'[data-node-id="'+id+'"]'
 const el=selector=>'document.querySelector('+JSON.stringify(selector)+')'
-const book=async()=>JSON.parse(await readFile(library,'utf8'))
+const book=async()=>JSON.parse(await readFile(macroFile(home,'library.json'),'utf8'))
 let app
 const ui=expr=>app.main.eval(expr)
 const wait=expr=>app.main.wait(expr)

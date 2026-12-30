@@ -1,5 +1,6 @@
 // One disposable WebView2 session for search and replacement. Each scenario owns
 // its macros and search terms so it also runs independently.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:net'
@@ -99,7 +100,7 @@ async function find(scope){
 }
 const role=name=>'[data-role="'+name+'"]'
 const toggle=id=>card(id)+' [data-role=macro-expand]'
-const raw=()=>readFile(library,'utf8')
+const raw=()=>readFile(macroFile(home,'library.json'),'utf8')
 
 const libraryField='[data-role=library-find]'
 const hits='[data-role=library-hit]'

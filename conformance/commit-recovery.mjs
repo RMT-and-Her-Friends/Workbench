@@ -47,7 +47,10 @@ async function run(service,point,test){
         inbox.delete(msg.id)
       }
     })
-    send({api:1,version:1,registration:1,service,providerStamp:stamps[service],root:home,permissions:['data.root']})
+    const storage={version:1,id:(service==='macro'?'c':'d').repeat(64),directory:home}
+    if(service==='macro')storage.exchange=path.join(home,'exchange')
+    send({api:1,version:1,registration:1,service,providerStamp:stamps[service],storage,
+      permissions:service==='macro'?['data.private','data.exchange']:['data.private']})
     const result=await Promise.race([exit,ready.promise])
     assert.equal(result.service,service)
     assert.equal(result.version,1)

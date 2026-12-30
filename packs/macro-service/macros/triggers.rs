@@ -1743,8 +1743,12 @@ mod tests {
         let root = dunce::canonicalize(&dir).unwrap();
         let registry = Arc::new(Registry::open(&root));
         let stops = Stops::default();
-        let mut manager =
-            super::super::Manager::new(stops.clone(), "a".repeat(64), Default::default());
+        let mut manager = super::super::Manager::new(
+            stops.clone(),
+            "a".repeat(64),
+            "b".repeat(64),
+            Default::default(),
+        );
         manager
             .triggers
             .watches

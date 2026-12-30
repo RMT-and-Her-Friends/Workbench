@@ -6,14 +6,14 @@ use super::{Receipt, ensure_dir, hash, package_digest};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(in crate::plugins) enum Lineage {
     Distribution,
     Copy(String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::plugins) struct Owner {
     pub(in crate::plugins) lineage: Lineage,
     location: PathBuf,

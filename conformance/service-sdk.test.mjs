@@ -59,7 +59,7 @@ async function start(t,activate,hello={}){
 
 test('ordinary services keep event, cancellation and cleanup semantics without privileged context',{timeout:8000},async t=>{
   const {send,next,request,close}=await start(t,ctx=>{
-    ctx.register('hello',({text},{emit})=>{emit('received',{text});return [ctx.root,ctx.windowSession]})
+    ctx.register('hello',({text},{emit})=>{emit('received',{text});return [ctx.storage,ctx.windowSession]})
     ctx.register('wait',(_, {signal})=>new Promise(resolve=>{
       signal.addEventListener('abort',()=>{ctx.emit('cancelled',{});resolve('late')},{once:true})
     }))
@@ -273,8 +273,8 @@ test('background lifecycle, shortcuts, logging and run ownership share one conne
     ctx.on('owner',({runId})=>runId==='run-1'?'source':null)
     ctx.on('hide',()=>ctx.shortcuts.unregister('Ctrl+Shift+K'))
     ctx.on('emergency',()=>ctx.emit('stopped',true))
-    ctx.register('verify',(_, {owner})=>[ctx.root,ctx.windowSession,owner,ctx.providerStamp])
-  },{permissions:['journal.write','data.root','window.session'],root:'temporary',window:'session',providerStamp:'e'.repeat(64)})
+    ctx.register('verify',(_, {owner})=>[ctx.storage.directory,ctx.windowSession,owner,ctx.providerStamp])
+  },{permissions:['journal.write','data.private','window.session'],storage:{version:1,id:'b'.repeat(64),directory:tmpdir()},window:'session',providerStamp:'e'.repeat(64)})
   send({id:1,method:'runtime.background'})
   const key=await next()
   assert.equal(key.op,'shortcuts')
@@ -285,7 +285,7 @@ test('background lifecycle, shortcuts, logging and run ownership share one conne
   send({id:2,method:'runtime.owner',params:{runId:'run-1'}})
   assert.deepEqual(await next(),{id:2,value:'source'})
   request(3,'verify',{},'source')
-  assert.deepEqual((await next()).value,['temporary','session','source','e'.repeat(64)])
+  assert.deepEqual((await next()).value,[tmpdir(),'session','source','e'.repeat(64)])
   send({emergency:true})
   assert.deepEqual(await next(),{event:'sample.stopped',data:true})
   send({id:4,method:'runtime.hide'})
@@ -892,5 +892,34 @@ test('a continuous indicator is negotiated before work and has no one-way fallba
     request(5,'effects')
     assert.equal((await next()).value,enabled?1:0)
     await close()
+  }
+})
+
+test('a private store has a checked identity and no shared profile field',{timeout:8000},async t=>{
+  const directory=join(tmpdir(),'sample-private'),exchange=join(tmpdir(),'sample-exchange')
+  const storage={version:1,id:'a'.repeat(64),directory,exchange}
+  const {request,next,close}=await start(t,ctx=>{
+    ctx.register('inspect',()=>[ctx.storage,Object.isFrozen(ctx.storage),Object.hasOwn(ctx,'root')])
+  },{permissions:['data.private','data.exchange'],storage})
+  request(1,'inspect')
+  assert.deepEqual((await next()).value,[storage,true,false])
+  await close()
+})
+
+test('obsolete, unauthorized or inconsistent storage handshakes never activate a service',{timeout:12000},async t=>{
+  const storage={version:1,id:'a'.repeat(64),directory:tmpdir()}
+  const code='import {serve} from '+JSON.stringify(sdk)+';try{await serve("sample",1,()=>{})}catch{console.log(JSON.stringify({refused:true}))}'
+  for(const hello of [
+    {permissions:['data.root'],root:tmpdir()},
+    {permissions:[],storage},
+    {permissions:['data.private']},
+    {permissions:['data.private'],storage:{...storage,version:2}},
+    {permissions:['data.private'],storage:{...storage,directory:'relative'}},
+    {permissions:['data.private'],storage:{...storage,exchange:tmpdir()}},
+    {permissions:['data.exchange'],storage}
+  ]){
+    const {next,send}=transport(t,code)
+    send({api:1,service:'sample',version:1,...hello})
+    assert.deepEqual(await next(),{refused:true})
   }
 })

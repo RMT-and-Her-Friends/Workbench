@@ -271,14 +271,13 @@ crate::native::service_methods! {
 }
 
 pub(crate) fn serve(
-    root: std::path::PathBuf,
+    store: Store,
     registry: Arc<Registry>,
     proxy: Proxy,
     rx: Receiver<Command>,
     client: crate::native::tasks::Client,
 ) {
-    let store = Store::new(&root);
-    let search = Search::new(Store::new(&root), proxy.clone());
+    let search = Search::new(store.clone(), proxy.clone());
     let mut last_epoch = String::new();
     let mut discovery: Option<JoinHandle<()>> = None;
     let mut jobs: Vec<Generation> = Vec::new();

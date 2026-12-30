@@ -11,7 +11,7 @@ fn main() -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     let manifest = json!({"extensions":{"local.rmt.workbench":settings["relay"]}});
     let context = connect_registered("relay", 1, &manifest.to_string(), &["save"], &[])?;
-    if context.root.is_some() || context.window.is_some() || !context.permissions.is_empty() {
+    if context.storage.is_some() || context.window.is_some() || !context.permissions.is_empty() {
         return Err("委托样本无需额外权限。".into());
     }
     let (tx, rx) = mpsc::sync_channel(8);

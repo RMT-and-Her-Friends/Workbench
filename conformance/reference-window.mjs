@@ -1,3 +1,4 @@
+import {macroFile} from './plugin-data.mjs'
 import {trustFixtureMacro} from './windows.mjs'
 // Isolated Windows profile shared by the two macro reference suites.
 import assert from 'node:assert/strict'
@@ -31,7 +32,7 @@ async function isolated(items, test, historical) {
       const hash = createHash('sha256').update(raw).digest('hex')
       await writeFile(path.join(versions,(BigInt(Date.now())*1000000n).toString(16)+'-1-0-bulk-'+hash+'.json'),raw)
     }
-    const disk = async () => JSON.parse(await readFile(file, 'utf8'))
+    const disk = async () => JSON.parse(await readFile(macroFile(home,'library.json'), 'utf8'))
     const book = async () => Object.fromEntries((await disk()).items.map(m => [m.id, m]))
     app = await launch({ home, port })
     let { main } = app
@@ -81,7 +82,7 @@ async function isolated(items, test, historical) {
       if (done.returned) return JSON.parse(done.returnValue)
     }
     const shot = name => reviewShot(app, name)
-    return await test({ main, ui, wait, click, select, ctrl, run, book, disk, restart, shot, file })
+    return await test({ main, ui, wait, click, select, ctrl, run, book, disk, restart, shot, file:macroFile(home,'library.json') })
   } finally {
     try { await app?.close() }
     finally { await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 }) }

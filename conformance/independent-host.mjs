@@ -66,6 +66,8 @@ try{
     'delegation::verified_delegation_executes_only_the_reviewed_action_and_delivers_only_the_artifact',
     'delegation::two_authorized_callers_on_one_connection_keep_separate_results_and_cancellation',
     'delegation::revocation_during_handshake_prevents_delivery_of_the_reviewed_input_itself',
+    'storage::independent_provider_writes_only_to_its_assigned_store_and_exchange',
+    'storage::no_storage_is_advertised_without_permission',
     'rejected_handshake_never_sends_a_business_request_or_raw_stderr','blocked_first_write_obeys_the_handshake_deadline'])
     assert.ok(output.includes(test+scenario+' ... ok'),scenario)
   console.log('PASS 独立宿主与更新器、示例服务、多提供方、任务回执和逐次委托。未复制 '+omitted.join('、'))

@@ -164,6 +164,18 @@ try {
   await wait(el('stop')+'.hidden && '+el('model-picker')+'.innerText.includes("another")')
   console.log('PASS model picker also confirms interruption before switching')
   await close()
+} catch(error) {
+  // Capture state without transmitting request bodies, credentials or paths.
+  if(chat&&!chat.closed){
+    const view=await ui(`({
+      answer:[...document.querySelectorAll('.answer')].map(e=>[e.textContent.length,e.textContent.includes('上一次追加已成功')]),
+      stopped:document.querySelector('[data-role=stop]')?.hidden,
+      recovery:!!document.querySelector('[data-role=recover-tools]'),
+      pending:!!document.querySelector('.ai-review')
+    })`).catch(()=>null)
+    console.error('Recovery state',{requests:requests.length,view})
+  }
+  throw error
 } finally {
   summaryGate.resolve()
   server.close()

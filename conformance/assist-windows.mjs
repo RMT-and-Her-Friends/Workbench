@@ -1,4 +1,5 @@
 // Only a loopback model sees synthetic macro data. No tool calls or real input.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {mkdtemp,mkdir,readFile,rm,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:http'
@@ -46,7 +47,7 @@ async function send(text,reply){
 }
 const mode=value=>setValue(app.main,role('assist-mode'),value,'change')
 const saved=async check=>until('macro saved',async()=>{
-  const steps=JSON.parse(await readFile(library,'utf8')).items[0].steps
+  const steps=JSON.parse(await readFile(macroFile(home,'library.json'),'utf8')).items[0].steps
   if(check(steps))return steps
 })
 const status=text=>wait(el('assist-status')+'?.textContent.includes('+JSON.stringify(text)+')')
@@ -124,7 +125,7 @@ try{
   await click('assist-close')
   console.log('PASS analysis-only diagnosis uses just the selected macro failure')
 }catch(error){
-  if(app)console.error(await ui('JSON.stringify({scriptErrors,title:document.querySelector("[data-role=macro-save]")?.title,opened:document.querySelector("#macro-pop")?.open,status:document.querySelector("[data-role=assist-status]")?.textContent,nodes:document.querySelectorAll(".mc-card").length,toast:document.querySelector(".toast")?.textContent})').catch(()=>{}),JSON.parse(await readFile(library,'utf8')).items.map(m=>[m.name,m.steps.length]))
+  if(app)console.error(await ui('JSON.stringify({scriptErrors,title:document.querySelector("[data-role=macro-save]")?.title,opened:document.querySelector("#macro-pop")?.open,status:document.querySelector("[data-role=assist-status]")?.textContent,nodes:document.querySelectorAll(".mc-card").length,toast:document.querySelector(".toast")?.textContent})').catch(()=>{}),JSON.parse(await readFile(macroFile(home,'library.json'),'utf8')).items.map(m=>[m.name,m.steps.length]))
   if(app)console.error(await ui('document.querySelector("#macro-pop")?.textContent.slice(-310)').catch(()=>{}))
   throw error
 }finally{

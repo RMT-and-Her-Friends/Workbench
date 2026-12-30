@@ -1,5 +1,6 @@
 // Real single-window tool loop with a local OpenAI-compatible provider.
 // The only file made available to the provider is test data created here.
+import {aiFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
@@ -354,7 +355,7 @@ try {
   const history = ['success','success','success','denied','error','error','stopped','success','success','success']
   assert.deepEqual(await chat.eval(states), history)
   await close()
-  const chats = path.join(home,'ai','chats')
+  const chats = aiFile(home,'chats')
   const files = (await readdir(chats)).filter(name => name.endsWith('.json'))
   assert.equal(files.length,1)
   const saved = await readFile(path.join(chats,files[0]),'utf8')

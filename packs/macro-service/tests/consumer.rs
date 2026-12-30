@@ -93,7 +93,8 @@ impl Client {
         client.send(
             json!({"api":1,"service":"macro","version":1,"registration":1,
             "taskSource":"macro","taskIdentity":1,"taskAdmission":1,
-            "providerStamp":stamp,"root":home.0,"permissions":["data.root"]}),
+            "providerStamp":stamp,"storage":{"version":1,"id":"e".repeat(64),"directory":home.0,
+                "exchange":home.0.join("exchange")},"permissions":["data.private","data.exchange"]}),
         );
         let ready = client.read();
         assert!(negotiate("macro", 1, &CONTRACT, &ready).unwrap().verified());

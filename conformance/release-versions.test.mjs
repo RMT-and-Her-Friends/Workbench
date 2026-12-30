@@ -33,7 +33,7 @@ test('a plugin-only release does not advance the full archive identity',()=>{
 test('frozen migration data is independent of current plugin files and definitions',()=>{
   const inventory=sourceInventory()
   const {entries}=inventory.get(host),before=fingerprint(entries)
-  const paths=['workspace-storage','metadata-requirements','default-trees','profile-entries'].map(name=>'migrations/'+name+'.json')
+  const paths=['workspace-storage','service-storage','metadata-requirements','default-trees','profile-entries'].map(name=>'migrations/'+name+'.json')
   assert.ok(![...entries.keys()].some(path=>/^packs\/(chat|macro|ai-service|macro-service)\//.test(path)))
   assert.ok(inventory.get('rmt-macro-service').entries.has('packs/macro-service/saved-definitions.json'))
   const rules=JSON.parse(readFileSync(new URL('../migrations/workspace-storage.json',import.meta.url)))

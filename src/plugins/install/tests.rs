@@ -902,7 +902,7 @@ fn service_doc(name: &str, id: &str, version: &str, source: &str) -> Value {
             "runtimeService":{
                 "api":1, "provides":{(id):1},"taskSource":source,
                 "executable":format!("bin/engine{}",std::env::consts::EXE_SUFFIX),
-                "permissions":["window.session","data.root","journal.write","tools.catalog","tools.remember","service.inputs"],
+                "permissions":["window.session","data.private","journal.write","tools.catalog","tools.remember","service.inputs"],
                 "inputs":["REGION"],
                 "background":true,"contract":{"requires":["service.read"],"shortcuts":true,
                     "toolSets":{"actions":"automation"},

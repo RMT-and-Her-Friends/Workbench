@@ -1,5 +1,6 @@
 // Real editor, condition controllers and vision MCP in an isolated profile.
 // Only generated PNG files and arithmetic. No desktop capture or input.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
@@ -8,7 +9,7 @@ import {policySource,getTargets,launch,replaceTestFrame,setValue,sleep} from './
 
 const port=9387
 const temp=await mkdtemp(path.join(os.tmpdir(),'rmt-conditions-'))
-const home=path.join(temp,'profile'),library=path.join(home,'macros','library.json')
+const home=path.join(temp,'profile')
 const frame=path.join(temp,'frame.png'),template=path.join(temp,'marker.png')
 const role=name=>'[data-role="'+name+'"]'
 const param=name=>'[data-param="'+name+'"]'
@@ -69,7 +70,7 @@ async function save(){
   const id=await ui(el('[data-macro-id][aria-current=true]')+'.dataset.macroId')
   await ui(el(role('macro-save'))+'.click();true')
   await wait(el(role('macro-save'))+'.textContent.includes("已保存")')
-  const {items}=JSON.parse(await readFile(library,'utf8'))
+  const {items}=JSON.parse(await readFile(macroFile(home,'library.json'),'utf8'))
   const [flow]=items.find(item=>item.id===id).steps
   assert.equal(flow.itemAs,'检测结果')
   assert.equal(flow.args.when,'matched')

@@ -1,4 +1,5 @@
 // Real WebView and workers, isolated library, arithmetic only.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:net'
@@ -47,7 +48,7 @@ async function ctrl(letter,shift=false){
 }
 async function saved(){
   await wait(el(role('macro-save'))+'.textContent.includes("已保存")')
-  return JSON.parse(await readFile(library,'utf8')).items[0].steps
+  return JSON.parse(await readFile(macroFile(home,'library.json'),'utf8')).items[0].steps
 }
 async function group(first,last){
   await ui('document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}));true')
@@ -155,7 +156,7 @@ async function check(){
   await click(card('group')+' '+role('group-extract'))
   await click('#macro-pop '+role('action-confirm'))
   await wait('!document.querySelector("#macro-pop[open]")')
-  const data=JSON.parse(await readFile(library,'utf8')).items
+  const data=JSON.parse(await readFile(macroFile(home,'library.json'),'utf8')).items
   const call=data.find(m=>m.id==='export').steps[0]
   assert.equal(call.kind,'call')
   assert.deepEqual(data.find(m=>m.id===call.macroId).steps[0],items[1].steps[0])

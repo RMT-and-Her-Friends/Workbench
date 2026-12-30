@@ -96,6 +96,9 @@ pub(crate) fn inputs(spec: &Value) -> Result<Vec<String>, String> {
     if spec.get("environment").is_some() {
         return Err("服务仍使用已停用的环境变量声明，请更新插件。".into());
     }
+    if permissions.contains("data.exchange") && !permissions.contains("data.private") {
+        return Err("文件交换目录需要同时声明服务私有存储。".into());
+    }
     if !permissions.contains("service.inputs") {
         return if spec.get("inputs").is_none() {
             Ok(vec![])
@@ -217,7 +220,8 @@ fn valid_permission(value: &Value) -> bool {
     matches!(
         value.as_str(),
         Some(
-            "data.root"
+            "data.private"
+                | "data.exchange"
                 | "window.session"
                 | "journal.write"
                 | "tools.catalog"

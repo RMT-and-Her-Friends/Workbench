@@ -1,3 +1,4 @@
+import {macroFile} from './plugin-data.mjs'
 import {policySource,trustFixtureMacro} from './windows.mjs'
 // Companion to scope-baseline-windows. The baseline exercises a real local
 // chat approval. This suite uses the policy editor, native timer and MCP.
@@ -41,9 +42,9 @@ async function click(selector){
   await wait(node+'?.getClientRects().length && !'+node+'.disabled && !'+node+'.closest("[inert]")')
   await ui(node+'.click();true')
 }
-async function start(items){
+async function start(items,initial=false){
   if(app)await app.close()
-  if(items)await writeFile(library,JSON.stringify({version:1,items}))
+  if(items)await writeFile(initial?library:macroFile(home,'library.json'),JSON.stringify({version:1,items}))
   app=await launch({home,port})
   await workspace('macro')
   await ui(`import('./protocol.js').then(({runtimeEvents})=>{
@@ -77,7 +78,7 @@ async function run(asks){
 try{
   await mkdir(path.dirname(library))
   await writeFile(sample,'合成样本乙')
-  await start([child])
+  await start([child],true)
   await workspace('chat')
   const files=(await catalog()).plugins.find(p=>p.name==='rmt-files')
   const before=await policy()

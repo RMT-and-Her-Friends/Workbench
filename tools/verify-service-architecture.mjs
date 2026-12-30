@@ -58,6 +58,7 @@ if(env.RMT_ARCHITECTURE_MODE==='check')process.exit(0)
 if(['upgrade','online-upgrade'].includes(env.RMT_ARCHITECTURE_MODE)){
   Object.assign(env,{RMT_TEST_DISTRIBUTION:'1',RMT_REVIEW_FIXTURES:'1'})
   const suite=env.RMT_ARCHITECTURE_MODE==='upgrade'?'upgrade-recovery':'platform-upgrade'
+  env.RMT_TEST_SUITE=suite
   run(node,'conformance/'+suite+'-windows.mjs',env.RMT_TEST_PREVIOUS,env.RMT_TEST_CANDIDATE)
   process.exit(0)
 }

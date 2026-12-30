@@ -212,7 +212,8 @@ fn grant_summary(runtime: &Value) -> String {
     );
     for perm in runtime["permissions"].as_array().into_iter().flatten() {
         grants.push(match perm.as_str() {
-            Some("data.root") => "工作台数据目录",
+            Some("data.private") => "本安装来源的服务私有资料",
+            Some("data.exchange") => "可交给其他工具的文件和导出目录",
             Some("window.session") => "窗口会话",
             Some("journal.write") => "写入日志",
             Some("tools.catalog") => "读取工具目录",

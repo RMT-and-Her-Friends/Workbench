@@ -38,6 +38,7 @@
       "services.toolFilters.v1",
       "services.skills.v1",
       "services.inputs.v1",
+      "services.storage.v1",
       "services.identity.v1",
       "services.approvals.v1",
       "process.v1",

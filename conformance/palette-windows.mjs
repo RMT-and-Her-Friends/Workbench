@@ -1,4 +1,5 @@
 // Exercise the action palette in an isolated WebView2 profile, without running macros.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
@@ -8,7 +9,7 @@ import {getTargets,launch,root,setValue,until} from './windows.mjs'
 const port=9414
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-palette-'))
 const library=path.join(home,'macros','library.json')
-const book=async()=>JSON.parse(await readFile(library,'utf8'))
+const book=async()=>JSON.parse(await readFile(macroFile(home,'library.json'),'utf8'))
 const macro=(id,name,parent=null)=>({kind:'macro',id,name,parent,steps:[],action:{enabled:true,inputs:[]}})
 const items=[
   macro('caller','订单流程'),macro('root','检查库存'),
@@ -116,7 +117,7 @@ try{
   await app.close()
   app=undefined
   Object.assign(saved.items.find(i=>i.id==='second'),{name:'读取已归档数量',parent:'orders'})
-  await writeFile(library,JSON.stringify(saved))
+  await writeFile(macroFile(home,'library.json'),JSON.stringify(saved))
   await open()
   assert.equal(await ui(el(results+second)+'.closest("[data-action-folder]").dataset.actionFolder'),'orders')
   await lists('读取已归档数量')

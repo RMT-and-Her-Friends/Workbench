@@ -1,3 +1,4 @@
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:net'
@@ -54,7 +55,7 @@ async function selected(...ids){
 }
 async function steps(id='source'){
   await wait(el(role('macro-save'))+'.textContent.includes("已保存")')
-  return JSON.parse(await readFile(library,'utf8')).items.find(m=>m.id===id).steps
+  return JSON.parse(await readFile(macroFile(home,'library.json'),'utf8')).items.find(m=>m.id===id).steps
 }
 async function range(first,last){
   await key('Escape')

@@ -81,7 +81,8 @@ impl Client {
         };
         client.send(json!({"api":1,"service":"ai","version":1,"registration":1,
             "taskSource":"chat","taskIdentity":1,"taskAdmission":1,
-            "providerStamp":"d".repeat(64),"permissions":service["permissions"],"root":root}));
+            "providerStamp":"d".repeat(64),"permissions":service["permissions"],
+            "storage":{"version":1,"id":"e".repeat(64),"directory":root}}));
         let ready = client.next();
         assert!(
             negotiate("ai", 1, &client.contract, &ready)

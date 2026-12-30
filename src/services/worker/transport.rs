@@ -292,14 +292,18 @@ impl Process {
         "transportClosed"
     }
 
-    fn hello(&self, launch: &Provider, root: &Path) -> Result<Value, String> {
+    fn hello(
+        &self,
+        launch: &Provider,
+        storage: Option<&crate::plugins::service_storage::Storage>,
+    ) -> Result<Value, String> {
         if !launch.multiplexed {
-            return launch.hello(root);
+            return launch.hello(storage);
         }
         let channels = self
             .channels
             .iter()
-            .map(|(id, c)| Ok((id.clone(), c.provider.hello(root)?)))
+            .map(|(id, c)| Ok((id.clone(), c.provider.hello(None)?)))
             .collect::<Result<serde_json::Map<_, _>, String>>()?;
         Ok(json!({"api":rmt_workbench::platform::RUNTIME_API,"channels":channels}))
     }
@@ -313,26 +317,47 @@ impl Process {
         signal: Receiver<()>,
         diagnostics: health::Diagnostics,
     ) -> Result<(), String> {
-        let grant = crate::plugins::validate_runtime_entry(
-            &launch.path,
-            &launch.activation.name,
-            &launch.activation.stamp,
-            root,
-        )?;
-        if grant.as_ref().map(|g| g.matches(self.channels.keys()))
+        let validate = || {
+            crate::plugins::validate_runtime_entry(
+                &launch.path,
+                &launch.activation.name,
+                &launch.activation.stamp,
+                root,
+            )
+        };
+        let grant = validate()?;
+        if grant
+            .channels
+            .as_ref()
+            .map(|g| g.matches(self.channels.keys()))
             != launch.multiplexed.then_some(true)
         {
             return Err("已批准的服务能力发生变化，请重新发现。".into());
         }
-        if !self.live()
-            || self
-                .channels
-                .values()
-                .any(|c| !c.directory.snapshot().runtime_enabled(&c.provider))
-        {
+        let active = || {
+            self.live()
+                && self
+                    .channels
+                    .values()
+                    .all(|c| c.directory.snapshot().runtime_enabled(&c.provider))
+        };
+        if !active() {
             return Err("服务已停用或提供方冲突".into());
         }
-        let hello = self.hello(launch, root)?;
+        let storage = grant
+            .storage
+            .as_ref()
+            .map(|store| store.open())
+            .transpose()?;
+        // Copying a large profile may take longer than a refresh. Check the
+        // installed bytes, approval and owner again before delivering a path.
+        if storage.is_some() && validate()?.storage != grant.storage {
+            return Err("准备服务资料期间安装来源发生变化，请重新发现。".into());
+        }
+        let hello = self.hello(launch, storage.as_ref())?;
+        if !active() {
+            return Err("准备服务资料期间授权发生变化，请重新发现。".into());
+        }
         let mut tree = tree::Tree::spawn(
             launch
                 .command()?

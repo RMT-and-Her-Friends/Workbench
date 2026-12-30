@@ -1,5 +1,6 @@
 // Real local stdio plugin, native trigger scheduler and WebView importer.
 // The only runnable steps are a constant return and short waits.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {cp,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:net'
@@ -19,7 +20,7 @@ const role=name=>'[data-role="'+name+'"]'
 const el=s=>'document.querySelector('+JSON.stringify(s)+')'
 const row='[data-macro-id=event]'
 const state=value=>wait(el(row)+'?.dataset.triggerState==='+JSON.stringify(value))
-const book=async()=>JSON.parse(await readFile(library,'utf8')).items
+const book=async()=>JSON.parse(await readFile(macroFile(home,'library.json'),'utf8')).items
 let app
 const ui=expr=>app.main.eval(expr)
 const wait=expr=>app.main.wait(expr)
@@ -266,7 +267,7 @@ try{
   const items=await book()
   items[0].triggers[0].intervalMs=2000
   items[0].steps.unshift({kind:'tool',id:'hold',plugin:'rmt-basic',server:'basic',rawName:'wait',args:{milliseconds:650}})
-  await writeFile(library,JSON.stringify({version:1,items}))
+  await writeFile(macroFile(home,'library.json'),JSON.stringify({version:1,items}))
   await start()
   await click(row)
   await state('ready')

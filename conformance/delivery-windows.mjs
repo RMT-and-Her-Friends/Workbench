@@ -1,4 +1,5 @@
 // Exercise the shipped shell, ordered chat service and loopback request bodies.
+import {aiFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {randomUUID} from 'node:crypto'
 import {mkdir,readFile,writeFile} from 'node:fs/promises'
@@ -76,7 +77,7 @@ async function credentials({start,home,service,ui,configure,send,received,wait,c
   await received('凭据回复3')
   await wait(complete)
   const {value:{chats}}=await protocol(ui,'ai.history')
-  const stored=await readFile(path.join(home,'ai/chats',chats[0].id+'.json'),'utf8')
+  const stored=await readFile(aiFile(home,'chats',chats[0].id+'.json'),'utf8')
   assert.doesNotMatch(stored,/fixture-key/)
   assert.doesNotMatch(JSON.stringify(chats),/fixture-key|_host|recipient|messages/)
   console.log('PASS key rotation requires confirmation, stable after restart, no keys in chat or sidebar')
@@ -111,7 +112,7 @@ async function legacy({start,home,service,ui,configure,send,received,wait,click,
   await click('chat-item')
   await received('整理完毕1')
   assert.match(await ui('document.querySelector(".interrupted-answer").textContent'),/中断内容/)
-  const saved=JSON.parse(await readFile(path.join(dir,id+'.json'),'utf8'))
+  const saved=JSON.parse(await readFile(aiFile(home,'chats',id+'.json'),'utf8'))
   assert.equal(saved.messages.length,4)
   assert.equal(saved.messages.at(-1).interrupted.content,'中断内容')
   assert.equal(saved.messages.at(-1).interrupted.steps,undefined)
@@ -154,7 +155,7 @@ async function conflicts({start,home,service,ui,configure,send,received,wait}){
   await rpc('ai.configure',{base:b.url,model})
   await refused(stale)
   const preview=await prepare()
-  const file=path.join(home,'ai/chats',id+'.json')
+  const file=aiFile(home,'chats',id+'.json')
   const data=JSON.parse(await readFile(file,'utf8'))
   data.title='其他窗口保存'
   await writeFile(file,JSON.stringify(data))

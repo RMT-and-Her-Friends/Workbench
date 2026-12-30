@@ -1,5 +1,6 @@
 // A disposable profile. Shortcut configuration uses an unmatched foreground
 // selector, so even this test's chosen key is never registered globally.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:net'
@@ -22,7 +23,7 @@ const role=name=>'[data-role="trigger-'+name+'"]'
 const macro=name=>'[data-role="macro-'+name+'"]'
 const row=id=>'[data-macro-id="'+id+'"]'
 const el=s=>'document.querySelector('+JSON.stringify(s)+')'
-const book=async()=>JSON.parse(await readFile(file,'utf8')).items
+const book=async()=>JSON.parse(await readFile(macroFile(home,'library.json'),'utf8')).items
 let app
 const ui=expr=>app.main.eval(expr)
 const wait=expr=>app.main.wait(expr)

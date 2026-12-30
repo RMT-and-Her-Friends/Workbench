@@ -1,4 +1,5 @@
 // Real editor and workers, isolated profile, arithmetic only.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
@@ -60,7 +61,7 @@ async function add(name){
 async function save(){
   await ui(el(role('macro-save'))+'.click();true')
   await wait(el(role('macro-save'))+'.textContent.includes("已保存")')
-  return JSON.parse(await readFile(library,'utf8'))
+  return JSON.parse(await readFile(macroFile(home,'library.json'),'utf8'))
 }
 async function finish(expected){
   const state=await wait('["success","error","stopped"].includes('+status+'.dataset.state) && '+status+'.dataset.state')
@@ -110,7 +111,7 @@ async function prepare(){
   saved.items.find(m=>m.id==='edit').steps.push({
     ...variable('inspect','macro','本次进度','read'),breakpoint:true
   })
-  await writeFile(library,JSON.stringify(saved))
+  await writeFile(macroFile(home,'library.json'),JSON.stringify(saved))
   app=await launch({home,port})
   await select('scope')
   await click(role('macro-run'))

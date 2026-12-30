@@ -8,6 +8,8 @@ import {copyFileSync,renameSync,readFileSync,writeFileSync,mkdirSync,mkdtempSync
 import path from 'node:path'
 import os from 'node:os'
 import {upgradeRange} from '../tools/release-variants.mjs'
+import {macroFile,aiFile} from './plugin-data.mjs'
+import {workspaceManagement} from './workspace-management.mjs'
 assert.match(process.env.RMT_ARCHITECTURE_DESKTOP||'',/^RmtArchitecture-/)
 const base=mkdtempSync(path.join(os.tmpdir(),'rmt-upgrade-recovery-'))
 const home=path.join(base,'profile')
@@ -34,7 +36,7 @@ function unpack(input,name){
 const previous=unpack(process.argv[2],'previous')
 const candidate=unpack(process.argv[3],'candidate')
 process.env.RMT_WORKBENCH_EXE=candidate.exe
-const {until,Cdp,waitTarget,getTargets,sleep,setValue}=await import('./windows.mjs')
+const {until,Cdp,waitTarget,getTargets,sleep,setValue,launch}=await import('./windows.mjs')
 const port=9523
 const env={...process.env,RMT_WORKBENCH_HOME:home,
   WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--remote-debugging-port='+port+' --mute-audio'}
@@ -55,7 +57,11 @@ async function connect(){
 }
 const rpc=(main,method,params=null)=>main.eval("import('./protocol.js').then(m=>m.request("+JSON.stringify(method)+','+JSON.stringify(params)+"))")
 let firstOpen=true
-async function check(main,app){
+const draft='升级测试未发送草稿'
+const draftRow="[...document.querySelectorAll('[data-role=draft-item]')].find(el=>el.title.includes('"+draft+"'))"
+const originalDraft=main=>main.eval("Object.entries(localStorage).filter(([k,v])=>k.includes('ai.drafts.v1.')&&v.includes('"+draft+"'))")
+let browserDraft
+async function check(main,app,expectDraft=true){
   assert.equal((await rpc(main,'updates.settings')).host,app.version)
   const names=['rmt-macro','rmt-macro-service','rmt-chat','rmt-ai-service']
   const catalog=await rpc(main,'tools.catalog')
@@ -64,21 +70,26 @@ async function check(main,app){
   const macro=await main.workspace('rmt-macro')
   await macro.wait("!!document.querySelector('[data-macro-id=hold]')")
   const chat=await main.workspace('rmt-chat')
-  const draft='升级测试未发送草稿'
   await chat.wait("document.querySelector('[data-role=composer]')?.disabled===false")
   if(firstOpen){
     firstOpen=false
     await setValue(chat,'[data-role=composer]',draft)
     await chat.eval("document.querySelector('[data-role=new-chat]').click();true")
   }
-  await chat.wait("[...document.querySelectorAll('[data-role=draft-item]')].some(el=>el.title.includes('"+draft+"'))")
-  await chat.eval("[...document.querySelectorAll('[data-role=draft-item]')].find(el=>el.title.includes('"+draft+"')).click();true")
-  assert.equal(await chat.eval("document.querySelector('[data-role=composer]').value"),draft)
+  if(expectDraft){
+    await chat.wait('!!'+draftRow)
+    await chat.eval(draftRow+'.click();true')
+    await chat.wait("document.querySelector('[data-role=composer]').value==='"+draft+"'")
+  }else {
+    assert.equal(await chat.eval('!!'+draftRow),false)
+    assert.equal(await chat.eval("document.querySelector('[data-role=composer]').value"),'')
+    assert.deepEqual(await originalDraft(main),browserDraft)
+  }
 
   await chat.wait("[...document.querySelectorAll('.chat-item')].some(el=>el.textContent.includes('升级会话'))")
   await chat.eval("[...document.querySelectorAll('.chat-item')].find(el=>el.textContent.includes('升级会话')).click();true")
   await chat.wait("document.body.innerText.includes('保留回答')")
-  console.log('PASS macro library, unsent draft and conversation reopened',app.version)
+  console.log('PASS macro library and conversation reopened, draft',expectDraft?'visible':'held for consent',app.version)
 }
 async function inspect(app){
   await free()
@@ -87,6 +98,7 @@ async function inspect(app){
   try{
     main=await connect()
     await check(main,app)
+    if(app===previous)browserDraft=await originalDraft(main)
   }finally{
     await main?.eval('window.rmtRequestClose();true').catch(()=>{})
     await Promise.race([child.exit,sleep(5000)])
@@ -243,7 +255,7 @@ try{
       resumed=run(previous.exe)
     }
     const main=await connect()
-    try{await check(main,target)}
+    try{await check(main,target,rolledBack||!browserDraft.length)}
     finally{
       await main.eval('window.rmtRequestClose();true').catch(()=>{})
       await until('shell closed',()=>main.closed)
@@ -253,6 +265,8 @@ try{
     if(rolledBack)assert.deepEqual(snapshot(),before)
     else{
       const after=snapshot()
+      assert.equal(digest(macroFile(home,'library.json')),before[library])
+      assert.equal(digest(aiFile(home,'chats',chatId+'.json')),before[chatFile])
       for(const [f,hash] of Object.entries(before)){
         if(f===prefs||f.endsWith('activated')||/rmt-(?:chat|ai-service|macro)/.test(f))continue
         assert.equal(after[f],hash,f)
@@ -264,6 +278,24 @@ try{
     console.log('PASS',fault||'normal upgrade','isolated profile and application')
   }
   for(const fault of ['before-handshake','handshake','ready','managed-switch'])await upgrade(fault)
+  if(browserDraft.length){
+    // The updater cannot consent to any transfer. Reopen the upgraded
+    // application with the native test reviewer, never a real desktop.
+    await free()
+    const app=await launch({home,port,executable:previous.exe})
+    try{
+      const {toggle,transfer}=workspaceManagement(app)
+      for(const deny of [true,false]){
+        await toggle('rmt-chat',false)
+        await transfer('rmt-chat','browser',deny,draft)
+        await toggle('rmt-chat',true)
+        await check(app.main,candidate,!deny)
+        assert.deepEqual(await originalDraft(app.main),browserDraft)
+      }
+    }finally{assert.equal((await app.close())?.code,0)}
+    console.log('PASS legacy browser draft inaccessible by default, denial respected, explicit transfer preserves original')
+    await inspect({...candidate,exe:previous.exe})
+  }
 }finally{
   if(path.dirname(base)===os.tmpdir()&&path.basename(base).startsWith('rmt-upgrade-recovery-'))
     rmSync(base,{recursive:true,force:true,maxRetries:10,retryDelay:350})

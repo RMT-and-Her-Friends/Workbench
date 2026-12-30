@@ -1,5 +1,6 @@
 // Real, isolated Windows update from the bootstrap ZIP to a newer test build.
 // No production keys, public repositories, user profile data or input devices.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
 import {generateKeyPairSync,sign,createHash} from 'node:crypto'
@@ -266,6 +267,7 @@ try{
   assert.equal((await plugin('rmt-basic')).version,'1.3.0')
   assert.equal((await plugin('text-utils')).version,'1.1.0')
   assert.equal(hash(readFileSync(library)),digest)
+  assert.equal(hash(readFileSync(macroFile(home,'library.json'))),digest)
   assert.equal(readFileSync(path.join(home,memo),'utf8'),'preserve')
   assert.equal((await settings()).settings.autoCheck,false)
   assert(readdirSync(bin).filter(n=>n.startsWith('.rmt-update-')).some(n=>{

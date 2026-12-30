@@ -47,7 +47,7 @@ fn external(calls: Arc<Mutex<Vec<String>>>) -> Entry {
 fn dynamic_arguments_are_reviewed_together_and_execute_without_interaction_after_restart() {
     let Temp(ref root) = Temp::new();
     let mut lib = program();
-    let mut ledger = Ledger::for_provider("a".repeat(64));
+    let mut ledger = Ledger::for_provider("a".repeat(64), "e".repeat(64));
     ledger
         .reconcile(root, &lib, "macro.open", &Value::Null, None)
         .unwrap();
@@ -68,7 +68,7 @@ fn dynamic_arguments_are_reviewed_together_and_execute_without_interaction_after
     let t = ledger.issue(binding.clone(), &p).unwrap();
     ledger.consume(&t["ticket"], &binding).unwrap();
     ledger.trust(root, &p).unwrap();
-    let mut ledger = Ledger::for_provider("a".repeat(64));
+    let mut ledger = Ledger::for_provider("a".repeat(64), "e".repeat(64));
     ledger
         .reconcile(root, &lib, "macro.open", &Value::Null, None)
         .unwrap();
@@ -119,7 +119,7 @@ fn only_authored_additions_are_local_and_external_changes_invalidate_ancestors()
     let empty = json!({"version":1,"items":[]});
     let mut lib = program();
     lib["items"][1]["steps"] = json!([{"kind":"return","id":"ret","value":1}]);
-    let mut book = Ledger::for_provider("a".repeat(64));
+    let mut book = Ledger::for_provider("a".repeat(64), "e".repeat(64));
     book.reconcile(
         root,
         &lib,
@@ -154,7 +154,7 @@ fn only_authored_additions_are_local_and_external_changes_invalidate_ancestors()
     .unwrap();
     assert!(book.plan(&lib, "parent", &[], None).is_err());
     for method in ["macro.importPackage", "macro.restore", "macro.put"] {
-        let mut b = Ledger::for_provider("a".repeat(64));
+        let mut b = Ledger::for_provider("a".repeat(64), "e".repeat(64));
         b.reconcile(root, &lib, method, &Value::Null, Some(&empty))
             .unwrap();
         assert_ne!(b.rows["child"].source, "自建");
@@ -184,7 +184,7 @@ fn monitoring_includes_implicit_window_listing_and_a_separate_detector_grant() {
     let mut windows = detector.clone();
     windows.spec["group"] = json!("desktop");
     windows.spec["rawName"] = json!("list_windows");
-    let mut ledger = Ledger::for_provider("a".repeat(64));
+    let mut ledger = Ledger::for_provider("a".repeat(64), "e".repeat(64));
     ledger.rows.insert("parent".into(), Row::default());
     let rules = json!([{"kind":"poll","enabled":true,"node":{"plugin":"demo","server":"demo/test","rawName":"write",
         "args":{"window_id":{"$window":"测试"}}}}]);
@@ -213,7 +213,7 @@ fn imported_and_local_sources_allow_edits_and_triggers_without_run_grants() {
     let empty = json!({"version":1,"items":[]});
     let tools = vec![external(Arc::default())];
     for method in ["macro.put", "macro.importPackage"] {
-        let mut book = Ledger::for_provider("a".repeat(64));
+        let mut book = Ledger::for_provider("a".repeat(64), "e".repeat(64));
         book.reconcile(
             root,
             &lib,
@@ -250,7 +250,7 @@ fn imported_and_local_sources_allow_edits_and_triggers_without_run_grants() {
 // Both an earlier scoped grant and a pre-identity trusted flag lack the
 // installation evidence required to resume either a manual run or a timer.
 fn legacy(root: &Path, lib: &Value, tools: &[Entry]) -> Value {
-    let mut old = Ledger::for_provider("a".repeat(64));
+    let mut old = Ledger::for_provider("a".repeat(64), "e".repeat(64));
     old.reconcile(root, lib, "macro.open", &Value::Null, None)
         .unwrap();
     let mut disk = serde_json::to_value(&old.rows).unwrap();
@@ -272,6 +272,30 @@ fn backup(root: &Path, bytes: &[u8]) -> std::path::PathBuf {
 }
 
 #[test]
+fn scoped_storage_keeps_the_original_ledger_at_long_profile_paths() {
+    let temp = Temp::new();
+    let root = temp
+        .0
+        .join("profile".repeat(11))
+        .join("plugin-data")
+        .join("v1-example")
+        .join("a".repeat(64))
+        .join("service/data");
+    fs::create_dir_all(root.join("macros")).unwrap();
+    let lib = program();
+    let tools = vec![external(Arc::default())];
+    let original = serde_json::to_vec(&legacy(&root, &lib, &tools)).unwrap();
+    fs::write(root.join("macros/access.json"), &original).unwrap();
+    let saved = backup(&root, &original);
+    assert!(saved.as_os_str().len() > 260);
+    let mut next = Ledger::for_provider("b".repeat(64), "d".repeat(64));
+    next.reconcile(&root, &lib, "macro.open", &Value::Null, None)
+        .unwrap();
+    assert_eq!(fs::read(saved).unwrap(), original);
+    assert!(next.rows.values().all(|r| !r.trusted()));
+}
+
+#[test]
 fn legacy_and_other_service_grants_never_arm_existing_timers() {
     let Temp(ref root) = Temp::new();
     let lib = program();
@@ -280,7 +304,7 @@ fn legacy_and_other_service_grants_never_arm_existing_timers() {
     let file = root.join("macros/access.json");
     fs::write(&file, &original).unwrap();
     let open = |stamp: &str| {
-        let mut book = Ledger::for_provider(stamp.repeat(64));
+        let mut book = Ledger::for_provider(stamp.repeat(64), "e".repeat(64));
         book.reconcile(root, &lib, "macro.open", &Value::Null, None)
             .unwrap();
         book
@@ -353,7 +377,7 @@ fn migration_preserves_revocation_and_detects_changes_and_backup_conflicts() {
         if mode == "backup" {
             fs::write(backup(root, &original), b"unrelated").unwrap();
         }
-        let mut book = Ledger::for_provider("a".repeat(64));
+        let mut book = Ledger::for_provider("a".repeat(64), "e".repeat(64));
         let result = book.reconcile(root, &lib, "macro.open", &Value::Null, None);
         if matches!(mode, "backup" | "unknown" | "owner" | "revision") {
             assert!(result.is_err() && !book.valid);
@@ -373,5 +397,32 @@ fn migration_preserves_revocation_and_detects_changes_and_backup_conflicts() {
             book.reconcile(root, &lib, "macro.open", &Value::Null, None)
                 .unwrap();
         }
+    }
+}
+
+#[test]
+fn a_copied_or_unbound_macro_ledger_keeps_prohibitions_but_not_authority() {
+    let Temp(ref root) = Temp::new();
+    let lib = program();
+    let path = root.join("macros/access.json");
+    let mut book = Ledger::for_provider("a".repeat(64), "b".repeat(64));
+    book.reconcile(root, &lib, "macro.open", &Value::Null, None)
+        .unwrap();
+    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    saved["rows"]["parent"]["trusted"] = json!(true);
+    saved["rows"]["child"]["blocked"] = json!(true);
+    for version in [2, 1] {
+        if version == 1 {
+            saved["version"] = json!(1);
+            saved.as_object_mut().unwrap().remove("storageId");
+        }
+        let bytes = serde_json::to_vec(&saved).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let mut new = Ledger::for_provider("a".repeat(64), "c".repeat(64));
+        new.reconcile(root, &lib, "macro.open", &Value::Null, None)
+            .unwrap();
+        assert!(!new.rows["parent"].trusted);
+        assert!(new.rows["child"].blocked);
+        assert_eq!(fs::read(backup(root, &bytes)).unwrap(), bytes);
     }
 }

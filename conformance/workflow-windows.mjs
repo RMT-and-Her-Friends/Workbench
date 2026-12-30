@@ -1,4 +1,5 @@
 // Exercise the real editor and interpreter using a private profile and pure local tools.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {mkdtemp,readFile,rm} from 'node:fs/promises'
 import os from 'node:os'
@@ -73,7 +74,7 @@ async function prepare(){
   await wait(el(role('macro-save'))+'.textContent.includes("已保存")')
   await app.close()
   app=undefined
-  const book=JSON.parse(await readFile(path.join(home,'macros','library.json'),'utf8'))
+  const book=JSON.parse(await readFile(macroFile(home,'library.json'),'utf8'))
   const steps=book.items.find(m=>m.id===id).steps
   assert.deepEqual(steps.map(s=>s.rawName||s.kind),['calculate','calculate_expression','timestamp_to_date','wait_duration','if'])
   assert.deepEqual(steps[1].args,{expression:'单价*3',variables})

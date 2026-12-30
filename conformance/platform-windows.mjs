@@ -54,7 +54,7 @@ async function install(from,name,files=[],taskMode=false){
       await writeFile(entry,(await readFile(entry,'utf8')).replace("ctx.register('say'",`
       ctx.register('transfer',async()=>{
         const catalog=await ctx.tools.snapshot()
-        if(!catalog.plugins||ctx.root||ctx.windowSession)throw Error('unexpected access')
+        if(!catalog.plugins||'root' in ctx||ctx.storage||ctx.windowSession)throw Error('unexpected access')
         ctx.log('info','测试服务就绪')
         return ctx.tasks.start({name:'SDK 传输',stop:async()=>{}}).id
       })

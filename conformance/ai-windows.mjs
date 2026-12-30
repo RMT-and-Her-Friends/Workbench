@@ -1,4 +1,5 @@
 // Standalone workbench, one real Windows process at a time. No external provider or user key.
+import {aiFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
@@ -152,8 +153,8 @@ async function checkStorage() {
   const json = (await readdir(home, { recursive: true, withFileTypes: true }))
     .filter(file => file.isFile() && /\.json$/i.test(file.name))
     .map(file => path.join(file.parentPath, file.name))
-  assert.ok(json.includes(path.join(home, 'ai', 'settings.json')), 'settings persisted in the isolated profile')
-  assert.ok(json.some(file => path.dirname(file) === path.join(home, 'ai', 'chats')), 'chat persisted')
+  assert.ok(json.includes(aiFile(home,'settings.json')), 'settings persisted in the isolated profile')
+  assert.ok(json.some(file => path.dirname(file) === aiFile(home,'chats')), 'chat persisted')
   for (const file of json) {
     const bytes = await readFile(file)
     assert.ok(!bytes.includes(key) && !bytes.includes(Buffer.from(key, 'utf16le')),
@@ -346,7 +347,7 @@ try {
   await done()
   // Hold the first save receipt while another rename is requested. Reject
   // the second save before dispatch and check the close-time retry.
-  const dir=path.join(home,'ai','chats')
+  const dir=aiFile(home,'chats')
   const chatFile=path.join(dir,(await readdir(dir)).find(name=>name.endsWith('.json')))
   await chat.eval(`import('./protocol.js').then(async ({request}) => {
     await request('ai.history')

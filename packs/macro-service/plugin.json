@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "rmt-macro-service",
-  "version": "1.10.0",
+  "version": "1.11.0",
   "displayName": "宏服务",
   "description": "宏库、录制、触发器和执行引擎。",
   "extensions": {
@@ -21,13 +21,14 @@
           "services.startup.v1",
           "services.registration.v1",
           "services.shapes.v2",
+          "services.storage.v1",
           "tasks.admission.v1"
         ]
       },
       "runtimeService": {
         "api": 1,
         "executable": "bin/rmt-macro-service.exe",
-        "permissions": ["data.root","window.session","tools.catalog","journal.write"],
+        "permissions": ["data.private","data.exchange","window.session","tools.catalog","journal.write"],
         "taskSource": "macro",
         "provides": {"macro":1},
         "background": true,

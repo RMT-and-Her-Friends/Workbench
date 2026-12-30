@@ -6,6 +6,7 @@ mod directory;
 pub(crate) mod frontend;
 pub(crate) mod install;
 pub(crate) mod service;
+pub(crate) mod service_storage;
 pub(crate) use activation::{Activation, AdmissionWindow, Pause};
 pub(crate) use directory::{Directory, Publication, Publisher};
 mod skill;
@@ -256,10 +257,24 @@ fn manifest(bytes: &[u8], warnings: &mut Vec<String>) -> Result<Map<String, Valu
 
 // Work with canonical roots, and never accept a directory redirected by a junction.
 fn check_path(path: &Path) -> Result<(), String> {
-    if dunce::canonicalize(path).as_deref().ok() != Some(path) {
-        return Err(UNSAFE.into());
+    let actual = dunce::canonicalize(path).map_err(|_| UNSAFE)?;
+    if actual == path {
+        return Ok(());
     }
-    Ok(())
+    // On Windows canonicalization retains the verbatim drive prefix for
+    // long local paths. Accept only that exact spelling of the same path.
+    #[cfg(windows)]
+    if path.is_absolute()
+        && matches!(path.components().next(),
+        Some(std::path::Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::Disk(_)))
+    {
+        let mut extended = std::ffi::OsString::from(r"\\?\");
+        extended.push(path);
+        if actual.as_os_str() == extended {
+            return Ok(());
+        }
+    }
+    Err(UNSAFE.into())
 }
 
 fn ensure_dir(path: &Path) -> Result<(), String> {
@@ -334,12 +349,17 @@ fn save_prefs(home: &Path, settings: &BTreeMap<String, String>) -> Result<(), St
 
 // The catalog is a snapshot. A service may be started long after discovery,
 // so bind a fresh process to the exact installation approved by the user.
+pub(crate) struct RuntimeEntry {
+    pub channels: Option<service::ChannelGrant>,
+    pub storage: Option<service_storage::Grant>,
+}
+
 pub(crate) fn validate_runtime_entry(
     root: &Path,
     name: &str,
     stamp: &str,
     home: &Path,
-) -> Result<Option<service::ChannelGrant>, String> {
+) -> Result<RuntimeEntry, String> {
     let p = Plugin::discover_named(root.to_path_buf(), false, home, Some(name))?;
     let settings = prefs(home)?;
     if p.runtime.is_none()
@@ -349,7 +369,16 @@ pub(crate) fn validate_runtime_entry(
     {
         return Err(STALE.into());
     }
-    Ok(service::ChannelGrant::restore(&p, settings.get(name)))
+    let channels = service::ChannelGrant::restore(&p, settings.get(name));
+    let permissions = &p.runtime.as_ref().ok_or(STALE)?["permissions"];
+    let allowed = |id: &str| {
+        permissions
+            .as_array()
+            .is_some_and(|items| items.iter().any(|v| v == id))
+    };
+    let storage = allowed("data.private")
+        .then(|| service_storage::Grant::new(name, home, &p.owner, allowed("data.exchange")));
+    Ok(RuntimeEntry { channels, storage })
 }
 
 impl Skill {

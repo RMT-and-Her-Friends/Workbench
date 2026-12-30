@@ -1,4 +1,5 @@
 // Real WebView2 editor, isolated library. No system input or wall-clock wait.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:net'
@@ -20,7 +21,7 @@ let app
 const ui=expr=>app.main.eval(expr)
 const wait=expr=>app.main.wait(expr)
 const field=(name,value)=>setValue(app.main,role(name),value)
-const read=async()=>JSON.parse(await readFile(library,'utf8')).items[0].triggers[0]
+const read=async()=>JSON.parse(await readFile(macroFile(home,'library.json'),'utf8')).items[0].triggers[0]
 async function click(s) {
   await wait(el(s)+'?.getClientRects().length && !'+el(s)+'.disabled && !'+el(s)+'.closest("[inert]")')
   await ui(el(s)+'.click();true')
@@ -72,7 +73,7 @@ try {
   const invalid=await read()
   assert.equal(invalid.enabled,false)
   assert.equal((await app.close()).code,0)
-  await writeFile(library,JSON.stringify({version:1,items:[{...item,triggers:[{...invalid,enabled:true}]}]}))
+  await writeFile(macroFile(home,'library.json'),JSON.stringify({version:1,items:[{...item,triggers:[{...invalid,enabled:true}]}]}))
   app=await launch({home,port})
   await click('[data-macro-id=report]')
   await wait(el(open)+'.dataset.triggerState==="error"')

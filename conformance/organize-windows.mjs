@@ -1,5 +1,5 @@
 // Exercise the real preview, IPC, plugin and save path without sending keys.
-import {fixtureData} from './plugin-data.mjs'
+import {fixtureData,macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {copyFile,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:http'
@@ -36,7 +36,7 @@ async function click(name){
 }
 const status=text=>app.main.wait('document.querySelector(".mr-review-status")?.textContent.includes('+JSON.stringify(text)+')')
 const saved=async count=>until('saved '+count+' nodes',async()=>{
-  const steps=JSON.parse(await readFile(library,'utf8')).items[0].steps
+  const steps=JSON.parse(await readFile(macroFile(home,'library.json'),'utf8')).items[0].steps
   if(steps.length===count)return steps
 })
 async function key(key){

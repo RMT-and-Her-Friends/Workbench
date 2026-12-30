@@ -125,7 +125,10 @@ impl Provider {
         }
         Ok(cmd)
     }
-    fn hello(&self, root: &Path) -> Result<Value, String> {
+    fn hello(
+        &self,
+        storage: Option<&crate::plugins::service_storage::Storage>,
+    ) -> Result<Value, String> {
         let mut hello = json!({"api":rmt_workbench::platform::RUNTIME_API,"service":self.id,"version":self.version,"ping":true,
             "providerStamp":self.activation.stamp,"permissions":self.permissions});
         if self.contract["contractId"].is_string() {
@@ -146,8 +149,12 @@ impl Provider {
                 }
             }
         }
-        if self.permissions.contains("data.root") {
-            hello["root"] = json!(root);
+        if self.permissions.contains("data.private") {
+            let storage = storage.ok_or("服务私有存储不可用。")?;
+            if self.permissions.contains("data.exchange") != storage.has_exchange() {
+                return Err("文件交换权限已变化。".into());
+            }
+            hello["storage"] = json!(storage);
         }
         if self.permissions.contains("window.session") {
             hello["window"] = json!(crate::domain::window_session()?);
@@ -1054,7 +1061,6 @@ mod tests {
 
     #[test]
     fn executable_names_do_not_grant_service_capabilities() {
-        let root = Path::new("profile");
         let exe = format!("bin/engine{}", std::env::consts::EXE_SUFFIX);
         let service = provider(
             "cache-service",
@@ -1070,7 +1076,7 @@ mod tests {
                 .all(|(key, _)| !key.to_string_lossy().starts_with("RMT_INPUT_"))
         );
         assert_eq!(
-            service.hello(root).unwrap(),
+            service.hello(None).unwrap(),
             json!({
                 "api":1,"service":"cache","version":1,"permissions":[],"ping":true,"providerStamp":"grant"
             })
@@ -1183,7 +1189,7 @@ mod tests {
             probe(&p),
             json!({"slots":["RMT_INPUT_REGION"],"region":"north"})
         );
-        assert!(!p.hello(&home).unwrap().to_string().contains("north"));
+        assert!(!p.hello(None).unwrap().to_string().contains("north"));
         doc["version"] = json!("2.0.0");
         fs::write(root.join("plugin.json"), doc.to_string()).unwrap();
         let revised = activate();
@@ -1199,19 +1205,21 @@ mod tests {
 
     #[test]
     fn script_and_executable_obtain_the_same_declared_grants() {
-        let root = Path::new("profile");
+        let storage = crate::plugins::service_storage::Storage::sample();
         for entry in [
             json!({"script":"server.mjs"}),
             json!({"executable":"bin/custom.exe"}),
         ] {
             let mut spec = json!({"provides":{"sync":1},"taskSource":"transfer","background":true,
-                "permissions":["data.root","window.session","tools.catalog"]});
+                "permissions":["data.private","window.session","tools.catalog"]});
             spec.as_object_mut()
                 .unwrap()
                 .extend(entry.as_object().unwrap().clone());
             let p = provider("alternate-provider", spec);
-            let handshake = p.hello(root).unwrap();
-            assert_eq!(handshake["root"], json!(root));
+            assert!(p.hello(None).is_err());
+            let handshake = p.hello(Some(&storage)).unwrap();
+            assert!(handshake.get("root").is_none());
+            assert_eq!(handshake["storage"], json!(storage));
             assert!(handshake["window"].is_string());
             assert_eq!(handshake["taskSource"], "transfer");
             assert_eq!(handshake["taskIdentity"], 1);

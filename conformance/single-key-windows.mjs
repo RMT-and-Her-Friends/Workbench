@@ -1,5 +1,6 @@
 // Run on an unlocked, idle desktop. A click inside the private receiver may
 // be needed to activate it. Only the temporary profile permits press_key.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {execFileSync,spawn} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
@@ -148,7 +149,7 @@ try {
   await until('foreground test receiver',()=>Date.now()-activeAt<200,5000)
   await click('trigger-save')
   await wait('!document.querySelector("#macro-triggers[open]")')
-  const [macro]=JSON.parse(await readFile(path.join(home,'macros','library.json'),'utf8')).items
+  const [macro]=JSON.parse(await readFile(macroFile(home,'library.json'),'utf8')).items
   assert.equal(macro.triggers[0].key,'Q')
   assert.equal(macro.triggers[0].enabled,true)
   assert.equal(macro.steps[0].args.key,'A')

@@ -1,6 +1,6 @@
 // The same faulty provider is reached through both packaged services.
 // Count actual rows, model requests and persisted attempts independently.
-import {fixtureData} from './plugin-data.mjs'
+import {fixtureData,macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
 import {once} from 'node:events'
@@ -12,6 +12,8 @@ import {installWriter} from './fixtures/writer-package.mjs'
 import {getTargets,launch,promptMacroTools,setValue,trustFixtureMacro,until} from './windows.mjs'
 
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-operation-evidence-'))
+const legacyLibrary=path.join(home,'macros','library.json')
+const original=JSON.stringify({version:1,items:[]})
 const rows=()=>readFile(path.join(fixtureData(home,'writer'),'rows'),'utf8')
 const model='operation-test'
 let app,page,tool,providerFailure,turns=0
@@ -82,8 +84,12 @@ async function setup(){
   const step={kind:'tool',id:'write',plugin:tool.plugin,server:tool.server,rawName:tool.rawName,definition:macroDefinition,
     args:{text:'macro',mode:'denyEffect'},failure:{retries:2,delayMs:10,ignore:true}}
   const item={kind:'macro',parent:null,id:'evidence',name:'核对一次写入',steps:[step,{kind:'return',id:'next',value:42}]}
-  await mkdir(path.join(home,'macros'),{recursive:true})
-  await writeFile(path.join(home,'macros','library.json'),JSON.stringify({version:1,items:[item]}))
+  // The first launch has already acquired its store. A late change to the
+  // old location must never replace the current library on restart.
+  await mkdir(path.dirname(legacyLibrary),{recursive:true})
+  await writeFile(legacyLibrary,original)
+  await mkdir(macroFile(home),{recursive:true})
+  await writeFile(macroFile(home,'library.json'),JSON.stringify({version:1,items:[item]}))
 }
 
 async function macro(){
@@ -170,6 +176,7 @@ async function evidence(){
   }
   await fresh()
   await close()
+  assert.equal(await readFile(legacyLibrary,'utf8'),original)
   assert.deepEqual(await readIndex(),index,'restart must not issue or revise an operation')
   if(providerFailure)throw providerFailure
   assert.equal(turns,1)

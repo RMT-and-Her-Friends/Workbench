@@ -1,4 +1,5 @@
 // Real WebView2 and native timers, isolated library. No tools or simulated input.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {copyFile,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:net'
@@ -135,7 +136,7 @@ try{
   page=editor
   console.log('PASS skipped triggers visible in the task center with owner and reason')
   await app.main.wait('timers.done.b>'+first.done.b)
-  assert.equal(JSON.parse(await readFile(library,'utf8')).items[1].triggers[0].seconds,1)
+  assert.equal(JSON.parse(await readFile(macroFile(home,'library.json'),'utf8')).items[1].triggers[0].seconds,1)
 
   await edit('a')
   const second=await app.main.eval('timers')
@@ -144,7 +145,7 @@ try{
   assert.equal(await app.main.eval('timers.started.a'),second.started.a,'A started while its own triggers were being edited')
   await close('save')
   await app.main.wait('timers.done.a>'+second.done.a+' && timers.done.b>'+ (second.done.b+2))
-  assert.equal(JSON.parse(await readFile(library,'utf8')).items[0].triggers[0].seconds,2)
+  assert.equal(JSON.parse(await readFile(macroFile(home,'library.json'),'utf8')).items[0].triggers[0].seconds,2)
 
   await click('[data-role=macro-pause]')
   await wait(el('[data-macro-id=b]')+'.dataset.triggerState==="paused"')

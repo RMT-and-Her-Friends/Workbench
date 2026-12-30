@@ -1,6 +1,6 @@
 // Real WebView and worker processes. Only arithmetic and a disposable, file-gated
 // MCP fixture run here. No model, simulated input or user plugins are needed.
-import {fixtureData} from './plugin-data.mjs'
+import {fixtureData,macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
 import {existsSync} from 'node:fs'
@@ -163,7 +163,7 @@ async function pair(mode){
 async function timers(){
   await app.close()
   app=undefined
-  const library=path.join(home,'macros','library.json')
+  const library=macroFile(home,'library.json')
   const reviewed=JSON.parse(await readFile(library,'utf8'))
   const scheduled=reviewed.items.map(item=>({...item,triggers:[
     {kind:'interval',id:'timer'+item.id,seconds:1,enabled:true}

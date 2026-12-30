@@ -1,5 +1,6 @@
 // Real Windows hotkeys, MCP calculation and image matching in a temporary profile.
 // No model or user files. Run with the desktop unlocked and modifier keys released.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {execFileSync,spawn} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
@@ -121,7 +122,7 @@ async function hotkeys(){
   await shot('hotkey')
   await save()
   await state('keys','ready')
-  const [saved]=JSON.parse(await readFile(library,'utf8')).items[0].triggers
+  const [saved]=JSON.parse(await readFile(macroFile(home,'library.json'),'utf8')).items[0].triggers
   assert.ok(saved.enabled && saved.kind==='hotkey' && saved.key==='Ctrl+Alt+F8')
   assert.equal((await app.close())?.code,0)
   app=undefined
@@ -203,7 +204,7 @@ async function backgroundInput(){
     assert.ok(await ui('!!'+el(role('trigger-policy')+'[data-tool="list_windows"]')))
     await click('trigger-cancel')
     await wait('!document.querySelector("#macro-triggers")')
-    assert.ok(!JSON.parse(await readFile(library,'utf8')).items.find(i=>i.id==='image').triggers)
+    assert.ok(!JSON.parse(await readFile(macroFile(home,'library.json'),'utf8')).items.find(i=>i.id==='image').triggers)
     console.log('PASS window picker, nested approval and discarding unsaved monitoring draft')
   } finally {
     if(receiver.exitCode===null){

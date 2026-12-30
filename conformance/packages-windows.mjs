@@ -1,4 +1,5 @@
 // A real, disposable WebView library. This test never starts an imported macro.
+import {macroFile,macroExchange} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {createServer} from 'node:net'
 import {mkdir,mkdtemp,readFile,readdir,rm,writeFile} from 'node:fs/promises'
@@ -31,7 +32,7 @@ const original={version:1,items:[
 ]}
 const role=name=>'[data-role="'+name+'"]'
 const el=selector=>'document.querySelector('+JSON.stringify(selector)+')'
-const disk=async()=>JSON.parse(await readFile(library,'utf8'))
+const disk=async()=>JSON.parse(await readFile(macroFile(home,'library.json'),'utf8'))
 let app
 const ui=expr=>app.main.eval(expr)
 const wait=expr=>app.main.wait(expr)
@@ -59,7 +60,7 @@ async function exportSelection(id,include){
   await wait(el('.ma-preview input[readonly]')+'?.value || '+el('.ma-preview>.ma-warning')+'?.textContent')
   const file=await ui(el('.ma-preview input[readonly]')+'?.value')
   assert.ok(file,await ui(el('#macro-pop')+'.textContent'))
-  assert.equal(path.dirname(file),path.join(home,'exports'))
+  assert.equal(path.dirname(file),macroExchange(home,'exports'))
   await click(role('action-done'))
   return JSON.parse(await readFile(file,'utf8'))
 }
@@ -93,7 +94,7 @@ try{
   await wait(el('.ma-preview>.ma-warning')+'?.textContent.includes("校验")')
   await click(role('action-cancel'))
   assert.deepEqual(await disk(),original)
-  assert.ok(!(await readdir(path.dirname(library))).includes('resources'))
+  assert.ok(!(await readdir(macroExchange(home))).includes('resources'))
   console.log('PASS preview cancellation and corrupt images leave both library and resources unchanged')
   await choose(folder)
   await click(role('action-confirm'))
@@ -105,7 +106,7 @@ try{
   const extra=saved.items.slice(4)
   const main=extra.find(i=>i.name==='订单'),sub=extra.find(i=>i.name==='核对')
   if(app.denyNextReview)assert.deepEqual(app.reviews.map(r=>r.kind),['import'])
-  const {rows:trust}=JSON.parse(await readFile(path.join(home,'macros','access.json'),'utf8'))
+  const {rows:trust}=JSON.parse(await readFile(macroFile(home,'access.json'),'utf8'))
   for(const macro of [main,sub]){
     assert.equal(trust[macro.id].trusted,true)
     assert.equal(trust[macro.id].source,'导入')
@@ -119,9 +120,9 @@ try{
   const installed=main.steps[1].locators[0].args.template_path
   assert.equal(sub.steps[0].args.path,installed)
   assert.equal(sub.steps[0].args.template_path,installed)
-  assert.equal(path.dirname(path.dirname(installed)),path.join(home,'macros','resources'))
+  assert.equal(path.dirname(path.dirname(installed)),macroExchange(home,'resources'))
   assert.equal((await readFile(installed)).toString('base64'),folder.resources[0].png)
-  assert.ok((await readdir(path.join(home,'macros','versions'))).some(f=>f.includes('-bulk-')))
+  assert.ok((await readdir(macroFile(home,'versions'))).some(f=>f.includes('-bulk-')))
   await app.close()
   app=await launch({home,port})
   await wait('!'+el(role('macro-export-all'))+'.disabled')

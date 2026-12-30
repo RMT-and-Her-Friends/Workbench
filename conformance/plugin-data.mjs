@@ -10,3 +10,16 @@ export function fixtureData(home,name,kind='tools'){
   assert.equal(owners.length,1,'expected one data owner for fixture '+name)
   return path.join(bucket,owners[0].name,kind)
 }
+
+// Read the service's actual publication. Do not silently fall back to an
+// upgrade fixture's original files if a service never acquired its store.
+export function macroFile(home,...parts){
+  return path.join(fixtureData(home,'rmt-macro-service','service'),'data','macros',...parts)
+}
+export function aiFile(home,...parts){
+  return path.join(fixtureData(home,'rmt-ai-service','service'),'data','ai',...parts)
+}
+export function macroExchange(home,...parts){
+  const owner=path.basename(path.dirname(fixtureData(home,'rmt-macro-service','service')))
+  return path.join(home,'plugin-files','v1-rmt-macro-service',owner,...parts)
+}

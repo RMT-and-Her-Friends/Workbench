@@ -40,7 +40,7 @@ fn main() -> Result<(), String> {
         &[],
     )?;
     let client = context.task_client();
-    let root = context.root.ok_or("未提供数据目录")?;
+    let storage = context.storage.ok_or("未提供服务存储")?;
     let (tx, rx) = mpsc::sync_channel(rmt_protocol::HOST_QUEUE);
     let mut inbox = inbox::Inbox::default();
     native::listen_cancellable(move |v, cancelled| {
@@ -57,6 +57,12 @@ fn main() -> Result<(), String> {
             reply(&Proxy, "runtime", id, result)
         }
     });
-    ai::serve(root, Arc::new(mcp::Registry), Proxy, rx, client);
+    ai::serve(
+        ai_store::Store::bound(&storage.directory, &storage.id),
+        Arc::new(mcp::Registry),
+        Proxy,
+        rx,
+        client,
+    );
     Ok(())
 }

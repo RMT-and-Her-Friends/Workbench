@@ -1,4 +1,5 @@
 // Disposable WebView, real native workers and MCP. No system input, model or network tools.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {mkdtemp,writeFile,readFile,rm} from 'node:fs/promises'
 import {createServer} from 'node:net'
@@ -7,7 +8,7 @@ import os from 'node:os'
 import {policySource,launch,setValue,sleep} from './windows.mjs'
 
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-macro-access-'))
-const sample=path.join(home,'fixture.txt'),library=path.join(home,'macros','library.json')
+const sample=path.join(home,'fixture.txt')
 let app,page
 const ui=s=>page.eval(s),wait=s=>page.wait(s)
 const role=r=>'[data-role="'+r+'"]'
@@ -70,7 +71,7 @@ try{
   assert.equal(await ui('trace.reviews||trace.steps.some(e=>e.ticket)||!!trace.done[0].error'),false)
   assert.equal(await ui('trace.steps.filter(e=>e.step.name==="read_file"&&e.step.state==="success").length'),2)
   console.log('PASS debugger executes same file reads without approval')
-  const id=JSON.parse(await readFile(library,'utf8')).items[0].id
+  const id=JSON.parse(await readFile(macroFile(home,'library.json'),'utf8')).items[0].id
   await boot()
   await select(id)
   await run()
@@ -127,7 +128,7 @@ try{
   await click('trigger-add-interval')
   await setValue(page,role('trigger-seconds'),'2')
   await click('trigger-cancel')
-  assert.equal(JSON.parse(await readFile(library,'utf8')).items.find(m=>m.id==='parent').triggers,undefined)
+  assert.equal(JSON.parse(await readFile(macroFile(home,'library.json'),'utf8')).items.find(m=>m.id==='parent').triggers,undefined)
   await click('macro-triggers')
   await click('trigger-add-interval')
   await setValue(page,role('trigger-seconds'),'2')

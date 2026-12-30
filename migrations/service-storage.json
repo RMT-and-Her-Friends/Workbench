@@ -1,0 +1,4 @@
+{
+  "rmt-ai-service": ["ai"],
+  "rmt-macro-service": ["macros", "macro-tool-contracts.json"]
+}

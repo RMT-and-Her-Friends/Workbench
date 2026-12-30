@@ -1,5 +1,6 @@
 // Optional cross-release check. Use the archived 0.8.0 binary to create
 // real data and, after migration, open a separate recovery profile.
+import {aiFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
@@ -83,12 +84,12 @@ try {
     await click('include')
     await received('版本答复2')
     assert.deepEqual(turns(server.requests[1]),[['user','旧版创建的问题'],['assistant','版本答复1'],['user','新版继续提问']])
-    const chatCopy=path.join(home,'ai','chat-upgrade',name)
+    const chatCopy=aiFile(home,'chat-upgrade',name)
     const permissionsCopy=path.join(home,'plugins.permissions.pre-v3.json')
     assert.deepEqual(await readFile(chatCopy),before)
     assert.deepEqual(await readFile(permissionsCopy),grants)
-    await until('published answer',async()=>JSON.parse(await readFile(path.join(dir,name))).messages.at(-1).status==='done')
-    const after=await readFile(path.join(dir,name))
+    await until('published answer',async()=>JSON.parse(await readFile(aiFile(home,'chats',name))).messages.at(-1).status==='done')
+    const after=await readFile(aiFile(home,'chats',name))
     const checks=await ui("import('./protocol.js').then(({request})=>request('updates.status'))")
     assert.equal(checks.ui.api,3)
     console.log('PASS '+checks.ui.activeVersion+' reviewed the old profile and retained byte-identical originals')
@@ -105,7 +106,8 @@ try {
         (await request('tools.catalog')).tools.find(t=>t.plugin==='rmt-files'&&t.rawName==='read_file').policy)`)
       assert.equal(policy,'approve')
     })
-    assert.deepEqual(await readFile(path.join(dir,name)),after)
+    assert.deepEqual(await readFile(aiFile(home,'chats',name)),after)
+    assert.deepEqual(await readFile(path.join(dir,name)),before)
     assert.equal(server.requests.length,2)
     console.log('PASS separate 0.8.0 recovery profile reads both originals without touching the upgraded history')
 

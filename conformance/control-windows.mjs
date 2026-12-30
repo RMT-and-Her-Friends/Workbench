@@ -1,4 +1,5 @@
 // Real editor and workers in an isolated profile. Only loop controllers and variables.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
@@ -7,7 +8,6 @@ import {getTargets,launch,root,setValue} from './windows.mjs'
 
 const port=9381
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-control-'))
-const library=path.join(home,'macros','library.json')
 const role=name=>'[data-role="'+name+'"]'
 const el=selector=>'document.querySelector('+JSON.stringify(selector)+')'
 const status=el(role('macro-status'))
@@ -41,7 +41,7 @@ async function prepare(){
   await wait(el(role('macro-save'))+'.textContent.includes("已保存")')
   await app.close()
   app=undefined
-  const book=JSON.parse(await readFile(library,'utf8'))
+  const book=JSON.parse(await readFile(macroFile(home,'library.json'),'utf8'))
   const macro=book.items.find(item=>item.id===id)
   const [outer,done]=macro.steps
   assert.ok(outer.definition)
@@ -57,7 +57,7 @@ async function prepare(){
   ]}}
   outer.branches.body=[inner,add('credit',10),when('enough','宏.计数',24,{...done,breakpoint:true})]
   macro.steps=[outer,add('badRoot',1000)]
-  await writeFile(library,JSON.stringify(book))
+  await writeFile(macroFile(home,'library.json'),JSON.stringify(book))
   app=await launch({home,port})
   await click('[data-macro-id="'+id+'"]')
   await ui(`import('./protocol.js').then(({runtimeEvents})=>{

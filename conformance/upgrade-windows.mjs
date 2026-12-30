@@ -1,3 +1,4 @@
+import {aiFile,macroFile} from './plugin-data.mjs'
 import {trustFixtureMacro} from './windows.mjs'
 // Upgrade a single legacy profile through the shipped UI and host. Only the
 // tool identities come from a separate, disposable instance of this build.
@@ -32,11 +33,11 @@ await isolated(async ({ start, ui }) => {
 await isolated(async ({ home, service, start, close, ui, wait, click, send, received }) => {
   const server = await service(n => reply('本机答复' + n))
   const id = randomUUID()
-  const chat = path.join(home, 'ai/chats', id + '.json')
-  const chatBackup = path.join(home, 'ai/chat-upgrade', id + '.json')
+  const legacyChat = path.join(home, 'ai/chats', id + '.json')
+  let chat,chatBackup,library
   const policy = path.join(home, 'plugins.permissions.json')
   const policyBackup = path.join(home, 'plugins.permissions.pre-v3.json')
-  const library = path.join(home, 'macros/library.json')
+  const legacyLibrary = path.join(home, 'macros/library.json')
   const sample = path.join(home, 'sample.txt')
   const draft = '升级前未发送的追问'
   const messages = [
@@ -52,12 +53,12 @@ await isolated(async ({ home, service, start, close, ui, wait, click, send, rece
     { kind: 'macro', id: 'local', name: '旧版查阅', steps: [step] },
     { kind: 'macro', id: 'target', name: '旧参数', action, steps: [{kind:'return',id:'r',value:{$var:'参数.数量'}}] },
   ] })
-  await mkdir(path.dirname(chat), { recursive: true })
-  await mkdir(path.dirname(library))
+  await mkdir(path.dirname(legacyChat), { recursive: true })
+  await mkdir(path.dirname(legacyLibrary))
   await writeFile(path.join(home, 'ai/settings.json'), raw({ base: server.url, model, protectedKey: '' }))
   await writeFile(sample, '仅供本机宏读取')
-  await writeFile(library, oldLibrary)
-  await writeFile(chat, oldChat)
+  await writeFile(legacyLibrary, oldLibrary)
+  await writeFile(legacyChat, oldChat)
   await writeFile(policy, oldPolicy)
 
   async function checkPolicy(upgraded) {
@@ -83,6 +84,9 @@ await isolated(async ({ home, service, start, close, ui, wait, click, send, rece
   }
   async function openLegacy() {
     await start()
+    chat=aiFile(home,'chats',id+'.json')
+    chatBackup=aiFile(home,'chat-upgrade',id+'.json')
+    library=macroFile(home,'library.json')
     await wait(element(migration) + '?.innerText.includes("read_file")')
     assert.equal(await ui('!!' + element(migration + ' input:checked')), false)
     await unchanged()
@@ -149,7 +153,7 @@ await isolated(async ({ home, service, start, close, ui, wait, click, send, rece
   const saved = upgraded.items.find(item => item.id === 'target').action
   assert.ok(saved.inputs[0].id && saved.presets[0].id)
   assert.deepEqual(saved.presets[0].args, {数量:5})
-  const versions = path.join(home,'macros/versions')
+  const versions = macroFile(home,'versions')
   const originals = await Promise.all((await readdir(versions)).filter(n=>n.endsWith('.json')).map(n=>text(path.join(versions,n))))
   assert.ok(originals.includes(oldLibrary))
   console.log('PASS restart retries legacy permissions and unbound chat with explicit consent, then upgrades the v1 macro')
@@ -198,5 +202,7 @@ await isolated(async ({ home, service, start, close, ui, wait, click, send, rece
   await received('本机答复2')
   assert.deepEqual(await Promise.all(files.map(text)),next)
   assert.equal(server.requests.length,2)
+  assert.equal(await text(legacyLibrary),oldLibrary)
+  assert.equal(await text(legacyChat),oldChat)
   console.log('PASS offline rollback to original data and return to the upgraded snapshot without replay')
 })

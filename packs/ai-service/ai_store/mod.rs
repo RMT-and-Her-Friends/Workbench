@@ -40,7 +40,8 @@ const BAD_KEY: &str =
     "无法解密已保存的 API 密钥。请核对服务地址，重新输入密钥或明确清除密钥后保存。";
 const BAD_CHAT: &str = "会话文件损坏或格式不受支持，原文件已保留。";
 
-pub struct Store(PathBuf);
+#[derive(Clone)]
+pub struct Store(PathBuf, String);
 
 pub enum SettingsUpdate {
     Unchanged(Value),
@@ -109,8 +110,13 @@ fn defaults(get: impl Fn(&str) -> Option<String>) -> (String, String, String) {
 }
 
 impl Store {
+    #[cfg(test)]
     pub fn new(root: &Path) -> Self {
-        Self(root.join("ai"))
+        Self::bound(root, &"a".repeat(64))
+    }
+
+    pub(crate) fn bound(root: &Path, storage_id: &str) -> Self {
+        Self(root.join("ai"), storage_id.to_owned())
     }
 
     fn chats(&self) -> Result<PathBuf, String> {
@@ -495,6 +501,15 @@ mod tests {
         isolated(|store| {
             let key = "credential-only-in-memory";
             let a = store.recipient(LOCAL, key).unwrap();
+            // Copied records retain their original audience. A new storage
+            // instance must obtain consent before continuing that history.
+            let other = Store::bound(store.0.parent().unwrap(), &"b".repeat(64));
+            for credential in [key, ""] {
+                assert_ne!(
+                    store.recipient(LOCAL, credential).unwrap(),
+                    other.recipient(LOCAL, credential).unwrap()
+                );
+            }
             assert_eq!(store.recipient(&format!(" {LOCAL}/ "), key).unwrap(), a);
             assert_ne!(store.recipient(LOCAL, "other").unwrap(), a);
             assert_ne!(store.recipient(LOCAL, "").unwrap(), a);
@@ -545,7 +560,7 @@ mod tests {
             assert_eq!(fs::read(&file).unwrap(), original);
             // Simulate a stop between the two atomic publications.
             fs::write(&copy, &original).unwrap();
-            let reopened = Store(store.0.clone());
+            let reopened = store.clone();
             let next = reopened.save(&chat(A, 2), Some(&rev), None).unwrap();
             reopened.save(&chat(A, 3), Some(&next), None).unwrap();
             assert_eq!(fs::read(&copy).unwrap(), original);

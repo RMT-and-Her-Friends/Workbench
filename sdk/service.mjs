@@ -3,7 +3,26 @@
 // and broker replies share one reader, even while a method awaits the host.
 import {randomUUID,randomBytes,createHash} from 'node:crypto'
 import {readFileSync} from 'node:fs'
+import {isAbsolute} from 'node:path'
 import {createInterface} from 'node:readline'
+
+function privateStorage(hello,permissions){
+  const invalid=()=>{throw Error('服务存储授权或目录无效')}
+  if(permissions.has('data.root')||Object.hasOwn(hello,'root'))invalid()
+  const storage=hello.storage
+  if(!permissions.has('data.private')){
+    if(storage!==undefined||permissions.has('data.exchange'))invalid()
+    return
+  }
+  const valid=value=>typeof value==='string'&&!value.includes('\0')&&isAbsolute(value)
+  if(storage?.version!==1||typeof storage.id!=='string'||!/^[a-f0-9]{64}$/.test(storage.id)||!valid(storage.directory))invalid()
+  const result={version:1,id:storage.id,directory:storage.directory}
+  if(permissions.has('data.exchange')){
+    if(!valid(storage.exchange)||storage.exchange===storage.directory)invalid()
+    result.exchange=storage.exchange
+  }else if(storage.exchange!==undefined)invalid()
+  return Object.freeze(result)
+}
 
 const identifier=value=>typeof value==='string'&&/^[a-zA-Z0-9_-]{1,64}$/.test(value)
 const text=(value,limit)=>Array.from(String(value)).slice(0,limit).join('')
@@ -385,7 +404,7 @@ function endpoint(name,version,activate,write,channel){
     tasks=taskProvider(hello,send,lifetime.signal,()=>!!reservation)
     const permissions=new Set(hello.permissions)
     const dispose=await activate({
-      id:name,version,failure,signal:lifetime.signal,root:hello.root,windowSession:hello.window,
+      id:name,version,failure,signal:lifetime.signal,storage:privateStorage(hello,permissions),windowSession:hello.window,
       providerStamp:hello.providerStamp,
       taskSource:hello.taskSource,permissions:Object.freeze([...permissions]),
       onDispose(fn){

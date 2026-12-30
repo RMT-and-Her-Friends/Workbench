@@ -1,3 +1,4 @@
+import {macroFile} from './plugin-data.mjs'
 import {policySource,trustFixtureMacro} from './windows.mjs'
 // Isolated WebView and workers. Shared waits keep identical instances alive
 // until explicitly cancelled, independent of UI and process startup speed.
@@ -106,7 +107,7 @@ async function prepare(){
   assert.equal((await app.close())?.code,0)
   app=undefined
   assert.deepEqual(await readdir(runtime),[],'normal shutdown left plugin instance directories')
-  const book=JSON.parse(await readFile(library,'utf8'))
+  const book=JSON.parse(await readFile(macroFile(home,'library.json'),'utf8'))
   const steps=book.items.find(m=>m.id==='edit').steps
   const [,call,join,query,stop]=steps
   assert.deepEqual([call.macroId,call.mode,call.detached,call.saveAs],['calc','async',true,'计算任务'])
@@ -115,7 +116,7 @@ async function prepare(){
   ])
   assert.equal(join.timeoutMs,12000)
   steps.push(done([ref('小计'),ref('详情'),ref('已请求')]))
-  await writeFile(library,JSON.stringify(book))
+  await writeFile(macroFile(home,'library.json'),JSON.stringify(book))
   app=await launch({home,port})
   await select('edit')
   for(const action of ['call','task-wait','task-query','task-stop']){

@@ -1,3 +1,4 @@
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {mkdir,mkdtemp,readFile,readdir,rm,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:net'
@@ -37,7 +38,7 @@ async function select(id){
 }
 async function saved(){
   await wait(el(role('macro-save'))+'.textContent.includes("已保存")')
-  return JSON.parse(await readFile(library,'utf8')).items
+  return JSON.parse(await readFile(macroFile(home,'library.json'),'utf8')).items
 }
 const steps=async(id='source')=>(await saved()).find(m=>m.id===id).steps
 async function send(method,params){
@@ -202,14 +203,14 @@ async function recovery(){
 
   await app.close()
   app=undefined
-  await writeFile(library,'broken test library')
+  await writeFile(macroFile(home,'library.json'),'broken test library')
   app=await launch({home,port})
   await openDeletion()
   await click(role('macro-recover-all'))
   await click(role('macro-restore-ok'))
   await wait(el(row('source'))+'?.getClientRects().length')
   assert.deepEqual(await saved(),before)
-  const dir=path.dirname(library)
+  const dir=path.dirname(macroFile(home,'library.json'))
   const damaged=(await readdir(dir)).find(name=>name.startsWith('library-damaged-'))
   assert.equal(await readFile(path.join(dir,damaged),'utf8'),'broken test library')
   console.log('PASS damaged library recovery retains original file')

@@ -14,7 +14,7 @@ fn main() -> Result<(), String> {
         &["say", "admitted", "inspectTask", "take", "redeem"],
         &["drain"],
     )?;
-    if ctx.root.is_some() || ctx.window.is_some() || !ctx.permissions.is_empty() {
+    if ctx.storage.is_some() || ctx.window.is_some() || !ctx.permissions.is_empty() {
         return Err("任务样本无需额外权限。".into());
     }
     let (tx, rx) = mpsc::sync_channel(8);

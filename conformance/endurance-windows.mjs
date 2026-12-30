@@ -1,4 +1,5 @@
 // No simulated input. Run inside the dedicated Windows Sandbox, never on a user profile.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
 import {mkdir,mkdtemp,readFile,writeFile,rm} from 'node:fs/promises'
@@ -75,9 +76,9 @@ try {
     'Get-CimInstance Win32_Process -Filter "ParentProcessId='+pid+'" | Where-Object Name -like "rmt-*" | ForEach-Object Name'],
     {encoding:'utf8',windowsHide:true}).trim()
   console.log('residual direct children',names||'none')
-  assert.equal(await readFile(file,'utf8'),original)
+  assert.equal(await readFile(macroFile(home,'library.json'),'utf8'),original)
   await start()
-  assert.equal(await readFile(file,'utf8'),original)
+  assert.equal(await readFile(macroFile(home,'library.json'),'utf8'),original)
   assert.equal(await ui('document.querySelectorAll("[data-macro-id=waiter][data-run-state]").length'),0)
   assert.equal(names,'')
   console.log('PASS host killed during wait, no remaining direct RMT children, library intact and timers restarted')

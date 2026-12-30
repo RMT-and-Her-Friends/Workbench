@@ -1,5 +1,5 @@
 // Explicitly opt in to this real-input fixture. Only its WPF receiver gets input.
-import {fixtureData} from './plugin-data.mjs'
+import {fixtureData,macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {execFileSync,spawn} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
@@ -137,7 +137,7 @@ async function run(){
         (baseline.includes('F8 A')?'录制前的 F8 已送达。':'录制开始前 F8 也未送达，无法验证录制器。'))
       await click('record-insert')
       await until('both keys saved once',async()=>{
-        const steps=JSON.parse(await readFile(library)).items[0].steps
+        const steps=JSON.parse(await readFile(macroFile(home,'library.json'))).items[0].steps
         return steps.filter(s=>s.rawName==='press_key').map(s=>s.args.key).join(',')==='F7,F8'
       })
       console.log('PASS real foreground F7 and F8 delivered, recorded and saved exactly once')
@@ -161,7 +161,7 @@ async function run(){
     assert.equal(await ui(el('record-selected')+'.checked'),true)
     await click('record-insert')
     await until('saved plugin action after cancelling discard',async()=>{
-      const steps=JSON.parse(await readFile(library)).items[0].steps
+      const steps=JSON.parse(await readFile(macroFile(home,'library.json'))).items[0].steps
       return steps.length===1&&steps[0].rawName==='apply'&&steps[0].args.id==='new'
     })
     console.log('PASS live plugin event survived Escape with its selection and was inserted exactly once')
@@ -191,13 +191,13 @@ async function run(){
   assert.ok(rows[0].frame,'missing keyframe')
   assert.ok(rows.every(r=>r.checked))
   assert.equal(await ui(el('record-variant')+'.options[2].text'),'按坐标点击')
-  assert.equal(JSON.parse(await readFile(library)).items[0].steps.length,0,'preview must not change the library')
+  assert.equal(JSON.parse(await readFile(macroFile(home,'library.json'))).items[0].steps.length,0,'preview must not change the library')
   console.log('PASS scoped click → UIA, pause, plain text excluded, shortcuts, drag, wheel and local thumbnail')
   await setValue(app.main,role('record-timing'),'fixed','change')
   await setValue(app.main,role('record-fixed'),'200')
   await click('record-insert')
   const steps=await until('saved recorded steps',async()=>{
-    const steps=JSON.parse(await readFile(library)).items[0].steps
+    const steps=JSON.parse(await readFile(macroFile(home,'library.json'))).items[0].steps
     return steps.length&&steps
   })
   assert.deepEqual(steps.map(s=>s.rawName),['invoke_control','wait','press_key','wait','key_chord','wait','drag_mouse','wait','scroll_mouse'])
@@ -214,7 +214,7 @@ async function run(){
   await waitCount(1)
   await click('record-discard')
   await app.main.wait('!document.querySelector("#macro-record")')
-  assert.deepEqual(JSON.parse(await readFile(library)).items[0].steps,steps)
+  assert.deepEqual(JSON.parse(await readFile(macroFile(home,'library.json'))).items[0].steps,steps)
   console.log('PASS discarded second recording leaves the saved macro unchanged')
   await ui('document.querySelector("[data-macro-id=replay]").click();true')
   await start()
@@ -227,7 +227,7 @@ async function run(){
   assert.match(await ui('document.querySelector(".mr-proposal")?.textContent'),/改用控件调用/)
   await click('organize-accept')
   await click('record-insert')
-  await until('saved control step',async()=>JSON.parse(await readFile(library)).items[1].steps[0]?.rawName==='invoke_control')
+  await until('saved control step',async()=>JSON.parse(await readFile(macroFile(home,'library.json'))).items[1].steps[0]?.rawName==='invoke_control')
   const clicks=()=>signals.filter(s=>s==='CLICK').length
   const before=clicks()
   await click('macro-run')
@@ -281,7 +281,7 @@ async function run(){
   await setValue(app.main,role('record-timing'),'ignore','change')
   await click('record-insert')
   const selected=await until('saved text and ordinary key',async()=>{
-    const steps=JSON.parse(await readFile(library)).items[1].steps
+    const steps=JSON.parse(await readFile(macroFile(home,'library.json'))).items[1].steps
     return steps.length===3&&steps
   })
   assert.equal(selected[1].rawName,'press_key')
@@ -315,7 +315,7 @@ async function run(){
   await setValue(app.main,role('record-timing'),'ignore','change')
   await click('record-insert')
   const followed=await until('saved cross-window recording',async()=>{
-    const steps=JSON.parse(await readFile(library)).items[2].steps
+    const steps=JSON.parse(await readFile(macroFile(home,'library.json'))).items[2].steps
     return steps.length&&steps
   })
   assert.deepEqual(followed.map(s=>s.rawName),Array(3).fill(['focus_window','press_key']).flat())

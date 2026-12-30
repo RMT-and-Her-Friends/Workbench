@@ -1,5 +1,6 @@
 // Real, isolated Windows update from the bootstrap ZIP to a newer test build.
 // No production keys, public repositories, user profile data or input devices.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
 import {generateKeyPairSync,sign,createHash} from 'node:crypto'
@@ -210,6 +211,7 @@ try{
     await ui("document.querySelector('.workspace-tabs button').click();true")
   }else await wait('!!'+q('[data-macro-id=hold]'))
   assert.equal(hash(readFileSync(library)),digest)
+  assert.equal(hash(readFileSync(macroFile(home,'library.json'))),digest)
   const active=(await rpc('tools.catalog')).plugins.filter(p=>p.enabled)
   for(const name of ['rmt-chat','rmt-macro','rmt-island','rmt-task-center','rmt-ai-service','rmt-macro-service']){
     const plugin=active.find(p=>p.name===name)

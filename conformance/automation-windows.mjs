@@ -1,6 +1,7 @@
 // Exercise the real WebView, native tools and a disposable test window.
 // The loopback provider only requests the enumerated random fixture. No model
 // service, external site or user application receives any input.
+import {aiFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {spawn,execFileSync} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
@@ -324,7 +325,7 @@ try {
   else await testDesktop()
   assert.equal((await app.close()).code,0)
   app=undefined
-  const dir=path.join(home,'ai','chats')
+  const dir=aiFile(home,'chats')
   const chats=await readdir(dir)
   assert.equal(chats.length,1)
   const saved=await readFile(path.join(dir,chats[0]),'utf8')

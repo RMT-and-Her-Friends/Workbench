@@ -11,8 +11,9 @@ const BAD_IDENTITY: &str = "无法确认模型连接身份，请检查 Windows �
 impl Store {
     pub fn recipient(&self, base: &str, key: &str) -> Result<String, String> {
         let base = validate_base(base)?;
+        let audience = format!("recipient/v2\0{}\0{base}", self.1);
         if key.is_empty() {
-            return Ok(BASE64_URL_SAFE_NO_PAD.encode(Sha256::digest(base.as_bytes())));
+            return Ok(BASE64_URL_SAFE_NO_PAD.encode(Sha256::digest(audience.as_bytes())));
         }
         if !valid_key(key) {
             return Err("API 密钥格式无效。".into());
@@ -20,7 +21,7 @@ impl Store {
         let secret = self.recipient_secret()?;
         let signer = hmac::Key::new(hmac::HMAC_SHA256, &secret);
         let mut context = hmac::Context::with_key(&signer);
-        context.update(base.as_bytes());
+        context.update(audience.as_bytes());
         context.update(&[0]);
         context.update(key.as_bytes());
         Ok(BASE64_URL_SAFE_NO_PAD.encode(context.sign().as_ref()))

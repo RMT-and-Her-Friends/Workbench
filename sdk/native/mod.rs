@@ -120,6 +120,16 @@ fn read(input: &mut impl BufRead) -> Option<Value> {
     }
     serde_json::from_slice(&buf).ok()
 }
+/// Opaque service paths. The public exchange, if requested, is separate
+/// from private records. Neither location conveys authority to run work.
+#[derive(serde::Deserialize, Clone)]
+pub struct ServiceStorage {
+    pub version: u32,
+    pub id: String,
+    pub directory: std::path::PathBuf,
+    pub exchange: Option<std::path::PathBuf>,
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceContext {
@@ -137,7 +147,7 @@ pub struct ServiceContext {
     pub task_indicator: Option<u64>,
     pub task_continuation: Option<u64>,
     pub task_handover: Option<u64>,
-    pub root: Option<std::path::PathBuf>,
+    pub storage: Option<ServiceStorage>,
     pub window: Option<String>,
 }
 
@@ -159,10 +169,37 @@ macro_rules! service_methods {
     };
 }
 
+fn validate_storage(ctx: &ServiceContext) -> Result<(), String> {
+    let permission = |id: &str| ctx.permissions.iter().any(|item| item == id);
+    let valid = match &ctx.storage {
+        Some(store) => {
+            permission("data.private")
+                && store.version == 1
+                && store.id.len() == 64
+                && store
+                    .id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+                && store.directory.is_absolute()
+                && permission("data.exchange") == store.exchange.is_some()
+                && store
+                    .exchange
+                    .as_ref()
+                    .is_none_or(|p| p.is_absolute() && p != &store.directory)
+        }
+        None => !permission("data.private") && !permission("data.exchange"),
+    };
+    if valid && !permission("data.root") {
+        Ok(())
+    } else {
+        Err("服务存储授权或目录无效。".into())
+    }
+}
+
 fn handshake(
     name: &str,
     version: u64,
-    needs_root: bool,
+    storage_permissions: &[&str],
     registration: Option<Value>,
 ) -> Result<ServiceContext, String> {
     if std::env::args().nth(1).as_deref() != Some("--serve") {
@@ -171,14 +208,21 @@ fn handshake(
     let Some(msg) = read(&mut io::stdin().lock()) else {
         return Err("握手失败".into());
     };
+    if msg.get("root").is_some() {
+        return Err("不再支持共享数据根目录。".into());
+    }
     let ping = msg["ping"] == true;
     let requested = msg["registration"] == 1;
     let ctx: ServiceContext = serde_json::from_value(msg).map_err(|_| "服务握手无效")?;
     if ctx.api != 1 || ctx.service != name || ctx.version != version {
         return Err("服务版本不匹配".into());
     }
-    if needs_root && ctx.root.is_none() {
-        return Err("服务需要声明 data.root".into());
+    validate_storage(&ctx)?;
+    if storage_permissions
+        .iter()
+        .any(|permission| !ctx.permissions.iter().any(|p| p == permission))
+    {
+        return Err("缺少服务声明的存储权限。".into());
     }
     let _ = domain::SESSION.set(ctx.window.clone());
     let mut ready = json!({"op":"ready","api":1,"service":name});
@@ -195,16 +239,9 @@ fn handshake(
     Ok(ctx)
 }
 
-/// Services without data.root or window.session can still serve requests.
+/// Services without private storage or a window session can still serve requests.
 pub fn connect_service(name: &str, version: u64) -> Result<ServiceContext, String> {
-    handshake(name, version, false, None)
-}
-
-/// Convenience entry for v1 services which require persistent workbench data.
-pub fn connect(name: &str) -> Result<std::path::PathBuf, String> {
-    handshake(name, 1, true, None)?
-        .root
-        .ok_or("未提供数据目录".into())
+    handshake(name, version, &[], None)
 }
 
 /// Read the provider's compiled contract, independently of the installed
@@ -222,7 +259,14 @@ pub fn connect_registered(
         return Err("内置服务版本不符。".into());
     }
     let registration = rmt_service_contract::registration(&spec["contract"], methods, hooks)?;
-    handshake(name, version, false, Some(registration))
+    let storage: Vec<_> = spec["permissions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|p| matches!(*p, "data.private" | "data.exchange"))
+        .collect();
+    handshake(name, version, &storage, Some(registration))
 }
 
 pub fn listen(dispatch: impl FnMut(Value) + Send + 'static) {

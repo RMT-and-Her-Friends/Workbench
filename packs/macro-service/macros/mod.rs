@@ -435,10 +435,15 @@ impl Manager {
         }
         Ok(status)
     }
-    pub(crate) fn new(stops: Stops, stamp: String, admission: tasks::Admission) -> Self {
+    pub(crate) fn new(
+        stops: Stops,
+        stamp: String,
+        storage_id: String,
+        admission: tasks::Admission,
+    ) -> Self {
         let mut manager = Self {
             book: Default::default(),
-            access: access::Ledger::for_provider(stamp),
+            access: access::Ledger::for_provider(stamp, storage_id),
             packages: Default::default(),
             opened: false,
             #[cfg(windows)]

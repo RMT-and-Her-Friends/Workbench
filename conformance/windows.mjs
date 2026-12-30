@@ -257,8 +257,10 @@ function startProcess({ home, port, args = [], executable=exe }) {
 function reviewDecision(run,{kind,text}){
   if(kind==='storage'){
     text=String(text).replaceAll('\r\n','\n')
-    if(!reviewPipe||process.env.RMT_TEST_SUITE!=='workspace-plugins'||
-       !/\n目标插件　(?:example-chat|plain-editor)\n目标内容指纹　[a-f0-9]{64}\n/.test(text))return false
+    const permitted=process.env.RMT_TEST_SUITE==='upgrade-recovery'?['rmt-chat']:
+      process.env.RMT_TEST_SUITE==='workspace-plugins'?['example-chat','plain-editor']:[]
+    const target=/\n目标插件　([a-z-]+)\n目标内容指纹　[a-f0-9]{64}\n/.exec(text)?.[1]
+    if(!reviewPipe||!permitted.includes(target))return false
     run.reviews.push({kind,text})
     const deny=run.denyReview===kind
     if(deny)delete run.denyReview

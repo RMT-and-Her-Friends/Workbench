@@ -1,4 +1,5 @@
 // Use real process restarts, separate WebView profiles and a loopback model.
+import {aiFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {once} from 'node:events'
 import {mkdir,mkdtemp,readdir,readFile,rm,writeFile} from 'node:fs/promises'
@@ -85,7 +86,7 @@ try {
   assert.equal(await ui(all('chat-item')+'.length'),0)
   await close(process.argv.includes('--close-without-tray'))
   if(process.argv.includes('--close-without-tray'))console.log('PASS unavailable tray falls back to graceful close with pending drafts')
-  assert.deepEqual(await readdir(chats),[])
+  assert.deepEqual(await readdir(aiFile(home,'chats')),[])
   assert.equal(requests.length,0)
   await start(path.join(temp,'unrelated'))
   assert.equal(await count(),0)
@@ -106,9 +107,9 @@ try {
   assert.ok(!JSON.stringify(requests).includes('草稿甲'))
   await fill(followUp)
   await close()
-  const files = (await readdir(chats)).filter(file => file.endsWith('.json'))
+  const files = (await readdir(aiFile(home,'chats'))).filter(file => file.endsWith('.json'))
   assert.equal(files.length,1)
-  const saved = await readFile(path.join(chats,files[0]),'utf8')
+  const saved = await readFile(aiFile(home,'chats',files[0]),'utf8')
   assert.ok(!saved.includes('草稿甲') && !saved.includes(followUp))
   await start()
   assert.equal(await count(),1)

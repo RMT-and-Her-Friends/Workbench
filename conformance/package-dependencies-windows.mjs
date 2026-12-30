@@ -1,4 +1,5 @@
 // Isolated WebView, plugin directory and library. No macro is ever run.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:net'
@@ -30,7 +31,7 @@ const home=await mkdtemp(path.join(os.tmpdir(),'rmt-import-deps-'))
 const schema='https://agent-plugins.org/schemas/1.1.0/'
 const plugin=path.join(home,'plugins','scanner'),log=path.join(home,'calls.log')
 const file=path.join(home,'macros','library.json')
-const disk=async()=>JSON.parse(await readFile(file,'utf8'))
+const disk=async()=>JSON.parse(await readFile(macroFile(home,'library.json'),'utf8'))
 const original={version:1,items:[{kind:'macro',id:'local',name:'核对编号',parent:null,steps:[]}]}
 const tool=(id,plugin,server)=>({kind:'tool',id,plugin,server,rawName:'read',
   definition:'0'.repeat(64),args:{},disabled:true})

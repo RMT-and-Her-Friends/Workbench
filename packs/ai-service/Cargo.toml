@@ -1,6 +1,6 @@
 [package]
 name = "rmt-ai-service"
-version = "1.11.0"
+version = "1.12.0"
 edition = "2024"
 rust-version = "1.92"
 license.workspace = true

@@ -1,4 +1,5 @@
 // Real macro worker and UI Automation provider. Only a loopback model stub.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {execFileSync,spawn} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
@@ -126,7 +127,7 @@ async function picker(){
   assert.ok(await ui('document.querySelector("'+card+'").scrollWidth<=document.querySelector("'+card+'").clientWidth'))
   await click(card+' [data-role=macro-adopt-definition]')
   await until('persisted reviewed control path',async()=>{
-    const {items}=JSON.parse(await readFile(path.join(home,'macros','library.json'),'utf8'))
+    const {items}=JSON.parse(await readFile(macroFile(home,'library.json'),'utf8'))
     const selected=items.find(m=>m.id===actions.id).steps.find(s=>s.rawName==='invoke_control')
     return !!selected.definition&&selected.args.ancestors?.at(-1)?.automation_id==='second'
   })
@@ -217,7 +218,7 @@ async function repair(){
       await click(role('repair-confirm'))
     }
   }
-  const saved=async()=>JSON.parse(await readFile(path.join(home,'macros','library.json'),'utf8')).items.find(m=>m.id===broken.id).steps[1]
+  const saved=async()=>JSON.parse(await readFile(macroFile(home,'library.json'),'utf8')).items.find(m=>m.id===broken.id).steps[1]
   const advance=async expression=>{
     for(let i=0;i<12;i++){
       const state=await app.main.wait('('+expression+')?"done":document.querySelector(".mc-prompt .mc-consent:not([inert]) [data-role=macro-once]")?"approve":false')
@@ -323,7 +324,7 @@ async function repair(){
   await advance('trace.runs.some(r=>r.id==="'+nested.id+'")')
   assert.equal(await ui('trace.runs.find(r=>r.id==="'+nested.id+'").error'),null)
   await until('only the synchronous child changed',async()=>{
-    const {items}=JSON.parse(await readFile(path.join(home,'macros','library.json'),'utf8'))
+    const {items}=JSON.parse(await readFile(macroFile(home,'library.json'),'utf8'))
     assert.deepEqual(items.find(i=>i.id===parent.id),parent)
     return items.find(i=>i.id===child.id).steps[0].locators[0].args.automation_id==='secondButton'
   })
@@ -340,7 +341,7 @@ async function searchEditor(){
   const put=(key,value)=>setValue(app.main,field(key),String(value))
   const set=(key,value)=>setValue(app.main,'[data-role=target-'+key+']',value)
   const saved=async()=>{
-    const {items}=JSON.parse(await readFile(path.join(home,'macros','library.json'),'utf8'))
+    const {items}=JSON.parse(await readFile(macroFile(home,'library.json'),'utf8'))
     return items.find(m=>m.id===target.id).steps[0]?.locators[0]
   }
   await click('[data-role=target-search] summary')
@@ -442,7 +443,7 @@ async function locate(){
     await writeFile(path.join(root,'target','target-editor.png'),Buffer.from(result.data,'base64'))
   }
   await until('saved locator order',async()=>{
-    const {items}=JSON.parse(await readFile(path.join(home,'macros','library.json'),'utf8'))
+    const {items}=JSON.parse(await readFile(macroFile(home,'library.json'),'utf8'))
     const methods=items.find(m=>m.id===target.id).steps[0]?.locators
     return methods?.[0]?.args.name==='Missing'&&methods[1]?.args.automation_id==='secondButton'
   })

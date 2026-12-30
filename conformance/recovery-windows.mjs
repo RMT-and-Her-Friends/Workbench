@@ -1,4 +1,5 @@
 // An independent writer competes with the real editor. No macros are run.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {mkdir,mkdtemp,readFile,readdir,rm,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:net'
@@ -13,8 +14,7 @@ await new Promise(resolve=>socket.close(resolve))
 const temp=path.resolve(os.tmpdir())
 const home=await mkdtemp(path.join(temp,'rmt-recovery-'))
 const file=path.join(home,'macros','library.json')
-const versions=path.join(home,'macros','versions')
-const disk=()=>readFile(file,'utf8')
+const disk=()=>readFile(macroFile(home,'library.json'),'utf8')
 const macro=(id,name)=>({kind:'macro',id,name,steps:[]})
 const base={version:1,items:[macro('m','本地内容')]}
 const competing={version:1,items:[macro('m','外部修改'),macro('extra','外部新增')]}
@@ -37,7 +37,7 @@ try{
   app=await launch({home,port})
   page=await app.main.workspace('rmt-macro')
   await click('[data-macro-id="m"]')
-  await writeFile(file,bytes)
+  await writeFile(macroFile(home,'library.json'),bytes)
   await click(role('new'))
   await conflict()
   await click(role('new'))
@@ -52,6 +52,7 @@ try{
   await saved()
   await wait(el('[data-macro-id="extra"]')+'?.getClientRects().length')
   assert.equal(await disk(),bytes)
+  const versions=macroFile(home,'versions')
   const backups=(await readdir(versions)).filter(name=>name.includes('-draft-'))
   assert.equal(backups.length,1)
   assert.deepEqual(JSON.parse(await readFile(path.join(versions,backups[0]),'utf8')),draft)
@@ -70,10 +71,10 @@ try{
   assert.equal(JSON.parse(before).items.length,4)
   console.log('PASS external revision remains byte-identical, full draft recovery and subsequent edits')
 
-  await writeFile(file,bytes)
+  await writeFile(macroFile(home,'library.json'),bytes)
   await click(role('new'))
   await conflict()
-  await writeFile(file,before)
+  await writeFile(macroFile(home,'library.json'),before)
   await click(role('save'))
   await click(role('retry-original'))
   await saved()

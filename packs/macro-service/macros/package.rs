@@ -215,7 +215,7 @@ fn write_bundle(
     Ok(json!({"path":path.to_string_lossy()}))
 }
 
-fn export(root: &Path, mut params: Value) -> Result<Value, String> {
+fn export(root: &Path, exchange: &Path, mut params: Value) -> Result<Value, String> {
     let expected = params["revision"].as_str().ok_or(CONFLICT)?;
     let (current, _) = Book::default().open(root, Some(expected))?;
     let mut bundle = params["bundle"].take();
@@ -262,21 +262,16 @@ fn export(root: &Path, mut params: Value) -> Result<Value, String> {
     }
     bundle["resources"] = Value::Array(images);
     write_bundle(
-        root,
+        exchange,
         bundle["name"].as_str().ok_or(INVALID)?,
         "macro",
         &bundle,
     )
 }
 
-// Recognition tools reject hidden directories, including the default .rmt.
-// Keep their inputs outside that private tree, using ordinary local paths.
-fn resource_dir(root: &Path) -> Result<PathBuf, String> {
-    let parent = if root.file_name().is_some_and(|name| name == ".rmt") {
-        root.with_file_name("若梦兔宏资源")
-    } else {
-        root.join("macros").join("resources")
-    };
+// Shared inputs must be accessible to the selected recognition provider.
+fn resource_dir(exchange: &Path) -> Result<PathBuf, String> {
+    let parent = exchange.join("resources");
     rmt_local_path::validate_path(parent.to_str().ok_or(DENIED)?, true)
         .map_err(|_| "当前数据目录无法供图片插件读取，请选用不含隐藏目录的本地路径。")?;
     Ok(parent)
@@ -286,18 +281,19 @@ impl Packages {
     pub(crate) fn process(
         &self,
         root: &Path,
+        exchange: &Path,
         params: Value,
         exporting: bool,
     ) -> Result<Value, String> {
         if exporting {
-            return export(root, params);
+            return export(root, exchange, params);
         }
         let resources = params["resources"].as_array().ok_or(INVALID)?;
         if !(1..=COUNT).contains(&resources.len()) {
             return Err(LIMIT.into());
         }
         let ticket = storage::unique();
-        let dir = resource_dir(root)?.join(&ticket);
+        let dir = resource_dir(exchange)?.join(&ticket);
         let cancelled = AtomicBool::new(false);
         let mut bytes = Vec::new();
         let mut paths = Vec::new();
@@ -436,7 +432,10 @@ mod tests {
         json!({"resources":[{"sha256":digest(&STANDARD.decode(png).unwrap()),"png":png}]})
     }
     fn prepare(manager: &Manager, root: &Path) -> (Value, PathBuf) {
-        let batch = manager.packages.process(root, images(), false).unwrap();
+        let batch = manager
+            .packages
+            .process(root, root, images(), false)
+            .unwrap();
         let path = PathBuf::from(batch["paths"][0].as_str().unwrap());
         assert!(!path.exists());
         let params = json!({"ticket":batch["ticket"],"revision":"","sharedNames":["count"],
@@ -691,12 +690,11 @@ mod tests {
         let packages = Packages::default();
         let mut bad = images();
         bad["resources"][0]["sha256"] = json!("0".repeat(64));
-        assert!(packages.process(root, bad, false).is_err());
+        assert!(packages.process(root, root, bad, false).is_err());
         let fake = json!({"resources":[{"sha256":digest(b"fake"),"png":STANDARD.encode(b"fake")}]});
-        assert!(packages.process(root, fake, false).is_err());
+        assert!(packages.process(root, root, fake, false).is_err());
         assert_eq!(fs::read_dir(root).unwrap().count(), 0);
-        let private = root.join(".rmt");
-        let path = resource_dir(&private).unwrap();
-        assert_eq!(path, root.join("若梦兔宏资源"));
+        assert!(resource_dir(&root.join(".rmt")).is_err());
+        assert_eq!(resource_dir(root).unwrap(), root.join("resources"));
     }
 }

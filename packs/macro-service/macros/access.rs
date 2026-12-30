@@ -52,6 +52,7 @@ type Rows = BTreeMap<String, Row>;
 struct Document<S, R> {
     version: u8,
     provider_stamp: S,
+    storage_id: Option<S>,
     rows: R,
 }
 
@@ -79,15 +80,18 @@ struct Legacy {
     _inherited: Option<serde_json::Map<String, Value>>,
 }
 
-fn load(root: &Path, stamp: &str, bytes: &[u8]) -> Result<Rows, String> {
+fn load(root: &Path, stamp: &str, storage_id: &str, bytes: &[u8]) -> Result<Rows, String> {
     let mut rows = if let Ok(doc) = serde_json::from_slice::<Document<String, Rows>>(bytes) {
-        if doc.version != 1
-            || doc.provider_stamp.len() != 64
+        if !match (doc.version, doc.storage_id.as_deref()) {
+            (1, None) => true,
+            (2, Some(id)) => id.len() == 64 && id.bytes().all(|v| v.is_ascii_hexdigit()),
+            _ => false,
+        } || doc.provider_stamp.len() != 64
             || !doc.provider_stamp.bytes().all(|b| b.is_ascii_hexdigit())
         {
             return Err(INVALID.into());
         }
-        if doc.provider_stamp == stamp {
+        if doc.provider_stamp == stamp && doc.storage_id.as_deref() == Some(storage_id) {
             return Ok(doc.rows);
         }
         doc.rows
@@ -127,6 +131,7 @@ struct Review {
 #[derive(Default)]
 pub(super) struct Ledger {
     stamp: String,
+    storage_id: String,
     rows: Rows,
     saved: Option<String>,
     valid: bool,
@@ -170,9 +175,10 @@ impl Permit {
     }
 }
 impl Ledger {
-    pub(super) fn for_provider(stamp: String) -> Self {
+    pub(super) fn for_provider(stamp: String, storage_id: String) -> Self {
         Self {
             stamp,
+            storage_id,
             ..Default::default()
         }
     }
@@ -208,8 +214,9 @@ impl Ledger {
         self.valid = false;
         checked?;
         let bytes = serde_json::to_vec(&Document {
-            version: 1,
+            version: 2,
             provider_stamp: self.stamp.as_str(),
+            storage_id: Some(self.storage_id.as_str()),
             rows: &self.rows,
         })
         .map_err(|_| INVALID)?;
@@ -237,12 +244,15 @@ impl Ledger {
         let open = method == "macro.open";
         if open || !self.valid {
             self.valid = false;
-            if self.stamp.len() != 64 || !self.stamp.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if [&self.stamp, &self.storage_id]
+                .into_iter()
+                .any(|value| value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
                 return Err(INVALID.into());
             }
             let bytes = read(root)?;
             self.rows = match &bytes {
-                Some(b) => load(root, &self.stamp, b)?,
+                Some(b) => load(root, &self.stamp, &self.storage_id, b)?,
                 None => BTreeMap::new(),
             };
             self.saved = bytes.as_deref().map(crate::plugins::digest);

@@ -1,3 +1,4 @@
+import {aiFile,macroFile} from './plugin-data.mjs'
 import {packageUI} from '../tools/stage-plugins.mjs'
 // No production signing keys, user profile or live install. Exercise the real
 // WebView2 file control and ship a distinct index to catch mixed asset sources.
@@ -117,7 +118,7 @@ async function community(){
   await editor.wait(q(role('macro-save'))+'.textContent.includes("已保存")')
   await app.close()
   app=null
-  const library=path.join(home,'macros','library.json')
+  const library=macroFile(home,'library.json')
   const book=await read(library)
   const callee=book.items.find(m=>m.steps?.some(s=>s.rawName==='file_label'))
   callee.name='生成文件标签'
@@ -326,7 +327,7 @@ async function signedUpdates(){
   // Make only the isolated chat store unavailable on first launch of the signed UI.
   await app.close()
   app=null
-  const chats=path.join(home,'ai','chats'),saved=chats+'.saved'
+  const chats=aiFile(home,'chats'),saved=chats+'.saved'
   await rename(chats,saved)
   await writeFile(chats,'offline fixture',{flag:'wx'})
   await start()

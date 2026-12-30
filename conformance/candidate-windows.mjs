@@ -1,4 +1,5 @@
 // Smoke test the actual distribution without a WebView debugging port.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {execFileSync,spawn} from 'node:child_process'
 import {createHash} from 'node:crypto'
@@ -28,9 +29,9 @@ try {
       const step=fixture.items[0].steps[0]
       step.rawName='wait'
       step.args={milliseconds:9000}
-      await writeFile(file,JSON.stringify(fixture))
+      await writeFile(macroFile(home,'library.json'),JSON.stringify(fixture))
     }
-    const expected=await readFile(file,'utf8')
+    const expected=await readFile(i===1?file:macroFile(home,'library.json'),'utf8')
     const env={...process.env,RMT_WORKBENCH_HOME:home}
     delete env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
     const began=Date.now()
@@ -51,7 +52,8 @@ try {
       await exit
     }
     await sleep(1500)
-    assert.equal(await readFile(file,'utf8'),expected)
+    assert.equal(await readFile(macroFile(home,'library.json'),'utf8'),expected)
+    assert.equal(await readFile(file,'utf8'),library)
     if(crash){
       const names=execFileSync('powershell.exe',['-NoProfile','-Command',
         'Get-CimInstance Win32_Process -Filter "ParentProcessId='+child.pid+'" | Where-Object Name -like "rmt-*" | ForEach-Object Name'],

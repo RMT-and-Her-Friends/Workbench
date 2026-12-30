@@ -69,7 +69,7 @@ try{
       }
     })
     send({api:1,service:'ai',version:1,registration:1,providerStamp:'b'.repeat(64),
-      permissions:['data.root','service.inputs'],root:home})
+      permissions:['data.private','service.inputs'],storage:{version:1,id:'c'.repeat(64),directory:home}})
     assert.equal((await within('ready',ready.promise)).service,'ai')
   }
   async function disconnect(){

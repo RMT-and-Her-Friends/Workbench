@@ -312,7 +312,14 @@ mod tests {
             bad[field] = value;
             assert!(validate(&bad).is_err(), "{field}");
         }
-        for permission in ["data.root", "window.session", "service.inputs", "unknown"] {
+        for permission in [
+            "data.root",
+            "data.private",
+            "data.exchange",
+            "window.session",
+            "service.inputs",
+            "unknown",
+        ] {
             let mut bad = spec.clone();
             bad["channels"]["two"]["permissions"] = json!([permission]);
             assert!(validate(&bad).is_err(), "{permission}");

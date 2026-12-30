@@ -1,4 +1,5 @@
 // Isolated editor, workers and MCP tools. Image searches use generated files only.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:http'
@@ -131,7 +132,7 @@ async function prepare(){
   await wait(el(role('macro-save'))+'.textContent.includes("已保存")')
   await app.close()
   app=undefined
-  const book=JSON.parse(await readFile(library,'utf8'))
+  const book=JSON.parse(await readFile(macroFile(home,'library.json'),'utf8'))
   const [node]=book.items.find(m=>m.id==='edit').steps
   assert.deepEqual([node.kind,node.body[0].rawName,node.catch[0].args.expression,node.finally[0].args.expression],
     ['try','find_image','1','2'])

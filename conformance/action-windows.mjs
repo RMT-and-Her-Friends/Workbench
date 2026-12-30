@@ -1,4 +1,5 @@
 // Real WebView, saved library, plugin and macro workers in an isolated profile.
+import {macroFile,macroExchange} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
@@ -34,7 +35,7 @@ const items=[
     {id:'ret',kind:'return',value:{$var:'总计.value'}}
   ]}
 ]
-const book=async()=>JSON.parse(await readFile(library,'utf8')).items
+const book=async()=>JSON.parse(await readFile(macroFile(home,'library.json'),'utf8')).items
 const role=name=>'[data-role="'+name+'"]'
 const el=s=>'document.querySelector('+JSON.stringify(s)+')'
 const row=id=>'[data-macro-id="'+id+'"]'
@@ -168,7 +169,7 @@ async function bundle(){
   await click(role('macro-export'))
   await click(role('action-confirm'))
   const file=await wait(el('.ma-preview input[readonly]')+'?.value')
-  assert.equal(path.dirname(file),path.join(home,'exports'))
+  assert.equal(path.dirname(file),macroExchange(home,'exports'))
   const bytes=await readFile(file,'utf8')
   const data=JSON.parse(bytes)
   assert.equal(data.items.length,2)
@@ -258,7 +259,7 @@ async function maintain(imported){
   assert.equal(await ui(el(role('macro-undo'))+'.disabled'),true)
   await click(row('caller'))
   await run(42)
-  const before=await readFile(library,'utf8')
+  const before=await readFile(macroFile(home,'library.json'),'utf8')
   for(const change of ['remove','type']){
     await menu('add')
     await click(role('macro-action'))
@@ -275,7 +276,7 @@ async function maintain(imported){
     await wait('!document.querySelector("#macro-pop[open]")')
     await click('#macro-action '+role('action-cancel'))
     await wait('!document.querySelector("#macro-action")')
-    assert.equal(await readFile(library,'utf8'),before)
+    assert.equal(await readFile(macroFile(home,'library.json'),'utf8'),before)
   }
   console.log('PASS reference navigation, parameter rename, isolated copies and cancelled deletion/type change')
   // An edit made outside the workbench must leave both the original and all
@@ -283,11 +284,11 @@ async function maintain(imported){
   await menu('add')
   await click(role('macro-action'))
   await fill(role('action-name'),'总件数')
-  await writeFile(library,before+'\n')
+  await writeFile(macroFile(home,'library.json'),before+'\n')
   await click(role('action-save'))
   await wait('document.querySelector("#macro-action .mt-error")?.textContent.includes("保存失败")')
-  assert.equal(await readFile(library,'utf8'),before+'\n')
-  await writeFile(library,before)
+  assert.equal(await readFile(macroFile(home,'library.json'),'utf8'),before+'\n')
+  await writeFile(macroFile(home,'library.json'),before)
   await click('#macro-action '+role('action-cancel'))
   await wait('!document.querySelector("#macro-action")')
   await click(row('caller'))

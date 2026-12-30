@@ -1,4 +1,5 @@
 // Exercise scoped variable references in a real WebView2 and disposable library.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:net'
@@ -85,7 +86,7 @@ async function verify(local,macro,common,value){
   await variables()
   for(const key of ['局部.'+local,'宏.'+macro,'共享.'+common])await wait(visible(action('rename',key)))
   const book=await until('saved variable names '+[local,macro,common],async()=>{
-    const {items}=JSON.parse(await readFile(library,'utf8'))
+    const {items}=JSON.parse(await readFile(macroFile(home,'library.json'),'utf8'))
     const [amount,,total,publish]=items.find(m=>m.id==='orders').steps
     return amount.name===local&&total.name===macro&&publish.name===common&&items
   })
@@ -156,7 +157,7 @@ async function check(){
   await wait(visible(hit('branch','inner'))+' && '+visible(hit('branch','result')))
   assert.equal(await ui('document.querySelectorAll("[data-role=library-hit]").length'),2)
   await rename('局部.金额','折后金额',false,branch)
-  const readBranch=async()=>JSON.parse(await readFile(library,'utf8')).items.find(m=>m.id==='branch')
+  const readBranch=async()=>JSON.parse(await readFile(macroFile(home,'library.json'),'utf8')).items.find(m=>m.id==='branch')
   const changed=await readBranch()
   assert.equal(changed.action.output,'局部.金额')
   assert.equal(changed.steps[1].left,'局部.金额')

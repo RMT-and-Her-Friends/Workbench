@@ -1,4 +1,5 @@
 // Disposable WebView2 library. No macros are launched.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
 import {mkdir,mkdtemp,readFile,rm,unlink,writeFile} from 'node:fs/promises'
@@ -37,7 +38,7 @@ const current={version:1,items:[
 const role=name=>'[data-role="macro-'+name+'"]'
 const el=selector=>'document.querySelector('+JSON.stringify(selector)+')'
 const row=id=>'[data-macro-id="'+id+'"]'
-const disk=async()=>JSON.parse(await readFile(library,'utf8'))
+const disk=async()=>JSON.parse(await readFile(macroFile(home,'library.json'),'utf8'))
 let app
 const ui=expr=>app.main.eval(expr)
 const wait=expr=>app.main.wait(expr)
@@ -122,7 +123,7 @@ try{
 
   await app.close()
   app=undefined
-  await unlink(library)
+  await unlink(macroFile(home,'library.json'))
   app=await launch({home,port})
   await preview()
   await click(role('recover-all'))

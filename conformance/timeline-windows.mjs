@@ -1,4 +1,5 @@
 // Isolated WebView2. Never start a recording or execute a macro.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:net'
@@ -33,7 +34,7 @@ async function click(s){
 }
 const value=(name,v)=>setValue(app.main,field(name),String(v),name==='event'?'change':'input')
 const saved=async ms=>until('timeline saved',async()=>{
-  const {steps}=JSON.parse(await readFile(library,'utf8')).items[0]
+  const {steps}=JSON.parse(await readFile(macroFile(home,'library.json'),'utf8')).items[0]
   if(steps[0].args.milliseconds===ms)return steps
 })
 async function open(){

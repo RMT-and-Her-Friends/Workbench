@@ -64,7 +64,9 @@ pub fn serve() -> Result<(), String> {
         &["resume", "quiesce"],
     )?;
     let client = context.task_client();
-    let root = context.root.ok_or("未提供数据目录")?;
+    let storage = context.storage.ok_or("未提供服务存储")?;
+    let root = storage.directory;
+    let exchange = storage.exchange.ok_or("未提供文件交换目录")?;
     let stamp = context
         .provider_stamp
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -91,7 +93,7 @@ pub fn serve() -> Result<(), String> {
             native::emit(r);
         }
     });
-    let mut macros = macros::Manager::new(stops.clone(), stamp, client.into());
+    let mut macros = macros::Manager::new(stops.clone(), stamp, storage.id, client.into());
     macros.reload("runtime");
     let mut importer: Option<JoinHandle<()>> = None;
     while let Some(message) = macros.receive(&rx, &registry, |name, data| {
@@ -129,6 +131,7 @@ pub fn serve() -> Result<(), String> {
                         let origin = request.epoch.clone();
                         let id = request.id;
                         let root = root.clone();
+                        let exchange = exchange.clone();
                         let packages = macros.packages.clone();
                         let method = request.method.clone();
                         match thread::Builder::new().name("macro-transfer".into()).spawn(
@@ -136,10 +139,11 @@ pub fn serve() -> Result<(), String> {
                                 let result = match method.as_str() {
                                     "macro.decodeLegacy" => decode_legacy(&data),
                                     "macro.exportAction" => {
-                                        crate::macros::export_action(&root, &data)
+                                        crate::macros::export_action(&exchange, &data)
                                     }
                                     _ => packages.process(
                                         &root,
+                                        &exchange,
                                         data,
                                         method == "macro.exportPackage",
                                     ),

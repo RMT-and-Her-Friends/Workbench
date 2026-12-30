@@ -1,5 +1,6 @@
 // Replace both providers under one unmodified distribution-test executable.
 // Exercise real ZIP publication, host review, provider selection and cold start.
+import {macroFile,macroExchange,fixtureData} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
 import {createHash} from 'node:crypto'
@@ -81,6 +82,8 @@ async function workspace(id){
 }
 const role=id=>'[data-role='+id+']'
 const control=id=>"document.querySelector('"+role(id)+"')"
+const history=page=>page.eval("import('./protocol.js').then(({request})=>request('ai.history')).then(h=>h.chats)")
+const opened=page=>page.eval("import('./protocol.js').then(({request})=>request('macro.open'))")
 async function click(page,id){
   const el=control(id)
   await page.wait(el+'?.getClientRects().length&&!'+el+'.disabled')
@@ -94,8 +97,16 @@ try{
   await click(editor,'home-example')
   await click(editor,'macro-run')
   await editor.wait(control('macro-status')+'.dataset.state==="success"')
-  const book=path.join(home,'macros','library.json')
+  const book=macroFile(home,'library.json')
   const original=await checksum(book)
+  await click(editor,'macro-export-all')
+  await click(editor,'action-confirm')
+  const output="document.querySelector('.ma-preview input[readonly]')?.value"
+  await editor.wait(output)
+  const file=await editor.eval(output)
+  assert.equal(path.dirname(file),macroExchange(home,'exports'))
+  const bundle=await readFile(file,'utf8')
+  await click(editor,'action-done')
   for(const pair of pairs){
     const [id,name]=pair,prior='rmt-'+id+'-service'
     const p=await get(prior)
@@ -123,15 +134,28 @@ try{
   await expectProviders()
   console.log('PASS unsigned renamed EXEs, reject conflicts and denied approval, uninstall and switch without a host rebuild')
   const replaced=await workspace('macro')
+  await replaced.wait(control('home-example')+'?.disabled===false')
+  const empty=await opened(replaced)
+  assert.deepEqual(empty.library.items,[])
+  assert.equal(await checksum(book),original)
+  // Only a user-selected export crosses providers. The original database
+  // and its approvals are never given to the replacement.
+  await replaced.eval('(()=>{const el='+control('macro-bundle')+';const t=new DataTransfer();'+
+    't.items.add(new File(['+JSON.stringify(bundle)+'],"sample.macro.json"));el.files=t.files;'+
+    'el.dispatchEvent(new Event("change"));return true})()')
+  await replaced.wait(control('package-contents')+'?.getClientRects().length')
+  app.denyNextReview('import')
+  await click(replaced,'action-confirm')
+  await replaced.wait("document.querySelector('.ma-preview>.ma-warning')?.textContent")
+  assert.equal(app.reviews.at(-1).kind,'import')
+  assert.deepEqual((await opened(replaced)).library.items,[])
+  await click(replaced,'action-confirm')
   await replaced.wait("!!document.querySelector('[data-macro-id]')")
+  assert.equal(app.reviews.at(-1).kind,'import')
   await replaced.eval("document.querySelector('[data-macro-id]').click();true")
   const macroId=await replaced.eval("document.querySelector('[data-macro-id]').dataset.macroId")
-  const trust=()=>trustFixtureMacro(expression=>replaced.eval(expression),macroId)
-  app.denyNextReview('permission')
-  await assert.rejects(trust())
-  assert.equal(app.reviews.at(-1).kind,'permission')
-  await trust()
-  assert.equal(app.reviews.at(-1).kind,'permission')
+  assert.notEqual(macroId,JSON.parse(bundle).items[0].id)
+  assert.equal(await readFile(file,'utf8'),bundle)
   await click(replaced,'macro-run')
   await replaced.wait(control('macro-status')+'.dataset.state==="success"')
   assert.equal(await checksum(book),original)
@@ -151,7 +175,10 @@ try{
     return ['macro','chat'].every(source=>tasks.recent.some(t=>t.source===source&&t.state==='success'))
   })
   assert.equal(count,1)
-  console.log('PASS original editor and chat call replacements, prior macro bytes and task results preserved')
+  const [record]=await history(chat)
+  const conversation=path.join(fixtureData(home,'example-model','service'),'data','ai','chats',record.id+'.json')
+  const saved=await checksum(conversation)
+  console.log('PASS independent service stores, denied then approved macro import, original macro and export unchanged')
   await toggle('example-model',false)
   await install(pairs[1],'2.1.0')
   await toggle('example-model',true)
@@ -165,13 +192,26 @@ try{
   const reviewed=app.reviews.length
   await trustFixtureMacro(expression=>reopened.eval(expression),macroId)
   assert.equal(app.reviews.length,reviewed)
+  const fresh=await workspace('chat')
+  await fresh.wait(control('composer')+'?.disabled===false')
+  assert.deepEqual(await history(fresh),[])
+  assert.equal(await checksum(conversation),saved)
+  assert.equal(count,1)
+  await toggle('example-model',false)
+  const {stamp}=await get('example-model')
+  const rollback=await rpc('updates.rollbackPlugin',{name:'example-model',stamp})
+  assert.ok(!rollback?.failure,rollback?.failure)
+  const previous=await get('example-model')
+  assert.equal(previous.version,'2.0.0')
+  assert.equal(previous.enabled,false)
+  await toggle('example-model',true)
   const restored=await workspace('chat')
   await click(restored,'chat-item')
   await restored.wait("document.querySelector('.messages').textContent.includes('第三方服务正常')")
   assert.equal(await checksum(book),original)
   assert.equal(await checksum(exe),initial)
   assert.equal(count,1)
-  console.log('PASS independent service upgrade and restart without reinstalling removed providers or replaying AI')
+  console.log('PASS unsigned update isolates history, verified rollback restores data after re-enable, no AI replay')
 }catch(error){
   if(app)console.error(await app.main.eval("[document.querySelector('.toast')?.textContent,document.body.innerText.slice(0,160)]").catch(()=>null))
   throw error

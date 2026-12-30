@@ -1,4 +1,5 @@
 // Exercise only local data and variables in a fresh WebView2 profile.
+import {macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {mkdtemp,readFile,rm} from 'node:fs/promises'
 import os from 'node:os'
@@ -97,7 +98,7 @@ async function prepare(){
   await wait(el(role('macro-save'))+'.textContent.includes("已保存")')
   await app.close()
   app=undefined
-  const book=JSON.parse(await readFile(path.join(home,'macros','library.json'),'utf8'))
+  const book=JSON.parse(await readFile(macroFile(home,'library.json'),'utf8'))
   const steps=book.items.find(m=>m.id===id).steps
   assert.deepEqual(steps[0].args,{text:'甲\n乙\n丙',mode:'按行'})
   assert.deepEqual(steps[1].args,{items:{$var:'名单.items'},operation:'追加',value:'丁'})
