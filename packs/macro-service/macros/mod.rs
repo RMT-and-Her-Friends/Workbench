@@ -5,6 +5,7 @@ mod control;
 mod hotkeys;
 mod inline;
 mod input_links;
+mod instances;
 pub(crate) mod library;
 mod log;
 mod outcome;
@@ -164,10 +165,12 @@ fn validate(lib: &Value) -> Result<Vec<triggers::Binding>, String> {
         }
         verified.extend(seen);
     }
+    instances::validate(lib)?;
     triggers::bindings(lib)
 }
 
 struct Run {
+    _slot: Option<instances::Slot>,
     permit: access::Permit,
     // The window picker shares the event protocol but has no macro owner.
     owner: Option<String>,
@@ -212,7 +215,10 @@ impl Runs {
     }
 
     fn busy(&self, owner: Option<&str>) -> bool {
-        self.by_id.values().any(|run| run.owner.as_deref() == owner)
+        match owner {
+            Some(id) => self.tasks.instances.available(id) == 0,
+            None => self.by_id.values().any(|run| run.owner.is_none()),
+        }
     }
 
     fn check_start(&self, id: &str, owner: Option<&str>) -> Result<(), String> {
@@ -221,7 +227,7 @@ impl Runs {
         }
         if self.busy(owner) {
             return Err(if owner.is_some() {
-                "此宏正在运行。"
+                instances::FULL
             } else {
                 "正在选择窗口或控件。"
             }
@@ -535,7 +541,8 @@ impl Manager {
         let pending = match pending {
             Ok(pending) => pending,
             Err(reason) => {
-                self.triggers.discard(&owner);
+                self.triggers
+                    .discard(&owner, id.as_str().unwrap_or_default());
                 let notice = triggers::skipped(
                     &owner,
                     event["triggerId"].as_str().unwrap_or_default(),
@@ -558,7 +565,8 @@ impl Manager {
                 started: Some(event.clone()),
             },
         ) {
-            self.triggers.discard(&owner);
+            self.triggers
+                .discard(&owner, id.as_str().unwrap_or_default());
             crate::journal::record(
                 "macro",
                 "error",
@@ -632,12 +640,12 @@ impl Manager {
     fn reap<T>(&mut self, emit: impl Fn(&str, Value) -> T) {
         let before = self.runs.by_id.len();
         let mut changed = false;
-        self.runs.by_id.retain(|_, run| {
+        self.runs.by_id.retain(|id, run| {
             if !run.thread.is_finished() {
                 return true;
             }
             if let Some(owner) = &run.owner {
-                changed |= self.triggers.finished(owner);
+                changed |= self.triggers.finished(owner, id);
             }
             false
         });
@@ -936,6 +944,7 @@ mod tests {
             self.by_id.insert(
                 id.to_owned(),
                 Run {
+                    _slot: owner.map(|o| self.tasks.instances.acquire(o).unwrap()),
                     permit: Default::default(),
                     owner: owner.map(str::to_owned),
                     control: RunControl::new(id, &cancelled, 0, &emit),

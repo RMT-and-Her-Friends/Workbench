@@ -181,19 +181,18 @@ impl Shortcuts {
         Ok(())
     }
     pub fn started(&mut self, owner: &str, job: &str, automatic: bool) {
-        self.active.remove(owner);
         if let Some((rule, shortcut)) = self.pending.take()
             && automatic
         {
             self.active
-                .insert(owner.into(), (job.into(), rule, shortcut));
+                .insert(job.into(), (owner.into(), rule, shortcut));
         }
     }
-    pub fn finished(&mut self, owner: &str) {
-        self.active.remove(owner);
+    pub fn finished(&mut self, job: &str) {
+        self.active.remove(job);
     }
     pub fn releases(&mut self, runs: &Runs, held: impl Fn(&str) -> bool) {
-        self.active.retain(|owner, (id, _, shortcut)| {
+        self.active.retain(|id, (owner, _, shortcut)| {
             if runs
                 .by_id
                 .get(id)
@@ -268,12 +267,11 @@ impl Scheduler {
                     self.keys.unregister(&k.name)
                 }
                 w.gesture = Gesture::default();
-                if self
-                    .offers
-                    .get(&w.binding.owner)
-                    .is_some_and(|o| o.trigger_id == w.binding.id)
-                {
-                    self.offers.remove(&w.binding.owner);
+                if let Some(offers) = self.offers.get_mut(&w.binding.owner) {
+                    offers.retain(|o| o.trigger_id != w.binding.id);
+                    if offers.is_empty() {
+                        self.offers.remove(&w.binding.owner);
+                    }
                 }
                 let error = ambiguous
                     .then(|| format!("当前窗口同时匹配多条 {} 规则，请缩小窗口范围。", k.name));
@@ -321,9 +319,13 @@ impl Scheduler {
                 .iter()
                 .filter(|p| p.key == k.name && boundary.is_none_or(|tick| p.tick > tick));
             if k.mode == Mode::Toggle
-                && let Some((job, trigger, original)) = self.shortcuts.active.get(owner)
-                && trigger == id
-                && original == k
+                && let Some((job, _)) =
+                    self.shortcuts
+                        .active
+                        .iter()
+                        .find(|(_, (original_owner, trigger, original))| {
+                            original_owner == owner && trigger == id && original == k
+                        })
             {
                 // Every press while this instance owns the key means stop.
                 // Coalesce duplicates, including batches straddling the TTL.
@@ -342,22 +344,33 @@ impl Scheduler {
                 .map(|p| p.at);
             let fire = w.gesture.update(k.mode, events, now, || held(&k.name));
             if matches!(k.mode, Mode::Toggle | Mode::Hold) {
-                let pending = self.offers.get(owner).is_some_and(|o| o.trigger_id == *id);
+                let pending = self
+                    .offers
+                    .get(owner)
+                    .is_some_and(|list| list.iter().any(|o| o.trigger_id == *id));
                 if pending
                     && ((k.mode == Mode::Toggle && fire)
                         || (k.mode == Mode::Hold && !held(&k.name)))
                 {
-                    self.offers.remove(owner);
+                    if let Some(offers) = self.offers.get_mut(owner) {
+                        offers.retain(|o| o.trigger_id != *id);
+                        if offers.is_empty() {
+                            self.offers.remove(owner);
+                        }
+                    }
                     continue;
                 }
                 if k.mode == Mode::Hold
                     && fire
-                    && let Some((job, trigger, original)) = self.shortcuts.active.get(owner)
-                    && trigger == id
-                    && original == k
+                    && let Some((job, _)) = self.shortcuts.active.iter().find(
+                        |(_, (original_owner, trigger, original))| {
+                            original_owner == owner && trigger == id && original == k
+                        },
+                    )
                 {
                     let _ = runs.control("macro.stop", &json!({"id":job}));
-                    self.shortcuts.active.remove(owner);
+                    let job = job.clone();
+                    self.shortcuts.active.remove(&job);
                     continue;
                 }
             }
@@ -398,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn equivalent_window_filters_cannot_reserve_the_same_key_twice() {
+    fn equivalent_window_filters_can_use_different_gestures_on_a_shared_key() {
         for (a, b) in [
             (json!("文档"), json!({"title":"文档"})),
             (json!({"process":"A.EXE"}), json!({"process":"a.exe"})),
@@ -409,7 +422,7 @@ mod tests {
             second["id"] = json!("other");
             second["window"] = b;
             let lib = json!({"items":[{"kind":"macro","id":"m","triggers":[first,second]}]});
-            assert!(bindings(&lib).is_err());
+            assert_eq!(bindings(&lib).unwrap().len(), 2);
         }
     }
 
@@ -477,7 +490,7 @@ mod tests {
 
         let started = runs.track("job", Some("m"));
         s.shortcuts.claimed("t", &rule("toggle")).unwrap();
-        s.started_job("m", "job", true);
+        s.started_job("m", "job", true, 0);
         s.watches[0].gesture.toggle_boundary = Some(100);
         assert!(
             s.shortcuts_due(late, &[event(now, 101)], &runs, |_| true)
@@ -489,7 +502,7 @@ mod tests {
                 .is_empty()
         );
 
-        s.finished("m");
+        s.finished("m", "job");
         runs.by_id.remove("job");
         s.watches[0].gesture.toggle_boundary = Some(103);
         assert!(
@@ -511,9 +524,9 @@ mod tests {
         let event = |at, tick| Press { tick, ..press(at) };
         runs.track("job", Some("m"));
         s.shortcuts.claimed("t", &rule("toggle")).unwrap();
-        s.started_job("m", "job", true);
+        s.started_job("m", "job", true, 0);
         runs.by_id["job"].control.finish(&mut Ok(None));
-        s.finished("m");
+        s.finished("m", "job");
         runs.by_id.remove("job");
         let end = s.watches[0].gesture.toggle_boundary.unwrap();
         assert!(
@@ -528,7 +541,7 @@ mod tests {
         // Even reusing the same job ID and shortcut cannot transfer a stop.
         let replacement = runs.track("job", Some("m"));
         s.shortcuts.claimed("t", &rule("toggle")).unwrap();
-        s.started_job("m", "job", true);
+        s.started_job("m", "job", true, 0);
         let start = s.watches[0].gesture.toggle_boundary.unwrap();
         let stale = [event(now, end), event(late, start)];
         assert!(s.shortcuts_due(late, &stale, &runs, |_| true).is_empty());
@@ -547,7 +560,7 @@ mod tests {
             let started = runs.track("job", Some("m"));
             let other = runs.track("other", Some("unrelated"));
             s.shortcuts.pending = Some(("t".into(), Shortcut::parse(&rule(mode)).unwrap()));
-            s.started_job("m", "job", true);
+            s.started_job("m", "job", true, 0);
             s.shortcuts.releases(&runs, |_| true);
             assert!(!started.load(Ordering::Acquire));
             if mode == "toggle" {
@@ -560,10 +573,10 @@ mod tests {
             }
             assert!(started.load(Ordering::Acquire));
             assert!(!other.load(Ordering::Acquire));
-            s.finished("m");
+            s.finished("m", "job");
             runs.by_id.remove("job");
             let manual = runs.track("new", Some("m"));
-            s.started_job("m", "new", false);
+            s.started_job("m", "new", false, 0);
             s.shortcuts.releases(&runs, |_| false);
             s.shortcuts_due(now, &[press(now)], &runs, |_| true);
             assert!(!manual.load(Ordering::Acquire));
@@ -578,7 +591,7 @@ mod tests {
             runs.track("job", Some("m"));
             let child = crate::macros::tasks::tests::register(&runs.tasks, "child", &["job"]);
             s.shortcuts.pending = Some(("t".into(), Shortcut::parse(&rule(mode)).unwrap()));
-            s.started_job("m", "job", true);
+            s.started_job("m", "job", true, 0);
             let end = runs.by_id["job"].control.finish(&mut Ok(None));
             assert_eq!(end, crate::macros::End::Exited);
             // The host has not yet reaped the worker, so the shortcut

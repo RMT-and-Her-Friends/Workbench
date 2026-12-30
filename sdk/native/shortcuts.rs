@@ -5,7 +5,6 @@ use std::{
     collections::HashSet,
     time::{Duration, Instant},
 };
-pub const STOP: &str = "Ctrl+Alt+End";
 pub struct Press {
     pub key: String,
     pub at: Instant,
@@ -24,8 +23,11 @@ pub fn tick() -> u64 {
 fn request(action: &str, key: &str) -> Result<Value, String> {
     super::rpc(json!({"op":"shortcuts","action":action,"key":key}), None)
 }
-pub fn arm(enabled: bool) -> bool {
-    request(if enabled { "arm" } else { "release" }, "").is_ok()
+pub fn arm(key: &str) -> Result<(), String> {
+    request("arm", key).map(drop)
+}
+pub fn release(key: &str) -> Result<(), String> {
+    request("release", key).map(drop)
 }
 #[derive(Default)]
 pub struct Hotkeys(HashSet<String>);
@@ -44,15 +46,18 @@ impl Hotkeys {
         request("held", key).is_ok_and(|v| v == true)
     }
     pub fn drain(&self) -> Vec<Press> {
+        self.drain_checked().unwrap_or_default()
+    }
+    pub fn drain_checked(&self) -> Result<Vec<Press>, String> {
         if self.0.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let Ok(Value::Array(events)) = request("drain", "") else {
-            return Vec::new();
+        let Value::Array(events) = request("drain", "")? else {
+            return Err("快捷键通知格式无效。".into());
         };
         let now = Instant::now();
         let current = tick();
-        events
+        Ok(events
             .iter()
             .filter_map(|e| {
                 let key = e[0].as_str()?;
@@ -68,6 +73,6 @@ impl Hotkeys {
                         .unwrap_or(now),
                 })
             })
-            .collect()
+            .collect())
     }
 }

@@ -295,6 +295,7 @@ impl Cancellation {
 }
 
 pub struct Hub {
+    keyboard: shortcuts::Shared,
     clients: worker::clients::Router,
     processes: process::Pool,
     root: PathBuf,
@@ -343,6 +344,7 @@ impl Hub {
             recoveries: HashMap::new(),
             recovery_reviews: RecoveryReviews::default(),
             prepared_reviews: PreparedReviews::default(),
+            keyboard: Default::default(),
             check: None,
             inspections: Vec::new(),
             maintenance: Instant::now(),

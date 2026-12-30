@@ -393,7 +393,7 @@ function broker(send){
     },
     tools:{entries,operation,status,snapshot:()=>call('snapshot')},
     shortcuts:{register:key=>shortcut('register',key),unregister:key=>shortcut('unregister',key),
-      held:key=>shortcut('held',key),drain:()=>shortcut('drain'),arm:()=>shortcut('arm'),release:()=>shortcut('release')}}
+      held:key=>shortcut('held',key),drain:()=>shortcut('drain'),arm:key=>shortcut('arm',key),release:key=>shortcut('release',key)}}
 }
 
 // Both transports use the same task provider, broker, cancellation and

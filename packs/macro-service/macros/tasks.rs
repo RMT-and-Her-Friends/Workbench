@@ -26,6 +26,7 @@ const HISTORY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RUNNING: usize = 32;
 
 struct Active {
+    _slot: super::instances::Slot,
     permit: super::access::Permit,
     approval: Arc<Approval>,
     control: Arc<RunControl>,
@@ -148,6 +149,7 @@ impl From<crate::native::tasks::Client> for Admission {
 
 #[cfg_attr(test, derive(Default))]
 pub(super) struct Pool {
+    pub(super) instances: super::instances::Instances,
     pub(super) admission: Admission,
     state: Mutex<State>,
     changed: Condvar,
@@ -157,6 +159,7 @@ impl Pool {
     pub(super) fn new(admission: Admission) -> Self {
         Self {
             admission,
+            instances: Default::default(),
             state: Mutex::default(),
             changed: Condvar::new(),
         }
@@ -478,6 +481,7 @@ impl Context {
         stop: &AtomicBool,
     ) -> Result<Value, Fault> {
         let name = self.name(macro_id)?.to_owned();
+        let slot = self.pool.instances.acquire(macro_id)?;
         let id = rmt_runtime::token().map_err(|_| "无法创建任务 ID。")?;
         let mut engine = Engine::prepare_target(
             &self.program.library,
@@ -515,6 +519,7 @@ impl Context {
             state.active.insert(
                 id.clone(),
                 Active {
+                    _slot: slot,
                     permit: self.program.permit.clone(),
                     approval: engine.approval.clone(),
                     control: control.clone(),
@@ -703,6 +708,7 @@ pub(super) mod tests {
         pool.lock().active.insert(
             id.into(),
             Active {
+                _slot: pool.instances.acquire(id).unwrap(),
                 permit: Default::default(),
                 approval: Arc::default(),
                 control: RunControl::new(id, &cancelled, 0, &emit),

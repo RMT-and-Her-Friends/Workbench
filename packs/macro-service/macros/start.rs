@@ -35,6 +35,9 @@ impl Manager {
             Some(key(&params["macroId"])?)
         };
         self.runs.check_start(&id, owner)?;
+        let slot = owner
+            .map(|id| self.runs.tasks.instances.acquire(id))
+            .transpose()?;
         let armed = !picker && self.triggers.arm(true);
         let mut entries = registry.macro_entries();
         let mut permit = access::Permit::default();
@@ -189,12 +192,17 @@ impl Manager {
             return Err(error);
         }
         if let Some(owner) = owner {
-            self.triggers
-                .started_job(owner, &id, params.get("trigger").is_some());
+            self.triggers.started_job(
+                owner,
+                &id,
+                params.get("trigger").is_some(),
+                self.runs.tasks.instances.available(owner),
+            );
         }
         self.runs.by_id.insert(
             id,
             Run {
+                _slot: slot,
                 permit,
                 owner: owner.map(str::to_owned),
                 control,

@@ -65,12 +65,24 @@ struct State {
 }
 
 impl State {
-    fn reserved(&self, id: &str, owner: &str) -> bool {
-        self.pending.iter().any(|(other, r)| {
-            other != id
-                && r.cancelled.strong_count() != 0
-                && r.owner.as_deref().is_none_or(|name| name == owner)
-        })
+    fn reserved(&self, id: &str, owner: &str, acquired: bool) -> bool {
+        let mut waiting = 0;
+        for (other, r) in &self.pending {
+            if other == id || r.cancelled.strong_count() == 0 {
+                continue;
+            }
+            match r.owner.as_deref() {
+                None => return true,
+                Some(name) if name == owner => waiting += 1,
+                _ => {}
+            }
+        }
+        if waiting == 0 {
+            return false;
+        }
+        self.pool
+            .upgrade()
+            .is_none_or(|pool| waiting + usize::from(!acquired) > pool.instances.available(owner))
     }
 
     fn reserve(&mut self, id: &str, owner: Option<&str>) -> Result<PendingStart, String> {
@@ -203,7 +215,7 @@ impl Stops {
         if state.gate.blocks(owner) {
             return Err("编辑器暂不允许自动运行");
         }
-        if state.reserved(id, owner) {
+        if state.reserved(id, owner, false) {
             return Err("同一宏或窗口选择正在等待启动");
         }
         state
@@ -231,10 +243,9 @@ impl Stops {
                 .ptr_eq(&Arc::downgrade(&pending.cancelled))
             || (automatic
                 && (state.interrupt.is_some()
-                    || reservation
-                        .owner
-                        .as_deref()
-                        .is_none_or(|owner| state.gate.blocks(owner) || state.reserved(id, owner))))
+                    || reservation.owner.as_deref().is_none_or(|owner| {
+                        state.gate.blocks(owner) || state.reserved(id, owner, true)
+                    })))
         {
             return Err(STALE.into());
         }

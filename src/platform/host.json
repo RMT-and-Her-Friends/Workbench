@@ -46,6 +46,7 @@
       "services.clients.v1",
       "services.approvals.v1",
       "services.prepared.v1",
+      "services.shortcuts.v2",
       "process.v1",
       "sdk.workbench.v1",
       "sdk.lifecycle.v1",

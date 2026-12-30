@@ -17,6 +17,7 @@
           "services.bindings.v1",
           "services.clients.v1",
           "services.prepared.v1",
+          "services.shortcuts.v2",
           "services.identity.v1",
           "services.callerScope.v1",
           "services.initializers.v1",

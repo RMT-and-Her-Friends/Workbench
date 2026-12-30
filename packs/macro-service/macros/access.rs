@@ -400,6 +400,7 @@ impl Manager {
         let mut errors = HashMap::new();
         let mut grants = HashMap::new();
         if let Some(lib) = self.book.current() {
+            self.runs.tasks.instances.configure(lib);
             for (id, m) in macros(lib).filter(|(_, m)| enabled(&m["triggers"])) {
                 let result = if self.access.valid {
                     self.access
