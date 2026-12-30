@@ -1,22 +1,23 @@
 //! One writer per data home. Publish the intent before any external write,
 //! release the lock during the call, then settle that exact attempt. A crash
 //! can leave an unresolved intent, never a fresh opportunity to dispatch.
+mod store;
 #[cfg(test)]
 mod tests;
 use crate::domain::{
     AttemptReceipt, AttemptState, CallError, DispatchEvidence, OperationAttempt, OperationReceipt,
 };
-use crate::{plugins, tool_grants::Source};
-use rmt_workbench::storage;
+use crate::tool_grants::Source;
+use rmt_tool_contract::policy::digest;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{HashSet, VecDeque},
-    fs,
     path::{Path, PathBuf},
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
+use store::{MAX_SPENT, Shard};
 
 const UNAVAILABLE: &str = "无法核对工具操作记录，请检查数据目录。";
 const CONFLICT: &str = "工具操作已登记或条件发生变化，已阻止重复提交。请核对原操作。";
@@ -45,7 +46,7 @@ pub(super) fn owner(source: &Source, stamp: &str, spec: &Value) -> String {
 }
 
 pub(super) fn fingerprint(data: &impl Serialize) -> String {
-    plugins::digest(&serde_json::to_vec(data).expect("serializable tool binding"))
+    digest(&serde_json::to_vec(data).expect("serializable tool binding"))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -72,17 +73,14 @@ struct Bucket {
     records: VecDeque<Record>,
 }
 
-fn read(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, &'static str> {
-    match storage::read(path, limit) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.code == "notFound" => Ok(None),
-        _ => Err(UNAVAILABLE),
-    }
-}
-
 impl Bucket {
-    fn open(path: &Path) -> Result<Self, &'static str> {
-        let Some(bytes) = read(path, 1024 * 1024)? else {
+    fn begin(path: &Path, create: bool) -> Result<(Shard<'_>, Self), &'static str> {
+        let (shard, bytes) = Shard::begin(path, create)?;
+        Ok((shard, Self::decode(bytes)?))
+    }
+
+    fn decode(bytes: Option<Vec<u8>>) -> Result<Self, &'static str> {
+        let Some(bytes) = bytes else {
             return Ok(Self {
                 version: 1,
                 records: VecDeque::new(),
@@ -102,26 +100,21 @@ impl Bucket {
         Ok(data)
     }
 
-    fn save(&self, path: &Path) -> Result<(), &'static str> {
+    fn save(&self, shard: Shard<'_>) -> Result<(), &'static str> {
         let bytes = serde_json::to_vec(self).map_err(|_| UNAVAILABLE)?;
-        if bytes.len() > 1024 * 1024 {
-            return Err(UNAVAILABLE);
-        }
-        storage::write(path, &bytes).map_err(|_| UNAVAILABLE)
+        shard.commit(&bytes)
     }
 
     // Compact expired/evicted records to opaque IDs before removing them.
     // A truncated, unreadable or full spent-ID file closes this shard.
     fn reserve(
         &mut self,
-        path: &Path,
+        shard: &mut Shard<'_>,
         active: &HashSet<String>,
         id: &str,
         time: u64,
     ) -> Result<(), &'static str> {
-        const MAX_SPENT: usize = 16 * 1024 * 1024;
-        let spent_path = path.with_extension("spent");
-        let mut spent = read(&spent_path, MAX_SPENT)?.unwrap_or_default();
+        let mut spent = shard.archive()?;
         if !spent.len().is_multiple_of(32) {
             return Err(UNAVAILABLE);
         }
@@ -147,7 +140,7 @@ impl Bucket {
             return Err(UNAVAILABLE);
         }
         if before != spent.len() {
-            storage::write(&spent_path, &spent).map_err(|_| UNAVAILABLE)?;
+            shard.replace_archive(spent);
         }
         Ok(())
     }
@@ -170,13 +163,9 @@ impl Ledger {
         if !OperationAttempt::valid_id(id) {
             return Err(MISSING);
         }
-        let meta = fs::symlink_metadata(&self.root).map_err(|_| UNAVAILABLE)?;
-        if !meta.is_dir() || !rmt_local_path::ordinary(&meta) {
-            return Err(UNAVAILABLE);
-        }
         Ok(self
             .root
-            .join(format!("{}.json", &plugins::digest(id.as_bytes())[..2])))
+            .join(format!("{}.json", &digest(id.as_bytes())[..2])))
     }
 
     fn claim(
@@ -193,9 +182,8 @@ impl Ledger {
         if active.contains(id) {
             return Err(CONFLICT);
         }
-        fs::create_dir_all(&self.root).map_err(|_| UNAVAILABLE)?;
         let path = self.path(id)?;
-        let mut bucket = Bucket::open(&path)?;
+        let (mut shard, mut bucket) = Bucket::begin(&path, attempt.number == 1)?;
         let time = now();
         let record = if let Some(record) = bucket.records.iter_mut().find(|r| r.receipt.id == *id) {
             let last = record.receipt.attempts.last().ok_or(UNAVAILABLE)?;
@@ -212,7 +200,7 @@ impl Ledger {
             if attempt.number != 1 {
                 return Err(CONFLICT);
             }
-            bucket.reserve(&path, &active, id, time)?;
+            bucket.reserve(&mut shard, &active, id, time)?;
             bucket.records.push_back(Record {
                 owner: owner.to_owned(),
                 request: request.to_owned(),
@@ -229,7 +217,7 @@ impl Ledger {
             state: AttemptState::Unresolved,
             evidence: DispatchEvidence::Unconfirmed,
         });
-        bucket.save(&path)?;
+        bucket.save(shard)?;
         active.insert(id.clone());
         Ok(())
     }
@@ -246,7 +234,7 @@ impl Ledger {
             return Err(CONFLICT);
         }
         let path = self.path(&attempt.id)?;
-        let mut bucket = Bucket::open(&path)?;
+        let (shard, mut bucket) = Bucket::begin(&path, false)?;
         let last = bucket
             .records
             .iter_mut()
@@ -269,7 +257,7 @@ impl Ledger {
                 (state, e.evidence())
             }
         };
-        bucket.save(&path)
+        bucket.save(shard)
     }
 
     pub fn run(
@@ -296,7 +284,8 @@ impl Ledger {
         owners: &HashSet<String>,
     ) -> Result<OperationReceipt, &'static str> {
         let _active = self.active.lock().map_err(|_| UNAVAILABLE)?;
-        let data = Bucket::open(&self.path(id)?)?;
+        let path = self.path(id)?;
+        let data = Bucket::decode(Shard::inspect(&path)?)?;
         data.records
             .into_iter()
             .find(|r| r.receipt.id == id && owners.contains(&r.owner) && r.fresh(now()))

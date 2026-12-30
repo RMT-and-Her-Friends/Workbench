@@ -1,6 +1,7 @@
 // The same faulty provider is reached through both packaged services.
 // Count actual rows, model requests and persisted attempts independently.
 import assert from 'node:assert/strict'
+import {createHash} from 'node:crypto'
 import {once} from 'node:events'
 import {mkdir,mkdtemp,readdir,readFile,rm,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:http'
@@ -146,9 +147,17 @@ async function agent(){
 
 async function evidence(){
   const dir=path.join(home,'tool-receipts'),receipts=[]
-  for(const file of await readdir(dir)){
-    if(!file.endsWith('.json'))continue
-    const data=JSON.parse(await readFile(path.join(dir,file),'utf8'))
+  const readIndex=async()=>JSON.parse(await readFile(dir+'.index','utf8'))
+  const index=await readIndex()
+  assert.equal(index.version,1)
+  const files=await readdir(dir)
+  assert.deepEqual(files.sort(),Object.keys(index.shards).map(key=>key+'.json').sort())
+  for(const file of files){
+    const bytes=await readFile(path.join(dir,file))
+    const {details,archive}=index.shards[path.basename(file,'.json')]
+    assert.equal(createHash('sha256').update(bytes).digest('hex'),details)
+    assert.equal(archive,null)
+    const data=JSON.parse(bytes.toString('utf8'))
     receipts.push(...data.records.map(r=>r.receipt))
   }
   assert.equal(new Set(receipts.map(r=>r.id)).size,2)
@@ -160,6 +169,7 @@ async function evidence(){
   }
   await fresh()
   await close()
+  assert.deepEqual(await readIndex(),index,'restart must not issue or revise an operation')
   if(providerFailure)throw providerFailure
   assert.equal(turns,1)
   assert.equal(await rows(),'macro\nagent\n')
