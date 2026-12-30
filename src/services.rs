@@ -294,14 +294,6 @@ impl Cancellation {
     }
 }
 
-struct OwnerCheck {
-    admission: Admission,
-    authority: Activation,
-    request: Request,
-    probe: mpsc::Receiver<Value>,
-    until: Instant,
-}
-
 pub struct Hub {
     clients: worker::clients::Router,
     processes: process::Pool,
@@ -321,7 +313,6 @@ pub struct Hub {
     pub(crate) recovery_reviews: RecoveryReviews,
     pub(crate) prepared_reviews: PreparedReviews,
     check: Option<Check>,
-    owners: Vec<OwnerCheck>,
     inspections: Vec<discovery::Inspection>,
     maintenance: Instant,
 }
@@ -353,7 +344,6 @@ impl Hub {
             recovery_reviews: RecoveryReviews::default(),
             prepared_reviews: PreparedReviews::default(),
             check: None,
-            owners: Vec::new(),
             inspections: Vec::new(),
             maintenance: Instant::now(),
         };
@@ -530,7 +520,6 @@ impl Hub {
                 worker.issue(
                     method,
                     Value::Null,
-                    None,
                     Destination::Background(attempt, worker.provider().activation.admission()?),
                     now + Duration::from_secs(30),
                 )
@@ -619,7 +608,6 @@ impl Hub {
         if self.check.is_some()
             || self.clients_pending()
             || self.drains.values().any(drain::Wait::polling)
-            || !self.owners.is_empty()
             || !self.inspections.is_empty()
             || self.recoveries.values().any(recovery::Case::probing)
         {
@@ -638,27 +626,6 @@ impl Hub {
         if let Some(confirmed) = self.poll_drains() {
             // The wait continues to own its reservations until retirement.
             return Some((confirmed, vec![]));
-        }
-        let owners = std::mem::take(&mut self.owners);
-        for probe in owners {
-            if probe.admission.cancel.cancelled() {
-                continue;
-            }
-            if !self.directory.snapshot().active(&probe.authority) {
-                self.reject(&probe.request, "运行归属服务已变化，请重新核对。".into());
-                continue;
-            }
-            let value = match probe.probe.try_recv() {
-                Ok(value) => value["value"].clone(),
-                Err(mpsc::TryRecvError::Empty) if Instant::now() < probe.until => {
-                    self.owners.push(probe);
-                    continue;
-                }
-                _ => Value::Null,
-            };
-            if let Err(error) = self.route_inner(&probe.request, Some(value), probe.admission) {
-                self.reject(&probe.request, error)
-            }
         }
         let idle = self.check.as_mut()?.ready()?;
         let check = self.check.take().unwrap();
@@ -743,16 +710,11 @@ impl Hub {
         );
     }
     pub fn route(&mut self, req: &Request, admission: Admission) {
-        if let Err(error) = self.route_inner(req, None, admission) {
+        if let Err(error) = self.route_inner(req, admission) {
             self.reject(req, error)
         }
     }
-    fn route_inner(
-        &mut self,
-        req: &Request,
-        resolved_owner: Option<Value>,
-        admission: Admission,
-    ) -> Result<(), String> {
+    fn route_inner(&mut self, req: &Request, admission: Admission) -> Result<(), String> {
         if admission.cancel.cancelled() {
             return Ok(());
         }
@@ -864,27 +826,6 @@ impl Hub {
         if let Some(kind) = spec["picker"].as_str() {
             return self.output.pick(req.epoch.clone(), req.id, kind == "image");
         }
-        if resolved_owner.is_none()
-            && let Some(authority) = spec["runAuthority"].as_str()
-            && let Some(source) = catalog.legacy_runtime(authority)
-            && let Some(worker) = self.workers.get_mut(&source.slot())
-        {
-            if self.owners.len() >= 128 {
-                return Err("等待服务确认的请求过多".into());
-            }
-            if !catalog.runtime_enabled(worker.provider()) {
-                return Err("运行归属服务已变化，请重新核对。".into());
-            }
-            let probe = worker.probe("runtime.owner", json!({"runId":params["runId"]}))?;
-            self.owners.push(OwnerCheck {
-                admission,
-                authority: worker.provider().activation.clone(),
-                request: req.clone(),
-                probe,
-                until: until.min(Instant::now() + Duration::from_millis(1200)),
-            });
-            return Ok(());
-        }
         let Admission {
             prepared,
             cancel,
@@ -902,10 +843,6 @@ impl Hub {
             (Some(_), Some(offer)) => Some(Box::new(offer.bind(req, cancel.clone())?)),
             _ => return Err("没有与当前请求匹配的委托确认。".into()),
         };
-        let owner = resolved_owner
-            .as_ref()
-            .and_then(Value::as_str)
-            .map(str::to_owned);
         let initialize = self
             .background
             .get(&slot)
@@ -936,7 +873,6 @@ impl Hub {
         worker.issue(
             &format!("{name}.{action}"),
             params.clone(),
-            owner,
             Destination::Page(page),
             until,
         )

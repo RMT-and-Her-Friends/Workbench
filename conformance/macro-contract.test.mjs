@@ -25,7 +25,7 @@ test('the independently shipped v1 editor only needs core operations and a singl
   assert.deepEqual(contract.requires,['macro.v1'])
   assert.deepEqual(editor.frontend.requiresServices,{macro:1})
   assert.equal(editor.frontend.uses?.ai,undefined)
-  assert.deepEqual(editor.frontend.servicePermissions,{macro:['macro.v1','macro.assistance']})
+  assert.deepEqual(editor.frontend.servicePermissions,{macro:['macro.v1','macro.assistance','macro.disclose']})
   assert.deepEqual(new Set(editor.frontend.requiredOperations.macro),new Set(required))
   assert.ok(service.requires.capabilities.includes('services.shapes.v2'))
   const minimal=features(new Set(required))
@@ -37,11 +37,14 @@ test('the independently shipped v1 editor only needs core operations and a singl
 
 test('only optional assistance needs the extra scope and capture keeps a separate native review',()=>{
   const assistance=['advisors','suggest','adoptSuggestion','cancelSuggestion','captureSuggestion']
-  assert.deepEqual(operations.filter(([,rule])=>rule.requires?.includes('macro.assistance')).map(([op])=>op),assistance)
-  for(const name of assistance){
+  const remote=['externalAdvisors','prepareSuggestion','sendSuggestion']
+  const authorizedBy=scope=>new Set(operations.filter(([,rule])=>rule.requires?.includes(scope)).map(([op])=>op))
+  assert.deepEqual(authorizedBy('macro.disclose'),new Set(remote))
+  assert.deepEqual(authorizedBy('macro.assistance'),new Set([...assistance,...remote]))
+  for(const name of [...assistance,...remote]){
     const rule=contract.operations[name]
     assert.equal(rule.optional,true)
-    assert.deepEqual(rule.requires,['macro.v1','macro.assistance'])
+    assert.deepEqual(rule.requires,['macro.v1','macro.assistance',...remote.includes(name)?['macro.disclose']:[]])
     assert.ok(rule.params&&rule.result&&!rule.write&&!rule.delegation)
     assert.equal(rule.runAuthority,undefined)
   }
@@ -51,6 +54,18 @@ test('only optional assistance needs the extra scope and capture keeps a separat
   assert.equal(approval.target,'windowTitle')
   assert.deepEqual(Object.keys(approval.choices).sort(),['desktop','foreground','window'])
   assert.ok(service.requires.capabilities.includes('services.callerScope.v1'))
+  assert.ok(service.requires.capabilities.includes('services.prepared.v1'))
+  const send=contract.operations.sendSuggestion
+  assert.equal(send.approval.kind,'prepared')
+  assert.equal(send.approval.from,'prepareSuggestion')
+  assert.deepEqual(send.params,{type:'object',properties:{ticket:{type:'string'}},required:['ticket'],maxProperties:1})
+  assert.deepEqual(send.result,contract.operations.suggest.result)
+  assert.deepEqual(contract.operations.prepareSuggestion.params,contract.operations.suggest.params)
+  const adapter=manifest('macro-adapter').runtimeService
+  assert.equal(service.runtimeService.links.macroAssistant.contractId,adapter.contract.contractId)
+  const variants=adapter.contract.operations.suggest.params.anyOf
+  assert.deepEqual(variants.map(v=>v.properties.context),contract.operations.suggest.params.anyOf.map(v=>v.properties.context))
+  for(const branch of variants)assert.deepEqual(Object.keys(branch.properties).sort(),['context','images','offer','operationId','purpose'])
 })
 
 test('losing an optional operation disables only the UI actions that depend on it',()=>{

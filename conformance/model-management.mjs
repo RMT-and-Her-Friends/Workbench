@@ -30,7 +30,7 @@ export function modelManagement(app){
     await click(role('updates'))
     await click(row(name)+update('providers'))
     if(deny)app.denyNextReview('binding')
-    await click((channel?'[data-channel="'+channel+'"] ':'')+'[data-candidate="'+provider+'"] '+update('bind'))
+    await click((channel?'[data-channel="'+channel+'"]':'')+'[data-candidate="'+provider+'"] '+update('bind'))
     await wait('!document.querySelector(".updates-body").inert&&document.querySelector(".updates-status").textContent.length')
     const message=await ui('document.querySelector(".updates-status").textContent')
     if(deny)assert.match(message,/未批准|取消/)

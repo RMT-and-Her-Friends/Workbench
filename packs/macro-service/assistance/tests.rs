@@ -22,7 +22,7 @@ fn data_only_requests_drop_no_unknown_fields_or_unselected_images_silently() {
         (Purpose::Repair, failure()),
     ] {
         let review = Review::new(purpose, payload.clone(), vec![]).unwrap();
-        assert_eq!(review.context, payload);
+        assert_eq!(review.context(), &payload);
         let mut forged = payload.clone();
         forged["library"] = json!({"items":[]});
         assert!(Review::new(purpose, forged, vec![]).is_err());
@@ -58,14 +58,14 @@ fn only_an_approved_subset_of_actual_nonoverlapping_candidates_is_applied() {
     assert!(review.check(&response(&["C"])).is_err());
     let all = response(&["B", "A"]);
     review.check(&all).unwrap();
-    assert!(review.adopt(&all, &json!(["A", "B"])).is_err());
-    assert!(review.adopt(&response(&["B"]), &json!(["A"])).is_err());
+    assert!(review.select(&all, &json!(["A", "B"])).is_err());
+    assert!(review.select(&response(&["B"]), &json!(["A"])).is_err());
     assert_eq!(
-        review.adopt(&all, &json!(["B"])).unwrap(),
+        review.select(&all, &json!(["B"])).unwrap(),
         json!({"recording":[{"id":"B","start":1,"end":2}]})
     );
     assert_eq!(
-        review.adopt(&all, &json!(["A"])).unwrap(),
+        review.select(&all, &json!(["A"])).unwrap(),
         json!({"recording":[{"id":"A","start":1,"end":1},{"index":2}]})
     );
     let mut skipped = record();
@@ -84,13 +84,16 @@ fn repair_supplies_a_single_locator_and_never_a_retry_or_execution_decision() {
     let review = Review::new(Purpose::Repair, failure(), vec![]).unwrap();
     let one = json!({"summary":"定位","suggestions":[{"id":"C1","reason":"候选"},{"text":"下一步","reason":"文字"}]});
     review.check(&one).unwrap();
-    assert_eq!(review.adopt(&one, &json!([1])).unwrap(), json!({"id":"C1"}));
     assert_eq!(
-        review.adopt(&one, &json!([2])).unwrap(),
+        review.select(&one, &json!([1])).unwrap(),
+        json!({"id":"C1"})
+    );
+    assert_eq!(
+        review.select(&one, &json!([2])).unwrap(),
         json!({"text":"下一步"})
     );
     for bad in [json!([0]), json!([1, 2]), json!(["C1"]), json!([3])] {
-        assert!(review.adopt(&one, &bad).is_err())
+        assert!(review.select(&one, &bad).is_err())
     }
     for bad in [
         json!({"id":"C3"}),
@@ -112,7 +115,7 @@ fn edit_is_constrained_to_selected_positions_and_declared_writable_fields() {
     let good = response(json!({"index":1,"args":{"ms":10}}));
     review.check(&good).unwrap();
     assert_eq!(
-        review.adopt(&good, &json!([1])).unwrap(),
+        review.select(&good, &json!([1])).unwrap(),
         json!({"changes":[{"index":1,"args":{"ms":10}}]})
     );
     for args in [
@@ -136,7 +139,7 @@ fn independent_local_providers_are_narrow_rechecked_and_data_only() {
     use std::sync::{Arc, atomic::AtomicBool};
     for purpose in [Purpose::Edit, Purpose::Organize, Purpose::Repair] {
         let spec = advisor(purpose);
-        assert!(purpose.provider(&spec));
+        assert!(local::provider(purpose, &spec));
         for (field, value) in [
             ("group", json!("system")),
             ("localOnly", json!(false)),
@@ -152,17 +155,17 @@ fn independent_local_providers_are_narrow_rechecked_and_data_only() {
         ] {
             let mut changed = spec.clone();
             changed[field] = value;
-            assert!(!purpose.provider(&changed), "{field}");
+            assert!(!local::provider(purpose, &changed), "{field}");
         }
     }
     let mut legacy = advisor(Purpose::Edit);
     legacy["metadata"] =
         json!({"local.rmt.actions.v1":{"macro":true,"recording":{"mode":"organize"}}});
-    assert!(Purpose::Organize.provider(&legacy));
-    assert!(!Purpose::Edit.provider(&legacy));
-    assert!(!Purpose::Repair.provider(&legacy));
+    assert!(local::provider(Purpose::Organize, &legacy));
+    assert!(!local::provider(Purpose::Edit, &legacy));
+    assert!(!local::provider(Purpose::Repair, &legacy));
     legacy["metadata"] = json!({"local.rmt.actions.v1":{"macro":true,"repair":{"mode":"suggest"}}});
-    assert!(Purpose::Repair.provider(&legacy));
+    assert!(local::provider(Purpose::Repair, &legacy));
     let review = Review::new(Purpose::Edit, editing(), vec![]).unwrap();
     let entry = || crate::domain::Entry {
         spec: advisor(Purpose::Edit),
@@ -172,7 +175,9 @@ fn independent_local_providers_are_narrow_rechecked_and_data_only() {
             Ok(json!({"text":"{\"summary\":\"已检查\"}"}))
         }),
     };
-    let run = |id: &str, cancel: bool| review.local(vec![entry()], id, &AtomicBool::new(cancel));
+    let run = |id: &str, cancel: bool| {
+        local::suggest(&review, vec![entry()], id, &AtomicBool::new(cancel))
+    };
     assert_eq!(run("g-active", false).unwrap(), json!({"summary":"已检查"}));
     assert!(run("g-retired", false).is_err());
     assert!(run("g-active", true).is_err());
@@ -186,7 +191,7 @@ fn drafts_require_declared_branches_and_cannot_supply_execution_identity() {
     let review = Review::new(Purpose::Edit, context, vec![]).unwrap();
     let good = json!({"summary":"新增","steps":[{"action":"p/s/wait","args":{},"branches":{"body":[{"action":"return","value":null}]}}]});
     review.check(&good).unwrap();
-    assert!(review.adopt(&good, &json!([2])).is_err());
+    assert!(review.select(&good, &json!([2])).is_err());
     for (key, val) in [
         ("definition", json!("malicious")),
         ("id", json!("new")),
@@ -331,8 +336,7 @@ fn a_recording_screenshot_must_belong_to_one_selected_event_and_cannot_go_to_a_l
     assert!(recorded(vec![json!({"index":1,"image":broken})]).is_err());
     let stop = std::sync::atomic::AtomicBool::new(false);
     assert!(
-        review
-            .local(vec![], "active", &stop)
+        local::suggest(&review, vec![], "active", &stop)
             .unwrap_err()
             .contains("截图")
     );

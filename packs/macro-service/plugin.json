@@ -14,6 +14,9 @@
           "mcp.metadata.v1",
           "services.capabilities.v1",
           "services.approvals.v1",
+          "services.bindings.v1",
+          "services.clients.v1",
+          "services.prepared.v1",
           "services.identity.v1",
           "services.callerScope.v1",
           "services.initializers.v1",
@@ -32,6 +35,15 @@
         "permissions": ["data.private","data.exchange","window.session","tools.catalog","journal.write"],
         "taskSource": "macro",
         "provides": {"macro":1},
+        "links": {
+          "macroAssistant": {
+            "version": 1,
+            "publisher": "local.rmt",
+            "contractId": "rmt.macro-assistance/v1",
+            "operations": ["advisors","suggest"],
+            "permissions": ["macroAssistance.suggest"]
+          }
+        },
         "background": true,
         "contract": {
           "requires": ["macro.v1"],
@@ -40,6 +52,305 @@
           "resume": true,
           "quiesce": true,
           "operations": {
+            "externalAdvisors": {
+              "requires": ["macro.v1","macro.assistance","macro.disclose"],
+              "optional": true,
+              "timeout": 45000,
+              "params": {
+                "type": "object",
+                "properties": {"id":{"type":"string"},"purpose":{"type":"string","enum":["edit","organize","repair"]}},
+                "required": ["id","purpose"]
+              },
+              "result": {
+                "type": "object",
+                "properties": {
+                  "plugins": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {"type":"string"},
+                        "title": {"type":"string"},
+                        "plugin": {"type":"string"},
+                        "primary": {"type":"boolean"},
+                        "images": {"type":"boolean"},
+                        "destination": {"type":"string"}
+                      },
+                      "required": ["id","title","plugin","primary","images","destination"]
+                    }
+                  }
+                },
+                "required": ["plugins"]
+              }
+            },
+            "prepareSuggestion": {
+              "requires": ["macro.v1","macro.assistance","macro.disclose"],
+              "optional": true,
+              "timeout": 45000,
+              "params": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "id": {"type":"string"},
+                      "provider": {"type":"string"},
+                      "purpose": {"type":"string","enum":["edit"]},
+                      "context": {
+                        "type": "object",
+                        "properties": {
+                          "mode": {"type":"string","enum":["draft","edit","diagnose","inspect"]},
+                          "instruction": {"type":"string"},
+                          "steps": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "index": {"type":"integer"},
+                                "order": {"type":"string"},
+                                "action": {"type":"string"},
+                                "disabled": {"type":"boolean"},
+                                "op": {"type":"string"},
+                                "saveAs": {"type":"string"},
+                                "args": {"type":"object"},
+                                "value": {
+                                  "anyOf": [
+                                    {"type":"string"},
+                                    {"type":"boolean"},
+                                    {"type":"null"},
+                                    {"type":"number"},
+                                    {"type":"object"},
+                                    {"type":"array"}
+                                  ]
+                                }
+                              },
+                              "required": ["index","order","action"]
+                            }
+                          },
+                          "catalog": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "action": {"type":"string"},
+                                "title": {"type":"string"},
+                                "fields": {"type":"object"},
+                                "required": {"type":"array","items":{"type":"string"}},
+                                "results": {"type":"array","items":{"type":"string"}},
+                                "branches": {"type":"array","items":{"type":"string"}},
+                                "itemAs": {"type":"string"}
+                              },
+                              "required": ["action","fields","results"]
+                            }
+                          },
+                          "relations": {
+                            "type": "object",
+                            "properties": {
+                              "variables": {"type":"array","items":{"type":"object"}},
+                              "calls": {"type":"array","items":{"type":"object"}},
+                              "callers": {"type":"array","items":{"type":"object"}}
+                            },
+                            "required": ["variables","calls","callers"]
+                          },
+                          "failure": {"type":"string"}
+                        },
+                        "required": ["mode","instruction","steps","catalog"]
+                      },
+                      "working": {
+                        "type": "object",
+                        "properties": {
+                          "revision": {"type":"string"},
+                          "macroId": {"type":"string"},
+                          "targets": {"type":"array","items":{"type":"string"}}
+                        },
+                        "required": ["revision","macroId","targets"]
+                      }
+                    },
+                    "required": ["id","provider","purpose","context"]
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "id": {"type":"string"},
+                      "provider": {"type":"string"},
+                      "purpose": {"type":"string","enum":["organize"]},
+                      "context": {
+                        "type": "object",
+                        "properties": {
+                          "events": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "index": {"type":"integer"},
+                                "action": {"type":"string"},
+                                "source": {"type":"string"},
+                                "gapMs": {"type":"integer"},
+                                "window": {"anyOf":[{"type":"string"},{"type":"null"}]},
+                                "detail": {"anyOf":[{"type":"string"},{"type":"null"}]},
+                                "control": {"anyOf":[{"type":"string"},{"type":"null"}]}
+                              },
+                              "required": ["index","action","source","gapMs"]
+                            }
+                          },
+                          "candidates": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "id": {"type":"string"},
+                                "kind": {"type":"string"},
+                                "start": {"type":"integer"},
+                                "end": {"type":"integer"},
+                                "title": {"type":"string"}
+                              },
+                              "required": ["id","kind","start","end","title"]
+                            }
+                          }
+                        },
+                        "required": ["events","candidates"]
+                      },
+                      "frames": {
+                        "anyOf": [
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {"index":{"type":"integer"},"image":{"type":"string"}},
+                              "required": ["index","image"]
+                            }
+                          },
+                          {"type":"null"}
+                        ]
+                      }
+                    },
+                    "required": ["id","provider","purpose","context"]
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "id": {"type":"string"},
+                      "provider": {"type":"string"},
+                      "purpose": {"type":"string","enum":["repair"]},
+                      "context": {
+                        "type": "object",
+                        "properties": {
+                          "error": {"type":"string"},
+                          "scope": {"type":"string","enum":["window","foreground","desktop"]},
+                          "methods": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {"type":{"type":"string"},"label":{"anyOf":[{"type":"string"},{"type":"null"}]}},
+                              "required": ["type"]
+                            }
+                          },
+                          "candidates": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {"id":{"type":"string"},"title":{"type":"string"}},
+                              "required": ["id","title"]
+                            }
+                          }
+                        },
+                        "required": ["error","scope","methods","candidates"]
+                      },
+                      "runId": {"type":"string"},
+                      "failureTicket": {"type":"string"},
+                      "image": {"anyOf":[{"type":"string"},{"type":"null"}]},
+                      "selectors": {"type":"object"}
+                    },
+                    "required": ["id","provider","purpose","context","runId","failureTicket","selectors"]
+                  }
+                ]
+              },
+              "result": {
+                "type": "object",
+                "properties": {
+                  "review": {
+                    "type": "object",
+                    "properties": {"ticket":{"type":"string"},"summary":{"type":"array","items":{"type":"string"}}},
+                    "required": ["ticket","summary"]
+                  }
+                },
+                "required": ["review"]
+              }
+            },
+            "sendSuggestion": {
+              "requires": ["macro.v1","macro.assistance","macro.disclose"],
+              "optional": true,
+              "timeout": 690000,
+              "approval": {"kind":"prepared","from":"prepareSuggestion","notice":"仅向以下接收方发送本次核对的内容。可能产生模型费用，不会自动保存或执行建议。"},
+              "params": {"type":"object","properties":{"ticket":{"type":"string"}},"required":["ticket"],"maxProperties":1},
+              "result": {
+                "type": "object",
+                "properties": {
+                  "ticket": {"type":"string"},
+                  "summary": {"type":"string"},
+                  "plan": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "append": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {"id":{"type":"string"},"kind":{"type":"string","enum":["if","variable","return","tool","flow"]}},
+                              "required": ["id","kind"]
+                            }
+                          }
+                        },
+                        "required": ["append"]
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "replacements": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "index": {"type":"integer"},
+                                "id": {"type":"string"},
+                                "field": {"type":"string","enum":["value","args"]},
+                                "value": {
+                                  "anyOf": [
+                                    {"type":"string"},
+                                    {"type":"boolean"},
+                                    {"type":"null"},
+                                    {"type":"number"},
+                                    {"type":"object"},
+                                    {"type":"array"}
+                                  ]
+                                }
+                              },
+                              "required": ["index","id","field","value"]
+                            }
+                          }
+                        },
+                        "required": ["replacements"]
+                      }
+                    ]
+                  },
+                  "selection": {"type":"array","items":{"type":"integer"}},
+                  "suggestions": {
+                    "type": "array",
+                    "items": {
+                      "anyOf": [
+                        {"type":"object","properties":{"id":{"type":"string"},"reason":{"type":"string"}},"required":["id","reason"]},
+                        {
+                          "type": "object",
+                          "properties": {"text":{"type":"string"},"reason":{"type":"string"}},
+                          "required": ["text","reason"]
+                        }
+                      ]
+                    }
+                  }
+                },
+                "required": ["summary"]
+              }
+            },
             "advisors": {
               "requires": ["macro.v1","macro.assistance"],
               "optional": true,

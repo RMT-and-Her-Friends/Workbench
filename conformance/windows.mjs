@@ -305,6 +305,20 @@ function reviewDecision(run,{kind,text}){
     if(deny)delete run.denyReview
     return !deny
   }
+  if(reviewPipe&&process.env.RMT_TEST_SUITE==='assist'&&typeof text==='string'&&['binding','prepared'].includes(kind)){
+    text=text.replaceAll('\r\n','\n')
+    run.reviews.push({kind,text})
+    const deny=run.denyReview===kind
+    if(deny)delete run.denyReview
+    if(kind==='prepared'){
+      return !deny&&/^确认本次操作？\n请求插件　rmt-macro\n服务　macro\.sendSuggestion\n服务插件　rmt-macro-service\n内容指纹　[a-f0-9]{64}\n仅向以下接收方发送本次核对的内容。可能产生模型费用，不会自动保存或执行建议。\n辅助插件　rmt-macro-adapter\n模型服务　rmt-model-service\n/.test(text)&&
+        /\n地址　http:\/\/127\.0\.0\.1:\d+\/v1\n模型　sample\n(?:编辑辅助|录制整理|定位修复)　[^\n]+\n文字数据　\d+ 字节　截图　[01] 张\n\n如果没有主动核对本次请求，请选择取消。$/.test(text)
+    }
+    if(deny)return false
+    return /\n消费方　rmt-model-settings　[a-f0-9]{64}\n服务　model v1\n契约　local\.rmt \/ rmt\.model\/v1\n原选择　未选择\n新选择　rmt-model-service　[a-f0-9]{64}\n/.test(text)||
+      /\n消费方　rmt-macro-adapter　[a-f0-9]{64}\n服务通道　macroAssistant\n权限　\["model.infer"\]\n方法　\["targets","generate","generationStatus"\]\n服务　model v1\n契约　local\.rmt \/ rmt\.model\/v1\n原选择　未选择\n新选择　rmt-model-service　[a-f0-9]{64}\n/.test(text)||
+      /\n消费方　rmt-macro-service　[a-f0-9]{64}\n服务通道　macro\n权限　\["macroAssistance.suggest"\]\n方法　\["advisors","suggest"\]\n服务　macroAssistant v1\n契约　local\.rmt \/ rmt\.macro-assistance\/v1\n原选择　未选择\n新选择　rmt-macro-adapter　[a-f0-9]{64}\n/.test(text)
+  }
   if(reviewPipe&&process.env.RMT_TEST_SUITE==='model-settings'&&kind==='binding'&&typeof text==='string'){
     text=text.replaceAll('\r\n','\n')
     const exact=/\n消费方　(?:rmt-model-settings|probe)　[a-f0-9]{64}\n服务　model v1\n契约　local\.rmt \/ rmt\.model\/v1\n原选择　未选择\n新选择　rmt-model-service　[a-f0-9]{64}\n/.test(text)

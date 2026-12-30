@@ -15,6 +15,7 @@ use std::sync::{
 pub(crate) struct Message {
     pub raw: String,
     pub scope: Option<String>,
+    pub services: Option<crate::native::services::Services>,
     pub start: Option<PendingStart>,
     pub(crate) cancelled: Arc<AtomicBool>,
     gate: Option<u64>,
@@ -26,6 +27,7 @@ impl From<&str> for Message {
         Self {
             raw: raw.into(),
             scope: None,
+            services: None,
             start: None,
             cancelled: Default::default(),
             gate: None,
@@ -145,6 +147,7 @@ impl Inbox {
         match tx.try_send(Message {
             raw: frame.to_string(),
             scope: crate::native::caller_scope(frame).map(str::to_owned),
+            services: crate::native::services::Services::from_frame(frame),
             cancelled,
             start,
             gate,

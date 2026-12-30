@@ -60,8 +60,8 @@ pub fn validate(contract: &Value) -> Result<(), String> {
         .filter(|m| !m.is_empty() && m.len() <= MAX_METHODS)
         .ok_or(INVALID)?;
     for (name, rule) in operations {
-        // The old owner probe identifies its target by a bare service name.
-        // A published contract must never consult a legacy singleton this way.
+        // A historical declaration still participates in its original digest.
+        // It can never be added to a published contract or dispatched.
         if contract.get("publisher").is_some() && rule.get("runAuthority").is_some() {
             return Err(format!("方法 {name} 不能按旧服务名查询运行归属。"));
         }

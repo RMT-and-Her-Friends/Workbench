@@ -1,0 +1,253 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "rmt-macro-adapter",
+  "version": "1.0.0",
+  "displayName": "宏模型辅助",
+  "description": "使用独立选择的模型，为本次确认的编辑、录制或定位失败生成候选建议。",
+  "extensions": {
+    "local.rmt.workbench": {
+      "requires": {
+        "host": ">=1.2.0, <2.0.0",
+        "capabilities": ["services.bindings.v1","services.clients.v1","services.registration.v1","services.shapes.v2"]
+      },
+      "runtimeService": {
+        "api": 1,
+        "executable": "bin/rmt-macro-adapter.exe",
+        "permissions": [],
+        "provides": {"macroAssistant":1},
+        "links": {
+          "model": {
+            "version": 1,
+            "publisher": "local.rmt",
+            "contractId": "rmt.model/v1",
+            "operations": ["targets","generate","generationStatus"],
+            "permissions": ["model.infer"]
+          }
+        },
+        "contract": {
+          "publisher": "local.rmt",
+          "contractId": "rmt.macro-assistance/v1",
+          "requires": ["macroAssistance.suggest"],
+          "operations": {
+            "advisors": {
+              "params": {"type":"object","properties":{"purpose":{"type":"string","enum":["edit","organize","repair"]}},"required":["purpose"]},
+              "result": {
+                "type": "object",
+                "properties": {
+                  "offers": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {"type":"string"},
+                        "title": {"type":"string"},
+                        "primary": {"type":"boolean"},
+                        "destination": {
+                          "type": "object",
+                          "properties": {
+                            "provider": {"type":"string"},
+                            "connection": {"type":"string"},
+                            "recipient": {"type":"string"},
+                            "revision": {"type":"string"},
+                            "base": {"type":"string"},
+                            "model": {"type":"string"},
+                            "images": {"type":"boolean"}
+                          },
+                          "required": ["provider","connection","recipient","revision","base","model","images"]
+                        }
+                      },
+                      "required": ["id","title","primary","destination"]
+                    }
+                  }
+                },
+                "required": ["offers"]
+              }
+            },
+            "suggest": {
+              "timeout": 646000,
+              "params": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "operationId": {"type":"string"},
+                      "purpose": {"type":"string","enum":["edit"]},
+                      "offer": {"type":"string"},
+                      "context": {
+                        "type": "object",
+                        "properties": {
+                          "mode": {"type":"string","enum":["draft","edit","diagnose","inspect"]},
+                          "instruction": {"type":"string"},
+                          "steps": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "index": {"type":"integer"},
+                                "order": {"type":"string"},
+                                "action": {"type":"string"},
+                                "disabled": {"type":"boolean"},
+                                "op": {"type":"string"},
+                                "saveAs": {"type":"string"},
+                                "args": {"type":"object"},
+                                "value": {
+                                  "anyOf": [
+                                    {"type":"string"},
+                                    {"type":"boolean"},
+                                    {"type":"null"},
+                                    {"type":"number"},
+                                    {"type":"object"},
+                                    {"type":"array"}
+                                  ]
+                                }
+                              },
+                              "required": ["index","order","action"]
+                            }
+                          },
+                          "catalog": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "action": {"type":"string"},
+                                "title": {"type":"string"},
+                                "fields": {"type":"object"},
+                                "required": {"type":"array","items":{"type":"string"}},
+                                "results": {"type":"array","items":{"type":"string"}},
+                                "branches": {"type":"array","items":{"type":"string"}},
+                                "itemAs": {"type":"string"}
+                              },
+                              "required": ["action","fields","results"]
+                            }
+                          },
+                          "relations": {
+                            "type": "object",
+                            "properties": {
+                              "variables": {"type":"array","items":{"type":"object"}},
+                              "calls": {"type":"array","items":{"type":"object"}},
+                              "callers": {"type":"array","items":{"type":"object"}}
+                            },
+                            "required": ["variables","calls","callers"]
+                          },
+                          "failure": {"type":"string"}
+                        },
+                        "required": ["mode","instruction","steps","catalog"]
+                      },
+                      "images": {"type":"array","items":{"type":"string"}}
+                    },
+                    "required": ["operationId","purpose","offer","context","images"]
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "operationId": {"type":"string"},
+                      "purpose": {"type":"string","enum":["organize"]},
+                      "offer": {"type":"string"},
+                      "context": {
+                        "type": "object",
+                        "properties": {
+                          "events": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "index": {"type":"integer"},
+                                "action": {"type":"string"},
+                                "source": {"type":"string"},
+                                "gapMs": {"type":"integer"},
+                                "window": {"anyOf":[{"type":"string"},{"type":"null"}]},
+                                "detail": {"anyOf":[{"type":"string"},{"type":"null"}]},
+                                "control": {"anyOf":[{"type":"string"},{"type":"null"}]}
+                              },
+                              "required": ["index","action","source","gapMs"]
+                            }
+                          },
+                          "candidates": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "id": {"type":"string"},
+                                "kind": {"type":"string"},
+                                "start": {"type":"integer"},
+                                "end": {"type":"integer"},
+                                "title": {"type":"string"}
+                              },
+                              "required": ["id","kind","start","end","title"]
+                            }
+                          }
+                        },
+                        "required": ["events","candidates"]
+                      },
+                      "images": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {"index":{"type":"integer"},"image":{"type":"string"}},
+                          "required": ["index","image"]
+                        }
+                      }
+                    },
+                    "required": ["operationId","purpose","offer","context","images"]
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "operationId": {"type":"string"},
+                      "purpose": {"type":"string","enum":["repair"]},
+                      "offer": {"type":"string"},
+                      "context": {
+                        "type": "object",
+                        "properties": {
+                          "error": {"type":"string"},
+                          "scope": {"type":"string","enum":["window","foreground","desktop"]},
+                          "methods": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {"type":{"type":"string"},"label":{"anyOf":[{"type":"string"},{"type":"null"}]}},
+                              "required": ["type"]
+                            }
+                          },
+                          "candidates": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {"id":{"type":"string"},"title":{"type":"string"}},
+                              "required": ["id","title"]
+                            }
+                          }
+                        },
+                        "required": ["error","scope","methods","candidates"]
+                      },
+                      "images": {"type":"array","items":{"type":"string"}}
+                    },
+                    "required": ["operationId","purpose","offer","context","images"]
+                  }
+                ]
+              },
+              "result": {
+                "type": "object",
+                "properties": {
+                  "summary": {"type":"string"},
+                  "suggestions": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {"id":{"type":"string"},"text":{"type":"string"},"reason":{"type":"string"}},
+                      "required": ["reason"]
+                    }
+                  },
+                  "steps": {"type":"array","items":{"type":"object","properties":{"action":{"type":"string"}},"required":["action"]}},
+                  "changes": {"type":"array","items":{"type":"object","properties":{"index":{"type":"integer"}},"required":["index"]}}
+                },
+                "required": ["summary"]
+              }
+            }
+          },
+          "events": {}
+        }
+      }
+    }
+  }
+}

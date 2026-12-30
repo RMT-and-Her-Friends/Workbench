@@ -326,8 +326,8 @@ try {
   // Withhold two revoke acknowledgements, including the retry on send.
   // An unacknowledged selection must not consume the draft or reach the model.
   await chat.eval(`import('./protocol.js').then(async ({request})=>{
-    const denied=await request('ai.macroEditor').then(()=>false,e=>e.detail?.includes('未授权'))
-    if(!denied)throw Error('chat must not inherit macro assistance privileges')
+    const denied=await request('ai.assistance').then(()=>false,e=>e.detail?.includes('未授权'))
+    if(!denied)throw Error('chat must not inherit one-shot model permissions')
     await request('ai.history')
     window.failedRevokes=0
     const {services}=(await import('https://modules.invalid/sdk/workspace.js')).contextFor()

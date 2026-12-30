@@ -78,6 +78,7 @@ export function organizer({list,rows,tools,names,steps,uuid,submit,timeline,hint
     if(!dialog.open)return
     service=api
     options=api.settings
+    if(options.unavailable&&mode==='raw')hint.textContent=options.unavailable+' 仍可选择本地整理。'
     for(const p of options.plugins)tab(p.id,p.title+' · '+p.plugin)
   },e=>{
     if(dialog.open&&mode==='raw')hint.textContent=(e.detail||e.message||detail(e))+' 仍可选择本地整理。'

@@ -16,6 +16,7 @@ path = "main.rs"
 [dependencies]
 rmt-protocol.workspace = true
 rmt-runtime.workspace = true
+rmt-macro-assistance = { path = "../macro-assistance" }
 rmt-service-sdk = { path = "../../sdk/native" }
 rmt-tool-contract.workspace = true
 rmcp.workspace = true

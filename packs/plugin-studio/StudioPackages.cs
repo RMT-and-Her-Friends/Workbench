@@ -131,7 +131,7 @@ class StudioPackages {
                     case "studiozip.unpack": value=Import(Value(p,"data") as string); break;
                     case "studiozip.check": value=new {available=true}; break;
                     case "runtime.idle": value=true;break;
-                    case "runtime.owner": case "runtime.hide": case "runtime.background":value=null;break;
+                    case "runtime.hide": case "runtime.background":value=null;break;
                     default: throw new InvalidDataException("不支持的打包操作。");
                 }
                 Reply(new {id=id,value=value});

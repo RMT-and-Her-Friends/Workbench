@@ -55,16 +55,11 @@ fn clean_png(value: &mut Value, stop: &AtomicBool) -> Result<(), String> {
 }
 
 impl Review {
-    #[cfg(test)]
-    pub(super) fn new(
-        purpose: Purpose,
-        context: Value,
-        images: Vec<Value>,
-    ) -> Result<Self, String> {
+    pub fn new(purpose: Purpose, context: Value, images: Vec<Value>) -> Result<Self, String> {
         Self::read(purpose, context, images, &AtomicBool::new(false))
     }
 
-    pub(super) fn read(
+    pub fn read(
         purpose: Purpose,
         context: Value,
         images: Vec<Value>,

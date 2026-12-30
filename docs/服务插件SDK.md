@@ -31,7 +31,7 @@
 }
 ```
 
-`publisher` 是契约的发布命名空间，使用小写英文、数字、连字符组成的段，点号分隔，段首尾不能用连字符，整串最多 128 字节。它参与注册摘要。不同安装可实现相同的发布者、契约标识及主版本。发布者字符串不能证明安装来源，仍须独立核对实现、行为和权限。新契约禁止用旧的 `runAuthority` 按服务名查询运行归属。
+`publisher` 是契约的发布命名空间，使用小写英文、数字、连字符组成的段，点号分隔，段首尾不能用连字符，整串最多 128 字节。它参与注册摘要。不同安装可实现相同的发布者、契约标识及主版本。发布者字符串不能证明安装来源，仍须独立核对实现、行为和权限。宿主不再按服务名跨服务查询运行归属。旧 `runAuthority` 声明仅用于识别旧契约，受影响的方法从发现中排除并拒绝执行。
 
 在消费方的 `frontend` 中合并以下字段，把 `meter` 作为必需服务。只在某项功能中使用时改用 `uses` 并主动处理不可用状态，移除 `requiredOperations` 中对应的条目。
 
@@ -311,6 +311,10 @@ button.onclick = async () => {
 
 ## 让任意插件调用模型
 
+新调用方使用[独立模型服务](模型服务协议.md)，按本次绑定的安装、连接、接收方、模型和配置版本发送。可参考[独立适配插件](../packs/macro-adapter/model.rs)。
+
+### 旧消费者的单次文本生成
+
 AI 服务 1.5.0 起提供通用的单次文本生成。插件决定发哪些数据、让模型生成什么以及如何校验和使用结果。例如，表格插件可以生成公式，插件开发助手可以生成源码。增加新用途无需在 AI 服务或工作台登记场景。要生成文件，由调用方把返回的文本或结构化数据转换为相应格式。
 
 在调用方的 `frontend` 中声明可选依赖。保持其他功能在未安装 AI 服务时可用。
@@ -389,7 +393,7 @@ async function generate(ctx, prompt, confirmSend, stopButton) {
 | `tools.remember` | 在支持保存授权的工具上提供 `await tool.remember()`，仅在用户确认后调用 |
 | `service.inputs` | 配合 `services.inputs.v1` 和 `runtimeService.inputs` 声明所需的输入槽。仅本次安装的明确绑定生效 |
 
-`contract.operations` 以方法名为键，可覆盖 `requires`，标注 `write` 或配置 `timeout`，单位为毫秒。默认 30000，范围 100 至 1800000。`approval` 可声明宿主检查的决定、授权或导入，`picker` 可使用系统文件或图片选择器，旧契约的 `runAuthority` 指向负责核实运行归属的旧服务。具体字段见[清单校验](../src/plugins/service.rs)。
+`contract.operations` 以方法名为键，可覆盖 `requires`，标注 `write` 或配置 `timeout`，单位为毫秒。默认 30000，范围 100 至 1800000。`approval` 可声明宿主检查的决定、授权或导入，`picker` 可使用系统文件或图片选择器。具体字段见[清单校验](../src/plugins/service.rs)。
 
 ### 取得服务资料
 
@@ -462,12 +466,12 @@ Node.js 的 `ctx.storage` 和 Rust 的 `ServiceContext.storage` 对应同一份�
 ## 任务和生命周期
 
 - `serve(name, version, activate)` 先检查握手。`activate` 只做注册与本地初始化。宿主收到就绪消息后才会处理平台调用。在服务方法或后台回调里调用工具、创建任务及写日志。
-- `ctx.register(method, (params, {signal, owner, emit}) => ...)` 注册方法。`signal` 对应该次请求，`owner` 来自宿主对运行归属的查询。在请求中用 `emit(topic, data)`，后台工作用 `ctx.emit(topic, data)`。SDK 自动加上服务名前缀。
+- `ctx.register(method, (params, {signal, emit}) => ...)` 注册方法。`signal` 对应该次请求。在请求中用 `emit(topic, data)`，后台工作用 `ctx.emit(topic, data)`。SDK 自动加上服务名前缀。
 - 使用 `publisher` 时，`taskSource` 是当前实现内部的声明。平台生成 `service:` 开头的来源，任务控制仍以快照中的公共任务 ID 和原连接为准。
 - 声明 `taskSource` 后，对依赖宿主控制的工作用 `await ctx.tasks.admit(info, {signal})`。旧的 `ctx.tasks.start(info)` 只上报，不等待接纳。`info` 可指定 `id`，默认生成本地运行 ID。`task.update({stage, step, state})` 上报进度。未知总量时只传真实阶段。`task.finish('success' | 'error' | 'stopped', result)` 提交实际结果。
 - 停止回调完成后才会标记已停止。停止异步操作时，回调应等待执行器确认。若等待期间任务已经自然完成，保留完成结果。暂停和继续需成对提供。`ctx.tasks.activity({name, state: 'skipped', result})` 可记录跳过的触发。
 - `ctx.on('background', fn)` 接收后台初始化请求。需声明 `background: true`。只有服务的 `contract.initializer` 与工作区的 `frontend.initializesServices` 双方声明一致，且唯一工作区有权限并要求相同主版本时，宿主才会等待工作区。`ctx.on('hide', fn)` 在工作台隐藏时处理后台服务的临时资源。`ctx.on('idle', fn)` 可额外检查是否允许停用，返回布尔值。
-- `ctx.on('owner', ({runId}) => ...)` 为运行返回归属标识，未知时返回 `null`。`ctx.signal` 在服务关闭或连接中断时触发。用 `ctx.onDispose(fn)` 或从 `activate` 返回清理函数。及时保存重要修改，进程退出时的清理时间有限。
+- 任务归属由执行器在登记时给出，后续交互按登记和接管回执核验。`ctx.signal` 在服务关闭或连接中断时触发。用 `ctx.onDispose(fn)` 或从 `activate` 返回清理函数。及时保存重要修改，进程退出时的清理时间有限。
 
 例如服务声明 `"background": true`，在 `contract` 内写入 `"initializer": "ready"` 和 `"operations": {"ready": {}}`。工作区声明 `"requiresServices": {"timer": 1}` 和 `"initializesServices": {"timer": "ready"}` 并申请操作所需权限。两边都声明宿主能力 `services.initializers.v1`。宿主最多等候 12 秒，只有指定工作区的成功回执能免去后台回调。普通消费者不会推迟启动。工作区声明的必需方法还须出现在该调用方可见的服务方法列表中。服务仍需使初始化幂等，处理回执丢失与延迟到达。
 
@@ -804,12 +808,12 @@ ctx.register('save', async (_params, {delegate}) => {
 | 消息 | 处理方式 |
 | --- | --- |
 | 宿主握手 | 读取 `api`、`service`、`version`、`permissions` 和按声明提供的 `taskSource`、`root`、`window`。旧协议核对后发送 `{"op":"ready","api":1,"service":"timer"}`。请求 `registration: 1` 时按[注册协议](#核对进程实际注册的能力)补充版本和注册表 |
-| 调用 | 读取 `id`、`method`（如 `timer.start`）、`params` 和可选 `owner`。回复 `{"id":1,"value":...}` 或 `{"id":1,"error":{"code":"service","detail":"..."}}`。无返回数据时显式发送 `value: null`。缺失结果不能确认写入成功，`notDispatched` 仅由宿主判定 |
+| 调用 | 读取 `id`、`method`（如 `timer.start`）和 `params`。回复 `{"id":1,"value":...}` 或 `{"id":1,"error":{"code":"service","detail":"..."}}`。无返回数据时显式发送 `value: null`。缺失结果不能确认写入成功，`notDispatched` 仅由宿主判定 |
 | 服务事件 | 发送 `{"event":"timer.elapsed","data":...}`。事件名以服务名及点号开头 |
 | 原生任务 | 需确认时按[登记协议](#登记与核对任务)执行。旧上报使用字符串 `id`，例如 `{"op":"task","start":true,"id":"…","name":"倒计时","kind":"服务任务","state":"running","canStop":true}`。后续使用同一字符串，省略 `start`。旧协议不会收到登记回执，连接内每次执行须使用新的字符串。 |
 | 控制与取消 | `{"control":"stop","run":"…"}` 针对一次运行。`{"cancel":1}` 针对调用 ID。两者分开处理 |
 | 宿主代理 | 服务通过 `op` 和连接内唯一的 `rpc` 请求平台能力。宿主返回相同 `rpc` 与 `result` 或 `error`。`rpc` 和方法请求的 `id` 分开管理 |
-| 生命周期 | 处理 `runtime.background`、声明支持时的 `runtime.resume`、`runtime.hide`、`runtime.idle`、`runtime.owner` 以及按声明支持的 `runtime.quiesce`、`runtime.drain` 和 `runtime.drained` 请求。收到 `{"shutdown":true}` 或输入流关闭后释放资源并退出 |
+| 生命周期 | 处理 `runtime.background`、声明支持时的 `runtime.resume`、`runtime.hide`、`runtime.idle` 以及按声明支持的 `runtime.quiesce`、`runtime.drain` 和 `runtime.drained` 请求。收到 `{"shutdown":true}` 或输入流关闭后释放资源并退出 |
 
 1.0.0 起，服务自行调用 `skill` 并处理正文。宿主不再接受 `expand` 请求。旧环境权限、`environment` 名称清单和字符串形式的 `approval` 已停用。旧安装保留文件和启用偏好，可在目录查看兼容性问题、升级或卸载。更新至新协议前无法启动。旧输入、旧授权不会转换成新绑定。若升级预演发现用户独立安装且启用的包不兼容，请先更新或停用该包。默认预装不会自动接管已选择的其他服务。
 

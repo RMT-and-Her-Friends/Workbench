@@ -16,8 +16,21 @@ export async function openAssistant(services,purpose){
   if(!api)throw Error('未启用宏服务。')
   if(!['advisors','suggest','adoptSuggestion','cancelSuggestion'].every(op=>api.supports(op)))
     throw Error('当前宏服务未提供完整的'+title+'能力。')
-  const settings=await api.call('advisors',{id:crypto.randomUUID(),purpose})
-  if(!Array.isArray(settings?.plugins))throw Error(title+'配置无效。')
+  const local=await api.call('advisors',{id:crypto.randomUUID(),purpose})
+  if(!Array.isArray(local?.plugins))throw Error(title+'配置无效。')
+  const settings={plugins:[...local.plugins]}
+  const external=new Set()
+  if(['externalAdvisors','prepareSuggestion','sendSuggestion'].every(op=>api.supports(op))){
+    try{
+      const {plugins}=await api.call('externalAdvisors',{id:crypto.randomUUID(),purpose})
+      if(!Array.isArray(plugins)||!plugins.every(p=>p.id&&p.plugin&&p.destination&&typeof p.images==='boolean'))
+        throw Error('接收方信息不完整。')
+      for(const p of plugins)external.add(p.id)
+      settings.plugins.push(...plugins)
+    }catch{
+      settings.unavailable='外部辅助不可用，请检查辅助插件和模型连接的选择。'
+    }
+  }
   const sources=new Map(settings.plugins.map(p=>[p.id,p]))
   if(sources.size!==settings.plugins.length)throw Error(title+'提供方重复。')
   const pending=new Map()
@@ -26,10 +39,19 @@ export async function openAssistant(services,purpose){
     const source=sources.get(provider)
     if(!source||pending.has(id))throw Error('提供方或请求已变化，请重新选择。')
     if(!source.images&&(data.frames?.length||data.image))throw Error('此插件不接收截图。')
-    const current={}
+    const current={control:new AbortController()}
+    const {signal}=current.control
+    const remote=external.has(provider)
     pending.set(id,current)
     try{
-      const result=await api.call('suggest',{...data,purpose})
+      let result
+      if(remote){
+        const prepared=await api.call('prepareSuggestion',{...data,purpose},{signal})
+        if(pending.get(id)!==current)throw Error('请求已取消。')
+        const ticket=prepared?.review?.ticket
+        if(!ticket||typeof ticket!=='string')throw Error('未获得本次发送预览，请重新核对。')
+        result=await api.call('sendSuggestion',{ticket},{signal})
+      }else result=await api.call('suggest',{...data,purpose},{signal})
       if(pending.get(id)!==current)throw Error('请求已取消。')
       const {ticket,...preview}=result
       if(!ticket){
@@ -40,19 +62,23 @@ export async function openAssistant(services,purpose){
         if(pending.get(id)!==current||current.used)throw Error('本次预览已失效。')
         current.used=true
         try{
-          const accepted=await api.call('adoptSuggestion',{id,ticket,selection})
+          const accepted=await api.call('adoptSuggestion',{id,ticket,selection},{signal})
           if(pending.get(id)!==current)throw Error('请求已取消。')
           return accepted
         }finally{if(pending.get(id)===current)pending.delete(id)}
       }}
     }catch(error){
-      if(pending.get(id)===current)pending.delete(id)
+      if(pending.get(id)===current){
+        pending.delete(id)
+        if(remote)await api.call('cancelSuggestion',{id}).catch(()=>{})
+      }
       throw error
     }
   }
   return Object.freeze({
     settings,execute,
     cancel(id){
+      pending.get(id)?.control.abort()
       pending.delete(id)
       return api.call('cancelSuggestion',{id})
     },

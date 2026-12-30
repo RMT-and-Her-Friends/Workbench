@@ -437,7 +437,6 @@ impl Job {
             worker.issue(
                 &format!("{}.{operation}", self.service),
                 self.params.take(),
-                None,
                 Destination::Peer(Box::new(peer)),
                 until,
             )?;

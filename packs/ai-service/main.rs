@@ -48,7 +48,6 @@ fn main() -> Result<(), String> {
             return;
         }
 
-        let repair_owner = v["owner"].as_str().map(str::to_owned);
         let selected = native::skills::take(&mut v);
         let Ok(request) = serde_json::from_value::<host::Request>(v) else {
             return;
@@ -58,7 +57,7 @@ fn main() -> Result<(), String> {
             Ok(skills) if skills.is_empty() || request.method == "ai.generate" => skills,
             _ => return reply(&Proxy, "runtime", id, Err("本次技能使用范围无效。".into())),
         };
-        if let Some(result) = inbox.dispatch(&tx, request, repair_owner, cancelled, selected) {
+        if let Some(result) = inbox.dispatch(&tx, request, cancelled, selected) {
             reply(&Proxy, "runtime", id, result)
         }
     });

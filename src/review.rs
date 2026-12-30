@@ -335,7 +335,6 @@ fn grant_summary(runtime: &Value) -> String {
         ),
         ("approval", "请求授权确认"),
         ("picker", "文件选择"),
-        ("runAuthority", "查询运行归属"),
     ] {
         if c["operations"]
             .as_object()

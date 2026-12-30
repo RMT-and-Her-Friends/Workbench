@@ -1,12 +1,15 @@
 //! Each preview belongs to the receiving connection, caller page and request.
 //! It can produce a change to the working copy once. Only macro.put can save.
+mod ledger;
 use super::{editor::Editor, *};
+use crate::native::services::Services;
 use crate::{
     host::{self, Proxy, Request},
     macro_engine::Repair,
     macros::{Manager, library},
     mcp::Registry,
 };
+use ledger::Desk;
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -54,7 +57,7 @@ impl Environment {
     fn editor(&self, review: &Review, working: &Value, adopting: bool) -> Result<Editor, String> {
         let item = library::assistance_item(&self.root, working, adopting)?;
         Editor::bind(
-            &review.context,
+            review.context(),
             working,
             &item,
             &self.registry.action_specs()?,
@@ -67,8 +70,10 @@ impl Environment {
         params: &Value,
         repair: Option<Failure>,
     ) -> Result<Binding, String> {
-        match review.purpose {
-            Purpose::Edit if matches!(review.context["mode"].as_str(), Some("draft" | "edit")) => {
+        match review.purpose() {
+            Purpose::Edit
+                if matches!(review.context()["mode"].as_str(), Some("draft" | "edit")) =>
+            {
                 let working = params["working"].clone();
                 let editor = self.editor(review, &working, false)?;
                 Ok(Binding::Editor {
@@ -88,18 +93,16 @@ impl Environment {
         }
     }
 
-    fn current(&self, proposal: &Proposal, adopting: bool) -> Result<Option<Editor>, String> {
-        require(
-            proposal
-                .review
-                .purpose
-                .current(&self.registry.assistants(), &proposal.advisor),
-            STALE,
-        )?;
-        match &proposal.binding {
+    fn check_binding(
+        &self,
+        review: &Review,
+        binding: &Binding,
+        adopting: bool,
+    ) -> Result<Option<Editor>, String> {
+        match binding {
             Binding::None => Ok(None),
             Binding::Editor { working, stamp } => {
-                let editor = self.editor(&proposal.review, working, adopting)?;
+                let editor = self.editor(review, working, adopting)?;
                 require(&editor.stamp() == stamp, STALE)?;
                 Ok(Some(editor))
             }
@@ -109,13 +112,51 @@ impl Environment {
             }
         }
     }
+}
+enum Source {
+    Local(String),
+    External(String),
+}
+struct Draft {
+    review: Review,
+    binding: Binding,
+    advisor: Source,
+}
 
-    fn suggest(
+struct Call<'a> {
+    env: &'a Environment,
+    services: Option<Services>,
+    stop: &'a Arc<AtomicBool>,
+}
+impl Call<'_> {
+    fn current(&self, proposal: &Proposal, adopting: bool) -> Result<Option<Editor>, String> {
+        match &proposal.advisor {
+            Source::Local(selection) => require(
+                local::current(
+                    proposal.review.purpose(),
+                    &self.env.registry.assistants(),
+                    selection,
+                ),
+                STALE,
+            )?,
+            Source::External(selection) => {
+                external::select(
+                    self.services,
+                    proposal.review.purpose(),
+                    selection,
+                    self.stop,
+                )?;
+            }
+        }
+        self.env
+            .check_binding(&proposal.review, &proposal.binding, adopting)
+    }
+    fn prepare(
         &self,
         key: Key,
         mut params: Value,
         repair: Option<Failure>,
-        stop: &Arc<AtomicBool>,
+        remote: bool,
     ) -> Result<Value, String> {
         let purpose = purpose(&params)?;
         let images = match purpose {
@@ -163,21 +204,58 @@ impl Environment {
                 }
             }
         };
-        let mut review = Review::read(purpose, params["context"].take(), images, stop)?;
-        let binding = self.bind(&review, &params, repair)?;
-        let advisor = params["provider"].as_str().ok_or(INVALID)?.to_string();
-        let answer = review.local(self.registry.assistants(), &advisor, stop)?;
-        // The ledger has no need for images, recording details or locators.
-        review.images.clear();
-        if purpose != Purpose::Edit {
-            review.context = Value::Null;
+
+        let review = Review::read(purpose, params["context"].take(), images, self.stop)?;
+        let binding = self.env.bind(&review, &params, repair)?;
+        let id = params["provider"].as_str().ok_or(INVALID)?.to_owned();
+        if !remote {
+            let answer = local::suggest(&review, self.env.registry.assistants(), &id, self.stop)?;
+            return self.finish(
+                key,
+                Draft {
+                    review,
+                    binding,
+                    advisor: Source::Local(id),
+                },
+                answer,
+            );
         }
+        let (_, choice) = external::select(self.services, purpose, &id, self.stop)?;
+        let summary = choice.summary(&review)?;
+        let data = Draft {
+            review,
+            binding,
+            advisor: Source::External(id),
+        };
+        let ticket = Desk::stage(&self.env.desk, key, data, self.stop.clone())?;
+        Ok(json!({"review":{"ticket":ticket,"summary":summary}}))
+    }
+
+    fn send(&self, key: Key, draft: Draft) -> Result<Value, String> {
+        let Source::External(id) = &draft.advisor else {
+            return Err(STALE.into());
+        };
+        let selected = external::select(self.services, draft.review.purpose(), id, self.stop)?;
+        self.env
+            .check_binding(&draft.review, &draft.binding, false)?;
+        let answer = external::suggest(selected, &draft.review, &key.1, self.stop)?;
+        self.finish(key, draft, answer)
+    }
+    fn finish(&self, key: Key, draft: Draft, answer: Value) -> Result<Value, String> {
+        let Draft {
+            mut review,
+            binding,
+            advisor,
+        } = draft;
+        let purpose = review.purpose();
+        // The ledger has no need for images, recording details or locators.
+        review.discard_disclosed();
         let proposal = Proposal {
             review,
             answer,
             advisor,
             binding,
-            cancelled: stop.clone(),
+            cancelled: self.stop.clone(),
             node_seed: rmt_runtime::storage::unique(),
             ticket: rmt_runtime::token().map_err(|_| BUSY)?,
             at: Instant::now(),
@@ -189,7 +267,7 @@ impl Environment {
             if all.is_empty() {
                 return Ok(reply);
             }
-            let changes = proposal.review.adopt(&proposal.answer, &json!(all))?;
+            let changes = proposal.review.select(&proposal.answer, &json!(all))?;
             reply["plan"] = editor.apply(&changes, &proposal.node_seed)?;
             reply["selection"] = json!(all);
             true
@@ -203,7 +281,8 @@ impl Environment {
         };
         if can_adopt {
             reply["ticket"] = json!(proposal.ticket);
-            self.desk
+            self.env
+                .desk
                 .lock()
                 .map_err(|_| STALE)?
                 .publish(key, proposal)?;
@@ -213,7 +292,7 @@ impl Environment {
 
     fn adopt(&self, proposal: Proposal, selected: &Value) -> Result<Value, String> {
         let editor = self.current(&proposal, true)?;
-        let chosen = proposal.review.adopt(&proposal.answer, selected)?;
+        let chosen = proposal.review.select(&proposal.answer, selected)?;
         if let Some(editor) = editor {
             return editor.apply(&chosen, &proposal.node_seed);
         }
@@ -227,7 +306,7 @@ impl Environment {
 struct Proposal {
     review: Review,
     answer: Value,
-    advisor: String,
+    advisor: Source,
     binding: Binding,
     cancelled: Arc<AtomicBool>,
     // Stable between preview and adoption. The one-use ticket never enters the document.
@@ -237,7 +316,7 @@ struct Proposal {
 }
 impl Proposal {
     fn edit_selection(&self) -> Vec<usize> {
-        let count = if self.review.context["mode"] == "draft" {
+        let count = if self.review.context()["mode"] == "draft" {
             usize::from(
                 self.answer["steps"]
                     .as_array()
@@ -247,36 +326,6 @@ impl Proposal {
             self.answer["changes"].as_array().map_or(0, Vec::len)
         };
         (1..=count).collect()
-    }
-}
-
-#[derive(Default)]
-struct Desk(BTreeMap<Key, Proposal>);
-impl Desk {
-    fn sweep(&mut self) {
-        self.0
-            .retain(|_, p| p.at.elapsed() < LIFE && !p.cancelled.load(Ordering::Acquire));
-    }
-    fn publish(&mut self, key: Key, proposal: Proposal) -> Result<(), String> {
-        require(!proposal.cancelled.load(Ordering::Acquire), CANCELLED)?;
-        self.sweep();
-        require(!self.0.contains_key(&key), STALE)?;
-        if self.0.len() >= LIMIT {
-            let oldest = self
-                .0
-                .iter()
-                .min_by_key(|(_, p)| p.at)
-                .map(|(k, _)| k.clone())
-                .ok_or(BUSY)?;
-            self.0.remove(&oldest);
-        }
-        self.0.insert(key, proposal);
-        Ok(())
-    }
-    fn take(&mut self, key: &Key, ticket: &str) -> Result<Proposal, String> {
-        self.sweep();
-        require(self.0.get(key).is_some_and(|p| p.ticket == ticket), STALE)?;
-        self.0.remove(key).ok_or_else(|| STALE.into())
     }
 }
 
@@ -316,18 +365,30 @@ impl Advisors {
         operation: Operation,
         request: &mut Request,
         scope: Option<String>,
+        services: Option<Services>,
         stop: Arc<AtomicBool>,
         macros: &Manager,
     ) -> Result<Option<Value>, String> {
         self.idle();
         let params = request.params.take();
         let scope = scope.ok_or(STALE)?;
-        let id = params["id"]
-            .as_str()
-            .filter(|s| crate::valid_id(s))
-            .ok_or(INVALID)?
-            .to_owned();
-        let key = (scope, id);
+        let (key, draft) = if matches!(operation, Operation::Send) {
+            require(fields(&params, &["ticket"]), INVALID)?;
+            let (key, draft) = self
+                .environment
+                .desk
+                .lock()
+                .map_err(|_| STALE)?
+                .begin(&scope, params["ticket"].as_str().ok_or(STALE)?)?;
+            (key, Some(draft))
+        } else {
+            let id = params["id"]
+                .as_str()
+                .filter(|s| crate::valid_id(s))
+                .ok_or(INVALID)?
+                .to_owned();
+            ((scope, id), None)
+        };
         if matches!(operation, Operation::Cancel) {
             for job in &self.jobs {
                 if job.key == key {
@@ -338,8 +399,7 @@ impl Advisors {
                 .desk
                 .lock()
                 .map_err(|_| STALE)?
-                .0
-                .remove(&key);
+                .cancel(&key);
             return Ok(Some(Value::Null));
         }
         require(self.jobs.len() < LIMIT, BUSY)?;
@@ -350,7 +410,7 @@ impl Advisors {
                 proposal = Some(desk.take(&key, params["ticket"].as_str().ok_or(STALE)?)?);
             } else {
                 require(
-                    !self.jobs.iter().any(|j| j.key == key) && !desk.0.contains_key(&key),
+                    !self.jobs.iter().any(|j| j.key == key) && !desk.occupied(&key),
                     BUSY,
                 )?;
             }
@@ -378,14 +438,24 @@ impl Advisors {
             .spawn(move || {
                 let result = (|| {
                     require(!flag.load(Ordering::Acquire), CANCELLED)?;
+                    let call = Call {
+                        env: &env,
+                        services,
+                        stop: &flag,
+                    };
                     let answer = match operation {
                         Operation::Options => {
                             let purpose = purpose(&params)?;
-                            json!({"plugins":purpose.options(&env.registry.assistants())})
+                            json!({"plugins":local::options(purpose,&env.registry.assistants())})
                         }
-                        Operation::Suggest => env.suggest(task, params, repair, &flag)?,
+                        Operation::External => {
+                            external::options(services, purpose(&params)?, &flag)?
+                        }
+                        Operation::Suggest => call.prepare(task, params, repair, false)?,
+                        Operation::Prepare => call.prepare(task, params, repair, true)?,
+                        Operation::Send => call.send(task, draft.ok_or(STALE)?)?,
                         Operation::Adopt => {
-                            env.adopt(proposal.ok_or(STALE)?, &params["selection"])?
+                            call.adopt(proposal.ok_or(STALE)?, &params["selection"])?
                         }
                         #[cfg(windows)]
                         Operation::Capture => {
@@ -425,7 +495,7 @@ mod tests {
         Proposal {
             review,
             answer: json!({"summary":"仅预览","suggestions":[{"text":"确定","reason":"可见"}]}),
-            advisor: "current".into(),
+            advisor: Source::Local("current".into()),
             binding: Binding::None,
             cancelled: Arc::new(AtomicBool::new(false)),
             node_seed: "node".into(),

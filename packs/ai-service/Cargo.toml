@@ -1,6 +1,6 @@
 [package]
 name = "rmt-ai-service"
-version = "1.13.0"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.92"
 license.workspace = true
@@ -16,7 +16,6 @@ rmt-runtime.workspace = true
 rmt-service-sdk = { path = "../../sdk/native" }
 rmt-tool-contract.workspace = true
 rmt-tool-executor = { path = "../../crates/tool-executor" }
-rmt-window = { path = "../window" }
 base64 = "0.23"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -26,7 +25,6 @@ getrandom = "0.3"
 rmt-model-transport = { path = "../model-transport" }
 
 [target.'cfg(windows)'.dependencies]
-png = "0.18"
 windows = { version = "0.62.2", features = [
     "Win32_Foundation", "Win32_Storage_FileSystem",
 ] }

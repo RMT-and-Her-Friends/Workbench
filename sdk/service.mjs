@@ -438,7 +438,7 @@ function endpoint(name,version,activate,write,channel){
       },
       register:(method,fn)=>register(handlers,method,fn),emit,
       on(event,fn){
-        if(!['background','resume','hide','idle','quiesce','drain','owner','emergency'].includes(event))throw Error('未知服务事件')
+        if(!['background','resume','hide','idle','quiesce','drain','emergency'].includes(event))throw Error('未知服务事件')
         register(hooks,event,fn)
       },
       log(level,message,{trace='',scope='',detail=null}={}){
@@ -466,7 +466,7 @@ function endpoint(name,version,activate,write,channel){
     reservation=undefined
     controller.abort()
   }
-  async function dispatch({method,id,params,owner,delegation,taskOrigin,continuation,handover,skills,callerScope,serviceClient}){
+  async function dispatch({method,id,params,delegation,taskOrigin,continuation,handover,skills,callerScope,serviceClient}){
     const controller=new AbortController()
     const {signal}=controller
     running.set(id,controller)
@@ -500,14 +500,14 @@ function endpoint(name,version,activate,write,channel){
         const resume=hooks.get('resume')
         if(!resume)throw Error('未注册后台恢复方法')
         value=await resume(params)
-      }else if(['runtime.background','runtime.hide','runtime.owner'].includes(method)){
+      }else if(['runtime.background','runtime.hide'].includes(method)){
         value=await hooks.get(method.slice(8))?.(params)
       }else{
         const task=tasks.linked&&continuation?tasks.lookup(continuation):undefined
         if(reservation&&(!reservation.draining||!task))throw Error('正在准备停用或重启')
         const fn=handlers.get(method.slice(name.length+1))
         if(!fn||!method.startsWith(name+'.'))throw Error('未知方法')
-        const context={signal,owner,emit(topic,data){signal.throwIfAborted();emit(topic,data)}}
+        const context={signal,emit(topic,data){signal.throwIfAborted();emit(topic,data)}}
         if(serviceClient===true)context.services=platform.services(id,signal,()=>running.get(id)===controller)
         if(typeof callerScope==='string'&&/^[a-f0-9]{64}$/i.test(callerScope))context.callerScope=callerScope
         if(skills!==undefined){

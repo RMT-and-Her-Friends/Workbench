@@ -263,17 +263,16 @@ test('broker multiplexes service calls, checks, tool errors, cancellation and le
   await close()
 })
 
-test('background lifecycle, shortcuts, logging and run ownership share one connection',{timeout:8000},async t=>{
+test('background lifecycle, shortcuts and logging share one connection without an ambient run owner',{timeout:8000},async t=>{
   const {send,next,request,close}=await start(t,ctx=>{
     ctx.on('background',async()=>{
       await ctx.shortcuts.register('Ctrl+Shift+K')
       ctx.log('info','已启动')
       return true
     })
-    ctx.on('owner',({runId})=>runId==='run-1'?'source':null)
     ctx.on('hide',()=>ctx.shortcuts.unregister('Ctrl+Shift+K'))
     ctx.on('emergency',()=>ctx.emit('stopped',true))
-    ctx.register('verify',(_, {owner})=>[ctx.storage.directory,ctx.windowSession,owner,ctx.providerStamp])
+    ctx.register('verify',(_, request)=>[ctx.storage.directory,ctx.windowSession,Object.hasOwn(request,'owner'),ctx.providerStamp])
   },{permissions:['journal.write','data.private','window.session'],storage:{version:1,id:'b'.repeat(64),directory:tmpdir()},window:'session',providerStamp:'e'.repeat(64)})
   send({id:1,method:'runtime.background'})
   const key=await next()
@@ -282,10 +281,8 @@ test('background lifecycle, shortcuts, logging and run ownership share one conne
   send({rpc:key.rpc,result:null})
   assert.equal((await next()).op,'log')
   assert.deepEqual(await next(),{id:1,value:true})
-  send({id:2,method:'runtime.owner',params:{runId:'run-1'}})
-  assert.deepEqual(await next(),{id:2,value:'source'})
   request(3,'verify',{},'source')
-  assert.deepEqual((await next()).value,[tmpdir(),'session','source','e'.repeat(64)])
+  assert.deepEqual((await next()).value,[tmpdir(),'session',false,'e'.repeat(64)])
   send({emergency:true})
   assert.deepEqual(await next(),{event:'sample.stopped',data:true})
   send({id:4,method:'runtime.hide'})
@@ -706,14 +703,14 @@ test('the documented scheduler holds autonomous ticks without clearing the user 
     const tick=()=>count++
     ${example}
     ctx.register('pause',p=>paused=p.value)
-    ctx.on('owner',async()=>{
+    ctx.on('hide',async()=>{
       const before=count
       await new Promise(resolve=>setTimeout(resolve,460))
       return count-before
     })
   }`)
   async function sample(id,active){
-    send({id,method:'runtime.owner'})
+    send({id,method:'runtime.hide'})
     const result=await next()
     assert.equal(result.id,id)
     assert.ok(active?result.value>0:result.value===0,JSON.stringify(result))

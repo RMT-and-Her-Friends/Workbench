@@ -152,7 +152,7 @@ function analysis({original,message,runId,failureTicket,controls,uuid,accept}){
     preview.textContent=JSON.stringify(context,null,2)
     const plugin=chosen()
     const issue=argumentSizeIssue(plugin,{context})
-    info.textContent=plugin?issue||plugin.destination||'所选插件只接收下方的文字信息。':'暂无可用辅助服务，可手动重新定位。'
+    info.textContent=plugin?issue||plugin.destination||'所选插件只接收下方的文字信息。':config?.unavailable||'暂无可用辅助服务，可手动重新定位。'
     send.disabled=!plugin||!!issue
     clear.hidden=!issue||!context.candidates.length
     result.replaceChildren()

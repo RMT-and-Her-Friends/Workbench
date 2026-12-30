@@ -366,8 +366,8 @@ impl Publication {
     pub(crate) fn installed_service(&self, id: &str, stamp: &str) -> Option<Provider> {
         self.provider(self.runtime_plugin(id, |p, _| p.stamp == stamp)?)
     }
-    /// Legacy runAuthority has no publisher, version or binding. A newly
-    /// installed published contract must never answer one of its probes.
+    /// Old single-provider test fixtures have no publisher or binding.
+    #[cfg(test)]
     pub(crate) fn legacy_runtime(&self, id: &str) -> Option<Provider> {
         self.provider(
             self.runtime_plugin(id, |_, spec| spec.contract().get("publisher").is_none())?,

@@ -9,9 +9,10 @@ const host='rmt-workbench'
 const ui=['tao','wry','webview2-com','webview2-com-sys']
 const shared=['rmt-protocol','rmt-service-contract','rmt-runtime','rmt-tool-contract','rmt-tool-executor','rmt-service-sdk']
 const rules=new Map([
-  [host,[...services,'rmt-tool-executor','rmt-service-sdk','rmt-model-transport']],
-  ...services.map(name=>[name,[host,...services.filter(other=>other!==name),...ui]]),
-  ...shared.map(name=>[name,[host,...services,...ui,'rmt-model-transport']])
+  [host,[...services,'rmt-tool-executor','rmt-service-sdk','rmt-model-transport','rmt-macro-assistance']],
+  ...services.map(name=>[name,[host,...services.filter(other=>other!==name),...ui,
+    ...(['rmt-macro-service','rmt-macro-adapter'].includes(name)?['rmt-model-transport']:['rmt-macro-assistance'])]]),
+  ...shared.map(name=>[name,[host,...services,...ui,'rmt-model-transport','rmt-macro-assistance']])
 ])
 
 export function checkBoundaries(packages){

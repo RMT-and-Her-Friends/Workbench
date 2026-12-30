@@ -1,12 +1,29 @@
 //! One-shot text generation for service clients. No chat, tools or event stream.
-use super::{
-    Assistance, Proxy, Request, Store, ai_transport, confirmed_connection, organize::Job, valid_id,
-};
+use super::{Proxy, Request, Store, ai_transport, confirmed_connection, reply, valid_id};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
 };
+
+pub(super) struct Job {
+    thread: JoinHandle<()>,
+    stop: Arc<AtomicBool>,
+}
+impl Job {
+    pub(super) fn finished(&self) -> bool {
+        self.stop.load(Ordering::Acquire) || self.thread.is_finished()
+    }
+}
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release)
+    }
+}
 
 const MAX_PROMPT: usize = 400 * 1024;
 
@@ -15,12 +32,12 @@ pub(super) fn target(store: &Store) -> Result<Value, String> {
     Ok(json!({"base":base,"model":model}))
 }
 
-pub(super) fn key(params: &Value) -> Result<Assistance, String> {
+pub(super) fn key(params: &Value) -> Result<String, String> {
     let id = params["id"]
         .as_str()
         .filter(|id| valid_id(id))
         .ok_or("请求编号无效。")?;
-    Ok(Assistance::Text(id.to_owned()))
+    Ok(id.to_owned())
 }
 
 fn messages(params: &Value) -> Result<[Value; 1], String> {
@@ -36,7 +53,7 @@ fn messages(params: &Value) -> Result<[Value; 1], String> {
 
 pub(super) fn start(
     store: &Store,
-    active: &mut HashMap<Assistance, Job>,
+    active: &mut HashMap<String, Job>,
     proxy: Proxy,
     request: &Request,
     cancelled: Arc<AtomicBool>,
@@ -45,36 +62,37 @@ pub(super) fn start(
     if active.contains_key(&key) {
         return Err("该请求正在生成。".into());
     }
-    if active
-        .keys()
-        .filter(|k| matches!(k, Assistance::Text(_)))
-        .count()
-        >= 4
-    {
+    if active.len() >= 4 {
         return Err("当前请求较多，请稍后重试。".into());
     }
     let input = messages(&request.params)?;
     let (base, model, credential) = confirmed_connection(store, &request.params)?;
-    let job = Job::spawn(
-        proxy,
-        request,
-        true,
-        cancelled,
-        "text-completion",
-        move |stop| {
-            let answer = ai_transport::chat_cancellable(
-                &base,
-                &credential,
-                &model,
-                &input,
-                &[],
-                stop.clone(),
-                |_| true,
-            )?;
-            Ok(json!({"text":answer.content}))
-        },
-    )?;
-    active.insert(key, job);
+    let epoch = request.epoch.clone();
+    let serial = request.id;
+    let stop = cancelled.clone();
+    let trace = key.clone();
+    let thread = thread::Builder::new()
+        .name("text-completion".into())
+        .spawn(move || {
+            let result = super::tracked(&trace, "complete", "单次文本生成", "model", || {
+                let answer = ai_transport::chat_cancellable(
+                    &base,
+                    &credential,
+                    &model,
+                    &input,
+                    &[],
+                    cancelled.clone(),
+                    |_| true,
+                );
+                if cancelled.swap(true, Ordering::AcqRel) {
+                    return Err("已取消".into());
+                }
+                Ok(json!({"text":answer?.content}))
+            });
+            reply(&proxy, &epoch, serial, result);
+        })
+        .map_err(|_| "无法启动请求。")?;
+    active.insert(key, Job { thread, stop });
     Ok(())
 }
 
@@ -104,15 +122,11 @@ mod tests {
     fn cancellation_targets_one_text_request_only() {
         let a = json!({"id":"723ab9cf-0e6d-4ced-92e6-b028024370a2"});
         let b = json!({"id":"5c5ed752-210c-4773-9865-472c7dd2d907"});
-        let mut jobs = std::collections::HashSet::from([
-            key(&a).unwrap(),
-            key(&b).unwrap(),
-            Assistance::Review(super::super::Edit),
-        ]);
+        let mut jobs = std::collections::HashSet::from([key(&a).unwrap(), key(&b).unwrap()]);
         assert!(jobs.remove(&key(&a).unwrap()));
         assert!(!jobs.remove(&key(&a).unwrap()));
         assert!(jobs.contains(&key(&b).unwrap()));
-        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs.len(), 1);
         assert!(key(&json!({"id":""})).is_err());
     }
 }

@@ -122,6 +122,7 @@ pub fn serve() -> Result<(), String> {
                 operation,
                 &mut request,
                 message.scope,
+                message.services,
                 message.cancelled,
                 &macros,
             ) {
@@ -225,9 +226,6 @@ pub fn serve() -> Result<(), String> {
                     advisors.idle()
                         && !macros.updating_blocked()
                         && !importer.as_ref().is_some_and(|j| !j.is_finished())
-                )),
-                "runtime.owner" => Ok(json!(
-                    macros.repair_owner(params["runId"].as_str().unwrap_or_default())
                 )),
                 #[cfg(windows)]
                 "runtime.hide" => {

@@ -843,7 +843,6 @@ impl Worker {
         &mut self,
         method: &str,
         params: Value,
-        owner: Option<String>,
         dest: Destination,
         until: Instant,
     ) -> Result<(), String> {
@@ -863,8 +862,7 @@ impl Worker {
             }
         }
         let effect = Effect::capture(&dest, &c.provider, &params);
-        let mut msg =
-            json!({"epoch":"runtime","id":id,"method":method,"params":params,"owner":owner});
+        let mut msg = json!({"epoch":"runtime","id":id,"method":method,"params":params});
         if let Destination::Peer(peer) = &dest {
             peer.attach(&c.wake);
             if peer.cancelled() || c.monitor.frozen() {
@@ -978,7 +976,6 @@ impl Worker {
         self.issue(
             method,
             params,
-            None,
             Destination::Internal(tx),
             Instant::now() + Duration::from_millis(1200),
         )?;

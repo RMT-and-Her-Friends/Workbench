@@ -65,15 +65,7 @@ fn declared_ai_contract_matches_the_dispatcher_and_hides_absent_optional_methods
 
 #[test]
 fn old_public_forms_and_exceptional_results_have_distinct_valid_shapes() {
-    for name in [
-        "history",
-        "streams",
-        "open",
-        "assistance",
-        "macroEditor",
-        "organizers",
-        "repairers",
-    ] {
+    for name in ["history", "streams", "open", "assistance"] {
         accepts(name, "params", &Value::Null);
         accepts(name, "params", &json!({}));
         rejects(name, "params", json!({"unexpected":1}));
@@ -131,16 +123,6 @@ fn old_public_forms_and_exceptional_results_have_distinct_valid_shapes() {
         "complete",
         "params",
         json!({"id":"job","base":"x","model":"m","prompt":false}),
-    );
-    rejects(
-        "repair",
-        "result",
-        json!({"summary":"result","suggestions":[{"id":"a"}]}),
-    );
-    rejects(
-        "organize",
-        "result",
-        json!({"summary":"result","suggestions":[{"text":"a","reason":"b"}]}),
     );
     for (name, bad) in [
         ("done", json!({"id":"a"})),
@@ -231,15 +213,8 @@ fn agent_approval_uses_public_event_fields_and_denial_does_not_dispatch() {
 }
 
 #[test]
-fn optional_clients_can_select_local_or_model_help_and_cancel_separately() {
-    for method in [
-        "cancelComplete",
-        "cancelEditMacro",
-        "cancelOrganize",
-        "cancelRepair",
-        "revoke",
-        "delete",
-    ] {
+fn optional_text_clients_can_generate_and_cancel_separately() {
+    for method in ["cancelComplete", "revoke", "delete"] {
         accepts(method, "params", &json!({"id":JOB}));
         accepts(method, "result", &Value::Null);
         rejects(method, "params", json!({}));
@@ -259,57 +234,6 @@ fn optional_clients_can_select_local_or_model_help_and_cancel_separately() {
         &json!({"id":JOB,"base":"local","model":"fixture","prompt":"draft"}),
     );
     accepts("complete", "result", &json!({"text":"result"}));
-    let target = json!({"base":"local","model":"fixture","plugins":[
-        {"id":"sample","title":"Sample","plugin":"example","argumentKiB":null}
-    ]});
-    for name in ["macroEditor", "organizers", "repairers"] {
-        accepts(name, "result", &target);
-    }
-    accepts(
-        "editMacro",
-        "params",
-        &json!({"id":JOB,"provider":"ai","base":"local","model":"fixture",
-        "context":{"mode":"draft","instruction":"draft","steps":[],"catalog":[]}}),
-    );
-    accepts(
-        "editMacro",
-        "result",
-        &json!({"summary":"review","steps":[{"action":"return","value":1}]}),
-    );
-    accepts(
-        "organize",
-        "params",
-        &json!({"id":JOB,"provider":"sample",
-        "context":{"events":[{"index":1,"action":"click_window","source":"input","window":"W1","gapMs":20}],
-            "candidates":[]}}),
-    );
-    accepts(
-        "organize",
-        "result",
-        &json!({"summary":"local","suggestions":[]}),
-    );
-    accepts(
-        "repair",
-        "params",
-        &json!({"id":JOB,"provider":"sample","runId":CHAT,"image":null,
-        "context":{"error":"missing","scope":"window","methods":[{"type":"image"}],"candidates":[]}}),
-    );
-    accepts(
-        "repair",
-        "result",
-        &json!({"summary":"review","suggestions":[{"text":"button","reason":"name"}]}),
-    );
-    for window in [
-        json!("Document"),
-        json!({"titleContains":"Doc","process":"example.exe"}),
-    ] {
-        accepts(
-            "repairScene",
-            "params",
-            &json!({"id":JOB,"runId":CHAT,"scope":"window","windowTitle":window}),
-        );
-    }
-    accepts("repairScene", "result", &json!("data:image/png;base64,..."));
 }
 
 #[test]

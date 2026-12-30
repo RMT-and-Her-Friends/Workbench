@@ -22,7 +22,7 @@
     "test:browser-errors:e2e": "node conformance/browser-errors-windows.mjs",
     "test:optional:e2e": "node conformance/optional-windows.mjs",
     "test:launcher:e2e": "node conformance/launcher-windows.mjs",
-    "test:assist:e2e": "node conformance/assist-windows.mjs",
+    "test:assist:e2e": "node tools/verify-service-architecture.mjs --suite assist",
     "build:release": "node tools/check-release-versions.mjs --bundle && cargo build --workspace --release --locked && node tools/stage-plugins.mjs --release",
     "package:windows": "node tools/check-release-versions.mjs --bundle && cargo build --workspace --release --locked && node tools/package-windows.mjs",
     "package:candidate": "node tools/check-release-versions.mjs --bundle && cargo build --workspace --release --locked && node tools/package-windows.mjs --candidate",

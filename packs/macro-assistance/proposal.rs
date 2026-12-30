@@ -100,7 +100,7 @@ fn draft(
 }
 
 impl Review {
-    pub(super) fn check(&self, answer: &Value) -> Result<(), String> {
+    pub fn check(&self, answer: &Value) -> Result<(), String> {
         require(
             answer.to_string().len() <= 96 * 1024 && input::safe_data(answer, 0),
             REJECTED,
@@ -189,7 +189,7 @@ impl Review {
         Ok(())
     }
 
-    pub(super) fn adopt(&self, answer: &Value, selection: &Value) -> Result<Value, String> {
+    pub fn select(&self, answer: &Value, selection: &Value) -> Result<Value, String> {
         self.check(answer)?;
         let selected = selection
             .as_array()

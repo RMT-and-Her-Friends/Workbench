@@ -163,7 +163,8 @@
         "servicePermissions": {
           "macro": [
             "macro.v1",
-            "macro.assistance"
+            "macro.assistance",
+            "macro.disclose"
           ]
         },
         "workspace": {

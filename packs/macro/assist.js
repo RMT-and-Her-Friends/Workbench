@@ -88,7 +88,7 @@ export function assist({item,items,selected,targets,uuid,failure,current,revisio
     result.replaceChildren()
     local.replaceChildren()
     const task=mode.value,selectedProvider=chosen()
-    to.textContent=selectedProvider?.destination||selectedProvider?.plugin||configError||
+    to.textContent=selectedProvider?.destination||selectedProvider?.plugin||configError||config?.unavailable||
       (config?'暂无可用辅助插件，本地引用检查仍可用。':'正在读取辅助服务…')
     opt.hidden=task==='draft'||task==='inspect'
     input.placeholder=hint[task]

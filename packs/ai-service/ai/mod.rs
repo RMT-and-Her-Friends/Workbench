@@ -4,13 +4,6 @@ mod completion;
 mod contracts;
 mod delivery;
 mod events;
-pub(crate) use events::GenerationEvents;
-mod macro_edit;
-mod organize;
-mod repair;
-mod scene;
-
-use self::organize::Purpose::{Edit, Organize, Repair};
 use crate::{
     ai_agent::{Agent, Approval, Grants},
     ai_store::{self, Store},
@@ -19,6 +12,7 @@ use crate::{
     host::{Proxy, Request, reply, send},
     mcp::Registry,
 };
+pub(crate) use events::GenerationEvents;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -46,14 +40,6 @@ impl Drop for Generation {
 }
 
 type Policies = HashMap<(String, String, String), Arc<Grants>>;
-
-// Macro reviews are exclusive per purpose. Independent text requests share
-// their lifecycle, but never a cancellation key with a review or a chat.
-#[derive(PartialEq, Eq, Hash)]
-enum Assistance {
-    Review(organize::Purpose),
-    Text(String),
-}
 
 // Only fixed operation labels and lifecycle data reach the journal. The task
 // result can contain arbitrary text, model output or local plugin errors.
@@ -218,7 +204,6 @@ pub(crate) struct Command {
     pub idle: Option<std::sync::mpsc::Sender<bool>>,
     pub request: Request,
     pub stop: Option<Arc<GenerationEvents>>,
-    pub repair_owner: Option<String>,
     pub skills: Vec<crate::native::skills::Guide>,
 }
 
@@ -227,43 +212,29 @@ impl Command {
         self.cancelled.load(Ordering::Acquire)
             && !matches!(
                 self.request.method.as_str(),
-                "ai.stop"
-                    | "ai.cancelComplete"
-                    | "ai.cancelRepair"
-                    | "ai.cancelEditMacro"
-                    | "ai.cancelOrganize"
+                "ai.stop" | "ai.cancelComplete"
             )
     }
 }
 
 // Chat storage, model requests and reviews have their own ordered inbox.
-// Slow chat writes cannot prevent the host from servicing macro controls.
+// Slow chat writes must not block the host's control loop.
 crate::native::service_methods! {
     pub(crate) enum Operation("ai") {
         Assistance => "assistance",
         CancelComplete => "cancelComplete",
-        CancelEditMacro => "cancelEditMacro",
-        CancelOrganize => "cancelOrganize",
-        CancelRepair => "cancelRepair",
         Complete => "complete",
         Configure => "configure",
         Decide => "decide",
         Delete => "delete",
         Discard => "discard",
-        EditMacro => "editMacro",
         Generate => "generate",
         History => "history",
-        MacroEditor => "macroEditor",
         Models => "models",
         Open => "open",
-        Organize => "organize",
-        Organizers => "organizers",
         Prepare => "prepare",
         Put => "put",
         Read => "read",
-        Repair => "repair",
-        RepairScene => "repairScene",
-        Repairers => "repairers",
         Revoke => "revoke",
         Search => "search",
         Stop => "stop",
@@ -285,7 +256,7 @@ pub(crate) fn serve(
     let mut jobs: Vec<Generation> = Vec::new();
     let mut policies = Policies::new();
     let mut delivery = delivery::Delivery::default();
-    let mut assistance = HashMap::<Assistance, organize::Job>::new();
+    let mut completions = HashMap::<String, completion::Job>::new();
     loop {
         crate::streams::checkpoint(&store, false, |draft| delivery.put(&store, draft));
         let Command {
@@ -293,7 +264,6 @@ pub(crate) fn serve(
             mut request,
             idle,
             stop,
-            repair_owner,
             skills,
         } = match rx.recv_timeout(std::time::Duration::from_secs(1)) {
             // Never discard explicit stop commands for previously accepted jobs.
@@ -320,7 +290,7 @@ pub(crate) fn serve(
         if let Some(idle) = idle {
             let _ = idle.send(
                 jobs.iter().all(|j| j.thread.is_finished())
-                    && assistance.values().all(|j| j.finished())
+                    && completions.values().all(|j| j.finished())
                     && discovery.as_ref().is_none_or(|j| j.is_finished()),
             );
             continue;
@@ -328,24 +298,18 @@ pub(crate) fn serve(
         if request.epoch != last_epoch {
             jobs.clear();
             policies.clear();
-            assistance.clear();
+            completions.clear();
             delivery = delivery::Delivery::default();
             last_epoch.clone_from(&request.epoch);
         }
         jobs.retain(|job| {
             !job.events.cancelled.load(Ordering::Acquire) && !job.thread.is_finished()
         });
-        assistance.retain(|_, job| !job.finished());
+        completions.retain(|_, job| !job.finished());
         let params = &request.params;
         let request_trace = matches!(
             request.method.as_str(),
-            "ai.generate"
-                | "ai.complete"
-                | "ai.editMacro"
-                | "ai.organize"
-                | "ai.repair"
-                | "ai.repairScene"
-                | "ai.models"
+            "ai.generate" | "ai.complete" | "ai.models"
         )
         .then(|| {
             params["id"]
@@ -381,7 +345,7 @@ pub(crate) fn serve(
                 let result = store.load();
                 let mut catalog = registry.snapshot();
                 if result.is_err() && catalog.is_object() {
-                    // Macros and plugin views still need their catalog when chat storage is offline.
+                    // Catalog access remains independent of chat storage.
                     send(
                         &proxy,
                         json!({"epoch":request.epoch,"event":"ai.tools","data":catalog}),
@@ -441,7 +405,7 @@ pub(crate) fn serve(
                 .map(|_| Value::Null),
             Operation::Configure => {
                 use ai_store::SettingsUpdate::*;
-                let assisting = assistance.values().filter(|job| job.uses_model).count();
+                let assisting = completions.len();
                 let allow = (jobs.is_empty() && assisting == 0) || params["confirmStop"] == true;
                 store.update_settings(params, allow).and_then(|result| match result {
                     Unchanged(settings) => Ok(settings),
@@ -462,7 +426,7 @@ pub(crate) fn serve(
                             );
                         }
                         policies.clear();
-                        assistance.retain(|_, job| !job.uses_model);
+                        completions.clear();
                         crate::journal::record("app", "info", "", "已更新模型设置", Value::Null);
                         Ok(settings)
                     }
@@ -470,77 +434,21 @@ pub(crate) fn serve(
             }
             Operation::Assistance => completion::target(&store),
             Operation::Complete => {
-                match completion::start(&store, &mut assistance, proxy.clone(), &request, cancelled)
-                {
+                match completion::start(
+                    &store,
+                    &mut completions,
+                    proxy.clone(),
+                    &request,
+                    cancelled,
+                ) {
                     Ok(()) => continue,
                     Err(error) => Err(error),
                 }
             }
             Operation::CancelComplete => completion::key(params).map(|key| {
-                assistance.remove(&key);
+                completions.remove(&key);
                 Value::Null
             }),
-            Operation::MacroEditor => Ok(Edit.options(&store, &[])),
-            Operation::Organizers => Ok(Organize.options(&store, &registry.entries())),
-            Operation::Repairers => Ok(Repair.options(&store, &registry.entries())),
-            Operation::EditMacro
-            | Operation::Organize
-            | Operation::Repair
-            | Operation::RepairScene => {
-                let _scope = repair_owner.as_deref().map(crate::trace::enter_scope);
-                let purpose = match request.method.as_str() {
-                    "ai.editMacro" => Edit,
-                    "ai.organize" => Organize,
-                    _ => Repair,
-                };
-                if let std::collections::hash_map::Entry::Vacant(slot) =
-                    assistance.entry(Assistance::Review(purpose))
-                {
-                    let job = if request.method == "ai.repairScene" {
-                        let registry = registry.clone();
-                        let params = request.params.clone();
-                        organize::Job::spawn(
-                            proxy.clone(),
-                            &request,
-                            false,
-                            cancelled,
-                            "repair-scene",
-                            move |stop| scene::capture(&registry, &params, stop).map(Value::String),
-                        )
-                    } else {
-                        purpose.start(&store, &registry, proxy.clone(), &mut request, cancelled)
-                    };
-                    match job {
-                        Ok(job) => {
-                            slot.insert(job);
-                            continue;
-                        }
-                        Err(error) => Err(error),
-                    }
-                } else {
-                    Err(match purpose {
-                        Edit => "正在分析宏，请稍后重试。",
-                        Organize => "正在整理录制，请稍后重试。",
-                        Repair => "正在处理定位修复，请稍后重试。",
-                    }
-                    .into())
-                }
-            }
-            Operation::CancelEditMacro | Operation::CancelOrganize | Operation::CancelRepair => {
-                let purpose = match request.method.as_str() {
-                    "ai.cancelEditMacro" => Edit,
-                    "ai.cancelOrganize" => Organize,
-                    _ => Repair,
-                };
-                let key = Assistance::Review(purpose);
-                if assistance
-                    .get(&key)
-                    .is_some_and(|job| params["id"] == job.id)
-                {
-                    assistance.remove(&key);
-                }
-                Ok(Value::Null)
-            }
             Operation::Models => {
                 if discovery.as_ref().is_some_and(|job| !job.is_finished()) {
                     Err("正在获取模型，请稍后重试。".into())
@@ -639,10 +547,7 @@ pub(crate) fn serve(
                     json!({"operation":request.method}),
                 )
             }
-            "ai.generate" | "ai.complete" | "ai.editMacro" | "ai.organize" | "ai.repair"
-            | "ai.repairScene" | "ai.models"
-                if result.is_err() =>
-            {
+            "ai.generate" | "ai.complete" | "ai.models" if result.is_err() => {
                 crate::journal::record(
                     "ai",
                     "error",

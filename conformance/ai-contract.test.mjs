@@ -110,11 +110,17 @@ test('provider replacement detaches old events before another client resumes a m
   assert.deepEqual(app.calls,[])
 })
 
-test('an old AI-only repair provider cannot receive current macro requests or generation events',async t=>{
-  const app=notebook(t,{grants:['model.assistance'],must:['repairers','repair','cancelRepair']})
-  const ctx=await app.install('review-only',['repairers','repair','cancelRepair'])
+test('text-only clients cannot receive current macro requests or generation events',async t=>{
+  const text=['assistance','complete','cancelComplete']
+  const app=notebook(t,{grants:['model.assistance'],must:text})
+  const ctx=await app.install('text-only',text)
   const api=await ctx.services.discover('ai',1)
   assert.throws(()=>api.on('delta',assert.fail),/未授权/)
   for(const action of ['edit','organize','repair'])await assert.rejects(openAssistant(ctx.services,action))
   assert.deepEqual(app.calls,[])
+})
+
+test('the AI service does not advertise the retired domain-specific methods',()=>{
+  for(const op of ['macroEditor','editMacro','cancelEditMacro','organizers','organize','cancelOrganize',
+    'repairers','repair','repairScene','cancelRepair'])assert.ok(!Object.hasOwn(operations,op),op)
 })

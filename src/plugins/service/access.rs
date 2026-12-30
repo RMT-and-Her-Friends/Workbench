@@ -53,6 +53,11 @@ impl<'a> Access<'a> {
             return Err("未声明服务或版本不匹配".into());
         }
         let rule = &self.contract["operations"][method];
+        // Reading an older installation must not revive an obsolete authority
+        // or silently run the operation without its required decision.
+        if rule.get("runAuthority").is_some() {
+            return Err("此方法依赖已移除的运行归属查询，请更新服务。".into());
+        }
         if matches!(
             rmt_service_contract::task_role(rule),
             Some(rmt_service_contract::TaskRole::TakesOver { .. })
@@ -121,5 +126,26 @@ impl<'a> Access<'a> {
             .filter(|op| self.authorize(op).is_ok())
             .map(String::as_str)
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn legacy_owner_dependent_methods_are_unavailable_even_with_matching_grants() {
+        let mut consumer =
+            json!({"uses":{"readings":1},"servicePermissions":{"readings":["browse"]}});
+        let contract = json!({"contractId":"readings","requires":["browse"],"operations":{"list":{},"inspect":{"optional":true,"runAuthority":"former"}}});
+        let read = Access::declared(&consumer, "readings", 1, &contract);
+        assert_eq!(read.operations(), ["list"]);
+        assert!(read.authorize("inspect").is_err());
+        consumer["requiredOperations"] = json!({"readings":["inspect"]});
+        assert!(
+            Access::declared(&consumer, "readings", 1, &contract)
+                .required()
+                .is_err()
+        );
     }
 }

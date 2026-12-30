@@ -52,6 +52,8 @@ const contracts={
   'task-center':['task-service'],
   'workbench':['workbench-sdk','workbench-state','commands','lifecycle','service-bindings','service-contracts'],
   'macro-service':['service-sdk','service-contracts','task-service'],
+  'macro-assistance':['service-contracts','service-sdk'],
+  'macro-adapter':['service-contracts','service-sdk','model-settings'],
   'ai-service':['service-sdk','service-contracts','task-service'],
   'model-service':['service-sdk','service-contracts','model-settings'],
   'model-settings':['model-settings','workbench-sdk','package-ui'],

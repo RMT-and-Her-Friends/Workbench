@@ -319,7 +319,6 @@ impl Hub {
             worker.issue(
                 "runtime.resume",
                 Value::Null,
-                None,
                 Destination::Background(attempt, worker.provider().activation.admission()?),
                 Instant::now() + Duration::from_secs(30),
             )?;
