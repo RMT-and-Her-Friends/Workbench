@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Runtime Service API v1. The process owns stdout. All requests, task controls
 // and broker replies share one reader, even while a method awaits the host.
-import {randomUUID,createHash} from 'node:crypto'
+import {randomUUID,randomBytes,createHash} from 'node:crypto'
 import {readFileSync} from 'node:fs'
 import {createInterface} from 'node:readline'
 
@@ -113,9 +113,40 @@ function taskProvider(source,send){
   return {api:{start,activity},idle:()=>live.size===0,control:(id,action)=>live.get(id)?.(action)}
 }
 
+function validAttempt(a,i,attempts){
+  if(a?.number!==i+1||!Number.isSafeInteger(a.startedAt)||a.startedAt<0)return false
+  const {delivery,reported}=a.evidence??{}
+  if(!['unconfirmed','notSent','responded'].includes(delivery))return false
+  if(reported!==undefined&&(delivery!=='responded'||!['none','applied','unknown'].includes(reported)))return false
+  if(i+1<attempts.length)return a.state==='failed'&&delivery==='notSent'
+  if(a.state==='unresolved')return delivery==='unconfirmed'
+  if(a.state==='returned')return delivery==='responded'&&reported===undefined
+  return a.state==='failed'||a.state==='blocked'
+}
+
 function broker(send){
   let serial=0,closed=false
   const pending=new Map()
+  const operations=new WeakMap()
+  function operation(){
+    const handle=Object.freeze({id:randomBytes(24).toString('base64url')})
+    operations.set(handle,0)
+    return handle
+  }
+  function attempt(handle){
+    const previous=operations.get(handle)
+    if(previous===undefined)throw TypeError('工具操作不属于当前连接')
+    const number=previous+1
+    operations.set(handle,number)
+    return {id:handle.id,number}
+  }
+  async function status(mode,operationId){
+    if(typeof operationId!=='string'||!/^[A-Za-z0-9_-]{32}$/.test(operationId))throw TypeError('工具操作编号无效')
+    const receipt=await call('toolStatus',{mode,operationId})
+    if(receipt?.id!==operationId||!Array.isArray(receipt.attempts)||!receipt.attempts.length||
+      !receipt.attempts.every(validAttempt))throw Error('工具操作记录不匹配')
+    return receipt
+  }
   async function call(op,params={},options={}){
     if(closed)throw Error('平台已断开')
     const {signal,beforeClick}=options
@@ -167,15 +198,34 @@ function broker(send){
     try{
       const list=await call('entries',{mode,batch,monitor:monitor===undefined?null:[monitor,batch]})
       const tools=list.map(({spec,remember},index)=>{
+        const readOnly=spec.readOnly===true
         function active(){if(released)throw Error('工具已释放')}
         return {
           spec,
           remember:remember?async()=>{active();await call('remember',{batch,index})}:undefined,
-          async invoke(args,{signal,selector,beforeClick,trace='',scope=''}={}){
+          async invoke(args,{signal,selector,beforeClick,trace='',scope='',operation:handle=operation()}={}){
             active()
-            const reply=await call('invoke',{args,batch,index,selector,check:!!beforeClick,trace,scope},{signal,beforeClick})
+            signal?.throwIfAborted()
+            const invocation=attempt(handle)
+            let reply
+            try{
+              reply=await call('invoke',{args,batch,index,selector,check:!!beforeClick,trace,scope,
+                operation:invocation,evidenceVersion:1},{signal,beforeClick})
+            }catch(cause){
+              throw Object.assign(Error(cause?.message??'平台调用中断',{cause}),
+                {operation:invocation,evidence:{delivery:'unconfirmed'}})
+            }
             if(reply&&Object.hasOwn(reply,'Ok'))return reply.Ok
-            throw Error('工具调用失败',{cause:reply?.Err})
+            const cause=reply?.Err
+            const evidence={delivery:'unconfirmed'}
+            if(cause?.NotSent!=null)evidence.delivery='notSent'
+            else if(cause?.Reported){
+              evidence.delivery='responded'
+              if(cause.Reported.effect!=null)evidence.reported=cause.Reported.effect
+              // Legacy handlers may still consult cause.Reported.effect alone.
+              if(!readOnly&&evidence.reported==='none')cause.Reported.effect='unknown'
+            }
+            throw Object.assign(Error('工具调用失败',{cause}),{operation:invocation,evidence})
           }
         }
       })
@@ -184,7 +234,7 @@ function broker(send){
   }
   const shortcut=(action,key)=>call('shortcuts',{action,key})
   return {receive,close,idle:()=>pending.size===0,
-    tools:{entries,snapshot:()=>call('snapshot'),skill:command=>call('skill',{command})},
+    tools:{entries,operation,status,snapshot:()=>call('snapshot'),skill:command=>call('skill',{command})},
     shortcuts:{register:key=>shortcut('register',key),unregister:key=>shortcut('unregister',key),
       held:key=>shortcut('held',key),drain:()=>shortcut('drain'),arm:()=>shortcut('arm'),release:()=>shortcut('release')}}
 }

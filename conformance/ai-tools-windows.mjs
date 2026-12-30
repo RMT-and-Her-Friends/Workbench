@@ -34,13 +34,13 @@ const questions = [
 ]
 const answers = [
   '计算结果为 **20**，与进度记录一致。\n\n项目资料中有一份文件：`进度记录.txt`。',
-  '已跳过文件读取。',
+  null,
   '工具名称和参数均需检查。' + literal,
   null,
   '本次仅进行文字对话。',
   '两次读取结果一致。',
   '已重新授权。',
-  '已拒绝本次读取。',
+  null,
   '已获取本机时间，文件工具未开启。',
 ]
 
@@ -60,7 +60,7 @@ const beforeSave = readAgain('c14')
 // [user turn, expected tool results, response or next calls]
 const rounds = [
   [0, null, pair], [0, pair, list], [0, list, answers[0]],
-  [1, null, denied], [1, denied, answers[1]],
+  [1, null, denied],
   [2, null, invalid], [2, invalid, answers[2]],
   [3, null, stopped], // no continuation is allowed after Stop
   [4, null, answers[4]],
@@ -68,7 +68,6 @@ const rounds = [
   [6, null, reset], [6, reset, answers[6]],
   [7, null, afterRestart],
   [8, null, clock], [8, clock, answers[8]],
-  [7, afterRestart, answers[7]],
   [9, null, beforeSave], [9, beforeSave, null],
   [10, null, readAgain('c15')], [11, null, readAgain('c16')],
 ]
@@ -160,8 +159,7 @@ const server = createServer(async (req, res) => {
     }
     if (previous) {
       const [one, two] = results(messages, previous)
-      if (previous === denied || previous === afterRestart) failure(one, 'denied')
-      else if (previous === clock) {
+      if (previous === clock) {
         assert.match(one.result.local,/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/)
         failure(two,'unknown_tool')
       }
@@ -241,6 +239,13 @@ async function submit(turn) {
 async function approval() {
   await wait('inline approval', `!!${control('allow-once')}?.closest('[data-role="message"]') && !!${control('deny-tool')}`)
 }
+async function refuse() {
+  const before = count
+  await click('deny-tool')
+  await wait('denial ends this turn', `${states}.at(-1) === 'denied' && !${control('stop')} && !${control('allow-once')}`)
+  assert.equal(count, before, 'no model request after a denial')
+  assert.equal(await readFile(file, 'utf8'), content)
+}
 async function complete(turn) {
   const text = JSON.stringify(answers[turn].replaceAll('**', '').split('\n')[0])
   await wait('model response ' + turn, `!${control('stop')} && [...document.querySelectorAll('[data-author="assistant"]')].at(-1)?.textContent.includes(${text})`)
@@ -295,12 +300,11 @@ try {
 
   await submit(1)
   await approval()
-  await click('deny-tool')
-  await complete(1)
+  await refuse()
   await submit(2)
   await complete(2)
   assert.equal(await chat.eval(`!!document.querySelector('[data-test-markup]')`), false)
-  console.log('PASS one-time approval expires, denial and invalid calls return errors, markup stays inert')
+  console.log('PASS one-time approval expires, denial stops the turn, invalid calls return errors, markup stays inert')
 
   await submit(3)
   await approval()
@@ -383,8 +387,7 @@ try {
   await chat.eval(`document.querySelector('.approval-badge').closest('button').click(); true`)
   await approval()
   console.log('PASS pending consent is isolated while a second conversation can use only its selected time tool')
-  await click('deny-tool')
-  await complete(7)
+  await refuse()
   console.log('PASS restart restored tool history without re-executing calls or retaining file approval')
 
   await submit(9)

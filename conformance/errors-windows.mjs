@@ -5,7 +5,7 @@ import {createServer} from 'node:http'
 import {once} from 'node:events'
 import os from 'node:os'
 import path from 'node:path'
-import {policySource,getTargets,launch,replaceTestFrame,setValue} from './windows.mjs'
+import {policySource,promptMacroTools,trustFixtureMacro,getTargets,launch,replaceTestFrame,setValue} from './windows.mjs'
 
 const port=9403
 const temp=await mkdtemp(path.join(os.tmpdir(),'rmt-errors-'))
@@ -58,9 +58,14 @@ const role=name=>'[data-role="'+name+'"]'
 const branch=name=>'[data-branch="'+name+'"]'
 const el=selector=>'document.querySelector('+JSON.stringify(selector)+')'
 const imageField=name=>branch('body')+' '+role(name)
-let app,hit
-const ui=expr=>app.main.eval(expr)
-const wait=expr=>app.main.wait(expr)
+let app,page,hit
+const ui=expr=>page.eval(expr)
+const wait=expr=>page.wait(expr)
+async function workspace(id){
+  page=await app.main.workspace('rmt-'+id)
+  await wait(el(role(id==='macro'?'home-macro-new':'composer'))+'?.disabled===false')
+  if(await ui('document.body.classList.contains("collapsed")'))await click(role('sidebar-toggle'))
+}
 async function click(selector){
   const target=el(selector)
   await wait(target+'?.getClientRects().length && !'+target+'.disabled && !'+target+'.closest("[inert]")')
@@ -68,7 +73,7 @@ async function click(selector){
 }
 async function fill(selector,value,event='input'){
   await wait(el(selector)+'?.getClientRects().length')
-  assert.equal(await setValue(app.main,selector,value,event),value)
+  assert.equal(await setValue(page,selector,value,event),value)
 }
 async function select(id){
   const row='[data-macro-id="'+id+'"]'
@@ -76,18 +81,21 @@ async function select(id){
   await wait(el(row)+'.ariaCurrent==="true"')
 }
 async function policy(name,value){
+  await workspace('chat')
   await click(role('tool-manage'))
   await fill(role('policy-source'),value==='deny'?'global':await policySource(app.main),'change')
   const input=role('tool-policy')+'[data-tool="'+name+'"]'
   await fill(input,value,'change')
   await wait('!'+el(role('tool-refresh'))+'.disabled && '+el(input)+'.value==='+JSON.stringify(value))
-  await ui('document.querySelector("#tool-menu").hidePopover();true')
+  await click(role('tool-done'))
+  await workspace('macro')
 }
 async function prepare(){
   assert.equal((await getTargets(port)).length,0,'test port occupied')
   await mkdir(path.dirname(library),{recursive:true})
   await writeFile(library,JSON.stringify({version:1,items}))
   app=await launch({home,port})
+  await workspace('macro')
   const [red,blue]=await ui(`['#ff0000','#0000ff'].map(color=>{
     const c=document.createElement('canvas'),g=c.getContext('2d')
     c.width=c.height=12;g.fillStyle=color;g.fillRect(0,0,12,12)
@@ -97,6 +105,7 @@ async function prepare(){
   await writeFile(template,hit,'base64')
   await replaceTestFrame(frame,blue)
   await policy('find_image','approve')
+  await trustFixtureMacro(ui,'edit')
   await select('edit')
   await click(role('macro-add'))
   await click('[data-macro-tool="try"]')
@@ -112,7 +121,7 @@ async function prepare(){
       await fill(area+' [data-param="template_path"]',template)
       await click(imageField('macro-failure'))
       for(const [name,value] of Object.entries(numbers))await fill(imageField('failure-'+name),value)
-      for(const flag of ['ignore','match'])await click(imageField('failure-'+flag))
+      for(const flag of ['ignore','match','unknown'])await click(imageField('failure-'+flag))
     }else{
       await click('[data-macro-tool="calculate"]')
       await fill(area+' [data-param="expression"]',key==='catch'?'1':'2')
@@ -126,14 +135,16 @@ async function prepare(){
   const [node]=book.items.find(m=>m.id==='edit').steps
   assert.deepEqual([node.kind,node.body[0].rawName,node.catch[0].args.expression,node.finally[0].args.expression],
     ['try','find_image','1','2'])
-  assert.deepEqual(node.body[0].failure,{retries:2,delayMs:1000,timeoutMs:5000,ignore:true,requireMatch:true})
+  assert.deepEqual(node.body[0].failure,{retries:2,delayMs:1000,timeoutMs:5000,ignore:true,continueOnUnknown:true,requireMatch:true})
   app=await launch({home,port})
+  await workspace('macro')
+  for(const item of items)await trustFixtureMacro(ui,item.id)
   await select('edit')
   const toggle=imageField('macro-expand')
   if(await ui(el(toggle)+'.ariaExpanded!=="true"'))await click(toggle)
   if(!await ui(el(imageField('macro-failure'))+'.parentElement.open'))await click(imageField('macro-failure'))
   for(const [name,value] of Object.entries(numbers))assert.equal(await ui(el(imageField('failure-'+name))+'.value'),value)
-  for(const flag of ['ignore','match'])assert.equal(await ui(el(imageField('failure-'+flag))+'.checked'),true)
+  for(const flag of ['ignore','match','unknown'])assert.equal(await ui(el(imageField('failure-'+flag))+'.checked'),true)
   await ui(`import('./protocol.js').then(({runtimeEvents})=>{
     runtimeEvents.addEventListener('macro.step',({detail:{nodeId,step}})=>{
       trace.steps.push({nodeId,name:step.name,state:step.state,seq:step.seq})
@@ -150,9 +161,9 @@ async function run(id,debug=false){
 }
 async function finish(expected='success'){
   const result=await wait('trace.done')
-  assert.equal(await ui(el(role('macro-status'))+'.dataset.state'),expected,result.error)
+  assert.equal(await ui(el(role('macro-status'))+'.dataset.state'),expected,JSON.stringify(result))
   assert.equal(result.cancelled,expected==='stopped')
-  if(expected==='success')assert.equal(result.error,null)
+  if(['success','ignored','unresolved'].includes(expected))assert.equal(result.error,null)
   if(expected==='error')assert.ok(result.error)
   return result.returned?JSON.parse(result.returnValue):undefined
 }
@@ -189,7 +200,8 @@ async function nested(){
 }
 async function results(){
   await run('ignore')
-  assert.deepEqual(await finish(),[null,42])
+  assert.deepEqual(await finish('ignored'),[null,42])
+  assert.deepEqual(await ui('trace.done.outcome'),{ignoredFailures:1,unresolvedEffects:0})
   await counts({calculate:2,retry:1,ignore:1})
   await run('timeout')
   const [message,...failure]=await finish()
@@ -206,13 +218,7 @@ async function interruptions(){
   await click(role('macro-stop'))
   assert.equal(await finish('stopped'),undefined)
   await counts({calculate:1,retry:1,catch:0,finally:0,return:0})
-  await select('deny')
-  await click(role('macro-triggers'))
-  await click('#macro-triggers .mt-permissions summary')
-  const prompt=role('trigger-policy')+'[data-tool="calculate"]'
-  await fill(prompt,'prompt','change')
-  await wait('!'+el(role('tool-refresh'))+'.disabled && '+el(prompt)+'.value==="prompt"')
-  await click(role('trigger-cancel'))
+  await promptMacroTools(app.main,'rmt-basic','calculate')
   await run('deny')
   await click(role('macro-deny'))
   assert.equal(await finish('error'),undefined)
@@ -225,7 +231,8 @@ async function verifyBoundaries(){
   await app.close()
   app=undefined
   const home=path.join(temp,'authority')
-  const server=createServer((_,res)=>{res.writeHead(200);res.write('partial')})
+  let received=0
+  const server=createServer((_,res)=>{received++;res.writeHead(200);res.write('partial')})
   try{
     server.listen(0,'127.0.0.1')
     await once(server,'listening')
@@ -237,11 +244,15 @@ async function verifyBoundaries(){
     ])
     auto.triggers=[{kind:'interval',id:'auto-interval',seconds:3,enabled:true}]
     const http=macro('http','服务超时',[guard('guard',[
-      {kind:'tool',id:'net',plugin:'rmt-http',server:'http',rawName:'http_request',args:{url,timeout_ms:250}}
+      {kind:'tool',id:'net',plugin:'rmt-http',server:'http',rawName:'http_request',args:{url,timeout_ms:250},
+        failure:{retries:2,delayMs:10,ignore:true}}
     ],[done('caught',errorFields)])])
     await mkdir(path.join(home,'macros'),{recursive:true})
     await writeFile(path.join(home,'macros','library.json'),JSON.stringify({version:1,items:[auto,http]}))
     app=await launch({home,port})
+    await workspace('macro')
+    await trustFixtureMacro(ui,'http')
+    await promptMacroTools(app.main,'rmt-http','http_request')
     await ui(`import('./protocol.js').then(({runtimeEvents})=>{
       window.trace={steps:[]}
       runtimeEvents.addEventListener('macro.step',({detail:{nodeId,step}})=>{
@@ -249,6 +260,7 @@ async function verifyBoundaries(){
       })
       runtimeEvents.addEventListener('macro.done',({detail})=>{trace.done=detail})
     })`)
+    await trustFixtureMacro(ui,'auto')
     await wait('trace.steps.some(s=>s.nodeId==="before"&&s.state==="running")')
     await policy('calculate','deny')
     const end=await wait('trace.done')
@@ -259,10 +271,13 @@ async function verifyBoundaries(){
     console.log('PASS automatic revocation bypasses retries, ignore and subsequent return')
     await run('http')
     await click(role('macro-once'))
-    const [message,...failure]=await finish()
+    const [message,...failure]=await finish('unresolved')
     assert.ok(message)
     assert.deepEqual(failure,['net',true,1])
-    console.log('PASS plugin HTTP deadline survives MCP, host and macro exception branch')
+    assert.equal(received,1)
+    assert.deepEqual(await ui('trace.done.outcome'),{ignoredFailures:0,unresolvedEffects:1})
+    await counts({http_request:1,retry:0,ignore:0,catch:1})
+    console.log('PASS one HTTP request despite retries, caught timeout stays unresolved in the editor and final report')
   }finally{
     server.closeAllConnections()
     server.close()

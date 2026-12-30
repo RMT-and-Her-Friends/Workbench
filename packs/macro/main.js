@@ -441,6 +441,10 @@ export function checkTools(plugin){
     content.append(part)
   }
   section(issues,'需手动检查，保留原样',true)
+  if(evidenceAware&&plan.failures.length){
+    content.append(h('p','','以下步骤可能受失败处理规则变化影响。次数和间隔保持原值。请核对原操作记录与实际目标，再决定是否继续。此预览不会改变设置或授权。'))
+    section(plan.failures,'核对写入重试和结果未知时的处理',true)
+  }
   section(changes,'兼容的旧定义',!issues.length)
   const apply=button('macro-migrate-tools','迁移兼容引用',()=>{
     d.close()
@@ -635,7 +639,7 @@ function actions(){
   triggerButtons()
   saveState()
 }
-let catalogReady=false,workspaceSignal
+let catalogReady=false,workspaceSignal,evidenceAware=false
 function readyForStartup(){
   role('macro-check-tools').disabled=!library||!catalogReady
   role('home-example').disabled=!library||!catalogReady
@@ -648,6 +652,7 @@ async function loadLibrary(){
   try{
     const loaded=await request('macro.open')
     if(loaded.referenceVersion!==2)throw new Error('请升级工作台主程序后再编辑宏库。')
+    evidenceAware=loaded.failurePolicyVersion===2
     const instances=await request('macro.instances')
     if(workspaceSignal.aborted)return
     if(loaded.accessWarning)notify(loaded.accessWarning)
@@ -1019,10 +1024,10 @@ function showStep({nodeId,step,result,stack,child},scroll,debug){
   const name=info?.action==='variable'&&step.output&&['running','success'].includes(step.state)?step.output:step.name==='list_windows'?'列出窗口':
     info&&step.name===info.probeName?info.probeTitle:(nested?child?.title:target?.querySelector('strong')?.textContent)||step.name
   const call=['call','spawn'].includes(step.name)&&['running','success'].includes(step.state)
-  const phase=({try:'尝试',catch:'捕获异常',finally:'最终执行',retry:'重试',ignore:'忽略失败'})[step.name]
+  const phase=({try:'尝试',catch:'捕获异常',finally:'最终执行',retry:'重试',ignore:'忽略失败',continueOnUnknown:'结果未知时继续'})[step.name]
   const label=nodeId==='$output'?'返回动作结果':call&&name!==step.output?name+' · '+step.output:phase?name+' · '+phase:name
   const title=nested?[...stack.map(frame=>frame.name),label].join(' › '):label
-  const text=({approval:'等待授权',running:'执行中',success:'已完成',denied:'已拒绝',error:'失败',stopped:'已停止'})[step.state]||'准备执行'
+  const text=({approval:'等待授权',running:'执行中',success:'已完成',denied:'已拒绝',error:'失败',stopped:'已停止',ignored:'已忽略',unresolved:'待核对'})[step.state]||'准备执行'
   const elapsed=debug&&step.state!=='running'&&step.elapsedMs!=null?' · '+step.elapsedMs+' ms':''
   row.replaceChildren(h('div','',h('span','',step.seq+'  '+title),h('small','',text+elapsed)))
   if(debug){
@@ -1241,8 +1246,8 @@ function update(data){
     log.scrollTop=log.scrollHeight
   }
 }
-function complete(job,error,stopped=false,{ms,returned,returnValue,timedOut}={}){
-  if(!runs.settle(job,error,stopped))return
+function complete(job,error,stopped=false,{ms,returned,returnValue,outcome}={}){
+  if(!runs.settle(job,error,stopped,outcome))return
   if(job.repair){
     if(runs.picker?.item===job.item)stop(runs.picker)
     job.repair.dispose()
@@ -1254,11 +1259,13 @@ function complete(job,error,stopped=false,{ms,returned,returnValue,timedOut}={})
     tasks.finish(job)
     if(job.unbound)return refreshJobs(job)
     job.expanded=!!job.events.size
-    const result=['运行完成']
+    const result=[stopped?'已停止':error||(job.state==='success'?'运行完成':'流程结束')]
+    if(outcome?.unresolvedEffects>0)result.push(outcome.unresolvedEffects+' 项操作效果待核对')
+    if(outcome?.ignoredFailures>0)result.push('已忽略 '+outcome.ignoredFailures+' 项普通失败')
     if(returned)result.push('已返回 '+returnValue)
     if(Number.isFinite(ms))result.push(ms+' ms')
-    job.message=(stopped?'已停止':error||result.join(' · '))+(job.truncated?' · 仅保留最近 '+logLimit+' 条记录':'')
-    if(job.trigger&&error&&!stopped&&(!visible()||job.item!==active))notify(job.item.name+' · '+error)
+    job.message=result.join(' · ')+(job.truncated?' · 仅保留最近 '+logLimit+' 条记录':'')
+    if(job.trigger&&(error||outcome?.unresolvedEffects>0)&&!stopped&&(!visible()||job.item!==active))notify(job.item.name+' · '+job.message)
   }
   if(job.item===active)showRecord()
   refreshJobs(job)
@@ -1512,7 +1519,7 @@ export function initMacros(config){
   commands.bind('macro.redo',role('macro-redo'),()=>travel('redo'))
   links=variableTools({items:()=>library.items,active:()=>active,path,save:saveLinked,
     showReferences:(name,lookup)=>globalFind.showReferences(name,lookup)})
-  edit=editor({uuid,getBindings,change:()=>edited(active,false,inputGroup),render,pickers,links,expansions:history.expansions,
+  edit=editor({uuid,getBindings,change:()=>edited(active,false,inputGroup),render,pickers,links,expansions:history.expansions,evidenceAware:()=>evidenceAware,
     extract:selection=>custom.extract(active,selection),lookupMacro:parent,openMacro:id=>{
     const target=parent(id)
     if(target?.kind==='macro')select(target,true)

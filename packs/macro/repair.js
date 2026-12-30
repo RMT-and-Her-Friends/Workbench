@@ -21,7 +21,7 @@ const action=(role,label,run)=>button('repair-'+role,label,run)
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms))
 
 export function repairPanel({data,path,node,tools,uuid,pickers,controls,decide}){
-  const warning=data.effect==='applied'?'操作已生效，重试会再次执行。':
+  const warning=data.effect==='applied'?'提供方报告操作已生效，重试可能造成重复操作。':
     data.effect==='unknown'?'无法确定操作是否已生效，重试可能造成重复操作。':''
   const feedback=h('div','mr-feedback'),content=h('div'),actions=buttons()
   const panel=h('section','mc-repair',path?h('strong','',path):null,h('div','mr-fault',data.message),

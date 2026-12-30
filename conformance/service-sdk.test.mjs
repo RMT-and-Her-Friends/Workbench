@@ -113,6 +113,73 @@ test('service jobs pause, resume and stop by run ID, with natural completion win
   await close()
 })
 
+test('an interrupted invocation still identifies the unconfirmed operation and checks its receipt',{timeout:8000},async t=>{
+  const {send,next,request,close}=await start(t,ctx=>{
+    ctx.register('run',async()=>{
+      const batch=await ctx.tools.entries('actions')
+      try{
+        await batch.tools[0].invoke({})
+      }catch(error){
+        let invalid=false
+        if(error.operation){
+          try{await ctx.tools.status('actions',error.operation.id)}
+          catch{invalid=true}
+        }
+        return {operation:error.operation,evidence:error.evidence,invalid}
+      }finally{batch.release()}
+    })
+  })
+  request(1,'run')
+  send({rpc:(await next()).rpc,result:[{spec:{readOnly:false}}]})
+  const invocation=await next()
+  send({rpc:invocation.rpc,error:'channel closed'})
+  const read=await next()
+  assert.equal(read.op,'toolStatus')
+  const id=invocation.operation.id
+  assert.equal(read.operationId,id)
+  // A contradictory "returned but not sent" record is never a valid receipt.
+  send({rpc:read.rpc,result:{id,attempts:[{number:1,state:'returned',evidence:{delivery:'notSent'},startedAt:100}]}})
+  assert.equal((await next()).op,'release')
+  assert.deepEqual(await next(),{id:1,value:{operation:invocation.operation,evidence:{delivery:'unconfirmed'},invalid:true}})
+  await close()
+})
+
+test('tool operation evidence travels outside arguments and the SDK queries without replay',{timeout:8000},async t=>{
+  const {send,next,request,close}=await start(t,ctx=>{
+    ctx.register('run',async()=>{
+      const operation=ctx.tools.operation()
+      const batch=await ctx.tools.entries('actions')
+      try{
+        await batch.tools[0].invoke({value:'example'},{operation})
+        throw Error('expected failed write')
+      }catch(error){
+        const receipt=await ctx.tools.status('actions',operation.id)
+        return {id:operation.id,evidence:error.evidence,legacy:error.cause.Reported.effect,receipt}
+      }finally{batch.release()}
+    })
+  })
+  request(1,'run')
+  const batch=await next()
+  assert.equal(batch.op,'entries')
+  send({rpc:batch.rpc,result:[{spec:{readOnly:false}}]})
+  const invocation=await next()
+  assert.equal(invocation.op,'invoke')
+  assert.equal(invocation.evidenceVersion,1)
+  const id=invocation.operation.id
+  assert.match(id,/^[A-Za-z0-9_-]{32}$/)
+  assert.deepEqual(invocation.operation,{id,number:1})
+  assert.deepEqual(invocation.args,{value:'example'})
+  send({rpc:invocation.rpc,result:{Err:{Reported:{message:'failure',effect:'none',timeout:false}}}})
+  const read=await next()
+  assert.deepEqual(read,{op:'toolStatus',rpc:read.rpc,mode:'actions',operationId:id})
+  const evidence={delivery:'responded',reported:'none'}
+  const receipt={id,attempts:[{number:1,state:'failed',evidence,startedAt:101}]}
+  send({rpc:read.rpc,result:receipt})
+  assert.equal((await next()).op,'release')
+  assert.deepEqual(await next(),{id:1,value:{id,evidence,legacy:'unknown',receipt}})
+  await close()
+})
+
 test('broker multiplexes service calls, checks, tool errors, cancellation and lease release',{timeout:8000},async t=>{
   const {send,next,request,close}=await start(t,ctx=>{
     ctx.register('catalog',()=>ctx.tools.snapshot())

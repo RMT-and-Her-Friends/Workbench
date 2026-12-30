@@ -161,7 +161,7 @@ impl Manager {
                 if !picker && cfg!(windows) {
                     emit("macro.hotkey", json!({"id":job,"enabled":armed}));
                 }
-                let mut result = execute(
+                let (mut result, review) = execute(
                     engine,
                     &log,
                     picker,
@@ -173,7 +173,7 @@ impl Manager {
                 if end != End::Exited || result.is_err() {
                     pool.stop_descendants(&job);
                 }
-                done(&emit, &log, &result, end, start);
+                done(&emit, &log, &result, review, end, start);
             })
             .map_err(|_| {
                 self.triggers.arm(self.runs.running());

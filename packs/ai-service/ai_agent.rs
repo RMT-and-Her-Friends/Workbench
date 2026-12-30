@@ -2,14 +2,31 @@
 pub use crate::tool_executor::{Approval, Grants};
 use crate::{
     ai_transport::Turn,
-    domain::Entry,
-    tool_executor::{Options, Step, ToolSession},
+    domain::{DispatchEvidence, Effect, Entry},
+    tool_executor::{Options, Step, ToolFailure, ToolOutcome, ToolSession},
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, atomic::AtomicBool};
 
 pub const MAX_ROUNDS: usize = 8;
 pub const MAX_CALLS: usize = 24;
+
+// This protocol has no dependency graph. After a denial or an ambiguous
+// effect, neither a sibling call nor a fresh model turn can prove that it
+// represents an independent user intent.
+fn stop_reason(failure: &ToolFailure) -> Option<&'static str> {
+    match failure.code {
+        "cancelled" => Some(crate::tool_executor::CANCELLED),
+        "permission_error" | "denied" => Some("工具请求未获许可，本次任务已停止。"),
+        "platform_error" => Some("工作台无法核实工具操作，本次任务已停止。"),
+        _ => match failure.evidence.effect(failure.read_only) {
+            Effect::Applied => Some("工具报错并报告操作已生效。请核对结果，本次任务已停止。"),
+            Effect::Unknown => Some("工具操作是否生效仍待核对，本次任务已停止。"),
+            Effect::None if failure.code == "timeout" => Some("工具调用超时，本次任务已停止。"),
+            Effect::None => None,
+        },
+    }
+}
 const TOOL_GUIDANCE: &str = "仅在用户要求的范围内操作。历史对话只保留文字，不含技能正文和工具结果。\n\
     1. 如果有明确匹配当前任务的技能且本轮未提供正文，先加载该技能再操作。用户简短回复、继续上次任务时也要遵循对应技能。\n\
     2. 用户要求保存或更改数据时，必须实际调用相应工具。缺少目标 ID 或不确定是否已处理时，先查询当前数据，不猜 ID，不重复写入。\n\
@@ -199,15 +216,31 @@ impl Agent {
                 Step::new(count + i + 1, round, &call.name, &report).show("queued", "")?;
             }
             let mut images = Vec::new();
-            for call in turn.calls {
+            let mut pending = turn.calls.into_iter();
+            while let Some(call) = pending.next() {
                 session.check()?;
                 count += 1;
                 let step = Step::new(count, round, &call.name, &report);
-                let mut result = match self.entries.iter().find(|e| e.spec["name"] == call.name) {
-                    Some(entry) => session.execute(entry, &call.arguments, step)?,
+                let outcome = match self.entries.iter().find(|e| e.spec["name"] == call.name) {
+                    Some(entry) => {
+                        session.execute_checked(entry, &call.arguments, step, 0, |_| Ok(()))?
+                    }
                     None => step.error("unknown_tool", "该工具未启用或不存在。")?,
                 };
                 session.check()?;
+                if let ToolOutcome::Failure(failure) = &outcome
+                    && let Some(reason) = stop_reason(failure)
+                {
+                    for (index, skipped) in pending.enumerate() {
+                        Step::new(count + index + 1, round, &skipped.name, &report).emit(
+                            "stopped",
+                            "前序操作未完成，未执行。",
+                            json!({"evidence":DispatchEvidence::NotSent,"effect":Effect::None}),
+                        )?;
+                    }
+                    return Err(reason.into());
+                }
+                let mut result = outcome.into_reply();
                 // Keep the tool replies contiguous. Image URLs are multimodal
                 // inputs, never a base64 string in the model's text context.
                 if matches!(call.name.as_str(), "capture_window" | "view_image")
@@ -240,7 +273,7 @@ mod tests {
     fn selected(names: &[String], grants: Arc<Grants>) -> Result<Agent, String> {
         let calc = Entry {
             remember: None,
-            spec: json!({"name":"calculate","group":"basic","approval":false}),
+            spec: json!({"name":"calculate","group":"basic","approval":false,"readOnly":true}),
             invoke: Arc::new(|args, _| {
                 if args["expression"] == "1/0" {
                     Err("除数不能为零".into())
@@ -363,6 +396,76 @@ mod tests {
                 (2, "error".into())
             ]
         );
+    }
+
+    #[test]
+    fn an_unresolved_write_stops_the_batch_and_cannot_be_reissued_by_the_model() {
+        use crate::domain::CallError;
+        for reported in [
+            Some(Effect::None),
+            Some(Effect::Unknown),
+            Some(Effect::Applied),
+            None,
+        ] {
+            let rows = Arc::new(std::sync::Mutex::new(vec![]));
+            let output = rows.clone();
+            let entry = Entry {
+                spec: json!({"name":"append","server":"demo","rawName":"append","group":"external","approval":false,
+                    "readOnly":false,"parameters":{"type":"object"}}),
+                remember: None,
+                invoke: Arc::new(move |_, _| {
+                    output.lock().unwrap().push("one");
+                    Err(CallError::Reported {
+                        message: "after append".into(),
+                        hint: None,
+                        timeout: false,
+                        effect: reported,
+                    })
+                }),
+            };
+            let agent = Agent::new(
+                &["append".into()],
+                Arc::default(),
+                vec![entry],
+                Arc::default(),
+            )
+            .unwrap();
+            let mut rounds = 0;
+            let events = RefCell::new(vec![]);
+            let result = agent.run(
+                vec![],
+                |_, _| {
+                    rounds += 1;
+                    let append = |id: &str| ToolCall {
+                        id: id.into(),
+                        name: "append".into(),
+                        arguments: "{}".into(),
+                    };
+                    let calls = match rounds {
+                        1 => vec![append("first"), append("second")],
+                        2 => vec![append("again")],
+                        _ => vec![],
+                    };
+                    Ok(Turn {
+                        content: String::new(),
+                        calls,
+                    })
+                },
+                |event| {
+                    events.borrow_mut().push(event);
+                    true
+                },
+            );
+            assert_eq!(*rows.lock().unwrap(), ["one"]);
+            assert_eq!(rounds, 1);
+            assert!(result.is_err());
+            let events = events.into_inner();
+            assert_eq!(events[3]["step"]["state"], "error");
+            assert_eq!(events[3]["evidence"]["reported"], json!(reported));
+            assert_eq!(events[4]["step"]["seq"], 2);
+            assert_eq!(events[4]["step"]["state"], "stopped");
+            assert_eq!(events[4]["evidence"]["delivery"], "notSent");
+        }
     }
 
     #[test]

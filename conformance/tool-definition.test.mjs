@@ -8,6 +8,7 @@ import {inspectPackage} from '../packs/macro/package-resources.js'
 import {backgroundVariant} from '../packs/macro/playback.js'
 import {targetIssue} from '../packs/macro/target.js'
 import {definitionMigration} from '../packs/macro/definition-migration.js'
+import {failureIssue,failureSummary} from '../packs/macro/failure.js'
 
 const tool=(server,rawName)=>({
   plugin:'rmt-'+server,server,rawName,definition:'full-'+rawName,macroDefinition:'v2:'+rawName,
@@ -17,6 +18,26 @@ const wait=tool('basic','wait')
 const prior={...wait,previousDefinition:'old',additionalPrevious:['older'],previousFields:['ms']}
 let serial=0
 const uuid=()=>String(++serial)
+
+test('failure review shows affected writes without migrating old ignore or changing user data',()=>{
+  const node=(spec,failure)=>({kind:'tool',...spec,definition:spec.macroDefinition,args:{},failure})
+  const write=tool('sample','append'), read={...wait,readOnly:true}
+  const first=node(write,{ignore:true}), second=node(write,{retries:2,delayMs:15})
+  const optIn=node(write,{continueOnUnknown:true})
+  const items=[{kind:'macro',steps:[{kind:'group',body:[
+    first,second,optIn,node(read,{ignore:true}),{kind:'variable',value:structuredClone(first)}
+  ]}]}]
+  const before=structuredClone(items)
+  const plan=definitionMigration(items,[write,read])
+  assert.deepEqual(plan.failures.map(row=>row.step),[first,second])
+  assert.match(plan.failures[0].reason,/未知/)
+  assert.match(plan.failures[1].reason,/派发/)
+  assert.equal(definitionMigration(items,[write,read],'other').failures.length,0)
+  assert.deepEqual(items,before)
+  assert.equal(failureIssue(optIn.failure,false),'')
+  assert.match(failureSummary(optIn.failure),/未知/)
+  assert.ok(failureIssue({continueOnUnknown:'false'},false))
+})
 
 test('migration is explicit, covers nested uses and skips ambiguous or unverified bindings',()=>{
   const node=(definition=wait.definition,args={ms:3})=>({kind:'tool',plugin:wait.plugin,server:wait.server,rawName:wait.rawName,definition,args})

@@ -7,6 +7,7 @@ mod inline;
 mod input_links;
 pub(crate) mod library;
 mod log;
+mod outcome;
 mod package;
 mod references;
 mod shared_links;
@@ -24,6 +25,7 @@ use crate::{
 };
 use control::End;
 pub(crate) use control::RunControl;
+use outcome::Review;
 pub(crate) use package::export_action;
 pub(crate) use rmt_window as window;
 use serde_json::{Value, json};
@@ -298,11 +300,15 @@ fn execute(
     controller: Option<&Debugger>,
     control: &RunControl,
     emit: &tasks::Emit,
-) -> Result<Option<Value>, String> {
+) -> (Result<Option<Value>, String>, Review) {
     let job = &log.job;
+    let review = std::cell::Cell::new(Review::default());
     let _scope = log.enter();
     log.start();
     let report = |mut update: Value| {
+        let mut current = review.get();
+        current.observe(&update);
+        review.set(current);
         log.step(&update);
         update["id"] = json!(job);
         if !picker && let Some(obj) = update.as_object_mut() {
@@ -314,7 +320,7 @@ fn execute(
         }
         emit("macro.step", update)
     };
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         crate::trace::with(&log.trace, || {
             if picker {
                 engine.run(report)
@@ -326,13 +332,15 @@ fn execute(
             }
         })
     }))
-    .unwrap_or_else(|_| Err("执行中断，请检查目标程序的实际状态。".into()))
+    .unwrap_or_else(|_| Err("执行中断，请检查目标程序的实际状态。".into()));
+    (result, review.get())
 }
 
 fn done(
     emit: &tasks::Emit,
     log: &log::RunLog,
     result: &Result<Option<Value>, String>,
+    review: Review,
     end: End,
     start: std::time::Instant,
 ) {
@@ -340,6 +348,7 @@ fn done(
     log.finish(
         end,
         result.as_ref().err().map(String::as_str),
+        review,
         start.elapsed().as_millis(),
     );
     let returned = result
@@ -352,6 +361,7 @@ fn done(
         json!({
             "id":job,"error":result.as_ref().err(),"cancelled":end==End::Stopped,"timedOut":end==End::TimedOut,
             "returned":returned.is_some(),"returnValue":returned.map(crate::macro_engine::return_preview),
+            "outcome":review.fields(),
             "ms":start.elapsed().as_millis()
         }),
     );
@@ -826,6 +836,9 @@ impl Manager {
                     self.triggers.startup_revision = data["revision"].as_str().map(str::to_owned);
                 }
                 data["triggers"] = self.triggers.status();
+                if method == "macro.open" {
+                    data["failurePolicyVersion"] = json!(2);
+                }
                 Ok(data)
             }
             Operation::PauseTriggers => {

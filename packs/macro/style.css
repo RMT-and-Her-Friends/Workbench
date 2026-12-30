@@ -419,6 +419,7 @@ button[data-role$=replace-toggle][aria-expanded=true] {background:#8bdbbf16;colo
 [data-role=macro-status] .icon:last-child {width:14px}
 [data-role=macro-status]:is([data-state=success],[data-state=running]) .icon:first-child,.mc-event[data-state=success] small {color:var(--accent)}
 .mc-warning,.mc-failed,#macro-workspace :is([data-state=error],[data-state=denied]) {color:#ffa49c}
+#macro-workspace :is([data-state=unresolved],[data-state=ignored]),.launch-tile:is([data-state=unresolved],[data-state=ignored]) small {color:#ffd48b}
 .mc-card:is([data-state=running],[data-state=approval]) {border-color:var(--accent);background:#8bdbbf0a}
 .mc-card[data-state=success] .mc-seq {color:var(--accent)}
 .mc-card:is([data-state=error],[data-state=denied]) {border-color:#d68a84}

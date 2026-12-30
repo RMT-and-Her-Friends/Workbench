@@ -329,7 +329,7 @@ function portableSteps(nodes,dependency,newId){
         copy('title plugin server rawName definition args saveAs')
         if(n.kind==='tool'&&n.failure!=null){
           complete(n.failure)
-          out.failure=pick(n.failure,'retries delayMs timeoutMs ignore requireMatch')
+          out.failure=pick(n.failure,'retries delayMs timeoutMs ignore continueOnUnknown requireMatch')
         }
         if(n.kind==='flow'){
           requireValid(object(n.branches)&&(n.feedback===undefined||object(n.feedback)))

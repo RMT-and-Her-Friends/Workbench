@@ -3,6 +3,19 @@ import test from 'node:test'
 import {macroRuns,runControls,resolveLaunch} from '../packs/macro/runs.js'
 import {generations} from '../packs/chat/generations.js'
 
+test('macro outcomes keep pending effects and ignored failures separate from clean success',()=>{
+  for(const [outcome,error,stopped,expected] of [
+    [{unresolvedEffects:1,ignoredFailures:2},null,false,'unresolved'],
+    [{unresolvedEffects:0,ignoredFailures:2},null,false,'ignored'],
+    [{unresolvedEffects:1},'failed',false,'error'],
+    [{unresolvedEffects:1},null,true,'stopped'],
+    [undefined,null,false,'success']
+  ]){
+    const runs=macroRuns(),job=runs.register({id:'run',item:{}})
+    runs.settle(job,error,stopped,outcome)
+    assert.equal(job.state,expected)
+  }
+})
 const noop=()=>{}
 const owner=()=>({id:'one',kind:'macro',name:'Example'})
 

@@ -1,6 +1,6 @@
 //! Log the host's own execution events. Never persist the worker's arguments,
 //! screenshots, control tree, approval tickets or arbitrary tool output.
-use super::End;
+use super::{End, Review};
 use crate::{journal, macro_engine::macro_location};
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -106,12 +106,19 @@ impl RunLog {
                 detail[key] = val.clone();
             }
         }
+        for key in ["operation", "effect", "evidence"] {
+            if let Some(value) = event.get(key) {
+                detail[key] = value.clone();
+            }
+        }
         let name = step["name"].as_str().unwrap_or("步骤");
         let level = if failed { "warn" } else { "debug" };
         let label = match state {
             "approval" => "等待授权",
             "denied" => "已拒绝",
             "error" => "执行失败",
+            "ignored" => "已忽略普通失败",
+            "unresolved" => "已继续，效果待核对",
             "success" => "执行完成",
             _ => return,
         };
@@ -150,6 +157,7 @@ impl RunLog {
             "finally" => "最终执行",
             "try" => "尝试",
             "ignore" => "忽略失败",
+            "continueOnUnknown" => "结果未知时继续",
             _ => name,
         };
         journal::record(
@@ -161,7 +169,7 @@ impl RunLog {
         );
     }
 
-    pub fn finish(&self, end: End, error: Option<&str>, ms: u128) {
+    pub fn finish(&self, end: End, error: Option<&str>, review: Review, ms: u128) {
         if self.meta["mode"] == "preview" {
             return;
         }
@@ -177,10 +185,15 @@ impl RunLog {
                 detail["reason"] = json!(reason(err));
             }
             ("error", "运行失败")
+        } else if review.unresolved > 0 {
+            ("warn", "流程结束，操作效果待核对")
+        } else if review.ignored > 0 {
+            ("warn", "流程结束，包含已忽略的失败")
         } else {
             ("info", "运行完成")
         };
         detail["elapsedMs"] = json!(ms);
+        detail["outcome"] = review.fields();
         let reason = detail["reason"]
             .as_str()
             .map(|r| format!(" · {r}"))

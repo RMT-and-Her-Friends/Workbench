@@ -384,6 +384,7 @@ fn desktop_dispatch_gate_rechecks_cancellation_and_policy_after_the_locator_retu
     };
     let dispatch = Dispatch {
         cancelled: &stop,
+        operation: None,
         before_click: Some(&verify),
         selector: None,
     };
@@ -411,6 +412,7 @@ fn desktop_dispatch_gate_rechecks_cancellation_and_policy_after_the_locator_retu
         }
         Dispatch {
             cancelled: &stop,
+            operation: None,
             before_click: None,
             selector: None,
         }
@@ -1809,6 +1811,101 @@ fn queued_call_rechecks_permissions_before_dispatch() {
     assert!(busy.recv_timeout(LIMIT).unwrap().is_ok());
     assert!(next.recv_timeout(LIMIT).unwrap().is_err());
     assert_eq!(call(&entries[0])["call"], 3);
+}
+
+#[test]
+fn write_attempt_is_not_replayed_after_a_provider_failure_and_host_restart() {
+    use crate::domain::{Dispatch, OperationAttempt};
+    for mode in ["disconnect", "denyEffect", "success"] {
+        let (home, extensions) = fixture_with_script(
+            json!({"instance":"shared"}),
+            include_str!("../../conformance/fixtures/write-operations.mjs"),
+        );
+        let tools = run(&extensions);
+        let get = |tools: &[Entry], name: &str| {
+            tools
+                .iter()
+                .find(|e| e.spec["rawName"] == name)
+                .unwrap()
+                .clone()
+        };
+        let rows = PathBuf::from(call(&get(&tools, "inspect"))["rows"].as_str().unwrap());
+        let id = rmt_workbench::token().unwrap();
+        let send = |tool: &Entry, number: u32, text: &str| {
+            (tool.invoke)(
+                json!({"text":text,"mode":mode})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                Dispatch {
+                    cancelled: &AtomicBool::new(false),
+                    operation: Some(&OperationAttempt {
+                        id: id.clone(),
+                        number,
+                    }),
+                    before_click: None,
+                    selector: None,
+                },
+            )
+        };
+        let result = send(&get(&tools, "append"), 1, "original row");
+        assert_eq!(result.is_ok(), mode == "success", "{result:?}");
+        assert_eq!(fs::read_to_string(&rows).unwrap(), "original row\n");
+        drop(tools);
+        extensions.tools.shutdown();
+        drop(extensions);
+        let restored = Extensions::open(&home.0, Default::default(), |_| {});
+        until(|| run(&restored).len() == 2);
+        let write = get(&run(&restored), "append");
+        let query = |set| {
+            restored.tools.operation_status(
+                test_source(&restored.tools, set),
+                &super::ToolGrant::all(set),
+                &id,
+            )
+        };
+        assert!(query(ToolSet::Automation).is_err());
+        let receipt = query(ToolSet::Interactive).unwrap();
+        assert_eq!(receipt.id, id);
+        assert_eq!(receipt.attempts.len(), 1);
+        let observation = json!(&receipt.attempts[0]);
+        assert_eq!(
+            observation["state"],
+            if mode == "success" {
+                "returned"
+            } else {
+                "failed"
+            }
+        );
+        assert_eq!(
+            observation["evidence"]["delivery"],
+            if mode == "disconnect" {
+                "unconfirmed"
+            } else {
+                "responded"
+            }
+        );
+        if mode == "denyEffect" {
+            assert_eq!(observation["evidence"]["reported"], "none")
+        }
+        let stored = fs::read_dir(home.0.join("tool-receipts"))
+            .unwrap()
+            .map(|f| fs::read_to_string(f.unwrap().path()).unwrap())
+            .collect::<String>();
+        for private in ["original row", "private report", rows.to_str().unwrap()] {
+            assert!(!stored.contains(private));
+        }
+        for (number, text) in [(1, "original row"), (2, "original row"), (2, "changed row")] {
+            let repeated = send(&write, number, text);
+            assert_eq!(
+                fs::read_to_string(&rows).unwrap(),
+                "original row\n",
+                "{mode} #{number}"
+            );
+            assert!(repeated.is_err());
+        }
+        assert_eq!(query(ToolSet::Interactive).unwrap(), receipt);
+    }
 }
 
 #[test]

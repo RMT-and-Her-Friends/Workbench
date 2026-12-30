@@ -269,13 +269,22 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::Effect;
+    use crate::domain::{DispatchEvidence, Effect};
+    use crate::tool_executor::ToolFailure;
     use serde_json::json;
 
     #[test]
     fn worker_replies_keep_recoverable_error_metadata_even_for_cancellation_text() {
+        let reply = |code| ToolFailure {
+            code,
+            message: "已取消".into(),
+            evidence: DispatchEvidence::Responded {
+                reported: Some(Effect::Applied),
+            },
+            read_only: false,
+        };
         for code in ["execution_error", "timeout"] {
-            let fault = Fault::tool(&json!({"code":code,"error":"已取消","effect":"applied"}));
+            let fault = Fault::tool(reply(code));
             assert!(!fault.is_fatal());
             let mut pipe = Vec::new();
             send(&mut pipe, &(Duration::ZERO, Err::<Value, _>(&fault))).unwrap();
@@ -283,11 +292,11 @@ mod tests {
                 receive(&mut pipe.as_slice()).unwrap();
             let decoded = result.unwrap_err();
             assert!(!decoded.is_fatal());
-            assert_eq!(decoded.effect, Effect::Applied);
+            assert_eq!(decoded.effect(), Effect::Applied);
             assert_eq!(json!(decoded), json!(fault));
         }
         for code in ["denied", "permission_error", "cancelled"] {
-            assert!(Fault::tool(&json!({"code":code,"error":"其他消息"})).is_fatal());
+            assert!(Fault::tool(reply(code)).is_fatal());
         }
     }
 }

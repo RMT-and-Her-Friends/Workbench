@@ -2,7 +2,7 @@
 //! same revocable handles and one-use approval tickets.
 pub mod tools;
 use rmt_service_sdk::{
-    domain::{CallError, ClickCheck, Dispatch, Effect, Entry},
+    domain::{CallError, ClickCheck, Dispatch, DispatchEvidence, Effect, Entry, OperationAttempt},
     journal, trace,
 };
 
@@ -21,6 +21,7 @@ use std::{
 
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(180);
 pub use rmt_service_sdk::domain::CANCELLED;
+pub use rmt_service_sdk::mcp::Operation;
 // A failed checkpoint or disconnected reporter aborts the host operation.
 // Keep this signal distinct from arbitrary text supplied by tools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,6 +273,41 @@ pub struct Options<'a> {
     pub answer: Option<Answer>,
 }
 
+/// Local consumers receive typed evidence alongside the failure. Never parse
+/// a tool's successful JSON payload as an execution envelope.
+#[derive(Debug)]
+pub struct ToolFailure {
+    pub code: &'static str,
+    pub message: String,
+    pub evidence: DispatchEvidence,
+    pub read_only: bool,
+}
+
+#[derive(Debug)]
+pub enum ToolOutcome {
+    Success(Value),
+    Failure(ToolFailure),
+}
+
+impl ToolOutcome {
+    /// Only this projection is suitable for a tool reply. Dispatch metadata
+    /// and local approvals are not part of the provider's output.
+    pub fn into_reply(self) -> Value {
+        match self {
+            Self::Success(value) => json!({"ok":true,"result":value}),
+            Self::Failure(failure) => json!({
+                "ok":false,"code":failure.code,"error":failure.message,
+                "effect":failure.evidence.effect(failure.read_only),
+            }),
+        }
+    }
+}
+
+struct TimedCall {
+    result: Result<Value, CallError>,
+    expired: bool,
+}
+
 pub struct ToolSession<'a> {
     approval: &'a Approval,
     cancelled: &'a AtomicBool,
@@ -366,9 +402,12 @@ impl<'a> ToolSession<'a> {
         &self,
         timeout_ms: u64,
         call: impl FnOnce(&AtomicBool) -> Result<Value, CallError>,
-    ) -> Result<Result<Value, CallError>, String> {
+    ) -> Result<TimedCall, String> {
         if timeout_ms == 0 {
-            return Ok(call(self.cancelled));
+            return Ok(TimedCall {
+                result: call(self.cancelled),
+                expired: false,
+            });
         }
         let limit = Duration::from_millis(timeout_ms);
         let cancelled = self.cancelled;
@@ -403,18 +442,11 @@ impl<'a> ToolSession<'a> {
             drop(timer);
             // A timer may request local cancellation, but it must never
             // downgrade an actual revocation to a catchable timeout.
-            if on_time || matches!(result, Err(CallError::Changed)) {
-                return Ok(result);
-            }
-            // The deadline determines the failure class, but the completed
-            // call may still tell us whether replaying it would be safe.
-            let effect = result.as_ref().err().and_then(CallError::effect);
-            Ok(Err(CallError::Reported {
-                message: format!("工具执行超时（{timeout_ms} 毫秒）。"),
-                hint: None,
-                timeout: true,
-                effect,
-            }))
+            let expired = !on_time
+                && !result.as_ref().is_err_and(|e| {
+                    matches!(e.cause(), CallError::Changed | CallError::Refused(_))
+                });
+            Ok(TimedCall { result, expired })
         })
     }
 
@@ -425,6 +457,7 @@ impl<'a> ToolSession<'a> {
         step: Step<'_>,
     ) -> Result<Value, String> {
         self.execute_checked(entry, arguments, step, 0, |_| Ok(()))
+            .map(ToolOutcome::into_reply)
     }
 
     pub fn execute_checked(
@@ -434,7 +467,7 @@ impl<'a> ToolSession<'a> {
         mut step: Step<'_>,
         timeout_ms: u64,
         validate: impl FnOnce(&Value) -> Result<(), String>,
-    ) -> Result<Value, String> {
+    ) -> Result<ToolOutcome, String> {
         let name = step.name;
         self.check()?;
         let mut action = match tools::prepare(
@@ -553,6 +586,12 @@ impl<'a> ToolSession<'a> {
             }
         }
         self.check()?;
+        step.attempt = Some(
+            step.operation
+                .take()
+                .unwrap_or(&mut Operation::default())
+                .next_attempt()?,
+        );
         if let Some(id) = entry.spec["sessionPreview"].as_str() {
             step.emit("running", "", json!({"sessionPreview":id}))?;
         } else {
@@ -581,6 +620,7 @@ impl<'a> ToolSession<'a> {
                 action.args,
                 Dispatch {
                     cancelled,
+                    operation: step.attempt.as_ref(),
                     before_click,
                     selector: step.selector,
                 },
@@ -588,14 +628,25 @@ impl<'a> ToolSession<'a> {
         });
         let (level, state) = match &result {
             _ if self.cancelled.load(Ordering::Acquire) => ("info", "已取消"),
-            Ok(Err(error)) if error.code() == "timeout" => ("error", "执行超时"),
-            Ok(Ok(_)) => ("info", "调用完成"),
+            Ok(call)
+                if call.expired
+                    || call
+                        .result
+                        .as_ref()
+                        .is_err_and(|error| error.code() == "timeout") =>
+            {
+                ("error", "执行超时")
+            }
+            Ok(call) if call.result.is_ok() => ("info", "调用完成"),
             _ => ("error", "调用失败"),
         };
         if journal::enabled("mcp", level) {
             let mut meta = json!({"plugin":entry.spec["plugin"],"server":entry.spec["server"],"name":name,"seq":step.seq,
                 "elapsedMs":started.elapsed().as_millis(),"origin":self.options.source});
-            if let Ok(Ok(value)) = &result
+            if let Ok(TimedCall {
+                result: Ok(value),
+                expired: false,
+            }) = &result
                 && journal::enabled("mcp", "debug")
             {
                 for field in ["found", "matched", "invoked", "updated"] {
@@ -606,30 +657,46 @@ impl<'a> ToolSession<'a> {
             }
             journal::record("mcp", level, &trace, &format!("{name} · {state}"), meta);
         }
-        let result = result?;
+        let TimedCall { result, expired } = result?;
         self.check()?;
         let read_only = entry.spec["readOnly"] == true;
-        let fallback = if read_only {
-            Effect::None
-        } else {
-            Effect::Unknown
-        };
-        let failed = |code: &str, message: &str, hint: Option<&str>, effect: Effect| {
+        let evidence = result.as_ref().err().map_or(
+            DispatchEvidence::Responded { reported: None },
+            CallError::evidence,
+        );
+        let failed = |code: &'static str, message: &str, hint: Option<&str>| {
             let display = hint.unwrap_or(message);
+            let effect = evidence.effect(read_only);
             let warning = match effect {
                 Effect::None => "",
-                Effect::Applied => "操作已生效，请先核对结果。不会自动重试。",
-                Effect::Unknown => "操作可能已生效，请先核对结果。不会自动重试。",
+                Effect::Applied => "提供方报告操作已生效，请先核对结果。",
+                Effect::Unknown => "操作可能已生效，请先核对结果。",
             };
             // Keep localized guidance out of the original error binding.
-            step.show("error", &format!("{warning}{display}"))?;
+            step.emit(
+                if code == "denied" { "denied" } else { "error" },
+                &format!("{warning}{display}"),
+                json!({"evidence":evidence,"effect":effect}),
+            )?;
             let error = if self.options.return_hints {
                 display
             } else {
                 message
             };
-            Ok(json!({"ok":false,"code":code,"error":error,"effect":effect}))
+            Ok(ToolOutcome::Failure(ToolFailure {
+                code,
+                message: error.to_owned(),
+                evidence,
+                read_only,
+            }))
         };
+        if expired {
+            return failed(
+                "timeout",
+                &format!("工具执行超时（{timeout_ms} 毫秒）。"),
+                None,
+            );
+        }
         match result {
             Ok(mut value) => {
                 if name == "list_windows" {
@@ -645,14 +712,14 @@ impl<'a> ToolSession<'a> {
                 }
                 if entry.spec["confirm"] == "question" {
                     let Some(answer) = self.options.answer else {
-                        return step.error("denied", "缺少交互处理器。");
+                        return failed("denied", "缺少交互处理器。", None);
                     };
                     if let Some(error) = answer(&mut value, self.approval, self.cancelled, &step)? {
-                        return step.error("denied", &error);
+                        return failed("denied", &error, None);
                     }
                 }
                 if let Err(message) = validate(&value) {
-                    return failed("condition_failed", &message, None, fallback);
+                    return failed("condition_failed", &message, None);
                 }
                 let mut summary = self.options.summary.map_or_else(
                     || tools::summary(name, &value),
@@ -675,24 +742,16 @@ impl<'a> ToolSession<'a> {
                 if local_preview {
                     value = json!({"local_preview_only":true});
                 }
-                Ok(json!({"ok":true,"result":value}))
+                Ok(ToolOutcome::Success(value))
             }
             Err(error) => {
-                let effect = error.effect().unwrap_or(fallback);
                 // A recheck may provide its own hint. Its effect belongs to
                 // that read, never to the write it prevented.
-                let error = match error {
-                    CallError::NotSent(reason) => *reason,
-                    other => other,
-                };
-                let hint = match &error {
-                    CallError::Changed | CallError::Cancelled => {
-                        return step.error(error.code(), error.message());
-                    }
+                let hint = match error.cause() {
                     CallError::Reported { hint, .. } => hint.as_deref(),
                     _ => None,
                 };
-                failed(error.code(), error.message(), hint, effect)
+                failed(error.code(), error.message(), hint)
             }
         }
     }
@@ -714,6 +773,8 @@ pub struct Step<'a> {
     report: &'a dyn Fn(Value) -> bool,
     pub target: TargetStep<'a>,
     pub selector: Option<&'a Value>,
+    pub operation: Option<&'a mut Operation>,
+    attempt: Option<OperationAttempt>,
 }
 
 impl<'a> Step<'a> {
@@ -726,6 +787,8 @@ impl<'a> Step<'a> {
             report,
             target: TargetStep::None,
             selector: None,
+            operation: None,
+            attempt: None,
         }
     }
 
@@ -734,6 +797,9 @@ impl<'a> Step<'a> {
     }
 
     pub fn emit(&self, state: &str, output: &str, mut update: Value) -> Result<(), Cancelled> {
+        if let Some(attempt) = &self.attempt {
+            update["operation"] = json!(attempt);
+        }
         update["step"] = json!({
             "seq":self.seq,"round":self.round,"name":self.name,"state":state,
             "input":self.input,"output":output
@@ -745,9 +811,20 @@ impl<'a> Step<'a> {
         }
     }
 
-    pub fn error(&self, code: &str, message: &str) -> Result<Value, String> {
-        self.show(if code == "denied" { "denied" } else { "error" }, message)?;
-        Ok(json!({"ok":false,"code":code,"error":message}))
+    /// Only for checks that prevented dispatch of the requested action.
+    pub fn error(&self, code: &'static str, message: &str) -> Result<ToolOutcome, String> {
+        let evidence = DispatchEvidence::NotSent;
+        self.emit(
+            if code == "denied" { "denied" } else { "error" },
+            message,
+            json!({"evidence":evidence,"effect":Effect::None}),
+        )?;
+        Ok(ToolOutcome::Failure(ToolFailure {
+            code,
+            message: message.to_owned(),
+            evidence,
+            read_only: false,
+        }))
     }
 }
 
@@ -1113,7 +1190,7 @@ mod tests {
                 |_| Ok(()),
             )
             .unwrap();
-        assert_eq!(reply["code"], "timeout");
+        assert_eq!(reply.into_reply()["code"], "timeout");
         assert!(cleaned_up.load(Ordering::Acquire));
         let next = tool(|stop| {
             assert!(!stop.load(Ordering::Acquire));
@@ -1143,7 +1220,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(reply["code"], "permission_error");
+        assert_eq!(reply.into_reply()["code"], "permission_error");
     }
 
     #[test]
@@ -1193,6 +1270,7 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
+            let reply = reply.into_reply();
             assert_eq!(reply["code"].as_str().unwrap_or("success"), expected);
             assert_eq!(reply["ok"], decision == "once");
         }

@@ -2,7 +2,7 @@
 //! variables, window list and temporary permissions. It never enters the chat loop.
 use crate::{
     domain::Entry,
-    tool_executor::{Approval, Grants, Options, Step, TargetStep, ToolSession},
+    tool_executor::{Approval, Grants, Options, Step, TargetStep, ToolOutcome, ToolSession},
     tools,
 };
 mod calls;
@@ -18,7 +18,7 @@ mod variables;
 pub mod worker;
 pub use debug::Debugger;
 pub(crate) use failure::Fault;
-use failure::Policy;
+use failure::{Disposition, Policy};
 use flow::Flow;
 pub use repair::Repair;
 use serde::{Deserialize, Serialize};
@@ -929,6 +929,7 @@ fn bindings(
 #[derive(Default)]
 struct CallOptions<'a> {
     timeout_ms: u64,
+    operation: Option<&'a mut crate::tool_executor::Operation>,
     condition: Option<&'a Condition>,
     target: TargetStep<'a>,
 }
@@ -1108,9 +1109,22 @@ fn walk(
                 }
             }
             Action::Tool(call) => {
-                let value = dispatch(node, StepData::Tool(call.resolve(variables)))?;
+                let value = match dispatch(node, StepData::Tool(call.resolve(variables))) {
+                    Ok(value) => Some(value),
+                    Err(fault) if !fault.is_fatal() => match fault.disposition {
+                        Disposition::Propagate => return Err(fault),
+                        // Preserve the documented null binding for ordinary failures only.
+                        Disposition::Ignore => Some(Value::Null),
+                        Disposition::ContinueUnresolved => None,
+                    },
+                    Err(fault) => return Err(fault),
+                };
                 if !call.save_as.is_empty() {
-                    variables.insert(call.save_as.clone(), Arc::new(value));
+                    if let Some(value) = value {
+                        variables.insert(call.save_as.clone(), Arc::new(value));
+                    } else {
+                        variables.remove(&call.save_as);
+                    }
                 }
             }
         }
@@ -1296,17 +1310,11 @@ impl Run<'_> {
         &mut self,
         call: &Call,
         actual: Result<Map<String, Value>, String>,
-        timeout_ms: u64,
-        condition: Option<&Condition>,
+        options: CallOptions<'_>,
         emit: &dyn Fn(Value) -> bool,
     ) -> Result<Value, Fault> {
         // A bound selector must pass exactly the same host checks as a
         // literal, before we even enumerate the available windows.
-        let options = CallOptions {
-            timeout_ms,
-            condition,
-            ..Default::default()
-        };
         let spec = &self.entries[call.slot].spec;
         let title = match &actual {
             Ok(args) => match checked_window(spec, args, self.list) {
@@ -1328,7 +1336,7 @@ impl Run<'_> {
                     .as_ref()
                     .is_some_and(|list| rmt_window::unique_id(list, selector).is_ok());
             if !cached {
-                self.list_windows(timeout_ms, emit)?;
+                self.list_windows(options.timeout_ms, emit)?;
             }
         }
 
@@ -1421,7 +1429,8 @@ impl Run<'_> {
         let mut step = Step::new(self.seq, 1, name, &emit);
         step.target = options.target;
         step.selector = title;
-        let mut reply = self
+        step.operation = options.operation;
+        let reply = self
             .tools
             .execute_checked(entry, &arguments, step, options.timeout_ms, |value| {
                 if let Some(condition) = options.condition
@@ -1432,13 +1441,15 @@ impl Run<'_> {
                 Ok(())
             })
             .map_err(Fault::fatal)?;
-        if reply["ok"] != true {
-            if title.is_some() {
-                self.windows = None;
+        let value = match reply {
+            ToolOutcome::Success(value) => value,
+            ToolOutcome::Failure(error) => {
+                if title.is_some() {
+                    self.windows = None;
+                }
+                return Err(Fault::tool(error));
             }
-            return Err(Fault::tool(&reply));
-        }
-        let value = reply["result"].take();
+        };
         if self.list == Some(index) {
             self.windows = Some(value.clone());
         }
@@ -1793,6 +1804,7 @@ mod tests {
     #[test]
     fn repair_respects_parent_catch_ignore_and_finally() {
         let mut fail = entry("fail", |_| panic!());
+        fail.spec["readOnly"] = json!(true);
         fail.invoke = Arc::new(|_, _| Err("测试失败".into()));
         let mut ignored = action("ignore", "fail", json!({}));
         ignored["failure"] = json!({"ignore":true});
@@ -1931,11 +1943,11 @@ mod tests {
     }
 
     #[test]
-    fn only_retry_failed_writes_known_to_have_no_effect() {
+    fn provider_reports_cannot_authorize_repeating_a_write() {
         use crate::domain::{CallError, Effect};
         for (read_only, effect, attempts, state) in [
             (false, None, 1, "unknown"),
-            (false, Some(Effect::None), 3, "none"),
+            (false, Some(Effect::None), 1, "unknown"),
             (false, Some(Effect::Unknown), 1, "unknown"),
             (false, Some(Effect::Applied), 1, "applied"),
             (true, None, 3, "none"),
@@ -1970,11 +1982,12 @@ mod tests {
     #[test]
     fn late_plugin_effects_control_retries_without_losing_the_timeout() {
         use crate::domain::{CallError, Effect};
-        for (read_only, effect, expected) in [
-            (true, Effect::Applied, 1),
-            (true, Effect::Unknown, 1),
-            (false, Effect::Applied, 1),
-            (false, Effect::None, 2),
+        for (read_only, effect, expected, projected) in [
+            (true, Effect::Applied, 1, Effect::Applied),
+            (true, Effect::Unknown, 1, Effect::Unknown),
+            (false, Effect::Applied, 1, Effect::Applied),
+            (false, Effect::None, 1, Effect::Unknown),
+            (true, Effect::None, 2, Effect::None),
         ] {
             let mut node = action("step", "slow", json!({}));
             node["failure"] = json!({"retries":1,"delayMs":0,"timeoutMs":1});
@@ -1999,7 +2012,7 @@ mod tests {
                 .run(|_| true)
                 .unwrap();
             assert_eq!(calls.load(Ordering::SeqCst), expected);
-            assert_eq!(result, Some(json!([true, effect])));
+            assert_eq!(result, Some(json!([true, projected])));
         }
     }
 

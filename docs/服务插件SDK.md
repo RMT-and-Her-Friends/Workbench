@@ -339,7 +339,30 @@ try {
 
 可选的 `contract.policySources` 按授权域提供 `label`、`title`、`help` 等说明。工具集映射与授权仍由宿主检查。Rust 服务使用 `Registry::tools(alias)`、`monitored_tools(alias, node, monitor)` 和 `skill(command)`。
 
-每个工具有 `spec` 和 `invoke`。需要监控时，调用 `ctx.tools.entries(mode, {monitor: node})`。调用选项可包含 `trace`、`scope`、`selector` 和 `beforeClick(signal)`。宿主要求再次校验时，回调应返回最新校验字符串，校验失败则抛错。工具失败时查看异常的 `cause`，执行结果未知时勿自动重试写操作。工具只对当前服务连接和当前批次有效。
+每个工具有 `spec` 和 `invoke`。需要监控时，调用 `ctx.tools.entries(mode, {monitor: node})`。调用选项可包含 `trace`、`scope`、`selector` 和 `beforeClick(signal)`。宿主要求再次校验时，回调应返回最新校验字符串，校验失败则抛错。工具只对当前服务连接和当前批次有效。
+
+### 写操作与核对
+
+依赖操作证据的服务在清单声明 `tools.operationEvidence.v1`，宿主最低版本为 1.2.0。每次独立意图调用一次 `ctx.tools.operation()`，在发出前将编号与本服务的业务记录关联。以下示例由业务服务提供 `recordIntent`、`acceptReply` 和 `requireReview`。三个函数只处理本地状态。授权和参数检查仍须在调用前完成。
+
+```js
+const operation = ctx.tools.operation()
+await recordIntent(operation.id)
+let result
+try {
+  result = await tool.invoke(args, {operation, signal})
+} catch (error) {
+  return requireReview(operation.id, error.evidence ?? {delivery:'unconfirmed'})
+}
+return acceptReply(operation.id, result)
+```
+
+- 一次性调用可省略 `operation`。SDK 自动生成编号，派发后发生的异常附带 `operation` 和 `evidence`。需要跨中断核对时预先保存编号。操作身份在宿主调用信封里，工具参数和模型输入不增加字段。
+- 只读核对用 `await ctx.tools.status('actions', id)` 或原生 `Registry::operation_status`。结果含 `id` 和有序的 `attempts`。每项有 `number`、`startedAt`（Unix 秒）、`state` 和 `evidence`。无权查看、资料过期或记录损坏时查询失败。找不到记录不能证明原操作未发出。
+- `state` 的 `unresolved` 表示等待回复或回执未落盘，`returned` 表示接口返回，`failed` 表示调用失败，`blocked` 表示被中止或拒绝。`evidence.delivery` 有 `notSent`、`unconfirmed`、`responded` 三种，只有最后一种可另附提供方的 `reported`（`none`、`unknown` 或 `applied`）。`returned` 无法证明外部已提交。不得把 `reported: "none"` 当作 `notSent`。
+- 对写入，仅原尝试为 `failed` 且 `notSent` 时有机会使用同一连接、工具、操作句柄和完全相同的参数再次请求。当前权限、目标及调用方策略仍须满足。重连只可查原编号。新意图用新句柄。SDK 不会自动重发。原生调用由 `Operation::next_attempt()` 产生 `Dispatch.operation`，按 `CallError::evidence()` 查看平台观察。
+
+范围和故障边界见[操作证据与委托验收](操作证据与委托验收.md)。
 
 设置 `contract.shortcuts: true` 后，使用 `await ctx.shortcuts.register(key)` 注册快捷键，`held(key)` 查询已注册的键，`drain()` 读取按键与时间戳，`unregister(key)` 释放。`Ctrl+Alt+End` 是急停键。先通过 `ctx.on('emergency', fn)` 注册急停处理，再调用 `await ctx.shortcuts.arm()`。用完调用 `await ctx.shortcuts.release()`。
 

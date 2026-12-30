@@ -23,7 +23,8 @@ test('the new shells, workspaces and providers each select only the supported ho
     const doc=JSON.parse(readFileSync(new URL('../packs/'+dir+'/plugin.json',import.meta.url)))
     const {requires}=doc.extensions['local.rmt.workbench']
     const shapes=dir==='macro-service'||dir==='ai-service'
-    assert.equal(requires.host,shapes?'>=1.1.0, <2.0.0':'>=1.0.0, <2.0.0',dir)
+    assert.equal(requires.host,shapes?'>=1.2.0, <2.0.0':'>=1.0.0, <2.0.0',dir)
+    assert.equal(requires.capabilities?.includes('tools.operationEvidence.v1')??false,shapes,dir)
     assert.equal(requires.capabilities?.includes('services.shapes.v2')??false,shapes,dir)
   }
 })

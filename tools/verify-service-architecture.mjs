@@ -83,7 +83,8 @@ const suites=['independent-plugin','service-scheduling','workspace-resilience','
   'recovery','drafts','task-center','task-plugin','trigger-gate','macro-access','macro-upgrade','source-policy','journal','compatibility','flows','ai','ai-tools','ai-recovery']
 const suite=env.RMT_TEST_SUITE
 const selected=suite?suite.split(','):suites
-for(const name of selected)if(!suites.includes(name))throw Error('未知验收场景 '+name)
+const available=new Set([...suites,'errors'])
+for(const name of selected)if(!available.has(name))throw Error('未知验收场景 '+name)
 if(!suite){
   run(node,'conformance/native-cancellation.mjs')
   run(node,'conformance/mcp-interop.mjs','--debug')

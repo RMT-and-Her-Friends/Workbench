@@ -46,7 +46,7 @@ export function macroRuns(){
     return admit({id:data.id,name:data.name,macroId:data.macroId,parentId:data.parentId,
       traceId:byId(data.parentId)?.traceId||data.traceId||data.parentId,unbound:true,started:true})
   }
-  function settle(job,error,stopped){
+  function settle(job,error,stopped,outcome){
     if(!current(job))return false
     live.delete(job.id)
     job.approval=null
@@ -56,7 +56,7 @@ export function macroRuns(){
       if(picker===job)picker=undefined
       job.resolve(error||stopped?null:job.options)
     }else{
-      job.state=stopped?'stopped':error?'error':'success'
+      job.state=stopped?'stopped':error?'error':outcome?.unresolvedEffects>0?'unresolved':outcome?.ignoredFailures>0?'ignored':'success'
       for(const event of job.events?.values()??[]){
         if((stopped||error)&&['running','approval','queued'].includes(event.step.state))
           event.step={...event.step,state:job.state}

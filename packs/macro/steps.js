@@ -519,7 +519,7 @@ function reviewDefinition(n,spec,accept){
     accept()
   })
 }
-export function editor({uuid,change,render,pickers,openMacro,lookupMacro,getBindings,extract,links,expansions}){
+export function editor({uuid,change,render,pickers,openMacro,lookupMacro,getBindings,extract,links,expansions,evidenceAware}){
   const opened=new Set()
   const groups=groupViews()
   let callTargets
@@ -792,7 +792,7 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro,getBind
             if(panel)body.append(panel)
           }else if(removed)body.append(unavailable(n.probe))
           body.append(n.kind==='flow'?flowOptions(n,row,edit,sidebar.refreshVariables):row)
-          if(n.kind==='tool')body.append(failureEditor(n,condition(spec),edit))
+          if(n.kind==='tool')body.append(failureEditor(n,condition(spec),edit,evidenceAware?.()))
         }else{
           body.append(unavailable(n))
           if(n.probe)body.append(unavailable(n.probe))

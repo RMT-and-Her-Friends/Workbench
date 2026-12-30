@@ -5,7 +5,7 @@ import {boundPreset,layouts,launcherConfig,launcherKey,launcherState,macroLabels
 
 const key='sidebar.macroLauncher'
 const states={running:'运行中',checking:'确认状态中',stopping:'停止中',pausing:'暂停中',paused:'已暂停',
-  repair:'待纠错',approval:'待确认',success:'已完成',error:'运行失败',stopped:'已停止'}
+  repair:'待纠错',approval:'待确认',success:'已完成',error:'运行失败',stopped:'已停止',unresolved:'效果待核对',ignored:'已忽略失败'}
 
 function control(name,title,click,glyph){
   const el=h('button','',glyph?icon(glyph):title)

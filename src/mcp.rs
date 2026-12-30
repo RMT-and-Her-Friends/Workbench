@@ -4,6 +4,7 @@ mod instance_tests;
 mod instances;
 mod logging;
 mod names;
+mod operations;
 mod preview;
 pub(crate) mod tasks;
 pub(crate) mod views;
@@ -122,6 +123,7 @@ fn window_dispatch_requires_the_original_foreground_binding_and_live_permission(
     let stop = std::sync::atomic::AtomicBool::new(false);
     let dispatch = Dispatch {
         cancelled: &stop,
+        operation: None,
         before_click: Some(&|_| Ok("bound".to_owned())),
         selector: None,
     };
@@ -961,6 +963,7 @@ impl Retired {
 
 pub struct Registry {
     root: PathBuf,
+    operations: operations::Ledger,
     active: Mutex<Inventory>,
     task_events: Option<tasks::Sink>,
     wake: mpsc::SyncSender<()>,
@@ -984,6 +987,7 @@ impl Registry {
         let (wake, events) = mpsc::sync_channel(1);
         let this = Arc::new(Self {
             root: root.to_owned(),
+            operations: operations::Ledger::new(root),
             active: Mutex::new(Inventory {
                 rules: Book::open(root),
                 catalog,
@@ -1359,6 +1363,28 @@ impl Registry {
         Ok(self.collect_entries(Selection::Service(source, grant, monitor)))
     }
 
+    pub(crate) fn operation_status(
+        self: &Arc<Self>,
+        source: Source,
+        grant: &ToolGrant,
+        id: &str,
+    ) -> Result<crate::domain::OperationReceipt, String> {
+        // Resolve the current batch from host grants. A caller-provided
+        // provider name or a historical batch is never proof of access.
+        let owners = self
+            .service_entries(source.clone(), grant, None)?
+            .iter()
+            .filter_map(|entry| {
+                Some(operations::owner(
+                    &source,
+                    entry.spec["sourceStamp"].as_str()?,
+                    &entry.spec,
+                ))
+            })
+            .collect();
+        self.operations.status(id, &owners).map_err(str::to_owned)
+    }
+
     fn collect_entries(self: &Arc<Self>, selection: Selection<'_>) -> Vec<Entry> {
         let (source, grant, mut monitor, view) = match selection {
             Selection::Service(source, grant, monitor) => (source, Some(grant), monitor, None),
@@ -1487,6 +1513,7 @@ impl Registry {
                 if let Some(id) = scope.preview_id() {
                     spec["sessionPreview"] = json!(id);
                 }
+                let handle = rmt_workbench::storage::unique();
                 let server = Arc::downgrade(server);
                 let invoke = Arc::new(move |args: Arguments, dispatch: Dispatch<'_>| {
                     let server = server.upgrade().ok_or(CallError::Changed)?;
@@ -1507,11 +1534,39 @@ impl Registry {
                         Ok((source.clone(), current.revision))
                     };
                     let updates = registry.policy_updates.subscribe();
-                    check()?;
+                    let (_, permission) = check()?;
+                    let issue = |args, dispatch| {
+                        registry
+                            .rt
+                            .block_on(
+                                server.invoke(&scope, &binding, args, dispatch, check, updates),
+                            )
+                            .map_err(CallError::before_dispatch)?
+                    };
+                    if binding["readOnly"] == true {
+                        return issue(args, dispatch);
+                    }
+                    let owner = operations::owner(&source, &server.stamp, &binding);
+                    let request = operations::fingerprint(&(
+                        &handle,
+                        permission,
+                        &args,
+                        dispatch.selector,
+                        dispatch.before_click.is_some(),
+                    ));
+                    let attempt = match dispatch.operation {
+                        Some(a) => a.clone(),
+                        None => crate::domain::OperationAttempt {
+                            id: rmt_workbench::token().map_err(|_| {
+                                CallError::Refused("无法创建工具操作编号。".into())
+                                    .before_dispatch()
+                            })?,
+                            number: 1,
+                        },
+                    };
                     registry
-                        .rt
-                        .block_on(server.invoke(&scope, &binding, args, dispatch, check, updates))
-                        .map_err(CallError::before_dispatch)?
+                        .operations
+                        .run(&attempt, &owner, &request, || issue(args, dispatch))
                 });
                 entries.push(Entry {
                     spec,

@@ -1,8 +1,36 @@
 use super::{
-    domain::{CallError, Entry},
+    domain::{CallError, DISPATCH_EVIDENCE_VERSION, Entry, OperationAttempt, OperationReceipt},
     *,
 };
 use std::sync::Arc;
+
+/// Created once per user intent. The caller decides whether another attempt
+/// is appropriate. The host independently verifies each request.
+#[derive(Default)]
+pub struct Operation {
+    current: Option<OperationAttempt>,
+}
+
+impl Operation {
+    pub fn next_attempt(&mut self) -> Result<OperationAttempt, String> {
+        let next = match &self.current {
+            None => OperationAttempt {
+                id: rmt_runtime::token().map_err(|_| "无法生成工具操作编号。")?,
+                number: 1,
+            },
+            Some(previous) => OperationAttempt {
+                id: previous.id.clone(),
+                number: previous
+                    .number
+                    .checked_add(1)
+                    .ok_or("工具尝试次数超出限制。")?,
+            },
+        };
+        self.current = Some(next.clone());
+        Ok(next)
+    }
+}
+
 pub struct Registry;
 struct Lease(u64);
 impl Drop for Lease {
@@ -17,6 +45,24 @@ impl Default for Monitor {
     }
 }
 impl Registry {
+    /// Read the host's transport observations. No original arguments or
+    /// result payload are sent, and no tool can be invoked by this query.
+    pub fn operation_status(&self, mode: &str, id: &str) -> Result<OperationReceipt, String> {
+        if !OperationAttempt::valid_id(id) {
+            return Err("工具操作编号无效".into());
+        }
+        let value = rpc(
+            json!({"op":"toolStatus","mode":mode,"operationId":id}),
+            None,
+        )?;
+        let receipt: OperationReceipt =
+            serde_json::from_value(value).map_err(|_| "工具操作记录无效")?;
+        if receipt.id != id || !receipt.well_formed() {
+            return Err("工具操作记录不匹配".into());
+        }
+        Ok(receipt)
+    }
+
     pub fn snapshot(&self) -> Value {
         rpc(json!({"op":"snapshot"}), None).unwrap_or(Value::Null)
     }
@@ -52,11 +98,13 @@ impl Registry {
                     spec: item["spec"].take(),
                     invoke: Arc::new(move |args, d| {
                         if d.cancelled.load(Ordering::Acquire) {
-                            return Err(CallError::Cancelled);
+                            return Err(CallError::Cancelled.before_dispatch());
                         }
                         let v = rpc(
                             json!({
                                 "op":"invoke","batch":call.0,"index":index,"args":args,
+                                "evidenceVersion":DISPATCH_EVIDENCE_VERSION,
+                                "operation":d.operation,
                                 "selector":d.selector,"check":d.before_click.is_some()
                             }),
                             Some(&d),

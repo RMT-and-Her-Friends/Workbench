@@ -108,8 +108,20 @@ pub fn observe(event: &str, d: &Value) {
             if steps.remove(id).is_none() {
                 return;
             }
-            json!({"state":if d["cancelled"]==true{"stopped"}else if d["error"].is_string(){"error"}else{"success"},
- "ms":d["ms"],"timedOut":d["timedOut"]==true,"result":d["error"].as_str().unwrap_or_default()})
+            let pending = d["outcome"]["unresolvedEffects"].as_u64().unwrap_or(0);
+            let ignored = d["outcome"]["ignoredFailures"].as_u64().unwrap_or(0);
+            let mut lines = Vec::new();
+            if let Some(error) = d["error"].as_str() {
+                lines.push(error.to_owned());
+            }
+            if pending > 0 {
+                lines.push(format!("{pending} 项操作效果待核对"));
+            }
+            if ignored > 0 {
+                lines.push(format!("已忽略 {ignored} 项普通失败"));
+            }
+            json!({"state":if d["cancelled"]==true{"stopped"}else if d["error"].is_string()||pending>0{"error"}else{"success"},
+                "ms":d["ms"],"timedOut":d["timedOut"]==true,"result":lines.join(" · ")})
         }
         _ => return,
     };

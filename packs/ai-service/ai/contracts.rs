@@ -180,23 +180,33 @@ fn agent_approval_uses_public_event_fields_and_denial_does_not_dispatch() {
     let approval = agent.approval.clone();
     let mut turn = Some(Turn {
         content: String::new(),
-        calls: vec![ToolCall {
-            id: "question".into(),
-            name: "read_file".into(),
-            arguments: json!({"path":if cfg!(windows){"C:/notes.txt"}else{"/notes.txt"}})
-                .to_string(),
-        }],
+        calls: ["question", "another"]
+            .map(|id| ToolCall {
+                id: id.into(),
+                name: "read_file".into(),
+                arguments: json!({"path":if cfg!(windows){"C:/notes.txt"}else{"/notes.txt"}})
+                    .to_string(),
+            })
+            .into(),
     });
     let states = RefCell::new(vec![]);
-    agent
+    let error = agent
         .run(
             vec![],
-            |_, _| Ok(turn.take().unwrap_or_default()),
+            |_, _| {
+                Ok(turn
+                    .take()
+                    .expect("must not return to the model after denial"))
+            },
             |mut data| {
                 data["id"] = json!(JOB);
                 check(&CONTRACT["events"]["tool"], &data).unwrap();
                 let state = data["step"]["state"].as_str().unwrap();
                 states.borrow_mut().push(state.to_owned());
+                if matches!(state, "denied" | "stopped") {
+                    assert_eq!(data["evidence"]["delivery"], "notSent");
+                    assert!(data.get("ticket").is_none());
+                }
                 if state == "approval" {
                     assert_eq!(data["chatPlugin"], false);
                     assert!(data.get("sessionPlugin").is_none());
@@ -212,8 +222,12 @@ fn agent_approval_uses_public_event_fields_and_denial_does_not_dispatch() {
                 true
             },
         )
-        .unwrap();
-    assert_eq!(states.into_inner(), ["queued", "approval", "denied"]);
+        .unwrap_err();
+    assert!(error.contains("未获许可"));
+    assert_eq!(
+        states.into_inner(),
+        ["queued", "queued", "approval", "denied", "stopped"]
+    );
 }
 
 #[test]

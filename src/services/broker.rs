@@ -1,7 +1,9 @@
 //! Capability handles live in the host. Processes only see indices scoped to
 //! their connection. A click guard is re-entered at dispatch, never cached.
 use super::*;
-use crate::domain::{CallError, Dispatch, Entry};
+use crate::domain::{
+    CallError, DISPATCH_EVIDENCE_VERSION, Dispatch, Effect, Entry, OperationAttempt,
+};
 use crate::tool_grants::{Source, ToolGrant, ToolSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 struct Flight {
@@ -143,6 +145,13 @@ impl Broker {
                     let command = v["command"].as_str().ok_or("缺少技能指令")?;
                     Ok(Some(Value::String(registry.skill(command)?)))
                 }
+                "toolStatus" => {
+                    let mode = v["mode"].as_str().ok_or("缺少工具集")?;
+                    let grant = self.tool_sets.get(mode).ok_or("未知工具集")?;
+                    let source = Source::service(grant.set.domain(), &self.caller, &self.stamp);
+                    let id = v["operationId"].as_str().ok_or("缺少工具操作编号")?;
+                    Ok(Some(json!(registry.operation_status(source, grant, id)?)))
+                }
                 "entries" => {
                     let mode = v["mode"].as_str().ok_or("缺少工具集")?;
                     if self.batches.len() >= 256 && !self.batches.contains_key(&key) {
@@ -194,6 +203,12 @@ impl Broker {
                     }
                     let args =
                         serde_json::from_value(v["args"].take()).map_err(|_| "工具参数无效")?;
+                    let operation: Option<OperationAttempt> =
+                        serde_json::from_value(v["operation"].take())
+                            .map_err(|_| "工具操作编号无效")?;
+                    if operation.as_ref().is_some_and(|attempt| !attempt.valid()) {
+                        return Err("工具操作编号无效".into());
+                    }
                     let running = self.running.clone();
                     let cancel = Arc::new(AtomicBool::new(false));
                     let (check, rx) = mpsc::channel();
@@ -229,12 +244,13 @@ impl Broker {
                         };
                         let _scope =
                             crate::trace::enter_scope(v["scope"].as_str().unwrap_or_default());
-                        let result =
+                        let mut result =
                             crate::trace::with(v["trace"].as_str().unwrap_or_default(), || {
                                 (entries[index].invoke)(
                                     args,
                                     Dispatch {
                                         cancelled: &cancel,
+                                        operation: operation.as_ref(),
                                         before_click: if v["check"] == true {
                                             Some(&guard)
                                         } else {
@@ -244,6 +260,16 @@ impl Broker {
                                     },
                                 )
                             });
+                        // Older consumers treat a bare "none" as host proof.
+                        // Preserve NotSent (including a check's own report),
+                        // but never give a legacy writer that ambiguous label.
+                        if v["evidenceVersion"] != DISPATCH_EVIDENCE_VERSION
+                            && entries[index].spec["readOnly"] != true
+                            && let Err(CallError::Reported { effect, .. }) = &mut result
+                            && *effect == Some(Effect::None)
+                        {
+                            *effect = Some(Effect::Unknown);
+                        }
                         running.lock().unwrap().remove(&id);
                         let _ = out.send(json!({"rpc":id,"result":result}));
                     });
@@ -264,6 +290,38 @@ impl Broker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_evidence_aware_consumers_receive_a_raw_no_effect_report_for_a_write() {
+        let root = std::env::temp_dir().join(rmt_workbench::storage::unique());
+        let (directory, _) = Directory::open(&root);
+        let (registry, _) = Registry::new(&root, directory.snapshot(), None);
+        let (tx, rx) = mpsc::sync_channel(8);
+        let controls = Arc::new(control::Controls::new(tx.clone()));
+        let mut broker = Broker::default();
+        let entry = Entry {
+            spec: json!({"readOnly":false}),
+            invoke: Arc::new(|_, _| {
+                Err(CallError::Reported {
+                    message: "provider error".into(),
+                    hint: None,
+                    timeout: false,
+                    effect: Some(Effect::None),
+                })
+            }),
+            remember: None,
+        };
+        broker.batches.insert(1, Arc::new(vec![entry]));
+        for (version, expected) in [(None, "unknown"), (Some(1), "none"), (Some(2), "unknown")] {
+            let mut request = json!({"op":"invoke","rpc":1,"batch":1,"index":0,"args":{}});
+            if let Some(version) = version {
+                request["evidenceVersion"] = json!(version);
+            }
+            assert!(broker.handle(&registry, &tx, &controls, request));
+            let reply = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(reply["result"]["Err"]["Reported"]["effect"], expected);
+        }
+    }
 
     #[test]
     fn broker_grants_are_scoped_to_the_current_provider() {

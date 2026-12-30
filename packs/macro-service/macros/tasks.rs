@@ -1,7 +1,7 @@
 //! Asynchronous instances outlive the editor selection and have independent
 //! tool bindings, grants, cancellation and result slots. Only the desktop
 //! session holds task IDs and outcomes. They are never written to the library.
-use super::{Approval, End, Engine, Registry, RunControl, Shared};
+use super::{Approval, End, Engine, Registry, Review, RunControl, Shared};
 use crate::{
     domain::Entry,
     macro_engine::Fault,
@@ -37,6 +37,7 @@ struct Active {
 struct Outcome {
     finished_at: Instant,
     result: Result<Option<Value>, String>,
+    review: Review,
     end: End,
     bytes: usize,
 }
@@ -61,7 +62,7 @@ impl Outcome {
     fn status(&self) -> &'static str {
         if self.end == End::Stopped {
             "stopped"
-        } else if self.result.is_err() {
+        } else if self.result.is_err() || self.review.unresolved > 0 {
             "error"
         } else {
             "success"
@@ -72,7 +73,7 @@ impl Outcome {
             .as_ref()
             .ok()?
             .as_ref()
-            .filter(|_| self.end == End::Exited)
+            .filter(|_| self.end == End::Exited && self.review.unresolved == 0)
     }
 }
 
@@ -205,7 +206,16 @@ impl Pool {
         super::decide(&task.approval, params)
     }
 
-    fn finish(&self, id: &str, mut result: Result<Option<Value>, String>) -> Arc<Outcome> {
+    fn finish(&self, id: &str, result: Result<Option<Value>, String>) -> Arc<Outcome> {
+        self.complete(id, result, Review::default())
+    }
+
+    fn complete(
+        &self,
+        id: &str,
+        mut result: Result<Option<Value>, String>,
+        review: Review,
+    ) -> Arc<Outcome> {
         let bytes = result
             .as_ref()
             .ok()
@@ -221,6 +231,7 @@ impl Pool {
         let outcome = Arc::new(Outcome {
             finished_at: Instant::now(),
             result,
+            review,
             end,
             bytes,
         });
@@ -305,6 +316,9 @@ impl Pool {
         };
         if outcome.end == End::Stopped {
             return Err("等待的任务已停止。".into());
+        }
+        if outcome.review.unresolved > 0 {
+            return Err("子任务中有操作的效果待核对，请检查原目标。".into());
         }
         match &outcome.result {
             Ok(value) => Ok(Some(value.clone().unwrap_or(Value::Null))),
@@ -458,7 +472,7 @@ impl Context {
         if thread::Builder::new()
             .name("macro-task".into())
             .spawn(move || {
-                let result = super::execute(
+                let (result, review) = super::execute(
                     engine,
                     &task_log,
                     false,
@@ -466,11 +480,12 @@ impl Context {
                     &control,
                     &child.program.emit,
                 );
-                let outcome = child.pool.finish(&child.id, result);
+                let outcome = child.pool.complete(&child.id, result, review);
                 super::done(
                     &child.program.emit,
                     &task_log,
                     &outcome.result,
+                    outcome.review,
                     outcome.end,
                     started,
                 );
@@ -479,7 +494,14 @@ impl Context {
         {
             let message = "无法启动异步任务。".to_owned();
             let outcome = self.pool.finish(&id, Err(message.clone()));
-            super::done(emit, &log, &outcome.result, outcome.end, started);
+            super::done(
+                emit,
+                &log,
+                &outcome.result,
+                outcome.review,
+                outcome.end,
+                started,
+            );
             return Err(message.into());
         }
         Ok(Value::String(id))
@@ -503,7 +525,9 @@ impl Context {
         Ok(
             json!({"id":id,"status":active.or_else(||result.map(Outcome::status)),
             "result":result.and_then(Outcome::value),
-            "error":result.filter(|v|v.end!=End::Stopped).and_then(|v|v.result.as_ref().err())}),
+            "outcome":result.map(|v|v.review.fields()),
+            "error":result.filter(|v|v.end!=End::Stopped).and_then(|v|v.result.as_ref().err().map(String::as_str)
+                .or_else(|| (v.review.unresolved>0).then_some("子任务中有操作的效果待核对。")))}),
         )
     }
 
@@ -617,6 +641,24 @@ pub(super) mod tests {
             },
         );
         cancelled
+    }
+
+    #[test]
+    fn an_unverified_child_effect_survives_an_explicit_return_and_blocks_a_dependent_wait() {
+        let pool = Pool::default();
+        register(&pool, "child", &[]);
+        let outcome = pool.complete(
+            "child",
+            Ok(Some(json!(42))),
+            Review {
+                ignored: 0,
+                unresolved: 1,
+            },
+        );
+        assert_eq!(outcome.status(), "error");
+        assert_eq!(outcome.value(), None);
+        let error = pool.wait("parent", "child", 0, || Ok(None)).unwrap_err();
+        assert!(error.message.contains("待核对"));
     }
 
     #[test]

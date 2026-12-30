@@ -1,15 +1,16 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "rmt-macro-service",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "displayName": "宏服务",
   "description": "宏库、录制、触发器和执行引擎。",
   "extensions": {
     "local.rmt.workbench": {
       "requires": {
-        "host": ">=1.1.0, <2.0.0",
+        "host": ">=1.2.0, <2.0.0",
         "capabilities": [
           "tools.callerPolicy.v1",
+          "tools.operationEvidence.v1",
           "mcp.metadata.v1",
           "services.capabilities.v1",
           "services.approvals.v1",
@@ -102,6 +103,7 @@
                         "required": ["version","items"]
                       },
                       "referenceVersion": {"type":"integer"},
+                      "failurePolicyVersion": {"type":"integer"},
                       "recoverable": {"type":"boolean"},
                       "accessWarning": {"type":"string"}
                     },
@@ -1479,6 +1481,18 @@
               "type": "object",
               "properties": {
                 "id": {"type":"string"},
+                "operation": {
+                  "type": "object",
+                  "properties": {"id":{"type":"string"},"number":{"type":"integer"}},
+                  "required": ["id","number"]
+                },
+                "evidence": {
+                  "anyOf": [
+                    {"type":"object","properties":{"delivery":{"type":"string","enum":["notSent","unconfirmed"]}},"required":["delivery"],"maxProperties":1},
+                    {"type":"object","properties":{"delivery":{"type":"string","enum":["responded"]},"reported":{"type":"string","enum":["none","applied","unknown"]}},"required":["delivery"]}
+                  ]
+                },
+                "effect": {"type":"string","enum":["none","applied","unknown"]},
                 "step": {
                   "type": "object",
                   "properties": {
@@ -1507,6 +1521,11 @@
                 "error": {"anyOf":[{"type":"null"},{"type":"string"}]},
                 "cancelled": {"type":"boolean"},
                 "timedOut": {"type":"boolean"},
+                "outcome": {
+                  "type":"object",
+                  "properties":{"ignoredFailures":{"type":"integer"},"unresolvedEffects":{"type":"integer"}},
+                  "required":["ignoredFailures","unresolvedEffects"]
+                },
                 "returned": {"type":"boolean"},
                 "returnValue": {"anyOf":[{"type":"null"},{"type":"string"}]},
                 "ms": {"type":"integer"}

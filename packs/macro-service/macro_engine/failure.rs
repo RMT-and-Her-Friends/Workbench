@@ -1,9 +1,9 @@
 use super::{
-    Call, Condition, Control, Entry, HashSet, Map, Node, Run, Step, StepData, Value, Variables,
-    calls::Children, debug, json, preflight, walk, window_selector,
+    Call, CallOptions, Condition, Control, Entry, HashSet, Map, Node, Run, Step, StepData, Value,
+    Variables, calls::Children, debug, json, preflight, walk, window_selector,
 };
-use crate::domain::Effect;
-use crate::tool_executor::Cancelled;
+use crate::domain::{DispatchEvidence, Effect};
+use crate::tool_executor::{Cancelled, ToolFailure};
 use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 
@@ -17,6 +17,15 @@ enum Kind {
     Host,
 }
 
+// A continuation is a flow decision, never a successful tool result.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum Disposition {
+    #[default]
+    Propagate,
+    Ignore,
+    ContinueUnresolved,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Fault {
@@ -25,7 +34,11 @@ pub(crate) struct Fault {
     kind: Kind,
     attempts: u32,
     #[serde(default)]
-    pub(super) effect: Effect,
+    pub(super) evidence: DispatchEvidence,
+    #[serde(default)]
+    pub(super) read_only: bool,
+    #[serde(default)]
+    pub(super) disposition: Disposition,
 }
 
 impl From<String> for Fault {
@@ -35,7 +48,9 @@ impl From<String> for Fault {
             message,
             node_id: String::new(),
             attempts: 1,
-            effect: Effect::None,
+            evidence: DispatchEvidence::NotSent,
+            read_only: false,
+            disposition: Disposition::Propagate,
         }
     }
 }
@@ -83,22 +98,37 @@ impl Fault {
 
     fn binding(&self) -> Value {
         json!({"message":self.message, "nodeId":self.node_id, "attempts":self.attempts,
-               "timeout":self.kind == Kind::Timeout, "effect":self.effect})
+               "timeout":self.kind == Kind::Timeout, "effect":self.effect()})
     }
 
-    pub(super) fn tool(reply: &Value) -> Self {
-        let mut error = Self::from(reply["error"].as_str().unwrap_or("工具调用失败。"));
-        // This is ToolSession's envelope, never the plugin's raw data.
-        error.kind = match reply["code"].as_str() {
-            Some("denied" | "permission_error") => Kind::Permission,
-            Some("cancelled") => Kind::Cancelled,
-            Some("timeout") => Kind::Timeout,
+    pub(super) fn effect(&self) -> Effect {
+        self.evidence.effect(self.read_only)
+    }
+
+    fn can_retry(&self) -> bool {
+        if self.is_fatal() {
+            return false;
+        }
+        match self.evidence {
+            DispatchEvidence::NotSent => true,
+            _ => self.read_only && self.effect() == Effect::None,
+        }
+    }
+
+    pub(super) fn tool(reply: ToolFailure) -> Self {
+        let kind = match reply.code {
+            "denied" | "permission_error" => Kind::Permission,
+            "platform_error" => Kind::Host,
+            "cancelled" => Kind::Cancelled,
+            "timeout" => Kind::Timeout,
             _ => Kind::Execution,
         };
-        if let Some(effect) = reply.get("effect") {
-            error.effect = serde_json::from_value(effect.clone()).unwrap_or(Effect::Unknown);
+        Self {
+            kind,
+            evidence: reply.evidence,
+            read_only: reply.read_only,
+            ..Self::from(reply.message)
         }
-        error
     }
 }
 
@@ -117,6 +147,8 @@ pub(super) struct Policy {
     timeout_ms: u64,
     #[serde(default)]
     ignore: bool,
+    #[serde(default)]
+    continue_on_unknown: bool,
     #[serde(default)]
     require_match: bool,
     #[serde(default)]
@@ -157,13 +189,14 @@ impl Run<'_> {
             })
         });
         let Some(policy) = policy else {
-            return self.tool(call, actual, 0, None, emit);
+            return self.tool(call, actual, CallOptions::default(), emit);
         };
         let condition = policy
             .require_match
             .then(|| Condition::from_hint(&spec["macro"]))
             .transpose()?;
         let mut attempt = 1;
+        let mut operation = crate::tool_executor::Operation::default();
         let mut args = actual;
         loop {
             self.tools.check()?;
@@ -173,22 +206,42 @@ impl Run<'_> {
             } else {
                 args.clone()
             };
-            let mut fault =
-                match self.tool(call, current, policy.timeout_ms, condition.as_ref(), emit) {
-                    Ok(value) => return Ok(value),
-                    Err(error) if error.is_fatal() => return Err(error),
-                    Err(error) => error,
-                };
+            let options = CallOptions {
+                timeout_ms: policy.timeout_ms,
+                condition: condition.as_ref(),
+                operation: Some(&mut operation),
+                ..Default::default()
+            };
+            let mut fault = match self.tool(call, current, options, emit) {
+                Ok(value) => return Ok(value),
+                Err(error) if error.is_fatal() => return Err(error),
+                Err(error) => error,
+            };
             self.tools.check()?;
-            if last || fault.effect != Effect::None {
+            if last || !fault.can_retry() {
                 fault.attempts = attempt;
-                if !policy.ignore {
-                    return Err(fault);
-                }
+                let (disposition, name, state, label) = match fault.effect() {
+                    Effect::None if policy.ignore => {
+                        (Disposition::Ignore, "ignore", "ignored", "已忽略普通失败。")
+                    }
+                    Effect::Unknown | Effect::Applied if policy.continue_on_unknown => (
+                        Disposition::ContinueUnresolved,
+                        "continueOnUnknown",
+                        "unresolved",
+                        "已按设置继续，原操作效果待核对，本步未产生输出。",
+                    ),
+                    _ => return Err(fault),
+                };
                 self.seq += 1;
-                Step::new(self.seq, 1, "ignore", emit)
-                    .show("success", &format!("已忽略失败。{}", fault.message))?;
-                return Ok(Value::Null);
+                Step::new(self.seq, 1, name, emit).emit(
+                    state,
+                    label,
+                    json!({
+                        "effect":fault.effect(), "evidence":fault.evidence, "attempts":attempt,
+                    }),
+                )?;
+                fault.disposition = disposition;
+                return Err(fault);
             }
             self.seq += 1;
             let step = Step::new(self.seq, 1, "retry", emit);

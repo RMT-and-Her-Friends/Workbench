@@ -4,7 +4,7 @@ import {bindingIssue,toolIdentity as identity} from './tool-definition.js'
 // Keep executable references separate from arbitrary JSON in args, notes, etc.
 // Never infer equivalence from a name, a plugin version, or a compatible shape.
 export function definitionMigration(items,tools,plugin){
-  const catalog=new Map(),changes=[],issues=[]
+  const catalog=new Map(),changes=[],issues=[],failures=[]
   for(const spec of tools){
     const key=identity(spec)
     catalog.set(key,catalog.has(key)?null:spec)
@@ -14,6 +14,13 @@ export function definitionMigration(items,tools,plugin){
     function check(node,where,step,role){
       if(plugin&&node.plugin!==plugin)return
       const spec=catalog.get(identity(node))
+      if(node===step&&step.kind==='tool'&&spec?.readOnly!==true){
+        const policy=step.failure
+        const impact=[]
+        if(policy?.retries>0)impact.push('仅确认未派发时重试')
+        if(policy?.ignore&&!policy.continueOnUnknown)impact.push('忽略失败不再放行未知结果')
+        if(impact.length)failures.push({item,node,where,step,reason:impact.join('，')})
+      }
       const issue=reason=>issues.push({item,node,where,step,reason})
       if(!spec||spec.blocked)return issue('工具不可用或名称冲突')
       if(!node.definition)return issue('未记录原定义')
@@ -34,7 +41,7 @@ export function definitionMigration(items,tools,plugin){
       })
     })
   }
-  return {changes,issues,apply(){
+  return {changes,issues,failures,apply(){
     for(const {node,next} of changes)node.definition=next
   }}
 }
