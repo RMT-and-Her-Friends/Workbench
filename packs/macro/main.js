@@ -192,6 +192,9 @@ function applyMonitoring(next,refreshTree=true){
   next={errors:{},pending:[],...next}
   const prev=monitoring
   monitoring=next
+  for(const [key,problem] of Object.entries(next.controlErrors??{})){
+    if(prev.controlErrors?.[key]!==problem)notify(key+' · '+problem)
+  }
   if(next.pauseWriteFailed&&!prev.pauseWriteFailed)notify('暂停状态读写失败，当前保持暂停。请检查存储并重新确认。')
   triggerButtons()
   if(refreshTree&&JSON.stringify(prev)!==JSON.stringify(next))libraryTree()

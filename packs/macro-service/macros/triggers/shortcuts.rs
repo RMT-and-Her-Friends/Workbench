@@ -179,6 +179,14 @@ pub(super) struct Shortcuts {
 }
 
 impl Shortcuts {
+    pub(super) fn subscribed(&self, key: &str) -> bool {
+        self.subscribed.contains(key)
+    }
+    #[cfg(test)]
+    pub(super) fn simulate_registered(&mut self, key: &str) {
+        self.subscribed.insert(key.into());
+    }
+
     pub fn unsubscribe(&mut self, keys: &mut Hotkeys) {
         for key in self.subscribed.drain() {
             keys.unregister(&key);
@@ -288,7 +296,8 @@ impl Scheduler {
         // Only original rules contributed to the old suppression. Reviewing one
         // rule must not implicitly approve the other half of the overlap.
         let mut legacy = HashMap::new();
-        let mut needed = HashSet::new();
+        let mut needed: HashSet<_> = self.controls.keys().cloned().collect();
+        needed.extend(self.paused_runs.keys().cloned());
         for (_, _, k, _) in self.shortcuts.active.values() {
             needed.insert(k.name.clone());
         }
@@ -366,6 +375,13 @@ impl Scheduler {
             w.error = error;
         }
         needed.retain(|k| !failed.contains_key(k));
+        let errors = failed
+            .into_iter()
+            .filter(|(k, _)| self.controls.contains_key(k))
+            .collect();
+        changed |= self.control_errors != errors;
+        self.control_errors = errors;
+
         *subscribed = needed;
         changed
     }

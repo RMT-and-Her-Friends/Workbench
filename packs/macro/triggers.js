@@ -507,10 +507,26 @@ export function triggerSettings({library,monitoring,path,dialog,describeTrigger,
   const current=monitoring.stopKeys?.join('、')||'暂无（运行或启用触发后注册）'
   body.append(h('strong','','全局急停 · Ctrl+Alt+End'),h('p','','当前已注册 '+current),
     h('p','','急停会停止运行和录制，暂停自动触发。重新打开后仍需手动恢复。'))
-  const parts=settings.backupStop?.split('+')??[]
-  const mods=modifiers.map(name=>input('backup-'+name.toLowerCase(),'checkbox',parts.includes(name),changed))
-  const main=select('backup','备用急停键',[['','不设置'],...keys.map(k=>[k,k])],parts.at(-1)??'',changed)
-  body.append(h('div','mt-line','备用键',...mods.map((m,i)=>h('label','',m,modifiers[i])),main))
+  const keysToSave=[]
+  for(const [field,role,title] of [
+    ['backupStop','backup','备用急停键'],
+    ['pauseTriggersKey','pause-triggers','暂停触发'],
+    ['pauseRunsKey','pause-runs','暂停全部运行'],
+    ['resumeRunsKey','resume-runs','恢复全部运行'],
+    ['stopRunsKey','stop-runs','停止全部运行']
+  ]){
+    const parts=settings[field]?.split('+')??[]
+    const mods=modifiers.map(name=>input(role+'-'+name.toLowerCase(),'checkbox',parts.includes(name),changed))
+    const main=select(role,title,[['','不设置'],...keys.map(k=>[k,k])],parts.at(-1)??'',changed)
+    body.append(h('div','mt-line',title,...mods.map((m,i)=>h('label','',m,modifiers[i])),main))
+    const failure=monitoring.controlErrors?.[settings[field]]
+    if(failure)body.append(h('p','',failure))
+    keysToSave.push(()=>{
+      if(main.value)settings[field]=[...modifiers.filter((_,i)=>mods[i].checked),main.value].join('+')
+      else delete settings[field]
+    })
+  }
+  body.append(h('p','','暂停与恢复运行键需成对设置。全局恢复保留单独暂停。暂停触发后请在标题栏恢复。控制键与触发器同键时先处理控制。'))
   const controls=[]
   const rows=[]
   const parents=new Map(library.items.map(m=>[m.id,m]))
@@ -551,8 +567,7 @@ export function triggerSettings({library,monitoring,path,dialog,describeTrigger,
   for(const {open} of rows)open.disabled=false
   const submit=button('save-settings','保存设置',async()=>{
     if(controls.some(el=>!el.validity.valid)){error.textContent='并发上限应为 1 至 32 的整数。';return}
-    if(main.value)settings.backupStop=[...modifiers.filter((_,i)=>mods[i].checked),main.value].join('+')
-    else delete settings.backupStop
+    for(const apply of keysToSave)apply()
     d.inert=true
     try{await save(library,settings,limits);d.close()}
     catch(e){error.textContent=detail(e)}

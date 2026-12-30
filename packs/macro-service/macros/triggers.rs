@@ -87,6 +87,7 @@ fn empty_calendar(b: &Binding) -> bool {
 }
 
 pub(super) fn bindings(lib: &Value) -> Result<Vec<Binding>, String> {
+    preferences::commands(lib)?;
     let backup = preferences::backup(lib)?;
     let mut result = vec![];
     let mut ids = HashSet::new();
@@ -367,6 +368,10 @@ pub(super) struct Scheduler {
     pub(super) stops: Stops,
     listener: Emergency,
     backup_stop: Option<String>,
+    controls: HashMap<String, preferences::Command>,
+    control_boundary: u64,
+    paused_runs: HashMap<String, Vec<std::sync::Weak<super::RunControl>>>,
+    control_errors: HashMap<String, String>,
     keys: Hotkeys,
     shortcuts: Shortcuts,
     pub(super) startup_revision: Option<String>,
@@ -434,6 +439,10 @@ impl Scheduler {
             return true;
         }
         false
+    }
+
+    pub fn listening(&self) -> bool {
+        self.active() || !self.controls.is_empty()
     }
 
     pub fn active(&self) -> bool {
@@ -619,7 +628,7 @@ impl Scheduler {
                 pending.push(&w.binding.id);
             }
         }
-        json!({"paused":self.paused(),"emergency":self.emergency,"stopKeys":self.listener.keys(),"pauseWriteFailed":self.pause_error,"errors":errors,"pending":pending,"expired":expired,"next":next})
+        json!({"paused":self.paused(),"emergency":self.emergency,"stopKeys":self.listener.keys(),"pauseWriteFailed":self.pause_error,"controlErrors":self.control_errors,"errors":errors,"pending":pending,"expired":expired,"next":next})
     }
 
     fn accept(&mut self, id: &str, owner: &str) -> Option<Offer> {
@@ -966,7 +975,12 @@ impl Scheduler {
         mut emit: impl FnMut(&str, Value),
     ) {
         self.shortcuts.releases(runs, Hotkeys::held);
-        let key_status = self.refresh_shortcuts(false);
+        let groups = self.paused_runs.len();
+        self.paused_runs.retain(|_, jobs| {
+            jobs.retain(|job| job.strong_count() > 0);
+            !jobs.is_empty()
+        });
+        let key_status = self.refresh_shortcuts(groups != self.paused_runs.len());
         let messages = match self.keys.drain_checked() {
             Ok(events) => events,
             Err(_) => {
@@ -978,8 +992,9 @@ impl Scheduler {
                 return;
             }
         };
+        let changed = self.control_keys(&messages, runs);
         let now = Instant::now();
-        if self.expire_offers(now, runs) || key_status {
+        if self.expire_offers(now, runs) || key_status || changed {
             emit("macro.triggers", self.status());
         }
         let pressed = self.shortcuts_due(now, &messages, runs, Hotkeys::held);

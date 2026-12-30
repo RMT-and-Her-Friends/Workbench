@@ -51,6 +51,8 @@ impl Phase {
 
 struct State {
     phase: Phase,
+    individual: bool,
+    global: bool,
     revision: u64,
 }
 
@@ -79,6 +81,8 @@ impl RunControl {
             limit: Duration::from_secs(seconds),
             state: Mutex::new(State {
                 phase: Phase::Running,
+                individual: false,
+                global: false,
                 revision: 0,
             }),
             wake: Condvar::new(),
@@ -156,9 +160,31 @@ impl RunControl {
     }
 
     pub(super) fn pause(&self, paused: bool) -> bool {
-        let state = self.lock();
-        if self.cancelled() {
+        self.set_pause(false, paused)
+    }
+
+    pub(super) fn pause_global(&self, paused: bool) -> bool {
+        self.set_pause(true, paused)
+    }
+
+    fn set_pause(&self, global: bool, paused: bool) -> bool {
+        let mut state = self.lock();
+        if self.cancelled() || matches!(state.phase, Phase::Ending(_)) {
             return false;
+        }
+        let before = state.global || state.individual;
+        let flag = if global {
+            &mut state.global
+        } else {
+            &mut state.individual
+        };
+        if *flag == paused {
+            return false;
+        }
+        *flag = paused;
+        let paused = state.global || state.individual;
+        if before == paused {
+            return true;
         }
         match (state.phase, paused) {
             (Phase::Running, true) => self.publish(state, Phase::Pausing),
@@ -222,6 +248,22 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(3)).unwrap(),
             json!({"id":"job","revision":revision,"state":state})
         );
+    }
+
+    #[test]
+    fn releasing_one_pause_cannot_clear_the_other() {
+        let (c, rx) = fixture(0);
+        assert!(c.pause(true));
+        assert!(c.pause_global(true));
+        assert!(c.pause_global(false));
+        event(&rx, 1, "pausing");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(c.status(), "pausing");
+        assert!(c.pause_global(true));
+        assert!(c.pause(false));
+        assert_eq!(c.status(), "pausing");
+        assert!(c.pause_global(false));
+        event(&rx, 2, "running");
     }
 
     #[test]

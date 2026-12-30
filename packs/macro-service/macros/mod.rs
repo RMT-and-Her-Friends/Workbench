@@ -601,7 +601,7 @@ impl Manager {
             if let Some(snapshot) = self.shared.update() {
                 emit("macro.shared", snapshot);
             }
-            if !self.triggers.active()
+            if !self.triggers.listening()
                 && !self.triggers.reserved()
                 && self.runs.by_id.is_empty()
                 && !self.runs.tasks.running()

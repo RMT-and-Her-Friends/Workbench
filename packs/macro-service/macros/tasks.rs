@@ -220,6 +220,14 @@ impl Pool {
         !self.lock().active.is_empty()
     }
 
+    pub(super) fn active_controls(&self) -> Vec<Arc<RunControl>> {
+        self.lock()
+            .active
+            .values()
+            .map(|t| t.control.clone())
+            .collect()
+    }
+
     pub(super) fn stop_all(&self) {
         for task in self.lock().active.values() {
             task.control.stop();
