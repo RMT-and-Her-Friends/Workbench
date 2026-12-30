@@ -23,8 +23,27 @@ export async function activate(ctx){
     return b
   }
   const tasks=h('section'),chat=h('section')
+  // A click can be in transit from the shell while another task finishes.
+  // Keep a button only for the lifetime of this task's stop permission.
+  let controls=new Map()
   ctx.tasks.subscribe(snapshot=>{
-    tasks.replaceChildren(...snapshot.active.map(t=>run('stop-'+t.id,'停止 '+t.name,()=>ctx.tasks.control(t,'stop'))))
+    const next=new Map()
+    for(const task of snapshot.active){
+      if(!task.canStop)continue
+      const {id,source}=task
+      let entry=controls.get(id)
+      if(entry?.task.source!==source){
+        const button=run('stop-'+id,'',()=>{
+          if(dialog.open&&controls.get(id)===entry)return ctx.tasks.control(entry.task,'stop')
+        })
+        entry={button,task}
+      }
+      entry.task=task
+      entry.button.textContent='停止 '+task.name
+      next.set(id,entry)
+    }
+    controls=next
+    tasks.replaceChildren(...[...next.values()].map(entry=>entry.button))
   })
   dialog.append(h('h2','','独立服务示例'),run('save-run','新建并调试两个同名宏',async()=>{
     const {library,revision}=await macro.call('open',{})
