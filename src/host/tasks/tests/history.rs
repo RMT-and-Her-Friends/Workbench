@@ -1,17 +1,28 @@
 use super::*;
 
-struct HistoryDir(std::path::PathBuf);
+struct HistoryDir {
+    path: std::path::PathBuf,
+    session: Option<rmt_workbench::session::Session>,
+}
 impl HistoryDir {
     fn new() -> Self {
         let dir =
             std::env::temp_dir().join(format!("rmt-tasks-{}", rmt_workbench::storage::unique()));
         std::fs::create_dir(&dir).unwrap();
-        Self(dir)
+        // Windows may spell TEMP with an 8.3 alias. As in window::run,
+        // use the canonical home held by a live session. Local file
+        // replacement deliberately rejects aliases in raw paths.
+        let session = rmt_workbench::session::Session::acquire(dir).unwrap();
+        Self {
+            path: session.root.clone(),
+            session: Some(session),
+        }
     }
 }
 impl Drop for HistoryDir {
     fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
+        drop(self.session.take());
+        std::fs::remove_dir_all(&self.path).unwrap();
     }
 }
 
@@ -23,10 +34,10 @@ fn failed_restore_never_publishes_an_empty_history_over_the_original() {
         vec![b' '; 8 * 1024 * 1024 + 1],
     ] {
         let root = HistoryDir::new();
-        let file = root.0.join("task-history.json");
+        let file = root.path.join("task-history.json");
         std::fs::write(&file, &bytes).unwrap();
         let mut s = Service::default();
-        s.restore(&root.0);
+        s.restore(&root.path);
         drop(s);
         assert!(std::fs::read(&file).unwrap() == bytes);
     }
@@ -34,16 +45,16 @@ fn failed_restore_never_publishes_an_empty_history_over_the_original() {
 
 impl HistoryDir {
     fn history(&self) -> std::path::PathBuf {
-        self.0.join("task-history.json")
+        self.path.join("task-history.json")
     }
     fn load(&self) -> Service {
         let mut s = Service::default();
-        s.restore(&self.0);
+        s.restore(&self.path);
         s.begin("page");
         s
     }
     fn backups(&self) -> Vec<std::path::PathBuf> {
-        std::fs::read_dir(&self.0)
+        std::fs::read_dir(&self.path)
             .unwrap()
             .map(|e| e.unwrap().path())
             .filter(|p| {
@@ -220,7 +231,7 @@ fn unreadable_legacy_file_blocks_further_writes_for_the_session() {
 fn failure_backlog_fits_the_reader_and_preserves_counts_and_recent_tasks() {
     let root = HistoryDir::new();
     let mut s = Service::default();
-    s.restore(&root.0);
+    s.restore(&root.path);
     for i in 0..2800 {
         let item = serde_json::from_value(json!({"id":format!("id{i}"),"name":format!("job{i}"),
             "kind":"test","source":"sample","state":"error","native":true,"result":"错".repeat(1024)})).unwrap();
@@ -228,9 +239,16 @@ fn failure_backlog_fits_the_reader_and_preserves_counts_and_recent_tasks() {
     }
     s.persist();
     drop(s);
-    assert!(root.0.join("task-history.json").metadata().unwrap().len() <= 8 * 1024 * 1024);
+    assert!(
+        root.path
+            .join("task-history.json")
+            .metadata()
+            .unwrap()
+            .len()
+            <= 8 * 1024 * 1024
+    );
     let mut s = Service::default();
-    s.restore(&root.0);
+    s.restore(&root.path);
     s.begin("page");
     assert_eq!(s.counts(), (0, 2800));
     assert_eq!(s.recent.len(), HISTORY);
@@ -247,7 +265,7 @@ fn conflicting_backup_blocks_publication_and_an_identical_one_resumes_the_upgrad
     let root = HistoryDir::new();
     let original = br#"{"revision":5,"active":[],"recent":[],"failures":[]}"#;
     let digest = BASE64_URL_SAFE_NO_PAD.encode(Sha256::digest(original));
-    let backup = root.0.join(format!("task-history.backup-{digest}.json"));
+    let backup = root.path.join(format!("task-history.backup-{digest}.json"));
     std::fs::write(root.history(), original).unwrap();
     std::fs::write(&backup, b"other recovery point").unwrap();
     let mut s = root.load();
