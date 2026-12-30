@@ -804,3 +804,54 @@ test('the documented task continuation uses the host number and retires after st
   assert.ok((await next()).error)
   await close()
 })
+
+test('an accepted handover is an explicit proposal for a live task, never a page parameter',{timeout:8000},async t=>{
+  const {send,next,request,close}=await start(t,ctx=>{
+    let leaked
+    ctx.on('drain',()=>true)
+    ctx.register('start',async (_,{admitTask})=>(await admitTask({id:'item',name:'job',stop(){}})).taskId)
+    ctx.register('read',(_,{task,handover})=>[task?.interaction,handover?.id])
+    ctx.register('take',({mode},{task,handover})=>{
+      if(!task||!handover)throw Error('missing offer')
+      if(mode==='plain')return 4
+      if(mode==='wrong')return leaked
+      if(mode==='deny')throw Error('refused')
+      if(mode==='replay')return handover.accept('old')
+      if(!Object.isFrozen(handover)||!Object.isFrozen(task))throw Error('mutable')
+      if(handover.from.name!=='left'||handover.to.name!=='right')throw Error('identity')
+      leaked=handover.accept('issued-'+handover.id)
+      return leaked
+    })
+  },{taskAdmission:1,taskIdentity:1,taskSource:'test',taskContinuation:1,taskHandover:1})
+  send({id:10,method:'sample.start',taskOrigin:true})
+  const report=await next()
+  send({taskAdmission:{request:report.id,state:'active',taskId:'one'}})
+  assert.equal((await next()).state,'running')
+  assert.deepEqual(await next(),{id:10,value:'one'})
+  send({id:11,method:'runtime.drain'})
+  assert.equal((await next()).value,true)
+  const continuation={taskId:'one',admission:report.id,interaction:'original'}
+  const from={name:'left',stamp:'l',activationId:'a'},to={name:'right',stamp:'r',activationId:'b'}
+  const proposal={id:'new-12',from,to}
+  request(12,'take',{handover:proposal,continuation})
+  assert.ok((await next()).error)
+  const offer=(id,mode,extra={})=>send({id,method:'sample.take',params:{mode},continuation,handover:{...proposal,id:'new-'+id,...extra}})
+  offer(13,'plain')
+  assert.ok((await next()).error)
+  offer(14,'deny')
+  assert.ok((await next()).error)
+  offer(15,'accept')
+  assert.deepEqual(await next(),{id:15,value:'issued-new-15',acceptedHandover:'new-15'})
+  offer(16,'wrong')
+  assert.ok((await next()).error)
+  offer(17,'replay',{id:continuation.interaction})
+  assert.ok((await next()).error)
+  send({id:18,method:'sample.read',continuation:{...continuation,interaction:'new-15'}})
+  assert.deepEqual(await next(),{id:18,value:['new-15',null]})
+  send({control:'stop',run:report.id})
+  assert.equal((await next()).state,'stopping')
+  assert.equal((await next()).state,'stopped')
+  offer(19,'accept')
+  assert.ok((await next()).error)
+  await close()
+})

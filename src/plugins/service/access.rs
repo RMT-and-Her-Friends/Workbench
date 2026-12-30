@@ -53,6 +53,15 @@ impl<'a> Access<'a> {
             return Err("未声明服务或版本不匹配".into());
         }
         let rule = &self.contract["operations"][method];
+        if matches!(
+            rmt_service_contract::task_role(rule),
+            Some(rmt_service_contract::TaskRole::TakesOver { .. })
+        ) && !self.consumer["permissions"]
+            .as_array()
+            .is_some_and(|p| p.iter().any(|v| v == "tasks.handover"))
+        {
+            return Err("工作区未声明任务交互接管权限。".into());
+        }
         if self.contract["contractId"].is_string() && !rule.is_object() {
             return Err("方法未在服务契约中声明。".into());
         }

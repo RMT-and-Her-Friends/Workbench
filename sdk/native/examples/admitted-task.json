@@ -2,7 +2,7 @@
   "extensions": {
     "local.rmt.workbench": {
       "requires": {
-        "capabilities": ["tasks.admission.v1", "tasks.continuation.v1", "services.drain.v1"]
+        "capabilities": ["tasks.admission.v1", "tasks.continuation.v1", "tasks.handover.v1", "services.drain.v1"]
       },
       "runtimeService": {
         "api": 1,
@@ -22,6 +22,18 @@
                 "required": ["runId", "taskId"],
                 "properties": {"runId": {"type": "string"}, "taskId": {"type": "string"}}
               }
+            },
+            "take": {
+              "task": {"takesOver": "check", "field": "taskId"},
+              "requires": ["echo.take"],
+              "write": true,
+              "params": {"type": "object", "required": ["taskId"], "maxProperties": 1, "properties": {"taskId": {"type": "string"}}},
+              "result": {"type": "string"}
+            },
+            "redeem": {
+              "task": {"continues": "check", "field": "taskId"},
+              "params": {"type": "object", "required": ["taskId", "seal"], "properties": {"taskId": {"type": "string"}, "seal": {"type": "string"}}},
+              "result": {"type": "boolean"}
             },
             "inspectTask": {
               "task": {"continues": "check", "field": "taskId"},

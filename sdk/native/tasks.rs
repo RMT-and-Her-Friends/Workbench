@@ -1,6 +1,8 @@
 //! Confirmed task registration on the service's existing stdio connection.
 //! Only the SDK reader delivers receipts. The caller waits on a worker.
+mod handover;
 use super::{CLOSED, ServiceContext, emit};
+pub use handover::{Handover, Workspace};
 pub use rmt_protocol::tasks::{AdmissionReceipt, AdmissionState, TaskHandle};
 use serde_json::{Value, json};
 use std::{
@@ -81,6 +83,7 @@ pub struct Task {
     stop: Arc<AtomicBool>,
     finished: bool,
     linked: bool,
+    can_handover: bool,
 }
 
 impl Task {
@@ -223,6 +226,7 @@ impl ServiceContext {
                 stop,
                 finished: false,
                 linked: from_call.is_some(),
+                can_handover: self.task_handover == Some(1),
             };
             let mut record = json!({"start":true,"state":"queued","canStop":true,
                 "name":name.chars().take(512).collect::<String>(),"kind":"服务任务"});

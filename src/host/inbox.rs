@@ -35,6 +35,7 @@ impl Message {
 
 enum ReviewTarget {
     Request(Option<Admission>),
+    Handover(Admission),
     Selection(Box<Proposal>),
 }
 
@@ -149,6 +150,10 @@ impl Inbox {
                 ReviewTarget::Request(admission) => {
                     self.forward(tx, raw, admission.map(|a| (&req, a)))
                 }
+                ReviewTarget::Handover(mut admission) => {
+                    admission.approve_handover();
+                    self.forward(tx, raw, Some((&req, admission)))
+                }
                 ReviewTarget::Selection(proposal) => {
                     if req.method != "services.bind" {
                         return Some(host::failure(raw, "invalid"));
@@ -259,7 +264,10 @@ impl Inbox {
                     .ok_or_else(|| "服务目录尚未就绪。".to_owned())
                     .and_then(|gateway| gateway.admit(&mut req));
                 match result {
-                    Ok((call, _)) if call.reviewed.is_some() && self.events.is_none() => {
+                    Ok((call, _))
+                        if (call.reviewed.is_some() || call.handover_text().is_some())
+                            && self.events.is_none() =>
+                    {
                         return Some(host::failure(raw, "notDispatched"));
                     }
                     Ok((call, spec)) => {
@@ -306,11 +314,20 @@ impl Inbox {
                             .and_then(|call| call.reviewed.as_ref())
                             .map(|o| crate::review::Plan::delegation(o.text()))
                     })
+                    .or_else(|| {
+                        admission
+                            .as_ref()
+                            .and_then(Admission::handover_text)
+                            .map(crate::review::Plan::handover)
+                    })
                     .or_else(|| crate::review::plan(&req, &contract))
             {
-                let target = match selection {
-                    Some(p) => ReviewTarget::Selection(p),
-                    None => ReviewTarget::Request(admission),
+                let target = match (selection, admission) {
+                    (Some(p), _) => ReviewTarget::Selection(p),
+                    (None, Some(call)) if call.handover_text().is_some() => {
+                        ReviewTarget::Handover(call)
+                    }
+                    (None, call) => ReviewTarget::Request(call),
                 };
                 let Some(serial) = self.start_review(&req, target) else {
                     return Some(host::failure(raw, "stateBusy"));

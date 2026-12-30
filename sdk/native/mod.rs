@@ -135,6 +135,7 @@ pub struct ServiceContext {
     pub task_identity: Option<u64>,
     pub task_admission: Option<u64>,
     pub task_continuation: Option<u64>,
+    pub task_handover: Option<u64>,
     pub root: Option<std::path::PathBuf>,
     pub window: Option<String>,
 }

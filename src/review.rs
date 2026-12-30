@@ -74,6 +74,12 @@ impl Plan {
             text: text.into(),
         }
     }
+    pub(crate) fn handover(text: &str) -> Self {
+        Self {
+            kind: "handover",
+            text: text.into(),
+        }
+    }
     pub(crate) fn delegation(text: &str) -> Self {
         Self {
             kind: "delegation",
@@ -433,6 +439,7 @@ impl Pending {
             "decision" => "若梦兔 · 确认授权",
             "delegation" => "若梦兔 · 确认一次工具委托",
             "binding" => "若梦兔 · 选择服务提供方",
+            "handover" => "若梦兔 · 接管任务交互",
             _ => return Err(raw),
         };
         #[cfg(all(windows, debug_assertions, feature = "architecture-e2e"))]

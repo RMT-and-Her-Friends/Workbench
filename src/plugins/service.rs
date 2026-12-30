@@ -19,6 +19,16 @@ pub(super) fn package(settings: &Value) -> Result<(), String> {
             .as_array()
             .is_some_and(|list| list.iter().any(|v| v == cap))
     };
+    let takes_over = settings["frontend"]["permissions"]
+        .as_array()
+        .is_some_and(|p| p.iter().any(|v| v == "tasks.handover"));
+    if (takes_over
+        || Declaration::all(runtime)
+            .any(|entry| rmt_service_contract::supports_handover(entry.contract())))
+        && !requires("tasks.handover.v1")
+    {
+        return Err("接管交互的服务和工作区须声明 tasks.handover.v1。".into());
+    }
     for entry in Declaration::all(runtime) {
         if entry.contract()["drain"] == true && !requires("services.drain.v1") {
             return Err("停用等待须声明 services.drain.v1。".into());

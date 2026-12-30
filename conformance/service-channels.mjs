@@ -11,6 +11,10 @@ export async function installChannels(install){
     taskSource:'shared',permissions:id==='measure'?['journal.write']:['tools.catalog'],
     contract:{...reference(id),drain:true,requires:[id+'.read'],toolSets:{browse:'interactive'},
       operations:{read:{},start:{write:true,task:{opens:'sample'}},block:{write:true},
+        take:{write:true,task:{takesOver:'sample',field:'job'},requires:[id+'.take'],
+          params:{type:'object',required:['job'],maxProperties:1,properties:{job:{type:'string'}}},result:{type:'string'}},
+        redeem:{task:{continues:'sample',field:'job'},
+          params:{type:'object',required:['job','seal'],properties:{job:{type:'string'},seal:{type:'string'}}},result:{type:'boolean'}},
         pending:{task:{continues:'sample',field:'job'},params:{type:'object',required:['job'],properties:{job:{type:'string'}}},
           result:{type:'integer'}},
         decide:{write:true,task:{continues:'sample',field:'job'},
@@ -20,12 +24,20 @@ export async function installChannels(install){
       },events:{sample:{type:'string'}}}
   }]))
   await install('pair',{
-    requires:{runtime:{node:'>=22'},capabilities:['services.bindings.v1','services.channels.v1','services.drain.v1','tasks.admission.v1','tasks.continuation.v1']},
+    requires:{runtime:{node:'>=22'},capabilities:['services.bindings.v1','services.channels.v1','services.drain.v1','tasks.admission.v1','tasks.continuation.v1','tasks.handover.v1']},
     runtimeService:{api:1,script:'server.mjs',provides:Object.fromEntries(abilities),channels}
   },`import {serveChannels} from './service.mjs'
     function implement(version){
       return {version,activate(ctx){
         let serial=0,revision=0,accepted=0
+        const seals=new Map()
+        ctx.register('take',({job},{handover,task})=>{
+          if(!handover||job!==task.taskId||handover.to.name!=='meter-assistant'||accepted===revision)throw Error('cannot transfer')
+          const seal='private-'+crypto.randomUUID()
+          seals.set(handover.id,seal)
+          return handover.accept(seal)
+        })
+        ctx.register('redeem',({job,seal},{task})=>job===task.taskId&&seals.get(task.interaction)===seal)
         ctx.on('drain',()=>true)
         ctx.register('read',()=>{
           const value=ctx.id+'-'+(++serial)
@@ -51,6 +63,41 @@ export async function installChannels(install){
       }}
     }
     await serveChannels({measure:implement(1),export:implement(2)})`)
+  await install('assistant',{
+    requires:{capabilities:['services.bindings.v1','tasks.handover.v1']},
+    frontend:{api:1,permissions:['tasks.summary','tasks.handover'],views:['titlebar'],requiresServices:{measure:1},
+      serviceContracts:{measure:reference('measure')},servicePermissions:{measure:['measure.read','measure.take']}}
+  },`export async function activate(ctx){
+    const channel=await ctx.services.discover('measure',1)
+    let current
+    const target=()=>current
+    const update=({active})=>{
+      current=active.find(t=>t.source==='service:meter-pair:measure')?.id
+      read.dataset.taskId=current??''
+    }
+    const read=ctx.views.h('button','','Inspect')
+    read.dataset.role='peer-read'
+    update(ctx.tasks.snapshot())
+    ctx.tasks.subscribe(update)
+    const take=ctx.views.h('button','','Take')
+    take.dataset.role='peer-take'
+    async function display(button,action){
+      const job=target()
+      const done=String(Number(button.dataset.state||0)+1)
+      try{
+        const result=await action(job)
+        button.textContent=String(result)
+      }catch(e){button.textContent=e.code||e.message}
+      button.dataset.state=done
+    }
+    read.onclick=()=>display(read,job=>channel.call('pending',{job}))
+    take.onclick=()=>display(take,async job=>{
+      const seal=await channel.call('take',{job})
+      const result=await channel.call('redeem',{job,seal})
+      return result?'accepted':'refused'
+    })
+    ctx.views.mount('titlebar',ctx.views.h('div','',read,take))
+  }`)
   for(const [id,v] of abilities){
     await install('client-'+id,{
       requires:{capabilities:['services.bindings.v1']},
@@ -275,6 +322,55 @@ export async function checkChannels({app,ui,rpc,toggle,role,el,click,wait,idle})
   assert.equal(decisions().length,count+3)
   console.log('PASS original workspace reload, denied then confirmed continuation, stale decision refused and terminal task no longer prompts')
   console.log('PASS service pause survives close and reload, allows both stops, cancel preserves the exact connection')
+  // An optional workspace can read a summary but cannot interact until
+  // the user, provider and host have agreed to the same live task.
+  await click(role('updates'))
+  await click('[data-plugin="meter-assistant"] '+role('updates-providers'))
+  await click('[data-candidate="meter-pair"] '+role('updates-bind'))
+  await wait(idle+'&&document.querySelector(".updates-status").textContent.includes("已选择 meter-pair")')
+  await click(role('updates-close'))
+  await toggle('assistant',true)
+  await startBoth()
+  const active=tasks.get('measure')
+  const peer=async action=>{
+    const target=role('peer-'+action)
+    await wait(el(role('peer-read'))+'?.dataset.taskId==='+JSON.stringify(active))
+    const serial=await ui('Number('+el(target)+'.dataset.state||0)')
+    await click(target)
+    await wait('Number('+el(target)+'.dataset.state)==='+(serial+1))
+    return ui(el(target)+'.textContent')
+  }
+  const reviews=()=>app.reviews.filter(r=>r.kind==='handover')
+  const proposals=reviews().length
+  assert.equal(await peer('read'),'notDispatched')
+  assert.equal(reviews().length,proposals)
+  app.denyNextReview('handover')
+  assert.notEqual(await peer('take'),'accepted')
+  assert.equal(reviews().length,proposals+1)
+  assert.equal(await peer('read'),'notDispatched')
+  assert.equal(await peer('take'),'accepted')
+  const prompt=reviews().at(-1).text
+  for(const word of [active,'meter-client-measure','meter-assistant','meter-pair','measure v1','sample','pending','decide','redeem']){
+    assert.ok(prompt.includes(word),prompt)
+  }
+  assert.ok(!prompt.includes(tasks.get('export'))&&!prompt.includes('private-'),prompt)
+  assert.equal(await peer('read'),'2')
+  await click(answer)
+  await wait(el(answer)+'.textContent==="notDispatched"')
+  assert.equal(decisions().length,count+3)
+  await reload()
+  assert.equal(await peer('read'),'2')
+  assert.notEqual(await peer('take'),'accepted')
+  assert.equal(reviews().length,proposals+2)
+  const held=(await rpc('tasks.snapshot')).active
+  for(const id of tasks.values()){
+    const job=held.find(t=>t.id===id)
+    assert.ok(job)
+    assert.equal((await rpc('tasks.control',{...job,action:'stop'})).dispatched,true)
+  }
+  await until(()=>rpc('tasks.snapshot'),s=>!s.active.some(t=>[...tasks.values()].includes(t.id)),'handover stops')
+  await toggle('assistant',false)
+  console.log('PASS explicit handover, one task, new business credential, previous workspace refused, new owner survives reload')
   await startBoth()
   const second=await open(true)
   assert.notEqual(first,second)

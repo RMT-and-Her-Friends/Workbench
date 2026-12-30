@@ -140,6 +140,9 @@ impl Provider {
                 .is_some_and(|ops| ops.values().any(|r| r.get("task").is_some()))
             {
                 hello["taskContinuation"] = json!(1);
+                if rmt_service_contract::supports_handover(&self.contract) {
+                    hello["taskHandover"] = json!(1);
+                }
             }
         }
         if self.permissions.contains("data.root") {
@@ -207,7 +210,10 @@ fn deadline(req: &Request, spec: &Value) -> Result<Instant, String> {
     // An existing task does not grant an unbounded new service call.
     let timeout = if matches!(
         rmt_service_contract::task_role(spec),
-        Some(rmt_service_contract::TaskRole::Continues { .. })
+        Some(
+            rmt_service_contract::TaskRole::Continues { .. }
+                | rmt_service_contract::TaskRole::TakesOver { .. }
+        )
     ) {
         timeout.min(30_000)
     } else {

@@ -257,6 +257,13 @@ function startProcess({ home, port, args = [], executable=exe }) {
 function reviewDecision(run,{kind,text}){
   if(reviewPipe&&process.env.RMT_TEST_SUITE==='service-bindings'&&typeof text==='string'){
     text=text.replaceAll('\r\n','\n')
+    if(kind==='handover'&&text.includes('原工作区　meter-client-measure　')&&text.includes('接管工作区　meter-assistant　')&&
+      text.includes('服务插件　meter-pair　')&&text.includes('服务　measure v1\n')&&text.includes('任务组　sample\n')){
+      run.reviews.push({kind,text})
+      const deny=run.denyReview===kind
+      if(deny)delete run.denyReview
+      return !deny&&text.includes('契约　sample.lab / measure\n')&&text.includes('接管方法　take\n')
+    }
     if(kind==='decision'&&text.includes('请求插件　meter-client-measure\n服务　measure.decide\n')&&
       text.includes('服务插件　meter-pair · measure v1\n')&&text.includes('契约　sample.lab / measure')){
       run.reviews.push({kind,text})
@@ -273,11 +280,13 @@ function reviewDecision(run,{kind,text}){
         text.includes('服务　measure\n')
       return !deny&&expected&&text.includes('Sample export')&&text.includes('Sample measure')
     }
-    if(kind==='binding'||kind==='enable'&&/插件　meter-(?:north|south|east|other|left|right|pair|client-(?:measure|export))\n/.test(text)){
+    if(kind==='binding'||kind==='enable'&&/插件　meter-(?:north|south|east|other|left|right|pair|assistant|client-(?:measure|export))\n/.test(text)){
       run.reviews.push({kind,text})
       if(kind==='enable')return true
       const deny=run.denyReview===kind
       if(deny)delete run.denyReview
+      if(/消费方　meter-assistant　[a-f0-9]{64}\n服务　measure v1\n契约　sample.lab \/ measure\n/.test(text))
+        return !deny&&/新选择　meter-pair　[a-f0-9]{64}\n/.test(text)
       if(/消费方　meter-client-(measure|export)　[a-f0-9]{64}\n服务　\1 v[12]\n契约　sample.lab \/ \1\n/.test(text))
         return !deny&&/新选择　meter-pair　[a-f0-9]{64}\n/.test(text)
       return !deny&&/消费方　meter-(?:left|right)　[a-f0-9]{64}\n服务　meter v1\n契约　sample.lab \/ meter\n/.test(text)&&

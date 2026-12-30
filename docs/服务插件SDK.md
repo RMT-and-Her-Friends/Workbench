@@ -489,6 +489,46 @@ ctx.register('inspect', ({job}, {task}) => {
 
 原生协议通过 `hello.taskContinuation: 1` 协商。发起调用的顶层 `taskOrigin: true` 允许在首次任务登记中附 `fromCall` 指向当前请求号。跟进帧的顶层 `continuation` 同时包含宿主 `taskId` 和连接内的 `admission`。Rust 提供 `ServiceContext::admit_task_for` 与 `Task::matches_continuation`。业务参数内同名字段无效。终态和断线销毁关联，历史记录不能用来重建它。详见[已接纳任务的跟进](停用等待与任务收尾验收.md#原工作区跟进已接纳的任务)。
 
+### 经确认接管一项任务
+
+普通工作区只能跟进自己在连续启用期内发起的工作。跨工作区交接须由提供方和接收工作区都在 `requires.capabilities` 声明 `tasks.handover.v1`。这是在[任务跟进](#只跟进已经接纳的任务)之上的另选能力。接收方还须声明界面权限 `tasks.handover`，获得接管方法所需的服务权限，且至少获准使用一个同组跟进方法。发现服务时按实际注册和这些权限过滤方法。
+
+在提供方 `operations` 中加入下列方法。这里的 `transfer` 对应上文的 `start` 和 `inspect`。接管方法须有单独的服务权限，至少有一项不在该契约默认的 `requires` 里。声明写入和返回结构，参数只能是目标任务号。接管和业务决定分两次调用，接管方法不能捎带审批规则、选择文件、运行授权、回执查询或工具委托。
+
+```json
+{
+  "take": {
+    "task": {"takesOver": "transfer", "field": "job"},
+    "requires": ["transfer.take"],
+    "write": true,
+    "params": {
+      "type": "object", "maxProperties": 1, "required": ["job"],
+      "properties": {"job": {"type": "string"}}
+    },
+    "result": {"type": "string"}
+  }
+}
+```
+
+接收方使用公开服务调用 `const seal = await service.call('take', {job})`。任务号可由用户指定，或来源于已获授权的任务列表。用户在宿主的确认窗口核对任务、双方、服务和方法范围。确认不自动代答待决事项。没有可用的可信确认入口时拒绝请求。
+
+提供方在自己的方法中核对业务阶段、目标工作区和待交接内容。只有本次接管才能取得 `handover`。它给出 `from`、`to`（含插件名、安装修订和启用标识）和拟议的交互标识 `id`。下例假定服务有自己的待办表 `pending`，且每项在本连接已接纳。表内保留当前凭据和至多一份候选凭据，任务结束即清理。
+
+```js
+ctx.register('take', ({job}, {task, handover}) => {
+  const item = pending.get(job)
+  if (!handover || task.taskId !== job || !item?.canTransferTo(handover.to))
+    throw Error('这项工作当前不能交接')
+  const seal = item.proposeCredential(task.interaction, handover.id)
+  return handover.accept(seal)
+})
+```
+
+- `handover.accept` 只返回本次服务提议。服务生成自己的新凭据，旧交互仍然有效，直到宿主核准切换。服务不得在提议中执行业务决定、撤销旧资格或向其他入口发布新凭据。
+- 宿主核对原连接上的应答、结果结构、有效期、任务和两端启用期后切换。后续请求中的 `task.interaction` 由宿主给出。只有它与候选标识匹配时，服务才能使用该候选凭据，并须分别核对业务权限与决定版本。标识本身不是业务凭据。
+- 返回值丢失时，使用同组已授权的查询方法核对当前事项和交互资格。当前持有人可以按业务规则重新取得有效凭据。不得自动重发接管或执行操作。原服务已退出时只能根据可核实的持久记录恢复。
+- 原生服务通过 `hello.taskHandover: 1` 协商。原连接顶层 `continuation.interaction` 是当前交互。接管请求另带顶层 `handover`。Rust 使用 `Task::interaction`、`Task::handover` 和 `Handover::accept`。成功回复除原请求号和业务返回值外，还须用顶层 `acceptedHandover` 回送候选标识。宿主剥离标识后才交付返回值。参见[完整清单](../sdk/native/examples/admitted-task.json)、[Rust 样本](../sdk/native/examples/admitted_task.rs)和[双工作区验收](停用等待与任务收尾验收.md#跨工作区接管一项任务)。
+
 ### 等待任务收尾后停用
 
 独立服务插件可在 `requires.capabilities` 加入 `services.drain.v1`，在有 `contractId` 的服务契约声明 `drain: true`，并注册 `drain` 钩子。共享进程须让每个有效连接都支持等待。仍可分别声明 `quiesce` 用于空闲检查。两种检查的成功条件不同，已有任务运行时，暂停新工作可以成功，空闲检查必须失败。

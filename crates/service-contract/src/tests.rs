@@ -212,3 +212,50 @@ fn a_follow_up_requires_a_matching_origin_and_a_required_typed_task_key() {
     spec.as_object_mut().unwrap().remove("contractId");
     assert!(validate(&spec).is_err());
 }
+
+#[test]
+fn only_an_explicit_narrow_request_can_take_over_a_task() {
+    let spec = json!({"contractId":"meters","requires":["meter.read"],"operations":{
+        "start":{"task":{"opens":"export"}},
+        "inspect":{"task":{"continues":"export","field":"job"},
+            "params":{"type":"object","required":["job"],"properties":{"job":{"type":"string"}}}},
+        "take":{"task":{"takesOver":"export","field":"job"},"write":true,"requires":["meter.take"],
+            "params":{"type":"object","required":["job"],"maxProperties":1,"properties":{"job":{"type":"string"}}},
+            "result":{"type":"string"}}
+    }});
+    validate(&spec).unwrap();
+    let mut copy = spec.clone();
+    copy["operations"]
+        .as_object_mut()
+        .unwrap()
+        .remove("inspect");
+    assert!(
+        validate(&copy).is_err(),
+        "there is no interaction to transfer"
+    );
+    for key in ["write", "requires", "result"] {
+        let mut invalid = spec.clone();
+        invalid["operations"]["take"]
+            .as_object_mut()
+            .unwrap()
+            .remove(key);
+        assert!(validate(&invalid).is_err(), "{key}");
+    }
+    for (key, value) in [
+        ("task", json!({"takesOver":"other","field":"job"})),
+        (
+            "task",
+            json!({"takesOver":"export","field":"job","continues":"export"}),
+        ),
+        ("requires", json!([])),
+        ("requires", json!(["meter.read"])),
+        ("write", json!(false)),
+        ("approval", json!({"kind":"action"})),
+        ("delegation", json!({})),
+        ("params", spec["operations"]["inspect"]["params"].clone()),
+    ] {
+        let mut invalid = spec.clone();
+        invalid["operations"]["take"][key] = value;
+        assert!(validate(&invalid).is_err(), "{invalid}");
+    }
+}

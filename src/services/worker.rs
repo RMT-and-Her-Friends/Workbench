@@ -41,6 +41,9 @@ impl Destination {
                 }
                 message["epoch"] = page.epoch.into();
                 message["id"] = page.id.into();
+                // Release the per-task flight before the caller can act
+                // on this reply, including a business refusal.
+                drop(page.continuation);
                 output.packet(message);
             }
             Self::Internal(tx) => {
@@ -153,9 +156,16 @@ impl Flight {
         };
         json!({"error":{"code":code,"detail":detail}})
     }
-    fn fail(self, output: &Output, code: &str, detail: &str) {
+    // Record the same outcome that will reach the caller. Disconnects must
+    // settle the whole batch before a replacement connection becomes visible.
+    fn failure(self, monitor: &health::Monitor, code: &str, detail: &str) -> (Destination, Value) {
         let error = self.error(code, detail);
-        self.dest.complete(output, error)
+        self.settle(monitor, &error);
+        (self.dest, error)
+    }
+    fn fail(self, connection: &Connection, code: &str, detail: &str) {
+        let (dest, error) = self.failure(&connection.monitor, code, detail);
+        dest.complete(&connection.output, error)
     }
 }
 
@@ -230,7 +240,6 @@ impl Connection {
             return None;
         }
         let call = data.get("fromCall")?.as_u64()?;
-        let admission = data["id"].as_u64()?;
         let pending = self.pending.lock().unwrap();
         let flight = pending.get(&call)?;
         let Destination::Page(ref page) = flight.dest else {
@@ -243,8 +252,7 @@ impl Connection {
             &self.provider,
             &self.monitor,
             page,
-            call,
-            admission,
+            data,
             &self.directory,
             flight.until,
         )
@@ -266,7 +274,7 @@ impl Connection {
         for flight in pending.into_values() {
             debug_assert!(!flight.sent);
             flight.fail(
-                &self.output,
+                self,
                 "notDispatched",
                 self.monitor.rejection().unwrap_or("服务未注册"),
             );
@@ -275,19 +283,22 @@ impl Connection {
     fn disconnect(&self, detail: &str) {
         self.stop();
         let pending = std::mem::take(&mut *self.pending.lock().unwrap());
-        for flight in pending.values() {
-            flight.uncertain(&self.monitor);
-        }
+        let failures = pending
+            .into_values()
+            .map(|flight| {
+                flight.failure(
+                    &self.monitor,
+                    "disconnected",
+                    self.monitor.rejection().unwrap_or(detail),
+                )
+            })
+            .collect::<Vec<_>>();
         if self.provider.task_source.is_some() {
             self.report(None);
         }
         self.phase.release();
-        for flight in pending.into_values() {
-            flight.fail(
-                &self.output,
-                "disconnected",
-                self.monitor.rejection().unwrap_or(detail),
-            );
+        for (dest, error) in failures {
+            dest.complete(&self.output, error);
         }
     }
     fn expire(&self, now: Instant) -> Duration {
@@ -307,7 +318,6 @@ impl Connection {
         for (id, flight) in expired {
             if flight.sent {
                 self.controls.cancel(id);
-                flight.uncertain(&self.monitor);
                 if !flight.cancelled() {
                     self.monitor.timeout(match flight.dest {
                         Destination::Internal(_) => "control",
@@ -316,7 +326,7 @@ impl Connection {
                     });
                 }
             }
-            flight.fail(&self.output, "hostTimeout", "服务调用超时");
+            flight.fail(self, "hostTimeout", "服务调用超时");
         }
         wait
     }
@@ -376,18 +386,14 @@ impl Connection {
             if self.monitor.frozen() && matches!(flight.dest, Destination::Page(_)) {
                 let flight = pending.remove(&id).unwrap();
                 drop(pending);
-                flight.fail(
-                    &self.output,
-                    "notDispatched",
-                    "服务持续无响应，已暂停新请求。",
-                );
+                flight.fail(self, "notDispatched", "服务持续无响应，已暂停新请求。");
                 return false;
             }
             if issue.is_some() || flight.until <= Instant::now() {
                 let flight = pending.remove(&id).unwrap();
                 drop(pending);
                 flight.fail(
-                    &self.output,
+                    self,
                     "hostTimeout",
                     issue.as_deref().unwrap_or("服务调用在派发前超时"),
                 );
@@ -397,11 +403,19 @@ impl Connection {
             // Never hold this guard over I/O. A concurrent rescan retries
             // authorization without consuming or duplicating the request.
             let mut dispatched = false;
-            if catalog.if_current(|| dispatched = flight.dispatch(&self.provider.activation)) {
+            if catalog.if_current(|| {
+                if let Destination::Page(page) = &flight.dest
+                    && let Some(scope) = &page.continuation
+                    && !scope.same_participants(&catalog)
+                {
+                    return;
+                }
+                dispatched = flight.dispatch(&self.provider.activation)
+            }) {
                 if !dispatched {
                     let stale = pending.remove(&id).unwrap();
                     drop(pending);
-                    stale.fail(&self.output, "notDispatched", "服务已暂停接收新工作。");
+                    stale.fail(self, "notDispatched", "服务已暂停接收新工作。");
                 }
                 return dispatched;
             }
@@ -506,29 +520,32 @@ impl Connection {
                 pending.remove(&id).unwrap()
             };
             if flight.cancelled() {
-                flight.uncertain(&self.monitor);
+                // Destination drops the cancelled page. The transport still
+                // records a possibly dispatched write.
+                flight.fail(self, "cancelled", "调用方已取消等待。");
                 return true;
             }
             if flight.until <= Instant::now() {
-                flight.uncertain(&self.monitor);
                 self.monitor.timeout("response");
-                flight.fail(&self.output, "hostTimeout", "服务调用超时");
+                flight.fail(self, "hostTimeout", "服务调用超时");
                 return true;
             }
             if let Destination::Page(page) = &flight.dest
                 && (!catalog.bound(&page.caller, p) || *self.epoch.lock().unwrap() != page.epoch)
             {
-                flight.uncertain(&self.monitor);
                 flight.fail(
-                    &self.output,
+                    self,
                     "callerChanged",
                     "调用方已停用或发生变化，请核对先前操作。",
                 );
                 return true;
             }
+            let accepted = v["acceptedHandover"]
+                .as_str()
+                .filter(|s| s.len() <= 256)
+                .map(str::to_owned);
             let Some(mut msg) = service_reply(v) else {
-                flight.uncertain(&self.monitor);
-                flight.fail(&self.output, "serviceProtocol", "服务未返回有效的调用结果");
+                flight.fail(self, "serviceProtocol", "服务未返回有效的调用结果");
                 return true;
             };
             if let Destination::Page(page) = &flight.dest
@@ -538,8 +555,7 @@ impl Connection {
                 match lease.deliver(&msg, &self.directory.snapshot(), &epoch) {
                     Ok(value) => msg = json!({"value":value}),
                     Err(detail) => {
-                        flight.uncertain(&self.monitor);
-                        flight.fail(&self.output, "delegationUnresolved", detail);
+                        flight.fail(self, "delegationUnresolved", detail);
                         return true;
                     }
                 }
@@ -553,14 +569,32 @@ impl Connection {
                 )
             {
                 self.monitor.failed("invalidResult");
-                flight.uncertain(&self.monitor);
                 let detail = format!("{}.{} 返回结果不符合契约，{reason}。", p.id, page.operation);
-                flight.fail(&self.output, "serviceProtocol", &detail);
+                flight.fail(self, "serviceProtocol", &detail);
                 return true;
             }
+            let handover = if let Destination::Page(page) = &flight.dest
+                && let Some(scope) = &page.continuation
+                && scope.is_handover()
+            {
+                if let Some(credential) = msg.get("value")
+                    && (credential.is_null()
+                        || !scope.accept(&catalog, page, flight.until, accepted.as_deref()))
+                {
+                    flight.fail(
+                        self,
+                        "serviceProtocol",
+                        "未确认原任务的交互接管，请重新核对当前工作区。",
+                    );
+                    return true;
+                }
+                true
+            } else {
+                false
+            };
             self.monitor.responded();
             flight.settle(&self.monitor, &msg);
-            if review {
+            if review && !handover {
                 self.output.review(p, &msg["value"]);
             }
             flight.dest.complete(&self.output, msg);
@@ -717,6 +751,9 @@ impl Worker {
                     return Err("原任务所在的服务连接已关闭。".into());
                 }
                 msg["continuation"] = scope.frame();
+                if let Some(offer) = scope.handover_frame() {
+                    msg["handover"] = offer;
+                }
             } else if matches!(
                 rmt_service_contract::task_role(
                     &c.provider.contract["operations"][&page.operation]

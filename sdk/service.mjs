@@ -176,6 +176,7 @@ function taskProvider(hello,send,lifetime,reserved){
   }
   const admit=(info,options)=>registerTask(info,options)
   return {api:{start,admit,activity},idle:()=>live.size===0,linked:hello.taskContinuation===1,
+    handover:hello.taskHandover===1,
     admitFrom:(id,info,options)=>registerTask(info,options,id),
     lookup({admission,taskId}){
       const task=origins.get(admission)
@@ -184,6 +185,35 @@ function taskProvider(hello,send,lifetime,reserved){
     },
     receipt:ack=>waiting.get(ack?.request)?.(ack),
     control:(wire,action)=>controlsByHandle.get(wire)?.(action)}
+}
+
+// Business code proposes a credential. Only the host can commit the
+// proposed interaction after validating the reply on the original call.
+// This object cannot be supplied by a caller or reused for another offer.
+function handoverOffer(proposal,task,signal){
+  const valid=s=>typeof s==='string'&&s.length>0&&s.length<=256
+  const identity=peer=>{
+    if(!valid(peer?.name)||!valid(peer.stamp)||!valid(peer.activationId))throw Error('工作区身份无效')
+    return Object.freeze({name:peer.name,stamp:peer.stamp,activationId:peer.activationId})
+  }
+  if(!valid(task?.interaction)||!valid(proposal?.id)||proposal.id===task.interaction)
+    throw Error('接管请求无效')
+  const from=identity(proposal.from),to=identity(proposal.to)
+  if(from.activationId===to.activationId)throw Error('当前工作区已持有交互资格')
+  let accepted,credential
+  const handover=Object.freeze({id:proposal.id,from,to,
+    accept(value){
+      signal.throwIfAborted()
+      if(accepted||value==null)throw Error('接管提议须包含新的业务凭据且只能接受一次')
+      credential=value
+      accepted=Object.freeze(Object.create(null))
+      return accepted
+    }
+  })
+  return {handover,confirm(value){
+    if(!accepted||value!==accepted)throw Error('服务未接受本次接管')
+    return credential
+  }}
 }
 
 function validAttempt(a,i,attempts){
@@ -387,7 +417,7 @@ function endpoint(name,version,activate,write,channel){
     reservation=undefined
     controller.abort()
   }
-  async function dispatch({method,id,params,owner,delegation,taskOrigin,continuation}){
+  async function dispatch({method,id,params,owner,delegation,taskOrigin,continuation,handover}){
     const controller=new AbortController()
     const {signal}=controller
     running.set(id,controller)
@@ -429,7 +459,23 @@ function endpoint(name,version,activate,write,channel){
         const fn=handlers.get(method.slice(name.length+1))
         if(!fn||!method.startsWith(name+'.'))throw Error('未知方法')
         const context={signal,owner,emit(topic,data){signal.throwIfAborted();emit(topic,data)}}
-        if(task)context.task=task
+        if(task){
+          if(continuation.interaction!==undefined){
+            if(!tasks.handover||typeof continuation.interaction!=='string'||!continuation.interaction)
+              throw Error('工作区交互身份无效')
+            context.task=Object.freeze({...task,interaction:continuation.interaction})
+          }else context.task=task
+        }
+        if(handover!==undefined){
+          if(!tasks.handover||!task||taskOrigin||delegation)throw Error('未协商工作区接管')
+          const offer=handoverOffer(handover,context.task,signal)
+          context.handover=offer.handover
+          const credential=offer.confirm(await fn(params,context))
+          signal.throwIfAborted()
+          tasks.lookup(continuation)
+          send({id,value:credential,acceptedHandover:handover.id})
+          return
+        }
         if(tasks.linked&&taskOrigin===true&&!task){
           context.admitTask=(info,{timeout}={})=>{
             if(running.get(id)!==controller)throw Error('原服务调用已结束')

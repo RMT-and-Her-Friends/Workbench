@@ -1,6 +1,7 @@
 //! A third-party service has two identical readers. A published task ID
 //! must not let the other reader answer its business question.
 use super::*;
+mod handover;
 
 const EXPORT: &str = r#"
 import {serve} from './service.mjs'
@@ -59,9 +60,12 @@ impl Session {
         for name in ["left", "right"] {
             install_reader(home, name, 1);
         }
+        Self::connect(home, &["left", "right"])
+    }
+    fn connect(home: &Home, readers: &[&str]) -> Self {
         let ext = Extensions::open(&home.0, Default::default(), |_| {});
         enable(&ext, "studio");
-        for name in ["left", "right"] {
+        for &name in readers {
             let proposal = propose(&ext, name, Value::Null, installation(&ext, "studio")).unwrap();
             ext.select_provider(*proposal).unwrap();
             enable(&ext, name);

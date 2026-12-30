@@ -239,6 +239,33 @@ mod tests {
     }
 
     #[test]
+    fn handover_requires_its_own_host_capability() {
+        let mut spec = runtime();
+        spec["channels"]["one"]["contract"]["operations"] = json!({
+            "start":{"task":{"opens":"orders"}},
+            "read":{"task":{"continues":"orders","field":"job"},
+                "params":{"type":"object","required":["job"],"properties":{"job":{"type":"string"}}}},
+            "take":{"task":{"takesOver":"orders","field":"job"},"write":true,"requires":["sample.take"],
+                "params":{"type":"object","required":["job"],"maxProperties":1,"properties":{"job":{"type":"string"}}},
+                "result":{"type":"string"}}
+        });
+        let settings = |capabilities: &[&str]| json!({"runtimeService":spec,"requires":{"capabilities":capabilities}});
+        let mut required = vec![
+            "services.bindings.v1",
+            CAPABILITY,
+            "tasks.continuation.v1",
+            "tasks.admission.v1",
+        ];
+        assert!(super::super::package(&settings(&required)).is_err());
+        required.push("tasks.handover.v1");
+        super::super::package(&settings(&required)).unwrap();
+        let mut caller = json!({"frontend":{"permissions":["tasks.handover"]}});
+        assert!(super::super::package(&caller).is_err());
+        caller["requires"] = json!({"capabilities":["tasks.handover.v1"]});
+        super::super::package(&caller).unwrap();
+    }
+
+    #[test]
     fn linked_tasks_require_the_source_on_their_own_channel_and_both_host_capabilities() {
         let mut spec = runtime();
         spec["channels"]["one"]["contract"]["operations"]["read"]["task"] =

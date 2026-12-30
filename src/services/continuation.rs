@@ -1,7 +1,9 @@
 //! A public task ID locates a live record. It confers no rights. The
 //! original service call supplies the caller, endpoint and operation group.
 //! Terminal records keep no capability to send another business request.
+mod ownership;
 use super::*;
+use ownership::{Holder, Offer, State};
 use rmt_service_contract::{TaskRole, task_role};
 
 const INVALID: &str = "任务关联已失效，或当前调用方无权处理。";
@@ -14,13 +16,14 @@ pub(crate) trait TaskReader: Send + Sync {
 struct Origin {
     call: u64,
     admission: u64,
+    title: String,
     caller: Activation,
     provider: Activation,
     service: String,
     major: u64,
     monitor: std::sync::Weak<health::Monitor>,
     group: String,
-    live: Mutex<bool>,
+    state: Mutex<State>,
     directory: std::sync::Weak<Directory>,
     request: std::sync::Weak<Cancellation>,
     generation: crate::plugins::AdmissionWindow,
@@ -35,8 +38,7 @@ impl TaskOrigin {
         provider: &Provider,
         monitor: &Arc<health::Monitor>,
         page: &worker::Page,
-        call: u64,
-        admission: u64,
+        registration: &Value,
         directory: &Arc<Directory>,
         until: Instant,
     ) -> Option<Self> {
@@ -45,15 +47,19 @@ impl TaskOrigin {
             return None;
         };
         Some(Self(Arc::new(Origin {
-            call,
-            admission,
+            call: registration["fromCall"].as_u64()?,
+            admission: registration["id"].as_u64()?,
+            title: registration["name"].as_str()?.chars().take(128).collect(),
             caller: page.caller.clone(),
             provider: provider.activation.clone(),
             service: provider.id.clone(),
             major: provider.version,
             monitor: Arc::downgrade(monitor),
             group: group.to_owned(),
-            live: Mutex::new(true),
+            state: Mutex::new(State::new(
+                &page.caller,
+                rmt_service_contract::supports_handover(&provider.contract),
+            )?),
             directory: Arc::downgrade(directory),
             request: Arc::downgrade(&page.cancel),
             generation: page.generation.clone(),
@@ -87,31 +93,48 @@ impl TaskOrigin {
     }
 
     pub(super) fn revoke(&self) {
-        *self.0.live.lock().unwrap() = false;
+        self.0.state.lock().unwrap().live = false;
+    }
+    fn matches(&self, provider: &Provider, group: &str) -> bool {
+        let record = &self.0;
+        record.provider == provider.activation
+            && record.service == provider.id
+            && record.major == provider.version
+            && record.group == group
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(super) struct Continuation {
     task_id: String,
     origin: TaskOrigin,
+    holder: Arc<Holder>,
+    offer: Option<Offer>,
+    dispatched: AtomicBool,
 }
 
-fn destination<'a>(
-    provider: &'a Provider,
-    req: &'a Request,
-) -> Result<Option<(&'a str, &'a str)>, String> {
+struct Target<'a> {
+    group: &'a str,
+    id: &'a str,
+    takeover: bool,
+}
+
+fn destination<'a>(provider: &'a Provider, req: &'a Request) -> Result<Option<Target<'a>>, String> {
     let operation = req.params["operation"].as_str().ok_or(INVALID)?;
-    let Some(TaskRole::Continues { group, field }) =
-        task_role(&provider.contract["operations"][operation])
-    else {
-        return Ok(None);
+    let (group, field, takeover) = match task_role(&provider.contract["operations"][operation]) {
+        Some(TaskRole::Continues { group, field }) => (group, field, false),
+        Some(TaskRole::TakesOver { group, field }) => (group, field, true),
+        _ => return Ok(None),
     };
     let id = req.params["params"][field]
         .as_str()
         .filter(|s| !s.is_empty() && s.len() <= 256)
         .ok_or(INVALID)?;
-    Ok(Some((group, id)))
+    Ok(Some(Target {
+        group,
+        id,
+        takeover,
+    }))
 }
 
 impl Continuation {
@@ -122,45 +145,83 @@ impl Continuation {
         caller: &Activation,
         req: &Request,
     ) -> Result<Option<Box<Self>>, String> {
-        let Some((_, task_id)) = destination(provider, req)? else {
+        let Some(target) = destination(provider, req)? else {
             return Ok(None);
         };
-        let origin = reader.and_then(|r| r.task_origin(task_id)).ok_or(INVALID)?;
-        let scope = Self {
-            task_id: task_id.to_owned(),
-            origin,
+        let origin = reader
+            .and_then(|r| r.task_origin(target.id))
+            .ok_or(INVALID)?;
+        let holder = {
+            let state = origin.0.state.lock().unwrap();
+            let same_workspace = state.holder.caller == *caller;
+            if !state.available(target.takeover)
+                || !origin.matches(provider, target.group)
+                || (target.takeover && same_workspace)
+                || (!target.takeover && !same_workspace)
+            {
+                return Err(INVALID.into());
+            }
+            state.holder.clone()
         };
-        if !scope.current(provider, caller, req) {
-            return Err(INVALID.into());
-        }
         // Check permissions and real registration before presenting any
         // native decision. Routing and the writer verify them again.
-        let monitor = scope.origin.0.monitor.upgrade().ok_or(INVALID)?;
+        let monitor = origin.0.monitor.upgrade().ok_or(INVALID)?;
         let registered = monitor.registered().ok_or(INVALID)?;
         let operation = req.params["operation"].as_str().ok_or(INVALID)?;
-        catalog
-            .with_frontend(&caller.name, &caller.stamp, |manifest| {
-                let access = Access::new(manifest, provider, Some(registered));
-                access.required().and_then(|_| access.authorize(operation))
-            })
+        let mut scope = Self {
+            task_id: target.id.into(),
+            origin,
+            holder,
+            offer: None,
+            dispatched: AtomicBool::new(false),
+        };
+        scope.offer = catalog
+            .with_frontend(
+                &caller.name,
+                &caller.stamp,
+                |manifest| -> Result<_, String> {
+                    let access = Access::new(manifest, provider, Some(registered));
+                    access.required()?;
+                    access.authorize(operation)?;
+                    rmt_service_contract::check(
+                        &provider.contract["operations"][operation]["params"],
+                        &req.params["params"],
+                    )
+                    .map_err(|reason| format!("任务跟进参数不符合契约，{reason}。"))?;
+                    target
+                        .takeover
+                        .then(|| Offer::prepare(&scope, caller, provider, req, catalog, &access))
+                        .transpose()
+                },
+            )
             .ok_or(INVALID)??;
-        rmt_service_contract::check(
-            &provider.contract["operations"][operation]["params"],
-            &req.params["params"],
-        )
-        .map_err(|reason| format!("任务跟进参数不符合契约，{reason}。"))?;
         Ok(Some(Box::new(scope)))
     }
 
-    pub(super) fn current(&self, provider: &Provider, caller: &Activation, req: &Request) -> bool {
-        let record = &self.origin.0;
-        record.provider == provider.activation
-            && record.service == provider.id
-            && record.major == provider.version
-            && record.caller == *caller
-            && destination(provider, req)
-                .is_ok_and(|target| target == Some((record.group.as_str(), self.task_id.as_str())))
-            && *record.live.lock().unwrap()
+    pub(super) fn current(
+        &self,
+        catalog: &Publication,
+        provider: &Provider,
+        caller: &Activation,
+        req: &Request,
+    ) -> bool {
+        let Ok(Some(target)) = destination(provider, req) else {
+            return false;
+        };
+        if !self.same_participants(catalog)
+            || self.task_id != target.id
+            || !self.origin.matches(provider, target.group)
+            || target.takeover != self.offer.is_some()
+        {
+            return false;
+        }
+        match &self.offer {
+            Some(offer) if !offer.matches(req) || offer.target.caller != *caller => return false,
+            None if self.holder.caller != *caller => return false,
+            _ => {}
+        }
+        let state = self.origin.0.state.lock().unwrap();
+        state.available(target.takeover) && Arc::ptr_eq(&state.holder, &self.holder)
     }
 
     pub(super) fn original(&self, worker: &Worker) -> bool {
@@ -174,13 +235,10 @@ impl Continuation {
     }
 
     pub(super) fn frame(&self) -> Value {
-        json!({"taskId":self.task_id,"admission":self.origin.0.admission})
-    }
-
-    // Never look up a task or lock the host ledger from a pipe writer.
-    // Only the terminal transition and the dispatch decision share this guard.
-    pub(super) fn dispatch(&self, commit: impl FnOnce() -> bool) -> bool {
-        let live = self.origin.0.live.lock().unwrap();
-        *live && commit()
+        let mut frame = json!({"taskId":self.task_id,"admission":self.origin.0.admission});
+        if let Some(id) = &self.holder.interaction {
+            frame["interaction"] = json!(id);
+        }
+        frame
     }
 }

@@ -107,7 +107,7 @@ impl Binding {
             && self
                 .continuation
                 .as_ref()
-                .is_none_or(|scope| scope.current(provider, &self.caller, req))
+                .is_none_or(|scope| scope.current(catalog, provider, &self.caller, req))
             && provider.id == self.service
             && provider.version == self.version
             && req.params["caller"] == self.caller.name
@@ -118,6 +118,17 @@ impl Binding {
 }
 
 impl Admission {
+    pub(crate) fn handover_text(&self) -> Option<&str> {
+        self.binding.continuation.as_ref()?.handover_text()
+    }
+    // Only the retained request in the inbox crosses this boundary.
+    // Approval grants no access until the producer returns a valid offer.
+    pub(crate) fn approve_handover(&mut self) {
+        if let Some(scope) = &mut self.binding.continuation {
+            scope.approve_handover()
+        }
+    }
+
     fn capture(
         catalog: &Publication,
         provider: &Provider,

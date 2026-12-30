@@ -89,6 +89,7 @@ pub(super) fn read_module(
                     "tasks.read"
                         | "tasks.summary"
                         | "tasks.control"
+                        | "tasks.handover"
                         | "windows.overlay"
                         | "configuration"
                         | "storage"

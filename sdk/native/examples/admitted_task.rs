@@ -11,7 +11,7 @@ fn main() -> Result<(), String> {
         "echo",
         1,
         include_str!("admitted-task.json"),
-        &["say", "admitted", "inspectTask"],
+        &["say", "admitted", "inspectTask", "take", "redeem"],
         &["drain"],
     )?;
     if ctx.root.is_some() || ctx.window.is_some() || !ctx.permissions.is_empty() {
@@ -26,6 +26,7 @@ fn main() -> Result<(), String> {
     });
     // Keep the reader free to deliver registration receipts and task stops.
     let mut job: Option<rmt_service_sdk::tasks::Task> = None;
+    let mut seals = std::collections::HashMap::<String, String>::new();
     // The event loop is the only producer. Keep the pause flag (not the
     // short-lived query flag) until that exact reservation is cancelled.
     let mut pause: Option<(
@@ -37,6 +38,7 @@ fn main() -> Result<(), String> {
             && current.stop_requested()
         {
             job.take().unwrap().finish(Outcome::Stopped, "已停止");
+            seals.clear();
         }
         let (frame, cancel) = match rx.recv_timeout(Duration::from_millis(20)) {
             Ok(item) => item,
@@ -53,6 +55,32 @@ fn main() -> Result<(), String> {
         {
             pause = None
         }
+        if frame["method"] == "echo.take" {
+            // This sample has one live task and keeps only provisional
+            // credentials. Until the host returns that interaction, the new
+            // credential cannot be redeemed on this or any other task.
+            let offer = job
+                .as_ref()
+                .filter(|current| frame["params"]["taskId"] == current.task_id())
+                .and_then(|task| task.handover(&frame));
+            let answer = offer
+                .and_then(|proposal| {
+                    let secret = rmt_runtime::token().ok()?;
+                    let next = proposal.id().to_owned();
+                    let reply = proposal.accept(json!(secret)).ok()?;
+                    let prior = job.as_ref()?.interaction(&frame)?;
+                    seals.retain(|key, _| key == prior);
+                    seals.insert(next, secret);
+                    Some(reply)
+                })
+                .unwrap_or_else(
+                    || json!({"id":id,"error":{"code":"unavailable","detail":"无法接管。"}}),
+                );
+            if !cancel.load(Ordering::Acquire) && !emit(answer) {
+                break;
+            }
+            continue;
+        }
         let result = match frame["method"].as_str() {
             Some("runtime.drain") if pause.is_none() => {
                 pause = Some((id.clone(), cancel.clone()));
@@ -65,6 +93,18 @@ fn main() -> Result<(), String> {
                         .is_some_and(|(key, _)| key == &frame["params"]["reservation"])
             )),
             Some("runtime.idle") => Ok(json!(job.is_none() && pause.is_none())),
+            Some("echo.redeem") => job
+                .as_ref()
+                .filter(|t| frame["params"]["taskId"] == t.task_id())
+                .and_then(|t| t.interaction(&frame))
+                .map(|turn| {
+                    json!(
+                        seals
+                            .get(turn)
+                            .is_some_and(|v| frame["params"]["seal"] == *v)
+                    )
+                })
+                .ok_or_else(|| "没有对应的任务交互。".to_string()),
             Some("echo.inspectTask") => job
                 .as_ref()
                 .filter(|task| {

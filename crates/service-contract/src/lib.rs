@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 pub use shape::check;
 use std::collections::BTreeSet;
-pub use task::{TaskRole, task_role};
+pub use task::{TaskRole, supports_handover, task_role};
 
 const INVALID: &str = "服务契约标识、注册方法或数据结构无效。";
 const MAX_METHODS: usize = 512;
