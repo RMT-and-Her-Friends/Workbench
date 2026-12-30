@@ -5,6 +5,35 @@ use super::*;
 use rmt_protocol::tasks::TaskHandle;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+// Each logical connection keeps its own bounded queue. The one pipe writer
+// waits on a coalescing wakeup shared by all queues, including control traffic.
+#[derive(Debug, Clone)]
+pub(super) struct Mailbox {
+    frames: Sender,
+    ready: mpsc::SyncSender<()>,
+}
+
+impl Mailbox {
+    pub(super) fn new(frames: Sender, ready: mpsc::SyncSender<()>) -> Self {
+        Self { frames, ready }
+    }
+
+    pub(super) fn wake(&self) {
+        let _ = self.ready.try_send(());
+    }
+
+    pub(super) fn send(&self, frame: Value) -> Result<(), mpsc::SendError<Value>> {
+        self.frames.send(frame)?;
+        self.wake();
+        Ok(())
+    }
+    pub(super) fn try_send(&self, frame: Value) -> Result<(), mpsc::TrySendError<Value>> {
+        let result = self.frames.try_send(frame);
+        self.wake();
+        result
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum TaskChannel {
     Process(Sender),
@@ -21,11 +50,10 @@ impl TaskChannel {
     // Receipts are ordinary bounded replies. Emergency and stop always
     // overtake them. A lost receipt is resolved by querying the same key.
     pub(crate) fn reply(&self, frame: Value) {
-        let tx = match self {
-            Self::Process(tx) => tx,
-            Self::Service(c) => &c.wake,
+        let _ = match self {
+            Self::Process(tx) => tx.try_send(frame),
+            Self::Service(c) => c.wake.try_send(frame),
         };
-        let _ = tx.try_send(frame);
     }
 
     pub(crate) fn open(&self) -> bool {
@@ -34,15 +62,30 @@ impl TaskChannel {
             Self::Service(c) => !c.closed.load(Ordering::Acquire),
         }
     }
-    // The task ledger acknowledges accepted routes. Do not count raw,
-    // duplicated, late or malformed task frames as running work.
-    pub(crate) fn accepted(&self, started: bool) {
+    // Only the host ledger can publish an admission. The same lock binds
+    // the review of affected public IDs to closing dispatch on confirmation.
+    pub(crate) fn admit(
+        &self,
+        id: &str,
+        name: &str,
+        register: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let Self::Service(c) = self else {
+            return register();
+        };
+        let mut runs = c.runs.lock().unwrap();
+        if !self.open() || runs.reserved || runs.active.contains_key(id) {
+            return Err("任务登记入口已关闭、正在停用或编号重复。".into());
+        }
+        register()?;
+        runs.active
+            .insert(id.to_owned(), name.chars().take(512).collect());
+        Ok(())
+    }
+
+    pub(crate) fn release(&self, id: &str) {
         if let Self::Service(c) = self {
-            if started {
-                c.runs.fetch_add(1, Ordering::AcqRel);
-            } else {
-                c.runs.fetch_sub(1, Ordering::AcqRel);
-            }
+            c.runs.lock().unwrap().active.remove(id);
         }
     }
 
@@ -72,15 +115,38 @@ impl Pending {
 
 #[derive(Debug)]
 pub(crate) struct Controls {
-    wake: Sender,
+    wake: Mailbox,
     emergency: AtomicBool,
     closed: AtomicBool,
     pending: Mutex<Pending>,
-    pub(super) runs: std::sync::atomic::AtomicUsize,
+    pub(super) runs: Mutex<Runs>,
+}
+
+#[derive(Default, Debug)]
+pub(super) struct Runs {
+    pub active: BTreeMap<String, String>,
+    reserved: bool,
+}
+
+// Only the successful idle check owns the hold. Abandoning a check or
+// declining an upgrade reopens new admissions, never a closed transport.
+pub(super) struct Hold(Arc<Controls>);
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.0.runs.lock().unwrap().reserved = false;
+    }
 }
 
 impl Controls {
-    pub(super) fn new(wake: Sender) -> Self {
+    pub(super) fn reserve(self: &Arc<Self>) -> Option<Hold> {
+        let mut runs = self.runs.lock().unwrap();
+        if self.closed.load(Ordering::Acquire) || runs.reserved || !runs.active.is_empty() {
+            return None;
+        }
+        runs.reserved = true;
+        Some(Hold(self.clone()))
+    }
+    pub(super) fn new(wake: Mailbox) -> Self {
         Self {
             wake,
             emergency: AtomicBool::new(false),
@@ -166,10 +232,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_an_empty_ledger_can_close_new_admissions_until_commit_or_abort() {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let c = Arc::new(Controls::new(Mailbox::new(tx, mpsc::sync_channel(1).0)));
+        let channel = TaskChannel::Service(c.clone());
+        channel.admit("first", "test", || Ok(())).unwrap();
+        assert!(c.reserve().is_none());
+        channel.release("first");
+        let held = c.reserve().unwrap();
+        assert!(c.reserve().is_none());
+        assert!(
+            channel
+                .admit("second", "test", || panic!("reservation bypassed"))
+                .is_err()
+        );
+        drop(held);
+        channel.admit("second", "test", || Ok(())).unwrap();
+        channel.release("second");
+        let held = c.reserve().unwrap();
+        c.close();
+        drop(held);
+        assert!(
+            channel
+                .admit("third", "test", || panic!("closed channel reused"))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn a_full_work_queue_never_owns_a_control_frame() {
         let (tx, rx) = mpsc::sync_channel(1);
         tx.try_send(json!({"id":3})).unwrap();
-        let controls = Arc::new(Controls::new(tx));
+        let controls = Arc::new(Controls::new(Mailbox::new(tx, mpsc::sync_channel(1).0)));
         let channel = TaskChannel::Service(controls.clone());
         controls.cancel(1);
         controls.cancel(2);

@@ -15,17 +15,15 @@ impl Drop for Flight {
         self.cancel.store(true, Ordering::Release)
     }
 }
-pub(super) struct Broker {
-    service: String,
-    activation: Activation,
-    permissions: HashSet<String>,
+pub(super) struct Broker<'a> {
+    provider: &'a Provider,
     tool_sets: HashMap<String, ToolGrant>,
     input: Option<DesktopKeys>,
     batches: HashMap<u64, Arc<Vec<Entry>>>,
     monitors: HashMap<u64, crate::mcp::Monitor>,
     running: Arc<Mutex<HashMap<u64, Flight>>>,
 }
-impl Drop for Broker {
+impl Drop for Broker<'_> {
     fn drop(&mut self) {
         self.running.lock().unwrap().clear()
     }
@@ -76,12 +74,10 @@ impl DesktopKeys {
         Ok(Value::Null)
     }
 }
-impl Broker {
-    pub fn new(provider: &Provider) -> Self {
+impl<'a> Broker<'a> {
+    pub fn new(provider: &'a Provider) -> Self {
         Self {
-            service: provider.id.clone(),
-            activation: provider.activation.clone(),
-            permissions: provider.permissions.clone(),
+            provider,
             tool_sets: ToolGrant::parse(&provider.contract["toolSets"]).unwrap_or_default(),
             input: (provider.contract["shortcuts"] == true).then(DesktopKeys::default),
             batches: HashMap::new(),
@@ -98,7 +94,7 @@ impl Broker {
             // An invocation can only reference a batch issued on this connection.
             _ => return Ok(()),
         };
-        if !self.permissions.contains(permission) {
+        if !self.provider.permissions.contains(permission) {
             return Err(format!("未声明服务权限 {permission}"));
         }
         Ok(())
@@ -108,7 +104,7 @@ impl Broker {
     pub fn handle(
         &mut self,
         registry: &Arc<Registry>,
-        out: &Sender,
+        out: &control::Mailbox,
         controls: &Arc<control::Controls>,
         mut v: Value,
     ) -> bool {
@@ -129,7 +125,7 @@ impl Broker {
                     let s = |k: &str| v[k].as_str().unwrap_or_default();
                     let _scope = crate::trace::enter_scope(s("scope"));
                     crate::journal::record(
-                        crate::journal::service_source(&self.service),
+                        crate::journal::service_source(&self.provider.id),
                         s("level"),
                         s("trace"),
                         s("message"),
@@ -147,7 +143,7 @@ impl Broker {
                     let grant = self.tool_sets.get(mode).ok_or("未知工具集")?;
                     let id = v["operationId"].as_str().ok_or("缺少工具操作编号")?;
                     Ok(Some(json!(registry.operation_status(
-                        &self.activation,
+                        self.provider,
                         grant,
                         id
                     )?)))
@@ -164,10 +160,10 @@ impl Broker {
                     } else {
                         None
                     };
-                    let entries = registry.service_entries(&self.activation, grant, monitor)?;
+                    let entries = registry.service_entries(self.provider, grant, monitor)?;
                     let list = entries
                         .iter()
-                        .map(|e| json!({"spec":e.spec,"remember":self.permissions.contains("tools.remember") && e.remember.is_some()}))
+                        .map(|e| json!({"spec":e.spec,"remember":self.provider.permissions.contains("tools.remember") && e.remember.is_some()}))
                         .collect();
                     self.batches.insert(key, Arc::new(entries));
                     Ok(Some(Value::Array(list)))
@@ -309,8 +305,10 @@ mod tests {
         let (directory, _) = Directory::open(&root);
         let (registry, _) = Registry::new(&root, directory.snapshot(), None);
         let (tx, rx) = mpsc::sync_channel(8);
+        let tx = control::Mailbox::new(tx, mpsc::sync_channel(1).0);
         let controls = Arc::new(control::Controls::new(tx.clone()));
-        let mut broker = Broker::new(&provider());
+        let p = provider();
+        let mut broker = Broker::new(&p);
         let entry = Entry {
             spec: json!({"readOnly":false}),
             invoke: Arc::new(|_, _| {
@@ -337,13 +335,14 @@ mod tests {
 
     #[test]
     fn broker_grants_are_scoped_to_the_current_provider() {
-        let mut provider = provider();
+        let provider = provider();
         let limited = Broker::new(&provider);
         assert_eq!(limited.tool_sets["selected"].set, ToolSet::Automation);
         assert!(limited.input.is_none());
         for op in ["log", "snapshot", "skill", "remember"] {
             assert!(limited.authorize(op).is_err());
         }
+        let mut provider = provider.clone();
         provider.permissions.insert("tools.catalog".into());
         provider.permissions.insert("journal.write".into());
         provider.contract["shortcuts"] = json!(true);

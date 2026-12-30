@@ -144,12 +144,18 @@ export async function exerciseRecovery({app,ui,rpc,args,slow,counts,mode}){
       await click('[data-role=updates]')
       await click(row+' [data-role=updates-recover]')
       await app.main.wait('document.querySelector(".updates-body")?.textContent.includes("原进程组")')
+      const affected=await ui('document.querySelector("[data-role=recovery-impact]")?.textContent')
+      assert.ok(affected?.includes('无响应测试')&&affected.includes('stall v1'),affected)
+      const active=(await rpc('tasks.snapshot')).active.find(t=>t.source==='stall'&&t.runId===id)
+      assert.ok(active&&affected.includes(active.id),affected)
       await click('[data-role=updates-confirm]')
       await click('[data-role=updates-close]')
     }else{
       assert.equal((await recover(frozen,'confirm',check.ticket)).state,'recovering')
     }
     const next=await until(inspect,s=>ready(s)&&s.health.instance!==before.health.instance,'successor')
+    const approval=app.reviews.findLast(r=>r.kind==='recovery')
+    assert.ok(approval?.text.includes('无响应测试')&&approval.text.includes(check.affected[0].tasks[0].id),approval?.text)
     assert.equal(next.health.unknownWrites,turn+1)
     assert.equal(next.health.runs,0)
     assert.ok((await recover(frozen,'confirm',check.ticket)).failure)

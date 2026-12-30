@@ -1,6 +1,7 @@
 //! Independent providers, same wire name and local task label. Holding one
 //! client or process must not make it the implicit owner of the other.
 use super::*;
+mod channels;
 
 fn home() -> Home {
     Home(
@@ -200,7 +201,7 @@ impl Desk {
         self.hub.recovery(request(
             self.seq,
             "services.recover",
-            json!({"service":"meter","action":action,
+            json!({"service":site["name"],"action":action,
             "stamp":site["stamp"],"instance":site["health"]["instance"],"ticket":ticket}),
         ));
         let until = std::time::Instant::now() + LIMIT;

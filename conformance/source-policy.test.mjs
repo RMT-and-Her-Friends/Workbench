@@ -88,3 +88,16 @@ test('obsolete, removed and disabled entries cannot retain old permissions',()=>
     assert.equal(row.valid,false)
   }
 })
+
+test('same-use grants on sibling channels show separate origins even with identical display labels',()=>{
+  const names=['measure','export']
+  const domains=names.map(channel=>({id:channel,channel,endpoint:{service:channel},
+    set:'interactive',label:'交互工具',caller:'instruments',callerStamp:'v1'}))
+  const service={name:'instruments',stamp:'v1',enabled:true,runtimeService:{
+    provides:{measure:1,export:2},channels:Object.fromEntries(names.map(id=>[id,
+      {contract:{policySources:{interactive:{label:'测量工具'}}}}]))}}
+  try{
+    policyLabels(domains,[service])
+    assert.deepEqual(Object.values(sources),['测量工具 · instruments / measure','测量工具 · instruments / export'])
+  }finally{policyLabels([],[])}
+})

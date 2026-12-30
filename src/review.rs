@@ -1,7 +1,10 @@
 //! Privilege increases require a decision outside the replaceable workbench.
 //! Only the host retains the request. The confirmation window can reply once
 //! and cannot supply a request body, an operation or another window's token.
-use crate::plugins::service::Approval;
+use crate::plugins::{
+    Activation,
+    service::{Approval, Declaration},
+};
 use rmt_protocol::Request;
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -12,6 +15,47 @@ pub struct Plan {
     pub text: String,
 }
 impl Plan {
+    pub(crate) fn recovery(summary: &Value) -> Self {
+        let mut lines = vec![format!(
+            "确认关闭并重新连接以下服务？\n插件　{}\n内容指纹　{}\n服务　{}\n实例　{}",
+            label(&summary["plugin"]),
+            label(&summary["stamp"]),
+            label(&summary["service"]),
+            label(&summary["instance"])
+        )];
+        if summary["force"] == true {
+            lines.push("服务持续无响应。终止原进程组会中断其中所有未完成的工作。".into());
+        }
+        for member in summary["affected"].as_array().into_iter().flatten() {
+            let state = if member["rejected"] == true {
+                " · 注册未通过"
+            } else if member["unresponsive"] == true {
+                " · 无响应"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "{} v{} · 实例 {} · {} 个请求{}",
+                label(&member["service"]),
+                member["version"],
+                label(&member["instance"]),
+                member["calls"],
+                state
+            ));
+            for task in member["tasks"].as_array().into_iter().flatten() {
+                lines.push(format!(
+                    "　任务 {} · {}",
+                    label(&task["id"]),
+                    label(&task["name"])
+                ));
+            }
+        }
+        lines.push("请先核对未确认的写入。恢复不会自动重发请求。".into());
+        Self {
+            kind: "recovery",
+            text: lines.join("\n"),
+        }
+    }
     pub(crate) fn selection(text: &str) -> Self {
         Self {
             kind: "binding",
@@ -41,10 +85,16 @@ fn label(v: &Value) -> String {
 }
 // Only executor output may describe the operation. Never render arbitrary
 // HTML, credentials, the ticket itself or a page-provided summary.
-type Preview = (String, String, String, Instant);
+struct Preview {
+    provider: Activation,
+    service: String,
+    ticket: String,
+    text: String,
+    at: Instant,
+}
 static PREVIEWS: std::sync::Mutex<std::collections::VecDeque<Preview>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
-pub fn remember(stamp: &str, data: &Value) {
+pub fn remember(provider: &Activation, service: &str, data: &Value) {
     let d = data.get("review").unwrap_or(data);
     let Some(ticket) = d["ticket"]
         .as_str()
@@ -68,7 +118,13 @@ pub fn remember(stamp: &str, data: &Value) {
     if entries.len() >= 128 {
         entries.pop_front();
     }
-    entries.push_back((stamp.to_owned(), ticket.to_owned(), text, Instant::now()));
+    entries.push_back(Preview {
+        provider: provider.clone(),
+        service: service.into(),
+        ticket: ticket.into(),
+        text,
+        at: Instant::now(),
+    });
 }
 fn preview(p: &Value) -> String {
     let Some(stamp) = p["providerStamp"].as_str() else {
@@ -76,26 +132,53 @@ fn preview(p: &Value) -> String {
     };
     let key = &p["params"]["ticket"];
     let mut entries = PREVIEWS.lock().unwrap();
-    entries.retain(|v| v.3.elapsed() < Duration::from_secs(180));
+    entries.retain(|v| v.at.elapsed() < Duration::from_secs(180));
     entries
         .iter()
         .rev()
-        .find(|v| v.0 == stamp && key.as_str() == Some(v.1.as_str()))
-        .map(|v| v.2.clone())
+        .find(|v| {
+            v.provider.stamp == stamp
+                && v.provider.id() == p["providerActivation"].as_str().unwrap_or_default()
+                && p["service"] == v.service
+                && *key == v.ticket
+        })
+        .map(|v| v.text.clone())
         .unwrap_or_default()
 }
 // Only the registry can supply this description, bound to the reviewed stamp.
 fn enable_message(p: &Value, runtime: &Value) -> String {
     let name = label(&p["name"]);
     let stamp = label(&p["stamp"]);
-    let Some(service) = runtime["provides"]
-        .as_object()
-        .and_then(|obj| obj.keys().next())
-    else {
+    let mut entries = Declaration::all(runtime).peekable();
+    if entries.peek().is_none() {
         return format!(
             "允许加载此插件代码？\n插件　{name}\n内容指纹　{stamp}\n\n界面插件在独立页面运行，通过授权的 SDK 使用平台功能。服务插件可以在本机运行程序。仅启用你信任的来源。"
         );
-    };
+    }
+    let mut lines = vec![format!("允许在本机运行此服务？\n插件　{name}")];
+    if runtime.get("channels").is_some() {
+        lines.push("下列能力共享同一进程和内存。各自授权和绑定，无法隔离进程内的数据。重启或崩溃会同时中断运行中的任务。".into());
+    }
+    for entry in entries {
+        let mut heading = format!("提供服务　{} v{}", entry.id, entry.version);
+        let c = entry.contract();
+        if c["publisher"].is_string() {
+            heading.push_str(&format!(
+                " · {} / {}",
+                label(&c["publisher"]),
+                label(&c["contractId"])
+            ));
+        }
+        lines.push(heading);
+        lines.push(format!("申请能力　{}", grant_summary(entry.policy)));
+    }
+    lines.push(format!(
+        "\n此程序以当前用户权限运行。仅启用你信任的来源。\n内容指纹　{stamp}"
+    ));
+    lines.join("\n")
+}
+
+fn grant_summary(runtime: &Value) -> String {
     let mut grants = vec![];
     let inputs = format!(
         "读取本次安装专属的输入槽（可能含密钥） {}",
@@ -145,28 +228,17 @@ fn enable_message(p: &Value, runtime: &Value) -> String {
             grants.push(text)
         }
     }
-    let summary = if grants.is_empty() {
+    if grants.is_empty() {
         "无额外平台能力".into()
     } else {
         grants.join("、")
-    };
-    format!(
-        "允许在本机运行此服务？\n插件　{name}\n提供服务　{service}\n申请能力　{summary}\n\n此程序以当前用户权限运行。仅启用你信任的来源。\n内容指纹　{stamp}"
-    )
+    }
 }
 
 pub fn plan(req: &Request, contract: &Value) -> Option<Plan> {
     let p = &req.params;
     let (kind, text) = match req.method.as_str() {
         "plugins.setEnabled" if p["enabled"] == true => ("enable", enable_message(p, contract)),
-        "services.recover" if p["action"] == "confirm" => (
-            "recovery",
-            format!(
-                "确认关闭并重新连接这个服务？\n服务　{}\n实例　{}\n\n仍未响应的进程将被终止。正在执行的任务可能中断。未确认的写入请先核对结果，不会自动重发。",
-                label(&p["service"]),
-                label(&p["instance"])
-            ),
-        ),
         "tools.policy"
             if p["keep"].as_array().is_some_and(|keep| !keep.is_empty())
                 || (p["source"] != "legacy"
@@ -290,6 +362,25 @@ pub fn plan(req: &Request, contract: &Value) -> Option<Plan> {
         }
         _ => return None,
     };
+    let text = if req.method == "services.call" && p["providerName"].is_string() {
+        let mut source = format!(
+            "服务插件　{} · {} v{}\n内容指纹　{}",
+            label(&p["providerName"]),
+            label(&p["service"]),
+            p["version"],
+            label(&p["providerStamp"])
+        );
+        if contract["publisher"].is_string() {
+            source.push_str(&format!(
+                "\n契约　{} / {}",
+                label(&contract["publisher"]),
+                label(&contract["contractId"])
+            ));
+        }
+        format!("{text}\n{source}")
+    } else {
+        text
+    };
     Some(Plan { kind, text })
 }
 // Only a private desktop debug build can use this test transport. The
@@ -398,24 +489,47 @@ mod tests {
     #[test]
     fn tool_review_uses_executor_summary_and_never_echoes_ticket() {
         let ticket = "test-private-token";
+        let a = Activation::sample("first", "provider-a");
+        let b = Activation::sample("other", "provider-b");
         remember(
-            "provider-a",
+            &a,
+            "reports",
             &json!({"review":{"ticket":ticket,"summary":["read-file","sample.txt"]}}),
         );
         remember(
-            "provider-a",
+            &a,
+            "reports",
             &json!({"ticket":ticket,"step":{"name":"not-review"},"preview":"other event"}),
         );
         remember(
-            "provider-b",
+            &b,
+            "reports",
             &json!({"ticket":ticket,"summary":["other service"]}),
         );
         assert_eq!(
-            preview(&json!({"providerStamp":"provider-b","params":{"ticket":ticket}})),
+            preview(
+                &json!({"providerStamp":"provider-b","providerActivation":b.id(),"service":"reports","params":{"ticket":ticket}})
+            ),
             "other service"
         );
         assert_eq!(
             preview(&json!({"providerStamp":"unknown","params":{"ticket":ticket}})),
+            ""
+        );
+        remember(&a, "print", &json!({"ticket":ticket,"summary":["sibling"]}));
+        assert_eq!(
+            preview(
+                &json!({"providerStamp":"provider-a","providerActivation":a.id(),
+            "service":"print","params":{"ticket":ticket}})
+            ),
+            "sibling"
+        );
+        let renewed = Activation::sample("first", "provider-a");
+        assert_eq!(
+            preview(
+                &json!({"providerStamp":"provider-a","providerActivation":renewed.id(),
+            "service":"reports","params":{"ticket":ticket}})
+            ),
             ""
         );
         for decision in ["once", "folder", "reject", "invalid"] {
@@ -424,7 +538,7 @@ mod tests {
                 id: 1,
                 method: "services.call".into(),
                 params: json!({
-                    "providerStamp":"provider-a","service":"reports","operation":"decide","caller":"test","params":{
+                    "providerStamp":"provider-a","providerActivation":a.id(),"service":"reports","operation":"decide","caller":"test","params":{
                         "choice":decision,"ticket":ticket,"preview":"page-provided","summary":["ignore-me"]
                     }
                 }),
@@ -477,6 +591,33 @@ mod tests {
         assert!(approved.text.contains("允许自动发布") && approved.text.contains("today"));
         assert!(call("permission", json!({"op":"other"})).is_some());
         assert!(call("permission", json!({"op":"publish","ticket":null})).is_some());
+    }
+
+    #[test]
+    fn shared_process_enable_names_every_requested_capability() {
+        let spec = json!({"provides":{"print":1,"export":2},"channels":{
+            "print":{"permissions":["journal.write"],"contract":{"publisher":"test.lab","contractId":"paper"}},
+            "export":{"taskSource":"docs","permissions":["tools.catalog"],"contract":{"publisher":"other.lab","contractId":"file"}}
+        }});
+        let message = enable_message(&json!({"name":"sample","stamp":"grant"}), &spec);
+        for expected in [
+            "print v1",
+            "export v2",
+            "共享",
+            "内存",
+            "test.lab",
+            "other.lab",
+            "paper",
+            "file",
+            "写入日志",
+            "读取工具目录",
+            "上报和控制自身任务",
+        ] {
+            assert!(
+                message.contains(expected),
+                "missing {expected} in {message}"
+            );
+        }
     }
 
     #[test]

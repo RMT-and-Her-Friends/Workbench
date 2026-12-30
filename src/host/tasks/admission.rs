@@ -61,7 +61,7 @@ struct Live {
 impl Drop for Live {
     fn drop(&mut self) {
         if let Endpoint::Native(channel) = &self.endpoint {
-            channel.accepted(false);
+            channel.release(&self.task);
         }
     }
 }
@@ -151,9 +151,11 @@ impl Service {
         }
         task.identify()?;
         let id = task.id.clone();
-        self.report("start", task)?;
         if let Endpoint::Native(channel) = &endpoint {
-            channel.accepted(true);
+            let name = task.name.clone();
+            channel.admit(&id, &name, || self.report("start", task))?;
+        } else {
+            self.report("start", task)?;
         }
         self.admissions.live.insert(
             key,

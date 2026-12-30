@@ -47,7 +47,77 @@
 
 自定义工作台从安装目录中读取 `serviceRequirements` 来展示候选。调用 `services.bind` 时提交消费方包名 `consumer`、其安装修订 `stamp`、服务名 `service`、原值 `previous` 与新值 `provider`。原值与新值使用 `{plugin, stamp}` 或显式的 `null`，不接收客户端自报的批准。宿主在原生确认后重新核对双方和之前的选择。结果未知时先刷新目录。
 
-完整的两个实现和两个独立界面见[公开 SDK 验收样本](../conformance/service-bindings-windows.mjs)。目前一个运行时服务包提供一个能力，进程和连接按安装区分。[多提供方验收](多提供方选择与连接隔离验收.md)列出重启、故障及升级边界。
+完整的两个实现和两个独立界面见[公开 SDK 验收样本](../conformance/service-bindings-windows.mjs)。单能力包继续使用 `serve` 和原来的清单。[多提供方验收](多提供方选择与连接隔离验收.md)列出重启、故障及升级边界。
+
+## 同包提供多项服务
+
+下面的 `plugin.json` 和 `server.mjs` 使用同一进程提供两个独立能力。将 [service.mjs](../sdk/service.mjs) 放到同一目录。服务包需声明 `services.channels.v1` 和 `services.bindings.v1`。使用计时、导出等示例名没有额外权限。
+
+```json
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "sample-instruments",
+  "version": "1.0.0",
+  "extensions": {
+    "local.rmt.workbench": {
+      "requires": {
+        "runtime": { "node": ">=22" },
+        "capabilities": ["services.bindings.v1", "services.channels.v1"]
+      },
+      "runtimeService": {
+        "api": 1,
+        "script": "server.mjs",
+        "provides": { "measure": 1, "export": 2 },
+        "channels": {
+          "measure": {
+            "contract": {
+              "publisher": "sample.lab", "contractId": "measure",
+              "requires": ["measure.read"],
+              "operations": { "read": { "result": { "type": "integer" } } }
+            }
+          },
+          "export": {
+            "contract": {
+              "publisher": "sample.lab", "contractId": "export",
+              "requires": ["export.read"],
+              "operations": { "read": { "result": { "type": "string" } } }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+```js
+import {serveChannels} from './service.mjs'
+await serveChannels({
+  measure: {
+    version: 1,
+    activate(ctx) {
+      let count = 0
+      ctx.register('read', () => ++count)
+    }
+  },
+  export: {
+    version: 2,
+    activate(ctx) {
+      ctx.register('read', () => 'CSV')
+    }
+  }
+})
+```
+
+在插件中心启用时勾选所需能力。只选 `measure` 时，平台不向 `export` 发送握手或调用，SDK 不执行该项的 `activate`。要更改选择，先正常停用该包。消费方仍按前节逐个选择，在 `serviceContracts` 声明对应的发布者与标识，分别申请 `measure.read` 或 `export.read`。不读取进程号或猜测另一项的权限。
+
+外壳调用 `plugins.setEnabled` 启用多能力包时，在 `name`、`stamp` 和 `enabled: true` 之外提供 `allowServices: ["measure"]`。不得省略、留空、重复、填入未声明能力或默认全选。宿主用当前清单生成确认内容。停用、单服务和无服务的包均省略该字段。外壳预览停用影响时可向 `services.list` 传入 `reviewPlugin` 指定包名，查看相应连接 `health.tasks` 中的公开编号和登记名。日常发现和普通消费方看不到这份任务清单。预览没有停止权限，最终操作重新核对当前连接。
+
+- 一个入口最多声明 16 项。`provides` 和 `channels` 的键集合必须相同。权限、任务来源、方法、事件、工具集合和审批逐项声明。共享进程目前支持按需连接，显式平台权限可选 `journal.write`、`tools.catalog`、`tools.remember`。启动依赖、后台钩子、全局快捷键、输入槽、窗口会话和数据根目录需使用独立服务。逐次委托与直接调用不能合并到同一进程。
+- 安装包中的代码能共享内存、文件和操作系统权限。只有相互信任的实现才适合共用进程。一个同步阻塞的处理器可能阻塞同进程的所有能力。任务身份、回执和注册错误按连接区分，不能提供进程级保密。
+- 原生实现也可使用这一线协议。宿主先发送一行 `{"api":1,"channels":{"measure":…,"export":…}}`，每项均为原来的完整握手。每条注册、调用、响应、事件及控制帧使用 `{"channel":"measure","frame":…}` 封装。不同通道可以使用相同的请求号。收到封装的 `{"shutdown":true}` 时只关闭对应的服务，收到顶层关闭指令时退出整个进程。原有单服务握手、响应和关闭帧保持原格式。
+- 本版 JavaScript SDK 提供 `serveChannels`。Rust SDK 的 `connect_registered` 仍管理一个进程级连接。原生多能力程序需自行实现上述帧的路由，不能多次调用单连接入口。
+- 具体的任务、事件、权限和故障验证见[双能力示例](../conformance/service-channels.mjs)与[同包多能力验收](同包多能力与共享进程验收.md)。
 
 ## 按调用方发现能力
 
@@ -389,7 +459,7 @@ SDK 在等待和持有期间拒绝普通方法和新任务。插件负责同步�
 - `services.list` 的 `online` 描述连接，`background` 描述后台状态。取值包括等候工作区 `waiting`、初始化 `starting`、已确认 `ready`、退避 `retry`、恢复中 `resuming`、失败 `failed`、需要人工处理 `manual`。旧进程的回执不能确认新进程的状态。恢复失败时先核对任务结果和日志，再决定是否重新启用。
 - 宏服务恢复时读取已保存的宏库，跳过启动宏并保持自动触发暂停。确认草稿、运行记录和触发条件后，使用宏编辑器恢复自动触发。恢复前会复核保存版本，编辑中的草稿或版本冲突会阻止恢复。
 
-单次超时只取消该请求。持续无响应时宿主暂停向该实例派发新请求。插件中心显示健康状态、待核对写入数量和限量诊断分类。先正常停用，必要时由用户确认终止该实例的进程组，回收确认后再连接。人工恢复也只走恢复钩子。诊断不会保留服务的原始标准错误内容。
+单次超时只取消该请求。持续无响应时宿主暂停向该实例派发新请求。插件中心显示健康状态、待核对写入数量和限量诊断分类。先正常停用，必要时在插件中心和宿主确认框中核对同一进程中的全部能力、任务名称、公开编号及请求数量。确认时宿主重新核对原连接、无响应状态、任务和请求，发生变化就取消本次恢复。旧进程组确认回收后才重连。人工恢复也只走恢复钩子。诊断不会保留服务的原始标准错误内容。
 
 ### 控制消息的顺序
 

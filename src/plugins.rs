@@ -130,9 +130,31 @@ pub struct Change {
     name: String,
     stamp: String,
     enabled: bool,
+    #[serde(rename = "allowServices")]
+    allow_services: Option<Vec<String>>,
 }
 
 impl Change {
+    fn grant(&self, plugin: &Plugin) -> Result<Option<service::ChannelGrant>, String> {
+        if self.name != plugin.name || self.stamp != plugin.stamp {
+            return Err(STALE.into());
+        }
+        if !self.enabled {
+            return if self.allow_services.is_some() {
+                Err("停用插件时不能指定服务授权。".into())
+            } else {
+                Ok(None)
+            };
+        }
+        if let Some(error) = &plugin.assessment.problem {
+            return Err(error.clone());
+        }
+        if plugin.enabled && plugin.shared_services() {
+            return Err("修改服务授权前请先停用插件。".into());
+        }
+        service::ChannelGrant::request(plugin.runtime.as_ref(), self.allow_services.as_deref())
+    }
+
     pub(crate) fn enabling(&self) -> Option<&str> {
         self.enabled.then_some(&self.name)
     }
@@ -286,7 +308,7 @@ fn prefs(home: &Path) -> Result<BTreeMap<String, String>, String> {
     if BUNDLED
         .iter()
         .filter_map(|p| settings.get(&p.name))
-        .any(|s| s != "off" && !hash(s))
+        .any(|s| s != "off" && !hash(s) && !service::ChannelGrant::valid_record(s))
     {
         return Err(PREFS_ERROR.into());
     }
@@ -309,16 +331,17 @@ pub(crate) fn validate_runtime_entry(
     name: &str,
     stamp: &str,
     home: &Path,
-) -> Result<(), String> {
+) -> Result<Option<service::ChannelGrant>, String> {
     let p = Plugin::discover_named(root.to_path_buf(), false, home, Some(name))?;
+    let settings = prefs(home)?;
     if p.runtime.is_none()
         || p.assessment.problem.is_some()
         || p.stamp != stamp
-        || !p.trusted(prefs(home)?.get(name))
+        || !p.trusted(settings.get(name))
     {
         return Err(STALE.into());
     }
-    Ok(())
+    Ok(service::ChannelGrant::restore(&p, settings.get(name)))
 }
 
 impl Skill {
@@ -405,9 +428,28 @@ impl Plugin {
             .path
             .clone()
     }
+    fn shared_services(&self) -> bool {
+        self.runtime
+            .as_ref()
+            .is_some_and(|r| r.get("channels").is_some())
+    }
+    fn apply_channel_grant(&mut self, grant: &service::ChannelGrant) {
+        if let Some(spec) = self.runtime.as_mut() {
+            let denied = grant.project(spec);
+            if !denied.is_empty() {
+                self.warnings.push(format!(
+                    "本次未授权的能力有 {}。请先停用插件再修改授权。",
+                    denied.join("、")
+                ));
+            }
+        }
+    }
     fn trusted(&self, setting: Option<&String>) -> bool {
+        if self.shared_services() {
+            return service::ChannelGrant::restore(self, setting).is_some();
+        }
         if self.bundled && !self.managed {
-            setting.is_none_or(|s| s != "off")
+            setting.is_none_or(|s| hash(s))
         } else {
             setting == Some(&self.stamp)
         }
@@ -769,6 +811,7 @@ impl Catalog {
         };
         let mut plugins = vec![];
         let mut seen = HashSet::new();
+        let mut approved = None;
         for (base, preinstalled) in [(bundled, true), (dir.as_path(), false)] {
             let dirs = if preinstalled {
                 folders(base)
@@ -809,18 +852,16 @@ impl Catalog {
                 }
                 let setting = prefs.get(&plugin.name);
                 plugin.enabled = readable && plugin.trusted(setting);
+                let mut grant = service::ChannelGrant::restore(&plugin, setting);
                 if let Some(c) = change.as_ref().filter(|c| c.name == plugin.name) {
-                    if c.stamp != plugin.stamp {
-                        return Err(STALE.into());
-                    }
-                    if c.enabled
-                        && let Some(error) = &plugin.assessment.problem
-                    {
-                        return Err(error.clone());
-                    }
+                    grant = c.grant(&plugin)?;
+                    approved = grant.as_ref().map(|g| g.encode(&c.stamp));
                     plugin.enabled = c.enabled;
                 } else if !plugin.enabled && setting.is_some_and(|s| s != "off") {
                     plugin.warnings.push(STALE.into());
+                }
+                if let Some(scope) = grant {
+                    plugin.apply_channel_grant(&scope);
                 }
                 // Keep the trust record intact across host upgrades and downgrades.
                 // Both service launch and skill lookup use this effective state.
@@ -849,7 +890,14 @@ impl Catalog {
             if !seen.contains(&c.name) {
                 return Err(STALE.into());
             }
-            prefs.insert(c.name, if c.enabled { c.stamp } else { "off".into() });
+            prefs.insert(
+                c.name,
+                if c.enabled {
+                    approved.unwrap_or(c.stamp)
+                } else {
+                    "off".into()
+                },
+            );
             save_prefs(&home, &prefs)?;
         }
         Ok(Self {
@@ -1140,6 +1188,7 @@ mod tests {
         assert_eq!(catalog.skills().count(), 0);
         let change = || {
             Some(Change {
+                allow_services: None,
                 name: p.name.clone(),
                 stamp: p.stamp.clone(),
                 enabled: true,

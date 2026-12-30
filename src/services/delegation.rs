@@ -113,7 +113,7 @@ impl Offer {
             epoch: req.epoch.clone(),
             id: req.id,
         };
-        let (entry, authority) = registry.delegated_entry(&provider.activation, &grant, &actor)?;
+        let (entry, authority) = registry.delegated_entry(provider, &grant, &actor)?;
         if !authority.current() {
             return Err(DENIED.into());
         }

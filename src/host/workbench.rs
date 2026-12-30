@@ -20,8 +20,8 @@ impl crate::services::Delivery for Desktop {
     fn task(&self, report: crate::services::Report) {
         self.tasks.native(report);
     }
-    fn review(&self, stamp: &str, value: &Value) {
-        crate::review::remember(stamp, value);
+    fn review(&self, provider: &crate::plugins::service::Provider, value: &Value) {
+        crate::review::remember(&provider.activation, &provider.id, value);
     }
     #[cfg(windows)]
     fn pick(&self, epoch: String, id: u64, image: bool) -> Result<(), String> {
@@ -162,6 +162,7 @@ pub(crate) fn serve(
         epoch.clone(),
         !recovery_shell,
     );
+    hub.recovery_reviews = runtime.recovery_reviews;
     #[cfg(windows)]
     let mut windows = Vec::new();
     #[cfg(windows)]

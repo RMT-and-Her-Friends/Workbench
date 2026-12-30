@@ -51,7 +51,9 @@ fn scope(data: &Value) -> Result<(Tool, BTreeSet<String>), String> {
 pub(crate) fn package(settings: &Value) -> Result<(), String> {
     let frontend = &settings["frontend"];
     let declared = frontend.get("toolDelegations");
-    let provider = enabled(&settings["runtimeService"]["contract"]);
+    let runtime = &settings["runtimeService"];
+    let provider = enabled(&runtime["contract"])
+        || super::Declaration::all(runtime).any(|entry| enabled(entry.contract()));
     if (declared.is_some() || provider)
         && !settings["requires"]["capabilities"]
             .as_array()

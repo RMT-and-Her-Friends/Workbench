@@ -44,9 +44,24 @@ const range=v=>typeof v==='string'?v.split(',').map(p=>p.trim().replace(/^([<>=~
 // to establish which consumer or grant can be affected.
 const toolList=list=>list?.map(item=>ordered(item)).sort((a,b)=>JSON.stringify(a)<JSON.stringify(b)?-1:JSON.stringify(a)>JSON.stringify(b)?1:0)
 const toolGrants=sets=>sortedMap(sets,v=>v?.tools?{...v,tools:toolList(v.tools)}:v)
+function serviceSurface(spec){
+  const contract=spec.contract??{}
+  const lifecycle=pick(contract,['initializer','resume','quiesce','startup','publisher','contractId'])
+  if(lifecycle.startup?.requiredTools)lifecycle.startup={...lifecycle.startup,requiredTools:sortedMap(lifecycle.startup.requiredTools,toolList)}
+  if(spec.background)lifecycle.background=true
+  if(spec.taskSource)lifecycle.taskSource=spec.taskSource
+  return {
+    methods:sortedMap(contract.operations,operation),events:sortedMap(contract.events,shape),lifecycle,
+    permissions:{service:set(spec.permissions),environment:set(spec.environment),
+      ...(spec.inputs?{inputs:set(spec.inputs)}:{}),
+      authorization:set(contract.requires),toolSets:toolGrants(contract.toolSets),shortcuts:!!contract.shortcuts},
+    ...(contract.contractId?{registrationDigest:contractDigest(contract)}:{})
+  }
+}
 export function publicContract(extension={},platform={}){
   const {frontend:f={},runtimeService:r={},requires={}}=extension
-  const contract=r.contract??{}
+  const service=serviceSurface(r)
+  const channels=r.channels&&sortedMap(r.channels,serviceSurface)
   const api={}
   for(const type of ['frontend','workbench','runtimeService'])if(extension[type]?.api!=null)api[type]=extension[type].api
   const dependencies={...requires,capabilities:set(requires.capabilities)}
@@ -56,17 +71,17 @@ export function publicContract(extension={},platform={}){
     dependencies.platform={...requires.platform}
     for(const key of ['desktop','optionalDesktop'])if(requires.platform[key])dependencies.platform[key]=set(requires.platform[key])
   }
-  const lifecycle=pick(contract,['initializer','resume','quiesce','startup','contractId'])
-  if(lifecycle.startup?.requiredTools)lifecycle.startup={...lifecycle.startup,requiredTools:sortedMap(lifecycle.startup.requiredTools,toolList)}
-  if(r.background)lifecycle.background=true
-  if(r.taskSource||f.taskSource)lifecycle.taskSource=r.taskSource??f.taskSource
-  const operations=sortedMap(contract.operations,operation)
+  if(f.taskSource&&!service.lifecycle.taskSource)service.lifecycle.taskSource=f.taskSource
   const coverage=[]
   if(!Object.keys(api).length&&!platform.api)coverage.push('未提供可验证的插件协议')
-  if(r.api&&(!Object.keys(operations).length||Object.values(operations).some(m=>!m.params||!m.result)))
-    coverage.push('参数和返回结构仅覆盖已声明部分')
-  if(r.api&&!contract.contractId)coverage.push('清单只列出可验证的方法规则，实际注册集合未核对')
-  if(r.api&&!contract.events)coverage.push('未提供完整事件结构')
+  if(r.api)for(const [name,surface] of Object.entries(channels??{'':service})){
+    const prefix=name?name+' · ':''
+    const spec=name?r.channels[name]:r
+    if(!Object.keys(surface.methods).length||Object.values(surface.methods).some(m=>!m.params||!m.result))
+      coverage.push(prefix+'参数和返回结构仅覆盖已声明部分')
+    if(!surface.lifecycle.contractId)coverage.push(prefix+'清单只列出可验证的方法规则，实际注册集合未核对')
+    if(!spec.contract?.events)coverage.push(prefix+'未提供完整事件结构')
+  }
   if(f.provides)coverage.push('界面服务没有机器可读的方法表')
   if(extension.services||platform.tools||extension.views||extension.tools||extension.toolMetadata)coverage.push('MCP 运行时发现和工具结构待核对')
   return ordered({
@@ -74,18 +89,16 @@ export function publicContract(extension={},platform={}){
     provides:{...f.provides,...r.provides},runtimeProvides:r.provides??{},
     requiresServices:f.requiresServices??{},uses:f.uses??{},
     requiredOperations:scopes(f.requiredOperations),initializesServices:f.initializesServices??{},
-    dependencies,permissions:{frontend:set(f.permissions),service:set(r.permissions),environment:set(r.environment),
-      ...(r.inputs?{inputs:set(r.inputs)}:{}),
+    ...(f.serviceContracts?{serviceContracts:f.serviceContracts}:{}),
+    ...service,...(channels?{channels}:{}),
+    dependencies,permissions:{frontend:set(f.permissions),...service.permissions,
       ...(f.toolDelegations?{toolDelegations:sortedMap(f.toolDelegations,methods=>
         sortedMap(methods,grant=>({tool:grant.tool,deliver:set(grant.deliver)})))}:{}),
       ...(extension.delegatedOutputs?{delegatedOutputs:scopes(extension.delegatedOutputs)}:{}),
-      grants:scopes(f.servicePermissions),authorization:set(contract.requires),toolSets:toolGrants(contract.toolSets),shortcuts:!!contract.shortcuts},
-    methods:operations,events:sortedMap(contract.events,shape),
+      grants:scopes(f.servicePermissions)},
     commands:set(f.commands?.map(v=>v.id)),calls:set(f.calls),listens:set(f.listens),
     tools:set(platform.tools??[...Object.keys(extension.tools??{}),...Object.values(extension.toolMetadata??{}).flatMap(Object.keys)]),
     ...(extension.toolAudiences?{toolAudiences:scopes(extension.toolAudiences)}:{}),
-    lifecycle,
-    ...(contract.contractId?{registrationDigest:contractDigest(contract)}:{}),
     coverage
   })
 }
@@ -153,16 +166,22 @@ function consumers(name,old,graph){
       contract.dependencies.capabilities.length))links.push('host '+(contract.dependencies.host??'*'))
     for(const id of services){
       const version=old.provides[id]
+      const offered=(old.channels?.[id]??old).lifecycle
+      const required=contract.serviceContracts?.[id]
+      if(required&&offered?.publisher&&(offered.publisher!==required.publisher||offered.contractId!==required.contractId))continue
       if(contract.requiresServices[id]===version)links.push(id+' v'+version+' 必需')
       if(contract.uses[id]===version)links.push(id+' v'+version+' 可选')
       if(Object.hasOwn(contract.permissions.grants,id))links.push(id+' 授权')
       if(contract.requiredOperations[id]?.length)links.push('必需方法 '+contract.requiredOperations[id].join('/'))
     }
     for(const command of old?.commands??[])if(contract.calls.includes(command))links.push(command)
-    for(const [alias,tools] of Object.entries(contract.lifecycle.startup?.requiredTools??{}))
-      if(tools.some(tool=>tool.plugin===name))links.push('启动工具 '+alias)
-    for(const [alias,set] of Object.entries(contract.permissions.toolSets))
-      if(set?.tools?.some(tool=>tool.plugin===name))links.push('工具授权 '+alias)
+    for(const [id,part] of Object.entries(contract.channels??{'':contract})){
+      const prefix=id?id+' · ':''
+      for(const [alias,tools] of Object.entries(part.lifecycle.startup?.requiredTools??{}))
+        if(tools.some(tool=>tool.plugin===name))links.push(prefix+'启动工具 '+alias)
+      for(const [alias,set] of Object.entries(part.permissions.toolSets))
+        if(set?.tools?.some(tool=>tool.plugin===name))links.push(prefix+'工具授权 '+alias)
+    }
     if(links.length)affected.push({name:owner,links})
   }
   return affected

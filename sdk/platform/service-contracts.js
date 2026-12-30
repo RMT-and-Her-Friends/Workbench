@@ -1,13 +1,21 @@
 // Client-side transport hints and event routing follow the same published
 // endpoint. Only the host grants access and determines the installed pair.
+export function declaration(runtime,id){
+  if(!Object.hasOwn(runtime?.provides??{},id))return
+  if(!runtime.channels)return runtime
+  if(Object.hasOwn(runtime.channels,id))return runtime.channels[id]
+}
+
 const services=new Map()
 export function updateServiceContracts(plugins){
   services.clear()
   for(const {enabled,stamp,activationId,runtimeService:provider} of plugins){
     if(!enabled||!provider)continue
     for(const [id,version] of Object.entries(provider.provides)){
+      const entry=declaration(provider,id)
+      if(!entry)continue
       if(!services.has(id))services.set(id,[])
-      services.get(id).push({...provider.contract,version,stamp,activationId})
+      services.get(id).push({...entry.contract,version,stamp,activationId})
     }
   }
 }

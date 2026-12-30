@@ -35,7 +35,7 @@ impl Delivery for Headless {
     fn task(&self, report: Report) {
         let _ = self.0.send(Output::Task(report));
     }
-    fn review(&self, _: &str, _: &Value) {
+    fn review(&self, _: &crate::plugins::service::Provider, _: &Value) {
         panic!("unexpected approval")
     }
     #[cfg(windows)]
@@ -61,7 +61,10 @@ fn enable(ext: &Extensions, name: &str) -> Value {
         .find(|p| p["name"] == name)
         .unwrap_or_else(|| panic!("cannot find {name} {snapshot}"));
     let stamp = plugin["stamp"].clone();
-    let change = json!({"name":name,"stamp":stamp,"enabled":true});
+    let mut change = json!({"name":name,"stamp":stamp,"enabled":true});
+    if let Some(roles) = plugin["runtimeService"]["channels"].as_object() {
+        change["allowServices"] = json!(roles.keys().collect::<Vec<_>>());
+    }
     ext.reload(Some(serde_json::from_value(change).unwrap()))
         .unwrap();
     stamp

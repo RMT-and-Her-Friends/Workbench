@@ -264,7 +264,7 @@ fn project_interruption(when: Interrupt) {
                 super::activation::reactivate(&self.ext, "builder", &self.stamp);
             }
         }
-        fn review(&self, _: &str, _: &Value) {
+        fn review(&self, _: &crate::plugins::service::Provider, _: &Value) {
             panic!("unexpected review")
         }
         #[cfg(windows)]

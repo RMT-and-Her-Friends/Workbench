@@ -34,6 +34,8 @@ impl Gateway {
             .serving(caller, req.params["service"].as_str().ok_or("缺少服务名")?)
             .ok_or("找不到可用服务，请重新发现。")?;
         req.params["providerStamp"] = json!(provider.activation.stamp);
+        req.params["providerActivation"] = json!(provider.activation.id());
+        req.params["providerName"] = json!(provider.activation.name);
         req.params["admittedAt"] = json!(admitted);
         let mut admission = Admission::capture(&catalog, &provider, req)?;
         if crate::plugins::service::delegation::enabled(&provider.contract) {

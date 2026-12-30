@@ -91,6 +91,10 @@ function delegation(contract,method){
 }
 
 function contractChanges(before,after,record){
+  if((before.lifecycle?.publisher||after.lifecycle?.publisher)&&
+    (before.lifecycle?.publisher!==after.lifecycle?.publisher||
+      before.lifecycle?.contractId!==after.lifecycle?.contractId))
+    record('major','服务契约的发布者或标识变化，原绑定无法继续使用','service')
   for(const key of ['api','provides','methods','events']){
     const old=before[key]??{},now=after[key]??{}
     const wire=key==='methods'||key==='events'
@@ -155,7 +159,7 @@ function contractChanges(before,after,record){
   }
 }
 
-export function difference(before,after){
+function compareSurface(before,after){
   const reasons=[],reviews=[],breaks=new Set()
   let level='patch'
   function record(severity,reason,family){
@@ -177,10 +181,45 @@ export function difference(before,after){
   for(const key of new Set([...names(before.permissions),...names(after.permissions)]))
     review('授权范围 '+key+'，核对是否扩大权限',before.permissions?.[key],after.permissions?.[key])
   for(const [key,label] of Object.entries({distributionTarget:'分发目标',requiresServices:'必需服务',
-    requiredOperations:'必需方法',initializesServices:'初始化约定',uses:'可选依赖',calls:'调用的命令',
+    requiredOperations:'必需方法',serviceContracts:'消费方契约选择',initializesServices:'初始化约定',uses:'可选依赖',calls:'调用的命令',
     listens:'事件订阅',lifecycle:'服务启动或恢复策略'}))review(label,before[key],after[key])
-  if(!reasons.length)reasons.push(reviews.length?'待核对变更影响':'已覆盖的公开声明保持兼容')
   return {level,reasons,reviews,breaks:[...breaks]}
+}
+
+// Compare package declarations once. For transitions to and from a shared
+// process compare the same service, even if the old snapshot predates channels.
+const servicePermissions=['service','environment','inputs','authorization','toolSets','shortcuts']
+function packageSurface(doc){
+  return {...without(doc,['methods','events','lifecycle']),
+    permissions:without(doc.permissions??{},servicePermissions)}
+}
+function serviceSurfaces(doc){
+  if(doc.channels)return doc.channels
+  const namesOfServices=names(doc.runtimeProvides)
+  if(namesOfServices.length!==1)return {}
+  const {methods,events,lifecycle,permissions={}}=doc
+  return {[namesOfServices[0]]:{methods,events,lifecycle,permissions:Object.fromEntries(
+    servicePermissions.filter(k=>Object.hasOwn(permissions,k)).map(k=>[k,permissions[k]]))}}
+}
+export function difference(before,after){
+  const shared=before.channels||after.channels
+  const result=shared?compareSurface(packageSurface(before),packageSurface(after)):compareSurface(before,after)
+  if(shared){
+    const previous=serviceSurfaces(before),current=serviceSurfaces(after)
+    if(!before.channels||!after.channels)result.reviews.push('进程共享方式变化，核对逐项授权和恢复范围')
+    for(const id of names(current)){
+      if(!Object.hasOwn(previous,id)){
+        result.reviews.push(id+' · 新服务需要单独确认权限')
+        continue
+      }
+      const change=compareSurface(previous[id],current[id])
+      result.level=highest(result.level,change.level)
+      for(const field of ['reasons','reviews'])result[field].push(...change[field].map(text=>id+' · '+text))
+      if(change.breaks.includes('service'))result.breaks.push('service:'+id)
+    }
+  }
+  if(!result.reasons.length)result.reasons.push(result.reviews.length?'待核对变更影响':'已覆盖的公开声明保持兼容')
+  return result
 }
 
 // Only proven breaks against a delivered baseline are enforced. A major
@@ -196,7 +235,7 @@ export function contractErrors(rows,compareVersions){
       const next=after[key]?.[id], version=before[key][id]
       if(next===undefined)continue
       if(next<version)errors.push(name+' 不能降低 '+key+'.'+id+' 的协议版本')
-      if(next===version&&((key==='provides'&&breaks.includes('service')&&Object.hasOwn(before.runtimeProvides??before.provides,id))||
+      if(next===version&&((key==='provides'&&(breaks.includes('service')||breaks.includes('service:'+id))&&Object.hasOwn(before.runtimeProvides??before.provides,id))||
         (key==='api'&&id==='workbench'&&breaks.includes('workbench'))))
         errors.push(name+' 仍以原版本提供已破坏的 '+key+'.'+id+' v'+version+'，请兼容旧契约或提升对应主版本')
     }

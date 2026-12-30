@@ -27,9 +27,10 @@ export function contractDigest(contract){
     wire.toolSets=contract.toolSets
   return createHash('sha256').update(canonical(wire)).digest('hex')
 }
-function registration(handlers,hooks){
+function registration(handlers,hooks,channel){
   const manifest=JSON.parse(readFileSync('plugin.json','utf8').replace(/^\uFEFF/,''))
-  const {contract}=manifest.extensions['local.rmt.workbench'].runtimeService
+  const spec=manifest.extensions['local.rmt.workbench'].runtimeService
+  const {contract}=channel===undefined?spec:spec.channels[channel]
   return {api:1,contractId:contract.contractId,digest:contractDigest(contract),
     methods:[...handlers.keys()].sort(),hooks:[...hooks.keys()].sort()}
 }
@@ -303,10 +304,11 @@ function broker(send){
       held:key=>shortcut('held',key),drain:()=>shortcut('drain'),arm:()=>shortcut('arm'),release:()=>shortcut('release')}}
 }
 
-export async function serve(name,version,activate){
+// Both transports use the same task provider, broker, cancellation and
+// method table. Nothing on this endpoint can consume another one's replies.
+function endpoint(name,version,activate,write,channel){
   const running=new Map(),handlers=new Map(),hooks=new Map()
   const cleanups=[]
-  const input=createInterface({input:process.stdin,crlfDelay:Infinity})
   const lifetime=new AbortController()
   let started=false,reservation,frozen=false
   const failures=new WeakMap()
@@ -318,7 +320,7 @@ export async function serve(name,version,activate){
   }
   function send(value){
     if(!started)throw Error('请在服务就绪后调用平台')
-    if(!lifetime.signal.aborted)process.stdout.write(JSON.stringify(value)+'\n')
+    if(!lifetime.signal.aborted)write(value)
   }
   const platform=broker(send)
   let tasks
@@ -354,11 +356,15 @@ export async function serve(name,version,activate){
       },
       tasks:tasks.api,tools:platform.tools,shortcuts:platform.shortcuts
     })
+    if(lifetime.signal.aborted){
+      if(typeof dispose==='function')await dispose()
+      return
+    }
     if(typeof dispose==='function')cleanups.push(dispose)
     const ready={op:'ready',api:1,service:name}
     if(hello.ping===true)ready.ping=true
     frozen=hello.registration===1
-    if(frozen)Object.assign(ready,{version,registration:registration(handlers,hooks)})
+    if(frozen)Object.assign(ready,{version,registration:registration(handlers,hooks,channel)})
     started=true
     send(ready)
   }
@@ -408,25 +414,22 @@ export async function serve(name,version,activate){
       if(!signal.aborted)send({id,error:{code:failures.get(error)??'service',detail:error?.message??String(error)}})
     }finally{running.delete(id)}
   }
-  try{
-    for await(const line of input){
-      const msg=JSON.parse(line)
-      if(!started){await init(msg);continue}
-      if(msg.shutdown===true)break
-      if(msg.cancel!=null){release(msg.cancel);running.get(msg.cancel)?.abort();continue}
-      if(msg.rpc!=null){void platform.receive(msg);continue}
-      if(msg.taskAdmission!=null){tasks.receipt(msg.taskAdmission);continue}
-      if(msg.control!=null){void tasks.control(msg.run,msg.control);continue}
-      if(msg.emergency===true){
-        Promise.resolve().then(()=>hooks.get('emergency')?.()).catch(()=>console.error('急停处理失败'))
-        continue
-      }
-      if(!Number.isSafeInteger(msg.id)||running.has(msg.id)||reservation?.id===msg.id||typeof msg.method!=='string')throw Error('无效服务请求')
-      if(msg.method==='runtime.ping'){send({id:msg.id,value:true});continue}
-      void dispatch(msg)
+  function receive(msg){
+    if(!started||lifetime.signal.aborted)throw Error('服务尚未就绪或已关闭')
+    if(msg.cancel!=null){release(msg.cancel);running.get(msg.cancel)?.abort();return}
+    if(msg.rpc!=null){void platform.receive(msg);return}
+    if(msg.taskAdmission!=null){tasks.receipt(msg.taskAdmission);return}
+    if(msg.control!=null){void tasks.control(msg.run,msg.control);return}
+    if(msg.emergency===true){
+      Promise.resolve().then(()=>hooks.get('emergency')?.()).catch(()=>console.error('急停处理失败'))
+      return
     }
-  }finally{
-    input.close()
+    if(!Number.isSafeInteger(msg.id)||running.has(msg.id)||reservation?.id===msg.id||typeof msg.method!=='string')throw Error('无效服务请求')
+    if(msg.method==='runtime.ping'){send({id:msg.id,value:true});return}
+    void dispatch(msg)
+  }
+  async function close(){
+    if(lifetime.signal.aborted)return
     lifetime.abort()
     if(reservation)release(reservation.id)
     for(const controller of running.values())controller.abort()
@@ -434,5 +437,74 @@ export async function serve(name,version,activate){
     for(const cleanup of cleanups.reverse()){
       try{await cleanup()}catch{process.exitCode=1}
     }
+  }
+  return {init,receive,close}
+}
+
+const write=message=>process.stdout.write(JSON.stringify(message)+'\n')
+
+export async function serve(name,version,activate){
+  const input=createInterface({input:process.stdin,crlfDelay:Infinity})
+  const service=endpoint(name,version,activate,write)
+  try{
+    let ready=false
+    for await(const line of input){
+      const msg=JSON.parse(line)
+      if(!ready){await service.init(msg);ready=true;continue}
+      if(msg.shutdown===true)break
+      service.receive(msg)
+    }
+  }finally{
+    input.close()
+    await service.close()
+  }
+}
+
+export async function serveChannels(implementations){
+  const input=createInterface({input:process.stdin,crlfDelay:Infinity})
+  const live=new Map(),closing=new Set()
+  function stop(channel){
+    const service=live.get(channel)
+    if(!service)return
+    live.delete(channel)
+    const finished=service.close().finally(()=>closing.delete(finished))
+    closing.add(finished)
+  }
+  function open(hello){
+    if(hello.api!==1||!hello.channels||typeof hello.channels!=='object'||Array.isArray(hello.channels))
+      throw Error('缺少共享进程的能力声明')
+    for(const [channel,request] of Object.entries(hello.channels)){
+      if(!identifier(channel)||request?.service!==channel||request.registration!==1)
+        throw Error('无效的服务通道')
+      const {version,activate}=Object.hasOwn(implementations,channel)?implementations[channel]??{}:{}
+      const send=frame=>write({channel,frame})
+      const service=endpoint(channel,version,activate,send,channel)
+      live.set(channel,service)
+      // A slow or incompatible implementation must not hold the other
+      // registrations or expose the contents of its initialization error.
+      void service.init(request).catch(()=>{
+        if(live.has(channel)){
+          send({api:1,op:'rejected',service:channel})
+          stop(channel)
+        }
+      })
+    }
+  }
+  try{
+    let ready=false
+    for await(const line of input){
+      const msg=JSON.parse(line)
+      if(!ready){open(msg);ready=true;continue}
+      if(msg.shutdown===true)break
+      const {channel,frame}=msg
+      if(frame?.shutdown===true){stop(channel);continue}
+      const service=live.get(channel)
+      if(!service)continue
+      service.receive(frame)
+    }
+  }finally{
+    input.close()
+    for(const name of live.keys())stop(name)
+    await Promise.all(closing)
   }
 }

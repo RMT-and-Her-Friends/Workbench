@@ -1,7 +1,7 @@
 import {publishCatalog,changePlugin} from '../../sdk/platform/plugin-runtime.js'
 import {h} from '../../sdk/platform/dom.js'
 import {request} from '../../sdk/platform/protocol.js'
-import {describe,recoveryPlan} from './views/service-health.js'
+import {describe,recoveryPlan,processImpact} from './views/service-health.js'
 import {find,role,detail} from './ui-controls.js'
 
 const bytes=n=>n>=1048576?(n/1048576).toFixed(1)+' MiB':Math.ceil(n/1024)+' KiB'
@@ -57,10 +57,13 @@ export async function openPluginUpdates(name){
 // interrupt work must go through the same review as a package update.
 export async function reviewDisable(name){
   const impact=await pluginReview(name)
-  if(impact&&!impact.items.length&&!impact.running.length)return false
+  if(unaffected(impact))return false
   openUpdates(name,true)
   return true
 }
+
+const serviceBusy=impact=>impact.services.some(s=>s.calls||s.tasks.length)
+const unaffected=impact=>impact&&!impact.items.length&&!impact.running.length&&impact.services.length<2&&!serviceBusy(impact)
 
 function impactView(impact){
   const section=h('section','update-impact')
@@ -69,9 +72,15 @@ function impactView(impact){
     section.append(paragraph('当前无法核对工作区或工具列表，影响范围未知。',true))
     return section
   }
-  const {running,items,summaries}=impact
-  const summary=['影响范围',...summaries,`${running.length} 个进行中任务`]
+  const {running,items,summaries,services}=impact
+  const jobs=services.reduce((count,s)=>count+s.tasks.length,0)
+  const summary=['影响范围',...summaries,running.length&&jobs?
+    '工作区报告 '+running.length+' 项 · 服务登记 '+jobs+' 项（可能重叠）':`${jobs||running.length} 个进行中任务`]
   section.append(h('strong','',summary.join(' · ')))
+  for(const {id,version,tasks,calls} of services){
+    section.append(h('div','update-owner',id+' v'+version+' · '+tasks.length+' 个运行 · '+calls+' 个请求'))
+    for(const task of tasks)section.append(h('div','update-warning',h('bdi','',task.name),' · 任务 ',h('bdi','',task.id)))
+  }
   for(const name of running)section.append(h('div','update-warning',name))
   for(const item of items){
     const row=h('div','update-owner',h('bdi','',item.name))
@@ -244,9 +253,13 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
   }
   async function enableInstalled(data){
     const {name,stamp}=data.result
-    if(!stamp||!data.catalog?.plugins.some(p=>p.name===name&&p.stamp===stamp))
+    const installed=data.catalog?.plugins.find(p=>p.name===name&&p.stamp===stamp)
+    if(!stamp||!installed)
       throw new Error('文件已安装，插件来源变化，未启用。请重新检查。')
+    // Installing a shared runtime cannot authorize its entire capability table.
+    if(installed.runtimeService?.channels)return false
     await toggle(name,stamp,true)
+    return true
   }
   async function reviewOnline(items){
     const entries=await Promise.all(items.map(async item=>({item,p:catalog.plugins.find(p=>p.name===item.name),impact:await review(item.name)})))
@@ -259,7 +272,7 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
     }
     const trust=trustOption(lines)
     confirm(entries.some(e=>e.p)?'确认更新':'确认安装',lines,async()=>{
-      const done=[],failed=[]
+      const done=[],failed=[],pending=[]
       for(const {item,p,impact} of entries){
         try{
           const {id,info}=await transfer(item)
@@ -267,7 +280,7 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
           if((info.installedStamp||null)!==(p?.stamp||null))throw new Error('安装状态已改变，请刷新')
           if(p){
             const current=await review(p.name)
-            if(!current||current.running.length||JSON.stringify(current)!==JSON.stringify(impact))throw new Error('关联任务或工作区引用有变化，请结束任务并重新核对')
+            if(!current||current.running.length||serviceBusy(current)||JSON.stringify(current)!==JSON.stringify(impact))throw new Error('关联任务或工作区引用有变化，请结束任务并重新核对')
             if(info.enabled){
               await toggle(p.name,info.installedStamp,false)
               const check=await request('updates.preview',{ticket})
@@ -278,8 +291,8 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
           ticket=null
           if(data.catalog)publishCatalog(data.catalog)
           if(data.warning)throw new Error(data.warning)
-          if(trust.checked)await enableInstalled(data)
-          done.push(item.name)
+          if(trust.checked&&!await enableInstalled(data))pending.push(item.name)
+          else done.push(item.name)
           item.available=false
         }catch(e){
           cancel()
@@ -289,9 +302,11 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       section='installed'
       query=''
       await load()
-      if(done.length)locate(done[0])
+      if(pending.length||done.length)locate(pending[0]??done[0])
       if(failed.length)delete feed.plugins
-      message([done.length?'已安装 '+done.join('、')+(trust.checked?'，已启用。':'，尚未启用。'):'',...failed].filter(Boolean).join('\n'),!!failed.length)
+      if(pending.length===1&&!failed.length)await confirmPlugin(catalog.plugins.find(p=>p.name===pending[0]),'enable')
+      message([done.length?'已安装 '+done.join('、')+(trust.checked?'，已启用。':'，尚未启用。'):'',
+        pending.length?'已安装 '+pending.join('、')+'，请逐项选择要启用的服务能力。':'',...failed].filter(Boolean).join('\n'),!!failed.length)
     })
   }
   function removePlugin(p){
@@ -401,10 +416,11 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       if(plan.retry)return connect(plan.retry)
       reservation=await plan.prepare()
       const current=reservation
-      const impact=await review(service.plugin).catch(()=>null)
+      const impact=await review(service.plugin,{includeServices:false}).catch(()=>null)
       body.replaceChildren(h('strong','','恢复服务 · '+target),
         paragraph('安装修订 '+service.stamp.slice(0,12)+' · 实例 '+service.health.instance.slice(0,12)),
         ...describe(current.service),
+        processImpact(current),
         paragraph(current.force?'服务持续无响应。确认后将关闭原进程组，正在执行的任务可能中断。':
           '服务已通过空闲检查，确认后会关闭原实例并重新连接。',current.force),
         paragraph('请先保留未保存的编辑。重新连接不会重发写入、运行或生成请求。'),
@@ -413,6 +429,7 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       dialog.scrollTop=0
     }))
     button.ariaLabel=plan.label+' '+target
+    button.dataset.service=service.name
     return button
   }
   function render(){
@@ -597,14 +614,29 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       message('已保存，请完全退出后重新启动工作台。')
     })
   }
-  async function toggle(name,stamp,enabled){
-    publishCatalog(await changePlugin({name,stamp,enabled}))
+  async function toggle(name,stamp,enabled,allowServices){
+    publishCatalog(await changePlugin({name,stamp,enabled,allowServices}))
     await pluginsRuntime.ready()
+  }
+  function serviceChoices(runtime){
+    const fields=[]
+    const view=h('section','update-impact',h('strong','','选择要启用的服务能力'),
+      paragraph('只向勾选的能力开放平台入口。已选能力共享进程和内存，重启会同时中断它们。更改选择前请先停用插件。'))
+    for(const [name,{contract}] of Object.entries(runtime.channels)){
+      const box=field('input','allow-service',name)
+      box.type='checkbox'
+      box.value=name
+      fields.push(box)
+      const label=name+' v'+runtime.provides[name]+' · '+contract.publisher+' / '+contract.contractId
+      view.append(h('label','update-trust',box,h('bdi','',label)))
+    }
+    return {view,selection:()=>fields.filter(box=>box.checked).map(box=>box.value)}
   }
   async function confirmPlugin(p,operation){
     const enable=operation==='enable',rollback=operation==='rollback'
+    const choices=enable&&p.runtimeService?.channels?serviceChoices(p.runtimeService):null
     const impact=await review(p.name)
-    if(!rollback&&((enable&&p.bundled)||(!enable&&impact&&!impact.items.length&&!impact.running.length))){
+    if(!rollback&&((enable&&p.bundled&&!choices)||(!enable&&unaffected(impact)))){
       return run(async()=>{
         await toggle(p.name,p.stamp,enable)
         await load()
@@ -615,11 +647,14 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
     const label=rollback?'确认回退':enable?p.bundled?'启用':'信任并启用':'停用'
     confirm(label,[h('bdi','',p.name+' · '+p.version),paragraph(p.path),
       ...(enable&&p.runtime?[runtimeLine(p)]:[]),
+      ...(choices?[choices.view]:[]),
       paragraph(rollback?'将插件文件切换到 '+p.previousVersion+'，保留当前数据。回退后需重新启用。':
         enable?'启用后将信任整个目录。插件可随工作台启动，以当前用户权限运行本地程序。界面插件可使用清单声明的服务、任务和工具权限。请先核对来源和目录内容。':
           '停用会中断该插件的服务。依赖它的任务和触发器可能停止，请确认相关任务已结束。',true)],async()=>{
       if(rollback)return apply('rollbackPlugin',{name:p.name,stamp:p.stamp})
-      await toggle(p.name,p.stamp,enable)
+      const selected=choices?.selection()
+      if(choices&&!selected.length)return message('请至少选择一项服务能力。',true)
+      await toggle(p.name,p.stamp,enable,selected)
       await load()
       message(p.name+(enable?' 已启用，服务状态见插件列表。':' 已停用。'))
       if(enable)reportPlugin(p.name)
@@ -629,11 +664,12 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
   async function apply(method,params,trust=false){
     const data=await request('updates.'+method,params)
     if(data.catalog)publishCatalog(data.catalog)
-    if(trust&&!data.warning)await enableInstalled(data)
+    const pending=trust&&!data.warning&&!await enableInstalled(data)
     delete feed[scope()]
     ticket=null
     await load()
     if(data.warning)return message(data.warning,true)
+    if(pending)return confirmPlugin(catalog.plugins.find(p=>p.name===data.result.name),'enable')
     if(kind==='plugin')locate(data.result.name)
     message(kind==='frontend'?'界面包已安装。请从托盘退出后重新启动工作台。':
       data.result.name+' '+data.result.version+(trust?' 已安装并启用。':' 已就绪，尚未启用。'))

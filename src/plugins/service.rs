@@ -1,6 +1,8 @@
 //! Service contracts are independent of provider identity and packaging.
 mod access;
 mod approval;
+mod channels;
+pub(crate) use channels::{Declaration, Grant as ChannelGrant};
 pub(crate) mod delegation;
 pub(crate) mod selection;
 use super::*;
@@ -30,6 +32,7 @@ pub struct Provider {
     pub id: String,
     pub(crate) activation: Activation,
     pub version: u64,
+    pub(crate) multiplexed: bool,
     pub path: PathBuf,
     pub(crate) executable: Option<String>,
     pub(crate) permissions: HashSet<String>,
@@ -87,6 +90,25 @@ pub(crate) fn inputs(spec: &Value) -> Result<Vec<String>, String> {
 // Capability grants belong to the approved package revision. An executable
 // and a script have the same wire format and the same set of possible grants.
 impl Provider {
+    pub(crate) fn tool_source(
+        &self,
+        domain: crate::tool_grants::Domain,
+    ) -> crate::tool_grants::Source {
+        crate::tool_grants::Source::scoped(
+            domain,
+            &self.activation.name,
+            &self.activation.stamp,
+            self.multiplexed.then_some(self.id.as_str()),
+        )
+    }
+    pub(crate) fn tool_endpoint(&self) -> crate::tool_grants::Endpoint {
+        crate::tool_grants::Endpoint {
+            service: self.id.clone(),
+            version: self.version,
+            publisher: self.contract["publisher"].as_str().map(str::to_owned),
+            contract_id: self.contract["contractId"].as_str().map(str::to_owned),
+        }
+    }
     pub(crate) fn slot(&self) -> Slot {
         Slot {
             package: self.activation.name.clone(),
@@ -100,13 +122,28 @@ impl Provider {
         self.activation == other.activation && self.id == other.id && self.version == other.version
     }
 
+    #[cfg(test)]
     pub(crate) fn from_spec(
         activation: Activation,
         path: &Path,
         node: Option<PathBuf>,
         spec: &Value,
     ) -> Option<Self> {
-        let (id, version) = spec["provides"].as_object()?.iter().next()?;
+        let mut items = Declaration::all(spec);
+        let entry = items.next()?;
+        if items.next().is_some() {
+            return None;
+        }
+        Self::from_declaration(activation, path, node, entry)
+    }
+
+    pub(crate) fn from_declaration(
+        activation: Activation,
+        path: &Path,
+        node: Option<PathBuf>,
+        entry: Declaration<'_>,
+    ) -> Option<Self> {
+        let spec = entry.policy;
         let permissions = spec["permissions"]
             .as_array()
             .into_iter()
@@ -114,11 +151,12 @@ impl Provider {
             .filter_map(|v| v.as_str().map(str::to_owned))
             .collect();
         Some(Self {
-            id: id.clone(),
+            id: entry.id.to_owned(),
             activation,
-            version: version.as_u64()?,
+            version: entry.version,
+            multiplexed: entry.runtime.get("channels").is_some(),
             path: path.to_owned(),
-            executable: spec["executable"].as_str().map(str::to_owned),
+            executable: entry.runtime["executable"].as_str().map(str::to_owned),
             permissions,
             inputs: inputs(spec).ok()?,
             task_source: spec["taskSource"].as_str().map(str::to_owned),
@@ -214,12 +252,8 @@ pub(super) fn validate(spec: &Value) -> Result<&str, String> {
 // Discovery must still identify an installed package whose former grants
 // are unsupported. It may be inspected, uninstalled or upgraded, never run.
 pub(super) fn entry(spec: &Value) -> Result<&str, String> {
-    let provides = spec["provides"].as_object().ok_or(BAD)?;
+    channels::validate_table(spec)?;
     if spec["api"] != rmt_workbench::platform::RUNTIME_API
-        || provides.len() != 1
-        // runtime.* carries lifecycle probes on every provider connection.
-        || provides.contains_key("runtime")
-        || !provides.iter().all(|(id,v)| valid_tool_id(id) && v.as_u64().is_some_and(|n| n > 0))
         || spec.get("background").is_some_and(|v| !v.is_boolean())
         || spec.get("taskSource").is_some_and(|v| !identifier(v))
     {
@@ -236,6 +270,14 @@ pub(super) fn entry(spec: &Value) -> Result<&str, String> {
 }
 
 pub(super) fn policy(spec: &Value) -> Result<(), String> {
+    if spec.get("channels").is_some() {
+        channels::validate_policy(spec)
+    } else {
+        capability_policy(spec)
+    }
+}
+
+fn capability_policy(spec: &Value) -> Result<(), String> {
     inputs(spec)?;
     delegation::provider(spec)?;
     if let Some(contract) = spec.get("contract") {
@@ -275,7 +317,9 @@ fn legacy_claims(spec: &Value) -> impl Iterator<Item = (&'static str, &str)> {
                 .as_str()
                 .map(|source| ("任务来源", source)),
         )
-        .filter(move |_| spec["contract"].get("publisher").is_none())
+        .filter(move |_| {
+            spec.get("channels").is_none() && spec["contract"].get("publisher").is_none()
+        })
 }
 
 pub(super) fn has_other_provider(

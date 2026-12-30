@@ -1,22 +1,69 @@
-//! An explicit, cancellable reservation on one exact service connection.
+//! A cancellable reservation on all connections sharing an exact process.
 //! Losing the page drops its reservation. Once confirmed, the supervisor
 //! owns shutdown and the next connection cannot inherit in-flight calls.
 use super::*;
-use worker::IdleProbe;
+use worker::{IdleProbe, Impact};
 
 const STALE: &str = "服务连接或恢复请求已变化，请刷新服务状态。";
 const BUSY: &str = "服务仍在处理任务，请先正常结束相关操作。";
 const EXPIRED: &str = "恢复确认已过期，请重新检查服务。";
 
+// The replaceable page only carries a ticket. A weak reference lets the
+// native prompt read the host's exact review without prolonging a reservation.
+#[derive(Clone, Default)]
+pub(crate) struct Reviews(Arc<Mutex<HashMap<String, std::sync::Weak<Reviewed>>>>);
+
+struct Reviewed {
+    epoch: String,
+    service: String,
+    activation: Activation,
+    instance: String,
+    until: Instant,
+    impact: Impact,
+}
+
+impl Reviews {
+    fn publish(&self, ticket: &str, review: &Arc<Reviewed>) {
+        let mut current = self.0.lock().unwrap();
+        current.retain(|_, entry| entry.strong_count() != 0);
+        current.insert(ticket.into(), Arc::downgrade(review));
+    }
+
+    pub(crate) fn lookup(&self, req: &Request) -> Option<Value> {
+        let p = &req.params;
+        let r = self
+            .0
+            .lock()
+            .unwrap()
+            .get(p["ticket"].as_str()?)?
+            .upgrade()?;
+        if req.method != "services.recover"
+            || p["action"] != "confirm"
+            || p.get("caller").is_some()
+            || r.epoch != req.epoch
+            || p["service"] != r.service
+            || p["stamp"] != r.activation.stamp
+            || p["instance"] != r.instance
+            || Instant::now() >= r.until
+        {
+            return None;
+        }
+        Some(
+            json!({"plugin":r.activation.name,"stamp":r.activation.stamp,"instance":r.instance,
+            "service":r.service,"force":r.impact.forced(),"affected":r.impact.describe()}),
+        )
+    }
+}
+
 enum Step {
     Checking {
         request: Request,
-        probe: IdleProbe,
+        probes: Vec<IdleProbe>,
         until: Instant,
     },
     Ready {
-        reservation: Option<IdleProbe>,
-        until: Instant,
+        _reservations: Vec<IdleProbe>,
+        review: Arc<Reviewed>,
     },
     Draining,
     Connecting {
@@ -27,6 +74,7 @@ enum Step {
 pub(super) struct Case {
     pub activation: Activation,
     instance: String,
+    members: Vec<Slot>,
     epoch: String,
     ticket: String,
     step: Step,
@@ -47,13 +95,14 @@ impl Case {
     // Keep checking a stalled connection during review. If it revives, the
     // previous request to force a stop is invalid, even with a valid ticket.
     pub fn needs_heartbeat(&self) -> bool {
-        matches!(
-            self.step,
-            Step::Ready {
-                reservation: None,
-                ..
-            } | Step::Manual
-        )
+        match &self.step {
+            Step::Ready { review, .. } => review.impact.forced(),
+            Step::Manual => true,
+            _ => false,
+        }
+    }
+    pub fn covers(&self, slot: &Slot) -> bool {
+        self.members.contains(slot)
     }
     pub fn probing(&self) -> bool {
         matches!(self.step, Step::Checking { .. })
@@ -94,7 +143,7 @@ impl Hub {
             "prepare" => {
                 let worker = self
                     .workers
-                    .get_mut(id)
+                    .get(id)
                     .filter(|w| {
                         w.online()
                             && p["instance"] == w.instance()
@@ -108,22 +157,40 @@ impl Hub {
                         .is_some_and(|check| check.blocks(&provider.activation.name))
                     || self
                         .recoveries
-                        .get(id)
-                        .is_some_and(|case| !matches!(case.step, Step::Manual))
+                        .values()
+                        .any(|case| case.covers(id) && !matches!(case.step, Step::Manual))
                 {
                     return Err("服务已有变更或恢复请求。".into());
                 }
-                let probe = worker.prepare()?;
+                let instance = worker.instance().to_owned();
+                let members = worker.members();
+                let mut probes = vec![];
+                for key in &members {
+                    let member = self.workers.get_mut(key).ok_or(STALE)?;
+                    if member.rejected() {
+                        continue;
+                    }
+                    if !member.online() {
+                        return Err(STALE.into());
+                    }
+                    match member.prepare() {
+                        Ok(probe) => probes.push(probe),
+                        Err(_) if member.frozen() => (),
+                        Err(detail) => return Err(detail),
+                    }
+                }
+                self.recoveries.retain(|_, case| !case.covers(id));
                 self.recoveries.insert(
                     id.clone(),
                     Case {
                         activation: provider.activation,
-                        instance: worker.instance().into(),
+                        instance,
+                        members,
                         epoch: request.epoch.clone(),
                         ticket: rmt_workbench::token().map_err(|_| STALE)?,
                         step: Step::Checking {
                             request: request.clone(),
-                            probe,
+                            probes,
                             until: Instant::now() + Duration::from_millis(1300),
                         },
                     },
@@ -136,42 +203,41 @@ impl Hub {
                     .get_mut(id)
                     .filter(|case| case.activation == provider.activation && case.bound(request))
                     .ok_or(STALE)?;
-                let Step::Ready { reservation, until } = &case.step else {
+                let Step::Ready { review, .. } = &case.step else {
                     return Err(STALE.into());
                 };
                 if action == "cancel" {
                     self.recoveries.remove(id);
                     return Ok(Some(json!({"state":"cancelled"})));
                 }
-                let force = reservation.is_none();
-                let worker = self
-                    .workers
-                    .get(id)
-                    .filter(|w| {
+                // Keep all reservations until dispatch has been fenced.
+                let stopped = Instant::now() < review.until
+                    && self.workers.get(id).is_some_and(|w| {
                         w.online()
                             && w.instance() == case.instance
                             && w.provider().activation == case.activation
-                    })
-                    .ok_or(STALE)?;
-                if Instant::now() >= *until || force && !worker.frozen() || !force && !worker.idle()
-                {
+                            && w.stop_reviewed(&review.impact)
+                    });
+                if !stopped {
                     self.recoveries.remove(id);
                     return Err(EXPIRED.into());
                 }
-                // Drop the reservation *after* closing dispatch, so no trigger
-                // can run between the user's decision and process teardown.
-                worker.stop();
                 case.step = Step::Draining;
             }
             "retry" => {
                 let case = self
                     .recoveries
-                    .get_mut(id)
-                    .filter(|case| {
-                        matches!(case.step, Step::Manual) && case.activation == provider.activation
+                    .values_mut()
+                    .find(|case| {
+                        case.covers(id)
+                            && matches!(case.step, Step::Manual)
+                            && case.activation == provider.activation
                     })
                     .ok_or(STALE)?;
-                if self.workers.contains_key(id)
+                if case
+                    .members
+                    .iter()
+                    .any(|key| self.workers.contains_key(key))
                     || !self
                         .monitors
                         .get(id)
@@ -230,7 +296,7 @@ impl Hub {
             match &mut case.step {
                 Step::Checking {
                     request,
-                    probe,
+                    probes,
                     until,
                 } => {
                     let Some(worker) = worker.filter(|w| {
@@ -239,25 +305,48 @@ impl Hub {
                         self.output.reject(request, STALE.into());
                         continue;
                     };
-                    let idle = probe.poll().or_else(|| (now >= *until).then_some(false));
-                    if let Some(idle) = idle {
-                        if !(if idle { worker.idle() } else { worker.frozen() }) {
+                    let mut idle = true;
+                    let mut waiting = false;
+                    for probe in probes.iter_mut() {
+                        match probe.poll() {
+                            Some(true) => (),
+                            Some(false) => idle = false,
+                            None => {
+                                waiting = true;
+                                idle = false;
+                            }
+                        }
+                    }
+                    if !waiting || now >= *until {
+                        let Some(impact) = worker.impact() else {
+                            self.output.reject(request, STALE.into());
+                            continue;
+                        };
+                        if !impact.forced() && (!idle || !impact.idle()) {
                             self.output.reject(request, BUSY.into());
                             continue;
                         }
-                        self.output.packet(json!({"epoch":request.epoch,"id":request.id,
-                            "value":{"ticket":case.ticket,"force":!idle,"health":worker.diagnostics()}}));
-                        let Step::Checking { probe, .. } = case.step else {
-                            unreachable!()
-                        };
-                        case.step = Step::Ready {
-                            reservation: idle.then_some(probe),
+                        let review = Arc::new(Reviewed {
+                            epoch: case.epoch.clone(),
+                            service: id.service.clone(),
+                            activation: case.activation.clone(),
+                            instance: case.instance.clone(),
                             until: now + Duration::from_secs(90),
+                            impact,
+                        });
+                        self.recovery_reviews.publish(&case.ticket, &review);
+                        self.output
+                            .packet(json!({"epoch":request.epoch,"id":request.id,
+                            "value":{"ticket":case.ticket,"force":review.impact.forced(),
+                            "health":worker.diagnostics(false),"affected":review.impact.describe()}}));
+                        case.step = Step::Ready {
+                            _reservations: std::mem::take(probes),
+                            review,
                         };
                     }
                 }
-                Step::Ready { until, .. } => {
-                    if now >= *until
+                Step::Ready { review, .. } => {
+                    if now >= review.until
                         || case.epoch != epoch
                         || !worker.is_some_and(|w| w.online() && w.instance() == case.instance)
                     {
@@ -265,7 +354,11 @@ impl Hub {
                     }
                 }
                 Step::Draining => {
-                    if worker.is_none() {
+                    if case
+                        .members
+                        .iter()
+                        .all(|key| !self.workers.contains_key(key))
+                    {
                         case.step = if self.reconnect(provider).is_ok() {
                             Step::Connecting {
                                 until: now + Duration::from_secs(36),
@@ -277,11 +370,30 @@ impl Hub {
                 }
                 Step::Connecting { until } => {
                     let background = self.background.get(&id);
-                    if worker.is_some_and(Worker::online)
-                        && background.is_none_or(Background::accepts_calls)
-                    {
-                        self.output.packet(json!({"epoch":epoch,"event":"services.recovered","data":{"service":id.service,"stamp":case.activation.stamp}}));
-                        continue;
+                    let settled = case.members.iter().all(|key| {
+                        self.workers
+                            .get(key)
+                            .is_some_and(|w| w.online() || w.rejected())
+                    });
+                    if settled && background.is_none_or(Background::accepts_calls) {
+                        let available: Vec<_> = case
+                            .members
+                            .iter()
+                            .filter(|key| self.workers.get(*key).is_some_and(Worker::online))
+                            .map(|key| key.service.as_str())
+                            .collect();
+                        if let Some(first) = available.first() {
+                            // A rejected member did not recover, even when it was
+                            // the original point of entry for this request.
+                            let service = if available.contains(&id.service.as_str()) {
+                                id.service.as_str()
+                            } else {
+                                first
+                            };
+                            self.output.packet(json!({"epoch":epoch,"event":"services.recovered",
+                                "data":{"service":service,"stamp":case.activation.stamp,"available":available}}));
+                            continue;
+                        }
                     }
                     if worker.is_none()
                         || now >= *until

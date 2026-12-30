@@ -13,10 +13,10 @@ pub(super) struct LiveSource {
 }
 
 impl LiveSource {
-    pub(super) fn service(current: &Activation, domain: Domain) -> Self {
+    pub(super) fn service(current: &ServiceProvider, domain: Domain) -> Self {
         Self {
-            policy: Source::service(domain, &current.name, &current.stamp),
-            activation: Some(current.clone()),
+            policy: current.tool_source(domain),
+            activation: Some(current.activation.clone()),
         }
     }
 
@@ -43,10 +43,15 @@ impl LiveSource {
             && catalog.plugins.iter().any(|p| {
                 self.policy.matches(&p.name, &p.stamp)
                     && p.services_ready()
-                    && p.runtime.as_ref().is_some_and(|runtime| {
-                        plugins::service::delegation::enabled(&runtime["contract"])
-                            == upstream.is_some()
-                    })
+                    && p.runtime
+                        .as_ref()
+                        .and_then(|runtime| {
+                            plugins::service::Declaration::for_source(runtime, &self.policy)
+                        })
+                        .is_some_and(|entry| {
+                            plugins::service::delegation::enabled(entry.contract())
+                                == upstream.is_some()
+                        })
                     && upstream.is_none_or(|origin| {
                         provider.id() == origin.service_activation
                             && catalog

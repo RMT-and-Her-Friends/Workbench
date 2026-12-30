@@ -1,6 +1,7 @@
 // Runtime for isolated UI plugins. The host supplies platform adapters and
 // verified module bytes. No plugin names or executor types belong here.
 import {dependentWorkspaces} from './lifecycle.js'
+import {declaration} from './service-contracts.js'
 
 // A package can be disabled and enabled between two catalog notifications.
 // Older hosts expose only the installation stamp.
@@ -16,7 +17,9 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
     const selected=client?.serviceBindings?.[service]
     const matches=catalog.filter(p=>{
       if(!p.enabled||p.runtimeService?.provides?.[service]!==version)return false
-      const contract=p.runtimeService.contract
+      const entry=declaration(p.runtimeService,service)
+      if(!entry)return false
+      const {contract}=entry
       if(!reference)return !contract?.publisher
       return selected&&selected.plugin===p.name&&selected.stamp===p.stamp&&
         contract?.publisher===reference.publisher&&contract.contractId===reference.contractId

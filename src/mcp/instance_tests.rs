@@ -32,7 +32,7 @@ fn consumer(home: &Path, name: &str) {
     )
     .unwrap();
 }
-fn test_activation(registry: &Registry) -> super::Activation {
+fn test_provider(registry: &Registry) -> super::ServiceProvider {
     registry
         .active
         .lock()
@@ -40,18 +40,17 @@ fn test_activation(registry: &Registry) -> super::Activation {
         .catalog
         .legacy_runtime("sample-consumer")
         .unwrap()
-        .activation
 }
 fn test_source(registry: &Registry, set: ToolSet) -> Source {
-    let current = test_activation(registry);
-    Source::service(set.domain(), &current.name, &current.stamp)
+    let current = test_provider(registry);
+    current.tool_source(set.domain())
 }
 
 // These fixtures exercise the same host grants as production service aliases.
 impl Registry {
     pub(super) fn entries(self: &Arc<Self>) -> Vec<Entry> {
         self.service_entries(
-            &test_activation(self),
+            &test_provider(self),
             &super::ToolGrant::all(ToolSet::Interactive),
             None,
         )
@@ -59,7 +58,7 @@ impl Registry {
     }
     fn macro_entries(self: &Arc<Self>) -> Vec<Entry> {
         self.service_entries(
-            &test_activation(self),
+            &test_provider(self),
             &super::ToolGrant::all(ToolSet::Automation),
             None,
         )
@@ -67,7 +66,7 @@ impl Registry {
     }
     fn recording_entries(self: &Arc<Self>) -> Vec<Entry> {
         self.service_entries(
-            &test_activation(self),
+            &test_provider(self),
             &super::ToolGrant::all(ToolSet::Recording),
             None,
         )
@@ -75,7 +74,7 @@ impl Registry {
     }
     fn monitor_entries(self: &Arc<Self>, node: &Value, monitor: &mut super::Monitor) -> Vec<Entry> {
         self.service_entries(
-            &test_activation(self),
+            &test_provider(self),
             &super::ToolGrant::all(ToolSet::Monitor),
             Some((node, monitor)),
         )
@@ -294,18 +293,18 @@ fn startup_requires_an_available_authorized_tool_on_the_current_publication() {
     let must = requires("first");
     assert!(
         ext.tools
-            .missing_tool(revision, &must.tools, &caller.activation)
+            .missing_tool(revision, &must.tools, &caller)
             .is_none()
     );
     assert!(
         ext.tools
-            .missing_tool(revision + 1, &must.tools, &caller.activation)
+            .missing_tool(revision + 1, &must.tools, &caller)
             .unwrap()
             .contains("正在加载")
     );
     assert!(
         ext.tools
-            .missing_tool(revision, &requires("absent").tools, &caller.activation)
+            .missing_tool(revision, &requires("absent").tools, &caller)
             .unwrap()
             .contains("未发现")
     );
@@ -317,7 +316,7 @@ fn startup_requires_an_available_authorized_tool_on_the_current_publication() {
         .unwrap();
     assert!(
         ext.tools
-            .missing_tool(revision, &must.tools, &caller.activation)
+            .missing_tool(revision, &must.tools, &caller)
             .unwrap()
             .contains("权限")
     );
@@ -1553,7 +1552,7 @@ fn reactivation_cannot_restore_an_old_preview_session() {
 fn independent_callers_never_share_approvals_and_removed_callers_lose_handles() {
     let (home, ext) = fixture(json!({"instance":"shared"}));
     let caller = test_source(&ext.tools, ToolSet::Interactive);
-    let activation = test_activation(&ext.tools);
+    let original_provider = test_provider(&ext.tools);
     let old = run(&ext).remove(0);
     old.remember.as_ref().unwrap()().unwrap();
     assert_eq!(run(&ext)[0].spec["approval"], false);
@@ -1572,11 +1571,7 @@ fn independent_callers_never_share_approvals_and_removed_callers_lose_handles() 
     );
     let entries = ext
         .tools
-        .service_entries(
-            &other.activation,
-            &super::ToolGrant::all(ToolSet::Interactive),
-            None,
-        )
+        .service_entries(&other, &super::ToolGrant::all(ToolSet::Interactive), None)
         .unwrap();
     assert_eq!(entries[0].spec["approval"], true);
     assert_ne!(entries[0].spec["grantId"], old.spec["grantId"]);
@@ -1603,7 +1598,7 @@ fn independent_callers_never_share_approvals_and_removed_callers_lose_handles() 
     assert!(
         ext.tools
             .service_entries(
-                &activation,
+                &original_provider,
                 &super::ToolGrant::all(ToolSet::Interactive),
                 None
             )
@@ -1914,7 +1909,7 @@ fn write_attempt_is_not_replayed_after_a_provider_failure_and_host_restart() {
         let write = get(&run(&restored), "append");
         let query = |set| {
             restored.tools.operation_status(
-                &test_activation(&restored.tools),
+                &test_provider(&restored.tools),
                 &super::ToolGrant::all(set),
                 &id,
             )
@@ -2160,4 +2155,112 @@ fn error_hints_only_select_an_exact_manifest_label_and_keep_the_host_code() {
             ));
         }
     }
+}
+
+#[test]
+fn shared_channels_keep_tool_grants_and_write_receipts_separate_across_restart() {
+    use crate::domain::{Dispatch, OperationAttempt};
+    let (home, ext) = fixture_with_script(
+        json!({"instance":"shared"}),
+        include_str!("../../conformance/fixtures/write-operations.mjs"),
+    );
+    consumer(&home.0, "paired");
+    let file = home.0.join("plugins/paired/plugin.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let role = |id: &str| {
+        json!({"permissions":["tools.remember"],
+        "contract":{"publisher":"tests.lab","contractId":id,"requires":["sample.use"],
+            "toolSets":{"direct":"interactive"},"operations":{"save":{"write":true}}}})
+    };
+    manifest["extensions"]["local.rmt.workbench"] = json!({
+        "requires":{"runtime":{"node":">=22"},"capabilities":["services.channels.v1","services.bindings.v1"]},
+        "runtimeService":{"api":1,"script":"server.mjs","provides":{"first":1,"second":1},
+            "channels":{"first":role("first"),"second":role("second")}}
+    });
+    fs::write(&file, manifest.to_string()).unwrap();
+    let catalog = ext.reload(None).unwrap();
+    let stamp = catalog["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "paired")
+        .unwrap()["stamp"]
+        .clone();
+    let set = |ext: &Extensions, ids: Value| {
+        ext.reload(Some(
+            serde_json::from_value(json!({
+                "name":"paired","stamp":stamp,"enabled":true,"allowServices":ids
+            }))
+            .unwrap(),
+        ))
+        .unwrap()
+    };
+    set(&ext, json!(["first", "second"]));
+    let grant = super::ToolGrant::all(ToolSet::Interactive);
+    let provider = |ext: &Extensions, name: &str| {
+        ext.directory
+            .snapshot()
+            .installed_service(name, stamp.as_str().unwrap())
+            .unwrap()
+    };
+    let write = |ext: &Extensions, name: &str| {
+        ext.tools
+            .service_entries(&provider(ext, name), &grant, None)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.spec["rawName"] == "append")
+            .unwrap()
+    };
+    let a = write(&ext, "first");
+    let b = write(&ext, "second");
+    assert_eq!(a.spec["approval"], true);
+    assert_ne!(a.spec["grantId"], b.spec["grantId"]);
+    a.remember.as_ref().unwrap()().unwrap();
+    assert_eq!(write(&ext, "first").spec["approval"], false);
+    assert_eq!(write(&ext, "second").spec["approval"], true);
+    let attempt = OperationAttempt {
+        id: rmt_workbench::token().unwrap(),
+        number: 1,
+    };
+    (a.invoke)(
+        json!({"text":"one","mode":"success"})
+            .as_object()
+            .unwrap()
+            .clone(),
+        Dispatch {
+            cancelled: &AtomicBool::new(false),
+            operation: Some(&attempt),
+            before_click: None,
+            selector: None,
+        },
+    )
+    .unwrap();
+    let receipt = |ext: &Extensions, name: &str| {
+        ext.tools
+            .operation_status(&provider(ext, name), &grant, &attempt.id)
+    };
+    let saved = receipt(&ext, "first").unwrap();
+    assert!(receipt(&ext, "second").is_err());
+    drop((a, b));
+    ext.tools.shutdown();
+    drop(ext);
+    let ext = Extensions::open(&home.0, Default::default(), |_| {});
+    until(|| run(&ext).len() == 2);
+    assert_eq!(write(&ext, "first").spec["approval"], false);
+    let b = write(&ext, "second");
+    assert_eq!(b.spec["approval"], true);
+    assert_eq!(receipt(&ext, "first").unwrap(), saved);
+    assert!(receipt(&ext, "second").is_err());
+    let old = provider(&ext, "second");
+    toggle(&ext, "paired", false);
+    set(&ext, json!(["first"]));
+    assert!(b.remember.as_ref().unwrap()().is_err());
+    assert!(
+        ext.tools
+            .service_entries(&old, &grant, None)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(receipt(&ext, "first").unwrap(), saved);
+    ext.tools.shutdown();
 }

@@ -37,8 +37,17 @@ function suspend(){
     resize()
   }
 }
-async function review(name){
-  const result={running:[],items:[],summaries:[],reports:[]}
+async function review(name,{includeServices=true}={}){
+  const result={running:[],items:[],summaries:[],reports:[],services:[]}
+  if(includeServices){
+    const providers=await request('services.list',{reviewPlugin:name}).catch(()=>null)
+    if(!providers)return null
+    for(const {plugin,name:id,version,health} of providers){
+      if(plugin!==name||!Array.isArray(health?.tasks))continue
+      result.services.push({id,version,instance:health.instance,calls:health.calls,tasks:health.tasks})
+    }
+    result.services.sort((a,b)=>a.id.localeCompare(b.id))
+  }
   for(const [owner,w] of workspaces){
     if(!w.review)continue
     const impact=await w.review(name)

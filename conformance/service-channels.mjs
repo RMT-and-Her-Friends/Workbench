@@ -1,0 +1,185 @@
+// Companion to service-bindings-windows. This package uses the public SDK,
+// registers the same methods, task number and event on both channels, and
+// only stalls its own private process.
+import assert from 'node:assert/strict'
+import {setTimeout as delay} from 'node:timers/promises'
+
+const abilities=[['measure',1],['export',2]]
+const reference=id=>({publisher:'sample.lab',contractId:id})
+export async function installChannels(install){
+  const channels=Object.fromEntries(abilities.map(([id])=>[id,{
+    taskSource:'shared',permissions:id==='measure'?['journal.write']:['tools.catalog'],
+    contract:{...reference(id),requires:[id+'.read'],toolSets:{browse:'interactive'},
+      operations:{read:{},start:{write:true},block:{write:true}},events:{sample:{type:'string'}}}
+  }]))
+  await install('pair',{
+    requires:{runtime:{node:'>=22'},capabilities:['services.bindings.v1','services.channels.v1']},
+    runtimeService:{api:1,script:'server.mjs',provides:Object.fromEntries(abilities),channels}
+  },`import {serveChannels} from './service.mjs'
+    function implement(version){
+      return {version,activate(ctx){
+        let serial=0
+        ctx.register('read',()=>{
+          const value=ctx.id+'-'+(++serial)
+          ctx.emit('sample',value)
+          return value
+        })
+        ctx.register('start',async(_,{signal})=>{
+          const task=await ctx.tasks.admit({id:'local',name:'Sample '+ctx.id,stop(){}},{signal})
+          task.update({state:'running'})
+          return task.taskId
+        })
+        ctx.register('block',()=>Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,45000))
+      }}
+    }
+    await serveChannels({measure:implement(1),export:implement(2)})`)
+  for(const [id,v] of abilities){
+    await install('client-'+id,{
+      requires:{capabilities:['services.bindings.v1']},
+      frontend:{api:1,permissions:['tools.catalog'],views:['titlebar'],requiresServices:{[id]:v},
+        serviceContracts:{[id]:reference(id)},servicePermissions:{[id]:[id+'.read']}}
+    },`export async function activate(ctx){
+        const name='${id}',offered=await ctx.services.discover(name,${v})
+        const button=ctx.views.h('button','',name)
+        button.dataset.role='probe-'+name
+        button.dataset.field=offered.toolSources.interactive
+        const operations=name==='measure'?['read','start']:['read','start','block']
+        await offered.on('sample',v=>{button.title=v})
+        button.onclick=async()=>{
+          const method=operations.shift()||'read'
+          try{button.textContent=await offered.call(method,{},{timeout:method==='block'?800:7000})}
+          catch(e){button.textContent=e.code||e.message}
+          button.dataset.state=operations[0]||'read'
+        }
+        button.dataset.state='read'
+        ctx.views.mount('titlebar',button)
+      }`)
+  }
+}
+
+async function until(read,accept,label,ms=15000){
+  const until=Date.now()+ms
+  let last
+  do{
+    last=await read()
+    if(accept(last))return last
+    await delay(80)
+  }while(Date.now()<until)
+  throw new Error(label+' '+JSON.stringify(last))
+}
+
+export async function checkChannels({app,ui,rpc,toggle,role,el,click,wait,idle}){
+  const pair='[data-plugin="meter-pair"] '
+  const status=async()=>(await rpc('services.list')).filter(r=>r.plugin==='meter-pair')
+  const domains=async()=>(await rpc('tools.catalog')).policyDomains.filter(r=>r.caller==='meter-pair')
+  const box=id=>role('updates-allow-service')+'[value="'+id+'"]'
+  const enable=async ids=>{
+    await click(role('updates'))
+    await click(pair+role('updates-enable'))
+    await wait(el(box('export'))+'?.getClientRects().length')
+    for(const [id] of abilities)assert.equal(await ui(el(box(id))+'.checked'),false)
+    await click(role('updates-confirm'))
+    await wait(idle+'&&document.querySelector(".updates-status").textContent.includes("至少选择")')
+    for(const id of ids)await click(box(id))
+    await click(role('updates-confirm'))
+    await wait(idle+'&&'+el(pair+role('updates-disable'))+'?.getClientRects().length')
+    await click(role('updates-close'))
+    return app.reviews.findLast(r=>r.kind==='enable').text
+  }
+  const single=await enable(['measure'])
+  assert.match(single,/measure v1/)
+  assert.match(single,/写入日志/)
+  assert.doesNotMatch(single,/export v2|读取工具目录/)
+  assert.deepEqual((await status()).map(s=>s.name),['measure'])
+  assert.deepEqual((await domains()).map(s=>s.endpoint.service),['measure'])
+  await toggle('pair',false)
+  const all=await enable(['measure','export'])
+  for(const phrase of ['measure v1','export v2','写入日志','读取工具目录','共享同一进程和内存'])assert.ok(all.includes(phrase),all)
+  const policies=await domains()
+  assert.equal(new Set(policies.map(s=>s.id)).size,2)
+  const probe=id=>el(role('probe-'+id))
+  for(const [id] of abilities){
+    await click(role('updates'))
+    await click('[data-plugin="meter-client-'+id+'"] '+role('updates-providers'))
+    await click('[data-candidate="meter-pair"] '+role('updates-bind'))
+    await wait(idle+'&&document.querySelector(".updates-status").textContent.includes("已选择 meter-pair")')
+    await click(role('updates-close'))
+    await toggle('client-'+id,true)
+    await wait(probe(id)+'?.dataset.field')
+    assert.equal(await ui(probe(id)+'.dataset.field'),policies.find(p=>p.endpoint.service===id).id)
+  }
+  const command=async(id,op,condition)=>{
+    await wait(probe(id)+'.dataset.state==='+JSON.stringify(op))
+    await click(role('probe-'+id))
+    return until(()=>ui(probe(id)+'.textContent'),condition,id+' '+op)
+  }
+  await command('measure','read',v=>v==='measure-1')
+  await wait(probe('measure')+'.title==="measure-1"')
+  assert.equal(await ui(probe('export')+'.title'),'')
+  await command('export','read',v=>v==='export-1')
+  await wait(probe('export')+'.title==="export-1"')
+  assert.equal(await ui(probe('measure')+'.title'),'measure-1')
+  const live=async()=>(await status()).map(row=>[row.name,row.health.instance,row.online,row.health.phase]).sort()
+  const connections=await live()
+  assert.ok(connections.length===2&&connections.every(([,instance,online,phase])=>instance&&online&&phase==='online'))
+  const stamp=(await rpc('tools.catalog')).plugins.find(p=>p.name==='meter-pair').stamp
+  for(const extra of [{allowServices:['measure']},{unexpected:true}]){
+    const params={name:'meter-pair',stamp,enabled:false,...extra}
+    const reason=await ui("import('./protocol.js').then(m=>m.request('plugins.setEnabled',"+
+      JSON.stringify(params)+").then(()=>'',e=>e.detail||e.message))")
+    assert.match(reason,/停用插件时不能指定服务授权|插件操作无效/)
+    assert.deepEqual(await live(),connections,'invalid choices must not retire either connection')
+  }
+  console.log('PASS partial grant omits unapproved capabilities, native scope, independent consumers, events and tools')
+  const tasks=new Map()
+  for(const [id] of abilities){
+    tasks.set(id,await command(id,'start',v=>v.length>=24))
+  }
+  assert.equal(new Set(tasks.values()).size,2)
+  const running=(await rpc('tasks.snapshot')).active
+  for(const [id,taskId] of tasks){
+    assert.ok(running.some(row=>row.id===taskId&&row.source==='service:meter-pair:'+id))
+  }
+  await click(role('updates'))
+  await click(pair+role('updates-disable'))
+  const affected=el(role('updates-impact'))
+  await wait(affected+'?.getClientRects().length')
+  const work=await ui(affected+'.textContent')
+  for(const [id,taskId] of tasks)assert.ok(work.includes('Sample '+id)&&work.includes(taskId),work)
+  await click(role('updates-back'))
+  await click(role('updates-close'))
+  console.log('PASS disable preview includes both admitted jobs with no workspace contribution')
+  await command('export','block',v=>v==='writeUnknown')
+  const before=await until(status,list=>list.some(s=>s.name==='export'&&s.health.status==='unresponsive'),'frozen peer')
+  const action=pair+role('updates-recover')+'[data-service="measure"]'
+  const review=async deny=>{
+    await click(role('updates'))
+    await click(action)
+    await wait(el(role('recovery-impact'))+'?.getClientRects().length')
+    const content=await ui(el(role('recovery-impact'))+'.textContent')
+    for(const [id,taskId] of tasks)assert.ok(content.includes('Sample '+id)&&content.includes(taskId),content)
+    assert.match(content,/一并重启/)
+    if(deny)app.denyNextReview('recovery')
+    await click(role('updates-confirm'))
+    await wait(idle+'&&document.querySelector(".updates-status").textContent.length')
+    const message=await ui('document.querySelector(".updates-status").textContent')
+    assert.match(message,deny?/未批准|取消/:/已请求重新/)
+    const trusted=app.reviews.findLast(r=>r.kind==='recovery').text
+    for(const [id,taskId] of tasks)assert.ok(trusted.includes('Sample '+id)&&trusted.includes(taskId),trusted)
+    await click(role('updates-close'))
+  }
+  await review(true)
+  assert.deepEqual((await status()).map(s=>s.health.instance).sort(),before.map(s=>s.health.instance).sort())
+  await review(false)
+  const next=await until(status,rows=>rows.length===2&&rows.every(s=>s.health.phase==='online'&&!s.health.recovery&&
+    !before.some(b=>b.health.instance===s.health.instance)),'both reconnected')
+  for(const s of next)assert.equal(s.health.unknownWrites,s.name==='export'?1:0)
+  const results=await rpc('tasks.snapshot')
+  for(const id of tasks.values()){
+    assert.equal(results.recent.filter(t=>t.id===id&&t.state==='error').length,1)
+    assert.ok(!results.active.some(t=>t.id===id))
+  }
+  await command('measure','read',v=>v==='measure-1')
+  await command('export','read',v=>v==='export-1')
+  console.log('PASS shared-process recovery shows both public tasks on both surfaces, rejection preserves both, restart does not replay work')
+}

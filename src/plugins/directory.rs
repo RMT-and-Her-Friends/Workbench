@@ -1,6 +1,9 @@
 //! A publication is immutable for its entire lifetime. Discovery completes
 //! against that exact publication, even if a newer scan has superseded it.
-use super::{Catalog, Plugin, service::Provider};
+use super::{
+    Catalog, Plugin,
+    service::{Declaration, Provider},
+};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -135,7 +138,12 @@ impl Publisher {
             .plugins
             .iter()
             .filter(|p| p.enabled)
-            .map(|p| (&p.name, &p.selections))
+            .map(|p| {
+                (
+                    &p.name,
+                    (&p.selections, p.runtime.as_ref().map(|r| &r["provides"])),
+                )
+            })
             .collect();
         let activations = catalog
             .plugins
@@ -144,7 +152,10 @@ impl Publisher {
             .map(|p| {
                 let activation = previous
                     .activation(&p.name, &p.stamp)
-                    .filter(|_| prior_choices.get(&p.name).copied() == Some(&p.selections))
+                    .filter(|_| {
+                        prior_choices.get(&p.name).copied()
+                            == Some((&p.selections, p.runtime.as_ref().map(|r| &r["provides"])))
+                    })
                     .cloned()
                     .unwrap_or_else(|| Activation::new(&p.name, &p.stamp));
                 (p.name.clone(), activation)
@@ -174,14 +185,16 @@ impl Catalog {
     fn runtime_plugin(
         &self,
         id: &str,
-        accepts: impl Fn(&Plugin, &Value) -> bool,
-    ) -> Option<&Plugin> {
-        let mut matches = self.plugins.iter().filter(|p| {
-            p.services_ready()
-                && p.runtime
-                    .as_ref()
-                    .is_some_and(|spec| spec["provides"].get(id).is_some() && accepts(p, spec))
-        });
+        accepts: impl Fn(&Plugin, Declaration<'_>) -> bool,
+    ) -> Option<(&Plugin, Declaration<'_>)> {
+        let mut matches = self
+            .plugins
+            .iter()
+            .filter(|p| p.services_ready())
+            .filter_map(|p| {
+                let entry = Declaration::get(p.runtime.as_ref()?, id)?;
+                accepts(p, entry).then_some((p, entry))
+            });
         let p = matches.next()?;
         matches.next().is_none().then_some(p)
     }
@@ -232,14 +245,27 @@ impl Catalog {
             .as_ref()?;
         Some(read(&module["manifest"]))
     }
-    // An enable prompt uses the discovered revision, even while it is disabled.
-    pub(crate) fn runtime_spec(&self, name: &str, stamp: &str) -> Option<Value> {
-        self.plugins
+    // Validate before any idle probe or retirement. A missing installation
+    // cannot be treated as a package with no runtime permissions.
+    pub(crate) fn review_change(&self, params: &Value) -> Result<Value, String> {
+        let change: super::Change =
+            serde_json::from_value(params.clone()).map_err(|_| "插件操作无效。".to_owned())?;
+        let plugin = self
+            .plugins
             .iter()
-            .find(|p| p.name == name && p.stamp == stamp)?
-            .runtime
-            .clone()
+            .find(|p| p.name == change.name)
+            .ok_or(super::STALE)?;
+        let grant = change.grant(plugin)?;
+        if !change.enabled {
+            return Ok(Value::Null);
+        }
+        let mut runtime = plugin.runtime.clone().unwrap_or(Value::Null);
+        if let Some(grant) = grant {
+            grant.project(&mut runtime);
+        }
+        Ok(runtime)
     }
+
     pub fn frontend(&self, name: &str, stamp: &str) -> Result<Value, String> {
         self.plugins
             .iter()
@@ -251,12 +277,12 @@ impl Catalog {
 }
 
 impl Publication {
-    fn provider(&self, p: &Plugin) -> Option<Provider> {
-        Provider::from_spec(
+    fn provider(&self, (p, entry): (&Plugin, Declaration<'_>)) -> Option<Provider> {
+        Provider::from_declaration(
             self.activation(&p.name, &p.stamp)?.clone(),
             &p.root,
             p.runtime_node(),
-            p.runtime.as_ref()?,
+            entry,
         )
     }
     // Called on the reader path for each message. Never clone the full catalog
@@ -267,7 +293,7 @@ impl Publication {
                 .runtime_plugin(&provider.id, |p, spec| {
                     p.name == provider.activation.name
                         && p.stamp == provider.activation.stamp
-                        && spec["provides"][&provider.id] == provider.version
+                        && spec.version == provider.version
                 })
                 .is_some()
     }
@@ -288,7 +314,7 @@ impl Publication {
     pub(crate) fn serving(&self, caller: &Activation, id: &str) -> Option<Provider> {
         let consumer = self.consumer(caller)?;
         let plugin = self.runtime_plugin(id, |p, spec| {
-            consumer.routes_to(id, &p.name, &p.stamp, &spec["contract"])
+            consumer.routes_to(id, &p.name, &p.stamp, spec.contract())
         })?;
         self.provider(plugin)
     }
@@ -304,14 +330,20 @@ impl Publication {
     /// installed published contract must never answer one of its probes.
     pub(crate) fn legacy_runtime(&self, id: &str) -> Option<Provider> {
         self.provider(
-            self.runtime_plugin(id, |_, spec| spec["contract"].get("publisher").is_none())?,
+            self.runtime_plugin(id, |_, spec| spec.contract().get("publisher").is_none())?,
         )
     }
     pub(crate) fn runtimes(&self) -> Vec<Provider> {
         self.plugins
             .iter()
             .filter(|p| p.services_ready())
-            .filter_map(|p| self.provider(p))
+            .flat_map(|p| {
+                p.runtime
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(Declaration::all)
+                    .filter_map(move |entry| self.provider((p, entry)))
+            })
             .collect()
     }
 }

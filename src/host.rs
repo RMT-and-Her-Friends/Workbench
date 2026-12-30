@@ -38,6 +38,7 @@ pub(crate) type Proxy = EventLoopProxy<Event>;
 #[derive(Clone, Default)]
 pub(crate) struct Runtime {
     gateway: std::sync::Arc<std::sync::OnceLock<crate::services::Gateway>>,
+    recovery_reviews: crate::services::RecoveryReviews,
     tasks: tasks::Registry,
 }
 
@@ -45,6 +46,7 @@ impl Runtime {
     pub fn open(root: &std::path::Path, proxy: Proxy) -> Self {
         Self {
             gateway: Default::default(),
+            recovery_reviews: Default::default(),
             tasks: tasks::Registry::open(root, move || {
                 let _ = proxy.send_event(Event::TasksChanged);
             }),

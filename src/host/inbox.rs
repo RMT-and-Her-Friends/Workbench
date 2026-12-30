@@ -181,6 +181,7 @@ impl Inbox {
         if let Ok(mut req) = serde_json::from_str::<host::Request>(raw) {
             let mut contract = serde_json::Value::Null;
             let mut admission = None;
+            let mut recovery = None;
             let bound;
             let mut raw = raw;
             let selection = if req.method == "services.bind" {
@@ -199,15 +200,32 @@ impl Inbox {
             } else {
                 None
             };
-            if req.method == "plugins.setEnabled" && req.params["enabled"] == true {
-                // Obtain requested runtime capabilities from the installed package.
-                // The calling page cannot supply or hide the list in the prompt.
-                let catalog = self.runtime.gateway.get().and_then(Gateway::snapshot);
-                if let Some(spec) = catalog.and_then(|r| {
-                    r.runtime_spec(req.params["name"].as_str()?, req.params["stamp"].as_str()?)
-                }) {
-                    contract = spec;
+            if req.method == "plugins.setEnabled" {
+                let Some(catalog) = self.runtime.gateway.get().and_then(Gateway::snapshot) else {
+                    return Some(host::failure(raw, "disconnected"));
+                };
+                match catalog.review_change(&req.params) {
+                    Ok(approved) => contract = approved,
+                    Err(reason) => {
+                        return Some(host::response(&req.epoch, req.id, Err(reason)).to_string());
+                    }
                 }
+            }
+            if req.method == "services.recover" && req.params["action"] == "confirm" {
+                let Some(summary) = self.runtime.recovery_reviews.lookup(&req) else {
+                    return Some(
+                        host::response(
+                            &req.epoch,
+                            req.id,
+                            Err("恢复确认已失效，请重新检查。".into()),
+                        )
+                        .to_string(),
+                    );
+                };
+                if self.events.is_none() {
+                    return Some(host::failure(raw, "notDispatched"));
+                }
+                recovery = Some(crate::review::Plan::recovery(&summary));
             }
             if req.method == "services.cancel"
                 && let Some(id) = req.params["id"].as_u64()
@@ -268,9 +286,12 @@ impl Inbox {
                 raw = &bound;
             }
             if let Some(events) = &self.events
-                && let Some(plan) = selection
-                    .as_ref()
-                    .map(|p| crate::review::Plan::selection(&p.text))
+                && let Some(plan) = recovery
+                    .or_else(|| {
+                        selection
+                            .as_ref()
+                            .map(|p| crate::review::Plan::selection(&p.text))
+                    })
                     .or_else(|| {
                         admission
                             .as_ref()

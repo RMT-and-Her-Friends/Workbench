@@ -6,6 +6,7 @@ import {copyFile,mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import {getTargets,launch,root} from './windows.mjs'
+import {installChannels,checkChannels} from './service-channels.mjs'
 
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-bindings-'))
 const port=9427
@@ -120,6 +121,7 @@ async function read(side,expected,count){
 try{
   assert.equal((await getTargets(port)).length,0)
   await setup()
+  await installChannels(install)
   app=await launch({home,port})
   assert.ok(app.denyNextReview)
   await click('.workspace-tabs button')
@@ -174,6 +176,9 @@ try{
   assert.equal(await ui('!!'+readButton('left')),false)
   assert.equal(app.reviews.filter(r=>r.kind==='binding').length,5)
   console.log('PASS explicit switch, shared provider event, cleared selection stays empty while the peer remains live')
+  await toggle('right',false)
+  await toggle('left',false)
+  await checkChannels({app,ui,rpc,toggle,role,el,click,wait,idle})
 }catch(error){
   if(app)console.error(app.reviews.slice(-2),await ui('document.querySelector("#updates")?.innerText?.slice(0,370)').catch(()=>null))
   throw error

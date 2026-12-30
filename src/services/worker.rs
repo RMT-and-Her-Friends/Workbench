@@ -1,7 +1,10 @@
-//! One supervisor per provider. The host never waits for a cold start or
+//! Each logical connection has one provider. The host never waits for a cold start or
 //! writes to a pipe. A call becomes "sent" only when the pipe writer takes
 //! ownership, so cancellation during startup can discard it without replay.
+mod impact;
+mod transport;
 use super::*;
+pub(super) use impact::Impact;
 use std::sync::atomic::AtomicU8;
 use std::sync::mpsc::{Receiver, SyncSender};
 
@@ -170,7 +173,7 @@ impl Phase {
 struct Connection {
     monitor: Arc<health::Monitor>,
     provider: Provider,
-    tx: Sender,
+    tx: control::Mailbox,
     pending: Pending,
     controls: Arc<control::Controls>,
     phase: Phase,
@@ -197,6 +200,21 @@ impl Connection {
             channel: TaskChannel::Service(self.controls.clone()),
             data,
         });
+    }
+    // A rejected channel was never eligible for dispatch. Keep the
+    // rejection until its process exits so it cannot trigger a second spawn.
+    fn reject(&self) {
+        self.stop();
+        self.tx.wake();
+        let pending = std::mem::take(&mut *self.pending.lock().unwrap());
+        for flight in pending.into_values() {
+            debug_assert!(!flight.sent);
+            flight.fail(
+                &self.output,
+                "notDispatched",
+                self.monitor.rejection().unwrap_or("服务未注册"),
+            );
+        }
     }
     fn disconnect(&self, detail: &str) {
         self.stop();
@@ -337,39 +355,6 @@ impl Connection {
             }
         }
     }
-    fn write(self: Arc<Self>, mut input: std::process::ChildStdin, rx: Receiver<Value>) {
-        'writing: for msg in rx {
-            if !self.phase.live() && msg["shutdown"] != true {
-                break;
-            }
-            while let Some(control) = self.controls.next() {
-                if writeln!(input, "{control}")
-                    .and_then(|_| input.flush())
-                    .is_err()
-                {
-                    break 'writing;
-                }
-            }
-            if msg.is_null() {
-                continue;
-            }
-            if msg["epoch"] == "runtime"
-                && let Some(id) = msg["id"].as_u64()
-                && !self.dispatchable(id)
-            {
-                continue;
-            }
-            if writeln!(input, "{msg}")
-                .and_then(|_| input.flush())
-                .is_err()
-                || msg["shutdown"] == true
-            {
-                break;
-            }
-        }
-        self.stop();
-    }
-
     fn delegated_call(&self, v: &Value) -> bool {
         let Some(rpc) = v["rpc"].as_u64() else {
             return false;
@@ -409,279 +394,154 @@ impl Connection {
             })
             .is_ok()
     }
-    fn read(self: Arc<Self>, output: std::process::ChildStdout) {
+    fn receive(&self, v: Value, broker: &mut Option<broker::Broker>, review: bool) -> bool {
         let p = &self.provider;
-        let mut reader = BufReader::new(output);
-        let mut broker = (!crate::plugins::service::delegation::enabled(&p.contract))
-            .then(|| broker::Broker::new(p));
-        let review = p.contract["operations"]
-            .as_object()
-            .is_some_and(|ops| ops.values().any(|rule| rule["approval"].is_object()));
-        while self.phase.live() {
-            let mut buf = Vec::new();
-            if reader
-                .by_ref()
-                .take(96 * 1024 * 1024)
-                .read_until(b'\n', &mut buf)
-                .is_err()
-                || buf.last() != Some(&b'\n')
-            {
-                if self.phase.live() {
-                    self.monitor.failed(if self.phase.online() {
-                        "transportClosed"
-                    } else {
-                        "handshakeClosed"
-                    });
-                }
-                break;
+        let catalog = self.directory.snapshot();
+        if !self.phase.live() || !catalog.runtime_enabled(p) {
+            return false;
+        }
+        if !self.phase.online() {
+            let negotiated = rmt_service_contract::negotiate(&p.id, p.version, &p.contract, &v);
+            let rejected = negotiated.is_err();
+            if self.monitor.registration.set(negotiated).is_err() || rejected {
+                self.monitor.failed("handshakeRejected");
+                return false;
             }
-            let Ok(v) = serde_json::from_slice::<Value>(&buf) else {
-                self.monitor.failed("invalidFrame");
-                break;
+            self.ping.store(v["ping"] == true, Ordering::Release);
+            self.monitor.responded();
+            if !self.phase.handshake() {
+                return false;
+            }
+            self.wake();
+            self.tx.wake();
+            return true;
+        }
+        if v["op"].is_string() {
+            let Some(broker) = broker else {
+                // This connection has no ambient broker, task, logging
+                // or approval channel. Cancellation follows the Page.
+                if v["op"] == "delegate" {
+                    if !self.delegated_call(&v) {
+                        return false;
+                    }
+                } else if let Some(rpc) = v["rpc"].as_u64()
+                    && self
+                        .tx
+                        .try_send(
+                            json!({"rpc":rpc,"error":"委托服务只能执行当前请求已确认的操作。"}),
+                        )
+                        .is_err()
+                {
+                    return false;
+                }
+                return true;
             };
-            let catalog = self.directory.snapshot();
-            if !self.phase.live() || !catalog.runtime_enabled(p) {
-                break;
+            if v["op"] == "task" {
+                if let Some(data) = p.task(v) {
+                    self.report(Some(data));
+                }
+            } else {
+                if !broker.handle(&self.tools, &self.tx, &self.controls, v) {
+                    return false;
+                }
             }
-            if !self.phase.online() {
-                let negotiated = rmt_service_contract::negotiate(&p.id, p.version, &p.contract, &v);
-                let rejected = negotiated.is_err();
-                if self.monitor.registration.set(negotiated).is_err() || rejected {
-                    self.monitor.failed("handshakeRejected");
-                    break;
+        } else if let Some(id) = v["id"].as_u64() {
+            let flight = {
+                let mut pending = self.pending.lock().unwrap();
+                if !pending.get(&id).is_some_and(|f| f.sent) {
+                    return true;
                 }
-                self.ping.store(v["ping"] == true, Ordering::Release);
-                self.monitor.responded();
-                if !self.phase.handshake() {
-                    break;
-                }
-                self.wake();
-                continue;
+                pending.remove(&id).unwrap()
+            };
+            if flight.cancelled() {
+                flight.uncertain(&self.monitor);
+                return true;
             }
-            if v["op"].is_string() {
-                let Some(broker) = &mut broker else {
-                    // This connection has no ambient broker, task, logging
-                    // or approval channel. Cancellation follows the Page.
-                    if v["op"] == "delegate" {
-                        if !self.delegated_call(&v) {
-                            break;
-                        }
-                    } else if let Some(rpc) = v["rpc"].as_u64()
-                        && self
-                            .tx
-                            .try_send(
-                                json!({"rpc":rpc,"error":"委托服务只能执行当前请求已确认的操作。"}),
-                            )
-                            .is_err()
-                    {
-                        break;
-                    }
-                    continue;
-                };
-                if v["op"] == "task" {
-                    if let Some(data) = p.task(v) {
-                        self.report(Some(data));
-                    }
-                } else {
-                    if !broker.handle(&self.tools, &self.tx, &self.controls, v) {
-                        break;
-                    }
-                }
-            } else if let Some(id) = v["id"].as_u64() {
-                let flight = {
-                    let mut pending = self.pending.lock().unwrap();
-                    if !pending.get(&id).is_some_and(|f| f.sent) {
-                        continue;
-                    }
-                    pending.remove(&id).unwrap()
-                };
-                if flight.cancelled() {
-                    flight.uncertain(&self.monitor);
-                    continue;
-                }
-                if flight.until <= Instant::now() {
-                    flight.uncertain(&self.monitor);
-                    self.monitor.timeout("response");
-                    flight.fail(&self.output, "hostTimeout", "服务调用超时");
-                    continue;
-                }
-                if let Destination::Page(page) = &flight.dest
-                    && (!catalog.bound(&page.caller, p)
-                        || *self.epoch.lock().unwrap() != page.epoch)
-                {
-                    flight.uncertain(&self.monitor);
-                    flight.fail(
-                        &self.output,
-                        "callerChanged",
-                        "调用方已停用或发生变化，请核对先前操作。",
-                    );
-                    continue;
-                }
-                let Some(mut msg) = service_reply(v) else {
-                    flight.uncertain(&self.monitor);
-                    flight.fail(&self.output, "serviceProtocol", "服务未返回有效的调用结果");
-                    continue;
-                };
-                if let Destination::Page(page) = &flight.dest
-                    && let Some(lease) = &page.delegation
-                {
-                    let epoch = self.epoch.lock().unwrap().clone();
-                    match lease.deliver(&msg, &self.directory.snapshot(), &epoch) {
-                        Ok(value) => msg = json!({"value":value}),
-                        Err(detail) => {
-                            flight.uncertain(&self.monitor);
-                            flight.fail(&self.output, "delegationUnresolved", detail);
-                            continue;
-                        }
-                    }
-                }
-                if let Destination::Page(page) = &flight.dest
-                    && p.contract["contractId"].is_string()
-                    && let Some(value) = msg.get("value")
-                    && let Err(reason) = rmt_service_contract::check(
-                        &p.contract["operations"][&page.operation]["result"],
-                        value,
-                    )
-                {
-                    self.monitor.failed("invalidResult");
-                    flight.uncertain(&self.monitor);
-                    let detail =
-                        format!("{}.{} 返回结果不符合契约，{reason}。", p.id, page.operation);
-                    flight.fail(&self.output, "serviceProtocol", &detail);
-                    continue;
-                }
-                self.monitor.responded();
-                flight.settle(&self.monitor, &msg);
-                if review {
-                    self.output.review(&p.activation.stamp, &msg["value"]);
-                }
-                flight.dest.complete(&self.output, msg);
-            } else if broker.is_some()
-                && let Some(event) = v["event"].as_str()
-                && event.starts_with(&format!("{}.", p.id))
-                && event.len() < 128
+            if flight.until <= Instant::now() {
+                flight.uncertain(&self.monitor);
+                self.monitor.timeout("response");
+                flight.fail(&self.output, "hostTimeout", "服务调用超时");
+                return true;
+            }
+            if let Destination::Page(page) = &flight.dest
+                && (!catalog.bound(&page.caller, p) || *self.epoch.lock().unwrap() != page.epoch)
             {
-                if p.contract["contractId"].is_string()
-                    && rmt_service_contract::check(
-                        &p.contract["events"][&event[p.id.len() + 1..]],
-                        &v["data"],
-                    )
-                    .is_err()
-                {
-                    self.monitor.failed("invalidEvent");
-                    continue;
+                flight.uncertain(&self.monitor);
+                flight.fail(
+                    &self.output,
+                    "callerChanged",
+                    "调用方已停用或发生变化，请核对先前操作。",
+                );
+                return true;
+            }
+            let Some(mut msg) = service_reply(v) else {
+                flight.uncertain(&self.monitor);
+                flight.fail(&self.output, "serviceProtocol", "服务未返回有效的调用结果");
+                return true;
+            };
+            if let Destination::Page(page) = &flight.dest
+                && let Some(lease) = &page.delegation
+            {
+                let epoch = self.epoch.lock().unwrap().clone();
+                match lease.deliver(&msg, &self.directory.snapshot(), &epoch) {
+                    Ok(value) => msg = json!({"value":value}),
+                    Err(detail) => {
+                        flight.uncertain(&self.monitor);
+                        flight.fail(&self.output, "delegationUnresolved", detail);
+                        return true;
+                    }
                 }
-                if review {
-                    self.output.review(&p.activation.stamp, &v["data"]);
-                }
-                self.output.packet(json!({"epoch":*self.epoch.lock().unwrap(),
+            }
+            if let Destination::Page(page) = &flight.dest
+                && p.contract["contractId"].is_string()
+                && let Some(value) = msg.get("value")
+                && let Err(reason) = rmt_service_contract::check(
+                    &p.contract["operations"][&page.operation]["result"],
+                    value,
+                )
+            {
+                self.monitor.failed("invalidResult");
+                flight.uncertain(&self.monitor);
+                let detail = format!("{}.{} 返回结果不符合契约，{reason}。", p.id, page.operation);
+                flight.fail(&self.output, "serviceProtocol", &detail);
+                return true;
+            }
+            self.monitor.responded();
+            flight.settle(&self.monitor, &msg);
+            if review {
+                self.output.review(p, &msg["value"]);
+            }
+            flight.dest.complete(&self.output, msg);
+        } else if broker.is_some()
+            && let Some(event) = v["event"].as_str()
+            && event.starts_with(&format!("{}.", p.id))
+            && event.len() < 128
+        {
+            if p.contract["contractId"].is_string()
+                && rmt_service_contract::check(
+                    &p.contract["events"][&event[p.id.len() + 1..]],
+                    &v["data"],
+                )
+                .is_err()
+            {
+                self.monitor.failed("invalidEvent");
+                return true;
+            }
+            if review {
+                self.output.review(p, &v["data"]);
+            }
+            self.output.packet(json!({"epoch":*self.epoch.lock().unwrap(),
                     "event":format!("services.event.{event}"),"providerStamp":p.activation.stamp,"providerActivation":p.activation.id(),"data":v["data"]}),
                 );
-            }
         }
-        self.stop();
-    }
 
-    fn supervise(
-        self: &Arc<Self>,
-        root: &Path,
-        rx: Receiver<Value>,
-        wake: Receiver<()>,
-    ) -> Result<(), String> {
-        let p = &self.provider;
-        crate::plugins::validate_runtime_entry(
-            &p.path,
-            &p.activation.name,
-            &p.activation.stamp,
-            root,
-        )?;
-        if !self.phase.live() || !self.directory.snapshot().runtime_enabled(p) {
-            return Err("服务已停用或提供方冲突".into());
-        }
-        let hello = p.hello(root)?;
-        let mut tree = tree::Tree::spawn(
-            p.command()?
-                .current_dir(&p.path)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped()),
-        )
-        .map_err(|e| format!("无法启动服务 {}，{e}", p.activation.name))?;
-        let stderr = tree.child.stderr.take().unwrap();
-        let monitor = self.monitor.clone();
-        let errors = thread::spawn(move || monitor.drain(stderr));
-        let mut input = tree.child.stdin.take().unwrap();
-        let output = tree.child.stdout.take().unwrap();
-        // The supervisor must own the deadline before the first potentially
-        // blocking write. Only start accepting frames after hello was flushed.
-        // The queue stays closed until the reader verifies the registration.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let (permit, admitted) = mpsc::sync_channel(1);
-        let mut gate = Some(permit);
-        let pipe = self.clone();
-        let io = thread::spawn(move || {
-            if writeln!(input, "{hello}")
-                .and_then(|_| input.flush())
-                .is_err()
-            {
-                pipe.monitor.failed("handshakeClosed");
-                pipe.stop();
-                return Err("服务启动失败".to_owned());
-            }
-            let peer = pipe.clone();
-            let reader = thread::spawn(move || peer.read(output));
-            if admitted.recv().is_ok() {
-                pipe.write(input, rx);
-            }
-            reader.join().map_err(|_| "服务读取线程中断".to_owned())
-        });
-        let mut result = Ok(());
-        while self.phase.live() {
-            let now = Instant::now();
-            let mut delay = self.expire(now);
-            if let Some(permit) = gate.take() {
-                if self.phase.online() {
-                    if permit.send(()).is_err() {
-                        break;
-                    }
-                } else {
-                    gate = Some(permit);
-                    if now >= deadline {
-                        self.monitor.failed("handshakeTimeout");
-                        result = Err(format!("{} 握手超时", p.activation.name));
-                        break;
-                    }
-                    delay = delay.min(deadline - now);
-                }
-            }
-            let _ = wake.recv_timeout(delay);
-        }
-        self.stop();
-        let connected = gate.is_none();
-        drop(gate);
-        if connected && self.tx.try_send(json!({"shutdown":true})).is_ok() {
-            let deadline = Instant::now() + Duration::from_millis(600);
-            while Instant::now() < deadline {
-                if matches!(tree.child.try_wait(), Ok(Some(_))) {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-        }
-        if !tree.reap() {
-            self.monitor.unconfirmed.store(true, Ordering::Release);
-        }
-        let transport = io
-            .join()
-            .unwrap_or_else(|_| Err("服务写入线程中断".to_owned()));
-        let _ = errors.join();
-        result.and(transport)
+        true
     }
 }
 
 pub(super) struct Worker {
     connection: Arc<Connection>,
-    supervisor: Option<thread::JoinHandle<()>>,
+    supervisor: Arc<transport::Supervisor>,
     next: u64,
     health_probe: Option<(u64, Receiver<Value>)>,
 }
@@ -689,20 +549,10 @@ impl Worker {
     pub fn instance(&self) -> &str {
         &self.connection.monitor.instance
     }
-    pub fn idle(&self) -> bool {
-        self.connection.controls.runs.load(Ordering::Acquire) == 0
-            && self
-                .connection
-                .pending
-                .lock()
-                .unwrap()
-                .values()
-                .all(|flight| matches!(flight.dest, Destination::Internal(_)))
-    }
     pub fn frozen(&self) -> bool {
         self.connection.monitor.frozen()
     }
-    pub fn diagnostics(&self) -> Value {
+    pub fn diagnostics(&self, with_tasks: bool) -> Value {
         let phase = if self.finished() {
             "terminated"
         } else if !self.live() {
@@ -720,11 +570,15 @@ impl Worker {
             .values()
             .filter(|f| !matches!(f.dest, Destination::Internal(_)))
             .count();
-        self.connection.monitor.view(
-            phase,
-            calls,
-            self.connection.controls.runs.load(Ordering::Acquire),
-        )
+        let runs = self.connection.controls.runs.lock().unwrap();
+        let mut view = self
+            .connection
+            .monitor
+            .view(phase, calls, runs.active.len());
+        if with_tasks {
+            view["tasks"] = Impact::tasks(&runs.active);
+        }
+        view
     }
     pub fn poll_health(&mut self) {
         if !self.online() {
@@ -762,65 +616,18 @@ impl Worker {
         self.connection.phase.online()
     }
     pub fn finished(&self) -> bool {
-        self.connection.phase.released() || self.supervisor.as_ref().is_none_or(|t| t.is_finished())
+        self.connection.phase.released() || self.supervisor.finished()
     }
     pub fn stop(&self) {
-        self.connection.stop()
+        self.supervisor.stop()
     }
     pub fn start(
-        provider: Provider,
+        launch: Provider,
+        endpoints: Vec<(Provider, Arc<health::Monitor>)>,
         context: &Hub,
-        monitor: Arc<health::Monitor>,
-    ) -> Result<Self, String> {
-        let (tx, rx) = mpsc::sync_channel(256);
-        let (wake, signal) = mpsc::sync_channel(1);
-        let root = context.root.clone();
-        let connection = Arc::new(Connection {
-            provider,
-            controls: Arc::new(control::Controls::new(tx.clone())),
-            tx,
-            wake,
-            pending: Pending::default(),
-            monitor,
-            phase: Phase::default(),
-            ping: AtomicBool::new(false),
-            output: context.output.clone(),
-            directory: context.directory.clone(),
-            tools: context.tools.clone(),
-            epoch: context.epoch.clone(),
-        });
-        let runner = connection.clone();
-        let supervisor = thread::Builder::new()
-            .name(format!("service-{}", runner.provider.id))
-            .spawn(move || {
-                let result = runner.supervise(&root, rx, signal);
-                if result.is_err() {
-                    runner.monitor.failed("startupFailed");
-                }
-                runner.disconnect(
-                    result
-                        .as_ref()
-                        .err()
-                        .map(String::as_str)
-                        .unwrap_or("服务已断开"),
-                );
-                if let Err(error) = result {
-                    crate::journal::record(
-                        "app",
-                        "error",
-                        "",
-                        "服务连接失败",
-                        json!({"service":runner.provider.id,"error":error}),
-                    );
-                }
-            })
-            .map_err(|_| "无法启动服务管理线程")?;
-        Ok(Self {
-            connection,
-            supervisor: Some(supervisor),
-            next: 1,
-            health_probe: None,
-        })
+        diagnostics: health::Diagnostics,
+    ) -> Result<Vec<Self>, String> {
+        transport::Supervisor::start(launch, endpoints, context, diagnostics)
     }
     pub fn issue(
         &mut self,
@@ -884,6 +691,7 @@ impl Worker {
             connection: self.connection.clone(),
             reply: Some(reply),
             hold: reserve.then_some(id),
+            admission: None,
         })
     }
 
@@ -906,9 +714,14 @@ pub(crate) struct IdleProbe {
     connection: Arc<Connection>,
     reply: Option<Receiver<Value>>,
     hold: Option<u64>,
+    admission: Option<control::Hold>,
 }
 
 impl IdleProbe {
+    pub(super) fn reserve_admission(&mut self) -> bool {
+        self.admission = self.connection.controls.reserve();
+        self.admission.is_some()
+    }
     pub(super) fn poll(&mut self) -> Option<bool> {
         if !self.connection.phase.live() {
             return Some(false);
@@ -942,14 +755,6 @@ impl Drop for IdleProbe {
     }
 }
 
-impl Drop for Worker {
-    fn drop(&mut self) {
-        self.stop();
-        if let Some(job) = self.supervisor.take() {
-            let _ = job.join();
-        }
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;

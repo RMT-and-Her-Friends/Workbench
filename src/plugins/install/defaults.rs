@@ -60,7 +60,9 @@ fn propose(
     };
     // Do not displace a provider already selected in this profile.
     if enable && let Some(spec) = service {
-        enable = !service::has_other_provider(home, name, spec, &settings)?;
+        // No implicit trust for a new shared process or a changed grant set.
+        enable = spec.get("channels").is_none()
+            && !service::has_other_provider(home, name, spec, &settings)?;
     }
     Ok(Some(Entry {
         previous: settings.get(name).cloned(),
@@ -124,6 +126,11 @@ impl Batch {
                 }
                 plugin.enabled = plugin.trusted(settings.get(&plugin.name));
                 if plugin.enabled {
+                    if let Some(grant) =
+                        service::ChannelGrant::restore(&plugin, settings.get(&plugin.name))
+                    {
+                        plugin.apply_channel_grant(&grant);
+                    }
                     if plugin.managed
                         && let Some(error) = &plugin.assessment.problem
                     {
@@ -168,18 +175,17 @@ impl Batch {
                 .flatten()
             {
                 let provider = proposed.iter().filter(|p| p.enabled).find_map(|candidate| {
-                    let spec = candidate.runtime.as_ref()?;
-                    (spec["provides"].get(id).is_some()
-                        && p.routes_to(id, &candidate.name, &candidate.stamp, &spec["contract"]))
-                    .then_some(spec)
+                    let entry = service::Declaration::get(candidate.runtime.as_ref()?, id)?;
+                    p.routes_to(id, &candidate.name, &candidate.stamp, entry.contract())
+                        .then_some(entry)
                 });
                 let Some(spec) = provider else { continue }; // user may have deliberately disabled this dependency
-                if spec["provides"][id] != *version
+                if *version != spec.version
                     || service::Access::declared(
                         frontend,
                         id,
                         version.as_u64().ok_or(CHANGED)?,
-                        &spec["contract"],
+                        spec.contract(),
                     )
                     .required()
                     .is_err()

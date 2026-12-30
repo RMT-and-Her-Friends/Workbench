@@ -22,7 +22,15 @@ fn major(m: &Value, service: &str) -> Option<u64> {
 
 pub(crate) fn package(settings: &Value) -> Result<(), String> {
     let spec = &settings["runtimeService"];
-    let published = spec["contract"].get("publisher").is_some();
+    let shared = spec.get("channels").is_some();
+    if shared
+        && !settings["requires"]["capabilities"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|v| v == channels::CAPABILITY))
+    {
+        return Err("共享服务须声明 services.channels.v1。".into());
+    }
+    let published = shared || spec["contract"].get("publisher").is_some();
     let consumer = &settings["frontend"];
     let needs = consumer.get("serviceContracts");
     if !published && needs.is_none() {
@@ -35,7 +43,12 @@ pub(crate) fn package(settings: &Value) -> Result<(), String> {
         return Err(INVALID.into());
     }
     if published {
-        rmt_service_contract::validate(&spec["contract"])?;
+        if shared {
+            channels::validate_table(spec)?;
+        }
+        for entry in Declaration::all(spec) {
+            rmt_service_contract::validate(entry.contract())?;
+        }
         if !spec["provides"].as_object().is_some_and(|m| {
             m.values()
                 .all(|v| matches!(v.as_u64(), Some(1..=9_007_199_254_740_991)))
@@ -141,9 +154,10 @@ fn compatible(
 ) -> Result<(), String> {
     const INCOMPATIBLE: &str = "提供方与所需的契约、主版本或方法权限不匹配。";
     let spec = provider.runtime.as_ref().ok_or(INCOMPATIBLE)?;
-    let access = Access::declared(manifest, service, version, &spec["contract"]);
+    let entry = Declaration::get(spec, service).ok_or(INCOMPATIBLE)?;
+    let access = Access::declared(manifest, service, version, entry.contract());
     if !provider.services_ready()
-        || spec["provides"][service] != version
+        || entry.version != version
         || !access.listed()
         || access.operations().is_empty()
     {

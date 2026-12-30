@@ -138,3 +138,20 @@ test('optional discovery cannot borrow a same-name service or tool source, even 
     assert.deepEqual(issues,[])
   }finally{host.dispose();updateServiceContracts([])}
 })
+
+test('shared packages use the exact method and event policy of the named channel',()=>{
+  const shared=source('instruments')
+  const first=shared.runtimeService.contract
+  const second={publisher:'sample.lab',contractId:'log',requires:['log.read'],operations:{publish:{timeout:400}}}
+  shared.runtimeService={provides:{meter:1,log:2},channels:{meter:{contract:first},log:{contract:second}}}
+  updateServiceContracts([shared])
+  try{
+    const selected=pin(shared)
+    assert.deepEqual(serviceContract('meter','publish',selected),{write:true,timeout:8500})
+    assert.deepEqual(serviceContract('log','publish',{...selected,version:2}),{write:false,timeout:400})
+    assert.equal(canSubscribe('meter',1,grants,shared.stamp,shared.activationId,reference),true)
+    assert.equal(canSubscribe('log',2,grants,shared.stamp,shared.activationId,second),false)
+    assert.equal(canSubscribe('log',2,['log.read'],shared.stamp,shared.activationId,second),true)
+    assert.equal(canSubscribe('log',2,['log.read'],shared.stamp,shared.activationId,reference),false)
+  }finally{updateServiceContracts([])}
+})

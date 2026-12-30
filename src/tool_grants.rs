@@ -73,14 +73,22 @@ pub struct Source {
     pub domain: Domain,
     caller: String,
     stamp: String,
+    channel: Option<String>,
 }
 impl Source {
     pub fn service(domain: Domain, caller: &str, stamp: &str) -> Self {
+        Self::scoped(domain, caller, stamp, None)
+    }
+    pub(crate) fn scoped(domain: Domain, caller: &str, stamp: &str, channel: Option<&str>) -> Self {
         Self {
             domain,
             caller: caller.into(),
             stamp: stamp.into(),
+            channel: channel.map(str::to_owned),
         }
+    }
+    pub(crate) fn channel(&self) -> Option<&str> {
+        self.channel.as_deref()
     }
     pub fn view() -> Self {
         Self::service(Domain::View, "", "")
@@ -89,7 +97,12 @@ impl Source {
         if self.domain == Domain::View {
             "view".into()
         } else {
-            format!("{}/{}/{}", self.domain.name(), self.caller, self.stamp)
+            let mut id = format!("{}/{}/{}", self.domain.name(), self.caller, self.stamp);
+            if let Some(channel) = &self.channel {
+                id.push('/');
+                id.push_str(channel);
+            }
+            id
         }
     }
     pub fn review(&self) -> String {
@@ -97,15 +110,19 @@ impl Source {
             "仅此插件自身的视图".into()
         } else {
             format!(
-                "{} · {}（修订 {}）",
+                "{} · {}{}（修订 {}）",
                 self.domain.label(),
                 self.caller,
+                self.channel
+                    .as_ref()
+                    .map(|name| format!(" / {name}"))
+                    .unwrap_or_default(),
                 self.stamp
             )
         }
     }
     pub fn same_caller(&self, other: &Self) -> bool {
-        self.domain == other.domain && self.caller == other.caller
+        self.domain == other.domain && self.caller == other.caller && self.channel == other.channel
     }
     pub fn matches(&self, caller: &str, stamp: &str) -> bool {
         self.caller == caller && self.stamp == stamp
@@ -128,7 +145,12 @@ impl TryFrom<String> for Source {
             .into_iter()
             .find(|d| *d != Domain::View && d.name() == domain)
             .ok_or(BAD)?;
-        let (caller, stamp) = rest.split_once('/').ok_or(BAD)?;
+        let (caller, tail) = rest.split_once('/').ok_or(BAD)?;
+        let (stamp, channel) = match tail.split_once('/') {
+            Some((stamp, id)) if valid_tool_id(id) => (stamp, Some(id.to_owned())),
+            Some(_) => return Err(BAD),
+            None => (tail, None),
+        };
         if !(1..=64).contains(&caller.len())
             || !caller
                 .bytes()
@@ -138,7 +160,10 @@ impl TryFrom<String> for Source {
         {
             return Err(BAD);
         }
-        Ok(Self::service(domain, caller, stamp))
+        Ok(Self {
+            channel,
+            ..Self::service(domain, caller, stamp)
+        })
     }
 }
 
@@ -158,11 +183,12 @@ impl Sources {
         sources.0.insert(Source::view(), Default::default());
         sources
     }
-    pub fn add(&mut self, caller: &str, stamp: &str, endpoint: &Endpoint, grant: ToolGrant) {
-        let source = Source::service(grant.set.domain(), caller, stamp);
+    pub fn add(&mut self, source: Source, endpoint: Endpoint, grant: ToolGrant) {
+        debug_assert_eq!(grant.set.domain(), source.domain);
+        debug_assert!(source.channel().is_none_or(|id| id == endpoint.service));
         self.0
             .entry(source)
-            .or_insert_with(|| (endpoint.clone(), vec![]))
+            .or_insert_with(|| (endpoint, vec![]))
             .1
             .push(grant);
     }
@@ -218,6 +244,9 @@ impl Sources {
                     // singleton. Never alias another installation to it.
                     if endpoint.publisher.is_none() {
                         row["service"] = json!(endpoint.service);
+                    }
+                    if let Some(channel) = &source.channel {
+                        row["channel"] = json!(channel);
                     }
                     row["endpoint"] = json!(endpoint);
                 }
@@ -491,6 +520,21 @@ mod tests {
         assert!(ToolGrant::parse(&json!({"local":"view"})).is_err());
         assert!(ToolGrant::parse(&json!({"local":"chat"})).is_err());
     }
+    #[test]
+    fn channel_sources_require_one_exact_component_and_never_alias_the_single_service() {
+        let stamp = "b".repeat(64);
+        let single = Source::service(Domain::Automation, "pair", &stamp);
+        let shared = Source::scoped(Domain::Automation, "pair", &stamp, Some("measure"));
+        let sibling = Source::scoped(Domain::Automation, "pair", &stamp, Some("export"));
+        assert_eq!(Source::try_from(shared.id()).unwrap(), shared);
+        assert!(!single.same_caller(&shared));
+        assert!(!sibling.same_caller(&shared));
+        for suffix in ["", "/", "measure/", "measure/export", "bad id", "."] {
+            assert!(Source::try_from(format!("{}/{suffix}", single.id())).is_err());
+        }
+        assert!(Source::try_from(format!("view/pair/{stamp}/measure")).is_err());
+    }
+
     #[test]
     fn a_service_can_only_narrow_a_host_source_by_exact_tool_identity() {
         let tool = json!({"plugin":"text-utils","server":"server","rawName":"count"});

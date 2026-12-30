@@ -338,16 +338,11 @@ fn delegated_service_has_no_direct_tool_handle_or_receipt_even_with_a_matching_s
         .unwrap();
     let data: Value = serde_json::from_slice(&fs::read(record.path()).unwrap()).unwrap();
     let id = data["records"][0]["receipt"]["id"].as_str().unwrap();
+    assert!(f.ext.tools.operation_status(&provider, grant, id).is_err());
     assert!(
         f.ext
             .tools
-            .operation_status(&provider.activation, grant, id)
-            .is_err()
-    );
-    assert!(
-        f.ext
-            .tools
-            .service_entries(&provider.activation, grant, None)
+            .service_entries(&provider, grant, None)
             .unwrap()
             .is_empty()
     );

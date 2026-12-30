@@ -17,7 +17,9 @@ use crate::domain::{
 };
 use crate::journal;
 use crate::permissions::{self, Book, Target};
-use crate::plugins::{self, Activation, Catalog, Instance, Launch, Publication};
+use crate::plugins::{
+    self, Activation, Catalog, Instance, Launch, Publication, service::Provider as ServiceProvider,
+};
 use crate::tool_grants::{Delegator, Domain, Source, Sources, ToolGrant, ToolSet};
 pub(crate) use instances::Monitor;
 use instances::{Binding, CallTracker, Endpoint, InstanceData, ManagedChild, Processes};
@@ -884,17 +886,10 @@ pub(crate) fn policy_sources(catalog: &Publication) -> Sources {
         let Ok(grants) = ToolGrant::parse(&provider.contract["toolSets"]) else {
             continue;
         };
-        let endpoint = crate::tool_grants::Endpoint {
-            service: provider.id,
-            version: provider.version,
-            publisher: provider.contract["publisher"].as_str().map(str::to_owned),
-            contract_id: provider.contract["contractId"].as_str().map(str::to_owned),
-        };
         for grant in grants.into_values() {
             sources.add(
-                &provider.activation.name,
-                &provider.activation.stamp,
-                &endpoint,
+                provider.tool_source(grant.set.domain()),
+                provider.tool_endpoint(),
                 grant,
             );
         }
@@ -1323,7 +1318,7 @@ impl Registry {
         &self,
         revision: u64,
         needs: &[crate::tool_grants::Dependency],
-        caller: &Activation,
+        caller: &ServiceProvider,
     ) -> Option<String> {
         if needs.is_empty() {
             return None;
@@ -1370,7 +1365,7 @@ impl Registry {
     }
     pub(crate) fn service_entries(
         self: &Arc<Self>,
-        caller: &Activation,
+        caller: &ServiceProvider,
         grant: &ToolGrant,
         monitor: Option<(&Value, &mut Monitor)>,
     ) -> Result<Vec<Entry>, String> {
@@ -1386,13 +1381,13 @@ impl Registry {
 
     pub(crate) fn operation_status(
         self: &Arc<Self>,
-        caller: &Activation,
+        caller: &ServiceProvider,
         grant: &ToolGrant,
         id: &str,
     ) -> Result<crate::domain::OperationReceipt, String> {
         // Resolve the current batch from host grants. A caller-provided
         // provider name or a historical batch is never proof of access.
-        let source = Source::service(grant.set.domain(), &caller.name, &caller.stamp);
+        let source = caller.tool_source(grant.set.domain());
         let owners = self
             .service_entries(caller, grant, None)?
             .iter()
@@ -1409,7 +1404,7 @@ impl Registry {
 
     pub(crate) fn delegated_entry(
         self: &Arc<Self>,
-        caller: &Activation,
+        caller: &ServiceProvider,
         grant: &ToolGrant,
         upstream: &Delegator,
     ) -> Result<(Entry, Arc<ActionGrant>), String> {

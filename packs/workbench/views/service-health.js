@@ -54,12 +54,34 @@ export function recoveryPlan(service){
   return {
     label:'检查并恢复',
     async prepare(){
-      const {ticket,force,health}=await send('prepare')
+      const {ticket,force,health,affected}=await send('prepare')
+      if(!Array.isArray(affected)||!affected.some(m=>m.instance===instance&&m.service===name)){
+        await send('cancel',ticket)
+        throw Error('未能核对本次恢复的影响范围，请刷新服务状态。')
+      }
       return {
-        service:{...service,health},force,
+        service:{...service,health},force,affected,
         cancel:()=>send('cancel',ticket),
         confirm:()=>send('confirm',ticket)
       }
     }
   }
+}
+
+export function processImpact({affected}){
+  const section=h('section','update-impact',h('strong','',
+    affected.length===1?'本次重启的服务':'共用同一进程，将一并重启的服务（'+affected.length+'）'))
+  section.dataset.role='recovery-impact'
+  for(const {service,version,instance,unresponsive,rejected,calls,tasks} of affected){
+    const title=service+' v'+version+' · 实例 '+instance.slice(0,12)
+    const state=rejected?'注册未通过':unresponsive?'持续无响应':''
+    const row=h('div','update-owner',h('bdi','',title),
+      line([state,tasks.length+' 个运行',calls+' 个请求'].filter(Boolean).join(' · '),unresponsive))
+    row.dataset.service=service
+    for(const {id,name} of tasks){
+      row.append(h('div','update-warning',h('bdi','',name),' · 任务 ',h('bdi','',id)))
+    }
+    section.append(row)
+  }
+  return section
 }

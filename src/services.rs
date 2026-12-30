@@ -9,6 +9,7 @@ mod discovery;
 mod health;
 mod recovery;
 pub(crate) use control::TaskChannel;
+pub(crate) use recovery::Reviews as RecoveryReviews;
 mod process;
 mod shortcuts;
 mod startup;
@@ -24,7 +25,7 @@ use crate::{
 use rmt_protocol::Request;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -47,7 +48,7 @@ pub struct Report {
 pub(crate) trait Delivery: Send + Sync {
     fn packet(&self, value: Value);
     fn task(&self, report: Report);
-    fn review(&self, stamp: &str, value: &Value);
+    fn review(&self, provider: &Provider, value: &Value);
     #[cfg(windows)]
     fn pick(&self, epoch: String, id: u64, image: bool) -> Result<(), String>;
     fn reject(&self, request: &Request, detail: String) {
@@ -66,7 +67,7 @@ impl Provider {
         if self.startup.after_discovery && !catalog.tools_ready() {
             return Some("正在加载服务所需的工具。".into());
         }
-        tools.missing_tool(catalog.revision, &self.startup.tools, &self.activation)
+        tools.missing_tool(catalog.revision, &self.startup.tools, self)
     }
     fn command(&self) -> Result<Command, String> {
         self.command_with(|name| std::env::var_os(name))
@@ -151,7 +152,9 @@ impl Provider {
         {
             return None;
         }
-        data["source"] = if self.contract["publisher"].is_string() {
+        data["source"] = if self.multiplexed {
+            json!(format!("service:{}:{}", self.activation.name, self.id))
+        } else if self.contract["publisher"].is_string() {
             json!(format!("service:{}", self.activation.name))
         } else {
             json!(source)
@@ -224,7 +227,11 @@ impl Check {
                 None => ready = false,
             }
         }
-        ready.then_some(true)
+        ready.then(|| {
+            self.probes
+                .iter_mut()
+                .all(worker::IdleProbe::reserve_admission)
+        })
     }
 }
 /// The WebView thread only sets a flag and wakes the owning supervisor.
@@ -269,6 +276,7 @@ pub struct Hub {
     allow_background: bool,
     retiring: HashMap<String, PendingRetirement>,
     recoveries: HashMap<Slot, recovery::Case>,
+    pub(crate) recovery_reviews: RecoveryReviews,
     check: Option<Check>,
     owners: Vec<OwnerCheck>,
     inspections: Vec<discovery::Inspection>,
@@ -297,6 +305,7 @@ impl Hub {
             allow_background,
             retiring: HashMap::new(),
             recoveries: HashMap::new(),
+            recovery_reviews: RecoveryReviews::default(),
             check: None,
             owners: Vec::new(),
             inspections: Vec::new(),
@@ -353,12 +362,35 @@ impl Hub {
                 return Err("服务正在替换，请重新发现".into());
             }
         } else {
-            let monitor = Arc::new(self.outcomes.connect(&p));
-            self.monitors.insert(id.clone(), monitor.clone());
-            self.workers
-                .insert(id.clone(), Worker::start(p, self, monitor)?);
+            let members = if p.multiplexed {
+                self.directory
+                    .snapshot()
+                    .runtimes()
+                    .into_iter()
+                    .filter(|other| other.activation == p.activation)
+                    .collect::<Vec<_>>()
+            } else {
+                vec![p.clone()]
+            };
+            if members.iter().any(|m| self.workers.contains_key(&m.slot())) {
+                return Err("服务组正在退出，请重新发现。".into());
+            }
+            let diagnostics = health::Diagnostics::default();
+            let mut endpoints = Vec::new();
+            for member in members {
+                let mut monitor = self.outcomes.connect(&member);
+                monitor.diagnostics = diagnostics.clone();
+                let monitor = Arc::new(monitor);
+                self.monitors.insert(member.slot(), monitor.clone());
+                endpoints.push((member, monitor));
+            }
+            for worker in Worker::start(p, endpoints, self, diagnostics)? {
+                self.workers.insert(worker.provider().slot(), worker);
+            }
         }
-        Ok(self.workers.get_mut(&id).unwrap())
+        self.workers
+            .get_mut(&id)
+            .ok_or_else(|| "启动的服务组缺少目标能力。".into())
     }
     pub fn maintain(&mut self) {
         self.maintenance = Instant::now() + Duration::from_millis(500);
@@ -373,7 +405,8 @@ impl Hub {
             if !w.finished() {
                 if self
                     .recoveries
-                    .get(id)
+                    .values()
+                    .find(|case| case.covers(id))
                     .is_none_or(recovery::Case::needs_heartbeat)
                 {
                     w.poll_health();
@@ -502,7 +535,8 @@ impl Hub {
                 let p = w.provider();
                 // A request-only service may be disconnected on explicit disable.
                 if name.as_ref().is_some_and(|n| {
-                    p.activation.name != *n || (!p.background && p.task_source.is_none())
+                    p.activation.name != *n
+                        || (!p.multiplexed && !p.background && p.task_source.is_none())
                 }) {
                     continue;
                 }

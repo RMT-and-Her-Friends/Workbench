@@ -164,34 +164,9 @@ impl Errors {
     }
 }
 
-pub(super) struct Monitor {
-    pub registration: std::sync::OnceLock<Result<rmt_service_contract::Registration, String>>,
-    pub instance: String,
-    pub activation: Activation,
-    pub unconfirmed: AtomicBool,
-    pulse: Mutex<Pulse>,
-    errors: Mutex<Errors>,
-    outstanding: Arc<Mutex<Outstanding>>,
-}
-
-impl Monitor {
-    fn new(activation: &Activation, outstanding: Arc<Mutex<Outstanding>>) -> Self {
-        Self {
-            registration: Default::default(),
-            instance: rmt_workbench::storage::unique(),
-            activation: activation.clone(),
-            unconfirmed: AtomicBool::new(false),
-            pulse: Mutex::default(),
-            errors: Mutex::default(),
-            outstanding,
-        }
-    }
-    pub fn rejection(&self) -> Option<&str> {
-        self.registration.get()?.as_ref().err().map(String::as_str)
-    }
-    pub fn registered(&self) -> Option<&rmt_service_contract::Registration> {
-        self.registration.get()?.as_ref().ok()
-    }
+#[derive(Clone, Default)]
+pub(super) struct Diagnostics(Arc<Mutex<Errors>>);
+impl Diagnostics {
     pub fn drain(&self, mut stream: impl Read) {
         let mut buf = [0u8; 8192];
         let mut line = Vec::with_capacity(256);
@@ -205,14 +180,44 @@ impl Monitor {
             for part in buf[..count].split_inclusive(|ch| *ch == b'\n') {
                 line.extend_from_slice(&part[..part.len().min(256 - line.len())]);
                 if part.last() == Some(&b'\n') {
-                    self.errors.lock().unwrap().record(&line, Instant::now());
+                    self.0.lock().unwrap().record(&line, Instant::now());
                     line.clear();
                 }
             }
         }
         if !line.is_empty() {
-            self.errors.lock().unwrap().record(&line, Instant::now());
+            self.0.lock().unwrap().record(&line, Instant::now());
         }
+    }
+}
+
+pub(super) struct Monitor {
+    pub registration: std::sync::OnceLock<Result<rmt_service_contract::Registration, String>>,
+    pub instance: String,
+    pub activation: Activation,
+    pub unconfirmed: AtomicBool,
+    pulse: Mutex<Pulse>,
+    pub(super) diagnostics: Diagnostics,
+    outstanding: Arc<Mutex<Outstanding>>,
+}
+
+impl Monitor {
+    fn new(activation: &Activation, outstanding: Arc<Mutex<Outstanding>>) -> Self {
+        Self {
+            registration: Default::default(),
+            instance: rmt_workbench::storage::unique(),
+            activation: activation.clone(),
+            unconfirmed: AtomicBool::new(false),
+            pulse: Mutex::default(),
+            diagnostics: Diagnostics::default(),
+            outstanding,
+        }
+    }
+    pub fn rejection(&self) -> Option<&str> {
+        self.registration.get()?.as_ref().err().map(String::as_str)
+    }
+    pub fn registered(&self) -> Option<&rmt_service_contract::Registration> {
+        self.registration.get()?.as_ref().ok()
     }
     pub fn failed(&self, reason: &'static str) {
         self.pulse.lock().unwrap().failure.get_or_insert(reason);
@@ -268,7 +273,7 @@ impl Monitor {
             "lastResponseMs":pulse.last.map(age),"missedProbes":pulse.missed,"reason":pulse.failure,
             "lastTimeout":pulse.timeout.map(|(kind,t)|json!({"kind":kind,"ageMs":age(t)})),
             "unknownWrites":writes.writes.len(),"moreUnknown":writes.overflow.is_some(),
-            "diagnostics":self.errors.lock().unwrap().view(now)})
+            "diagnostics":self.diagnostics.0.lock().unwrap().view(now)})
     }
 }
 
@@ -298,7 +303,7 @@ mod tests {
         let health = Monitor::new(&Activation::sample("test", "a"), Default::default());
         let input = "secret-ticket\nSyntaxError: request body\n".repeat(10000)
             + "&key=".repeat(100000).as_str();
-        health.drain(input.as_bytes());
+        health.diagnostics.drain(input.as_bytes());
         let view = health.view("terminated", 0, 0);
         assert!(!view.to_string().contains("secret"));
         assert!(!view.to_string().contains("key="));
@@ -306,7 +311,8 @@ mod tests {
         assert_eq!(view["diagnostics"].as_array().unwrap().len(), 8);
         assert!(
             health
-                .errors
+                .diagnostics
+                .0
                 .lock()
                 .unwrap()
                 .view(Instant::now() + DIAGNOSTIC_TTL)

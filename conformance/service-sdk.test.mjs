@@ -7,9 +7,8 @@ import {createInterface} from 'node:readline'
 import test from 'node:test'
 
 const sdk=new URL('../sdk/service.mjs',import.meta.url).href
-async function start(t,activate,hello={}){
-  const code='import {serve} from '+JSON.stringify(sdk)+';await serve("sample",1,'+activate.toString()+')'
-  const child=spawn(process.execPath,['--input-type=module','--eval',code],{windowsHide:true})
+function transport(t,code,cwd){
+  const child=spawn(process.execPath,['--input-type=module','--eval',code],{windowsHide:true,cwd})
   const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]()
   const exit=once(child,'close')
   let stderr=''
@@ -28,6 +27,12 @@ async function start(t,activate,hello={}){
     assert.equal(code,0,stderr)
     assert.equal(stderr,'')
   }
+  return {send,next,request,close}
+}
+
+async function start(t,activate,hello={}){
+  const code='import {serve} from '+JSON.stringify(sdk)+';await serve("sample",1,'+activate.toString()+')'
+  const {send,next,request,close}=transport(t,code)
   send({api:1,service:'sample',version:1,...hello})
   assert.deepEqual(await next(),{op:'ready',api:1,service:'sample'})
   return {send,next,request,close}
@@ -514,4 +519,80 @@ test('a pending quiesce blocks new task admissions even from a background hook',
   assert.deepEqual(await next(),{id:11,value:true})
   send({cancel:11})
   await close()
+})
+
+test('shared transport keeps registration, failure, cancellation and shutdown local to each channel',{timeout:8000},async t=>{
+  const {mkdtemp,writeFile,rm}=await import('node:fs/promises')
+  const {tmpdir}=await import('node:os')
+  const {join}=await import('node:path')
+  const dir=await mkdtemp(join(tmpdir(),'workbench-service-channels-'))
+  t.after(()=>rm(dir,{recursive:true,force:true,maxRetries:5}))
+  const names=['one','two','broken']
+  const channels=Object.fromEntries(names.map(id=>[id,{contract:{
+    publisher:'example',contractId:id,requires:['read'],operations:{show:{},wait:{}}
+  }}]))
+  await writeFile(join(dir,'plugin.json'),JSON.stringify({extensions:{'local.rmt.workbench':{runtimeService:{channels}}}}))
+  const {send,next,close}=transport(t,`import {serveChannels} from ${JSON.stringify(sdk)}
+    const activate=ctx=>{
+      ctx.register('show',()=>ctx.id)
+      ctx.register('wait',(_, {signal})=>new Promise(resolve=>{
+        signal.addEventListener('abort',()=>{if(!ctx.signal.aborted)ctx.emit('cancelled',ctx.id);resolve('late')})
+      }))
+    }
+    await serveChannels({
+      one:{version:1,activate},two:{version:2,activate},
+      broken:{version:1,activate(){throw Error('private startup data')}}
+    })`,dir)
+  send({api:1,channels:Object.fromEntries(names.map(service=>[service,
+    {api:1,registration:1,service,version:service==='two'?2:1}]))})
+  const frames=new Map()
+  for(const _ of names){
+    const {channel,frame}=await next()
+    frames.set(channel,frame)
+  }
+  assert.deepEqual(frames.get('broken'),{api:1,op:'rejected',service:'broken'})
+  for(const name of ['one','two']){
+    assert.equal(frames.get(name).registration.contractId,name)
+    send({channel:name,frame:{id:1,method:name+'.wait'}})
+  }
+  send({channel:'two',frame:{cancel:1}})
+  assert.deepEqual(await next(),{channel:'two',frame:{event:'two.cancelled',data:'two'}})
+  send({channel:'one',frame:{shutdown:true}})
+  send({channel:'two',frame:{id:2,method:'two.show'}})
+  assert.deepEqual(await next(),{channel:'two',frame:{id:2,value:'two'}})
+  await close()
+})
+
+test('the documented two-service manifest can grant both channels or just one',{timeout:8000},async t=>{
+  const {mkdtemp,readFile,writeFile,rm}=await import('node:fs/promises')
+  const {tmpdir}=await import('node:os')
+  const {join}=await import('node:path')
+  const dir=await mkdtemp(join(tmpdir(),'workbench-sdk-example-'))
+  t.after(()=>rm(dir,{recursive:true,force:true,maxRetries:5}))
+  const doc=await readFile(new URL('../docs/服务插件SDK.md',import.meta.url),'utf8')
+  const example=doc.split('## 同包提供多项服务\n')[1].split('\n## ')[0]
+  const raw=example.split('```json\n')[1].split('```')[0]
+  const code=example.split('```js\n')[1].split('```')[0].replace('./service.mjs',sdk)
+  await writeFile(join(dir,'plugin.json'),raw)
+  const plugin=JSON.parse(raw).extensions['local.rmt.workbench']
+  assert.deepEqual(plugin.requires.capabilities,['services.bindings.v1','services.channels.v1'])
+  const {provides}=plugin.runtimeService
+  for(const allowed of [['export','measure'],['measure']]){
+    const {send,next,close}=transport(t,code,dir)
+    send({api:1,channels:Object.fromEntries(allowed.map(service=>[service,
+      {api:1,registration:1,service,version:provides[service]}]))})
+    const opened=new Set()
+    for(const _ of allowed){
+      const {channel,frame}=await next()
+      opened.add(channel)
+      assert.equal(frame.registration.contractId,channel)
+      assert.equal(frame.version,provides[channel])
+    }
+    assert.deepEqual(opened,new Set(allowed))
+    for(const channel of allowed){
+      send({channel,frame:{id:1,method:channel+'.read',params:{}}})
+      assert.deepEqual(await next(),{channel,frame:{id:1,value:channel==='export'?'CSV':1}})
+    }
+    await close()
+  }
 })

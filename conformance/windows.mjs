@@ -257,11 +257,19 @@ function startProcess({ home, port, args = [], executable=exe }) {
 function reviewDecision(run,{kind,text}){
   if(reviewPipe&&process.env.RMT_TEST_SUITE==='service-bindings'&&typeof text==='string'){
     text=text.replaceAll('\r\n','\n')
-    if(kind==='binding'||kind==='enable'&&/插件　meter-(?:north|south|east|other|left|right)\n/.test(text)){
+    if(kind==='recovery'&&text.includes('插件　meter-pair\n')){
+      run.reviews.push({kind,text})
+      const deny=run.denyReview===kind
+      if(deny)delete run.denyReview
+      return !deny&&text.includes('Sample export')&&text.includes('Sample measure')&&text.includes('服务　measure\n')
+    }
+    if(kind==='binding'||kind==='enable'&&/插件　meter-(?:north|south|east|other|left|right|pair|client-(?:measure|export))\n/.test(text)){
       run.reviews.push({kind,text})
       if(kind==='enable')return true
       const deny=run.denyReview===kind
       if(deny)delete run.denyReview
+      if(/消费方　meter-client-(measure|export)　[a-f0-9]{64}\n服务　\1 v[12]\n契约　sample.lab \/ \1\n/.test(text))
+        return !deny&&/新选择　meter-pair　[a-f0-9]{64}\n/.test(text)
       return !deny&&/消费方　meter-(?:left|right)　[a-f0-9]{64}\n服务　meter v1\n契约　sample.lab \/ meter\n/.test(text)&&
         /新选择　(?:解除选择|meter-(?:north|south)　[a-f0-9]{64})\n/.test(text)
     }

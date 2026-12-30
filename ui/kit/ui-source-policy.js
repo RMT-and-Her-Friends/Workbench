@@ -6,16 +6,19 @@ const text=(value,max)=>typeof value==='string'&&value.length<=max?value.trim():
 // the caller separately from its presentation label.
 export function policyLabels(domains,plugins){
   for(const map of [sources,titles,help,inherited])for(const key of Object.keys(map))delete map[key]
-  for(const {id,set,label,caller,callerStamp,service,endpoint} of domains){
+  for(const {id,set,label,caller,callerStamp,service,endpoint,channel} of domains){
     const providers=set&&caller&&callerStamp?plugins.filter(p=>p.enabled&&p.compatible!==false&&
       p.name===caller&&p.stamp===callerStamp&&Object.hasOwn(p.runtimeService?.provides??{},endpoint?.service??service)):[]
-    const info=providers.length===1?providers[0].runtimeService.contract?.policySources?.[set]:null
+    const runtime=providers.length===1?providers[0].runtimeService:null
+    const entry=channel&&channel===endpoint?.service?runtime?.channels?.[channel]:runtime
+    const info=entry?.contract?.policySources?.[set]
     const name=text(info?.label,40)||label
-    const suffix=caller?' · '+caller:''
+    const origin=caller+(channel?' / '+channel:'')
+    const suffix=caller?' · '+origin:''
     sources[id]=name+suffix
     titles[id]=(text(info?.title,40)||name)+suffix
     inherited[id]=text(info?.inherited,40)
-    help[id]=caller?'调用包 '+caller+'（'+label+'）。':''
+    help[id]=caller?'调用包 '+origin+'（'+label+'）。':''
     help[id]+=text(info?.help,320)||'设置「'+label+'」范围内的工具调用权限。'
   }
   help.view='仅用于插件视图调用本插件的工具。自动判断时，本机只读或明确声明无破坏性的本地操作直接执行，其他操作先核对参数。'

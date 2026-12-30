@@ -284,3 +284,36 @@ test('one-shot delegation changes the registration and the binding required by o
   assert.equal(difference(writer,publicContract({})).level,'major')
   assert.ok(difference(publicContract({}),writer).reviews.some(r=>r.includes('delegatedOutputs')))
 })
+
+test('a breaking change inside a shared provider affects precisely its own contract major',()=>{
+  const role=id=>({permissions:[],taskSource:'same',contract:{publisher:'sample.lab',contractId:id,
+    requires:['clock.read'],operations:required,events:{tick:result}}})
+  const spec={runtimeService:{api:1,provides:{one:1,two:1},channels:{one:role('one'),two:role('two')}}}
+  const previous=publicContract(spec)
+  const changed=structuredClone(spec)
+  changed.runtimeService.channels.two.contract.operations={read:required.read}
+  changed.runtimeService.channels.one.permissions=['journal.write']
+  const current=publicContract(changed)
+  const drift=difference(previous,current)
+  assert.equal(drift.level,'major')
+  assert.deepEqual(drift.breaks,['service:two'])
+  assert.ok(drift.reasons.some(m=>m.includes('two')&&m.includes('stop')))
+  assert.ok(drift.reviews.some(m=>m.includes('one')&&m.includes('journal.write')))
+  assert.equal(previous.channels.one.registrationDigest,current.channels.one.registrationDigest)
+  assert.notEqual(previous.channels.two.registrationDigest,current.channels.two.registrationDigest)
+  const before={pair:{...sample('1.0.0','a'),contract:previous}}
+  const check=()=>checkContracts(assessContracts(new Map([['pair',sample('2.0.0','b')]]),before,
+    new Map([['pair',publicContract(changed)]]),{impacts:{pair:{version:'2.0.0',from:'1.0.0',
+      level:'major',reason:'remove operation',migration:'upgrade only the second client'}}}),'enforce')
+  assert.throws(check,error=>error.message.includes('provides.two')&&!error.message.includes('provides.one'))
+  changed.runtimeService.provides.two=2
+  assert.doesNotThrow(check)
+  const original=publicContract({runtimeService:{api:1,provides:{one:1},...role('one')}})
+  assert.equal(difference(original,previous).level,'minor')
+  const other=structuredClone(spec)
+  other.runtimeService.channels.one.contract.publisher='unrelated.lab'
+  assert.deepEqual(difference(previous,publicContract(other)).breaks,['service:one'])
+  const client=publisher=>publicContract({frontend:{api:1,uses:{one:1},
+    serviceContracts:{one:{publisher,contractId:'one'}}}})
+  assert.ok(difference(client('sample.lab'),client('unrelated.lab')).reviews.length)
+})

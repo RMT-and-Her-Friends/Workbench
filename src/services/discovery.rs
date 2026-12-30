@@ -139,6 +139,8 @@ impl Hub {
                             p,
                             consumer.map(|(_, m)| m),
                             sources.as_ref(),
+                            consumer.is_none()
+                                && request.params["reviewPlugin"] == p.activation.name,
                         )
                     })
                     .collect(),
@@ -161,6 +163,7 @@ impl Hub {
         p: &Provider,
         consumer: Option<&Value>,
         sources: Option<&crate::tool_grants::Sources>,
+        with_tasks: bool,
     ) -> Option<Value> {
         let slot = p.slot();
         let worker = self
@@ -213,7 +216,7 @@ impl Hub {
             info["startupIssue"] = json!(reason);
         }
         info["health"] = worker
-            .map(Worker::diagnostics)
+            .map(|w| w.diagnostics(with_tasks))
             .or_else(|| evidence.map(|h| h.view("terminated", 0, 0)))
             .unwrap_or_else(|| {
                 let blocked = self.unconfirmed(&slot);
@@ -221,7 +224,8 @@ impl Hub {
             });
         if let Some(case) = self
             .recoveries
-            .get(&slot)
+            .values()
+            .find(|case| case.covers(&slot))
             .filter(|r| r.activation == p.activation)
         {
             info["health"]["recovery"] = json!(case.status());
