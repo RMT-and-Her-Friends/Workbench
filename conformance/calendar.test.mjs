@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {hotkeyName,sameScope} from '../packs/macro/hotkeys.js'
+import {hotkeyName,canOverlap,legacyPeers} from '../packs/macro/hotkeys.js'
 import {intervalIssue,localStamp,parseStamp,nextInterval,calendarIssue,calendarName,calendarPreview,setRepeat} from '../packs/macro/calendar.js'
 
 const now = new Date(2027,0,3,9,0,15)
@@ -63,8 +63,17 @@ test('fixed interval phase is stable across reloads and covers the last allowed 
 test('shortcut names preserve old bindings and distinguish foreground scope',()=>{
   assert.equal(hotkeyName({key:'Q'}),'Q')
   assert.equal(hotkeyName({key:'Q',mode:'doublePress'}),'双击 Q')
-  assert.equal(sameScope(undefined,{title:'任意'}),true)
-  assert.equal(sameScope('A',{title:'A'}),true)
-  assert.equal(sameScope({class:'B',process:'test.exe'},{process:'TEST.exe',class:'B'}),true)
-  assert.equal(sameScope({title:'a'},{titleContains:'a'}),false)
+  assert.equal(canOverlap(undefined,{title:'任意'}),true)
+  assert.equal(canOverlap('A',{title:'A'}),true)
+  assert.equal(canOverlap({class:'B',process:'test.exe'},{process:'TEST.exe',class:'B'}),true)
+  assert.equal(canOverlap({title:'a'},{titleContains:'a'}),true)
+})
+
+test('仅预览旧版可能同时匹配的其他规则，单方确认不解锁另一方',()=>{
+  const t={kind:'hotkey',enabled:true,key:'F8',id:'a',window:{process:'Notes.exe',title:'abc'}}
+  const peers=legacyPeers(t,[{name:'乙',triggers:[t,
+    {...t,id:'b',window:{titleContains:'b'},sharing:'reviewed'},
+    {...t,id:'c',sharing:'new'},{...t,id:'d',enabled:false},
+    {...t,id:'e',window:{process:'other.exe'}},{...t,id:'f',window:{titleContains:'xyz'}}]}])
+  assert.deepEqual(peers,['乙 · F8 · {"titleContains":"b"}'])
 })

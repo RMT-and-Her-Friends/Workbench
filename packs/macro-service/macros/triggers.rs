@@ -380,6 +380,7 @@ pub(super) struct Scheduler {
 impl Drop for Scheduler {
     fn drop(&mut self) {
         self.cancel_samples();
+        self.shortcuts.unsubscribe(&mut self.keys);
     }
 }
 
@@ -473,14 +474,6 @@ impl Scheduler {
         self.startup_revision = None;
         // Keep the phase and baseline when autosaving unrelated edits.
         let mut previous = std::mem::take(&mut self.watches);
-        for watch in &previous {
-            if let Source::Hotkey(k) = &watch.binding.source
-                && watch.gesture.registered
-                && (paused || !bindings.contains(&watch.binding))
-            {
-                self.keys.unregister(&k.name);
-            }
-        }
         for binding in bindings {
             let permitted = self.grants.get(&binding.owner).cloned().unwrap_or_default();
             let old = previous
@@ -504,9 +497,7 @@ impl Scheduler {
                 s.cancel.store(true, Ordering::Release);
             }
         }
-        if self.watches.is_empty() && self.denied.is_empty() {
-            self.user_paused = false;
-        }
+
         self.arm(running);
     }
 
@@ -716,8 +707,8 @@ impl Scheduler {
     }
 
     pub(super) fn started_job(&mut self, owner: &str, id: &str, automatic: bool, available: usize) {
-        self.mark_toggle_boundary(owner);
         self.shortcuts.started(owner, id, automatic);
+        self.mark_boundary(id);
         self.started(owner, available);
     }
 
@@ -741,8 +732,9 @@ impl Scheduler {
     // replaying the busy interval or skipping a whole idle polling interval.
     pub fn finished(&mut self, owner: &str, id: &str) -> bool {
         // A still-queued stop must never become a fresh start after reaping.
-        self.mark_toggle_boundary(owner);
+        self.mark_boundary(id);
         self.shortcuts.finished(id);
+        self.refresh_shortcuts(true);
         if self.paused() {
             return false;
         }
@@ -963,15 +955,25 @@ impl Scheduler {
     ) {
         self.shortcuts.releases(runs, Hotkeys::held);
         let key_status = self.refresh_shortcuts(false);
-        let messages = self.keys.drain();
+        let messages = match self.keys.drain_checked() {
+            Ok(events) => events,
+            Err(_) => {
+                self.shortcuts.stop_controlled(runs);
+                self.offers.clear();
+                for w in &mut self.watches {
+                    w.gesture.reset();
+                }
+                return;
+            }
+        };
         let now = Instant::now();
         if self.expire_offers(now, runs) || key_status {
             emit("macro.triggers", self.status());
         }
+        let pressed = self.shortcuts_due(now, &messages, runs, Hotkeys::held);
         if !self.active() {
             return;
         }
-        let pressed = self.shortcuts_due(now, &messages, runs, Hotkeys::held);
         let (edges, mut changed) = self.collect_samples(now, |w| Ok(w.detector(registry)?.source));
         changed |= self.start_samples(now, runs, |w, busy| Sample::start(w, busy, registry));
         if changed {

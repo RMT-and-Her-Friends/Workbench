@@ -1653,7 +1653,7 @@ export function initMacros(config){
     const item=active
     const issue=definitionIssue(item.action)
     if(issue)return notify(issue)
-    editTriggers({item,library,uuid,tools:contributions(),pickers,errors:monitoring.errors,save:async (triggers,maxRunSeconds)=>{
+    editTriggers({item,library,uuid,tools:contributions(),pickers,errors:monitoring.errors,save:async (triggers,maxRunSeconds,maxInstances)=>{
       if(!await persist())throw new Error(state.error)
       await exclusively(async()=>{
         await state.saveTriggers(item,triggers,maxRunSeconds,()=>{
@@ -1662,7 +1662,7 @@ export function initMacros(config){
           libraryTree()
           triggerButtons()
           if(legacyHost&&enabled(item).length)notify(upgrade)
-        })
+        },maxInstances)
       })
       return true
     }})

@@ -7,7 +7,7 @@ use crate::macros::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -26,6 +26,14 @@ pub(super) struct Shortcut {
     pub name: String,
     pub window: Option<Value>,
     pub mode: Mode,
+    sharing: Sharing,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Sharing {
+    Legacy,
+    Reviewed,
+    New,
 }
 
 impl Shortcut {
@@ -62,7 +70,18 @@ impl Shortcut {
             Some("toggle") => Mode::Toggle,
             _ => return Err(INVALID.into()),
         };
-        Ok(Self { name, window, mode })
+        let sharing = match t.get("sharing") {
+            None => Sharing::Legacy,
+            Some(v) if v == "new" => Sharing::New,
+            Some(v) if v == "reviewed" => Sharing::Reviewed,
+            _ => return Err(INVALID.into()),
+        };
+        Ok(Self {
+            name,
+            window,
+            mode,
+            sharing,
+        })
     }
 
     fn matches(&self, front: Option<&Value>) -> bool {
@@ -76,7 +95,7 @@ impl Shortcut {
 pub(super) struct Gesture {
     pub registered: bool,
     first: Option<Instant>,
-    toggle_boundary: Option<u64>,
+    boundary: Option<u64>,
 }
 
 impl Gesture {
@@ -150,14 +169,21 @@ fn foreground() -> Option<Value> {
 #[derive(Default)]
 pub(super) struct Shortcuts {
     scoped: bool,
+    subscribed: HashSet<String>,
+
     front: Option<Value>,
     // Associate a control with the successful launch, never with the current
     // occupant of a macro slot. A later manual run must not be stopped by it.
     pending: Option<(String, Shortcut)>,
-    active: HashMap<String, (String, String, Shortcut)>,
+    active: HashMap<String, (String, String, Shortcut, u64)>,
 }
 
 impl Shortcuts {
+    pub fn unsubscribe(&mut self, keys: &mut Hotkeys) {
+        for key in self.subscribed.drain() {
+            keys.unregister(&key);
+        }
+    }
     pub fn claimed(&mut self, id: &str, t: &Value) -> Result<(), String> {
         self.pending = None;
         if t["kind"] != "hotkey" {
@@ -185,14 +211,25 @@ impl Shortcuts {
             && automatic
         {
             self.active
-                .insert(job.into(), (owner.into(), rule, shortcut));
+                .insert(job.into(), (owner.into(), rule, shortcut, hotkeys::tick()));
         }
     }
     pub fn finished(&mut self, job: &str) {
         self.active.remove(job);
     }
+    pub fn stop_controlled(&self, runs: &Runs) {
+        for (job, (owner, _, _, _)) in &self.active {
+            if runs
+                .by_id
+                .get(job)
+                .is_some_and(|r| r.owner.as_ref() == Some(owner))
+            {
+                let _ = runs.control("macro.stop", &json!({"id":job}));
+            }
+        }
+    }
     pub fn releases(&mut self, runs: &Runs, held: impl Fn(&str) -> bool) {
-        self.active.retain(|id, (owner, _, shortcut)| {
+        self.active.retain(|id, (owner, _, shortcut, _)| {
             if runs
                 .by_id
                 .get(id)
@@ -210,13 +247,17 @@ impl Shortcuts {
 }
 
 impl Scheduler {
-    pub(super) fn mark_toggle_boundary(&mut self, owner: &str) {
+    pub(super) fn mark_boundary(&mut self, job: &str) {
+        let Some((owner, trigger, original, _)) = self.shortcuts.active.get(job) else {
+            return;
+        };
         let tick = hotkeys::tick();
         for w in &mut self.watches {
-            if w.binding.owner == owner
-                && matches!(&w.binding.source, Source::Hotkey(k) if k.mode == Mode::Toggle)
+            if &w.binding.owner == owner
+                && &w.binding.id == trigger
+                && matches!(&w.binding.source, Source::Hotkey(k) if k == original)
             {
-                w.gesture.toggle_boundary = Some(tick);
+                w.gesture.boundary = Some(tick);
             }
         }
     }
@@ -244,28 +285,32 @@ impl Scheduler {
         self.shortcuts.front = front;
         let paused = self.paused();
         let current = self.shortcuts.front.as_ref();
-        let mut counts = HashMap::new();
+        // Only original rules contributed to the old suppression. Reviewing one
+        // rule must not implicitly approve the other half of the overlap.
+        let mut legacy = HashMap::new();
+        let mut needed = HashSet::new();
+        for (_, _, k, _) in self.shortcuts.active.values() {
+            needed.insert(k.name.clone());
+        }
         for w in &self.watches {
             if let Source::Hotkey(k) = &w.binding.source
                 && !paused
                 && k.matches(current)
+                && k.sharing != Sharing::New
             {
-                *counts.entry(k.name.clone()).or_insert(0usize) += 1;
+                *legacy.entry(k.name.clone()).or_insert(0usize) += 1;
             }
         }
         let mut changed = false;
-        // Release obsolete keys first. Distinct foreground filters may reuse a
-        // shortcut; if several match, leave the key with the application.
         for w in &mut self.watches {
             let Source::Hotkey(k) = &w.binding.source else {
                 continue;
             };
             let eligible = !paused && k.matches(current);
-            let ambiguous = eligible && counts.get(&k.name) != Some(&1);
-            if !eligible || ambiguous || (moved && k.window.is_some()) {
-                if w.gesture.registered {
-                    self.keys.unregister(&k.name)
-                }
+            let review = eligible
+                && k.sharing == Sharing::Legacy
+                && legacy.get(&k.name).is_some_and(|n| *n > 1);
+            if !eligible || review || (moved && k.window.is_some()) {
                 w.gesture = Gesture::default();
                 if let Some(offers) = self.offers.get_mut(&w.binding.owner) {
                     offers.retain(|o| o.trigger_id != w.binding.id);
@@ -273,25 +318,55 @@ impl Scheduler {
                         self.offers.remove(&w.binding.owner);
                     }
                 }
-                let error = ambiguous
-                    .then(|| format!("当前窗口同时匹配多条 {} 规则，请缩小窗口范围。", k.name));
+            }
+            if eligible && !review {
+                needed.insert(k.name.clone());
+            } else {
+                let error = review.then(|| {
+                    format!(
+                        "{} 旧规则在当前窗口重叠，请在触发器中预览并确认新增执行。",
+                        k.name
+                    )
+                });
                 changed |= w.error != error;
                 w.error = error;
+            }
+        }
+        let subscribed = &mut self.shortcuts.subscribed;
+        subscribed.retain(|key| {
+            if needed.contains(key) {
+                return true;
+            }
+            self.keys.unregister(key);
+            false
+        });
+        let mut failed = HashMap::new();
+        for key in needed.difference(subscribed) {
+            if let Err(e) = self.keys.register(key) {
+                failed.insert(key.clone(), e);
             }
         }
         for w in &mut self.watches {
-            if let Source::Hotkey(k) = &w.binding.source
-                && !paused
-                && !w.gesture.registered
-                && counts.get(&k.name) == Some(&1)
-                && k.matches(current)
+            let Source::Hotkey(k) = &w.binding.source else {
+                continue;
+            };
+            if paused
+                || !k.matches(current)
+                || (k.sharing == Sharing::Legacy && legacy.get(&k.name).is_some_and(|n| *n > 1))
             {
-                let error = self.keys.register(&k.name).err();
-                w.gesture.registered = error.is_none();
-                changed |= w.error != error;
-                w.error = error;
+                continue;
             }
+            let error = failed.get(&k.name).cloned();
+            if !w.gesture.registered && error.is_none() {
+                // A shared subscription may have older events in its queue.
+                w.gesture.boundary = Some(hotkeys::tick());
+            }
+            w.gesture.registered = error.is_none();
+            changed |= w.error != error;
+            w.error = error;
         }
+        needed.retain(|k| !failed.contains_key(k));
+        *subscribed = needed;
         changed
     }
 
@@ -302,6 +377,23 @@ impl Scheduler {
         runs: &Runs,
         held: impl Fn(&str) -> bool,
     ) -> Vec<String> {
+        // Stops survive loss of focus, pause, edits and deletion. Process them
+        // before evaluating any starts, even when there are no watches left.
+        for (job, (owner, _, k, start)) in &self.shortcuts.active {
+            // A second non-repeating press proves the previous hold ended
+            // even if both edges occurred between two polls.
+            if presses.iter().any(|p| p.key == k.name && p.tick > *start)
+                && runs
+                    .by_id
+                    .get(job)
+                    .is_some_and(|r| r.owner.as_ref() == Some(owner))
+            {
+                let _ = runs.control("macro.stop", &json!({"id":job}));
+            }
+        }
+        if self.paused() {
+            return vec![];
+        }
         let mut due = vec![];
         for w in &mut self.watches {
             let Source::Hotkey(k) = &w.binding.source else {
@@ -314,29 +406,17 @@ impl Scheduler {
             let id = &w.binding.id;
             // Hotkeys::drain already rejects retired registration IDs. An
             // event on a run boundary cannot safely target either instance.
-            let boundary = w.gesture.toggle_boundary;
-            let mut presses = presses
+            let boundary = w.gesture.boundary;
+            let presses = presses
                 .iter()
                 .filter(|p| p.key == k.name && boundary.is_none_or(|tick| p.tick > tick));
             if k.mode == Mode::Toggle
-                && let Some((job, _)) =
-                    self.shortcuts
-                        .active
-                        .iter()
-                        .find(|(_, (original_owner, trigger, original))| {
-                            original_owner == owner && trigger == id && original == k
-                        })
+                && self
+                    .shortcuts
+                    .active
+                    .values()
+                    .any(|(o, t, original, _)| o == owner && t == id && original == k)
             {
-                // Every press while this instance owns the key means stop.
-                // Coalesce duplicates, including batches straddling the TTL.
-                if presses.next().is_some()
-                    && runs
-                        .by_id
-                        .get(job)
-                        .is_some_and(|run| run.owner.as_ref() == Some(owner))
-                {
-                    let _ = runs.control("macro.stop", &json!({"id":job}));
-                }
                 continue;
             }
             let events = presses
@@ -358,19 +438,6 @@ impl Scheduler {
                             self.offers.remove(owner);
                         }
                     }
-                    continue;
-                }
-                if k.mode == Mode::Hold
-                    && fire
-                    && let Some((job, _)) = self.shortcuts.active.iter().find(
-                        |(_, (original_owner, trigger, original))| {
-                            original_owner == owner && trigger == id && original == k
-                        },
-                    )
-                {
-                    let _ = runs.control("macro.stop", &json!({"id":job}));
-                    let job = job.clone();
-                    self.shortcuts.active.remove(&job);
                     continue;
                 }
             }
@@ -399,6 +466,7 @@ mod tests {
             .into_iter()
             .map(Watch::new)
             .collect();
+        s.shortcuts.subscribed.insert("F15".into());
         s.watches[0].gesture.registered = true;
         s
     }
@@ -491,7 +559,7 @@ mod tests {
         let started = runs.track("job", Some("m"));
         s.shortcuts.claimed("t", &rule("toggle")).unwrap();
         s.started_job("m", "job", true, 0);
-        s.watches[0].gesture.toggle_boundary = Some(100);
+        s.shortcuts.active.get_mut("job").unwrap().3 = 100;
         assert!(
             s.shortcuts_due(late, &[event(now, 101)], &runs, |_| true)
                 .is_empty()
@@ -504,7 +572,7 @@ mod tests {
 
         s.finished("m", "job");
         runs.by_id.remove("job");
-        s.watches[0].gesture.toggle_boundary = Some(103);
+        s.watches[0].gesture.boundary = Some(103);
         assert!(
             s.shortcuts_due(late, &[event(late, 102)], &runs, |_| true)
                 .is_empty()
@@ -528,7 +596,7 @@ mod tests {
         runs.by_id["job"].control.finish(&mut Ok(None));
         s.finished("m", "job");
         runs.by_id.remove("job");
-        let end = s.watches[0].gesture.toggle_boundary.unwrap();
+        let end = s.watches[0].gesture.boundary.unwrap();
         assert!(
             s.shortcuts_due(now, &[event(now, end)], &runs, |_| true)
                 .is_empty()
@@ -542,7 +610,7 @@ mod tests {
         let replacement = runs.track("job", Some("m"));
         s.shortcuts.claimed("t", &rule("toggle")).unwrap();
         s.started_job("m", "job", true, 0);
-        let start = s.watches[0].gesture.toggle_boundary.unwrap();
+        let start = s.watches[0].gesture.boundary.unwrap();
         let stale = [event(now, end), event(late, start)];
         assert!(s.shortcuts_due(late, &stale, &runs, |_| true).is_empty());
         assert!(!replacement.load(Ordering::Acquire));
@@ -631,7 +699,80 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_window_rules_suspend_the_key_instead_of_choosing_a_macro() {
+    fn shared_key_fans_out_in_order_and_reviews_are_individual() {
+        let mut lib = json!({"items":[]});
+        for (id, mode) in [
+            ("a", "press"),
+            ("b", "doublePress"),
+            ("c", "toggle"),
+            ("d", "hold"),
+        ] {
+            let mut t = rule(mode);
+            t["id"] = json!(id);
+            t["sharing"] = json!("new");
+            lib["items"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"kind":"macro","id":id,"triggers":[t]}));
+        }
+        let mut s = Scheduler::default();
+        s.shortcuts.subscribed.insert("F15".into());
+        s.configure(bindings(&lib).unwrap(), false);
+        assert_eq!(s.shortcuts.subscribed.len(), 1);
+        let runs = Runs::default();
+        let now = Instant::now();
+        assert_eq!(
+            s.shortcuts_due(now, &[press(now)], &runs, |_| true),
+            ["a", "c", "d"]
+        );
+        assert_eq!(
+            s.shortcuts_due(now, &[press(now)], &runs, |_| true),
+            ["a", "b", "c", "d"]
+        );
+        for i in 0..2 {
+            lib["items"][i]["triggers"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("sharing");
+        }
+        s.configure(bindings(&lib).unwrap(), false);
+        assert_eq!(
+            s.shortcuts_due(now, &[press(now)], &runs, |_| true),
+            ["c", "d"]
+        );
+        lib["items"][0]["triggers"][0]["sharing"] = json!("reviewed");
+        s.configure(bindings(&lib).unwrap(), false);
+        assert_eq!(
+            s.shortcuts_due(now, &[press(now)], &runs, |_| true),
+            ["a", "c", "d"]
+        );
+        assert!(s.watches[1].error.is_some());
+    }
+
+    #[test]
+    fn paused_or_deleted_toggle_can_still_stop_only_its_original_job() {
+        let mut s = scheduler("toggle");
+        let mut runs = Runs::default();
+        let original = runs.track("job", Some("m"));
+        let manual = runs.track("manual", Some("other"));
+        s.shortcuts.claimed("t", &rule("toggle")).unwrap();
+        s.started_job("m", "job", true, 0);
+        s.pause(true, true);
+        s.configure(vec![], true);
+        assert!(s.shortcuts.subscribed.contains("F15"));
+        let now = Instant::now();
+        assert!(
+            s.shortcuts_due(now, &[press(now)], &runs, |_| true)
+                .is_empty()
+        );
+        assert!(original.load(Ordering::Acquire));
+        assert!(!manual.load(Ordering::Acquire));
+        s.finished("m", "job");
+        assert!(s.shortcuts.subscribed.is_empty());
+    }
+
+    #[test]
+    fn legacy_overlap_requires_review_only_in_the_matching_window() {
         let mut first = rule("press");
         first["window"] = json!({"process":"Notes.exe"});
         let mut second = rule("press");

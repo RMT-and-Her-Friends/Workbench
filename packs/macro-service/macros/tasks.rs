@@ -756,7 +756,6 @@ pub(super) mod tests {
         assert!(other.load(Ordering::Acquire));
     }
 
-    #[cfg(windows)]
     pub(in crate::macros) fn finish_cancelled(pool: &Pool, id: &str) {
         assert_eq!(pool.finish(id, Err(CANCELLED.into())).end, End::Stopped);
     }
