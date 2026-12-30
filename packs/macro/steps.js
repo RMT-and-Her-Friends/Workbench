@@ -1,3 +1,4 @@
+import {stepDefaults} from './action-defaults.js'
 import {h,icon} from '../../sdk/core.js'
 import {bindingIssue,offerDefinition,savedDefinition,toolIdentity as identity} from './tool-definition.js'
 import {windowLabel} from './window.js'
@@ -519,7 +520,7 @@ function reviewDefinition(n,spec,accept){
     accept()
   })
 }
-export function editor({uuid,change,render,pickers,openMacro,lookupMacro,getBindings,extract,links,expansions,evidenceAware}){
+export function editor({uuid,change,render,current,pickers,openMacro,lookupMacro,getBindings,extract,links,expansions,evidenceAware}){
   const opened=new Set()
   const groups=groupViews()
   let callTargets
@@ -672,7 +673,15 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro,getBind
         warning.title=warning.textContent
         card.classList.toggle('has-issue',!!warning.textContent)
       }
-      const edit=()=>{update();change()}
+      let previousArgs=n.inheritFields?structuredClone(n.args):null
+      const edit=()=>{
+        if(previousArgs&&n.inheritFields){
+          n.inheritFields=n.inheritFields.filter(k=>JSON.stringify(n.args[k])===JSON.stringify(previousArgs[k]))
+          if(!n.inheritFields.length)delete n.inheritFields
+          previousArgs=structuredClone(n.args)
+        }
+        update();change()
+      }
       update()
       if(!comment)toggle.append(tag,warning,icon('down'))
       const move=(list2,to)=>{
@@ -787,6 +796,10 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro,getBind
           const removed=n.probe&&spec.flow?.probe!==true
           if(removed||((n.kind==='tool'||n.kind==='flow')&&offerDefinition(n,spec)))body.append(reviewDefinition(n,spec,()=>{change();render()}))
           body.append(data)
+          if(n.kind==='tool'&&current){
+            const {library,item}=current()
+            body.append(stepDefaults({node:n,spec,library,item,tools:macroTools(),button,validate:validateArgs,commit(){change();render()}}))
+          }
           if(spec.flow?.probe===true){
             const panel=probeEditor(n,data,edit)
             if(panel)body.append(panel)

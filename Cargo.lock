@@ -2123,7 +2123,7 @@ dependencies = [
 
 [[package]]
 name = "rmt-input"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rmt-mcp-server",
  "rmt-window",

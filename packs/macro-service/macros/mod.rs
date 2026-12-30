@@ -2,6 +2,7 @@
 mod access;
 pub(crate) mod action;
 mod control;
+mod defaults;
 mod hotkeys;
 mod inline;
 mod input_links;

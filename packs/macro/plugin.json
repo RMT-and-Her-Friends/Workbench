@@ -69,6 +69,7 @@
           "action-library.js",
           "features.js",
           "action-catalog.js",
+          "action-defaults.js",
           "action-links.js",
           "action.js",
           "array-rows.js",

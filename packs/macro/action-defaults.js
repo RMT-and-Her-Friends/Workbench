@@ -1,0 +1,171 @@
+import {savedDefinition} from './tool-definition.js'
+import {h} from '../../sdk/core.js'
+
+export const bindingKey=spec=>JSON.stringify([spec.plugin,spec.server,spec.rawName,savedDefinition(spec)])
+export function inheritable(spec){
+  const fields=spec?.macro?.inheritable
+  return Array.isArray(fields)?fields.filter(k=>typeof k==='string'&&Object.hasOwn(spec.parameters?.properties??{},k)&&
+    !Object.hasOwn(spec.parameters.properties[k],'const')&&!['__proto__','constructor','prototype'].includes(k)):[]
+}
+export function effective(library,item,spec,field){
+  const key=bindingKey(spec)
+  for(let at=item;at;at=library.items.find(m=>m.id===at.parent)){
+    const args=at.actionDefaults?.[key]
+    if(args&&Object.hasOwn(args,field))return {source:at.name,value:args[field]}
+  }
+  const defaults=library.settings?.actionDefaults?.[key]
+  if(defaults&&Object.hasOwn(defaults,field))return {source:'宏设置',value:defaults[field]}
+  return {source:spec.plugin,value:spec.parameters.properties[field].default}
+}
+const pretty=value=>value===undefined?'未指定':JSON.stringify(value)
+export function setField(args,key,value){
+  if(value===undefined)delete args[key]
+  else args[key]=structuredClone(value)
+}
+export function sameContract(a,b){
+  const x=a.macro?.actionContract,y=b.macro?.actionContract
+  return !!(x?.publisher&&x.id&&Number.isInteger(x.major)&&x.major>0&&y?.publisher===x.publisher&&y.id===x.id&&y.major===x.major)
+}
+export function stepDefaults({node,spec,library,item,tools,commit,validate,button}){
+  const panel=h('details','mt-inherit',h('summary','','执行提供方与参数来源'))
+  panel.append(h('p','',spec.plugin+' / '+spec.server+' / '+spec.rawName))
+  const fields=inheritable(spec)
+  for(const key of fields){
+    const {value,source}=effective(library,item,spec,key)
+    const linked=node.inheritFields?.includes(key)
+    const different=pretty(node.args[key])!==pretty(value)
+    const text=key+' · '+(linked?source:'本步骤')+' '+pretty(node.args[key])
+    const toggle=button('inherit-parameter',linked&&!different?'改为本步独立值':'继承 '+source+' '+pretty(value),()=>{
+      const names=new Set(node.inheritFields??[])
+      if(linked&&!different)names.delete(key)
+      else {names.add(key);setField(node.args,key,value)}
+      if(names.size)node.inheritFields=[...names]
+      else delete node.inheritFields
+      commit()
+    })
+    panel.append(h('div','mt-line',text,toggle))
+  }
+  for(const other of tools.filter(t=>t!==spec&&!t.blocked&&!t.flow&&sameContract(spec,t)&&bindingKey(t)!==bindingKey(spec))){
+    const target=h('details','',h('summary','','切换至 '+other.plugin+' / '+other.server+' / '+other.rawName))
+    const replacement={...node,plugin:other.plugin,server:other.server,rawName:other.rawName,definition:savedDefinition(other),title:other.title||other.rawName}
+    delete replacement.inheritFields
+    const problem=validate(replacement,other)
+    target.append(h('p','','保留以下参数为独立值，重新核对目标与授权。声明的契约相同，尚未验证行为。'),h('pre','',pretty(node.args)))
+    if(problem)target.append(h('p','',problem))
+    else target.append(button('switch-provider','确认切换本步骤',()=>{
+      Object.assign(node,replacement)
+      delete node.inheritFields
+      commit()
+    }))
+    panel.append(target)
+  }
+  return panel
+}
+
+export function defaultEditor(library,tools,path,changed){
+  const available=tools.filter(t=>!t.flow&&inheritable(t).length)
+  const panel=h('details','mt-inherit',h('summary','','动作默认参数与执行目标'))
+  const scope=h('select'),action=h('select'),rows=h('div')
+  scope.ariaLabel='默认值范围'
+  action.ariaLabel='动作提供方'
+  scope.add(new Option('宏设置',''))
+  for(const item of library.items)scope.add(new Option(path(item).join(' / '),item.id))
+  for(const [i,t] of available.entries())action.add(new Option(t.plugin+' / '+(t.title||t.rawName),i))
+  panel.append(h('div','mt-line',scope,action),h('p','','填写 JSON 值，字符串需要双引号。留空恢复继承。只有步骤中明确选择继承的参数会随之改变。'),rows)
+  const edits=new Map()
+  let sync=()=>true
+  function show(){
+    const spec=available[action.value]
+    if(!spec){rows.textContent='没有已声明可继承参数的动作。';return}
+    const owner=library.items.find(i=>i.id===scope.value)
+    const key=bindingKey(spec)
+    const id=owner?.id??''
+    const defaults=edits.get(id)??structuredClone((owner??library.settings)?.actionDefaults??{})
+    rows.replaceChildren()
+    const checks=[]
+    for(const name of inheritable(spec)){
+      const rule=spec.parameters.properties[name]
+      const value=defaults[key]?.[name]
+      const field=h('input')
+      field.ariaLabel=name
+      field.placeholder='留空向上继承'
+      field.value=value===undefined?'':JSON.stringify(value)
+      const status=h('small')
+      const refresh=()=>{
+        const lib=draft()
+        const result=effective(lib,owner?lib.items.find(i=>i.id===id):null,spec,name)
+        status.textContent=result.source+' · '+pretty(result.value)
+      }
+      if(rule.enum)field.title=rule.enum.map(pretty).join(' / ')
+      field.oninput=()=>{
+        let next
+        try{next=field.value.trim()?JSON.parse(field.value):undefined}
+        catch{field.setCustomValidity('请输入有效 JSON 值');field.reportValidity();return}
+        if(next!==undefined&&((rule.enum&&!rule.enum.includes(next))||
+            (rule.type==='integer'&&!Number.isInteger(next))||
+            (rule.type==='boolean'&&typeof next!=='boolean')||
+            (rule.type==='string'&&typeof next!=='string'&&!(name==='window_id'&&next?.$window))||
+            next<rule.minimum||next>rule.maximum)){
+          field.setCustomValidity('请核对参数类型、范围或可选值')
+          field.reportValidity()
+          return
+        }
+        field.setCustomValidity('')
+        edits.set(id,defaults)
+        setField(defaults[key]??={},name,next)
+        changed()
+        refresh()
+      }
+      checks.push(field)
+      rows.append(h('label','mt-line',rule.title||name,field,status))
+      refresh()
+    }
+    sync=()=>checks.every(el=>el.reportValidity())
+  }
+  function draft(){
+    return {...library,settings:{...library.settings,actionDefaults:edits.get('')??library.settings?.actionDefaults},
+      items:library.items.map(m=>edits.has(m.id)?{...m,actionDefaults:edits.get(m.id)}:{...m})}
+  }
+  let previous=[scope.value,action.value]
+  scope.onchange=action.onchange=()=>{
+    if(!sync()){[scope.value,action.value]=previous;return}
+    previous=[scope.value,action.value]
+    show()
+  }
+  show()
+  return {panel,draft,valid:()=>sync()!==false}
+}
+
+
+// Only touch linked fields on executable tool nodes. A tool-shaped literal
+// in args is data. Keep the original tree intact until the write receipt.
+export function previewDefaults(draft,tools,walk,validate){
+  const changes=[]
+  const specs=new Map(tools.map(t=>[bindingKey(t),t]))
+  for(const item of draft.items){
+    if(item.kind!=='macro')continue
+    const steps=structuredClone(item.steps)
+    const count=changes.length
+    walk(steps,(node,order)=>{
+      if(node.kind!=='tool'||!Array.isArray(node.inheritFields))return
+      const spec=specs.get(bindingKey(node))
+      if(!spec)return
+      const allowed=inheritable(spec)
+      node.args=structuredClone(node.args)
+      const before=changes.length
+      for(const field of node.inheritFields){
+        if(!allowed.includes(field))continue
+        const {value,source}=effective(draft,item,spec,field)
+        if(pretty(value)===pretty(node.args[field]))continue
+        changes.push(item.name+' · '+order+' · '+field+'   '+pretty(node.args[field])+' → '+pretty(value)+'（'+source+'）')
+        setField(node.args,field,value)
+      }
+      if(changes.length>before){
+        const issue=validate(node,spec)
+        if(issue)throw Error(item.name+' · '+order+' · '+issue)
+      }
+    })
+    if(changes.length!==count)item.steps=steps
+  }
+  return changes
+}

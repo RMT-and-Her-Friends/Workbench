@@ -1527,7 +1527,7 @@ export function initMacros(config){
   commands.bind('macro.redo',role('macro-redo'),()=>travel('redo'))
   links=variableTools({items:()=>library.items,active:()=>active,path,save:saveLinked,
     showReferences:(name,lookup)=>globalFind.showReferences(name,lookup)})
-  edit=editor({uuid,getBindings,change:()=>edited(active,false,inputGroup),render,pickers,links,expansions:history.expansions,evidenceAware:()=>evidenceAware,
+  edit=editor({uuid,getBindings,current:()=>({library,item:active}),change:()=>edited(active,false,inputGroup),render,pickers,links,expansions:history.expansions,evidenceAware:()=>evidenceAware,
     extract:selection=>custom.extract(active,selection),lookupMacro:parent,openMacro:id=>{
     const target=parent(id)
     if(target?.kind==='macro')select(target,true)
@@ -1653,20 +1653,25 @@ export function initMacros(config){
   role('macro-pause').onclick=()=>setPaused(true)
   role('macro-resume').onclick=()=>setPaused(false)
   role('macro-settings').onclick=()=>triggerSettings({
-    library,monitoring,describeTrigger,path,dialog,
+    library,monitoring,describeTrigger,path,dialog,tools:macroTools(),
     edit:item=>{
       select(item,true)
       role('macro-triggers').click()
     },
-    save:async (source,settings,limits)=>exclusively(async()=>{
+    save:async (source,settings,limits,draft)=>exclusively(async()=>{
       if(library!==source)throw new Error('宏库已变化，请重新打开设置。')
-      const items=source.items.map(item=>limits.has(item)?{...item,maxInstances:limits.get(item)}:item)
+      const items=draft.items.map((item,i)=>limits.has(source.items[i])?{...item,maxInstances:limits.get(source.items[i])}:item)
       await stage('macro.put',{library:{...source,settings,items}},()=>{
         source.settings=settings
+        for(const [i,item] of source.items.entries()){
+          if(items[i].actionDefaults)item.actionDefaults=items[i].actionDefaults
+          if(items[i].steps!==item.steps)item.steps=items[i].steps
+        }
         for(const [item,n] of limits){
           if(n===undefined)delete item.maxInstances
           else item.maxInstances=n
         }
+        render()
         libraryTree()
         triggerButtons()
       })

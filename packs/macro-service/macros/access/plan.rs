@@ -85,6 +85,7 @@ fn steps<'a>(nodes: &'a Value, out: &mut Vec<&'a Value>) {
 
 struct Builder<'a> {
     plan: Plan,
+    library: &'a Value,
     entries: &'a [Entry],
 }
 
@@ -115,6 +116,9 @@ impl Builder<'_> {
                 format!("动作「{raw}」不可用或已禁止，请在安全与权限中检查插件和工具。")
             })?
             .spec;
+        if builtin.is_none() && node.get("inheritFields").is_some() {
+            super::super::defaults::verify(self.library, owner, node, spec)?;
+        }
         let p = &mut self.plan;
         let id = identity(spec);
         let group = spec["group"].as_str().unwrap_or("");
@@ -274,6 +278,7 @@ impl Ledger {
     ) -> Result<Plan, String> {
         let mut b = Builder {
             plan: Plan::default(),
+            library: lib,
             entries,
         };
         let items: HashMap<_, _> = lib["items"]

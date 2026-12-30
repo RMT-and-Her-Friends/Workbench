@@ -1,0 +1,29 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {bindingKey,effective,previewDefaults,sameContract} from '../packs/macro/action-defaults.js'
+const spec={plugin:'p',server:'s',rawName:'key',macroDefinition:'v1',
+  macro:{inheritable:['mode','delay','backend'],actionContract:{publisher:'local.demo',id:'press',major:1}},
+  parameters:{properties:{mode:{default:'front'},delay:{default:500},backend:{}}}}
+const key=bindingKey(spec)
+const scope=values=>({actionDefaults:{[key]:values}})
+test('按项继承保留零值，预览隔离原始参数并保留旧步骤缺项',()=>{
+  const old={kind:'tool',plugin:'p',server:'s',rawName:'key',definition:'v1',args:{delay:500}}
+  const linked={...old,inheritFields:['mode','delay','backend']}
+  const original=[old,linked]
+  const m={kind:'macro',id:'a',parent:'f',steps:original,...scope({mode:'back'})}
+  const f={kind:'folder',name:'组',id:'f',...scope({delay:0})}
+  const draft={items:[m,f],settings:scope({backend:'virtual',delay:900})}
+  assert.deepEqual(effective(draft,m,spec,'delay'),{source:'组',value:0})
+  const changes=previewDefaults(draft,[spec],(nodes,f)=>nodes.forEach(f),()=>null)
+  assert.equal(changes.length,3)
+  assert.deepEqual(m.steps[0],old)
+  assert.deepEqual(m.steps[1].args,{delay:0,mode:'back',backend:'virtual'})
+  assert.deepEqual(linked.args,{delay:500})
+})
+test('拒绝仅同名或跨主版本的替换，缺少原提供方不借用其他默认值',()=>{
+  assert.equal(sameContract(spec,{rawName:spec.rawName,macro:{}}),false)
+  assert.equal(sameContract(spec,{...spec,plugin:'p2'}),true)
+  assert.equal(sameContract(spec,{macro:{actionContract:{...spec.macro.actionContract,major:2}}}),false)
+  const draft={settings:scope({delay:0}),items:[]}
+  assert.equal(effective(draft,null,{...spec,plugin:'p2'},'delay').value,500)
+})

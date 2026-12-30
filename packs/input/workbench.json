@@ -8,6 +8,8 @@
         "condition": {"field": "pressed", "equals": true}
       },
       "input/screen_mouse": {
+        "actionContract": {"publisher":"local.rmt","id":"input/screen_mouse","major":1},
+        "inheritable": ["button", "duration_ms"],
         "macro": true, "category": "键鼠输入", "icon": "keyboard",
         "fieldOrder": ["action","x","y","to_x","to_y","button","duration_ms","axis","steps"],
         "fieldWhen": {
@@ -24,11 +26,15 @@
         "fieldOrder": ["events"]
       },
       "input/input_track": {
+        "actionContract": {"publisher":"local.rmt","id":"input/input_track","major":1},
+        "inheritable": ["window_id", "mode", "backend"],
         "macro": true, "category": "键鼠输入", "icon": "keyboard",
         "fieldOrder": ["window_id", "events", "mode", "backend"],
         "editors": {"window_id": "window-picker"}
       },
       "input/press_key": {
+        "actionContract": {"publisher":"local.rmt","id":"input/press_key","major":1},
+        "inheritable": ["window_id", "count", "mode", "backend", "hold_ms", "interval_ms"],
         "macro": true,
         "fieldOrder": ["window_id", "key", "count", "mode", "backend", "hold_ms", "interval_ms"],
         "category": "键鼠输入",
@@ -38,6 +44,8 @@
         }
       },
       "input/key_chord": {
+        "actionContract": {"publisher":"local.rmt","id":"input/key_chord","major":1},
+        "inheritable": ["window_id", "hold_ms", "mode", "backend"],
         "macro": true,
         "fieldOrder": ["window_id", "modifiers", "key", "hold_ms", "mode", "backend"],
         "category": "键鼠输入",
@@ -47,6 +55,8 @@
         }
       },
       "input/click_window": {
+        "actionContract": {"publisher":"local.rmt","id":"input/click_window","major":1},
+        "inheritable": ["window_id", "button", "count", "mode", "backend", "hold_ms", "interval_ms"],
         "macro": true,
         "fieldOrder": ["window_id", "x", "y", "button", "count", "mode", "backend", "hold_ms", "interval_ms"],
         "category": "键鼠输入",
@@ -56,6 +66,8 @@
         }
       },
       "input/type_text": {
+        "actionContract": {"publisher":"local.rmt","id":"input/type_text","major":1},
+        "inheritable": ["window_id", "interval_ms", "mode", "backend"],
         "macro": true,
         "fieldOrder": ["window_id", "text", "interval_ms", "mode", "backend"],
         "category": "键鼠输入",
@@ -65,6 +77,8 @@
         }
       },
       "input/drag_mouse": {
+        "actionContract": {"publisher":"local.rmt","id":"input/drag_mouse","major":1},
+        "inheritable": ["window_id", "button", "duration_ms", "mode", "backend"],
         "macro": true,
         "fieldOrder": ["window_id", "from_x", "from_y", "to_x", "to_y", "button", "duration_ms", "mode", "backend"],
         "category": "键鼠输入",
@@ -74,6 +88,8 @@
         }
       },
       "input/move_mouse": {
+        "actionContract": {"publisher":"local.rmt","id":"input/move_mouse","major":1},
+        "inheritable": ["window_id", "duration_ms", "mode", "backend"],
         "macro": true,
         "fieldOrder": ["window_id", "x", "y", "relative", "duration_ms", "mode", "backend"],
         "category": "键鼠输入",
@@ -83,6 +99,8 @@
         }
       },
       "input/scroll_mouse": {
+        "actionContract": {"publisher":"local.rmt","id":"input/scroll_mouse","major":1},
+        "inheritable": ["window_id", "mode", "backend"],
         "macro": true,
         "fieldOrder": ["window_id", "x", "y", "axis", "steps", "mode", "backend"],
         "category": "键鼠输入",
@@ -92,6 +110,8 @@
         }
       },
       "input/input_sequence": {
+        "actionContract": {"publisher":"local.rmt","id":"input/input_sequence","major":1},
+        "inheritable": ["window_id", "mode", "backend"],
         "macro": true,
         "fieldOrder": ["window_id", "steps", "mode", "backend"],
         "category": "键鼠输入",

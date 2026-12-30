@@ -1,3 +1,5 @@
+import {defaultEditor,previewDefaults} from './action-defaults.js'
+import {walkSteps} from './step-links.js'
 import {h,icon} from '../../sdk/core.js'
 import {bindingIssue,offerDefinition,savedDefinition} from './tool-definition.js'
 import {detail,tool} from '../../sdk/workspace.js'
@@ -498,7 +500,7 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
 }
 
 
-export function triggerSettings({library,monitoring,path,dialog,describeTrigger,edit,save}){
+export function triggerSettings({library,monitoring,path,dialog,describeTrigger,edit,save,tools=[]}){
   const settings={...library.settings}
   const limits=new Map()
   const error=h('p','mt-error')
@@ -527,10 +529,16 @@ export function triggerSettings({library,monitoring,path,dialog,describeTrigger,
     })
   }
   body.append(h('p','','暂停与恢复运行键需成对设置。全局恢复保留单独暂停。暂停触发后请在标题栏恢复。控制键与触发器同键时先处理控制。'))
+  const review=h('div','mt-inherit')
+  let reviewed
+  const defaults=defaultEditor(library,tools,path,changed)
+  body.append(defaults.panel)
   const controls=[]
   const rows=[]
   const parents=new Map(library.items.map(m=>[m.id,m]))
   function changed(){
+    review.replaceChildren()
+    reviewed=undefined
     for(const {open} of rows)open.disabled=true
     for(const {item,label} of rows){
       let cur=item
@@ -569,9 +577,23 @@ export function triggerSettings({library,monitoring,path,dialog,describeTrigger,
     if(controls.some(el=>!el.validity.valid)){error.textContent='并发上限应为 1 至 32 的整数。';return}
     for(const apply of keysToSave)apply()
     d.inert=true
-    try{await save(library,settings,limits);d.close()}
+    try{
+      if(!defaults.valid())return
+      const draft=defaults.draft()
+      const changes=previewDefaults(draft,tools,walkSteps,validateArgs)
+      if(changes.length&&reviewed!==JSON.stringify(changes)){
+        reviewed=JSON.stringify(changes)
+        review.replaceChildren(h('strong','','以下步骤将改变，包含自动触发和被调用的步骤。再次保存确认。'),
+          ...changes.map(line=>h('p','',line)))
+        review.scrollIntoView({block:'nearest'})
+        return
+      }
+      if(draft.settings.actionDefaults)settings.actionDefaults=draft.settings.actionDefaults
+      await save(library,settings,limits,draft)
+      d.close()
+    }
     catch(e){error.textContent=detail(e)}
     finally{d.inert=false}
   })
-  const d=dialog('宏设置与触发管理',body,error,h('footer','',button('cancel-settings','取消',()=>d.close()),submit))
+  const d=dialog('宏设置与触发管理',body,review,error,h('footer','',button('cancel-settings','取消',()=>d.close()),submit))
 }
