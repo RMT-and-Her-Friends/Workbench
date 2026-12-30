@@ -42,9 +42,9 @@ async function review(name,{includeServices=true}={}){
   if(includeServices){
     const providers=await request('services.list',{reviewPlugin:name}).catch(()=>null)
     if(!providers)return null
-    for(const {plugin,name:id,version,health} of providers){
-      if(plugin!==name||!Array.isArray(health?.tasks))continue
-      result.services.push({id,version,instance:health.instance,calls:health.calls,tasks:health.tasks})
+    for(const {plugin,name:id,version,health,drain} of providers){
+      if(plugin!==name||!drain&&!Array.isArray(health?.tasks))continue
+      result.services.push({id,version,instance:health.instance,calls:health.calls??0,tasks:health.tasks??[],drain})
     }
     result.services.sort((a,b)=>a.id.localeCompare(b.id))
   }

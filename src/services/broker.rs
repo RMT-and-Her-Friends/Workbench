@@ -114,6 +114,24 @@ impl<'a> Broker<'a> {
         let op = v["op"].as_str().unwrap_or_default().to_owned();
         let result = (|| -> Result<Option<Value>, String> {
             self.authorize(&op)?;
+            // The service can cache a batch long before the pause, so the
+            // decision belongs here at each use. Previously admitted calls
+            // keep their cancellation, verification and status channels.
+            let work = match op.as_str() {
+                "release" | "cancel" | "checked" | "toolStatus" | "log" => None,
+                "shortcuts"
+                    if matches!(
+                        v["action"].as_str(),
+                        Some("release" | "unregister" | "held" | "drain")
+                    ) =>
+                {
+                    None
+                }
+                _ => {
+                    self.provider.activation.admission()?;
+                    Some(controls.tool_work()?)
+                }
+            };
             match op.as_str() {
                 "shortcuts" => self
                     .input
@@ -222,6 +240,7 @@ impl<'a> Broker<'a> {
                     }
                     let out = out.clone();
                     thread::spawn(move || {
+                        let _work = work;
                         let guard = |cancel: &AtomicBool| -> Result<String, CallError> {
                             out.send(json!({"rpc":id,"check":true}))
                                 .map_err(|_| CallError::Cancelled)?;
@@ -297,6 +316,46 @@ mod tests {
             }}),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_batch_obtained_before_a_drain_cannot_start_work_during_the_hold() {
+        let root = std::env::temp_dir().join(rmt_workbench::storage::unique());
+        let (directory, _) = Directory::open(&root);
+        let (registry, _) = Registry::new(&root, directory.snapshot(), None);
+        let (tx, rx) = mpsc::sync_channel(8);
+        let tx = control::Mailbox::new(tx, mpsc::sync_channel(1).0);
+        let controls = Arc::new(control::Controls::new(tx.clone()));
+        let p = provider();
+        let mut broker = Broker::new(&p);
+        let ran = Arc::new(AtomicBool::new(false));
+        let called = ran.clone();
+        broker.batches.insert(
+            1,
+            Arc::new(vec![Entry {
+                spec: json!({"readOnly":true}),
+                invoke: Arc::new(move |_, _| {
+                    called.store(true, Ordering::Release);
+                    Ok(json!(42))
+                }),
+                remember: None,
+            }]),
+        );
+        let invoke = |broker: &mut Broker| {
+            let request = json!({"op":"invoke","rpc":2,"batch":1,"index":0,"args":{}});
+            assert!(broker.handle(&registry, &tx, &controls, request));
+            rx.recv_timeout(Duration::from_secs(3)).unwrap()
+        };
+        let hold = controls.begin_drain().unwrap();
+        let reply = invoke(&mut broker);
+        assert!(
+            reply["error"].as_str().is_some_and(|s| s.contains("停用")),
+            "{reply}"
+        );
+        assert!(!ran.load(Ordering::Acquire));
+        drop(hold);
+        assert_eq!(invoke(&mut broker)["result"]["Ok"], 42);
+        assert!(ran.load(Ordering::Acquire));
     }
 
     #[test]

@@ -30,6 +30,7 @@
           "updates.js",
           "views/extensions.js",
           "views/service-health.js",
+          "views/service-drain.js",
           "ui-sidebars.js",
           "views/view-actions.js",
           "views/widgets.js",

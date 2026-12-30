@@ -1,14 +1,24 @@
 //! Two contracts in one installed package. Both local task and operation
 //! names deliberately collide, and one consumer has a narrower grant.
 use super::*;
+mod drain;
 
 const INSTRUMENTS: &str = r#"
 import {serveChannels} from './service.mjs'
+let paused
+const firstHold=new Promise(resolve=>{paused=resolve})
 function ability(version,mode){
     return {version,activate(ctx){
         let serial=0
         if(mode==="missing")return
         if(mode==="stall")return new Promise(()=>{})
+        if("MODE".startsWith("drain"))ctx.on('drain',({signal})=>{
+            signal.addEventListener('abort',()=>{serial+=100},{once:true})
+            if(ctx.id==="measure")paused()
+            if(mode==="drain-stall")return new Promise(()=>{})
+            if(mode==="drain-refuse")return firstHold.then(()=>false)
+            return true
+        })
         ctx.register('read',()=>({id:ctx.id,n:++serial,pid:process.pid}))
         ctx.register('save',()=>{
             if(mode!=="deferred")process.exit(23)
@@ -27,17 +37,21 @@ await serveChannels({measure:ability(1),export:ability(2,"MODE")})
 
 fn instruments(home: &Home, mode: &str) {
     let channel = |id: &str| {
-        json!({"taskSource":"shared",
+        let mut spec = json!({"taskSource":"shared",
         "contract":{"publisher":"sample.lab","contractId":id,"toolSets":{"browse":"interactive"},"requires":[format!("{id}.read")],
             "operations":{"read":{"result":{"type":"object","required":["pid","n","id"],
                 "properties":{"pid":{"type":"integer"},"n":{"type":"integer"},"id":{"type":"string"}}}},
-                "start":{},"save":{"write":true}}}})
+                "start":{},"save":{"write":true}}}});
+        if mode.starts_with("drain") {
+            spec["contract"]["drain"] = json!(true);
+        }
+        spec
     };
     let dir = package(
         home,
         "instruments",
         json!({
-            "requires":{"runtime":{"node":">=22"},"capabilities":["services.bindings.v1","services.channels.v1","tasks.admission.v1"]},
+            "requires":{"runtime":{"node":">=22"},"capabilities":["services.bindings.v1","services.channels.v1","tasks.admission.v1","services.drain.v1"]},
             "runtimeService":{"api":1,"script":"server.mjs","provides":{"measure":1,"export":2},
                 "channels":{"measure":channel("measure"),"export":channel("export")}}
         }),

@@ -125,11 +125,28 @@ pub(crate) struct Controls {
 #[derive(Default, Debug)]
 pub(super) struct Runs {
     pub active: BTreeMap<String, String>,
+    // Locally assigned, never reused when the service reuses a wire RPC id.
+    pub tools: BTreeSet<u64>,
+    serial: u64,
     reserved: bool,
 }
 
-// Only the successful idle check owns the hold. Abandoning a check or
-// declining an upgrade reopens new admissions, never a closed transport.
+impl Runs {
+    pub(super) fn empty(&self) -> bool {
+        self.active.is_empty() && self.tools.is_empty()
+    }
+}
+
+pub(super) struct ToolWork(Arc<Controls>, u64);
+impl Drop for ToolWork {
+    fn drop(&mut self) {
+        self.0.runs.lock().unwrap().tools.remove(&self.1);
+    }
+}
+
+// A short idle check requires an empty ledger. A negotiated drain can
+// pause intake while live tasks still need control and terminal reports.
+// Neither hold ever reopens a closed transport.
 pub(super) struct Hold(Arc<Controls>);
 impl Drop for Hold {
     fn drop(&mut self) {
@@ -138,9 +155,25 @@ impl Drop for Hold {
 }
 
 impl Controls {
-    pub(super) fn reserve(self: &Arc<Self>) -> Option<Hold> {
+    pub(super) fn tool_work(self: &Arc<Self>) -> Result<ToolWork, String> {
         let mut runs = self.runs.lock().unwrap();
-        if self.closed.load(Ordering::Acquire) || runs.reserved || !runs.active.is_empty() {
+        if self.closed.load(Ordering::Acquire) || runs.reserved {
+            return Err("服务正在停用，不能发起新的工具调用。".into());
+        }
+        let id = runs.serial.checked_add(1).ok_or("工具调用计数已满。")?;
+        runs.serial = id;
+        runs.tools.insert(id);
+        Ok(ToolWork(self.clone(), id))
+    }
+    pub(super) fn reserve(self: &Arc<Self>) -> Option<Hold> {
+        self.reserve_intake(true)
+    }
+    pub(super) fn begin_drain(self: &Arc<Self>) -> Option<Hold> {
+        self.reserve_intake(false)
+    }
+    fn reserve_intake(self: &Arc<Self>, require_idle: bool) -> Option<Hold> {
+        let mut runs = self.runs.lock().unwrap();
+        if self.closed.load(Ordering::Acquire) || runs.reserved || (require_idle && !runs.empty()) {
             return None;
         }
         runs.reserved = true;
@@ -238,7 +271,16 @@ mod tests {
         let channel = TaskChannel::Service(c.clone());
         channel.admit("first", "test", || Ok(())).unwrap();
         assert!(c.reserve().is_none());
+        let wait = c.begin_drain().unwrap();
+        assert!(
+            channel
+                .admit("other", "test", || panic!("late task"))
+                .is_err()
+        );
+        assert!(c.begin_drain().is_none());
         channel.release("first");
+        assert!(c.reserve().is_none());
+        drop(wait);
         let held = c.reserve().unwrap();
         assert!(c.reserve().is_none());
         assert!(

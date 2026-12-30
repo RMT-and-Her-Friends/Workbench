@@ -85,6 +85,7 @@ pub(crate) struct Admission {
 pub(super) struct Binding {
     pub caller: Activation,
     provider: Activation,
+    generation: crate::plugins::AdmissionWindow,
     service: String,
     version: u64,
 }
@@ -92,6 +93,7 @@ pub(super) struct Binding {
 impl Binding {
     pub fn current(&self, catalog: &Publication, provider: &Provider, req: &Request) -> bool {
         provider.activation == self.provider
+            && self.provider.accept(&self.generation, || {})
             && provider.id == self.service
             && provider.version == self.version
             && req.params["caller"] == self.caller.name
@@ -129,6 +131,7 @@ impl Admission {
             binding: Binding {
                 caller,
                 provider: provider.activation.clone(),
+                generation: provider.activation.admission()?,
                 service: provider.id.clone(),
                 version: provider.version,
             },
@@ -137,12 +140,14 @@ impl Admission {
 
     #[cfg(test)]
     pub(crate) fn sample() -> Self {
+        let provider = Activation::sample("provider", "source");
         Self {
             cancel: Default::default(),
             reviewed: None,
             binding: Binding {
                 caller: Activation::sample("client", "caller"),
-                provider: Activation::sample("provider", "source"),
+                generation: provider.admission().unwrap(),
+                provider,
                 service: "test".into(),
                 version: 1,
             },

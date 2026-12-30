@@ -41,6 +41,7 @@ impl Fixture {
             &self.bundled,
             Some(Change {
                 allow_services: None,
+                wait_id: None,
                 name: p.name,
                 stamp: p.stamp,
                 enabled,
@@ -196,6 +197,7 @@ fn broken_preferences_pause_plugins_without_overwriting_the_users_choices() {
     let enable = |p: &Plugin| {
         Some(Change {
             allow_services: None,
+            wait_id: None,
             name: p.name.clone(),
             stamp: p.stamp.clone(),
             enabled: true,
@@ -948,6 +950,7 @@ fn retired_grants_block_execution_until_an_independently_verified_upgrade() {
                 &f.bundled,
                 Some(Change {
                     allow_services: None,
+                    wait_id: None,
                     name: name.into(),
                     stamp: stamp.clone(),
                     enabled: true
@@ -1079,6 +1082,7 @@ fn selected_service_cannot_be_displaced_by_a_default_or_a_duplicate_source() {
         let p = catalog.plugins.iter().find(|p| p.name == name).unwrap();
         Some(Change {
             allow_services: None,
+            wait_id: None,
             name: p.name.clone(),
             stamp: p.stamp.clone(),
             enabled,
@@ -1207,6 +1211,7 @@ fn invalid_delegation_never_hides_a_package_or_restores_execute_permission_on_re
         assert!(!f.plugin().enabled);
         let enable = Change {
             allow_services: None,
+            wait_id: None,
             name: name.into(),
             stamp: old.clone(),
             enabled: true,

@@ -158,3 +158,23 @@ fn publisher_is_part_of_registration_and_cannot_claim_an_unqualified_authority()
     c.as_object_mut().unwrap().remove("publisher");
     validate(&c).unwrap();
 }
+
+#[test]
+fn draining_while_busy_requires_an_explicit_negotiated_hook() {
+    let mut c = contract();
+    c["drain"] = json!(true);
+    assert_ne!(digest(&contract()), digest(&c));
+    let mut r = ready();
+    r["registration"] = registration(&c, &["save"], &["quiesce"]).unwrap();
+    assert!(
+        negotiate("example", 2, &c, &r)
+            .err()
+            .unwrap()
+            .contains("runtime.drain")
+    );
+    r["registration"] = registration(&c, &["save"], &["drain"]).unwrap();
+    negotiate("example", 2, &c, &r).unwrap();
+    assert!(validate(&json!({"drain":true})).is_err());
+    c["drain"] = json!("yes");
+    assert!(validate(&c).is_err());
+}

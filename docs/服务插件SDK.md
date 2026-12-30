@@ -172,7 +172,7 @@ await serveChannels({
 - 普通结构给出单一 `type`。对象支持 `properties` 与 `required`，数组支持 `items`，字符串支持由标识符组成的 `enum`。未声明的业务字段可扩展。启用注册后，未知结构关键字会在清单校验时报错。省略结构表示这部分没有机器校验。
 - 需要表达可空结果、多种历史格式或严格无参数方法时，在包的 `requires.capabilities` 中声明 `services.shapes.v2`，并要求宿主 1.1.0 或更高版本。用 `{"anyOf":[{"type":"null"},{"type":"string"}]}` 表示可为空的字符串。`anyOf` 独占该层，接受 2 至 8 个结构，至少命中一个即可。结构最大嵌套深度为 12。对象可设 `maxProperties`（整数 0 至 128），`{"type":"object","maxProperties":0}` 只接受空对象。分支、必填字段和枚举的次序均不影响握手摘要。省略这些约束的旧版契约继续有效。
 - Node 服务随包放置 [service.mjs](../sdk/service.mjs)。在 `activate` 返回前完成 `ctx.register` 和 `ctx.on`。SDK 从进程工作目录的 `plugin.json` 计算契约摘要，另从实际处理函数取注册表。抛出 `ctx.failure('macroConflict','修订已变化')` 可保留业务错误码。`notDispatched` 由宿主保留。Rust 使用 [service_methods! 和 connect_registered](../sdk/native/mod.rs)，将编译时的清单和实际分派表传入。
-- 宿主首帧带 `registration: 1` 时，`ready` 还需报告实现主版本 `version` 和 `registration` 对象。对象包含 `api: 1`、`contractId`、`digest`、不含服务名前缀的 `methods` 以及生命周期 `hooks`。摘要计算见[公共实现](../crates/service-contract/src/lib.rs)和 `contractDigest`。`picker` 由宿主处理，不能在服务端重复注册。声明了 `resume` 或 `quiesce` 的提供方须注册相应钩子。
+- 宿主首帧带 `registration: 1` 时，`ready` 还需报告实现主版本 `version` 和 `registration` 对象。对象包含 `api: 1`、`contractId`、`digest`、不含服务名前缀的 `methods` 以及生命周期 `hooks`。摘要计算见[公共实现](../crates/service-contract/src/lib.rs)和 `contractDigest`。`picker` 由宿主处理，不能在服务端重复注册。声明了 `resume`、`quiesce` 或 `drain` 的提供方须注册相应钩子。
 - `discover` 按需等待当前进程握手。`registration` 为 `verified` 表示主版本、声明摘要、实际注册表均已核对。旧服务显示 `legacy`，只核对已声明信息。诊断中的 `declared` 表示尚未核对，`rejected` 表示注册不符。`optional: true` 允许省略处理函数，调用方若将其列为必需，只有该调用方受到影响。替换提供方后应重新发现和确认。
 - 参数不符时宿主在业务派发前拒绝。已派发写入的返回结构不符按 `writeUnknown` 处理。读操作的错误结果走 `serviceProtocol`。不符合已声明结构的事件被丢弃并计入诊断。握手无法证明行为、事件先后顺序或存储格式一致，仍需独立实现验收。
 - 宏编辑器用 `macro.open({revisionOnly:true})` 只读核对当前修订，返回 `{revision}`。不得在该分支切换编辑对象、开通触发或重新处理启动任务。普通 `open` 还需提供 `referenceVersion:2` 与宏库。历史、录制、调试、导入导出依赖见[功能分组](../packs/macro/features.js)。
@@ -452,6 +452,31 @@ ctx.on('quiesce', ({signal}) => {
 
 SDK 在等待和持有期间拒绝普通方法和新任务。插件负责同步暂停自身的定时器或事件源。返回 `true` 后继续持有，直到宿主提交停用并关闭连接，或在原连接上用相同请求 ID 撤销。未能在停用检查时限内完成、其他服务拒绝及后续操作失败都要释放已取得的暂停。撤销只解除这次停用带来的暂停，跳过期间已错过的触发。进程关闭时 `ctx.signal` 会先终止。原生实现见[宏服务](../packs/macro-service/lib.rs)和[触发调度](../packs/macro-service/macros/triggers.rs)。
 
+### 等待任务收尾后停用
+
+独立服务插件可在 `requires.capabilities` 加入 `services.drain.v1`，在有 `contractId` 的服务契约声明 `drain: true`，并注册 `drain` 钩子。共享进程须让每个有效连接都支持等待。仍可分别声明 `quiesce` 用于空闲检查。两种检查的成功条件不同，已有任务运行时，暂停新工作可以成功，空闲检查必须失败。
+
+在 `activate(ctx)` 内记录本次暂停。下面的计时器仅示范调度入口，`userPaused()` 读取插件原有的暂停设置，`tick()` 处理本次到期的工作。实际运行任务仍须先取得登记回执。插件应同时覆盖自己的外部触发、子任务与其他调度入口。业务收尾若在登记任务和调用之外继续，须一直在 `idle` 钩子中报告忙碌。
+
+```js
+const holds = new Set()
+ctx.on('drain', ({signal}) => {
+  holds.add(signal)
+  signal.addEventListener('abort', () => holds.delete(signal), {once: true})
+  return true
+})
+const timer = setInterval(() => {
+  if (ctx.signal.aborted || holds.size || userPaused()) return
+  tick()
+}, 200)
+ctx.signal.addEventListener('abort', () => clearInterval(timer), {once: true})
+```
+
+- 返回 `true` 前先关掉新工作的入口。暂停失败可返回 `false`。异步准备时先监听撤销信号，并在任何等待点后核对信号，避免迟到的完成回调覆盖新状态。撤销仅释放此信号对应的一次暂停，不能重播错过的触发。
+- 暂停期间 SDK 拒绝新任务、普通方法和后台启动。已接纳的任务可以自然完成或响应控制，已有调用可回复。服务不能利用已取得的工具目录发起新调用。释放资源、既有取消与确认、核对已有操作和报告终态仍能继续。需要额外业务请求才能收尾的实现应先保留原停用流程。
+- 原生协议在原连接用 `runtime.drain` 请求暂停。以其请求编号作为持有凭据，`runtime.drained` 携带 `{"reservation":原请求编号}`，只对仍持有且工作已经收尾的连接返回 `true`。撤销帧的 `cancel` 对应原暂停请求。查询本身的请求号不能解除暂停。仅声明能力或原生进程只实现空闲检查均不足以启用此流程。
+- 宿主核对全部连接、在途请求和任务记录。30 秒后由用户选择继续等待、撤销或核对强制结束。强制结束不会自动停用或重启。等待状态由宿主会话持有，插件不得把它写作用户暂停偏好。更多场景见[停用等待与任务收尾](停用等待与任务收尾验收.md)。
+
 ### 进程断线与恢复
 
 - 入队失败和宿主确认尚未派发的失败可延后重试。间隔由 2 秒递增至最多 60 秒。服务不能自行返回 `notDispatched` 来要求宿主重发。已派发但回执不明的启动操作不会在新进程上重放。
@@ -574,7 +599,7 @@ ctx.register('save', async (_params, {delegate}) => {
 | 原生任务 | 需确认时按[登记协议](#登记与核对任务)执行。旧上报使用字符串 `id`，例如 `{"op":"task","start":true,"id":"…","name":"倒计时","kind":"服务任务","state":"running","canStop":true}`。后续使用同一字符串，省略 `start`。旧协议不会收到登记回执，连接内每次执行须使用新的字符串。 |
 | 控制与取消 | `{"control":"stop","run":"…"}` 针对一次运行。`{"cancel":1}` 针对调用 ID。两者分开处理 |
 | 宿主代理 | 服务通过 `op` 和连接内唯一的 `rpc` 请求平台能力。宿主返回相同 `rpc` 与 `result` 或 `error`。`rpc` 和方法请求的 `id` 分开管理 |
-| 生命周期 | 处理 `runtime.background`、声明支持时的 `runtime.resume`、`runtime.hide`、`runtime.idle`、声明支持时的 `runtime.quiesce` 和 `runtime.owner` 请求。收到 `{"shutdown":true}` 或输入流关闭后释放资源并退出 |
+| 生命周期 | 处理 `runtime.background`、声明支持时的 `runtime.resume`、`runtime.hide`、`runtime.idle`、`runtime.owner` 以及按声明支持的 `runtime.quiesce`、`runtime.drain` 和 `runtime.drained` 请求。收到 `{"shutdown":true}` 或输入流关闭后释放资源并退出 |
 
 1.0.0 起，服务自行调用 `skill` 并处理正文。宿主不再接受 `expand` 请求。旧环境权限、`environment` 名称清单和字符串形式的 `approval` 已停用。旧安装保留文件和启用偏好，可在目录查看兼容性问题、升级或卸载。更新至新协议前无法启动。旧输入、旧授权不会转换成新绑定。若升级预演发现用户独立安装且启用的包不兼容，请先更新或停用该包。默认预装不会自动接管已选择的其他服务。
 

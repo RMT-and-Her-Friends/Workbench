@@ -54,6 +54,7 @@ fn incompatible_plugins_stay_visible_without_granting_or_erasing_trust() {
     let change = |stamp| {
         Some(Change {
             allow_services: None,
+            wait_id: None,
             name: "demo".into(),
             enabled: true,
             stamp,

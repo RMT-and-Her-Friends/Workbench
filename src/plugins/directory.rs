@@ -1,7 +1,7 @@
 //! A publication is immutable for its entire lifetime. Discovery completes
 //! against that exact publication, even if a newer scan has superseded it.
 use super::{
-    Catalog, Plugin,
+    Activation, Catalog, Plugin,
     service::{Declaration, Provider},
 };
 use serde_json::{Value, json};
@@ -20,41 +20,6 @@ pub(crate) struct Directory(RwLock<Arc<Publication>>);
 /// The sole writer is held by the extension coordinator. All consumers
 /// (including the discovery engine) receive read handles only.
 pub(crate) struct Publisher(Arc<Directory>);
-
-/// An enabled interval of one installed package. A catalog revision alone
-/// cannot identify it: multiple packages may become active together, and
-/// unrelated rescans must leave an existing connection intact.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Activation {
-    pub name: String,
-    pub stamp: String,
-    id: String,
-}
-
-impl Activation {
-    fn new(name: &str, stamp: &str) -> Self {
-        Self {
-            name: name.into(),
-            stamp: stamp.into(),
-            // An opaque correlation label. Its only use on the wire is
-            // to reject stale clients, never to confer permission.
-            id: rmt_workbench::storage::unique(),
-        }
-    }
-
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
-    pub fn matches_hint(&self, expected: Option<&Value>) -> bool {
-        expected.is_none_or(|v| v == self.id())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn sample(name: &str, stamp: &str) -> Self {
-        Self::new(name, stamp)
-    }
-}
 
 pub(crate) struct Publication {
     pub revision: u64,

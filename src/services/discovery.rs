@@ -208,6 +208,11 @@ impl Hub {
             return Some(info);
         }
         // Health, diagnostics and native recovery belong to the shell only.
+        if let Some(wait) = self.drains.get(&p.activation.name) {
+            info["drain"] = wait.describe();
+        } else if self.can_drain(catalog, p) {
+            info["canDrain"] = json!(true);
+        }
         if let Some(reason) = rejected {
             info["startupIssue"] = json!(reason);
         } else if worker.is_none()

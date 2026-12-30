@@ -20,9 +20,69 @@ struct Reviewed {
     instance: String,
     until: Instant,
     impact: Impact,
+    wait: Option<String>,
+}
+
+impl Reviewed {
+    fn bound(&self, req: &Request) -> bool {
+        let p = &req.params;
+        let purpose = match self.wait.as_deref() {
+            None => req.method == "services.recover" && p.get("waitId").is_none(),
+            Some(id) => {
+                req.method == "services.drain"
+                    && p["waitId"] == id
+                    && p["name"] == self.activation.name
+                    && p["activationId"] == self.activation.id()
+            }
+        };
+        purpose
+            && p.get("caller").is_none()
+            && self.epoch == req.epoch
+            && p["service"] == self.service
+            && p["stamp"] == self.activation.stamp
+            && p["instance"] == self.instance
+            && Instant::now() < self.until
+    }
+}
+
+pub(super) struct Termination {
+    ticket: String,
+    review: Arc<Reviewed>,
+}
+impl Termination {
+    pub(super) fn bound(&self, req: &Request) -> bool {
+        req.params["ticket"] == self.ticket && self.review.bound(req)
+    }
+    pub(super) fn describe(&self) -> Value {
+        json!({"ticket":self.ticket,"affected":self.review.impact.describe()})
+    }
+    pub(super) fn stop(&self, worker: &Worker) -> bool {
+        worker.instance() == self.review.instance
+            && worker.provider().activation == self.review.activation
+            && worker.stop_reviewed(&self.review.impact)
+    }
 }
 
 impl Reviews {
+    pub(super) fn termination(
+        &self,
+        request: &Request,
+        worker: &Worker,
+        wait: &str,
+    ) -> Result<Termination, String> {
+        let ticket = rmt_workbench::token().map_err(|_| STALE)?;
+        let review = Arc::new(Reviewed {
+            epoch: request.epoch.clone(),
+            service: worker.provider().id.clone(),
+            activation: worker.provider().activation.clone(),
+            instance: worker.instance().into(),
+            until: Instant::now() + Duration::from_secs(90),
+            impact: worker.impact().ok_or(STALE)?,
+            wait: Some(wait.to_owned()),
+        });
+        self.publish(&ticket, &review);
+        Ok(Termination { ticket, review })
+    }
     fn publish(&self, ticket: &str, review: &Arc<Reviewed>) {
         let mut current = self.0.lock().unwrap();
         current.retain(|_, entry| entry.strong_count() != 0);
@@ -37,20 +97,12 @@ impl Reviews {
             .unwrap()
             .get(p["ticket"].as_str()?)?
             .upgrade()?;
-        if req.method != "services.recover"
-            || p["action"] != "confirm"
-            || p.get("caller").is_some()
-            || r.epoch != req.epoch
-            || p["service"] != r.service
-            || p["stamp"] != r.activation.stamp
-            || p["instance"] != r.instance
-            || Instant::now() >= r.until
-        {
+        if p["action"] != "confirm" || !r.bound(req) {
             return None;
         }
         Some(
             json!({"plugin":r.activation.name,"stamp":r.activation.stamp,"instance":r.instance,
-            "service":r.service,"force":r.impact.forced(),"affected":r.impact.describe()}),
+            "service":r.service,"terminate":r.wait.is_some(),"force":r.impact.forced(),"affected":r.impact.describe()}),
         )
     }
 }
@@ -151,6 +203,7 @@ impl Hub {
                     })
                     .ok_or(STALE)?;
                 if self.retiring.contains_key(&provider.activation.name)
+                    || self.drains.contains_key(&provider.activation.name)
                     || self
                         .check
                         .as_ref()
@@ -327,6 +380,7 @@ impl Hub {
                             continue;
                         }
                         let review = Arc::new(Reviewed {
+                            wait: None,
                             epoch: case.epoch.clone(),
                             service: id.service.clone(),
                             activation: case.activation.clone(),

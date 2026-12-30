@@ -44,7 +44,7 @@ export function describe(service){
 
 export function recoveryPlan(service){
   const {name,stamp,health:{instance,phase,recovery}}=service
-  if(!instance||recovery&&recovery!=='manual')return
+  if(service.drain||!instance||recovery&&recovery!=='manual')return
   const base={service:name,stamp,instance}
   const send=(action,ticket)=>request('services.recover',{...base,action,ticket})
   if(phase==='terminated'&&recovery==='manual'){
@@ -68,12 +68,14 @@ export function recoveryPlan(service){
   }
 }
 
-export function processImpact({affected}){
+export function processImpact({affected},purpose='recovery'){
   const section=h('section','update-impact',h('strong','',
+    purpose==='waiting'?'本次停用范围':
+    purpose==='termination'?'强制结束将中断以下服务的全部工作':
     affected.length===1?'本次重启的服务':'共用同一进程，将一并重启的服务（'+affected.length+'）'))
-  section.dataset.role='recovery-impact'
+  section.dataset.role=purpose+'-impact'
   for(const {service,version,instance,unresponsive,rejected,calls,tasks} of affected){
-    const title=service+' v'+version+' · 实例 '+instance.slice(0,12)
+    const title=service+' v'+version+(instance?' · 实例 '+instance.slice(0,12):'')
     const state=rejected?'注册未通过':unresponsive?'持续无响应':''
     const row=h('div','update-owner',h('bdi','',title),
       line([state,tasks.length+' 个运行',calls+' 个请求'].filter(Boolean).join(' · '),unresponsive))

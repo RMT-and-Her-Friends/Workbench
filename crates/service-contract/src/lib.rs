@@ -40,6 +40,11 @@ pub fn validate(contract: &Value) -> Result<(), String> {
     {
         return Err(INVALID.into());
     }
+    if let Some(drain) = contract.get("drain")
+        && (!drain.is_boolean() || !contract["contractId"].is_string())
+    {
+        return Err("停用等待须绑定可协商的服务契约。".into());
+    }
     // Legacy manifests have no negotiated schema vocabulary.
     let Some(id) = contract.get("contractId") else {
         return Ok(());
@@ -116,6 +121,7 @@ pub fn digest(contract: &Value) -> String {
                         | "initializer"
                         | "resume"
                         | "quiesce"
+                        | "drain"
                         | "operations"
                         | "events"
                 )
@@ -221,7 +227,7 @@ pub fn negotiate(
     }
     let methods = names(&reported["methods"])?;
     let hooks = names(&reported["hooks"])?;
-    for key in ["resume", "quiesce"] {
+    for key in ["resume", "quiesce", "drain"] {
         if contract[key] == true && !hooks.contains(key) {
             return Err(format!("服务缺少已声明的生命周期方法 runtime.{key}。"));
         }

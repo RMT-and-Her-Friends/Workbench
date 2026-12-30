@@ -117,7 +117,7 @@ fn an_unconfirmed_exit_blocks_a_new_activation_even_if_the_old_provider_was_abse
             assert_eq!(packet(rx)["value"], true);
             let pending = hub.delayed_exit_failure("echo");
             let name = json!("example-service");
-            let mut retired = hub.retire(&name, &req.params["providerStamp"]).unwrap();
+            let retired = hub.retire(&name, &req.params["providerStamp"]).unwrap();
             ext.reload(Some(
                 serde_json::from_value(json!({
                     "name":name,"stamp":req.params["providerStamp"],"enabled":false
@@ -127,8 +127,7 @@ fn an_unconfirmed_exit_blocks_a_new_activation_even_if_the_old_provider_was_abse
             .unwrap();
             hub.maintain();
             pending();
-            retired.finish();
-            retired.complete(true);
+            assert!(retired.commit(|| Ok(())).is_err());
             hub.maintain();
             assert_eq!(enable(ext, "example-service"), req.params["providerStamp"]);
             let state = hub

@@ -159,10 +159,16 @@ impl Inbox {
                 }
             }
         } else {
-            if req.method == "services.recover" && req.params["action"] == "confirm" {
+            if matches!(req.method.as_str(), "services.recover" | "services.drain")
+                && req.params["action"] == "confirm"
+            {
                 // Release immediately even if the user closed the originating
                 // page. A zero id cannot resolve the original UI request.
-                req.params["action"] = json!("cancel");
+                req.params["action"] = if req.method == "services.drain" {
+                    json!("cancelForce")
+                } else {
+                    json!("cancel")
+                };
                 let mut cancel = req.clone();
                 cancel.id = 0;
                 let _ = self.forward(tx, &json!(cancel).to_string(), None);
@@ -211,7 +217,9 @@ impl Inbox {
                     }
                 }
             }
-            if req.method == "services.recover" && req.params["action"] == "confirm" {
+            if matches!(req.method.as_str(), "services.recover" | "services.drain")
+                && req.params["action"] == "confirm"
+            {
                 let Some(summary) = self.runtime.recovery_reviews.lookup(&req) else {
                     return Some(
                         host::response(

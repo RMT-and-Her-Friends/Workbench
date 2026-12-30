@@ -2,6 +2,7 @@ import {publishCatalog,changePlugin} from '../../sdk/platform/plugin-runtime.js'
 import {h} from '../../sdk/platform/dom.js'
 import {request} from '../../sdk/platform/protocol.js'
 import {describe,recoveryPlan,processImpact} from './views/service-health.js'
+import {drainPlan,waitPanel} from './views/service-drain.js'
 import {find,role,detail} from './ui-controls.js'
 
 const bytes=n=>n>=1048576?(n/1048576).toFixed(1)+' MiB':Math.ceil(n/1024)+' KiB'
@@ -62,7 +63,7 @@ export async function reviewDisable(name){
   return true
 }
 
-const serviceBusy=impact=>impact.services.some(s=>s.calls||s.tasks.length)
+const serviceBusy=impact=>impact.services.some(s=>s.drain||s.calls||s.tasks.length)
 const unaffected=impact=>impact&&!impact.items.length&&!impact.running.length&&impact.services.length<2&&!serviceBusy(impact)
 
 function impactView(impact){
@@ -340,7 +341,7 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       cancel()
       if(catalog)render()
       else body.replaceChildren(action('retry','重新加载',()=>run(load)))
-      message(error.code==='writeUnknown'?'未收到写入回执，请重新打开检查版本后再操作。':
+      message(error.code==='writeUnknown'?'未收到操作回执，请重新打开核对当前状态后再操作。':
         error.detail||error.message||detail(error),true)
     }finally{
       busy=false
@@ -401,6 +402,60 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       paragraph('以下候选按清单和方法权限列出。实际注册将在连接时核验。更换提供方不会转移数据或授权。'),
       list,buttons(action('back','返回',()=>{back();locate(client.name)})))
     dialog.scrollTop=0
+  }
+  function drainButton(p,group){
+    const plan=drainPlan(group)
+    if(!plan)return
+    const title=()=>h('strong','','等待停用 · '+p.name+' · '+p.version)
+    const refresh=()=>run(()=>refreshService(p.name))
+    async function show(id){
+      const panel=await waitPanel({
+        plan,id,title:title(),action,back:refresh,visible:node=>dialog.open&&body.contains(node),
+        cancel:()=>run(async()=>{
+          await plan.cancel(id)
+          await refreshService(p.name)
+          message('已取消本次等待，插件仍保持启用。')
+        }),
+        extend:()=>run(async()=>{
+          await plan.extend(id)
+          await show(id)
+        }),
+        force:()=>run(async()=>{
+          reservation=await plan.prepare(id)
+          const current=reservation
+          body.replaceChildren(title(),processImpact(current,'termination'),
+            paragraph('原进程会被强制结束，已发送的写入可能仍然生效。请保留草稿并核对结果。',true),
+            paragraph('原进程退出后仍需单独确认停用。'),
+            buttons(action('back','返回等待',()=>run(async()=>{
+              await current.cancel()
+              reservation=null
+              await show(id)
+            })),action('confirm','强制结束',()=>run(async()=>{
+              await current.confirm()
+              reservation=null
+              await show(id)
+              message('已要求结束原进程，请核对任务结果。')
+            }),true)))
+          dialog.scrollTop=0
+        }),
+        finish:()=>confirm('完成停用',[title(),paragraph('请先核对已保存的内容、任务历史和未确认的写入。')],async()=>{
+          await toggle(p.name,p.stamp,false,undefined,id)
+          await load()
+          locate(p.name)
+          message(p.name+' 已停用。')
+        },p.name)
+      })
+      body.replaceChildren(panel)
+      dialog.scrollTop=0
+    }
+    if(plan.waitId)return action('drain-view','查看等待',()=>run(()=>show(plan.waitId)))
+    return action('drain','等待停用',()=>confirm('开始等待',[
+      title(),paragraph('暂停此插件接收新工作，已有任务可继续执行。等待期间可以取消，超时后由你决定是否强制结束。')
+    ],async()=>{
+      const {waitId}=await plan.begin()
+      services=await request('services.list')
+      await show(waitId)
+    },p.name))
   }
   function recoveryButton(service){
     const plan=recoveryPlan(service)
@@ -507,10 +562,17 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
         p.compatibilityError?h('small','update-warning',p.compatibilityError):null,
         ...platformLines(p),runtimeLine(p),...serviceLines(p),
         ...(p.warnings||[]).map(text=>h('small','update-warning',text))))
-      for(const service of services.filter(s=>s.plugin===p.name&&s.stamp===p.stamp)){
+      const group=services.filter(s=>s.plugin===p.name&&s.stamp===p.stamp)
+      const waiting=group.some(s=>s.drain)
+      for(const service of group){
         row.firstChild.append(...describe(service))
         const recover=recoveryButton(service)
         if(recover)row.append(recover)
+      }
+      if(group.length){
+        if(waiting)row.firstChild.append(h('small','update-warning','正在等待停用，已暂停接收新工作。'))
+        const drain=drainButton(p,group)
+        if(drain)row.append(drain)
         row.append(action('health','刷新状态',()=>run(()=>refreshService(p.name))))
       }
       row.dataset.plugin=p.name
@@ -524,10 +586,10 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
         row.append(action('providers','服务提供方',()=>showProviders(p)))
       }
       row.append(action('details','详情',()=>details(p,item)))
-      if(available(item))row.append(installButton(item,p))
+      if(!waiting&&available(item))row.append(installButton(item,p))
       else if(item?.available&&item.problem)row.firstChild.append(h('small','update-warning',item.problem))
       if(!p.bundled&&!p.enabled)row.append(action('remove','卸载',()=>removePlugin(p)))
-      if(p.runtime||p.enabled&&(p.services?.length||p.warnings?.length)){
+      if(!waiting&&(p.runtime||p.enabled&&(p.services?.length||p.warnings?.length))){
         const retry=action('recheck','重新检测',()=>run(async()=>{
           message('正在重新检测运行环境并刷新已启用的服务…')
           publishCatalog(await request('plugins.refresh'))
@@ -553,7 +615,7 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       const toggle=action(p.enabled?'disable':'enable',p.enabled?'停用':p.bundled?'启用':'信任并启用',
         ()=>confirmPlugin(p,p.enabled?'disable':'enable'))
       toggle.disabled=!p.enabled&&p.compatible===false
-      row.append(toggle)
+      if(!waiting)row.append(toggle)
       list.append(row)
     }
     list.append(empty)
@@ -614,8 +676,8 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       message('已保存，请完全退出后重新启动工作台。')
     })
   }
-  async function toggle(name,stamp,enabled,allowServices){
-    publishCatalog(await changePlugin({name,stamp,enabled,allowServices}))
+  async function toggle(name,stamp,enabled,allowServices,waitId){
+    publishCatalog(await changePlugin({name,stamp,enabled,allowServices,waitId}))
     await pluginsRuntime.ready()
   }
   function serviceChoices(runtime){
@@ -726,7 +788,10 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       await load()
       if(!name)return
       const entry=catalog.plugins.find(p=>p.name===name)
-      if(disable&&entry?.enabled)confirmPlugin(entry,'disable')
+      if(disable&&entry?.enabled&&services.some(s=>s.plugin===name&&s.drain)){
+        locate(name)
+        message('已有停用等待，请查看等待状态。')
+      }else if(disable&&entry?.enabled)confirmPlugin(entry,'disable')
       else if(!locate(name))message('未找到 '+name+'，请从可信来源选择对应的插件包。')
     })
     return closed

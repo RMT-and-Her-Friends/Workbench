@@ -27,6 +27,7 @@
       "services.initializers.v1",
       "services.resume.v1",
       "services.quiesce.v1",
+      "services.drain.v1",
       "services.startup.v1",
       "services.recovery.v1",
       "tasks.interruptions.v1",

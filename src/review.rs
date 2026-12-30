@@ -16,14 +16,22 @@ pub struct Plan {
 }
 impl Plan {
     pub(crate) fn recovery(summary: &Value) -> Self {
+        let terminating = summary["terminate"] == true;
+        let title = if terminating {
+            "等待已超时。确认强制结束以下服务进程？"
+        } else {
+            "确认关闭并重新连接以下服务？"
+        };
         let mut lines = vec![format!(
-            "确认关闭并重新连接以下服务？\n插件　{}\n内容指纹　{}\n服务　{}\n实例　{}",
+            "{title}\n插件　{}\n内容指纹　{}\n服务　{}\n实例　{}",
             label(&summary["plugin"]),
             label(&summary["stamp"]),
             label(&summary["service"]),
             label(&summary["instance"])
         )];
-        if summary["force"] == true {
+        if terminating {
+            lines.push("将中断同一进程中的全部工作。保持停用等待，不会自动重启。".into());
+        } else if summary["force"] == true {
             lines.push("服务持续无响应。终止原进程组会中断其中所有未完成的工作。".into());
         }
         for member in summary["affected"].as_array().into_iter().flatten() {
@@ -50,9 +58,13 @@ impl Plan {
                 ));
             }
         }
-        lines.push("请先核对未确认的写入。恢复不会自动重发请求。".into());
+        lines.push("请先核对未确认的写入。宿主不会自动重发请求。".into());
         Self {
-            kind: "recovery",
+            kind: if terminating {
+                "termination"
+            } else {
+                "recovery"
+            },
             text: lines.join("\n"),
         }
     }
@@ -414,6 +426,7 @@ impl Pending {
         let title = match plan.kind {
             "enable" => "若梦兔 · 启用插件",
             "recovery" => "若梦兔 · 恢复服务",
+            "termination" => "若梦兔 · 强制结束服务",
             "policy" => "若梦兔 · 保存授权",
             "import" => "若梦兔 · 信任并导入",
             "permission" => "若梦兔 · 确认信任",

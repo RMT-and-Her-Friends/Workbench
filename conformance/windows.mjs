@@ -257,11 +257,14 @@ function startProcess({ home, port, args = [], executable=exe }) {
 function reviewDecision(run,{kind,text}){
   if(reviewPipe&&process.env.RMT_TEST_SUITE==='service-bindings'&&typeof text==='string'){
     text=text.replaceAll('\r\n','\n')
-    if(kind==='recovery'&&text.includes('插件　meter-pair\n')){
+    if((kind==='recovery'||kind==='termination')&&text.includes('插件　meter-pair\n')){
       run.reviews.push({kind,text})
       const deny=run.denyReview===kind
       if(deny)delete run.denyReview
-      return !deny&&text.includes('Sample export')&&text.includes('Sample measure')&&text.includes('服务　measure\n')
+      const expected=kind==='termination'?
+        text.startsWith('等待已超时。确认强制结束以下服务进程？\n')&&/服务　(measure|export)\n/.test(text):
+        text.includes('服务　measure\n')
+      return !deny&&expected&&text.includes('Sample export')&&text.includes('Sample measure')
     }
     if(kind==='binding'||kind==='enable'&&/插件　meter-(?:north|south|east|other|left|right|pair|client-(?:measure|export))\n/.test(text)){
       run.reviews.push({kind,text})

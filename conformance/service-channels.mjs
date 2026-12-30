@@ -9,16 +9,17 @@ const reference=id=>({publisher:'sample.lab',contractId:id})
 export async function installChannels(install){
   const channels=Object.fromEntries(abilities.map(([id])=>[id,{
     taskSource:'shared',permissions:id==='measure'?['journal.write']:['tools.catalog'],
-    contract:{...reference(id),requires:[id+'.read'],toolSets:{browse:'interactive'},
+    contract:{...reference(id),drain:true,requires:[id+'.read'],toolSets:{browse:'interactive'},
       operations:{read:{},start:{write:true},block:{write:true}},events:{sample:{type:'string'}}}
   }]))
   await install('pair',{
-    requires:{runtime:{node:'>=22'},capabilities:['services.bindings.v1','services.channels.v1']},
+    requires:{runtime:{node:'>=22'},capabilities:['services.bindings.v1','services.channels.v1','services.drain.v1']},
     runtimeService:{api:1,script:'server.mjs',provides:Object.fromEntries(abilities),channels}
   },`import {serveChannels} from './service.mjs'
     function implement(version){
       return {version,activate(ctx){
         let serial=0
+        ctx.on('drain',()=>true)
         ctx.register('read',()=>{
           const value=ctx.id+'-'+(++serial)
           ctx.emit('sample',value)
@@ -182,4 +183,88 @@ export async function checkChannels({app,ui,rpc,toggle,role,el,click,wait,idle})
   await command('measure','read',v=>v==='measure-1')
   await command('export','read',v=>v==='export-1')
   console.log('PASS shared-process recovery shows both public tasks on both surfaces, rejection preserves both, restart does not replay work')
+  const reload=async()=>{
+    await ui('window.beforeReload=true;setTimeout(()=>location.reload(),20);true')
+    await wait('!window.beforeReload&&document.documentElement.dataset.ready==="true"')
+    if(!await ui(el(role('updates'))+'.getClientRects().length'))await click('.workspace-tabs button')
+  }
+  const startBoth=async()=>{
+    await reload()
+    for(const [id] of abilities){
+      await wait(probe(id)+'?.dataset.field')
+      await command(id,'read',v=>v.startsWith(id+'-'))
+      tasks.set(id,await command(id,'start',v=>v.length>=24))
+    }
+    assert.equal(new Set(tasks.values()).size,2)
+  }
+  const panel=el(role('updates-drain-panel'))
+  const phase=state=>wait(idle+'&&'+panel+'?.dataset.phase==='+JSON.stringify(state))
+  const open=async begin=>{
+    await click(role('updates'))
+    await click(pair+role(begin?'updates-drain':'updates-drain-view'))
+    if(begin)await click(role('updates-confirm'))
+    await phase('waiting')
+    const text=await ui(panel+'.textContent')
+    for(const id of tasks.values())assert.ok(text.includes(id),text)
+    const rows=await status()
+    assert.ok(rows[0].drain.waitId&&rows.every(s=>s.drain.waitId===rows[0].drain.waitId&&!s.canDrain))
+    return rows[0].drain.waitId
+  }
+  await startBoth()
+  const first=await open(true)
+  await click(role('updates-close'))
+  await reload()
+  assert.equal(await open(false),first)
+  const jobs=(await rpc('tasks.snapshot')).active
+  for(const taskId of tasks.values()){
+    const job=jobs.find(j=>j.id===taskId)
+    assert.ok(job)
+    assert.equal((await rpc('tasks.control',{...job,action:'stop'})).dispatched,true)
+  }
+  await phase('ready')
+  await click(role('updates-drain-cancel'))
+  await wait(idle+'&&'+el(pair+role('updates-disable'))+'?.getClientRects().length')
+  assert.ok((await status()).every(s=>!s.drain&&s.canDrain&&next.some(t=>t.health.instance===s.health.instance)))
+  await click(role('updates-close'))
+  console.log('PASS service pause survives close and reload, allows both stops, cancel preserves the exact connection')
+  await startBoth()
+  const second=await open(true)
+  assert.notEqual(first,second)
+  const force=role('updates-drain-force')
+  assert.ok(!await ui('!!'+el(force)))
+  await until(()=>ui('!!'+el(force)+'?.getClientRects().length'),Boolean,'real wait timeout',42000)
+  const terminate=async deny=>{
+    await click(force)
+    const impact=el(role('termination-impact'))
+    await wait(impact+'?.getClientRects().length')
+    const text=await ui(impact+'.textContent')
+    for(const id of tasks.values())assert.ok(text.includes(id),text)
+    assert.ok(!text.includes('重启'))
+    if(deny)app.denyNextReview('termination')
+    await click(role('updates-confirm'))
+    await wait(idle+'&&document.querySelector(".updates-status").textContent.length')
+    const prompt=app.reviews.findLast(r=>r.kind==='termination').text
+    assert.match(prompt,/强制结束/)
+    for(const id of tasks.values())assert.ok(prompt.includes(id),prompt)
+  }
+  await terminate(true)
+  assert.ok((await status()).every(s=>s.drain?.waitId===second&&s.health.phase==='online'))
+  await click(role('updates-close'))
+  assert.equal(await open(false),second)
+  await terminate(false)
+  await phase('closed')
+  assert.ok((await status()).every(s=>s.drain.waitId===second&&s.health.phase==='terminated'))
+  const final=await rpc('tasks.snapshot')
+  for(const taskId of tasks.values()){
+    assert.equal(final.recent.filter(j=>j.id===taskId&&j.state==='error').length,1)
+    assert.ok(!final.active.some(j=>j.id===taskId))
+  }
+  await click(role('updates-drain-finish'))
+  await click(role('updates-confirm'))
+  await wait(idle+'&&'+el(pair+role('updates-enable'))+'?.getClientRects().length')
+  assert.deepEqual(await status(),[])
+  await click(role('updates-close'))
+  await reload()
+  assert.deepEqual(await status(),[])
+  console.log('PASS real wait timeout, declined then approved native termination, task history and explicit final disable')
 }

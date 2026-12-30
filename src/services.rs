@@ -6,6 +6,7 @@ mod control;
 pub(crate) mod delegation;
 pub(crate) use admission::{Admission, Gateway};
 mod discovery;
+mod drain;
 mod health;
 mod recovery;
 pub(crate) use control::TaskChannel;
@@ -275,6 +276,7 @@ pub struct Hub {
     background: HashMap<Slot, Background>,
     allow_background: bool,
     retiring: HashMap<String, PendingRetirement>,
+    drains: HashMap<String, drain::Wait>,
     recoveries: HashMap<Slot, recovery::Case>,
     pub(crate) recovery_reviews: RecoveryReviews,
     check: Option<Check>,
@@ -304,6 +306,7 @@ impl Hub {
             background: HashMap::new(),
             allow_background,
             retiring: HashMap::new(),
+            drains: HashMap::new(),
             recoveries: HashMap::new(),
             recovery_reviews: RecoveryReviews::default(),
             check: None,
@@ -316,6 +319,7 @@ impl Hub {
     }
     fn busy(&self, name: &str) -> bool {
         self.retiring.contains_key(name)
+            || self.drains.contains_key(name)
             || self.recoveries.values().any(|r| r.activation.name == name)
             || self.check.as_ref().is_some_and(|check| check.blocks(name))
     }
@@ -516,8 +520,17 @@ impl Hub {
         } else {
             None
         };
+        if let Some(name) = &name
+            && (self.drains.contains_key(name) || request.params.get("waitId").is_some())
+        {
+            if let Err(detail) = self.confirm_drain(name, &request) {
+                self.output.reject(&request, detail);
+            }
+            return;
+        }
         let result = (|| {
             if self.check.is_some()
+                || (name.is_none() && !self.drains.is_empty())
                 || self
                     .recoveries
                     .values()
@@ -561,6 +574,7 @@ impl Hub {
     pub fn wait(&self) -> Duration {
         let delay = self.maintenance.saturating_duration_since(Instant::now());
         if self.check.is_some()
+            || self.drains.values().any(drain::Wait::polling)
             || !self.owners.is_empty()
             || !self.inspections.is_empty()
             || self.recoveries.values().any(recovery::Case::probing)
@@ -576,6 +590,10 @@ impl Hub {
         }
         self.poll_recovery();
         self.poll_inspections();
+        if let Some(confirmed) = self.poll_drains() {
+            // The wait continues to own its reservations until retirement.
+            return Some((confirmed, vec![]));
+        }
         let owners = std::mem::take(&mut self.owners);
         for probe in owners {
             if probe.admission.cancel.cancelled() {
@@ -639,6 +657,12 @@ impl Hub {
             return None;
         }
         let (result, outcome) = mpsc::channel();
+        let monitors = slots
+            .iter()
+            .filter_map(|s| self.monitors.get(&s.key))
+            .filter(|m| m.activation == activation)
+            .cloned()
+            .collect();
         self.retiring.insert(
             name.into(),
             PendingRetirement {
@@ -647,7 +671,11 @@ impl Hub {
                 outcome,
             },
         );
-        Some(Retirement { workers, result })
+        Some(Retirement {
+            workers,
+            monitors,
+            result,
+        })
     }
     pub fn stop_all(&self) {
         for worker in self.workers.values() {
@@ -869,15 +897,24 @@ impl PendingRetirement {
 
 pub struct Retirement {
     workers: Vec<Worker>,
+    monitors: Vec<Arc<health::Monitor>>,
     result: mpsc::Sender<bool>,
 }
 impl Retirement {
-    pub fn finish(&mut self) {
-        // Called by the reload thread before it publishes a new catalog.
+    pub fn commit<T>(mut self, publish: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        // Join the supervisors on the reload thread before persistence or publication.
         self.workers.clear();
-    }
-    pub fn complete(self, committed: bool) {
-        let _ = self.result.send(committed);
+        let result = if self
+            .monitors
+            .iter()
+            .any(|m| m.unconfirmed.load(Ordering::Acquire))
+        {
+            Err("无法核实原进程组已退出，未提交停用。请完全退出工作台后重试。".into())
+        } else {
+            publish()
+        };
+        let _ = self.result.send(result.is_ok());
+        result
     }
 }
 

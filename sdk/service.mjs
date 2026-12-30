@@ -20,7 +20,7 @@ function pick(object,keys){
   return Object.fromEntries(keys.filter(key=>Object.hasOwn(object,key)).map(key=>[key,object[key]]))
 }
 export function contractDigest(contract){
-  const wire=pick(contract,['publisher','contractId','requires','initializer','resume','quiesce','events'])
+  const wire=pick(contract,['publisher','contractId','requires','initializer','resume','quiesce','drain','events'])
   wire.operations=Object.fromEntries(Object.entries(contract.operations).map(([name,rule])=>[name,
     pick(rule,['optional','params','result','requires','write','receipt','picker','approval','runAuthority','delegation'])]))
   if(Object.values(wire.operations).some(rule=>Object.hasOwn(rule,'delegation'))&&Object.hasOwn(contract,'toolSets'))
@@ -346,7 +346,7 @@ function endpoint(name,version,activate,write,channel){
       },
       register:(method,fn)=>register(handlers,method,fn),emit,
       on(event,fn){
-        if(!['background','resume','hide','idle','quiesce','owner','emergency'].includes(event))throw Error('未知服务事件')
+        if(!['background','resume','hide','idle','quiesce','drain','owner','emergency'].includes(event))throw Error('未知服务事件')
         register(hooks,event,fn)
       },
       log(level,message,{trace='',scope='',detail=null}={}){
@@ -381,20 +381,29 @@ function endpoint(name,version,activate,write,channel){
     try{
       let value
       const idle=()=>running.size===1&&tasks.idle()&&platform.idle()
-      if(method==='runtime.quiesce'){
-        // The release signal lives past a successful reply until this exact
-        // reservation is cancelled, or the service lifetime ends.
+      const ready=async()=>idle()&&(!hooks.has('idle')||await hooks.get('idle')()===true&&idle())
+      if(method==='runtime.quiesce'||method==='runtime.drain'){
+        // A drain acknowledges the producer's pause, not completion of its
+        // outstanding work. Cancellation only releases this exact lease.
+        const hook=method.slice(8),draining=hook==='drain'
         value=false
-        if(!reservation&&idle()&&hooks.has('quiesce')){
-          reservation={id,controller:new AbortController()}
+        if(!reservation&&(draining||idle())&&hooks.has(hook)){
+          const lease={id,draining,held:false,controller:new AbortController()}
+          reservation=lease
           try{
-            value=await hooks.get('quiesce')({signal:reservation.controller.signal})===true&&!signal.aborted&&idle()
+            const paused=await hooks.get(hook)({signal:lease.controller.signal})
+            lease.held=value=paused===true&&reservation===lease&&!signal.aborted&&(draining||idle())
           }finally{
-            if(!value)release(id)
+            if(!lease.held&&reservation===lease)release(id)
           }
         }
+      }else if(method==='runtime.drained'){
+        const lease=reservation
+        value=!!lease?.draining&&lease.held&&params?.reservation===lease.id&&await ready()&&lease===reservation
       }else if(method==='runtime.idle'){
-        value=!reservation&&idle()&&(!hooks.has('idle')||await hooks.get('idle')()===true&&idle())
+        value=!reservation&&await ready()&&!reservation
+      }else if(reservation&&['runtime.resume','runtime.background'].includes(method)){
+        throw Error('正在准备停用或重启')
       }else if(method==='runtime.resume'){
         const resume=hooks.get('resume')
         if(!resume)throw Error('未注册后台恢复方法')

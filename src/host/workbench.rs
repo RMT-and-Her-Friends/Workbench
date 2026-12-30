@@ -318,7 +318,7 @@ pub(crate) fn serve(
                 }
             }
             "plugins.refresh" | "plugins.setEnabled" => {
-                let mut retirement =
+                let retirement =
                     if request.method == "plugins.setEnabled" && params["enabled"] == false {
                         hub.retire(&params["name"], &params["stamp"])
                     } else {
@@ -327,9 +327,6 @@ pub(crate) fn serve(
                 let extensions = extensions.clone();
                 let proxy = proxy.clone();
                 std::thread::spawn(move || {
-                    if let Some(retirement) = retirement.as_mut() {
-                        retirement.finish();
-                    }
                     let change = if request.method == "plugins.setEnabled" {
                         serde_json::from_value(request.params)
                             .map(Some)
@@ -337,10 +334,11 @@ pub(crate) fn serve(
                     } else {
                         Ok(None)
                     };
-                    let result = change.and_then(|c| extensions.reload(c));
-                    if let Some(retirement) = retirement {
-                        retirement.complete(result.is_ok());
-                    }
+                    let publish = || change.and_then(|c| extensions.reload(c));
+                    let result = match retirement {
+                        Some(retirement) => retirement.commit(publish),
+                        None => publish(),
+                    };
                     if let Ok(catalog) = &result {
                         send(
                             &proxy,
@@ -357,6 +355,11 @@ pub(crate) fn serve(
                 continue;
             }
             "services.list" => hub.catalog(&request),
+            "services.drain" => match hub.drain(&request) {
+                Ok(Some(value)) => Ok(value),
+                Ok(None) => continue,
+                Err(detail) => Err(detail),
+            },
             "services.recover" => {
                 hub.recovery(request);
                 continue;

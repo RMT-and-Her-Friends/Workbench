@@ -10,6 +10,20 @@ use crate::domain::valid_tool_id;
 pub(crate) use access::Access;
 pub(crate) use approval::Approval;
 
+pub(super) fn package(settings: &Value) -> Result<(), String> {
+    delegation::package(settings)?;
+    selection::package(settings)?;
+    let runtime = &settings["runtimeService"];
+    if Declaration::all(runtime).any(|entry| entry.contract()["drain"] == true)
+        && !settings["requires"]["capabilities"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|v| v == "services.drain.v1"))
+    {
+        return Err("停用等待须声明 services.drain.v1。".into());
+    }
+    Ok(())
+}
+
 /// One service endpoint within an installed package. Kept stable until a
 /// retiring process is reaped. A slot alone never authorizes a request.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

@@ -46,7 +46,7 @@ const toolList=list=>list?.map(item=>ordered(item)).sort((a,b)=>JSON.stringify(a
 const toolGrants=sets=>sortedMap(sets,v=>v?.tools?{...v,tools:toolList(v.tools)}:v)
 function serviceSurface(spec){
   const contract=spec.contract??{}
-  const lifecycle=pick(contract,['initializer','resume','quiesce','startup','publisher','contractId'])
+  const lifecycle=pick(contract,['initializer','resume','quiesce','drain','startup','publisher','contractId'])
   if(lifecycle.startup?.requiredTools)lifecycle.startup={...lifecycle.startup,requiredTools:sortedMap(lifecycle.startup.requiredTools,toolList)}
   if(spec.background)lifecycle.background=true
   if(spec.taskSource)lifecycle.taskSource=spec.taskSource

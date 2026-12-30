@@ -612,3 +612,115 @@ test('the documented two-service manifest can grant both channels or just one',{
     await close()
   }
 })
+
+test('drain stops admission while the original task can finish, and only its own lease reopens work',{timeout:8000},async t=>{
+  const {send,next,request,close}=await start(t,ctx=>{
+    ctx.register('run',()=>ctx.tasks.start({id:'work',name:'meter',stop(){}}).id)
+    ctx.on('drain',({signal})=>{
+      signal.addEventListener('abort',()=>ctx.emit('released',null),{once:true})
+      try{ctx.tasks.start({id:'timer',name:'must not start'})}
+      catch(e){return e.message.includes('停用')}
+      return false
+    })
+    ctx.on('background',()=>ctx.emit('overrun',true))
+    ctx.on('resume',()=>true)
+  },{taskSource:'sample'})
+  request(1,'run')
+  const live=await next()
+  assert.equal(live.state,'running')
+  assert.equal((await next()).value,'work')
+  send({id:2,method:'runtime.drain'})
+  assert.deepEqual(await next(),{id:2,value:true})
+  const check=async(id,reservation,value)=>{
+    send({id,method:'runtime.drained',params:{reservation}})
+    assert.deepEqual(await next(),{id,value})
+  }
+  await check(3,2,false)
+  send({cancel:3})
+  for(const [id,method] of [[4,'sample.run'],[5,'runtime.background'],[6,'runtime.resume']]){
+    send({id,method})
+    const reply=await next()
+    assert.equal(reply.id,id)
+    assert.match(reply.error.detail,/停用/)
+  }
+  send({control:'stop',run:live.id})
+  assert.equal((await next()).state,'stopping')
+  assert.equal((await next()).state,'stopped')
+  await check(7,3,false)
+  await check(8,2,true)
+  send({cancel:2})
+  assert.equal((await next()).event,'sample.released')
+  request(9,'run')
+  assert.equal((await next()).state,'running')
+  assert.equal((await next()).value,'work')
+  await close()
+})
+
+test('cancelled drain callbacks cannot release a newer hold or acknowledge it early',{timeout:8000},async t=>{
+  const {send,next,request,close}=await start(t,ctx=>{
+    let attempts=0,finish
+    ctx.register('run',()=>1)
+    ctx.on('emergency',()=>{finish(false);ctx.emit('late',true)})
+    ctx.on('drain',()=>{
+      if(++attempts===1)return new Promise(resolve=>{finish=resolve;ctx.emit('pending',true)})
+      return attempts===2
+    })
+  })
+  send({id:10,method:'runtime.drain'})
+  assert.equal((await next()).event,'sample.pending')
+  send({id:11,method:'runtime.drained',params:{reservation:10}})
+  assert.deepEqual(await next(),{id:11,value:false})
+  send({cancel:10})
+  send({id:12,method:'runtime.drain'})
+  assert.deepEqual(await next(),{id:12,value:true})
+  send({emergency:true})
+  assert.equal((await next()).event,'sample.late')
+  request(13,'run')
+  assert.match((await next()).error.detail,/停用/)
+  send({cancel:12})
+  send({id:14,method:'runtime.drain'})
+  assert.deepEqual(await next(),{id:14,value:false})
+  request(15,'run')
+  assert.deepEqual(await next(),{id:15,value:1})
+  await close()
+})
+
+test('the documented scheduler holds autonomous ticks without clearing the user pause',{timeout:12000},async t=>{
+  const {readFile}=await import('node:fs/promises')
+  const doc=(await readFile(new URL('../docs/服务插件SDK.md',import.meta.url),'utf8')).replaceAll('\r\n','\n')
+  const section=doc.split('### 等待任务收尾后停用\n')[1].split('\n### ')[0]
+  const example=section.split('```js\n')[1].split('\n```')[0]
+  const {send,next,request,close}=await start(t,`ctx=>{
+    let paused=false,count=0
+    const userPaused=()=>paused
+    const tick=()=>count++
+    ${example}
+    ctx.register('pause',p=>paused=p.value)
+    ctx.on('owner',async()=>{
+      const before=count
+      await new Promise(resolve=>setTimeout(resolve,460))
+      return count-before
+    })
+  }`)
+  async function sample(id,active){
+    send({id,method:'runtime.owner'})
+    const result=await next()
+    assert.equal(result.id,id)
+    assert.ok(active?result.value>0:result.value===0,JSON.stringify(result))
+  }
+  async function hold(id){
+    send({id,method:'runtime.drain'})
+    assert.deepEqual(await next(),{id,value:true})
+  }
+  await sample(1,true)
+  await hold(2)
+  await sample(3,false)
+  send({cancel:2})
+  await sample(4,true)
+  request(5,'pause',{value:true})
+  assert.deepEqual(await next(),{id:5,value:true})
+  await hold(6)
+  send({cancel:6})
+  await sample(7,false)
+  await close()
+})

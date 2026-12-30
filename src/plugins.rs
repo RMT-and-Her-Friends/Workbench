@@ -1,11 +1,13 @@
 //! Local Agent Plugins 1.1.0. Discovery never executes a plugin.
+mod activation;
 #[cfg(test)]
 mod compat;
 mod directory;
 pub(crate) mod frontend;
 pub(crate) mod install;
 pub(crate) mod service;
-pub(crate) use directory::{Activation, Directory, Publication, Publisher};
+pub(crate) use activation::{Activation, AdmissionWindow, Pause};
+pub(crate) use directory::{Directory, Publication, Publisher};
 mod skill;
 pub(crate) mod stdio;
 mod tool_metadata;
@@ -103,8 +105,7 @@ pub(crate) use rmt_tool_contract::policy::*;
 // Validate cross-contribution constraints in both preview and discovery.
 // An incompatible installed revision remains inspectable and removable.
 fn declarations(settings: &Value) -> Result<Map<String, Value>, String> {
-    service::delegation::package(settings)?;
-    service::selection::package(settings)?;
+    service::package(settings)?;
     tool_metadata::read(settings)
 }
 
@@ -132,10 +133,15 @@ pub struct Change {
     enabled: bool,
     #[serde(rename = "allowServices")]
     allow_services: Option<Vec<String>>,
+    #[serde(rename = "waitId")]
+    wait_id: Option<String>,
 }
 
 impl Change {
     fn grant(&self, plugin: &Plugin) -> Result<Option<service::ChannelGrant>, String> {
+        if self.wait_id.is_some() && self.enabled {
+            return Err("停用等待编号不能用于启用插件。".into());
+        }
         if self.name != plugin.name || self.stamp != plugin.stamp {
             return Err(STALE.into());
         }
@@ -1189,6 +1195,7 @@ mod tests {
         let change = || {
             Some(Change {
                 allow_services: None,
+                wait_id: None,
                 name: p.name.clone(),
                 stamp: p.stamp.clone(),
                 enabled: true,

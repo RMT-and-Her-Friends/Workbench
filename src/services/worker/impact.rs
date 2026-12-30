@@ -12,6 +12,7 @@ struct Member {
     frozen: bool,
     tasks: BTreeMap<String, String>,
     calls: BTreeSet<(u64, bool)>,
+    tools: BTreeSet<u64>,
 }
 
 #[derive(PartialEq)]
@@ -33,7 +34,7 @@ impl Impact {
     pub(in crate::services) fn idle(&self) -> bool {
         self.0
             .iter()
-            .all(|m| m.tasks.is_empty() && m.calls.is_empty())
+            .all(|m| m.tasks.is_empty() && m.calls.is_empty() && m.tools.is_empty())
     }
 
     pub(in crate::services) fn describe(&self) -> Value {
@@ -43,7 +44,7 @@ impl Impact {
                 .map(|m| {
                     json!({
                         "service":m.slot.service,"version":m.slot.major,"instance":m.instance,
-                        "rejected":m.rejected,"unresponsive":m.frozen,"calls":m.calls.len(),
+                        "rejected":m.rejected,"unresponsive":m.frozen,"calls":m.calls.len()+m.tools.len(),
                         "tasks":Self::tasks(&m.tasks)
                     })
                 })
@@ -103,6 +104,7 @@ impl Worker {
                 rejected,
                 frozen: !rejected && c.monitor.frozen(),
                 tasks: runs.active.clone(),
+                tools: runs.tools.clone(),
                 calls: flights
                     .iter()
                     .filter(|(_, f)| !matches!(f.dest, Destination::Internal(_)))

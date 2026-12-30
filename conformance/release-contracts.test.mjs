@@ -308,6 +308,12 @@ test('a breaking change inside a shared provider affects precisely its own contr
   assert.throws(check,error=>error.message.includes('provides.two')&&!error.message.includes('provides.one'))
   changed.runtimeService.provides.two=2
   assert.doesNotThrow(check)
+  const optIn=structuredClone(spec)
+  optIn.runtimeService.channels.two.contract.drain=true
+  const draining=publicContract(optIn)
+  assert.equal(draining.channels.one.registrationDigest,previous.channels.one.registrationDigest)
+  assert.notEqual(draining.channels.two.registrationDigest,previous.channels.two.registrationDigest)
+  assert.ok(difference(previous,draining).reviews.some(r=>r.includes('two')&&r.includes('drain')))
   const original=publicContract({runtimeService:{api:1,provides:{one:1},...role('one')}})
   assert.equal(difference(original,previous).level,'minor')
   const other=structuredClone(spec)

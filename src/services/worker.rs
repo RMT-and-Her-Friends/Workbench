@@ -82,10 +82,33 @@ fn service_reply(mut message: Value) -> Option<Value> {
 
 struct Flight {
     dest: Destination,
+    generation: Option<crate::plugins::AdmissionWindow>,
     until: Instant,
     sent: bool,
 }
 impl Flight {
+    fn dispatch(&mut self, activation: &Activation) -> bool {
+        let mut commit = || {
+            match &self.dest {
+                Destination::Background(attempt) => attempt.dispatched(),
+                Destination::Page(Page {
+                    initialize: Some(attempt),
+                    ..
+                }) => attempt.dispatched(),
+                _ => {}
+            }
+            self.sent = true;
+        };
+        match &self.generation {
+            Some(window) => activation.accept(window, commit),
+            None => {
+                // Lifecycle and health probes stay on the original connection.
+                commit();
+                true
+            }
+        }
+    }
+
     fn uncertain(&self, monitor: &health::Monitor) {
         if self.sent
             && let Destination::Page(page) = &self.dest
@@ -340,18 +363,14 @@ impl Connection {
             // Linearize ownership of the pipe write against publication.
             // Never hold this guard over I/O. A concurrent rescan retries
             // authorization without consuming or duplicating the request.
-            if catalog.if_current(|| {
-                match &flight.dest {
-                    Destination::Background(attempt) => attempt.dispatched(),
-                    Destination::Page(Page {
-                        initialize: Some(attempt),
-                        ..
-                    }) => attempt.dispatched(),
-                    _ => {}
+            let mut dispatched = false;
+            if catalog.if_current(|| dispatched = flight.dispatch(&self.provider.activation)) {
+                if !dispatched {
+                    let stale = pending.remove(&id).unwrap();
+                    drop(pending);
+                    stale.fail(&self.output, "notDispatched", "服务已暂停接收新工作。");
                 }
-                flight.sent = true;
-            }) {
-                return true;
+                return dispatched;
             }
         }
     }
@@ -571,10 +590,10 @@ impl Worker {
             .filter(|f| !matches!(f.dest, Destination::Internal(_)))
             .count();
         let runs = self.connection.controls.runs.lock().unwrap();
-        let mut view = self
-            .connection
-            .monitor
-            .view(phase, calls, runs.active.len());
+        let mut view =
+            self.connection
+                .monitor
+                .view(phase, calls + runs.tools.len(), runs.active.len());
         if with_tasks {
             view["tasks"] = Impact::tasks(&runs.active);
         }
@@ -663,10 +682,14 @@ impl Worker {
         if !self.live() || pending.len() >= 256 {
             return Err("服务繁忙或已断开".into());
         }
+        let generation = (!matches!(dest, Destination::Internal(_)))
+            .then(|| c.provider.activation.admission())
+            .transpose()?;
         pending.insert(
             id,
             Flight {
                 dest,
+                generation,
                 until,
                 sent: false,
             },
@@ -695,6 +718,43 @@ impl Worker {
         })
     }
 
+    pub(super) fn begin_drain(&mut self) -> Result<IdleProbe, String> {
+        if !self.online() || self.provider().contract["drain"] != true {
+            return Err("服务尚未注册或不支持停用等待。".into());
+        }
+        let admission = self
+            .connection
+            .controls
+            .begin_drain()
+            .ok_or("任务登记正在变更。")?;
+        let id = self.next;
+        let reply = self.probe("runtime.drain", Value::Null)?;
+        Ok(IdleProbe {
+            connection: self.connection.clone(),
+            reply: Some(reply),
+            hold: Some(id),
+            admission: Some(admission),
+        })
+    }
+
+    pub(super) fn check_drained(&mut self, original: &IdleProbe) -> Result<IdleProbe, String> {
+        if !self.online()
+            || !Arc::ptr_eq(&self.connection, &original.connection)
+            || original.reply.is_some()
+            || original.admission.is_none()
+        {
+            return Err("等待停用的服务连接已变化。".into());
+        }
+        let id = original.hold.ok_or("缺少服务暂停回执。")?;
+        let reply = self.probe("runtime.drained", json!({"reservation":id}))?;
+        Ok(IdleProbe {
+            connection: self.connection.clone(),
+            reply: Some(reply),
+            hold: None,
+            admission: None,
+        })
+    }
+
     pub fn probe(&mut self, method: &str, params: Value) -> Result<Receiver<Value>, String> {
         let (tx, rx) = mpsc::channel();
         self.issue(
@@ -718,6 +778,12 @@ pub(crate) struct IdleProbe {
 }
 
 impl IdleProbe {
+    pub(super) fn settled(&self) -> bool {
+        self.connection.phase.released() && self.connection.controls.runs.lock().unwrap().empty()
+    }
+    pub(super) fn unconfirmed(&self) -> bool {
+        self.connection.monitor.unconfirmed.load(Ordering::Acquire)
+    }
     pub(super) fn reserve_admission(&mut self) -> bool {
         self.admission = self.connection.controls.reserve();
         self.admission.is_some()
@@ -797,27 +863,50 @@ mod tests {
             "macroConflict"
         );
     }
+    fn page_flight(provider: &Activation, write: bool, sent: bool) -> Flight {
+        Flight {
+            generation: Some(provider.admission().unwrap()),
+            dest: Destination::Page(Page {
+                delegation: None,
+                cancel: Default::default(),
+                epoch: "test".into(),
+                id: 1,
+                operation: "save".into(),
+                write,
+                receipt: None,
+                checking: false,
+                caller: Activation::sample("consumer", "a"),
+                initialize: None,
+            }),
+            until: Instant::now(),
+            sent,
+        }
+    }
+
+    #[test]
+    fn the_writer_cannot_dispatch_queued_work_after_a_pause_even_if_reopened() {
+        let provider = Activation::sample("source", "a");
+        let mut earlier = page_flight(&provider, true, false);
+        let pause = provider.pause_admission().unwrap();
+        assert!(!earlier.dispatch(&provider));
+        drop(pause);
+        assert!(!earlier.dispatch(&provider));
+        assert_eq!(
+            earlier.error("cancelled", "")["error"]["code"],
+            "notDispatched"
+        );
+        let mut fresh = page_flight(&provider, true, false);
+        assert!(fresh.dispatch(&provider));
+        assert!(fresh.sent);
+    }
+
     #[test]
     fn only_dispatched_writes_are_unknown_on_transport_loss() {
         for code in ["disconnected", "hostTimeout", "callerChanged"] {
             for write in [true, false] {
                 for sent in [true, false] {
-                    let flight = Flight {
-                        dest: Destination::Page(Page {
-                            delegation: None,
-                            cancel: Default::default(),
-                            epoch: "test".into(),
-                            id: 1,
-                            operation: "save".into(),
-                            write,
-                            receipt: None,
-                            checking: false,
-                            caller: Activation::sample("consumer", "a"),
-                            initialize: None,
-                        }),
-                        until: Instant::now(),
-                        sent,
-                    };
+                    let provider = Activation::sample("source", "a");
+                    let flight = page_flight(&provider, write, sent);
                     assert_eq!(
                         flight.error(code, "lost")["error"]["code"],
                         if !sent {
