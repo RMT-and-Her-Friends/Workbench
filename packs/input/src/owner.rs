@@ -1,6 +1,6 @@
 //! One owner per MCP connection, independent of the process killed by the
 //! client. Losing the relay closes its private stdin even on TerminateProcess.
-//! In the other direction, one anonymous shared word holds confirmed,
+//! In the other direction, one anonymous mapping holds confirmed,
 //! unattempted SendInput releases in case the owner itself exits mid-hold.
 use std::{
     io::{self, Read, Write},
@@ -21,21 +21,21 @@ use windows::Win32::{
 };
 
 struct Shared(MEMORY_MAPPED_VIEW_ADDRESS);
-// SAFETY: the view owns one aligned word for its lifetime. Both processes
+// SAFETY: the view owns 256 aligned words for its lifetime. Both processes
 // access it solely through AtomicU32; no references outlive the view.
 unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 impl Shared {
     fn map(handle: HANDLE) -> io::Result<Self> {
-        let view = unsafe { MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, 4) };
+        let view = unsafe { MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, 1024) };
         if view.Value.is_null() {
             return Err(io::Error::last_os_error());
         }
         Ok(Self(view))
     }
 
-    fn word(&self) -> &AtomicU32 {
-        unsafe { AtomicU32::from_ptr(self.0.Value.cast()) }
+    fn word(&self, code: u8) -> &AtomicU32 {
+        unsafe { AtomicU32::from_ptr(self.0.Value.cast::<u32>().add(code as usize)) }
     }
 }
 impl Drop for Shared {
@@ -48,7 +48,7 @@ fn share(child: &mut Child) -> io::Result<Shared> {
     // No named object, file or environment variable that can outlive this
     // connection. The handle is valid only in the newly created child.
     let handle =
-        unsafe { CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE, 0, 4, None)? };
+        unsafe { CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE, 0, 1024, None)? };
     let mut remote = HANDLE::default();
     let result = unsafe {
         DuplicateHandle(
@@ -86,11 +86,15 @@ pub(super) fn attach() -> io::Result<()> {
         .map_err(|_| io::Error::other("重复初始化键鼠输入。"))
 }
 
-pub(super) fn remember(keys: [u8; 4]) {
+pub(super) fn remember(key: u8, held: bool) {
+    static ORDER: AtomicU32 = AtomicU32::new(1);
     if let Some(shared) = PENDING.get() {
-        shared
-            .word()
-            .store(u32::from_le_bytes(keys), Ordering::Release);
+        let order = if held {
+            ORDER.fetch_add(1, Ordering::Relaxed).max(1)
+        } else {
+            0
+        };
+        shared.word(key).store(order, Ordering::Release);
     }
 }
 
@@ -126,9 +130,19 @@ pub(super) fn relay(command: &mut Command) -> io::Result<()> {
     let status = owner.wait()?;
     // A confirmed exit is the only handoff. A live or unresponsive owner
     // can still release its own inputs and must never race the relay.
-    let pending = shared.word().swap(0, Ordering::AcqRel);
-    if pending != 0 {
-        crate::input::recover(pending.to_le_bytes());
+    let mut pending: Vec<_> = (1..=u8::MAX)
+        .filter_map(|code| {
+            let order = shared.word(code).swap(0, Ordering::AcqRel);
+            (order != 0).then_some((order, code))
+        })
+        .collect();
+    pending.sort_unstable_by(|a, b| b.cmp(a));
+    for group in pending.chunks(4) {
+        let mut keys = [0; 4];
+        for (slot, (_, code)) in keys.iter_mut().zip(group) {
+            *slot = *code;
+        }
+        crate::input::recover(keys);
     }
     if status.success() {
         Ok(())

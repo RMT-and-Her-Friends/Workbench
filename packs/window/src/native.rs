@@ -661,6 +661,16 @@ impl Target {
     }
 
     pub fn input_ready(&self, key: Option<VIRTUAL_KEY>) -> Result<(), String> {
+        self.input_ready_with(key, |_| false)
+    }
+
+    /// Only the requested key can already be held by this input provider.
+    /// Keep capture, focus, modifier and other interference checks intact.
+    pub fn input_ready_with(
+        &self,
+        key: Option<VIRTUAL_KEY>,
+        owned: impl Fn(VIRTUAL_KEY) -> bool,
+    ) -> Result<(), String> {
         self.verify()?;
         let mut gui = GUITHREADINFO {
             cbSize: size_of::<GUITHREADINFO>() as u32,
@@ -706,7 +716,7 @@ impl Target {
             ];
             if held
                 .into_iter()
-                .chain(key)
+                .chain(key.filter(|vk| !owned(*vk)))
                 .any(|vk| GetAsyncKeyState(vk.0 as i32) < 0)
             {
                 return Err("有按键或鼠标键正在按下，未发送输入。".into());

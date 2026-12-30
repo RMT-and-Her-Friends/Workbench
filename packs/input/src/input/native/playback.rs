@@ -24,9 +24,7 @@ impl Releases<'_> {
         match action {
             Action::Down(vk) => {
                 let (down, up) = track_pair(vk).ok_or(BAD)?;
-                send(self.output, down)?;
-                self.pending.insert(0, up);
-                self.arm_backup(None);
+                self.acquire(down, up)?;
             }
             Action::Up(vk) => {
                 let i = self
@@ -34,14 +32,7 @@ impl Releases<'_> {
                     .iter()
                     .position(|v| release_code(v) == Some(vk))
                     .ok_or(BAD)?;
-                // Revoke only this up before the OS call. An owner crash
-                // must still release unrelated keys, even for non-LIFO ups.
-                self.arm_backup(Some(i));
-                if let Err(error) = send(self.output, self.pending[i]) {
-                    self.arm_backup(None);
-                    return Err(error);
-                }
-                self.pending.remove(i);
+                self.release_one(i)?;
             }
             Action::Scroll(axis, steps) => {
                 let flag = match axis {
@@ -120,9 +111,10 @@ pub(in crate::input) fn run(
     frames: &[Frame],
     stop: &AtomicBool,
 ) -> Result<(), String> {
-    let _physical = PHYSICAL.lock().map_err(|_| "前台输入服务异常。")?;
     check(stop)?;
-    let pressed = |vk: VIRTUAL_KEY| unsafe { GetAsyncKeyState(vk.0.into()) < 0 };
+    let pressed = |vk: VIRTUAL_KEY| unsafe {
+        GetAsyncKeyState(vk.0.into()) < 0 && !Output::SendInput.owns(vk)
+    };
     let busy = "检测到其他按键或鼠标键正在按下，已停止轨迹。";
     if interference(&[], None, pressed) {
         return Err(busy.into());
@@ -162,7 +154,7 @@ pub(in crate::input) fn run(
             if let Some(t) = target {
                 active(t, stop)?;
                 if pending.is_empty() && event.is_some() {
-                    t.input_ready(key)?;
+                    t.input_ready_with(key, |k| output.owns(k))?;
                 } else {
                     holding(
                         t,

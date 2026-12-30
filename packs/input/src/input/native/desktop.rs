@@ -110,21 +110,6 @@ fn check_input(
 
 pub(in crate::input) fn run(raw: &str, stop: &AtomicBool) -> Result<Value, String> {
     let (start, action) = parse(raw)?;
-    // A cancelled sequence can still be releasing keys. Do not queue an
-    // already rechecked locator here: this process cannot rerun its detector.
-    let _physical = if matches!(
-        action,
-        Action::Click {
-            target: Some(_),
-            ..
-        }
-    ) {
-        PHYSICAL
-            .try_lock()
-            .map_err(|_| "上一次输入尚未结束，请重新定位。")?
-    } else {
-        PHYSICAL.lock().map_err(|_| "前台输入服务异常。")?
-    };
     let _dpi = rmt_window::PixelContext::enter()?;
     if !valid(start) || matches!(action,Action::Drag{to_x,to_y,..} if !valid(POINT{x:to_x,y:to_y}))
     {

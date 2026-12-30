@@ -18,7 +18,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 const BAD: &str = "键鼠参数无效，请检查动作、键名、坐标和时长。";
 const LIMIT: &str = "一次输入最多 64 步、1024 次操作，指定时长合计最多 10 秒。";
 const BAD_POINT: &str = "鼠标位置不在目标客户区内、已被遮挡或发生了变化。";
-static PHYSICAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 const KEY_NAMES: &[(&str, VIRTUAL_KEY)] = &[
     ("Enter", VK_RETURN),
     ("Space", VK_SPACE),
@@ -511,13 +511,6 @@ pub(super) fn execute(
     }
     let (id, steps, route) = parse(name, arguments)?;
     with_target(&id, cancelled, |target| {
-        // A cancelled MCP request can still be releasing pressed keys.
-        // Keep physical input exclusive through session teardown.
-        let _physical = if route.foreground() {
-            Some(PHYSICAL.lock().map_err(|_| "前台输入服务异常。")?)
-        } else {
-            None
-        };
         if cancelled.load(Ordering::Acquire) {
             return Err("已取消".into());
         }
