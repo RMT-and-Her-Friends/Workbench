@@ -134,6 +134,9 @@ impl Provider {
     ) -> Result<Value, String> {
         let mut hello = json!({"api":rmt_workbench::platform::RUNTIME_API,"service":self.id,"version":self.version,"ping":true,
             "providerStamp":self.activation.stamp,"permissions":self.permissions});
+        if self.contract["shortcuts"] == true {
+            hello["emergencyReceipts"] = json!(true);
+        }
         if self.contract["contractId"].is_string() {
             hello["registration"] = json!(1);
         }
@@ -441,6 +444,7 @@ impl Hub {
             if !catalog.runtime_enabled(w.provider()) {
                 w.stop();
             }
+            w.report_priority();
             if !w.finished() {
                 if self
                     .recoveries

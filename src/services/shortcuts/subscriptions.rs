@@ -358,6 +358,24 @@ mod tests {
         assert!(active.0.is_empty());
     }
     #[test]
+    fn priority_results_belong_to_each_subscribed_connection() {
+        let (a, b) = (client(), client());
+        let mut active = Subscribers::default();
+        for (id, c) in [(1, &a), (2, &b)] {
+            c.receipts(true);
+            active
+                .add(id, "F18", Target::Priority(Arc::downgrade(c)), || Ok(()))
+                .unwrap();
+        }
+        active.deliver(event(1));
+        let frame = a.next().unwrap();
+        a.acknowledge(frame["emergencyReceipt"].as_str().unwrap(), true);
+        assert_eq!(a.report_priority(false), Some("received"));
+        assert_eq!(b.priority_state(), Some("pending"));
+        assert_eq!(b.report_priority(true), Some("unconfirmed"));
+    }
+
+    #[test]
     fn a_saturated_queue_does_not_block_priority_and_failed_registration_is_not_cached() {
         let mut active = Subscribers::default();
         let a = client();

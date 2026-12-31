@@ -565,6 +565,8 @@ impl Connection {
                 self.monitor.failed("handshakeRejected");
                 return false;
             }
+            self.controls
+                .receipts(p.contract["shortcuts"] == true && v["emergencyReceipts"] == true);
             self.ping.store(v["ping"] == true, Ordering::Release);
             self.monitor.responded();
             if !self.phase.handshake() {
@@ -572,6 +574,10 @@ impl Connection {
             }
             self.wake();
             self.tx.wake();
+            return true;
+        }
+        if let Some(id) = v["emergencyReceipt"].as_str() {
+            self.controls.acknowledge(id, v["accepted"] == true);
             return true;
         }
         if v["op"].is_string() {
@@ -785,10 +791,32 @@ impl Worker {
             self.connection
                 .monitor
                 .view(phase, calls + runs.tools.len(), runs.active.len());
+        if let Some(state) = self.connection.controls.priority_state() {
+            view["priorityStop"] = json!(state);
+        }
         if with_tasks {
             view["tasks"] = Impact::tasks(&runs.active);
         }
         view
+    }
+    pub fn report_priority(&self) {
+        let c = &self.connection;
+        let Some(status) = c.controls.report_priority(!self.live() || self.finished()) else {
+            return;
+        };
+        let data = json!({"plugin":c.provider.activation.name,"service":c.provider.id,"instance":self.instance(),"status":status});
+        if status != "received" {
+            crate::journal::record(
+                "app",
+                "warn",
+                "",
+                "服务未确认优先停止，请核对任务和设备状态。",
+                data.clone(),
+            );
+        }
+        let epoch = c.epoch.lock().unwrap().clone();
+        c.output
+            .packet(json!({"epoch":epoch,"event":"services.priorityStop","data":data}));
     }
     pub fn poll_health(&mut self) {
         if !self.online() {

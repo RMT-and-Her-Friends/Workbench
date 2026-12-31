@@ -455,6 +455,7 @@ function endpoint(name,version,activate,write,channel){
     if(typeof dispose==='function')cleanups.push(dispose)
     const ready={op:'ready',api:1,service:name}
     if(hello.ping===true)ready.ping=true
+    if(hello.emergencyReceipts===true&&hooks.has('emergency'))ready.emergencyReceipts=true
     frozen=hello.registration===1
     if(frozen)Object.assign(ready,{version,registration:registration(handlers,hooks,channel)})
     started=true
@@ -554,7 +555,16 @@ function endpoint(name,version,activate,write,channel){
     if(msg.taskAdmission!=null){tasks.receipt(msg.taskAdmission);return}
     if(msg.control!=null){void tasks.control(msg.run,msg.control);return}
     if(msg.emergency===true){
-      Promise.resolve().then(()=>hooks.get('emergency')?.()).catch(()=>console.error('急停处理失败'))
+      const hook=hooks.get('emergency')
+      const reply=accepted=>{
+        if(typeof msg.emergencyReceipt==='string'&&!lifetime.signal.aborted)
+          send({emergencyReceipt:msg.emergencyReceipt,accepted})
+      }
+      Promise.resolve().then(()=>hook?.()).then(()=>reply(!!hook),()=>{
+        console.error('急停处理失败')
+        reply(false)
+      })
+        .catch(()=>console.error('急停回执发送失败'))
       return
     }
     if(!Number.isSafeInteger(msg.id)||running.has(msg.id)||reservation?.id===msg.id||typeof msg.method!=='string')throw Error('无效服务请求')

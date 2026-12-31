@@ -222,6 +222,12 @@ fn handshake(
         return Err("不再支持共享数据根目录。".into());
     }
     let ping = msg["ping"] == true;
+    let receipts = msg["emergencyReceipts"] == true
+        && registration.as_ref().is_some_and(|r| {
+            r["hooks"]
+                .as_array()
+                .is_some_and(|hooks| hooks.iter().any(|h| h == "emergencyReceipt"))
+        });
     let requested = msg["registration"] == 1;
     let ctx: ServiceContext = serde_json::from_value(msg).map_err(|_| "服务握手无效")?;
     if ctx.api != 1 || ctx.service != name || ctx.version != version {
@@ -239,6 +245,9 @@ fn handshake(
     if requested {
         ready["version"] = json!(version);
         ready["registration"] = registration.ok_or("服务尚未声明注册表。")?;
+    }
+    if receipts {
+        ready["emergencyReceipts"] = json!(true);
     }
     if ping {
         ready["ping"] = json!(true);

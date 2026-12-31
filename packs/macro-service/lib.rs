@@ -72,7 +72,7 @@ pub fn serve() -> Result<(), String> {
         1,
         include_str!("plugin.json"),
         &methods,
-        &["resume", "quiesce"],
+        &["resume", "quiesce", "emergencyReceipt"],
     )?;
     let client = context.task_client();
     let storage = context.storage.ok_or("未提供服务存储")?;
@@ -92,6 +92,9 @@ pub fn serve() -> Result<(), String> {
     native::listen_cancellable(move |v, cancelled| {
         if v["emergency"] == true {
             emergency.emergency();
+            if let Some(id) = v["emergencyReceipt"].as_str() {
+                native::emit(json!({"emergencyReceipt":id,"accepted":true}));
+            }
             return;
         }
         if v.get("control").is_some() {

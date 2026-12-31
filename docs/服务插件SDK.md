@@ -748,7 +748,9 @@ return acceptReply(operation.id, result)
 
 范围和故障边界见[操作证据与委托验收](操作证据与委托验收.md)。
 
-设置 `contract.shortcuts: true` 后，使用 `await ctx.shortcuts.register(key)` 注册快捷键，`held(key)` 查询已注册的键，`drain()` 读取按键与时间戳，`unregister(key)` 释放。`Ctrl+Alt+End` 是急停键。先通过 `ctx.on('emergency', fn)` 注册急停处理，再调用 `await ctx.shortcuts.arm()`。用完调用 `await ctx.shortcuts.release()`。
+设置 `contract.shortcuts: true` 后，使用 `await ctx.shortcuts.register(key)` 注册快捷键，`held(key)` 查询已注册的键，`drain()` 读取按键与时间戳，`unregister(key)` 释放。先通过 `ctx.on('emergency', fn)` 注册优先停止处理，再逐键调用 `await ctx.shortcuts.arm(key)`。用完调用 `await ctx.shortcuts.release(key)`。宏服务默认使用 Ctrl+Alt+End，也可配置备用键。宿主按键通知每个订阅连接。
+
+宿主在 hello 中用 emergencyReceipts 为 true 表明支持回执。支持的服务在 ready 中同样声明。双方协商后，宿主在 emergency 通知中附带本连接的字符串 emergencyReceipt。处理函数完成后原样返回该字段和布尔值 accepted，处理失败返回 false。旧连接仍只收 emergency 通知。每个连接仅跟踪最近一轮，连续排队的请求会合并。诊断 health.priorityStop 可取 pending、received、failed、legacy 或 unconfirmed。三秒未确认或连接中断时报告状态，迟到的本轮回执可更新状态。services.priorityStop 事件只反映通知处理情况，任务结束、输入释放和暂停落盘需分别核对。
 
 如果只需部分工具，申请 `services.toolFilters.v1` 宿主能力和相应的服务资源权限，在 `contract` 内缩小范围。
 

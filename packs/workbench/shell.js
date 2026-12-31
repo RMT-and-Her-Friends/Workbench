@@ -74,6 +74,18 @@ document.addEventListener('click',e=>{
     else openSecurity()
   }
 })
+const pendingStops=new Set()
+let stopNotice
+runtimeEvents.addEventListener('services.priorityStop',({detail:{plugin,service,status}})=>{
+  const name=plugin+' / '+service
+  if(status==='received')pendingStops.delete(name)
+  else pendingStops.add(name)
+  clearTimeout(stopNotice)
+  stopNotice=setTimeout(()=>{
+    if(pendingStops.size)notify('优先停止未确认，请核对任务与设备状态：'+[...pendingStops].join('、'))
+    pendingStops.clear()
+  },120)
+})
 runtimeEvents.addEventListener('tasks.error',e=>notify(detail(e.detail)))
 runtimeEvents.addEventListener('catalog',e=>{initTools(e.detail)})
 const plugins=initPlugins(taskService,notify,uuid,{...workspaceDeck(),commands,workspaces,journal,collapse,refreshLayout,isClosing:()=>plugins.lifecycle.closing})

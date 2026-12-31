@@ -21,6 +21,9 @@ export function describe(service){
   const {health:d,name,background}=service
   const result=[line(name+' · '+[states[d.status],states[d.recovery]].filter(Boolean).join(' · '),
     ['unresponsive','unconfirmed','disconnected','terminated'].includes(d.status)||d.recovery==='manual')]
+  const priority={pending:'等待优先停止回执',received:'已接收优先停止，请核对最终任务状态',
+    failed:'优先停止处理失败',unconfirmed:'优先停止未收到回执',legacy:'此服务未提供优先停止回执'}
+  if(priority[d.priorityStop])result.push(line(priority[d.priorityStop],!['pending','received'].includes(d.priorityStop)))
   const evidence={legacy:'旧协议，仅能核对清单',verified:'已核对版本、契约和注册方法',declared:'尚未核对进程注册',rejected:'服务注册不符合声明'}
   if(evidence[service.registration])result.push(line(evidence[service.registration],service.registration==='rejected'))
   if(service.startupIssue)result.push(line(service.startupIssue,true))
