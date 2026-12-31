@@ -999,6 +999,204 @@
                   "revision"
                 ]
               }
+            },
+            "locate": {
+              "requires": [
+                "conversation.read"
+              ],
+              "params": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "query": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "query"
+                ]
+              },
+              "result": {
+                "type": "object",
+                "properties": {
+                  "revision": {
+                    "type": "string"
+                  },
+                  "hits": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "path": {
+                          "type": "string"
+                        },
+                        "position": {
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "path",
+                        "position"
+                      ]
+                    }
+                  }
+                },
+                "required": [
+                  "revision",
+                  "hits"
+                ]
+              }
+            },
+            "updatePath": {
+              "requires": [
+                "conversation.read",
+                "conversation.manage"
+              ],
+              "write": true,
+              "params": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "revision": {
+                    "type": "string"
+                  },
+                  "operationId": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "pinned": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "id",
+                  "path",
+                  "revision",
+                  "operationId",
+                  "name",
+                  "pinned"
+                ]
+              },
+              "result": {
+                "type": "object",
+                "properties": {
+                  "revision": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "revision"
+                ]
+              }
+            },
+            "previewDropPath": {
+              "requires": [
+                "conversation.read",
+                "conversation.purge"
+              ],
+              "params": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "revision": {
+                    "type": "string"
+                  },
+                  "operationId": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "path",
+                  "revision",
+                  "operationId"
+                ]
+              },
+              "result": {
+                "type": "object",
+                "properties": {
+                  "paths": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "messages": {
+                    "type": "integer"
+                  },
+                  "confirmation": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "paths",
+                  "messages",
+                  "confirmation"
+                ]
+              }
+            },
+            "dropPath": {
+              "requires": [
+                "conversation.read",
+                "conversation.purge"
+              ],
+              "write": true,
+              "params": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "revision": {
+                    "type": "string"
+                  },
+                  "operationId": {
+                    "type": "string"
+                  },
+                  "confirmation": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "path",
+                  "revision",
+                  "operationId",
+                  "confirmation"
+                ]
+              },
+              "result": {
+                "type": "object",
+                "properties": {
+                  "revision": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "revision"
+                ]
+              }
             }
           },
           "events": {}

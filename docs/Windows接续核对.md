@@ -55,3 +55,7 @@ packs/conversation-store/records/exchange.rs 和独立服务契约完成单条�
 ## 5B 分支存储
 
 packs/conversation-store/records/paths.rs 以父路径、共享长度与增量正文保存分支。独立服务按路径接纳，终态重新核对路径后合并。独立进程逆序完成与 Windows 回环恢复通过。尚缺分支后续管理、命中位置、整树交换和正式工作区多窗口接入。
+
+## 5B 分支管理
+
+records/paths/manage.rs 按实际共享长度计算依赖，支持分支命名、固定、预览删除及消息定位。独立进程验证重启后引用完整。仍需工作区处理关联草稿和整树迁移。

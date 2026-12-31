@@ -260,4 +260,37 @@ try{
     assert.equal((await call('read',{id,path:edited})).value.messages.at(-1).content,'回答9')
   })
   console.log('两条路径独立生成，模型逆序返回，重启后各自保留最终结果')
+  await session(true,async call=>{
+    const {id}=copy
+    const [choice]=(await call('targets',{})).value.targets
+    const {revision}=(await call('read',{id})).value
+    const renamed=await call('updatePath',{id,path:variant,revision,operationId:randomUUID(),name:'临时版本',pinned:false})
+    assert.ok(renamed.value?.revision,JSON.stringify(renamed))
+    const current=(await call('read',{id,path:variant})).value
+    assert.equal(current.paths[0].name,'临时版本')
+    assert.equal(current.paths[0].pinned,false)
+    const dependent=randomUUID()
+    const next=await call('send',{id,choice,path:variant,basis:current.basis,text:'依赖新回答',operationId:dependent,fork:{through:4,name:'基于第二版',pinned:true}})
+    assert.equal(next.value?.state,'done')
+    const locate=async(query,path)=> (await call('locate',{id,query,path})).value.hits
+    assert.deepEqual(await locate('问题一'),[{path:'main',position:1}])
+    assert.deepEqual(await locate('回答5',dependent),[{path:variant,position:4}])
+    assert.deepEqual(await locate('回答5',edited),[])
+    const request={id,revision:next.value.revision,path:variant,operationId:randomUUID()}
+    const preview=(await call('previewDropPath',request)).value
+    assert.deepEqual(preview.paths,[variant,dependent])
+    assert.equal(preview.messages,5)
+    const receipt=await call('dropPath',{...request,confirmation:preview.confirmation})
+    assert.ok(receipt.value?.revision,JSON.stringify(receipt))
+    assert.equal((await call('status',{operationId:request.operationId})).value.method,'conversation.dropPath')
+  })
+  await session(false,async call=>{
+    const {id}=copy
+    const retained=(await call('read',{id,path:edited})).value
+    assert.deepEqual(retained.paths.map(p=>[p.id,p.parent]),[[edited,'main']])
+    assert.equal(retained.messages.at(-1).content,'回答9')
+    assert.deepEqual((await call('search',{query:'依赖新回答'})).value.ids,[])
+    assert.equal((await call('read',{id})).value.messages.at(-1).content,'回答8')
+  })
+  console.log('定位共享消息只返回原位置，删除分支只清除实际依赖，重启保留更早分叉的完整路径')
 }finally{await rm(root,{recursive:true,force:true})}

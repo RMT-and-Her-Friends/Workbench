@@ -68,7 +68,7 @@ async function installReader(){
   const extension={requires:{capabilities:['services.bindings.v1','services.requiredOperations.v1']},
     frontend:{api:1,permissions:[],views:['titlebar'],requiresServices:{conversation:1},
       serviceContracts:{conversation:{publisher:'local.rmt',contractId:'rmt.conversation/v1'}},
-      requiredOperations:{conversation:['targets','send','status','read','history','search','organize','rename','previewPurge','purge','purgeStatus','finishPurge','exportText','exportPackage','previewImport','importCopy']},servicePermissions:{conversation:['conversation.read','conversation.send','conversation.manage','conversation.purge','conversation.import']}}}
+      requiredOperations:{conversation:['targets','send','status','read','history','search','organize','rename','previewPurge','purge','purgeStatus','finishPurge','exportText','exportPackage','previewImport','importCopy','updatePath','locate','previewDropPath','dropPath']},servicePermissions:{conversation:['conversation.read','conversation.send','conversation.manage','conversation.purge','conversation.import']}}}
   const doc={$schema:'https://agent-plugins.org/schemas/1.1.0/plugin.schema.json',name:'reader',version:'1.0.0',extensions:{'local.rmt.workbench':extension}}
   await writeFile(path.join(dir,'plugin.json'),JSON.stringify(doc))
   await writeFile(path.join(dir,'main.js'),`export async function activate(ctx){
@@ -127,7 +127,13 @@ async function installReader(){
           const reopened=await service.call('read',{id})
           const branch=await service.call('read',{id,path:reopened.paths[0].id})
           if(branch.messages.at(-1).content!=='delivered-6'||!reopened.paths[0].pinned)throw Error('归档恢复后丢失回答版本')
-          selected={id,revision}
+          const path=branch.paths[0].id
+          const origin=await service.call('locate',{id,path,query:'独立问题'})
+          if(origin.hits.length!==1||origin.hits[0].path!=='main'||origin.hits[0].position!==1)throw Error('共享消息定位错误')
+          const changed=await service.call('updatePath',{id,path,revision,operationId:crypto.randomUUID(),name:'离线版本',pinned:false})
+          const plan=await service.call('previewDropPath',{id,path,revision:changed.revision,operationId:crypto.randomUUID()})
+          if(plan.paths.length!==1||plan.paths[0]!==path||plan.messages!==1)throw Error('分支预览范围不符')
+          selected={id,revision:changed.revision}
           button.textContent=[search.ids.includes(id),reopened.messages.at(-1).content].join(' ')
           return
         }

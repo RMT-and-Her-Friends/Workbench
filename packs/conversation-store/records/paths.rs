@@ -20,6 +20,8 @@ pub struct Branch {
     pub(super) tail: Vec<Value>,
 }
 
+mod manage;
+
 fn valid_name(name: &str) -> bool {
     !name.trim().is_empty() && name.chars().count() <= 80
 }

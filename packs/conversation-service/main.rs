@@ -21,6 +21,7 @@ use std::{
 native::service_methods! {
  enum Operation("conversation"){
  History=>"history",Read=>"read",Search=>"search",Targets=>"targets",Send=>"send",Status=>"status",Organize=>"organize",Rename=>"rename",
+ Locate=>"locate",UpdatePath=>"updatePath",PreviewDropPath=>"previewDropPath",DropPath=>"dropPath",
  ExportText=>"exportText",ExportPackage=>"exportPackage",PreviewImport=>"previewImport",ImportCopy=>"importCopy",
  PreviewPurge=>"previewPurge",Purge=>"purge",PurgeStatus=>"purgeStatus",FinishPurge=>"finishPurge",
  }
@@ -100,6 +101,16 @@ impl Call {
                     last.as_object_mut().ok_or(IO)?.remove("error");
                 }
                 Ok(chat)
+            }
+            Operation::Locate => store.locate(p, || self.stop.load(Ordering::Acquire)),
+            Operation::UpdatePath | Operation::PreviewDropPath | Operation::DropPath => {
+                let active = PUBLISH.lock().map_err(|_| IO)?;
+                if busy(&active, p["id"].as_str().ok_or(INVALID)?)
+                    || self.stop.load(Ordering::Acquire)
+                {
+                    return Err("操作已取消或仍有回答正在生成。".into());
+                }
+                store.manage_path(p, &self.scope, &req.method)
             }
             Operation::Search => {
                 let ids = store.search_in(p["query"].as_str().ok_or(INVALID)?, folder, || {
