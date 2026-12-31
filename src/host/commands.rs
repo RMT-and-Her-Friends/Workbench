@@ -101,6 +101,7 @@ impl Condition {
 #[derive(Clone, Copy)]
 enum Method {
     List,
+    Invoke,
     Status,
     Start,
     Exit,
@@ -121,6 +122,12 @@ const COMMANDS: &[(&str, Method, &str, Condition)] = &[
         Method::List,
         "列出管理命令",
         Condition::Always,
+    ),
+    (
+        "commands.invoke",
+        Method::Invoke,
+        "调用已就绪的后台服务只读命令",
+        Condition::Running,
     ),
     (
         "host.status",
@@ -227,10 +234,26 @@ impl Management {
             .map(|r| r.extensions.directory.snapshot());
         let catalog: &Catalog = current.as_deref().map_or(&self.catalog, |p| p);
         match method {
-            Method::List => Ok(Value::Array(COMMANDS.iter().map(|(name,_,description,condition)|{
-                let reason=condition.check(session,running).err();
-                json!({"method":name,"description":description,"available":reason.is_none(),"reason":reason})
-            }).collect())),
+            Method::List => {
+                let mut rows = Vec::with_capacity(COMMANDS.len());
+                for (name, method, description, condition) in COMMANDS {
+                    let reason = condition.check(session, running).err();
+                    let mut row = json!({"method":name,"description":description,"available":reason.is_none(),"reason":reason});
+                    if matches!(method, Method::Invoke)
+                        && let Some(runtime) = &self.running
+                    {
+                        row["commands"] = runtime.hub.queries();
+                    }
+                    rows.push(row);
+                }
+                Ok(Value::Array(rows))
+            }
+            Method::Invoke => self
+                .running
+                .as_mut()
+                .ok_or("尚未启动服务。")?
+                .hub
+                .query(command.params),
             Method::Start => {
                 self.running
                     .get_or_insert_with(|| Running::start(&self.home, &self.tasks));

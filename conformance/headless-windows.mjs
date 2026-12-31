@@ -126,13 +126,17 @@ const child=spawn(executable,['--headless'],{cwd:root,windowsHide:true,timeout:3
 const done=once(child,'exit')
 const stream=createInterface({input:child.stdout})[Symbol.asyncIterator]()
 let serial=0
-async function ask(method,params){
+async function exchange(method,params){
   const id=++serial
   child.stdin.write(JSON.stringify({id,method,params})+'\n')
   const line=await stream.next()
   assert.equal(line.done,false)
   const reply=JSON.parse(line.value)
   assert.equal(reply.id,id)
+  return reply
+}
+async function ask(method,params){
+  const reply=await exchange(method,params)
   assert.ok(!reply.error,reply.error)
   return reply.result
 }
@@ -145,6 +149,20 @@ try{
   assert.ok(services.some(s=>s.name==='echo'||s.id==='echo'),JSON.stringify(services))
   const job=await until('等待后台服务登记任务',async()=>(await ask('tasks.snapshot')).active.find(t=>t.name==='离线传输验证'))
   assert.equal(job.native,true)
+  await until('等待原服务初始化回执',async()=>(await ask('services.list')).some(s=>s.plugin===serviceName&&s.background==='ready'))
+  const commands=(await ask('commands.list')).find(m=>m.method==='commands.invoke')?.commands
+  assert.ok(commands,'应通过命令目录发现已获批准服务的只读操作')
+  const fromEcho=commands.filter(c=>c.target.plugin===serviceName)
+  assert.deepEqual(fromEcho.map(c=>c.target.operation),['query'])
+  const [{target}]=fromEcho
+  assert.equal(target.publisher,'example.org')
+  assert.equal(target.contractId,'echo')
+  assert.equal(target.service,'echo')
+  const params={text:'独立服务'}
+  assert.deepEqual(await ask('commands.invoke',{target,params}),{text:'已收到 独立服务'})
+  assert.match((await exchange('commands.invoke',{target,params:{text:7}})).error,/参数/)
+  assert.ok((await exchange('commands.invoke',{target:{...target,operation:'say'},params})).error)
+  console.log('独立服务只读命令经契约发现、调用和参数校验通过')
   const second=invoke('host.status','--json')
   assert.ifError(second.error)
   assert.equal(second.status,1)

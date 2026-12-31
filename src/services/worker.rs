@@ -31,6 +31,12 @@ impl Page {
 pub(super) enum Destination {
     Page(Page),
     Peer(Box<clients::Peer>),
+    // 直接回复本地管理会话，不产生页面身份、委托凭证或业务交互资格。
+    Query {
+        operation: String,
+        generation: crate::plugins::AdmissionWindow,
+        reply: mpsc::Sender<Value>,
+    },
     Internal(mpsc::Sender<Value>),
     Background(Arc<startup::Attempt>, crate::plugins::AdmissionWindow),
 }
@@ -39,6 +45,7 @@ impl Destination {
         match self {
             Self::Page(p) => Some(&p.operation),
             Self::Peer(p) => Some(&p.operation),
+            Self::Query { operation, .. } => Some(operation),
             _ => None,
         }
     }
@@ -61,7 +68,7 @@ impl Destination {
                 drop(page.continuation);
                 output.packet(message);
             }
-            Self::Internal(tx) => {
+            Self::Internal(tx) | Self::Query { reply: tx, .. } => {
                 let _ = tx.send(message);
             }
             Self::Background(attempt, _) => {
@@ -152,7 +159,10 @@ impl Flight {
         let allowed = || match &self.dest {
             Destination::Page(page) => activation.accept(&page.generation, commit),
             Destination::Peer(peer) => peer.accept(activation, commit),
-            Destination::Background(_, window) => activation.accept(window, commit),
+            Destination::Background(_, window)
+            | Destination::Query {
+                generation: window, ..
+            } => activation.accept(window, commit),
             Destination::Internal(_) => {
                 // Lifecycle and health probes stay on the original connection.
                 commit();
@@ -372,7 +382,9 @@ impl Connection {
                     self.monitor.timeout(match flight.dest {
                         Destination::Internal(_) => "control",
                         Destination::Background(..) => "initialization",
-                        Destination::Page(_) | Destination::Peer(_) => "response",
+                        Destination::Page(_) | Destination::Peer(_) | Destination::Query { .. } => {
+                            "response"
+                        }
                     });
                 }
             }
@@ -897,7 +909,7 @@ impl Worker {
                 return Err("原服务请求已取消或目标未响应。".into());
             }
         }
-        if c.client.is_some() && dest.operation().is_some() {
+        if c.client.is_some() && matches!(dest, Destination::Page(_) | Destination::Peer(_)) {
             msg["serviceClient"] = json!(true);
         }
         if let Destination::Page(page) = &dest

@@ -4,6 +4,7 @@ mod admission;
 mod prepared;
 pub(crate) use prepared::Reviews as PreparedReviews;
 mod broker;
+mod commands;
 mod control;
 pub(crate) mod delegation;
 pub(crate) use admission::{Admission, Gateway};

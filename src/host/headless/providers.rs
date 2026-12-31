@@ -50,6 +50,87 @@ fn install_meter(home: &Home, name: &str, version: u64, publisher: &str) {
     .unwrap();
 }
 
+#[test]
+fn command_target_preserves_the_approved_background_provider() {
+    let home = home();
+    for name in ["north", "south", "offline"] {
+        let dir = package(
+            &home,
+            name,
+            json!({
+                "requires":{"runtime":{"node":">=22"},"capabilities":["services.bindings.v1"]},
+                "runtimeService":{
+                    "api":1, "script":"server.mjs", "provides":{"meter":1}, "background":true,
+                    "contract":{"publisher":"sample.lab","contractId":"meter","requires":["meter.read"],
+                        "operations":{
+                            "read":{"requires":["headless.query"],"write":false,
+                                "params":{"type":"null"},"result":{"type":"string"}},
+                            "legacy":{"optional":true,"requires":["headless.query"],"write":false,
+                                "params":{"type":"null"},"result":{"type":"string"}}
+                        }}
+                }
+            }),
+        );
+        fs::write(
+            dir.join("service.mjs"),
+            include_str!("../../../sdk/service.mjs"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("server.mjs"),
+            format!(
+                r#"
+          import {{serve}} from './service.mjs'
+          await serve("meter",1,ctx=>{{
+            ctx.register("read",()=>"{name}")
+            ctx.on("background",()=>true)
+          }})
+        "#
+            ),
+        )
+        .unwrap();
+    }
+    let ext = Extensions::open(&home.0, Default::default(), |_| {});
+    enable(&ext, "north");
+    enable(&ext, "south");
+    let (tx, _rx) = mpsc::channel();
+    let mut hub = Hub::new(
+        home.0.clone(),
+        ext.directory.clone(),
+        ext.tools.clone(),
+        Arc::new(Headless(tx)),
+        Arc::new(Mutex::new(String::new())),
+        true,
+    );
+    let limit = std::time::Instant::now() + LIMIT;
+    let commands = loop {
+        hub.poll();
+        let rows = hub.queries();
+        if rows.as_array().unwrap().len() >= 2 {
+            break rows;
+        }
+        assert!(std::time::Instant::now() < limit, "{rows}");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let rows = commands.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let invoke = |hub: &mut Hub, site: &str| {
+        let row = rows
+            .iter()
+            .find(|row| row["target"]["plugin"] == site)
+            .unwrap();
+        assert_eq!(row["target"]["operation"], "read");
+        hub.query(json!({"target":row["target"],"params":null}))
+    };
+    assert_eq!(invoke(&mut hub, "north").unwrap(), "north");
+    assert_eq!(invoke(&mut hub, "south").unwrap(), "south");
+    toggle(&ext, "north", false);
+    assert!(invoke(&mut hub, "north").is_err());
+    assert_eq!(invoke(&mut hub, "south").unwrap(), "south");
+    hub.stop_all();
+    ext.tools.shutdown();
+}
+
 fn install_reader(home: &Home, name: &str, version: u64) {
     let dir = package(
         home,
