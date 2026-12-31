@@ -35,6 +35,16 @@ function versions(value,field){
 
 export function check(root){
   const files=new Map()
+  try{return inspect(root,files)}
+  catch(error){
+    // Preserve only the bytes already checked. Never re-read a changed project
+    // to identify a failed attempt.
+    error.snapshot=files
+    throw error
+  }
+}
+
+function inspect(root,files){
   function entry(file,field){
     if(!text(file)||!/^(?:[\w-]+\/)*[\w-]+(?:\.[\w-]+)*$/.test(file))
       throw Error(field+' 请填写包内相对路径')

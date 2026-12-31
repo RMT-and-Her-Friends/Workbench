@@ -4,6 +4,7 @@ import {copyFileSync,mkdirSync,mkdtempSync,readdirSync,readFileSync,rmSync,write
 import {tmpdir} from 'node:os'
 import path from 'node:path'
 import '../../tools/build-plugin-kit.mjs'
+import {pathToFileURL} from 'node:url'
 
 const temp=mkdtempSync(path.join(tmpdir(),'rmt-kit-test-'))
 const kit=path.join(temp,'kit'),project=path.join(temp,'我的项目')
@@ -18,12 +19,57 @@ function fails(folder,field){
   assert.equal(r.status,1)
   assert.ok(r.stderr.includes(field),r.stderr)
 }
+async function verifyAgent(){
+  const {outcome}=await import(pathToFileURL(path.join(kit,'agent.mjs')))
+  assert.match(readFileSync(path.join(kit,'SKILL.md'),'utf8'),/plugin\.d\.ts/)
+  const agent=(...args)=>JSON.parse(run('--json',...args))
+  const selected='kit/examples/tasks'
+  const single=agent('capabilities',selected)
+  assert.equal(single.plugins.length,1)
+  assert.equal(single.plugins[0].status,'available')
+  assert.deepEqual(single.plugins[0].views,['titlebar'])
+  assert.equal(single.plugins[0].dependencies[0].status,'missing')
+  assert.deepEqual(single.access,{uiContent:'unauthorized',screenshot:'unauthorized',externalTransfer:'unauthorized'})
+  const demo=agent('capabilities','kit/examples/task-demo').plugins[0]
+  assert.deepEqual(demo.tools,[{id:'start_demo',status:'unauthorized'}])
+  assert.ok(demo.views.includes('workbench.page'))
+  const provider=path.join(temp,'provider')
+  agent('init',provider,'counter')
+  const file=path.join(provider,'plugin.json'),service=read(file)
+  service.displayName='SECRET_BODY'
+  const frontend=service.extensions['local.rmt.workbench'].frontend
+  frontend.provides={'tasks.navigation':1}
+  save(file,service)
+  const query=()=>agent('capabilities',selected,provider)
+  assert.equal(query().plugins[0].dependencies[0].status,'unbound')
+  assert.ok(!JSON.stringify(query()).includes('SECRET_BODY'))
+  frontend.permissions.push('process.run')
+  save(file,service)
+  assert.equal(query().plugins[0].dependencies[0].status,'unauthorized')
+  frontend.provides['tasks.navigation']=2
+  save(file,service)
+  assert.equal(query().plugins[0].dependencies[0].status,'missing')
+  writeFileSync(path.join(provider,'main.js'),'SECRET_CREDENTIAL !!!')
+  const failure=spawnSync(process.execPath,[cli,'--json','check',provider],options)
+  assert.equal(failure.status,2)
+  const blocked=JSON.parse(failure.stdout)
+  assert.equal(blocked.phase,'check')
+  assert.equal(blocked.project.name,service.name)
+  assert.equal(blocked.project.partial,true)
+  assert.match(blocked.project.revision,/^[a-f0-9]{64}$/)
+  assert.equal(failure.stderr,'')
+  assert.doesNotMatch(failure.stdout,/SECRET|provider/)
+  assert.equal(outcome({stage:'受阻',detail:'加载超时'}).status,'unknown')
+  assert.equal(outcome({stage:'激活失败'}).phase,'activate')
+  assert.equal(outcome({stage:'加载失败'}).phase,'load')
+}
 try{
   mkdirSync(kit)
-  tar('-xf','dist/rmt-plugin-kit-1.2.0.zip','-C',kit)
+  tar('-xf','dist/rmt-plugin-kit-1.3.0.zip','-C',kit)
   assert.match(run('docs','tasks.summary'),/跨来源/)
   for(const name of ['counter','note','blank','tasks','task-demo'])
     run('check','kit/examples/'+name)
+  await verifyAgent()
   run('init','typed-project','typed')
   for(const file of ['src/main.ts','assets/books.json','services/books.ts','ui/components.ts','tests/package.mjs','plugin.d.ts','package-lock.json'])
     assert.ok(readFileSync(path.join(temp,'typed-project',file)).length)

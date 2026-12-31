@@ -12,7 +12,7 @@ import {launch,until} from '../helpers/windows.mjs'
 
 assert.match(process.env.RMT_ARCHITECTURE_DESKTOP||'',/^RmtArchitecture-/)
 assert.equal(process.env.RMT_REVIEW_FIXTURES,'1')
-const archive=path.resolve('dist/rmt-plugin-kit-1.2.0-windows.zip')
+const archive=path.resolve('dist/rmt-plugin-kit-1.3.0-windows.zip')
 assert.ok(existsSync(archive),'请先运行 npm run package:plugin-trial')
 const source=path.dirname(process.env.RMT_WORKBENCH_EXE)
 const base=mkdtempSync(path.join(os.tmpdir(),'rmt-delivery-'))
@@ -31,30 +31,35 @@ const opts={cwd:base,env,encoding:'utf8',windowsHide:true}
 const run=(...args)=>execFileSync(process.execPath,[cli,...args],opts)
 const evidence={windows:os.release(),node:process.version,kit:digest(archive),trials:[],installs:[],counts:[]}
 const title='交付验收计数'
-async function trial(input){
-  const child=spawn(process.execPath,[cli,'trial',input],{...opts,stdio:['pipe','pipe','inherit']})
+async function trial(input,modify){
+  const child=spawn(process.execPath,[cli,'--json','trial',input],{...opts,stdio:['pipe','pipe','inherit']})
   const exited=once(child,'exit')
-  const lines=createInterface({input:child.stdout})
+  const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]()
   const timer=setTimeout(()=>child.stdin.end('q\n'),45000)
-  let report
+  async function verify(version){
+    const report=JSON.parse((await lines.next()).value)
+    assert.equal(report.status,'activated')
+    assert.deepEqual(report.plugins,[{name:'task-meter',version,loaded:true,activated:true,subscriptions:1}])
+    assert.deepEqual(report.calls,[{plugin:'task-meter',method:'tasks.subscribe',status:'succeeded'}])
+    assert.equal(report.visible,1)
+    assert.equal(report.mounts,1)
+    assert.ok(report.session&&!evidence.trials.some(t=>t.session===report.session||t.attemptId===report.attemptId))
+    evidence.trials.push({input:path.basename(input),...report})
+    console.log('PASS trial',input,report.session)
+  }
   try{
-    for await(const line of lines){
-      if(line.startsWith('{')){
-        report=JSON.parse(line)
-        break
-      }
+    if(modify){
+      await verify('1.0.0')
+      modify()
+      child.stdin.write('\n')
     }
+    await verify('1.0.1')
   }finally{
     clearTimeout(timer)
-    child.stdin.end()
+    child.stdin.end('q\n')
     assert.equal((await exited)[0],0)
   }
-  assert.deepEqual(report?.plugins,[{name:'task-meter',displayName:title,version:'1.0.1',loaded:true,stage:'已激活',subscriptions:1}])
-  assert.equal(report.visible,1)
-  assert.equal(report.mounts,1)
-  assert.ok(!existsSync(path.join(os.tmpdir(),report.session)))
-  evidence.trials.push({input:path.basename(input),...report})
-  console.log('PASS trial',input,report.session)
+  for(const t of evidence.trials)assert.ok(!existsSync(path.join(os.tmpdir(),t.session)))
 }
 
 const role=id=>'[data-role="'+id+'"]'
@@ -190,24 +195,33 @@ try{
   evidence.before=snapshot()
   mkdirSync(kit)
   execFileSync('tar.exe',['-xf',archive,'-C',kit],opts)
-  run('init',project,'tasks')
+  const agent=(...args)=>JSON.parse(run('--json',...args))
+  assert.equal(agent('init',project,'tasks').status,'created')
+  evidence.catalog=agent('capabilities',project)
+  assert.equal(evidence.catalog.plugins[0].dependencies[0].status,'missing')
   const manifest=path.join(project,'plugin.json')
   const doc=JSON.parse(readFileSync(manifest))
-  doc.displayName=title
-  doc.version='1.0.1'
-  writeFileSync(manifest,JSON.stringify(doc,null,2))
-  evidence.check=JSON.parse(run('check',project))
-  evidence.versions={kit:'1.2.0',demo:JSON.parse(readFileSync(path.join(kit,'examples/task-demo/plugin.json'))).version}
+  await trial(project,()=>{
+    doc.displayName=title
+    doc.version='1.0.1'
+    writeFileSync(manifest,JSON.stringify(doc,null,2))
+  })
+  evidence.check=agent('check',project)
+  assert.equal(evidence.check.status,'checked')
+  assert.notEqual(evidence.trials[0].inputs[0].revision,evidence.check.project.revision)
+  assert.deepEqual(evidence.trials[1].inputs[0],evidence.check.project)
+  evidence.versions={kit:'1.3.0',demo:JSON.parse(readFileSync(path.join(kit,'examples/task-demo/plugin.json'))).version}
   for(const name of ['rmt-workbench-ui','rmt-task-center']){
     const data=execFileSync('tar.exe',['-xOf',path.join(source,'plugins',name+'.zip'),'plugin.json'],opts)
     evidence.versions[name]=JSON.parse(data).version
   }
   assert.deepEqual(evidence.check.permissions,['tasks.summary'])
-  await trial(project)
-  run('pack',project)
+  const packed=agent('pack',project)
+  assert.deepEqual(packed.project,evidence.check.project)
+  assert.equal(packed.sha256,digest(zip))
   evidence.zip=digest(zip)
   await trial(zip)
-  assert.notEqual(evidence.trials[0].session,evidence.trials[1].session)
+  assert.equal(evidence.trials[2].inputs[0].revision,evidence.zip)
   execFileSync('tar.exe',['-a','-cf',demo,'--','plugin.json','mcp.json','server.mjs','plugin.mjs','tasks.mjs'],
     {...opts,cwd:path.join(kit,'examples/task-demo')})
   evidence.demo=digest(demo)
