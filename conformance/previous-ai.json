@@ -1,0 +1,22 @@
+{
+  "frontends": {
+    "rmt-chat": [
+      "layout.html",
+      "main.js",
+      "plugin.json",
+      "style.css"
+    ],
+    "rmt-model-settings": [
+      "plugin.json",
+      "main.js",
+      "style.css"
+    ]
+  },
+  "services": [
+    "rmt-macro-adapter",
+    "rmt-ai-service",
+    "rmt-model-service",
+    "rmt-agent-service",
+    "rmt-conversation-service"
+  ]
+}

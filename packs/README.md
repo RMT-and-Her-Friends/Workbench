@@ -4,9 +4,9 @@ Windows 整包的第三方软件声明附在本文末尾，包含工作台、更
 
 本目录统一存放插件源码，也包含供多个原生插件共享的 Rust 库。独立开发的界面和脚本插件可放在 `packs/examples/<目录名>/`，无需加入 Cargo 工作区或预装清单。根工作区按目录发现 `packs/*` 的 Rust 包，新增非 Rust 一级目录时需要在 Cargo 的 `exclude` 中排除。只有随本体发布的插件才需要在 [bundled.json](bundled.json)（MCP 工具）、[services.json](services.json)（原生业务服务）或 [frontend.json](frontend.json)（界面 ZIP）中登记。开发构建和本地离线包统一使用 `plugins/` 目录，目录中的其他插件不会自动获得预装权限。
 
-[默认工作台](workbench/)、[宏](macro/)、[AI 对话](chat/)、[任务中心](task-center/)和[桌面灵动岛](island/)通过 [frontend.json](frontend.json) 指定随包文件，附加脚本和样式由各插件的 `plugin.json` 声明。运行 `npm run build` 后，五个独立 ZIP 和原生插件都在 `target/debug/plugins/`。
+[默认工作台](workbench/)、[宏](macro/)、[任务中心](task-center/)和[桌面灵动岛](island/)通过 [frontend.json](frontend.json) 指定随包文件。桌面灵动岛仅随 Windows 版提供。
 
-[默认工作台](workbench/)、[宏服务](macro-service/)和 [AI 服务](ai-service/)分别放在程序旁的 `plugins/rmt-workbench-ui.zip`、`plugins/rmt-macro-service/` 和 `plugins/rmt-ai-service/`。两个服务目录用于随包交付。宿主核对内容后，将服务安装到用户数据目录下的 `plugins/`，和单独安装的服务使用相同的启停、更新、回退与卸载流程。`macro` 与 `ai` 可由其他插件提供，见[服务插件 SDK](../docs/服务插件SDK.md)。独立的[构建与测试插件](build-test/)和[示例](examples/)不预装。使用说明见[平台架构验收](../docs/平台架构验收.md)。
+当前原生服务清单只包含 [宏服务](macro-service/)。历史聊天、模型、智能体和宏模型适配器源码仅供回归与资料接续。用户单独安装的插件保留独立生命周期。
 
 Windows 整包还预装 12 个 MCP 工具插件。每个目录都是 [Agent Plugins 1.1.0](https://agent-plugins.org/specification) 格式，包含根目录的 `plugin.json`、`mcp.json` 和 `bin\` 下的服务程序。首次启动或预装服务更新时，需在本机核对运行范围。取消后可从「工具」右侧箭头打开「插件」管理，逐项选择。其他支持 MCP stdio 的客户端也能直接启动这些程序，无需运行若梦兔或安装专用 SDK。
 

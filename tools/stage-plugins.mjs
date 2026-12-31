@@ -49,13 +49,18 @@ export function distributionSelection(inventory){
   return {workbench:{name,version,files},plugins}
 }
 
-export function stagePlugins(profile,{verifyPins=false,minimal=false}={}) {
+export function stagePlugins(profile,{verifyPins=false,minimal=false,fixtures}={}) {
+  if(fixtures){
+    const target=path.basename(process.env.CARGO_TARGET_DIR||'')
+    if(minimal||!(target==='compatibility-tests'||profile==='debug'&&/^rmt-architecture-[a-f0-9]{12}$/.test(target)))
+      throw Error('历史夹具仅用于隔离验收目录。')
+  }
   const builtins = minimal?[]:JSON.parse(readFileSync(path.join(root,'packs','bundled.json'),'utf8'))
     .filter(({platform}) => platform === 'all' || (windows && platform === 'windows'))
     .sort((a,b) => a.stageOrder - b.stageOrder)
   const staged=stageNative(profile, builtins, {includeHost:true})
   const inventory=Object.create(null)
-  const extensions=minimal?[]:[...stageExtensions(staged.output,inventory),...stageServices(staged.output,inventory)]
+  const extensions=minimal?[]:[...stageExtensions(staged.output,inventory,fixtures?.frontends),...stageServices(staged.output,inventory,fixtures?.services)]
   const {workbench,plugins}=minimal?{workbench:null,plugins:{}}:distributionSelection(inventory)
   const os=windows?'windows':process.platform==='darwin'?'macos':process.platform
   const manifest=destination(staged.output,minimal?'rmt-minimal.json':'rmt-distribution.json')
@@ -150,9 +155,9 @@ export function packageUI(cwd,dir,bundled){
   return path.basename(zip)
 }
 
-export function stageServices(output,inventory){
+export function stageServices(output,inventory,extra=[]){
   const plugins=directory(output,'plugins')
-  return nativeServices().flatMap(name=>{
+  return [...nativeServices(),...extra].flatMap(name=>{
     const dir=directory(plugins,name),bin=directory(dir,'bin')
     const exe=name+(windows?'.exe':'')
     const manifest=path.join(root,'packs',name.slice(4),'plugin.json')
@@ -171,11 +176,11 @@ export function stageServices(output,inventory){
   })
 }
 
-export function stageExtensions(output,inventory) {
+export function stageExtensions(output,inventory,extra={}) {
   const dir=directory(output,'plugins')
   const defaults=JSON.parse(readFileSync(path.join(root,'packs/frontend.json'),'utf8'))
   const entries=[]
-  for(const [name,files] of Object.entries(defaults)){
+  for(const [name,files] of Object.entries({...defaults,...extra})){
     if(!windows&&files.includes('window.html'))continue
     const cwd=path.join(root,'packs',uiFolder(name,files))
     entries.push('plugins/'+packageUI(cwd,dir,{name,files,inventory}))

@@ -43,6 +43,8 @@ if(targets.length){
   run(cargo,'clippy',...targets,'--locked','--all-targets','--','-D','warnings')
 }
 if (!flags.quick&&!changed&&plugin===undefined) {
+  // 旧组合只在单独的验收输出中构建。产品与验收不能复用插件目录或宿主内置清单。
+  process.env.CARGO_TARGET_DIR=path.resolve(root,process.env.CARGO_TARGET_DIR||'target','compatibility-tests')
   run(cargo, 'build', '--workspace', '--locked', ...(release ? ['--release'] : []))
   run(process.execPath,'tools/stage-plugins.mjs','--verify-pins',...(release ? ['--release'] : []))
   const output=path.resolve(root,process.env.CARGO_TARGET_DIR||'target',release?'release':'debug')
@@ -50,6 +52,7 @@ if (!flags.quick&&!changed&&plugin===undefined) {
   run(process.execPath,'conformance/native-cancellation.mjs',...(release ? ['--release'] : []))
   run(process.execPath,'conformance/mcp-interop.mjs',...(release ? [] : ['--debug']))
   if (process.platform === 'win32') {
+    run(process.execPath,'conformance/stage-previous.mjs',...(release ? ['--release'] : []))
     run(process.execPath, 'conformance/ai-windows.mjs')
     run(process.execPath, 'conformance/ai-tools-windows.mjs')
     run(process.execPath, 'conformance/ai-recovery-windows.mjs')

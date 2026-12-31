@@ -1,7 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {checkBoundaries} from '../tools/check-service-boundaries.mjs'
-import {servicePackages} from '../tools/service-packages.mjs'
+import {servicePackages as current} from '../tools/service-packages.mjs'
+import {readFileSync} from 'node:fs'
+const servicePackages=[...current,...JSON.parse(readFileSync(new URL('./previous-ai.json',import.meta.url))).services]
 
 function workspace(){
   const packages=['workbench',...servicePackages.map(id=>id.slice(4)),'model-transport','protocol','runtime',

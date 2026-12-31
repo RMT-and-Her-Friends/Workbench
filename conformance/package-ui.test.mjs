@@ -43,7 +43,7 @@ test('standalone UI package only ships declared files and stays out of the host'
   for(const [id,{files}] of Object.entries(inventory)){
     const archive=path.join(dir,id+'.zip')
     assert.deepEqual(Object.keys(files).sort(),contents(archive))
-    const entry=id==='rmt-chat'?'workspace-theme.js':'plugin.json'
+    const entry=id==='rmt-macro'?'workspace-theme.js':'plugin.json'
     const bytes=process.platform==='win32'?execFileSync('tar.exe',['-xOf',archive,entry]):
       execFileSync('python3',['-c','import zipfile,sys; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]))',archive,entry])
     assert.equal(createHash('sha256').update(bytes).digest('hex'),files[entry])
@@ -52,7 +52,7 @@ test('standalone UI package only ships declared files and stays out of the host'
   assert(shell.includes('views/window.js')&&shell.includes('styles/shell.css')&&shell.includes('updates.js'))
   assert(!shell.some(file=>file.startsWith('workspace-')||file==='workspace.html'||file.includes('sdk/')||file==='protocol.js'))
   for(const id of ['chat','macro']){
-    const workspace=contents(path.join(dir,'rmt-'+id+'.zip'))
+    const workspace=contents(id==='chat'?buildWorkspace(root,id):path.join(dir,'rmt-'+id+'.zip'))
     assert(workspace.includes('workspace-theme.js')&&workspace.includes('workspace-layout.js'))
     assert(!workspace.includes('shell.js'))
   }

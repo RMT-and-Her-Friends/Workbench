@@ -59,7 +59,8 @@ test('native tool extension declarations are required inputs of the provider onl
   const inventory=sourceInventory()
   const source='packs/basic/workbench.json'
   assert.ok(inventory.get('rmt-basic').entries.has(source))
-  for(const name of ['rmt-workbench','rmt-ai-service','rmt-macro-service']){
+  assert.ok(!inventory.has('rmt-ai-service'))
+  for(const name of ['rmt-workbench','rmt-macro-service']){
     assert.ok(!inventory.get(name).entries.has(source),name)
   }
   assert.ok(inventory.get('rmt-macro-service').entries.has('packs/macro-service/saved-definitions.json'))

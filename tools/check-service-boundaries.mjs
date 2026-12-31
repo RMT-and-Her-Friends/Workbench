@@ -1,7 +1,10 @@
 // Check the whole workspace, including optional and platform-specific paths.
 // Dev and build dependencies also force Cargo to open the other manifests.
 import {execFileSync} from 'node:child_process'
-import {servicePackages as services} from './service-packages.mjs'
+import {servicePackages} from './service-packages.mjs'
+import {readFileSync} from 'node:fs'
+const previous=JSON.parse(readFileSync(new URL('../conformance/previous-ai.json',import.meta.url))).services
+const services=[...servicePackages,...previous]
 import {fileURLToPath} from 'node:url'
 import {root} from './test-scope.mjs'
 
@@ -20,6 +23,7 @@ const rules=new Map([
 export function checkBoundaries(packages){
   const graph=new Map(packages.map(p=>[p.name,p.dependencies.map(d=>d.name)]))
   for(const [start,banned] of rules){
+    if(!graph.has(start)&&previous.includes(start))continue
     if(!graph.has(start))throw new Error('缺少独立 Cargo 包 '+start)
     const seen=new Set([start]),queue=[[start]]
     for(const route of queue){

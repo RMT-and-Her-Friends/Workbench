@@ -14,17 +14,6 @@
     "style.css",
     "window.html"
   ],
-  "rmt-model-settings": [
-    "plugin.json",
-    "main.js",
-    "style.css"
-  ],
-  "rmt-chat": [
-    "layout.html",
-    "main.js",
-    "plugin.json",
-    "style.css"
-  ],
   "rmt-macro": [
     "layout.html",
     "main.js",
