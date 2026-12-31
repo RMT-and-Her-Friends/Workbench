@@ -63,7 +63,9 @@ export function inspectPackage(items,tools,inventory){
     const spec=need(step,role)
     if(role==='implicit')return
     const a=step.args||{},fields=new Set()
-    for(const [key,editor] of Object.entries((spec??offlineForm(step))?.macro?.editors??{}))if(editor==='image-picker')fields.add(key)
+    // 新提供方的表单只能解释已迁移的步骤，旧参数按保存时的声明读取。
+    const form=offlineForm(step)??spec
+    for(const [key,editor] of Object.entries(form?.macro?.editors??{}))if(editor==='image-picker')fields.add(key)
     if(step.plugin==='rmt-vision'&&step.server==='vision'){
       fields.add('path')
       if(['find_image','find_scaled_image'].includes(step.rawName))fields.add('template_path')
@@ -77,7 +79,7 @@ export function inspectPackage(items,tools,inventory){
     if(step.plugin==='rmt-ocr'&&step.server==='ocr')fields.add('path')
     // A missing extension cannot provide its editor hints on the receiving
     // machine. The reserved package URL still identifies a top-level field.
-    if(!spec)for(const [key,v] of Object.entries(a))if(typeof v==='string'&&v.startsWith(prefix))fields.add(key)
+    if(!form)for(const [key,v] of Object.entries(a))if(typeof v==='string'&&v.startsWith(prefix))fields.add(key)
     for(const key of fields)if(Object.hasOwn(a,key))slot(a,key)
   }
   for(const item of items){

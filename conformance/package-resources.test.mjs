@@ -126,6 +126,10 @@ test('独立动作离线时按已保存的图片字段随包导出和恢复',asy
   const {bundle}=packImages(data,[],[file])
   const copy=unpackImages(bundle.items,[],[resource],[other])
   assert.deepEqual(copy[0].steps[0].args,{sample:other,note:file})
+  const next=[{...addon,definition:'v2',macro:{editors:{note:'image-picker'}}}]
+  const changed=packImages(data,next,[file])
+  assert.equal(changed.bundle.items[0].steps[0].args.note,file)
+  assert.deepEqual(unpackImages(changed.bundle.items,next,[resource],[other])[0].steps[0].args,{sample:other,note:file})
 })
 
 test('同图多处引用可独立更新或勾选共享版本，原宏不随预览改变',async()=>{
