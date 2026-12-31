@@ -40,14 +40,14 @@ const programs=[
   "lines.on('line',line=>{const q=JSON.parse(line);if(!Object.hasOwn(q,'id'))return\n"+
   " const actions={initialize:()=>({protocolVersion:q.params.protocolVersion,serverInfo:{name:'right',version:'1'},capabilities:{tools:{}}}),\n"+
   " 'tools/list':()=>({tools:['repeat','future'].map(name=>({name,title:name,description:'文本回显',annotations:{openWorldHint:false,readOnlyHint:true,destructiveHint:false},inputSchema:{type:'object',properties:{text:{type:'string',maxLength:80}},required:['text'],additionalProperties:false}}))}),\n"+
-  " 'tools/call':()=>{const t=q.params.arguments.text;fs.appendFileSync(process.env.PLUGIN_DATA+'/log',q.params.name+':'+t+'\\n');return {content:[{text:t,type:'text'}]}}}\n"+
+  " 'tools/call':()=>{const t=q.params.arguments.text;fs.appendFileSync(process.env.PLUGIN_DATA+'/log',q.params.name+':'+t+'\\n');return t==='定位样本'?{structuredContent:{found:true,center_x:42,center_y:24},content:[{text:'定位成功',type:'text'}]}:{content:[{text:t,type:'text'}]}}}\n"+
   " process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:q.id,result:actions[q.method]?.()??{}})+'\\n')})"
 ]
 async function install(name,index){
   const root=path.join(home,'plugins',name),file=index?'right.cjs':'left.mjs'
   const schema='https://agent-plugins.org/schemas/1.1.0/'
   await mkdir(root,{recursive:true})
-  const action=major=>({macro:true,actionContract:{publisher:'fixture.local',id:'text/echo',major}})
+  const action=major=>({macro:true,locator:{space:'screen'},actionContract:{publisher:'fixture.local',id:'text/echo',major}})
   const toolMetadata={'local.rmt.actions.v1':index?{'desk/repeat':action(1),'desk/future':action(2)}:{'desk/echo':action(1)}}
   await writeFile(path.join(root,file),programs[index])
   await writeFile(path.join(root,'plugin.json'),JSON.stringify({$schema:schema+'plugin.schema.json',name,version:'1.0.0',
@@ -78,7 +78,11 @@ try{
   assert.equal(entry.macro.actionContract.id,'text/echo')
   const steps=['left','right'].map(id=>({kind:'tool',id,plugin:first,server:tool.server,rawName:'echo',definition:entry.macroDefinition,args:{text:id}}))
   library.items.push({id:'demo',kind:'macro',name:'替换验证',steps})
-  await call('macro.put',{library,revision,operationId:crypto.randomUUID(),created:['demo'],referenceVersion:2})
+  const target={id:'locate',kind:'target',scope:'desktop',locators:[
+    {type:'plugin',plugin:first,server:tool.server,rawName:'echo',definition:entry.macroDefinition,args:{text:'定位样本'}},
+    {type:'point',args:{x:17,y:19}}]}
+  library.items.push({id:'find',kind:'macro',name:'定位验证',steps:[target]})
+  await call('macro.put',{library,revision,operationId:crypto.randomUUID(),created:['demo','find'],referenceVersion:2})
   await app.close()
   app=null
   await open()
@@ -98,17 +102,36 @@ try{
   assert.equal(await log(first),'left\n')
   assert.equal(await log(second),'repeat:right\n')
   console.log('通过：只切换第二步，跨主版本不列为直接替换，两个独立进程各收到本步原参数一次')
+  await click('[data-macro-id=find]')
+  await click('[data-node-id=locate] [data-role=macro-expand]')
+  const locator=async()=>(await call('macro.open')).library.items.find(m=>m.id==='find').steps[0]
+  await page.eval(`(()=>{const el=document.querySelector('[data-role=target-plugin]')
+    el.value=[...el.options].find(o=>o.textContent.includes('repeat')).value
+    el.dispatchEvent(new Event('change',{bubbles:true}));return true})()`)
+  assert.equal((await locator()).locators[0].plugin,first)
+  await click('[data-role=target-confirm-provider]')
+  await click('[data-role=macro-save]')
+  await page.wait('document.querySelector("[data-role=macro-save]").textContent.includes("已保存")')
+  const changed=await locator()
+  assert.equal(changed.locators[0].plugin,second)
+  assert.deepEqual(changed.locators[0].args,target.locators[0].args)
+  assert.deepEqual(changed.locators[1],target.locators[1])
+  await click('[data-role=target-test]')
+  await page.wait('document.querySelector("[data-role=target-result]")?.textContent.includes("42, 24")')
+  assert.equal(await log(first),'left\n')
+  assert.equal(await log(second),'repeat:right\nrepeat:定位样本\n')
+  console.log('通过：原参数切换独立定位提供方，备用坐标不变，实测仅定位到 42,24 不执行输入')
   await workspaceManagement(app).toggle(second,false,'替换验证')
   page=await app.main.workspace('rmt-macro')
   assert.deepEqual((await read()).map(s=>s.plugin),[first,second])
   assert.ok(!(await call('tools.catalog')).tools.some(t=>t.plugin===second))
   await assert.rejects(call('macro.run',{id:'removed',macroId:'demo',revision:(await call('macro.open')).revision}))
   assert.equal(await log(first),'left\n')
-  assert.equal(await log(second),'repeat:right\n')
+  assert.equal(await log(second),'repeat:right\nrepeat:定位样本\n')
   console.log('通过：停用第二方保留原绑定，预检失败不调用第一方')
 }catch(error){
   console.error(await app?.main.eval('document.querySelector(".updates-body")?.innerText?.slice(0,450)').catch(()=>null))
-  console.error(await page?.eval('document.querySelector("[data-node-id=right]")?.textContent?.slice(0,500)').catch(()=>null))
+  console.error(await page?.eval('document.querySelector("[data-node-id=locate]")?.textContent?.slice(0,500)').catch(()=>null))
   throw error
 }finally{
   await app?.close()

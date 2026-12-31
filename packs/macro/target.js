@@ -1,5 +1,6 @@
 import {h,icon} from '../../sdk/core.js'
-import {currentDefinition,savedDefinition} from './tool-definition.js'
+import {sameContract} from './action-defaults.js'
+import {currentDefinition,savedDefinition,captureForm,offlineForm} from './tool-definition.js'
 import {windowFields,windowIssue,windowLabel} from './window.js'
 import {controlPathIssue,controlPathLabel,defaults,fields,parseLiteral,scaleIssue,validateArgs} from './fields.js'
 
@@ -184,6 +185,21 @@ function select(role,options,value,change){
   return el
 }
 
+// 仅替换选中的定位槽。动作、坐标范围、备用顺序和执行输入不参与本次迁移。
+export function locatorReplacement(locator,source,target){
+  const prior=offlineForm(locator)??(source&&currentDefinition(locator,source)?source:null)
+  const declared=!!prior&&sameContract(prior,target)
+  const fields=target.parameters?.properties??{}
+  const unknown=Object.keys(locator.args??{}).filter(k=>!Object.hasOwn(fields,k))
+  const issue=declared?(unknown.length?'新定义未声明 '+unknown.join('、'):validateArgs(locator,target)):'契约或主版本不同，或原声明无法核实'
+  const preserve=declared&&!issue
+  const {plugin,server,rawName}=target
+  const next={type:'plugin',plugin,server,rawName,definition:savedDefinition(target),
+    args:preserve?structuredClone(locator.args):defaults(target)}
+  captureForm(next,target)
+  return {next,preserve,issue}
+}
+
 export function targetEditor(n,tools,edit,pickers={}){
   const root=h('div','mt-editor'),rows=h('div','mt-rows')
   const list=n.locators??=[]
@@ -244,16 +260,33 @@ export function targetEditor(n,tools,edit,pickers={}){
     const spec=available.find(s=>matches(s,l))
     const options={'':l.rawName?l.rawName+'（不可用）':'请选择定位插件'}
     for(const s of available)options[s.name]=(s.title||s.rawName)+' · '+s.plugin
+    const preview=h('div','mt-provider-preview')
     const choice=select('plugin',options,spec?.name||'',name=>{
       const s=available.find(item=>item.name===name)
+      choice.value=spec?.name||''
       if(!s)return
-      const {plugin,server,rawName}=s
-      list[index]={type:'plugin',plugin,server,rawName,definition:savedDefinition(s),args:defaults(s)}
-      refresh()
+      const plan=locatorReplacement(l,spec,s)
+      if(!l.rawName){
+        list[index]=plan.next
+        return refresh()
+      }
+      const reviewed=JSON.stringify([l,s,n.scope,plan])
+      preview.replaceChildren(h('p','',l.plugin+' / '+l.rawName+' → '+s.plugin+' / '+s.rawName),
+        h('p','',plan.preserve?'同一契约，参数核对通过，行为尚未验证。':plan.issue+'。确认后改用新定位默认参数。'),
+        h('pre','',JSON.stringify({原参数:l.args,新参数:plan.next.args},null,2)),
+        action('confirm-provider','确认切换此定位',()=>{
+          const next=locatorReplacement(l,spec,s)
+          if(list[index]!==l||!plugins(tools,n.scope).includes(s)||JSON.stringify([l,s,n.scope,next])!==reviewed){
+            preview.textContent='定位或参数已变化，请重新选择。'
+            return
+          }
+          list[index]=next.next
+          refresh()
+        }),action('cancel-provider','取消',()=>preview.replaceChildren()))
     })
     choice.options[0].disabled=true
     choice.disabled=!available.length
-    row.append(field('定位插件',choice))
+    row.append(field('定位插件',choice),preview)
     if(!spec){
       if(l.rawName)row.append(h('pre','',JSON.stringify(l.args,null,2)))
       return
@@ -261,6 +294,7 @@ export function targetEditor(n,tools,edit,pickers={}){
     row.append(fields(l,spec,changed,{...pickers,noBindings:true}))
     if(!currentDefinition(l,spec))row.append(action('accept','已核对参数，采用新定义',()=>{
       l.definition=savedDefinition(spec)
+      captureForm(l,spec)
       refresh()
     }))
   }

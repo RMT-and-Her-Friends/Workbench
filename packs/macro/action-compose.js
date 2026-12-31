@@ -322,7 +322,10 @@ function portableSteps(nodes,dependency,newId,follow=false){
         out.locators=n.locators.map(l=>{
           complete(l)
           requireValid(text(l?.type)&&object(l.args))
-          return pick(l,'type args plugin server rawName definition')
+          const slot=pick(l,'type args plugin server rawName definition')
+          const form=l.type==='plugin'&&offlineForm(l)
+          if(form)slot.actionForm=form
+          return slot
         })
         requireValid(!targetIssue(out,null))
         break
