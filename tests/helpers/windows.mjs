@@ -221,7 +221,7 @@ public static class McpConsoleCheck {
 
 // The duplicate-launch tests must be able to pass an unused data path
 // without this helper creating it before the desktop elects an owner.
-function startProcess({ home, port, args = [], executable=exe }) {
+function startProcess({ home, port, args = [], executable=exe, cwd=root }) {
   if(testOnly&&(!path.isAbsolute(home)||!isolatedBuild(executable)))throw Error('Expected a distribution-test executable and absolute profile')
   if(reviewPipe&&(!process.env.RMT_ARCHITECTURE_DESKTOP||process.env.RMT_REVIEW_FIXTURES!=='1'
     ||!path.resolve(home).startsWith(path.resolve(os.tmpdir())+path.sep)
@@ -231,7 +231,7 @@ function startProcess({ home, port, args = [], executable=exe }) {
   for (const name of Object.keys(env)) if (/^(RMT_AI_|RMT_SERVICE_INPUT_|RMT_INPUT_|WEBVIEW2_USER_DATA_FOLDER$)/i.test(name)) delete env[name]
   const child = spawn(executable, args, {
     windowsHide:true,
-    cwd: root,
+    cwd,
     env: {
       ...env,
       RMT_WORKBENCH_HOME: home,
@@ -386,7 +386,8 @@ function reviewDecision(run,{kind,text}){
     return !denied&&text.includes('发起插件　client-a（')&&text.includes('服务　relay · relay.save（')&&
       text.includes('工具　writer · store/append（')&&text.includes('完整参数　{"text":"client-a"}\n仅交付　artifact\n')
   }
-  if(reviewPipe&&process.env.RMT_TEST_SUITE==='install-preview'&&kind==='enable'){
+  if(reviewPipe&&kind==='enable'&&(process.env.RMT_TEST_SUITE==='install-preview'||
+      process.env.RMT_TEST_SUITE==='task-delivery'&&text.includes('\n插件　task-meter\n'))){
     run.reviews.push({kind,text})
     const deny=run.denyReview===kind
     delete run.denyReview
@@ -471,9 +472,9 @@ function fixtureReviews(run){
     driver.stdin.write(reviewDecision(run,JSON.parse(line))?'approve\n':'deny\n')
   })
 }
-async function launch({ home, port, readyTimeout = 20000, executable=exe, recovery=false, readySelector, approveStartup=true }) {
+async function launch({ home, port, readyTimeout = 20000, executable=exe, cwd=root, recovery=false, readySelector, approveStartup=true }) {
   await mkdir(home, { recursive: true })
-  const run = startProcess({ home, port, executable })
+  const run = startProcess({ home, port, executable, cwd })
   const { child, logs, exit } = run
   const reviewFixture=testOnly&&process.env.RMT_REVIEW_FIXTURES==='1'&&path.resolve(home).startsWith(path.resolve(os.tmpdir())+path.sep)
   run.reviews=[]
