@@ -589,6 +589,7 @@ impl Drop for StopOnExit<'_> {
 
 // 只为主动请求回执的工作区暂存一份结果。重取不得延长保留期，也不能发起采集。
 pub(super) struct Delivery {
+    owner: String,
     id: String,
     receipt: String,
     created: Instant,
@@ -604,6 +605,7 @@ impl Delivery {
 }
 
 pub(super) struct Session {
+    owner: String,
     receipt: Option<String>,
     id: String,
     state: Arc<State>,
@@ -628,6 +630,7 @@ impl Session {
     fn start(
         params: &Value,
         tools: Vec<Entry>,
+        owner: &str,
         session: &'static str,
         admit: impl FnOnce(&Arc<AtomicBool>) -> Result<Option<Task>, String>,
     ) -> Result<Self, String> {
@@ -747,6 +750,7 @@ impl Session {
             })
             .map_err(|_| "无法启动录制。")?;
         Ok(Self {
+            owner: owner.to_owned(),
             receipt: receipt.map(str::to_owned),
             id,
             state,
@@ -811,6 +815,7 @@ impl Manager {
         &mut self,
         registry: &Arc<Registry>,
         params: &Value,
+        owner: &str,
         emit: impl Fn(&str, Value) -> bool,
     ) -> Result<Value, String> {
         let op = params["op"].as_str().ok_or(STALE)?;
@@ -832,6 +837,7 @@ impl Manager {
             let session = Session::start(
                 params,
                 registry.recording_entries(),
+                owner,
                 window_session()?,
                 |stop| {
                     stops.recording(Some(stop));
@@ -873,6 +879,7 @@ impl Manager {
         }
         if self.recording.is_none()
             && let Some(d) = &self.recorded
+            && d.owner == owner
             && d.matches(params)
         {
             match op {
@@ -890,7 +897,7 @@ impl Manager {
         let session = self
             .recording
             .as_mut()
-            .filter(|s| s.id == params["id"])
+            .filter(|s| s.owner == owner && s.id == params["id"])
             .ok_or(STALE)?;
         if matches!(op, "draft" | "discard")
             && session.receipt.as_deref() != params["receipt"].as_str()
@@ -916,6 +923,7 @@ impl Manager {
                 let draft = session.state.data().draft();
                 if let Some(receipt) = session.receipt.as_deref() {
                     self.recorded = Some(Delivery {
+                        owner: session.owner.clone(),
                         id: session.id.clone(),
                         receipt: receipt.to_owned(),
                         created: Instant::now(),
@@ -935,11 +943,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn draft_receipt_alone_does_not_authenticate_a_page() {
+        let root = std::env::temp_dir().join(rmt_runtime::storage::unique());
+        std::fs::create_dir(&root).unwrap();
+        let registry = Arc::new(Registry::open(&root));
+        let mut manager = Manager::default();
+        let owner = "a".repeat(64);
+        manager.recorded = Some(Delivery {
+            owner: owner.clone(),
+            id: "sample".into(),
+            receipt: "0123456789abcdef".into(),
+            created: Instant::now(),
+            draft: json!({"events":[{"event":{"name":"press_key"}}],"warnings":[]}),
+        });
+        let request =
+            json!({"op":"draft","id":"sample","receipt":"0123456789abcdef","callerScope":owner});
+        let result = manager.handle(
+            &root,
+            &registry,
+            ("macro.record", &request, None),
+            None,
+            |_, _| true,
+        );
+        let wrong = "b".repeat(64);
+        assert!(
+            manager
+                .handle(
+                    &root,
+                    &registry,
+                    ("macro.record", &request, Some(&wrong)),
+                    None,
+                    |_, _| true
+                )
+                .is_err()
+        );
+        let mut discard = request.clone();
+        discard["op"] = json!("discard");
+        let _ = manager.handle(
+            &root,
+            &registry,
+            ("macro.record", &discard, Some(&wrong)),
+            None,
+            |_, _| true,
+        );
+        assert!(
+            manager
+                .handle(
+                    &root,
+                    &registry,
+                    ("macro.record", &request, Some(&owner)),
+                    None,
+                    |_, _| true
+                )
+                .is_ok()
+        );
+        drop(registry);
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(result.is_err(), "请求参数不能代替宿主提供的页面作用域");
+    }
+
+    #[test]
     fn draft_receipt_cannot_extend_expiry_or_survive_reload() {
         let mut manager = Manager::default();
         let request = json!({"id":"sample","receipt":"0123456789abcdef"});
         let original = Instant::now();
         let delivery = |created| Delivery {
+            owner: "a".repeat(64),
             id: "sample".into(),
             receipt: "0123456789abcdef".into(),
             created,
@@ -968,14 +1037,14 @@ mod tests {
         // 本地测试没有提示能力，也不提供可采集的窗口或事件。
         let request = json!({"op":"start","id":"session"});
         let failure = manager
-            .record(&registry, &request, |_, _| true)
+            .record(&registry, &request, "owner", |_, _| true)
             .unwrap_err();
         assert!(failure.contains("持续提示"), "{failure}");
         assert!(manager.recording.is_none());
         assert!(!existing.load(Ordering::Acquire));
         let picker = manager.runs.track("picker", None);
         let failure = manager
-            .record(&registry, &request, |_, _| true)
+            .record(&registry, &request, "owner", |_, _| true)
             .unwrap_err();
         assert!(failure.contains("窗口选择"), "{failure}");
         assert!(!picker.load(Ordering::Acquire));

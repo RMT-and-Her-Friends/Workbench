@@ -199,7 +199,7 @@ pub fn serve() -> Result<(), String> {
                         send(&Proxy, json!({"epoch":"runtime","event":name,"data":data}))
                     };
                     macros
-                        .handle(&root, &registry, "macro.open", &json!({}), None, emit)
+                        .handle(&root, &registry, ("macro.open", &json!({}),None), None, emit)
                         .and_then(|book| {
                             tasks::library(&book["library"]);
                             let revision = book["revision"].as_str().ok_or(macros::CONFLICT)?;
@@ -210,8 +210,8 @@ pub fn serve() -> Result<(), String> {
                             macros.handle(
                                 &root,
                                 &registry,
-                                "macro.ready",
-                                &json!({"revision":revision,"blocked":false,"gateVersion":gate}),
+                                ("macro.ready",
+                                &json!({"revision":revision,"blocked":false,"gateVersion":gate}),None),
                                 None,
                                 emit,
                             )
@@ -238,8 +238,7 @@ pub fn serve() -> Result<(), String> {
                     let response = macros.handle(
                         &root,
                         &registry,
-                        method,
-                        params,
+                        (method, params, message.scope.as_deref()),
                         start,
                         move |name, data| {
                             send(&target, json!({"epoch":origin,"event":name,"data":data}))

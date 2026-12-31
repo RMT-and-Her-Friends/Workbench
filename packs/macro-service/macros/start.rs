@@ -259,8 +259,7 @@ mod tests {
                 .handle(
                     &root,
                     &registry,
-                    "macro.open",
-                    &Value::Null,
+                    ("macro.open", &Value::Null, None),
                     None,
                     |_, _| true,
                 )
@@ -299,8 +298,7 @@ mod tests {
                 .handle(
                     &root,
                     &registry,
-                    "macro.ready",
-                    &request,
+                    ("macro.ready", &request, None),
                     None,
                     move |name, data| {
                         event(name, &data);
@@ -331,8 +329,7 @@ mod tests {
                     .handle(
                         &root,
                         &registry,
-                        "macro.triggerGate",
-                        &gate,
+                        ("macro.triggerGate", &gate, None),
                         None,
                         |_, _| true,
                     )
@@ -360,8 +357,7 @@ mod tests {
                 .handle(
                     &root,
                     &registry,
-                    "macro.ready",
-                    &json!({"revision":revision}),
+                    ("macro.ready", &json!({"revision":revision}), None),
                     None,
                     |_, _| panic!("startup replayed"),
                 )

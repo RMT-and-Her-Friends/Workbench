@@ -1909,8 +1909,7 @@ mod tests {
                 .handle(
                     &root,
                     &registry,
-                    &request.method,
-                    &request.params,
+                    (&request.method, &request.params, message.scope.as_deref()),
                     message.start,
                     |_, _| true,
                 )

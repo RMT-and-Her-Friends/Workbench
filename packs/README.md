@@ -197,7 +197,7 @@ Add-WindowsCapability -Online -Name "Language.OCR~~~$tag~0.0.1.0" -Source $sourc
 
 ## 宏录制回执
 
-通过宏服务的可选方法 `record` 调用。先读 `op: "options"`，仅在返回 `draftReceipt: true` 时启用回执。为每次录制独立生成随机的 `id` 和 `receipt`（例如两个 UUID，回执须为 16 至 128 个英文字母、数字、连字符或下划线）。在 `start`、`draft` 和 `discard` 中使用同一对值。不得放进日志、宏步骤或导出内容。未启用时仍按原约定一次读取。
+通过宏服务的可选方法 `record` 调用。先读 `op: "options"`，仅在返回 `draftReceipt: true` 时启用回执。为每次录制独立生成随机的 `id` 和 `receipt`（例如两个 UUID，回执须为 16 至 128 个英文字母、数字、连字符或下划线）。在 `start`、`draft` 和 `discard` 中使用同一对值。录制请求必须来自原页面与接收通道，服务只认宿主外层帧的 `callerScope`。不得放进日志、宏步骤或导出内容。未启用时仍按原约定一次读取。
 
 结束后等 `status.done` 为真再读取 `draft`。结果不明时按原标识重取，切勿再次启动采集。服务在首次生成草稿后最多暂存 60 秒，重取不延长。预览接收完成后用 `discard` 清除服务内的副本。新采集成功启动、服务重新加载或退出也会清除。未生成草稿的会话仍须维持心跳。重取不提供跨重启恢复。
 

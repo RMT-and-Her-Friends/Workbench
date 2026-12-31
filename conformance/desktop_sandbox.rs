@@ -84,6 +84,7 @@ fn desktop_roundtrip() {
     let session = Session::start(
         &json!({"id":"test","windowId":"desktop","content":{"click":true,"drag":true,"wheel":true,"movement":true},"sources":[]}),
         vec![entry.clone()],
+        "sandbox-owner",
         "sandbox-desktop",
         |_| Ok(None), // 仅验证空白沙箱内的底层采集和回放。
     ).unwrap();

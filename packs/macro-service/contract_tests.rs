@@ -88,8 +88,7 @@ fn save_recover_and_reconcile_through_the_declared_wire_shapes() {
             service.handle(
                 &root,
                 &registry,
-                &format!("macro.{name}"),
-                &params,
+                (&format!("macro.{name}"), &params, None),
                 None,
                 |topic, data| {
                     event(topic, &data);

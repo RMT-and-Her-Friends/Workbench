@@ -684,13 +684,13 @@ impl Manager {
         &mut self,
         root: &Path,
         registry: &Arc<Registry>,
-        method: &str,
-        params: &Value,
+        request: (&str, &Value, Option<&str>),
         start: Option<PendingStart>,
         emit: impl Fn(&str, Value) -> bool + Send + Sync + 'static,
     ) -> Result<Value, String> {
+        let (method, params, _) = request;
         crate::receipts::apply(root, method, params, |write| {
-            self.dispatch(root, registry, (method, params), start, emit, write)
+            self.dispatch(root, registry, request, start, emit, write)
         })
     }
 
@@ -698,7 +698,7 @@ impl Manager {
         &mut self,
         root: &Path,
         registry: &Arc<Registry>,
-        (method, params): (&str, &Value),
+        (method, params, _scope): (&str, &Value, Option<&str>),
         start: Option<PendingStart>,
         emit: impl Fn(&str, Value) -> bool + Send + Sync + 'static,
         write: &mut crate::native::receipts::Write,
@@ -726,7 +726,12 @@ impl Manager {
         }
         match Operation::parse(method).ok_or("无法识别此操作。")? {
             #[cfg(windows)]
-            Operation::Record => self.record(registry, params, emit),
+            Operation::Record => self.record(
+                registry,
+                params,
+                _scope.ok_or("录制需要原工作区页面。")?,
+                emit,
+            ),
             Operation::Calendar => self.triggers.preview(params),
             Operation::Shared => self.shared.handle(params),
             Operation::Ready | Operation::TriggerGate => {
