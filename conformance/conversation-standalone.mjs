@@ -1,0 +1,93 @@
+import assert from 'node:assert/strict'
+import {spawn} from 'node:child_process'
+import {once} from 'node:events'
+import {createInterface} from 'node:readline'
+import {mkdtemp,rm} from 'node:fs/promises'
+import {randomUUID} from 'node:crypto'
+import {tmpdir} from 'node:os'
+import path from 'node:path'
+const root=await mkdtemp(path.join(tmpdir(),'conversation-only-'))
+const exe=path.join(process.env.CARGO_TARGET_DIR,'debug','rmt-conversation-service'+(process.platform==='win32'?'.exe':''))
+const target={connection:randomUUID(),recipient:'b'.repeat(64),revision:'c'.repeat(64),base:'http://127.0.0.1:9999/v1',model:'sample',images:false,tools:false}
+const id=randomUUID(),operationId=randomUUID(),requests=[]
+async function session(online,test,interrupt=false){
+  const child=spawn(exe,['--serve'],{stdio:['pipe','pipe','inherit'],windowsHide:true})
+  await once(child,'spawn')
+  const exit=once(child,'close'),lines=createInterface({input:child.stdout})[Symbol.asyncIterator]()
+  const next=async()=>{const row=await lines.next();assert.ok(!row.done);return JSON.parse(row.value)}
+  const send=data=>child.stdin.write(JSON.stringify(data)+'\n')
+  const timer=setTimeout(()=>child.kill(),15000)
+  try{
+    send({api:1,version:1,registration:1,service:'conversation',taskSource:'conversation',taskAdmission:1,taskIdentity:1,permissions:['data.private'],
+      storage:{version:1,id:'a'.repeat(64),directory:root}})
+    assert.equal((await next()).op,'ready')
+    let serial=0
+    await test(async(method,params)=>{
+      send({id:++serial,epoch:'page',callerScope:'d'.repeat(64),serviceClient:online,method:'conversation.'+method,params})
+      for(;;){
+        const frame=await next()
+        if(frame.op==='task'){
+          if(frame.start)send({taskAdmission:{request:frame.id,state:'active',taskId:'test-'+serial}})
+          continue
+        }
+        if(frame.op==='service'){
+          assert.ok(online)
+          assert.equal(frame.service,'model')
+          let value
+          if(!frame.operation)value={service:'model',version:1,plugin:'independent',stamp:'s',activation:'a',instance:'i',operations:['targets','generate']}
+          else if(frame.operation==='targets')value={targets:[{target,label:'独立连接',primary:true}]}
+          else{
+            assert.equal(frame.operation,'generate')
+            requests.push(frame.params.messages)
+            if(interrupt){
+              child.kill()
+              await exit
+              return {interrupted:true}
+            }
+            value={text:'回答'+requests.length,calls:[]}
+          }
+          send({rpc:frame.rpc,result:{value}})
+          continue
+        }
+        assert.equal(frame.id,serial)
+        return frame
+      }
+    })
+    if(interrupt)return
+    send({shutdown:true})
+    child.stdin.end()
+    assert.deepEqual(await exit,[0,null])
+  }finally{clearTimeout(timer);if(child.exitCode===null)child.kill()}
+}
+try{
+  await session(true,async call=>{
+    const [choice]=(await call('targets',{})).value.targets
+    const params={id,operationId,choice,text:'问题一'}
+    const first=await call('send',params)
+    assert.equal(first.value?.state,'done',JSON.stringify(first))
+    const second=await call('send',{...params,operationId:randomUUID(),revision:first.value.revision,text:'问题二'})
+    assert.equal(second.value?.state,'done',JSON.stringify(second))
+    assert.deepEqual(requests,[[{role:'user',text:'问题一'}],[{role:'user',text:'问题二'}]])
+  })
+  await session(false,async call=>{
+    assert.equal((await call('status',{operationId})).value.state,'committed')
+    assert.equal((await call('history',{})).value.chats[0].id,id)
+    assert.deepEqual((await call('search',{query:'回答2'})).value.ids,[id])
+    assert.deepEqual((await call('read',{id})).value.messages.map(m=>m.content),['问题一','回答1','问题二','回答2'])
+  })
+  const interrupted=randomUUID(),attempt=randomUUID()
+  await session(true,async call=>{
+    const [choice]=(await call('targets',{})).value.targets
+    const answer=await call('send',{id:interrupted,operationId:attempt,choice,text:'发出后中断'})
+    assert.ok(answer.interrupted)
+  },true)
+  await session(false,async call=>{
+    assert.equal((await call('status',{operationId:attempt})).value.state,'committed')
+    const {messages}=(await call('read',{id:interrupted})).value
+    assert.equal(messages.at(-1).status,'error')
+    assert.match(messages.at(-1).error,/待核对/)
+    assert.equal(requests.length,3)
+  })
+  console.log('发出后强制结束独立对话进程，重启保留接纳证据并标记结果待核对')
+  console.log('独立对话进程两次单条发送，重启后无模型读取历史、回执、搜索和正文通过')
+}finally{await rm(root,{recursive:true,force:true})}

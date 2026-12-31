@@ -11,6 +11,7 @@ name = "rmt-agent-service"
 path = "main.rs"
 
 [dependencies]
+rmt-model-client = { path = "../model-client" }
 rmt-runtime.workspace = true
 rmt-service-sdk = { path = "../../sdk/native" }
 serde_json = "1"

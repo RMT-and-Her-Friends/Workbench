@@ -2009,6 +2009,7 @@ dependencies = [
 name = "rmt-agent-service"
 version = "1.0.0"
 dependencies = [
+ "rmt-model-client",
  "rmt-runtime",
  "rmt-service-sdk",
  "serde_json",
@@ -2067,6 +2068,17 @@ dependencies = [
  "rmt-mcp-server",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "rmt-conversation-service"
+version = "1.0.0"
+dependencies = [
+ "rmt-conversation-store",
+ "rmt-model-client",
+ "rmt-service-sdk",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]
@@ -2245,6 +2257,14 @@ dependencies = [
  "rmcp",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "rmt-model-client"
+version = "1.0.0"
+dependencies = [
+ "rmt-service-sdk",
+ "serde_json",
 ]
 
 [[package]]

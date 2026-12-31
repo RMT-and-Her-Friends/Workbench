@@ -2,7 +2,7 @@
 use rmt_runtime::storage;
 use rmt_service_sdk::{
     self as native, host,
-    services::{Service, Services},
+    services::Services,
     tasks::{Client, Control, Description, Outcome, Progress},
 };
 use serde_json::{Value, json};
@@ -22,21 +22,8 @@ native::service_methods! {
 }
 const INVALID: &str = "任务编号、计划或预算无效。";
 const IO: &str = "无法核对独立任务记录，请保留原任务编号。";
-const MISSING: &str = "无法核对所选模型，请重新选择。";
+use rmt_model_client::{MISSING, choices};
 const UNKNOWN: &str = "模型调用结果待核对，不会自动重发。";
-fn choices(peer: Option<Services>, stop: &AtomicBool) -> Result<(Service, Vec<Value>), String> {
-    let api = peer
-        .ok_or(MISSING)?
-        .discover("model", 1, stop)
-        .map_err(|_| MISSING)?
-        .ok_or(MISSING)?;
-    let r = api.reference();
-    let response = api.call("targets", json!({}), stop).map_err(|_| MISSING)?;
-    let choices=response["targets"].as_array().ok_or(MISSING)?.iter().map(|row|json!({
-        "provider":r.plugin,"stamp":r.stamp,"activation":r.activation,"instance":r.instance,"target":row["target"]
-    })).collect();
-    Ok((api, choices))
-}
 fn save(path: &Path, record: &Value) -> Result<(), String> {
     storage::write(path, &serde_json::to_vec(record).map_err(|_| IO)?).map_err(|_| IO.into())
 }

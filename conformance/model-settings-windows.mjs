@@ -62,6 +62,40 @@ async function installClient(){
     }
   }`)
 }
+async function installReader(){
+  const dir=path.join(home,'plugins','reader')
+  await mkdir(dir,{recursive:true})
+  const extension={requires:{capabilities:['services.bindings.v1','services.requiredOperations.v1']},
+    frontend:{api:1,permissions:[],views:['titlebar'],requiresServices:{conversation:1},
+      serviceContracts:{conversation:{publisher:'local.rmt',contractId:'rmt.conversation/v1'}},
+      requiredOperations:{conversation:['targets','send','status','read','history','search']},servicePermissions:{conversation:['conversation.read','conversation.send']}}}
+  const doc={$schema:'https://agent-plugins.org/schemas/1.1.0/plugin.schema.json',name:'reader',version:'1.0.0',extensions:{'local.rmt.workbench':extension}}
+  await writeFile(path.join(dir,'plugin.json'),JSON.stringify(doc))
+  await writeFile(path.join(dir,'main.js'),`export async function activate(ctx){
+    const service=await ctx.services.discover('conversation',1)
+    const button=ctx.views.h('button','','对话')
+    button.dataset.role='converse'
+    button.onclick=async()=>{
+      try{
+        const history=await service.call('history',{})
+        if(history.chats.length){
+          const {id}=history.chats[0]
+          const result=await service.call('read',{id})
+          const search=await service.call('search',{query:'独立问题'})
+          button.textContent=[search.ids.includes(id),result.messages.at(-1).content].join(' ')
+          return
+        }
+        const operationId=crypto.randomUUID(),id=crypto.randomUUID()
+        const [choice]=(await service.call('targets',{})).targets
+        const receipt=await service.call('send',{operationId,id,choice,text:'独立问题'})
+        const status=await service.call('status',{operationId})
+        const result=await service.call('read',{id})
+        button.textContent=[receipt.state,status.state,result.messages.at(-1).content].join(' ')
+      }catch(error){button.textContent='错误 '+(error.detail||error.message)}
+    }
+    ctx.views.mount('titlebar',button)
+  }`)
+}
 async function installAnalyst(){
   const dir=path.join(home,'plugins','analyst')
   await mkdir(dir,{recursive:true})
@@ -152,6 +186,18 @@ try{
   assert.deepEqual(calls[3].body.messages,[{role:'user',content:'描述'},{role:'assistant',content:'delivered-3'},{role:'user',content:'归纳'}])
   assert.ok(calls.slice(2).every(call=>call.second&&!call.body.tools))
   console.log('通过：不安装聊天或对话服务，独立工作区委托智能体连接模型，两轮后按原任务读取结果')
+  await app.close()
+  await cp(path.join(original,'plugins','rmt-conversation-service'),path.join(appDir,'plugins','rmt-conversation-service'),{recursive:true})
+  await installReader()
+  app=await launch({home,port,executable})
+  const reader=modelManagement(app)
+  await reader.bind('rmt-conversation-service','rmt-model-service','conversation')
+  await reader.bind('reader','rmt-conversation-service')
+  await reader.click(role('converse'))
+  await reader.wait(q(role('converse'))+'.textContent==="done committed delivered-5"')
+  assert.equal(calls.length,5)
+  assert.deepEqual(calls[4].body.messages,[{role:'user',content:'独立问题'}])
+  assert.ok(calls[4].second&&!calls[4].body.tools)
   const restored=modelManagement(app)
   await restored.open()
   await restored.action('edit-connection')
@@ -162,7 +208,13 @@ try{
   await restored.close()
   await restored.click(role('probe-read'))
   await restored.wait(btn('read')+'?.textContent==="empty"')
-  assert.equal(calls.length,4)
+  await app.close()
+  app=await launch({home,port,executable})
+  const offline=modelManagement(app)
+  await offline.click(role('converse'))
+  await offline.wait(q(role('converse'))+'.textContent==="true delivered-5"')
+  assert.equal(calls.length,5)
+  console.log('通过：独立工作区绑定对话服务，模型连接删除后重启仍可离线搜索和读取正文')
   console.log('PASS restart restores the original binding and connection, deleting it drops later offers')
 }catch(e){
   if(app)console.error('UI',await app.main.eval('document.body.innerText.slice(-800)').catch(()=>'<closed>'),
