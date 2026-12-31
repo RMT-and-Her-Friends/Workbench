@@ -85,15 +85,17 @@ function uiPackage(name,base){
   const entries=new Map()
   for(const file of [...base,...modules]){
     if(!/^(?:[-\w]+\/)*[-\w]+\.[\w]+$/.test(file))throw Error('无效模块 '+file)
-    const key=dir+'/'+file
+    const shared=name==='plugin-agent'&&['templates.js','inspect.js','StudioPackages.cs','Trial.cs'].includes(file)
+    const key=(shared?'packs/plugin-studio':dir)+'/'+file
     if(!generated.has(file)&&!lstatSync(path.join(root,key)).isFile())throw Error('缺少模块 '+key)
     entries.set(key,generated.get(file)?.toString('utf8').replaceAll('\r\n','\n')??null)
   }
-  return {version:manifest.version,entries,bundled:name!=='plugin-studio'}
+  return {version:manifest.version,entries,bundled:!['plugin-studio','plugin-agent'].includes(name)}
 }
 
 export function sourceInventory({only}={}){
   const ui={...json('packs/frontend.json'),
+    'plugin-agent':['plugin.json','main.js','layout.html','style.css','Agent.cs','StudioPackages.cs','Trial.cs'],
     'plugin-studio':['plugin.json','main.js','layout.html','style.css','StudioPackages.cs','Trial.cs']}
   // A standalone workspace can be built with neither the desktop sources
   // nor a checkout of the default shell or any other installed provider.

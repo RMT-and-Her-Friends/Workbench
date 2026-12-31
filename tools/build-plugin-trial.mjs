@@ -30,15 +30,26 @@ execFileSync(cargo,['build','--locked','--profile','plugin-trial','-p','rmt-work
 const exe=path.join(output,'rmt-workbench.exe')
 const resources=[exe,path.join(work,shell),...runtimeFiles(machine(exe))]
 const runner=path.join(bin,'packager.exe')
-execFileSync(path.join(process.env.SystemRoot,'Microsoft.NET/Framework64/v4.0.30319/csc.exe'),
+function compile(targetFile,extra=[]){
+  execFileSync(path.join(process.env.SystemRoot,'Microsoft.NET/Framework64/v4.0.30319/csc.exe'),
   ['/nologo','/target:exe','/utf8output','/codepage:65001','/define:TRIAL','/r:System.Web.Extensions.dll',
-   '/r:System.IO.Compression.dll','/r:System.Windows.Forms.dll','/r:System.Drawing.dll','/out:'+runner,
+   '/r:System.IO.Compression.dll','/r:System.Windows.Forms.dll','/r:System.Drawing.dll','/out:'+targetFile,...extra,
    ...resources.map(f=>'/resource:'+f+','+path.basename(f)),path.join(studio,'StudioPackages.cs'),path.join(studio,'Trial.cs')],options)
+}
+compile(runner)
 const doc=JSON.parse(readFileSync(path.join(studio,'plugin.json')))
 const files=['plugin.json','main.js','layout.html','style.css',...doc.extensions['local.rmt.workbench'].frontend.modules]
 for(const file of files)copyFileSync(path.join(studio,file),path.join(work,file))
 const dist=path.join(root,'dist')
 mkdirSync(dist,{recursive:true})
 zipFiles(work,path.join(dist,'plugin-studio-'+doc.version+'.zip'),[...files,'bin/packager.exe'])
+const agent=path.join(root,'packs/plugin-agent')
+const project=path.join(output,'agent')
+mkdirSync(path.join(project,'bin'),{recursive:true})
+compile(path.join(project,'bin/agent.exe'),['/main:AgentEntry',path.join(agent,'Agent.cs')])
+const manifestAgent=JSON.parse(readFileSync(path.join(agent,'plugin.json')))
+const sources=['plugin.json','layout.html','style.css','main.js',...manifestAgent.extensions['local.rmt.workbench'].frontend.modules]
+for(const file of sources)copyFileSync(path.join(['templates.js','inspect.js'].includes(file)?studio:agent,file),path.join(project,file))
+zipFiles(project,path.join(dist,'plugin-agent-'+manifestAgent.version+'.zip'),[...sources,'bin/agent.exe'])
 execFileSync(process.execPath,['tools/build-plugin-kit.mjs','--trial',runner,
   createHash('sha256').update(readFileSync(runner)).digest('hex')],options)
