@@ -187,6 +187,15 @@ fn only_explicit_signed_workbenches_can_replace_the_shell_and_roll_back() {
         let signed = f.sign(release::PLUGIN, &build(&bad));
         assert!(release::parse_package(key, &signed).is_err(), "{field}");
     }
+    let mut unsupported = doc.clone();
+    unsupported["extensions"]["local.rmt.workbench"]["requires"]["capabilities"] =
+        json!(["sdk.unavailable.v1"]);
+    let signed = f.sign(release::PLUGIN, &build(&unsupported));
+    assert!(matches!(
+        preview(&State::default(), &signed, key),
+        Err(reason) if reason.contains("sdk.unavailable.v1")
+    ));
+
     f.install("100.0.1");
     f.load().ready(&f.home).unwrap();
     let bytes = f.sign(release::PLUGIN, &raw);

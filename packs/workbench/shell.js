@@ -106,7 +106,7 @@ window.rmtClose=window.rmtRequestClose=()=>plugins.close({
 
 collapse(window.innerWidth<800)
 async function boot(){
-  const info=await request('updates.handshake',{api:3,requires:['tools.catalog','sdk.workbench.v1','plugins.execution.v1','plugins.storage.clear.v1','tools.sourcePolicy','tools.callerPolicy.v1','tasks.v1','sdk.workspace.v3','sdk.lifecycle.v1']})
+  const info=await request('updates.handshake',{api:3,requires:['tools.catalog','sdk.workbench.v1','plugins.execution.v1','plugins.storage.clear.v1','tools.sourcePolicy','tools.callerPolicy.v1','tasks.v1','sdk.workspace.v3','sdk.lifecycle.v1','sdk.serviceRecovery.v1','sdk.commandTargets.v1']})
   if(info?.trial){
     // The host exposes only read-only startup operations on this page.
     // Do not mount workspaces, subscribe to events or start any service.
