@@ -258,6 +258,9 @@ export function initPlugins(tasks,notify,uuid,shell){
   window.rmtShowTasks=id=>sdk.has('tasks.open')?sdk.execute('tasks.open',id):notify('请先启用提供任务详情的插件。')
   runtime=sdk
   return {...sdk,lifecycle,retained,privateData:privateDataManagement(request),
+    listCommands:()=>[...(shell.commands.listCommands?.()??[]),...sdk.listCommands()],
+    invokeCommand:(target,...args)=>target?.scope==='document'
+      ?shell.commands.invokeCommand(target,...args):sdk.invokeCommand(target,...args),
     confirmMount:()=>request('updates.mounted',{workspaces:Object.fromEntries(mounted)}),
     async switchWorkbench(sha256){
       await sdk.ready()

@@ -176,7 +176,7 @@ export function isolate(ctx,{manifest,scripts,style,layout:markup,platform}){
   const actions=new Map()
   function describe(list,key){
     return list.map(({run,...meta},i)=>{
-      const id=JSON.stringify([key,i,meta.role,meta.id])
+      const id=JSON.stringify([key,i,meta.role,meta.id,meta.registration])
       actions.set(id,run)
       return {...meta,action:id}
     })

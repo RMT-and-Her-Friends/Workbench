@@ -1,5 +1,6 @@
 // Runtime for isolated UI plugins. The host supplies platform adapters and
 // verified module bytes. No plugin names or executor types belong here.
+import {commandDirectory} from './commands.js'
 import {dependentWorkspaces} from './lifecycle.js'
 import {declaration} from './service-contracts.js'
 
@@ -9,7 +10,8 @@ const sameActivation=(a,b)=>!!a&&!!b&&a.stamp===b.stamp&&a.activationId===b.acti
 const identity=({stamp,activationId})=>Object.freeze(activationId===undefined?{stamp}:{stamp,activationId})
 
 export function createWorkbench({load,platform,tasks,report,activationTimeout=8000}) {
-  const live=new Map(),commands=new Map(),services=new Map(),events=new Map()
+  const live=new Map(),services=new Map(),events=new Map()
+  const {entries:commands,register:add,resolve:command,listCommands,invokeCommand}=commandDirectory()
   let queue=Promise.resolve(),catalog=[],closed=false,requested=new Map()
   const starting=new Map()
   const waiting=new Map()
@@ -33,19 +35,16 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
     if(topic==='commands.changed')platform.commandsChanged?.()
     for(const fn of [...events.get(topic)??[]])fn(data)
   }
-  function command(id){
-    const item=commands.get(id)
-    return item?.available()?item:undefined
-  }
   function execute(id,...args){
     const item=command(id)
     if(!item)throw new Error('命令不可用 '+id)
     return item.run(...args)
   }
   function menu(slot){
-    return [...commands.values()].filter(c=>c.available()&&c.slot===slot).map(({id,label,role,icon})=>
-      ({id,label,role,icon,run:()=>execute(id)}))
+    return listCommands().filter(c=>c.slot===slot).map(({id,label,role,icon,target})=>
+      ({id,label,role,icon,target,registration:target.registration,run:()=>invokeCommand(target)}))
   }
+  const settingsTarget=name=>[...commands.values()].find(c=>c.available()&&c.owner===name&&c.settings)?.target
   async function start(plugin){
     const {name,stamp,activationId}=plugin
     const client=identity(plugin)
@@ -93,8 +92,8 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
       check()
       const meta=manifest.commands?.find(c=>c.id===id)
       if(!meta||commands.has(id)||typeof run!=='function')throw new Error('命令未声明或重复 '+id)
-      commands.set(id,{...meta,run,owner:name,available})
-      own(()=>{commands.delete(id);if(!suspended)emit('commands.changed',id)})
+      const release=add(id,run,available,{plugin:name,...client},{...meta,owner:name})
+      own(()=>{if(release()&&!suspended)emit('commands.changed',id)})
       emit('commands.changed',id)
     }
     function provide(id,version,api){
@@ -393,8 +392,8 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
     })
     await activatePlugins(pending,start)
   }
-  return {execute,menu,change,has:id=>!!command(id),
-    settings:name=>[...commands.values()].find(c=>c.available()&&c.owner===name&&c.settings)?.id,
+  return {execute,menu,change,listCommands,invokeCommand,settingsTarget,has:id=>!!command(id),
+    settings:name=>settingsTarget(name)?.operation,
     sync,
     ready:()=>queue,dispose:()=>{
       closed=true

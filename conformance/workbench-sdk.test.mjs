@@ -216,3 +216,29 @@ test('cross-source control does not transfer presentation or business interactio
   assert.throws(()=>dashboard.control({id:'a'},'stop'),/tasks.control/)
   assert.throws(()=>dashboard.acknowledge({id:'a',count:1}),/tasks.control/)
 })
+
+test('旧菜单和设置入口不能把原操作交给重新激活的同名命令',async()=>{
+  const {runtime,plugin}=harness()
+  const calls=[]
+  let generation=0
+  const tool=plugin('provider',ctx=>{
+    const current=++generation
+    ctx.commands.register('demo.open',()=>calls.push(current))
+  },{commands:[{id:'demo.open',slot:'toolbar',settings:true}]})
+  await runtime.sync([{...tool,activationId:'first'}])
+  const old=runtime.menu('toolbar')[0]
+  old.run()
+  await runtime.sync([{...tool,activationId:'second'}])
+  assert.throws(()=>old.run(),/命令已变化/)
+  const next=runtime.menu('toolbar')[0]
+  assert.notEqual(old.registration,next.registration)
+  assert.throws(()=>runtime.invokeCommand(old.target),/命令已变化/)
+  const [entry]=runtime.listCommands()
+  assert.equal(entry.target.activationId,'second')
+  assert.equal(entry.target.plugin,'provider')
+  assert.equal(entry.target.operation,'demo.open')
+  assert.deepEqual(runtime.settingsTarget('provider'),entry.target)
+  runtime.invokeCommand(structuredClone(entry.target))
+  assert.deepEqual(calls,[1,2])
+  runtime.dispose()
+})

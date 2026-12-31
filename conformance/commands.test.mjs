@@ -103,3 +103,17 @@ test('shell has no workspace key bindings and each plugin owns its own shortcuts
   assert.equal(dispatch(enter,editor),undefined)
   assert.equal(dispatch({key:'n',...ctrl},editor,editorKeys.resolve),undefined)
 })
+
+test('旧按钮和延迟释放不能操作后来注册的同名命令',()=>{
+  const commands=registry(),calls=[]
+  const button={closest:()=>null}
+  const release=commands.bind('show',button,()=>calls.push('旧'))
+  const click=button.onclick
+  release()
+  commands.register('show',()=>calls.push('新'))
+  click()
+  assert.deepEqual(calls,[])
+  release()
+  assert.ok(commands.execute('show'))
+  assert.deepEqual(calls,['新'])
+})

@@ -653,8 +653,9 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       }
       row.dataset.plugin=p.name
       row.dataset.keywords=(row.textContent+' '+(p.description||'')).toLowerCase()
-      const settings=p.enabled&&pluginsRuntime?.settings(p.name)
-      if(settings)row.append(action('settings','设置',()=>pluginsRuntime.execute(settings)))
+      const settings=p.enabled&&pluginsRuntime?.settingsTarget?.(p.name)
+      if(settings&&settings.stamp===p.stamp)
+        row.append(action('settings','设置',()=>run(()=>pluginsRuntime.invokeCommand(settings))))
       if(!p.enabled&&p.workspaceStorage&&pluginsRuntime?.retained)
         row.append(action('retained','留存资料',()=>run(()=>showRetained(p))))
       if(p.serviceRequirements?.length){
