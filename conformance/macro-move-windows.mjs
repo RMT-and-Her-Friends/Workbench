@@ -1,0 +1,82 @@
+// 真实工作区、服务与临时资料，只编辑不执行输入步骤。
+import assert from 'node:assert/strict'
+import {mkdtemp,rm} from 'node:fs/promises'
+import {createServer} from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
+import {launch} from './windows.mjs'
+
+assert.ok(process.env.RMT_ARCHITECTURE_DESKTOP&&process.env.RMT_TEST_DISTRIBUTION==='1')
+const home=await mkdtemp(path.join(os.tmpdir(),'rmt-move-'))
+let app,page
+async function open(){
+  const socket=createServer()
+  await new Promise(resolve=>socket.listen(0,'127.0.0.1',resolve))
+  const {port}=socket.address()
+  await new Promise(resolve=>socket.close(resolve))
+  app=await launch({home,port})
+  page=await app.main.workspace('rmt-macro')
+  await page.wait('document.querySelector("[data-role=home-macro-new]")?.disabled===false')
+}
+const call=(method,params={})=>page.eval(`import('./protocol.js').then(({request})=>request(${JSON.stringify(method)},${JSON.stringify(params)}))`)
+async function click(selector){
+  const el='document.querySelector('+JSON.stringify(selector)+')'
+  await page.wait(el+'&&!'+el+'.disabled&&!'+el+'.closest("[inert]")')
+  await page.eval(el+'.click();true')
+}
+try{
+  await open()
+  const {revision,library}=await call('macro.open')
+  const tool=(await call('tools.catalog')).tools.find(t=>t.plugin==='rmt-input'&&t.rawName==='press_key')
+  assert.ok(tool)
+  const binding=(await call('macro.catalog')).find(t=>t.definition===tool.definition)
+  assert.ok(binding?.macro?.inheritable.includes('count'))
+  const {plugin,server,rawName}=tool,definition=binding.macroDefinition
+  const key=JSON.stringify([plugin,server,rawName,definition])
+  const items=[
+    {kind:'folder',id:'from',name:'原目录',maxInstances:2,actionDefaults:{[key]:{count:1}}},
+    {kind:'folder',id:'to',name:'目标目录',maxInstances:3,actionDefaults:{[key]:{count:2}}},
+    {kind:'macro',id:'leaf',name:'待移动',parent:'from',steps:[
+      {id:'key',kind:'tool',plugin,server,rawName,definition,inheritFields:['count'],args:{key:'F15',mode:'foreground',count:1}}]},
+    {kind:'macro',id:'caller',name:'入口宏',actionDefaults:{[key]:{count:3}},steps:[{id:'invoke',kind:'call',macroId:'leaf',args:{},mode:'sync'}]}
+  ]
+  library.items.push(...items)
+  await call('macro.put',{library,revision,created:items.map(m=>m.id),referenceVersion:2,operationId:crypto.randomUUID()})
+  await app.close()
+  app=null
+  await open()
+  const read=async()=>(await call('macro.open')).library.items.find(i=>i.id==='leaf')
+  await click('[data-macro-id=leaf]+[data-role=macro-menu]')
+  await click('[data-role=macro-move]')
+  await page.eval('[...document.querySelectorAll("#macro-pop button")].find(b=>b.textContent.includes("目标目录")).click();true')
+  await page.wait('document.querySelector("[data-role=macro-move-confirm]")')
+  const preview=await page.eval('document.querySelector("#macro-pop").textContent')
+  for(const text of ['入口宏','并发上限 2 → 3','count','1 → 2'])assert.ok(preview.includes(text),preview)
+  assert.equal((await read()).parent,'from')
+  await click('[data-role=macro-move-confirm]')
+  await page.wait('!document.querySelector("#macro-pop[open]")')
+  const moved=await read()
+  assert.equal(moved.parent,'to')
+  assert.equal(moved.steps[0].args.count,2)
+  assert.deepEqual(moved.steps[0].inheritFields,['count'])
+  console.log('通过：重启后移动宏，预览调用方、并发和继承值，确认前后分别读取服务数据')
+  await click('[data-macro-id=caller]')
+  await click('[data-node-id=invoke] [data-role=macro-expand]')
+  await click('[data-role=call-expand-follow]')
+  await page.wait('document.querySelector("#macro-pop")?.textContent.includes("2 → 3")')
+  await click('[data-role=call-follow-confirm]')
+  await click('[data-role=macro-save]')
+  await page.wait('document.querySelector("[data-role=macro-save]").textContent.includes("已保存")')
+  const caller=(await call('macro.open')).library.items.find(i=>i.id==='caller')
+  assert.equal(caller.steps[0].args.count,3)
+  assert.deepEqual(caller.steps[0].inheritFields,['count'])
+  assert.equal((await read()).steps[0].args.count,2)
+  console.log('通过：展开并跟随调用方设置，原子宏参数不变')
+}catch(error){
+  console.error(await page?.eval('document.querySelector("#macro-pop")?.textContent?.slice(0,500)').catch(()=>null))
+  throw error
+}finally{
+  await app?.close()
+  assert.equal(path.dirname(home),path.resolve(os.tmpdir()))
+  await rm(home,{recursive:true,force:true,maxRetries:8,retryDelay:200})
+}

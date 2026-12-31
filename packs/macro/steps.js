@@ -1,4 +1,4 @@
-import {stepDefaults} from './action-defaults.js'
+import {previewDefaults,stepDefaults} from './action-defaults.js'
 import {h,icon} from '../../sdk/core.js'
 import {captureForm,offlineForm,bindingIssue,offerDefinition,savedDefinition,toolIdentity as identity} from './tool-definition.js'
 import {windowLabel} from './window.js'
@@ -803,17 +803,44 @@ export function editor({uuid,change,render,current,pickers,openMacro,lookupMacro
           const row=h('label','mc-output',label,save,variable||call||task?null:h('small','',spec.plugin+' / '+spec.rawName))
           if(n.kind==='call'){
             const jump=button('call-open','打开原宏',()=>openMacro(n.macroId),'macro')
-            const expand=button('call-expand','展开为步骤',()=>{
+            function insertCopy(source,options){
               let first
-              try{first=expansions.expand(list,n,lookupMacro(n.macroId),uuid)}
+              try{first=expansions.expand(list,n,source,uuid,options)}
               catch(error){return notify(error.message)}
               opened.delete(n.id)
               change()
               reveal(first)
+            }
+            const expand=button('call-expand','展开为步骤',()=>insertCopy(lookupMacro(n.macroId)),'layers')
+            expand.title='固定原步骤已保存的有效值，解除这次调用与原宏的关联。'
+            const follow=button('call-expand-follow','展开并跟随本宏设置',()=>{
+              const {library,item}=current()
+              const preview=()=>{
+                const source=lookupMacro(n.macroId)
+                if(!source)throw Error('找不到原宏。')
+                const copy={...item,steps:source.steps}
+                const draft={...library,items:library.items.map(m=>m===item?copy:m)}
+                const changes=previewDefaults(draft,macroTools().filter(t=>!t.blocked),walkSteps,validateArgs,new Set([item.id]))
+                return {source:{...source,steps:copy.steps},changes}
+              }
+              try{
+                const before=preview()
+                const d=dialog('展开并跟随本宏设置',h('p','','保留继承选择。无法核验的提供方保留原值，运行前仍须核对。'),
+                  ...before.changes.map(line=>h('p','',line)),button('call-follow-confirm','确认展开',()=>{
+                    try{
+                      const next=preview()
+                      if(JSON.stringify(next)!==JSON.stringify(before))throw Error('原宏或设置已变化，请重新预览。')
+                      d.close()
+                      insertCopy(next.source,{follow:true})
+                    }catch(error){notify(error.message)}
+                  }))
+              }catch(error){notify(error.message)}
             },'layers')
-            expand.title='复制当前内容并解除这次调用与原宏的关联，嵌套调用可继续展开。'
             const updateTarget=()=>{
               jump.hidden=expand.hidden=!targets.has(n.macroId)
+              let linked=false
+              if(current&&!jump.hidden)walkSteps(lookupMacro(n.macroId)?.steps??[],step=>{if(step.inheritFields?.length)linked=true})
+              follow.hidden=!linked
               jump.title=targets.get(n.macroId)||''
             }
             data.addEventListener('input',updateTarget)
@@ -821,7 +848,7 @@ export function editor({uuid,change,render,current,pickers,openMacro,lookupMacro
             updateTarget()
             const preview=button('call-preview','预览目标',()=>previewCall(targets,lookupMacro,data.querySelector('[data-role=call-target]')),'layers')
             preview.disabled=!targets.size
-            data.append(h('div','mc-call-links',preview,jump,expand))
+            data.append(h('div','mc-call-links',preview,jump,expand,follow))
           }
           const removed=n.probe&&spec.flow?.probe!==true
           if(removed||((n.kind==='tool'||n.kind==='flow')&&offerDefinition(n,spec)))body.append(reviewDefinition(n,spec,()=>{change();render()}))

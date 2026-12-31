@@ -21,7 +21,8 @@ import {variableTools} from './variable-tools.js'
 import {migrationDialog} from './tool-policies.js'
 import {prepareRename} from './variable-rename.js'
 import {repairPanel} from './repair.js'
-import {controlOptions} from './fields.js'
+import {controlOptions,validateArgs} from './fields.js'
+import {previewMove} from './action-defaults.js'
 import {editTriggers,triggerSettings} from './triggers.js'
 import {calendarName} from './calendar.js'
 import {hotkeyName} from './hotkeys.js'
@@ -471,6 +472,40 @@ export function checkTools(plugin){
   })
   content.append(h('div','ma-buttons',button('','关闭',()=>d.close()),changes.length?apply:null))
 }
+function moveItem(item,target,choices,dest){
+  const source=library,version=state.version
+  function plan(){
+    if(library!==source||state.version!==version)throw Error('宏库已变化，请重新选择移动目标。')
+    const {draft,changes}=previewMove(source,item,target,contributions().filter(s=>!s.blocked),validateArgs)
+    const rewritten=draft.items.filter((m,i)=>m.steps!==source.items[i].steps)
+    const lost=history.restoreImpact(source.items,rewritten)
+    if(lost.length)changes.push('以下宏的部分编辑撤销记录将失效：'+lost.map(m=>m.name).join('、'))
+    return {draft,changes,rewritten,stamp:JSON.stringify([changes,rewritten])}
+  }
+  const before=plan()
+  const apply=()=>exclusively(async()=>{
+    const next=plan()
+    if(next.stamp!==before.stamp)throw Error('继承值或调用关系已变化，请重新预览。')
+    if(next.rewritten.some(m=>running(parent(m.id))||runs.hasUnbound(parent(m.id))))
+      throw Error('请先结束需要改写参数的宏。')
+    await stage('macro.put',{library:next.draft,checkpoint:'bulk'},()=>{
+      history.applyRestore(source.items,next.rewritten)
+      for(const m of next.rewritten){
+        const owner=parent(m.id)
+        owner.steps=m.steps
+        runs.forget(owner)
+      }
+      item.parent=target
+      globalFind.invalidate()
+      dest.close()
+      select(active)
+    })
+  }).catch(error=>notify(error.detail||error.message))
+  if(!before.changes.length)return apply()
+  choices.replaceChildren(h('strong','','移动至 '+(target?path(parent(target)).join(' / '):'宏库根目录')),
+    ...before.changes.map(line=>h('p','',line)),
+    button('macro-move-confirm','确认移动并保存',apply))
+}
 function removeItem(item){
   return exclusively(async()=>{
     if(running(item)||!library.items.includes(item)||siblings(item.id).length)throw new Error('宏库状态已变化，请重新选择。')
@@ -799,7 +834,8 @@ function options(item){
       while(p&&p!==item)p=parent(p.parent)
       if(p)continue
       choices.append(button('',f?path(f).join(' / '):'宏库根目录',()=>{
-        dest.close();item.parent=f?.id??null;changed(item);select(active)
+        try{moveItem(item,f?.id??null,choices,dest)}
+        catch(error){notify(error.message)}
       },'folder'))
     }
     if(!choices.children.length)choices.append(h('p','','没有其他可用文件夹。'))

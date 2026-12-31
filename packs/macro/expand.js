@@ -44,7 +44,7 @@ export function copySteps(steps,uuid){
   return body
 }
 
-export function expandCall(call,source,uuid){
+export function expandCall(call,source,uuid,{follow=false}={}){
   if(!source||source.kind!=='macro'||call.kind!=='call'||call.macroId!==source.id)
     throw new Error('找不到原宏，请重新选择。')
   if(!source.steps.length)throw new Error('原宏还没有步骤。')
@@ -53,6 +53,13 @@ export function expandCall(call,source,uuid){
   if(call.linkedPresetId!==undefined&&!source.action?.presets?.some(p=>p.id&&p.id===call.linkedPresetId))
     throw new Error('关联预设已失效，请重新选择或解除关联。')
   const body=copySteps(source.steps,uuid)
+  if(!follow){
+    function freeze(node){
+      if(node.kind==='tool')delete node.inheritFields
+      for(const list of Object.values(branches(node)))list.forEach(freeze)
+    }
+    body.forEach(freeze)
+  }
   if(flatten(call,source,body))return body
 
   // The editable body owns its definition. Only nested calls keep references.
@@ -68,10 +75,10 @@ export function expandCall(call,source,uuid){
 export function expansionHistory(){
   let entries=new WeakMap()
   function clear(){entries=new WeakMap()}
-  function expand(list,node,source,uuid){
+  function expand(list,node,source,uuid,options){
     const index=list.indexOf(node)
     if(index<0)throw new Error('调用步骤已更改，请重新选择。')
-    const added=expandCall(node,source,uuid)
+    const added=expandCall(node,source,uuid,options)
     const snapshot=JSON.stringify(added)
     list.splice(index,1,...added)
     entries.set(added[0],{node,added,snapshot})

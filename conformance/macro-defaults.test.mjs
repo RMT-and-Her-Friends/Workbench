@@ -54,3 +54,27 @@ test('提供方切换拒绝未知设备字段和预览后变更的参数，确�
   assert.equal(node.actionForm.plugin,'other')
   assert.equal(node.args.backend,'B')
 })
+
+import * as defaults from '../packs/macro/action-defaults.js'
+test('移动子树只更新相关继承项，预览包括并发、间接调用方，缺少提供方不改值',()=>{
+  const step={kind:'tool',plugin:'p',server:'s',rawName:'key',definition:'v1',args:{delay:500},inheritFields:['delay']}
+  const old={kind:'folder',id:'old',name:'旧',maxInstances:2}
+  const dest={kind:'folder',id:'dest',name:'新',maxInstances:4,...scope({delay:0})}
+  const group={kind:'folder',id:'g',name:'组',parent:'old'}
+  const leaf={kind:'macro',id:'a',name:'子宏',parent:'g',steps:[step]}
+  const mid={kind:'macro',id:'m',name:'中间',steps:[{kind:'call',macroId:'a'}]}
+  const root={kind:'macro',id:'r',name:'入口',steps:[{kind:'call',macroId:'m'}]}
+  const other={...leaf,id:'else',name:'无关',parent:'dest'}
+  const library={items:[old,dest,group,leaf,mid,root,other]}
+  const plan=defaults.previewMove(library,group,'dest',[spec],()=>null)
+  assert.equal(plan.draft.items[3].steps[0].args.delay,0)
+  assert.equal(plan.draft.items[6],other)
+  assert.equal(step.args.delay,500)
+  assert.equal(group.parent,'old')
+  assert.match(plan.changes.join(' '),/并发.*2.*4/)
+  assert.match(plan.changes.join(' '),/入口/)
+  assert.throws(()=>defaults.previewMove(library,old,'g',[spec],()=>null))
+  const missing=defaults.previewMove(library,group,'dest',[],()=>null)
+  assert.equal(missing.draft.items[3].steps[0].args.delay,500)
+  assert.match(missing.changes.join(' '),/未核验/)
+})

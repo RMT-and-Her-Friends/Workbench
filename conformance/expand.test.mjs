@@ -134,3 +134,13 @@ test('展开关联预设保留原值，同名重建不能代替失效预设',()=
   assert.equal(node.action.presets[0].args.算式,'3+4')
   assert.equal(node.linkedPresetId,'old')
 })
+
+test('默认展开固定原有效值，显式跟随后才保留继承，字面量不变',()=>{
+  const one={...tool('one',{mode:'旧值',data:{inheritFields:['x']}}),inheritFields:['mode']}
+  const src=source([{kind:'group',id:'g',body:[one]}])
+  const [group]=expandCall(call,src,uuid)
+  assert.equal(group.body[0].inheritFields,undefined)
+  assert.deepEqual(group.body[0].args,one.args)
+  assert.deepEqual(expandCall(call,src,uuid,{follow:true})[0].body[0].inheritFields,['mode'])
+  assert.deepEqual(one.inheritFields,['mode'])
+})

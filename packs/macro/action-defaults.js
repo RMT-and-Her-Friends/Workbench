@@ -1,5 +1,6 @@
 import {captureForm,savedDefinition} from './tool-definition.js'
 import {h} from '../../sdk/core.js'
+import {walkSteps} from './step-links.js'
 
 export const bindingKey=spec=>JSON.stringify([spec.plugin,spec.server,spec.rawName,savedDefinition(spec)])
 export function inheritable(spec){
@@ -160,11 +161,11 @@ export function defaultEditor(library,tools,path,changed){
 
 // Only touch linked fields on executable tool nodes. A tool-shaped literal
 // in args is data. Keep the original tree intact until the write receipt.
-export function previewDefaults(draft,tools,walk,validate){
+export function previewDefaults(draft,tools,walk,validate,scope){
   const changes=[]
   const specs=new Map(tools.map(t=>[bindingKey(t),t]))
   for(const item of draft.items){
-    if(item.kind!=='macro')continue
+    if(item.kind!=='macro'||scope&&!scope.has(item.id))continue
     const steps=structuredClone(item.steps)
     const count=changes.length
     walk(steps,(node,order)=>{
@@ -189,4 +190,47 @@ export function previewDefaults(draft,tools,walk,validate){
     if(changes.length!==count)item.steps=steps
   }
   return changes
+}
+
+// 仅对移动子树重算继承，调用方列入预览但不改写。保留原对象供写入回执核对。
+export function previewMove(library,item,parent,tools,validate){
+  const byId=new Map(library.items.map(m=>[m.id,m]))
+  if(byId.get(item.id)!==item||parent!=null&&byId.get(parent)?.kind!=='folder')throw Error('移动目标已变化。')
+  const moved=new Set([item.id]),children=new Map(),callers=new Map()
+  function append(map,key,value){
+    if(!map.has(key))map.set(key,new Set())
+    map.get(key).add(value)
+  }
+  for(const m of library.items){
+    append(children,m.parent,m.id)
+    if(m.kind==='macro')walkSteps(m.steps,n=>{if(n.kind==='call')append(callers,n.macroId,m.id)})
+  }
+  for(const id of moved)for(const child of children.get(id)??[])moved.add(child)
+  if(moved.has(parent))throw Error('不能移入自身或下级文件夹。')
+  const draft={...library,items:library.items.map(m=>moved.has(m.id)?{...m}:m)}
+  const next=new Map(draft.items.map(m=>[m.id,m]))
+  next.get(item.id).parent=parent
+  const limit=(map,id)=>{
+    for(let m=map.get(id);m;m=map.get(m.parent))if(m.maxInstances!=null)return m.maxInstances
+    return library.settings?.maxInstances??1
+  }
+  const changes=[],affected=new Set(),known=new Set(tools.map(bindingKey))
+  for(const id of moved){
+    const m=byId.get(id)
+    if(m.kind!=='macro')continue
+    const before=limit(byId,id),after=limit(next,id)
+    if(before!==after)changes.push(m.name+' · 并发上限 '+before+' → '+after)
+    walkSteps(m.steps,(node,order)=>{
+      if(node.kind==='tool'&&node.inheritFields?.length&&!known.has(bindingKey(node)))
+        changes.push(m.name+' · '+order+' · 提供方不可用，继承值未核验，保留原参数。')
+    })
+    affected.add(id)
+  }
+  for(const line of previewDefaults(draft,tools,walkSteps,validate,moved))changes.push(line)
+  for(const id of affected)for(const caller of callers.get(id)??[]){
+    if(affected.has(caller))continue
+    affected.add(caller)
+    changes.push('调用方 · '+byId.get(caller).name)
+  }
+  return {draft,changes}
 }
