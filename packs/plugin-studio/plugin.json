@@ -1,9 +1,9 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "plugin-studio",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "displayName": "插件开发助手",
-  "description": "编写界面插件，检查代码、预览并导出 ZIP。",
+  "description": "编写界面插件，模拟预览、独立试运行并导出 ZIP。",
   "extensions": {
     "local.rmt.workbench": {
       "requires": {
@@ -34,7 +34,8 @@
         },
         "servicePermissions": {
           "studiozip": [
-            "studiozip.files"
+            "studiozip.files",
+            "studiozip.trial"
           ]
         },
         "modules": [
@@ -60,6 +61,8 @@
               "write": true,
               "timeout": 300000
             },
+            "trial": {"requires":["studiozip.trial"], "write": true, "timeout": 60000},
+            "stop": {"requires":["studiozip.trial"], "write": true, "timeout": 20000},
             "unpack": {},
             "check": {}
           }

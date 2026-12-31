@@ -158,7 +158,6 @@ export async function activate(ctx){
     return queue
   }
   function modified(){
-    previewError=''
     revision++
     status('正在保存…',true)
     if(frame && runSource!==revision){$('refresh').classList.add('warn');$('refresh').title='代码已更改，重新运行'}
@@ -246,7 +245,6 @@ export async function activate(ctx){
   }
   function run(){
     panels.classList.remove('focus')
-    previewError=''
     const {errors}=diagnose()
     if(errors.length){resetPreview();tab(true);return}
     stop();tab(false);$('logs').replaceChildren()
@@ -404,10 +402,36 @@ export async function activate(ctx){
     return api
   }
   async function exchange(fn){
-    if(busy){tip('请先完成上一次导入或导出。');return}
-    busy=true;$('export').disabled=$('import').disabled=true
+    if(busy){tip('请先完成上一次操作。');return}
+    const controls=['export','import','trial','endTrial'].map($)
+    busy=true;controls.forEach(el=>{el.disabled=true})
     try{await fn(await service())}
-    finally{busy=false;$('export').disabled=$('import').disabled=false}
+    finally{busy=false;controls.forEach(el=>{el.disabled=false})}
+  }
+  async function trial(){
+    if(diagnose().errors.length){diagnose(true);return}
+    const data={...files}
+    await exchange(async api=>{
+      if(!api.supports('trial'))throw Error('请安装带独立工作台的开发助手。仍可模拟预览、检查和导出。')
+      tab(false)
+      log('info','真实试运行 · 正在加载独立工作台，仅允许工作区、临时存储和任务摘要。')
+      const result=await api.call('trial',{files:data})
+      $('trial').textContent='重载试运行'
+      $('endTrial').hidden=false
+      const ok=result.stage==='已激活'
+      const text=ok?'已加载并激活 · 挂载 '+result.mounts+' · 任务订阅 '+result.plugins[0].subscriptions:
+        result.stage+' · 请检查 main.js 的 activate(ctx) 与依赖，修正后重载。'
+      log(ok?'ready':'error','真实试运行 · '+text+' · '+result.session)
+      tip(text)
+    })
+  }
+  async function endTrial(){
+    await exchange(async api=>{
+      await api.call('stop',{})
+      $('trial').textContent='真实试运行'
+      $('endTrial').hidden=true
+      log('info','已结束试运行，临时安装与资料已清除。')
+    })
   }
   async function loadPackage(){
     const file=$('picker').files[0];$('picker').value=''
@@ -477,6 +501,7 @@ export async function activate(ctx){
     try{await flush();await selectProject(project)}finally{details()}
   })
   click('run',run);click('refresh',run);click('stop',resetPreview)
+  click('trial',trial);click('endTrial',endTrial)
   click('find',find);click('next',next);click('hideSearch',hideSearch)
   $('term').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();next()}}
   click('validate',()=>diagnose(true));click('copy',()=>copy(files[current]))
@@ -490,7 +515,7 @@ export async function activate(ctx){
   }
   code.onscroll=sync;code.onkeyup=code.onclick=code.onselect=cursor
   listen(document,'keydown',guard(async e=>{
-    if(e.isComposing||modal.open||$('aiPanel').open)return
+    if(e.isComposing||modal.open)return
     const ctrl=e.ctrlKey||e.metaKey
     const key=e.key.toLowerCase()
     if(ctrl&&key==='s'){e.preventDefault();await save()}

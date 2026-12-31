@@ -53,6 +53,7 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
     const controller=new AbortController(),{signal}=controller
     const close=[],availability=new Set()
     let suspended=false,manifest,dependencies,timer
+    const subscriptions=new Set()
     const available=()=>!signal.aborted&&!suspended
     const check=()=>{if(!available())throw new Error(name+' 已停用')}
     function suspend(value){
@@ -270,7 +271,10 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
           subscribe:fn=>{
             check()
             const listener=guarded(fn)
-            return own(channel.subscribe(data=>{if(available())listener(read(data))}))
+            const release=channel.subscribe(data=>{if(available())listener(read(data))})
+            const unsubscribe=()=>{if(subscriptions.delete(unsubscribe))release()}
+            subscriptions.add(unsubscribe)
+            return own(unsubscribe)
           },
           control:(record,action)=>{
             require('tasks.control')
@@ -309,7 +313,7 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
       await platform.isolate(ctx,module)
       check()
       waiting.delete(name)
-      live.set(name,{...client,dispose,suspend,preserve,requires:manifest.requiresServices,contracts:manifest.serviceContracts,required})
+      live.set(name,{...client,dispose,suspend,preserve,subscriptions,requires:manifest.requiresServices,contracts:manifest.serviceContracts,required})
     }
     starting.set(name,{...client,dispose})
     try{
@@ -393,6 +397,10 @@ export function createWorkbench({load,platform,tasks,report,activationTimeout=80
     await activatePlugins(pending,start)
   }
   return {execute,menu,change,listCommands,invokeCommand,settingsTarget,has:id=>!!command(id),
+    activationStatus(name){
+      const item=live.get(name)
+      return {active:!!item,subscriptions:item?.subscriptions.size??0}
+    },
     settings:name=>settingsTarget(name)?.operation,
     sync,
     ready:()=>queue,dispose:()=>{

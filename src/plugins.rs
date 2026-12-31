@@ -144,6 +144,14 @@ pub struct Change {
 }
 
 impl Change {
+    #[cfg(plugin_trial)]
+    pub(crate) fn trial(plugin: Plugin) -> Self {
+        Self {
+            enabled: true,
+            ..Self::disable(plugin.name, plugin.stamp)
+        }
+    }
+
     pub(crate) fn disable(name: String, stamp: String) -> Self {
         Self {
             name,

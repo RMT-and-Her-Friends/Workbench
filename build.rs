@@ -17,6 +17,7 @@ fn main() {
 fn compile_distribution(out: &Path, os: &str) {
     println!("cargo:rerun-if-env-changed=RMT_DISTRIBUTION_MANIFEST");
     println!("cargo:rustc-check-cfg=cfg(minimal_host)");
+    println!("cargo:rustc-check-cfg=cfg(plugin_trial)");
     let manifest = match env::var_os("RMT_DISTRIBUTION_MANIFEST") {
         None => json!({"workbench":{"version":"0.0.0","files":{}},"plugins":{}}),
         Some(path) => {
@@ -26,6 +27,12 @@ fn compile_distribution(out: &Path, os: &str) {
             assert_eq!(doc["schema"], 1);
             assert_eq!(doc["os"], os);
             assert_eq!(doc["host"], env!("CARGO_PKG_VERSION"));
+            if doc["pluginTrial"] == true {
+                assert_eq!(os, "windows");
+                assert_eq!(doc["workbench"]["name"], "trial-shell");
+                assert!(doc["plugins"].as_object().unwrap().is_empty());
+                println!("cargo:rustc-cfg=plugin_trial");
+            }
             if doc.get("workbench") == Some(&Value::Null) {
                 assert!(doc["plugins"].as_object().unwrap().is_empty());
                 println!("cargo:rustc-cfg=minimal_host");

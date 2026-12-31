@@ -13,6 +13,8 @@ mod mcp;
 #[cfg(windows)]
 mod overlay;
 mod permissions;
+#[cfg(plugin_trial)]
+mod plugin_trial;
 mod plugins;
 mod prompt;
 mod review;
@@ -86,6 +88,10 @@ fn check_test_desktop() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(plugin_trial)]
+    if cfg!(plugin_trial) {
+        return plugin_trial::run();
+    }
     #[cfg(all(windows, feature = "distribution-test"))]
     check_test_desktop()?;
     if std::env::args_os()

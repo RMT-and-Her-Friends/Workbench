@@ -9,7 +9,9 @@
     <button id="save" title="保存当前项目 Ctrl+S" data-icon="save">保存</button>
     <button id="manual" data-icon="book">SDK 手册</button>
     <i class="line"></i>
-    <button id="run" data-icon="play" class="run" title="运行隔离预览 Ctrl+Enter">运行预览</button>
+    <button id="run" data-icon="play" class="run" title="使用模拟任务预览 Ctrl+Enter">模拟预览</button>
+    <button id="trial" data-icon="monitor" title="在独立工作台中加载当前草稿">真实试运行</button>
+    <button id="endTrial" hidden>结束试运行</button>
     <button id="export" data-icon="package" class="primary">导出 ZIP</button>
   </header>
   <div class="panels">
@@ -46,7 +48,7 @@
     </main>
     <section class="inspect">
       <div class="bar">
-        <b data-icon="monitor">预览</b>
+        <b data-icon="monitor">模拟预览</b>
         <span class="tag">模拟 SDK</span>
         <div class="spacer"></div>
         <button id="refresh" data-icon="refresh" class="icon" title="重新运行" aria-label="重新运行"></button>

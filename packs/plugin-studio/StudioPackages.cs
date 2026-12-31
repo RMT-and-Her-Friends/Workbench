@@ -10,7 +10,7 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Dict = System.Collections.Generic.Dictionary<string,object>;
 
-class StudioPackages {
+partial class StudioPackages {
     const int Budget=262144;
     static readonly UTF8Encoding Utf=new UTF8Encoding(false,true);
     static readonly JavaScriptSerializer Json=new JavaScriptSerializer { MaxJsonLength=1500000, RecursionLimit=48 };
@@ -64,9 +64,8 @@ class StudioPackages {
         Validate(files);
         return files;
     }
-    static object Save(Dict files) {
-        string name=Validate(files);
-        byte[] bytes;
+    static byte[] Archive(Dict files) {
+        Validate(files);
         using(var buf=new MemoryStream()) {
             using(var zip=new ZipArchive(buf,ZipArchiveMode.Create,true)) {
                 foreach(var p in files) {
@@ -77,8 +76,12 @@ class StudioPackages {
                     }
                 }
             }
-            bytes=buf.ToArray();
+            return buf.ToArray();
         }
+    }
+    static object Save(Dict files) {
+        string name=Validate(files);
+        byte[] bytes=Archive(files);
         // The host launches providers with a minimal environment. Shell components
         // expand SystemDrive when looking up caches. Keep their cwd away from
         // the installed package, whose exact contents are checked on startup.
@@ -110,6 +113,14 @@ class StudioPackages {
     }
     static void Reply(object value){Console.WriteLine(Json.Serialize(value));Console.Out.Flush();}
     [STAThread] static void Main(string[] args) {
+#if TRIAL
+        if(args.Length>1 && args[0]=="--trial"){TrialConsole(args);return;}
+        try { Serve(args); } finally { StopTrial(); }
+#else
+        Serve(args);
+#endif
+    }
+    static void Serve(string[] args) {
         if(args.Length!=1 || args[0]!="--serve")return;
         Console.InputEncoding=new UTF8Encoding(false);Console.OutputEncoding=new UTF8Encoding(false);
         string line=Console.ReadLine();
@@ -127,6 +138,10 @@ class StudioPackages {
                 string method=Value(msg,"method") as string;
                 object value;
                 switch(method) {
+#if TRIAL
+                    case "studiozip.trial": value=StartTrial(new[]{Archive(Value(p,"files") as Dict)});break;
+                    case "studiozip.stop": StopTrial();value=true;break;
+#endif
                     case "studiozip.pack": value=Save(Value(p,"files") as Dict); break;
                     case "studiozip.unpack": value=Import(Value(p,"data") as string); break;
                     case "studiozip.check": value=new {available=true}; break;
