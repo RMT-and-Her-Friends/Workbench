@@ -7,7 +7,7 @@ export const optionalOperations=Object.freeze(Object.fromEntries(Object.entries(
   windowPicker:['windows'],controlPicker:['windows','controls'],locate:['locate'],
   filePicker:['file'],imagePicker:['image'],debug:['debug'],repair:['repair'],pause:['pause'],
   importPackage:['importPackage'],legacy:['importPackage','decodeLegacy'],
-  importImages:['importPackage','prepareImages'],exportPackage:['exportPackage'],exportAction:['exportAction'],
+  imageVersion:['prepareImageVersion','imageInventory'],importImages:['importPackage','prepareImages'],exportPackage:['exportPackage'],exportAction:['exportAction'],
   calendar:['calendar'],editTrust:['permission'],refreshTrust:['refreshPermissions']
 }).map(([name,ops])=>[name,Object.freeze(ops)])))
 

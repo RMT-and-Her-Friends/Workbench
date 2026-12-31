@@ -42,7 +42,7 @@ export function inspectPackage(items,tools,inventory){
     if(path==null||path==='')return
     if(typeof path!=='string'){dynamic++;return}
     if(!images.has(path))images.set(path,[])
-    images.get(path).push({obj,key})
+    images.get(path).push({obj,key,owner,location})
   }
   function need(tool,role){
     const name=identity(tool)
@@ -97,6 +97,21 @@ export function inspectPackage(items,tools,inventory){
     })
   }
   return {images,dependencies:[...dependencies.values()],dynamic,triggers,steps}
+}
+
+export function imageReplacement(library,tools,source,selected,path,linked=false){
+  const draft=structuredClone(library)
+  const refs=inspectPackage(draft.items,tools).images.get(source)
+  if(!refs||!selected.size||!path)throw Error('请选择要更新的图片引用。')
+  const owners=new Set()
+  const indexes=linked?refs.keys():selected
+  for(const index of indexes){
+    const ref=refs[index]
+    if(!ref)throw Error('图片引用已变化，请重新核对。')
+    ref.obj[ref.key]=path
+    owners.add(ref.owner)
+  }
+  return {draft,owners}
 }
 
 export function packImages(data,tools,selected){

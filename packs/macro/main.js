@@ -29,6 +29,8 @@ import {hotkeyName} from './hotkeys.js'
 import {runArgs,actionIssue,definitionIssue} from './action.js'
 import {actionLibrary} from './action-library.js'
 import {stepHistory} from './history.js'
+import {imageReplacement} from './package-resources.js'
+import {imageVersions} from './image-versions.js'
 import {definitionMigration,undoMigration} from './definition-migration.js'
 import {pluginImpact} from './plugin-impact.js'
 import {restoredItems,showVersions} from './versions.js'
@@ -461,6 +463,37 @@ export function checkTools(plugin){
     const part=h('details','mp-section',h('summary','',label+' · '+rows.length),list)
     part.open=open
     content.append(part)
+  }
+  if(features.imageVersion&&!plugin){
+    const panel=imageVersions({library,tools,labels,button,
+      inventory:()=>request('macro.imageInventory',{revision:state.revision}),
+      prepare:async (png,shared)=>{
+        if(stale()||!state.saved)throw Error('请先保存宏库，再重新核对图片。')
+        const revision=state.revision
+        const prepared=await request('macro.prepareImageVersion',{revision,png,shared})
+        return {...prepared,revision}
+      },
+      apply:(source,selected,version,linked)=>exclusively(async()=>{
+        if(stale()||state.revision!==version.revision)throw Error(obsolete)
+        if(runs.busy)throw Error('请等宏和异步任务停止后再更新图片。')
+        const {draft,owners}=imageReplacement(library,tools,source,selected,version.path,linked)
+        const changed=draft.items.filter(m=>owners.has(m.id))
+        await stage('macro.put',{library:draft,checkpoint:'bulk',imageTicket:version.ticket},()=>{
+          history.applyRestore(library.items,changed)
+          for(const m of changed){
+            const owner=parent(m.id)
+            owner.steps=m.steps
+            if(m.triggers)owner.triggers=m.triggers
+            runs.forget(owner)
+          }
+          globalFind.invalidate()
+          d.close()
+          render()
+          notify('已更新 '+selected.size+' 处图片引用。')
+        })
+      }).catch(error=>notify(error.detail||error.message))
+    })
+    if(panel)content.append(panel)
   }
   section(issues,'需手动检查，保留原样',true)
   if(evidenceAware&&plan.failures.length){

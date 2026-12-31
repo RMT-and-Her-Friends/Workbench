@@ -11,6 +11,7 @@ pub(crate) mod library;
 mod log;
 mod outcome;
 mod package;
+pub(crate) use package::Packages;
 mod references;
 mod shared_links;
 mod start;
@@ -664,6 +665,9 @@ impl Manager {
         root: &Path,
         params: &Value,
     ) -> Result<Value, String> {
+        if params.get("imageTicket").is_some() {
+            return self.save_image_version(write, root, params);
+        }
         let mut save = || {
             let (result, _) = self.book.save(write, root, params)?;
             Ok(result)

@@ -1864,6 +1864,7 @@
                       "operationId": {"type":"string"},
                       "checkpoint": {"type":"string"},
                       "created": {"type":"array","items":{"type":"string"}},
+                      "imageTicket": {"type":"string"},
                       "renameShared": {
                         "type": "object",
                         "properties": {"from":{"type":"string"},"to":{"type":"string"},"expectedVersion":{"anyOf":[{"type":"null"},{"type":"integer"}]}},
@@ -2227,6 +2228,17 @@
                 "required": ["revision","bundle","images"]
               },
               "result": {"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}
+            },
+            "imageInventory": {
+              "optional": true,
+              "params": {"type":"object","properties":{"revision":{"type":"string"}},"required":["revision"]},
+              "result": {"type":"object","properties":{"shared":{"type":"array","items":{"type":"string"}},"used":{"type":"integer"},"limit":{"type":"integer"}},"required":["shared","used","limit"]}
+            },
+            "prepareImageVersion": {
+              "timeout": 120000,
+              "optional": true,
+              "params": {"type":"object","properties":{"revision":{"type":"string"},"png":{"type":"string"},"shared":{"type":"boolean"}},"required":["revision","png"]},
+              "result": {"type":"object","properties":{"ticket":{"type":"string"},"path":{"type":"string"},"sha256":{"type":"string"},"bytes":{"type":"integer"},"used":{"type":"integer"},"limit":{"type":"integer"}},"required":["ticket","path","sha256","bytes","used","limit"]}
             },
             "prepareImages": {
               "timeout": 120000,

@@ -104,6 +104,7 @@
           "organize.js",
           "package-graph.js",
           "package-resources.js",
+          "image-versions.js",
           "package-ui.js",
           "palette.js",
           "paste-check.js",

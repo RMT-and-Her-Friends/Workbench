@@ -44,6 +44,8 @@ crate::native::service_methods! {
         Instances => "instances",
         Catalog => "catalog",
         PrepareImages => "prepareImages",
+        PrepareImageVersion => "prepareImageVersion",
+        ImageInventory => "imageInventory",
         WriteStatus => "writeStatus",
     }
 }
@@ -189,6 +191,8 @@ pub fn serve() -> Result<(), String> {
                 Extra::DecodeLegacy
                 | Extra::ExportPackage
                 | Extra::ExportAction
+                | Extra::ImageInventory
+                | Extra::PrepareImageVersion
                 | Extra::PrepareImages => {
                     if importer.as_ref().is_some_and(|job| !job.is_finished()) {
                         Err("正在处理宏包、动作包或旧配置，请稍后重试。".into())
@@ -207,6 +211,12 @@ pub fn serve() -> Result<(), String> {
                                     "macro.decodeLegacy" => decode_legacy(&data),
                                     "macro.exportAction" => {
                                         crate::macros::export_action(&exchange, &data)
+                                    }
+                                    "macro.imageInventory" => {
+                                        macros::Packages::image_inventory(&root, &exchange, &data)
+                                    }
+                                    "macro.prepareImageVersion" => {
+                                        packages.prepare_version(&root, &exchange, &data)
                                     }
                                     _ => packages.process(
                                         &root,

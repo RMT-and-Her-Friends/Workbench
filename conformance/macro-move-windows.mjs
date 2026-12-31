@@ -1,6 +1,8 @@
 // 真实工作区、服务与临时资料，只编辑不执行输入步骤。
 import assert from 'node:assert/strict'
-import {mkdtemp,rm} from 'node:fs/promises'
+import {macroExchange} from './plugin-data.mjs'
+import {createHash} from 'node:crypto'
+import {mkdtemp,rm,readFile} from 'node:fs/promises'
 import {createServer} from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
@@ -41,6 +43,10 @@ try{
       {id:'key',kind:'tool',plugin,server,rawName,definition,inheritFields:['count'],args:{key:'F15',mode:'foreground',count:1}}]},
     {kind:'macro',id:'caller',name:'入口宏',actionDefaults:{[key]:{count:3}},steps:[{id:'invoke',kind:'call',macroId:'leaf',args:{},mode:'sync'}]}
   ]
+  const original=path.join(home,'sample.png')
+  items.push({kind:'macro',id:'pictures',name:'图片引用',steps:['a','b'].map(id=>({
+    id,kind:'tool',plugin:'rmt-vision',server:'vision',rawName:'find_image',args:{template_path:original}
+  }))})
   library.items.push(...items)
   await call('macro.put',{library,revision,created:items.map(m=>m.id),referenceVersion:2,operationId:crypto.randomUUID()})
   await app.close()
@@ -73,6 +79,30 @@ try{
   assert.deepEqual(caller.steps[0].inheritFields,['count'])
   assert.equal((await read()).steps[0].args.count,2)
   console.log('通过：展开并跟随调用方设置，原子宏参数不变')
+  await click('[data-role=macro-check-tools]')
+  const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  await page.eval('[...document.querySelectorAll("#macro-pop details")].find(d=>d.textContent.includes("固定或更新图片版本")).open=true')
+  await page.wait('document.querySelector("[data-role=macro-fixed-image]")')
+  await page.eval(`(()=>{
+    const panel=document.querySelector('[data-role=macro-fixed-image]').closest('details')
+    const transfer=new DataTransfer()
+    transfer.items.add(new File([Uint8Array.from(atob('${png}'),c=>c.charCodeAt(0))],'sample.png',{type:'image/png'}))
+    const input=panel.querySelector('input[type=file]')
+    input.files=transfer.files
+    panel.querySelector('input[type=checkbox]').click()
+    input.dispatchEvent(new Event('change'))
+    return true
+  })()`)
+  const pictures=async()=>(await call('macro.open')).library.items.find(i=>i.id==='pictures').steps.map(s=>s.args.template_path)
+  assert.deepEqual(await pictures(),[original,original])
+  await click('[data-role=macro-fixed-image]')
+  await page.wait('!document.querySelector("#macro-pop[open]")')
+  const [updated,other]=await pictures()
+  assert.equal(other,original)
+  const dir=macroExchange(home,'resources')
+  assert.equal(path.dirname(path.dirname(updated)),dir)
+  assert.equal(createHash('sha256').update(await readFile(updated)).digest('hex'),path.basename(path.dirname(updated)))
+  console.log('通过：工作区只固定选中图片，文件摘要与版本一致，第二处仍跟随旧路径')
   const sub={kind:'macro',id:'sub',name:'随包子宏',parent:null,steps:[{kind:'return',id:'value',value:{$var:'参数.数量'}}],
     action:{enabled:true,inputs:[{name:'数量',type:'number',default:1}],presets:[{id:'stable',name:'常用',args:{数量:23}}]},
     triggers:[{id:'startup',kind:'startup',enabled:true,linkedPresetId:'stable',args:{}}]}
