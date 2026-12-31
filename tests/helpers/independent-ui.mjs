@@ -8,7 +8,7 @@ import {fileURLToPath} from 'node:url'
 
 const root=fileURLToPath(new URL('../../',import.meta.url))
 const tools=[
-  'stage-plugins.mjs','check-release-versions.mjs',
+  'stage-plugins.mjs','check-release-versions.mjs','plugin-kit/zip.mjs',
   'build/windows-runtime.mjs','build/workspace-assets.mjs',
   'release/release-contracts.mjs','release/contract-diff.mjs','release/release-sources.mjs',
   'release/release-impact.json','release/contract-reference-707ea76.json','release/release-baseline.json'

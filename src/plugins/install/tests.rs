@@ -665,6 +665,27 @@ fn locked_receipt_reverts_the_directory_swap_and_preserves_the_older_backup() {
 }
 
 #[test]
+#[ignore = "run via npm run test:plugin-kit with the standalone CLI output"]
+fn standalone_task_meter_zip() {
+    let bytes = fs::read(std::env::var_os("RMT_TEST_METER_ZIP").unwrap()).unwrap();
+    let f = Fixture::new();
+    let preview = f.inspect(&bytes, false).unwrap();
+    assert_eq!(preview["name"], "task-meter");
+    assert_eq!(preview["version"], "1.0.1");
+    assert_eq!(preview["displayName"], "我的任务计数");
+    install(&f.home, &f.bundled, &bytes, false, &preview).unwrap();
+    let plugin = f.plugin();
+    assert!(!plugin.enabled);
+    let manifest = &plugin.frontend.unwrap()["manifest"];
+    assert_eq!(manifest["permissions"], json!(["tasks.summary"]));
+    assert_eq!(manifest["views"], json!(["titlebar"]));
+    println!(
+        "{} tasks.summary {}",
+        preview["displayName"], preview["sha256"]
+    );
+}
+
+#[test]
 fn frontend_uses_granted_bytes_and_invalidates_changes() {
     let f = Fixture::new();
     let doc = json!({"$schema":SCHEMA,"name":"demo","version":"1.0.0",

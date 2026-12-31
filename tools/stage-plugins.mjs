@@ -9,6 +9,7 @@ import {copyFileSync, mkdtempSync, rmSync, existsSync, lstatSync, mkdirSync, rea
 import path from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {machine,runtimeFiles} from './build/windows-runtime.mjs'
+import {zipFiles} from './plugin-kit/zip.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const schema = 'https://agent-plugins.org/schemas/1.1.0/'
@@ -140,10 +141,7 @@ export function packageUI(cwd,dir,bundled){
     const options={cwd:temp??cwd,windowsHide:true}
     recordPackage(bundled?.inventory,name,version,options.cwd,entries)
     if(workbench&&bundled?.inventory)bundled.inventory[name].shell=true
-    if(windows)execFileSync('tar.exe',['-a','-cf',zip,'--',...entries],options)
-    else execFileSync('python3',['-c',
-      'import sys,zipfile\nwith zipfile.ZipFile(sys.argv[1],"w",zipfile.ZIP_DEFLATED) as z:\n for f in sys.argv[2:]: z.write(f,f)',
-      zip,...entries],options)
+    zipFiles(options.cwd,zip,entries)
   }finally{
     if(temp)rmSync(temp,{recursive:true,force:true})
   }

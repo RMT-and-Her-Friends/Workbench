@@ -64,7 +64,7 @@ function cargoPackages(){
       for(const match of section.matchAll(/^(rmt-[\w-]+)(?:\.workspace)?\s*=/gm))deps.push(match[1])
     }
     const sources=name===host?['build.rs',...files('src',/\.(?:rs|js|html|css|json)$/),...files('sdk',/\.js$/),
-      'tools/stage-plugins.mjs','tools/service-packages.mjs','packs/frontend.json','packs/services.json','packs/bundled.json']:files(dir,/\.(?:rs|json)$/)
+      'tools/stage-plugins.mjs','tools/plugin-kit/zip.mjs','tools/service-packages.mjs','packs/frontend.json','packs/services.json','packs/bundled.json']:files(dir,/\.(?:rs|json)$/)
     packages.set(name,{name,version,sources:[file,...sources],deps})
   }
   return packages

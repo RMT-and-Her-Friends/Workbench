@@ -20,6 +20,8 @@
     "build:reader": "cargo build -p rmt-reader --locked && node tools/stage-optional.mjs --reader",
     "build:optional": "cargo build -p rmt-spreadsheet -p rmt-reader -p rmt-browser-view --locked && npm ci --prefix packs/browser --omit=dev --ignore-scripts --no-audit --no-fund && node tools/stage-optional.mjs",
     "package:ui-plugin": "node tools/stage-plugins.mjs --ui",
+    "package:plugin-kit": "node tools/build-plugin-kit.mjs",
+    "test:plugin-kit": "node tests/integration/plugin-kit.mjs",
     "package:optional": "node tools/check-release-versions.mjs && cargo build -p rmt-spreadsheet -p rmt-reader -p rmt-browser-view --release --locked && npm ci --prefix packs/browser --omit=dev --ignore-scripts --no-audit --no-fund && node tools/package-windows.mjs --optional",
     "test:browser": "npm test --prefix packs/browser",
     "test:browser-errors:e2e": "node tests/windows/browser-errors-windows.mjs",
