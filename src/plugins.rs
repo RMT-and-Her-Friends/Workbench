@@ -3,6 +3,7 @@ mod activation;
 #[cfg(test)]
 mod compat;
 mod directory;
+pub(crate) mod disclosure;
 pub(crate) mod erasure;
 pub(crate) mod execution;
 pub(crate) mod frontend;
@@ -201,6 +202,7 @@ pub struct Plugin {
     pub name: String,
     owner: install::data::Owner,
     pending_review: Option<execution::Review>,
+    execution_context: String,
     pub enabled: bool,
     pub bundled: bool,
     managed: bool,
@@ -605,7 +607,25 @@ impl Plugin {
             s if s.trim().is_empty() => name.clone(),
             s => s,
         };
+        let source = match receipt
+            .as_ref()
+            .filter(|r| r.current == tree)
+            .map(|r| r.source.as_str())
+        {
+            Some("community") => "社区目录",
+            Some("optional") => "官方签名包",
+            Some("default") => "随包安装",
+            Some("rollback") => "本机回退",
+            _ if bundled => "预装目录",
+            _ => "本地目录（未核实发布者）",
+        };
+        let mut context = vec![format!(
+            "来源　{source} · 版本 {}",
+            disclosure::label(doc.get("version").unwrap_or(&Value::Null))
+        )];
+        context.extend(disclosure::execution(settings, config.exists()));
         Ok(Self {
+            execution_context: context.join("\n"),
             name,
             root,
             display_name,
@@ -705,6 +725,8 @@ impl Plugin {
 
     pub(crate) fn package_view(&self) -> Value {
         json!({"name":self.name,"displayName":self.display_name,"version":self.version,"frontend":self.frontend.is_some(),"runtimeService":self.runtime,
+            "uiUses":self.frontend.as_ref().map(|m|frontend::ui_uses(&m["manifest"])),
+            "uiProvides":self.frontend.as_ref().map(|m|&m["manifest"]["provides"]),
             "workspaceStorage":self.workspace_storage(),
             "description":self.description,"requires":self.requires,
               "platform":self.assessment.view(),"runtime":self.assessment.node.as_ref().map(Node::view),"warnings":self.warnings,
@@ -1176,6 +1198,7 @@ mod tests {
         assert_eq!(catalog.plugins.len(), 1);
         assert_eq!(catalog.warnings.len(), 1);
         let p = &catalog.plugins[0];
+        assert!(p.execution_context.contains("版本 —"));
         assert!(!p.enabled && p.launches.is_empty());
         assert_eq!(p.warnings.len(), 1);
         assert_eq!(p.skills.len(), 1);
