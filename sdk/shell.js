@@ -25,6 +25,7 @@ export async function startWorkbench({notify,checkLayout,slots={},mountWorkspace
   }
   await startCatalog(notify)
   await Promise.all([plugins.ready(),taskService.refresh()])
+  if(info.switching)await plugins.confirmMount()
   document.documentElement.dataset.ready='true'
   window.rmtClose=window.rmtRequestClose=()=>plugins.close()
   async function reviewInstallations(){
@@ -34,5 +35,5 @@ export async function startWorkbench({notify,checkLayout,slots={},mountWorkspace
     await plugins.ready()
     return true
   }
-  return {plugins,commands,workspaces,reviewInstallations,exit:window.rmtClose,restore:()=>request('updates.resetUI')}
+  return {plugins,commands,workspaces,reviewInstallations,switchWorkbench:plugins.switchWorkbench,exit:window.rmtClose,restore:()=>request('updates.resetUI')}
 }

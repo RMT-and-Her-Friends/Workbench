@@ -75,6 +75,7 @@ async function retained({name,stamp}){
 
 export function initPlugins(tasks,notify,uuid,shell){
   const workspaces=shell.workspaces
+  const mounted=new Map()
   const lifecycle=createLifecycle(workspaces,{notify})
   const surfaces=new Map(),commandListeners=new Set()
   const warned=new Set()
@@ -127,7 +128,8 @@ export function initPlugins(tasks,notify,uuid,shell){
           require('workspace')
           if(workspaces.has(name))throw Error('重复注册工作区')
           workspaces.set(name,api)
-          own(()=>workspaces.delete(name))
+          mounted.set(name,{stamp,activationId})
+          own(()=>{workspaces.delete(name);mounted.delete(name)})
         },
         journal(op,arg){
           require('workspace')
@@ -256,6 +258,16 @@ export function initPlugins(tasks,notify,uuid,shell){
   window.rmtShowTasks=id=>sdk.has('tasks.open')?sdk.execute('tasks.open',id):notify('请先启用提供任务详情的插件。')
   runtime=sdk
   return {...sdk,lifecycle,retained,privateData:privateDataManagement(request),
+    confirmMount:()=>request('updates.mounted',{workspaces:Object.fromEntries(mounted)}),
+    async switchWorkbench(sha256){
+      await sdk.ready()
+      const before=new Map(mounted)
+      return lifecycle.change([...before.keys()],async()=>{
+        if(before.size!==mounted.size||[...before].some(([name,item])=>mounted.get(name)!==item))
+          throw Error('工作区已变化，请重新核对后切换。')
+        return request('updates.switchUI',{sha256,workspaces:Object.fromEntries(before)})
+      })
+    },
     restart:ticket=>lifecycle.change([...workspaces.keys()],()=>request('updates.restart',{ticket,confirmed:true})),
     close:options=>lifecycle.close({post:message=>window.rmtPost(message),exit:()=>window.rmtPost('close'),...options})}
 }

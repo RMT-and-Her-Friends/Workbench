@@ -104,6 +104,7 @@ pub(crate) fn serve(
     let mut service = crate::updates::Service::new(session.root.clone(), ui, extensions.clone());
     let restart = service.restart_slot();
     let update_proxy = proxy.clone();
+    let pages = runtime.tasks.clone();
     let updater = thread::Builder::new()
         .name("package-updates".into())
         .spawn(move || {
@@ -123,15 +124,26 @@ pub(crate) fn serve(
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 };
-                let result = service.handle(&req.epoch, &req.method, &req.params);
-                if matches!(req.method.as_str(), "updates.ready" | "updates.handshake")
-                    && result.is_ok()
+                let result = if req.method == "updates.switchUI" && !pages.can_switch(&req.epoch) {
+                    Err("当前页面已变化或仍有界面任务，请等待完成或停止后再切换。".into())
+                } else {
+                    service.handle(&req.epoch, &req.method, &req.params)
+                };
+                let switching = req.method == "updates.switchUI" && result.is_ok();
+                if switching {
+                    startup = Some(Instant::now() + std::time::Duration::from_secs(30));
+                } else if matches!(req.method.as_str(), "updates.mounted" | "updates.handshake")
+                    && result
+                        .as_ref()
+                        .is_ok_and(|status| status["switching"] != true)
                 {
                     startup = None;
                 }
                 if matches!(
                     req.method.as_str(),
                     "updates.install"
+                        | "updates.switchUI"
+                        | "updates.mounted"
                         | "updates.uninstall"
                         | "updates.rollbackPlugin"
                         | "updates.rollbackUI"
@@ -150,6 +162,9 @@ pub(crate) fn serve(
                     );
                 }
                 reply(&update_proxy, &req.epoch, req.id, result);
+                if switching {
+                    let _ = update_proxy.send_event(Event::ReloadInterface);
+                }
             }
         });
     // Keep history scans and exports off the host loop handling live approvals.
@@ -324,6 +339,9 @@ pub(crate) fn serve(
                     Ok(Some(value)) => Ok(value),
                     Err(error) => Err(error),
                 }
+            }
+            "updates.switchUI" if recovery_shell || views.busy() => {
+                Err("强制恢复模式或视图任务运行中，暂时无法切换工作台。".into())
             }
             "updates.restart" => {
                 if views.busy() {

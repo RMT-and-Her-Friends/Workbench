@@ -1,5 +1,5 @@
 import {serviceContract} from './service-contracts.js'
-const platformWrites=new Set(['plugins.storage.erase','plugins.storage.resumeErase','plugins.storage.write','plugins.storage.transfer','plugins.approvePending','plugins.declinePending','plugins.setEnabled','services.drain','services.bind','views.run','updates.uninstall','updates.restart','updates.install','updates.rollbackPlugin','updates.rollbackUI','updates.resetUI','journal.clear','journal.configure','journal.export'])
+const platformWrites=new Set(['plugins.storage.erase','plugins.storage.resumeErase','plugins.storage.write','plugins.storage.transfer','plugins.approvePending','plugins.declinePending','plugins.setEnabled','services.drain','services.bind','views.run','updates.uninstall','updates.restart','updates.install','updates.switchUI','updates.mounted','updates.rollbackPlugin','updates.rollbackUI','updates.resetUI','journal.clear','journal.configure','journal.export'])
 
 const pending = new Map()
 let serial = 0

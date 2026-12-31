@@ -264,7 +264,12 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
                     let _ = proxy.send_event(host::Event::Reply(reply));
                 }
             }
-            Event::UserEvent(host::Event::CheckInterface) if closing.is_none() => {
+            Event::UserEvent(host::Event::ReloadInterface) => {
+                if closing.is_some() || review.is_some() || view.reload().is_err() {
+                    ui.lock().unwrap().fallback(&root);
+                }
+            }
+            Event::UserEvent(host::Event::CheckInterface) => {
                 let mut active = ui.lock().unwrap();
                 if !active.confirmed {
                     active.fallback(&root);

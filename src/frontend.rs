@@ -227,6 +227,25 @@ impl Frontend {
         })
     }
 
+    pub(crate) fn pending(home: &Path, digest: &str) -> Result<Self, String> {
+        let mut state = State::read(home)?;
+        let record = state
+            .installed
+            .as_ref()
+            .filter(|r| state.phase == Phase::Pending && r.sha256 == digest)
+            .ok_or("待切换的工作台已变化，请重新检查。")?;
+        let key = key();
+        let package = record.open(home, key).map_err(OpenError::message)?;
+        state.phase = Phase::Booting;
+        state.save(home)?;
+        Ok(Self {
+            default: default_workbench(),
+            package: Some(package),
+            trust: key.is_ok(),
+            warning: None,
+        })
+    }
+
     pub(crate) fn candidate(bytes: &[u8]) -> Result<Self, String> {
         let key = key();
         let package = release::parse_package(key, bytes)?;

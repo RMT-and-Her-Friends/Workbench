@@ -31,6 +31,7 @@ pub enum Event {
     Activate(oneshot::Sender<()>),
     Closing(bool),
     CheckInterface,
+    ReloadInterface,
     Exit,
 }
 

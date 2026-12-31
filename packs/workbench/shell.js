@@ -121,6 +121,7 @@ async function boot(){
   if(info?.warning)notify(info.warning)
   const load=startCatalog(notify).then(()=>plugins.ready())
   await Promise.all([load,taskService.refresh()])
+  if(info.switching)await plugins.confirmMount()
   document.documentElement.dataset.ready='true'
 }
 boot().catch(error=>notify(detail(error)))

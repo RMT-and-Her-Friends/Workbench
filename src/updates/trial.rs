@@ -102,6 +102,7 @@ pub(crate) fn candidate(bytes: &[u8], context: std::path::PathBuf) -> Result<Pro
     let page = frontend::Frontend::candidate(bytes)?;
     Ok(Probe {
         ui: Interface {
+            handover: None,
             page,
             confirmed: false,
         },
@@ -231,6 +232,7 @@ pub(crate) fn startup(
         interrupt("handshake", &job.dir);
     } else {
         let ui = Interface {
+            handover: None,
             page: frontend::Frontend::trial(shell.as_ref().map(|(bytes, _)| bytes.as_slice()))?,
             confirmed: false,
         };

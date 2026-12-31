@@ -17,7 +17,9 @@ on('rollback',async()=>{
  out.textContent='已回退，请退出后重新启动。'
 })
 async function refresh(){
- const {ui,frontend}=await request('updates.status')
+ const {ui,frontend,switchable}=await request('updates.status')
+ document.getElementById('switch').hidden=!switchable||window.rmtRecovery
+ on('switch',()=>request('updates.switchUI',{sha256:switchable,workspaces:{}}))
  const bundled=Boolean(frontend.builtinName)
  document.querySelector('#bundled code').textContent=bundled?frontend.builtinName+'.zip':''
  document.getElementById('reset').textContent=bundled?'恢复默认工作台':'清除工作台安装与回退记录'
@@ -61,6 +63,6 @@ on('install',async()=>{
  if(!confirm('安装 '+name+' '+info.version+'？\n'+trust))return request('updates.cancel',{ticket})
  await request('updates.install',{ticket})
  await refresh()
- out.textContent+=info.kind==='frontend'?'\n工作台安装完成。请退出后重新启动。':'\n插件安装完成。'
+ out.textContent+=info.kind==='frontend'?'\n工作台已安装，可立即切换或重新启动。':'\n插件安装完成。'
 })
 run(refresh)()

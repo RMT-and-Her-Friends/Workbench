@@ -58,7 +58,7 @@ fn launch(root: &std::path::Path, bytes: &[u8]) -> Result<()> {
     }
 }
 
-pub(crate) fn run() -> Result<()> {
+pub(crate) fn read_probe() -> Result<super::trial::Probe> {
     let expected = env::args().nth(2).ok_or("缺少候选摘要")?;
     let mut bytes = Vec::new();
     std::io::stdin()
@@ -67,9 +67,6 @@ pub(crate) fn run() -> Result<()> {
     if crate::plugins::digest(&bytes) != expected {
         return Err("试运行内容与预览不符".into());
     }
-    #[cfg(windows)]
-    crate::webview_runtime::discover();
     let context = env::temp_dir().join(format!("probe-{}", rmt_workbench::storage::unique()));
-    let probe = super::trial::candidate(&bytes, context)?;
-    crate::window::check_shell(probe)
+    super::trial::candidate(&bytes, context)
 }

@@ -47,6 +47,15 @@ try{
   assert.equal(await ui("document.querySelector('#bundled code').textContent"),declared+'.zip')
   const compact=JSON.parse(await readFile('packs/examples/compact-workbench/plugin.json','utf8'))
   await install(await readFile(pkg),compact.version,false)
+  const running=app.child.pid
+  await ui("document.querySelector('#refresh').click();true")
+  await app.main.wait("!!document.querySelector('#switch:not([hidden])')")
+  assert.ok(await ui("!!document.querySelector('#switch:not([hidden])')"),'候选通过试运行后应可在恢复页直接切换')
+  await ui("document.querySelector('#switch').click();true")
+  await app.main.wait("document.documentElement.dataset.ready==='true'&&!!document.querySelector('#restore')")
+  assert.equal(app.child.pid,running)
+  assert.equal((await call('updates.status')).frontend.pending,false)
+  console.log('同一宿主从恢复入口切换到独立外壳并确认挂载')
   await app.close()
   console.log('PASS install a signed replacement from recovery with no default workbench')
   app=await launch({home,port,executable,readySelector:'#restore'})
@@ -92,6 +101,49 @@ try{
   app=await launch({home,port,executable})
   assert.ok(await ui("!!document.querySelector('[data-task-center]')"))
   console.log('PASS SDK-only compact shell mounts task center and island, then restores default shell')
+  const pid=app.child.pid
+  const click=async name=>{
+    const el='document.querySelector("[data-role=updates-'+name+']")'
+    await app.main.wait(el+'?.disabled===false')
+    await ui(el+'.click();true')
+  }
+  async function activate(){
+    await ui("document.querySelector('[data-role=updates]').click();true")
+    await click('frontend')
+    await click('switch-ui')
+    await click('confirm')
+  }
+  // 试运行能完成，但实际页面未挂载。宿主不能把握手当作成功交接。
+  await writeFile(path.join(broken,'main.js'),`import {request} from '/sdk/platform/protocol.js'
+    const info=await request('updates.handshake',{api:3,requires:['sdk.workbench.v1','plugins.execution.v1','tools.sourcePolicy','tasks.v1']})
+    if(info.trial){
+      const catalog=await request('tools.catalog')
+      await request('updates.status')
+      await request('updates.usable',{revision:catalog.revision})
+    }else document.body.dataset.stalled='yes'`)
+  const stalled=path.join(dir,'stalled.rmtplugin')
+  const second=path.join(dir,'second')
+  await mkdir(second)
+  sign('plugin',path.join(second,packageUI(broken,second)),key,stalled)
+  await install(await readFile(stalled),candidate.version,false)
+  await activate()
+  await app.main.wait("document.body.dataset.stalled==='yes'")
+  await app.main.wait("document.documentElement.dataset.ready==='true'&&!!document.querySelector('[data-task-center]')",{timeout:48000})
+  const restored=await call('updates.status')
+  assert.equal(restored.ui.activeName,declared)
+  assert.equal(restored.frontend.pending,false)
+  assert.equal(app.child.pid,pid)
+  console.log('已握手但未完成挂载，原外壳在同一进程恢复')
+  await install(await readFile(pkg),compact.version,false)
+  await activate()
+  await app.main.wait("document.documentElement.dataset.ready==='true'&&!!document.querySelector('#restore')")
+  assert.equal(app.child.pid,pid)
+  const changed=await call('updates.status')
+  assert.equal(changed.ui.activeName,compact.name)
+  assert.equal(changed.frontend.pending,false)
+  assert.equal(changed.frontend.previousVersion,version)
+  assert.ok(await ui("!!document.querySelector('iframe[data-workspace=rmt-macro]')"))
+  console.log('从当前工作台热切换至独立实现，宏工作区重新挂载并保留回退版本')
 }finally{
   try{await app?.close()}finally{
     assert.equal(path.dirname(dir),path.resolve(os.tmpdir()))
