@@ -7,7 +7,8 @@ import {generateKeyPairSync} from 'node:crypto'
 import {mkdir,copyFile,cp,readFile,writeFile,mkdtemp,rm} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import {launch,root} from './windows.mjs'
+import {installBackground} from './background-fixture.mjs'
+import {launch,root,until} from './windows.mjs'
 
 const dir=await mkdtemp(path.join(os.tmpdir(),'replacement-'))
 const bin=path.join(dir,'bin'),home=path.join(dir,'profile'),port=9595
@@ -98,7 +99,17 @@ try{
   const version=JSON.parse(await readFile('packs/workbench/plugin.json','utf8')).version
   await install(await readFile(path.join(src,'plugins',declared+'.zip')),version,true)
   await app.close()
+  const serviceName=installBackground(home)
   app=await launch({home,port,executable})
+  const provider=(await call('tools.catalog')).plugins.find(p=>p.name===serviceName)
+  assert.ok(provider)
+  if(!provider.enabled){
+    const grant=await call('plugins.setEnabled',{name:serviceName,stamp:provider.stamp,enabled:true})
+    assert.ok(!grant?.failure,grant?.failure)
+  }
+  const active=async()=>(await call('tasks.snapshot')).active.filter(t=>t.name==='离线传输验证')
+  const held=await until('等待第三方后台任务',async()=>(await active())[0])
+  const sameJob=async()=>assert.deepEqual((await active()).map(t=>[t.source,t.id]),[[held.source,held.id]])
   assert.ok(await ui("!!document.querySelector('[data-task-center]')"))
   console.log('PASS SDK-only compact shell mounts task center and island, then restores default shell')
   const pid=app.child.pid
@@ -133,6 +144,7 @@ try{
   assert.equal(restored.ui.activeName,declared)
   assert.equal(restored.frontend.pending,false)
   assert.equal(app.child.pid,pid)
+  await sameJob()
   console.log('已握手但未完成挂载，原外壳在同一进程恢复')
   await install(await readFile(pkg),compact.version,false)
   await activate()
@@ -143,6 +155,10 @@ try{
   assert.equal(changed.frontend.pending,false)
   assert.equal(changed.frontend.previousVersion,version)
   assert.ok(await ui("!!document.querySelector('iframe[data-workspace=rmt-macro]')"))
+  await sameJob()
+  assert.equal((await call('tasks.control',{id:held.id,source:held.source,action:'stop'})).dispatched,true)
+  await until('新外壳停止原后台任务',async()=>!(await active()).length)
+  console.log('外壳回退与切换均保留同一后台任务，新外壳可定向停止')
   console.log('从当前工作台热切换至独立实现，宏工作区重新挂载并保留回退版本')
 }finally{
   try{await app?.close()}finally{
