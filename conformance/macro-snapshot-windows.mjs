@@ -1,6 +1,8 @@
 // 使用临时资料和独立桌面。只运行子宏、等待和返回，不产生设备输入。
 import assert from 'node:assert/strict'
-import {mkdtemp,rm} from 'node:fs/promises'
+import {mkdtemp,rm,readFile,readdir} from 'node:fs/promises'
+import {execFileSync} from 'node:child_process'
+import {createHash} from 'node:crypto'
 import {createServer} from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
@@ -21,13 +23,34 @@ const items=[
     presets:[{id:'stable',name:'常用',args:{数量:7}}]},
     steps:[{kind:'return',id:'read',value:ref('参数.数量')}]}
 ]
-let app,page
+let app,page,install,executable
 try{
   const socket=createServer()
   await new Promise(resolve=>socket.listen(0,'127.0.0.1',resolve))
   const {port}=socket.address()
   await new Promise(resolve=>socket.close(resolve))
-  app=await launch({home,port})
+  if(process.env.RMT_PACKAGE_PAIR){
+    const dir=process.env.RMT_PACKAGE_PAIR
+    const meta=JSON.parse(await readFile(path.join(dir,'rmt-version.json')))
+    assert.equal(meta.test,true)
+    assert.equal(meta.arch,'x64')
+    assert.match(meta.version,/^\d+\.\d+\.\d+$/)
+    install=await mkdtemp(path.join(os.tmpdir(),'rmt-automation-install-'))
+    const zip=path.join(dir,'rmt-workbench-'+meta.version+'-windows-x64.zip')
+    execFileSync(path.join(process.env.SystemRoot,'System32','tar.exe'),['-xf',zip,'-C',install],{windowsHide:true})
+    assert.deepEqual(JSON.parse(await readFile(path.join(install,'rmt-version.json'))),meta)
+    for(const file of meta.distribution.files){
+      const data=await readFile(path.join(install,file.path))
+      assert.equal(createHash('sha256').update(data).digest('hex'),file.sha256,file.path)
+    }
+    const retired=JSON.parse(await readFile(new URL('./previous-ai.json',import.meta.url)))
+    const names=(await readdir(path.join(install,'plugins'))).map(name=>name.replace(/\.zip$/,''))
+    assert.deepEqual([...Object.keys(retired.frontends),...retired.services].filter(n=>names.includes(n)),[])
+    executable=path.join(install,'rmt-workbench.exe')
+    assert.ok((await readFile(executable)).includes('RMT-ARCHITECTURE-REVIEW-V1'))
+    console.log('完整测试包全新解压及摘要核对通过，旧 AI 组件物理缺席')
+  }
+  app=await launch({home,port,executable})
   page=await app.main.workspace('rmt-macro')
   await page.wait('document.querySelector("[data-role=home-macro-new]")?.disabled===false')
   const call=(method,params={})=>page.eval(`import('./protocol.js').then(({request})=>request(${JSON.stringify(method)},${JSON.stringify(params)}))`)
@@ -95,4 +118,5 @@ try{
   await app?.close()
   assert.equal(path.dirname(home),path.resolve(os.tmpdir()))
   await rm(home,{recursive:true,force:true,maxRetries:8,retryDelay:200})
+  if(install)await rm(install,{recursive:true,force:true,maxRetries:8,retryDelay:200})
 }
