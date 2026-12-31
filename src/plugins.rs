@@ -620,7 +620,7 @@ impl Plugin {
         };
         let mut context = vec![format!(
             "来源　{source} · 版本 {}",
-            crate::review::label(&doc["version"])
+            crate::review::label(doc.get("version").unwrap_or(&Value::Null))
         )];
         context.extend(crate::review::install::execution(settings, config.exists()));
         Ok(Self {
@@ -1197,6 +1197,7 @@ mod tests {
         assert_eq!(catalog.plugins.len(), 1);
         assert_eq!(catalog.warnings.len(), 1);
         let p = &catalog.plugins[0];
+        assert!(p.execution_context.contains("版本 —"));
         assert!(!p.enabled && p.launches.is_empty());
         assert_eq!(p.warnings.len(), 1);
         assert_eq!(p.skills.len(), 1);
