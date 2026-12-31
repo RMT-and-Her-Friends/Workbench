@@ -5,6 +5,8 @@ using System.Text;
 using System.Collections.Generic;
 using Dict=System.Collections.Generic.Dictionary<string,object>;
 
+[assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
+
 class AgentEntry {
     static void Main(string[] args) {
         if(args.Length==1 && args[0]=="--serve")StudioPackages.Agent();
@@ -29,6 +31,7 @@ partial class StudioPackages {
                 new {role="user",content=Json.Serialize(new {previous=Value(p,"previous"),request=Value(p,"prompt")})}
             }
         }));
+        ServicePointManager.SecurityProtocol=SecurityProtocolType.SystemDefault;
         var req=(HttpWebRequest)WebRequest.Create(url);
         req.Method="POST";
         req.ContentType="application/json; charset=utf-8";
