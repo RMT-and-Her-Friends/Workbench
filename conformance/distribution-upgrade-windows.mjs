@@ -46,6 +46,13 @@ for(const fault of ['ready',null]){
     }finally{assert.equal((await app.close())?.code,0)}
     assert.equal(read(path.join(home,'plugins.enabled.json'))['rmt-chat'],'off')
   }
+  const oldOwners=new Set(old.meta.distribution.files.map(file=>file.owner))
+  const kept=new Set(next.meta.distribution.files.map(file=>file.owner))
+  const retired=[...oldOwners].filter(o=>o.startsWith('plugin/')&&!kept.has(o)&&o!=='plugin/'+old.meta.distribution.shell).map(o=>o.slice(7))
+  const previous=path.join(home,'plugin-data','v1-rmt-ai-service','fixture')
+  mkdirSync(previous,{recursive:true})
+  const sentinel=path.join(previous,'history.txt')
+  writeFileSync(sentinel,'仅供升级测试的旧资料')
   const prefs=digest(path.join(home,'plugins.enabled.json'))
   writeFileSync(path.join(root,'rmt-test.pub'),Buffer.from(publicKey.export({format:'jwk'}).x,'base64url').toString('base64'))
   const token=randomUUID().replaceAll('-','')
@@ -70,6 +77,7 @@ for(const fault of ['ready',null]){
     const expected=fault?old:next
     for(const file of expected.meta.distribution.files)assert.equal(digest(path.join(root,file.path)),file.sha256,file.path)
     assert.deepEqual(read(path.join(root,'rmt-version.json')),expected.meta)
+    assert.equal(readFileSync(sentinel,'utf8'),'仅供升级测试的旧资料')
     assert.equal(digest(path.join(home,'plugins.enabled.json')),prefs)
     if(full){
       const target=await api.waitTarget(port,t=>t.type==='page'&&t.url.includes('rmt.localhost')&&!t.url.includes('?trial'),40000)
@@ -78,6 +86,12 @@ for(const fault of ['ready',null]){
         await main.wait("document.documentElement.dataset.ready==='true'",{timeout:30000})
         assert.equal(await main.eval("import('./protocol.js').then(m=>m.request('updates.settings')).then(s=>s.host)"),expected.meta.version)
         assert.equal(await main.eval("import('./protocol.js').then(m=>m.request('updates.status')).then(s=>s.ui.activeName)"),expected.meta.distribution.shell)
+        if(!fault&&retired.length){
+          const status=await main.eval("import('./protocol.js').then(m=>m.request('updates.status')).then(s=>s.plugins.map(p=>({name:p.name,enabled:p.enabled,origin:p.origin})))")
+          const retained=status.filter(p=>retired.includes(p.name))
+          console.log('退出预装的组件',retired,'旧资料内仍登记',retained)
+          assert.deepEqual(retained.filter(p=>p.enabled),[])
+        }
         assert.equal(read(path.join(home,'plugins.enabled.json'))['rmt-chat'],'off')
         assert.equal(digest(path.join(home,'plugins.enabled.json')),prefs)
         await main.eval('window.rmtRequestClose();true').catch(()=>{})
