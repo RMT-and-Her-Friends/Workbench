@@ -53,9 +53,9 @@ export async function activate(ctx){
       configure,history:historyList,dispatch:()=>history.cancel(),
       controls:chat=>{if (chat===active) controls()},
       published:chat=>{if (chat===active) render()},
-      admitted({chat,owner,item,draft,consume,creating}) {
+      admitted({chat,owner,item,draft,consume,creating,edited}) {
         chats = [chat,...chats.filter(row => row !== chat)]
-        if (active !== owner || composing !== item || composer.value !== draft) return historyList()
+        if (active !== owner || composing !== item || composer.value !== draft || (creating && edited)) return historyList()
         if (consume) composer.value = ''
         active = chat
         if (creating) composing = drafts.open(chat)

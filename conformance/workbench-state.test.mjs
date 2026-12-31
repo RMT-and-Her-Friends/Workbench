@@ -161,7 +161,8 @@ test('refused or timed-out regeneration never persists a placeholder over the an
     assert.equal(f.jobs.size,0)
     assert.equal(f.chat.messages.at(-1).content,'original')
     assert.equal(f.disk.length,0)
-    assert.equal(f.calls.includes('ai.stop'),code !== 'stateBusy')
+    assert.equal(f.calls.includes('ai.stop'),false)
+    assert.equal(f.calls.includes('ai.streams'),code !== 'stateBusy')
   }
 })
 
@@ -366,7 +367,42 @@ test('frozen legacy rules preserve newer records and respect an earlier migratio
   assert.equal(db[draft],'old')
 })
 
-test('a malformed launch receipt preserves the prompt and requests exactly one stop',async()=>{
+test('回执丢失后接续原生成，保留等待期间重新输入的同文草稿',async()=>{
+  const f=conversation(async (method,params)=>{
+    if(method==='ai.generate'){
+      f.drafts.edit(f.composing,'')
+      f.drafts.edit(f.composing,'相同文本')
+      throw Object.assign(Error('丢失回执'),{code:'hostTimeout'})
+    }
+    if(method==='ai.streams')return [{id:'turn',kind:'ask',model:'local',base:'local',tools:[],steps:[],text:'进行中',
+      chat:{...f.chat,revision:'accepted',messages:[...f.chat.messages,{role:'user',content:'相同文本'},{role:'assistant',content:'',status:'streaming'}]}}]
+  })
+  f.composer.value='相同文本'
+  f.drafts.edit(f.composing,f.composer.value)
+  await f.send()
+  assert.deepEqual(f.calls,['ai.prepare','ai.generate','ai.streams'])
+  assert.equal(f.chat.messages.at(-1).content,'进行中')
+  assert.equal(f.jobs.get(f.chat).id,'turn')
+  assert.equal(f.composing.text,'相同文本')
+  assert.equal(f.composer.value,'相同文本')
+})
+
+test('接纳回执只能消费发送时的草稿版本',async()=>{
+  const f=conversation(async method=>{
+    if(method==='ai.generate'){
+      f.drafts.edit(f.composing,'改写')
+      f.drafts.edit(f.composing,'重输')
+    }
+  })
+  f.composer.value='重输'
+  f.drafts.edit(f.composing,'重输')
+  await f.send()
+  assert.equal(f.jobs.size,1)
+  assert.equal(f.composing.text,'重输')
+  assert.equal(f.composer.value,'重输')
+})
+
+test('生成回执不完整时保留输入并查询原生成',async()=>{
   const f=conversation(async method=>method==='ai.generate'?{title:'missing revision'}:undefined)
   f.composer.value='unsent'
   f.drafts.edit(f.composing,'unsent')
@@ -374,7 +410,7 @@ test('a malformed launch receipt preserves the prompt and requests exactly one s
   assert.equal(f.composing.text,'unsent')
   assert.equal(f.chat.messages.at(-1).content,'original')
   assert.equal(f.jobs.size,0)
-  assert.deepEqual(f.calls,['ai.prepare','ai.generate','ai.stop'])
+  assert.deepEqual(f.calls,['ai.prepare','ai.generate','ai.streams'])
 })
 
 test('a deletion confirmed before the terminal event cannot be resurrected by stream delivery',async()=>{

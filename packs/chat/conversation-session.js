@@ -48,6 +48,7 @@ export function conversationSession({request,uuid,drafts,selection,tools,notify,
   }
 
   async function sendTurn({owner,profile,draft,item,closing},retry,recoveryOnly) {
+    const draftVersion = item.version
     const content = draft.trim()
     if (closing || deleting.has(owner) || jobs.has(owner) || (!retry && !recoveryOnly && !content)) return
     if (retry && (!owner || owner.messages.at(-1)?.steps?.length)) return
@@ -55,7 +56,7 @@ export function conversationSession({request,uuid,drafts,selection,tools,notify,
     const unchanged = () => {
       const next = selection()
       return !next.closing && next.owner === owner && next.item === item && next.profile === profile &&
-        draft === next.draft && !deleting.has(owner) && !jobs.has(owner)
+        draft === next.draft && item.version === draftVersion && !deleting.has(owner) && !jobs.has(owner)
     }
     const pending = pendingRevocation(owner)
     if (pending && (!await pending || !unchanged())) return
@@ -104,6 +105,7 @@ export function conversationSession({request,uuid,drafts,selection,tools,notify,
       // The host persists this turn and acknowledges it before releasing model events.
       const dispatch = request('ai.generate',{...turn,ticket,decision},plan.skills?{skills:plan.skills}:undefined)
       dispatched = true
+      let resumed = false
       dispatches.add(dispatch)
       try {
         const receipt = await dispatch
@@ -112,20 +114,24 @@ export function conversationSession({request,uuid,drafts,selection,tools,notify,
         chat.revision = receipt.revision
         chat.title = receipt.title
       } catch (error) {
-        if (['writeUnknown','hostTimeout','disconnected'].includes(error.code)) {
-          await request('ai.stop',{id:turn.id}).catch(()=>{})
-          return notify('未能确认生成已启动，已请求停止。草稿已保留，请核对历史后再试。')
-        }
-        throw error
+        if (!['writeUnknown','hostTimeout','serviceTimeout','disconnected'].includes(error.code)) throw error
+        // 只接续原提交。查不到快照不能推断请求已失败，也不能替用户停止。
+        const snapshots = await request('ai.streams').catch(()=>null)
+        const stream = Array.isArray(snapshots) && snapshots.find(s=>
+          s?.id===turn.id && s.chat?.id===chat.id && s.kind===turn.kind && s.chat.revision)
+        if (!stream || deleting.has(chat) || !live.restore(chat,stream))
+          return notify('生成结果待核对。已保留草稿，请先查看对话记录，避免重复发送。')
+        resumed = true
       } finally { dispatches.delete(dispatch) }
       if (previous) editingPrompts.delete(previous)
       consumeSkills(owner??item,plan.skills)
       if (creating) startTools(chat,owner??item)
       failedDeletes.delete(chat)
-      live.begin(chat,turn,previous)
-      const consume = !retry || (summary && !recoveryOnly)
+      if (!resumed) live.begin(chat,turn,previous)
+      const edited = item.version !== draftVersion
+      const consume = !edited && (!retry || (summary && !recoveryOnly))
       if (consume && item.text === draft) drafts.edit(item,'')
-      view.admitted?.({chat,owner,item,draft,consume,creating})
+      view.admitted?.({chat,owner,item,draft,consume,creating,edited})
     } finally {
       if (!dispatched) request('ai.discard',{ticket}).catch(()=>{})
     }

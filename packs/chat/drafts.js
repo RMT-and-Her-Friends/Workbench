@@ -16,9 +16,9 @@ export function draftBook({uuid,report,storage = () => globalThis.workspaceStora
       const key = name.slice(prefix.length)
       if (!validKey.test(key)) continue
       try {
-        const {text,updated} = JSON.parse(db.getItem(name))
+        const {text,updated,version} = JSON.parse(db.getItem(name))
         if (typeof text !== 'string' || !text || !Number.isSafeInteger(updated)) damaged = true
-        else records.set(key,{key,text,updated})
+        else records.set(key,{key,text,updated,version:Number.isSafeInteger(version)?version:0})
       } catch { damaged = true }
     }
     if (damaged) report('部分草稿无法读取，已保留原数据。')
@@ -26,7 +26,7 @@ export function draftBook({uuid,report,storage = () => globalThis.workspaceStora
 
   function open(chat) {
     const key = chat ? 'chat.'+chat.id : 'new.'+uuid()
-    return records.get(key) ?? {key,text:'',updated:0}
+    return records.get(key) ?? {key,text:'',updated:0,version:0}
   }
   // A navigation can destroy the frame before a debounce timer runs.
   // Give the first edit to the owner of local storage immediately. While
@@ -43,7 +43,7 @@ export function draftBook({uuid,report,storage = () => globalThis.workspaceStora
     const record = records.get(key)
     let result
     try {
-      result = record ? storage().setItem(prefix+key,JSON.stringify({text:record.text,updated:record.updated}))
+      result = record ? storage().setItem(prefix+key,JSON.stringify({text:record.text,updated:record.updated,version:record.version}))
         : storage().removeItem(prefix+key)
     } catch { failed(key); return }
     if (!result?.then) {
@@ -68,6 +68,7 @@ export function draftBook({uuid,report,storage = () => globalThis.workspaceStora
   }
   function edit(record,text) {
     if (record.text === text) return
+    record.version = (record.version??0)+1
     record.text = text
     record.updated = Date.now()
     if (text) records.set(record.key,record)
