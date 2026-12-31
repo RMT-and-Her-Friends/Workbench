@@ -42,8 +42,11 @@ export function stepTools(n,visit,role='step'){
   }
   if(!n.locators?.length)return
   const mode=targetAction(n)
-  if(mode==='invoke')builtin('uia','invoke_control')
-  if(mode==='click')builtin('input',n.scope==='desktop'?'screen_mouse':'click_window')
+  // 未确认的历史链仍须完整展示原有依赖，避免导出或停用预览漏项。
+  const legacy=!mode&&n.targetAction===undefined
+  if(mode==='invoke'||legacy&&n.locators.some(l=>l.type==='control'))builtin('uia','invoke_control')
+  if(mode==='click'||legacy&&n.locators.some(l=>l.type!=='control'))
+    builtin('input',n.scope==='desktop'?'screen_mouse':'click_window')
 }
 
 // Tool policies follow enabled calls, including probes and nested actions.
