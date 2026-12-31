@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import {spawn} from 'node:child_process'
 import {once} from 'node:events'
 import {createInterface} from 'node:readline'
-import {mkdtemp,rm} from 'node:fs/promises'
+import {mkdtemp,rm,mkdir,writeFile,readFile,access} from 'node:fs/promises'
 import {randomUUID} from 'node:crypto'
 import {tmpdir} from 'node:os'
 import path from 'node:path'
@@ -122,5 +122,42 @@ try{
     assert.equal(requests.length,3)
   })
   console.log('发出后强制结束独立对话进程，重启保留接纳证据并标记结果待核对')
+  const purgeId=randomUUID(),record={id,operationId:purgeId}
+  const base=path.join(root,'conversations')
+  const file=dir=>path.join(base,dir,id+'.json')
+  const original=await readFile(file('chats'),'utf8')
+  const index=await readFile(file('history'),'utf8')
+  const legacy=JSON.parse(original)
+  delete legacy._host
+  const exported=path.join(root,'export.json')
+  await writeFile(exported,original)
+  await session(false,async call=>{
+    const {revision}=(await call('read',{id})).value
+    const trash=await call('organize',{operationId:randomUUID(),id,revision,action:'trash'})
+    await mkdir(path.join(base,'chat-upgrade'),{recursive:true})
+    await writeFile(file('chat-upgrade'),JSON.stringify(legacy))
+    await writeFile(file('history'),index)
+    const request={...record,revision:trash.value.revision}
+    const preview=await call('previewPurge',request)
+    assert.equal(preview.value?.messages,4,JSON.stringify(preview))
+    assert.equal(preview.value.copies,2)
+    const commit=await call('purge',{...request,confirmation:preview.value.confirmation})
+    assert.equal(commit.value?.state,'pending',JSON.stringify(commit))
+    assert.ok((await call('read',{id})).error)
+    assert.deepEqual((await call('history',{folder:'trash'})).value,{chats:[],skipped:0})
+    assert.ok(!(await readFile(file('chats'),'utf8')).includes('问题一'))
+  })
+  await session(false,async call=>{
+    const receipt=(await call('status',{operationId:purgeId})).value
+    assert.equal(receipt.method,'conversation.purge')
+    assert.equal((await call('purgeStatus',record)).value.remaining,2)
+    assert.equal((await call('finishPurge',record)).value.state,'cleared')
+    assert.equal((await call('finishPurge',record)).value.remaining,0)
+    for(const dir of ['chat-upgrade','history'])await assert.rejects(access(file(dir)),{code:'ENOENT'})
+    assert.equal(await readFile(exported,'utf8'),original)
+    assert.equal((await call('read',{id:interrupted})).value.messages[0].content,'发出后中断')
+    assert.equal(requests.length,3)
+  })
+  console.log('永久删除提交后重启，按原范围接续清理索引与备份，保留独立导出和其他对话')
   console.log('独立对话进程两次单条发送，重启后无模型读取历史、回执、搜索和正文通过')
 }finally{await rm(root,{recursive:true,force:true})}

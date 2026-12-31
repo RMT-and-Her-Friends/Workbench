@@ -521,6 +521,172 @@
                   "revision"
                 ]
               }
+            },
+            "previewPurge": {
+              "requires": [
+                "conversation.read",
+                "conversation.purge"
+              ],
+              "params": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "operationId": {
+                    "type": "string"
+                  },
+                  "revision": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "operationId",
+                  "revision"
+                ]
+              },
+              "result": {
+                "type": "object",
+                "properties": {
+                  "title": {
+                    "type": "string"
+                  },
+                  "messages": {
+                    "type": "integer"
+                  },
+                  "copies": {
+                    "type": "integer"
+                  },
+                  "confirmation": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "title",
+                  "messages",
+                  "copies",
+                  "confirmation"
+                ]
+              }
+            },
+            "purge": {
+              "requires": [
+                "conversation.read",
+                "conversation.purge"
+              ],
+              "params": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "operationId": {
+                    "type": "string"
+                  },
+                  "revision": {
+                    "type": "string"
+                  },
+                  "confirmation": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "operationId",
+                  "revision",
+                  "confirmation"
+                ]
+              },
+              "result": {
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string"
+                  },
+                  "remaining": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "state",
+                  "remaining"
+                ]
+              },
+              "write": true
+            },
+            "purgeStatus": {
+              "requires": [
+                "conversation.read",
+                "conversation.purge"
+              ],
+              "params": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "operationId": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "operationId"
+                ]
+              },
+              "result": {
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string"
+                  },
+                  "remaining": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "state",
+                  "remaining"
+                ]
+              }
+            },
+            "finishPurge": {
+              "requires": [
+                "conversation.read",
+                "conversation.purge"
+              ],
+              "params": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "operationId": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "operationId"
+                ]
+              },
+              "result": {
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string"
+                  },
+                  "remaining": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "state",
+                  "remaining"
+                ]
+              },
+              "write": true
             }
           },
           "events": {}

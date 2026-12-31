@@ -22,6 +22,7 @@ use std::{
 native::service_methods! {
  enum Operation("conversation"){
  History=>"history",Read=>"read",Search=>"search",Targets=>"targets",Send=>"send",Status=>"status",Organize=>"organize",Rename=>"rename",
+ PreviewPurge=>"previewPurge",Purge=>"purge",PurgeStatus=>"purgeStatus",FinishPurge=>"finishPurge",
  }
 }
 const INVALID: &str = "请核对会话、操作编号和问题。";
@@ -46,6 +47,7 @@ fn now() -> u64 {
         .as_millis() as u64
 }
 struct Call {
+    scope: String,
     client: Client,
     root: PathBuf,
     peer: Option<Services>,
@@ -126,6 +128,20 @@ impl Call {
                     store.rename(&req.method, p)
                 } else {
                     store.organize(p)
+                }
+            }
+            op @ (Operation::PreviewPurge
+            | Operation::Purge
+            | Operation::PurgeStatus
+            | Operation::FinishPurge) => {
+                let active = PUBLISH.lock().map_err(|_| IO)?;
+                if active.contains(p["id"].as_str().ok_or(INVALID)?) {
+                    return Err("请等待当前回答结束或明确停止后再操作。".into());
+                }
+                match op {
+                    Operation::PreviewPurge => store.preview_purge(p, &self.scope),
+                    Operation::Purge => store.purge(p, &self.scope, &self.stop),
+                    _ => store.purge_progress(p, matches!(op, Operation::FinishPurge)),
                 }
             }
             Operation::Send => self.send(&store, p),
@@ -271,10 +287,11 @@ fn main() -> Result<(), String> {
         if req.method == "runtime.idle" {
             return host::reply(&host::Proxy, &epoch, id, Ok(json!(workers.is_empty())));
         }
-        if scope.is_none() {
+        let Some(scope) = scope else {
             return host::reply(&host::Proxy, &epoch, id, Err("缺少调用来源。".into()));
         };
         let call = Call {
+            scope,
             client,
             root: root.clone(),
             peer,

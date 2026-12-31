@@ -68,15 +68,36 @@ async function installReader(){
   const extension={requires:{capabilities:['services.bindings.v1','services.requiredOperations.v1']},
     frontend:{api:1,permissions:[],views:['titlebar'],requiresServices:{conversation:1},
       serviceContracts:{conversation:{publisher:'local.rmt',contractId:'rmt.conversation/v1'}},
-      requiredOperations:{conversation:['targets','send','status','read','history','search','organize','rename']},servicePermissions:{conversation:['conversation.read','conversation.send','conversation.manage']}}}
+      requiredOperations:{conversation:['targets','send','status','read','history','search','organize','rename','previewPurge','purge','purgeStatus','finishPurge']},servicePermissions:{conversation:['conversation.read','conversation.send','conversation.manage','conversation.purge']}}}
   const doc={$schema:'https://agent-plugins.org/schemas/1.1.0/plugin.schema.json',name:'reader',version:'1.0.0',extensions:{'local.rmt.workbench':extension}}
   await writeFile(path.join(dir,'plugin.json'),JSON.stringify(doc))
   await writeFile(path.join(dir,'main.js'),`export async function activate(ctx){
     const service=await ctx.services.discover('conversation',1)
     const button=ctx.views.h('button','','对话')
+    let selected,pending
     button.dataset.role='converse'
     button.onclick=async()=>{
       try{
+        if(pending){
+          const {id,operationId}=pending
+          await service.call('purge',pending)
+          const receipt=await service.call('status',{operationId})
+          if(receipt.method!=='conversation.purge')throw Error('永久删除回执不符')
+          await service.call('finishPurge',{id,operationId})
+          const state=await service.call('purgeStatus',{id,operationId})
+          const trash=await service.call('history',{folder:'trash'})
+          button.textContent=[state.state,state.remaining,trash.chats.length,trash.skipped].join(' ')
+          return
+        }
+        if(selected){
+          const {id}=selected
+          const {revision}=await service.call('organize',{...selected,operationId:crypto.randomUUID(),action:'trash'})
+          const request={id,revision,operationId:crypto.randomUUID()}
+          const preview=await service.call('previewPurge',request)
+          pending={...request,confirmation:preview.confirmation}
+          button.textContent=['确认永久删除',preview.title,preview.messages,preview.copies].join(' ')
+          return
+        }
         const history=await service.call('history',{})
         if(history.chats.length){
           const {id}=history.chats[0]
@@ -96,6 +117,7 @@ async function installReader(){
             revision=moved.revision
           }
           const reopened=await service.call('read',{id})
+          selected={id,revision}
           button.textContent=[search.ids.includes(id),reopened.messages.at(-1).content].join(' ')
           return
         }
@@ -229,6 +251,12 @@ try{
   await offline.wait(q(role('converse'))+'.textContent==="true delivered-5"')
   assert.equal(calls.length,5)
   console.log('通过：独立工作区绑定对话服务，模型连接删除后重启仍可搜索、归档、移入回收站、恢复和读取正文')
+  await offline.click(role('converse'))
+  await offline.wait(q(role('converse'))+'.textContent==="确认永久删除 离线核对 2 0"')
+  await offline.click(role('converse'))
+  await offline.wait(q(role('converse'))+'.textContent==="cleared 0 0 0"')
+  assert.equal(calls.length,5)
+  console.log('通过：独立工作区预览临时对话清理范围，单独确认后核对永久删除回执和清理状态')
   console.log('PASS restart restores the original binding and connection, deleting it drops later offers')
 }catch(e){
   if(app)console.error('UI',await app.main.eval('document.body.innerText.slice(-800)').catch(()=>'<closed>'),

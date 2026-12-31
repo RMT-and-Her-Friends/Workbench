@@ -1,4 +1,5 @@
 //! Compare and publish the chat and its private binding as one record.
+mod purge;
 use super::{BAD_CHAT, CHAT_LIMIT, Store, directory, exists, valid_chat, valid_id};
 use crate::native::receipts::{self, Documents, Write};
 use base64::prelude::*;
@@ -89,6 +90,10 @@ fn read_record(path: &Path, id: &str) -> Result<Option<OnDisk>, String> {
     }
     let bytes = storage::read(path, CHAT_LIMIT).map_err(|_| BAD_CHAT)?;
     let mut chat: Value = serde_json::from_slice(&bytes).map_err(|_| BAD_CHAT)?;
+    if chat.get("purge").is_some() {
+        purge::deleted(chat, id)?;
+        return Ok(None);
+    }
     let fields = chat.as_object_mut().ok_or(BAD_CHAT)?;
     let legacy = !fields.contains_key("_host");
     let mut shelf = Shelf::Active;
