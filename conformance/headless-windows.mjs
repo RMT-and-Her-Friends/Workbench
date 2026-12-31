@@ -1,6 +1,9 @@
+import {installBackground} from './background-fixture.mjs'
 // 在没有插件目录的宿主中，通过同一条标准输入连接完成多次查询。
 import assert from 'node:assert/strict'
-import {execFileSync,spawnSync} from 'node:child_process'
+import {createInterface} from 'node:readline'
+import {once} from 'node:events'
+import {execFileSync,spawn,spawnSync} from 'node:child_process'
 import {copyFileSync,cpSync,existsSync,writeFileSync,mkdirSync,mkdtempSync,readFileSync} from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -41,6 +44,22 @@ assert.deepEqual(results[2].result.active,[])
 assert.equal(results[3].result.exiting,true)
 assert.equal(existsSync(path.join(home,'webview')),false)
 console.log(pair?'最小宿主未加载或删除旧版遗留插件':'无界面宿主在缺少业务包和外壳时完成状态、插件、任务查询与退出')
+
+function invoke(...args){
+  return spawnSync(path.join(root,'rmt-workbench.exe'),['--headless',...args],{
+    cwd:root,input:'',encoding:'utf8',timeout:12000,windowsHide:true,env:{...process.env,RMT_WORKBENCH_HOME:home}
+  })
+}
+const discovery=invoke('commands.list','--json')
+assert.equal(discovery.status,0,discovery.stderr)
+const methods=JSON.parse(discovery.stdout).result
+assert.ok(methods.some(m=>m.method==='services.list'&&!m.available))
+assert.ok(methods.some(m=>m.method==='plugins.disable'&&m.available))
+assert.match(invoke('commands.list').stdout,/host\.status/)
+const unavailable=invoke('services.list','--json')
+assert.equal(unavailable.status,1)
+assert.match(JSON.parse(unavailable.stdout).error,/host\.start/)
+assert.equal(existsSync(path.join(home,'webview')),false)
 
 // 普通独立插件仅安装到本次临时资料。管理入口必须先给出可核对的安装修订。
 const name='text-utils'
@@ -91,3 +110,47 @@ assert.deepEqual(updated.default,entry.default)
 assert.equal(updated.tools['local/echo'].policy.modes.view,'prompt')
 assert.equal(existsSync(path.join(home,'webview')),false)
 console.log('无界面核对和撤回单项授权，重启保留插件默认策略')
+
+// 一次性批准真实第三方安装。关闭恢复窗口后，由无界面宿主运行同一份已授权的服务。
+const {launch,until}=await import('./windows.mjs')
+const executable=path.join(root,'rmt-workbench.exe')
+const serviceName=installBackground(home)
+const app=await launch({executable,home,port:9497,recovery:true})
+try{
+  const plugin=(await app.main.eval("import('./protocol.js').then(m=>m.request('tools.catalog'))")).plugins.find(p=>p.name===serviceName)
+  assert.ok(plugin)
+  await app.main.eval("import('./protocol.js').then(m=>m.request('plugins.setEnabled',"+JSON.stringify({name:serviceName,stamp:plugin.stamp,enabled:true})+"))")
+}finally{await app.close()}
+const child=spawn(executable,['--headless'],{cwd:root,windowsHide:true,timeout:35000,
+  env:{...process.env,RMT_WORKBENCH_HOME:home},stdio:['pipe','pipe','inherit']})
+const done=once(child,'exit')
+const stream=createInterface({input:child.stdout})[Symbol.asyncIterator]()
+let serial=0
+async function ask(method,params){
+  const id=++serial
+  child.stdin.write(JSON.stringify({id,method,params})+'\n')
+  const line=await stream.next()
+  assert.equal(line.done,false)
+  const reply=JSON.parse(line.value)
+  assert.equal(reply.id,id)
+  assert.ok(!reply.error,reply.error)
+  return reply.result
+}
+try{
+  assert.equal((await ask('host.start')).running,true)
+  const available=await ask('commands.list')
+  assert.ok(available.some(m=>m.method==='services.list'&&m.available))
+  assert.ok(available.some(m=>m.method==='plugins.disable'&&!m.available))
+  const services=await ask('services.list')
+  assert.ok(services.some(s=>s.name==='echo'||s.id==='echo'),JSON.stringify(services))
+  const job=await until('等待后台服务登记任务',async()=>(await ask('tasks.snapshot')).active.find(t=>t.name==='离线传输验证'))
+  assert.equal(job.native,true)
+  assert.equal((await ask('tasks.control',{id:job.id,source:job.source,action:'stop'})).dispatched,true)
+  await until('等待后台任务结束',async()=>!(await ask('tasks.snapshot')).active.some(t=>t.id===job.id))
+  await ask('host.exit')
+  console.log('无界面宿主按已批准的安装启动真实服务，任务登记、定向停止和退出通过')
+}finally{
+  child.stdin.end()
+  const [code]=await done
+  assert.equal(code,0)
+}
