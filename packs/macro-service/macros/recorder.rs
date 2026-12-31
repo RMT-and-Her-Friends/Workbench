@@ -71,6 +71,7 @@ struct PointerStart {
 }
 
 struct Data {
+    excluded: std::collections::HashSet<String>,
     typing: field::Typing,
     window: Option<Arc<Binding>>,
     started: Instant,
@@ -95,6 +96,7 @@ struct Data {
 impl Data {
     fn new() -> Self {
         Self {
+            excluded: Default::default(),
             typing: field::Typing::default(),
             window: None,
             started: Instant::now(),
@@ -172,6 +174,17 @@ impl Data {
 
     fn draft(&mut self) -> Value {
         self.revoke_typing();
+        // 一条连续轨迹只能整段排除，拆开可能留下未配对的按下或抬起。
+        let mut skipped_control = false;
+        for row in &mut self.events {
+            if draft::has_control(&row["event"], &self.excluded) {
+                *row = Value::Null;
+                skipped_control = true;
+            }
+        }
+        if skipped_control {
+            self.warn("已排除含急停或全局控制键的按键片段。");
+        }
         self.typing.edits.resolve(&mut self.events);
         // A removed key consumed both its preceding gap and its hold time.
         // Carry that time to the next visible event, keeping indexes stable.
@@ -589,6 +602,13 @@ impl Drop for Session {
 }
 
 impl Session {
+    pub(super) fn exclude_controls(&self, scheduler: &super::triggers::Scheduler) {
+        self.state
+            .data()
+            .excluded
+            .extend(scheduler.recording_controls().map(str::to_owned));
+    }
+
     fn start(
         params: &Value,
         tools: Vec<Entry>,
@@ -814,6 +834,7 @@ impl Manager {
                     Ok(Some(task))
                 },
             )?;
+            session.exclude_controls(&self.triggers);
             session.emergency = self.triggers.set_recording(true, self.runs.running());
             let status = session.status();
             self.recording = Some(session);
@@ -881,6 +902,38 @@ mod tests {
         drop(manager);
         drop(registry);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recorder_omits_configured_controls_and_preserves_the_next_interval() {
+        let mut data = Data::new();
+        let mut scheduler = super::super::triggers::Scheduler::default();
+        scheduler.update_backup(
+            &json!({"settings":{"backupStop":"Ctrl+F7","stopRunsKey":"Alt+Esc"}}),
+            false,
+        );
+        data.excluded
+            .extend(scheduler.recording_controls().map(str::to_owned));
+        let backup = json!({"key":"F7","modifiers":["Ctrl"]});
+        let track = json!({"events":[{"action":"key_down","key":"Alt"},
+            {"action":"key_down","key":"Escape"},{"action":"key_up","key":"Escape"},
+            {"action":"key_up","key":"Alt"}]});
+        for (name, args, at) in [
+            ("key_chord", backup, 25),
+            ("input_track", track, 50),
+            ("press_key", json!({"key":"F7"}), 75),
+        ] {
+            data.push(
+                draft::input(&[], None, false, name, args, &Snapshot::default()),
+                at,
+                at,
+                None,
+            );
+        }
+        let draft = data.draft();
+        assert_eq!(draft["events"].as_array().unwrap().len(), 1);
+        assert_eq!(draft["events"][0]["event"]["args"]["key"], "F7");
+        assert_eq!(draft["events"][0]["gapMs"], 75);
     }
 
     #[test]

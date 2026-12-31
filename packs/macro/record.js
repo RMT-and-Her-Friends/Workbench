@@ -355,7 +355,7 @@ export function preview({body,footer,discard,draft,uuid,steps=[],names=recording
   const delay=h('label','',fixed,'毫秒')
   const list=h('div','mr-list'),total=h('span'),submit=button('record-insert','插入到末尾',()=>review.commit())
   submit.className='primary'
-  const rows=draft.events.map(({gapMs,gapsWithoutGestureMs,variants,frame,note,selected},i)=>{
+  const rows=draft.events.map(({event,gapMs,gapsWithoutGestureMs,variants,frame,note,selected},i)=>{
     const check=field('selected','插入第 '+(i+1)+' 条','checkbox')
     check.checked=!!selected&&!!variants.length
     check.disabled=!variants.length
@@ -393,6 +393,7 @@ export function preview({body,footer,discard,draft,uuid,steps=[],names=recording
       entry.refresh()
       action.append(variants.length>1?choice:h('span','',variants[0].label),summary)
     }else action.append('没有可插入的动作')
+    if(event)action.append(h('details','',h('summary','','查看原始录制事件'),h('pre','',JSON.stringify(event,null,2))))
     if(note)action.append(h('small','mr-note',note))
     const row=h('div','mr-event',check,h('span','mr-index',String(i+1)))
     if(frame?.startsWith('data:image/png;base64,')){

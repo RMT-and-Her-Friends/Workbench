@@ -468,6 +468,10 @@ impl Manager {
         if let Some(lib) = self.book.current() {
             self.runs.tasks.instances.configure(lib);
             self.triggers.update_backup(lib, self.runs.running());
+            #[cfg(windows)]
+            if let Some(recording) = &self.recording {
+                recording.exclude_controls(&self.triggers);
+            }
             for (id, m) in macros(lib).filter(|(_, m)| enabled(&m["triggers"])) {
                 let result = if self.access.valid {
                     self.access

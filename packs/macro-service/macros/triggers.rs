@@ -536,6 +536,13 @@ impl Scheduler {
         self.emergency
     }
 
+    #[cfg(windows)]
+    pub(super) fn recording_controls(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(STOP)
+            .chain(self.backup_stop.as_deref())
+            .chain(self.controls.keys().map(String::as_str))
+    }
+
     fn update_pause(&mut self, was_paused: bool, running: bool) {
         let paused = self.paused();
         if was_paused == paused {

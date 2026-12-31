@@ -84,6 +84,58 @@ fn mappings(tools: &[Entry], from: &str, args: &Value, window: &str, choices: &m
     }
 }
 
+// 先保留本次获准采集的动作和原始坐标系，不把回放工具、权限和临时窗口句柄写入事件。
+fn captured(name: &str, args: &Value, binding: Option<(&str, &Value)>) -> Value {
+    let mut event = json!({"name":name,"args":args,"space":"desktop"});
+    if let Some((_, selector)) = binding {
+        event["space"] = json!("window");
+        event["window"] = selector.clone();
+    }
+    event
+}
+
+pub(super) fn has_control(event: &Value, excluded: &std::collections::HashSet<String>) -> bool {
+    let args = &event["args"];
+    let matches = |key: &str, mods: [bool; 3]| {
+        let mut chord = String::new();
+        for (prefix, down) in ["Ctrl+", "Alt+", "Shift+"].into_iter().zip(mods) {
+            if down {
+                chord.push_str(prefix);
+            }
+        }
+        chord.push_str(if key == "Escape" { "Esc" } else { key });
+        excluded.contains(&chord)
+    };
+    let modifiers = ["Ctrl", "Alt", "Shift"];
+    match event["name"].as_str() {
+        Some("press_key" | "key_chord") => args["key"].as_str().is_some_and(|key| {
+            let mods = modifiers.map(|m| {
+                args["modifiers"]
+                    .as_array()
+                    .is_some_and(|list| list.iter().any(|v| v == m))
+            });
+            matches(key, mods)
+        }),
+        Some("input_track") => {
+            let mut mods = [false; 3];
+            args["events"].as_array().is_some_and(|events| {
+                events.iter().any(|e| {
+                    let Some(key) = e["key"].as_str() else {
+                        return false;
+                    };
+                    let down = e["action"] == "key_down";
+                    if let Some(i) = modifiers.iter().position(|m| *m == key) {
+                        mods[i] = down;
+                        return false;
+                    }
+                    down && matches(key, mods)
+                })
+            })
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn input(
     tools: &[Entry],
     binding: Option<(&str, &Value)>,
@@ -95,6 +147,7 @@ pub(super) fn input(
     let mut choices = Vec::new();
     let mut note = String::new();
     let mut selected = true;
+    let event = captured(name, &args, binding);
     let (title, selector) = binding.unwrap_or(("", &Value::Null));
     let window = json!({"$window":selector});
     if controls
@@ -142,7 +195,7 @@ pub(super) fn input(
         note = "对应的键鼠工具不可用或已禁止。".into();
         selected = false;
     }
-    json!({"variants":choices,"selected":selected,"note":note})
+    json!({"event":event,"variants":choices,"selected":selected,"note":note})
 }
 
 // Only an isolated click may also be offered as a UIA action. Never
@@ -182,8 +235,9 @@ pub(super) fn track(
     binding: Option<(&str, &Value)>,
     control: Option<Value>,
 ) -> Value {
+    let event = captured(name, &args, binding);
     let Some(tool) = find(tools, "input", name) else {
-        return json!({"variants":[],"selected":false,"note":"轨迹工具不可用。"});
+        return json!({"event":event,"variants":[],"selected":false,"note":"轨迹工具不可用。"});
     };
     let screen = name == "screen_track";
     if !screen {
@@ -214,7 +268,7 @@ pub(super) fn track(
             "键鼠轨迹"
         },
     ));
-    json!({"variants":choices,"selected":selected,"note":note})
+    json!({"event":event,"variants":choices,"selected":selected,"note":note})
 }
 
 pub(super) fn desktop(
@@ -224,6 +278,7 @@ pub(super) fn desktop(
     point: Option<((&str, &Value), i32, i32)>,
     snapshot: &Snapshot,
 ) -> Value {
+    let event = captured(name, &args, None);
     let mut choices = vec![];
     if let Some((binding, x, y)) = point {
         let mut client = args.clone();
@@ -250,7 +305,7 @@ pub(super) fn desktop(
     if let Some(tool) = find(tools, "input", "screen_mouse") {
         choices.push(variant(&tool.spec, args, "screen", label));
     }
-    json!({"variants":choices,"selected":!choices.is_empty(),"note":""})
+    json!({"event":event,"variants":choices,"selected":!choices.is_empty(),"note":""})
 }
 
 #[cfg(test)]
@@ -268,6 +323,58 @@ mod tests {
     }
 
     #[test]
+    fn unconverted_events_keep_authorized_arguments_without_an_executable_binding() {
+        let selector = json!({"titleContains":"示例"});
+        let binding = Some(("示例", &selector));
+        let key = json!({"key":"F15","hold_ms":90});
+        let trail = json!({"events":[{"action":"key_down","key":"F15","at_ms":0}]});
+        let point = json!({"x":4,"y":9,"button":"left"});
+        for (row, name, original, space) in [
+            (
+                input(
+                    &[],
+                    binding,
+                    false,
+                    "press_key",
+                    key.clone(),
+                    &Snapshot::default(),
+                ),
+                "press_key",
+                key,
+                "window",
+            ),
+            (
+                track(&[], "input_track", trail.clone(), binding, None),
+                "input_track",
+                trail,
+                "window",
+            ),
+            (
+                desktop(
+                    &[],
+                    "click_window",
+                    point.clone(),
+                    None,
+                    &Snapshot::default(),
+                ),
+                "click_window",
+                point,
+                "desktop",
+            ),
+        ] {
+            assert_eq!(row["selected"], false);
+            assert_eq!(row["variants"], json!([]));
+            assert_eq!(row["event"]["name"], name);
+            assert_eq!(row["event"]["args"], original);
+            assert_eq!(row["event"]["space"], space);
+            assert!(row["event"].get("plugin").is_none());
+            if space == "window" {
+                assert_eq!(row["event"]["window"], selector);
+            }
+        }
+    }
+
+    #[test]
     fn track_drafts_preserve_the_window_without_changing_the_event_stream() {
         let mut tool = external("input_track");
         tool.spec["group"] = json!("input");
@@ -276,7 +383,15 @@ mod tests {
         let args = json!({"events":events});
         assert!(simple_click(&args).is_some());
         let binding = json!({"process":"edit.exe","titleContains":"标题"});
-        let event = track(&[tool], "input_track", args, Some(("标题", &binding)), None);
+        let event = track(
+            &[tool],
+            "input_track",
+            args.clone(),
+            Some(("标题", &binding)),
+            None,
+        );
+        assert_eq!(event["event"]["args"], args);
+        assert_eq!(event["event"]["window"], binding);
         assert_eq!(
             event["variants"][0]["step"]["args"],
             json!({"events":events,
@@ -410,6 +525,9 @@ mod tests {
             None,
             &Snapshot::default(),
         );
+        assert_eq!(event["event"]["args"]["from_x"], -410);
+        assert_eq!(event["event"]["space"], "desktop");
+        assert!(event["event"].get("window").is_none());
         assert_eq!(
             event["variants"][0]["step"]["args"],
             json!({"action":"drag","x":-410,"y":-16,"to_x":250,"to_y":435,"button":"left","duration_ms":821})
