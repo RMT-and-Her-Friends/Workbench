@@ -27,7 +27,7 @@ function runtimeLine(p){
   const reason=node.status==='missing'?'工作台的 PATH 中未找到 Node.js':
     node.status==='outdated'?'当前版本 '+node.version+' 不符合要求':
       node.status==='ok'?'已检测到 '+node.version:'无法确认版本'
-  const hint=node.status==='ok'?'':'。请检查安装和 PATH 设置，修改 PATH 后需完全退出并重启工作台。'
+  const hint=node.status==='ok'?'':'。'+p.name+' 依赖 Node.js 的脚本服务和工具无法启动。请检查安装和 PATH 设置，修改 PATH 后需完全退出并重启工作台。'
   return h('small',node.status==='ok'?'':'update-warning',needed+' · '+reason+hint)
 }
 function serviceLines(p){

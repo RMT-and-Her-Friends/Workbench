@@ -20,10 +20,15 @@ function fails(folder,field){
 }
 try{
   mkdirSync(kit)
-  tar('-xf','dist/rmt-plugin-kit-1.0.0.zip','-C',kit)
+  tar('-xf','dist/rmt-plugin-kit-1.2.0.zip','-C',kit)
   assert.match(run('docs','tasks.summary'),/跨来源/)
   for(const name of ['counter','note','blank','tasks','task-demo'])
     run('check','kit/examples/'+name)
+  run('init','typed-project','typed')
+  for(const file of ['src/main.ts','assets/books.json','services/books.ts','ui/components.ts','tests/package.mjs','plugin.d.ts','package-lock.json'])
+    assert.ok(readFileSync(path.join(temp,'typed-project',file)).length)
+  run('init','custom-page','custom')
+  assert.deepEqual(JSON.parse(run('check','custom-page')).permissions,['workspace'])
   const blank=path.join(kit,'examples','blank')
   const workspace=read(path.join(blank,'plugin.json'))
   workspace.extensions['local.rmt.workbench'].frontend.workspace.title=''

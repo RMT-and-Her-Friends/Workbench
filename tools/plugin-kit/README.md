@@ -1,6 +1,6 @@
 # 若梦兔插件开发工具包
 
-在 Windows 上解压，使用 Node.js 22 以上版本和系统 tar.exe。无需安装 npm 依赖、宿主源码、模型或 Agent。用任意编辑器打开目录。以下命令在工具包根目录运行。
+在 Windows 上解压，使用 Node.js 22 以上版本和系统 tar.exe。简单 JavaScript 模板无需安装 npm 依赖。TypeScript 模板单独安装构建依赖。两种方式都不需要宿主源码、模型或 Agent。用任意编辑器打开目录。以下命令在工具包根目录运行。
 
 ```powershell
 node rmt.mjs init ../meter tasks
@@ -12,7 +12,7 @@ node rmt.mjs docs tasks.summary
 
 ## 真实试运行与重载
 
-Windows 完整版 1.1.0 内含独立工作台，需要 WebView2。仅使用可信来源的工具包。基础版 1.0.0 保留创建、检查和打包。
+Windows 完整版 1.2.0 内含独立工作台，需要 WebView2。仅使用可信来源的工具包。基础版 1.2.0 保留创建、检查和打包。
 
 ```powershell
 node rmt.mjs trial ../meter
@@ -22,6 +22,30 @@ node rmt.mjs trial ../meter/task-meter-1.0.1.zip examples/blank
 分别演示目录和 ZIP。每条命令单独运行，后续参数为明确选择的测试依赖，每次合计最多 8 个普通界面项目或 ZIP。不会运行 npm 安装脚本或系统安装器。工作区、临时存储、任务摘要以外的权限以及本机程序、外部运行环境不自动批准。每轮使用新安装、独立资料和 WebView2 缓存，不提供操作系统级隔离。
 
 修改后按回车，旧工作台结束后会重新加载全部项目，临时数据随之重置。输入 q 回车退出。检查受阻时先修正文件，原试运行仍可用。加载受阻请核对清单、依赖与权限，激活失败请核对 main.js 的 activate(ctx)。按 session 区分各轮回执，loaded 表示实际加载，stage 表示激活结果，mounts 与 subscriptions 统计启动完成时的挂载和任务订阅。始终可单独执行 check 和 pack。
+
+## TypeScript 工作区与自定义页面
+
+在工具包目录执行，项目目录须为空。以下两个例子都可以单独使用。
+
+```powershell
+node rmt.mjs init ../board typed
+npm --prefix ../board ci --ignore-scripts
+npm --prefix ../board run build
+npm --prefix ../board test
+node rmt.mjs check ../board/dist
+node rmt.mjs pack ../board/dist
+
+node rmt.mjs init ../note custom
+node rmt.mjs pack ../note
+```
+
+阅读清单的入口在 `src/main.ts`，类型在 `plugin.d.ts`。示例把本地数据逻辑放在 `services/`，初始书目放在 `assets/`，页面和可选组件放在 `ui/`，构建结果测试放在 `tests/`。这里的服务只是浏览器模块，不启动本机进程。示例使用会话内数据，停用后会重置。工作台活动任务数使用 `tasks.summary`。移除这项功能时请同时删除订阅、清理函数中的退订调用和清单权限。
+
+构建先做 TypeScript 严格检查，再用 esbuild 将代码、JSON 和浏览器依赖 nanoid 合并到 `dist/main.js`，保留依赖许可。需要第三方库时，在项目中核对依赖、许可和安装脚本，更新锁文件后重新构建。请选用适合浏览器的模块，避免外部脚本、动态下载或 Node 内置模块。只对构建后的 dist 执行检查、打包和试运行。使用完整版可执行 `node rmt.mjs trial ../board/dist/reading-board-1.0.0.zip`。
+
+专注便签使用自己的 HTML、CSS 和 JavaScript，不引用组件库。两个工作区都在隔离页面内运行。安装到默认工作台 1.14.0 后，可从标题栏切换浅色和深色。自定义页面可用 `color-scheme:light dark` 和 `light-dark()` 跟随主题，或使用 `prefers-color-scheme`。
+
+用户安装这两个包无需另装 Node.js。对确实需要 Node.js 的本机脚本，在 `extensions["local.rmt.workbench"].requires.runtime` 声明版本，例如 `{"node":">=22"}`。缺少合适版本时，依赖它的脚本服务与工具无法启动。按安装预览提示检查 PATH 并重启。其他语言的本机程序应自行随包交付所需运行支持。
 
 ## 工程和模板
 

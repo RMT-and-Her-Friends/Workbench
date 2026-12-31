@@ -91,7 +91,7 @@ Object.assign(env,{RMT_WORKBENCH_EXE:exe,RMT_TEST_DISTRIBUTION:'1',RMT_REVIEW_FI
 const suites=['headless','rescue','execution-grants','independent-plugin','delegation','operation-evidence','errors','service-scheduling','service-bindings','workspace-resilience','service-replacement','platform','compact-shell','workspace-plugins',
   'recovery','task-center','task-plugin','trigger-gate','macro-access','macro-snapshot','macro-archive','macro-providers','macro-move','macro-upgrade','source-policy','journal','compatibility','flows','plugins','local-advisors']
 // 这些用例已有常规验证入口，也允许在独立桌面按需单跑，避免默认重复执行。
-const standalone=['task-delivery','install-preview','conditions','calls','parallel-macros','p2','build-service']
+const standalone=['typed-workspace','task-delivery','install-preview','conditions','calls','parallel-macros','p2','build-service']
 const suite=env.RMT_TEST_SUITE
 const selected=suite?suite.split(','):suites
 for(const name of selected)if(!suites.includes(name)&&!standalone.includes(name))throw Error('未知验收场景 '+name)

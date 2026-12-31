@@ -72,6 +72,12 @@ export function check(root){
     commands:[],menus:[],workspace:null,services:{},tools:[],macroActions:[]}
   if(ext.requires!==undefined){
     entries(ext.requires,'requires')
+    if(ext.requires.runtime!==undefined){
+      const runtime=ext.requires.runtime
+      requireField(object(runtime)&&Object.keys(runtime).length===1&&text(runtime.node),
+        'requires.runtime','请仅列出 node 版本范围，例如 >=22')
+      report.runtime='Node.js '+runtime.node+' · 缺失时依赖它的脚本服务和工具无法启动，安装时由宿主核对版本'
+    }
     if(ext.requires.capabilities!==undefined)list(ext.requires.capabilities,'requires.capabilities')
   }
   if(f!==undefined){

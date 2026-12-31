@@ -14,6 +14,19 @@ import {createCommands} from '../../sdk/platform/commands.js'
 import {security} from './ui-security.js'
 
 mountWindow(find('header'),()=>notify('窗口操作失败，请重试。'))
+// Opaque workspaces inherit the selected scheme via prefers-color-scheme.
+const theme=role('theme')
+function setTheme(light){
+  document.documentElement.classList.toggle('light',light)
+  theme.textContent=light?'深色':'浅色'
+  theme.title=theme.ariaLabel='切换为'+theme.textContent+'主题'
+}
+try{setTheme(localStorage.getItem('workbench.theme')==='light')}catch{}
+theme.onclick=()=>{
+  const light=!document.documentElement.classList.contains('light')
+  setTheme(light)
+  try{localStorage.setItem('workbench.theme',light?'light':'dark')}catch{}
+}
 const commands=createCommands(), workspaces=new Map()
 const all=()=>[...workspaces.values()]
 const sidebar=role('sidebar-toggle')

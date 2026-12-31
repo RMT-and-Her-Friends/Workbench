@@ -21,6 +21,20 @@ try{
   for(const name of ['templates','inspect'])add(name+'.mjs',read('packs/plugin-studio/'+name+'.js'))
   for(const [kind,title,,id] of templates)
     for(const [file,data] of Object.entries(create(kind,id,title)))add('examples/'+kind+'/'+file,data)
+  const projects={
+    typed:['package.json','package-lock.json','tsconfig.json','build.mjs','plugin.json','ui/layout.html',
+      'services/books.ts','assets/books.json','src/main.ts','tests/package.mjs'],
+    custom:['plugin.json','style.css','layout.html','main.js']
+  }
+  for(const [name,files] of Object.entries(projects))
+    for(const file of files)add('examples/'+name+'/'+file,read('tools/plugin-kit/'+name+'/'+file))
+  for(const file of ['components.ts','components.css']){
+    projects.typed.push('ui/'+file)
+    add('examples/typed/ui/'+file,read('ui/kit/'+file))
+  }
+  projects.typed.push('plugin.d.ts')
+  add('examples/typed/plugin.d.ts',read('tools/plugin-kit/plugin.d.ts'))
+  add('projects.mjs','export default '+JSON.stringify(projects))
   add('examples/LICENSE',read('packs/examples/LICENSE'))
   for(const file of ['plugin.json','mcp.json','server.mjs'])
     add('examples/task-demo/'+file,read('packs/examples/task-demo/'+file))
@@ -31,7 +45,7 @@ try{
     add('trial.exe',readFileSync(process.argv[3]))
     add('trial.sha256',process.argv[4])
   }
-  const output=path.join(root,'dist',trial?'rmt-plugin-kit-1.1.0-windows.zip':'rmt-plugin-kit-1.0.0.zip')
+  const output=path.join(root,'dist',trial?'rmt-plugin-kit-1.2.0-windows.zip':'rmt-plugin-kit-1.2.0.zip')
   zipFiles(dir,output,entries)
   console.log(output)
 }finally{
