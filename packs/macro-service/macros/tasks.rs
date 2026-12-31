@@ -401,10 +401,14 @@ impl Pool {
     }
 }
 
-struct Program {
+type ResolveTask =
+    dyn Fn(&str, &super::access::Permit) -> Result<(Arc<Value>, Vec<Entry>), String> + Send + Sync;
+
+#[derive(Clone)]
+pub(super) struct Program {
     permit: super::access::Permit,
     library: Arc<Value>,
-    entries: Box<dyn Fn() -> Vec<Entry> + Send + Sync>,
+    resolve: Arc<ResolveTask>,
     shared: Arc<Shared>,
     emit: Emit,
 }
@@ -448,7 +452,7 @@ impl Context {
         let program = Arc::new(Program {
             permit,
             library,
-            entries: Box::new(move || {
+            resolve: Arc::new(move |target, permit| {
                 let mut current = registry.macro_entries();
                 current.retain_mut(|e| {
                     let Some(old) = allowed.iter().find(|a| {
@@ -461,7 +465,8 @@ impl Context {
                     e.spec["strict"] = old.spec["strict"].clone();
                     true
                 });
-                current
+                let library = permit.refresh(target, &mut current)?;
+                Ok((library, current))
             }),
             shared: engine.shared.clone(),
             emit,
@@ -480,6 +485,54 @@ impl Context {
         self.program.name(macro_id)
     }
 
+    pub(super) fn prepare_spawn(
+        &self,
+        macro_id: &str,
+        link: Option<&str>,
+        args: Map<String, Value>,
+    ) -> Result<(Engine, Arc<Program>), Fault> {
+        let (library, entries) =
+            (self.program.resolve)(macro_id, &self.program.permit).map_err(Fault::permission)?;
+        fn lookup<'a>(lib: &'a Value, id: &str) -> Result<&'a Value, Fault> {
+            lib["items"]
+                .as_array()
+                .and_then(|items| items.iter().find(|item| item["id"] == id))
+                .ok_or_else(|| Fault::permission("原目标宏已失效，请重新确认。"))
+        }
+        let prior = lookup(&self.program.library, macro_id)?;
+        let item = lookup(&library, macro_id)?;
+        for name in args.keys() {
+            let identity = |item: &Value| {
+                item["action"]["inputs"]
+                    .as_array()
+                    .and_then(|inputs| inputs.iter().find(|i| i["name"] == *name))
+                    .map(|input| input["id"].clone())
+            };
+            if identity(prior) != identity(item) {
+                return Err(Fault::permission("子宏参数身份已变化，请重新核对。"));
+            }
+        }
+        let args = if link.is_some() {
+            use super::action::Definition;
+            Definition::overlay(Definition::parse(item)?.as_ref(), link, args)
+                .map_err(Fault::permission)?
+        } else {
+            args
+        };
+        let program = Arc::new(Program {
+            library,
+            ..self.program.as_ref().clone()
+        });
+        let mut engine = Engine::prepare_target(
+            &program.library,
+            macro_id,
+            entries,
+            Some(Value::Object(args)),
+        )?;
+        engine.shared = self.program.shared.clone();
+        Ok((engine, program))
+    }
+
     pub(crate) fn spawn(
         &self,
         macro_id: &str,
@@ -489,26 +542,11 @@ impl Context {
         detached: bool,
         stop: &AtomicBool,
     ) -> Result<Value, Fault> {
-        let name = self.name(macro_id)?.to_owned();
+        self.name(macro_id)?;
         let slot = self.pool.instances.acquire(macro_id)?;
         let id = rmt_runtime::token().map_err(|_| "无法创建任务 ID。")?;
-        let args = if link.is_some() {
-            use super::action::Definition;
-            let item = self.program.library["items"]
-                .as_array()
-                .and_then(|items| items.iter().find(|i| i["id"] == macro_id))
-                .ok_or("找不到被调用的宏。")?;
-            Definition::overlay(Definition::parse(item)?.as_ref(), link, args)?
-        } else {
-            args
-        };
-        let mut engine = Engine::prepare_target(
-            &self.program.library,
-            macro_id,
-            (self.program.entries)(),
-            Some(Value::Object(args)),
-        )?;
-        engine.shared = self.program.shared.clone();
+        let (mut engine, program) = self.prepare_spawn(macro_id, link, args)?;
+        let name = program.name(macro_id)?.to_owned();
         let mut ancestors = Vec::new();
         if !detached {
             ancestors.clone_from(&self.ancestors);
@@ -516,13 +554,13 @@ impl Context {
         }
         let child = Self {
             pool: self.pool.clone(),
-            program: self.program.clone(),
+            program,
             id: id.clone(),
             name: name.clone(),
             ancestors,
         };
         let emit = &self.program.emit;
-        let seconds = super::control::limit(&self.program.library, macro_id, None);
+        let seconds = super::control::limit(&child.program.library, macro_id, None);
         let control = RunControl::new(&id, &engine.cancelled, seconds, emit);
         {
             let mut state = self.pool.lock();
@@ -687,8 +725,8 @@ pub(super) mod tests {
                 pool: Arc::default(),
                 program: Arc::new(Program {
                     permit: Default::default(),
-                    library: Arc::new(library),
-                    entries: Box::new(move || live.clone()),
+                    library: Arc::new(library.clone()),
+                    resolve: Arc::new(move |_, _| Ok((Arc::new(library.clone()), live.clone()))),
                     shared: engine.shared.clone(),
                     emit: Arc::new(|_, _| panic!("a failed launch must not register a task")),
                 }),

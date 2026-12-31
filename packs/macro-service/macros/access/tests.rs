@@ -452,3 +452,72 @@ fn automatic_input_requires_a_stop_key_even_inside_a_child() {
     assert!(permit.check_stop_key(false).is_ok());
     assert!(calls.lock().unwrap().is_empty());
 }
+
+#[test]
+fn asynchronous_launch_refreshes_presets_and_checks_the_original_grant() {
+    use crate::macros::tasks::Context;
+    let Temp(ref root) = Temp::new();
+    let mut manager = Manager {
+        access: Ledger::for_provider("a".repeat(64), "b".repeat(64)),
+        ..Default::default()
+    };
+    let lib = json!({"version":1,"items":[
+        {"kind":"macro","id":"parent","name":"父","steps":[
+          {"kind":"call","id":"spawn","mode":"async","macroId":"child","args":{},"linkedPresetId":"p"}]},
+        {"kind":"macro","id":"child","name":"子","steps":[
+          {"kind":"return","id":"r","value":{"$var":"参数.x"}}],
+          "action":{"enabled":true,"inputs":[{"id":"i","name":"x","type":"number","default":1}],
+          "presets":[{"id":"p","name":"常用","args":{"x":7}}]}}
+    ]});
+    let save = |m: &mut Manager, library: Value| {
+        let previous = m.book.snapshot_before_edit();
+        let params =
+            json!({"revision":m.book.revision(),"library":library,"created":["parent","child"]});
+        m.book.save(&mut Default::default(), root, &params).unwrap();
+        m.access
+            .reconcile(
+                root,
+                m.book.current().unwrap(),
+                "macro.put",
+                &params,
+                Some(
+                    previous
+                        .as_deref()
+                        .unwrap_or(&json!({"version":1,"items":[]})),
+                ),
+            )
+            .unwrap();
+    };
+    save(&mut manager, lib);
+    let mut permit = Permit::default();
+    manager
+        .check_run(root, "parent", &json!({}), &mut vec![], &mut permit)
+        .unwrap();
+    let revision = manager.book.revision().to_owned();
+    let snapshot = manager.book.program(root, &revision).unwrap();
+    let engine = Engine::from_library(&snapshot, "parent", vec![]).unwrap();
+    let context = Context::root(
+        manager.runs.tasks.clone(),
+        snapshot.clone(),
+        (Arc::new(Registry::open(root)), permit),
+        &engine,
+        Arc::new(|_, _| true),
+        "job",
+        "parent",
+    )
+    .unwrap();
+    let mut updated = snapshot.as_ref().clone();
+    updated["items"][1]["action"]["presets"][0]["args"]["x"] = json!(19);
+    save(&mut manager, updated.clone());
+    let launch = || context.prepare_spawn("child", Some("p"), Default::default());
+    assert_eq!(launch().unwrap().0.run(|_| true).unwrap(), Some(json!(19)));
+    let safe = updated.clone();
+    updated["items"][1]["steps"] = json!([{"id":"extra","kind":"variable","op":"set","scope":"shared","name":"unexpected","value":1}]);
+    save(&mut manager, updated);
+    assert!(launch().is_err());
+    save(&mut manager, safe);
+    assert!(launch().is_ok());
+    manager.access.rows.get_mut("child").unwrap().reset();
+    manager.access.save(root).unwrap();
+    assert!(launch().is_err());
+}

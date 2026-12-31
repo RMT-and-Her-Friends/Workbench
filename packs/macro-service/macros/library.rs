@@ -513,6 +513,11 @@ impl Book {
         Ok(lib)
     }
 
+    pub(super) fn latest(root: &Path) -> Result<Arc<Value>, String> {
+        let disk = Disk::read(root, None)?;
+        Self::default().resolve(&disk)
+    }
+
     pub(super) fn program(&mut self, root: &Path, expected: &str) -> Result<Arc<Value>, String> {
         // Even a cache hit rechecks the file contents: timestamps and lengths
         // alone cannot distinguish an external edit from the saved version.

@@ -466,3 +466,75 @@ fn asynchronous_child_needs_its_own_admission_before_publication_or_execution() 
         client.finish();
     }
 }
+
+#[test]
+fn paused_parent_keeps_sync_values_and_starts_one_fresh_async_worker() {
+    let home = Home::new();
+    let mut client = Client::connect(&home, &"d".repeat(64));
+    let revision = client.request("open", Value::Null).unwrap()["revision"].clone();
+    let mut library = json!({"version":1,"items":[
+        {"kind":"macro","id":"root","name":"原运行","steps":[
+            {"kind":"call","id":"first","macroId":"leaf","linkedPresetId":"link","args":{},"saveAs":"old"},
+            {"kind":"call","id":"second","macroId":"leaf","linkedPresetId":"link","args":{},"mode":"async","saveAs":"task"},
+            {"kind":"task","id":"wait","op":"wait","taskId":{"$var":"task"},"timeoutMs":5000,"saveAs":"new"},
+            {"kind":"return","id":"result","value":[{"$var":"old"},{"$var":"new"}]}
+        ]},
+        {"kind":"macro","id":"leaf","name":"读数","action":{"enabled":false,
+            "inputs":[{"id":"i","name":"x","type":"number","default":3}],
+            "presets":[{"id":"link","name":"常用","args":{"x":11}}]},
+            "steps":[{"kind":"return","id":"value","value":{"$var":"参数.x"}}]}
+    ]});
+    let saved = client
+        .request(
+            "put",
+            json!({"revision":revision,"referenceVersion":2,
+        "library":library,"created":["root","leaf"]}),
+        )
+        .unwrap();
+    client
+        .request(
+            "run",
+            json!({"id":"parent","macroId":"root","revision":saved["revision"],"debug":true}),
+        )
+        .unwrap();
+    let paused = client.wait_for("macro.debug");
+    assert_eq!(paused["state"], "paused");
+    library["items"][1]["action"]["presets"][0]["args"]["x"] = json!(23);
+    client
+        .request(
+            "put",
+            json!({"revision":saved["revision"],"referenceVersion":2,"library":library}),
+        )
+        .unwrap();
+    client
+        .request(
+            "debug",
+            json!({"id":"parent","action":"continue","pauseId":paused["pauseId"]}),
+        )
+        .unwrap();
+    loop {
+        if let Some(frame) = client
+            .events
+            .iter()
+            .find(|frame| frame["event"] == "macro.done" && frame["data"]["id"] == "parent")
+        {
+            assert_eq!(frame["data"]["error"], Value::Null, "{frame}");
+            assert_eq!(
+                serde_json::from_str::<Value>(frame["data"]["returnValue"].as_str().unwrap())
+                    .unwrap(),
+                json!([11, 23])
+            );
+            break;
+        }
+        assert!(client.receive().is_none());
+    }
+    assert_eq!(
+        client
+            .tasks
+            .iter()
+            .filter(|t| t["start"] == true && t["owner"] == "leaf")
+            .count(),
+        1
+    );
+    client.finish();
+}

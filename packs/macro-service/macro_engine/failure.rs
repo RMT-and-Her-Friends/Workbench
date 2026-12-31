@@ -85,7 +85,7 @@ impl Fault {
         }
     }
 
-    pub(super) fn permission(message: impl Into<String>) -> Self {
+    pub(crate) fn permission(message: impl Into<String>) -> Self {
         Self {
             kind: Kind::Permission,
             ..Self::from(message.into())
