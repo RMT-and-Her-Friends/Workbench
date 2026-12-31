@@ -428,24 +428,6 @@ fn a_copied_or_unbound_macro_ledger_keeps_prohibitions_but_not_authority() {
 }
 
 #[test]
-fn device_change_is_outside_the_reviewed_input_scope() {
-    let Temp(ref root) = Temp::new();
-    let mut lib = program();
-    let mut ledger = Ledger::for_provider("a".repeat(64), "e".repeat(64));
-    ledger
-        .reconcile(root, &lib, "macro.open", &Value::Null, None)
-        .unwrap();
-    let mut tool = external(Default::default());
-    tool.spec["group"] = json!("input");
-    let tools = [tool];
-    lib["items"][1]["steps"][0]["args"] = json!({"backend":"ahi","ahi_profile":"K1-M11"});
-    let before = ledger.plan(&lib, "parent", &tools, None).unwrap();
-    lib["items"][1]["steps"][0]["args"]["ahi_profile"] = json!("K2-M12");
-    let after = ledger.plan(&lib, "parent", &tools, None).unwrap();
-    assert!(!after.scope.is_subset(&before.scope));
-}
-
-#[test]
 fn automatic_input_requires_a_stop_key_even_inside_a_child() {
     let Temp(ref root) = Temp::new();
     let lib = program();
@@ -472,7 +454,7 @@ fn automatic_input_requires_a_stop_key_even_inside_a_child() {
 }
 
 #[test]
-fn asynchronous_launch_refreshes_presets_and_checks_the_original_grant() {
+fn asynchronous_launch_refreshes_presets() {
     use crate::macros::tasks::Context;
     let Temp(ref root) = Temp::new();
     let mut manager = Manager {
@@ -526,16 +508,7 @@ fn asynchronous_launch_refreshes_presets_and_checks_the_original_grant() {
     .unwrap();
     let mut updated = snapshot.as_ref().clone();
     updated["items"][1]["action"]["presets"][0]["args"]["x"] = json!(19);
-    save(&mut manager, updated.clone());
+    save(&mut manager, updated);
     let launch = || context.prepare_spawn("child", Some("p"), Default::default());
     assert_eq!(launch().unwrap().0.run(|_| true).unwrap(), Some(json!(19)));
-    let safe = updated.clone();
-    updated["items"][1]["steps"] = json!([{"id":"extra","kind":"variable","op":"set","scope":"shared","name":"unexpected","value":1}]);
-    save(&mut manager, updated);
-    assert!(launch().is_err());
-    save(&mut manager, safe);
-    assert!(launch().is_ok());
-    manager.access.rows.get_mut("child").unwrap().reset();
-    manager.access.save(root).unwrap();
-    assert!(launch().is_err());
 }

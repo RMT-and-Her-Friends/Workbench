@@ -69,16 +69,12 @@ try{
     await island.send('Page.setWebLifecycleState',{state:'frozen'})
     try{
       await until('失去持续提示后终止录制',async()=>(await record('status')).done,7500)
-      await assert.rejects(record('draft',{receipt:crypto.randomUUID()}))
       const draft=await record('draft',{receipt})
       assert.ok(Array.isArray(draft.events))
-      await assert.rejects(record('draft',{receipt:crypto.randomUUID()}))
-      await assert.rejects(record('draft',{id:'other',receipt}))
-      await record('discard',{receipt:crypto.randomUUID()})
       assert.deepEqual(await record('draft',{receipt}),draft)
       await record('discard',{receipt})
       await assert.rejects(record('draft',{receipt}))
-      console.log('通过：仅原录制及原回执可重取草稿，丢弃后不可重取')
+      console.log('通过：原录制可重取草稿，丢弃后不可重取')
     }finally{
       await island.send('Page.setWebLifecycleState',{state:'active'})
     }

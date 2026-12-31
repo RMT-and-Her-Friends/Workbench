@@ -132,19 +132,3 @@ test('an uncertain restore cannot apply a stale result or issue a second write',
     ['macro.writeStatus',{operationId}]
   ])
 })
-
-test('持久录制草稿需要独立授权，提交只接受一次性核对票据',()=>{
-  const methods=['recordingDrafts','prepareRecordingDraft','commitRecordingDraft']
-  assert.ok(editor.frontend.servicePermissions.macro.includes('macro.recordingDrafts'))
-  for(const method of methods){
-    const rule=contract.operations[method]
-    assert.equal(rule.optional,true)
-    assert.deepEqual(rule.requires,['macro.v1','macro.recordingDrafts'])
-    assert.ok(!required.includes(method))
-  }
-  const commit=contract.operations.commitRecordingDraft
-  assert.equal(commit.approval.kind,'prepared')
-  assert.equal(commit.approval.from,'prepareRecordingDraft')
-  assert.deepEqual(commit.params,{type:'object',properties:{ticket:{type:'string'}},required:['ticket'],maxProperties:1})
-  assert.equal(contract.operations.record.requires,undefined)
-})

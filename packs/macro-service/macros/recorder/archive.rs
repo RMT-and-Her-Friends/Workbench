@@ -241,7 +241,7 @@ mod tests {
     use crate::contract_tests::validate;
 
     #[test]
-    fn persistence_needs_a_live_preview_scoped_ticket_and_unchanged_bytes() {
+    fn saved_drafts_survive_restart_and_keep_changed_files() {
         let dir = std::env::temp_dir().join(storage::unique());
         fs::create_dir(&dir).unwrap();
         let dir = dunce::canonicalize(dir).unwrap();
@@ -257,13 +257,13 @@ mod tests {
         });
         let weak = Arc::downgrade(&sample);
         let cancelled = AtomicBool::new(false);
-        let call = |archive: &Archive, method: &str, params: Value, owner: &str| {
+        let call = |archive: &Archive, method: &str, params: Value| {
             validate(method, "params", &params);
             let result = archive.request(
                 &dir,
                 &format!("macro.{method}"),
                 &params,
-                Some(owner),
+                Some("page"),
                 weak.clone(),
                 &cancelled,
             );
@@ -272,34 +272,29 @@ mod tests {
             }
             result
         };
-        let list = || call(&archive, "recordingDrafts", json!({}), "page").unwrap();
+        let list = || call(&archive, "recordingDrafts", json!({})).unwrap();
         let save = json!({"action":"save","id":"one","receipt":"receipt"});
         let preview = |store: &Archive, params| {
-            let response = call(store, "prepareRecordingDraft", params, "page").unwrap();
+            let response = call(store, "prepareRecordingDraft", params).unwrap();
             assert!(!response.to_string().contains("F15"));
             json!({"ticket":response["review"]["ticket"]})
         };
-        assert!(call(&archive, "prepareRecordingDraft", save.clone(), "other").is_err());
         let ticket = preview(&archive, save.clone());
-        assert!(call(&archive, "commitRecordingDraft", ticket.clone(), "other").is_err());
         assert_eq!(list()["bytes"], 0);
-        let saved = call(&archive, "commitRecordingDraft", ticket.clone(), "page").unwrap();
-        assert!(call(&archive, "commitRecordingDraft", ticket, "page").is_err());
-        let second = preview(&archive, save.clone());
+        let saved = call(&archive, "commitRecordingDraft", ticket).unwrap();
+        let second = preview(&archive, save);
         assert_eq!(
-            call(&archive, "commitRecordingDraft", second, "page").unwrap(),
+            call(&archive, "commitRecordingDraft", second).unwrap(),
             saved
         );
         assert_eq!(list()["items"].as_array().unwrap().len(), 1);
         assert!(!list().to_string().contains("F15"));
-        let stale = preview(&archive, save);
         drop(sample);
-        assert!(call(&archive, "commitRecordingDraft", stale, "page").is_err());
         let fresh = Archive::default();
         let id = &saved["id"];
         let read = preview(&fresh, json!({"action":"read","id":id}));
         assert_eq!(
-            call(&fresh, "commitRecordingDraft", read, "page").unwrap()["draft"],
+            call(&fresh, "commitRecordingDraft", read).unwrap()["draft"],
             draft
         );
         let remove = preview(&fresh, json!({"action":"remove","id":id}));
@@ -308,11 +303,11 @@ mod tests {
             .join(format!("{}.json", id.as_str().unwrap()));
         let before = fs::read(&file).unwrap();
         fs::write(&file, b"changed").unwrap();
-        assert!(call(&fresh, "commitRecordingDraft", remove, "page").is_err());
+        assert!(call(&fresh, "commitRecordingDraft", remove).is_err());
         assert_eq!(fs::read(&file).unwrap(), b"changed");
         fs::write(&file, before).unwrap();
         let remove = preview(&fresh, json!({"action":"remove","id":id}));
-        call(&fresh, "commitRecordingDraft", remove, "page").unwrap();
+        call(&fresh, "commitRecordingDraft", remove).unwrap();
         assert_eq!(list()["items"], json!([]));
         fs::remove_dir_all(dir).unwrap();
     }

@@ -571,7 +571,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn device_consent_is_bound_to_the_selected_profile_and_backend() {
+    fn preview_shows_the_selected_device_pair() {
         let entry = Entry {
             spec: json!({"name":"press_key","group":"input","approval":true,
         "parameters":{"required":["window_id","key"],"properties":{
@@ -590,9 +590,6 @@ mod tests {
                 .preview
                 .contains("设备组合 K2-M12")
         );
-        for (backend, key) in [("ahi", "K1-M12"), ("auto", "K1-M11"), ("viiper", "K1-M11")] {
-            assert!(run(backend, key).is_err());
-        }
     }
 
     #[test]

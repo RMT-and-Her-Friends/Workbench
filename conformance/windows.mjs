@@ -309,7 +309,11 @@ function reviewDecision(run,{kind,text}){
     run.reviews.push({kind,text})
     const expected=run.expectedDraft
     delete run.expectedDraft
-    return !!expected&&text.replaceAll('\r\n','\n').replace(/内容指纹　[a-f0-9]{64}\n/,'')===expected
+    const actual=text.replaceAll('\r\n','\n').replace(/内容指纹　[a-f0-9]{64}\n/,'')
+    if(expected?.includes('在本机宏服务私有目录保存原始录制，直到手动删除')){
+      return actual.replace(/\n草稿 [a-f0-9]{64} · [1-9]\d{0,3} 字节\n/,'\n草稿 <本次录制> · <长度> 字节\n')===expected
+    }
+    return !!expected&&actual===expected
   }
   if(reviewPipe&&process.env.RMT_TEST_SUITE==='assist'&&typeof text==='string'&&['binding','prepared'].includes(kind)){
     text=text.replaceAll('\r\n','\n')

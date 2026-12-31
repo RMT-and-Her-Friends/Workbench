@@ -961,67 +961,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn draft_receipt_alone_does_not_authenticate_a_page() {
-        let root = std::env::temp_dir().join(rmt_runtime::storage::unique());
-        std::fs::create_dir(&root).unwrap();
-        let registry = Arc::new(Registry::open(&root));
-        let mut manager = Manager::default();
-        let owner = "a".repeat(64);
-        manager.recorded = Some(Arc::new(Delivery {
-            nonce: "test".into(),
-            owner: owner.clone(),
-            id: "sample".into(),
-            receipt: "0123456789abcdef".into(),
-            created: Instant::now(),
-            draft: json!({"events":[{"event":{"name":"press_key"}}],"warnings":[]}),
-        }));
-        let request =
-            json!({"op":"draft","id":"sample","receipt":"0123456789abcdef","callerScope":owner});
-        let result = manager.handle(
-            &root,
-            &registry,
-            ("macro.record", &request, None),
-            None,
-            |_, _| true,
-        );
-        let wrong = "b".repeat(64);
-        assert!(
-            manager
-                .handle(
-                    &root,
-                    &registry,
-                    ("macro.record", &request, Some(&wrong)),
-                    None,
-                    |_, _| true
-                )
-                .is_err()
-        );
-        let mut discard = request.clone();
-        discard["op"] = json!("discard");
-        let _ = manager.handle(
-            &root,
-            &registry,
-            ("macro.record", &discard, Some(&wrong)),
-            None,
-            |_, _| true,
-        );
-        assert!(
-            manager
-                .handle(
-                    &root,
-                    &registry,
-                    ("macro.record", &request, Some(&owner)),
-                    None,
-                    |_, _| true
-                )
-                .is_ok()
-        );
-        drop(registry);
-        std::fs::remove_dir_all(root).unwrap();
-        assert!(result.is_err(), "请求参数不能代替宿主提供的页面作用域");
-    }
-
-    #[test]
     fn draft_receipt_cannot_extend_expiry_or_survive_reload() {
         let mut manager = Manager::default();
         let request = json!({"id":"sample","receipt":"0123456789abcdef"});

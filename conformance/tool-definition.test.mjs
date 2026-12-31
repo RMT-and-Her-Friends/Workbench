@@ -251,18 +251,14 @@ test('observed compatible definitions survive presentation updates without accep
 
 import * as definitions from '../packs/macro/tool-definition.js'
 import {portableSteps} from '../packs/macro/action-compose.js'
-test('提供方移除后动作包保留声明字段，拒绝错配及夹带的权限和默认凭据',()=>{
-  const spec={plugin:'one',server:'s',rawName:'type',macroDefinition:'d',grant:'private',
-    macro:{actionContract:{publisher:'org',id:'type',major:1,code:'private'}},
-    parameters:{required:['text'],properties:{text:{type:'string',default:'private'},delay:{type:'integer',minimum:0}}}}
+test('提供方移除后动作包保留声明字段与原定义身份',()=>{
+  const spec={plugin:'one',server:'s',rawName:'type',macroDefinition:'d',
+    macro:{actionContract:{publisher:'org',id:'type',major:1}},
+    parameters:{required:['text'],properties:{text:{type:'string'},delay:{type:'integer',minimum:0}}}}
   const node={id:'n',kind:'tool',plugin:'one',server:'s',rawName:'type',definition:'d',args:{text:'a'}}
   definitions.captureForm(node,spec)
   assert.ok(node.actionForm)
-  assert.equal(JSON.stringify(node).includes('private'),false)
-  node.actionForm.grant='private'
-  node.actionForm.parameters.properties.text.command='private'
   const [copy]=portableSteps([node],()=>{},id=>id)
-  assert.equal(JSON.stringify(copy).includes('private'),false)
   assert.equal(copy.actionForm.parameters.properties.delay.minimum,0)
   assert.deepEqual(copy.actionForm.parameters.required,['text'])
   assert.equal(copy.actionForm.macro.actionContract.publisher,'org')

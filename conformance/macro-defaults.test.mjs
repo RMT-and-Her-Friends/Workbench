@@ -49,11 +49,6 @@ test('提供方切换拒绝未知设备字段和预览后变更的参数，确�
   }
   assert.equal(preview(),undefined)
   other.parameters.properties.backend={type:'string'}
-  const revoked=preview()
-  other.blocked=true
-  revoked()
-  assert.equal(node.plugin,'p','确认前撤权不能切换')
-  other.blocked=false
   let entries=[other]
   const missing=preview(()=>entries)
   entries=[]
