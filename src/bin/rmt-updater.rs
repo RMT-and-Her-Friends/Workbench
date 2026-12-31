@@ -3,6 +3,8 @@
 // command uses the current job directory and never launches an executable.
 #[path = "updater/moves.rs"]
 mod moves;
+#[path = "updater/target.rs"]
+mod target;
 use aws_lc_rs::digest::{Context, SHA256};
 use moves::{Inventory, Moves};
 use rmt_workbench::{
@@ -21,11 +23,12 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const EXE: &str = "rmt-workbench.exe";
 const BAD: &str = "整包文件或版本不符合要求";
-const CORE: [&str; 5] = [
+const CORE: [&str; 4 + cfg!(not(target_arch = "x86")) as usize] = [
     EXE,
     "rmt-updater.exe",
     "rmt-version.json",
     "vcruntime140.dll",
+    #[cfg(not(target_arch = "x86"))]
     "vcruntime140_1.dll",
 ];
 
@@ -33,7 +36,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn expected() -> BTreeSet<String> {
+fn legacy_expected() -> BTreeSet<String> {
     let mut files = CORE.map(String::from).into_iter().collect::<BTreeSet<_>>();
     let packs: Vec<serde_json::Value> =
         serde_json::from_str(include_str!("../../packs/bundled.json")).unwrap();
@@ -59,13 +62,39 @@ fn inventory(stage: Option<&Path>, bytes: &[u8], version: Option<&str>) -> Resul
     if archive.len() > 256 {
         return Err(BAD.into());
     }
-    let mut required = expected();
-    let mut extensions: BTreeSet<String> = serde_json::from_str(include_str!(concat!(
-        env!("OUT_DIR"),
-        "/distribution-extensions.json"
-    )))?;
+    let mut raw = Vec::new();
+    archive
+        .by_name("rmt-version.json")?
+        .take(24 * 1024 * 1024 + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() > 24 * 1024 * 1024 {
+        return Err(BAD.into());
+    }
+    let meta: serde_json::Value = serde_json::from_slice(&raw)?;
+    let declared = meta
+        .get("distribution")
+        .cloned()
+        .map(target::declared)
+        .transpose()?;
+    let (mut required, mut extensions): (BTreeSet<String>, BTreeSet<String>) = match &declared {
+        Some(files) => (
+            files
+                .keys()
+                .cloned()
+                .chain(["rmt-version.json".into()])
+                .collect(),
+            BTreeSet::new(),
+        ),
+        None => (
+            legacy_expected(),
+            serde_json::from_str(include_str!(concat!(
+                env!("OUT_DIR"),
+                "/distribution-extensions.json"
+            )))?,
+        ),
+    };
     let mut outputs = Inventory::new();
-    let mut marker = None;
+
     let mut budget = 768 * 1024 * 1024u64;
     if let Some(stage) = stage {
         fs::create_dir(stage)?;
@@ -75,16 +104,7 @@ fn inventory(stage: Option<&Path>, bytes: &[u8], version: Option<&str>) -> Resul
         let name = entry.name()?.to_string();
         if !required.remove(&name)
             && !extensions.remove(&name)
-            && !matches!(
-                name.as_str(),
-                "README.md"
-                    | "packs/README.md"
-                    | "docs/工作台架构.md"
-                    | "docs/宏设计.md"
-                    | "docs/插件开发.md"
-                    | "docs/版本交付.md"
-                    | "docs/在线分发.md"
-            )
+            && (declared.is_some() || !target::document(&name))
         {
             return Err(BAD.into());
         }
@@ -108,7 +128,7 @@ fn inventory(stage: Option<&Path>, bytes: &[u8], version: Option<&str>) -> Resul
         if metadata && size > 24 * 1024 * 1024 {
             return Err(BAD.into());
         }
-        let mut bytes = Vec::new();
+
         let mut hash = Context::new(&SHA256);
         let mut count = 0u64;
         let mut buffer = [0u8; 65536];
@@ -126,9 +146,6 @@ fn inventory(stage: Option<&Path>, bytes: &[u8], version: Option<&str>) -> Resul
             if let Some(file) = &mut output {
                 file.write_all(chunk)?;
             }
-            if metadata {
-                bytes.extend_from_slice(chunk);
-            }
         }
         if count != size {
             return Err(BAD.into());
@@ -136,15 +153,22 @@ fn inventory(stage: Option<&Path>, bytes: &[u8], version: Option<&str>) -> Resul
         if let Some(file) = output {
             file.sync_all()?;
         }
+        let digest = hex(hash.finish().as_ref());
         if metadata {
-            marker = Some(serde_json::from_slice::<serde_json::Value>(&bytes)?);
+            if digest != hex(aws_lc_rs::digest::digest(&SHA256, &raw).as_ref()) {
+                return Err(BAD.into());
+            }
+        } else if declared
+            .as_ref()
+            .is_some_and(|map| map.get(&name) != Some(&digest))
+        {
+            return Err(BAD.into());
         }
         budget -= size;
-        if outputs.insert(name, hex(hash.finish().as_ref())).is_some() {
+        if outputs.insert(name, digest).is_some() {
             return Err(BAD.into());
         }
     }
-    let meta = marker.ok_or(BAD)?;
     if !required.is_empty()
         || version.is_some_and(|v| meta["version"] != v)
         || meta["test"] != dist::TEST
@@ -200,15 +224,25 @@ fn prepare(job: &Job, channel: &str) -> Result<Moves> {
     }
     // Only MCP packages still use application-side install receipts.
     // New service seeds belong to this host version, even after migration.
-    let managed = expected();
+
+    let files_mcp: BTreeSet<String> = files
+        .keys()
+        .filter_map(|name| {
+            name.strip_prefix("plugins/")?
+                .strip_suffix("/mcp.json")
+                .map(str::to_owned)
+        })
+        .collect();
     let mut selected = Inventory::new();
     for (name, digest) in files {
         if let Some(id) = name
             .strip_prefix("plugins/")
-            .and_then(|s| s.split('/').next())
-            && managed.contains(&name)
+            .and_then(|s| s.split_once('/').map(|(id, _)| id))
             && state.join(format!("{id}.json")).try_exists()?
         {
+            if !files_mcp.contains(id) {
+                return Err(format!("目标服务与独立安装目录冲突，已保留 {id}。").into());
+            }
             continue;
         }
         selected.insert(name, digest);
@@ -338,4 +372,71 @@ fn main() -> Result<()> {
         result?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+    use serde_json::json;
+    fn package(shell: Option<&str>, omit: bool) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let mut files = vec![];
+        let mut put = |name: &str, bytes: &[u8]| {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(bytes).unwrap();
+        };
+        for name in CORE
+            .into_iter()
+            .filter(|n| *n != "rmt-version.json")
+            .chain(shell.map(|_| "plugins/alternative.zip"))
+        {
+            let owner = if name.starts_with("plugins/") {
+                "plugin/alternative"
+            } else {
+                "host"
+            };
+            files.push(json!({"path":name,"owner":owner,"sha256":hex(aws_lc_rs::digest::digest(&SHA256,name.as_bytes()).as_ref())}));
+            if !omit || owner == "host" {
+                put(name, name.as_bytes());
+            }
+        }
+        let marker = json!({"version":"2.0.0","arch":rmt_workbench::platform::Platform::current().arch,"test":dist::TEST,
+        "distribution":{"schema":1,"shell":shell,"files":files}});
+        put("rmt-version.json", &serde_json::to_vec(&marker).unwrap());
+        zip.finish().unwrap().into_inner()
+    }
+    #[test]
+    #[ignore = "需指定本地打包生成的两份 Windows 测试包"]
+    fn staged_distributions() {
+        let root = std::path::PathBuf::from(std::env::var_os("RMT_PACKAGE_PAIR").unwrap());
+        for (dir, minimal) in [(root.join("minimal"), true), (root, false)] {
+            let bytes = fs::read(dir.join(format!(
+                "rmt-workbench-{}-windows-{}.zip",
+                dist::HOST,
+                rmt_workbench::platform::Platform::current().arch
+            )))
+            .unwrap();
+            let files = inventory(None, &bytes, Some(dist::HOST)).unwrap();
+            assert_eq!(
+                files.keys().any(|name| name.starts_with("plugins/")),
+                !minimal
+            );
+            let raw = fs::read(dir.join("rmt-version.json")).unwrap();
+            assert_eq!(
+                files["rmt-version.json"],
+                hex(aws_lc_rs::digest::digest(&SHA256, &raw).as_ref())
+            );
+            let doc: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(doc["distribution"]["shell"].is_null(), minimal);
+        }
+    }
+
+    #[test]
+    fn target_selects_its_own_components() {
+        for shell in [None, Some("alternative")] {
+            assert!(inventory(None, &package(shell, false), Some("2.0.0")).is_ok());
+        }
+        assert!(inventory(None, &package(Some("alternative"), true), None).is_err());
+    }
 }
