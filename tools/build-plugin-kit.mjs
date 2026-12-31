@@ -42,10 +42,12 @@ try{
   mkdirSync(path.join(root,'dist'),{recursive:true})
   const trial=process.argv[2]==='--trial'
   if(trial){
+    add('checkpoint.exe',readFileSync(process.argv[5]))
+    add('checkpoint.sha256',process.argv[6])
     add('trial.exe',readFileSync(process.argv[3]))
     add('trial.sha256',process.argv[4])
   }
-  const output=path.join(root,'dist',trial?'rmt-plugin-kit-1.3.0-windows.zip':'rmt-plugin-kit-1.3.0.zip')
+  const output=path.join(root,'dist',trial?'rmt-plugin-kit-1.4.0-windows.zip':'rmt-plugin-kit-1.4.0.zip')
   zipFiles(dir,output,entries)
   console.log(output)
 }finally{

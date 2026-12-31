@@ -12,7 +12,7 @@ import {launch,until} from '../helpers/windows.mjs'
 
 assert.match(process.env.RMT_ARCHITECTURE_DESKTOP||'',/^RmtArchitecture-/)
 assert.equal(process.env.RMT_REVIEW_FIXTURES,'1')
-const archive=path.resolve('dist/rmt-plugin-kit-1.3.0-windows.zip')
+const archive=path.resolve('dist/rmt-plugin-kit-1.4.0-windows.zip')
 assert.ok(existsSync(archive),'请先运行 npm run package:plugin-trial')
 const source=path.dirname(process.env.RMT_WORKBENCH_EXE)
 const base=mkdtempSync(path.join(os.tmpdir(),'rmt-delivery-'))
@@ -32,7 +32,7 @@ const run=(...args)=>execFileSync(process.execPath,[cli,...args],opts)
 const evidence={windows:os.release(),node:process.version,kit:digest(archive),trials:[],installs:[],counts:[]}
 const builtin=process.env.RMT_TEST_SUITE==='agent-delivery'
 const title=builtin?'任务计数':'交付验收计数'
-async function trial(input,modify){
+async function trial(input,modify,version='1.0.1'){
   const child=spawn(process.execPath,[cli,'--json','trial',input],{...opts,stdio:['pipe','pipe','inherit']})
   const exited=once(child,'exit')
   const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]()
@@ -54,7 +54,7 @@ async function trial(input,modify){
       modify()
       child.stdin.write('\n')
     }
-    await verify('1.0.1')
+    await verify(version)
   }finally{
     clearTimeout(timer)
     child.stdin.end('q\n')
@@ -138,19 +138,35 @@ async function receive(label,port,withTasks){
     assert.ok(record.version)
     if(await ui.eval('document.body.classList.contains("collapsed")'))await button('sidebar-toggle')
     if(withTasks)await ui.wait('!!'+q('[data-task-center]'))
+    if(label==='hidden'){
+      const hidden=path.join(project,'hidden.zip')
+      evidence.hidden=digest(hidden)
+      await install('task-meter',hidden,evidence.hidden)
+      await ui.wait(meters+'[0]?.hidden===true')
+      await (await import('./agent-project.mjs')).verifyTimers(ui,meters,true)
+      return
+    }
     if(withTasks&&builtin){
       const {develop}=await import('./agent-project.mjs')
-      const archive=path.resolve('dist/plugin-agent-1.0.0.zip')
+      const archive=path.resolve('dist/plugin-agent-1.1.0.zip')
       evidence.agent=digest(archive)
       await install('plugin-agent',archive,evidence.agent)
-      await develop({ui,zip,run,evidence,disable:async()=>{
+      await develop({ui,zip,run,trial,evidence,installControl:async()=>{
+        await ui.eval("document.querySelector('.workspace-tabs button').click();true")
+        evidence.zip=digest(zip)
+        await install('task-meter',zip,evidence.zip)
+        await ui.workspace('plugin-agent')
+      },disable:async()=>{
         await ui.eval("document.querySelector('.workspace-tabs button').click();true")
         await button('updates')
         await toggle('plugin-agent',false)
       }})
-      evidence.zip=digest(zip)
-    }
-    await install('task-meter',zip,evidence.zip)
+      const installed=(await rpc('updates.status')).plugins.find(p=>p.name==='task-meter')
+      assert.equal(installed.stamp,record.stamp)
+      assert.equal(installed.enabled,true)
+      assert.equal(installed.version,'1.0.1')
+      assert.equal(await ui.eval(meters+'[0].textContent'),'进行中 0')
+    }else await install('task-meter',zip,evidence.zip)
     if(!withTasks){
       for(const enable of [false,true]){
         await button('updates')
@@ -209,7 +225,7 @@ try{
   evidence.before=snapshot()
   mkdirSync(kit)
   execFileSync('tar.exe',['-xf',archive,'-C',kit],opts)
-  evidence.versions={kit:'1.3.0',demo:JSON.parse(readFileSync(path.join(kit,'examples/task-demo/plugin.json'))).version}
+  evidence.versions={kit:'1.4.0',demo:JSON.parse(readFileSync(path.join(kit,'examples/task-demo/plugin.json'))).version}
   for(const name of ['rmt-workbench-ui','rmt-task-center']){
     const data=execFileSync('tar.exe',['-xOf',path.join(source,'plugins',name+'.zip'),'plugin.json'],opts)
     evidence.versions[name]=JSON.parse(data).version
@@ -244,6 +260,7 @@ try{
   evidence.demo=digest(demo)
   await receive('test',9672,true)
   await receive('recipient',9673,false)
+  if(builtin)await receive('hidden',9674,false)
   assert.notEqual(evidence.installs[0].stamp,evidence.installs[1].stamp)
   assert.equal(digest(zip),evidence.zip)
   evidence.after=snapshot()

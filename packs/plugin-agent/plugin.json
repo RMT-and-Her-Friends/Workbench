@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "plugin-agent",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "displayName": "插件开发 Agent",
   "description": "用模型创建与修改任务计数插件。在本机保存源码和 ZIP，使用独立工作台试运行。",
   "extensions": {
@@ -15,7 +15,7 @@
         "views": ["content"],
         "uses": {"pluginagent":1},
         "servicePermissions": {"pluginagent":["pluginagent.model","pluginagent.project"]},
-        "modules": ["templates.js","inspect.js","meter.js"]
+        "modules": ["templates.js","inspect.js","meter.js","projects.js"]
       },
       "runtimeService": {
         "api":1,
@@ -25,6 +25,16 @@
         "contract":{
           "requires":["pluginagent.project"],
           "operations":{
+            "project":{
+              "write":true,"timeout":180000,
+              "approval":{"kind":"action","field":"action","target":"folder","choices":{
+                "open":"读取任务计数源码和本地检查点，不授权模型发送。",
+                "compare":"读取目标检查点和现有源码以比较差异。",
+                "keep":"保留当前两个源码文件的检查点，打包并隔离试运行。",
+                "save":"修改当前项目的计数显示和版本，保留检查点并隔离试运行。",
+                "restore":"恢复已比较的 plugin.json 和 main.js，保留其他文件并隔离试运行。"
+              }}
+            },
             "plan":{"requires":["pluginagent.model"],"write":true,"timeout":60000},
             "build":{"requires":["pluginagent.project"],"write":true,"timeout":60000},
             "stop":{"requires":["pluginagent.project"],"write":true,"timeout":20000}
