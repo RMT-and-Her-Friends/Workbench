@@ -117,3 +117,13 @@ test('a dependency recheck identifies changed bindings without rewriting definit
   ])
   assert.deepEqual(items,saved)
 })
+
+test('独立动作离线时按已保存的图片字段随包导出和恢复',async()=>{
+  const {captureForm}=await import('../packs/macro/tool-definition.js')
+  const node={kind:'tool',plugin:addon.plugin,server:addon.server,rawName:addon.rawName,definition:'v1',args:{sample:file,note:file}}
+  captureForm(node,{...addon,parameters:{properties:{sample:{type:'string'},note:{type:'string'}}}})
+  const data={items:[{kind:'macro',steps:[node]}]}
+  const {bundle}=packImages(data,[],[file])
+  const copy=unpackImages(bundle.items,[],[resource],[other])
+  assert.deepEqual(copy[0].steps[0].args,{sample:other,note:file})
+})

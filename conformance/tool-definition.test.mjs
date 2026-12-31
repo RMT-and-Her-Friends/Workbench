@@ -270,3 +270,24 @@ test('提供方移除后动作包保留声明字段与原定义身份',()=>{
   assert.equal(old.actionForm,undefined)
   assert.equal(definitions.sameDefinition(copy,{...spec,macroDefinition:'new',definition:'new'}),false)
 })
+
+test('勾选迁移与按差异撤销保留后来无关的修改',async()=>{
+  const {undoMigration}=await import('../packs/macro/definition-migration.js')
+  const items=['one','two','three'].map(id=>({id,kind:'macro',steps:[{
+    id:'step',kind:'tool',plugin:wait.plugin,server:wait.server,rawName:wait.rawName,definition:wait.definition,args:{ms:3}
+  }]}))
+  const plan=definitionMigration(items,[prior])
+  const saved=plan.apply(new Set([0,2]))
+  assert.deepEqual(items.map(m=>m.steps[0].definition),[wait.macroDefinition,wait.definition,wait.macroDefinition])
+  items[0].steps[0].args.ms=7
+  items[2].name='后来改名'
+  items.reverse()
+  const undo=undoMigration(items,saved)
+  assert.equal(undo.changes.length,1)
+  assert.equal(undo.conflicts.length,1)
+  undo.apply()
+  assert.equal(items[0].steps[0].definition,wait.definition)
+  assert.equal(items[0].name,'后来改名')
+  assert.equal(items[2].steps[0].args.ms,7)
+  assert.equal(items[2].steps[0].definition,wait.macroDefinition)
+})

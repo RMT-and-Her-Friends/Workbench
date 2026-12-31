@@ -1,5 +1,5 @@
 import {stepTools,walkSteps} from './action-links.js'
-import {bindingIssue,toolIdentity as identity} from './tool-definition.js'
+import {bindingIssue,offlineForm,toolIdentity as identity} from './tool-definition.js'
 
 // A package reference is only meaningful in an image slot. A matching string
 // in notes, scripts, variable values or arbitrary nested JSON stays literal.
@@ -63,7 +63,7 @@ export function inspectPackage(items,tools,inventory){
     const spec=need(step,role)
     if(role==='implicit')return
     const a=step.args||{},fields=new Set()
-    for(const [key,editor] of Object.entries(spec?.macro?.editors??{}))if(editor==='image-picker')fields.add(key)
+    for(const [key,editor] of Object.entries((spec??offlineForm(step))?.macro?.editors??{}))if(editor==='image-picker')fields.add(key)
     if(step.plugin==='rmt-vision'&&step.server==='vision'){
       fields.add('path')
       if(['find_image','find_scaled_image'].includes(step.rawName))fields.add('template_path')

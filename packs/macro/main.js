@@ -29,7 +29,7 @@ import {hotkeyName} from './hotkeys.js'
 import {runArgs,actionIssue,definitionIssue} from './action.js'
 import {actionLibrary} from './action-library.js'
 import {stepHistory} from './history.js'
-import {definitionMigration} from './definition-migration.js'
+import {definitionMigration,undoMigration} from './definition-migration.js'
 import {pluginImpact} from './plugin-impact.js'
 import {restoredItems,showVersions} from './versions.js'
 import {hasExecutable,macroToolSteps} from './action-links.js'
@@ -410,6 +410,7 @@ export function reviewPlugin(plugin){
     }:null
   }
 }
+let lastMigration=null
 export function checkTools(plugin){
   if(!library||!catalogReady||linkedSave)return
   find('#tool-menu:popover-open')?.hidePopover()
@@ -417,6 +418,7 @@ export function checkTools(plugin){
   const plan=definitionMigration(library.items,tools,plugin)
   const {changes,issues}=plan
   const owners=new Set(changes.map(c=>c.item))
+  const selected=new Set(changes.map(c=>c.index))
   const stale=()=>stamp!==state.version||catalog!==catalogVersion
   const obsolete='宏库或工具列表已变化，请重新核对。'
   const content=h('div','ma-preview',h('p','',changes.length?
@@ -427,8 +429,22 @@ export function checkTools(plugin){
   function section(rows,label,open){
     if(!rows.length)return
     const list=h('div','ma-selection')
-    for(const {item,node,step,where,reason} of rows){
+    for(const {item,node,step,where,reason,index} of rows){
       const line=h('div','',h('bdi','',labels.get(item.id)+' · '+where+' · '+node.plugin+' / '+node.rawName))
+      if(rows===changes){
+        const check=h('input')
+        check.type='checkbox'
+        check.dataset.role='macro-migrate-select'
+        check.checked=true
+        check.ariaLabel='迁移 '+line.textContent
+        check.onchange=()=>{
+          if(check.checked)selected.add(index)
+          else selected.delete(index)
+          apply.disabled=!selected.size
+          apply.textContent='迁移已选引用（'+selected.size+'）'
+        }
+        line.prepend(check)
+      }
       if(reason){
         const jump=button('macro-tool-review',reason+' ›',()=>{
           d.close()
@@ -451,27 +467,58 @@ export function checkTools(plugin){
     content.append(h('p','','以下步骤可能受失败处理规则变化影响。次数和间隔保持原值。请核对原操作记录与实际目标，再决定是否继续。此预览不会改变设置或授权。'))
     section(plan.failures,'核对写入重试和结果未知时的处理',true)
   }
-  section(changes,'兼容的旧定义',!issues.length)
-  const apply=button('macro-migrate-tools','迁移兼容引用',()=>{
+  section(changes,'兼容的旧定义 · 可逐项勾选',true)
+  function submit(affected,build,commit,message){
     d.close()
     exclusively(async()=>{
       if(stale())throw new Error(obsolete)
       if(runs.busy)throw new Error('请等宏和异步任务停止后再迁移。')
       const draft=structuredClone(library)
-      definitionMigration(draft.items,tools,plugin).apply()
+      build(draft.items)
       await stage('macro.put',{library:draft,checkpoint:'bulk'},()=>{
-        plan.apply()
-        for(const item of owners){
+        commit()
+        for(const item of affected){
           history.synchronize(item)
           runs.forget(item)
         }
         globalFind.invalidate()
         render()
-        notify('已迁移 '+changes.length+' 处引用。可从「历史版本与回收站」恢复。')
+        notify(message)
       })
     }).catch(error=>notify(error.detail||error.message))
+  }
+  const apply=button('macro-migrate-tools','迁移已选引用（'+selected.size+'）',()=>{
+    const picked=new Set(selected)
+    if(!picked.size)return
+    const affected=new Set(changes.filter(c=>picked.has(c.index)).map(c=>c.item))
+    submit(affected,items=>definitionMigration(items,tools,plugin).apply(picked),()=>{
+      lastMigration=plan.apply(picked)
+    },'已迁移 '+picked.size+' 处引用。在本窗口重新打开「核对宏工具」可撤销最近一次迁移。')
   })
-  content.append(h('div','ma-buttons',button('','关闭',()=>d.close()),changes.length?apply:null))
+  const actions=h('div','ma-buttons',button('','关闭',()=>d.close()),changes.length?apply:null)
+  if(lastMigration&&!plugin){
+    const saved=lastMigration
+    const undo=undoMigration(library.items,saved)
+    const count=undo.changes.length
+    const details=h('details','mp-section',h('summary','','撤销本窗口上次迁移 · 可恢复 '+count+' 处，冲突 '+undo.conflicts.length+' 处'))
+    for(const {item,record} of undo.changes)
+      details.append(h('p','',labels.get(item.id)+' · '+record.where+' · '+record.tool))
+    if(undo.conflicts.length){
+      details.open=true
+      details.append(h('p','','以下引用已变动或移除。可保留这些修改并仅撤销其余引用，或关闭此窗口后先自行处理冲突。'))
+      for(const record of undo.conflicts)
+        details.append(h('p','',(labels.get(record.owner)??record.owner)+' · '+record.where+' · '+record.tool))
+    }
+    if(count)details.append(button('macro-migrate-undo','仅撤销未冲突的 '+count+' 处',()=>{
+      const affected=new Set(undo.changes.map(c=>c.item))
+      submit(affected,items=>undoMigration(items,saved).apply(),()=>{
+        undo.apply()
+        lastMigration=undo.conflicts.length?undo.conflicts:null
+      },'已撤销 '+count+' 处定义迁移，其他修改已保留。')
+    }))
+    content.append(details)
+  }
+  content.append(actions)
 }
 function moveItem(item,target,choices,dest){
   const source=library,version=state.version
@@ -536,6 +583,7 @@ function restoreVersion(params){
         }
       }else{
         history.clear()
+        lastMigration=null
         library=result.library
       }
       globalFind.invalidate()
@@ -697,6 +745,7 @@ async function loadLibrary(){
     if(workspaceSignal.aborted)return
     if(loaded.accessWarning)notify(loaded.accessWarning)
     sharedIds=loaded.sharedIds??{}
+    lastMigration=null
     library=loaded.library
     if(loaded.recoverable)notify('未找到当前宏库，可从「历史版本与回收站」找回。')
     state.open(loaded.revision)

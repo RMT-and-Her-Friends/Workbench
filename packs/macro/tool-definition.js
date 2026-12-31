@@ -74,6 +74,11 @@ function formData(source){
   const c=source.macro?.actionContract
   if(typeof c?.publisher==='string'&&typeof c.id==='string'&&Number.isSafeInteger(c.major)&&c.major>0)
     form.macro={actionContract:{publisher:c.publisher,id:c.id,major:c.major}}
+  const images=Object.keys(properties).filter(key=>source.macro?.editors?.[key]==='image-picker')
+  if(images.length){
+    form.macro??={}
+    form.macro.editors=Object.fromEntries(images.map(key=>[key,'image-picker']))
+  }
   return JSON.stringify(form).length<=16384?form:null
 }
 export function captureForm(node,spec){
