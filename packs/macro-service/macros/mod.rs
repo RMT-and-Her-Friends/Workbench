@@ -905,6 +905,14 @@ impl Manager {
                     return Err(error);
                 }
                 self.interrupted(&emit);
+                if !paused
+                    && !self
+                        .triggers
+                        .stops
+                        .can_resume(params["emergencyVersion"].as_u64())
+                {
+                    return Ok(self.triggers.status());
+                }
                 crate::journal::record(
                     "macro",
                     "info",

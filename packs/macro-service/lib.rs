@@ -88,13 +88,34 @@ pub fn serve() -> Result<(), String> {
     let stops = macros::Stops::default();
     stops.begin_page("runtime");
     let inbox = inbox::Inbox::new(stops.clone());
+    // 先立即通知全部运行，再由独立线程保存暂停。即使调度器正等待宿主答复，
+    // 也不占用普通请求队列或阻塞标准输入。宿主仅跟踪本连接最新一轮急停。
     let emergency = stops.clone();
+    let writer = stops.clone();
+    let directory = root.clone();
+    let (notify, wake) = std::sync::mpsc::sync_channel(1);
+    let latest = Arc::new(std::sync::Mutex::new(None::<(u64, Option<String>)>));
+    let notices = latest.clone();
+    let pause_writer = thread::Builder::new()
+        .name("macro-emergency".into())
+        .spawn(move || {
+            while wake.recv().is_ok() {
+                let notice = notices.lock().unwrap().take();
+                if let Some((version, id)) = notice {
+                    let accepted = writer.persist_emergency(&directory, version);
+                    if let Some(id) = id {
+                        native::emit(json!({"emergencyReceipt":id,"accepted":accepted}));
+                    }
+                }
+            }
+        })
+        .map_err(|_| "无法启动宏急停记录线程。")?;
     native::listen_cancellable(move |v, cancelled| {
         if v["emergency"] == true {
-            emergency.emergency();
-            if let Some(id) = v["emergencyReceipt"].as_str() {
-                native::emit(json!({"emergencyReceipt":id,"accepted":true}));
-            }
+            let version = emergency.emergency();
+            let id = v["emergencyReceipt"].as_str().map(str::to_owned);
+            *latest.lock().unwrap() = Some((version, id));
+            let _ = notify.try_send(());
             return;
         }
         if v.get("control").is_some() {
@@ -343,5 +364,6 @@ pub fn serve() -> Result<(), String> {
         }
         reply(&proxy, &request.epoch, request.id, result);
     }
+    pause_writer.join().map_err(|_| "宏急停记录线程已中断。")?;
     Ok(())
 }

@@ -5,6 +5,18 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::Arc;
 
+const PAUSE_FILE: &str = "trigger-pause.json";
+
+impl super::Stops {
+    pub(crate) fn persist_emergency(&self, root: &Path, version: u64) -> bool {
+        let Ok(dir) = super::super::library::directory(root.join("macros")) else {
+            return false;
+        };
+        self.publish_pause(&dir.join(PAUSE_FILE), true, Some(version))
+            .unwrap_or(false)
+    }
+}
+
 const FAILED: &str = "无法保存触发暂停状态，当前保持暂停。请检查宏服务存储并重试。";
 
 pub(super) fn backup(lib: &Value) -> Result<Option<&str>, String> {
@@ -144,7 +156,7 @@ impl Scheduler {
         if self.pause_file.is_some() {
             return;
         }
-        let file = root.join("macros/trigger-pause.json");
+        let file = root.join("macros").join(PAUSE_FILE);
         let paused = match file.try_exists() {
             Ok(false) => false,
             Ok(true) => match storage::read(&file, 16).as_deref() {
@@ -177,11 +189,17 @@ impl Scheduler {
             self.pause(true, running);
         }
         if let Some(file) = &self.pause_file {
-            self.pause_error =
-                storage::write(file, if paused { b"true" } else { b"false" }).is_err();
-            if self.pause_error {
-                self.pause(true, running);
-                return Err(FAILED.into());
+            match self.stops.publish_pause(file, paused, None) {
+                Ok(true) => self.pause_error = false,
+                Ok(false) => {
+                    self.pause(true, running);
+                    return Ok(());
+                }
+                Err(_) => {
+                    self.pause_error = true;
+                    self.pause(true, running);
+                    return Err(FAILED.into());
+                }
             }
         }
         if !paused {
@@ -214,7 +232,7 @@ mod tests {
     fn pause_survives_restart_and_storage_failure_cannot_resume() {
         let root = std::env::temp_dir().join(storage::unique());
         fs::create_dir_all(root.join("macros")).unwrap();
-        let file = root.join("macros/trigger-pause.json");
+        let file = root.join("macros").join(PAUSE_FILE);
         let load = || {
             let mut s = Scheduler::default();
             s.load_pause(&root, false);
@@ -243,6 +261,34 @@ mod tests {
         assert!(s.paused() && s.pause_error);
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn emergency_publication_respects_resume_order_in_both_directions() {
+        let dir = std::env::temp_dir().join(storage::unique());
+        fs::create_dir_all(dir.join("macros")).unwrap();
+        let root = dunce::canonicalize(&dir).unwrap();
+        let mut s = Scheduler::default();
+        s.load_pause(&root, false);
+        let file = root.join("macros/trigger-pause.json");
+
+        // 恢复请求已通过序号核对，实际写入前又收到急停。
+        s.set_user_pause(true, false).unwrap();
+        let first = s.stops.emergency();
+        assert!(s.stops.persist_emergency(&root, first));
+        s.set_user_pause(false, false).unwrap();
+        assert!(s.paused());
+        assert_eq!(fs::read(&file).unwrap(), b"true");
+
+        // 先由调度器保存暂停，随后用户明确恢复。较慢的回执线程不能再次暂停。
+        let latest = s.stops.emergency();
+        assert_eq!(s.stops.take_interrupt(), Some(true));
+        s.interrupted(true, &Default::default(), |_, _| {});
+        s.set_user_pause(false, false).unwrap();
+        assert!(s.stops.persist_emergency(&root, latest));
+        assert!(!s.stops.persist_emergency(&root, first));
+        assert_eq!(fs::read(&file).unwrap(), b"false");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn pause_command_precedes_shared_launch_and_skips_no_other_control() {
         let mut s = Scheduler::default();
