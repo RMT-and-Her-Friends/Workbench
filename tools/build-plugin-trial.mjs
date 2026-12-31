@@ -3,6 +3,7 @@ import {createHash} from 'node:crypto'
 import {copyFileSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs'
 import path from 'node:path'
 import {fileURLToPath} from 'node:url'
+import {workspaceAssets} from './build/workspace-assets.mjs'
 import {packageUI} from './stage-plugins.mjs'
 import {machine,runtimeFiles} from './build/windows-runtime.mjs'
 import {zipFiles} from './plugin-kit/zip.mjs'
@@ -49,7 +50,8 @@ mkdirSync(path.join(project,'bin'),{recursive:true})
 compile(path.join(project,'bin/agent.exe'),['/main:AgentEntry',path.join(agent,'Agent.cs')])
 const manifestAgent=JSON.parse(readFileSync(path.join(agent,'plugin.json')))
 const sources=['plugin.json','layout.html','style.css','main.js',...manifestAgent.extensions['local.rmt.workbench'].frontend.modules]
-for(const file of sources)copyFileSync(path.join(['templates.js','inspect.js'].includes(file)?studio:agent,file),path.join(project,file))
+const shared=workspaceAssets(agent,manifestAgent.extensions['local.rmt.workbench'].frontend)
+for(const file of sources)writeFileSync(path.join(project,file),shared.get(file)??readFileSync(path.join(agent,file)))
 zipFiles(project,path.join(dist,'plugin-agent-'+manifestAgent.version+'.zip'),[...sources,'bin/agent.exe'])
 execFileSync(process.execPath,['tools/build-plugin-kit.mjs','--trial',runner,
   createHash('sha256').update(readFileSync(runner)).digest('hex')],options)

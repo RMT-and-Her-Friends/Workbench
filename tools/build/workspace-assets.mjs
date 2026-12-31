@@ -20,6 +20,11 @@ export function uiModules({frontend,workbench}){
 
 export function workspaceAssets(cwd,entry){
   const assets=new Map()
+  if(path.basename(cwd)==='plugin-agent'){
+    for(const name of ['templates.js','inspect.js']){
+      if(entry.modules?.includes(name))assets.set(name,readFileSync(path.join(cwd,'../plugin-studio',name)))
+    }
+  }
   const {theme,setup}=entry.workspace??{}
   for(const name of [theme,setup]){
     if(name!==undefined&&(!entry.layout||!entry.modules?.includes(name)))
