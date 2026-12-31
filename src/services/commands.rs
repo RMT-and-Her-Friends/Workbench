@@ -137,7 +137,17 @@ impl Hub {
             match rx.recv_timeout(self.wait().min(until - now)) {
                 Ok(mut packet) => {
                     if let Some(error) = packet.get("error") {
-                        return Err(error["detail"].as_str().unwrap_or("服务查询失败。").into());
+                        // 管理协议使用字符串错误。服务可能只返回业务错误码，不能发空回执。
+                        let detail = error["detail"]
+                            .as_str()
+                            .filter(|detail| !detail.trim().is_empty())
+                            .unwrap_or("服务查询失败。");
+                        return Err(match error["code"].as_str() {
+                            Some(code) if crate::domain::valid_tool_id(code) => {
+                                format!("[{code}] {detail}")
+                            }
+                            _ => detail.to_owned(),
+                        });
                     }
                     return Ok(packet["value"].take());
                 }

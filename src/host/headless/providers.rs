@@ -82,7 +82,11 @@ fn command_target_preserves_the_approved_background_provider() {
                 r#"
           import {{serve}} from './service.mjs'
           await serve("meter",1,ctx=>{{
-            ctx.register("read",()=>"{name}")
+            let warming="{name}"==="north"
+            ctx.register("read",()=>{{
+              if(warming){{warming=false;throw ctx.failure("warmingUp","")}}
+              return "{name}"
+            }})
             ctx.on("background",()=>true)
           }})
         "#
@@ -122,6 +126,9 @@ fn command_target_preserves_the_approved_background_provider() {
         assert_eq!(row["target"]["operation"], "read");
         hub.query(json!({"target":row["target"],"params":null}))
     };
+    // 服务可以只给出业务错误码，管理回执仍应清楚表示本次调用失败。
+    let failure = invoke(&mut hub, "north").unwrap_err();
+    assert!(failure.contains("warmingUp"), "{failure:?}");
     assert_eq!(invoke(&mut hub, "north").unwrap(), "north");
     assert_eq!(invoke(&mut hub, "south").unwrap(), "south");
     toggle(&ext, "north", false);
