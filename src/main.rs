@@ -88,7 +88,13 @@ fn check_test_desktop() -> Result<(), Box<dyn std::error::Error>> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(all(windows, feature = "distribution-test"))]
     check_test_desktop()?;
-    let result = launch();
+    let headless = std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == "--headless");
+    let result = launch(headless);
+    if headless {
+        return result;
+    }
     // The updater owns the error UI and the deadline. A modal startup
     // prompt would pin the replacement executable during rollback.
     if std::env::args_os()
@@ -108,7 +114,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     result
 }
 
-fn launch() -> Result<(), Box<dyn std::error::Error>> {
+fn launch(headless: bool) -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args_os()
         .nth(1)
         .is_some_and(|s| s.to_string_lossy().starts_with("--updated="))
@@ -150,15 +156,20 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
         .map(|h| h.join(".private-instance"))
         .unwrap_or(account);
     // Keep the per-user gate shared with older releases and custom data roots.
-    if let Some(owner) = wake::acquire(account.join("instance"))? {
+    if let Some(owner) = wake::acquire(account.join("instance"), !headless)? {
         #[cfg(windows)]
-        webview_runtime::discover();
+        if !headless {
+            webview_runtime::discover();
+        }
         let root = private
             .map_or_else(|| data_home::resolve(&account), Ok)
             .map_err(|e| std::io::Error::new(e.kind(), format!("Resolve data directory ({e})")))?;
         let session = rmt_workbench::session::Session::acquire(root).map_err(|e| {
             std::io::Error::other(format!("Acquire data session ({})", startup_fault(e)))
         })?;
+        if headless {
+            return host::commands::serve(session, owner);
+        }
         window::run(session, owner)?;
     }
     Ok(())

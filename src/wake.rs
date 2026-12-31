@@ -37,7 +37,7 @@ pub struct Owner {
     _lease: File,
 }
 
-pub fn acquire(root: PathBuf) -> io::Result<Option<Owner>> {
+pub fn acquire(root: PathBuf, activate_window: bool) -> io::Result<Option<Owner>> {
     fs::create_dir_all(&root).map_err(|e| startup_error("Create instance directory", e))?;
     let lock =
         open_lease(&root.join("owner.lock")).map_err(|e| startup_error("Open owner.lock", e))?;
@@ -47,6 +47,12 @@ pub fn acquire(root: PathBuf) -> io::Result<Option<Owner>> {
         Err(TryLockError::Error(e)) => Err(startup_error("Lock owner.lock", e)),
     };
     if !attempt()? {
+        if !activate_window {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "已有宿主正在使用此账户，未启动第二个实例。",
+            ));
+        }
         let runtime = Builder::new_current_thread().enable_all().build()?;
         let elected = runtime.block_on(async {
             timeout(TIMEOUT, async {
@@ -200,7 +206,7 @@ mod tests {
         let mut readonly = original.clone();
         readonly.set_readonly(true);
         fs::set_permissions(&path, readonly).unwrap();
-        let owner = acquire(root.clone()).unwrap().unwrap();
+        let owner = acquire(root.clone(), true).unwrap().unwrap();
         let contender = open_lease(&path).unwrap();
         assert!(matches!(
             contender.try_lock(),
@@ -217,11 +223,11 @@ mod tests {
     #[test]
     fn launcher_waiting_for_a_closing_owner_can_take_over_only_after_release() {
         let root = std::env::temp_dir().join(format!("rmt-election-{}", storage::unique()));
-        let owner = acquire(root.clone()).unwrap().unwrap();
+        let owner = acquire(root.clone(), true).unwrap().unwrap();
         // A stale or missing endpoint never grants an extra lease.
         fs::write(root.join(ENDPOINT), b"stale").unwrap();
         let waiting = root.clone();
-        let contender = thread::spawn(move || acquire(waiting).unwrap().unwrap());
+        let contender = thread::spawn(move || acquire(waiting, true).unwrap().unwrap());
         thread::sleep(RETRY * 2);
         assert!(!contender.is_finished());
         drop(owner);
