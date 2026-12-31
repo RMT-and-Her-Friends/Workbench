@@ -45,6 +45,35 @@ impl Management {
     }
 }
 
+// 使用独立空目录执行真实管理命令，不在试运行期间载入用户插件或写入用户任务。
+pub(crate) fn trial(root: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::create_dir(root)?;
+    let bundled = root.join("bundled");
+    std::fs::create_dir(&bundled)?;
+    let core = Management {
+        tasks: tasks::Registry::open(root, || {}),
+        catalog: Catalog::load(root, &bundled, None)?,
+    };
+    let query = |method: &str| {
+        core.execute(Command {
+            id: 1,
+            method: method.into(),
+            params: Value::Null,
+        })
+    };
+    let status = query("host.status")?;
+    if status["version"] != env!("CARGO_PKG_VERSION")
+        || status["minimal"] != true
+        || status["warnings"] != json!([])
+        || query("plugins.list")? != json!([])
+        || query("tasks.snapshot")?["active"] != json!([])
+        || query("host.exit")?["exiting"] != true
+    {
+        return Err("最小宿主管理入口试运行失败。".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn serve(session: Session) -> Result<(), Box<dyn std::error::Error>> {
     let exe = dunce::canonicalize(std::env::current_exe()?)?;
     let app = exe.parent().ok_or("找不到安装目录")?;

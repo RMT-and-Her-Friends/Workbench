@@ -122,6 +122,10 @@ fn launch(headless: bool) -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("Installed version mismatch".into());
     }
+    let minimal_trial = cfg!(minimal_host)
+        && std::env::args_os()
+            .nth(1)
+            .is_some_and(|v| v.to_string_lossy().starts_with("--updated="));
     let account = dirs::data_local_dir()
         .map(|path| path.join(rmt_workbench::config::NAME).join("Workbench"))
         .ok_or("No application data directory")?;
@@ -156,9 +160,9 @@ fn launch(headless: bool) -> Result<(), Box<dyn std::error::Error>> {
         .map(|h| h.join(".private-instance"))
         .unwrap_or(account);
     // Keep the per-user gate shared with older releases and custom data roots.
-    if let Some(owner) = wake::acquire(account.join("instance"), !headless)? {
+    if let Some(owner) = wake::acquire(account.join("instance"), !headless && !minimal_trial)? {
         #[cfg(windows)]
-        if !headless {
+        if !headless && !minimal_trial {
             webview_runtime::discover();
         }
         let root = private
@@ -167,7 +171,17 @@ fn launch(headless: bool) -> Result<(), Box<dyn std::error::Error>> {
         let session = rmt_workbench::session::Session::acquire(root).map_err(|e| {
             std::io::Error::other(format!("Acquire data session ({})", startup_fault(e)))
         })?;
-        if headless {
+        if minimal_trial || headless {
+            if cfg!(minimal_host) {
+                updates::trial::startup(
+                    &session.root,
+                    |_| Err("最小发行不应启动外壳。".into()),
+                    host::commands::trial,
+                )?;
+            }
+            if minimal_trial {
+                return Ok(());
+            }
             // 账户锁由启动层持有，命令处理不依赖桌面唤醒机制。
             return host::commands::serve(session);
         }

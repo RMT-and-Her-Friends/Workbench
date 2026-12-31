@@ -101,7 +101,11 @@ fn tray_hide_requires_a_queued_recording_stop() {
 pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Error>> {
     let root = session.root.clone();
     let mut events = EventLoopBuilder::<host::Event>::with_user_event().build();
-    crate::updates::trial::startup(&root, |state| probe::check(&mut events, state))?;
+    crate::updates::trial::startup(
+        &root,
+        |state| probe::check(&mut events, state),
+        host::commands::trial,
+    )?;
     let builtin = std::env::args_os().skip(1).any(|v| v == "--builtin-ui");
     let ui = Arc::new(Mutex::new(Interface::open(&root, builtin)));
     let assets = ui.clone();

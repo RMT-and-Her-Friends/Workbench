@@ -92,6 +92,13 @@ fn embedded(root: &Path) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
     if meta["version"] != HOST {
         return Err(BAD.into());
     }
+    if cfg!(minimal_host)
+        && (meta["distribution"]["schema"] != 1
+            || meta["distribution"].get("shell") != Some(&Value::Null)
+            || meta.get("workbenchZip").is_some())
+    {
+        return Err(BAD.into());
+    }
     let Some(value) = meta.as_object_mut().and_then(|m| m.remove("workbenchZip")) else {
         return Ok(None);
     };
@@ -103,7 +110,7 @@ fn embedded(root: &Path) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
 fn activate(job: &Job, home: &Path) -> Result<()> {
     let bundled = job.root.join("plugins");
     let staged = job.dir.join("stage/plugins");
-    if dunce::canonicalize(&bundled)? != bundled {
+    if (!cfg!(minimal_host) || bundled.try_exists()?) && dunce::canonicalize(&bundled)? != bundled {
         return Err(BAD.into());
     }
     if let Some((bytes, meta)) = embedded(&job.root)? {
@@ -135,7 +142,11 @@ fn activate(job: &Job, home: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn startup(home: &Path, probe: impl FnOnce(Probe) -> Result<()>) -> Result<()> {
+pub(crate) fn startup(
+    home: &Path,
+    probe: impl FnOnce(Probe) -> Result<()>,
+    management: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
     let root = program()?;
     let token = std::env::args_os()
         .nth(1)
@@ -172,19 +183,24 @@ pub(crate) fn startup(home: &Path, probe: impl FnOnce(Probe) -> Result<()>) -> R
         defaults.package(name)
     })?;
     let shell = embedded(&root)?;
-    let ui = Interface {
-        page: frontend::Frontend::trial(shell.as_ref().map(|(bytes, _)| bytes.as_slice()))?,
-        confirmed: false,
-    };
     storage::write(&job.dir.join("managed"), batch.digest().as_bytes()).map_err(|_| BAD)?;
     interrupt("before-handshake", &job.dir);
-    probe(Probe {
-        ui,
-        context: job.dir.join("webview"),
-        catalog,
-        epoch: None,
-        phase: Phase::Opening,
-    })?;
+    if cfg!(minimal_host) {
+        management(&job.dir.join("management"))?;
+        interrupt("handshake", &job.dir);
+    } else {
+        let ui = Interface {
+            page: frontend::Frontend::trial(shell.as_ref().map(|(bytes, _)| bytes.as_slice()))?,
+            confirmed: false,
+        };
+        probe(Probe {
+            ui,
+            context: job.dir.join("webview"),
+            catalog,
+            epoch: None,
+            phase: Phase::Opening,
+        })?;
+    }
     // A failed old updater cannot clear a new-format locator. A subsequent
     // verified 0.9.7 trial may supersede that exact uncommitted attempt.
     if let Some(prior) = Job::active(&root)?
