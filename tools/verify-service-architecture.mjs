@@ -81,7 +81,7 @@ const binary=readFileSync(exe)
 if(!binary.includes('RMT-DISTRIBUTION-TEST-V1')||!binary.includes('RMT-ARCHITECTURE-REVIEW-V1'))
   throw Error('需要带有独立审批测试通道的调试构建，已停止窗口验收')
 Object.assign(env,{RMT_WORKBENCH_EXE:exe,RMT_TEST_DISTRIBUTION:'1',RMT_REVIEW_FIXTURES:'1'})
-const suites=['headless','execution-grants','independent-plugin','delegation','operation-evidence','errors','service-scheduling','service-bindings','workspace-resilience','service-replacement','platform','compact-shell','workspace-plugins',
+const suites=['headless','rescue','execution-grants','independent-plugin','delegation','operation-evidence','errors','service-scheduling','service-bindings','workspace-resilience','service-replacement','platform','compact-shell','workspace-plugins',
   'recovery','task-center','task-plugin','trigger-gate','macro-access','macro-snapshot','macro-archive','macro-providers','macro-move','macro-upgrade','source-policy','journal','compatibility','flows','plugins','local-advisors']
 const suite=env.RMT_TEST_SUITE
 const selected=suite?suite.split(','):suites

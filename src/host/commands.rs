@@ -273,7 +273,10 @@ impl Management {
             Method::Status => Ok(
                 json!({"mode":"headless","minimal":cfg!(minimal_host),"version":env!("CARGO_PKG_VERSION"),"running":self.running.is_some(),"warnings":catalog.warnings}),
             ),
-            Method::Approvals => Book::open(&self.home).approvals().map(Value::Array),
+            Method::Approvals => match &self.running {
+                Some(runtime) => runtime.extensions.tools.approvals(),
+                None => Book::open(&self.home).approvals().map(Value::Array),
+            },
             Method::Revoke => match &self.running {
                 Some(runtime) => runtime.extensions.tools.revoke_approval(command.params),
                 None => Book::open(&self.home).revoke(command.params),

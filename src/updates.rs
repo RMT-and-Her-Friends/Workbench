@@ -137,6 +137,9 @@ impl Interface {
         }
         self.page.asset(path)
     }
+    pub(crate) fn in_recovery(&self) -> bool {
+        self.confirmed && self.page.recovery()
+    }
     fn status(&self) -> Value {
         self.page.status()
     }

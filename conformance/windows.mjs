@@ -268,6 +268,10 @@ function reviewDecision(run,{kind,text}){
     }
 
   }
+  if(reviewPipe&&process.env.RMT_TEST_SUITE==='rescue'&&kind==='recovery'){
+    run.reviews.push({kind,text})
+    return typeof text==='string'&&/^确认关闭并重新连接以下服务？\n插件　example-service\n内容指纹　[a-f0-9]{64}\n服务　echo\n实例　/.test(text.replaceAll('\r\n','\n'))
+  }
   if(kind==='erase'){
     if(!reviewPipe||process.env.RMT_TEST_SUITE!=='workspace-plugins')return false
     const exact=/^永久清除这一份插件私有资料？\n插件　plain-editor\n资料来源　已卸载\n资料归属　[a-f0-9]{64}\n当前安装指纹　未安装\n范围　1 个文件，共 [0-9]+ 字节\n操作　[a-f0-9]{64}\n/.test(text)

@@ -101,7 +101,9 @@ pub(crate) fn serve(
     // event loop explicitly when an independent interface misses its deadline.
     let mut startup = (!ui.lock().unwrap().confirmed)
         .then(|| Instant::now() + std::time::Duration::from_secs(30));
-    let mut service = crate::updates::Service::new(session.root.clone(), ui, extensions.clone());
+    let recovery_tasks = runtime.tasks.clone();
+    let mut service =
+        crate::updates::Service::new(session.root.clone(), ui.clone(), extensions.clone());
     let restart = service.restart_slot();
     let update_proxy = proxy.clone();
     let pages = runtime.tasks.clone();
@@ -396,6 +398,17 @@ pub(crate) fn serve(
                 params["stamp"].as_str().unwrap_or_default(),
             ),
             "tools.catalog" => Ok(registry.snapshot()),
+            "tools.approvals" | "tools.revoke" => {
+                // 只有宿主自带的恢复页可查看历史安装的免问记录。普通外壳继续走当前安装的策略入口。
+                let current = ui.lock().unwrap();
+                if !current.in_recovery() || !recovery_tasks.in_epoch(&request.epoch) {
+                    Err("请从当前恢复页管理授权。".into())
+                } else if request.method == "tools.approvals" {
+                    registry.approvals()
+                } else {
+                    registry.revoke_approval(request.params)
+                }
+            }
             "tools.policy" => serde_json::from_value(request.params)
                 .map_err(|_| "授权设置无效。".to_owned())
                 .and_then(|change| registry.set_policy(change)),
