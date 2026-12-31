@@ -144,7 +144,7 @@ impl Store {
             if path.extension().is_none_or(|e| e != "json") {
                 continue;
             }
-            let chat = match read_chat(&path, id) {
+            let chat = match super::records::read_record(&path, id) {
                 Ok(Some(chat)) => chat,
                 Ok(None) => continue,
                 Err(_) => {
@@ -152,16 +152,7 @@ impl Store {
                     continue;
                 }
             };
-            if chat["folder"].as_str().unwrap_or("active") != folder {
-                continue;
-            }
-            if chat["messages"].as_array().is_some_and(|list| {
-                list.iter().any(|m| {
-                    m["content"]
-                        .as_str()
-                        .is_some_and(|text| text.to_lowercase().contains(&query))
-                })
-            }) {
+            if chat.matches_query(folder, &query) {
                 matches.push(id.to_owned());
             }
         }

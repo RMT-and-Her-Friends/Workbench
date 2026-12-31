@@ -84,7 +84,7 @@ impl Store {
         }
         let confirmation =
             revision(&serde_json::to_vec(&(scope, base, &entry)).map_err(|_| INVALID)?);
-        let preview = json!({"title":chat["title"],"messages":chat["messages"].as_array().ok_or(BAD_CHAT)?.len(),
+        let preview = json!({"title":chat["title"],"messages":chat["messages"].as_array().ok_or(BAD_CHAT)?.len()+record.paths.iter().map(|b|b.tail.len()).sum::<usize>(),
             "copies":entry.copies.iter().flatten().count(),"confirmation":confirmation});
         Ok((entry, preview))
     }

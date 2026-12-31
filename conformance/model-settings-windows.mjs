@@ -125,6 +125,8 @@ async function installReader(){
             revision=moved.revision
           }
           const reopened=await service.call('read',{id})
+          const branch=await service.call('read',{id,path:reopened.paths[0].id})
+          if(branch.messages.at(-1).content!=='delivered-6'||!reopened.paths[0].pinned)throw Error('归档恢复后丢失回答版本')
           selected={id,revision}
           button.textContent=[search.ids.includes(id),reopened.messages.at(-1).content].join(' ')
           return
@@ -134,6 +136,11 @@ async function installReader(){
         const receipt=await service.call('send',{operationId,id,choice,text:'独立问题'})
         const status=await service.call('status',{operationId})
         const result=await service.call('read',{id})
+        const path=crypto.randomUUID()
+        const regenerated=await service.call('send',{id,operationId:path,choice,text:'独立问题',basis:result.basis,fork:{through:1,name:'另一个回答',pinned:true}})
+        const variant=await service.call('read',{id,path})
+        if(regenerated.state!=='done'||variant.paths[0].id!==path||variant.messages.at(-1).content!=='delivered-6')
+          throw Error('重新生成未创建独立路径')
         button.textContent=[receipt.state,status.state,result.messages.at(-1).content].join(' ')
       }catch(error){button.textContent='错误 '+(error.detail||error.message)}
     }
@@ -239,9 +246,10 @@ try{
   await reader.bind('reader','rmt-conversation-service')
   await reader.click(role('converse'))
   await reader.wait(q(role('converse'))+'.textContent==="done committed delivered-5"')
-  assert.equal(calls.length,5)
+  assert.equal(calls.length,6)
   assert.deepEqual(calls[4].body.messages,[{role:'user',content:'独立问题'}])
   assert.ok(calls[4].second&&!calls[4].body.tools)
+  assert.deepEqual(calls[5].body.messages,[{role:'user',content:'独立问题'}])
   const restored=modelManagement(app)
   await restored.open()
   await restored.action('edit-connection')
@@ -257,13 +265,13 @@ try{
   const offline=modelManagement(app)
   await offline.click(role('converse'))
   await offline.wait(q(role('converse'))+'.textContent==="true delivered-5"')
-  assert.equal(calls.length,5)
+  assert.equal(calls.length,6)
   console.log('通过：独立工作区绑定对话服务，模型连接删除后重启仍可搜索、归档、移入回收站、恢复和读取正文')
   await offline.click(role('converse'))
-  await offline.wait(q(role('converse'))+'.textContent==="确认永久删除 离线核对 2 0"')
+  await offline.wait(q(role('converse'))+'.textContent==="确认永久删除 离线核对 3 0"')
   await offline.click(role('converse'))
   await offline.wait(q(role('converse'))+'.textContent==="cleared 0 0 0"')
-  assert.equal(calls.length,5)
+  assert.equal(calls.length,6)
   console.log('通过：独立工作区预览临时对话清理范围，单独确认后核对永久删除回执和清理状态')
   console.log('PASS restart restores the original binding and connection, deleting it drops later offers')
 }catch(e){

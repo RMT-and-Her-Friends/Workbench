@@ -1,5 +1,6 @@
 //! Compare and publish the chat and its private binding as one record.
 mod exchange;
+mod paths;
 mod purge;
 use super::{BAD_CHAT, CHAT_LIMIT, Store, directory, exists, valid_chat, valid_id};
 use crate::native::receipts::{self, Documents, Write};
@@ -36,6 +37,8 @@ struct Metadata {
     // Distinguish identical writes and deletion followed by re-creation.
     nonce: String,
     recipient: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    paths: Vec<paths::Branch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     imported_through: Option<usize>,
     #[serde(default, skip_serializing_if = "Shelf::is_active")]
@@ -81,14 +84,15 @@ pub(super) fn valid_digest(value: &str) -> bool {
     value.len() == 43 && BASE64_URL_SAFE_NO_PAD.decode(value).is_ok()
 }
 
-struct OnDisk {
+pub(super) struct OnDisk {
+    paths: Vec<paths::Branch>,
     imported_through: Option<usize>,
     shelf: Shelf,
     snapshot: Snapshot,
     legacy: Option<Vec<u8>>,
 }
 
-fn read_record(path: &Path, id: &str) -> Result<Option<OnDisk>, String> {
+pub(super) fn read_record(path: &Path, id: &str) -> Result<Option<OnDisk>, String> {
     if !exists(path, false)? {
         return Ok(None);
     }
@@ -102,6 +106,7 @@ fn read_record(path: &Path, id: &str) -> Result<Option<OnDisk>, String> {
     let legacy = !fields.contains_key("_host");
     let mut shelf = Shelf::Active;
     let mut imported_through = None;
+    let mut paths = Vec::new();
     let recipient = match fields.remove("_host") {
         None => None, // Legacy files provide no evidence of the recipient.
         Some(value) => {
@@ -118,6 +123,7 @@ fn read_record(path: &Path, id: &str) -> Result<Option<OnDisk>, String> {
             {
                 return Err(BAD_CHAT.into());
             }
+            paths = meta.paths;
             shelf = meta.shelf;
             imported_through = meta.imported_through;
             meta.recipient
@@ -129,12 +135,30 @@ fn read_record(path: &Path, id: &str) -> Result<Option<OnDisk>, String> {
     {
         return Err(BAD_CHAT.into());
     }
+    paths::check(&chat, &paths)?;
     Ok(Some(OnDisk {
+        paths,
         imported_through,
         shelf,
         snapshot: (chat, revision(&bytes), recipient),
         legacy: legacy.then_some(bytes),
     }))
+}
+
+impl OnDisk {
+    pub(super) fn matches_query(&self, folder: &str, query: &str) -> bool {
+        self.shelf.folder() == folder
+            && self.snapshot.0["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(self.paths.iter().flat_map(|b| &b.tail))
+                .any(|m| {
+                    m["content"]
+                        .as_str()
+                        .is_some_and(|s| s.to_lowercase().contains(query))
+                })
+    }
 }
 
 fn read_snapshot(path: &Path, id: &str) -> Result<Option<Snapshot>, String> {
@@ -175,6 +199,7 @@ impl Documents for Store {
 }
 
 pub enum Edit {
+    Paths(Vec<paths::Branch>),
     Import,
     Admission,
     Reply,
@@ -279,6 +304,7 @@ impl Store {
         let _guard = WRITER.lock().map_err(|_| SAVE_ERROR)?;
         let path = self.chats()?.join(format!("{id}.json"));
         let mut first_archive = false;
+        let mut branches = Vec::new();
         let (previous, legacy, shelf, imported_through) = match (read_record(&path, id)?, expected)
         {
             (None, None) if !reply && !matches!(edit, Edit::Organize(_)) => (
@@ -291,12 +317,14 @@ impl Store {
             (
                 Some(OnDisk {
                     snapshot: (before, current, recipient),
+                    paths,
                     legacy,
                     imported_through,
                     shelf,
                 }),
                 Some(expected),
             ) if current == expected && !matches!(edit, Edit::Import) => {
+                branches = paths;
                 if let Some(n) = imported_through
                     && before["messages"].as_array().and_then(|a| a.get(..n))
                         != chat["messages"].as_array().and_then(|a| a.get(..n))
@@ -322,7 +350,13 @@ impl Store {
         if imported_through == Some(0) {
             return Err(BAD_CHAT.into());
         }
+        let summary = matches!(edit, Edit::Summary);
+        if let Edit::Paths(new) = edit {
+            branches = new;
+        }
+        paths::check(chat, &branches)?;
         let host = Metadata {
+            paths: branches,
             imported_through,
             shelf,
             nonce: rmt_runtime::token().map_err(|_| SAVE_ERROR)?,
@@ -367,11 +401,7 @@ impl Store {
                 return Err(CONFLICT.into());
             }
         }
-        let reference = if matches!(edit, Edit::Summary) {
-            "summary"
-        } else {
-            ""
-        };
+        let reference = if summary { "summary" } else { "" };
         let revision = write.publish(
             self,
             id,

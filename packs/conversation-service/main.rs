@@ -1,9 +1,8 @@
 //! 对话服务独占自己的正文目录。文本发送只向当前选中的模型提交本次提问。
-use rmt_conversation_store::{CONFLICT, Edit, Store, service_error_code};
+use rmt_conversation_store::Store;
 use rmt_model_client::{MISSING, choices};
 use rmt_service_sdk::{
     self as native, host,
-    receipts::Write,
     services::Services,
     tasks::{Client, Control, Description, Outcome},
 };
@@ -33,11 +32,27 @@ const UNKNOWN: &str = "模型结果待核对，不会自动重发。";
 static PUBLISH: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 // 接纳时先落盘保守结果。只有实际持有这次生成的进程才展示进行中。
-struct Active<'a>(&'a str);
-impl Drop for Active<'_> {
+struct Active(String);
+fn key(id: &str, path: &str) -> String {
+    format!("{id}/{path}")
+}
+fn busy(active: &BTreeSet<String>, id: &str) -> bool {
+    let prefix = format!("{id}/");
+    active.iter().any(|k| k.starts_with(&prefix))
+}
+fn selected(p: &Value) -> Result<&str, String> {
+    match p.get("path") {
+        None => Ok("main"),
+        Some(v) => v
+            .as_str()
+            .filter(|s| *s == "main" || native::domain::valid_id(s))
+            .ok_or_else(|| INVALID.into()),
+    }
+}
+impl Drop for Active {
     fn drop(&mut self) {
         if let Ok(mut active) = PUBLISH.lock() {
-            active.remove(self.0);
+            active.remove(&self.0);
         }
     }
 }
@@ -74,8 +89,8 @@ impl Call {
             Operation::Read => {
                 let id = p["id"].as_str().ok_or(INVALID)?;
                 let active = PUBLISH.lock().map_err(|_| IO)?;
-                let mut chat = store.read(id)?;
-                if active.contains(id)
+                let mut chat = store.read_path(p)?;
+                if active.contains(&key(id, selected(p)?))
                     && let Some(last) = chat["messages"]
                         .as_array_mut()
                         .and_then(|rows| rows.last_mut())
@@ -113,7 +128,7 @@ impl Call {
             }
             op @ (Operation::Organize | Operation::Rename) => {
                 let active = PUBLISH.lock().map_err(|_| IO)?;
-                if active.contains(p["id"].as_str().ok_or(INVALID)?) {
+                if busy(&active, p["id"].as_str().ok_or(INVALID)?) {
                     return Err("请等待当前回答结束或明确停止后再整理。".into());
                 }
                 if matches!(op, Operation::Rename) {
@@ -136,7 +151,7 @@ impl Call {
             | Operation::PurgeStatus
             | Operation::FinishPurge) => {
                 let active = PUBLISH.lock().map_err(|_| IO)?;
-                if active.contains(p["id"].as_str().ok_or(INVALID)?) {
+                if busy(&active, p["id"].as_str().ok_or(INVALID)?) {
                     return Err("请等待当前回答结束或明确停止后再操作。".into());
                 }
                 match op {
@@ -147,7 +162,7 @@ impl Call {
             }
             op @ (Operation::ExportText | Operation::ExportPackage) => {
                 let active = PUBLISH.lock().map_err(|_| IO)?;
-                if active.contains(p["id"].as_str().ok_or(INVALID)?) {
+                if busy(&active, p["id"].as_str().ok_or(INVALID)?) {
                     return Err("请等待本次生成结束。".into());
                 }
                 store.export(p, matches!(op, Operation::ExportText))
@@ -193,49 +208,22 @@ impl Call {
             },
         )?;
         let result = (|| -> Result<Value, String> {
-            let (mut chat, revision, _active) = {
+            let path = selected(p)?;
+            let destination = if p.get("fork").is_some() { op } else { path };
+            let mut answer = json!({"role":"assistant","model":choice["target"]["model"],"content":"","status":"error","error":UNKNOWN});
+            let (basis, _active) = {
                 let mut active = PUBLISH.lock().map_err(|_| IO)?;
-                if active.contains(id) {
-                    return Err("该对话正在生成回答。".into());
+                let dest = key(id, destination);
+                if active.contains(&dest) || active.contains(&key(id, path)) {
+                    return Err("该路径正在生成回答。".into());
                 }
                 if self.stop.load(Ordering::Acquire) {
                     return Err("提交已取消。".into());
                 }
-                let time = now();
-                let expected = p["revision"].as_str();
-                let mut chat = match (store.snapshot(id)?, expected) {
-                    (None, None) if p.get("revision").is_none() => {
-                        json!({"id":id,"title":text.chars().take(40).collect::<String>(),"created":time,"updated":time,"messages":[]})
-                    }
-                    (Some((chat, rev, None)), Some(base)) if rev == base => {
-                        if chat["messages"]
-                            .as_array()
-                            .and_then(|a| a.last())
-                            .is_some_and(|m| m["status"] == "streaming")
-                        {
-                            return Err("上一条回答尚未核实，请保留原提交。".into());
-                        }
-                        chat
-                    }
-                    _ => return Err(CONFLICT.into()),
-                };
-                chat["updated"] = json!(time);
-                let messages = chat["messages"].as_array_mut().ok_or(IO)?;
-                messages.push(json!({"role":"user","content":text}));
-                messages.push(json!({"role":"assistant","model":choice["target"]["model"],"content":"","status":"error","error":UNKNOWN}));
-                let write = Write::begin(store, "conversation.send", id, p)?;
-                let rev = write.run(store, service_error_code, |txn| {
-                    store
-                        .write_record(txn, &chat, expected, None, Edit::Admission)
-                        .map(Value::String)
-                })?;
-                active.insert(id.to_owned());
-                (chat, rev, Active(id))
+                let basis = store.admit_turn(p, now(), answer.clone())?;
+                active.insert(dest.clone());
+                (basis, Active(dest))
             };
-            let answer = chat["messages"]
-                .as_array_mut()
-                .and_then(|a| a.last_mut())
-                .ok_or(IO)?;
             answer.as_object_mut().ok_or(IO)?.remove("error");
             let state = if self.stop.load(Ordering::Acquire) {
                 "stopped"
@@ -261,10 +249,8 @@ impl Call {
                 }
             };
             answer["status"] = json!(state);
-            chat["updated"] = json!(now());
             let _lock = PUBLISH.lock().map_err(|_| IO)?;
-            let revision =
-                store.save_reply(&mut Write::default(), &chat, revision.as_str(), None)?;
+            let revision = store.finish_turn(id, destination, &basis, answer, now())?;
             Ok(json!({"state":state,"revision":revision}))
         })();
         let outcome = match &result {

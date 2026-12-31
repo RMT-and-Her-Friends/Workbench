@@ -22,8 +22,9 @@ async function session(online,test,interrupt=false){
       storage:{version:1,id:'a'.repeat(64),directory:root}})
     assert.equal((await next()).op,'ready')
     let serial=0
-    await test(async(method,params)=>{
-      send({id:++serial,epoch:'page',callerScope:'d'.repeat(64),serviceClient:online,method:'conversation.'+method,params})
+    await test(async function call(method,params,whileWaiting,epoch='page'){
+      const requestId=++serial
+      send({id:requestId,epoch,callerScope:'d'.repeat(64),serviceClient:online,method:'conversation.'+method,params})
       for(;;){
         const frame=await next()
         if(frame.op==='task'){
@@ -45,11 +46,12 @@ async function session(online,test,interrupt=false){
               return {interrupted:true}
             }
             value={text:'回答'+requests.length,calls:[]}
+            if(whileWaiting)await whileWaiting((method,p)=>call(method,p,null,'second'))
           }
           send({rpc:frame.rpc,result:{value}})
           continue
         }
-        assert.equal(frame.id,serial)
+        assert.equal(frame.id,requestId)
         return frame
       }
     })
@@ -204,4 +206,58 @@ try{
     assert.match(readable.text,/【导入历史】[\s\S]*回答2[\s\S]*【本机对话】[\s\S]*本机新问题/)
   })
   console.log('原件清理后副本可单独追问，模型仅收到新问题，导入历史与本机回答分开标明')
+  const variant=randomUUID(),edited=randomUUID()
+  await session(true,async call=>{
+    const {id}=copy
+    const main=(await call('read',{id})).value
+    const [choice]=(await call('targets',{})).value.targets
+    const send=(operationId,through,name,text)=>call('send',{id,operationId,revision:main.revision,choice,text,fork:{through,name,pinned:true}})
+    const answer=await send(variant,3,'第二个回答','问题二')
+    assert.equal(answer.value?.state,'done',JSON.stringify(answer))
+    const original=(await call('read',{id})).value
+    assert.deepEqual(original.messages,main.messages)
+    const other=(await call('read',{id,path:variant})).value
+    assert.equal(other.importedThrough,3)
+    assert.deepEqual(other.messages.map(m=>m.content),['问题一','回答1','问题二','回答5'])
+    assert.equal(other.paths[0].id,variant)
+    assert.equal(other.paths[0].pinned,true)
+    const changed=await call('send',{id,operationId:edited,path:variant,revision:other.revision,choice,text:'改写旧问题',fork:{through:2,name:'另一条路',pinned:false}})
+    assert.equal(changed.value?.state,'done',JSON.stringify(changed))
+    const follow=await call('send',{id,path:variant,basis:other.basis,operationId:randomUUID(),choice,text:'接着第二个回答'})
+    assert.equal(follow.value?.state,'done',JSON.stringify(follow))
+    assert.deepEqual(requests.slice(4).map(r=>r.map(m=>m.text)),[['问题二'],['改写旧问题'],['接着第二个回答']])
+  })
+  await session(false,async call=>{
+    const {id}=copy
+    const changed=(await call('read',{id,path:edited})).value
+    assert.equal(changed.importedThrough,2)
+    assert.deepEqual(changed.messages.map(m=>m.content),['问题一','回答1','改写旧问题','回答6'])
+    const packet=(await call('exportPackage',{id,path:edited,revision:changed.revision})).value
+    assert.deepEqual(packet.messages.map(m=>m.content),changed.messages.map(m=>m.content))
+    assert.deepEqual((await call('search',{query:'接着第二个回答'})).value.ids,[id])
+    assert.equal((await call('history',{})).value.chats.filter(c=>c.id===id).length,1)
+    assert.equal((await call('read',{id})).value.messages[3].content,'回答2')
+    assert.equal((await call('read',{id,path:variant})).value.messages[5].content,'回答7')
+  })
+  console.log('重生成和改写旧问题保留原路径，独立追问、分支搜索及指定路径导出通过')
+  await session(true,async call=>{
+    const {id}=copy
+    const [choice]=(await call('targets',{})).value.targets
+    const root=(await call('read',{id})).value
+    const branch=(await call('read',{id,path:edited})).value
+    const send=(path,basis,text)=>({id,path,basis,text,choice,operationId:randomUUID()})
+    const outer=await call('send',send('main',root.basis,'先发后回'),async second=>{
+      assert.equal((await second('read',{id})).value.messages.at(-1).status,'streaming')
+      assert.equal((await second('read',{id,path:edited})).value.messages.at(-1).status,'done')
+      const result=await second('send',send(edited,branch.basis,'后发先回'))
+      assert.equal(result.value?.state,'done',JSON.stringify(result))
+    })
+    assert.equal(outer.value?.state,'done',JSON.stringify(outer))
+  })
+  await session(false,async call=>{
+    const {id}=copy
+    assert.equal((await call('read',{id})).value.messages.at(-1).content,'回答8')
+    assert.equal((await call('read',{id,path:edited})).value.messages.at(-1).content,'回答9')
+  })
+  console.log('两条路径独立生成，模型逆序返回，重启后各自保留最终结果')
 }finally{await rm(root,{recursive:true,force:true})}

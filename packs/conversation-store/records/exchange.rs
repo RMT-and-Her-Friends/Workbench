@@ -45,7 +45,7 @@ fn preview(p: &Value, scope: &str) -> Result<Value, String> {
 
 impl Store {
     pub fn export(&self, p: &Value, text: bool) -> Result<Value, String> {
-        let chat = self.read(p["id"].as_str().ok_or(INVALID)?)?;
+        let chat = self.read_path(p)?;
         if chat["revision"] != p["revision"] {
             return Err(CONFLICT.into());
         }

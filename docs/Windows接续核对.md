@@ -51,3 +51,7 @@
 ## 5B 当前路径交换
 
 packs/conversation-store/records/exchange.rs 和独立服务契约完成单条纯文本路径的可读导出、迁移预览与独立副本提交。独立进程和 Windows model-settings 均通过，详见 AI 验收。后续需实现分支和回答版本选择、附件引用重建及实际工作区确认流程。
+
+## 5B 分支存储
+
+packs/conversation-store/records/paths.rs 以父路径、共享长度与增量正文保存分支。独立服务按路径接纳，终态重新核对路径后合并。独立进程逆序完成与 Windows 回环恢复通过。尚缺分支后续管理、命中位置、整树交换和正式工作区多窗口接入。

@@ -115,6 +115,9 @@
                 "properties": {
                   "id": {
                     "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -171,6 +174,39 @@
                   },
                   "importedThrough": {
                     "type": "integer"
+                  },
+                  "basis": {
+                    "type": "string"
+                  },
+                  "paths": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "parent": {
+                          "type": "string"
+                        },
+                        "through": {
+                          "type": "integer"
+                        },
+                        "name": {
+                          "type": "string"
+                        },
+                        "pinned": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "parent",
+                        "through",
+                        "name",
+                        "pinned"
+                      ]
+                    }
                   }
                 },
                 "required": [
@@ -376,6 +412,31 @@
                   },
                   "text": {
                     "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "basis": {
+                    "type": "string"
+                  },
+                  "fork": {
+                    "type": "object",
+                    "properties": {
+                      "through": {
+                        "type": "integer"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "pinned": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "through",
+                      "name",
+                      "pinned"
+                    ]
                   }
                 },
                 "required": [
@@ -703,6 +764,9 @@
                   },
                   "revision": {
                     "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -733,6 +797,9 @@
                     "type": "string"
                   },
                   "revision": {
+                    "type": "string"
+                  },
+                  "path": {
                     "type": "string"
                   }
                 },
