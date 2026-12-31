@@ -2245,7 +2245,7 @@
               "optional": true,
               "params": {
                 "type": "object",
-                "properties": {"resources":{"type":"array","items":{"type":"object","properties":{"png":{"type":"string"},"sha256":{"type":"string"}},"required":["png","sha256"]}}},
+                "properties": {"resources":{"type":"array","items":{"type":"object","properties":{"png":{"type":"string"},"sha256":{"type":"string"},"shared":{"type":"boolean"}},"required":["png","sha256"]}}},
                 "required": ["resources"]
               },
               "result": {"type":"object","properties":{"ticket":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}}},"required":["ticket","paths"]}

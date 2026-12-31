@@ -187,6 +187,8 @@ export function packageTools({items,settings,uuid,preview,sharedNames,snapshot,a
     if(resources.length&&!features.importImages)throw Error('当前宏服务无法导入带图片资源的宏包。')
     const panel=overview(plan.items,info,true)
     if(review.changes.length)panel.append(section('跟随导入环境的参数',review.changes,true))
+    const linked=resources.filter(r=>r.shared===true).length
+    if(linked)panel.append(h('p','',linked+' 张共享图片将在本次导入的宏之间保持关联，更新不会影响原库。'))
     if(resources.length)panel.append(h('p','',resources.length+' 张图片将在确认时校验，另存到新的宏资源目录并更新引用。'))
     if(external.length)panel.append(section('未附带图片 · '+external.length+' 个原路径需核对',external,true))
     if(plan.renames.length){

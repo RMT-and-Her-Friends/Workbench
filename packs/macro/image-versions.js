@@ -97,7 +97,7 @@ export function imageVersions({library,tools,labels,inventory,prepare,apply,butt
     try{
       const {used,limit,shared}=await inventory()
       for(const path of shared)groups.add(path)
-      usage.textContent='固定版本已用 '+used+' / '+limit+' 字节'
+      usage.textContent='受管图片已用 '+used+' / '+limit+' 字节'
       show()
       panel.append(select,list,link,file,status,confirm)
     }catch(error){
