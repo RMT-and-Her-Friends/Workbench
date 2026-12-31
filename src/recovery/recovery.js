@@ -5,7 +5,8 @@ const on=(name,fn)=>document.getElementById(name).onclick=run(fn)
 window.rmtRequestClose=exit
 on('exit',exit)
 on('reset',async()=>{
- if(!confirm('清除已安装的工作台和回退记录，改用程序随附的默认工作台？'))return
+ const fallback=document.getElementById('bundled').hidden?'下次进入恢复页面':'改用程序随附的默认工作台'
+ if(!confirm('清除已安装的工作台和回退记录，'+fallback+'？'))return
  await request('updates.resetUI')
  await refresh()
  out.textContent='已重置，请退出后重新启动。'
@@ -17,7 +18,9 @@ on('rollback',async()=>{
 })
 async function refresh(){
  const {ui,frontend}=await request('updates.status')
- const bundled=frontend.builtinVersion!=='0.0.0'
+ const bundled=Boolean(frontend.builtinName)
+ document.querySelector('#bundled code').textContent=bundled?frontend.builtinName+'.zip':''
+ document.getElementById('reset').textContent=bundled?'恢复默认工作台':'清除工作台安装与回退记录'
  document.getElementById('bundled').hidden=!bundled
  const rollback=document.getElementById('rollback')
  rollback.hidden=!frontend.previousVersion

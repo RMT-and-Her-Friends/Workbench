@@ -172,6 +172,7 @@ impl State {
             "installedVersion":self.installed.as_ref().map(|r| &r.version),
             "previousVersion":self.previous.as_ref().map(|r| &r.version),
             "pending":self.phase != Phase::Ready,
+            "builtinName":DEFAULT_NAME,
             "builtinVersion":DEFAULT_VERSION
         })
     }

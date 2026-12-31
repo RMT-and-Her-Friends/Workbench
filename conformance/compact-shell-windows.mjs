@@ -40,6 +40,10 @@ async function install(data,version,pinned){
 }
 try{
   app=await launch({home,port,executable,recovery:true})
+  const {frontend}=await call('updates.status')
+  const declared=JSON.parse(await readFile(path.join(src,'rmt-distribution.json'),'utf8')).workbench.name
+  assert.equal(frontend.builtinName,declared)
+  assert.equal(await ui("document.querySelector('#bundled code').textContent"),declared+'.zip')
   const compact=JSON.parse(await readFile('packs/examples/compact-workbench/plugin.json','utf8'))
   await install(await readFile(pkg),compact.version,false)
   await app.close()
@@ -60,10 +64,10 @@ try{
   await app.close()
   // A damaged default must not shadow recovery. Reinstall the exact ZIP
   // via the same local plugin uploader, without placing it next to the EXE.
-  await writeFile(path.join(bin,'plugins/rmt-workbench-ui.zip'),'broken',{flag:'wx'})
+  await writeFile(path.join(bin,'plugins',declared+'.zip'),'broken',{flag:'wx'})
   app=await launch({home,port,executable,recovery:true})
   const version=JSON.parse(await readFile('packs/workbench/plugin.json','utf8')).version
-  await install(await readFile(path.join(src,'plugins/rmt-workbench-ui.zip')),version,true)
+  await install(await readFile(path.join(src,'plugins',declared+'.zip')),version,true)
   await app.close()
   app=await launch({home,port,executable})
   assert.ok(await ui("!!document.querySelector('[data-task-center]')"))

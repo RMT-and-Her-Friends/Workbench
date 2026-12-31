@@ -305,9 +305,10 @@ export async function verifyPack(pack) {
     for(const id of Object.keys(macro.flows??{}))assert.deepEqual(settings.toolAudiences[id],['automation','recording'])
     verifyManifest(pack,macro)
     const bundled=JSON.parse(readFileSync(new URL('../packs/bundled.json',import.meta.url),'utf8'))
-    const policy=bundled.find(p=>p.name===name)
+    const policies=JSON.parse(readFileSync(new URL('../crates/tool-contract/src/policy.json',import.meta.url)))
+    const policy=policies.find(p=>p.name===name)
     assert.ok(policy,name)
-    assert.equal(manifest.displayName,policy.displayName)
+    assert.equal(manifest.displayName,bundled.find(p=>p.name===name).displayName)
     for(const key of Object.keys(policy.tools??{}))assert.ok(names.includes(key),name+' unknown host policy '+key)
     for (const tool of tools) {
       const {readOnlyHint,destructiveHint,openWorldHint}=tool.annotations

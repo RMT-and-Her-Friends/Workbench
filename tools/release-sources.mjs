@@ -66,7 +66,6 @@ function cargoPackages(){
     const sources=name===host?['build.rs',...files('src',/\.(?:rs|js|html|css|json)$/),...files('sdk',/\.js$/),
       'tools/stage-plugins.mjs','tools/service-packages.mjs','packs/frontend.json','packs/services.json','packs/bundled.json',
       ...files('migrations',/\.json$/)]:files(dir,/\.(?:rs|json)$/)
-    if(name==='rmt-tool-contract')sources.push('packs/bundled.json')
     packages.set(name,{name,version,sources:[file,...sources],deps})
   }
   return packages

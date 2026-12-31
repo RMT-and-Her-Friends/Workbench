@@ -21,7 +21,7 @@ const read=(base,file)=>readFileSync(path.join(base,file),'utf8')
 const platform=new Set(['local-path','window','server'])
 const removed=readdirSync(path.join(root,'packs'),{withFileTypes:true})
   .filter(entry=>entry.isDirectory()&&entry.name!=='examples'&&!platform.has(entry.name)).map(entry=>entry.name)
-const omitted=['sdk/native','crates/tool-executor','ui/kit','packs/services.json','packs/frontend.json',...removed.map(name=>'packs/'+name)]
+const omitted=['sdk/native','crates/tool-executor','ui/kit','packs/services.json','packs/frontend.json','packs/bundled.json',...removed.map(name=>'packs/'+name)]
 // Cargo prunes unused packages from a partial workspace. The selection must
 // never add a dependency, change its source, update its version or checksum.
 function identities(text){
@@ -31,7 +31,7 @@ function identities(text){
 
 try{
   const paths=['Cargo.toml','Cargo.lock','build.rs','src','crates','sdk','migrations',
-    'packs/bundled.json','packs/examples/service-client','packs/examples/service-provider','conformance/fixtures']
+    'packs/examples/service-client','packs/examples/service-provider','conformance/fixtures']
   for(const name of platform)paths.push('packs/'+name)
   for(const file of paths)cpSync(path.join(root,file),path.join(cwd,file),{
     recursive:true,filter:file=>!['target','node_modules','.git'].includes(path.basename(file))&&
@@ -45,6 +45,9 @@ try{
   const original=identities(read(root,'Cargo.lock'))
   for(const id of identities(read(cwd,'Cargo.lock')))assert.ok(original.has(id),id)
   assert.equal(read(cwd,'Cargo.toml'),read(root,'Cargo.toml'))
+  // 共享缓存可能保留完整仓库编译的策略库。用本次临时目录的唯一标记单独编译，确认所有嵌入文件都在副本内。
+  cargo('rustc','--offline','--locked','-p','rmt-tool-contract','--lib','--','--cfg',
+    'independent_host="'+path.basename(cwd)+'"')
   cargo('build',...args,'--locked','--bins')
   const test='host::headless::'
   const output=cargo('test',...args,'--locked','--bin','rmt-workbench','--',test,'--test-threads=1')

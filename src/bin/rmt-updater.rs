@@ -36,27 +36,47 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn legacy_expected() -> BTreeSet<String> {
-    let mut files = CORE.map(String::from).into_iter().collect::<BTreeSet<_>>();
-    let packs: Vec<serde_json::Value> =
-        serde_json::from_str(include_str!("../../packs/bundled.json")).unwrap();
-    for pack in packs {
-        if !matches!(pack["platform"].as_str(), Some("windows" | "all")) {
-            continue;
-        }
-        let name = pack["name"].as_str().unwrap();
-        for file in [
-            "mcp.json".into(),
-            "plugin.json".into(),
-            format!("bin/{name}.exe"),
-        ] {
-            files.insert(format!("plugins/{name}/{file}"));
-        }
+// 仅供既有中断作业核对归档。冻结旧格式，不能随当前发行组合增删路径。
+fn legacy_paths() -> (BTreeSet<String>, BTreeSet<String>) {
+    #[derive(serde::Deserialize)]
+    struct Legacy {
+        tools: Vec<String>,
+        views: Vec<String>,
+        services: Vec<String>,
     }
-    files
+    let legacy: Legacy =
+        serde_json::from_str(include_str!("../../migrations/legacy-windows-bundle.json")).unwrap();
+    let mut required = BTreeSet::from(CORE.map(String::from));
+    for name in legacy.tools {
+        required.insert(format!("plugins/{name}/mcp.json"));
+        required.insert(format!("plugins/{name}/plugin.json"));
+        required.insert(format!("plugins/{name}/bin/{name}.exe"));
+    }
+    let mut optional = BTreeSet::new();
+    for name in legacy.views {
+        optional.insert(format!("plugins/{name}.zip"));
+    }
+    for name in legacy.services {
+        optional.insert(format!("plugins/{name}/plugin.json"));
+        optional.insert(format!("plugins/{name}/bin/{name}.exe"));
+    }
+    (required, optional)
+}
+
+enum Purpose<'a> {
+    Upgrade(Option<&'a Path>),
+    Recovery,
 }
 
 fn inventory(stage: Option<&Path>, bytes: &[u8], version: Option<&str>) -> Result<Inventory> {
+    inspect(Purpose::Upgrade(stage), bytes, version)
+}
+
+fn inspect(purpose: Purpose<'_>, bytes: &[u8], version: Option<&str>) -> Result<Inventory> {
+    let stage = match purpose {
+        Purpose::Upgrade(path) => path,
+        Purpose::Recovery => None,
+    };
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
     archive.validate_header_consistency()?;
     if archive.len() > 256 {
@@ -85,13 +105,8 @@ fn inventory(stage: Option<&Path>, bytes: &[u8], version: Option<&str>) -> Resul
                 .collect(),
             BTreeSet::new(),
         ),
-        None => (
-            legacy_expected(),
-            serde_json::from_str(include_str!(concat!(
-                env!("OUT_DIR"),
-                "/distribution-extensions.json"
-            )))?,
-        ),
+        None if matches!(purpose, Purpose::Recovery) => legacy_paths(),
+        None => return Err(BAD.into()),
     };
     let mut outputs = Inventory::new();
 
@@ -304,7 +319,7 @@ fn replace(job: &Job, channel: &str) -> Result<String> {
 
 fn recover(job: &Job, previous: Option<&Path>) -> Result<String> {
     let (spec, bytes) = verified(job, None)?;
-    let signed = inventory(None, &bytes, Some(&spec.version))?;
+    let signed = inspect(Purpose::Recovery, &bytes, Some(&spec.version))?;
     let plan = if job.dir.join(PLAN).try_exists()? {
         Moves::read(job, &spec.version, &signed)?
     } else {
@@ -315,7 +330,7 @@ fn recover(job: &Job, previous: Option<&Path>) -> Result<String> {
             job,
             &spec.version,
             &signed,
-            &inventory(None, &original, None)?,
+            &inspect(Purpose::Recovery, &original, None)?,
         )?
     };
     if job.decision(&plan.version)? == Some(Decision::Commit) {
@@ -430,6 +445,29 @@ mod target_tests {
             let doc: serde_json::Value = serde_json::from_slice(&raw).unwrap();
             assert_eq!(doc["distribution"]["shell"].is_null(), minimal);
         }
+    }
+
+    #[test]
+    fn legacy_archive_is_not_a_new_upgrade_target() {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let marker = json!({"version":"2.0.0","arch":rmt_workbench::platform::Platform::current().arch,"test":dist::TEST});
+        for name in legacy_paths()
+            .0
+            .into_iter()
+            .chain(["plugins/rmt-chat.zip".into()])
+        {
+            zip.start_file(&name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            if name == "rmt-version.json" {
+                serde_json::to_writer(&mut zip, &marker).unwrap();
+            } else {
+                zip.write_all(name.as_bytes()).unwrap();
+            }
+        }
+        let bytes = zip.finish().unwrap().into_inner();
+        assert!(inventory(None, &bytes, Some("2.0.0")).is_err());
+        let previous = inspect(Purpose::Recovery, &bytes, Some("2.0.0")).unwrap();
+        assert!(previous.contains_key("plugins/rmt-chat.zip"));
     }
 
     #[test]

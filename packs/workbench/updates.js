@@ -574,18 +574,20 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
     }
     if(kind==='frontend'){
       const next=frontend.installedVersion
+      const bundled=frontend.builtinName??(frontend.builtinVersion!=='0.0.0')
+      const resetTitle=bundled?'恢复默认工作台':'清除工作台安装与回退记录并进入恢复页面'
       const changed=(next||frontend.builtinVersion)!==ui.activeVersion||Boolean(next)===ui.builtin
       body.replaceChildren(releaseCard(),h('div','update-row',h('div','',
         h('bdi','',(ui.builtin?'默认工作台':'已安装工作台')+' · '+ui.activeVersion),
-        h('small','','默认工作台 '+frontend.builtinVersion+' · '+(ui.trust?'已配置发布公钥':'未配置发布公钥'))),choose),
-        paragraph('请选择签名工作台插件（.rmtplugin）或与本版匹配的默认工作台 ZIP。安装后请从托盘退出工作台，再重新启动。'),
-        ...(changed?[paragraph('下次启动将使用'+(next?'界面 '+next:'默认工作台')+'。')]:[]),
+        h('small','',(bundled?'默认工作台 '+frontend.builtinVersion:'本发行未附带工作台')+' · '+(ui.trust?'已配置发布公钥':'未配置发布公钥'))),choose),
+        paragraph('请选择签名工作台插件（.rmtplugin）'+(bundled?'或与本版匹配的默认工作台 ZIP':'')+'。安装后请完全退出并重新启动。'),
+        ...(changed?[paragraph('下次启动将使用'+(next?'界面 '+next:bundled?'默认工作台':'恢复页面')+'。')]:[]),
         ...(ui.trust?[]:[paragraph('请使用预置发布公钥的工作台，或由维护者在可信程序目录配置 rmt-release.pub 后重启。',true)]),
         paragraph(frontend.stateWarning||ui.warning||'',true),
         buttons(frontend.previousVersion?action('rollback-ui','回退到 '+frontend.previousVersion,
           ()=>confirmUI('rollbackUI','回退到界面 '+frontend.previousVersion)):null,
-        (next||frontend.stateWarning||!ui.builtin)?action('reset-ui','恢复默认工作台',
-          ()=>confirmUI('resetUI','恢复默认工作台')):null))
+        (next||frontend.stateWarning||!ui.builtin)?action('reset-ui',resetTitle,
+          ()=>confirmUI('resetUI',resetTitle)):null))
       choose.disabled=!ui.trust
       return
     }

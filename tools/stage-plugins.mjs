@@ -60,7 +60,7 @@ export function stagePlugins(profile,{verifyPins=false,minimal=false}={}) {
   const os=windows?'windows':process.platform==='darwin'?'macos':process.platform
   const manifest=destination(staged.output,minimal?'rmt-minimal.json':'rmt-distribution.json')
   writeFileSync(manifest,JSON.stringify({schema:1,host:staged.host.version,os,workbench:workbench??null,plugins}))
-  // Compile the pins and the updater's file allowlist from the same selection.
+  // 本次选包只生成宿主内置摘要。升级文件归属来自目标包。
   // This build input stays outside the package and is never read at runtime.
   // Keep the feature set of the first build, including isolated test packages.
   const binary=readFileSync(path.join(staged.output,staged.host.exe))

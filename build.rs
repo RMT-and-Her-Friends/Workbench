@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     env, fs,
     path::{Path, PathBuf},
 };
@@ -55,10 +55,6 @@ fn compile_distribution(out: &Path, os: &str) {
     let version = shell["version"].as_str().unwrap();
     assert!(!version.is_empty() && !version.contains(char::is_control));
     println!("cargo:rustc-env=RMT_WORKBENCH_UI_VERSION={version}");
-    let mut extensions = BTreeSet::new();
-    if shell["files"]["plugin.json"].is_string() {
-        extensions.insert(format!("plugins/{shell_name}.zip"));
-    }
     for (name, package) in manifest["plugins"].as_object().unwrap() {
         assert!(
             !name.is_empty()
@@ -71,16 +67,11 @@ fn compile_distribution(out: &Path, os: &str) {
             let exe = format!("bin/{name}{}", if os == "windows" { ".exe" } else { "" });
             assert_eq!(package["files"].as_object().unwrap().len(), 2);
             assert!(package["files"][&exe].is_string());
-            extensions.insert(format!("plugins/{name}/plugin.json"));
-            extensions.insert(format!("plugins/{name}/{exe}"));
-        } else {
-            extensions.insert(format!("plugins/{name}.zip"));
         }
     }
     for (name, data) in [
         ("defaults", &manifest["plugins"]),
         ("workbench", &shell["files"]),
-        ("distribution-extensions", &json!(extensions)),
     ] {
         fs::write(
             out.join(format!("{name}.json")),

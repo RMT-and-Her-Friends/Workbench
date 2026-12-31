@@ -1,6 +1,13 @@
 use super::*;
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 
+#[test]
+fn recovery_uses_the_distribution_shell_identity() {
+    let status = State::default().status();
+    assert_eq!(status.get("builtinName"), Some(&json!(DEFAULT_NAME)));
+    assert_eq!(status["builtinVersion"], DEFAULT_VERSION);
+}
+
 struct Fixture {
     home: PathBuf,
     pair: Ed25519KeyPair,

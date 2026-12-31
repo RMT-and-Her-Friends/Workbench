@@ -110,9 +110,9 @@ Add-WindowsCapability -Online -Name "Language.OCR~~~$tag~0.0.1.0" -Source $sourc
 
 ## 开发预装工具
 
-- 预装名录和打包顺序共用 [bundled.json](bundled.json)。宿主在编译时嵌入这份清单。用户安装的插件沿用标准 MCP 声明，不能通过自己的清单增加宿主信任。
+- 预装名录和打包顺序共用 [bundled.json](bundled.json)。宿主只编译[工具运行策略](../crates/tool-contract/src/policy.json)，不读取发行选包和顺序。用户安装的插件沿用标准 MCP 声明，不能通过自己的清单增加宿主信任。
 - 预装服务的每项工具定义都要提供顶层 `risk`。可选值为 `localRead`（本地只读）、`localCreate`（本地新增、不覆盖）、`localWrite`（本地修改）、`openWrite`（可能访问外部系统或执行程序）。共享服务入口将其转成 MCP 工具注解，缺失或拼错时拒绝启动该服务。风险声明不授予权限。
-- `bundled.json` 中的 `tools` 是随程序编译的预装工具策略。默认策略下，`auto` 只对已列明的本地只读工具生效。`argumentKiB` 和 `timeoutSeconds` 分别限制输入大小和调用时限。声明互操作数据请使用下文的 `toolMetadata`。结果展示、外发确认和记录摘要由消费工具的插件按各自契约处理。
+- `crates/tool-contract/src/policy.json` 中的 `tools` 是随程序编译的预装工具策略。默认策略下，`auto` 只对已列明的本地只读工具生效。`argumentKiB` 和 `timeoutSeconds` 分别限制输入大小和调用时限。声明互操作数据请使用下文的 `toolMetadata`。结果展示、外发确认和记录摘要由消费工具的插件按各自契约处理。
 - 工具返回标准 MCP 错误时，可在 `_meta` 中提供 `"local.rmt/errorCode": "timeout"`。预装工具可直接返回 `ToolError::Timeout`。宿主仅识别这一超时标记，不接受插件自行声明授权或取消状态。外部工具的错误正文仍然不会传给模型。
 - 工具失败时可在 `_meta` 中提供 `"local.rmt/effect": "none"`（确定没有生效）、`"applied"`（已经生效）或 `"unknown"`（结果不明或部分生效）。Rust 工具可用 `ToolError::from(message).with_effect(Effect::Applied)`，也可组合超时和静态提示。只有确认未生效的写操作才能按宏的重试设置重放。缺省时只读调用按 `none` 处理，其他调用按 `unknown` 处理。无法识别的值按 `unknown` 处理。此字段不改变授权、停止或错误分类。
 
@@ -435,7 +435,7 @@ Windows 可执行 `npm run test:views:e2e`。测试会将示例打成临时 ZIP�
 
 ### 独立更新包的制作与签名
 
-社区 ZIP 根目录直接放 `plugin.json` 和服务、技能等文件，清单填写非空 `version`，推荐使用 SemVer。支持存储和 Deflate 压缩，包上限 128 MiB，展开后上限 256 MiB、4096 项、32 层，不支持链接或加密包。插件持久数据放在 `PLUGIN_DATA`。打包和安装均不执行插件业务。[内置 MCP 工具](bundled.json)的保留名称只能通过签名包更新。随包工作区和业务服务仍按普通插件安装、停用或卸载。安装器不会给新版本自动授予旧版的免确认权限。
+社区 ZIP 根目录直接放 `plugin.json` 和服务、技能等文件，清单填写非空 `version`，推荐使用 SemVer。支持存储和 Deflate 压缩，包上限 128 MiB，展开后上限 256 MiB、4096 项、32 层，不支持链接或加密包。插件持久数据放在 `PLUGIN_DATA`。打包和安装均不执行插件业务。[内置 MCP 工具](../crates/tool-contract/src/policy.json)的保留名称只能通过签名包更新。随包工作区和业务服务仍按普通插件安装、停用或卸载。安装器不会给新版本自动授予旧版的免确认权限。
 
 工作台与普通界面插件共用 ZIP、根目录 `plugin.json` 和 `.rmtplugin` 签名格式。工作台通过 `extensions["local.rmt.workbench"].workbench` 声明 `api: 3`、入口 `index.html` 和所有相对路径脚本与样式。单个工作台包上限 16 MiB。同一工作台升级时递增插件版本，宿主版本须落在 `requires.host` 范围。替代工作台与默认工作台具有相同的宿主访问能力，必须经过发布方签名。无公钥时只接受与当前宿主记录逐文件相符的默认工作台 ZIP。旧版签名 `.rmtui` 仅供兼容读取。
 

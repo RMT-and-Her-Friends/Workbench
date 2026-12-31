@@ -2,9 +2,8 @@
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::LazyLock};
-// Reserve every bundled name on all platforms, in host discovery order.
-// Only the packaging script filters by platform and applies stageOrder.
-pub const BUNDLED_MANIFEST: &str = include_str!("../../../packs/bundled.json");
+// 受审查的工具身份与运行规则独立于发行选包、平台和展示顺序。
+pub const BUNDLED_MANIFEST: &str = include_str!("policy.json");
 // Only compiled-in exceptions can change default confirmation or resource
 // limits. User plugin manifests cannot supply this policy.
 #[derive(Deserialize, Default)]
@@ -46,7 +45,7 @@ pub struct Recheck {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BundledPlugin {
     #[serde(default)]
     pub window_session: bool,

@@ -4,6 +4,7 @@
 
 | 文件 | 消费位置与限制 |
 |---|---|
+| [legacy-windows-bundle.json](legacy-windows-bundle.json) | 以 ef62b6a 的随附工具、界面和服务清单冻结旧 Windows 文件集合。仅供更新器恢复已中断、没有发行清单的旧作业，不能用于发起新升级。 |
 | [profile-entries.json](profile-entries.json) | [旧目录导入](../src/data_home.rs)仅在默认目录不存在且旧目录没有完成标志时执行。整批暂存后发布，保留原件，遇到链接或复制错误即停止 |
 | [default-trees.json](default-trees.json) | [安装器](../src/plugins/install.rs)用精确目录摘要识别 0.9.2 把默认包记为本地安装的历史副本。已有备份、内容变化或回执不符时，保留独立安装 |
 | [workspace-storage.json](workspace-storage.json) | [界面迁入](../src/plugins/workspace_data/transfer.rs)核对安装、停用状态和存储权限，用户确认后只复制缺失项。旧值保留，完成后不重复导入 |
