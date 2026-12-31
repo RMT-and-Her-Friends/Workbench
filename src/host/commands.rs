@@ -1,6 +1,6 @@
 //! 本机管理入口只接收启动进程提供的标准输入，不启动外壳和业务服务。
 use super::{Request, tasks};
-use crate::{plugins::Catalog, wake::Owner};
+use crate::plugins::Catalog;
 use rmt_workbench::{deployment::Job, session::Session};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -45,7 +45,7 @@ impl Management {
     }
 }
 
-pub(crate) fn serve(session: Session, _owner: Owner) -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn serve(session: Session) -> Result<(), Box<dyn std::error::Error>> {
     let exe = dunce::canonicalize(std::env::current_exe()?)?;
     let app = exe.parent().ok_or("找不到安装目录")?;
     if let Some(job) = Job::active(app)? {

@@ -168,7 +168,8 @@ fn launch(headless: bool) -> Result<(), Box<dyn std::error::Error>> {
             std::io::Error::other(format!("Acquire data session ({})", startup_fault(e)))
         })?;
         if headless {
-            return host::commands::serve(session, owner);
+            // 账户锁由启动层持有，命令处理不依赖桌面唤醒机制。
+            return host::commands::serve(session);
         }
         window::run(session, owner)?;
     }
