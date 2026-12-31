@@ -256,15 +256,17 @@ impl Builder<'_> {
             if detector.is_some() {
                 self.tool(owner, l, detector, false)?;
             }
-            let click = if l["type"] == "control" {
-                ("uia", "invoke_control")
-            } else if n["scope"] == "desktop" {
-                ("input", "screen_mouse")
-            } else {
-                ("input", "click_window")
-            };
-            self.tool(owner, n, Some(click), false)?;
         }
+        let click = crate::macro_engine::target_action(
+            n["scope"] == "desktop",
+            n["targetAction"].as_str(),
+            n["locators"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|l| l["type"] == "control"),
+        )?;
+        self.tool(owner, n, Some(click), false)?;
         Ok(())
     }
 }

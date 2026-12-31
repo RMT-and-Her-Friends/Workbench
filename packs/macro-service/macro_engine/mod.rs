@@ -13,6 +13,7 @@ mod marker;
 mod predicate;
 mod repair;
 mod target;
+pub(crate) use target::target_action;
 mod tasks;
 mod variables;
 pub mod worker;

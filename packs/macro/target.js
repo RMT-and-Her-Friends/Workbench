@@ -1,4 +1,5 @@
 import {h,icon} from '../../sdk/core.js'
+import {targetAction} from './tool-dependencies.js'
 import {sameContract} from './action-defaults.js'
 import {currentDefinition,savedDefinition,captureForm,offlineForm} from './tool-definition.js'
 import {windowFields,windowIssue,windowLabel} from './window.js'
@@ -106,7 +107,7 @@ export function targetSummary(n){
     value='('+(args.x??'')+suffix+', '+(args.y??'')+suffix+')'
   }
   return [n.scope==='window'?windowLabel(n.windowTitle):scopes[n.scope],methods[type],value,
-    list.length>1&&'备用 '+(list.length-1)+' 项'].filter(Boolean).join(' · ').slice(0,120)
+    n.targetAction==='click'&&'按坐标点击',list.length>1&&'备用 '+(list.length-1)+' 项'].filter(Boolean).join(' · ').slice(0,120)
 }
 
 function locatorIssue(l,scope,tools){
@@ -153,6 +154,8 @@ export function targetIssue(n,tools=[]){
     const issue=locatorIssue(l,n.scope,tools)
     if(issue)return n.locators.length>1?'定位 '+(i+1)+' · '+issue:issue
   }
+  if(!targetAction(n)&&(tools!==null||n.targetAction!==undefined))
+    return '备用定位必须共用一种执行方式，请选择按坐标点击或仅使用控件定位'
   if(invalidTimeout(n))return '等待时间应为 0 到 60000 毫秒的整数'
   return ''
 }
@@ -353,6 +356,18 @@ export function targetEditor(n,tools,edit,pickers={}){
       refresh()
     })
     rows.replaceChildren(field('定位范围',scope))
+    const mode=targetAction(n)
+    if(n.scope!=='desktop'||!mode){
+      const choices={click:'按坐标点击'}
+      if(n.scope!=='desktop'&&list.every(l=>l.type==='control'))choices.invoke='调用控件'
+      if(!mode)choices['']='请选择统一的执行方式'
+      const execution=select('execution',choices,mode??'',value=>{
+        if(!value)return
+        n.targetAction=value
+        refresh()
+      })
+      rows.append(field('命中后',execution))
+    }
     if(n.scope==='window')rows.append(field('目标窗口',windowFields(n.windowTitle,value=>{
       n.windowTitle=value
       changed()

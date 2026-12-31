@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {extractAction,exportAction,importAction} from '../packs/macro/action-compose.js'
+import {stepTools} from '../packs/macro/tool-dependencies.js'
 import {targetIssue} from '../packs/macro/target.js'
 
 let serial=0
@@ -562,4 +563,20 @@ test('portable inline blocks retain their own definitions and remap only real de
     alter(bad.items[0].steps[0])
     assert.throws(()=>importAction({data:bad,items,uuid}),pattern)
   }
+})
+
+test('控件定位与备用点共用显式点击动作，导入导出保留选择',()=>{
+  const {item,items}=sample()
+  const step={id:'locate',kind:'target',scope:'foreground',locators:[
+    {type:'control',args:{name:'保存'}},{type:'point',args:{x:42,y:24}}]}
+  assert.match(targetIssue(step),/共用/)
+  step.targetAction='click'
+  item.steps=[step]
+  const data=exportAction({item,items})
+  const [copy]=importAction({data,items,uuid}).action.steps
+  assert.equal(copy.targetAction,'click')
+  assert.equal(targetIssue(copy),'')
+  const tools=[]
+  stepTools(copy,t=>tools.push(t.rawName))
+  assert.deepEqual(tools,['find_control','click_window'])
 })

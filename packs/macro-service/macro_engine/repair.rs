@@ -133,7 +133,8 @@ impl Repair {
                     "breakpoint" => field.is_boolean(),
                     "disabled" => field == false,
                     "drafts" => field.as_object().is_some_and(|map| map.is_empty()),
-                    "kind" | "scope" | "windowTitle" | "locators" | "timeoutMs" => true,
+                    "kind" | "scope" | "windowTitle" | "locators" | "targetAction"
+                    | "timeoutMs" => true,
                     _ => false,
                 })
             })

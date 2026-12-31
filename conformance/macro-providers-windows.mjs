@@ -82,7 +82,9 @@ try{
     {type:'plugin',plugin:first,server:tool.server,rawName:'echo',definition:entry.macroDefinition,args:{text:'定位样本'}},
     {type:'point',args:{x:17,y:19}}]}
   library.items.push({id:'find',kind:'macro',name:'定位验证',steps:[target]})
-  await call('macro.put',{library,revision,operationId:crypto.randomUUID(),created:['demo','find'],referenceVersion:2})
+  library.items.push({id:'mixed',kind:'macro',name:'统一点击',steps:[{id:'combined',kind:'target',scope:'foreground',
+    locators:[{type:'control',args:{name:'保存'}},{type:'point',args:{x:42,y:24}}]}]})
+  await call('macro.put',{library,revision,operationId:crypto.randomUUID(),created:['demo','find','mixed'],referenceVersion:2})
   await app.close()
   app=null
   await open()
@@ -102,6 +104,17 @@ try{
   assert.equal(await log(first),'left\n')
   assert.equal(await log(second),'repeat:right\n')
   console.log('通过：只切换第二步，跨主版本不列为直接替换，两个独立进程各收到本步原参数一次')
+  await click('[data-macro-id=mixed]')
+  await click('[data-node-id=combined] [data-role=macro-expand]')
+  await page.wait('document.querySelector("[data-role=target-execution]")?.value===""')
+  await page.eval(`(()=>{const el=document.querySelector('[data-role=target-execution]')
+    el.value='click';el.dispatchEvent(new Event('change',{bubbles:true}));return true})()`)
+  await click('[data-role=macro-save]')
+  await page.wait('document.querySelector("[data-role=macro-save]").textContent.includes("已保存")')
+  const mixed=(await call('macro.open')).library.items.find(m=>m.id==='mixed').steps[0]
+  assert.equal(mixed.targetAction,'click')
+  assert.deepEqual(mixed.locators.map(l=>l.type),['control','point'])
+  console.log('旧混合定位链无默认选择，用户确认坐标点击后工作区和服务保留统一执行方式')
   await click('[data-macro-id=find]')
   await click('[data-node-id=locate] [data-role=macro-expand]')
   const locator=async()=>(await call('macro.open')).library.items.find(m=>m.id==='find').steps[0]

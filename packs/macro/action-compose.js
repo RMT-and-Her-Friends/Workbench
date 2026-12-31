@@ -318,7 +318,7 @@ function portableSteps(nodes,dependency,newId,follow=false){
         break
       case 'target':
         requireValid(['desktop','window','foreground'].includes(n.scope)&&Array.isArray(n.locators))
-        copy('scope windowTitle timeoutMs')
+        copy('scope windowTitle timeoutMs targetAction')
         out.locators=n.locators.map(l=>{
           complete(l)
           requireValid(text(l?.type)&&object(l.args))

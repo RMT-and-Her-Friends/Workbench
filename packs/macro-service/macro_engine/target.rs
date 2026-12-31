@@ -42,14 +42,18 @@ struct Locator {
     drafts: Map<String, Value>,
     #[serde(skip)]
     detector: Option<usize>,
-    #[serde(skip)]
-    action: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Target {
     scope: Scope,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_action: Option<String>,
+    #[serde(skip)]
+    action: Option<usize>,
+    #[serde(skip)]
+    invoke: bool,
     window_title: Option<Value>,
     locators: Vec<Locator>,
     #[serde(default)]
@@ -139,7 +143,7 @@ impl Locator {
         args
     }
 
-    fn prepare(&mut self, entries: &[Entry], desktop: bool, preview: bool) -> Result<(), Fault> {
+    fn prepare(&mut self, entries: &[Entry], desktop: bool) -> Result<(), Fault> {
         let bad = "请检查定位方式和参数。";
         if !self.drafts.is_empty() {
             return Err(bad.into());
@@ -255,22 +259,6 @@ impl Locator {
             if matches!(method, Method::Image | Method::Text | Method::Color) {
                 self.check_search()?;
             }
-        }
-        if !preview {
-            self.action = Some(if method == Method::Control {
-                builtin(entries, "uia", "invoke_control", false)?
-            } else {
-                builtin(
-                    entries,
-                    "input",
-                    if desktop {
-                        "screen_mouse"
-                    } else {
-                        "click_window"
-                    },
-                    false,
-                )?
-            });
         }
         Ok(())
     }
@@ -474,6 +462,31 @@ fn desktop_click_target(_: i32, _: i32) -> Result<String, String> {
     Err("定位点击仅支持 Windows。".into())
 }
 
+// 先为整条链确定一个执行动作。原有同类定位链保持原行为，混合链需明确选择。
+pub(crate) fn target_action(
+    desktop: bool,
+    choice: Option<&str>,
+    controls: impl Iterator<Item = bool>,
+) -> Result<(&'static str, &'static str), String> {
+    let (mut control, mut other) = (false, false);
+    for is_control in controls {
+        control |= is_control;
+        other |= !is_control;
+    }
+    let click = if desktop {
+        ("input", "screen_mouse")
+    } else {
+        ("input", "click_window")
+    };
+    match choice {
+        None if control && other => Err("控件与其他定位混用时，请明确选择按坐标点击。".into()),
+        Some("click") => Ok(click),
+        None if !control => Ok(click),
+        None | Some("invoke") if control && !other && !desktop => Ok(("uia", "invoke_control")),
+        _ => Err("执行方式与定位范围或备用定位不兼容。".into()),
+    }
+}
+
 impl Target {
     pub(super) fn validate(&mut self, entries: &[Entry], list: Option<usize>) -> Result<(), Fault> {
         if self.scope == Scope::Window {
@@ -488,7 +501,16 @@ impl Target {
             if locator.fixed() && i + 1 != len {
                 return Err("坐标仅能作为最后一种定位方式。".into());
             }
-            locator.prepare(entries, self.scope == Scope::Desktop, self.preview)?;
+            locator.prepare(entries, self.scope == Scope::Desktop)?;
+        }
+        if !self.preview {
+            let (server, raw) = target_action(
+                self.scope == Scope::Desktop,
+                self.target_action.as_deref(),
+                self.locators.iter().map(|l| l.method == Method::Control),
+            )?;
+            self.action = Some(builtin(entries, server, raw, false)?);
+            self.invoke = server == "uia";
         }
         Ok(())
     }
@@ -507,7 +529,7 @@ impl Target {
                 run.tools.check()?;
                 if let Some(slot) = l.detector {
                     let mut options = CallOptions::default();
-                    if !self.preview && l.method != Method::Control {
+                    if !self.preview && !self.invoke {
                         options.target = TargetStep::Lookup;
                     }
                     let result = run.call(slot, Ok(l.params(window)), None, options, emit)?;
@@ -607,7 +629,7 @@ impl Target {
             None
         } else if self.scope == Scope::Desktop {
             Some(inspect(x, y)?)
-        } else if l.detector.is_some() && l.method != Method::Control {
+        } else if l.detector.is_some() && !self.invoke {
             Some(window.ok_or("窗口绑定失效。")?.to_owned())
         } else {
             None
@@ -630,7 +652,7 @@ impl Target {
             step.emit("success", &label, json!({"located":label}))?;
         } else {
             step.show("success", &label)?;
-            let args = if l.method == Method::Control {
+            let args = if self.invoke {
                 l.params(window)
             } else if let Some(id) = window {
                 Map::from_iter([
@@ -660,7 +682,7 @@ impl Target {
                     if entry.spec["readOnly"] != true
                         || !matches!(
                             entry.spec["group"].as_str(),
-                            Some("vision" | "ocr" | "external")
+                            Some("vision" | "ocr" | "external" | "uia")
                         )
                     {
                         return Err(CallError::Changed);
@@ -679,7 +701,7 @@ impl Target {
                 options.target = TargetStep::Click(&verify);
             }
             run.call(
-                l.action.ok_or("点击工具不可用。")?,
+                self.action.ok_or("点击工具不可用。")?,
                 Ok(args),
                 if self.scope == Scope::Window {
                     self.window_title.as_ref()
@@ -736,7 +758,7 @@ mod tests {
         let Action::Target(t) = &engine.nodes[0].action else {
             unreachable!()
         };
-        assert!(t.locators.iter().all(|l| l.action.is_none()));
+        assert!(t.action.is_none());
         t.locate(&mut run, None, &DESKTOP, &|_| true)
     }
     #[test]
@@ -982,6 +1004,65 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn control_and_fallback_use_one_reviewed_pointer_action() {
+        let hit = json!({"found":true,"enabled":true,"offscreen":false,"can_invoke":true,
+        "bounds":{"left":20,"right":40,"top":4,"bottom":10}});
+        for found in [true, false] {
+            let mut detector = search("uia", "find_control");
+            let result = if found {
+                hit.clone()
+            } else {
+                json!({"found":false})
+            };
+            detector.invoke = Arc::new(move |_, _| Ok(result.clone()));
+            let mut input = search("input", "click_window");
+            input.spec["readOnly"] = json!(false);
+            let clicks = Arc::new(AtomicU32::new(0));
+            input.invoke = Arc::new({
+                let clicks = clicks.clone();
+                move |args, dispatch| {
+                    let (x, y) = if found { (30, 7) } else { (42, 24) };
+                    assert_eq!(
+                        json!(args),
+                        json!({"window_id":"fixed","mode":"foreground","x":x,"y":y})
+                    );
+                    if found {
+                        assert_eq!(dispatch.before_click.unwrap()(dispatch.cancelled)?, "fixed");
+                    }
+                    clicks.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({}))
+                }
+            });
+            let step = json!({"kind":"target","scope":"foreground","id":"t","targetAction":"click",
+                "locators":[{"type":"control","args":{"name":"保存"}},{"type":"point","args":{"x":42,"y":24}}]});
+            let mut list = search("desktop", "list_windows");
+            list.invoke =
+                Arc::new(|_, _| Ok(json!({"windows":[{"window_id":"fixed","title":"目标"}]})));
+            let engine = Engine::new(&json!([step]), vec![list, detector, input]).unwrap();
+            let Action::Target(target) = &engine.nodes[0].action else {
+                unreachable!()
+            };
+            let grants = Grants::default();
+            let mut run = engine.session(&|_| true, &grants, &engine.cancelled);
+            run.list_windows(0, &|_| true).unwrap();
+            target
+                .act_in_area(
+                    &mut run,
+                    Some("fixed"),
+                    Area {
+                        left: 0,
+                        top: 0,
+                        width: 100,
+                        height: 100,
+                    },
+                    &|_| true,
+                    |_, _| Ok("fixed".into()),
+                )
+                .unwrap();
+            assert_eq!(clicks.load(Ordering::SeqCst), 1);
+        }
+    }
     fn preview_search(kind: &str, args: Value, window: Option<&str>) -> Result<Value, String> {
         let target = json!({"scope":if window.is_some(){"foreground"}else{"desktop"},
             "locators":[{"type":kind,"args":args}]});
@@ -996,7 +1077,7 @@ mod tests {
         let Action::Target(t) = &engine.nodes[0].action else {
             unreachable!()
         };
-        assert!(t.locators[0].action.is_none());
+        assert!(t.action.is_none());
         Ok(Value::Object(t.locators[0].params(window)))
     }
     #[test]
@@ -1004,14 +1085,17 @@ mod tests {
         let path = json!([{"name":"订单"},{"control_type":"Pane"}]);
         let mut args = json!({"name":"保存","ancestors":path});
         let locator = |args: &Value| {
-            serde_json::from_value::<Locator>(json!({"type":"control","args":args})).unwrap()
+            serde_json::from_value::<Target>(
+                json!({"scope":"foreground","locators":[{"type":"control","args":args}]}),
+            )
+            .unwrap()
         };
         let mut detector = search("uia", "find_control");
         detector.spec["parameters"]["properties"]["ancestors"] = json!({"type":"array"});
         let mut entries = vec![detector];
         assert!(
             locator(&args)
-                .prepare(&entries, false, false)
+                .validate(&entries, None)
                 .unwrap_err()
                 .is_fatal()
         );
@@ -1019,23 +1103,24 @@ mod tests {
         action.spec["readOnly"] = json!(false);
         entries.push(action);
         let mut control = locator(&args);
-        control.prepare(&entries, false, false).unwrap();
+        control.validate(&entries, None).unwrap();
         assert_eq!(control.action, Some(1));
         assert_eq!(
-            json!(control.params(Some("bound"))),
+            json!(control.locators[0].params(Some("bound"))),
             json!({"name":"保存","ancestors":path,"window_id":"bound"})
         );
-        assert!(locator(&args).prepare(&entries, true, false).is_err());
+        control.scope = Scope::Desktop;
+        assert!(control.validate(&entries, None).is_err());
         args["ancestors"] = Value::Null;
         assert!(
-            !locator(&args)
-                .prepare(&entries, false, true)
+            !locator(&args).locators[0]
+                .prepare(&entries, false)
                 .unwrap_err()
                 .is_fatal()
         );
         args["ancestors"] = path;
         args["window_id"] = json!("spoofed");
-        assert!(locator(&args).prepare(&entries, false, true).is_err());
+        assert!(locator(&args).locators[0].prepare(&entries, false).is_err());
     }
     #[test]
     fn scaled_image_locators_require_explicit_scales_and_their_own_grant() {
