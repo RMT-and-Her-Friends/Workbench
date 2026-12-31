@@ -24,7 +24,7 @@ impl Management {
     fn execute(&self, command: Command) -> Result<Value, String> {
         match command.method.as_str() {
             "host.status" => Ok(
-                json!({"mode":"headless","version":env!("CARGO_PKG_VERSION"),"warnings":self.catalog.warnings}),
+                json!({"mode":"headless","minimal":cfg!(minimal_host),"version":env!("CARGO_PKG_VERSION"),"warnings":self.catalog.warnings}),
             ),
             "plugins.list" => Ok(Value::Array(
                 self.catalog

@@ -39,18 +39,18 @@ export function destination(dir, name) {
   return file
 }
 
-export function stagePlugins(profile,{verifyPins=false}={}) {
-  const builtins = JSON.parse(readFileSync(path.join(root,'packs','bundled.json'),'utf8'))
+export function stagePlugins(profile,{verifyPins=false,minimal=false}={}) {
+  const builtins = minimal?[]:JSON.parse(readFileSync(path.join(root,'packs','bundled.json'),'utf8'))
     .filter(({platform}) => platform === 'all' || (windows && platform === 'windows'))
     .sort((a,b) => a.stageOrder - b.stageOrder)
   const staged=stageNative(profile, builtins, {includeHost:true})
   const inventory=Object.create(null)
-  const extensions=[...stageExtensions(staged.output,inventory),...stageServices(staged.output,inventory)]
+  const extensions=minimal?[]:[...stageExtensions(staged.output,inventory),...stageServices(staged.output,inventory)]
   const {'rmt-workbench-ui':workbench,...plugins}=inventory
-  if(!workbench)throw Error('Missing default workbench')
+  if(!minimal&&!workbench)throw Error('Missing default workbench')
   const os=windows?'windows':process.platform==='darwin'?'macos':process.platform
-  const manifest=destination(staged.output,'rmt-distribution.json')
-  writeFileSync(manifest,JSON.stringify({schema:1,host:staged.host.version,os,workbench,plugins}))
+  const manifest=destination(staged.output,minimal?'rmt-minimal.json':'rmt-distribution.json')
+  writeFileSync(manifest,JSON.stringify({schema:1,host:staged.host.version,os,workbench:workbench??null,plugins}))
   // Compile the pins and the updater's file allowlist from the same selection.
   // This build input stays outside the package and is never read at runtime.
   // Keep the feature set of the first build, including isolated test packages.
@@ -67,6 +67,13 @@ export function stagePlugins(profile,{verifyPins=false}={}) {
   execFileSync(process.env.CARGO||'cargo',['build',...args,'--bins'],options)
   if(verifyPins)execFileSync(process.env.CARGO||'cargo',['test',...args,'--bin','rmt-workbench','--',
     'only_staged_default_zip','unverified_default_zip'],options)
+  if(minimal){
+    // 完整组合重新编译同名可执行文件，先保存本次无种子构建。
+    const out=directory(staged.output,'minimal-host')
+    for(const name of [staged.host.exe,'rmt-updater.exe',...staged.host.runtime])
+      copyFileSync(path.join(staged.output,name),destination(out,name))
+    staged.output=out
+  }
   return {...staged,extensions,inventory}
 }
 

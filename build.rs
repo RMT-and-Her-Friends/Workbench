@@ -16,6 +16,7 @@ fn main() {
 // never reads a workspace, service, or distribution's package selection.
 fn compile_distribution(out: &Path, os: &str) {
     println!("cargo:rerun-if-env-changed=RMT_DISTRIBUTION_MANIFEST");
+    println!("cargo:rustc-check-cfg=cfg(minimal_host)");
     let manifest = match env::var_os("RMT_DISTRIBUTION_MANIFEST") {
         None => json!({"workbench":{"version":"0.0.0","files":{}},"plugins":{}}),
         Some(path) => {
@@ -25,9 +26,15 @@ fn compile_distribution(out: &Path, os: &str) {
             assert_eq!(doc["schema"], 1);
             assert_eq!(doc["os"], os);
             assert_eq!(doc["host"], env!("CARGO_PKG_VERSION"));
-            assert!(doc["workbench"]["files"]["index.html"].is_string());
-            assert!(doc["workbench"]["files"]["plugin.json"].is_string());
-            doc
+            if doc.get("workbench") == Some(&Value::Null) {
+                assert!(doc["plugins"].as_object().unwrap().is_empty());
+                println!("cargo:rustc-cfg=minimal_host");
+                json!({"workbench":{"version":"0.0.0","files":{}},"plugins":{}})
+            } else {
+                assert!(doc["workbench"]["files"]["index.html"].is_string());
+                assert!(doc["workbench"]["files"]["plugin.json"].is_string());
+                doc
+            }
         }
     };
     let shell = &manifest["workbench"];

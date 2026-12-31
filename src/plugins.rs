@@ -819,6 +819,9 @@ impl Catalog {
         let mut approved = None;
         for (base, preinstalled) in [(bundled, true), (dir.as_path(), false)] {
             let dirs = if preinstalled {
+                if cfg!(minimal_host) && matches!(base.try_exists(), Ok(false)) {
+                    continue;
+                }
                 folders(base)
             } else {
                 ensure_dir(base).and_then(|_| folders(base))
@@ -851,6 +854,10 @@ impl Catalog {
                         continue;
                     }
                 };
+                // 精简发行没有预装业务目录。独立安装回执仍由原安装器校验。
+                if cfg!(minimal_host) && preinstalled && !plugin.managed {
+                    continue;
+                }
                 if !seen.insert(plugin.name.clone()) {
                     warnings.push(format!("{folder} 插件名称重复。"));
                     continue;

@@ -18,7 +18,10 @@ if(debug&&!process.argv.includes('--test')&&!process.argv.some(a=>/^--out=[a-z0-
   throw Error('Use --out=<new-folder> for a local debug build')
 if(!debug&&!process.argv.includes('--test'))checkRelease({bundle:!optional})
 const profile=debug?'debug':'release'
-const {output,host,packs,extensions,inventory} = optional ? stageOptional(profile) : stagePlugins(profile)
+const minimalOnly=process.argv.includes('--minimal-only')
+if(optional&&minimalOnly)throw Error('最小宿主与可选插件分开打包')
+const small=!optional&&(minimalOnly||process.argv.includes('--minimal'))?stagePlugins(profile,{minimal:true}):null
+const {output,host,packs,extensions,inventory} = optional ? stageOptional(profile) : minimalOnly?small:stagePlugins(profile)
 // Local candidate builds never replace the versioned distribution archive.
 const candidate = process.argv.includes('--candidate')
 const folder=process.argv.find(a=>a.startsWith('--out='))?.slice(6)
@@ -62,7 +65,7 @@ function bundle(pkg, dir, entries) {
       files.push({name,file,sha256:checked.get(file)??digest(readFileSync(file))})
     }
     const marker=path.join(dir,'rmt-version.json')
-    const distribution={schema:1,shell:dir===dist?'rmt-workbench-ui':null,files:files.map(({name,sha256})=>{
+    const distribution={schema:1,shell:!minimalOnly&&dir===dist?'rmt-workbench-ui':null,files:files.map(({name,sha256})=>{
       const plugin=/^plugins\/([a-z0-9_-]+)(?:\.zip$|\/)/i.exec(name)
       const owner=plugin?'plugin/'+plugin[1]:name.endsWith('.md')?'docs':'host'
       return {path:name,owner,sha256}
@@ -85,8 +88,8 @@ copyUIArchives(output,inventory,plugins,arch)
 const services=Object.keys(inventory).filter(name=>inventory[name].service)
 const test=process.argv.includes('--test')
 const local=process.argv.includes('--local')
-for(const name of [host.exe,'rmt-updater.exe']){
-  const file=path.join(output,name)
+for(const base of new Set([output,small?.output].filter(Boolean)))for(const name of [host.exe,'rmt-updater.exe']){
+  const file=path.join(base,name)
   const bytes=readFileSync(file)
   if(bytes.includes('RMT-LOCAL-PACKAGE-V1')!==local)
     throw new Error('Build --features local-package and package --local together')
@@ -96,6 +99,13 @@ for(const name of [host.exe,'rmt-updater.exe']){
 }
 // Older updaters accept only the original paths. Keep the combined notices
 // in the existing packs README, without changing the source document.
+if(small){
+  const minimal=minimalOnly?dist:directory(dist,'minimal')
+  const sourceDocs=directory(small.output,'distribution-docs')
+  writeFileSync(destination(directory(sourceDocs,'packs'),'README.md'),projectLicense+notices([host.name]))
+  bundle(host,minimal,['-C',sourceDocs,'packs/README.md','-C',small.output,host.exe,'rmt-updater.exe',...host.runtime])
+  if(minimalOnly)process.exit(0)
+}
 const docs=directory(output,'distribution-docs')
 const combined=projectLicense+notices([host.name,...packs.map(p=>p.name),...services])
 writeFileSync(destination(directory(docs,'packs'),'README.md'),
@@ -120,10 +130,6 @@ for (const name of services){
   const file='THIRD-PARTY-NOTICES.txt'
   writeFileSync(destination(dir,file),projectLicense+notices([name]))
   bundle(doc,plugins,['-C',dir,'plugin.json','bin/'+name+'.exe',file])
-}
-if(process.argv.includes('--minimal')){
-  const minimal=directory(dist,'minimal')
-  bundle(host,minimal,['-C',docs,'packs/README.md','-C',output,host.exe,'rmt-updater.exe',...host.runtime])
 }
 bundle(host,dist,entries)
 const example = path.join(cwd,'packs/examples/text-utils')
