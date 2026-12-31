@@ -2,6 +2,8 @@
 
 服务插件通过标准输入输出与宿主交换逐行 JSON。界面通过服务名和接口主版本调用它。安装包名可以与服务名不同。预装和单独安装的服务使用相同的入口、权限和任务控制协议。
 
+命令行入口见[无界面管理](工作台架构.md#无界面管理)。调试时按[统一测试指南](统一测试指南.md)选择场景，核对第三方实现时使用[独立插件验收指南](独立插件验收指南.md)。
+
 ## 从安装到执行
 
 安装、运行和具体调用分别核对。默认发行中的服务安装或升级后也需要用户在本机确认新修订。服务声明的 `background`、平台权限、输入槽名称及内容指纹参与核对，授权前无法取得服务存储和输入。多通道服务由用户逐项勾选。工具策略、工作区可调用的服务范围、导入或任务接管仍按各自规则确认。原生和脚本进程使用当前系统账户的权限，安装前请检查来源。
@@ -49,9 +51,11 @@
 3. 界面另有 `tools.catalog` 权限且服务声明了工具集合时，可从句柄只读的 `toolSources` 按用途取得授权来源标识。用它与工具目录中 `policyDomains[].id` 精确匹配。标识不包含授权决定，不得按同名服务猜测、拼接或借用另一个来源。没有对应来源时关闭相关授权操作。
 4. 更换提供方前按原连接收尾，停用消费方并显式更改选择。选择保存在 `service-bindings.json`。任一端的安装修订改变时，重新核对后再选。停用、重启、撤销与升级不转移业务数据、工具授权或运行中的任务。
 
-自定义工作台从安装目录中读取 `serviceRequirements` 来展示候选。调用 `services.bind` 时提交消费方包名 `consumer`、其安装修订 `stamp`、服务名 `service`、原值 `previous` 与新值 `provider`。原值与新值使用 `{plugin, stamp}` 或显式的 `null`，不接收客户端自报的批准。宿主在原生确认后重新核对双方和之前的选择。结果未知时先刷新目录。
+自定义工作台从安装目录的 `serviceRequirements` 读取候选 `choices` 和原选择 `selected`。调用 `services.bind` 时提交 `{consumer, stamp, service, previous, provider}`。前两项为消费方包名和安装修订，`previous` 必须与原选择一致，`provider` 从候选中取 `{plugin, stamp}`。初次绑定用 `previous: null`，解除用 `provider: null`。若需求来自[服务调用其他服务](#服务调用其他服务)，还须原样传递需求中的 `channel`，以区分同包服务和页面的选择。宿主生成确认内容并在提交前重查目录、两端安装和前值。
 
-完整的两个实现和两个独立界面见[公开 SDK 验收样本](../conformance/service-bindings-windows.mjs)。单能力包继续使用 `serve` 和原来的清单。[多提供方验收](多提供方选择与连接隔离验收.md)列出重启、故障及升级边界。
+例如[两个独立工作区](../tests/windows/service-bindings-windows.mjs)各自选择一个 `meter` v1 实现。刷新目录不改变选择，停用左侧实现只影响依赖它的工作区。安装 v2 不会接管 v1 的订阅、任务或待核对的写入。旧清单迁入显式绑定时，两端都要声明契约，由用户重新选择。
+
+[绑定记录](../src/plugins/service/selection.rs)由宿主管理。重启后仍按原修订核对，卸载可留下不可用的旧选择。文件缺失表示未选，格式损坏、版本不支持或路径异常时保留原件。若保存结果不明，先刷新目录比对原选择和双方修订，勿直接重发或手工复制其他安装的记录。
 
 ## 同包提供多项服务
 
@@ -117,11 +121,13 @@ await serveChannels({
 
 外壳调用 `plugins.setEnabled` 启用多能力包时，在 `name`、`stamp` 和 `enabled: true` 之外提供 `allowServices: ["measure"]`。不得省略、留空、重复、填入未声明能力或默认全选。宿主用当前清单生成确认内容。停用、单服务和无服务的包均省略该字段。外壳预览停用影响时可向 `services.list` 传入 `reviewPlugin` 指定包名，查看相应连接 `health.tasks` 中的公开编号和登记名。日常发现和普通消费方看不到这份任务清单。预览没有停止权限，最终操作重新核对当前连接。
 
-- 一个入口最多声明 16 项。`provides` 和 `channels` 的键集合必须相同。权限、任务来源、方法、事件、工具集合和审批逐项声明。共享进程目前支持按需连接，显式平台权限可选 `journal.write`、`tools.catalog`、`tools.remember`、`skills.read`、`skills.manual`、`skills.automatic`。启动依赖、后台钩子、全局快捷键、输入槽、窗口会话和数据根目录需使用独立服务。逐次委托与直接调用不能合并到同一进程。
+- 一个入口最多声明 16 项。`provides` 和 `channels` 的键集合必须相同。每项仅可填写 `contract`、`taskSource`、`permissions` 和 `links`。方法、事件、工具集合和审批逐项声明。共享进程目前支持按需连接，显式平台权限可选 `journal.write`、`tools.catalog`、`tools.remember`、`skills.read`、`skills.manual`、`skills.automatic`。启动依赖、后台钩子、全局快捷键、输入槽、窗口会话和数据根目录需使用独立服务。逐次委托与直接调用不能合并到同一进程。
 - 安装包中的代码能共享内存、文件和操作系统权限。只有相互信任的实现才适合共用进程。一个同步阻塞的处理器可能阻塞同进程的所有能力。任务身份、回执和注册错误按连接区分，不能提供进程级保密。
 - 原生实现也可使用这一线协议。宿主先发送一行 `{"api":1,"channels":{"measure":…,"export":…}}`，每项均为原来的完整握手。每条注册、调用、响应、事件及控制帧使用 `{"channel":"measure","frame":…}` 封装。不同通道可以使用相同的请求号。收到封装的 `{"shutdown":true}` 时只关闭对应的服务，收到顶层关闭指令时退出整个进程。原有单服务握手、响应和关闭帧保持原格式。
 - 本版 JavaScript SDK 提供 `serveChannels`。Rust SDK 的 `connect_registered` 仍管理一个进程级连接。原生多能力程序需自行实现上述帧的路由，不能多次调用单连接入口。
-- 具体的任务、事件、权限和故障验证见[双能力示例](../conformance/service-channels.mjs)与[同包多能力验收](同包多能力与共享进程验收.md)。
+- 同包同用途的工具授权和操作回执也按通道区分。由单服务改为共享进程时，重新核对批准项、绑定与工具授权。升级按每项契约分别检查，提升 `export` 的主版本不能覆盖 `measure` 的破坏性变更。
+
+[双能力示例](../tests/helpers/service-channels.mjs)展示如何区分连接故障和进程故障。若 `export` 缺少必需方法或注册超时，宿主不会给它发送业务参数，已注册的 `measure` 仍然可用。若进程退出或[外层帧无法分流](../src/services/worker/transport.rs)，所有通道均失去连接。逐项查看任务中断和未决写入，例如只有 `export` 有在途写入时，按导出操作号核对结果，不要把测量任务中断也算作导出失败。进程组回收前不能启动替身，恢复时也不能重放原请求。
 
 ## 服务调用其他服务
 
@@ -167,7 +173,7 @@ Rust 服务先在原始请求帧上使用 `rmt_service_sdk::services::Services::
 
 自定义工作台可从插件目录和 `services.list` 读取 `activationId`，发起调用时随同 `stamp`、`expectedProvider` 传递 `callerActivation`、`expectedActivation`。核对握手时使用 `verify.activationId`。事件的 `providerStamp` 和 `providerActivation` 必须同时与绑定相符。标识只在当前宿主会话的一次连续启用期有效，不能作为授权或持久设置。公共前端 SDK 自动传递这些字段。
 
-派发前失效返回 `notDispatched`。派发后旧调用方失效，原返回内容不交给新的调用方。只读请求可能收到 `callerChanged`，已派发的写入若无法核实则返回 `writeUnknown`。先核对原操作，禁止自动重发。旧客户端没有提供启用标识时，宿主从接收请求开始固定身份。详见[启用隔离验收](任务登记与控制验收.md#同一安装内容重新启用)。
+派发前失效返回 `notDispatched`。派发后旧调用方失效，原返回内容不交给新的调用方。只读请求可能收到 `callerChanged`，已派发的写入若无法核实则返回 `writeUnknown`。先核对原操作，禁止自动重发。旧客户端没有提供启用标识时，宿主从接收请求开始固定身份，排队、确认和写入管道前都核对原启用期。重新启用须重新握手，原任务控制和恢复票据随旧连接失效。
 
 ### 在激活前检查必需方法
 
@@ -216,6 +222,52 @@ Rust 服务先在原始请求帧上使用 `rmt_service_sdk::services::Services::
 - `discover` 按需等待当前进程握手。`registration` 为 `verified` 表示主版本、声明摘要、实际注册表均已核对。旧服务显示 `legacy`，只核对已声明信息。诊断中的 `declared` 表示尚未核对，`rejected` 表示注册不符。`optional: true` 允许省略处理函数，调用方若将其列为必需，只有该调用方受到影响。替换提供方后应重新发现和确认。
 - 参数不符时宿主在业务派发前拒绝。已派发写入的返回结构不符按 `writeUnknown` 处理。读操作的错误结果走 `serviceProtocol`。不符合已声明结构的事件被丢弃并计入诊断。握手无法证明行为、事件先后顺序或存储格式一致，仍需独立实现验收。
 - 宏编辑器用 `macro.open({revisionOnly:true})` 只读核对当前修订，返回 `{revision}`。不得在该分支切换编辑对象、开通触发或重新处理启动任务。普通 `open` 还需提供 `referenceVersion:2` 与宏库。历史、录制、调试、导入导出依赖见[功能分组](../packs/macro/features.js)。
+
+### 为无界面命令提供只读查询
+
+[无界面管理](工作台架构.md#无界面管理)只开放已获准后台运行的服务查询。以下是独立回声服务的清单片段，放在 `extensions["local.rmt.workbench"]` 下。插件入口同目录放置公开的 [service.mjs](../sdk/service.mjs)。
+
+```json
+{
+  "requires": {
+    "runtime": {"node": ">=22"},
+    "capabilities": ["services.bindings.v1", "services.registration.v1"]
+  },
+  "runtimeService": {
+    "api": 1,
+    "script": "server.mjs",
+    "background": true,
+    "provides": {"echo": 1},
+    "contract": {
+      "publisher": "example.org",
+      "contractId": "echo",
+      "requires": ["echo.read"],
+      "operations": {
+        "query": {
+          "requires": ["headless.query"],
+          "write": false,
+          "params": {"type": "string"},
+          "result": {"type": "string"}
+        }
+      }
+    }
+  }
+}
+```
+
+在 `server.mjs` 注册 `query` 和后台初始化钩子。示例使用同目录的公开 `service.mjs`。
+
+```js
+import {serve} from './service.mjs'
+await serve('echo', 1, ctx => {
+  ctx.register('query', text => '已收到 ' + text)
+  ctx.on('background', () => true)
+})
+```
+
+方法只要求 `headless.query`，显式声明 `write: false` 和参数、结果结构。方法要求与结构参与握手摘要，服务默认范围不自动开放其他方法。可选方法还须实际注册。初始化、确认预览、文件选取、写入、任务交互和委托不能借此入口派发。
+
+宿主核对该安装修订或共享进程对应通道的后台授权。完成启动、握手与后台初始化后，调用方才能[发现并查询](工作台架构.md#查询后台服务)。只读是提供方的契约承诺，不能用这个字段证明原生程序没有其他外部效果。
 
 ## 写一个可停止的计时服务
 
@@ -319,22 +371,22 @@ button.onclick = async () => {
 
 ### 核对写入与启动
 
-[原生 SDK](../sdk/native/receipts.rs)提供 `Write::begin`、`run`、`publish` 和 `status`。同一存储入口串行核对操作 ID、业务对象、请求摘要和基准修订。先记录提交意图和暂存数据，再发布正文。重复提交同一编号被拒绝。`write-receipts.json` 保留最近 256 条、最长 30 天的详细证据。清理后用分桶的已消费编号防止复用。回执文件和正文必须一起备份。中断和清理边界见[验收说明](https://github.com/RMT-and-Her-Friends/Workbench/blob/960d08e2b9e81888eeda8e29429c84f9df10fcae/docs/平台架构第二轮验收.md)。
+[原生 SDK](../sdk/native/receipts.rs)提供 `Write::begin`、`run`、`publish` 和 `status`。同一存储入口串行核对操作 ID、业务对象、请求摘要和基准修订。先记录提交意图和暂存数据，再发布正文。重复提交同一编号被拒绝。`write-receipts.json` 保留最近 256 条、最长 30 天的详细证据。明细清理后，[已消费编号](../sdk/native/receipts/history.rs)仍然防止复用。备份应同时保留正文、暂存、回执及已消费编号文件。所有写入者，包括检查点和删除操作，都应先处理未完成的发布。宿主记录的[工具投递证据](#写操作与核对)不能代替业务提交回执。
 
-[宏编辑器](../packs/macro/editor-state.js)通过 `writeStatus({operationId})` 核对原操作。`committed` 返回修订及必要结果，`current:false` 时不能用旧结果覆盖当前版本。`failed` 携带 `code` 和 `error`。`unknown` 且已过期或证据损坏时保留编辑并人工核对。旧服务无持久证据时，对话仅在允许的范围内比对完整快照。共享变量等未随正文提交的状态需另行恢复。
+[宏编辑器](../packs/macro/editor-state.js)通过 `writeStatus({operationId})` 核对原操作。`committed` 返回修订及必要结果，`current:false` 时不能用旧结果覆盖当前版本。`failed` 携带 `code` 和 `error`。`unknown` 且已过期或证据损坏时保留编辑并人工核对。旧服务无持久证据时，当前内容只能帮助判断下一步，无法证明哪次写入生效。共享变量等未随正文提交的状态需另行恢复。
 
 启动类写操作应另有运行 ID。[宏编辑器](../packs/macro/task-provider.js)对 `macro.run` 的不确定结果，先在同一服务队列中查询 `macro.running`，再按需向宿主查询任务终态。保留停止入口，等待尚在传递中的终态。查不到历史时提示无法确认，避免再次启动。
 
 ## 选择入口与授权
 
-`runtimeService` 的 `provides` 只声明一个服务名和正整数主版本。`runtime` 用于宿主生命周期消息。入口二选一。
+单服务入口在 `runtimeService.provides` 声明一个服务名和正整数主版本。[共享进程](#同包提供多项服务)须另列 `channels`。`runtime` 用于宿主生命周期消息。入口二选一。
 
 | 入口 | 约定 |
 | --- | --- |
 | `script` | 使用 `server.mjs`，在 `requires.runtime.node` 声明 Node.js 版本 |
 | `executable` | 指向插件内 `bin/` 下的单个程序，例如 Windows 使用 `bin/timer.exe`。宿主以 `--serve` 启动它，文件名无需与包名相同 |
 
-`runtimeService.permissions` 决定服务可获得哪些宿主资源。`contract.requires` 和调用方的 `frontend.servicePermissions` 决定哪些界面能调用它。请按需声明。服务进程具备当前系统用户的权限，仅安装可信来源的程序。
+单服务用 `runtimeService.permissions` 声明宿主资源，共享进程按 `runtimeService.channels.<id>.permissions` 分别声明。`contract.requires` 给出默认调用要求，方法级 `requires` 可覆盖它。界面在 `frontend.servicePermissions` 中申请实际需要的调用权限。请按需声明。服务进程具备当前系统用户的权限，仅安装可信来源的程序。
 
 | 服务权限 | 可用能力 |
 | --- | --- |
@@ -355,9 +407,9 @@ button.onclick = async () => {
 
 Node.js 的 `ctx.storage` 和 Rust 的 `ServiceContext.storage` 对应同一份握手记录。版本 `version` 为 1，`directory` 是服务的绝对路径，`exchange` 仅在获准后存在。不要向上推导目录，不要把凭据和执行许可写进交换文件。业务格式、备份及校验由服务负责。发现不支持的格式时保留原文件，禁止以空记录覆盖。
 
-`id` 是这份存储实例的 64 位十六进制标识。确认执行或外发时，服务需要同时核对当前安装、存储实例和对应的业务对象。已核实的同来源更新可以接续资料，但仍需核对当前修订的许可。服务收到的路径只说明平台交给它哪些目录。原生程序另有当前操作系统账户的访问能力。
+首次使用私有存储时，服务得到空目录。`id` 是这份存储实例的 64 位十六进制标识。确认执行或外发时，服务需要同时核对当前安装、存储实例和对应的业务对象。已核实的同来源更新可以接续资料，但仍需核对当前修订的许可。服务收到的路径只说明平台交给它哪些目录。原生程序另有当前操作系统账户的访问能力。
 
-用户可以在停用或卸载后单独[清除一份私有资料](插件存储归属验收.md#e清除一份私有资料)。已提交清除的目录在清理完成前不能再打开。此后同来源重新启用，服务得到新的空存储和新 `id`，旧版原件不再自动导入。即使交换目录里仍有用户文件，也必须按用户选择重新导入。服务要把自己的索引、内部历史、暂存和备份放入私有目录，不能靠外部副本静默恢复这些内容。
+用户可以在停用或卸载后单独[清除一份私有资料](工具授权与迁移.md#插件资料的归属与清除)。已提交清除的目录在清理完成前不能再打开。此后同来源重新启用，服务得到新的空存储和新 `id`。即使交换目录里仍有用户文件，也必须按用户选择重新导入。服务要把自己的索引、内部历史、暂存和备份放入私有目录，不能靠外部副本静默恢复这些内容。
 
 ### 识别当前安装
 
@@ -435,11 +487,11 @@ Node.js 的 `ctx.storage` 和 Rust 的 `ServiceContext.storage` 对应同一份�
 
 | 对象 | 身份与用法 |
 | --- | --- |
-| 执行器 | `task.id` 是本地运行编号，最长 256 字节。同一 SDK 连接内的在途编号不得重复。结束后可再次使用。 |
+| 执行器 | `task.id` 是非空本地运行编号，最长 256 字节，不得以 `ext:` 开头。同一 SDK 连接内的在途编号不得重复。结束后可再次使用。 |
 | 宿主 | `admit` 返回的 `task.taskId` 对应快照中这一行的 `id`。完整记录另有 `runId` 用于关联。控制传入当前快照记录。旧按钮、旧连接和裸运行编号都不能定位新的接纳。 |
 | 传输 | SDK 私下分配连接内的正整数登记序号。业务参数和可见记录都不应依赖该序号。它与方法请求的 `id`、工具的 `rpc` 和旧任务的字符串编号分别处理。 |
 
-Node.js 的 `info` 需有非空 `name` 和可等待的 `stop` 回调。可选 `timeout` 为每次等待的毫秒数，范围 20～30000，默认 5000。第一次超时只查询原登记一次。等待时被取消或停止、收到拒绝或终态、查询仍未确认都使 Promise 失败，不能退回 `start` 或另发一次业务请求。取得任务后由执行器响应停止，停止请求本身不能证明执行已结束。
+Node.js 的 `info` 需有非空 `name` 和可等待的 `stop` 回调，`kind` 默认是“服务任务”。`admit(info, {signal, timeout})` 的 `timeout` 为每次等待的毫秒数，范围 20～30000，默认 5000。第一次超时只查询原登记一次。等待时被取消或停止、收到拒绝或终态、查询仍未确认都使 Promise 失败，不能退回 `start` 或另发一次业务请求。取得任务后由执行器响应停止，停止请求本身不能证明执行已结束。
 
 Rust 的工作线程调用 `ctx.admit_task(run_id, name, &cancelled, timeout)`。保持 `listen_cancellable` 或 `listen` 的输入线程可读。取得任务后使用 `task_id()` 和 `run_id()`，在提交前和耗时工作中检查 `stop_requested()`，确认结束后调用 `finish(Outcome::Stopped, "已停止")` 或按实际结果提交成功、失败。丢弃未结算的任务会报告结果未确认。见[原生样本](../sdk/native/examples/admitted_task.rs)。同一连接的数字登记序号应由一个实现分配。
 
@@ -447,7 +499,7 @@ Rust 的工作线程调用 `ctx.admit_task(run_id, name, &cancelled, timeout)`�
 
 `signal` 从读线程接收 `Control::Stop`、`Pause` 或 `Resume`，只通知原执行器。不要按可复用的业务编号重新查找，也不要在回调里等待其他输入、工作线程结束或宿主应答。用弱引用避免执行器和登记记录互相保活。登记等待发生在工作线程，不能持有收件线程、发布事件或停止任务所需的锁。
 
-下表描述其他语言可使用的协议。宿主握手应同时提供 `taskIdentity: 1`、`taskAdmission: 1` 和任务来源。首个登记和后续查询都走同一连接。
+下表描述其他语言可使用的协议。宿主握手应同时提供 `taskIdentity: 1`、`taskAdmission: 1` 和任务来源。首个登记和后续查询都走同一连接。首次登记须为 `queued`、可停止、不可暂停或恢复，且 `name`、`kind` 与 `runId` 非空。
 
 | 顺序 | 线上消息 |
 | --- | --- |
@@ -457,17 +509,23 @@ Rust 的工作线程调用 `ctx.admit_task(run_id, name, &cancelled, timeout)`�
 | 开始与控制 | `{"op":"task","id":1,"runId":"export-7","state":"running"}`。宿主发送 `{"control":"stop","run":1}`。不要把数字转成字符串。 |
 | 执行器结算 | `{"op":"task","id":1,"runId":"export-7","state":"stopped"}`。自然完成或失败改用相应终态。 |
 
-新登记按发送次序严格递增，最大序号为 9007199254740991。相同内容重复登记沿用已接纳的任务，内容冲突会被拒绝。连接保留活动登记和最多 128 份已结束的登记回执，优先保留较大序号。超出保留范围后查询可能返回未知，旧序号仍不能重新登记。断线后不能拿另一条连接续发旧登记。需要跨重启核实业务结果时另查操作回执。完整验证见[任务登记与控制验收](任务登记与控制验收.md)。
+新登记按发送次序严格递增，最大序号为 9007199254740991。被拒绝的序号也已使用。原样重发已接纳的登记可取回原身份和当前状态，改动 `runId`、发起请求号或登记内容会被拒绝。查询沿用原登记序号和 `runId`，不重新发送 `start` 或 `fromCall`。宿主在连接内保留活动登记和最多 128 份已结束的[登记回执](../src/host/tasks/admission/receipts.rs)，优先保留较大序号。明细被淘汰后查询可能返回未知，旧序号仍不能复用。
+
+**向工作区展示任务。** 只查看自己发起的工作时声明 `tasks.visibility.v1` 并申请 `tasks.own`。为后台服务提供专用界面时，按[任务权限](插件开发.md#任务权限)申请 `tasks.service`，在 `frontend.taskService` 填必需服务名，在 `frontend.taskSource` 填提供方声明的来源。宿主按真实绑定和双方启用期筛选记录。仅获摘要时没有 `runId`、结果或审批材料，控制还需单独授权。
+
+两次运行可能先后使用同一本地编号 `export-7`。在 `ctx.tasks.present(source, adapter)` 返回的视图中，用 `view.prompt({id: runId, taskId, approval})` 展示原项，以 `view.forget(runId, taskId)` 撤下它。只凭本地编号无法唯一匹配时不要猜测。控制使用 `await ctx.tasks.control(record, 'stop')`，传入快照中的整条记录。服务任务进度变化后，停止仍指向原任务，暂停和继续则须匹配当前修订。收到停止后不要重新开放控制，执行器只报告一次实际终态。
+
+**恢复历史。** 连接中断后不能从历史重建控制或续发旧登记。[任务历史](../src/host/tasks/history.rs)异步落盘，重启时将未结束的记录标为中断。旧格式首次改写前保留按原件摘要命名的备份。历史缺行、中断或停止都不能证明外部操作未发生，跨重启核对请查[业务回执](#核对写入与启动)和[工具操作记录](#写操作与核对)。
 
 ### 持续状态提示
 
 持续展示是单项任务的启动条件。用它约束需要用户随时看见状态的工作。独立服务声明 `tasks.indicator.v1`、`tasks.admission.v1` 与 `taskSource`。JavaScript 在 `ctx.tasks.admit` 或原调用的 `admitTask` 中传入 `indicator: true` 和停止回调。Rust 用 `ctx.task_client().require_indicator()?`，按需调用 `for_request`，再用 `admit`。必须等到成功回执才能开始工作。旧宿主、仅有单向上报能力或没能确认登记时都应取消。普通任务不用声明此要求。
 
-其他语言先核对握手中的 `taskIndicator: 1`，只在上述数字登记帧里加入 `"indicator":true`。排队时会出现在摘要，首个合格窗口确认显示后才交付 `active`。查询、重发登记和进度上报均不能跳过等待。当前实现允许 3 秒完成首次显示。最后一处显示消失时，宿主按原登记请求停止，执行器完成清理后报告真实结果。不要把请求停止记作已停止。
+其他语言先核对握手中的 `taskIndicator: 1`，只在上述数字登记帧里加入 `"indicator":true`。排队时会出现在摘要，首个合格窗口确认显示后才交付 `active`。查询、重发登记和进度上报均不能跳过等待。首次显示须在 3 秒内完成。超时或启动前取消后，迟到的确认不能放行。任务登记后不能通过进度上报增删提示要求。多个合格窗口可同时显示同一任务，关闭其中一个只撤回该窗口的确认。最后一处有效显示消失时，宿主按原登记请求停止，执行器完成清理后报告真实结果。
 
 独立展示插件声明[窗口权限](插件开发.md#任务权限)。宿主向私有窗口推送 `window.onTasks(snapshot,config)`，需持续显示的活动记录带有 `indicator: true`。展示方收到 `window.onTaskIndicator(token)` 后，核对当前帧可见的任务，调用 `window.ipc.postMessage(JSON.stringify({indicator:token,ids}))`。仅回复本窗口正在显示的公开任务号，空数组撤回本窗口的全部确认。不要使用上次结果或包含已折叠、静音、隐藏、超出显示区域的行。窗口无法继续展示时立即发送 `{visible:false}`。宿主核对窗口、启用期、一次性标识及任务范围。超过 2 秒没有续报，原确认失效。工作区与任务中心的普通订阅不会取得这项资格。
 
-参见[灵动岛](../packs/island/window.html)、[独立服务和第二个展示窗口](../conformance/task-indicator.mjs)与[原生示例](../sdk/native/examples/admitted_task.rs)。这里的确认依赖获准运行的窗口如实报告所绘内容。它不能证明用户实际看见了某个像素，也不能代替用户确认操作。
+参见[灵动岛](../packs/island/window.html)、[独立服务和第二个展示窗口](../tests/helpers/task-indicator.mjs)与[原生示例](../sdk/native/examples/admitted_task.rs)。这里的确认依赖获准运行的窗口如实报告所绘内容。它不能证明用户实际看见了某个像素，也不能代替用户确认操作。
 
 ### 显式声明启动条件
 
@@ -524,9 +582,11 @@ ctx.register('inspect', ({job}, {task}) => {
 })
 ```
 
-示例用本地编号定位一个可停止的等待项。实际服务应在接纳后启动工作，在停止回调中完成真实清理，并在自然结束时调用 `job.finish()`。只有发起方法能得到本次调用的 `admitTask`。普通 `ctx.tasks.admit` 不建立业务关联。跟进方法收到的 `task` 是只读的 `{id, taskId}`。有业务副作用时，服务仍须核对当前业务凭据、决定版本和是否已经处理。用[独立样本](../conformance/service-channels.mjs)核对拒绝、同意、过期和终态。工作区被停用、替换后再启用不会恢复旧资格。
+示例用本地编号定位一个可停止的等待项。实际服务应在接纳后启动工作，在停止回调中完成真实清理，并在自然结束时调用 `job.finish()`。只有发起方法能得到本次调用的 `admitTask`。普通 `ctx.tasks.admit` 不建立业务关联。跟进方法收到的只读 `task` 带有 `id` 和 `taskId`，协商接管后还含有 `interaction`。有业务副作用时，服务仍须核对当前业务凭据、决定版本和是否已经处理。用[独立样本](../tests/helpers/service-channels.mjs)核对拒绝、同意、过期和终态。工作区被停用、替换后再启用不会恢复旧资格。
 
-原生协议通过 `hello.taskContinuation: 1` 协商。发起调用的顶层 `taskOrigin: true` 允许在首次任务登记中附 `fromCall` 指向当前请求号。跟进帧的顶层 `continuation` 同时包含宿主 `taskId` 和连接内的 `admission`。Rust 提供 `ServiceContext::admit_task_for` 与 `Task::matches_continuation`。业务参数内同名字段无效。终态和断线销毁关联，历史记录不能用来重建它。详见[已接纳任务的跟进](停用等待与任务收尾验收.md#原工作区跟进已接纳的任务)。
+原生协议通过 `hello.taskContinuation: 1` 协商。发起调用的顶层 `taskOrigin: true` 允许在首次任务登记中附 `fromCall` 指向当前请求号。跟进帧的顶层 `continuation` 同时包含宿主 `taskId` 和连接内的 `admission`。Rust 提供 `ServiceContext::admit_task_for` 与 `Task::matches_continuation`。业务参数内同名字段无效。登记时，发起调用须已派发到原连接，且仍在途、未超时、未取消。接纳后发起方法正常返回不影响任务。任务结束或服务连接断开时关联失效，历史不能重建它。
+
+例如甲和乙都能调用 `inspect`，甲通过 `start` 发起任务。甲刷新页面后仍可核对，乙即使看得到任务号、获准停止任务，也须另行[申请接管](#经确认接管一项任务)才能处理业务。切换标签或同一插件在本次启用期内打开另一个页面不需要接管。
 
 ### 经确认接管一项任务
 
@@ -565,12 +625,14 @@ ctx.register('take', ({job}, {task, handover}) => {
 
 - `handover.accept` 只返回本次服务提议。服务生成自己的新凭据，旧交互仍然有效，直到宿主核准切换。服务不得在提议中执行业务决定、撤销旧资格或向其他入口发布新凭据。
 - 宿主核对原连接上的应答、结果结构、有效期、任务和两端启用期后切换。后续请求中的 `task.interaction` 由宿主给出。只有它与候选标识匹配时，服务才能使用该候选凭据，并须分别核对业务权限与决定版本。标识本身不是业务凭据。
+- 同一任务的接管与普通跟进不能同时派发，不妨碍停止和其他任务。切换成功后，原持有人排队中的请求、旧凭据和并发的其他申请失效。交回原工作区也会产生新的交互标识。任务号、生产者、原发起记录以及查看、控制、工具和存储权限保持不变。
+- 用户或服务拒绝、任务已结束、回执错配时不更换持有人。原工作区已经停用时，可在宿主明确提示原工作区断开的情况下重新申请接管。
 - 返回值丢失时，使用同组已授权的查询方法核对当前事项和交互资格。当前持有人可以按业务规则重新取得有效凭据。不得自动重发接管或执行操作。原服务已退出时只能根据可核实的持久记录恢复。
-- 原生服务通过 `hello.taskHandover: 1` 协商。原连接顶层 `continuation.interaction` 是当前交互。接管请求另带顶层 `handover`。Rust 使用 `Task::interaction`、`Task::handover` 和 `Handover::accept`。成功回复除原请求号和业务返回值外，还须用顶层 `acceptedHandover` 回送候选标识。宿主剥离标识后才交付返回值。参见[完整清单](../sdk/native/examples/admitted-task.json)、[Rust 样本](../sdk/native/examples/admitted_task.rs)和[双工作区验收](停用等待与任务收尾验收.md#跨工作区接管一项任务)。
+- 原生服务通过 `hello.taskHandover: 1` 协商。原连接顶层 `continuation.interaction` 是当前交互。接管请求另带顶层 `handover`。Rust 使用 `Task::interaction`、`Task::handover` 和 `Handover::accept`。成功回复除原请求号和业务返回值外，还须用顶层 `acceptedHandover` 回送候选标识。宿主剥离标识后才交付返回值。参见[完整清单](../sdk/native/examples/admitted-task.json)、[Rust 样本](../sdk/native/examples/admitted_task.rs)和[宿主交互切换逻辑](../src/services/continuation/ownership.rs)。
 
 ### 等待任务收尾后停用
 
-独立服务插件可在 `requires.capabilities` 加入 `services.drain.v1`，在有 `contractId` 的服务契约声明 `drain: true`，并注册 `drain` 钩子。共享进程须让每个有效连接都支持等待。仍可分别声明 `quiesce` 用于空闲检查。两种检查的成功条件不同，已有任务运行时，暂停新工作可以成功，空闲检查必须失败。
+独立服务插件可在 `requires.capabilities` 加入 `services.drain.v1`，在有 `contractId` 的服务契约声明 `drain: true`，并注册 `drain` 钩子。当前入口用于已有在线进程、没有界面、技能或项目进程入口的独立服务包。共享进程的每个有效连接都须支持等待，注册已被拒绝的项仍会列入强制结束的影响范围。已有任务运行时，暂停新工作可以成功，空闲检查必须失败。仅支持 `idle` 或 `quiesce` 时先结束任务，再走普通停用流程。
 
 在 `activate(ctx)` 内记录本次暂停。下面的计时器仅示范调度入口，`userPaused()` 读取插件原有的暂停设置，`tick()` 处理本次到期的工作。实际运行任务仍须先取得登记回执。插件应同时覆盖自己的外部触发、子任务与其他调度入口。业务收尾若在登记任务和调用之外继续，须一直在 `idle` 钩子中报告忙碌。
 
@@ -591,7 +653,22 @@ ctx.signal.addEventListener('abort', () => clearInterval(timer), {once: true})
 - 返回 `true` 前先关掉新工作的入口。暂停失败可返回 `false`。异步准备时先监听撤销信号，并在任何等待点后核对信号，避免迟到的完成回调覆盖新状态。撤销仅释放此信号对应的一次暂停，不能重播错过的触发。
 - 暂停期间 SDK 拒绝新任务、普通方法和后台启动。已接纳的任务可以自然完成或响应控制，已有调用可回复。服务不能利用已取得的工具目录发起新调用。释放资源、既有取消与确认、核对已有操作和报告终态仍能继续。需要新请求的业务交互只能走[已接纳任务的跟进](#只跟进已经接纳的任务)。无法限制到原工作范围时应保留原停用流程。
 - 原生协议在原连接用 `runtime.drain` 请求暂停。以其请求编号作为持有凭据，`runtime.drained` 携带 `{"reservation":原请求编号}`，只对仍持有且工作已经收尾的连接返回 `true`。撤销帧的 `cancel` 对应原暂停请求。查询本身的请求号不能解除暂停。仅声明能力或原生进程只实现空闲检查均不足以启用此流程。
-- 宿主核对全部连接、在途请求和任务记录。30 秒后由用户选择继续等待、撤销或核对强制结束。强制结束不会自动停用或重启。等待状态由宿主会话持有，插件不得把它写作用户暂停偏好。更多场景见[停用等待与任务收尾](停用等待与任务收尾验收.md)。
+- 每个启用期最多有一项等待。开始等待会使原队列中尚未派发的普通请求失效，取消后也不会补发。仅在 `preparing` 和 `waiting` 且尚未提交停用时，可在原连接上跟进仍有效的已接纳任务。不能为跟进启动新进程或借另一通道执行。
+
+**外壳如何跟踪停用。** 调用 `request('services.list', {reviewPlugin: name})`，从返回值选取 `canDrain` 为真的服务，调用 `services.drain` 时传入 `{name, stamp, activationId, service, instance, action: 'begin'}`。`name` 是包名，`service` 是服务名，`instance` 来自 `health.instance`。此后的决定沿用这些身份字段，带上宿主返回的 `waitId`。关闭面板只停止观察，再次打开时从原服务的 `drain` 读取状态。等待属于宿主会话，不能写进用户暂停设置。参见[外壳接线](../packs/workbench/views/service-drain.js)和[宿主状态转换](../src/services/drain.rs)。
+
+| `drain.phase` | 外壳处理 |
+| --- | --- |
+| `preparing` | 正在向各连接请求暂停，任一项失败会撤销本次等待。 |
+| `waiting` | 已阻止新工作。可停止原任务或用 `action: 'cancel'` 取消等待。宿主继续核对执行器、任务、在途请求和服务发起的工具调用。 |
+| `ready` | 工作已收尾，可取消或提交停用。提交时宿主再次核对。 |
+| `closing` | 等待进程组退出和任务记录结算，仅观察进度。 |
+| `closed` | 进程组已退出，核对中断记录与未确认写入后，可取消或提交停用。 |
+| `unconfirmed` | 无法确认进程组退出。保留启用偏好，完全退出工作台后再核对，不启动替身。 |
+
+等待满 30 秒且 `timedOut` 为真时，`extend` 可重新计时并使旧票据失效。用户选择核对强制结束时，用 `prepareForce` 取得 `{ticket, affected}`，展示同一进程各通道的任务和请求数。用原票据发 `cancelForce` 放弃这次强制结束，或发 `confirm` 进入宿主确认。连接、任务或请求的派发状态变化后须重新核对，恢复票据不能代用。
+
+强制结束只结束进程。用户决定完成停用时，先保存受影响工作区，再提交 `plugins.setEnabled` 的 `{name, stamp, enabled: false, waitId}`。提交结果不明时重读当前安装、启用状态和等待记录，禁止仅凭超时再次提交。
 
 ### 进程断线与恢复
 
@@ -601,6 +678,8 @@ ctx.signal.addEventListener('abort', () => clearInterval(timer), {once: true})
 - 宏服务恢复时读取已保存的宏库，跳过启动宏并保持自动触发暂停。确认草稿、运行记录和触发条件后，使用宏编辑器恢复自动触发。恢复前会复核保存版本，编辑中的草稿或版本冲突会阻止恢复。
 
 单次超时只取消该请求。持续无响应时宿主暂停向该实例派发新请求。插件中心显示健康状态、待核对写入数量和限量诊断分类。先正常停用，必要时在插件中心和宿主确认框中核对同一进程中的全部能力、任务名称、公开编号及请求数量。确认时宿主重新核对原连接、无响应状态、任务和请求，发生变化就取消本次恢复。旧进程组确认回收后才重连。人工恢复也只走恢复钩子。诊断不会保留服务的原始标准错误内容。
+
+[未决写入诊断](../src/services/health.rs)按包名、安装修订、服务名和主版本分别保留，当前宿主会话内最多 30 分钟、每组最多 128 条，超额另有提示。同一修订重新启用后仍可看到数量。诊断过期或重启后数量归零，仍应按原操作编号查询持久回执。
 
 ### 控制消息的顺序
 
@@ -695,12 +774,26 @@ try {
 return acceptReply(operation.id, result)
 ```
 
-- 一次性调用可省略 `operation`。SDK 自动生成编号，派发后发生的异常附带 `operation` 和 `evidence`。需要跨中断核对时预先保存编号。操作身份在宿主调用信封里，工具参数和模型输入不增加字段。
-- 只读核对用 `await ctx.tools.status('actions', id)` 或原生 `Registry::operation_status`。结果含 `id` 和有序的 `attempts`。每项有 `number`、`startedAt`（Unix 秒）、`state` 和 `evidence`。无权查看、资料过期或记录损坏时查询失败。找不到记录不能证明原操作未发出。
-- `state` 的 `unresolved` 表示等待回复或回执未落盘，`returned` 表示接口返回，`failed` 表示调用失败，`blocked` 表示被中止或拒绝。`evidence.delivery` 有 `notSent`、`unconfirmed`、`responded` 三种，只有最后一种可另附提供方的 `reported`（`none`、`unknown` 或 `applied`）。`returned` 无法证明外部已提交。不得把 `reported: "none"` 当作 `notSent`。
-- 对写入，仅原尝试为 `failed` 且 `notSent` 时有机会使用同一连接、工具、操作句柄和完全相同的参数再次请求。当前权限、目标及调用方策略仍须满足。重连只可查原编号。新意图用新句柄。SDK 不会自动重发。原生调用由 `Operation::next_attempt()` 产生 `Dispatch.operation`，按 `CallError::evidence()` 查看平台观察。
+一次性调用可省略 `operation`。SDK 自动分配编号，派发后的异常带有 `operation` 和 `evidence`。编号在宿主调用信封中传递，不改变工具参数。用 `await ctx.tools.status('actions', id)` 或原生 `Registry::operation_status` 核对非只读工具的记录。`actions` 是本服务在 `toolSets` 声明的别名。查询仍须获准使用对应来源和工具定义，旧批次或编号不能代替现有权限。
 
-范围和故障边界见[操作证据与委托验收](操作证据与委托验收.md)。
+回执包含 `id` 和按顺序排列的 `attempts`。每次尝试都有 `number`（从 1 开始）、`startedAt`（Unix 秒）、`state` 和 `evidence`。分别核对[尝试状态与投递证据](../crates/protocol/src/domain.rs)。
+
+| 观察 | 下一步 |
+| --- | --- |
+| `failed` 且 `evidence.delivery === 'notSent'` | 该次未发出。仅当仍有授权、预算且业务策略允许时，才可沿用原操作句柄再次尝试。 |
+| `blocked` | 已被中止或拒绝，即使未发出也不能继续尝试。 |
+| `unresolved` 或 `delivery: 'unconfirmed'` | 可能仍在执行、回复丢失或终态未落盘。保留编号，核对原目标和业务回执。 |
+| `delivery: 'responded'` | 工具已应答。`returned` 表示正常返回，不能证明外部提交。错误应答可附提供方自报的 `reported`（`none`、`unknown`、`applied`）。 |
+
+例如[追加一行后报错的工具](../tests/fixtures/write-operations.mjs)可以报告 `reported: 'none'`，文件里却已经多了一行。不要把它当成 `notSent`，也不要另起编号绕过限制。即使当前内容符合预期，也须另查是哪次请求产生了效果。
+
+允许重试时，保持同一连接、工具句柄、授权修订、参数、目标选择器和点击前核对方式不变。JavaScript 再次传入同一 `operation` 对象，Rust 用 `Operation::next_attempt()` 产生 `Dispatch.operation`，从 `CallError::evidence()` 读取观察结果。SDK 不自动重发。重连后可按原编号查询，不能从编号重建句柄。
+
+**保存和恢复。** 宿主先保存调用意图，成功后才向非只读工具派发，随后单独记录结果。[工具回执](../src/mcp/operations.rs)只保存操作编号、身份和请求的摘要以及投递事实，不保存参数原文、工具结果或确认票据。明细最多分为 256 片，按需创建，每片最多 32 项，每项最多 128 次尝试，自首次尝试起最多保留 30 天。容量不足时可提前归档。已用编号归档每片上限为 16 MiB，无法容纳时拒绝该片的新写入。
+
+停止写入后，将 `tool-receipts.index` 和整个 `tool-receipts/` 目录一起备份，包括待发布文件。[恢复时](../src/mcp/operations/store.rs)只认与索引摘要一致的明细和归档。分片损坏时保留原件，其他可核实的分片仍可用。索引丢失或损坏时不能扫描剩余文件重建空白记录。若整套资料被删除或回滚，本机可能已无记录可查。查无记录时先核对目标与完整备份，不清空回执、不自动重放。
+
+### 快捷键与工具筛选
 
 设置 `contract.shortcuts: true` 后，使用 `await ctx.shortcuts.register(key)` 注册快捷键，`held(key)` 查询已注册的键，`drain()` 读取按键与时间戳，`unregister(key)` 释放。先通过 `ctx.on('emergency', fn)` 注册优先停止处理，再逐键调用 `await ctx.shortcuts.arm(key)`。用完调用 `await ctx.shortcuts.release(key)`。宏服务默认使用 Ctrl+Alt+End，也可配置备用键。宿主按键通知每个订阅连接。
 
@@ -725,7 +818,7 @@ return acceptReply(operation.id, result)
 
 适用于前台插件请共享服务执行一次确定的工具调用。例如甲、乙都能使用同一个整理服务，只有甲可请求写出一个约定产物。服务能决定是否执行，工具目标、完整参数和结果范围由宿主按本次原始请求固定。发起方和服务都要声明宿主能力 `tools.delegation.v1`，最低宿主版本为 1.2.0。
 
-见[可运行的三方声明](../conformance/fixtures/delegation.json)。每项内容放在相应包的 `extensions["local.rmt.workbench"]` 下。
+见[可运行的三方声明](../tests/fixtures/delegation.json)。每项内容放在相应包的 `extensions["local.rmt.workbench"]` 下。
 
 | 角色 | 声明及责任 |
 | --- | --- |
@@ -750,16 +843,17 @@ ctx.register('save', async (_params, {delegate}) => {
 })
 ```
 
-原生服务在解析业务参数前用 `mcp::Delegation::take(&mut frame)` 从宿主信封取出许可。在工作线程调用 `execute(self)`，保留标准输入线程处理应答与取消。成功后向原请求返回 `value: null`。参见 [Rust 示例](../sdk/native/examples/delegated_relay.rs)和 [JavaScript 对照样本](../conformance/fixtures/delegation.mjs)。
+原生服务在解析业务参数前用 `mcp::Delegation::take(&mut frame)` 从宿主信封取出许可。在工作线程调用 `execute(self)`，保留标准输入线程处理应答与取消。成功后向原请求返回 `value: null`。参见 [Rust 示例](../sdk/native/examples/delegated_relay.rs)和 [JavaScript 对照样本](../tests/fixtures/delegation.mjs)。
 
 - 参数及产物各为含 1 至 8 项必填字段的扁平对象。字段名沿用工具标识符规则。值限字符串、数字、整数或布尔值。输入必须能完整出现在确认窗口，序列化后最多 768 字节，拒绝控制字符及影响文字方向的隐藏字符。产物每个字符串最多 4096 字节。
-- 每次请求分别确认。许可只属于原发起插件、页面、请求、当前服务和工具。换目标、重连、更换修订、停用后恢复、撤权后再允许都不能复用旧许可。无可信确认入口时不派发。取消不会撤回已经发生的外部效果。
-- 结果缺字段、结构不符、服务伪造结果、执行后失去交付资格等情况均不交付产物。已交给服务且无法核实时按 `writeUnknown` 处理，先核对原目标。委托调用方不能借助 `ctx.tools.status` 读取底层回执。
-- 现有直接授权与逐次委托分开使用。改变已有方法的委托要求、工具目标或交付字段会影响旧客户端，须升级服务契约主版本。默认宏和 AI 服务仍按自身声明取得直接工具权限。跨任务委托、任意多跳转交与执行后取回历史产物均未开放。
+- 每次请求分别确认。宿主在确认前固定工具和完整参数，向服务交付参数前、实际调用工具时和返回产物前均复核身份、授权和工具定义。[一次性许可](../src/services/delegation.rs)只属于原发起插件、页面、请求和服务连接。换目标、重连、更换修订、停用后恢复、撤权后再允许都不能复用。没有可信确认入口时拒绝调用，不能改走直接授权。
+- 两个发起方同时调用时，产物按原请求交付，取消其一不影响另一项。工具返回额外字段时，宿主只提取约定字段，服务自己的错误文本和响应正文不作为产物。工具提供方负责字段内容的真实性和保密性。
+- 若写入已完成但交付前撤权，工具记录可以是 `returned`，发起方却会收到 `writeUnknown` 且拿不到产物。缺字段、结构不符或伪造响应也会阻止交付。取消和服务断线不能撤销外部效果。待处理许可只保留在内存中，重启后不重发。先核对原目标，不能借 `ctx.tools.status` 读取委托底层回执。
+- 现有直接授权与逐次委托分开使用。改变已有方法的委托要求、工具目标或交付字段会影响旧客户端，须升级服务契约主版本。宏服务仍按自身声明取得直接工具权限。跨任务委托、任意多跳转交与执行后取回历史产物均未开放。
 
 ## 原生服务协议
 
-其他语言同样可按每行一个 UTF-8 JSON 对象通信。标准输出只写协议消息，诊断写标准错误。参考 [Rust 连接代码](../sdk/native/mod.rs)、[工具代理](../sdk/native/mcp.rs) 和 [Node.js 协议测试](../conformance/service-sdk.test.mjs)。
+其他语言同样可按每行一个 UTF-8 JSON 对象通信。标准输出只写协议消息，诊断写标准错误。参考 [Rust 连接代码](../sdk/native/mod.rs)、[工具代理](../sdk/native/mcp.rs) 和 [Node.js 协议测试](../tests/contracts/service-sdk.test.mjs)。
 
 | 消息 | 处理方式 |
 | --- | --- |

@@ -1,12 +1,13 @@
 # Workbench 领域词汇表索引
 
-本页描述目标设计。先看[决策与迁移验收](docs/架构决策与迁移验收.md)了解当前差距、迁移顺序和验证条件。现行实现见[工作台架构](docs/工作台架构.md)。
+本页按领域索引术语和架构决策。现行实现见[工作台架构](docs/工作台架构.md)，后续计划见[产品开发路线](docs/产品开发路线.md)。
 
 ## 领域
 
 - [平台](docs/domain/platform/GLOSSARY.md)管理插件的安装、激活、工作台外壳、任务、授权与恢复。
 - [宏](docs/domain/macro/GLOSSARY.md)涵盖宏编辑器和宏服务，负责宏库、触发和执行。
-- [自动化辅助](docs/domain/ai/adr/0007-automation-first.md)按具体任务设计，由宏领域负责采纳与执行。下文涉及对话和智能体的内容为[历史术语](docs/domain/ai/GLOSSARY.md)，仅用于阅读 Git 中的旧实现和验收记录。
+
+[插件开发](docs/domain/platform/GLOSSARY.md#插件开发)涵盖内置与外部 Agent、开发检查点。项目接续、试运行和手动开发见[插件开发路线](docs/产品开发路线.md#插件开发-agent)。
 
 ## 领域关系
 
@@ -16,10 +17,12 @@
 - **工作台外壳**安排布局和导航。**界面运行环境**负责挂载和通信。工作区保存业务草稿，原工作区重连与跨工作区交互接管分别核对。
 - 平台分开核对**安装修订**、**激活实例**和**运行实例**。**提供方绑定**不会授予执行资格。**任务登记回执**只证明任务已被接纳，操作效果与结果可读范围另行核对。
 - 工具调用逐层核对来源、用途、目标和可委托范围。读取技能、自动选用技能、执行工具和外发结果分别授权。业务插件解释技能和工具结果。
+- [自动化预授权](docs/domain/platform/GLOSSARY.md#工具与确认)将插件信任、能力授权和自动化授权集中展示。宏服务解释触发条件和步骤，宿主按实际调用逐次核对范围。
 - 各业务领域维护自己的**历史数据契约**。卸载插件或更改运行策略后，仍按保存时的契约读取历史。旧记录不能恢复授权或证明操作可安全重试。
 
 ### 宏、动作提供方与输入服务
 
+- [宏辅助](docs/宏设计.md#宏辅助与建议采纳)围绕具体自动化任务提供建议。用户决定是否采纳，宏服务校验变更。请求建议不授予执行权限。
 - 平台负责**共享热键**的订阅和通知。宏服务管理**全局控制热键**和**热键触发规则**，负责手势、**触发规则顺序**和**同宏并发上限**。关闭编辑器不终止宏服务的后台触发。
 - 平台提供通用的**插件设置入口**。宏插件负责**宏设置**、**文件夹默认设置**和**宏属性**。动作提供方通过宏的**领域契约**声明**可继承参数**。
 - 平台按通用生命周期启动后台服务。宏服务独立加载配置、核对依赖与权限、恢复暂停状态和调度触发，编辑器连接后读取现有状态。**编辑草稿**只影响相关宏的自动启动。
@@ -39,10 +42,14 @@
 - [0002　插件数据归属独立于包名和执行授权](docs/adr/0002-plugin-data-ownership.md)
 - [0003　区分原工作区重连和跨工作区业务交互接管](docs/adr/0003-workspace-reconnection-and-handover.md)
 - [0004　分别管理工具执行授权、业务解释和数据外发](docs/adr/0004-tool-execution-and-disclosure.md)
-- [0005　业务辅助契约与可替换的跨领域适配插件](docs/adr/0005-business-assistance-and-adapters.md)
+- [0005　以自动化任务为核心的业务辅助与可替换适配插件](docs/adr/0005-business-assistance-and-adapters.md)
 - [0006　历史数据契约独立于当前运行策略](docs/adr/0006-historical-data-contracts.md)
 - [0007　工具恢复保障、外部操作结果与任务状态分离](docs/adr/0007-operation-evidence-and-recovery.md)
 - [0008　委托范围逐层收窄，结果按用途交付](docs/adr/0008-delegation-and-result-access.md)
+- [0009　内置与外部 Agent 通过同一源码目录接续插件开发](docs/adr/0009-workbench-agents.md)
+- [0010　插件清单声明对外贡献，SDK 连接业务实现](docs/adr/0010-plugin-contributions-and-sdk.md)
+- [0011　在启用自动化时确认范围，执行时逐次核对](docs/adr/0011-automation-preauthorization.md)
+- [0012　自动检查依赖和更新，保留用户的安装与数据选择](docs/adr/0012-plugin-lifecycle-and-recovery.md)
 
 ## 平台领域架构决策
 
@@ -63,14 +70,3 @@
 - [Macro-0004　分开管理录制采集、事件、转换和正式步骤](docs/domain/macro/adr/0004-recording-and-action-conversion.md)
 - [Macro-0005　宏定义、动作快照和资源独立于插件生命周期](docs/domain/macro/adr/0005-macro-data-and-resource-lifetime.md)
 - [Macro-0006　重试、忽略失败和结果未知时继续分别决定](docs/domain/macro/adr/0006-failure-and-retry.md)
-
-## 自动化辅助与历史 AI 决策
-
-当前遵循 [AI-0007　以自动化任务为核心](docs/domain/ai/adr/0007-automation-first.md)。下列六项仅供查阅旧资料、历史验收与迁移背景。
-
-- [AI-0001　模型、对话、智能体和聊天工作区独立契约](docs/domain/ai/adr/0001-independent-ai-contracts.md)
-- [AI-0002　多连接、独立模型选择与接收方确认](docs/domain/ai/adr/0002-model-connections-and-recipients.md)
-- [AI-0003　对话服务统一持久化与后台任务生命周期](docs/domain/ai/adr/0003-conversation-writes-and-background-tasks.md)
-- [AI-0004　对话历史、模型上下文和引用资料分别管理](docs/domain/ai/adr/0004-context-and-references.md)
-- [AI-0005　对话分支、回答版本、多窗口与数据交换](docs/domain/ai/adr/0005-branches-and-portability.md)
-- [AI-0006　独立智能体任务、执行预算与后续任务](docs/domain/ai/adr/0006-agent-runs-and-continuations.md)
