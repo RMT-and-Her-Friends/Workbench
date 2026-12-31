@@ -306,18 +306,22 @@ fn valid_chat(chat: &Value, id: &str) -> bool {
 
 // Only presentation data survives a restart. Approval tickets, raw tool
 // results and the model's original requests must never be replayed.
+// 已发布对话格式的展示容量。更换智能体或调整新任务预算不得缩减历史。
+const HISTORY_STEP_LIMIT: usize = 24;
+const HISTORY_ROUND_LIMIT: u64 = 8;
+
 fn valid_steps(value: &Value) -> bool {
     let Some(steps) = value.as_array() else {
         return false;
     };
     let mut round = 0;
-    steps.len() <= crate::ai_agent::MAX_CALLS
+    steps.len() <= HISTORY_STEP_LIMIT
         && steps.iter().enumerate().all(|(i, step)| {
             let Some(current) = step["round"].as_u64() else {
                 return false;
             };
             if current == 0
-                || current > crate::ai_agent::MAX_ROUNDS as u64
+                || current > HISTORY_ROUND_LIMIT
                 || current < round
                 || current > round + 1
             {
@@ -616,6 +620,24 @@ mod tests {
             assert!(store.save(&original, Some(&current), None).is_err());
             assert!(store.delete(A).is_err());
             assert_eq!(fs::read_to_string(path).unwrap(), damaged);
+        });
+    }
+
+    #[test]
+    fn reopen_twenty_historical_steps_without_a_running_agent() {
+        isolated(|store| {
+            let mut history = chat(A, 1);
+            history["messages"][1]["steps"] = Value::Array((1..=20).map(|seq| json!({
+                "seq":seq,"round":1+(seq-1)/4,"name":"calculate","state":"success","input":"1+1","output":"2"
+            })).collect());
+            let path = store.chats().unwrap().join(format!("{A}.json"));
+            fs::write(&path, serde_json::to_vec(&history).unwrap()).unwrap();
+            let reopened = Store::new(store.0.parent().unwrap());
+            let (record, _, _) = reopened.snapshot(A).unwrap().unwrap();
+            assert_eq!(
+                record["messages"][1]["steps"],
+                history["messages"][1]["steps"]
+            );
         });
     }
 

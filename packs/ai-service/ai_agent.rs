@@ -567,7 +567,7 @@ mod tests {
 
     #[test]
     fn runaway_model_is_stopped_before_executing_an_excess_batch() {
-        for batch in [1, 7] {
+        for batch in [1, 4, 7] {
             let completed = Cell::new(0);
             let error = agent()
                 .run(
