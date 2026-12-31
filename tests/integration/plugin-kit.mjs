@@ -65,7 +65,7 @@ async function verifyAgent(){
 }
 try{
   mkdirSync(kit)
-  tar('-xf','dist/rmt-plugin-kit-1.3.0.zip','-C',kit)
+  tar('-xf','dist/rmt-plugin-kit-1.4.0.zip','-C',kit)
   assert.match(run('docs','tasks.summary'),/跨来源/)
   for(const name of ['counter','note','blank','tasks','task-demo'])
     run('check','kit/examples/'+name)

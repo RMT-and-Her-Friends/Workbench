@@ -13,3 +13,4 @@ button{font:inherit;font-weight:600;padding:9px 18px;border:0;border-radius:7px;
 #status,#scope,section{overflow-wrap:anywhere;white-space:pre-wrap}
 section:not(:empty){padding:14px;border:1px solid #8191a477;border-radius:10px;user-select:text}
 @media(max-width:500px){.pair{display:block}main{padding:16px}}
+select{margin-left:10px;max-width:100%;padding:6px}pre{white-space:pre-wrap;overflow:auto;max-height:240px;user-select:text}button:disabled{opacity:.55;cursor:default}

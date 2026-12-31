@@ -1,4 +1,4 @@
-import {meter} from './meter.js'
+import {projects} from './projects.js'
 
 const $=id=>document.getElementById(id)
 function recipient(){
@@ -11,18 +11,17 @@ function recipient(){
 }
 
 export async function activate(ctx){
-  const draft=await ctx.storage.get('project')??{}
+  const {endpoint,model,prompt}=await ctx.storage.get('project')??{}
+  const draft={endpoint,model,prompt}
   const status=text=>{$('status').textContent=text}
   const show=()=>{
     $('scope').textContent='接收方 · '+(recipient()||'请填写无凭据和查询参数的 HTTPS 或本机 HTTP 地址')+'   模型 · '+$('model').value+
-      (draft.plan?'\n上版 · '+JSON.stringify(draft.plan):'')
+      (project.plan()?'\n上版 · '+JSON.stringify(project.plan()):'')
     $('consent').checked=false
-    if(draft.output){
-      $('caption').textContent='要求修改'
-      $('generate').textContent='修改并重载'
-      $('result').textContent=draft.output
-    }
+    $('caption').textContent=project.active()?'要求修改':'描述需求'
+    $('generate').textContent=project.active()?'修改并重载':'创建并试运行'
   }
+  const project=projects(service,status,show)
   let saved=Promise.resolve()
   function save(){
     const data={...draft}
@@ -57,28 +56,18 @@ export async function activate(ctx){
     try{
       const endpoint=recipient(),model=$('model').value.trim(),prompt=$('prompt').value.trim()
       if(!endpoint||!model||!prompt)throw Error('请填写模型接口、名称和需求。')
+      project.ready()
       const key=$('key').value
       await save()
       const api=await service()
       status('正在请求显示方案…')
-      const reply=await api.call('plan',{endpoint,model,prompt,key,previous:draft.plan??null})
+      const reply=await api.call('plan',{endpoint,model,prompt,key,previous:project.plan()??null})
       if(reply.error)throw Error(reply.error)
-      const index=(draft.index??-1)+1
-      const files=meter(reply.plan,index)
       status('正在保存源码和 ZIP，加载独立工作台…')
-      const result=await api.call('build',{files})
+      const result=await project.generate(api,reply.plan)
       if(result.error)throw Error(result.error)
-      const {trial,folder,zip}=result
-      const ok=trial?.stage==='已激活'&&trial.plugins?.[0]?.subscriptions>0&&trial.mounts===1
-      draft.output='task-meter 1.0.'+index+' · '+(ok?'已激活并订阅任务':'试运行未通过')+
-        '\n源码目录 · '+folder+'\n安装包 · '+zip+(trial?.session?'\n试运行 · '+trial.session:'')
-      draft.plan=reply.plan
-      draft.index=index
-      if(ok)draft.prompt=$('prompt').value=''
-      $('stop').hidden=!trial?.session
-      show()
+      if(project.finish(result))draft.prompt=$('prompt').value=''
       await save()
-      status(ok?'请到试运行窗口点击「启动两项计时」核对数字，再回来提出修改。':'源码和 ZIP 已保存，请检查试运行环境及 WebView2。')
     }catch(error){
       status((error.detail||error.message)+' 需求草稿仍在。')
     }finally{$('form').disabled=false}

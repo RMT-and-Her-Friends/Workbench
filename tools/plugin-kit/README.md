@@ -12,7 +12,7 @@ node rmt.mjs docs tasks.summary
 
 ## 真实试运行与重载
 
-Windows 完整版 1.3.0 内含独立工作台，需要 WebView2。仅使用可信来源的工具包。基础版 1.3.0 保留创建、检查和打包。
+Windows 完整版 1.4.0 内含独立工作台，需要 WebView2。仅使用可信来源的工具包。基础版 1.4.0 保留创建、检查和打包。
 
 ```powershell
 node rmt.mjs trial ../meter
@@ -24,6 +24,12 @@ node rmt.mjs trial ../meter/task-meter-1.0.1.zip examples/blank
 分别演示目录和 ZIP。每条命令单独运行，后续参数为明确选择的测试依赖，每次合计最多 8 个普通界面项目或 ZIP。不会运行 npm 安装脚本或系统安装器。工作区、临时存储、任务摘要以外的权限以及本机程序、外部运行环境不自动批准。每轮使用新安装、独立资料和 WebView2 缓存，不提供操作系统级隔离。
 
 修改后按回车，旧工作台结束后会重新加载全部项目，临时数据随之重置。输入 q 回车退出。检查受阻时先修正文件，原试运行仍可用。加载受阻请核对清单、依赖与权限，激活失败请核对 main.js 的 activate(ctx)。按 session 区分各轮回执，loaded 表示实际加载，stage 表示激活结果，mounts 与 subscriptions 统计启动完成时的挂载和任务订阅。始终可单独执行 check 和 pack。
+
+## 接续任务计数源码
+
+Windows 完整包可执行 `node rmt.mjs --json checkpoint ../meter` 保留当前源码。对双文件 task-meter 目录执行 `--json trial`，首个输入激活成功时也会尝试保留检查点。回执的 checkpoint 包含编号、修订和可选的 Git 提交。若为 null，说明本次未能保留，请核对文件是否又发生修改。ZIP、额外测试依赖和其他模板不自动建立检查点。
+
+把完整目录交给工作台的「插件开发 Agent」打开，即可比较和恢复。只交接源码，不传递授权。检查点按目录路径保存在当前账户的本地资料中，Git 不可用时保留快照。恢复前先保留本地修改。手动接续仍可使用 check、trial 和 pack。
 
 ## TypeScript 工作区与自定义页面
 

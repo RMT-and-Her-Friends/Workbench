@@ -1,5 +1,5 @@
 import {lstatSync,mkdirSync,mkdtempSync,readdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
-import {spawn} from 'node:child_process'
+import {spawn,spawnSync} from 'node:child_process'
 import {catalog,failedInput,identity,outcome,sha256} from './agent.mjs'
 import {randomUUID} from 'node:crypto'
 import {createInterface} from 'node:readline'
@@ -17,17 +17,30 @@ if(machine)argv.shift()
 let phase='arguments',project
 function emit(data){
   process.exitCode=data.status==='unknown'?3:data.status==='blocked'?2:0
-  console.log(JSON.stringify({command:['init','check','capabilities','pack','trial','docs'].includes(argv[0])?argv[0]:null,...data}))
+  console.log(JSON.stringify({command:['init','check','checkpoint','capabilities','pack','trial','docs'].includes(argv[0])?argv[0]:null,...data}))
 }
 
 function packageSnapshot(files,zip){
   const temp=mkdtempSync(path.join(tmpdir(),'rmt-ui-'))
   try{
-    for(const [name,data] of files)writeFileSync(path.join(temp,name),data,{flag:'wx'})
+    for(const [name,data] of files){
+      const bytes=name==='plugin.json'?new TextDecoder().decode(data):data
+      writeFileSync(path.join(temp,name),bytes,{flag:'wx'})
+    }
     zipFiles(temp,zip,[...files.keys()])
   }finally{
     rmSync(temp,{recursive:true,force:true})
   }
+}
+
+function checkpoint(source,{files,report,uiOnly}){
+  if(!uiOnly||report.name!=='task-meter'||files.size!==2)return
+  const exe=fileURLToPath(new URL('./checkpoint.exe',import.meta.url))
+  if(process.platform!=='win32'||!lstatSync(exe,{throwIfNoEntry:false})?.isFile()||
+    sha256(readFileSync(exe))!==readFileSync(new URL('./checkpoint.sha256',import.meta.url),'utf8'))return
+  const input=JSON.stringify({folder:path.resolve(source),files:Object.fromEntries([...files].map(([k,v])=>[k,v.toString('utf8')]))})
+  const result=spawnSync(exe,[],{input,encoding:'utf8',windowsHide:true,timeout:30000})
+  if(result.status===0)return JSON.parse(result.stdout)
 }
 
 async function trial(sources){
@@ -46,12 +59,14 @@ async function trial(sources){
   try{
     const reload=async()=>{
       inputsInfo=[]
+      let primary
       attemptId=randomUUID()
       phase='check'
       for(const [i,source] of sources.entries()){
         const stat=lstatSync(source)
         if(stat.isDirectory()){
           const checked=check(source)
+          if(i===0)primary=checked
           const {files,uiOnly}=checked
           inputsInfo.push(identity(checked))
           if(machine&&catalog([checked]).plugins[0].status==='unauthorized'){
@@ -85,7 +100,12 @@ async function trial(sources){
       if(machine){
         phase='response'
         const result=JSON.parse((await replies.next()).value)
-        emit({attemptId,inputs:inputsInfo,...outcome(result)})
+        const receipt=outcome(result)
+        if(receipt.status==='activated'&&primary?.report.name==='task-meter'){
+          try{receipt.checkpoint=checkpoint(sources[0],primary)??null}
+          catch{receipt.checkpoint=null}
+        }
+        emit({attemptId,inputs:inputsInfo,...receipt})
       }
     }
     if(!machine)console.log('真实试运行 · 仅允许工作区、临时存储和任务摘要。回车重载，q 退出。')
@@ -116,6 +136,15 @@ async function trial(sources){
 
 async function run([cmd,folder='.',...args]){
   if(cmd==='trial')return trial([folder,...args])
+  if(cmd==='checkpoint'){
+    phase='check'
+    const checked=check(path.resolve(folder))
+    project=identity(checked)
+    phase='checkpoint'
+    const point=checkpoint(folder,checked)
+    if(!point)throw Error('无法保留检查点。请核对 Windows 完整工具包、双文件任务计数源码和目录变动。')
+    return emit({status:'saved',project,checkpoint:point})
+  }
   if(cmd==='capabilities'){
     phase='check'
     return emit({status:'checked',...catalog([folder,...args].map(source=>check(path.resolve(source))))})
@@ -147,8 +176,8 @@ async function run([cmd,folder='.',...args]){
     if(machine)return emit({status:'ok',hits})
     return console.log(hits.join('\n')||'没有匹配项，运行 docs 查看全部说明')
   }else if(!['check','pack'].includes(cmd)){
-    if(machine)return emit({status:['help','--help'].includes(cmd)?'ok':'blocked',phase,commands:['init','check','capabilities','pack','trial','docs']})
-    console.log('node rmt.mjs [--json] init [空目录] [tasks|counter|note|blank|typed|custom] | check [目录] | capabilities [目录...] | pack [目录] | trial [目录或 ZIP] [测试依赖...] | docs [关键词]')
+    if(machine)return emit({status:['help','--help'].includes(cmd)?'ok':'blocked',phase,commands:['init','check','checkpoint','capabilities','pack','trial','docs']})
+    console.log('node rmt.mjs [--json] init [空目录] [tasks|counter|note|blank|typed|custom] | check [目录] | checkpoint [目录] | capabilities [目录...] | pack [目录] | trial [目录或 ZIP] [测试依赖...] | docs [关键词]')
     if(cmd&&!['help','--help'].includes(cmd))process.exitCode=1
     return
   }

@@ -95,7 +95,7 @@ function uiPackage(name,base){
 
 export function sourceInventory({only}={}){
   const ui={...json('packs/frontend.json'),
-    'plugin-agent':['plugin.json','main.js','layout.html','style.css','Agent.cs','StudioPackages.cs','Trial.cs'],
+    'plugin-agent':['plugin.json','main.js','layout.html','style.css','Agent.cs','Projects.cs','StudioPackages.cs','Trial.cs'],
     'plugin-studio':['plugin.json','main.js','layout.html','style.css','StudioPackages.cs','Trial.cs']}
   // A standalone workspace can be built with neither the desktop sources
   // nor a checkout of the default shell or any other installed provider.

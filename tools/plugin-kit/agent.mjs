@@ -6,7 +6,7 @@ export function failedInput(files){
   if(!files)return
   const report={}
   try{
-    const doc=JSON.parse(files.get('plugin.json'))
+    const doc=JSON.parse(new TextDecoder().decode(files.get('plugin.json')))
     if(typeof doc.name==='string'&&idPattern.test(doc.name))report.name=doc.name
     if(typeof doc.version==='string'&&versionPattern.test(doc.version))report.version=doc.version
   }catch{ /* Invalid manifests still have a digest. */ }
@@ -24,7 +24,7 @@ const grants=new Set(['workspace','storage','tasks.summary'])
 export function catalog(inputs){
   const plugins=inputs.map(input=>{
     const {report:r,uiOnly,files}=input
-    const ext=JSON.parse(files.get('plugin.json')).extensions['local.rmt.workbench']
+    const ext=JSON.parse(new TextDecoder().decode(files.get('plugin.json'))).extensions['local.rmt.workbench']
     const permissions=(r.permissions??[]).map(id=>({id,status:grants.has(id)?'available':'unauthorized'}))
     const allowed=uiOnly&&!ext.contributes&&!ext.frontend.window&&!ext.requires?.runtime&&
       permissions.every(p=>p.status==='available')

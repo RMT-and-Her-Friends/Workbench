@@ -47,11 +47,17 @@ zipFiles(work,path.join(dist,'plugin-studio-'+doc.version+'.zip'),[...files,'bin
 const agent=path.join(root,'packs/plugin-agent')
 const project=path.join(output,'agent')
 mkdirSync(path.join(project,'bin'),{recursive:true})
-compile(path.join(project,'bin/agent.exe'),['/main:AgentEntry',path.join(agent,'Agent.cs')])
+compile(path.join(project,'bin/agent.exe'),['/main:AgentEntry',path.join(agent,'Agent.cs'),path.join(agent,'Projects.cs')])
 const manifestAgent=JSON.parse(readFileSync(path.join(agent,'plugin.json')))
 const sources=['plugin.json','layout.html','style.css','main.js',...manifestAgent.extensions['local.rmt.workbench'].frontend.modules]
 const shared=workspaceAssets(agent,manifestAgent.extensions['local.rmt.workbench'].frontend)
 for(const file of sources)writeFileSync(path.join(project,file),shared.get(file)??readFileSync(path.join(agent,file)))
 zipFiles(project,path.join(dist,'plugin-agent-'+manifestAgent.version+'.zip'),[...sources,'bin/agent.exe'])
+const checkpoint=path.join(bin,'checkpoint.exe')
+execFileSync(path.join(process.env.SystemRoot,'Microsoft.NET/Framework64/v4.0.30319/csc.exe'),
+  ['/nologo','/target:exe','/utf8output','/codepage:65001','/r:System.Web.Extensions.dll',
+   '/r:System.IO.Compression.dll','/r:System.Windows.Forms.dll','/r:System.Drawing.dll','/out:'+checkpoint,
+   '/main:CheckpointEntry',path.join(agent,'Projects.cs'),path.join(studio,'StudioPackages.cs'),
+   path.join(root,'tools/plugin-kit/Checkpoint.cs')],options)
 execFileSync(process.execPath,['tools/build-plugin-kit.mjs','--trial',runner,
-  createHash('sha256').update(readFileSync(runner)).digest('hex')],options)
+  createHash('sha256').update(readFileSync(runner)).digest('hex'),checkpoint,createHash('sha256').update(readFileSync(checkpoint)).digest('hex')],options)

@@ -68,26 +68,31 @@ partial class StudioPackages {
         } catch(Exception) { return new {error="模型返回格式错误，需要 Chat Completions 和 JSON 显示方案。"}; }
     }
 
-    // Create new revisions outside the plugin installation. No supplied paths,
-    // no overwrite, no model configuration or prompt in the project.
     static object Build(Dict files) {
-        string name=Validate(files);
-        Assert(files.Count==2&&name.StartsWith("task-meter-"),"无效项目");
-        var bytes=Archive(files);
-        string root=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        Assert(Path.IsPathRooted(root),"没有本地资料目录");
-        string folder=Path.Combine(root,"RMT-Projects","meter-"+Guid.NewGuid().ToString("N"));
+        Meter(files);
+        string folder=Path.Combine(LocalRoot(),"RMT-Projects","meter-"+Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(folder);
-        foreach(var file in files) {
-            using(var output=new FileStream(Path.Combine(folder,file.Key),FileMode.CreateNew))
-            using(var writer=new StreamWriter(output,Utf))writer.Write((string)file.Value);
+        foreach(string file in Sources) {
+            using(var output=new FileStream(Path.Combine(folder,file),FileMode.CreateNew))
+            using(var writer=new StreamWriter(output,Utf))writer.Write((string)files[file]);
         }
-        string zip=Path.Combine(folder,name);
+        return Continue(new Dict{{"folder",folder},{"action","keep"},{"revision",Revision(files)}});
+    }
+
+    static object Continue(Dict p){
+        var state=Project(p);
+        string action=(string)p["action"];
+        if(state.ContainsKey("conflict")||action=="open"||action=="compare")return state;
+        var files=PackageFiles((Dict)state["files"]);
+        var bytes=Archive(files);
+        string folder=(string)state["folder"];
+        string zip=Path.Combine(folder,Validate(files));
+        if(File.Exists(zip))zip=Path.Combine(folder,Path.GetFileNameWithoutExtension(zip)+"-"+Guid.NewGuid().ToString("N")+".zip");
         using(var output=new FileStream(zip,FileMode.CreateNew))output.Write(bytes,0,bytes.Length);
-        object trial=null;
-        try { trial=StartTrial(new[]{bytes}); }
-        catch(Exception) { /* Keep the source and ZIP available without WebView2. */ }
-        return new {folder=folder,zip=zip,trial=trial};
+        state["zip"]=zip;
+        try { state["trial"]=StartTrial(new[]{bytes}); }
+        catch(Exception) { /* Keep source and ZIP available without WebView2. */ }
+        return state;
     }
 
     public static void Agent() {
@@ -107,6 +112,7 @@ partial class StudioPackages {
                 object value;
                 try {
                     switch(Value(msg,"method") as string){
+                        case "pluginagent.project": value=Continue(p);break;
                         case "pluginagent.plan": value=Plan(p);break;
                         case "pluginagent.build": value=Build(Value(p,"files") as Dict);break;
                         case "pluginagent.stop": StopTrial();value=true;break;
@@ -114,6 +120,8 @@ partial class StudioPackages {
                         case "runtime.hide": case "runtime.background": value=null;break;
                         default: throw new InvalidDataException();
                     }
+                } catch(InvalidDataException e) {
+                    value=new {error=e.Message};
                 } catch(Exception) {
                     Reply(new {id=id,error=new {code="service",detail="请检查项目文件、磁盘和试运行环境。"}});
                     continue;
