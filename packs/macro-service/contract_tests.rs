@@ -49,7 +49,13 @@ fn dispatch_registers_all_core_methods_without_requiring_optional_features() {
             cfg!(windows)
                 || !matches!(
                     name.as_str(),
-                    "image" | "file" | "record" | "captureSuggestion"
+                    "image"
+                        | "file"
+                        | "record"
+                        | "captureSuggestion"
+                        | "recordingDrafts"
+                        | "prepareRecordingDraft"
+                        | "commitRecordingDraft"
                 ),
             "{name}"
         );

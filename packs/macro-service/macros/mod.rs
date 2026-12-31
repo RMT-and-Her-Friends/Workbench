@@ -17,7 +17,7 @@ mod start;
 mod stops;
 pub(crate) use stops::{PendingStart, Stops};
 #[cfg(windows)]
-mod recorder;
+pub(crate) mod recorder;
 pub(crate) mod tasks;
 mod triggers;
 use crate::{
@@ -430,7 +430,7 @@ pub struct Manager {
     #[cfg(windows)]
     recording: Option<recorder::Session>,
     #[cfg(windows)]
-    recorded: Option<recorder::Delivery>,
+    pub(crate) recorded: Option<Arc<recorder::Delivery>>,
     runs: Runs,
     triggers: triggers::Scheduler,
     native: Option<Native>,

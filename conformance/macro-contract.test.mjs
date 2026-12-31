@@ -25,7 +25,7 @@ test('the independently shipped v1 editor only needs core operations and a singl
   assert.deepEqual(contract.requires,['macro.v1'])
   assert.deepEqual(editor.frontend.requiresServices,{macro:1})
   assert.equal(editor.frontend.uses?.ai,undefined)
-  assert.deepEqual(editor.frontend.servicePermissions,{macro:['macro.v1','macro.assistance','macro.disclose']})
+  assert.deepEqual(editor.frontend.servicePermissions,{macro:['macro.v1','macro.assistance','macro.disclose','macro.recordingDrafts']})
   assert.deepEqual(new Set(editor.frontend.requiredOperations.macro),new Set(required))
   assert.ok(service.requires.capabilities.includes('services.shapes.v2'))
   const minimal=features(new Set(required))
@@ -131,4 +131,20 @@ test('an uncertain restore cannot apply a stale result or issue a second write',
     ['macro.writeStatus',{operationId}],
     ['macro.writeStatus',{operationId}]
   ])
+})
+
+test('持久录制草稿需要独立授权，提交只接受一次性核对票据',()=>{
+  const methods=['recordingDrafts','prepareRecordingDraft','commitRecordingDraft']
+  assert.ok(editor.frontend.servicePermissions.macro.includes('macro.recordingDrafts'))
+  for(const method of methods){
+    const rule=contract.operations[method]
+    assert.equal(rule.optional,true)
+    assert.deepEqual(rule.requires,['macro.v1','macro.recordingDrafts'])
+    assert.ok(!required.includes(method))
+  }
+  const commit=contract.operations.commitRecordingDraft
+  assert.equal(commit.approval.kind,'prepared')
+  assert.equal(commit.approval.from,'prepareRecordingDraft')
+  assert.deepEqual(commit.params,{type:'object',properties:{ticket:{type:'string'}},required:['ticket'],maxProperties:1})
+  assert.equal(contract.operations.record.requires,undefined)
 })

@@ -305,6 +305,12 @@ function reviewDecision(run,{kind,text}){
     if(deny)delete run.denyReview
     return !deny
   }
+  if(reviewPipe&&process.env.RMT_TEST_SUITE==='macro-archive'&&kind==='prepared'&&typeof text==='string'){
+    run.reviews.push({kind,text})
+    const expected=run.expectedDraft
+    delete run.expectedDraft
+    return !!expected&&text.replaceAll('\r\n','\n').replace(/内容指纹　[a-f0-9]{64}\n/,'')===expected
+  }
   if(reviewPipe&&process.env.RMT_TEST_SUITE==='assist'&&typeof text==='string'&&['binding','prepared'].includes(kind)){
     text=text.replaceAll('\r\n','\n')
     run.reviews.push({kind,text})
@@ -506,7 +512,7 @@ async function launch({ home, port, readyTimeout = 20000, executable=exe, recove
     throw new Error(`${error.message}\nlogs=${JSON.stringify(logs)}`)
   }
   return {
-    ...run, main,denyNextReview:reviewFixture?kind=>{run.denyReview=kind}:undefined,
+    ...run, main,expectDraft:text=>{run.expectedDraft=text},denyNextReview:reviewFixture?kind=>{run.denyReview=kind}:undefined,
     // Windows may drop the DevTools socket during sleep. Never relaunch,
     // select another target, or replay a command to recover an observation.
     async reconnectObserver(){

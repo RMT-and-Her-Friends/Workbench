@@ -1069,6 +1069,36 @@
                 "required": ["warnings","macros","files"]
               }
             },
+            "recordingDrafts": {
+              "optional": true,
+              "requires": ["macro.v1","macro.recordingDrafts"],
+              "params": {"type":"object","properties":{},"maxProperties":0},
+              "result": {
+                "type":"object",
+                "properties":{
+                  "items":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"bytes":{"type":"integer"},"saved":{"type":"integer"}},"required":["id","bytes","saved"]}},
+                  "bytes":{"type":"integer"},"limit":{"type":"integer"},"countLimit":{"type":"integer"}
+                },
+                "required":["items","bytes","limit","countLimit"]
+              }
+            },
+            "prepareRecordingDraft": {
+              "optional": true,
+              "requires": ["macro.v1","macro.recordingDrafts"],
+              "params": {"anyOf":[
+                {"type":"object","properties":{"action":{"type":"string","enum":["save"]},"id":{"type":"string"},"receipt":{"type":"string"}},"required":["action","id","receipt"],"maxProperties":3},
+                {"type":"object","properties":{"action":{"type":"string","enum":["read","remove"]},"id":{"type":"string"}},"required":["action","id"],"maxProperties":2}
+              ]},
+              "result": {"type":"object","properties":{"review":{"type":"object","properties":{"ticket":{"type":"string"},"summary":{"type":"array","items":{"type":"string"}}},"required":["ticket","summary"]}},"required":["review"]}
+            },
+            "commitRecordingDraft": {
+              "optional": true,
+              "write": true,
+              "requires": ["macro.v1","macro.recordingDrafts"],
+              "approval": {"kind":"prepared","from":"prepareRecordingDraft","notice":"请核对本次录制草稿操作。内容可能包含敏感信息。"},
+              "params": {"type":"object","properties":{"ticket":{"type":"string"}},"required":["ticket"],"maxProperties":1},
+              "result": {"type":"object","properties":{"id":{"type":"string"},"action":{"type":"string","enum":["save","read","remove"]},"draft":{"type":"object","properties":{"events":{"type":"array","items":{"type":"object"}},"warnings":{"type":"array","items":{"type":"string"}}},"required":["events","warnings"]}},"required":["id","action"]}
+            },
             "record": {
               "optional": true,
               "params": {

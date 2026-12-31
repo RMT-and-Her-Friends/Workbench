@@ -3,6 +3,7 @@
 export const optionalOperations=Object.freeze(Object.fromEntries(Object.entries({
   catalog:['catalog'],versions:['versions','version','restore'],
   recording:['record','windows'],
+  recordingDrafts:['recordingDrafts','prepareRecordingDraft','commitRecordingDraft'],
   windowPicker:['windows'],controlPicker:['windows','controls'],locate:['locate'],
   filePicker:['file'],imagePicker:['image'],debug:['debug'],repair:['repair'],pause:['pause'],
   importPackage:['importPackage'],legacy:['importPackage','decodeLegacy'],

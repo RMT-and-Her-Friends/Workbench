@@ -765,3 +765,11 @@ node tools/stage-plugins.mjs --release
 对于其他客户端或需要手动部署的开发环境，退出使用它的客户端，将原插件目录备份到 `plugins\` 以外。将新 ZIP 解压到同名插件目录，例如 `plugins\rmt-input\`，确保 `plugin.json` 就在这一层。重启后检查版本和连接状态。手动部署不经过工作台的签名验证和备份，回退时要自行还原备份目录。
 
 服务使用 [MCP 工具协议](https://modelcontextprotocol.io/specification/latest/server/tools)，第三方服务可自行选择实现语言和 SDK。
+
+### 本机录制草稿
+
+宏服务的可选方法组需要 `macro.v1`、`macro.recordingDrafts` 和宿主提供的页面作用域。只有基础录制时仍可在内存预览。内容可能包括文字、键鼠、插件事件、窗口和画面。持久草稿为本机明文，保存在所选宏服务私有目录的 `recording-drafts` 下，不随宏包导出。保留资料时一并保留，按来源清除资料时一并清除。
+
+1. `macro.recordingDrafts({})` 仅列出 `items` 中的摘要编号、字节数及保存时间（Unix 秒），另给出已用字节、总字节限制和份数限制。单份最多 8 MiB，总计 64 MiB、64 份。
+2. `macro.prepareRecordingDraft` 的 `save` 使用本页首次取回后 60 秒内的录制编号和原回执（`action,id,receipt`），不接收工作区改写的正文。`read` 和 `remove` 只传动作与清单中的编号。返回 `review.ticket` 和不含正文的摘要。同页再次准备使旧票据失效。
+3. `macro.commitRecordingDraft({ticket})` 须由宿主逐次确认，三分钟内限用一次，保存还受内存保留期约束。成功返回 `action,id`，仅取回时附带 `draft`。结果未知时先查清单，不自动重试。取回不会启动采集、插入或执行，删除不撤销先前已插入的步骤。

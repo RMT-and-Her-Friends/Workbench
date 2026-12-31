@@ -35,6 +35,9 @@ fn decode_legacy(params: &Value) -> Result<Value, String> {
 
 crate::native::service_methods! {
     pub(crate) enum Extra("macro") {
+        #[cfg(windows)] RecordingDrafts => "recordingDrafts",
+        #[cfg(windows)] PrepareRecordingDraft => "prepareRecordingDraft",
+        #[cfg(windows)] CommitRecordingDraft => "commitRecordingDraft",
         DecodeLegacy => "decodeLegacy",
         ExportAction => "exportAction",
         ExportPackage => "exportPackage",
@@ -102,6 +105,8 @@ pub fn serve() -> Result<(), String> {
     let mut macros = macros::Manager::new(stops.clone(), stamp, storage.id, client.into());
     macros.reload("runtime");
     let mut importer: Option<JoinHandle<()>> = None;
+    #[cfg(windows)]
+    let recordings = macros::recorder::archive::Archive::default();
     let mut advisors = assistance::Advisors::new(&root, registry.clone());
     while let Some(message) = macros.receive(&rx, &registry, |name, data| {
         send(&proxy, json!({"epoch":"runtime","event":name,"data":data}));
@@ -140,6 +145,46 @@ pub fn serve() -> Result<(), String> {
                 Extra::Instances => {
                     tasks::instances(&request);
                     continue;
+                }
+                #[cfg(windows)]
+                Extra::RecordingDrafts
+                | Extra::PrepareRecordingDraft
+                | Extra::CommitRecordingDraft => {
+                    if importer.as_ref().is_some_and(|job| !job.is_finished()) {
+                        Err("正在处理本机资料，请稍后重试。".into())
+                    } else {
+                        let target = proxy.clone();
+                        let root = root.clone();
+                        let store = recordings.clone();
+                        let method = request.method.clone();
+                        let data = request.params.take();
+                        let origin = request.epoch.clone();
+                        let id = request.id;
+                        let source = macros
+                            .recorded
+                            .as_ref()
+                            .map(Arc::downgrade)
+                            .unwrap_or_default();
+                        match thread::Builder::new()
+                            .name("macro-recordings".into())
+                            .spawn(move || {
+                                let result = store.request(
+                                    &root,
+                                    &method,
+                                    &data,
+                                    message.scope.as_deref(),
+                                    source,
+                                    &message.cancelled,
+                                );
+                                reply(&target, &origin, id, result);
+                            }) {
+                            Ok(job) => {
+                                importer = Some(job);
+                                continue;
+                            }
+                            Err(_) => Err("无法启动录制草稿处理。".into()),
+                        }
+                    }
                 }
                 Extra::DecodeLegacy
                 | Extra::ExportPackage

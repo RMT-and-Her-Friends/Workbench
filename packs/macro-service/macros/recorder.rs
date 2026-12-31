@@ -1,5 +1,5 @@
-//! Observe desktop coordinates, follow foreground clients or pin one window. Samples stay in memory, and a recording
-//! only returns proposed editor steps. It cannot start a macro or grant playback.
+//! 录制默认只在内存形成候选步骤。持久保存另行确认，不授予回放权限。
+pub(crate) mod archive;
 #[cfg(test)]
 #[path = "../../../conformance/desktop_sandbox.rs"]
 mod desktop_sandbox;
@@ -588,7 +588,8 @@ impl Drop for StopOnExit<'_> {
 }
 
 // 只为主动请求回执的工作区暂存一份结果。重取不得延长保留期，也不能发起采集。
-pub(super) struct Delivery {
+pub(crate) struct Delivery {
+    nonce: String,
     owner: String,
     id: String,
     receipt: String,
@@ -922,13 +923,14 @@ impl Manager {
                 }
                 let draft = session.state.data().draft();
                 if let Some(receipt) = session.receipt.as_deref() {
-                    self.recorded = Some(Delivery {
+                    self.recorded = Some(Arc::new(Delivery {
+                        nonce: rmt_runtime::storage::unique(),
                         owner: session.owner.clone(),
                         id: session.id.clone(),
                         receipt: receipt.to_owned(),
                         created: Instant::now(),
                         draft: draft.clone(),
-                    });
+                    }));
                 }
                 return Ok(draft);
             }
@@ -949,13 +951,14 @@ mod tests {
         let registry = Arc::new(Registry::open(&root));
         let mut manager = Manager::default();
         let owner = "a".repeat(64);
-        manager.recorded = Some(Delivery {
+        manager.recorded = Some(Arc::new(Delivery {
+            nonce: "test".into(),
             owner: owner.clone(),
             id: "sample".into(),
             receipt: "0123456789abcdef".into(),
             created: Instant::now(),
             draft: json!({"events":[{"event":{"name":"press_key"}}],"warnings":[]}),
-        });
+        }));
         let request =
             json!({"op":"draft","id":"sample","receipt":"0123456789abcdef","callerScope":owner});
         let result = manager.handle(
@@ -1008,6 +1011,7 @@ mod tests {
         let request = json!({"id":"sample","receipt":"0123456789abcdef"});
         let original = Instant::now();
         let delivery = |created| Delivery {
+            nonce: "test".into(),
             owner: "a".repeat(64),
             id: "sample".into(),
             receipt: "0123456789abcdef".into(),
@@ -1017,12 +1021,12 @@ mod tests {
         let current = delivery(original);
         assert!(current.matches(&request));
         assert_eq!(current.created, original);
-        manager.recorded = Some(current);
+        manager.recorded = Some(Arc::new(current));
         manager.reload("new");
         assert!(manager.recorded.is_none());
         let expired = delivery(original - Duration::from_secs(61));
         assert!(!expired.matches(&request));
-        manager.recorded = Some(expired);
+        manager.recorded = Some(Arc::new(expired));
         manager.record_tick(|_, _| panic!("过期回执不能恢复采集"));
         assert!(manager.recorded.is_none());
     }

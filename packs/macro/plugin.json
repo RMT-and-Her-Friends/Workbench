@@ -165,7 +165,8 @@
           "macro": [
             "macro.v1",
             "macro.assistance",
-            "macro.disclose"
+            "macro.disclose",
+            "macro.recordingDrafts"
           ]
         },
         "workspace": {
