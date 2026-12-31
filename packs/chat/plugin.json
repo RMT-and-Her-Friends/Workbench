@@ -23,6 +23,7 @@
       },
       "frontend": {
         "api": 1,
+        "independentStorageKeys": true,
         "permissions": [
           "workspace",
           "tasks.service",

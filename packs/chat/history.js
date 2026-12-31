@@ -2,7 +2,7 @@ export function historyReader({request, interruptSteps, selected, report}) {
   let generation = 0
   const pending = new WeakMap()
   function cancel() { generation++ }
-  async function open(chat) {
+  async function open(chat,item) {
     const ticket = ++generation
     if (!chat.messages) {
       let read = pending.get(chat)
@@ -23,7 +23,7 @@ export function historyReader({request, interruptSteps, selected, report}) {
         return
       }
     }
-    selected(chat)
+    selected(chat,item)
   }
   return {open,cancel}
 }

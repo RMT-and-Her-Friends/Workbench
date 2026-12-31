@@ -129,6 +129,28 @@ try {
   await wait(el('composer')+'.value==='+JSON.stringify(followUp))
   assert.equal(requests.length,1)
   console.log('PASS sending and deleting consume only the selected draft, chat follow-ups restore separately')
+  const alternate='另一窗口的追问'
+  await ui(`(async()=>{
+    const key='ai.drafts.v1.chat.'+${JSON.stringify(files[0].slice(0,-5))}+'.'+crypto.randomUUID()
+    await globalThis.workspaceStorage.setItem(key,JSON.stringify({text:${JSON.stringify(alternate)},updated:Date.now(),version:1}))
+    return true
+  })()`)
+  await close()
+  await start()
+  await wait(all('chat-draft')+'.length===2')
+  for(const text of [followUp,alternate]){
+    await ui(all('chat-draft')+'.find(b=>b.textContent.includes('+JSON.stringify(text)+')).click()')
+    await wait(el('composer')+'.value==='+JSON.stringify(text))
+  }
+  await fill('改动另一份追问')
+  await close()
+  await start()
+  await wait(all('chat-draft')+'.length===2')
+  for(const text of [followUp,'改动另一份追问']){
+    assert.ok(await ui(all('chat-draft')+'.some(b=>b.textContent.includes('+JSON.stringify(text)+'))'))
+  }
+  assert.equal(requests.length,1)
+  console.log('同一对话两份草稿可分别选择，编辑一份并重启后另一份保留，没有额外模型请求')
   await close()
 } finally {
   server.close()

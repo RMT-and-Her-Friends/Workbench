@@ -136,3 +136,39 @@ test('a rejected async draft remains unsaved until an explicit flush succeeds',a
   assert.equal(await book.flush(),true)
   assert.equal(load().list()[0].text,'保留原文')
 })
+
+test('同一对话的两个工作区分别编辑和提交，重启后另一份同文草稿仍在',()=>{
+  const {load,data}=profile(),chat={id:uuid()}
+  const old='ai.drafts.v1.chat.'+chat.id
+  data.set(old,JSON.stringify({text:'旧草稿',updated:1}))
+  const a=load(),b=load(),left=a.open(chat),right=b.open(chat)
+  assert.equal(left.text,'旧草稿')
+  a.edit(left,'相同输入')
+  b.edit(right,'相同输入')
+  assert.notEqual(left.key,right.key)
+  assert.equal(load().versions(chat).length,2)
+  a.edit(left,'')
+  assert.equal(load().open(chat).key,right.key)
+  assert.equal(data.size,1)
+  const c=load(),d=load(),other={id:uuid()}
+  c.edit(c.open(other),'甲')
+  d.edit(d.open(other),'乙')
+  const next=load()
+  assert.deepEqual(next.versions(other).map(v=>v.text).sort(),['甲','乙'].sort())
+  assert.deepEqual(next.list(),[])
+})
+
+test('接续旧版草稿时新版本写入失败仍可从原记录恢复',async()=>{
+  const {load,data,storage}=profile(),chat={id:uuid()}
+  const old='ai.drafts.v1.chat.'+chat.id
+  data.set(old,JSON.stringify({text:'原记录',updated:1}))
+  const book=load(),item=book.open(chat)
+  storage.full=true
+  book.edit(item,'另存内容')
+  assert.equal(await book.flush(),false)
+  assert.equal(load().open(chat).text,'原记录')
+  storage.full=false
+  assert.equal(await book.flush(),true)
+  assert.equal(load().open(chat).text,'另存内容')
+  assert.equal(data.has(old),false)
+})

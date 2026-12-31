@@ -53,3 +53,16 @@ test('legacy browser data is a read-only proposal, namespaced by the exact plugi
   assert.deepEqual(snapshot,{storage:[['__proto__',false],['draft','text']],configuration:[],unreadable:1})
   assert.deepEqual(Object.entries(db),before)
 })
+
+test('独立键写入携带该键上次确认的值，不受另一键回执影响',async()=>{
+  const calls=[]
+  const db=bridge.workspaceStores({revision:'r0',entryScope:'资料一',storage:[['a','甲']]},()=>{},async change=>{
+    calls.push(change)
+    return {revision:'r'+calls.length}
+  })
+  await db.storage.set('b','乙')
+  await db.storage.set('a','更新')
+  await db.storage.delete('a')
+  assert.deepEqual(calls.map(c=>c.entry.before),[[],['甲'],['更新']])
+  assert.ok(calls.every(c=>c.entry.scope==='资料一'))
+})

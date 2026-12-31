@@ -42,6 +42,7 @@ export async function activate(ctx){
       ctx.views.reveal(card ?? composer,{block:'center'})
     }
   })
+  let historyComplete=false
   let chats = [], active = null, settings, closing = false, follow = true
 
   const frames = new WeakMap()
@@ -104,7 +105,7 @@ export async function activate(ctx){
   const {jobs,stop,send,writer,save,flush,editingPrompts,deleting,preparing}=session
 
   const history = historyReader({
-    request, interruptSteps, selected:chat => { if (!closing && chats.includes(chat)) show(chat) },
+    request, interruptSteps, selected:(chat,item) => { if (!closing && chats.includes(chat)) show(chat,drafts.open(chat,item)) },
     report:error=>notify(detail(error))
   })
   const filter = historySearch({request,changed:historyList,report:error=>notify(detail(error))})
@@ -120,7 +121,10 @@ export async function activate(ctx){
     const btn = h('button','chat-item',h('span','',title))
     btn.dataset.role = 'draft-item'
     btn.title = title
-    btn.onclick = () => show(null,item)
+    btn.onclick = () => {
+      if(item.key.startsWith('chat.'))notify('原对话已不在列表中，本次作为新对话草稿打开。')
+      show(null,item)
+    }
     if (composing === item) {
       btn.classList.add('active')
       if (!document.body.matches('.extension-mode')) btn.ariaCurrent = 'true'
@@ -147,12 +151,25 @@ export async function activate(ctx){
   function historyList(retry = false) {
     const query = search.value.trim().toLowerCase()
     filter.search(query,retry)
-    const results = chats.filter(filter.matches)
+    const versions=new Map()
+    for(const item of drafts.snapshot()){
+      if(!item.key.startsWith('chat.'))continue
+      const id=item.key.split('.')[1]
+      if(!versions.has(id))versions.set(id,[])
+      versions.get(id).push(item)
+    }
+    const match=item=>!query||item.text.toLowerCase().includes(query)
+    const results = chats.filter(chat=>filter.matches(chat)||versions.get(chat.id)?.some(match))
     const start = new Date()
     start.setHours(0,0,0,0)
     const today = +start, yesterday = start.setDate(start.getDate()-1), week = start.setDate(start.getDate()-6)
     const rows = document.createDocumentFragment()
     const pendingDrafts = drafts.list(query)
+    // 完整列表中已经没有原对话时，保留追问供用户手动作为新草稿打开。
+    if(historyComplete){
+      const known=new Set(chats.map(chat=>chat.id))
+      for(const [id,items] of versions)if(!known.has(id))pendingDrafts.push(...items.filter(match))
+    }
     if (pendingDrafts.length) rows.append(h('h3','','新对话草稿'),...pendingDrafts.map(draftRow))
     const allToday = results.length && results.at(-1).updated >= today
     let section
@@ -171,8 +188,19 @@ export async function activate(ctx){
       if (jobs.get(chat)?.approval) btn.append(h('small','approval-badge','待确认'))
       else if (jobs.has(chat)) btn.append(h('i','pulse'))
       else if (writer.unresolved(chat)) btn.append(h('small','draft-badge','待保存'))
-      else if (drafts.has(chat)) btn.append(h('small','draft-badge','草稿'))
+      else if (versions.has(chat.id)) btn.append(h('small','draft-badge','草稿'))
       rows.append(btn)
+      const copies=versions.get(chat.id)??[]
+      if(copies.length>1||query||(active===chat&&copies.length&&!copies.includes(composing))){
+        for(const item of copies.filter(match).sort((a,b)=>b.updated-a.updated)){
+          const choice=h('button','chat-item',h('small','draft-badge','草稿'),h('span','',draftTitle(item)))
+          choice.dataset.role='chat-draft'
+          choice.title=new Date(item.updated).toLocaleString()+' · '+draftTitle(item)
+          if(composing===item)choice.classList.add('active')
+          choice.onclick=()=>history.open(chat,item)
+          rows.append(choice)
+        }
+      }
     }
     if (filter.status === 'searching') {
       rows.append(h('p','','正在搜索对话正文…'))
@@ -311,7 +339,7 @@ export async function activate(ctx){
   function selectChat(chat, item = drafts.open(chat)) {
     runtimeEvents.dispatchEvent(new Event('workspace'))
     sideContext('chat')
-    if (active === chat && chat) return resize()
+    if (active === chat && chat && composing===item) return resize()
     drafts.flush()
     active = chat
     composing = item
@@ -440,7 +468,7 @@ export async function activate(ctx){
     history.cancel()
     const hadText = !!composing.text
     drafts.edit(composing,composer.value)
-    if (hadText !== !!composer.value || search.value) historyList()
+    if (hadText !== !!composer.value || search.value || (active&&drafts.versions(active).length>1)) historyList()
     else if (!active && composer.value) {
       const btn = nav.querySelector('[data-role=draft-item].active')
       if (btn) btn.title = btn.firstElementChild.textContent = draftTitle(composing)
@@ -488,6 +516,7 @@ export async function activate(ctx){
       if(ctx.signal.aborted)return
       settings = data.settings
       chats = data.chats
+      historyComplete=!data.warning
       for(const stream of streams){
         const chat=chats.find(c=>c.id===stream.chat.id)
         session.restore(chat,stream)
