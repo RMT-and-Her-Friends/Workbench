@@ -310,7 +310,7 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
           return command('stop')
         }
         hint.textContent=(paused?'继续后切回目标窗口。':state.foreground?'返回工作台可暂停或结束录制。':'请切到目标窗口操作，返回这里结束录制。')+
-          (state.emergency?'可按 Ctrl + Alt + End 急停。':'全局急停键不可用。')
+          (state.stopKeys?.length?'可按 '+state.stopKeys.join('、')+' 急停。':state.emergency?'急停已启用，请在宏设置中核对按键。':'全局急停键不可用。')
         timer=setTimeout(()=>command('status'),400)
       }catch(error){
         if(seq!==revision||!dialog.open)return

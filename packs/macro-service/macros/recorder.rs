@@ -609,7 +609,6 @@ pub(super) struct Session {
     state: Arc<State>,
     worker: JoinHandle<()>,
     heartbeat: Instant,
-    emergency: bool,
 }
 
 impl Drop for Session {
@@ -753,16 +752,15 @@ impl Session {
             state,
             worker,
             heartbeat: Instant::now(),
-            emergency: false,
         })
     }
 
-    fn status(&self) -> Value {
+    fn status(&self, stop_keys: &[String]) -> Value {
         let foreground = self.state.desktop || self.state.active();
         let data = self.state.data();
         json!({"count":data.events.len(),"title":data.window.as_ref().map(|w| &w.title),"elapsedMs":data.elapsed(),"paused":self.state.paused.load(Ordering::Acquire),
             "foreground":foreground,"stopping":self.state.stop.load(Ordering::Acquire),"done":self.worker.is_finished(),
-            "error":data.error,"emergency":self.emergency})
+            "error":data.error,"emergency":!stop_keys.is_empty(),"stopKeys":stop_keys})
     }
 }
 
@@ -831,7 +829,7 @@ impl Manager {
                 super::tasks::Admission::Local => return Err("录制需要持续提示。".into()),
             };
             let stops = &self.triggers.stops;
-            let mut session = Session::start(
+            let session = Session::start(
                 params,
                 registry.recording_entries(),
                 window_session()?,
@@ -866,8 +864,8 @@ impl Manager {
                 },
             )?;
             session.exclude_controls(&self.triggers);
-            session.emergency = self.triggers.set_recording(true, self.runs.running());
-            let status = session.status();
+            self.triggers.set_recording(true, self.runs.running());
+            let status = session.status(self.triggers.stop_keys());
             self.recorded = None;
             self.recording = Some(session);
             emit("macro.triggers", self.triggers.status());
@@ -928,7 +926,7 @@ impl Manager {
             }
             _ => return Err(STALE.into()),
         }
-        Ok(session.status())
+        Ok(session.status(self.triggers.stop_keys()))
     }
 }
 

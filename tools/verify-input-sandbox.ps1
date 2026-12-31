@@ -15,6 +15,14 @@ foreach ($file in 'rmt-input.exe','vcruntime140.dll','vcruntime140_1.dll'){
 Write-Output $kit
 
 & "$PSScriptRoot\stage-input-tests.ps1" -Destination $inbox
+$build=cargo test --locked -p rmt-workbench --bin rmt-workbench --no-run --message-format=json
+if ($LASTEXITCODE -ne 0) {throw "宿主快捷键测试编译失败"}
+$hostTests=$build | ConvertFrom-Json | Where-Object { $_.executable -and $_.profile.test -and $_.target.name -eq 'rmt-workbench' }
+if (@($hostTests).Count -ne 1) {throw "缺少唯一宿主测试程序"}
+# 宿主使用 Windows 图形子系统。管道让 PowerShell 等到测试列表输出完成。
+$listing=& $hostTests.executable --list --ignored | Out-String -Stream
+if ($LASTEXITCODE -ne 0 -or $listing -notcontains 'services::shortcuts::subscriptions::tests::sandbox_shared_shortcuts: test') {throw "缺少共享快捷键案例"}
+Copy-Item -LiteralPath $hostTests.executable -Destination (Join-Path $inbox 'rmt-workbench-test.exe')
 $src=[System.Security.SecurityElement]::Escape($inbox)
 $dst=[System.Security.SecurityElement]::Escape($logs)
 @"

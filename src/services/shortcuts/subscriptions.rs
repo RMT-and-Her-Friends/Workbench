@@ -387,6 +387,96 @@ mod tests {
     }
     #[cfg(windows)]
     #[test]
+    #[ignore = "仅在全新 Windows 沙盒中注册并发送 F18、F19"]
+    fn sandbox_shared_shortcuts() {
+        use serde_json::json;
+        use windows::Win32::UI::Input::KeyboardAndMouse::*;
+        assert!(
+            std::env::var("USERNAME")
+                .unwrap()
+                .eq_ignore_ascii_case("WDAGUtilityAccount")
+        );
+        let shared = Shared::default();
+        let mut first = shared.subscribe();
+        let mut second = shared.subscribe();
+        let mut ordinary = shared.subscribe();
+        let (a, b, c) = (client(), client(), client());
+        let arm = |key: &str| json!({"action":"arm","key":key});
+        let register = json!({"action":"register","key":"F18"});
+        let drain = json!({"action":"drain"});
+        first.handle(&a, &register).unwrap();
+        ordinary.handle(&c, &register).unwrap();
+        first.handle(&a, &arm("F18")).unwrap();
+        second.handle(&b, &arm("F18")).unwrap();
+        second.handle(&b, &arm("F19")).unwrap();
+        let press = |vk: VIRTUAL_KEY| {
+            let input = |flags| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        dwFlags: flags,
+                        ..Default::default()
+                    },
+                },
+            };
+            let count = unsafe {
+                SendInput(
+                    &[input(KEYBD_EVENT_FLAGS(0)), input(KEYEVENTF_KEYUP)],
+                    std::mem::size_of::<INPUT>() as i32,
+                )
+            };
+            if count == 1 {
+                unsafe {
+                    SendInput(
+                        &[input(KEYEVENTF_KEYUP)],
+                        std::mem::size_of::<INPUT>() as i32,
+                    )
+                };
+            }
+            assert_eq!(count, 2);
+        };
+        let expect = |controls: &Controls| {
+            let until = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Some(event) = controls.next() {
+                    assert_eq!(event["emergency"], true);
+                    break;
+                }
+                assert!(std::time::Instant::now() < until, "没有收到优先停止通知");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        press(VK_F18);
+        expect(&a);
+        expect(&b);
+        // 等待注册线程完成本轮普通分发，再读取独立队列。
+        second
+            .handle(&b, &json!({"action":"release","key":"F19"}))
+            .unwrap();
+        assert_eq!(first.handle(&a, &drain).unwrap(), json!([]));
+        assert_eq!(ordinary.handle(&c, &drain).unwrap()[0][0], "F18");
+        drop(first);
+        second.handle(&b, &arm("F19")).unwrap();
+        press(VK_F18);
+        expect(&b);
+        press(VK_F19);
+        expect(&b);
+        assert!(a.next().is_none() && c.next().is_none());
+        assert!(b.next().is_none());
+        assert_eq!(
+            ordinary
+                .handle(&c, &drain)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn private_thread_message_reaches_priority_clients_without_any_global_input() {
         use windows::Win32::{
             Foundation::{LPARAM, WPARAM},

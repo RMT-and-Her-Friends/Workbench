@@ -529,11 +529,14 @@ impl Scheduler {
     }
 
     #[cfg(any(windows, test))]
-    pub(super) fn set_recording(&mut self, recording: bool, running: bool) -> bool {
+    pub(super) fn set_recording(&mut self, recording: bool, running: bool) {
         let was_paused = self.paused();
         self.recording = recording;
         self.update_pause(was_paused, running);
-        self.emergency
+    }
+
+    pub(super) fn stop_keys(&self) -> &[String] {
+        self.listener.keys()
     }
 
     #[cfg(windows)]
@@ -634,7 +637,7 @@ impl Scheduler {
                 pending.push(&w.binding.id);
             }
         }
-        json!({"paused":self.paused(),"emergency":self.emergency,"stopKeys":self.listener.keys(),"pauseWriteFailed":self.pause_error,"controlErrors":self.control_errors,"errors":errors,"pending":pending,"expired":expired,"next":next})
+        json!({"paused":self.paused(),"emergency":self.emergency,"stopKeys":self.stop_keys(),"pauseWriteFailed":self.pause_error,"controlErrors":self.control_errors,"errors":errors,"pending":pending,"expired":expired,"next":next})
     }
 
     fn accept(&mut self, id: &str, owner: &str) -> Option<Offer> {

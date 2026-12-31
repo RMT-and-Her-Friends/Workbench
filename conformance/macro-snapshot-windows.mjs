@@ -38,7 +38,10 @@ try{
   })`)
   const save=async(first=false)=>{
     const {revision,library}=await call('macro.open')
-    if(first)library.items.push(...items)
+    if(first){
+      library.settings={...library.settings,backupStop:'Ctrl+Shift+F8'}
+      library.items.push(...items)
+    }
     else library.items.find(m=>m.id==='child').action.presets[0].args.数量=19
     const result=await call('macro.put',{revision,library,referenceVersion:2,operationId:crypto.randomUUID(),
       ...(first?{created:items.map(m=>m.id)}:{})})
@@ -58,7 +61,11 @@ try{
     const start=await record('start',{receipt,windowId:'desktop',content:{switch:true},sources:[]})
     assert.ok(!start.stopping&&!start.done&&!start.error,JSON.stringify(start))
     await island.wait('!document.hidden&&document.body.textContent.includes("宏录制")')
-    assert.equal((await record('status')).done,false)
+    const active=await record('status')
+    assert.equal(active.done,false)
+    assert.ok(active.stopKeys?.includes('Ctrl+Shift+F8'),JSON.stringify(active))
+    assert.deepEqual(start.stopKeys,active.stopKeys)
+    assert.equal(active.emergency,active.stopKeys.length>0)
     await island.send('Page.setWebLifecycleState',{state:'frozen'})
     try{
       await until('失去持续提示后终止录制',async()=>(await record('status')).done,7500)

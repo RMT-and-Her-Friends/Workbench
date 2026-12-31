@@ -1141,6 +1141,7 @@
                       "stopping": {"type":"boolean"},
                       "done": {"type":"boolean"},
                       "emergency": {"type":"boolean"},
+                      "stopKeys": {"type":"array","items":{"type":"string"}},
                       "title": {"anyOf":[{"type":"null"},{"type":"string"}]},
                       "error": {"anyOf":[{"type":"null"},{"type":"string"}]}
                     },
