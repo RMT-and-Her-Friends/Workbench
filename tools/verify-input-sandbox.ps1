@@ -9,6 +9,7 @@ $inbox=(New-Item -ItemType Directory -Path "$kit\input").FullName
 $logs=(New-Item -ItemType Directory -Path "$kit\logs").FullName
 $target=if ($env:CARGO_TARGET_DIR) {$env:CARGO_TARGET_DIR} else {'target'}
 Copy-Item -LiteralPath 'tools/input-guest.cmd' -Destination $inbox
+Copy-Item -LiteralPath (Get-Command node.exe).Source -Destination (Join-Path $inbox 'node.exe')
 foreach ($file in 'rmt-input.exe','vcruntime140.dll','vcruntime140_1.dll'){
     Copy-Item -LiteralPath "$target\debug\$file" -Destination $inbox
 }
@@ -21,7 +22,7 @@ $hostTests=$build | ConvertFrom-Json | Where-Object { $_.executable -and $_.prof
 if (@($hostTests).Count -ne 1) {throw "缺少唯一宿主测试程序"}
 # 宿主使用 Windows 图形子系统。管道让 PowerShell 等到测试列表输出完成。
 $listing=& $hostTests.executable --list --ignored | Out-String -Stream
-if ($LASTEXITCODE -ne 0 -or $listing -notcontains 'services::shortcuts::subscriptions::tests::sandbox_shared_shortcuts: test') {throw "缺少共享快捷键案例"}
+if ($LASTEXITCODE -ne 0 -or $listing -notcontains 'services::shortcuts::subscriptions::tests::sandbox_shared_shortcuts: test' -or $listing -notcontains 'host::headless::providers::sandbox_priority_processes: test') {throw "缺少共享快捷键案例"}
 Copy-Item -LiteralPath $hostTests.executable -Destination (Join-Path $inbox 'rmt-workbench-test.exe')
 $src=[System.Security.SecurityElement]::Escape($inbox)
 $dst=[System.Security.SecurityElement]::Escape($logs)
@@ -38,7 +39,9 @@ $dst=[System.Security.SecurityElement]::Escape($logs)
 </Configuration>
 "@ | Set-Content "$kit\input.wsb" -Encoding utf8
 if ($Start) {
-    if (Get-Process -Name WindowsSandbox,WindowsSandboxClient,WindowsSandboxRemoteSession,WindowsSandboxServer -ErrorAction SilentlyContinue) {throw 'A Sandbox is already open'}
+    # 管理服务可在最后一个桌面关闭后继续运行。实际会话以实例列表和客户端为准。
+    $instances=@(wsb.exe list)
+    if ($LASTEXITCODE -ne 0 -or $instances.Count -or (Get-Process -Name WindowsSandbox,WindowsSandboxClient,WindowsSandboxRemoteSession -ErrorAction SilentlyContinue)) {throw '已有活动沙盒或无法确认当前实例。'}
     $vm=Start-Process -FilePath 'WindowsSandbox.exe' -ArgumentList ('"'+$kit+'\input.wsb"') -WindowStyle Hidden -PassThru
     for($i=0;$i -lt $Seconds;$i+=2){
         Start-Sleep -Seconds 2

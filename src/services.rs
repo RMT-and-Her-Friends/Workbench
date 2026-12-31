@@ -943,6 +943,43 @@ impl Retirement {
     }
 }
 
+#[cfg(all(windows, test))]
+pub(crate) fn sandbox_press(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    assert!(
+        std::env::var("USERNAME")
+            .unwrap()
+            .eq_ignore_ascii_case("WDAGUtilityAccount")
+    );
+    assert!(matches!(vk, VK_F18 | VK_F19));
+
+    let input = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    let count = unsafe {
+        SendInput(
+            &[input(KEYBD_EVENT_FLAGS(0)), input(KEYEVENTF_KEYUP)],
+            std::mem::size_of::<INPUT>() as i32,
+        )
+    };
+    if count == 1 {
+        unsafe {
+            SendInput(
+                &[input(KEYEVENTF_KEYUP)],
+                std::mem::size_of::<INPUT>() as i32,
+            )
+        };
+    }
+    assert_eq!(count, 2);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

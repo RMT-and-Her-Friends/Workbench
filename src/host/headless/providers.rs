@@ -501,3 +501,102 @@ fn a_contract_name_alone_grants_neither_methods_nor_scopes() {
     }
     ext.tools.shutdown();
 }
+
+#[cfg(windows)]
+#[test]
+#[ignore = "仅在全新 Windows 沙盒内运行两个独立快捷键服务"]
+fn sandbox_priority_processes() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F18, VK_F19};
+    assert!(
+        std::env::var("USERNAME")
+            .unwrap()
+            .eq_ignore_ascii_case("WDAGUtilityAccount")
+    );
+    let home = home();
+    let sites = [("north", "left"), ("south", "right")];
+    for (site, consumer) in sites {
+        install_meter(&home, site, 1, "sample.lab");
+        change_package(&home, site, |p| {
+            let ext = &mut p["extensions"]["local.rmt.workbench"];
+            ext["requires"]["capabilities"] =
+                json!(["services.bindings.v1", "services.shortcuts.v2"]);
+            ext["runtimeService"]["contract"]["shortcuts"] = json!(true);
+        });
+        fs::write(
+            home.0.join("plugins").join(site).join("server.mjs"),
+            r#"
+            import {serve} from "./service.mjs"
+            await serve("meter",1,ctx=>{
+                let n=0,active=false
+                ctx.on("emergency",()=>{n++})
+                ctx.register("save",()=>true)
+                ctx.register("read",async()=>{
+                    if(!active){
+                        await ctx.shortcuts.arm("F18")
+                        await ctx.shortcuts.arm("F19")
+                        active=true
+                    }
+                    return {site:"SITE",n,pid:process.pid}
+                })
+            })
+        "#
+            .replace("SITE", site),
+        )
+        .unwrap();
+        install_reader(&home, consumer, 1);
+    }
+    let ext = Extensions::open(&home.0, Default::default(), |_| {});
+    for (site, _) in sites {
+        enable(&ext, site);
+    }
+    for (site, consumer) in sites {
+        let proposal = propose(&ext, consumer, Value::Null, installation(&ext, site)).unwrap();
+        ext.select_provider(*proposal).unwrap();
+        enable(&ext, consumer);
+    }
+    let mut desk = Desk::open(&ext, &home);
+    let left = reader(&ext, "left", 1);
+    let right = reader(&ext, "right", 1);
+    let first = desk.read(left.clone());
+    let second = desk.read(right.clone());
+    assert_ne!(first["pid"], second["pid"]);
+    let verify = |desk: &mut Desk, key, expected: &[&str]| {
+        services::sandbox_press(key);
+        let mut received = Vec::new();
+        let start = std::time::Instant::now();
+        while received.len() < expected.len() {
+            desk.hub.maintain();
+            if let Ok(Output::Packet(packet)) = desk.rx.recv_timeout(Duration::from_millis(50)) {
+                assert_eq!(packet["event"], "services.priorityStop", "{packet}");
+                assert_eq!(packet["data"]["status"], "received");
+                received.push(packet["data"]["plugin"].as_str().unwrap().to_string());
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(6),
+                "回执不完整 {received:?}"
+            );
+        }
+        received.sort();
+        assert_eq!(received, expected);
+    };
+    verify(&mut desk, VK_F18, &["north", "south"]);
+    assert_eq!(desk.read(left.clone())["n"], 1);
+    assert_eq!(desk.read(right)["n"], 1);
+    toggle(&ext, "south", false);
+    let start = std::time::Instant::now();
+    loop {
+        desk.hub.maintain();
+        if let Ok(Output::Task(report)) = desk.rx.recv_timeout(Duration::from_millis(50))
+            && report.data.is_none()
+        {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(8), "停用后连接未关闭");
+    }
+    verify(&mut desk, VK_F19, &["north"]);
+    let remaining = desk.read(left);
+    assert_eq!(remaining["pid"], first["pid"]);
+    assert_eq!(remaining["n"], 2);
+    drop(desk);
+    ext.tools.shutdown();
+}

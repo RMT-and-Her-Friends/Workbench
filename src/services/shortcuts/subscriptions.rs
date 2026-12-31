@@ -427,33 +427,7 @@ mod tests {
         first.handle(&a, &arm("F18")).unwrap();
         second.handle(&b, &arm("F18")).unwrap();
         second.handle(&b, &arm("F19")).unwrap();
-        let press = |vk: VIRTUAL_KEY| {
-            let input = |flags| INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: vk,
-                        dwFlags: flags,
-                        ..Default::default()
-                    },
-                },
-            };
-            let count = unsafe {
-                SendInput(
-                    &[input(KEYBD_EVENT_FLAGS(0)), input(KEYEVENTF_KEYUP)],
-                    std::mem::size_of::<INPUT>() as i32,
-                )
-            };
-            if count == 1 {
-                unsafe {
-                    SendInput(
-                        &[input(KEYEVENTF_KEYUP)],
-                        std::mem::size_of::<INPUT>() as i32,
-                    )
-                };
-            }
-            assert_eq!(count, 2);
-        };
+        let press = crate::services::sandbox_press;
         let expect = |controls: &Controls| {
             let until = std::time::Instant::now() + Duration::from_secs(3);
             loop {
