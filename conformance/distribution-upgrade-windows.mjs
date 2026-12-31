@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import {execFileSync,spawnSync} from 'node:child_process'
 import {createHash,randomUUID,generateKeyPairSync,sign} from 'node:crypto'
-import {copyFileSync,readFileSync,writeFileSync,mkdirSync,mkdtempSync,existsSync,statSync} from 'node:fs'
+import {cpSync,copyFileSync,readFileSync,writeFileSync,mkdirSync,mkdtempSync,existsSync,statSync} from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import {setTimeout as delay} from 'node:timers/promises'
@@ -28,6 +28,43 @@ const payload=JSON.stringify({schema:1,test:true,channel:'beta',scope:'workbench
   kind:'workbench',name:'rmt-workbench',version:next.meta.version,displayName:'RMT',origin:'official',
   requires:{host:upgradeRange(next.meta.version)},path:'workbench/fixture.zip',notes:'',size:statSync(next.zip).size,sha256:digest(next.zip)
 }]})
+const request=(page,method,params={})=>page.eval(
+  "import('./protocol.js').then(m=>m.request("+JSON.stringify(method)+","+JSON.stringify(params)+"))")
+const disabled='rmt-task-center',removed='rmt-island',local='text-utils'
+const choices=full&&[disabled,removed].every(name=>[old,next].every(pkg=>
+  pkg.meta.distribution.files.some(f=>f.owner==='plugin/'+name)))
+async function checkChoices(page,stamp){
+  const {plugins}=await request(page,'tools.catalog')
+  assert.equal(plugins.find(p=>p.name===disabled)?.enabled,false)
+  assert.equal(plugins.some(p=>p.name===removed),false)
+  const independent=plugins.find(p=>p.name===local)
+  assert.equal(independent?.stamp,stamp)
+  assert.equal(independent.enabled,true)
+}
+// 这对历史测试包首次满足两个宏插件的最低宿主版本。只允许新增这两个未授权的安装，
+// 升级前任何已有项都不得发生变化。其余组合与所有回退仍逐字节核对偏好文件。
+const newOffers=choices&&old.meta.version==='1.1.99'&&next.meta.version==='1.2.0'
+  ?['rmt-macro','rmt-macro-service']:[]
+async function checkNewOffers(page,home,before){
+  const expected={...before}
+  const {plugins}=await request(page,'tools.catalog')
+  for(const name of newOffers){
+    assert.equal(Object.hasOwn(before,name),false)
+    const p=plugins.find(plugin=>plugin.name===name)
+    assert.ok(p?.compatible,name)
+    assert.equal(p.enabled,false,name)
+    assert.equal(p.pendingReview,'proposed',name)
+    assert.equal(p.activation,null,name)
+    assert.equal(p.serviceBindings,null,name)
+    assert.match(p.stamp,/^[a-f0-9]{64}$/)
+    assert.equal(read(path.join(home,'plugins',name,'plugin.json')).extensions['local.rmt.workbench'].requires.host,'>=1.2.0, <2.0.0')
+    expected[name]='pending.v1/'+p.stamp
+  }
+  assert.deepEqual(read(path.join(home,'plugins.enabled.json')),expected)
+  assert.deepEqual(await request(page,'services.list'),[])
+  assert.equal(existsSync(path.join(home,'plugin-data','v1-rmt-macro-service')),false)
+  console.log('旧偏好逐项未变，仅新增两个待确认安装，服务未激活')
+}
 for(const fault of ['ready',null]){
   const base=mkdtempSync(path.join(os.tmpdir(),'rmt-min-upgrade-'))
   const root=path.join(base,'app'),home=path.join(base,'home')
@@ -37,12 +74,31 @@ for(const fault of ['ready',null]){
   assert.ok(readFileSync(exe).includes('RMT-ARCHITECTURE-REVIEW-V1'))
   writeFileSync(path.join(home,'plugins.enabled.json'),JSON.stringify({'rmt-chat':'off'}))
   process.env.RMT_WORKBENCH_EXE=exe
+  const independent=path.join(home,'plugins',local)
+  cpSync(new URL('../packs/examples/text-utils/',import.meta.url),independent,{recursive:true})
+  const manifest=path.join(independent,'plugin.json')
+  const original=digest(manifest)
+  let stamp
   const api=full?await import('./windows.mjs'):null
   if(full){
     assert.equal((await api.getTargets(port)).length,0)
     const app=await api.launch({home,port,executable:exe,approveStartup:false})
     try{
       assert.equal(await app.main.eval("import('./protocol.js').then(m=>m.request('updates.settings')).then(s=>s.host)"),old.meta.version)
+      if(choices){
+        const {plugins}=await request(app.main,'tools.catalog')
+        const revision=name=>{
+          const entry=plugins.find(p=>p.name===name)
+          assert.ok(entry?.stamp,name)
+          return {name,stamp:entry.stamp}
+        }
+        stamp=revision(local).stamp
+        await request(app.main,'plugins.setEnabled',{...revision(local),enabled:true})
+        for(const name of [disabled,removed])
+          await request(app.main,'plugins.setEnabled',{...revision(name),enabled:false})
+        await request(app.main,'updates.uninstall',revision(removed))
+        await checkChoices(app.main,stamp)
+      }
     }finally{assert.equal((await app.close())?.code,0)}
     assert.equal(read(path.join(home,'plugins.enabled.json'))['rmt-chat'],'off')
   }
@@ -53,6 +109,8 @@ for(const fault of ['ready',null]){
   mkdirSync(previous,{recursive:true})
   const sentinel=path.join(previous,'history.txt')
   writeFileSync(sentinel,'仅供升级测试的旧资料')
+  const before=read(path.join(home,'plugins.enabled.json'))
+  const fresh=!fault&&newOffers.length>0
   const prefs=digest(path.join(home,'plugins.enabled.json'))
   writeFileSync(path.join(root,'rmt-test.pub'),Buffer.from(publicKey.export({format:'jwk'}).x,'base64url').toString('base64'))
   const token=randomUUID().replaceAll('-','')
@@ -77,8 +135,9 @@ for(const fault of ['ready',null]){
     const expected=fault?old:next
     for(const file of expected.meta.distribution.files)assert.equal(digest(path.join(root,file.path)),file.sha256,file.path)
     assert.deepEqual(read(path.join(root,'rmt-version.json')),expected.meta)
+    assert.equal(digest(manifest),original)
     assert.equal(readFileSync(sentinel,'utf8'),'仅供升级测试的旧资料')
-    assert.equal(digest(path.join(home,'plugins.enabled.json')),prefs)
+    if(!fresh)assert.equal(digest(path.join(home,'plugins.enabled.json')),prefs)
     if(full){
       const target=await api.waitTarget(port,t=>t.type==='page'&&t.url.includes('rmt.localhost')&&!t.url.includes('?trial'),40000)
       const main=await api.Cdp.open(target.webSocketDebuggerUrl)
@@ -86,6 +145,12 @@ for(const fault of ['ready',null]){
         await main.wait("document.documentElement.dataset.ready==='true'",{timeout:30000})
         assert.equal(await main.eval("import('./protocol.js').then(m=>m.request('updates.settings')).then(s=>s.host)"),expected.meta.version)
         assert.equal(await main.eval("import('./protocol.js').then(m=>m.request('updates.status')).then(s=>s.ui.activeName)"),expected.meta.distribution.shell)
+        if(fresh)await checkNewOffers(main,home,before)
+        if(choices){
+          await checkChoices(main,stamp)
+          assert.equal(digest(manifest),original)
+          console.log(fault?'回退':'升级','保留停用、卸载选择与独立安装修订')
+        }
         if(!fault&&retired.length){
           const status=await main.eval("import('./protocol.js').then(m=>m.request('updates.status')).then(s=>s.plugins.map(p=>({name:p.name,enabled:p.enabled,origin:p.origin})))")
           const retained=status.filter(p=>retired.includes(p.name))
@@ -93,7 +158,7 @@ for(const fault of ['ready',null]){
           assert.deepEqual(retained.filter(p=>p.enabled),[])
         }
         assert.equal(read(path.join(home,'plugins.enabled.json'))['rmt-chat'],'off')
-        assert.equal(digest(path.join(home,'plugins.enabled.json')),prefs)
+        if(!fresh)assert.equal(digest(path.join(home,'plugins.enabled.json')),prefs)
         await main.eval('window.rmtRequestClose();true').catch(()=>{})
         await api.until('等待本次验收外壳关闭',()=>main.closed)
       }finally{main.close()}
