@@ -4,6 +4,7 @@ import {meter} from './meter.js'
 
 const $=id=>document.getElementById(id)
 const sources=['plugin.json','main.js']
+const parseable=files=>({...files,'plugin.json':files['plugin.json'].replace(/^\uFEFF/,'')})
 function difference(before,after){
   const rows=[]
   for(const name of sources){
@@ -84,7 +85,7 @@ export function projects(service,status,show){
     update(result)
     const {trial,folder,zip,files}=result
     const ok=trial?.stage==='已激活'&&trial.plugins?.[0]?.subscriptions>0&&trial.mounts===1
-    $('result').textContent='task-meter '+JSON.parse(files['plugin.json']).version+' · '+(ok?'已激活并订阅任务':'试运行未通过')+
+    $('result').textContent='task-meter '+JSON.parse(parseable(files)['plugin.json']).version+' · '+(ok?'已激活并订阅任务':'试运行未通过')+
       '\n源码目录 · '+folder+'\n安装包 · '+zip+(trial?.session?'\n试运行 · '+trial.session:'')
     $('stop').hidden=!trial?.session
     status(ok?'请到试运行窗口点击「启动两项计时」核对数字，再回来提出修改。':'源码和 ZIP 已保存，请检查试运行环境及 WebView2。')
@@ -98,7 +99,7 @@ export function projects(service,status,show){
     status('已读取源码，未发送给模型。')
   })
   button('keep',async()=>{
-    if(inspect(current.files).errors.length)throw Error('请先修复项目清单。')
+    if(inspect(parseable(current.files)).errors.length)throw Error('请先修复项目清单。')
     finish(await request('keep'))
   })
   button('compare',async()=>{
@@ -123,11 +124,12 @@ export function projects(service,status,show){
     },
     async generate(api,proposal){
       if(!current)return api.call('build',{files:meter(proposal,0)})
-      const doc=JSON.parse(current.files['plugin.json'])
+      const bom=current.files['plugin.json'].startsWith('\uFEFF')?'\uFEFF':''
+      const doc=JSON.parse(parseable(current.files)['plugin.json'])
       const parts=doc.version.split('.')
       parts[2]=String(Number(parts[2])+1)
       doc.version=parts.join('.')
-      const files={'plugin.json':JSON.stringify(doc,null,2)+'\n','main.js':meter(proposal,0)['main.js']}
+      const files={'plugin.json':bom+JSON.stringify(doc,null,2)+'\n','main.js':meter(proposal,0)['main.js']}
       return request('save',{files})
     }
   }

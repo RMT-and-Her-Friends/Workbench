@@ -116,6 +116,9 @@ export async function develop({ui,zip,run,trial,evidence,installControl,disable}
 
     const other=path.join(path.dirname(zip),'external')
     run('--json','init',other,'tasks')
+    const externalManifest=path.join(other,'plugin.json')
+    const originalManifest='\uFEFF'+readFileSync(externalManifest,'utf8')
+    writeFileSync(externalManifest,originalManifest)
     evidence.external=JSON.parse(run('--json','checkpoint',other)).checkpoint
     await open(other)
     await fill('prompt','空闲时隐藏')
@@ -124,6 +127,7 @@ export async function develop({ui,zip,run,trial,evidence,installControl,disable}
     copyFileSync(path.join(other,'task-meter-1.0.1.zip'),path.join(path.dirname(zip),'hidden.zip'))
     await compare(1)
     assert.match(await click('restore'),/启动两项计时/)
+    assert.equal(readFileSync(externalManifest,'utf8'),originalManifest)
     assert.doesNotMatch(readFileSync(path.join(other,'main.js'),'utf8'),/button.hidden/)
     assert.equal(sent.length,5)
     console.log('PASS handoff in both directions, conflict and restore',evidence.points)

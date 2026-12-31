@@ -23,7 +23,10 @@ function emit(data){
 function packageSnapshot(files,zip){
   const temp=mkdtempSync(path.join(tmpdir(),'rmt-ui-'))
   try{
-    for(const [name,data] of files)writeFileSync(path.join(temp,name),data,{flag:'wx'})
+    for(const [name,data] of files){
+      const bytes=name==='plugin.json'?new TextDecoder().decode(data):data
+      writeFileSync(path.join(temp,name),bytes,{flag:'wx'})
+    }
     zipFiles(temp,zip,[...files.keys()])
   }finally{
     rmSync(temp,{recursive:true,force:true})

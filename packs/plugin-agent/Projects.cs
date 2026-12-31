@@ -42,7 +42,16 @@ partial class StudioPackages {
         Assert(info.Length<=limit,"文件过大。");
         return Utf.GetString(File.ReadAllBytes(file));
     }
+    // Only the parser and ZIP need a BOM-free manifest. Snapshots retain
+    // the exact source, including the editor's UTF-8 preamble.
+    static Dict PackageFiles(Dict files){
+        var copy=new Dict(files);
+        string text=(string)files["plugin.json"];
+        if(text.Length>0&&text[0]=='\uFEFF')copy["plugin.json"]=text.Substring(1);
+        return copy;
+    }
     static void Meter(Dict files){
+        files=PackageFiles(files);
         string name=Validate(files);
         var doc=Json.Deserialize<Dict>((string)files["plugin.json"]);
         var ext=(Dict)((Dict)doc["extensions"])["local.rmt.workbench"];

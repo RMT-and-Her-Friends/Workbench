@@ -83,7 +83,7 @@ partial class StudioPackages {
         var state=Project(p);
         string action=(string)p["action"];
         if(state.ContainsKey("conflict")||action=="open"||action=="compare")return state;
-        var files=(Dict)state["files"];
+        var files=PackageFiles((Dict)state["files"]);
         var bytes=Archive(files);
         string folder=(string)state["folder"];
         string zip=Path.Combine(folder,Validate(files));
