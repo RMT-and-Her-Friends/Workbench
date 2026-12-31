@@ -386,6 +386,10 @@ function reviewDecision(run,{kind,text}){
     return !denied&&text.includes('发起插件　client-a（')&&text.includes('服务　relay · relay.save（')&&
       text.includes('工具　writer · store/append（')&&text.includes('完整参数　{"text":"client-a"}\n仅交付　artifact\n')
   }
+  if(reviewPipe&&process.env.RMT_TEST_SUITE==='typed-workspace'&&kind==='enable'){
+    run.reviews.push({kind,text})
+    return /\n插件　(?:reading-board|focus-note)\n内容指纹　[a-f0-9]{64}\n/.test(text)
+  }
   if(reviewPipe&&kind==='enable'&&(process.env.RMT_TEST_SUITE==='install-preview'||
       process.env.RMT_TEST_SUITE==='task-delivery'&&text.includes('\n插件　task-meter\n'))){
     run.reviews.push({kind,text})

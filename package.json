@@ -22,6 +22,7 @@
     "package:ui-plugin": "node tools/stage-plugins.mjs --ui",
     "package:plugin-kit": "node tools/build-plugin-kit.mjs",
     "package:plugin-trial": "node tools/build-plugin-trial.mjs",
+    "test:typed-workspace": "node tools/build-plugin-kit.mjs && node tools/verify-service-architecture.mjs --suite typed-workspace",
     "test:task-delivery": "node tools/verify-service-architecture.mjs --suite task-delivery",
     "test:plugin-trial": "node tests/windows/plugin-trial.mjs",
     "test:plugin-kit": "node tests/integration/plugin-kit.mjs",

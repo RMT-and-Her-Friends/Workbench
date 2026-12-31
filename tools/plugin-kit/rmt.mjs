@@ -5,6 +5,7 @@ import {createInterface} from 'node:readline'
 import {fileURLToPath} from 'node:url'
 import {tmpdir} from 'node:os'
 import path from 'node:path'
+import projects from './projects.mjs'
 import {check} from './check.mjs'
 import {create,templates} from './templates.mjs'
 import {zipFiles} from './zip.mjs'
@@ -75,9 +76,18 @@ async function run([cmd,folder='.',...args]){
   const root=path.resolve(folder)
   if(cmd==='init'){
     const template=templates.find(([key])=>key===kind)
-    if(!template)throw Error('模板可选 '+templates.map(t=>t[0]).join(', '))
+    if(!template&&!Object.hasOwn(projects,kind))throw Error('模板可选 '+[...templates.map(t=>t[0]),...Object.keys(projects)].join(', '))
     mkdirSync(root,{recursive:true})
     if(readdirSync(root).length)throw Error('请使用空目录，打开已有项目请用 check')
+    if(!template){
+      for(const file of projects[kind]){
+        const target=path.join(root,file)
+        mkdirSync(path.dirname(target),{recursive:true})
+        writeFileSync(target,readFileSync(new URL('./examples/'+kind+'/'+file,import.meta.url)),{flag:'wx'})
+      }
+      if(kind==='typed')console.log('进入项目执行 npm ci --ignore-scripts 和 npm run build，再对 dist 运行 check、pack 或 trial。')
+      return
+    }
     for(const [name,data] of Object.entries(create(kind,template[3],template[1])))
       writeFileSync(path.join(root,name),data,{flag:'wx'})
   }else if(cmd==='docs'){
@@ -85,7 +95,7 @@ async function run([cmd,folder='.',...args]){
     const hits=lines.filter(line=>folder==='.'||line.toLowerCase().includes(folder.toLowerCase()))
     return console.log(hits.join('\n')||'没有匹配项，运行 docs 查看全部说明')
   }else if(!['check','pack'].includes(cmd)){
-    console.log('node rmt.mjs init [空目录] [tasks|counter|note|blank] | check [目录] | pack [目录] | trial [目录或 ZIP] [测试依赖...] | docs [关键词]')
+    console.log('node rmt.mjs init [空目录] [tasks|counter|note|blank|typed|custom] | check [目录] | pack [目录] | trial [目录或 ZIP] [测试依赖...] | docs [关键词]')
     if(cmd&&!['help','--help'].includes(cmd))process.exitCode=1
     return
   }

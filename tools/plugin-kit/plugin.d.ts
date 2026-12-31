@@ -29,13 +29,14 @@ export interface Workbench {
 }
 export interface Context {
   id: string
+  readonly signal: AbortSignal
   notify(message:string): void
   onDispose(cleanup:()=>void): void
   views: {
     h(tag:'button'): {textContent:string, onclick?:(event:unknown)=>void}
     mount(slot:string, node:unknown): void
   }
-  tasks: {subscribe(handler:(snapshot:{active:readonly unknown[]})=>void):void}
+  tasks: {subscribe(handler:(snapshot:{active:readonly unknown[]})=>void):()=>void}
   services: {get(name:'tasks.navigation',version:1):{open():void}|undefined}
   storage: {get(key:string):unknown, set(key:string,value:unknown):Promise<void>}
 }

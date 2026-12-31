@@ -10,7 +10,7 @@ import {createInterface} from 'node:readline'
 const temp=mkdtempSync(path.join(tmpdir(),'rmt-trial-test-'))
 const kit=path.join(temp,'kit'),studio=path.join(temp,'studio'),control=path.join(temp,'control')
 const source=path.join(temp,'项目'),cli=path.join(kit,'rmt.mjs')
-const archive='dist/rmt-plugin-kit-1.1.0-windows.zip'
+const archive='dist/rmt-plugin-kit-1.2.0-windows.zip'
 const digest=file=>createHash('sha256').update(readFileSync(file)).digest('hex')
 const evidence={windows:release(),node:process.version,kit:digest(archive),runs:[]}
 const save=(file,data)=>writeFileSync(file,JSON.stringify(data,null,2))
