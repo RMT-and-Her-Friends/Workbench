@@ -147,6 +147,7 @@ impl Store {
         read_snapshot(&self.chats()?.join(format!("{id}.json")), id)
     }
 
+    #[cfg(test)]
     pub fn save(
         &self,
         chat: &Value,

@@ -410,7 +410,26 @@ test('生成回执不完整时保留输入并查询原生成',async()=>{
   assert.equal(f.composing.text,'unsent')
   assert.equal(f.chat.messages.at(-1).content,'original')
   assert.equal(f.jobs.size,0)
-  assert.deepEqual(f.calls,['ai.prepare','ai.generate','ai.streams'])
+  assert.deepEqual(f.calls,['ai.prepare','ai.generate','ai.streams','ai.writeStatus'])
+})
+
+test('流已结束时凭原提交读取服务保存的回答，不重发',async()=>{
+  const f=conversation(async (method,params)=>{
+    if(method==='ai.generate')throw Object.assign(Error('丢失回执'),{code:'writeUnknown'})
+    if(method==='ai.streams')return []
+    if(method==='ai.writeStatus'){
+      assert.deepEqual(params,{operationId:'turn'})
+      return {state:'committed',method:'ai.generate',object:'a',current:false}
+    }
+    if(method==='ai.read')return {...f.chat,revision:'final',messages:[...f.chat.messages,
+      {role:'user',content:'已提交'},{role:'assistant',status:'done',content:'完整回答'}]}
+  })
+  f.composer.value='已提交'
+  f.drafts.edit(f.composing,'已提交')
+  await f.send()
+  assert.deepEqual(f.calls,['ai.prepare','ai.generate','ai.streams','ai.writeStatus','ai.read'])
+  assert.equal(f.chat.messages.at(-1).content,'完整回答')
+  assert.equal(f.composing.text,'')
 })
 
 test('a deletion confirmed before the terminal event cannot be resurrected by stream delivery',async()=>{

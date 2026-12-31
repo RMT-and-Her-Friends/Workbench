@@ -343,7 +343,21 @@ impl Candidate {
         } else {
             None
         };
-        let revision = store.save(&chat, t.revision.as_deref(), binding)?;
+        // 提交标识就是生成标识。沿用写入日志的原子发布，不将接纳和模型调用分两次重试。
+        let operation =
+            json!({"operationId":t.id,"revision":t.revision,"turn":t,"signature":self.signature});
+        let write = Write::begin(store, "ai.generate", &t.chat_id, &operation)?;
+        let revision = write.run(store, crate::service_error_code, |txn| {
+            store
+                .write_record(
+                    txn,
+                    &chat,
+                    t.revision.as_deref(),
+                    binding,
+                    crate::ai_store::Edit::Admission,
+                )
+                .map(Value::String)
+        })?;
         delivery.retries.remove(&t.chat_id);
         if let Some(completion) = self.completion.take() {
             delivery.retries.insert(

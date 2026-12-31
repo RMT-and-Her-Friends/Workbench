@@ -119,8 +119,20 @@ export function conversationSession({request,uuid,drafts,selection,tools,notify,
         const snapshots = await request('ai.streams').catch(()=>null)
         const stream = Array.isArray(snapshots) && snapshots.find(s=>
           s?.id===turn.id && s.chat?.id===chat.id && s.kind===turn.kind && s.chat.revision)
-        if (!stream || deleting.has(chat) || !live.restore(chat,stream))
-          return notify('生成结果待核对。已保留草稿，请先查看对话记录，避免重复发送。')
+        if (deleting.has(chat)) return
+        if (stream) {
+          if (!live.restore(chat,stream)) return
+        } else {
+          const status = await request('ai.writeStatus',{operationId:turn.id}).catch(()=>null)
+          if (status?.state!=='committed' || status.method!=='ai.generate' || status.object!==chat.id)
+            return notify('生成结果待核对。已保留草稿，请先查看对话记录，避免重复发送。')
+          const disk = await request('ai.read',{id:chat.id}).catch(()=>null)
+          if (deleting.has(chat)) return
+          if (disk?.id!==chat.id || !disk.revision || !Array.isArray(disk.messages))
+            return notify('服务已接纳生成，暂时无法读取对话。已保留草稿，请勿重复发送。')
+          Object.assign(chat,disk)
+          notify('已核对原提交并读取最新对话。')
+        }
         resumed = true
       } finally { dispatches.delete(dispatch) }
       if (previous) editingPrompts.delete(previous)

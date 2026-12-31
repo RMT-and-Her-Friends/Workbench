@@ -294,6 +294,13 @@ fn accepted_turn_live_recovery_and_lost_save_reply_follow_the_published_contract
     let receipt = candidate.commit(&store, &mut delivery).unwrap();
     accepts("generate", "result", &receipt);
     assert_eq!(receipt["messageCount"], 2);
+    let lookup = json!({"operationId":JOB});
+    let status = store.write_status(&lookup).unwrap();
+    accepts("writeStatus", "result", &status);
+    assert_eq!(status["state"], "committed");
+    assert_eq!(status["method"], "ai.generate");
+    assert_eq!(status["object"], CHAT);
+    assert_eq!(status["revision"], receipt["revision"]);
     streams::observe(
         "ai.lifecycle",
         &json!({"id":JOB,"owner":CHAT,"count":2,"kind":"ask",
@@ -370,7 +377,15 @@ fn accepted_turn_live_recovery_and_lost_save_reply_follow_the_published_contract
     chat["operationId"] = json!(CONFLICT);
     assert!(delivery.put(&reopened, chat).is_err());
     assert_eq!(status(CONFLICT)["code"], "chatConflict");
-    assert_eq!(status(JOB)["state"], "unknown");
+    let admission = status(JOB);
+    assert_eq!(admission["state"], "committed");
+    assert_eq!(admission["current"], false);
+    assert_eq!(admission["object"], CHAT);
+    assert_eq!(admission["revision"], receipt["revision"]);
+    assert_eq!(
+        status("76a428cf-1f8d-4625-97ee-a7c158600dea")["state"],
+        "unknown"
+    );
     reopened.delete(CHAT).unwrap();
     let stale = status(WRITE);
     assert_eq!(stale["current"], false);
