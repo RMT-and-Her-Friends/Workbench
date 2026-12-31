@@ -1,0 +1,328 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "rmt-agent-service",
+  "version": "1.0.0",
+  "displayName": "独立智能体服务",
+  "description": "按指定模型、步骤和预算执行多轮文本分析，单独保管结果。",
+  "extensions": {
+    "local.rmt.workbench": {
+      "requires": {
+        "host": ">=1.2.0, <2.0.0",
+        "capabilities": [
+          "services.bindings.v1",
+          "services.clients.v1",
+          "services.registration.v1",
+          "services.shapes.v2",
+          "services.callerScope.v1",
+          "services.storage.v1",
+          "tasks.admission.v1"
+        ]
+      },
+      "runtimeService": {
+        "api": 1,
+        "executable": "bin/rmt-agent-service.exe",
+        "permissions": [
+          "data.private"
+        ],
+        "provides": {
+          "agent": 1
+        },
+        "links": {
+          "model": {
+            "version": 1,
+            "publisher": "local.rmt",
+            "contractId": "rmt.model/v1",
+            "operations": [
+              "targets",
+              "generate"
+            ],
+            "permissions": [
+              "model.infer"
+            ]
+          }
+        },
+        "contract": {
+          "publisher": "local.rmt",
+          "contractId": "rmt.agent/v1",
+          "requires": ["agent.run"],
+          "operations": {
+            "targets": {
+              "requires": [
+                "agent.run"
+              ],
+              "params": {
+                "type": "object"
+              },
+              "result": {
+                "type": "object",
+                "properties": {
+                  "targets": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "provider": {
+                          "type": "string"
+                        },
+                        "stamp": {
+                          "type": "string"
+                        },
+                        "activation": {
+                          "type": "string"
+                        },
+                        "instance": {
+                          "type": "string"
+                        },
+                        "target": {
+                          "type": "object",
+                          "properties": {
+                            "connection": {
+                              "type": "string"
+                            },
+                            "recipient": {
+                              "type": "string"
+                            },
+                            "revision": {
+                              "type": "string"
+                            },
+                            "base": {
+                              "type": "string"
+                            },
+                            "model": {
+                              "type": "string"
+                            },
+                            "images": {
+                              "type": "boolean"
+                            },
+                            "tools": {
+                              "type": "boolean"
+                            }
+                          },
+                          "required": [
+                            "connection",
+                            "recipient",
+                            "revision",
+                            "base",
+                            "model",
+                            "images",
+                            "tools"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "provider",
+                        "stamp",
+                        "activation",
+                        "instance",
+                        "target"
+                      ]
+                    }
+                  }
+                },
+                "required": [
+                  "targets"
+                ]
+              }
+            },
+            "run": {
+              "requires": [
+                "agent.run"
+              ],
+              "write": true,
+              "timeout": 630000,
+              "params": {
+                "type": "object",
+                "properties": {
+                  "operationId": {
+                    "type": "string"
+                  },
+                  "choice": {
+                    "type": "object",
+                    "properties": {
+                      "provider": {
+                        "type": "string"
+                      },
+                      "stamp": {
+                        "type": "string"
+                      },
+                      "activation": {
+                        "type": "string"
+                      },
+                      "instance": {
+                        "type": "string"
+                      },
+                      "target": {
+                        "type": "object",
+                        "properties": {
+                          "connection": {
+                            "type": "string"
+                          },
+                          "recipient": {
+                            "type": "string"
+                          },
+                          "revision": {
+                            "type": "string"
+                          },
+                          "base": {
+                            "type": "string"
+                          },
+                          "model": {
+                            "type": "string"
+                          },
+                          "images": {
+                            "type": "boolean"
+                          },
+                          "tools": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "connection",
+                          "recipient",
+                          "revision",
+                          "base",
+                          "model",
+                          "images",
+                          "tools"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "provider",
+                      "stamp",
+                      "activation",
+                      "instance",
+                      "target"
+                    ]
+                  },
+                  "steps": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "budget": {
+                    "type": "object",
+                    "properties": {
+                      "rounds": {
+                        "type": "integer"
+                      },
+                      "inputBytes": {
+                        "type": "integer"
+                      },
+                      "outputBytes": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "rounds",
+                      "inputBytes",
+                      "outputBytes"
+                    ]
+                  }
+                },
+                "required": [
+                  "operationId",
+                  "choice",
+                  "steps",
+                  "budget"
+                ]
+              },
+              "result": {
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string"
+                  },
+                  "rounds": {
+                    "type": "integer"
+                  },
+                  "inputBytes": {
+                    "type": "integer"
+                  },
+                  "outputBytes": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "state",
+                  "rounds",
+                  "inputBytes",
+                  "outputBytes"
+                ]
+              }
+            },
+            "status": {
+              "requires": [
+                "agent.status"
+              ],
+              "params": {
+                "type": "object",
+                "properties": {
+                  "operationId": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "operationId"
+                ]
+              },
+              "result": {
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string"
+                  },
+                  "rounds": {
+                    "type": "integer"
+                  },
+                  "inputBytes": {
+                    "type": "integer"
+                  },
+                  "outputBytes": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "state",
+                  "rounds",
+                  "inputBytes",
+                  "outputBytes"
+                ]
+              }
+            },
+            "result": {
+              "requires": [
+                "agent.result"
+              ],
+              "params": {
+                "type": "object",
+                "properties": {
+                  "operationId": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "operationId"
+                ]
+              },
+              "result": {
+                "type": "object",
+                "properties": {
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "text"
+                ]
+              }
+            }
+          },
+          "events": {}
+        },
+        "taskSource": "agent"
+      }
+    }
+  }
+}

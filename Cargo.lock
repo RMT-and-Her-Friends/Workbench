@@ -2006,6 +2006,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rmt-agent-service"
+version = "1.0.0"
+dependencies = [
+ "rmt-runtime",
+ "rmt-service-sdk",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "rmt-ai-service"
 version = "2.0.0"
 dependencies = [

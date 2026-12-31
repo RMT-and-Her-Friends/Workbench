@@ -1,0 +1,17 @@
+[package]
+name = "rmt-agent-service"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.92"
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "rmt-agent-service"
+path = "main.rs"
+
+[dependencies]
+rmt-runtime.workspace = true
+rmt-service-sdk = { path = "../../sdk/native" }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }

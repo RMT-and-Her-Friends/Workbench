@@ -54,6 +54,7 @@ const contracts={
   'macro-service':['service-sdk','service-contracts','task-service'],
   'macro-assistance':['service-contracts','service-sdk'],
   'macro-adapter':['service-contracts','service-sdk','model-settings'],
+  'agent-service':['service-sdk','service-contracts','task-service'],
   'ai-service':['service-sdk','service-contracts','task-service'],
   'model-service':['service-sdk','service-contracts','model-settings'],
   'model-settings':['model-settings','workbench-sdk','package-ui'],

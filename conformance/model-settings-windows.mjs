@@ -62,6 +62,32 @@ async function installClient(){
     }
   }`)
 }
+async function installAnalyst(){
+  const dir=path.join(home,'plugins','analyst')
+  await mkdir(dir,{recursive:true})
+  const extension={requires:{capabilities:['services.bindings.v1','services.requiredOperations.v1']},
+    frontend:{api:1,permissions:[],views:['titlebar'],requiresServices:{agent:1},
+      serviceContracts:{agent:{publisher:'local.rmt',contractId:'rmt.agent/v1'}},
+      requiredOperations:{agent:['targets','run','status','result']},servicePermissions:{agent:['agent.run','agent.status','agent.result']}}}
+  const doc={$schema:'https://agent-plugins.org/schemas/1.1.0/plugin.schema.json',name:'analyst',version:'1.0.0',extensions:{'local.rmt.workbench':extension}}
+  await writeFile(path.join(dir,'plugin.json'),JSON.stringify(doc))
+  await writeFile(path.join(dir,'main.js'),`export async function activate(ctx){
+    const agent=await ctx.services.discover('agent',1)
+    const button=ctx.views.h('button','','分析')
+    button.dataset.role='analyze'
+    button.onclick=async()=>{
+      try{
+        const operationId=crypto.randomUUID()
+        const [choice]=(await agent.call('targets',{})).targets
+        const receipt=await agent.call('run',{operationId,choice,steps:['描述','归纳'],budget:{rounds:2,inputBytes:1024,outputBytes:1024}})
+        const status=await agent.call('status',{operationId})
+        const result=await agent.call('result',{operationId})
+        button.textContent=[receipt.state,status.rounds,result.text].join(' ')
+      }catch(error){button.textContent='错误 '+(error.detail||error.message)}
+    }
+    ctx.views.mount('titlebar',button)
+  }`)
+}
 try{
   await mkdir(path.join(appDir,'plugins'),{recursive:true})
   for(const f of ['rmt-workbench.exe','vcruntime140.dll','vcruntime140_1.dll'])await copyFile(path.join(original,f),path.join(appDir,f))
@@ -114,7 +140,18 @@ try{
   for(const secret of [key,other,'approved text'])assert.ok(!disk.includes(secret)&&!JSON.stringify(app.logs).includes(secret))
   console.log('PASS account rotation invalidates the prepared selection at the same endpoint, no key or prompt in profile or logs')
   await app.close()
+  await cp(path.join(original,'plugins','rmt-agent-service'),path.join(appDir,'plugins','rmt-agent-service'),{recursive:true})
+  await installAnalyst()
   app=await launch({home,port,executable})
+  const agentUI=modelManagement(app)
+  await agentUI.bind('rmt-agent-service','rmt-model-service','agent')
+  await agentUI.bind('analyst','rmt-agent-service')
+  await agentUI.click(role('analyze'))
+  await agentUI.wait(q(role('analyze'))+'.textContent==="completed 2 delivered-4"')
+  assert.equal(calls.length,4)
+  assert.deepEqual(calls[3].body.messages,[{role:'user',content:'描述'},{role:'assistant',content:'delivered-3'},{role:'user',content:'归纳'}])
+  assert.ok(calls.slice(2).every(call=>call.second&&!call.body.tools))
+  console.log('通过：不安装聊天或对话服务，独立工作区委托智能体连接模型，两轮后按原任务读取结果')
   const restored=modelManagement(app)
   await restored.open()
   await restored.action('edit-connection')
@@ -125,7 +162,7 @@ try{
   await restored.close()
   await restored.click(role('probe-read'))
   await restored.wait(btn('read')+'?.textContent==="empty"')
-  assert.equal(calls.length,2)
+  assert.equal(calls.length,4)
   console.log('PASS restart restores the original binding and connection, deleting it drops later offers')
 }catch(e){
   if(app)console.error('UI',await app.main.eval('document.body.innerText.slice(-800)').catch(()=>'<closed>'),

@@ -11,6 +11,7 @@ const shared=['rmt-protocol','rmt-service-contract','rmt-runtime','rmt-tool-cont
 const rules=new Map([
   [host,[...services,'rmt-tool-executor','rmt-service-sdk','rmt-model-transport','rmt-macro-assistance']],
   ...services.map(name=>[name,[host,...services.filter(other=>other!==name),...ui,
+    ...(name==='rmt-agent-service'?['rmt-model-transport']:[]),
     ...(['rmt-macro-service','rmt-macro-adapter'].includes(name)?['rmt-model-transport']:['rmt-macro-assistance'])]]),
   ...shared.map(name=>[name,[host,...services,...ui,'rmt-model-transport','rmt-macro-assistance']])
 ])

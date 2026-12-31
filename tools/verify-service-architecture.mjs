@@ -86,6 +86,7 @@ const suite=env.RMT_TEST_SUITE
 const selected=suite?suite.split(','):suites
 for(const name of selected)if(!suites.includes(name))throw Error('未知验收场景 '+name)
 if(!suite){
+  run(node,'conformance/agent-standalone.mjs')
   run(node,'conformance/native-cancellation.mjs')
   run(node,'conformance/mcp-interop.mjs','--debug')
 }

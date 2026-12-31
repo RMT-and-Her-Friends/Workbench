@@ -329,9 +329,16 @@ function reviewDecision(run,{kind,text}){
       /\n消费方　rmt-macro-adapter　[a-f0-9]{64}\n服务通道　macroAssistant\n权限　\["model.infer"\]\n方法　\["targets","generate","generationStatus"\]\n服务　model v1\n契约　local\.rmt \/ rmt\.model\/v1\n原选择　未选择\n新选择　rmt-model-service　[a-f0-9]{64}\n/.test(text)||
       /\n消费方　rmt-macro-service　[a-f0-9]{64}\n服务通道　macro\n权限　\["macroAssistance.suggest"\]\n方法　\["advisors","suggest"\]\n服务　macroAssistant v1\n契约　local\.rmt \/ rmt\.macro-assistance\/v1\n原选择　未选择\n新选择　rmt-macro-adapter　[a-f0-9]{64}\n/.test(text)
   }
+  if(reviewPipe&&process.env.RMT_TEST_SUITE==='model-settings'&&kind==='enable'&&
+    typeof text==='string'&&/\n插件　analyst\n内容指纹　[a-f0-9]{64}\n/.test(text.replaceAll('\r\n','\n'))){
+    run.reviews.push({kind,text})
+    return true
+  }
   if(reviewPipe&&process.env.RMT_TEST_SUITE==='model-settings'&&kind==='binding'&&typeof text==='string'){
     text=text.replaceAll('\r\n','\n')
-    const exact=/\n消费方　(?:rmt-model-settings|probe)　[a-f0-9]{64}\n服务　model v1\n契约　local\.rmt \/ rmt\.model\/v1\n原选择　未选择\n新选择　rmt-model-service　[a-f0-9]{64}\n/.test(text)
+    const exact=/\n消费方　analyst　[a-f0-9]{64}\n服务　agent v1\n契约　local\.rmt \/ rmt\.agent\/v1\n原选择　未选择\n新选择　rmt-agent-service　[a-f0-9]{64}\n/.test(text)||
+      /\n消费方　rmt-agent-service　[a-f0-9]{64}\n服务通道　agent\n权限　\["model.infer"\]\n方法　\["targets","generate"\]\n服务　model v1\n契约　local\.rmt \/ rmt\.model\/v1\n原选择　未选择\n新选择　rmt-model-service　[a-f0-9]{64}\n/.test(text)||
+      /\n消费方　(?:rmt-model-settings|probe)　[a-f0-9]{64}\n服务　model v1\n契约　local\.rmt \/ rmt\.model\/v1\n原选择　未选择\n新选择　rmt-model-service　[a-f0-9]{64}\n/.test(text)
     run.reviews.push({kind,text})
     const deny=run.denyReview===kind
     if(deny)delete run.denyReview

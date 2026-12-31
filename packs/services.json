@@ -2,5 +2,6 @@
   "rmt-macro-service",
   "rmt-macro-adapter",
   "rmt-ai-service",
-  "rmt-model-service"
+  "rmt-model-service",
+  "rmt-agent-service"
 ]
