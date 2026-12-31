@@ -3,6 +3,7 @@ mod activation;
 #[cfg(test)]
 mod compat;
 mod directory;
+pub(crate) mod disclosure;
 pub(crate) mod erasure;
 pub(crate) mod execution;
 pub(crate) mod frontend;
@@ -620,9 +621,9 @@ impl Plugin {
         };
         let mut context = vec![format!(
             "来源　{source} · 版本 {}",
-            crate::review::label(doc.get("version").unwrap_or(&Value::Null))
+            disclosure::label(doc.get("version").unwrap_or(&Value::Null))
         )];
-        context.extend(crate::review::install::execution(settings, config.exists()));
+        context.extend(disclosure::execution(settings, config.exists()));
         Ok(Self {
             execution_context: context.join("\n"),
             name,

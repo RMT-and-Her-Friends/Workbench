@@ -234,7 +234,7 @@ fn plan(
         .layout
         .keys()
         .any(|p| p.as_os_str().eq_ignore_ascii_case("mcp.json"));
-    let mut disclosures = crate::review::install::preview(ext, mcp);
+    let mut disclosures = disclosure::preview(ext, mcp);
     for path in package.layout.keys().filter(|p| {
         p.starts_with("skills") && p.ends_with("SKILL.md") && p.components().count() == 3
     }) {

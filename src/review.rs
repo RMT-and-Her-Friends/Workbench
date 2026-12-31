@@ -1,7 +1,7 @@
 //! Privilege increases require a decision outside the replaceable workbench.
 //! Only the host retains the request. The confirmation window can reply once
 //! and cannot supply a request body, an operation or another window's token.
-pub(crate) mod install;
+use crate::plugins::disclosure::{frontend_scope, grant_summary, label};
 use crate::plugins::{
     Activation,
     service::{Approval, Declaration},
@@ -178,20 +178,6 @@ impl Plan {
         }
     }
 }
-pub(crate) fn label(v: &Value) -> String {
-    v.as_str()
-        .unwrap_or("—")
-        .chars()
-        .take(180)
-        .map(|c| {
-            if c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}') {
-                '?'
-            } else {
-                c
-            }
-        })
-        .collect()
-}
 // Only executor output may describe the operation. Never render arbitrary
 // HTML, credentials, the ticket itself or a page-provided summary.
 struct Preview {
@@ -285,120 +271,6 @@ fn enable_message(p: &Value, runtime: &Value) -> String {
         "\n此程序以当前用户权限运行。仅启用你信任的来源。\n内容指纹　{stamp}"
     ));
     lines.join("\n")
-}
-
-fn grant_summary(runtime: &Value) -> String {
-    let mut grants = vec![];
-    let inputs = format!(
-        "读取本次安装专属的输入槽（可能含密钥） {}",
-        crate::plugins::service::inputs(runtime)
-            .unwrap_or_default()
-            .join(", ")
-    );
-    for perm in runtime["permissions"].as_array().into_iter().flatten() {
-        grants.push(match perm.as_str() {
-            Some("data.private") => "本安装来源的服务私有资料",
-            Some("data.exchange") => "可交给其他工具的文件和导出目录",
-            Some("window.session") => "窗口会话",
-            Some("journal.write") => "写入日志",
-            Some("tools.catalog") => "读取工具目录",
-            Some("tools.remember") => "保存工具授权",
-            Some("skills.read") => "读取逐次核准的技能与资源",
-            Some("skills.manual") => "使用本次手选的技能",
-            Some("skills.automatic") => "在本次确认范围内自动选择技能",
-            Some("service.inputs") => inputs.as_str(),
-            _ => "其他平台权限",
-        });
-    }
-    let c = &runtime["contract"];
-    let tools = c
-        .get("toolSets")
-        .map(crate::tool_grants::ToolGrant::review)
-        .unwrap_or_default();
-    for (enabled, text) in [
-        (
-            runtime.get("links").is_some(),
-            "在原请求内调用单独绑定的服务",
-        ),
-        (runtime["background"] == true, "后台启动"),
-        (runtime["taskSource"].is_string(), "上报和控制自身任务"),
-        (c["shortcuts"] == true, "全局快捷键"),
-        (!tools.is_empty(), tools.as_str()),
-    ] {
-        if enabled {
-            grants.push(text)
-        }
-    }
-    for (field, text) in [
-        (
-            "delegation",
-            "仅按本次确认的参数执行一次工具委托，每次重新确认",
-        ),
-        ("approval", "请求授权确认"),
-        ("picker", "文件选择"),
-    ] {
-        if c["operations"]
-            .as_object()
-            .is_some_and(|ops| ops.values().any(|op| op.get(field).is_some()))
-        {
-            grants.push(text)
-        }
-    }
-    if grants.is_empty() {
-        "无额外平台能力".into()
-    } else {
-        grants.join("、")
-    }
-}
-
-fn frontend_scope(frontend: &Value) -> String {
-    let mut grants = frontend["permissions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|permission| match permission.as_str().unwrap_or_default() {
-            "workspace" => "工作区".into(),
-            "storage" => "私有资料".into(),
-            "configuration" => "配置".into(),
-            "tools.catalog" => "工具目录".into(),
-            "tools.manage" => "管理工具".into(),
-            "skills.catalog" => "查看技能目录".into(),
-            "skills.discover" => "发现可自动匹配的技能".into(),
-            "skills.read" => "请求将选定技能与资源交给服务".into(),
-            "skills.manual" => "提出本次手选技能".into(),
-            "skills.automatic" => "提出本次自动选择范围".into(),
-            "clipboard.write" => "写剪贴板".into(),
-            "tasks.service" => format!("管理 {} 任务", label(&frontend["taskService"])),
-            "tasks.own" => "自身任务".into(),
-            "tasks.read" => "任务详情".into(),
-            "tasks.summary" => "任务摘要".into(),
-            "tasks.control" => "控制任务".into(),
-            "tasks.indicator" => "持续提示".into(),
-            "tasks.render" => "展示任务交互".into(),
-            "tasks.handover" => "申请任务接管".into(),
-            "tasks.provide" => "发布任务".into(),
-            "windows.overlay" => "悬浮窗口".into(),
-            _ => label(permission),
-        })
-        .collect::<Vec<_>>();
-    for (service, permissions) in frontend["servicePermissions"]
-        .as_object()
-        .into_iter()
-        .flatten()
-    {
-        let scopes = permissions
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(label)
-            .collect::<Vec<_>>();
-        grants.push(format!("{service}（{}）", scopes.join("、")));
-    }
-    if grants.is_empty() {
-        "界面".into()
-    } else {
-        grants.join("、")
-    }
 }
 
 fn describe_enable(params: &Value, approved: &Value) -> String {
