@@ -229,7 +229,19 @@ fn plan(
     {
         return Err("插件包版本低于已安装版本，请使用回退。".into());
     }
+    let ext = settings.unwrap_or(&Value::Null);
+    let mcp = package
+        .layout
+        .keys()
+        .any(|p| p.as_os_str().eq_ignore_ascii_case("mcp.json"));
+    let mut disclosures = crate::review::install::preview(ext, mcp);
+    for path in package.layout.keys().filter(|p| {
+        p.starts_with("skills") && p.ends_with("SKILL.md") && p.components().count() == 3
+    }) {
+        disclosures.push(format!("技能　{}", path.display()));
+    }
     let preview = json!({"name":name,"version":version,
+        "disclosures":disclosures,"uiUses":frontend::ui_uses(&ext["frontend"]),
         "requires":requires,"platform":assessment.view(),
         "runtimeRequirement":requires.and_then(|v|v.get("runtime")),
         "displayName":if display_name.is_empty(){name}else{display_name},

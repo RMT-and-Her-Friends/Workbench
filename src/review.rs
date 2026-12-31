@@ -1,6 +1,7 @@
 //! Privilege increases require a decision outside the replaceable workbench.
 //! Only the host retains the request. The confirmation window can reply once
 //! and cannot supply a request body, an operation or another window's token.
+pub(crate) mod install;
 use crate::plugins::{
     Activation,
     service::{Approval, Declaration},
@@ -177,7 +178,7 @@ impl Plan {
         }
     }
 }
-fn label(v: &Value) -> String {
+pub(crate) fn label(v: &Value) -> String {
     v.as_str()
         .unwrap_or("—")
         .chars()
@@ -260,7 +261,7 @@ fn enable_message(p: &Value, runtime: &Value) -> String {
     let mut entries = Declaration::all(runtime).peekable();
     if entries.peek().is_none() {
         return format!(
-            "允许加载此插件代码？\n插件　{name}\n内容指纹　{stamp}\n\n界面插件在独立页面运行，通过授权的 SDK 使用平台功能。服务插件可以在本机运行程序。仅启用你信任的来源。"
+            "允许加载此插件代码？\n插件　{name}\n内容指纹　{stamp}\n\n请核对下列来源和申请范围。仅启用你信任的插件。"
         );
     }
     let mut lines = vec![format!("允许在本机运行此服务？\n插件　{name}")];
@@ -402,6 +403,10 @@ fn frontend_scope(frontend: &Value) -> String {
 
 fn describe_enable(params: &Value, approved: &Value) -> String {
     let mut text = enable_message(params, &approved["runtime"]);
+    if let Some(context) = approved["execution"].as_str() {
+        text.push('\n');
+        text.push_str(context);
+    }
     let frontend = &approved["frontend"];
     let Some(permissions) = frontend["permissions"].as_array() else {
         return text;

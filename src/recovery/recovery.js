@@ -158,7 +158,8 @@ on('install',async()=>{
  const info=await request('updates.preview',{ticket})
  const name=info.kind==='frontend'?'工作台插件 '+(info.name||''):info.name
  const trust=info.pinned?'文件与本版默认工作台一致。':info.signed?'发布签名已验证。':'未签名，请确认来源可信。'
- if(!confirm('安装 '+name+' '+info.version+'？\n'+trust))return request('updates.cancel',{ticket})
+ const scope=info.kind==='frontend'?'':['本地文件 '+file.name,'SHA-256 · '+info.sha256,...info.disclosures,'仅安装文件，保持停用。'].join('\n')
+ if(!confirm('安装 '+name+' '+info.version+'？\n'+trust+'\n'+scope))return request('updates.cancel',{ticket})
  await request('updates.install',{ticket})
  await refresh()
  out.textContent+=info.kind==='frontend'?'\n工作台已安装，可立即切换或重新启动。':'\n插件安装完成。'

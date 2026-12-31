@@ -17,7 +17,7 @@ function platformLines(p){
     '　当前 '+current.os+' · '+current.arch))
   if(target?.desktop?.length)lines.push(h('small','','必需桌面能力 '+target.desktop.join('、')))
   if(current.missingOptional?.length)lines.push(h('small','update-warning',
-    '部分功能不可用，缺少 '+current.missingOptional.join('、')))
+    '缺少可选桌面能力 '+current.missingOptional.join('、')+'。其余功能可用，请更换支持该能力的宿主后重新检测。'))
   return lines
 }
 function runtimeLine(p){
@@ -246,11 +246,40 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       ...(item?[h('code','update-hash','SHA-256 · '+item.sha256),paragraph(item.problem||'',true)]:[]),
       buttons(action('back','返回',back),available(item)?installButton(item,p):null))
   }
-  const installButton=(item,p)=>action('online',p?'更新':'安装',()=>reviewOnline([item]),true)
+  const installButton=(item,p)=>action('online',p?'更新':'安装',()=>run(()=>reviewOnline([item])),true)
+  function optionalServices(p){
+    const lines=[]
+    for(const [id,version] of Object.entries(p.uiUses||{})){
+      const providers=catalog.plugins.filter(other=>other.name!==p.name&&other.uiProvides?.[id]===version)
+      if(providers.some(other=>other.enabled))continue
+      const provider=providers.find(other=>other.compatible!==false)
+      const hint=provider?'请在已安装列表核对并启用 '+provider.name:'请从可信来源安装对应插件。'
+      const line=h('small','update-warning','未找到已启用的可选界面服务 '+id+' v'+version+'。独立功能仍可使用。'+hint)
+      if(p.stamp){
+        if(provider)line.append(action('locate-provider','查看 '+provider.name,()=>{
+          section='installed'
+          query=''
+          render()
+          locate(provider.name)
+        }))
+        else line.append(action('choose-provider','从本地安装',()=>role('updates-choose').click()))
+      }
+      lines.push(line)
+    }
+    return lines
+  }
+  function disclosures(info){
+    const scope=h('section','update-impact',h('strong','','运行方式、贡献与权限'))
+    scope.dataset.role='updates-disclosures'
+    for(const text of info.disclosures||['此宿主不提供完整安装预览，请更新宿主后核对权限。'])
+      scope.append(h('div','',text))
+    scope.append(...optionalServices(info))
+    return scope
+  }
   function trustOption(lines){
     const box=field('input','trust','安装后信任并启用')
     box.type='checkbox'
-    lines.push(h('label','update-trust',box,'安装后信任并启用本次核对的插件。插件可随工作台启动，以当前用户权限运行本地程序。界面插件可使用清单声明的服务、任务和工具权限。'))
+    lines.push(h('label','update-trust',box,'安装后申请启用，须在宿主窗口另行确认。未勾选或取消启用时只安装文件，保持停用。'))
     return box
   }
   async function enableInstalled(data){
@@ -266,19 +295,33 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
   async function reviewOnline(items){
     const entries=await Promise.all(items.map(async item=>({item,p:catalog.plugins.find(p=>p.name===item.name),impact:await review(item.name)})))
     const lines=[paragraph('通过目录签名和包校验后再安装。更新时会停用相关插件并保留上一版。默认仅安装文件。')]
-    for(const {p,item,impact} of entries){
-      lines.push(h('strong','',item.displayName+' · '+origin[item.origin]+' · '+(p?p.version+' → ':'')+item.version),
-        paragraph(item.notes+' · '+bytes(item.size)))
-      if(item.origin==='community')lines.push(paragraph('社区 ZIP 未获官方插件签名，启用前请核对内容。',true))
+    // The host retains one verified upload. Reuse the last one and check
+    // earlier packages against the reviewed bytes before stopping anything.
+    for(const entry of entries.toReversed()){
+      if(ticket)cancel()
+      const {id,info}=await transfer(entry.item)
+      ticket=id
+      entry.info=info
+    }
+    for(const {p,item,impact,info} of entries){
+      lines.push(h('strong','',item.displayName+' · '+item.name+' · '+(p?p.version+' → ':'')+item.version),
+        paragraph(sourceName()+' · '+origin[item.origin]+' · '+bytes(item.size)+' · '+item.notes),
+        paragraph(info.signed?'发布签名已验证。':'社区 ZIP 已核对目录摘要，未获官方插件签名。',!info.signed),
+        h('code','update-hash','SHA-256 · '+info.sha256),disclosures(info),...platformLines(info))
       if(p)lines.push(impactView(impact))
     }
     const trust=trustOption(lines)
     confirm(entries.some(e=>e.p)?'确认更新':'确认安装',lines,async()=>{
       const done=[],failed=[],pending=[]
-      for(const {item,p,impact} of entries){
+      for(const {item,p,impact,info:reviewed} of entries){
         try{
-          const {id,info}=await transfer(item)
-          ticket=id
+          let info=reviewed
+          if(!ticket){
+            const download=await transfer(item)
+            ticket=download.id
+            info=download.info
+            if(info.sha256!==reviewed.sha256)throw new Error('下载内容已变化，请重新核对。')
+          }
           if((info.installedStamp||null)!==(p?.stamp||null))throw new Error('安装状态已改变，请刷新')
           if(p){
             const current=await review(p.name)
@@ -634,7 +677,7 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       const row=h('div','update-row',h('div','',h('bdi','',p.displayName||p.name),
         h('small','',[p.name,p.version,origin[p.origin],p.compatible===false?'不兼容':p.enabled?'已启用':p.pendingReview?'待确认':'已停用'].filter(Boolean).join(' · ')),
         p.compatibilityError?h('small','update-warning',p.compatibilityError):null,
-        ...platformLines(p),runtimeLine(p),...serviceLines(p),
+        ...platformLines(p),runtimeLine(p),...serviceLines(p),...optionalServices(p),
         ...(p.warnings||[]).map(text=>h('small','update-warning',text))))
       const group=services.filter(s=>s.plugin===p.name&&s.stamp===p.stamp)
       const waiting=group.some(s=>s.drain)
@@ -660,13 +703,16 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
         const missing=p.serviceRequirements.filter(need=>need.required&&!need.choices.some(c=>
           c.plugin===need.selected?.plugin&&c.stamp===need.selected.stamp))
         if(missing.length)row.firstChild.append(h('small','update-warning','请核对必需的服务提供方 · '+missing.map(n=>n.service).join('、')))
+        const optional=p.serviceRequirements.filter(need=>!need.required&&!need.choices.some(c=>
+          c.plugin===need.selected?.plugin&&c.stamp===need.selected.stamp))
+        if(optional.length)row.firstChild.append(h('small','update-warning','可选服务未绑定，请在「服务提供方」核对 '+optional.map(n=>n.service).join('、')))
         row.append(action('providers','服务提供方',()=>showProviders(p)))
       }
       row.append(action('details','详情',()=>details(p,item)))
       if(!waiting&&available(item))row.append(installButton(item,p))
       else if(item?.available&&item.problem)row.firstChild.append(h('small','update-warning',item.problem))
       if(!p.bundled&&!p.enabled)row.append(action('remove','卸载',()=>removePlugin(p)))
-      if(!waiting&&(p.runtime||p.enabled&&(p.services?.length||p.warnings?.length))){
+      if(!waiting&&(p.platform?.missingOptional?.length||p.runtime||p.enabled&&(p.services?.length||p.warnings?.length))){
         const retry=action('recheck','重新检测',()=>run(async()=>{
           message('正在重新检测运行环境并刷新已启用的服务…')
           publishCatalog(await request('plugins.refresh'))
@@ -702,7 +748,7 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       list.append(row)
     }
     list.append(empty)
-    const all=section==='available'&&updates.length?action('all','全部更新',()=>reviewOnline(updates),true):null
+    const all=section==='available'&&updates.length?action('all','全部更新',()=>run(()=>reviewOnline(updates)),true):null
     const choices=section==='installed'?executionChoices(catalog):[]
     const pending=choices.length?action('review-pending','核对待确认项（'+choices.length+'）',()=>run(async()=>{
       try{
@@ -803,7 +849,7 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       ...(enable&&p.runtime?[runtimeLine(p)]:[]),
       ...(choices?[choices.view]:[]),
       paragraph(rollback?'将插件文件切换到 '+p.previousVersion+'，保留当前数据。回退后需重新启用。':
-        enable?'启用后将信任整个目录。插件可随工作台启动，以当前用户权限运行本地程序。界面插件可使用清单声明的服务、任务和工具权限。请先核对来源和目录内容。':
+        enable?'请在宿主确认窗口核对本次安装的来源与权限。取消后保持停用。':
           '停用会中断该插件的服务。依赖它的任务和触发器可能停止，请确认相关任务已结束。',true)],async()=>{
       if(rollback)return apply('rollbackPlugin',{name:p.name,stamp:p.stamp})
       const selected=choices?.selection()
@@ -818,10 +864,14 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
   async function apply(method,params,trust=false){
     const data=await request('updates.'+method,params)
     if(data.catalog)publishCatalog(data.catalog)
-    const pending=trust&&!data.warning&&!await enableInstalled(data)
     delete feed[scope()]
     ticket=null
-    await load()
+    let pending=false
+    try{
+      pending=trust&&!data.warning&&!await enableInstalled(data)
+    }finally{
+      await load()
+    }
     if(data.warning)return message(data.warning,true)
     if(pending)return confirmPlugin(catalog.plugins.find(p=>p.name===data.result.name),'enable')
     if(kind==='plugin')locate(data.result.name)
@@ -851,6 +901,7 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       paragraph(plugin?'默认仅安装文件。'+(from?'将备份当前插件，插件目录内自行添加的文件不会合并到新版。':''):
         '适用工作台 '+info.host+'。下次启动生效，未能启动时将恢复可用界面。'),
       h('code','update-hash','SHA-256 · '+info.sha256)]
+    if(plugin)lines.push(h('div','','来源 · 本地文件 ',h('bdi','',selected.name)),disclosures(info))
     lines.push(...platformLines(info))
     const runtime=runtimeLine(info)
     if(runtime)lines.push(runtime)

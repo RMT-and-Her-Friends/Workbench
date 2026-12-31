@@ -19,6 +19,19 @@ pub(super) fn activation(module: &Value) -> Value {
         "commands":ids("commands", Some("id")), "calls":ids("calls", None)})
 }
 
+// Bound service contracts are resolved separately in the provider picker.
+pub(super) fn ui_uses(manifest: &Value) -> Map<String, Value> {
+    manifest["uses"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(id, version)| {
+            manifest["serviceContracts"].get(id.as_str()).is_none() && version.is_u64()
+        })
+        .map(|(id, version)| (id.clone(), version.clone()))
+        .collect()
+}
+
 fn validate_required_operations(manifest: &Value) -> Result<(), String> {
     let Some(required) = manifest.get("requiredOperations") else {
         return Ok(());

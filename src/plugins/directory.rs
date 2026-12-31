@@ -267,7 +267,7 @@ impl Catalog {
             let manifest=&module["manifest"];
             json!({"permissions":manifest["permissions"],"taskService":manifest["taskService"],"taskSource":manifest["taskSource"],"servicePermissions":manifest["servicePermissions"]})
         });
-        Ok(json!({"runtime":runtime,"frontend":ui}))
+        Ok(json!({"runtime":runtime,"frontend":ui,"execution":plugin.execution_context}))
     }
 
     pub fn frontend(&self, name: &str, stamp: &str) -> Result<Value, String> {

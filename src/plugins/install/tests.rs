@@ -673,6 +673,19 @@ fn standalone_task_meter_zip() {
     assert_eq!(preview["name"], "task-meter");
     assert_eq!(preview["version"], "1.0.1");
     assert_eq!(preview["displayName"], "我的任务计数");
+    let disclosure = preview["disclosures"].to_string();
+    for item in [
+        "titlebar",
+        "tasks.summary",
+        "跨来源",
+        "名称",
+        "进度",
+        "未申请 tasks.control",
+        "可选服务",
+        "tasks.navigation",
+    ] {
+        assert!(disclosure.contains(item), "{disclosure}");
+    }
     install(&f.home, &f.bundled, &bytes, false, &preview).unwrap();
     let plugin = f.plugin();
     assert!(!plugin.enabled);
@@ -683,6 +696,46 @@ fn standalone_task_meter_zip() {
         "{} tasks.summary {}",
         preview["displayName"], preview["sha256"]
     );
+}
+
+#[test]
+fn preview_separates_ui_background_service_and_runtime_tool_discovery() {
+    let f = Fixture::new();
+    let mut doc = service_doc("mixed", "forecast", "1.0.0", "weather");
+    let ext = &mut doc["extensions"]["local.rmt.workbench"];
+    ext["frontend"] = json!({"api":1,"views":["titlebar"],"permissions":["tasks.summary","tasks.control"],"uses":{"navigation":1}});
+    let entry = ext["runtimeService"]["executable"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bytes = zip(
+        doc,
+        &[
+            (&entry, "fixture"),
+            ("main.js", "fixture"),
+            ("mcp.json", "{}"),
+        ],
+    );
+    let preview = f.inspect(&bytes, false).unwrap();
+    let text = preview["disclosures"].to_string();
+    for item in [
+        "界面权限",
+        "tasks.control",
+        "本机服务 forecast",
+        "后台启动",
+        "data.private",
+        "当前账户",
+        "MCP",
+        "待运行时核对",
+    ] {
+        assert!(text.contains(item), "{text}");
+    }
+    assert!(!text.contains("未申请 tasks.control"));
+    assert_eq!(preview["uiUses"]["navigation"], 1);
+    assert!(!f.home.join("plugins/mixed").exists());
+    let mut changed = preview;
+    changed["disclosures"] = json!([]);
+    assert!(install(&f.home, &f.bundled, &bytes, false, &changed).is_err());
 }
 
 #[test]

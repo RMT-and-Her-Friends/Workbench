@@ -386,6 +386,12 @@ function reviewDecision(run,{kind,text}){
     return !denied&&text.includes('发起插件　client-a（')&&text.includes('服务　relay · relay.save（')&&
       text.includes('工具　writer · store/append（')&&text.includes('完整参数　{"text":"client-a"}\n仅交付　artifact\n')
   }
+  if(reviewPipe&&process.env.RMT_TEST_SUITE==='install-preview'&&kind==='enable'){
+    run.reviews.push({kind,text})
+    const deny=run.denyReview===kind
+    delete run.denyReview
+    return !deny&&/\n插件　task-meter\n内容指纹　[a-f0-9]{64}\n/.test(text)&&text.includes('所有来源的任务摘要')
+  }
   const allow=kind==='recovery'?/服务　(?:guard|stall)\n/.test(text):kind!=='enable'||/插件　(?:rmt-[\w-]+|example-service|example-client|example-automation|example-guard|example-observer|example-scheduler|slow-list|example-model|example-notes|example-editor|plain-editor|alternative-workspace|build-test|task-demo|file-events|text-utils|plugin-studio|probe)\n/.test(text)
   const deny=run.denyReview===kind
   if(deny)delete run.denyReview
