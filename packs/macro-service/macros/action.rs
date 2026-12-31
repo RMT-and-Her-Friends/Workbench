@@ -37,6 +37,7 @@ struct Input {
 
 #[derive(Deserialize)]
 struct Preset {
+    id: Option<String>,
     name: String,
     args: Map<String, Value>,
 }
@@ -89,7 +90,7 @@ impl Definition {
         let Some(raw) = item.get("action") else {
             return Ok(None);
         };
-        let mut def: Self = serde_json::from_value(raw.clone())
+        let def: Self = serde_json::from_value(raw.clone())
             .map_err(|_| "动作定义无效，请检查参数类型和预设。")?;
         if !def.output.is_empty()
             && def
@@ -120,10 +121,8 @@ impl Definition {
                 input.check(value).map_err(|e| format!("默认值错误。{e}"))?;
             }
         }
-        // Presets may be partial. They are never consulted to resolve a
-        // live call, which owns an independent snapshot of its arguments.
         let mut presets = HashSet::new();
-        for preset in std::mem::take(&mut def.presets) {
+        for preset in &def.presets {
             if preset.name.trim().is_empty() || !presets.insert(preset.name.clone()) {
                 return Err("动作预设名称为空或重复。".into());
             }
@@ -136,6 +135,30 @@ impl Definition {
             }
         }
         Ok(Some(def))
+    }
+
+    // 只填补未覆盖的声明输入。预设中的 JSON 是字面量，不能交给调用方解析变量。
+    pub(crate) fn overlay(
+        definition: Option<&Self>,
+        link: Option<&str>,
+        mut args: Map<String, Value>,
+    ) -> Result<Map<String, Value>, String> {
+        let Some(id) = link else { return Ok(args) };
+        let missing = "关联预设已失效，请重新选择或解除关联。";
+        let def = definition.ok_or(missing)?;
+        let mut matches = def.presets.iter().filter(|p| p.id.as_deref() == Some(id));
+        let preset = matches.next().ok_or(missing)?;
+        if id.trim().is_empty() || matches.next().is_some() {
+            return Err(missing.into());
+        }
+        for input in &def.inputs {
+            if input.supplied(&args).is_none()
+                && let Some(value) = input.supplied(&preset.args)
+            {
+                args.insert(input.name.clone(), value.clone());
+            }
+        }
+        Ok(args)
     }
 
     // At preflight a variable can stand for a typed literal. Check it again

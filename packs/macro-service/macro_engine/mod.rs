@@ -1230,6 +1230,7 @@ impl Run<'_> {
                 let result = args.map_err(Fault::from).and_then(|args| {
                     tasks.spawn(
                         &call.macro_id,
+                        call.linked_preset_id.as_deref(),
                         args,
                         &call.save_as,
                         call.detached,

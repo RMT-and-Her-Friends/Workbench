@@ -27,8 +27,21 @@ function valueIssue(input,value,bindings=false) {
 
 // Presets can be partial. Leave absent values absent so that callers inherit
 // future changes to defaults. Extra arguments belong to the caller.
-export function actionIssue(action,args={},allowBindings=false) {
-  return definitionIssue(action)||(action?argsIssue(action,args,allowBindings,false):'')
+export function actionIssue(action,args={},allowBindings=false,link) {
+  const issue=definitionIssue(action)
+  if(issue)return issue
+  if(link!==undefined){
+    const preset=action?.presets?.find(p=>p.id===link)
+    if(!preset||!link)return '关联预设已失效，请重新选择或解除关联'
+    if(!record(args))return '动作参数需要是 JSON 对象'
+    args={...args}
+    for(const {name,type} of action.inputs){
+      const value=own(args,name)
+      if((value===undefined||value===null&&type!=='json')&&Object.hasOwn(preset.args,name))
+        args={...args,[name]:preset.args[name]}
+    }
+  }
+  return action?argsIssue(action,args,allowBindings,false):''
 }
 function argsIssue(action,args,allowBindings,partial) {
   if(!record(args))return '动作参数需要是 JSON 对象'
@@ -149,7 +162,7 @@ function put(node,key,value,error,raw) {
   }
 }
 
-function field({input,node,edit,pickers,list,defaults=false,presetKeys}) {
+function field({input,node,edit,pickers,list,defaults=false,presetKeys,preset}) {
   const {type,name}=input
   const key=defaults?'default':presetKeys?.get(input)??name
   const title=defaults?'默认值':name
@@ -185,7 +198,7 @@ function field({input,node,edit,pickers,list,defaults=false,presetKeys}) {
     el.ariaRequired=String(!defaults&&!!input.required)
     control.replaceChildren(el)
     const inherited=!defaults&&Object.hasOwn(input,'default')
-    const hint=inherited?'默认 · '+show(type,input.default):choices?(defaults?'不设置':input.required?'请选择':'选填'):hints[type]
+    const hint=own(preset?.args,name)!==undefined?'关联 · '+show(type,preset.args[name]):inherited?'默认 · '+show(type,input.default):choices?(defaults?'不设置':input.required?'请选择':'选填'):hints[type]
     if(bound) {
       el.setAttribute('list',list.id)
       el.placeholder='变量路径，如 参数.次数'
@@ -253,17 +266,37 @@ function field({input,node,edit,pickers,list,defaults=false,presetKeys}) {
   return line
 }
 
-export function actionFields({action,node,edit,pickers,list,presetKeys}) {
+export function actionFields({action,node,edit,pickers,list,presetKeys,linkable=false}) {
   const root=h('div','ma-fields')
   const names=new Set(action.inputs.map(i=>presetKeys?.get(i)??i.name))
   const changed=()=>{ select.selectedIndex=0; edit() }
-  const select=role(h('select'),'preset','应用预设')
+  const select=role(h('select'),'preset','复制参数')
+  const link=role(h('select'),'preset-link','关联预设')
+  link.oninput=()=>{
+    if(link.value)node.linkedPresetId=link.value
+    else delete node.linkedPresetId
+    render()
+    changed()
+  }
   function render() {
     root.replaceChildren()
     if(!presetKeys&&action.presets?.length) {
       root.append(h('div','ma-field',h('span','ma-label','参数预设'),h('div','mf-control',select)))
     }
-    for(const input of action.inputs)root.append(field({input,node,edit:changed,pickers,list,presetKeys}))
+    const preset=node.linkedPresetId===undefined?undefined:action.presets?.find(p=>p.id===node.linkedPresetId)
+    if(linkable&&(action.presets?.length||node.linkedPresetId!==undefined)){
+      link.replaceChildren(new Option('不关联',''))
+      for(const p of action.presets??[])if(p.id)link.add(new Option(p.name,p.id))
+      if(node.linkedPresetId!==undefined&&!preset){
+        const missing=new Option('预设失效，请重新选择',node.linkedPresetId)
+        missing.disabled=true
+        link.add(missing)
+      }
+      link.value=node.linkedPresetId??''
+      root.append(h('div','ma-field',h('span','ma-label','关联预设'),h('div','mf-control',link)),
+        h('small','','关联只填补空缺，清空覆盖值后跟随预设。复制参数会解除关联。'))
+    }
+    for(const input of action.inputs)root.append(field({input,node,edit:changed,pickers,list,presetKeys,preset}))
     const keys=new Set([...Object.keys(node.args??{}),...Object.keys(node.drafts?.action??{})])
     for(const key of keys) {
       if(names.has(key))continue
@@ -279,12 +312,13 @@ export function actionFields({action,node,edit,pickers,list,presetKeys}) {
       root.append(row)
     }
   }
-  select.add(new Option('应用预设…',''))
+  select.add(new Option('复制参数…',''))
   select.options[0].disabled=true
   select.add(new Option('恢复默认值',''))
   for(const p of action.presets??[])select.add(new Option(p.name,p.name))
   select.oninput=()=>{
-    const snapshot=structuredClone(action.presets[select.selectedIndex-2]?.args??{})
+    delete node.linkedPresetId
+    const snapshot=structuredClone(action.presets?.[select.selectedIndex-2]?.args??{})
     for(const name of names)put(node,name,undefined)
     node.args={...node.args,...snapshot}
     render()
@@ -481,7 +515,7 @@ export function editAction({item,pickers,save,uuid=()=>crypto.randomUUID()}) {
       renderPresets()
       presets.lastChild.querySelector('input').focus()
     }),
-    h('small','','可只填部分参数。应用后，修改预设不会影响已有的调用或触发器。'),presets)
+    h('small','','可只填部分参数。修改会影响关联此预设的新运行，已复制的值不变。'),presets)
   action.inputs.forEach(appendInput)
   renderPresets()
   dialog.showModal()

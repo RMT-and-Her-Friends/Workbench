@@ -483,6 +483,7 @@ impl Context {
     pub(crate) fn spawn(
         &self,
         macro_id: &str,
+        link: Option<&str>,
         args: Map<String, Value>,
         save_as: &str,
         detached: bool,
@@ -491,6 +492,16 @@ impl Context {
         let name = self.name(macro_id)?.to_owned();
         let slot = self.pool.instances.acquire(macro_id)?;
         let id = rmt_runtime::token().map_err(|_| "无法创建任务 ID。")?;
+        let args = if link.is_some() {
+            use super::action::Definition;
+            let item = self.program.library["items"]
+                .as_array()
+                .and_then(|items| items.iter().find(|i| i["id"] == macro_id))
+                .ok_or("找不到被调用的宏。")?;
+            Definition::overlay(Definition::parse(item)?.as_ref(), link, args)?
+        } else {
+            args
+        };
         let mut engine = Engine::prepare_target(
             &self.program.library,
             macro_id,

@@ -162,7 +162,7 @@ function triggerState(item,el){
     delete el.dataset.triggerState
     return ''
   }
-  const errors=list.map(t=>monitoring.errors[t.id]||actionIssue(item.action,t.args)).filter(Boolean)
+  const errors=list.map(t=>monitoring.errors[t.id]||actionIssue(item.action,t.args,false,t.linkedPresetId)).filter(Boolean)
   if(legacyHost)errors.unshift(upgrade)
   const pending=list.some(t=>monitoring.pending.includes(t.id))
   const expired=t=>monitoring.expired?.includes(t.id)

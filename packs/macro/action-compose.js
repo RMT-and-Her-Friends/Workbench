@@ -243,7 +243,7 @@ function definition(source){
     requireValid(Array.isArray(source.presets))
     action.presets=source.presets.map(p=>{
       requireValid(text(p?.name)&&object(p.args))
-      return pick(p,'name args')
+      return pick(p,'id name args')
     })
   }
   const issue=definitionIssue(action)
@@ -302,7 +302,7 @@ function portableSteps(nodes,dependency,newId){
       case 'call':case 'inline':
         requireValid(object(n.args)&&[undefined,'sync','async'].includes(n.mode)&&
           (n.detached===undefined||typeof n.detached==='boolean'))
-        copy('mode detached args saveAs')
+        copy('mode detached args saveAs linkedPresetId')
         if(n.kind==='call'){
           requireValid(idValid(n.macroId))
           out.macroId=dependency(n.macroId)

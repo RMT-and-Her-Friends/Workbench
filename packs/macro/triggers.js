@@ -328,7 +328,7 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
 
   function row(t) {
     const [title,glyph] = types[t.kind === 'schedule' ? 'daily' : t.kind]
-    const error = h('p','mt-error',t.enabled && (errors?.[t.id] || actionIssue(item.action,t.args)) || '')
+    const error = h('p','mt-error',t.enabled && (errors?.[t.id] || actionIssue(item.action,t.args,false,t.linkedPresetId)) || '')
     error.role = 'alert'
     const changed = () => { error.textContent = '' }
     const enabled = input('enabled','checkbox',t.enabled,v => t.enabled = v)
@@ -372,9 +372,9 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
     if (t.kind === 'startup') card.append(h('small','','下次打开工作台时运行一次。保存、刷新界面和恢复触发时不会运行。'))
     if (clock) card.append(clock.body)
     if (sources[t.kind]) card.append(monitor(t,changed))
-    if (item.action?.inputs.length || Object.keys(t.args ?? {}).length) {
+    if (t.linkedPresetId!==undefined || item.action?.inputs.length || Object.keys(t.args ?? {}).length) {
       card.append(h('div','ma-trigger',h('strong','','运行参数'),
-        actionFields({action:item.action ?? {inputs:[]},node:t,edit:changed,pickers:pickerOptions})))
+        actionFields({action:item.action ?? {inputs:[]},node:t,edit:changed,pickers:pickerOptions,linkable:true})))
     }
     card.append(timeLimit(t),error)
     list.append(card)
@@ -388,7 +388,7 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
       return '每个宏只能启用一条启动时运行规则。'
     if (t.drafts?.action) return '请修正运行参数格式。'
     if (t.enabled) {
-      const issue = actionIssue(item.action,t.args)
+      const issue = actionIssue(item.action,t.args,false,t.linkedPresetId)
       if (issue) return issue
     }
     if (t.kind === 'hotkey') {

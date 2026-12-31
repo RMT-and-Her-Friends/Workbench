@@ -122,3 +122,15 @@ test('invalid expansion leaves the original call untouched',()=>{
     assert.deepEqual(list,[call])
   }
 })
+
+test('展开关联预设保留原值，同名重建不能代替失效预设',()=>{
+  const origin=structuredClone(price)
+  origin.action.presets=[{id:'old',name:'计算',args:{算式:'3+4'}}]
+  const linked={...call,linkedPresetId:'old'}
+  const [node]=expandCall(linked,origin,uuid)
+  origin.action.presets[0].id='next'
+  assert.throws(()=>expandCall(linked,origin,uuid),/关联预设/)
+  assert.equal(node.kind,'inline')
+  assert.equal(node.action.presets[0].args.算式,'3+4')
+  assert.equal(node.linkedPresetId,'old')
+})

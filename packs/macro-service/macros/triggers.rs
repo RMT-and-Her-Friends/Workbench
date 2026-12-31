@@ -687,17 +687,33 @@ impl Scheduler {
         let offer = self
             .accept(key(ticket)?, owner)
             .ok_or("触发已取消或过期。")?;
-        let trigger = library["items"]
+        let item = library["items"]
             .as_array()
             .and_then(|items| items.iter().find(|item| item["id"] == owner))
-            .and_then(|item| item["triggers"].as_array())
+            .ok_or("触发宏已变更，请重新触发。")?;
+        let trigger = item["triggers"]
+            .as_array()
             .and_then(|triggers| {
                 triggers
                     .iter()
                     .find(|t| t["id"] == offer.trigger_id && t["enabled"] == true)
             })
             .ok_or("触发器已变更，请重新触发。")?;
-        let prepared = build(trigger.get("args").cloned(), runtime_limit(trigger)?)?;
+        let mut args = trigger.get("args").cloned();
+        if let Some(link) = trigger.get("linkedPresetId") {
+            use super::action::Definition;
+            let overrides = match args {
+                Some(Value::Object(map)) => map,
+                None => Default::default(),
+                _ => return Err("触发参数必须为对象。".into()),
+            };
+            args = Some(Value::Object(Definition::overlay(
+                Definition::parse(item)?.as_ref(),
+                Some(key(link)?),
+                overrides,
+            )?));
+        }
+        let prepared = build(args, runtime_limit(trigger)?)?;
         // A large call tree may take long enough to lose the original
         // foreground window or see a hold released during preflight.
         if offer.at.elapsed() >= OFFER_TTL {
@@ -1624,6 +1640,24 @@ mod tests {
         s.dispatch(now + interval, None, &[], &[], &Runs::default(), |_, _| {
             panic!("replayed")
         });
+    }
+
+    #[test]
+    fn linked_preset_trigger_uses_saved_identity_and_overrides_only() {
+        let mut scheduler = Scheduler::default();
+        let mut lib = json!({"items":[{"id":"m","kind":"macro","action":{"enabled":false,
+          "inputs":[{"name":"x","type":"number"},{"name":"y","type":"boolean"}],
+          "presets":[{"id":"p","name":"常用","args":{"x":5,"y":true}}]},
+          "triggers":[{"id":"t","enabled":true,"linkedPresetId":"p","args":{"y":false}}]}]});
+        let mut launch = |library: &Value| {
+            scheduler
+                .offers
+                .insert("m".into(), vec![offer("ticket", Instant::now())]);
+            scheduler.arguments(&json!({"trigger":"ticket","args":{"x":99}}), "m", library)
+        };
+        assert_eq!(launch(&lib).unwrap(), Some(json!({"x":5,"y":false})));
+        lib["items"][0]["action"]["presets"][0]["id"] = json!("other");
+        assert!(launch(&lib).is_err());
     }
 
     #[test]
