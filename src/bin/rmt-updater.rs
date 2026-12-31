@@ -3,6 +3,8 @@
 // command uses the current job directory and never launches an executable.
 #[path = "updater/moves.rs"]
 mod moves;
+#[path = "updater/retire.rs"]
+mod retire;
 #[path = "updater/target.rs"]
 mod target;
 use aws_lc_rs::digest::{Context, SHA256};
@@ -290,6 +292,13 @@ fn trial(root: &Path, job: &Path, version: &str, token: &str) -> Result<Child> {
     Err("新版界面握手超时".into())
 }
 
+fn commit(job: &Job, plan: &Moves) -> Result<()> {
+    job.decide(&plan.version, Decision::Commit)?;
+    // 此后不再回退。下一版在本作业释放租约后才启动受管插件。
+    retire::complete(job, plan);
+    Ok(())
+}
+
 fn replace(job: &Job, channel: &str) -> Result<String> {
     let plan = prepare(job, channel)?;
     let apply = || -> Result<()> {
@@ -300,7 +309,7 @@ fn replace(job: &Job, channel: &str) -> Result<String> {
             if child.try_wait()?.is_some() {
                 return Err("新版在确认前退出".into());
             }
-            job.decide(&plan.version, Decision::Commit)?;
+            commit(job, &plan)?;
             Ok(())
         };
         if let Err(error) = decision() {
@@ -478,3 +487,7 @@ mod target_tests {
         assert!(inventory(None, &package(Some("alternative"), true), None).is_err());
     }
 }
+
+#[cfg(all(test, feature = "distribution-test"))]
+#[path = "updater/retire_tests.rs"]
+mod retire_tests;
