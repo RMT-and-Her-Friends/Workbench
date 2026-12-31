@@ -12,7 +12,7 @@ node rmt.mjs docs tasks.summary
 
 ## 真实试运行与重载
 
-Windows 完整版 1.2.0 内含独立工作台，需要 WebView2。仅使用可信来源的工具包。基础版 1.2.0 保留创建、检查和打包。
+Windows 完整版 1.3.0 内含独立工作台，需要 WebView2。仅使用可信来源的工具包。基础版 1.3.0 保留创建、检查和打包。
 
 ```powershell
 node rmt.mjs trial ../meter
@@ -67,3 +67,11 @@ plugin.d.ts 提供模板用到的清单和上下文类型。例如在 activate �
 ## 打包边界
 
 pack 仅交付普通界面插件。固定包含 plugin.json、main.js，另取 frontend.modules 明列的同级 JS、layout 对应的 layout.html 和可选 style.css、window 对应的 window.html。单文件上限 1 MiB，界面合计 4 MiB。再次打包同版本会覆盖同名 ZIP。请先核对 check 的 files，勿在交付脚本或清单中写凭据。测试资料、日志和开发历史放在交付清单之外。服务、工具和宏动作在此版本仅做声明检查。
+
+## 外部 Agent 与结构化输出
+
+随包提供 [开发 Skill](SKILL.md)，无需内置 Agent 或 MCP。使用 `node rmt.mjs --json <命令> ...`。init、check、pack、docs、capabilities 各输出一行 JSON。trial 每轮一行，保持 stdin 打开，空行重载，q 换行或 EOF 退出。退出码按末次结果，0 成功、2 blocked、3 unknown。失败看 phase，包括 check、authorize、pack、runner、load、activate、response 和 shutdown。
+
+`node rmt.mjs --json capabilities ../meter ../kit/examples/task-demo` 只读取指定项目的声明。available 表示在试运行允许范围内，仍须由宿主检查包并实际加载。unauthorized 表示超出范围。依赖按服务名和主版本匹配，没有候选为 missing，有允许的候选但未核实绑定为 unbound，不推定提供方。工具和宏动作仅列静态标识，运行时发现为 unknown。不会启动本机服务或枚举用户已安装的插件。
+
+check 的 checked 只证明结构通过。目录 revision 是本次检查读取的文件名与内容摘要清单的 SHA-256，未覆盖外部运行时或未读取的文件。检查失败时 partial 表示只记录已读部分，无法解析的标识和版本会省略。pack 返回 file 和 sha256。trial 的 inputs 按输入顺序记录修订，ZIP 修订为包字节 SHA-256。attemptId 标识重载请求，session 标识实际会话。分别核对 plugins[].loaded、activated 和 calls。tasks.subscribe 成功只表示现场存在订阅。诊断省略路径、标题、正文、参数与原始异常。界面内容、截图、外发分别禁用，试运行权限不授予这些操作。
