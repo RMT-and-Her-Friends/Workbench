@@ -3,7 +3,7 @@ import {conversationWrites} from './conversation-writes.js'
 
 // Selection is read again after each asynchronous decision. A receipt belongs
 // to the draft and destination admitted at dispatch, even if focus has moved.
-export function conversationSession({request,uuid,drafts,selection,tools,notify,detail,
+export function conversationSession({source,request,uuid,drafts,selection,tools,notify,detail,
   reviewAction,confirmHistory,trace,view={}}) {
   const {selectedTools,selectedPlugins,startTools,pendingRevocation,planTurn,consumeSkills} = tools
   const deleting = new Set(), editingPrompts = new WeakSet()
@@ -47,6 +47,10 @@ export function conversationSession({request,uuid,drafts,selection,tools,notify,
     const content = draft.trim()
     if (closing || deleting.has(owner) || jobs.has(owner) || (!retry && !recoveryOnly && !content)) return
     if (retry && (!owner || owner.messages.at(-1)?.steps?.length)) return
+    if(!retry&&item.submission){
+      const choice=await reviewAction('上次发送结果待核对','再次发送可能产生重复回答或工具操作。请先查看对话记录。',[['send-again','仍要重新发送','danger']])
+      if(choice!=='send-again'||selection().item!==item||item.version!==draftVersion)return
+    }
     if (!profile?.model) return view.configure?.()
     const unchanged = () => {
       const next = selection()
@@ -97,6 +101,14 @@ export function conversationSession({request,uuid,drafts,selection,tools,notify,
       const fresh = decision === 'fresh'
       const creating = !owner || fresh
       const chat = creating ? {id:fresh?turn.forkId:turn.chatId,created:turn.updated,messages:[]} : owner
+      if(source&&!retry){
+        const submission={provider:source,operationId:turn.id,chatId:chat.id}
+        await drafts.track(item,submission)
+        if(!current()){
+          drafts.untrack(item,submission)
+          return
+        }
+      }
       // The host persists this turn and acknowledges it before releasing model events.
       const dispatch = request('ai.generate',{...turn,ticket,decision,serviceWrites:true},plan.skills?{skills:plan.skills}:undefined)
       dispatched = true

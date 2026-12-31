@@ -46,7 +46,8 @@ export async function activate(ctx){
   let chats = [], active = null, settings, closing = false, follow = true
 
   const frames = new WeakMap()
-  const session = conversationSession({
+  const source=provider.providerName+'@'+provider.provider
+  const session = conversationSession({source,
     request,uuid,drafts,notify,detail,reviewAction,confirmHistory,trace:traceReceipt,
     selection:()=>({owner:active,item:composing,profile:settings,draft:composer.value,closing}),
     tools:{selectedTools,selectedPlugins,startTools,pendingRevocation,planTurn,consumeSkills},
@@ -513,6 +514,8 @@ export async function activate(ctx){
     try {
       const data = await request('ai.history')
       const streams=await request('ai.streams')
+      if(ctx.signal.aborted)return
+      await drafts.reconcile(source,params=>request('ai.writeStatus',params))
       if(ctx.signal.aborted)return
       settings = data.settings
       chats = data.chats

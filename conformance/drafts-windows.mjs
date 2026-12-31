@@ -98,11 +98,27 @@ try {
   assert.equal(await ui(el('tool-toggle')+'.ariaPressed'),'false')
   await select('草稿乙',second)
   console.log('PASS two unsent drafts survive a restart, remain profile-local and never restore tool grants')
+  // 仅丢掉本次清除已发草稿的本地操作，保留真实接纳记录以验证重启核对。
+  await ui(`(()=>{
+    const db=globalThis.workspaceStorage,remove=db.removeItem
+    db.removeItem=key=>{
+      const raw=db.getItem(key)
+      if(raw&&JSON.parse(raw).submission){
+        globalThis.pendingReceipt=JSON.parse(raw).submission
+        db.removeItem=remove
+        return
+      }
+      return remove(key)
+    }
+    return true
+  })()`)
   await click('send')
   await wait('document.querySelector(".answer")?.textContent.includes("收到草稿乙") && '+el('stop')+'.hidden')
   assert.equal(await count(),1)
   assert.equal(await value(),'')
   assert.equal(requests.length,1)
+  const pending=await ui('globalThis.pendingReceipt')
+  assert.match(pending.provider,/^rmt-ai-service@[a-f0-9]{64}$/)
   assert.equal(requests[0].messages.at(-1).content,second)
   assert.ok(!JSON.stringify(requests).includes('草稿甲'))
   await fill(followUp)
@@ -113,6 +129,8 @@ try {
   assert.ok(!saved.includes('草稿甲') && !saved.includes(followUp))
   await start()
   assert.equal(await count(),1)
+  assert.equal(requests.length,1)
+  console.log('服务接纳后丢失草稿清除操作，重启按原提交核对，只清除已发版本')
   await click('chat-item')
   await wait(el('composer')+'.value==='+JSON.stringify(followUp))
   await select('草稿甲',first)

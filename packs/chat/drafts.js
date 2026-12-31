@@ -22,9 +22,17 @@ export function draftBook({uuid=()=>globalThis.crypto.randomUUID(),report,storag
       const key = name.slice(prefix.length)
       if (!validKey(key)) continue
       try {
-        const {text,updated,version} = JSON.parse(db.getItem(name))
+        const {text,updated,version,submission} = JSON.parse(db.getItem(name))
         if (typeof text !== 'string' || !text || !Number.isSafeInteger(updated)) damaged = true
-        else records.set(key,{key,text,updated,version:Number.isSafeInteger(version)?version:0})
+        else {
+          const item={key,text,updated,version:Number.isSafeInteger(version)?version:0}
+          if(submission&&validId.test(submission.operationId)&&validId.test(submission.chatId)&&
+              typeof submission.provider==='string'){
+            const {operationId,chatId,provider}=submission
+            item.submission={operationId,chatId,provider}
+          }
+          records.set(key,item)
+        }
       } catch { damaged = true }
     }
     if (damaged) report('部分草稿无法读取，已保留原数据。')
@@ -65,12 +73,12 @@ export function draftBook({uuid=()=>globalThis.crypto.randomUUID(),report,storag
     warned = true
   }
   function write(key) {
-    if (pending.has(key)) return
+    if (pending.has(key)) { dirty.add(key); return }
     dirty.delete(key)
     const record = records.get(key)
     let result
     try {
-      result = record ? storage().setItem(prefix+key,JSON.stringify({text:record.text,updated:record.updated,version:record.version}))
+      result = record ? storage().setItem(prefix+key,JSON.stringify({text:record.text,updated:record.updated,version:record.version,submission:record.submission}))
         : storage().removeItem(prefix+key)
     } catch { failed(key); return }
     if (!result?.then) {
@@ -102,6 +110,7 @@ export function draftBook({uuid=()=>globalThis.crypto.randomUUID(),report,storag
       record.key=old.startsWith('chat.')?'chat.'+old.split('.')[1]+'.'+uuid():'new.'+uuid()
       superseded.set(record.key,old)
     }
+    delete record.submission
     record.version = (record.version??0)+1
     record.text = text
     record.updated = Date.now()
@@ -110,8 +119,38 @@ export function draftBook({uuid=()=>globalThis.crypto.randomUUID(),report,storag
     dirty.add(record.key)
     write(record.key)
   }
+  function untrack(item,submission) {
+    if(!submission||item.submission!==submission)return
+    delete item.submission
+    write(item.key)
+  }
+  async function track(item,submission) {
+    if(!item.text||records.get(item.key)!==item)throw Error('草稿已变化，请重新确认。')
+    item.submission=submission
+    write(item.key)
+    if(!await flush()){
+      untrack(item,submission)
+      throw Error('无法保存提交编号，未发送。')
+    }
+  }
+  async function reconcile(provider,lookup) {
+    let unresolved=0
+    for(const item of [...records.values()]){
+      const submission=item.submission
+      if(!submission)continue
+      if(submission.provider!==provider){unresolved++;continue}
+      let status
+      try{status=await lookup({operationId:submission.operationId})}catch{}
+      if(item.submission!==submission)continue
+      if(status?.state==='committed'&&status.method==='ai.generate'&&status.object===submission.chatId){
+        edit(item,'')
+      }else if(status?.state==='failed')untrack(item,submission)
+      else unresolved++
+    }
+    if(unresolved)report('仍有 '+unresolved+' 份草稿的发送结果待核对，已保留原文。')
+  }
   return {
-    open,edit,flush,saved,versions,
+    open,edit,flush,saved,versions,track,untrack,reconcile,
     snapshot:()=>[...records.values()],
     has:chat => versions(chat).length>0,
     list:query => [...records.values()].filter(item => item.key.startsWith('new.') &&

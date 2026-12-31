@@ -200,7 +200,7 @@ addEventListener('message',async function init(event){
       const skillOperations=Object.freeze(info.skillOperations??[])
       return Object.freeze({version:v,registration:info.registration,contractId:info.contractId,
         skillOperations,skills:(op,options)=>call('skills',id,v,op,options,{...info.provider,skillOperations}),
-        providerName:info.providerName,publisher:info.publisher,toolSources:Object.freeze({...info.toolSources}),operations,supports:op=>operations.includes(op),
+        providerName:info.providerName,provider:info.provider.stamp,publisher:info.publisher,toolSources:Object.freeze({...info.toolSources}),operations,supports:op=>operations.includes(op),
         call:(op,data,opts)=>services.call(id,v,op,data,opts,info.provider),
         on:(topic,fn)=>services.subscribe(id,v,topic,fn,info.provider)})
     },

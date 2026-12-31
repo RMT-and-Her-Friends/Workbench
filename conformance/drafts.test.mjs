@@ -172,3 +172,43 @@ test('接续旧版草稿时新版本写入失败仍可从原记录恢复',async(
   assert.equal(load().open(chat).text,'另存内容')
   assert.equal(data.has(old),false)
 })
+
+test('重启按原提交核对草稿，接纳只清除原版本，未知时保留',async()=>{
+  const {load}=profile()
+  const first=load(),a=first.open(),b=first.open(),c=first.open()
+  const provider='example@'+ 'a'.repeat(64),chatId=uuid()
+  const ids=[uuid(),uuid(),uuid()]
+  for(const [i,item] of [a,b,c].entries()){
+    first.edit(item,'问题'+i)
+    await first.track(item,{provider,operationId:ids[i],chatId})
+  }
+  first.edit(c,'发送中继续编辑')
+  const reload=load(),checked=[]
+  await reload.reconcile(provider,async({operationId})=>{
+    checked.push(operationId)
+    return operationId===ids[0]?{state:'committed',method:'ai.generate',object:chatId}:{state:'unknown'}
+  })
+  assert.deepEqual(checked.sort(),ids.slice(0,2).sort())
+  assert.deepEqual(load().list().map(v=>v.text).sort(),['发送中继续编辑','问题1'].sort())
+  assert.equal(load().list('问题1')[0].submission.operationId,ids[1])
+})
+
+test('提交编号等待正在写入的正文并单独持久化',async()=>{
+  const {load,storage}=profile()
+  const write=storage.setItem
+  let release
+  storage.setItem=(key,value)=>new Promise(resolve=>{
+    release=()=>{write(key,value);resolve()}
+  })
+  const book=load(),item=book.open()
+  book.edit(item,'立即发送')
+  const submission={provider:'local',operationId:uuid(),chatId:uuid()}
+  const tracked=book.track(item,submission)
+  const first=release
+  first()
+  await Promise.resolve()
+  assert.notEqual(release,first)
+  release()
+  await tracked
+  assert.deepEqual(load().list()[0].submission,submission)
+})
