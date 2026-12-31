@@ -9,7 +9,7 @@ import {architectureTarget,root} from './test-scope.mjs'
 if(process.platform!=='win32')throw Error('工作台窗口验收需要 Windows 和 WebView2')
 const {values:flags}=parseArgs({options:{
   isolated:{type:'boolean'},'desktop-check':{type:'boolean'},suite:{type:'string'},'checks-only':{type:'boolean'},
-  'close-without-tray':{type:'boolean'},'upgrade-from':{type:'string'},'upgrade-to':{type:'string'},'online-upgrade':{type:'boolean'},'minimal-upgrade':{type:'boolean'}
+  'close-without-tray':{type:'boolean'},'upgrade-from':{type:'string'},'upgrade-to':{type:'string'},'online-upgrade':{type:'boolean'},'minimal-upgrade':{type:'boolean'},'full-upgrade':{type:'boolean'}
 }})
 // Build scripts are executable files. A Windows checkout can have a low
 // integrity label that propagates to target/. Use a per-checkout temp cache
@@ -44,7 +44,8 @@ if(!flags.isolated){
   env.RMT_ARCHITECTURE_MODE=flags['desktop-check']?'check':flags['checks-only']?'checks':
     flags['close-without-tray']?'no-tray':'normal'
   if(flags['upgrade-from']||flags['upgrade-to']){
-    env.RMT_ARCHITECTURE_MODE=flags['minimal-upgrade']?'minimal-upgrade':flags['online-upgrade']?'online-upgrade':'upgrade'
+    if(flags['full-upgrade']&&flags['minimal-upgrade'])throw Error('请分别运行两种发行验收')
+    env.RMT_ARCHITECTURE_MODE=flags['full-upgrade']?'full-upgrade':flags['minimal-upgrade']?'minimal-upgrade':flags['online-upgrade']?'online-upgrade':'upgrade'
     env.RMT_TEST_PREVIOUS=path.resolve(flags['upgrade-from'])
     env.RMT_TEST_CANDIDATE=path.resolve(flags['upgrade-to'])
   }
@@ -55,9 +56,9 @@ if(!flags.isolated){
 }
 run(desktop,'--check')
 if(env.RMT_ARCHITECTURE_MODE==='check')process.exit(0)
-if(['upgrade','online-upgrade','minimal-upgrade'].includes(env.RMT_ARCHITECTURE_MODE)){
+if(['upgrade','online-upgrade','minimal-upgrade','full-upgrade'].includes(env.RMT_ARCHITECTURE_MODE)){
   Object.assign(env,{RMT_TEST_DISTRIBUTION:'1',RMT_REVIEW_FIXTURES:'1'})
-  const suite=env.RMT_ARCHITECTURE_MODE==='minimal-upgrade'?'minimal-upgrade':env.RMT_ARCHITECTURE_MODE==='upgrade'?'upgrade-recovery':'platform-upgrade'
+  const suite=['minimal-upgrade','full-upgrade'].includes(env.RMT_ARCHITECTURE_MODE)?'distribution-upgrade':env.RMT_ARCHITECTURE_MODE==='upgrade'?'upgrade-recovery':'platform-upgrade'
   env.RMT_TEST_SUITE=suite
   run(node,'conformance/'+suite+'-windows.mjs',env.RMT_TEST_PREVIOUS,env.RMT_TEST_CANDIDATE)
   process.exit(0)

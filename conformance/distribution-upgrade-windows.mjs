@@ -9,13 +9,16 @@ import {setTimeout as delay} from 'node:timers/promises'
 import {upgradeRange} from '../tools/release-variants.mjs'
 
 assert.match(process.env.RMT_ARCHITECTURE_DESKTOP||'',/^RmtArchitecture-/)
+const full=process.env.RMT_ARCHITECTURE_MODE==='full-upgrade'
+const port=9564
 const read=file=>JSON.parse(readFileSync(file))
 const digest=file=>createHash('sha256').update(readFileSync(file)).digest('hex')
 function archive(dir){
   const meta=read(path.join(dir,'rmt-version.json'))
   assert.equal(meta.test,true)
   assert.equal(meta.arch,'x64')
-  assert.equal(meta.distribution.shell,null)
+  if(full)assert.ok(meta.distribution.shell)
+  else assert.equal(meta.distribution.shell,null)
   assert.match(meta.version,/^\d+\.\d+\.\d+$/)
   return {meta,zip:path.join(dir,'rmt-workbench-'+meta.version+'-windows-x64.zip')}
 }
@@ -33,6 +36,16 @@ for(const fault of ['ready',null]){
   const exe=path.join(root,'rmt-workbench.exe')
   assert.ok(readFileSync(exe).includes('RMT-ARCHITECTURE-REVIEW-V1'))
   writeFileSync(path.join(home,'plugins.enabled.json'),JSON.stringify({'rmt-chat':'off'}))
+  process.env.RMT_WORKBENCH_EXE=exe
+  const api=full?await import('./windows.mjs'):null
+  if(full){
+    assert.equal((await api.getTargets(port)).length,0)
+    const app=await api.launch({home,port,executable:exe,approveStartup:false})
+    try{
+      assert.equal(await app.main.eval("import('./protocol.js').then(m=>m.request('updates.settings')).then(s=>s.host)"),old.meta.version)
+    }finally{assert.equal((await app.close())?.code,0)}
+    assert.equal(read(path.join(home,'plugins.enabled.json'))['rmt-chat'],'off')
+  }
   const prefs=digest(path.join(home,'plugins.enabled.json'))
   writeFileSync(path.join(root,'rmt-test.pub'),Buffer.from(publicKey.export({format:'jwk'}).x,'base64url').toString('base64'))
   const token=randomUUID().replaceAll('-','')
@@ -43,6 +56,8 @@ for(const fault of ['ready',null]){
   copyFileSync(next.zip,path.join(job,'package.zip'))
   writeFileSync(path.join(job,'index.json'),JSON.stringify({payload,signature:sign(null,Buffer.from('RMTINDEX1\n'+payload),privateKey).toString('base64')}))
   const env={...process.env,RMT_WORKBENCH_HOME:home,RMT_TEST_TRIAL_EXIT:fault||''}
+  for(const name of Object.keys(env))if(/^(RMT_AI_|RMT_SERVICE_INPUT_|RMT_INPUT_|WEBVIEW2_USER_DATA_FOLDER$)/i.test(name))delete env[name]
+  if(full)env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port='+port+' --mute-audio'
   const result=spawnSync(path.join(job,'rmt-updater.exe'),['beta'],{cwd:job,env,timeout:100000,stdio:'ignore',windowsHide:true})
   try{
     assert.equal(result.status,0)
@@ -56,10 +71,21 @@ for(const fault of ['ready',null]){
     for(const file of expected.meta.distribution.files)assert.equal(digest(path.join(root,file.path)),file.sha256,file.path)
     assert.deepEqual(read(path.join(root,'rmt-version.json')),expected.meta)
     assert.equal(digest(path.join(home,'plugins.enabled.json')),prefs)
-    if(!fault)assert.equal(existsSync(path.join(home,'webview')),false)
+    if(full){
+      const target=await api.waitTarget(port,t=>t.type==='page'&&t.url.includes('rmt.localhost')&&!t.url.includes('?trial'),40000)
+      const main=await api.Cdp.open(target.webSocketDebuggerUrl)
+      try{
+        await main.wait("document.documentElement.dataset.ready==='true'",{timeout:30000})
+        assert.equal(await main.eval("import('./protocol.js').then(m=>m.request('updates.settings')).then(s=>s.host)"),expected.meta.version)
+        assert.equal(read(path.join(home,'plugins.enabled.json'))['rmt-chat'],'off')
+        assert.equal(digest(path.join(home,'plugins.enabled.json')),prefs)
+        await main.eval('window.rmtRequestClose();true').catch(()=>{})
+        await api.until('等待本次验收外壳关闭',()=>main.closed)
+      }finally{main.close()}
+    }else if(!fault)assert.equal(existsSync(path.join(home,'webview')),false)
   }finally{
     // 回退时升级器按既有行为重新启动旧宿主，仅关闭该临时目录的实例。
     execFileSync('pwsh.exe',['-NoProfile','-Command',`Get-Process -Name rmt-workbench -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $env:RMT_TEST_EXE } | Stop-Process -ErrorAction Stop; exit 0`],{env:{...env,RMT_TEST_EXE:exe},windowsHide:true})
   }
 }
-console.log('最小发行试运行中断回退和提交通过')
+console.log((full?'完整':'最小')+'发行试运行中断回退和提交通过')
