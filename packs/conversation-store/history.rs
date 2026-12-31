@@ -86,7 +86,15 @@ impl Store {
             return Ok(None);
         };
         let revision = chat["revision"].as_str().ok_or(BAD_CHAT)?;
-        if before == stamp(path) {
+        if let Some(folder) = chat.get("folder") {
+            let mut row = project(&chat, revision);
+            row["folder"] = folder.clone();
+            return Ok(Some(row));
+        }
+        // 不允许旧列表在归档或回收提交之后用新文件时间戳重新发布旧索引。
+        if let Ok(_writer) = super::records::WRITER.try_lock()
+            && before == stamp(path)
+        {
             self.cache_summary(path, id, &chat, revision);
         }
         Ok(Some(project(&chat, revision)))
@@ -102,6 +110,15 @@ impl Store {
     // Search is deliberately separate from opening the history. Only IDs
     // leave this worker, and newer queries can cancel between records.
     pub fn search(&self, query: &str, cancelled: impl Fn() -> bool) -> Result<Value, String> {
+        self.search_in(query, "active", cancelled)
+    }
+
+    pub fn search_in(
+        &self,
+        query: &str,
+        folder: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Value, String> {
         let query = query.trim().to_lowercase();
         let mut matches = vec![];
         let mut skipped = 0;
@@ -135,6 +152,9 @@ impl Store {
                     continue;
                 }
             };
+            if chat["folder"].as_str().unwrap_or("active") != folder {
+                continue;
+            }
             if chat["messages"].as_array().is_some_and(|list| {
                 list.iter().any(|m| {
                     m["content"]

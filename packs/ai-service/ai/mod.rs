@@ -357,7 +357,7 @@ pub(crate) fn serve(
                 {
                     Err("请等待当前生成结束后再重命名。".into())
                 } else {
-                    store.conversations.rename(params)
+                    store.conversations.rename("ai.rename", params)
                 }
             }
             Operation::Read

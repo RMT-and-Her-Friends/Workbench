@@ -21,7 +21,7 @@ use std::{
 
 native::service_methods! {
  enum Operation("conversation"){
- History=>"history",Read=>"read",Search=>"search",Targets=>"targets",Send=>"send",Status=>"status",
+ History=>"history",Read=>"read",Search=>"search",Targets=>"targets",Send=>"send",Status=>"status",Organize=>"organize",Rename=>"rename",
  }
 }
 const INVALID: &str = "请核对会话、操作编号和问题。";
@@ -55,9 +55,17 @@ impl Call {
     fn handle(&self, req: &host::Request) -> Result<Value, String> {
         let store = Store::new(self.root.join("conversations"));
         let p = &req.params;
+        let folder = match p.get("folder") {
+            None => "active",
+            Some(v) => v
+                .as_str()
+                .filter(|f| matches!(*f, "active" | "archive" | "trash"))
+                .ok_or(INVALID)?,
+        };
         match Operation::parse(&req.method).ok_or(INVALID)? {
             Operation::History => {
-                let (chats, skipped) = store.list(true)?;
+                let (mut chats, skipped) = store.list(true)?;
+                chats.retain(|row| row["folder"].as_str().unwrap_or("active") == folder);
                 Ok(json!({"chats":chats,"skipped":skipped}))
             }
             Operation::Read => {
@@ -76,7 +84,7 @@ impl Call {
                 Ok(chat)
             }
             Operation::Search => {
-                let ids = store.search(p["query"].as_str().ok_or(INVALID)?, || {
+                let ids = store.search_in(p["query"].as_str().ok_or(INVALID)?, folder, || {
                     self.stop.load(Ordering::Acquire)
                 })?;
                 if ids.is_null() {
@@ -93,9 +101,31 @@ impl Call {
                 let _lock = PUBLISH.lock().map_err(|_| IO)?;
                 let r = store.write_status(p)?;
                 if r["state"] == "committed" {
-                    Ok(json!({"state":"committed","id":r["object"],"revision":r["revision"]}))
+                    Ok(
+                        json!({"state":"committed","method":r["method"],"id":r["object"],"revision":r["revision"]}),
+                    )
                 } else {
                     Ok(json!({"state":r["state"]}))
+                }
+            }
+            op @ (Operation::Organize | Operation::Rename) => {
+                let active = PUBLISH.lock().map_err(|_| IO)?;
+                if active.contains(p["id"].as_str().ok_or(INVALID)?) {
+                    return Err("请等待当前回答结束或明确停止后再整理。".into());
+                }
+                if matches!(op, Operation::Rename) {
+                    if !p["operationId"]
+                        .as_str()
+                        .is_some_and(native::domain::valid_id)
+                        || !p["title"].as_str().is_some_and(|title| {
+                            !title.trim().is_empty() && title.chars().count() <= 80
+                        })
+                    {
+                        return Err("请提供操作编号和 1 到 80 个字符的标题。".into());
+                    }
+                    store.rename(&req.method, p)
+                } else {
+                    store.organize(p)
                 }
             }
             Operation::Send => self.send(&store, p),

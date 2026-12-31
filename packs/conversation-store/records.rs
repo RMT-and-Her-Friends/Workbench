@@ -14,7 +14,7 @@ use std::{
 
 // Session owns the cross-process data lease. Serialize competing Store
 // instances in that session from revision comparison through publication.
-static WRITER: Mutex<()> = Mutex::new(());
+pub(super) static WRITER: Mutex<()> = Mutex::new(());
 pub const CONFLICT: &str = "会话已更改或删除，请重新打开会话后再试。";
 const SAVE_ERROR: &str = "无法保存会话，请检查磁盘空间和目录权限。";
 
@@ -34,6 +34,39 @@ struct Metadata {
     // Distinguish identical writes and deletion followed by re-creation.
     nonce: String,
     recipient: Option<String>,
+    #[serde(default, skip_serializing_if = "Shelf::is_active")]
+    shelf: Shelf,
+}
+
+#[derive(Default, Copy, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Shelf {
+    #[default]
+    Active,
+    Archive,
+    Trash,
+    TrashedArchive,
+}
+impl Shelf {
+    fn is_active(&self) -> bool {
+        matches!(self, Self::Active)
+    }
+    fn folder(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Archive => "archive",
+            Self::Trash | Self::TrashedArchive => "trash",
+        }
+    }
+    fn apply(self, action: &str) -> Result<Self, String> {
+        match (self, action) {
+            (Self::Active, "archive") | (Self::TrashedArchive, "restore") => Ok(Self::Archive),
+            (Self::Archive, "unarchive") | (Self::Trash, "restore") => Ok(Self::Active),
+            (Self::Active, "trash") => Ok(Self::Trash),
+            (Self::Archive, "trash") => Ok(Self::TrashedArchive),
+            _ => Err("当前会话所在位置不支持这项操作。".into()),
+        }
+    }
 }
 
 fn revision(bytes: &[u8]) -> String {
@@ -45,6 +78,7 @@ pub(super) fn valid_digest(value: &str) -> bool {
 }
 
 struct OnDisk {
+    shelf: Shelf,
     snapshot: Snapshot,
     legacy: Option<Vec<u8>>,
 }
@@ -57,6 +91,7 @@ fn read_record(path: &Path, id: &str) -> Result<Option<OnDisk>, String> {
     let mut chat: Value = serde_json::from_slice(&bytes).map_err(|_| BAD_CHAT)?;
     let fields = chat.as_object_mut().ok_or(BAD_CHAT)?;
     let legacy = !fields.contains_key("_host");
+    let mut shelf = Shelf::Active;
     let recipient = match fields.remove("_host") {
         None => None, // Legacy files provide no evidence of the recipient.
         Some(value) => {
@@ -73,6 +108,7 @@ fn read_record(path: &Path, id: &str) -> Result<Option<OnDisk>, String> {
             {
                 return Err(BAD_CHAT.into());
             }
+            shelf = meta.shelf;
             meta.recipient
         }
     };
@@ -80,6 +116,7 @@ fn read_record(path: &Path, id: &str) -> Result<Option<OnDisk>, String> {
         return Err(BAD_CHAT.into());
     }
     Ok(Some(OnDisk {
+        shelf,
         snapshot: (chat, revision(&bytes), recipient),
         legacy: legacy.then_some(bytes),
     }))
@@ -90,7 +127,11 @@ fn read_snapshot(path: &Path, id: &str) -> Result<Option<Snapshot>, String> {
 }
 
 pub(super) fn read_chat(path: &Path, id: &str) -> Result<Option<Value>, String> {
-    Ok(read_snapshot(path, id)?.map(|(mut chat, revision, _)| {
+    Ok(read_record(path, id)?.map(|record| {
+        let (mut chat, revision, _) = record.snapshot;
+        if !record.shelf.is_active() {
+            chat["folder"] = Value::from(record.shelf.folder());
+        }
         chat["revision"] = Value::String(revision);
         chat
     }))
@@ -119,6 +160,7 @@ pub enum Edit {
     Admission,
     Reply,
     Summary,
+    Organize(String),
 }
 impl Store {
     pub fn write_status(&self, params: &Value) -> Result<Value, String> {
@@ -147,10 +189,35 @@ impl Store {
         read_snapshot(&self.chats()?.join(format!("{id}.json")), id)
     }
 
-    pub fn rename(&self, params: &Value) -> Result<Value, String> {
+    pub fn organize(&self, params: &Value) -> Result<Value, String> {
+        let id = params["id"]
+            .as_str()
+            .filter(|s| valid_id(s))
+            .ok_or(BAD_CHAT)?;
+        let base = params["revision"].as_str().ok_or(CONFLICT)?;
+        let action = params["action"].as_str().ok_or(CONFLICT)?;
+        if !params["operationId"].as_str().is_some_and(valid_id) {
+            return Err("缺少操作编号。".into());
+        }
+        let write = Write::begin(self, "conversation.organize", id, params)?;
+        write.run(self, crate::service_error_code, |txn| {
+            let record =
+                read_record(&self.chats()?.join(format!("{id}.json")), id)?.ok_or(CONFLICT)?;
+            let (chat, revision, _) = record.snapshot;
+            if revision != base {
+                return Err(CONFLICT.into());
+            }
+            let folder = record.shelf.apply(action)?.folder();
+            let revision =
+                self.write_record(txn, &chat, Some(base), None, Edit::Organize(action.into()))?;
+            Ok(serde_json::json!({"revision":revision,"folder":folder}))
+        })
+    }
+
+    pub fn rename(&self, method: &str, params: &Value) -> Result<Value, String> {
         let id = params["id"].as_str().ok_or(BAD_CHAT)?;
         let revision = params["revision"].as_str().ok_or(CONFLICT)?;
-        let write = Write::begin(self, "ai.rename", id, params)?;
+        let write = Write::begin(self, method, id, params)?;
         write.run(self, crate::service_error_code, |txn| {
             let (mut chat, current, _) = self.snapshot(id)?.ok_or(CONFLICT)?;
             if revision != current {
@@ -193,12 +260,15 @@ impl Store {
         let _guard = WRITER.lock().map_err(|_| SAVE_ERROR)?;
         let path = self.chats()?.join(format!("{id}.json"));
         let mut first_archive = false;
-        let (previous, legacy) = match (read_record(&path, id)?, expected) {
-            (None, None) if !reply => (None, None),
+        let (previous, legacy, shelf) = match (read_record(&path, id)?, expected) {
+            (None, None) if !reply && !matches!(edit, Edit::Organize(_)) => {
+                (None, None, Shelf::Active)
+            }
             (
                 Some(OnDisk {
                     snapshot: (before, current, recipient),
                     legacy,
+                    shelf,
                 }),
                 Some(expected),
             ) if current == expected => {
@@ -206,11 +276,20 @@ impl Store {
                     return Err(CONFLICT.into());
                 }
                 first_archive = !reply && has_archive(chat) && !has_archive(&before);
-                (recipient, legacy)
+                let next = match &edit {
+                    Edit::Organize(action) if before == *chat && bind.is_none() => {
+                        shelf.apply(action)?
+                    }
+                    Edit::Organize(_) => return Err(CONFLICT.into()),
+                    _ if !shelf.is_active() => return Err("请先恢复会话再继续编辑。".into()),
+                    _ => shelf,
+                };
+                (recipient, legacy, next)
             }
             _ => return Err(CONFLICT.into()),
         };
         let host = Metadata {
+            shelf,
             nonce: rmt_runtime::token().map_err(|_| SAVE_ERROR)?,
             recipient: match bind {
                 None => previous,
@@ -266,12 +345,15 @@ impl Store {
             reference,
             CONFLICT,
         )?;
-        if chat["messages"]
-            .as_array()
-            .and_then(|a| a.last())
-            .is_none_or(|msg| msg["status"] != "streaming")
+        if shelf.is_active()
+            && chat["messages"]
+                .as_array()
+                .and_then(|a| a.last())
+                .is_none_or(|msg| msg["status"] != "streaming")
         {
             self.cache_summary(&path, id, chat, &revision);
+        } else if !shelf.is_active() {
+            self.forget_summary(id);
         }
         Ok(revision)
     }

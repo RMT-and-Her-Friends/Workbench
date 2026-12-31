@@ -354,7 +354,7 @@ fn accepted_turn_live_recovery_and_lost_save_reply_follow_the_published_contract
     accepts("history", "result", &store.history().unwrap());
     let rename = json!({"id":CHAT,"title":"仅改标题","revision":chat["revision"],"operationId":"af4bcd5a-3a45-4b36-800c-c2c158a30b6c"});
     accepts("rename", "params", &rename);
-    let renamed = store.conversations.rename(&rename).unwrap();
+    let renamed = store.conversations.rename("ai.rename", &rename).unwrap();
     accepts("rename", "result", &renamed);
     let original = chat["messages"].clone();
     chat = store.conversations.read(CHAT).unwrap();

@@ -53,7 +53,12 @@
                 "conversation.read"
               ],
               "params": {
-                "type": "object"
+                "type": "object",
+                "properties": {
+                  "folder": {
+                    "type": "string"
+                  }
+                }
               },
               "result": {
                 "type": "object",
@@ -76,6 +81,9 @@
                           "type": "integer"
                         },
                         "revision": {
+                          "type": "string"
+                        },
+                        "folder": {
                           "type": "string"
                         }
                       },
@@ -157,6 +165,9 @@
                         "content"
                       ]
                     }
+                  },
+                  "folder": {
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -177,6 +188,9 @@
                 "type": "object",
                 "properties": {
                   "query": {
+                    "type": "string"
+                  },
+                  "folder": {
                     "type": "string"
                   }
                 },
@@ -412,10 +426,99 @@
                   },
                   "revision": {
                     "type": "string"
+                  },
+                  "method": {
+                    "type": "string"
                   }
                 },
                 "required": [
                   "state"
+                ]
+              }
+            },
+            "organize": {
+              "requires": [
+                "conversation.read",
+                "conversation.manage"
+              ],
+              "write": true,
+              "params": {
+                "type": "object",
+                "properties": {
+                  "operationId": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "revision": {
+                    "type": "string"
+                  },
+                  "action": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "operationId",
+                  "id",
+                  "revision",
+                  "action"
+                ]
+              },
+              "result": {
+                "type": "object",
+                "properties": {
+                  "revision": {
+                    "type": "string"
+                  },
+                  "folder": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "revision",
+                  "folder"
+                ]
+              }
+            },
+            "rename": {
+              "requires": [
+                "conversation.read",
+                "conversation.manage"
+              ],
+              "write": true,
+              "params": {
+                "type": "object",
+                "properties": {
+                  "operationId": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "revision": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "operationId",
+                  "id",
+                  "revision",
+                  "title"
+                ]
+              },
+              "result": {
+                "type": "object",
+                "properties": {
+                  "revision": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "revision"
                 ]
               }
             }

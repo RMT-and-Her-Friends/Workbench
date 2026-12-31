@@ -68,7 +68,7 @@ async function installReader(){
   const extension={requires:{capabilities:['services.bindings.v1','services.requiredOperations.v1']},
     frontend:{api:1,permissions:[],views:['titlebar'],requiresServices:{conversation:1},
       serviceContracts:{conversation:{publisher:'local.rmt',contractId:'rmt.conversation/v1'}},
-      requiredOperations:{conversation:['targets','send','status','read','history','search']},servicePermissions:{conversation:['conversation.read','conversation.send']}}}
+      requiredOperations:{conversation:['targets','send','status','read','history','search','organize','rename']},servicePermissions:{conversation:['conversation.read','conversation.send','conversation.manage']}}}
   const doc={$schema:'https://agent-plugins.org/schemas/1.1.0/plugin.schema.json',name:'reader',version:'1.0.0',extensions:{'local.rmt.workbench':extension}}
   await writeFile(path.join(dir,'plugin.json'),JSON.stringify(doc))
   await writeFile(path.join(dir,'main.js'),`export async function activate(ctx){
@@ -82,7 +82,21 @@ async function installReader(){
           const {id}=history.chats[0]
           const result=await service.call('read',{id})
           const search=await service.call('search',{query:'独立问题'})
-          button.textContent=[search.ids.includes(id),result.messages.at(-1).content].join(' ')
+          const nameOp=crypto.randomUUID()
+          let {revision}=await service.call('rename',{operationId:nameOp,id,revision:result.revision,title:'离线核对'})
+          if((await service.call('status',{operationId:nameOp})).method!=='conversation.rename')throw Error('改名回执不符')
+          for(const [action,folder] of [['archive','archive'],['trash','trash'],['restore','archive'],['unarchive','active']]){
+            const operationId=crypto.randomUUID()
+            const moved=await service.call('organize',{operationId,id,revision,action})
+            const state=await service.call('status',{operationId})
+            const listing=await service.call('history',{folder})
+            const hits=await service.call('search',{folder,query:'独立问题'})
+            if(moved.folder!==folder||state.state!=='committed'||state.method!=='conversation.organize'||listing.chats[0]?.revision!==moved.revision||listing.chats[0].title!=='离线核对'||!hits.ids.includes(id))
+              throw Error('整理状态不符 '+action)
+            revision=moved.revision
+          }
+          const reopened=await service.call('read',{id})
+          button.textContent=[search.ids.includes(id),reopened.messages.at(-1).content].join(' ')
           return
         }
         const operationId=crypto.randomUUID(),id=crypto.randomUUID()
@@ -214,7 +228,7 @@ try{
   await offline.click(role('converse'))
   await offline.wait(q(role('converse'))+'.textContent==="true delivered-5"')
   assert.equal(calls.length,5)
-  console.log('通过：独立工作区绑定对话服务，模型连接删除后重启仍可离线搜索和读取正文')
+  console.log('通过：独立工作区绑定对话服务，模型连接删除后重启仍可搜索、归档、移入回收站、恢复和读取正文')
   console.log('PASS restart restores the original binding and connection, deleting it drops later offers')
 }catch(e){
   if(app)console.error('UI',await app.main.eval('document.body.innerText.slice(-800)').catch(()=>'<closed>'),

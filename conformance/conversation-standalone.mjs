@@ -75,6 +75,39 @@ try{
     assert.deepEqual((await call('search',{query:'回答2'})).value.ids,[id])
     assert.deepEqual((await call('read',{id})).value.messages.map(m=>m.content),['问题一','回答1','问题二','回答2'])
   })
+  const archiveOp=randomUUID()
+  await session(false,async call=>{
+    const before=(await call('read',{id})).value
+    const nameOp=randomUUID()
+    const changed=await call('rename',{operationId:nameOp,id,revision:before.revision,title:'离线重命名'})
+    const revision=changed.value?.revision
+    assert.ok(revision&&revision!==before.revision,JSON.stringify(changed))
+    assert.equal((await call('status',{operationId:nameOp})).value.method,'conversation.rename')
+    const result=await call('organize',{operationId:archiveOp,id,revision,action:'archive'})
+    assert.equal(result.value?.folder,'archive',JSON.stringify(result))
+    assert.deepEqual((await call('history',{})).value.chats,[])
+    assert.deepEqual((await call('search',{query:'回答2'})).value.ids,[])
+  })
+  await session(false,async call=>{
+    assert.equal((await call('status',{operationId:archiveOp})).value.state,'committed')
+    const [archived]=(await call('history',{folder:'archive'})).value.chats
+    assert.equal(archived.id,id)
+    assert.equal(archived.title,'离线重命名')
+    assert.deepEqual((await call('search',{folder:'archive',query:'回答2'})).value.ids,[id])
+    const trash=await call('organize',{operationId:randomUUID(),id,revision:archived.revision,action:'trash'})
+    assert.equal(trash.value.folder,'trash')
+    assert.deepEqual((await call('history',{folder:'archive'})).value.chats,[])
+  })
+  await session(false,async call=>{
+    const [deleted]=(await call('history',{folder:'trash'})).value.chats
+    const restored=await call('organize',{operationId:randomUUID(),id,revision:deleted.revision,action:'restore'})
+    assert.equal(restored.value.folder,'archive')
+    const active=await call('organize',{operationId:randomUUID(),id,revision:restored.value.revision,action:'unarchive'})
+    assert.equal(active.value.folder,'active')
+    assert.equal((await call('read',{id})).value.messages.length,4)
+    assert.equal(requests.length,2)
+  })
+  console.log('离线归档、分区搜索、回收站恢复原归档状态和原文通过')
   const interrupted=randomUUID(),attempt=randomUUID()
   await session(true,async call=>{
     const [choice]=(await call('targets',{})).value.targets
