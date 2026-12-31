@@ -88,6 +88,13 @@ fn check_test_desktop() -> Result<(), Box<dyn std::error::Error>> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(all(windows, feature = "distribution-test"))]
     check_test_desktop()?;
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--probe-shell")
+    {
+        // 不占用用户实例，不打开用户目录，不运行扩展或后台服务。
+        return updates::candidate::run();
+    }
     let headless = std::env::args_os()
         .nth(1)
         .is_some_and(|a| a == "--headless");

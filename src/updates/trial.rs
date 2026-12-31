@@ -34,13 +34,26 @@ enum Phase {
     Listed,
     Inspected,
     Usable,
+    Rejected,
 }
 
 impl Probe {
     pub fn usable(&self) -> bool {
         self.phase == Phase::Usable
     }
+    pub fn finished(&self) -> bool {
+        matches!(self.phase, Phase::Usable | Phase::Rejected)
+    }
+
     pub fn handle(&mut self, request: &Request) -> std::result::Result<Value, String> {
+        let reply = self.step(request);
+        if reply.is_err() {
+            self.phase = Phase::Rejected;
+        }
+        reply
+    }
+
+    fn step(&mut self, request: &Request) -> std::result::Result<Value, String> {
         let Request {
             epoch,
             method,
@@ -82,6 +95,21 @@ impl Probe {
             _ => Err("试运行仅允许检查工作台和插件兼容性。".into()),
         }
     }
+}
+
+// 候选使用空目录。没有真实插件、任务、授权或工作区资料。
+pub(crate) fn candidate(bytes: &[u8], context: std::path::PathBuf) -> Result<Probe> {
+    let page = frontend::Frontend::candidate(bytes)?;
+    Ok(Probe {
+        ui: Interface {
+            page,
+            confirmed: false,
+        },
+        context,
+        catalog: json!({"revision":1,"plugins":[],"tools":[],"warnings":[]}),
+        epoch: None,
+        phase: Phase::Opening,
+    })
 }
 
 // The short-lived 0.9.5/6 format embeds the shell in the version marker.

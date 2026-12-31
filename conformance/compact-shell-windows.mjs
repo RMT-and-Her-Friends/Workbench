@@ -27,7 +27,7 @@ sign('plugin',path.join(dir,packageUI(path.join(root,'packs/examples/compact-wor
 let app
 const ui=expr=>app.main.eval(expr)
 const call=(method,params)=>ui("import('./protocol.js').then(m=>m.request("+JSON.stringify(method)+","+JSON.stringify(params)+").catch(e=>({failure:e.detail})))")
-async function install(data,version,pinned){
+async function install(data,version,pinned,reject=false){
   const {ticket,chunk}=await call('updates.begin',{size:data.length,kind:'plugin'})
   for(let offset=0;offset<data.length;offset+=chunk)
     await call('updates.append',{ticket,offset,data:data.subarray(offset,offset+chunk).toString('base64')})
@@ -36,7 +36,8 @@ async function install(data,version,pinned){
   assert.equal(preview.version,version)
   assert.equal(preview.pinned,pinned)
   const installed=await call('updates.install',{ticket})
-  assert.ok(!installed?.failure,installed?.failure)
+  if(reject)assert.match(installed?.failure??'',/试运行/)
+  else assert.ok(!installed?.failure,installed?.failure)
 }
 try{
   app=await launch({home,port,executable,recovery:true})
@@ -49,6 +50,25 @@ try{
   await app.close()
   console.log('PASS install a signed replacement from recovery with no default workbench')
   app=await launch({home,port,executable,readySelector:'#restore'})
+  // 这个有效签名的候选只完成握手便谎报就绪，未检查目录、恢复入口或布局。
+  const broken=path.join(dir,'broken')
+  await cp('packs/examples/compact-workbench',broken,{recursive:true})
+  const candidate={...compact,version:'1.3.0'}
+  await writeFile(path.join(broken,'plugin.json'),JSON.stringify(candidate))
+  await writeFile(path.join(broken,'main.js'),`import {request} from '/sdk/platform/protocol.js'
+    await request('updates.handshake',{api:3,requires:['sdk.workbench.v1','plugins.execution.v1','tools.sourcePolicy','tasks.v1']})
+    await request('updates.usable',{revision:0})`)
+  const badPackage=path.join(dir,'broken.rmtplugin')
+  const output=path.join(dir,'candidate')
+  await mkdir(output)
+  sign('plugin',path.join(output,packageUI(broken,output)),key,badPackage)
+  const before=await call('updates.status')
+  await install(await readFile(badPackage),candidate.version,false,true)
+  const after=await call('updates.status')
+  assert.deepEqual(after.frontend,before.frontend)
+  assert.deepEqual(after.ui,before.ui)
+  assert.equal(await ui("document.querySelector('#restore').isConnected"),true)
+  console.log('候选外壳跳过必要检查，保留原外壳和回退记录')
   const editor=await app.main.workspace('rmt-macro')
   await editor.wait("!document.querySelector('[data-role=home-example]').disabled")
   await editor.eval("document.querySelector('[data-role=home-example]').click();true")

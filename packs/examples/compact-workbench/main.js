@@ -23,7 +23,9 @@ function mountWorkspace({name,title,frame,own}){
   own(()=>{tabs.delete(name);button.remove();if(!frame.hidden)select()})
   return ()=>select(name)
 }
-const shell=await startWorkbench({notify,mountWorkspace,slots:{titlebar:document.querySelector('#actions')}})
+const shell=await startWorkbench({notify,mountWorkspace,
+  checkLayout:()=>['#home','#review','#restore','#exit','main'].every(s=>document.querySelector(s)?.getClientRects().length),
+  slots:{titlebar:document.querySelector('#actions')}})
 if(!shell.trial)connect()
 function connect(){
   window.rmtClose=window.rmtRequestClose=shell.exit

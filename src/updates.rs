@@ -1,5 +1,6 @@
 //! Only the workbench UI can submit an update. Nothing here is an MCP tool.
 //! A single worker owns a bounded upload and the exact bytes reviewed by the user.
+pub(crate) mod candidate;
 mod online;
 pub(crate) mod trial;
 use crate::{
@@ -274,6 +275,8 @@ impl Service {
                 let upload = self.upload.take().ok_or(EXPIRED)?;
                 let info = upload.preview.as_ref().ok_or(EXPIRED)?;
                 if info["kind"] == "frontend" {
+                    candidate::check(&upload.bytes)
+                        .map_err(|_| "候选工作台试运行未通过，已保留原工作台。")?;
                     return frontend::install(&self.home, &upload.bytes, info);
                 }
                 let (bytes, signed) = upload.plugin()?;

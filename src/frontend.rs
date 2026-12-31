@@ -227,6 +227,17 @@ impl Frontend {
         })
     }
 
+    pub(crate) fn candidate(bytes: &[u8]) -> Result<Self, String> {
+        let key = key();
+        let package = release::parse_package(key, bytes)?;
+        Ok(Self {
+            default: None,
+            package: Some(package),
+            trust: key.is_ok(),
+            warning: None,
+        })
+    }
+
     fn active(&self) -> Option<&Package> {
         self.package.as_ref().or(self.default.as_ref())
     }

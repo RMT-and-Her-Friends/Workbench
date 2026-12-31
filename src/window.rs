@@ -98,6 +98,13 @@ fn tray_hide_requires_a_queued_recording_stop() {
     assert!(!request_hide(&tx));
 }
 
+pub(crate) fn check_shell(
+    candidate: crate::updates::trial::Probe,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut events = EventLoopBuilder::<host::Event>::with_user_event().build();
+    probe::check(&mut events, candidate)
+}
+
 pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Error>> {
     let root = session.root.clone();
     let mut events = EventLoopBuilder::<host::Event>::with_user_event().build();
