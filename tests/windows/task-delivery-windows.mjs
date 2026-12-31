@@ -30,7 +30,8 @@ env.RMT_WORKBENCH_HOME=control
 const opts={cwd:base,env,encoding:'utf8',windowsHide:true}
 const run=(...args)=>execFileSync(process.execPath,[cli,...args],opts)
 const evidence={windows:os.release(),node:process.version,kit:digest(archive),trials:[],installs:[],counts:[]}
-const title='交付验收计数'
+const builtin=process.env.RMT_TEST_SUITE==='agent-delivery'
+const title=builtin?'任务计数':'交付验收计数'
 async function trial(input,modify){
   const child=spawn(process.execPath,[cli,'--json','trial',input],{...opts,stdio:['pipe','pipe','inherit']})
   const exited=once(child,'exit')
@@ -137,6 +138,18 @@ async function receive(label,port,withTasks){
     assert.ok(record.version)
     if(await ui.eval('document.body.classList.contains("collapsed")'))await button('sidebar-toggle')
     if(withTasks)await ui.wait('!!'+q('[data-task-center]'))
+    if(withTasks&&builtin){
+      const {develop}=await import('./agent-project.mjs')
+      const archive=path.resolve('dist/plugin-agent-1.0.0.zip')
+      evidence.agent=digest(archive)
+      await install('plugin-agent',archive,evidence.agent)
+      await develop({ui,zip,run,evidence,disable:async()=>{
+        await ui.eval("document.querySelector('.workspace-tabs button').click();true")
+        await button('updates')
+        await toggle('plugin-agent',false)
+      }})
+      evidence.zip=digest(zip)
+    }
     await install('task-meter',zip,evidence.zip)
     if(!withTasks){
       for(const enable of [false,true]){
@@ -145,6 +158,7 @@ async function receive(label,port,withTasks){
       }
       assert.deepEqual(record.buttons,[0,1,0,1])
     }else{
+      if(builtin)await (await import('./agent-project.mjs')).verifyTimers(ui,meters)
       await install('task-demo',demo,evidence.demo)
       await until('task-demo ready',async()=>(await rpc('tools.catalog')).tools.some(t=>t.plugin==='task-demo'&&t.rawName==='start_demo'))
       await observe(0)
@@ -195,33 +209,36 @@ try{
   evidence.before=snapshot()
   mkdirSync(kit)
   execFileSync('tar.exe',['-xf',archive,'-C',kit],opts)
-  const agent=(...args)=>JSON.parse(run('--json',...args))
-  assert.equal(agent('init',project,'tasks').status,'created')
-  evidence.catalog=agent('capabilities',project)
-  assert.equal(evidence.catalog.plugins[0].dependencies[0].status,'missing')
-  const manifest=path.join(project,'plugin.json')
-  const doc=JSON.parse(readFileSync(manifest))
-  await trial(project,()=>{
-    doc.displayName=title
-    doc.version='1.0.1'
-    writeFileSync(manifest,JSON.stringify(doc,null,2))
-  })
-  evidence.check=agent('check',project)
-  assert.equal(evidence.check.status,'checked')
-  assert.notEqual(evidence.trials[0].inputs[0].revision,evidence.check.project.revision)
-  assert.deepEqual(evidence.trials[1].inputs[0],evidence.check.project)
   evidence.versions={kit:'1.3.0',demo:JSON.parse(readFileSync(path.join(kit,'examples/task-demo/plugin.json'))).version}
   for(const name of ['rmt-workbench-ui','rmt-task-center']){
     const data=execFileSync('tar.exe',['-xOf',path.join(source,'plugins',name+'.zip'),'plugin.json'],opts)
     evidence.versions[name]=JSON.parse(data).version
   }
-  assert.deepEqual(evidence.check.permissions,['tasks.summary'])
-  const packed=agent('pack',project)
-  assert.deepEqual(packed.project,evidence.check.project)
-  assert.equal(packed.sha256,digest(zip))
-  evidence.zip=digest(zip)
-  await trial(zip)
-  assert.equal(evidence.trials[2].inputs[0].revision,evidence.zip)
+  if(builtin)mkdirSync(project)
+  else{
+    const agent=(...args)=>JSON.parse(run('--json',...args))
+    assert.equal(agent('init',project,'tasks').status,'created')
+    evidence.catalog=agent('capabilities',project)
+    assert.equal(evidence.catalog.plugins[0].dependencies[0].status,'missing')
+    const manifest=path.join(project,'plugin.json')
+    const doc=JSON.parse(readFileSync(manifest))
+    await trial(project,()=>{
+      doc.displayName=title
+      doc.version='1.0.1'
+      writeFileSync(manifest,JSON.stringify(doc,null,2))
+    })
+    evidence.check=agent('check',project)
+    assert.equal(evidence.check.status,'checked')
+    assert.notEqual(evidence.trials[0].inputs[0].revision,evidence.check.project.revision)
+    assert.deepEqual(evidence.trials[1].inputs[0],evidence.check.project)
+    assert.deepEqual(evidence.check.permissions,['tasks.summary'])
+    const packed=agent('pack',project)
+    assert.deepEqual(packed.project,evidence.check.project)
+    assert.equal(packed.sha256,digest(zip))
+    evidence.zip=digest(zip)
+    await trial(zip)
+    assert.equal(evidence.trials[2].inputs[0].revision,evidence.zip)
+  }
   execFileSync('tar.exe',['-a','-cf',demo,'--','plugin.json','mcp.json','server.mjs','plugin.mjs','tasks.mjs'],
     {...opts,cwd:path.join(kit,'examples/task-demo')})
   evidence.demo=digest(demo)
@@ -231,7 +248,7 @@ try{
   assert.equal(digest(zip),evidence.zip)
   evidence.after=snapshot()
   assert.deepEqual(evidence.after,evidence.before)
-  const output=path.resolve('dist/task-delivery')
+  const output=path.resolve(builtin?'dist/agent-delivery':'dist/task-delivery')
   mkdirSync(output,{recursive:true})
   copyFileSync(zip,path.join(output,path.basename(zip)))
   writeFileSync(path.join(output,'evidence.json'),JSON.stringify(evidence,null,2)+'\n')

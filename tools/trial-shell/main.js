@@ -1,5 +1,7 @@
 import {startWorkbench} from '/sdk/shell.js'
 import {request} from '/sdk/platform/protocol.js'
+import {bindTimers} from './timers.js'
+import {taskService} from '/sdk/platform/task-runtime.js'
 
 const state=document.querySelector('#state')
 const actions=document.querySelector('#actions')
@@ -15,6 +17,8 @@ try{
       return ()=>frame.focus()
     }})
   document.querySelector('#exit').onclick=shell.exit
+  const timers=document.querySelector('#timers')
+  bindTimers(taskService,timers)
   const {plugins}=await request('tools.catalog')
   state.replaceChildren()
   const results=plugins.map(({name,displayName,version,enabled,frontend})=>{

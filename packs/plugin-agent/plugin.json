@@ -1,0 +1,36 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "plugin-agent",
+  "version": "1.0.0",
+  "displayName": "插件开发 Agent",
+  "description": "用模型创建与修改任务计数插件。在本机保存源码和 ZIP，使用独立工作台试运行。",
+  "extensions": {
+    "local.rmt.workbench": {
+      "requires": {"host": ">=1.2.0, <2.0.0", "capabilities": ["sdk.workspace.v3","services.capabilities.v1","services.operations.v1"]},
+      "frontend": {
+        "api": 1,
+        "layout": true,
+        "permissions": ["workspace","storage"],
+        "workspace": {"title":"插件开发 Agent","order":71},
+        "views": ["content"],
+        "uses": {"pluginagent":1},
+        "servicePermissions": {"pluginagent":["pluginagent.model","pluginagent.project"]},
+        "modules": ["templates.js","inspect.js","meter.js"]
+      },
+      "runtimeService": {
+        "api":1,
+        "executable":"bin/agent.exe",
+        "provides":{"pluginagent":1},
+        "permissions":[],
+        "contract":{
+          "requires":["pluginagent.project"],
+          "operations":{
+            "plan":{"requires":["pluginagent.model"],"write":true,"timeout":60000},
+            "build":{"requires":["pluginagent.project"],"write":true,"timeout":60000},
+            "stop":{"requires":["pluginagent.project"],"write":true,"timeout":20000}
+          }
+        }
+      }
+    }
+  }
+}
