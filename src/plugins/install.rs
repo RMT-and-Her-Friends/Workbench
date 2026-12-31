@@ -241,6 +241,7 @@ fn plan(
         disclosures.push(format!("技能　{}", path.display()));
     }
     let preview = json!({"name":name,"version":version,
+        "installScope":service::selection::install_scope(&ext["frontend"],&ext["runtimeService"],mcp),
         "disclosures":disclosures,"uiUses":frontend::ui_uses(&ext["frontend"]),
         "requires":requires,"platform":assessment.view(),
         "runtimeRequirement":requires.and_then(|v|v.get("runtime")),

@@ -10,6 +10,31 @@ const DAMAGED: &str =
     "提供方选择记录无法读取或版本不兼容。原 service-bindings.json 已保留，请核对后刷新。";
 const FILE: &str = "service-bindings.json";
 
+// Preview is read-only. Never forward module bytes, launch arguments or saved bindings.
+pub(crate) fn install_scope(ui: &Value, runtime: &Value, mcp: bool) -> Value {
+    let mut needs = Vec::new();
+    let mut collect = |m: &Value, channel: Option<&str>| {
+        for (field, required) in [("requiresServices", true), ("uses", false)] {
+            for (name, version) in m[field].as_object().into_iter().flatten() {
+                let contract = &m["serviceContracts"][name];
+                needs.push(json!({"service":name,"version":version,"required":required,"channel":channel,
+                    "publisher":contract["publisher"],"contractId":contract["contractId"],
+                    "native":required || contract.is_object() || m["servicePermissions"].get(name).is_some()}));
+            }
+        }
+    };
+    collect(ui, None);
+    let mut offers = Vec::new();
+    for entry in Declaration::all(runtime) {
+        if let Some(client) = links::consumer(entry.policy) {
+            collect(&client, Some(entry.id));
+        }
+        let c = entry.contract();
+        offers.push(json!({"service":entry.id,"version":entry.version,"publisher":c["publisher"],"contractId":c["contractId"]}));
+    }
+    json!({"needs":needs,"offers":offers,"mixed":ui.is_object()&&runtime.is_object()&&!mcp,"shared":runtime.get("channels").is_some()})
+}
+
 fn major(m: &Value, service: &str) -> Option<u64> {
     let value = match (m["requiresServices"].get(service), m["uses"].get(service)) {
         (Some(v), None) | (None, Some(v)) => v.as_u64()?,

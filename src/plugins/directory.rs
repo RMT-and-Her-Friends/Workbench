@@ -260,14 +260,22 @@ impl Catalog {
             return Ok(Value::Null);
         }
         let mut runtime = plugin.runtime.clone().unwrap_or(Value::Null);
-        if let Some(grant) = grant {
+        if let Some(grant) = &grant {
             grant.project(&mut runtime);
         }
-        let ui=plugin.frontend.as_ref().map(|module| {
+        let ui=plugin.frontend.as_ref().filter(|_|grant.as_ref().is_none_or(|g|g.frontend)).map(|module| {
             let manifest=&module["manifest"];
             json!({"permissions":manifest["permissions"],"taskService":manifest["taskService"],"taskSource":manifest["taskSource"],"servicePermissions":manifest["servicePermissions"]})
         });
-        Ok(json!({"runtime":runtime,"frontend":ui,"execution":plugin.execution_context}))
+        let mut execution = plugin.execution_context.clone();
+        if plugin.mixed() {
+            execution.push_str(match (ui.is_some(), runtime.is_null()) {
+                (true, true) => "\n仅启用界面，不启动本机服务。",
+                (false, _) => "\n仅启用所选服务，不加载界面。",
+                _ => "\n启用界面和所选服务。",
+            });
+        }
+        Ok(json!({"runtime":runtime,"frontend":ui,"execution":execution}))
     }
 
     pub fn frontend(&self, name: &str, stamp: &str) -> Result<Value, String> {

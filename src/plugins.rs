@@ -138,6 +138,8 @@ pub struct Change {
     name: String,
     stamp: String,
     enabled: bool,
+    #[serde(rename = "allowFrontend")]
+    allow_frontend: Option<bool>,
     #[serde(rename = "allowServices")]
     allow_services: Option<Vec<String>>,
     #[serde(rename = "waitId")]
@@ -158,6 +160,7 @@ impl Change {
             name,
             stamp,
             enabled: false,
+            allow_frontend: None,
             allow_services: None,
             wait_id: None,
         }
@@ -171,7 +174,7 @@ impl Change {
             return Err(STALE.into());
         }
         if !self.enabled {
-            return if self.allow_services.is_some() {
+            return if self.allow_frontend.is_some() || self.allow_services.is_some() {
                 Err("停用插件时不能指定服务授权。".into())
             } else {
                 Ok(None)
@@ -180,10 +183,15 @@ impl Change {
         if let Some(error) = &plugin.assessment.problem {
             return Err(error.clone());
         }
-        if plugin.enabled && plugin.shared_services() {
+        if plugin.enabled
+            && (plugin.shared_services()
+                || plugin.mixed()
+                || self.allow_frontend.is_some()
+                || self.allow_services.is_some())
+        {
             return Err("修改服务授权前请先停用插件。".into());
         }
-        service::ChannelGrant::request(plugin.runtime.as_ref(), self.allow_services.as_deref())
+        service::ChannelGrant::scope(plugin, self.allow_frontend, self.allow_services.as_deref())
     }
 
     pub(crate) fn enabling(&self) -> Option<&str> {
@@ -390,6 +398,10 @@ pub(crate) fn validate_runtime_entry(
         return Err(STALE.into());
     }
     let channels = service::ChannelGrant::restore(&p, settings.get(name));
+    if channels.as_ref().is_some_and(|g| g.ui_only()) {
+        return Err(STALE.into());
+    }
+    let channels = channels.filter(|_| p.shared_services());
     let permissions = &p.runtime.as_ref().ok_or(STALE)?["permissions"];
     let allowed = |id: &str| {
         permissions
@@ -442,12 +454,26 @@ impl Plugin {
             .path
             .clone()
     }
+    fn mixed(&self) -> bool {
+        self.frontend.is_some() && self.runtime.is_some() && self.launches.is_empty()
+    }
     fn shared_services(&self) -> bool {
         self.runtime
             .as_ref()
             .is_some_and(|r| r.get("channels").is_some())
     }
     fn apply_channel_grant(&mut self, grant: &service::ChannelGrant) {
+        if grant.ui_only() {
+            self.runtime = None;
+            self.warnings.push("仅启用界面，本机服务保持停用。".into());
+            return;
+        }
+        if !grant.frontend {
+            self.frontend = None;
+            self.views = Value::Null;
+            self.editors = Value::Null;
+            self.warnings.push("仅启用所选服务，界面保持停用。".into());
+        }
         if let Some(spec) = self.runtime.as_mut() {
             let denied = grant.project(spec);
             if !denied.is_empty() {
@@ -725,6 +751,7 @@ impl Plugin {
 
     pub(crate) fn package_view(&self) -> Value {
         json!({"name":self.name,"displayName":self.display_name,"version":self.version,"frontend":self.frontend.is_some(),"runtimeService":self.runtime,
+            "installScope":service::selection::install_scope(self.frontend.as_ref().map_or(&Value::Null,|m|&m["manifest"]),self.runtime.as_ref().unwrap_or(&Value::Null),!self.launches.is_empty()),
             "uiUses":self.frontend.as_ref().map(|m|frontend::ui_uses(&m["manifest"])),
             "uiProvides":self.frontend.as_ref().map(|m|&m["manifest"]["provides"]),
             "workspaceStorage":self.workspace_storage(),
@@ -1205,6 +1232,7 @@ mod tests {
         assert_eq!(catalog.skills().count(), 0);
         let change = || {
             Some(Change {
+                allow_frontend: None,
                 allow_services: None,
                 wait_id: None,
                 name: p.name.clone(),

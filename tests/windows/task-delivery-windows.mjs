@@ -114,6 +114,10 @@ async function receive(label,port,withTasks){
   }
   async function toggle(name,enable){
     await click(row(name)+role(enable?'updates-enable':'updates-disable'))
+    if(enable&&name==='plugin-agent'){
+      await button('updates-allow-frontend')
+      await button('updates-allow-service')
+    }
     if(enable)await button('updates-confirm')
     await ui.wait('!!'+q(row(name)+role(enable?'updates-disable':'updates-enable'))+' && !'+q('.updates-body')+'.inert')
     await button('updates-close')

@@ -176,7 +176,10 @@ pub(crate) fn execution(ext: &Value, mcp: bool) -> Vec<String> {
     let mut lines = vec![];
     let ui = &ext["frontend"];
     if ui.is_object() {
-        lines.push("界面在隔离页面运行，启用后可随工作台加载，通过 SDK 访问平台。".into());
+        lines.push(
+            "界面在隔离页面运行，使用独立通信通道，启用后可随工作台加载，通过 SDK 访问平台。"
+                .into(),
+        );
         dependencies(&mut lines, ui);
     }
     let runtime = &ext["runtimeService"];
@@ -187,11 +190,23 @@ pub(crate) fn execution(ext: &Value, mcp: bool) -> Vec<String> {
         } else {
             "按需启动"
         };
-        lines.push(format!("本机服务　{} · {when}", label(entry)));
+        lines.push(format!(
+            "本机服务　{} · {when} · 宿主进程外运行",
+            label(entry)
+        ));
+    }
+    if runtime.get("channels").is_some() {
+        let ids = Declaration::all(runtime)
+            .map(|d| d.id)
+            .collect::<Vec<_>>()
+            .join("、");
+        lines.push(format!(
+            "共享进程　{ids}。进程退出或重启将同时中断其中已启用的服务。"
+        ));
     }
     if mcp {
         lines.push(
-            "本机 MCP 程序（mcp.json）可在启用后启动并在后台运行。实际工具和权限待运行时核对。"
+            "本机 MCP 程序（mcp.json）在宿主进程外运行，可在启用后启动并在后台运行。实际工具和权限待运行时核对。"
                 .into(),
         );
     }
