@@ -6,6 +6,7 @@ import {existsSync,readFileSync,readdirSync,statSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import path from 'node:path'
 import {fileURLToPath} from 'node:url'
+import {isDeepStrictEqual} from 'node:util'
 
 export const root=fileURLToPath(new URL('../../',import.meta.url))
 
@@ -56,6 +57,25 @@ const contracts={
 }
 const frontend=Object.keys(JSON.parse(readFileSync(path.join(root,'packs/frontend.json'))))
 const isTest=file=>file.endsWith('.test.mjs')
+const impact='tools/release/release-impact.json'
+const shared=new Set(['workbench','server','window','local-path'])
+export const docsOnly=files=>!!files?.length&&files.every(f=>f.endsWith('.md')||f.startsWith('docs/'))
+
+// Only ignore a release bookkeeping change when both snapshots are readable.
+// The independent release/contract checks still run on every code change.
+function unchangedExcept(file,keys,base){
+  if(base!=='HEAD'&&!/^[a-f0-9]{40}$/.test(base))return false
+  try{
+    const before=JSON.parse(execFileSync('git',['show',base+':'+file],{cwd:root,windowsHide:true,stdio:['ignore','pipe','pipe']}))
+    const after=JSON.parse(readFileSync(path.join(root,file)))
+    for(const key of keys){
+      if(!Object.hasOwn(before,key)||!Object.hasOwn(after,key))return false
+      delete before[key]
+      delete after[key]
+    }
+    return isDeepStrictEqual(before,after)
+  }catch{return false}
+}
 
 export function pluginPath(name){
   if(!/^(?:examples\/)?[\w-]+$/.test(name)||
@@ -65,7 +85,7 @@ export function pluginPath(name){
   return 'packs/'+name+'/'
 }
 
-export function select(files){
+export function select(files,base){
   const js=['tests','tools','sdk','ui','packs'].flatMap(scripts).sort()
   const tests=js.filter(isTest)
   const full={all:true,check:js,tests,rust:['.']}
@@ -73,6 +93,7 @@ export function select(files){
   const selected=new Set(),plugins=new Set(),rust=new Set(),required=new Set()
   for(const file of files){
     if(/\.md$/i.test(file)||file.startsWith('docs/'))continue
+    if(file===impact)continue
     if(file.startsWith('tests/')&&(isTest(file)||file.endsWith('-windows.mjs'))){
       if(!js.includes(file))return full
       selected.add(file)
@@ -81,15 +102,22 @@ export function select(files){
     const match=/^packs\/(examples\/[^/]+|[^/]+)\//.exec(file)
     if(!match||file.endsWith('/Cargo.toml'))return full
     const id=match[1],dir='packs/'+id
-    if(!existsSync(path.join(root,dir)))return full
+    if(shared.has(id)||!existsSync(path.join(root,dir)))return full
     plugins.add(id)
     if(existsSync(path.join(root,dir,'Cargo.toml')))rust.add(dir)
     else if(file.endsWith('.rs'))return full
-    if(id==='workbench'||frontend.includes('rmt-'+id)){
+    if(frontend.includes('rmt-'+id)){
       required.add('package-ui')
-      if(id==='workbench'||file.endsWith('/plugin.json'))rust.add('.')
+      if(file.endsWith('/plugin.json')&&!unchangedExcept(file,['version'],base))rust.add('.')
     }
     for(const test of contracts[id]??[])required.add(test)
+  }
+  if(files.includes(impact)){
+    const names=[...plugins].map(id=>id==='plugin-studio'?id:'rmt-'+id)
+    if(!names.length||!names.every(name=>frontend.includes(name)||name==='plugin-studio')||
+       !unchangedExcept(impact,names,base))return full
+    required.add('release-versions')
+    required.add('release-contracts')
   }
   // 契约随测试分类移动时不必同步维护路径。同名用例全部选中，缺失时退回全量检查。
   for(const name of required){
