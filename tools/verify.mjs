@@ -2,13 +2,16 @@ import { spawnSync } from 'node:child_process'
 import { appendFileSync,existsSync } from 'node:fs'
 import path from 'node:path'
 import { parseArgs } from 'node:util'
-import { root,changes,pluginPath,select,cargoArgs } from './checks/test-scope.mjs'
+import { root,changes,docsOnly,pluginPath,readBaseJSON,select,cargoArgs } from './checks/test-scope.mjs'
 
 const {values:flags}=parseArgs({options:{
   changed:{type:'boolean'},plugin:{type:'string'},plan:{type:'boolean'},
   quick:{type:'boolean'},release:{type:'boolean'},automation:{type:'boolean'}
 }})
-const {release,plugin,plan,changed}=flags
+const {release,plan,changed}=flags
+// Manual plugin runs cannot narrow the checks on a push or pull request.
+const plugin=flags.plugin??(changed&&process.env.GITHUB_EVENT_NAME==='workflow_dispatch'
+  ?process.env.RMT_CI_PLUGIN||undefined:undefined)
 
 function run(command, ...args) {
   const result = spawnSync(command, args, { cwd: root, stdio: 'inherit', windowsHide: true })
@@ -18,12 +21,14 @@ function run(command, ...args) {
 
 const files=plugin!==undefined?[pluginPath(plugin)]:
   changed?changes(process.env.RMT_TEST_BASE,process.env.GITHUB_ACTIONS):null
-const scope=select(files)
+const scope=select(files,readBaseJSON(process.env.RMT_TEST_BASE||'HEAD'))
 const cargo=process.env.CARGO||'cargo'
 // The workflow plans before installing a Rust toolchain. Only the actual
 // test step needs Cargo to expand the reverse dependency graph.
 if(plan&&process.env.GITHUB_OUTPUT){
-  appendFileSync(process.env.GITHUB_OUTPUT,'rust='+!!scope.rust.length+'\n')
+  const docs=docsOnly(files)
+  console.log(docs?'仅文档':scope.all?'全部模块':'按改动选测',scope.check.length,'个脚本',scope.tests.length,'个测试文件')
+  appendFileSync(process.env.GITHUB_OUTPUT,'docs_only='+docs+'\nrust='+!!scope.rust.length+'\n')
   process.exit(0)
 }
 const targets=cargoArgs(scope,cargo)
