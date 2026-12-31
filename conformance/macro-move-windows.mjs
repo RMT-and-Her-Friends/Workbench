@@ -5,6 +5,7 @@ import {createServer} from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import {launch} from './windows.mjs'
+import {exportPackage} from '../packs/macro/package-graph.js'
 
 assert.ok(process.env.RMT_ARCHITECTURE_DESKTOP&&process.env.RMT_TEST_DISTRIBUTION==='1')
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-move-'))
@@ -72,6 +73,38 @@ try{
   assert.deepEqual(caller.steps[0].inheritFields,['count'])
   assert.equal((await read()).steps[0].args.count,2)
   console.log('通过：展开并跟随调用方设置，原子宏参数不变')
+  const sub={kind:'macro',id:'sub',name:'随包子宏',parent:null,steps:[{kind:'return',id:'value',value:{$var:'参数.数量'}}],
+    action:{enabled:true,inputs:[{name:'数量',type:'number',default:1}],presets:[{id:'stable',name:'常用',args:{数量:23}}]},
+    triggers:[{id:'startup',kind:'startup',enabled:true,linkedPresetId:'stable',args:{}}]}
+  const main={kind:'macro',id:'main',name:'随包调用',parent:null,steps:[
+    {kind:'call',id:'invoke',macroId:'sub',mode:'sync',linkedPresetId:'stable',args:{},saveAs:'结果'},
+    {kind:'return',id:'ret',value:{$var:'结果'}}]}
+  const pack=exportPackage({items:[main,sub],root:'main'})
+  await page.eval(`(()=>{
+    const input=document.querySelector('[data-role=macro-bundle]')
+    const transfer=new DataTransfer()
+    transfer.items.add(new File([${JSON.stringify(JSON.stringify(pack))}],'link.macro.json',{type:'application/json'}))
+    input.files=transfer.files
+    input.dispatchEvent(new Event('change'))
+    return true
+  })()`)
+  await click('[data-role=action-confirm]')
+  await page.wait('!document.querySelector("#macro-pop[open]")')
+  const book=await call('macro.open')
+  const imported=book.library.items.find(m=>m.kind==='macro'&&m.name===main.name)
+  const target=book.library.items.find(m=>m.name===sub.name)
+  assert.equal(imported.steps[0].macroId,target.id)
+  assert.equal(target.triggers[0].enabled,false)
+  assert.equal(imported.steps[0].linkedPresetId,target.action.presets[0].id)
+  assert.equal(target.triggers[0].linkedPresetId,target.action.presets[0].id)
+  await page.eval(`import('./protocol.js').then(({runtimeEvents})=>{
+    runtimeEvents.addEventListener('macro.done',({detail})=>{if(detail.id==='import-check')window.result=detail})
+    return true
+  })`)
+  await call('macro.run',{id:'import-check',macroId:imported.id,revision:book.revision})
+  const result=await page.wait('window.result')
+  assert.equal(JSON.parse(result.returnValue),23)
+  console.log('通过：导入后调用与关闭的触发器仍关联原预设，真实运行返回 23')
 }catch(error){
   console.error(await page?.eval('document.querySelector("#macro-pop")?.textContent?.slice(0,500)').catch(()=>null))
   throw error

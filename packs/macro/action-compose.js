@@ -243,7 +243,7 @@ function definition(source){
   if(source.presets!==undefined){
     requireValid(Array.isArray(source.presets))
     action.presets=source.presets.map(p=>{
-      requireValid(text(p?.name)&&object(p.args))
+      requireValid(text(p?.name)&&object(p.args)&&(p.id===undefined||idValid(p.id)))
       return pick(p,'id name args')
     })
   }
@@ -254,7 +254,7 @@ function definition(source){
 function complete(n){
   if(n?.drafts&&Object.keys(n.drafts).length)throw new Error('请先修正未完成的参数编辑。')
 }
-function portableSteps(nodes,dependency,newId){
+function portableSteps(nodes,dependency,newId,follow=false){
   const ids=new Set()
   function list(steps,depth){
     requireValid(Array.isArray(steps)&&depth<=64)
@@ -303,6 +303,7 @@ function portableSteps(nodes,dependency,newId){
       case 'call':case 'inline':
         requireValid(object(n.args)&&[undefined,'sync','async'].includes(n.mode)&&
           (n.detached===undefined||typeof n.detached==='boolean'))
+        requireValid(n.linkedPresetId===undefined||idValid(n.linkedPresetId))
         copy('mode detached args saveAs linkedPresetId')
         if(n.kind==='call'){
           requireValid(idValid(n.macroId))
@@ -329,6 +330,13 @@ function portableSteps(nodes,dependency,newId){
         requireValid(text(n.plugin)&&text(n.server)&&text(n.rawName)&&object(n.args))
         copy('title plugin server rawName definition args saveAs')
         {const form=offlineForm(n);if(form)out.actionForm=form}
+        if(follow&&n.kind==='tool'&&n.inheritFields!==undefined){
+          const fields=n.inheritFields
+          requireValid(Array.isArray(fields)&&fields.length>0&&fields.length<=256&&
+            fields.every(key=>text(key)&&!['__proto__','constructor','prototype'].includes(key))&&
+            new Set(fields).size===fields.length&&text(n.definition))
+          out.inheritFields=[...fields]
+        }
         if(n.kind==='tool'&&n.failure!=null){
           complete(n.failure)
           out.failure=pick(n.failure,'retries delayMs timeoutMs ignore continueOnUnknown requireMatch')
@@ -352,7 +360,7 @@ function portableSteps(nodes,dependency,newId){
 
 // Both directions use the same traversal, including disabled calls. A diamond
 // has a single copy of its shared dependency, and the root is always first.
-function bundle(rootId,source,newId=id=>id){
+function bundle(rootId,source,newId=id=>id,follow=false){
   const lookup=new Map(),copies=new Map(),visiting=new Set()
   for(const item of source){
     requireValid(item?.kind==='macro'&&idValid(item.id)&&!lookup.has(item.id))
@@ -369,7 +377,7 @@ function bundle(rootId,source,newId=id=>id){
     if(item.action!==undefined)copy.action=definition(item.action)
     copies.set(id,copy)
     visiting.add(id)
-    copy.steps=portableSteps(item.steps,visit,newId)
+    copy.steps=portableSteps(item.steps,visit,newId,follow)
     visiting.delete(id)
     return copy.id
   }
@@ -377,10 +385,10 @@ function bundle(rootId,source,newId=id=>id){
   if(!copies.get(rootId).action)throw new Error('请先将根宏设为自定义动作。')
   return [...copies.values()]
 }
-export function exportAction({item,items}){
+export function exportAction({item,items,follow=false}){
   requireValid(item?.kind==='macro'&&Array.isArray(items))
   const source=[item,...items.filter(m=>m.kind==='macro'&&m.id!==item.id)]
-  return {format,version:1,root:item.id,items:bundle(item.id,source)}
+  return {format,version:1,root:item.id,items:bundle(item.id,source,undefined,follow),...(follow?{followDefaults:true}:{})}
 }
 export function importAction({data,items,uuid,shared=[]}){
   if(data?.format!==format||data.version!==1)throw new Error('无法识别动作包或版本不受支持。')
@@ -392,7 +400,7 @@ export function importAction({data,items,uuid,shared=[]}){
     used.add(id)
     return id
   }
-  const copies=bundle(data.root,data.items,fresh)
+  const copies=bundle(data.root,data.items,fresh,data.followDefaults===true)
   if(copies.length!==data.items.length)throw new Error('动作包包含未被引用的宏，请重新导出。')
   const names=new Set(items.map(i=>i.name))
   for(const copy of copies){

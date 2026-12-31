@@ -173,6 +173,7 @@ export function previewDefaults(draft,tools,walk,validate,scope){
       const spec=specs.get(bindingKey(node))
       if(!spec)return
       const allowed=inheritable(spec)
+      if(!node.inheritFields.every(k=>allowed.includes(k)))return
       node.args=structuredClone(node.args)
       const before=changes.length
       for(const field of node.inheritFields){
@@ -233,4 +234,51 @@ export function previewMove(library,item,parent,tools,validate){
     changes.push('调用方 · '+byId.get(caller).name)
   }
   return {draft,changes}
+}
+
+export function previewImport(plan,settings,tools,validate){
+  const available=tools.filter(t=>!t.blocked)
+  const specs=new Map(available.map(t=>[bindingKey(t),t]))
+  const changes=[]
+  for(const item of plan.items){
+    if(item.kind!=='macro')continue
+    walkSteps(item.steps,(node,order)=>{
+      if(node.kind!=='tool'||!node.inheritFields)return
+      const spec=specs.get(bindingKey(node))
+      const allowed=inheritable(spec)
+      const fields=node.inheritFields.join('、')
+      const verified=node.inheritFields.every(k=>allowed.includes(k))
+      changes.push(item.name+' · '+order+' · '+fields+(verified?' 将跟随目标设置':' 继承未核验，保留原值'))
+    })
+  }
+  if(changes.length){
+    for(const line of previewDefaults({items:plan.items,settings},available,walkSteps,validate))changes.push(line)
+  }
+  return changes
+}
+
+// 对接收方重新核对与继承相关的定义。已展示的导入计划不随后台目录刷新而改变。
+export function reviewImport(plan,settings,tools,validate){
+  const keys=new Set()
+  for(const m of plan.items)if(m.kind==='macro')walkSteps(m.steps,n=>{
+    if(n.kind==='tool'&&n.inheritFields?.length)keys.add(bindingKey(n))
+  })
+  const stamp=list=>JSON.stringify(list.filter(t=>keys.has(bindingKey(t))).map(t=>[bindingKey(t),t.blocked,t.macro?.inheritable,t.parameters]))
+  const source=tools(),before=stamp(source)
+  const changes=previewImport(plan,settings,source,validate)
+  return {changes,verify(){
+    if(before!==stamp(tools()))throw Error('目标动作定义已变化，请重新导入并核对参数。')
+  }}
+}
+
+export function followOption(items){
+  const check=h('input')
+  check.type='checkbox'
+  check.dataset.role='export-follow-defaults'
+  const label=h('label','',check,'让已继承的参数跟随导入环境。默认固定当前保存值，旧版读取器只使用保存值。')
+  label.hidden=true
+  for(const item of items){
+    if(item.kind==='macro')walkSteps(item.steps,n=>{if(n.kind==='tool'&&n.inheritFields?.length)label.hidden=false})
+  }
+  return {check,label}
 }

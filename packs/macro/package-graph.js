@@ -59,7 +59,8 @@ function trigger(t,ids,stepId){
     '请检查触发器的开关和运行参数。')
   const out={kind:t.kind,id:t.id,enabled:false}
   copyRunLimit(t,out)
-  copyFields(t,out,'args')
+  check(t.linkedPresetId===undefined||validId(t.linkedPresetId),'请检查触发器的关联预设。')
+  copyFields(t,out,'args linkedPresetId')
   switch(t.kind){
     case 'startup':break
     case 'hotkey':{
@@ -102,7 +103,7 @@ function trigger(t,ids,stepId){
 
 // Roots describe the user's selection. Only selected folders bring in their
 // children. Calls may add external macros, never their siblings or ancestors.
-function graph(items,roots,importing){
+function graph(items,roots,importing,follow=false){
   check(Array.isArray(items)&&Array.isArray(roots)&&roots.length,'请选择要分享的宏或文件夹，宏库不能为空。')
   check(roots.length<=itemLimit&&(!importing||items.length<=itemLimit),'宏包超过 1 万个项目，请拆分后再试。')
   check(new Set(roots).size===roots.length,'宏包的入口编号重复。')
@@ -165,7 +166,7 @@ function graph(items,roots,importing){
       refs.add(target)
       selected.add(target)
       return target
-    },stepId)
+    },stepId,follow)
     walkSteps(copy.steps,n=>{
       checkStep(n)
       if(n.probe)checkStep(n.probe)
@@ -194,13 +195,13 @@ function graph(items,roots,importing){
   }
 }
 
-export function exportPackage({items,root=null}){
+export function exportPackage({items,root=null,follow=false}){
   check(Array.isArray(items))
   const roots=root===null?items.filter(i=>i?.parent==null).map(i=>i?.id):[root]
-  const {copies}=graph(items,roots,false)
+  const {copies}=graph(items,roots,false,follow)
   check(root!==null||items.length===copies.length,'宏库中存在循环或无效的文件夹。')
   const name=root===null?'宏库':copies.find(item=>item.id===root).name
-  return {format,version:1,name,items:copies,roots}
+  return {format,version:1,name,items:copies,roots,...(follow?{followDefaults:true}:{})}
 }
 
 function ids(items,used){
@@ -221,7 +222,7 @@ function ids(items,used){
 export function importPackage({data,items,uuid,shared=[]}){
   check(data?.format===format&&data.version===1,'无法识别宏包或版本不受支持。')
   check(text(data.name))
-  const {copies,canWrap}=graph(data.items,data.roots,true)
+  const {copies,canWrap}=graph(data.items,data.roots,true,data.followDefaults===true)
   const renames=[],used=new Set()
   ids(items,used)
   ids(copies,used)

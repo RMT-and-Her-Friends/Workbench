@@ -3,6 +3,8 @@ import {h} from '../../sdk/core.js'
 import {request,runtimeEvents,features} from './bridge.js'
 import {bindingTools,button,stepTitle,describe} from './steps.js'
 import {walkSteps} from './action-links.js'
+import {followOption,reviewImport} from './action-defaults.js'
+import {validateArgs} from './fields.js'
 import {exportPackage,importPackage} from './package-graph.js'
 import {inspectPackage,packImages,checkImages,unpackImages} from './package-resources.js'
 
@@ -129,7 +131,7 @@ function overview(items,info,importing=false){
   return panel
 }
 
-export function packageTools({items,uuid,preview,sharedNames,snapshot,appendPackage}){
+export function packageTools({items,settings,uuid,preview,sharedNames,snapshot,appendPackage}){
   async function share(item){
     try{
       const revision=await snapshot()
@@ -137,6 +139,9 @@ export function packageTools({items,uuid,preview,sharedNames,snapshot,appendPack
       const tools=bindingTools()
       const info=inspectPackage(data.items,tools,inventory)
       const panel=overview(data.items,info)
+      const selected=new Set(data.items.map(m=>m.id))
+      const follow=followOption(items().filter(m=>selected.has(m.id)))
+      panel.append(follow.label)
       const boxes=[]
       if(info.images.size){
         const count=h('summary')
@@ -160,7 +165,9 @@ export function packageTools({items,uuid,preview,sharedNames,snapshot,appendPack
       }
       preview('导出宏包 · '+data.name,'导出',async()=>{
         const paths=[...info.images.keys()].filter((_,i)=>boxes[i].checked)
-        const {path}=await request('macro.exportPackage',{...packImages(data,tools,paths),revision})
+        if(revision!==await snapshot())throw Error('宏库已变化，请重新打开导出预览。')
+        const bundle=follow.check.checked?exportPackage({items:items(),root:item?.id??null,follow:true}):data
+        const {path}=await request('macro.exportPackage',{...packImages(bundle,tools,paths),revision})
         return path
       },panel,h('p','','包含引用的子宏、参数、备注和预设。分享前请检查路径、图片和敏感内容。共享变量的当前值、插件和授权不随包导出。'))
     }catch(error){notify(error.detail||error.message||detail(error))}
@@ -173,11 +180,13 @@ export function packageTools({items,uuid,preview,sharedNames,snapshot,appendPack
     // Refreshing a plugin must not reinterpret which image fields the user
     // reviewed. Keep the original editors through the resource transaction.
     const tools=bindingTools()
+    const review=reviewImport(plan,settings(),bindingTools,validateArgs)
     const info=inspectPackage(plan.items,tools,inventory)
     const resources=data.resources===undefined?[]:data.resources
     const external=checkImages(info.images,resources)
     if(resources.length&&!features.importImages)throw Error('当前宏服务无法导入带图片资源的宏包。')
     const panel=overview(plan.items,info,true)
+    if(review.changes.length)panel.append(section('跟随导入环境的参数',review.changes,true))
     if(resources.length)panel.append(h('p','',resources.length+' 张图片将在确认时校验，另存到新的宏资源目录并更新引用。'))
     if(external.length)panel.append(section('未附带图片 · '+external.length+' 个原路径需核对',external,true))
     if(plan.renames.length){
@@ -185,6 +194,7 @@ export function packageTools({items,uuid,preview,sharedNames,snapshot,appendPack
       panel.append(section('重名处理 · 仅修改导入内容',changes,true))
     }
     preview('导入宏包 · '+data.name,'导入',()=>appendPackage(plan,revision,async()=>{
+      review.verify()
       if(!resources.length)return {items:plan.items}
       const {ticket,paths}=await request('macro.prepareImages',{resources})
       return {ticket,items:unpackImages(plan.items,tools,resources,paths)}

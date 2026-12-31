@@ -85,7 +85,8 @@ let sharedIds={}
 function getBindings(){return {shared:sharedIds,revision:state.revision}}
 function assignInputs(item){
   for(const input of item.action?.inputs??[])input.id=uuid()
-  for(const preset of item.action?.presets??[])preset.id=uuid()
+  // 预设身份属于目标宏。导入已换宏编号，改写预设编号会使包内调用和触发器失联。
+  for(const preset of item.action?.presets??[])preset.id??=uuid()
 }
 const authored=new WeakSet()
 const state=editorState({
@@ -1601,7 +1602,7 @@ export function initMacros(config){
       return true
     }
   })
-  custom=actionLibrary({items:()=>library.items,uuid,pickers,select,reveal:edit.reveal,
+  custom=actionLibrary({items:()=>library.items,settings:()=>library.settings,uuid,pickers,select,reveal:edit.reveal,
     path:item=>path(item).join(' / '),triggerName:describeTrigger,
     async snapshot(){
       if(linkedSave||!await persist())throw new Error('请先保存当前修改。')

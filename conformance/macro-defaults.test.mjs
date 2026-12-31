@@ -78,3 +78,54 @@ test('移动子树只更新相关继承项，预览包括并发、间接调用�
   assert.equal(missing.draft.items[3].steps[0].args.delay,500)
   assert.match(missing.changes.join(' '),/未核验/)
 })
+
+import {exportAction,importAction} from '../packs/macro/action-compose.js'
+import {exportPackage,importPackage} from '../packs/macro/package-graph.js'
+test('动作包和宏包默认固定已保存值，选择跟随后按目标重算，旧包不推断继承',()=>{
+  const step={kind:'tool',id:'key',plugin:'p',server:'s',rawName:'key',definition:'v1',args:{delay:500},inheritFields:['delay']}
+  const item={id:'m',kind:'macro',name:'按键',parent:null,steps:[step],action:{enabled:true,inputs:[]}}
+  let index=0
+  const uuid=()=>'new'+(++index)
+  for(const [pack,open] of [[exportAction,importAction],[exportPackage,importPackage]]){
+    const frozen=pack({item,items:[item]})
+    assert.equal(frozen.items[0].steps[0].inheritFields,undefined)
+    const data=pack({item,items:[item],follow:true})
+    assert.deepEqual(data.items[0].steps[0].inheritFields,['delay'])
+    const plan=open({data,items:[],uuid})
+    const changes=defaults.previewImport(plan,scope({delay:0}),[spec],()=>null)
+    assert.equal(plan.root.steps[0].args.delay,0)
+    assert.match(changes.join(' '),/500.*0/)
+    assert.equal(step.args.delay,500)
+    const old=open({data:frozen,items:[],uuid})
+    assert.deepEqual(defaults.previewImport(old,scope({delay:0}),[spec],()=>null),[])
+    assert.equal(old.root.steps[0].args.delay,500)
+    const unknown=open({data,items:[],uuid})
+    assert.match(defaults.previewImport(unknown,{},[],()=>null).join(' '),/未核验/)
+    assert.equal(unknown.root.steps[0].args.delay,500)
+    data.items[0].steps[0].inheritFields=['__proto__']
+    assert.throws(()=>open({data,items:[],uuid}))
+  }
+})
+
+test('随包预设在触发器和子调用中共同引用，导入时不恢复启用状态',()=>{
+  const target={id:'a',kind:'macro',name:'方法',parent:null,steps:[{kind:'return',id:'ret',value:1}],
+    action:{enabled:true,inputs:[],presets:[{id:'p',name:'命名',args:{}}]},
+    triggers:[{id:'t',kind:'startup',enabled:true,args:{},linkedPresetId:'p'}]}
+  const caller={id:'b',kind:'macro',name:'调用',parent:null,steps:[{kind:'call',id:'step',macroId:'a',args:{},linkedPresetId:'p'}]}
+  const data=exportPackage({items:[target,caller]})
+  let index=0
+  const plan=importPackage({data,items:[],uuid:()=>'new'+(++index)})
+  const t=plan.items.find(i=>i.name==='方法')
+  assert.equal(t.triggers[0].enabled,false)
+  assert.equal(t.triggers[0].linkedPresetId,t.action.presets[0].id)
+  assert.equal(plan.items.find(i=>i.name==='调用').steps[0].linkedPresetId,t.action.presets[0].id)
+})
+test('导入目标提供方在预览后被撤下，确认失效',()=>{
+  const step={kind:'tool',id:'n',plugin:'p',server:'s',rawName:'key',definition:'v1',inheritFields:['delay'],args:{delay:500}}
+  const plan={items:[{kind:'macro',id:'m',name:'方法',steps:[step]}]}
+  let tools=[spec]
+  const review=defaults.reviewImport(plan,scope({delay:0}),()=>tools,()=>null)
+  review.verify()
+  tools=[]
+  assert.throws(()=>review.verify(),/重新导入/)
+})

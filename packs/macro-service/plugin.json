@@ -2116,6 +2116,7 @@
                 "type": "object",
                 "properties": {
                   "format": {"type":"string","enum":["rmt-workbench-action"]},
+                  "followDefaults": {"type":"boolean"},
                   "version": {"type":"integer"},
                   "root": {"type":"string"},
                   "items": {
@@ -2148,6 +2149,7 @@
                     "type": "object",
                     "properties": {
                       "format": {"type":"string","enum":["rmt-workbench-library"]},
+                      "followDefaults": {"type":"boolean"},
                       "version": {"type":"integer"},
                       "roots": {"type":"array","items":{"type":"string"}},
                       "items": {
