@@ -51,7 +51,8 @@ jobs:
       - run: node tools/check-release-versions.mjs --bundle
       - run: rustup default stable
       - run: npm ci --prefix packs/browser --omit=dev --ignore-scripts --no-audit --no-fund
-      - run: cargo build --workspace --release --locked
+      - run: node tools/build-product.mjs --release
+      - run: cargo build --release --locked -p rmt-reader -p rmt-spreadsheet -p rmt-browser-view
       - run: node tools/package-windows.mjs --out=release-input
       - run: node tools/package-windows.mjs --optional --out=release-input
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

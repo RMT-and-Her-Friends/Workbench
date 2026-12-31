@@ -17,13 +17,7 @@
         ],
         "requiresServices": {"macro": 1},
         "requiredOperations": {"macro": ["open", "put", "run"]},
-        "uses": {"ai": 1},
         "servicePermissions": {
-          "ai": [
-            "ai.sessions",
-            "ai.models",
-            "ai.agent"
-          ],
           "macro": [
             "macro.v1"
           ]

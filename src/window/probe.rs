@@ -51,7 +51,7 @@ pub(super) fn check(
         if let Event::UserEvent(host::Event::Reply(reply)) = event {
             let _ = view.evaluate_script(&format!("window.rmtReceive?.({reply})"));
         }
-        *flow = if state.lock().unwrap().usable() || Instant::now() >= limit {
+        *flow = if state.lock().unwrap().finished() || Instant::now() >= limit {
             ControlFlow::Exit
         } else {
             ControlFlow::WaitUntil(limit)

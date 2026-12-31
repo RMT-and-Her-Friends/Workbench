@@ -264,8 +264,9 @@ fn fill(
     change: Change,
 ) -> bool {
     let now = change.until;
+    let captured = json!({"name":"set_control_value","args":args});
     let choice = draft::variant(spec, args, "text", "填写控件");
-    let mut event = json!({"variants":[choice],"selected":true,"note":""});
+    let mut event = json!({"event":captured,"variants":[choice],"selected":true,"note":""});
     // Consecutive changes to the same editor form one editable step.
     if *last == Some(data.events.len()) {
         let row = data.events.last_mut().unwrap();
@@ -398,6 +399,10 @@ mod tests {
         let draft = data.draft();
         let rows = draft["events"].as_array().unwrap();
         assert_eq!(rows[0]["variants"][0]["step"]["args"]["value"], "a");
+        assert_eq!(
+            rows[0]["event"]["args"],
+            json!({"automation_id":"edit","value":"a"})
+        );
         assert_eq!(rows[0]["gapMs"], 150);
         assert_eq!(
             rows.iter()

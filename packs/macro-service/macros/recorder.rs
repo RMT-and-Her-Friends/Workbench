@@ -1,5 +1,5 @@
-//! Observe desktop coordinates, follow foreground clients or pin one window. Samples stay in memory, and a recording
-//! only returns proposed editor steps. It cannot start a macro or grant playback.
+//! 录制默认只在内存形成候选步骤。持久保存另行确认，不授予回放权限。
+pub(crate) mod archive;
 #[cfg(test)]
 #[path = "../../../conformance/desktop_sandbox.rs"]
 mod desktop_sandbox;
@@ -14,6 +14,7 @@ use track::Precision;
 use super::{Manager, key};
 use crate::domain::{Entry, window_session};
 use crate::mcp::Registry;
+use crate::native::tasks::{Control, Description, Outcome, Progress, Task};
 use rmt_window::Target;
 use serde_json::{Value, json};
 use std::{
@@ -70,6 +71,7 @@ struct PointerStart {
 }
 
 struct Data {
+    excluded: std::collections::HashSet<String>,
     typing: field::Typing,
     window: Option<Arc<Binding>>,
     started: Instant,
@@ -94,6 +96,7 @@ struct Data {
 impl Data {
     fn new() -> Self {
         Self {
+            excluded: Default::default(),
             typing: field::Typing::default(),
             window: None,
             started: Instant::now(),
@@ -171,6 +174,17 @@ impl Data {
 
     fn draft(&mut self) -> Value {
         self.revoke_typing();
+        // 一条连续轨迹只能整段排除，拆开可能留下未配对的按下或抬起。
+        let mut skipped_control = false;
+        for row in &mut self.events {
+            if draft::has_control(&row["event"], &self.excluded) {
+                *row = Value::Null;
+                skipped_control = true;
+            }
+        }
+        if skipped_control {
+            self.warn("已排除含急停或全局控制键的按键片段。");
+        }
         self.typing.edits.resolve(&mut self.events);
         // A removed key consumed both its preceding gap and its hold time.
         // Carry that time to the next visible event, keeping indexes stable.
@@ -288,9 +302,15 @@ impl State {
             && !self.stop.load(Ordering::Acquire)
         {
             let args = json!({"window_id":{"$window":window.selector}});
+            let event = json!({"name":"focus_window","args":args});
             let choice = draft::variant(&tool.spec, args, "window", "激活窗口");
             let at = d.elapsed();
-            return d.push(json!({"variants":[choice],"selected":true}), at, at, None);
+            return d.push(
+                json!({"event":event,"variants":[choice],"selected":true}),
+                at,
+                at,
+                None,
+            );
         }
         true
     }
@@ -359,14 +379,24 @@ impl State {
                     && data.generation == generation
                     && end.saturating_sub(data.last_ms) <= 120
                     && time.wrapping_sub(start) <= 10000
-                    && let Some(events) = data.events.last_mut().and_then(|event| {
-                        event["variants"][0]["step"]["args"]["events"].as_array_mut()
-                    })
+                    && let Some(row) = data.events.last_mut()
+                    && let Some(events) = row
+                        .pointer_mut("/event/args/events")
+                        .and_then(Value::as_array_mut)
                     && events.len() < 512
                 {
                     point["at_ms"] = json!(time.wrapping_sub(start));
-                    let bytes = point.to_string().len() + 1;
-                    events.push(point);
+                    let size = point.to_string().len() + 1;
+                    let mut bytes = size;
+                    events.push(point.clone());
+                    // 原事件独立保留，缺少转换工具时仍合并移动点。
+                    if let Some(trail) = row
+                        .pointer_mut("/variants/0/step/args/events")
+                        .and_then(Value::as_array_mut)
+                    {
+                        trail.push(point);
+                        bytes += size;
+                    }
                     data.last_ms = end;
                     data.bytes += bytes;
                     if data.bytes >= MAX_BYTES {
@@ -573,12 +603,31 @@ impl Drop for StopOnExit<'_> {
     }
 }
 
+// 只为主动请求回执的工作区暂存一份结果。重取不得延长保留期，也不能发起采集。
+pub(crate) struct Delivery {
+    nonce: String,
+    owner: String,
+    id: String,
+    receipt: String,
+    created: Instant,
+    draft: Value,
+}
+impl Delivery {
+    pub(super) fn remaining(&self) -> Duration {
+        Duration::from_secs(60).saturating_sub(self.created.elapsed())
+    }
+    fn matches(&self, params: &Value) -> bool {
+        !self.remaining().is_zero() && params["id"] == self.id && params["receipt"] == self.receipt
+    }
+}
+
 pub(super) struct Session {
+    owner: String,
+    receipt: Option<String>,
     id: String,
     state: Arc<State>,
     worker: JoinHandle<()>,
     heartbeat: Instant,
-    emergency: bool,
 }
 
 impl Drop for Session {
@@ -588,8 +637,25 @@ impl Drop for Session {
 }
 
 impl Session {
-    fn start(params: &Value, tools: Vec<Entry>, session: &'static str) -> Result<Self, String> {
+    pub(super) fn exclude_controls(&self, scheduler: &super::triggers::Scheduler) {
+        self.state
+            .data()
+            .excluded
+            .extend(scheduler.recording_controls().map(str::to_owned));
+    }
+
+    fn start(
+        params: &Value,
+        tools: Vec<Entry>,
+        owner: &str,
+        session: &'static str,
+        admit: impl FnOnce(&Arc<AtomicBool>) -> Result<Option<Task>, String>,
+    ) -> Result<Self, String> {
         let id = key(&params["id"])?.to_owned();
+        let receipt = params.get("receipt").map(key).transpose()?;
+        if receipt.is_some_and(|token| !(16..=128).contains(&token.len()) || token == id) {
+            return Err("草稿回执无效。".into());
+        }
         let window_id = params["windowId"]
             .as_str()
             .ok_or("请先选择目标窗口。")?
@@ -679,26 +745,43 @@ impl Session {
             frames,
             data: Mutex::new(Data::new()),
         });
+        // 启动任何观察线程前，宿主必须确认持续提示。任务由采集线程持有到观察者全部退出。
+        let task = admit(&state.stop)?;
         let worker_state = state.clone();
         let worker = thread::Builder::new()
             .name("macro-recorder".into())
-            .spawn(move || worker_state.run(sources))
+            .spawn(move || {
+                if !worker_state.stop.load(Ordering::Acquire) {
+                    worker_state.run(sources);
+                }
+                if let Some(task) = task {
+                    let error = worker_state.data().error.clone();
+                    if task.stop_requested() {
+                        task.finish(Outcome::Stopped, "录制已停止");
+                    } else if error.is_some() {
+                        task.finish(Outcome::Error, "录制中断，请核对草稿");
+                    } else {
+                        task.finish(Outcome::Success, "采集已结束");
+                    }
+                }
+            })
             .map_err(|_| "无法启动录制。")?;
         Ok(Self {
+            owner: owner.to_owned(),
+            receipt: receipt.map(str::to_owned),
             id,
             state,
             worker,
             heartbeat: Instant::now(),
-            emergency: false,
         })
     }
 
-    fn status(&self) -> Value {
+    fn status(&self, stop_keys: &[String]) -> Value {
         let foreground = self.state.desktop || self.state.active();
         let data = self.state.data();
         json!({"count":data.events.len(),"title":data.window.as_ref().map(|w| &w.title),"elapsedMs":data.elapsed(),"paused":self.state.paused.load(Ordering::Acquire),
             "foreground":foreground,"stopping":self.state.stop.load(Ordering::Acquire),"done":self.worker.is_finished(),
-            "error":data.error,"emergency":self.emergency})
+            "error":data.error,"emergency":!stop_keys.is_empty(),"stopKeys":stop_keys})
     }
 }
 
@@ -706,7 +789,7 @@ impl Manager {
     pub(crate) fn interrupt_recording(&mut self, emergency: bool) {
         if let Some(session) = &mut self.recording {
             if emergency {
-                self.triggers.pause(true, false);
+                self.triggers.pause(true, self.runs.running());
             }
             session.state.stop(Some(
                 if emergency {
@@ -722,11 +805,18 @@ impl Manager {
         let session = self.recording.take().ok_or(STALE)?;
         self.triggers.stops.recording(None);
         session.state.stop(None);
-        self.triggers.set_recording(false);
+        self.triggers.set_recording(false, self.runs.running());
         Ok(session)
     }
 
     pub(super) fn record_tick(&mut self, emit: impl Fn(&str, Value)) {
+        if self
+            .recorded
+            .as_ref()
+            .is_some_and(|d| d.remaining().is_zero())
+        {
+            self.recorded = None;
+        }
         // A disconnected WebView must not leave a recorder behind.
         if self
             .recording
@@ -742,27 +832,81 @@ impl Manager {
         &mut self,
         registry: &Arc<Registry>,
         params: &Value,
+        owner: &str,
         emit: impl Fn(&str, Value) -> bool,
     ) -> Result<Value, String> {
         let op = params["op"].as_str().ok_or(STALE)?;
         if op == "options" {
-            return Ok(observe::options(&registry.recording_entries()));
+            let mut options = observe::options(&registry.recording_entries());
+            options["draftReceipt"] = json!(true);
+            return Ok(options);
         }
         if op == "start" {
-            if self.recording.is_some() || !self.runs.by_id.is_empty() || self.runs.tasks.running()
-            {
-                return Err("请先结束当前录制、窗口选择或正在运行的宏。".into());
+            if self.recording.is_some() || self.runs.busy(None) {
+                return Err("请先结束当前录制或窗口选择。".into());
             }
-            // A shared event source's cursor is meaningful only on the connection
-            // that issued it. Pin that connection when starting the session.
-            let mut session =
-                Session::start(params, registry.recording_entries(), window_session()?)?;
-            self.triggers.stops.recording(Some(&session.state.stop));
-            session.emergency = self.triggers.set_recording(true);
-            let status = session.status();
+            let client = match self.runs.tasks.admission {
+                super::tasks::Admission::Connected(client) => client.require_indicator()?,
+                #[cfg(test)]
+                super::tasks::Admission::Local => return Err("录制需要持续提示。".into()),
+            };
+            let stops = &self.triggers.stops;
+            let session = Session::start(
+                params,
+                registry.recording_entries(),
+                owner,
+                window_session()?,
+                |stop| {
+                    stops.recording(Some(stop));
+                    if !stops.can_resume(params["emergencyVersion"].as_u64()) {
+                        return Err("已急停，请重新发起录制。".into());
+                    }
+                    let signal = stop.clone();
+                    let id = rmt_runtime::token().map_err(|_| "无法创建录制任务。")?;
+                    let task = client.admit(
+                        &id,
+                        Description::new("宏录制", "录制"),
+                        stop,
+                        Duration::from_secs(5),
+                        move |action| {
+                            if action == Control::Stop {
+                                signal.store(true, Ordering::Release)
+                            }
+                        },
+                    )?;
+                    if stop.load(Ordering::Acquire)
+                        || !task.update(Progress {
+                            stage: Some("正在录制"),
+                            ..Default::default()
+                        })
+                    {
+                        task.finish(Outcome::Stopped, "录制未开始");
+                        return Err("录制已取消或持续提示不可用。".into());
+                    }
+                    Ok(Some(task))
+                },
+            )?;
+            session.exclude_controls(&self.triggers);
+            self.triggers.set_recording(true, self.runs.running());
+            let status = session.status(self.triggers.stop_keys());
+            self.recorded = None;
             self.recording = Some(session);
             emit("macro.triggers", self.triggers.status());
             return Ok(status);
+        }
+        if self.recording.is_none()
+            && let Some(d) = &self.recorded
+            && d.owner == owner
+            && d.matches(params)
+        {
+            match op {
+                "draft" => return Ok(d.draft.clone()),
+                "discard" => {
+                    self.recorded = None;
+                    return Ok(Value::Null);
+                }
+                _ => return Err(STALE.into()),
+            }
         }
         if op == "discard" && self.recording.is_none() {
             return Ok(Value::Null);
@@ -770,8 +914,13 @@ impl Manager {
         let session = self
             .recording
             .as_mut()
-            .filter(|s| s.id == params["id"])
+            .filter(|s| s.owner == owner && s.id == params["id"])
             .ok_or(STALE)?;
+        if matches!(op, "draft" | "discard")
+            && session.receipt.as_deref() != params["receipt"].as_str()
+        {
+            return Err(STALE.into());
+        }
         session.heartbeat = Instant::now();
         match op {
             "pause" => session
@@ -788,18 +937,112 @@ impl Manager {
                 if op == "discard" {
                     return Ok(Value::Null);
                 }
-                let mut data = session.state.data();
-                return Ok(data.draft());
+                let draft = session.state.data().draft();
+                if let Some(receipt) = session.receipt.as_deref() {
+                    self.recorded = Some(Arc::new(Delivery {
+                        nonce: rmt_runtime::storage::unique(),
+                        owner: session.owner.clone(),
+                        id: session.id.clone(),
+                        receipt: receipt.to_owned(),
+                        created: Instant::now(),
+                        draft: draft.clone(),
+                    }));
+                }
+                return Ok(draft);
             }
             _ => return Err(STALE.into()),
         }
-        Ok(session.status())
+        Ok(session.status(self.triggers.stop_keys()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draft_receipt_cannot_extend_expiry_or_survive_reload() {
+        let mut manager = Manager::default();
+        let request = json!({"id":"sample","receipt":"0123456789abcdef"});
+        let original = Instant::now();
+        let delivery = |created| Delivery {
+            nonce: "test".into(),
+            owner: "a".repeat(64),
+            id: "sample".into(),
+            receipt: "0123456789abcdef".into(),
+            created,
+            draft: json!({"events":[{"event":{"name":"press_key"}}]}),
+        };
+        let current = delivery(original);
+        assert!(current.matches(&request));
+        assert_eq!(current.created, original);
+        manager.recorded = Some(Arc::new(current));
+        manager.reload("new");
+        assert!(manager.recorded.is_none());
+        let expired = delivery(original - Duration::from_secs(61));
+        assert!(!expired.matches(&request));
+        manager.recorded = Some(Arc::new(expired));
+        manager.record_tick(|_, _| panic!("过期回执不能恢复采集"));
+        assert!(manager.recorded.is_none());
+    }
+
+    #[test]
+    fn concurrent_recording_requires_an_indicator_before_capture() {
+        let root = std::env::temp_dir().join(rmt_runtime::storage::unique());
+        std::fs::create_dir(&root).unwrap();
+        let registry = Arc::new(Registry::open(&root));
+        let mut manager = Manager::default();
+        let existing = manager.runs.track("running", Some("a"));
+        // 本地测试没有提示能力，也不提供可采集的窗口或事件。
+        let request = json!({"op":"start","id":"session"});
+        let failure = manager
+            .record(&registry, &request, "owner", |_, _| true)
+            .unwrap_err();
+        assert!(failure.contains("持续提示"), "{failure}");
+        assert!(manager.recording.is_none());
+        assert!(!existing.load(Ordering::Acquire));
+        let picker = manager.runs.track("picker", None);
+        let failure = manager
+            .record(&registry, &request, "owner", |_, _| true)
+            .unwrap_err();
+        assert!(failure.contains("窗口选择"), "{failure}");
+        assert!(!picker.load(Ordering::Acquire));
+        drop(manager);
+        drop(registry);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recorder_omits_configured_controls_and_preserves_the_next_interval() {
+        let mut data = Data::new();
+        let mut scheduler = super::super::triggers::Scheduler::default();
+        scheduler.update_backup(
+            &json!({"settings":{"backupStop":"Ctrl+F7","stopRunsKey":"Alt+Esc"}}),
+            false,
+        );
+        data.excluded
+            .extend(scheduler.recording_controls().map(str::to_owned));
+        let backup = json!({"key":"F7","modifiers":["Ctrl"]});
+        let track = json!({"events":[{"action":"key_down","key":"Alt"},
+            {"action":"key_down","key":"Escape"},{"action":"key_up","key":"Escape"},
+            {"action":"key_up","key":"Alt"}]});
+        for (name, args, at) in [
+            ("key_chord", backup, 25),
+            ("input_track", track, 50),
+            ("press_key", json!({"key":"F7"}), 75),
+        ] {
+            data.push(
+                draft::input(&[], None, false, name, args, &Snapshot::default()),
+                at,
+                at,
+                None,
+            );
+        }
+        let draft = data.draft();
+        assert_eq!(draft["events"].as_array().unwrap().len(), 1);
+        assert_eq!(draft["events"][0]["event"]["args"]["key"], "F7");
+        assert_eq!(draft["events"][0]["gapMs"], 75);
+    }
 
     #[test]
     fn desktop_drag_precedes_mid_gesture_focus_and_does_not_repeat_elapsed_time() {

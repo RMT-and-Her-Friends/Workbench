@@ -213,7 +213,7 @@ public static class McpConsoleCheck {
     {env:{...process.env,RMT_TEST_PID:String(app.child.pid)},windowsHide:true,encoding:'utf8',timeout:12000})
   if (result.status!==0) throw result.error ?? new Error(result.stderr)
   const expected=['basic','data','conversation','files','terminal','desktop','input','vision','ocr','uia','http','interaction'].map(n=>'rmt-'+n+'.exe')
-  expected.push('rmt-macro-service.exe','rmt-ai-service.exe')
+  expected.push('rmt-macro-service.exe')
   if (external) expected.push(path.basename(process.execPath))
   assert.deepEqual(result.stdout.trim().split(/\r?\n/).sort(),expected.sort())
   console.log('PASS '+expected.length+' background services running without consoles')
@@ -266,13 +266,11 @@ function reviewDecision(run,{kind,text}){
       run.reviews.push({kind,text})
       return true
     }
-    if(kind==='skills'){
-      const exact=/^仅为本次请求交付以下技能内容？\n发起插件　rmt-chat（[a-f0-9]{64}）\n接收服务　rmt-ai-service · ai\.generate（[a-f0-9]{64}）\n(?:手选使用|允许自动选择)　\/demo:summarize　内容版本 [a-f0-9]{64}\n来源　demo（[a-f0-9]{64}）\n仅本次交付正文及列明的资料。接收服务可读取这些内容，涉及联网时请核对接收方。工具执行仍须单独授权。$/.test(text)
-      run.reviews.push({kind,text})
-      const deny=run.denyReview===kind
-      if(deny)delete run.denyReview
-      return exact&&!deny
-    }
+
+  }
+  if(reviewPipe&&process.env.RMT_TEST_SUITE==='rescue'&&kind==='recovery'){
+    run.reviews.push({kind,text})
+    return typeof text==='string'&&/^确认关闭并重新连接以下服务？\n插件　example-service\n内容指纹　[a-f0-9]{64}\n服务　echo\n实例　/.test(text.replaceAll('\r\n','\n'))
   }
   if(kind==='erase'){
     if(!reviewPipe||process.env.RMT_TEST_SUITE!=='workspace-plugins')return false
@@ -297,7 +295,7 @@ function reviewDecision(run,{kind,text}){
   if(kind==='storage'){
     text=String(text).replaceAll('\r\n','\n')
     const permitted=process.env.RMT_TEST_SUITE==='upgrade-recovery'?['rmt-chat']:
-      process.env.RMT_TEST_SUITE==='workspace-plugins'?['example-chat','plain-editor']:[]
+      process.env.RMT_TEST_SUITE==='workspace-plugins'?['example-notes','plain-editor']:[]
     const target=/\n目标插件　([a-z-]+)\n目标内容指纹　[a-f0-9]{64}\n/.exec(text)?.[1]
     if(!reviewPipe||!permitted.includes(target))return false
     run.reviews.push({kind,text})
@@ -305,27 +303,15 @@ function reviewDecision(run,{kind,text}){
     if(deny)delete run.denyReview
     return !deny
   }
-  if(reviewPipe&&process.env.RMT_TEST_SUITE==='assist'&&typeof text==='string'&&['binding','prepared'].includes(kind)){
-    text=text.replaceAll('\r\n','\n')
+  if(reviewPipe&&process.env.RMT_TEST_SUITE==='macro-archive'&&kind==='prepared'&&typeof text==='string'){
     run.reviews.push({kind,text})
-    const deny=run.denyReview===kind
-    if(deny)delete run.denyReview
-    if(kind==='prepared'){
-      return !deny&&/^确认本次操作？\n请求插件　rmt-macro\n服务　macro\.sendSuggestion\n服务插件　rmt-macro-service\n内容指纹　[a-f0-9]{64}\n仅向以下接收方发送本次核对的内容。可能产生模型费用，不会自动保存或执行建议。\n辅助插件　rmt-macro-adapter\n模型服务　rmt-model-service\n/.test(text)&&
-        /\n地址　http:\/\/127\.0\.0\.1:\d+\/v1\n模型　sample\n(?:编辑辅助|录制整理|定位修复)　[^\n]+\n文字数据　\d+ 字节　截图　[01] 张\n\n如果没有主动核对本次请求，请选择取消。$/.test(text)
+    const expected=run.expectedDraft
+    delete run.expectedDraft
+    const actual=text.replaceAll('\r\n','\n').replace(/内容指纹　[a-f0-9]{64}\n/,'')
+    if(expected?.includes('在本机宏服务私有目录保存原始录制，直到手动删除')){
+      return actual.replace(/\n草稿 [a-f0-9]{64} · [1-9]\d{0,3} 字节\n/,'\n草稿 <本次录制> · <长度> 字节\n')===expected
     }
-    if(deny)return false
-    return /\n消费方　rmt-model-settings　[a-f0-9]{64}\n服务　model v1\n契约　local\.rmt \/ rmt\.model\/v1\n原选择　未选择\n新选择　rmt-model-service　[a-f0-9]{64}\n/.test(text)||
-      /\n消费方　rmt-macro-adapter　[a-f0-9]{64}\n服务通道　macroAssistant\n权限　\["model.infer"\]\n方法　\["targets","generate","generationStatus"\]\n服务　model v1\n契约　local\.rmt \/ rmt\.model\/v1\n原选择　未选择\n新选择　rmt-model-service　[a-f0-9]{64}\n/.test(text)||
-      /\n消费方　rmt-macro-service　[a-f0-9]{64}\n服务通道　macro\n权限　\["macroAssistance.suggest"\]\n方法　\["advisors","suggest"\]\n服务　macroAssistant v1\n契约　local\.rmt \/ rmt\.macro-assistance\/v1\n原选择　未选择\n新选择　rmt-macro-adapter　[a-f0-9]{64}\n/.test(text)
-  }
-  if(reviewPipe&&process.env.RMT_TEST_SUITE==='model-settings'&&kind==='binding'&&typeof text==='string'){
-    text=text.replaceAll('\r\n','\n')
-    const exact=/\n消费方　(?:rmt-model-settings|probe)　[a-f0-9]{64}\n服务　model v1\n契约　local\.rmt \/ rmt\.model\/v1\n原选择　未选择\n新选择　rmt-model-service　[a-f0-9]{64}\n/.test(text)
-    run.reviews.push({kind,text})
-    const deny=run.denyReview===kind
-    if(deny)delete run.denyReview
-    return exact&&!deny
+    return !!expected&&actual===expected
   }
   if(reviewPipe&&process.env.RMT_TEST_SUITE==='service-bindings'&&typeof text==='string'){
     text=text.replaceAll('\r\n','\n')
@@ -401,7 +387,7 @@ function reviewDecision(run,{kind,text}){
     return !denied&&text.includes('发起插件　client-a（')&&text.includes('服务　relay · relay.save（')&&
       text.includes('工具　writer · store/append（')&&text.includes('完整参数　{"text":"client-a"}\n仅交付　artifact\n')
   }
-  const allow=kind==='recovery'?/服务　(?:guard|stall)\n/.test(text):kind!=='enable'||/插件　(?:rmt-[\w-]+|example-service|example-client|example-automation|example-guard|example-observer|example-scheduler|slow-list|example-model|example-chat|example-editor|plain-editor|alternative-workspace|build-test|task-demo|file-events|text-utils|plugin-studio|probe)\n/.test(text)
+  const allow=kind==='recovery'?/服务　(?:guard|stall)\n/.test(text):kind!=='enable'||/插件　(?:rmt-[\w-]+|example-service|example-client|example-automation|example-guard|example-observer|example-scheduler|slow-list|example-model|example-notes|example-editor|plain-editor|alternative-workspace|build-test|task-demo|file-events|text-utils|plugin-studio|probe)\n/.test(text)
   const deny=run.denyReview===kind
   if(deny)delete run.denyReview
   run.reviews.push({kind,text})
@@ -506,7 +492,7 @@ async function launch({ home, port, readyTimeout = 20000, executable=exe, recove
     throw new Error(`${error.message}\nlogs=${JSON.stringify(logs)}`)
   }
   return {
-    ...run, main,denyNextReview:reviewFixture?kind=>{run.denyReview=kind}:undefined,
+    ...run, main,expectDraft:text=>{run.expectedDraft=text},denyNextReview:reviewFixture?kind=>{run.denyReview=kind}:undefined,
     // Windows may drop the DevTools socket during sleep. Never relaunch,
     // select another target, or replay a command to recover an observation.
     async reconnectObserver(){

@@ -10,12 +10,21 @@ export const hotkeyModes = [
   ['hold','松开停止'],['toggle','开关运行']
 ]
 
-export function sameScope(a,b) {
-  if(a===undefined||b===undefined)return true
-  const normalize=v=>typeof v==='string'?{title:v}:v
+// A full title can rule out a substring. Two substrings can coexist.
+export function canOverlap(a,b) {
+  const normalize=v=>typeof v==='string'?{title:v}:v??{}
   const x=normalize(a),y=normalize(b)
-  return x?.title===y?.title && x?.titleContains===y?.titleContains && x?.class===y?.class &&
-    x?.process?.toLowerCase()===y?.process?.toLowerCase()
+  if(x.process&&y.process&&x.process.toLowerCase()!==y.process.toLowerCase())return false
+  if(x.class&&y.class&&x.class!==y.class)return false
+  if(x.title&&y.title)return x.title===y.title
+  return (!x.title||x.title.includes(y.titleContains??''))&&(!y.title||y.title.includes(x.titleContains??''))
+}
+
+export function legacyPeers(rule,items) {
+  if(!rule.enabled||rule.sharing||rule.kind!=='hotkey')return []
+  return items.flatMap(item=>(item.triggers??[]).filter(t=>t.enabled&&t.id!==rule.id&&
+    t.kind==='hotkey'&&t.sharing!=='new'&&t.key===rule.key&&canOverlap(t.window,rule.window))
+    .map(t=>item.name+' · '+hotkeyName(t)+' · '+JSON.stringify(t.window??'任意窗口')))
 }
 
 export function hotkeyName(t) {

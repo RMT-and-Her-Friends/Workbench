@@ -17,8 +17,11 @@ const cargo=(...args)=>execFileSync(env.CARGO||'cargo',args,{
   cwd,env,encoding:'utf8',windowsHide:true,stdio:['ignore','pipe','inherit']
 })
 const read=(base,file)=>readFileSync(path.join(base,file),'utf8')
-const removed=['ai-service','macro-service','chat','macro','macro-assistance','macro-adapter','model-service','model-transport','model-settings']
-const omitted=['sdk/native','crates/tool-executor','ui/kit','packs/workbench','packs/services.json','packs/frontend.json',...removed.map(name=>'packs/'+name)]
+// 只复制宿主直接或间接需要的平台库。新增业务包不能随通配符自动进入精简工作区。
+const platform=new Set(['local-path','window','server'])
+const removed=readdirSync(path.join(root,'packs'),{withFileTypes:true})
+  .filter(entry=>entry.isDirectory()&&entry.name!=='examples'&&!platform.has(entry.name)).map(entry=>entry.name)
+const omitted=['sdk/native','crates/tool-executor','ui/kit','packs/services.json','packs/frontend.json','packs/bundled.json',...removed.map(name=>'packs/'+name)]
 // Cargo prunes unused packages from a partial workspace. The selection must
 // never add a dependency, change its source, update its version or checksum.
 function identities(text){
@@ -28,10 +31,8 @@ function identities(text){
 
 try{
   const paths=['Cargo.toml','Cargo.lock','build.rs','src','crates','sdk','migrations',
-    'packs/bundled.json','packs/examples/service-client','packs/examples/service-provider','conformance/fixtures']
-  for(const name of readdirSync(path.join(root,'packs'))){
-    if(!removed.includes(name)&&existsSync(path.join(root,'packs',name,'Cargo.toml')))paths.push('packs/'+name)
-  }
+    'packs/examples/service-client','packs/examples/service-provider','conformance/fixtures']
+  for(const name of platform)paths.push('packs/'+name)
   for(const file of paths)cpSync(path.join(root,file),path.join(cwd,file),{
     recursive:true,filter:file=>!['target','node_modules','.git'].includes(path.basename(file))&&
       !omitted.includes(path.relative(root,file).split(path.sep).join('/'))
@@ -39,10 +40,14 @@ try{
   for(const file of omitted)assert.ok(!existsSync(path.join(cwd,file)),file)
   const args=['--offline','-p','rmt-workbench']
   const graph=cargo('tree',...args,'--edges','normal,build,dev','--prefix','none')
-  for(const id of [...removed,'service-sdk','tool-executor'])assert.ok(!graph.includes('rmt-'+id+' '),id)
+  // packs/workbench 是外壳源码目录，rmt-workbench 是被测宿主自身。
+  for(const id of [...removed.filter(name=>name!=='workbench'),'service-sdk','tool-executor'])assert.ok(!graph.includes('rmt-'+id+' '),id)
   const original=identities(read(root,'Cargo.lock'))
   for(const id of identities(read(cwd,'Cargo.lock')))assert.ok(original.has(id),id)
   assert.equal(read(cwd,'Cargo.toml'),read(root,'Cargo.toml'))
+  // 共享缓存可能保留完整仓库编译的策略库。用本次临时目录的唯一标记单独编译，确认所有嵌入文件都在副本内。
+  cargo('rustc','--offline','--locked','-p','rmt-tool-contract','--lib','--','--cfg',
+    'independent_host="'+path.basename(cwd)+'"')
   cargo('build',...args,'--locked','--bins')
   const test='host::headless::'
   const output=cargo('test',...args,'--locked','--bin','rmt-workbench','--',test,'--test-threads=1')

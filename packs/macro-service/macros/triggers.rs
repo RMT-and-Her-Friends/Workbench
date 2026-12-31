@@ -2,6 +2,7 @@
 //! scheduling owns its hotkeys; the emergency listener runs independently.
 mod calendar;
 mod period;
+mod preferences;
 mod shortcuts;
 use super::{
     Runs, Stops,
@@ -86,9 +87,10 @@ fn empty_calendar(b: &Binding) -> bool {
 }
 
 pub(super) fn bindings(lib: &Value) -> Result<Vec<Binding>, String> {
+    preferences::commands(lib)?;
+    let backup = preferences::backup(lib)?;
     let mut result = vec![];
     let mut ids = HashSet::new();
-    let mut keys: HashMap<String, Vec<Option<Value>>> = HashMap::new();
     for item in lib["items"].as_array().ok_or(INVALID)? {
         if item.get("maxRunSeconds").is_some() {
             if item["kind"] != "macro" {
@@ -120,19 +122,11 @@ pub(super) fn bindings(lib: &Value) -> Result<Vec<Binding>, String> {
                 }
                 Some("hotkey") => {
                     let shortcut = Shortcut::parse(t)?;
-                    if enabled {
-                        let name = &shortcut.name;
-                        let scopes = keys.entry(name.clone()).or_default();
-                        if name == STOP
-                            || scopes.iter().any(|prior| {
-                                prior.is_none()
-                                    || shortcut.window.is_none()
-                                    || prior == &shortcut.window
-                            })
-                        {
-                            return Err(format!("快捷键 {name} 已绑定或保留，请换一个。"));
-                        }
-                        scopes.push(shortcut.window.clone());
+                    if enabled && backup == Some(shortcut.name.as_str()) {
+                        return Err("此快捷键已设为备用急停键。".into());
+                    }
+                    if enabled && shortcut.name.eq_ignore_ascii_case(STOP) {
+                        return Err(format!("快捷键 {STOP} 保留给紧急停止。"));
                     }
                     Source::Hotkey(shortcut)
                 }
@@ -372,7 +366,12 @@ pub(super) struct Scheduler {
     denied: HashMap<String, String>,
     grants: HashMap<String, std::collections::BTreeSet<String>>,
     pub(super) stops: Stops,
-    listener: Option<Emergency>,
+    listener: Emergency,
+    backup_stop: Option<String>,
+    controls: HashMap<String, preferences::Command>,
+    control_boundary: u64,
+    paused_runs: HashMap<String, Vec<std::sync::Weak<super::RunControl>>>,
+    control_errors: HashMap<String, String>,
     keys: Hotkeys,
     shortcuts: Shortcuts,
     pub(super) startup_revision: Option<String>,
@@ -380,27 +379,32 @@ pub(super) struct Scheduler {
     calendar_tick: Option<Instant>,
     samples: Vec<Sample>,
     emergency: bool,
-    // A user pause (including emergency stop) belongs to the workbench
-    // session. Recording temporarily suspends triggers for its own lifetime.
+    pause_file: Option<std::path::PathBuf>,
+    pause_error: bool,
     user_paused: bool,
     recording: bool,
     reservation: Option<Arc<AtomicBool>>,
-    offers: HashMap<String, Offer>,
+    offers: HashMap<String, Vec<Offer>>,
 }
 
 impl Drop for Scheduler {
     fn drop(&mut self) {
         self.cancel_samples();
+        self.shortcuts.unsubscribe(&mut self.keys);
     }
 }
 
 impl Scheduler {
     pub(super) fn reload(&mut self) {
         let user_paused = self.user_paused;
+        let pause_file = self.pause_file.take();
+        let pause_error = self.pause_error;
         let stops = self.stops.clone();
         *self = Self::default();
         self.stops = stops;
         self.user_paused = user_paused;
+        self.pause_file = pause_file;
+        self.pause_error = pause_error;
     }
 
     fn paused(&self) -> bool {
@@ -437,6 +441,10 @@ impl Scheduler {
         false
     }
 
+    pub fn listening(&self) -> bool {
+        self.active() || !self.controls.is_empty()
+    }
+
     pub fn active(&self) -> bool {
         // Even the last one-shot can still start a run until its ticket is
         // claimed or expires. Keep pumping the emergency key in that gap.
@@ -455,12 +463,11 @@ impl Scheduler {
     }
     pub fn arm(&mut self, running: bool) -> bool {
         let needed = self.active() || running || self.recording;
-        if needed && !self.emergency {
-            self.listener = Emergency::listen();
-            self.emergency = self.listener.is_some();
-        } else if !needed && self.emergency {
-            self.listener = None;
-            self.emergency = false;
+        if !needed
+            || !self.emergency
+            || (self.backup_stop.is_some() && self.listener.keys().len() < 2)
+        {
+            self.emergency = self.listener.set(needed, self.backup_stop.as_deref());
         }
         self.emergency
     }
@@ -488,14 +495,6 @@ impl Scheduler {
         self.startup_revision = None;
         // Keep the phase and baseline when autosaving unrelated edits.
         let mut previous = std::mem::take(&mut self.watches);
-        for watch in &previous {
-            if let Source::Hotkey(k) = &watch.binding.source
-                && watch.gesture.registered
-                && (paused || !bindings.contains(&watch.binding))
-            {
-                self.keys.unregister(&k.name);
-            }
-        }
         for binding in bindings {
             let permitted = self.grants.get(&binding.owner).cloned().unwrap_or_default();
             let old = previous
@@ -519,9 +518,7 @@ impl Scheduler {
                 s.cancel.store(true, Ordering::Release);
             }
         }
-        if self.watches.is_empty() && self.denied.is_empty() {
-            self.user_paused = false;
-        }
+
         self.arm(running);
     }
 
@@ -532,12 +529,21 @@ impl Scheduler {
     }
 
     #[cfg(any(windows, test))]
-    pub(super) fn set_recording(&mut self, recording: bool) -> bool {
+    pub(super) fn set_recording(&mut self, recording: bool, running: bool) {
         let was_paused = self.paused();
         self.recording = recording;
-        // Recording and active runs are mutually exclusive.
-        self.update_pause(was_paused, false);
-        self.emergency
+        self.update_pause(was_paused, running);
+    }
+
+    pub(super) fn stop_keys(&self) -> &[String] {
+        self.listener.keys()
+    }
+
+    #[cfg(windows)]
+    pub(super) fn recording_controls(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(STOP)
+            .chain(self.backup_stop.as_deref())
+            .chain(self.controls.keys().map(String::as_str))
     }
 
     fn update_pause(&mut self, was_paused: bool, running: bool) {
@@ -572,7 +578,9 @@ impl Scheduler {
             if !matches!(b.source, Source::Startup) {
                 continue;
             }
-            if runs.busy(Some(&b.owner)) || self.offers.contains_key(&b.owner) {
+            if runs.tasks.instances.available(&b.owner)
+                <= self.offers.get(&b.owner).map_or(0, Vec::len)
+            {
                 emit(
                     "macro.skipped",
                     skipped(&b.owner, &b.id, "同一宏已启动或正在等待启动"),
@@ -584,14 +592,11 @@ impl Scheduler {
                 "macro.trigger",
                 json!({"id":id,"triggerId":b.id,"macroId":b.owner}),
             );
-            self.offers.insert(
-                b.owner.clone(),
-                Offer {
-                    ticket: id,
-                    trigger_id: b.id.clone(),
-                    at: Instant::now(),
-                },
-            );
+            self.offers.entry(b.owner.clone()).or_default().push(Offer {
+                ticket: id,
+                trigger_id: b.id.clone(),
+                at: Instant::now(),
+            });
         }
         self.arm(runs.running());
     }
@@ -632,27 +637,40 @@ impl Scheduler {
                 pending.push(&w.binding.id);
             }
         }
-        json!({"paused":self.paused(),"emergency":self.emergency,"errors":errors,"pending":pending,"expired":expired,"next":next})
+        json!({"paused":self.paused(),"emergency":self.emergency,"stopKeys":self.stop_keys(),"pauseWriteFailed":self.pause_error,"controlErrors":self.control_errors,"errors":errors,"pending":pending,"expired":expired,"next":next})
     }
 
     fn accept(&mut self, id: &str, owner: &str) -> Option<Offer> {
-        if self.offers.get(owner)?.ticket != id {
-            return None;
+        let offers = self.offers.get_mut(owner)?;
+        let index = offers.iter().position(|o| o.ticket == id)?;
+        let offer = offers.remove(index);
+        if offers.is_empty() {
+            self.offers.remove(owner);
         }
-        let offer = self.offers.remove(owner)?;
         (offer.at.elapsed() < OFFER_TTL).then_some(offer)
     }
 
-    pub(super) fn discard(&mut self, owner: &str) {
-        self.offers.remove(owner);
+    pub(super) fn discard(&mut self, owner: &str, ticket: &str) {
+        self.retain_offers(owner, |offer| offer.ticket != ticket);
+    }
+
+    fn retain_offers(&mut self, owner: &str, keep: impl Fn(&Offer) -> bool) {
+        if let Some(offers) = self.offers.get_mut(owner) {
+            offers.retain(keep);
+            if offers.is_empty() {
+                self.offers.remove(owner);
+            }
+        }
     }
 
     fn expire_offers(&mut self, now: Instant, runs: &Runs) -> bool {
         if self.offers.is_empty() {
             return false;
         }
-        self.offers
-            .retain(|_, offer| now.duration_since(offer.at) < OFFER_TTL);
+        self.offers.retain(|_, offers| {
+            offers.retain(|offer| now.duration_since(offer.at) < OFFER_TTL);
+            !offers.is_empty()
+        });
         if self.active() {
             return false;
         }
@@ -678,17 +696,33 @@ impl Scheduler {
         let offer = self
             .accept(key(ticket)?, owner)
             .ok_or("触发已取消或过期。")?;
-        let trigger = library["items"]
+        let item = library["items"]
             .as_array()
             .and_then(|items| items.iter().find(|item| item["id"] == owner))
-            .and_then(|item| item["triggers"].as_array())
+            .ok_or("触发宏已变更，请重新触发。")?;
+        let trigger = item["triggers"]
+            .as_array()
             .and_then(|triggers| {
                 triggers
                     .iter()
                     .find(|t| t["id"] == offer.trigger_id && t["enabled"] == true)
             })
             .ok_or("触发器已变更，请重新触发。")?;
-        let prepared = build(trigger.get("args").cloned(), runtime_limit(trigger)?)?;
+        let mut args = trigger.get("args").cloned();
+        if let Some(link) = trigger.get("linkedPresetId") {
+            use super::action::Definition;
+            let overrides = match args {
+                Some(Value::Object(map)) => map,
+                None => Default::default(),
+                _ => return Err("触发参数必须为对象。".into()),
+            };
+            args = Some(Value::Object(Definition::overlay(
+                Definition::parse(item)?.as_ref(),
+                Some(key(link)?),
+                overrides,
+            )?));
+        }
+        let prepared = build(args, runtime_limit(trigger)?)?;
         // A large call tree may take long enough to lose the original
         // foreground window or see a hold released during preflight.
         if offer.at.elapsed() >= OFFER_TTL {
@@ -718,14 +752,19 @@ impl Scheduler {
         self.launch(params, owner, lib).map(|(args, _)| args)
     }
 
-    pub(super) fn started_job(&mut self, owner: &str, id: &str, automatic: bool) {
-        self.mark_toggle_boundary(owner);
+    pub(super) fn started_job(&mut self, owner: &str, id: &str, automatic: bool, available: usize) {
         self.shortcuts.started(owner, id, automatic);
-        self.started(owner);
+        self.mark_boundary(id);
+        self.started(owner, available);
     }
 
-    pub fn started(&mut self, owner: &str) {
-        // A manual start supersedes any outstanding offer for this macro.
+    pub fn started(&mut self, owner: &str, available: usize) {
+        if available > 0 {
+            if let Some(pending) = self.offers.get_mut(owner) {
+                pending.truncate(available);
+            }
+            return;
+        }
         self.offers.remove(owner);
         for sample in &mut self.samples {
             if sample.owner == owner {
@@ -737,10 +776,11 @@ impl Scheduler {
     // Event cursors are opaque. Even a run entirely between two probes may
     // have changed the source. Ask for its current cursor immediately, without
     // replaying the busy interval or skipping a whole idle polling interval.
-    pub fn finished(&mut self, owner: &str) -> bool {
+    pub fn finished(&mut self, owner: &str, id: &str) -> bool {
         // A still-queued stop must never become a fresh start after reaping.
-        self.mark_toggle_boundary(owner);
-        self.shortcuts.finished(owner);
+        self.mark_boundary(id);
+        self.shortcuts.finished(id);
+        self.refresh_shortcuts(true);
         if self.paused() {
             return false;
         }
@@ -767,8 +807,8 @@ impl Scheduler {
         changed
     }
 
-    // Advance every clock, including those belonging to busy macros. Prefer
-    // the hotkey when several sources on one macro coincide.
+    // Advance every clock, including those belonging to busy macros. The
+    // order in the saved library allocates remaining slots within each owner.
     fn dispatch(
         &mut self,
         now: Instant,
@@ -778,8 +818,6 @@ impl Scheduler {
         runs: &Runs,
         mut emit: impl FnMut(&str, Value),
     ) {
-        let mut slots = HashMap::new();
-        let mut due = Vec::new();
         let mut changed = false;
         for (i, watch) in self.watches.iter_mut().enumerate() {
             if watch.expired() {
@@ -796,28 +834,21 @@ impl Scheduler {
                 continue;
             };
             let b = &watch.binding;
-            if runs.busy(Some(&b.owner)) {
-                emit("macro.skipped", skipped(&b.owner, &b.id, "同一宏正在运行"));
+            let count = self.offers.get(&b.owner).map_or(0, Vec::len);
+            if count >= runs.tasks.instances.available(&b.owner) {
+                emit(
+                    "macro.skipped",
+                    skipped(&b.owner, &b.id, super::instances::FULL),
+                );
                 continue;
             }
-            let slot = *slots.entry(&b.owner).or_insert(due.len());
-            if slot == due.len() {
-                due.push((b, at));
-            } else if matches!(b.source, Source::Hotkey(_)) {
-                due[slot] = (b, at);
-            }
-        }
-        for (b, at) in due {
             let id = storage::unique();
             let event = json!({"id":id,"macroId":b.owner,"triggerId":b.id});
-            self.offers.insert(
-                b.owner.clone(),
-                Offer {
-                    ticket: id,
-                    trigger_id: b.id.clone(),
-                    at,
-                },
-            );
+            self.offers.entry(b.owner.clone()).or_default().push(Offer {
+                ticket: id,
+                trigger_id: b.id.clone(),
+                at,
+            });
             emit("macro.trigger", event);
         }
         if changed {
@@ -954,8 +985,8 @@ impl Scheduler {
         if emergency {
             crate::journal::record("macro", "warn", "", "已紧急停止全部宏", Value::Null);
         }
-        if emergency && !self.watches.is_empty() {
-            self.pause(true, runs.running());
+        if emergency {
+            let _ = self.set_user_pause(true, runs.running());
             emit("macro.triggers", self.status());
         }
     }
@@ -969,16 +1000,32 @@ impl Scheduler {
         mut emit: impl FnMut(&str, Value),
     ) {
         self.shortcuts.releases(runs, Hotkeys::held);
-        let key_status = self.refresh_shortcuts(false);
-        let messages = self.keys.drain();
+        let groups = self.paused_runs.len();
+        self.paused_runs.retain(|_, jobs| {
+            jobs.retain(|job| job.strong_count() > 0);
+            !jobs.is_empty()
+        });
+        let key_status = self.refresh_shortcuts(groups != self.paused_runs.len());
+        let messages = match self.keys.drain_checked() {
+            Ok(events) => events,
+            Err(_) => {
+                self.shortcuts.stop_controlled(runs);
+                self.offers.clear();
+                for w in &mut self.watches {
+                    w.gesture.reset();
+                }
+                return;
+            }
+        };
+        let changed = self.control_keys(&messages, runs);
         let now = Instant::now();
-        if self.expire_offers(now, runs) || key_status {
+        if self.expire_offers(now, runs) || key_status || changed {
             emit("macro.triggers", self.status());
         }
+        let pressed = self.shortcuts_due(now, &messages, runs, Hotkeys::held);
         if !self.active() {
             return;
         }
-        let pressed = self.shortcuts_due(now, &messages, runs, Hotkeys::held);
         let (edges, mut changed) = self.collect_samples(now, |w| Ok(w.detector(registry)?.source));
         changed |= self.start_samples(now, runs, |w, busy| Sample::start(w, busy, registry));
         if changed {
@@ -1070,7 +1117,9 @@ mod tests {
             let watch = monitor(owner, owner, owner);
             scheduler.samples.push(reading(&watch, false, now, None));
             scheduler.watches.push(watch);
-            scheduler.offers.insert(owner.into(), offer(owner, now));
+            scheduler
+                .offers
+                .insert(owner.into(), vec![offer(owner, now)]);
         }
         scheduler.skip_pending(|owner| owner == "b");
         assert!(scheduler.offers.contains_key("a"));
@@ -1111,10 +1160,14 @@ mod tests {
         assert!(!changed);
         assert_eq!(edges.len(), 3);
         let mut fired = vec![];
-        s.dispatch(now, None, &[], &edges, &runs, |_, v| {
-            fired.push(v["triggerId"].clone())
+        let mut skipped = vec![];
+        s.dispatch(now, None, &[], &edges, &runs, |event, v| match event {
+            "macro.trigger" => fired.push(v["triggerId"].clone()),
+            "macro.skipped" => skipped.push(v["triggerId"].clone()),
+            _ => panic!("unexpected event {event}"),
         });
         assert_eq!(fired, vec![json!("first"), json!("third")]);
+        assert_eq!(skipped, vec![json!("second")]);
         s.start_samples(now, &runs, |w, busy| Ok(reading(w, busy, now, None)));
         assert_eq!(ids(&s), ["slow", "waiting"]);
         release.send(()).unwrap();
@@ -1184,8 +1237,8 @@ mod tests {
             };
             Ok(reading(w, busy, at, None))
         });
-        s.started("busy");
-        assert!(!s.finished("busy"));
+        s.started("busy", 0);
+        assert!(!s.finished("busy", "job"));
         completed(&s.samples);
         let (edges, changed) = s.collect_samples(now, |w| {
             Ok(if w.binding.id == "d" { "v2" } else { "v1" }.into())
@@ -1288,7 +1341,7 @@ mod tests {
         scheduler.emergency = true;
         let now = Instant::now();
         scheduler.dispatch(now, Some((date, 540)), &[], &[], &runs, |_, _| {});
-        let ticket = scheduler.offers["m"].ticket.clone();
+        let ticket = scheduler.offers["m"][0].ticket.clone();
         assert!(scheduler.watches[0].expired());
         assert!(scheduler.active() && scheduler.emergency);
         assert!(!scheduler.expire_offers(now + OFFER_TTL - Duration::from_millis(1), &runs));
@@ -1300,7 +1353,9 @@ mod tests {
         // No request from the WebView. The scheduler must eventually sleep.
         scheduler.user_paused = false;
         scheduler.emergency = true;
-        scheduler.offers.insert("m".into(), offer("unclaimed", now));
+        scheduler
+            .offers
+            .insert("m".into(), vec![offer("unclaimed", now)]);
         assert!(scheduler.expire_offers(now + OFFER_TTL, &runs));
         assert!(scheduler.offers.is_empty());
         assert!(!scheduler.active() && !scheduler.emergency);
@@ -1434,7 +1489,7 @@ mod tests {
             cancel: cancelled.clone(),
             worker: thread::spawn(move || event("stale").map(|(s, v)| (s, v, Instant::now()))),
         });
-        scheduler.started("m");
+        scheduler.started("m", 0);
         assert!(scheduler.samples[0].suppressed);
         manager.runs.track("short", Some("m"));
         while !manager.runs.by_id["short"].thread.is_finished() {
@@ -1458,14 +1513,14 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_enabled_hotkeys_reserved_keys_and_unsafe_delays_are_rejected() {
+    fn duplicate_hotkeys_are_allowed_but_reserved_keys_and_unsafe_delays_are_rejected() {
         let mut lib = json!({"items":[{"id":"a","kind":"macro","triggers":[
             {"id":"t1","enabled":true,"kind":"hotkey","key":"F8"}]},
             {"id":"b","kind":"macro","triggers":[
             {"id":"t2","enabled":false,"kind":"hotkey","key":"F8"}]}]});
         assert_eq!(bindings(&lib).unwrap().len(), 1);
         lib["items"][1]["triggers"][0]["enabled"] = json!(true);
-        assert!(bindings(&lib).is_err());
+        assert_eq!(bindings(&lib).unwrap().len(), 2);
         lib["items"][1]["triggers"][0]["key"] = json!(STOP);
         assert!(bindings(&lib).is_err());
         for delay in [0, 86401] {
@@ -1479,7 +1534,46 @@ mod tests {
     }
 
     #[test]
-    fn simultaneous_triggers_fire_once_per_free_macro_without_catching_up() {
+    fn separate_tickets_for_one_macro_keep_their_own_origin_and_slot() {
+        let mut scheduler = Scheduler::default();
+        let runs = Runs::default();
+        let lib = json!({"items":[{"id":"a","kind":"macro","maxInstances":2,"triggers":[
+            {"id":"first","kind":"interval","enabled":true,"seconds":1},
+            {"id":"second","kind":"interval","enabled":true,"seconds":1},
+            {"id":"third","kind":"interval","enabled":true,"seconds":1}
+        ]}]});
+        runs.tasks.instances.configure(&lib);
+        scheduler.watches = bindings(&lib)
+            .unwrap()
+            .into_iter()
+            .map(Watch::new)
+            .collect();
+        let mut tickets = vec![];
+        let mut skipped = vec![];
+        let now = Instant::now() + Duration::from_secs(2);
+        scheduler.dispatch(now, None, &[], &[], &runs, |event, row| match event {
+            "macro.trigger" => tickets.push(row["id"].as_str().unwrap().to_owned()),
+            "macro.skipped" => skipped.push(row["triggerId"].clone()),
+            _ => panic!("unexpected event {event}"),
+        });
+        assert_eq!(skipped, vec![json!("third")]);
+        assert_eq!(tickets.len(), 2);
+        assert_eq!(
+            scheduler.accept(&tickets[0], "a").unwrap().trigger_id,
+            "first"
+        );
+        let _first = runs.tasks.instances.acquire("a").unwrap();
+        scheduler.started_job("a", "job", true, runs.tasks.instances.available("a"));
+        assert!(scheduler.accept(&tickets[0], "a").is_none());
+        assert_eq!(
+            scheduler.accept(&tickets[1], "a").unwrap().trigger_id,
+            "second"
+        );
+        assert!(scheduler.offers.is_empty());
+    }
+
+    #[test]
+    fn simultaneous_triggers_use_user_order_without_catching_up() {
         let mut s = Scheduler::default();
         let interval = Duration::from_secs(2);
         for name in ["a", "b"] {
@@ -1497,10 +1591,19 @@ mod tests {
         runs.track("picker", None);
         let now = Instant::now() + interval;
         let mut events = Vec::new();
-        s.dispatch(now, None, &["t".into()], &[], &runs, |_, e| events.push(e));
+        let mut initial_skips = vec![];
+        s.dispatch(now, None, &["t".into()], &[], &runs, |name, e| {
+            if name == "macro.skipped" {
+                initial_skips.push(e);
+            } else {
+                events.push(e);
+            }
+        });
+        assert_eq!(initial_skips.len(), 1);
+        assert_eq!(initial_skips[0]["triggerId"], "t");
         assert_eq!(events.len(), 2);
         assert_eq!(events[0]["macroId"], "a");
-        assert_eq!(events[0]["triggerId"], "t");
+        assert_eq!(events[0]["triggerId"], "a");
         assert_eq!(events[1]["macroId"], "b");
         let ticket = |i: usize| events[i]["id"].as_str().unwrap();
         assert!(s.accept(ticket(0), "b").is_none());
@@ -1509,10 +1612,10 @@ mod tests {
             {"id":"a","enabled":true,"args":{"x":1}},
             {"id":"t","enabled":true,"args":{"x":2}}
         ]}]});
-        let forged = json!({"trigger":ticket(0),"triggerId":"a","args":{"x":3}});
+        let forged = json!({"trigger":ticket(0),"triggerId":"t","args":{"x":3}});
         assert_eq!(
             s.arguments(&forged, "a", &library).unwrap(),
-            Some(json!({"x":2}))
+            Some(json!({"x":1}))
         );
         assert!(s.arguments(&forged, "a", &library).is_err());
         assert_eq!(
@@ -1537,17 +1640,33 @@ mod tests {
             },
         );
         assert_eq!(skipped.len(), 2);
-        assert!(
-            skipped
-                .iter()
-                .all(|event| event["macroId"] == "a" && event["reason"] == "同一宏正在运行")
-        );
+        assert!(skipped.iter().all(
+            |event| event["macroId"] == "a" && event["reason"] == super::super::instances::FULL
+        ));
         assert_eq!(next.len(), 1);
         assert_eq!(next[0]["macroId"], "b");
         drop(runs);
         s.dispatch(now + interval, None, &[], &[], &Runs::default(), |_, _| {
             panic!("replayed")
         });
+    }
+
+    #[test]
+    fn linked_preset_trigger_uses_saved_identity_and_overrides_only() {
+        let mut scheduler = Scheduler::default();
+        let mut lib = json!({"items":[{"id":"m","kind":"macro","action":{"enabled":false,
+          "inputs":[{"name":"x","type":"number"},{"name":"y","type":"boolean"}],
+          "presets":[{"id":"p","name":"常用","args":{"x":5,"y":true}}]},
+          "triggers":[{"id":"t","enabled":true,"linkedPresetId":"p","args":{"y":false}}]}]});
+        let mut launch = |library: &Value| {
+            scheduler
+                .offers
+                .insert("m".into(), vec![offer("ticket", Instant::now())]);
+            scheduler.arguments(&json!({"trigger":"ticket","args":{"x":99}}), "m", library)
+        };
+        assert_eq!(launch(&lib).unwrap(), Some(json!({"x":5,"y":false})));
+        lib["items"][0]["action"]["presets"][0]["id"] = json!("other");
+        assert!(launch(&lib).is_err());
     }
 
     #[test]
@@ -1562,7 +1681,7 @@ mod tests {
         let mut start = |lib: &Value| {
             scheduler
                 .offers
-                .insert("m".into(), offer("ticket", Instant::now()));
+                .insert("m".into(), vec![offer("ticket", Instant::now())]);
             let args = scheduler.arguments(&params, "m", lib)?;
             crate::macro_engine::Engine::from_target(lib, "m", vec![], args)?.run(|_| true)
         };
@@ -1578,17 +1697,17 @@ mod tests {
         let mut s = Scheduler::default();
         let now = Instant::now();
         s.offers
-            .insert("a".into(), offer("old", now - Duration::from_secs(3)));
+            .insert("a".into(), vec![offer("old", now - Duration::from_secs(3))]);
         assert!(s.accept("old", "a").is_none());
-        s.offers.insert("a".into(), offer("new", now));
+        s.offers.insert("a".into(), vec![offer("new", now)]);
         assert!(s.accept("old", "a").is_none());
         assert!(s.accept("new", "a").is_some());
-        s.offers.insert("a".into(), offer("first", now));
-        s.offers.insert("b".into(), offer("second", now));
-        s.started("a");
+        s.offers.insert("a".into(), vec![offer("first", now)]);
+        s.offers.insert("b".into(), vec![offer("second", now)]);
+        s.started("a", 0);
         assert!(s.accept("first", "a").is_none());
         assert!(s.accept("second", "b").is_some());
-        s.offers.insert("a".into(), offer("third", now));
+        s.offers.insert("a".into(), vec![offer("third", now)]);
         s.configure(vec![], false);
         assert!(s.accept("third", "a").is_none());
     }
@@ -1684,7 +1803,7 @@ mod tests {
                 let mut scheduler = Scheduler::default();
                 scheduler.configure(vec![timer()], false);
                 scheduler.pause(before, false);
-                scheduler.set_recording(true);
+                scheduler.set_recording(true, false);
                 scheduler.configure(vec![timer()], false);
                 assert!(!scheduler.active());
                 if during {
@@ -1695,7 +1814,7 @@ mod tests {
                     scheduler.reload();
                     scheduler.configure(vec![timer()], false);
                 } else {
-                    scheduler.set_recording(false);
+                    scheduler.set_recording(false, false);
                 }
                 assert_eq!(scheduler.paused(), before || during);
                 assert_eq!(scheduler.active(), !before && !during);
@@ -1724,7 +1843,7 @@ mod tests {
             manager
                 .triggers
                 .offers
-                .insert("m".into(), offer("old", Instant::now()));
+                .insert("m".into(), vec![offer("old", Instant::now())]);
             manager.reload("last");
             assert!(manager.triggers.offers.is_empty());
             assert!(manager.triggers.watches.is_empty());
@@ -1790,8 +1909,7 @@ mod tests {
                 .handle(
                     &root,
                     &registry,
-                    &request.method,
-                    &request.params,
+                    (&request.method, &request.params, message.scope.as_deref()),
                     message.start,
                     |_, _| true,
                 )
@@ -1820,8 +1938,10 @@ mod tests {
         s.watches
             .push(watch(Source::Interval(Duration::from_secs(1))));
         s.emergency = true;
-        s.offers.insert("c".into(), offer("third", Instant::now()));
-        s.offers.insert("d".into(), offer("fourth", Instant::now()));
+        s.offers
+            .insert("c".into(), vec![offer("third", Instant::now())]);
+        s.offers
+            .insert("d".into(), vec![offer("fourth", Instant::now())]);
         runs.stop_all();
         s.interrupted(true, &runs, |name, status| {
             assert_eq!(name, "macro.triggers");

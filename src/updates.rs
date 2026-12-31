@@ -1,5 +1,6 @@
 //! Only the workbench UI can submit an update. Nothing here is an MCP tool.
 //! A single worker owns a bounded upload and the exact bytes reviewed by the user.
+pub(crate) mod candidate;
 mod online;
 pub(crate) mod trial;
 use crate::{
@@ -40,7 +41,15 @@ fn check_handshake(api: u32, method: &str, params: &Value) -> Result<(), String>
     Ok(())
 }
 
+struct Handover {
+    previous: Frontend,
+    source: String,
+    workspaces: serde_json::Map<String, Value>,
+    destination: Option<String>,
+}
+
 pub(crate) struct Interface {
+    handover: Option<Handover>,
     page: Frontend,
     pub(crate) confirmed: bool,
 }
@@ -50,14 +59,76 @@ impl Interface {
         // Even the shipped workbench is now an independent plugin. Only
         // the embedded recovery page is exempt from the startup handshake.
         let confirmed = page.recovery();
-        Self { page, confirmed }
+        Self {
+            page,
+            confirmed,
+            handover: None,
+        }
+    }
+    fn switch(
+        &mut self,
+        home: &Path,
+        epoch: &str,
+        digest: &str,
+        workspaces: &Value,
+    ) -> Result<Value, String> {
+        if !self.confirmed || self.handover.is_some() {
+            return Err("当前工作台还未就绪。".into());
+        }
+        let workspaces = workspaces.as_object().ok_or(INVALID)?.clone();
+        let next = Frontend::pending(home, digest)?;
+        self.handover = Some(Handover {
+            previous: std::mem::replace(&mut self.page, next),
+            source: epoch.to_owned(),
+            workspaces,
+            destination: None,
+        });
+        self.confirmed = false;
+        Ok(json!({"switching":true}))
+    }
+    fn handshake(&mut self, home: &Path, epoch: &str) -> Result<Value, String> {
+        if let Some(change) = self.handover.as_mut() {
+            if epoch.is_empty()
+                || epoch == change.source
+                || change.destination.as_deref().is_some_and(|id| id != epoch)
+            {
+                return Err(EXPIRED.into());
+            }
+            change.destination = Some(epoch.to_owned());
+            let mut info = self.status();
+            info["switching"] = true.into();
+            return Ok(info);
+        }
+        self.ready(home)
+    }
+    fn mounted(&mut self, home: &Path, epoch: &str, workspaces: &Value) -> Result<Value, String> {
+        let change = self
+            .handover
+            .as_ref()
+            .filter(|h| h.destination.as_deref() == Some(epoch))
+            .ok_or(EXPIRED)?;
+        let mounted = workspaces.as_object().ok_or(INVALID)?;
+        if change
+            .workspaces
+            .iter()
+            .any(|(name, identity)| mounted.get(name) != Some(identity))
+        {
+            return Err("新外壳未接回原工作区。".into());
+        }
+        let result = self.ready(home)?;
+        self.handover = None;
+        Ok(result)
     }
     pub(crate) fn fallback(&mut self, root: &Path) {
         if self.confirmed {
             return;
         }
         let _ = self.page.failed(root);
-        self.page.rescue();
+        if let Some(change) = self.handover.take() {
+            self.page = change.previous;
+        } else {
+            self.page.rescue();
+        }
         self.confirmed = true;
     }
     pub(crate) fn asset(&self, path: &str) -> Option<std::borrow::Cow<'static, [u8]>> {
@@ -65,6 +136,9 @@ impl Interface {
             return rmt_workbench::shell::asset(path).map(std::borrow::Cow::Borrowed);
         }
         self.page.asset(path)
+    }
+    pub(crate) fn in_recovery(&self) -> bool {
+        self.confirmed && self.page.recovery()
     }
     fn status(&self) -> Value {
         self.page.status()
@@ -149,6 +223,7 @@ pub(crate) struct Service {
     ui: Arc<Mutex<Interface>>,
     extensions: Arc<Extensions>,
     upload: Option<Upload>,
+    switchable: Option<String>,
     online: online::Online,
 }
 impl Service {
@@ -162,6 +237,7 @@ impl Service {
             ui,
             extensions,
             upload: None,
+            switchable: None,
             online: online::Online::default(),
         }
     }
@@ -179,11 +255,40 @@ impl Service {
     }
     pub(crate) fn handle(&mut self, epoch: &str, method: &str, p: &Value) -> Result<Value, String> {
         self.expire();
+        if self.ui.lock().unwrap().handover.is_some()
+            && !matches!(
+                method,
+                "updates.handshake" | "updates.status" | "updates.mounted"
+            )
+        {
+            return Err("正在切换工作台，请稍后重试。".into());
+        }
         match method {
+            "updates.switchUI" => {
+                let digest = self
+                    .switchable
+                    .as_deref()
+                    .filter(|value| p["sha256"] == *value)
+                    .ok_or(EXPIRED)?;
+                let reply =
+                    self.ui
+                        .lock()
+                        .unwrap()
+                        .switch(&self.home, epoch, digest, &p["workspaces"])?;
+                self.switchable = None;
+                return Ok(reply);
+            }
+            "updates.mounted" => {
+                return self
+                    .ui
+                    .lock()
+                    .unwrap()
+                    .mounted(&self.home, epoch, &p["workspaces"]);
+            }
             "updates.ready" | "updates.handshake" => {
                 let mut ui = self.ui.lock().unwrap();
                 check_handshake(ui.page.api(), method, p)?;
-                return ui.ready(&self.home);
+                return ui.handshake(&self.home, epoch);
             }
             "updates.settings" => return self.settings(p),
             "updates.check" => return self.check(p),
@@ -199,7 +304,7 @@ impl Service {
             "updates.status" => {
                 let ui = self.ui.lock().unwrap().status();
                 return Ok(json!({"ui":ui,
-                "frontend":frontend::status(&self.home),"plugins":self.extensions.package_list()}));
+                "switchable":self.switchable,"frontend":frontend::status(&self.home),"plugins":self.extensions.package_list()}));
             }
             "updates.begin" => {
                 let upload = Upload::begin(epoch, p)?;
@@ -212,8 +317,15 @@ impl Service {
                 let stamp = p["stamp"].as_str().ok_or(INVALID)?;
                 return self.extensions.change_package(name, stamp, None);
             }
-            "updates.rollbackUI" => return frontend::rollback(&self.home),
-            "updates.resetUI" => return frontend::reset(&self.home),
+            "updates.rollbackUI" | "updates.resetUI" => {
+                let reply = if method == "updates.rollbackUI" {
+                    frontend::rollback(&self.home)
+                } else {
+                    frontend::reset(&self.home)
+                }?;
+                self.switchable = None;
+                return Ok(reply);
+            }
             _ => {}
         }
         let upload = self
@@ -248,7 +360,7 @@ impl Service {
                             && (info["signed"] != true
                                 || info["name"]
                                     .as_str()
-                                    .is_some_and(|name| name != "rmt-workbench-ui")))
+                                    .is_some_and(|name| name != frontend::DEFAULT_NAME)))
                     {
                         return Err(INVALID.into());
                     }
@@ -274,7 +386,11 @@ impl Service {
                 let upload = self.upload.take().ok_or(EXPIRED)?;
                 let info = upload.preview.as_ref().ok_or(EXPIRED)?;
                 if info["kind"] == "frontend" {
-                    return frontend::install(&self.home, &upload.bytes, info);
+                    candidate::check(&upload.bytes)
+                        .map_err(|_| "候选工作台试运行未通过，已保留原工作台。")?;
+                    let installed = frontend::install(&self.home, &upload.bytes, info)?;
+                    self.switchable = Some(crate::plugins::digest(&upload.bytes));
+                    return Ok(installed);
                 }
                 let (bytes, signed) = upload.plugin()?;
                 let name = info["name"].as_str().ok_or(INVALID)?;

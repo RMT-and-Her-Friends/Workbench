@@ -5,7 +5,7 @@ import {copyRunLimit} from './action-compose.js'
 // Substitution is safe only for fixed values. A live binding must be evaluated
 // once on entry, even when the body never uses it or uses it more than once.
 function flatten(call,source,body){
-  if(call.mode==='async'||call.disabled||call.breakpoint||call.note!==undefined||call.saveAs||source.action?.output||
+  if(call.linkedPresetId!==undefined||call.mode==='async'||call.disabled||call.breakpoint||call.note!==undefined||call.saveAs||source.action?.output||
     Object.keys(call.drafts??{}).length||actionIssue(source.action,call.args)||
     Object.values(call.args).some(hasBinding)||!hasExecutable(body))return false
   const args=new Map(Object.entries(call.args))
@@ -44,13 +44,22 @@ export function copySteps(steps,uuid){
   return body
 }
 
-export function expandCall(call,source,uuid){
+export function expandCall(call,source,uuid,{follow=false}={}){
   if(!source||source.kind!=='macro'||call.kind!=='call'||call.macroId!==source.id)
     throw new Error('找不到原宏，请重新选择。')
   if(!source.steps.length)throw new Error('原宏还没有步骤。')
   const issue=definitionIssue(source.action)
   if(issue)throw new Error('请先修正原动作 · '+issue)
+  if(call.linkedPresetId!==undefined&&!source.action?.presets?.some(p=>p.id&&p.id===call.linkedPresetId))
+    throw new Error('关联预设已失效，请重新选择或解除关联。')
   const body=copySteps(source.steps,uuid)
+  if(!follow){
+    function freeze(node){
+      if(node.kind==='tool')delete node.inheritFields
+      for(const list of Object.values(branches(node)))list.forEach(freeze)
+    }
+    body.forEach(freeze)
+  }
   if(flatten(call,source,body))return body
 
   // The editable body owns its definition. Only nested calls keep references.
@@ -66,10 +75,10 @@ export function expandCall(call,source,uuid){
 export function expansionHistory(){
   let entries=new WeakMap()
   function clear(){entries=new WeakMap()}
-  function expand(list,node,source,uuid){
+  function expand(list,node,source,uuid,options){
     const index=list.indexOf(node)
     if(index<0)throw new Error('调用步骤已更改，请重新选择。')
-    const added=expandCall(node,source,uuid)
+    const added=expandCall(node,source,uuid,options)
     const snapshot=JSON.stringify(added)
     list.splice(index,1,...added)
     entries.set(added[0],{node,added,snapshot})

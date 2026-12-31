@@ -11,7 +11,7 @@ import os from 'node:os'
 import path from 'node:path'
 import {createInterface} from 'node:readline'
 import {getTargets,launch,nativeWindow,root,setValue,sleep,startProcess,until} from './windows.mjs'
-import {chatTools,macroActions} from './mcp-interop.mjs'
+import {macroActions} from './mcp-interop.mjs'
 
 const playbackOnly=process.env.RMT_MACRO_PLAYBACK_ONLY==='1'
 const port=9389
@@ -71,12 +71,8 @@ async function prepare() {
   process.env.APPDATA=path.join(user,'AppData','Roaming')
   process.env.LOCALAPPDATA=path.join(user,'AppData','Local')
   process.env.TEMP=process.env.TMP=process.env.TMPDIR=path.join(user,'AppData','Local','Temp')
-  const chats=path.join(home,'ai','chats')
-  for (const dir of [process.env.APPDATA,process.env.TEMP,path.dirname(library),chats,output])
+  for (const dir of [process.env.APPDATA,process.env.TEMP,path.dirname(library),output])
     await mkdir(dir,{recursive:true})
-  const id=randomUUID(),now=Date.now()
-  await put(path.join(chats,id+'.json'),{id,created:now,updated:now,title:'图像识别与窗口操作',
-    messages:[{role:'user',content:'如何在窗口里查找图标？'}]})
   await put(library,{version:1,items:[typing,miss,cancel,background,debugInput,resize,scaled]})
 }
 
@@ -111,74 +107,25 @@ async function shot(name) {
 async function start() {
   assert.equal((await getTargets(port)).length,0)
   app=await launch({home,port})
-  page=await app.main.workspace('rmt-chat')
-  assert.equal(await ui(el(role('tool-toggle'))+'.getAttribute("aria-pressed")'),'false')
   page=await app.main.workspace("rmt-macro")
   assert.ok(!existsSync(aiFile(home,'settings.json')))
 }
 async function independentNavigation() {
-  page=await app.main.workspace('rmt-chat')
   const existing='[data-macro-id="'+typing.id+'"]'
-  const chat=visible(role('chat-item')),composer=visible(role('composer'))
-  const library=visible(role('macro-library-toggle')),recent=visible(role('recent-toggle'))
-  const side=visible('#workbench-side'),tools=visible(role('chat-tools-tab'))
+  const library=visible(role('macro-library-toggle'))
+  const side=visible('#workbench-side')
   const actions=visible(role('macro-actions-tab')),plugins=visible('#side-plugins')
-  await page.wait('!!'+composer+' && !!'+chat+' && !'+el(existing),{label:'chat history has no macro library'})
-  await page.wait('!!'+tools+' && !!'+side+' && !'+actions,{label:'workbench tools in chat'})
-  const position=selector=>el(selector)+'.getBoundingClientRect()'
-  assert.ok(await ui(position('main')+'.right <= '+position('#workbench-side')+'.left'),'workbench sidebar to right of chat')
-  await shot('chat')
-  const calc='input[data-side-tool="calculate"]',wait='input[data-side-tool="wait"]'
-  await click('select calculator in sidebar',calc)
-  await setValue(page,role('chat-tool-search'),'等待')
-  assert.ok(await ui('!'+visible(calc)+' && !!'+visible(wait)))
-  await click('select filtered tool',wait)
-  await setValue(page,role('chat-tool-search'),'')
-  await click('side-tool-manage')
-  await page.wait('!!'+visible('#tool-menu:popover-open input[data-tool="wait"]'))
-  const names=await ui('[...document.querySelectorAll("#tool-menu input[data-tool]")].map(t=>t.dataset.tool)')
-  assert.deepEqual(names.sort(),chatTools,'chat must expose each non-flow tool exactly once')
-  assert.ok(await ui(el('input[data-tool="calculate"]')+'.checked && '+el('input[data-tool="wait"]')+'.checked'))
-  await click('remove via tool menu','input[data-tool="wait"]')
-  await ui('document.querySelector("#tool-menu").hidePopover();true')
-  assert.ok(await ui('!'+el(wait)+'.checked && '+el(calc)+'.checked'))
-  await click('clear last tool',calc)
-  assert.equal(await ui(el(role('tool-toggle'))+'.ariaPressed'),'false')
-  console.log('PASS shared tool selection, filtering and clearing')
-
-  await click('recent-toggle')
-  assert.ok(await ui(recent+'.ariaExpanded==="false" && !'+chat))
-  await ui(el(role('search'))+'.focus();true')
-  await setValue(page,role('search'),'图像识别')
-  await page.wait(recent+'.ariaExpanded==="true" && !!'+chat,{label:'search reopens recent chats'})
-  await setValue(page,role('search'),'')
-  await click('side-plugins-tab')
-  await page.wait('!!'+plugins,{label:'plugins in chat'})
-  await shot('plugins')
-  await click('chat-tools-tab')
-  await click('right-sidebar-toggle')
-  assert.ok(await ui('!'+side),'hide right sidebar in chat')
   page=await app.main.workspace('rmt-macro')
   await click('macro-library-toggle')
   assert.ok(await ui(library+'.ariaExpanded==="false" && !'+visible(existing)))
   await click('macro-library-toggle')
   await click(typing.name,existing)
   await page.wait(visible(role('macro-title'))+'?.textContent.trim()==='+JSON.stringify(typing.name))
-  assert.ok(await ui('!'+chat+' && !'+composer),'no chat UI in macro editor')
-  await page.wait('!!'+side+' && !!'+actions+' && !'+tools,{label:'macro panels in workbench sidebar'})
+  await page.wait('!!'+side+' && !!'+actions,{label:'macro panels in workbench sidebar'})
   await click('side-plugins-tab')
   await page.wait('!!'+plugins,{label:'plugins in macro editor'})
   await click('macro-actions-tab')
-  page=await app.main.workspace('rmt-chat')
-  assert.ok(await ui('!'+side),'chat retains its own sidebar state')
-  await click('right-sidebar-toggle')
-  await click('chat-item')
-  await page.wait('!!'+composer+' && !!'+visible('.messages .user')+' && !!'+side+' && !!'+tools+' && !'+actions)
-  await click('new-chat')
-  await page.wait('!!'+composer+' && !'+visible('.messages .user'))
-  page=await app.main.workspace('rmt-macro')
-  await page.wait(visible(role('macro-title'))+'?.textContent.trim()==='+JSON.stringify(typing.name))
-  console.log('PASS independent workspaces, sidebar choices and editor selection across navigation')
+  console.log('PASS 宏库展开、侧栏切换和编辑器选择')
 }
 async function addCalculation() {
   await click('macro-library-toggle')
@@ -342,14 +289,6 @@ async function run(item,stop=false) {
       stoppedAt=Date.now()
       await click('macro-stop')
     } else if(state.prompt) {
-      if(item===typing&&!approvals) {
-        page=await app.main.workspace('rmt-chat')
-        await click('chat-item')
-        await page.wait('!!'+visible(role('composer')))
-        page=await app.main.workspace('rmt-macro')
-        await page.wait('!!'+visible(role('macro-once'))+' && !'+visible(role('composer')))
-        console.log('PASS switched to chat and resumed the pending macro approval')
-      }
       assert.ok(!state.prompt.includes('前台 · 真实键鼠'),'test requires background input')
       if(state.prompt.includes('后台 · window_message')) assert.ok(state.prompt.includes(title))
       assert.ok(++approvals<=12,'too many requests')

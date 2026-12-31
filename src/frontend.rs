@@ -17,6 +17,7 @@ use std::{
 };
 
 const HOST: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const DEFAULT_NAME: &str = env!("RMT_WORKBENCH_UI_NAME");
 pub(crate) const DEFAULT_VERSION: &str = env!("RMT_WORKBENCH_UI_VERSION");
 // API 3 binds generation to a reviewed turn and scopes tool grants by caller.
 pub(crate) use rmt_workbench::platform::WORKBENCH_API as UI_API;
@@ -171,6 +172,7 @@ impl State {
             "installedVersion":self.installed.as_ref().map(|r| &r.version),
             "previousVersion":self.previous.as_ref().map(|r| &r.version),
             "pending":self.phase != Phase::Ready,
+            "builtinName":DEFAULT_NAME,
             "builtinVersion":DEFAULT_VERSION
         })
     }
@@ -191,10 +193,13 @@ pub(crate) fn verify_default(bytes: &[u8]) -> Result<(), String> {
 }
 
 fn default_workbench() -> Option<Package> {
+    if DEFAULT_NAME.is_empty() {
+        return None;
+    }
     let path = std::env::current_exe()
         .ok()?
         .with_file_name("plugins")
-        .join("rmt-workbench-ui.zip");
+        .join(format!("{DEFAULT_NAME}.zip"));
     let bytes = storage::read(&path, release::MAX_UI).ok()?;
     release::pinned(&bytes).ok()
 }
@@ -218,6 +223,36 @@ impl Frontend {
             default: Some(default),
             package: None,
             trust: key().is_ok(),
+            warning: None,
+        })
+    }
+
+    pub(crate) fn pending(home: &Path, digest: &str) -> Result<Self, String> {
+        let mut state = State::read(home)?;
+        let record = state
+            .installed
+            .as_ref()
+            .filter(|r| state.phase == Phase::Pending && r.sha256 == digest)
+            .ok_or("待切换的工作台已变化，请重新检查。")?;
+        let key = key();
+        let package = record.open(home, key).map_err(OpenError::message)?;
+        state.phase = Phase::Booting;
+        state.save(home)?;
+        Ok(Self {
+            default: default_workbench(),
+            package: Some(package),
+            trust: key.is_ok(),
+            warning: None,
+        })
+    }
+
+    pub(crate) fn candidate(bytes: &[u8]) -> Result<Self, String> {
+        let key = key();
+        let package = release::parse_package(key, bytes)?;
+        Ok(Self {
+            default: None,
+            package: Some(package),
+            trust: key.is_ok(),
             warning: None,
         })
     }

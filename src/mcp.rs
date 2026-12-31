@@ -1219,6 +1219,21 @@ impl Registry {
         });
     }
 
+    pub(crate) fn approvals(&self) -> Result<Value, String> {
+        self.active
+            .lock()
+            .unwrap()
+            .rules
+            .approvals()
+            .map(Value::Array)
+    }
+
+    pub(crate) fn revoke_approval(&self, selected: Value) -> Result<Value, String> {
+        let result = self.active.lock().unwrap().rules.revoke(selected)?;
+        self.policy_updates.send_replace(());
+        Ok(result)
+    }
+
     pub fn set_policy(&self, change: permissions::Change) -> Result<Value, String> {
         let mut active = self.active.lock().unwrap();
         if !change.discarding()

@@ -12,6 +12,8 @@ use std::{sync::Arc, time::Instant};
 #[serde(rename_all = "camelCase")]
 pub(super) struct Invocation {
     pub(super) macro_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) linked_preset_id: Option<String>,
     #[serde(default)]
     mode: Mode,
     #[serde(default)]
@@ -198,8 +200,14 @@ impl Engine {
                     },
                 );
             }
-            if let Some(def) = &children[id].action {
-                def.check(&call.args, true)
+            let definition = children[id].action.as_ref();
+            let args = Definition::overlay(
+                definition,
+                call.linked_preset_id.as_deref(),
+                call.args.clone(),
+            )?;
+            if let Some(def) = definition {
+                def.check(&args, true)
                     .map_err(|err| format!("子宏「{name}」无法运行。{err}"))?;
             }
             depth = depth.max(level + children[id].depth);
@@ -324,7 +332,11 @@ impl Run<'_> {
             StepData::Enter(args) => {
                 let child = self.children.get(&call.macro_id).ok_or(mismatch)?;
                 let args = args.and_then(|args| match &child.action {
-                    Some(def) => def.bind(args),
+                    Some(def) => def.bind(Definition::overlay(
+                        Some(def),
+                        call.linked_preset_id.as_deref(),
+                        args,
+                    )?),
                     None => Ok(args),
                 });
                 self.seq += 1;
@@ -401,6 +413,45 @@ mod tests {
     }
     fn prepare(items: Value) -> Result<Engine, String> {
         Engine::from_library(&json!({"items":items}), "root", vec![])
+    }
+
+    #[test]
+    fn linked_preset_is_pinned_for_synchronous_calls_and_never_rebound_by_name() {
+        let mut invoke = call("child");
+        invoke["linkedPresetId"] = json!("stable");
+        let root = item(
+            "root",
+            json!([invoke,{"kind":"return","id":"done","value":{"$var":"result"}}]),
+        );
+        let mut child = item(
+            "child",
+            json!([{"kind":"return","id":"done","value":{"$var":"参数.x"}}]),
+        );
+        child["action"] = json!({"enabled":false,"inputs":[{"name":"x","type":"number","default":1}],
+            "presets":[{"id":"stable","name":"常用","args":{"x":7}}]});
+        let mut items = json!([root, child]);
+        let original = prepare(items.clone()).unwrap();
+        items[1]["action"]["presets"][0]["args"]["x"] = json!(8);
+        assert_eq!(original.run(|_| true).unwrap(), Some(json!(7)));
+        assert_eq!(
+            prepare(items.clone()).unwrap().run(|_| true).unwrap(),
+            Some(json!(8))
+        );
+        items[0]["steps"][0]["args"] = json!({"x":0});
+        assert_eq!(
+            prepare(items.clone()).unwrap().run(|_| true).unwrap(),
+            Some(json!(0))
+        );
+        items[1]["action"]["presets"][0]["id"] = json!("replacement");
+        assert!(prepare(items.clone()).is_err());
+        items[0]["steps"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("linkedPresetId");
+        assert_eq!(
+            prepare(items).unwrap().run(|_| true).unwrap(),
+            Some(json!(0))
+        );
     }
 
     #[test]

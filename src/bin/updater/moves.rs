@@ -16,10 +16,18 @@ use std::{
 
 pub(super) type Inventory = BTreeMap<String, String>;
 
+#[cfg(windows)]
+type Identity = (u32, u32, u32);
+#[cfg(unix)]
+type Identity = (u64, u64);
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Entry {
     old: Option<String>,
     new: String,
+    // 历史日志没有暂存文件身份，仍可回退，但不能据此转移退出发行的文件。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<Identity>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -37,7 +45,7 @@ enum Position {
     Installed,
 }
 
-fn directory(path: &Path) -> Result<()> {
+pub(super) fn directory(path: &Path) -> Result<()> {
     if !fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && rmt_local_path::ordinary(&m))
         || dunce::canonicalize(path)? != path
     {
@@ -47,6 +55,10 @@ fn directory(path: &Path) -> Result<()> {
 }
 
 fn fingerprint(base: &Path, name: &str) -> Result<Option<String>> {
+    Ok(inspect_file(base, name)?.map(|(digest, _)| digest))
+}
+
+fn inspect_file(base: &Path, name: &str) -> Result<Option<(String, Identity)>> {
     let path = base.join(name);
     for parent in path.ancestors().skip(1).take_while(|p| *p != base) {
         if parent.try_exists()? {
@@ -59,7 +71,7 @@ fn fingerprint(base: &Path, name: &str) -> Result<Option<String>> {
         _ => return Err(BAD.into()),
     }
     let mut file = fs::File::open(&path)?;
-    rmt_local_path::identity(&file)?;
+    let identity = rmt_local_path::identity(&file)?;
     let mut hash = Context::new(&SHA256);
     let mut buffer = [0u8; 65536];
     loop {
@@ -69,16 +81,28 @@ fn fingerprint(base: &Path, name: &str) -> Result<Option<String>> {
         }
         hash.update(&buffer[..count]);
     }
-    Ok(Some(super::hex(hash.finish().as_ref())))
+    Ok(Some((super::hex(hash.finish().as_ref()), identity)))
 }
 
-fn relocate(from: &Path, to: &Path) -> Result<()> {
+pub(super) fn relocate(from: &Path, to: &Path) -> Result<()> {
     let parent = to.parent().ok_or(BAD)?;
     fs::create_dir_all(parent)?;
     directory(parent)?;
     if to.try_exists()? {
         return Err(BAD.into());
     }
+    #[cfg(windows)]
+    {
+        use windows::{Win32::Storage::FileSystem::MoveFileW, core::HSTRING};
+        // SAFETY: 路径来自已核验的本机安装，临时字符串覆盖整个调用。目标已存在时不覆盖。
+        unsafe {
+            MoveFileW(
+                &HSTRING::from(from.as_os_str()),
+                &HSTRING::from(to.as_os_str()),
+            )?;
+        }
+    }
+    #[cfg(not(windows))]
     fs::rename(from, to)?;
     Ok(())
 }
@@ -123,6 +147,35 @@ impl Entry {
 }
 
 impl Moves {
+    pub(super) fn paths(&self) -> impl Iterator<Item = &str> {
+        self.files.keys().map(String::as_str)
+    }
+
+    pub(super) fn check_log(&self, job: &Job) -> Result<()> {
+        let stage = job.dir.join("stage");
+        let backup = job.dir.join("backup");
+        directory(&stage)?;
+        directory(&backup)?;
+        for (name, entry) in &self.files {
+            if entry.source.is_none()
+                || fingerprint(&stage, name)?.is_some()
+                || fingerprint(&backup, name)? != entry.old
+            {
+                return Err(BAD.into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_origin(&self, base: &Path, name: &str) -> Result<()> {
+        let entry = self.files.get(name).ok_or(BAD)?;
+        let (digest, identity) = inspect_file(base, name)?.ok_or(BAD)?;
+        if entry.source != Some(identity) || entry.new != digest {
+            return Err("文件内容或安装身份已经变化".into());
+        }
+        Ok(())
+    }
+
     fn file(job: &Job) -> PathBuf {
         job.dir.join(PLAN)
     }
@@ -134,7 +187,10 @@ impl Moves {
         let mut entries = BTreeMap::new();
         for (name, new) in files {
             let old = fingerprint(&job.root, &name)?;
-            if entries.insert(name, Entry { old, new }).is_some() {
+            let source = Some(rmt_local_path::identity(&fs::File::open(
+                stage.join(&name),
+            )?)?);
+            if entries.insert(name, Entry { old, new, source }).is_some() {
                 return Err(BAD.into());
             }
         }
@@ -230,6 +286,7 @@ impl Moves {
             let entry = Entry {
                 old: previous.get(name).cloned(),
                 new: new.clone(),
+                source: None,
             };
             if CORE.contains(&name.as_str()) && entry.old.is_none() {
                 return Err(BAD.into());

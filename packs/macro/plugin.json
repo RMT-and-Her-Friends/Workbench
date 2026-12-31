@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "rmt-macro",
-  "version": "1.11.0",
+  "version": "1.12.0",
   "displayName": "宏",
   "description": "编辑、调试和运行宏，管理宏库与自动触发。",
   "extensions": {
@@ -69,6 +69,7 @@
           "action-library.js",
           "features.js",
           "action-catalog.js",
+          "action-defaults.js",
           "action-links.js",
           "action.js",
           "array-rows.js",
@@ -103,6 +104,7 @@
           "organize.js",
           "package-graph.js",
           "package-resources.js",
+          "image-versions.js",
           "package-ui.js",
           "palette.js",
           "paste-check.js",
@@ -164,7 +166,8 @@
           "macro": [
             "macro.v1",
             "macro.assistance",
-            "macro.disclose"
+            "macro.disclose",
+            "macro.recordingDrafts"
           ]
         },
         "workspace": {

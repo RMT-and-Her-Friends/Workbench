@@ -1,6 +1,13 @@
 use super::*;
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 
+#[test]
+fn recovery_uses_the_distribution_shell_identity() {
+    let status = State::default().status();
+    assert_eq!(status.get("builtinName"), Some(&json!(DEFAULT_NAME)));
+    assert_eq!(status["builtinVersion"], DEFAULT_VERSION);
+}
+
 struct Fixture {
     home: PathBuf,
     pair: Ed25519KeyPair,
@@ -116,7 +123,7 @@ fn only_staged_default_zip_is_repairable_offline_and_checks_every_asset() {
     install_with(&f.home, &bytes, &info, no_key).unwrap();
     let ui = load_with(&f.home, false, no_key);
     assert!(!ui.recovery());
-    assert_eq!(ui.status()["activeName"], "rmt-workbench-ui");
+    assert_eq!(ui.status()["activeName"], DEFAULT_NAME);
     assert!(ui.asset("/ui/styles/shell.css").is_some());
     assert!(ui.asset("/ui/views/window.js").is_some());
     assert!(ui.asset("/ui/plugin.json").is_none());
@@ -180,6 +187,15 @@ fn only_explicit_signed_workbenches_can_replace_the_shell_and_roll_back() {
         let signed = f.sign(release::PLUGIN, &build(&bad));
         assert!(release::parse_package(key, &signed).is_err(), "{field}");
     }
+    let mut unsupported = doc.clone();
+    unsupported["extensions"]["local.rmt.workbench"]["requires"]["capabilities"] =
+        json!(["sdk.unavailable.v1"]);
+    let signed = f.sign(release::PLUGIN, &build(&unsupported));
+    assert!(matches!(
+        preview(&State::default(), &signed, key),
+        Err(reason) if reason.contains("sdk.unavailable.v1")
+    ));
+
     f.install("100.0.1");
     f.load().ready(&f.home).unwrap();
     let bytes = f.sign(release::PLUGIN, &raw);

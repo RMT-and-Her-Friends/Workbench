@@ -13,6 +13,7 @@ export function copySources(dir,folders){
   mkdirSync(dir,{recursive:true})
   const paths=['ui/kit','sdk/service.mjs','packs/frontend.json',...folders.map(name=>'packs/'+name),...tools.map(name=>'tools/'+name)]
   for(const file of paths)cpSync(path.join(root,file),path.join(dir,file),{recursive:true})
+
 }
 export function buildWorkspace(temp,id){
   const cwd=path.join(temp,'build-'+id)

@@ -208,7 +208,7 @@ export function callIssue(n,targets,action){
     const issue=valueIssue(value)
     if(issue)return name+' · '+issue
   }
-  return actionIssue(action,n.args,true)
+  return actionIssue(action,n.args,true,n.linkedPresetId)
 }
 
 export function callEditor(n,targets,edit,changeMode,definitions,pickers){
@@ -228,6 +228,7 @@ export function callEditor(n,targets,edit,changeMode,definitions,pickers){
   target.title=targets.get(n.macroId)||n.macroId
   target.oninput=target.onchange=()=>{
     if(!target.value||target.value===n.macroId)return
+    delete n.linkedPresetId
     n.macroId=target.value
     target.title=targets.get(n.macroId)
     if(action||definitions.has(n.macroId)){
@@ -269,7 +270,7 @@ export function callEditor(n,targets,edit,changeMode,definitions,pickers){
       output.oninput=()=>{action.output=output.value.trim();edit()}
       options.append(field('output','组内返回值',output,'执行到组末尾时读取的变量路径。「结束宏」步骤指定的返回值优先。','inline'))
     }
-    const fields=actionFields({action,node:n,edit,pickers,list})
+    const fields=actionFields({action,node:n,edit,pickers,list,linkable:true})
     return h('div','mc-call',list,action.description?h('small','',action.description):null,fields,options)
   }
   const rows=callRows(n)

@@ -18,7 +18,10 @@ if(debug&&!process.argv.includes('--test')&&!process.argv.some(a=>/^--out=[a-z0-
   throw Error('Use --out=<new-folder> for a local debug build')
 if(!debug&&!process.argv.includes('--test'))checkRelease({bundle:!optional})
 const profile=debug?'debug':'release'
-const {output,host,packs,extensions,inventory} = optional ? stageOptional(profile) : stagePlugins(profile)
+const minimalOnly=process.argv.includes('--minimal-only')
+if(optional&&minimalOnly)throw Error('最小宿主与可选插件分开打包')
+const small=!optional&&(minimalOnly||process.argv.includes('--minimal'))?stagePlugins(profile,{minimal:true}):null
+const {output,host,packs,extensions,inventory,shell} = optional ? stageOptional(profile) : minimalOnly?small:stagePlugins(profile)
 // Local candidate builds never replace the versioned distribution archive.
 const candidate = process.argv.includes('--candidate')
 const folder=process.argv.find(a=>a.startsWith('--out='))?.slice(6)
@@ -61,6 +64,15 @@ function bundle(pkg, dir, entries) {
       const file=path.join(base,name)
       files.push({name,file,sha256:checked.get(file)??digest(readFileSync(file))})
     }
+    const marker=path.join(dir,'rmt-version.json')
+    const distribution={schema:1,shell:dir===dist?shell:null,files:files.map(({name,sha256})=>{
+      const plugin=/^plugins\/([a-z0-9_-]+)(?:\.zip$|\/)/i.exec(name)
+      const owner=plugin?'plugin/'+plugin[1]:name.endsWith('.md')?'docs':'host'
+      return {path:name,owner,sha256}
+    })}
+    const metadata=JSON.stringify({version:host.version,arch,test,draft:process.env.RMT_PRIVATE_DRAFT,local:local||undefined,distribution})
+    writeFileSync(marker,metadata)
+    files.push({name:'rmt-version.json',file:marker,sha256:digest(metadata)})
     execFileSync('pwsh.exe',['-NoProfile','-NonInteractive','-File',path.join(cwd,'tools/package-host.ps1')],{
       cwd,windowsHide:true,input:Buffer.from(JSON.stringify({zip,files})).toString('base64')})
   }else execFileSync(tar,['-a','-cf',zip,'--options','zip:hdrcharset=UTF-8',...entries],{cwd,windowsHide:true})
@@ -76,8 +88,8 @@ copyUIArchives(output,inventory,plugins,arch)
 const services=Object.keys(inventory).filter(name=>inventory[name].service)
 const test=process.argv.includes('--test')
 const local=process.argv.includes('--local')
-for(const name of [host.exe,'rmt-updater.exe']){
-  const file=path.join(output,name)
+for(const base of new Set([output,small?.output].filter(Boolean)))for(const name of [host.exe,'rmt-updater.exe']){
+  const file=path.join(base,name)
   const bytes=readFileSync(file)
   if(bytes.includes('RMT-LOCAL-PACKAGE-V1')!==local)
     throw new Error('Build --features local-package and package --local together')
@@ -85,12 +97,15 @@ for(const name of [host.exe,'rmt-updater.exe']){
     throw new Error('Wrong architecture or build mode in '+name)
   checked.set(file,digest(bytes))
 }
-const marker=path.join(dist,'rmt-version.json')
-const metadata=JSON.stringify({version:host.version,arch,test,draft:process.env.RMT_PRIVATE_DRAFT,local:local||undefined})
-writeFileSync(marker,metadata)
-checked.set(marker,digest(metadata))
 // Older updaters accept only the original paths. Keep the combined notices
 // in the existing packs README, without changing the source document.
+if(small){
+  const minimal=minimalOnly?dist:directory(dist,'minimal')
+  const sourceDocs=directory(small.output,'distribution-docs')
+  writeFileSync(destination(directory(sourceDocs,'packs'),'README.md'),projectLicense+notices([host.name]))
+  bundle(host,minimal,['-C',sourceDocs,'packs/README.md','-C',small.output,host.exe,'rmt-updater.exe',...host.runtime])
+  if(minimalOnly)process.exit(0)
+}
 const docs=directory(output,'distribution-docs')
 const combined=projectLicense+notices([host.name,...packs.map(p=>p.name),...services])
 writeFileSync(destination(directory(docs,'packs'),'README.md'),
@@ -102,7 +117,7 @@ writeFileSync(destination(directory(docs,'docs'),'插件开发.md'),
   [guide,...['服务插件SDK','工具授权与迁移'].map(name=>readFileSync(path.join(cwd,'docs',name+'.md'),'utf8'))]
     .join('\n\n').replaceAll('(工具授权与迁移.md)','(#工具授权与迁移)'))
 const entries = ['README.md','-C',docs,'packs/README.md','docs/插件开发.md','-C',cwd,'docs/工作台架构.md','docs/宏设计.md',
-  'docs/版本交付.md','docs/在线分发.md','-C',dist,'rmt-version.json','-C',output,host.exe,'rmt-updater.exe',...host.runtime,...extensions]
+  'docs/版本交付.md','docs/在线分发.md','-C',output,host.exe,'rmt-updater.exe',...host.runtime,...extensions]
 for (const pack of packs) {
   if (machine(path.join(pack.dir,'bin',pack.exe)) !== arch) throw new Error('Mixed architectures for ' + pack.name)
   bundle(pack,plugins,['-C',path.join(cwd,'packs'),'README.md','-C',pack.dir,...pack.files,pack.notices])
@@ -115,10 +130,6 @@ for (const name of services){
   const file='THIRD-PARTY-NOTICES.txt'
   writeFileSync(destination(dir,file),projectLicense+notices([name]))
   bundle(doc,plugins,['-C',dir,'plugin.json','bin/'+name+'.exe',file])
-}
-if(process.argv.includes('--minimal')){
-  const minimal=directory(dist,'minimal')
-  bundle(host,minimal,['-C',docs,'packs/README.md','-C',dist,'rmt-version.json','-C',output,host.exe,'rmt-updater.exe',...host.runtime])
 }
 bundle(host,dist,entries)
 const example = path.join(cwd,'packs/examples/text-utils')

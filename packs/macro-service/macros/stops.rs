@@ -65,12 +65,24 @@ struct State {
 }
 
 impl State {
-    fn reserved(&self, id: &str, owner: &str) -> bool {
-        self.pending.iter().any(|(other, r)| {
-            other != id
-                && r.cancelled.strong_count() != 0
-                && r.owner.as_deref().is_none_or(|name| name == owner)
-        })
+    fn reserved(&self, id: &str, owner: &str, acquired: bool) -> bool {
+        let mut waiting = 0;
+        for (other, r) in &self.pending {
+            if other == id || r.cancelled.strong_count() == 0 {
+                continue;
+            }
+            match r.owner.as_deref() {
+                None => return true,
+                Some(name) if name == owner => waiting += 1,
+                _ => {}
+            }
+        }
+        if waiting == 0 {
+            return false;
+        }
+        self.pool
+            .upgrade()
+            .is_none_or(|pool| waiting + usize::from(!acquired) > pool.instances.available(owner))
     }
 
     fn reserve(&mut self, id: &str, owner: Option<&str>) -> Result<PendingStart, String> {
@@ -137,11 +149,16 @@ impl State {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Stops(Arc<Mutex<State>>);
+pub(crate) struct Stops {
+    state: Arc<Mutex<State>>,
+    // 仅串行发布暂停文件，绝不让停止信号、任务登记或标准输入等待磁盘。
+    // 记住最近一次已落盘的急停序号，迟到的急停写入不能覆盖之后的明确恢复。
+    published: Arc<Mutex<Option<u64>>>,
+}
 
 impl Stops {
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn current(&self, epoch: &str) -> Result<MutexGuard<'_, State>, String> {
@@ -203,7 +220,7 @@ impl Stops {
         if state.gate.blocks(owner) {
             return Err("编辑器暂不允许自动运行");
         }
-        if state.reserved(id, owner) {
+        if state.reserved(id, owner, false) {
             return Err("同一宏或窗口选择正在等待启动");
         }
         state
@@ -231,10 +248,9 @@ impl Stops {
                 .ptr_eq(&Arc::downgrade(&pending.cancelled))
             || (automatic
                 && (state.interrupt.is_some()
-                    || reservation
-                        .owner
-                        .as_deref()
-                        .is_none_or(|owner| state.gate.blocks(owner) || state.reserved(id, owner))))
+                    || reservation.owner.as_deref().is_none_or(|owner| {
+                        state.gate.blocks(owner) || state.reserved(id, owner, true)
+                    })))
         {
             return Err(STALE.into());
         }
@@ -264,8 +280,38 @@ impl Stops {
         Ok(Value::Null)
     }
 
-    pub(crate) fn emergency(&self) {
-        self.lock().interrupt(true);
+    pub(crate) fn emergency(&self) -> u64 {
+        let mut state = self.lock();
+        state.interrupt(true);
+        state.emergency_version
+    }
+
+    pub(super) fn publish_pause(
+        &self,
+        file: &std::path::Path,
+        paused: bool,
+        emergency: Option<u64>,
+    ) -> rmt_runtime::Result<bool> {
+        let mut published = self.published.lock().unwrap_or_else(|e| e.into_inner());
+        let version = {
+            let state = self.lock();
+            if let Some(request) = emergency {
+                if *published == Some(request) {
+                    return Ok(true);
+                }
+                if request != state.emergency_version {
+                    return Ok(false);
+                }
+            }
+            // 调度器核对恢复序号之后，急停仍可能先取得发布锁。
+            if !paused && state.interrupt == Some(true) {
+                return Ok(false);
+            }
+            state.emergency_version
+        };
+        rmt_runtime::storage::write(file, if paused { b"true" } else { b"false" })?;
+        *published = Some(version);
+        Ok(true)
     }
 
     pub(super) fn take_interrupt(&self) -> Option<bool> {

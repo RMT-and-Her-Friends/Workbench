@@ -6,7 +6,6 @@ import {readFileSync} from 'node:fs'
 const feed=readFileSync(new URL('../packs/island/window.html',import.meta.url),'utf8').match(/<script id="task-feed">([\s\S]*?)<\/script>/)[1]
 const {islandFeed}=await import('data:text/javascript,'+encodeURIComponent(feed+'\nexport {islandFeed}'))
 import {createTaskService} from '../sdk/platform/task-service.js'
-import {chatExecutor} from '../packs/chat/task-provider.js'
 import {macroExecutor} from '../packs/macro/task-provider.js'
 
 test('subscribers receive coalesced immutable snapshots and reuse unchanged history',async()=>{
@@ -80,14 +79,13 @@ test('a third executor handles only the selected live run, even with a delayed c
 test('native task views only supply local consent and navigation, never state or controls',async()=>{
   const calls=[]
   const service=createTaskService({events:new EventTarget(),report:assert.fail,request:async(method,p)=>calls.push({method,p})})
-  const chat=chatExecutor(service,{}),macro=macroExecutor(service,{consent:()=>['review']})
+  const macro=macroExecutor(service,{consent:()=>['review']})
   const job={id:'live',approval:{ticket:'secret'}}
   const record={source:'macro',id:job.id}
   macro.update(job)
   assert.deepEqual(service.prompt(record),['review'])
   macro.finish(job)
   assert.deepEqual(service.prompt(record),[])
-  assert.equal(chat.update,undefined)
   assert.equal(await service.control(record,'stop'),false)
   assert.deepEqual(calls,[])
 })
@@ -157,7 +155,7 @@ test('loss of a native executor is routed once by run and source even after a ne
     revision:100,historyRevision:100,active:[],recent:[],failures:[]
   })})
   const macro=macroExecutor(tasks,{consent:()=>['stale'],interrupted:id=>seen.push(['macro',id])})
-  chatExecutor(tasks,{interrupted:id=>seen.push(['chat',id])})
+  tasks.present('chat',{label:'示例',interrupted:id=>seen.push(['chat',id])})
   macro.update({id:'parent',approval:{ticket:1}})
   await tasks.refresh()
   assert.deepEqual(seen,[])

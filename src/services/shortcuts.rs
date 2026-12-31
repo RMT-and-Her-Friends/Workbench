@@ -1,70 +1,11 @@
-// Platform-owned native registrations. One queue per service connection,
-// one independent queue for emergency cancellation.
-use std::time::Instant;
+//! OS registrations and timestamps. Each subscribing service decides what a
+//! chord means. The native handle never leaves its owning thread.
+mod subscriptions;
+pub(super) use subscriptions::{Shared, Subscription};
 
-pub(crate) const STOP: &str = "Ctrl+Alt+End";
-
-pub(crate) struct Emergency {
-    close: std::sync::mpsc::Sender<()>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Emergency {
-    pub(crate) fn listen(stop: impl Fn() + Send + 'static) -> Option<Self> {
-        if !cfg!(windows) || cfg!(test) {
-            return None;
-        }
-        Self::spawn(stop, |keys| keys.register(STOP).is_ok())
-    }
-
-    pub(crate) fn spawn(
-        stop: impl Fn() + Send + 'static,
-        register: impl FnOnce(&mut Hotkeys) -> bool + Send + 'static,
-    ) -> Option<Self> {
-        use std::sync::mpsc;
-        use std::time::Duration;
-        let (ready, status) = mpsc::channel();
-        let (close, shutdown) = mpsc::channel();
-        let thread = std::thread::Builder::new()
-            .name("platform-emergency".into())
-            .spawn(move || {
-                let mut keys = Hotkeys::default();
-                if !register(&mut keys) || ready.send(()).is_err() {
-                    return;
-                }
-                loop {
-                    let quit = shutdown.recv_timeout(Duration::from_millis(8));
-                    // Drain before disarming, including a notification racing
-                    // the last completed job or a WebView reload.
-                    if !keys.drain().is_empty() {
-                        stop();
-                    }
-                    if !matches!(quit, Err(mpsc::RecvTimeoutError::Timeout)) {
-                        return;
-                    }
-                }
-            })
-            .ok()?;
-        status.recv().ok()?;
-        Some(Self {
-            close,
-            thread: Some(thread),
-        })
-    }
-}
-
-impl Drop for Emergency {
-    fn drop(&mut self) {
-        let _ = self.close.send(());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
+#[derive(Clone)]
 pub(crate) struct Press {
     pub key: String,
-    pub at: Instant,
     // Keep the OS clock for ordering against run boundaries. Reconstructing
     // an Instant from message age loses precision within a Windows tick.
     pub tick: u64,
@@ -217,13 +158,9 @@ impl Hotkeys {
                 // two messages arrive during a disk write. The counter wraps.
                 let current = tick();
                 let elapsed = (current as u32).wrapping_sub(msg.time);
-                let now = Instant::now();
                 events.push(Press {
                     key: key.clone(),
                     tick: current.saturating_sub(elapsed.into()),
-                    at: now
-                        .checked_sub(std::time::Duration::from_millis(elapsed.into()))
-                        .unwrap_or(now),
                 });
             }
         }
@@ -264,33 +201,6 @@ mod tests {
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_9, VK_A, VK_F24, VK_NUMPAD9, VK_Q};
 
     #[test]
-    fn private_notification_reaches_the_emergency_listener() {
-        use std::sync::mpsc;
-        use std::time::Duration;
-        use windows::Win32::{
-            Foundation::{LPARAM, WPARAM},
-            System::Threading::GetCurrentThreadId,
-            UI::WindowsAndMessaging::PostThreadMessageW,
-        };
-        let (stop, stopped) = mpsc::channel();
-        let (tx, rx) = mpsc::channel();
-        // A private thread notification exercises the same drain path as
-        // RegisterHotKey without registering a shortcut or synthesizing input.
-        let _listener = Emergency::spawn(
-            move || stop.send(()).unwrap(),
-            move |keys| {
-                keys.drain();
-                keys.ids.get_mut().insert(0x4000, Some(STOP.into()));
-                tx.send(unsafe { GetCurrentThreadId() }).is_ok()
-            },
-        )
-        .unwrap();
-        let thread = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        unsafe { PostThreadMessageW(thread, WM_HOTKEY, WPARAM(0x4000), LPARAM(0)).unwrap() };
-        stopped.recv_timeout(Duration::from_secs(2)).unwrap();
-    }
-
-    #[test]
     fn a_queued_press_cannot_follow_a_shortcut_to_its_new_window() {
         use windows::Win32::{
             Foundation::{LPARAM, WPARAM},
@@ -317,12 +227,12 @@ mod tests {
     }
 
     #[test]
-    fn canonical_shortcuts_include_no_repeat_and_emergency_stop() {
+    fn canonical_shortcuts_include_no_repeat_and_modifiers() {
         assert_eq!(parse("F1"), Some((MOD_NOREPEAT, VK_F1)));
         assert_eq!(parse("F24"), Some((MOD_NOREPEAT, VK_F24)));
         assert_eq!(
-            parse("Ctrl+Alt+End"),
-            Some((MOD_NOREPEAT | MOD_CONTROL | MOD_ALT, VK_END))
+            parse("Ctrl+Shift+End"),
+            Some((MOD_NOREPEAT | MOD_CONTROL | MOD_SHIFT, VK_END))
         );
         assert_eq!(
             parse("Ctrl+Alt+Shift+A"),

@@ -97,85 +97,133 @@ fn release_code(event: &INPUT) -> Option<VIRTUAL_KEY> {
     }
 }
 
-impl Releases<'_> {
-    fn arm_backup(&self, releasing: Option<usize>) {
-        // Only SendInput confirms a whole batch and can be safely reused by
-        // a different process. Driver contexts and window recipients stay
-        // exclusively in their original session.
-        match self.output {
-            Output::SendInput => {}
-            #[cfg(test)]
-            Output::Probe(_) => {}
-            _ => return,
-        }
-        let mut keys = [0; 4];
-        let pending = self
-            .pending
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| Some(*i) != releasing);
-        for (slot, (_, event)) in keys.iter_mut().zip(pending) {
-            let Some(vk) = release_code(event) else {
-                return;
-            };
-            *slot = vk.0 as u8;
-        }
-        crate::owner::remember(keys);
-    }
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Device {
+    System,
+    Legacy,
+    Driver(i32),
+    #[cfg(test)]
+    Session(usize),
+}
+type Held = (Device, u16);
+static HOLDS: crate::holds::Holds<Held> = crate::holds::Holds::new();
 
+impl Output {
+    fn identity(&self, event: &INPUT) -> Option<Held> {
+        let vk = release_code(event)?.0;
+        if vk == 0 {
+            return None;
+        }
+        let device = match self {
+            Self::SendInput => Device::System,
+            Self::WindowsEvent => Device::Legacy,
+            Self::Ahi(device) => Device::Driver(device.device(event.r#type == INPUT_KEYBOARD)?),
+            // Each session creates its own bus and has its own HID report.
+            Self::Viiper(_) => return None,
+            #[cfg(test)]
+            Self::Probe(_) => Device::Session(std::ptr::from_ref(self) as usize),
+        };
+        Some((device, vk))
+    }
+    fn remember(&self, key: Held, held: bool) {
+        let relay = matches!(self, Self::SendInput);
+        #[cfg(test)]
+        let relay = relay || matches!(self, Self::Probe(_));
+        if relay && let Ok(code) = u8::try_from(key.1) {
+            crate::owner::remember(code, held);
+        }
+    }
+    fn one(&self, event: INPUT) -> Result<(), String> {
+        let (sent, error) = self.batch(&[event]);
+        if sent == 1 {
+            Ok(())
+        } else {
+            Err(error.unwrap_or_else(|| REFUSED.into()))
+        }
+    }
+    fn owns(&self, vk: VIRTUAL_KEY) -> bool {
+        self.identity(&key(vk).1).is_some_and(|k| HOLDS.held(k))
+    }
+}
+
+impl Releases<'_> {
+    fn acquire(&mut self, down: INPUT, up: INPUT) -> Result<(), String> {
+        if let Some(k) = self.output.identity(&up) {
+            HOLDS.down(k, || {
+                self.output.one(down)?;
+                self.output.remember(k, true);
+                Ok(())
+            })?;
+        } else {
+            self.output.one(down)?;
+        }
+        self.pending.insert(0, up);
+        Ok(())
+    }
     fn send(&mut self, pairs: &[Pair], held: bool) -> Result<(), String> {
         if matches!(self.output, Output::SendInput) {
-            // Keep a single SendInput call for an entire chord. A short
-            // write leaves just a prefix of the downs outstanding.
+            let keys: Vec<_> = pairs
+                .iter()
+                .map(|(_, up)| self.output.identity(up))
+                .collect();
             let mut batch: Vec<_> = pairs.iter().map(|p| p.0).collect();
             if !held {
                 batch.extend(pairs.iter().rev().map(|p| p.1));
             }
-            let (sent, _) = self.output.batch(&batch);
-            let left = sent.min(2 * pairs.len() - sent);
-            self.pending.extend(pairs[..left].iter().rev().map(|p| p.1));
-            if sent != batch.len() {
-                return Err(REFUSED.into());
-            }
-        } else {
-            // These backends acknowledge individual events. Arm each release
-            // immediately, so an unwind cannot release a later, unsent key.
-            for &(down, up) in pairs {
-                if let (_, Some(error)) = self.output.batch(&[down]) {
-                    return Err(error);
+            let mut complete = false;
+            if let Some(left) = HOLDS.batch(&keys, || {
+                let (sent, _) = self.output.batch(&batch);
+                complete = sent == batch.len();
+                let pending = sent.min(2 * pairs.len() - sent);
+                for k in keys[..pending].iter().flatten() {
+                    self.output.remember(*k, true);
                 }
-                self.pending.insert(0, up);
+                pending
+            }) {
+                self.pending.extend(pairs[..left].iter().rev().map(|p| p.1));
+                return if complete {
+                    Ok(())
+                } else {
+                    Err(REFUSED.into())
+                };
             }
+        }
+        for &(down, up) in pairs {
+            self.acquire(down, up)?;
         }
         Ok(())
     }
-
-    fn release(&mut self) -> Result<(), String> {
-        if !self.pending.is_empty() {
-            // Revoke before sending. If the process dies in the OS call the
-            // outcome is unknown, so the relay must not send a second up.
-            crate::owner::remember([0; 4]);
+    fn release_one(&mut self, i: usize) -> Result<(), String> {
+        let up = self.pending[i];
+        if let Some(k) = self.output.identity(&up) {
+            HOLDS.up(k, || {
+                // Never let the relay race an already attempted up.
+                self.output.remember(k, false);
+                self.output.one(up)
+            })?;
+        } else {
+            self.output.one(up)?;
         }
+        self.pending.remove(i);
+        Ok(())
+    }
+    fn release(&mut self) -> Result<(), String> {
         while !self.pending.is_empty() {
-            let count = if matches!(self.output, Output::SendInput) {
-                self.pending.len()
-            } else {
-                1
-            };
-            let (sent, error) = self.output.batch(&self.pending[..count]);
-            self.pending.drain(..sent);
-            if sent < count {
-                return Err(
-                    error.unwrap_or_else(|| "未能确认所有按键释放，请检查按键状态。".into())
-                );
-            }
+            self.release_one(0)?;
         }
         Ok(())
     }
 }
 impl Drop for Releases<'_> {
     fn drop(&mut self) {
-        let _ = self.release();
+        while !self.pending.is_empty() {
+            if self.release_one(0).is_err() {
+                let up = self.pending.remove(0);
+                if let Some(k) = self.output.identity(&up) {
+                    HOLDS.abandon(k);
+                }
+            }
+        }
     }
 }
 
@@ -190,14 +238,9 @@ fn stroke(
         output,
         pending: Vec::with_capacity(pairs.len()),
     };
-    let result = releases.send(pairs, held).and_then(|_| {
-        if held {
-            releases.arm_backup(None);
-            during()
-        } else {
-            Ok(())
-        }
-    });
+    let result = releases
+        .send(pairs, held)
+        .and_then(|_| if held { during() } else { Ok(()) });
     releases.release()?;
     result
 }
@@ -521,7 +564,7 @@ pub(super) fn run(
             let vk = virtual_key(key)?;
             let pairs = [self::key(vk)];
             repeat(count, interval_ms, t, c, || {
-                t.input_ready(Some(vk))?;
+                t.input_ready_with(Some(vk), |k| output.owns(k))?;
                 active(t, c)?;
                 stroke(output, &pairs, hold_ms > 0, || {
                     pause(t, c, hold_ms, Some(true))
@@ -545,7 +588,7 @@ pub(super) fn run(
                 .chain([vk])
                 .map(self::key)
                 .collect();
-            t.input_ready(Some(vk))?;
+            t.input_ready_with(Some(vk), |k| output.owns(k))?;
             active(t, c)?;
             stroke(output, &pairs, hold_ms > 0, || {
                 pause(t, c, hold_ms, Some(true))

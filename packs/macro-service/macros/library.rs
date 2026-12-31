@@ -59,7 +59,9 @@ fn remove_version(path: &Path) {
 }
 
 fn decode(bytes: &[u8]) -> Result<Value, String> {
-    serde_json::from_slice(bytes).map_err(|_| DAMAGED.into())
+    // Windows 旧编辑器可能写入 UTF-8 BOM。只在解析时跳过，修订和历史仍使用原字节。
+    let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    serde_json::from_slice(json).map_err(|_| DAMAGED.into())
 }
 
 impl Disk {
@@ -241,6 +243,26 @@ pub(super) fn list(root: &Path) -> Result<Value, String> {
         .map(|v| json!({"id":v.id,"time":v.time/1_000_000,"reason":v.reason,"bytes":v.bytes}))
         .collect();
     Ok(json!({"revision":disk.revision,"versions":entries}))
+}
+
+// 每次只解码一份保留版本。超过正常留存预算或有一份无法核对时，
+// 调用方仍可报告当前用量，但不能把其余文件推断成可清理。
+pub(super) fn visit_history(
+    root: &Path,
+    mut visit: impl FnMut(&Value, bool),
+) -> Result<(), String> {
+    let dir = directory(directory(root.join("macros"))?.join("versions"))?;
+    let entries = versions(&dir)?;
+    if entries.len() > MAX_COPIES {
+        return Err(UNAVAILABLE.into());
+    }
+    let mut budget = MAX_BYTES;
+    for entry in entries {
+        budget = budget.checked_sub(entry.bytes).ok_or(UNAVAILABLE)?;
+        let copy = version(root, &json!({"id":entry.id}))?;
+        visit(&copy, entry.reason == "draft");
+    }
+    Ok(())
 }
 
 fn version(root: &Path, params: &Value) -> Result<Value, String> {
@@ -513,6 +535,11 @@ impl Book {
         Ok(lib)
     }
 
+    pub(super) fn latest(root: &Path) -> Result<Arc<Value>, String> {
+        let disk = Disk::read(root, None)?;
+        Self::default().resolve(&disk)
+    }
+
     pub(super) fn program(&mut self, root: &Path, expected: &str) -> Result<Arc<Value>, String> {
         // Even a cache hit rechecks the file contents: timestamps and lengths
         // alone cannot distinguish an external edit from the saved version.
@@ -726,6 +753,42 @@ mod tests {
         {"id":"m","kind":"macro","name":"测试","steps":[],"parent":"f","triggers":[
             {"id":"t","kind":"interval","seconds":60,"enabled":true}
         ]}]})
+    }
+
+    #[test]
+    fn windows_utf8_bom_library_preserves_original_revision_and_image_in_history() {
+        let root = &Temp::new().0;
+        let dir = directory(root.join("macros")).unwrap();
+        let path = dir.join("library.json");
+        let mut original = fixture();
+        original["items"][1]["steps"] = json!([{
+            "id":"s","kind":"tool","plugin":"rmt-vision","server":"vision","rawName":"find_image",
+            "args":{"template_path":"旧图.png"}
+        }]);
+        let bytes = format!("\u{feff}{original}").into_bytes();
+        fs::write(&path, &bytes).unwrap();
+        let mut book = Book::default();
+        let opened = book.open(root, None).unwrap().0;
+        assert_eq!(opened["revision"], digest(&bytes));
+        assert_eq!(opened["library"], original);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let mut update = original["items"][1].clone();
+        update["steps"][0]["args"]["template_path"] = json!("新图.png");
+        book.save(
+            &mut Default::default(),
+            root,
+            &json!({
+                "revision":opened["revision"],"updates":[update],"checkpoint":"bulk"
+            }),
+        )
+        .unwrap();
+        let history = list(root).unwrap();
+        let prior = &history["versions"][0];
+        assert_eq!(
+            fs::read(dir.join("versions").join(prior["id"].as_str().unwrap())).unwrap(),
+            bytes
+        );
+        assert_eq!(preview(root, prior).unwrap(), original);
     }
 
     #[test]

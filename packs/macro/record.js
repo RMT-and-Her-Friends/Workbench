@@ -1,7 +1,7 @@
 import {listen} from './bridge.js'
 import {h,icon} from '../../sdk/core.js'
 import {windowFields,windowIssue,windowLabel,windowChoices} from './window.js'
-import {request} from './bridge.js'
+import {features,request} from './bridge.js'
 import {detail,notify,tool} from '../../sdk/workspace.js'
 import {actionSummary,button,recordingTools,recordingNames,branches,stepTitle} from './steps.js'
 import {organizer} from './organize.js'
@@ -42,7 +42,7 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
     body,h('div','mt-approval'),warning,footer)
   document.body.append(dialog)
   dialog.showModal()
-  let id,timer,disposeReview,confirmation,stopCapture,hasDraft=false,revision=0
+  let id,receipt,timer,disposeReview,confirmation,stopCapture,hasDraft=false,stored=false,revision=0
   function confirmDiscard(resume){
     if(confirmation?.open)return
     const prompt=confirmation=h('dialog')
@@ -55,7 +55,7 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
     })
     keep.className='primary'
     drop.className='danger'
-    prompt.append(h('h2','',question),h('p','','录制的操作和整理结果尚未插入宏，丢弃后无法恢复。'),h('footer','',keep,drop))
+    prompt.append(h('h2','',question),h('p','',stored?'关闭会丢失本次整理结果，已保存的原始草稿不受影响。':'录制的操作和整理结果尚未插入宏，丢弃后无法恢复。'),h('footer','',keep,drop))
     prompt.onclose=()=>prompt.remove()
     document.body.append(prompt)
     prompt.showModal()
@@ -83,7 +83,8 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
     body.replaceChildren()
     footer.replaceChildren()
     dialog.remove()
-    if(id)return record('discard',{id}).catch(error=>notify('未确认录制已停止。'+detail(error)))
+    if(hasDraft&&disposeReview)return release()
+    if(id)return record('discard',{id,receipt}).catch(error=>notify('未确认录制已停止。'+detail(error)))
   }
   closeSession=close
   guardExit=guard
@@ -204,12 +205,88 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
     update()
     if(!target.disabled)target.focus()
   }
+  async function archive(action,key){
+    const {review}=await request('macro.prepareRecordingDraft',{action,...key})
+    if(!dialog.open)return
+    const result=await request('macro.commitRecordingDraft',{ticket:review.ticket})
+    if(result.action!==action||action!=='save'&&result.id!==key.id)throw Error('草稿回执不匹配。')
+    return result
+  }
+  function reviewDraft(draft){
+    hasDraft=draft.events.length>0
+    disposeReview=preview({body,footer,discard,draft,uuid,steps,
+      insert:(nodes,original)=>{close();insert(nodes,original)}})
+    heading.textContent='录制预览'
+    dialog.classList.add('mr-preview')
+  }
+  function release(){
+    if(receipt&&id)record('discard',{id,receipt}).catch(()=>notify('未确认清除内存副本，保留期结束后自动失效。'))
+    id=null
+  }
+  function offerSave(){
+    const hint=h('small','','首次生成后 60 秒内可保存原始事件、文字和画面。整理结果不保存。')
+    const save=button('record-save-draft','保存原始草稿',async()=>{
+      save.disabled=true
+      warning.textContent=''
+      try{
+        const result=await archive('save',{id,receipt})
+        if(!dialog.open)return
+        clearTimeout(timer)
+        stored=true
+        release()
+        hint.textContent='已保存本机草稿 '+result.id.slice(0,12)+'，可从录制窗口取回或删除。'
+      }catch(error){
+        warning.textContent=detail(error)+' 未确认保存时，请先查本机草稿。'
+        save.disabled=!id
+      }
+    })
+    timer=setTimeout(()=>{
+      id=null
+      save.disabled=true
+      hint.textContent='内存副本已过期，仍可整理和插入当前预览。'
+    },60000)
+    body.prepend(h('div','mr-line',save,hint))
+  }
+  async function browse(){
+    heading.textContent='本机录制草稿'
+    body.replaceChildren()
+    footer.replaceChildren(discard,button('record-list-refresh','刷新列表',browse))
+    async function apply(action,id){
+      body.inert=footer.inert=true
+      warning.textContent=''
+      try{
+        const result=await archive(action,{id})
+        if(!dialog.open)return
+        if(action==='remove')return await browse()
+        stored=true
+        for(const event of result.draft.events)event.selected=false
+        reviewDraft(result.draft)
+        body.prepend(h('p','mr-note','已取回本机草稿，请逐条核对后勾选。插入后仍保留原件。'))
+      }catch(error){
+        warning.textContent=detail(error)+' 操作未确认，请刷新列表核对。'
+      }finally{body.inert=footer.inert=false}
+    }
+    const seq=++revision
+    warning.textContent=''
+    try{
+      const {items,bytes,limit,countLimit}=await request('macro.recordingDrafts',{})
+      if(!dialog.open||seq!==revision)return
+      body.append(h('p','','已保存 '+items.length+' / '+countLimit+' 份，使用 '+bytes+' / '+limit+' 字节。读取和永久删除均须确认。'))
+      for(const {id,saved,bytes} of items){
+        const title=h('span','',new Date(saved*1000).toLocaleString()+' · '+bytes+' 字节 · '+id.slice(0,12))
+        title.title=id
+        body.append(h('div','mr-line',title,button('record-read','取回预览',()=>apply('read',id)),
+          button('record-remove','永久删除',()=>apply('remove',id))))
+      }
+    }catch(error){if(seq===revision)warning.textContent=detail(error)}
+  }
   async function setup(){
     body.replaceChildren(h('p','','正在读取录制选项…'))
     footer.replaceChildren(discard)
     try{
       const opts=await record('options')
       if(!dialog.open)return
+      receipt=opts.draftReceipt===true?crypto.randomUUID():undefined
       canControl=controls.checked=!!opts.controls
       canSwitch=switches.checked=!!opts.switch
       choices.text.disabled=!opts.text
@@ -231,8 +308,9 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
         h('label','',frames,'关键帧缩略图',h('small','',opts.frames?'可能含隐私，默认仅在本机预览':'截图工具不可用')),
         h('p','mr-consent','“全部录制”会勾选所有可用项，包括截图和插件事件源。仅本次有效，跳过已识别的密码框。'),
         sources)
+      if(features.recordingDrafts)body.prepend(button('record-list','本机录制草稿',browse))
       scopes()
-      footer.replaceChildren(h('small','','录制期间暂停触发器'),discard,start)
+      footer.replaceChildren(h('small','','录制需持续提示。暂停新触发，已有宏继续运行，模拟输入可能被录入。'),discard,start)
     }catch(error){warning.textContent=detail(error)}
   }
   setup()
@@ -259,6 +337,26 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
       if(stop.disabled)stopRequested=true
       else if(stop.isConnected)stop.click()
     }
+    async function retrieve(){
+      heading.textContent='正在生成预览'
+      footer.replaceChildren(discard)
+      const seq=++revision
+      try{
+        const draft=await record('draft',{id,receipt})
+        if(seq!==revision||!dialog.open)return
+        reviewDraft(draft)
+        if(receipt&&features.recordingDrafts&&hasDraft)offerSave()
+        else release()
+      }catch(error){
+        if(seq!==revision||!dialog.open)return
+        hasDraft=true
+        heading.textContent='录制已停止，预览未完成'
+        warning.textContent=detail(error)
+        footer.replaceChildren(discard)
+        if(receipt)footer.append(h('small','','首次生成草稿后 60 秒内可重取，开始新录制后失效。'),
+          button('record-retry-draft','重取草稿',retrieve))
+      }
+    }
     async function command(op,extra){
       clearTimeout(timer)
       // A click can supersede an in-flight status response.
@@ -272,19 +370,9 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
         targetLabel.lastChild.textContent=targetLabel.title=state.title||title
         if(state.error)warning.textContent=state.error
         if(state.done){
-          heading.textContent='正在生成预览'
-          footer.replaceChildren(discard)
-          const draft=await record('draft',{id})
-          id=null
-          if(!dialog.open)return
           stopCapture=null
-          hasDraft=draft.events.length>0
           dismiss.title=dismiss.ariaLabel='关闭'
-          heading.textContent='录制预览'
-          dialog.classList.add('mr-preview')
-          disposeReview=preview({body,footer,discard,draft,uuid,steps,
-            insert:(nodes,original)=>{close();insert(nodes,original)}})
-          return
+          return retrieve()
         }
         paused=state.paused
         heading.textContent=state.stopping?'正在结束录制':paused?'录制已暂停':state.foreground?'正在录制':target.value==='foreground'?'等待切换到其他应用':'等待切换到目标窗口'
@@ -295,7 +383,7 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
           return command('stop')
         }
         hint.textContent=(paused?'继续后切回目标窗口。':state.foreground?'返回工作台可暂停或结束录制。':'请切到目标窗口操作，返回这里结束录制。')+
-          (state.emergency?'可按 Ctrl + Alt + End 急停。':'全局急停键不可用。')
+          (state.stopKeys?.length?'可按 '+state.stopKeys.join('、')+' 急停。':state.emergency?'急停已启用，请在宏设置中核对按键。':'全局急停键不可用。')
         timer=setTimeout(()=>command('status'),400)
       }catch(error){
         if(seq!==revision||!dialog.open)return
@@ -305,12 +393,12 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
         heading.textContent='录制未完成'
         footer.replaceChildren(discard)
         if(id){
-          try{await record('discard',{id});id=null}
+          try{await record('discard',{id,receipt});id=null}
           catch{warning.textContent+=' 未确认录制已停止，请点丢弃重试。'}
         }
       }
     }
-    command('start',{title,selector,precision:fidelity.value,precise:precise.checked,windowId:target.value,controls:!controls.disabled&&controls.checked,frames:frames.checked,
+    command('start',{receipt,title,selector,precision:fidelity.value,precise:precise.checked,windowId:target.value,controls:!controls.disabled&&controls.checked,frames:frames.checked,
       content:{...Object.fromEntries(Object.entries(choices).map(([key,input])=>[key,input.checked])),switch:!switches.disabled&&switches.checked},
       sources:[...sources.querySelectorAll('input:checked')].map(check=>check.value)})
   }
@@ -355,7 +443,7 @@ export function preview({body,footer,discard,draft,uuid,steps=[],names=recording
   const delay=h('label','',fixed,'毫秒')
   const list=h('div','mr-list'),total=h('span'),submit=button('record-insert','插入到末尾',()=>review.commit())
   submit.className='primary'
-  const rows=draft.events.map(({gapMs,gapsWithoutGestureMs,variants,frame,note,selected},i)=>{
+  const rows=draft.events.map(({event,gapMs,gapsWithoutGestureMs,variants,frame,note,selected},i)=>{
     const check=field('selected','插入第 '+(i+1)+' 条','checkbox')
     check.checked=!!selected&&!!variants.length
     check.disabled=!variants.length
@@ -393,6 +481,7 @@ export function preview({body,footer,discard,draft,uuid,steps=[],names=recording
       entry.refresh()
       action.append(variants.length>1?choice:h('span','',variants[0].label),summary)
     }else action.append('没有可插入的动作')
+    if(event)action.append(h('details','',h('summary','','查看原始录制事件'),h('pre','',JSON.stringify(event,null,2))))
     if(note)action.append(h('small','mr-note',note))
     const row=h('div','mr-event',check,h('span','mr-index',String(i+1)))
     if(frame?.startsWith('data:image/png;base64,')){

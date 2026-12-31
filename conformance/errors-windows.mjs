@@ -64,7 +64,7 @@ const ui=expr=>page.eval(expr)
 const wait=expr=>page.wait(expr)
 async function workspace(id){
   page=await app.main.workspace('rmt-'+id)
-  await wait(el(role(id==='macro'?'home-macro-new':'composer'))+'?.disabled===false')
+  await wait(el(role('home-macro-new'))+'?.disabled===false')
   if(await ui('document.body.classList.contains("collapsed")'))await click(role('sidebar-toggle'))
 }
 async function click(selector){
@@ -82,14 +82,15 @@ async function select(id){
   await wait(el(row)+'.ariaCurrent==="true"')
 }
 async function policy(name,value){
-  await workspace('chat')
-  await click(role('tool-manage'))
-  await fill(role('policy-source'),value==='deny'?'global':await policySource(app.main),'change')
-  const input=role('tool-policy')+'[data-tool="'+name+'"]'
-  await fill(input,value,'change')
-  await wait('!'+el(role('tool-refresh'))+'.disabled && '+el(input)+'.value==='+JSON.stringify(value))
-  await click(role('tool-done'))
-  await workspace('macro')
+  const source=value==='deny'?'global':await policySource(app.main)
+  await app.main.eval(`import('./protocol.js').then(async({request})=>{
+    const catalog=await request('tools.catalog')
+    const tool=catalog.tools.find(t=>t.name===${JSON.stringify(name)})
+    const {stamp}=catalog.plugins.find(p=>p.name===tool.plugin)
+    const result=await request('tools.policy',{source:${JSON.stringify(source)},mode:${JSON.stringify(value)},plugin:tool.plugin,stamp,tool:tool.policyKey,definition:tool.definition})
+    const {publishCatalog}=await import('./plugin-runtime.js')
+    publishCatalog(result)
+  })`)
 }
 async function prepare(){
   assert.equal((await getTargets(port)).length,0,'test port occupied')

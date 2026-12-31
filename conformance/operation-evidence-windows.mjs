@@ -1,52 +1,25 @@
-// The same faulty provider is reached through both packaged services.
-// Count actual rows, model requests and persisted attempts independently.
+// 通过宏核对实际写入行数和持久化执行回执。
 import {fixtureData,macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
-import {once} from 'node:events'
 import {mkdir,mkdtemp,readdir,readFile,rm,writeFile} from 'node:fs/promises'
-import {createServer} from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import {installWriter} from './fixtures/writer-package.mjs'
-import {getTargets,launch,promptMacroTools,setValue,trustFixtureMacro,until} from './windows.mjs'
+import {getTargets,launch,promptMacroTools,trustFixtureMacro,until} from './windows.mjs'
 
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-operation-evidence-'))
 const legacyLibrary=path.join(home,'macros','library.json')
 const original=JSON.stringify({version:1,items:[]})
 const rows=()=>readFile(path.join(fixtureData(home,'writer'),'rows'),'utf8')
-const model='operation-test'
-let app,page,tool,providerFailure,turns=0
-const server=createServer(async(req,res)=>{
-  try{
-    assert.equal(++turns,1,'there must be no automatic follow-up request')
-    assert.equal(req.method,'POST')
-    assert.equal(req.url,'/v1/chat/completions')
-    const chunks=[]
-    for await(const chunk of req)chunks.push(chunk)
-    const body=JSON.parse(Buffer.concat(chunks))
-    assert.equal(body.model,model)
-    assert.deepEqual(body.tools.map(t=>t.function.name),[tool.name])
-    const tool_calls=['agent','sibling'].map(text=>({
-      id:text,type:'function',function:{name:tool.name,arguments:JSON.stringify({text,mode:'denyEffect'})}
-    }))
-    const message={role:'assistant',content:null,tool_calls}
-    res.writeHead(200,{'Content-Type':'application/json'})
-    res.end(JSON.stringify({id:'local',object:'chat.completion',model,
-      choices:[{index:0,message,finish_reason:'tool_calls'}]}))
-  }catch(err){
-    providerFailure??=err
-    res.writeHead(400).end()
-  }
-})
+let app,page,tool
 const port=9476
 const ui=expr=>page.eval(expr)
 const role=id=>'[data-role="'+id+'"]'
 const query=selector=>'document.querySelector('+JSON.stringify(selector)+')'
 const control=id=>'[...document.querySelectorAll('+JSON.stringify(role(id))+')].find(e=>e.getClientRects().length&&!e.disabled)'
 const wait=async expr=>{
-  const result=await until(expr,()=>providerFailure||ui(expr))
-  if(providerFailure)throw providerFailure
+  const result=await until(expr,()=>ui(expr))
   return result
 }
 async function click(id){
@@ -125,33 +98,6 @@ async function macro(){
   console.log('PASS packaged macro: one physical row, no retry, no ignore, no next step')
 }
 
-async function agent(){
-  server.listen(0,'127.0.0.1')
-  await once(server,'listening')
-  page=await app.main.workspace('rmt-chat')
-  await click('settings')
-  await wait('!!'+control('base'))
-  await setValue(page,role('base'),'http://127.0.0.1:'+server.address().port+'/v1')
-  await setValue(page,role('model'),model)
-  await click('save-settings')
-  await wait('!'+control('save-settings'))
-  await click('tool-toggle')
-  const target=query('input[data-tool="'+tool.name+'"]')
-  await wait(target+'?.getClientRects().length')
-  await ui(target+'.click();true')
-  await click('tool-done')
-  await setValue(page,role('composer'),'只写入一行并核对结果。')
-  await click('send')
-  await click('allow-once')
-  const states='[...document.querySelectorAll('+JSON.stringify(role('tool-call'))+')].map(e=>e.dataset.state)'
-  await wait('!'+control('stop')+'&&'+states+'.length===2')
-  assert.deepEqual(await ui(states),['error','stopped'])
-  assert.ok(await ui('document.body.innerText.includes("待核对")'))
-  assert.equal(turns,1)
-  assert.equal(await rows(),'macro\nagent\n')
-  console.log('PASS packaged agent: one model turn, one row, sibling stopped, no resubmission')
-}
-
 async function evidence(){
   const dir=path.join(home,'tool-receipts'),receipts=[]
   const readIndex=async()=>JSON.parse(await readFile(dir+'.index','utf8'))
@@ -167,8 +113,8 @@ async function evidence(){
     const data=JSON.parse(bytes.toString('utf8'))
     receipts.push(...data.records.map(r=>r.receipt))
   }
-  assert.equal(new Set(receipts.map(r=>r.id)).size,2)
-  assert.equal(receipts.length,2)
+  assert.equal(new Set(receipts.map(r=>r.id)).size,1)
+  assert.equal(receipts.length,1)
   for(const {attempts} of receipts){
     assert.equal(attempts.length,1)
     assert.equal(attempts[0].state,'failed')
@@ -178,15 +124,12 @@ async function evidence(){
   await close()
   assert.equal(await readFile(legacyLibrary,'utf8'),original)
   assert.deepEqual(await readIndex(),index,'restart must not issue or revise an operation')
-  if(providerFailure)throw providerFailure
-  assert.equal(turns,1)
-  assert.equal(await rows(),'macro\nagent\n')
-  console.log('PASS two distinct durable receipts preserve false claims, restart does not replay either write')
+  assert.equal(await rows(),'macro\n')
+  console.log('宏写入回执保留错误报告，重启未重复执行')
 }
 try{
   await setup()
   await macro()
-  await agent()
   await close()
   await evidence()
 }catch(error){
@@ -196,8 +139,6 @@ try{
   }
   throw error
 }finally{
-  server.closeAllConnections()
-  server.close()
   try{await app?.close()}finally{
     assert.equal(path.dirname(home),path.resolve(os.tmpdir()))
     await rm(home,{recursive:true,force:true,maxRetries:8,retryDelay:200})

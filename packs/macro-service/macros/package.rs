@@ -20,6 +20,58 @@ const STALE: &str = "宏包预览已过期，请重新选择文件。";
 const MAX_PACKAGE: usize = 32 * 1024 * 1024;
 const MAX_IMAGES: usize = 16 * 1024 * 1024;
 const COUNT: usize = 64;
+const FIXED_LIMIT: u64 = 256 * 1024 * 1024;
+
+// 固定版本和导入批次共用配额。只枚举服务生成的目录和图片，不跟随外部路径。
+fn image_usage(parent: &Path, mut visit: impl FnMut(PathBuf, bool)) -> Result<u64, String> {
+    if !parent.try_exists().map_err(|_| DENIED)? {
+        return Ok(0);
+    }
+    directory(parent)?;
+    let mut total = 0u64;
+    for entry in fs::read_dir(parent).map_err(|_| DENIED)? {
+        let entry = entry.map_err(|_| DENIED)?;
+        let name = entry.file_name();
+        let Some(key) = name.to_str() else { continue };
+        let hash = key.rsplit('-').next().unwrap_or_default();
+        let fixed = hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+        let batch = key.split('-').count() == 3
+            && key
+                .split('-')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !fixed && !batch {
+            continue;
+        }
+        if !entry.file_type().map_err(|_| DENIED)?.is_dir() {
+            return Err(DENIED.into());
+        }
+        directory(&entry.path())?;
+        for file in fs::read_dir(entry.path()).map_err(|_| DENIED)? {
+            let file = file.map_err(|_| DENIED)?;
+            let name = file.file_name();
+            let Some(stem) = name.to_str().and_then(|n| n.strip_suffix(".png")) else {
+                continue;
+            };
+            let index = stem.strip_prefix("linked-").unwrap_or(stem);
+            if !index
+                .parse::<usize>()
+                .is_ok_and(|n| (1..=COUNT).contains(&n))
+            {
+                continue;
+            }
+            let info = fs::symlink_metadata(file.path()).map_err(|_| DENIED)?;
+            if !info.is_file() {
+                return Err(DENIED.into());
+            }
+            visit(
+                file.path(),
+                key.starts_with("linked-") || (batch && stem.starts_with("linked-")),
+            );
+            total = total.saturating_add(info.len());
+        }
+    }
+    Ok(total)
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct Packages(Arc<Mutex<Option<Images>>>);
@@ -27,7 +79,9 @@ pub(crate) struct Packages(Arc<Mutex<Option<Images>>>);
 struct Images {
     ticket: String,
     dir: PathBuf,
+    paths: Vec<PathBuf>,
     bytes: Vec<Vec<u8>>,
+    revision: Option<String>,
 }
 
 fn check_items(items: &Value) -> Result<&[Value], String> {
@@ -247,6 +301,12 @@ fn export(root: &Path, exchange: &Path, mut params: Value) -> Result<Value, Stri
             }
         }
         let cancelled = AtomicBool::new(false);
+        let mut shared = HashSet::new();
+        image_usage(&resource_dir(exchange)?, |path, linked| {
+            if linked {
+                shared.insert(path);
+            }
+        })?;
         let mut remaining = MAX_IMAGES;
         for (i, path) in paths.iter().enumerate() {
             let path = path
@@ -257,7 +317,11 @@ fn export(root: &Path, exchange: &Path, mut params: Value) -> Result<Value, Stri
                 .and_then(|p| p.clean_png(&cancelled))
                 .map_err(|e| format!("第 {} 张图片无法打包。{e} 请检查文件或取消勾选。", i + 1))?;
             remaining = remaining.checked_sub(bytes.len()).ok_or(LIMIT)?;
-            images.push(json!({"sha256":digest(&bytes),"png":STANDARD.encode(bytes)}));
+            let mut resource = json!({"sha256":digest(&bytes),"png":STANDARD.encode(bytes)});
+            if shared.contains(Path::new(path)) {
+                resource["shared"] = json!(true);
+            }
+            images.push(resource);
         }
     }
     bundle["resources"] = Value::Array(images);
@@ -278,6 +342,96 @@ fn resource_dir(exchange: &Path) -> Result<PathBuf, String> {
 }
 
 impl Packages {
+    pub(crate) fn image_inventory(
+        root: &Path,
+        exchange: &Path,
+        params: &Value,
+    ) -> Result<Value, String> {
+        let revision = params["revision"].as_str().ok_or(CONFLICT)?;
+        let (current, _) = Book::default().open(root, Some(revision))?;
+        let mut references = HashSet::new();
+        strings(&current["library"]["items"], &mut references);
+        let mut shared = Vec::new();
+        let mut current_count = 0usize;
+        let mut remaining = std::collections::HashMap::new();
+        let used = image_usage(&resource_dir(exchange)?, |path, linked| {
+            if path.to_str().is_some_and(|s| references.contains(s)) {
+                current_count += 1;
+                if linked {
+                    shared.push(path);
+                }
+            } else {
+                remaining.insert(path, 0u8);
+            }
+        })?;
+        let complete = remaining.is_empty()
+            || super::library::visit_history(root, |copy, draft| {
+                let mut paths = HashSet::new();
+                strings(copy, &mut paths);
+                for path in paths {
+                    if let Some(kind) = remaining.get_mut(Path::new(path)) {
+                        *kind = (*kind).max(if draft { 1 } else { 2 });
+                    }
+                }
+            })
+            .is_ok();
+        let count = |kind| remaining.values().filter(|&&value| value == kind).count();
+        let mut usage = json!({"complete":complete,"current":current_count,"history":count(2),"draft":count(1)});
+        if complete {
+            usage["unmatched"] = json!(count(0));
+        }
+        if super::library::revision(root)?["revision"] != revision {
+            return Err(CONFLICT.into());
+        }
+        Ok(json!({"used":used,"limit":FIXED_LIMIT,"shared":shared,"usage":usage}))
+    }
+
+    // 客户端只交付用户此次选中的图像，不按工作区传来的路径读取磁盘。
+    pub(crate) fn prepare_version(
+        &self,
+        root: &Path,
+        exchange: &Path,
+        params: &Value,
+    ) -> Result<Value, String> {
+        let revision = params["revision"].as_str().ok_or(CONFLICT)?;
+        Book::default().open(root, Some(revision))?;
+        let png = params["png"].as_str().ok_or(CORRUPT)?;
+        if png.len() > rmt_image::MAX_IMAGE.div_ceil(3) * 4 {
+            return Err("固定版本仅支持不超过 3 MiB 的 PNG。".into());
+        }
+        let source = STANDARD.decode(png).map_err(|_| CORRUPT)?;
+        let cancel = AtomicBool::new(false);
+        let clean = rmt_image::decode_png(&source, &cancel)?.clean_png(&cancel)?;
+        let hash = digest(&clean);
+        let parent = resource_dir(exchange)?;
+        let used = image_usage(&parent, |_, _| {})?;
+        let name = if params["shared"] == true {
+            format!("linked-{}-{hash}", storage::unique())
+        } else {
+            hash.clone()
+        };
+        let dir = parent.join(name);
+        if !dir.try_exists().map_err(|_| DENIED)?
+            && used.saturating_add(clean.len() as u64) > FIXED_LIMIT
+        {
+            return Err("固定图片版本合计超过 256 MiB。原版本仍保留。".into());
+        }
+        let path = dir.join("1.png");
+        if path.as_os_str().len() > rmt_local_path::MAX_PATH {
+            return Err(DENIED.into());
+        }
+        let ticket = rmt_runtime::token().map_err(|_| DENIED)?;
+        let response = json!({"ticket":ticket,"path":path,"sha256":hash,"bytes":clean.len(),"used":used,"limit":FIXED_LIMIT});
+        *self.0.lock().map_err(|_| STALE)? = Some(Images {
+            ticket,
+            dir,
+            paths: vec![path],
+            bytes: vec![clean],
+            revision: Some(revision.into()),
+        });
+        Ok(response)
+    }
+
     pub(crate) fn process(
         &self,
         root: &Path,
@@ -312,14 +466,25 @@ impl Packages {
                 .checked_sub(data.len().max(clean.len()))
                 .ok_or(LIMIT)?;
             bytes.push(clean);
-            let path = dir.join(format!("{}.png", index + 1));
+            let prefix = if resource["shared"] == true {
+                "linked-"
+            } else {
+                ""
+            };
+            let path = dir.join(format!("{prefix}{}.png", index + 1));
             if path.as_os_str().len() > rmt_local_path::MAX_PATH {
                 return Err(DENIED.into());
             }
             paths.push(path);
         }
         let result = json!({"ticket":ticket,"paths":paths});
-        *self.0.lock().map_err(|_| STALE)? = Some(Images { ticket, dir, bytes });
+        *self.0.lock().map_err(|_| STALE)? = Some(Images {
+            ticket,
+            dir,
+            paths,
+            bytes,
+            revision: None,
+        });
         Ok(result)
     }
     fn take(&self, ticket: &Value) -> Result<Images, String> {
@@ -348,11 +513,25 @@ impl Installation {
         let dir = batch.dir;
         let parent = dir.parent().ok_or(DENIED)?;
         directory(parent)?;
+        if batch.revision.is_some() && dir.try_exists().map_err(|_| DENIED)? {
+            directory(&dir)?;
+            let path = dir.join("1.png");
+            if !refs.contains(path.to_str().ok_or(DENIED)?)
+                || storage::read(&path, rmt_image::MAX_IMAGE).map_err(|_| CORRUPT)?
+                    != batch.bytes[0]
+            {
+                return Err(CORRUPT.into());
+            }
+            return Ok(());
+        }
+        let used = image_usage(parent, |_, _| {})?;
+        if used.saturating_add(batch.bytes.iter().map(|b| b.len() as u64).sum()) > FIXED_LIMIT {
+            return Err("受管图片合计超过 256 MiB，原有图片仍保留。".into());
+        }
         fs::create_dir(&dir).map_err(|_| DENIED)?;
         self.dir = Some(dir.clone());
         let _handles = rmt_local_path::open_path(&dir, true, &AtomicBool::new(false))?;
-        for (i, bytes) in batch.bytes.iter().enumerate() {
-            let path = dir.join(format!("{}.png", i + 1));
+        for (path, bytes) in batch.paths.into_iter().zip(&batch.bytes) {
             if !refs.contains(path.to_str().ok_or(DENIED)?) {
                 return Err(CORRUPT.into());
             }
@@ -376,6 +555,29 @@ impl Drop for Installation {
 }
 
 impl Manager {
+    pub(super) fn save_image_version(
+        &mut self,
+        write: &mut crate::native::receipts::Write,
+        root: &Path,
+        params: &Value,
+    ) -> Result<Value, String> {
+        let batch = self.packages.take(&params["imageTicket"])?;
+        if batch
+            .revision
+            .as_deref()
+            .is_none_or(|saved| params["revision"] != saved)
+            || params["checkpoint"] != "bulk"
+            || params.get("renameShared").is_some()
+        {
+            return Err(STALE.into());
+        }
+        let mut installation = Installation::default();
+        installation.install(batch, &params["library"]["items"])?;
+        let (result, _) = self.book.save(write, root, params)?;
+        installation.dir = None;
+        Ok(result)
+    }
+
     pub(super) fn import_package(
         &mut self,
         write: &mut crate::native::receipts::Write,
@@ -392,7 +594,11 @@ impl Manager {
         let reserved = reservations(&current, incoming, params)?;
         let mut installation = Installation::default();
         if let Some(ticket) = params.get("ticket") {
-            installation.install(self.packages.take(ticket)?, &params["items"])?;
+            let batch = self.packages.take(ticket)?;
+            if batch.revision.is_some() {
+                return Err(STALE.into());
+            }
+            installation.install(batch, &params["items"])?;
         }
         let mut library = current["library"].take();
         library["items"]
@@ -459,6 +665,114 @@ mod tests {
         data["items"][0]["steps"][0]["value"] = Value::String("测".repeat(MAX_PACKAGE / 3));
         assert!(export_action(root, &data).unwrap_err().contains("32 MiB"));
         assert_eq!(fs::read_dir(root.join("exports")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn fixed_image_publication_keeps_previous_references_and_reuses_identical_pixels() {
+        let Temp(ref root) = Temp::new();
+        let mut manager = Manager::default();
+        let (initial, old) = prepare(&manager, root);
+        let mut saved = manager
+            .import_package(&mut Default::default(), root, &initial)
+            .unwrap();
+        let mut book = json!({"version":1,"items":initial["items"]});
+        let mut first = None;
+        for _ in 0..2 {
+            let input = json!({"revision":saved["revision"],"png":images()["resources"][0]["png"]});
+            crate::contract_tests::validate("prepareImageVersion", "params", &input);
+            let preview = manager
+                .packages
+                .prepare_version(root, root, &input)
+                .unwrap();
+            crate::contract_tests::validate("prepareImageVersion", "result", &preview);
+            let path = PathBuf::from(preview["path"].as_str().unwrap());
+            if let Some(previous) = &first {
+                assert_eq!(previous, &path);
+            } else {
+                assert!(!path.exists());
+                first = Some(path.clone());
+            }
+            book["items"][0]["steps"][0]["args"]["template_path"] = json!(path);
+            let update = json!({"checkpoint":"bulk","referenceVersion":2,"revision":saved["revision"],"library":book,"imageTicket":preview["ticket"]});
+            crate::contract_tests::validate("put", "params", &update);
+            saved = manager.put(&mut Default::default(), root, &update).unwrap();
+            assert_eq!(digest(&fs::read(path).unwrap()), preview["sha256"]);
+        }
+        let prior = super::super::library::list(root).unwrap();
+        let previous = super::super::library::preview(root, &prior["versions"][0]).unwrap();
+        assert_eq!(
+            previous["items"][0]["steps"][0]["args"]["template_path"],
+            json!(old)
+        );
+        assert!(old.is_file());
+        let input = json!({"revision":saved["revision"],"png":images()["resources"][0]["png"],"shared":true});
+        let shared = manager
+            .packages
+            .prepare_version(root, root, &input)
+            .unwrap();
+        let mut second = book["items"][0].clone();
+        second["id"] = json!("second");
+        second["name"] = json!("另一处");
+        book["items"].as_array_mut().unwrap().push(second);
+        for item in book["items"].as_array_mut().unwrap() {
+            item["steps"][0]["args"]["template_path"] = shared["path"].clone();
+        }
+        let update = json!({"checkpoint":"bulk","referenceVersion":2,"revision":saved["revision"],"library":book,"imageTicket":shared["ticket"]});
+        saved = manager.put(&mut Default::default(), root, &update).unwrap();
+        let inventory = Packages::image_inventory(root, root, &saved).unwrap();
+        crate::contract_tests::validate("imageInventory", "result", &inventory);
+        assert_eq!(inventory["shared"], json!([shared["path"]]));
+        assert!(first.unwrap().is_file());
+        // 同一张图在历史中出现多次，按占用的物理文件计数。
+        assert_eq!(inventory["usage"]["current"], 1);
+        assert_eq!(inventory["usage"]["history"], 2);
+        assert_eq!(inventory["usage"]["unmatched"], 0);
+        assert_eq!(inventory["usage"]["complete"], true);
+
+        // 跨库迁移仅保留包内的共享关系，目标库另建独立身份。
+        let output = export(root, root, json!({"revision":saved["revision"],"images":[shared["path"]],
+            "bundle":{"format":"rmt-workbench-library","version":1,"name":"迁移","roots":["second"],"items":book["items"]}})).unwrap();
+        let data: Value =
+            serde_json::from_slice(&fs::read(output["path"].as_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(data["resources"][0]["shared"], true);
+        let Temp(ref destination) = Temp::new();
+        let mut other = Manager::default();
+        let request = json!({"resources":data["resources"]});
+        crate::contract_tests::validate("prepareImages", "params", &request);
+        let prepared = other
+            .packages
+            .process(destination, destination, request, false)
+            .unwrap();
+        for item in book["items"].as_array_mut().unwrap() {
+            item["steps"][0]["args"]["template_path"] = prepared["paths"][0].clone();
+        }
+        let imported = other.import_package(&mut Default::default(), destination, &json!({"ticket":prepared["ticket"],"revision":"","sharedNames":[],"items":book["items"]})).unwrap();
+        let inventory = Packages::image_inventory(destination, destination, &imported).unwrap();
+        assert_ne!(prepared["paths"][0], shared["path"]);
+        assert_eq!(inventory["shared"], prepared["paths"]);
+        assert!(inventory["used"].as_u64().unwrap() > 0);
+
+        // 仅冲突草稿引用的图像也要保留。历史损坏时不再提供未匹配数。
+        let path = PathBuf::from(prepared["paths"][0].as_str().unwrap());
+        let draft_path = path.with_file_name("2.png");
+        fs::copy(&path, &draft_path).unwrap();
+        book["items"][0]["steps"][0]["args"]["template_path"] = json!(draft_path);
+        let copy = super::super::library::backup_draft(destination, &book, &Value::Null).unwrap();
+        let usage = || {
+            Packages::image_inventory(destination, destination, &imported).unwrap()["usage"].clone()
+        };
+        assert_eq!(usage()["draft"], 1);
+        fs::write(
+            destination
+                .join("macros/versions")
+                .join(copy["id"].as_str().unwrap()),
+            b"broken",
+        )
+        .unwrap();
+        let incomplete = usage();
+        assert_eq!(incomplete["complete"], false);
+        assert!(incomplete.get("unmatched").is_none());
+        assert!(draft_path.is_file());
     }
 
     #[test]

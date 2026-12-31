@@ -12,6 +12,7 @@ pub(super) struct Plan {
     pub summary: BTreeSet<String>,
     pub owners: BTreeSet<String>,
     pub needs_review: bool,
+    pub input: bool,
     pub interactive: BTreeSet<String>,
     pub tools: BTreeMap<String, bool>,
     pub monitors: BTreeSet<String>,
@@ -84,6 +85,7 @@ fn steps<'a>(nodes: &'a Value, out: &mut Vec<&'a Value>) {
 
 struct Builder<'a> {
     plan: Plan,
+    library: &'a Value,
     entries: &'a [Entry],
 }
 
@@ -114,9 +116,13 @@ impl Builder<'_> {
                 format!("动作「{raw}」不可用或已禁止，请在安全与权限中检查插件和工具。")
             })?
             .spec;
+        if builtin.is_none() && node.get("inheritFields").is_some() {
+            super::super::defaults::verify(self.library, owner, node, spec)?;
+        }
         let p = &mut self.plan;
         let id = identity(spec);
         let group = spec["group"].as_str().unwrap_or("");
+        p.input |= group == "input" && spec["readOnly"] != true;
         let args = &node["args"];
         let sensitive = match group {
             "basic" | "data" | "input" | "vision" | "ocr" | "uia" | "interaction" => false,
@@ -157,6 +163,7 @@ impl Builder<'_> {
                 "template_path",
                 "mode",
                 "backend",
+                "ahi_profile",
             ] {
                 if let Some(value) = args.get(k) {
                     boundary[k] = value.clone();
@@ -249,15 +256,17 @@ impl Builder<'_> {
             if detector.is_some() {
                 self.tool(owner, l, detector, false)?;
             }
-            let click = if l["type"] == "control" {
-                ("uia", "invoke_control")
-            } else if n["scope"] == "desktop" {
-                ("input", "screen_mouse")
-            } else {
-                ("input", "click_window")
-            };
-            self.tool(owner, n, Some(click), false)?;
         }
+        let click = crate::macro_engine::target_action(
+            n["scope"] == "desktop",
+            n["targetAction"].as_str(),
+            n["locators"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|l| l["type"] == "control"),
+        )?;
+        self.tool(owner, n, Some(click), false)?;
         Ok(())
     }
 }
@@ -272,6 +281,7 @@ impl Ledger {
     ) -> Result<Plan, String> {
         let mut b = Builder {
             plan: Plan::default(),
+            library: lib,
             entries,
         };
         let items: HashMap<_, _> = lib["items"]

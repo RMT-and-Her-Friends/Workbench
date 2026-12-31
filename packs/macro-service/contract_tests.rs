@@ -49,7 +49,13 @@ fn dispatch_registers_all_core_methods_without_requiring_optional_features() {
             cfg!(windows)
                 || !matches!(
                     name.as_str(),
-                    "image" | "file" | "record" | "captureSuggestion"
+                    "image"
+                        | "file"
+                        | "record"
+                        | "captureSuggestion"
+                        | "recordingDrafts"
+                        | "prepareRecordingDraft"
+                        | "commitRecordingDraft"
                 ),
             "{name}"
         );
@@ -88,8 +94,7 @@ fn save_recover_and_reconcile_through_the_declared_wire_shapes() {
             service.handle(
                 &root,
                 &registry,
-                &format!("macro.{name}"),
-                &params,
+                (&format!("macro.{name}"), &params, None),
                 None,
                 |topic, data| {
                     event(topic, &data);

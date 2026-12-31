@@ -36,12 +36,31 @@ struct Devices {
     mouse: Option<i32>,
 }
 
-#[derive(Debug, Default, Clone, Copy, Deserialize)]
+impl Devices {
+    fn profile(self) -> String {
+        format!(
+            "K{}-M{}",
+            self.keyboard.unwrap_or_default(),
+            self.mouse.unwrap_or_default()
+        )
+    }
+    fn supports(self, name: &str) -> bool {
+        match name {
+            "press_key" | "key_chord" => self.keyboard.is_some(),
+            "input_sequence" => true,
+            "type_text" | "input_track" => false,
+            _ => self.mouse.is_some(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Settings {
     mode: Mode,
     foreground_backend: Backend,
     ahi: Option<Devices>,
+    ahi_devices: Vec<Devices>,
     viiper: bool,
 }
 
@@ -73,13 +92,16 @@ pub(super) fn settings() -> Result<Settings, String> {
 }
 
 impl Settings {
-    fn validate(self) -> Result<(), String> {
-        if let Some(d) = self.ahi
-            && ((d.keyboard.is_none() && d.mouse.is_none())
+    fn validate(&self) -> Result<(), String> {
+        let mut seen = std::collections::HashSet::new();
+        for d in self.ahi.iter().chain(&self.ahi_devices) {
+            if !seen.insert(d.profile())
+                || (d.keyboard.is_none() && d.mouse.is_none())
                 || d.keyboard.is_some_and(|n| !(1..=10).contains(&n))
-                || d.mouse.is_some_and(|n| !(11..=20).contains(&n)))
-        {
-            return Err(INVALID.into());
+                || d.mouse.is_some_and(|n| !(11..=20).contains(&n))
+            {
+                return Err(INVALID.into());
+            }
         }
         if matches!(
             self.foreground_backend,
@@ -91,7 +113,7 @@ impl Settings {
         Ok(())
     }
 
-    fn allowed(self, b: Backend) -> bool {
+    fn allowed(&self, b: Backend) -> bool {
         match b {
             Backend::Ahi => self.ahi.is_some(),
             Backend::Viiper => self.viiper,
@@ -99,7 +121,7 @@ impl Settings {
         }
     }
 
-    pub(super) fn resolve(self, args: &mut Map<String, Value>) -> Result<Route, String> {
+    pub(super) fn resolve(&self, args: &mut Map<String, Value>) -> Result<Route, String> {
         let mode = args
             .remove("mode")
             .map(serde_json::from_value)
@@ -120,13 +142,25 @@ impl Settings {
             }
             (Mode::Foreground, b) => b,
         };
-        if !self.allowed(backend) {
+        let devices = if let Some(profile) = args.remove("ahi_profile") {
+            if requested != Backend::Ahi {
+                return Err("选择设备组合时必须明确使用前台 AHI 输入。".into());
+            }
+            let profile = profile.as_str().ok_or(BAD)?;
+            Some(
+                self.ahi_devices
+                    .iter()
+                    .copied()
+                    .find(|d| d.profile() == profile)
+                    .ok_or("本机未启用指定的 AHI 设备组合，请重新核对。")?,
+            )
+        } else {
+            self.ahi
+        };
+        if !(self.allowed(backend) || backend == Backend::Ahi && devices.is_some()) {
             return Err("可选驱动未在本机 rmt-input.json 中启用。".into());
         }
-        Ok(Route {
-            backend,
-            devices: self.ahi,
-        })
+        Ok(Route { backend, devices })
     }
 }
 
@@ -145,11 +179,17 @@ pub(super) fn describe(schema: &mut Value, name: &str) {
     }
     if !track && name != "type_text" {
         backends.push(Backend::WindowsEvent);
-        if cfg.ahi.is_some_and(|d| match name {
-            "press_key" | "key_chord" => d.keyboard.is_some(),
-            "input_sequence" => true,
-            _ => d.mouse.is_some(),
-        }) {
+        let profiles: Vec<_> = cfg
+            .ahi_devices
+            .iter()
+            .filter(|d| d.supports(name))
+            .map(|d| d.profile())
+            .collect();
+        if !profiles.is_empty() {
+            schema["properties"]["ahi_profile"] = json!({"type":"string","enum":profiles,
+                "description":"仅在明确指定 ahi 后端时选择本机允许的组合。K 为键盘，M 为鼠标，0 表示未配置。"});
+        }
+        if cfg.ahi.is_some_and(|d| d.supports(name)) || !profiles.is_empty() {
             backends.push(Backend::Ahi);
         }
         if cfg.viiper {
@@ -214,8 +254,7 @@ pub(super) fn describe(schema: &mut Value, name: &str) {
     }
 }
 
-// Presence of these settings is a local operator decision. A tool call
-// cannot select a DLL path, service endpoint or device id.
+// 工具只能选择本机明确列出的完整设备组合，不接受设备号、驱动路径或服务地址。
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Route {
     backend: Backend,
@@ -271,6 +310,11 @@ impl Route {
             Mode::Background
         });
         value["backend"] = json!(self.backend);
+        if self.backend == Backend::Ahi
+            && let Some(devices) = self.devices
+        {
+            value["ahi_profile"] = json!(devices.profile());
+        }
         value["verified"] = json!(false);
         if !self.foreground() {
             value["delivery"] = json!("posted");
@@ -294,6 +338,45 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn configured_pairs_are_selected_per_action_without_fallback() {
+        let cfg: Settings = serde_json::from_value(json!({"ahi":{"keyboard":1,"mouse":11},
+            "ahi_devices":[{"keyboard":2,"mouse":12},{"keyboard":3}],"viiper":true}))
+        .unwrap();
+        cfg.validate().unwrap();
+        let pick = |args: Value| cfg.resolve(&mut args.as_object().unwrap().clone());
+        let first = pick(json!({"backend":"ahi","ahi_profile":"K2-M12"}))
+            .unwrap()
+            .devices
+            .unwrap();
+        let second = pick(json!({"backend":"ahi","ahi_profile":"K3-M0"}))
+            .unwrap()
+            .devices
+            .unwrap();
+        assert_eq!((first.keyboard, first.mouse), (Some(2), Some(12)));
+        assert_eq!((second.keyboard, second.mouse), (Some(3), None));
+        assert_eq!(
+            pick(json!({"backend":"ahi"}))
+                .unwrap()
+                .devices
+                .unwrap()
+                .keyboard,
+            Some(1)
+        );
+        assert_eq!(
+            pick(json!({"backend":"viiper"})).unwrap().backend,
+            Backend::Viiper
+        );
+        for args in [
+            json!({"backend":"ahi","ahi_profile":"K2-M11"}),
+            json!({"backend":"viiper","ahi_profile":"K2-M12"}),
+            json!({"ahi_profile":"K3-M0"}),
+            json!({"backend":"ahi","ahi_profile":null}),
+        ] {
+            assert!(pick(args).is_err());
+        }
+    }
+
     #[test]
     fn mode_limits_driver_selection() {
         let cfg: Settings = serde_json::from_value(

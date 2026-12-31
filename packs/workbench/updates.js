@@ -574,18 +574,23 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
     }
     if(kind==='frontend'){
       const next=frontend.installedVersion
+      const bundled=frontend.builtinName??(frontend.builtinVersion!=='0.0.0')
+      const resetTitle=bundled?'恢复默认工作台':'清除工作台安装与回退记录并进入恢复页面'
       const changed=(next||frontend.builtinVersion)!==ui.activeVersion||Boolean(next)===ui.builtin
       body.replaceChildren(releaseCard(),h('div','update-row',h('div','',
         h('bdi','',(ui.builtin?'默认工作台':'已安装工作台')+' · '+ui.activeVersion),
-        h('small','','默认工作台 '+frontend.builtinVersion+' · '+(ui.trust?'已配置发布公钥':'未配置发布公钥'))),choose),
-        paragraph('请选择签名工作台插件（.rmtplugin）或与本版匹配的默认工作台 ZIP。安装后请从托盘退出工作台，再重新启动。'),
-        ...(changed?[paragraph('下次启动将使用'+(next?'界面 '+next:'默认工作台')+'。')]:[]),
+        h('small','',(bundled?'默认工作台 '+frontend.builtinVersion:'本发行未附带工作台')+' · '+(ui.trust?'已配置发布公钥':'未配置发布公钥'))),choose),
+        paragraph('请选择签名工作台插件（.rmtplugin）'+(bundled?'或与本版匹配的默认工作台 ZIP':'')+'。安装后可立即切换或重新启动。'),
+        ...(changed?[paragraph('下次启动将使用'+(next?'界面 '+next:bundled?'默认工作台':'恢复页面')+'。')]:[]),
         ...(ui.trust?[]:[paragraph('请使用预置发布公钥的工作台，或由维护者在可信程序目录配置 rmt-release.pub 后重启。',true)]),
         paragraph(frontend.stateWarning||ui.warning||'',true),
-        buttons(frontend.previousVersion?action('rollback-ui','回退到 '+frontend.previousVersion,
+        buttons(catalog.switchable&&!window.rmtRecovery?action('switch-ui','立即切换工作台',()=>{
+          const sha256=catalog.switchable
+          confirm('切换工作台',[paragraph('将先保存各工作区。仍有界面任务时，请等待完成或明确停止后再切换。')],()=>pluginsRuntime.switchWorkbench(sha256))
+        }):null,frontend.previousVersion?action('rollback-ui','回退到 '+frontend.previousVersion,
           ()=>confirmUI('rollbackUI','回退到界面 '+frontend.previousVersion)):null,
-        (next||frontend.stateWarning||!ui.builtin)?action('reset-ui','恢复默认工作台',
-          ()=>confirmUI('resetUI','恢复默认工作台')):null))
+        (next||frontend.stateWarning||!ui.builtin)?action('reset-ui',resetTitle,
+          ()=>confirmUI('resetUI',resetTitle)):null))
       choose.disabled=!ui.trust
       return
     }
@@ -648,8 +653,9 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       }
       row.dataset.plugin=p.name
       row.dataset.keywords=(row.textContent+' '+(p.description||'')).toLowerCase()
-      const settings=p.enabled&&pluginsRuntime?.settings(p.name)
-      if(settings)row.append(action('settings','设置',()=>pluginsRuntime.execute(settings)))
+      const settings=p.enabled&&pluginsRuntime?.settingsTarget?.(p.name)
+      if(settings&&settings.stamp===p.stamp)
+        row.append(action('settings','设置',()=>run(()=>pluginsRuntime.invokeCommand(settings))))
       if(!p.enabled&&p.workspaceStorage&&pluginsRuntime?.retained)
         row.append(action('retained','留存资料',()=>run(()=>showRetained(p))))
       if(p.serviceRequirements?.length){
@@ -821,7 +827,7 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
     if(data.warning)return message(data.warning,true)
     if(pending)return confirmPlugin(catalog.plugins.find(p=>p.name===data.result.name),'enable')
     if(kind==='plugin')locate(data.result.name)
-    message(kind==='frontend'?'界面包已安装。请从托盘退出后重新启动工作台。':
+    message(kind==='frontend'?'界面包已安装，可立即切换或重新启动。':
       data.result.name+' '+data.result.version+(trust?' 已安装并启用。':' 已就绪，尚未启用。'))
   }
   async function preview(selected){

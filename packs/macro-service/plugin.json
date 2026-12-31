@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "rmt-macro-service",
-  "version": "1.12.0",
+  "version": "1.13.0",
   "displayName": "宏服务",
   "description": "宏库、录制、触发器和执行引擎。",
   "extensions": {
@@ -17,6 +17,7 @@
           "services.bindings.v1",
           "services.clients.v1",
           "services.prepared.v1",
+          "services.shortcuts.v2",
           "services.identity.v1",
           "services.callerScope.v1",
           "services.initializers.v1",
@@ -26,7 +27,8 @@
           "services.registration.v1",
           "services.shapes.v2",
           "services.storage.v1",
-          "tasks.admission.v1"
+          "tasks.admission.v1",
+          "tasks.indicator.v1"
         ]
       },
       "runtimeService": {
@@ -778,6 +780,9 @@
                         "properties": {
                           "paused": {"type":"boolean"},
                           "emergency": {"type":"boolean"},
+                          "controlErrors": {"type":"object"},
+                          "pauseWriteFailed": {"type":"boolean"},
+                          "stopKeys": {"type":"array","items":{"type":"string"}},
                           "errors": {"type":"object"},
                           "pending": {"type":"array","items":{"type":"string"}},
                           "expired": {"type":"array","items":{"type":"string"}},
@@ -989,6 +994,9 @@
                             "properties": {
                               "paused": {"type":"boolean"},
                               "emergency": {"type":"boolean"},
+                              "controlErrors": {"type":"object"},
+                              "pauseWriteFailed": {"type":"boolean"},
+                              "stopKeys": {"type":"array","items":{"type":"string"}},
                               "errors": {"type":"object"},
                               "pending": {"type":"array","items":{"type":"string"}},
                               "expired": {"type":"array","items":{"type":"string"}},
@@ -1061,6 +1069,36 @@
                 "required": ["warnings","macros","files"]
               }
             },
+            "recordingDrafts": {
+              "optional": true,
+              "requires": ["macro.v1","macro.recordingDrafts"],
+              "params": {"type":"object","properties":{},"maxProperties":0},
+              "result": {
+                "type":"object",
+                "properties":{
+                  "items":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"bytes":{"type":"integer"},"saved":{"type":"integer"}},"required":["id","bytes","saved"]}},
+                  "bytes":{"type":"integer"},"limit":{"type":"integer"},"countLimit":{"type":"integer"}
+                },
+                "required":["items","bytes","limit","countLimit"]
+              }
+            },
+            "prepareRecordingDraft": {
+              "optional": true,
+              "requires": ["macro.v1","macro.recordingDrafts"],
+              "params": {"anyOf":[
+                {"type":"object","properties":{"action":{"type":"string","enum":["save"]},"id":{"type":"string"},"receipt":{"type":"string"}},"required":["action","id","receipt"],"maxProperties":3},
+                {"type":"object","properties":{"action":{"type":"string","enum":["read","remove"]},"id":{"type":"string"}},"required":["action","id"],"maxProperties":2}
+              ]},
+              "result": {"type":"object","properties":{"review":{"type":"object","properties":{"ticket":{"type":"string"},"summary":{"type":"array","items":{"type":"string"}}},"required":["ticket","summary"]}},"required":["review"]}
+            },
+            "commitRecordingDraft": {
+              "optional": true,
+              "write": true,
+              "requires": ["macro.v1","macro.recordingDrafts"],
+              "approval": {"kind":"prepared","from":"prepareRecordingDraft","notice":"请核对本次录制草稿操作。内容可能包含敏感信息。"},
+              "params": {"type":"object","properties":{"ticket":{"type":"string"}},"required":["ticket"],"maxProperties":1},
+              "result": {"type":"object","properties":{"id":{"type":"string"},"action":{"type":"string","enum":["save","read","remove"]},"draft":{"type":"object","properties":{"events":{"type":"array","items":{"type":"object"}},"warnings":{"type":"array","items":{"type":"string"}}},"required":["events","warnings"]}},"required":["id","action"]}
+            },
             "record": {
               "optional": true,
               "params": {
@@ -1071,6 +1109,7 @@
                     "properties": {
                       "op": {"type":"string","enum":["start"]},
                       "id": {"type":"string"},
+                      "receipt": {"type":"string"},
                       "windowId": {"type":"string"},
                       "sources": {"type":"array","items":{"type":"string"}},
                       "content": {
@@ -1095,9 +1134,9 @@
                     },
                     "required": ["op","id","windowId","sources","content"]
                   },
-                  {"type":"object","properties":{"op":{"type":"string","enum":["status","stop","draft"]},"id":{"type":"string"}},"required":["op","id"]},
+                  {"type":"object","properties":{"op":{"type":"string","enum":["status","stop","draft"]},"id":{"type":"string"},"receipt":{"type":"string"}},"required":["op","id"]},
                   {"type":"object","properties":{"op":{"type":"string","enum":["pause"]},"id":{"type":"string"},"paused":{"type":"boolean"}},"required":["op","id","paused"]},
-                  {"type":"object","properties":{"op":{"type":"string","enum":["discard"]},"id":{"type":"string"}},"required":["op"]}
+                  {"type":"object","properties":{"op":{"type":"string","enum":["discard"]},"id":{"type":"string"},"receipt":{"type":"string"}},"required":["op"]}
                 ]
               },
               "result": {
@@ -1106,6 +1145,7 @@
                   {
                     "type": "object",
                     "properties": {
+                      "draftReceipt": {"type":"boolean"},
                       "controls": {"type":"boolean"},
                       "switch": {"type":"boolean"},
                       "text": {"type":"boolean"},
@@ -1131,6 +1171,7 @@
                       "stopping": {"type":"boolean"},
                       "done": {"type":"boolean"},
                       "emergency": {"type":"boolean"},
+                      "stopKeys": {"type":"array","items":{"type":"string"}},
                       "title": {"anyOf":[{"type":"null"},{"type":"string"}]},
                       "error": {"anyOf":[{"type":"null"},{"type":"string"}]}
                     },
@@ -1144,6 +1185,7 @@
                         "items": {
                           "type": "object",
                           "properties": {
+                            "event": {"type":"object"},
                             "variants": {
                               "type": "array",
                               "items": {
@@ -1227,6 +1269,9 @@
                     "properties": {
                       "paused": {"type":"boolean"},
                       "emergency": {"type":"boolean"},
+                      "controlErrors": {"type":"object"},
+                      "pauseWriteFailed": {"type":"boolean"},
+                      "stopKeys": {"type":"array","items":{"type":"string"}},
                       "errors": {"type":"object"},
                       "pending": {"type":"array","items":{"type":"string"}},
                       "expired": {"type":"array","items":{"type":"string"}},
@@ -1266,6 +1311,9 @@
                     "properties": {
                       "paused": {"type":"boolean"},
                       "emergency": {"type":"boolean"},
+                      "controlErrors": {"type":"object"},
+                      "pauseWriteFailed": {"type":"boolean"},
+                      "stopKeys": {"type":"array","items":{"type":"string"}},
                       "errors": {"type":"object"},
                       "pending": {"type":"array","items":{"type":"string"}},
                       "expired": {"type":"array","items":{"type":"string"}},
@@ -1501,6 +1549,9 @@
                 "properties": {
                   "paused": {"type":"boolean"},
                   "emergency": {"type":"boolean"},
+                  "controlErrors": {"type":"object"},
+                  "pauseWriteFailed": {"type":"boolean"},
+                  "stopKeys": {"type":"array","items":{"type":"string"}},
                   "errors": {"type":"object"},
                   "pending": {"type":"array","items":{"type":"string"}},
                   "expired": {"type":"array","items":{"type":"string"}},
@@ -1665,6 +1716,9 @@
                         "properties": {
                           "paused": {"type":"boolean"},
                           "emergency": {"type":"boolean"},
+                          "controlErrors": {"type":"object"},
+                          "pauseWriteFailed": {"type":"boolean"},
+                          "stopKeys": {"type":"array","items":{"type":"string"}},
                           "errors": {"type":"object"},
                           "pending": {"type":"array","items":{"type":"string"}},
                           "expired": {"type":"array","items":{"type":"string"}},
@@ -1738,6 +1792,9 @@
                     "properties": {
                       "paused": {"type":"boolean"},
                       "emergency": {"type":"boolean"},
+                      "controlErrors": {"type":"object"},
+                      "pauseWriteFailed": {"type":"boolean"},
+                      "stopKeys": {"type":"array","items":{"type":"string"}},
                       "errors": {"type":"object"},
                       "pending": {"type":"array","items":{"type":"string"}},
                       "expired": {"type":"array","items":{"type":"string"}},
@@ -1807,6 +1864,7 @@
                       "operationId": {"type":"string"},
                       "checkpoint": {"type":"string"},
                       "created": {"type":"array","items":{"type":"string"}},
+                      "imageTicket": {"type":"string"},
                       "renameShared": {
                         "type": "object",
                         "properties": {"from":{"type":"string"},"to":{"type":"string"},"expectedVersion":{"anyOf":[{"type":"null"},{"type":"integer"}]}},
@@ -1874,6 +1932,9 @@
                     "properties": {
                       "paused": {"type":"boolean"},
                       "emergency": {"type":"boolean"},
+                      "controlErrors": {"type":"object"},
+                      "pauseWriteFailed": {"type":"boolean"},
+                      "stopKeys": {"type":"array","items":{"type":"string"}},
                       "errors": {"type":"object"},
                       "pending": {"type":"array","items":{"type":"string"}},
                       "expired": {"type":"array","items":{"type":"string"}},
@@ -1915,6 +1976,9 @@
                         "properties": {
                           "paused": {"type":"boolean"},
                           "emergency": {"type":"boolean"},
+                          "controlErrors": {"type":"object"},
+                          "pauseWriteFailed": {"type":"boolean"},
+                          "stopKeys": {"type":"array","items":{"type":"string"}},
                           "errors": {"type":"object"},
                           "pending": {"type":"array","items":{"type":"string"}},
                           "expired": {"type":"array","items":{"type":"string"}},
@@ -1981,6 +2045,9 @@
                         "properties": {
                           "paused": {"type":"boolean"},
                           "emergency": {"type":"boolean"},
+                          "controlErrors": {"type":"object"},
+                          "pauseWriteFailed": {"type":"boolean"},
+                          "stopKeys": {"type":"array","items":{"type":"string"}},
                           "errors": {"type":"object"},
                           "pending": {"type":"array","items":{"type":"string"}},
                           "expired": {"type":"array","items":{"type":"string"}},
@@ -2080,6 +2147,7 @@
                 "type": "object",
                 "properties": {
                   "format": {"type":"string","enum":["rmt-workbench-action"]},
+                  "followDefaults": {"type":"boolean"},
                   "version": {"type":"integer"},
                   "root": {"type":"string"},
                   "items": {
@@ -2112,6 +2180,7 @@
                     "type": "object",
                     "properties": {
                       "format": {"type":"string","enum":["rmt-workbench-library"]},
+                      "followDefaults": {"type":"boolean"},
                       "version": {"type":"integer"},
                       "roots": {"type":"array","items":{"type":"string"}},
                       "items": {
@@ -2160,12 +2229,23 @@
               },
               "result": {"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}
             },
+            "imageInventory": {
+              "optional": true,
+              "params": {"type":"object","properties":{"revision":{"type":"string"}},"required":["revision"]},
+              "result": {"type":"object","properties":{"usage":{"type":"object","properties":{"complete":{"type":"boolean"},"current":{"type":"integer"},"history":{"type":"integer"},"draft":{"type":"integer"},"unmatched":{"type":"integer"}},"required":["complete","current","history","draft"]},"shared":{"type":"array","items":{"type":"string"}},"used":{"type":"integer"},"limit":{"type":"integer"}},"required":["shared","used","limit"]}
+            },
+            "prepareImageVersion": {
+              "timeout": 120000,
+              "optional": true,
+              "params": {"type":"object","properties":{"revision":{"type":"string"},"png":{"type":"string"},"shared":{"type":"boolean"}},"required":["revision","png"]},
+              "result": {"type":"object","properties":{"ticket":{"type":"string"},"path":{"type":"string"},"sha256":{"type":"string"},"bytes":{"type":"integer"},"used":{"type":"integer"},"limit":{"type":"integer"}},"required":["ticket","path","sha256","bytes","used","limit"]}
+            },
             "prepareImages": {
               "timeout": 120000,
               "optional": true,
               "params": {
                 "type": "object",
-                "properties": {"resources":{"type":"array","items":{"type":"object","properties":{"png":{"type":"string"},"sha256":{"type":"string"}},"required":["png","sha256"]}}},
+                "properties": {"resources":{"type":"array","items":{"type":"object","properties":{"png":{"type":"string"},"sha256":{"type":"string"},"shared":{"type":"boolean"}},"required":["png","sha256"]}}},
                 "required": ["resources"]
               },
               "result": {"type":"object","properties":{"ticket":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}}},"required":["ticket","paths"]}
@@ -2265,6 +2345,9 @@
               "properties": {
                 "paused": {"type":"boolean"},
                 "emergency": {"type":"boolean"},
+                "controlErrors": {"type":"object"},
+                "pauseWriteFailed": {"type":"boolean"},
+                "stopKeys": {"type":"array","items":{"type":"string"}},
                 "errors": {"type":"object"},
                 "pending": {"type":"array","items":{"type":"string"}},
                 "expired": {"type":"array","items":{"type":"string"}},
@@ -2284,7 +2367,7 @@
               "properties": {"variables":{"type":"object"},"truncated":{"type":"boolean"},"versions":{"type":"object"},"version":{"type":"integer"}},
               "required": ["variables","truncated","versions","version"]
             },
-            "hotkey": {"type":"object","properties":{"id":{"type":"string"},"enabled":{"type":"boolean"}},"required":["id","enabled"]},
+            "hotkey": {"type":"object","properties":{"id":{"type":"string"},"enabled":{"type":"boolean"},"stopKeys":{"type":"array","items":{"type":"string"}}},"required":["id","enabled"]},
             "task": {
               "type": "object",
               "properties": {

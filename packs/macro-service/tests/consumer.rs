@@ -59,6 +59,9 @@ impl Drop for Client {
 
 impl Client {
     fn connect(home: &Home, stamp: &str) -> Self {
+        Self::handshake(home, stamp, false)
+    }
+    fn handshake(home: &Home, stamp: &str, emergency: bool) -> Self {
         let mut command = Command::new(home.binary());
         command.current_dir(&home.0).env_clear();
         for key in ["SystemRoot", "TEMP", "TMP", "TMPDIR"] {
@@ -92,11 +95,14 @@ impl Client {
         };
         client.send(
             json!({"api":1,"service":"macro","version":1,"registration":1,
-            "taskSource":"macro","taskIdentity":1,"taskAdmission":1,
+            "taskSource":"macro","taskIdentity":1,"taskAdmission":1,"emergencyReceipts":emergency,
             "providerStamp":stamp,"storage":{"version":1,"id":"e".repeat(64),"directory":home.0,
                 "exchange":home.0.join("exchange")},"permissions":["data.private","data.exchange"]}),
         );
         let ready = client.read();
+        if emergency {
+            assert_eq!(ready["emergencyReceipts"], true);
+        }
         assert!(negotiate("macro", 1, &CONTRACT, &ready).unwrap().verified());
         client
     }
@@ -189,6 +195,61 @@ impl Client {
         }
         assert!(self.child.wait().unwrap().success());
     }
+}
+
+#[test]
+fn acknowledged_emergency_survives_process_loss_while_the_scheduler_is_blocked() {
+    let home = Home::new();
+    let stamp = &"a".repeat(64);
+    let mut client = Client::handshake(&home, stamp, true);
+    let book = client.request("open", Value::Null).unwrap();
+    assert_eq!(book["triggers"]["paused"], false);
+
+    // 暂不答复目录查询，保证调度器仍在等待原请求，不依赖杀进程的时序。
+    client.send(json!({"epoch":"runtime","id":2,"method":"macro.open","params":null}));
+    let query = client.read();
+    assert_eq!(query["op"], "entries", "{query}");
+    client.send(json!({"emergency":true,"emergencyReceipt":"1"}));
+    assert_eq!(
+        client.read(),
+        json!({"emergencyReceipt":"1","accepted":true})
+    );
+    drop(client);
+
+    let mut recovered = Client::connect(&home, stamp);
+    let book = recovered.request("open", Value::Null).unwrap();
+    assert_eq!(book["triggers"]["paused"], true);
+    let resumed = recovered
+        .request("pauseTriggers", json!({"paused":false}))
+        .unwrap();
+    assert_eq!(resumed["paused"], false);
+    recovered.finish();
+
+    let mut next = Client::connect(&home, stamp);
+    assert_eq!(
+        next.request("open", Value::Null).unwrap()["triggers"]["paused"],
+        false
+    );
+    next.finish();
+}
+
+#[test]
+fn emergency_does_not_claim_success_if_pause_cannot_be_published() {
+    let home = Home::new();
+    let mut client = Client::handshake(&home, &"a".repeat(64), true);
+    client.request("open", Value::Null).unwrap();
+    let file = home.0.join("macros/trigger-pause.json");
+    fs::create_dir(&file).unwrap();
+    client.send(json!({"emergency":true,"emergencyReceipt":"2"}));
+    assert_eq!(
+        client.read(),
+        json!({"emergencyReceipt":"2","accepted":false})
+    );
+    let status = client.request("open", Value::Null).unwrap();
+    assert_eq!(status["triggers"]["paused"], true);
+    assert_eq!(status["triggers"]["pauseWriteFailed"], true);
+    assert!(file.is_dir());
+    client.finish();
 }
 
 #[test]
@@ -465,4 +526,107 @@ fn asynchronous_child_needs_its_own_admission_before_publication_or_execution() 
         assert_eq!(client.request("instances", Value::Null).unwrap(), json!([]));
         client.finish();
     }
+}
+
+#[test]
+fn paused_parent_keeps_sync_values_and_starts_one_fresh_async_worker() {
+    let home = Home::new();
+    let mut client = Client::connect(&home, &"d".repeat(64));
+    let revision = client.request("open", Value::Null).unwrap()["revision"].clone();
+    let mut library = json!({"version":1,"items":[
+        {"kind":"macro","id":"root","name":"原运行","steps":[
+            {"kind":"call","id":"first","macroId":"leaf","linkedPresetId":"link","args":{},"saveAs":"old"},
+            {"kind":"call","id":"second","macroId":"leaf","linkedPresetId":"link","args":{},"mode":"async","saveAs":"task"},
+            {"kind":"task","id":"wait","op":"wait","taskId":{"$var":"task"},"timeoutMs":5000,"saveAs":"new"},
+            {"kind":"return","id":"result","value":[{"$var":"old"},{"$var":"new"}]}
+        ]},
+        {"kind":"macro","id":"leaf","name":"读数","action":{"enabled":false,
+            "inputs":[{"id":"i","name":"x","type":"number","default":3}],
+            "presets":[{"id":"link","name":"常用","args":{"x":11}}]},
+            "steps":[{"kind":"return","id":"value","value":{"$var":"参数.x"}}]}
+    ]});
+    let saved = client
+        .request(
+            "put",
+            json!({"revision":revision,"referenceVersion":2,
+        "library":library,"created":["root","leaf"]}),
+        )
+        .unwrap();
+    client
+        .request(
+            "run",
+            json!({"id":"parent","macroId":"root","revision":saved["revision"],"debug":true}),
+        )
+        .unwrap();
+    let paused = client.wait_for("macro.debug");
+    assert_eq!(paused["state"], "paused");
+    library["items"][1]["action"]["presets"][0]["args"]["x"] = json!(23);
+    client
+        .request(
+            "put",
+            json!({"revision":saved["revision"],"referenceVersion":2,"library":library}),
+        )
+        .unwrap();
+    client
+        .request(
+            "debug",
+            json!({"id":"parent","action":"continue","pauseId":paused["pauseId"]}),
+        )
+        .unwrap();
+    loop {
+        if let Some(frame) = client
+            .events
+            .iter()
+            .find(|frame| frame["event"] == "macro.done" && frame["data"]["id"] == "parent")
+        {
+            assert_eq!(frame["data"]["error"], Value::Null, "{frame}");
+            assert_eq!(
+                serde_json::from_str::<Value>(frame["data"]["returnValue"].as_str().unwrap())
+                    .unwrap(),
+                json!([11, 23])
+            );
+            break;
+        }
+        assert!(client.receive().is_none());
+    }
+    assert_eq!(
+        client
+            .tasks
+            .iter()
+            .filter(|t| t["start"] == true && t["owner"] == "leaf")
+            .count(),
+        1
+    );
+    client.finish();
+}
+
+#[test]
+fn offline_form_survives_restart_without_becoming_a_provider() {
+    let home = Home::new();
+    let stamp = &"a".repeat(64);
+    let mut client = Client::connect(&home, stamp);
+    let revision = client.request("open", Value::Null).unwrap()["revision"].clone();
+    let step = json!({"kind":"tool","id":"missing","plugin":"absent","server":"s",
+        "rawName":"type","definition":"d","args":{"text":"原值"},
+        "actionForm":{"plugin":"absent","server":"s","rawName":"type","definition":"d",
+        "parameters":{"properties":{"text":{"type":"string"}},"required":["text"]}}});
+    client
+        .request(
+            "put",
+            json!({"revision":revision,"referenceVersion":2,
+        "library":{"version":1,"items":[{"kind":"macro","id":"demo","name":"离线","steps":[step]}]},
+        "created":["demo"]}),
+        )
+        .unwrap();
+    drop(client);
+    let mut client = Client::connect(&home, stamp);
+    let book = client.request("open", Value::Null).unwrap();
+    assert_eq!(book["library"]["items"][0]["steps"][0], step);
+    client
+        .request(
+            "run",
+            json!({"id":"offline","macroId":"demo","revision":book["revision"]}),
+        )
+        .unwrap_err();
+    assert!(client.tasks.is_empty());
 }

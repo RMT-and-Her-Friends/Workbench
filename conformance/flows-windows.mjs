@@ -24,7 +24,7 @@ const ui=expr=>page.eval(expr)
 const wait=expr=>page.wait(expr)
 async function workspace(id){
   page=await app.main.workspace('rmt-'+id)
-  await wait(el(role(id==='macro'?'home-macro-new':'composer'))+'?.disabled===false')
+  await wait(el(role('home-macro-new'))+'?.disabled===false')
   if(await ui('document.body.classList.contains("collapsed")'))await click('sidebar-toggle')
 }
 async function click(name,selector=role(name)){
@@ -77,12 +77,6 @@ async function prepare(){
     await request('plugins.setEnabled',{name:'probe',stamp,enabled:true})
   })`)
   await promptMacroTools(app.main,'probe')
-  await workspace('chat')
-  await click('tool-manage')
-  await wait('!!'+el('button[data-plugin="probe"]'+role('plugin-disable')))
-  assert.equal(await ui(el('input[data-tool$="__decide"],input[data-tool$="__visit"],input[data-tool="repeat_count"],input[data-tool="for_each"]')),null,
-    'flow controllers should not be exposed as chat tools')
-  await click('tool-done')
   await workspace('macro')
 }
 

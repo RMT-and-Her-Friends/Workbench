@@ -185,7 +185,11 @@ export function resolveClipboard(clip,{item,list,index,lookupMacro,getBindings=(
     if(n.args)n.args=remap(n.args,names,where)
     if(n.drafts?.action)n.drafts.action=remap(n.drafts.action,names,where)
     for(const row of rows)if(names.has(row.name))row.name=names.get(row.name)
-    const issue=actionIssue(target.action,n.args,true)
+    if(n.linkedPresetId!==undefined&&target.id!==old?.id){
+      ask(where+' · 更换目标宏将解除原预设关联，请重新核对参数。')
+      delete n.linkedPresetId
+    }
+    const issue=actionIssue(target.action,n.args,true,n.linkedPresetId)
     if(issue)ask(where+' · '+issue+'。粘贴为待修正的步骤，运行前需要补全参数。')
     for(const p of after){
       if(Object.hasOwn(n.args??{},p.name)&&(p.type==='json'||n.args[p.name]!==null))continue

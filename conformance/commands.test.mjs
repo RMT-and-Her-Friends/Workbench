@@ -3,8 +3,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {createCommands as registry,shortcut as dispatch} from '../sdk/platform/commands.js'
 import * as editorKeys from '../packs/macro/shortcuts.js'
-import * as chatKeys from '../packs/chat/shortcuts.js'
-const shortcut=(e,context)=>dispatch(e,context,workbenchKeys(context.macro?editorKeys:chatKeys).resolve)
+const shortcut=(e,context)=>dispatch(e,context,workbenchKeys(editorKeys).resolve)
 function createCommands(){
   const commands=registry()
   commands.setKeymap(workbenchKeys(editorKeys))
@@ -26,12 +25,10 @@ test('commands belong to the original focus region, even with an active macro',(
   }
   assert.equal(shortcut(enter,editor),'macro.run')
   assert.equal(shortcut(esc,{...editor,running:true}),'macro.stop')
-  assert.equal(shortcut(esc,{area:'navigation',role:'search'}),'chat.leaveSearch')
   assert.equal(shortcut(esc,{...editor,running:true,overlay:true}),'side.close')
   assert.equal(shortcut(esc,{...editor,finding:true,selecting:true}),'steps.close')
   assert.equal(shortcut(esc,{...editor,selecting:true}),'batch.clear')
   assert.equal(shortcut(esc,{area:'journal'}),'journal.close')
-  assert.equal(shortcut(esc,{area:'content'}),'chat.stop')
 })
 
 test('modified Enter cannot insert an action and start a run',()=>{
@@ -40,8 +37,6 @@ test('modified Enter cannot insert an action and start a run',()=>{
   assert.equal(shortcut({key:'Enter'},search),'actions.insert')
   assert.equal(shortcut(enter,{area:'steps',macro:true,role:'step-find'}),'steps.next')
   assert.equal(shortcut(enter,{area:'library',macro:true,role:'library-replace'}),'library.replaceOne')
-  assert.equal(shortcut(enter,{area:'content',role:'composer'}),'chat.send')
-  assert.equal(shortcut({key:'Enter',shiftKey:true},{area:'content',role:'composer'}),undefined)
   for(const option of ['altKey','isComposing','shiftKey','defaultPrevented']){
     assert.equal(shortcut({...enter,[option]:true},editor),undefined)
   }
@@ -107,6 +102,18 @@ test('focus changes and held Escape cannot execute a second command',()=>{
 test('shell has no workspace key bindings and each plugin owns its own shortcuts',()=>{
   assert.equal(dispatch(enter,editor),undefined)
   assert.equal(dispatch({key:'n',...ctrl},editor,editorKeys.resolve),undefined)
-  assert.equal(dispatch({key:'n',...ctrl},{area:'content'},chatKeys.resolve),'chat.new')
-  assert.equal(dispatch(enter,editor,chatKeys.resolve),undefined)
+})
+
+test('旧按钮和延迟释放不能操作后来注册的同名命令',()=>{
+  const commands=registry(),calls=[]
+  const button={closest:()=>null}
+  const release=commands.bind('show',button,()=>calls.push('旧'))
+  const click=button.onclick
+  release()
+  commands.register('show',()=>calls.push('新'))
+  click()
+  assert.deepEqual(calls,[])
+  release()
+  assert.ok(commands.execute('show'))
+  assert.deepEqual(calls,['新'])
 })

@@ -43,7 +43,7 @@ test('standalone UI package only ships declared files and stays out of the host'
   for(const [id,{files}] of Object.entries(inventory)){
     const archive=path.join(dir,id+'.zip')
     assert.deepEqual(Object.keys(files).sort(),contents(archive))
-    const entry=id==='rmt-chat'?'workspace-theme.js':'plugin.json'
+    const entry=id==='rmt-macro'?'workspace-theme.js':'plugin.json'
     const bytes=process.platform==='win32'?execFileSync('tar.exe',['-xOf',archive,entry]):
       execFileSync('python3',['-c','import zipfile,sys; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]))',archive,entry])
     assert.equal(createHash('sha256').update(bytes).digest('hex'),files[entry])
@@ -51,7 +51,7 @@ test('standalone UI package only ships declared files and stays out of the host'
   const shell=contents(path.join(dir,'rmt-workbench-ui.zip'))
   assert(shell.includes('views/window.js')&&shell.includes('styles/shell.css')&&shell.includes('updates.js'))
   assert(!shell.some(file=>file.startsWith('workspace-')||file==='workspace.html'||file.includes('sdk/')||file==='protocol.js'))
-  for(const id of ['chat','macro']){
+  for(const id of ['macro']){
     const workspace=contents(path.join(dir,'rmt-'+id+'.zip'))
     assert(workspace.includes('workspace-theme.js')&&workspace.includes('workspace-layout.js'))
     assert(!workspace.includes('shell.js'))
@@ -79,7 +79,7 @@ test('workbench packages use the same tool and reject files outside the manifest
 test('each workspace passes its own version check and builds in a source tree with no shell',t=>{
   const dir=mkdtempSync(path.join(tmpdir(),'rmt-ui-thin-'))
   t.after(()=>rmSync(dir,{recursive:true,force:true}))
-  for(const id of ['macro','chat']){
+  for(const id of ['macro']){
     const zip=buildWorkspace(dir,id)
     const names=contents(zip)
     assert(names.includes('ui-platform.js')&&names.includes('workspace-layout.js'))
@@ -93,9 +93,9 @@ test('each workspace passes its own version check and builds in a source tree wi
 test('only actual consumers follow changes to UI implementation and adapters',async t=>{
   const dir=mkdtempSync(path.join(tmpdir(),'rmt-ui-inputs-'))
   t.after(()=>rmSync(dir,{recursive:true,force:true}))
-  copySources(dir,['macro','chat','workbench','task-center'])
+  copySources(dir,['macro','workbench','task-center'])
   const {releaseSources,sourceInventory}=await import(pathToFileURL(path.join(dir,'tools/release-sources.mjs')))
-  const names=['rmt-macro','rmt-chat','rmt-workbench-ui','rmt-task-center']
+  const names=['rmt-macro','rmt-workbench-ui','rmt-task-center']
   const hash=()=>names.map(only=>releaseSources(sourceInventory({only})).get(only).sha256)
   function affects(file,expected){
     const before=hash()
@@ -106,10 +106,10 @@ test('only actual consumers follow changes to UI implementation and adapters',as
   affects('packs/workbench/shell.js',['rmt-workbench-ui'])
   affects('packs/workbench/styles/journal.css',['rmt-workbench-ui'])
   affects('packs/workbench/ui-platform.js',['rmt-workbench-ui'])
-  affects('ui/kit/ui-controls.js',names.slice(0,3))
-  affects('ui/kit/styles/base.css',names.slice(0,3))
-  affects('ui/kit/ui-platform.js',names.slice(0,2))
-  affects('ui/kit/workspace.html',names.slice(0,2))
+  affects('ui/kit/ui-controls.js',names.slice(0,2))
+  affects('ui/kit/styles/base.css',names.slice(0,2))
+  affects('ui/kit/ui-platform.js',names.slice(0,1))
+  affects('ui/kit/workspace.html',names.slice(0,1))
   affects('packs/macro/main.js',['rmt-macro'])
 })
 
@@ -147,4 +147,17 @@ test('the normal syntax pass links only packaged UI modules and never executes p
   const cycle=check(valid)
   assert.equal(cycle.status,0,cycle.stderr)
   assert.match(cycle.stderr,/静态导入环.*helper\.js.*main\.js/)
+})
+
+// 模拟另一个发行组合，不随宿主附送标准外壳。
+test('发行选择依据入口声明选择外壳并从普通插件中剔除',async()=>{
+  const {distributionSelection}=await import('../tools/stage-plugins.mjs')
+  const ui={version:'2.0.0',files:{'index.html':'html','plugin.json':'manifest'},shell:true}
+  const other={version:'1.0.0',files:{'plugin.json':'manifest'}}
+  const inventory={'custom-shell':ui,'demo':other}
+  const result=distributionSelection(inventory)
+  assert.equal(result.workbench.name,'custom-shell')
+  assert.deepEqual(result.plugins,{demo:other})
+  assert.throws(()=>distributionSelection({...inventory,second:ui}),/外壳/)
+  assert.throws(()=>distributionSelection({demo:other}),/外壳/)
 })

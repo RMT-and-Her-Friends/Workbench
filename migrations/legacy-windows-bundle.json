@@ -1,0 +1,30 @@
+{
+  "tools": [
+    "rmt-basic",
+    "rmt-data",
+    "rmt-conversation",
+    "rmt-files",
+    "rmt-http",
+    "rmt-interaction",
+    "rmt-desktop",
+    "rmt-terminal",
+    "rmt-input",
+    "rmt-vision",
+    "rmt-ocr",
+    "rmt-uia"
+  ],
+  "views": [
+    "rmt-workbench-ui",
+    "rmt-task-center",
+    "rmt-island",
+    "rmt-model-settings",
+    "rmt-chat",
+    "rmt-macro"
+  ],
+  "services": [
+    "rmt-macro-service",
+    "rmt-macro-adapter",
+    "rmt-ai-service",
+    "rmt-model-service"
+  ]
+}

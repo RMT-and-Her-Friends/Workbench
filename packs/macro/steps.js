@@ -1,5 +1,6 @@
+import {previewDefaults,stepDefaults} from './action-defaults.js'
 import {h,icon} from '../../sdk/core.js'
-import {bindingIssue,offerDefinition,savedDefinition,toolIdentity as identity} from './tool-definition.js'
+import {captureForm,offlineForm,bindingIssue,offerDefinition,savedDefinition,toolIdentity as identity} from './tool-definition.js'
 import {windowLabel} from './window.js'
 import {tool,notify,confirmAction} from '../../sdk/workspace.js'
 import {copySteps} from './expand.js'
@@ -102,8 +103,12 @@ export function recordingNames(steps){
   return names
 }
 export const canProbe=s=>s?.readOnly&&s.macro?.trigger?.mode==='poll'&&s.macro.condition&&!s.flow
-export const toolNode=(s,id)=>({id,kind:'tool',title:s.title||s.rawName,plugin:s.plugin,server:s.server,
-  rawName:s.rawName,definition:savedDefinition(s),args:defaults(s)})
+export function toolNode(s,id){
+  const node={id,kind:'tool',title:s.title||s.rawName,plugin:s.plugin,server:s.server,
+    rawName:s.rawName,definition:savedDefinition(s),args:defaults(s)}
+  captureForm(node,s)
+  return node
+}
 function availableName(vars,base,prefix=''){
   let name=base,i=1
   while(vars.some(v=>v.name===prefix+name))name=base+(++i)
@@ -516,10 +521,12 @@ function reviewDefinition(n,spec,accept){
       if(removeProbe)delete n.probe
     }
     n.definition=savedDefinition(spec)
+    delete n.actionForm
+    captureForm(n,spec)
     accept()
   })
 }
-export function editor({uuid,change,render,pickers,openMacro,lookupMacro,getBindings,extract,links,expansions,evidenceAware}){
+export function editor({uuid,change,render,current,pickers,openMacro,lookupMacro,getBindings,extract,links,expansions,evidenceAware}){
   const opened=new Set()
   const groups=groupViews()
   let callTargets
@@ -567,11 +574,34 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro,getBind
     if(selected){
       if(offerDefinition(n.probe,selected))panel.append(reviewDefinition(n.probe,selected,()=>{change();render()}))
       panel.append(fields(n.probe,selected,edit,pickers))
-    }else panel.append(unavailable(n.probe))
+    }else panel.append(unavailable(n.probe,edit))
     return panel
   }
-  function unavailable(n){
-    return h('div','',h('p','',n.plugin+' / '+n.rawName+' · 原参数已保留'),h('pre','',JSON.stringify(n.args,null,2)))
+  function unavailable(n,edit,replace=false){
+    const spec=offlineForm(n)
+    const panel=h('div','',h('p','',n.plugin+' / '+n.rawName+' · '+(spec?'离线声明，仅供参考':'无可核实的声明')+' · 参数未校验'))
+    if(spec){
+      const {properties,required}=spec.parameters
+      for(const [key,rule] of Object.entries(properties)){
+        panel.append(h('div','',key+(required.includes(key)?'（必填）':'')+' '+JSON.stringify(rule)))
+      }
+    }
+    const raw=h('textarea')
+    raw.rows=8
+    raw.ariaLabel='高级编辑原始参数'
+    raw.value=JSON.stringify(n.args,null,2)
+    panel.append(raw,button('apply-offline-args','应用未校验的参数',()=>{
+      let args
+      try{args=JSON.parse(raw.value)}catch{return notify('参数不是有效的 JSON。')}
+      if(!args||typeof args!=='object'||Array.isArray(args))return notify('参数需要是 JSON 对象。')
+      n.args=args
+      edit()
+      render()
+    }))
+    if(spec&&replace&&n.kind==='tool'){
+      panel.append(stepDefaults({node:n,spec,tools:macroTools,button,validate:validateArgs,commit(){change();render()}}))
+    }
+    return panel
   }
   function create(list,vars,s){
     let n
@@ -672,7 +702,16 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro,getBind
         warning.title=warning.textContent
         card.classList.toggle('has-issue',!!warning.textContent)
       }
-      const edit=()=>{update();change()}
+      let previousArgs=n.inheritFields?structuredClone(n.args):null
+      const edit=()=>{
+        if((n.kind==='tool'||n.kind==='flow')&&!n.actionForm)captureForm(n,spec)
+        if(previousArgs&&n.inheritFields){
+          n.inheritFields=n.inheritFields.filter(k=>JSON.stringify(n.args[k])===JSON.stringify(previousArgs[k]))
+          if(!n.inheritFields.length)delete n.inheritFields
+          previousArgs=structuredClone(n.args)
+        }
+        update();change()
+      }
       update()
       if(!comment)toggle.append(tag,warning,icon('down'))
       const move=(list2,to)=>{
@@ -764,17 +803,44 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro,getBind
           const row=h('label','mc-output',label,save,variable||call||task?null:h('small','',spec.plugin+' / '+spec.rawName))
           if(n.kind==='call'){
             const jump=button('call-open','打开原宏',()=>openMacro(n.macroId),'macro')
-            const expand=button('call-expand','展开为步骤',()=>{
+            function insertCopy(source,options){
               let first
-              try{first=expansions.expand(list,n,lookupMacro(n.macroId),uuid)}
+              try{first=expansions.expand(list,n,source,uuid,options)}
               catch(error){return notify(error.message)}
               opened.delete(n.id)
               change()
               reveal(first)
+            }
+            const expand=button('call-expand','展开为步骤',()=>insertCopy(lookupMacro(n.macroId)),'layers')
+            expand.title='固定原步骤已保存的有效值，解除这次调用与原宏的关联。'
+            const follow=button('call-expand-follow','展开并跟随本宏设置',()=>{
+              const {library,item}=current()
+              const preview=()=>{
+                const source=lookupMacro(n.macroId)
+                if(!source)throw Error('找不到原宏。')
+                const copy={...item,steps:source.steps}
+                const draft={...library,items:library.items.map(m=>m===item?copy:m)}
+                const changes=previewDefaults(draft,macroTools().filter(t=>!t.blocked),walkSteps,validateArgs,new Set([item.id]))
+                return {source:{...source,steps:copy.steps},changes}
+              }
+              try{
+                const before=preview()
+                const d=dialog('展开并跟随本宏设置',h('p','','保留继承选择。无法核验的提供方保留原值，运行前仍须核对。'),
+                  ...before.changes.map(line=>h('p','',line)),button('call-follow-confirm','确认展开',()=>{
+                    try{
+                      const next=preview()
+                      if(JSON.stringify(next)!==JSON.stringify(before))throw Error('原宏或设置已变化，请重新预览。')
+                      d.close()
+                      insertCopy(next.source,{follow:true})
+                    }catch(error){notify(error.message)}
+                  }))
+              }catch(error){notify(error.message)}
             },'layers')
-            expand.title='复制当前内容并解除这次调用与原宏的关联，嵌套调用可继续展开。'
             const updateTarget=()=>{
               jump.hidden=expand.hidden=!targets.has(n.macroId)
+              let linked=false
+              if(current&&!jump.hidden)walkSteps(lookupMacro(n.macroId)?.steps??[],step=>{if(step.inheritFields?.length)linked=true})
+              follow.hidden=!linked
               jump.title=targets.get(n.macroId)||''
             }
             data.addEventListener('input',updateTarget)
@@ -782,20 +848,24 @@ export function editor({uuid,change,render,pickers,openMacro,lookupMacro,getBind
             updateTarget()
             const preview=button('call-preview','预览目标',()=>previewCall(targets,lookupMacro,data.querySelector('[data-role=call-target]')),'layers')
             preview.disabled=!targets.size
-            data.append(h('div','mc-call-links',preview,jump,expand))
+            data.append(h('div','mc-call-links',preview,jump,expand,follow))
           }
           const removed=n.probe&&spec.flow?.probe!==true
           if(removed||((n.kind==='tool'||n.kind==='flow')&&offerDefinition(n,spec)))body.append(reviewDefinition(n,spec,()=>{change();render()}))
           body.append(data)
+          if(n.kind==='tool'&&current){
+            const {library,item}=current()
+            body.append(stepDefaults({node:n,spec,library,item,tools:macroTools,button,validate:validateArgs,commit(){change();render()}}))
+          }
           if(spec.flow?.probe===true){
             const panel=probeEditor(n,data,edit)
             if(panel)body.append(panel)
-          }else if(removed)body.append(unavailable(n.probe))
+          }else if(removed)body.append(unavailable(n.probe,edit))
           body.append(n.kind==='flow'?flowOptions(n,row,edit,sidebar.refreshVariables):row)
           if(n.kind==='tool')body.append(failureEditor(n,condition(spec),edit,evidenceAware?.()))
         }else{
-          body.append(unavailable(n))
-          if(n.probe)body.append(unavailable(n.probe))
+          body.append(unavailable(n,edit,true))
+          if(n.probe)body.append(unavailable(n.probe,edit))
         }
       }
       const undoHost=folder||comment?card:card.querySelector('.mc-body')

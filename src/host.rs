@@ -1,6 +1,7 @@
 pub use rmt_protocol::{Request, failure};
 use serde_json::{Value, json};
 use tao::event_loop::EventLoopProxy;
+pub(crate) mod commands;
 #[cfg(test)]
 mod headless;
 pub(crate) mod inbox;
@@ -30,6 +31,7 @@ pub enum Event {
     Activate(oneshot::Sender<()>),
     Closing(bool),
     CheckInterface,
+    ReloadInterface,
     Exit,
 }
 

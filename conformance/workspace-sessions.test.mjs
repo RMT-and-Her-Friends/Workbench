@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {macroRuns,runControls,resolveLaunch} from '../packs/macro/runs.js'
-import {generations} from '../packs/chat/generations.js'
 
 test('macro outcomes keep pending effects and ignored failures separate from clean success',()=>{
   for(const [outcome,error,stopped,expected] of [
@@ -112,64 +111,6 @@ test('an unknown macro launch is checked without replay and a terminal event out
     assert.equal(job.state,result==='success'?'success':'stopped')
     assert.equal(runs.busy,false)
   }
-})
-
-function streams(override={}) {
-  return generations({request:assert.fail,notify:noop,deleting:new Set(),selectedPlugins:names=>new Set(names),
-    writer:{save:noop,saving:()=>false},view:{},...override})
-}
-const stream=id=>({id,kind:'ask',base:'original',tools:['one'],model:'old',
-  chat:{id:'chat-'+id,messages:[{role:'assistant',status:'streaming',content:''}]},
-  steps:[],round:1,text:'partial'})
-
-test('rehydration restores the actual recipient, transient approval and independent generation ids',()=>{
-  const live=streams(),a=stream('a'),b=stream('b')
-  const chat={id:a.chat.id},other={id:b.chat.id}
-  a.approval={ticket:'never persist',step:{seq:1,state:'approval',name:'one',round:1}}
-  const job=live.restore(chat,a)
-  live.restore(other,b)
-  assert.equal(live.restore(chat,b),undefined)
-  assert.equal(job.approval.ticket,a.approval.ticket)
-  assert.equal(job.base,'original')
-  assert.equal(job.plugins.has('one'),true)
-  assert.ok(!JSON.stringify(chat).includes(a.approval.ticket))
-  live.delta({id:'b',text:' other'})
-  live.interrupted('a')
-  live.delta({id:'a',text:' stale'})
-  assert.equal(job.approval,null)
-  assert.equal(job.reply.steps[0].state,'stopped')
-  assert.equal(job.reply.content,'partial')
-  assert.equal(live.jobs.get(other).reply.content,'partial other')
-  assert.equal(live.jobs.size,1)
-})
-
-test('a terminal summary accepts neither late deltas nor a second terminal event while saving',async()=>{
-  const wait=Promise.withResolvers()
-  let publications=0,finished=0
-  const live=streams({writer:{publish:async(chat,reply,apply)=>{
-    publications++
-    await wait.promise
-    apply({content:'old'})
-    return true
-  }},view:{finished:()=>finished++}})
-  const data=stream('one'), chat={id:data.chat.id}
-  data.kind='summary'
-  data.chat.messages[0]={role:'assistant',status:'error',content:'old',steps:[{seq:1,state:'success'}]}
-  data.done={stopped:false}
-  const job=live.restore(chat,data)
-  assert.equal(chat.messages.at(-1).content,'old')
-  assert.equal(live.stop(chat),job.publishing)
-  live.delta({id:data.id,text:' late'})
-  live.tool({id:data.id,ticket:'late',step:{seq:2,state:'approval'}})
-  live.interrupted(data.id)
-  assert.equal(job.approval,null)
-  wait.resolve()
-  await job.publishing
-  assert.equal(publications,1)
-  assert.equal(finished,1)
-  assert.equal(live.jobs.size,0)
-  assert.equal(chat.messages.at(-1).content,'partial')
-  assert.equal(chat.messages.at(-1).interrupted.content,'old')
 })
 
 import {macroFeatures} from '../packs/macro/features.js'

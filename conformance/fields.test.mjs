@@ -216,3 +216,23 @@ test('additional comparisons keep bindings separate from literals through sharin
   assert.equal(copy.extra[0].left,'共享.新')
   assert.deepEqual(copy.extra[1].right,{$var:'共享.新'})
 })
+
+test('定位提供方同契约切换保留参数，预览不改备用定位或执行方式',async()=>{
+  const {locatorReplacement}=await import('../packs/macro/target.js')
+  const provider=(plugin,major)=>({name:plugin,plugin,rawName:'find',server:plugin+'/server',group:'external',
+    macroDefinition:plugin+'-v1',localOnly:true,readOnly:true,parameters:{properties:{text:{type:'string',default:'默认'}}},
+    macro:{macro:true,locator:{space:'screen'},actionContract:{publisher:'sample',id:'screen.find',major}}})
+  const a=provider('alpha',1),b=provider('beta',1),c=provider('newer',2)
+  const original={type:'plugin',plugin:a.plugin,server:a.server,rawName:a.rawName,definition:a.macroDefinition,args:{text:'旧参数'}}
+  const step={scope:'desktop',locators:[original,{type:'point',args:{x:1,y:2}}],timeoutMs:100}
+  const saved=structuredClone(step)
+  const plan=locatorReplacement(original,a,b)
+  assert.equal(plan.next.args.text,'旧参数')
+  assert.equal(plan.next.plugin,'beta')
+  assert.equal(plan.preserve,true)
+  assert.equal(locatorReplacement(original,a,c).preserve,false)
+  assert.deepEqual(step,saved)
+  step.locators[0]=plan.next
+  assert.equal(targetIssue(step,[b]),'')
+  assert.deepEqual(step.locators[1],saved.locators[1])
+})

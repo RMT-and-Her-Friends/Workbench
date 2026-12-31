@@ -310,3 +310,28 @@ fn linked_workspaces_are_never_overwritten_or_copied_into_a_new_install() {
     assert_eq!(sources["offers"], json!([]));
     assert_eq!(fs::read(&outside).unwrap(), bytes);
 }
+
+#[test]
+fn independent_draft_keys_survive_concurrent_workspace_writes() {
+    let f = Fixture::new();
+    let package = zip(
+        json!({"$schema":SCHEMA,"name":"demo","version":"1.0.0",
+      "extensions":{"local.rmt.workbench":{"frontend":{"api":1,"permissions":["storage"],"independentStorageKeys":true}}}}),
+        &[("main.js", "export function activate(){}")],
+    );
+    f.install(&package, false).unwrap();
+    f.toggle(true);
+    let (_, publisher) = Directory::open(&f.home);
+    let live = publish(&f, &publisher);
+    let mut req = caller(&live);
+    let snapshot = live.workspace("plugins.storage", &req).unwrap();
+    for key in ["a", "b"] {
+        req["change"] = json!({"op":"set","kind":"storage","key":key,"value":"同文","expected":snapshot["revision"],
+            "entry":{"scope":snapshot["entryScope"],"before":[]}});
+        live.workspace("plugins.storage.write", &req).unwrap();
+    }
+    assert_eq!(
+        live.workspace("plugins.storage", &req).unwrap()["storage"],
+        json!([["a", "同文"], ["b", "同文"]])
+    );
+}

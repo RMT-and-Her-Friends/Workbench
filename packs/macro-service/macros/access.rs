@@ -166,10 +166,69 @@ fn enabled(ts: &Value) -> bool {
 
 #[derive(Clone, Default)]
 pub(super) struct Permit {
+    launch: Option<Arc<LaunchScope>>,
     owners: Arc<BTreeSet<String>>,
     automatic: bool,
+    input: bool,
 }
+struct LaunchScope {
+    root: std::path::PathBuf,
+    stamp: String,
+    storage_id: String,
+    scope: Scope,
+}
+
 impl Permit {
+    // 新任务只读已提交的同一份宏库和授权，不执行迁移，不补写信任。
+    pub(super) fn refresh(
+        &self,
+        target: &str,
+        entries: &mut Vec<Entry>,
+    ) -> Result<Arc<Value>, String> {
+        let original = self.launch.as_ref().ok_or(STALE)?;
+        let root = &original.root;
+        let bytes = read(root)?.ok_or(INVALID)?;
+        let doc: Document<String, Rows> = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
+        if doc.version != 2
+            || doc.provider_stamp != original.stamp
+            || doc.storage_id.as_ref() != Some(&original.storage_id)
+        {
+            return Err(INVALID.into());
+        }
+        let ledger = Ledger {
+            rows: doc.rows,
+            ..Default::default()
+        };
+        let lib = super::library::Book::latest(root)?;
+        // 展开步骤的合成编号只在所属宏的执行快照内有效。
+        let owner = target.split_once(':').map_or(target, |(id, _)| id);
+        let plan = ledger.plan(&lib, owner, entries, self.automatic.then_some(&Value::Null))?;
+        if plan.needs_review
+            || !plan.owners.is_subset(&self.owners)
+            || !plan.scope.is_subset(&original.scope)
+        {
+            return Err(STALE.into());
+        }
+        for (id, item) in macros(&lib).filter(|(id, _)| plan.owners.contains(*id)) {
+            if ledger.rows[id].content != hash(item) {
+                return Err(STALE.into());
+            }
+        }
+        if read(root)?.as_deref() != Some(bytes.as_slice()) {
+            return Err(STALE.into());
+        }
+        plan.restrict(entries);
+        super::inline::snapshot(super::references::projection(Arc::unwrap_or_clone(lib)))
+            .map(Arc::new)
+    }
+
+    pub(super) fn check_stop_key(&self, armed: bool) -> Result<(), String> {
+        if self.automatic && self.input && !armed {
+            return Err("没有可用的急停键，已暂缓自动输入。".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn matches(&self, id: &str, auto: bool) -> bool {
         (!auto || self.automatic) && self.owners.contains(id)
     }
@@ -388,8 +447,15 @@ impl Manager {
         }
         p.restrict(entries);
         *permit = Permit {
+            launch: Some(Arc::new(LaunchScope {
+                root: root.to_owned(),
+                stamp: self.access.stamp.clone(),
+                storage_id: self.access.storage_id.clone(),
+                scope: p.scope,
+            })),
             owners: Arc::new(p.owners),
             automatic: auto,
+            input: p.input,
         };
         Ok(())
     }
@@ -400,6 +466,12 @@ impl Manager {
         let mut errors = HashMap::new();
         let mut grants = HashMap::new();
         if let Some(lib) = self.book.current() {
+            self.runs.tasks.instances.configure(lib);
+            self.triggers.update_backup(lib, self.runs.running());
+            #[cfg(windows)]
+            if let Some(recording) = &self.recording {
+                recording.exclude_controls(&self.triggers);
+            }
             for (id, m) in macros(lib).filter(|(_, m)| enabled(&m["triggers"])) {
                 let result = if self.access.valid {
                     self.access

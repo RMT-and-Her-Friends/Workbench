@@ -200,6 +200,14 @@ impl Drop for Ahi {
 }
 
 impl Ahi {
+    pub(super) fn device(&self, keyboard: bool) -> Option<i32> {
+        if keyboard {
+            self.plan.keyboard
+        } else {
+            self.plan.mouse
+        }
+    }
+
     pub(super) fn open(
         steps: &[Step],
         keyboard: Option<i32>,

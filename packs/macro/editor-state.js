@@ -147,13 +147,15 @@ export function editorState({request,uuid,library,onChange,onSaved,report,getBin
     if(writing||!clean())throw failure('宏库已变化，请重新核对。')
     if(!await run({method,params,apply}))throw failure(error)
   }
-  function saveTriggers(item,triggers,maxRunSeconds,committed){
+  function saveTriggers(item,triggers,maxRunSeconds,committed,maxInstances){
     const source=library()
     if(!source.items.includes(item))throw failure('宏库已变化，请重新核对。')
-    const copy={...item,triggers,maxRunSeconds}
+    const copy={...item,triggers,maxRunSeconds,maxInstances}
     const draft={...source,items:source.items.map(m=>m===item?copy:m)}
     return stage('macro.put',{library:draft},()=>{
       item.triggers=triggers
+      if(maxInstances===undefined)delete item.maxInstances
+      else item.maxInstances=maxInstances
       if(maxRunSeconds===undefined)delete item.maxRunSeconds
       else item.maxRunSeconds=maxRunSeconds
       committed()

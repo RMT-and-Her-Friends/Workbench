@@ -1,14 +1,39 @@
 //! The scheduler owns semantics. OS registrations live in the host.
-pub(super) use crate::native::shortcuts::{Hotkeys, Press, STOP, tick};
-pub(super) struct Emergency;
+pub(super) use crate::native::shortcuts::{Hotkeys, Press, tick};
+pub(super) const STOP: &str = "Ctrl+Alt+End";
+#[derive(Default)]
+pub(super) struct Emergency {
+    armed: Vec<String>,
+}
 impl Emergency {
-    pub(super) fn listen() -> Option<Self> {
-        crate::native::shortcuts::arm(true).then_some(Self)
+    pub(super) fn keys(&self) -> &[String] {
+        &self.armed
+    }
+    pub(super) fn set(&mut self, enabled: bool, backup: Option<&str>) -> bool {
+        let desired = std::iter::once(STOP)
+            .chain(backup)
+            .filter(|_| enabled)
+            .collect::<Vec<_>>();
+        // Add new keys before releasing old ones. The primary remains
+        // registered when a backup changes or fails to register.
+        for key in &desired {
+            if !self.armed.iter().any(|k| k == key) && crate::native::shortcuts::arm(key).is_ok() {
+                self.armed.push(key.to_string());
+            }
+        }
+        self.armed.retain(|k| {
+            if desired.contains(&k.as_str()) {
+                return true;
+            }
+            let _ = crate::native::shortcuts::release(k);
+            false
+        });
+        !self.armed.is_empty()
     }
 }
 impl Drop for Emergency {
     fn drop(&mut self) {
-        crate::native::shortcuts::arm(false);
+        self.set(false, None);
     }
 }
 

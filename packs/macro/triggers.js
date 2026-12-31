@@ -1,3 +1,5 @@
+import {defaultEditor,previewDefaults} from './action-defaults.js'
+import {walkSteps} from './step-links.js'
 import {h,icon} from '../../sdk/core.js'
 import {bindingIssue,offerDefinition,savedDefinition} from './tool-definition.js'
 import {detail,tool} from '../../sdk/workspace.js'
@@ -7,7 +9,7 @@ import {fields, validateArgs} from './fields.js'
 import {actionFields, actionIssue} from './action.js'
 import {button, canProbe, toolNode} from './steps.js'
 import {calendarIssue, calendarPreview, intervalIssue, localStamp, parseStamp, nextInterval, repeats, setRepeat, weekdays} from './calendar.js'
-import {keys,modifiers,hotkeyModes,sameScope} from './hotkeys.js'
+import {keys,modifiers,hotkeyModes,legacyPeers} from './hotkeys.js'
 import {windowFields,windowIssue} from './window.js'
 
 const types = {
@@ -42,7 +44,7 @@ function select(name,label,options,value,change) {
 function hotkey(t,pickers) {
   const line = h('div','mt-line')
   const parts = t.key.split('+')
-  const hint = h('small','','单键会全局占用，暂停触发可恢复输入。')
+  const hint = h('small','','单键会全局占用，暂停后仍保留在用的停止键。')
   const options = h('div','mt-line'), scope=h('div','mt-scope')
   const update = () => {
     t.key = modifiers.filter((_,i) => checks[i].checked).concat(key.value).join('+')
@@ -80,7 +82,7 @@ function hotkey(t,pickers) {
     if(filter.checked)scope.append(
       windowFields(t.window,value=>t.window=value??{},{role:'trigger-window',
         pick:pickers.pickWindow&&((options)=>pickers.pickWindow({...options,scope:true}))}),
-      h('small','','仅在匹配的前台窗口生效。多个范围同时命中同一快捷键时，均不触发。'))
+      h('small','','仅在匹配的前台窗口生效。同键规则分别判断，按列表顺序分配本宏名额。'))
     scope.hidden=!filter.checked
   }
   showScope()
@@ -229,7 +231,25 @@ function hasVariable(value) {
 export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
   const draft = structuredClone(item.triggers ?? [])
   const limits={maxRunSeconds:item.maxRunSeconds}
-  const limit=timeLimit(limits,true)
+  const limit=h('div','',timeLimit(limits,true))
+  const instances=input('instances','number',item.maxInstances??'',()=>{})
+  instances.min=1
+  instances.max=32
+  instances.placeholder='继承'
+  limit.append(h('label','','同宏并发上限（1～32，留空继承）',instances))
+  const reviews=new Map()
+  function preview() {
+    const items=library.items.map(m=>m===item?{...m,triggers:draft}:m)
+    for(const [rule,box] of reviews){
+      const peers=legacyPeers(rule,items)
+      box.hidden=!peers.length
+      box.replaceChildren()
+      if(!peers.length)continue
+      const check=input('review-overlap','checkbox',false,()=>{})
+      box.append(h('label','',check,'确认本条旧规则在以下窗口条件同时命中时也可启动（保存后生效）'),
+        ...peers.map(peer=>h('p','',peer)))
+    }
+  }
   const sources = {poll:tools.filter(canProbe),event:tools.filter(eventSource).map(eventFields)}
   const lookup = ({node:n,kind}) => sources[kind].find(s => s.plugin === n?.plugin && s.server === n.server && s.rawName === n.rawName)
   const node = s => toolNode(s,uuid())
@@ -308,18 +328,29 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
 
   function row(t) {
     const [title,glyph] = types[t.kind === 'schedule' ? 'daily' : t.kind]
-    const error = h('p','mt-error',t.enabled && (errors?.[t.id] || actionIssue(item.action,t.args)) || '')
+    const error = h('p','mt-error',t.enabled && (errors?.[t.id] || actionIssue(item.action,t.args,false,t.linkedPresetId)) || '')
     error.role = 'alert'
     const changed = () => { error.textContent = '' }
     const enabled = input('enabled','checkbox',t.enabled,v => t.enabled = v)
     const remove = tool('trash','删除'+title,() => {
       draft.splice(draft.indexOf(t),1)
       card.remove()
+      reviews.delete(t)
+      preview()
       refreshPolicies()
     })
     remove.dataset.role = 'trigger-delete'
+    function move(delta){
+      const i=draft.indexOf(t),j=i+delta
+      if(j<0||j>=draft.length)return
+      const neighbor=list.children[j]
+      if(delta<0)neighbor.before(card)
+      else neighbor.after(card)
+      draft.splice(i,1)
+      draft.splice(j,0,t)
+    }
     const card = h('section','mt-card',h('div','mt-head',icon(glyph),h('strong','',title),
-      h('label','',enabled,'启用'),remove))
+      button('trigger-up','上移',()=>move(-1)),button('trigger-down','下移',()=>move(1)),h('label','',enabled,'启用'),remove))
     card.dataset.triggerId = t.id
     const clock = t.kind === 'daily' || t.kind === 'schedule' ? calendar(t) : t.kind === 'interval' ? interval(t) : null
     card.oninput = e => {
@@ -327,13 +358,23 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
       clock?.refresh()
       if (e.target === enabled || e.target.dataset.param === 'window_id') refreshPolicies()
     }
-    if (t.kind === 'hotkey') card.append(hotkey(t,pickerOptions))
+    if (t.kind === 'hotkey') {
+      card.append(hotkey(t,pickerOptions))
+      if(!t.sharing){
+        const box=h('div','mt-review')
+        reviews.set(t,box)
+        card.append(box)
+        card.addEventListener('input',e=>{
+          if(!box.contains(e.target))preview()
+        })
+      }
+    }
     if (t.kind === 'startup') card.append(h('small','','下次打开工作台时运行一次。保存、刷新界面和恢复触发时不会运行。'))
     if (clock) card.append(clock.body)
     if (sources[t.kind]) card.append(monitor(t,changed))
-    if (item.action?.inputs.length || Object.keys(t.args ?? {}).length) {
+    if (t.linkedPresetId!==undefined || item.action?.inputs.length || Object.keys(t.args ?? {}).length) {
       card.append(h('div','ma-trigger',h('strong','','运行参数'),
-        actionFields({action:item.action ?? {inputs:[]},node:t,edit:changed,pickers:pickerOptions})))
+        actionFields({action:item.action ?? {inputs:[]},node:t,edit:changed,pickers:pickerOptions,linkable:true})))
     }
     card.append(timeLimit(t),error)
     list.append(card)
@@ -347,7 +388,7 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
       return '每个宏只能启用一条启动时运行规则。'
     if (t.drafts?.action) return '请修正运行参数格式。'
     if (t.enabled) {
-      const issue = actionIssue(item.action,t.args)
+      const issue = actionIssue(item.action,t.args,false,t.linkedPresetId)
       if (issue) return issue
     }
     if (t.kind === 'hotkey') {
@@ -356,14 +397,9 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
         return '按键时间需在 50 至 10000 毫秒之间。'
       const parts = t.key.split('+')
       if (!keys.includes(parts.at(-1))) return '请选择主键。'
+      if(t.enabled&&t.key===library.settings?.backupStop)return '此键已用于备用急停，请在宏设置中核对。'
       if (t.key === 'Ctrl+Alt+End') return 'Ctrl+Alt+End 用于紧急停止，请换一个组合。'
-      if (t.enabled) {
-        for (const macro of library.items) {
-          const entries = macro.id === item.id ? draft : macro.triggers ?? []
-          if (entries.some(other => other !== t && other.enabled && other.kind === 'hotkey' && other.key === t.key && sameScope(t.window,other.window)))
-            return t.key+' 已绑定到「'+macro.name+'」。'
-        }
-      }
+
     }
     if (t.kind === 'interval') return intervalIssue(t)
     if (t.kind === 'daily' || t.kind === 'schedule') return calendarIssue(t)
@@ -382,7 +418,7 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
 
   async function commit() {
     if (dialog.inert) return
-    message.textContent=limitIssue(limits)||''
+    message.textContent=instances.validity.valid?limitIssue(limits)||'':'同宏并发上限应为 1 至 32 的整数。'
     if(message.textContent)return
     for (const [index,t] of draft.entries()) {
       const issue = validate(t)
@@ -409,7 +445,11 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
         card.scrollIntoView({block:'nearest'})
         return
       }
-      if (await save(structuredClone(draft),limits.maxRunSeconds)) close()
+      const saved=structuredClone(draft)
+      draft.forEach((rule,i)=>{
+        if(reviews.get(rule)?.querySelector('input')?.checked)saved[i].sharing='reviewed'
+      })
+      if (await save(saved,limits.maxRunSeconds,instances.value===''?undefined:instances.valueAsNumber)) close()
       else message.textContent = '未保存，原来的规则和权限保持不变。'
     } catch (error) { message.textContent = detail(error) }
     finally { dialog.inert = false }
@@ -424,7 +464,7 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
     if(kind==='daily'&&!features.calendar)continue
     const b = button('trigger-add-'+kind,title,() => {
       const t = {id:uuid(),enabled:true,kind}
-      if (kind === 'hotkey') t.key = 'F8'
+      if (kind === 'hotkey') Object.assign(t,{key:'F8',sharing:'new'})
       if (kind === 'interval') t.seconds = 60
       if (kind === 'daily') t.time = '09:00'
       if (sources[kind]) {
@@ -443,6 +483,7 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
     add.append(b)
   }
   draft.forEach(row)
+  preview()
   refreshPolicies()
   dialog.onkeydown = e => e.stopPropagation()
   dialog.oncancel = e => {
@@ -456,4 +497,103 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
   document.body.append(dialog)
   dialog.showModal()
   return dialog
+}
+
+
+export function triggerSettings({library,monitoring,path,dialog,describeTrigger,edit,save,tools=[]}){
+  const settings={...library.settings}
+  const limits=new Map()
+  const error=h('p','mt-error')
+  error.role='alert'
+  const body=h('div','mt-settings')
+  const current=monitoring.stopKeys?.join('、')||'暂无（运行或启用触发后注册）'
+  body.append(h('strong','','全局急停 · Ctrl+Alt+End'),h('p','','当前已注册 '+current),
+    h('p','','急停会停止运行和录制，暂停自动触发。重新打开后仍需手动恢复。'))
+  const keysToSave=[]
+  for(const [field,role,title] of [
+    ['backupStop','backup','备用急停键'],
+    ['pauseTriggersKey','pause-triggers','暂停触发'],
+    ['pauseRunsKey','pause-runs','暂停全部运行'],
+    ['resumeRunsKey','resume-runs','恢复全部运行'],
+    ['stopRunsKey','stop-runs','停止全部运行']
+  ]){
+    const parts=settings[field]?.split('+')??[]
+    const mods=modifiers.map(name=>input(role+'-'+name.toLowerCase(),'checkbox',parts.includes(name),changed))
+    const main=select(role,title,[['','不设置'],...keys.map(k=>[k,k])],parts.at(-1)??'',changed)
+    body.append(h('div','mt-line',title,...mods.map((m,i)=>h('label','',m,modifiers[i])),main))
+    const failure=monitoring.controlErrors?.[settings[field]]
+    if(failure)body.append(h('p','',failure))
+    keysToSave.push(()=>{
+      if(main.value)settings[field]=[...modifiers.filter((_,i)=>mods[i].checked),main.value].join('+')
+      else delete settings[field]
+    })
+  }
+  body.append(h('p','','暂停与恢复运行键需成对设置。全局恢复保留单独暂停。暂停触发后请在标题栏恢复。控制键与触发器同键时先处理控制。'))
+  const review=h('div','mt-inherit')
+  let reviewed
+  const defaults=defaultEditor(library,tools,path,changed)
+  body.append(defaults.panel)
+  const controls=[]
+  const rows=[]
+  const parents=new Map(library.items.map(m=>[m.id,m]))
+  function changed(){
+    review.replaceChildren()
+    reviewed=undefined
+    for(const {open} of rows)open.disabled=true
+    for(const {item,label} of rows){
+      let cur=item
+      while(cur&&(limits.has(cur)?limits.get(cur):cur.maxInstances)===undefined)cur=parents.get(cur.parent)
+      const n=cur?(limits.has(cur)?limits.get(cur):cur.maxInstances):settings.maxInstances??1
+      label.textContent='并发 '+n+' · '+(cur?cur.name:'宏默认')
+    }
+  }
+  function field(item){
+    const el=input('max-instances','number',(item??settings).maxInstances??'',n=>{
+      const value=el.value===''?undefined:n
+      if(item)limits.set(item,value)
+      else settings.maxInstances=value
+      changed()
+    })
+    el.min=1
+    el.max=32
+    el.placeholder=item?'继承':'1'
+    el.ariaLabel=(item?.name??'默认')+'并发上限'
+    controls.push(el)
+    return el
+  }
+  body.append(h('label','mt-line','同宏默认并发上限',field(null)),h('p','','范围 1～32。留空跟随上级。修改设置后请先保存，再编辑触发器。'))
+  for(const m of library.items){
+    const label=h('small')
+    const open=button('manage-rules','编辑触发器',()=>{d.close();edit(m)})
+    open.hidden=m.kind!=='macro'
+    rows.push({item:m,label,open})
+    const row=h('section','mt-card',h('strong','',path(m).join(' / ')),h('div','mt-line',field(m),label,open))
+    for(const t of m.triggers??[])row.append(h('p','',describeTrigger(t)+' · '+(!t.enabled?'已停用':monitoring.errors[t.id]??(monitoring.paused?'已暂停':'已启用'))))
+    body.append(row)
+  }
+  changed()
+  for(const {open} of rows)open.disabled=false
+  const submit=button('save-settings','保存设置',async()=>{
+    if(controls.some(el=>!el.validity.valid)){error.textContent='并发上限应为 1 至 32 的整数。';return}
+    for(const apply of keysToSave)apply()
+    d.inert=true
+    try{
+      if(!defaults.valid())return
+      const draft=defaults.draft()
+      const changes=previewDefaults(draft,tools,walkSteps,validateArgs)
+      if(changes.length&&reviewed!==JSON.stringify(changes)){
+        reviewed=JSON.stringify(changes)
+        review.replaceChildren(h('strong','','以下步骤将改变，包含自动触发和被调用的步骤。再次保存确认。'),
+          ...changes.map(line=>h('p','',line)))
+        review.scrollIntoView({block:'nearest'})
+        return
+      }
+      if(draft.settings.actionDefaults)settings.actionDefaults=draft.settings.actionDefaults
+      await save(library,settings,limits,draft)
+      d.close()
+    }
+    catch(e){error.textContent=detail(e)}
+    finally{d.inert=false}
+  })
+  const d=dialog('宏设置与触发管理',body,review,error,h('footer','',button('cancel-settings','取消',()=>d.close()),submit))
 }

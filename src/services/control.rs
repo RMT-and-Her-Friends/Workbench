@@ -171,10 +171,21 @@ impl From<&Provider> for TaskProducer {
 pub(crate) struct Controls {
     producer: Option<TaskProducer>,
     wake: Mailbox,
-    emergency: AtomicBool,
+    priority: Mutex<Priority>,
     closed: AtomicBool,
     pending: Mutex<Pending>,
     pub(super) runs: Mutex<Runs>,
+}
+
+// 每个连接只保留最近一轮，不等待普通请求或其他服务。
+#[derive(Default, Debug)]
+struct Priority {
+    supported: bool,
+    queued: bool,
+    serial: u64,
+    pending: Option<Instant>,
+    state: Option<&'static str>,
+    changed: bool,
 }
 
 #[derive(Default, Debug)]
@@ -245,7 +256,7 @@ impl Controls {
         Self {
             producer: None,
             wake,
-            emergency: AtomicBool::new(false),
+            priority: Mutex::default(),
             closed: AtomicBool::new(false),
             pending: Mutex::default(),
             runs: Default::default(),
@@ -264,8 +275,47 @@ impl Controls {
     }
 
     pub(super) fn emergency(&self) {
-        if !self.emergency.swap(true, Ordering::AcqRel) {
-            let _ = self.notify();
+        let mut p = self.priority.lock().unwrap();
+        if p.queued {
+            return;
+        }
+        p.queued = true;
+        p.serial = p.serial.wrapping_add(1);
+        p.pending = Some(Instant::now());
+        p.state = Some("pending");
+        p.changed = false;
+        drop(p);
+        let _ = self.notify();
+    }
+
+    pub(super) fn receipts(&self, enabled: bool) {
+        self.priority.lock().unwrap().supported = enabled;
+    }
+    pub(super) fn acknowledge(&self, id: &str, accepted: bool) {
+        let mut p = self.priority.lock().unwrap();
+        if p.supported && !p.queued && p.pending.is_some() && p.serial.to_string() == id {
+            p.pending = None;
+            p.state = Some(if accepted { "received" } else { "failed" });
+            p.changed = true;
+        }
+    }
+    pub(super) fn priority_state(&self) -> Option<&'static str> {
+        self.priority.lock().unwrap().state
+    }
+    pub(super) fn report_priority(&self, closed: bool) -> Option<&'static str> {
+        let mut p = self.priority.lock().unwrap();
+        if p.state == Some("pending")
+            && (closed
+                || p.pending
+                    .is_some_and(|at| at.elapsed() >= Duration::from_secs(3)))
+        {
+            p.state = Some(if p.supported { "unconfirmed" } else { "legacy" });
+            p.changed = true;
+        }
+        if std::mem::take(&mut p.changed) {
+            p.state
+        } else {
+            None
         }
     }
 
@@ -306,8 +356,15 @@ impl Controls {
     }
 
     pub(super) fn next(&self) -> Option<Value> {
-        if self.emergency.swap(false, Ordering::AcqRel) {
-            return Some(json!({"emergency":true}));
+        {
+            let mut p = self.priority.lock().unwrap();
+            if std::mem::take(&mut p.queued) {
+                let mut frame = json!({"emergency":true});
+                if p.supported {
+                    frame["emergencyReceipt"] = json!(p.serial.to_string());
+                }
+                return Some(frame);
+            }
         }
         let mut pending = self.pending.lock().unwrap();
         if let Some(run) = pending.stops.pop_first() {

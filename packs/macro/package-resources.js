@@ -1,5 +1,5 @@
 import {stepTools,walkSteps} from './action-links.js'
-import {bindingIssue,toolIdentity as identity} from './tool-definition.js'
+import {bindingIssue,offlineForm,toolIdentity as identity} from './tool-definition.js'
 
 // A package reference is only meaningful in an image slot. A matching string
 // in notes, scripts, variable values or arbitrary nested JSON stays literal.
@@ -42,7 +42,7 @@ export function inspectPackage(items,tools,inventory){
     if(path==null||path==='')return
     if(typeof path!=='string'){dynamic++;return}
     if(!images.has(path))images.set(path,[])
-    images.get(path).push({obj,key})
+    images.get(path).push({obj,key,owner,location})
   }
   function need(tool,role){
     const name=identity(tool)
@@ -63,7 +63,9 @@ export function inspectPackage(items,tools,inventory){
     const spec=need(step,role)
     if(role==='implicit')return
     const a=step.args||{},fields=new Set()
-    for(const [key,editor] of Object.entries(spec?.macro?.editors??{}))if(editor==='image-picker')fields.add(key)
+    // 新提供方的表单只能解释已迁移的步骤，旧参数按保存时的声明读取。
+    const form=offlineForm(step)??spec
+    for(const [key,editor] of Object.entries(form?.macro?.editors??{}))if(editor==='image-picker')fields.add(key)
     if(step.plugin==='rmt-vision'&&step.server==='vision'){
       fields.add('path')
       if(['find_image','find_scaled_image'].includes(step.rawName))fields.add('template_path')
@@ -77,7 +79,7 @@ export function inspectPackage(items,tools,inventory){
     if(step.plugin==='rmt-ocr'&&step.server==='ocr')fields.add('path')
     // A missing extension cannot provide its editor hints on the receiving
     // machine. The reserved package URL still identifies a top-level field.
-    if(!spec)for(const [key,v] of Object.entries(a))if(typeof v==='string'&&v.startsWith(prefix))fields.add(key)
+    if(!form)for(const [key,v] of Object.entries(a))if(typeof v==='string'&&v.startsWith(prefix))fields.add(key)
     for(const key of fields)if(Object.hasOwn(a,key))slot(a,key)
   }
   for(const item of items){
@@ -97,6 +99,21 @@ export function inspectPackage(items,tools,inventory){
     })
   }
   return {images,dependencies:[...dependencies.values()],dynamic,triggers,steps}
+}
+
+export function imageReplacement(library,tools,source,selected,path,linked=false){
+  const draft=structuredClone(library)
+  const refs=inspectPackage(draft.items,tools).images.get(source)
+  if(!refs||!selected.size||!path)throw Error('请选择要更新的图片引用。')
+  const owners=new Set()
+  const indexes=linked?refs.keys():selected
+  for(const index of indexes){
+    const ref=refs[index]
+    if(!ref)throw Error('图片引用已变化，请重新核对。')
+    ref.obj[ref.key]=path
+    owners.add(ref.owner)
+  }
+  return {draft,owners}
 }
 
 export function packImages(data,tools,selected){

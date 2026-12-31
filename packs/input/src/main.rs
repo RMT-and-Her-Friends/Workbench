@@ -1,3 +1,5 @@
+#[cfg(any(windows, test))]
+mod holds;
 #[cfg(windows)]
 mod input;
 #[cfg(windows)]

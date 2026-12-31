@@ -119,7 +119,10 @@ function hostContract(json){
 
 export function snapshots(inventory=sourceInventory(),read=source){
   const json=file=>{const text=read(file);return text===undefined?undefined:JSON.parse(text)}
-  const bundled=new Map((json('packs/bundled.json')??[]).map(pack=>[pack.name,pack]))
+  const selected=json('packs/bundled.json')??[]
+  const bundled=new Map(selected.map(pack=>[pack.name,pack]))
+  // 读取旧提交快照时，工具策略仍与发行信息同表。
+  const policy=new Map((json('crates/tool-contract/src/policy.json')??selected).map(pack=>[pack.name,pack]))
   const out=new Map()
   for(const [name,item] of inventory){
     if(name===host){
@@ -139,7 +142,7 @@ export function snapshots(inventory=sourceInventory(),read=source){
     }
     const pack=bundled.get(name)
     const settings=json('packs/'+name.replace(/^rmt-/,'')+'/workbench.json')
-    const doc=publicContract(settings,pack?{tools:Object.keys(pack.tools??{})}:{})
+    const doc=publicContract(settings,pack?{tools:Object.keys(policy.get(name)?.tools??{})}:{})
     if(pack?.platform)doc.distributionTarget={os:pack.platform}
     out.set(name,doc)
   }

@@ -21,14 +21,17 @@ import {variableTools} from './variable-tools.js'
 import {migrationDialog} from './tool-policies.js'
 import {prepareRename} from './variable-rename.js'
 import {repairPanel} from './repair.js'
-import {controlOptions} from './fields.js'
-import {editTriggers} from './triggers.js'
+import {controlOptions,validateArgs} from './fields.js'
+import {previewMove} from './action-defaults.js'
+import {editTriggers,triggerSettings} from './triggers.js'
 import {calendarName} from './calendar.js'
 import {hotkeyName} from './hotkeys.js'
 import {runArgs,actionIssue,definitionIssue} from './action.js'
 import {actionLibrary} from './action-library.js'
 import {stepHistory} from './history.js'
-import {definitionMigration} from './definition-migration.js'
+import {imageReplacement} from './package-resources.js'
+import {imageVersions} from './image-versions.js'
+import {definitionMigration,undoMigration} from './definition-migration.js'
 import {pluginImpact} from './plugin-impact.js'
 import {restoredItems,showVersions} from './versions.js'
 import {hasExecutable,macroToolSteps} from './action-links.js'
@@ -84,7 +87,8 @@ let sharedIds={}
 function getBindings(){return {shared:sharedIds,revision:state.revision}}
 function assignInputs(item){
   for(const input of item.action?.inputs??[])input.id=uuid()
-  for(const preset of item.action?.presets??[])preset.id=uuid()
+  // 预设身份属于目标宏。导入已换宏编号，改写预设编号会使包内调用和触发器失联。
+  for(const preset of item.action?.presets??[])preset.id??=uuid()
 }
 const authored=new WeakSet()
 const state=editorState({
@@ -162,7 +166,7 @@ function triggerState(item,el){
     delete el.dataset.triggerState
     return ''
   }
-  const errors=list.map(t=>monitoring.errors[t.id]||actionIssue(item.action,t.args)).filter(Boolean)
+  const errors=list.map(t=>monitoring.errors[t.id]||actionIssue(item.action,t.args,false,t.linkedPresetId)).filter(Boolean)
   if(legacyHost)errors.unshift(upgrade)
   const pending=list.some(t=>monitoring.pending.includes(t.id))
   const expired=t=>monitoring.expired?.includes(t.id)
@@ -185,13 +189,17 @@ function triggerButtons(){
   const any=library?.items.some(item=>enabled(item).some(t=>!monitoring.expired?.includes(t.id)))
   role('macro-resume').hidden=!monitoring.paused
   role('macro-pause').hidden=!any||monitoring.paused
-  role('macro-pause').title=monitoring.emergency?'暂停全部触发器，已启动的宏继续运行。Ctrl+Alt+End 可紧急停止。':'暂停全部触发器。全局急停键不可用，请返回工作台停止。'
+  role('macro-pause').title=monitoring.emergency?'暂停全部触发器，已启动的宏继续运行。急停键 '+(monitoring.stopKeys??['Ctrl+Alt+End']).join('、'):'暂停全部触发器。全局急停键不可用，请返回工作台停止。'
 }
 function applyMonitoring(next,refreshTree=true){
   if(!next)return
   next={errors:{},pending:[],...next}
   const prev=monitoring
   monitoring=next
+  for(const [key,problem] of Object.entries(next.controlErrors??{})){
+    if(prev.controlErrors?.[key]!==problem)notify(key+' · '+problem)
+  }
+  if(next.pauseWriteFailed&&!prev.pauseWriteFailed)notify('暂停状态读写失败，当前保持暂停。请检查存储并重新确认。')
   triggerButtons()
   if(refreshTree&&JSON.stringify(prev)!==JSON.stringify(next))libraryTree()
   if(!find('#macro-record[open]')){
@@ -404,6 +412,7 @@ export function reviewPlugin(plugin){
     }:null
   }
 }
+let lastMigration=null
 export function checkTools(plugin){
   if(!library||!catalogReady||linkedSave)return
   find('#tool-menu:popover-open')?.hidePopover()
@@ -411,6 +420,7 @@ export function checkTools(plugin){
   const plan=definitionMigration(library.items,tools,plugin)
   const {changes,issues}=plan
   const owners=new Set(changes.map(c=>c.item))
+  const selected=new Set(changes.map(c=>c.index))
   const stale=()=>stamp!==state.version||catalog!==catalogVersion
   const obsolete='宏库或工具列表已变化，请重新核对。'
   const content=h('div','ma-preview',h('p','',changes.length?
@@ -421,8 +431,22 @@ export function checkTools(plugin){
   function section(rows,label,open){
     if(!rows.length)return
     const list=h('div','ma-selection')
-    for(const {item,node,step,where,reason} of rows){
+    for(const {item,node,step,where,reason,index} of rows){
       const line=h('div','',h('bdi','',labels.get(item.id)+' · '+where+' · '+node.plugin+' / '+node.rawName))
+      if(rows===changes){
+        const check=h('input')
+        check.type='checkbox'
+        check.dataset.role='macro-migrate-select'
+        check.checked=true
+        check.ariaLabel='迁移 '+line.textContent
+        check.onchange=()=>{
+          if(check.checked)selected.add(index)
+          else selected.delete(index)
+          apply.disabled=!selected.size
+          apply.textContent='迁移已选引用（'+selected.size+'）'
+        }
+        line.prepend(check)
+      }
       if(reason){
         const jump=button('macro-tool-review',reason+' ›',()=>{
           d.close()
@@ -440,32 +464,128 @@ export function checkTools(plugin){
     part.open=open
     content.append(part)
   }
+  if(features.imageVersion&&!plugin){
+    const panel=imageVersions({library,tools,labels,button,
+      inventory:()=>request('macro.imageInventory',{revision:state.revision}),
+      prepare:async (png,shared)=>{
+        if(stale()||!state.saved)throw Error('请先保存宏库，再重新核对图片。')
+        const revision=state.revision
+        const prepared=await request('macro.prepareImageVersion',{revision,png,shared})
+        return {...prepared,revision}
+      },
+      apply:(source,selected,version,linked)=>exclusively(async()=>{
+        if(stale()||state.revision!==version.revision)throw Error(obsolete)
+        if(runs.busy)throw Error('请等宏和异步任务停止后再更新图片。')
+        const {draft,owners}=imageReplacement(library,tools,source,selected,version.path,linked)
+        const changed=draft.items.filter(m=>owners.has(m.id))
+        await stage('macro.put',{library:draft,checkpoint:'bulk',imageTicket:version.ticket},()=>{
+          history.applyRestore(library.items,changed)
+          for(const m of changed){
+            const owner=parent(m.id)
+            owner.steps=m.steps
+            if(m.triggers)owner.triggers=m.triggers
+            runs.forget(owner)
+          }
+          globalFind.invalidate()
+          d.close()
+          render()
+          notify('已更新 '+selected.size+' 处图片引用。')
+        })
+      }).catch(error=>notify(error.detail||error.message))
+    })
+    if(panel)content.append(panel)
+  }
   section(issues,'需手动检查，保留原样',true)
   if(evidenceAware&&plan.failures.length){
     content.append(h('p','','以下步骤可能受失败处理规则变化影响。次数和间隔保持原值。请核对原操作记录与实际目标，再决定是否继续。此预览不会改变设置或授权。'))
     section(plan.failures,'核对写入重试和结果未知时的处理',true)
   }
-  section(changes,'兼容的旧定义',!issues.length)
-  const apply=button('macro-migrate-tools','迁移兼容引用',()=>{
+  section(changes,'兼容的旧定义 · 可逐项勾选',true)
+  function submit(affected,build,commit,message){
     d.close()
     exclusively(async()=>{
       if(stale())throw new Error(obsolete)
       if(runs.busy)throw new Error('请等宏和异步任务停止后再迁移。')
       const draft=structuredClone(library)
-      definitionMigration(draft.items,tools,plugin).apply()
+      build(draft.items)
       await stage('macro.put',{library:draft,checkpoint:'bulk'},()=>{
-        plan.apply()
-        for(const item of owners){
+        commit()
+        for(const item of affected){
           history.synchronize(item)
           runs.forget(item)
         }
         globalFind.invalidate()
         render()
-        notify('已迁移 '+changes.length+' 处引用。可从「历史版本与回收站」恢复。')
+        notify(message)
       })
     }).catch(error=>notify(error.detail||error.message))
+  }
+  const apply=button('macro-migrate-tools','迁移已选引用（'+selected.size+'）',()=>{
+    const picked=new Set(selected)
+    if(!picked.size)return
+    const affected=new Set(changes.filter(c=>picked.has(c.index)).map(c=>c.item))
+    submit(affected,items=>definitionMigration(items,tools,plugin).apply(picked),()=>{
+      lastMigration=plan.apply(picked)
+    },'已迁移 '+picked.size+' 处引用。在本窗口重新打开「核对宏工具」可撤销最近一次迁移。')
   })
-  content.append(h('div','ma-buttons',button('','关闭',()=>d.close()),changes.length?apply:null))
+  const actions=h('div','ma-buttons',button('','关闭',()=>d.close()),changes.length?apply:null)
+  if(lastMigration&&!plugin){
+    const saved=lastMigration
+    const undo=undoMigration(library.items,saved)
+    const count=undo.changes.length
+    const details=h('details','mp-section',h('summary','','撤销本窗口上次迁移 · 可恢复 '+count+' 处，冲突 '+undo.conflicts.length+' 处'))
+    for(const {item,record} of undo.changes)
+      details.append(h('p','',labels.get(item.id)+' · '+record.where+' · '+record.tool))
+    if(undo.conflicts.length){
+      details.open=true
+      details.append(h('p','','以下引用已变动或移除。可保留这些修改并仅撤销其余引用，或关闭此窗口后先自行处理冲突。'))
+      for(const record of undo.conflicts)
+        details.append(h('p','',(labels.get(record.owner)??record.owner)+' · '+record.where+' · '+record.tool))
+    }
+    if(count)details.append(button('macro-migrate-undo','仅撤销未冲突的 '+count+' 处',()=>{
+      const affected=new Set(undo.changes.map(c=>c.item))
+      submit(affected,items=>undoMigration(items,saved).apply(),()=>{
+        undo.apply()
+        lastMigration=undo.conflicts.length?undo.conflicts:null
+      },'已撤销 '+count+' 处定义迁移，其他修改已保留。')
+    }))
+    content.append(details)
+  }
+  content.append(actions)
+}
+function moveItem(item,target,choices,dest){
+  const source=library,version=state.version
+  function plan(){
+    if(library!==source||state.version!==version)throw Error('宏库已变化，请重新选择移动目标。')
+    const {draft,changes}=previewMove(source,item,target,contributions().filter(s=>!s.blocked),validateArgs)
+    const rewritten=draft.items.filter((m,i)=>m.steps!==source.items[i].steps)
+    const lost=history.restoreImpact(source.items,rewritten)
+    if(lost.length)changes.push('以下宏的部分编辑撤销记录将失效：'+lost.map(m=>m.name).join('、'))
+    return {draft,changes,rewritten,stamp:JSON.stringify([changes,rewritten])}
+  }
+  const before=plan()
+  const apply=()=>exclusively(async()=>{
+    const next=plan()
+    if(next.stamp!==before.stamp)throw Error('继承值或调用关系已变化，请重新预览。')
+    if(next.rewritten.some(m=>running(parent(m.id))||runs.hasUnbound(parent(m.id))))
+      throw Error('请先结束需要改写参数的宏。')
+    await stage('macro.put',{library:next.draft,checkpoint:'bulk'},()=>{
+      history.applyRestore(source.items,next.rewritten)
+      for(const m of next.rewritten){
+        const owner=parent(m.id)
+        owner.steps=m.steps
+        runs.forget(owner)
+      }
+      item.parent=target
+      globalFind.invalidate()
+      dest.close()
+      select(active)
+    })
+  }).catch(error=>notify(error.detail||error.message))
+  if(!before.changes.length)return apply()
+  choices.replaceChildren(h('strong','','移动至 '+(target?path(parent(target)).join(' / '):'宏库根目录')),
+    ...before.changes.map(line=>h('p','',line)),
+    button('macro-move-confirm','确认移动并保存',apply))
 }
 function removeItem(item){
   return exclusively(async()=>{
@@ -496,6 +616,7 @@ function restoreVersion(params){
         }
       }else{
         history.clear()
+        lastMigration=null
         library=result.library
       }
       globalFind.invalidate()
@@ -606,7 +727,7 @@ function actions(){
     b.disabled=busy||!features.debug
   }
   find('.mc-title').inert=busy
-  for(const name of ['macro-new','macro-folder','macro-import','macro-launcher','home-macro-new'])role(name).disabled=!library
+  for(const name of ['macro-new','macro-settings','macro-folder','macro-import','macro-launcher','home-macro-new'])role(name).disabled=!library
   role('home-launcher').hidden=!library?.items.some(item=>item.kind==='macro')
   role('home-example').hidden=!role('home-launcher').hidden
   role('home-example').disabled=!library||!catalogReady
@@ -657,6 +778,7 @@ async function loadLibrary(){
     if(workspaceSignal.aborted)return
     if(loaded.accessWarning)notify(loaded.accessWarning)
     sharedIds=loaded.sharedIds??{}
+    lastMigration=null
     library=loaded.library
     if(loaded.recoverable)notify('未找到当前宏库，可从「历史版本与回收站」找回。')
     state.open(loaded.revision)
@@ -795,7 +917,8 @@ function options(item){
       while(p&&p!==item)p=parent(p.parent)
       if(p)continue
       choices.append(button('',f?path(f).join(' / '):'宏库根目录',()=>{
-        dest.close();item.parent=f?.id??null;changed(item);select(active)
+        try{moveItem(item,f?.id??null,choices,dest)}
+        catch(error){notify(error.message)}
       },'folder'))
     }
     if(!choices.children.length)choices.append(h('p','','没有其他可用文件夹。'))
@@ -1523,7 +1646,7 @@ export function initMacros(config){
   commands.bind('macro.redo',role('macro-redo'),()=>travel('redo'))
   links=variableTools({items:()=>library.items,active:()=>active,path,save:saveLinked,
     showReferences:(name,lookup)=>globalFind.showReferences(name,lookup)})
-  edit=editor({uuid,getBindings,change:()=>edited(active,false,inputGroup),render,pickers,links,expansions:history.expansions,evidenceAware:()=>evidenceAware,
+  edit=editor({uuid,getBindings,current:()=>({library,item:active}),change:()=>edited(active,false,inputGroup),render,pickers,links,expansions:history.expansions,evidenceAware:()=>evidenceAware,
     extract:selection=>custom.extract(active,selection),lookupMacro:parent,openMacro:id=>{
     const target=parent(id)
     if(target?.kind==='macro')select(target,true)
@@ -1561,7 +1684,7 @@ export function initMacros(config){
       return true
     }
   })
-  custom=actionLibrary({items:()=>library.items,uuid,pickers,select,reveal:edit.reveal,
+  custom=actionLibrary({items:()=>library.items,settings:()=>library.settings,uuid,pickers,select,reveal:edit.reveal,
     path:item=>path(item).join(' / '),triggerName:describeTrigger,
     async snapshot(){
       if(linkedSave||!await persist())throw new Error('请先保存当前修改。')
@@ -1648,12 +1771,37 @@ export function initMacros(config){
   role('macro-stop-all').onclick=stopAll
   role('macro-pause').onclick=()=>setPaused(true)
   role('macro-resume').onclick=()=>setPaused(false)
+  role('macro-settings').onclick=()=>triggerSettings({
+    library,monitoring,describeTrigger,path,dialog,tools:macroTools(),
+    edit:item=>{
+      select(item,true)
+      role('macro-triggers').click()
+    },
+    save:async (source,settings,limits,draft)=>exclusively(async()=>{
+      if(library!==source)throw new Error('宏库已变化，请重新打开设置。')
+      const items=draft.items.map((item,i)=>limits.has(source.items[i])?{...item,maxInstances:limits.get(source.items[i])}:item)
+      await stage('macro.put',{library:{...source,settings,items}},()=>{
+        source.settings=settings
+        for(const [i,item] of source.items.entries()){
+          if(items[i].actionDefaults)item.actionDefaults=items[i].actionDefaults
+          if(items[i].steps!==item.steps)item.steps=items[i].steps
+        }
+        for(const [item,n] of limits){
+          if(n===undefined)delete item.maxInstances
+          else item.maxInstances=n
+        }
+        render()
+        libraryTree()
+        triggerButtons()
+      })
+    })
+  })
   role('macro-triggers').onclick=()=>{
     if(running()||active?.kind!=='macro')return
     const item=active
     const issue=definitionIssue(item.action)
     if(issue)return notify(issue)
-    editTriggers({item,library,uuid,tools:contributions(),pickers,errors:monitoring.errors,save:async (triggers,maxRunSeconds)=>{
+    editTriggers({item,library,uuid,tools:contributions(),pickers,errors:monitoring.errors,save:async (triggers,maxRunSeconds,maxInstances)=>{
       if(!await persist())throw new Error(state.error)
       await exclusively(async()=>{
         await state.saveTriggers(item,triggers,maxRunSeconds,()=>{
@@ -1662,7 +1810,7 @@ export function initMacros(config){
           libraryTree()
           triggerButtons()
           if(legacyHost&&enabled(item).length)notify(upgrade)
-        })
+        },maxInstances)
       })
       return true
     }})
@@ -1761,7 +1909,8 @@ export function initMacros(config){
   })
   runtimeEvents.addEventListener('macro.hotkey',({detail})=>{
     const job=runs.editor(detail.id)
-    if(job)job.shortcut=detail.enabled?'Esc 停止当前 · Ctrl + Alt + End 全部急停':'全局快捷键不可用 · 返回工作台按 Esc'
+    if(job&&!detail.enabled)notify('全局急停键不可用，请通过运行面板的停止按钮结束本次运行。')
+    if(job)job.shortcut=detail.enabled?'Esc 停止当前 · 全部急停 '+(detail.stopKeys??['Ctrl+Alt+End']).join('、'):'全局快捷键不可用 · 返回工作台按 Esc'
   })
   runtimeEvents.addEventListener('macro.task',({detail})=>startedTask(detail))
   runtimeEvents.addEventListener('macro.pauseState',({detail})=>pauseState(detail))

@@ -51,3 +51,43 @@ export function bindingIssue(node,spec,role='step'){
 
 export const offerDefinition=(node,spec)=>!currentDefinition(node,spec)&&
   (!!spec.previousFields||!sameDefinition(node,spec))
+
+// 只保存展示所需的声明。导入时按同一白名单重建，不把离线声明加入工具目录。
+function formData(source){
+  const {plugin,server,rawName}=source
+  const definition=savedDefinition(source)
+  const p=source.parameters
+  if(![plugin,server,rawName,definition].every(s=>typeof s==='string'&&s)||
+      !p?.properties||typeof p.properties!=='object'||Array.isArray(p.properties))return null
+  const entries=Object.entries(p.properties)
+  if(entries.length>256)return null
+  const properties=Object.fromEntries(entries.map(([key,rule])=>{
+    const field={}
+    if(['integer','number','boolean','string','array','object','null'].includes(rule?.type))field.type=rule.type
+    for(const k of ['minimum','maximum','minLength','maxLength','minItems','maxItems']){
+      if(Number.isFinite(rule?.[k]))field[k]=rule[k]
+    }
+    return [key,field]
+  }))
+  const required=Object.keys(properties).filter(key=>Array.isArray(p.required)&&p.required.includes(key))
+  const form={plugin,server,rawName,definition,parameters:{properties,required}}
+  const c=source.macro?.actionContract
+  if(typeof c?.publisher==='string'&&typeof c.id==='string'&&Number.isSafeInteger(c.major)&&c.major>0)
+    form.macro={actionContract:{publisher:c.publisher,id:c.id,major:c.major}}
+  const images=Object.keys(properties).filter(key=>source.macro?.editors?.[key]==='image-picker')
+  if(images.length){
+    form.macro??={}
+    form.macro.editors=Object.fromEntries(images.map(key=>[key,'image-picker']))
+  }
+  return JSON.stringify(form).length<=16384?form:null
+}
+export function captureForm(node,spec){
+  if(!spec||!node.definition||node.definition!==savedDefinition(spec)||toolIdentity(node)!==toolIdentity(spec))return
+  const form=formData(spec)
+  if(form)node.actionForm=form
+  else delete node.actionForm
+}
+export function offlineForm(node){
+  const form=node.actionForm&&formData(node.actionForm)
+  return form&&form.definition===node.definition&&toolIdentity(form)===toolIdentity(node)?form:null
+}

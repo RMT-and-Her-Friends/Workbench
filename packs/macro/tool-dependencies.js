@@ -6,6 +6,15 @@ export function branches(n){
   return n.kind==='flow'?n.branches:{}
 }
 
+export function targetAction(n){
+  const controls=n.locators.filter(l=>l.type==='control').length
+  if(n.targetAction==='click')return 'click'
+  if(n.targetAction!==undefined&&n.targetAction!=='invoke')return null
+  if(controls&&controls===n.locators.length&&n.scope!=='desktop')return 'invoke'
+  if(!controls&&n.targetAction===undefined)return 'click'
+  return null
+}
+
 // Keep real bindings distinct from host-selected dependencies. Only real
 // nodes can carry a saved definition or be rewritten during migration.
 export function stepTools(n,visit,role='step'){
@@ -25,14 +34,19 @@ export function stepTools(n,visit,role='step'){
       case 'plugin':visit(locator,'locator');break
       case 'control':
         builtin('uia','find_control')
-        builtin('uia','invoke_control')
-        continue
+        break
       case 'image':builtin('vision',locator.args?.scales===undefined?'find_image':'find_scaled_image');break
       case 'color':builtin('vision','find_color_pattern');break
       case 'text':builtin('ocr','find_text');break
     }
-    builtin('input',n.scope==='desktop'?'screen_mouse':'click_window')
   }
+  if(!n.locators?.length)return
+  const mode=targetAction(n)
+  // 未确认的历史链仍须完整展示原有依赖，避免导出或停用预览漏项。
+  const legacy=!mode&&n.targetAction===undefined
+  if(mode==='invoke'||legacy&&n.locators.some(l=>l.type==='control'))builtin('uia','invoke_control')
+  if(mode==='click'||legacy&&n.locators.some(l=>l.type!=='control'))
+    builtin('input',n.scope==='desktop'?'screen_mouse':'click_window')
 }
 
 // Tool policies follow enabled calls, including probes and nested actions.

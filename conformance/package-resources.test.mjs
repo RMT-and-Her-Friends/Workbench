@@ -117,3 +117,31 @@ test('a dependency recheck identifies changed bindings without rewriting definit
   ])
   assert.deepEqual(items,saved)
 })
+
+test('独立动作离线时按已保存的图片字段随包导出和恢复',async()=>{
+  const {captureForm}=await import('../packs/macro/tool-definition.js')
+  const node={kind:'tool',plugin:addon.plugin,server:addon.server,rawName:addon.rawName,definition:'v1',args:{sample:file,note:file}}
+  captureForm(node,{...addon,parameters:{properties:{sample:{type:'string'},note:{type:'string'}}}})
+  const data={items:[{kind:'macro',steps:[node]}]}
+  const {bundle}=packImages(data,[],[file])
+  const copy=unpackImages(bundle.items,[],[resource],[other])
+  assert.deepEqual(copy[0].steps[0].args,{sample:other,note:file})
+  const next=[{...addon,definition:'v2',macro:{editors:{note:'image-picker'}}}]
+  const changed=packImages(data,next,[file])
+  assert.equal(changed.bundle.items[0].steps[0].args.note,file)
+  assert.deepEqual(unpackImages(changed.bundle.items,next,[resource],[other])[0].steps[0].args,{sample:other,note:file})
+})
+
+test('同图多处引用可独立更新或勾选共享版本，原宏不随预览改变',async()=>{
+  const {imageReplacement}=await import('../packs/macro/package-resources.js')
+  const library={items:['a','b'].map(id=>({kind:'macro',id,steps:[spec('find_image',{template_path:file})]}))}
+  const paths=items=>items.map(m=>m.steps[0].args.template_path)
+  const one=imageReplacement(library,[],file,new Set([1]),other)
+  assert.deepEqual(paths(one.draft.items),[file,other])
+  assert.deepEqual([...one.owners],['b'])
+  const both=imageReplacement(library,[],file,new Set([0,1]),other)
+  assert.deepEqual(paths(both.draft.items),[other,other])
+  const linked=imageReplacement(library,[],file,new Set([1]),other,true)
+  assert.deepEqual(paths(linked.draft.items),[other,other])
+  assert.deepEqual(paths(library.items),[file,file])
+})

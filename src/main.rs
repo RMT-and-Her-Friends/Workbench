@@ -88,7 +88,23 @@ fn check_test_desktop() -> Result<(), Box<dyn std::error::Error>> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(all(windows, feature = "distribution-test"))]
     check_test_desktop()?;
-    let result = launch();
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--probe-shell")
+    {
+        // 不占用用户实例，不打开用户目录，不运行扩展或后台服务。
+        let probe = updates::candidate::read_probe()?;
+        #[cfg(windows)]
+        webview_runtime::discover();
+        return window::check_shell(probe);
+    }
+    let headless = std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == "--headless");
+    let result = launch(headless);
+    if headless {
+        return result;
+    }
     // The updater owns the error UI and the deadline. A modal startup
     // prompt would pin the replacement executable during rollback.
     if std::env::args_os()
@@ -108,7 +124,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     result
 }
 
-fn launch() -> Result<(), Box<dyn std::error::Error>> {
+fn launch(headless: bool) -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args_os()
         .nth(1)
         .is_some_and(|s| s.to_string_lossy().starts_with("--updated="))
@@ -116,6 +132,10 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("Installed version mismatch".into());
     }
+    let minimal_trial = cfg!(minimal_host)
+        && std::env::args_os()
+            .nth(1)
+            .is_some_and(|v| v.to_string_lossy().starts_with("--updated="));
     let account = dirs::data_local_dir()
         .map(|path| path.join(rmt_workbench::config::NAME).join("Workbench"))
         .ok_or("No application data directory")?;
@@ -150,15 +170,31 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
         .map(|h| h.join(".private-instance"))
         .unwrap_or(account);
     // Keep the per-user gate shared with older releases and custom data roots.
-    if let Some(owner) = wake::acquire(account.join("instance"))? {
+    if let Some(owner) = wake::acquire(account.join("instance"), !headless && !minimal_trial)? {
         #[cfg(windows)]
-        webview_runtime::discover();
+        if !headless && !minimal_trial {
+            webview_runtime::discover();
+        }
         let root = private
             .map_or_else(|| data_home::resolve(&account), Ok)
             .map_err(|e| std::io::Error::new(e.kind(), format!("Resolve data directory ({e})")))?;
         let session = rmt_workbench::session::Session::acquire(root).map_err(|e| {
             std::io::Error::other(format!("Acquire data session ({})", startup_fault(e)))
         })?;
+        if minimal_trial || headless {
+            if cfg!(minimal_host) {
+                updates::trial::startup(
+                    &session.root,
+                    |_| Err("最小发行不应启动外壳。".into()),
+                    host::commands::trial,
+                )?;
+            }
+            if minimal_trial {
+                return Ok(());
+            }
+            // 账户锁由启动层持有，命令处理不依赖桌面唤醒机制。
+            return host::commands::serve(session);
+        }
         window::run(session, owner)?;
     }
     Ok(())

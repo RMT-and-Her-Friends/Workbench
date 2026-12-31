@@ -1,5 +1,4 @@
 import {openPluginUpdates} from '../../sdk/workspace.js'
-import {setupAI} from './ai-panel.js'
 import {templates,create} from './templates.js'
 import {topics} from './reference.js'
 import {renderPreview} from './preview.js'
@@ -60,7 +59,6 @@ export async function activate(ctx){
   const code=$('code'),modal=$('modal'),content=$('content'),actions=$('buttons'),panels=document.querySelector('.panels')
   const listen=ctx.workspace.listen
   let projects=[],active,files,current='main.js',revision=0,stored=0,debounce,tipTimer,frame,readyTimer,runState,runSource,busy=false
-  let undoAI,previewError=''
   const indexKey='projects.v1',prefix='draft.'
   const key=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,7)
   function tip(s){
@@ -160,7 +158,6 @@ export async function activate(ctx){
     return queue
   }
   function modified(){
-    undoAI=null;$('revertAI').hidden=true
     previewError=''
     revision++
     status('正在保存…',true)
@@ -172,7 +169,6 @@ export async function activate(ctx){
     const checks=inspect(files),items=[...checks.errors,...checks.warnings]
     const {errors,warnings,bytes}=checks
     $('amount').textContent=items.length
-    $('repairAI').hidden=!errors.length&&!previewError
     $('issues').textContent=items.length?errors.length+' 错误 · '+warnings.length+' 提示':'结构正常'
     $('issues').className=errors.length?'error':warnings.length?'warn':''
     $('size').textContent=Object.keys(files).length+' 文件 · '+human(bytes)
@@ -230,7 +226,6 @@ export async function activate(ctx){
   async function selectProject(project,data){
     const read=data??await ctx.storage.get(prefix+project.id)
     if(!read||typeof read['main.js']!=='string'||typeof read['plugin.json']!=='string')throw Error('项目内容不可用，请尝试重新导入。')
-    undoAI=null;$('revertAI').hidden=true;previewError=''
     active=project;files={...read};revision=stored=0;positions.clear();current=''
     $('logs').replaceChildren();tab(false);resetPreview()
     details();openFile(Object.hasOwn(files,project.file)?project.file:'main.js');diagnose()
@@ -260,7 +255,6 @@ export async function activate(ctx){
     frame=renderPreview($('preview'),files)
     readyTimer=setTimeout(()=>{
       if(runState!=='starting')return
-      if(runSource===revision){previewError='预览启动超时。请检查入口和依赖。';$('repairAI').hidden=false}
       resetPreview();log('error','预览启动超时。请检查入口和依赖。')
     },5200)
   }
@@ -270,9 +264,6 @@ export async function activate(ctx){
     if(typeof text!=='string'||!['log','info','error','warn','ready'].includes(level))return
     if(level==='ready'||level==='error'){
       runState=level;clearTimeout(readyTimer)
-    }
-    if(level==='error'&&revision===runSource){
-      previewError=text.slice(0,1600);$('repairAI').hidden=false
     }
     log(level,text.slice(0,1600))
   })
@@ -480,35 +471,6 @@ export async function activate(ctx){
     files={...data};positions.clear();current=''
     openFile(file);modified();details();diagnose()
   }
-  const ai=setupAI(ctx,{
-    manager,run,
-    snapshot(){
-      const {errors,warnings}=inspect(files)
-      const checks=[...errors,...warnings].map(item=>item.file+' '+item.message)
-      if(previewError)checks.unshift('预览错误 '+previewError)
-      return {id:active.id,name:active.name,revision,files:{...files},file:current,title:active.title,
-        selection:[code.selectionStart,code.selectionEnd],diagnostics:checks.join('\n').slice(0,4000)}
-    },
-    async apply(base,draft,fresh){
-      await flush()
-      if(base.id!==active.id||base.revision!==revision)throw Error('草稿已变化，请基于最新内容重新生成。')
-      if(fresh){
-        const {doc}=parse(draft.files)
-        if(projects.some(p=>p.name===doc.name))throw Error('项目标识 '+doc.name+' 已存在。请调整需求，指定另一个标识。')
-        await addProject(draft.files)
-      }else{
-        replaceFiles(draft.files,draft.changes[0].name)
-        undoAI=base;$('revertAI').hidden=false
-        await flush()
-      }
-    }
-  })
-  click('develop',()=>ai.open('create'))
-  click('repairAI',()=>ai.open('repair'))
-  click('revertAI',async()=>{
-    if(!undoAI||undoAI.id!==active.id)return
-    replaceFiles(undoAI.files,undoAI.file);await flush();tip('已撤销本次 AI 修改')
-  })
   click('new',newProject);click('manage',manage);click('manual',manual);click('manager',manager)
   click('cancel',close);click('add',addModule);click('remove',removeModule)
   click('save',save);click('export',exportPackage)
@@ -551,7 +513,6 @@ export async function activate(ctx){
   ctx.workspace.register({
     async prepareDisable(){
       if(busy)throw Error('请先完成插件包导入或导出。')
-      if(ai.busy())throw Error('请先停止 AI 生成或等待完成。')
       await flush()
     },
     flush,

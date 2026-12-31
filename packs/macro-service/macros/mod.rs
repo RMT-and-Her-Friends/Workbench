@@ -2,20 +2,23 @@
 mod access;
 pub(crate) mod action;
 mod control;
+mod defaults;
 mod hotkeys;
 mod inline;
 mod input_links;
+mod instances;
 pub(crate) mod library;
 mod log;
 mod outcome;
 mod package;
+pub(crate) use package::Packages;
 mod references;
 mod shared_links;
 mod start;
 mod stops;
 pub(crate) use stops::{PendingStart, Stops};
 #[cfg(windows)]
-mod recorder;
+pub(crate) mod recorder;
 pub(crate) mod tasks;
 mod triggers;
 use crate::{
@@ -164,10 +167,12 @@ fn validate(lib: &Value) -> Result<Vec<triggers::Binding>, String> {
         }
         verified.extend(seen);
     }
+    instances::validate(lib)?;
     triggers::bindings(lib)
 }
 
 struct Run {
+    _slot: Option<instances::Slot>,
     permit: access::Permit,
     // The window picker shares the event protocol but has no macro owner.
     owner: Option<String>,
@@ -212,7 +217,10 @@ impl Runs {
     }
 
     fn busy(&self, owner: Option<&str>) -> bool {
-        self.by_id.values().any(|run| run.owner.as_deref() == owner)
+        match owner {
+            Some(id) => self.tasks.instances.available(id) == 0,
+            None => self.by_id.values().any(|run| run.owner.is_none()),
+        }
     }
 
     fn check_start(&self, id: &str, owner: Option<&str>) -> Result<(), String> {
@@ -221,7 +229,7 @@ impl Runs {
         }
         if self.busy(owner) {
             return Err(if owner.is_some() {
-                "此宏正在运行。"
+                instances::FULL
             } else {
                 "正在选择窗口或控件。"
             }
@@ -422,6 +430,8 @@ pub struct Manager {
     opened: bool,
     #[cfg(windows)]
     recording: Option<recorder::Session>,
+    #[cfg(windows)]
+    pub(crate) recorded: Option<Arc<recorder::Delivery>>,
     runs: Runs,
     triggers: triggers::Scheduler,
     native: Option<Native>,
@@ -448,6 +458,8 @@ impl Manager {
             opened: false,
             #[cfg(windows)]
             recording: None,
+            #[cfg(windows)]
+            recorded: None,
             runs: Runs::new(admission),
             triggers: Default::default(),
             native: None,
@@ -494,6 +506,7 @@ impl Manager {
         #[cfg(windows)]
         {
             self.recording = None;
+            self.recorded = None;
         }
         self.packages = package::Packages::default();
         self.native = None;
@@ -535,7 +548,8 @@ impl Manager {
         let pending = match pending {
             Ok(pending) => pending,
             Err(reason) => {
-                self.triggers.discard(&owner);
+                self.triggers
+                    .discard(&owner, id.as_str().unwrap_or_default());
                 let notice = triggers::skipped(
                     &owner,
                     event["triggerId"].as_str().unwrap_or_default(),
@@ -558,7 +572,8 @@ impl Manager {
                 started: Some(event.clone()),
             },
         ) {
-            self.triggers.discard(&owner);
+            self.triggers
+                .discard(&owner, id.as_str().unwrap_or_default());
             crate::journal::record(
                 "macro",
                 "error",
@@ -580,25 +595,20 @@ impl Manager {
         use std::sync::mpsc::RecvTimeoutError;
         loop {
             #[cfg(windows)]
-            if self.recording.is_some() {
-                let request = requests.recv_timeout(Duration::from_millis(15));
-                self.interrupted(&emit);
-                self.record_tick(&emit);
-                match request {
-                    Ok(raw) => return Some(raw),
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => return None,
-                }
-            }
+            self.record_tick(&emit);
             if let Some(snapshot) = self.shared.update() {
                 emit("macro.shared", snapshot);
             }
-            if !self.triggers.active()
-                && !self.triggers.reserved()
-                && self.runs.by_id.is_empty()
-                && !self.runs.tasks.running()
-            {
+            if !self.triggers.listening() && !self.updating_blocked() && !self.triggers.reserved() {
                 self.triggers.arm(false);
+                #[cfg(windows)]
+                if let Some(delivery) = &self.recorded {
+                    match requests.recv_timeout(delivery.remaining()) {
+                        Ok(request) => return Some(request),
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => return None,
+                    }
+                }
                 return requests.recv().ok();
             }
             let request = requests.recv_timeout(Duration::from_millis(15));
@@ -632,12 +642,12 @@ impl Manager {
     fn reap<T>(&mut self, emit: impl Fn(&str, Value) -> T) {
         let before = self.runs.by_id.len();
         let mut changed = false;
-        self.runs.by_id.retain(|_, run| {
+        self.runs.by_id.retain(|id, run| {
             if !run.thread.is_finished() {
                 return true;
             }
             if let Some(owner) = &run.owner {
-                changed |= self.triggers.finished(owner);
+                changed |= self.triggers.finished(owner, id);
             }
             false
         });
@@ -655,6 +665,9 @@ impl Manager {
         root: &Path,
         params: &Value,
     ) -> Result<Value, String> {
+        if params.get("imageTicket").is_some() {
+            return self.save_image_version(write, root, params);
+        }
         let mut save = || {
             let (result, _) = self.book.save(write, root, params)?;
             Ok(result)
@@ -675,13 +688,13 @@ impl Manager {
         &mut self,
         root: &Path,
         registry: &Arc<Registry>,
-        method: &str,
-        params: &Value,
+        request: (&str, &Value, Option<&str>),
         start: Option<PendingStart>,
         emit: impl Fn(&str, Value) -> bool + Send + Sync + 'static,
     ) -> Result<Value, String> {
+        let (method, params, _) = request;
         crate::receipts::apply(root, method, params, |write| {
-            self.dispatch(root, registry, (method, params), start, emit, write)
+            self.dispatch(root, registry, request, start, emit, write)
         })
     }
 
@@ -689,7 +702,7 @@ impl Manager {
         &mut self,
         root: &Path,
         registry: &Arc<Registry>,
-        (method, params): (&str, &Value),
+        (method, params, _scope): (&str, &Value, Option<&str>),
         start: Option<PendingStart>,
         emit: impl Fn(&str, Value) -> bool + Send + Sync + 'static,
         write: &mut crate::native::receipts::Write,
@@ -717,7 +730,12 @@ impl Manager {
         }
         match Operation::parse(method).ok_or("无法识别此操作。")? {
             #[cfg(windows)]
-            Operation::Record => self.record(registry, params, emit),
+            Operation::Record => self.record(
+                registry,
+                params,
+                _scope.ok_or("录制需要原工作区页面。")?,
+                emit,
+            ),
             Operation::Calendar => self.triggers.preview(params),
             Operation::Shared => self.shared.handle(params),
             Operation::Ready | Operation::TriggerGate => {
@@ -854,6 +872,7 @@ impl Manager {
                     // failure trigger a replay of an import or a restore.
                     data["accessWarning"] = json!(error);
                 }
+                self.triggers.load_pause(root, self.runs.running());
                 self.schedule(&entries, triggers::bindings(lib)?);
                 if first {
                     self.triggers.startup_revision = data["revision"].as_str().map(str::to_owned);
@@ -876,7 +895,24 @@ impl Manager {
                     self.interrupted(&emit);
                     return Ok(self.triggers.status());
                 }
-                self.triggers.pause(paused, self.runs.running());
+                if paused {
+                    self.triggers.pause(true, self.runs.running());
+                }
+                library::directory(root.join("macros"))?;
+                self.triggers.load_pause(root, self.runs.running());
+                if let Err(error) = self.triggers.set_user_pause(paused, self.runs.running()) {
+                    emit("macro.triggers", self.triggers.status());
+                    return Err(error);
+                }
+                self.interrupted(&emit);
+                if !paused
+                    && !self
+                        .triggers
+                        .stops
+                        .can_resume(params["emergencyVersion"].as_u64())
+                {
+                    return Ok(self.triggers.status());
+                }
                 crate::journal::record(
                     "macro",
                     "info",
@@ -936,6 +972,7 @@ mod tests {
             self.by_id.insert(
                 id.to_owned(),
                 Run {
+                    _slot: owner.map(|o| self.tasks.instances.acquire(o).unwrap()),
                     permit: Default::default(),
                     owner: owner.map(str::to_owned),
                     control: RunControl::new(id, &cancelled, 0, &emit),

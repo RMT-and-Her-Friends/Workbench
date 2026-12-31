@@ -124,6 +124,15 @@ impl Registry {
     pub fn begin(&self, epoch: &str) {
         self.change(|tasks| tasks.begin(epoch));
     }
+    pub fn can_switch(&self, epoch: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        state.tasks.epoch() == epoch
+            && state
+                .tasks
+                .active
+                .iter()
+                .all(|task| task.external || task.native)
+    }
     pub fn in_epoch(&self, epoch: &str) -> bool {
         self.state.lock().unwrap().tasks.epoch() == epoch
     }

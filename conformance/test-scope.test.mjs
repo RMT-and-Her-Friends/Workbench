@@ -3,9 +3,9 @@ import test from 'node:test'
 import {architectureTarget,changes,pluginPath,select} from '../tools/test-scope.mjs'
 
 test('plugin checks include shared contracts and fixtures without unrelated builds',()=>{
-  const ui=select([pluginPath('chat')+'main.js',pluginPath('task-center')+'style.css'])
+  const ui=select([pluginPath('island')+'main.js',pluginPath('task-center')+'style.css'])
   assert.deepEqual(ui.rust,[])
-  assert(ui.tests.includes('conformance/workbench-state.test.mjs'))
+  assert(select([pluginPath('workbench')+'shell.js']).tests.includes('conformance/workbench-state.test.mjs'))
   assert(ui.tests.includes('conformance/task-service.test.mjs'))
   assert(ui.tests.includes('conformance/package-ui.test.mjs'))
   assert(!ui.tests.includes('conformance/fields.test.mjs'))
@@ -14,7 +14,7 @@ test('plugin checks include shared contracts and fixtures without unrelated buil
   assert(native.rust.includes('packs/input'))
   assert(native.rust.includes('packs/macro-service'))
   assert(!native.rust.includes('.'))
-  assert.deepEqual(select([pluginPath('ai-service')+'main.rs']).rust,['packs/ai-service'])
+  assert.deepEqual(select([pluginPath('macro-service')+'main.rs']).rust,['packs/macro-service'])
 })
 
 test('unknown comparisons and shared changes run the full suite while docs skip it',()=>{

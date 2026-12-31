@@ -3,7 +3,7 @@ import {execFileSync} from 'node:child_process'
 import {createHash} from 'node:crypto'
 import {tmpdir} from 'node:os'
 import {checkRelease} from './check-release-versions.mjs'
-import {nativeServices} from './release-sources.mjs'
+import {nativeServices,uiFolder} from './release-sources.mjs'
 import {uiModules,workspaceAssets} from './workspace-assets.mjs'
 import {copyFileSync, mkdtempSync, rmSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs'
 import path from 'node:path'
@@ -39,19 +39,28 @@ export function destination(dir, name) {
   return file
 }
 
-export function stagePlugins(profile,{verifyPins=false}={}) {
-  const builtins = JSON.parse(readFileSync(path.join(root,'packs','bundled.json'),'utf8'))
+// 入口身份由实际打包的插件声明决定，普通界面不能占用外壳位置。
+export function distributionSelection(inventory){
+  const selected=Object.entries(inventory).filter(([,item])=>item.shell)
+  if(selected.length!==1)throw Error('完整发行必须且只能选择一个工作台外壳。')
+  const [[name,{version,files}]]=selected
+  const plugins={...inventory}
+  delete plugins[name]
+  return {workbench:{name,version,files},plugins}
+}
+
+export function stagePlugins(profile,{verifyPins=false,minimal=false}={}) {
+  const builtins = minimal?[]:JSON.parse(readFileSync(path.join(root,'packs','bundled.json'),'utf8'))
     .filter(({platform}) => platform === 'all' || (windows && platform === 'windows'))
     .sort((a,b) => a.stageOrder - b.stageOrder)
   const staged=stageNative(profile, builtins, {includeHost:true})
   const inventory=Object.create(null)
-  const extensions=[...stageExtensions(staged.output,inventory),...stageServices(staged.output,inventory)]
-  const {'rmt-workbench-ui':workbench,...plugins}=inventory
-  if(!workbench)throw Error('Missing default workbench')
+  const extensions=minimal?[]:[...stageExtensions(staged.output,inventory),...stageServices(staged.output,inventory)]
+  const {workbench,plugins}=minimal?{workbench:null,plugins:{}}:distributionSelection(inventory)
   const os=windows?'windows':process.platform==='darwin'?'macos':process.platform
-  const manifest=destination(staged.output,'rmt-distribution.json')
-  writeFileSync(manifest,JSON.stringify({schema:1,host:staged.host.version,os,workbench,plugins}))
-  // Compile the pins and the updater's file allowlist from the same selection.
+  const manifest=destination(staged.output,minimal?'rmt-minimal.json':'rmt-distribution.json')
+  writeFileSync(manifest,JSON.stringify({schema:1,host:staged.host.version,os,workbench:workbench??null,plugins}))
+  // 本次选包只生成宿主内置摘要。升级文件归属来自目标包。
   // This build input stays outside the package and is never read at runtime.
   // Keep the feature set of the first build, including isolated test packages.
   const binary=readFileSync(path.join(staged.output,staged.host.exe))
@@ -67,7 +76,14 @@ export function stagePlugins(profile,{verifyPins=false}={}) {
   execFileSync(process.env.CARGO||'cargo',['build',...args,'--bins'],options)
   if(verifyPins)execFileSync(process.env.CARGO||'cargo',['test',...args,'--bin','rmt-workbench','--',
     'only_staged_default_zip','unverified_default_zip'],options)
-  return {...staged,extensions,inventory}
+  if(minimal){
+    // 完整组合重新编译同名可执行文件，先保存本次无种子构建。
+    const out=directory(staged.output,'minimal-host')
+    for(const name of [staged.host.exe,'rmt-updater.exe',...staged.host.runtime])
+      copyFileSync(path.join(staged.output,name),destination(out,name))
+    staged.output=out
+  }
+  return {...staged,extensions,inventory,shell:workbench?.name??null}
 }
 
 // Reuse exactly the ZIPs selected and pinned by this build. Other files in
@@ -123,6 +139,7 @@ export function packageUI(cwd,dir,bundled){
     }
     const options={cwd:temp??cwd,windowsHide:true}
     recordPackage(bundled?.inventory,name,version,options.cwd,entries)
+    if(workbench&&bundled?.inventory)bundled.inventory[name].shell=true
     if(windows)execFileSync('tar.exe',['-a','-cf',zip,'--',...entries],options)
     else execFileSync('python3',['-c',
       'import sys,zipfile\nwith zipfile.ZipFile(sys.argv[1],"w",zipfile.ZIP_DEFLATED) as z:\n for f in sys.argv[2:]: z.write(f,f)',
@@ -160,7 +177,7 @@ export function stageExtensions(output,inventory) {
   const entries=[]
   for(const [name,files] of Object.entries(defaults)){
     if(!windows&&files.includes('window.html'))continue
-    const cwd=path.join(root,'packs',name==='rmt-workbench-ui'?'workbench':name.slice(4))
+    const cwd=path.join(root,'packs',uiFolder(name,files))
     entries.push('plugins/'+packageUI(cwd,dir,{name,files,inventory}))
   }
   console.log('Staged '+entries.length+' UI plugins in '+path.relative(root,dir))
@@ -231,7 +248,7 @@ if (process.argv[1] && path.relative(process.argv[1],fileURLToPath(import.meta.u
     const folder=process.argv[3]
     if(!folder||!/^(?:examples\/)?[-A-Za-z0-9_]+$/.test(folder))throw new Error('Expected a folder name under packs/')
     const defaults=JSON.parse(readFileSync(path.join(root,'packs/frontend.json'),'utf8'))
-    const name=folder==='workbench'?'rmt-workbench-ui':'rmt-'+folder
+    const {name}=JSON.parse(readFileSync(path.join(root,'packs',folder,'plugin.json'),'utf8'))
     if(Object.hasOwn(defaults,name))checkRelease({only:name})
     const dir=directory(directory(root,'dist'),'plugins')
     console.log(path.join(dir,packageUI(path.join(root,'packs',folder),dir)))

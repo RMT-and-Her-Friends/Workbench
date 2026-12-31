@@ -10,7 +10,7 @@
 
 旧清单未声明 `contract.publisher` 时，同一旧服务名或任务来源只能有一个启用的提供方。在插件中心停用旧提供方，再安装、核对权限并启用新提供方。采用下节的发布者与显式选择后，同一契约可由多个安装同时提供。服务进程使用当前系统用户权限运行，宿主的权限检查只约束平台提供的接口。请只启用可信的程序。
 
-若要沿用原界面，按[宏服务清单](../packs/macro-service/plugin.json)或 [AI 服务清单](../packs/ai-service/plugin.json)实现相同的接口主版本、方法、事件与权限约定。原界面按 `macro` 或 `ai` 发现服务。要继续管理原数据，还需兼容相应的存储格式，替换前请做好备份。服务可以另取包名和程序名，无需登记到工作台源码。`packs/services.json` 仅列出随工作台分发的服务。
+若要沿用原界面，按[宏服务清单](../packs/macro-service/plugin.json)实现相同的接口主版本、方法、事件与权限约定。原界面按 `macro` 发现服务。要继续管理原数据，还需兼容相应的存储格式，替换前请做好备份。服务可以另取包名和程序名，无需登记到工作台源码。`packs/services.json` 仅列出随工作台分发的服务。
 
 ## 同一契约的多个实现
 
@@ -307,53 +307,7 @@ button.onclick = async () => {
 }
 ```
 
-计时器示例仍使用旧式声明，服务名和 `taskSource` 在旧提供方中各自唯一。替换它时先停用原提供方，再启用替代插件。需要并存的实现请用[显式绑定](#同一契约的多个实现)。替代插件须实现调用方所依赖的方法、事件和数据格式。查看[宏服务](../packs/macro-service/plugin.json)与 [AI 服务](../packs/ai-service/plugin.json)的真实清单。
-
-## 让任意插件调用模型
-
-新调用方使用[独立模型服务](模型服务协议.md)，按本次绑定的安装、连接、接收方、模型和配置版本发送。可参考[独立适配插件](../packs/macro-adapter/model.rs)。
-
-### 旧消费者的单次文本生成
-
-AI 服务 1.5.0 起提供通用的单次文本生成。插件决定发哪些数据、让模型生成什么以及如何校验和使用结果。例如，表格插件可以生成公式，插件开发助手可以生成源码。增加新用途无需在 AI 服务或工作台登记场景。要生成文件，由调用方把返回的文本或结构化数据转换为相应格式。
-
-在调用方的 `frontend` 中声明可选依赖。保持其他功能在未安装 AI 服务时可用。
-
-```json
-{
-  "uses": { "ai": 1 },
-  "servicePermissions": { "ai": ["model.assistance"] }
-}
-```
-
-下面的示例在用户发起操作时读取模型设置，通过调用方自己的界面展示目标和待发送内容，再将结果作为草稿交给调用方。每次调用都生成新的请求 ID。
-
-```js
-async function generate(ctx, prompt, confirmSend, stopButton) {
-  const ai = await ctx.services.discover('ai', 1)
-  if (!ai || !['assistance', 'complete', 'cancelComplete'].every(k => ai.supports(k))) {
-    throw Error('请检查单次生成服务及调用权限。')
-  }
-  const {base, model} = await ai.call('assistance', {})
-  if (!model) throw Error('请先配置模型。')
-  if (!await confirmSend({base, model, prompt})) return
-  const id = crypto.randomUUID()
-  const stop = () => ai.call('cancelComplete', {id}).catch(() => ctx.notify('未确认停止'))
-  stopButton.addEventListener('click', stop, {once:true})
-  try {
-    const {text} = await ai.call('complete', {id, base, model, prompt}, {timeout:615000})
-    return text
-  } finally {
-    stopButton.removeEventListener('click', stop)
-  }
-}
-```
-
-- 服务接口主版本仍是 1。旧版服务也能被发现，请处理 `assistance` 调用失败并提示升级。该操作只返回已配置的地址和模型名。发送前服务再次核对两者，设置变化时需要重新确认。
-- `complete` 接收一条非空文本，UTF-8 上限 400 KiB，同时最多 4 个单次生成请求。请求不附带对话历史、技能或工具，不写入聊天记录。服务将正文发给所选模型。不要发送密钥或用户未选择的敏感内容。
-- `cancelComplete` 只取消指定 ID。当前原生服务也接受调用级取消。仅丢弃 Promise 无法发出取消消息。结构化结果由调用方解析、校验和展示，执行或写入前由用户决定。
-
-[独立实现示例](../packs/examples/independent-model/)只实现上述三个操作，用固定结果演示生成、取消和草稿审阅。它不连接模型，不实现对话或宏辅助接口。完整替代服务还需自行实现所用界面的其余契约。
+计时器示例仍使用旧式声明，服务名和 `taskSource` 在旧提供方中各自唯一。替换它时先停用原提供方，再启用替代插件。需要并存的实现请用[显式绑定](#同一契约的多个实现)。替代插件须实现调用方所依赖的方法、事件和数据格式。查看[宏服务](../packs/macro-service/plugin.json)的真实清单。
 
 ## 超时、取消与写入结果
 
@@ -367,7 +321,7 @@ async function generate(ctx, prompt, confirmSend, stopButton) {
 
 [原生 SDK](../sdk/native/receipts.rs)提供 `Write::begin`、`run`、`publish` 和 `status`。同一存储入口串行核对操作 ID、业务对象、请求摘要和基准修订。先记录提交意图和暂存数据，再发布正文。重复提交同一编号被拒绝。`write-receipts.json` 保留最近 256 条、最长 30 天的详细证据。清理后用分桶的已消费编号防止复用。回执文件和正文必须一起备份。中断和清理边界见[验收说明](平台架构第二轮验收.md)。
 
-[会话](../packs/chat/conversation-writes.js)与[宏编辑器](../packs/macro/editor-state.js)均通过 `writeStatus({operationId})` 核对原操作。`committed` 返回修订及必要结果，`current:false` 时不能用旧结果覆盖当前版本。`failed` 携带 `code` 和 `error`。`unknown` 且已过期或证据损坏时保留编辑并人工核对。旧服务无持久证据时，对话仅在允许的范围内比对完整快照。共享变量等未随正文提交的状态需另行恢复。
+[宏编辑器](../packs/macro/editor-state.js)通过 `writeStatus({operationId})` 核对原操作。`committed` 返回修订及必要结果，`current:false` 时不能用旧结果覆盖当前版本。`failed` 携带 `code` 和 `error`。`unknown` 且已过期或证据损坏时保留编辑并人工核对。旧服务无持久证据时，对话仅在允许的范围内比对完整快照。共享变量等未随正文提交的状态需另行恢复。
 
 启动类写操作应另有运行 ID。[宏编辑器](../packs/macro/task-provider.js)对 `macro.run` 的不确定结果，先在同一服务队列中查询 `macro.running`，再按需向宿主查询任务终态。保留停止入口，等待尚在传递中的终态。查不到历史时提示无法确认，避免再次启动。
 
@@ -748,7 +702,9 @@ return acceptReply(operation.id, result)
 
 范围和故障边界见[操作证据与委托验收](操作证据与委托验收.md)。
 
-设置 `contract.shortcuts: true` 后，使用 `await ctx.shortcuts.register(key)` 注册快捷键，`held(key)` 查询已注册的键，`drain()` 读取按键与时间戳，`unregister(key)` 释放。`Ctrl+Alt+End` 是急停键。先通过 `ctx.on('emergency', fn)` 注册急停处理，再调用 `await ctx.shortcuts.arm()`。用完调用 `await ctx.shortcuts.release()`。
+设置 `contract.shortcuts: true` 后，使用 `await ctx.shortcuts.register(key)` 注册快捷键，`held(key)` 查询已注册的键，`drain()` 读取按键与时间戳，`unregister(key)` 释放。先通过 `ctx.on('emergency', fn)` 注册优先停止处理，再逐键调用 `await ctx.shortcuts.arm(key)`。用完调用 `await ctx.shortcuts.release(key)`。宏服务默认使用 Ctrl+Alt+End，也可配置备用键。宿主按键通知每个订阅连接。
+
+宿主在 hello 中用 emergencyReceipts 为 true 表明支持回执。支持的服务在 ready 中同样声明。双方协商后，宿主在 emergency 通知中附带本连接的字符串 emergencyReceipt。处理函数完成后原样返回该字段和布尔值 accepted，处理失败返回 false。旧连接仍只收 emergency 通知。每个连接仅跟踪最近一轮，连续排队的请求会合并。诊断 health.priorityStop 可取 pending、received、failed、legacy 或 unconfirmed。三秒未确认或连接中断时报告状态，迟到的本轮回执可更新状态。services.priorityStop 事件只反映通知处理情况，任务结束、输入释放和暂停落盘需分别核对。
 
 如果只需部分工具，申请 `services.toolFilters.v1` 宿主能力和相应的服务资源权限，在 `contract` 内缩小范围。
 

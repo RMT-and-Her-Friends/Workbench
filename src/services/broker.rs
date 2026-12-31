@@ -18,7 +18,7 @@ impl Drop for Flight {
 pub(super) struct Broker<'a> {
     provider: &'a Provider,
     tool_sets: HashMap<String, ToolGrant>,
-    input: Option<DesktopKeys>,
+    input: Option<shortcuts::Subscription>,
     batches: HashMap<u64, Arc<Vec<Entry>>>,
     monitors: HashMap<u64, crate::mcp::Monitor>,
     running: Arc<Mutex<HashMap<u64, Flight>>>,
@@ -28,58 +28,12 @@ impl Drop for Broker<'_> {
         self.running.lock().unwrap().clear()
     }
 }
-#[derive(Default)]
-struct DesktopKeys {
-    listener: Option<shortcuts::Emergency>,
-    ordinary: shortcuts::Hotkeys,
-    registered: std::collections::HashSet<String>,
-}
-impl DesktopKeys {
-    fn handle(&mut self, controls: &Arc<control::Controls>, v: &Value) -> Result<Value, String> {
-        let key = v["key"].as_str().unwrap_or_default();
-        match v["action"].as_str() {
-            Some("arm") if self.listener.is_none() => {
-                let controls = controls.clone();
-                self.listener = Some(
-                    shortcuts::Emergency::listen(move || controls.emergency())
-                        .ok_or("急停快捷键不可用")?,
-                );
-            }
-            Some("release") => self.listener = None,
-            Some("register") if key != shortcuts::STOP => {
-                self.ordinary.register(key)?;
-                self.registered.insert(key.to_owned());
-            }
-            Some("unregister") => {
-                self.ordinary.unregister(key);
-                self.registered.remove(key);
-            }
-            Some("held") if self.registered.contains(key) => {
-                return Ok(json!(shortcuts::Hotkeys::held(key)));
-            }
-            Some("drain") => {
-                return Ok(Value::Array(
-                    self.ordinary
-                        .drain()
-                        .into_iter()
-                        .map(|e| {
-                            let _ = e.at;
-                            json!([e.key, e.tick])
-                        })
-                        .collect(),
-                ));
-            }
-            _ => return Err("未授权的快捷键请求".into()),
-        }
-        Ok(Value::Null)
-    }
-}
 impl<'a> Broker<'a> {
-    pub fn new(provider: &'a Provider) -> Self {
+    pub fn new(provider: &'a Provider, keyboard: &shortcuts::Shared) -> Self {
         Self {
             provider,
             tool_sets: ToolGrant::parse(&provider.contract["toolSets"]).unwrap_or_default(),
-            input: (provider.contract["shortcuts"] == true).then(DesktopKeys::default),
+            input: (provider.contract["shortcuts"] == true).then(|| keyboard.subscribe()),
             batches: HashMap::new(),
             monitors: HashMap::new(),
             running: Default::default(),
@@ -325,7 +279,7 @@ mod tests {
         let tx = control::Mailbox::new(tx, mpsc::sync_channel(1).0);
         let controls = Arc::new(control::Controls::new(tx.clone()));
         let p = provider();
-        let mut broker = Broker::new(&p);
+        let mut broker = Broker::new(&p, &Default::default());
         let ran = Arc::new(AtomicBool::new(false));
         let called = ran.clone();
         broker.batches.insert(
@@ -365,7 +319,7 @@ mod tests {
         let tx = control::Mailbox::new(tx, mpsc::sync_channel(1).0);
         let controls = Arc::new(control::Controls::new(tx.clone()));
         let p = provider();
-        let mut broker = Broker::new(&p);
+        let mut broker = Broker::new(&p, &Default::default());
         let entry = Entry {
             spec: json!({"readOnly":false}),
             invoke: Arc::new(|_, _| {
@@ -393,7 +347,7 @@ mod tests {
     #[test]
     fn broker_grants_are_scoped_to_the_current_provider() {
         let provider = provider();
-        let limited = Broker::new(&provider);
+        let limited = Broker::new(&provider, &Default::default());
         assert_eq!(limited.tool_sets["selected"].set, ToolSet::Automation);
         assert!(limited.input.is_none());
         for op in ["log", "snapshot", "skill", "remember"] {
@@ -403,7 +357,7 @@ mod tests {
         provider.permissions.insert("tools.catalog".into());
         provider.permissions.insert("journal.write".into());
         provider.contract["shortcuts"] = json!(true);
-        let richer = Broker::new(&provider);
+        let richer = Broker::new(&provider, &Default::default());
         assert!(richer.input.is_some());
         assert!(richer.authorize("log").is_ok());
         assert!(richer.authorize("snapshot").is_ok());

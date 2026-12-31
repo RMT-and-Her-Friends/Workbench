@@ -4,6 +4,7 @@ mod admission;
 mod prepared;
 pub(crate) use prepared::Reviews as PreparedReviews;
 mod broker;
+mod commands;
 mod control;
 pub(crate) mod delegation;
 pub(crate) use admission::{Admission, Gateway};
@@ -134,6 +135,9 @@ impl Provider {
     ) -> Result<Value, String> {
         let mut hello = json!({"api":rmt_workbench::platform::RUNTIME_API,"service":self.id,"version":self.version,"ping":true,
             "providerStamp":self.activation.stamp,"permissions":self.permissions});
+        if self.contract["shortcuts"] == true {
+            hello["emergencyReceipts"] = json!(true);
+        }
         if self.contract["contractId"].is_string() {
             hello["registration"] = json!(1);
         }
@@ -295,6 +299,7 @@ impl Cancellation {
 }
 
 pub struct Hub {
+    keyboard: shortcuts::Shared,
     clients: worker::clients::Router,
     processes: process::Pool,
     root: PathBuf,
@@ -343,6 +348,7 @@ impl Hub {
             recoveries: HashMap::new(),
             recovery_reviews: RecoveryReviews::default(),
             prepared_reviews: PreparedReviews::default(),
+            keyboard: Default::default(),
             check: None,
             inspections: Vec::new(),
             maintenance: Instant::now(),
@@ -439,6 +445,7 @@ impl Hub {
             if !catalog.runtime_enabled(w.provider()) {
                 w.stop();
             }
+            w.report_priority();
             if !w.finished() {
                 if self
                     .recoveries
@@ -935,6 +942,43 @@ impl Retirement {
         let _ = self.result.send(result.is_ok());
         result
     }
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn sandbox_press(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    assert!(
+        std::env::var("USERNAME")
+            .unwrap()
+            .eq_ignore_ascii_case("WDAGUtilityAccount")
+    );
+    assert!(matches!(vk, VK_F18 | VK_F19));
+
+    let input = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    let count = unsafe {
+        SendInput(
+            &[input(KEYBD_EVENT_FLAGS(0)), input(KEYEVENTF_KEYUP)],
+            std::mem::size_of::<INPUT>() as i32,
+        )
+    };
+    if count == 1 {
+        unsafe {
+            SendInput(
+                &[input(KEYEVENTF_KEYUP)],
+                std::mem::size_of::<INPUT>() as i32,
+            )
+        };
+    }
+    assert_eq!(count, 2);
 }
 
 #[cfg(test)]

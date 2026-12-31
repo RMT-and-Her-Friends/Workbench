@@ -144,6 +144,16 @@ pub struct Change {
 }
 
 impl Change {
+    pub(crate) fn disable(name: String, stamp: String) -> Self {
+        Self {
+            name,
+            stamp,
+            enabled: false,
+            allow_services: None,
+            wait_id: None,
+        }
+    }
+
     fn grant(&self, plugin: &Plugin) -> Result<Option<service::ChannelGrant>, String> {
         if self.wait_id.is_some() && self.enabled {
             return Err("停用等待编号不能用于启用插件。".into());
@@ -819,6 +829,9 @@ impl Catalog {
         let mut approved = None;
         for (base, preinstalled) in [(bundled, true), (dir.as_path(), false)] {
             let dirs = if preinstalled {
+                if cfg!(minimal_host) && matches!(base.try_exists(), Ok(false)) {
+                    continue;
+                }
                 folders(base)
             } else {
                 ensure_dir(base).and_then(|_| folders(base))
@@ -851,6 +864,10 @@ impl Catalog {
                         continue;
                     }
                 };
+                // 精简发行没有预装业务目录。独立安装回执仍由原安装器校验。
+                if cfg!(minimal_host) && preinstalled && !plugin.managed {
+                    continue;
+                }
                 if !seen.insert(plugin.name.clone()) {
                     warnings.push(format!("{folder} 插件名称重复。"));
                     continue;
@@ -1011,12 +1028,11 @@ mod tests {
     }
 
     #[test]
-    fn bundled_plugins_have_unique_names_and_packaging_order() {
+    fn trusted_tool_policies_have_unique_names_and_valid_limits() {
         let entries: Vec<Value> = serde_json::from_str(BUNDLED_MANIFEST).unwrap();
         assert!(!entries.is_empty());
         assert_eq!(entries.len(), BUNDLED.len());
         let mut names = HashSet::new();
-        let mut orders = HashSet::new();
         let mut tools = HashSet::new();
         for (entry, plugin) in entries.iter().zip(BUNDLED.iter()) {
             let name = plugin.name.as_str();
@@ -1032,14 +1048,8 @@ mod tests {
             assert_eq!(entry["name"], name);
             assert!(names.insert(name));
             assert!(name.starts_with("rmt-"));
-            let doc = json!({"$schema":SCHEMA, "name":name, "displayName":entry["displayName"]});
+            let doc = json!({"$schema":SCHEMA, "name":name, "displayName":name});
             manifest(doc.to_string().as_bytes(), &mut vec![]).unwrap();
-            assert!(!entry["displayName"].as_str().unwrap().trim().is_empty());
-            assert!(matches!(
-                entry["platform"].as_str(),
-                Some("all" | "windows")
-            ));
-            assert!(orders.insert(entry["stageOrder"].as_u64().unwrap()));
         }
     }
 

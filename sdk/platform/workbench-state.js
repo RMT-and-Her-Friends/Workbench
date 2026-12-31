@@ -82,6 +82,8 @@ export function workspaceStores(snapshot,require,write){
       const next=tail.then(async()=>{
         require(kind)
         const change={op,kind,key,expected:revision}
+        if(kind==='storage'&&snapshot?.entryScope)
+          change.entry={scope:snapshot.entryScope,before:data.has(key)?[data.get(key)]:[]}
         if(op==='set')change.value=value
         const receipt=await write(change)
         if(!receipt?.revision)throw Error('缺少工作区保存回执，请重新打开工作区核实。')

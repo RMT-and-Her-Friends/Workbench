@@ -98,10 +98,21 @@ fn tray_hide_requires_a_queued_recording_stop() {
     assert!(!request_hide(&tx));
 }
 
+pub(crate) fn check_shell(
+    candidate: crate::updates::trial::Probe,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut events = EventLoopBuilder::<host::Event>::with_user_event().build();
+    probe::check(&mut events, candidate)
+}
+
 pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Error>> {
     let root = session.root.clone();
     let mut events = EventLoopBuilder::<host::Event>::with_user_event().build();
-    crate::updates::trial::startup(&root, |state| probe::check(&mut events, state))?;
+    crate::updates::trial::startup(
+        &root,
+        |state| probe::check(&mut events, state),
+        host::commands::trial,
+    )?;
     let builtin = std::env::args_os().skip(1).any(|v| v == "--builtin-ui");
     let ui = Arc::new(Mutex::new(Interface::open(&root, builtin)));
     let assets = ui.clone();
@@ -253,7 +264,12 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
                     let _ = proxy.send_event(host::Event::Reply(reply));
                 }
             }
-            Event::UserEvent(host::Event::CheckInterface) if closing.is_none() => {
+            Event::UserEvent(host::Event::ReloadInterface) => {
+                if closing.is_some() || review.is_some() || view.reload().is_err() {
+                    ui.lock().unwrap().fallback(&root);
+                }
+            }
+            Event::UserEvent(host::Event::CheckInterface) => {
                 let mut active = ui.lock().unwrap();
                 if !active.confirmed {
                     active.fallback(&root);

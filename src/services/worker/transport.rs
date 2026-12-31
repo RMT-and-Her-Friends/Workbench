@@ -11,6 +11,7 @@ pub(super) struct Supervisor {
 }
 
 struct Process {
+    keyboard: shortcuts::Shared,
     channels: BTreeMap<String, Arc<Connection>>,
     stopping: AtomicBool,
     writer: SyncSender<()>,
@@ -78,6 +79,7 @@ impl Supervisor {
             return Err("没有与本次启动匹配的服务连接。".into());
         }
         let process = Arc::new(Process {
+            keyboard: context.keyboard.clone(),
             channels,
             stopping: AtomicBool::new(false),
             writer,
@@ -245,7 +247,7 @@ impl Process {
             .map(|(name, c)| {
                 let contract = &c.provider.contract;
                 let broker = (!crate::plugins::service::delegation::enabled(contract))
-                    .then(|| broker::Broker::new(&c.provider));
+                    .then(|| broker::Broker::new(&c.provider, &self.keyboard));
                 let review = contract["operations"]
                     .as_object()
                     .is_some_and(|ops| ops.values().any(|rule| rule["approval"].is_object()));

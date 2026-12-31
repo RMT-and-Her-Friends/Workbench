@@ -248,3 +248,46 @@ test('observed compatible definitions survive presentation updates without accep
   assert.equal(plan.issues.length,0)
   assert.equal(plan.changes.length,1)
 })
+
+import * as definitions from '../packs/macro/tool-definition.js'
+import {portableSteps} from '../packs/macro/action-compose.js'
+test('提供方移除后动作包保留声明字段与原定义身份',()=>{
+  const spec={plugin:'one',server:'s',rawName:'type',macroDefinition:'d',
+    macro:{actionContract:{publisher:'org',id:'type',major:1}},
+    parameters:{required:['text'],properties:{text:{type:'string'},delay:{type:'integer',minimum:0}}}}
+  const node={id:'n',kind:'tool',plugin:'one',server:'s',rawName:'type',definition:'d',args:{text:'a'}}
+  definitions.captureForm(node,spec)
+  assert.ok(node.actionForm)
+  const [copy]=portableSteps([node],()=>{},id=>id)
+  assert.equal(copy.actionForm.parameters.properties.delay.minimum,0)
+  assert.deepEqual(copy.actionForm.parameters.required,['text'])
+  assert.equal(copy.actionForm.macro.actionContract.publisher,'org')
+  assert.equal(definitions.offlineForm({...copy,plugin:'two'}),null)
+  assert.equal(definitions.offlineForm({...copy,definition:'old'}),null)
+  const old={...copy,definition:'old'}
+  delete old.actionForm
+  definitions.captureForm(old,spec)
+  assert.equal(old.actionForm,undefined)
+  assert.equal(definitions.sameDefinition(copy,{...spec,macroDefinition:'new',definition:'new'}),false)
+})
+
+test('勾选迁移与按差异撤销保留后来无关的修改',async()=>{
+  const {undoMigration}=await import('../packs/macro/definition-migration.js')
+  const items=['one','two','three'].map(id=>({id,kind:'macro',steps:[{
+    id:'step',kind:'tool',plugin:wait.plugin,server:wait.server,rawName:wait.rawName,definition:wait.definition,args:{ms:3}
+  }]}))
+  const plan=definitionMigration(items,[prior])
+  const saved=plan.apply(new Set([0,2]))
+  assert.deepEqual(items.map(m=>m.steps[0].definition),[wait.macroDefinition,wait.definition,wait.macroDefinition])
+  items[0].steps[0].args.ms=7
+  items[2].name='后来改名'
+  items.reverse()
+  const undo=undoMigration(items,saved)
+  assert.equal(undo.changes.length,1)
+  assert.equal(undo.conflicts.length,1)
+  undo.apply()
+  assert.equal(items[0].steps[0].definition,wait.definition)
+  assert.equal(items[0].name,'后来改名')
+  assert.equal(items[2].steps[0].args.ms,7)
+  assert.equal(items[2].steps[0].definition,wait.macroDefinition)
+})

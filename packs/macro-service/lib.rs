@@ -35,12 +35,17 @@ fn decode_legacy(params: &Value) -> Result<Value, String> {
 
 crate::native::service_methods! {
     pub(crate) enum Extra("macro") {
+        #[cfg(windows)] RecordingDrafts => "recordingDrafts",
+        #[cfg(windows)] PrepareRecordingDraft => "prepareRecordingDraft",
+        #[cfg(windows)] CommitRecordingDraft => "commitRecordingDraft",
         DecodeLegacy => "decodeLegacy",
         ExportAction => "exportAction",
         ExportPackage => "exportPackage",
         Instances => "instances",
         Catalog => "catalog",
         PrepareImages => "prepareImages",
+        PrepareImageVersion => "prepareImageVersion",
+        ImageInventory => "imageInventory",
         WriteStatus => "writeStatus",
     }
 }
@@ -67,7 +72,7 @@ pub fn serve() -> Result<(), String> {
         1,
         include_str!("plugin.json"),
         &methods,
-        &["resume", "quiesce"],
+        &["resume", "quiesce", "emergencyReceipt"],
     )?;
     let client = context.task_client();
     let storage = context.storage.ok_or("未提供服务存储")?;
@@ -83,10 +88,34 @@ pub fn serve() -> Result<(), String> {
     let stops = macros::Stops::default();
     stops.begin_page("runtime");
     let inbox = inbox::Inbox::new(stops.clone());
+    // 先立即通知全部运行，再由独立线程保存暂停。即使调度器正等待宿主答复，
+    // 也不占用普通请求队列或阻塞标准输入。宿主仅跟踪本连接最新一轮急停。
     let emergency = stops.clone();
+    let writer = stops.clone();
+    let directory = root.clone();
+    let (notify, wake) = std::sync::mpsc::sync_channel(1);
+    let latest = Arc::new(std::sync::Mutex::new(None::<(u64, Option<String>)>));
+    let notices = latest.clone();
+    let pause_writer = thread::Builder::new()
+        .name("macro-emergency".into())
+        .spawn(move || {
+            while wake.recv().is_ok() {
+                let notice = notices.lock().unwrap().take();
+                if let Some((version, id)) = notice {
+                    let accepted = writer.persist_emergency(&directory, version);
+                    if let Some(id) = id {
+                        native::emit(json!({"emergencyReceipt":id,"accepted":accepted}));
+                    }
+                }
+            }
+        })
+        .map_err(|_| "无法启动宏急停记录线程。")?;
     native::listen_cancellable(move |v, cancelled| {
         if v["emergency"] == true {
-            emergency.emergency();
+            let version = emergency.emergency();
+            let id = v["emergencyReceipt"].as_str().map(str::to_owned);
+            *latest.lock().unwrap() = Some((version, id));
+            let _ = notify.try_send(());
             return;
         }
         if v.get("control").is_some() {
@@ -102,6 +131,8 @@ pub fn serve() -> Result<(), String> {
     let mut macros = macros::Manager::new(stops.clone(), stamp, storage.id, client.into());
     macros.reload("runtime");
     let mut importer: Option<JoinHandle<()>> = None;
+    #[cfg(windows)]
+    let recordings = macros::recorder::archive::Archive::default();
     let mut advisors = assistance::Advisors::new(&root, registry.clone());
     while let Some(message) = macros.receive(&rx, &registry, |name, data| {
         send(&proxy, json!({"epoch":"runtime","event":name,"data":data}));
@@ -141,9 +172,51 @@ pub fn serve() -> Result<(), String> {
                     tasks::instances(&request);
                     continue;
                 }
+                #[cfg(windows)]
+                Extra::RecordingDrafts
+                | Extra::PrepareRecordingDraft
+                | Extra::CommitRecordingDraft => {
+                    if importer.as_ref().is_some_and(|job| !job.is_finished()) {
+                        Err("正在处理本机资料，请稍后重试。".into())
+                    } else {
+                        let target = proxy.clone();
+                        let root = root.clone();
+                        let store = recordings.clone();
+                        let method = request.method.clone();
+                        let data = request.params.take();
+                        let origin = request.epoch.clone();
+                        let id = request.id;
+                        let source = macros
+                            .recorded
+                            .as_ref()
+                            .map(Arc::downgrade)
+                            .unwrap_or_default();
+                        match thread::Builder::new()
+                            .name("macro-recordings".into())
+                            .spawn(move || {
+                                let result = store.request(
+                                    &root,
+                                    &method,
+                                    &data,
+                                    message.scope.as_deref(),
+                                    source,
+                                    &message.cancelled,
+                                );
+                                reply(&target, &origin, id, result);
+                            }) {
+                            Ok(job) => {
+                                importer = Some(job);
+                                continue;
+                            }
+                            Err(_) => Err("无法启动录制草稿处理。".into()),
+                        }
+                    }
+                }
                 Extra::DecodeLegacy
                 | Extra::ExportPackage
                 | Extra::ExportAction
+                | Extra::ImageInventory
+                | Extra::PrepareImageVersion
                 | Extra::PrepareImages => {
                     if importer.as_ref().is_some_and(|job| !job.is_finished()) {
                         Err("正在处理宏包、动作包或旧配置，请稍后重试。".into())
@@ -162,6 +235,12 @@ pub fn serve() -> Result<(), String> {
                                     "macro.decodeLegacy" => decode_legacy(&data),
                                     "macro.exportAction" => {
                                         crate::macros::export_action(&exchange, &data)
+                                    }
+                                    "macro.imageInventory" => {
+                                        macros::Packages::image_inventory(&root, &exchange, &data)
+                                    }
+                                    "macro.prepareImageVersion" => {
+                                        packages.prepare_version(&root, &exchange, &data)
                                     }
                                     _ => packages.process(
                                         &root,
@@ -199,7 +278,7 @@ pub fn serve() -> Result<(), String> {
                         send(&Proxy, json!({"epoch":"runtime","event":name,"data":data}))
                     };
                     macros
-                        .handle(&root, &registry, "macro.open", &json!({}), None, emit)
+                        .handle(&root, &registry, ("macro.open", &json!({}),None), None, emit)
                         .and_then(|book| {
                             tasks::library(&book["library"]);
                             let revision = book["revision"].as_str().ok_or(macros::CONFLICT)?;
@@ -210,8 +289,8 @@ pub fn serve() -> Result<(), String> {
                             macros.handle(
                                 &root,
                                 &registry,
-                                "macro.ready",
-                                &json!({"revision":revision,"blocked":false,"gateVersion":gate}),
+                                ("macro.ready",
+                                &json!({"revision":revision,"blocked":false,"gateVersion":gate}),None),
                                 None,
                                 emit,
                             )
@@ -238,8 +317,7 @@ pub fn serve() -> Result<(), String> {
                     let response = macros.handle(
                         &root,
                         &registry,
-                        method,
-                        params,
+                        (method, params, message.scope.as_deref()),
                         start,
                         move |name, data| {
                             send(&target, json!({"epoch":origin,"event":name,"data":data}))
@@ -286,5 +364,6 @@ pub fn serve() -> Result<(), String> {
         }
         reply(&proxy, &request.epoch, request.id, result);
     }
+    pause_writer.join().map_err(|_| "宏急停记录线程已中断。")?;
     Ok(())
 }

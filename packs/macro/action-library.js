@@ -5,7 +5,8 @@ import {dialog,button,branches,isLoop,stepTitle,describe,contributions} from './
 import {packageTools} from './package-ui.js'
 import {planLegacy} from './legacy-import.js'
 import {editAction,definitionIssue} from './action.js'
-import {parseLiteral} from './fields.js'
+import {parseLiteral,validateArgs} from './fields.js'
+import {followOption,reviewImport} from './action-defaults.js'
 import {exportAction,importAction,extractAction} from './action-compose.js'
 import {findCalls,planEdit,walkSteps} from './action-links.js'
 
@@ -171,8 +172,8 @@ function confirmImpact(plan){
   })
 }
 
-export function actionLibrary({items,uuid,pickers,select,reveal,commit,path,triggerName,snapshot,appendPackage}){
-  const packages=packageTools({items,uuid,preview,sharedNames,snapshot,appendPackage})
+export function actionLibrary({items,settings,uuid,pickers,select,reveal,commit,path,triggerName,snapshot,appendPackage}){
+  const packages=packageTools({items,settings,uuid,preview,sharedNames,snapshot,appendPackage})
   if(features.exportPackage)role('macro-export-all').onclick=()=>packages.exportPackage(null)
   function references(item){
     const calls=findCalls(items(),item)
@@ -214,8 +215,14 @@ export function actionLibrary({items,uuid,pickers,select,reveal,commit,path,trig
     try{
       const data=exportAction({item,items:items()})
       const list=summary(data.items)
+      const selected=new Set(data.items.map(m=>m.id))
+      const {check,label}=followOption(items().filter(m=>selected.has(m.id)))
+      const version=JSON.stringify(exportAction({item,items:items(),follow:true}))
+      list.append(label)
       preview('导出自定义动作','导出',async()=>{
-        const {path}=await request('macro.exportAction',data)
+        const current=exportAction({item,items:items(),follow:true})
+        if(JSON.stringify(current)!==version)throw Error('动作已变化，请重新预览。')
+        const {path}=await request('macro.exportAction',check.checked?current:data)
         return path
       },list,h('p','','包含所引用的宏、步骤、参数和预设。分享前请检查是否含有隐私信息。触发器、授权和插件本体不随包导出。'))
     }catch(e){notify(e.message||detail(e))}
@@ -256,10 +263,12 @@ export function actionLibrary({items,uuid,pickers,select,reveal,commit,path,trig
       const revision=await snapshot()
       const shared=await sharedNames()
       const plan=importAction({data,items:items(),uuid,shared})
+      const review=reviewImport(plan,settings(),contributions,validateArgs)
       const list=summary(plan.items)
+      for(const line of review.changes)list.append(h('p','',line))
       for(const {from,to} of plan.renames)
         list.append(h('div','',h('bdi','','共享变量 · '+from+' → '+to)))
-      preview('导入自定义动作','导入',()=>appendPackage(plan,revision),list,
+      preview('导入自定义动作','导入',()=>appendPackage(plan,revision,()=>{review.verify();return plan}),list,
         h('p','','将作为新宏添加到宏库，不覆盖已有内容。不会导入触发器或自动运行。请先检查步骤和插件，下一步确认信任。'))
     }catch(e){notify(e.detail||e.message||detail(e))}
   }

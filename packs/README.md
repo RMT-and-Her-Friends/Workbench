@@ -4,9 +4,9 @@ Windows 整包的第三方软件声明附在本文末尾，包含工作台、更
 
 本目录统一存放插件源码，也包含供多个原生插件共享的 Rust 库。独立开发的界面和脚本插件可放在 `packs/examples/<目录名>/`，无需加入 Cargo 工作区或预装清单。根工作区按目录发现 `packs/*` 的 Rust 包，新增非 Rust 一级目录时需要在 Cargo 的 `exclude` 中排除。只有随本体发布的插件才需要在 [bundled.json](bundled.json)（MCP 工具）、[services.json](services.json)（原生业务服务）或 [frontend.json](frontend.json)（界面 ZIP）中登记。开发构建和本地离线包统一使用 `plugins/` 目录，目录中的其他插件不会自动获得预装权限。
 
-[默认工作台](workbench/)、[宏](macro/)、[AI 对话](chat/)、[任务中心](task-center/)和[桌面灵动岛](island/)通过 [frontend.json](frontend.json) 指定随包文件，附加脚本和样式由各插件的 `plugin.json` 声明。运行 `npm run build` 后，五个独立 ZIP 和原生插件都在 `target/debug/plugins/`。
+[默认工作台](workbench/)、[宏](macro/)、[任务中心](task-center/)和[桌面灵动岛](island/)通过 [frontend.json](frontend.json) 指定随包文件。桌面灵动岛仅随 Windows 版提供。
 
-[默认工作台](workbench/)、[宏服务](macro-service/)和 [AI 服务](ai-service/)分别放在程序旁的 `plugins/rmt-workbench-ui.zip`、`plugins/rmt-macro-service/` 和 `plugins/rmt-ai-service/`。两个服务目录用于随包交付。宿主核对内容后，将服务安装到用户数据目录下的 `plugins/`，和单独安装的服务使用相同的启停、更新、回退与卸载流程。`macro` 与 `ai` 可由其他插件提供，见[服务插件 SDK](../docs/服务插件SDK.md)。独立的[构建与测试插件](build-test/)和[示例](examples/)不预装。使用说明见[平台架构验收](../docs/平台架构验收.md)。
+当前原生服务清单只包含 [宏服务](macro-service/)。旧聊天、模型、智能体和宏模型适配器已移除，历史源码可从 Git 查阅。用户单独安装的插件保留独立生命周期。
 
 Windows 整包还预装 12 个 MCP 工具插件。每个目录都是 [Agent Plugins 1.1.0](https://agent-plugins.org/specification) 格式，包含根目录的 `plugin.json`、`mcp.json` 和 `bin\` 下的服务程序。首次启动或预装服务更新时，需在本机核对运行范围。取消后可从「工具」右侧箭头打开「插件」管理，逐项选择。其他支持 MCP stdio 的客户端也能直接启动这些程序，无需运行若梦兔或安装专用 SDK。
 
@@ -110,9 +110,9 @@ Add-WindowsCapability -Online -Name "Language.OCR~~~$tag~0.0.1.0" -Source $sourc
 
 ## 开发预装工具
 
-- 预装名录和打包顺序共用 [bundled.json](bundled.json)。宿主在编译时嵌入这份清单。用户安装的插件沿用标准 MCP 声明，不能通过自己的清单增加宿主信任。
+- 预装名录和打包顺序共用 [bundled.json](bundled.json)。宿主只编译[工具运行策略](../crates/tool-contract/src/policy.json)，不读取发行选包和顺序。用户安装的插件沿用标准 MCP 声明，不能通过自己的清单增加宿主信任。
 - 预装服务的每项工具定义都要提供顶层 `risk`。可选值为 `localRead`（本地只读）、`localCreate`（本地新增、不覆盖）、`localWrite`（本地修改）、`openWrite`（可能访问外部系统或执行程序）。共享服务入口将其转成 MCP 工具注解，缺失或拼错时拒绝启动该服务。风险声明不授予权限。
-- `bundled.json` 中的 `tools` 是随程序编译的预装工具策略。默认策略下，`auto` 只对已列明的本地只读工具生效。`argumentKiB` 和 `timeoutSeconds` 分别限制输入大小和调用时限。声明互操作数据请使用下文的 `toolMetadata`。结果展示、外发确认和记录摘要由消费工具的插件按各自契约处理。
+- `crates/tool-contract/src/policy.json` 中的 `tools` 是随程序编译的预装工具策略。默认策略下，`auto` 只对已列明的本地只读工具生效。`argumentKiB` 和 `timeoutSeconds` 分别限制输入大小和调用时限。声明互操作数据请使用下文的 `toolMetadata`。结果展示、外发确认和记录摘要由消费工具的插件按各自契约处理。
 - 工具返回标准 MCP 错误时，可在 `_meta` 中提供 `"local.rmt/errorCode": "timeout"`。预装工具可直接返回 `ToolError::Timeout`。宿主仅识别这一超时标记，不接受插件自行声明授权或取消状态。外部工具的错误正文仍然不会传给模型。
 - 工具失败时可在 `_meta` 中提供 `"local.rmt/effect": "none"`（确定没有生效）、`"applied"`（已经生效）或 `"unknown"`（结果不明或部分生效）。Rust 工具可用 `ToolError::from(message).with_effect(Effect::Applied)`，也可组合超时和静态提示。只有确认未生效的写操作才能按宏的重试设置重放。缺省时只读调用按 `none` 处理，其他调用按 `unknown` 处理。无法识别的值按 `unknown` 处理。此字段不改变授权、停止或错误分类。
 
@@ -191,6 +191,18 @@ Add-WindowsCapability -Online -Name "Language.OCR~~~$tag~0.0.1.0" -Source $sourc
 
 **本机试用**　安装 Node.js 后，将[文件事件示例](examples/file-events)整个目录复制到 `<home>/plugins/file-events`，刷新插件列表并信任启用。在「宏 → 触发器 → 插件事件」中填写本机测试文件的绝对路径并保存。新建或修改文件可触发宏，删除只更新游标。示例仅检查文件状态，两次检测之间的多次写入可能合并。示例默认不安装。
 
+## 宏包和动作包中的继承
+
+默认只保留步骤的已保存参数。显式选择跟随导入环境时，版本 1 的包增加可选 `followDefaults: true`，工具步骤的 `inheritFields` 仅列出已选择继承的字段。导入按提供方、服务名、动作名和已保存定义核对，显示目标环境的参数变化。缺少可核验定义时保留原值，执行前仍须核对。旧读取器可使用随包保存值。包内预设编号在各自目标宏内唯一，重新分配宏编号时保留预设编号，调用与触发器的 `linkedPresetId` 按目标宏解析。导入不启用触发器。
+
+## 宏录制回执
+
+通过宏服务的可选方法 `record` 调用。先读 `op: "options"`，仅在返回 `draftReceipt: true` 时启用回执。为每次录制独立生成随机的 `id` 和 `receipt`（例如两个 UUID，回执须为 16 至 128 个英文字母、数字、连字符或下划线）。在 `start`、`draft` 和 `discard` 中使用同一对值。录制请求必须来自原页面与接收通道，服务只认宿主外层帧的 `callerScope`。不得放进日志、宏步骤或导出内容。未启用时仍按原约定一次读取。
+
+结束后等 `status.done` 为真再读取 `draft`。结果不明时按原标识重取，切勿再次启动采集。服务在首次生成草稿后最多暂存 60 秒，重取不延长。预览接收完成后用 `discard` 清除服务内的副本。新采集成功启动、服务重新加载或退出也会清除。未生成草稿的会话仍须维持心跳。重取不提供跨重启恢复。
+
+返回的键鼠事件可附带 `event`，含原始动作名 `name`、参数 `args`、空间 `space`（`desktop` 或 `window`）以及窗口空间的选择条件 `window`。事件不具备执行资格。只有经用户选定的 `variants` 候选才能成为待写入步骤，回放仍需重新核对定义和权限。
+
 ## 扩展宏录制
 
 Windows 录制器支持动作映射、事件源和整理建议，可单独使用。下面是 `toolMetadata["local.rmt.actions.v1"]` 的内容，`worker` 对应本插件的 MCP 服务名。请保留 `mcp.metadata.v1` 能力要求。如需限制范围，录制期间调用的工具须允许 `recording`，实际回放的动作须允许 `automation`。
@@ -218,7 +230,7 @@ Windows 录制器支持动作映射、事件源和整理建议，可单独使用
 }
 ```
 
-**动作映射**。窗口标题等于「订单」，录制器识别到 `invoke_control`，且其参数与非空 `match` 中的每个字段完全相符时，预览可改选插件的 `save` 动作，参数为 `{"id":"A"}`。也可匹配 `click_window`、`drag_mouse`、`scroll_mouse`、`press_key` 或 `key_chord`。匹配由宏插件在本机完成，动作提供者收不到录制内容。
+**动作映射**。窗口标题等于「订单」，录制器识别到 `invoke_control`，且其参数与非空 `match` 中的每个字段完全相符时，预览可改选插件的 `save` 动作，参数为 `{"id":"A"}`。也可匹配 `click_window`、`drag_mouse`、`scroll_mouse`、`press_key` 或 `key_chord`。匹配由宏插件在本机完成，动作提供者收不到录制内容。匹配不要求原键鼠回放工具可用。仅有插件转换候选时默认不勾选，事件源只保留已核验动作的来源、名称与参数，不将轮询游标或额外字段写入事件。
 
 **插件事件源**。只使用可信的本机插件。为 `observe` 声明字符串入参 `cursor`，工具注解设为 `readOnlyHint: true`、`destructiveHint: false` 和 `openWorldHint: false`。这些是插件声明，工作台无法保证外部程序的实际行为。用户勾选后，窗口模式仅在目标窗口处于前台时轮询，整个桌面模式无需窗口。间隔默认为 500 毫秒，范围为 200 至 60000 毫秒。每次只传该来源自己的游标。
 
@@ -423,7 +435,7 @@ Windows 可执行 `npm run test:views:e2e`。测试会将示例打成临时 ZIP�
 
 ### 独立更新包的制作与签名
 
-社区 ZIP 根目录直接放 `plugin.json` 和服务、技能等文件，清单填写非空 `version`，推荐使用 SemVer。支持存储和 Deflate 压缩，包上限 128 MiB，展开后上限 256 MiB、4096 项、32 层，不支持链接或加密包。插件持久数据放在 `PLUGIN_DATA`。打包和安装均不执行插件业务。[内置 MCP 工具](bundled.json)的保留名称只能通过签名包更新。随包工作区和业务服务仍按普通插件安装、停用或卸载。安装器不会给新版本自动授予旧版的免确认权限。
+社区 ZIP 根目录直接放 `plugin.json` 和服务、技能等文件，清单填写非空 `version`，推荐使用 SemVer。支持存储和 Deflate 压缩，包上限 128 MiB，展开后上限 256 MiB、4096 项、32 层，不支持链接或加密包。插件持久数据放在 `PLUGIN_DATA`。打包和安装均不执行插件业务。[内置 MCP 工具](../crates/tool-contract/src/policy.json)的保留名称只能通过签名包更新。随包工作区和业务服务仍按普通插件安装、停用或卸载。安装器不会给新版本自动授予旧版的免确认权限。
 
 工作台与普通界面插件共用 ZIP、根目录 `plugin.json` 和 `.rmtplugin` 签名格式。工作台通过 `extensions["local.rmt.workbench"].workbench` 声明 `api: 3`、入口 `index.html` 和所有相对路径脚本与样式。单个工作台包上限 16 MiB。同一工作台升级时递增插件版本，宿主版本须落在 `requires.host` 范围。替代工作台与默认工作台具有相同的宿主访问能力，必须经过发布方签名。无公钥时只接受与当前宿主记录逐文件相符的默认工作台 ZIP。旧版签名 `.rmtui` 仅供兼容读取。
 
@@ -494,6 +506,8 @@ node tools/sign-release.mjs plugin $zip $key dist/basic.rmtplugin
 未声明策略的服务沿用共享模式。配置无效的服务会停用并在插件详情中提示，其他有效服务仍可使用。修改清单后需刷新并重新信任社区插件。
 
 ## 声明宏动作
+
+同一动作的独立实现可分别在 `toolMetadata["local.rmt.actions.v1"]` 的对应工具上声明 `"macro":true` 和 `"actionContract":{"publisher":"fixture.local","id":"text/echo","major":1}`。示例约定接收字符串 `text`，按原文返回文本，不产生业务写入。发布者与标识为非空字符串，主版本为正安全整数。三个字段完全相同才列为直接替换候选。工具名和服务名可以不同。声明一致不保证行为一致，也不转移原工具授权。确认仅替换该步骤，保留独立参数，重新核实目标工具。
 
 要让宏插件识别某个工具，在 `plugin.json` 中加入以下声明。示例使用 `mcp.json` 中的服务键 `translate` 和该服务返回的工具原名 `translate_text`。工具仍须通过 MCP `tools/list` 提供实际定义。
 
@@ -726,6 +740,7 @@ node tools/sign-release.mjs plugin $zip $key dist/basic.rmtplugin
 可选驱动默认关闭。程序不会安装驱动、启动外部服务或从工具参数加载 DLL。只在已准备好依赖的机器上添加对应字段。
 
 - **AHI** 使用 Interception 的输出接口。需另行安装驱动，把与程序架构匹配的 DLL 放在键鼠插件的 `bin\drivers\ahi\interception.dll`。整包中的完整相对路径为 `plugins\rmt-input\bin\drivers\ahi\interception.dll`。例如添加 `"ahi": {"keyboard": 1, "mouse": 11}`，使用前请换成本机实际设备编号。键盘范围 1–10，鼠标范围 11–20，可只配置其中一项。重新插拔后需复核编号。
+- 多组 AHI 设备可在同一配置文件加入 `"ahi_devices":[{"keyboard":2,"mouse":12},{"keyboard":3}]`。在动作中明确选择 `backend: "ahi"` 和 `ahi_profile: "K2-M12"` 或 `"K3-M0"`。K 表示键盘，M 表示鼠标，0 表示该组合没有此类设备。只接受本机逐组列出的组合，不能跨组拼接。旧的 `ahi` 保留为省略组合时的本机默认值。撤掉组合后原步骤需重新核对，不会改用默认设备。编号不保证热插拔后仍代表同一实体。
 - **VIIPER** 需本机已运行 VIIPER 服务并具备 USB/IP 挂载环境。添加 `"viiper": true` 后可选择此方式。服务地址固定为 `127.0.0.1:3242`。需要虚拟设备时按次创建专用总线，结束时尝试清理。若中途断线或无法确认归属，可能留下未清理的总线。
 
 ## 在其他客户端中使用
@@ -752,3 +767,11 @@ node tools/stage-plugins.mjs --release
 对于其他客户端或需要手动部署的开发环境，退出使用它的客户端，将原插件目录备份到 `plugins\` 以外。将新 ZIP 解压到同名插件目录，例如 `plugins\rmt-input\`，确保 `plugin.json` 就在这一层。重启后检查版本和连接状态。手动部署不经过工作台的签名验证和备份，回退时要自行还原备份目录。
 
 服务使用 [MCP 工具协议](https://modelcontextprotocol.io/specification/latest/server/tools)，第三方服务可自行选择实现语言和 SDK。
+
+### 本机录制草稿
+
+宏服务的可选方法组需要 `macro.v1`、`macro.recordingDrafts` 和宿主提供的页面作用域。只有基础录制时仍可在内存预览。内容可能包括文字、键鼠、插件事件、窗口和画面。持久草稿为本机明文，保存在所选宏服务私有目录的 `recording-drafts` 下，不随宏包导出。保留资料时一并保留，按来源清除资料时一并清除。
+
+1. `macro.recordingDrafts({})` 仅列出 `items` 中的摘要编号、字节数及保存时间（Unix 秒），另给出已用字节、总字节限制和份数限制。单份最多 8 MiB，总计 64 MiB、64 份。
+2. `macro.prepareRecordingDraft` 的 `save` 使用本页首次取回后 60 秒内的录制编号和原回执（`action,id,receipt`），不接收工作区改写的正文。`read` 和 `remove` 只传动作与清单中的编号。返回 `review.ticket` 和不含正文的摘要。同页再次准备使旧票据失效。
+3. `macro.commitRecordingDraft({ticket})` 须由宿主逐次确认，三分钟内限用一次，保存还受内存保留期约束。成功返回 `action,id`，仅取回时附带 `draft`。结果未知时先查清单，不自动重试。取回不会启动采集、插入或执行，删除不撤销先前已插入的步骤。

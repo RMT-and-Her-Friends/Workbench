@@ -1,5 +1,5 @@
 //! Remove editor metadata and lower expanded calls in the validated run snapshot.
-//! Synchronous calls and independently spawned tasks share the same snapshot.
+//! 同步调用共用实例快照。异步任务重新核对后建立自己的快照。
 use super::{DAMAGED, key};
 use serde_json::{Value, json};
 

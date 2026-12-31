@@ -110,21 +110,6 @@ fn check_input(
 
 pub(in crate::input) fn run(raw: &str, stop: &AtomicBool) -> Result<Value, String> {
     let (start, action) = parse(raw)?;
-    // A cancelled sequence can still be releasing keys. Do not queue an
-    // already rechecked locator here: this process cannot rerun its detector.
-    let _physical = if matches!(
-        action,
-        Action::Click {
-            target: Some(_),
-            ..
-        }
-    ) {
-        PHYSICAL
-            .try_lock()
-            .map_err(|_| "上一次输入尚未结束，请重新定位。")?
-    } else {
-        PHYSICAL.lock().map_err(|_| "前台输入服务异常。")?
-    };
     let _dpi = rmt_window::PixelContext::enter()?;
     if !valid(start) || matches!(action,Action::Drag{to_x,to_y,..} if !valid(POINT{x:to_x,y:to_y}))
     {
@@ -272,6 +257,48 @@ fn only_guarded_clicks_recheck_the_desktop_before_mouse_down() {
     })
     .unwrap();
     assert!(parse(r#"{"action":"move","x":1,"y":2,"_rmt_target":"old"}"#).is_err());
+}
+
+#[test]
+#[ignore = "仅允许在空白 Windows Sandbox 桌面发送 F15"]
+fn desktop_shared_key_releases_last_holder() {
+    assert!(
+        std::env::var("USERNAME")
+            .unwrap()
+            .eq_ignore_ascii_case("WDAGUtilityAccount")
+    );
+    let vk = VIRTUAL_KEY(0x7e);
+    let held = || unsafe { GetAsyncKeyState(vk.0.into()) } < 0;
+    let check = |expected| {
+        let until = Instant::now() + Duration::from_millis(750);
+        while held() != expected && Instant::now() < until {
+            thread::sleep(Duration::from_millis(5))
+        }
+        assert_eq!(held(), expected);
+    };
+    check(false);
+    let (ready, ready_rx) = std::sync::mpsc::channel();
+    let (cancel, cancel_rx) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        let first = scope.spawn(move || {
+            stroke(&Output::SendInput, &[key(vk)], true, || {
+                ready.send(()).unwrap();
+                cancel_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                Err("已取消".into())
+            })
+        });
+        ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        check(true);
+        stroke(&Output::SendInput, &[key(vk)], true, || {
+            cancel.send(()).unwrap();
+            assert_eq!(first.join().unwrap().unwrap_err(), "已取消");
+            thread::sleep(Duration::from_millis(100));
+            check(true);
+            Ok(())
+        })
+        .unwrap();
+    });
+    check(false);
 }
 
 #[test]

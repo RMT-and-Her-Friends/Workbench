@@ -1,5 +1,5 @@
 import {h} from '../../../sdk/platform/dom.js'
-import {request} from '../../../sdk/platform/protocol.js'
+export {recoveryPlan} from '../../../sdk/platform/service-recovery.js'
 
 const states={
   dormant:'按需启动',starting:'正在连接',available:'响应正常',busy:'忙碌',
@@ -21,6 +21,9 @@ export function describe(service){
   const {health:d,name,background}=service
   const result=[line(name+' · '+[states[d.status],states[d.recovery]].filter(Boolean).join(' · '),
     ['unresponsive','unconfirmed','disconnected','terminated'].includes(d.status)||d.recovery==='manual')]
+  const priority={pending:'等待优先停止回执',received:'已接收优先停止，请核对最终任务状态',
+    failed:'优先停止处理失败',unconfirmed:'优先停止未收到回执',legacy:'此服务未提供优先停止回执'}
+  if(priority[d.priorityStop])result.push(line(priority[d.priorityStop],!['pending','received'].includes(d.priorityStop)))
   const evidence={legacy:'旧协议，仅能核对清单',verified:'已核对版本、契约和注册方法',declared:'尚未核对进程注册',rejected:'服务注册不符合声明'}
   if(evidence[service.registration])result.push(line(evidence[service.registration],service.registration==='rejected'))
   if(service.startupIssue)result.push(line(service.startupIssue,true))
@@ -40,32 +43,6 @@ export function describe(service){
   if(d.reason)result.push(line(causes[d.reason]||'连接失败',true))
   if(d.diagnostics.length)result.push(line('最近的诊断 · '+[...new Set(d.diagnostics)].join('、'),true))
   return result
-}
-
-export function recoveryPlan(service){
-  const {name,stamp,health:{instance,phase,recovery}}=service
-  if(service.drain||!instance||recovery&&recovery!=='manual')return
-  const base={service:name,stamp,instance}
-  const send=(action,ticket)=>request('services.recover',{...base,action,ticket})
-  if(phase==='terminated'&&recovery==='manual'){
-    return {label:'重试连接',retry:()=>send('retry')}
-  }
-  if(phase!=='online')return
-  return {
-    label:'检查并恢复',
-    async prepare(){
-      const {ticket,force,health,affected}=await send('prepare')
-      if(!Array.isArray(affected)||!affected.some(m=>m.instance===instance&&m.service===name)){
-        await send('cancel',ticket)
-        throw Error('未能核对本次恢复的影响范围，请刷新服务状态。')
-      }
-      return {
-        service:{...service,health},force,affected,
-        cancel:()=>send('cancel',ticket),
-        confirm:()=>send('confirm',ticket)
-      }
-    }
-  }
 }
 
 export function processImpact({affected},purpose='recovery'){

@@ -277,6 +277,31 @@ mod tests {
     }
 
     #[test]
+    fn grouped_moves_keep_all_points_in_the_original_even_without_a_converter() {
+        let tool = Entry {
+            spec: json!({"group":"input","rawName":"screen_track","definition":"test"}),
+            invoke: Arc::new(|_, _| panic!("预览不能调用工具")),
+            remember: None,
+        };
+        for tools in [vec![tool], vec![]] {
+            let state = recorder(true, tools);
+            let mut capture = state.capture();
+            for x in [7, 8, 9] {
+                assert!(capture("track_move", json!({"x":x,"y":16,"time":x*10})));
+            }
+            let draft = state.data().draft();
+            assert_eq!(draft["events"].as_array().unwrap().len(), 1);
+            let row = &draft["events"][0];
+            let points = &row["event"]["args"]["events"];
+            assert_eq!(points[2]["at_ms"], 20);
+            assert_eq!(points[2]["x"], 9);
+            if !state.tools.is_empty() {
+                assert_eq!(points, &row["variants"][0]["step"]["args"]["events"]);
+            }
+        }
+    }
+
+    #[test]
     fn desktop_capture_keeps_a_cross_window_gesture_but_not_a_paused_one() {
         let tools = ["screen_mouse", "screen_track"].map(|name| Entry {
             spec: json!({"group":"input","rawName":name,"definition":"test"}),

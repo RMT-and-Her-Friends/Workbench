@@ -546,6 +546,53 @@ impl Book {
         }
     }
 
+    // 仅列出账本中的显式免询问规则。离线时不推断工具是否仍可执行。
+    pub(crate) fn approvals(&self) -> Result<Vec<Value>, String> {
+        if self.invalid {
+            return Err(INVALID.into());
+        }
+        let mut rows = Vec::new();
+        for (plugin, rules) in &self.file.plugins {
+            let mut collect = |policy: &Policy, tool: Option<&str>, definition: Option<&str>| {
+                for (source, mode) in &policy.modes {
+                    if matches!(mode, Some(Mode::Approve | Mode::Writes | Mode::Auto)) {
+                        rows.push(json!({"plugin":plugin,"stamp":rules.stamp,"tool":tool,
+                            "definition":definition,"source":source,"mode":mode}));
+                    }
+                }
+            };
+            collect(&rules.default, None, None);
+            for (tool, item) in &rules.tools {
+                collect(&item.policy, Some(tool), Some(&item.definition));
+            }
+        }
+        Ok(rows)
+    }
+
+    pub(crate) fn revoke(&mut self, selected: Value) -> Result<Value, String> {
+        if !self.approvals()?.contains(&selected) {
+            return Err(CHANGED.into());
+        }
+        let mut change: Change =
+            serde_json::from_value(selected.clone()).map_err(|_| BAD_CHANGE)?;
+        let Target::Domain(source) = &change.source else {
+            return Err(BAD_CHANGE.into());
+        };
+        let mut next = self.file.clone();
+        let rules = next.plugins.get_mut(&change.plugin).ok_or(CHANGED)?;
+        let policy = match &change.tool {
+            Some(tool) => &mut rules.tools.get_mut(tool).ok_or(CHANGED)?.policy,
+            None => &mut rules.default,
+        };
+        // 不删除条目，避免撤销后重新继承更宽的默认规则。其他修订和调用方保持原状。
+        *policy.modes.get_mut(source).ok_or(CHANGED)? = Some(Mode::Prompt);
+        change.mode = "prompt".into();
+        self.commit(next, change)?;
+        let mut reply = selected;
+        reply["mode"] = "prompt".into();
+        Ok(reply)
+    }
+
     pub fn set(&mut self, change: Change) -> Result<(), String> {
         if self.invalid {
             return Err(INVALID.into());
@@ -587,6 +634,10 @@ impl Book {
         } else {
             rules.default.edit(&change)?
         };
+        self.commit(next, change)
+    }
+
+    fn commit(&mut self, next: File, change: Change) -> Result<(), String> {
         let bytes = serde_json::to_vec(&next).map_err(|_| SAVE_ERROR)?;
         if bytes.len() > LIMIT {
             return Err(SAVE_ERROR.into());

@@ -115,9 +115,25 @@ impl Store {
         })
     }
 
+    fn entry_scope(&self, p: &Plugin) -> Option<String> {
+        let manifest = &p.frontend.as_ref()?["manifest"];
+        if manifest["independentStorageKeys"] != true
+            || !p.storage_permission("storage")
+            || p.storage_permission("configuration")
+        {
+            return None;
+        }
+        Some(package_digest(
+            &serde_json::to_vec(&(&self.namespace, &p.stamp, &self.document.imports)).ok()?,
+        ))
+    }
+
     fn snapshot(&self, p: &Plugin) -> Value {
         let mut result = json!({"revision":self.revision,
             "browserImported":self.document.imports.values().any(|receipt|receipt.browser)});
+        if let Some(scope) = self.entry_scope(p) {
+            result["entryScope"] = json!(scope);
+        }
         for kind in KINDS {
             if p.storage_permission(kind) {
                 result[kind] = json!(self.document.entries(kind).iter().collect::<Vec<_>>());
@@ -158,10 +174,25 @@ impl Store {
             .as_str()
             .filter(|k| p.storage_permission(k))
             .ok_or(DENIED)?;
-        if change["expected"] != self.revision {
+        let key = change["key"].as_str().ok_or(INVALID)?;
+        if let Some(entry) = change.get("entry") {
+            if kind != "storage" || entry["scope"] != self.entry_scope(p).ok_or(CHANGED)? {
+                return Err(CHANGED.into());
+            }
+            // 同键总要核对。此前另一键的回执可能已经推进了整份资料的修订号。
+            let actual = self.document.storage.get(key);
+            let before = entry["before"].as_array().ok_or(INVALID)?;
+            let same = match before.as_slice() {
+                [] => actual.is_none(),
+                [value] => actual == Some(value),
+                _ => return Err(INVALID.into()),
+            };
+            if !(same || change["op"] == "delete" && actual.is_none()) {
+                return Err(CHANGED.into());
+            }
+        } else if change["expected"] != self.revision {
             return Err(CHANGED.into());
         }
-        let key = change["key"].as_str().ok_or(INVALID)?;
         let data = self.document.entries_mut(kind);
         let changed = match change["op"].as_str() {
             Some("set") => {

@@ -31,6 +31,12 @@ impl Page {
 pub(super) enum Destination {
     Page(Page),
     Peer(Box<clients::Peer>),
+    // 直接回复本地管理会话，不产生页面身份、委托凭证或业务交互资格。
+    Query {
+        operation: String,
+        generation: crate::plugins::AdmissionWindow,
+        reply: mpsc::Sender<Value>,
+    },
     Internal(mpsc::Sender<Value>),
     Background(Arc<startup::Attempt>, crate::plugins::AdmissionWindow),
 }
@@ -39,6 +45,7 @@ impl Destination {
         match self {
             Self::Page(p) => Some(&p.operation),
             Self::Peer(p) => Some(&p.operation),
+            Self::Query { operation, .. } => Some(operation),
             _ => None,
         }
     }
@@ -61,7 +68,7 @@ impl Destination {
                 drop(page.continuation);
                 output.packet(message);
             }
-            Self::Internal(tx) => {
+            Self::Internal(tx) | Self::Query { reply: tx, .. } => {
                 let _ = tx.send(message);
             }
             Self::Background(attempt, _) => {
@@ -152,7 +159,10 @@ impl Flight {
         let allowed = || match &self.dest {
             Destination::Page(page) => activation.accept(&page.generation, commit),
             Destination::Peer(peer) => peer.accept(activation, commit),
-            Destination::Background(_, window) => activation.accept(window, commit),
+            Destination::Background(_, window)
+            | Destination::Query {
+                generation: window, ..
+            } => activation.accept(window, commit),
             Destination::Internal(_) => {
                 // Lifecycle and health probes stay on the original connection.
                 commit();
@@ -372,7 +382,9 @@ impl Connection {
                     self.monitor.timeout(match flight.dest {
                         Destination::Internal(_) => "control",
                         Destination::Background(..) => "initialization",
-                        Destination::Page(_) | Destination::Peer(_) => "response",
+                        Destination::Page(_) | Destination::Peer(_) | Destination::Query { .. } => {
+                            "response"
+                        }
                     });
                 }
             }
@@ -565,6 +577,8 @@ impl Connection {
                 self.monitor.failed("handshakeRejected");
                 return false;
             }
+            self.controls
+                .receipts(p.contract["shortcuts"] == true && v["emergencyReceipts"] == true);
             self.ping.store(v["ping"] == true, Ordering::Release);
             self.monitor.responded();
             if !self.phase.handshake() {
@@ -572,6 +586,10 @@ impl Connection {
             }
             self.wake();
             self.tx.wake();
+            return true;
+        }
+        if let Some(id) = v["emergencyReceipt"].as_str() {
+            self.controls.acknowledge(id, v["accepted"] == true);
             return true;
         }
         if v["op"].is_string() {
@@ -785,10 +803,32 @@ impl Worker {
             self.connection
                 .monitor
                 .view(phase, calls + runs.tools.len(), runs.active.len());
+        if let Some(state) = self.connection.controls.priority_state() {
+            view["priorityStop"] = json!(state);
+        }
         if with_tasks {
             view["tasks"] = Impact::tasks(&runs.active);
         }
         view
+    }
+    pub fn report_priority(&self) {
+        let c = &self.connection;
+        let Some(status) = c.controls.report_priority(!self.live() || self.finished()) else {
+            return;
+        };
+        let data = json!({"plugin":c.provider.activation.name,"service":c.provider.id,"instance":self.instance(),"status":status});
+        if status != "received" {
+            crate::journal::record(
+                "app",
+                "warn",
+                "",
+                "服务未确认优先停止，请核对任务和设备状态。",
+                data.clone(),
+            );
+        }
+        let epoch = c.epoch.lock().unwrap().clone();
+        c.output
+            .packet(json!({"epoch":epoch,"event":"services.priorityStop","data":data}));
     }
     pub fn poll_health(&mut self) {
         if !self.online() {
@@ -869,7 +909,7 @@ impl Worker {
                 return Err("原服务请求已取消或目标未响应。".into());
             }
         }
-        if c.client.is_some() && dest.operation().is_some() {
+        if c.client.is_some() && matches!(dest, Destination::Page(_) | Destination::Peer(_)) {
             msg["serviceClient"] = json!(true);
         }
         if let Destination::Page(page) = &dest

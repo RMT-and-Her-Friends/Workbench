@@ -74,6 +74,18 @@ document.addEventListener('click',e=>{
     else openSecurity()
   }
 })
+const pendingStops=new Set()
+let stopNotice
+runtimeEvents.addEventListener('services.priorityStop',({detail:{plugin,service,status}})=>{
+  const name=plugin+' / '+service
+  if(status==='received')pendingStops.delete(name)
+  else pendingStops.add(name)
+  clearTimeout(stopNotice)
+  stopNotice=setTimeout(()=>{
+    if(pendingStops.size)notify('优先停止未确认，请核对任务与设备状态：'+[...pendingStops].join('、'))
+    pendingStops.clear()
+  },120)
+})
 runtimeEvents.addEventListener('tasks.error',e=>notify(detail(e.detail)))
 runtimeEvents.addEventListener('catalog',e=>{initTools(e.detail)})
 const plugins=initPlugins(taskService,notify,uuid,{...workspaceDeck(),commands,workspaces,journal,collapse,refreshLayout,isClosing:()=>plugins.lifecycle.closing})
@@ -94,7 +106,7 @@ window.rmtClose=window.rmtRequestClose=()=>plugins.close({
 
 collapse(window.innerWidth<800)
 async function boot(){
-  const info=await request('updates.handshake',{api:3,requires:['tools.catalog','sdk.workbench.v1','plugins.execution.v1','plugins.storage.clear.v1','tools.sourcePolicy','tools.callerPolicy.v1','tasks.v1','sdk.workspace.v3','sdk.lifecycle.v1']})
+  const info=await request('updates.handshake',{api:3,requires:['tools.catalog','sdk.workbench.v1','plugins.execution.v1','plugins.storage.clear.v1','tools.sourcePolicy','tools.callerPolicy.v1','tasks.v1','sdk.workspace.v3','sdk.lifecycle.v1','sdk.serviceRecovery.v1','sdk.commandTargets.v1']})
   if(info?.trial){
     // The host exposes only read-only startup operations on this page.
     // Do not mount workspaces, subscribe to events or start any service.
@@ -109,6 +121,7 @@ async function boot(){
   if(info?.warning)notify(info.warning)
   const load=startCatalog(notify).then(()=>plugins.ready())
   await Promise.all([load,taskService.refresh()])
+  if(info.switching)await plugins.confirmMount()
   document.documentElement.dataset.ready='true'
 }
 boot().catch(error=>notify(detail(error)))

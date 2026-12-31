@@ -23,7 +23,9 @@ function mountWorkspace({name,title,frame,own}){
   own(()=>{tabs.delete(name);button.remove();if(!frame.hidden)select()})
   return ()=>select(name)
 }
-const shell=await startWorkbench({notify,mountWorkspace,slots:{titlebar:document.querySelector('#actions')}})
+const shell=await startWorkbench({notify,mountWorkspace,
+  checkLayout:()=>['#home','#review','#restore','#exit','main'].every(s=>document.querySelector(s)?.getClientRects().length),
+  slots:{titlebar:document.querySelector('#actions')}})
 if(!shell.trial)connect()
 function connect(){
   window.rmtClose=window.rmtRequestClose=shell.exit
@@ -33,8 +35,8 @@ function connect(){
   }
   document.querySelector('#exit').onclick=shell.exit
   document.querySelector('#restore').onclick=async()=>{
-    await shell.restore()
-    notify('已选择默认工作台，重新启动后生效。')
+    const state=await shell.restore()
+    notify(state.builtinName===''?'没有随附工作台，重新启动后进入恢复页面。':'已选择默认工作台，重新启动后生效。')
   }
   if(status.textContent==='正在连接平台…')notify('已连接。使用上方任务按钮查看执行记录。')
 }

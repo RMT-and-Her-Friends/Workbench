@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     env, fs,
     path::{Path, PathBuf},
 };
@@ -16,6 +16,7 @@ fn main() {
 // never reads a workspace, service, or distribution's package selection.
 fn compile_distribution(out: &Path, os: &str) {
     println!("cargo:rerun-if-env-changed=RMT_DISTRIBUTION_MANIFEST");
+    println!("cargo:rustc-check-cfg=cfg(minimal_host)");
     let manifest = match env::var_os("RMT_DISTRIBUTION_MANIFEST") {
         None => json!({"workbench":{"version":"0.0.0","files":{}},"plugins":{}}),
         Some(path) => {
@@ -25,19 +26,35 @@ fn compile_distribution(out: &Path, os: &str) {
             assert_eq!(doc["schema"], 1);
             assert_eq!(doc["os"], os);
             assert_eq!(doc["host"], env!("CARGO_PKG_VERSION"));
-            assert!(doc["workbench"]["files"]["index.html"].is_string());
-            assert!(doc["workbench"]["files"]["plugin.json"].is_string());
-            doc
+            if doc.get("workbench") == Some(&Value::Null) {
+                assert!(doc["plugins"].as_object().unwrap().is_empty());
+                println!("cargo:rustc-cfg=minimal_host");
+                json!({"workbench":{"version":"0.0.0","files":{}},"plugins":{}})
+            } else {
+                assert!(doc["workbench"]["files"]["index.html"].is_string());
+                assert!(doc["workbench"]["files"]["plugin.json"].is_string());
+                doc
+            }
         }
     };
     let shell = &manifest["workbench"];
+    let shell_name = if shell["files"]["plugin.json"].is_string() {
+        let name = shell["name"].as_str().expect("缺少发行外壳名称");
+        assert!(
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        );
+        assert!(manifest["plugins"].get(name).is_none());
+        name
+    } else {
+        ""
+    };
+    println!("cargo:rustc-env=RMT_WORKBENCH_UI_NAME={shell_name}");
     let version = shell["version"].as_str().unwrap();
     assert!(!version.is_empty() && !version.contains(char::is_control));
     println!("cargo:rustc-env=RMT_WORKBENCH_UI_VERSION={version}");
-    let mut extensions = BTreeSet::new();
-    if shell["files"]["plugin.json"].is_string() {
-        extensions.insert("plugins/rmt-workbench-ui.zip".to_owned());
-    }
     for (name, package) in manifest["plugins"].as_object().unwrap() {
         assert!(
             !name.is_empty()
@@ -50,16 +67,11 @@ fn compile_distribution(out: &Path, os: &str) {
             let exe = format!("bin/{name}{}", if os == "windows" { ".exe" } else { "" });
             assert_eq!(package["files"].as_object().unwrap().len(), 2);
             assert!(package["files"][&exe].is_string());
-            extensions.insert(format!("plugins/{name}/plugin.json"));
-            extensions.insert(format!("plugins/{name}/{exe}"));
-        } else {
-            extensions.insert(format!("plugins/{name}.zip"));
         }
     }
     for (name, data) in [
         ("defaults", &manifest["plugins"]),
         ("workbench", &shell["files"]),
-        ("distribution-extensions", &json!(extensions)),
     ] {
         fs::write(
             out.join(format!("{name}.json")),

@@ -978,3 +978,15 @@ button[data-role$=replace-toggle][aria-expanded=true] {background:#8bdbbf16;colo
   .ma-row {gap:6px}
   .ma-row select {width:72px}
 }
+
+#macro-pop:has(.mt-settings) {width:min(640px,94vw)}
+.mt-settings {display:grid;gap:12px;overflow-wrap:anywhere}
+.mt-settings p,.mt-settings small,.mt-review {font-size:13px;color:var(--soft);margin:0}
+.mt-settings input[type=number] {width:80px}
+.mt-settings + .mt-error {color:#ffa49c}
+
+.mt-inherit {padding:10px;border:1px solid var(--line);border-radius:8px;overflow-wrap:anywhere;font-size:13px}
+.mt-inherit:empty {display:none}
+.mt-inherit .mt-line {margin-top:8px}
+.mt-inherit pre {white-space:pre-wrap}
+.mt-inherit summary {cursor:pointer}

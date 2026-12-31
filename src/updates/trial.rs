@@ -34,13 +34,26 @@ enum Phase {
     Listed,
     Inspected,
     Usable,
+    Rejected,
 }
 
 impl Probe {
     pub fn usable(&self) -> bool {
         self.phase == Phase::Usable
     }
+    pub fn finished(&self) -> bool {
+        matches!(self.phase, Phase::Usable | Phase::Rejected)
+    }
+
     pub fn handle(&mut self, request: &Request) -> std::result::Result<Value, String> {
+        let reply = self.step(request);
+        if reply.is_err() {
+            self.phase = Phase::Rejected;
+        }
+        reply
+    }
+
+    fn step(&mut self, request: &Request) -> std::result::Result<Value, String> {
         let Request {
             epoch,
             method,
@@ -84,12 +97,44 @@ impl Probe {
     }
 }
 
+// 候选使用空目录。没有真实插件、任务、授权或工作区资料。
+pub(crate) fn candidate(bytes: &[u8], context: std::path::PathBuf) -> Result<Probe> {
+    let page = frontend::Frontend::candidate(bytes)?;
+    Ok(Probe {
+        ui: Interface {
+            handover: None,
+            page,
+            confirmed: false,
+        },
+        context,
+        catalog: json!({"revision":1,"plugins":[],"tools":[],"warnings":[]}),
+        epoch: None,
+        phase: Phase::Opening,
+    })
+}
+
 // The short-lived 0.9.5/6 format embeds the shell in the version marker.
 // Read it without changing either application file before the decision.
 fn embedded(root: &Path) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
     let raw = storage::read(&root.join("rmt-version.json"), 24 * 1024 * 1024).map_err(|_| BAD)?;
     let mut meta: Value = serde_json::from_slice(&raw)?;
     if meta["version"] != HOST {
+        return Err(BAD.into());
+    }
+    if let Some(distribution) = meta.get("distribution") {
+        let expected = if cfg!(minimal_host) {
+            Value::Null
+        } else {
+            Value::String(frontend::DEFAULT_NAME.into())
+        };
+        if distribution["schema"] != 1
+            || distribution.get("shell") != Some(&expected)
+            || meta.get("workbenchZip").is_some()
+            || (!cfg!(minimal_host) && frontend::DEFAULT_NAME.is_empty())
+        {
+            return Err(BAD.into());
+        }
+    } else if cfg!(minimal_host) {
         return Err(BAD.into());
     }
     let Some(value) = meta.as_object_mut().and_then(|m| m.remove("workbenchZip")) else {
@@ -103,11 +148,15 @@ fn embedded(root: &Path) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
 fn activate(job: &Job, home: &Path) -> Result<()> {
     let bundled = job.root.join("plugins");
     let staged = job.dir.join("stage/plugins");
-    if dunce::canonicalize(&bundled)? != bundled {
+    if (!cfg!(minimal_host) || bundled.try_exists()?) && dunce::canonicalize(&bundled)? != bundled {
         return Err(BAD.into());
     }
     if let Some((bytes, meta)) = embedded(&job.root)? {
-        storage::write(&bundled.join("rmt-workbench-ui.zip"), &bytes).map_err(|_| BAD)?;
+        storage::write(
+            &bundled.join(format!("{}.zip", frontend::DEFAULT_NAME)),
+            &bytes,
+        )
+        .map_err(|_| BAD)?;
         storage::write(&job.root.join("rmt-version.json"), &meta).map_err(|_| BAD)?;
     }
     let expected =
@@ -135,7 +184,11 @@ fn activate(job: &Job, home: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn startup(home: &Path, probe: impl FnOnce(Probe) -> Result<()>) -> Result<()> {
+pub(crate) fn startup(
+    home: &Path,
+    probe: impl FnOnce(Probe) -> Result<()>,
+    management: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
     let root = program()?;
     let token = std::env::args_os()
         .nth(1)
@@ -172,19 +225,25 @@ pub(crate) fn startup(home: &Path, probe: impl FnOnce(Probe) -> Result<()>) -> R
         defaults.package(name)
     })?;
     let shell = embedded(&root)?;
-    let ui = Interface {
-        page: frontend::Frontend::trial(shell.as_ref().map(|(bytes, _)| bytes.as_slice()))?,
-        confirmed: false,
-    };
     storage::write(&job.dir.join("managed"), batch.digest().as_bytes()).map_err(|_| BAD)?;
     interrupt("before-handshake", &job.dir);
-    probe(Probe {
-        ui,
-        context: job.dir.join("webview"),
-        catalog,
-        epoch: None,
-        phase: Phase::Opening,
-    })?;
+    if cfg!(minimal_host) {
+        management(&job.dir.join("management"))?;
+        interrupt("handshake", &job.dir);
+    } else {
+        let ui = Interface {
+            handover: None,
+            page: frontend::Frontend::trial(shell.as_ref().map(|(bytes, _)| bytes.as_slice()))?,
+            confirmed: false,
+        };
+        probe(Probe {
+            ui,
+            context: job.dir.join("webview"),
+            catalog,
+            epoch: None,
+            phase: Phase::Opening,
+        })?;
+    }
     // A failed old updater cannot clear a new-format locator. A subsequent
     // verified 0.9.7 trial may supersede that exact uncommitted attempt.
     if let Some(prior) = Job::active(&root)?
@@ -229,4 +288,15 @@ fn interrupt(_point: &str, _job: &Path) {
         let _ = fs::write(_job.join("test-exit"), _point);
         std::process::exit(77);
     }
+}
+
+#[test]
+fn reject_marker_for_another_shell_before_trial() {
+    let root = std::env::temp_dir().join(format!("trial-marker-{}", storage::unique()));
+    fs::create_dir(&root).unwrap();
+    let marker = serde_json::json!({"version":HOST,"distribution":{"schema":1,"shell":"unrelated-shell","files":[]}});
+    fs::write(root.join("rmt-version.json"), marker.to_string()).unwrap();
+    let rejected = embedded(&root).is_err();
+    fs::remove_dir_all(&root).unwrap();
+    assert!(rejected);
 }

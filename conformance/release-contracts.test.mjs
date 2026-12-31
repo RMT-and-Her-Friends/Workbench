@@ -188,7 +188,8 @@ test('current bundle, individual packages and report-only mode leave actual deli
   assert.equal(all.current.size,all.contracts.size)
   const api=JSON.parse(read('src/platform/host.json')).api
   assert.deepEqual(all.contracts.get('rmt-workbench').api,api)
-  for(const id of ['rmt-macro-service','rmt-ai-service']){
+  assert.ok(!all.contracts.has('rmt-ai-service'))
+  for(const id of ['rmt-macro-service']){
     const manifest=JSON.parse(read('packs/'+id.slice(4)+'/plugin.json'))
     assert.equal(all.contracts.get(id).registrationDigest,contractDigest(manifest.extensions['local.rmt.workbench'].runtimeService.contract))
   }
