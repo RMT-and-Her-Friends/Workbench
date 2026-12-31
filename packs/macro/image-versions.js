@@ -95,9 +95,12 @@ export function imageVersions({library,tools,labels,inventory,prepare,apply,butt
     if(!panel.open||loading)return
     loading=true
     try{
-      const {used,limit,shared}=await inventory()
+      const {used,limit,shared,usage:counts}=await inventory()
       for(const path of shared)groups.add(path)
       usage.textContent='受管图片已用 '+used+' / '+limit+' 字节'
+      if(counts)usage.textContent+='。当前引用 '+counts.current+' 张。'+(counts.complete?
+        '其余图片中，历史版本引用 '+counts.history+' 张，仅冲突草稿引用 '+counts.draft+' 张，未匹配静态路径 '+counts.unmatched+' 张。未匹配的图片也可能供动态路径或运行中任务使用。':
+        '历史版本未能全部核对，保留所有图片。')
       show()
       panel.append(select,list,link,file,status,confirm)
     }catch(error){

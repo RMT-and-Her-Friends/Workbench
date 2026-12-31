@@ -2232,7 +2232,7 @@
             "imageInventory": {
               "optional": true,
               "params": {"type":"object","properties":{"revision":{"type":"string"}},"required":["revision"]},
-              "result": {"type":"object","properties":{"shared":{"type":"array","items":{"type":"string"}},"used":{"type":"integer"},"limit":{"type":"integer"}},"required":["shared","used","limit"]}
+              "result": {"type":"object","properties":{"usage":{"type":"object","properties":{"complete":{"type":"boolean"},"current":{"type":"integer"},"history":{"type":"integer"},"draft":{"type":"integer"},"unmatched":{"type":"integer"}},"required":["complete","current","history","draft"]},"shared":{"type":"array","items":{"type":"string"}},"used":{"type":"integer"},"limit":{"type":"integer"}},"required":["shared","used","limit"]}
             },
             "prepareImageVersion": {
               "timeout": 120000,

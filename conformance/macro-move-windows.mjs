@@ -83,6 +83,7 @@ try{
   const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
   await page.eval('[...document.querySelectorAll("#macro-pop details")].find(d=>d.textContent.includes("固定或更新图片版本")).open=true')
   await page.wait('document.querySelector("[data-role=macro-fixed-image]")')
+  assert.ok(await page.eval('document.querySelector("[data-role=macro-fixed-image]").closest("details").textContent.includes("当前引用 0 张")'))
   await page.eval(`(()=>{
     const panel=document.querySelector('[data-role=macro-fixed-image]').closest('details')
     const transfer=new DataTransfer()

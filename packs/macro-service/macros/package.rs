@@ -23,7 +23,7 @@ const COUNT: usize = 64;
 const FIXED_LIMIT: u64 = 256 * 1024 * 1024;
 
 // 固定版本和导入批次共用配额。只枚举服务生成的目录和图片，不跟随外部路径。
-fn image_usage(parent: &Path, mut visit: impl FnMut(PathBuf)) -> Result<u64, String> {
+fn image_usage(parent: &Path, mut visit: impl FnMut(PathBuf, bool)) -> Result<u64, String> {
     if !parent.try_exists().map_err(|_| DENIED)? {
         return Ok(0);
     }
@@ -63,9 +63,10 @@ fn image_usage(parent: &Path, mut visit: impl FnMut(PathBuf)) -> Result<u64, Str
             if !info.is_file() {
                 return Err(DENIED.into());
             }
-            if key.starts_with("linked-") || (batch && stem.starts_with("linked-")) {
-                visit(file.path());
-            }
+            visit(
+                file.path(),
+                key.starts_with("linked-") || (batch && stem.starts_with("linked-")),
+            );
             total = total.saturating_add(info.len());
         }
     }
@@ -301,8 +302,10 @@ fn export(root: &Path, exchange: &Path, mut params: Value) -> Result<Value, Stri
         }
         let cancelled = AtomicBool::new(false);
         let mut shared = HashSet::new();
-        image_usage(&resource_dir(exchange)?, |path| {
-            shared.insert(path);
+        image_usage(&resource_dir(exchange)?, |path, linked| {
+            if linked {
+                shared.insert(path);
+            }
         })?;
         let mut remaining = MAX_IMAGES;
         for (i, path) in paths.iter().enumerate() {
@@ -349,12 +352,38 @@ impl Packages {
         let mut references = HashSet::new();
         strings(&current["library"]["items"], &mut references);
         let mut shared = Vec::new();
-        let used = image_usage(&resource_dir(exchange)?, |path| {
+        let mut current_count = 0usize;
+        let mut remaining = std::collections::HashMap::new();
+        let used = image_usage(&resource_dir(exchange)?, |path, linked| {
             if path.to_str().is_some_and(|s| references.contains(s)) {
-                shared.push(path);
+                current_count += 1;
+                if linked {
+                    shared.push(path);
+                }
+            } else {
+                remaining.insert(path, 0u8);
             }
         })?;
-        Ok(json!({"used":used,"limit":FIXED_LIMIT,"shared":shared}))
+        let complete = remaining.is_empty()
+            || super::library::visit_history(root, |copy, draft| {
+                let mut paths = HashSet::new();
+                strings(copy, &mut paths);
+                for path in paths {
+                    if let Some(kind) = remaining.get_mut(Path::new(path)) {
+                        *kind = (*kind).max(if draft { 1 } else { 2 });
+                    }
+                }
+            })
+            .is_ok();
+        let count = |kind| remaining.values().filter(|&&value| value == kind).count();
+        let mut usage = json!({"complete":complete,"current":current_count,"history":count(2),"draft":count(1)});
+        if complete {
+            usage["unmatched"] = json!(count(0));
+        }
+        if super::library::revision(root)?["revision"] != revision {
+            return Err(CONFLICT.into());
+        }
+        Ok(json!({"used":used,"limit":FIXED_LIMIT,"shared":shared,"usage":usage}))
     }
 
     // 客户端只交付用户此次选中的图像，不按工作区传来的路径读取磁盘。
@@ -375,7 +404,7 @@ impl Packages {
         let clean = rmt_image::decode_png(&source, &cancel)?.clean_png(&cancel)?;
         let hash = digest(&clean);
         let parent = resource_dir(exchange)?;
-        let used = image_usage(&parent, |_| {})?;
+        let used = image_usage(&parent, |_, _| {})?;
         let name = if params["shared"] == true {
             format!("linked-{}-{hash}", storage::unique())
         } else {
@@ -495,7 +524,7 @@ impl Installation {
             }
             return Ok(());
         }
-        let used = image_usage(parent, |_| {})?;
+        let used = image_usage(parent, |_, _| {})?;
         if used.saturating_add(batch.bytes.iter().map(|b| b.len() as u64).sum()) > FIXED_LIMIT {
             return Err("受管图片合计超过 256 MiB，原有图片仍保留。".into());
         }
@@ -694,6 +723,11 @@ mod tests {
         crate::contract_tests::validate("imageInventory", "result", &inventory);
         assert_eq!(inventory["shared"], json!([shared["path"]]));
         assert!(first.unwrap().is_file());
+        // 同一张图在历史中出现多次，按占用的物理文件计数。
+        assert_eq!(inventory["usage"]["current"], 1);
+        assert_eq!(inventory["usage"]["history"], 2);
+        assert_eq!(inventory["usage"]["unmatched"], 0);
+        assert_eq!(inventory["usage"]["complete"], true);
 
         // 跨库迁移仅保留包内的共享关系，目标库另建独立身份。
         let output = export(root, root, json!({"revision":saved["revision"],"images":[shared["path"]],
@@ -717,6 +751,28 @@ mod tests {
         assert_ne!(prepared["paths"][0], shared["path"]);
         assert_eq!(inventory["shared"], prepared["paths"]);
         assert!(inventory["used"].as_u64().unwrap() > 0);
+
+        // 仅冲突草稿引用的图像也要保留。历史损坏时不再提供未匹配数。
+        let path = PathBuf::from(prepared["paths"][0].as_str().unwrap());
+        let draft_path = path.with_file_name("2.png");
+        fs::copy(&path, &draft_path).unwrap();
+        book["items"][0]["steps"][0]["args"]["template_path"] = json!(draft_path);
+        let copy = super::super::library::backup_draft(destination, &book, &Value::Null).unwrap();
+        let usage = || {
+            Packages::image_inventory(destination, destination, &imported).unwrap()["usage"].clone()
+        };
+        assert_eq!(usage()["draft"], 1);
+        fs::write(
+            destination
+                .join("macros/versions")
+                .join(copy["id"].as_str().unwrap()),
+            b"broken",
+        )
+        .unwrap();
+        let incomplete = usage();
+        assert_eq!(incomplete["complete"], false);
+        assert!(incomplete.get("unmatched").is_none());
+        assert!(draft_path.is_file());
     }
 
     #[test]

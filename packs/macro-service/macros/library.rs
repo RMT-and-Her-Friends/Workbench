@@ -243,6 +243,26 @@ pub(super) fn list(root: &Path) -> Result<Value, String> {
     Ok(json!({"revision":disk.revision,"versions":entries}))
 }
 
+// 每次只解码一份保留版本。超过正常留存预算或有一份无法核对时，
+// 调用方仍可报告当前用量，但不能把其余文件推断成可清理。
+pub(super) fn visit_history(
+    root: &Path,
+    mut visit: impl FnMut(&Value, bool),
+) -> Result<(), String> {
+    let dir = directory(directory(root.join("macros"))?.join("versions"))?;
+    let entries = versions(&dir)?;
+    if entries.len() > MAX_COPIES {
+        return Err(UNAVAILABLE.into());
+    }
+    let mut budget = MAX_BYTES;
+    for entry in entries {
+        budget = budget.checked_sub(entry.bytes).ok_or(UNAVAILABLE)?;
+        let copy = version(root, &json!({"id":entry.id}))?;
+        visit(&copy, entry.reason == "draft");
+    }
+    Ok(())
+}
+
 fn version(root: &Path, params: &Value) -> Result<Value, String> {
     let dir = directory(directory(root.join("macros"))?.join("versions"))?;
     let id = params["id"].as_str().ok_or(UNAVAILABLE)?;
