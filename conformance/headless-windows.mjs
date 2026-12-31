@@ -1,7 +1,7 @@
 // 在没有插件目录的宿主中，通过同一条标准输入连接完成多次查询。
 import assert from 'node:assert/strict'
 import {execFileSync,spawnSync} from 'node:child_process'
-import {copyFileSync,cpSync,existsSync,mkdirSync,mkdtempSync,readFileSync} from 'node:fs'
+import {copyFileSync,cpSync,existsSync,writeFileSync,mkdirSync,mkdtempSync,readFileSync} from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -68,3 +68,26 @@ assert.equal(manage(['plugins.inspect',{name}])[0].enabled,false)
 assert.ok(existsSync(path.join(home,'plugins',name,'plugin.json')))
 assert.equal(existsSync(path.join(home,'webview')),false)
 console.log('无界面查看独立安装、按修订停用、同会话及重启后核对通过')
+
+// 完全离线的管理入口能核对和撤回旧安装的工具批准，无需重新启动插件。
+const policy=path.join(home,'plugins.permissions.json')
+const mode=modes=>({deny:false,restricted:[],unresolved:[],modes})
+const entry={stamp:review.stamp,default:mode({view:'approve'}),tools:{
+  'local/echo':{definition:'a'.repeat(64),policy:mode({view:'writes'})}
+}}
+writeFileSync(policy,JSON.stringify({version:3,plugins:{[name]:entry}}))
+const [saved]=manage(['tools.approvals'])
+assert.equal(saved.length,2)
+const selected=saved.find(row=>row.tool==='local/echo')
+assert.equal(selected.stamp,review.stamp)
+assert.equal(selected.source,'view')
+assert.equal(selected.mode,'writes')
+const [revoked,remaining]=manage(['tools.revoke',selected],['tools.approvals'])
+assert.equal(revoked.mode,'prompt')
+assert.deepEqual(remaining,saved.filter(row=>!row.tool))
+assert.deepEqual(manage(['tools.approvals'])[0],remaining)
+const updated=JSON.parse(readFileSync(policy)).plugins[name]
+assert.deepEqual(updated.default,entry.default)
+assert.equal(updated.tools['local/echo'].policy.modes.view,'prompt')
+assert.equal(existsSync(path.join(home,'webview')),false)
+console.log('无界面核对和撤回单项授权，重启保留插件默认策略')

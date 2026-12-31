@@ -1,5 +1,6 @@
 //! 本机管理入口只接收启动进程提供的标准输入，不启动外壳和业务服务。
 use super::{Request, tasks};
+use crate::permissions::Book;
 use crate::plugins::{Catalog, Change};
 use rmt_workbench::{deployment::Job, session::Session};
 use serde::Deserialize;
@@ -44,6 +45,8 @@ impl Management {
             "host.status" => Ok(
                 json!({"mode":"headless","minimal":cfg!(minimal_host),"version":env!("CARGO_PKG_VERSION"),"warnings":self.catalog.warnings}),
             ),
+            "tools.approvals" => Book::open(&self.home).approvals().map(Value::Array),
+            "tools.revoke" => Book::open(&self.home).revoke(command.params),
             "plugins.list" => Ok(Value::Array(
                 self.catalog
                     .plugins
@@ -98,6 +101,7 @@ pub(crate) fn trial(root: &std::path::Path) -> Result<(), Box<dyn std::error::Er
         || status["minimal"] != true
         || status["warnings"] != json!([])
         || query("plugins.list")? != json!([])
+        || query("tools.approvals")? != json!([])
         || query("tasks.snapshot")?["active"] != json!([])
         || query("host.exit")?["exiting"] != true
     {
