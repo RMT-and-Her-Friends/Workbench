@@ -1,7 +1,6 @@
 import {aiFile,macroFile} from './plugin-data.mjs'
 import {trustFixtureMacro} from './windows.mjs'
-// Upgrade a single legacy profile through the shipped UI and host. Only the
-// tool identities come from a separate, disposable instance of this build.
+// 仅供含旧聊天工作区的历史版本手动复验。当前宏升级见 macro-upgrade-windows.mjs。
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, readdir, rmdir, stat, unlink, writeFile } from 'node:fs/promises'

@@ -99,7 +99,7 @@ try{
   await boot()
   await select('child')
   await run()
-  assert.equal((await call('tools.catalog')).tools.find(t=>t.name==='read_file').policies[await policySource(page,'ai','interactive')].approval,true)
+  assert.equal((await call('tools.catalog')).tools.find(t=>t.name==='read_file').policies[await policySource(app.main,'macro','interactive')].approval,true)
   await click('security')
   const child='.security [data-macro-id="child"] '
   await click(child+role('permission-revoke'))
@@ -114,7 +114,7 @@ try{
   await wait(el(child)+'.innerText.includes("已信任")')
   await click('security-done')
   await run()
-  console.log('PASS import-only trust, repeat, restart, chat isolation, revocation and renewed trust')
+  console.log('PASS import-only trust, repeat, restart, interactive tool isolation, revocation and renewed trust')
   await ui('trace.steps=[];trace.done=[];true')
   const live=await call('macro.open')
   await Promise.all(['child',id].map((macroId,i)=>call('macro.run',{macroId,id:'parallel'+i,revision:live.revision})))

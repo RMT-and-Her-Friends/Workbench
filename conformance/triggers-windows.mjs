@@ -27,9 +27,9 @@ const items=[
     steps:[{id:'press',kind:'tool',plugin:'rmt-input',server:'input',rawName:'press_key',
       args:{window_id:{$window:title},key:'J',mode:'background',backend:'window_message',hold_ms:100}}]},
 ]
-let app
-const ui=expr=>app.main.eval(expr)
-const wait=expr=>app.main.wait(expr)
+let app,page
+const ui=expr=>page.eval(expr)
+const wait=expr=>page.wait(expr)
 const role=name=>'[data-role="'+name+'"]'
 const row=id=>'[data-macro-id="'+id+'"]'
 const el=selector=>'document.querySelector('+JSON.stringify(selector)+')'
@@ -55,6 +55,7 @@ async function save(){
 async function start(){
   assert.equal((await getTargets(port)).length,0)
   app=await launch({home,port})
+  page=await app.main.workspace('rmt-macro')
   await ui(`import('./protocol.js').then(({runtimeEvents})=>{
     window.runs={armed:[],results:[],done:[]}
     runtimeEvents.addEventListener('macro.hotkey',({detail})=>runs.armed.push(detail))
@@ -115,10 +116,10 @@ async function hotkeys(){
     const name='trigger-'+mod
     if(await ui(el(role(name))+'.checked')!==(mod!=='shift'))await click(name)
   }
-  await setValue(app.main,role('trigger-key'),'End')
+  await setValue(page,role('trigger-key'),'End')
   await click('trigger-save')
   await wait('document.querySelector("#macro-triggers[open] .mt-error")?.textContent.includes("Ctrl+Alt+End")')
-  await setValue(app.main,role('trigger-key'),'F8')
+  await setValue(page,role('trigger-key'),'F8')
   await shot('hotkey')
   await save()
   await state('keys','ready')
@@ -128,7 +129,7 @@ async function hotkeys(){
   app=undefined
   await start()
   await state('keys','ready')
-  await click('hide','.window-close[title="隐藏到系统托盘"]')
+  await app.main.eval('document.querySelector(\'.window-close[title="隐藏到系统托盘"]\').click();true')
   await until('hide to tray',()=>nativeWindow(app)==='hidden')
   await press('F8')
   await wait('runs.armed.length===1')
@@ -162,7 +163,7 @@ async function hotkeys(){
   await press('F8')
   await wait('runs.done.length===4')
   assert.deepEqual(await ui('runs.results'),[837,837])
-  console.log('PASS chat → live run, normal stop, emergency pause and explicit resume')
+  console.log('PASS live run, normal stop, emergency pause and explicit resume')
 }
 async function backgroundInput(){
   const exe=path.join(temp,'MacroReceiver.exe')
@@ -178,7 +179,7 @@ async function backgroundInput(){
       await click('trigger-enabled')
       await save()
     }
-    await click('new-chat')
+    await click('keys',row('keys'))
     await press('F8','input')
     await click('macro-live')
     const prompt=el('.mc-prompt')+'.textContent'
@@ -193,15 +194,15 @@ async function backgroundInput(){
     await wait(el(role('macro-status'))+'.dataset.state==="success"')
     await until('J released in background',()=>messages.some(line=>line.includes(' 257 74 ')))
     assert.deepEqual(messages.slice(1).map(s=>s.split(' ').slice(1,3)),[['256','74'],['257','74']])
-    console.log('PASS rebound Ctrl+Alt+F8 from chat, approved window lookup then input, background J down and up')
+    console.log('PASS rebound Ctrl+Alt+F8 from another macro, approved window lookup then input, background J down and up')
     await edit('image')
     await click('trigger-add-poll')
-    await setValue(app.main,role('trigger-tool'),'find_image')
+    await setValue(page,role('trigger-tool'),'find_image')
     await click('window picker','#macro-triggers [data-param=window_id]+.mf-pick')
     await click('monitor window approval','#macro-triggers '+role('macro-once'))
     await click('receiver','#macro-pop button[title="'+title+'"]')
     await wait(el('#macro-triggers [data-param=window_id]')+'.value==='+JSON.stringify(title))
-    assert.ok(await ui('!!'+el(role('trigger-policy')+'[data-tool="list_windows"]')))
+    assert.ok(await ui('!!'+el('#macro-triggers .mt-policy[title="rmt-desktop / list_windows"]')))
     await click('trigger-cancel')
     await wait('!document.querySelector("#macro-triggers")')
     assert.ok(!JSON.parse(await readFile(macroFile(home,'library.json'),'utf8')).items.find(i=>i.id==='image').triggers)
@@ -215,13 +216,13 @@ async function backgroundInput(){
   }
 }
 async function policy(mode){
-  await click('new-chat')
-  await click('tool-manage')
-  await setValue(app.main,role('policy-source'),await policySource(app.main),'change')
-  const selector=role('tool-policy')+'[data-tool="find_image"]'
-  await setValue(app.main,selector,mode,'change')
+  await click('security')
+  const source=await policySource(app.main)
+  await click('automation','.security button[data-tab="'+source+'"]')
+  const selector='.security '+role('tool-policy')+'[data-tool="find_image"]'
+  await setValue(page,selector,mode,'change')
   await wait('!'+el(role('tool-refresh'))+'.disabled && '+el(selector)+'.value==="'+mode+'"')
-  await ui('document.querySelector("#tool-menu").hidePopover();true')
+  await click('security-done')
 }
 async function polling(){
   const frame=path.join(temp,'frame.png'),template=path.join(temp,'marker.png')
@@ -233,17 +234,17 @@ async function polling(){
   const display=image=>replaceTestFrame(frame,image)
   await writeFile(template,hit,'base64')
   await display(hit)
+  await policy('approve')
   await edit('image')
   await click('trigger-add-poll')
-  await setValue(app.main,role('trigger-tool'),'find_image')
-  await setValue(app.main,role('trigger-interval-ms'),'500')
-  await setValue(app.main,role('trigger-edge'),'rising')
+  await setValue(page,role('trigger-tool'),'find_image')
+  await setValue(page,role('trigger-interval-ms'),'500')
+  await setValue(page,role('trigger-edge'),'rising')
   for(const [field,value] of [['path',frame],['template_path',template]])
-    await setValue(app.main,'#macro-triggers [data-param="'+field+'"]',value)
+    await setValue(page,'#macro-triggers [data-param="'+field+'"]',value)
   await click('tool permissions','#macro-triggers .mt-permissions summary')
-  const rule=role('trigger-policy')+'[data-tool="find_image"]'
-  await setValue(app.main,rule,'approve','change')
-  await wait('!'+el(role('tool-refresh'))+'.disabled && '+el(rule)+'.value==="approve"')
+  const rule='#macro-triggers .mt-policy[title="rmt-vision / find_image"] small'
+  await wait(el(rule)+'?.textContent==="可用"')
   await click('tool permissions','#macro-triggers .mt-permissions summary')
   await shot('poll')
   await save()
@@ -270,7 +271,7 @@ async function polling(){
 async function timer(){
   await edit('timer')
   await click('trigger-add-interval')
-  await setValue(app.main,role('trigger-seconds'),'2')
+  await setValue(page,role('trigger-seconds'),'2')
   await save()
   await state('timer','ready')
   await wait('runs.results.filter(x=>x===238).length>=2')
@@ -296,10 +297,10 @@ async function timer(){
   const due=new Date(Date.now()+65000)
   due.setSeconds(0,0)
   const time=[due.getHours(),due.getMinutes()].map(n=>String(n).padStart(2,'0')).join(':')
-  await setValue(app.main,role('trigger-time'),time)
+  await setValue(page,role('trigger-time'),time)
   await save()
   await state('timer','ready')
-  await app.main.wait('runs.results.length>'+count,{timeout:75000,label:'daily trigger at '+time})
+  await page.wait('runs.results.length>'+count,{timeout:75000,label:'daily trigger at '+time})
   assert.ok(Date.now()>=due.getTime(),'daily trigger ran early')
   await sleep(2200)
   assert.deepEqual(await ui('runs.results.slice('+count+')'),[238])

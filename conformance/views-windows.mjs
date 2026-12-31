@@ -102,7 +102,7 @@ try{
   assert.ok(!await ui(q(panel)+'.open'))
   assert.equal(await ui(q(stat+' textarea')+'.value'),input)
   await click(page+' '+role('extension-close'))
-  console.log('PASS panel navigation, local text and table, retained page form and chat draft')
+  console.log('PASS panel navigation, local text and table, retained page form')
 
   await button('macro-new')
   await wait(shown('#macro-workspace'))
@@ -126,7 +126,7 @@ try{
   await choose('overview')
   await wait('!'+shown(page))
   await choose('overview')
-  console.log('PASS independent sidebar, round trip from macro editor, ordinary chat navigation')
+  console.log('PASS independent sidebar, round trip from macro editor')
 
   // The ticket belongs to this exact definition and policy. No automatic retry
   // if the host revokes it while the user is reviewing the modal.

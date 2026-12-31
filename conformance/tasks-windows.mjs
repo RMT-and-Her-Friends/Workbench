@@ -59,13 +59,15 @@ const card=name=>'[data-action="'+name+'"]'+(name==='call'?':not([data-node-id="
 const field=(action,name)=>card(action)+' '+role(name)
 const row=id=>'[data-task-id="'+id+'"]'
 const el=selector=>'document.querySelector('+JSON.stringify(selector)+')'
-let app
-const ui=expr=>app.main.eval(expr)
-const wait=expr=>app.main.wait(expr)
+let app,editor,page
+const ui=expr=>page.eval(expr)
+const wait=expr=>page.wait(expr)
 async function click(selector){
+  if(selector===role('macro-tasks'))page=app.main
   const target=el(selector)
   await wait(target+'?.getClientRects().length && !'+target+'.disabled && !'+target+'.closest("[inert]")')
   await ui(target+'.click();true')
+  if(selector===role('task-close'))page=editor
 }
 async function select(id){
   const target='[data-macro-id="'+id+'"]'
@@ -78,13 +80,14 @@ async function add(name){
 }
 async function fill(selector,value,event='input'){
   await wait(el(selector)+'?.getClientRects().length')
-  assert.equal(await setValue(app.main,selector,value,event),value)
+  assert.equal(await setValue(page,selector,value,event),value)
 }
 async function prepare(){
   assert.equal((await getTargets(port)).length,0,'test port occupied')
   await mkdir(path.dirname(library))
   await writeFile(library,JSON.stringify({version:1,items}))
   app=await launch({home,port})
+  page=editor=await app.main.workspace('rmt-macro')
   await select('edit')
   await add('call')
   await fill(field('call','call-target'),'calc','change')
@@ -118,6 +121,7 @@ async function prepare(){
   steps.push(done([ref('小计'),ref('详情'),ref('已请求')]))
   await writeFile(macroFile(home,'library.json'),JSON.stringify(book))
   app=await launch({home,port})
+  page=editor=await app.main.workspace('rmt-macro')
   await select('edit')
   for(const action of ['call','task-wait','task-query','task-stop']){
     const toggle=field(action,'macro-expand')
@@ -146,7 +150,7 @@ async function run(id,count){
   await click(role('macro-run'))
   return wait('trace.tasks.length==='+count+' && trace.tasks')
 }
-const finished=id=>wait('trace.done['+JSON.stringify(id)+']')
+const finished=id=>editor.wait('trace.done['+JSON.stringify(id)+']')
 const running=id=>wait(el(row(id))+'?.dataset.state==="running"')
 const pausedRow=id=>wait(el(row(id))+'?.dataset.state==="paused"')
 async function stopped(id){
@@ -233,7 +237,7 @@ async function activeWaitTime(){
   for(const id of both)await click(row(id)+' '+role('task-resume'))
   for(const id of both)await running(id)
   await sleep(100)
-  await ui(`import('./protocol.js').then(({request})=>request('macro.shared',{op:'set',name:'短时放行',value:true}))`)
+  await editor.eval(`import('./protocol.js').then(({request})=>request('macro.shared',{op:'set',name:'短时放行',value:true}))`)
   for(const id of both){
     const result=await finished(id)
     assert.equal(result.error,null)
@@ -296,7 +300,8 @@ async function delayedStart(){
   await trustFixtureMacro(ui,'hold')
   // Deliver the protocol's timeout notification before the success reply.
   // Keep all worker events, status queries and stop requests on the real host.
-  await ui(`window.trace={tasks:[],done:{},ready:[]}
+  await ui('window.trace={tasks:[],done:{},ready:[]};true')
+  await app.main.eval(`window.trace={}
     const originalReceive=window.rmtReceive
     window.rmtReceive=msg=>{
       if(!trace.late&&msg.epoch&&msg.id&&msg.value===null){
@@ -308,22 +313,24 @@ async function delayedStart(){
       originalReceive(msg)
     };true`)
   await click(role('macro-run'))
-  await wait('trace.live&&trace.ready.length===1')
-  const id=await ui('window.rmtReceive=originalReceive;originalReceive(trace.late);trace.ready[0]')
-  await click(role('new-chat'))
-  await wait("!document.body.classList.contains('macro-mode')")
-  await ui("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));true")
+  await app.main.wait('trace.live')
+  await wait('trace.ready.length===1')
+  const id=await ui('trace.ready[0]')
+  await app.main.eval(`window.rmtReceive=originalReceive;originalReceive(trace.late)
+    document.querySelector('.workspace-tabs button:first-child').click()
+    document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));true`)
   await click(role('macro-tasks'))
   await running(id)
   await click(row(id)+' '+role('task-stop'))
   await stopped(id)
   await click(role('task-close'))
-  console.log('PASS delayed startup stays controllable and chat Escape leaves the macro running')
+  page=editor=await app.main.workspace('rmt-macro')
+  console.log('通过：延迟启动后可以控制任务，工作台中的 Esc 不会误停宏')
 }
 async function policies(){
-  await click(role('tool-manage'))
+  await click(role('security'))
   const source=await policySource(app.main)
-  await fill(role('policy-source'),source,'change')
+  await click('.security button[data-tab="'+source+'"]')
   const selector=name=>el(role('tool-policy')+'[data-source="'+source+'"][data-tool="'+name+'"]')
   const calc=selector('calculate'),delay=selector('wait')
   for(const [first,second] of [['prompt','approve'],['inherit','inherit']]){
@@ -332,17 +339,17 @@ async function policies(){
     }true`)
     await wait(`!${el(role('tool-refresh'))}.disabled && ${calc}?.value==='${first}' && ${delay}?.value==='${second}' && !${delay}.disabled`)
   }
-  await click(role('tool-done'))
+  await click(role('security-done'))
   console.log('PASS two consecutive tool permission changes saved in order')
 }
 async function approvals(){
-  await click(role('tool-manage'))
+  await click(role('security'))
   const source=await policySource(app.main)
-  await fill(role('policy-source'),source,'change')
+  await click('.security button[data-tab="'+source+'"]')
   const policy=role('tool-policy')+'[data-source="'+source+'"][data-tool="calculate"]'
   await fill(policy,'prompt','change')
   await wait('!'+el(role('tool-refresh'))+'.disabled && '+el(policy)+'.value==="prompt"')
-  await click(role('tool-done'))
+  await click(role('security-done'))
   const [first,second]=await run('ask',2)
   assert.equal((await finished(first.parentId)).error,null)
   await click(role('macro-tasks'))

@@ -10,7 +10,7 @@
 
 /* Macro workspace shares the desktop's navigation and window chrome. */
 body:not(.macro-mode) #macro-workspace,
-.macro-mode :is(body>main,[data-role=rename],[data-role=delete-chat],[data-role=macro-live]:not(.mc-other)) {display:none}
+.macro-mode :is(body>main,[data-role=macro-live]:not(.mc-other)) {display:none}
 .top :is([data-role=macro-pause],[data-role=macro-resume],[data-role=macro-stop-all]) {font-size:12px;gap:5px;flex:none;margin-right:6px}
 .top [data-role=macro-stop-all] {color:#ffa49c}
 .top [data-role=macro-stop-all] .icon {width:14px}
@@ -623,7 +623,6 @@ button[data-role$=replace-toggle][aria-expanded=true] {background:#8bdbbf16;colo
 #macro-triggers .mt-permissions p {font-size:12px;color:var(--muted);margin:5px 0 9px}
 #macro-triggers .mt-policy {display:flex;align-items:center;gap:10px;min-height:34px}
 .mt-policy span {flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.mt-policy select {background:var(--field);color:var(--text);border:1px solid var(--line);border-radius:6px;height:28px;padding:0 5px}
 #macro-triggers:has(.mc-prompt:not(:empty)) .mt-permissions {display:none}
 @media(max-height:560px),(max-width:560px) {
   #macro-triggers {padding:12px 16px}

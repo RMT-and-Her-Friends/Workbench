@@ -38,14 +38,11 @@ if (windows) {
   packs.interaction=['request_input','show_notification']
 }
 
-// The standalone and WebView checks share one expected inventory. A window
-// list appears on multiple servers but only once in the host's chat tools.
+// 多个服务可公开同一动作，宏工作区只展示一次。
 const all = [...new Set(Object.values(packs).flat())].sort()
 const flows = new Set(['repeat_count','wait_condition','while_condition','for_each','wait_duration','wait_until'])
-const chatOnly = new Set([...packs.conversation,'view_image','run_command','list_windows','list_ocr_languages'])
-export const chatTools = all.filter(name=>!flows.has(name)&&!packs.interaction?.includes(name))
-export const macroActions = all.filter(name=>!chatOnly.has(name))
-export const serverCount = Object.keys(packs).length
+const nonMacro = new Set([...packs.conversation,'view_image','run_command','list_windows','list_ocr_languages'])
+export const macroActions = all.filter(name=>!nonMacro.has(name))
 
 // Check both sides against the real MCP catalog. These are the exact changes
 // from 7e5df04 and the earlier title-only desktop probe.
@@ -100,7 +97,7 @@ function verifySavedMacro(server,tool,saved) {
 
 function verifyManifest(pack, macro) {
   const keys = names => names.map(name=>pack+'/'+name).sort()
-  const actions = packs[pack].filter(name=>!chatOnly.has(name) && !flows.has(name))
+  const actions = packs[pack].filter(name=>!nonMacro.has(name) && !flows.has(name))
   assert.deepEqual(Object.keys(macro?.tools ?? {}).sort(),keys(actions),pack+' macro actions')
   assert.deepEqual(Object.keys(macro?.flows ?? {}).sort(),keys(packs[pack].filter(name=>flows.has(name))),pack+' flows')
   for (const key of keys(actions)) assert.equal(macro.tools[key].macro,true,key)

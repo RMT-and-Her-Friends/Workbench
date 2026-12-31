@@ -40,8 +40,7 @@ export function libraryFinder({role,items,label,reveal,clear,replace}){
     if(!button)return
     const {ownerId,stepId}=button.dataset
     unmark()
-    // Changing from chat or a folder to a macro selects the action palette.
-    // Preserve the query, expanded results and scroll position across that switch.
+    // 切换到宏时会选中动作面板，保留搜索内容、展开状态和滚动位置。
     jumping=true
     try{
       if(!reveal(ownerId,stepId))return invalidate()

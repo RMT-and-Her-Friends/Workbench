@@ -20,8 +20,12 @@ createInterface({input:process.stdin}).on('line',async line=>{
   if(method==='tools/call'){
     appendFileSync(join(process.env.PLUGIN_DATA,'calls.jsonl'),JSON.stringify(params)+'\n')
     if(params.name==='review'){
-      const choices=params.arguments.context.candidates
-      result={content:[],structuredContent:{summary:'整理重复输入',suggestions:choices.slice(0,1).map(c=>({id:c.id,reason:'插件建议'}))}}
+      const {candidates,events}=params.arguments.context
+      // 录制用例按用户勾选的上下文验证无效候选与取消，控件修复只建议指定按钮。
+      const target=events?candidates[0]:candidates.find(c=>c.title.includes('secondButton'))
+      const choice=events?.some(e=>e.detail)?'unknown':target?.id
+      if(events?.some(e=>e.control))await sleep(3000)
+      result={content:[],structuredContent:{summary:'整理重复输入',suggestions:choice?[{id:choice,reason:'插件建议'}]:[]}}
     }else{
       const cursor=params.arguments.cursor
       result={content:[],structuredContent:{cursor:cursor?'2':'1',

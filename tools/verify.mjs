@@ -49,16 +49,14 @@ if (!flags.quick&&!changed&&plugin===undefined) {
   process.env.RMT_WORKBENCH_EXE=path.join(output,process.platform==='win32'?'rmt-workbench.exe':'rmt-workbench')
   run(process.execPath,'conformance/mcp-interop.mjs',...(release ? [] : ['--debug']))
   if (process.platform === 'win32') {
-    run(process.execPath, 'conformance/scope-baseline-windows.mjs')
     run(process.execPath, 'conformance/source-policy-windows.mjs')
-    run(process.execPath, 'conformance/upgrade-windows.mjs')
+    // scope-baseline 与旧资料整包升级需配套的历史版，不能用当前构建替代。
     run(process.execPath, 'conformance/macro-upgrade-windows.mjs')
     run(process.execPath, 'conformance/onboarding-windows.mjs')
     run(process.execPath, 'conformance/task-center-windows.mjs')
     run(process.execPath, 'conformance/task-plugin-windows.mjs')
     run(process.execPath, 'conformance/workspace-plugins-windows.mjs')
     run(process.execPath, 'conformance/commands-windows.mjs')
-    run(process.execPath, 'conformance/mcp-windows.mjs')
     run(process.execPath, 'conformance/journal-windows.mjs')
     run(process.execPath, 'conformance/action-windows.mjs')
     run(process.execPath, 'conformance/expand-windows.mjs')
@@ -107,7 +105,6 @@ if (!flags.quick&&!changed&&plugin===undefined) {
     run(process.execPath, 'conformance/organize-windows.mjs')
     // Real mouse and keyboard input is opt-in, even for a private fixture.
     if (flags.automation) {
-      run(process.execPath, 'conformance/automation-windows.mjs')
       run(process.execPath, 'conformance/record-windows.mjs')
     }
     run(process.execPath, 'conformance/single-instance-windows.mjs')

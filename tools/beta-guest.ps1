@@ -31,10 +31,9 @@ if (Test-Path -LiteralPath .\rmt-input-test.exe) {
     $env:RMT_SANDBOX_FOCUS='1'
     Invoke-Check functions node.exe 'conformance/record-windows.mjs --probe-f8'
     Invoke-Check record node.exe 'conformance/record-windows.mjs'
-    Invoke-Check automation node.exe 'conformance/automation-windows.mjs --input-only'
     Invoke-Check triggers node.exe 'conformance/triggers-windows.mjs'
 }
-foreach ($test in 'ai','ai-recovery','delivery','task-center','calendar','parallel-macros','recovery','onboarding','views','upgrade','profile','endurance') {
+foreach ($test in 'task-center','calendar','parallel-macros','recovery','onboarding','views','macro-upgrade','profile','endurance') {
     Invoke-Check $test node.exe "conformance/$test-windows.mjs"
 }
 Add-Content -LiteralPath $results -Value 'FINISHED - check every exit code and both Rust test counts'

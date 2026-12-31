@@ -319,7 +319,7 @@ button.onclick = async () => {
 
 ### 核对写入与启动
 
-[原生 SDK](../sdk/native/receipts.rs)提供 `Write::begin`、`run`、`publish` 和 `status`。同一存储入口串行核对操作 ID、业务对象、请求摘要和基准修订。先记录提交意图和暂存数据，再发布正文。重复提交同一编号被拒绝。`write-receipts.json` 保留最近 256 条、最长 30 天的详细证据。清理后用分桶的已消费编号防止复用。回执文件和正文必须一起备份。中断和清理边界见[验收说明](平台架构第二轮验收.md)。
+[原生 SDK](../sdk/native/receipts.rs)提供 `Write::begin`、`run`、`publish` 和 `status`。同一存储入口串行核对操作 ID、业务对象、请求摘要和基准修订。先记录提交意图和暂存数据，再发布正文。重复提交同一编号被拒绝。`write-receipts.json` 保留最近 256 条、最长 30 天的详细证据。清理后用分桶的已消费编号防止复用。回执文件和正文必须一起备份。中断和清理边界见[验收说明](https://github.com/RMT-and-Her-Friends/Workbench/blob/960d08e2b9e81888eeda8e29429c84f9df10fcae/docs/平台架构第二轮验收.md)。
 
 [宏编辑器](../packs/macro/editor-state.js)通过 `writeStatus({operationId})` 核对原操作。`committed` 返回修订及必要结果，`current:false` 时不能用旧结果覆盖当前版本。`failed` 携带 `code` 和 `error`。`unknown` 且已过期或证据损坏时保留编辑并人工核对。旧服务无持久证据时，对话仅在允许的范围内比对完整快照。共享变量等未随正文提交的状态需另行恢复。
 

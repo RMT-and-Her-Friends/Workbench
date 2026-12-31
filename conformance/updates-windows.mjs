@@ -1,4 +1,4 @@
-import {aiFile,macroFile} from './plugin-data.mjs'
+import {macroFile} from './plugin-data.mjs'
 import {packageUI} from '../tools/stage-plugins.mjs'
 // No production signing keys, user profile or live install. Exercise the real
 // WebView2 file control and ship a distinct index to catch mixed asset sources.
@@ -213,7 +213,7 @@ async function signedUpdates(){
   await copyFile(original,process.env.RMT_WORKBENCH_EXE)
   const basic=path.join(bin,'plugins','rmt-basic')
   await cp(path.join(path.dirname(original),'plugins','rmt-basic'),basic,{recursive:true})
-  for(const name of ['rmt-workbench-ui.zip','rmt-macro-service','rmt-ai-service','rmt-chat.zip','rmt-macro.zip']){
+  for(const name of ['rmt-workbench-ui.zip','rmt-macro-service','rmt-macro.zip']){
     await cp(path.join(path.dirname(original),'plugins',name),path.join(bin,'plugins',name),{recursive:true})
   }
   const first=(await read(path.join(basic,'plugin.json'))).version
@@ -324,12 +324,6 @@ async function signedUpdates(){
   await choose(a)
   await confirm()
   assert.ok((await status()).ui.builtin)
-  // Make only the isolated chat store unavailable on first launch of the signed UI.
-  await app.close()
-  app=null
-  const chats=aiFile(home,'chats'),saved=chats+'.saved'
-  await rename(chats,saved)
-  await writeFile(chats,'offline fixture',{flag:'wx'})
   await start()
   assert.equal(await ui('document.documentElement.dataset.fixture'),'100.0.1')
   assert.equal((await status()).frontend.installedVersion,'100.0.1')
@@ -337,17 +331,9 @@ async function signedUpdates(){
   await button('close')
   const editor=await app.main.workspace('rmt-macro')
   await editor.wait('!'+q(role('macro-check-tools'))+'.disabled')
-  const chat=await app.main.workspace('rmt-chat')
-  await chat.wait(q('.welcome h1')+'.textContent==="无法打开对话"')
-  assert.equal(await chat.eval(q(role('composer'))+'.disabled'),true)
-  await rm(chats)
-  await rename(saved,chats)
-  await click('retry-chat','.suggestions button[title="重新加载"]',chat)
-  await chat.wait('!'+q(role('composer'))+'.disabled && !!'+q('.suggestions [data-prompt]'))
-  assert.notEqual(await chat.eval(q('.welcome h1')+'.textContent'),'无法打开对话')
   await start()
   assert.equal(await ui('document.documentElement.dataset.fixture'),'100.0.1')
-  console.log('PASS unavailable chats do not roll back the signed UI, retry restores the composer')
+  console.log('通过：签名外壳能加载宏工作区，重启后仍使用已安装版本')
   assert.equal((await plugin('rmt-basic')).enabled,false)
   await button('frontend')
   await choose(b)

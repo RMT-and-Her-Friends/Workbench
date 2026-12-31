@@ -14,7 +14,6 @@
     "build:services": "node tools/service-packages.mjs build",
     "test:services": "node tools/service-packages.mjs test",
     "build:reader": "cargo build -p rmt-reader --locked && node tools/stage-optional.mjs --reader",
-    "test:reader:e2e": "node conformance/reader-windows.mjs",
     "build:optional": "cargo build -p rmt-spreadsheet -p rmt-reader -p rmt-browser-view --locked && npm ci --prefix packs/browser --omit=dev --ignore-scripts --no-audit --no-fund && node tools/stage-optional.mjs",
     "package:ui-plugin": "node tools/stage-plugins.mjs --ui",
     "package:optional": "node tools/check-release-versions.mjs && cargo build -p rmt-spreadsheet -p rmt-reader -p rmt-browser-view --release --locked && npm ci --prefix packs/browser --omit=dev --ignore-scripts --no-audit --no-fund && node tools/package-windows.mjs --optional",
@@ -53,7 +52,6 @@
     "test:recovery:e2e": "node conformance/recovery-windows.mjs",
     "test:trigger-gate:e2e": "node conformance/trigger-gate-windows.mjs",
     "test:mcp": "node conformance/mcp-interop.mjs",
-    "test:mcp:e2e": "node conformance/mcp-windows.mjs",
     "test:journal:e2e": "node conformance/journal-windows.mjs",
     "test:action:e2e": "node conformance/action-windows.mjs",
     "test:expand:e2e": "node conformance/expand-windows.mjs",
@@ -99,7 +97,6 @@
     "test:organize:e2e": "node conformance/organize-windows.mjs",
     "test:macros:e2e": "node conformance/macros-windows.mjs",
     "test:triggers:e2e": "node conformance/triggers-windows.mjs",
-    "test:automation:e2e": "node conformance/automation-windows.mjs",
     "test:single-instance:e2e": "node conformance/single-instance-windows.mjs",
     "verify": "node tools/verify.mjs"
   }

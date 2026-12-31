@@ -1,11 +1,11 @@
-// Real macro worker and UI Automation provider. Only a loopback model stub.
-import {macroFile} from './plugin-data.mjs'
+// 实际宏服务、UI 自动化提供方和本地只读辅助插件。
+import {fixtureData,macroFile} from './plugin-data.mjs'
 import assert from 'node:assert/strict'
 import {execFileSync,spawn} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
 import {once} from 'node:events'
 import {copyFile,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
-import {createServer} from 'node:http'
+import {workspaceManagement} from './workspace-management.mjs'
 import os from 'node:os'
 import path from 'node:path'
 import {createInterface} from 'node:readline'
@@ -19,20 +19,8 @@ const title='RMT UIA '+randomUUID()
 const secret=randomUUID()
 const text='若梦兔 42'
 const signals=[]
-const requests=[]
-const model=createServer(async(req,res)=>{
-  const chunks=[]
-  for await(const chunk of req)chunks.push(chunk)
-  const body=JSON.parse(Buffer.concat(chunks))
-  requests.push(body)
-  const payload=body.messages.at(-1).content
-  const context=JSON.parse(typeof payload==='string'?payload:payload[0].text)
-  const id=context.candidates.find(c=>c.title.includes('secondButton'))?.id
-  const content=JSON.stringify({summary:'目标已改名',suggestions:[{id,reason:'目标分组中的按钮'}]})
-  res.writeHead(200,{'Content-Type':'text/event-stream'})
-  res.end('data: '+JSON.stringify({choices:[{index:0,delta:{content},finish_reason:null}]})+'\n\ndata: [DONE]\n\n')
-})
-let fixture,app
+let fixture,app,page
+const requests=async()=>(await readFile(path.join(fixtureData(home,'probe'),'calls.jsonl'),'utf8')).trim().split('\n').map(line=>JSON.parse(line))
 
 async function receiver(){
   const framework=path.join(process.env.SystemRoot,'Microsoft.NET','Framework64','v4.0.30319')
@@ -74,28 +62,28 @@ const failures=[
   [macro('密码框',tool('set_control_value',{automation_id:'secret',value:'blocked'})),/未找到/]
 ]
 
-const ui=expression=>app.main.eval(expression)
+const ui=expression=>page.eval(expression)
 async function click(selector){
   const el='document.querySelector('+JSON.stringify(selector)+')'
-  await app.main.wait(el+'?.getClientRects().length && !'+el+'.disabled && !'+el+'.closest("[inert]")')
+  await page.wait(el+'?.getClientRects().length && !'+el+'.disabled && !'+el+'.closest("[inert]")')
   await ui(el+'.click();true')
 }
 async function picker(){
   await click('[data-macro-id="'+actions.id+'"]')
   const card='[data-action=invoke_control]'
   const pick=card+' [data-role=macro-pick-control]'
-  await app.main.wait('document.querySelector("'+card+'")')
+  await page.wait('document.querySelector("'+card+'")')
   if(!await ui('document.querySelector("'+pick+'")?.getClientRects().length'))
     await click(card+' [data-role=macro-expand]')
   await ui('window.trace={events:[]};true')
   await click(pick)
   for(const name of ['list_windows','list_controls']){
-    await app.main.wait('trace.events.at(-1)?.step.name==="'+name+'" && trace.events.at(-1)?.step.state==="approval"')
+    await page.wait('trace.events.at(-1)?.step.name==="'+name+'" && trace.events.at(-1)?.step.state==="approval"')
     await click('[data-role=macro-once]')
   }
   const search='#macro-pop[open] [data-role=macro-control-search]'
   const options='#macro-pop[open] [data-role=macro-control-option]'
-  await app.main.wait('document.querySelector("'+search+'")?.getClientRects().length')
+  await page.wait('document.querySelector("'+search+'")?.getClientRects().length')
   // The picker receives all entries. A normal run's display preview can be clipped.
   const tree=await ui('trace.events.find(e=>Array.isArray(e.controls))')
   assert.equal(tree.truncated,false)
@@ -118,7 +106,7 @@ async function picker(){
   await ui('(()=>{const s=document.querySelector("'+search+'");s.value="secondButton";s.dispatchEvent(new Event("input"))})()')
   assert.equal(await ui('document.querySelectorAll("'+options+':not([hidden])").length'),1)
   await click(options+'[data-automation-id=secondButton]')
-  await app.main.wait('document.querySelector("'+card+' [data-param=automation_id]")?.value==="secondButton"')
+  await page.wait('document.querySelector("'+card+' [data-param=automation_id]")?.value==="secondButton"')
   const chain=JSON.parse(await ui('document.querySelector("'+card+' [data-param=ancestors]").value'))
   assert.ok(chain.length)
   assert.equal(chain.at(-1).automation_id,'second')
@@ -154,7 +142,7 @@ async function run(item,expectedError,beforeApproval){
     if(failed){
       assert.ok(expectedError,'unexpected repair panel for '+item.name)
       await click('[data-role=repair-fail]')
-      await app.main.wait('trace.done')
+      await page.wait('trace.done')
       break
     }
     if(!prompt){await sleep(50);continue}
@@ -205,8 +193,6 @@ async function duplicateDuringApproval(){
 }
 
 async function repair(){
-  const base='http://127.0.0.1:'+model.address().port+'/v1'
-  await ui(`import('./protocol.js').then(({request})=>request('ai.configure',{base:'${base}',model:'test',key:''}))`)
   const role=name=>'[data-role='+name+']'
   const fix=async name=>{
     await click(role('repair-'+name))
@@ -221,17 +207,12 @@ async function repair(){
   const saved=async()=>JSON.parse(await readFile(macroFile(home,'library.json'),'utf8')).items.find(m=>m.id===broken.id).steps[1]
   const advance=async expression=>{
     for(let i=0;i<12;i++){
-      const state=await app.main.wait('('+expression+')?"done":document.querySelector(".mc-prompt .mc-consent:not([inert]) [data-role=macro-once]")?"approve":false')
+      const state=await page.wait('('+expression+')?"done":document.querySelector(".mc-prompt .mc-consent:not([inert]) [data-role=macro-once]")?"approve":false')
       if(state==='done')return
       await click(role('macro-once'))
     }
     assert.fail('unexpected approvals')
   }
-  await ui('document.querySelector("[data-role=tool-manage]").click();true')
-  await ui('document.querySelector("details[data-role=plugins]").open=true')
-  await click('button[data-plugin=probe][data-role=plugin-enable]')
-  await app.main.wait('document.querySelector("button[data-plugin=probe][data-role=plugin-disable]")')
-  await ui('document.querySelector("#tool-menu").hidePopover();true')
   await click('[data-macro-id="'+broken.id+'"]')
   await ui('window.trace={events:[],faults:[],runs:[]};true')
   await ui(`import('./protocol.js').then(({runtimeEvents})=>{
@@ -246,39 +227,30 @@ async function repair(){
   const runId=await ui('trace.faults[0].id')
   assert.equal(await ui('trace.faults[1].id'),runId)
   await fix('edit')
-  await setValue(app.main,'.mc-repair '+role('target-control'),'Modified')
+  await setValue(page,'.mc-repair '+role('target-control'),'Modified')
   await fix('reset')
   assert.equal(await ui('document.querySelector(".mc-repair [data-role=target-control]").value'),'Old Apply')
   // A second miss must open the new locator. Undo after a successful fix
   // restores the original tool, not the intermediate unsuccessful target.
-  await setValue(app.main,'.mc-repair '+role('target-control'),'Still missing')
+  await setValue(page,'.mc-repair '+role('target-control'),'Still missing')
   await fix('apply')
   await advance('trace.faults.length===3')
   await fix('edit')
   assert.equal(await ui('document.querySelector(".mc-repair [data-role=target-control]").value'),'Still missing')
-  await fix('ai')
+  await fix('assist')
   await fix('controls')
   await advance('document.querySelector(".mr-analysis pre")?.textContent.includes("secondButton")')
-  assert.equal(requests.length,0)
-  const provider='document.querySelector("[data-role=repair-provider]")'
-  await ui(provider+'.selectedIndex=1;'+provider+'.dispatchEvent(new Event("change"));true')
+  await page.wait('document.querySelector("[data-role=repair-provider]")?.selectedOptions[0]?.textContent.includes("probe")')
   await fix('send')
-  await app.main.wait('document.querySelector(".mr-suggestion")?.textContent.includes("插件建议")')
-  assert.equal(requests.length,0)
-  await setValue(app.main,role('repair-provider'),'ai','change')
-  await fix('capture')
-  await app.main.wait('document.querySelector(".mr-analysis img")?.naturalWidth>0')
-  assert.equal(requests.length,0)
-  await fix('send')
-  await app.main.wait('document.querySelector(".mr-suggestion")?.textContent.includes("目标分组")')
-  assert.equal(requests.length,1)
-  const [context,image]=requests[0].messages.at(-1).content
-  const records=await ui(`import('./protocol.js').then(({request})=>request('journal.list',{trace:'${runId}',itemId:'${broken.id}'})).then(log=>log.items)`)
-  assert.ok(records.some(r=>r.source==='ai'&&r.detail?.operation==='repair'&&r.detail.provider==='model'))
-  assert.ok(records.some(r=>r.source==='mcp'&&r.detail?.name==='invoke_control'))
+  await page.wait('document.querySelector(".mr-suggestion")?.textContent.includes("插件建议")')
+  const calls=await requests()
+  assert.equal(calls.length,1)
+  const context=JSON.stringify(calls[0].arguments.context)
+  assert.ok(context.includes('secondButton'))
+  assert.ok(!context.includes(secret)&&!context.includes('before')&&!context.includes('private-note-81539'))
+  const records=await app.main.eval(`import('./protocol.js').then(({request})=>request('journal.list',{trace:'${runId}',itemId:'${broken.id}'})).then(log=>log.items)`)
+  assert.ok(records.some(r=>r.source==='macro'&&r.detail?.name==='invoke_control'))
   assert.doesNotMatch(JSON.stringify(records),/Still missing|data:image|Old Apply|private-note-81539/)
-  assert.match(image.image_url.url,/^data:image\/png;base64,/)
-  assert.ok(!context.text.includes(secret)&&!context.text.includes('before')&&!context.text.includes('private-note-81539'))
   await fix('accept')
   await click('.mc-repair '+role('target-test'))
   await advance('document.querySelector(".mc-repair [data-role=target-result]")?.textContent.includes("未点击")')
@@ -306,7 +278,7 @@ async function repair(){
   await click(role('macro-redo'))
   await until('redo manual rollback',async()=>(await saved()).args?.name==='Old Apply')
   assert.deepEqual(signals,[signal('before'),'CLICK second',signal('after')])
-  console.log('PASS retry in place, local plugin, optional screenshot + control suggestions, read-only preview, apply, continue and undo')
+  console.log('PASS retry in place, local plugin, control suggestions, read-only preview, apply, continue and undo')
   signals.length=0
   await click('[data-macro-id="'+parent.id+'"]')
   await click(role('macro-debug'))
@@ -319,7 +291,7 @@ async function repair(){
   await click('.mc-repair '+role('target-pick-control'))
   await advance('document.querySelector("[data-role=macro-control-option][data-automation-id=secondButton]")')
   await click('[data-role=macro-control-option][data-automation-id=secondButton]')
-  await app.main.wait('document.querySelector(".mc-repair [data-role=target-control]")?.value==="Apply"')
+  await page.wait('document.querySelector(".mc-repair [data-role=target-control]")?.value==="Apply"')
   await fix('apply')
   await advance('trace.runs.some(r=>r.id==="'+nested.id+'")')
   assert.equal(await ui('trace.runs.find(r=>r.id==="'+nested.id+'").error'),null)
@@ -330,7 +302,7 @@ async function repair(){
   })
   await until('child invocation',()=>signals.length===1)
   assert.deepEqual(signals,['CLICK second'])
-  assert.equal(requests.length,1)
+  assert.deepEqual(await requests(),calls)
   console.log('PASS debugging a synchronous child, picking a control manually, and saving to the correct macro despite equal step IDs')
 }
 
@@ -338,8 +310,8 @@ async function searchEditor(){
   await click('[data-macro-id="'+target.id+'"]')
   await click('[data-macro-tool=target]')
   const field=key=>'[data-role=target-search] [data-param="'+key+'"]'
-  const put=(key,value)=>setValue(app.main,field(key),String(value))
-  const set=(key,value)=>setValue(app.main,'[data-role=target-'+key+']',value)
+  const put=(key,value)=>setValue(page,field(key),String(value))
+  const set=(key,value)=>setValue(page,'[data-role=target-'+key+']',value)
   const saved=async()=>{
     const {items}=JSON.parse(await readFile(macroFile(home,'library.json'),'utf8'))
     return items.find(m=>m.id===target.id).steps[0]?.locators[0]
@@ -381,17 +353,17 @@ async function searchEditor(){
 async function locate(){
   await searchEditor()
   const role=key=>'[data-role=target-'+key+']'
-  const set=(key,value)=>setValue(app.main,role(key),value)
+  const set=(key,value)=>setValue(page,role(key),value)
   const result='document.querySelector("[data-role=target-result]").textContent'
   const test=async names=>{
     await ui('window.trace={events:[]};true')
     await click(role('test'))
     for(const [index,name] of names.entries()){
-      await app.main.wait('trace.done||trace.events.filter(e=>e.step.state==="approval").length>'+index+'||!document.querySelector("[data-role=target-test]").disabled')
+      await page.wait('trace.done||trace.events.filter(e=>e.step.state==="approval").length>'+index+'||!document.querySelector("[data-role=target-test]").disabled')
       assert.equal(await ui('trace.events.at(-1)?.step.name'),name,await ui(result))
       await click('[data-role=macro-once]')
     }
-    await app.main.wait('!document.querySelector("[data-role=target-test]").disabled')
+    await page.wait('!document.querySelector("[data-role=target-test]").disabled')
     return ui(result)
   }
   await set('type','relative')
@@ -427,11 +399,11 @@ async function locate(){
   await set('control','Missing')
   await click(role('add'))
   const second='.mt-locator + .mt-locator '
-  await setValue(app.main,second+role('type'),'control')
+  await setValue(page,second+role('type'),'control')
   await click(second+role('pick-control'))
   for(let i=0;i<2;i++)await click('[data-role=macro-once]')
   await click('[data-role=macro-control-option][data-automation-id=secondButton]')
-  await app.main.wait('document.querySelectorAll("[data-role=target-control]")[1]?.value==="Apply"')
+  await page.wait('document.querySelectorAll("[data-role=target-control]")[1]?.value==="Apply"')
   await click(second+role('up'))
   assert.equal(await ui('document.querySelector("[data-role=target-control]").value'),'Apply')
   await click(role('down'))
@@ -450,11 +422,11 @@ async function locate(){
   await ui('window.trace={events:[]};true')
   await click('[data-role=macro-run]')
   for(const [index,name] of ['list_windows','find_control','find_control','invoke_control'].entries()){
-    await app.main.wait('trace.done||trace.events.filter(e=>e.step.state==="approval").length>'+index)
+    await page.wait('trace.done||trace.events.filter(e=>e.step.state==="approval").length>'+index)
     assert.equal(await ui('trace.events.at(-1)?.step.name'),name,JSON.stringify(await ui('trace.events.map(e=>[e.step.name,e.step.state])')))
     await click('[data-role=macro-once]')
   }
-  await app.main.wait('trace.done?.error===null')
+  await page.wait('trace.done?.error===null')
   await until('single fallback click',()=>signals.length)
   assert.deepEqual(signals.splice(0),['CLICK second'])
   console.log('PASS desktop relative preview, ambiguous stop, ordered control fallback, read-only test and exactly one invocation')
@@ -468,9 +440,9 @@ async function suite(){
   }))
   if(process.env.RMT_TARGET_EDITOR_ONLY==='1'){
     app=await launch({home,port})
+    page=await app.main.workspace('rmt-macro')
     return searchEditor()
   }
-  await new Promise(resolve=>model.listen(0,'127.0.0.1',resolve))
   const plugin=path.join(home,'plugins','probe'),schema='https://agent-plugins.org/schemas/1.1.0/'
   await mkdir(plugin,{recursive:true})
   await copyFile(path.join(root,'conformance','fixtures','record.mjs'),path.join(plugin,'record.mjs'))
@@ -483,6 +455,8 @@ async function suite(){
   }))
   await receiver()
   app=await launch({home,port})
+  await workspaceManagement(app).toggle('probe',true)
+  page=await app.main.workspace('rmt-macro')
   await ui(`import('./protocol.js').then(({runtimeEvents})=>{
     runtimeEvents.addEventListener('macro.step',({detail})=>trace.events.push(detail))
     runtimeEvents.addEventListener('macro.done',({detail})=>{trace.done=detail})
@@ -516,7 +490,6 @@ async function suite(){
   }
 }
 try{await suite()}finally{
-  if(model.listening)model.close()
   if(fixture&&fixture.exitCode===null)fixture.kill()
   try{await app?.close()}finally{
     assert.equal(path.dirname(temp),path.resolve(os.tmpdir()))
