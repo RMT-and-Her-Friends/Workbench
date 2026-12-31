@@ -27,7 +27,8 @@
           "services.registration.v1",
           "services.shapes.v2",
           "services.storage.v1",
-          "tasks.admission.v1"
+          "tasks.admission.v1",
+          "tasks.indicator.v1"
         ]
       },
       "runtimeService": {

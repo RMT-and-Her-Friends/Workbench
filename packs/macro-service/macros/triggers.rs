@@ -529,11 +529,10 @@ impl Scheduler {
     }
 
     #[cfg(any(windows, test))]
-    pub(super) fn set_recording(&mut self, recording: bool) -> bool {
+    pub(super) fn set_recording(&mut self, recording: bool, running: bool) -> bool {
         let was_paused = self.paused();
         self.recording = recording;
-        // Recording and active runs are mutually exclusive.
-        self.update_pause(was_paused, false);
+        self.update_pause(was_paused, running);
         self.emergency
     }
 
@@ -1794,7 +1793,7 @@ mod tests {
                 let mut scheduler = Scheduler::default();
                 scheduler.configure(vec![timer()], false);
                 scheduler.pause(before, false);
-                scheduler.set_recording(true);
+                scheduler.set_recording(true, false);
                 scheduler.configure(vec![timer()], false);
                 assert!(!scheduler.active());
                 if during {
@@ -1805,7 +1804,7 @@ mod tests {
                     scheduler.reload();
                     scheduler.configure(vec![timer()], false);
                 } else {
-                    scheduler.set_recording(false);
+                    scheduler.set_recording(false, false);
                 }
                 assert_eq!(scheduler.paused(), before || during);
                 assert_eq!(scheduler.active(), !before && !during);

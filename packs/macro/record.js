@@ -232,7 +232,7 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
         h('p','mr-consent','“全部录制”会勾选所有可用项，包括截图和插件事件源。仅本次有效，跳过已识别的密码框。'),
         sources)
       scopes()
-      footer.replaceChildren(h('small','','录制期间暂停触发器'),discard,start)
+      footer.replaceChildren(h('small','','录制需持续提示。暂停新触发，已有宏继续运行，模拟输入可能被录入。'),discard,start)
     }catch(error){warning.textContent=detail(error)}
   }
   setup()

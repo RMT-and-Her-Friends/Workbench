@@ -589,24 +589,11 @@ impl Manager {
         use std::sync::mpsc::RecvTimeoutError;
         loop {
             #[cfg(windows)]
-            if self.recording.is_some() {
-                let request = requests.recv_timeout(Duration::from_millis(15));
-                self.interrupted(&emit);
-                self.record_tick(&emit);
-                match request {
-                    Ok(raw) => return Some(raw),
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => return None,
-                }
-            }
+            self.record_tick(&emit);
             if let Some(snapshot) = self.shared.update() {
                 emit("macro.shared", snapshot);
             }
-            if !self.triggers.listening()
-                && !self.triggers.reserved()
-                && self.runs.by_id.is_empty()
-                && !self.runs.tasks.running()
-            {
+            if !self.triggers.listening() && !self.updating_blocked() && !self.triggers.reserved() {
                 self.triggers.arm(false);
                 return requests.recv().ok();
             }

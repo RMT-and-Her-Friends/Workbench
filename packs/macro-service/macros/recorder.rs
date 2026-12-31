@@ -14,6 +14,7 @@ use track::Precision;
 use super::{Manager, key};
 use crate::domain::{Entry, window_session};
 use crate::mcp::Registry;
+use crate::native::tasks::{Control, Description, Outcome, Progress, Task};
 use rmt_window::Target;
 use serde_json::{Value, json};
 use std::{
@@ -588,7 +589,12 @@ impl Drop for Session {
 }
 
 impl Session {
-    fn start(params: &Value, tools: Vec<Entry>, session: &'static str) -> Result<Self, String> {
+    fn start(
+        params: &Value,
+        tools: Vec<Entry>,
+        session: &'static str,
+        admit: impl FnOnce(&Arc<AtomicBool>) -> Result<Option<Task>, String>,
+    ) -> Result<Self, String> {
         let id = key(&params["id"])?.to_owned();
         let window_id = params["windowId"]
             .as_str()
@@ -679,10 +685,26 @@ impl Session {
             frames,
             data: Mutex::new(Data::new()),
         });
+        // 启动任何观察线程前，宿主必须确认持续提示。任务由采集线程持有到观察者全部退出。
+        let task = admit(&state.stop)?;
         let worker_state = state.clone();
         let worker = thread::Builder::new()
             .name("macro-recorder".into())
-            .spawn(move || worker_state.run(sources))
+            .spawn(move || {
+                if !worker_state.stop.load(Ordering::Acquire) {
+                    worker_state.run(sources);
+                }
+                if let Some(task) = task {
+                    let error = worker_state.data().error.clone();
+                    if task.stop_requested() {
+                        task.finish(Outcome::Stopped, "录制已停止");
+                    } else if error.is_some() {
+                        task.finish(Outcome::Error, "录制中断，请核对草稿");
+                    } else {
+                        task.finish(Outcome::Success, "采集已结束");
+                    }
+                }
+            })
             .map_err(|_| "无法启动录制。")?;
         Ok(Self {
             id,
@@ -706,7 +728,7 @@ impl Manager {
     pub(crate) fn interrupt_recording(&mut self, emergency: bool) {
         if let Some(session) = &mut self.recording {
             if emergency {
-                self.triggers.pause(true, false);
+                self.triggers.pause(true, self.runs.running());
             }
             session.state.stop(Some(
                 if emergency {
@@ -722,7 +744,7 @@ impl Manager {
         let session = self.recording.take().ok_or(STALE)?;
         self.triggers.stops.recording(None);
         session.state.stop(None);
-        self.triggers.set_recording(false);
+        self.triggers.set_recording(false, self.runs.running());
         Ok(session)
     }
 
@@ -749,16 +771,50 @@ impl Manager {
             return Ok(observe::options(&registry.recording_entries()));
         }
         if op == "start" {
-            if self.recording.is_some() || !self.runs.by_id.is_empty() || self.runs.tasks.running()
-            {
-                return Err("请先结束当前录制、窗口选择或正在运行的宏。".into());
+            if self.recording.is_some() || self.runs.busy(None) {
+                return Err("请先结束当前录制或窗口选择。".into());
             }
-            // A shared event source's cursor is meaningful only on the connection
-            // that issued it. Pin that connection when starting the session.
-            let mut session =
-                Session::start(params, registry.recording_entries(), window_session()?)?;
-            self.triggers.stops.recording(Some(&session.state.stop));
-            session.emergency = self.triggers.set_recording(true);
+            let client = match self.runs.tasks.admission {
+                super::tasks::Admission::Connected(client) => client.require_indicator()?,
+                #[cfg(test)]
+                super::tasks::Admission::Local => return Err("录制需要持续提示。".into()),
+            };
+            let stops = &self.triggers.stops;
+            let mut session = Session::start(
+                params,
+                registry.recording_entries(),
+                window_session()?,
+                |stop| {
+                    stops.recording(Some(stop));
+                    if !stops.can_resume(params["emergencyVersion"].as_u64()) {
+                        return Err("已急停，请重新发起录制。".into());
+                    }
+                    let signal = stop.clone();
+                    let id = rmt_runtime::token().map_err(|_| "无法创建录制任务。")?;
+                    let task = client.admit(
+                        &id,
+                        Description::new("宏录制", "录制"),
+                        stop,
+                        Duration::from_secs(5),
+                        move |action| {
+                            if action == Control::Stop {
+                                signal.store(true, Ordering::Release)
+                            }
+                        },
+                    )?;
+                    if stop.load(Ordering::Acquire)
+                        || !task.update(Progress {
+                            stage: Some("正在录制"),
+                            ..Default::default()
+                        })
+                    {
+                        task.finish(Outcome::Stopped, "录制未开始");
+                        return Err("录制已取消或持续提示不可用。".into());
+                    }
+                    Ok(Some(task))
+                },
+            )?;
+            session.emergency = self.triggers.set_recording(true, self.runs.running());
             let status = session.status();
             self.recording = Some(session);
             emit("macro.triggers", self.triggers.status());
@@ -800,6 +856,32 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_recording_requires_an_indicator_before_capture() {
+        let root = std::env::temp_dir().join(rmt_runtime::storage::unique());
+        std::fs::create_dir(&root).unwrap();
+        let registry = Arc::new(Registry::open(&root));
+        let mut manager = Manager::default();
+        let existing = manager.runs.track("running", Some("a"));
+        // 本地测试没有提示能力，也不提供可采集的窗口或事件。
+        let request = json!({"op":"start","id":"session"});
+        let failure = manager
+            .record(&registry, &request, |_, _| true)
+            .unwrap_err();
+        assert!(failure.contains("持续提示"), "{failure}");
+        assert!(manager.recording.is_none());
+        assert!(!existing.load(Ordering::Acquire));
+        let picker = manager.runs.track("picker", None);
+        let failure = manager
+            .record(&registry, &request, |_, _| true)
+            .unwrap_err();
+        assert!(failure.contains("窗口选择"), "{failure}");
+        assert!(!picker.load(Ordering::Acquire));
+        drop(manager);
+        drop(registry);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn desktop_drag_precedes_mid_gesture_focus_and_does_not_repeat_elapsed_time() {

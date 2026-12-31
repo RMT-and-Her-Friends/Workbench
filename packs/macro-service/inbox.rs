@@ -58,7 +58,7 @@ impl Message {
         // Only stamps taken by the inbox can authorize queued state changes.
         let (field, stamp) = match request.method.as_str() {
             "macro.triggerGate" | "macro.ready" => ("gateVersion", self.gate),
-            "macro.pauseTriggers" => ("emergencyVersion", self.emergency_version),
+            "macro.pauseTriggers" | "macro.record" => ("emergencyVersion", self.emergency_version),
             _ => return Ok(request),
         };
         if let Some(params) = request.params.as_object_mut() {
@@ -118,7 +118,7 @@ impl Inbox {
                 "macro.open" if !job.revision_only => self.macros.begin_page(cmd.epoch),
                 "macro.stop" => return answer(self.macros.stop(cmd.epoch, job.id)),
                 "macro.stopAll" => return answer(self.macros.stop_all(cmd.epoch)),
-                "macro.pauseTriggers" => {
+                "macro.pauseTriggers" | "macro.record" => {
                     emergency_version = self.macros.emergency_version(cmd.epoch);
                 }
                 "macro.run" | "macro.windows" | "macro.controls" | "macro.locate" => {
