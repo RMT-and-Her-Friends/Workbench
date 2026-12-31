@@ -90,3 +90,7 @@ local-package = []
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+[profile.plugin-trial]
+inherits = "dev"
+debug = 0

@@ -94,7 +94,7 @@ function uiPackage(name,base){
 
 export function sourceInventory({only}={}){
   const ui={...json('packs/frontend.json'),
-    'plugin-studio':['plugin.json','main.js','layout.html','style.css','StudioPackages.cs']}
+    'plugin-studio':['plugin.json','main.js','layout.html','style.css','StudioPackages.cs','Trial.cs']}
   // A standalone workspace can be built with neither the desktop sources
   // nor a checkout of the default shell or any other installed provider.
   if(only&&Object.hasOwn(ui,only))return new Map([[only,uiPackage(only,ui[only])]])

@@ -1,0 +1,8 @@
+{
+  "$schema":"https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name":"trial-shell","version":"1.0.0","displayName":"插件试运行",
+  "extensions":{"local.rmt.workbench":{
+    "requires":{"host":">=1.0.0, <2.0.0","capabilities":["sdk.workbench.v1","plugins.execution.v1"]},
+    "workbench":{"api":3,"entry":"index.html","modules":["main.js"]}
+  }}
+}

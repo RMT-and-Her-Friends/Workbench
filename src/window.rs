@@ -120,6 +120,14 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
     let lease = session.hold_lease();
     let mut geometry = Geometry::load(&root);
     let proxy = events.create_proxy();
+    #[cfg(plugin_trial)]
+    {
+        let stop = proxy.clone();
+        thread::spawn(move || {
+            let _ = std::io::stdin().read_line(&mut String::new());
+            let _ = stop.send_event(host::Event::Exit);
+        });
+    }
     let ipc_proxy = proxy.clone();
     let worker_proxy = proxy.clone();
     let mut endpoint = owner.listen(proxy.clone())?;
@@ -154,6 +162,11 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
             let Some(message) = body.strip_prefix(&key) else {
                 return;
             };
+            #[cfg(plugin_trial)]
+            if let Some(report) = message.strip_prefix("trial:") {
+                println!("{report}");
+                return;
+            }
             #[cfg(windows)]
             if let Some(raw) = message.strip_prefix("surface:") {
                 let _ = ipc_proxy.send_event(host::Event::Surface(raw.into()));

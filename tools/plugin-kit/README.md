@@ -1,4 +1,4 @@
-# 若梦兔插件开发工具包 1.0.0
+# 若梦兔插件开发工具包
 
 在 Windows 上解压，使用 Node.js 22 以上版本和系统 tar.exe。无需安装 npm 依赖、宿主源码、模型或 Agent。用任意编辑器打开目录。以下命令在工具包根目录运行。
 
@@ -9,6 +9,19 @@ node rmt.mjs docs tasks.summary
 ```
 
 编辑 ../meter/plugin.json，把 displayName 改为「我的任务计数」，version 改为 1.0.1。进入项目目录，执行 `node ../kit/rmt.mjs pack`（假设解压目录名为 kit），得到 task-meter-1.0.1.zip。在隔离工作台通过「插件 → 从本地安装」选择 ZIP，核对标识、版本、标题及权限。检查通过仅代表静态结构，加载、激活和任务变化需要另外验证。
+
+## 真实试运行与重载
+
+Windows 完整版 1.1.0 内含独立工作台，需要 WebView2。仅使用可信来源的工具包。基础版 1.0.0 保留创建、检查和打包。
+
+```powershell
+node rmt.mjs trial ../meter
+node rmt.mjs trial ../meter/task-meter-1.0.1.zip examples/blank
+```
+
+分别演示目录和 ZIP。每条命令单独运行，后续参数为明确选择的测试依赖，每次合计最多 8 个普通界面项目或 ZIP。不会运行 npm 安装脚本或系统安装器。工作区、临时存储、任务摘要以外的权限以及本机程序、外部运行环境不自动批准。每轮使用新安装、独立资料和 WebView2 缓存，不提供操作系统级隔离。
+
+修改后按回车，旧工作台结束后会重新加载全部项目，临时数据随之重置。输入 q 回车退出。检查受阻时先修正文件，原试运行仍可用。加载受阻请核对清单、依赖与权限，激活失败请核对 main.js 的 activate(ctx)。按 session 区分各轮回执，loaded 表示实际加载，stage 表示激活结果，mounts 与 subscriptions 统计启动完成时的挂载和任务订阅。始终可单独执行 check 和 pack。
 
 ## 工程和模板
 

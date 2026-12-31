@@ -4,8 +4,8 @@
 
 ## 安装与第一次导出
 
-1. 打开工作台的「插件中心」，选择 `plugin-studio-1.3.0.zip` 并安装。旧版已启用时先停用旧版。
-2. 确认插件来源与权限，再启用。助手带有一个未签名的本机程序 `bin/packager.exe`，会以当前 Windows 用户身份运行。它通过工作台服务接口进行 ZIP 读取和保存。工作台会单独提示启用本机服务。
+1. 打开工作台的「插件中心」，选择 `plugin-studio-1.4.0.zip` 并安装。旧版已启用时先停用旧版。
+2. 确认插件来源与权限，再启用。助手带有一个未签名的本机程序 `bin/packager.exe`，会以当前 Windows 用户身份运行。它提供 ZIP 读写和试运行服务，内含专用工作台和运行库。工作台会单独提示启用本机服务。
 3. 打开「插件开发」。首次使用时会创建并预览「轻计数」。也可选择「新建」，从随手记、任务计数、空白工作区开始。
 4. 修改 `main.js`、`layout.html`、`style.css` 或 `plugin.json`。左侧齿轮修改显示名称、标识和版本，文件列表旁的加号可以添加脚本模块。按 Ctrl+S 保存，按 Ctrl+F 查找，按 Ctrl+Enter 重新预览。
 5. 运行「检查项目」，再看预览和控制台。检查包括清单结构、入口、模块与常见权限问题，不能替代实际安装测试。右上角的「SDK 手册」可搜索常用接口与示例。
@@ -21,24 +21,12 @@
 
 本版生成普通界面插件和独立工作区。ZIP 根目录包含 `plugin.json`、`main.js`，可含 `layout.html`、`style.css` 及在清单中声明的同级 JS 模块。源文件须为 UTF-8。导入 ZIP 最大 384 KiB，展开后最多 72 个文件、总计 256 KiB。不编辑带原生服务、子目录、二进制资源或替代工作台的插件。助手自身包含原生服务，无法用助手直接导入自身。
 
+## 真实试运行
+
+在 Windows 安装 WebView2，启用随包的本机服务。打开「任务计数」，点击「真实试运行」。助手会把当前草稿打包交给独立工作台。控制台显示当次会话、加载与激活结果、挂载和订阅数量。修改后点「重载试运行」，旧工作台退出后再安装新草稿。点「结束试运行」清理临时安装。
+
+试运行仅放行普通界面、工作区、临时存储和任务摘要。服务调用需要 studiozip.trial 权限。不会接续日常资料或授权，无法核对的本机程序、额外权限或缺失的运行环境会阻止试运行。仍可检查、模拟预览和导出。需要一起加载指定测试依赖时，使用[完整命令行工具包](../../docs/插件开发.md#独立工作台试运行与重载)。
+
 ## 独立打包
 
-在仓库根目录打开 Windows PowerShell 5.1，使用系统自带的 .NET Framework 和 `tar.exe` 执行下列命令。助手包含由 `StudioPackages.cs` 编译的本机服务，通用的 `package:ui-plugin` 命令会漏掉该程序。
-
-```powershell
-$ErrorActionPreference = 'Stop'
-node tools/check-release-versions.mjs --only plugin-studio
-if ($LASTEXITCODE -ne 0) { throw "版本检查失败" }
-$root = (Resolve-Path 'packs/plugin-studio').Path
-$manifest = Get-Content -LiteralPath "$root/plugin.json" -Raw -Encoding UTF8 | ConvertFrom-Json
-$out = Join-Path (Get-Location).Path "dist/plugin-studio/$([guid]::NewGuid())"
-$bin = New-Item -ItemType Directory -Path "$out/bin" -Force
-$src = Get-Content -LiteralPath "$root/StudioPackages.cs" -Raw -Encoding UTF8
-$refs = @('System.dll','System.Core.dll','System.Web.Extensions.dll','System.IO.Compression.dll','System.Windows.Forms.dll','System.Drawing.dll')
-Add-Type -TypeDefinition $src -ReferencedAssemblies $refs -OutputType ConsoleApplication -OutputAssembly (Join-Path $bin.FullName 'packager.exe')
-$zip = Join-Path $out "plugin-studio-$($manifest.version).zip"
-$modules = $manifest.extensions.'local.rmt.workbench'.frontend.modules
-tar.exe -a -cf $zip -C $root plugin.json main.js layout.html style.css @modules -C $out bin/packager.exe
-if ($LASTEXITCODE) { throw '打包失败' }
-Get-Item -LiteralPath $zip | Select-Object -ExpandProperty FullName
-```
+维护者在 Windows 仓库根目录执行 `npm run package:plugin-trial`，生成 `dist/plugin-studio-1.4.0.zip` 和 Windows 完整工具包。需要 Rust、MSVC、.NET Framework 编译器和系统 tar.exe。该构建将专用宿主、固定的外壳和运行库嵌入 packager.exe。普通界面打包命令不会附带这些文件。
