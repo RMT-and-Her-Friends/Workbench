@@ -37,6 +37,7 @@ fn literal(v: &Value) -> bool {
 fn plugin(tool: &Entry, args: &Value) -> Option<Value> {
     let spec = &tool.spec;
     if spec["group"] != "external"
+        || spec["blocked"] == true
         || spec["macro"]["macro"] != true
         || spec.get("flow").is_some()
         || !args.is_object()
@@ -60,7 +61,11 @@ pub(super) fn plugin_event(tools: &[Entry], provider: &Entry, event: &Value) -> 
             && t.spec["rawName"] != provider.spec["rawName"]
     })?;
     let choice = plugin(tool, &event["args"])?;
-    Some(json!({"variants":[choice],"selected":false,"note":"插件事件，确认参数后再勾选。"}))
+    let event = json!({"source":provider.spec["rawName"],"plugin":provider.spec["plugin"],
+        "server":provider.spec["server"],"action":action,"args":event["args"]});
+    Some(
+        json!({"event":event,"variants":[choice],"selected":false,"note":"插件事件，确认参数后再勾选。"}),
+    )
 }
 
 fn mappings(tools: &[Entry], from: &str, args: &Value, window: &str, choices: &mut Vec<Value>) {
@@ -161,12 +166,15 @@ pub(super) fn input(
         };
         match result {
             Ok(Some(mut selector)) => {
+                selector["window_id"] = window.clone();
                 if let Some(tool) = find(tools, "uia", "invoke_control") {
-                    selector["window_id"] = window.clone();
                     choices.push(variant(&tool.spec, selector.clone(), "control", "调用控件"));
-                    mappings(tools, "invoke_control", &selector, title, &mut choices);
                 } else {
                     note = "调用控件工具不可用。".into();
+                    selected = false;
+                }
+                if !title.is_empty() {
+                    mappings(tools, "invoke_control", &selector, title, &mut choices);
                 }
             }
             Ok(None) => note = "这里没有可直接调用的控件。".into(),
@@ -177,22 +185,25 @@ pub(super) fn input(
             note.push_str("请核对后再选用坐标。");
         }
     }
+    if !title.is_empty() {
+        args["window_id"] = window;
+    }
+    args["mode"] = json!("foreground");
     if let Some(tool) = find(tools, "input", name) {
-        if !title.is_empty() {
-            args["window_id"] = window;
-        }
-        args["mode"] = json!("foreground");
         let label = if name == "click_window" {
             "按坐标点击"
         } else {
             tool.spec["title"].as_str().unwrap_or(name)
         };
         choices.push(variant(&tool.spec, args.clone(), "input", label));
-        if !title.is_empty() {
-            mappings(tools, name, &args, title, &mut choices);
-        }
     } else if choices.is_empty() {
         note = "对应的键鼠工具不可用或已禁止。".into();
+        selected = false;
+    }
+    if !title.is_empty() {
+        mappings(tools, name, &args, title, &mut choices);
+    }
+    if choices.first().is_some_and(|v| v["source"] == "plugin") {
         selected = false;
     }
     json!({"event":event,"variants":choices,"selected":selected,"note":note})
@@ -542,6 +553,9 @@ mod tests {
         let item = plugin_event(&tools, &source, &event).unwrap();
         assert_eq!(item["selected"], false);
         assert_eq!(item["variants"][0]["step"]["args"]["id"], "A");
+        assert_eq!(item["event"]["args"], json!({"id":"A"}));
+        assert_eq!(item["event"]["action"], "apply");
+        assert_eq!(item["event"]["source"], "sample");
         for args in [
             json!({}),
             json!({"id":2}),
@@ -592,6 +606,23 @@ mod tests {
             assert_eq!(row["selected"], !controls);
             assert_eq!(row["variants"][0]["source"], "input");
         }
+    }
+
+    #[test]
+    fn independent_mapping_survives_without_native_input_and_never_selects_itself() {
+        let mut tool = external("apply");
+        tool.spec["macro"]["recording"] = json!({"mode":"map","from":"press_key","window":"订单","match":{"key":"F15"},"args":{"id":"A"}});
+        let row = input(
+            &[tool],
+            Some(("订单", &json!({"title":"订单"}))),
+            false,
+            "press_key",
+            json!({"key":"F15"}),
+            &Snapshot::default(),
+        );
+        assert_eq!(row["event"]["args"], json!({"key":"F15"}));
+        assert_eq!(row["variants"][0]["step"]["rawName"], "apply");
+        assert_eq!(row["selected"], false);
     }
 
     #[test]

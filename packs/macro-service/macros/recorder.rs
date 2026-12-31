@@ -302,9 +302,15 @@ impl State {
             && !self.stop.load(Ordering::Acquire)
         {
             let args = json!({"window_id":{"$window":window.selector}});
+            let event = json!({"name":"focus_window","args":args});
             let choice = draft::variant(&tool.spec, args, "window", "激活窗口");
             let at = d.elapsed();
-            return d.push(json!({"variants":[choice],"selected":true}), at, at, None);
+            return d.push(
+                json!({"event":event,"variants":[choice],"selected":true}),
+                at,
+                at,
+                None,
+            );
         }
         true
     }
@@ -373,14 +379,24 @@ impl State {
                     && data.generation == generation
                     && end.saturating_sub(data.last_ms) <= 120
                     && time.wrapping_sub(start) <= 10000
-                    && let Some(events) = data.events.last_mut().and_then(|event| {
-                        event["variants"][0]["step"]["args"]["events"].as_array_mut()
-                    })
+                    && let Some(row) = data.events.last_mut()
+                    && let Some(events) = row
+                        .pointer_mut("/event/args/events")
+                        .and_then(Value::as_array_mut)
                     && events.len() < 512
                 {
                     point["at_ms"] = json!(time.wrapping_sub(start));
-                    let bytes = point.to_string().len() + 1;
-                    events.push(point);
+                    let size = point.to_string().len() + 1;
+                    let mut bytes = size;
+                    events.push(point.clone());
+                    // 原事件独立保留，缺少转换工具时仍合并移动点。
+                    if let Some(trail) = row
+                        .pointer_mut("/variants/0/step/args/events")
+                        .and_then(Value::as_array_mut)
+                    {
+                        trail.push(point);
+                        bytes += size;
+                    }
                     data.last_ms = end;
                     data.bytes += bytes;
                     if data.bytes >= MAX_BYTES {
