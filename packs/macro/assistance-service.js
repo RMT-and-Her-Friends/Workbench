@@ -28,7 +28,7 @@ export async function openAssistant(services,purpose){
       for(const p of plugins)external.add(p.id)
       settings.plugins.push(...plugins)
     }catch{
-      settings.unavailable='外部辅助不可用，请检查辅助插件和模型连接的选择。'
+      settings.unavailable='外部辅助不可用，请检查辅助插件及其配置。'
     }
   }
   const sources=new Map(settings.plugins.map(p=>[p.id,p]))

@@ -1,47 +1,29 @@
-//! The installed service receives only a private directory. Source paths
-//! come exclusively from a frozen release inventory and are never exposed
-//! through the service protocol. Conversions belong to the owning service.
-mod copy;
+//! 服务只接收当前安装来源的私有目录。首次发布空目录，后续按归属和回执接续原实例。
 #[cfg(test)]
 mod tests;
 
 use super::{
-    check_path, ensure_dir, hash,
-    install::{
-        data::{Lineage, Owner},
-        package_digest,
-    },
+    ensure_dir, hash,
+    install::{data::Owner, package_digest},
+    private_files::{file, metadata},
 };
-use copy::{Snapshot, capture, metadata};
 use rmt_workbench::storage;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
     fs,
     io::Read,
     path::{Path, PathBuf},
-    sync::LazyLock,
 };
 
 const IO: &str = "服务资料无法读写，请检查磁盘空间、占用和权限。";
-const INVALID: &str = "服务资料路径或迁移回执无法核对，已保留原件。";
-const CHANGED: &str = "迁移期间资料发生变化，未启用副本。请关闭旧版后重试。";
-const BUSY: &str = "服务资料正在迁移，请等待原操作完成。";
-
-fn history() -> &'static BTreeMap<String, Vec<String>> {
-    static HISTORY: LazyLock<BTreeMap<String, Vec<String>>> = LazyLock::new(|| {
-        serde_json::from_str(include_str!("../../migrations/service-storage.json"))
-            .expect("frozen service storage inventory")
-    });
-    &HISTORY
-}
+const INVALID: &str = "服务资料目录、归属或存储回执无法核对，已保留原件。";
+const BUSY: &str = "服务资料正在初始化，请等待原操作完成。";
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Grant {
     owner: Owner,
     home: PathBuf,
     name: String,
-    entries: Vec<String>,
     exchange: bool,
 }
 
@@ -54,14 +36,33 @@ pub(crate) struct Storage {
     exchange: Option<PathBuf>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+// 保持存储回执 v1 的字段和含义，已发布实例的初始摘要不随业务写入变化。
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct InitialContents {
+    digest: String,
+    entries: u64,
+    bytes: u64,
+}
+
+impl InitialContents {
+    fn empty() -> Self {
+        Self {
+            digest: package_digest(&[]),
+            entries: 0,
+            bytes: 0,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Publication {
     schema: u32,
     owner: String,
     name: String,
     id: String,
-    source: Snapshot,
+    source: InitialContents,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -80,22 +81,15 @@ impl Storage {
         Self {
             version: 1,
             id: "a".repeat(64),
-            directory: std::env::temp_dir().join("service-copy"),
+            directory: std::env::temp_dir().join("service-data"),
             exchange: None,
         }
     }
 }
 
-#[derive(PartialEq, Eq, Clone, Copy)]
-enum Checkpoint {
-    Reserved,
-    Copied,
-    Published,
-}
-
 fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
     let mut bytes = Vec::new();
-    copy::file(path)?
+    file(path)?
         .take(4097)
         .read_to_end(&mut bytes)
         .map_err(|_| IO)?;
@@ -110,15 +104,10 @@ fn write(path: &Path, value: &impl Serialize) -> Result<(), String> {
 
 impl Grant {
     pub(super) fn new(name: &str, home: &Path, owner: &Owner, exchange: bool) -> Self {
-        let entries = match owner.lineage {
-            Lineage::Distribution => history().get(name).cloned().unwrap_or_default(),
-            Lineage::Copy(_) => vec![],
-        };
         Self {
             owner: owner.clone(),
             name: name.into(),
             home: home.to_path_buf(),
-            entries,
             exchange,
         }
     }
@@ -154,108 +143,75 @@ impl Grant {
         Ok(Some(dir))
     }
 
-    fn resume(&self, entries: &[String]) -> Result<Option<String>, String> {
+    fn journal(&self) -> Result<Journal, String> {
         let state = self.state();
-        let live = self.live();
-        let exists = metadata(&live)?.is_some();
-        if metadata(&state)?.is_none() {
-            if exists {
+        if let Some(meta) = metadata(&state)? {
+            if !meta.is_file() {
                 return Err(INVALID.into());
             }
-            return Ok(None);
-        }
-        let mut journal: Journal = read(&state)?;
-        let p = &journal.publication;
-        if p.schema != 1
-            || p.name != self.name
-            || p.owner != self.owner.key()
-            || !hash(&p.id)
-            || !hash(&p.source.digest)
-        {
-            return Err(INVALID.into());
-        }
-        if !exists {
-            if journal.committed {
+            let journal: Journal = read(&state)?;
+            let p = &journal.publication;
+            if p.schema != 1
+                || p.name != self.name
+                || p.owner != self.owner.key()
+                || !hash(&p.id)
+                || !hash(&p.source.digest)
+                || (!journal.committed && p.source != InitialContents::empty())
+            {
                 return Err(INVALID.into());
             }
-            copy::discard(&self.stage(&p.id))?;
-            return Ok(None);
+            return Ok(journal);
         }
-        let marker = live.join("receipt.json");
-        if !metadata(&live.join("data"))?.is_some_and(|m| m.is_dir())
-            || !metadata(&marker)?.is_some_and(|m| m.is_file())
-            || read::<Publication>(&marker)? != *p
-        {
+        // 缺少回执的现有目录不能被认作新实例。
+        if metadata(&self.live())?.is_some() {
             return Err(INVALID.into());
         }
-        if !journal.committed {
-            // The stage rename was the commit. No service has received this
-            // directory yet. Check that the complete copy is present.
-            copy::verify_copy(&live.join("data"), entries, &p.source)?;
-            journal.committed = true;
-            write(&state, &journal)?;
-        }
-        Ok(Some(p.id.clone()))
-    }
-
-    fn first(
-        &self,
-        entries: &[String],
-        available: impl FnOnce(&Path) -> Result<u64, String>,
-        check: impl Fn(Checkpoint) -> Result<(), String>,
-    ) -> Result<String, String> {
-        let source = capture(&self.home, entries, None)?;
-        let space = source
-            .bytes
-            .saturating_add(source.entries.saturating_mul(4096))
-            .saturating_add(65536);
-        if available(self.owner.location())? < space {
-            return Err(format!(
-                "迁移服务资料至少需要 {space} 字节可用空间，原件未变。"
-            ));
-        }
-        let id = package_digest(storage::unique().as_bytes());
-        let mut journal = Journal {
+        let journal = Journal {
             committed: false,
             publication: Publication {
                 schema: 1,
                 name: self.name.clone(),
                 owner: self.owner.key().into(),
-                id: id.clone(),
-                source,
+                id: package_digest(storage::unique().as_bytes()),
+                source: InitialContents::empty(),
             },
         };
-        write(&self.state(), &journal)?;
-        check(Checkpoint::Reserved)?;
-        let stage = self.stage(&id);
-        fs::create_dir(&stage).map_err(|_| IO)?;
-        check_path(&stage)?;
-        let data = stage.join("data");
-        fs::create_dir(&data).map_err(|_| IO)?;
-        check_path(&data)?;
-        let copied = capture(&self.home, entries, Some(&data))?;
-        check(Checkpoint::Copied)?;
-        copy::verify_copy(&data, entries, &journal.publication.source)?;
-        if copied != journal.publication.source || capture(&self.home, entries, None)? != copied {
-            return Err(CHANGED.into());
-        }
-        write(&stage.join("receipt.json"), &journal.publication)?;
-        if metadata(&self.live())?.is_some() {
-            return Err(CHANGED.into());
-        }
-        fs::rename(&stage, self.live()).map_err(|_| IO)?;
-        check(Checkpoint::Published)?;
-        journal.committed = true;
-        write(&self.state(), &journal)?;
-        Ok(id)
+        write(&state, &journal)?;
+        Ok(journal)
     }
 
-    fn provision(
-        &self,
-        available: impl FnOnce(&Path) -> Result<u64, String>,
-        check: impl Fn(Checkpoint) -> Result<(), String>,
-    ) -> Result<Storage, String> {
-        let cleared = self.owner.prepare()?.is_some();
+    fn verify(root: &Path, journal: &Journal) -> Result<(), String> {
+        let data = root.join("data");
+        let marker = root.join("receipt.json");
+        if !metadata(root)?.is_some_and(|m| m.is_dir())
+            || !metadata(&data)?.is_some_and(|m| m.is_dir())
+            || !metadata(&marker)?.is_some_and(|m| m.is_file())
+            || read::<Publication>(&marker)? != journal.publication
+            || (!journal.committed && fs::read_dir(data).map_err(|_| IO)?.next().is_some())
+        {
+            return Err(INVALID.into());
+        }
+        Ok(())
+    }
+
+    fn publish(&self, journal: &Journal) -> Result<(), String> {
+        // 中断后只继续原回执指定的空目录。保留无法核对的内容，不递归清理。
+        let stage = self.stage(&journal.publication.id);
+        ensure_dir(&stage)?;
+        ensure_dir(&stage.join("data"))?;
+        let marker = stage.join("receipt.json");
+        if metadata(&marker)?.is_none() {
+            write(&marker, &journal.publication)?;
+        }
+        Self::verify(&stage, journal)?;
+        if metadata(&self.live())?.is_some() {
+            return Err(INVALID.into());
+        }
+        fs::rename(stage, self.live()).map_err(|_| IO.into())
+    }
+
+    pub(crate) fn open(&self) -> Result<Storage, String> {
+        self.owner.prepare()?;
         let path = self.owner.location().join("service-storage.lock");
         if metadata(&path)?.is_some_and(|m| !m.is_file()) {
             return Err(INVALID.into());
@@ -269,22 +225,22 @@ impl Grant {
             .map_err(|_| IO)?;
         rmt_local_path::identity(&lock)?;
         lock.try_lock().map_err(|_| BUSY)?;
-        // A rollback profile can contain originals. An empty post-clear
-        // generation must never bootstrap itself from those files.
-        let entries: &[String] = if cleared { &[] } else { &self.entries };
-        let id = match self.resume(entries)? {
-            Some(id) => id,
-            None => self.first(entries, available, check)?,
-        };
+        let mut journal = self.journal()?;
+        let live = self.live();
+        if !journal.committed && metadata(&live)?.is_none() {
+            self.publish(&journal)?;
+        }
+        // 重命名已成功而最后写回失败时，核对同一份目录后完成提交。
+        Self::verify(&live, &journal)?;
+        if !journal.committed {
+            journal.committed = true;
+            write(&self.state(), &journal)?;
+        }
         Ok(Storage {
             version: 1,
-            id,
-            directory: self.live().join("data"),
+            id: journal.publication.id,
+            directory: live.join("data"),
             exchange: self.exchange()?,
         })
-    }
-
-    pub(crate) fn open(&self) -> Result<Storage, String> {
-        self.provision(copy::available, |_| Ok(()))
     }
 }

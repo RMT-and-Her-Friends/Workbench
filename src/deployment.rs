@@ -26,12 +26,18 @@ pub enum Decision {
 }
 
 impl Job {
-    pub fn at(root: &Path, token: &str) -> Result<Self, String> {
-        if token.len() != 32
-            || !token
+    pub const TOKEN_LEN: usize = 32;
+
+    /// 只检查作业标识格式。目录、租约与升级决定仍须分别核实。
+    pub fn valid_token(token: &str) -> bool {
+        token.len() == Self::TOKEN_LEN
+            && token
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
-        {
+    }
+
+    pub fn at(root: &Path, token: &str) -> Result<Self, String> {
+        if !Self::valid_token(token) {
             return Err(BAD.into());
         }
         let dir = root.join(format!(".rmt-update-{token}"));
@@ -63,7 +69,7 @@ impl Job {
             Ok(m) if m.is_file() && rmt_local_path::ordinary(&m) => (),
             _ => return Err(BAD.into()),
         }
-        let raw = storage::read(&path, 32).map_err(|_| BAD)?;
+        let raw = storage::read(&path, Self::TOKEN_LEN).map_err(|_| BAD)?;
         Self::at(root, std::str::from_utf8(&raw).map_err(|_| BAD)?).map(Some)
     }
 
@@ -140,27 +146,7 @@ impl Job {
         )
     }
 
-    pub fn legacy_committed(&self, version: &str) -> bool {
-        // 0.9.7 writes this exact message, including the unique backup path,
-        // only after the post-ready liveness check. The caller owns the lease.
-        storage::read(&self.root.join(".rmt-update-result"), 32768)
-            .is_ok_and(|bytes| bytes == self.success(version).as_bytes())
-    }
-
-    // Called while holding this job's lease. Once an old updater has
-    // committed, preserve the result before changing anything in the profile.
-    // A later job can overwrite the human-readable status in the program root.
-    pub fn committed(&self, version: &str) -> Result<bool, String> {
-        if let Some(decision) = self.decision(version)? {
-            return Ok(decision == Decision::Commit);
-        }
-        if self.dir.join(PLAN).try_exists().map_err(|_| BAD)? || !self.legacy_committed(version) {
-            return Ok(false);
-        }
-        self.decide(version, Decision::Commit)?;
-        Ok(true)
-    }
-
+    // 只有本次作业和目标版本对应的决定有效，界面提示和就绪记录不能替代它。
     pub fn decision(&self, version: &str) -> Result<Option<Decision>, String> {
         let path = self.dir.join("decision.json");
         if !path.try_exists().map_err(|_| BAD)? {

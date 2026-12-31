@@ -46,29 +46,22 @@ export function privateDataManagement(send){
   }
 }
 
-const categories=['storage','configuration']
-
-// The browser is now a read-only historical source. Raw (pre-namespace)
-// keys must come from the host's frozen, verified migration rules.
-export function legacyWorkspaceValues(db,id,permissions,{keys=[],prefixes=[]}={}){
-  const marker='workbench.migrated.workspace.v2'
-  const raw=permissions.includes('storage')&&!db.getItem(marker)&&!db.getItem(marker+'.'+id)
-  const prefix='workbench.plugin.'+id.length+':'+id+'.'
-  const values={storage:new Map(),configuration:new Map()}
-  let unreadable=0
-  for(const key of Object.keys(db).sort()){
-    const value=db.getItem(key)
-    if(value===null)continue
-    if(raw&&(keys.includes(key)||prefixes.some(p=>key.startsWith(p)))&&!values.storage.has(key))
-      values.storage.set(key,value)
-    for(const kind of categories){
-      if(!permissions.includes(kind)||!key.startsWith(prefix+kind+'.'))continue
-      const name=key.slice(prefix.length+kind.length+1)
-      try{values[kind].set(name,JSON.parse(value))}
-      catch{values[kind].delete(name);unreadable++}
+// 宿主按安装身份列出可迁入的资料。界面只展示摘要，用户选择后由宿主再次确认。
+export async function retainedWorkspaceData(send,{name,stamp}){
+  const target={name,stamp}
+  const {offers,unavailable}=await send('plugins.storage.sources',target)
+  return {unavailable,offers:offers.map(offer=>({
+    ...offer,
+    async apply(){
+      try{return await send('plugins.storage.transfer',{...target,offer})}
+      catch(error){
+        if(error.code!=='writeUnknown')throw error
+        const receipt=await send('plugins.storage.receipt',{...target,operation:offer.operation})
+        if(!receipt)throw error
+        return receipt
+      }
     }
-  }
-  return {storage:[...values.storage],configuration:[...values.configuration],unreadable}
+  }))}
 }
 
 // One host revision covers both permissions. Queue the second write only

@@ -35,18 +35,11 @@
 .side-results {overflow-y:auto;overscroll-behavior:contain;padding:2px 10px 18px;min-height:0;flex:1}
 .side-results summary {cursor:pointer;list-style:none;color:var(--muted);font-size:12px;font-weight:500;gap:6px;padding:0 8px;min-height:34px;margin:6px 0 0}
 .side-results summary:hover {color:var(--text)}
-.side-results summary span,.side-tool span {overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.side-results summary span {overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .side-results summary .icon {width:13px}
 .side-results details:not([open]) .i-down {transform:rotate(-90deg)}
 .side-results small {margin-left:auto;font-size:12px;color:var(--muted);flex:none}
 .side-results p {color:var(--muted);font-size:13px;text-align:center;margin:28px auto}
-.side-tool {display:flex;align-items:center;gap:10px;min-height:35px;cursor:pointer;color:#d0d1d5;font-size:13px;padding:0 9px 0 12px;border-radius:8px}
-.side-tool:hover,.side-tool:focus-within {background:var(--hover);color:var(--text)}
-.side-tool input {accent-color:var(--accent);width:15px;height:15px;cursor:pointer;margin:0;flex:none}
-.side-tool:has(:checked) {color:var(--accent)}
-.side-tool:has(:disabled) {cursor:default;color:var(--muted)}
-[data-role=side-tool-manage] {flex:none;height:46px;border-top:1px solid var(--line);border-radius:0;color:var(--soft);font-size:13px;justify-content:start;padding:0 20px}
-[data-role=side-tool-manage] .icon {width:16px}
 .side-overview {margin:9px 12px 0 19px;font-size:12px;color:var(--muted);justify-content:space-between}
 .side-overview .icon {width:16px}
 #side-plugin-list details {border-bottom:1px solid var(--line);padding:3px 0}

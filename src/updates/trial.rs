@@ -1,12 +1,10 @@
-//! Application/profile transaction. No normal service, extension activation,
-//! profile migration or independently selected UI starts until the updater
-//! makes its final decision. A lost host can finish the same decision later.
+//! 更新器作出提交决定前，不启动正常服务、不激活插件、不加载独立外壳。
+//! 宿主中断后可继续完成同一次决定。
 use super::{Interface, check_handshake, frontend, program};
 use crate::plugins::{frontend::Defaults, install::defaults::Batch};
-use base64::prelude::*;
 use rmt_protocol::Request;
 use rmt_workbench::{
-    deployment::{BAD, Job, PLAN},
+    deployment::{BAD, Decision, Job, PLAN},
     distribution::HOST,
     storage,
 };
@@ -113,55 +111,40 @@ pub(crate) fn candidate(bytes: &[u8], context: std::path::PathBuf) -> Result<Pro
     })
 }
 
-// The short-lived 0.9.5/6 format embeds the shell in the version marker.
-// Read it without changing either application file before the decision.
-fn embedded(root: &Path) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+// 试运行和重启收尾都核对目标发行的外壳选择，不从版本标记写入程序文件。
+fn check_distribution(root: &Path) -> Result<()> {
     let raw = storage::read(&root.join("rmt-version.json"), 24 * 1024 * 1024).map_err(|_| BAD)?;
-    let mut meta: Value = serde_json::from_slice(&raw)?;
-    if meta["version"] != HOST {
-        return Err(BAD.into());
-    }
-    if let Some(distribution) = meta.get("distribution") {
-        let expected = if cfg!(minimal_host) {
-            Value::Null
-        } else {
-            Value::String(frontend::DEFAULT_NAME.into())
-        };
-        if distribution["schema"] != 1
-            || distribution.get("shell") != Some(&expected)
-            || meta.get("workbenchZip").is_some()
-            || (!cfg!(minimal_host) && frontend::DEFAULT_NAME.is_empty())
-        {
-            return Err(BAD.into());
-        }
-    } else if cfg!(minimal_host) {
-        return Err(BAD.into());
-    }
-    let Some(value) = meta.as_object_mut().and_then(|m| m.remove("workbenchZip")) else {
-        return Ok(None);
+    let meta: Value = serde_json::from_slice(&raw)?;
+    let distribution = meta.get("distribution").ok_or(BAD)?;
+    let expected = if cfg!(minimal_host) {
+        Value::Null
+    } else {
+        Value::String(frontend::DEFAULT_NAME.into())
     };
-    let bytes = BASE64_STANDARD.decode(value.as_str().ok_or(BAD)?)?;
-    frontend::verify_default(&bytes)?;
-    Ok(Some((bytes, serde_json::to_vec(&meta)?)))
+    if meta["version"] != HOST
+        || distribution["schema"] != 1
+        || distribution.get("shell") != Some(&expected)
+        || !distribution["files"].is_array()
+        || meta.get("workbenchZip").is_some()
+        || (!cfg!(minimal_host) && frontend::DEFAULT_NAME.is_empty())
+    {
+        return Err(BAD.into());
+    }
+    Ok(())
 }
 
 fn activate(job: &Job, home: &Path) -> Result<()> {
+    if !job.dir.join(PLAN).is_file() {
+        return Err(BAD.into());
+    }
     let bundled = job.root.join("plugins");
-    let staged = job.dir.join("stage/plugins");
     if (!cfg!(minimal_host) || bundled.try_exists()?) && dunce::canonicalize(&bundled)? != bundled {
         return Err(BAD.into());
     }
-    if let Some((bytes, meta)) = embedded(&job.root)? {
-        storage::write(
-            &bundled.join(format!("{}.zip", frontend::DEFAULT_NAME)),
-            &bytes,
-        )
-        .map_err(|_| BAD)?;
-        storage::write(&job.root.join("rmt-version.json"), &meta).map_err(|_| BAD)?;
-    }
+    check_distribution(&job.root)?;
     let expected =
         String::from_utf8(storage::read(&job.dir.join("managed"), 64).map_err(|_| BAD)?)?;
-    let defaults = Defaults::new(&bundled, Some(&staged));
+    let defaults = Defaults::new(&bundled);
     let pending = Batch::pending(home, &bundled)?;
     if pending.is_none() && Batch::completed(home, &bundled, &expected)? {
         job.finish()?;
@@ -199,21 +182,25 @@ pub(crate) fn startup(
             lease
                 .try_lock()
                 .map_err(|_| "工作台正在升级，请稍候再试。")?;
-            if !job.committed(HOST)? {
+            if job.decision(HOST)? != Some(Decision::Commit) {
                 return Err(job.recovery_hint().into());
             }
             activate(&job, home)?;
         }
         return Ok(());
     };
-    let job = Job::at(&root, &token)?;
+    let job = Job::active(&root)?
+        .filter(|job| job.token == token)
+        .ok_or(BAD)?;
     let lease = job.lease()?;
     if !matches!(lease.try_lock(), Err(fs::TryLockError::WouldBlock)) {
         return Err("试运行缺少更新器。".into());
     }
+    if !job.dir.join(PLAN).is_file() {
+        return Err(BAD.into());
+    }
     let bundled = root.join("plugins");
-    let staged = job.dir.join("stage/plugins");
-    let defaults = Defaults::new(&bundled, Some(&staged));
+    let defaults = Defaults::new(&bundled);
     if Batch::pending(home, &bundled)?.is_some() {
         return Err("请先完成先前的插件安装。".into());
     }
@@ -224,7 +211,7 @@ pub(crate) fn startup(
     let catalog = batch.preview(home, &job.dir.join("preview"), |name| {
         defaults.package(name)
     })?;
-    let shell = embedded(&root)?;
+    check_distribution(&root)?;
     storage::write(&job.dir.join("managed"), batch.digest().as_bytes()).map_err(|_| BAD)?;
     interrupt("before-handshake", &job.dir);
     if cfg!(minimal_host) {
@@ -233,7 +220,7 @@ pub(crate) fn startup(
     } else {
         let ui = Interface {
             handover: None,
-            page: frontend::Frontend::trial(shell.as_ref().map(|(bytes, _)| bytes.as_slice()))?,
+            page: frontend::Frontend::trial()?,
             confirmed: false,
         };
         probe(Probe {
@@ -244,19 +231,6 @@ pub(crate) fn startup(
             phase: Phase::Opening,
         })?;
     }
-    // A failed old updater cannot clear a new-format locator. A subsequent
-    // verified 0.9.7 trial may supersede that exact uncommitted attempt.
-    if let Some(prior) = Job::active(&root)?
-        && prior.token != job.token
-        && !prior.dir.join(PLAN).try_exists()?
-    {
-        let old = prior.lease()?;
-        old.try_lock()?;
-        if !prior.committed(HOST)? {
-            prior.finish()?;
-        }
-    }
-    job.begin()?;
     storage::write(
         &job.dir.join("ready"),
         format!("{}:{HOST}", std::process::id()).as_bytes(),
@@ -273,7 +247,7 @@ pub(crate) fn startup(
             Err(e) => return Err(e.into()),
         }
     }
-    if !job.committed(HOST)? {
+    if job.decision(HOST)? != Some(Decision::Commit) {
         return Err(job.recovery_hint().into());
     }
     activate(&job, home)
@@ -291,12 +265,15 @@ fn interrupt(_point: &str, _job: &Path) {
 }
 
 #[test]
-fn reject_marker_for_another_shell_before_trial() {
+fn trial_requires_distribution_with_the_expected_shell() {
     let root = std::env::temp_dir().join(format!("trial-marker-{}", storage::unique()));
     fs::create_dir(&root).unwrap();
-    let marker = serde_json::json!({"version":HOST,"distribution":{"schema":1,"shell":"unrelated-shell","files":[]}});
-    fs::write(root.join("rmt-version.json"), marker.to_string()).unwrap();
-    let rejected = embedded(&root).is_err();
+    for marker in [
+        json!({"version":HOST}),
+        json!({"version":HOST,"distribution":{"schema":1,"shell":"unrelated-shell","files":[]}}),
+    ] {
+        fs::write(root.join("rmt-version.json"), marker.to_string()).unwrap();
+        assert!(check_distribution(&root).is_err());
+    }
     fs::remove_dir_all(&root).unwrap();
-    assert!(rejected);
 }

@@ -12,7 +12,7 @@ CRCCheck force
 !include "x64.nsh"
 !include "WordFunc.nsh"
 
-!define TITLE "若梦兔 AI 工作台"
+!define TITLE "若梦兔工作台"
 !define APP "rmt-workbench.exe"
 !define RECORD "RMT-Install.ini"
 !ifdef TEST_ROOT
@@ -28,7 +28,6 @@ CRCCheck force
   !define ARP "Software\Microsoft\Windows\CurrentVersion\Uninstall\RMT-Workbench"
   !define GATE "Local\RMTWorkbenchSetup"
 !endif
-!define PORTABLE "${DESK}\RMT-Workbench-${VERSION}-local-x64.data\macros\library.json"
 !define SHORTCUT "${TITLE}.lnk"
 Name "${TITLE}"
 OutFile "RMT-Installer.exe"
@@ -46,16 +45,14 @@ VIAddVersionKey "LegalCopyright" "若梦兔"
 !define MUI_CUSTOMFUNCTION_GUIINIT SetupButtons
 Page custom Options SaveOptions
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_UNCONFIRMPAGE_TEXT_TOP "将移除工作台和内置插件。宏、对话、个人设置和自行安装的插件会保留在程序目录旁的 RMT-Workbench.data 文件夹中。"
+!define MUI_UNCONFIRMPAGE_TEXT_TOP "将移除工作台和内置插件。宏、个人设置和自行安装的插件会保留在程序目录旁的 RMT-Workbench.data 文件夹中。"
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
 Var DeskBox
-Var CopyBox
 Var RunBox
 Var WantDesk
-Var WantCopy
 Var WantRun
 Var Gate
 
@@ -111,10 +108,6 @@ Function .onInit
   fresh:
   StrCpy $WantDesk 1
   StrCpy $WantRun 0
-  StrCpy $WantCopy 0
-  !ifdef TEST_ROOT
-    StrCpy $WantCopy 1
-  !endif
 FunctionEnd
 
 Function SetupButtons
@@ -123,7 +116,7 @@ Function SetupButtons
 FunctionEnd
 
 Function Options
-  !insertmacro MUI_HEADER_TEXT "安装若梦兔 AI 工作台" "Windows x64     /     ${VERSION}     /     仅为当前用户安装"
+  !insertmacro MUI_HEADER_TEXT "安装${TITLE}" "Windows x64     /     ${VERSION}     /     仅为当前用户安装"
   nsDialogs::Create 1018
   Pop $0
   ${NSD_CreateLabel} 0 0 100% 12u "安装位置"
@@ -136,17 +129,8 @@ Function Options
   ${NSD_CreateCheckbox} 0 59u 100% 12u "安装完成后启动若梦兔"
   Pop $RunBox
   ${NSD_Check} $RunBox
-  IfFileExists "$INSTDIR.data\macros\library.json" keep
-  IfFileExists "${PORTABLE}" 0 keep
-  ${NSD_CreateCheckbox} 0 77u 100% 12u "复制桌面上 ${VERSION} 绿色版的宏库（不复制执行权限）"
-  Pop $CopyBox
-  ${NSD_CreateLabel} 0 94u 100% 21u "绿色版的数据不会改变。复制后请在设置中重新核对自动触发权限。"
+  ${NSD_CreateLabel} 0 84u 100% 31u "安装版独立保存资料，重装会保留宏库和设置。如需迁入绿色版的宏，请先导出宏包，再在安装版中导入。"
   Pop $0
-  Goto note
-  keep:
-  ${NSD_CreateLabel} 0 84u 100% 25u "安装版独立保存数据。重装将保留已有宏库和设置。"
-  Pop $0
-  note:
   ${NSD_CreateLabel} 0 120u 100% 18u "需 Microsoft Edge WebView2 运行时。安装本体无需联网。"
   Pop $0
   nsDialogs::Show
@@ -155,9 +139,6 @@ FunctionEnd
 Function SaveOptions
   ${NSD_GetState} $DeskBox $WantDesk
   ${NSD_GetState} $RunBox $WantRun
-  ${If} $CopyBox != ""
-    ${NSD_GetState} $CopyBox $WantCopy
-  ${EndIf}
 FunctionEnd
 
 Section "安装"
@@ -197,13 +178,6 @@ Section "安装"
     CreateShortcut "${DESK}\${SHORTCUT}" "$INSTDIR\${APP}" "" "$INSTDIR\RMT.ico"
     ${IfNot} ${Errors}
       WriteINIStr "$INSTDIR\${RECORD}" "Workbench" "DesktopShortcut" 1
-    ${EndIf}
-  ${EndIf}
-  ${If} $WantCopy == 1
-    CreateDirectory "$INSTDIR.data\macros"
-    System::Call 'kernel32::CopyFileW(w "${PORTABLE}", w "$INSTDIR.data\macros\library.json", i 1) i.r0'
-    ${If} $0 == 0
-      MessageBox MB_ICONEXCLAMATION|MB_OK "程序已安装，但宏库未复制。请从绿色版导出宏包后导入。" /SD IDOK
     ${EndIf}
   ${EndIf}
 SectionEnd

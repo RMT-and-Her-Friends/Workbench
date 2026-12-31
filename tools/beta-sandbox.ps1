@@ -26,7 +26,7 @@ if ($archive.Count -ne 1) { throw 'Expected one x64 candidate archive' }
 Copy-Item -LiteralPath $archive[0].FullName -Destination "$inbox\candidate.zip"
 Copy-Item -LiteralPath (Get-Command node.exe).Source -Destination "$inbox\node.exe"
 Copy-Item -LiteralPath 'package.json' -Destination $inbox
-foreach ($folder in 'packs/examples','conformance','tools') {
+foreach ($folder in 'packs/examples','tests','tools') {
     git ls-files --cached --others --exclude-standard -- $folder | ForEach-Object {
         if ($_ -match '^[a-zA-Z0-9_./-]+\.(js|mjs|cs|json|ps1)$' -and (Test-Path -LiteralPath $_ -PathType Leaf)) {
             $out=Join-Path $inbox $_
@@ -36,20 +36,8 @@ foreach ($folder in 'packs/examples','conformance','tools') {
     }
 }
 if ($InputTests) {
-    & "$PSScriptRoot\stage-input-tests.ps1" -Destination $inbox
+    & "$PSScriptRoot\sandbox\stage-input-tests.ps1" -Destination $inbox
 }
-$src=[System.Security.SecurityElement]::Escape($inbox)
-$dst=[System.Security.SecurityElement]::Escape($logs)
-@"
-<Configuration>
-  <Networking>Disable</Networking>
-  <ClipboardRedirection>Disable</ClipboardRedirection>
-  <MemoryInMB>6144</MemoryInMB>
-  <MappedFolders>
-    <MappedFolder><HostFolder>$src</HostFolder><SandboxFolder>C:\Kit</SandboxFolder><ReadOnly>true</ReadOnly></MappedFolder>
-    <MappedFolder><HostFolder>$dst</HostFolder><SandboxFolder>C:\Results</SandboxFolder><ReadOnly>false</ReadOnly></MappedFolder>
-  </MappedFolders>
-  <LogonCommand><Command>powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -File C:\Kit\tools\beta-guest.ps1 -Seconds $Seconds</Command></LogonCommand>
-</Configuration>
-"@ | Set-Content "$kit\beta.wsb" -Encoding utf8
+& "$PSScriptRoot\sandbox\write-config.ps1" -InputDirectory $inbox -ResultsDirectory $logs `
+    -OutputFile "$kit\beta.wsb" -GuestCommand "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -File C:\Kit\tools\sandbox\beta-guest.ps1 -Seconds $Seconds"
 Write-Output "Open $kit\beta.wsb in a clean Windows Sandbox. Results: $logs"

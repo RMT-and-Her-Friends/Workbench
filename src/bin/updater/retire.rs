@@ -60,7 +60,7 @@ fn previous(job: &Job, token: &str) -> Result<(Moves, fs::File)> {
     if spec.version != dist::HOST {
         return Err(BAD.into());
     }
-    let signed = inventory(None, &bytes, Some(dist::HOST))?;
+    let signed = inventory(None, &bytes, dist::HOST)?;
     let prior = Moves::read(&source, dist::HOST, &signed)?;
     prior.check_log(&source)?;
     // 原核心已移入本次备份。每项都须来自该作业的暂存文件，包括版本标记。
@@ -168,14 +168,10 @@ fn run(job: &Job, plan: &Moves) -> Result<serde_json::Value> {
         serde_json::json!({"preserved":"缺少直接安装作业记录，保留全部旧组件"})
     } else {
         ordinary(&path)?;
-        let raw = storage::read(&path, 32).map_err(|_| BAD)?;
+        let raw = storage::read(&path, Job::TOKEN_LEN).map_err(|_| BAD)?;
         let token = std::str::from_utf8(&raw)?;
         // 不覆盖同名的无关文件。
-        if token.len() != 32
-            || !token
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
-        {
+        if !Job::valid_token(token) {
             return Err(BAD.into());
         }
         match lock_installs(&job.root).and_then(|lock| Ok((lock, previous(job, token)?))) {

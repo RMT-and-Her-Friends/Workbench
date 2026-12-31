@@ -122,7 +122,7 @@ Add-WindowsCapability -Online -Name "Language.OCR~~~$tag~0.0.1.0" -Source $sourc
 
 `toolMetadata` 以命名空间区分不同插件约定，下一层键是 `mcp.json` 中的服务键、斜杠和工具原名。宿主把数据放入对应工具的 `metadata`，不解释其中的业务字段。宏服务读取 `local.rmt.actions.v1` 和 `local.rmt.flows.v1`。其他插件可以独立约定命名空间，例如 `org.example.stats.v1`。同一个工具可同时提供多份数据。
 
-`toolAudiences` 使用相同的工具键。省略某项时沿用原有范围，列出通道只能收窄范围，空数组关闭全部通道。`interactive`、`automation`、`recording`、`monitor` 和 `view` 分别对应交互、自动化、录制、监测和手动视图。可见性不授予调用权。监测仍只允许当前绑定的工具及经过核对的辅助工具，视图仍只能调用本插件的普通外部工具。旧清单仅按[冻结规则](../migrations/tool-metadata.json)导入，迁移时应明确保留这些限制，同一工具不要重复声明新旧格式。
+`toolAudiences` 使用相同的工具键。省略某项时沿用原有范围，列出通道只能收窄范围，空数组关闭全部通道。`interactive`、`automation`、`recording`、`monitor` 和 `view` 分别对应交互、自动化、录制、监测和手动视图。可见性不授予调用权。监测仍只允许当前绑定的工具及经过核对的辅助工具，视图仍只能调用本插件的普通外部工具。宿主拒绝 `extensions["local.rmt.workbench"]` 下的旧字段 `tools` 和 `flows`。用 `toolMetadata` 声明元数据，用 `toolAudiences` 明确限制通道。MCP 工具声明和 `contributes.tools` 不受影响。
 
 ## 扩展定位点击
 
@@ -347,7 +347,7 @@ Windows 录制器支持动作映射、事件源和整理建议，可单独使用
 | `ui.pages`、`ui.sidebars`、`ui.panels` | 0.7.0 起支持独立页面、右侧栏和弹出面板 |
 | `ui.toolActions` | 0.7.0 起支持用户在视图中手动调用本插件的普通外部 MCP 工具 |
 
-能力表示宿主理解相应协议，不保证某个具体插件已安装、启用或获准运行。旧版宏工具的动作、流程、触发、录制、定位和定义等[元数据名称](../migrations/metadata-requirements.json)仅在读取旧要求时识别。宿主不再公布这些名称。新界面插件依赖具体服务时请使用 `requiresServices` 和 `requiredOperations`，可选服务用 `uses`。实际功能和授权以运行时服务发现结果为准。
+能力表示宿主理解相应协议，不保证某个具体插件已安装、启用或获准运行。使用工具元数据时声明 `mcp.metadata.v1`。`macro.actions`、`macro.definition.v2` 等元数据名称不能作为宿主能力。新界面插件依赖具体服务时请使用 `requiresServices` 和 `requiredOperations`，可选服务用 `uses`。实际功能和授权以运行时服务发现结果为准。
 
 ### 工具定义与已有宏
 
@@ -625,7 +625,7 @@ node tools/sign-release.mjs plugin $zip $key dist/basic.rmtplugin
 
 工作台会在每次调用前检查插件和工具授权。允许一次只覆盖这次决策，选择「本次运行允许此工具」可覆盖同一宏接下来的决策。每个子动作仍单独检查授权。控制器可按[服务实例与并发](#服务实例与并发)配置隔离模式。
 
-可参考[基础插件的次数循环](basic/src/main.rs)和[外部双分支测试插件](../conformance/fixtures/flows.mjs)，新清单参照[流程声明](basic/workbench.json)。
+可参考[基础插件的次数循环](basic/src/main.rs)和[外部双分支测试插件](../tests/fixtures/flows.mjs)，新清单参照[流程声明](basic/workbench.json)。
 
 ### 逐项遍历
 

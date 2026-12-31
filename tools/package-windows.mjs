@@ -7,8 +7,8 @@ import {fileURLToPath} from 'node:url'
 import {checkRelease} from './check-release-versions.mjs'
 import {stageOptional} from './stage-optional.mjs'
 import {stagePlugins,copyUIArchives,directory,destination} from './stage-plugins.mjs'
-import {noticesFor} from './third-party-notices.mjs'
-import {machine} from './windows-runtime.mjs'
+import {noticesFor} from './build/third-party-notices.mjs'
+import {machine} from './build/windows-runtime.mjs'
 
 if (process.platform !== 'win32') throw new Error('Build these archives on Windows')
 const cwd = fileURLToPath(new URL('../', import.meta.url))
@@ -37,7 +37,7 @@ const notices=noticesFor(arch)
 // Keep license information inside the paths accepted by existing updaters.
 const source='https://github.com/RMT-and-Her-Friends/Workbench'
 const projectLicense=[
-  '## 若梦兔 AI 工作台 / Workbench (MPL-2.0)',
+  '## 若梦兔工作台 / Workbench (MPL-2.0)',
   '源码 / Source: '+source+(/^[0-9a-f]{40}$/.test(process.env.GITHUB_SHA||'')?'/tree/'+process.env.GITHUB_SHA:''),
   '',readFileSync(path.join(cwd,'LICENSE'),'utf8').trim(),'',''
 ].join('\n')
@@ -73,7 +73,7 @@ function bundle(pkg, dir, entries) {
     const metadata=JSON.stringify({version:host.version,arch,test,draft:process.env.RMT_PRIVATE_DRAFT,local:local||undefined,distribution})
     writeFileSync(marker,metadata)
     files.push({name:'rmt-version.json',file:marker,sha256:digest(metadata)})
-    execFileSync('pwsh.exe',['-NoProfile','-NonInteractive','-File',path.join(cwd,'tools/package-host.ps1')],{
+    execFileSync('pwsh.exe',['-NoProfile','-NonInteractive','-File',path.join(cwd,'tools/build/package-host.ps1')],{
       cwd,windowsHide:true,input:Buffer.from(JSON.stringify({zip,files})).toString('base64')})
   }else execFileSync(tar,['-a','-cf',zip,'--options','zip:hdrcharset=UTF-8',...entries],{cwd,windowsHide:true})
   console.log(path.relative(cwd,zip))

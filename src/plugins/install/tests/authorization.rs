@@ -106,7 +106,7 @@ fn proposal(catalog: &Catalog) -> Value {
 }
 
 #[test]
-fn an_interrupted_legacy_preferences_commit_can_only_recover_to_pending() {
+fn interrupted_preferences_commit_preserves_pending_or_stops_on_changed_choices() {
     let f = Fixture::new();
     let zip = weather("1.0.0");
     let mut batch = defaults::Batch::new(storage::unique());
@@ -124,7 +124,7 @@ fn an_interrupted_legacy_preferences_commit_can_only_recover_to_pending() {
         fs::remove_file(area.state.join("activated")).unwrap();
     };
     interrupted();
-    save_prefs(&f.home, &BTreeMap::from([(NAME.into(), stamp.clone())])).unwrap();
+    // 偏好已写入但批次尚未确认时，同一作业可以接续。
     commit().unwrap();
     assert!(!f.plugin().enabled);
     assert_eq!(prefs(&f.home).unwrap()[NAME], execution::pending(&stamp));

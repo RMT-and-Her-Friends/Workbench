@@ -263,7 +263,7 @@ fn availability_uses_this_binding_and_the_selected_tools_without_invoking_them()
     .unwrap();
     fs::write(
         writer.join("writer.mjs"),
-        include_str!("../../../../conformance/fixtures/write-operations.mjs"),
+        include_str!("../../../../tests/fixtures/write-operations.mjs"),
     )
     .unwrap();
     install_meter(&f.home, "meter-alpha", 1, "example.lab");

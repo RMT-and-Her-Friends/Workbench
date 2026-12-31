@@ -17,7 +17,7 @@ from cryptography.hazmat.primitives import serialization as fmt
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 ROOT = Path(__file__).resolve().parents[1]
-PIN = (ROOT / "tools/workbench-release.pub").read_text("ascii").strip()
+PIN = (ROOT / "tools/release/workbench-release.pub").read_text("ascii").strip()
 PUBLIC = Ed25519PublicKey.from_public_bytes(base64.b64decode(PIN, validate=True))
 OFFICIAL = {"rmt-browser", "rmt-reader", "rmt-spreadsheet"}
 MARKER = b"RMTPLUGIN1\n"
@@ -158,13 +158,13 @@ def build(args):
     name = "RMT-Workbench-" + version + "-local-x64"
     target = stage / "deliver"
     target.mkdir()
-    run("node", "tools/local-kit.mjs", stage, target / name, *(["--signed"] if key else []))
+    run("node", "tools/build/local-kit.mjs", stage, target / name, *(["--signed"] if key else []))
     package = target / (name + ".zip")
     if key:
         Path(str(package) + ".sig").write_bytes(key.sign(package.read_bytes()))
     verify(package, signed=bool(key), check_notices=True)
     if args.smoke:
-        run("node", "conformance/local-kit-windows.mjs", package)
+        run("node", "tests/distribution/local-kit-windows.mjs", package)
     final = ROOT / "dist/local" / (version + "-" + kind + "-" + stamp)
     final.parent.mkdir(parents=True, exist_ok=True)
     target.rename(final)
@@ -200,7 +200,7 @@ def main():
         args.key = args.key.resolve()
         require(not args.key.is_relative_to(ROOT), "私钥请保存在仓库外。")
     os.chdir(ROOT)
-    sys.path.insert(0, str(ROOT / "tools"))
+    sys.path.insert(0, str(ROOT / "tools" / "release"))
     build(args)
 
 

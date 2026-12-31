@@ -191,19 +191,7 @@ impl Detail {
             self.last_free = None
         }
         if c.click || c.drag {
-            for (button, down, up) in [
-                ("left", RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP),
-                (
-                    "right",
-                    RI_MOUSE_RIGHT_BUTTON_DOWN,
-                    RI_MOUSE_RIGHT_BUTTON_UP,
-                ),
-                (
-                    "middle",
-                    RI_MOUSE_MIDDLE_BUTTON_DOWN,
-                    RI_MOUSE_MIDDLE_BUTTON_UP,
-                ),
-            ] {
+            for (button, down, up) in MOUSE_BUTTONS {
                 for (mask, pressed) in [(down, true), (up, false)] {
                     if flags & mask == 0 {
                         continue;

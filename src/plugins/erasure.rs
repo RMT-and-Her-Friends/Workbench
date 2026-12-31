@@ -28,13 +28,6 @@ struct Target {
     name: String,
     owner: String,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Query {
-    name: String,
-    owner: String,
-    operation: String,
-}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Offer {
@@ -131,9 +124,7 @@ impl Offer {
     }
 }
 
-// A pending retirement blocks both in-place opening and migrations from
-// that owner. A completed retirement prevents seeding the next installation
-// from the legacy profile, without modifying rollback originals.
+// 清除期间阻止挂载与迁入，清除完成后新资料使用新的存储身份。
 pub(super) fn last_clear(location: &Path) -> Result<Option<String>, String> {
     Ledger::at(location)?.last()
 }
@@ -159,7 +150,7 @@ impl Erasure {
     pub(crate) fn text(&self) -> String {
         let o = &self.0;
         format!(
-            "永久清除这一份插件私有资料？\n插件　{}\n资料来源　{}\n资料归属　{}\n当前安装指纹　{}\n范围　{} 个文件，共 {} 字节\n操作　{}\n\n将移除这份资料下的工具数据、工作区配置和草稿、服务记录及受管副本。\n保留其他来源、旧版原件、独立导出及用户文件。清除后不会从旧版自动导回。\n确认后无法撤销。若中断，只能继续这一批清理。",
+            "永久清除这一份插件私有资料？\n插件　{}\n资料来源　{}\n资料归属　{}\n当前安装指纹　{}\n范围　{} 个文件，共 {} 字节\n操作　{}\n\n将移除这份资料下的工具数据、工作区配置和草稿、服务记录及受管副本。\n保留其他来源、独立导出及用户文件。\n确认后无法撤销。若中断，只能继续这一批清理。",
             o.name,
             self.1,
             o.owner,
@@ -218,22 +209,34 @@ enum Checkpoint {
     Receipt,
 }
 
-pub(super) fn resume(catalog: &Publication, params: &Value) -> Result<Value, String> {
+fn parse_query(params: &Value) -> Result<(Target, &str), String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Query<'a> {
+        name: &'a str,
+        owner: &'a str,
+        operation: &'a str,
+    }
     let Query {
         name,
         owner,
         operation,
-    } = serde_json::from_value(params.clone()).map_err(|_| INVALID)?;
-    let target = Target::new(&name, &owner)?;
-    if !key(&operation) {
+    } = Query::deserialize(params).map_err(|_| INVALID)?;
+    let target = Target::new(name, owner)?;
+    if !key(operation) {
         return Err(INVALID.into());
     }
+    Ok((target, operation))
+}
+
+pub(super) fn resume(catalog: &Publication, params: &Value) -> Result<Value, String> {
+    let (target, operation) = parse_query(params)?;
     let ledger = Ledger::at(&target.location(catalog)?)?;
     let Some(entry) = ledger.current()? else {
         return Err(INVALID.into());
     };
     if entry.offer.operation != operation || entry.state == State::Complete {
-        return ledger.receipt(&operation)?.ok_or(INVALID.into());
+        return ledger.receipt(operation)?.ok_or(INVALID.into());
     }
     target.inactive(catalog)?;
     if !catalog.if_current(|| {}) {
@@ -255,17 +258,9 @@ pub(super) fn inspect(
             Ok(json!(offer))
         }
         "plugins.storage.eraseReceipt" => {
-            let Query {
-                name,
-                owner,
-                operation,
-            } = serde_json::from_value(params.clone()).map_err(|_| INVALID)?;
-            let target = Target::new(&name, &owner)?;
-            if !key(&operation) {
-                return Err(INVALID.into());
-            }
+            let (target, operation) = parse_query(params)?;
             Ok(Ledger::at(&target.location(catalog)?)?
-                .receipt(&operation)?
+                .receipt(operation)?
                 .unwrap_or(Value::Null))
         }
         _ => Err(INVALID.into()),

@@ -179,7 +179,7 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
           paragraph('完全退出并重新启动后生效。')],()=>apply('install',{ticket}))
       })
     },true)
-    const title=host?'若梦兔 AI 工作台':'工作台界面'
+    const title=host?'若梦兔工作台':'工作台界面'
     const card=h('section','release-card',
       h('div','update-row',h('div','',h('small','',sourceName()+'  /  '+channelName()+' · '+config.settings.channel),
         h('strong','',title+'  '+current),
@@ -409,14 +409,14 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
     if(!items.length)list.append(paragraph('没有留存的插件私有资料。'))
     if(unavailable)list.append(paragraph(unavailable+' 处资料无法核实，已保留原件。',true))
     body.replaceChildren(h('strong','','插件私有资料'),
-      paragraph('按安装来源分别管理。清除会移除所选资料中的草稿、配置、工具和服务数据，保留独立导出、旧版原件及其他来源。确认后无法撤销。',true),
+      paragraph('按安装来源分别管理。清除会移除所选资料中的草稿、配置、工具和服务数据，保留独立导出和其他来源的资料。确认后无法撤销。',true),
       list,buttons(action('back','返回',()=>run(load)),action('refresh-stores','刷新',()=>run(showPrivateData))))
   }
   async function showRetained(plugin){
-    const {offers,unavailable,unreadable,browserUnavailable}=await pluginsRuntime.retained(plugin)
+    const {offers,unavailable}=await pluginsRuntime.retained(plugin)
     const list=h('div','update-list')
     for(const offer of offers){
-      const origin=offer.source==='browser'?'早期浏览器资料 · 来源无法核实':'其他安装 · '+offer.source.slice(0,12)
+      const origin='其他安装 · '+offer.source.slice(0,12)
       const counts='工作区存储 '+offer.storage+' 项 · 配置 '+offer.configuration+' 项'
       const row=h('div','update-row',h('div','',h('bdi','',origin),
         h('small','',counts),h('small','','资料指纹 '+offer.fingerprint)),
@@ -431,8 +431,6 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
     }
     if(!offers.length)list.append(paragraph('没有可补充的资料。'))
     if(unavailable)list.append(paragraph(unavailable+' 份资料无法核实，已保留原件。',true))
-    if(unreadable)list.append(paragraph('已跳过 '+unreadable+' 条不可读的浏览器记录。',true))
-    if(browserUnavailable)list.append(paragraph('无法访问早期浏览器资料，请检查本地存储。',true))
     body.replaceChildren(h('strong','',plugin.name+' · 迁入留存资料'),
       paragraph('仅补充当前安装缺少的项目。迁入后，此插件可读取原来的草稿和个人设置。请核对来源和目标。',true),
       list,buttons(action('back','返回',back)))

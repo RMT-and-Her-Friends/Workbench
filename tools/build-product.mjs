@@ -2,7 +2,7 @@
 import {execFileSync} from 'node:child_process'
 import {readFileSync} from 'node:fs'
 import {fileURLToPath} from 'node:url'
-import {nativeServices} from './release-sources.mjs'
+import {nativeServices} from './release/release-sources.mjs'
 
 export function productPackages(platform=process.platform){
   const tools=JSON.parse(readFileSync(new URL('../packs/bundled.json',import.meta.url)))

@@ -1,5 +1,5 @@
 use super::*;
-use std::cell::Cell;
+use serde_json::json;
 
 struct Fixture {
     home: PathBuf,
@@ -19,20 +19,27 @@ impl Fixture {
             &"b".repeat(64),
             &home,
         );
-        fs::create_dir(home.join("notes")).unwrap();
-        fs::write(home.join("notes/entry"), b"before").unwrap();
-        fs::write(home.join("history"), b"copy").unwrap();
-        fs::write(home.join("other"), b"not owned").unwrap();
         Self { home, owner }
     }
     fn grant(&self) -> Grant {
-        Grant {
-            owner: self.owner.clone(),
-            name: "example".into(),
-            home: self.home.clone(),
-            exchange: false,
-            entries: vec!["notes".to_string(), "history".to_string()],
-        }
+        Grant::new("example", &self.home, &self.owner, false)
+    }
+    fn installed(&self, source: &str, revision: &str) -> Grant {
+        let name = "rmt-macro-service";
+        let tree = package_digest(revision.as_bytes());
+        let receipt = serde_json::from_value(json!({
+            "name":name,"folder":name,"source":source,"revision":revision,"current":tree
+        }))
+        .unwrap();
+        let owner = Owner::resolve(
+            name,
+            &self.home.join(name),
+            Some(&receipt),
+            &tree,
+            &tree,
+            &self.home,
+        );
+        Grant::new(name, &self.home, &owner, false)
     }
 }
 impl Drop for Fixture {
@@ -42,39 +49,57 @@ impl Drop for Fixture {
 }
 
 #[test]
-#[cfg(windows)]
-fn capacity_is_checked_in_the_actual_long_owner_directory() {
-    use std::os::windows::ffi::OsStrExt;
+fn service_starts_empty_and_verified_updates_keep_the_original_instance() {
     let f = Fixture::new();
-    let dir = f.home.join("north".repeat(25)).join("south".repeat(29));
-    fs::create_dir_all(&dir).unwrap();
-    assert!(dir.as_os_str().encode_wide().count() > 260);
-    assert!(copy::available(&dir).is_ok());
+    fs::create_dir(f.home.join("macros")).unwrap();
+    let unrelated = f.home.join("macros/library.json");
+    fs::write(&unrelated, b"unrelated").unwrap();
+    let grant = f.installed("default", "one");
+    let store = grant.open().unwrap();
+    assert_ne!(store.directory, f.home);
+    assert!(fs::read_dir(&store.directory).unwrap().next().is_none());
+    let saved = store.directory.join("value");
+    fs::write(&saved, b"private").unwrap();
+    assert_eq!(f.installed("default", "two").open().unwrap(), store);
+    assert_eq!(f.installed("rollback", "one").open().unwrap(), store);
+    assert_eq!(fs::read(saved).unwrap(), b"private");
+    assert_eq!(fs::read(unrelated).unwrap(), b"unrelated");
 }
 
 #[test]
 fn cleared_owner_does_not_restore_old_records_or_purge_user_exports() {
-    use crate::plugins::{Directory, erasure::Erasure};
+    use crate::plugins::{
+        Directory,
+        erasure::{Erasure, resume},
+    };
     let f = Fixture::new();
     let mut grant = f.grant();
     grant.exchange = true;
     let first = grant.open().unwrap();
     let exported = first.exchange.unwrap().join("keep.txt");
     fs::write(&exported, "mine").unwrap();
-    assert_eq!(fs::read(first.directory.join("history")).unwrap(), b"copy");
+    fs::write(first.directory.join("history"), b"private").unwrap();
     let catalog = Directory::open(&f.home).0.snapshot();
     let offer = catalog
         .storage_request(
             "plugins.storage.erasePreview",
-            &serde_json::json!({"name":"example","owner":grant.owner.key()}),
+            &json!({"name":"example","owner":grant.owner.key()}),
         )
         .unwrap();
     let approval = Erasure::review(&catalog, &offer).unwrap();
-    let receipt = approval.apply(&catalog).unwrap();
+    approval.stop_after_commit(&catalog);
+    assert!(grant.open().is_err());
+    let receipt = resume(
+        &catalog,
+        &json!({
+            "name":"example", "owner":grant.owner.key(), "operation":offer["operation"]
+        }),
+    )
+    .unwrap();
+    assert_eq!(receipt["state"], "complete");
     let reopened = grant.open().unwrap();
     assert_ne!(first.id, reopened.id);
     assert!(fs::read_dir(&reopened.directory).unwrap().next().is_none());
-    assert_eq!(fs::read(f.home.join("history")).unwrap(), b"copy");
     assert_eq!(fs::read(exported).unwrap(), b"mine");
     let new_record = reopened.directory.join("history");
     fs::write(&new_record, "fresh").unwrap();
@@ -84,169 +109,106 @@ fn cleared_owner_does_not_restore_old_records_or_purge_user_exports() {
 }
 
 #[test]
-fn unknown_installs_cannot_claim_historical_paths_or_request_a_shared_root() {
-    let f = Fixture::new();
-    for name in history().keys() {
-        let grant = Grant::new(name, &f.home, &f.owner, false);
-        assert!(grant.entries.is_empty());
-    }
-    let mut issued = f.owner.clone();
-    issued.lineage = Lineage::Distribution;
-    assert!(
-        Grant::new("unlisted", &f.home, &issued, false)
-            .entries
-            .is_empty()
-    );
-    for (name, keys) in history() {
-        assert_eq!(Grant::new(name, &f.home, &issued, false).entries, *keys);
-    }
-    let private = Grant::new("example", &f.home, &f.owner, false)
-        .open()
-        .unwrap();
-    assert_ne!(private.directory, f.home);
-    assert!(fs::read_dir(private.directory).unwrap().next().is_none());
-    assert!(private.exchange.is_none());
-}
-
-#[test]
-fn historical_copy_is_verified_and_committed_once_without_rolling_back_new_edits() {
+fn a_committed_instance_keeps_its_original_receipts_and_private_data() {
     let f = Fixture::new();
     let grant = f.grant();
-    let first = grant.open().unwrap();
-    let saved = first.directory.join("notes/entry");
-    assert_eq!(fs::read(&saved).unwrap(), b"before");
-    assert_eq!(fs::read(first.directory.join("history")).unwrap(), b"copy");
-    assert!(!first.directory.join("other").exists());
-    fs::write(&saved, "after").unwrap();
-    assert_eq!(fs::read(f.home.join("notes/entry")).unwrap(), b"before");
-    fs::write(f.home.join("notes/entry"), "older app").unwrap();
-    let next = grant.open().unwrap();
-    assert_eq!(first, next);
-    assert_eq!(fs::read(&saved).unwrap(), b"after");
-    fs::remove_dir_all(&first.directory).unwrap();
+    grant.owner.prepare().unwrap();
+    let data = grant.live().join("data");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(data.join("value"), b"edited").unwrap();
+    let id = "c".repeat(64);
+    let publication = json!({
+        "schema":1, "name":"example", "owner":grant.owner.key(), "id":id,
+        "source":{"digest":"d".repeat(64),"entries":2,"bytes":5}
+    });
+    write(&grant.live().join("receipt.json"), &publication).unwrap();
+    write(
+        &grant.state(),
+        &json!({"committed":true, "publication":publication}),
+    )
+    .unwrap();
+    let original = fs::read(grant.state()).unwrap();
+    let storage = grant.open().unwrap();
+    assert_eq!(storage.id, id);
+    assert_eq!(storage.directory, data);
+    assert_eq!(fs::read(data.join("value")).unwrap(), b"edited");
+    assert_eq!(fs::read(grant.state()).unwrap(), original);
+    fs::remove_dir_all(&data).unwrap();
     assert!(grant.open().is_err());
-    assert!(!first.directory.exists());
+    assert!(!data.exists());
 }
 
 #[test]
-fn insufficient_space_and_edited_sources_do_not_publish_partial_files() {
-    let f = Fixture::new();
-    let grant = f.grant();
-    assert!(grant.provision(|_| Ok(3), |_| Ok(())).is_err());
-    assert!(!grant.live().exists());
-    let changed = Cell::new(false);
-    let result = grant.provision(
-        |_| Ok(u64::MAX),
-        |point| {
-            if point == Checkpoint::Copied {
-                fs::write(f.home.join("notes/entry"), b"change").unwrap();
-                changed.set(true)
+fn pending_publication_recovers_the_reserved_id_and_never_adopts_unexpected_data() {
+    for published in [false, true] {
+        for foreign in [false, true] {
+            let f = Fixture::new();
+            let grant = f.grant();
+            grant.owner.prepare().unwrap();
+            let journal = grant.journal().unwrap();
+            let id = &journal.publication.id;
+            let stage = grant.stage(id);
+            if published {
+                grant.publish(&journal).unwrap();
             }
-            Ok(())
-        },
-    );
-    assert!(changed.get());
-    assert!(result.is_err());
-    assert!(!grant.live().exists());
-    let saved = grant.open().unwrap();
-    assert_eq!(
-        fs::read(saved.directory.join("notes/entry")).unwrap(),
-        b"change"
-    );
-}
-
-#[test]
-fn interruption_before_or_after_publication_recovers_without_replaying_migration() {
-    for checkpoint in [
-        Checkpoint::Reserved,
-        Checkpoint::Copied,
-        Checkpoint::Published,
-    ] {
-        let f = Fixture::new();
-        let grant = f.grant();
-        assert!(
-            grant
-                .provision(
-                    |_| Ok(u64::MAX),
-                    |point| {
-                        if point == checkpoint {
-                            Err("stopped".into())
-                        } else {
-                            Ok(())
-                        }
-                    }
-                )
-                .is_err()
-        );
-        assert_eq!(grant.live().is_dir(), checkpoint == Checkpoint::Published);
-        if checkpoint == Checkpoint::Published {
-            fs::write(f.home.join("history"), "other").unwrap()
+            let root = if published {
+                grant.live()
+            } else {
+                stage.clone()
+            };
+            if foreign {
+                let data = root.join("data");
+                fs::create_dir_all(&data).unwrap();
+                let file = data.join("foreign");
+                fs::write(&file, b"unexpected").unwrap();
+                assert!(grant.open().is_err());
+                assert!(grant.open().is_err());
+                assert_eq!(fs::read(file).unwrap(), b"unexpected");
+                assert_eq!(grant.live().exists(), published);
+            } else {
+                let store = grant.open().unwrap();
+                assert_eq!(&store.id, id);
+                assert_eq!(grant.open().unwrap(), store);
+                assert!(!stage.exists());
+                assert!(fs::read_dir(store.directory).unwrap().next().is_none());
+            }
         }
-        let data = grant.open().unwrap();
-        assert_eq!(fs::read(data.directory.join("history")).unwrap(), b"copy");
-        assert_eq!(grant.open().unwrap(), data);
-        assert!(fs::read_dir(f.owner.location()).unwrap().all(|item| {
-            !item
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".staging-")
-        }));
     }
 }
 
 #[test]
-fn unexpected_files_in_the_copy_block_delivery_even_after_a_restart() {
-    for checkpoint in [Checkpoint::Copied, Checkpoint::Published] {
-        let f = Fixture::new();
-        let grant = f.grant();
-        let result = grant.provision(
-            |_| Ok(u64::MAX),
-            |point| {
-                if point != checkpoint {
-                    return Ok(());
-                }
-                let journal: Journal = read(&grant.state()).unwrap();
-                let root = if point == Checkpoint::Published {
-                    grant.live()
-                } else {
-                    grant.stage(&journal.publication.id)
-                };
-                fs::write(root.join("data/foreign"), b"unexpected").unwrap();
-                if point == Checkpoint::Published {
-                    return Err("stopped".into());
-                }
-                Ok(())
-            },
-        );
-        assert!(result.is_err());
-        if checkpoint == Checkpoint::Published {
-            assert!(grant.open().is_err());
-        } else {
-            assert!(!grant.live().exists());
-        }
-        assert_eq!(fs::read(f.home.join("history")).unwrap(), b"copy");
-    }
-}
-
-#[test]
-fn an_ambiguous_file_or_damaged_marker_never_falls_back_to_legacy_or_empty_data() {
+fn lock_contention_and_damaged_receipts_never_replace_existing_data() {
     let f = Fixture::new();
     let grant = f.grant();
-    let alias = f.home.join("notes/alias");
-    fs::hard_link(f.home.join("other"), &alias).unwrap();
+    let store = grant.open().unwrap();
+    let saved = store.directory.join("value");
+    fs::write(&saved, b"private").unwrap();
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(grant.owner.location().join("service-storage.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    assert_eq!(grant.open().unwrap_err(), BUSY);
+    drop(lock);
+    assert_eq!(grant.open().unwrap(), store);
+    let marker = grant.live().join("receipt.json");
+    let original = fs::read(&marker).unwrap();
+    let alias = f.home.join("alias");
+    fs::hard_link(&marker, &alias).unwrap();
     assert!(grant.open().is_err());
     fs::remove_file(alias).unwrap();
-    let data = grant.open().unwrap();
-    let raw = fs::read(data.directory.join("history")).unwrap();
-    fs::write(grant.state(), b"{").unwrap();
+    fs::write(&marker, b"{").unwrap();
     assert!(grant.open().is_err());
-    assert_eq!(fs::read(data.directory.join("history")).unwrap(), raw);
-    assert_eq!(fs::read(grant.state()).unwrap(), b"{");
+    fs::write(&marker, original).unwrap();
+    fs::remove_file(grant.state()).unwrap();
+    assert!(grant.open().is_err());
+    assert!(!grant.state().exists());
+    assert_eq!(fs::read(saved).unwrap(), b"private");
 }
 
 #[test]
-fn file_exchange_is_separate_from_the_private_copy_and_requires_its_own_permission() {
+fn file_exchange_is_separate_from_private_storage_and_requires_its_own_permission() {
     let f = Fixture::new();
     let mut grant = f.grant();
     let private = grant.open().unwrap();
@@ -261,48 +223,15 @@ fn file_exchange_is_separate_from_the_private_copy_and_requires_its_own_permissi
 }
 
 #[test]
-fn deep_existing_records_survive_verbatim_drive_paths_without_following_links() {
+fn reopening_private_storage_preserves_deep_records() {
     let f = Fixture::new();
-    let relative = Path::new("notes").join("x".repeat(72)).join("y".repeat(72));
-    let source = f.home.join(&relative);
-    fs::create_dir_all(&source).unwrap();
-    fs::write(source.join("entry.json"), b"original").unwrap();
-    let store = f.grant().open().unwrap();
-    let path = store.directory.join(relative).join("entry.json");
+    let grant = f.grant();
+    let store = grant.open().unwrap();
+    let dir = store.directory.join("x".repeat(72)).join("y".repeat(72));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("entry.json");
     assert!(path.as_os_str().len() > 260);
-    assert_eq!(fs::read(&path).unwrap(), b"original");
-    assert_eq!(fs::read(source.join("entry.json")).unwrap(), b"original");
-}
-
-#[cfg(windows)]
-#[test]
-fn a_redirected_history_folder_never_supplies_initial_records() {
-    use std::os::windows::process::CommandExt;
-    let f = Fixture::new();
-    let empty = f.home.join("other-records");
-    fs::create_dir(&empty).unwrap();
-    fs::write(empty.join("outside"), b"original").unwrap();
-    let alias = f.home.join("notes/junction");
-    assert!(
-        std::process::Command::new("cmd.exe")
-            .current_dir(&f.home)
-            .args([
-                "/d",
-                "/c",
-                "mklink",
-                "/J",
-                r"notes\junction",
-                "other-records"
-            ])
-            .creation_flags(0x08000000)
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
-    let g = f.grant();
-    assert!(g.open().is_err());
-    assert!(!g.live().exists());
-    fs::remove_dir(alias).unwrap();
-    assert_eq!(fs::read(empty.join("outside")).unwrap(), b"original");
+    fs::write(&path, b"original").unwrap();
+    assert_eq!(grant.open().unwrap(), store);
+    assert_eq!(fs::read(path).unwrap(), b"original");
 }

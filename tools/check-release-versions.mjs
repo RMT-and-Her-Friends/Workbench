@@ -4,11 +4,11 @@ import {readFileSync,renameSync,rmSync,writeFileSync} from 'node:fs'
 import path from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {parseArgs} from 'node:util'
-import {releaseSources,sourceInventory} from './release-sources.mjs'
-import {assessContracts,report,snapshots} from './release-contracts.mjs'
-import {contractErrors} from './contract-diff.mjs'
+import {releaseSources,sourceInventory} from './release/release-sources.mjs'
+import {assessContracts,report,snapshots} from './release/release-contracts.mjs'
+import {contractErrors} from './release/contract-diff.mjs'
 
-const ledger=new URL('./release-baseline.json',import.meta.url)
+const ledger=new URL('./release/release-baseline.json',import.meta.url)
 const host='rmt-workbench'
 
 // Compare SemVer precedence, ignoring build metadata just as the installer
@@ -80,8 +80,8 @@ export function checkRelease(options={}){
   const inventory=sourceInventory(options)
   const current=releaseSources(inventory)
   const contracts=snapshots(inventory)
-  const reference=JSON.parse(readFileSync(new URL('./contract-reference-707ea76.json',import.meta.url)))
-  const impacts=JSON.parse(readFileSync(new URL('./release-impact.json',import.meta.url)))
+  const reference=JSON.parse(readFileSync(new URL('./release/contract-reference-707ea76.json',import.meta.url)))
+  const impacts=JSON.parse(readFileSync(new URL('./release/release-impact.json',import.meta.url)))
   const rows=assessContracts(current,baseline.packages,contracts,{...options,reference,impacts})
   if(options.contracts)report(rows)
   const changes=compareRelease(current,baseline.packages,{...options,previousBundle:baseline.bundle})

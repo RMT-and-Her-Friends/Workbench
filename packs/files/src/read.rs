@@ -48,6 +48,15 @@ pub(super) fn read_text(file: &File, cancelled: &AtomicBool) -> Result<String, S
     Ok(text)
 }
 
+fn visible_entry(parent: &str, entry: &fs::DirEntry) -> Option<(String, fs::Metadata)> {
+    let name = entry.file_name().into_string().ok()?;
+    if !allowed_name(parent, &name) {
+        return None;
+    }
+    let meta = entry.metadata().ok()?;
+    ordinary(&meta).then_some((name, meta))
+}
+
 pub(super) fn list_directory(path: &Path, cancelled: &AtomicBool) -> Result<Value, String> {
     let _handles = open_path(path, true, cancelled)?;
     let parent = path
@@ -65,16 +74,9 @@ pub(super) fn list_directory(path: &Path, cancelled: &AtomicBool) -> Result<Valu
             break;
         }
         let entry = entry.map_err(|_| ACCESS)?;
-        let Ok(name) = entry.file_name().into_string() else {
+        let Some((name, meta)) = visible_entry(parent, &entry) else {
             continue;
         };
-        if !allowed_name(parent, &name) {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else { continue };
-        if !ordinary(&meta) {
-            continue;
-        }
         if entries.len() == MAX_ENTRIES {
             truncated = true;
             break;
@@ -141,16 +143,9 @@ pub(super) fn search(root: &Path, query: &str, cancelled: &AtomicBool) -> Result
                 break 'walk;
             }
             let Ok(entry) = entry else { continue };
-            let Ok(name) = entry.file_name().into_string() else {
+            let Some((name, meta)) = visible_entry(parent, &entry) else {
                 continue;
             };
-            if !allowed_name(parent, &name) {
-                continue;
-            }
-            let Ok(meta) = entry.metadata() else { continue };
-            if !ordinary(&meta) {
-                continue;
-            }
             let child = entry.path();
             let Some(absolute) = child.to_str() else {
                 continue;

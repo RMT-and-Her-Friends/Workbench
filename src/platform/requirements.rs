@@ -4,28 +4,12 @@ use super::runtime::{self, Installation, Node};
 use super::{CAPABILITIES, DESKTOP};
 use semver::{Version, VersionReq};
 use serde_json::{Value, json};
-use std::{
-    collections::{HashMap, HashSet},
-    sync::{LazyLock, OnceLock},
-};
+use std::{collections::HashSet, sync::OnceLock};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn host_info() -> Value {
     json!({"version":VERSION,"capabilities":CAPABILITIES,"platform":Platform::current()})
-}
-
-// Older manifests used requires.capabilities to declare the format of
-// their tool annotations. Accept only the frozen names on their original
-// platforms. They do not promise an installed service or confer access.
-fn legacy_metadata(name: &str, os: &str) -> bool {
-    static FORMATS: LazyLock<HashMap<String, HashSet<String>>> = LazyLock::new(|| {
-        serde_json::from_str(include_str!("../../migrations/metadata-requirements.json"))
-            .expect("frozen metadata requirements")
-    });
-    ["all", os]
-        .iter()
-        .any(|key| FORMATS.get(*key).is_some_and(|set| set.contains(name)))
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
@@ -130,7 +114,7 @@ impl Environment {
                     .as_str()
                     .filter(|s| !s.trim().is_empty())
                     .ok_or(INVALID)?;
-                if !CAPABILITIES.contains(&name) && !legacy_metadata(name, self.platform.os) {
+                if !CAPABILITIES.contains(&name) {
                     return Err(format!("当前工作台不支持插件所需的能力「{name:.80}」。"));
                 }
             }
@@ -215,9 +199,8 @@ mod tests {
         let info = host_info();
         assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
         assert!(!CAPABILITIES.iter().any(|name| name.starts_with("macro.")));
-        assert!(legacy_metadata("macro.recording", "windows"));
-        assert!(!legacy_metadata("macro.recording", "linux"));
-        check(&json!({"capabilities":["macro.definition.v2","mcp.tools"]})).unwrap();
+        check(&json!({"capabilities":["mcp.tools"]})).unwrap();
+        assert!(check(&json!({"capabilities":["macro.definition.v2","mcp.tools"]})).is_err());
         assert!(check(&json!({"capabilities":["macro.future"]})).is_err());
         check(&json!({})).unwrap();
         check(&json!({"runtime":{"node":">=22"}})).unwrap();

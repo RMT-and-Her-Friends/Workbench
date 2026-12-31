@@ -3,7 +3,7 @@
 import {execFileSync} from 'node:child_process'
 import {servicePackages} from './service-packages.mjs'
 import {fileURLToPath} from 'node:url'
-import {root} from './test-scope.mjs'
+import {root} from './checks/test-scope.mjs'
 
 const host='rmt-workbench'
 const ui=['tao','wry','webview2-com','webview2-com-sys']

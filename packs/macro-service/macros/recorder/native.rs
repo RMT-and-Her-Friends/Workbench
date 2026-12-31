@@ -42,6 +42,20 @@ fn screen_point(p: POINT) -> Option<(i32, i32)> {
     (pid != std::process::id()).then_some((p.x, p.y))
 }
 
+const MOUSE_BUTTONS: [(&str, u32, u32); 3] = [
+    ("left", RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP),
+    (
+        "right",
+        RI_MOUSE_RIGHT_BUTTON_DOWN,
+        RI_MOUSE_RIGHT_BUTTON_UP,
+    ),
+    (
+        "middle",
+        RI_MOUSE_MIDDLE_BUTTON_DOWN,
+        RI_MOUSE_MIDDLE_BUTTON_UP,
+    ),
+];
+
 struct Press {
     button: &'static str,
     x: i32,
@@ -64,19 +78,7 @@ impl Mouse {
         if let Some(press) = &mut self.press {
             press.dragged |= reached_drag_threshold((press.x, press.y), (x, y));
         }
-        for (button, down, up) in [
-            ("left", RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP),
-            (
-                "right",
-                RI_MOUSE_RIGHT_BUTTON_DOWN,
-                RI_MOUSE_RIGHT_BUTTON_UP,
-            ),
-            (
-                "middle",
-                RI_MOUSE_MIDDLE_BUTTON_DOWN,
-                RI_MOUSE_MIDDLE_BUTTON_UP,
-            ),
-        ] {
+        for (button, down, up) in MOUSE_BUTTONS {
             if flags & down != 0 {
                 if self.press.take().is_some() || flags & up != 0 {
                     return None;

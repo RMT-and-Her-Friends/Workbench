@@ -1,7 +1,7 @@
 //! 录制默认只在内存形成候选步骤。持久保存另行确认，不授予回放权限。
 pub(crate) mod archive;
 #[cfg(test)]
-#[path = "../../../conformance/desktop_sandbox.rs"]
+#[path = "../../../tests/helpers/desktop_sandbox.rs"]
 mod desktop_sandbox;
 mod draft;
 mod field;

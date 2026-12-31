@@ -24,7 +24,7 @@ impl Receipt {
         self.current == tree && root.file_name().and_then(|v| v.to_str()) == Some(&self.folder)
     }
     fn verified(&self) -> bool {
-        matches!(self.source.as_str(), "default" | "optional" | "rollback") || self.legacy_default()
+        matches!(self.source.as_str(), "default" | "optional" | "rollback")
     }
 
     pub(super) fn validate_ownership(&self) -> bool {

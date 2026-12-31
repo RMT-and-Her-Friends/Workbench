@@ -97,10 +97,7 @@ impl Drop for Home {
 }
 
 fn fixture(policy: Value) -> (Home, Arc<Extensions>) {
-    fixture_with_script(
-        policy,
-        include_str!("../../conformance/fixtures/instances.mjs"),
-    )
+    fixture_with_script(policy, include_str!("../../tests/fixtures/instances.mjs"))
 }
 
 fn fixture_with_script(policy: Value, script: &str) -> (Home, Arc<Extensions>) {
@@ -538,7 +535,7 @@ fn content_only_skills_never_publish_tool_entries_or_directory_data() {
 fn independent_contributions_are_opaque_but_bound_to_the_definition() {
     let (home, registry) = fixture_with_settings(
         json!({"toolMetadata":{"org.example.units.v1":{"worker/first":{"scale":2,"approval":false}}},"toolAudiences":{"worker/first":["automation"]}}),
-        include_str!("../../conformance/fixtures/instances.mjs"),
+        include_str!("../../tests/fixtures/instances.mjs"),
     );
     let first = || {
         registry
@@ -814,7 +811,7 @@ fn direct_plugin_dispatch_checks_the_complete_utf8_object_before_sending() {
     // Even a plugin using a bundled tool's raw name must keep the external
     // limit. Direct callers (recording review and repair) pass a context map.
     let script =
-        include_str!("../../conformance/fixtures/instances.mjs").replace("'first'", "'write_file'");
+        include_str!("../../tests/fixtures/instances.mjs").replace("'first'", "'write_file'");
     let (_home, registry) = fixture_with_script(json!({"instance":"shared"}), &script);
     let tool = run(&registry)
         .into_iter()
@@ -1236,7 +1233,7 @@ fn retirement_timeout_preserves_preferences_and_package_until_exit() {
 
 #[test]
 fn retirement_covers_an_isolated_handshake_before_connection_publication() {
-    let script = include_str!("../../conformance/fixtures/instances.mjs").replace(
+    let script = include_str!("../../tests/fixtures/instances.mjs").replace(
         "let result = {}",
         r#"let result = {}
         if (method === 'initialize' && existsSync(join(data, 'hold-init'))) {
@@ -1265,7 +1262,7 @@ fn retirement_covers_an_isolated_handshake_before_connection_publication() {
 
 #[test]
 fn list_notifications_cannot_restart_a_failed_service_but_reload_can_recover_it() {
-    let script = include_str!("../../conformance/fixtures/instances.mjs")
+    let script = include_str!("../../tests/fixtures/instances.mjs")
         .replace("tools: {}", "tools: {listChanged: true}")
         .replace(
             "let result = {}",
@@ -1350,7 +1347,7 @@ fn a_call_reconnecting_with_new_tools_publishes_a_versioned_catalog() {
     let (send, events) = mpsc::channel();
     let (_home, registry) = fixture_notifying(
         json!({"services":{"worker":{"instance":"shared"}}}),
-        include_str!("../../conformance/fixtures/instances.mjs"),
+        include_str!("../../tests/fixtures/instances.mjs"),
         move |snapshot| {
             let _ = send.send(snapshot);
         },
@@ -1869,7 +1866,7 @@ fn write_attempt_is_not_replayed_after_a_provider_failure_and_host_restart() {
     for mode in ["disconnect", "denyEffect", "success"] {
         let (home, extensions) = fixture_with_script(
             json!({"instance":"shared"}),
-            include_str!("../../conformance/fixtures/write-operations.mjs"),
+            include_str!("../../tests/fixtures/write-operations.mjs"),
         );
         let tools = run(&extensions);
         let get = |tools: &[Entry], name: &str| {
@@ -2162,7 +2159,7 @@ fn shared_channels_keep_tool_grants_and_write_receipts_separate_across_restart()
     use crate::domain::{Dispatch, OperationAttempt};
     let (home, ext) = fixture_with_script(
         json!({"instance":"shared"}),
-        include_str!("../../conformance/fixtures/write-operations.mjs"),
+        include_str!("../../tests/fixtures/write-operations.mjs"),
     );
     consumer(&home.0, "paired");
     let file = home.0.join("plugins/paired/plugin.json");

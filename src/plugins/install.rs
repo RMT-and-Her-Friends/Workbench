@@ -1,7 +1,6 @@
 //! Local and verified online packages. Registry serializes these operations with catalog changes.
 //! Inspection never writes files or starts a service. The caller verifies the
 //! signature over the exact ZIP bytes before passing signed=true.
-use std::sync::LazyLock;
 mod archive;
 mod cleanup;
 pub(super) mod data;
@@ -294,8 +293,6 @@ pub(crate) fn install_from(
     )
 }
 
-// The original 0.9.2 builds recorded seeded UI packages as local ZIPs.
-// Migrate only exact shipped trees, never arbitrary same-name installations.
 fn default_copy(target: &Target, name: &str) -> Result<bool, String> {
     let Some(r) = target.area.receipt(name)? else {
         return Ok(false);
@@ -307,45 +304,7 @@ fn default_copy(target: &Target, name: &str) -> Result<bool, String> {
     {
         return Ok(false);
     }
-    Ok(r.source == "default" || r.legacy_default())
-}
-
-impl Receipt {
-    fn legacy_default(&self) -> bool {
-        static LEGACY: LazyLock<BTreeMap<String, Vec<String>>> = LazyLock::new(|| {
-            serde_json::from_str(include_str!("../../migrations/default-trees.json"))
-                .expect("default UI digests")
-        });
-        self.source == "local"
-            && self.backup.is_none()
-            && LEGACY
-                .get(&self.name)
-                .is_some_and(|trees| trees.contains(&self.current))
-    }
-
-    // Only an unchanged managed publication can claim pre-namespace keys.
-    // Use the same receipt and tree digest that participate in the stamp.
-    pub(super) fn storage_migration(&self, root: &Path, content: &str) -> Option<Value> {
-        static RULES: LazyLock<BTreeMap<String, BTreeMap<String, Vec<String>>>> =
-            LazyLock::new(|| {
-                serde_json::from_str(include_str!("../../migrations/workspace-storage.json"))
-                    .expect("frozen workspace storage rules")
-            });
-        let fields = RULES.get(&self.name)?;
-        if !self.matches_tree(root, content)
-            || !(matches!(self.source.as_str(), "default" | "optional" | "rollback")
-                || self.legacy_default())
-            || !fields.iter().all(|(kind, keys)| {
-                matches!(kind.as_str(), "keys" | "prefixes")
-                    && keys
-                        .iter()
-                        .all(|key| !key.is_empty() && !key.starts_with("workbench."))
-            })
-        {
-            return None;
-        }
-        Some(json!(fields))
-    }
+    Ok(r.source == "default")
 }
 
 // Build metadata is not a release. An unparseable local version must never
@@ -358,16 +317,6 @@ pub(super) fn newer_default(incoming: &str, installed: &str) -> bool {
         (Ok(new), Ok(old)) => new.cmp_precedence(&old).is_gt(),
         _ => false,
     }
-}
-
-// Old releases stored service choices against the application directory.
-// A disabled service used to have no profile copy. Preserve that choice
-// during migration, but never recreate a service the user removed here.
-pub(super) fn can_migrate_service(home: &Path, bundled: &Path, name: &str) -> Result<bool, String> {
-    let area = Area::new(home, bundled, false)?;
-    Ok(!exists(&area.dir.join(name))?
-        && !exists(&area.state.join(format!("{name}.removed")))?
-        && area.receipt(name)?.is_none())
 }
 
 #[cfg(test)]
@@ -389,8 +338,7 @@ fn publish_zip(
     let signed = source == "optional";
     let name = preview["name"].as_str().unwrap();
     let mut publication = publication;
-    if source == "local" && frontend::Defaults::new(bundled, None).identifies_frontend(name, bytes)
-    {
+    if source == "local" && frontend::Defaults::new(bundled).identifies_frontend(name, bytes) {
         publication.data = Some(&data::Lineage::Distribution);
     }
     let _lock = target.area.lock()?;

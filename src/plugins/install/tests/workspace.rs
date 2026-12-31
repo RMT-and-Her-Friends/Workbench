@@ -132,25 +132,25 @@ fn workspace_transfer_requires_a_disabled_exact_target_and_skips_current_values_
     assert!(got.get("configuration").is_none());
 }
 
-#[test]
-fn importing_a_browser_snapshot_binds_its_exact_contents_and_does_not_revive_a_deleted_draft() {
-    let (f, publisher, _) = setup();
+fn retained(key: &str, value: &str) -> (Fixture, Publisher, Arc<crate::plugins::Publication>) {
+    let (f, publisher, live) = setup();
+    save(&live, "storage", key, json!(value));
     f.toggle(false);
+    f.install(&page("2.0.0", json!(["storage"])), false)
+        .unwrap();
     let disabled = publish(&f, &publisher);
+    (f, publisher, disabled)
+}
+
+#[test]
+fn rechecking_a_transfer_does_not_revive_a_deleted_draft() {
+    let (f, publisher, disabled) = retained("draft", "first");
     let mut request = target(&disabled);
-    request["legacy"] = json!({"storage":[["draft","first"]],"configuration":[],"unreadable":1});
     let preview = disabled
         .workspace("plugins.storage.sources", &request)
         .unwrap();
-    assert_eq!(preview["offers"][0]["unreadable"], 1);
     request["offer"] = preview["offers"][0].clone();
     let original = Transfer::review(&disabled, &request).unwrap();
-    request["legacy"]["storage"][0][1] = json!("swapped");
-    assert!(
-        Transfer::review(&disabled, &request)
-            .and_then(|p| p.apply(&disabled))
-            .is_err()
-    );
     let result = original.apply(&disabled).unwrap();
     f.toggle(true);
     let live = publish(&f, &publisher);
@@ -169,7 +169,6 @@ fn importing_a_browser_snapshot_binds_its_exact_contents_and_does_not_revive_a_d
             .unwrap(),
         result
     );
-    request["legacy"]["storage"][0][1] = json!("first");
     assert_eq!(
         again
             .workspace("plugins.storage.sources", &request)
@@ -187,11 +186,8 @@ fn importing_a_browser_snapshot_binds_its_exact_contents_and_does_not_revive_a_d
 #[test]
 fn a_cleared_workspace_cannot_replay_an_earlier_transfer_or_its_receipt() {
     use crate::plugins::erasure::Erasure;
-    let (f, publisher, _) = setup();
-    f.toggle(false);
-    let c = publish(&f, &publisher);
+    let (_f, _publisher, c) = retained("draft", "old note");
     let mut request = target(&c);
-    request["legacy"] = json!({"storage":[["draft","old note"]],"configuration":[],"unreadable":0});
     let offers = c
         .storage_request("plugins.storage.sources", &request)
         .unwrap();
@@ -246,11 +242,8 @@ fn damaged_and_future_records_are_never_treated_as_empty() {
 
 #[test]
 fn transfer_cannot_overwrite_an_edit_made_after_preview_or_reuse_a_stale_catalog() {
-    let (f, publisher, _) = setup();
-    f.toggle(false);
-    let before = publish(&f, &publisher);
+    let (f, publisher, before) = retained("key", "history");
     let mut request = target(&before);
-    request["legacy"] = json!({"storage":[["key","history"]],"configuration":[],"unreadable":0});
     let offers = before
         .workspace("plugins.storage.sources", &request)
         .unwrap();

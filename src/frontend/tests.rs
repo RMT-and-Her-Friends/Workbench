@@ -91,7 +91,7 @@ fn only_staged_default_zip_is_repairable_offline_and_checks_every_asset() {
             ("index.html".into(), b"<script type=module src='./main.js'></script>".to_vec()),
             ("main.js".into(), b"export const ok=true".to_vec()),
         ]));
-        assert!(verify_default(&candidate).is_err());
+        assert!(release::pinned(&candidate).is_err());
         assert!(preview(&State::default(), &candidate, Err("missing key")).is_err());
         return;
     }
@@ -114,7 +114,7 @@ fn only_staged_default_zip_is_repairable_offline_and_checks_every_asset() {
         })
         .collect();
     let bytes = archive(&files);
-    verify_default(&bytes).unwrap();
+    release::pinned(&bytes).unwrap();
     let no_key = Err("missing key");
     let (_, info) = preview(&State::default(), &bytes, no_key).unwrap();
     assert_eq!(info["version"], DEFAULT_VERSION);
@@ -131,7 +131,7 @@ fn only_staged_default_zip_is_repairable_offline_and_checks_every_asset() {
     assert_eq!(status(&f.home)["pending"], false);
     files.get_mut("views/window.js").unwrap().push(b' ');
     let altered = archive(&files);
-    assert!(verify_default(&altered).is_err());
+    assert!(release::pinned(&altered).is_err());
     assert!(install_with(&f.home, &altered, &info, no_key).is_err());
     assert_eq!(load_with(&f.home, false, no_key).status()["builtin"], false);
 }

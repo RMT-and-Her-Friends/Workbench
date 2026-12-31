@@ -41,13 +41,6 @@ fn propose(
         .and_then(|m| m.get("runtimeService"));
     let mut enable = match (&target.plugin, settings.get(name)) {
         (None, None) => true,
-        (None, Some(setting))
-            if service.is_some()
-                && (setting == "off" || hash(setting))
-                && can_migrate_service(home, bundled, name)? =>
-        {
-            setting != "off"
-        }
         (Some(p), Some(setting))
             if p.managed_preference(setting)
                 && newer_default(version, &p.version)
@@ -318,11 +311,7 @@ impl Batch {
                 execution::individual(&plugin.stamp)
             };
             let actual = settings.get(name);
-            // A previous installer could persist a plain digest and then
-            // stop before publishing the batch marker. The verified receipt
-            // above allows us to downgrade only that digest to pending.
-            let legacy = entry.enable && actual == Some(&plugin.stamp);
-            if actual != entry.previous.as_ref() && actual != Some(&next) && !legacy {
+            if actual != entry.previous.as_ref() && actual != Some(&next) {
                 return Err(CHANGED.into());
             }
             settings.insert(name.clone(), next);

@@ -1,4 +1,5 @@
-"""Install, repair and uninstall in a private directory with disposable shortcuts."""
+"""在独立目录验证安装、修复与卸载，快捷方式只写入临时目录。"""
+import hashlib
 import json
 from pathlib import Path
 import runpy
@@ -41,7 +42,8 @@ with tempfile.TemporaryDirectory(dir=root/"target", prefix="installer-smoke-") a
         version = json.loads(z.read("rmt-version.json"))["version"]
         old = test / "Desktop" / f"RMT-Workbench-{version}-local-x64.data/macros/library.json"
         old.parent.mkdir(parents=True)
-        old.write_bytes(b'{"version":1,"items":[]}')
+        portable = b'{"version":1,"items":[]}'
+        old.write_bytes(portable)
         (test/"Start").mkdir()
         assert run(exe, "/S") == 0
         if registry() is None:
@@ -55,25 +57,34 @@ with tempfile.TemporaryDirectory(dir=root/"target", prefix="installer-smoke-") a
         for name in z.namelist():
             assert (app/name).read_bytes() == z.read(name), name
         print("PASS", len(z.namelist()), "files")
-    links = [test / place / "若梦兔 AI 工作台.lnk" for place in ("Desktop", "Start")]
+    links = [test / place / "若梦兔工作台.lnk" for place in ("Desktop", "Start")]
     assert all(p.is_file() for p in links)
-    library = profile/"macros/library.json"
-    assert library.read_bytes()==old.read_bytes()
-    library.write_bytes(b'{"version":1,"items":[]}\n')
+    assert old.read_bytes() == portable
+    assert not (profile / "macros/library.json").exists()
+    # 安装器不打开服务数据。用发行版宏服务的真实归属路径检查修复和卸载。
+    name = "rmt-macro-service"
+    owner = hashlib.sha256(json.dumps(["plugin-data/v1", name, ["release", ""], ""],
+                                      separators=(",", ":")).encode()).hexdigest()
+    library = profile / "plugin-data" / f"v1-{name}" / owner / "service/data/macros/library.json"
+    library.parent.mkdir(parents=True)
+    saved = b'{"version":1,"items":[]}\n'
+    library.write_bytes(saved)
     private = app/"user-file.txt"
     private.write_text("keep")
     with (profile/"session.lock").open("wb") as lock:
         assert run(exe, "/S") != 0
-    plugin = app/"plugins/rmt-input/bin/rmt-input.exe"
+    plugin = app / "plugins/rmt-input/bin/rmt-input.exe"
     original = plugin.read_bytes()
     plugin.write_bytes(b"repair")
     assert run(exe, "/S") == 0
     assert plugin.read_bytes() == original
-    assert library.read_bytes().endswith(b"\n")
+    assert library.read_bytes() == saved
     print("PASS session lock, reinstall, data preservation")
     assert run(app/"Uninstall.exe", "/S", "_?="+str(app)) == 0
     assert registry() is None
     assert all(not p.exists() for p in links)
-    assert library.read_bytes().endswith(b"\n") and private.read_text()=="keep"
+    assert library.read_bytes() == saved and private.read_text()=="keep"
+    assert old.read_bytes() == portable
+    assert not (profile / "macros/library.json").exists()
     assert not plugin.exists() and not (app/"rmt-workbench.exe").exists()
     print("PASS uninstall, shortcuts, unrelated file and profile kept")

@@ -530,6 +530,30 @@ impl Manager {
         }
     }
 
+    fn dispatch_triggers<T>(
+        &mut self,
+        registry: &Arc<Registry>,
+        startup_revision: Option<&str>,
+        emit: impl Fn(&str, Value) -> T,
+    ) {
+        // 调度器先登记本轮票据，再按发出顺序启动。未接管调度时仍由调用方消费票据。
+        let mut due = Vec::new();
+        let route = |name: &str, data: Value| {
+            if name == "macro.trigger" && self.native.is_some() {
+                due.push(data);
+            } else {
+                emit(name, data);
+            }
+        };
+        match startup_revision {
+            Some(revision) => self.triggers.ready(revision, &self.runs, route),
+            None => self.triggers.tick(registry, &self.runs, route),
+        }
+        for event in due {
+            self.automatic(registry, event);
+        }
+    }
+
     fn automatic(&mut self, registry: &Arc<Registry>, mut event: Value) {
         let Some(native) = self.native.clone() else {
             return;
@@ -619,17 +643,7 @@ impl Manager {
             if self.triggers.release_cancelled() {
                 emit("macro.triggers", self.triggers.status());
             }
-            let mut due = Vec::new();
-            self.triggers.tick(registry, &self.runs, |name, data| {
-                if name == "macro.trigger" && self.native.is_some() {
-                    due.push(data);
-                } else {
-                    emit(name, data);
-                }
-            });
-            for event in due {
-                self.automatic(registry, event);
-            }
+            self.dispatch_triggers(registry, None, &emit);
             self.reap(&emit);
             match request {
                 Ok(raw) => return Some(raw),
@@ -806,17 +820,7 @@ impl Manager {
                 }
                 if ready {
                     let revision = params["revision"].as_str().ok_or(CONFLICT)?;
-                    let mut due = Vec::new();
-                    self.triggers.ready(revision, &self.runs, |name, data| {
-                        if name == "macro.trigger" && self.native.is_some() {
-                            due.push(data);
-                        } else {
-                            emit(name, data);
-                        }
-                    });
-                    for event in due {
-                        self.automatic(registry, event);
-                    }
+                    self.dispatch_triggers(registry, Some(revision), emit.as_ref());
                     if self.native.is_some() {
                         return Ok(json!({"hostTriggers":true}));
                     }

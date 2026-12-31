@@ -188,10 +188,6 @@ pub(crate) fn status(home: &Path) -> Value {
         })
 }
 
-pub(crate) fn verify_default(bytes: &[u8]) -> Result<(), String> {
-    release::pinned(bytes).map(|_| ())
-}
-
 fn default_workbench() -> Option<Package> {
     if DEFAULT_NAME.is_empty() {
         return None;
@@ -213,12 +209,8 @@ pub(crate) struct Frontend {
 impl Frontend {
     // Exercise the exact fallback shell from the incoming distribution
     // before changing any pending independently installed shell selection.
-    pub(crate) fn trial(embedded: Option<&[u8]>) -> Result<Self, String> {
-        let default = if let Some(bytes) = embedded {
-            release::pinned(bytes)?
-        } else {
-            default_workbench().ok_or("试运行缺少已校验的默认工作台。")?
-        };
+    pub(crate) fn trial() -> Result<Self, String> {
+        let default = default_workbench().ok_or("试运行缺少已校验的默认工作台。")?;
         Ok(Self {
             default: Some(default),
             package: None,

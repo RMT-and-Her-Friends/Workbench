@@ -605,7 +605,7 @@ pub fn plan(req: &Request, contract: &Value) -> Option<Plan> {
 // normal host never reads decisions from stdin. Pass out the review text,
 // never the raw request, and accept just one matching serial per decision.
 #[cfg(all(windows, debug_assertions, feature = "architecture-e2e"))]
-#[path = "../conformance/architecture_review.rs"]
+#[path = "../tests/helpers/architecture_review.rs"]
 mod fixture;
 
 pub struct Pending {

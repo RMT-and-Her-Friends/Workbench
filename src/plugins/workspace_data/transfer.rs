@@ -3,7 +3,6 @@
 //! agree when the single writer commits. The receipt lives in that commit.
 use super::*;
 
-const BROWSER: &str = "browser";
 const DISABLED: &str = "请先停用目标工作区，再查看可迁入的资料。";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -11,18 +10,18 @@ const DISABLED: &str = "请先停用目标工作区，再查看可迁入的资�
 struct Offer {
     source: String,
     fingerprint: String,
-    writer: Option<String>,
+    writer: String,
     destination: String,
     storage: usize,
     configuration: usize,
-    unreadable: usize,
     operation: String,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Receipt {
-    pub(super) browser: bool,
+    // 保留已落盘回执的序列化形式，避免改变现有草稿的 entryScope。
+    browser: bool,
     operation: String,
     storage: usize,
     configuration: usize,
@@ -33,21 +32,12 @@ impl Receipt {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Legacy {
-    storage: Vec<(String, Value)>,
-    configuration: Vec<(String, Value)>,
-    unreadable: usize,
-}
-
 struct Source {
     id: String,
-    writer: Option<String>,
+    writer: String,
     revision: String,
     storage: Entries,
     configuration: Entries,
-    unreadable: usize,
 }
 
 fn target<'a>(catalog: &'a Publication, params: &Value) -> Result<&'a Plugin, String> {
@@ -78,35 +68,11 @@ impl Source {
         };
         Ok(Some(Self {
             id: id.into(),
-            writer: Some(doc.stamp),
+            writer: doc.stamp,
             revision,
             storage: doc.storage,
             configuration: doc.configuration,
-            unreadable: 0,
         }))
-    }
-    fn browser(raw: &Value) -> Result<Self, String> {
-        let legacy: Legacy = serde_json::from_value(raw.clone()).map_err(|_| INVALID)?;
-        let bytes = serde_json::to_vec(&legacy).map_err(|_| INVALID)?;
-        if bytes.len() > LIMIT {
-            return Err(TOO_LARGE.into());
-        }
-        let entries = |pairs: Vec<(String, Value)>| {
-            let len = pairs.len();
-            let map: Entries = pairs.into_iter().collect();
-            if map.len() != len {
-                return Err(INVALID.to_owned());
-            }
-            Ok(map)
-        };
-        Ok(Self {
-            id: BROWSER.into(),
-            writer: None,
-            revision: package_digest(&bytes),
-            storage: entries(legacy.storage)?,
-            configuration: entries(legacy.configuration)?,
-            unreadable: legacy.unreadable,
-        })
     }
     fn prepare(&mut self, p: &Plugin, dest: &Store) -> Option<Offer> {
         let access = KINDS.map(|kind| p.storage_permission(kind));
@@ -138,7 +104,6 @@ impl Source {
             destination: dest.revision.clone(),
             storage: self.storage.len(),
             configuration: self.configuration.len(),
-            unreadable: self.unreadable,
             operation,
         })
     }
@@ -150,14 +115,6 @@ pub(super) fn inspect(
     params: &Value,
 ) -> Result<Value, String> {
     let p = target(catalog, params)?;
-    if method == "plugins.storage.history" {
-        let permissions: Vec<_> = KINDS
-            .into_iter()
-            .filter(|kind| p.storage_permission(kind))
-            .collect();
-        let rules = p.frontend.as_ref().and_then(|m| m.get("storageMigration"));
-        return Ok(json!({"permissions":permissions,"rules":rules}));
-    }
     let dest = Store::open(p)?;
     if method == "plugins.storage.receipt" {
         let id = params["operation"]
@@ -186,13 +143,7 @@ pub(super) fn inspect(
         }
     }
     offers.sort_by(|a, b| a.source.cmp(&b.source));
-    let mut unreadable = 0;
-    if let Some(raw) = params.get("legacy") {
-        let mut browser = Source::browser(raw)?;
-        unreadable = browser.unreadable;
-        offers.extend(browser.prepare(p, &dest));
-    }
-    Ok(json!({"offers":offers,"unavailable":unavailable,"unreadable":unreadable}))
+    Ok(json!({"offers":offers,"unavailable":unavailable}))
 }
 
 #[derive(Debug)]
@@ -200,7 +151,6 @@ pub(crate) struct Transfer {
     name: String,
     stamp: String,
     offer: Offer,
-    legacy: Option<Value>,
 }
 
 impl Transfer {
@@ -215,35 +165,24 @@ impl Transfer {
             || (o.storage == 0 && o.configuration == 0)
             || (o.storage > 0 && !p.storage_permission("storage"))
             || (o.configuration > 0 && !p.storage_permission("configuration"))
-            || !match &o.writer {
-                Some(w) => {
-                    hash(w) && hash(&o.source) && o.source != p.source_id() && o.unreadable == 0
-                }
-                None => o.source == BROWSER && params["legacy"].is_object(),
-            }
+            || !hash(&o.writer)
+            || !hash(&o.source)
+            || o.source == p.source_id()
         {
             return Err(INVALID.into());
         }
         Ok(Box::new(Self {
             name: p.name.clone(),
             stamp: p.stamp.clone(),
-            legacy: (o.source == BROWSER).then(|| params["legacy"].clone()),
             offer: o,
         }))
     }
 
     pub(crate) fn text(&self) -> String {
         let o = &self.offer;
-        let origin = match &o.writer {
-            Some(w) => format!(
-                "其他安装的留存资料\n存储编号　{}\n原写入方指纹　{w}",
-                o.source
-            ),
-            None => "早期浏览器资料，无法核实原写入方".to_string(),
-        };
         format!(
-            "允许将留存资料复制给此插件？\n目标插件　{}\n目标内容指纹　{}\n来源　{origin}\n资料指纹　{}\n\n工作区存储 {} 项，配置 {} 项，跳过不可读记录 {} 项。\n\n可能包含未发送的草稿和个人设置。仅补充缺少的项目，原件保留。下次启用后目标插件能读取这些内容。不会一并授予执行权限。",
-            self.name, self.stamp, o.fingerprint, o.storage, o.configuration, o.unreadable
+            "允许将留存资料复制给此插件？\n目标插件　{}\n目标内容指纹　{}\n来源　其他安装的留存资料\n存储编号　{}\n原写入方指纹　{}\n资料指纹　{}\n\n工作区存储 {} 项，配置 {} 项。\n\n可能包含未发送的草稿和个人设置。仅补充缺少的项目，原件保留。下次启用后目标插件能读取这些内容。不会一并授予执行权限。",
+            self.name, self.stamp, o.source, o.writer, o.fingerprint, o.storage, o.configuration
         )
     }
 
@@ -257,18 +196,14 @@ impl Transfer {
         if dest.revision != offer.destination {
             return Err(CHANGED.into());
         }
-        let mut source = if let Some(raw) = &self.legacy {
-            Source::browser(raw)?
-        } else {
-            Source::previous(p, &offer.source)?.ok_or(CHANGED)?
-        };
+        let mut source = Source::previous(p, &offer.source)?.ok_or(CHANGED)?;
         if source.prepare(p, &dest).as_ref() != Some(offer) {
             return Err(CHANGED.into());
         }
         dest.document.storage.extend(source.storage);
         dest.document.configuration.extend(source.configuration);
         let receipt = Receipt {
-            browser: offer.source == BROWSER,
+            browser: false,
             operation: offer.operation.clone(),
             storage: offer.storage,
             configuration: offer.configuration,

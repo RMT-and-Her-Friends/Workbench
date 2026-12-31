@@ -4,9 +4,9 @@ import {execFileSync} from 'node:child_process'
 import {mkdirSync,readFileSync,readdirSync,unlinkSync,writeFileSync} from 'node:fs'
 import path from 'node:path'
 import {checkRelease} from './check-release-versions.mjs'
-import {uiModules,workspaceAssets} from './workspace-assets.mjs'
+import {uiModules,workspaceAssets} from './build/workspace-assets.mjs'
 import {parseArgs} from 'node:util'
-import {distributionVariant,validateVariants,targetName,upgradeRange} from './release-variants.mjs'
+import {distributionVariant,validateVariants,targetName,upgradeRange} from './release/release-variants.mjs'
 
 const {values:o}=parseArgs({options:{
   input:{type:'string',multiple:true},variants:{type:'boolean'},out:{type:'string'},key:{type:'string'},test:{type:'boolean'},
@@ -68,35 +68,33 @@ function verifyFrontend(name,zip,hostZip){
   }
 }
 
-// Edit only a new copy. Keep entry timestamps stable so both channels can
-// reference the same immutable archive. Do not extract a release into a tree.
-function rewrite(source,dest,entry,doc,remove=''){
+// 仅 --test --ui 需要模拟独立升级，始终改写测试插件副本。
+function testFrontend(source,dest,doc){
   write(dest,readFileSync(source))
   execFileSync('pwsh.exe',['-NoProfile','-NonInteractive','-Command',`
     $ErrorActionPreference = 'Stop'
     $p = [Console]::In.ReadToEnd() | ConvertFrom-Json
     $zip = [IO.Compression.ZipFile]::Open($p.file, [IO.Compression.ZipArchiveMode]::Update)
     try {
-      if ($p.remove) { $zip.GetEntry($p.remove).Delete() }
-      $stream = $zip.GetEntry($p.entry).Open()
+      $stream = $zip.GetEntry('plugin.json').Open()
       try {
         $stream.SetLength(0)
         $stream.Write([Convert]::FromBase64String($p.content))
       } finally { $stream.Dispose() }
     } finally { $zip.Dispose() }
-  `],{windowsHide:true,input:JSON.stringify({file:path.resolve(dest),entry,remove,
+  `],{windowsHide:true,input:JSON.stringify({file:path.resolve(dest),
     content:Buffer.from(JSON.stringify(doc)).toString('base64')})})
 }
 mkdirSync(out)
 const scopes={}
-function add(target,kind,doc,origin,requires,ext,build,suffix=''){
+function add(target,kind,doc,origin,requires,ext,build){
   const {name,version,displayName=name}=doc
   if(!/^[a-zA-Z0-9_-]+$/.test(name)||!/^\d+\.\d+\.\d+([-+][0-9a-zA-Z.-]+)?$/.test(version)||
     (channel==='stable'&&version.includes('-')))throw Error('Invalid name/version for '+channel)
   const scope=kind==='plugin'?'plugins':kind
   const list=scopes[scope]??=[]
   const variant=distributionVariant(requires,target,variants)
-  const file=name+'-'+version+'-'+variant.suffix+suffix+'.'+ext
+  const file=name+'-'+version+'-'+variant.suffix+'.'+ext
   const dir=github?'pkg-'+name+'-'+version:kind==='plugin'?'plugins/'+name+'/'+version:scope+'/releases/'+version
   const relative=dir+'/'+file
   if(list.some(item=>item.path===relative))throw Error('Duplicate package variant '+relative)
@@ -114,35 +112,33 @@ function stage(input){
     const meta=read(path.join(input,'rmt-version.json'))
     if(meta.local||meta.test!==test||!['x64','x86','arm64'].includes(meta.arch)||meta.draft!==draft||'workbenchZip' in meta)
       throw Error('Expected a standard build with matching mode and architecture')
-    if(meta.distribution&&meta.distribution.shell!==shell&&!(only==='workbench'&&meta.distribution.shell===null))
+    const {distribution}=meta
+    if(distribution?.schema!==1||!Array.isArray(distribution.files)||!distribution.files.length)
+      throw Error('缺少有效的目标发行清单')
+    if(distribution.shell!==shell&&!(only==='workbench'&&distribution.shell===null))
       throw Error('发行标记与选定的外壳不一致')
+    const host=upgradeRange(meta.version,o.range)
     bundleTarget={os:'windows',arch:meta.arch}
     const zip=path.join(input,'rmt-workbench-'+meta.version+'-'+targetName(bundleTarget)+'.zip')
     hostZip=zip
     if(JSON.stringify(JSON.parse(extract(zip,'rmt-version.json')))!==JSON.stringify(meta))throw Error('Incorrect build marker')
-    for(const file of ['rmt-workbench.exe','rmt-updater.exe']){
+    function checked(file,owner){
       const bytes=extract(zip,file)
+      const declared=distribution.files.find(entry=>entry.path===file)
+      if(declared?.owner!==owner||declared.sha256!==createHash('sha256').update(bytes).digest('hex'))
+        throw Error('文件与发行清单不一致 '+file)
+      return bytes
+    }
+    for(const file of ['rmt-workbench.exe','rmt-updater.exe']){
+      const bytes=checked(file,'host')
       if(!bytes.includes('RMT-DISTRIBUTION-'+(test?'TEST':'RELEASE')+'-V1')||(!test&&!bytes.includes(pub)))throw Error('Unexpected build or missing public key pin in '+file)
     }
-    // 0.9.5 and 0.9.6 updaters reject new top-level plugin paths. Only the
-    // transition OTA carries the unmodified ZIP in the signed version marker.
-    // The manually installed archive always uses the regular plugin layout.
-    const bridge=meta.version==='0.9.7'
-    // The historical private 0.9.2 rehearsal had its own 0.9.1 bootstrap.
-    const bootstrap=draft&&only==='all'&&meta.version==='0.9.2'?'0.9.1':undefined
-    const host=o.range??upgradeRange(meta.version,bootstrap)
-    if(bridge||only==='all'){
-      bundledShell=extract(zip,shellPath)
+    if(distribution.shell!==null){
+      bundledShell=checked(shellPath,'plugin/'+shell)
       if(!bundledShell.length||bundledShell.length>16*1024*1024)throw Error('Invalid bundled workbench plugin')
     }
-    add(bundleTarget,'workbench',{...meta,name:'rmt-workbench',displayName:'若梦兔 AI 工作台'},'official',{host},'zip',target=>{
-      if(!bridge)return write(target,readFileSync(zip))
-      rewrite(zip,target,'rmt-version.json',{...meta,workbenchZip:bundledShell.toString('base64')},shellPath)
-      const manual=target.replace(/-update\.zip$/,'.zip')
-      const bytes=readFileSync(zip)
-      write(manual,bytes)
-      write(manual+'.sig',sign(null,bytes,key))
-    },bridge?'-update':'')
+    add(bundleTarget,'workbench',{...meta,name:'rmt-workbench',displayName:'若梦兔工作台'},'official',{host},'zip',
+      target=>write(target,readFileSync(zip)))
   }
   if(only!=='workbench'){
     for(const file of readdirSync(path.join(input,'plugins')).filter(name=>name.endsWith('.zip')).sort()){
@@ -168,7 +164,7 @@ function stage(input){
           if(version===doc.version)return run('plugin',zip,o.key,target)
           // Fixture only: simulate an independently updated workbench plugin.
           const fixture=target+'.zip'
-          rewrite(zip,fixture,'plugin.json',{...doc,version})
+          testFrontend(zip,fixture,{...doc,version})
           try{run('plugin',fixture,o.key,target)}finally{unlinkSync(fixture)}
         })
         continue

@@ -48,7 +48,6 @@ if __name__ == "__main__":
         normalize(env, mode)
     except Exception:
         sys.exit("Unsupported OpenSSH key format")
-    verify = mode == "verify"
-    script = Path(__file__).with_name("release-keys.mjs" if verify else "actions-sign.mjs")
-    args = [] if verify else sys.argv[1:]
+    script = Path(__file__).resolve().parent / "ci" / "actions-sign.mjs"
+    args = sys.argv[1:] or ["verify"]
     sys.exit(subprocess.run(["node", str(script), *args], env=env).returncode)

@@ -1,6 +1,6 @@
 import {isolate} from './isolated.js'
 import {canSubscribe,updateServiceContracts} from './service-contracts.js'
-import {legacyWorkspaceValues,workspaceStores,catalogOrder,toolCatalog,executionChoices,privateDataManagement} from './workbench-state.js'
+import {retainedWorkspaceData,workspaceStores,catalogOrder,toolCatalog,executionChoices,privateDataManagement} from './workbench-state.js'
 import {setUIContributions} from './contributions.js'
 import {createWorkbench} from './workbench-sdk.js'
 import {createLifecycle} from './lifecycle.js'
@@ -48,37 +48,11 @@ export function publishCatalog(detail){
 }
 runtimeEvents.addEventListener('tools.changed',({detail})=>publishCatalog(detail))
 
-// Only the platform sees the browser snapshot. The shell receives counts and
-// identifiers, and must ask the native host to approve one exact transfer.
-async function retained({name,stamp}){
-  const target={name,stamp}
-  const {permissions,rules}=await request('plugins.storage.history',target)
-  const snapshot=()=>legacyWorkspaceValues(localStorage,name,permissions,rules??{})
-  let legacy,browserUnavailable=false
-  try{legacy=snapshot()}catch{browserUnavailable=true}
-  const {offers,unavailable,unreadable}=await request('plugins.storage.sources',{...target,legacy})
-  return {unavailable,unreadable,browserUnavailable,offers:offers.map(offer=>({
-    ...offer,
-    async apply(){
-      const params={...target,offer}
-      if(offer.source==='browser')params.legacy=snapshot()
-      try{return await request('plugins.storage.transfer',params)}
-      catch(error){
-        if(error.code!=='writeUnknown')throw error
-        const receipt=await request('plugins.storage.receipt',{...target,operation:offer.operation})
-        if(!receipt)throw error
-        return receipt
-      }
-    }
-  }))}
-}
-
 export function initPlugins(tasks,notify,uuid,shell){
   const workspaces=shell.workspaces
   const mounted=new Map()
   const lifecycle=createLifecycle(workspaces,{notify})
   const surfaces=new Map(),commandListeners=new Set()
-  const warned=new Set()
 
   const send=message=>window.rmtPost('surface:'+JSON.stringify(message))
   window.rmtSurfaceMessage=(key,data)=>surfaces.get(key)?.(data)
@@ -238,14 +212,6 @@ export function initPlugins(tasks,notify,uuid,shell){
       signal.throwIfAborted()
       if(mod.manifest.permissions?.some(kind=>kind==='storage'||kind==='configuration')){
         mod.stores=await request('plugins.storage',{caller:name,stamp,callerActivation:activationId},signal)
-        if(!mod.stores.browserImported&&!warned.has(stamp)){
-          warned.add(stamp)
-          try{
-            const old=legacyWorkspaceValues(localStorage,name,mod.manifest.permissions,mod.storageMigration)
-            if(old.storage.length||old.configuration.length||old.unreadable)
-              notify(name+' 有旧版资料。请在插件管理中停用该插件，打开“留存资料”核对后迁入。')
-          }catch{notify('暂时无法检查旧版浏览器资料。')}
-        }
       }
       return mod
     }})
@@ -257,7 +223,7 @@ export function initPlugins(tasks,notify,uuid,shell){
   }
   window.rmtShowTasks=id=>sdk.has('tasks.open')?sdk.execute('tasks.open',id):notify('请先启用提供任务详情的插件。')
   runtime=sdk
-  return {...sdk,lifecycle,retained,privateData:privateDataManagement(request),
+  return {...sdk,lifecycle,retained:plugin=>retainedWorkspaceData(request,plugin),privateData:privateDataManagement(request),
     listCommands:()=>[...(shell.commands.listCommands?.()??[]),...sdk.listCommands()],
     invokeCommand:(target,...args)=>target?.scope==='document'
       ?shell.commands.invokeCommand(target,...args):sdk.invokeCommand(target,...args),

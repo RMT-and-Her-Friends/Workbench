@@ -50,7 +50,7 @@ async function stage(action){
   const home=path.join(output,'acceptance')
   process.env.RMT_TEST_DISTRIBUTION="1"
   process.env.RMT_WORKBENCH_EXE=path.join(dir,"rmt-workbench.exe")
-  const {launch}=await import('../conformance/windows.mjs')
+  const {launch}=await import('../tests/helpers/windows.mjs')
   const executable=path.join(dir,'rmt-workbench.exe')
   const app=await launch({home,executable,port})
   try{

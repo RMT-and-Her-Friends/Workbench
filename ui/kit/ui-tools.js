@@ -10,7 +10,6 @@ let actions = [],discovering=false
 export const pluginsByName = new Map()
 const refresh = role('tool-refresh'), serversView = role('tool-servers')
 const pluginsView = role('plugins'), pluginList = find('.plugin-list')
-const toolList = find('.tool-list')
 const sourcePicker = role('policy-source')
 const sideRefresh = role('side-refresh')
 export let servers=[],pendingPolicies=[]
@@ -233,8 +232,7 @@ function reloadTools(method='plugins.refresh',params={}) {
 }
 async function applyReload(method,params) {
   refresh.disabled = sideRefresh.disabled = true
-  const controls=[pluginList,toolList,...document.querySelectorAll('[data-tool-controls]')]
-  for(const el of controls)el.inert=true
+  pluginList.inert = true
   refresh.querySelector('span').textContent = method === 'tools.policy' ? '正在保存…' : '正在刷新…'
   try {
     publishCatalog(await (method==='plugins.setEnabled'?changePlugin(params):request(method,params)))
@@ -244,7 +242,7 @@ async function applyReload(method,params) {
     return detail(error)
   } finally {
     refresh.disabled = sideRefresh.disabled = false
-    for(const el of controls)el.inert=false
+    pluginList.inert = false
     serverList()
   }
 }

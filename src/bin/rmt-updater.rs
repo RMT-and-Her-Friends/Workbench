@@ -38,47 +38,8 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-// 仅供既有中断作业核对归档。冻结旧格式，不能随当前发行组合增删路径。
-fn legacy_paths() -> (BTreeSet<String>, BTreeSet<String>) {
-    #[derive(serde::Deserialize)]
-    struct Legacy {
-        tools: Vec<String>,
-        views: Vec<String>,
-        services: Vec<String>,
-    }
-    let legacy: Legacy =
-        serde_json::from_str(include_str!("../../migrations/legacy-windows-bundle.json")).unwrap();
-    let mut required = BTreeSet::from(CORE.map(String::from));
-    for name in legacy.tools {
-        required.insert(format!("plugins/{name}/mcp.json"));
-        required.insert(format!("plugins/{name}/plugin.json"));
-        required.insert(format!("plugins/{name}/bin/{name}.exe"));
-    }
-    let mut optional = BTreeSet::new();
-    for name in legacy.views {
-        optional.insert(format!("plugins/{name}.zip"));
-    }
-    for name in legacy.services {
-        optional.insert(format!("plugins/{name}/plugin.json"));
-        optional.insert(format!("plugins/{name}/bin/{name}.exe"));
-    }
-    (required, optional)
-}
-
-enum Purpose<'a> {
-    Upgrade(Option<&'a Path>),
-    Recovery,
-}
-
-fn inventory(stage: Option<&Path>, bytes: &[u8], version: Option<&str>) -> Result<Inventory> {
-    inspect(Purpose::Upgrade(stage), bytes, version)
-}
-
-fn inspect(purpose: Purpose<'_>, bytes: &[u8], version: Option<&str>) -> Result<Inventory> {
-    let stage = match purpose {
-        Purpose::Upgrade(path) => path,
-        Purpose::Recovery => None,
-    };
+// 安装、恢复和核对直接来源必须使用同一份已验签的目标清单。
+fn inventory(stage: Option<&Path>, bytes: &[u8], version: &str) -> Result<Inventory> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
     archive.validate_header_consistency()?;
     if archive.len() > 256 {
@@ -92,24 +53,19 @@ fn inspect(purpose: Purpose<'_>, bytes: &[u8], version: Option<&str>) -> Result<
     if raw.len() > 24 * 1024 * 1024 {
         return Err(BAD.into());
     }
-    let meta: serde_json::Value = serde_json::from_slice(&raw)?;
-    let declared = meta
-        .get("distribution")
-        .cloned()
-        .map(target::declared)
-        .transpose()?;
-    let (mut required, mut extensions): (BTreeSet<String>, BTreeSet<String>) = match &declared {
-        Some(files) => (
-            files
-                .keys()
-                .cloned()
-                .chain(["rmt-version.json".into()])
-                .collect(),
-            BTreeSet::new(),
-        ),
-        None if matches!(purpose, Purpose::Recovery) => legacy_paths(),
-        None => return Err(BAD.into()),
-    };
+    let mut meta: serde_json::Value = serde_json::from_slice(&raw)?;
+    if meta["version"] != version
+        || meta["test"] != dist::TEST
+        || meta["arch"] != rmt_workbench::platform::Platform::current().arch
+        || meta.get("workbenchZip").is_some()
+    {
+        return Err(BAD.into());
+    }
+    let mut required = target::declared(meta.get_mut("distribution").ok_or(BAD)?.take())?;
+    required.insert(
+        "rmt-version.json".into(),
+        hex(aws_lc_rs::digest::digest(&SHA256, &raw).as_ref()),
+    );
     let mut outputs = Inventory::new();
 
     let mut budget = 768 * 1024 * 1024u64;
@@ -119,12 +75,7 @@ fn inspect(purpose: Purpose<'_>, bytes: &[u8], version: Option<&str>) -> Result<
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
         let name = entry.name()?.to_string();
-        if !required.remove(&name)
-            && !extensions.remove(&name)
-            && (declared.is_some() || !target::document(&name))
-        {
-            return Err(BAD.into());
-        }
+        let expected = required.remove(&name).ok_or(BAD)?;
         if entry.is_dir()
             || entry.is_symlink()
             || entry.encrypted()
@@ -171,26 +122,13 @@ fn inspect(purpose: Purpose<'_>, bytes: &[u8], version: Option<&str>) -> Result<
             file.sync_all()?;
         }
         let digest = hex(hash.finish().as_ref());
-        if metadata {
-            if digest != hex(aws_lc_rs::digest::digest(&SHA256, &raw).as_ref()) {
-                return Err(BAD.into());
-            }
-        } else if declared
-            .as_ref()
-            .is_some_and(|map| map.get(&name) != Some(&digest))
-        {
+        if digest != expected {
             return Err(BAD.into());
         }
         budget -= size;
-        if outputs.insert(name, digest).is_some() {
-            return Err(BAD.into());
-        }
+        outputs.insert(name, digest);
     }
-    if !required.is_empty()
-        || version.is_some_and(|v| meta["version"] != v)
-        || meta["test"] != dist::TEST
-        || meta["arch"] != rmt_workbench::platform::Platform::current().arch
-    {
+    if !required.is_empty() {
         return Err(BAD.into());
     }
     Ok(outputs)
@@ -233,7 +171,7 @@ fn verified(job: &Job, channel: Option<&str>) -> Result<(dist::Item, Vec<u8>)> {
 fn prepare(job: &Job, channel: &str) -> Result<Moves> {
     let root = &job.root;
     let (spec, bytes) = verified(job, Some(channel))?;
-    let files = inventory(Some(&job.dir.join("stage")), &bytes, Some(&spec.version))?;
+    let files = inventory(Some(&job.dir.join("stage")), &bytes, &spec.version)?;
     // Independently installed bundled plugins own their entire trees and receipts.
     let state = root.join(".rmt-bundled-install");
     if state.join("pending").try_exists()? {
@@ -326,22 +264,10 @@ fn replace(job: &Job, channel: &str) -> Result<String> {
     Ok(job.success(&plan.version))
 }
 
-fn recover(job: &Job, previous: Option<&Path>) -> Result<String> {
+fn recover(job: &Job) -> Result<String> {
     let (spec, bytes) = verified(job, None)?;
-    let signed = inspect(Purpose::Recovery, &bytes, Some(&spec.version))?;
-    let plan = if job.dir.join(PLAN).try_exists()? {
-        Moves::read(job, &spec.version, &signed)?
-    } else {
-        let archive = previous
-            .ok_or("旧版更新器没有文件日志，请在 --recover 后提供升级前同一份整包 ZIP 供核对。")?;
-        let original = storage::read(archive, 256 * 1024 * 1024).map_err(|_| BAD)?;
-        Moves::legacy(
-            job,
-            &spec.version,
-            &signed,
-            &inspect(Purpose::Recovery, &original, None)?,
-        )?
-    };
+    let signed = inventory(None, &bytes, &spec.version)?;
+    let plan = Moves::read(job, &spec.version, &signed)?;
     if job.decision(&plan.version)? == Some(Decision::Commit) {
         plan.installed(job)?;
         return Ok(job.success(&plan.version));
@@ -370,8 +296,11 @@ fn main() -> Result<()> {
         thread::sleep(Duration::from_millis(100));
     }
     if recovery {
-        let previous = args.next();
-        let result = recover(&job, previous.as_deref().map(Path::new));
+        let result = if args.next().is_some() {
+            Err("请在升级作业目录中仅使用 --recover，恢复依据为本次作业的清单和移动日志。".into())
+        } else {
+            recover(&job)
+        };
         let message = match &result {
             Ok(s) => s.clone(),
             Err(e) => format!("恢复未完成。{e}"),
@@ -441,7 +370,7 @@ mod target_tests {
                 rmt_workbench::platform::Platform::current().arch
             )))
             .unwrap();
-            let files = inventory(None, &bytes, Some(dist::HOST)).unwrap();
+            let files = inventory(None, &bytes, dist::HOST).unwrap();
             assert_eq!(
                 files.keys().any(|name| name.starts_with("plugins/")),
                 !minimal
@@ -457,15 +386,11 @@ mod target_tests {
     }
 
     #[test]
-    fn legacy_archive_is_not_a_new_upgrade_target() {
+    fn package_without_distribution_is_rejected_before_staging() {
         let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
         let marker = json!({"version":"2.0.0","arch":rmt_workbench::platform::Platform::current().arch,"test":dist::TEST});
-        for name in legacy_paths()
-            .0
-            .into_iter()
-            .chain(["plugins/rmt-chat.zip".into()])
-        {
-            zip.start_file(&name, zip::write::SimpleFileOptions::default())
+        for name in CORE {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
                 .unwrap();
             if name == "rmt-version.json" {
                 serde_json::to_writer(&mut zip, &marker).unwrap();
@@ -474,17 +399,18 @@ mod target_tests {
             }
         }
         let bytes = zip.finish().unwrap().into_inner();
-        assert!(inventory(None, &bytes, Some("2.0.0")).is_err());
-        let previous = inspect(Purpose::Recovery, &bytes, Some("2.0.0")).unwrap();
-        assert!(previous.contains_key("plugins/rmt-chat.zip"));
+        let stage = std::env::temp_dir().join(format!("rmt-stage-{}", storage::unique()));
+        assert!(inventory(Some(&stage), &bytes, "2.0.0").is_err());
+        assert!(!stage.exists());
+        assert!(inventory(None, &bytes, "2.0.0").is_err());
     }
 
     #[test]
     fn target_selects_its_own_components() {
         for shell in [None, Some("alternative")] {
-            assert!(inventory(None, &package(shell, false), Some("2.0.0")).is_ok());
+            assert!(inventory(None, &package(shell, false), "2.0.0").is_ok());
         }
-        assert!(inventory(None, &package(Some("alternative"), true), None).is_err());
+        assert!(inventory(None, &package(Some("alternative"), true), "2.0.0").is_err());
     }
 }
 

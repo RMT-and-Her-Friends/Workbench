@@ -129,8 +129,7 @@ impl Store {
     }
 
     fn snapshot(&self, p: &Plugin) -> Value {
-        let mut result = json!({"revision":self.revision,
-            "browserImported":self.document.imports.values().any(|receipt|receipt.browser)});
+        let mut result = json!({"revision":self.revision});
         if let Some(scope) = self.entry_scope(p) {
             result["entryScope"] = json!(scope);
         }
@@ -252,7 +251,7 @@ impl Publication {
                 }
                 store.snapshot(p)
             }
-            "plugins.storage.sources" | "plugins.storage.history" | "plugins.storage.receipt" => {
+            "plugins.storage.sources" | "plugins.storage.receipt" => {
                 transfer::inspect(self, method, params)?
             }
             _ => return Err(DENIED.into()),

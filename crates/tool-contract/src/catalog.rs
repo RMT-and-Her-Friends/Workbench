@@ -14,14 +14,27 @@ pub enum Audience {
 }
 
 impl Audience {
-    pub fn permitted(self, spec: &Value) -> bool {
-        let id = match self {
+    /// 工具清单与运行时共用的受众名。声明受众只限制可见范围，不授予调用权。
+    pub const NAMES: [&'static str; 5] = [
+        Self::Interactive.name(),
+        Self::Automation.name(),
+        Self::Recording.name(),
+        Self::Monitor.name(),
+        Self::View.name(),
+    ];
+
+    const fn name(self) -> &'static str {
+        match self {
             Self::Interactive => "interactive",
             Self::Automation => "automation",
             Self::Recording => "recording",
             Self::Monitor => "monitor",
             Self::View => "view",
-        };
+        }
+    }
+
+    pub fn permitted(self, spec: &Value) -> bool {
+        let id = self.name();
         spec.get("audiences").is_none_or(|list| {
             list.as_array()
                 .is_some_and(|items| items.iter().any(|v| v == id))

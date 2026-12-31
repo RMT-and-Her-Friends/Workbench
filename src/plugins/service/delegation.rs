@@ -184,10 +184,7 @@ mod tests {
     use serde_json::json;
 
     fn examples() -> Value {
-        serde_json::from_str(include_str!(
-            "../../../conformance/fixtures/delegation.json"
-        ))
-        .unwrap()
+        serde_json::from_str(include_str!("../../../tests/fixtures/delegation.json")).unwrap()
     }
 
     #[test]

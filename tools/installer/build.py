@@ -110,5 +110,5 @@ if __name__ == "__main__":
     source = args.archive or max((ROOT/"dist/local").glob("*-signed-*/*-local-x64.zip"),
                                  key=lambda p: p.stat().st_mtime_ns, default=None)
     if not source:
-        parser.error("未找到已签名的本地版，请先运行本地打包.cmd。")
+        parser.error("未找到已签名的本地版，请先运行 tools\\本地打包.cmd。")
     build(source, beside_archive=args.beside_archive)

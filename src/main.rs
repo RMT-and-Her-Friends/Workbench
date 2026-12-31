@@ -169,14 +169,14 @@ fn launch(headless: bool) -> Result<(), Box<dyn std::error::Error>> {
         .as_ref()
         .map(|h| h.join(".private-instance"))
         .unwrap_or(account);
-    // Keep the per-user gate shared with older releases and custom data roots.
+    // 自定义资料目录仍与默认目录共用账户实例锁。
     if let Some(owner) = wake::acquire(account.join("instance"), !headless && !minimal_trial)? {
         #[cfg(windows)]
         if !headless && !minimal_trial {
             webview_runtime::discover();
         }
         let root = private
-            .map_or_else(|| data_home::resolve(&account), Ok)
+            .map_or_else(data_home::resolve, Ok)
             .map_err(|e| std::io::Error::new(e.kind(), format!("Resolve data directory ({e})")))?;
         let session = rmt_workbench::session::Session::acquire(root).map_err(|e| {
             std::io::Error::other(format!("Acquire data session ({})", startup_fault(e)))

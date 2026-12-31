@@ -1,6 +1,6 @@
 // The same distribution inventory drives the build, staging and test commands.
 import {execFileSync} from 'node:child_process'
-import {nativeServices} from './release-sources.mjs'
+import {nativeServices} from './release/release-sources.mjs'
 import {fileURLToPath} from 'node:url'
 
 export const servicePackages=nativeServices()

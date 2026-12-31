@@ -3,7 +3,7 @@ import {readFileSync,readdirSync} from 'node:fs'
 import {createHash,createPublicKey,verify} from 'node:crypto'
 import path from 'node:path'
 import assert from 'node:assert/strict'
-import {validateVariants} from './release-variants.mjs'
+import {validateVariants} from './release/release-variants.mjs'
 const [dir,repo='RMT-and-Her-Friends/Workbench']=process.argv.slice(2)
 assert.match(repo,/^[\w.-]+\/[\w.-]+$/)
 const pin=Buffer.from(process.env.RMT_RELEASE_PUBLIC_KEY||'','base64')
@@ -30,16 +30,9 @@ for(const tag of readdirSync(dir).filter(s=>s.startsWith('rmt-'))){
       assert(bytes.subarray(0,11).equals(Buffer.from('RMTPLUGIN1\n')))
       assert(verify(null,bytes.subarray(0,-64),key,bytes.subarray(-64)))
     }
-    let files=item.path
-    if(item.kind==='workbench'&&item.path.endsWith('-update.zip')){
-      const manual=item.path.replace(/-update\.zip$/,'.zip')
-      const file=path.join(dir,manual)
-      assert(verify(null,readFileSync(file),key,readFileSync(file+'.sig')))
-      files+=' '+manual+' '+manual+'.sig'
-    }
     const group=item.path.split('/')[0]
     if(!packages.has(group))packages.set(group,[])
-    packages.get(group).push({files,hash:item.sha256})
+    packages.get(group).push({files:item.path,hash:item.sha256})
   }
   indexes.push({tag,rel})
 }

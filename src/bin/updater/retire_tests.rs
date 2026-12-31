@@ -73,7 +73,7 @@ fn stage(
     .unwrap();
     fs::write(job.dir.join("package.zip"), &bytes).unwrap();
     let (_, verified_bytes) = verified(&job, None).unwrap();
-    let selected = inventory(Some(&job.dir.join("stage")), &verified_bytes, Some(version)).unwrap();
+    let selected = inventory(Some(&job.dir.join("stage")), &verified_bytes, version).unwrap();
     let plan = Moves::prepare(&job, version.into(), selected).unwrap();
     plan.apply(&job).unwrap();
     (job, plan)
@@ -106,6 +106,16 @@ fn upgrade(edit: impl FnOnce(&Job), rollback: bool) -> (Fixture, Job) {
 fn only_a_committed_upgrade_moves_retired_plugins_to_its_backup() {
     for rollback in [true, false] {
         let (_f, job) = upgrade(|_| {}, rollback);
+        // 独立恢复应核对该次已签名的整包和日志，不能反转提交或重新归档。
+        recover(&job).unwrap();
+        assert_eq!(
+            job.decision("2.0.0").unwrap(),
+            Some(if rollback {
+                Decision::Rollback
+            } else {
+                Decision::Commit
+            })
+        );
         for path in PLUGINS {
             assert_eq!(job.root.join(path).exists(), rollback, "{path}");
             if !rollback {
@@ -158,7 +168,7 @@ fn unverifiable_prior_installation_cannot_authorize_moves() {
         "marker",
         "lease",
         "stage",
-        "old_log",
+        "missing_source",
         "empty_state",
         "linked_log",
     ] {
@@ -166,7 +176,7 @@ fn unverifiable_prior_installation_cannot_authorize_moves() {
             |old| match edit {
                 "lease" => fs::remove_file(old.dir.join("lease")).unwrap(),
                 "stage" => fs::write(old.dir.join("stage").join(EXE), "外部副本").unwrap(),
-                "old_log" => {
+                "missing_source" => {
                     let path = old.dir.join(PLAN);
                     let mut value: serde_json::Value =
                         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();

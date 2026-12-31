@@ -228,7 +228,7 @@ mod tests {
             dy: i32,
             drag: bool,
         }
-        let cases = include_str!("../../../../conformance/fixtures/pointer-gestures.json");
+        let cases = include_str!("../../../../tests/fixtures/pointer-gestures.json");
         for Gesture { dx, dy, drag } in serde_json::from_str::<Vec<Gesture>>(cases).unwrap() {
             let selected = Content {
                 click: !drag,

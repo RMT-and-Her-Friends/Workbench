@@ -466,11 +466,6 @@ export async function activate(ctx){
   }
   function hideSearch(){$('searchbox').hidden=true;code.focus()}
   const save=async()=>{await flush();tip('草稿已保存')}
-  function replaceFiles(data,file){
-    resetPreview();$('logs').replaceChildren();tab(false)
-    files={...data};positions.clear();current=''
-    openFile(file);modified();details();diagnose()
-  }
   click('new',newProject);click('manage',manage);click('manual',manual);click('manager',manager)
   click('cancel',close);click('add',addModule);click('remove',removeModule)
   click('save',save);click('export',exportPackage)

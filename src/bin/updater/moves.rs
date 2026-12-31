@@ -25,9 +25,8 @@ type Identity = (u64, u64);
 struct Entry {
     old: Option<String>,
     new: String,
-    // 历史日志没有暂存文件身份，仍可回退，但不能据此转移退出发行的文件。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    source: Option<Identity>,
+    // 暂存时的文件身份用于核对下一次升级的直接安装来源。
+    source: Identity,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -157,10 +156,7 @@ impl Moves {
         directory(&stage)?;
         directory(&backup)?;
         for (name, entry) in &self.files {
-            if entry.source.is_none()
-                || fingerprint(&stage, name)?.is_some()
-                || fingerprint(&backup, name)? != entry.old
-            {
+            if fingerprint(&stage, name)?.is_some() || fingerprint(&backup, name)? != entry.old {
                 return Err(BAD.into());
             }
         }
@@ -170,7 +166,7 @@ impl Moves {
     pub(super) fn check_origin(&self, base: &Path, name: &str) -> Result<()> {
         let entry = self.files.get(name).ok_or(BAD)?;
         let (digest, identity) = inspect_file(base, name)?.ok_or(BAD)?;
-        if entry.source != Some(identity) || entry.new != digest {
+        if entry.source != identity || entry.new != digest {
             return Err("文件内容或安装身份已经变化".into());
         }
         Ok(())
@@ -187,9 +183,7 @@ impl Moves {
         let mut entries = BTreeMap::new();
         for (name, new) in files {
             let old = fingerprint(&job.root, &name)?;
-            let source = Some(rmt_local_path::identity(&fs::File::open(
-                stage.join(&name),
-            )?)?);
+            let source = rmt_local_path::identity(&fs::File::open(stage.join(&name))?)?;
             if entries.insert(name, Entry { old, new, source }).is_some() {
                 return Err(BAD.into());
             }
@@ -252,56 +246,6 @@ impl Moves {
                 return Err(BAD.into());
             }
         }
-        Ok(plan)
-    }
-
-    // 0.9.7 has no log. The old, matching archive is evidence only. Never
-    // extract or execute its bytes. Unaccounted local changes stop recovery.
-    pub fn legacy(
-        job: &Job,
-        version: &str,
-        signed: &Inventory,
-        previous: &Inventory,
-    ) -> Result<Self> {
-        if job.committed(version)? {
-            return Err("旧更新器已经提交，请启动新版完成迁移。".into());
-        }
-        let mut files = BTreeMap::new();
-        for (name, new) in signed {
-            // A package with an independent receipt was skipped by 0.9.7.
-            if let Some(id) = name
-                .strip_prefix("plugins/")
-                .and_then(|n| n.split_once('/'))
-                .map(|(id, _)| id)
-                && job
-                    .root
-                    .join(".rmt-bundled-install")
-                    .join(format!("{id}.json"))
-                    .try_exists()?
-                && !job.dir.join("backup").join(name).try_exists()?
-                && fingerprint(&job.dir.join("stage"), name)?.as_ref() == Some(new)
-            {
-                continue;
-            }
-            let entry = Entry {
-                old: previous.get(name).cloned(),
-                new: new.clone(),
-                source: None,
-            };
-            if CORE.contains(&name.as_str()) && entry.old.is_none() {
-                return Err(BAD.into());
-            }
-            entry.locate(job, name)?;
-            files.insert(name.clone(), entry);
-        }
-        let plan = Self {
-            schema: 1,
-            token: job.token.clone(),
-            version: version.into(),
-            files,
-        };
-        plan.persist(job)?;
-        job.begin()?;
         Ok(plan)
     }
 
@@ -467,27 +411,29 @@ mod tests {
         f.prepare().apply(job).unwrap();
         fs::write(job.dir.join("ready"), "1234:2.0.0").unwrap();
         assert_eq!(job.decision("2.0.0").unwrap(), None);
-        assert!(!job.legacy_committed("2.0.0"));
         fs::write(job.root.join(".rmt-update-result"), job.success("2.0.0")).unwrap();
-        assert!(job.legacy_committed("2.0.0"));
-        assert!(!job.legacy_committed("1.0.0"));
+        assert_eq!(job.decision("2.0.0").unwrap(), None);
         job.decide("2.0.0", Decision::Commit).unwrap();
+        fs::write(job.root.join(".rmt-update-result"), "另一次升级").unwrap();
+        assert_eq!(job.decision("2.0.0").unwrap(), Some(Decision::Commit));
+        assert!(job.decision("1.0.0").is_err());
         assert!(job.decide("2.0.0", Decision::Rollback).is_err());
         assert!(f.load().restore(job).is_err());
         f.load().installed(job).unwrap();
     }
 
     #[test]
-    fn an_old_updaters_commit_survives_later_status_changes() {
+    fn missing_journal_cannot_be_reconstructed_from_status() {
         let f = Fixture::new();
         let job = &f.0;
+        let plan = f.prepare();
+        plan.apply(job).unwrap();
+        fs::remove_file(Moves::file(job)).unwrap();
         fs::write(job.root.join(".rmt-update-result"), job.success("2.0.0")).unwrap();
-        assert!(!job.committed("1.0.0").unwrap());
-        assert!(job.committed("2.0.0").unwrap());
-        fs::write(job.root.join(".rmt-update-result"), "another upgrade").unwrap();
-        assert!(job.committed("2.0.0").unwrap());
-        assert!(Moves::legacy(job, "2.0.0", &f.1, &Inventory::new()).is_err());
-        assert!(job.decide("2.0.0", Decision::Rollback).is_err());
+        assert!(Moves::read(job, "2.0.0", &f.1).is_err());
+        assert_eq!(job.decision("2.0.0").unwrap(), None);
+        assert!(!Moves::file(job).exists());
+        plan.installed(job).unwrap();
     }
 
     #[test]

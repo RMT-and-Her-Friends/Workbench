@@ -24,10 +24,8 @@ impl Fixture {
                     rmt_workbench::storage::unique()
                 )),
         );
-        let settings: Value = serde_json::from_str(include_str!(
-            "../../../conformance/fixtures/delegation.json"
-        ))
-        .unwrap();
+        let settings: Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/delegation.json")).unwrap();
         let writer = package(&home, "writer", settings["writer"].clone());
         fs::write(
             writer.join("mcp.json"),
@@ -40,7 +38,7 @@ impl Fixture {
         .unwrap();
         fs::write(
             writer.join("writer.mjs"),
-            include_str!("../../../conformance/fixtures/write-operations.mjs"),
+            include_str!("../../../tests/fixtures/write-operations.mjs"),
         )
         .unwrap();
         let provider = package(&home, "relay", settings["relay"].clone());
@@ -152,7 +150,7 @@ impl Fixture {
     }
 }
 
-const ONCE: &str = include_str!("../../../conformance/fixtures/delegation.mjs");
+const ONCE: &str = include_str!("../../../tests/fixtures/delegation.mjs");
 
 #[test]
 fn verified_delegation_executes_only_the_reviewed_action_and_delivers_only_the_artifact() {

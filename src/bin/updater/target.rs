@@ -18,7 +18,7 @@ struct File {
     sha256: String,
 }
 
-pub(super) fn document(path: &str) -> bool {
+fn document(path: &str) -> bool {
     matches!(
         path,
         "README.md"

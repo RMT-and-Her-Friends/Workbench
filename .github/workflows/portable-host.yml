@@ -36,7 +36,7 @@ jobs:
           node -p "process.platform + ' ' + require('node:os').release() + ' ' + process.arch"
           rustc -Vv
           node --version
-          node conformance/independent-host.mjs
+          node tests/integration/independent-host.mjs
       # Hosted runners validate real processes and storage, independently
       # of the interactive desktop and physical input tests.
       - name: Exercise two independent v1 consumers on Windows

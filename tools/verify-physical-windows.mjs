@@ -4,7 +4,7 @@ import {spawn,execFileSync} from 'node:child_process'
 import {existsSync,mkdirSync,mkdtempSync,writeFileSync,readFileSync,unlinkSync} from 'node:fs'
 import path from 'node:path'
 import assert from 'node:assert/strict'
-import {root} from './test-scope.mjs'
+import {root} from './checks/test-scope.mjs'
 
 assert.equal(process.platform,'win32')
 const target=path.join(root,'target')
@@ -15,7 +15,7 @@ const file=name=>path.join(dir,name)
 const exe=file('PhysicalWindows.exe')
 const compiler=path.join(process.env.SystemRoot,'Microsoft.NET','Framework64','v4.0.30319','csc.exe')
 execFileSync(compiler,['/nologo','/codepage:65001','/utf8output','/target:winexe','/out:'+exe,
-  path.join(root,'conformance','PhysicalWindows.cs')],{stdio:'inherit',windowsHide:true})
+  path.join(root,'tests','helpers','PhysicalWindows.cs')],{stdio:'inherit',windowsHide:true})
 const host=spawn(process.execPath,['tools/verify-service-architecture.mjs','--suite','independent-plugin'],
   {cwd:root,env:{...process.env,RMT_PHYSICAL_DIR:dir},stdio:'inherit',windowsHide:true})
 const exit=child=>new Promise((resolve,reject)=>{child.once('exit',resolve);child.once('error',reject)})

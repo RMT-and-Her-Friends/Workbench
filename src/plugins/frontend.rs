@@ -295,19 +295,14 @@ pub(super) fn service_package(root: &Path, expected: &Files) -> Result<Vec<u8>, 
 
 pub(crate) struct Defaults<'a> {
     bundled: &'a Path,
-    staged: Option<&'a Path>,
     packages: BTreeMap<String, DefaultPackage>,
 }
 
 impl<'a> Defaults<'a> {
-    pub fn new(bundled: &'a Path, staged: Option<&'a Path>) -> Self {
+    pub fn new(bundled: &'a Path) -> Self {
         let packages =
             serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/defaults.json"))).unwrap();
-        Self {
-            bundled,
-            staged,
-            packages,
-        }
+        Self { bundled, packages }
     }
     // The archive transport does not determine storage ownership. A local
     // reinstall can independently prove the exact distributed frontend by
@@ -322,10 +317,7 @@ impl<'a> Defaults<'a> {
         if !spec.service {
             return self.bundled.join(format!("{name}.zip"));
         }
-        self.staged
-            .map(|dir| dir.join(name))
-            .filter(|p| p.join("plugin.json").is_file())
-            .unwrap_or_else(|| self.bundled.join(name))
+        self.bundled.join(name)
     }
     pub fn package(&self, name: &str) -> Result<Vec<u8>, String> {
         let spec = self.packages.get(name).ok_or("默认插件不属于当前宿主。")?;
@@ -367,9 +359,7 @@ impl<'a> Defaults<'a> {
                     if !install::newer_default(&spec.version, installed) {
                         continue;
                     }
-                } else if !spec.service
-                    || !install::can_migrate_service(home, self.bundled, name).unwrap_or(false)
-                {
+                } else {
                     continue;
                 }
             }
@@ -385,7 +375,7 @@ impl<'a> Defaults<'a> {
 }
 
 pub(crate) fn seed(home: &Path, bundled: &Path) -> Vec<String> {
-    let defaults = Defaults::new(bundled, None);
+    let defaults = Defaults::new(bundled);
     let seed = || -> Result<Vec<String>, String> {
         if let Some(previous) = install::defaults::Batch::pending(home, bundled)? {
             previous.commit(home, bundled, |name| defaults.package(name))?;

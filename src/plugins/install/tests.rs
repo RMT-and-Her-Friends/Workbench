@@ -733,46 +733,6 @@ fn default_ui(version: &str, script: &str) -> Vec<u8> {
 }
 
 #[test]
-fn workspace_history_needs_storage_permission_and_an_exact_trusted_receipt() {
-    let name = "rmt-chat";
-    let package = |permissions: Value| {
-        zip(
-            json!({"$schema":SCHEMA,"name":name,"version":"1.0.0",
-        "extensions":{"local.rmt.workbench":{"frontend":{"api":1,"permissions":permissions}}}}),
-            &[("main.js", "workspace")],
-        )
-    };
-    let has_rules = |f: &Fixture| {
-        let plugin = f.plugin();
-        let catalog = Catalog::load(&f.home, &f.bundled, None).unwrap();
-        catalog
-            .frontend(name, &plugin.stamp)
-            .unwrap()
-            .get("storageMigration")
-            .is_some()
-    };
-    let bytes = package(json!(["storage"]));
-    for signed in [true, false] {
-        let f = Fixture::new();
-        f.install(&bytes, signed).unwrap();
-        f.toggle(true);
-        assert_eq!(has_rules(&f), signed);
-    }
-    let f = Fixture::new();
-    sync_default(&f.home, &f.bundled, name, &bytes).unwrap();
-    assert!(!f.plugin().enabled);
-    f.toggle(true);
-    assert!(has_rules(&f));
-    fs::write(f.plugin().root.join("main.js"), "edited").unwrap();
-    f.toggle(true);
-    assert!(!has_rules(&f));
-    let f = Fixture::new();
-    sync_default(&f.home, &f.bundled, name, &package(json!([]))).unwrap();
-    f.toggle(true);
-    assert!(!has_rules(&f));
-}
-
-#[test]
 fn startup_updates_only_managed_defaults_and_preserves_user_choices() {
     let old = default_ui("1.0.0", "old");
     let new = default_ui("1.1.0", "new");
@@ -1169,7 +1129,7 @@ fn selected_service_cannot_be_displaced_by_a_default_or_a_duplicate_source() {
 }
 
 #[test]
-fn verified_service_defaults_migrate_old_choices_and_remember_uninstall() {
+fn verified_service_defaults_respect_existing_choices_and_uninstall() {
     let name = "rmt-macro-service";
     let doc = service_doc(name, "macro", "1.0.0", "macro").to_string();
     let entry = format!("bin/engine{}", std::env::consts::EXE_SUFFIX);
@@ -1192,12 +1152,15 @@ fn verified_service_defaults_migrate_old_choices_and_remember_uninstall() {
         }
         let seed = || sync_default(&f.home, &f.bundled, name, &bytes).unwrap();
         seed();
+        if let Some(choice) = setting {
+            // 无安装回执时不能靠名称认领用户选择，或恢复已移除的包。
+            assert!(!f.home.join("plugins").join(name).exists());
+            assert_eq!(prefs(&f.home).unwrap()[name], choice);
+            continue;
+        }
         let p = f.plugin();
         assert!(!p.enabled);
-        assert_eq!(
-            p.pending_review.is_some(),
-            setting.as_deref() != Some("off")
-        );
+        assert!(p.pending_review.is_some());
         assert_eq!(p.root, f.home.join("plugins").join(name));
         assert_eq!(origin(&f.home, &f.bundled, name), "default");
         f.toggle(false);
@@ -1218,10 +1181,8 @@ fn verified_service_defaults_migrate_old_choices_and_remember_uninstall() {
 
 #[test]
 fn invalid_delegation_never_hides_a_package_or_restores_execute_permission_on_repair() {
-    let examples: Value = serde_json::from_str(include_str!(
-        "../../../conformance/fixtures/delegation.json"
-    ))
-    .unwrap();
+    let examples: Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/delegation.json")).unwrap();
     for name in ["relay", "client-a", "writer"] {
         let f = Fixture::new();
         let make = |version: &str, settings: &Value| {

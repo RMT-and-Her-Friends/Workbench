@@ -505,9 +505,6 @@ impl Plugin {
             home,
         );
         let data = owner.tools();
-        let storage_migration = receipt
-            .as_ref()
-            .and_then(|r| r.storage_migration(&root, &tree));
         let config = root.join("mcp.json");
         let settings = doc
             .get("extensions")
@@ -535,13 +532,6 @@ impl Plugin {
             frontend::read_module(&root, settings, bundled, &mut stamp, expected.is_some())?;
         if let Some(module) = &mut frontend {
             module["platform"] = json!(assessment.platform);
-            if let Some(rules) = storage_migration
-                && module["manifest"]["permissions"]
-                    .as_array()
-                    .is_some_and(|p| p.iter().any(|v| v == "storage"))
-            {
-                module["storageMigration"] = rules;
-            }
         }
         let mut launches = vec![];
         if config.exists() {

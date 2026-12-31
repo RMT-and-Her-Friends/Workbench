@@ -197,9 +197,10 @@ mod tests {
                     {"type":"text","tool":"worker/first"},
                     {"type":"tool","tool":"foreign/first"}
                 ]}},
-                "tools":{"worker/second":{"macro":true,"trigger":{"mode":"event"}}}
+                "toolMetadata":{"local.rmt.actions.v1":{"worker/second":{"macro":true,"trigger":{"mode":"event"}}}},
+                "toolAudiences":{"worker/second":["interactive","automation","recording","monitor"]}
             }),
-            include_str!("../../conformance/fixtures/instances.mjs"),
+            include_str!("../../tests/fixtures/instances.mjs"),
         );
         let catalog = registry.tools.snapshot();
         let plugin = catalog["plugins"]
