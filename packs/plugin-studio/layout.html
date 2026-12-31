@@ -4,7 +4,6 @@
     <div class="brand"><span class="logo" data-icon="code"></span><strong>插件开发助手</strong></div>
     <button id="new" data-icon="plus">新建</button>
     <button id="import" data-icon="upload" title="从本地导入界面插件 ZIP">导入</button>
-    <button id="develop" data-icon="spark" title="用自然语言新建或修改插件">AI 开发</button>
     <input id="picker" type="file" accept=".zip" hidden>
     <div class="spacer"></div>
     <button id="save" title="保存当前项目 Ctrl+S" data-icon="save">保存</button>
@@ -20,7 +19,6 @@
       <div class="section-title"><b>项目文件</b><button class="icon" id="add" data-icon="fileplus" title="添加脚本模块" aria-label="添加脚本模块"></button></div>
       <nav id="files" aria-label="项目文件"></nav>
       <div class="spacer"></div>
-      <button id="revertAI" hidden>撤销 AI 修改</button>
       <div class="details">
         <div><span id="packageState"></span></div>
         <small id="packageInfo"></small>
@@ -58,53 +56,13 @@
       <div id="split" class="bar">
         <button id="consoleTab" class="active">控制台</button>
         <button id="problemsTab">检查结果 <span id="amount">0</span></button>
-        <div class="spacer"></div><button id="repairAI" data-icon="spark" hidden>修复</button><button id="clear" data-icon="trash" class="icon" aria-label="清空控制台" title="清空控制台"></button>
+        <div class="spacer"></div><button id="clear" data-icon="trash" class="icon" aria-label="清空控制台" title="清空控制台"></button>
       </div>
       <div id="logs" role="log"></div><div id="problems" hidden></div>
     </section>
   </div>
   <footer><span id="saved" aria-live="polite"></span><div class="spacer"></div><span id="size"></span><span>UTF-8</span><span>Workspace SDK v3</span></footer>
   <div id="toast" hidden role="status"></div>
-  <dialog id="aiPanel" aria-labelledby="aiTitle">
-    <div class="heading">
-      <h2 id="aiTitle" data-icon="spark">AI 开发</h2>
-      <button id="aiClose" class="icon" data-icon="close" aria-label="关闭"></button>
-    </div>
-    <div id="aiCompose">
-      <div id="aiModes" role="group" aria-label="开发方式">
-        <button data-mode="create">新建插件</button>
-        <button data-mode="edit">修改当前项目</button>
-        <button data-mode="repair">修复问题</button>
-      </div>
-      <label id="aiLabel" for="aiRequest">描述你想做的插件</label>
-      <textarea id="aiRequest" maxlength="4000" rows="5" spellcheck="false"></textarea>
-      <div id="aiExamples"></div>
-      <div class="aiInfo">
-        <div><strong id="aiModel"></strong><button id="aiRefresh" class="icon" data-icon="refresh" aria-label="重新获取模型" title="重新获取模型"></button></div>
-        <small id="aiBase"></small>
-        <p id="aiScope"></p>
-        <details id="aiContext"><summary>查看发送内容</summary><pre></pre></details>
-      </div>
-    </div>
-    <div id="aiReview" hidden>
-      <strong id="aiName"></strong>
-      <p id="aiSummary"></p>
-      <p id="aiPermissions"></p>
-      <div id="aiFiles"></div>
-      <div id="aiCompare"></div>
-      <p id="aiCheck"></p>
-    </div>
-    <p id="aiStatus" role="status" aria-live="polite"></p>
-    <div id="aiActions">
-      <button id="aiManager" hidden>打开插件中心</button>
-      <button id="aiBack" hidden>调整需求</button>
-      <div class="spacer"></div>
-      <button id="aiStop" hidden>停止生成</button>
-      <button id="aiGenerate" class="primary" disabled>生成方案</button>
-      <button id="aiApply" hidden>仅应用</button>
-      <button id="aiPreview" class="primary" data-icon="play" hidden>应用并预览</button>
-    </div>
-  </dialog>
   <dialog id="modal">
     <div class="heading"><h2 id="dialogTitle"></h2><button id="cancel" data-icon="close" class="icon" aria-label="关闭"></button></div>
     <div id="content"></div>

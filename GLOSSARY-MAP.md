@@ -6,7 +6,7 @@
 
 - [平台](docs/domain/platform/GLOSSARY.md)管理插件的安装、激活、工作台外壳、任务、授权与恢复。
 - [宏](docs/domain/macro/GLOSSARY.md)涵盖宏编辑器和宏服务，负责宏库、触发和执行。
-- [自动化辅助](docs/domain/ai/adr/0007-automation-first.md)按具体任务设计，由宏领域负责采纳与执行。下文涉及对话和智能体的内容为[历史术语](docs/domain/ai/GLOSSARY.md)，仅用于阅读旧实现和验收记录。
+- [自动化辅助](docs/domain/ai/adr/0007-automation-first.md)按具体任务设计，由宏领域负责采纳与执行。下文涉及对话和智能体的内容为[历史术语](docs/domain/ai/GLOSSARY.md)，仅用于阅读 Git 中的旧实现和验收记录。
 
 ## 领域关系
 

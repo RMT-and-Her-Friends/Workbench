@@ -69,7 +69,6 @@ async function exercise(){
   await search()
   await check('Ctrl+K search Ctrl+Enter',enter,baseline?[0,1,0]:[0,0,0],baseline)
   if(baseline)await wait(el(role('macro-status'))+'.dataset.state==="success"')
-  await reviewShot(app,'05-chat-search')
   await click(role('macro-add'))
   await setValue(app.main,role('macro-search'),'结束宏')
   await wait(focused('macro-search')+' && document.querySelector(".ms-action:enabled")?.dataset.macroTool==="return"')
@@ -121,49 +120,6 @@ async function exercise(){
   assert.deepEqual(await snapshot(),[1,1,1],'one explicit start and stop across the entire session')
 }
 
-async function chat(){
-  // Leave the first request pending until the composer explicitly stops it.
-  const requests=[]
-  const server=createServer(async req=>{
-    const chunks=[]
-    for await(const chunk of req)chunks.push(chunk)
-    requests.push(JSON.parse(Buffer.concat(chunks)))
-  })
-  try{
-    server.listen(0,'127.0.0.1')
-    await once(server,'listening')
-    await key('n',{ctrl:true})
-    await wait(focused('composer'))
-    await click(role('settings'))
-    await setValue(app.main,role('base'),'http://127.0.0.1:'+server.address().port+'/v1')
-    await setValue(app.main,role('model'),'keyboard-fixture')
-    await click(role('save-settings'))
-    await wait(focused('composer'))
-    await setValue(app.main,role('composer'),'草稿')
-    await key('Enter',{ime:true})
-    await key('Enter',{repeat:true})
-    await key('Enter',{shift:true})
-    await sleep(250)
-    assert.equal(requests.length,0)
-    assert.equal(await ui(el(role('composer'))+'.value.trim()'),'草稿')
-    await key('Enter')
-    await wait('!'+el(role('stop'))+'.hidden')
-    await search()
-    await escape()
-    await wait(focused('composer'))
-    await sleep(400)
-    assert.equal(await ui(el(role('stop'))+'.hidden'),false)
-    assert.equal(requests.length,1)
-    assert.equal(requests[0].messages.at(-1).content,'草稿')
-    await escape()
-    await wait(el(role('stop'))+'.hidden')
-    assert.deepEqual(await snapshot(),[1,1,1])
-    console.log('PASS composer sends once, search Esc preserves generation, composer Esc stops')
-  }finally{
-    server.closeAllConnections()
-    server.close()
-  }
-}
 
 try{
   assert.equal((await getTargets(port)).length,0,'test port occupied')
@@ -191,7 +147,6 @@ try{
     }
   })()`)
   await exercise()
-  if(!baseline)await chat()
 }catch(error){
   if(app)await reviewShot(app,'05-failure').catch(()=>{})
   throw error

@@ -61,11 +61,8 @@ test('only optional assistance needs the extra scope and capture keeps a separat
   assert.deepEqual(send.params,{type:'object',properties:{ticket:{type:'string'}},required:['ticket'],maxProperties:1})
   assert.deepEqual(send.result,contract.operations.suggest.result)
   assert.deepEqual(contract.operations.prepareSuggestion.params,contract.operations.suggest.params)
-  const adapter=manifest('macro-adapter').runtimeService
-  assert.equal(service.runtimeService.links.macroAssistant.contractId,adapter.contract.contractId)
-  const variants=adapter.contract.operations.suggest.params.anyOf
-  assert.deepEqual(variants.map(v=>v.properties.context),contract.operations.suggest.params.anyOf.map(v=>v.properties.context))
-  for(const branch of variants)assert.deepEqual(Object.keys(branch.properties).sort(),['context','images','offer','operationId','purpose'])
+  assert.equal(service.runtimeService.links.macroAssistant.contractId,'rmt.macro-assistance/v1')
+  assert.deepEqual(service.runtimeService.links.macroAssistant.operations,['advisors','suggest'])
 })
 
 test('losing an optional operation disables only the UI actions that depend on it',()=>{

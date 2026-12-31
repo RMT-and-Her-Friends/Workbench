@@ -221,7 +221,7 @@ async function checkLibrary(){
   await selected('refund','receipt')
   await wait('!'+visible('#workbench-side'))
   assert.equal(await raw(),before)
-  console.log('PASS switch from chat, library search across folders and macros, nested reveal, keyboard navigation, responsive sidebar and unchanged library')
+  console.log('PASS library search across folders and macros, nested reveal, keyboard navigation, responsive sidebar and unchanged library')
 
   await resize(1360,820)
   await wait(visible('#workbench-side'))
@@ -537,8 +537,6 @@ try{
   await writeFile(library,JSON.stringify({version:1,items}))
   app=await launch({home,port})
   await send('Emulation.setFocusEmulationEnabled',{enabled:true})
-  const chat=await app.main.workspace('rmt-chat')
-  await chat.wait(visible(role('composer')))
   page=await app.main.workspace('rmt-macro')
   await resize(1360,820)
   await wait(visible(role('macro-new')))

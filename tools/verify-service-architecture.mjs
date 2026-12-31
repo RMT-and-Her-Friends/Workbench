@@ -75,23 +75,18 @@ run(node,'tools/check-service-boundaries.mjs')
 // Build fault-injection services separately. Restage the ordinary build before UI tests.
 if(!env.RMT_TEST_SUITE)run(node,'conformance/commit-recovery.mjs')
 run(cargo,'build','--workspace','--locked','--features','architecture-e2e')
-const previous=new Set(['ai','ai-tools','ai-recovery','model-settings','assist','compact-shell','drafts','operation-evidence','platform','task-center','workspace-plugins','workspace-resilience'])
-const needsPrevious=!env.RMT_TEST_SUITE||env.RMT_TEST_SUITE.split(',').some(s=>previous.has(s))
-run(node,needsPrevious?'conformance/stage-previous.mjs':'tools/stage-plugins.mjs')
+run(node,'tools/stage-plugins.mjs')
 const exe=path.join(target,'debug','rmt-workbench.exe')
 const binary=readFileSync(exe)
 if(!binary.includes('RMT-DISTRIBUTION-TEST-V1')||!binary.includes('RMT-ARCHITECTURE-REVIEW-V1'))
   throw Error('需要带有独立审批测试通道的调试构建，已停止窗口验收')
 Object.assign(env,{RMT_WORKBENCH_EXE:exe,RMT_TEST_DISTRIBUTION:'1',RMT_REVIEW_FIXTURES:'1'})
 const suites=['headless','execution-grants','independent-plugin','delegation','operation-evidence','errors','service-scheduling','service-bindings','workspace-resilience','service-replacement','platform','compact-shell','workspace-plugins',
-  'recovery','drafts','task-center','task-plugin','trigger-gate','macro-access','macro-snapshot','macro-archive','macro-providers','macro-move','macro-upgrade','source-policy','journal','compatibility','flows','ai','ai-tools','ai-recovery','plugins','local-advisors','model-settings','assist']
+  'recovery','task-center','task-plugin','trigger-gate','macro-access','macro-snapshot','macro-archive','macro-providers','macro-move','macro-upgrade','source-policy','journal','compatibility','flows','plugins','local-advisors']
 const suite=env.RMT_TEST_SUITE
 const selected=suite?suite.split(','):suites
 for(const name of selected)if(!suites.includes(name))throw Error('未知验收场景 '+name)
 if(!suite){
-  run(node,'conformance/agent-standalone.mjs')
-  run(node,'conformance/conversation-standalone.mjs')
-  run(node,'conformance/native-cancellation.mjs')
   run(node,'conformance/mcp-interop.mjs','--debug')
 }
 const failed=[]
@@ -103,9 +98,7 @@ for(const name of selected){
     run(cargo,'build','--locked','-p','rmt-service-sdk','--example','admitted_task')
     run(node,'conformance/native-admission.mjs')
   }
-  if(name==='drafts'&&env.RMT_ARCHITECTURE_MODE==='no-tray')args.push('--close-without-tray')
   if(name==='task-center')args.push('--reconnect','--panel-only')
-  if(name==='ai-recovery')args.push('--reconnect')
   if(execute(node,'conformance/'+name+'-windows.mjs',...args)!==0)failed.push(name)
   if(name==='delegation'){
     run(cargo,'build','--locked','-p','rmt-service-sdk','--example','delegated_relay')

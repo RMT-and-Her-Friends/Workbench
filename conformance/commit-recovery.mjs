@@ -17,11 +17,11 @@ const built=process.argv.includes('--built')
 const target=built?path.resolve(root,process.env.CARGO_TARGET_DIR||'target'):
   architectureTarget(!!process.env.RMT_ARCHITECTURE_DESKTOP)
 if(!built)execFileSync(process.env.CARGO||'cargo',
-  ['build','--locked','-p','rmt-macro-service','-p','rmt-ai-service','--features','rmt-service-sdk/receipt-fixture'],
+  ['build','--locked','-p','rmt-macro-service','--features','rmt-service-sdk/receipt-fixture'],
   {stdio:'inherit',cwd:root,windowsHide:true,env:{...process.env,CARGO_TARGET_DIR:target}})
 const home=await mkdtemp(path.join(os.tmpdir(),'rmt-receipts-'))
 const debug=path.join(target,'debug')
-const stamps={macro:'a'.repeat(64),ai:'b'.repeat(64)}
+const stamps={macro:'a'.repeat(64)}
 async function run(service,point,test){
   const bin=path.join(debug,'rmt-'+service+'-service'+(process.platform==='win32'?'.exe':''))
   assert.ok((await readFile(bin)).includes('RMT_RECEIPT_TEST_EXIT'),'expected instrumented service')
@@ -153,46 +153,6 @@ try{
   assert.doesNotMatch(macroLog,/只导入一次|后续修改/)
   console.log('PASS real process exits at intent, during recovery, before and after macro publication, one import, put, restore, old revision and ID collision')
 
-  const id=randomUUID(),chatDir=path.join(home,'ai','chats'),file=path.join(chatDir,id+'.json')
-  await mkdir(chatDir,{recursive:true})
-  const chat={id,title:'原始会话',created:1,updated:2,messages:[
-    {role:'user',content:'私密正文'},{role:'assistant',content:'旧答复',model:'fixture',status:'done'}]}
-  await writeFile(file,JSON.stringify(chat))
-  let change
-  await run('ai','',async call=>{
-    const initial=await call('read',{id})
-    change={...initial,title:'确认落盘',operationId:randomUUID()}
-    assert.equal((await call('writeStatus',change)).state,'unknown')
-  })
-  const abort={...change,operationId:randomUUID()}
-  await run('ai','prepared',call=>call('put',abort,true))
-  await run('ai','',async call=>{
-    assert.equal((await call('writeStatus',abort)).state,'failed')
-    assert.equal((await call('read',{id})).revision,change.revision)
-  })
-  await run('ai','published',call=>call('put',change,true))
-  await run('ai','',async call=>{
-    const result=await call('writeStatus',change)
-    assert.equal(result.state,'committed')
-    assert.equal(result.baseRevision,change.revision)
-    assert.equal(result.current,true)
-    let record=await call('read',{id})
-    assert.equal(result.value.revision,record.revision)
-    await assert.rejects(call('put',change),{code:'operationUsed'})
-    await assert.rejects(call('put',{...change,title:'第二次'}),{code:'operationMismatch'})
-    for(let n=0;n<20;n++){
-      const result=await call('put',{...record,title:'继续修改'+n,operationId:randomUUID()})
-      record.revision=result.revision
-    }
-    const stale=await call('writeStatus',change)
-    assert.equal(stale.current,false)
-    assert.equal(stale.state,'committed')
-    assert.equal(stale.value,undefined)
-    assert.equal((await call('read',{id})).title,'继续修改19')
-  })
-  const log=await readFile(path.join(home,'ai','write-receipts.json'),'utf8')
-  assert.doesNotMatch(log,/私密正文|旧答复|确认落盘/)
-  console.log('PASS real chat process exits around publication, original record, ID binding, later revisions and more than 16 receipts')
 }finally{
   assert.equal(path.dirname(home),path.resolve(os.tmpdir()))
   assert.ok(path.basename(home).startsWith('rmt-receipts-'))

@@ -59,7 +59,7 @@ async function provider(name,spec,script){
 }
 async function fixtures(){
   await mkdir(path.join(dist,'plugins'),{recursive:true})
-  for(const name of ['rmt-workbench.exe','vcruntime140.dll','vcruntime140_1.dll','plugins/rmt-workbench-ui.zip','plugins/rmt-macro.zip','plugins/rmt-chat.zip'])
+  for(const name of ['rmt-workbench.exe','vcruntime140.dll','vcruntime140_1.dll','plugins/rmt-workbench-ui.zip','plugins/rmt-macro.zip'])
     await copyFile(path.join(source,name),path.join(dist,name))
   await hold('calls')
   await packageFiles('slow-list',{},{
@@ -79,70 +79,6 @@ async function fixtures(){
     await serve('observer',1,ctx=>{
       ctx.register('count',()=>1)
       ctx.on('background',()=>record('observer'))
-    })
-  `)
-  const model=path.join(root,'packs/examples/independent-model')
-  const folder=await packageFiles('example-model',JSON.parse(await readFile(path.join(model,'plugin.json'))),{
-    'server.mjs':await readFile(path.join(model,'server.mjs'))
-  })
-  await copyFile(path.join(root,'sdk/service.mjs'),path.join(folder,'service.mjs'))
-  await provider('example-editor',{provides:{ai:1},contract:{contractId:'example.editor/v1',requires:['model.assistance'],
-    operations:{macroEditor:{},editMacro:{},cancelEditMacro:{}}}},`
-    await serve('ai',1,ctx=>{
-      ctx.register('macroEditor',()=>({model:'editor-only',base:'local://fixture'}))
-      ctx.register('editMacro',()=>{record('sent');return {summary:'accepted'}})
-      ctx.register('cancelEditMacro',()=>record('cancelled'))
-    })
-  `)
-  await provider('example-chat',{provides:{ai:1},taskSource:'chat',
-    contract:{contractId:'rmt.ai/v1',requires:['ai.agent'],operations:{
-      history:{},read:{},search:{},streams:{},put:{write:true,timeout:500,result:{type:'object',properties:{revision:{type:'string'}},required:['revision']}},
-      writeStatus:{receipt:'status'},delete:{},revoke:{},
-      models:{},configure:{},prepare:{},generate:{write:true},discard:{},stop:{},decide:{}
-    }}},`
-    await serve('ai',1,ctx=>{
-      const settings={base:'local://fixture',model:'chat-only'}
-      const stored=()=>existsSync(file('saved'))?{...JSON.parse(readFileSync(file('saved'),'utf8')),revision:'r1'}:null
-      ctx.register('history',async(_,{signal})=>{
-        await held('history',signal)
-        const chat=stored()
-        return {settings,chats:chat?[{id:chat.id,title:chat.title,revision:chat.revision,updated:chat.updated}]:[]}
-      })
-      ctx.register('read',({id})=>{
-        const chat=stored()
-        if(chat?.id!==id)throw Error('no such conversation')
-        record('readChat')
-        return chat
-      })
-      ctx.register('search',()=>stored()?[stored().id]:[])
-      ctx.register('models',()=>[settings.model])
-      ctx.register('configure',value=>Object.assign(settings,value))
-      for(const key of ['discard','decide','stop','delete','revoke'])ctx.register(key,()=>record(key))
-      ctx.register('streams',()=>[])
-      ctx.register('prepare',()=>({ticket:'mock'}))
-      ctx.register('generate',({id,chatId})=>{
-        record('generate')
-        ctx.tasks.start({id,name:'对话',owner:chatId})
-        void (async()=>{
-          await held('delta')
-          ctx.emit('delta',{id,text:'部分回答'})
-          await held('exit')
-          process.exit(0)
-        })()
-        return {title:'对话',revision:'r0'}
-      })
-      let receipt
-      ctx.register('put',async chat=>{
-        record('put')
-        writeFileSync(file('saved'),JSON.stringify(chat))
-        receipt=chat.operationId
-        await delay(1400)
-        return {revision:'r1'}
-      })
-      ctx.register('writeStatus',({operationId})=>{
-        record('confirm')
-        return operationId===receipt?{state:'committed',value:{revision:'r1'}}:{state:'unknown'}
-      })
     })
   `)
   const manifest=JSON.parse(await readFile(path.join(root,'packs/macro/plugin.json')))
@@ -270,7 +206,7 @@ async function basicEditor(){
   await release('holdRun')
   console.log('PASS independent macro editor without optional methods, conflict, probe, save, run and stop')
 }
-async function optionalModel(){
+async function localInspection(){
   const click=role=>page.eval(control(role)+'.click();true')
   const inspect=async()=>{
     await click('macro-assist')
@@ -278,56 +214,11 @@ async function optionalModel(){
     await page.eval(`{const mode=${control('assist-mode')};mode.value='inspect';mode.dispatchEvent(new Event('change'))}true`)
   }
   const panel="document.querySelector('.mx-editor')"
-  await toggle('example-model',true)
   await inspect()
   await page.wait(panel+'.textContent.includes("本地引用检查仍可用")')
   assert.ok(await page.eval(control('assist-send')+'.disabled'))
   assert.ok(await page.eval(panel+'.textContent.includes("未发现命名变量")'))
   await click('assist-close')
-  await toggle('example-model',false)
-  await toggle('example-editor',true)
-  await inspect()
-  await page.wait(panel+'.textContent.includes("本地引用检查仍可用")')
-  assert.ok(await page.eval(control('assist-send')+'.disabled'))
-  assert.ok(!await page.eval(panel+'.textContent.includes("editor-only")'))
-  await toggle('example-editor',false)
-  await toggle('example-model',true)
-  await click('assist-send')
-  assert.equal(await count('sent'),0)
-  await click('assist-close')
-  await toggle('example-model',false)
-  console.log('PASS local inspection without an advisory contract, AI-only plugins and replacements receive no macro content')
-}
-async function interruptedChat(){
-  for(const name of ['history','delta','exit'])await hold(name)
-  await toggle('example-chat',true)
-  page=await activeWorkspace('rmt-chat')
-  await until('held history',()=>existsSync(file('history-entered')))
-  const composer=control('composer'),send=control('send'),stop=control('stop')
-  await page.eval(composer+'.focus()')
-  await setValue(page,'[data-role=composer]','保留这条提问')
-  assert.ok(await page.eval(send+'.disabled'))
-  await release('history')
-  await page.wait('!'+send+'.disabled')
-  assert.equal(await page.eval(composer+'.value'),'保留这条提问')
-  assert.ok(await page.eval('document.activeElement==='+composer))
-  await page.eval(send+'.click();true')
-  await page.wait('!'+stop+'.hidden')
-  await release('delta')
-  await page.wait('document.querySelector(".answer")?.textContent.includes("部分回答")')
-  await setValue(page,'[data-role=composer]','未发送的追问')
-  await release('exit')
-  await page.wait(stop+'.hidden && document.querySelector(".status.error")?.textContent.includes("中断")')
-  await until('checkpoint confirmed',async()=>await count('confirm')===1)
-  const stored=JSON.parse(await readFile(file('saved'),'utf8'))
-  assert.equal(stored.messages.at(-1).status,'error')
-  assert.equal(stored.messages.at(-1).content,'部分回答')
-  assert.equal(stored.messages[0].content,'保留这条提问')
-  assert.equal(await page.eval(composer+'.value'),'未发送的追问')
-  assert.ok(!(await rpc('tasks.snapshot')).active.some(task=>task.source==='chat'))
-  assert.equal(await count('generate'),1)
-  assert.equal(await count('put'),1)
-  console.log('PASS local draft survives hydration, lost AI process preserves partial reply and follow-up, one checkpoint')
 }
 const run=()=>page.eval(control('macro-run')+'.click();true')
 try{
@@ -337,7 +228,7 @@ try{
   await openEditor()
   await until('first startup',async()=>await count('ready')===1)
   await basicEditor()
-  await optionalModel()
+  await localInspection()
   await app.close()
   app=page=undefined
   await hold('calls')
@@ -403,22 +294,6 @@ try{
   await until('new activation',async()=>await count('ready')===2)
   assert.equal(await count('open'),3)
   console.log('PASS disabled workspace drops delayed hydration and reactivates with a fresh read')
-  await interruptedChat()
-  // The follow-up remains unsent. Close the fixture after explicitly
-  // clearing it and reopen the saved interrupted conversation from disk.
-  await setValue(page,'[data-role=composer]','')
-  await app.close()
-  app=page=undefined
-  await launchApp()
-  page=await activeWorkspace('rmt-chat')
-  await page.wait('!!'+control('chat-item'))
-  await page.eval(control('chat-item')+'.click();true')
-  await page.wait('document.querySelector(".answer")?.textContent.includes("部分回答")')
-  assert.equal(await count('readChat'),1)
-  assert.equal(await count('generate'),1)
-  assert.equal(await count('put'),1)
-  assert.equal((await rpc('services.list')).find(s=>s.name==='ai').registration,'verified')
-  console.log('PASS independent chat service reopens the saved conversation after process restart with no replay')
 }catch(error){
   console.error('Fixture calls',await journal().catch(()=>[]))
   if(app)console.error(await app.main.eval("[document.querySelector('.toast')?.textContent,document.body.innerText.slice(0,130)]").catch(()=>null))

@@ -43,9 +43,9 @@ try{
       const data=await readFile(path.join(install,file.path))
       assert.equal(createHash('sha256').update(data).digest('hex'),file.sha256,file.path)
     }
-    const retired=JSON.parse(await readFile(new URL('./previous-ai.json',import.meta.url)))
+    const retired=['rmt-chat','rmt-ai-service','rmt-model-service','rmt-model-settings','rmt-agent-service','rmt-conversation-service','rmt-macro-adapter']
     const names=(await readdir(path.join(install,'plugins'))).map(name=>name.replace(/\.zip$/,''))
-    assert.deepEqual([...Object.keys(retired.frontends),...retired.services].filter(n=>names.includes(n)),[])
+    assert.deepEqual(retired.filter(n=>names.includes(n)),[])
     executable=path.join(install,'rmt-workbench.exe')
     assert.ok((await readFile(executable)).includes('RMT-ARCHITECTURE-REVIEW-V1'))
     console.log('完整测试包全新解压及摘要核对通过，旧 AI 组件物理缺席')

@@ -6,7 +6,7 @@ Windows 整包的第三方软件声明附在本文末尾，包含工作台、更
 
 [默认工作台](workbench/)、[宏](macro/)、[任务中心](task-center/)和[桌面灵动岛](island/)通过 [frontend.json](frontend.json) 指定随包文件。桌面灵动岛仅随 Windows 版提供。
 
-当前原生服务清单只包含 [宏服务](macro-service/)。历史聊天、模型、智能体和宏模型适配器源码仅供回归与资料接续。用户单独安装的插件保留独立生命周期。
+当前原生服务清单只包含 [宏服务](macro-service/)。旧聊天、模型、智能体和宏模型适配器已移除，历史源码可从 Git 查阅。用户单独安装的插件保留独立生命周期。
 
 Windows 整包还预装 12 个 MCP 工具插件。每个目录都是 [Agent Plugins 1.1.0](https://agent-plugins.org/specification) 格式，包含根目录的 `plugin.json`、`mcp.json` 和 `bin\` 下的服务程序。首次启动或预装服务更新时，需在本机核对运行范围。取消后可从「工具」右侧箭头打开「插件」管理，逐项选择。其他支持 MCP stdio 的客户端也能直接启动这些程序，无需运行若梦兔或安装专用 SDK。
 

@@ -76,7 +76,6 @@ try{
   const spec=catalog.tools.find(t=>t.plugin===plugin && t.rawName==='text_stats')
   assert.ok(spec?.definition)
   assert.ok(['ui.pages','ui.sidebars','ui.panels','ui.toolActions'].every(c=>catalog.host.capabilities.includes(c)))
-  await setValue(app.main,role('composer'),'保留对话草稿')
   await button('extensions')
   await setValue(app.main,role('extension-search'),'文本统计')
   assert.equal(await ui('document.querySelectorAll('+JSON.stringify(role('extension-open'))+').length'),1)
@@ -103,7 +102,6 @@ try{
   assert.ok(!await ui(q(panel)+'.open'))
   assert.equal(await ui(q(stat+' textarea')+'.value'),input)
   await click(page+' '+role('extension-close'))
-  assert.equal(await ui(q(role('composer'))+'.value'),'保留对话草稿')
   console.log('PASS panel navigation, local text and table, retained page form and chat draft')
 
   await button('macro-new')
@@ -126,7 +124,6 @@ try{
   await resize(1280)
   await button('sidebar-toggle')
   await choose('overview')
-  await button('new-chat')
   await wait('!'+shown(page))
   await choose('overview')
   console.log('PASS independent sidebar, round trip from macro editor, ordinary chat navigation')

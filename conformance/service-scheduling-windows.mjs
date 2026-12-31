@@ -228,43 +228,12 @@ try{
   assert.deepEqual(await echo(),{text:'ok'})
   console.log('PASS write outcome remains unknown on provider loss and the other service stays live')
   await checkRegistrations({rpc,ui,stamp,tmp})
-  await install('independent-model','example-model')
-  const consumer={caller:'plugin-studio',stamp:await install('plugin-studio','plugin-studio')}
-  const services=await rpc('services.list',consumer)
-  const model=services.find(s=>s.name==='ai')
-  assert.equal(model?.plugin,'example-model')
-  assert.deepEqual(model.operations.toSorted(),['assistance','cancelComplete','complete'])
-  assert.ok(!services.some(s=>s.name==='echo'))
-  const call={...consumer,service:'ai',version:1,params:{},operation:'assistance'}
-  const stale=await rpc('services.call',{...call,expectedProvider:'replaced'})
-  assert.equal(stale.failure,'notDispatched')
-  assert.match(stale.detail,/更换/)
-  assert.equal((await rpc('services.call',{...call,caller:'example-client',stamp})).failure,'notDispatched')
+  await install('plugin-studio','plugin-studio')
   await app.main.wait('!!document.querySelector("button[data-workspace=plugin-studio]")')
   const studio=await app.main.workspace('plugin-studio')
-  const control=id=>'document.getElementById('+JSON.stringify(id)+')'
-  const click=async id=>{
-    const el=control(id)
-    await studio.wait(el+'?.getClientRects().length&&!'+el+'.disabled')
-    await studio.eval(el+'.click();true')
-  }
-  try{
-    await click('develop')
-    await studio.wait(control('aiModel')+'.textContent==="offline-demo"')
-    await studio.eval(control('aiRequest')+'.value="演示离线工作区";'+control('aiRequest')+'.oninput();true')
-    await click('aiGenerate')
-    await click('aiStop')
-    await studio.wait(control('aiStatus')+'.textContent.includes("已停止")')
-    assert.equal(await studio.eval(control('aiReview')+'.hidden'),true)
-    await click('aiGenerate')
-    await studio.wait('!'+control('aiReview')+'.hidden')
-    assert.match(await studio.eval(control('aiSummary')+'.textContent'),/离线演示草稿/)
-    await click('aiClose')
-  }catch(error){
-    console.error(await studio.eval(control('aiStatus')+'?.textContent'))
-    throw error
-  }
-  console.log('PASS independent ai v1 provider with stock Plugin Studio, permission filtering, cancellation and draft review')
+  await studio.wait('!!document.querySelector("#new")')
+  assert.equal(await studio.eval('document.querySelector("#aiPanel")===null'),true)
+  console.log('插件开发器可独立打开，不依赖模型')
 }finally{
   try{await app.close()}finally{
     assert.equal(path.dirname(tmp),path.resolve(os.tmpdir()))

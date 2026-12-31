@@ -648,7 +648,7 @@ Windows 构建从 Visual Studio C++ 工具链的 `VC\Redist\MSVC` 目录选择�
 
 1. 两次调用都选「异步 · 启动后继续」，把任务 ID 分别保存到 `任务甲` 和 `任务乙`。
 2. 两个任务都启动后，再添加两次「等待任务」，分别绑定 `任务甲` 和 `任务乙`，把返回值保存到 `小计甲` 和 `小计乙`。即使乙先完成，也可以按这个顺序取值。
-3. 点标题栏「任务」打开任务中心。可查看宏和异步子任务，复制子任务 ID，暂停、继续或停止宏，确认宏工具操作。AI 对话可以单独停止，点「前往确认」回到原对话核对工具和参数。面板保留本次启动最近 50 条记录，包括失败和自动触发跳过原因。
+3. 点标题栏「任务」打开任务中心。可查看宏和异步子任务，复制子任务 ID，暂停、继续或停止宏，确认宏工具操作。面板保留本次启动最近 50 条记录，包括失败和自动触发跳过原因。
 
 宏工作区和任务中心分别交付，宏执行由宏服务负责。
 
@@ -705,7 +705,7 @@ Windows 构建从 Visual Studio C++ 工具链的 `VC\Redist\MSVC` 目录选择�
 
 ### 自动触发宏
 
-先手动运行，确认步骤和目标正确。打开宏，点上方「触发器」，选择一种或多种启动方式，勾选「启用」并保存。切回对话或把工作台隐藏到托盘后仍然有效。退出程序后停止监听，下次启动会重新加载已启用的配置。
+先手动运行，确认步骤和目标正确。打开宏，点上方「触发器」，选择一种或多种启动方式，勾选「启用」并保存。把工作台隐藏到托盘后仍然有效。退出程序后停止监听，下次启动会重新加载已启用的配置。
 
 | 启动方式 | 如何设置 |
 | --- | --- |
@@ -742,9 +742,9 @@ Windows 构建从 Visual Studio C++ 工具链的 `VC\Redist\MSVC` 目录选择�
 
 ## 跨平台检查
 
-开发前可先阅读[工作台架构与回归检查](docs/工作台架构.md)，了解窗口、宏调度、插件服务和对话存储的分工。服务单独构建、能力发现和依赖检查见[平台架构六阶段](docs/平台架构六阶段.md)。
+开发前可先阅读[工作台架构与回归检查](docs/工作台架构.md)，了解窗口、宏调度与插件服务的分工。服务单独构建、能力发现和依赖检查见[平台架构六阶段](docs/平台架构六阶段.md)。
 
-日常用 `npm test` 检查本地改动，`npm test -- --plan` 只列出将执行的测试。指定插件时用 `npm run test:plugin -- chat`，最后一项是 `packs/` 下的目录名。`npm run test:all` 执行全部非桌面检查。
+日常用 `npm test` 检查本地改动，`npm test -- --plan` 只列出将执行的测试。指定插件时用 `npm run test:plugin -- macro`，最后一项是 `packs/` 下的目录名。`npm run test:all` 执行全部非桌面检查。
 
 推送到 main 或提交拉取请求时，[CI](.github/workflows/ci.yml) 在 Windows 上按本次变更选择测试。共享代码或依赖变化、无法确定比较范围时执行全部非桌面检查。发布前手动运行 CI，分别在 Windows、Ubuntu 和 macOS 上构建并检查 MCP 通信。真实窗口和升级迁移另行验收，见[版本交付](docs/版本交付.md#测试层级)。
 
@@ -752,7 +752,6 @@ Windows 构建从 Visual Studio C++ 工具链的 `VC\Redist\MSVC` 目录选择�
 
 ## Windows 验收
 
-下文涉及对话和模型的命令只适用于历史测试夹具，不代表当前产品提供这些功能。
 
 宏实机验收可在 `npm run build` 后执行 `npm run test:macros:e2e`。脚本使用临时宏库和专用后台窗口，无需模型。它会实际发送后台键鼠消息，检查输入、原图与多尺度找图、条件分支和停止释放。只验证回放相关功能时，可在 PowerShell 先设置 `$env:RMT_MACRO_PLAYBACK_ONLY='1'`，跳过通用编辑器和托盘检查。
 
@@ -761,7 +760,6 @@ Windows 构建从 Visual Studio C++ 工具链的 `VC\Redist\MSVC` 目录选择�
 | 命令 | 验收范围 |
 | --- | --- |
 | `npm run test:launcher:e2e` | 快捷启动布局、参数预设、任务控制和重启恢复 |
-| `npm run test:assist:e2e` | 本地引用检查、模拟模型的发送范围、差异预览、撤销和失败分析 |
 | `npm run test:reader:e2e` | 轻量文本浏览器的网页读取和查找。先运行 `npm run build:reader` |
 | `npm run test:browser` | 用本机网页检查浏览器操作、取消和会话隔离。先运行 `npm run build:optional` |
 | `npm run test:optional:e2e` | 工作台启用外部插件、拒绝与授权、XLSX 写读和并行浏览器宏。先运行 `npm run build:optional` |
@@ -799,7 +797,6 @@ Windows 构建从 Visual Studio C++ 工具链的 `VC\Redist\MSVC` 目录选择�
 
 单独排查功能键时，运行 `npm run test:record:probe`。在提示后的 18 秒内将本次测试的 Recorder 窗口切到前台，随后不要操作键鼠。脚本先在录制前测试 F8，录制中再对照 F7 和 F8。只有接收窗口收到按下事件、录制结果保存了两个正确的按键才算通过。使用发布版时可先在 PowerShell 中设置 `$env:RMT_WORKBENCH_EXE=(Resolve-Path target/release/rmt-workbench.exe).Path`。
 
-运行 `npm run test:organize:e2e`，使用独立配置、本机模拟模型和测试插件验证录制整理、发送范围、取消、插入与还原。测试不会向其他应用发送键鼠输入。
 
 `npm run test:uia:e2e` 会在专用程序中测试定位、备用顺序和控件调用。需要实测整个桌面的查图、找色及 OCR 时，在 PowerShell 中先设置 `$env:RMT_TARGET_DESKTOP='1'`，并保持桌面解锁、已安装 Windows OCR。测试仅保存生成的模板，不保存桌面截图。
 
@@ -823,7 +820,7 @@ Windows 构建从 Visual Studio C++ 工具链的 `VC\Redist\MSVC` 目录选择�
 
 独立验证 MCP 时，调试构建完成后运行 `node conformance/mcp-interop.mjs --debug`，使用独立客户端逐个检查预装包。该命令在 PowerShell 下也能直接传入调试参数。`npm run test:mcp:e2e` 启动真实工作台与外部测试服务，检查手动启用、拒绝、授权、工具列表变更、断线重连和中途崩溃后的调用次数。
 
-`npm run test:plugins:e2e` 使用临时插件检查信任、手动与自动加载技能、本次对话授权、跨对话隔离、重启保留长期授权、撤销、禁止使用和停用。
+`npm run test:plugins:e2e` 使用临时插件检查宏动作声明、独立服务实例和运行结束后的回收。
 
 执行 `npm run package:windows` 构建发布版，在 `dist\` 生成包含预装插件的工作台整包，并在 `dist\plugins\` 按各自版本生成独立插件压缩包。
 

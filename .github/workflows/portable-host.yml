@@ -41,4 +41,4 @@ jobs:
       # of the interactive desktop and physical input tests.
       - name: Exercise two independent v1 consumers on Windows
         if: runner.os == 'Windows'
-        run: cargo test --locked --offline -p rmt-macro-service -p rmt-ai-service --test consumer
+        run: cargo test --locked --offline -p rmt-macro-service --test consumer

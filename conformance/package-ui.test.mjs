@@ -51,8 +51,8 @@ test('standalone UI package only ships declared files and stays out of the host'
   const shell=contents(path.join(dir,'rmt-workbench-ui.zip'))
   assert(shell.includes('views/window.js')&&shell.includes('styles/shell.css')&&shell.includes('updates.js'))
   assert(!shell.some(file=>file.startsWith('workspace-')||file==='workspace.html'||file.includes('sdk/')||file==='protocol.js'))
-  for(const id of ['chat','macro']){
-    const workspace=contents(id==='chat'?buildWorkspace(root,id):path.join(dir,'rmt-'+id+'.zip'))
+  for(const id of ['macro']){
+    const workspace=contents(path.join(dir,'rmt-'+id+'.zip'))
     assert(workspace.includes('workspace-theme.js')&&workspace.includes('workspace-layout.js'))
     assert(!workspace.includes('shell.js'))
   }
@@ -79,7 +79,7 @@ test('workbench packages use the same tool and reject files outside the manifest
 test('each workspace passes its own version check and builds in a source tree with no shell',t=>{
   const dir=mkdtempSync(path.join(tmpdir(),'rmt-ui-thin-'))
   t.after(()=>rmSync(dir,{recursive:true,force:true}))
-  for(const id of ['macro','chat']){
+  for(const id of ['macro']){
     const zip=buildWorkspace(dir,id)
     const names=contents(zip)
     assert(names.includes('ui-platform.js')&&names.includes('workspace-layout.js'))
@@ -93,9 +93,9 @@ test('each workspace passes its own version check and builds in a source tree wi
 test('only actual consumers follow changes to UI implementation and adapters',async t=>{
   const dir=mkdtempSync(path.join(tmpdir(),'rmt-ui-inputs-'))
   t.after(()=>rmSync(dir,{recursive:true,force:true}))
-  copySources(dir,['macro','chat','workbench','task-center'])
+  copySources(dir,['macro','workbench','task-center'])
   const {releaseSources,sourceInventory}=await import(pathToFileURL(path.join(dir,'tools/release-sources.mjs')))
-  const names=['rmt-macro','rmt-chat','rmt-workbench-ui','rmt-task-center']
+  const names=['rmt-macro','rmt-workbench-ui','rmt-task-center']
   const hash=()=>names.map(only=>releaseSources(sourceInventory({only})).get(only).sha256)
   function affects(file,expected){
     const before=hash()
@@ -106,10 +106,10 @@ test('only actual consumers follow changes to UI implementation and adapters',as
   affects('packs/workbench/shell.js',['rmt-workbench-ui'])
   affects('packs/workbench/styles/journal.css',['rmt-workbench-ui'])
   affects('packs/workbench/ui-platform.js',['rmt-workbench-ui'])
-  affects('ui/kit/ui-controls.js',names.slice(0,3))
-  affects('ui/kit/styles/base.css',names.slice(0,3))
-  affects('ui/kit/ui-platform.js',names.slice(0,2))
-  affects('ui/kit/workspace.html',names.slice(0,2))
+  affects('ui/kit/ui-controls.js',names.slice(0,2))
+  affects('ui/kit/styles/base.css',names.slice(0,2))
+  affects('ui/kit/ui-platform.js',names.slice(0,1))
+  affects('ui/kit/workspace.html',names.slice(0,1))
   affects('packs/macro/main.js',['rmt-macro'])
 })
 

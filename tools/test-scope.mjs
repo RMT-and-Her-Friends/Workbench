@@ -53,12 +53,6 @@ const contracts={
   'workbench':['workbench-sdk','workbench-state','commands','lifecycle','service-bindings','service-contracts'],
   'macro-service':['service-sdk','service-contracts','task-service'],
   'macro-assistance':['service-contracts','service-sdk'],
-  'macro-adapter':['service-contracts','service-sdk','model-settings'],
-  'agent-service':['service-sdk','service-contracts','task-service'],
-  'ai-service':['service-sdk','service-contracts','task-service'],
-  'model-service':['service-sdk','service-contracts','model-settings'],
-  'model-settings':['model-settings','workbench-sdk','package-ui'],
-  'model-transport':['model-settings'],
 }
 const frontend=Object.keys(JSON.parse(readFileSync(path.join(root,'packs/frontend.json'))))
 const isTest=file=>file.endsWith('.test.mjs')
