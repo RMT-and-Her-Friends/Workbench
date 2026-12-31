@@ -7,6 +7,7 @@ use crate::services::{Delivery, Hub, Report};
 use rmt_workbench::{deployment::Job, session::Session};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
@@ -101,6 +102,7 @@ impl Condition {
 #[derive(Clone, Copy)]
 enum Method {
     List,
+    Alias,
     Invoke,
     Status,
     Start,
@@ -116,6 +118,40 @@ enum Method {
     Control,
 }
 
+impl Method {
+    // 启停会话和管理命令目录使用保留的完整方法名。别名不能改变输入循环的生命周期。
+    fn platform(self, name: &str) -> Option<Value> {
+        match self {
+            Self::List | Self::Invoke | Self::Alias | Self::Start | Self::Exit => None,
+            _ => Some(json!({"scope":"platform","operation":name})),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Invocation {
+    target: Value,
+    #[serde(default)]
+    params: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Alias {
+    name: String,
+    target: Value,
+}
+
+fn platform_name(target: &Value) -> Option<&'static str> {
+    let operation = target["operation"].as_str()?;
+    COMMANDS
+        .iter()
+        .find_map(|(name, method, _label, _condition)| {
+            (*name == operation && method.platform(name).as_ref() == Some(target)).then_some(*name)
+        })
+}
+
 const COMMANDS: &[(&str, Method, &str, Condition)] = &[
     (
         "commands.list",
@@ -126,8 +162,14 @@ const COMMANDS: &[(&str, Method, &str, Condition)] = &[
     (
         "commands.invoke",
         Method::Invoke,
-        "调用已就绪的后台服务只读命令",
-        Condition::Running,
+        "调用指定平台命令或后台服务只读查询",
+        Condition::Always,
+    ),
+    (
+        "commands.alias",
+        Method::Alias,
+        "设置或移除本次会话的命令别名",
+        Condition::Session,
     ),
     (
         "host.status",
@@ -209,6 +251,7 @@ struct Management {
     tasks: tasks::Registry,
     catalog: Catalog,
     running: Option<Running>,
+    aliases: BTreeMap<String, Value>,
 }
 
 impl Management {
@@ -216,12 +259,63 @@ impl Management {
         Ok(Self {
             home: home.to_owned(),
             running: None,
+            aliases: BTreeMap::new(),
             tasks: tasks::Registry::open(home, || {}),
             catalog: Catalog::load(home, &bundled, None)?,
             bundled,
         })
     }
-    fn execute(&mut self, command: Command, session: bool) -> Result<Value, String> {
+    fn alias(&mut self, params: Value) -> Result<Value, String> {
+        let Alias { name, target } =
+            serde_json::from_value(params).map_err(|_| "请指定别名和完整命令目标。")?;
+        if name.is_empty()
+            || name.len() > 128
+            || !name
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err("别名只能使用文字、数字、短横线和下划线。".into());
+        }
+        if target.is_null() {
+            return Ok(json!({"removed":self.aliases.remove(&name).is_some()}));
+        }
+        if self.aliases.len() >= 128 || self.aliases.contains_key(&name) {
+            return Err("别名已存在或已达上限，请先解除旧别名。".into());
+        }
+        if platform_name(&target).is_none()
+            && !self.running.as_ref().is_some_and(|runtime| {
+                runtime
+                    .hub
+                    .queries()
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(|row| row["target"] == target))
+            })
+        {
+            return Err("请从当前目录选择完整的命令目标。".into());
+        }
+        self.aliases.insert(name.clone(), target.clone());
+        Ok(json!({"name":name,"target":target}))
+    }
+    fn execute(&mut self, mut command: Command, session: bool) -> Result<Value, String> {
+        if command.method == "commands.invoke" {
+            let Invocation { target, params } =
+                serde_json::from_value(command.params).map_err(|_| "请提供命令目标和参数。")?;
+            let target = if let Some(alias) = target.as_str() {
+                self.aliases
+                    .get(alias)
+                    .cloned()
+                    .ok_or("本次会话没有该别名。")?
+            } else {
+                target
+            };
+            if let Some(name) = platform_name(&target) {
+                command.method = name.to_owned();
+                command.params = params;
+            } else {
+                // 服务目标沿用原连接的完整身份。调用时由服务中心重新核对。
+                command.params = json!({"target":target,"params":params});
+            }
+        }
         let (_, method, _, condition) = COMMANDS
             .iter()
             .find(|r| r.0 == command.method)
@@ -239,6 +333,12 @@ impl Management {
                 for (name, method, description, condition) in COMMANDS {
                     let reason = condition.check(session, running).err();
                     let mut row = json!({"method":name,"description":description,"available":reason.is_none(),"reason":reason});
+                    if let Some(target) = method.platform(name) {
+                        row["target"] = target;
+                    }
+                    if matches!(method, Method::Alias) {
+                        row["aliases"] = json!(self.aliases);
+                    }
                     if matches!(method, Method::Invoke)
                         && let Some(runtime) = &self.running
                     {
@@ -248,6 +348,7 @@ impl Management {
                 }
                 Ok(Value::Array(rows))
             }
+            Method::Alias => self.alias(command.params),
             Method::Invoke => self
                 .running
                 .as_mut()

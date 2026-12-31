@@ -61,17 +61,31 @@ assert.equal(unavailable.status,1)
 assert.match(JSON.parse(unavailable.stdout).error,/host\.start/)
 assert.equal(existsSync(path.join(home,'webview')),false)
 
+{
+  const target={scope:'platform',operation:'host.status'}
+  const arg={target:'状态'}
+  const [catalog,bind,direct,through,removed,after]=exchangeCommands([['commands.list'],['commands.alias',{name:'状态',target}],['commands.invoke',{target}],['commands.invoke',arg],['commands.alias',{name:'状态',target:null}],['commands.invoke',arg]])
+  assert.deepEqual(catalog.result.find(item=>item.method==='host.status').target,target)
+  assert.equal(bind.error,undefined)
+  assert.equal(through.result.mode,'headless')
+  assert.deepEqual(direct.result,through.result)
+  assert.ok(removed.result)
+  assert.ok(after.error)
+  console.log('平台完整目标、中文别名、解除别名均通过')
+}
 // 普通独立插件仅安装到本次临时资料。管理入口必须先给出可核对的安装修订。
 const name='text-utils'
 cpSync(new URL('../packs/examples/text-utils/',import.meta.url),path.join(home,'plugins',name),{recursive:true})
-function manage(...frames){
+function exchangeCommands(frames){
   const input=frames.map(([method,params],id)=>JSON.stringify({id,method,params})).join('\n')+'\n'
   const processResult=spawnSync(path.join(root,'rmt-workbench.exe'),['--headless'],{
     cwd:root,input,encoding:'utf8',timeout:12000,windowsHide:true,env:{...process.env,RMT_WORKBENCH_HOME:home}
   })
   assert.equal(processResult.status,0,processResult.stderr)
-  return processResult.stdout.trim().split(/\r?\n/).map(line=>{
-    const reply=JSON.parse(line)
+  return processResult.stdout.trim().split(/\r?\n/).map(line=>JSON.parse(line))
+}
+function manage(...frames){
+  return exchangeCommands(frames).map(reply=>{
     assert.ok(!reply.error,reply.error)
     return reply.result
   })
@@ -160,6 +174,8 @@ try{
   assert.equal(target.service,'echo')
   const params={text:'独立服务'}
   assert.deepEqual(await ask('commands.invoke',{target,params}),{text:'已收到 独立服务'})
+  await ask('commands.alias',{name:'回声',target})
+  assert.deepEqual(await ask('commands.invoke',{target:'回声',params}),{text:'已收到 独立服务'})
   assert.match((await exchange('commands.invoke',{target,params:{text:7}})).error,/参数/)
   assert.ok((await exchange('commands.invoke',{target:{...target,operation:'say'},params})).error)
   console.log('独立服务只读命令经契约发现、调用和参数校验通过')
