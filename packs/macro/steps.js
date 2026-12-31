@@ -1,6 +1,6 @@
 import {stepDefaults} from './action-defaults.js'
 import {h,icon} from '../../sdk/core.js'
-import {bindingIssue,offerDefinition,savedDefinition,toolIdentity as identity} from './tool-definition.js'
+import {captureForm,offlineForm,bindingIssue,offerDefinition,savedDefinition,toolIdentity as identity} from './tool-definition.js'
 import {windowLabel} from './window.js'
 import {tool,notify,confirmAction} from '../../sdk/workspace.js'
 import {copySteps} from './expand.js'
@@ -103,8 +103,12 @@ export function recordingNames(steps){
   return names
 }
 export const canProbe=s=>s?.readOnly&&s.macro?.trigger?.mode==='poll'&&s.macro.condition&&!s.flow
-export const toolNode=(s,id)=>({id,kind:'tool',title:s.title||s.rawName,plugin:s.plugin,server:s.server,
-  rawName:s.rawName,definition:savedDefinition(s),args:defaults(s)})
+export function toolNode(s,id){
+  const node={id,kind:'tool',title:s.title||s.rawName,plugin:s.plugin,server:s.server,
+    rawName:s.rawName,definition:savedDefinition(s),args:defaults(s)}
+  captureForm(node,s)
+  return node
+}
 function availableName(vars,base,prefix=''){
   let name=base,i=1
   while(vars.some(v=>v.name===prefix+name))name=base+(++i)
@@ -517,6 +521,8 @@ function reviewDefinition(n,spec,accept){
       if(removeProbe)delete n.probe
     }
     n.definition=savedDefinition(spec)
+    delete n.actionForm
+    captureForm(n,spec)
     accept()
   })
 }
@@ -568,11 +574,34 @@ export function editor({uuid,change,render,current,pickers,openMacro,lookupMacro
     if(selected){
       if(offerDefinition(n.probe,selected))panel.append(reviewDefinition(n.probe,selected,()=>{change();render()}))
       panel.append(fields(n.probe,selected,edit,pickers))
-    }else panel.append(unavailable(n.probe))
+    }else panel.append(unavailable(n.probe,edit))
     return panel
   }
-  function unavailable(n){
-    return h('div','',h('p','',n.plugin+' / '+n.rawName+' · 原参数已保留'),h('pre','',JSON.stringify(n.args,null,2)))
+  function unavailable(n,edit,replace=false){
+    const spec=offlineForm(n)
+    const panel=h('div','',h('p','',n.plugin+' / '+n.rawName+' · '+(spec?'离线声明，仅供参考':'无可核实的声明')+' · 参数未校验'))
+    if(spec){
+      const {properties,required}=spec.parameters
+      for(const [key,rule] of Object.entries(properties)){
+        panel.append(h('div','',key+(required.includes(key)?'（必填）':'')+' '+JSON.stringify(rule)))
+      }
+    }
+    const raw=h('textarea')
+    raw.rows=8
+    raw.ariaLabel='高级编辑原始参数'
+    raw.value=JSON.stringify(n.args,null,2)
+    panel.append(raw,button('apply-offline-args','应用未校验的参数',()=>{
+      let args
+      try{args=JSON.parse(raw.value)}catch{return notify('参数不是有效的 JSON。')}
+      if(!args||typeof args!=='object'||Array.isArray(args))return notify('参数需要是 JSON 对象。')
+      n.args=args
+      edit()
+      render()
+    }))
+    if(spec&&replace&&n.kind==='tool'){
+      panel.append(stepDefaults({node:n,spec,tools:macroTools(),button,validate:validateArgs,commit(){change();render()}}))
+    }
+    return panel
   }
   function create(list,vars,s){
     let n
@@ -675,6 +704,7 @@ export function editor({uuid,change,render,current,pickers,openMacro,lookupMacro
       }
       let previousArgs=n.inheritFields?structuredClone(n.args):null
       const edit=()=>{
+        if((n.kind==='tool'||n.kind==='flow')&&!n.actionForm)captureForm(n,spec)
         if(previousArgs&&n.inheritFields){
           n.inheritFields=n.inheritFields.filter(k=>JSON.stringify(n.args[k])===JSON.stringify(previousArgs[k]))
           if(!n.inheritFields.length)delete n.inheritFields
@@ -803,12 +833,12 @@ export function editor({uuid,change,render,current,pickers,openMacro,lookupMacro
           if(spec.flow?.probe===true){
             const panel=probeEditor(n,data,edit)
             if(panel)body.append(panel)
-          }else if(removed)body.append(unavailable(n.probe))
+          }else if(removed)body.append(unavailable(n.probe,edit))
           body.append(n.kind==='flow'?flowOptions(n,row,edit,sidebar.refreshVariables):row)
           if(n.kind==='tool')body.append(failureEditor(n,condition(spec),edit,evidenceAware?.()))
         }else{
-          body.append(unavailable(n))
-          if(n.probe)body.append(unavailable(n.probe))
+          body.append(unavailable(n,edit,true))
+          if(n.probe)body.append(unavailable(n.probe,edit))
         }
       }
       const undoHost=folder||comment?card:card.querySelector('.mc-body')

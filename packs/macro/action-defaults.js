@@ -1,4 +1,4 @@
-import {savedDefinition} from './tool-definition.js'
+import {captureForm,savedDefinition} from './tool-definition.js'
 import {h} from '../../sdk/core.js'
 
 export const bindingKey=spec=>JSON.stringify([spec.plugin,spec.server,spec.rawName,savedDefinition(spec)])
@@ -47,12 +47,33 @@ export function stepDefaults({node,spec,library,item,tools,commit,validate,butto
   }
   for(const other of tools.filter(t=>t!==spec&&!t.blocked&&!t.flow&&sameContract(spec,t)&&bindingKey(t)!==bindingKey(spec))){
     const target=h('details','',h('summary','','切换至 '+other.plugin+' / '+other.server+' / '+other.rawName))
-    const replacement={...node,plugin:other.plugin,server:other.server,rawName:other.rawName,definition:savedDefinition(other),title:other.title||other.rawName}
-    delete replacement.inheritFields
-    const problem=validate(replacement,other)
+    const reviewed=pretty([bindingKey(node),node.args,node.inheritFields,bindingKey(other)])
+    const replacement={plugin:other.plugin,server:other.server,rawName:other.rawName,definition:savedDefinition(other),title:other.title||other.rawName}
+    captureForm(replacement,other)
+    const fields=other.parameters?.properties??{}
+    const unknown=Object.keys(node.args).filter(k=>!Object.hasOwn(fields,k))
+    const problem=unknown.length&&other.parameters?.additionalProperties===false?
+      '新定义不接受以下字段，请先处理：'+unknown.join('、'):validate({...node,...replacement},other)
+    const keys=new Set([...Object.keys(spec.parameters?.properties??{}),...Object.keys(fields)])
+    for(const key of keys){
+      const describe=s=>{
+        const p=s.parameters
+        if(!Object.hasOwn(p?.properties??{},key))return '未声明'
+        const rule=p.properties[key]
+        return (rule?.type??'任意')+(p.required?.includes(key)?' 必填':' 可选')+(Object.hasOwn(rule??{},'default')?' 有默认值':'')
+      }
+      const from=describe(spec),to=describe(other)
+      if(from!==to)target.append(h('p','',key+' · '+from+' → '+to))
+    }
+    if(unknown.length&&!problem)target.append(h('p','','新定义未声明以下字段，请核对其含义：'+unknown.join('、')))
     target.append(h('p','','保留以下参数为独立值，重新核对目标与授权。声明的契约相同，尚未验证行为。'),h('pre','',pretty(node.args)))
     if(problem)target.append(h('p','',problem))
     else target.append(button('switch-provider','确认切换本步骤',()=>{
+      if(reviewed!==pretty([bindingKey(node),node.args,node.inheritFields,bindingKey(other)])){
+        target.append(h('p','','参数或定义已变更，请重新打开步骤核对。'))
+        return
+      }
+      delete node.actionForm
       Object.assign(node,replacement)
       delete node.inheritFields
       commit()

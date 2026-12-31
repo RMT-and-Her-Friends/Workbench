@@ -27,3 +27,30 @@ test('拒绝仅同名或跨主版本的替换，缺少原提供方不借用其�
   const draft={settings:scope({delay:0}),items:[]}
   assert.equal(effective(draft,null,{...spec,plugin:'p2'},'delay').value,500)
 })
+
+import {stepDefaults} from '../packs/macro/action-defaults.js'
+import {validateArgs} from '../packs/macro/fields.js'
+test('提供方切换拒绝未知设备字段和预览后变更的参数，确认才替换',t=>{
+  const original=globalThis.document
+  t.after(()=>{if(original)globalThis.document=original;else delete globalThis.document})
+  globalThis.document={createElement:()=>({append(){}})}
+  const source={...spec,macro:{actionContract:spec.macro.actionContract}}
+  const node={kind:'tool',plugin:'p',server:'s',rawName:'key',definition:'v1',args:{backend:'A'}}
+  const other={...source,plugin:'other',parameters:{properties:{},additionalProperties:false}}
+  function preview(){
+    let accept
+    stepDefaults({node,spec:source,tools:[other],validate:validateArgs,commit(){},
+      button(role,label,click){if(role==='switch-provider')accept=click}})
+    return accept
+  }
+  assert.equal(preview(),undefined)
+  other.parameters.properties.backend={type:'string'}
+  const stale=preview()
+  node.args.backend='B'
+  stale()
+  assert.equal(node.plugin,'p')
+  preview()()
+  assert.equal(node.plugin,'other')
+  assert.equal(node.actionForm.plugin,'other')
+  assert.equal(node.args.backend,'B')
+})

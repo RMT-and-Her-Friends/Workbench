@@ -538,3 +538,34 @@ fn paused_parent_keeps_sync_values_and_starts_one_fresh_async_worker() {
     );
     client.finish();
 }
+
+#[test]
+fn offline_form_survives_restart_without_becoming_a_provider() {
+    let home = Home::new();
+    let stamp = &"a".repeat(64);
+    let mut client = Client::connect(&home, stamp);
+    let revision = client.request("open", Value::Null).unwrap()["revision"].clone();
+    let step = json!({"kind":"tool","id":"missing","plugin":"absent","server":"s",
+        "rawName":"type","definition":"d","args":{"text":"原值"},
+        "actionForm":{"plugin":"absent","server":"s","rawName":"type","definition":"d",
+        "parameters":{"properties":{"text":{"type":"string"}},"required":["text"]}}});
+    client
+        .request(
+            "put",
+            json!({"revision":revision,"referenceVersion":2,
+        "library":{"version":1,"items":[{"kind":"macro","id":"demo","name":"离线","steps":[step]}]},
+        "created":["demo"]}),
+        )
+        .unwrap();
+    drop(client);
+    let mut client = Client::connect(&home, stamp);
+    let book = client.request("open", Value::Null).unwrap();
+    assert_eq!(book["library"]["items"][0]["steps"][0], step);
+    client
+        .request(
+            "run",
+            json!({"id":"offline","macroId":"demo","revision":book["revision"]}),
+        )
+        .unwrap_err();
+    assert!(client.tasks.is_empty());
+}

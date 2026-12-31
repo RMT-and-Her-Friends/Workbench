@@ -1,3 +1,4 @@
+import {offlineForm} from './tool-definition.js'
 import {definitionIssue} from './action.js'
 import {predicateIssue} from './predicate.js'
 import {targetIssue} from './target.js'
@@ -327,6 +328,7 @@ function portableSteps(nodes,dependency,newId){
       case 'tool':case 'flow':
         requireValid(text(n.plugin)&&text(n.server)&&text(n.rawName)&&object(n.args))
         copy('title plugin server rawName definition args saveAs')
+        {const form=offlineForm(n);if(form)out.actionForm=form}
         if(n.kind==='tool'&&n.failure!=null){
           complete(n.failure)
           out.failure=pick(n.failure,'retries delayMs timeoutMs ignore continueOnUnknown requireMatch')
