@@ -81,7 +81,7 @@ if(!binary.includes('RMT-DISTRIBUTION-TEST-V1')||!binary.includes('RMT-ARCHITECT
   throw Error('需要带有独立审批测试通道的调试构建，已停止窗口验收')
 Object.assign(env,{RMT_WORKBENCH_EXE:exe,RMT_TEST_DISTRIBUTION:'1',RMT_REVIEW_FIXTURES:'1'})
 const suites=['execution-grants','independent-plugin','delegation','operation-evidence','errors','service-scheduling','service-bindings','workspace-resilience','service-replacement','platform','compact-shell','workspace-plugins',
-  'recovery','drafts','task-center','task-plugin','trigger-gate','macro-access','macro-snapshot','macro-archive','macro-move','macro-upgrade','source-policy','journal','compatibility','flows','ai','ai-tools','ai-recovery','plugins','local-advisors','model-settings','assist']
+  'recovery','drafts','task-center','task-plugin','trigger-gate','macro-access','macro-snapshot','macro-archive','macro-providers','macro-move','macro-upgrade','source-policy','journal','compatibility','flows','ai','ai-tools','ai-recovery','plugins','local-advisors','model-settings','assist']
 const suite=env.RMT_TEST_SUITE
 const selected=suite?suite.split(','):suites
 for(const name of selected)if(!suites.includes(name))throw Error('未知验收场景 '+name)

@@ -599,7 +599,7 @@ export function editor({uuid,change,render,current,pickers,openMacro,lookupMacro
       render()
     }))
     if(spec&&replace&&n.kind==='tool'){
-      panel.append(stepDefaults({node:n,spec,tools:macroTools(),button,validate:validateArgs,commit(){change();render()}}))
+      panel.append(stepDefaults({node:n,spec,tools:macroTools,button,validate:validateArgs,commit(){change();render()}}))
     }
     return panel
   }
@@ -855,7 +855,7 @@ export function editor({uuid,change,render,current,pickers,openMacro,lookupMacro
           body.append(data)
           if(n.kind==='tool'&&current){
             const {library,item}=current()
-            body.append(stepDefaults({node:n,spec,library,item,tools:macroTools(),button,validate:validateArgs,commit(){change();render()}}))
+            body.append(stepDefaults({node:n,spec,library,item,tools:macroTools,button,validate:validateArgs,commit(){change();render()}}))
           }
           if(spec.flow?.probe===true){
             const panel=probeEditor(n,data,edit)

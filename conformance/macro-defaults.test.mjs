@@ -24,6 +24,10 @@ test('拒绝仅同名或跨主版本的替换，缺少原提供方不借用其�
   assert.equal(sameContract(spec,{rawName:spec.rawName,macro:{}}),false)
   assert.equal(sameContract(spec,{...spec,plugin:'p2'}),true)
   assert.equal(sameContract(spec,{macro:{actionContract:{...spec.macro.actionContract,major:2}}}),false)
+  for(const invalid of [{publisher:1,id:1,major:1},{publisher:' ',id:'x',major:1},{publisher:'p',id:'x',major:2**54}]){
+    const bad={macro:{actionContract:invalid}}
+    assert.equal(sameContract(bad,bad),false)
+  }
   const draft={settings:scope({delay:0}),items:[]}
   assert.equal(effective(draft,null,{...spec,plugin:'p2'},'delay').value,500)
 })
@@ -37,14 +41,29 @@ test('提供方切换拒绝未知设备字段和预览后变更的参数，确�
   const source={...spec,macro:{actionContract:spec.macro.actionContract}}
   const node={kind:'tool',plugin:'p',server:'s',rawName:'key',definition:'v1',args:{backend:'A'}}
   const other={...source,plugin:'other',parameters:{properties:{},additionalProperties:false}}
-  function preview(){
+  function preview(tools=[other]){
     let accept
-    stepDefaults({node,spec:source,tools:[other],validate:validateArgs,commit(){},
+    stepDefaults({node,spec:source,tools,validate:validateArgs,commit(){},
       button(role,label,click){if(role==='switch-provider')accept=click}})
     return accept
   }
   assert.equal(preview(),undefined)
   other.parameters.properties.backend={type:'string'}
+  const revoked=preview()
+  other.blocked=true
+  revoked()
+  assert.equal(node.plugin,'p','确认前撤权不能切换')
+  other.blocked=false
+  let entries=[other]
+  const missing=preview(()=>entries)
+  entries=[]
+  missing()
+  assert.equal(node.plugin,'p','确认前停用不能切换')
+  entries=[other]
+  const revised=preview(()=>entries)
+  entries=[{...other,parameters:{properties:{backend:{type:'string',enum:['X']}}}}]
+  revised()
+  assert.equal(node.plugin,'p','确认前参数约束改变不能切换')
   const stale=preview()
   node.args.backend='B'
   stale()

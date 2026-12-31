@@ -12,7 +12,7 @@ export function workspaceManagement(app){
     await wait(target+'?.getClientRects().length&&!'+target+'.disabled')
     await ui(target+'.click();true')
   }
-  const toggle=async(name,enabled)=>{
+  const toggle=async(name,enabled,expectedImpact)=>{
     const root='document.querySelector(".update-row[data-plugin='+name+']")'
     const action=enabled?'enable':'disable'
     const btn=id=>root+'?.querySelector("[data-role=updates-'+id+']")'
@@ -20,7 +20,11 @@ export function workspaceManagement(app){
     await click('updates')
     await wait(btn(action)+'?.getClientRects().length&&!'+btn(action)+'.disabled')
     await ui(btn(action)+'.click();true')
-    if(enabled)await click('updates-confirm')
+    if(!enabled&&expectedImpact){
+      await wait(role('updates-impact')+'?.getClientRects().length')
+      assert.ok((await ui(role('updates-impact')+'.textContent')).includes(expectedImpact))
+    }
+    if(enabled||expectedImpact)await click('updates-confirm')
     await wait(btn(enabled?'disable':'enable')+'?.getClientRects().length')
     await click('updates-close')
   }

@@ -25,7 +25,9 @@ export function setField(args,key,value){
 }
 export function sameContract(a,b){
   const x=a.macro?.actionContract,y=b.macro?.actionContract
-  return !!(x?.publisher&&x.id&&Number.isInteger(x.major)&&x.major>0&&y?.publisher===x.publisher&&y.id===x.id&&y.major===x.major)
+  const valid=value=>typeof value==='string'&&value.length>0&&value===value.trim()&&!/[\x00-\x1f\x7f]/.test(value)
+  return valid(x?.publisher)&&valid(x.id)&&Number.isSafeInteger(x.major)&&x.major>0&&
+    y?.publisher===x.publisher&&y.id===x.id&&y.major===x.major
 }
 export function stepDefaults({node,spec,library,item,tools,commit,validate,button}){
   const panel=h('details','mt-inherit',h('summary','','执行提供方与参数来源'))
@@ -46,9 +48,14 @@ export function stepDefaults({node,spec,library,item,tools,commit,validate,butto
     })
     panel.append(h('div','mt-line',text,toggle))
   }
-  for(const other of tools.filter(t=>t!==spec&&!t.blocked&&!t.flow&&sameContract(spec,t)&&bindingKey(t)!==bindingKey(spec))){
+  const catalog=typeof tools==='function'?tools:()=>tools
+  for(const other of catalog().filter(t=>t!==spec&&!t.blocked&&!t.flow&&sameContract(spec,t)&&bindingKey(t)!==bindingKey(spec))){
     const target=h('details','',h('summary','','切换至 '+other.plugin+' / '+other.server+' / '+other.rawName))
-    const reviewed=pretty([bindingKey(node),node.args,node.inheritFields,bindingKey(other)])
+    const snapshot=t=>pretty([bindingKey(node),node.args,node.drafts,node.inheritFields,bindingKey(t),
+      t.definition,t.parameters,t.macro,t.readOnly,t.localOnly,t.destructive])
+    const reviewed=snapshot(other)
+    const contract=other.macro.actionContract
+    target.append(h('p','','契约声明 · '+contract.publisher+' / '+contract.id+' v'+contract.major))
     const replacement={plugin:other.plugin,server:other.server,rawName:other.rawName,definition:savedDefinition(other),title:other.title||other.rawName}
     captureForm(replacement,other)
     const fields=other.parameters?.properties??{}
@@ -61,16 +68,21 @@ export function stepDefaults({node,spec,library,item,tools,commit,validate,butto
         const p=s.parameters
         if(!Object.hasOwn(p?.properties??{},key))return '未声明'
         const rule=p.properties[key]
-        return (rule?.type??'任意')+(p.required?.includes(key)?' 必填':' 可选')+(Object.hasOwn(rule??{},'default')?' 有默认值':'')
+        return (rule?.type??'任意')+(p.required?.includes(key)?' 必填':' 可选')+
+          (Object.hasOwn(rule??{},'default')?' 默认 '+pretty(rule.default):'')+
+          (rule?.enum?' 可选 '+pretty(rule.enum):'')+
+          (rule?.minimum!=null?' 最小 '+rule.minimum:'')+(rule?.maximum!=null?' 最大 '+rule.maximum:'')+
+          (rule?.minLength!=null?' 最短 '+rule.minLength:'')+(rule?.maxLength!=null?' 最长 '+rule.maxLength:'')
       }
       const from=describe(spec),to=describe(other)
       if(from!==to)target.append(h('p','',key+' · '+from+' → '+to))
     }
     if(unknown.length&&!problem)target.append(h('p','','新定义未声明以下字段，请核对其含义：'+unknown.join('、')))
     target.append(h('p','','保留以下参数为独立值，重新核对目标与授权。声明的契约相同，尚未验证行为。'),h('pre','',pretty(node.args)))
-    if(problem)target.append(h('p','',problem))
-    else target.append(button('switch-provider','确认切换本步骤',()=>{
-      if(reviewed!==pretty([bindingKey(node),node.args,node.inheritFields,bindingKey(other)])){
+    if(problem)target.append(h('p','','参数核对未通过 · '+problem))
+    else target.append(h('p','','当前参数核对通过，运行前仍需服务验证。'),button('switch-provider','确认切换本步骤',()=>{
+      const candidates=catalog().filter(t=>!t.blocked&&!t.flow&&bindingKey(t)===bindingKey(other)&&sameContract(spec,t)&&snapshot(t)===reviewed)
+      if(candidates.length!==1||validate({...node,...replacement},candidates[0])){
         target.append(h('p','','参数或定义已变更，请重新打开步骤核对。'))
         return
       }

@@ -507,6 +507,8 @@ node tools/sign-release.mjs plugin $zip $key dist/basic.rmtplugin
 
 ## 声明宏动作
 
+同一动作的独立实现可分别在 `toolMetadata["local.rmt.actions.v1"]` 的对应工具上声明 `"macro":true` 和 `"actionContract":{"publisher":"fixture.local","id":"text/echo","major":1}`。示例约定接收字符串 `text`，按原文返回文本，不产生业务写入。发布者与标识为非空字符串，主版本为正安全整数。三个字段完全相同才列为直接替换候选。工具名和服务名可以不同。声明一致不保证行为一致，也不转移原工具授权。确认仅替换该步骤，保留独立参数，重新核实目标工具。
+
 要让宏插件识别某个工具，在 `plugin.json` 中加入以下声明。示例使用 `mcp.json` 中的服务键 `translate` 和该服务返回的工具原名 `translate_text`。工具仍须通过 MCP `tools/list` 提供实际定义。
 
 ```json
