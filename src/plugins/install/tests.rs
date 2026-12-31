@@ -44,6 +44,7 @@ impl Fixture {
             &self.home,
             &self.bundled,
             Some(Change {
+                allow_frontend: None,
                 allow_services: None,
                 wait_id: None,
                 name: p.name,
@@ -203,6 +204,7 @@ fn broken_preferences_pause_plugins_without_overwriting_the_users_choices() {
     let demo = load(None).unwrap().plugins.pop().unwrap();
     let enable = |p: &Plugin| {
         Some(Change {
+            allow_frontend: None,
             allow_services: None,
             wait_id: None,
             name: p.name.clone(),
@@ -739,6 +741,57 @@ fn preview_separates_ui_background_service_and_runtime_tool_discovery() {
 }
 
 #[test]
+fn mixed_installation_restores_only_the_confirmed_contributions() {
+    let f = Fixture::new();
+    let mut doc = service_doc("mixed", "forecast", "1.0.0", "weather");
+    let ext = &mut doc["extensions"]["local.rmt.workbench"];
+    ext["frontend"] = json!({"api":1,"views":["titlebar"],"permissions":["tasks.summary"],"uses":{"navigation":1},"requiresServices":{"forecast":1}});
+    let entry = ext["runtimeService"]["executable"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bytes = zip(doc, &[(&entry, "fixture"), ("main.js", "fixture")]);
+    let preview = f.inspect(&bytes, false).unwrap();
+    let scope = &preview["installScope"];
+    assert_eq!(scope["mixed"], true);
+    assert_eq!(scope["needs"][0]["required"], true);
+    assert_eq!(scope["needs"][1]["required"], false);
+    assert_eq!(scope["offers"][0]["service"], "forecast");
+    f.install(&bytes, false).unwrap();
+    let p = f.plugin();
+    let enable = |ui: bool, services: Vec<String>| {
+        Catalog::load(
+            &f.home,
+            &f.bundled,
+            Some(Change {
+                enabled: true,
+                allow_frontend: Some(ui),
+                allow_services: Some(services),
+                ..Change::disable(p.name.clone(), p.stamp.clone())
+            }),
+        )
+    };
+    let verify = || validate_runtime_entry(&p.root, &p.name, &p.stamp, &f.home);
+    assert!(enable(false, vec![]).is_err());
+    assert!(enable(true, vec!["extra".into()]).is_err());
+    enable(true, vec![]).unwrap();
+    let page = f.plugin();
+    assert!(page.enabled && page.runtime.is_none() && page.frontend.is_some());
+    assert!(verify().is_err());
+    assert!(enable(true, vec!["forecast".into()]).is_err());
+    f.toggle(false);
+    enable(false, vec!["forecast".into()]).unwrap();
+    let native = f.plugin();
+    assert!(native.enabled && native.frontend.is_none() && native.runtime.is_some());
+    assert!(verify().unwrap().channels.is_none());
+    assert!(native.runtime.unwrap().get("channels").is_none());
+    f.toggle(false);
+    enable(true, vec!["forecast".into()]).unwrap();
+    assert!(f.plugin().frontend.is_some());
+    verify().unwrap();
+}
+
+#[test]
 fn frontend_uses_granted_bytes_and_invalidates_changes() {
     let f = Fixture::new();
     let doc = json!({"$schema":SCHEMA,"name":"demo","version":"1.0.0",
@@ -1002,6 +1055,7 @@ fn retired_grants_block_execution_until_an_independently_verified_upgrade() {
                 &f.home,
                 &f.bundled,
                 Some(Change {
+                    allow_frontend: None,
                     allow_services: None,
                     wait_id: None,
                     name: name.into(),
@@ -1152,6 +1206,7 @@ fn selected_service_cannot_be_displaced_by_a_default_or_a_duplicate_source() {
     let change = |name: &str, enabled| {
         let p = catalog.plugins.iter().find(|p| p.name == name).unwrap();
         Some(Change {
+            allow_frontend: None,
             allow_services: None,
             wait_id: None,
             name: p.name.clone(),
@@ -1297,6 +1352,7 @@ fn invalid_delegation_never_hides_a_package_or_restores_execute_permission_on_re
         save_prefs(&f.home, &BTreeMap::from([(name.to_owned(), old.clone())])).unwrap();
         assert!(!f.plugin().enabled);
         let enable = Change {
+            allow_frontend: None,
             allow_services: None,
             wait_id: None,
             name: name.into(),

@@ -56,7 +56,7 @@ impl Plugin {
     }
 
     pub(super) fn trusted(&self, setting: Option<&String>) -> bool {
-        if self.shared_services() {
+        if self.shared_services() || setting.is_some_and(|s| ChannelGrant::valid_record(s)) {
             // These are explicit, revision-bound selections, never written
             // by the default installer. Restore only the selected channels.
             return ChannelGrant::restore(self, setting).is_some();
@@ -88,7 +88,11 @@ impl Plugin {
             || (matches!(self.owner.lineage, Lineage::Distribution)
                 && setting.is_some_and(|value| self.requested_before(value)));
         Some(
-            if proposed && !self.shared_services() && self.assessment.problem.is_none() {
+            if proposed
+                && !self.shared_services()
+                && !self.mixed()
+                && self.assessment.problem.is_none()
+            {
                 Review::Proposed
             } else {
                 Review::Individual
@@ -176,6 +180,7 @@ impl Proposal {
                                 Choice::Run => {
                                     p.pending_review == Some(Review::Proposed)
                                         && !p.shared_services()
+                                        && !p.mixed()
                                         && p.assessment.problem.is_none()
                                 }
                             }

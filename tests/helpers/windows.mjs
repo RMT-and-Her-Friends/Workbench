@@ -395,6 +395,11 @@ function reviewDecision(run,{kind,text}){
     return text.startsWith('允许在本机运行此服务？\n插件　plugin-agent\n提供服务　pluginagent v1\n')&&
       /\n内容指纹　[a-f0-9]{64}(\n|$)/.test(text)
   }
+  if(reviewPipe&&kind==='enable'&&process.env.RMT_TEST_SUITE==='install-preview'&&text.includes('\n插件　mixed-meter\n')){
+    run.reviews.push({kind,text})
+    return /\n内容指纹　[a-f0-9]{64}\n/.test(text)&&
+      (text.includes('仅启用界面，不启动本机服务')||text.includes('提供服务　echo v1\n')&&text.includes('仅启用所选服务，不加载界面'))
+  }
   if(reviewPipe&&kind==='enable'&&(process.env.RMT_TEST_SUITE==='install-preview'||
       ['task-delivery','agent-delivery'].includes(process.env.RMT_TEST_SUITE)&&text.includes('\n插件　task-meter\n'))){
     run.reviews.push({kind,text})

@@ -148,9 +148,55 @@ pub(super) fn validate_policy(runtime: &Value) -> Result<(), String> {
 const PREFIX: &str = "channels.v1/";
 const SELECTION: &str = "请至少选择一项已声明的服务能力，不能重复选择。";
 #[derive(Debug)]
-pub(crate) struct Grant(std::collections::BTreeSet<String>);
+pub(crate) struct Grant {
+    ids: std::collections::BTreeSet<String>,
+    pub(crate) frontend: bool,
+}
+const UI: &str = "frontend.v1/";
+const NATIVE: &str = "native.v1/";
 
 impl Grant {
+    pub(crate) fn ui_only(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    pub(crate) fn scope(
+        plugin: &Plugin,
+        frontend: Option<bool>,
+        ids: Option<&[String]>,
+    ) -> Result<Option<Self>, String> {
+        let Some(frontend) = frontend else {
+            return Self::request(plugin.runtime.as_ref(), ids);
+        };
+        if !plugin.mixed() {
+            return Err(SELECTION.into());
+        }
+        let ids = ids.ok_or(SELECTION)?;
+        if ids.is_empty() {
+            return if frontend {
+                Ok(Some(Self {
+                    ids: Default::default(),
+                    frontend,
+                }))
+            } else {
+                Err(SELECTION.into())
+            };
+        }
+        if !plugin.shared_services() {
+            let spec = plugin.runtime.as_ref().ok_or(SELECTION)?;
+            if ids.len() != 1 || Declaration::get(spec, &ids[0]).is_none() {
+                return Err(SELECTION.into());
+            }
+            return Ok((!frontend).then(|| Self {
+                frontend,
+                ids: ids.iter().cloned().collect(),
+            }));
+        }
+        let mut grant = Self::request(plugin.runtime.as_ref(), Some(ids))?.ok_or(SELECTION)?;
+        grant.frontend = frontend;
+        Ok(Some(grant))
+    }
+
     pub(crate) fn request(
         runtime: Option<&Value>,
         ids: Option<&[String]>,
@@ -172,13 +218,20 @@ impl Grant {
                 return Err(SELECTION.into());
             }
         }
-        Ok(Some(Self(set)))
+        Ok(Some(Self {
+            ids: set,
+            frontend: true,
+        }))
     }
 
     pub(crate) fn encode(&self, stamp: &str) -> String {
+        if self.ui_only() {
+            return format!("{UI}{stamp}");
+        }
+        let prefix = if self.frontend { PREFIX } else { NATIVE };
         format!(
-            "{PREFIX}{stamp}/{}",
-            self.0
+            "{prefix}{stamp}/{}",
+            self.ids
                 .iter()
                 .map(String::as_str)
                 .collect::<Vec<_>>()
@@ -187,7 +240,10 @@ impl Grant {
     }
 
     fn parts(value: &str) -> Option<(&str, Vec<String>)> {
-        let (revision, raw) = value.strip_prefix(PREFIX)?.split_once('/')?;
+        let (revision, raw) = value
+            .strip_prefix(PREFIX)
+            .or_else(|| value.strip_prefix(NATIVE))?
+            .split_once('/')?;
         if !hash(revision) || raw.is_empty() || raw.len() > LIMIT * 65 {
             return None;
         }
@@ -201,25 +257,40 @@ impl Grant {
         Some((revision, ids))
     }
     pub(crate) fn valid_record(value: &str) -> bool {
-        Self::parts(value).is_some()
+        value.strip_prefix(UI).is_some_and(hash) || Self::parts(value).is_some()
     }
 
     pub(crate) fn restore(plugin: &Plugin, setting: Option<&String>) -> Option<Self> {
-        let (stamp, ids) = Self::parts(setting?)?;
+        let value = setting?;
+        if let Some(stamp) = value.strip_prefix(UI) {
+            return (stamp == plugin.stamp && plugin.mixed()).then(|| Self {
+                frontend: true,
+                ids: Default::default(),
+            });
+        }
+        let (stamp, ids) = Self::parts(value)?;
         if stamp != plugin.stamp {
             return None;
         }
-        Self::request(plugin.runtime.as_ref(), Some(&ids))
-            .ok()
-            .flatten()
+        Self::scope(
+            plugin,
+            value.starts_with(NATIVE).then_some(false),
+            Some(&ids),
+        )
+        .ok()
+        .flatten()
     }
 
     pub(crate) fn project(&self, runtime: &mut Value) -> Vec<String> {
+        if self.ui_only() {
+            *runtime = Value::Null;
+            return vec![];
+        }
         let mut denied = Vec::new();
         for key in ["provides", "channels"] {
-            if let Some(entries) = runtime[key].as_object_mut() {
+            if let Some(entries) = runtime.get_mut(key).and_then(Value::as_object_mut) {
                 entries.retain(|id, _| {
-                    if self.0.contains(id) {
+                    if self.ids.contains(id) {
                         return true;
                     }
                     if key == "provides" {
@@ -233,7 +304,7 @@ impl Grant {
     }
 
     pub(crate) fn matches<'a>(&self, ids: impl Iterator<Item = &'a String>) -> bool {
-        self.0.iter().eq(ids)
+        self.ids.iter().eq(ids)
     }
 }
 

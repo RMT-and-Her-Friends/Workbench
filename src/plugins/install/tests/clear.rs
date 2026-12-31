@@ -136,6 +136,7 @@ fn interrupted_retirement_blocks_reactivation_until_the_same_operation_finishes(
         name: p.name.clone(),
         stamp: p.stamp.clone(),
         enabled: true,
+        allow_frontend: None,
         allow_services: None,
         wait_id: None,
     };
