@@ -17,6 +17,9 @@ foreach ($line in $build) {
     if ($LASTEXITCODE -ne 0 -or $listing -notcontains ($tests[$name]+': test')) {
         throw "Missing isolated input test in $name"
     }
+    if ($name -eq 'rmt-input' -and $listing -notcontains 'input::native::desktop::desktop_shared_key_releases_last_holder: test') {
+        throw '缺少并发持有和取消释放验证'
+    }
     $file=$name.Replace('_','-')+'-test.exe'
     Copy-Item -LiteralPath $event.executable -Destination (Join-Path $Destination $file)
     $tests.Remove($name)

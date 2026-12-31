@@ -11,7 +11,7 @@ const labels = {
   template_paths:'模板图片列表', region:'搜索区域', text:'文本', path:'文件路径', cwd:'工作目录',
   command:'命令', query:'搜索内容', content:'内容', old_text:'原文', new_text:'替换为',
   x:'横坐标 X', y:'纵坐标 Y', from_x:'起点 X', from_y:'起点 Y', to_x:'终点 X', to_y:'终点 Y',
-  mode:'输入模式', backend:'输入方式', count:'次数', key:'按键', button:'鼠标键', modifiers:'修饰键',
+  mode:'输入模式', backend:'输入方式', ahi_profile:'AHI 设备组合', count:'次数', key:'按键', button:'鼠标键', modifiers:'修饰键',
   hold_ms:'按住时长 (ms)', interval_ms:'间隔 (ms)', duration_ms:'持续时间 (ms)', steps:'步骤',
   relative:'相对移动', axis:'滚动方向', color:'颜色', tolerance:'色差容许值', similarity:'最低匹配比例',
   grayscale:'灰度匹配', max_results:'最多返回条数', language:'语言', regex:'正则表达式',

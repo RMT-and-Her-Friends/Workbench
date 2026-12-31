@@ -163,6 +163,7 @@ impl Builder<'_> {
                 "template_path",
                 "mode",
                 "backend",
+                "ahi_profile",
             ] {
                 if let Some(value) = args.get(k) {
                     boundary[k] = value.clone();

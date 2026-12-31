@@ -308,6 +308,27 @@ pub fn prepare(
             };
             let mode = choice("mode")?.unwrap_or("foreground");
             let backend = choice("backend")?.unwrap_or("sendinput");
+            let profile = if let Some(value) = args.get("ahi_profile") {
+                if backend != "ahi"
+                    || !fields["ahi_profile"]["enum"]
+                        .as_array()
+                        .is_some_and(|list| list.contains(value))
+                {
+                    return Err("请明确选择 AHI 后端和本机允许的设备组合。".into());
+                }
+                let key = value.as_str().ok_or(BAD)?;
+                if key.len() > 16
+                    || key.is_empty()
+                    || !key
+                        .bytes()
+                        .all(|c| c.is_ascii_digit() || matches!(c, b'K' | b'M' | b'-'))
+                {
+                    return Err(BAD.into());
+                }
+                Some(key)
+            } else {
+                None
+            };
             let route = match (mode, backend) {
                 ("background", "auto" | "window_message")
                     if !matches!(name, "key_chord" | "input_track") =>
@@ -319,7 +340,11 @@ pub fn prepare(
                     "前台 · 真实键鼠\n{}",
                     fields["backend"]["description"].as_str().ok_or(BAD)?
                 ),
-                ("foreground", "sendinput" | "windows_event" | "ahi" | "viiper") => {
+                ("foreground", "ahi") => match profile {
+                    Some(key) => format!("前台 · 真实键鼠 · ahi · 设备组合 {key}"),
+                    None => "前台 · 真实键鼠 · ahi · 本机默认设备".to_owned(),
+                },
+                ("foreground", "sendinput" | "windows_event" | "viiper") => {
                     format!("前台 · 真实键鼠 · {backend}")
                 }
                 _ => return Err("所选输入方式与动作或前后台模式不兼容。".into()),
@@ -544,6 +569,31 @@ pub fn summary(name: &str, v: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn device_consent_is_bound_to_the_selected_profile_and_backend() {
+        let entry = Entry {
+            spec: json!({"name":"press_key","group":"input","approval":true,
+        "parameters":{"required":["window_id","key"],"properties":{
+            "mode":{"enum":["foreground"]},"backend":{"enum":["ahi","viiper","auto"]},
+            "ahi_profile":{"enum":["K1-M11","K2-M12"]}}}}),
+            invoke: std::sync::Arc::new(|_, _| unreachable!()),
+            remember: None,
+        };
+        let windows = HashMap::from([("id".into(), "测试窗口".into())]);
+        let run = |backend: &str, key: &str| {
+            prepare(&entry,&json!({"window_id":"id","key":"A","mode":"foreground","backend":backend,"ahi_profile":key}).to_string(),&windows)
+        };
+        assert!(
+            run("ahi", "K2-M12")
+                .unwrap()
+                .preview
+                .contains("设备组合 K2-M12")
+        );
+        for (backend, key) in [("ahi", "K1-M12"), ("auto", "K1-M11"), ("viiper", "K1-M11")] {
+            assert!(run(backend, key).is_err());
+        }
+    }
 
     #[test]
     fn press_key_escapes_invisible_window_title_without_changing_arguments() {

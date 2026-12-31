@@ -726,6 +726,7 @@ node tools/sign-release.mjs plugin $zip $key dist/basic.rmtplugin
 可选驱动默认关闭。程序不会安装驱动、启动外部服务或从工具参数加载 DLL。只在已准备好依赖的机器上添加对应字段。
 
 - **AHI** 使用 Interception 的输出接口。需另行安装驱动，把与程序架构匹配的 DLL 放在键鼠插件的 `bin\drivers\ahi\interception.dll`。整包中的完整相对路径为 `plugins\rmt-input\bin\drivers\ahi\interception.dll`。例如添加 `"ahi": {"keyboard": 1, "mouse": 11}`，使用前请换成本机实际设备编号。键盘范围 1–10，鼠标范围 11–20，可只配置其中一项。重新插拔后需复核编号。
+- 多组 AHI 设备可在同一配置文件加入 `"ahi_devices":[{"keyboard":2,"mouse":12},{"keyboard":3}]`。在动作中明确选择 `backend: "ahi"` 和 `ahi_profile: "K2-M12"` 或 `"K3-M0"`。K 表示键盘，M 表示鼠标，0 表示该组合没有此类设备。只接受本机逐组列出的组合，不能跨组拼接。旧的 `ahi` 保留为省略组合时的本机默认值。撤掉组合后原步骤需重新核对，不会改用默认设备。编号不保证热插拔后仍代表同一实体。
 - **VIIPER** 需本机已运行 VIIPER 服务并具备 USB/IP 挂载环境。添加 `"viiper": true` 后可选择此方式。服务地址固定为 `127.0.0.1:3242`。需要虚拟设备时按次创建专用总线，结束时尝试清理。若中途断线或无法确认归属，可能留下未清理的总线。
 
 ## 在其他客户端中使用

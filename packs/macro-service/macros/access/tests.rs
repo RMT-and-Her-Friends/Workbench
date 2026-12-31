@@ -428,6 +428,24 @@ fn a_copied_or_unbound_macro_ledger_keeps_prohibitions_but_not_authority() {
 }
 
 #[test]
+fn device_change_is_outside_the_reviewed_input_scope() {
+    let Temp(ref root) = Temp::new();
+    let mut lib = program();
+    let mut ledger = Ledger::for_provider("a".repeat(64), "e".repeat(64));
+    ledger
+        .reconcile(root, &lib, "macro.open", &Value::Null, None)
+        .unwrap();
+    let mut tool = external(Default::default());
+    tool.spec["group"] = json!("input");
+    let tools = [tool];
+    lib["items"][1]["steps"][0]["args"] = json!({"backend":"ahi","ahi_profile":"K1-M11"});
+    let before = ledger.plan(&lib, "parent", &tools, None).unwrap();
+    lib["items"][1]["steps"][0]["args"]["ahi_profile"] = json!("K2-M12");
+    let after = ledger.plan(&lib, "parent", &tools, None).unwrap();
+    assert!(!after.scope.is_subset(&before.scope));
+}
+
+#[test]
 fn automatic_input_requires_a_stop_key_even_inside_a_child() {
     let Temp(ref root) = Temp::new();
     let lib = program();

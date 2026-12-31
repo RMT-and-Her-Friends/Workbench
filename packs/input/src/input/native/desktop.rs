@@ -260,6 +260,48 @@ fn only_guarded_clicks_recheck_the_desktop_before_mouse_down() {
 }
 
 #[test]
+#[ignore = "仅允许在空白 Windows Sandbox 桌面发送 F15"]
+fn desktop_shared_key_releases_last_holder() {
+    assert!(
+        std::env::var("USERNAME")
+            .unwrap()
+            .eq_ignore_ascii_case("WDAGUtilityAccount")
+    );
+    let vk = VIRTUAL_KEY(0x7e);
+    let held = || unsafe { GetAsyncKeyState(vk.0.into()) } < 0;
+    let check = |expected| {
+        let until = Instant::now() + Duration::from_millis(750);
+        while held() != expected && Instant::now() < until {
+            thread::sleep(Duration::from_millis(5))
+        }
+        assert_eq!(held(), expected);
+    };
+    check(false);
+    let (ready, ready_rx) = std::sync::mpsc::channel();
+    let (cancel, cancel_rx) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        let first = scope.spawn(move || {
+            stroke(&Output::SendInput, &[key(vk)], true, || {
+                ready.send(()).unwrap();
+                cancel_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                Err("已取消".into())
+            })
+        });
+        ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        check(true);
+        stroke(&Output::SendInput, &[key(vk)], true, || {
+            cancel.send(()).unwrap();
+            assert_eq!(first.join().unwrap().unwrap_err(), "已取消");
+            thread::sleep(Duration::from_millis(100));
+            check(true);
+            Ok(())
+        })
+        .unwrap();
+    });
+    check(false);
+}
+
+#[test]
 #[ignore = "sends real mouse input on an empty Windows Sandbox desktop"]
 fn desktop_cancel_releases_drag() {
     assert!(
