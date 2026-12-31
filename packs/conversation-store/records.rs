@@ -1,4 +1,5 @@
 //! Compare and publish the chat and its private binding as one record.
+mod exchange;
 mod purge;
 use super::{BAD_CHAT, CHAT_LIMIT, Store, directory, exists, valid_chat, valid_id};
 use crate::native::receipts::{self, Documents, Write};
@@ -35,6 +36,8 @@ struct Metadata {
     // Distinguish identical writes and deletion followed by re-creation.
     nonce: String,
     recipient: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    imported_through: Option<usize>,
     #[serde(default, skip_serializing_if = "Shelf::is_active")]
     shelf: Shelf,
 }
@@ -79,6 +82,7 @@ pub(super) fn valid_digest(value: &str) -> bool {
 }
 
 struct OnDisk {
+    imported_through: Option<usize>,
     shelf: Shelf,
     snapshot: Snapshot,
     legacy: Option<Vec<u8>>,
@@ -97,6 +101,7 @@ fn read_record(path: &Path, id: &str) -> Result<Option<OnDisk>, String> {
     let fields = chat.as_object_mut().ok_or(BAD_CHAT)?;
     let legacy = !fields.contains_key("_host");
     let mut shelf = Shelf::Active;
+    let mut imported_through = None;
     let recipient = match fields.remove("_host") {
         None => None, // Legacy files provide no evidence of the recipient.
         Some(value) => {
@@ -114,13 +119,18 @@ fn read_record(path: &Path, id: &str) -> Result<Option<OnDisk>, String> {
                 return Err(BAD_CHAT.into());
             }
             shelf = meta.shelf;
+            imported_through = meta.imported_through;
             meta.recipient
         }
     };
-    if !valid_chat(&chat, id) {
+    if !valid_chat(&chat, id)
+        || imported_through
+            .is_some_and(|n| n == 0 || n > chat["messages"].as_array().map_or(0, Vec::len))
+    {
         return Err(BAD_CHAT.into());
     }
     Ok(Some(OnDisk {
+        imported_through,
         shelf,
         snapshot: (chat, revision(&bytes), recipient),
         legacy: legacy.then_some(bytes),
@@ -134,6 +144,9 @@ fn read_snapshot(path: &Path, id: &str) -> Result<Option<Snapshot>, String> {
 pub(super) fn read_chat(path: &Path, id: &str) -> Result<Option<Value>, String> {
     Ok(read_record(path, id)?.map(|record| {
         let (mut chat, revision, _) = record.snapshot;
+        if let Some(n) = record.imported_through {
+            chat["importedThrough"] = Value::from(n);
+        }
         if !record.shelf.is_active() {
             chat["folder"] = Value::from(record.shelf.folder());
         }
@@ -162,6 +175,7 @@ impl Documents for Store {
 }
 
 pub enum Edit {
+    Import,
     Admission,
     Reply,
     Summary,
@@ -265,18 +279,30 @@ impl Store {
         let _guard = WRITER.lock().map_err(|_| SAVE_ERROR)?;
         let path = self.chats()?.join(format!("{id}.json"));
         let mut first_archive = false;
-        let (previous, legacy, shelf) = match (read_record(&path, id)?, expected) {
-            (None, None) if !reply && !matches!(edit, Edit::Organize(_)) => {
-                (None, None, Shelf::Active)
-            }
+        let (previous, legacy, shelf, imported_through) = match (read_record(&path, id)?, expected)
+        {
+            (None, None) if !reply && !matches!(edit, Edit::Organize(_)) => (
+                None,
+                None,
+                Shelf::Active,
+                matches!(edit, Edit::Import)
+                    .then(|| chat["messages"].as_array().map_or(0, Vec::len)),
+            ),
             (
                 Some(OnDisk {
                     snapshot: (before, current, recipient),
                     legacy,
+                    imported_through,
                     shelf,
                 }),
                 Some(expected),
-            ) if current == expected => {
+            ) if current == expected && !matches!(edit, Edit::Import) => {
+                if let Some(n) = imported_through
+                    && before["messages"].as_array().and_then(|a| a.get(..n))
+                        != chat["messages"].as_array().and_then(|a| a.get(..n))
+                {
+                    return Err(CONFLICT.into());
+                }
                 if reply && !same_questions(&before, chat) {
                     return Err(CONFLICT.into());
                 }
@@ -289,11 +315,15 @@ impl Store {
                     _ if !shelf.is_active() => return Err("请先恢复会话再继续编辑。".into()),
                     _ => shelf,
                 };
-                (recipient, legacy, next)
+                (recipient, legacy, next, imported_through)
             }
             _ => return Err(CONFLICT.into()),
         };
+        if imported_through == Some(0) {
+            return Err(BAD_CHAT.into());
+        }
         let host = Metadata {
+            imported_through,
             shelf,
             nonce: rmt_runtime::token().map_err(|_| SAVE_ERROR)?,
             recipient: match bind {

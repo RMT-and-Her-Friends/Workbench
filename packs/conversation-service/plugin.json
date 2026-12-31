@@ -168,6 +168,9 @@
                   },
                   "folder": {
                     "type": "string"
+                  },
+                  "importedThrough": {
+                    "type": "integer"
                   }
                 },
                 "required": [
@@ -687,6 +690,248 @@
                 ]
               },
               "write": true
+            },
+            "exportText": {
+              "requires": [
+                "conversation.read"
+              ],
+              "params": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "revision": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "revision"
+                ]
+              },
+              "result": {
+                "type": "object",
+                "properties": {
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "text"
+                ]
+              }
+            },
+            "exportPackage": {
+              "requires": [
+                "conversation.read"
+              ],
+              "params": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "revision": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "revision"
+                ]
+              },
+              "result": {
+                "type": "object",
+                "properties": {
+                  "format": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "messages": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "role": {
+                          "type": "string"
+                        },
+                        "content": {
+                          "type": "string"
+                        },
+                        "status": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "role",
+                        "content"
+                      ]
+                    }
+                  }
+                },
+                "required": [
+                  "format",
+                  "title",
+                  "messages"
+                ]
+              }
+            },
+            "previewImport": {
+              "requires": [
+                "conversation.import"
+              ],
+              "params": {
+                "type": "object",
+                "properties": {
+                  "operationId": {
+                    "type": "string"
+                  },
+                  "packet": {
+                    "type": "object",
+                    "properties": {
+                      "format": {
+                        "type": "string"
+                      },
+                      "title": {
+                        "type": "string"
+                      },
+                      "messages": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "role": {
+                              "type": "string"
+                            },
+                            "content": {
+                              "type": "string"
+                            },
+                            "status": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "role",
+                            "content"
+                          ]
+                        }
+                      }
+                    },
+                    "required": [
+                      "format",
+                      "title",
+                      "messages"
+                    ]
+                  }
+                },
+                "required": [
+                  "operationId",
+                  "packet"
+                ]
+              },
+              "result": {
+                "type": "object",
+                "properties": {
+                  "title": {
+                    "type": "string"
+                  },
+                  "messages": {
+                    "type": "integer"
+                  },
+                  "missing": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "confirmation": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "title",
+                  "messages",
+                  "missing",
+                  "confirmation"
+                ]
+              }
+            },
+            "importCopy": {
+              "requires": [
+                "conversation.import"
+              ],
+              "write": true,
+              "params": {
+                "type": "object",
+                "properties": {
+                  "operationId": {
+                    "type": "string"
+                  },
+                  "packet": {
+                    "type": "object",
+                    "properties": {
+                      "format": {
+                        "type": "string"
+                      },
+                      "title": {
+                        "type": "string"
+                      },
+                      "messages": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "role": {
+                              "type": "string"
+                            },
+                            "content": {
+                              "type": "string"
+                            },
+                            "status": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "role",
+                            "content"
+                          ]
+                        }
+                      }
+                    },
+                    "required": [
+                      "format",
+                      "title",
+                      "messages"
+                    ]
+                  },
+                  "confirmation": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "operationId",
+                  "packet",
+                  "confirmation"
+                ]
+              },
+              "result": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "revision": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "revision"
+                ]
+              }
             }
           },
           "events": {}

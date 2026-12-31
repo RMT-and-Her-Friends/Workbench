@@ -22,6 +22,7 @@ use std::{
 native::service_methods! {
  enum Operation("conversation"){
  History=>"history",Read=>"read",Search=>"search",Targets=>"targets",Send=>"send",Status=>"status",Organize=>"organize",Rename=>"rename",
+ ExportText=>"exportText",ExportPackage=>"exportPackage",PreviewImport=>"previewImport",ImportCopy=>"importCopy",
  PreviewPurge=>"previewPurge",Purge=>"purge",PurgeStatus=>"purgeStatus",FinishPurge=>"finishPurge",
  }
 }
@@ -143,6 +144,21 @@ impl Call {
                     Operation::Purge => store.purge(p, &self.scope, &self.stop),
                     _ => store.purge_progress(p, matches!(op, Operation::FinishPurge)),
                 }
+            }
+            op @ (Operation::ExportText | Operation::ExportPackage) => {
+                let active = PUBLISH.lock().map_err(|_| IO)?;
+                if active.contains(p["id"].as_str().ok_or(INVALID)?) {
+                    return Err("请等待本次生成结束。".into());
+                }
+                store.export(p, matches!(op, Operation::ExportText))
+            }
+            Operation::PreviewImport => store.preview_import(p, &self.scope),
+            Operation::ImportCopy => {
+                let _lock = PUBLISH.lock().map_err(|_| IO)?;
+                if self.stop.load(Ordering::Acquire) {
+                    return Err("导入已取消。".into());
+                }
+                store.import_copy(p, &self.scope, &uuid::Uuid::new_v4().to_string(), now())
             }
             Operation::Send => self.send(&store, p),
         }

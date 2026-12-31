@@ -68,7 +68,7 @@ async function installReader(){
   const extension={requires:{capabilities:['services.bindings.v1','services.requiredOperations.v1']},
     frontend:{api:1,permissions:[],views:['titlebar'],requiresServices:{conversation:1},
       serviceContracts:{conversation:{publisher:'local.rmt',contractId:'rmt.conversation/v1'}},
-      requiredOperations:{conversation:['targets','send','status','read','history','search','organize','rename','previewPurge','purge','purgeStatus','finishPurge']},servicePermissions:{conversation:['conversation.read','conversation.send','conversation.manage','conversation.purge']}}}
+      requiredOperations:{conversation:['targets','send','status','read','history','search','organize','rename','previewPurge','purge','purgeStatus','finishPurge','exportText','exportPackage','previewImport','importCopy']},servicePermissions:{conversation:['conversation.read','conversation.send','conversation.manage','conversation.purge','conversation.import']}}}
   const doc={$schema:'https://agent-plugins.org/schemas/1.1.0/plugin.schema.json',name:'reader',version:'1.0.0',extensions:{'local.rmt.workbench':extension}}
   await writeFile(path.join(dir,'plugin.json'),JSON.stringify(doc))
   await writeFile(path.join(dir,'main.js'),`export async function activate(ctx){
@@ -91,6 +91,14 @@ async function installReader(){
         }
         if(selected){
           const {id}=selected
+          const {text}=await service.call('exportText',selected)
+          const packet=await service.call('exportPackage',selected)
+          const input={packet,operationId:crypto.randomUUID()}
+          const plan=await service.call('previewImport',input)
+          const copy=await service.call('importCopy',{...input,confirmation:plan.confirmation})
+          const imported=await service.call('read',{id:copy.id})
+          if(copy.id===id||plan.messages!==2||imported.importedThrough!==2||imported.messages.some(m=>!text.includes(m.content)))
+            throw Error('纯文本副本与已确认范围不符')
           const {revision}=await service.call('organize',{...selected,operationId:crypto.randomUUID(),action:'trash'})
           const request={id,revision,operationId:crypto.randomUUID()}
           const preview=await service.call('previewPurge',request)

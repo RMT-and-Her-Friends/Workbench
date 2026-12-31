@@ -122,6 +122,36 @@ try{
     assert.equal(requests.length,3)
   })
   console.log('发出后强制结束独立对话进程，重启保留接纳证据并标记结果待核对')
+  const transfer=randomUUID()
+  let copy
+  await session(false,async call=>{
+    const chat=(await call('read',{id})).value
+    const source={id,revision:chat.revision}
+    const readable=await call('exportText',source)
+    assert.match(readable.value?.text??'',/问题一[\s\S]*回答2/,JSON.stringify(readable))
+    const packet=(await call('exportPackage',source)).value
+    assert.deepEqual(packet,{format:'conversation.text.v1',title:chat.title,messages:chat.messages.map(({role,content,status})=>status?{role,content,status}:{role,content})})
+    const input={packet,operationId:transfer}
+    const preview=(await call('previewImport',input)).value
+    assert.equal(preview.messages,4)
+    assert.deepEqual(preview.missing,[])
+    const confirmed={...input,confirmation:preview.confirmation}
+    copy=(await call('importCopy',confirmed)).value
+    assert.ok(copy.id&&copy.id!==id)
+    assert.ok((await call('importCopy',confirmed)).error)
+  })
+  await session(false,async call=>{
+    const receipt=(await call('status',{operationId:transfer})).value
+    assert.deepEqual(receipt,{...copy,state:'committed',method:'conversation.importCopy'})
+    assert.equal((await call('history',{})).value.chats.length,3)
+    await call('rename',{...copy,operationId:randomUUID(),title:'独立副本'})
+    const chat=(await call('read',{id:copy.id})).value
+    assert.equal(chat.title,'独立副本')
+    assert.equal(chat.importedThrough,4)
+    assert.equal(chat.messages[3].content,'回答2')
+    assert.equal(requests.length,3)
+  })
+  console.log('离线可读导出和纯文本迁移通过，重启后按原操作查询唯一副本')
   const purgeId=randomUUID(),record={id,operationId:purgeId}
   const base=path.join(root,'conversations')
   const file=dir=>path.join(base,dir,id+'.json')
@@ -160,4 +190,18 @@ try{
   })
   console.log('永久删除提交后重启，按原范围接续清理索引与备份，保留独立导出和其他对话')
   console.log('独立对话进程两次单条发送，重启后无模型读取历史、回执、搜索和正文通过')
+  await session(true,async call=>{
+    const {id}=copy
+    const [choice]=(await call('targets',{})).value.targets
+    const {revision}=(await call('read',{id})).value
+    const result=await call('send',{id,revision,choice,text:'本机新问题',operationId:randomUUID()})
+    assert.equal(result.value?.state,'done',JSON.stringify(result))
+    assert.deepEqual(requests.slice(3),[[{role:'user',text:'本机新问题'}]])
+    const chat=(await call('read',{id})).value
+    assert.equal(chat.importedThrough,4)
+    assert.equal(chat.messages.length,6)
+    const readable=(await call('exportText',{id,revision:chat.revision})).value
+    assert.match(readable.text,/【导入历史】[\s\S]*回答2[\s\S]*【本机对话】[\s\S]*本机新问题/)
+  })
+  console.log('原件清理后副本可单独追问，模型仅收到新问题，导入历史与本机回答分开标明')
 }finally{await rm(root,{recursive:true,force:true})}
