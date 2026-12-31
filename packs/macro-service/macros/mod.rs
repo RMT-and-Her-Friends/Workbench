@@ -429,6 +429,8 @@ pub struct Manager {
     opened: bool,
     #[cfg(windows)]
     recording: Option<recorder::Session>,
+    #[cfg(windows)]
+    recorded: Option<recorder::Delivery>,
     runs: Runs,
     triggers: triggers::Scheduler,
     native: Option<Native>,
@@ -455,6 +457,8 @@ impl Manager {
             opened: false,
             #[cfg(windows)]
             recording: None,
+            #[cfg(windows)]
+            recorded: None,
             runs: Runs::new(admission),
             triggers: Default::default(),
             native: None,
@@ -501,6 +505,7 @@ impl Manager {
         #[cfg(windows)]
         {
             self.recording = None;
+            self.recorded = None;
         }
         self.packages = package::Packages::default();
         self.native = None;
@@ -595,6 +600,14 @@ impl Manager {
             }
             if !self.triggers.listening() && !self.updating_blocked() && !self.triggers.reserved() {
                 self.triggers.arm(false);
+                #[cfg(windows)]
+                if let Some(delivery) = &self.recorded {
+                    match requests.recv_timeout(delivery.remaining()) {
+                        Ok(request) => return Some(request),
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => return None,
+                    }
+                }
                 return requests.recv().ok();
             }
             let request = requests.recv_timeout(Duration::from_millis(15));

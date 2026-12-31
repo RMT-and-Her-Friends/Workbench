@@ -587,7 +587,24 @@ impl Drop for StopOnExit<'_> {
     }
 }
 
+// 只为主动请求回执的工作区暂存一份结果。重取不得延长保留期，也不能发起采集。
+pub(super) struct Delivery {
+    id: String,
+    receipt: String,
+    created: Instant,
+    draft: Value,
+}
+impl Delivery {
+    pub(super) fn remaining(&self) -> Duration {
+        Duration::from_secs(60).saturating_sub(self.created.elapsed())
+    }
+    fn matches(&self, params: &Value) -> bool {
+        !self.remaining().is_zero() && params["id"] == self.id && params["receipt"] == self.receipt
+    }
+}
+
 pub(super) struct Session {
+    receipt: Option<String>,
     id: String,
     state: Arc<State>,
     worker: JoinHandle<()>,
@@ -616,6 +633,10 @@ impl Session {
         admit: impl FnOnce(&Arc<AtomicBool>) -> Result<Option<Task>, String>,
     ) -> Result<Self, String> {
         let id = key(&params["id"])?.to_owned();
+        let receipt = params.get("receipt").map(key).transpose()?;
+        if receipt.is_some_and(|token| !(16..=128).contains(&token.len()) || token == id) {
+            return Err("草稿回执无效。".into());
+        }
         let window_id = params["windowId"]
             .as_str()
             .ok_or("请先选择目标窗口。")?
@@ -727,6 +748,7 @@ impl Session {
             })
             .map_err(|_| "无法启动录制。")?;
         Ok(Self {
+            receipt: receipt.map(str::to_owned),
             id,
             state,
             worker,
@@ -769,6 +791,13 @@ impl Manager {
     }
 
     pub(super) fn record_tick(&mut self, emit: impl Fn(&str, Value)) {
+        if self
+            .recorded
+            .as_ref()
+            .is_some_and(|d| d.remaining().is_zero())
+        {
+            self.recorded = None;
+        }
         // A disconnected WebView must not leave a recorder behind.
         if self
             .recording
@@ -788,7 +817,9 @@ impl Manager {
     ) -> Result<Value, String> {
         let op = params["op"].as_str().ok_or(STALE)?;
         if op == "options" {
-            return Ok(observe::options(&registry.recording_entries()));
+            let mut options = observe::options(&registry.recording_entries());
+            options["draftReceipt"] = json!(true);
+            return Ok(options);
         }
         if op == "start" {
             if self.recording.is_some() || self.runs.busy(None) {
@@ -837,9 +868,23 @@ impl Manager {
             session.exclude_controls(&self.triggers);
             session.emergency = self.triggers.set_recording(true, self.runs.running());
             let status = session.status();
+            self.recorded = None;
             self.recording = Some(session);
             emit("macro.triggers", self.triggers.status());
             return Ok(status);
+        }
+        if self.recording.is_none()
+            && let Some(d) = &self.recorded
+            && d.matches(params)
+        {
+            match op {
+                "draft" => return Ok(d.draft.clone()),
+                "discard" => {
+                    self.recorded = None;
+                    return Ok(Value::Null);
+                }
+                _ => return Err(STALE.into()),
+            }
         }
         if op == "discard" && self.recording.is_none() {
             return Ok(Value::Null);
@@ -849,6 +894,11 @@ impl Manager {
             .as_mut()
             .filter(|s| s.id == params["id"])
             .ok_or(STALE)?;
+        if matches!(op, "draft" | "discard")
+            && session.receipt.as_deref() != params["receipt"].as_str()
+        {
+            return Err(STALE.into());
+        }
         session.heartbeat = Instant::now();
         match op {
             "pause" => session
@@ -865,8 +915,16 @@ impl Manager {
                 if op == "discard" {
                     return Ok(Value::Null);
                 }
-                let mut data = session.state.data();
-                return Ok(data.draft());
+                let draft = session.state.data().draft();
+                if let Some(receipt) = session.receipt.as_deref() {
+                    self.recorded = Some(Delivery {
+                        id: session.id.clone(),
+                        receipt: receipt.to_owned(),
+                        created: Instant::now(),
+                        draft: draft.clone(),
+                    });
+                }
+                return Ok(draft);
             }
             _ => return Err(STALE.into()),
         }
@@ -877,6 +935,30 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draft_receipt_cannot_extend_expiry_or_survive_reload() {
+        let mut manager = Manager::default();
+        let request = json!({"id":"sample","receipt":"0123456789abcdef"});
+        let original = Instant::now();
+        let delivery = |created| Delivery {
+            id: "sample".into(),
+            receipt: "0123456789abcdef".into(),
+            created,
+            draft: json!({"events":[{"event":{"name":"press_key"}}]}),
+        };
+        let current = delivery(original);
+        assert!(current.matches(&request));
+        assert_eq!(current.created, original);
+        manager.recorded = Some(current);
+        manager.reload("new");
+        assert!(manager.recorded.is_none());
+        let expired = delivery(original - Duration::from_secs(61));
+        assert!(!expired.matches(&request));
+        manager.recorded = Some(expired);
+        manager.record_tick(|_, _| panic!("过期回执不能恢复采集"));
+        assert!(manager.recorded.is_none());
+    }
 
     #[test]
     fn concurrent_recording_requires_an_indicator_before_capture() {

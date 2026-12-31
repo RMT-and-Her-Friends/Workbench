@@ -42,7 +42,7 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
     body,h('div','mt-approval'),warning,footer)
   document.body.append(dialog)
   dialog.showModal()
-  let id,timer,disposeReview,confirmation,stopCapture,hasDraft=false,revision=0
+  let id,receipt,timer,disposeReview,confirmation,stopCapture,hasDraft=false,revision=0
   function confirmDiscard(resume){
     if(confirmation?.open)return
     const prompt=confirmation=h('dialog')
@@ -83,7 +83,7 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
     body.replaceChildren()
     footer.replaceChildren()
     dialog.remove()
-    if(id)return record('discard',{id}).catch(error=>notify('未确认录制已停止。'+detail(error)))
+    if(id)return record('discard',{id,receipt}).catch(error=>notify('未确认录制已停止。'+detail(error)))
   }
   closeSession=close
   guardExit=guard
@@ -210,6 +210,7 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
     try{
       const opts=await record('options')
       if(!dialog.open)return
+      receipt=opts.draftReceipt===true?crypto.randomUUID():undefined
       canControl=controls.checked=!!opts.controls
       canSwitch=switches.checked=!!opts.switch
       choices.text.disabled=!opts.text
@@ -259,6 +260,30 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
       if(stop.disabled)stopRequested=true
       else if(stop.isConnected)stop.click()
     }
+    async function retrieve(){
+      heading.textContent='正在生成预览'
+      footer.replaceChildren(discard)
+      const seq=++revision
+      try{
+        const draft=await record('draft',{id,receipt})
+        if(seq!==revision||!dialog.open)return
+        hasDraft=draft.events.length>0
+        disposeReview=preview({body,footer,discard,draft,uuid,steps,
+          insert:(nodes,original)=>{close();insert(nodes,original)}})
+        heading.textContent='录制预览'
+        dialog.classList.add('mr-preview')
+        if(receipt)record('discard',{id,receipt}).catch(()=>notify('草稿回执未确认清除，服务会在保留期结束时清除。'))
+        id=null
+      }catch(error){
+        if(seq!==revision||!dialog.open)return
+        hasDraft=true
+        heading.textContent='录制已停止，预览未完成'
+        warning.textContent=detail(error)
+        footer.replaceChildren(discard)
+        if(receipt)footer.append(h('small','','首次生成草稿后 60 秒内可重取，开始新录制后失效。'),
+          button('record-retry-draft','重取草稿',retrieve))
+      }
+    }
     async function command(op,extra){
       clearTimeout(timer)
       // A click can supersede an in-flight status response.
@@ -272,19 +297,9 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
         targetLabel.lastChild.textContent=targetLabel.title=state.title||title
         if(state.error)warning.textContent=state.error
         if(state.done){
-          heading.textContent='正在生成预览'
-          footer.replaceChildren(discard)
-          const draft=await record('draft',{id})
-          id=null
-          if(!dialog.open)return
           stopCapture=null
-          hasDraft=draft.events.length>0
           dismiss.title=dismiss.ariaLabel='关闭'
-          heading.textContent='录制预览'
-          dialog.classList.add('mr-preview')
-          disposeReview=preview({body,footer,discard,draft,uuid,steps,
-            insert:(nodes,original)=>{close();insert(nodes,original)}})
-          return
+          return retrieve()
         }
         paused=state.paused
         heading.textContent=state.stopping?'正在结束录制':paused?'录制已暂停':state.foreground?'正在录制':target.value==='foreground'?'等待切换到其他应用':'等待切换到目标窗口'
@@ -305,12 +320,12 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
         heading.textContent='录制未完成'
         footer.replaceChildren(discard)
         if(id){
-          try{await record('discard',{id});id=null}
+          try{await record('discard',{id,receipt});id=null}
           catch{warning.textContent+=' 未确认录制已停止，请点丢弃重试。'}
         }
       }
     }
-    command('start',{title,selector,precision:fidelity.value,precise:precise.checked,windowId:target.value,controls:!controls.disabled&&controls.checked,frames:frames.checked,
+    command('start',{receipt,title,selector,precision:fidelity.value,precise:precise.checked,windowId:target.value,controls:!controls.disabled&&controls.checked,frames:frames.checked,
       content:{...Object.fromEntries(Object.entries(choices).map(([key,input])=>[key,input.checked])),switch:!switches.disabled&&switches.checked},
       sources:[...sources.querySelectorAll('input:checked')].map(check=>check.value)})
   }

@@ -191,6 +191,14 @@ Add-WindowsCapability -Online -Name "Language.OCR~~~$tag~0.0.1.0" -Source $sourc
 
 **本机试用**　安装 Node.js 后，将[文件事件示例](examples/file-events)整个目录复制到 `<home>/plugins/file-events`，刷新插件列表并信任启用。在「宏 → 触发器 → 插件事件」中填写本机测试文件的绝对路径并保存。新建或修改文件可触发宏，删除只更新游标。示例仅检查文件状态，两次检测之间的多次写入可能合并。示例默认不安装。
 
+## 宏录制回执
+
+通过宏服务的可选方法 `record` 调用。先读 `op: "options"`，仅在返回 `draftReceipt: true` 时启用回执。为每次录制独立生成随机的 `id` 和 `receipt`（例如两个 UUID，回执须为 16 至 128 个英文字母、数字、连字符或下划线）。在 `start`、`draft` 和 `discard` 中使用同一对值。不得放进日志、宏步骤或导出内容。未启用时仍按原约定一次读取。
+
+结束后等 `status.done` 为真再读取 `draft`。结果不明时按原标识重取，切勿再次启动采集。服务在首次生成草稿后最多暂存 60 秒，重取不延长。预览接收完成后用 `discard` 清除服务内的副本。新采集成功启动、服务重新加载或退出也会清除。未生成草稿的会话仍须维持心跳。重取不提供跨重启恢复。
+
+返回的键鼠事件可附带 `event`，含原始动作名 `name`、参数 `args`、空间 `space`（`desktop` 或 `window`）以及窗口空间的选择条件 `window`。事件不具备执行资格。只有经用户选定的 `variants` 候选才能成为待写入步骤，回放仍需重新核对定义和权限。
+
 ## 扩展宏录制
 
 Windows 录制器支持动作映射、事件源和整理建议，可单独使用。下面是 `toolMetadata["local.rmt.actions.v1"]` 的内容，`worker` 对应本插件的 MCP 服务名。请保留 `mcp.metadata.v1` 能力要求。如需限制范围，录制期间调用的工具须允许 `recording`，实际回放的动作须允许 `automation`。

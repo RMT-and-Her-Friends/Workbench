@@ -1079,6 +1079,7 @@
                     "properties": {
                       "op": {"type":"string","enum":["start"]},
                       "id": {"type":"string"},
+                      "receipt": {"type":"string"},
                       "windowId": {"type":"string"},
                       "sources": {"type":"array","items":{"type":"string"}},
                       "content": {
@@ -1103,9 +1104,9 @@
                     },
                     "required": ["op","id","windowId","sources","content"]
                   },
-                  {"type":"object","properties":{"op":{"type":"string","enum":["status","stop","draft"]},"id":{"type":"string"}},"required":["op","id"]},
+                  {"type":"object","properties":{"op":{"type":"string","enum":["status","stop","draft"]},"id":{"type":"string"},"receipt":{"type":"string"}},"required":["op","id"]},
                   {"type":"object","properties":{"op":{"type":"string","enum":["pause"]},"id":{"type":"string"},"paused":{"type":"boolean"}},"required":["op","id","paused"]},
-                  {"type":"object","properties":{"op":{"type":"string","enum":["discard"]},"id":{"type":"string"}},"required":["op"]}
+                  {"type":"object","properties":{"op":{"type":"string","enum":["discard"]},"id":{"type":"string"},"receipt":{"type":"string"}},"required":["op"]}
                 ]
               },
               "result": {
@@ -1114,6 +1115,7 @@
                   {
                     "type": "object",
                     "properties": {
+                      "draftReceipt": {"type":"boolean"},
                       "controls": {"type":"boolean"},
                       "switch": {"type":"boolean"},
                       "text": {"type":"boolean"},
@@ -1152,6 +1154,7 @@
                         "items": {
                           "type": "object",
                           "properties": {
+                            "event": {"type":"object"},
                             "variants": {
                               "type": "array",
                               "items": {
