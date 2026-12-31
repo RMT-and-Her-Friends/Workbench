@@ -11,7 +11,7 @@ mkdirSync(home)
 const source=path.dirname(process.env.RMT_WORKBENCH_EXE)
 const pair=process.env.RMT_PACKAGE_PAIR
 if(pair){
-  const dir=path.join(pair,'minimal')
+  const dir=process.env.RMT_MIN_DIR||path.join(pair,'minimal')
   const meta=JSON.parse(readFileSync(path.join(dir,'rmt-version.json')))
   assert.equal(meta.test,true)
   assert.equal(meta.distribution.shell,null)
@@ -41,3 +41,30 @@ assert.deepEqual(results[2].result.active,[])
 assert.equal(results[3].result.exiting,true)
 assert.equal(existsSync(path.join(home,'webview')),false)
 console.log(pair?'最小宿主未加载或删除旧版遗留插件':'无界面宿主在缺少业务包和外壳时完成状态、插件、任务查询与退出')
+
+// 普通独立插件仅安装到本次临时资料。管理入口必须先给出可核对的安装修订。
+const name='text-utils'
+cpSync(new URL('../packs/examples/text-utils/',import.meta.url),path.join(home,'plugins',name),{recursive:true})
+function manage(...frames){
+  const input=frames.map(([method,params],id)=>JSON.stringify({id,method,params})).join('\n')+'\n'
+  const processResult=spawnSync(path.join(root,'rmt-workbench.exe'),['--headless'],{
+    cwd:root,input,encoding:'utf8',timeout:12000,windowsHide:true,env:{...process.env,RMT_WORKBENCH_HOME:home}
+  })
+  assert.equal(processResult.status,0,processResult.stderr)
+  return processResult.stdout.trim().split(/\r?\n/).map(line=>{
+    const reply=JSON.parse(line)
+    assert.ok(!reply.error,reply.error)
+    return reply.result
+  })
+}
+const [review]=manage(['plugins.inspect',{name}])
+assert.equal(review.name,name)
+assert.match(review.stamp,/^[0-9a-f]{64}$/)
+const [decision,after]=manage(['plugins.disable',{name,stamp:review.stamp}],['plugins.list'])
+assert.equal(decision.enabled,false)
+assert.equal(after.find(p=>p.name===name).enabled,false)
+assert.equal(JSON.parse(readFileSync(path.join(home,'plugins.enabled.json')))[name],'off')
+assert.equal(manage(['plugins.inspect',{name}])[0].enabled,false)
+assert.ok(existsSync(path.join(home,'plugins',name,'plugin.json')))
+assert.equal(existsSync(path.join(home,'webview')),false)
+console.log('无界面查看独立安装、按修订停用、同会话及重启后核对通过')

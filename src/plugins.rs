@@ -144,6 +144,16 @@ pub struct Change {
 }
 
 impl Change {
+    pub(crate) fn disable(name: String, stamp: String) -> Self {
+        Self {
+            name,
+            stamp,
+            enabled: false,
+            allow_services: None,
+            wait_id: None,
+        }
+    }
+
     fn grant(&self, plugin: &Plugin) -> Result<Option<service::ChannelGrant>, String> {
         if self.wait_id.is_some() && self.enabled {
             return Err("停用等待编号不能用于启用插件。".into());
