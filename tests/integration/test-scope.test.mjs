@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {architectureTarget,changes,docsOnly,pluginPath,select} from '../../tools/checks/test-scope.mjs'
+import {readFileSync} from 'node:fs'
+import {architectureTarget,changes,docsOnly,pluginPath,readBaseJSON,select} from '../../tools/checks/test-scope.mjs'
 
 test('plugin checks include shared contracts and fixtures without unrelated builds',()=>{
   const ui=select([pluginPath('island')+'main.js',pluginPath('task-center')+'style.css'])
@@ -40,7 +41,32 @@ test('界面插件版本记录缺少可比较的基线时保留宿主检查',()=
   const files=['packs/task-center/plugin.json']
   assert.deepEqual(select(files).rust,['.'])
   assert.ok(select([...files,'tools/release/release-impact.json']).all)
-  assert.ok(select(['tools/release/release-impact.json'],'HEAD').all)
+  assert.ok(select(['tools/release/release-impact.json'],readBaseJSON('HEAD')).all)
+})
+
+test('单个界面插件升版仍核对版本与契约，权限或其他包变动扩大检查范围',()=>{
+  const manifest='packs/task-center/plugin.json',impact='tools/release/release-impact.json'
+  const files=[manifest,impact]
+  function previous(file){
+    const value=JSON.parse(readFileSync(new URL('../../'+file,import.meta.url)))
+    if(file===manifest)value.version='0.0.1'
+    else value['rmt-task-center'].version='0.0.1'
+    return value
+  }
+  const ui=select(files,previous)
+  assert.deepEqual(ui.rust,[])
+  for(const name of ['package-ui','task-service','release-versions','release-contracts'])
+    assert.ok(ui.tests.some(file=>file.endsWith('/'+name+'.test.mjs')),name)
+  assert.deepEqual(select(files,file=>{
+    const value=previous(file)
+    if(file===manifest)value.extensions['local.rmt.workbench'].frontend.permissions=[]
+    return value
+  }).rust,['.'])
+  assert.ok(select(files,file=>{
+    const value=previous(file)
+    if(file===impact)delete value['rmt-workbench']
+    return value
+  }).all)
 })
 
 test('修改宿主的资料归属或更新器会选中宿主和版本检查',()=>{

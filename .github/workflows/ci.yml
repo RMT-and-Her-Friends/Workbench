@@ -41,7 +41,7 @@ jobs:
           persist-credentials: false
           # A single push may contain several commits. Compare both ends.
           # A PR merge commit has the tested base as its first parent.
-          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
+          fetch-depth: ${{ (github.event_name == 'pull_request' || inputs.plugin) && 2 || 0 }}
       - name: Install Linux desktop dependencies
         if: runner.os == 'Linux'
         run: |

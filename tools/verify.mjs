@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { appendFileSync,existsSync } from 'node:fs'
 import path from 'node:path'
 import { parseArgs } from 'node:util'
-import { root,changes,docsOnly,pluginPath,select,cargoArgs } from './checks/test-scope.mjs'
+import { root,changes,docsOnly,pluginPath,readBaseJSON,select,cargoArgs } from './checks/test-scope.mjs'
 
 const {values:flags}=parseArgs({options:{
   changed:{type:'boolean'},plugin:{type:'string'},plan:{type:'boolean'},
@@ -21,7 +21,7 @@ function run(command, ...args) {
 
 const files=plugin!==undefined?[pluginPath(plugin)]:
   changed?changes(process.env.RMT_TEST_BASE,process.env.GITHUB_ACTIONS):null
-const scope=select(files,process.env.RMT_TEST_BASE||'HEAD')
+const scope=select(files,readBaseJSON(process.env.RMT_TEST_BASE||'HEAD'))
 const cargo=process.env.CARGO||'cargo'
 // The workflow plans before installing a Rust toolchain. Only the actual
 // test step needs Cargo to expand the reverse dependency graph.

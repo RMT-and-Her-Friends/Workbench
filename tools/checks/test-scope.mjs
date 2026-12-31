@@ -51,7 +51,6 @@ function scripts(dir){
 // with fs. Contracts exercised through a host adapter need extra coverage.
 const contracts={
   'task-center':['task-service'],
-  'workbench':['workbench-sdk','workbench-state','commands','lifecycle','service-bindings','service-contracts'],
   'macro-service':['service-sdk','service-contracts','task-service'],
   'macro-assistance':['service-contracts','service-sdk'],
 }
@@ -61,12 +60,18 @@ const impact='tools/release/release-impact.json'
 const shared=new Set(['workbench','server','window','local-path'])
 export const docsOnly=files=>!!files?.length&&files.every(f=>f.endsWith('.md')||f.startsWith('docs/'))
 
-// Only ignore a release bookkeeping change when both snapshots are readable.
-// The independent release/contract checks still run on every code change.
-function unchangedExcept(file,keys,base){
-  if(base!=='HEAD'&&!/^[a-f0-9]{40}$/.test(base))return false
+export function readBaseJSON(base){
+  if(base!=='HEAD'&&!/^[a-f0-9]{40}$/.test(base))return
+  return file=>JSON.parse(execFileSync('git',['show',base+':'+file],{
+    cwd:root,windowsHide:true,stdio:['ignore','pipe','pipe']
+  }))
+}
+
+// Compare just the known release fields. A missing snapshot never narrows CI.
+function unchangedExcept(file,keys,readBefore){
+  if(!readBefore)return false
   try{
-    const before=JSON.parse(execFileSync('git',['show',base+':'+file],{cwd:root,windowsHide:true,stdio:['ignore','pipe','pipe']}))
+    const before=readBefore(file)
     const after=JSON.parse(readFileSync(path.join(root,file)))
     for(const key of keys){
       if(!Object.hasOwn(before,key)||!Object.hasOwn(after,key))return false
@@ -85,7 +90,7 @@ export function pluginPath(name){
   return 'packs/'+name+'/'
 }
 
-export function select(files,base){
+export function select(files,readBefore){
   const js=['tests','tools','sdk','ui','packs'].flatMap(scripts).sort()
   const tests=js.filter(isTest)
   const full={all:true,check:js,tests,rust:['.']}
@@ -108,14 +113,14 @@ export function select(files,base){
     else if(file.endsWith('.rs'))return full
     if(frontend.includes('rmt-'+id)){
       required.add('package-ui')
-      if(file.endsWith('/plugin.json')&&!unchangedExcept(file,['version'],base))rust.add('.')
+      if(file.endsWith('/plugin.json')&&!unchangedExcept(file,['version'],readBefore))rust.add('.')
     }
     for(const test of contracts[id]??[])required.add(test)
   }
   if(files.includes(impact)){
-    const names=[...plugins].map(id=>id==='plugin-studio'?id:'rmt-'+id)
-    if(!names.length||!names.every(name=>frontend.includes(name)||name==='plugin-studio')||
-       !unchangedExcept(impact,names,base))return full
+    const names=[...plugins].map(id=>id==='plugin-studio'?id:id==='examples/text-utils'?'text-utils':'rmt-'+id)
+    if(!names.length||!names.every(name=>frontend.includes(name)||['plugin-studio','text-utils'].includes(name))||
+       !unchangedExcept(impact,names,readBefore))return full
     required.add('release-versions')
     required.add('release-contracts')
   }
