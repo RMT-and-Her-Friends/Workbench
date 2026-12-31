@@ -38,12 +38,26 @@ fn compile_distribution(out: &Path, os: &str) {
         }
     };
     let shell = &manifest["workbench"];
+    let shell_name = if shell["files"]["plugin.json"].is_string() {
+        let name = shell["name"].as_str().expect("缺少发行外壳名称");
+        assert!(
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        );
+        assert!(manifest["plugins"].get(name).is_none());
+        name
+    } else {
+        ""
+    };
+    println!("cargo:rustc-env=RMT_WORKBENCH_UI_NAME={shell_name}");
     let version = shell["version"].as_str().unwrap();
     assert!(!version.is_empty() && !version.contains(char::is_control));
     println!("cargo:rustc-env=RMT_WORKBENCH_UI_VERSION={version}");
     let mut extensions = BTreeSet::new();
     if shell["files"]["plugin.json"].is_string() {
-        extensions.insert("plugins/rmt-workbench-ui.zip".to_owned());
+        extensions.insert(format!("plugins/{shell_name}.zip"));
     }
     for (name, package) in manifest["plugins"].as_object().unwrap() {
         assert!(

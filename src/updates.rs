@@ -248,7 +248,7 @@ impl Service {
                             && (info["signed"] != true
                                 || info["name"]
                                     .as_str()
-                                    .is_some_and(|name| name != "rmt-workbench-ui")))
+                                    .is_some_and(|name| name != frontend::DEFAULT_NAME)))
                     {
                         return Err(INVALID.into());
                     }

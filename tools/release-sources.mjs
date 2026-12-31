@@ -72,8 +72,13 @@ function cargoPackages(){
   return packages
 }
 
+export function uiFolder(name,base){
+  if(!/^[-a-zA-Z0-9_]+$/.test(name))throw Error('无效界面插件名')
+  return base.includes('index.html')?'workbench':name.replace(/^rmt-/,'')
+}
+
 function uiPackage(name,base){
-  const dir='packs/'+(name==='rmt-workbench-ui'?'workbench':name.replace(/^rmt-/,''))
+  const dir='packs/'+uiFolder(name,base)
   const manifest=json(dir+'/plugin.json')
   if(manifest.name!==name)throw Error(dir+'/plugin.json 的包名不匹配')
   const {workbench,frontend}=manifest.extensions['local.rmt.workbench']

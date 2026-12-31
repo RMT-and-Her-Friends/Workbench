@@ -21,7 +21,7 @@ const profile=debug?'debug':'release'
 const minimalOnly=process.argv.includes('--minimal-only')
 if(optional&&minimalOnly)throw Error('最小宿主与可选插件分开打包')
 const small=!optional&&(minimalOnly||process.argv.includes('--minimal'))?stagePlugins(profile,{minimal:true}):null
-const {output,host,packs,extensions,inventory} = optional ? stageOptional(profile) : minimalOnly?small:stagePlugins(profile)
+const {output,host,packs,extensions,inventory,shell} = optional ? stageOptional(profile) : minimalOnly?small:stagePlugins(profile)
 // Local candidate builds never replace the versioned distribution archive.
 const candidate = process.argv.includes('--candidate')
 const folder=process.argv.find(a=>a.startsWith('--out='))?.slice(6)
@@ -65,7 +65,7 @@ function bundle(pkg, dir, entries) {
       files.push({name,file,sha256:checked.get(file)??digest(readFileSync(file))})
     }
     const marker=path.join(dir,'rmt-version.json')
-    const distribution={schema:1,shell:!minimalOnly&&dir===dist?'rmt-workbench-ui':null,files:files.map(({name,sha256})=>{
+    const distribution={schema:1,shell:dir===dist?shell:null,files:files.map(({name,sha256})=>{
       const plugin=/^plugins\/([a-z0-9_-]+)(?:\.zip$|\/)/i.exec(name)
       const owner=plugin?'plugin/'+plugin[1]:name.endsWith('.md')?'docs':'host'
       return {path:name,owner,sha256}

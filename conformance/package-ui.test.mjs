@@ -148,3 +148,16 @@ test('the normal syntax pass links only packaged UI modules and never executes p
   assert.equal(cycle.status,0,cycle.stderr)
   assert.match(cycle.stderr,/静态导入环.*helper\.js.*main\.js/)
 })
+
+// 模拟另一个发行组合，不随宿主附送标准外壳。
+test('发行选择依据入口声明选择外壳并从普通插件中剔除',async()=>{
+  const {distributionSelection}=await import('../tools/stage-plugins.mjs')
+  const ui={version:'2.0.0',files:{'index.html':'html','plugin.json':'manifest'},shell:true}
+  const other={version:'1.0.0',files:{'plugin.json':'manifest'}}
+  const inventory={'custom-shell':ui,'demo':other}
+  const result=distributionSelection(inventory)
+  assert.equal(result.workbench.name,'custom-shell')
+  assert.deepEqual(result.plugins,{demo:other})
+  assert.throws(()=>distributionSelection({...inventory,second:ui}),/外壳/)
+  assert.throws(()=>distributionSelection({demo:other}),/外壳/)
+})

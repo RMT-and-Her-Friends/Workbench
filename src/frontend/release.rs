@@ -162,6 +162,9 @@ fn workbench(
         .ready()?;
     let host = ext["requires"]["host"].as_str().unwrap_or("*").to_owned();
     let name = archive.doc["name"].as_str().ok_or(FORMAT)?.to_owned();
+    if expected.is_some() && name != super::DEFAULT_NAME {
+        return Err(UNTRUSTED.into());
+    }
     let release = archive
         .doc
         .get("version")

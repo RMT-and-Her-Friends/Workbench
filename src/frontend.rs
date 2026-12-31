@@ -17,6 +17,7 @@ use std::{
 };
 
 const HOST: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const DEFAULT_NAME: &str = env!("RMT_WORKBENCH_UI_NAME");
 pub(crate) const DEFAULT_VERSION: &str = env!("RMT_WORKBENCH_UI_VERSION");
 // API 3 binds generation to a reviewed turn and scopes tool grants by caller.
 pub(crate) use rmt_workbench::platform::WORKBENCH_API as UI_API;
@@ -191,10 +192,13 @@ pub(crate) fn verify_default(bytes: &[u8]) -> Result<(), String> {
 }
 
 fn default_workbench() -> Option<Package> {
+    if DEFAULT_NAME.is_empty() {
+        return None;
+    }
     let path = std::env::current_exe()
         .ok()?
         .with_file_name("plugins")
-        .join("rmt-workbench-ui.zip");
+        .join(format!("{DEFAULT_NAME}.zip"));
     let bytes = storage::read(&path, release::MAX_UI).ok()?;
     release::pinned(&bytes).ok()
 }

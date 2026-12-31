@@ -92,11 +92,20 @@ fn embedded(root: &Path) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
     if meta["version"] != HOST {
         return Err(BAD.into());
     }
-    if cfg!(minimal_host)
-        && (meta["distribution"]["schema"] != 1
-            || meta["distribution"].get("shell") != Some(&Value::Null)
-            || meta.get("workbenchZip").is_some())
-    {
+    if let Some(distribution) = meta.get("distribution") {
+        let expected = if cfg!(minimal_host) {
+            Value::Null
+        } else {
+            Value::String(frontend::DEFAULT_NAME.into())
+        };
+        if distribution["schema"] != 1
+            || distribution.get("shell") != Some(&expected)
+            || meta.get("workbenchZip").is_some()
+            || (!cfg!(minimal_host) && frontend::DEFAULT_NAME.is_empty())
+        {
+            return Err(BAD.into());
+        }
+    } else if cfg!(minimal_host) {
         return Err(BAD.into());
     }
     let Some(value) = meta.as_object_mut().and_then(|m| m.remove("workbenchZip")) else {
@@ -114,7 +123,11 @@ fn activate(job: &Job, home: &Path) -> Result<()> {
         return Err(BAD.into());
     }
     if let Some((bytes, meta)) = embedded(&job.root)? {
-        storage::write(&bundled.join("rmt-workbench-ui.zip"), &bytes).map_err(|_| BAD)?;
+        storage::write(
+            &bundled.join(format!("{}.zip", frontend::DEFAULT_NAME)),
+            &bytes,
+        )
+        .map_err(|_| BAD)?;
         storage::write(&job.root.join("rmt-version.json"), &meta).map_err(|_| BAD)?;
     }
     let expected =
@@ -245,4 +258,15 @@ fn interrupt(_point: &str, _job: &Path) {
         let _ = fs::write(_job.join("test-exit"), _point);
         std::process::exit(77);
     }
+}
+
+#[test]
+fn reject_marker_for_another_shell_before_trial() {
+    let root = std::env::temp_dir().join(format!("trial-marker-{}", storage::unique()));
+    fs::create_dir(&root).unwrap();
+    let marker = serde_json::json!({"version":HOST,"distribution":{"schema":1,"shell":"unrelated-shell","files":[]}});
+    fs::write(root.join("rmt-version.json"), marker.to_string()).unwrap();
+    let rejected = embedded(&root).is_err();
+    fs::remove_dir_all(&root).unwrap();
+    assert!(rejected);
 }

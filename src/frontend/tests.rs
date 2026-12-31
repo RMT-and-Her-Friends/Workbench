@@ -116,7 +116,7 @@ fn only_staged_default_zip_is_repairable_offline_and_checks_every_asset() {
     install_with(&f.home, &bytes, &info, no_key).unwrap();
     let ui = load_with(&f.home, false, no_key);
     assert!(!ui.recovery());
-    assert_eq!(ui.status()["activeName"], "rmt-workbench-ui");
+    assert_eq!(ui.status()["activeName"], DEFAULT_NAME);
     assert!(ui.asset("/ui/styles/shell.css").is_some());
     assert!(ui.asset("/ui/views/window.js").is_some());
     assert!(ui.asset("/ui/plugin.json").is_none());

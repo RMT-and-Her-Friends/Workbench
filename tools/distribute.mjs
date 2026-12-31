@@ -22,7 +22,11 @@ if(draft && (test || channel!=='beta' || layout!=='github' || !/^v[\d.]+-private
 if(!inputs?.length||!out||!o.key||!['github','static'].includes(layout)||!['stable','beta'].includes(channel)||
   !['all','workbench','frontend','plugins'].includes(only)||o.ui&&!test)
   throw Error('Expected --input DIR [--variants] [--input DIR ...] --out NEW_DIR --key KEY.pem [--channel stable|beta] [--layout github|static] [--test [--ui VERSION]]')
-if(!test)checkRelease(only==='frontend'?{only:'rmt-workbench-ui'}:{bundle:only==='workbench'||only==='all'})
+const frontends=JSON.parse(readFileSync('packs/frontend.json','utf8'))
+const shells=Object.keys(frontends).filter(name=>frontends[name].includes('index.html'))
+if(shells.length!==1||!/^[-a-zA-Z0-9_]+$/.test(shells[0]))throw Error('发行外壳名称无效')
+const [shell]=shells
+if(!test)checkRelease(only==='frontend'?{only:shell}:{bundle:only==='workbench'||only==='all'})
 const github=layout==='github'
 const key=createPrivateKey(readFileSync(o.key))
 if(key.asymmetricKeyType!=='ed25519')throw Error('Expected Ed25519')
@@ -42,9 +46,7 @@ const extract=(file,entry)=>execFileSync(tar,['-xOf',file,entry],{windowsHide:tr
 const run=(...args)=>execFileSync(process.execPath,['tools/sign-release.mjs',...args],{windowsHide:true})
 const ensure=file=>{mkdirSync(path.dirname(file),{recursive:true});return file}
 const write=(file,bytes)=>writeFileSync(ensure(file),bytes,{flag:'wx'})
-const shell='rmt-workbench-ui'
 const shellPath='plugins/'+shell+'.zip'
-const frontends=read('packs/frontend.json')
 
 // A package name alone is not evidence of an official UI build. Check every
 // source and generated file even when publishing without a host archive.
@@ -112,6 +114,8 @@ function stage(input){
     const meta=read(path.join(input,'rmt-version.json'))
     if(meta.local||meta.test!==test||!['x64','x86','arm64'].includes(meta.arch)||meta.draft!==draft||'workbenchZip' in meta)
       throw Error('Expected a standard build with matching mode and architecture')
+    if(meta.distribution&&meta.distribution.shell!==shell&&!(only==='workbench'&&meta.distribution.shell===null))
+      throw Error('发行标记与选定的外壳不一致')
     bundleTarget={os:'windows',arch:meta.arch}
     const zip=path.join(input,'rmt-workbench-'+meta.version+'-'+targetName(bundleTarget)+'.zip')
     hostZip=zip

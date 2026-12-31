@@ -77,6 +77,7 @@ for(const fault of ['ready',null]){
       try{
         await main.wait("document.documentElement.dataset.ready==='true'",{timeout:30000})
         assert.equal(await main.eval("import('./protocol.js').then(m=>m.request('updates.settings')).then(s=>s.host)"),expected.meta.version)
+        assert.equal(await main.eval("import('./protocol.js').then(m=>m.request('updates.status')).then(s=>s.ui.activeName)"),expected.meta.distribution.shell)
         assert.equal(read(path.join(home,'plugins.enabled.json'))['rmt-chat'],'off')
         assert.equal(digest(path.join(home,'plugins.enabled.json')),prefs)
         await main.eval('window.rmtRequestClose();true').catch(()=>{})
