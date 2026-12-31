@@ -226,7 +226,10 @@ impl Candidate {
             return Err(STALE.into());
         }
         let recipient = store.recipient(&base, &key)?;
-        let (original, bound) = match (store.snapshot(&turn.chat_id)?, turn.revision.as_deref()) {
+        let (original, bound) = match (
+            store.conversations.snapshot(&turn.chat_id)?,
+            turn.revision.as_deref(),
+        ) {
             (Some((chat, revision, bound)), Some(expected)) if revision == expected => {
                 (Some(chat), bound)
             }
@@ -346,9 +349,10 @@ impl Candidate {
         // 提交标识就是生成标识。沿用写入日志的原子发布，不将接纳和模型调用分两次重试。
         let operation =
             json!({"operationId":t.id,"revision":t.revision,"turn":t,"signature":self.signature});
-        let write = Write::begin(store, "ai.generate", &t.chat_id, &operation)?;
-        let revision = write.run(store, crate::service_error_code, |txn| {
+        let write = Write::begin(&store.conversations, "ai.generate", &t.chat_id, &operation)?;
+        let revision = write.run(&store.conversations, crate::service_error_code, |txn| {
             store
+                .conversations
                 .write_record(
                     txn,
                     &chat,
@@ -480,9 +484,9 @@ impl Delivery {
     }
     pub fn put(&mut self, store: &Store, mut chat: Value) -> Result<Value, String> {
         let id = chat["id"].as_str().filter(|id| valid_id(id)).ok_or(STALE)?;
-        let write = Write::begin(store, "ai.put", id, &chat)?;
+        let write = Write::begin(&store.conversations, "ai.put", id, &chat)?;
         chat.as_object_mut().ok_or(STALE)?.remove("operationId");
-        write.run(store, crate::service_error_code, |txn| {
+        write.run(&store.conversations, crate::service_error_code, |txn| {
             self.publish(store, txn, chat)
         })
     }
@@ -497,7 +501,7 @@ impl Delivery {
         let retry = self.retries.get(&id);
         let bind = retry.and_then(|r| r.replacement(&chat));
         if let Some(retry) = retry.filter(|r| r.summary) {
-            let (before, revision, _) = store.snapshot(&id)?.ok_or(STALE)?;
+            let (before, revision, _) = store.conversations.snapshot(&id)?.ok_or(STALE)?;
             if expected.as_ref().and_then(Value::as_str) != Some(&revision) {
                 return Err(STALE.into());
             }
@@ -514,7 +518,7 @@ impl Delivery {
                     .ok_or(STALE)?;
                 reply["interrupted"] = original.clone();
                 *last = reply;
-                let revision = store.write_record(
+                let revision = store.conversations.write_record(
                     write,
                     &stored,
                     Some(&revision),
@@ -530,7 +534,7 @@ impl Delivery {
                 .as_array()
                 .is_some_and(|m| m.len() > r.count)
         });
-        let revision = store.save_reply(
+        let revision = store.conversations.save_reply(
             write,
             &chat,
             expected.as_ref().and_then(Value::as_str),
@@ -702,11 +706,14 @@ mod tests {
         let copy = root.join("ai/chat-before-summary");
         std::fs::write(&copy, b"blocked").unwrap();
         assert!(pending.put(&store, update.clone()).is_err());
-        assert_eq!(store.snapshot(id).unwrap().unwrap().0, original);
+        assert_eq!(
+            store.conversations.snapshot(id).unwrap().unwrap().0,
+            original
+        );
         std::fs::remove_file(&copy).unwrap();
         let receipt = pending.put(&store, update.clone()).unwrap();
         assert!(pending.put(&store, update).is_err());
-        let (mut saved, rev, _) = store.snapshot(id).unwrap().unwrap();
+        let (mut saved, rev, _) = store.conversations.snapshot(id).unwrap().unwrap();
         assert_eq!(receipt["interrupted"]["content"], "private marker");
         assert_eq!(saved["messages"][1]["interrupted"], receipt["interrupted"]);
         let sent = history(saved["messages"].as_array().unwrap(), &Kind::Ask, "next").unwrap();
@@ -717,12 +724,13 @@ mod tests {
             .remove("interrupted");
         assert!(
             store
+                .conversations
                 .save_reply(&mut Write::default(), &saved, Some(&rev), None)
                 .is_err()
         );
         let file = copy.join(format!("{id}.json"));
         assert!(file.is_file());
-        store.delete(id).unwrap();
+        store.conversations.delete(id).unwrap();
         assert!(!file.exists());
         std::fs::remove_dir_all(root).unwrap();
     }

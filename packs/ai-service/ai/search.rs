@@ -33,8 +33,9 @@ impl Search {
             .name("history-search".into())
             .spawn(move || {
                 for q in rx {
-                    let mut result =
-                        store.search(&q.text, || current.load(Ordering::Acquire) != q.serial);
+                    let mut result = store
+                        .conversations
+                        .search(&q.text, || current.load(Ordering::Acquire) != q.serial);
                     // Older interfaces only accept an array of matching IDs.
                     if !q.report_skipped
                         && let Ok(value) = &mut result

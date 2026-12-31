@@ -1,47 +1,33 @@
-//! Private to the desktop process. Only the public settings and chat records
-//! cross the webview boundary, never the connection credentials.
-use crate::{
-    ai_transport::validate_base,
-    domain::{STEP_INPUT_LIMIT, valid_id},
-};
-mod history;
+//! 旧组合服务保留连接设置和既有数据目录，会话文件统一交给会话库。
+use crate::ai_transport::validate_base;
+#[cfg(test)]
+use crate::domain::STEP_INPUT_LIMIT;
+#[cfg(test)]
+use rmt_conversation_store::valid_chat;
+pub(crate) use rmt_conversation_store::{CONFLICT, Edit, bound_notice};
+use rmt_conversation_store::{Store as Conversations, directory, exists, valid_model};
 mod recipient;
-mod records;
 use base64::prelude::*;
-use records::read_chat;
-pub(crate) use records::{CONFLICT, Edit};
 use rmt_runtime::storage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    env, fs, io,
+    env,
     path::{Path, PathBuf},
 };
 
 const LOCAL: &str = "http://127.0.0.1:11434/v1";
 const SETTINGS_LIMIT: usize = 128 * 1024;
-const CHAT_LIMIT: usize = 32 * 1024 * 1024;
-const NOTICE_LIMIT: usize = 4096;
-
-// Bound host-generated summaries before they enter the WebView's chat copy.
-// The approval subject and tool arguments must never be silently truncated.
-pub(crate) fn bound_notice(notice: &mut Value) {
-    if let Value::String(text) = notice
-        && text.len() > NOTICE_LIMIT
-    {
-        text.truncate(text.floor_char_boundary(NOTICE_LIMIT - '…'.len_utf8()));
-        text.push('…');
-    }
-}
-
 const BAD_SETTINGS: &str =
     "无法读取模型设置，请备份并移走数据目录下的 ai/settings.json 后重新设置。";
 const BAD_KEY: &str =
     "无法解密已保存的 API 密钥。请核对服务地址，重新输入密钥或明确清除密钥后保存。";
-const BAD_CHAT: &str = "会话文件损坏或格式不受支持，原文件已保留。";
-
 #[derive(Clone)]
-pub struct Store(PathBuf, String);
+pub struct Store {
+    root: PathBuf,
+    storage_id: String,
+    pub(crate) conversations: Conversations,
+}
 
 pub enum SettingsUpdate {
     Unchanged(Value),
@@ -84,10 +70,6 @@ fn public_settings(base: &str, model: &str, has_key: bool) -> Value {
     json!({"base": base, "model": model, "hasKey": has_key})
 }
 
-fn valid_model(model: &str) -> bool {
-    model.len() <= 1024 && !model.contains(char::is_control)
-}
-
 use rmt_model_transport::secrets::{dpapi, valid_key};
 
 // Require both endpoint and model. A standalone key must never be forwarded
@@ -114,14 +96,27 @@ impl Store {
     }
 
     pub(crate) fn bound(root: &Path, storage_id: &str) -> Self {
-        Self(root.join("ai"), storage_id.to_owned())
+        let root = root.join("ai");
+        Self {
+            conversations: Conversations::new(root.clone()),
+            root,
+            storage_id: storage_id.to_owned(),
+        }
     }
-
-    fn chats(&self) -> Result<PathBuf, String> {
-        directory(&self.0)?;
-        let chats = self.0.join("chats");
-        directory(&chats)?;
-        Ok(chats)
+    #[cfg(test)]
+    pub fn save(
+        &self,
+        chat: &Value,
+        expected: Option<&str>,
+        bind: Option<&str>,
+    ) -> Result<String, String> {
+        self.conversations.write_record(
+            &mut crate::native::receipts::Write::default(),
+            chat,
+            expected,
+            bind,
+            Edit::Admission,
+        )
     }
 
     pub fn load(&self) -> Result<Value, String> {
@@ -150,33 +145,10 @@ impl Store {
                 public_settings(LOCAL, "", false)
             }
         };
-        let mut chats = Vec::new();
-        let mut skipped = 0;
-        for entry in fs::read_dir(self.chats()?).map_err(|_| "无法读取会话目录。")? {
-            let Ok(entry) = entry else {
-                skipped += 1;
-                continue;
-            };
-            let path = entry.path();
-            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if path.extension().is_some_and(|ext| ext == "json") && valid_id(id) {
-                match if summaries {
-                    self.summary(&path, id)
-                } else {
-                    read_chat(&path, id)
-                } {
-                    Ok(Some(chat)) => chats.push(chat),
-                    Ok(None) => {}
-                    Err(_) => skipped += 1,
-                }
-            }
-        }
+        let (chats, skipped) = self.conversations.list(summaries)?;
         if skipped != 0 {
             warnings.push(format!("有 {skipped} 条会话无法读取，原文件已保留。"));
         }
-        chats.sort_by_key(|chat| std::cmp::Reverse(chat["updated"].as_u64()));
         let mut data = json!({"settings": settings});
         data["chats"] = Value::Array(chats);
         if !warnings.is_empty() {
@@ -186,8 +158,8 @@ impl Store {
     }
 
     fn profile(&self) -> Result<Profile, String> {
-        directory(&self.0)?;
-        let path = self.0.join("settings.json");
+        directory(&self.root)?;
+        let path = self.root.join("settings.json");
         if !exists(&path, false)? {
             let (base, model, key) = defaults(|name| env::var(name).ok());
             return Ok(Profile {
@@ -251,7 +223,7 @@ impl Store {
         // Compare the resolved connection, not the encrypted bytes. Re-entering
         // a saved key or normalizing a URL must not cancel unrelated requests.
         let unchanged = base == old.base && model == old.model && old.key.as_deref() == Ok(key);
-        let path = self.0.join("settings.json");
+        let path = self.root.join("settings.json");
         let settings = public_settings(&base, model, !key.is_empty());
         if unchanged && exists(&path, false)? {
             return Ok(SettingsUpdate::Unchanged(settings));
@@ -277,7 +249,9 @@ impl Store {
             // An explicit replacement may repair an unreadable key only after
             // preserving the original, e.g. when migrating Windows profiles.
             let previous = storage::read(&path, SETTINGS_LIMIT).map_err(|_| BAD_SETTINGS)?;
-            let backup = self.0.join(format!("settings.{}.bak", storage::unique()));
+            let backup = self
+                .root
+                .join(format!("settings.{}.bak", storage::unique()));
             storage::write(&backup, &previous).map_err(|_| "无法备份原模型设置，未保存更改。")?;
         }
         storage::write(&path, &bytes).map_err(|_| "无法保存模型设置。")?;
@@ -290,149 +264,10 @@ impl Store {
     }
 }
 
-fn valid_chat(chat: &Value, id: &str) -> bool {
-    let millis = |v: &Value| v.as_u64().is_some_and(|n| n <= 9_007_199_254_740_991);
-    chat.as_object().is_some_and(|fields| fields.len() == 5)
-        && chat["id"] == id
-        && chat["title"]
-            .as_str()
-            .is_some_and(|s| s.chars().count() <= 80)
-        && millis(&chat["created"])
-        && millis(&chat["updated"])
-        && chat["messages"]
-            .as_array()
-            .is_some_and(|messages| messages.iter().all(valid_message))
-}
-
-// Only presentation data survives a restart. Approval tickets, raw tool
-// results and the model's original requests must never be replayed.
-// 已发布对话格式的展示容量。更换智能体或调整新任务预算不得缩减历史。
-const HISTORY_STEP_LIMIT: usize = 24;
-const HISTORY_ROUND_LIMIT: u64 = 8;
-
-fn valid_steps(value: &Value) -> bool {
-    let Some(steps) = value.as_array() else {
-        return false;
-    };
-    let mut round = 0;
-    steps.len() <= HISTORY_STEP_LIMIT
-        && steps.iter().enumerate().all(|(i, step)| {
-            let Some(current) = step["round"].as_u64() else {
-                return false;
-            };
-            if current == 0
-                || current > HISTORY_ROUND_LIMIT
-                || current < round
-                || current > round + 1
-            {
-                return false;
-            }
-            round = current;
-            step.as_object().is_some_and(|fields| fields.len() == 6)
-                && step["seq"].as_u64() == Some(i as u64 + 1)
-                && step["name"].as_str().is_some_and(|n| {
-                    !n.is_empty()
-                        && n.len() <= 64
-                        && n.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
-                })
-                && step["input"]
-                    .as_str()
-                    .is_some_and(|s| s.len() <= STEP_INPUT_LIMIT)
-                && step["output"]
-                    .as_str()
-                    .is_some_and(|s| s.len() <= NOTICE_LIMIT)
-                && matches!(
-                    step["state"].as_str(),
-                    Some(
-                        "queued"
-                            | "approval"
-                            | "running"
-                            | "success"
-                            | "error"
-                            | "denied"
-                            | "stopped"
-                    )
-                )
-        })
-}
-
-fn valid_message(message: &Value) -> bool {
-    let Some(fields) = message.as_object() else {
-        return false;
-    };
-    let Some(text) = message["content"].as_str() else {
-        return false;
-    };
-    match message["role"].as_str() {
-        Some("user") => fields.len() == 2 && !text.trim().is_empty(),
-        Some("assistant") => {
-            fields.keys().all(|k| {
-                matches!(
-                    k.as_str(),
-                    "role" | "content" | "model" | "error" | "status" | "steps" | "interrupted"
-                )
-            }) && fields
-                .get("model")
-                .is_none_or(|m| m.as_str().is_some_and(valid_model))
-                && fields
-                    .get("error")
-                    .is_none_or(|e| e.as_str().is_some_and(|s| s.len() <= NOTICE_LIMIT))
-                && fields.get("interrupted").is_none_or(|old| {
-                    message["status"] == "done"
-                        && old["role"] == "assistant"
-                        && old["status"] != "done"
-                        && old.get("steps").is_none()
-                        && old.get("interrupted").is_none()
-                        && valid_message(old)
-                })
-                && fields.get("steps").is_none_or(valid_steps)
-                && fields.get("status").is_none_or(|s| {
-                    matches!(s.as_str(), Some("streaming" | "stopped" | "error" | "done"))
-                })
-        }
-        _ => false,
-    }
-}
-
-// Check each component below the session's canonical root before opening it.
-fn exists(path: &Path, directory: bool) -> Result<bool, String> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(_) => return Err("无法访问本地 AI 数据。".into()),
-    };
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-            return Err("本地 AI 数据路径不能使用重解析点。".into());
-        }
-    }
-    if (directory && !meta.is_dir()) || (!directory && !meta.is_file()) {
-        return Err("本地 AI 数据路径无效。".into());
-    }
-    Ok(true)
-}
-
-fn directory(path: &Path) -> Result<(), String> {
-    if !exists(path, true)? {
-        if let Err(e) = fs::create_dir(path)
-            && e.kind() != io::ErrorKind::AlreadyExists
-        {
-            return Err("无法创建本地 AI 数据目录。".into());
-        }
-        if !exists(path, true)? {
-            return Err("无法访问本地 AI 数据目录。".into());
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     const A: &str = "723ab9cf-0e6d-4ced-92e6-b028024370a2";
     const B: &str = "5c5ed752-210c-4773-9865-472c7dd2d907";
@@ -459,7 +294,7 @@ mod tests {
             let a = store.recipient(LOCAL, key).unwrap();
             // Copied records retain their original audience. A new storage
             // instance must obtain consent before continuing that history.
-            let other = Store::bound(store.0.parent().unwrap(), &"b".repeat(64));
+            let other = Store::bound(store.root.parent().unwrap(), &"b".repeat(64));
             for credential in [key, ""] {
                 assert_ne!(
                     store.recipient(LOCAL, credential).unwrap(),
@@ -479,21 +314,25 @@ mod tests {
             assert!(store.recipient("not-a-url", key).is_err());
             assert!(store.recipient(LOCAL, "invalid key").is_err());
             let revision = store.save(&chat(A, 2), None, Some(&a)).unwrap();
-            let reopened = Store::new(store.0.parent().unwrap());
+            let reopened = Store::new(store.root.parent().unwrap());
             assert_eq!(reopened.recipient(LOCAL, key).unwrap(), a);
             assert_eq!(
-                reopened.snapshot(A).unwrap(),
+                reopened.conversations.snapshot(A).unwrap(),
                 Some((chat(A, 2), revision, Some(a.clone())))
             );
             for data in [
                 store.history().unwrap(),
                 store.load().unwrap(),
-                store.read(A).unwrap(),
+                store.conversations.read(A).unwrap(),
             ] {
                 let json = data.to_string();
                 assert!(!json.contains("_host") && !json.contains(&a) && !json.contains(key));
             }
-            let file = store.chats().unwrap().join(format!("{A}.json"));
+            let file = store
+                .conversations
+                .chats()
+                .unwrap()
+                .join(format!("{A}.json"));
             let raw = fs::read_to_string(file).unwrap();
             assert!(!raw.contains(key));
             assert!(!raw.contains(LOCAL));
@@ -503,11 +342,15 @@ mod tests {
     #[test]
     fn chat_upgrade_resumes_after_backup_and_deletion_removes_both_copies() {
         isolated(|store| {
-            let file = store.chats().unwrap().join(format!("{A}.json"));
+            let file = store
+                .conversations
+                .chats()
+                .unwrap()
+                .join(format!("{A}.json"));
             let original = serde_json::to_vec_pretty(&chat(A, 1)).unwrap();
             fs::write(&file, &original).unwrap();
-            let (_, rev, _) = store.snapshot(A).unwrap().unwrap();
-            let dir = store.0.join("chat-upgrade");
+            let (_, rev, _) = store.conversations.snapshot(A).unwrap().unwrap();
+            let dir = store.root.join("chat-upgrade");
             fs::create_dir(&dir).unwrap();
             let copy = dir.join(format!("{A}.json"));
             fs::write(&copy, b"unrelated").unwrap();
@@ -527,7 +370,7 @@ mod tests {
                     .len(),
                 1
             );
-            reopened.delete(A).unwrap();
+            reopened.conversations.delete(A).unwrap();
             assert!(!copy.exists() && !file.exists());
         })
     }
@@ -535,23 +378,30 @@ mod tests {
     #[test]
     fn old_chats_stay_unbound_until_an_explicit_versioned_host_write() {
         isolated(|store| {
-            let file = store.chats().unwrap().join(format!("{A}.json"));
+            let file = store
+                .conversations
+                .chats()
+                .unwrap()
+                .join(format!("{A}.json"));
             let legacy = chat(A, 1);
             let raw = serde_json::to_vec(&legacy).unwrap();
             fs::write(&file, &raw).unwrap();
-            let (plain, rev, recipient) = store.snapshot(A).unwrap().unwrap();
+            let (plain, rev, recipient) = store.conversations.snapshot(A).unwrap().unwrap();
             assert_eq!(plain, legacy);
             assert_eq!(recipient, None);
-            assert_eq!(store.read(A).unwrap()["revision"], rev);
+            assert_eq!(store.conversations.read(A).unwrap()["revision"], rev);
             assert_eq!(store.load().unwrap()["chats"][0]["revision"], rev);
             assert_eq!(store.history().unwrap()["chats"][0]["revision"], rev);
-            assert_eq!(store.search("你好", || false).unwrap(), json!([A]));
+            assert_eq!(
+                store.conversations.search("你好", || false).unwrap(),
+                json!([A])
+            );
             assert_eq!(fs::read(&file).unwrap(), raw);
             let id = store.recipient(LOCAL, "").unwrap();
             assert!(store.save(&legacy, None, Some(&id)).is_err());
             let edited = chat(A, 2);
             let next = store.save(&edited, Some(&rev), None).unwrap();
-            assert_eq!(store.snapshot(A).unwrap().unwrap().2, None);
+            assert_eq!(store.conversations.snapshot(A).unwrap().unwrap().2, None);
             assert!(store.save(&edited, Some(&rev), Some(&id)).is_err());
             let bound = store.save(&edited, Some(&next), Some(&id)).unwrap();
             for field in ["_host", "recipient", "revision"] {
@@ -561,12 +411,15 @@ mod tests {
             }
             let saved = store.save(&edited, Some(&bound), None).unwrap();
             assert_ne!(saved, bound);
-            assert_eq!(store.snapshot(A).unwrap().unwrap().2, Some(id));
+            assert_eq!(
+                store.conversations.snapshot(A).unwrap().unwrap().2,
+                Some(id)
+            );
             let cleared = store.save(&edited, Some(&saved), Some("")).unwrap();
-            assert_eq!(store.snapshot(A).unwrap().unwrap().2, None);
-            store.delete(A).unwrap();
+            assert_eq!(store.conversations.snapshot(A).unwrap().unwrap().2, None);
+            store.conversations.delete(A).unwrap();
             assert!(store.save(&edited, Some(&cleared), None).is_err());
-            assert_eq!(store.snapshot(A).unwrap(), None);
+            assert_eq!(store.conversations.snapshot(A).unwrap(), None);
         });
     }
 
@@ -575,7 +428,7 @@ mod tests {
     fn damaged_identity_secret_is_preserved_and_never_replaced_silently() {
         isolated(|store| {
             let recipient = store.recipient(LOCAL, "key").unwrap();
-            let path = store.0.join("recipient.bin");
+            let path = store.root.join("recipient.bin");
             let previous = fs::read(&path).unwrap();
             fs::write(&path, b"damaged").unwrap();
             assert!(store.recipient(LOCAL, "key").is_err());
@@ -590,13 +443,16 @@ mod tests {
     fn only_one_writer_can_publish_against_the_same_revision() {
         isolated(|store| {
             let rev = store.save(&chat(A, 1), None, None).unwrap();
-            let other = Store::new(store.0.parent().unwrap());
+            let other = Store::new(store.root.parent().unwrap());
             std::thread::scope(|scope| {
                 let a = scope.spawn(|| store.save(&chat(A, 2), Some(&rev), None));
                 let b = scope.spawn(|| other.save(&chat(A, 3), Some(&rev), None));
                 let (a, b) = (a.join().unwrap(), b.join().unwrap());
                 assert_ne!(a.is_ok(), b.is_ok());
-                assert_eq!(store.snapshot(A).unwrap().unwrap().1, a.or(b).unwrap());
+                assert_eq!(
+                    store.conversations.snapshot(A).unwrap().unwrap().1,
+                    a.or(b).unwrap()
+                );
             });
         });
     }
@@ -606,19 +462,23 @@ mod tests {
         isolated(|store| {
             let original = chat(A, 1);
             let rev = store.save(&original, None, None).unwrap();
-            let path = store.chats().unwrap().join(format!("{A}.json"));
+            let path = store
+                .conversations
+                .chats()
+                .unwrap()
+                .join(format!("{A}.json"));
             let mut edited: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             edited["title"] = json!("外部修改");
             fs::write(&path, edited.to_string()).unwrap();
             assert!(store.save(&original, Some(&rev), None).is_err());
-            let current = store.snapshot(A).unwrap().unwrap().1;
+            let current = store.conversations.snapshot(A).unwrap().unwrap().1;
             assert_ne!(current, rev);
             edited["_host"]["recipient"] = json!("invalid");
             let damaged = edited.to_string();
             fs::write(&path, &damaged).unwrap();
-            assert!(store.snapshot(A).is_err());
+            assert!(store.conversations.snapshot(A).is_err());
             assert!(store.save(&original, Some(&current), None).is_err());
-            assert!(store.delete(A).is_err());
+            assert!(store.conversations.delete(A).is_err());
             assert_eq!(fs::read_to_string(path).unwrap(), damaged);
         });
     }
@@ -630,10 +490,14 @@ mod tests {
             history["messages"][1]["steps"] = Value::Array((1..=20).map(|seq| json!({
                 "seq":seq,"round":1+(seq-1)/4,"name":"calculate","state":"success","input":"1+1","output":"2"
             })).collect());
-            let path = store.chats().unwrap().join(format!("{A}.json"));
+            let path = store
+                .conversations
+                .chats()
+                .unwrap()
+                .join(format!("{A}.json"));
             fs::write(&path, serde_json::to_vec(&history).unwrap()).unwrap();
-            let reopened = Store::new(store.0.parent().unwrap());
-            let (record, _, _) = reopened.snapshot(A).unwrap().unwrap();
+            let reopened = Store::new(store.root.parent().unwrap());
+            let (record, _, _) = reopened.conversations.snapshot(A).unwrap().unwrap();
             assert_eq!(
                 record["messages"][1]["steps"],
                 history["messages"][1]["steps"]
@@ -675,18 +539,22 @@ mod tests {
         isolated(|store| {
             let revision = store.save(&chat(A, 1), None, None).unwrap();
             store.save(&chat(B, 2), None, None).unwrap();
-            let index = store.0.join("history").join(format!("{A}.json"));
+            let index = store.root.join("history").join(format!("{A}.json"));
             assert!(!fs::read_to_string(&index).unwrap().contains("你好"));
             let history = store.history().unwrap();
             assert_eq!(history["chats"][0]["id"], B);
             assert!(history["chats"][0].get("messages").is_none());
             let mut expected = chat(A, 1);
             expected["revision"] = json!(revision);
-            assert_eq!(store.read(A).unwrap(), expected);
+            assert_eq!(store.conversations.read(A).unwrap(), expected);
             assert_eq!(history["chats"][1]["revision"], revision);
             fs::write(&index, b"{").unwrap();
             assert_eq!(store.history().unwrap()["chats"], history["chats"]);
-            let path = store.chats().unwrap().join(format!("{A}.json"));
+            let path = store
+                .conversations
+                .chats()
+                .unwrap()
+                .join(format!("{A}.json"));
             let mut changed = chat(A, 8);
             changed["title"] = json!("外部更改后的标题");
             fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
@@ -694,10 +562,10 @@ mod tests {
                 store.history().unwrap()["chats"][0]["title"],
                 changed["title"]
             );
-            store.delete(A).unwrap();
+            store.conversations.delete(A).unwrap();
             assert!(!index.exists());
-            assert!(store.read(A).is_err());
-            assert!(store.read("../settings").is_err());
+            assert!(store.conversations.read(A).is_err());
+            assert!(store.conversations.read("../settings").is_err());
             assert_eq!(
                 store.history().unwrap()["chats"].as_array().unwrap().len(),
                 1
@@ -712,13 +580,33 @@ mod tests {
             a["messages"][0]["content"] = json!("Keep My Message Local");
             store.save(&a, None, None).unwrap();
             store.save(&chat(B, 2), None, None).unwrap();
-            assert_eq!(store.search("my message", || false).unwrap(), json!([A]));
-            assert_eq!(store.search("你好", || false).unwrap(), json!([B]));
-            assert_eq!(store.search("你好", || true).unwrap(), Value::Null);
-            assert_eq!(store.search("本地对话", || false).unwrap(), json!([]));
-            fs::write(store.chats().unwrap().join(format!("{B}.json")), b"{").unwrap();
             assert_eq!(
-                store.search("my message", || false).unwrap(),
+                store.conversations.search("my message", || false).unwrap(),
+                json!([A])
+            );
+            assert_eq!(
+                store.conversations.search("你好", || false).unwrap(),
+                json!([B])
+            );
+            assert_eq!(
+                store.conversations.search("你好", || true).unwrap(),
+                Value::Null
+            );
+            assert_eq!(
+                store.conversations.search("本地对话", || false).unwrap(),
+                json!([])
+            );
+            fs::write(
+                store
+                    .conversations
+                    .chats()
+                    .unwrap()
+                    .join(format!("{B}.json")),
+                b"{",
+            )
+            .unwrap();
+            assert_eq!(
+                store.conversations.search("my message", || false).unwrap(),
                 json!({"ids":[A],"skipped":1})
             );
         });
@@ -738,7 +626,7 @@ mod tests {
             changed["revision"] =
                 json!(store.save(&changed, a["revision"].as_str(), None).unwrap());
             assert_eq!(store.load().unwrap()["chats"], json!([changed, b]));
-            store.delete(B).unwrap();
+            store.conversations.delete(B).unwrap();
             assert_eq!(store.load().unwrap()["chats"], json!([changed]));
         });
     }
@@ -748,7 +636,7 @@ mod tests {
         isolated(|store| {
             for id in ["../settings", "", "NUL", "123", "abc:def"] {
                 assert!(store.save(&chat(id, 2), None, None).is_err());
-                assert!(store.delete(id).is_err());
+                assert!(store.conversations.delete(id).is_err());
             }
             for (field, value) in [
                 ("created", json!(-1)),
@@ -765,7 +653,7 @@ mod tests {
                 invalid[field] = value;
                 assert!(store.save(&invalid, None, None).is_err());
             }
-            assert!(!store.0.exists());
+            assert!(!store.root.exists());
         });
     }
 
@@ -774,17 +662,21 @@ mod tests {
         isolated(|store| {
             let mut b = chat(B, 3);
             b["revision"] = json!(store.save(&b, None, None).unwrap());
-            let path = store.chats().unwrap().join(format!("{A}.json"));
+            let path = store
+                .conversations
+                .chats()
+                .unwrap()
+                .join(format!("{A}.json"));
             for bytes in [b"{".to_vec(), serde_json::to_vec(&chat(B, 1)).unwrap()] {
                 fs::write(&path, &bytes).unwrap();
                 let data = store.load().unwrap();
                 assert_eq!(data["chats"], json!([b]));
                 assert!(data["warning"].is_string());
                 assert!(store.save(&chat(A, 2), None, None).is_err());
-                assert!(store.delete(A).is_err());
+                assert!(store.conversations.delete(A).is_err());
                 assert_eq!(fs::read(&path).unwrap(), bytes);
             }
-            let settings = store.0.join("settings.json");
+            let settings = store.root.join("settings.json");
             fs::write(&settings, b"broken").unwrap();
             assert_eq!(store.load().unwrap()["chats"], json!([b]));
             assert!(store.connection().is_err());
@@ -828,8 +720,8 @@ mod tests {
     #[test]
     fn unreadable_keys_require_explicit_replacement_and_backup() {
         isolated(|store| {
-            directory(&store.0).unwrap();
-            let path = store.0.join("settings.json");
+            directory(&store.root).unwrap();
+            let path = store.root.join("settings.json");
             let original =
                 json!({"base":LOCAL,"model":"demo","protectedKey":"!invalid!"}).to_string();
             fs::write(&path, &original).unwrap();
@@ -847,7 +739,7 @@ mod tests {
                 .configure(&json!({"base":LOCAL,"model":"demo","key":""}))
                 .unwrap();
             assert_eq!(store.connection().unwrap().2, "");
-            let backup = fs::read_dir(&store.0)
+            let backup = fs::read_dir(&store.root)
                 .unwrap()
                 .map(|entry| entry.unwrap().path())
                 .find(|file| file.extension().is_some_and(|ext| ext == "bak"))
@@ -899,11 +791,11 @@ mod tests {
                 store.configure(&params).unwrap(),
                 public_settings(LOCAL, "demo", true)
             );
-            let file = store.0.join("settings.json");
+            let file = store.root.join("settings.json");
             let raw = fs::read_to_string(&file).unwrap();
             assert!(!raw.contains(key));
             let recipient = store.recipient(LOCAL, key).unwrap();
-            let reopened = Store::new(store.0.parent().unwrap());
+            let reopened = Store::new(store.root.parent().unwrap());
             for same in [
                 params.clone(),
                 json!({"base":format!("{LOCAL}/"),"model":" demo "}),

@@ -273,13 +273,13 @@ pub(crate) fn serve(
                 if matches!(cmd.request.method.as_str(), "ai.put" | "ai.rename")
                     && let Some(id) = params["id"].as_str()
                     && let Ok(write) = crate::native::receipts::Write::begin(
-                        &store,
+                        &store.conversations,
                         &cmd.request.method,
                         id,
                         params,
                     )
                 {
-                    let _ = write.run(&store, crate::service_error_code, |_| {
+                    let _ = write.run(&store.conversations, crate::service_error_code, |_| {
                         Err("操作在开始前已取消。".into())
                     });
                 }
@@ -357,7 +357,7 @@ pub(crate) fn serve(
                 {
                     Err("请等待当前生成结束后再重命名。".into())
                 } else {
-                    store.rename(params)
+                    store.conversations.rename(params)
                 }
             }
             Operation::Read
@@ -365,7 +365,9 @@ pub(crate) fn serve(
             {
                 Err("回答尚未完成保存，请稍后重新读取。".into())
             }
-            Operation::Read => store.read(params["id"].as_str().unwrap_or_default()),
+            Operation::Read => store
+                .conversations
+                .read(params["id"].as_str().unwrap_or_default()),
             // Older independently installed interfaces expect the full startup payload.
             Operation::Open => {
                 let result = store.load();
@@ -395,7 +397,7 @@ pub(crate) fn serve(
                     data
                 })
             }
-            Operation::WriteStatus => store.write_status(params),
+            Operation::WriteStatus => store.conversations.write_status(params),
             Operation::Put => delivery.put(&store, request.params.take()),
             Operation::Prepare => delivery.prepare(&store, &registry, request.params.take()),
             Operation::Discard => {
@@ -409,7 +411,7 @@ pub(crate) fn serve(
                 policies.retain(|(id, _, _), _| id != chat);
                 jobs.retain(|job| job.chat_id != chat);
                 if request.method == "ai.delete" {
-                    store.delete(chat).map(|_| Value::Null)
+                    store.conversations.delete(chat).map(|_| Value::Null)
                 } else {
                     Ok(Value::Null)
                 }

@@ -11,6 +11,7 @@ name = "rmt-ai-service"
 path = "main.rs"
 
 [dependencies]
+rmt-conversation-store = { path = "../conversation-store" }
 rmt-protocol.workspace = true
 rmt-runtime.workspace = true
 rmt-service-sdk = { path = "../../sdk/native" }

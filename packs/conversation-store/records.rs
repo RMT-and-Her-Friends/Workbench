@@ -15,10 +15,10 @@ use std::{
 // Session owns the cross-process data lease. Serialize competing Store
 // instances in that session from revision comparison through publication.
 static WRITER: Mutex<()> = Mutex::new(());
-pub(crate) const CONFLICT: &str = "会话已更改或删除，请重新打开会话后再试。";
+pub const CONFLICT: &str = "会话已更改或删除，请重新打开会话后再试。";
 const SAVE_ERROR: &str = "无法保存会话，请检查磁盘空间和目录权限。";
 
-pub(super) type Snapshot = (Value, String, Option<String>);
+pub type Snapshot = (Value, String, Option<String>);
 
 #[derive(Serialize)]
 struct Record<'a> {
@@ -115,13 +115,13 @@ impl Documents for Store {
     }
 }
 
-pub(crate) enum Edit {
+pub enum Edit {
     Admission,
     Reply,
     Summary,
 }
 impl Store {
-    pub(crate) fn write_status(&self, params: &Value) -> Result<Value, String> {
+    pub fn write_status(&self, params: &Value) -> Result<Value, String> {
         let _guard = WRITER.lock().map_err(|_| SAVE_ERROR)?;
         receipts::status(self, params, |commit| {
             let mut result = serde_json::json!({"revision":commit.revision});
@@ -147,7 +147,7 @@ impl Store {
         read_snapshot(&self.chats()?.join(format!("{id}.json")), id)
     }
 
-    pub(crate) fn rename(&self, params: &Value) -> Result<Value, String> {
+    pub fn rename(&self, params: &Value) -> Result<Value, String> {
         let id = params["id"].as_str().ok_or(BAD_CHAT)?;
         let revision = params["revision"].as_str().ok_or(CONFLICT)?;
         let write = Write::begin(self, "ai.rename", id, params)?;
@@ -162,16 +162,6 @@ impl Store {
         })
     }
 
-    #[cfg(test)]
-    pub fn save(
-        &self,
-        chat: &Value,
-        expected: Option<&str>,
-        bind: Option<&str>,
-    ) -> Result<String, String> {
-        self.write_record(&mut Write::default(), chat, expected, bind, Edit::Admission)
-    }
-
     // Only admission of a reviewed turn can add a question. Progress saves
     // can update the title and the current answer, including a retry trace.
     pub fn save_reply(
@@ -184,7 +174,7 @@ impl Store {
         self.write_record(write, chat, expected, bind, Edit::Reply)
     }
 
-    pub(crate) fn write_record(
+    pub fn write_record(
         &self,
         write: &mut Write,
         chat: &Value,
@@ -235,7 +225,7 @@ impl Store {
         if let Some(original) = legacy {
             let dir = self.0.join("chat-upgrade");
             directory(&dir).map_err(|_| "无法创建会话升级前备份目录，原会话未改动。")?;
-            crate::upgrade::preserve(&dir.join(format!("{id}.json")), &original, "会话")?;
+            rmt_runtime::upgrade::preserve(&dir.join(format!("{id}.json")), &original, "会话")?;
             if storage::read(&path, CHAT_LIMIT).map_err(|_| CONFLICT)? != original {
                 return Err(CONFLICT.into());
             }
@@ -257,7 +247,7 @@ impl Store {
                     return Err(CONFLICT.into());
                 }
             } else {
-                crate::upgrade::preserve(&copy, &original, "整理前会话")?;
+                rmt_runtime::upgrade::preserve(&copy, &original, "整理前会话")?;
             }
             if storage::read(&path, CHAT_LIMIT).map_err(|_| CONFLICT)? != original {
                 return Err(CONFLICT.into());

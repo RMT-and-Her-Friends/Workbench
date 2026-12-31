@@ -11,7 +11,7 @@ const BAD_IDENTITY: &str = "无法确认模型连接身份，请检查 Windows �
 impl Store {
     pub fn recipient(&self, base: &str, key: &str) -> Result<String, String> {
         let base = validate_base(base)?;
-        let audience = format!("recipient/v2\0{}\0{base}", self.1);
+        let audience = format!("recipient/v2\0{}\0{base}", self.storage_id);
         if key.is_empty() {
             return Ok(BASE64_URL_SAFE_NO_PAD.encode(Sha256::digest(audience.as_bytes())));
         }
@@ -36,8 +36,8 @@ impl Store {
         const PURPOSE: &str = "rmt-workbench/ai/recipient/v1";
         static INIT: Mutex<()> = Mutex::new(());
         let _guard = INIT.lock().map_err(|_| BAD_IDENTITY)?;
-        directory(&self.0)?;
-        let path = self.0.join("recipient.bin");
+        directory(&self.root)?;
+        let path = self.root.join("recipient.bin");
         if exists(&path, false)? {
             let blob = storage::read(&path, super::SETTINGS_LIMIT).map_err(|_| BAD_IDENTITY)?;
             let bytes = dpapi(&blob, PURPOSE, false).map_err(|_| BAD_IDENTITY)?;

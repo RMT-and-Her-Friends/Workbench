@@ -1,4 +1,4 @@
-use rmt_runtime::upgrade;
+use rmt_conversation_store::service_error_code;
 use rmt_service_sdk as native;
 use rmt_tool_contract::policy as plugins;
 use rmt_tool_executor as tool_executor;
@@ -15,15 +15,6 @@ mod ai_agent;
 mod ai_store;
 use rmt_model_transport as ai_transport;
 use std::sync::mpsc;
-fn service_error_code(detail: &str) -> &'static str {
-    match detail {
-        ai_store::CONFLICT => "chatConflict",
-        native::receipts::USED => "operationUsed",
-        native::receipts::RECHECK => "writeUnknown",
-        native::receipts::MISMATCH => "operationMismatch",
-        _ => "ai",
-    }
-}
 fn main() -> Result<(), String> {
     host::set_hooks(
         |event, data| {

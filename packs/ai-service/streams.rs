@@ -116,7 +116,7 @@ pub(crate) fn snapshot(store: &Store) -> Value {
     let current = LIVE.lock().unwrap();
     let mut rows = vec![];
     for (id, s) in current.iter() {
-        let Ok(mut chat) = store.read(&s.owner) else {
+        let Ok(mut chat) = store.conversations.read(&s.owner) else {
             continue;
         };
         if chat["revision"] != s.revision || !s.prepare(&mut chat) {
@@ -172,7 +172,7 @@ pub fn checkpoint(
         .collect();
     for (id, s) in pending {
         let result = (|| {
-            let mut chat = store.read(&s.owner)?;
+            let mut chat = store.conversations.read(&s.owner)?;
             if chat["revision"] != s.revision || !s.prepare(&mut chat) {
                 return Err(crate::ai_store::CONFLICT.into());
             }
@@ -211,7 +211,7 @@ pub fn checkpoint(
         .collect();
     for (id, s) in finished {
         let Some((_, end)) = &s.end else { continue };
-        let mut chat = match store.read(&s.owner) {
+        let mut chat = match store.conversations.read(&s.owner) {
             Ok(chat) if chat["revision"] == s.revision => {
                 let mut chat = chat;
                 if !s.prepare(&mut chat) {

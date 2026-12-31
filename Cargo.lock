@@ -2022,6 +2022,7 @@ dependencies = [
  "aws-lc-rs",
  "base64",
  "getrandom 0.3.4",
+ "rmt-conversation-store",
  "rmt-model-transport",
  "rmt-protocol",
  "rmt-runtime",
@@ -2066,6 +2067,19 @@ dependencies = [
  "rmt-mcp-server",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "rmt-conversation-store"
+version = "2.0.0"
+dependencies = [
+ "base64",
+ "rmt-runtime",
+ "rmt-service-sdk",
+ "serde",
+ "serde_json",
+ "sha2",
+ "windows 0.62.2",
 ]
 
 [[package]]
