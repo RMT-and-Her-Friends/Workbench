@@ -75,7 +75,7 @@ export async function activate(ctx){
         cancelAnimationFrame(frames.get(job))
         frames.delete(job)
         if (job.chat === active) {
-          if (job.retry) return render()
+          if (job.retry || job.chat.messages.at(-1)!==job.reply) return render()
           messages.lastElementChild.replaceWith(renderMessage(job.reply,true))
           controls()
           if (follow) bottom()
@@ -203,7 +203,7 @@ export async function activate(ctx){
     check.hidden = !writer.unresolved(active) || deleting.has(active)
     check.textContent = writer.conflicted(active) ? '处理冲突' : '核对保存'
     check.disabled = busy || preparing.has(active) || writer.saving(active)
-    role('rename').disabled = deleting.has(active) || preparing.has(active)
+    role('rename').disabled = busy || deleting.has(active) || preparing.has(active)
     role('delete-chat').disabled = preparing.has(active)
     role('rename').firstElementChild.textContent = active?.title ?? ''
     const picker = role('model-picker')
@@ -382,9 +382,9 @@ export async function activate(ctx){
 
   role('rename').onclick = () => {
     const chat = active
-    if (deleting.has(chat)) return
+    if (deleting.has(chat)||jobs.has(chat)||preparing.has(chat)) return
     confirmAction({title:'重命名对话', value:chat.title, label:'保存', action:'confirm-rename', accept:name => {
-      if (closing || deleting.has(chat)) return
+      if (closing || deleting.has(chat)||jobs.has(chat)||preparing.has(chat)) return
       session.retrySave(chat)
       chat.title = name
       chatTasks.rename(chat)

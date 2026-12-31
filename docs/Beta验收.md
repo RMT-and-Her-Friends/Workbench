@@ -13,7 +13,7 @@
 | 宿主 | 单实例与数据租约、修订校验、插件生命周期、权限、触发和取消。界面提交意图，执行前由宿主核对。 |
 | 插件 | plugin.json 和 mcp.json 声明贡献，stdio 完成 initialize、tools/list、tools/call。插件负责参数验证、业务实现和取消清理。 |
 | 宏引擎 | macro.run 使用已核对的库快照。独立执行流程、变量和子任务，工具由宿主授权。macro.stopAll 与全局急停区分，急停同时暂停触发。 |
-| 对话 | ai.prepare 和 ai.generate 共用历史筛选及接收方确认，ai.put 按修订保存。工具执行需要来源授权，整理不再调用工具。 |
+| 对话 | ai.prepare 和 ai.generate 共用历史筛选及接收方确认，对话服务按修订保存正文，工作区用 ai.rename 修改标题。工具执行需要来源授权，整理不再调用工具。 |
 
 ## 必过场景
 

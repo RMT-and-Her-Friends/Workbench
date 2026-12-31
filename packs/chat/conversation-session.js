@@ -16,12 +16,7 @@ export function conversationSession({request,uuid,drafts,selection,tools,notify,
       view.controls?.(chat)
       if(dirtyChanged)view.history?.()
     },
-    record(chat){
-      const job=jobs.get(chat)
-      // A retry with side effects must leave a trace even if it is stopped.
-      return job?.retry&&!job.recoveredSteps&&job.reply.steps?.length
-        ? {...chat,messages:[...chat.messages,job.reply]} : chat
-    }
+    record:chat=>chat
   })
   const {save}=writer
 
@@ -103,7 +98,7 @@ export function conversationSession({request,uuid,drafts,selection,tools,notify,
       const creating = !owner || fresh
       const chat = creating ? {id:fresh?turn.forkId:turn.chatId,created:turn.updated,messages:[]} : owner
       // The host persists this turn and acknowledges it before releasing model events.
-      const dispatch = request('ai.generate',{...turn,ticket,decision},plan.skills?{skills:plan.skills}:undefined)
+      const dispatch = request('ai.generate',{...turn,ticket,decision,serviceWrites:true},plan.skills?{skills:plan.skills}:undefined)
       dispatched = true
       let resumed = false
       dispatches.add(dispatch)

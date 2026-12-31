@@ -62,16 +62,20 @@ function notebook(t,{grants=['ai.agent','ai.sessions','ai.models'],must=['read',
 
 test('the required v1 contract matches the chat consumer and preserves write uncertainty',()=>{
   const frontend=manifest('chat').frontend
-  assert.deepEqual([...frontend.requiredOperations.ai].sort(),[...required].sort())
+  const current=[...required.filter(name=>name!=='put'),'rename']
+  assert.deepEqual([...frontend.requiredOperations.ai].sort(),current.sort())
+  assert.equal(operations.rename.optional,true)
+  assert.ok(!('messages' in operations.rename.params.properties))
+  assert.equal(operations.generate.params.properties.serviceWrites.type,'boolean')
   assert.equal(service.provides.ai,frontend.requiresServices.ai)
-  for(const name of required){
+  for(const name of current){
     for(const grant of operations[name].requires??[])
       assert.ok(frontend.servicePermissions.ai.includes(grant),name+' needs '+grant)
   }
   assert.equal(operations.writeStatus.receipt,'status')
   updateServiceContracts([{enabled:true,runtimeService:service}])
   try{
-    for(const name of ['generate','revoke','put','delete','configure'])assert.equal(serviceContract('ai',name).write,true)
+    for(const name of ['generate','revoke','put','rename','delete','configure'])assert.equal(serviceContract('ai',name).write,true)
     for(const name of ['prepare','streams','writeStatus','stop'])assert.equal(serviceContract('ai',name).write,false)
   }finally{updateServiceContracts([])}
 })

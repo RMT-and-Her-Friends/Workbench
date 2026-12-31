@@ -63,9 +63,14 @@ function conversation(host, reviewAction, choices={}) {
       const snapshot = structuredClone(params)
       const result = await host(method,snapshot,structuredClone(options))
       if (method === 'ai.prepare') return result ?? {ticket:'one-use'}
-      if (method === 'ai.generate') return result ?? {title:chat.title,revision:'started'}
-      if (method === 'ai.put') {
-        disk.push(snapshot)
+      if (method === 'ai.generate') {
+        assert.equal(params.serviceWrites,true)
+        assert.ok(!('messages' in params))
+        return result ?? {title:chat.title,revision:'started'}
+      }
+      if (method === 'ai.read' && result) disk.push(structuredClone(result))
+      if (method === 'ai.rename') {
+        assert.ok(!('messages' in params))
         return {revision:String(disk.length)}
       }
       return result
@@ -122,6 +127,7 @@ test('interrupted tool turns require a decision and do not duplicate the instruc
     const requests = []
     const f = conversation(async (method,params)=>{
       if (method === 'ai.generate') requests.push(params)
+      if (method === 'ai.read') return {...f.chat,revision:'summary',messages:[f.chat.messages[0],{content:'12',steps:last.steps,status:'done'}]}
     },async()=>decision)
     const last = f.chat.messages.at(-1)
     last.steps = [{seq:1,name:'calculate',state:'success',input:'7+5',output:'12'}]
@@ -169,6 +175,7 @@ test('refused or timed-out regeneration never persists a placeholder over the an
 test('retry is private until success, including restart, stop racing done, and empty completion',async()=>{
   for (const outcome of ['success','cancel','error','empty']) {
     const f = conversation(async (method,params)=>{
+      if (method === 'ai.read') return {...f.chat,revision:'final',messages:[f.chat.messages[0],{status:'done',content:outcome==='success'?'replacement':'original'}]}
       if (method === 'ai.generate') {
         assert.equal(params.kind,'retry')
         assert.ok(!('messages' in params))
@@ -177,20 +184,22 @@ test('retry is private until success, including restart, stop racing done, and e
     await f.send(true)
     f.jobs.get(f.chat).lastSaved = 0
     if (outcome !== 'empty') f.emit('ai.delta',{text:'replacement'})
-    await f.save(f.chat)
+    assert.deepEqual(f.calls,['ai.prepare','ai.generate'])
     const restored = {id:'a'}
-    await historyReader({request:async()=>f.disk.at(-1),interruptSteps:()=>{},selected:()=>{},report:assert.fail}).open(restored)
+    await historyReader({request:async()=>structuredClone(f.chat),interruptSteps:()=>{},selected:()=>{},report:assert.fail}).open(restored)
     assert.equal(restored.messages.at(-1).content,'original')
     if (outcome === 'cancel') f.stop(f.chat)
     f.emit('ai.done',outcome === 'error' ? {error:'failed'} : {})
     await tick()
+    assert.equal(f.chat.messages.at(-1).content,outcome === 'success' ? 'replacement' : 'original')
     assert.equal(f.disk.at(-1).messages.length,2)
     assert.equal(f.disk.at(-1).messages.at(-1).content,outcome === 'success' ? 'replacement' : 'original')
   }
 })
 
 test('a late stop receipt defers to the completed generation',async()=>{
-  const f = conversation(async method=>method === 'ai.stop' ? {settled:true} : undefined)
+  const f = conversation(async method=>method === 'ai.stop' ? {settled:true} :
+    method==='ai.read'?{...f.chat,revision:'final',messages:[f.chat.messages[0],{content:'completed',status:'done'}]}:undefined)
   await f.send(true)
   f.emit('ai.delta',{text:'completed'})
   await f.stop(f.chat)
@@ -204,27 +213,30 @@ test('a late stop receipt defers to the completed generation',async()=>{
 
 test('delete queues behind the last write and exit waits for deletion without resurrecting the chat',async()=>{
   const put = Promise.withResolvers(), remove = Promise.withResolvers()
-  const f = conversation(method=>method === 'ai.put' ? put.promise : remove.promise)
+  const f = conversation(method=>method === 'ai.rename' ? put.promise : remove.promise)
   f.save(f.chat)
   const deletion = f.remove(), close = f.close()
   await tick()
-  assert.deepEqual(f.calls,['ai.put'])
+  assert.deepEqual(f.calls,['ai.rename'])
   put.reject(new Error('disk full'))
   await tick()
-  assert.deepEqual(f.calls,['ai.put','ai.delete'])
+  assert.deepEqual(f.calls,['ai.rename','ai.delete'])
   remove.resolve()
   await deletion
   assert.ok(await close)
-  assert.deepEqual(f.calls,['ai.put','ai.delete','exit'])
+  assert.deepEqual(f.calls,['ai.rename','ai.delete','exit'])
 })
 
 test('interrupted retry keeps both the published answer and tool trace, without the approval ticket',async()=>{
-  const f = conversation(async()=>{})
+  const f = conversation(async method=>method==='ai.read'?{...f.chat,revision:'trace',
+    messages:[...f.chat.messages,{status:'stopped',steps:[{seq:1,state:'success'}]}]}:undefined)
   await f.send(true)
   f.emit('ai.tool',{step:{seq:1,state:'success'},ticket:'transient'})
   await tick()
   await f.stop(f.chat)
   await tick()
+  assert.deepEqual(f.calls,['ai.prepare','ai.generate','ai.stop','ai.read'])
+  assert.equal(f.chat.messages[2].status,'stopped')
   for (const saved of f.disk) {
     assert.equal(saved.messages[1].content,'original')
     assert.equal(saved.messages[2].steps[0].state,'success')
@@ -247,7 +259,7 @@ test('uncertain deletion checks disk and never triggers an automatic rewrite',as
     const absent = !!listing && !listing.warning && !listing.chats.length
     assert.equal(await close,absent)
     assert.equal(f.drafts.has(f.chat),!absent)
-    assert.deepEqual(f.calls,['ai.put','ai.delete','ai.history',...(absent ? ['exit'] : [])])
+    assert.deepEqual(f.calls,['ai.rename','ai.delete','ai.history',...(absent ? ['exit'] : [])])
   }
 })
 

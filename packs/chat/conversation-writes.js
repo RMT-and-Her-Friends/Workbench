@@ -1,4 +1,4 @@
-// One FIFO per conversation, including deletion and summary publication.
+// 每份对话串行处理重命名、终态读取和删除。正文始终由对话服务写入。
 // The only mutations of a saved revision occur here or on turn admission.
 const snapshot=value=>JSON.parse(JSON.stringify(value))
 const problem=(code,detail)=>Object.assign(new Error(detail),{code,detail})
@@ -33,18 +33,12 @@ export function conversationWrites({request,uuid,record,blocked,report,changed=(
     conflicts.delete(chat)
   }
   function accept(chat,op,receipt){
-    if(!valid(receipt)||op.summary&&!receipt.interrupted)throw uncertain()
+    if(!valid(receipt))throw uncertain()
     chat.revision=receipt.revision
-    if(op.summary)op.apply(receipt.interrupted)
     forget(chat)
   }
   function committed(op,revision){
-    const expected={...op.sent,revision}
-    if(op.summary){
-      const {steps,...original}=op.summary
-      expected.messages=[...expected.messages.slice(0,-1),{...expected.messages.at(-1),steps,interrupted:original}]
-    }
-    return expected
+    return {...op.sent,revision}
   }
   async function confirm(chat,op){
     const status=await request('ai.writeStatus',{operationId:op.id})
@@ -53,14 +47,14 @@ export function conversationWrites({request,uuid,record,blocked,report,changed=(
       throw problem(status.code,status.error)
     }
     if(status?.state==='committed'){
-      if(status.current===false||status.method&&status.method!=='ai.put'||status.object&&status.object!==chat.id||
+      if(status.current===false||status.method&&status.method!=='ai.rename'||status.object&&status.object!==chat.id||
         status.baseRevision!==undefined&&status.baseRevision!==(op.sent.revision??'')||
         status.revision!==undefined&&status.revision!==status.value?.revision)throw conflict()
       return accept(chat,op,status.value)
     }
     if(status?.reason==='expired'||status?.reason==='unverified')throw conflict()
     if(status?.state!=='unknown')throw uncertain()
-    // Restart or eviction. The read follows the put in the same service
+    // Restart or eviction. The read follows the rename in the same service
     // queue. A different payload at a newer revision belongs to a conflict.
     const disk=await request('ai.read',{id:chat.id})
     if(!valid(disk))throw uncertain()
@@ -71,11 +65,11 @@ export function conversationWrites({request,uuid,record,blocked,report,changed=(
     if(!equal(disk,committed(op,disk.revision)))throw conflict()
     accept(chat,op,{revision:disk.revision,interrupted:disk.messages.at(-1)?.interrupted})
   }
-  async function put(chat,op){
+  async function rename(chat,op){
     pending.set(chat,op)
     let result
     try{
-      result=await request('ai.put',{...op.sent,operationId:op.id})
+      result=await request('ai.rename',{id:chat.id,title:op.sent.title,revision:op.sent.revision,operationId:op.id})
     }catch(error){
       if(error.code==='operationMismatch')throw conflict()
       if(!['writeUnknown','operationUsed','hostTimeout','disconnected'].includes(error.code)){
@@ -83,32 +77,24 @@ export function conversationWrites({request,uuid,record,blocked,report,changed=(
         throw error
       }
     }
-    if(!valid(result)||op.summary&&!result.interrupted)return confirm(chat,op)
+    if(!valid(result))return confirm(chat,op)
     accept(chat,op,result)
   }
-  function commit(chat,summary){
+  function commit(chat){
     return enqueue(chat,async()=>{
       try{
         if(conflicts.has(chat))throw conflict()
         const prior=pending.get(chat)
         if(prior){
           await confirm(chat,prior)
-          if(!summary&&equal(snapshot(record(chat)),committed(prior,chat.revision)))return true
+          if(equal(snapshot(record(chat)),committed(prior,chat.revision)))return true
         }
-        // A summary replaces the old answer. A normal checkpoint can have
-        // an extra, provisional row for a retry with side effects.
-        const op={id:uuid(),sent:snapshot(summary?chat:record(chat))}
-        if(summary){
-          op.summary=op.sent.messages.at(-1)
-          op.sent.messages.splice(-1,1,snapshot(summary.reply))
-          op.apply=summary.apply
-        }
-        await put(chat,op)
+        const op={id:uuid(),sent:snapshot(record(chat))}
+        await rename(chat,op)
         return true
       }catch(error){
         if(error.code==='chatConflict')conflicts.add(chat)
-        // A definitely rejected summary leaves the published answer intact.
-        if(!summary||pending.has(chat)||conflicts.has(chat))unsaved.add(chat)
+        unsaved.add(chat)
         report(error)
         return false
       }
@@ -141,7 +127,22 @@ export function conversationWrites({request,uuid,record,blocked,report,changed=(
   }
   return {
     save,enqueue,forget,ready,recover,
-    publish:(chat,reply,apply)=>commit(chat,{reply,apply}),
+    refresh:chat=>enqueue(chat,async()=>{
+      try{
+        const disk=await request('ai.read',{id:chat.id})
+        if(!valid(disk)||disk.id!==chat.id||!Array.isArray(disk.messages)||
+           disk.messages.at(-1)?.status==='streaming')throw uncertain()
+        if(!blocked(chat))Object.assign(chat,disk)
+        return true
+      }catch(error){
+        if(!blocked(chat)){
+          conflicts.add(chat)
+          unsaved.add(chat)
+          report(error)
+        }
+        return false
+      }
+    }),
     dirty:chat=>unsaved.add(chat),
     saving:chat=>writes.has(chat),
     unresolved:chat=>unsaved.has(chat),

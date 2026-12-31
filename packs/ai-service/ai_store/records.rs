@@ -147,6 +147,21 @@ impl Store {
         read_snapshot(&self.chats()?.join(format!("{id}.json")), id)
     }
 
+    pub(crate) fn rename(&self, params: &Value) -> Result<Value, String> {
+        let id = params["id"].as_str().ok_or(BAD_CHAT)?;
+        let revision = params["revision"].as_str().ok_or(CONFLICT)?;
+        let write = Write::begin(self, "ai.rename", id, params)?;
+        write.run(self, crate::service_error_code, |txn| {
+            let (mut chat, current, _) = self.snapshot(id)?.ok_or(CONFLICT)?;
+            if revision != current {
+                return Err(CONFLICT.into());
+            }
+            chat["title"] = params["title"].clone();
+            let revision = self.save_reply(txn, &chat, Some(revision), None)?;
+            Ok(serde_json::json!({"revision":revision}))
+        })
+    }
+
     #[cfg(test)]
     pub fn save(
         &self,

@@ -116,13 +116,13 @@ test('an unknown macro launch is checked without replay and a terminal event out
 
 function streams(override={}) {
   return generations({request:assert.fail,notify:noop,deleting:new Set(),selectedPlugins:names=>new Set(names),
-    writer:{save:noop,saving:()=>false},view:{},...override})
+    writer:{refresh:async()=>true},view:{},...override})
 }
 const stream=id=>({id,kind:'ask',base:'original',tools:['one'],model:'old',
   chat:{id:'chat-'+id,messages:[{role:'assistant',status:'streaming',content:''}]},
   steps:[],round:1,text:'partial'})
 
-test('rehydration restores the actual recipient, transient approval and independent generation ids',()=>{
+test('rehydration restores the actual recipient, transient approval and independent generation ids',async()=>{
   const live=streams(),a=stream('a'),b=stream('b')
   const chat={id:a.chat.id},other={id:b.chat.id}
   a.approval={ticket:'never persist',step:{seq:1,state:'approval',name:'one',round:1}}
@@ -140,16 +140,17 @@ test('rehydration restores the actual recipient, transient approval and independ
   assert.equal(job.reply.steps[0].state,'stopped')
   assert.equal(job.reply.content,'partial')
   assert.equal(live.jobs.get(other).reply.content,'partial other')
+  await job.publishing
   assert.equal(live.jobs.size,1)
 })
 
 test('a terminal summary accepts neither late deltas nor a second terminal event while saving',async()=>{
   const wait=Promise.withResolvers()
   let publications=0,finished=0
-  const live=streams({writer:{publish:async(chat,reply,apply)=>{
+  const live=streams({writer:{refresh:async chat=>{
     publications++
     await wait.promise
-    apply({content:'old'})
+    chat.messages=[{content:'partial',interrupted:{content:'old'}}]
     return true
   }},view:{finished:()=>finished++}})
   const data=stream('one'), chat={id:data.chat.id}

@@ -235,6 +235,7 @@ crate::native::service_methods! {
         Prepare => "prepare",
         Put => "put",
         Read => "read",
+        Rename => "rename",
         Revoke => "revoke",
         Search => "search",
         Stop => "stop",
@@ -269,10 +270,14 @@ pub(crate) fn serve(
             // Never discard explicit stop commands for previously accepted jobs.
             Ok(cmd) if cmd.skip_cancelled() => {
                 let params = &cmd.request.params;
-                if cmd.request.method == "ai.put"
+                if matches!(cmd.request.method.as_str(), "ai.put" | "ai.rename")
                     && let Some(id) = params["id"].as_str()
-                    && let Ok(write) =
-                        crate::native::receipts::Write::begin(&store, "ai.put", id, params)
+                    && let Ok(write) = crate::native::receipts::Write::begin(
+                        &store,
+                        &cmd.request.method,
+                        id,
+                        params,
+                    )
                 {
                     let _ = write.run(&store, crate::service_error_code, |_| {
                         Err("操作在开始前已取消。".into())
@@ -327,6 +332,13 @@ pub(crate) fn serve(
             );
             continue;
         };
+        // 等待命令期间生成可能已结束。读取前先提交同一服务观察到的进度。
+        if matches!(
+            operation,
+            Operation::Read | Operation::History | Operation::Prepare
+        ) {
+            crate::streams::checkpoint(&store, false, |draft| delivery.put(&store, draft));
+        }
         let result = match operation {
             Operation::Streams => {
                 crate::streams::resume(&store, &request);
@@ -339,6 +351,20 @@ pub(crate) fn serve(
             // Refreshing the sidebar in the current page must not interrupt
             // active turns or discard their grants. Page changes reset above.
             Operation::History => store.history(),
+            Operation::Rename => {
+                if crate::streams::pending_final(params["id"].as_str().unwrap_or_default())
+                    || jobs.iter().any(|job| params["id"] == job.chat_id)
+                {
+                    Err("请等待当前生成结束后再重命名。".into())
+                } else {
+                    store.rename(params)
+                }
+            }
+            Operation::Read
+                if crate::streams::pending_final(params["id"].as_str().unwrap_or_default()) =>
+            {
+                Err("回答尚未完成保存，请稍后重新读取。".into())
+            }
             Operation::Read => store.read(params["id"].as_str().unwrap_or_default()),
             // Older independently installed interfaces expect the full startup payload.
             Operation::Open => {
@@ -480,10 +506,19 @@ pub(crate) fn serve(
                         "kind":request.params["kind"],"model":request.params["model"],
                         "base":request.params["base"],"tools":request.params["tools"]
                     });
-                    let proposal = request.params.take();
+                    let mut proposal = request.params.take();
+                    if let Some(mode) = proposal
+                        .as_object_mut()
+                        .and_then(|p| p.remove("serviceWrites"))
+                    {
+                        turn["serviceWrites"] = mode;
+                    }
                     let launched = delivery
                         .accept(&store, &registry, proposal, skills)
                         .and_then(|mut candidate| {
+                            if crate::streams::pending_final(candidate.chat_id()) {
+                                return Err("上一条回答尚未完成保存，请先核对。".into());
+                            }
                             if jobs.iter().any(|j| j.chat_id == candidate.chat_id()) {
                                 return Err("对话正在生成。".into());
                             }
@@ -536,7 +571,8 @@ pub(crate) fn serve(
             }
         };
         match request.method.as_str() {
-            "ai.history" | "ai.read" | "ai.open" | "ai.put" | "ai.delete" | "ai.configure"
+            "ai.history" | "ai.read" | "ai.open" | "ai.put" | "ai.rename" | "ai.delete"
+            | "ai.configure"
                 if result.is_err() =>
             {
                 crate::journal::record(

@@ -22,7 +22,7 @@ export function generations({request,writer,deleting,notify,selectedPlugins,trac
   function begin(chat,turn,previous) {
     const retry = turn.kind !== 'ask'
     const reply = {role:'assistant',content:'',status:'streaming',model:turn.model}
-    const job = add({chat,reply,retry,id:turn.id,lastSaved:turn.updated,base:turn.base,
+    const job = add({chat,reply,retry,id:turn.id,base:turn.base,
       plugins:selectedPlugins(turn.tools)})
     if (turn.kind === 'summary') job.recoveredSteps = previous.steps
     if (!retry) chat.messages.push({role:'user',content:turn.content},reply)
@@ -37,7 +37,7 @@ export function generations({request,writer,deleting,notify,selectedPlugins,trac
         (stream.kind === 'summary' && !last.steps?.length)) throw Error('对话快照不完整，请重新读取。')
     const reply = retry ? {role:'assistant',model:stream.model,status:'streaming'} : last
     const job = add({id:stream.id,chat,reply,retry,round:stream.round,base:stream.base,
-      plugins:selectedPlugins(stream.tools??[]),lastSaved:Date.now()})
+      plugins:selectedPlugins(stream.tools??[])})
     Object.assign(chat,stream.chat)
     if (stream.kind === 'summary') job.recoveredSteps = last.steps
     reply.content = stream.text
@@ -70,18 +70,12 @@ export function generations({request,writer,deleting,notify,selectedPlugins,trac
     if (!job) return
     const pending = !!job.approval
     if (!updateStep(job,data)) return
-    const {ticket,step} = data
-    if (ticket || (['success','denied','error'].includes(step.state) && step.seq === job.reply.steps.length)) writer.save(job.chat)
     view.tool?.(job,pending !== !!job.approval)
   }
   function delta({id,text}) {
     const job = streams.get(id)
     if (!job || typeof text !== 'string') return
     job.reply.content += text
-    if (!job.retry && Date.now() - job.lastSaved > 2000 && !writer.saving(job.chat)) {
-      job.lastSaved = Date.now()
-      writer.save(job.chat)
-    }
     view.delta?.(job)
   }
   function finish(job,status,error) {
@@ -94,35 +88,15 @@ export function generations({request,writer,deleting,notify,selectedPlugins,trac
     interruptSteps(reply)
     reply.status = status
     if (error) reply.error = error
-    const replace = status === 'done' && !job.cancelled && !!reply.content.trim()
-    if (job.recoveredSteps && replace && !deleting.has(chat)) {
-      reply.steps = job.recoveredSteps
-      // The old answer remains visible until the write is confirmed. A
-      // later status query may publish it after this job has already left.
-      job.publishing = writer.publish(chat,reply,original=>{
-        reply.interrupted = original
-        chat.messages.splice(-1,1,reply)
-        if (!active.has(chat)) view.published?.(chat)
-      }).finally(()=>{
-        active.delete(chat)
-        view.finished?.(job)
-      })
+    if (deleting.has(chat)) {
+      active.delete(chat)
       return
     }
-    active.delete(chat)
-    if (job.retry) {
-      if (replace && !job.recoveredSteps) chat.messages.splice(-1,1,reply)
-      else {
-        if (reply.steps?.length) {
-          if (status === 'done') reply.status = 'stopped'
-          chat.messages.push(reply)
-        }
-        if (!deleting.has(chat)) notify((error || '重新生成未完成。') + '已保留原回复。')
-      }
-    }
-    if (deleting.has(chat)) writer.dirty(chat)
-    else writer.save(chat)
-    view.finished?.(job)
+    // 终态通知本身不携带落盘证明。只采用服务返回的修订，不回写窗口副本。
+    job.publishing=writer.refresh(chat).finally(()=>{
+      active.delete(chat)
+      view.finished?.(job)
+    })
   }
   function stop(chat) {
     const job = active.get(chat)

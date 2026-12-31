@@ -17,15 +17,15 @@ function fixture(host,record=chat=>chat){
   })
   return {writer,calls,errors,chat:example()}
 }
-test('a lost put reply is confirmed by operation and never replayed on exit',async()=>{
+test('a lost rename reply is confirmed by operation and never replayed on exit',async()=>{
   const {writer,chat,calls}=fixture((method,{operationId})=>{
-    if(method==='ai.put')lost()
+    if(method==='ai.rename')lost()
     assert.equal(operationId,'1')
     return {state:'committed',value:{revision:'r1'}}
   })
   assert.ok(await writer.save(chat))
   assert.ok(await writer.flush({}))
-  assert.deepEqual(calls.map(c=>c[0]),['ai.put','ai.writeStatus'])
+  assert.deepEqual(calls.map(c=>c[0]),['ai.rename','ai.writeStatus'])
   assert.equal(chat.revision,'r1')
 })
 test('receipt eviction compares the exact submitted document even after newer edits',async()=>{
@@ -34,35 +34,36 @@ test('receipt eviction compares the exact submitted document even after newer ed
     if(method==='ai.writeStatus')return status.promise
     if(method==='ai.read')return {revision:'r1',messages:[{content:'A'}],id:'chat',title:'Title'}
     if(params.revision==='r0')lost()
-    assert.equal(params.messages[0].content,'AB')
+    assert.equal(params.title,'TitleB')
+    assert.ok(!('messages' in params))
     assert.equal(params.revision,'r1')
     return {revision:'r2'}
   })
   const first=writer.save(chat)
-  chat.messages[0].content+='B'
+  chat.title+='B'
   const next=writer.save(chat)
   status.resolve({state:'unknown'})
   assert.ok(await first)
   assert.ok(await next)
   assert.equal(chat.revision,'r2')
-  assert.equal(calls.filter(([m])=>m==='ai.put').length,2)
+  assert.equal(calls.filter(([m])=>m==='ai.rename').length,2)
 })
 test('while status is unreachable a flush only rechecks the pending write',async()=>{
   let connected=false
   const {writer,chat,calls}=fixture(method=>{
-    if(method==='ai.put'||!connected)lost()
+    if(method==='ai.rename'||!connected)lost()
     return {state:'committed',value:{revision:'r1'}}
   })
   assert.equal(await writer.save(chat),false)
   assert.equal(await writer.flush({}),false)
   connected=true
   assert.ok(await writer.ready(chat))
-  assert.equal(calls.filter(([m])=>m==='ai.put').length,1)
+  assert.equal(calls.filter(([m])=>m==='ai.rename').length,1)
   assert.equal(chat.revision,'r1')
 })
 test('external edits prevent rebasing until an unchanged local copy has been preserved',async()=>{
   const {writer,chat,calls}=fixture(method=>{
-    if(method==='ai.put')lost()
+    if(method==='ai.rename')lost()
     if(method==='ai.writeStatus')return {state:'unknown'}
     return {...example(),revision:'foreign',title:'disk'}
   })
@@ -79,27 +80,24 @@ test('external edits prevent rebasing until an unchanged local copy has been pre
   assert.equal(copy.submitted.title,'Title')
   assert.equal(chat.title,'disk')
   assert.equal(chat.revision,'foreign')
-  assert.equal(calls.filter(([m])=>m==='ai.put').length,1)
+  assert.equal(calls.filter(([m])=>m==='ai.rename').length,1)
 })
-test('a recovered summary keeps the original and its steps without publishing twice',async()=>{
+test('整理结果仅从服务读取，保留旧答复和步骤，不再发布第二次',async()=>{
   const {writer,chat,calls}=fixture(method=>{
-    if(method==='ai.put')lost()
-    if(method==='ai.writeStatus')return {state:'unknown'}
+    assert.equal(method,'ai.read')
     return {...example(),revision:'r1',messages:[{content:'new',steps:[1],interrupted:{content:'A'}}]}
-  },chat=>({...chat,messages:[...chat.messages,{content:'provisional'}]}))
+  })
   chat.messages[0].steps=[1]
-  const reply={content:'new',steps:[1]}
-  assert.ok(await writer.publish(chat,reply,original=>{chat.messages[0]={...reply,interrupted:original}}))
-  assert.deepEqual(calls[0][1].messages,[reply])
-  assert.equal(chat.messages[0].interrupted.content,'A')
+  assert.ok(await writer.refresh(chat))
+  assert.deepEqual(chat.messages,[{content:'new',steps:[1],interrupted:{content:'A'}}])
   assert.equal(chat.revision,'r1')
   assert.ok(await writer.flush({}))
-  assert.equal(calls.length,3)
+  assert.deepEqual(calls,[['ai.read',{id:'chat'}]])
 })
 
 test('an undelivered save needs no receipt and a new attempt gets its own ID',async()=>{
   const {writer,chat,calls,errors}=fixture((method,{operationId})=>{
-    assert.equal(method,'ai.put')
+    assert.equal(method,'ai.rename')
     if(operationId==='1')throw Object.assign(Error('busy'),{code:'notDispatched'})
     return {revision:'r1'}
   })
@@ -115,7 +113,7 @@ test('an undelivered save needs no receipt and a new attempt gets its own ID',as
 test('unchanged disk or a failed receipt resolves uncertainty without replaying the change',async()=>{
   for(const state of ['failed','unknown']){
     const {writer,chat,calls,errors}=fixture(method=>{
-      if(method==='ai.put')lost()
+      if(method==='ai.rename')lost()
       if(method==='ai.writeStatus')return {state,error:'stale',code:'chatConflict'}
       return example()
     })
@@ -124,7 +122,7 @@ test('unchanged disk or a failed receipt resolves uncertainty without replaying 
     assert.equal(writer.conflicted(chat),state==='failed')
     assert.equal(chat.revision,'r0')
     assert.equal(writer.saved(),false)
-    assert.deepEqual(calls.map(c=>c[0]),['ai.put','ai.writeStatus',...state==='failed'?[]:['ai.read']])
+    assert.deepEqual(calls.map(c=>c[0]),['ai.rename','ai.writeStatus',...state==='failed'?[]:['ai.read']])
   }
 })
 
@@ -136,7 +134,7 @@ for(const status of [
 ]){
   test('preserve both drafts without replay on insufficient evidence '+JSON.stringify(status),async()=>{
     const {writer,chat,calls}=fixture(method=>{
-      if(method==='ai.put')lost()
+      if(method==='ai.rename')lost()
       if(method==='ai.writeStatus')return status
       throw Error('unexpected fallback')
     })
@@ -147,6 +145,6 @@ for(const status of [
     assert.equal(chat.revision,'r0')
     assert.equal(writer.recovery()[0].submitted.title,'Title')
     assert.equal(writer.recovery()[0].chat.title,'later')
-    assert.deepEqual(calls.map(c=>c[0]),['ai.put','ai.writeStatus'])
+    assert.deepEqual(calls.map(c=>c[0]),['ai.rename','ai.writeStatus'])
   })
 }

@@ -303,7 +303,7 @@ fn accepted_turn_live_recovery_and_lost_save_reply_follow_the_published_contract
     assert_eq!(status["revision"], receipt["revision"]);
     streams::observe(
         "ai.lifecycle",
-        &json!({"id":JOB,"owner":CHAT,"count":2,"kind":"ask",
+        &json!({"id":JOB,"owner":CHAT,"count":2,"kind":"ask","serviceWrites":true,
         "model":"fixture","base":settings["base"],"tools":[],"revision":receipt["revision"]}),
     );
     let events = super::GenerationEvents::new("page", JOB, |frame| {
@@ -326,6 +326,10 @@ fn accepted_turn_live_recovery_and_lost_save_reply_follow_the_published_contract
         json!({"round":1,"seq":1,"name":"lookup","state":"approval","input":"subject","output":""});
     let waiting = update("tool", json!({"id":JOB,"ticket":"temporary","step":step}));
     assert_eq!(waiting["approval"]["ticket"], "temporary");
+    streams::checkpoint(&store, false, |chat| delivery.put(&store, chat));
+    let progress = store.read(CHAT).unwrap();
+    assert_eq!(progress["messages"][1]["steps"][0]["state"], "approval");
+    assert!(!progress.to_string().contains("temporary"));
     step["state"] = json!("denied");
     let denied = update("tool", json!({"id":JOB,"step":step}));
     assert!(denied["approval"].is_null());
@@ -338,6 +342,8 @@ fn accepted_turn_live_recovery_and_lost_save_reply_follow_the_published_contract
     accepts("streams", "result", &ended);
     assert_eq!(ended[0]["done"]["stopped"], true);
     assert_eq!(ended[0]["text"], "visible");
+    streams::checkpoint(&store, true, |_| Err("模拟写入中断".into()));
+    assert_eq!(streams::snapshot(&store)[0]["text"], "visible");
     streams::checkpoint(&store, true, |chat| delivery.put(&store, chat));
     assert_eq!(streams::snapshot(&store), json!([]));
     let mut chat = store.read(CHAT).unwrap();
@@ -346,6 +352,14 @@ fn accepted_turn_live_recovery_and_lost_save_reply_follow_the_published_contract
     assert_eq!(chat["messages"][1]["content"], "visible");
     assert!(!chat.to_string().contains("temporary"));
     accepts("history", "result", &store.history().unwrap());
+    let rename = json!({"id":CHAT,"title":"仅改标题","revision":chat["revision"],"operationId":"af4bcd5a-3a45-4b36-800c-c2c158a30b6c"});
+    accepts("rename", "params", &rename);
+    let renamed = store.rename(&rename).unwrap();
+    accepts("rename", "result", &renamed);
+    let original = chat["messages"].clone();
+    chat = store.read(CHAT).unwrap();
+    assert_eq!(chat["title"], "仅改标题");
+    assert_eq!(chat["messages"], original);
     // Old callers save a known revision without a receipt request.
     accepts("put", "params", &chat);
     let first = delivery.put(&store, chat.clone()).unwrap();

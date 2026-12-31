@@ -102,6 +102,7 @@
                   "content": {"type":"string"},
                   "updated": {"type":"integer"},
                   "ticket": {"type":"string"},
+                  "serviceWrites": {"type":"boolean"},
                   "decision": {"type":"string","enum":["send","fresh","include"]},
                   "revision": {"anyOf":[{"type":"string"},{"type":"null"}]}
                 },
@@ -379,6 +380,13 @@
                   }
                 ]
               }
+            },
+            "rename": {
+              "optional": true,
+              "requires": ["ai.sessions"],
+              "write": true,
+              "params": {"type":"object","properties":{"id":{"type":"string"},"revision":{"type":"string"},"title":{"type":"string"},"operationId":{"type":"string"}},"required":["id","revision","title","operationId"]},
+              "result": {"type":"object","properties":{"revision":{"type":"string"}},"required":["revision"]}
             },
             "put": {
               "requires": ["ai.sessions"],

@@ -354,12 +354,13 @@ try {
     const {services}=(await import('https://modules.invalid/sdk/workspace.js')).contextFor()
     const call=services.call
     services.call=async(...args)=>{
-      if(args[2]==='put'&&window.rejectNextSave){
+      if(args[2]==='put'||(args[2]==='rename'&&args[3]?.messages))throw Error('重命名不得提交正文')
+      if(args[2]==='rename'&&window.rejectNextSave){
         services.call=call
         throw Object.assign(Error('保存尚未派发'),{code:'notDispatched',detail:'保存尚未派发'})
       }
       const result=await call(...args)
-      if(args[2]!=='put')return result
+      if(args[2]!=='rename')return result
       if(window.releaseSave)throw Error('overlapping saves for one chat')
       await new Promise(resolve=>{window.releaseSave=()=>{window.rejectNextSave=true;resolve()}})
       return result
