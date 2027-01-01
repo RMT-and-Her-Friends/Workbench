@@ -8,6 +8,21 @@ export interface Plugin {
   extensions: {'local.rmt.workbench': Workbench}
 }
 type Services = Record<string, number>
+export interface ServiceReference {publisher:string, contractId:string}
+export interface ServiceHandle {
+  readonly version:number
+  readonly publisher?:string
+  readonly contractId?:string
+  readonly registration:string
+  readonly providerName:string
+  readonly provider:string
+  readonly operations:readonly string[]
+  supports(method:string):boolean
+  call(method:string, params:object):Promise<unknown>
+}
+export interface ServiceContext {
+  register(method:string, handler:(params:object, request:{signal:AbortSignal})=>unknown):void
+}
 export interface Workbench {
   requires?: {host?: string, capabilities?: string[], runtime?: Record<string,string>}
   frontend?: {
@@ -18,6 +33,9 @@ export interface Workbench {
     commands?: {id:string}[]
     menus?: string[]
     provides?: Services
+    serviceContracts?: Record<string,ServiceReference>
+    servicePermissions?: Record<string,string[]>
+    requiredOperations?: Record<string,string[]>
     requiresServices?: Services
     uses?: Services
     layout?: boolean
@@ -54,11 +72,14 @@ export interface Context {
   notify(message:string): void
   onDispose(cleanup:()=>void): void
   views: {
-    h(tag:'button'): {textContent:string, onclick?:(event:unknown)=>void}
+    h(tag:'button', className?:string, text?:string): Pick<HTMLButtonElement,'textContent'|'onclick'|'title'|'dataset'|'disabled'>
     mount(slot:string, node:unknown): void
   }
   tasks: {subscribe(handler:(snapshot:{active:readonly unknown[]})=>void):()=>void}
-  services: {get(name:'tasks.navigation',version:1):{open():void}|undefined}
+  services: {
+    get(name:'tasks.navigation',version:1):{open():void}|undefined
+    discover(id:string,version:number):Promise<ServiceHandle|undefined>
+  }
   storage: {get(key:string):unknown, set(key:string,value:unknown):Promise<void>}
 }
 export type Activate = (ctx:Context)=>void|Promise<void>

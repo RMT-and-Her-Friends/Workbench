@@ -7,6 +7,8 @@ description: 使用独立若梦兔工具包创建、检查、隔离试运行、�
 
 离线工具请先读[离线文本工具](README.md#离线文本工具)。用 `node rmt.mjs --json init ../lines tool` 创建，依次执行 `check`、`capabilities` 和 `pack`。记录项目修订和 ZIP 摘要。结构通过后仍未执行工具，禁止用 `trial` 代替本机授权。经用户授权后在隔离工作台核对安装预览、拒绝与允许一次的实际结果。无界面版本保持服务键、工具名和参数契约。
 
+验证多提供方时，按[服务提供方与消费方](README.md#服务提供方与消费方)创建 `service-provider` 和 `service-client` 工程。通过 `--json capabilities` 核对契约、操作和候选。请分开记录静态声明、注册结构和实际读数。缺少依赖或安装修订变化时，引导用户核对插件中心的「服务提供方」，不自动改绑或沿用旧权限。
+
 以下流程用于任务计数插件。
 
 1. 从空目录执行 `node rmt.mjs --json init ../meter tasks`。已有项目直接检查。按需读 [类型](plugin.d.ts)、[任务示例](examples/tasks/main.js) 或 [工作区示例](examples/typed/src/main.ts)。用 `node rmt.mjs --json docs tasks.summary` 查询[说明](README.md)。

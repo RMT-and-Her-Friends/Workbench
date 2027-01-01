@@ -12,7 +12,7 @@ node rmt.mjs docs tasks.summary
 
 ## 真实试运行与重载
 
-Windows 完整版 1.5.0 内含独立工作台，需要 WebView2。仅使用可信来源的工具包。基础版 1.5.0 保留创建、检查和打包。
+Windows 完整版 1.6.0 内含独立工作台，需要 WebView2。仅使用可信来源的工具包。基础版 1.6.0 保留创建、检查和打包。
 
 ```powershell
 node rmt.mjs trial ../meter
@@ -76,6 +76,34 @@ ZIP 固定收录 `plugin.json`、`mcp.json`、`main.mjs`、`rmt-tool.mjs`、`plu
 
 只提供工具时，移除模板的 `views` 和 `requires.capabilities`，保留 `requires.runtime`。服务键 `local`、工具名 `unique_lines`、输入 `{text}` 和文本输出保持一致时，替换处理函数无需改动调用方。发布新实现时更新版本，重新核对来源与调用授权。
 
+## 服务提供方与消费方
+
+`examples/meter.json` 是一份公开契约。两个模板从它生成各自的清单。发布者为 `sample.lab`，契约标识和服务名均为 `meter`，主版本为 1。`read` 接受空对象并返回字符串，需要 `meter.read`。这项示例约定每次成功返回非空读数，例如 `north-1`。
+
+```powershell
+node rmt.mjs init ../north service-provider
+node rmt.mjs init ../south service-provider
+node rmt.mjs init ../left service-client
+node rmt.mjs init ../right service-client
+```
+
+保留 north、left 的默认包名。把 south 和 right 的 `plugin.json` 中的 `name` 分别改成 `meter-south`、`meter-right`，同时修改显示名称。将 `south/main.mjs` 中的 `'north'` 改成 `'south'`。两份消费方的 `main.js` 保持相同。
+
+```powershell
+node rmt.mjs check ../north
+node rmt.mjs --json capabilities ../left ../right ../north ../south
+node rmt.mjs pack ../north
+node rmt.mjs pack ../south
+node rmt.mjs pack ../left
+node rmt.mjs pack ../right
+```
+
+1. **契约声明**　`contracts.provides` 和 `contracts.needs` 来自清单。`dependencies[].candidates` 按服务、发布者、契约标识、主版本、所需操作和声明权限筛选。`missing` 表示所选目录中找不到匹配项。候选仍是 `unauthorized`，`binding: "unknown"` 表示没有查询安装环境。`trial` 不启动本机服务。
+2. **结构核对**　`check` 核对声明、入口和静态模块链接，`checked`、`execution: "notRun"` 表示尚未调用。在隔离工作台从本地安装四个 ZIP。信任并启用两份提供方，暂不启用消费方。在插件中心分别打开左、右消费方的「服务提供方」，选择北侧、南侧安装并确认。再启用两个消费方。标题栏按钮的提示显示实际安装修订和已核对的注册结构。
+3. **调用验证**　分别点击标题栏的读取按钮，核对「读取已验证」及 `north-1`、`south-1`。验证只覆盖该安装修订的本次 `read`。停用北侧，左侧入口应消失，右侧仍可读。请从插件中心「服务提供方」核对旧选择。重新启用原安装可恢复原绑定，安装新修订后须核对权限并重新选择。改绑前停用相应消费方，原任务仍由原实现收尾。
+
+提供方 ZIP 只含 `plugin.json`、`server.mjs`、`main.mjs`、`service.mjs` 和 `LICENSE`。编写业务逻辑用 `activate(ctx)` 和 `ctx.register`，保留启动器。Node.js 22+ 须另装并加入 PATH，SDK 随包提供。消费方仅含 `plugin.json` 和 `main.js`，使用工作台界面 SDK 和 WebView2。Rust、C++ 等实现可按公开协议提供 `bin/名称.exe` 并准备相应运行库，独立打包。此模板只打包 Node 服务。
+
 ## 工程和模板
 
 init 只写空目录，可选 tasks 任务计数、counter 轻计数、note 随手记、blank 空白工作区。examples 下各有一份源码，check 可直接打开已有目录并列出贡献。examples/task-demo 展示 Node 工具注册，含 SDK，示例许可见 examples/LICENSE，SDK 许可见 LICENSE。
@@ -95,12 +123,12 @@ plugin.d.ts 提供模板用到的清单和上下文类型。例如在 activate �
 
 ## 打包边界
 
-pack 支持普通界面插件和上述 tool 模板。普通界面插件固定包含 plugin.json、main.js，另取 frontend.modules 明列的同级 JS、layout 对应的 layout.html 和可选 style.css、window 对应的 window.html。单文件上限 1 MiB，界面合计 4 MiB。再次打包同版本会覆盖同名 ZIP。请先核对 check 的 files，勿在交付脚本或清单中写凭据。测试资料、日志和开发历史放在交付清单之外。其他服务、自定义 MCP 启动配置和宏动作仅做声明检查。
+pack 支持普通界面插件（含 service-client）、tool 和 service-provider 模板。普通界面插件固定包含 plugin.json、main.js，另取 frontend.modules 明列的同级 JS、layout 对应的 layout.html 和可选 style.css、window 对应的 window.html。单文件上限 1 MiB，界面合计 4 MiB。再次打包同版本会覆盖同名 ZIP。请先核对 check 的 files，勿在交付脚本或清单中写凭据。测试资料、日志和开发历史放在交付清单之外。其他服务、自定义 MCP 启动配置和宏动作仅做声明检查。
 
 ## 外部 Agent 与结构化输出
 
 随包提供 [开发 Skill](SKILL.md)，无需内置 Agent 或 MCP。使用 `node rmt.mjs --json <命令> ...`。init、check、pack、docs、capabilities 各输出一行 JSON。trial 每轮一行，保持 stdin 打开，空行重载，q 换行或 EOF 退出。退出码按末次结果，0 成功、2 blocked、3 unknown。失败看 phase，包括 check、authorize、pack、runner、load、activate、response 和 shutdown。
 
-`node rmt.mjs --json capabilities ../meter ../kit/examples/task-demo` 只读取指定项目的声明。available 表示在试运行允许范围内，仍须由宿主检查包并实际加载。unauthorized 表示超出范围。依赖按服务名和主版本匹配，没有候选为 missing，有允许的候选但未核实绑定为 unbound，不推定提供方。工具和宏动作仅列静态标识，运行时发现为 unknown。不会启动本机服务或枚举用户已安装的插件。
+`node rmt.mjs --json capabilities ../meter ../kit/examples/task-demo` 只读取指定项目的声明。available 表示在试运行允许范围内，仍须由宿主检查包并实际加载。unauthorized 表示超出范围。普通界面依赖按服务名和主版本匹配，显式服务契约另按上文筛选。没有候选为 missing，有允许的候选但未核实绑定为 unbound，不推定提供方。工具和宏动作仅列静态标识，运行时发现为 unknown。不会启动本机服务或枚举用户已安装的插件。
 
 check 的 checked 只证明结构通过。目录 revision 是本次检查读取的文件名与内容摘要清单的 SHA-256，未覆盖外部运行时或未读取的文件。检查失败时 partial 表示只记录已读部分，无法解析的标识和版本会省略。pack 返回 file 和 sha256。trial 的 inputs 按输入顺序记录修订，ZIP 修订为包字节 SHA-256。attemptId 标识重载请求，session 标识实际会话。分别核对 plugins[].loaded、activated 和 calls。tasks.subscribe 成功只表示现场存在订阅。诊断省略路径、标题、正文、参数与原始异常。界面内容、截图、外发分别禁用，试运行权限不授予这些操作。

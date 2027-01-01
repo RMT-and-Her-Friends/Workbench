@@ -177,21 +177,21 @@ async function run([cmd,folder='.',...args]){
     return console.log(hits.join('\n')||'没有匹配项，运行 docs 查看全部说明')
   }else if(!['check','pack'].includes(cmd)){
     if(machine)return emit({status:['help','--help'].includes(cmd)?'ok':'blocked',phase,commands:['init','check','checkpoint','capabilities','pack','trial','docs']})
-    console.log('node rmt.mjs [--json] init [空目录] [tasks|counter|note|blank|typed|custom|tool] | check [目录] | checkpoint [目录] | capabilities [目录...] | pack [目录] | trial [目录或 ZIP] [测试依赖...] | docs [关键词]')
+    console.log('node rmt.mjs [--json] init [空目录] [tasks|counter|note|blank|typed|custom|tool|service-provider|service-client] | check [目录] | checkpoint [目录] | capabilities [目录...] | pack [目录] | trial [目录或 ZIP] [测试依赖...] | docs [关键词]')
     if(cmd&&!['help','--help'].includes(cmd))process.exitCode=1
     return
   }
   phase='check'
   const checked=check(root)
-  const {report,files,uiOnly,toolPack}=checked
+  const {report,files,uiOnly,toolPack,servicePack}=checked
   project=identity(checked)
   if(machine&&cmd==='check')return emit({status:'checked',project,permissions:report.permissions,
     tools:report.tools.map(id=>({id,status:'unauthorized'})),discovery:report.discovery?'unknown':undefined,
-    execution:'notRun'})
-  if(!machine)console.log(JSON.stringify({status:'结构检查通过，未运行',...report,files:uiOnly||toolPack?[...files.keys()]:undefined},null,2))
+    contracts:report.contracts,execution:'notRun'})
+  if(!machine)console.log(JSON.stringify({status:'结构检查通过，未运行',...report,files:uiOnly||toolPack||servicePack?[...files.keys()]:undefined},null,2))
   if(cmd!=='pack')return
   phase='pack'
-  if(!uiOnly&&!toolPack)throw Error('pack 支持普通界面插件或 tool 模板的本机工具，不能省略其他入口打包')
+  if(!uiOnly&&!toolPack&&!servicePack)throw Error('pack 支持普通界面插件、tool 和 service-provider 模板，不能省略其他入口打包')
   const zip=path.join(root,report.name+'-'+report.version+'.zip')
   packageSnapshot(files,zip)
   if(machine)return emit({status:'packed',project,file:path.basename(zip),sha256:sha256(readFileSync(zip))})

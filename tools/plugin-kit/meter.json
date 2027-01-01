@@ -1,0 +1,15 @@
+{
+  "service": "meter",
+  "version": 1,
+  "contract": {
+    "publisher": "sample.lab",
+    "contractId": "meter",
+    "requires": ["meter.read"],
+    "operations": {
+      "read": {
+        "params": {"type": "object", "maxProperties": 0},
+        "result": {"type": "string"}
+      }
+    }
+  }
+}

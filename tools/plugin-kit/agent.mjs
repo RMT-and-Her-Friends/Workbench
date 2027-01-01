@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto'
+import {matches} from './contracts.mjs'
 import {idPattern,versionPattern} from './inspect.mjs'
 
 export const sha256=data=>createHash('sha256').update(data).digest('hex')
@@ -26,11 +27,12 @@ export function catalog(inputs){
     const {report:r,uiOnly,files}=input
     const ext=JSON.parse(new TextDecoder().decode(files.get('plugin.json'))).extensions['local.rmt.workbench']
     const permissions=(r.permissions??[]).map(id=>({id,status:grants.has(id)?'available':'unauthorized'}))
-    const allowed=uiOnly&&!ext.contributes&&!ext.frontend.window&&!ext.requires?.runtime&&
+    const allowed=uiOnly&&!r.contracts.needs.some(n=>Object.hasOwn(r.requiresServices??{},n.id))&&
+      !ext.contributes&&!ext.frontend.window&&!ext.requires?.runtime&&
       permissions.every(p=>p.status==='available')
     const status=allowed?'available':'unauthorized'
     const denied=id=>({id,status:'unauthorized'})
-    return {...identity(input),status,permissions,commands:r.commands,
+    return {...identity(input),status,permissions,commands:r.commands,contracts:r.contracts,
       views:[...new Set([...(r.views??[]),...Object.values(ext.views??{}).map(v=>v?.target)
         .filter(v=>typeof v==='string'&&/^[\w.-]+$/.test(v))])],menus:r.menus,workspace:!!r.workspace,
       services:Object.entries(r.services).flatMap(([kind,items])=>
@@ -43,7 +45,13 @@ export function catalog(inputs){
     const {uses,requiresServices}=inputs[i].report
     plugin.dependencies=['uses','requiresServices'].flatMap(kind=>
       Object.entries(kind==='uses'?uses??{}:requiresServices??{}).map(([id,version])=>{
-        const candidates=plugins.flatMap(p=>p.services.filter(s=>s.id===id&&s.version===version))
+        const need=plugin.contracts.needs.find(n=>n.id===id)
+        if(need){
+          const candidates=plugins.filter(p=>p.contracts.provides.some(s=>matches(s,need))).map(p=>p.name)
+          return {kind,id,version,candidates,status:candidates.length?'unauthorized':'missing',binding:'unknown'}
+        }
+        const candidates=plugins.flatMap(p=>p.services.filter(s=>s.id===id&&s.version===version&&
+          !(s.kind==='runtime'&&p.contracts.provides.some(c=>c.id===id))))
         const status=!candidates.length?'missing':
           plugin.status==='unauthorized'||!candidates.some(s=>s.status==='available')?'unauthorized':'unbound'
         return {kind,id,version,status}
