@@ -3,6 +3,7 @@
 use super::{HISTORY, Service, State, Task};
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine};
 use rmt_local_path::save::{SaveError, lock_source, save};
+use rmt_workbench::data_home::{LEGACY_TASK_HISTORY_VERSION, TASK_HISTORY_VERSION as VERSION};
 use rmt_workbench::storage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -19,10 +20,9 @@ const LIMIT: usize = 8 * 1024 * 1024;
 // preserving the full original before publishing a smaller snapshot.
 const LEGACY_LIMIT: usize = 64 * 1024 * 1024;
 const DETAILS: usize = 1024;
-const VERSION: u8 = 2;
 
 fn legacy_version() -> u8 {
-    1
+    LEGACY_TASK_HISTORY_VERSION
 }
 
 #[derive(Serialize, Deserialize)]

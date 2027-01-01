@@ -1,7 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod chrome;
-mod data_home;
+use rmt_workbench::data_home;
 #[cfg_attr(not(test), allow(dead_code))]
 mod domain;
 mod extensions;
@@ -154,23 +154,8 @@ fn launch(headless: bool) -> Result<(), Box<dyn std::error::Error>> {
             .ok_or("An isolated RMT_WORKBENCH_HOME is required")?;
         std::path::PathBuf::from(home).join(".test-instance")
     };
-    // Local and draft installations keep their own sibling profile after a restart.
-    use rmt_workbench::distribution::{LOCAL, PRIVATE_DRAFT, TEST};
     let exe = dunce::canonicalize(std::env::current_exe()?)?;
-    // The updater preserves the portable marker alongside the replacement EXE.
-    let portable = LOCAL
-        || (!TEST && PRIVATE_DRAFT.is_none() && exe.with_file_name("rmt-portable.txt").is_file());
-    let private = if portable || PRIVATE_DRAFT.is_some() {
-        let mut path = exe
-            .parent()
-            .ok_or("No installation directory")?
-            .as_os_str()
-            .to_owned();
-        path.push(if portable { ".data" } else { ".private-data" });
-        Some(std::path::PathBuf::from(path))
-    } else {
-        None
-    };
+    let private = data_home::private(exe.parent().ok_or("No installation directory")?);
     let account = private
         .as_ref()
         .map(|h| h.join(".private-instance"))

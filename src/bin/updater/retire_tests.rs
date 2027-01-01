@@ -107,7 +107,10 @@ fn only_a_committed_upgrade_moves_retired_plugins_to_its_backup() {
     for rollback in [true, false] {
         let (_f, job) = upgrade(|_| {}, rollback);
         // 独立恢复应核对该次已签名的整包和日志，不能反转提交或重新归档。
-        recover(&job).unwrap();
+        for inspect in [true, false] {
+            let result = recover(&job, inspect).unwrap();
+            assert!(result.contains(if rollback { dist::HOST } else { "2.0.0" }));
+        }
         assert_eq!(
             job.decision("2.0.0").unwrap(),
             Some(if rollback {

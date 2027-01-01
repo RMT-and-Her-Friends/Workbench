@@ -237,8 +237,74 @@ fn commit(job: &Job, plan: &Moves) -> Result<()> {
     Ok(())
 }
 
-fn replace(job: &Job, channel: &str) -> Result<String> {
+enum Outcome {
+    Updated(String),
+    Restored(String),
+}
+
+// The trial never publishes business data before Commit. Also check the
+// original profile for an unfinished managed operation or a newer writer.
+// Read only platform records; no business files are copied or replayed.
+fn check_profile(home: &Path) -> Result<()> {
+    use rmt_workbench::data_home::{LEGACY_TASK_HISTORY_VERSION, TASK_HISTORY_VERSION};
+    for path in [
+        ".rmt-plugin-install/defaults.json",
+        ".rmt-plugin-install/pending",
+    ] {
+        if home.join(path).try_exists()? {
+            return Err("资料目录还有未完成的插件安装，请保留原件并核对安装记录。".into());
+        }
+    }
+    let history = home.join("task-history.json");
+    if history.try_exists()? {
+        let incompatible = "任务历史格式与旧版不兼容或无法核实，请保留原资料并使用匹配的版本。";
+        #[derive(serde::Deserialize)]
+        struct Header {
+            #[serde(default = "legacy")]
+            version: u8,
+            #[serde(rename = "revision")]
+            _revision: u64,
+            #[serde(rename = "active")]
+            _active: Vec<serde::de::IgnoredAny>,
+            #[serde(rename = "recent")]
+            _recent: Vec<serde::de::IgnoredAny>,
+            #[serde(rename = "failures")]
+            _failures: Vec<serde::de::IgnoredAny>,
+        }
+        fn legacy() -> u8 {
+            LEGACY_TASK_HISTORY_VERSION
+        }
+        let bytes = storage::read(&history, 64 * 1024 * 1024).map_err(|_| incompatible)?;
+        let header: Header = serde_json::from_slice(&bytes).map_err(|_| incompatible)?;
+        if !matches!(
+            header.version,
+            LEGACY_TASK_HISTORY_VERSION | TASK_HISTORY_VERSION
+        ) {
+            return Err(incompatible.into());
+        }
+    }
+    Ok(())
+}
+
+fn profile_lease(root: &Path) -> Result<fs::File> {
+    use rmt_workbench::data_home;
+    if dist::TEST && std::env::var_os("RMT_WORKBENCH_HOME").is_none_or(|s| s.is_empty()) {
+        return Err("缺少隔离的测试资料目录。".into());
+    }
+    let home = data_home::private(root).map_or_else(data_home::resolve, Ok)?;
+    let lock = fs::File::open(home.join("session.lock"))
+        .map_err(|_| "无法核实原资料目录，请先核对路径。")?;
+    lock.try_lock()
+        .map_err(|_| "资料正在使用，请先退出工作台。")?;
+    check_profile(&home)?;
+    Ok(lock)
+}
+
+fn replace(job: &Job, channel: &str) -> Result<Outcome> {
     let plan = prepare(job, channel)?;
+    if plan.previous(job)? != dist::HOST {
+        return Err("原版本与更新器不匹配，请核对原安装。".into());
+    }
     let apply = || -> Result<()> {
         plan.apply(job)?;
         let mut child = trial(&job.root, &job.dir, &plan.version, &job.token)?;
@@ -258,13 +324,31 @@ fn replace(job: &Job, channel: &str) -> Result<String> {
         Ok(())
     };
     if let Err(error) = apply() {
-        plan.restore(job)?;
-        return Err(error);
+        let restore = || -> Result<()> {
+            let _lock = profile_lease(&job.root)?;
+            if plan.previous(job)? != dist::HOST {
+                return Err(BAD.into());
+            }
+            plan.restore(job)?;
+            if job.decision(&plan.version)? != Some(Decision::Rollback)
+                || Job::active(&job.root)?.is_some()
+                || plan.previous(job)? != dist::HOST
+            {
+                return Err(BAD.into());
+            }
+            Ok(())
+        };
+        restore().map_err(|e| format!("{error} 恢复中止。{e}"))?;
+        return Ok(Outcome::Restored(format!(
+            "更新到 {} 失败，已恢复 {}。{error}",
+            plan.version,
+            dist::HOST
+        )));
     }
-    Ok(job.success(&plan.version))
+    Ok(Outcome::Updated(job.success(&plan.version)))
 }
 
-fn recover(job: &Job) -> Result<String> {
+fn recover(job: &Job, inspect: bool) -> Result<String> {
     let (spec, bytes) = verified(job, None)?;
     let signed = inventory(None, &bytes, &spec.version)?;
     let plan = Moves::read(job, &spec.version, &signed)?;
@@ -272,14 +356,31 @@ fn recover(job: &Job) -> Result<String> {
         plan.installed(job)?;
         return Ok(job.success(&plan.version));
     }
+    plan.check_recovery(job)?;
+    let previous = plan.previous(job)?;
+    if inspect {
+        return Ok(
+            if job.decision(&plan.version)? == Some(Decision::Rollback) {
+                format!("已回退至 {previous}。请核对配套资料后启动。")
+            } else {
+                format!(
+                    "目标 {} 未提交。旧版 {previous} 的启动文件完整。请核对配套资料后运行 --recover。",
+                    plan.version
+                )
+            },
+        );
+    }
     plan.restore(job)?;
-    Ok("已恢复升级前的程序文件，请重新启动工作台。".into())
+    Ok(format!(
+        "已恢复升级前的程序文件 {previous}。请核对配套资料后启动工作台。"
+    ))
 }
 
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next().ok_or(BAD)?;
-    let recovery = mode == "--recover";
+    let inspect = mode == "--status";
+    let recovery = mode == "--recover" || inspect;
     let job = if recovery {
         Job::from_directory(&dunce::canonicalize(std::env::current_dir()?)?)?
     } else {
@@ -297,32 +398,40 @@ fn main() -> Result<()> {
     }
     if recovery {
         let result = if args.next().is_some() {
-            Err("请在升级作业目录中仅使用 --recover，恢复依据为本次作业的清单和移动日志。".into())
+            Err("请在升级作业目录中单独使用 --status 或 --recover，恢复依据为本次作业的清单和移动日志。".into())
         } else {
-            recover(&job)
+            recover(&job, inspect)
         };
         let message = match &result {
             Ok(s) => s.clone(),
-            Err(e) => format!("恢复未完成。{e}"),
+            Err(e) => format!(
+                "无法确认可用版本。{e} 请保留程序、资料和作业日志，核对提交决定及完整备份。"
+            ),
         };
-        storage::write(&job.dir.join("recovery-result.txt"), message.as_bytes())
-            .map_err(|_| BAD)?;
+        storage::write(
+            &job.dir.join(if inspect {
+                "recovery-status.txt"
+            } else {
+                "recovery-result.txt"
+            }),
+            message.as_bytes(),
+        )
+        .map_err(|_| BAD)?;
         return result.map(|_| ());
     }
     thread::sleep(Duration::from_millis(350));
     let result = replace(&job, mode.to_str().ok_or(BAD)?);
-    let restored = matches!(Job::active(root), Ok(None));
     let message = match &result {
-        Ok(text) => text.clone(),
-        Err(e) if restored => format!("更新失败，已恢复 {}。{e}", dist::HOST),
-        Err(e) => format!("恢复未完成。{e} {}", job.recovery_hint()),
+        Ok(Outcome::Updated(text) | Outcome::Restored(text)) => text.clone(),
+        Err(e) => format!(
+            "无法确认可用版本。{e} 请保留程序和资料，在 {} 用可信的外部 rmt-updater.exe --status 检查。",
+            job.dir.display()
+        ),
     };
+    let _ = storage::write(&job.dir.join("update-result.txt"), message.as_bytes());
     let _ = storage::write(&root.join(".rmt-update-result"), message.as_bytes());
-    if result.is_err() && restored {
+    if matches!(result?, Outcome::Restored(_)) {
         Command::new(root.join(EXE)).current_dir(root).spawn()?;
-    }
-    if !restored {
-        result?;
     }
     Ok(())
 }
@@ -331,6 +440,33 @@ fn main() -> Result<()> {
 mod target_tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn incompatible_history_or_incomplete_profile_publication_prevents_automatic_restart() {
+        let home = std::env::temp_dir().join(format!("rmt-profile-{}", storage::unique()));
+        fs::create_dir(&home).unwrap();
+        let path = home.join("task-history.json");
+        fs::write(&path, b"{}").unwrap();
+        assert!(check_profile(&home).is_err());
+        let newer = br#"{"version":99,"recent":[{"id":"original"}],"active":[],"failures":[],"revision":1}"#;
+        fs::write(&path, newer).unwrap();
+        assert!(check_profile(&home).is_err());
+        assert_eq!(fs::read(&path).unwrap(), newer);
+        fs::write(
+            &path,
+            br#"{"version":2,"active":[],"recent":[],"failures":[],"revision":1}"#,
+        )
+        .unwrap();
+        check_profile(&home).unwrap();
+        fs::create_dir(home.join(".rmt-plugin-install")).unwrap();
+        fs::write(
+            home.join(".rmt-plugin-install/defaults.json"),
+            "in progress",
+        )
+        .unwrap();
+        assert!(check_profile(&home).is_err());
+        fs::remove_dir_all(home).unwrap();
+    }
+
     fn package(shell: Option<&str>, omit: bool) -> Vec<u8> {
         let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
         let mut files = vec![];

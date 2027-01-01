@@ -33,6 +33,30 @@ fn plan(c: &Published, params: &Value) -> Value {
 }
 
 #[test]
+fn recovering_an_interrupted_update_never_undoes_a_completed_clear() {
+    let f = Fixture::new();
+    let (_, writer) = Directory::open(&f.home);
+    let old = install(&f, "1.0.0");
+    let catalog = publish(&f, &writer);
+    let offer = plan(&catalog, &subject(&old));
+    Erasure::review(&catalog, &offer)
+        .unwrap()
+        .apply(&catalog)
+        .unwrap();
+    assert!(!old.owner.location().exists());
+    let _ = interrupted_update(&f, &old, false);
+    recover(&f.home, &f.bundled).unwrap();
+    let restored = f.plugin();
+    assert!(!restored.enabled);
+    assert_eq!(restored.owner, old.owner);
+    assert!(!old.owner.location().exists());
+    assert_eq!(
+        erasure::last_clear(old.owner.location()).unwrap().unwrap(),
+        offer["operation"]
+    );
+}
+
+#[test]
 fn confirmation_is_separate_from_ordinary_workspace_calls_and_cannot_retire_live_data() {
     let f = Fixture::new();
     let (_, writer) = Directory::open(&f.home);

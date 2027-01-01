@@ -506,6 +506,160 @@ fn bad_packages_do_not_replace_existing_files() {
     assert!(!f.home.join("outside").exists());
 }
 
+fn interrupted_update(f: &Fixture, plugin: &Plugin, switched: bool) -> (Area, Receipt) {
+    assert!(!plugin.enabled);
+    let area = Area::new(&f.home, &f.bundled, false).unwrap();
+    let prior = area.receipt(&plugin.name).unwrap();
+    let candidate = f.root.join("candidate");
+    fs::create_dir(&candidate).unwrap();
+    let doc = json!({"$schema":SCHEMA,"name":plugin.name,"version":"2.0.0"});
+    fs::write(candidate.join("plugin.json"), doc.to_string()).unwrap();
+    let backup = tree(&plugin.root).unwrap();
+    let next = Receipt {
+        previous_receipt: Some(area.receipt_digest(&plugin.name).unwrap()),
+        previous_source: Receipt::source_for(prior.as_ref(), &plugin.root, Some(&backup)),
+        previous_data: Some(plugin.owner.lineage.clone()),
+        source: "local".into(),
+        data: None,
+        name: plugin.name.clone(),
+        folder: plugin.root.file_name().unwrap().to_str().unwrap().into(),
+        revision: storage::unique(),
+        current: tree(&candidate).unwrap(),
+        backup: Some(backup),
+        version: Some(plugin.version.clone()),
+    };
+    fs::write(
+        area.state.join("pending"),
+        serde_json::to_vec(&next).unwrap(),
+    )
+    .unwrap();
+    fs::create_dir(area.slot(&next)).unwrap();
+    fs::rename(&plugin.root, area.slot(&next).join(&plugin.name)).unwrap();
+    if switched {
+        fs::rename(candidate, &plugin.root).unwrap();
+    }
+    (area, next)
+}
+
+#[test]
+fn an_interrupted_update_uses_the_reviewed_manual_tree_without_inheriting_its_former_source() {
+    for switched in [false, true] {
+        let f = Fixture::new();
+        f.install(&community("1.0.0", "one"), true).unwrap();
+        let original = f.plugin();
+        fs::write(original.root.join("notes"), "local").unwrap();
+        let edited = f.plugin();
+        assert_ne!(edited.owner, original.owner);
+        let (area, mut next) = interrupted_update(&f, &edited, switched);
+        assert!(next.previous_source.is_empty());
+        let pending = area.state.join("pending");
+        let valid = fs::read(&pending).unwrap();
+        next.previous_receipt = None;
+        fs::write(&pending, serde_json::to_vec(&next).unwrap()).unwrap();
+        assert!(recover(&f.home, &f.bundled).is_err());
+        assert!(pending.exists());
+        fs::write(&pending, valid).unwrap();
+        recover(&f.home, &f.bundled).unwrap();
+        assert!(!pending.exists());
+        if switched {
+            assert_eq!(f.plugin().version, "2.0.0");
+            assert!(!f.plugin().enabled);
+            f.rollback().unwrap();
+        }
+        let restored = f.plugin();
+        assert_eq!(restored.version, "1.0.0");
+        assert_eq!(restored.owner, edited.owner);
+        assert_eq!(fs::read(restored.root.join("notes")).unwrap(), b"local");
+        assert!(!restored.enabled);
+    }
+}
+
+#[test]
+fn an_interrupted_update_preserves_ownership_data_and_the_disabled_preference() {
+    let f = Fixture::new();
+    f.install(&community("1.0.0", "one"), false).unwrap();
+    f.toggle(true);
+    f.toggle(false);
+    let old = f.plugin();
+    old.owner.prepare_tools().unwrap();
+    let data = old.owner.tools();
+    fs::write(data.join("settings"), "before").unwrap();
+    let (area, _) = interrupted_update(&f, &old, false);
+    fs::write(data.join("note"), "after").unwrap();
+    recover(&f.home, &f.bundled).unwrap();
+    assert!(!area.state.join("pending").exists());
+    let restored = f.plugin();
+    assert_eq!(restored.stamp, old.stamp);
+    assert_eq!(restored.owner, old.owner);
+    assert!(!restored.enabled);
+    assert_eq!(fs::read(data.join("settings")).unwrap(), b"before");
+    assert_eq!(fs::read(data.join("note")).unwrap(), b"after");
+}
+
+#[test]
+fn a_manual_installation_cannot_acquire_an_unrelated_receipt_during_recovery() {
+    let f = Fixture::new();
+    let root = f.home.join("plugins/manual");
+    fs::create_dir_all(&root).unwrap();
+    let bytes = community("1.0.0", "manual");
+    Package::open(&bytes).unwrap().unpack(Some(&root)).unwrap();
+    f.toggle(false);
+    let old = f.plugin();
+    let area = Area::new(&f.home, &f.bundled, false).unwrap();
+    drop(area.lock().unwrap());
+    let (area, next) = interrupted_update(&f, &old, false);
+    let path = area.state.join("demo.json");
+    let unrelated =
+        json!({"name":"demo","folder":"manual","current":next.backup,"revision":storage::unique()});
+    fs::write(&path, unrelated.to_string()).unwrap();
+    assert!(recover(&f.home, &f.bundled).is_err());
+    assert!(!root.exists());
+    fs::remove_file(path).unwrap();
+    recover(&f.home, &f.bundled).unwrap();
+    assert_eq!(f.plugin().stamp, old.stamp);
+}
+
+#[test]
+fn an_ambiguous_switch_never_restores_files_or_replaces_the_original_receipt() {
+    for switched in [false, true] {
+        for damage in [
+            "lost", "invalid", "revision", "source", "unknown", "owner", "backup", "settings",
+        ] {
+            let f = Fixture::new();
+            f.install(&community("1.0.0", "one"), false).unwrap();
+            let old = f.plugin();
+            let (area, mut next) = interrupted_update(&f, &old, switched);
+            let receipt = area.state.join("demo.json");
+            let pending = area.state.join("pending");
+            let backup = area.slot(&next).join("demo");
+            match damage {
+                "lost" => fs::remove_file(&receipt).unwrap(),
+                "invalid" => fs::write(&receipt, "broken").unwrap(),
+                "revision" => {
+                    let mut replaced = area.receipt("demo").unwrap().unwrap();
+                    replaced.revision = storage::unique();
+                    fs::write(&receipt, serde_json::to_vec(&replaced).unwrap()).unwrap();
+                }
+                "source" => next.previous_source = "optional".into(),
+                "unknown" => next.source = "unknown".into(),
+                "owner" => next.previous_data = Some(super::data::Lineage::Distribution),
+                "backup" => fs::remove_file(backup.join("bin/tool")).unwrap(),
+                "settings" => save_prefs(&f.home, &BTreeMap::new()).unwrap(),
+                _ => unreachable!(),
+            }
+            let bytes = serde_json::to_vec(&next).unwrap();
+            fs::write(&pending, &bytes).unwrap();
+            let before = fs::read(&receipt).ok();
+            let reason = recover(&f.home, &f.bundled).unwrap_err();
+            assert!(reason.contains("核对原安装回执"), "{damage}: {reason}");
+            assert_eq!(fs::read(&pending).unwrap(), bytes);
+            assert_eq!(fs::read(&receipt).ok(), before);
+            assert!(backup.exists());
+            assert_eq!(old.root.exists(), switched);
+        }
+    }
+}
+
 #[test]
 fn interrupted_publish_restores_only_the_original_folder() {
     let f = Fixture::new();
@@ -513,6 +667,9 @@ fn interrupted_publish_restores_only_the_original_folder() {
     let p = f.plugin();
     let area = Area::new(&f.home, &f.bundled, false).unwrap();
     let mut r = area.receipt("demo").unwrap().unwrap();
+    // A legacy publication predating the previous-receipt digest.
+    r.previous_receipt = None;
+    r.revision = storage::unique();
     let slot = area.slot(&r);
     fs::create_dir(&slot).unwrap();
     r.backup = Some(r.current);
@@ -584,6 +741,7 @@ fn finishing_a_swapped_update_retires_only_the_verified_old_backup() {
         let incoming = stage.join("demo");
         package.unpack(Some(&incoming)).unwrap();
         let next = Receipt {
+            previous_receipt: None,
             data: None,
             previous_data: None,
             source: String::new(),

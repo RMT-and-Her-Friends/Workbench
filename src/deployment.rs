@@ -146,17 +146,45 @@ impl Job {
         )
     }
 
+    // A missing or stale decision must not reopen rollback after publication.
+    fn ensure_uncommitted(&self) -> Result<(), String> {
+        for marker in ["commit-started", "retirement.json"] {
+            match fs::symlink_metadata(self.dir.join(marker)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                _ => {
+                    return Err(
+                        "提交记录不一致，新版可能已接管资料。请保留作业和资料，不要回退。".into(),
+                    );
+                }
+            }
+        }
+        if storage::read(&self.root.join(".rmt-installed-job"), Self::TOKEN_LEN)
+            .is_ok_and(|v| v == self.token.as_bytes())
+        {
+            return Err(BAD.into());
+        }
+        Ok(())
+    }
+
     // 只有本次作业和目标版本对应的决定有效，界面提示和就绪记录不能替代它。
     pub fn decision(&self, version: &str) -> Result<Option<Decision>, String> {
         let path = self.dir.join("decision.json");
-        if !path.try_exists().map_err(|_| BAD)? {
-            return Ok(None);
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.ensure_uncommitted()?;
+                return Ok(None);
+            }
+            Ok(m) if m.is_file() && rmt_local_path::ordinary(&m) => {}
+            _ => return Err(BAD.into()),
         }
         let raw = storage::read(&path, 2048).map_err(|_| BAD)?;
         let (id, target, decision): (String, String, Decision) =
             serde_json::from_slice(&raw).map_err(|_| BAD)?;
         if id != self.token || target != version {
             return Err(BAD.into());
+        }
+        if decision == Decision::Rollback {
+            self.ensure_uncommitted()?;
         }
         Ok(Some(decision))
     }
@@ -165,10 +193,17 @@ impl Job {
         match self.decision(version)? {
             Some(previous) if previous == decision => Ok(()),
             Some(_) => Err(BAD.into()),
-            None => self.publish(
-                &self.dir.join("decision.json"),
-                &serde_json::to_vec(&(&self.token, version, decision)).map_err(|_| BAD)?,
-            ),
+            None => {
+                // Once the updater starts publishing Commit, losing its
+                // decision must never reopen the pre-commit rollback path.
+                if decision == Decision::Commit {
+                    self.publish(&self.dir.join("commit-started"), self.token.as_bytes())?;
+                }
+                self.publish(
+                    &self.dir.join("decision.json"),
+                    &serde_json::to_vec(&(&self.token, version, decision)).map_err(|_| BAD)?,
+                )
+            }
         }
     }
 }

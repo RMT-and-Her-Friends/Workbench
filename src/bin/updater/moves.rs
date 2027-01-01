@@ -21,7 +21,7 @@ type Identity = (u32, u32, u32);
 #[cfg(unix)]
 type Identity = (u64, u64);
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct Entry {
     old: Option<String>,
     new: String,
@@ -29,7 +29,7 @@ struct Entry {
     source: Identity,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Moves {
     schema: u8,
     token: String,
@@ -195,7 +195,6 @@ impl Moves {
             files: entries,
         };
         plan.persist(job)?;
-        job.begin()?;
         Ok(plan)
     }
 
@@ -249,7 +248,79 @@ impl Moves {
         Ok(plan)
     }
 
+    // Resolve the old release in place. Never move the first file until
+    // the version marker and every required startup file have been checked.
+    pub fn previous(&self, job: &Job) -> Result<String> {
+        const INVALID: &str = "旧版程序不完整或版本清单不匹配，已保留现场。";
+        let old = |name: &str| -> Result<PathBuf> {
+            if let Some(entry) = self.files.get(name) {
+                if entry.old.is_none() {
+                    return Err(INVALID.into());
+                }
+                let paths = entry.locate(job, name)?;
+                return Ok(if paths.position == Position::Original {
+                    job.root.clone()
+                } else {
+                    job.dir.join("backup")
+                });
+            }
+            Ok(job.root.clone())
+        };
+        let marker = old("rmt-version.json")?.join("rmt-version.json");
+        let raw = storage::read(&marker, 24 * 1024 * 1024).map_err(|_| INVALID)?;
+        let mut meta: serde_json::Value = serde_json::from_slice(&raw).map_err(|_| INVALID)?;
+        let version = meta["version"].as_str().ok_or(INVALID)?.to_owned();
+        if semver::Version::parse(&version).is_err()
+            || !super::dist::newer(&self.version, &version)
+            || meta["test"] != super::dist::TEST
+            || meta["arch"] != rmt_workbench::platform::Platform::current().arch
+        {
+            return Err(INVALID.into());
+        }
+        let shell = meta["distribution"]["shell"]
+            .as_str()
+            .map(|id| format!("plugins/{id}.zip"));
+        let files = super::target::declared(meta["distribution"].take()).map_err(|_| INVALID)?;
+        for name in CORE
+            .into_iter()
+            .filter(|n| *n != "rmt-version.json")
+            .chain(shell.as_deref())
+        {
+            let expected = files.get(name).ok_or(INVALID)?;
+            let base = old(name)?;
+            if fingerprint(&base, name)?.as_ref() != Some(expected) {
+                return Err(format!("{INVALID} 请核对 {name}。").into());
+            }
+        }
+        Ok(version)
+    }
+
+    pub fn check_recovery(&self, job: &Job) -> Result<()> {
+        let bytes = storage::read(&Self::file(job), 256 * 1024).map_err(|_| BAD)?;
+        if serde_json::from_slice::<Self>(&bytes)? != *self {
+            return Err("移动日志与原计划不一致，请保留现场。".into());
+        }
+        let decision = job.decision(&self.version)?;
+        if decision == Some(Decision::Commit) {
+            return Err(BAD.into());
+        }
+        let active = Job::active(&job.root)?;
+        if active.as_ref().is_some_and(|a| a.token != job.token) {
+            return Err(BAD.into());
+        }
+        for (name, entry) in &self.files {
+            let at = entry.locate(job, name)?;
+            if at.position != Position::Original
+                && (active.is_none() || decision == Some(Decision::Rollback))
+            {
+                return Err("移动现场与作业标记不一致，不能确定提交状态。".into());
+            }
+        }
+        Ok(())
+    }
+
     pub fn apply(&self, job: &Job) -> Result<()> {
+        job.begin()?;
         for (name, entry) in &self.files {
             let paths = entry.locate(job, name)?;
             if paths.position != Position::Original {
@@ -266,19 +337,8 @@ impl Moves {
     }
 
     pub fn restore(&self, job: &Job) -> Result<()> {
-        let decision = job.decision(&self.version)?;
-        if decision == Some(Decision::Commit) {
-            return Err(BAD.into());
-        }
-        // Catch conflicts before making any more changes. Inspect again at
-        // each move, including after a previous interrupted reverse pass.
-        for (name, entry) in &self.files {
-            let at = entry.locate(job, name)?;
-            if decision == Some(Decision::Rollback) && at.position != Position::Original {
-                return Err(BAD.into());
-            }
-        }
-        if decision == Some(Decision::Rollback) {
+        self.check_recovery(job)?;
+        if job.decision(&self.version)? == Some(Decision::Rollback) {
             job.finish()?;
             return Ok(());
         }
@@ -374,7 +434,9 @@ mod tests {
             let f = Fixture::new();
             let job = &f.0;
             let mut n = 0;
-            for (name, entry) in f.prepare().files {
+            let plan = f.prepare();
+            job.begin().unwrap();
+            for (name, entry) in plan.files {
                 if cut == n {
                     break;
                 }
@@ -423,6 +485,62 @@ mod tests {
     }
 
     #[test]
+    fn missing_commit_decision_is_not_proof_of_an_unpublished_profile() {
+        let f = Fixture::new();
+        let job = &f.0;
+        let plan = f.prepare();
+        plan.apply(job).unwrap();
+        job.decide(&plan.version, Decision::Commit).unwrap();
+        fs::remove_file(job.dir.join("decision.json")).unwrap();
+        assert!(plan.restore(job).is_err());
+        plan.installed(job).unwrap();
+        assert!(job.dir.join("commit-started").exists());
+        assert!(Job::active(&job.root).unwrap().is_some());
+    }
+
+    #[test]
+    fn changed_log_or_lost_job_pointer_stops_automatic_recovery_before_any_move() {
+        let f = Fixture::new();
+        let job = &f.0;
+        let plan = f.prepare();
+        plan.apply(job).unwrap();
+        let mut changed = f.load();
+        changed.files.remove("README.md");
+        fs::write(Moves::file(job), serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert!(plan.restore(job).is_err());
+        plan.installed(job).unwrap();
+        fs::write(Moves::file(job), serde_json::to_vec(&plan).unwrap()).unwrap();
+        job.finish().unwrap();
+        assert!(plan.restore(job).is_err());
+        plan.installed(job).unwrap();
+        assert!(job.decision(&plan.version).unwrap().is_none());
+    }
+
+    #[test]
+    fn incomplete_original_core_cannot_be_reported_as_runnable() {
+        let f = Fixture::new();
+        let job = &f.0;
+        let files = CORE.into_iter()
+            .filter(|name| *name != "rmt-version.json")
+            .map(|name| serde_json::json!({
+                "path":name,"owner":"host","sha256":fingerprint(&job.root,name).unwrap().unwrap()
+            }))
+            .collect::<Vec<_>>();
+        let marker = serde_json::json!({"version":"1.0.0","arch":rmt_workbench::platform::Platform::current().arch,
+            "test":super::super::dist::TEST,"distribution":{"schema":1,"shell":null,"files":files}});
+        fs::write(job.root.join("rmt-version.json"), marker.to_string()).unwrap();
+        let plan = f.prepare();
+        assert_eq!(plan.previous(job).unwrap(), "1.0.0");
+        plan.apply(job).unwrap();
+        assert_eq!(plan.previous(job).unwrap(), "1.0.0");
+        fs::remove_file(job.dir.join("backup/vcruntime140.dll")).unwrap();
+        assert!(plan.previous(job).is_err());
+        assert!(plan.restore(job).is_err());
+        assert!(job.root.join("rmt-workbench.exe").exists());
+        assert!(job.dir.join("backup/rmt-workbench.exe").exists());
+    }
+
+    #[test]
     fn missing_journal_cannot_be_reconstructed_from_status() {
         let f = Fixture::new();
         let job = &f.0;
@@ -452,7 +570,9 @@ mod tests {
         assert_eq!(Job::active(&job.root).unwrap().unwrap().token, other);
         assert_eq!(job.decision("2.0.0").unwrap(), None);
         next.finish().unwrap();
-        plan.restore(job).unwrap();
+        // Completing a competing job does not authorize a stale rollback.
+        assert!(plan.restore(job).is_err());
+        plan.installed(job).unwrap();
         assert!(Job::active(&job.root).unwrap().is_none());
     }
 

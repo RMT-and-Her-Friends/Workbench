@@ -4,11 +4,13 @@
 use super::*;
 
 const PENDING: &str = "上次插件替换未完成，请检查插件目录和备份后刷新。";
+const UNCERTAIN: &str = "无法核实上次插件替换的安装身份、资料归属或文件完整性。已保留替换记录，请备份资料，核对原安装回执和程序备份后刷新。";
 const BUSY: &str = "另一个窗口正在更新插件，请稍后重试。";
 const USER_STATE: &str = ".rmt-plugin-install";
 const HOST_STATE: &str = ".rmt-bundled-install";
 
 pub(super) struct Area {
+    home: PathBuf,
     pub dir: PathBuf,
     pub state: PathBuf,
     pub bundled: bool,
@@ -24,12 +26,27 @@ pub(in crate::plugins) struct Receipt {
     pub source: String,
     #[serde(default)]
     pub previous_source: String,
+    // Bind the pending operation to the prior receipt (including its absence).
+    // Older journals can still be checked against their source and file tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_receipt: Option<String>,
     pub name: String,
     pub folder: String,
     pub revision: String,
     pub current: String,
     pub backup: Option<String>,
     pub version: Option<String>,
+}
+
+impl Receipt {
+    // A locally edited or renamed installation retains its receipt, but
+    // the recorded publisher no longer attests to the tree being replaced.
+    pub(super) fn source_for(previous: Option<&Self>, root: &Path, tree: Option<&str>) -> String {
+        previous
+            .filter(|r| tree.is_some_and(|hash| r.matches_tree(root, hash)))
+            .map(|r| r.source.clone())
+            .unwrap_or_default()
+    }
 }
 
 fn state_dir(base: &Path, bundled: bool) -> PathBuf {
@@ -56,6 +73,15 @@ pub(in crate::plugins) fn revision(
     {
         return Err(PENDING.into());
     }
+    installed_revision(&state, name, bundled, stamp)
+}
+
+fn installed_revision(
+    state: &Path,
+    name: &str,
+    bundled: bool,
+    stamp: &mut Sha256,
+) -> Result<Option<Receipt>, String> {
     let receipt = state.join(format!("{name}.json"));
     if !exists(&receipt)? {
         let removal = state.join(format!("{name}.removed"));
@@ -90,6 +116,7 @@ impl Area {
         let dir = if official { bundled.to_owned() } else { user };
         let state = state_dir(dir.parent().ok_or(UNSAFE)?, official);
         Ok(Self {
+            home: home.to_owned(),
             dir,
             state,
             bundled: official,
@@ -151,6 +178,12 @@ impl Area {
         Ok(Some(receipt))
     }
 
+    pub(super) fn receipt_digest(&self, name: &str) -> Result<String, String> {
+        let mut stamp = Sha256::new();
+        installed_revision(&self.state, name, self.bundled, &mut stamp)?;
+        Ok(hex(&stamp.finalize()))
+    }
+
     // A manual restore can make the active tree identical to an existing
     // backup. Allocate per transaction, use the tree hash only for validation.
     pub(super) fn slot(&self, r: &Receipt) -> PathBuf {
@@ -184,32 +217,159 @@ impl Area {
             return Ok(());
         }
         check_path(&self.dir)?;
-        let r = self.parse(&pending)?;
-        let target = self.dir.join(&r.folder);
-        if exists(&target)? {
-            let current = tree(&target)?;
-            if current == r.current {
-                // The new directory is already in place. Finish the receipt.
-                if let Ok(Some(previous)) = self.receipt(&r.name) {
-                    self.retire(&previous);
-                }
-                return fs::rename(&pending, self.state.join(format!("{}.json", r.name)))
-                    .map_err(|_| PENDING.into());
+        let result = self.parse(&pending).and_then(|r| {
+            let version = self.settle(&pending, &r)?;
+            Ok(json!({"plugin":r.name, "version":version, "operation":r.revision}))
+        });
+        match result {
+            Ok(detail) => {
+                crate::journal::record(
+                    "plugin",
+                    "info",
+                    &crate::trace::current(),
+                    "已核对中断的插件替换，保留现有资料",
+                    detail,
+                );
+                Ok(())
             }
-            if r.backup.as_ref() != Some(&current) {
-                return Err(PENDING.into());
+            Err(reason) => {
+                crate::journal::record(
+                    "plugin",
+                    "error",
+                    &crate::trace::current(),
+                    UNCERTAIN,
+                    json!({"reason":reason,"bundled":self.bundled}),
+                );
+                Err(format!("{UNCERTAIN} {reason}"))
             }
-        } else if let Some(hash) = &r.backup {
-            let old = self.backup(&r)?.ok_or(PENDING)?;
-            if tree(&old)? != *hash
-                || manifest(&read(&old.join("plugin.json"))?, &mut vec![])?["name"] != r.name
-            {
-                return Err(PENDING.into());
-            }
-            fs::rename(&old, &target).map_err(|_| PENDING)?;
-            let _ = fs::remove_dir(self.slot(&r));
         }
-        fs::remove_file(pending).map_err(|_| PENDING.into())
+    }
+
+    // A pending switch has not allowed the candidate to run. Reconstruct the
+    // old owner's identity at the original path, never at the backup path.
+    fn verify_original(
+        &self,
+        r: &Receipt,
+        target: &Path,
+        original: &Path,
+        hash: &str,
+    ) -> Result<(), String> {
+        let raw = read(&original.join("plugin.json"))?;
+        let doc = manifest(&raw, &mut vec![])?;
+        if doc["name"] != r.name
+            || doc
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                != r.version.as_deref().unwrap_or_default()
+        {
+            return Err(CORRUPT.into());
+        }
+        let mut stamp = Sha256::new();
+        stamp.update(target.to_str().ok_or(UNSAFE)?.as_bytes());
+        stamp.update(Sha256::digest(&raw));
+        let previous = installed_revision(&self.state, &r.name, self.bundled, &mut stamp)?;
+        stamp.update(hash.as_bytes());
+        let owner = data::Owner::resolve(
+            &r.name,
+            target,
+            previous.as_ref(),
+            hash,
+            &hex(&stamp.finalize()),
+            &self.home,
+        );
+        if r.previous_data
+            .as_ref()
+            .is_some_and(|lineage| lineage != &owner.lineage)
+        {
+            return Err(CORRUPT.into());
+        }
+        erasure::last_clear(owner.location())?;
+        Ok(())
+    }
+
+    fn settle(&self, pending: &Path, r: &Receipt) -> Result<Option<String>, String> {
+        let target = self.dir.join(&r.folder);
+        let previous = self.receipt(&r.name)?;
+        let known = |source: &str| {
+            matches!(
+                source,
+                "" | "local" | "community" | "optional" | "default" | "rollback"
+            )
+        };
+        if !known(&r.source) || !known(&r.previous_source) {
+            return Err(CORRUPT.into());
+        }
+        if previous
+            .as_ref()
+            .is_some_and(|prior| prior.revision == r.revision)
+        {
+            return Err(STALE.into());
+        }
+        if let Some(expected) = &r.previous_receipt {
+            if self.receipt_digest(&r.name)? != *expected
+                || Receipt::source_for(previous.as_ref(), &target, r.backup.as_deref())
+                    != r.previous_source
+                || r.backup.is_some() != r.previous_data.is_some()
+                || (r.source != "default"
+                    && prefs(&self.home)?.get(&r.name).map(String::as_str) != Some("off"))
+            {
+                return Err(STALE.into());
+            }
+        } else if let Some(prior) = &previous {
+            // A legacy journal cannot prove which stale receipt was present.
+            if r.backup.as_ref() != Some(&prior.current)
+                || prior.folder != r.folder
+                || (!r.previous_source.is_empty() && prior.source != r.previous_source)
+            {
+                return Err(STALE.into());
+            }
+        } else if !r.previous_source.is_empty() {
+            return Err(STALE.into());
+        }
+        let present = exists(&target)?;
+        let current = present.then(|| tree(&target)).transpose()?;
+        let switched = current.as_ref() == Some(&r.current);
+        if present && !switched && current != r.backup {
+            return Err(CORRUPT.into());
+        }
+        if let Some(hash) = &r.backup {
+            let backup = self.backup(r)?;
+            let original = if present && !switched {
+                if backup.is_some() {
+                    return Err(CORRUPT.into());
+                }
+                &target
+            } else {
+                let old = backup.as_ref().ok_or(CORRUPT)?;
+                if tree(old)? != *hash {
+                    return Err(CORRUPT.into());
+                }
+                old
+            };
+            self.verify_original(r, &target, original, hash)?;
+            if !present {
+                fs::rename(original, &target).map_err(|_| PENDING)?;
+                let _ = fs::remove_dir(self.slot(r));
+            }
+        }
+        if switched {
+            let doc = manifest(&read(&target.join("plugin.json"))?, &mut vec![])?;
+            if doc["name"] != r.name {
+                return Err(CORRUPT.into());
+            }
+            if let Some(previous) = previous {
+                self.retire(&previous);
+            }
+            fs::rename(pending, self.state.join(format!("{}.json", r.name)))
+                .map_err(|_| PENDING)?;
+            return Ok(doc
+                .get("version")
+                .and_then(Value::as_str)
+                .map(str::to_owned));
+        }
+        fs::remove_file(pending).map_err(|_| PENDING)?;
+        Ok(r.version.clone())
     }
 
     pub fn publish(&self, home: &Path, incoming: &Path, r: &Receipt) -> Result<(), String> {

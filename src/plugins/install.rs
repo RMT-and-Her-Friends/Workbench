@@ -151,17 +151,15 @@ impl Target {
             .ok_or(UNSAFE)?;
         let old = self.area.receipt(name)?;
         let receipt = Receipt {
+            previous_receipt: Some(self.area.receipt_digest(name)?),
             data: publication.data.cloned(),
             previous_data: self.plugin.as_ref().map(|p| p.owner.lineage.clone()),
             source: publication.source.to_owned(),
-            previous_source: old
-                .filter(|r| {
-                    self.fingerprint
-                        .as_ref()
-                        .is_some_and(|t| r.matches_tree(&self.root, t))
-                })
-                .map(|r| r.source)
-                .unwrap_or_default(),
+            previous_source: Receipt::source_for(
+                old.as_ref(),
+                &self.root,
+                self.fingerprint.as_deref(),
+            ),
             name: name.to_owned(),
             folder: folder.into(),
             revision: publication
