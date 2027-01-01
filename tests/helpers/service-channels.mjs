@@ -237,6 +237,10 @@ export async function checkChannels({home,app,ui,rpc,toggle,role,el,click,wait,i
     tasks.set(id,await command(id,'start',v=>v.length>=24))
   }
   assert.equal(new Set(tasks.values()).size,2)
+  const refusal=await ui("import('./protocol.js').then(m=>m.request('updates.uninstall',"+
+    JSON.stringify({name:'meter-pair',stamp})+").then(()=>'',e=>e.detail||e.message))")
+  assert.match(refusal,/请先停用/)
+  assert.deepEqual(await live(),connections,'拒绝卸载时保留共享服务实例')
   const running=(await rpc('tasks.snapshot')).active
   for(const [id,taskId] of tasks){
     assert.ok(running.some(row=>row.id===taskId&&row.source==='service:meter-pair:'+id))

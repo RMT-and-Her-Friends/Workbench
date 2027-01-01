@@ -13,6 +13,16 @@ pub(in crate::plugins) enum Lineage {
     Copy(String),
 }
 
+impl Lineage {
+    fn key(&self, name: &str, tree: &str) -> String {
+        let (binding, content) = match self {
+            Self::Distribution => (("release", ""), ""),
+            Self::Copy(seed) => (("copy", seed.as_str()), tree),
+        };
+        package_digest(&serde_json::to_vec(&("plugin-data/v1", name, binding, content)).unwrap())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::plugins) struct Owner {
     pub(in crate::plugins) lineage: Lineage,
@@ -57,23 +67,17 @@ impl Owner {
                 .and_then(|r| r.data.clone())
                 .unwrap_or_else(|| Lineage::Copy(stamp.to_owned()))
         };
-        let binding = match &lineage {
-            Lineage::Distribution => ("release", ""),
-            Lineage::Copy(seed) => ("copy", seed.as_str()),
-        };
-        let content = if matches!(lineage, Lineage::Copy(_)) {
-            tree
-        } else {
-            ""
-        };
-        let key = package_digest(
-            &serde_json::to_vec(&("plugin-data/v1", name, binding, content)).unwrap(),
-        );
+        let key = lineage.key(name, tree);
         let location = home
             .join("plugin-data")
             .join(format!("v1-{name}"))
             .join(key);
         Self { lineage, location }
+    }
+
+    // 卸载后只核对发行资料的固定归属键，不推测其他副本的原始来源。
+    pub(in crate::plugins) fn is_distribution(name: &str, key: &str) -> bool {
+        Lineage::Distribution.key(name, "") == key
     }
 
     pub(in crate::plugins) fn tools(&self) -> PathBuf {

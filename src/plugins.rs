@@ -229,6 +229,8 @@ pub struct Plugin {
     pub stamp: String,
     pub(crate) frontend: Option<Value>,
     pub(crate) runtime: Option<Value>,
+    // Management metadata only. Never use these unprojected declarations for routing.
+    installed_scope: Value,
     selections: service::selection::Bindings,
     warnings: Vec<String>,
 }
@@ -666,6 +668,13 @@ impl Plugin {
             disclosure::label(doc.get("version").unwrap_or(&Value::Null))
         )];
         context.extend(disclosure::execution(settings, config.exists()));
+        let ui = &settings["frontend"];
+        let mut installed_scope = service::selection::install_scope(
+            ui,
+            &settings["runtimeService"],
+            !launches.is_empty(),
+        );
+        installed_scope["uiProvides"] = ui["provides"].clone();
         Ok(Self {
             execution_context: context.join("\n"),
             name,
@@ -683,6 +692,7 @@ impl Plugin {
             stamp: hex(&stamp.finalize()),
             frontend,
             runtime,
+            installed_scope,
             selections: Default::default(),
             error_hints: Arc::new(error_hints(settings, &mut warnings)),
             warnings,
@@ -768,6 +778,7 @@ impl Plugin {
     pub(crate) fn package_view(&self) -> Value {
         json!({"name":self.name,"displayName":self.display_name,"version":self.version,"frontend":self.frontend.is_some(),"runtimeService":self.runtime,
             "installScope":service::selection::install_scope(self.frontend.as_ref().map_or(&Value::Null,|m|&m["manifest"]),self.runtime.as_ref().unwrap_or(&Value::Null),!self.launches.is_empty()),
+            "installedScope":self.installed_scope,
             "uiUses":self.frontend.as_ref().map(|m|frontend::ui_uses(&m["manifest"])),
             "uiProvides":self.frontend.as_ref().map(|m|&m["manifest"]["provides"]),
             "workspaceStorage":self.workspace_storage(),

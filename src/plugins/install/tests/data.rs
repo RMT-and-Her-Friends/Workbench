@@ -87,6 +87,52 @@ fn verified_updates_keep_data_but_neither_local_updates_nor_file_edits_can_borro
 }
 
 #[test]
+fn reinstalling_the_same_verified_package_keeps_data_but_requires_new_execution_approval() {
+    use crate::plugins::erasure::Erasure;
+
+    let f = Fixture::new();
+    let bytes = package("1.0.0", "release");
+    f.install(&bytes, true).unwrap();
+    f.toggle(true);
+    let first = f.plugin();
+    let grant = prefs(&f.home).unwrap()[&first.name].clone();
+    assert!(first.enabled && first.trusted(Some(&grant)));
+    first.owner.prepare_tools().unwrap();
+    fs::write(first.owner.tools().join("notes"), b"private").unwrap();
+    f.toggle(false);
+    uninstall(&f.home, &f.bundled, &first.name, &first.stamp).unwrap();
+
+    let catalog = Directory::open(&f.home).0.snapshot();
+    let list = catalog
+        .storage_request("plugins.storage.retained", &json!({}))
+        .unwrap();
+    let item = &list["items"][0];
+    assert_eq!(item["owner"], first.owner.key());
+    assert_eq!(item["sourceKind"], "distribution");
+    assert_eq!(item["installed"], false);
+    let target = json!({"name":first.name,"owner":first.owner.key()});
+    let offer = catalog
+        .storage_request("plugins.storage.erasePreview", &target)
+        .unwrap();
+    let approval = Erasure::review(&catalog, &offer).unwrap();
+    assert!(approval.text().contains("资料来源　已卸载 · 发行资料"));
+
+    f.install(&bytes, true).unwrap();
+    let reinstalled = f.plugin();
+    assert_eq!(reinstalled.owner, first.owner);
+    assert_eq!(
+        fs::read(reinstalled.owner.tools().join("notes")).unwrap(),
+        b"private"
+    );
+    assert_ne!(reinstalled.stamp, first.stamp);
+    assert!(!reinstalled.enabled);
+    assert!(!reinstalled.trusted(Some(&grant)));
+    f.toggle(true);
+    assert!(f.plugin().enabled);
+    assert_ne!(prefs(&f.home).unwrap()[&first.name], grant);
+}
+
+#[test]
 fn copying_a_manual_tree_does_not_restore_data_after_explicit_removal() {
     let f = Fixture::new();
     let root = f.home.join("plugins/other-folder");

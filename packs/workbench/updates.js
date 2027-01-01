@@ -4,6 +4,7 @@ import {h} from '../../sdk/platform/dom.js'
 import {request} from '../../sdk/platform/protocol.js'
 import {describe,recoveryPlan,processImpact} from './views/service-health.js'
 import {pendingUpdates,updateDiff,verifyUpdate,stopTask} from './views/plugin-update.js'
+import {offersService,removalPlan,idleAfter,readyToRemove} from './views/plugin-removal.js'
 import {drainPlan,waitPanel} from './views/service-drain.js'
 import {find,role,detail} from './ui-controls.js'
 
@@ -263,15 +264,13 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
     const needs=p.installScope?.needs??Object.entries(p.uiUses||{}).map(([service,version])=>({service,version}))
     for(const need of needs){
       const {service:id,version,channel,publisher,contractId,required}=need
-      const matches=entry=>entry.service===id&&entry.version===version&&
-        entry.publisher===publisher&&entry.contractId===contractId
       const binding=p.serviceRequirements?.find(n=>n.service===id&&(n.channel??null)===channel)
       const scope=channel?'服务 '+channel:'界面'
       const line=h('small','',scope+' · '+(required?'必需':'可选')+' · '+id+' v'+version+
         (publisher?' · '+publisher+' / '+contractId:''))
       let found=false
       for(const other of p.stamp?catalog.plugins:[p,...catalog.plugins.filter(x=>x.name!==p.name)]){
-        const native=other.installScope?.offers.some(matches)
+        const native=offersService(other.installScope,need)
         if(!native&&(need.native||other.name===p.name||other.uiProvides?.[id]!==version))continue
         found=true
         const own=other.name===p.name
@@ -458,14 +457,79 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
         pending.length?'已安装 '+pending.join('、')+'，请逐项选择要启用的服务能力。':'',...failed].filter(Boolean).join('\n'),!!failed.length)
     })
   }
-  function removePlugin(p){
-    confirm('确认卸载',[paragraph(p.displayName+' · '+p.version),paragraph('移出插件目录，保留插件数据和文件副本。')],async()=>{
+  function dependencySummary(plan){
+    const view=h('section','update-impact',h('strong','','依赖与引用'))
+    view.dataset.role='updates-dependency-summary'
+    if(plan.unknown){
+      view.append(paragraph('无法完整核对安装声明或服务绑定。请先检查插件目录和绑定记录。',true))
+      return view
+    }
+    const names=items=>items.map(p=>p.name+(p.enabled?'':'（已停用）')).join('、')
+    if(plan.consumers.length)
+      view.append(paragraph(names(plan.consumers)+' 仍引用此插件，卸载后相关功能可能不可用。',true))
+    for(const d of plan.dependencies){
+      const note=d.users.length?'仍被 '+names(d.users)+' 引用':
+        d.bundled?'预装插件，保留原安装':'卸载后将闲置，可另行管理'
+      view.append(h('div','update-owner',h('bdi','',d.name+' '+d.version),' · '+note))
+    }
+    if(!plan.consumers.length&&!plan.dependencies.length)view.append(paragraph('未发现其他插件的服务引用。'))
+    return view
+  }
+  function offerCleanup(plan){
+    const idle=idleAfter(catalog.plugins,plan)
+    if(!idle.length)return
+    const view=h('section','update-impact',h('strong','','闲置依赖'),
+      paragraph('下列插件已没有其他插件引用，仍可单独使用。保留会维持当前启停状态。'))
+    view.dataset.role='updates-dependency-summary'
+    for(const p of idle){
+      const manage=action('manage-dependency',p.enabled?'查看并管理':'核对卸载',()=>run(async()=>{
+        await load()
+        const current=idleAfter(catalog.plugins,plan).find(d=>d.name===p.name)
+        if(!current)return message('依赖或安装状态已变化，已保留该插件。',true)
+        if(!current.enabled)return removePlugin(current)
+        locate(current.name)
+        message(current.name+' 仍已启用。如需卸载，请先结束任务并停用插件。')
+      }))
+      view.append(h('div','update-row',h('div','',h('bdi','',p.name+' '+p.version),
+        h('small','',p.enabled?'已启用':'已停用')),manage))
+    }
+    view.append(buttons(action('keep-dependencies','全部保留',()=>{
+      render()
+      message('已保留依赖，启停状态不变。')
+    },true)))
+    body.prepend(view)
+  }
+  async function removePlugin(p){
+    const inspect=async()=>{
+      const {plugins}=await request('updates.status')
+      return {plan:removalPlan(plugins,p),impact:await review(p.name)}
+    }
+    const before=await inspect()
+    const {plan,impact}=before
+    const proceed=async()=>{
+      const latest=await inspect()
+      if(!readyToRemove(latest.impact)||JSON.stringify(before)!==JSON.stringify(latest)){
+        await removePlugin(p)
+        return message('任务或引用已变化，请重新核对。',true)
+      }
       const data=await request('updates.uninstall',{name:p.name,stamp:p.stamp})
       if(data.catalog)publishCatalog(data.catalog)
       delete feed.plugins
+      section='installed'
+      query=''
       await load()
-      message(data.warning||'已卸载，文件移至 '+data.result.backup,!!data.warning)
-    },p.name)
+      if(!data.warning&&!catalog.plugins.some(item=>item.name===p.name))offerCleanup(plan)
+      dialog.scrollTop=0
+      message(data.warning||'已卸载 '+p.name+'，私有资料已保留。文件副本位于 '+data.result.backup,!!data.warning)
+    }
+    const ready=readyToRemove(impact)
+    body.replaceChildren(h('strong','',p.displayName+' · '+p.name+' '+p.version),
+      paragraph('只移出此插件，保留文件副本、私有资料和所有依赖。永久清除需在「管理私有资料」中单独确认。'),
+      dependencySummary(plan),impactView(impact),
+      buttons(action('back','取消',back),ready?action('confirm','确认卸载',()=>run(proceed),true):
+        action('retry','重新核对',()=>run(()=>removePlugin(p)))))
+    if(!ready)message('尚未确认任务和服务已结束，请先核对运行状态。',true)
+    dialog.scrollTop=0
   }
 
   const message=(text,error=false)=>{
@@ -534,7 +598,8 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       const pending=item.last&&item.last.state!=='complete'
       const source=!item.installed?'已卸载':item.current?'当前安装':'其他安装'
       const status=pending?'待继续清理':item.exists?'留存中':'已清除'
-      const target=source+' · '+status+' · 资料归属 '+item.owner
+      const kind=item.sourceKind==='distribution'?'发行资料':item.sourceKind==='copy'?'独立副本':''
+      const target=[source,kind,status,'资料归属 '+item.owner].filter(Boolean).join(' · ')
       const row=h('div','update-row',h('div','',h('bdi','',item.name),h('small','',target),
         item.last?h('small','', (pending?'已提交':'上次已清除')+' · '+item.last.files+' 个文件 · '+item.last.bytes+' 字节 · 回执 '+item.last.operation):null,
         item.enabled&&item.exists?h('small','','请先停用插件。'):null))
@@ -825,7 +890,7 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       row.append(action('details','详情',()=>details(p,item)))
       if(!waiting&&available(item))row.append(installButton(item,p))
       else if(item?.available&&item.problem)row.firstChild.append(h('small','update-warning',item.problem))
-      if(!p.bundled&&!p.enabled)row.append(action('remove','卸载',()=>removePlugin(p)))
+      if(!p.bundled&&!p.enabled)row.append(action('remove','卸载',()=>run(()=>removePlugin(p))))
       if(!waiting&&(p.platform?.missingOptional?.length||p.runtime||p.enabled&&(p.services?.length||p.warnings?.length))){
         const retry=action('recheck','重新检测',()=>run(async()=>{
           message('正在重新检测运行环境并刷新已启用的服务…')

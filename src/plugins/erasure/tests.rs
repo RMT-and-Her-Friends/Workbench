@@ -84,6 +84,14 @@ impl Drop for F {
 }
 
 #[test]
+fn an_unknown_retained_owner_is_shown_as_an_independent_copy() {
+    let f = F::new();
+    let list = list(&f.catalog).unwrap();
+    assert_eq!(list["items"][0]["sourceKind"], "copy");
+    assert!(f.plan().text().contains("资料来源　已卸载 · 独立副本"));
+}
+
+#[test]
 fn restarting_at_every_boundary_only_continues_the_confirmed_retirement() {
     for point in [
         Checkpoint::Committed,

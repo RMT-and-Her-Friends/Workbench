@@ -1211,6 +1211,7 @@ fn retirement_timeout_preserves_preferences_and_package_until_exit() {
     for result in [
         registry.reload(Some(enable)),
         install(),
+        registry.uninstall("probe", stamp),
         registry.change_package("probe", stamp, None),
     ] {
         assert!(result.unwrap_err().contains("退出超时"));

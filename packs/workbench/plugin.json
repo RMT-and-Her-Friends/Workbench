@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "rmt-workbench-ui",
-  "version": "1.16.0",
+  "version": "1.17.0",
   "displayName": "默认工作台",
   "extensions": {
     "local.rmt.workbench": {
@@ -32,6 +32,7 @@
           "views/service-health.js",
           "views/service-drain.js",
           "views/plugin-update.js",
+          "views/plugin-removal.js",
           "ui-sidebars.js",
           "views/view-actions.js",
           "views/widgets.js",
