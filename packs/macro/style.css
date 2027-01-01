@@ -738,6 +738,13 @@ button[data-role$=replace-toggle][aria-expanded=true] {background:#8bdbbf16;colo
 .mr-proposal header button:first-child {color:var(--soft);padding:0}
 .mr-proposal header strong {margin-right:auto}
 .mr-proposal .mr-before {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mr-proposal.rejected {border-style:dashed}
+.mr-proposal.rejected header strong {color:var(--muted);text-decoration:line-through}
+.mr-comparison summary {color:var(--accent);cursor:pointer;padding-top:4px}
+.mr-comparison b {display:block;margin:10px 0 4px}
+.mr-comparison ol {padding-left:24px;margin:0;user-select:text}
+.mr-comparison li {padding:5px 0;border-top:1px solid var(--line)}
+.mr-comparison code,.mr-comparison code.mr-before {display:block;white-space:pre-wrap;overflow-wrap:anywhere;margin-top:3px;font-size:12px}
 @media(max-width:740px),(max-height:480px) {
   .mr-reviewing .mr-layout {display:flex;flex-direction:column-reverse;gap:8px}
   .mr-reviewing :is(.mr-list,.mr-review) {max-height:34vh}

@@ -27,7 +27,7 @@ function duration(ms){
   return [Math.floor(secs/60),secs%60].map(n=>String(n).padStart(2,'0')).join(':')
 }
 
-export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
+export function recordMacro({name,steps,uuid,windows,stopPicker,insert,reviewTarget}){
   const dialog=h('dialog'),heading=h('h2','','录制宏')
   dialog.id='macro-record'
   heading.id='mr-heading'
@@ -72,6 +72,7 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
   }
   function close(){
     if(closeSession!==close)return
+    document.removeEventListener('keydown',escape)
     closeSession=null
     guardExit=null
     confirmation?.close()
@@ -89,6 +90,16 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
   closeSession=close
   guardExit=guard
   dialog.onclose=close
+  // An embedded page can receive a non-cancelable native close on Escape.
+  // Stop capture or ask about the draft before the dialog loses its state.
+  function escape(event){
+    if(event.key!=='Escape'||event.isComposing||event.defaultPrevented||!dialog.open||confirmation?.open)return
+    // Replacing capture controls with the preview can leave focus on body.
+    if(!dialog.contains(event.target)&&event.target!==document.body)return
+    event.preventDefault()
+    if(!event.repeat)requestClose()
+  }
+  document.addEventListener('keydown',escape)
   dialog.oncancel=event=>{event.preventDefault();requestClose()}
 
   const target=field('window','录制范围')
@@ -214,7 +225,32 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
   }
   function reviewDraft(draft){
     hasDraft=draft.events.length>0
-    disposeReview=preview({body,footer,discard,draft,uuid,steps,
+    const target=reviewTarget?.()
+    function current(){
+      if(!target||target.current())return true
+      const message=h('span','','目标宏或工具目录已变化，请重新核对。')
+      const recheck=button('record-recheck','重新核对',async()=>{
+        recheck.disabled=true
+        message.textContent='正在核对目标宏和工具目录…'
+        try{
+          await target.refresh()
+          if(!reviewTarget().current())throw Error('请先停止运行并返回原宏，再重新核对。')
+        }catch(error){
+          message.textContent=error.detail||error.message
+          recheck.disabled=false
+          return
+        }
+        if(!dialog.open||!recheck.isConnected)return
+        const info=body.querySelector('.mr-draft-info')
+        disposeReview()
+        warning.textContent=''
+        reviewDraft(draft)
+        if(info)body.prepend(info)
+      })
+      warning.replaceChildren(message,recheck)
+      return false
+    }
+    disposeReview=preview({body,footer,discard,draft,uuid,steps:target?.steps??steps,current,
       insert:(nodes,original)=>{close();insert(nodes,original)}})
     heading.textContent='录制预览'
     dialog.classList.add('mr-preview')
@@ -245,7 +281,7 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
       save.disabled=true
       hint.textContent='内存副本已过期，仍可整理和插入当前预览。'
     },60000)
-    body.prepend(h('div','mr-line',save,hint))
+    body.prepend(h('div','mr-line mr-draft-info',save,hint))
   }
   async function browse(){
     heading.textContent='本机录制草稿'
@@ -261,7 +297,7 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
         stored=true
         for(const event of result.draft.events)event.selected=false
         reviewDraft(result.draft)
-        body.prepend(h('p','mr-note','已取回本机草稿，请逐条核对后勾选。插入后仍保留原件。'))
+        body.prepend(h('p','mr-note mr-draft-info','已取回本机草稿，请逐条核对后勾选。插入后仍保留原件。'))
       }catch(error){
         warning.textContent=detail(error)+' 操作未确认，请刷新列表核对。'
       }finally{body.inert=footer.inert=false}
@@ -371,6 +407,7 @@ export function recordMacro({name,steps,uuid,windows,stopPicker,insert}){
         if(state.error)warning.textContent=state.error
         if(state.done){
           stopCapture=null
+          hasDraft=true
           dismiss.title=dismiss.ariaLabel='关闭'
           return retrieve()
         }
@@ -420,16 +457,16 @@ function describeVariant({source,step}){
   return [a.mode==='background'&&'后台',key,button,wheel,position,ms&&ms+' ms',windowLabel(a.window_id?.$window)||(source==='screen'?'屏幕坐标':'当前前台')].filter(Boolean).join(' · ')
 }
 
-export function preview({body,footer,discard,draft,uuid,steps=[],names=recordingNames(steps),insert}){
+export function preview({body,footer,discard,draft,uuid,steps=[],names=recordingNames(steps),insert,current=()=>true}){
   const tools=recordingTools()
   const playback=field('playback','回放方式')
   playback.add(new Option('原始方式','original'))
   playback.add(new Option('后台回放','background'))
   const warning=h('p','mr-note')
   let closeTimeline
-  const timeline=button('record-timeline','时间轴',()=>review.commit((nodes,original)=>{
+  const timeline=button('record-timeline','时间轴',()=>review.commit((nodes,original,valid)=>{
     closeTimeline=openTimeline({steps:nodes,name:'录制预览',recording:true,branches,stepTitle,
-      apply:next=>insert(next,original)})
+      apply:next=>valid()&&insert(next,original)})
   }),'clock')
   const wait=tools.find(s=>s.plugin==='rmt-basic'&&s.rawName==='wait')
   const timing=field('timing','动作间隔'),fixed=field('fixed','固定间隔（毫秒）','number')
@@ -453,7 +490,7 @@ export function preview({body,footer,discard,draft,uuid,steps=[],names=recording
     const action=h('div','mr-action')
     const background=variants.map(v=>backgroundVariant(v,tools))
     const interval=h('small','mr-gap')
-    const entry={check,choice,gapMs,gapsWithoutGestureMs,variants,frame,interval}
+    const entry={check,choice,event,gapMs,gapsWithoutGestureMs,variants,frame,interval}
     entry.refresh=()=>{
       const back=playback.value==='background'
       const active=back?background:variants
@@ -505,7 +542,7 @@ export function preview({body,footer,discard,draft,uuid,steps=[],names=recording
   }
   const hint=h('small')
   footer.replaceChildren(hint,discard,timeline,submit)
-  const review=organizer({list,rows,tools,names,steps,uuid,submit,timeline,hint,insert,describeVariant})
+  const review=organizer({list,rows,tools,names,steps,uuid,submit,timeline,hint,insert,describeVariant,current})
   playback.oninput=playback.onchange=()=>{
     rows.forEach(entry=>entry.refresh())
     update()

@@ -1609,7 +1609,12 @@ export function initMacros(config){
     const item=active
     if(item?.kind!=='macro'||running()||!await persist())return
     if(isClosing()||active!==item||running()||find('dialog[open]'))return
-    recordMacro({name:item.name,steps:item.steps,uuid,stopPicker:pickers.stopPicker,
+    recordMacro({name:item.name,uuid,stopPicker:pickers.stopPicker,
+      reviewTarget(){
+        const version=state.version,toolsVersion=catalogVersion,steps=item.steps
+        return {steps,refresh:()=>catalog(true),current:()=>parent(item.id)===item&&active===item&&steps===item.steps&&
+          version===state.version&&toolsVersion===catalogVersion&&catalogReady&&!running(item)&&!isClosing()&&!linkedSave}
+      },
       windows:()=>loadOptions({key:'windows',label:'选择窗口'}),
       insert(nodes,original){
         if(original){

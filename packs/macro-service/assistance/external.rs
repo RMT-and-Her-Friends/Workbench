@@ -204,13 +204,58 @@ pub(super) fn suggest(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn consumers_pin_their_own_target_and_expose_only_the_projection() {
-        let mut peer:Reference=serde_json::from_value(json!({"service":"macroAssistant","version":1,
+    fn fixture() -> (Reference, Offer) {
+        let peer=serde_json::from_value(json!({"service":"macroAssistant","version":1,
             "plugin":"independent","stamp":"release-one","activation":"active","instance":"running","operations":["advisors","suggest"]})).unwrap();
-        let mut offer:Offer=serde_json::from_value(json!({"id":"reused","title":"Team","primary":true,
+        let offer=serde_json::from_value(json!({"id":"reused","title":"Team","primary":true,
             "destination":{"provider":"reader","connection":"team","recipient":"first","revision":"v1",
             "base":"https://example.invalid/v1","model":"text","images":false}})).unwrap();
+        (peer, offer)
+    }
+
+    #[test]
+    fn recording_review_checks_the_recipient_and_counts_only_selected_details_and_frames() {
+        let (peer, mut offer) = fixture();
+        let choice = |o: &Offer| Choice::new(Purpose::Organize, &peer, o.clone()).unwrap();
+        let plain = choice(&offer);
+        let mut ctx = json!({"events":[
+            {"index":2,"action":"focus_window","source":"window","window":"W1","gapMs":0},
+            {"index":4,"action":"set_control_value","source":"text","window":"W1","gapMs":2000}],
+            "candidates":[{"id":"wait-4-4","kind":"wait","title":"等待控件出现","start":4,"end":4}]});
+        let minimal = Review::new(Purpose::Organize, ctx.clone(), vec![]).unwrap();
+        let summary = plain.summary(&minimal).unwrap().join("\n");
+        assert!(summary.contains("0 条控件信息、0 条详情"));
+        assert!(summary.contains("截图　0 张"));
+        assert_eq!(
+            payload("reused", "first-call", &minimal),
+            json!({"purpose":"organize","operationId":"first-call","offer":"reused","context":ctx,"images":[]})
+        );
+
+        ctx["events"][0]["detail"] = json!(r#"{"window":"private-window"}"#);
+        ctx["events"][1]["detail"] = json!(r#"{"value":"private-input"}"#);
+        ctx["events"][1]["control"] = json!(r#"{"name":"private-control"}"#);
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let frames = vec![json!({"index":4,"image":png})];
+        let review = Review::new(Purpose::Organize, ctx.clone(), frames).unwrap();
+        assert!(plain.summary(&review).is_err());
+        offer.destination.images = true;
+        let selected = choice(&offer);
+        let summary = selected.summary(&review).unwrap().join("\n");
+        assert!(summary.contains("接收方　first"));
+        assert!(summary.contains("地址　https://example.invalid/v1"));
+        assert!(summary.contains("2 个事件、1 个候选，含 2 条窗口信息、1 条控件信息、2 条详情"));
+        assert!(summary.contains("截图　1 张"));
+        assert!(!summary.contains("private-") && !summary.contains("base64"));
+        let sent = payload("reused", "second-call", &review);
+        assert_eq!(sent["context"], ctx);
+        assert_eq!(sent["images"][0]["index"], 4);
+        offer.destination.recipient = "second".into();
+        assert_ne!(selected.id, choice(&offer).id);
+    }
+
+    #[test]
+    fn consumers_pin_their_own_target_and_expose_only_the_projection() {
+        let (mut peer, mut offer) = fixture();
         let first = Choice::new(Purpose::Repair, &peer, offer.clone()).unwrap();
         let selection =
             |p: &Reference, o: &Offer| Choice::new(Purpose::Repair, p, o.clone()).unwrap().id;
