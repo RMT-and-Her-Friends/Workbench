@@ -24,9 +24,30 @@ export interface Workbench {
     workspace?: {title:string, order?:number, theme?:string, setup?:string}
   }
   runtimeService?: {api:1, provides:Services, script?:string, executable?:string, contract?:object}
-  contributes?: {tools: {name:string, title?:string, description?:string, inputSchema:{type:'object', [key:string]:unknown}}[]}
+  contributes?: {tools: {
+    name:string, title?:string, description?:string
+    inputSchema:{type:'object', [key:string]:unknown}
+    annotations?:{readOnlyHint?:boolean, destructiveHint?:boolean, openWorldHint?:boolean}
+  }[]}
+  views?: Record<string,{target:string, title:string, blocks:object[]}>
   toolMetadata?: {'local.rmt.actions.v1'?:Record<string,{macro:boolean, category?:string}>}
 }
+// Node tool entry points receive this context, not a frontend context.
+export interface ToolContext {
+  readonly id: string
+  readonly signal: AbortSignal
+  onDispose(cleanup:()=>void|Promise<void>): void
+  tools: {
+    register<Args extends object>(id:string, handler:(args:Args, request:{signal:AbortSignal})=>
+      ToolResult|Promise<ToolResult>): void
+  }
+}
+export type ToolResult = string | {
+  content: {type:string, [key:string]:unknown}[]
+  isError?: boolean
+  structuredContent?: Record<string,unknown>
+}
+
 export interface Context {
   id: string
   readonly signal: AbortSignal

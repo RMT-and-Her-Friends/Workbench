@@ -1,0 +1,36 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "offline-lines",
+  "displayName": "离线去重",
+  "version": "1.0.0",
+  "description": "在本机逐行去重，按首次出现顺序保留文本。",
+  "extensions": {
+    "local.rmt.workbench": {
+      "requires": {
+        "runtime": {"node": ">=22"},
+        "capabilities": ["ui.pages", "ui.toolActions"]
+      },
+      "contributes": {
+        "tools": [{
+          "name": "unique_lines",
+          "title": "生成去重清单",
+          "description": "去除空行和行首尾空白，保留每行首次出现的顺序。",
+          "inputSchema": {
+            "type": "object",
+            "required": ["text"],
+            "properties": {"text": {"type": "string", "title": "文本", "minLength": 1, "maxLength": 16000}},
+            "additionalProperties": false
+          },
+          "annotations": {"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false}
+        }]
+      },
+      "views": {
+        "clean": {
+          "target": "workbench.page",
+          "title": "离线去重",
+          "blocks": [{"type": "tool", "tool": "local/unique_lines"}]
+        }
+      }
+    }
+  }
+}

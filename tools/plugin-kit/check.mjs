@@ -33,6 +33,13 @@ function versions(value,field){
     requireField(id(name)&&Number.isSafeInteger(v)&&v>0,field+'.'+name,'请指定有效服务名和正整数主版本')
 }
 
+function link(scripts,entry){
+  const helper=fileURLToPath(new URL('./link.mjs',import.meta.url))
+  const result=spawnSync(process.execPath,['--experimental-vm-modules','--no-warnings',helper,entry],
+    {input:JSON.stringify(scripts),windowsHide:true,encoding:'utf8'})
+  if(result.status!==0)throw Error(entry+' 请检查 activate(ctx) 导出与模块导入 · '+(result.stderr||result.error))
+}
+
 export function check(root){
   const files=new Map()
   try{return inspect(root,files)}
@@ -123,9 +130,7 @@ function inspect(root,files){
     for(const name of modules)scripts[name]=read(name,'frontend.modules')
     if(Object.values(scripts).some(s=>/\bctx\.tasks\.subscribe\b/.test(s)))
       requireField(report.permissions.some(p=>['tasks.summary','tasks.read'].includes(p)),'frontend.permissions','订阅任务请声明 tasks.summary 或 tasks.read')
-    const result=spawnSync(process.execPath,['--experimental-vm-modules','--no-warnings',fileURLToPath(new URL('./link.mjs',import.meta.url))],
-      {input:JSON.stringify(scripts),windowsHide:true,encoding:'utf8'})
-    if(result.status!==0)throw Error('main.js 请检查 activate(ctx) 导出与模块导入 · '+(result.stderr||result.error))
+    link(scripts,'main.js')
     requireField([...files].reduce((n,[key,data])=>n+(key==='plugin.json'?0:data.length),0)<=4194304,'frontend','界面资源合计上限 4 MiB')
   }
   if(service!==undefined){
@@ -144,6 +149,7 @@ function inspect(root,files){
   const field='toolMetadata.local.rmt.actions.v1'
   if(ext.toolMetadata!==undefined)entries(ext.toolMetadata,'toolMetadata')
   const actions=ext.toolMetadata?.['local.rmt.actions.v1']
+  let toolPack=false
   const hasMcp=lstatSync(path.join(root,'mcp.json'),{throwIfNoEntry:false})
   if(report.tools.length||actions!==undefined||hasMcp){
     const mcp=json('mcp.json')
@@ -160,6 +166,28 @@ function inspect(root,files){
         if(arg.startsWith(pluginRoot))entry(arg.slice(pluginRoot.length),'mcp.json mcpServers.'+name)
     }
     if(!report.tools.length)report.discovery='工具待运行时核对'
+    // Opt in only via the SDK launcher. Existing MCP projects can still be
+    // inspected, but their command arguments never define the ZIP file list.
+    const local=servers.local
+    if(!f&&!service&&!ext.workbench&&!doc.hooks&&!doc.mcpServers&&
+      report.tools.length&&actions===undefined&&Object.keys(servers).length===1&&
+      local?.command==='node'&&local.args?.length===1&&local.args[0]===pluginRoot+'rmt-tool.mjs'&&
+      Object.keys(local).every(k=>['type','command','args'].includes(k))){
+      requireField(report.runtime,'requires.runtime.node','请声明 Node.js 版本范围')
+      const scripts={}
+      for(const name of ['rmt-tool.mjs','main.mjs','plugin.mjs','tasks.mjs'])
+        scripts[name]=read(name,'工具 SDK')
+      read('LICENSE','工具 SDK')
+      link(scripts,'main.mjs')
+      for(const [key,view] of entries(ext.views??{},'views')){
+        requireField(Array.isArray(view?.blocks),'views.'+key+'.blocks','请填写视图内容')
+        for(const block of view.blocks){
+          if(block?.type==='tool')
+            requireField(report.tools.some(name=>block.tool==='local/'+name),'views.'+key+'.blocks','请引用已声明的 local/工具名')
+        }
+      }
+      toolPack=true
+    }
     if(actions!==undefined)requireField(ext.requires?.capabilities?.includes('mcp.metadata.v1'),
       'requires.capabilities','宏动作需要 mcp.metadata.v1')
     if(actions!==undefined)for(const [key,action] of entries(actions,field)){
@@ -171,5 +199,5 @@ function inspect(root,files){
     }
   }
   requireField(f||service||hasMcp,'frontend / runtimeService / mcp.json','缺少插件入口')
-  return {report,files,uiOnly:!!f&&!service&&!hasMcp&&!ext.workbench&&!doc.hooks&&!doc.mcpServers}
+  return {report,files,toolPack,uiOnly:!!f&&!service&&!hasMcp&&!ext.workbench&&!doc.hooks&&!doc.mcpServers}
 }
