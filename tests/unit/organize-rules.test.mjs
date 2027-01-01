@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {candidates,materialize,selected,recordingChoices} from '../../packs/macro/organize-rules.js'
+import {candidates,materialize,proposalSteps,selected,recordingChoices} from '../../packs/macro/organize-rules.js'
 
 const spec=(server,rawName,extra={})=>({plugin:'rmt-'+server,server,rawName,definition:'v1',
   macro:{macro:true},...extra})
@@ -22,6 +22,27 @@ const fill=(name,value)=>variant('uia','set_control_value',{name,value},'text')
 const rows=(...actions)=>actions.map((v,i)=>({...v,index:i+1,gapMs:100,variants:[v]}))
 const apply=(items,choices,timing='keep')=>materialize(items,choices,tools,uuid,timing)
 const pick=(items,kind)=>candidates(items,tools).find(c=>c.kind===kind)
+
+test('单项参数预览只展开所选片段，等待、条件、循环和局部变量与插入结果一致',()=>{
+  const pairs=rows(key('F1'),key(),key(),key('F3'))
+  pairs[1].gapMs=12500
+  const wait=rows(key(),fill('标题','示例'))
+  wait[1].gapMs=2200
+  for(const [events,kind,start,end] of [
+    [pairs,'key',1,4],
+    [wait,'wait',1,3],
+    [rows(key(),key('F3'),key(),key('F3')),'loop',0,1],
+    [rows(key(),fill('甲','内容'),key('F3'),fill('乙','内容')),'variable',1,8]
+  ]){
+    const original=structuredClone(events)
+    const suggestion=candidates(events,tools,['录制文本1','录制轮次1']).find(c=>c.kind===kind)
+    const preview=proposalSteps(events,suggestion,tools,'keep')
+    const saved=materialize(events,[suggestion],tools,()=>undefined)
+    assert.deepEqual(preview,saved.slice(start,end),kind)
+    assert.deepEqual(events,original)
+  }
+  assert.throws(()=>proposalSteps(pairs.slice(0,2),pick(pairs,'key'),tools,'keep'),/重新核对/)
+})
 
 const recordingRow=(v,gapMs,checked=true)=>({gapMs,variants:[v],choice:{value:0},check:{checked}})
 const focusRow=(title,gapMs)=>recordingRow(variant('desktop','focus_window',{window_id:{$window:title}},'window'),gapMs)

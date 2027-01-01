@@ -148,6 +148,36 @@ test('no fallback or replay after native refusal, no send after closing the dial
   await assert.rejects(api.execute(data),/declined/)
   assert.deepEqual(services.calls.map(c=>c.name),['advisors','externalAdvisors','prepareSuggestion','sendSuggestion','cancelSuggestion'])
 })
+test('录制整理拒绝外发或改选接收方后须重新核对，不能沿用原详情、关键帧或采纳票据',async()=>{
+  const other={...external,id:'external-2',destination:'sample / another',images:false}
+  const services=online({
+    externalAdvisors:()=>({plugins:[external,other]}),
+    prepareSuggestion:({id})=>({review:{ticket:'review-'+id}}),
+    sendSuggestion({ticket}){
+      if(ticket==='review-refused')throw Error('拒绝外发')
+      return {ticket:'adopt-'+ticket}
+    }
+  })
+  const api=await openAssistant(services,'organize')
+  const event={index:4,action:'set_control_value',source:'text',gapMs:0,window:'W1'}
+  const context={events:[{...event,detail:'输入内容',control:'控件标识'}],candidates:[]}
+  const full={provider:external.id,context,frames:[{index:4,image:'测试关键帧'}]}
+  await assert.rejects(api.execute({...full,id:'refused'}),/拒绝外发/)
+  const old=await api.execute({...full,id:'allowed'})
+  await api.cancel('allowed')
+  await assert.rejects(old.adopt(['first']),/失效/)
+  await assert.rejects(api.execute({...full,id:'invalid',provider:other.id}),/截图/)
+  const minimal={id:'fresh',provider:other.id,context:{events:[event],candidates:[]},frames:[]}
+  await api.execute(minimal)
+  assert.deepEqual(services.calls.slice(2).map(c=>[c.name,c.data]),[
+    ['prepareSuggestion',{...full,id:'refused',purpose:'organize'}],
+    ['sendSuggestion',{ticket:'review-refused'}],['cancelSuggestion',{id:'refused'}],
+    ['prepareSuggestion',{...full,id:'allowed',purpose:'organize'}],
+    ['sendSuggestion',{ticket:'review-allowed'}],['cancelSuggestion',{id:'allowed'}],
+    ['prepareSuggestion',{...minimal,purpose:'organize'}],
+    ['sendSuggestion',{ticket:'review-fresh'}]
+  ])
+})
 test('a missing preview or duplicate provider cannot trigger disclosure',async()=>{
   const duplicate=online({externalAdvisors:()=>({plugins:[{...external,id:plugin.id}]})})
   await assert.rejects(openAssistant(duplicate,'edit'),/重复/)

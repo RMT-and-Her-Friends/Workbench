@@ -234,7 +234,33 @@ export function recordingChoices(rows,accepted,{recording}){
   return result
 }
 
+// Expand only the requested range when opening a comparison. Keeping the
+// original row offsets preserves the incoming delay and variable references.
+export function proposalSteps(rows,proposal,tools,timing){
+  const first=rows.findIndex(row=>row.index===proposal.start)
+  const last=first+proposal.end-proposal.start
+  if(first<0||rows[last]?.index!==proposal.end)throw Error('录制范围已变化，请重新核对。')
+  return compose(rows,new Map([[proposal.start,proposal]]),tools,()=>undefined,timing,first,last)
+}
+
 export function materialize(rows,accepted,tools,uuid,timing='keep',macroSteps){
+  // Resolve IDs against the current local catalogue again. Never execute
+  // instructions or accept replacement arguments from an organizer response.
+  const selected=new Map()
+  if(accepted.length){
+    const available=new Map(candidates(rows,tools,[],timing,macroSteps).map(c=>[c.id,c]))
+    for(const choice of accepted){
+      const c=available.get(choice.id)
+      if(!c||selected.has(c.start))throw Error('整理建议已变化，请重新选择。')
+      if(c.kind==='variable'&&/^录制文本[1-9]\d*$/.test(choice.name))c.name=choice.name
+      if(c.kind==='loop'&&/^录制轮次[1-9]\d*$/.test(choice.itemAs))c.itemAs=choice.itemAs
+      selected.set(c.start,c)
+    }
+  }
+  return compose(rows,selected,tools,uuid,timing,0,rows.length-1)
+}
+
+function compose(rows,selected,tools,uuid,timing,first,last){
   const {wait,repeat,until,find}=catalog(tools)
   const output=[]
   const tool=(s,args)=>({id:uuid(),kind:'tool',plugin:s.plugin,server:s.server,rawName:s.rawName,
@@ -250,20 +276,7 @@ export function materialize(rows,accepted,tools,uuid,timing='keep',macroSteps){
       ms-=milliseconds
     }
   }
-  // Resolve IDs against the current local catalogue again. Never execute
-  // instructions or accept replacement arguments from an organizer response.
-  const selected=new Map()
-  if(accepted.length){
-    const available=new Map(candidates(rows,tools,[],timing,macroSteps).map(c=>[c.id,c]))
-    for(const choice of accepted){
-      const c=available.get(choice.id)
-      if(!c||selected.has(c.start))throw Error('整理建议已变化，请重新选择。')
-      if(c.kind==='variable'&&/^录制文本[1-9]\d*$/.test(choice.name))c.name=choice.name
-      if(c.kind==='loop'&&/^录制轮次[1-9]\d*$/.test(choice.itemAs))c.itemAs=choice.itemAs
-      selected.set(c.start,c)
-    }
-  }
-  for(let i=0;i<rows.length;i++){
+  for(let i=first;i<=last;i++){
     const {index,step,variants}=rows[i],c=selected.get(index)
     if(c?.kind!=='wait')waits(output,delay(i))
     if(!c){output.push(copy(step));continue}

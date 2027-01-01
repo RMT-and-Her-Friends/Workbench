@@ -25,6 +25,7 @@
     "test:typed-workspace": "node tools/build-plugin-kit.mjs && node tools/verify-service-architecture.mjs --suite typed-workspace",
     "test:agent-delivery": "node tools/verify-service-architecture.mjs --suite agent-delivery",
     "test:agent-macro": "node tools/verify-service-architecture.mjs --suite agent-macro",
+    "test:organize": "node tools/verify-service-architecture.mjs --suite organize",
     "test:task-delivery": "node tools/verify-service-architecture.mjs --suite task-delivery",
     "test:plugin-trial": "node tests/windows/plugin-trial.mjs",
     "test:plugin-kit": "node tests/integration/plugin-kit.mjs",
