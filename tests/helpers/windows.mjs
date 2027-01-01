@@ -312,6 +312,17 @@ function reviewDecision(run,{kind,text}){
     }
     return !!expected&&actual===expected
   }
+  if(reviewPipe&&process.env.RMT_TEST_SUITE==='service-delivery'&&['binding','enable'].includes(kind)){
+    text=text.replaceAll('\r\n','\n')
+    run.reviews.push({kind,text})
+    const deny=run.denyReview===kind
+    if(deny)delete run.denyReview
+    if(kind==='enable')return !deny&&/\n内容指纹　[a-f0-9]{64}\n/.test(text)&&
+      (/^允许加载此插件代码？\n插件　meter-(?:left|right)\n/.test(text)||
+       /^允许在本机运行此服务？\n插件　meter-(?:north|south)\n提供服务　meter v1 · sample\.lab \/ meter\n/.test(text))
+    return !deny&&/消费方　meter-(?:left|right)　[a-f0-9]{64}\n服务　meter v1\n契约　sample\.lab \/ meter\n/.test(text)&&
+      /新选择　meter-(?:north|south)　[a-f0-9]{64}\n/.test(text)
+  }
   if(reviewPipe&&process.env.RMT_TEST_SUITE==='service-bindings'&&typeof text==='string'){
     text=text.replaceAll('\r\n','\n')
     if(kind==='prepared'){

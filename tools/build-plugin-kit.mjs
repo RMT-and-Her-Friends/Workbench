@@ -15,7 +15,7 @@ function add(file,data){
 }
 const read=file=>readFileSync(path.join(root,file))
 try{
-  for(const file of ['rmt.mjs','agent.mjs','SKILL.md','check.mjs','link.mjs','zip.mjs','plugin.d.ts','README.md'])
+  for(const file of ['rmt.mjs','agent.mjs','SKILL.md','check.mjs','contracts.mjs','link.mjs','zip.mjs','plugin.d.ts','README.md'])
     add(file,read('tools/plugin-kit/'+file))
   add('LICENSE',read('LICENSE'))
   for(const name of ['templates','inspect'])add(name+'.mjs',read('packs/plugin-studio/'+name+'.js'))
@@ -39,6 +39,31 @@ try{
     projects.tool.push(file)
     add('examples/tool/'+file,read(file==='LICENSE'?file:'sdk/'+file))
   }
+  // Build both sides from a single public service contract.
+  const example=read('tools/plugin-kit/meter.json')
+  add('examples/meter.json',example)
+  const {service,version,contract}=JSON.parse(example)
+  const {publisher,contractId,operations}=contract
+  const serviceProject=(kind,name,displayName,extension,files)=>{
+    const manifest={$schema:'https://agent-plugins.org/schemas/1.1.0/plugin.schema.json',
+      name,displayName,version:'1.0.0',extensions:{'local.rmt.workbench':extension}}
+    projects[kind]=['plugin.json',...files]
+    add('examples/'+kind+'/plugin.json',JSON.stringify(manifest,null,2)+'\n')
+    for(const file of files){
+      const source=file==='LICENSE'?file:file==='service.mjs'?'sdk/service.mjs':'tools/plugin-kit/'+kind+'/'+file
+      add('examples/'+kind+'/'+file,read(source))
+    }
+  }
+  serviceProject('service-provider','meter-north','北侧仪表',{
+    requires:{capabilities:['services.bindings.v1','services.registration.v1'],runtime:{node:'>=22'}},
+    runtimeService:{api:1,script:'server.mjs',provides:{[service]:version},contract}
+  },['main.mjs','server.mjs','service.mjs','LICENSE'])
+  serviceProject('service-client','meter-left','左侧读数',{
+    requires:{capabilities:['services.bindings.v1']},
+    frontend:{api:1,views:['titlebar'],permissions:[],requiresServices:{[service]:version},
+      serviceContracts:{[service]:{publisher,contractId}},requiredOperations:{[service]:Object.keys(operations)},
+      servicePermissions:{[service]:contract.requires}}
+  },['main.js'])
   add('projects.mjs','export default '+JSON.stringify(projects))
   add('examples/LICENSE',read('packs/examples/LICENSE'))
   for(const file of ['plugin.json','mcp.json','server.mjs'])
@@ -52,7 +77,7 @@ try{
     add('trial.exe',readFileSync(process.argv[3]))
     add('trial.sha256',process.argv[4])
   }
-  const output=path.join(root,'dist',trial?'rmt-plugin-kit-1.5.0-windows.zip':'rmt-plugin-kit-1.5.0.zip')
+  const output=path.join(root,'dist',trial?'rmt-plugin-kit-1.6.0-windows.zip':'rmt-plugin-kit-1.6.0.zip')
   zipFiles(dir,output,entries)
   console.log(output)
 }finally{

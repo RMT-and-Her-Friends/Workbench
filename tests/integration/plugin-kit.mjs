@@ -100,6 +100,78 @@ function verifyTool(){
   console.log('PASS offline tool ZIP, two implementations, no UI or execution during checks')
 }
 
+function verifyServices(){
+  const provider=path.join(temp,'north'),client=path.join(temp,'left')
+  run('init',provider,'service-provider')
+  run('init',client,'service-client')
+  const machine=(...args)=>JSON.parse(run('--json',...args))
+  const config=path.join(provider,'plugin.json'),manifest=read(config)
+  const {requires,runtimeService:service}=manifest.extensions['local.rmt.workbench']
+  const example=read(path.join(kit,'examples','meter.json'))
+  assert.deepEqual(service.contract,example.contract)
+  const initial=machine('check',provider)
+  assert.equal(initial.status,'checked')
+  assert.equal(initial.execution,'notRun')
+  const reference={id:'meter',version:1,publisher:'sample.lab',contractId:'meter'}
+  assert.deepEqual(initial.contracts.provides,[{...reference,operations:[{name:'read',permissions:['meter.read']}]}])
+  assert.deepEqual(machine('check',client).contracts.needs,[{...reference,operations:['read'],permissions:['meter.read']}])
+  const dependency=(...providers)=>machine('capabilities',client,...providers).plugins[0].dependencies[0]
+  assert.equal(dependency().status,'missing')
+  assert.deepEqual(dependency(provider),{kind:'requiresServices',id:'meter',version:1,
+    candidates:['meter-north'],status:'unauthorized',binding:'unknown'})
+  for(const [dir,files] of [[provider,['LICENSE','main.mjs','plugin.json','server.mjs','service.mjs']],
+    [client,['main.js','plugin.json']]]){
+    writeFileSync(path.join(dir,'.env'),'PRIVATE')
+    const pack=machine('pack',dir)
+    assert.deepEqual(tar('-tf',path.join(dir,pack.file)).trim().split(/\r?\n/).sort(),files)
+  }
+  const second=path.join(temp,'south')
+  run('init',second,'service-provider')
+  manifest.name='meter-south'
+  const alternate=path.join(second,'plugin.json')
+  save(alternate,manifest)
+  assert.deepEqual(dependency(provider,second).candidates,['meter-north','meter-south'])
+  for(const [target,key,bad] of [[service.contract,'publisher','other.lab'],[service.contract,'contractId','other'],
+    [service.provides,'meter',2],[service.contract,'operations',{other:{}}],
+    [service.contract.operations.read,'requires',['meter.write']]]){
+    const good=target[key]
+    target[key]=bad
+    save(alternate,manifest)
+    assert.deepEqual(dependency(provider,second).candidates,['meter-north'])
+    if(good===undefined)delete target[key]
+    else target[key]=good
+  }
+  const entry=path.join(provider,'main.mjs'),source=readFileSync(entry,'utf8')
+  writeFileSync(entry,"throw Error('must not run')\n"+source)
+  assert.equal(machine('check',provider).execution,'notRun')
+  writeFileSync(entry,"import './secret.mjs'\n"+source)
+  fails(provider,'secret.mjs')
+  writeFileSync(entry,source)
+  const launcher=path.join(provider,'server.mjs'),sdkEntry=readFileSync(launcher,'utf8')
+  writeFileSync(launcher,"import './private-implementation.mjs'\n")
+  assert.equal(machine('check',provider).execution,'notRun')
+  const custom=spawnSync(process.execPath,[cli,'--json','pack',provider],options)
+  assert.equal(custom.status,2)
+  assert.equal(JSON.parse(custom.stdout).phase,'pack')
+  writeFileSync(launcher,sdkEntry)
+  service.script='custom.mjs'
+  save(config,manifest)
+  fails(provider,'runtimeService.script')
+  service.script='server.mjs'
+  service.contract.requires=[]
+  save(config,manifest)
+  fails(provider,'contract.requires')
+  service.contract.requires=['meter.read']
+  service.contract.publisher='bad..name'
+  save(config,manifest)
+  fails(provider,'publisher')
+  service.contract.publisher='sample.lab'
+  delete requires.runtime
+  save(config,manifest)
+  fails(provider,'requires.runtime.node')
+  console.log('PASS contract generation, explicit candidates, version, operation, permissions and delivery files')
+}
+
 async function verifyAgent(){
   const {outcome}=await import(pathToFileURL(path.join(kit,'agent.mjs')))
   assert.match(readFileSync(path.join(kit,'SKILL.md'),'utf8'),/plugin\.d\.ts/)
@@ -146,12 +218,13 @@ async function verifyAgent(){
 }
 try{
   mkdirSync(kit)
-  tar('-xf','dist/rmt-plugin-kit-1.5.0.zip','-C',kit)
+  tar('-xf','dist/rmt-plugin-kit-1.6.0.zip','-C',kit)
   assert.match(run('docs','tasks.summary'),/跨来源/)
   for(const name of ['counter','note','blank','tasks','task-demo'])
     run('check','kit/examples/'+name)
   await verifyAgent()
   verifyTool()
+  verifyServices()
   run('init','typed-project','typed')
   for(const file of ['src/main.ts','assets/books.json','services/books.ts','ui/components.ts','tests/package.mjs','plugin.d.ts','package-lock.json'])
     assert.ok(readFileSync(path.join(temp,'typed-project',file)).length)

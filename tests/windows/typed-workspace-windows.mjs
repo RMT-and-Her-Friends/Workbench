@@ -12,7 +12,7 @@ assert.equal(process.env.RMT_REVIEW_FIXTURES,'1')
 const dir=mkdtempSync(path.join(os.tmpdir(),'rmt-typed-'))
 const kit=path.join(dir,'kit'),home=path.join(dir,'profile'),appDir=path.join(dir,'app')
 const source=path.dirname(process.env.RMT_WORKBENCH_EXE)
-const archive=path.resolve('dist/rmt-plugin-kit-1.5.0.zip')
+const archive=path.resolve('dist/rmt-plugin-kit-1.6.0.zip')
 const opts={cwd:dir,windowsHide:true,encoding:'utf8'}
 const run=(...args)=>execFileSync(process.execPath,[path.join(kit,'rmt.mjs'),...args],opts)
 const digest=file=>createHash('sha256').update(readFileSync(file)).digest('hex')

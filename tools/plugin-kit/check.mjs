@@ -2,6 +2,7 @@ import {lstatSync,readFileSync} from 'node:fs'
 import {spawnSync} from 'node:child_process'
 import {fileURLToPath} from 'node:url'
 import path from 'node:path'
+import {contracts} from './contracts.mjs'
 import {idPattern,modulePattern,versionPattern} from './inspect.mjs'
 
 const object=x=>x!==null&&typeof x==='object'&&!Array.isArray(x)
@@ -72,6 +73,11 @@ function inspect(root,files){
     try{return new TextDecoder('utf-8',{fatal:true}).decode(data)}
     catch{throw Error(file+' 请使用 UTF-8')}
   }
+  function sdkFiles(scripts,modules){
+    for(const name of ['main.mjs',...modules])scripts[name]=read(name,'SDK')
+    read('LICENSE','SDK')
+    link(scripts,'main.mjs')
+  }
   function json(file){
     const source=read(file,'项目')
     try{return JSON.parse(source)}
@@ -140,8 +146,10 @@ function inspect(root,files){
     report.services.runtime=service.provides
     const key=service.script!==undefined?'script':'executable'
     requireField(!(service.script!==undefined&&service.executable!==undefined),'runtimeService','只保留一种服务入口')
+    if(key==='script')requireField(service.script==='server.mjs','runtimeService.script','服务脚本入口须为 server.mjs')
     entry(service[key],'plugin.json runtimeService.'+key)
   }
+  report.contracts=contracts(ext)
   if(ext.contributes!==undefined)entries(ext.contributes,'contributes')
   if(ext.contributes?.tools!==undefined){
     report.tools=list(ext.contributes.tools,'contributes.tools',t=>tool(t?.name)&&t.inputSchema?.type==='object').map(t=>t.name)
@@ -174,11 +182,7 @@ function inspect(root,files){
       local?.command==='node'&&local.args?.length===1&&local.args[0]===pluginRoot+'rmt-tool.mjs'&&
       Object.keys(local).every(k=>['type','command','args'].includes(k))){
       requireField(report.runtime,'requires.runtime.node','请声明 Node.js 版本范围')
-      const scripts={}
-      for(const name of ['rmt-tool.mjs','main.mjs','plugin.mjs','tasks.mjs'])
-        scripts[name]=read(name,'工具 SDK')
-      read('LICENSE','工具 SDK')
-      link(scripts,'main.mjs')
+      sdkFiles({'rmt-tool.mjs':read('rmt-tool.mjs','工具 SDK')},['plugin.mjs','tasks.mjs'])
       for(const [key,view] of entries(ext.views??{},'views')){
         requireField(Array.isArray(view?.blocks),'views.'+key+'.blocks','请填写视图内容')
         for(const block of view.blocks){
@@ -199,5 +203,19 @@ function inspect(root,files){
     }
   }
   requireField(f||service||hasMcp,'frontend / runtimeService / mcp.json','缺少插件入口')
-  return {report,files,toolPack,uiOnly:!!f&&!service&&!hasMcp&&!ext.workbench&&!doc.hooks&&!doc.mcpServers}
+  // Custom services also use server.mjs. Only the supplied launcher opts in
+  // to the fixed SDK file list, even when a custom service happens to own main.mjs.
+  const server=!f&&!hasMcp&&!ext.workbench&&!doc.hooks&&!doc.mcpServers&&
+    service?.script==='server.mjs'&&!service.channels&&Object.keys(service.provides).length===1
+      ?read('server.mjs','服务入口'):undefined
+  const servicePack=server!==undefined&&server.replaceAll('\r\n','\n')===
+    readFileSync(new URL('./examples/service-provider/server.mjs',import.meta.url),'utf8').replaceAll('\r\n','\n')
+  if(servicePack){
+    requireField(report.runtime,'requires.runtime.node','请声明 Node.js 版本范围')
+    requireField(report.contracts.provides.length===1,'runtimeService.contract','请声明发布者、标识和操作')
+    requireField(ext.requires.capabilities.includes('services.registration.v1'),
+      'requires.capabilities','请声明 services.registration.v1')
+    sdkFiles({'server.mjs':server},['service.mjs'])
+  }
+  return {report,files,toolPack,servicePack,uiOnly:!!f&&!service&&!hasMcp&&!ext.workbench&&!doc.hooks&&!doc.mcpServers}
 }

@@ -14,6 +14,20 @@
 
 若要沿用原界面，按[宏服务清单](../packs/macro-service/plugin.json)实现相同的接口主版本、方法、事件与权限约定。原界面按 `macro` 发现服务。要继续管理原数据，还需兼容相应的存储格式，替换前请做好备份。服务可以另取包名和程序名，无需登记到工作台源码。`packs/services.json` 仅列出随工作台分发的服务。
 
+## 从独立工具包交付两种实现
+
+用[独立工程](插件开发.md#从同一契约生成服务和消费方)验证 `sample.lab / meter` 主版本 1。工具包中的 `examples/meter.json` 记录服务名、主版本和公开契约。提供方在 `runtimeService.contract` 声明 `read` 和 `meter.read`，消费方通过 `serviceContracts`、`requiresServices`、`requiredOperations` 和 `servicePermissions` 声明依赖。`read({})` 的协议结果为字符串，示例还核对非空读数。
+
+| 实现 | 交付与运行要求 |
+| --- | --- |
+| 界面消费方 | `service-client` 使用工作台公开的 `ctx.services.discover`，运行端需要工作台和 WebView2，无需单独启动 Node.js。 |
+| Node.js 提供方 | `service-provider` 用 `server.mjs` 启动 `main.mjs`，同包携带 `service.mjs` 和许可。另装 Node.js 22+ 并加入 PATH。保留生成的启动器，业务改动写在 `main.mjs`。 |
+| Rust、C++ 等原生提供方 | 使用[公开原生协议](#原生服务协议)，把 `runtimeService.script` 改为 `runtimeService.executable`，例如 `bin/meter.exe`。随包准备目标系统所需的运行库或静态链接，自行构建 ZIP。使用解释型语言时由可执行入口准备解释器及依赖。 |
+
+`capabilities` 列出所选工程中的声明候选。`check` 检查清单和入口，宿主在安装、连接时进一步检查权限、契约摘要和实际注册表。`ctx.services.discover('meter', 1)` 返回的句柄应匹配 `publisher`、`contractId`、`version`，并且 `registration` 为 `verified`、`supports('read')` 为真。注册表通过后再调用。按钮提示列出安装修订，只有本次返回非空读数才显示「读取已验证」。这项结果不延续到新修订。
+
+左、右消费方独立绑定，使用完全相同的 `main.js`。停用北侧时，左侧的必需入口撤下，右侧继续读取南侧。插件中心保留「服务提供方」入口。重新启用原安装后可以恢复原选择。即使插件名称和契约主版本都没变，升级后的安装仍需重新选择。若操作需要额外权限，先核对消费方的声明，缺少权限的实现不会列为候选。改绑只影响后续调用，先前的任务仍以原任务 ID 交给原提供方收尾。
+
 ## 同一契约的多个实现
 
 宿主 1.2.0 起可按界面插件分别选择提供方。服务和消费方都在各自的 `extensions["local.rmt.workbench"].requires.capabilities` 中声明 `services.bindings.v1`。服务的 `runtimeService` 示例为
