@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {runDependencies,trustIssues} from '../../packs/macro/dependencies.js'
+import {automationRows,runDependencies,trustIssues} from '../../packs/macro/dependencies.js'
 import {inspectPackage} from '../../packs/macro/package-resources.js'
 
 const meter={plugin:'lab',server:'lab/meter',rawName:'read'}
@@ -11,6 +11,28 @@ const inventory={plugins:[plugin],servers:[online],tools:[tool]}
 const read=(id,changes={})=>({kind:'tool',id,...meter,definition:tool.macroDefinition,args:{},...changes})
 const call=(id,macroId)=>({kind:'call',id,macroId,args:{}})
 const macro=(id,steps)=>({kind:'macro',id,name:id,steps})
+
+test('归档受阻时按所属子宏定位步骤，重新核对仍指向触发任务',()=>{
+  const parent=macro('timer',[read('move'),call('invoke','child')])
+  const child=macro('child',[{kind:'group',id:'group',body:[read('move',{rawName:'archive_files'})]}])
+  const notice={blocked:true,revoked:false,ownerId:'child',nodeId:'move',grantId:'prior',
+    original:['旧归档目录'],change:'归档目录已变化',action:'重新核对'}
+  const rows=automationRows([parent,child],{
+    child:{...notice,blocked:false,nodeId:'',grantId:'other'},timer:notice
+  })
+  assert.deepEqual(rows[0],{...notice,macroId:'timer',order:'1.A1',tool:'archive_files',state:'blocked'})
+  assert.equal(rows[1].state,'ready')
+  assert.equal(rows[1].order,undefined)
+  assert.equal(rows[1].grantId,'other')
+})
+
+test('撤销状态优先，子宏移除后不跳到其他宏的同名步骤',()=>{
+  const parent=macro('timer',[read('move')])
+  const revoked={blocked:true,revoked:true,ownerId:'gone',nodeId:'move',grantId:'old'}
+  const rows=automationRows([parent],{timer:revoked,deleted:revoked})
+  assert.deepEqual(rows,[{...revoked,macroId:'timer',state:'revoked'}])
+  assert.deepEqual(automationRows([parent],undefined),[])
+})
 
 // A package also records whether a reference was disabled in the source.
 function checkBoth(items,tools,view,rows=[]){

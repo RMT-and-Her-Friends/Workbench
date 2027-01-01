@@ -1,5 +1,6 @@
 //! A timer is authorized for one saved call graph and a fixed pair of
 //! directories per archive action. A prepared approval never grants trust.
+use super::automation_status::ArchiveStep;
 use super::*;
 use std::time::Duration;
 
@@ -8,12 +9,27 @@ const SCOPE_CHANGED: &str =
 const EXPIRED: &str = "归档确认已失效，请重新核对。";
 const TTL: Duration = Duration::from_secs(180);
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Grant {
+pub(in crate::macros) struct Grant {
     digest: String,
     // A later confirmation of the same directories cannot revive old work.
-    instance: String,
+    pub(super) instance: String,
+    // Older grants only have a digest. Never reconstruct their original
+    // scope from today's (potentially edited) library.
+    #[serde(default)]
+    pub(super) summary: Vec<String>,
+    #[serde(default)]
+    pub(super) steps: Vec<ArchiveStep>,
+    #[serde(default)]
+    pub(super) revoked: bool,
+}
+
+impl Grant {
+    pub(super) fn revoked(mut self) -> Self {
+        self.revoked = true;
+        self
+    }
 }
 
 pub(super) struct Proposal {
@@ -140,15 +156,7 @@ impl Plan {
                     || spec["rawName"] != "archive_files"
                     || spec["group"] != "files"
                 {
-                    let receiver = node["args"]["url"]
-                        .as_str()
-                        .and_then(|url| {
-                            url.strip_prefix("https://")
-                                .or_else(|| url.strip_prefix("http://"))
-                        })
-                        .and_then(|url| url.split(['/', '?', '#']).next())
-                        .filter(|s| !s.is_empty() && !s.contains(['@', '\\']))
-                        .unwrap_or("无法核实");
+                    let receiver = automation_status::receiver(node);
                     return Err(format!(
                         "定时归档包含额外工具 {} / {}，目标或外发接收方「{receiver}」需单独核对，请拆分任务。",
                         spec["plugin"], spec["rawName"]
@@ -177,6 +185,8 @@ impl Plan {
                     .entry(identity(spec))
                     .or_default()
                     .insert(hash(args));
+                self.archive_steps
+                    .push(ArchiveStep::reviewed(owner, node, spec));
                 rows.push(format!(
                     "执行提供方　{owner} → rmt-files / files / archive_files　安装指纹 {stamp}"
                 ));
@@ -252,8 +262,11 @@ impl Ledger {
         entries: &[Entry],
         ts: &Value,
     ) -> Result<Plan, String> {
+        let grant = self.rows.get(id).and_then(|row| row.automation.as_ref());
+        if grant.is_some_and(|g| g.revoked) {
+            return Err("已撤销自动归档授权，请在触发器中重新核对自动化范围。".into());
+        }
         let mut plan = self.plan(lib, id, entries, Some(ts))?;
-        let grant = self.rows[id].automation.as_ref();
         if plan.archive || grant.is_some() {
             let (digest, _) = plan.automation(lib, id, entries, ts)?;
             if grant.map(|g| &g.digest) != Some(&digest) {
@@ -268,7 +281,7 @@ impl Ledger {
         root: &Path,
         params: &Value,
         entries: &[Entry],
-    ) -> Result<(String, String), String> {
+    ) -> Result<(String, Grant), String> {
         self.check(root)?;
         let proposal = self
             .automation
@@ -285,24 +298,69 @@ impl Ledger {
         let id = &proposal.owner;
         let ts = &macros(lib).find(|(k, _)| *k == id).ok_or(STALE)?.1["triggers"];
         let mut p = self.plan(lib, id, entries, Some(ts))?;
-        let (digest, _) = p.automation(lib, id, entries, ts)?;
+        let (digest, summary) = p.automation(lib, id, entries, ts)?;
         if proposal.digest != digest {
             return Err(SCOPE_CHANGED.into());
         }
-        Ok((proposal.owner, digest))
+        Ok((
+            proposal.owner,
+            Grant {
+                digest,
+                instance: storage::unique(),
+                summary,
+                steps: p.archive_steps,
+                revoked: false,
+            },
+        ))
     }
 
-    pub(in crate::macros) fn grant_automation(&mut self, id: &str, scope: String) {
+    pub(in crate::macros) fn grant_automation(&mut self, id: &str, scope: Grant) {
         if let Some(row) = self.rows.get_mut(id) {
-            row.automation = Some(Grant {
-                digest: scope,
-                instance: storage::unique(),
-            });
+            row.automation = Some(scope);
         }
+    }
+
+    pub(super) fn revoke_automation(&mut self, id: &str, instance: &str) -> Result<(), String> {
+        let grant = self
+            .rows
+            .get_mut(id)
+            .and_then(|row| row.automation.as_mut())
+            .filter(|grant| grant.instance == instance && !grant.revoked)
+            .ok_or(STALE)?;
+        grant.revoked = true;
+        self.automation.retain(|_, pending| pending.owner != id);
+        Ok(())
     }
 }
 
 impl Permit {
+    pub(in crate::macros) fn for_automation(&self, owner: &str, instance: &str) -> bool {
+        self.launch
+            .as_ref()
+            .and_then(|l| l.archive.as_ref())
+            .is_some_and(|(id, grant)| id == owner && grant.instance == instance)
+    }
+
+    #[cfg(test)]
+    pub(in crate::macros) fn test_automation(owner: &str, grant_id: &str) -> Self {
+        Self {
+            automatic: true,
+            launch: Some(Arc::new(LaunchScope {
+                root: Default::default(),
+                stamp: String::new(),
+                storage_id: String::new(),
+                scope: Scope::new(),
+                archive: Some((
+                    owner.into(),
+                    Grant {
+                        instance: grant_id.into(),
+                        ..Grant::default()
+                    },
+                )),
+            })),
+            ..Default::default()
+        }
+    }
     // A parent can already be running (or waiting on a child) when the user
     // disables its timer. Check the persisted grant at the actual call too.
     pub(super) fn guard_archive(&self, entries: &mut [Entry]) {
@@ -482,7 +540,14 @@ mod tests {
         ] {
             assert!(summary.join("\n").contains(part));
         }
-        ledger.grant_automation("parent", digest);
+        ledger.grant_automation(
+            "parent",
+            Grant {
+                digest,
+                instance: storage::unique(),
+                ..Grant::default()
+            },
+        );
         let p = plan(&ledger, &lib, &tool).unwrap();
         let mut entries = vec![tool.clone()];
         p.restrict(&mut entries);
@@ -507,6 +572,115 @@ mod tests {
         assert!(plan(&ledger, &later, &tool).is_err());
         ledger.rows.get_mut("child").unwrap().reset();
         assert!(plan(&ledger, &lib, &tool).is_err());
+    }
+
+    #[test]
+    fn blocked_archive_locates_the_changed_step_without_copying_request_contents() {
+        let (lib, mut ledger, tool) = fixture();
+        let entries = std::slice::from_ref(&tool);
+        let ts = &lib["items"][0]["triggers"];
+        let mut p = ledger.plan(&lib, "parent", entries, Some(ts)).unwrap();
+        let (digest, summary) = p.automation(&lib, "parent", entries, ts).unwrap();
+        ledger.grant_automation(
+            "parent",
+            Grant {
+                digest,
+                summary: summary.clone(),
+                steps: p.archive_steps,
+                instance: storage::unique(),
+                revoked: false,
+            },
+        );
+        let blocked = |library: &Value, providers: &[Entry]| {
+            let Err(reason) = ledger.scheduled(library, "parent", providers, ts) else {
+                panic!("changed archive was admitted")
+            };
+            let status = ledger
+                .automation_status(library, "parent", providers, Some(&reason))
+                .unwrap();
+            assert_eq!(status["original"], json!(summary));
+            assert_eq!(status["blocked"], true);
+            assert_eq!(status["ownerId"], "child");
+            status
+        };
+        let mut other = tool.clone();
+        other.spec["sourceStamp"] = json!("files-v2");
+        for providers in [std::slice::from_ref(&other), &[]] {
+            let status = blocked(&lib, providers);
+            assert_eq!(status["nodeId"], "move");
+            assert!(status["change"].as_str().unwrap().contains("提供方"));
+        }
+        let mut edited = lib.clone();
+        edited["items"][1]["steps"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "id":"send","kind":"tool","plugin":"network","server":"http","rawName":"post",
+                "args":{"url":"https://example.invalid/private?key=private","body":"private"}
+            }));
+        let status = blocked(&edited, entries);
+        assert_eq!(status["nodeId"], "send");
+        assert!(
+            status["change"]
+                .as_str()
+                .unwrap()
+                .contains("example.invalid")
+        );
+        assert!(!status.to_string().contains("private"));
+        edited["items"][1]["steps"][1]["args"]["url"] = json!("https://private@example.invalid/");
+        assert!(!blocked(&edited, entries).to_string().contains("private"));
+        ledger.rows.get_mut("child").unwrap().blocked = true;
+        let reason = ledger.scheduled(&lib, "parent", entries, ts).err().unwrap();
+        let status = ledger
+            .automation_status(&lib, "parent", entries, Some(&reason))
+            .unwrap();
+        assert_eq!(status["ownerId"], "parent");
+        assert_eq!(status["nodeId"], "one");
+    }
+
+    #[test]
+    fn background_start_notifies_once_even_if_the_tool_is_missing_before_ready() {
+        let (lib, ledger, _) = fixture();
+        let root = temp_root().join(storage::unique());
+        std::fs::create_dir_all(root.join("macros")).unwrap();
+        std::fs::write(
+            root.join("macros/library.json"),
+            serde_json::to_vec(&lib).unwrap(),
+        )
+        .unwrap();
+        let mut manager = Manager {
+            access: ledger,
+            ..Default::default()
+        };
+        manager.access.valid = true;
+        manager.book.open(&root, None).unwrap();
+        manager.refresh_schedule(&[]).unwrap();
+        assert_eq!(
+            manager.triggers.status()["automations"]["parent"]["blocked"],
+            true
+        );
+        let registry = Arc::new(Registry::open(&root));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ready = json!({"revision":manager.book.revision(),"blocked":false,"gateVersion":1});
+        manager
+            .handle(
+                &root,
+                &registry,
+                ("macro.ready", &ready, None),
+                None,
+                move |name, event| {
+                    if name == "macro.triggerError" {
+                        crate::contract_tests::event(name, &event);
+                        tx.send(event).unwrap();
+                    }
+                    true
+                },
+            )
+            .unwrap();
+        manager.refresh_schedule(&[]).unwrap();
+        assert_eq!(rx.try_recv().unwrap()["macroId"], "parent");
+        assert!(rx.try_recv().is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -568,6 +742,30 @@ mod tests {
             archive: Some((id.clone(), reopened.rows[&id].automation.clone().unwrap())),
         };
         assert!(original.archive_current(&p.owners).unwrap());
+        let (_, prior) = original.archive.as_ref().unwrap();
+        reopened.automation.insert("pending".into(), proposal());
+        assert!(reopened.revoke_automation(&id, "outdated").is_err());
+        assert!(reopened.automation.contains_key("pending"));
+        reopened.revoke_automation(&id, &prior.instance).unwrap();
+        reopened.save(&root).unwrap();
+        assert!(!reopened.automation.contains_key("pending"));
+        assert!(!original.archive_current(&p.owners).unwrap());
+        assert!(
+            !reopened
+                .plan(&lib, &id, entries, None)
+                .unwrap()
+                .needs_review
+        );
+        assert!(
+            reopened
+                .scheduled(&lib, &id, entries, &lib["items"][0]["triggers"])
+                .is_err()
+        );
+        let status = reopened
+            .automation_status(&lib, &id, entries, Some(&"已撤销".into()))
+            .unwrap();
+        assert_eq!(status["revoked"], true);
+        assert_eq!(status["original"], json!(prior.summary));
         let mut disabled = lib.clone();
         disabled["items"][0]["triggers"][0]["enabled"] = json!(false);
         reopened
@@ -577,7 +775,14 @@ mod tests {
         reopened
             .reconcile(&root, &lib, "macro.put", &Value::Null, Some(&disabled))
             .unwrap();
-        reopened.grant_automation(&id, digest);
+        reopened.grant_automation(
+            &id,
+            Grant {
+                digest,
+                instance: storage::unique(),
+                ..Grant::default()
+            },
+        );
         reopened.save(&root).unwrap();
         assert!(!original.archive_current(&p.owners).unwrap());
         std::fs::remove_dir_all(root).unwrap();

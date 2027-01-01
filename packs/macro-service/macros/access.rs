@@ -1,6 +1,7 @@
 //! Trust belongs to this installation and the local copy of a macro. Imported programs never supply
 //! their own trust. One review covers the listed dependencies and triggers.
 mod automation;
+mod automation_status;
 mod plan;
 #[cfg(test)]
 mod tests;
@@ -456,14 +457,17 @@ impl Plan {
 
 impl Manager {
     pub(super) fn check_run(
-        &self,
+        &mut self,
         root: &Path,
         id: &str,
         params: &Value,
         entries: &mut Vec<Entry>,
         permit: &mut Permit,
     ) -> Result<(), String> {
-        self.access.check(root)?;
+        if let Err(error) = self.access.check(root) {
+            self.access.valid = false;
+            return Err(error);
+        }
         let lib = self.book.current().ok_or(CONFLICT)?;
         let item = macros(lib).find(|(k, _)| *k == id).ok_or(CONFLICT)?.1;
         let auto = params.get("trigger").is_some();
@@ -507,6 +511,7 @@ impl Manager {
     pub(super) fn schedule(&mut self, entries: &[Entry], mut bindings: Vec<triggers::Binding>) {
         let mut errors = HashMap::new();
         let mut grants = HashMap::new();
+        let mut automations = serde_json::Map::new();
         if let Some(lib) = self.book.current() {
             self.runs.tasks.instances.configure(lib);
             self.triggers.update_backup(lib, self.runs.running());
@@ -528,6 +533,12 @@ impl Manager {
                 } else {
                     Err(INVALID.to_owned())
                 };
+                if let Some(status) =
+                    self.access
+                        .automation_status(lib, id, entries, result.as_ref().err())
+                {
+                    automations.insert(id.to_owned(), status);
+                }
                 match result {
                     Ok(keys) => {
                         grants.insert(id.to_owned(), keys);
@@ -538,11 +549,24 @@ impl Manager {
                 }
             }
         }
+        let previous = std::mem::replace(&mut self.triggers.automations, automations);
+        for (owner, old) in &previous {
+            if old["blocked"] == false
+                && !self
+                    .triggers
+                    .automations
+                    .get(owner)
+                    .is_some_and(|new| new["blocked"] == false && new["grantId"] == old["grantId"])
+            {
+                self.stop_automation(owner, old["grantId"].as_str().unwrap_or_default());
+            }
+        }
         self.triggers.restrict(&mut bindings, errors, grants);
         self.triggers.configure(bindings, self.runs.running());
+        self.notify_blocked(&previous);
     }
 
-    fn refresh_schedule(&mut self, entries: &[Entry]) -> Result<(), String> {
+    pub(super) fn refresh_schedule(&mut self, entries: &[Entry]) -> Result<(), String> {
         let bindings = triggers::bindings(self.book.current().ok_or(CONFLICT)?)?;
         let startup = self.triggers.startup_revision.take();
         self.schedule(entries, bindings);
@@ -610,9 +634,15 @@ impl Manager {
                     self.access.consume(ticket, &binding)?;
                     self.access.trust(root, &p)?;
                 }
+                "revokeAutomation" => {
+                    self.access
+                        .revoke_automation(id, params["grantId"].as_str().ok_or(STALE)?)?;
+                }
                 "deny" | "revoke" | "unblock" => {
                     let row = self.access.rows.get_mut(id).ok_or(CONFLICT)?;
+                    let automation = row.automation.take();
                     row.reset();
+                    row.automation = automation.map(automation::Grant::revoked);
                     if op != "revoke" {
                         row.blocked = op == "deny";
                     }

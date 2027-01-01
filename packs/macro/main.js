@@ -28,8 +28,8 @@ import {calendarName} from './calendar.js'
 import {hotkeyName} from './hotkeys.js'
 import {runArgs,actionIssue,definitionIssue} from './action.js'
 import {actionLibrary} from './action-library.js'
-import {runDependencies,trustIssues} from './dependencies.js'
-import {showDependencies} from './dependency-ui.js'
+import {automationRows,runDependencies,trustIssues} from './dependencies.js'
+import {showAutomations,showDependencies} from './dependency-ui.js'
 import {stepHistory} from './history.js'
 import {imageReplacement} from './package-resources.js'
 import {imageVersions} from './image-versions.js'
@@ -198,6 +198,13 @@ function applyMonitoring(next,refreshTree=true){
   next={errors:{},pending:[],...next}
   const prev=monitoring
   monitoring=next
+  const notices=role('automation-notices')
+  const rows=Object.values(next.automations??{})
+  const blocked=rows.filter(row=>row.blocked&&!row.revoked).length
+  notices.hidden=!rows.length
+  notices.dataset.state=blocked?'blocked':'ready'
+  const label=blocked?'归档受阻 · '+blocked:'自动归档 · '+rows.length
+  if(notices.lastChild.textContent!==label)notices.lastChild.textContent=label
   for(const [key,problem] of Object.entries(next.controlErrors??{})){
     if(prev.controlErrors?.[key]!==problem)notify(key+' · '+problem)
   }
@@ -211,7 +218,7 @@ function applyMonitoring(next,refreshTree=true){
   for(const [id,error] of Object.entries(next.errors)){
     if(prev.errors[id]===error)continue
     const item=library.items.find(m=>enabled(m).some(t=>t.id===id))
-    if(item){notify(item.name+' · '+error);break}
+    if(item&&!next.automations?.[item.id]?.blocked){notify(item.name+' · '+error);break}
   }
 }
 async function setPaused(paused){
@@ -227,7 +234,7 @@ async function setPaused(paused){
     applyMonitoring(await request('macro.pauseTriggers',{paused}))
   }catch(error){notify(detail(error))}
 }
-const blockingDialogs='#macro-pop[open],#macro-record[open],#macro-timeline[open],#macro-action[open],#macro-run-args[open],#action[open] [data-role^="macro-"]'
+const blockingDialogs='#macro-pop[open]:not(:has([data-role=automation-list])),#macro-record[open],#macro-timeline[open],#macro-action[open],#macro-run-args[open],#action[open] [data-role^="macro-"]'
 function triggerBlock(){
   if(isClosing()||linkedSave||!state.saved||runs.picker||find(blockingDialogs))return {blocked:true}
   // The trigger draft belongs to the dialog, even if the sidebar selection changes.
@@ -1796,6 +1803,31 @@ export function initMacros(config){
   role('macro-stop-all').onclick=stopAll
   role('macro-pause').onclick=()=>setPaused(true)
   role('macro-resume').onclick=()=>setPaused(false)
+  role('automation-notices').onclick=()=>{
+    const rows=automationRows(library.items,monitoring.automations)
+    if(!rows.length)return
+    const revision=state.revision,labels=libraryLabels()
+    showAutomations(rows,{labels,reveal,
+      recheck(macroId){
+        if(!reveal(macroId))return
+        if(running())return notify('请先停止该宏，再核对触发器。')
+        role('macro-triggers').click()
+      },
+      revoke:features.editTrust&&(({macroId,grantId})=>confirmAction({
+        title:'撤销自动归档授权？',description:'「'+labels.get(macroId)+'」将无法按原授权自动归档。宏信任、手动权限和运行记录保持不变。',
+        action:'automation-revoke-confirm',label:'撤销自动授权',
+        async accept(){
+          if(state.revision!==revision||monitoring.automations?.[macroId]?.grantId!==grantId)
+            return notify('自动归档范围已变化，请重新核对。')
+          try{
+            const result=await request('macro.permission',{op:'revokeAutomation',revision,macroId,grantId})
+            if(state.revision===revision)applyMonitoring(result.triggers)
+            notify('已撤销这项自动归档授权。')
+          }catch(error){notify(detail(error))}
+        }
+      }))
+    })
+  }
   role('macro-settings').onclick=()=>triggerSettings({
     library,monitoring,describeTrigger,path,dialog,tools:macroTools(),
     edit:item=>{
@@ -1826,7 +1858,7 @@ export function initMacros(config){
     const item=active
     const issue=definitionIssue(item.action)
     if(issue)return notify(issue)
-    editTriggers({item,library,uuid,tools:contributions(),pickers,errors:monitoring.errors,
+    editTriggers({item,library,uuid,tools:contributions(),pickers,errors:monitoring.errors,automation:monitoring.automations?.[item.id],
       revision:async()=>{
         if(!await persist())throw new Failure('unsaved',state.error)
         return state.revision

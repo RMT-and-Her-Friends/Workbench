@@ -364,6 +364,7 @@ struct Offer {
 #[derive(Default)]
 pub(super) struct Scheduler {
     denied: HashMap<String, String>,
+    pub(super) automations: serde_json::Map<String, Value>,
     grants: HashMap<String, std::collections::BTreeSet<String>>,
     pub(super) stops: Stops,
     listener: Emergency,
@@ -491,22 +492,33 @@ impl Scheduler {
 
     pub fn configure(&mut self, bindings: Vec<Binding>, running: bool) {
         let paused = self.paused();
-        self.offers.clear();
         self.startup_revision = None;
         // Keep the phase and baseline when autosaving unrelated edits.
         let mut previous = std::mem::take(&mut self.watches);
+        let mut retained = HashSet::new();
         for binding in bindings {
             let permitted = self.grants.get(&binding.owner).cloned().unwrap_or_default();
             let old = previous
                 .iter()
                 .position(|w| w.binding == binding && w.permitted == permitted);
             let mut watch = match old {
-                Some(i) if !paused => previous.swap_remove(i),
+                Some(i) if !paused => {
+                    if self.offers.contains_key(&binding.owner) {
+                        retained.insert(binding.id.clone());
+                    }
+                    previous.swap_remove(i)
+                }
                 _ => Watch::new(binding),
             };
             watch.permitted = permitted;
             self.watches.push(watch);
         }
+        // A permission refresh during dispatch must not consume another
+        // owner's offer. Trigger IDs are unique across the whole library.
+        self.offers.retain(|_, offers| {
+            offers.retain(|o| retained.contains(&o.trigger_id));
+            !offers.is_empty()
+        });
         self.refresh_shortcuts(true);
         self.calendar_tick = self
             .watches
@@ -637,7 +649,27 @@ impl Scheduler {
                 pending.push(&w.binding.id);
             }
         }
-        json!({"paused":self.paused(),"emergency":self.emergency,"stopKeys":self.stop_keys(),"pauseWriteFailed":self.pause_error,"controlErrors":self.control_errors,"errors":errors,"pending":pending,"expired":expired,"next":next})
+        json!({"paused":self.paused(),"emergency":self.emergency,"stopKeys":self.stop_keys(),"pauseWriteFailed":self.pause_error,"controlErrors":self.control_errors,"errors":errors,"pending":pending,"expired":expired,"next":next,"automations":self.automations})
+    }
+
+    pub(super) fn offered(&self, owner: &str, id: &str) -> bool {
+        self.offers
+            .get(owner)
+            .is_some_and(|offers| offers.iter().any(|o| o.ticket == id))
+    }
+
+    pub(super) fn clear_offers(&mut self) {
+        self.offers.clear();
+    }
+
+    // Called before configure. A replacement grant gets a new clock even
+    // when the trigger itself has the exact same schedule.
+    pub(super) fn forget_automation(&mut self, owner: &str) {
+        self.offers.remove(owner);
+        self.watches.retain(|w| w.binding.owner != owner);
+        for sample in self.samples.iter().filter(|s| s.owner == owner) {
+            sample.cancel.store(true, Ordering::Release);
+        }
     }
 
     fn accept(&mut self, id: &str, owner: &str) -> Option<Offer> {
@@ -1107,6 +1139,53 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5));
             thread::yield_now();
         }
+    }
+
+    #[test]
+    fn replacing_an_automation_discards_its_old_ticket_and_clock_only() {
+        let mut s = Scheduler::default();
+        let timers = || {
+            ["a", "b"]
+                .into_iter()
+                .map(|id| Binding {
+                    id: id.into(),
+                    owner: id.into(),
+                    source: Source::Interval(Duration::from_secs(60)),
+                })
+                .collect()
+        };
+        s.configure(timers(), false);
+        let now = Instant::now();
+        for w in &mut s.watches {
+            w.next = now;
+        }
+        let mut tickets = vec![];
+        s.dispatch(now, None, &[], &[], &Runs::default(), |name, event| {
+            assert_eq!(name, "macro.trigger");
+            tickets.push(event["id"].as_str().unwrap().to_owned());
+        });
+        // An overdue timer from the previous grant must not catch up.
+        s.watches[0].next = now;
+        let other_next = s.watches[1].next;
+        s.forget_automation("a");
+        s.configure(timers(), false);
+        assert!(!s.offered("a", &tickets[0]));
+        assert!(s.accept(&tickets[0], "a").is_none());
+        assert!(s.offered("b", &tickets[1]));
+        assert!(s.accept(&tickets[1], "b").is_some());
+        assert_eq!(s.watches[1].next, other_next);
+        s.dispatch(now, None, &[], &[], &Runs::default(), |_, _| {
+            panic!("replayed")
+        });
+
+        s.pause(true, false);
+        s.automations
+            .insert("a".into(), json!({"blocked":false,"grantId":"new"}));
+        s.forget_automation("a");
+        s.configure(timers(), false);
+        assert_eq!(s.status()["automations"]["a"]["grantId"], "new");
+        assert_eq!(s.status()["paused"], true);
+        assert!(!s.active());
     }
 
     #[test]

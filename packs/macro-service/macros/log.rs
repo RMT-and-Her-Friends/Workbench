@@ -76,7 +76,14 @@ impl RunLog {
         {
             self.failure.take();
         }
-        if !failed && !repairing && (state == "running" || !journal::enabled("macro", "debug")) {
+        // A later stop must not erase evidence of an already dispatched
+        // archive. Keep the step and receipt fields, never its paths or output.
+        let archived = step["name"] == "archive_files" && state == "success";
+        if !failed
+            && !repairing
+            && !archived
+            && (state == "running" || !journal::enabled("macro", "debug"))
+        {
             return;
         }
         let mut detail = self.meta.clone();
@@ -112,7 +119,13 @@ impl RunLog {
             }
         }
         let name = step["name"].as_str().unwrap_or("步骤");
-        let level = if failed { "warn" } else { "debug" };
+        let level = if failed {
+            "warn"
+        } else if archived {
+            "info"
+        } else {
+            "debug"
+        };
         let label = match state {
             "approval" => "等待授权",
             "denied" => "已拒绝",

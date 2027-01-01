@@ -85,7 +85,17 @@ impl Manager {
                 .book
                 .program(root, params["revision"].as_str().ok_or(CONFLICT)?)?;
             let macro_id = key(&params["macroId"])?;
-            self.check_run(root, macro_id, params, &mut entries, &mut permit)?;
+            if let Err(error) = self.check_run(root, macro_id, params, &mut entries, &mut permit) {
+                // Without an editor there is no catalog listener to refresh
+                // the timer when its tool or permission becomes unavailable.
+                if params.get("trigger").is_some()
+                    && self.triggers.automations.contains_key(macro_id)
+                {
+                    self.refresh_schedule(&entries)?;
+                    emit("macro.triggers", self.triggers.status());
+                }
+                return Err(error);
+            }
             permit.check_stop_key(armed)?;
             let mut engine = self
                 .triggers
