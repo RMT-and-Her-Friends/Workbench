@@ -1,6 +1,7 @@
 // Helpers shared by isolated Windows WebView2 tests.
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { createInterface } from 'node:readline'
 import { existsSync, readFileSync } from 'node:fs'
@@ -327,6 +328,17 @@ function reviewDecision(run,{kind,text}){
     run.reviews.push({kind,text,matched,approved:matched&&!deny})
     return matched&&!deny
   }
+  if(reviewPipe&&process.env.RMT_TEST_SUITE==='agent-macro'&&kind==='prepared'&&typeof text==='string'){
+    const expected=run.expectedDraft,deny=run.denyReview===kind
+    delete run.expectedDraft
+    if(deny)delete run.denyReview
+    const lines=text.replaceAll('\r\n','\n').split('\n')
+    const matched=!!expected&&lines.slice(0,4).join('\n')==='确认本次操作？\n请求插件　rmt-macro\n服务　pluginagent.macroSend\n服务插件　plugin-agent'&&
+      /^内容指纹　[a-f0-9]{64}$/.test(lines[4])&&lines.slice(5,-2).join('\n')===expected&&
+      lines.slice(-2).join('\n')==='\n如果没有主动核对本次请求，请选择取消。'
+    run.reviews.push({kind,text,matched,approved:matched&&!deny})
+    return matched&&!deny
+  }
   if(reviewPipe&&process.env.RMT_TEST_SUITE==='macro-archive'&&kind==='prepared'&&typeof text==='string'){
     run.reviews.push({kind,text})
     const expected=run.expectedDraft
@@ -413,7 +425,7 @@ function reviewDecision(run,{kind,text}){
   text=text.replaceAll('\r\n','\n')
   if(kind==='delegation'||kind==='enable'&&/插件　(?:writer|relay|client-a|client-b)\n/.test(text)){
     const suite=process.env.RMT_TEST_SUITE
-    const writer=kind==='enable'&&text.includes('插件　writer\n')&&suite==='operation-evidence'
+    const writer=kind==='enable'&&text.includes('插件　writer\n')&&['operation-evidence','agent-macro'].includes(suite)
     if(!reviewPipe||(!writer&&suite!=='delegation'))return false
     run.reviews.push({kind,text})
     if(kind==='enable')return true
@@ -434,7 +446,7 @@ function reviewDecision(run,{kind,text}){
     run.reviews.push({kind,text})
     return /^允许加载此插件代码？\n插件　label-(?:text|compact)\n内容指纹　[a-f0-9]{64}\n/.test(text)&&text.includes('mcp.json')
   }
-  if(reviewPipe&&kind==='enable'&&process.env.RMT_TEST_SUITE==='agent-delivery'&&text.includes('\n插件　plugin-agent\n')){
+  if(reviewPipe&&kind==='enable'&&['agent-delivery','agent-macro'].includes(process.env.RMT_TEST_SUITE)&&text.includes('\n插件　plugin-agent\n')){
     run.reviews.push({kind,text})
     return text.startsWith('允许在本机运行此服务？\n插件　plugin-agent\n提供服务　pluginagent v1\n')&&
       /\n内容指纹　[a-f0-9]{64}(\n|$)/.test(text)
@@ -598,6 +610,44 @@ async function launch({ home, port, readyTimeout = 20000, executable=exe, cwd=ro
       return ended
     },
   }
+}
+
+// Install the independently packaged Agent through the normal shell, including
+// the separate frontend and service choices and the native service review.
+export async function installAgent(ui){
+  const file=path.join(root,'dist','plugin-agent-1.2.0.zip')
+  assert.ok(existsSync(file),'请先运行 npm run package:plugin-trial')
+  const sha256=createHash('sha256').update(readFileSync(file)).digest('hex')
+  const selector=id=>(['enable','disable'].includes(id)?'.update-row[data-plugin="plugin-agent"] ':'')+'[data-role="updates'+(id?'-'+id:'')+'"]'
+  const q=id=>'document.querySelector('+JSON.stringify(selector(id))+')'
+  const click=async id=>{
+    const el=q(id)
+    await ui.wait(el+'?.getClientRects().length&&!'+el+'.disabled&&!'+el+'.closest("[inert]")')
+    await ui.eval(el+'.click();true')
+  }
+  const status=()=>ui.eval("import('./protocol.js').then(({request})=>request('updates.status',{})).then(r=>r.plugins.find(p=>p.name==='plugin-agent'))")
+  await ui.eval("document.querySelector('.workspace-tabs button')?.click();true")
+  if(await ui.eval('document.body.classList.contains("collapsed")'))await ui.eval('document.querySelector("[data-role=sidebar-toggle]").click();true')
+  await click()
+  await ui.wait('!!'+q('choose')+'&&!document.querySelector(".updates-body").inert')
+  const dom=await ui.send('DOM.getDocument')
+  const picker=await ui.send('DOM.querySelector',{nodeId:dom.result.root.nodeId,selector:selector('file')})
+  await ui.send('DOM.setFileInputFiles',{nodeId:picker.result.nodeId,files:[file]})
+  await ui.wait(q('trust')+'?.checked===false')
+  const preview=await ui.eval('document.querySelector(".updates-body").textContent')
+  assert.ok(preview.includes(sha256)&&preview.includes('plugin-agent'),preview)
+  await click('confirm')
+  await ui.wait('!!'+q('enable')+'&&!document.querySelector(".updates-body").inert')
+  assert.equal((await status()).enabled,false)
+  await click('enable')
+  await click('allow-frontend')
+  await click('allow-service')
+  await click('confirm')
+  await ui.wait('!!'+q('disable')+'&&!document.querySelector(".updates-body").inert')
+  await click('close')
+  const installed=await status()
+  assert.ok(installed.enabled&&installed.version==='1.2.0')
+  return {...installed,sha256}
 }
 
 async function setValue(client, selector, value, kind = 'input') {

@@ -19,16 +19,25 @@ partial class StudioPackages {
         "format 最多60字符且包含一个 {count}。根据上版和本次需求选择格式。"+
         "遇到重大取舍、额外权限、敏感数据、付费操作或不支持的功能，只返回 {\"ask\":\"需要用户决定的事项及影响\"}。不要返回代码。";
 
-    static object Plan(Dict p) {
+    static Uri ModelEndpoint(Dict p) {
         Uri url;
-        if(!Uri.TryCreate(Value(p,"endpoint") as string,UriKind.Absolute,out url)||
-            (url.Scheme!="https"&&!(url.Scheme=="http"&&(url.Host=="127.0.0.1"||url.Host=="localhost"||url.Host=="[::1]")))||
-            url.UserInfo!=""||url.Query!=""||url.Fragment!="")
-            return new {error="请使用 HTTPS 或本机 HTTP 完整地址，地址中不能带凭据、查询或片段。"};
+        Assert(Uri.TryCreate(Value(p,"endpoint") as string,UriKind.Absolute,out url)&&
+            (url.Scheme=="https"||url.Scheme=="http"&&(url.Host=="127.0.0.1"||url.Host=="localhost"||url.Host=="[::1]"))&&
+            url.UserInfo==""&&url.Query==""&&url.Fragment=="",
+            "请使用 HTTPS 或本机 HTTP 完整地址，地址中不能带凭据、查询或片段。");
+        return url;
+    }
+
+    static object Plan(Dict p) {
+        return Chat(ModelEndpoint(p),Value(p,"model"),Value(p,"key") as string,Instruction,
+            Json.Serialize(new {previous=Value(p,"previous"),request=Value(p,"prompt")}),plan=>new {plan});
+    }
+
+    static object Chat(Uri url,object model,string key,string instruction,string prompt,Func<Dict,object> accept) {
         var body=Utf.GetBytes(Json.Serialize(new {
-            model=Value(p,"model"),messages=new[]{
-                new {role="system",content=Instruction},
-                new {role="user",content=Json.Serialize(new {previous=Value(p,"previous"),request=Value(p,"prompt")})}
+            model,messages=new[]{
+                new {role="system",content=instruction},
+                new {role="user",content=prompt}
             }
         }));
         ServicePointManager.SecurityProtocol=SecurityProtocolType.SystemDefault;
@@ -36,10 +45,11 @@ partial class StudioPackages {
         req.Method="POST";
         req.ContentType="application/json; charset=utf-8";
         req.AllowAutoRedirect=false;
+        req.AllowWriteStreamBuffering=false;
+        req.KeepAlive=false;
         req.Timeout=35000;
         req.ReadWriteTimeout=10000;
         if(url.IsLoopback)req.Proxy=null;
-        string key=Value(p,"key") as string;
         if(!String.IsNullOrEmpty(key))req.Headers[HttpRequestHeader.Authorization]="Bearer "+key;
         req.ContentLength=body.Length;
         try {
@@ -57,7 +67,7 @@ partial class StudioPackages {
                     var data=Json.Deserialize<Dict>(Utf.GetString(buf.ToArray()));
                     var choices=(System.Collections.IList)data["choices"];
                     var msg=(Dict)((Dict)choices[0])["message"];
-                    return new {plan=Json.Deserialize<Dict>((string)msg["content"])};
+                    return accept(Json.Deserialize<Dict>((string)msg["content"]));
                 }
             }
         } catch(WebException e) {
@@ -65,7 +75,7 @@ partial class StudioPackages {
                 return new {error=response==null?"模型连接失败或超时，请检查服务和网络。":
                     "模型不可用，HTTP "+(int)response.StatusCode+"。请核对地址、模型、密钥和额度。"};
             }
-        } catch(Exception) { return new {error="模型返回格式错误，需要 Chat Completions 和 JSON 显示方案。"}; }
+        } catch(Exception) { return new {error="模型返回格式错误，需要 Chat Completions 和 JSON 方案。"}; }
     }
 
     static object Build(Dict files) {
@@ -99,8 +109,23 @@ partial class StudioPackages {
         Console.SetIn(new StreamReader(Console.OpenStandardInput(),Utf));
         Console.SetOut(new StreamWriter(Console.OpenStandardOutput(),Utf){AutoFlush=true});
         var hello=Json.Deserialize<Dict>(Console.ReadLine());
-        if(!Object.Equals(Value(hello,"api"),1)||!Object.Equals(Value(hello,"service"),"pluginagent"))return;
-        Reply(new {op="ready",api=1,service="pluginagent"});
+        if(!Object.Equals(Value(hello,"api"),1)||!Object.Equals(Value(hello,"service"),"pluginagent")||
+           !Object.Equals(Value(hello,"version"),1)||!Object.Equals(Value(hello,"registration"),1))return;
+        var methods=new Dictionary<string,Func<Dict,string,object>>{
+            {"project",(p,scope)=>Continue(p)},
+            {"plan",(p,scope)=>Plan(p)},
+            {"build",(p,scope)=>Build(Value(p,"files") as Dict)},
+            {"stop",(p,scope)=>{StopTrial();return true;}},
+            {"macroDraft",(p,scope)=>MacroDraft(p)},
+            {"macroExplain",(p,scope)=>MacroExplain(p)},
+            {"macroPreview",MacroPreview},
+            {"macroSend",(p,scope)=>ConsumePreview(p,scope,true)},
+            {"macroCancel",(p,scope)=>ConsumePreview(p,scope,false)}
+        };
+        Reply(new {op="ready",api=1,service="pluginagent",version=1,registration=new {
+            api=1,contractId="rmt.pluginagent/v1",digest=AgentDigest,methods=methods.Keys,
+            hooks=new[]{"idle","hide","background"}
+        }});
         try {
             string line;
             while((line=Console.ReadLine())!=null){
@@ -111,14 +136,17 @@ partial class StudioPackages {
                 var p=Value(msg,"params") as Dict;
                 object value;
                 try {
-                    switch(Value(msg,"method") as string){
-                        case "pluginagent.project": value=Continue(p);break;
-                        case "pluginagent.plan": value=Plan(p);break;
-                        case "pluginagent.build": value=Build(Value(p,"files") as Dict);break;
-                        case "pluginagent.stop": StopTrial();value=true;break;
+                    string method=Value(msg,"method") as string;
+                    switch(method){
                         case "runtime.idle": value=child==null;break;
                         case "runtime.hide": case "runtime.background": value=null;break;
-                        default: throw new InvalidDataException();
+                        default:
+                            const string prefix="pluginagent.";
+                            Func<Dict,string,object> handler;
+                            if(method==null||!method.StartsWith(prefix,StringComparison.Ordinal)||
+                               !methods.TryGetValue(method.Substring(prefix.Length),out handler))throw new InvalidDataException();
+                            value=handler(p,Value(msg,"callerScope") as string);
+                            break;
                     }
                 } catch(InvalidDataException e) {
                     value=new {error=e.Message};

@@ -408,6 +408,7 @@ crate::native::service_methods! {
         HeadlessStart => "headlessStart",
         HeadlessStatus => "headlessStatus",
         RecentOperations => "recentOperations",
+        StepOperations => "stepOperations",
         Pause => "pause",
         PauseTriggers => "pauseTriggers",
         Permission => "permission",
@@ -870,6 +871,10 @@ impl Manager {
             Operation::RecentOperations => {
                 let (stamp, storage_id) = self.access.history_identity();
                 Ok(json!({"runIds":operation_history::recent(root,stamp,storage_id)?}))
+            }
+            Operation::StepOperations => {
+                let (stamp, storage_id) = self.access.history_identity();
+                operation_history::step_operations(root, stamp, storage_id, params)
             }
             Operation::Evidence => self.operation_evidence(root, registry, params),
             Operation::HeadlessTasks => Ok(json!({"plans": self.headless_plans()})),

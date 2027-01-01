@@ -25,7 +25,11 @@ test('the independently shipped v1 editor only needs core operations and a singl
   assert.deepEqual(contract.requires,['macro.v1'])
   assert.deepEqual(editor.frontend.requiresServices,{macro:1})
   assert.equal(editor.frontend.uses?.ai,undefined)
-  assert.deepEqual(editor.frontend.servicePermissions,{macro:['macro.v1','macro.assistance','macro.disclose','macro.recordingDrafts']})
+  assert.deepEqual(editor.frontend.uses,{pluginagent:1})
+  assert.deepEqual(editor.frontend.servicePermissions,{
+    macro:['macro.v1','macro.assistance','macro.disclose','macro.recordingDrafts'],
+    pluginagent:['pluginagent.macro','pluginagent.macroModel']
+  })
   assert.deepEqual(new Set(editor.frontend.requiredOperations.macro),new Set(required))
   assert.ok(service.requires.capabilities.includes('services.shapes.v2'))
   const minimal=features(new Set(required))
@@ -33,6 +37,21 @@ test('the independently shipped v1 editor only needs core operations and a singl
   for(const op of ['run','stop','stopAll','put','writeStatus','backupDraft']){
     assert.ok(required.includes(op),op)
   }
+})
+
+test('可选 Agent 分开授予本机建议和逐次外发，宏工作区无项目权限',()=>{
+  const {contract}=manifest('plugin-agent').runtimeService
+  assert.equal(contract.contractId,'rmt.pluginagent/v1')
+  const {operations}=contract
+  const [local,model]=editor.frontend.servicePermissions.pluginagent
+  const allowed=permission=>Object.keys(operations).filter(name=>
+    (operations[name].requires??contract.requires).includes(permission)).sort()
+  assert.deepEqual(allowed(local),['macroDraft','macroExplain'])
+  assert.deepEqual(allowed(model),['macroCancel','macroPreview','macroSend'])
+  assert.equal(operations.macroSend.approval.kind,'prepared')
+  assert.equal(operations.macroSend.approval.from,'macroPreview')
+  assert.deepEqual(Object.keys(operations.macroSend.params.properties),['ticket'])
+  assert.deepEqual(Object.keys(operations.macroExplain.params.properties),['state'])
 })
 
 test('only optional assistance needs the extra scope and capture keeps a separate native review',()=>{

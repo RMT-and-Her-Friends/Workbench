@@ -65,7 +65,14 @@ fn dispatch_registers_all_core_methods_without_requiring_optional_features() {
         .filter(|&name| operations[name]["optional"] != true)
         .collect();
     let core = handshake(&minimal).unwrap();
-    for name in ["catalog", "restore", "record", "pause", "debug"] {
+    for name in [
+        "catalog",
+        "restore",
+        "record",
+        "pause",
+        "debug",
+        "stepOperations",
+    ] {
         assert!(!core.supports(name, &operations[name]));
     }
     assert!(core.supports("run", &operations["run"]));
@@ -205,6 +212,8 @@ fn save_recover_and_reconcile_through_the_declared_wire_shapes() {
     )
     .unwrap();
     call("running", json!({"id":"missing"})).unwrap();
+    let step = json!({"ownerId":"demo","nodeId":"post","plugin":"demo","server":"demo/test","rawName":"write"});
+    assert_eq!(call("stepOperations", step).unwrap(), json!({"runs":[]}));
     call("dismissReview", json!({"ticket":"old"})).unwrap();
     assert_eq!(
         call("pauseTriggers", json!({"paused":true})).unwrap()["paused"],
@@ -243,6 +252,8 @@ fn malformed_writes_controls_and_replies_do_not_cross_the_wire() {
         ("run", "result", json!({"started":true})),
         ("stop", "params", json!({"macroId":"m"})),
         ("stop", "result", json!(true)),
+        ("stepOperations", "params", json!({"nodeId":"write"})),
+        ("stepOperations", "result", json!({"runs":[{"taskId":"t"}]})),
         ("pause", "params", json!({"id":"one","paused":1})),
         ("debug", "params", json!({"id":"one","action":"step"})),
         ("repair", "params", json!({"id":"one","action":"retry"})),

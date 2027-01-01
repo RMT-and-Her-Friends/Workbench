@@ -1,6 +1,7 @@
 import {h} from '../../sdk/core.js'
 import {openPluginUpdates,detail,notify} from '../../sdk/workspace.js'
 import {button,dialog} from './steps.js'
+import {explainCondition} from './task-provider.js'
 
 export const actions={missing:'安装插件…',disabled:'前往启用',offline:'查看服务',changed:'查看版本',
   incompatible:'查看要求',unavailable:'查看版本',unknown:'查看插件',scope:'查看插件',
@@ -58,7 +59,7 @@ export function showAutomations(rows,{labels,reveal,recheck,revoke}){
   }
 }
 
-export function showDependencies(issues,{permissions,reveal,checkTools,labels,recheck}){
+export function showDependencies(issues,{permissions,reveal,checkTools,labels,recheck,reviewStep,openMacroAgent}){
   const status=h('p','','请先处理以下依赖。复检不会运行宏。')
   status.role='status'
   const list=h('div','ma-selection')
@@ -87,6 +88,14 @@ export function showDependencies(issues,{permissions,reveal,checkTools,labels,re
       const body=h('div','',locationLabel(entry,labels),h('p','',h('bdi','',target)))
       if(plugin)body.append(h('bdi','mp-key',[plugin,server,name].join(' / ')))
       if(!passed)body.append(h('strong','ma-warning',entry.issue),h('p','',entry.reason))
+      if(!passed&&['blocked','disabled','changed'].includes(state)){
+        if(openMacroAgent)body.append(explainCondition('dependency',state,button,openMacroAgent))
+        if(reviewStep)body.append(button('dependency-history','核对此步骤的历史写入',()=>{
+          // Both views share the dialog. Wait for its pending close event.
+          d.addEventListener('close',()=>reviewStep(entry),{once:true})
+          d.close()
+        }))
+      }
       const locate=button('dependency-locate','返回步骤',()=>{
         d.close()
         reveal(owner,nodeId)

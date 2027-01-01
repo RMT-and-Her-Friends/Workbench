@@ -1,12 +1,19 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "plugin-agent",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "displayName": "插件开发 Agent",
-  "description": "用模型创建与修改任务计数插件。在本机保存源码和 ZIP，使用独立工作台试运行。",
+  "description": "创建与修改任务计数插件，在独立工作台试运行。为宏编辑器提供归档草稿和故障建议，可选用模型。",
   "extensions": {
     "local.rmt.workbench": {
-      "requires": {"host": ">=1.2.0, <2.0.0", "capabilities": ["sdk.workspace.v3","services.capabilities.v1","services.operations.v1"]},
+      "requires": {
+        "host": ">=1.2.0, <2.0.0",
+        "capabilities": [
+          "sdk.workspace.v3","services.capabilities.v1","services.operations.v1",
+          "services.registration.v1","services.shapes.v2",
+          "services.callerScope.v1","services.approvals.v1","services.prepared.v1"
+        ]
+      },
       "frontend": {
         "api": 1,
         "layout": true,
@@ -23,6 +30,7 @@
         "provides":{"pluginagent":1},
         "permissions":[],
         "contract":{
+          "contractId":"rmt.pluginagent/v1",
           "requires":["pluginagent.project"],
           "operations":{
             "project":{
@@ -37,7 +45,51 @@
             },
             "plan":{"requires":["pluginagent.model"],"write":true,"timeout":60000},
             "build":{"requires":["pluginagent.project"],"write":true,"timeout":60000},
-            "stop":{"requires":["pluginagent.project"],"write":true,"timeout":20000}
+            "stop":{"requires":["pluginagent.project"],"write":true,"timeout":20000},
+            "macroDraft":{
+              "requires":["pluginagent.macro"],
+              "params":{"type":"object","properties":{"prompt":{"type":"string"}},"required":["prompt"],"maxProperties":1},
+              "result":{"anyOf":[
+                {"type":"object","properties":{"plan":{"type":"object","properties":{"name":{"type":"string"},"time":{"type":"string"}},"required":["name","time"],"maxProperties":2}},"required":["plan"],"maxProperties":1},
+                {"type":"object","properties":{"error":{"type":"string"}},"required":["error"],"maxProperties":1}
+              ]}
+            },
+            "macroExplain":{
+              "requires":["pluginagent.macro"],
+              "params":{"type":"object","properties":{"state":{"type":"string","enum":["blocked","disabled","unknown","changed","failed"]}},"required":["state"],"maxProperties":1},
+              "result":{"type":"object","properties":{"advice":{"type":"string"}},"required":["advice"],"maxProperties":1}
+            },
+            "macroPreview":{
+              "requires":["pluginagent.macroModel"],
+              "params":{
+                "type":"object","required":["prompt","endpoint","model"],"maxProperties":4,
+                "properties":{"prompt":{"type":"string"},"endpoint":{"type":"string"},"model":{"type":"string"},"key":{"type":"string"}}
+              },
+              "result":{"anyOf":[
+                {"type":"object","properties":{"review":{
+                  "type":"object","required":["ticket","summary"],"maxProperties":2,
+                  "properties":{"ticket":{"type":"string"},"summary":{"type":"array","items":{"type":"string"}}}
+                }},"required":["review"],"maxProperties":1},
+                {"type":"object","properties":{"error":{"type":"string"}},"required":["error"],"maxProperties":1}
+              ]}
+            },
+            "macroSend":{
+              "requires":["pluginagent.macroModel"],"write":true,"timeout":60000,
+              "approval":{"kind":"prepared","from":"macroPreview","notice":"仅向以下接收方发送本次需求和固定说明，可能产生模型费用。不会保存或运行宏。"},
+              "params":{"type":"object","properties":{"ticket":{"type":"string"}},"required":["ticket"],"maxProperties":1},
+              "result":{"anyOf":[
+                {"type":"object","properties":{"plan":{"type":"object","properties":{"name":{"type":"string"},"time":{"type":"string"}},"required":["name","time"],"maxProperties":2}},"required":["plan"],"maxProperties":1},
+                {"type":"object","properties":{"error":{"type":"string"}},"required":["error"],"maxProperties":1}
+              ]}
+            },
+            "macroCancel":{
+              "requires":["pluginagent.macroModel"],
+              "params":{"type":"object","properties":{"ticket":{"type":"string"}},"required":["ticket"],"maxProperties":1},
+              "result":{"anyOf":[
+                {"type":"boolean"},
+                {"type":"object","properties":{"error":{"type":"string"}},"required":["error"],"maxProperties":1}
+              ]}
+            }
           }
         }
       }

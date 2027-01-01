@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "rmt-macro",
-  "version": "1.18.0",
+  "version": "1.19.0",
   "displayName": "宏",
   "description": "编辑、调试和运行宏，管理宏库与自动触发。",
   "extensions": {
@@ -72,6 +72,8 @@
           "action-defaults.js",
           "action-links.js",
           "action.js",
+          "agent-archive.js",
+          "agent-draft.js",
           "array-rows.js",
           "assist-plan.js",
           "assist.js",
@@ -139,6 +141,7 @@
           "tasks.warn",
           "tasks.alert"
         ],
+        "uses": {"pluginagent":1},
         "requiresServices": {
           "macro": 1
         },
@@ -165,6 +168,7 @@
           "macro": "ready"
         },
         "servicePermissions": {
+          "pluginagent": ["pluginagent.macro","pluginagent.macroModel"],
           "macro": [
             "macro.v1",
             "macro.assistance",

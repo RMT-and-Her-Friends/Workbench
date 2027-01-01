@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "rmt-macro-service",
-  "version": "1.17.0",
+  "version": "1.18.0",
   "displayName": "宏服务",
   "description": "宏库、录制、触发器和执行引擎。",
   "extensions": {
@@ -1309,6 +1309,25 @@
               "optional": true,
               "params": {"type":"object","properties":{},"maxProperties":0},
               "result": {"type":"object","properties":{"runIds":{"type":"array","items":{"type":"string"}}},"required":["runIds"]}
+            },
+            "stepOperations": {
+              "optional": true,
+              "params": {
+                "type":"object",
+                "properties":{
+                  "ownerId":{"type":"string"},"nodeId":{"type":"string"},
+                  "plugin":{"type":"string"},"server":{"type":"string"},"rawName":{"type":"string"}
+                },
+                "required":["ownerId","nodeId","plugin","server","rawName"],"maxProperties":5
+              },
+              "result": {
+                "type":"object",
+                "properties":{"runs":{"type":"array","items":{
+                  "type":"object","properties":{"runId":{"type":"string"},"taskId":{"type":"string"}},
+                  "required":["runId"],"maxProperties":2
+                }}},
+                "required":["runs"],"maxProperties":1
+              }
             },
             "operationEvidence": {
               "optional": true,
