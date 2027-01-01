@@ -170,19 +170,59 @@ pub(super) fn read(
     Ok(rows.into_iter().map(|row| json!(row)).collect())
 }
 
-pub(super) fn recent(root: &Path, stamp: &str, storage_id: &str) -> Result<Vec<String>, String> {
+fn matching_runs<T>(
+    root: &Path,
+    stamp: &str,
+    storage_id: &str,
+    select: impl Fn(String, &[Record]) -> Option<T>,
+) -> Result<Vec<T>, String> {
     let mut runs = vec![];
     for (_, path) in files(root)?.into_iter().take(KEEP) {
         if let Ok((run, rows)) = load(&path, stamp, storage_id)
-            && rows.iter().any(|r| r.state != "success")
+            && let Some(selected) = select(run, &rows)
         {
-            runs.push(run);
+            runs.push(selected);
             if runs.len() == 10 {
                 break;
             }
         }
     }
     Ok(runs)
+}
+
+pub(super) fn recent(root: &Path, stamp: &str, storage_id: &str) -> Result<Vec<String>, String> {
+    matching_runs(root, stamp, storage_id, |run, rows| {
+        rows.iter().any(|r| r.state != "success").then_some(run)
+    })
+}
+
+// A blocked preflight has no run of its own. Look up earlier uses of this
+// step, including successful writes, before applying the ten-run limit.
+pub(super) fn step_operations(
+    root: &Path,
+    stamp: &str,
+    storage_id: &str,
+    params: &Value,
+) -> Result<Value, String> {
+    let owner = super::key(&params["ownerId"])?;
+    let node = super::key(&params["nodeId"])?;
+    let field = |k: &str| params[k].as_str().filter(|s| !s.is_empty()).ok_or(FAILED);
+    let (plugin, server, name) = (field("plugin")?, field("server")?, field("rawName")?);
+    let runs = matching_runs(root, stamp, storage_id, |run, rows| {
+        let row = rows.iter().find(|r| {
+            r.owner_id == owner
+                && r.node_id == node
+                && r.plugin == plugin
+                && r.server == server
+                && r.raw_name == name
+        })?;
+        let mut item = json!({"runId":run});
+        if let Some(id) = &row.task_id {
+            item["taskId"] = json!(id);
+        }
+        Some(item)
+    })?;
+    Ok(json!({"runs":runs}))
 }
 
 // A small append to an already open file per observation. Avoid a synced
@@ -559,8 +599,53 @@ mod tests {
         assert!(rows[0]["parameters"].as_str().unwrap().contains("text"));
         assert!(check_new(root, &run, (&stamp, &storage)).is_err());
         assert!(recent(root, &stamp, &storage).unwrap().is_empty());
+        let step = json!({"ownerId":"child","nodeId":"post","plugin":"demo","server":"demo/test","rawName":"write"});
+        let found = step_operations(root, &stamp, &storage, &step).unwrap();
+        crate::contract_tests::validate("stepOperations", "result", &found);
+        assert_eq!(found, json!({"runs":[{"runId":run}]}));
+        for key in ["ownerId", "nodeId", "plugin", "server", "rawName"] {
+            let mut other = step.clone();
+            other[key] = json!("other");
+            assert_eq!(
+                step_operations(root, &stamp, &storage, &other).unwrap(),
+                json!({"runs":[]})
+            );
+        }
         let original = fs::read_to_string(&files(root).unwrap()[0].1).unwrap();
         assert!(!original.contains("sensitive"));
+    }
+
+    #[test]
+    fn step_history_filters_before_limiting_and_preserves_task_identity() {
+        let Temp(ref root) = Temp::new();
+        let _scope = crate::trace::enter_scope("child");
+        let spec = json!({"plugin":"demo","server":"demo/test","rawName":"write"});
+        for n in 0..22 {
+            let mut h = History::new((root, "service", "home"), &format!("r{n}"), Arc::default());
+            h.task_id = Some(format!("t{n}"));
+            h.node_id = if n < 12 { "post" } else { "other" }.into();
+            h.not_sent(&spec).unwrap();
+            h.not_sent(&spec).unwrap();
+        }
+        let step = json!({"ownerId":"child","nodeId":"post","plugin":"demo","server":"demo/test","rawName":"write"});
+        let found = step_operations(root, "service", "home", &step).unwrap();
+        crate::contract_tests::validate("stepOperations", "result", &found);
+        let runs = found["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 10);
+        let mut seen = std::collections::HashSet::new();
+        for item in runs {
+            let run = item["runId"].as_str().unwrap();
+            assert!(seen.insert(run));
+            let n = run[1..].parse::<u32>().unwrap();
+            assert!(n < 12);
+            assert_eq!(item["taskId"], format!("t{n}"));
+        }
+        for (stamp, storage) in [("other", "home"), ("service", "copy")] {
+            assert_eq!(
+                step_operations(root, stamp, storage, &step).unwrap(),
+                json!({"runs":[]})
+            );
+        }
     }
 
     #[test]

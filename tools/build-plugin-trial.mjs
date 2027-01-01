@@ -7,6 +7,7 @@ import {workspaceAssets} from './build/workspace-assets.mjs'
 import {packageUI} from './stage-plugins.mjs'
 import {machine,runtimeFiles} from './build/windows-runtime.mjs'
 import {zipFiles} from './plugin-kit/zip.mjs'
+import {contractDigest} from '../sdk/service.mjs'
 
 if(process.platform!=='win32')throw Error('真实试运行需要 Windows 和 WebView2')
 const root=fileURLToPath(new URL('../',import.meta.url))
@@ -47,8 +48,12 @@ zipFiles(work,path.join(dist,'plugin-studio-'+doc.version+'.zip'),[...files,'bin
 const agent=path.join(root,'packs/plugin-agent')
 const project=path.join(output,'agent')
 mkdirSync(path.join(project,'bin'),{recursive:true})
-compile(path.join(project,'bin/agent.exe'),['/main:AgentEntry',path.join(agent,'Agent.cs'),path.join(agent,'Projects.cs')])
 const manifestAgent=JSON.parse(readFileSync(path.join(agent,'plugin.json')))
+const contract=manifestAgent.extensions['local.rmt.workbench'].runtimeService.contract
+const registration=path.join(output,'AgentContract.cs')
+writeFileSync(registration,'partial class StudioPackages { const string AgentDigest="'+contractDigest(contract)+'"; }\n')
+compile(path.join(project,'bin/agent.exe'),['/main:AgentEntry','/r:System.Runtime.Caching.dll',registration,
+  path.join(agent,'Agent.cs'),path.join(agent,'MacroDraft.cs'),path.join(agent,'Projects.cs')])
 const sources=['plugin.json','layout.html','style.css','main.js',...manifestAgent.extensions['local.rmt.workbench'].frontend.modules]
 const shared=workspaceAssets(agent,manifestAgent.extensions['local.rmt.workbench'].frontend)
 for(const file of sources)writeFileSync(path.join(project,file),shared.get(file)??readFileSync(path.join(agent,file)))

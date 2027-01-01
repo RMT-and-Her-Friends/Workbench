@@ -8,7 +8,7 @@ import {copyFileSync,existsSync,mkdirSync,mkdtempSync,readdirSync,readFileSync,r
 import os from 'node:os'
 import path from 'node:path'
 import {createInterface} from 'node:readline'
-import {launch,until} from '../helpers/windows.mjs'
+import {installAgent,launch,until} from '../helpers/windows.mjs'
 
 assert.match(process.env.RMT_ARCHITECTURE_DESKTOP||'',/^RmtArchitecture-/)
 assert.equal(process.env.RMT_REVIEW_FIXTURES,'1')
@@ -114,10 +114,6 @@ async function receive(label,port,withTasks){
   }
   async function toggle(name,enable){
     await click(row(name)+role(enable?'updates-enable':'updates-disable'))
-    if(enable&&name==='plugin-agent'){
-      await button('updates-allow-frontend')
-      await button('updates-allow-service')
-    }
     if(enable)await button('updates-confirm')
     await ui.wait('!!'+q(row(name)+role(enable?'updates-disable':'updates-enable'))+' && !'+q('.updates-body')+'.inert')
     await button('updates-close')
@@ -152,9 +148,7 @@ async function receive(label,port,withTasks){
     }
     if(withTasks&&builtin){
       const {develop}=await import('./agent-project.mjs')
-      const archive=path.resolve('dist/plugin-agent-1.1.0.zip')
-      evidence.agent=digest(archive)
-      await install('plugin-agent',archive,evidence.agent)
+      evidence.agent=(await installAgent(ui)).sha256
       await develop({ui,zip,run,trial,evidence,installControl:async()=>{
         await ui.eval("document.querySelector('.workspace-tabs button').click();true")
         evidence.zip=digest(zip)

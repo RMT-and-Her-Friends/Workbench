@@ -5,8 +5,9 @@ import {createHash} from 'node:crypto'
 import {mkdir,mkdtemp,readdir,readFile,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import {pathToFileURL} from 'node:url'
 import {installWriter} from '../fixtures/writer-package.mjs'
-import {getTargets,launch,promptMacroTools,setValue,trustFixtureMacro,until} from '../helpers/windows.mjs'
+import {getTargets,installAgent,launch,promptMacroTools,setValue,trustFixtureMacro,until} from '../helpers/windows.mjs'
 
 const output=path.resolve('dist/operation-evidence')
 const rows=(file='rows')=>readFile(path.join(fixtureData(home,'writer'),file),'utf8')
@@ -38,7 +39,7 @@ async function close(){
   assert.equal(result.code,0)
 }
 
-async function setup(jsonl){
+async function setup(jsonl,withAgent){
   await installWriter(home,{},{jsonl})
   await fresh()
   tool=await app.main.eval("import('./protocol.js').then(async({request})=>{"+
@@ -50,6 +51,7 @@ async function setup(jsonl){
   const binding=await ui("import('./protocol.js').then(({request})=>request('macro.catalog',{}))")
   const {macroDefinition}=binding.find(row=>row.definition===tool.definition)
   assert.ok(macroDefinition)
+  if(withAgent)await installAgent(app.main)
   await close()
   // Stored steps use the catalog identity, including a qualified server ID.
   const step={kind:'tool',id:'write',plugin:tool.plugin,server:tool.server,rawName:tool.rawName,definition:macroDefinition,
@@ -148,11 +150,11 @@ async function details(row){
   return rendered
 }
 
-async function editAndRevoke(){
+async function editAndRevoke(original){
   await click('operation-locate')
   const field='.mc-steps [data-node-id=write] [data-param=text]'
   await wait(query(field)+'?.getClientRects().length')
-  assert.equal(await ui(query(field)+'.value'),'original line')
+  assert.equal(await ui(query(field)+'.value'),original)
   await setValue(page,field,'edited line')
   await ui(query(role('macro-save'))+'.click();true')
   await until('已保存修改后的参数',async()=>{
@@ -173,11 +175,61 @@ async function editAndRevoke(){
 }
 
 async function checkOriginal(runId,original){
-  const row=await operation(runId,'applied')
+  const row=await operation(runId,original.effect)
   for(const key of ['operationId','sourceStamp','definition','argumentsDigest','parameters','target'])
     assert.equal(row[key],original[key],key)
   assert.match(row.current,/参数设置已修改/)
   return row
+}
+
+async function diagnoseBlocked({runId,taskId,row},withAgent){
+  const digest=async file=>createHash('sha256').update(await readFile(file)).digest('hex')
+  const permissions=async()=>({
+    tools:await digest(path.join(home,'plugins.permissions.json')),
+    macros:await digest(macroFile(home,'access.json')),
+    library:await digest(macroFile(home,'library.json'))
+  })
+  await wait("import('./protocol.js').then(async({request})=>(await request('macro.catalog',{})).some(t=>t.definition==="+JSON.stringify(tool.definition)+"))")
+  const before=await permissions()
+  await ui(`import('./protocol.js').then(({runtimeEvents})=>{
+    window.starts=0
+    runtimeEvents.addEventListener('macro.hotkey',()=>starts++)
+  })`)
+  await click('macro-menu')
+  await click('macro-dependencies')
+  const blocked=query(role('run-dependencies')+' [data-state="blocked"]')
+  await wait(blocked+'?.getClientRects().length')
+  const problem=await ui(blocked+'.innerText')
+  for(const part of ['第 1 步','writer','append','工具已禁用'])assert.ok(problem.includes(part),problem)
+  const advice={}
+  async function explain(source,expected){
+    await click(source+'-explain')
+    const text=await until(source+' 处理建议',async()=>{
+      const value=await ui(query(role(source+'-advice'))+'?.innerText')
+      return expected.test(value)&&value
+    })
+    advice[source]=text
+  }
+  if(withAgent)await explain('dependency',/工具已禁用.*核对/)
+  await click('dependency-history')
+  const current=await checkOriginal(runId,row)
+  const result=await details(current)
+  assert.equal(await ui(query(role('operation-run-id'))+'.value'),runId)
+  const {ownerId,nodeId,plugin,server,rawName}=row
+  const step={ownerId,nodeId,plugin,server,rawName}
+  const lookup=p=>ui("import('./protocol.js').then(({request})=>request('macro.stepOperations',"+JSON.stringify(p)+"))")
+  assert.deepEqual((await lookup(step)).runs,[{runId,taskId}])
+  assert.deepEqual((await lookup({...step,nodeId:'next'})).runs,[])
+  if(withAgent)await explain('operation',/结果未知.*核对.*重复执行/)
+  await click('operation-locate')
+  const field=query('.mc-steps [data-node-id=write] [data-param=text]')
+  await wait(field+'?.getClientRects().length')
+  assert.equal(await ui(field+'.value'),'edited line')
+  const after=await permissions()
+  assert.deepEqual(after,before,'核对原操作不能修改宏或授权')
+  const starts=await ui('window.starts')
+  assert.equal(starts,0)
+  return {problem,advice,result,before,after,starts}
 }
 
 async function evidence(jsonl,operationId){
@@ -231,10 +283,10 @@ async function deniedAndPartial(){
   return {notSent:{...notSent,attempts:0},partial:{...partial,delivery,attempts:1,missingBytes:5}}
 }
 
-async function scenario(jsonl){
+async function scenario(jsonl,withAgent=false){
   home=await mkdtemp(path.join(os.tmpdir(),'rmt-operation-evidence-'))
   try{
-    await setup(jsonl)
+    await setup(jsonl,withAgent)
     await openMacro()
     if(jsonl==='partial')return await deniedAndPartial()
     const report=await run(jsonl?'applied':'unknown')
@@ -248,7 +300,7 @@ async function scenario(jsonl){
       assert.match(row.parameters,/text.*13 字符/)
       assert.ok(!row.parameters.includes('original line'))
       assert.ok(!JSON.stringify(row).includes(nonce))
-      await editAndRevoke()
+      await editAndRevoke('original line')
       assert.equal(await history(),taskId)
       const changed=await checkOriginal(runId,row)
       await details(changed)
@@ -258,17 +310,18 @@ async function scenario(jsonl){
     }else{
       assert.equal(original,'macro\n')
       assert.match(row.evidence,/提供方自报未生效/)
+      await editAndRevoke('macro')
     }
     await close()
     const {index,delivery}=await evidence(jsonl,row.operationId)
     await fresh()
+    if(await ui('document.body.classList.contains("collapsed")'))await click('sidebar-toggle')
     if(jsonl){
-      if(await ui('document.body.classList.contains("collapsed")'))await click('sidebar-toggle')
       await click('operation-recent')
       const latest=await checkOriginal(runId,row)
       report.afterRestart=await details(latest)
       assert.equal(await ui(query(role('operation-run-id'))+'.value'),runId)
-    }
+    }else report.afterRestart=await diagnoseBlocked(report,withAgent)
     await close()
     assert.deepEqual((await evidence(jsonl,row.operationId)).index,index,'重启后不得新增或修改操作回执')
     assert.equal(await rows(file),original)
@@ -287,7 +340,13 @@ async function scenario(jsonl){
   }
 }
 
-const denyEffect=await scenario(false),disconnect=await scenario(true),{notSent,partial}=await scenario('partial')
-await mkdir(output,{recursive:true})
-await writeFile(path.join(output,'evidence.json'),JSON.stringify({windows:os.release(),node:process.version,denyEffect,disconnect,notSent,partial},null,2)+'\n')
-console.log('通过：未发出、已生效、部分生效、结果未知均可从任务历史核对，改参、撤权和重启后仍只有一次写入')
+// The default suite also verifies that looking up the original run works
+// without the optional Agent package. The Agent suite uses a new profile.
+export const diagnoseWrite=()=>scenario(false,true)
+
+if(import.meta.url===pathToFileURL(process.argv[1]).href){
+  const denyEffect=await scenario(false),disconnect=await scenario(true),{notSent,partial}=await scenario('partial')
+  await mkdir(output,{recursive:true})
+  await writeFile(path.join(output,'evidence.json'),JSON.stringify({windows:os.release(),node:process.version,denyEffect,disconnect,notSent,partial},null,2)+'\n')
+  console.log('通过：未发出、已生效、部分生效、结果未知均可从任务历史核对，改参、撤权和重启后仍只有一次写入')
+}

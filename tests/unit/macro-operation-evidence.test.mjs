@@ -48,7 +48,7 @@ class Element extends EventTarget {
   remove(){this.replaceChildren()}
   close(){this.open=false;this.dispatchEvent(new Event('close'))}
 }
-function panel(t,request,record=task){
+function panel(t,request,record=task,options={}){
   const old=globalThis.document
   t.after(()=>{if(old)globalThis.document=old;else delete globalThis.document})
   globalThis.document={createElement:()=>new Element()}
@@ -57,7 +57,7 @@ function panel(t,request,record=task){
     request,dialog(title,content){d.open=true;d.append(content);return d},
     button(role,label,onclick){return Object.assign(new Element(),{dataset:{role},onclick})},
     owner:id=>id==='child'?{kind:'macro',name:'子宏',steps:[{kind:'group',body:[{id:'write'}]}]}:null,
-    reveal:(...args)=>locations.push(args)
+    reveal:(...args)=>locations.push(args),...options
   })
   return {loaded,d,locations,find:key=>d.find('operation-'+key)}
 }
@@ -133,4 +133,56 @@ test('关闭核对窗口后到达的历史列表不会触发查询',async t=>{
   pending.resolve({runIds:['late']})
   await loaded
   assert.deepEqual(calls,['macro.recentOperations'])
+})
+
+const step={owner:'child',nodeId:'write',plugin:'writer',server:'writer/local',name:'append',
+  issue:'工具已禁用',state:'blocked',policy:{tool:'local-only'}}
+
+test('禁用工具只核对该子宏和工具的原写入，选定运行后保留任务号，Agent 只收到状态',async t=>{
+  const calls=[],explanations=[]
+  const openMacroAgent=async()=>({
+    async call(...args){explanations.push(args);return {advice:'先核对原目标。'}}
+  })
+  const {loaded,find,d}=panel(t,async(method,params)=>{
+    calls.push([method,params])
+    if(method==='macro.stepOperations')return {runs:[{runId:'later',taskId:'two'},{runId:'earlier',taskId:'one'}]}
+    const other=['ownerId','nodeId','plugin','server','rawName'].map(k=>({...row,[k]:'wrong',target:'其他步骤'}))
+    return {rows:[...other,{...row,operationId:params.runId}]}
+  },null,{step,openMacroAgent})
+  await loaded
+  assert.match(d.textContent,/工具已禁用.*本次检查没有运行宏/)
+  assert.doesNotMatch(d.textContent,/其他步骤/)
+  assert.equal(find('item').dataset.operationId,'later')
+  const choice=find('run-id')
+  choice.value='earlier'
+  await choice.onchange()
+  assert.equal(find('item').dataset.operationId,'earlier')
+  assert.deepEqual(explanations,[])
+  await find('explain').onclick()
+  assert.equal(find('advice').textContent,'先核对原目标。')
+  assert.deepEqual(explanations,[['macroExplain',{state:'unknown'}]])
+  assert.deepEqual(calls,[
+    ['macro.stepOperations',{ownerId:'child',nodeId:'write',plugin:'writer',server:'writer/local',rawName:'append'}],
+    ['macro.operationEvidence',{runId:'later',taskId:'two'}],
+    ['macro.operationEvidence',{runId:'earlier',taskId:'one'}]
+  ])
+})
+
+test('受阻步骤没有历史时不借用最近运行，也不推断操作结果',async t=>{
+  const calls=[]
+  const {loaded,find,d}=panel(t,async method=>{calls.push(method);return {runs:[]}},null,{step})
+  await loaded
+  assert.match(d.textContent,/该步骤没有可核对的写入记录/)
+  assert.equal(find('item'),undefined)
+  assert.deepEqual(calls,['macro.stepOperations'])
+})
+
+test('本机 Agent 不可用时仍可手动核对原结果和返回步骤',async t=>{
+  const {loaded,find,locations}=panel(t,async()=>({rows:[row]}),task,{openMacroAgent:async()=>null})
+  await loaded
+  await find('explain').onclick()
+  assert.match(find('advice').textContent,/仍可手动核对/)
+  assert.equal(find('effect').textContent,'结果未知')
+  find('locate').onclick()
+  assert.deepEqual(locations,[['child','write']])
 })

@@ -1,7 +1,9 @@
 import {actionCatalog} from './action-catalog.js'
 import * as keymap from './shortcuts.js'
 import {trustPanel} from './security.js'
-import {listen,features,discoverFeatures} from './bridge.js'
+import {listen,features,discoverFeatures,openMacroAgent} from './bridge.js'
+import {draftArchive} from './agent-draft.js'
+import {archiveBinding,archiveMacro} from './agent-archive.js'
 import {publishCatalog,security,sessionButton,role,find,detail,confirmAction,notify,tool,savePolicy,pluginsByName,scoped,side,openSide,sideContext,selectPanel,revealGroup,dismissOverlay} from '../../sdk/workspace.js'
 import {h,icon} from '../../sdk/core.js'
 import {windowLabel,windowChoices} from './window.js'
@@ -736,7 +738,7 @@ function actions(){
     b.disabled=busy||!features.debug
   }
   find('.mc-title').inert=busy
-  for(const name of ['macro-new','macro-settings','macro-folder','macro-import','macro-launcher','home-macro-new'])role(name).disabled=!library
+  for(const name of ['macro-new','macro-agent','macro-settings','macro-folder','macro-import','macro-launcher','home-macro-new'])role(name).disabled=!library
   role('home-launcher').hidden=!library?.items.some(item=>item.kind==='macro')
   role('home-example').hidden=!role('home-launcher').hidden
   role('home-example').disabled=!library||!catalogReady
@@ -1788,10 +1790,10 @@ export function initMacros(config){
     journalItems:()=>library?.items.filter(item=>item.kind==='macro').map(item=>({id:item.id,name:path(item).join(' / ')}))||[],
     reveal
   })
-  function reviewOperation(record){
+  function reviewOperation(record,step){
     if(isClosing()||workspaceSignal.aborted)return
     if(find('dialog[open]'))return notify('请先关闭当前对话框，再核对操作。')
-    return showOperationEvidence(record,{request,dialog,button,reveal,owner:id=>library&&parent(id)})
+    return showOperationEvidence(record,{request,dialog,button,reveal,owner:id=>library&&parent(id),step,openMacroAgent})
   }
   const recent=role('operation-recent')
   recent.hidden=!features.recentOperations
@@ -1891,6 +1893,22 @@ export function initMacros(config){
     })
   }
   role('home-macro-new').onclick=role('macro-new').onclick=()=>create('macro')
+  role('macro-agent').onclick=async()=>{
+    const api=await openMacroAgent()
+    if(isClosing()||workspaceSignal.aborted||find('dialog[open]'))return
+    if(!api)return notify('请核对内置 Agent 的启用状态和服务绑定。')
+    draftArchive({api,catalog,save:(draft,previous)=>exclusively(async()=>{
+      const {spec}=archiveBinding(await catalog(true),previous)
+      const item=archiveMacro(draft,spec,{uuid,toolNode,calendar:features.calendar})
+      if(siblings(null).some(m=>m.name===item.name))throw Error('宏库根目录已有同名项，请另取名称。')
+      // Leave Agent suggestions out of authored. Trust requires a separate decision.
+      await stage('macro.put',{library:{...library,items:[...library.items,item]}},()=>{
+        library.items.push(item)
+        globalFind.invalidate()
+        select(item,true)
+      })
+    })})
+  }
   role('home-example').onclick=()=>{
     const calculator=macroTools().find(s=>s.plugin==='rmt-basic'&&s.server==='basic'&&s.rawName==='calculate')
     if(!calculator)return notify('未找到预装的计算工具，请在插件中检查基础工具是否启用。')
@@ -1929,7 +1947,8 @@ export function initMacros(config){
         if(checkOnly)notify('「'+item.name+'」的依赖检查已通过。未运行宏。')
         return true
       }
-      showDependencies(issues,{permissions,reveal,checkTools,
+      showDependencies(issues,{permissions,reveal,checkTools,openMacroAgent,
+        reviewStep:features.stepOperations&&(step=>reviewOperation(null,step)),
         labels:libraryLabels(),recheck:()=>checkDependencies(item,true)})
     }catch(error){notify(error.detail||error.message||detail(error))}
     return false
@@ -1979,6 +1998,9 @@ export function initMacros(config){
   runtimeEvents.addEventListener('catalog',({detail})=>{pendingCatalog=updateCatalog(detail)})
   async function updateCatalog(snapshot){
     const version=++catalogVersion
+    openMacroAgent().then(api=>{
+      if(version===catalogVersion&&!workspaceSignal.aborted)role('macro-agent').hidden=!api
+    })
     catalogReady=false
     let bindings=[],unverified=false
     try{

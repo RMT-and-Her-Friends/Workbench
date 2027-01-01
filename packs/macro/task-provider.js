@@ -41,11 +41,35 @@ const effects={
   unknown:['结果未知','请核对原目标或稍后重新查询，核实前请勿重复执行。']
 }
 
-export function showOperationEvidence(record,{request,dialog,button,reveal,owner}){
+// Only the condition is sent to the local Agent. The evidence, arguments
+// and record identifiers stay in the macro workspace.
+export function explainCondition(prefix,state,button,openMacroAgent){
+  const advice=h('p')
+  advice.dataset.role=prefix+'-advice'
+  advice.role='status'
+  const explain=button(prefix+'-explain','本机 Agent 解释',async()=>{
+    if(explain.disabled)return
+    explain.disabled=true
+    const unavailable='本机 Agent 不可用，仍可手动核对。'
+    try{
+      const api=await openMacroAgent()
+      if(explain.isConnected===false)return
+      const answer=await api?.call('macroExplain',{state})
+      advice.textContent=answer?.advice||unavailable
+    }catch{
+      advice.textContent=unavailable
+    }finally{explain.disabled=false}
+  })
+  return h('div','',explain,advice)
+}
+
+export function showOperationEvidence(record,{request,dialog,button,reveal,owner,step,openMacroAgent}){
   const {name,state,timedOut}=record??{}
   const task=timedOut?'运行超时':state==='success'?'任务已完成':state==='stopped'?'任务已停止':'任务失败'
   const status=h('p'),list=h('div','ma-preview')
   status.role='status'
+  const filter=step&&{ownerId:step.owner,nodeId:step.nodeId,plugin:step.plugin,server:step.server,rawName:step.name}
+  const tasks=new Map()
   const runs=h('select')
   runs.dataset.role='operation-run-id'
   runs.ariaLabel='运行号，最近的运行排在最前'
@@ -53,11 +77,13 @@ export function showOperationEvidence(record,{request,dialog,button,reveal,owner
   runs.onchange=refresh
   const check=button('operation-refresh','重新核对原操作',refresh)
   const content=h('div','ma-preview',
+    step?h('p','',step.issue,' · ',h('bdi','',[step.plugin,step.server,step.name].join(' / ')),
+      '。本次检查没有运行宏。这里只显示该步骤使用同一工具的历史写入记录，最多十次运行。'):null,
     record?h('strong','',h('bdi','',name),' · '+task):runs,
     h('p','','任务中断后，写入仍可能生效。这里只查询原操作，不会再次执行。'),
     h('div','ma-buttons',status,check),list)
   content.dataset.role='operation-evidence'
-  const d=dialog(record?'核对操作结果':'最近待核对的运行',content)
+  const d=dialog(step?'核对此步骤的历史写入':record?'核对操作结果':'最近待核对的运行',content)
   d.addEventListener('close',()=>content.remove(),{once:true})
   const visible=()=>d.open&&d.contains(content)
 
@@ -87,6 +113,8 @@ export function showOperationEvidence(record,{request,dialog,button,reveal,owner
       field('tool','当次工具',[row.plugin,row.server,row.rawName].join(' / ')+(attempt?' · 第 '+attempt+' 次尝试':' · 派发前已拦截')),
       field('target','当次目标',row.target),field('parameters','当次参数',row.parameters),
       field('current','当前已保存配置',row.current),ids,field('action','处理建议',action))
+    if(openMacroAgent&&(effect==='unknown'||effect==='notSent'))
+      section.append(explainCondition('operation',effect==='unknown'?'unknown':'failed',button,openMacroAgent))
     if(order)section.append(h('div','ma-buttons',button('operation-locate','返回步骤',()=>{
       d.close()
       reveal(ownerId,nodeId)
@@ -100,25 +128,29 @@ export function showOperationEvidence(record,{request,dialog,button,reveal,owner
     status.textContent='正在核对原操作…'
     try{
       // A history action always keeps its original run, even after expiry.
-      // Only the separate editor entry asks for recent runs of this installation.
+      // A preflight only lists matching writes, never the last unrelated run.
       if(!record&&!runs.value){
-        const {runIds}=await request('macro.recentOperations',{})
+        const choices=filter?(await request('macro.stepOperations',filter)).runs:
+          (await request('macro.recentOperations',{})).runIds.map(runId=>({runId}))
         if(!visible())return
-        if(!runIds.length){
-          status.textContent='最近没有可核对的写入记录。'
+        if(!choices.length){
+          status.textContent=step?'该步骤没有可核对的写入记录。':'最近没有可核对的写入记录。'
           return
         }
-        runs.replaceChildren(...runIds.map((id,i)=>{
+        runs.replaceChildren(...choices.map(({runId:id,taskId},i)=>{
+          if(taskId)tasks.set(id,taskId)
           const option=h('option','',(i?'运行号 · ':'最近运行 · ')+id)
           option.value=id
           return option
         }))
-        runs.value=runIds[0]
+        runs.value=choices[0].runId
         runs.hidden=false
       }
       const runId=record?record.runId:runs.value
-      const {rows}=await request('macro.operationEvidence',record?{runId,taskId:record.id}:{runId})
+      const taskId=record?record.id:tasks.get(runId)
+      const response=await request('macro.operationEvidence',record||taskId?{runId,taskId}:{runId})
       if(!visible())return
+      const rows=filter?response.rows.filter(row=>Object.keys(filter).every(k=>row[k]===filter[k])):response.rows
       list.replaceChildren(...rows.map(row=>render(row,runId)))
       status.textContent=rows.length?'':'没有可核对的记录，无法据此判断操作是否生效。'
     }catch{
