@@ -21,14 +21,16 @@ export function reviewState(comment,sha){
     review.has_unresolved_findings===false?'success':'failure'
 }
 
-function memberPR(pr,repo){
+function localPR(pr,repo){
   return pr.state==='open' && pr.draft===false && pr.base.ref==='main' &&
-    pr.head.repo?.full_name===repo && pr.user.type==='User' &&
-    ['OWNER','MEMBER'].includes(pr.author_association)
+    pr.head.repo?.full_name===repo && pr.user.type==='User'
 }
 
 export function eligible(pr,repo,permission){
-  return memberPR(pr,repo)&&['write','maintain','admin'].includes(permission)
+  // Organization membership may not be visible to the workflow token.
+  // Repository administration is independently verifiable on the live PR.
+  return localPR(pr,repo) && (permission==='admin' ||
+    (['OWNER','MEMBER'].includes(pr.author_association)&&['write','maintain'].includes(permission)))
 }
 
 export function protectedMain(rules){
@@ -91,9 +93,12 @@ export function refresh(api,repo,number){
 export function enableAuto(api,repo,number,run){
   const root='repos/'+repo
   const pr=api(root+'/pulls/'+number)
-  if(pr.auto_merge||!memberPR(pr,repo))return
+  if(pr.auto_merge||!localPR(pr,repo))return
   const {permission}=api(root+'/collaborators/'+encodeURIComponent(pr.user.login)+'/permission')
-  if(!eligible(pr,repo,permission))return
+  if(!eligible(pr,repo,permission)){
+    console.log('保留人工合并，未能确认作者的仓库成员身份和权限。')
+    return
+  }
   if(!protectedMain(api(root+'/rules/branches/main')))throw Error('main 缺少必需检查，未启用自动合并。')
   // gh also handles a ready-for-review PR whose required checks finished
   // before this job started. The Actions identity has no ruleset bypass.

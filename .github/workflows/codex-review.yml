@@ -1,7 +1,7 @@
 name: Codex review and auto-merge
 
 on:
-  pull_request_target:
+  pull_request:
     branches: [main]
     types: [opened, reopened, ready_for_review, synchronize, edited]
   issue_comment:
@@ -21,12 +21,14 @@ env:
 jobs:
   review:
     if: >-
-      github.repository == 'RMT-and-Her-Friends/Workbench' && github.ref == 'refs/heads/main' &&
-      ((github.event_name == 'pull_request_target' &&
+      github.repository == 'RMT-and-Her-Friends/Workbench' &&
+      ((github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
         (github.event.action != 'edited' || github.event.changes.base)) ||
-       (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
-        github.event.comment.user.id == 199175422) ||
-       github.event_name == 'workflow_dispatch')
+       (github.ref == 'refs/heads/main' &&
+        ((github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+          github.event.comment.user.id == 199175422) ||
+         github.event_name == 'workflow_dispatch')))
     concurrency:
       group: codex-review-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr }}
       cancel-in-progress: false
@@ -38,7 +40,8 @@ jobs:
       issues: read
       statuses: write
     steps:
-      # These events have write access. Never load the PR's tree or dependencies.
+      # Forks get their status from Codex comments or a manual refresh on main.
+      # Always use the script on main, never the PR's tree or dependencies.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: refs/heads/main
@@ -51,14 +54,13 @@ jobs:
 
   auto:
     if: >-
-      github.repository == 'RMT-and-Her-Friends/Workbench' && github.ref == 'refs/heads/main' &&
-      github.event_name == 'pull_request_target' &&
+      github.repository == 'RMT-and-Her-Friends/Workbench' &&
+      github.event_name == 'pull_request' &&
       (github.event.action == 'opened' || github.event.action == 'reopened' ||
        github.event.action == 'ready_for_review') &&
       !github.event.pull_request.draft &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      (github.event.pull_request.author_association == 'MEMBER' ||
-       github.event.pull_request.author_association == 'OWNER')
+      github.event.pull_request.user.type == 'User'
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     permissions:
