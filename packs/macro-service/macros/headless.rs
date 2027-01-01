@@ -156,7 +156,7 @@ fn receipt(
     };
     let run = rmt_runtime::token().map_err(|_| UNAVAILABLE)?;
     if bucket.recent.len() == RECENT {
-        let oldest = bucket.recent.pop_front().unwrap();
+        let oldest = bucket.recent.pop_back().unwrap();
         bucket.spent.push(oldest.id);
     }
     bucket.recent.push_front(Receipt {
@@ -274,6 +274,33 @@ mod tests {
     }
 
     #[test]
+    fn full_shard_keeps_recent_admissions_and_rejects_replay_of_the_oldest() {
+        let home = Home::new();
+        let ids: Vec<_> = (0..100_000u32)
+            .map(|n| format!("{n:032x}"))
+            .filter(|id| digest(&json!(id)).starts_with("00"))
+            .take(RECENT + 1)
+            .collect();
+        assert_eq!(ids.len(), RECENT + 1);
+        for (n, id) in ids.iter().enumerate() {
+            receipt(&home.0, "a", id, Some("one"), |_, record| {
+                let task = format!("task-{n}");
+                record(&task)?;
+                Ok(task)
+            })
+            .unwrap();
+        }
+        let lookup = |id: &str, request| {
+            receipt(&home.0, "a", id, request, |_, _| panic!("replayed")).unwrap()
+        };
+        for (n, id) in ids.iter().enumerate().skip(1) {
+            assert_eq!(lookup(id, None)["taskId"], format!("task-{n}"));
+        }
+        assert_eq!(lookup(&ids[0], None)["state"], "unknown");
+        assert_eq!(lookup(&ids[0], Some("one"))["state"], "unknown");
+    }
+
+    #[test]
     fn a_blocked_start_stays_blocked_and_invalid_history_never_opens_a_new_run() {
         let home = Home::new();
         let blocked = receipt(&home.0, "a", ID, Some("one"), |_, _| {
@@ -287,12 +314,6 @@ mod tests {
         assert_eq!(again().unwrap(), blocked);
         let dir = home.0.join("macros/headless-launches");
         let file = fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
-        let mut bucket = Bucket::open(&file).unwrap();
-        bucket
-            .spent
-            .push(std::mem::replace(&mut bucket.recent[0].id, "other".into()));
-        bucket.save(&file).unwrap();
-        assert_eq!(again().unwrap()["state"], "unknown");
         fs::write(&file, b"{").unwrap();
         assert!(again().is_err());
         assert_eq!(fs::read(&file).unwrap(), b"{");
