@@ -532,6 +532,16 @@ impl Manager {
         }
     }
 
+    pub(super) fn stop_automation(&mut self, owner: &str, grant_id: &str) {
+        self.triggers.forget_automation(owner);
+        let affected = |permit: &access::Permit| permit.for_automation(owner, grant_id);
+        for run in self.runs.by_id.values().filter(|r| affected(&r.permit)) {
+            run.stop();
+        }
+        // Detached children retain the root permit even after their parent exits.
+        self.runs.tasks.stop_matching(affected);
+    }
+
     fn dispatch_triggers<T>(
         &mut self,
         registry: &Arc<Registry>,
@@ -562,6 +572,13 @@ impl Manager {
         };
         let owner = event["macroId"].as_str().unwrap_or_default().to_owned();
         let id = event["id"].clone();
+        if !self
+            .triggers
+            .offered(&owner, id.as_str().unwrap_or_default())
+        {
+            // An earlier launch in this tick may have invalidated the grant.
+            return;
+        }
         let pending = if self.runs.busy(None) {
             Err("正在选择窗口或控件")
         } else if self.book.revision() != native.revision {
@@ -600,6 +617,15 @@ impl Manager {
         ) {
             self.triggers
                 .discard(&owner, id.as_str().unwrap_or_default());
+            if self
+                .triggers
+                .automations
+                .get(&owner)
+                .is_some_and(|a| a["blocked"] == true)
+            {
+                // The new blocked state was already reported by schedule().
+                return;
+            }
             crate::journal::record(
                 "macro",
                 "error",
@@ -776,6 +802,9 @@ impl Manager {
                             revision: revision.into(),
                             emit: emit.clone(),
                         });
+                        // Background startup opens the library before the
+                        // native gate exists. Report those blocks once too.
+                        self.notify_blocked(&Default::default());
                     }
                     let valid = params["revision"].is_string() && revision == self.book.revision();
                     // A trigger draft is isolated from the saved library.
@@ -855,6 +884,7 @@ impl Manager {
                 }
                 // The first attempt consumes startup, even on a damaged file.
                 let first = method == "macro.open" && !std::mem::replace(&mut self.opened, true);
+                let revision = self.book.revision().to_owned();
                 let previous = self.book.snapshot_before_edit();
                 let entries = registry.macro_entries();
                 let grant = if method == "macro.put" && params.get("automationTicket").is_some() {
@@ -890,6 +920,9 @@ impl Manager {
                     data["accessWarning"] = json!(error);
                 }
                 self.triggers.load_pause(root, self.runs.running());
+                if revision != self.book.revision() {
+                    self.triggers.clear_offers();
+                }
                 self.schedule(&entries, triggers::bindings(lib)?);
                 if first {
                     self.triggers.startup_revision = data["revision"].as_str().map(str::to_owned);

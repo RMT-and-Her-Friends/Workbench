@@ -18,6 +18,7 @@ pub(super) struct Plan {
     pub monitors: BTreeSet<String>,
     pub archive: bool,
     pub approved_args: BTreeMap<String, BTreeSet<String>>,
+    pub archive_steps: Vec<super::automation_status::ArchiveStep>,
 }
 
 pub(in crate::macros) fn identity(s: &Value) -> String {

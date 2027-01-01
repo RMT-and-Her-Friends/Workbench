@@ -19,6 +19,45 @@ export function locationLabel(ref,labels){
   return h('bdi','',labels.get(ref.owner),' · '+where+role+caption)
 }
 
+export function showAutomations(rows,{labels,reveal,recheck,revoke}){
+  const list=h('div','ma-preview')
+  list.dataset.role='automation-list'
+  const d=dialog('自动归档授权',list)
+  d.addEventListener('close',()=>list.remove(),{once:true})
+  const status={blocked:'自动执行受阻',ready:'已授权',revoked:'已撤销'}
+  function field(name,text){
+    const el=h('p','',text)
+    el.dataset.role='automation-'+name
+    return el
+  }
+  for(const row of rows){
+    const {macroId,ownerId,nodeId,state,order}=row
+    const title=h('strong','',h('bdi','',labels.get(macroId)),' · '+status[state])
+    const actions=h('div','ma-buttons')
+    const section=h('section','',title)
+    Object.assign(section.dataset,{role:'automation-item',state,macroId,ownerId,nodeId})
+    const original=field('original',row.original.join('\n')||'未记录可核对的原范围。')
+    const scope=h('details','',h('summary','','原授权范围'),original)
+    scope.open=state==='blocked'
+    section.append(scope)
+    if(row.change)section.append(field('change',row.change))
+    if(nodeId){
+      const location=order?'第 '+order+' 步 · '+(row.tool||nodeId):'原步骤已不存在'
+      section.append(field('location',h('bdi','',labels.get(ownerId)||ownerId,' · '+location)))
+    }
+    if(row.action)section.append(field('action',row.action))
+    function add(name,text,run){
+      actions.append(button('automation-'+name,text,()=>{d.close();run()}))
+    }
+    if(order)add('locate','定位步骤',()=>reveal(ownerId,nodeId))
+    add('open','查看原任务',()=>reveal(macroId))
+    if(revoke&&row.grantId&&!row.revoked)add('revoke','撤销自动授权',()=>revoke(row))
+    add('recheck','重新核对触发器',()=>recheck(macroId))
+    section.append(actions)
+    list.append(section)
+  }
+}
+
 export function showDependencies(issues,{permissions,reveal,checkTools,labels,recheck}){
   const status=h('p','','请先处理以下依赖。复检不会运行宏。')
   status.role='status'

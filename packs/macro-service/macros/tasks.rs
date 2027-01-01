@@ -203,14 +203,14 @@ impl Pool {
     }
 
     pub(super) fn revoke(&self, id: &str, auto: bool) {
-        for task in self
-            .lock()
-            .active
-            .values()
-            .filter(|t| t.permit.matches(id, auto))
-        {
+        self.stop_matching(|permit| permit.matches(id, auto));
+    }
+
+    pub(super) fn stop_matching(&self, matches: impl Fn(&super::access::Permit) -> bool) {
+        for task in self.lock().active.values().filter(|t| matches(&t.permit)) {
             task.control.stop();
         }
+        self.changed.notify_all();
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
@@ -773,6 +773,32 @@ pub(super) mod tests {
             },
         );
         cancelled
+    }
+
+    #[test]
+    fn stopping_an_automation_targets_its_root_and_detached_children_by_grant() {
+        use crate::macros::{Manager, access::Permit};
+
+        let mut manager = Manager::default();
+        let root = manager.runs.track("run", Some("a"));
+        manager.runs.by_id.get_mut("run").unwrap().permit = Permit::test_automation("a", "old");
+        let pool = manager.runs.tasks.clone();
+        let task = |id, owner, grant| {
+            let flag = register(&pool, id, &[]);
+            pool.lock().active.get_mut(id).unwrap().permit = Permit::test_automation(owner, grant);
+            flag
+        };
+        let detached = task("child", "a", "old");
+        let replacement = task("replacement", "a", "new");
+        let independent = task("independent", "b", "old");
+        let manual = register(&pool, "manual", &[]);
+        assert!(pool.pause("child", true).unwrap());
+        manager.stop_automation("a", "old");
+        assert!(root.load(Ordering::Acquire));
+        assert!(detached.load(Ordering::Acquire));
+        for flag in [replacement, independent, manual] {
+            assert!(!flag.load(Ordering::Acquire));
+        }
     }
 
     #[test]

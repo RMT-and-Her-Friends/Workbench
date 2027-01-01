@@ -265,9 +265,9 @@ async function reviewArchive(params,issue){
 }
 
 // The window picker opens a second modal. Neither dialog edits the saved item.
-export function editTriggers({item,library,uuid,tools,pickers,errors,revision,save}) {
+export function editTriggers({item,library,uuid,tools,pickers,errors,automation,revision,save}) {
   const draft = structuredClone(item.triggers ?? [])
-  const archive=macroToolSteps(item.steps,library.items).some(n=>
+  const archive=!!automation||macroToolSteps(item.steps,library.items).some(n=>
     n.plugin==='rmt-files'&&n.server==='files'&&n.rawName==='archive_files')
   const limits={maxRunSeconds:item.maxRunSeconds}
   const limit=h('div','',timeLimit(limits,true))

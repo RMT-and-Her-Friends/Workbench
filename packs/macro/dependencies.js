@@ -1,6 +1,29 @@
 import {stepTools,walkSteps} from './action-links.js'
 import {bindingIssue,toolIdentity} from './tool-definition.js'
 
+// A timer belongs to the root macro. Its blocked step may live in a child
+// with the same step ID as another macro, so only look in the reported owner.
+export function automationRows(items,automations){
+  const macros=new Map(items.filter(m=>m.kind==='macro').map(m=>[m.id,m]))
+  const rows=[]
+  for(const [macroId,notice] of Object.entries(automations??{})){
+    if(!macros.has(macroId))continue
+    const owner=macros.get(notice.ownerId)
+    const state=notice.revoked?'revoked':notice.blocked?'blocked':'ready'
+    const row={...notice,macroId,state}
+    if(owner&&notice.nodeId){
+      walkSteps(owner.steps,(step,order)=>{
+        if(step.id===notice.nodeId){
+          row.order=order
+          row.tool=step.rawName||step.title
+        }
+      })
+    }
+    rows.push(row)
+  }
+  return rows.sort((a,b)=>Number(b.state==='blocked')-Number(a.state==='blocked'))
+}
+
 // Only the exact service and saved action binding participate. A different
 // service from the same plugin may be online and expose an identically named tool.
 export function dependencyCheck(tools,inventory){
