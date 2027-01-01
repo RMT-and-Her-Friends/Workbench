@@ -398,6 +398,8 @@ pub(crate) fn serve(
                 params["stamp"].as_str().unwrap_or_default(),
             ),
             "tools.catalog" => Ok(registry.snapshot()),
+            "tools.consents" => registry.consents(),
+            "tools.revokeConsent" => registry.revoke_consent(request.params),
             "tools.approvals" | "tools.revoke" => {
                 // 只有宿主自带的恢复页可查看历史安装的免问记录。普通外壳继续走当前安装的策略入口。
                 let current = ui.lock().unwrap();

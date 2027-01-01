@@ -70,11 +70,19 @@ pub(crate) struct ActionGrant {
     pub(super) connection: Option<u64>,
     pub(super) revision: Arc<AtomicU64>,
     pub(super) upstream: Option<Delegator>,
+    pub(super) consent: std::sync::OnceLock<String>,
 }
 
 impl ActionGrant {
     pub(super) fn check(&self, server: &Arc<Server>) -> Result<(LiveSource, u64), CallError> {
-        let active = self.registry.active.lock().unwrap();
+        self.check_locked(&self.registry.active.lock().unwrap(), server)
+    }
+
+    pub(super) fn check_locked(
+        &self,
+        active: &Inventory,
+        server: &Arc<Server>,
+    ) -> Result<(LiveSource, u64), CallError> {
         let current = active.rules.access(
             &self.source.policy,
             &server.plugin,
@@ -83,6 +91,10 @@ impl ActionGrant {
         );
         if !self.source.active(&active.catalog, self.upstream.as_ref())
             || !active.current(server, &self.binding, self.connection)
+            || self
+                .consent
+                .get()
+                .is_some_and(|id| !active.consents.contains(id))
             || current.blocked
             || current.revision != self.revision.load(Ordering::Acquire)
         {

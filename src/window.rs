@@ -244,8 +244,8 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
                     // The request was cancelled before the prompt opened.
                 } else if review.is_none() && closing.is_none() {
                     let target = proxy.clone();
-                    let decision = move |approved| {
-                        let _ = target.send_event(host::Event::Reviewed(review_serial, approved));
+                    let decision = move |choice| {
+                        let _ = target.send_event(host::Event::Reviewed(review_serial, choice));
                     };
                     match crate::review::Pending::open(&window, decision, review_serial, plan, raw)
                     {
@@ -263,16 +263,12 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
                     let _ = proxy.send_event(host::Event::Reply(host::failure(&raw, "stateBusy")));
                 }
             }
-            Event::UserEvent(host::Event::Reviewed(id, approved)) => {
+            Event::UserEvent(host::Event::Reviewed(id, choice)) => {
                 if review.as_ref().is_some_and(|v| v.id == id)
                     && let Some(pending) = review.take()
                     && let Some((tx, _)) = &worker
-                    && let Some(reply) = task_inbox.reviewed(
-                        id,
-                        tx,
-                        &pending.raw,
-                        approved && Instant::now() < pending.deadline,
-                    )
+                    && let Some(reply) =
+                        task_inbox.reviewed(id, tx, &pending.raw, pending.decision(choice))
                 {
                     let _ = proxy.send_event(host::Event::Reply(reply));
                 }
@@ -431,7 +427,10 @@ pub fn run(session: Session, owner: Owner) -> Result<(), Box<dyn std::error::Err
         }
         if let Some(pending) = &review {
             if Instant::now() >= pending.deadline {
-                let _ = proxy.send_event(host::Event::Reviewed(pending.id, false));
+                let _ = proxy.send_event(host::Event::Reviewed(
+                    pending.id,
+                    crate::review::Choice::Deny,
+                ));
             } else if !matches!(*flow,ControlFlow::WaitUntil(t) if t<=pending.deadline) {
                 *flow = ControlFlow::WaitUntil(pending.deadline);
             }

@@ -6,6 +6,7 @@ use crate::plugins::{
     Activation,
     service::{Approval, Declaration},
 };
+pub use crate::prompt::Choice;
 use rmt_protocol::Request;
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -24,6 +25,7 @@ enum Kind {
     Permission,
     Decision,
     Delegation,
+    Capability,
     Binding,
     Handover,
     Skills,
@@ -168,6 +170,12 @@ impl Plan {
     pub(crate) fn skills(text: &str) -> Self {
         Self {
             kind: Kind::Skills,
+            text: text.into(),
+        }
+    }
+    pub(crate) fn capability(text: &str) -> Self {
+        Self {
+            kind: Kind::Capability,
             text: text.into(),
         }
     }
@@ -486,6 +494,7 @@ pub fn plan(req: &Request, contract: &Value) -> Option<Plan> {
 mod fixture;
 
 pub struct Pending {
+    kind: Kind,
     dismiss: Option<crate::prompt::Dismiss>,
     pub raw: String,
     pub id: u64,
@@ -499,9 +508,18 @@ impl Drop for Pending {
     }
 }
 impl Pending {
+    pub fn decision(&self, choice: Choice) -> Choice {
+        if Instant::now() >= self.deadline
+            || (choice == Choice::Remember && self.kind != Kind::Capability)
+        {
+            Choice::Deny
+        } else {
+            choice
+        }
+    }
     pub fn open(
         window: &Window,
-        reply: impl Fn(bool) + Send + 'static,
+        reply: impl Fn(Choice) + Send + 'static,
         id: u64,
         plan: Plan,
         raw: String,
@@ -517,6 +535,7 @@ impl Pending {
             Kind::Import => "若梦兔 · 信任并导入",
             Kind::Permission => "若梦兔 · 确认信任",
             Kind::Decision => "若梦兔 · 确认授权",
+            Kind::Capability => "若梦兔 · 核对能力授权",
             Kind::Delegation => "若梦兔 · 确认一次工具委托",
             Kind::Binding => "若梦兔 · 选择服务提供方",
             Kind::Handover => "若梦兔 · 接管任务交互",
@@ -528,11 +547,18 @@ impl Pending {
         #[cfg(all(windows, debug_assertions, feature = "architecture-e2e"))]
         let _ = (window, title);
         #[cfg(not(all(windows, debug_assertions, feature = "architecture-e2e")))]
-        let review = crate::prompt::review(window, title, plan.text, reply);
+        let review = crate::prompt::review(
+            window,
+            title,
+            plan.text,
+            plan.kind == Kind::Capability,
+            reply,
+        );
         let Some(dismiss) = review else {
             return Err(raw);
         };
         Ok(Self {
+            kind: plan.kind,
             dismiss: Some(dismiss),
             raw,
             id,
@@ -545,6 +571,25 @@ impl Pending {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_a_live_capability_review_can_remember_a_choice() {
+        let mut pending = Pending {
+            kind: Plan::delegation("单次委托").kind,
+            dismiss: None,
+            raw: String::new(),
+            id: 1,
+            deadline: Instant::now() + Duration::from_secs(75),
+        };
+        assert_eq!(pending.decision(Choice::Once), Choice::Once);
+        assert_eq!(pending.decision(Choice::Remember), Choice::Deny);
+        pending.kind = Plan::capability("工具授权").kind;
+        assert_eq!(pending.decision(Choice::Remember), Choice::Remember);
+        assert_eq!(pending.decision(Choice::Deny), Choice::Deny);
+        pending.deadline = Instant::now();
+        assert_eq!(pending.decision(Choice::Remember), Choice::Deny);
+        assert_eq!(pending.decision(Choice::Once), Choice::Deny);
+    }
 
     fn plan(req: &Request) -> Option<Plan> {
         let contract = json!({"operations":{

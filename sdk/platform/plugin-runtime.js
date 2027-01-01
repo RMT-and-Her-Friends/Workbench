@@ -118,6 +118,12 @@ export function initPlugins(tasks,notify,uuid,shell){
           return tools.subscribe(detail=>{if(available())fn(detail)},signal)
         },
         async tools(method,params){
+          // Exact grants are private management data, never catalog updates.
+          if(method==='tools.consents'||method==='tools.revokeConsent'){
+            require('workspace')
+            require('tools.manage')
+            return request(method,params,signal)
+          }
           require('tools.catalog')
           if(method==='tools.catalog')return tools.read(signal)
           if(method==='tools.sessionPreview')return request(method,params)

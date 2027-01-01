@@ -153,6 +153,13 @@ dialog {
 .security .access-control bdi {margin-right:auto;overflow-wrap:anywhere}
 .security select {background:var(--panel);color:var(--text);border:1px solid var(--line);padding:4px;border-radius:6px}
 .security select:disabled {opacity:.5}
+.security .consent-entry {padding:6px 12px 10px;margin-top:8px;background:var(--field);border-radius:8px}
+.security .consent-entry .access-control {padding:0}
+.security .consent-entry button {flex:none;color:var(--accent);background:var(--panel)}
+.security .consent-entry summary {color:var(--soft);cursor:pointer;font-size:13px}
+.security .consent-entry dl {display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 14px;margin:10px 0 0;font-size:12px}
+.security .consent-entry dt {color:var(--muted)}
+.security .consent-entry dd {margin:0;user-select:text}
 dialog::backdrop {background: #08090a8a}
 dialog h2 {margin: 0; font-weight: 600; font-size: 19px}
 dialog p {margin: 6px 0 16px; color: var(--soft); font-size: 13px; overflow-wrap: anywhere}
