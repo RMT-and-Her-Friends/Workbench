@@ -409,12 +409,14 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
 
+    fn temp_root() -> std::path::PathBuf {
+        // Windows CI may return an 8.3 alias for TEMP. Both the tool and
+        // the macro library validate full paths.
+        dunce::canonicalize(std::env::temp_dir()).unwrap()
+    }
+
     fn fixture() -> (Value, Ledger, Entry) {
-        // The Windows runner can return an 8.3 alias for TEMP. The real
-        // directory picker supplies a full path, as required by local-path.
-        let root = dunce::canonicalize(std::env::temp_dir())
-            .unwrap()
-            .join("archive-case");
+        let root = temp_root().join("archive-case");
         let mut ledger = Ledger::default();
         for id in ["parent", "child"] {
             ledger.rows.insert(
@@ -510,7 +512,7 @@ mod tests {
     #[test]
     fn archive_admission_is_one_shot_and_disabling_does_not_revive_a_prior_dispatch() {
         let (lib, mut ledger, tool) = fixture();
-        let root = std::env::temp_dir().join(storage::unique());
+        let root = temp_root().join(storage::unique());
         std::fs::create_dir_all(root.join("macros")).unwrap();
         std::fs::write(
             root.join("macros/library.json"),
