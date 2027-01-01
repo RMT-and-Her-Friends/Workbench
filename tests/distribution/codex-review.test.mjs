@@ -48,6 +48,11 @@ test('auto-merge requires a ready same-repository member PR with write access to
     user:{type:'User'},author_association:'MEMBER'}
   for(const permission of ['write','maintain','admin'])assert.equal(eligible(pr,repo,permission),true)
   assert.equal(eligible({...pr,author_association:'OWNER'},repo,'admin'),true)
+  assert.equal(eligible({...pr,author_association:'COLLABORATOR'},repo,'admin'),true)
+  assert.equal(eligible({...pr,author_association:'COLLABORATOR'},repo,'maintain'),false)
+  for(const change of [{draft:true},{user:{type:'Bot'}},{head:{repo:{full_name:'fork/Workbench'}}}]){
+    assert.equal(eligible({...pr,...change},repo,'admin'),false)
+  }
   for(const permission of ['read','triage',undefined])assert.equal(eligible(pr,repo,permission),false)
   for(const change of [
     {state:'closed'},{draft:true},{base:{ref:'next'}},{head:{repo:{full_name:'fork/Workbench'}}},
