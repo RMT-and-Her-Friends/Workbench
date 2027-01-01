@@ -1,42 +1,17 @@
 import {stepTools,walkSteps} from './action-links.js'
-import {bindingIssue,offlineForm,toolIdentity as identity} from './tool-definition.js'
+import {dependencyCheck,callReference} from './dependencies.js'
+import {offlineForm,toolIdentity as identity} from './tool-definition.js'
 
 // A package reference is only meaningful in an image slot. A matching string
 // in notes, scripts, variable values or arbitrary nested JSON stays literal.
 const prefix='/@rmt-package/'
 const image=index=>prefix+(index+1)+'.png'
 
-function dependencyCheck(inventory){
-  const plugins=new Map(inventory?.plugins?.map(p=>[p.name,p]))
-  const services=new Map(inventory?.servers?.map(s=>[s.id,s]))
-  return (tool,spec)=>{
-    const p=plugins.get(tool.plugin)
-    const dependency={plugin:tool.plugin,server:tool.server,name:tool.rawName,
-      displayName:p?.displayName,title:spec?.title||tool.title,changes:[]}
-    function status(state,issue,reason){
-      return {...dependency,state,issue,reason}
-    }
-    if(!p&&!spec)return inventory?.plugins?status('missing','未发现插件'):status('unknown','状态待核对')
-    if(p?.compatible===false)return status('incompatible','插件不兼容',p.compatibilityError)
-    if(p?.enabled===false)return status('disabled','插件已停用')
-    if(spec?.blocked)return status('blocked','授权已禁止')
-    // One plugin may expose several services. Only the one named by the
-    // saved binding matters, including its external plugin namespace.
-    const declared=p?.servers?.some(id=>(p.bundled||id===p.name?id:p.name+'/'+id)===tool.server)
-    const service=services.get(tool.server)
-    if(declared===false&&!spec)return status('unavailable','缺少服务')
-    if(service?.online===false||declared&&inventory.servers&&!service)
-      return status('offline','服务离线',service?.error)
-    if(!spec)return service?.online?status('unavailable','缺少工具'):status('unknown','状态待核对')
-    return status('ready','')
-  }
-}
-
 export function inspectPackage(items,tools,inventory){
-  const catalog=new Map(tools.map(t=>[identity(t),t]))
-  const check=dependencyCheck(inventory)
+  const check=dependencyCheck(tools,inventory)
+  const calls=[]
   const images=new Map(),dependencies=new Map()
-  let dynamic=0,triggers=0,steps=0,owner,location
+  let dynamic=0,triggers=0,steps=0,owner,location,reference
   function slot(obj,key){
     const path=obj?.[key]
     if(path==null||path==='')return
@@ -46,16 +21,15 @@ export function inspectPackage(items,tools,inventory){
   }
   function need(tool,role){
     const name=identity(tool)
-    const spec=catalog.get(name)
-    if(!dependencies.has(name))dependencies.set(name,check(tool,spec))
+    const {spec,...result}=check(tool,role)
+    if(!dependencies.has(name))dependencies.set(name,{...result,changes:[],problems:[]})
     const dependency=dependencies.get(name)
-    if(dependency.state==='ready'||dependency.state==='changed'){
-      const issue=bindingIssue(tool,spec,role)
-      if(issue){
-        dependency.state='changed'
-        dependency.issue=issue
+    if(result.issue){
+      // The same tool can have valid, unbound and outdated references in one package.
+      if(!dependency.issue||result.state==='changed')Object.assign(dependency,result)
+      dependency.problems.push({...reference,role,...result})
+      if(['unbound','changed'].includes(result.state))
         dependency.changes.push({owner,location,role,recorded:!!tool.definition})
-      }
     }
     return spec
   }
@@ -88,17 +62,20 @@ export function inspectPackage(items,tools,inventory){
     for(const [index,rule] of (item.triggers??[]).entries()){
       triggers++
       location='触发器 '+(index+1)
-      if(rule.node)stepTools(rule.node,scan,'probe')
+      reference={owner,trigger:location,inactive:!rule.enabled}
+      if(rule.node)stepTools(rule.node,scan,'probe',{dynamicWindows:false})
     }
-    walkSteps(item.steps,(n,order)=>{
+    walkSteps(item.steps,(n,order,inactive)=>{
       steps++
       location='步骤 '+order
-      stepTools(n,scan)
+      reference={owner,order,nodeId:n.id,inactive}
+      if(n.kind==='call')calls.push(callReference(reference,n))
+      stepTools(n,scan,'step',{dynamicWindows:false})
       if(n.kind==='target')for(const locator of n.locators)
         if(locator.type==='image')slot(locator.args,'template_path')
     })
   }
-  return {images,dependencies:[...dependencies.values()],dynamic,triggers,steps}
+  return {images,calls,dependencies:[...dependencies.values()],dynamic,triggers,steps}
 }
 
 export function imageReplacement(library,tools,source,selected,path,linked=false){

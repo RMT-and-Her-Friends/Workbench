@@ -2,7 +2,7 @@ import {actionCatalog} from './action-catalog.js'
 import * as keymap from './shortcuts.js'
 import {trustPanel} from './security.js'
 import {listen,features,discoverFeatures} from './bridge.js'
-import {security,sessionButton,role,find,detail,confirmAction,notify,tool,savePolicy,pluginsByName,scoped,side,openSide,sideContext,selectPanel,revealGroup,dismissOverlay} from '../../sdk/workspace.js'
+import {publishCatalog,security,sessionButton,role,find,detail,confirmAction,notify,tool,savePolicy,pluginsByName,scoped,side,openSide,sideContext,selectPanel,revealGroup,dismissOverlay} from '../../sdk/workspace.js'
 import {h,icon} from '../../sdk/core.js'
 import {windowLabel,windowChoices} from './window.js'
 import {request,runtimeEvents,Failure} from './bridge.js'
@@ -28,6 +28,8 @@ import {calendarName} from './calendar.js'
 import {hotkeyName} from './hotkeys.js'
 import {runArgs,actionIssue,definitionIssue} from './action.js'
 import {actionLibrary} from './action-library.js'
+import {runDependencies,trustIssues} from './dependencies.js'
+import {showDependencies} from './dependency-ui.js'
 import {stepHistory} from './history.js'
 import {imageReplacement} from './package-resources.js'
 import {imageVersions} from './image-versions.js'
@@ -45,7 +47,7 @@ const visible=()=>document.body.classList.contains('macro-mode')
 let uuid,edit,library,active,isClosing,tasks,journal,pickers,custom,finder,globalFind
 const folded=new Set(),rowsByItem=new Map()
 const history=stepHistory()
-let links,linkedSave,launcher,catalogVersion=0
+let links,linkedSave,launcher,preflight,catalogVersion=0
 // Keep only the last organized insertion in memory. Never undo later edits.
 const originals=new WeakMap()
 const repairs=new WeakMap()
@@ -884,6 +886,7 @@ function options(item){
   const refs=folder?null:custom.references(item)
   if(!folder){
     add('macro-security','安全与权限','settings',()=>permissions(item.id))
+    if(!running(item))add('macro-dependencies','检查依赖','check',()=>preflight(item,true))
     add('macro-find','查找步骤 (Ctrl+F)','search',()=>{select(item,true);finder.open()})
     add('macro-journal','查看日志','journal',()=>{select(item,true);journal.forItem(item.id)})
     if(item.action||refs.count)add('macro-references','查看引用 · '+refs.count,'search',refs.show)
@@ -1684,7 +1687,42 @@ export function initMacros(config){
       return true
     }
   })
-  custom=actionLibrary({items:()=>library.items,settings:()=>library.settings,uuid,pickers,select,reveal:edit.reveal,
+  function reveal(id,nodeId){
+    const item=library&&parent(id)
+    if(item?.kind!=='macro'){notify('该宏已不存在。');return false}
+    if(nodeId==='$output')nodeId=null
+    const step=nodeId&&findStep(item.steps,nodeId)
+    if(nodeId&&!step){notify('该步骤已被移除。');return false}
+    select(item,true)
+    if(step){
+      edit.reveal(step)
+      const card=steps.querySelector('[data-node-id="'+CSS.escape(nodeId)+'"]')
+      card?.animate([{borderColor:'#8bdbbf',backgroundColor:'#8bdbbf20'},{borderColor:'transparent'}],{duration:1400})
+    }
+    return true
+  }
+  // Publishing a catalog starts an asynchronous join with the macro service.
+  // A repeated revision may already be in flight, even if publishCatalog is a no-op.
+  let pendingCatalog,currentInventory
+  async function catalog(refresh=false){
+    if(refresh){
+      const snapshot=await request('tools.catalog')
+      if(snapshot.toolsReady===false)throw Error('工具目录正在刷新，请稍后复检。')
+      publishCatalog(snapshot)
+    }
+    // A failed action lookup does not advance the host catalog revision.
+    if(catalogReady&&currentInventory?.unverified)pendingCatalog=updateCatalog(currentInventory)
+    while(!catalogReady&&pendingCatalog){
+      const current=pendingCatalog
+      await current
+      if(current===pendingCatalog)break
+    }
+    if(!catalogReady||!currentInventory||refresh&&currentInventory.unverified)
+      throw Error('工具目录尚未就绪，请稍后复检。')
+    return {tools:bindingTools(),inventory:currentInventory}
+  }
+  const diagnostics={catalog,permissions}
+  custom=actionLibrary({diagnostics,items:()=>library.items,settings:()=>library.settings,uuid,pickers,select,reveal:edit.reveal,
     path:item=>path(item).join(' / '),triggerName:describeTrigger,
     async snapshot(){
       if(linkedSave||!await persist())throw new Error('请先保存当前修改。')
@@ -1741,20 +1779,7 @@ export function initMacros(config){
     },
     security:permissions,review:reviewPlugin,checkTools,
     journalItems:()=>library?.items.filter(item=>item.kind==='macro').map(item=>({id:item.id,name:path(item).join(' / ')}))||[],
-    reveal(id,nodeId){
-      const item=library&&parent(id)
-      if(item?.kind!=='macro'){notify('该宏已不存在。');return false}
-      if(nodeId==='$output')nodeId=null
-      const step=nodeId&&findStep(item.steps,nodeId)
-      if(nodeId&&!step){notify('该步骤已被移除。');return false}
-      select(item,true)
-      if(step){
-        edit.reveal(step)
-        const card=steps.querySelector('[data-node-id="'+CSS.escape(nodeId)+'"]')
-        card?.animate([{borderColor:'#8bdbbf',backgroundColor:'#8bdbbf20'},{borderColor:'transparent'}],{duration:1400})
-      }
-      return true
-    }
+    reveal
   })
   tasks={...config.taskMessages,...macroExecutor(config.taskService,{
     consent,stopAll,permissions,journal:journal.related,
@@ -1830,12 +1855,42 @@ export function initMacros(config){
     if(!linkedSave&&await persist())showVersions(library,state.revision,restoreVersion,history.restoreImpact)
   }
   role('macro-folder').onclick=()=>create('folder')
+  async function checkDependencies(item,refresh){
+    const version=state.version
+    const {tools,inventory}=await catalog(refresh)
+    const {issues,calls}=runDependencies(library.items,item,tools,inventory)
+    if(calls.length){
+      if(!await persist())throw Error(state.error||'请先保存当前修改。')
+      const revision=state.revision
+      const {rows}=await request('macro.permissions',{revision})
+      if(revision!==state.revision||!state.saved)throw Error('宏库已变化，请重新检查。')
+      issues.push(...trustIssues(calls,rows))
+    }
+    if(version!==state.version||parent(item.id)!==item||!catalogReady||inventory!==currentInventory)
+      throw Error('宏库或工具目录已变化，请重新检查。')
+    return issues
+  }
+  preflight=async(item,checkOnly)=>{
+    const selected=active
+    try{
+      const issues=await checkDependencies(item,checkOnly)
+      if(active!==selected||linkedSave||running(item)||isClosing()||find('#macro-pop[open]'))return false
+      if(!issues.length){
+        if(checkOnly)notify('「'+item.name+'」的依赖检查已通过。未运行宏。')
+        return true
+      }
+      showDependencies(issues,{permissions,reveal,checkTools,
+        labels:libraryLabels(),recheck:()=>checkDependencies(item,true)})
+    }catch(error){notify(error.detail||error.message||detail(error))}
+    return false
+  }
   async function run(debug,item=active,initialArgs,presetId){
     if(linkedSave||running(item)||item?.kind!=='macro')return
     const definition=item.action
     if(state.external&&!await persist())return
     if(state.unknown||state.conflict)return notify(state.error)
     if(!hasExecutable(item.steps))return notify('请先在「'+item.name+'」中添加并启用可执行的步骤。')
+    if(!await preflight(item,false))return
     const error=validate(item.steps,callTargets(item))
     if(error){
       if(item===active)edit.reveal(error.node)
@@ -1871,13 +1926,15 @@ export function initMacros(config){
     runs.record(active).expanded=!log.hidden
     setState(status.dataset.state,status.title)
   }
-  runtimeEvents.addEventListener('catalog',async({detail:snapshot})=>{
+  runtimeEvents.addEventListener('catalog',({detail})=>{pendingCatalog=updateCatalog(detail)})
+  async function updateCatalog(snapshot){
     const version=++catalogVersion
     catalogReady=false
-    let bindings=[]
+    let bindings=[],unverified=false
     try{
       if(features.catalog)bindings=await request('macro.catalog',{})
     }catch(error){
+      unverified=true
       if(version===catalogVersion&&!workspaceSignal.aborted)notify('无法核对工具定义。'+detail(error))
     }
     if(workspaceSignal.aborted||version!==catalogVersion)return
@@ -1889,6 +1946,7 @@ export function initMacros(config){
     globalFind.invalidate()
     edit.sidebar.catalog()
     if(library&&!running())render()
+    currentInventory={...snapshot,unverified}
     catalogReady=true
     if(features.refreshTrust&&library&&state.saved&&library.items.some(i=>enabled(i).length)){
       const revision=state.revision
@@ -1899,7 +1957,7 @@ export function initMacros(config){
       }).catch(e=>{if(state.revision===revision&&state.saved)notify(detail(e))})
     }
     readyForStartup()
-  })
+  }
   runtimeEvents.addEventListener('macro.shared',({detail})=>edit.sidebar.sharedVariables(detail))
   runtimeEvents.addEventListener('macro.triggers',({detail})=>{if(library)applyMonitoring(detail)})
   runtimeEvents.addEventListener('macro.started',({detail})=>startedRun(detail))

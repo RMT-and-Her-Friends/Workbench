@@ -17,11 +17,12 @@ export function targetAction(n){
 
 // Keep real bindings distinct from host-selected dependencies. Only real
 // nodes can carry a saved definition or be rewritten during migration.
-export function stepTools(n,visit,role='step'){
+export function stepTools(n,visit,role='step',{dynamicWindows=true}={}){
   const builtin=(server,rawName)=>visit({plugin:'rmt-'+server,server,rawName},'implicit')
   function action(node,role){
     const window=node.args?.window_id
-    if((window?.$window||window?.$var)&&node.plugin==='rmt-'+node.server&&
+    // A variable may hold a plain id. Only saved selectors definitely need a lookup.
+    if((window?.$window||dynamicWindows&&window?.$var)&&node.plugin==='rmt-'+node.server&&
         ['input','desktop','vision','ocr','uia'].includes(node.server))builtin('desktop','list_windows')
     visit(node,role)
   }
