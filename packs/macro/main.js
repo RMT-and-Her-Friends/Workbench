@@ -37,7 +37,7 @@ import {definitionMigration,undoMigration} from './definition-migration.js'
 import {pluginImpact} from './plugin-impact.js'
 import {restoredItems,showVersions} from './versions.js'
 import {hasExecutable,macroToolSteps} from './action-links.js'
-import {macroExecutor} from './task-provider.js'
+import {macroExecutor,showOperationEvidence} from './task-provider.js'
 import {recordMacro,discardRecording,recordingActive,guardRecordingExit} from './record.js'
 
 const tree=find('.ml-tree'),canvas=find('.mc-canvas'),steps=find('.mc-steps')
@@ -234,7 +234,7 @@ async function setPaused(paused){
     applyMonitoring(await request('macro.pauseTriggers',{paused}))
   }catch(error){notify(detail(error))}
 }
-const blockingDialogs='#macro-pop[open]:not(:has([data-role=automation-list])),#macro-record[open],#macro-timeline[open],#macro-action[open],#macro-run-args[open],#action[open] [data-role^="macro-"]'
+const blockingDialogs='#macro-pop[open]:not(:has([data-role=automation-list],[data-role=operation-evidence])),#macro-record[open],#macro-timeline[open],#macro-action[open],#macro-run-args[open],#action[open] [data-role^="macro-"]'
 function triggerBlock(){
   if(isClosing()||linkedSave||!state.saved||runs.picker||find(blockingDialogs))return {blocked:true}
   // The trigger draft belongs to the dialog, even if the sidebar selection changes.
@@ -1788,8 +1788,16 @@ export function initMacros(config){
     journalItems:()=>library?.items.filter(item=>item.kind==='macro').map(item=>({id:item.id,name:path(item).join(' / ')}))||[],
     reveal
   })
+  function reviewOperation(record){
+    if(isClosing()||workspaceSignal.aborted)return
+    if(find('dialog[open]'))return notify('请先关闭当前对话框，再核对操作。')
+    return showOperationEvidence(record,{request,dialog,button,reveal,owner:id=>library&&parent(id)})
+  }
+  const recent=role('operation-recent')
+  recent.hidden=!features.recentOperations
+  if(features.recentOperations)recent.onclick=()=>reviewOperation()
   tasks={...config.taskMessages,...macroExecutor(config.taskService,{
-    consent,stopAll,permissions,journal:journal.related,
+    consent,stopAll,permissions,journal:journal.related,operation:features.operationEvidence&&reviewOperation,
     interrupted(id){
       const job=byId(id)
       if(job)complete(job,'宏服务已断开，本次运行中断。')

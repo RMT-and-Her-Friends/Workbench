@@ -9,6 +9,8 @@ mod input_links;
 mod instances;
 pub(crate) mod library;
 mod log;
+mod operation_evidence;
+mod operation_history;
 mod outcome;
 mod package;
 pub(crate) use package::Packages;
@@ -400,6 +402,8 @@ crate::native::service_methods! {
         ImportPackage => "importPackage",
         Locate => "locate",
         Open => "open",
+        Evidence => "operationEvidence",
+        RecentOperations => "recentOperations",
         Pause => "pause",
         PauseTriggers => "pauseTriggers",
         Permission => "permission",
@@ -858,6 +862,11 @@ impl Manager {
                 }
                 Ok(Value::Null)
             }
+            Operation::RecentOperations => {
+                let (stamp, storage_id) = self.access.history_identity();
+                Ok(json!({"runIds":operation_history::recent(root,stamp,storage_id)?}))
+            }
+            Operation::Evidence => self.operation_evidence(root, registry, params),
             Operation::PrepareAutomation | Operation::CommitAutomation => {
                 self.automation_request(root, registry, method, params)
             }

@@ -35,6 +35,9 @@ impl Manager {
             Some(key(&params["macroId"])?)
         };
         self.runs.check_start(&id, owner)?;
+        if !picker {
+            operation_history::check_new(root, &id, self.access.history_identity())?;
+        }
         let slot = owner
             .map(|id| self.runs.tasks.instances.acquire(id))
             .transpose()?;

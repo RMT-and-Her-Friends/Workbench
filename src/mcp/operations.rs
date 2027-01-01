@@ -10,7 +10,7 @@ use crate::domain::{
 use crate::tool_grants::Source;
 use rmt_tool_contract::policy::digest;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     collections::{HashSet, VecDeque},
     path::{Path, PathBuf},
@@ -49,12 +49,36 @@ pub(super) fn fingerprint(data: &impl Serialize) -> String {
     digest(&serde_json::to_vec(data).expect("serializable tool binding"))
 }
 
+// The caller's installation, domain and original tool revision are already
+// included in owner. Bind the narrower endpoint, tool set and actual inputs
+// too. Neither the invocation nor a client-supplied digest can grant access.
+pub(super) fn history_key(
+    owner: &str,
+    scope: &str,
+    spec: &Value,
+    arguments_digest: &str,
+) -> String {
+    fingerprint(&(owner, scope, &spec["rawName"], arguments_digest))
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Verified {
+    Applied,
+    Partial,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
     owner: String,
     request: String,
     receipt: OperationReceipt,
+    // Older receipts, delegated calls and views have no history grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verified: Option<Verified>,
 }
 
 impl Record {
@@ -92,7 +116,15 @@ impl Bucket {
             || data.records.len() > RECENT
             || data.records.iter().any(|r| {
                 let id = &r.receipt.id;
-                !seen.insert(id) || !r.receipt.well_formed() || r.receipt.attempts.len() > ATTEMPTS
+                !seen.insert(id)
+                    || !r.receipt.well_formed()
+                    || r.receipt.attempts.len() > ATTEMPTS
+                    || (r.verified.is_some()
+                        && (r.history.is_none()
+                            || r.receipt.attempts.last().is_none_or(|a| {
+                                a.state == AttemptState::Unresolved
+                                    || a.evidence == DispatchEvidence::NotSent
+                            })))
             })
         {
             return Err(UNAVAILABLE);
@@ -173,6 +205,7 @@ impl Ledger {
         attempt: &OperationAttempt,
         owner: &str,
         request: &str,
+        history: Option<&str>,
     ) -> Result<(), &'static str> {
         if !attempt.valid() || attempt.number as usize > ATTEMPTS {
             return Err(CONFLICT);
@@ -189,6 +222,7 @@ impl Ledger {
             let last = record.receipt.attempts.last().ok_or(UNAVAILABLE)?;
             if record.owner != owner
                 || record.request != request
+                || record.history.as_deref() != history
                 || !record.fresh(time)
                 || attempt.number != last.number + 1
                 || !last.permits_successor()
@@ -204,6 +238,8 @@ impl Ledger {
             bucket.records.push_back(Record {
                 owner: owner.to_owned(),
                 request: request.to_owned(),
+                history: history.map(str::to_owned),
+                verified: None,
                 receipt: OperationReceipt {
                     id: id.clone(),
                     attempts: vec![],
@@ -228,6 +264,7 @@ impl Ledger {
         owner: &str,
         request: &str,
         result: &Result<Value, CallError>,
+        verified: Option<Verified>,
     ) -> Result<(), &'static str> {
         let mut active = self.active.lock().map_err(|_| UNAVAILABLE)?;
         if !active.contains(&attempt.id) {
@@ -235,11 +272,15 @@ impl Ledger {
         }
         let path = self.path(&attempt.id)?;
         let (shard, mut bucket) = Bucket::begin(&path, false)?;
-        let last = bucket
+        let record = bucket
             .records
             .iter_mut()
             .find(|r| r.receipt.id == attempt.id && r.owner == owner && r.request == request)
-            .and_then(|r| r.receipt.attempts.last_mut())
+            .ok_or(CONFLICT)?;
+        let last = record
+            .receipt
+            .attempts
+            .last_mut()
             .filter(|a| a.state == AttemptState::Unresolved && a.number == attempt.number)
             .ok_or(CONFLICT)?;
         active.remove(&attempt.id);
@@ -257,20 +298,39 @@ impl Ledger {
                 (state, e.evidence())
             }
         };
+        record.verified = verified;
         bucket.save(shard)
     }
 
-    pub fn run(
+    pub fn dispatch(
         &self,
         attempt: &OperationAttempt,
         owner: &str,
         request: &str,
+        history: Option<&str>,
         dispatch: impl FnOnce() -> Result<Value, CallError>,
+        verify: impl FnOnce() -> Option<&'static str>,
     ) -> Result<Value, CallError> {
-        self.claim(attempt, owner, request)
+        self.claim(attempt, owner, request, history)
             .map_err(|e| CallError::Refused(e.into()).before_dispatch())?;
         let result = dispatch();
-        if self.settle(attempt, owner, request, &result).is_err() {
+        // A provider's own report cannot establish a verified effect. Check
+        // independently, without holding the ledger lock or retrying the call.
+        let verified = if history.is_none()
+            || matches!(&result, Err(e) if e.evidence() == DispatchEvidence::NotSent)
+        {
+            None
+        } else {
+            match verify() {
+                Some("applied") => Some(Verified::Applied),
+                Some("partial") => Some(Verified::Partial),
+                _ => None,
+            }
+        };
+        if self
+            .settle(attempt, owner, request, &result, verified)
+            .is_err()
+        {
             return Err(CallError::Refused(
                 "无法保存工具回执，实际效果待核对。".into(),
             ));
@@ -278,18 +338,43 @@ impl Ledger {
         result
     }
 
-    pub fn status(
-        &self,
-        id: &str,
-        owners: &HashSet<String>,
-    ) -> Result<OperationReceipt, &'static str> {
+    fn record(&self, id: &str) -> Result<Record, &'static str> {
         let _active = self.active.lock().map_err(|_| UNAVAILABLE)?;
         let path = self.path(id)?;
         let data = Bucket::decode(Shard::inspect(&path)?)?;
         data.records
             .into_iter()
-            .find(|r| r.receipt.id == id && owners.contains(&r.owner) && r.fresh(now()))
-            .map(|r| r.receipt)
+            .find(|r| r.receipt.id == id && r.fresh(now()))
             .ok_or(MISSING)
+    }
+
+    pub fn status(
+        &self,
+        id: &str,
+        owners: &HashSet<String>,
+    ) -> Result<OperationReceipt, &'static str> {
+        let record = self.record(id)?;
+        owners
+            .contains(&record.owner)
+            .then_some(record.receipt)
+            .ok_or(MISSING)
+    }
+
+    pub fn evidence(
+        &self,
+        id: &str,
+        source: &Source,
+        scope: &str,
+        binding: &Value,
+    ) -> Result<Value, &'static str> {
+        let stamp = binding["sourceStamp"].as_str().ok_or(MISSING)?;
+        let args = binding["argumentsDigest"].as_str().ok_or(MISSING)?;
+        let owner = owner(source, stamp, binding);
+        let history = history_key(&owner, scope, binding, args);
+        let record = self.record(id)?;
+        if record.owner != owner || record.history.as_ref() != Some(&history) {
+            return Err(MISSING);
+        }
+        Ok(json!({"receipt":record.receipt,"verified":record.verified}))
     }
 }

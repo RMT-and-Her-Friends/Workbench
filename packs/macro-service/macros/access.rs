@@ -187,6 +187,10 @@ struct LaunchScope {
 }
 
 impl Permit {
+    pub(super) fn history_binding(&self) -> Option<(&Path, &str, &str)> {
+        let l = self.launch.as_ref()?;
+        Some((&l.root, &l.stamp, &l.storage_id))
+    }
     // 新任务只读已提交的同一份宏库和授权，不执行迁移，不补写信任。
     pub(super) fn refresh(
         &self,
@@ -261,6 +265,16 @@ impl Permit {
     }
 }
 impl Ledger {
+    pub(super) fn history_identity(&self) -> (&str, &str) {
+        (&self.stamp, &self.storage_id)
+    }
+
+    pub(super) fn saved_step<'a>(lib: &'a Value, owner: &str, id: &str) -> Option<&'a Value> {
+        let item = macros(lib).find(|(k, _)| *k == owner)?.1;
+        let mut steps = vec![];
+        plan::steps(&item["steps"], &mut steps);
+        steps.into_iter().find(|step| step["id"] == id)
+    }
     pub(super) fn for_provider(stamp: String, storage_id: String) -> Self {
         Self {
             stamp,

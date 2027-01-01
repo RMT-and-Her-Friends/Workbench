@@ -9,6 +9,7 @@ export const optionalOperations=Object.freeze(Object.fromEntries(Object.entries(
   importPackage:['importPackage'],legacy:['importPackage','decodeLegacy'],
   imageVersion:['prepareImageVersion','imageInventory'],importImages:['importPackage','prepareImages'],exportPackage:['exportPackage'],exportAction:['exportAction'],
   calendar:['calendar'],automation:['prepareAutomation','commitAutomation'],
+  operationEvidence:['operationEvidence'],recentOperations:['recentOperations','operationEvidence'],
   editTrust:['permission'],refreshTrust:['refreshPermissions']
 }).map(([name,ops])=>[name,Object.freeze(ops)])))
 

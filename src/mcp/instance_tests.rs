@@ -1896,6 +1896,12 @@ fn write_attempt_is_not_replayed_after_a_provider_failure_and_host_restart() {
                 },
             )
         };
+        let spec = &get(&tools, "append").spec;
+        let binding = json!({
+            "plugin":spec["plugin"], "server":spec["server"], "rawName":spec["rawName"],
+            "sourceStamp":spec["sourceStamp"], "definition":spec["definition"],
+            "argumentsDigest":super::operations::fingerprint(&json!({"text":"original row","mode":mode})),
+        });
         let result = send(&get(&tools, "append"), 1, "original row");
         assert_eq!(result.is_ok(), mode == "success", "{result:?}");
         assert_eq!(fs::read_to_string(&rows).unwrap(), "original row\n");
@@ -1953,7 +1959,126 @@ fn write_attempt_is_not_replayed_after_a_provider_failure_and_host_restart() {
             assert!(repeated.is_err());
         }
         assert_eq!(query(ToolSet::Interactive).unwrap(), receipt);
+        let caller = test_provider(&restored.tools);
+        let grant = super::ToolGrant::all(ToolSet::Interactive);
+        let history = |caller: &super::ServiceProvider, binding: &Value| {
+            restored
+                .tools
+                .operation_evidence(caller, &grant, &id, binding)
+        };
+        let saved = history(&caller, &binding).unwrap();
+        assert_eq!(saved, json!({"receipt":receipt,"verified":null}));
+        for key in [
+            "plugin",
+            "server",
+            "rawName",
+            "sourceStamp",
+            "definition",
+            "argumentsDigest",
+        ] {
+            let mut changed = binding.clone();
+            changed[key] = json!("changed");
+            assert!(history(&caller, &changed).is_err(), "{key}");
+        }
+        let mut other = caller.clone();
+        other.activation.stamp = "b".repeat(64);
+        assert!(history(&other, &binding).is_err());
+        other = caller.clone();
+        other.id = "other".into();
+        assert!(history(&other, &binding).is_err());
+        other = caller.clone();
+        other.contract["operations"] = json!({"save":{"delegation":{}}});
+        assert!(history(&other, &binding).is_err());
+        let restricted = super::ToolGrant::parse(&json!({
+            "inspect":{"set":"interactive","tools":[{"plugin":"probe","server":"worker","rawName":"inspect"}]}
+        })).unwrap();
+        assert!(
+            restored
+                .tools
+                .operation_evidence(&caller, &restricted["inspect"], &id, &binding)
+                .is_err()
+        );
+        assert!(
+            restored
+                .tools
+                .operation_evidence(
+                    &caller,
+                    &super::ToolGrant::all(ToolSet::Automation),
+                    &id,
+                    &binding,
+                )
+                .is_err()
+        );
+        restored
+            .tools
+            .set_policy(
+                serde_json::from_value(json!({
+                    "plugin":"probe","stamp":binding["sourceStamp"],"source":"global","mode":"deny",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(query(ToolSet::Interactive).is_err());
+        assert_eq!(history(&caller, &binding).unwrap(), saved);
+        toggle_probe(&restored, false);
+        assert_eq!(history(&caller, &binding).unwrap(), saved);
+        assert_eq!(fs::read_to_string(&rows).unwrap(), "original row\n");
     }
+}
+
+#[test]
+fn a_lost_append_reply_has_independent_evidence_after_the_writer_is_disabled() {
+    use crate::domain::{Dispatch, OperationAttempt};
+    let (_home, ext) = fixture_with_script(
+        json!({"instance":"shared"}),
+        concat!(
+            "process.env.WRITER_APPEND_JSONL='1';\n",
+            include_str!("../../tests/fixtures/write-operations.mjs")
+        ),
+    );
+    let tools = run(&ext);
+    let get = |name| tools.iter().find(|e| e.spec["rawName"] == name).unwrap();
+    let path = PathBuf::from(call(get("inspect"))["rows"].as_str().unwrap())
+        .with_file_name("records.jsonl");
+    let tool = get("append");
+    let args = json!({"text":"原操作"});
+    let attempt = OperationAttempt {
+        id: rmt_workbench::token().unwrap(),
+        number: 1,
+    };
+    let result = (tool.invoke)(
+        args.as_object().unwrap().clone(),
+        Dispatch {
+            cancelled: &AtomicBool::new(false),
+            operation: Some(&attempt),
+            before_click: None,
+            selector: None,
+        },
+    );
+    assert!(result.is_err());
+    let spec = &tool.spec;
+    let binding = json!({
+        "plugin":spec["plugin"],"server":spec["server"],"rawName":spec["rawName"],
+        "sourceStamp":spec["sourceStamp"],"definition":spec["definition"],
+        "argumentsDigest":super::operations::fingerprint(&args)
+    });
+    toggle_probe(&ext, false);
+    let caller = test_provider(&ext.tools);
+    let grant = super::ToolGrant::all(ToolSet::Interactive);
+    for _ in 0..2 {
+        let saved = ext
+            .tools
+            .operation_evidence(&caller, &grant, &attempt.id, &binding)
+            .unwrap();
+        assert_eq!(
+            saved["receipt"]["attempts"][0]["evidence"]["delivery"],
+            "unconfirmed"
+        );
+        assert_eq!(saved["verified"], "applied");
+    }
+    let one: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(one["id"], attempt.id);
+    assert_eq!(one["text"], "原操作");
 }
 
 #[test]

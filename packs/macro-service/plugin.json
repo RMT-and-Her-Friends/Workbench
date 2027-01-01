@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "rmt-macro-service",
-  "version": "1.15.0",
+  "version": "1.16.0",
   "displayName": "宏服务",
   "description": "宏库、录制、触发器和执行引擎。",
   "extensions": {
@@ -11,6 +11,7 @@
         "capabilities": [
           "tools.callerPolicy.v1",
           "tools.operationEvidence.v1",
+          "tools.operationHistory.v1",
           "mcp.metadata.v1",
           "services.capabilities.v1",
           "services.approvals.v1",
@@ -1301,6 +1302,31 @@
                   }
                 },
                 "required": ["triggers","rows"]
+              }
+            },
+            "recentOperations": {
+              "optional": true,
+              "params": {"type":"object","properties":{},"maxProperties":0},
+              "result": {"type":"object","properties":{"runIds":{"type":"array","items":{"type":"string"}}},"required":["runIds"]}
+            },
+            "operationEvidence": {
+              "optional": true,
+              "params": {"type":"object","properties":{"runId":{"type":"string"},"taskId":{"type":"string"}},"required":["runId"],"maxProperties":2},
+              "result": {
+                "type":"object",
+                "properties":{"rows":{"type":"array","items":{
+                  "type":"object",
+                  "properties":{
+                    "ownerId":{"type":"string"},"nodeId":{"type":"string"},"operationId":{"type":"string"},
+                    "attempt":{"type":"integer"},"plugin":{"type":"string"},"server":{"type":"string"},
+                    "rawName":{"type":"string"},"sourceStamp":{"type":"string"},"definition":{"type":"string"},
+                    "argumentsDigest":{"type":"string"},"parameters":{"type":"string"},"target":{"type":"string"},
+                    "effect":{"type":"string","enum":["notSent","applied","partial","unknown"]},
+                    "evidence":{"type":"string"},"current":{"type":"string"}
+                  },
+                  "required":["ownerId","nodeId","operationId","attempt","plugin","server","rawName","sourceStamp","definition","argumentsDigest","parameters","target","effect","evidence","current"]
+                }}},
+                "required":["rows"]
               }
             },
             "refreshPermissions": {

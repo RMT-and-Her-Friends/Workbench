@@ -12,6 +12,11 @@ struct Live {
 }
 static STEPS: LazyLock<Mutex<HashMap<String, Live>>> = LazyLock::new(Default::default);
 
+pub(crate) fn task_id(run: &str) -> Option<String> {
+    let steps = STEPS.lock().unwrap();
+    Some(steps.get(run)?.task.task_id().to_owned())
+}
+
 pub fn admit(
     client: Client,
     data: &Value,

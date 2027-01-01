@@ -97,6 +97,33 @@ impl Registry {
         Ok(receipt)
     }
 
+    /// Inspect a saved write using its original tool identity and argument
+    /// digest. This returns no tool output and never dispatches the write.
+    pub fn operation_evidence(
+        &self,
+        mode: &str,
+        id: &str,
+        binding: &Value,
+    ) -> Result<Value, String> {
+        if !OperationAttempt::valid_id(id) {
+            return Err("工具操作编号无效".into());
+        }
+        let value = rpc(
+            json!({"op":"toolEvidence","mode":mode,"operationId":id,"binding":binding}),
+            None,
+        )?;
+        let receipt: OperationReceipt =
+            serde_json::from_value(value["receipt"].clone()).map_err(|_| "工具操作记录无效")?;
+        if receipt.id != id
+            || !receipt.well_formed()
+            || !(value["verified"].is_null()
+                || matches!(value["verified"].as_str(), Some("applied" | "partial")))
+        {
+            return Err("工具操作记录不匹配".into());
+        }
+        Ok(value)
+    }
+
     pub fn snapshot(&self) -> Value {
         rpc(json!({"op":"snapshot"}), None).unwrap_or(Value::Null)
     }

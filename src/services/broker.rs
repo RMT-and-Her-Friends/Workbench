@@ -46,8 +46,8 @@ impl<'a> Broker<'a> {
             "log" => "journal.write",
             // Entries and shortcuts are checked against the precise grant below.
             // An invocation can only reference a batch issued on this connection.
-            "shortcuts" | "entries" | "invoke" | "toolStatus" | "checked" | "cancel"
-            | "release" => return Ok(()),
+            "shortcuts" | "entries" | "invoke" | "toolStatus" | "toolEvidence" | "checked"
+            | "cancel" | "release" => return Ok(()),
             _ => return Err("未知平台操作".into()),
         };
         if !self.provider.permissions.contains(permission) {
@@ -74,7 +74,7 @@ impl<'a> Broker<'a> {
             // decision belongs here at each use. Previously admitted calls
             // keep their cancellation, verification and status channels.
             let work = match op.as_str() {
-                "release" | "cancel" | "checked" | "toolStatus" | "log" => None,
+                "release" | "cancel" | "checked" | "toolStatus" | "toolEvidence" | "log" => None,
                 "shortcuts"
                     if matches!(
                         v["action"].as_str(),
@@ -108,10 +108,15 @@ impl<'a> Broker<'a> {
                     Ok(None)
                 }
                 "snapshot" => Ok(Some(registry.snapshot())),
-                "toolStatus" => {
+                "toolStatus" | "toolEvidence" => {
                     let mode = v["mode"].as_str().ok_or("缺少工具集")?;
                     let grant = self.tool_sets.get(mode).ok_or("未知工具集")?;
                     let id = v["operationId"].as_str().ok_or("缺少工具操作编号")?;
+                    if op == "toolEvidence" {
+                        return registry
+                            .operation_evidence(self.provider, grant, id, &v["binding"])
+                            .map(Some);
+                    }
                     Ok(Some(json!(registry.operation_status(
                         self.provider,
                         grant,

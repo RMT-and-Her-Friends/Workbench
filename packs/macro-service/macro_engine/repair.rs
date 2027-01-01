@@ -230,6 +230,15 @@ impl Run<'_> {
                 None => original(self, retry),
             };
             let Err(error) = result else { return result };
+            // An interrupted append may already be in the original file.
+            // Finish the task so its receipt can be inspected without
+            // offering a new write in the repair dialog.
+            if let Action::Tool(call) = &node.action
+                && self.entries[call.slot].spec["append"] == "jsonl-v1"
+                && error.evidence != crate::domain::DispatchEvidence::NotSent
+            {
+                return Err(error);
+            }
             if error.is_fatal()
                 || error.disposition != super::Disposition::Propagate
                 || node.caught

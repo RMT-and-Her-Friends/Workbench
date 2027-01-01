@@ -1,6 +1,7 @@
 //! Asynchronous instances outlive the editor selection and have independent
 //! tool bindings, grants, cancellation and result slots. Only the desktop
 //! session holds task IDs and outcomes. They are never written to the library.
+pub(crate) use super::operation_history::History;
 use super::{Approval, End, Engine, Registry, Review, RunControl, Shared};
 use crate::{
     domain::Entry,
@@ -437,6 +438,14 @@ pub(crate) struct Context {
 }
 
 impl Context {
+    pub(crate) fn history(&self) -> Option<History> {
+        Some(History::new(
+            self.program.permit.history_binding()?,
+            &self.id,
+            self.program.library.clone(),
+        ))
+    }
+
     pub(super) fn root(
         pool: Arc<Pool>,
         library: Arc<Value>,
