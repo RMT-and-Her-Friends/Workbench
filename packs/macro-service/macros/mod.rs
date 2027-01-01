@@ -403,6 +403,8 @@ crate::native::service_methods! {
         Pause => "pause",
         PauseTriggers => "pauseTriggers",
         Permission => "permission",
+        PrepareAutomation => "prepareAutomation",
+        CommitAutomation => "commitAutomation",
         Permissions => "permissions",
         Put => "put",
         Ready => "ready",
@@ -827,6 +829,9 @@ impl Manager {
                 }
                 Ok(Value::Null)
             }
+            Operation::PrepareAutomation | Operation::CommitAutomation => {
+                self.automation_request(root, registry, method, params)
+            }
             Operation::Permissions
             | Operation::Permission
             | Operation::RefreshPermissions
@@ -852,6 +857,11 @@ impl Manager {
                 let first = method == "macro.open" && !std::mem::replace(&mut self.opened, true);
                 let previous = self.book.snapshot_before_edit();
                 let entries = registry.macro_entries();
+                let grant = if method == "macro.put" && params.get("automationTicket").is_some() {
+                    Some(self.access.take_automation(root, params, &entries)?)
+                } else {
+                    None
+                };
                 let mut data = if method == "macro.put" {
                     self.put(write, root, params)?
                 } else if method == "macro.importPackage" {
@@ -868,6 +878,9 @@ impl Manager {
                     data
                 };
                 let lib = self.book.current().ok_or(CONFLICT)?;
+                if let Some((id, scope)) = grant {
+                    self.access.grant_automation(&id, scope);
+                }
                 if let Err(error) =
                     self.access
                         .reconcile(root, lib, method, params, previous.as_deref())

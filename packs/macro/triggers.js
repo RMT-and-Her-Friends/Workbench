@@ -1,5 +1,6 @@
 import {defaultEditor,previewDefaults} from './action-defaults.js'
 import {walkSteps} from './step-links.js'
+import {macroToolSteps} from './tool-dependencies.js'
 import {h,icon} from '../../sdk/core.js'
 import {bindingIssue,offerDefinition,savedDefinition} from './tool-definition.js'
 import {detail,tool} from '../../sdk/workspace.js'
@@ -227,9 +228,47 @@ function hasVariable(value) {
   return value && typeof value === 'object' && (Object.hasOwn(value,'$var') || Object.values(value).some(hasVariable))
 }
 
+// Review a snapshot while the original trigger editor remains open and inert.
+async function reviewArchive(params,issue){
+  let review
+  if(!issue&&!features.automation)issue='当前宏服务不支持定时归档授权，请更新宏服务。'
+  if(!issue){
+    try{
+      const result=await request('macro.prepareAutomation',params)
+      if(result.review?.ticket&&result.review.summary?.length)review=result.review
+      else issue='没有收到完整的授权范围，请重新核对。'
+    }catch(error){issue=detail(error)}
+  }
+  const summary=h('div','mt-summary',review?review.summary.join('\n'):issue)
+  summary.dataset.role='automation-summary'
+  if(!review)summary.role='alert'
+  const cancel=button('automation-cancel','取消',()=>dialog.close())
+  const manual=button('automation-manual','仅手动运行',()=>dialog.close('manual'))
+  const allow=button('automation-allow','允许自动执行',()=>dialog.close('allow'))
+  allow.className='primary'
+  allow.disabled=!review
+  const dialog=h('dialog','ma-dialog',
+    h('h2','',review?'核对自动归档范围':'暂时无法自动归档'),
+    h('p','','选择「仅手动运行」会保存设置，并停用此宏的全部触发器。'),
+    summary,h('footer','',cancel,manual,allow))
+  dialog.id='macro-automation'
+  dialog.ariaLabel='自动归档授权'
+  dialog.onkeydown=event=>event.stopPropagation()
+  document.body.append(dialog)
+  const closed=new Promise(resolve=>dialog.onclose=resolve)
+  dialog.showModal()
+  cancel.focus()
+  await closed
+  dialog.remove()
+  if(dialog.returnValue==='manual')return {triggers:params.triggers.map(rule=>({...rule,enabled:false}))}
+  if(dialog.returnValue==='allow'&&review)return {triggers:params.triggers,ticket:review.ticket}
+}
+
 // The window picker opens a second modal. Neither dialog edits the saved item.
-export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
+export function editTriggers({item,library,uuid,tools,pickers,errors,revision,save}) {
   const draft = structuredClone(item.triggers ?? [])
+  const archive=macroToolSteps(item.steps,library.items).some(n=>
+    n.plugin==='rmt-files'&&n.server==='files'&&n.rawName==='archive_files')
   const limits={maxRunSeconds:item.maxRunSeconds}
   const limit=h('div','',timeLimit(limits,true))
   const instances=input('instances','number',item.maxInstances??'',()=>{})
@@ -266,7 +305,8 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
   const footer = h('footer','',button('trigger-cancel','取消',close),submit)
   const policyRows = h('div','mt-policies')
   const policies = h('details','mt-permissions',h('summary','','涉及的工具和子宏'),
-    h('p','','自建宏保存后生效。未信任的宏或子宏不会自动运行。'),policyRows)
+    h('p','',archive?'启用触发器前需确认归档范围。未信任的宏或子宏不会自动运行。':
+      '自建宏保存后生效。未信任的宏或子宏不会自动运行。'),policyRows)
   function refreshPolicies() {
     const probes = draft.filter(t=>sources[t.kind] && t.enabled).map(t=>t.node)
     const rows = macroPolicies([...probes,...item.steps],library.items)
@@ -420,9 +460,14 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
     if (dialog.inert) return
     message.textContent=instances.validity.valid?limitIssue(limits)||'':'同宏并发上限应为 1 至 32 的整数。'
     if(message.textContent)return
+    let blocked
     for (const [index,t] of draft.entries()) {
       const issue = validate(t)
       if (!issue) continue
+      if(archive&&t.enabled&&!validate({...t,enabled:false})){
+        blocked??=issue
+        continue
+      }
       const error = list.children[index].querySelector('.mt-error')
       error.textContent = issue
       error.scrollIntoView({block:'nearest'})
@@ -449,8 +494,17 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,save}) {
       draft.forEach((rule,i)=>{
         if(reviews.get(rule)?.querySelector('input')?.checked)saved[i].sharing='reviewed'
       })
-      if (await save(saved,limits.maxRunSeconds,instances.value===''?undefined:instances.valueAsNumber)) close()
-      else message.textContent = '未保存，原来的规则和权限保持不变。'
+      const base=await revision()
+      const choice=archive&&saved.some(t=>t.enabled)
+        ?await reviewArchive({revision:base,macroId:item.id,triggers:saved},blocked)
+        :{triggers:saved}
+      if(!choice){
+        message.textContent='未保存，原来的规则和权限保持不变。'
+        return
+      }
+      await save({...choice,revision:base,maxRunSeconds:limits.maxRunSeconds,
+        maxInstances:instances.value===''?undefined:instances.valueAsNumber})
+      close()
     } catch (error) { message.textContent = detail(error) }
     finally { dialog.inert = false }
   }

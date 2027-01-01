@@ -1826,19 +1826,29 @@ export function initMacros(config){
     const item=active
     const issue=definitionIssue(item.action)
     if(issue)return notify(issue)
-    editTriggers({item,library,uuid,tools:contributions(),pickers,errors:monitoring.errors,save:async (triggers,maxRunSeconds,maxInstances)=>{
-      if(!await persist())throw new Error(state.error)
-      await exclusively(async()=>{
+    editTriggers({item,library,uuid,tools:contributions(),pickers,errors:monitoring.errors,
+      revision:async()=>{
+        if(!await persist())throw new Failure('unsaved',state.error)
+        return state.revision
+      },
+      save:({triggers,maxRunSeconds,maxInstances,revision,ticket})=>exclusively(async()=>{
+        if(state.revision!==revision)throw new Failure('changed','宏库已变化，请重新核对触发器。')
+        let automationTicket
+        if(ticket){
+          const result=await request('macro.commitAutomation',{ticket})
+          automationTicket=result.automationTicket
+          if(!automationTicket||state.revision!==revision||!state.saved)
+            throw new Failure('changed','授权或宏库已变化，请重新核对触发器。')
+        }
         await state.saveTriggers(item,triggers,maxRunSeconds,()=>{
           if(!running(item)&&runs.forget(item)&&item===active)showRecord()
           globalFind.invalidate()
           libraryTree()
           triggerButtons()
           if(legacyHost&&enabled(item).length)notify(upgrade)
-        },maxInstances)
+        },maxInstances,automationTicket)
       })
-      return true
-    }})
+    })
   }
   role('home-macro-new').onclick=role('macro-new').onclick=()=>create('macro')
   role('home-example').onclick=()=>{

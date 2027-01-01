@@ -192,6 +192,12 @@ pub fn prepare(
                 }
                 "search_files" => preview = arg("query")?.to_owned(),
                 "copy_path" | "move_path" => preview = format!("目标路径：{}", arg("destination")?),
+                "archive_files" => {
+                    preview = format!(
+                        "归档目录　{}\n仅移动来源目录本层的常见数据文件，保留原名，不覆盖同名文件。执行中止时已移动的文件不回滚。",
+                        arg("destination")?
+                    )
+                }
                 "recycle_path" => preview = "将指定项目移入系统回收站。".into(),
                 "list_directory" | "read_file" | "view_image" | "create_directory"
                 | "file_info" => {}
@@ -471,6 +477,7 @@ pub fn summary(name: &str, v: &Value) -> String {
         .into(),
         "copy_path" => "已复制".into(),
         "move_path" => "已移动".into(),
+        "archive_files" => format!("已归档 {} 个文件，共 {} 字节", v["moved"], v["bytes"]),
         "recycle_path" => "已移入回收站".into(),
         "run_program" if v["waited"] == true => {
             format!("程序已结束，退出码 {}{note}", v["exit_code"])
@@ -569,6 +576,29 @@ pub fn summary(name: &str, v: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn archive_review_shows_the_directory_pair_and_reports_the_batch_totals() {
+        let entry = Entry {
+            spec: json!({"group":"files","name":"archive_files","approval":true,
+                "parameters":{"required":["path","destination"]}}),
+            invoke: std::sync::Arc::new(|_, _| unreachable!()),
+            remember: None,
+        };
+        let action = prepare(
+            &entry,
+            r#"{"path":"D:/下载","destination":"D:/归档"}"#,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(action.input, "D:/下载");
+        assert!(action.preview.contains("D:/归档"));
+        assert!(action.preview.contains("不覆盖"));
+        assert_eq!(
+            summary("archive_files", &json!({"moved":2,"bytes":123})),
+            "已归档 2 个文件，共 123 字节"
+        );
+    }
 
     #[test]
     fn preview_shows_the_selected_device_pair() {

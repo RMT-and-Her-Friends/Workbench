@@ -21,7 +21,7 @@ const packs = {
   conversation: ['update_plan','ask_user'],
   http:['http_request'],
   files: ['list_directory','read_file','write_file','edit_file','search_files','view_image',
-    'file_info','append_file','create_directory','copy_path','move_path','recycle_path']
+    'file_info','append_file','create_directory','copy_path','move_path','archive_files','recycle_path']
 }
 if (windows) {
   packs.desktop = ['list_windows','focus_window','capture_window','get_pixel_color','find_color',
@@ -167,6 +167,19 @@ async function verifyFiles(macro, call) {
     assert.deepEqual(await call('read_file',{path:moved}),{text:content+suffix})
     assert.equal(readFileSync(file,'utf8'),content+suffix)
     assert.equal(readFileSync(moved,'utf8'),content+suffix)
+
+    const destination=path.join(root,'归档目录')
+    const archived=path.join(destination,path.basename(file))
+    const archive=(invalid=false)=>call('archive_files',{path:folder,destination},invalid)
+    await archive(true)
+    await call('create_directory',{path:destination})
+    assert.deepEqual(await archive(),{moved:1,bytes})
+    assert.deepEqual(await info(file),missing)
+    assert.deepEqual(await archive(),{moved:0,bytes:0})
+    await call('write_file',{path:file,content:'同名新文件'})
+    await archive(true)
+    assert.equal(readFileSync(file,'utf8'),'同名新文件')
+    assert.equal(readFileSync(archived,'utf8'),content+suffix)
   } finally {
     rmSync(root,{recursive:true,force:true})
   }
@@ -338,9 +351,16 @@ export async function verifyPack(pack) {
         assert.deepEqual(macro.tools['vision/find_combination'].condition,{field:'found',equals:true})
       }
       if (pack==='files') {
-        const changes = ['write_file','edit_file','append_file','create_directory','copy_path','move_path','recycle_path']
+        const changes = ['write_file','edit_file','append_file','create_directory','copy_path','move_path','archive_files','recycle_path']
         assert.equal(tool.annotations.readOnlyHint,!changes.includes(tool.name),tool.name)
         if (tool.name!=='view_image') assert.equal(tool.outputSchema.type,'object')
+        if(tool.name==='archive_files'){
+          assert.deepEqual(settings.toolAudiences['files/archive_files'],['automation'])
+          assert.deepEqual(macro.tools['files/archive_files'].fieldOrder,['path','destination'])
+          assert.deepEqual(tool.inputSchema.required,['path','destination'])
+          assert.deepEqual([...tool.outputSchema.required].sort(),['bytes','moved'])
+          for(const key of ['bytes','moved'])assert.equal(tool.outputSchema.properties[key].type,'integer')
+        }
       }
       if (pack==='desktop') {
         const reads = ['list_windows','capture_window','get_pixel_color','find_color','window_exists',

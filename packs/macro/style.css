@@ -575,6 +575,9 @@ button[data-role$=replace-toggle][aria-expanded=true] {background:#8bdbbf16;colo
 #macro-triggers label {padding:0}
 #macro-triggers footer {margin-top:16px}
 #macro-triggers .primary:hover {background:#aaebd4;color:var(--ink)}
+#macro-automation .mt-summary {overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap;user-select:text;line-height:1.7;font-size:13px;padding:12px 14px;background:var(--field);border-radius:10px}
+#macro-automation .mt-summary[role=alert] {color:#ffa49c}
+#macro-automation footer {flex-wrap:wrap}
 .mt-add,.mt-line,.mt-head,.mt-line label,.mt-head label {display:flex;align-items:center;gap:8px}
 .mt-add,.mt-line {flex-wrap:wrap}
 .mt-add {padding-bottom:14px}

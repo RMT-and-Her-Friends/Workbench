@@ -307,6 +307,18 @@ function reviewDecision(run,{kind,text}){
     if(deny)delete run.denyReview
     return !deny
   }
+  if(reviewPipe&&process.env.RMT_TEST_SUITE==='scheduled-archive'&&kind==='prepared'&&typeof text==='string'){
+    const expected=run.expectedDraft,deny=run.denyReview===kind
+    delete run.expectedDraft
+    if(deny)delete run.denyReview
+    const lines=text.replaceAll('\r\n','\n').split('\n')
+    const matched=!!expected&&lines.slice(0,4).join('\n')==='确认本次操作？\n请求插件　rmt-macro\n服务　macro.commitAutomation\n服务插件　rmt-macro-service'&&
+      /^内容指纹　[a-f0-9]{64}$/.test(lines[4])&&lines[5]==='允许以下宏在指定时间自动归档？仅在所列范围内执行。'&&
+      lines.slice(6,-2).join('\n')===expected&&lines.slice(-2).join('\n')==='\n如果没有主动核对本次请求，请选择取消。'&&
+      lines.includes('读取并移出　'+path.join(run.home,'downloads'))&&lines.includes('同名移入并写入　'+path.join(run.home,'archive'))
+    run.reviews.push({kind,text,matched,approved:matched&&!deny})
+    return matched&&!deny
+  }
   if(reviewPipe&&process.env.RMT_TEST_SUITE==='macro-archive'&&kind==='prepared'&&typeof text==='string'){
     run.reviews.push({kind,text})
     const expected=run.expectedDraft

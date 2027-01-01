@@ -105,6 +105,7 @@ test('a timed-out trigger edit is saved only after confirmation of that operatio
   let confirmations=0
   const pending=editor.saveTriggers(item,triggers,10,()=>confirmations++)
   const [write]=messages
+  assert.equal(Object.hasOwn(write.params,'automationTicket'),false)
   assert.deepEqual(write.params.library,{items:[{...item,triggers,maxRunSeconds:10}]})
   assert.match(write.params.operationId,/^[a-f0-9-]{36}$/)
   t.mock.timers.tick(runtimeService.contract.operations.put.timeout+500)
@@ -124,6 +125,47 @@ test('a timed-out trigger edit is saved only after confirmation of that operatio
   assert.equal(item.maxRunSeconds,10)
   assert.equal(confirmations,1)
   assert.deepEqual(applied,['after'])
+})
+
+test('archive authorization travels only on the approved trigger save, never in the library or a later manual save',async t=>{
+  const {editor,item,messages}=setup(t)
+  const trigger={id:'archive',kind:'interval',seconds:60,enabled:true}
+  const ticket=crypto.randomUUID()
+  const automatic=editor.saveTriggers(item,[trigger],30,()=>{},1,ticket)
+  const [write]=messages
+  assert.equal(write.method,'macro.put')
+  assert.equal(write.params.automationTicket,ticket)
+  assert.deepEqual(write.params.library,{items:[{...item,triggers:[trigger],maxRunSeconds:30,maxInstances:1}]})
+  assert.deepEqual(item.triggers,[])
+  reply(write,{revision:'enabled'})
+  await automatic
+  assert.deepEqual(item.triggers,[trigger])
+  const disabled={...trigger,enabled:false}
+  const manual=editor.saveTriggers(item,[disabled],30,()=>{},1)
+  assert.equal(messages[1].params.revision,'enabled')
+  assert.equal(Object.hasOwn(messages[1].params,'automationTicket'),false)
+  assert.equal(JSON.stringify(messages[1].params.library).includes(ticket),false)
+  assert.deepEqual(item.triggers,[trigger])
+  reply(messages[1],{revision:'manual'})
+  await manual
+  assert.deepEqual(item.triggers,[disabled])
+})
+
+test('a rejected archive authorization preserves the saved trigger and never leaks into autosave',async t=>{
+  const {editor,item,messages}=setup(t)
+  const old={id:'archive',kind:'daily',time:'20:00',enabled:true}
+  item.triggers=[old]
+  const write=editor.saveTriggers(item,[{...old,time:'21:00'}],10,assert.fail,1,crypto.randomUUID())
+  reject(messages[0],'请重新核对自动化范围。')
+  await assert.rejects(write,/重新核对自动化范围/)
+  assert.deepEqual(item.triggers,[old])
+  assert.equal(editor.revision,'before')
+  editor.changed()
+  const save=editor.persist()
+  assert.equal(Object.hasOwn(messages[1].params,'automationTicket'),false)
+  assert.deepEqual(messages[1].params.library.items[0].triggers,[old])
+  reply(messages[1],{revision:'saved'})
+  assert.equal(await save,true)
 })
 
 for(const method of ['macro.put','macro.restore','macro.importPackage']){

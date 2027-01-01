@@ -1,5 +1,6 @@
 //! Trust belongs to this installation and the local copy of a macro. Imported programs never supply
 //! their own trust. One review covers the listed dependencies and triggers.
+mod automation;
 mod plan;
 #[cfg(test)]
 mod tests;
@@ -33,6 +34,8 @@ struct Row {
     generation: String,
     blocked: bool,
     trusted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    automation: Option<automation::Grant>,
 }
 
 impl Row {
@@ -40,6 +43,7 @@ impl Row {
         !self.blocked && self.trusted
     }
     fn reset(&mut self) {
+        self.automation = None;
         self.generation = storage::unique();
         self.trusted = false;
     }
@@ -107,6 +111,7 @@ fn load(root: &Path, stamp: &str, storage_id: &str, bytes: &[u8]) -> Result<Rows
                         generation: row.generation,
                         blocked: row.blocked,
                         trusted: false,
+                        automation: None,
                     },
                 )
             })
@@ -136,6 +141,7 @@ pub(super) struct Ledger {
     saved: Option<String>,
     valid: bool,
     reviews: HashMap<String, Review>,
+    automation: HashMap<String, automation::Proposal>,
 }
 fn read(root: &Path) -> Result<Option<Vec<u8>>, String> {
     let path = root.join("macros/access.json");
@@ -176,6 +182,7 @@ struct LaunchScope {
     stamp: String,
     storage_id: String,
     scope: Scope,
+    archive: Option<(String, automation::Grant)>,
 }
 
 impl Permit {
@@ -200,9 +207,27 @@ impl Permit {
             ..Default::default()
         };
         let lib = super::library::Book::latest(root)?;
+        if let Some((owner, expected)) = &original.archive {
+            let item = macros(&lib).find(|(id, _)| *id == owner).ok_or(STALE)?.1;
+            if ledger
+                .rows
+                .get(owner)
+                .and_then(|row| row.automation.as_ref())
+                != Some(expected)
+            {
+                return Err(STALE.into());
+            }
+            ledger.scheduled(&lib, owner, entries, &item["triggers"])?;
+        }
         // 展开步骤的合成编号只在所属宏的执行快照内有效。
         let owner = target.split_once(':').map_or(target, |(id, _)| id);
-        let plan = ledger.plan(&lib, owner, entries, self.automatic.then_some(&Value::Null))?;
+        let mut plan = ledger.plan(&lib, owner, entries, self.automatic.then_some(&Value::Null))?;
+        if self.automatic && plan.archive {
+            if original.archive.is_none() {
+                return Err(STALE.into());
+            }
+            plan.bind_directories(&lib, entries)?;
+        }
         if plan.needs_review
             || !plan.owners.is_subset(&self.owners)
             || !plan.scope.is_subset(&original.scope)
@@ -218,6 +243,7 @@ impl Permit {
             return Err(STALE.into());
         }
         plan.restrict(entries);
+        self.guard_archive(entries);
         super::inline::snapshot(super::references::projection(Arc::unwrap_or_clone(lib)))
             .map(Arc::new)
     }
@@ -261,6 +287,7 @@ impl Ledger {
 
     pub(super) fn reset_reviews(&mut self) {
         self.reviews.clear();
+        self.automation.clear();
     }
     fn check(&self, root: &Path) -> Result<(), String> {
         if !self.valid || read(root)?.as_deref().map(crate::plugins::digest) != self.saved {
@@ -359,6 +386,9 @@ impl Ledger {
                             && before.is_none()
                             && previous.is_some()));
             }
+            if !enabled(&item["triggers"]) {
+                row.automation = None;
+            }
             row.content = content;
             rows.insert(id.into(), row);
         }
@@ -418,6 +448,7 @@ impl Plan {
             };
             e.spec["approval"] = json!(strict);
             e.spec["strict"] = json!(strict);
+            self.guard_arguments(e);
             true
         });
     }
@@ -436,9 +467,11 @@ impl Manager {
         let lib = self.book.current().ok_or(CONFLICT)?;
         let item = macros(lib).find(|(k, _)| *k == id).ok_or(CONFLICT)?.1;
         let auto = params.get("trigger").is_some();
-        let p = self
-            .access
-            .plan(lib, id, entries, auto.then_some(&item["triggers"]))?;
+        let p = if auto {
+            self.access.scheduled(lib, id, entries, &item["triggers"])?
+        } else {
+            self.access.plan(lib, id, entries, None)?
+        };
         if p.needs_review {
             return Err(REVIEW.into());
         }
@@ -451,12 +484,21 @@ impl Manager {
                 root: root.to_owned(),
                 stamp: self.access.stamp.clone(),
                 storage_id: self.access.storage_id.clone(),
+                archive: if auto {
+                    self.access.rows[id]
+                        .automation
+                        .clone()
+                        .map(|scope| (id.to_owned(), scope))
+                } else {
+                    None
+                },
                 scope: p.scope,
             })),
             owners: Arc::new(p.owners),
             automatic: auto,
             input: p.input,
         };
+        permit.guard_archive(entries);
         Ok(())
     }
 
@@ -475,7 +517,7 @@ impl Manager {
             for (id, m) in macros(lib).filter(|(_, m)| enabled(&m["triggers"])) {
                 let result = if self.access.valid {
                     self.access
-                        .plan(lib, id, entries, Some(&m["triggers"]))
+                        .scheduled(lib, id, entries, &m["triggers"])
                         .and_then(|p| {
                             if !p.needs_review {
                                 Ok(p.monitors)
@@ -537,7 +579,7 @@ impl Manager {
                 let auto = enabled(&item["triggers"]);
                 let plan = self.access.plan(lib, id, &entries, None);
                 let automatic =
-                    auto.then(|| self.access.plan(lib, id, &entries, Some(&item["triggers"])));
+                    auto.then(|| self.access.scheduled(lib, id, &entries, &item["triggers"]));
                 let needs_trust = plan.as_ref().is_ok_and(|p| p.needs_review)
                     || automatic
                         .as_ref()

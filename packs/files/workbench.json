@@ -1,5 +1,6 @@
 {
   "requires": {"capabilities":["mcp.metadata.v1"]},
+  "toolAudiences": {"files/archive_files": ["automation"]},
   "toolMetadata": {
     "local.rmt.actions.v1": {
       "files/file_info": {
@@ -30,6 +31,9 @@
         "macro": true, "category": "文件管理", "icon": "layers", "fieldOrder": ["path", "destination"]
       },
       "files/move_path": {
+        "macro": true, "category": "文件管理", "icon": "folder", "fieldOrder": ["path", "destination"]
+      },
+      "files/archive_files": {
         "macro": true, "category": "文件管理", "icon": "folder", "fieldOrder": ["path", "destination"]
       },
       "files/recycle_path": {"macro": true, "category": "文件管理", "icon": "tools"}
