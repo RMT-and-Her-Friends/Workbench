@@ -9,7 +9,7 @@ import {getTargets,launch,setValue} from '../helpers/windows.mjs'
 
 assert.match(process.env.RMT_ARCHITECTURE_DESKTOP||'',/^RmtArchitecture-/)
 assert.equal(process.env.RMT_REVIEW_FIXTURES,'1')
-const archive=path.resolve('dist/rmt-plugin-kit-1.6.0.zip'),output=path.resolve('dist/offline-tool')
+const archive=path.resolve('dist/rmt-plugin-kit-1.7.0.zip'),output=path.resolve('dist/offline-tool')
 const digest=file=>createHash('sha256').update(readFileSync(file)).digest('hex')
 const evidence={windows:os.release(),node:process.version,kit:digest(archive),calls:[]}
 const base=mkdtempSync(path.join(os.tmpdir(),'rmt-offline-tool-'))

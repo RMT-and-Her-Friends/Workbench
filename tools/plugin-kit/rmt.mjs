@@ -7,6 +7,7 @@ import {fileURLToPath} from 'node:url'
 import {tmpdir} from 'node:os'
 import path from 'node:path'
 import projects from './projects.mjs'
+import {compareActions} from './actions.mjs'
 import {check} from './check.mjs'
 import {create,templates} from './templates.mjs'
 import {zipFiles} from './zip.mjs'
@@ -17,7 +18,7 @@ if(machine)argv.shift()
 let phase='arguments',project
 function emit(data){
   process.exitCode=data.status==='unknown'?3:data.status==='blocked'?2:0
-  console.log(JSON.stringify({command:['init','check','checkpoint','capabilities','pack','trial','docs'].includes(argv[0])?argv[0]:null,...data}))
+  console.log(JSON.stringify({command:['init','check','checkpoint','capabilities','compare-actions','pack','trial','docs'].includes(argv[0])?argv[0]:null,...data}))
 }
 
 function packageSnapshot(files,zip){
@@ -145,6 +146,15 @@ async function run([cmd,folder='.',...args]){
     if(!point)throw Error('无法保留检查点。请核对 Windows 完整工具包、双文件任务计数源码和目录变动。')
     return emit({status:'saved',project,checkpoint:point})
   }
+  if(cmd==='compare-actions'){
+    phase='check'
+    if(args.length!==1)throw Error('请指定原工程和目标工程')
+    const pair=[folder,args[0]].map(dir=>check(path.resolve(dir)))
+    const [before,after]=pair.map(p=>JSON.parse(new TextDecoder().decode(p.files.get('plugin.json'))))
+    const {sameContract,changes,lines}=compareActions(before,after)
+    if(machine)return emit({status:'checked',projects:pair.map(identity),sameContract,changes,execution:'notRun'})
+    return console.log(lines.join('\n'))
+  }
   if(cmd==='capabilities'){
     phase='check'
     return emit({status:'checked',...catalog([folder,...args].map(source=>check(path.resolve(source))))})
@@ -176,8 +186,8 @@ async function run([cmd,folder='.',...args]){
     if(machine)return emit({status:'ok',hits})
     return console.log(hits.join('\n')||'没有匹配项，运行 docs 查看全部说明')
   }else if(!['check','pack'].includes(cmd)){
-    if(machine)return emit({status:['help','--help'].includes(cmd)?'ok':'blocked',phase,commands:['init','check','checkpoint','capabilities','pack','trial','docs']})
-    console.log('node rmt.mjs [--json] init [空目录] [tasks|counter|note|blank|typed|custom|tool|service-provider|service-client] | check [目录] | checkpoint [目录] | capabilities [目录...] | pack [目录] | trial [目录或 ZIP] [测试依赖...] | docs [关键词]')
+    if(machine)return emit({status:['help','--help'].includes(cmd)?'ok':'blocked',phase,commands:['init','check','checkpoint','capabilities','compare-actions','pack','trial','docs']})
+    console.log('node rmt.mjs [--json] init [空目录] [tasks|counter|note|blank|typed|custom|tool|service-provider|service-client|action|action-alt] | check [目录] | checkpoint [目录] | capabilities [目录...] | compare-actions 原工程 目标工程 | pack [目录] | trial [目录或 ZIP] [测试依赖...] | docs [关键词]')
     if(cmd&&!['help','--help'].includes(cmd))process.exitCode=1
     return
   }
@@ -186,12 +196,13 @@ async function run([cmd,folder='.',...args]){
   const {report,files,uiOnly,toolPack,servicePack}=checked
   project=identity(checked)
   if(machine&&cmd==='check')return emit({status:'checked',project,permissions:report.permissions,
-    tools:report.tools.map(id=>({id,status:'unauthorized'})),discovery:report.discovery?'unknown':undefined,
+    tools:report.tools.map(id=>({id,status:'unauthorized'})),macroActions:report.macroActions.map(id=>({id,status:'unauthorized'})),
+    discovery:report.discovery?'unknown':undefined,
     contracts:report.contracts,execution:'notRun'})
   if(!machine)console.log(JSON.stringify({status:'结构检查通过，未运行',...report,files:uiOnly||toolPack||servicePack?[...files.keys()]:undefined},null,2))
   if(cmd!=='pack')return
   phase='pack'
-  if(!uiOnly&&!toolPack&&!servicePack)throw Error('pack 支持普通界面插件、tool 和 service-provider 模板，不能省略其他入口打包')
+  if(!uiOnly&&!toolPack&&!servicePack)throw Error('pack 支持普通界面插件、tool、action 和 service-provider 模板，不能省略其他入口打包')
   const zip=path.join(root,report.name+'-'+report.version+'.zip')
   packageSnapshot(files,zip)
   if(machine)return emit({status:'packed',project,file:path.basename(zip),sha256:sha256(readFileSync(zip))})
