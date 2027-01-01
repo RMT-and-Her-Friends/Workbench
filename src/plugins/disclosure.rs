@@ -168,6 +168,14 @@ fn dependencies(lines: &mut Vec<String>, client: &Value) {
     add(lines, "可选服务", &client["uses"]);
     add(lines, "服务权限", &client["servicePermissions"]);
     add(lines, "必需方法", &client["requiredOperations"]);
+    for (name, contract) in client["serviceContracts"].as_object().into_iter().flatten() {
+        lines.push(format!(
+            "服务契约　{} · {} / {}",
+            label(&Value::String(name.clone())),
+            label(&contract["publisher"]),
+            label(&contract["contractId"])
+        ));
+    }
 }
 
 // Also used in the trusted prompt. The selected service grants are rendered
@@ -267,8 +275,33 @@ pub(crate) fn preview(ext: &Value, mcp: bool) -> Vec<String> {
             entry.version,
             grant_summary(entry.policy)
         ));
-        add(&mut lines, "服务申请", &entry.policy["permissions"]);
+        let contract = entry.contract();
+        if contract["publisher"].is_string() {
+            lines.push(format!(
+                "{} 提供契约　{} / {}",
+                entry.id,
+                label(&contract["publisher"]),
+                label(&contract["contractId"])
+            ));
+        }
+        add(
+            &mut lines,
+            &format!("{} 服务申请", entry.id),
+            &entry.policy["permissions"],
+        );
         dependencies(&mut lines, entry.policy);
+        for (name, link) in entry.policy["links"].as_object().into_iter().flatten() {
+            let title = format!("{} 调用 {}", entry.id, label(&Value::String(name.clone())));
+            lines.push(format!(
+                "{} v{} · {} / {}",
+                title,
+                link["version"].as_u64().unwrap_or_default(),
+                label(&link["publisher"]),
+                label(&link["contractId"])
+            ));
+            add(&mut lines, &format!("{title} 权限"), &link["permissions"]);
+            add(&mut lines, &format!("{title} 方法"), &link["operations"]);
+        }
     }
     for (field, title) in [("views", "页面"), ("editors", "编辑器")] {
         if let Some(map) = ext[field].as_object() {

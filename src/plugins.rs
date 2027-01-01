@@ -388,7 +388,7 @@ pub(crate) fn validate_runtime_entry(
     stamp: &str,
     home: &Path,
 ) -> Result<RuntimeEntry, String> {
-    let p = Plugin::discover_named(root.to_path_buf(), false, home, Some(name))?;
+    let p = Plugin::discover_named(root.to_path_buf(), false, home, Some(name), None)?;
     let settings = prefs(home)?;
     if p.runtime.is_none()
         || p.assessment.problem.is_some()
@@ -485,7 +485,7 @@ impl Plugin {
         }
     }
     fn discover(root: PathBuf, bundled: bool, home: &Path) -> Result<Self, String> {
-        Self::discover_named(root, bundled, home, None)
+        Self::discover_named(root, bundled, home, None, None)
     }
 
     fn discover_named(
@@ -493,6 +493,7 @@ impl Plugin {
         bundled: bool,
         home: &Path,
         expected: Option<&str>,
+        mut disclosures: Option<&mut Vec<String>>,
     ) -> Result<Self, String> {
         check_path(&root)?;
         let raw = read(&root.join("plugin.json"))?;
@@ -605,6 +606,11 @@ impl Plugin {
             assessment.problem.get_or_insert(issue);
             Map::new()
         });
+        // Compare the installed declaration before any partial grant is applied.
+        // Use the same manifest read as the stamp, without retaining it in the catalog.
+        if let Some(lines) = disclosures.as_deref_mut() {
+            *lines = disclosure::preview(settings, config.exists());
+        }
         let mut skills = vec![];
         let dir = root.join("skills");
         if dir.exists() {
@@ -613,6 +619,16 @@ impl Plugin {
                     for child in children {
                         if !child.join("SKILL.md").exists() {
                             continue;
+                        }
+                        if let Some(lines) = disclosures.as_deref_mut() {
+                            let relative = child.strip_prefix(&root).map_err(|_| UNSAFE)?;
+                            lines.push(format!(
+                                "技能　{}",
+                                relative
+                                    .join("SKILL.md")
+                                    .to_string_lossy()
+                                    .replace('\\', "/")
+                            ));
                         }
                         match Skill::discover(&child, &name, &mut stamp) {
                             Ok(s) => skills.push(Arc::new(s)),

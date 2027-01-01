@@ -741,6 +741,101 @@ fn preview_separates_ui_background_service_and_runtime_tool_discovery() {
 }
 
 #[test]
+fn shared_service_permission_changes_identify_the_receiving_channel() {
+    let preview = |first, second| {
+        disclosure::preview(
+            &json!({"runtimeService":{"provides":{"north":1,"south":1},"channels":{
+                "north":{"permissions":[first]},
+                "south":{"permissions":[second]}
+            }}}),
+            false,
+        )
+    };
+    let previous = preview("journal.write", "tools.catalog");
+    let update = preview("tools.catalog", "journal.write");
+    let changes = update
+        .iter()
+        .filter(|line| !previous.contains(line))
+        .collect::<Vec<_>>();
+    assert!(
+        changes
+            .iter()
+            .any(|line| line.contains("north 服务申请　tools.catalog"))
+    );
+    assert!(
+        changes
+            .iter()
+            .any(|line| line.contains("south 服务申请　journal.write"))
+    );
+}
+
+#[test]
+fn update_compares_complete_declarations_without_changing_the_current_grant() {
+    let f = Fixture::new();
+    let mut doc = service_doc("mixed", "forecast", "1.0.0", "weather");
+    let ext = &mut doc["extensions"]["local.rmt.workbench"];
+    ext["frontend"] = json!({"api":1,"permissions":["tasks.summary"],"uses":{"navigation":1}});
+    let entry = ext["runtimeService"]["executable"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let old = zip(
+        doc,
+        &[
+            (&entry, "private fixture"),
+            ("main.js", "private script"),
+            (
+                "skills/report/SKILL.md",
+                "---\nname: report\ndescription: report\n---\nprivate body",
+            ),
+        ],
+    );
+    let initial = f.inspect(&old, false).unwrap();
+    assert!(initial["previousDisclosures"].is_null());
+    f.install(&old, false).unwrap();
+    let p = f.plugin();
+    Catalog::load(
+        &f.home,
+        &f.bundled,
+        Some(Change {
+            enabled: true,
+            allow_frontend: Some(true),
+            allow_services: Some(vec![]),
+            ..Change::disable(p.name.clone(), p.stamp.clone())
+        }),
+    )
+    .unwrap();
+    let new = zip(
+        json!({"$schema":SCHEMA,"name":"mixed","version":"2.0.0",
+        "extensions":{"local.rmt.workbench":{"frontend":{
+            "api":1,"permissions":["tasks.summary","tasks.control"],"uses":{"navigation":2}
+        }}}}),
+        &[("main.js", "updated")],
+    );
+    let preview = f.inspect(&new, false).unwrap();
+    assert_eq!(preview["previousDisclosures"], initial["disclosures"]);
+    assert_eq!(preview["installedStamp"], p.stamp);
+    assert!(
+        preview["previousDisclosures"]
+            .to_string()
+            .contains("本机服务 forecast")
+    );
+    assert!(preview["disclosures"].to_string().contains("navigation v2"));
+    assert!(!preview.to_string().contains("private "));
+    let active = f.plugin();
+    assert!(active.enabled && active.runtime.is_none());
+    f.toggle(false);
+    let mut changed = f.inspect(&new, false).unwrap();
+    changed["previousDisclosures"] = json!([]);
+    assert!(install(&f.home, &f.bundled, &new, false, &changed).is_err());
+    assert_eq!(f.plugin().stamp, p.stamp);
+    f.install(&new, false).unwrap();
+    let updated = f.plugin();
+    assert_ne!(updated.stamp, p.stamp);
+    assert!(!updated.enabled);
+}
+
+#[test]
 fn mixed_installation_restores_only_the_confirmed_contributions() {
     let f = Fixture::new();
     let mut doc = service_doc("mixed", "forecast", "1.0.0", "weather");
