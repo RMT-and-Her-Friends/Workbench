@@ -7,13 +7,17 @@ function confirmCall(info,signal){
   const cancel=h('button','','取消'),allow=h('button','primary','仅执行这一次')
   cancel.dataset.role='extension-deny'
   allow.dataset.role='extension-allow'
-  const identity=[info.plugin,info.server,info.rawName].map(s=>h('bdi','',s))
+  const identity=[
+    ['工具提供方',info.plugin],['服务',info.server],['目标工具',info.rawName],
+    ['调用方',info.plugin+' · '+(info.view||'当前视图')],['安装修订',info.stamp||'宿主未提供'],
+    ['用途','手动调用本插件工具'],['数据范围','下方全部参数，结果返回当前视图']
+  ]
   const args=JSON.stringify(info.args,null,2).replace(/[\u202a-\u202e\u2066-\u2069]/g,
     c=>'\\u'+c.charCodeAt(0).toString(16))
   const dialog=h('dialog','ext-approval',
     h('h2','','确认调用插件工具'),
-    h('p','','以下参数会发送给本地插件。请核对插件和工具名称，确认后才会执行。'),
-    h('dl','',...['插件','服务','工具'].flatMap((label,i)=>[h('dt','',label),h('dd','',identity[i])])),
+    h('p','','仅允许这一次手动调用，不授予自动化、录制或外发权限。'),
+    h('dl','',...identity.flatMap(([label,value])=>[h('dt','',label),h('dd','',h('bdi','',value))])),
     h('pre','',args),
     h('div','ext-buttons',cancel,allow))
   dialog.ariaLabel='确认调用插件工具'

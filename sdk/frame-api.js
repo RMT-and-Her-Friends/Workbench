@@ -22,7 +22,7 @@ export function listen(target,topic,fn,opts){
   if(target===runtimeEvents&&topic==='catalog'&&current)fn({detail:current})
 }
 export async function request(method,params,options){
-  if(['tools.catalog','tools.policy','plugins.refresh','tools.sessionPreview'].includes(method))
+  if(['tools.catalog','tools.policy','plugins.refresh','tools.sessionPreview','tools.consents','tools.revokeConsent'].includes(method))
     return send('tools',method,params)
   const [id,op]=method.split('.')
   const version=manifest.requiresServices?.[id]??manifest.uses?.[id]

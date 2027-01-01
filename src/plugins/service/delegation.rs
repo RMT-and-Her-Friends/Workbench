@@ -1,6 +1,6 @@
 //! Matching a service scope alone never grants a delegated tool call. Both
 //! packages have to agree on the method, the exact tool and every output.
-//! Tool publication and the user's one-time review narrow this further.
+//! Tool publication and the user's host-confirmed scope narrow this further.
 use crate::{
     domain::valid_tool_id,
     tool_grants::{Tool, ToolGrant},
@@ -38,14 +38,26 @@ pub(crate) fn outputs(fields: &Value) -> Result<BTreeSet<String>, String> {
 struct Scope {
     tool: Tool,
     deliver: Value,
+    #[serde(default)]
+    remember: Option<String>,
 }
 
 fn scope(data: &Value) -> Result<(Tool, BTreeSet<String>), String> {
     let spec: Scope = serde_json::from_value(data.clone()).map_err(|_| INVALID)?;
-    if !spec.tool.valid() {
+    if !spec.tool.valid()
+        || spec.remember.as_deref().is_some_and(|v| v != "exact")
+        || (data.get("remember").is_some() && spec.remember.is_none())
+    {
         return Err(INVALID.into());
     }
     Ok((spec.tool, outputs(&spec.deliver)?))
+}
+
+pub(crate) fn scoped(contract: &Value) -> bool {
+    contract["operations"].as_object().is_some_and(|ops| {
+        ops.values()
+            .any(|op| op["delegation"]["remember"] == "exact")
+    })
 }
 
 pub(crate) fn package(settings: &Value) -> Result<(), String> {
@@ -60,6 +72,15 @@ pub(crate) fn package(settings: &Value) -> Result<(), String> {
             .is_some_and(|caps| caps.iter().any(|cap| cap == "tools.delegation.v1"))
     {
         return Err("使用工具委托的双方都必须声明 tools.delegation.v1。".into());
+    }
+    let supports_consent = settings["requires"]["capabilities"]
+        .as_array()
+        .is_some_and(|caps| caps.iter().any(|cap| cap == "tools.scopedConsent.v1"));
+    if !supports_consent
+        && (scoped(&runtime["contract"])
+            || super::Declaration::all(runtime).any(|entry| scoped(entry.contract())))
+    {
+        return Err("按范围记住授权须声明 tools.scopedConsent.v1。".into());
     }
     if let Some(declared) = declared {
         for (service, methods) in declared.as_object().ok_or(INVALID)? {
@@ -78,6 +99,9 @@ pub(crate) fn package(settings: &Value) -> Result<(), String> {
                     return Err(INVALID.into());
                 }
                 scope(fields)?;
+                if !supports_consent && fields.get("remember").is_some() {
+                    return Err("按范围记住授权须声明 tools.scopedConsent.v1。".into());
+                }
             }
         }
     }
@@ -110,7 +134,9 @@ fn select<'a>(
 ) -> Result<&'a ToolGrant, String> {
     let spec = rule["delegation"]
         .as_object()
-        .filter(|obj| obj.len() == 1)
+        .filter(|obj| {
+            obj.len() == 1 || (obj.len() == 2 && obj.get("remember").is_some_and(|v| v == "exact"))
+        })
         .ok_or(INVALID)?;
     let key = spec.get("toolSet").and_then(Value::as_str).ok_or(INVALID)?;
     grants
@@ -172,7 +198,11 @@ pub(super) fn resolve(
     let grants = ToolGrant::parse(&contract["toolSets"])?;
     let rule = &contract["operations"][method];
     let grant = select(&grants, rule)?;
-    if grant.single_interactive() != Some(&tool) || deliver != fields(&rule["result"])? {
+    if grant.single_interactive() != Some(&tool)
+        || deliver != fields(&rule["result"])?
+        || rule["delegation"].get("remember")
+            != consumer["toolDelegations"][service][method].get("remember")
+    {
         return Err(DENIED.into());
     }
     Ok(grant.clone())
@@ -185,6 +215,52 @@ mod tests {
 
     fn examples() -> Value {
         serde_json::from_str(include_str!("../../../tests/fixtures/delegation.json")).unwrap()
+    }
+
+    #[test]
+    fn scoped_consent_requires_both_parties_to_opt_in_to_the_exact_method() {
+        let mut docs = examples();
+        let old = docs.clone();
+        docs["client-a"]["frontend"]["toolDelegations"]["relay"]["save"]["remember"] =
+            json!("exact");
+        docs["relay"]["runtimeService"]["contract"]["operations"]["save"]["delegation"]["remember"] =
+            json!("exact");
+        for side in ["relay", "client-a"] {
+            assert!(package(&docs[side]).is_err());
+            docs[side]["requires"]["capabilities"] =
+                json!(["tools.delegation.v1", "tools.scopedConsent.v1"]);
+            package(&docs[side]).unwrap();
+        }
+        let service = &docs["relay"]["runtimeService"];
+        let client = &docs["client-a"]["frontend"];
+        provider(service).unwrap();
+        resolve(&service["contract"], client, "relay", "save").unwrap();
+        assert!(
+            resolve(
+                &old["relay"]["runtimeService"]["contract"],
+                client,
+                "relay",
+                "save"
+            )
+            .is_err()
+        );
+        assert!(
+            resolve(
+                &service["contract"],
+                &old["client-a"]["frontend"],
+                "relay",
+                "save"
+            )
+            .is_err()
+        );
+        for bad in [Value::Null, json!("all"), json!(true)] {
+            let mut runtime = service.clone();
+            runtime["contract"]["operations"]["save"]["delegation"]["remember"] = bad.clone();
+            assert!(provider(&runtime).is_err());
+            let mut settings = docs["client-a"].clone();
+            settings["frontend"]["toolDelegations"]["relay"]["save"]["remember"] = bad;
+            assert!(package(&settings).is_err());
+        }
     }
 
     #[test]

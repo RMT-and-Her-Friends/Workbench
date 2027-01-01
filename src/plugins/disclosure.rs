@@ -60,7 +60,11 @@ pub(crate) fn grant_summary(runtime: &Value) -> String {
     for (field, text) in [
         (
             "delegation",
-            "仅按本次确认的参数执行一次工具委托，每次重新确认",
+            if super::service::delegation::scoped(c) {
+                "仅按宿主核对的参数执行工具委托。启用不授予调用权，符合条件时可由用户记住精确范围"
+            } else {
+                "仅按本次确认的参数执行一次工具委托，每次重新确认"
+            },
         ),
         ("approval", "请求授权确认"),
         ("picker", "文件选择"),
@@ -121,6 +125,18 @@ pub(crate) fn frontend_scope(frontend: &Value) -> String {
             .map(label)
             .collect::<Vec<_>>();
         grants.push(format!("{service}（{}）", scopes.join("、")));
+    }
+    if frontend["toolDelegations"]
+        .as_object()
+        .is_some_and(|services| {
+            services.values().any(|methods| {
+                methods
+                    .as_object()
+                    .is_some_and(|ops| ops.values().any(|op| op["remember"] == "exact"))
+            })
+        })
+    {
+        grants.push("可申请按精确范围记住交互委托，启用不会保存授权".into());
     }
     if grants.is_empty() {
         "界面".into()

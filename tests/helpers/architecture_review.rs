@@ -1,5 +1,6 @@
 //! Test-only substitute for the native warning dialog. The test driver sends
 //! a single explicit decision through this process's own stdin pipe.
+use super::{Choice, Kind};
 use serde::Deserialize;
 use serde_json::json;
 use std::io::{self, BufRead, Read, Write};
@@ -9,17 +10,26 @@ use std::io::{self, BufRead, Read, Write};
 struct Decision {
     id: u64,
     approved: bool,
+    #[serde(default)]
+    remember: bool,
 }
 
-fn accepted(id: u64, line: &str) -> bool {
-    serde_json::from_str::<Decision>(line).is_ok_and(|d| d.id == id && d.approved)
+fn decision(id: u64, kind: Kind, line: &str) -> Choice {
+    match serde_json::from_str::<Decision>(line) {
+        Ok(d) if d.id == id && d.approved => match (kind, d.remember) {
+            (Kind::Capability, true) => Choice::Remember,
+            (_, false) => Choice::Once,
+            _ => Choice::Deny,
+        },
+        _ => Choice::Deny,
+    }
 }
 
 pub(super) fn review(
     id: u64,
-    kind: super::Kind,
+    kind: Kind,
     text: String,
-    reply: impl FnOnce(bool) + Send + 'static,
+    reply: impl FnOnce(Choice) + Send + 'static,
 ) -> Option<crate::prompt::Dismiss> {
     let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let done = cancelled.clone();
@@ -38,12 +48,16 @@ pub(super) fn review(
                     .and_then(|_| out.flush())
                     .is_ok()
             };
-            let yes = sent
+            let choice = if sent
                 && input.by_ref().take(256).read_line(&mut line).is_ok()
                 && line.ends_with('\n')
-                && accepted(id, &line);
+            {
+                decision(id, kind, &line)
+            } else {
+                Choice::Deny
+            };
             if !done.load(std::sync::atomic::Ordering::Acquire) {
-                reply(yes);
+                reply(choice);
             }
         })
         .ok()?;
@@ -57,15 +71,23 @@ mod tests {
     use super::*;
     #[test]
     fn replies_cannot_change_requests_or_approve_another_review() {
-        assert!(accepted(7, r#"{"id":7,"approved":true}"#));
+        let once = r#"{"id":7,"approved":true}"#;
+        let remember = r#"{"id":7,"approved":true,"remember":true}"#;
+        assert_eq!(decision(7, Kind::Enable, once), Choice::Once);
+        assert_eq!(decision(7, Kind::Capability, once), Choice::Once);
+        assert_eq!(decision(7, Kind::Capability, remember), Choice::Remember);
+        assert_eq!(decision(7, Kind::Delegation, remember), Choice::Deny);
         for invalid in [
             "",
+            r#"{"id":7,"approved":false,"remember":true}"#,
+            r#"{"id":8,"approved":true,"remember":true}"#,
+            r#"{"id":7,"approved":true,"remember":1}"#,
             r#"{"id":8,"approved":true}"#,
             r#"{"id":7,"approved":false}"#,
             r#"{"id":7,"approved":true,"params":{}}"#,
             r#"{"id":7,"approved":"yes"}"#,
         ] {
-            assert!(!accepted(7, invalid));
+            assert_eq!(decision(7, Kind::Capability, invalid), Choice::Deny);
         }
     }
 }

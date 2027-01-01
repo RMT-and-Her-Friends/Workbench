@@ -100,6 +100,7 @@ impl Calls {
         tools::check_view(&entry.spec, &args)?;
         let ticket = rmt_workbench::token().map_err(|_| "无法创建视图确认请求。")?;
         let mut review = json!({"ticket":ticket, "plugin":entry.spec["plugin"],
+            "stamp":entry.spec["sourceStamp"], "view":request.view,
             "server":entry.spec["server"], "rawName":entry.spec["rawName"], "args":args});
         // Absent means confirm, including for older clients and unknown effects.
         if entry.spec["approval"] == false
@@ -301,7 +302,8 @@ mod tests {
         let ticket = &review["ticket"];
         assert_eq!(
             review,
-            json!({"ticket":ticket,"plugin":"probe","server":"probe/worker","rawName":"first","args":{}})
+            json!({"ticket":ticket,"plugin":"probe","stamp":params["stamp"],"view":"page",
+                "server":"probe/worker","rawName":"first","args":{}})
         );
         let run = json!({"ticket":ticket});
         assert!(

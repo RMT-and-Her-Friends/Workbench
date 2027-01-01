@@ -3,6 +3,7 @@ use crate::{
     plugins::{
         Change, erasure::Erasure, execution, service::selection::Proposal, workspace_data::Transfer,
     },
+    review::Choice,
     services::{Admission, Cancellation, Gateway},
 };
 use serde_json::json;
@@ -198,7 +199,7 @@ impl Inbox {
             return false;
         };
         if let Some(events) = &self.events {
-            let _ = events.send_event(host::Event::Reviewed(review.serial, false));
+            let _ = events.send_event(host::Event::Reviewed(review.serial, Choice::Deny));
         }
         true
     }
@@ -207,12 +208,27 @@ impl Inbox {
         serial: u64,
         tx: &SyncSender<Message>,
         raw: &str,
-        approved: bool,
+        choice: Choice,
     ) -> Option<String> {
         let review = self.review.borrow_mut().take_if(|r| r.serial == serial)?;
         let mut req = serde_json::from_str::<host::Request>(raw).ok()?;
-        if approved && review.epoch == req.epoch && self.runtime.tasks.in_epoch(&req.epoch) {
-            match review.target {
+        if choice != Choice::Deny
+            && review.epoch == req.epoch
+            && self.runtime.tasks.in_epoch(&req.epoch)
+        {
+            let mut target = review.target;
+            let offer = match &mut target {
+                ReviewTarget::Request(Some(call)) => call.reviewed.as_mut(),
+                _ => None,
+            };
+            if choice == Choice::Remember {
+                if !offer.is_some_and(|o| o.request_save()) {
+                    return Some(host::failure(raw, "notDispatched"));
+                }
+            } else if let Some(offer) = offer {
+                offer.approve_once();
+            }
+            match target {
                 ReviewTarget::Prepared(mut admission) => {
                     admission.approve_prepared();
                     self.forward(tx, raw, Some((&req, admission)))
@@ -456,7 +472,14 @@ impl Inbox {
                         admission
                             .as_ref()
                             .and_then(|call| call.reviewed.as_ref())
-                            .map(|o| crate::review::Plan::delegation(o.text()))
+                            .filter(|o| !o.matched())
+                            .map(|o| {
+                                if o.can_remember() {
+                                    crate::review::Plan::capability(o.text())
+                                } else {
+                                    crate::review::Plan::delegation(o.text())
+                                }
+                            })
                     })
                     .or_else(|| {
                         admission
@@ -619,10 +642,10 @@ mod tests {
         let second = inbox
             .start_review(&req, ReviewTarget::Request(Some(Admission::sample())))
             .unwrap();
-        assert!(inbox.reviewed(first, &tx, raw, true).is_none());
+        assert!(inbox.reviewed(first, &tx, raw, Choice::Once).is_none());
         assert!(rx.try_recv().is_err());
         assert!(inbox.reviewing(second));
-        assert!(inbox.reviewed(second, &tx, raw, true).is_none());
+        assert!(inbox.reviewed(second, &tx, raw, Choice::Once).is_none());
         assert_eq!(rx.try_recv().unwrap().raw, raw);
         assert!(!inbox.reviewing(second));
     }
@@ -672,7 +695,7 @@ mod tests {
             .unwrap();
         inbox.dispatch(&tx, r#"{"epoch":"new","id":1,"method":"tools.catalog"}"#);
         assert!(!inbox.reviewing(serial));
-        assert!(inbox.reviewed(serial, &tx, raw, true).is_none());
+        assert!(inbox.reviewed(serial, &tx, raw, Choice::Once).is_none());
         assert!(
             inbox
                 .forward(

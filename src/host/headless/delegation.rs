@@ -16,6 +16,9 @@ impl Fixture {
         Self::clients(script, false)
     }
     fn clients(script: &str, both_declare: bool) -> Self {
+        Self::configured(script, both_declare, false)
+    }
+    fn configured(script: &str, both_declare: bool, exact: bool) -> Self {
         let home = Home(
             dunce::canonicalize(std::env::temp_dir())
                 .unwrap()
@@ -24,8 +27,26 @@ impl Fixture {
                     rmt_workbench::storage::unique()
                 )),
         );
-        let settings: Value =
+        let mut settings: Value =
             serde_json::from_str(include_str!("../../../tests/fixtures/delegation.json")).unwrap();
+        let mut source = include_str!("../../../tests/fixtures/write-operations.mjs").to_owned();
+        if exact {
+            // Both clients use the same declaration but have distinct installation identities.
+            for package in ["relay", "client-a"] {
+                settings[package]["requires"]["capabilities"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!("tools.scopedConsent.v1"));
+            }
+            settings["relay"]["runtimeService"]["contract"]["operations"]["save"]["delegation"]["remember"] =
+                json!("exact");
+            settings["client-a"]["frontend"]["toolDelegations"]["relay"]["save"]["remember"] =
+                json!("exact");
+            source = source.replace(
+                "annotations:{readOnlyHint:",
+                "annotations:{openWorldHint:false,readOnlyHint:",
+            );
+        }
         let writer = package(&home, "writer", settings["writer"].clone());
         fs::write(
             writer.join("mcp.json"),
@@ -36,11 +57,7 @@ impl Fixture {
             .to_string(),
         )
         .unwrap();
-        fs::write(
-            writer.join("writer.mjs"),
-            include_str!("../../../tests/fixtures/write-operations.mjs"),
-        )
-        .unwrap();
+        fs::write(writer.join("writer.mjs"), source).unwrap();
         let provider = package(&home, "relay", settings["relay"].clone());
         fs::write(
             provider.join("service.mjs"),
@@ -151,6 +168,108 @@ impl Fixture {
 }
 
 const ONCE: &str = include_str!("../../../tests/fixtures/delegation.mjs");
+
+#[test]
+fn scoped_consent_cannot_be_requested_for_the_original_one_shot_profile() {
+    let f = Fixture::new(ONCE);
+    let mut offer = f.proposal(&f.a).unwrap();
+    assert!(!offer.can_remember());
+    assert!(!offer.request_save());
+    assert!(!offer.matched());
+    assert_eq!(f.ext.tools.consents().unwrap(), json!([]));
+    f.ext.tools.shutdown();
+}
+
+#[test]
+fn scoped_consent_binds_the_caller_and_input_and_never_revives_revoked_offers() {
+    let mut f = Fixture::configured(ONCE, true, true);
+    let text = "private-sample-4183";
+    let call = |base: &Request, id, value: &str| {
+        let mut req = base.clone();
+        req.id = id;
+        req.params["params"]["text"] = json!(value);
+        req.params["admittedAt"] = json!(services::tick());
+        req
+    };
+    let send = |f: &mut Fixture, req: &Request, remember: bool| {
+        let mut offer = f.proposal(req).unwrap();
+        if remember {
+            assert!(offer.can_remember());
+            assert!(offer.request_save());
+        } else {
+            assert!(offer.matched());
+        }
+        let mut admission = f.hub.capture(req);
+        admission.reviewed = Some(offer);
+        f.hub.route(req, admission);
+        let result = f.reply();
+        assert_eq!(result["id"], req.id);
+        assert_eq!(
+            result["value"],
+            json!({"artifact":format!("stored:{text}")}),
+            "{result}"
+        );
+    };
+    let a = call(&f.a, 1, text);
+    let b = call(&f.b, 2, text);
+    // Merely preparing a scoped offer is not a user decision.
+    let pending = call(&a, 14, text);
+    let mut unchecked = f.hub.capture(&pending);
+    unchecked.reviewed = Some(f.proposal(&pending).unwrap());
+    f.hub.route(&pending, unchecked);
+    assert_eq!(f.reply()["error"]["code"], "notDispatched");
+    assert!(f.rows().is_empty());
+    let mut pending = f.proposal(&a).unwrap();
+    assert!(pending.request_save());
+    assert_eq!(f.ext.tools.consents().unwrap(), json!([]));
+    drop(pending);
+    send(&mut f, &a, true);
+    let grants = f.ext.tools.consents().unwrap();
+    assert_eq!(grants.as_array().unwrap().len(), 1);
+    let saved = &grants[0];
+    assert_eq!(saved["caller"], "client-a");
+    assert_eq!(saved["callerStamp"], a.params["stamp"]);
+    assert_eq!(saved["providerStamp"], a.params["providerStamp"]);
+    assert_eq!(saved["inputs"], json!(["text"]));
+    assert_eq!(saved["deliver"], json!(["artifact"]));
+    assert!(!grants.to_string().contains(text));
+    let disk = fs::read_to_string(f.home.0.join("tools.consents.json")).unwrap();
+    assert!(!disk.contains(text));
+
+    let repeat = call(&a, 3, text);
+    send(&mut f, &repeat, false);
+    assert!(!f.proposal(&call(&a, 4, "different")).unwrap().matched());
+    assert!(!f.proposal(&b).unwrap().matched());
+    send(&mut f, &b, true);
+    let queued = call(&a, 5, text);
+    let mut stale = f.hub.capture(&queued);
+    let offer = f.proposal(&queued).unwrap();
+    assert!(offer.matched());
+    stale.reviewed = Some(offer);
+    f.ext
+        .tools
+        .revoke_consent(json!({"id":saved["id"]}))
+        .unwrap();
+    assert!(f.proposal(&a).unwrap().can_remember());
+    assert!(f.proposal(&b).unwrap().matched());
+
+    let replacement = call(&a, 6, text);
+    send(&mut f, &replacement, true);
+    assert!(f.proposal(&a).unwrap().matched());
+    assert!(
+        f.ext
+            .tools
+            .revoke_consent(json!({"id":saved["id"]}))
+            .is_err()
+    );
+    f.hub.route(&queued, stale);
+    assert_eq!(f.reply()["error"]["code"], "notDispatched");
+    assert_eq!(f.rows(), format!("{text}\n").repeat(4));
+    f.policy("deny");
+    assert!(f.proposal(&a).is_err());
+    assert!(f.proposal(&b).is_err());
+    f.ext.tools.shutdown();
+}
 
 #[test]
 fn verified_delegation_executes_only_the_reviewed_action_and_delivers_only_the_artifact() {

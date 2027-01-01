@@ -2,6 +2,7 @@
 //! plugin's JSON can turn a service request into a reviewed one.
 use super::*;
 use crate::domain::{Arguments, Dispatch, Entry, OperationAttempt};
+use crate::mcp::ConsentScope;
 use crate::plugins::{Publication, service::delegation::outputs};
 use crate::tool_grants::Delegator;
 use std::collections::BTreeSet;
@@ -24,6 +25,14 @@ pub(crate) struct Offer {
     actor: Delegator,
     action: Action,
     text: String,
+    decision: Decision,
+}
+
+enum Decision {
+    Once,
+    Ask(ConsentScope),
+    Save(ConsentScope),
+    Matched,
 }
 impl std::fmt::Debug for Offer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -124,8 +133,59 @@ impl Offer {
         }
         let revision = target["sourceStamp"].as_str().ok_or(DENIED)?;
         let definition = target["definition"].as_str().ok_or(DENIED)?;
+        // Execution always needs a new, live offer. The caller and the
+        // provider must have negotiated the exact-interactive profile.
+        let can_remember = spec["delegation"]["remember"] == "exact"
+            && target["strict"] == false
+            && target["localOnly"] == true;
+        let decision = if can_remember {
+            let scope = ConsentScope {
+                caller: caller.into(),
+                caller_stamp: stamp.into(),
+                provider: provider.activation.name.clone(),
+                provider_stamp: provider.activation.stamp.clone(),
+                service: provider.id.clone(),
+                version: provider.version,
+                method: method.into(),
+                plugin: tool.plugin.clone(),
+                stamp: revision.into(),
+                server: tool.server.clone(),
+                raw_name: tool.raw_name.clone(),
+                definition: definition.into(),
+                inputs: input.keys().cloned().collect(),
+                deliver: fields.clone(),
+                digest: crate::plugins::digest(
+                    &serde_json::to_vec(&("interactive", args)).expect("JSON input"),
+                ),
+            };
+            if authority.match_consent(&scope)? {
+                Decision::Matched
+            } else {
+                Decision::Ask(scope)
+            }
+        } else {
+            Decision::Once
+        };
+        let (title, limit) = match &decision {
+            Decision::Ask(scope) => (
+                "是否允许本次工具委托？",
+                format!(
+                    "范围摘要　{}\n记住仅适用于当前安装、相同用途、完整参数和交付字段。可在「安全与权限」撤回。",
+                    scope.digest
+                ),
+            ),
+            _ => (
+                "仅允许本次工具委托？",
+                "本次允许不会保存为长期授权。".to_owned(),
+            ),
+        };
+        let usage = if target["localOnly"] == true {
+            "仅本机工具调用（按工具声明）"
+        } else {
+            "工具可能访问外部环境"
+        };
         let text = format!(
-            "仅允许本次工具委托？\n发起插件　{caller}（{stamp}）\n服务　{} · {}.{method}（{}）\n工具　{} · {}/{}（{revision}）\n定义　{definition}\n完整参数　{args}\n仅交付　{}\n请核对发起方和实际目标。本次允许不会保存为长期授权。",
+            "{title}\n用途　手动交互 · {usage}\n发起插件　{caller}（{stamp}）\n服务　{} · {}.{method}（{}）\n工具　{} · {}/{}（{revision}）\n定义　{definition}\n完整参数　{args}\n仅交付　{}\n本次授权不含录制、自动触发或向模型外发。{limit}",
             provider.activation.name,
             provider.id,
             provider.activation.stamp,
@@ -143,6 +203,7 @@ impl Offer {
             request: fingerprint(req),
             actor,
             text,
+            decision,
             action: Action {
                 entry,
                 args: input,
@@ -153,6 +214,25 @@ impl Offer {
         }))
     }
 
+    pub(crate) fn matched(&self) -> bool {
+        matches!(self.decision, Decision::Matched)
+    }
+    pub(crate) fn can_remember(&self) -> bool {
+        matches!(self.decision, Decision::Ask(_))
+    }
+    pub(crate) fn approve_once(&mut self) {
+        if self.can_remember() {
+            self.decision = Decision::Once;
+        }
+    }
+    pub(crate) fn request_save(&mut self) -> bool {
+        if let Decision::Ask(scope) = &self.decision {
+            self.decision = Decision::Save(scope.clone());
+            true
+        } else {
+            false
+        }
+    }
     pub(crate) fn text(&self) -> &str {
         &self.text
     }
@@ -160,6 +240,11 @@ impl Offer {
     pub(super) fn bind(self, req: &Request, cancel: Arc<Cancellation>) -> Result<Lease, String> {
         if self.request != fingerprint(req) || cancel.cancelled() || !self.authority.current() {
             return Err(DENIED.into());
+        }
+        match self.decision {
+            Decision::Ask(_) => return Err(DENIED.into()),
+            Decision::Save(scope) => self.authority.remember_consent(scope)?,
+            Decision::Matched | Decision::Once => {}
         }
         Ok(Lease {
             authority: self.authority,

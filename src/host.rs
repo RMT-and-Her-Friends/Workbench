@@ -15,7 +15,7 @@ pub enum Event {
     Window(crate::chrome::Action),
     CloseWindow,
     Review(u64, String, crate::review::Plan),
-    Reviewed(u64, bool),
+    Reviewed(u64, crate::review::Choice),
     #[cfg(windows)]
     Surface(String),
     #[cfg(windows)]

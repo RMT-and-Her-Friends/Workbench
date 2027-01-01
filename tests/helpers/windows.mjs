@@ -261,6 +261,11 @@ const offeredPackages=new Set([
   ...packaged('services')
 ])
 function reviewDecision(run,{kind,text}){
+  if(reviewPipe&&process.env.RMT_TEST_SUITE==='capability-consent'&&kind==='enable'&&typeof text==='string'){
+    text=text.replaceAll('\r\n','\n')
+    run.reviews.push({kind,text})
+    return /\n插件　(?:relay|client-[ab]|offline-lines)\n/.test(text)&&/\n内容指纹　[a-f0-9]{64}(?:\n|$)/.test(text)
+  }
   if(reviewPipe&&process.env.RMT_TEST_SUITE==='plugins'&&typeof text==='string'){
     if(kind==='enable'&&/\n插件　demo\n内容指纹　[a-f0-9]{64}\n/.test(text)){
       run.reviews.push({kind,text})
@@ -433,6 +438,25 @@ function reviewDecision(run,{kind,text}){
   return !deny&&allow
 }
 
+// Only the designated scenario may remember an exact, predeclared sample.
+// A missing, additional or different review never receives permission.
+function capabilityDecision(run,{kind,text}){
+  const expected=run.capabilities?.shift()
+  const lines=String(text).replaceAll('\r\n','\n').split('\n')
+  const matches=process.env.RMT_TEST_SUITE==='capability-consent'&&expected&&
+    /^client-[ab]$/.test(expected.caller)&&
+    [expected.callerStamp,expected.providerStamp,expected.stamp,expected.definition].every(s=>/^[a-f0-9]{64}$/.test(s))&&
+    ['用途　手动交互 · 仅本机工具调用（按工具声明）','发起插件　'+expected.caller+'（'+expected.callerStamp+'）',
+     '服务　relay · relay.save（'+expected.providerStamp+'）',
+     '工具　offline-lines · local/unique_lines（'+expected.stamp+'）','定义　'+expected.definition,
+     '完整参数　'+JSON.stringify({text:expected.text}),'仅交付　text'].every(line=>lines.includes(line))
+  const decision=matches?expected.choice:null
+  const approved=decision==='once'||decision==='remember'
+  const remember=decision==='remember'
+  run.reviews.push({kind,text,matched:!!matches,approved,remember})
+  return {approved,remember}
+}
+
 // One pipe per temporary debug process. No native dialog, simulated button,
 // keyboard event or OS notification is involved in this test path.
 function fixtureStream(run){
@@ -442,7 +466,8 @@ function fixtureStream(run){
     if(!line.startsWith(prefix)){run.logs.stdout+=line+'\n';return}
     const data=JSON.parse(line.slice(prefix.length))
     if(!Number.isSafeInteger(data.id)||data.id<1||!run.child.stdin.writable)return
-    run.child.stdin.write(JSON.stringify({id:data.id,approved:reviewDecision(run,data)})+'\n')
+    const decision=data.kind==='capability'?capabilityDecision(run,data):{approved:reviewDecision(run,data)}
+    run.child.stdin.write(JSON.stringify({id:data.id,...decision})+'\n')
   })
 }
 
@@ -511,6 +536,7 @@ async function launch({ home, port, readyTimeout = 20000, executable=exe, cwd=ro
   const { child, logs, exit } = run
   const reviewFixture=testOnly&&process.env.RMT_REVIEW_FIXTURES==='1'&&path.resolve(home).startsWith(path.resolve(os.tmpdir())+path.sep)
   run.reviews=[]
+  if(reviewPipe&&process.env.RMT_TEST_SUITE==='capability-consent')run.capabilities=[]
   run.startupReviews=[]
   run.approveStartup=reviewFixture&&approveStartup===true
   if(reviewPipe)fixtureStream(run)

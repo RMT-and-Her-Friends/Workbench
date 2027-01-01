@@ -37,6 +37,7 @@
     "package:candidate": "node tools/check-release-versions.mjs --bundle && node tools/build-product.mjs --release && node tools/package-windows.mjs --candidate",
     "test:profile": "node tests/windows/profile-windows.mjs",
     "test:endurance": "node tests/windows/endurance-windows.mjs",
+    "test:capability-consent": "node tools/build-plugin-kit.mjs && node tools/verify-service-architecture.mjs --suite capability-consent",
     "test:import-diagnostics": "node tools/verify-service-architecture.mjs --suite import-diagnostics",
     "test:action-delivery": "node tools/build-plugin-kit.mjs && node tools/verify-service-architecture.mjs --suite action-delivery",
     "test:service-delivery": "node tools/build-plugin-kit.mjs && node tools/verify-service-architecture.mjs --suite service-delivery",

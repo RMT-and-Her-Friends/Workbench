@@ -1,7 +1,9 @@
 //! Workbench MCP client. Only the host decides what a selected tool may do.
 mod access;
+mod consent;
 pub(crate) use access::ActionGrant;
 use access::LiveSource;
+pub(crate) use consent::ConsentScope;
 #[cfg(test)]
 mod instance_tests;
 mod instances;
@@ -870,6 +872,7 @@ enum Refresh {
 struct Inventory {
     catalog: Arc<Publication>,
     rules: Book,
+    consents: consent::Ledger,
     servers: Vec<Arc<Server>>,
     revision: u64,
 }
@@ -1002,6 +1005,7 @@ impl Registry {
             operations: operations::Ledger::new(root),
             active: Mutex::new(Inventory {
                 rules: Book::open(root),
+                consents: consent::Ledger::open(root),
                 catalog,
                 servers: vec![],
                 revision: 0,
@@ -1594,6 +1598,7 @@ impl Registry {
                     connection,
                     revision,
                     upstream,
+                    consent: Default::default(),
                 });
                 let dispatch_grant = authority.clone();
                 let invoke = Arc::new(move |args: Arguments, dispatch: Dispatch<'_>| {
