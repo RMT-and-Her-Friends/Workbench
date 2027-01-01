@@ -410,7 +410,11 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     fn fixture() -> (Value, Ledger, Entry) {
-        let root = std::env::temp_dir().join("archive-case");
+        // The Windows runner can return an 8.3 alias for TEMP. The real
+        // directory picker supplies a full path, as required by local-path.
+        let root = dunce::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join("archive-case");
         let mut ledger = Ledger::default();
         for id in ["parent", "child"] {
             ledger.rows.insert(
