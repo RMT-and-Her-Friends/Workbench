@@ -1,5 +1,6 @@
 //! Workbench MCP client. Only the host decides what a selected tool may do.
 mod access;
+mod append;
 mod consent;
 pub(crate) use access::ActionGrant;
 use access::LiveSource;
@@ -452,6 +453,17 @@ impl Server {
             }
         }
         spec["annotations"] = json!(hints);
+        if !read_only
+            && self.external
+            && tool
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.0.get(append::META))
+                .and_then(Value::as_str)
+                == Some(append::FORMAT)
+        {
+            spec["append"] = json!(append::FORMAT);
+        }
         // Bind the complete declaration, before any live policy decoration.
         spec["definition"] = json!(plugins::digest(&serde_json::to_vec(&spec).unwrap()));
         // Host policy is presentation metadata, outside both plugin fingerprints.
@@ -610,6 +622,7 @@ impl Server {
     }
     // Outer errors precede dispatch. Once handed to the client, even a
     // timeout or a broken connection can follow a successful write.
+    #[allow(clippy::too_many_arguments)]
     async fn invoke(
         &self,
         binding: &Binding,
@@ -618,6 +631,7 @@ impl Server {
         dispatch: Dispatch<'_>,
         check: impl Fn() -> Result<(LiveSource, u64), CallError>,
         mut policy_updates: watch::Receiver<()>,
+        tag: Option<append::Tag>,
     ) -> Result<Result<Value, CallError>, CallError> {
         let cancelled = dispatch.cancelled;
         // Keep the pending acquire pinned across cancellation checks so the
@@ -769,6 +783,12 @@ impl Server {
                 .unwrap_or(CALL_LIMIT)
         };
         let mut params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
+        if let Some(tag) = tag {
+            params
+                .meta
+                .get_or_insert_default()
+                .insert(append::META.into(), json!(tag));
+        }
         let (source, revision) = check()?;
         if binding.preview_id().is_some() {
             // Bind the resource to an actual approved dispatch, not just a
@@ -902,7 +922,7 @@ pub(crate) fn policy_sources(catalog: &Publication) -> Sources {
 
 enum Selection<'a> {
     Service(
-        LiveSource,
+        &'a ServiceProvider,
         &'a ToolGrant,
         Option<(&'a Value, &'a mut Monitor)>,
     ),
@@ -1386,11 +1406,7 @@ impl Registry {
         if (grant.set == ToolSet::Monitor) != monitor.is_some() {
             return Err("监控参数与授权的工具集不匹配".into());
         }
-        Ok(self.collect_entries(Selection::Service(
-            LiveSource::service(caller, grant.set.domain()),
-            grant,
-            monitor,
-        )))
+        Ok(self.collect_entries(Selection::Service(caller, grant, monitor)))
     }
 
     pub(crate) fn operation_status(
@@ -1414,6 +1430,28 @@ impl Registry {
             })
             .collect();
         self.operations.status(id, &owners).map_err(str::to_owned)
+    }
+
+    // This path reads only the original host receipt. It cannot acquire a
+    // live tool handle or reconnect a provider that has since been disabled.
+    pub(crate) fn operation_evidence(
+        &self,
+        caller: &ServiceProvider,
+        grant: &ToolGrant,
+        id: &str,
+        binding: &Value,
+    ) -> Result<Value, String> {
+        if grant.set == ToolSet::Monitor
+            || plugins::service::delegation::enabled(&caller.contract)
+            || !grant.permits(binding)
+        {
+            return Err("当前来源无法核对这条工具操作记录。".into());
+        }
+        let scope = operations::fingerprint(&(caller.tool_endpoint(), grant.set));
+        let source = caller.tool_source(grant.set.domain());
+        self.operations
+            .evidence(id, &source, &scope, binding)
+            .map_err(str::to_owned)
     }
 
     pub(crate) fn delegated_entry(
@@ -1448,14 +1486,22 @@ impl Registry {
         self: &Arc<Self>,
         selection: Selection<'_>,
     ) -> Vec<(Entry, Option<Arc<ActionGrant>>)> {
-        let (source, grant, mut monitor, view, delegator) = match selection {
-            Selection::Service(source, grant, monitor) => {
-                (source, Some(grant), monitor, None, None)
-            }
+        let (source, grant, mut monitor, view, delegator, history) = match selection {
+            Selection::Service(caller, grant, monitor) => (
+                LiveSource::service(caller, grant.set.domain()),
+                Some(grant),
+                monitor,
+                None,
+                None,
+                Some(operations::fingerprint(&(
+                    caller.tool_endpoint(),
+                    grant.set,
+                ))),
+            ),
             Selection::Delegated(source, grant, upstream) => {
-                (source, Some(grant), None, None, Some(upstream))
+                (source, Some(grant), None, None, Some(upstream), None)
             }
-            Selection::View(request) => (LiveSource::view(), None, None, Some(request), None),
+            Selection::View(request) => (LiveSource::view(), None, None, Some(request), None, None),
         };
         let domain = source.policy.domain;
         // Opaque cursors and view selections belong to a single connection.
@@ -1601,6 +1647,7 @@ impl Registry {
                     consent: Default::default(),
                 });
                 let dispatch_grant = authority.clone();
+                let history = history.clone();
                 let invoke = Arc::new(move |args: Arguments, dispatch: Dispatch<'_>| {
                     let registry = &dispatch_grant.registry;
                     let server = dispatch_grant.server.upgrade().ok_or(CallError::Changed)?;
@@ -1608,16 +1655,16 @@ impl Registry {
                     let check = || dispatch_grant.check(&server);
                     let updates = registry.policy_updates.subscribe();
                     let (_, permission) = check()?;
-                    let issue = |args, dispatch| {
+                    let issue = |args, dispatch, tag| {
                         registry
                             .rt
                             .block_on(
-                                server.invoke(&scope, binding, args, dispatch, check, updates),
+                                server.invoke(&scope, binding, args, dispatch, check, updates, tag),
                             )
                             .map_err(CallError::before_dispatch)?
                     };
                     if binding["readOnly"] == true {
-                        return issue(args, dispatch);
+                        return issue(args, dispatch, None);
                     }
                     let owner =
                         operations::owner(&dispatch_grant.source.policy, &server.stamp, binding);
@@ -1642,9 +1689,27 @@ impl Registry {
                             number: 1,
                         },
                     };
-                    registry
-                        .operations
-                        .run(&attempt, &owner, &request, || issue(args, dispatch))
+                    let history = history.as_ref().map(|scope| {
+                        operations::history_key(
+                            &owner,
+                            scope,
+                            binding,
+                            &operations::fingerprint(&args),
+                        )
+                    });
+                    let tag = append::Tag::for_write(binding, &attempt)?;
+                    let witness = history
+                        .as_ref()
+                        .and(tag.as_ref())
+                        .and_then(|tag| append::Witness::prepare(&server, &args, tag));
+                    registry.operations.dispatch(
+                        &attempt,
+                        &owner,
+                        &request,
+                        history.as_deref(),
+                        || issue(args, dispatch, tag),
+                        || witness.as_ref().and_then(append::Witness::verify),
+                    )
                 });
                 entries.push((
                     Entry {

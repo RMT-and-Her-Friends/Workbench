@@ -297,6 +297,7 @@ impl Engine {
             replacements: HashMap::new(),
             children: &self.children,
             tasks: self.tasks.as_ref(),
+            history: self.tasks.as_ref().and_then(|tasks| tasks.history()),
             stack: Vec::new(),
             shared: &self.shared,
             stop,
@@ -948,6 +949,7 @@ struct CallOptions<'a> {
 
 struct Run<'a> {
     tasks: Option<&'a crate::macros::tasks::Context>,
+    history: Option<crate::macros::tasks::History>,
     children: &'a calls::Children,
     stack: Vec<calls::Frame>,
     tools: ToolSession<'a>,
@@ -1151,6 +1153,9 @@ impl Run<'_> {
             .stack
             .last()
             .map(|frame| crate::trace::enter_scope(macro_location(&frame.macro_id).0));
+        if let Some(history) = &mut self.history {
+            history.node_id.clone_from(&node.id);
+        }
         self.dispatch_inner(node, data).map_err(|mut error| {
             error.node_id.clone_from(&node.id);
             error
@@ -1423,6 +1428,9 @@ impl Run<'_> {
         let arguments = match args.and_then(|args| self.arguments(entry, args, title)) {
             Ok(value) => value,
             Err(fault) => {
+                if let Some(history) = &self.history {
+                    history.not_sent(&entry.spec).map_err(Fault::fatal)?;
+                }
                 Step::new(self.seq, 1, name, report).show("error", &fault.message)?;
                 return Err(fault);
             }
@@ -1433,7 +1441,21 @@ impl Run<'_> {
         if entry.spec["macro"]["refreshWindows"] == true {
             self.windows = None;
         }
+        // Capture the final request after variable, window and number binding.
+        // The private history never travels in a worker or workspace event.
+        let observe = self
+            .history
+            .as_ref()
+            .filter(|_| entry.spec["readOnly"] != true)
+            .map(|history| history.observer(&entry.spec, &arguments));
+        let failed = std::cell::Cell::new(None);
         let emit = |mut event: Value| {
+            if let Some(observe) = &observe
+                && let Err(error) = observe(&event)
+            {
+                failed.set(Some(error));
+                return false;
+            }
             if self.debugging && entry.spec.get("flow").is_none() && name != "http_request" {
                 event["step"]["arguments"] = json!(debug::clip(&arguments));
             }
@@ -1453,7 +1475,7 @@ impl Run<'_> {
                 }
                 Ok(())
             })
-            .map_err(Fault::fatal)?;
+            .map_err(|error| Fault::fatal(failed.get().map_or(error, String::from)))?;
         let value = match reply {
             ToolOutcome::Success(value) => value,
             ToolOutcome::Failure(error) => {

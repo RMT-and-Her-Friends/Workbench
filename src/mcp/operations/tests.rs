@@ -3,6 +3,21 @@ use rmt_workbench::storage;
 use serde_json::json;
 use std::fs;
 
+impl Ledger {
+    // Legacy and delegated operations have no caller-bound history access.
+    fn run(
+        &self,
+        attempt: &OperationAttempt,
+        owner: &str,
+        request: &str,
+        dispatch: impl FnOnce() -> Result<Value, CallError>,
+    ) -> Result<Value, CallError> {
+        self.dispatch(attempt, owner, request, None, dispatch, || {
+            panic!("no witness")
+        })
+    }
+}
+
 struct TestHome(PathBuf);
 impl Drop for TestHome {
     fn drop(&mut self) {
@@ -20,6 +35,85 @@ fn fixture() -> (TestHome, Ledger, OperationAttempt) {
 }
 fn owner() -> HashSet<String> {
     HashSet::from(["A".into()])
+}
+
+#[test]
+fn historical_evidence_is_bound_to_the_original_write_and_never_infers_a_commit() {
+    use crate::domain::Effect;
+    use crate::tool_grants::Domain;
+    let caller = Source::service(Domain::Automation, "test", &"a".repeat(64));
+    let binding = json!({"plugin":"writer","server":"worker","rawName":"append",
+        "definition":"def","sourceStamp":"stamp","argumentsDigest":fingerprint(&json!({"text":"row"}))});
+    let owner = super::owner(&caller, "stamp", &binding);
+    let key = history_key(
+        &owner,
+        "scope",
+        &binding,
+        binding["argumentsDigest"].as_str().unwrap(),
+    );
+    for (unsent, observed, expected) in [
+        (true, None, Value::Null),
+        (false, None, Value::Null),
+        (false, Some("other"), Value::Null),
+        (false, Some("applied"), json!("applied")),
+        (false, Some("partial"), json!("partial")),
+    ] {
+        let (home, ledger, attempt) = fixture();
+        let error = if unsent {
+            CallError::Timeout("blocked".into()).before_dispatch()
+        } else {
+            CallError::Reported {
+                message: "private".into(),
+                hint: None,
+                timeout: false,
+                effect: Some(Effect::Applied),
+            }
+        };
+        let evidence = error.evidence();
+        ledger
+            .dispatch(
+                &attempt,
+                &owner,
+                "args",
+                Some(&key),
+                || Err(error),
+                || {
+                    assert!(!unsent, "not sent");
+                    observed
+                },
+            )
+            .unwrap_err();
+        let reopened = Ledger::new(&home.0);
+        let read = || reopened.evidence(&attempt.id, &caller, "scope", &binding);
+        let result = read().unwrap();
+        assert_eq!(
+            result["receipt"]["attempts"][0]["evidence"],
+            json!(evidence)
+        );
+        assert_eq!(result["verified"], expected);
+        assert!(
+            reopened
+                .evidence(&attempt.id, &caller, "other", &binding)
+                .is_err()
+        );
+        let path = reopened.path(&attempt.id).unwrap();
+        let (shard, mut bucket) = Bucket::begin(&path, false).unwrap();
+        bucket.records[0].receipt.attempts[0].started_at = 0;
+        bucket.save(shard).unwrap();
+        assert!(read().is_err());
+    }
+    // A legacy receipt remains available under the original grant checks
+    // but an exact request match must not add a historical grant to it.
+    let (_home, ledger, attempt) = fixture();
+    ledger
+        .run(&attempt, &owner, "args", || Ok(Value::Null))
+        .unwrap();
+    assert!(
+        ledger
+            .evidence(&attempt.id, &caller, "scope", &binding)
+            .is_err()
+    );
+    assert!(ledger.status(&attempt.id, &HashSet::from([owner])).is_ok());
 }
 
 #[test]
@@ -69,7 +163,7 @@ fn only_a_proven_unsent_identical_attempt_can_continue_and_a_refusal_is_terminal
 #[test]
 fn an_interruption_or_late_result_cannot_replace_another_attempt() {
     let (home, ledger, mut a) = fixture();
-    ledger.claim(&a, "A", "a").unwrap();
+    ledger.claim(&a, "A", "a", None).unwrap();
     let b = OperationAttempt {
         id: rmt_workbench::token().unwrap(),
         number: 1,
@@ -95,7 +189,7 @@ fn an_interruption_or_late_result_cannot_replace_another_attempt() {
     }
     assert!(
         reopened
-            .settle(&b, "A", "b", &Err(CallError::Changed))
+            .settle(&b, "A", "b", &Err(CallError::Changed), None)
             .is_err()
     );
     assert_eq!(
@@ -111,22 +205,27 @@ fn a_late_first_reply_cannot_replace_or_release_a_retry_in_flight() {
         number: 2,
         ..first.clone()
     };
-    ledger.claim(&first, "A", "a").unwrap();
+    ledger.claim(&first, "A", "a", None).unwrap();
     ledger
         .settle(
             &first,
             "A",
             "a",
             &Err(CallError::Timeout("busy".into()).before_dispatch()),
+            None,
         )
         .unwrap();
-    ledger.claim(&second, "A", "a").unwrap();
-    assert!(ledger.settle(&first, "A", "a", &Ok(json!("late"))).is_err());
+    ledger.claim(&second, "A", "a", None).unwrap();
+    assert!(
+        ledger
+            .settle(&first, "A", "a", &Ok(json!("late")), None)
+            .is_err()
+    );
     let record = ledger.status(&first.id, &owner()).unwrap();
     assert_eq!(record.attempts[0].state, AttemptState::Failed);
     assert_eq!(record.attempts[1].state, AttemptState::Unresolved);
     ledger
-        .settle(&second, "A", "a", &Ok(json!("fresh")))
+        .settle(&second, "A", "a", &Ok(json!("fresh")), None)
         .unwrap();
     assert_eq!(
         ledger.status(&first.id, &owner()).unwrap().attempts[1].state,
@@ -284,10 +383,10 @@ fn the_index_selects_one_commit_across_interrupted_detail_publication() {
     let pending = path.with_added_extension("pending");
     assert!(ledger.status(&a.id, &owner()).is_err());
     assert!(!index.exists() && !ledger.root.exists());
-    ledger.claim(&a, "A", "a").unwrap();
+    ledger.claim(&a, "A", "a", None).unwrap();
     let intent = fs::read(&path).unwrap();
     let unpublished = fs::read(&index).unwrap();
-    ledger.settle(&a, "A", "a", &Ok(Value::Null)).unwrap();
+    ledger.settle(&a, "A", "a", &Ok(Value::Null), None).unwrap();
     let published = fs::read(&index).unwrap();
 
     // The process disappears just before, then just after, the index
@@ -477,7 +576,7 @@ fn process_exit_between_side_effect_and_receipt_requires_reconciliation() {
 #[test]
 fn capacity_compaction_keeps_the_in_flight_attempt_and_rejects_the_evicted_id() {
     let (home, ledger, active) = fixture();
-    ledger.claim(&active, "A", "held").unwrap();
+    ledger.claim(&active, "A", "held", None).unwrap();
     let path = ledger.path(&active.id).unwrap();
     let candidates: Vec<_> = (0..100_000u32)
         .map(|n| OperationAttempt {
@@ -492,7 +591,7 @@ fn capacity_compaction_keeps_the_in_flight_attempt_and_rejects_the_evicted_id() 
         ledger.run(next, "A", "step", || Ok(Value::Null)).unwrap();
     }
     ledger
-        .settle(&active, "A", "held", &Ok(Value::Null))
+        .settle(&active, "A", "held", &Ok(Value::Null), None)
         .unwrap();
     let reopened = Ledger::new(&home.0);
     assert_eq!(
