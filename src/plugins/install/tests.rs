@@ -994,6 +994,94 @@ fn update_compares_complete_declarations_without_changing_the_current_grant() {
 }
 
 #[test]
+fn uninstall_review_keeps_ungranted_dependencies_bound_to_their_revision_and_channel() {
+    let f = Fixture::new();
+    let channel = |id: &str| {
+        json!({
+            "links":{"meter":{"version":1,"publisher":"sample.lab","contractId":"meter",
+                "permissions":["meter.read"],"operations":["read"]}},
+            "contract":{"publisher":"sample.lab","contractId":id,"requires":["display.read"],
+                "operations":{"report":{"params":{"type":"object"},"result":{"type":"object"}}}}
+        })
+    };
+    let package = |version: &str| {
+        zip(
+            json!({"$schema":SCHEMA,"name":"dashboard","version":version,
+            "extensions":{"local.rmt.workbench":{
+                "requires":{"capabilities":["services.bindings.v1","services.channels.v1","services.clients.v1"]},
+                "frontend":{"api":1,"permissions":[],"provides":{"panel":1},"uses":{"meter":1},
+                    "serviceContracts":{"meter":{"publisher":"sample.lab","contractId":"meter"}}},
+                "runtimeService":{"api":1,"script":"server.mjs","provides":{"chart":1,"table":1},
+                    "channels":{"chart":channel("chart"),"table":channel("table")}}
+            }}}),
+            &[("main.js", "fixture"), ("server.mjs", "fixture")],
+        )
+    };
+    f.install(&package("1.0.0"), false).unwrap();
+    let p = f.plugin();
+    let path = f.home.join("service-bindings.json");
+    let key = digest(format!("service-client/v1/{}/table", p.stamp).as_bytes());
+    let page = json!({"plugin":"east","stamp":"a".repeat(64)});
+    let table = json!({"plugin":"west","stamp":"b".repeat(64)});
+    fs::write(
+        &path,
+        json!({"schema":1,"entries":{
+            (p.stamp.clone()):{"meter":page},(key):{"meter":table}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    Catalog::load(
+        &f.home,
+        &f.bundled,
+        Some(Change {
+            enabled: true,
+            allow_frontend: Some(false),
+            allow_services: Some(vec!["chart".into()]),
+            ..Change::disable(p.name, p.stamp)
+        }),
+    )
+    .unwrap();
+    let active = f.plugin();
+    let view = active.package_view();
+    let installed = &view["installedScope"];
+    assert_eq!(view["installScope"]["offers"].as_array().unwrap().len(), 1);
+    assert!(view["uiProvides"].is_null());
+    assert!(active.linked_installation("table", "meter").is_none());
+    assert_eq!(installed["uiProvides"]["panel"], 1);
+    assert_eq!(installed["offers"].as_array().unwrap().len(), 2);
+    assert_eq!(installed["unavailable"], false);
+    let needs = installed["needs"].as_array().unwrap();
+    assert_eq!(needs.len(), 3);
+    for need in needs {
+        assert_eq!(
+            need["selected"],
+            match need["channel"].as_str() {
+                None => page.clone(),
+                Some("table") => table.clone(),
+                Some("chart") => Value::Null,
+                _ => unreachable!(),
+            }
+        );
+    }
+    f.toggle(false);
+    f.install(&package("2.0.0"), false).unwrap();
+    let updated = f.plugin().package_view();
+    assert!(
+        updated["installedScope"]["needs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|need| need["selected"].is_null())
+    );
+    fs::write(path, "{").unwrap();
+    assert_eq!(
+        f.plugin().package_view()["installedScope"]["unavailable"],
+        true
+    );
+}
+
+#[test]
 fn mixed_installation_restores_only_the_confirmed_contributions() {
     let f = Fixture::new();
     let mut doc = service_doc("mixed", "forecast", "1.0.0", "weather");

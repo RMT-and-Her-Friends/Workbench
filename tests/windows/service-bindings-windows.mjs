@@ -165,6 +165,67 @@ async function read(side,expected,count){
   await wait(btn+'?.textContent==='+JSON.stringify(expected))
   await wait(btn+'?.title==='+JSON.stringify(origin+' · '+expected))
   assert.equal(Number(await ui(btn+'.dataset.events')),count)
+  return ui(btn+'.textContent')
+}
+
+async function checkSharedDependency(){
+  // The disabled relay still selects south. Its matching contract alone
+  // must not keep north in use once both actual consumers are gone.
+  for(const side of ['left','right'])await choose(side,'north')
+  for(const side of ['left','right'])await toggle(side,true)
+  await wait(readButton('right')+'?.title')
+  const packages=async()=>Object.fromEntries((await rpc('updates.status')).plugins.map(p=>[p.name,p]))
+  const instance=async()=>(await rpc('services.list')).find(s=>s.plugin==='meter-north')?.health.instance
+  const before=await packages()
+  const stamps=Object.fromEntries(['meter-left','meter-right','meter-north'].map(name=>[name,before[name].stamp]))
+  for(const name of ['meter-left','meter-right','meter-relay']){
+    const binding=before[name].serviceRequirements.find(n=>n.service==='meter').selected
+    const provider=name==='meter-relay'?'meter-south':'meter-north'
+    assert.equal(binding.plugin,provider)
+    assert.equal(binding.stamp,before[provider].stamp)
+  }
+  const results=[await read('left','north-1',1),await read('right','north-2',2)]
+  const connection=await instance()
+  assert.ok(connection)
+  const retained=async()=>{
+    const current=await packages()
+    assert.equal(current['meter-north'].stamp,stamps['meter-north'])
+    assert.equal(current['meter-north'].enabled,true)
+    assert.ok(existsSync(path.join(home,'plugins','meter-north','server.mjs')))
+    assert.equal(await instance(),connection)
+    return current
+  }
+  const remove=async(side,last)=>{
+    await click(role('updates'))
+    await click('[data-plugin="meter-'+side+'"] '+role('updates-remove'))
+    const summary=el(role('updates-dependency-summary'))
+    await wait(summary+'?.getClientRects().length')
+    const text=await ui(summary+'.textContent')
+    assert.match(text,/meter-north/)
+    assert.match(text,last?/闲置/:/meter-right/)
+    assert.doesNotMatch(text,/meter-relay/)
+    await click(role('updates-confirm'))
+    const keep=role('updates-keep-dependencies')
+    if(last){
+      await wait(idle+'&&'+el(keep)+'?.getClientRects().length')
+      await retained()
+      await click(keep)
+    }
+    await wait(idle+'&&!!'+el('[data-plugin="meter-north"]')+'&&!'+el('[data-plugin="meter-'+side+'"]'))
+    assert.equal(await ui('!!'+el(keep)),false)
+    const current=await retained()
+    assert.ok(!current['meter-'+side])
+    await click(role('updates-close'))
+  }
+  await toggle('left',false)
+  await wait('!'+readButton('left'))
+  results.push(await read('right','north-3',3))
+  await remove('left',false)
+  results.push(await read('right','north-4',4))
+  await toggle('right',false)
+  await remove('right',true)
+  console.log('PASS shared meter-north 1.0.0 survives consumer disable, removal and explicit retention after last removal',
+    {stamps,connection,results})
 }
 
 try{
@@ -254,6 +315,7 @@ try{
   console.log('PASS pure service selection shows channel and permissions, native refusal, then independent service dispatch')
   await toggle('gauge',false)
   await toggle('relay',false)
+  await checkSharedDependency()
   await checkIndicator({ui,port,rpc,toggle,click,role,el,wait,idle})
   await checkChannels({home,app,ui,rpc,toggle,role,el,click,wait,idle})
 }catch(error){

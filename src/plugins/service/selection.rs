@@ -339,10 +339,29 @@ impl Store {
     }
 }
 
+// Include selections of inactive contributions only in the uninstall review.
+// The runtime bindings below remain limited to the granted channels.
+fn installed_selections(p: &mut Plugin, store: Option<&Store>) {
+    p.installed_scope["unavailable"] = json!(store.is_none());
+    for need in p.installed_scope["needs"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+    {
+        let selected = store.and_then(|s| {
+            need["publisher"].as_str()?;
+            let key = owner(&p.stamp, need["channel"].as_str());
+            s.entries.get(&key)?.get(need["service"].as_str()?)
+        });
+        need["selected"] = json!(selected);
+    }
+}
+
 pub(crate) fn attach(home: &Path, plugins: &mut [Plugin], warnings: &mut Vec<String>) {
     match Store::load(home) {
         Ok(mut store) => {
             for p in plugins {
+                installed_selections(p, Some(&store));
                 p.selections = Bindings {
                     page: store.entries.remove(&p.stamp).unwrap_or_default(),
                     services: p
@@ -360,7 +379,12 @@ pub(crate) fn attach(home: &Path, plugins: &mut [Plugin], warnings: &mut Vec<Str
                 };
             }
         }
-        Err(issue) => warnings.push(issue),
+        Err(issue) => {
+            for p in plugins {
+                installed_selections(p, None);
+            }
+            warnings.push(issue);
+        }
     }
 }
 
@@ -502,6 +526,7 @@ mod edit {
             if choices.is_empty() {
                 store.entries.remove(&key);
             }
+            installed_selections(p, Some(&store));
             let raw = serde_json::to_vec_pretty(&store).map_err(|_| DAMAGED)?;
             if raw.len() > 1024 * 1024 {
                 return Err("提供方选择超过 1 MiB，已保留原记录。".into());

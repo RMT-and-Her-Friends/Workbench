@@ -7,7 +7,7 @@ mod journal;
 mod tests;
 use super::{
     Path, PathBuf, Publication, Value, ensure_dir, fs, hash, hex,
-    install::package_digest,
+    install::{data::Owner, package_digest},
     json, package_name,
     private_files::{file, metadata},
     storage,
@@ -149,8 +149,13 @@ impl Erasure {
     }
     pub(crate) fn text(&self) -> String {
         let o = &self.0;
+        let kind = if Owner::is_distribution(&o.name, &o.owner) {
+            "发行资料"
+        } else {
+            "独立副本"
+        };
         format!(
-            "永久清除这一份插件私有资料？\n插件　{}\n资料来源　{}\n资料归属　{}\n当前安装指纹　{}\n范围　{} 个文件，共 {} 字节\n操作　{}\n\n将移除这份资料下的工具数据、工作区配置和草稿、服务记录及受管副本。\n保留其他来源、独立导出及用户文件。\n确认后无法撤销。若中断，只能继续这一批清理。",
+            "永久清除这一份插件私有资料？\n插件　{}\n资料来源　{} · {kind}\n资料归属　{}\n当前安装指纹　{}\n范围　{} 个文件，共 {} 字节\n操作　{}\n\n将移除这份资料下的工具数据、工作区配置和草稿、服务记录及受管副本。\n保留其他来源、独立导出及用户文件。\n确认后无法撤销。若中断，只能继续这一批清理。",
             o.name,
             self.1,
             o.owner,
@@ -332,6 +337,7 @@ fn list(catalog: &Publication) -> Result<Value, String> {
                     continue;
                 }
                 items.push(json!({"name":name,"owner":id,"exists":exists,
+                    "sourceKind":if Owner::is_distribution(name, &id) {"distribution"} else {"copy"},
                     "installed":installed.is_some(),"enabled":installed.is_some_and(|p|p.enabled),
                     "current":installed.is_some_and(|p|p.owner.location()==path),
                     "last":record.as_ref().map(Entry::view)}))
