@@ -1,10 +1,10 @@
 //! A narrow, opt-in effect: append exactly one identified JSON line to
 //! the installation's own records.jsonl. No provider-selected path, no
 //! status tool call, and no inference from a matching value alone.
-use super::{Arguments, Server};
+use super::{Arguments, CallError, Server};
 use crate::domain::OperationAttempt;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     fs::File,
     io::Read,
@@ -16,12 +16,38 @@ pub(super) const META: &str = "local.rmt/append";
 pub(super) const FORMAT: &str = "jsonl-v1";
 const LIMIT: u64 = 4 * 1024 * 1024;
 
+// All callers of an opted-in tool need this tag on the wire. Only callers
+// with a history grant have the file observed and a verdict retained.
+#[derive(Serialize)]
+pub(super) struct Tag {
+    id: String,
+    number: u32,
+    nonce: String,
+}
+
+impl Tag {
+    pub(super) fn for_write(
+        spec: &Value,
+        attempt: &OperationAttempt,
+    ) -> Result<Option<Self>, CallError> {
+        if spec["append"] != FORMAT {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            id: attempt.id.clone(),
+            number: attempt.number,
+            nonce: rmt_workbench::token().map_err(|_| {
+                CallError::Refused("无法创建本次追加标识。".into()).before_dispatch()
+            })?,
+        }))
+    }
+}
+
 // Field order and UTF-8 encoding are part of this effect's contract.
 #[derive(Serialize)]
 struct Line<'a> {
-    id: &'a str,
-    number: u32,
-    nonce: &'a str,
+    #[serde(flatten)]
+    tag: &'a Tag,
     text: &'a str,
 }
 
@@ -75,51 +101,30 @@ impl Baseline {
 pub(super) struct Witness {
     path: PathBuf,
     before: Option<Baseline>,
-    meta: Value,
     expected: Vec<u8>,
     header: usize,
 }
 
 impl Witness {
-    pub(super) fn prepare(
-        server: &Server,
-        spec: &Value,
-        args: &Arguments,
-        attempt: &OperationAttempt,
-    ) -> Option<Self> {
-        if spec["append"] != FORMAT || spec["readOnly"] != false || args.len() != 1 {
+    pub(super) fn prepare(server: &Server, args: &Arguments, tag: &Tag) -> Option<Self> {
+        if args.len() != 1 {
             return None;
         }
         let dir = Path::new(server.launch.env.get("PLUGIN_DATA")?);
-        Self::new(
-            dir.join("records.jsonl"),
-            args.get("text")?.as_str()?,
-            attempt,
-        )
+        Self::new(dir.join("records.jsonl"), args.get("text")?.as_str()?, tag)
     }
 
-    fn new(path: PathBuf, text: &str, attempt: &OperationAttempt) -> Option<Self> {
-        let nonce = rmt_workbench::token().ok()?;
-        let line = Line {
-            id: &attempt.id,
-            number: attempt.number,
-            nonce: &nonce,
-            text,
-        };
+    fn new(path: PathBuf, text: &str, tag: &Tag) -> Option<Self> {
+        let line = Line { tag, text };
         let mut expected = serde_json::to_vec(&line).ok()?;
         let header = expected.len() - serde_json::to_vec(text).ok()?.len();
         expected.push(b'\n');
         Some(Self {
-            before: Baseline::capture(&path, &attempt.id),
+            before: Baseline::capture(&path, &tag.id),
             path,
-            meta: json!({"id":attempt.id,"number":attempt.number,"nonce":nonce}),
             expected,
             header,
         })
-    }
-
-    pub(super) fn meta(&self) -> Value {
-        self.meta.clone()
     }
 
     // The host observes the exact delta at settlement. Retain only the
@@ -149,6 +154,7 @@ impl Witness {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::fs;
 
     #[test]
@@ -162,7 +168,12 @@ mod tests {
             id: rmt_workbench::token().unwrap(),
             number: 1,
         };
-        let witness = || Witness::new(path.clone(), "一条记录", &attempt).unwrap();
+        let witness = || {
+            let tag = Tag::for_write(&json!({"append":FORMAT}), &attempt)
+                .unwrap()
+                .unwrap();
+            Witness::new(path.clone(), "一条记录", &tag).unwrap()
+        };
         let first = witness();
         assert_eq!(first.verify(), None);
         let prior = b"{\"id\":\"different\",\"text\":\"same\"}\n";

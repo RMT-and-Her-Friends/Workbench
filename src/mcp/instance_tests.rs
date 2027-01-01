@@ -2082,6 +2082,51 @@ fn a_lost_append_reply_has_independent_evidence_after_the_writer_is_disabled() {
 }
 
 #[test]
+fn a_manual_view_append_gets_the_operation_metadata_without_history_access() {
+    let (home, ext) = fixture_with_settings(
+        json!({
+            "services":{"worker":{"instance":"shared"}},
+            "views":{"page":{"target":"workbench.page","title":"测试","blocks":[
+                {"type":"tool","tool":"worker/append"}
+            ]}}
+        }),
+        concat!(
+            "process.env.WRITER_APPEND_JSONL='1';\n",
+            include_str!("../../tests/fixtures/write-operations.mjs")
+        ),
+    );
+    let tools = run(&ext);
+    let get = |name| tools.iter().find(|e| e.spec["rawName"] == name).unwrap();
+    let path = PathBuf::from(call(get("inspect"))["rows"].as_str().unwrap())
+        .with_file_name("records.jsonl");
+    let spec = &get("append").spec;
+    let args = json!({"text":"手动追加"});
+    let request = serde_json::from_value(json!({
+        "plugin":"probe","stamp":spec["sourceStamp"],"view":"page",
+        "block":0,"definition":spec["definition"],"args":args
+    }))
+    .unwrap();
+    let view = ext
+        .tools
+        .collect_entries(super::Selection::View(&request))
+        .pop()
+        .unwrap();
+    // The fixture exits before responding. A view has no caller-supplied ID.
+    let result = view.call(args.as_object().unwrap().clone(), &AtomicBool::new(false));
+    assert!(result.is_err());
+    let one: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(one["text"], "手动追加");
+    assert_eq!(one["number"], 1);
+    let id = one["id"].as_str().unwrap();
+    let shard = &crate::plugins::digest(id.as_bytes())[..2];
+    let path = home.0.join("tool-receipts").join(format!("{shard}.json"));
+    let ledger: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let record = &ledger["records"][0];
+    assert_eq!(record["receipt"]["id"], id);
+    assert!(record.get("history").is_none());
+}
+
+#[test]
 fn isolated_crash_does_not_replay_or_lose_another_callers_state() {
     let (_home, registry) = fixture(json!({"instance":"isolated"}));
     let a = run(&registry);

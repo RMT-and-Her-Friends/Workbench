@@ -631,7 +631,7 @@ impl Server {
         dispatch: Dispatch<'_>,
         check: impl Fn() -> Result<(LiveSource, u64), CallError>,
         mut policy_updates: watch::Receiver<()>,
-        witness: Option<&append::Witness>,
+        tag: Option<append::Tag>,
     ) -> Result<Result<Value, CallError>, CallError> {
         let cancelled = dispatch.cancelled;
         // Keep the pending acquire pinned across cancellation checks so the
@@ -783,11 +783,11 @@ impl Server {
                 .unwrap_or(CALL_LIMIT)
         };
         let mut params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
-        if let Some(witness) = witness {
+        if let Some(tag) = tag {
             params
                 .meta
                 .get_or_insert_default()
-                .insert(append::META.into(), witness.meta());
+                .insert(append::META.into(), json!(tag));
         }
         let (source, revision) = check()?;
         if binding.preview_id().is_some() {
@@ -1655,15 +1655,14 @@ impl Registry {
                     let check = || dispatch_grant.check(&server);
                     let updates = registry.policy_updates.subscribe();
                     let (_, permission) = check()?;
-                    let issue =
-                        |args, dispatch, witness| {
-                            registry
-                                .rt
-                                .block_on(server.invoke(
-                                    &scope, binding, args, dispatch, check, updates, witness,
-                                ))
-                                .map_err(CallError::before_dispatch)?
-                        };
+                    let issue = |args, dispatch, tag| {
+                        registry
+                            .rt
+                            .block_on(
+                                server.invoke(&scope, binding, args, dispatch, check, updates, tag),
+                            )
+                            .map_err(CallError::before_dispatch)?
+                    };
                     if binding["readOnly"] == true {
                         return issue(args, dispatch, None);
                     }
@@ -1698,15 +1697,17 @@ impl Registry {
                             &operations::fingerprint(&args),
                         )
                     });
+                    let tag = append::Tag::for_write(binding, &attempt)?;
                     let witness = history
                         .as_ref()
-                        .and_then(|_| append::Witness::prepare(&server, binding, &args, &attempt));
+                        .and(tag.as_ref())
+                        .and_then(|tag| append::Witness::prepare(&server, &args, tag));
                     registry.operations.dispatch(
                         &attempt,
                         &owner,
                         &request,
                         history.as_deref(),
-                        || issue(args, dispatch, witness.as_ref()),
+                        || issue(args, dispatch, tag),
                         || witness.as_ref().and_then(append::Witness::verify),
                     )
                 });
