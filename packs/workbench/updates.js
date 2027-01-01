@@ -3,6 +3,7 @@ import {executionChoices} from '../../sdk/platform/workbench-state.js'
 import {h} from '../../sdk/platform/dom.js'
 import {request} from '../../sdk/platform/protocol.js'
 import {describe,recoveryPlan,processImpact} from './views/service-health.js'
+import {pendingUpdates,updateDiff,verifyUpdate,stopTask} from './views/plugin-update.js'
 import {drainPlan,waitPanel} from './views/service-drain.js'
 import {find,role,detail} from './ui-controls.js'
 
@@ -117,6 +118,7 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
   async function check(which=scope()){
     message('正在检查 '+sourceName()+' …')
     feed[which]=await request('updates.check',{scope:which})
+    if(which==='plugins')role('updates').classList.toggle('upgrade-dot',pendingUpdates(feed.plugins).length>0)
     if(which==='workbench')role('software').classList.toggle('upgrade-dot',feed.workbench.some(available))
     message('')
   }
@@ -219,6 +221,7 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
         feed={}
         prepared=null
         role('software').classList.remove('upgrade-dot')
+        role('updates').classList.remove('upgrade-dot')
         render()
         message(reset?'已恢复默认源。':'设置已保存。')
       })
@@ -320,6 +323,75 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
     await toggle(name,stamp,true)
     return true
   }
+  async function prepareUpdate(info,waitId){
+    const preview=()=>request('updates.preview',{ticket})
+    verifyUpdate(info,await preview(),info.enabled)
+    if(!info.enabled)return
+    await toggle(info.name,info.installedStamp,false,undefined,waitId)
+    verifyUpdate(info,await preview(),false)
+  }
+  async function reviewUpdate(p,info,lines){
+    if(!p||info.installedStamp!==p.stamp||info.enabled!==p.enabled)
+      throw Error('安装状态已变化，请刷新后重新核对。')
+    const trust=trustOption(lines)
+    const providers=await request('services.list',{reviewPlugin:p.name})
+    const plan=drainPlan(providers.filter(s=>s.plugin===p.name&&s.stamp===p.stamp))
+    const impact=await review(p.name)
+    const active=impact&&(impact.running.length||serviceBusy(impact))
+    const blocked=!impact||plan?.waitId||active&&!plan
+    const waiting=active&&!blocked
+    const note=!impact?'影响范围未知，请刷新后重新核对。':
+      plan?.waitId?'已有停用等待，请先在已安装列表处理。':
+      blocked?'当前无法暂停接收新工作。请先在原工作区结束关联任务，再重新核对。':
+      waiting?'开始等待将暂停此插件接收新工作。可以停止在途任务或取消更新，收尾后需再次确认。':
+      info.enabled?'确认后先停用原安装，再替换文件。':'原安装已停用，默认保持停用。'
+    const install=async id=>{
+      await prepareUpdate(info,id)
+      section='installed'
+      query=''
+      await apply('install',{ticket},trust.checked)
+    }
+    async function begin(){
+      verifyUpdate(info,await request('updates.preview',{ticket}),true)
+      const {waitId}=await plan.begin()
+      const update={
+        version:info.version,
+        stop:taskId=>run(async()=>{
+          try{
+            const sent=await stopTask(request,await plan.read(waitId),taskId)
+            message(sent?'已发送停止请求，仍需等待任务收尾。':'停止未确认，请核对任务状态。',!sent)
+          }catch{message('停止结果未知，请核对任务状态。',true)}
+        }),
+        finish:()=>run(async()=>{
+          const snapshot=await plan.read(waitId)
+          const current=await review(p.name)
+          if(!current||current.running.length||current.services.some(s=>s.tasks.length||s.calls)||
+            snapshot.blocked||!['ready','closed'].includes(snapshot.phase))
+            return message('仍有工作未结束或无法确认收尾，请继续等待并核对。',true)
+          const closed=snapshot.phase==='closed'
+          body.replaceChildren(...lines,impactView(current),
+            paragraph(closed?'原进程已退出，未确认的任务按中断或结果未知处理，请另行核对写入。':'已有工作已收尾，确认后替换文件。',closed),
+            buttons(action('back','返回等待',()=>run(()=>showDrain(p,plan,waitId,update))),
+              action('confirm','确认更新',()=>run(async()=>{
+                const latest=await plan.read(waitId)
+                if(latest.blocked||latest.phase!==snapshot.phase||JSON.stringify(await review(p.name))!==JSON.stringify(current))
+                  return message('影响范围发生变化，请返回等待重新核对。',true)
+                await install(waitId)
+              }),true)))
+          dialog.scrollTop=0
+        })
+      }
+      await showDrain(p,plan,waitId,update)
+    }
+    body.replaceChildren(...lines,impactView(impact),paragraph(note,!!blocked),
+      buttons(action('back','取消更新',back),blocked?null:action('confirm',waiting?'开始等待':'确认更新',()=>run(async()=>{
+        if(JSON.stringify(await review(p.name))!==JSON.stringify(impact))
+          throw Error('关联任务或工作区引用有变化，请重新核对。')
+        if(waiting)await begin()
+        else await install()
+      }),true)))
+    dialog.scrollTop=0
+  }
   async function reviewOnline(items){
     const entries=await Promise.all(items.map(async item=>({item,p:catalog.plugins.find(p=>p.name===item.name),impact:await review(item.name)})))
     const lines=[paragraph('通过目录签名和包校验后再安装。更新时会停用相关插件并保留上一版。默认仅安装文件。')]
@@ -336,7 +408,13 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
         paragraph(sourceName()+' · '+origin[item.origin]+' · '+bytes(item.size)+' · '+item.notes),
         paragraph(info.signed?'发布签名已验证。':'社区 ZIP 已核对目录摘要，未获官方插件签名。',!info.signed),
         h('code','update-hash','SHA-256 · '+info.sha256),disclosures(info),...platformLines(info))
-      if(p)lines.push(impactView(impact))
+      if(p){
+        lines.push(updateDiff(info,origin[p.origin]||p.origin,sourceName()+' · '+origin[item.origin]))
+        if(entries.length===1)return reviewUpdate(p,info,lines)
+        lines.push(impactView(impact))
+        if(!impact||impact.running.length||serviceBusy(impact))
+          lines.push(paragraph('请单独核对 '+p.name+' 的在途工作。批量更新将跳过此项。',true),installButton(item,p))
+      }
     }
     const trust=trustOption(lines)
     confirm(entries.some(e=>e.p)?'确认更新':'确认安装',lines,async()=>{
@@ -351,14 +429,11 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
             if(info.sha256!==reviewed.sha256)throw new Error('下载内容已变化，请重新核对。')
           }
           if((info.installedStamp||null)!==(p?.stamp||null))throw new Error('安装状态已改变，请刷新')
+          if(p)verifyUpdate(reviewed,info,p.enabled)
           if(p){
             const current=await review(p.name)
             if(!current||current.running.length||serviceBusy(current)||JSON.stringify(current)!==JSON.stringify(impact))throw new Error('关联任务或工作区引用有变化，请结束任务并重新核对')
-            if(info.enabled){
-              await toggle(p.name,info.installedStamp,false)
-              const check=await request('updates.preview',{ticket})
-              if(check.installedDigest!==info.installedDigest)throw new Error('插件内容已改变，请刷新')
-            }
+            await prepareUpdate(info)
           }
           const data=await request('updates.install',{ticket})
           ticket=null
@@ -374,9 +449,10 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
       }
       section='installed'
       query=''
+      role('updates').classList.toggle('upgrade-dot',pendingUpdates(feed.plugins).length>0)
+      if(failed.length)delete feed.plugins
       await load()
       if(pending.length||done.length)locate(pending[0]??done[0])
-      if(failed.length)delete feed.plugins
       if(pending.length===1&&!failed.length)await confirmPlugin(catalog.plugins.find(p=>p.name===pending[0]),'enable')
       message([done.length?'已安装 '+done.join('、')+(trust.checked?'，已启用。':'，尚未启用。'):'',
         pending.length?'已安装 '+pending.join('、')+'，请逐项选择要启用的服务能力。':'',...failed].filter(Boolean).join('\n'),!!failed.length)
@@ -410,9 +486,15 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
     message('')
     try{await fn()}
     catch(error){
+      // A failed install may have already entered a wait or disabled the old
+      // revision. Do not present the cached pre-update state as the outcome.
+      const refresh=ticket&&kind==='plugin'
       cancel()
-      if(catalog)render()
-      else body.replaceChildren(action('retry','重新加载',()=>run(load)))
+      if(refresh){
+        section='installed'
+        try{await load()}catch{catalog=null}
+      }else if(catalog)render()
+      if(!catalog)body.replaceChildren(action('retry','重新加载',()=>run(load)))
       message(error.code==='writeUnknown'?'未收到操作回执，请重新打开核对当前状态后再操作。':
         error.detail||error.message||detail(error),true)
     }finally{
@@ -546,56 +628,60 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
   function drainButton(p,group){
     const plan=drainPlan(group)
     if(!plan)return
-    const title=()=>h('strong','','等待停用 · '+p.name+' · '+p.version)
-    const refresh=()=>run(()=>refreshService(p.name))
-    async function show(id){
-      const panel=await waitPanel({
-        plan,id,title:title(),action,back:refresh,visible:node=>dialog.open&&body.contains(node),
-        cancel:()=>run(async()=>{
-          await plan.cancel(id)
-          await refreshService(p.name)
-          message('已取消本次等待，插件仍保持启用。')
-        }),
-        extend:()=>run(async()=>{
-          await plan.extend(id)
-          await show(id)
-        }),
-        force:()=>run(async()=>{
-          reservation=await plan.prepare(id)
-          const current=reservation
-          body.replaceChildren(title(),processImpact(current,'termination'),
-            paragraph('原进程会被强制结束，已发送的写入可能仍然生效。请保留草稿并核对结果。',true),
-            paragraph('原进程退出后仍需单独确认停用。'),
-            buttons(action('back','返回等待',()=>run(async()=>{
-              await current.cancel()
-              reservation=null
-              await show(id)
-            })),action('confirm','强制结束',()=>run(async()=>{
-              await current.confirm()
-              reservation=null
-              await show(id)
-              message('已要求结束原进程，请核对任务结果。')
-            }),true)))
-          dialog.scrollTop=0
-        }),
-        finish:()=>confirm('完成停用',[title(),paragraph('请先核对已保存的内容、任务历史和未确认的写入。')],async()=>{
-          await toggle(p.name,p.stamp,false,undefined,id)
-          await load()
-          locate(p.name)
-          message(p.name+' 已停用。')
-        },p.name)
-      })
-      body.replaceChildren(panel)
-      dialog.scrollTop=0
-    }
-    if(plan.waitId)return action('drain-view','查看等待',()=>run(()=>show(plan.waitId)))
+    if(plan.waitId)return action('drain-view','查看等待',()=>run(()=>showDrain(p,plan,plan.waitId)))
     return action('drain','等待停用',()=>confirm('开始等待',[
-      title(),paragraph('暂停此插件接收新工作，已有任务可继续执行。等待期间可以取消，超时后由你决定是否强制结束。')
+      h('strong','','等待停用 · '+p.name+' · '+p.version),
+      paragraph('暂停此插件接收新工作，已有任务可继续执行。等待期间可以取消，超时后由你决定是否强制结束。')
     ],async()=>{
       const {waitId}=await plan.begin()
       services=await request('services.list')
-      await show(waitId)
+      await showDrain(p,plan,waitId)
     },p.name))
+  }
+  async function showDrain(p,plan,id,update){
+    const title=()=>h('strong','',(update?'等待更新 · ':'等待停用 · ')+p.name+' · '+p.version+(update?' → '+update.version:''))
+    const refresh=()=>run(()=>refreshService(p.name))
+    const show=()=>showDrain(p,plan,id,update)
+    const panel=await waitPanel({
+      update,
+      plan,id,title:title(),action,back:refresh,visible:node=>dialog.open&&body.contains(node),
+      cancel:()=>run(async()=>{
+        await plan.cancel(id)
+        await load()
+        locate(p.name)
+        message(update?'已取消更新，原安装未替换。':'已取消本次等待，插件仍保持启用。')
+      }),
+      extend:()=>run(async()=>{
+        await plan.extend(id)
+        await show()
+      }),
+      force:()=>run(async()=>{
+        reservation=await plan.prepare(id)
+        const current=reservation
+        body.replaceChildren(title(),processImpact(current,'termination'),
+          paragraph('原进程会被强制结束，已发送的写入可能仍然生效。请保留草稿并核对结果。',true),
+          paragraph('原进程退出后仍需单独确认停用。'),
+          buttons(action('back','返回等待',()=>run(async()=>{
+            await current.cancel()
+            reservation=null
+            await show()
+          })),action('confirm','强制结束',()=>run(async()=>{
+            await current.confirm()
+            reservation=null
+            await show()
+            message('已要求结束原进程，请核对任务结果。')
+          }),true)))
+        dialog.scrollTop=0
+      }),
+      finish:update?update.finish:()=>confirm('完成停用',[title(),paragraph('请先核对已保存的内容、任务历史和未确认的写入。')],async()=>{
+        await toggle(p.name,p.stamp,false,undefined,id)
+        await load()
+        locate(p.name)
+        message(p.name+' 已停用。')
+      },p.name)
+    })
+    body.replaceChildren(panel)
+    dialog.scrollTop=0
   }
   function recoveryButton(service){
     const plan=recoveryPlan(service)
@@ -899,6 +985,10 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
   async function apply(method,params,trust=false){
     const data=await request('updates.'+method,params)
     if(data.catalog)publishCatalog(data.catalog)
+    if(kind==='plugin'){
+      const others=(feed.plugins??[]).filter(item=>item.name!==data.result?.name)
+      role('updates').classList.toggle('upgrade-dot',pendingUpdates(others).length>0)
+    }
     delete feed[scope()]
     ticket=null
     let pending=false
@@ -940,17 +1030,13 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
     lines.push(...platformLines(info))
     const runtime=runtimeLine(info)
     if(runtime)lines.push(runtime)
-    if(info.enabled)lines.push(paragraph('更新会先停用插件并中断服务。请确认关联任务已结束。',true))
+    if(plugin&&from){
+      const p=catalog.plugins.find(p=>p.name===info.name)
+      lines.push(updateDiff(info,origin[p?.origin]||'本地','本地文件 · '+selected.name))
+      return reviewUpdate(p,info,lines)
+    }
     const trust=plugin&&trustOption(lines)
-    confirm(from?'确认更新':'确认安装',lines,async()=>{
-      if(info.enabled){
-        await toggle(info.name,info.installedStamp,false)
-        const next=await request('updates.preview',{ticket})
-        if(next.enabled||next.installedDigest!==info.installedDigest||next.sha256!==info.sha256)
-          throw new Error('插件内容已变化，请重新核对。')
-      }
-      await apply('install',{ticket},trust.checked)
-    },plugin&&from?info.name:null)
+    confirm(from?'确认更新':'确认安装',lines,()=>apply('install',{ticket},trust.checked))
   }
   openUpdates=async(name,disable=false,page="plugin")=>{
     if(dialog.open||busy)return
@@ -979,9 +1065,19 @@ export function initUpdates({pluginsRuntime,review,checkTools,restart,notify}){
   role('software').onclick=()=>openUpdates(null,false,'workbench')
   async function startup(){
     config=await request('updates.settings')
-    if(dialog.open||!config.settings.autoCheck||!config.trust||config.deferred)return
+    if(dialog.open||!config.settings.autoCheck||!config.trust)return
     background=true
     try{
+      // Discovery includes uninstalled packages. Only notify for compatible updates
+      // of existing installations. A broken plugin index must not hide host updates.
+      const plugins=await request('updates.check',{scope:'plugins'}).catch(()=>null)
+      if(plugins){
+        feed.plugins=plugins
+        const updates=pendingUpdates(plugins)
+        role('updates').classList.toggle('upgrade-dot',updates.length>0)
+        if(updates.length)notify(updates.length+' 个插件可更新，请到插件中心「可更新」选择安装时间。')
+      }
+      if(config.deferred||dialog.open)return
       const items=await request('updates.check',{scope:'workbench'})
       feed.workbench=items
       const item=items.find(available)

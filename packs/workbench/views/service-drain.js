@@ -48,30 +48,43 @@ export function drainPlan(group){
 
 // A view observes one host-owned wait. Leaving the dialog only detaches
 // the observer. Never turn a poll, a failed read or a timeout into a write.
-export async function waitPanel({plan,id,title,action,back,cancel,extend,force,finish,visible}){
+export async function waitPanel({plan,id,title,action,back,cancel,extend,force,finish,visible,update}){
   const summary=h('p',''),detail=h('div',''),choices=h('div','update-buttons')
   const panel=h('section','',title,summary,detail,
-    h('p','','关闭此窗口不会取消等待。完成停用前，插件仍保持启用。'),choices)
+    h('p','',update?'关闭窗口会放弃更新包，停用等待仍保留。要恢复接收工作，请取消更新。':
+      '关闭此窗口不会取消等待。完成停用前，插件仍保持启用。'),choices)
   panel.dataset.role='updates-drain-panel'
   let lastImpact,lastState
   function paint({phase,timedOut,affected,blocked}){
-    const scope=JSON.stringify(affected)
+    const scope=JSON.stringify([affected,phase,blocked])
     if(scope!==lastImpact){
       lastImpact=scope
       detail.replaceChildren(processImpact({affected},'waiting'))
+      if(update&&!blocked&&phase==='waiting'){
+        for(const {service,tasks} of affected){
+          for(const task of tasks){
+            const button=action('stop-task','停止 '+service+' · '+task.name,()=>update.stop(task.id))
+            button.dataset.task=task.id
+            detail.append(h('div','update-row',h('div','','任务 '+task.id),button))
+          }
+        }
+      }
     }
     const current=[phase,timedOut,blocked].join('/')
     if(lastState===current)return
     lastState=current
     panel.dataset.phase=phase
-    summary.textContent=blocked?'无法核实原进程组已退出，请完全退出工作台后再核对。':
-      timedOut?'等待已超过 30 秒。可以继续等待，也可以核对影响后强制结束。':state[phase]
+    summary.textContent=blocked?'无法核实原进程组已退出，任务结果未知。请完全退出工作台后再核对。':
+      timedOut?'等待已超过 30 秒。可以继续等待，也可以核对影响后强制结束。':
+      update&&phase==='ready'?'在途工作已收尾。请核对任务结果，确认后才更新。':
+      update&&phase==='closed'?'原进程已退出，未确认的任务可能中断或结果未知。请先核对历史和写入。':state[phase]
     summary.className=blocked||timedOut||phase==='closed'?'update-warning':''
-    choices.replaceChildren(action('back','返回',back))
-    if(phase!=='closing')choices.append(action('drain-cancel','取消等待',cancel))
+    choices.replaceChildren()
+    if(!update)choices.append(action('back','返回',back))
+    if(phase!=='closing')choices.append(action('drain-cancel',update?'取消更新':'取消等待',cancel))
     if(blocked)return
     if(timedOut)choices.append(action('drain-extend','继续等待',extend,true),action('drain-force','核对强制结束',force))
-    if(phase==='ready'||phase==='closed')choices.append(action('drain-finish','完成停用',finish,true))
+    if(phase==='ready'||phase==='closed')choices.append(action('drain-finish',update?'核对更新':'完成停用',finish,true))
   }
   async function poll(){
     if(!visible(panel))return

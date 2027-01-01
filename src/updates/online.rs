@@ -397,6 +397,9 @@ impl Service {
             {
                 issue = Some("已安装的同名插件来源不同，请手动核对。".into());
             }
+            if scope == "plugins" {
+                row["installed"] = json!(plugin.is_some());
+            }
             row["problem"] = json!(issue);
             row["available"] = json!(current.is_none_or(|v| dist::newer(&item.version, v)));
             list.push(row)

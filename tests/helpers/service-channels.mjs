@@ -2,6 +2,10 @@
 // registers the same methods, task number and event on both channels, and
 // only stalls its own private process.
 import assert from 'node:assert/strict'
+import {execFileSync} from 'node:child_process'
+import {createHash} from 'node:crypto'
+import {copyFile,mkdir,readFile,writeFile} from 'node:fs/promises'
+import path from 'node:path'
 import {setTimeout as delay} from 'node:timers/promises'
 
 const abilities=[['measure',1],['export',2]]
@@ -27,6 +31,7 @@ export async function installChannels(install){
     requires:{runtime:{node:'>=22'},capabilities:['services.bindings.v1','services.channels.v1','services.drain.v1','tasks.admission.v1','tasks.continuation.v1','tasks.handover.v1']},
     runtimeService:{api:1,script:'server.mjs',provides:Object.fromEntries(abilities),channels}
   },`import {serveChannels} from './service.mjs'
+    import {existsSync} from 'node:fs'
     function implement(version){
       return {version,activate(ctx){
         let serial=0,revision=0,accepted=0
@@ -45,9 +50,17 @@ export async function installChannels(install){
           return value
         })
         ctx.register('start',async(_,{admitTask})=>{
-          const task=await admitTask({id:'local',name:'Sample '+ctx.id,stop(){}})
+          let timer
+          const task=await admitTask({id:'local',name:'Sample '+ctx.id,stop(){clearInterval(timer)}})
           revision++
           task.update({state:'running'})
+          // The fixture's completion signal stays outside the installed files.
+          const stage=new URL('../../update-test/',import.meta.url)
+          if(ctx.id==='measure'&&existsSync(stage))timer=setInterval(()=>{
+            if(!existsSync(new URL('done',stage)))return
+            clearInterval(timer)
+            task.finish('success','measurement complete')
+          },100)
           return task.taskId
         })
         ctx.register('pending',({job},{task})=>{
@@ -130,7 +143,17 @@ export async function installChannels(install){
             answer.textContent=await offered.call('decide',{job,revision,choice:'record'})
           }catch(e){answer.textContent=e.code||e.message}
         }
-        ctx.views.mount('titlebar',ctx.views.h('div','',button,answer))
+        const controls=ctx.views.h('div','',button,answer)
+        if(name==='measure'){
+          const retry=ctx.views.h('button','','+')
+          retry.dataset.role='probe-new-task'
+          retry.onclick=async()=>{
+            try{retry.textContent=await offered.call('start',{})}
+            catch(e){retry.textContent=e.code||e.message}
+          }
+          controls.append(retry)
+        }
+        ctx.views.mount('titlebar',controls)
       }`)
   }
 }
@@ -146,7 +169,7 @@ async function until(read,accept,label,ms=15000){
   throw new Error(label+' '+JSON.stringify(last))
 }
 
-export async function checkChannels({app,ui,rpc,toggle,role,el,click,wait,idle}){
+export async function checkChannels({home,app,ui,rpc,toggle,role,el,click,wait,idle}){
   const pair='[data-plugin="meter-pair"] '
   const status=async()=>(await rpc('services.list')).filter(r=>r.plugin==='meter-pair')
   const domains=async()=>(await rpc('tools.catalog')).policyDomains.filter(r=>r.caller==='meter-pair')
@@ -411,4 +434,77 @@ export async function checkChannels({app,ui,rpc,toggle,role,el,click,wait,idle})
   await reload()
   assert.deepEqual(await status(),[])
   console.log('PASS real wait timeout, declined then approved native termination, task history and explicit final disable')
+
+  const installed=path.join(home,'plugins','meter-pair')
+  const stage=path.join(home,'update-test'),zip=path.join(home,'meter-pair-1.1.0.zip')
+  const manifest=path.join(installed,'plugin.json'),server=path.join(installed,'server.mjs')
+  const old=await readFile(manifest,'utf8'),source=await readFile(server,'utf8')
+  const doc=JSON.parse(old)
+  doc.version='1.1.0'
+  doc.extensions['local.rmt.workbench'].runtimeService.channels.measure.permissions=[]
+  await mkdir(stage)
+  await writeFile(path.join(stage,'plugin.json'),JSON.stringify(doc))
+  await writeFile(path.join(stage,'server.mjs'),source+'\n// 1.1.0\n')
+  await copyFile(path.join(installed,'service.mjs'),path.join(stage,'service.mjs'))
+  execFileSync('tar.exe',['-a','-cf',zip,'--','plugin.json','server.mjs','service.mjs'],{cwd:stage,windowsHide:true})
+  const digest=createHash('sha256').update(await readFile(zip)).digest('hex')
+  const current=async()=>(await rpc('updates.status')).plugins.find(p=>p.name==='meter-pair')
+  const unchanged=async()=>{
+    assert.equal(await readFile(manifest,'utf8'),old)
+    assert.equal(await readFile(server,'utf8'),source)
+    const p=await current()
+    assert.ok(p.enabled&&p.stamp===stamp&&p.version==='1.0.0')
+  }
+  await enable(['measure','export'])
+  await startBoth()
+  const original=await live()
+  await click(role('updates'))
+  const upload=async()=>{
+    await wait(idle+'&&!!'+el(role('updates-choose')))
+    await ui(el(role('updates-file'))+'.value="";true')
+    const dom=await app.main.send('DOM.getDocument')
+    const picker=await app.main.send('DOM.querySelector',{nodeId:dom.result.root.nodeId,selector:role('updates-file')})
+    await app.main.send('DOM.setFileInputFiles',{nodeId:picker.result.nodeId,files:[zip]})
+    await wait(idle+'&&!!'+el(role('updates-diff')))
+    const diff=await ui(el(role('updates-diff'))+'.textContent')
+    for(const part of ['1.0.0','1.1.0',stamp,digest,'写入日志','新声明'])assert.ok(diff.includes(part),diff)
+    const preview=await ui('document.querySelector(".updates-body").textContent')
+    for(const part of ['measure v1','export v2',...tasks.values()])assert.ok(preview.includes(part),preview)
+    await click(role('updates-confirm'))
+    await phase('waiting')
+    const rows=await status()
+    assert.ok(rows.length===2&&rows[0].drain.waitId&&rows.every(s=>s.drain.waitId===rows[0].drain.waitId))
+    await unchanged()
+    return rows[0].drain.waitId
+  }
+  const cancelled=await upload()
+  await click(role('updates-drain-cancel'))
+  await wait(idle+'&&!!'+el(pair+role('updates-disable')))
+  assert.deepEqual(await live(),original)
+  assert.ok((await status()).every(s=>!s.drain&&s.canDrain))
+  await unchanged()
+  assert.notEqual(await upload(),cancelled)
+  await writeFile(path.join(stage,'done'),'finish')
+  const terminal=async(id,state)=>until(()=>rpc('tasks.snapshot'),
+    snapshot=>snapshot.recent.some(job=>job.id===tasks.get(id)&&job.state===state),id+' '+state)
+  await terminal('measure','success')
+  // The first channel is now idle. A fresh start must still be denied while
+  // the second channel shares its pending update.
+  await click(role('probe-new-task'))
+  await wait(el(role('probe-new-task'))+'.textContent==="notDispatched"')
+  await unchanged()
+  await click(role('updates-stop-task')+'[data-task="'+tasks.get('export')+'"]')
+  await terminal('export','stopped')
+  await phase('ready')
+  await unchanged()
+  await click(role('updates-drain-finish'))
+  await click(role('updates-confirm'))
+  await wait(idle+'&&!!'+el(pair+role('updates-enable')))
+  const updated=await current()
+  assert.ok(!updated.enabled&&updated.stamp!==stamp&&updated.version==='1.1.0')
+  assert.equal(await readFile(server,'utf8'),source+'\n// 1.1.0\n')
+  assert.deepEqual(await status(),[])
+  await click(role('updates-close'))
+  console.log('PASS meter-pair 1.0.0 → 1.1.0, update cancelled then drained, new task denied, new revision disabled',
+    {sha256:digest,previous:stamp,current:updated.stamp,success:tasks.get('measure'),stopped:tasks.get('export')})
 }

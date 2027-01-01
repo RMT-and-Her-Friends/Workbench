@@ -255,7 +255,7 @@ try{
   await toggle('gauge',false)
   await toggle('relay',false)
   await checkIndicator({ui,port,rpc,toggle,click,role,el,wait,idle})
-  await checkChannels({app,ui,rpc,toggle,role,el,click,wait,idle})
+  await checkChannels({home,app,ui,rpc,toggle,role,el,click,wait,idle})
 }catch(error){
   if(app)console.error(app.reviews.slice(-2),await ui('document.querySelector("#updates")?.innerText?.slice(0,370)').catch(()=>null))
   throw error

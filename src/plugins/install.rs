@@ -59,6 +59,7 @@ struct Target {
     area: Area,
     root: PathBuf,
     plugin: Option<Plugin>,
+    disclosures: Vec<String>,
     fingerprint: Option<String>,
     enabled: bool,
 }
@@ -71,6 +72,7 @@ impl Target {
         let area = Area::new(home, bundled, bundled_name(name))?;
         let mut root = area.dir.join(name);
         let mut plugin = None;
+        let mut disclosures = Vec::new();
         if exists(&area.dir)? {
             // Manual installs may use an arbitrary folder name. Never replace a
             // different package, an invalid manifest or a duplicate by accident.
@@ -78,9 +80,13 @@ impl Target {
                 if area.bundled && path != root {
                     continue;
                 }
-                if let Ok(candidate) =
-                    Plugin::discover_named(path.clone(), area.bundled, home, Some(name))
-                {
+                if let Ok(candidate) = Plugin::discover_named(
+                    path.clone(),
+                    area.bundled,
+                    home,
+                    Some(name),
+                    Some(&mut disclosures),
+                ) {
                     if plugin.is_some() {
                         return Err(CONFLICT.into());
                     }
@@ -101,6 +107,7 @@ impl Target {
             area,
             root,
             plugin,
+            disclosures,
             fingerprint,
             enabled,
         })
@@ -243,6 +250,7 @@ fn plan(
     let preview = json!({"name":name,"version":version,
         "installScope":service::selection::install_scope(&ext["frontend"],&ext["runtimeService"],mcp),
         "disclosures":disclosures,"uiUses":frontend::ui_uses(&ext["frontend"]),
+        "previousDisclosures":installed.map(|_|&target.disclosures),
         "requires":requires,"platform":assessment.view(),
         "runtimeRequirement":requires.and_then(|v|v.get("runtime")),
         "displayName":if display_name.is_empty(){name}else{display_name},
