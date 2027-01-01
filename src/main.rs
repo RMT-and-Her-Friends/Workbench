@@ -87,10 +87,10 @@ fn check_test_desktop() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     #[cfg(plugin_trial)]
     if cfg!(plugin_trial) {
-        return plugin_trial::run();
+        return plugin_trial::run().map(|()| std::process::ExitCode::SUCCESS);
     }
     #[cfg(all(windows, feature = "distribution-test"))]
     check_test_desktop()?;
@@ -102,7 +102,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let probe = updates::candidate::read_probe()?;
         #[cfg(windows)]
         webview_runtime::discover();
-        return window::check_shell(probe);
+        return window::check_shell(probe).map(|()| std::process::ExitCode::SUCCESS);
     }
     let headless = std::env::args_os()
         .nth(1)
@@ -130,7 +130,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     result
 }
 
-fn launch(headless: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn launch(headless: bool) -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if std::env::args_os()
         .nth(1)
         .is_some_and(|s| s.to_string_lossy().starts_with("--updated="))
@@ -181,12 +181,12 @@ fn launch(headless: bool) -> Result<(), Box<dyn std::error::Error>> {
                 )?;
             }
             if minimal_trial {
-                return Ok(());
+                return Ok(std::process::ExitCode::SUCCESS);
             }
             // 账户锁由启动层持有，命令处理不依赖桌面唤醒机制。
             return host::commands::serve(session);
         }
         window::run(session, owner)?;
     }
-    Ok(())
+    Ok(std::process::ExitCode::SUCCESS)
 }

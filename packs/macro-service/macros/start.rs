@@ -12,12 +12,67 @@ pub(super) struct Launch<'a> {
     pub started: Option<Value>,
 }
 
+type RecordTask<'a> = &'a mut dyn FnMut(&str) -> Result<(), String>;
+
 impl Manager {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_headless(
+        &mut self,
+        root: &Path,
+        registry: &Arc<Registry>,
+        run_id: &str,
+        macro_id: &str,
+        grant_id: &str,
+        emit: tasks::Emit,
+        record: RecordTask<'_>,
+    ) -> Result<String, String> {
+        self.access.check_headless(macro_id, grant_id)?;
+        if self.triggers.paused() {
+            return Err("自动化已暂停或正在停用，请先在桌面核对状态。".into());
+        }
+        if self.runs.busy(None) {
+            return Err("正在选择窗口或控件。".into());
+        }
+        let native = self.native.as_ref().ok_or("后台自动化尚未就绪。")?;
+        if native.root != root || native.revision != self.book.revision() {
+            return Err(CONFLICT.into());
+        }
+        let pending = self.triggers.stops.automatic(run_id, macro_id)?;
+        // Use the automatic policy and cancellation path. No caller-supplied
+        // arguments, debugger, repair session, or timer offer enter this path.
+        let params =
+            json!({"id":run_id,"macroId":macro_id,"revision":native.revision,"trigger":run_id});
+        self.start_inner(
+            registry,
+            Launch {
+                root,
+                method: "macro.run",
+                params: &params,
+                emit,
+                pending,
+                started: None,
+            },
+            Some(record),
+        )?
+        .ok_or_else(|| "无法核对宿主任务登记。".into())
+    }
+
     pub(super) fn start(
         &mut self,
         registry: &Arc<Registry>,
         launch: Launch<'_>,
     ) -> Result<Value, String> {
+        self.start_inner(registry, launch, None)
+            .map(|_| Value::Null)
+    }
+
+    fn start_inner(
+        &mut self,
+        registry: &Arc<Registry>,
+        launch: Launch<'_>,
+        record: Option<RecordTask<'_>>,
+    ) -> Result<Option<String>, String> {
+        let headless = record.is_some();
         let Launch {
             root,
             method,
@@ -100,12 +155,15 @@ impl Manager {
                 return Err(error);
             }
             permit.check_stop_key(armed)?;
-            let mut engine = self
-                .triggers
-                .prepare(params, macro_id, &library, |args, limit| {
-                    seconds = control::limit(&library, macro_id, limit);
-                    Engine::from_target(&library, macro_id, entries, args)
-                })?;
+            let build = |args, limit| {
+                seconds = control::limit(&library, macro_id, limit);
+                Engine::from_target(&library, macro_id, entries, args)
+            };
+            let mut engine = if headless {
+                triggers::Scheduler::prepare_headless(macro_id, &library, build)?
+            } else {
+                self.triggers.prepare(params, macro_id, &library, build)?
+            };
             engine.shared = self.shared.clone();
             engine.tasks = Some(tasks::Context::root(
                 pool.clone(),
@@ -140,7 +198,13 @@ impl Manager {
             .as_ref()
             .map(|ctx| ctx.name.as_str())
             .unwrap_or("");
-        let registration = (!picker).then(|| json!({"id":id,"name":name,"macroId":owner,"mode":mode,"revision":params["revision"]}));
+        let registration = (!picker).then(|| {
+            let mut description = json!({"id":id,"name":name,"macroId":owner,"mode":mode,"revision":params["revision"]});
+            if headless {
+                description["headless"] = json!(true);
+            }
+            description
+        });
         let related = params["runId"]
             .as_str()
             .filter(|_| picker)
@@ -209,6 +273,24 @@ impl Manager {
             self.triggers.arm(self.runs.running());
             return Err(error);
         }
+        // Persist the host task ID before the worker can run or finish.
+        // If publication fails, dropping the sender leaves it unstarted.
+        let task_id = if let Some(record) = record {
+            match crate::tasks::task_id(&id)
+                .ok_or_else(|| "无法核对宿主任务登记。".to_owned())
+                .and_then(|task| record(&task).map(|_| task))
+            {
+                Ok(task) => Some(task),
+                Err(error) => {
+                    control.stop();
+                    crate::tasks::unstarted(&id);
+                    self.triggers.arm(self.runs.running());
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         if let Some(owner) = owner {
             self.triggers.started_job(
                 owner,
@@ -231,7 +313,7 @@ impl Manager {
             },
         );
         let _ = release.send(());
-        Ok(Value::Null)
+        Ok(task_id)
     }
 }
 

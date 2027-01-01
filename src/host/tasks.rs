@@ -381,6 +381,10 @@ impl Service {
         if reserved
             && request.method != "tasks.control"
             && !(source.starts_with("service:")
+                && matches!(access, access::Access::Platform)
+                && request.method == "tasks.lookup"
+                && p["taskId"].is_string())
+            && !(source.starts_with("service:")
                 && matches!(access, access::Access::Frontend(_))
                 && access.presenter(source)
                 && matches!(

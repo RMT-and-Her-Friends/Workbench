@@ -2152,7 +2152,7 @@ dependencies = [
 
 [[package]]
 name = "rmt-macro-service"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "base64",
  "dunce",
@@ -2367,7 +2367,7 @@ dependencies = [
 
 [[package]]
 name = "rmt-workbench"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "aws-lc-rs",
  "base64",

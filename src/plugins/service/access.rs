@@ -53,6 +53,22 @@ impl<'a> Access<'a> {
             return Err("未声明服务或版本不匹配".into());
         }
         let rule = &self.contract["operations"][method];
+        let scopes = rule
+            .get("requires")
+            .unwrap_or(&self.contract["requires"])
+            .as_array();
+        // Both pages and service links pass through this check. A declared
+        // permission cannot turn either of them into the management client.
+        if scopes.is_some_and(|list| {
+            list.iter().any(|s| {
+                matches!(
+                    s.as_str(),
+                    Some("headless.task.start" | "headless.task.query")
+                )
+            })
+        }) {
+            return Err("此任务命令仅供无界面管理会话调用。".into());
+        }
         // Reading an older installation must not revive an obsolete authority
         // or silently run the operation without its required decision.
         if rule.get("runAuthority").is_some() {
@@ -72,16 +88,12 @@ impl<'a> Access<'a> {
         }
         let granted = &self.consumer["servicePermissions"][self.id];
         if !self.contract.is_null()
-            && !rule
-                .get("requires")
-                .unwrap_or(&self.contract["requires"])
-                .as_array()
-                .is_some_and(|scopes| {
-                    !scopes.is_empty()
-                        && granted
-                            .as_array()
-                            .is_some_and(|g| scopes.iter().all(|s| s.is_string() && g.contains(s)))
-                })
+            && !scopes.is_some_and(|scopes| {
+                !scopes.is_empty()
+                    && granted
+                        .as_array()
+                        .is_some_and(|g| scopes.iter().all(|s| s.is_string() && g.contains(s)))
+            })
         {
             return Err("未授权调用该服务方法".into());
         }
@@ -133,6 +145,19 @@ impl<'a> Access<'a> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn matching_service_permissions_do_not_grant_the_management_session() {
+        let consumer = json!({"uses":{"jobs":1},"servicePermissions":{
+            "jobs":["headless.task.start","headless.task.query","jobs.read"]
+        }});
+        let contract = json!({"contractId":"jobs","requires":["headless.task.start"],
+            "operations":{"start":{},"query":{"requires":["headless.task.query"]},
+                "mixed":{"requires":["jobs.read","headless.task.start"]},
+                "read":{"requires":["jobs.read"]}}});
+        let access = Access::declared(&consumer, "jobs", 1, &contract);
+        assert_eq!(access.operations(), ["read"]);
+    }
     #[test]
     fn legacy_owner_dependent_methods_are_unavailable_even_with_matching_grants() {
         let mut consumer =

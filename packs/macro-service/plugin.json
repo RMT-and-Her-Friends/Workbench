@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "rmt-macro-service",
-  "version": "1.16.0",
+  "version": "1.17.0",
   "displayName": "宏服务",
   "description": "宏库、录制、触发器和执行引擎。",
   "extensions": {
@@ -29,6 +29,7 @@
           "services.shapes.v2",
           "services.storage.v1",
           "tasks.admission.v1",
+          "tasks.headless.v1",
           "tasks.indicator.v1"
         ]
       },
@@ -1726,16 +1727,61 @@
               },
               "result": {"type":"null"}
             },
+            "headlessTasks": {
+              "optional": true,
+              "requires": ["headless.task.query"],
+              "write": false,
+              "params": {"type":"object","properties":{},"maxProperties":0},
+              "result": {"type":"object","properties":{"plans":{"type":"array","items":{
+                "type":"object","properties":{"macroId":{"type":"string"},"grantId":{"type":"string"},"name":{"type":"string"}},
+                "required":["macroId","grantId","name"]
+              }}},"required":["plans"]}
+            },
+            "headlessStart": {
+              "optional": true,
+              "requires": ["headless.task.start"],
+              "write": true,
+              "timeout": 10000,
+              "params": {"type":"object","properties":{"operationId":{"type":"string"},"macroId":{"type":"string"},"grantId":{"type":"string"}},"required":["operationId","macroId","grantId"],"maxProperties":3},
+              "result": {
+                "type":"object",
+                "properties":{
+                  "operationId":{"type":"string"},"source":{"type":"string"},"taskId":{"type":"string"},"runId":{"type":"string"},
+                  "state":{"type":"string","enum":["admitted","blocked","unknown","missing"]},"reason":{"type":"string"},
+                  "writes":{"type":"array","items":{"type":"object","properties":{
+                    "operationId":{"type":"string"},"attempt":{"type":"integer"},"effect":{"type":"string"},"evidence":{"type":"string"}
+                  },"required":["operationId","attempt","effect","evidence"]}}
+                },
+                "required":["operationId","source","taskId","runId","state","reason","writes"]
+              }
+            },
+            "headlessStatus": {
+              "optional": true,
+              "requires": ["headless.task.query"],
+              "write": false,
+              "params": {"type":"object","properties":{"operationId":{"type":"string"}},"required":["operationId"],"maxProperties":1},
+              "result": {
+                "type":"object",
+                "properties":{
+                  "operationId":{"type":"string"},"source":{"type":"string"},"taskId":{"type":"string"},"runId":{"type":"string"},
+                  "state":{"type":"string","enum":["admitted","blocked","unknown","missing"]},"reason":{"type":"string"},
+                  "writes":{"type":"array","items":{"type":"object","properties":{
+                    "operationId":{"type":"string"},"attempt":{"type":"integer"},"effect":{"type":"string"},"evidence":{"type":"string"}
+                  },"required":["operationId","attempt","effect","evidence"]}}
+                },
+                "required":["operationId","source","taskId","runId","state","reason","writes"]
+              }
+            },
             "prepareAutomation": {
               "optional": true,
-              "params": {"type":"object","properties":{"revision":{"type":"string"},"macroId":{"type":"string"},"triggers":{"type":"array","items":{"type":"object"}}},"required":["revision","macroId","triggers"],"maxProperties":3},
-              "result": {"type":"object","properties":{"review":{"type":"object","properties":{"ticket":{"type":"string"},"summary":{"type":"array","items":{"type":"string"}}},"required":["ticket","summary"]}},"required":["review"]}
+              "params": {"type":"object","properties":{"revision":{"type":"string"},"macroId":{"type":"string"},"triggers":{"type":"array","items":{"type":"object"}},"headless":{"type":"boolean"},"maxRunSeconds":{"anyOf":[{"type":"integer"},{"type":"null"}]}},"required":["revision","macroId","triggers"],"maxProperties":5},
+              "result": {"type":"object","properties":{"headlessAvailable":{"type":"boolean"},"review":{"type":"object","properties":{"ticket":{"type":"string"},"summary":{"type":"array","items":{"type":"string"}}},"required":["ticket","summary"]}},"required":["review"]}
             },
             "commitAutomation": {
               "optional": true,
               "write": true,
               "timeout": 120000,
-              "approval": {"kind":"prepared","from":"prepareAutomation","notice":"允许以下宏在指定时间自动归档？仅在所列范围内执行。"},
+              "approval": {"kind":"prepared","from":"prepareAutomation","notice":"允许以下宏按列出的触发方式自动归档？仅在所列范围内执行。"},
               "params": {"type":"object","properties":{"ticket":{"type":"string"}},"required":["ticket"],"maxProperties":1},
               "result": {"type":"object","properties":{"automationTicket":{"type":"string"}},"required":["automationTicket"]}
             },
