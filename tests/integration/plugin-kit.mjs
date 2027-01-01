@@ -100,6 +100,66 @@ function verifyTool(){
   console.log('PASS offline tool ZIP, two implementations, no UI or execution during checks')
 }
 
+function verifyActions(){
+  const old=path.join(temp,'原样标签'),next=path.join(temp,'紧凑标签')
+  const machine=(...args)=>JSON.parse(run('--json',...args))
+  const action='local/label'
+  for(const [dir,kind,source] of [[old,'action','label-text'],[next,'action-alt','label-compact']]){
+    run('init',dir,kind)
+    const checked=machine('check',dir)
+    assert.equal(checked.execution,'notRun')
+    assert.deepEqual(checked.macroActions,[{id:action,status:'unauthorized'}])
+    assert.deepEqual(machine('capabilities',dir).plugins[0].macroActions,checked.macroActions)
+    const packed=machine('pack',dir)
+    assert.deepEqual(packed.project,checked.project)
+    const folder=path.join(temp,'run-'+kind)
+    mkdirSync(folder)
+    tar('-xf',path.join(dir,packed.file),'-C',folder)
+    const request=text=>({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'label',arguments:{text,prefix:'题'}}})
+    const invoke=text=>{
+      const input=JSON.stringify(request(text))+'\n'
+      return JSON.parse(execFileSync(process.execPath,['rmt-tool.mjs'],{...options,cwd:folder,input,timeout:5000})).result
+    }
+    const result=invoke(' 甲 ')
+    assert.deepEqual(result.structuredContent,{value:dir===old?'题 甲 ':'题甲',source})
+    assert.equal(result.content[0].text,result.structuredContent.value)
+    assert.equal(!!invoke('甲'.repeat(81)).isError,dir===next)
+  }
+  const comparison=()=>machine('compare-actions',old,next)
+  const receipt=comparison()
+  assert.ok(receipt.sameContract)
+  assert.deepEqual(receipt.changes,['provider','semantics','inputs','audiences'])
+  const lines=run('compare-actions',old,next)
+  for(const text of ['label-text 1.0.0','label-compact 1.1.0','保留','去掉','最长 120','最长 80','自动化、视图','原授权不随切换转移'])
+    assert.ok(lines.includes(text),lines)
+  const file=path.join(next,'plugin.json'),doc=read(file),ext=doc.extensions['local.rmt.workbench']
+  const entry=ext.toolMetadata['local.rmt.actions.v1'][action]
+  assert.deepEqual(ext.views.compare.blocks.filter(b=>b.type==='text').map(b=>b.text),lines.trim().split(/\r?\n/))
+  for(const [field,value] of [['major',2],['id','text/other'],['publisher','other.lab']]){
+    const original=entry.actionContract[field]
+    entry.actionContract[field]=value
+    save(file,doc)
+    assert.equal(comparison().sameContract,false)
+    entry.actionContract[field]=original
+  }
+  for(const [item,key,bad,hint] of [[entry.actionContract,'major',0,'actionContract'],
+    [entry,'fieldOrder',['other'],'fieldOrder'],[ext.toolAudiences,action,['view'],'toolAudiences'],
+    [ext.contributes.tools[0],'outputSchema',{type:'string'},'outputSchema']]){
+    const original=item[key]
+    item[key]=bad
+    save(file,doc)
+    fails(next,hint)
+    item[key]=original
+  }
+  delete entry.actionContract
+  save(file,doc)
+  assert.equal(machine('check',next).status,'checked')
+  const privateAction=spawnSync(process.execPath,[cli,'--json','compare-actions',old,next],options)
+  assert.equal(privateAction.status,2)
+  assert.equal(JSON.parse(privateAction.stdout).status,'blocked')
+  console.log('PASS standalone action packages, output, limits, migration comparison and no implicit grants')
+}
+
 function verifyServices(){
   const provider=path.join(temp,'north'),client=path.join(temp,'left')
   run('init',provider,'service-provider')
@@ -218,12 +278,13 @@ async function verifyAgent(){
 }
 try{
   mkdirSync(kit)
-  tar('-xf','dist/rmt-plugin-kit-1.6.0.zip','-C',kit)
+  tar('-xf','dist/rmt-plugin-kit-1.7.0.zip','-C',kit)
   assert.match(run('docs','tasks.summary'),/跨来源/)
   for(const name of ['counter','note','blank','tasks','task-demo'])
     run('check','kit/examples/'+name)
   await verifyAgent()
   verifyTool()
+  verifyActions()
   verifyServices()
   run('init','typed-project','typed')
   for(const file of ['src/main.ts','assets/books.json','services/books.ts','ui/components.ts','tests/package.mjs','plugin.d.ts','package-lock.json'])

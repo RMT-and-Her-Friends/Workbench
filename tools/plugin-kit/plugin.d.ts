@@ -45,10 +45,15 @@ export interface Workbench {
   contributes?: {tools: {
     name:string, title?:string, description?:string
     inputSchema:{type:'object', [key:string]:unknown}
+    outputSchema?:{type:'object', [key:string]:unknown}
     annotations?:{readOnlyHint?:boolean, destructiveHint?:boolean, openWorldHint?:boolean}
   }[]}
   views?: Record<string,{target:string, title:string, blocks:object[]}>
-  toolMetadata?: {'local.rmt.actions.v1'?:Record<string,{macro:boolean, category?:string}>}
+  toolAudiences?: Record<string,('interactive'|'automation'|'recording'|'monitor'|'view')[]>
+  toolMetadata?: {'local.rmt.actions.v1'?:Record<string,{
+    macro:boolean, category?:string, fieldOrder?:string[], editors?:Record<string,string>
+    actionContract?:{publisher:string,id:string,major:number}
+  }>}
 }
 // Node tool entry points receive this context, not a frontend context.
 export interface ToolContext {

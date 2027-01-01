@@ -9,6 +9,8 @@ description: 使用独立若梦兔工具包创建、检查、隔离试运行、�
 
 验证多提供方时，按[服务提供方与消费方](README.md#服务提供方与消费方)创建 `service-provider` 和 `service-client` 工程。通过 `--json capabilities` 核对契约、操作和候选。请分开记录静态声明、注册结构和实际读数。缺少依赖或安装修订变化时，引导用户核对插件中心的「服务提供方」，不自动改绑或沿用旧权限。
 
+宏动作使用 [action 和 action-alt 模板](README.md#在宏中替换标签动作)。用 `--json compare-actions 原工程 目标工程` 核对两份修订及差异项，向用户展示具体语义、版本、字段与用途变化。先保留原步骤，只有用户确认后才切换。单独核对新目标的授权，未执行的行为不能标为验证通过。
+
 以下流程用于任务计数插件。
 
 1. 从空目录执行 `node rmt.mjs --json init ../meter tasks`。已有项目直接检查。按需读 [类型](plugin.d.ts)、[任务示例](examples/tasks/main.js) 或 [工作区示例](examples/typed/src/main.ts)。用 `node rmt.mjs --json docs tasks.summary` 查询[说明](README.md)。

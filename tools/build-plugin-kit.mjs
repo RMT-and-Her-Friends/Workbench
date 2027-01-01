@@ -3,6 +3,7 @@ import {tmpdir} from 'node:os'
 import path from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {create,templates} from '../packs/plugin-studio/templates.js'
+import {compareActions} from './plugin-kit/actions.mjs'
 import {zipFiles} from './plugin-kit/zip.mjs'
 
 const root=fileURLToPath(new URL('../',import.meta.url))
@@ -15,7 +16,7 @@ function add(file,data){
 }
 const read=file=>readFileSync(path.join(root,file))
 try{
-  for(const file of ['rmt.mjs','agent.mjs','SKILL.md','check.mjs','contracts.mjs','link.mjs','zip.mjs','plugin.d.ts','README.md'])
+  for(const file of ['rmt.mjs','agent.mjs','actions.mjs','SKILL.md','check.mjs','contracts.mjs','link.mjs','zip.mjs','plugin.d.ts','README.md'])
     add(file,read('tools/plugin-kit/'+file))
   add('LICENSE',read('LICENSE'))
   for(const name of ['templates','inspect'])add(name+'.mjs',read('packs/plugin-studio/'+name+'.js'))
@@ -38,6 +39,22 @@ try{
   for(const file of ['plugin.mjs','tasks.mjs','LICENSE']){
     projects.tool.push(file)
     add('examples/tool/'+file,read(file==='LICENSE'?file:'sdk/'+file))
+  }
+  const original=JSON.parse(read('tools/plugin-kit/action/plugin.json'))
+  const alternate=JSON.parse(read('tools/plugin-kit/action-alt/plugin.json'))
+  const {lines}=compareActions(original,alternate)
+  alternate.extensions['local.rmt.workbench'].views={compare:{
+    target:'workbench.page',title:'标签动作迁移对照',
+    description:'以下为两个示例版本的清单差异。试用只运行紧凑标签，不修改宏。',
+    blocks:[...lines.map(text=>({type:'text',text})),{type:'tool',tool:'local/label',title:'单独试用紧凑标签'}]
+  }}
+  for(const [kind,doc] of [['action',original],['action-alt',alternate]]){
+    projects[kind]=projects.tool
+    for(const file of projects[kind]){
+      const data=file==='plugin.json'?JSON.stringify(doc,null,2)+'\n':
+        file==='main.mjs'?read('tools/plugin-kit/'+kind+'/'+file):readFileSync(path.join(dir,'examples/tool',file))
+      add('examples/'+kind+'/'+file,data)
+    }
   }
   // Build both sides from a single public service contract.
   const example=read('tools/plugin-kit/meter.json')
@@ -77,7 +94,7 @@ try{
     add('trial.exe',readFileSync(process.argv[3]))
     add('trial.sha256',process.argv[4])
   }
-  const output=path.join(root,'dist',trial?'rmt-plugin-kit-1.6.0-windows.zip':'rmt-plugin-kit-1.6.0.zip')
+  const output=path.join(root,'dist',trial?'rmt-plugin-kit-1.7.0-windows.zip':'rmt-plugin-kit-1.7.0.zip')
   zipFiles(dir,output,entries)
   console.log(output)
 }finally{

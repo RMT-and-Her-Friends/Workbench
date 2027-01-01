@@ -12,7 +12,7 @@ node rmt.mjs docs tasks.summary
 
 ## 真实试运行与重载
 
-Windows 完整版 1.6.0 内含独立工作台，需要 WebView2。仅使用可信来源的工具包。基础版 1.6.0 保留创建、检查和打包。
+Windows 完整版 1.7.0 内含独立工作台，需要 WebView2。仅使用可信来源的工具包。基础版 1.7.0 保留创建、检查和打包。
 
 ```powershell
 node rmt.mjs trial ../meter
@@ -104,6 +104,34 @@ node rmt.mjs pack ../right
 
 提供方 ZIP 只含 `plugin.json`、`server.mjs`、`main.mjs`、`service.mjs` 和 `LICENSE`。编写业务逻辑用 `activate(ctx)` 和 `ctx.register`，保留启动器。Node.js 22+ 须另装并加入 PATH，SDK 随包提供。消费方仅含 `plugin.json` 和 `main.js`，使用工作台界面 SDK 和 WebView2。Rust、C++ 等实现可按公开协议提供 `bin/名称.exe` 并准备相应运行库，独立打包。此模板只打包 Node 服务。
 
+## 在宏中替换标签动作
+
+准备 Node.js 22+ 和带宏编辑器、宏服务的隔离工作台。在工具包根目录执行，两个工程均使用公开工具 SDK。
+
+```powershell
+node rmt.mjs init ../plain action
+node rmt.mjs init ../compact action-alt
+node rmt.mjs check ../plain
+node rmt.mjs check ../compact
+node rmt.mjs compare-actions ../plain ../compact
+node rmt.mjs pack ../plain
+node rmt.mjs pack ../compact
+```
+
+两份 `plugin.json` 在 `contributes.tools` 中声明 `label` 的 `inputSchema` 和 `outputSchema`。`toolMetadata["local.rmt.actions.v1"]["local/label"]` 设定动作分类、字段顺序及 `actionContract`。`main.mjs` 注册实现，返回可读的 `content` 和含 `value`、`source` 的 `structuredContent`。服务键为 `local`，声明的契约为 `sample.lab / text/label` v1。
+
+| 示例 | 语义 | 文本长度 | 声明用途 |
+| --- | --- | --- | --- |
+| `label-text` 1.0.0 | 原样保留文本，添加前缀 | 1 至 120 个字符 | 自动化 |
+| `label-compact` 1.1.0 | 去除文本首尾空白，再添加前缀 | 1 至 80 个字符 | 自动化、视图 |
+
+1. 安装并启用两份 ZIP，在宏中添加「原样标签」。填写前缀和文本，把输出保存到变量 `answer`。运行时按提示核对授权，读取 `answer.value` 和 `answer.source`。
+2. 在「扩展 → 标签动作迁移对照」核对上表两个示例版本和参数差异。此页随替代包提供，单独试用只运行替代工具，不切换宏。复制模板修改后，请更新或移除示例对照页，用 `compare-actions` 重新比较两个工程。
+3. 展开步骤的「执行提供方与参数来源」，选择目标展开预览。关上预览即保留原绑定。编辑过参数时先保存，收起步骤后重新展开，核对最新预览。确认切换前检查参数长度和空白处理规则。点击「确认切换本步骤」后保存，重新核对目标及授权。视图的试用许可不授予宏调用权限。
+4. 可先停用、卸载原包并重新打开宏。核对工具不可用提示、离线声明和原始参数。快照只用于编辑，不能恢复授权。缺少可核实的快照时保留参数，先核对来源。已启动的同步调用保持启动时的选择。
+
+`compare-actions` 只读取两个各含一项标准动作的工程，检查声明并比较版本、语义、参数、输出、可用范围和效果提示。`--json` 返回项目修订、`sameContract` 和变化项 `changes`，不输出参数值或描述正文。不同发布者、标识或主版本不能直接切换。清单相同也须单独实测行为与授权。
+
 ## 工程和模板
 
 init 只写空目录，可选 tasks 任务计数、counter 轻计数、note 随手记、blank 空白工作区。examples 下各有一份源码，check 可直接打开已有目录并列出贡献。examples/task-demo 展示 Node 工具注册，含 SDK，示例许可见 examples/LICENSE，SDK 许可见 LICENSE。
@@ -123,11 +151,11 @@ plugin.d.ts 提供模板用到的清单和上下文类型。例如在 activate �
 
 ## 打包边界
 
-pack 支持普通界面插件（含 service-client）、tool 和 service-provider 模板。普通界面插件固定包含 plugin.json、main.js，另取 frontend.modules 明列的同级 JS、layout 对应的 layout.html 和可选 style.css、window 对应的 window.html。单文件上限 1 MiB，界面合计 4 MiB。再次打包同版本会覆盖同名 ZIP。请先核对 check 的 files，勿在交付脚本或清单中写凭据。测试资料、日志和开发历史放在交付清单之外。其他服务、自定义 MCP 启动配置和宏动作仅做声明检查。
+pack 支持普通界面插件（含 service-client）、tool、action、action-alt 和 service-provider 模板。普通界面插件固定包含 plugin.json、main.js，另取 frontend.modules 明列的同级 JS、layout 对应的 layout.html 和可选 style.css、window 对应的 window.html。单文件上限 1 MiB，界面合计 4 MiB。再次打包同版本会覆盖同名 ZIP。请先核对 check 的 files，勿在交付脚本或清单中写凭据。测试资料、日志和开发历史放在交付清单之外。两个宏动作模板与 tool 使用相同的七个交付文件。其他服务和自定义 MCP 启动配置仅做声明检查。
 
 ## 外部 Agent 与结构化输出
 
-随包提供 [开发 Skill](SKILL.md)，无需内置 Agent 或 MCP。使用 `node rmt.mjs --json <命令> ...`。init、check、pack、docs、capabilities 各输出一行 JSON。trial 每轮一行，保持 stdin 打开，空行重载，q 换行或 EOF 退出。退出码按末次结果，0 成功、2 blocked、3 unknown。失败看 phase，包括 check、authorize、pack、runner、load、activate、response 和 shutdown。
+随包提供 [开发 Skill](SKILL.md)，无需内置 Agent 或 MCP。使用 `node rmt.mjs --json <命令> ...`。init、check、pack、docs、capabilities、compare-actions 各输出一行 JSON。trial 每轮一行，保持 stdin 打开，空行重载，q 换行或 EOF 退出。退出码按末次结果，0 成功、2 blocked、3 unknown。失败看 phase，包括 check、authorize、pack、runner、load、activate、response 和 shutdown。
 
 `node rmt.mjs --json capabilities ../meter ../kit/examples/task-demo` 只读取指定项目的声明。available 表示在试运行允许范围内，仍须由宿主检查包并实际加载。unauthorized 表示超出范围。普通界面依赖按服务名和主版本匹配，显式服务契约另按上文筛选。没有候选为 missing，有允许的候选但未核实绑定为 unbound，不推定提供方。工具和宏动作仅列静态标识，运行时发现为 unknown。不会启动本机服务或枚举用户已安装的插件。
 

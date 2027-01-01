@@ -2,6 +2,7 @@ import {lstatSync,readFileSync} from 'node:fs'
 import {spawnSync} from 'node:child_process'
 import {fileURLToPath} from 'node:url'
 import path from 'node:path'
+import {actionDetails} from './actions.mjs'
 import {contracts} from './contracts.mjs'
 import {idPattern,modulePattern,versionPattern} from './inspect.mjs'
 
@@ -178,7 +179,7 @@ function inspect(root,files){
     // inspected, but their command arguments never define the ZIP file list.
     const local=servers.local
     if(!f&&!service&&!ext.workbench&&!doc.hooks&&!doc.mcpServers&&
-      report.tools.length&&actions===undefined&&Object.keys(servers).length===1&&
+      report.tools.length&&Object.keys(servers).length===1&&
       local?.command==='node'&&local.args?.length===1&&local.args[0]===pluginRoot+'rmt-tool.mjs'&&
       Object.keys(local).every(k=>['type','command','args'].includes(k))){
       requireField(report.runtime,'requires.runtime.node','请声明 Node.js 版本范围')
@@ -190,6 +191,10 @@ function inspect(root,files){
             requireField(report.tools.some(name=>block.tool==='local/'+name),'views.'+key+'.blocks','请引用已声明的 local/工具名')
         }
       }
+      if(ext.toolAudiences!==undefined)for(const [key,scope] of entries(ext.toolAudiences,'toolAudiences')){
+        requireField(report.tools.some(name=>key==='local/'+name),'toolAudiences.'+key,'请引用已声明的 local/工具名')
+        list(scope,'toolAudiences.'+key,s=>['interactive','automation','recording','monitor','view'].includes(s))
+      }
       toolPack=true
     }
     if(actions!==undefined)requireField(ext.requires?.capabilities?.includes('mcp.metadata.v1'),
@@ -199,7 +204,10 @@ function inspect(root,files){
       requireField(!rest.length&&Object.hasOwn(servers,server)&&tool(name)&&(!report.tools.length||report.tools.includes(name)),
         field+'.'+key,'请引用已声明的 服务键/工具名')
       requireField(object(action)&&typeof action.macro==='boolean',field+'.'+key+'.macro','请填写布尔值')
-      if(action.macro)report.macroActions.push(key)
+      if(action.macro){
+        if(toolPack&&action.actionContract!==undefined)actionDetails(ext,key,action)
+        report.macroActions.push(key)
+      }
     }
   }
   requireField(f||service||hasMcp,'frontend / runtimeService / mcp.json','缺少插件入口')
