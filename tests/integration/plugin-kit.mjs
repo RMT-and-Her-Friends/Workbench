@@ -19,6 +19,87 @@ function fails(folder,field){
   assert.equal(r.status,1)
   assert.ok(r.stderr.includes(field),r.stderr)
 }
+function verifyTool(){
+  const dir=path.join(temp,'离线工具')
+  const machine=(...args)=>JSON.parse(run('--json',...args))
+  run('init',dir,'tool')
+  const spec=path.join(dir,'plugin.json'),mcp=path.join(dir,'mcp.json')
+  const entry=path.join(dir,'main.mjs')
+  const original=readFileSync(entry,'utf8')
+  const declared=read(spec),config=read(mcp)
+  const files=['LICENSE','main.mjs','mcp.json','plugin.json','plugin.mjs','rmt-tool.mjs','tasks.mjs']
+  for(const name of ['.env','private.json','other.mjs','debug.log'])writeFileSync(path.join(dir,name),'SECRET')
+  const check=machine('check',dir)
+  assert.equal(check.status,'checked')
+  assert.equal(check.execution,'notRun')
+  assert.deepEqual(check.tools,[{id:'unique_lines',status:'unauthorized'}])
+  assert.equal(machine('capabilities',dir).plugins[0].status,'unauthorized')
+  const result=machine('pack',dir)
+  assert.deepEqual(result.project,check.project)
+  const zip=path.join(dir,result.file)
+  assert.deepEqual(tar('-tf',zip).trim().split(/\r?\n/).sort(),files)
+  assert.equal(tar('-xOf',zip,'main.mjs'),original)
+  // A non-UI consumer uses the same protocol and tool id across implementations.
+  const invoke=index=>{
+    const folder=path.join(temp,'call-'+index)
+    mkdirSync(folder)
+    tar('-xf',zip,'-C',folder)
+    const request={id:1,method:'tools/call',params:{name:'unique_lines',arguments:{text:'甲\n乙\n甲'}}}
+    const messages=[
+      {id:0,method:'initialize',params:{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'test',version:'1.0.0'}}},
+      {method:'notifications/initialized'},{id:2,method:'tools/list'},request
+    ]
+    const input=messages.map(m=>JSON.stringify({jsonrpc:'2.0',...m})).join('\n')+'\n'
+    const output=execFileSync(process.execPath,['rmt-tool.mjs'],{...options,cwd:folder,input,timeout:5000})
+    const [hello,list,call]=output.trim().split(/\r?\n/).map(line=>JSON.parse(line))
+    assert.equal(hello.result.serverInfo.name,declared.name)
+    assert.deepEqual(list.result.tools,declared.extensions['local.rmt.workbench'].contributes.tools)
+    assert.equal(call.id,request.id)
+    assert.equal(call.result.content[0].text,'甲\n乙')
+  }
+  invoke(1)
+  const ext=declared.extensions['local.rmt.workbench']
+  ext.views.clean.blocks[0].tool='local/not_declared'
+  save(spec,declared)
+  fails(dir,'views.clean.blocks')
+  delete ext.views
+  delete ext.requires.capabilities
+  save(spec,declared)
+  writeFileSync(entry,"export function activate(ctx){ctx.tools.register('unique_lines',({text})=>text.split(/\\r\\n?|\\n/).map(s=>s.trim()).filter((s,i,a)=>s&&a.indexOf(s)===i).join('\\n'))}")
+  const standalone=machine('pack',dir)
+  assert.notEqual(standalone.project.revision,result.project.revision)
+  invoke(2)
+  writeFileSync(entry,"throw Error('must not run during check')\n"+original)
+  assert.equal(machine('check',dir).status,'checked')
+  assert.notEqual(machine('check',dir).project.revision,standalone.project.revision)
+  writeFileSync(entry,"import {basename} from 'node:path'\n"+original)
+  assert.equal(machine('check',dir).status,'checked')
+  writeFileSync(entry,"import './other.mjs'\n"+original)
+  fails(dir,'other.mjs')
+  writeFileSync(entry,"export const unrelated=0")
+  fails(dir,'activate')
+  writeFileSync(entry,original)
+  const blocked=()=>{
+    const p=spawnSync(process.execPath,[cli,'--json','pack',dir],options)
+    assert.equal(p.status,2)
+    assert.equal(JSON.parse(p.stdout).status,'blocked')
+    assert.doesNotMatch(p.stdout,/SECRET/)
+  }
+  for(const change of [{env:{KEY:'SECRET'}},{args:['${PLUGIN_ROOT}/rmt-tool.mjs','--extra']},{command:'other'}]){
+    const next=structuredClone(config)
+    Object.assign(next.mcpServers.local,change)
+    save(mcp,next)
+    blocked()
+  }
+  save(mcp,config)
+  delete ext.contributes
+  save(spec,declared)
+  assert.equal(machine('capabilities',dir).plugins[0].discovery,'unknown')
+  assert.equal(machine('check',dir).discovery,'unknown')
+  blocked()
+  console.log('PASS offline tool ZIP, two implementations, no UI or execution during checks')
+}
+
 async function verifyAgent(){
   const {outcome}=await import(pathToFileURL(path.join(kit,'agent.mjs')))
   assert.match(readFileSync(path.join(kit,'SKILL.md'),'utf8'),/plugin\.d\.ts/)
@@ -65,11 +146,12 @@ async function verifyAgent(){
 }
 try{
   mkdirSync(kit)
-  tar('-xf','dist/rmt-plugin-kit-1.4.0.zip','-C',kit)
+  tar('-xf','dist/rmt-plugin-kit-1.5.0.zip','-C',kit)
   assert.match(run('docs','tasks.summary'),/跨来源/)
   for(const name of ['counter','note','blank','tasks','task-demo'])
     run('check','kit/examples/'+name)
   await verifyAgent()
+  verifyTool()
   run('init','typed-project','typed')
   for(const file of ['src/main.ts','assets/books.json','services/books.ts','ui/components.ts','tests/package.mjs','plugin.d.ts','package-lock.json'])
     assert.ok(readFileSync(path.join(temp,'typed-project',file)).length)

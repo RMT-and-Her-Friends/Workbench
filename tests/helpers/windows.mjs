@@ -390,6 +390,10 @@ function reviewDecision(run,{kind,text}){
     run.reviews.push({kind,text})
     return /\n插件　(?:reading-board|focus-note)\n内容指纹　[a-f0-9]{64}\n/.test(text)
   }
+  if(reviewPipe&&process.env.RMT_TEST_SUITE==='offline-tool'&&kind==='enable'){
+    run.reviews.push({kind,text})
+    return /^允许加载此插件代码？\n插件　offline-lines\n内容指纹　[a-f0-9]{64}\n/.test(text)&&text.includes('mcp.json')
+  }
   if(reviewPipe&&kind==='enable'&&process.env.RMT_TEST_SUITE==='agent-delivery'&&text.includes('\n插件　plugin-agent\n')){
     run.reviews.push({kind,text})
     return text.startsWith('允许在本机运行此服务？\n插件　plugin-agent\n提供服务　pluginagent v1\n')&&

@@ -24,7 +24,8 @@ try{
   const projects={
     typed:['package.json','package-lock.json','tsconfig.json','build.mjs','plugin.json','ui/layout.html',
       'services/books.ts','assets/books.json','src/main.ts','tests/package.mjs'],
-    custom:['plugin.json','style.css','layout.html','main.js']
+    custom:['plugin.json','style.css','layout.html','main.js'],
+    tool:['plugin.json','mcp.json','main.mjs','rmt-tool.mjs']
   }
   for(const [name,files] of Object.entries(projects))
     for(const file of files)add('examples/'+name+'/'+file,read('tools/plugin-kit/'+name+'/'+file))
@@ -34,6 +35,10 @@ try{
   }
   projects.typed.push('plugin.d.ts')
   add('examples/typed/plugin.d.ts',read('tools/plugin-kit/plugin.d.ts'))
+  for(const file of ['plugin.mjs','tasks.mjs','LICENSE']){
+    projects.tool.push(file)
+    add('examples/tool/'+file,read(file==='LICENSE'?file:'sdk/'+file))
+  }
   add('projects.mjs','export default '+JSON.stringify(projects))
   add('examples/LICENSE',read('packs/examples/LICENSE'))
   for(const file of ['plugin.json','mcp.json','server.mjs'])
@@ -47,7 +52,7 @@ try{
     add('trial.exe',readFileSync(process.argv[3]))
     add('trial.sha256',process.argv[4])
   }
-  const output=path.join(root,'dist',trial?'rmt-plugin-kit-1.4.0-windows.zip':'rmt-plugin-kit-1.4.0.zip')
+  const output=path.join(root,'dist',trial?'rmt-plugin-kit-1.5.0-windows.zip':'rmt-plugin-kit-1.5.0.zip')
   zipFiles(dir,output,entries)
   console.log(output)
 }finally{

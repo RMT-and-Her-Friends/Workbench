@@ -12,7 +12,7 @@ node rmt.mjs docs tasks.summary
 
 ## 真实试运行与重载
 
-Windows 完整版 1.4.0 内含独立工作台，需要 WebView2。仅使用可信来源的工具包。基础版 1.4.0 保留创建、检查和打包。
+Windows 完整版 1.5.0 内含独立工作台，需要 WebView2。仅使用可信来源的工具包。基础版 1.5.0 保留创建、检查和打包。
 
 ```powershell
 node rmt.mjs trial ../meter
@@ -55,6 +55,27 @@ node rmt.mjs pack ../note
 
 用户安装这两个包无需另装 Node.js。对确实需要 Node.js 的本机脚本，在 `extensions["local.rmt.workbench"].requires.runtime` 声明版本，例如 `{"node":">=22"}`。缺少合适版本时，依赖它的脚本服务与工具无法启动。按安装预览提示检查 PATH 并重启。其他语言的本机程序应自行随包交付所需运行支持。
 
+## 离线文本工具
+
+在工具包根目录执行以下命令。项目可以放在仓库外，模板无需 npm 安装。
+
+```powershell
+node rmt.mjs init ../lines tool
+node rmt.mjs check ../lines
+node rmt.mjs --json capabilities ../lines
+node rmt.mjs pack ../lines
+```
+
+编辑 `plugin.json` 的 `contributes.tools` 和 `main.mjs` 中的 `activate(ctx)`。用 `ctx.tools.register('unique_lines', ({text}) => ...)` 注册与声明同名的函数。模板按行去除首尾空白和空行，以首次出现的顺序去重。处理函数可返回字符串或含 `content` 的工具结果，也可返回 Promise。SDK 负责 stdio 通信、常用顶层字段的必填、类型、额外字段和字符串长度检查，以及错误响应。复杂约束由处理函数检查。标准输出留给协议。
+
+异步处理函数从第二个参数 `{signal}` 取得本次调用的取消信号，请把它传给支持取消的操作。取消后 SDK 丢弃迟到的结果。连接关闭时 `ctx.signal` 和仍在执行的调用都会收到中止信号。用 `ctx.onDispose(fn)` 或从 `activate` 返回清理函数释放资源。取消需要代码配合，无法中断同步循环。类型见 [ToolContext](plugin.d.ts)。
+
+ZIP 固定收录 `plugin.json`、`mcp.json`、`main.mjs`、`rmt-tool.mjs`、`plugin.mjs`、`tasks.mjs`、`LICENSE`，每个文件最多 1 MiB。保留模板的启动配置和 SDK。可使用 `node:` 内置模块。其他依赖请先合并进 `main.mjs` 并保留许可，`node_modules` 和其他本地文件不会打包。运行端另装 Node.js 22 或以上版本，确保工作台能从 PATH 找到 node。
+
+`--json check` 将声明的工具列为 `unauthorized`，`checked` 与 `execution: "notRun"` 表示只做了结构检查。仅运行时发现的工具显示 `discovery: "unknown"`。`trial` 不批准本机工具。请在独立的测试工作台通过「插件 → 从本地安装」选择 `offline-lines-1.0.0.zip`，核对来源、摘要和声明后确认启用。将视图调用设为「每次询问」，在「扩展 → 离线去重」分三行输入甲、乙、甲，拒绝调用应无结果，再允许一次应只得到甲、乙两行。
+
+只提供工具时，移除模板的 `views` 和 `requires.capabilities`，保留 `requires.runtime`。服务键 `local`、工具名 `unique_lines`、输入 `{text}` 和文本输出保持一致时，替换处理函数无需改动调用方。发布新实现时更新版本，重新核对来源与调用授权。
+
 ## 工程和模板
 
 init 只写空目录，可选 tasks 任务计数、counter 轻计数、note 随手记、blank 空白工作区。examples 下各有一份源码，check 可直接打开已有目录并列出贡献。examples/task-demo 展示 Node 工具注册，含 SDK，示例许可见 examples/LICENSE，SDK 许可见 LICENSE。
@@ -74,7 +95,7 @@ plugin.d.ts 提供模板用到的清单和上下文类型。例如在 activate �
 
 ## 打包边界
 
-pack 仅交付普通界面插件。固定包含 plugin.json、main.js，另取 frontend.modules 明列的同级 JS、layout 对应的 layout.html 和可选 style.css、window 对应的 window.html。单文件上限 1 MiB，界面合计 4 MiB。再次打包同版本会覆盖同名 ZIP。请先核对 check 的 files，勿在交付脚本或清单中写凭据。测试资料、日志和开发历史放在交付清单之外。服务、工具和宏动作在此版本仅做声明检查。
+pack 支持普通界面插件和上述 tool 模板。普通界面插件固定包含 plugin.json、main.js，另取 frontend.modules 明列的同级 JS、layout 对应的 layout.html 和可选 style.css、window 对应的 window.html。单文件上限 1 MiB，界面合计 4 MiB。再次打包同版本会覆盖同名 ZIP。请先核对 check 的 files，勿在交付脚本或清单中写凭据。测试资料、日志和开发历史放在交付清单之外。其他服务、自定义 MCP 启动配置和宏动作仅做声明检查。
 
 ## 外部 Agent 与结构化输出
 
