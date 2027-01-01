@@ -514,9 +514,10 @@ fn interrupted_update(f: &Fixture, plugin: &Plugin, switched: bool) -> (Area, Re
     fs::create_dir(&candidate).unwrap();
     let doc = json!({"$schema":SCHEMA,"name":plugin.name,"version":"2.0.0"});
     fs::write(candidate.join("plugin.json"), doc.to_string()).unwrap();
+    let backup = tree(&plugin.root).unwrap();
     let next = Receipt {
         previous_receipt: Some(area.receipt_digest(&plugin.name).unwrap()),
-        previous_source: prior.map(|r| r.source).unwrap_or_default(),
+        previous_source: Receipt::source_for(prior.as_ref(), &plugin.root, Some(&backup)),
         previous_data: Some(plugin.owner.lineage.clone()),
         source: "local".into(),
         data: None,
@@ -524,7 +525,7 @@ fn interrupted_update(f: &Fixture, plugin: &Plugin, switched: bool) -> (Area, Re
         folder: plugin.root.file_name().unwrap().to_str().unwrap().into(),
         revision: storage::unique(),
         current: tree(&candidate).unwrap(),
-        backup: Some(tree(&plugin.root).unwrap()),
+        backup: Some(backup),
         version: Some(plugin.version.clone()),
     };
     fs::write(
@@ -538,6 +539,39 @@ fn interrupted_update(f: &Fixture, plugin: &Plugin, switched: bool) -> (Area, Re
         fs::rename(candidate, &plugin.root).unwrap();
     }
     (area, next)
+}
+
+#[test]
+fn an_interrupted_update_uses_the_reviewed_manual_tree_without_inheriting_its_former_source() {
+    for switched in [false, true] {
+        let f = Fixture::new();
+        f.install(&community("1.0.0", "one"), true).unwrap();
+        let original = f.plugin();
+        fs::write(original.root.join("notes"), "local").unwrap();
+        let edited = f.plugin();
+        assert_ne!(edited.owner, original.owner);
+        let (area, mut next) = interrupted_update(&f, &edited, switched);
+        assert!(next.previous_source.is_empty());
+        let pending = area.state.join("pending");
+        let valid = fs::read(&pending).unwrap();
+        next.previous_receipt = None;
+        fs::write(&pending, serde_json::to_vec(&next).unwrap()).unwrap();
+        assert!(recover(&f.home, &f.bundled).is_err());
+        assert!(pending.exists());
+        fs::write(&pending, valid).unwrap();
+        recover(&f.home, &f.bundled).unwrap();
+        assert!(!pending.exists());
+        if switched {
+            assert_eq!(f.plugin().version, "2.0.0");
+            assert!(!f.plugin().enabled);
+            f.rollback().unwrap();
+        }
+        let restored = f.plugin();
+        assert_eq!(restored.version, "1.0.0");
+        assert_eq!(restored.owner, edited.owner);
+        assert_eq!(fs::read(restored.root.join("notes")).unwrap(), b"local");
+        assert!(!restored.enabled);
+    }
 }
 
 #[test]

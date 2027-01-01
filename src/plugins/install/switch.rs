@@ -38,6 +38,17 @@ pub(in crate::plugins) struct Receipt {
     pub version: Option<String>,
 }
 
+impl Receipt {
+    // A locally edited or renamed installation retains its receipt, but
+    // the recorded publisher no longer attests to the tree being replaced.
+    pub(super) fn source_for(previous: Option<&Self>, root: &Path, tree: Option<&str>) -> String {
+        previous
+            .filter(|r| tree.is_some_and(|hash| r.matches_tree(root, hash)))
+            .map(|r| r.source.clone())
+            .unwrap_or_default()
+    }
+}
+
 fn state_dir(base: &Path, bundled: bool) -> PathBuf {
     base.join(if bundled { HOST_STATE } else { USER_STATE })
 }
@@ -289,20 +300,27 @@ impl Area {
         if !known(&r.source) || !known(&r.previous_source) {
             return Err(CORRUPT.into());
         }
-        if let Some(expected) = &r.previous_receipt
-            && (self.receipt_digest(&r.name)? != *expected
-                || r.backup.is_some() != r.previous_data.is_some()
-                || (r.source != "default"
-                    && prefs(&self.home)?.get(&r.name).map(String::as_str) != Some("off")))
+        if previous
+            .as_ref()
+            .is_some_and(|prior| prior.revision == r.revision)
         {
             return Err(STALE.into());
         }
-        if let Some(prior) = &previous {
+        if let Some(expected) = &r.previous_receipt {
+            if self.receipt_digest(&r.name)? != *expected
+                || Receipt::source_for(previous.as_ref(), &target, r.backup.as_deref())
+                    != r.previous_source
+                || r.backup.is_some() != r.previous_data.is_some()
+                || (r.source != "default"
+                    && prefs(&self.home)?.get(&r.name).map(String::as_str) != Some("off"))
+            {
+                return Err(STALE.into());
+            }
+        } else if let Some(prior) = &previous {
+            // A legacy journal cannot prove which stale receipt was present.
             if r.backup.as_ref() != Some(&prior.current)
                 || prior.folder != r.folder
-                || prior.revision == r.revision
-                || ((r.previous_receipt.is_some() || !r.previous_source.is_empty())
-                    && prior.source != r.previous_source)
+                || (!r.previous_source.is_empty() && prior.source != r.previous_source)
             {
                 return Err(STALE.into());
             }
