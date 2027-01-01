@@ -42,7 +42,7 @@ test('portable references include probes, nested rows, locators, monitor nodes a
   assert.equal(info.triggers,1)
   assert.equal(info.images.get(file).length,4)
   assert.equal(info.images.get(other).length,2)
-  assert.deepEqual(new Set(info.dependencies.map(t=>t.issue)),new Set(['授权已禁止','定义已变更','状态待核对']))
+  assert.deepEqual(new Set(info.dependencies.map(t=>t.issue)),new Set(['工具已禁用','定义已变更','状态待核对']))
   const {bundle,images}=packImages(data,tools,[file])
   assert.deepEqual(data,before)
   assert.deepEqual(images,[file])

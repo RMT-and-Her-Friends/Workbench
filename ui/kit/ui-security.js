@@ -12,7 +12,7 @@ function button(name,label,fn){
 }
 
 export function security(panel){
-  return function open(focus){
+  return function open(focus,policy){
     find('#tool-menu:popover-open')?.hidePopover()
     const d=h('dialog','security')
     d.ariaLabel='安全与权限'
@@ -27,7 +27,7 @@ export function security(panel){
       for(const row of body.children)row.hidden=!row.textContent.toLowerCase().includes(q)
     }
     search.oninput=filter
-    let selected=panel?'library':'plugins',busy=false,serial=0
+    let selected=policy?'global':panel?'library':'plugins',busy=false,serial=0
     d.append(h('div','dialog-title',h('h2','','安全与权限'),button('security-done','完成',()=>d.close())),
       tabs,hint,search,status,body)
     const fail=e=>{status.textContent=e.detail||(!e.code&&e.message)||detail(e)}
@@ -50,6 +50,13 @@ export function security(panel){
         hint.textContent=selected==='plugins'?'插件按目录和版本信任。停用后无法调用其工具，来源变化需重新核对。':help[selected]
         body.replaceChildren(...policyPanel(selected))
         filter()
+        if(policy){
+          const target=[...body.querySelectorAll('select')].find(el=>policy.plugin?
+            el.dataset.plugin===policy.plugin:policy.tool&&el.dataset.tool===policy.tool)
+          target?.scrollIntoView({block:'center'})
+          target?.focus()
+          policy=null
+        }
         return
       }
       hint.textContent=panel.hint

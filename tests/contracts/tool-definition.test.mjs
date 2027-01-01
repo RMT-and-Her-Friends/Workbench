@@ -170,7 +170,7 @@ test('external actions without a fingerprint require manual review in packages a
     step.definition=d
     assert.equal(sameDefinition(step,spec),false)
     assert.equal(offerDefinition(step,spec),true)
-    assert.equal(inspectPackage(items,[spec]).dependencies[0].issue,'定义已变更')
+    assert.equal(inspectPackage(items,[spec]).dependencies[0].issue,'工具未绑定')
     assert.equal(definitionMigration(items,[spec]).issues[0].reason,'未记录原定义')
   }
   delete step.definition
@@ -186,14 +186,14 @@ test('plugin locators require a current definition even in packages with compati
   const target={kind:'target',scope:'desktop',locators:[locator]}
   const inspect=steps=>inspectPackage([{kind:'macro',steps}],[spec]).dependencies[0].issue
   assert.equal(inspect([step]),'')
-  assert.equal(inspect([{...step,definition:undefined,args:{extra:1}}]),'定义已变更')
+  assert.equal(inspect([{...step,definition:undefined,args:{extra:1}}]),'工具未绑定')
   locator.definition=spec.macroDefinition
   assert.equal(targetIssue(target,[spec]),'')
   assert.equal(inspect([target,step]),'')
   for(const definition of [spec.definition,'old',undefined]){
     locator.definition=definition
     assert.match(targetIssue(target,[spec]),/定义已变更/)
-    assert.equal(inspect([step,target]),'定义已变更')
+    assert.equal(inspect([step,target]),definition?'定义已变更':'工具未绑定')
   }
 })
 

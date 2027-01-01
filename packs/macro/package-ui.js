@@ -1,6 +1,6 @@
-import {publishCatalog,openPluginUpdates,detail,notify} from '../../sdk/workspace.js'
+import {detail,notify} from '../../sdk/workspace.js'
 import {h} from '../../sdk/core.js'
-import {request,runtimeEvents,features} from './bridge.js'
+import {request,features} from './bridge.js'
 import {bindingTools,button,stepTitle,describe} from './steps.js'
 import {walkSteps} from './action-links.js'
 import {followOption,reviewImport} from './action-defaults.js'
@@ -8,9 +8,7 @@ import {validateArgs} from './fields.js'
 import {exportPackage,importPackage} from './package-graph.js'
 import {inspectPackage,packImages,checkImages,unpackImages} from './package-resources.js'
 
-// This is the same revision-ordered catalog that drives bindingTools().
-let inventory
-runtimeEvents.addEventListener('catalog',({detail:{plugins,servers}})=>{inventory={plugins,servers}})
+import {actions,locationLabel,manageDependency} from './dependency-ui.js'
 
 function section(title,rows,open=false){
   const list=h('div','ma-selection')
@@ -46,7 +44,7 @@ function contents(items,info){
   return panel
 }
 
-function dependencyPanel(items,dependencies,importing){
+function dependencyPanel(items,dependencies,diagnostics){
   const names=new Map(items.map(i=>[i.id,i.name]))
   const panel=section('',[],dependencies.some(t=>t.issue))
   panel.dataset.role='package-dependencies'
@@ -54,26 +52,27 @@ function dependencyPanel(items,dependencies,importing){
   const status=h('p')
   status.role='status'
   const refresh=button('package-recheck','复检依赖',()=>recheck())
-  if(importing)heading.after(h('div','mp-check',status,refresh))
-  const actions={missing:'安装插件…',disabled:'前往启用',offline:'查看服务',changed:'查看版本',
-    incompatible:'查看要求',unavailable:'查看版本',unknown:'查看插件'}
+  if(diagnostics)heading.after(h('div','mp-check',status,refresh))
   const rows=dependencies.map((t,index)=>{
     const row=h('div','mp-dependency')
     row.dataset.plugin=t.plugin
     const name=h('bdi'),key=h('bdi','mp-key'),reason=h('p')
+    const references=h('div')
     const details=h('details','mp-changes')
     const state=h('strong')
     const manage=button('package-manage','',()=>recheck(index))
-    row.append(h('div','',name,key,reason,details),state,manage)
+    row.append(h('div','',name,key,reason,references,details),state,manage)
     list.append(row)
     return entry=>{
       name.textContent=[entry.displayName||entry.plugin,entry.title||entry.name].join(' · ')
       key.textContent=[entry.plugin,entry.server,entry.name].join(' / ')
-      reason.textContent=entry.reason||(entry.state==='blocked'?'请在工具管理中核对授权。导入不会更改策略。':'')
+      reason.textContent=entry.reason||''
+      references.replaceChildren(...entry.problems.map(ref=>h('p','',locationLabel(ref,names),
+        ref.state!==entry.state?' · '+ref.issue:'')))
       row.dataset.state=entry.state
       state.className=entry.issue?'ma-warning':''
       state.textContent=entry.issue||'可用'
-      manage.hidden=!importing||!actions[entry.state]
+      manage.hidden=!diagnostics||!actions[entry.state]
       manage.textContent=actions[entry.state]||''
       details.hidden=!entry.changes.length
       if(!details.hidden){
@@ -87,6 +86,7 @@ function dependencyPanel(items,dependencies,importing){
     }
   })
   function render(tools){
+    dependencies=tools
     const issues=tools.filter(t=>t.issue).length
     heading.textContent='所需工具 · '+tools.length+' 项'+(issues?'，'+issues+' 项需核对':'')
     tools.forEach((tool,index)=>rows[index](tool))
@@ -99,13 +99,15 @@ function dependencyPanel(items,dependencies,importing){
     const current=()=>dialog.open&&panel.isConnected
     refresh.disabled=submit.disabled=true
     try{
-      if(index!==undefined)await openPluginUpdates(dependencies[index].plugin)
-      if(!current())return
+      if(index!==undefined){
+        const entry=dependencies[index]
+        await manageDependency(entry,diagnostics.permissions)
+        if(entry.state==='blocked'||!current())return
+      }
       status.textContent='正在核对本机工具…'
-      const detail=await request('tools.catalog')
+      const {tools,inventory}=await diagnostics.catalog(true)
       if(!current())return
-      publishCatalog(detail)
-      const issues=render(inspectPackage(items,bindingTools(),inventory).dependencies)
+      const issues=render(inspectPackage(items,tools,inventory).dependencies)
       status.textContent=issues?'已复检，仍有 '+issues+' 项需核对。':'已复检，所需工具均可用。'
     }catch(error){
       if(current())status.textContent='复检失败，保留上次结果。'+(error.detail||error.message||detail(error))
@@ -122,21 +124,31 @@ function dependencyPanel(items,dependencies,importing){
   return panel
 }
 
-function overview(items,info,importing=false){
+function dependencies(items,info,diagnostics){
+  const panel=h('div','mp-package')
+  if(info.dependencies.length)panel.append(dependencyPanel(items,info.dependencies,diagnostics))
+  if(info.calls.length&&diagnostics){
+    const labels=new Map(items.map(item=>[item.id,item.name]))
+    const rows=info.calls.map(ref=>h('div','',locationLabel(ref,labels),' → ',h('bdi','',labels.get(ref.childId))))
+    panel.append(section('子宏待信任 · 下一步核对本批导入的宏',rows,true))
+  }
+  return panel
+}
+
+function overview(items,info,diagnostics){
   const panel=h('div','mp-package',contents(items,info))
-  const tools=info.dependencies
-  if(tools.length)panel.append(dependencyPanel(items,tools,importing))
+  panel.append(dependencies(items,info,diagnostics))
   if(info.triggers)panel.append(h('p','',info.triggers+' 条触发器配置均以关闭状态保留。'))
   if(info.dynamic)panel.append(h('p','ma-warning',info.dynamic+' 处图片由运行参数或变量提供，请另外准备。'))
   return panel
 }
 
-export function packageTools({items,settings,uuid,preview,sharedNames,snapshot,appendPackage}){
+export function packageTools({diagnostics,items,settings,uuid,preview,sharedNames,snapshot,appendPackage}){
   async function share(item){
     try{
       const revision=await snapshot()
       const data=exportPackage({items:items(),root:item?.id??null})
-      const tools=bindingTools()
+      const {tools,inventory}=await diagnostics.catalog()
       const info=inspectPackage(data.items,tools,inventory)
       const panel=overview(data.items,info)
       const selected=new Set(data.items.map(m=>m.id))
@@ -179,13 +191,13 @@ export function packageTools({items,settings,uuid,preview,sharedNames,snapshot,a
     const plan=importPackage({data,items:items(),uuid,shared})
     // Refreshing a plugin must not reinterpret which image fields the user
     // reviewed. Keep the original editors through the resource transaction.
-    const tools=bindingTools()
+    const {tools,inventory}=await diagnostics.catalog()
     const review=reviewImport(plan,settings(),bindingTools,validateArgs)
     const info=inspectPackage(plan.items,tools,inventory)
     const resources=data.resources===undefined?[]:data.resources
     const external=checkImages(info.images,resources)
     if(resources.length&&!features.importImages)throw Error('当前宏服务无法导入带图片资源的宏包。')
-    const panel=overview(plan.items,info,true)
+    const panel=overview(plan.items,info,diagnostics)
     if(review.changes.length)panel.append(section('跟随导入环境的参数',review.changes,true))
     const linked=resources.filter(r=>r.shared===true).length
     if(linked)panel.append(h('p','',linked+' 张共享图片将在本次导入的宏之间保持关联，更新不会影响原库。'))
@@ -195,12 +207,15 @@ export function packageTools({items,settings,uuid,preview,sharedNames,snapshot,a
       const changes=plan.renames.map(({kind,from,to})=>({shared:'共享变量',macro:'宏',folder:'文件夹'})[kind]+' · '+from+' → '+to)
       panel.append(section('重名处理 · 仅修改导入内容',changes,true))
     }
-    preview('导入宏包 · '+data.name,'导入',()=>appendPackage(plan,revision,async()=>{
+    preview('导入宏包 · '+data.name,'保留宏',()=>appendPackage(plan,revision,async()=>{
       review.verify()
       if(!resources.length)return {items:plan.items}
       const {ticket,paths}=await request('macro.prepareImages',{resources})
       return {ticket,items:unpackImages(plan.items,tools,resources,paths)}
-    }),panel,h('p','','只添加新项目，不覆盖已有宏。请检查步骤和路径，下一步确认信任后即可直接运行。触发器默认关闭。'))
+    }),panel,h('p','','可先保留宏，稍后处理依赖。确认信任不会更改工具授权或自动运行。触发器默认关闭，不覆盖已有宏。'))
   }
-  return {open,exportPackage:share}
+  return {open,exportPackage:share,async dependencies(items){
+    const {tools,inventory}=await diagnostics.catalog()
+    return dependencies(items,inspectPackage(items,tools,inventory),diagnostics)
+  }}
 }

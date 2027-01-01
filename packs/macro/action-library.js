@@ -172,8 +172,8 @@ function confirmImpact(plan){
   })
 }
 
-export function actionLibrary({items,settings,uuid,pickers,select,reveal,commit,path,triggerName,snapshot,appendPackage}){
-  const packages=packageTools({items,settings,uuid,preview,sharedNames,snapshot,appendPackage})
+export function actionLibrary({diagnostics,items,settings,uuid,pickers,select,reveal,commit,path,triggerName,snapshot,appendPackage}){
+  const packages=packageTools({diagnostics,items,settings,uuid,preview,sharedNames,snapshot,appendPackage})
   if(features.exportPackage)role('macro-export-all').onclick=()=>packages.exportPackage(null)
   function references(item){
     const calls=findCalls(items(),item)
@@ -268,8 +268,9 @@ export function actionLibrary({items,settings,uuid,pickers,select,reveal,commit,
       for(const line of review.changes)list.append(h('p','',line))
       for(const {from,to} of plan.renames)
         list.append(h('div','',h('bdi','','共享变量 · '+from+' → '+to)))
-      preview('导入自定义动作','导入',()=>appendPackage(plan,revision,()=>{review.verify();return plan}),list,
-        h('p','','将作为新宏添加到宏库，不覆盖已有内容。不会导入触发器或自动运行。请先检查步骤和插件，下一步确认信任。'))
+      const dependencies=await packages.dependencies(plan.items)
+      preview('导入自定义动作','保留宏',()=>appendPackage(plan,revision,()=>{review.verify();return plan}),list,dependencies,
+        h('p','','作为新宏添加，不覆盖原有内容，不导入触发器。确认信任不会更改工具授权或自动运行。'))
     }catch(e){notify(e.detail||e.message||detail(e))}
   }
 

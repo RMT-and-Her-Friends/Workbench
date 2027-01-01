@@ -4,7 +4,7 @@ import {h} from '../../sdk/core.js'
 export function trustPanel(state,monitor){
   return {
     title:'宏信任',
-    hint:'当前安装下自建或确认导入的宏可直接运行。更新或更换宏服务后需重新信任。撤销信任会停止相关运行和触发器。',
+    hint:'宏信任仅确认来源，运行前还需核对依赖和工具授权。更新或更换宏服务后需重新信任。撤销信任会停止相关运行和触发器。',
     empty:'还没有宏。新建或导入后可在这里管理。',
     async rows({current,button,change}){
       if(!await state.persist())throw new Error(state.error)
