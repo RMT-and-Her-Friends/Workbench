@@ -307,18 +307,23 @@ function reviewDecision(run,{kind,text}){
     if(deny)delete run.denyReview
     return !deny
   }
-  if(reviewPipe&&process.env.RMT_TEST_SUITE==='scheduled-archive'&&kind==='prepared'&&typeof text==='string'){
+  if(reviewPipe&&['scheduled-archive','headless-tasks'].includes(process.env.RMT_TEST_SUITE)&&kind==='prepared'&&typeof text==='string'){
     const expected=run.expectedDraft,deny=run.denyReview===kind
     delete run.expectedDraft
     if(deny)delete run.denyReview
     const lines=text.replaceAll('\r\n','\n').split('\n')
     const scoped=lines.filter(line=>line.startsWith('读取并移出　')||line.startsWith('同名移入并写入　'))
-    const directories=[['downloads','archive'],['downloads','other'],['inbox','stored']]
+    const cli=process.env.RMT_TEST_SUITE==='headless-tasks'
+    const directories=cli?
+      [['downloads','archive','first'],['inbox','stored','peer'],['scheduled','timer-only','timer']]:
+      [['downloads','archive'],['downloads','other'],['inbox','stored']]
+    const headless=lines.some(line=>line.startsWith('允许无界面脚本'))
     const matched=!!expected&&lines.slice(0,4).join('\n')==='确认本次操作？\n请求插件　rmt-macro\n服务　macro.commitAutomation\n服务插件　rmt-macro-service'&&
-      /^内容指纹　[a-f0-9]{64}$/.test(lines[4])&&lines[5]==='允许以下宏在指定时间自动归档？仅在所列范围内执行。'&&
+      /^内容指纹　[a-f0-9]{64}$/.test(lines[4])&&lines[5]==='允许以下宏按列出的触发方式自动归档？仅在所列范围内执行。'&&
       lines.slice(6,-2).join('\n')===expected&&lines.slice(-2).join('\n')==='\n如果没有主动核对本次请求，请选择取消。'&&
-      scoped.length===2&&directories.some(([from,to])=>scoped[0]==='读取并移出　'+path.join(run.home,from)&&
-        scoped[1]==='同名移入并写入　'+path.join(run.home,to))
+      scoped.length===2&&directories.some(([from,to,id])=>scoped[0]==='读取并移出　'+path.join(run.home,from)&&
+        scoped[1]==='同名移入并写入　'+path.join(run.home,to)&&
+        (cli?lines[6].endsWith(' ('+id+') · 宏服务自动执行')&&lines.includes('触发　间隔 · 每 3600 秒')&&headless===(id!=='timer'):!headless))
     run.reviews.push({kind,text,matched,approved:matched&&!deny})
     return matched&&!deny
   }

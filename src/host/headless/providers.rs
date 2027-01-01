@@ -50,6 +50,21 @@ fn install_meter(home: &Home, name: &str, version: u64, publisher: &str) {
     .unwrap();
 }
 
+fn wait_for_commands(hub: &mut Hub, count: usize) -> Vec<Value> {
+    let limit = std::time::Instant::now() + LIMIT;
+    loop {
+        hub.poll();
+        let Value::Array(rows) = hub.queries() else {
+            panic!("invalid command directory")
+        };
+        if rows.len() >= count {
+            return rows;
+        }
+        assert!(std::time::Instant::now() < limit, "{rows:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn command_target_preserves_the_approved_background_provider() {
     let home = home();
@@ -64,6 +79,8 @@ fn command_target_preserves_the_approved_background_provider() {
                     "contract":{"publisher":"sample.lab","contractId":"meter","requires":["meter.read"],
                         "operations":{
                             "read":{"requires":["headless.query"],"write":false,
+                                "params":{"type":"null"},"result":{"type":"string"}},
+                            "launch":{"requires":["headless.task.start"],"write":true,
                                 "params":{"type":"null"},"result":{"type":"string"}},
                             "legacy":{"optional":true,"requires":["headless.query"],"write":false,
                                 "params":{"type":"null"},"result":{"type":"string"}}
@@ -83,6 +100,7 @@ fn command_target_preserves_the_approved_background_provider() {
           import {{serve}} from './service.mjs'
           await serve("meter",1,ctx=>{{
             let warming="{name}"==="north"
+            ctx.register("launch",()=>"missing taskSource")
             ctx.register("read",()=>{{
               if(warming){{warming=false;throw ctx.failure("warmingUp","")}}
               return "{name}"
@@ -106,17 +124,7 @@ fn command_target_preserves_the_approved_background_provider() {
         Arc::new(Mutex::new(String::new())),
         true,
     );
-    let limit = std::time::Instant::now() + LIMIT;
-    let commands = loop {
-        hub.poll();
-        let rows = hub.queries();
-        if rows.as_array().unwrap().len() >= 2 {
-            break rows;
-        }
-        assert!(std::time::Instant::now() < limit, "{rows}");
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let rows = commands.as_array().unwrap();
+    let rows = wait_for_commands(&mut hub, 2);
     assert_eq!(rows.len(), 2);
     let invoke = |hub: &mut Hub, site: &str| {
         let row = rows
@@ -124,6 +132,7 @@ fn command_target_preserves_the_approved_background_provider() {
             .find(|row| row["target"]["plugin"] == site)
             .unwrap();
         assert_eq!(row["target"]["operation"], "read");
+        assert_eq!(row["write"], false);
         hub.query(json!({"target":row["target"],"params":null}))
     };
     // 服务可以只给出业务错误码，管理回执仍应清楚表示本次调用失败。
@@ -134,6 +143,126 @@ fn command_target_preserves_the_approved_background_provider() {
     toggle(&ext, "north", false);
     assert!(invoke(&mut hub, "north").is_err());
     assert_eq!(invoke(&mut hub, "south").unwrap(), "south");
+    hub.stop_all();
+    ext.tools.shutdown();
+}
+
+#[test]
+fn task_commands_bind_the_live_instance_and_return_the_hosts_admission() {
+    let home = home();
+    let dir = package(
+        &home,
+        "runner",
+        json!({
+            "requires":{"runtime":{"node":">=22"},"capabilities":["tasks.admission.v1"]},
+            "runtimeService":{"api":1,"script":"server.mjs","provides":{"jobs":1},
+                "background":true,"taskSource":"jobs",
+                "contract":{"contractId":"jobs","requires":["jobs.read"],"operations":{
+                    "launch":{"requires":["headless.task.start"],"write":true,
+                        "params":{"type":"string"},"result":{"type":"string"}},
+                    "check":{"requires":["headless.task.query"],"write":false,
+                        "params":{"type":"null"},"result":{"type":"integer"}},
+                    "read":{"requires":["headless.query"],"write":false,
+                        "params":{"type":"null"},"result":{"type":"integer"}},
+                    "legacy":{"requires":["headless.task.start"],"write":true,"optional":true,
+                        "params":{"type":"string"},"result":{"type":"string"}}
+                }}
+            }
+        }),
+    );
+    fs::write(
+        dir.join("service.mjs"),
+        include_str!("../../../sdk/service.mjs"),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("server.mjs"),
+        r#"
+        import {serve} from "./service.mjs"
+        await serve("jobs",1,ctx=>{
+          let count=0
+          ctx.on("background",()=>true)
+          ctx.register("launch",async id=>{
+            const task=await ctx.tasks.admit({id,name:"local",stop(){}})
+            count++
+            task.finish()
+            return id==="bad-reply" ? 0 : task.taskId
+          })
+          ctx.register("check",()=>count)
+          ctx.register("read",()=>count)
+        })
+    "#,
+    )
+    .unwrap();
+    let ext = Extensions::open(&home.0, Default::default(), |_| {});
+    enable(&ext, "runner");
+    let (tx, rx) = mpsc::channel();
+    let mut hub = Hub::new(
+        home.0.clone(),
+        ext.directory.clone(),
+        ext.tools.clone(),
+        Arc::new(Headless(tx)),
+        Arc::new(Mutex::new(String::new())),
+        true,
+    );
+    let rows = wait_for_commands(&mut hub, 2);
+    // No publisher for a general query, no registration for legacy.
+    assert_eq!(rows.len(), 2);
+    let target = |method: &str| {
+        let row = rows
+            .iter()
+            .find(|row| row["target"]["operation"] == method)
+            .unwrap();
+        assert_eq!(row["taskSource"], "jobs");
+        assert_eq!(row["write"], method == "launch");
+        assert_eq!(row["target"].get("publisher"), Some(&Value::Null));
+        &row["target"]
+    };
+    let mut forged = target("launch").clone();
+    forged["instance"] = json!("earlier");
+    assert!(hub.query(json!({"target":forged,"params":"one"})).is_err());
+    assert!(
+        hub.query(json!({"target":target("launch"),"params":1}))
+            .is_err()
+    );
+    let ledger = std::thread::spawn(move || {
+        let mut tasks = tasks::Service::default();
+        tasks.begin("test");
+        loop {
+            let Output::Task(report) = rx.recv_timeout(LIMIT).unwrap() else {
+                continue;
+            };
+            let done = report
+                .data
+                .as_ref()
+                .is_some_and(|d| d["state"] == "success" && d["runId"] == "bad-reply");
+            tasks.native(report);
+            if done {
+                break tasks
+                    .handle(request(
+                        1,
+                        "tasks.lookup",
+                        json!({"source":"jobs","id":"one"}),
+                    ))
+                    .unwrap();
+            }
+        }
+    });
+    let id = hub
+        .query(json!({"target":target("launch"),"params":"one"}))
+        .unwrap();
+    // The next admission and its side effect succeed, but its return value
+    // violates the negotiated shape. Do not submit another start.
+    let error = hub
+        .query(json!({"target":target("launch"),"params":"bad-reply"}))
+        .unwrap_err();
+    assert!(error.contains("writeUnknown"), "{error}");
+    assert_eq!(ledger.join().unwrap()["taskId"], id);
+    assert_eq!(
+        hub.query(json!({"target":target("check"),"params":null}))
+            .unwrap(),
+        2
+    );
     hub.stop_all();
     ext.tools.shutdown();
 }

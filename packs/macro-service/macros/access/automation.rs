@@ -2,6 +2,7 @@
 //! directories per archive action. A prepared approval never grants trust.
 use super::automation_status::ArchiveStep;
 use super::*;
+use std::borrow::Cow;
 use std::time::Duration;
 
 const SCOPE_CHANGED: &str =
@@ -23,6 +24,9 @@ pub(in crate::macros) struct Grant {
     pub(super) steps: Vec<ArchiveStep>,
     #[serde(default)]
     pub(super) revoked: bool,
+    // A timer approved before script support never permits an on-demand run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    headless: bool,
 }
 
 impl Grant {
@@ -38,6 +42,7 @@ pub(super) struct Proposal {
     owner: String,
     digest: String,
     approved: bool,
+    headless: bool,
 }
 
 fn directory(value: &Value) -> Result<&str, String> {
@@ -112,6 +117,34 @@ fn schedule_description(rule: &Value) -> Result<String, String> {
         }
     }
     Ok(line)
+}
+
+// The trigger editor saves the macro's own limit in the same write. Bind
+// the preview to that draft without modifying the active library.
+fn preview_library<'a>(lib: &'a Value, id: &str, params: &Value) -> Result<Cow<'a, Value>, String> {
+    let mut preview = Cow::Borrowed(lib);
+    if params["headless"] == true
+        && let Some(limit) = params.get("maxRunSeconds")
+    {
+        if !limit.is_null() {
+            triggers::runtime_limit(params)?;
+        }
+        let task = macros(lib).find(|(key, _)| *key == id).ok_or(STALE)?.1;
+        if task["maxRunSeconds"] != *limit {
+            let item = preview.to_mut()["items"]
+                .as_array_mut()
+                .ok_or(STALE)?
+                .iter_mut()
+                .find(|item| item["id"] == id)
+                .ok_or(STALE)?;
+            if limit.is_null() {
+                item.as_object_mut().ok_or(STALE)?.remove("maxRunSeconds");
+            } else {
+                item["maxRunSeconds"] = limit.clone();
+            }
+        }
+    }
+    Ok(preview)
 }
 
 impl Plan {
@@ -219,6 +252,7 @@ impl Plan {
         id: &str,
         entries: &[Entry],
         ts: &Value,
+        headless: bool,
     ) -> Result<(String, Vec<String>), String> {
         if self.needs_review {
             return Err(REVIEW.into());
@@ -229,6 +263,22 @@ impl Plan {
         let task = macros(lib).find(|(k, _)| *k == id).ok_or(STALE)?.1;
         let name = task["name"].as_str().ok_or(STALE)?;
         let mut summary = vec![format!("任务　{name} ({id}) · 宏服务自动执行")];
+        if headless {
+            let override_seconds = triggers::runtime_limit(triggers::headless_rule(ts)?)?;
+            let seconds = super::super::control::limit(lib, id, override_seconds);
+            let source = if override_seconds.is_some() {
+                "定时规则覆盖"
+            } else {
+                "宏设置"
+            };
+            let duration = if seconds == 0 {
+                "不限".to_owned()
+            } else {
+                format!("{seconds} 秒")
+            };
+            summary.push("允许无界面脚本随时按本次确认的范围启动任务，使用已保存的定时参数和运行时限，不受定时时刻限制。".into());
+            summary.push(format!("最长运行时间　{duration}（{source}）"));
+        }
         for t in ts
             .as_array()
             .ok_or(STALE)?
@@ -245,6 +295,15 @@ impl Plan {
         for (key, item) in macros(lib).filter(|(key, _)| self.owners.contains(*key)) {
             self.scope
                 .insert(hash(&(key, &item["name"], &item["steps"])));
+            if headless {
+                // Also pin the action's linked presets and fallback time limit.
+                self.scope.insert(hash(&(
+                    "headless",
+                    key,
+                    &item["action"],
+                    &item["maxRunSeconds"],
+                )));
+            }
         }
         self.scope.insert(hash(&("schedule", ts)));
         Ok((
@@ -255,6 +314,22 @@ impl Plan {
 }
 
 impl Ledger {
+    fn headless_grant(&self, id: &str) -> Option<&Grant> {
+        self.rows.get(id)?.automation.as_ref().filter(|grant| {
+            self.valid && grant.headless && !grant.revoked && !grant.instance.is_empty()
+        })
+    }
+
+    pub(in crate::macros) fn check_headless(&self, id: &str, grant_id: &str) -> Result<(), String> {
+        if self
+            .headless_grant(id)
+            .is_some_and(|grant| grant.instance == grant_id)
+        {
+            return Ok(());
+        }
+        Err("缺少有效的无界面启动授权，请在桌面核对归档范围并明确允许脚本启动。".into())
+    }
+
     pub(super) fn scheduled(
         &self,
         lib: &Value,
@@ -268,7 +343,8 @@ impl Ledger {
         }
         let mut plan = self.plan(lib, id, entries, Some(ts))?;
         if plan.archive || grant.is_some() {
-            let (digest, _) = plan.automation(lib, id, entries, ts)?;
+            let (digest, _) =
+                plan.automation(lib, id, entries, ts, grant.is_some_and(|g| g.headless))?;
             if grant.map(|g| &g.digest) != Some(&digest) {
                 return Err(SCOPE_CHANGED.into());
             }
@@ -298,7 +374,7 @@ impl Ledger {
         let id = &proposal.owner;
         let ts = &macros(lib).find(|(k, _)| *k == id).ok_or(STALE)?.1["triggers"];
         let mut p = self.plan(lib, id, entries, Some(ts))?;
-        let (digest, summary) = p.automation(lib, id, entries, ts)?;
+        let (digest, summary) = p.automation(lib, id, entries, ts, proposal.headless)?;
         if proposal.digest != digest {
             return Err(SCOPE_CHANGED.into());
         }
@@ -310,6 +386,7 @@ impl Ledger {
                 summary,
                 steps: p.archive_steps,
                 revoked: false,
+                headless: proposal.headless,
             },
         ))
     }
@@ -413,6 +490,20 @@ impl LaunchScope {
 }
 
 impl Manager {
+    pub(in crate::macros) fn headless_plans(&self) -> Value {
+        let Some(lib) = self.book.current() else {
+            return json!([]);
+        };
+        Value::Array(
+            macros(lib)
+                .filter_map(|(id, item)| {
+                    let grant = self.access.headless_grant(id)?;
+                    Some(json!({"macroId":id, "grantId":grant.instance, "name":item["name"]}))
+                })
+                .collect(),
+        )
+    }
+
     pub(in crate::macros) fn automation_request(
         &mut self,
         root: &Path,
@@ -446,8 +537,10 @@ impl Manager {
         let entries = registry.macro_entries();
         let ts = &params["triggers"];
         triggers::bindings(&json!({"items":[{"kind":"macro","id":id,"triggers":ts}]}))?;
-        let mut p = self.access.plan(lib, id, &entries, Some(ts))?;
-        let (digest, summary) = p.automation(lib, id, &entries, ts)?;
+        let preview = preview_library(lib, id, params)?;
+        let mut p = self.access.plan(&preview, id, &entries, Some(ts))?;
+        let headless = params["headless"] == true;
+        let (digest, summary) = p.automation(&preview, id, &entries, ts, headless)?;
         self.access.automation.insert(
             ticket.clone(),
             Proposal {
@@ -456,9 +549,12 @@ impl Manager {
                 owner: id.into(),
                 digest,
                 approved: false,
+                headless,
             },
         );
-        Ok(json!({"review":{"ticket":ticket,"summary":summary}}))
+        Ok(
+            json!({"review":{"ticket":ticket,"summary":summary},"headlessAvailable":triggers::headless_rule(ts).is_ok()}),
+        )
     }
 }
 
@@ -513,7 +609,152 @@ mod tests {
         let ts = &lib["items"][0]["triggers"];
         ledger
             .plan(lib, "parent", entries, Some(ts))?
-            .automation(lib, "parent", entries, ts)
+            .automation(lib, "parent", entries, ts, false)
+    }
+
+    #[test]
+    fn headless_review_binds_the_draft_macro_limit_and_displays_the_effective_limit() {
+        let (mut lib, ledger, tool) = fixture();
+        let entries = std::slice::from_ref(&tool);
+        lib["items"][0]["maxRunSeconds"] = json!(30);
+        let review = |library: &Value, ts: &Value| {
+            ledger
+                .plan(library, "parent", entries, Some(ts))
+                .unwrap()
+                .automation(library, "parent", entries, ts, true)
+                .unwrap()
+        };
+        let ts = &lib["items"][0]["triggers"];
+        let preview = |value: Value| {
+            preview_library(
+                &lib,
+                "parent",
+                &json!({"headless":true,"maxRunSeconds":value}),
+            )
+        };
+        let draft = preview(json!(60)).unwrap();
+        let (digest, summary) = review(&draft, ts);
+        assert!(summary.contains(&"最长运行时间　60 秒（宏设置）".to_owned()));
+        assert_eq!(lib["items"][0]["maxRunSeconds"], 30);
+        assert_ne!(digest, review(&lib, ts).0);
+        let mut saved = lib.clone();
+        saved["items"][0]["maxRunSeconds"] = json!(60);
+        assert_eq!(digest, review(&saved, ts).0);
+
+        let cleared = preview(Value::Null).unwrap();
+        assert!(cleared["items"][0].get("maxRunSeconds").is_none());
+        assert!(
+            review(&cleared, ts)
+                .1
+                .contains(&"最长运行时间　不限（宏设置）".to_owned())
+        );
+        let mut timer = ts.clone();
+        timer[0]["maxRunSeconds"] = json!(12);
+        assert!(
+            review(&draft, &timer)
+                .1
+                .contains(&"最长运行时间　12 秒（定时规则覆盖）".to_owned())
+        );
+        assert_ne!(review(&draft, &timer).0, review(&cleared, &timer).0);
+        for invalid in [json!(-1), json!(604801), json!("60")] {
+            assert!(preview(invalid).is_err());
+        }
+        let unchanged = preview_library(&lib, "parent", &json!({"headless":true})).unwrap();
+        assert_eq!(unchanged["items"][0]["maxRunSeconds"], 30);
+    }
+
+    #[test]
+    fn headless_start_needs_a_separate_review_for_one_timer_and_its_current_grant() {
+        let (lib, mut ledger, tool) = fixture();
+        let entries = std::slice::from_ref(&tool);
+        let ts = &lib["items"][0]["triggers"];
+        let (timer, _) = prepare(&lib, &ledger, &tool).unwrap();
+        ledger.valid = true;
+        let grant: Grant =
+            serde_json::from_value(json!({"instance":"old","digest":timer})).unwrap();
+        ledger.grant_automation("parent", grant);
+        assert!(ledger.scheduled(&lib, "parent", entries, ts).is_ok());
+        assert!(ledger.check_headless("parent", "old").is_err());
+
+        let mut plan = ledger.plan(&lib, "parent", entries, Some(ts)).unwrap();
+        let (digest, summary) = plan.automation(&lib, "parent", entries, ts, true).unwrap();
+        assert_ne!(digest, timer);
+        assert!(summary.join("\n").contains("无界面脚本随时"));
+        let mut additional = ts[0].clone();
+        additional["id"] = json!("another");
+        assert!(
+            plan.automation(&lib, "parent", entries, &json!([ts[0], additional]), true)
+                .is_err()
+        );
+        ledger.grant_automation(
+            "parent",
+            Grant {
+                instance: "approved".into(),
+                digest,
+                headless: true,
+                ..Grant::default()
+            },
+        );
+        assert!(ledger.check_headless("parent", "old").is_err());
+        assert!(ledger.check_headless("parent", "approved").is_ok());
+        assert!(ledger.scheduled(&lib, "parent", entries, ts).is_ok());
+        for (key, value) in [
+            ("maxRunSeconds", json!(60)),
+            ("action", json!({"presets":[]})),
+        ] {
+            let mut changed = lib.clone();
+            changed["items"][0][key] = value;
+            assert!(ledger.scheduled(&changed, "parent", entries, ts).is_err());
+        }
+        ledger.revoke_automation("parent", "approved").unwrap();
+        assert!(ledger.check_headless("parent", "approved").is_err());
+    }
+
+    #[test]
+    fn a_paused_headless_plan_never_reaches_admission_and_revocation_hides_it() {
+        let (lib, mut ledger, _) = fixture();
+        let root = temp_root().join(storage::unique());
+        std::fs::create_dir_all(root.join("macros")).unwrap();
+        std::fs::write(
+            root.join("macros/library.json"),
+            serde_json::to_vec(&lib).unwrap(),
+        )
+        .unwrap();
+        ledger.valid = true;
+        ledger.grant_automation(
+            "parent",
+            Grant {
+                instance: "grant".into(),
+                headless: true,
+                ..Grant::default()
+            },
+        );
+        let mut manager = Manager {
+            access: ledger,
+            ..Default::default()
+        };
+        manager.book.open(&root, None).unwrap();
+        assert_eq!(
+            manager.headless_plans(),
+            json!([{"macroId":"parent","grantId":"grant","name":"定时整理"}])
+        );
+        manager.triggers.pause(true, false);
+        let registry = Arc::new(Registry::open(&root));
+        let error = manager
+            .start_headless(
+                &root,
+                &registry,
+                "run",
+                "parent",
+                "grant",
+                Arc::new(|_, _| true),
+                &mut |_| panic!("paused plan was admitted"),
+            )
+            .unwrap_err();
+        assert!(error.contains("暂停"));
+        manager.access.revoke_automation("parent", "grant").unwrap();
+        assert_eq!(manager.headless_plans(), json!([]));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -580,7 +821,7 @@ mod tests {
         let entries = std::slice::from_ref(&tool);
         let ts = &lib["items"][0]["triggers"];
         let mut p = ledger.plan(&lib, "parent", entries, Some(ts)).unwrap();
-        let (digest, summary) = p.automation(&lib, "parent", entries, ts).unwrap();
+        let (digest, summary) = p.automation(&lib, "parent", entries, ts, false).unwrap();
         ledger.grant_automation(
             "parent",
             Grant {
@@ -589,6 +830,7 @@ mod tests {
                 steps: p.archive_steps,
                 instance: storage::unique(),
                 revoked: false,
+                headless: false,
             },
         );
         let blocked = |library: &Value, providers: &[Entry]| {
@@ -706,6 +948,7 @@ mod tests {
             owner: "parent".into(),
             digest: digest.clone(),
             approved: true,
+            headless: false,
         };
         let params = json!({"library":lib,"automationTicket":"one","revision":"r1"});
         let entries = std::slice::from_ref(&tool);
@@ -828,7 +1071,7 @@ mod tests {
         let ts = &changed["items"][0]["triggers"];
         let mut plan = ledger.plan(&changed, "parent", &entries, Some(ts)).unwrap();
         assert!(
-            plan.automation(&changed, "parent", &entries, ts)
+            plan.automation(&changed, "parent", &entries, ts, false)
                 .unwrap_err()
                 .contains("example.invalid")
         );

@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::{Arc, Mutex, mpsc};
 
 struct Output(tasks::Registry);
@@ -115,6 +116,7 @@ enum Method {
     Revoke,
     Snapshot,
     Lookup,
+    Result,
     Control,
 }
 
@@ -162,7 +164,7 @@ const COMMANDS: &[(&str, Method, &str, Condition)] = &[
     (
         "commands.invoke",
         Method::Invoke,
-        "调用指定平台命令或后台服务只读查询",
+        "调用平台命令、后台服务查询或已批准的任务",
         Condition::Always,
     ),
     (
@@ -235,6 +237,12 @@ const COMMANDS: &[(&str, Method, &str, Condition)] = &[
         "tasks.lookup",
         Method::Lookup,
         "查询指定任务",
+        Condition::Always,
+    ),
+    (
+        "tasks.result",
+        Method::Result,
+        "按来源和宿主任务号查询状态与退出码",
         Condition::Always,
     ),
     (
@@ -406,6 +414,20 @@ impl Management {
                 self.catalog = Catalog::load(&self.home, &self.bundled, Some(change))?;
                 Ok(json!({"name":name,"enabled":false}))
             }
+            Method::Result => {
+                let target: TaskTarget = serde_json::from_value(command.params)
+                    .map_err(|_| "请明确提供任务来源 source 和宿主任务号 taskId。")?;
+                if target.source.trim().is_empty() || target.task_id.trim().is_empty() {
+                    return Err("任务来源和宿主任务号不能为空。".into());
+                }
+                let row = self.tasks.handle(Request {
+                    id: command.id,
+                    epoch: String::new(),
+                    method: "tasks.lookup".into(),
+                    params: json!({"source":target.source,"taskId":target.task_id}),
+                })?;
+                Ok(task_result(target, row))
+            }
             Method::Snapshot | Method::Lookup | Method::Control => self.tasks.handle(Request {
                 id: command.id,
                 epoch: String::new(),
@@ -415,6 +437,33 @@ impl Management {
             Method::Exit => Ok(json!({"exiting":true})),
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TaskTarget {
+    source: String,
+    task_id: String,
+}
+
+// A successful lookup and a successful task are distinct. No branch here
+// makes any claim about external writes, even after a clean stop.
+fn task_result(target: TaskTarget, mut row: Value) -> Value {
+    let code = match row["state"].as_str() {
+        None => {
+            row = json!({"taskId":target.task_id,"state":"unknown","terminal":false,
+                "result":"没有可核对的任务记录，请查原启动回执和写入证据，不要重发。"});
+            6
+        }
+        Some(_) if row["terminal"] != true => 2,
+        Some(_) if row["timedOut"] == true => 5,
+        Some("success") => 0,
+        Some("stopped") => 4,
+        Some(_) => 3,
+    };
+    row["source"] = json!(target.source);
+    row["exitCode"] = json!(code);
+    row
 }
 
 // 使用独立空目录执行真实管理命令，不在试运行期间载入用户插件或写入用户任务。
@@ -467,7 +516,7 @@ fn single(core: &mut Management, args: &[std::ffi::OsString]) -> Result<Value, S
     )
 }
 
-pub(crate) fn serve(session: Session) -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn serve(session: Session) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let exe = dunce::canonicalize(std::env::current_exe()?)?;
     let app = exe.parent().ok_or("找不到安装目录")?;
     if let Some(job) = Job::active(app)? {
@@ -481,6 +530,14 @@ pub(crate) fn serve(session: Session) -> Result<(), Box<dyn std::error::Error>> 
             args.pop();
         }
         let result = single(&mut core, &args);
+        // Single invocations can only reach platform commands. A task
+        // result has the same exit code through its full platform target.
+        let code = result
+            .as_ref()
+            .ok()
+            .and_then(|r| r["exitCode"].as_u64())
+            .and_then(|n| u8::try_from(n).ok())
+            .unwrap_or(0);
         let mut out = io::stdout().lock();
         match result {
             Ok(value) if structured => writeln!(out, "{}", json!({"result":value}))?,
@@ -503,7 +560,7 @@ pub(crate) fn serve(session: Session) -> Result<(), Box<dyn std::error::Error>> 
                 return Err(message.into());
             }
         }
-        return Ok(());
+        return Ok(ExitCode::from(code));
     }
     // 标准输入可能长期空闲。由有界通道读取命令，服务维护及任务控制不依赖下一行输入。
     let (tx, rx) = mpsc::sync_channel(1);
@@ -554,5 +611,33 @@ pub(crate) fn serve(session: Session) -> Result<(), Box<dyn std::error::Error>> 
             break;
         }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_exit_codes_describe_the_task_not_the_lookup() {
+        let code = |row| {
+            task_result(
+                TaskTarget {
+                    source: "macro".into(),
+                    task_id: "task".into(),
+                },
+                row,
+            )["exitCode"]
+                .clone()
+        };
+        assert_eq!(code(json!({"state":"success","terminal":true})), 0);
+        assert_eq!(code(json!({"state":"stopping","terminal":false})), 2);
+        assert_eq!(code(json!({"state":"error","terminal":true})), 3);
+        assert_eq!(code(json!({"state":"stopped","terminal":true})), 4);
+        assert_eq!(
+            code(json!({"state":"error","terminal":true,"timedOut":true})),
+            5
+        );
+        assert_eq!(code(Value::Null), 6);
+    }
 }

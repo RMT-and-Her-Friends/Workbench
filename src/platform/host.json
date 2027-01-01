@@ -20,6 +20,7 @@
       "plugins.storage.clear.v1",
       "tasks.v1",
       "tasks.admission.v1",
+      "tasks.headless.v1",
       "tasks.visibility.v1",
       "tasks.indicator.v1",
       "tasks.continuation.v1",

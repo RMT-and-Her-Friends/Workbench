@@ -592,6 +592,8 @@ button[data-role$=replace-toggle][aria-expanded=true] {background:#8bdbbf16;colo
 #macro-triggers .primary:hover {background:#aaebd4;color:var(--ink)}
 #macro-automation .mt-summary {overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap;user-select:text;line-height:1.7;font-size:13px;padding:12px 14px;background:var(--field);border-radius:10px}
 #macro-automation .mt-summary[role=alert] {color:#ffa49c}
+#macro-automation label {display:flex;align-items:center;gap:8px;margin-top:12px;padding:0;font-size:13px;cursor:pointer}
+#macro-automation input {flex:none;width:15px;height:15px;accent-color:var(--accent);margin:0;cursor:pointer}
 #macro-automation footer {flex-wrap:wrap}
 .mt-add,.mt-line,.mt-head,.mt-line label,.mt-head label {display:flex;align-items:center;gap:8px}
 .mt-add,.mt-line {flex-wrap:wrap}

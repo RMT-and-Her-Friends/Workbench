@@ -3,6 +3,7 @@ mod access;
 pub(crate) mod action;
 mod control;
 mod defaults;
+mod headless;
 mod hotkeys;
 mod inline;
 mod input_links;
@@ -403,6 +404,9 @@ crate::native::service_methods! {
         Locate => "locate",
         Open => "open",
         Evidence => "operationEvidence",
+        HeadlessTasks => "headlessTasks",
+        HeadlessStart => "headlessStart",
+        HeadlessStatus => "headlessStatus",
         RecentOperations => "recentOperations",
         Pause => "pause",
         PauseTriggers => "pauseTriggers",
@@ -766,6 +770,7 @@ impl Manager {
                 | "macro.importPackage"
                 | "macro.restore"
                 | "macro.run"
+                | "macro.headlessStart"
                 | "macro.windows"
                 | "macro.controls"
                 | "macro.locate" => {
@@ -867,6 +872,10 @@ impl Manager {
                 Ok(json!({"runIds":operation_history::recent(root,stamp,storage_id)?}))
             }
             Operation::Evidence => self.operation_evidence(root, registry, params),
+            Operation::HeadlessTasks => Ok(json!({"plans": self.headless_plans()})),
+            Operation::HeadlessStart | Operation::HeadlessStatus => {
+                self.headless_request(root, registry, method, params, Arc::new(emit))
+            }
             Operation::PrepareAutomation | Operation::CommitAutomation => {
                 self.automation_request(root, registry, method, params)
             }

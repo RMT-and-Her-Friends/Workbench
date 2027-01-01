@@ -229,14 +229,20 @@ function hasVariable(value) {
 }
 
 // Review a snapshot while the original trigger editor remains open and inert.
-async function reviewArchive(params,issue){
-  let review
+export async function reviewArchive(params,issue,maxRunSeconds){
+  let review,headlessAvailable=false
+  async function prepare(options){
+    const result=await request('macro.prepareAutomation',options)
+    if(!result.review?.ticket||!result.review.summary?.length||
+      (options.headless&&result.headlessAvailable!==true))throw Error('没有收到完整的授权范围，请重新核对。')
+    return result
+  }
   if(!issue&&!features.automation)issue='当前宏服务不支持定时归档授权，请更新宏服务。'
   if(!issue){
     try{
-      const result=await request('macro.prepareAutomation',params)
-      if(result.review?.ticket&&result.review.summary?.length)review=result.review
-      else issue='没有收到完整的授权范围，请重新核对。'
+      const result=await prepare(params)
+      review=result.review
+      headlessAvailable=result.headlessAvailable===true
     }catch(error){issue=detail(error)}
   }
   const summary=h('div','mt-summary',review?review.summary.join('\n'):issue)
@@ -247,10 +253,39 @@ async function reviewArchive(params,issue){
   const allow=button('automation-allow','允许自动执行',()=>dialog.close('allow'))
   allow.className='primary'
   allow.disabled=!review
+  let option
+  if(headlessAvailable){
+    let revision=0
+    const check=h('input')
+    check.type='checkbox'
+    check.dataset.role='automation-headless'
+    option=h('label','',check,'允许本机脚本通过无界面命令随时按以上范围启动归档')
+    check.oninput=async()=>{
+      // A change invalidates the previous ticket, even if the user switches back.
+      const current=++revision
+      review=null
+      allow.disabled=true
+      summary.role='status'
+      summary.textContent='正在重新核对授权范围…'
+      try{
+        const result=await prepare(check.checked
+          ?{...params,headless:true,maxRunSeconds:maxRunSeconds??null}
+          :{...params,headless:false})
+        if(current!==revision||!dialog.open)return
+        summary.textContent=result.review.summary.join('\n')
+        review=result.review
+        allow.disabled=false
+      }catch(error){
+        if(current!==revision||!dialog.open)return
+        summary.role='alert'
+        summary.textContent=detail(error)
+      }
+    }
+  }
   const dialog=h('dialog','ma-dialog',
     h('h2','',review?'核对自动归档范围':'暂时无法自动归档'),
     h('p','','选择「仅手动运行」会保存设置，并停用此宏的全部触发器。'),
-    summary,h('footer','',cancel,manual,allow))
+    summary,option,h('footer','',cancel,manual,allow))
   dialog.id='macro-automation'
   dialog.ariaLabel='自动归档授权'
   dialog.onkeydown=event=>event.stopPropagation()
@@ -496,7 +531,7 @@ export function editTriggers({item,library,uuid,tools,pickers,errors,automation,
       })
       const base=await revision()
       const choice=archive&&saved.some(t=>t.enabled)
-        ?await reviewArchive({revision:base,macroId:item.id,triggers:saved},blocked)
+        ?await reviewArchive({revision:base,macroId:item.id,triggers:saved},blocked,limits.maxRunSeconds)
         :{triggers:saved}
       if(!choice){
         message.textContent='未保存，原来的规则和权限保持不变。'

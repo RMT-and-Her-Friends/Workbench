@@ -29,6 +29,7 @@ pub fn admit(
         (Some(_), _) if detached => "独立子任务",
         (Some(_), _) => "跟随父任务",
         (_, Some("debug")) => "调试",
+        (_, Some("trigger")) if data["headless"] == true => "无界面脚本",
         (_, Some("trigger")) => "自动触发",
         _ => "手动运行",
     };

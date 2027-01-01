@@ -187,6 +187,26 @@ pub(super) fn runtime_limit(rule: &Value) -> Result<Option<u64>, String> {
         .transpose()
 }
 
+// A script cannot pick a different rule to change the inputs or deadline.
+pub(super) fn headless_rule(rules: &Value) -> Result<&Value, String> {
+    let mut enabled = rules
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["enabled"] == true);
+    match (enabled.next(), enabled.next()) {
+        (Some(rule), None)
+            if matches!(
+                rule["kind"].as_str(),
+                Some("interval" | "daily" | "schedule")
+            ) =>
+        {
+            Ok(rule)
+        }
+        _ => Err("允许无界面脚本启动时，只能启用一条定时或间隔规则。".into()),
+    }
+}
+
 struct Watch {
     permitted: std::collections::BTreeSet<String>,
     gesture: Gesture,
@@ -408,7 +428,7 @@ impl Scheduler {
         self.pause_error = pause_error;
     }
 
-    fn paused(&self) -> bool {
+    pub(super) fn paused(&self) -> bool {
         self.user_paused || self.recording || self.reserved()
     }
 
@@ -740,6 +760,33 @@ impl Scheduler {
                     .find(|t| t["id"] == offer.trigger_id && t["enabled"] == true)
             })
             .ok_or("触发器已变更，请重新触发。")?;
+        let prepared = Self::from_saved_trigger(item, trigger, build)?;
+        // A large call tree may take long enough to lose the original
+        // foreground window or see a hold released during preflight.
+        if offer.at.elapsed() >= OFFER_TTL {
+            return Err("触发已取消或过期。".into());
+        }
+        self.shortcuts.claimed(&offer.trigger_id, trigger)?;
+        Ok(prepared)
+    }
+
+    pub(super) fn prepare_headless<T>(
+        owner: &str,
+        library: &Value,
+        build: impl FnOnce(Option<Value>, Option<u64>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let item = library["items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["id"] == owner))
+            .ok_or("归档宏已变更，请重新核对授权。")?;
+        Self::from_saved_trigger(item, headless_rule(&item["triggers"])?, build)
+    }
+
+    fn from_saved_trigger<T>(
+        item: &Value,
+        trigger: &Value,
+        build: impl FnOnce(Option<Value>, Option<u64>) -> Result<T, String>,
+    ) -> Result<T, String> {
         let mut args = trigger.get("args").cloned();
         if let Some(link) = trigger.get("linkedPresetId") {
             use super::action::Definition;
@@ -754,14 +801,7 @@ impl Scheduler {
                 overrides,
             )?));
         }
-        let prepared = build(args, runtime_limit(trigger)?)?;
-        // A large call tree may take long enough to lose the original
-        // foreground window or see a hold released during preflight.
-        if offer.at.elapsed() >= OFFER_TTL {
-            return Err("触发已取消或过期。".into());
-        }
-        self.shortcuts.claimed(&offer.trigger_id, trigger)?;
-        Ok(prepared)
+        build(args, runtime_limit(trigger)?)
     }
 
     #[cfg(test)]
@@ -1728,6 +1768,26 @@ mod tests {
         s.dispatch(now + interval, None, &[], &[], &Runs::default(), |_, _| {
             panic!("replayed")
         });
+    }
+
+    #[test]
+    fn headless_start_uses_only_the_approved_timer_preset_overrides_and_limit() {
+        let mut library = json!({"items":[{"id":"m","kind":"macro","action":{"enabled":false,
+            "inputs":[{"name":"x","type":"number"},{"name":"y","type":"boolean"}],
+            "presets":[{"id":"p","name":"常用","args":{"x":5,"y":true}}]},
+            "triggers":[{"id":"t","kind":"daily","enabled":true,"maxRunSeconds":12,
+                "linkedPresetId":"p","args":{"y":false}},{"id":"other","kind":"interval","enabled":false}]}]});
+        let prepare =
+            |lib: &Value| Scheduler::prepare_headless("m", lib, |args, limit| Ok((args, limit)));
+        assert_eq!(
+            prepare(&library).unwrap(),
+            (Some(json!({"x":5,"y":false})), Some(12))
+        );
+        let timer = &mut library["items"][0]["triggers"][0];
+        timer["kind"] = json!("startup");
+        assert!(prepare(&library).is_err());
+        library["items"][0]["triggers"][0]["enabled"] = json!(false);
+        assert!(prepare(&library).is_err());
     }
 
     #[test]
