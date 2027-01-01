@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "rmt-macro-service",
-  "version": "1.13.0",
+  "version": "1.14.0",
   "displayName": "宏服务",
   "description": "宏库、录制、触发器和执行引擎。",
   "extensions": {
@@ -1695,6 +1695,19 @@
               },
               "result": {"type":"null"}
             },
+            "prepareAutomation": {
+              "optional": true,
+              "params": {"type":"object","properties":{"revision":{"type":"string"},"macroId":{"type":"string"},"triggers":{"type":"array","items":{"type":"object"}}},"required":["revision","macroId","triggers"],"maxProperties":3},
+              "result": {"type":"object","properties":{"review":{"type":"object","properties":{"ticket":{"type":"string"},"summary":{"type":"array","items":{"type":"string"}}},"required":["ticket","summary"]}},"required":["review"]}
+            },
+            "commitAutomation": {
+              "optional": true,
+              "write": true,
+              "timeout": 120000,
+              "approval": {"kind":"prepared","from":"prepareAutomation","notice":"允许以下宏在指定时间自动归档？仅在所列范围内执行。"},
+              "params": {"type":"object","properties":{"ticket":{"type":"string"}},"required":["ticket"],"maxProperties":1},
+              "result": {"type":"object","properties":{"automationTicket":{"type":"string"}},"required":["automationTicket"]}
+            },
             "permission": {
               "approval": {"kind":"action","field":"op","target":"macroId","onTicket":true,"choices":{"trust":"信任以下宏。它们可按已设置的触发器自动运行，之后不再重复询问。"},"skip":["deny","revoke","unblock"]},
               "write": true,
@@ -1816,6 +1829,7 @@
                     "type": "object",
                     "properties": {
                       "revision": {"type":"string"},
+                      "automationTicket": {"type":"string"},
                       "referenceVersion": {"type":"integer"},
                       "library": {
                         "type": "object",

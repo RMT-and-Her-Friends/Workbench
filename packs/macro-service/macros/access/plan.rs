@@ -16,6 +16,8 @@ pub(super) struct Plan {
     pub interactive: BTreeSet<String>,
     pub tools: BTreeMap<String, bool>,
     pub monitors: BTreeSet<String>,
+    pub archive: bool,
+    pub approved_args: BTreeMap<String, BTreeSet<String>>,
 }
 
 pub(in crate::macros) fn identity(s: &Value) -> String {
@@ -46,7 +48,7 @@ fn label(v: &Value) -> String {
         .collect()
 }
 
-fn steps<'a>(nodes: &'a Value, out: &mut Vec<&'a Value>) {
+pub(super) fn steps<'a>(nodes: &'a Value, out: &mut Vec<&'a Value>) {
     for n in nodes
         .as_array()
         .into_iter()
@@ -120,6 +122,8 @@ impl Builder<'_> {
             super::super::defaults::verify(self.library, owner, node, spec)?;
         }
         let p = &mut self.plan;
+        p.archive |=
+            raw == "archive_files" && spec["plugin"] == "rmt-files" && spec["server"] == "files";
         let id = identity(spec);
         let group = spec["group"].as_str().unwrap_or("");
         p.input |= group == "input" && spec["readOnly"] != true;

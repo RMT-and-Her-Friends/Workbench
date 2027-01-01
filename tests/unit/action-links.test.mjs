@@ -56,6 +56,21 @@ test('tool policies follow active grouped calls and probes once, ignoring commen
   assert.deepEqual(macroToolSteps(root.steps,items).map(n=>n.id),['probe','active','loop','child'])
 })
 
+test('scheduled archive discovery follows nested submacros but ignores disabled calls and literal tool arguments',()=>{
+  const archive={kind:'tool',plugin:'rmt-files',server:'files',rawName:'archive_files'}
+  const literal={kind:'tool',plugin:'rmt-basic',server:'basic',rawName:'calculate',args:{sample:archive}}
+  const invoke=call({},'archive')
+  const entry=macro('timer',[literal,{kind:'if',then:[],else:[call({},'prepare')]}])
+  const inline={kind:'inline',body:[{kind:'try',body:[],catch:[],finally:[invoke]}]}
+  const items=[entry,macro('prepare',[inline]),macro('archive',[archive,call({},'timer')])]
+  assert.deepEqual(macroToolSteps(entry.steps,items),[literal,archive])
+  for(const node of [inline,invoke,archive]){
+    node.disabled=true
+    assert.deepEqual(macroToolSteps(entry.steps,items),[literal])
+    delete node.disabled
+  }
+})
+
 test('inline arguments bind in the caller, while calls in the body still track external actions',()=>{
   const nested=call({数量:ref('参数.数量')},'child')
   const block={kind:'inline',disabled:true,args:{数量:ref('参数.数量.id')},

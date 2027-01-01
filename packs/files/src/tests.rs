@@ -43,15 +43,14 @@ fn edit(path: &Path, old: &str, new: &str) -> Result<Value, ToolError> {
 #[test]
 fn tools_declare_explicit_approval_and_reject_invalid_inputs() {
     let tools = catalog();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 13);
     for item in tools {
         let name = item["name"].as_str().unwrap();
         let mode = match name {
             "list_directory" | "read_file" => "chat",
             "write_file" | "edit_file" | "search_files" | "view_image" | "file_info"
-            | "append_file" | "create_directory" | "copy_path" | "move_path" | "recycle_path" => {
-                "once"
-            }
+            | "append_file" | "create_directory" | "copy_path" | "move_path" | "archive_files"
+            | "recycle_path" => "once",
             _ => panic!("unexpected tool"),
         };
         assert_eq!(item["approval"], true);
@@ -236,6 +235,9 @@ fn symlinks_are_not_listed_or_followed() {
         assert!(edit(&shortcut.join("test.txt"), "sample", "update").is_err());
         assert!(call("file_info", json!({"path":shortcut.join("missing")})).is_err());
         assert!(call("create_directory", json!({"path":shortcut.join("new")})).is_err());
+        assert!(transfer("archive_files", &shortcut, root).is_err());
+        assert!(transfer("archive_files", root, &shortcut).is_err());
+        assert!(transfer("archive_files", root, &folder).is_err());
         for name in ["copy_path", "move_path"] {
             assert!(transfer(name, &folder, &shortcut.join("new")).is_err());
             assert!(transfer(name, &shortcut, &root.join("new")).is_err());
@@ -254,6 +256,124 @@ fn symlinks_are_not_listed_or_followed() {
 
 fn transfer(name: &str, path: &Path, destination: &Path) -> Result<Value, ToolError> {
     call(name, json!({"path":path,"destination":destination}))
+}
+
+#[test]
+fn archive_moves_only_top_level_data_files_in_two_batches() {
+    isolated(|root| {
+        let source = root.join("下载");
+        let target = root.join("归档");
+        fs::create_dir_all(source.join("folder.txt")).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(source.join("folder.txt/nested.txt"), b"keep").unwrap();
+        fs::write(source.join("run.exe"), b"keep").unwrap();
+        let archive = || transfer("archive_files", &source, &target).unwrap();
+        for (first, second) in [("正文.txt", "附件.pdf"), ("note.md", "photo.JPG")] {
+            fs::write(source.join(first), b"data").unwrap();
+            fs::write(source.join(second), [0xff, 1]).unwrap();
+            assert_eq!(archive(), json!({"moved":2,"bytes":6}));
+            assert_eq!(fs::read(target.join(first)).unwrap(), b"data");
+            assert_eq!(fs::read(target.join(second)).unwrap(), [0xff, 1]);
+            assert!(!source.join(first).exists() && !source.join(second).exists());
+        }
+        assert_eq!(archive(), json!({"moved":0,"bytes":0}));
+        assert_eq!(
+            fs::read(source.join("folder.txt/nested.txt")).unwrap(),
+            b"keep"
+        );
+        assert!(source.join("run.exe").is_file());
+    });
+}
+
+#[test]
+fn archive_rejects_unsafe_or_occupied_targets_before_moving_any_file() {
+    isolated(|root| {
+        let source = root.join("downloads");
+        let target = root.join("archive");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(source.join("a.txt"), b"keep").unwrap();
+        let reject = |destination: &Path| {
+            assert!(transfer("archive_files", &source, destination).is_err());
+            assert!(source.join("a.txt").is_file());
+        };
+        cancelled("archive_files", json!({"path":source,"destination":target}));
+        reject(&source);
+        reject(root.ancestors().last().unwrap());
+        let startup = root.join("Startup");
+        fs::create_dir(&startup).unwrap();
+        reject(&startup);
+        reject(&root.join("missing"));
+        reject(&source.join("a.txt"));
+        reject(&source.join("../archive"));
+        let denied = source.join("package.json");
+        fs::write(&denied, b"keep").unwrap();
+        reject(&target);
+        fs::remove_file(denied).unwrap();
+        let file = source.join("b.txt");
+        fs::hard_link(source.join("a.txt"), &file).unwrap();
+        reject(&target);
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, b"new").unwrap();
+        fs::write(target.join("b.txt"), b"old").unwrap();
+        reject(&target);
+        assert_eq!(fs::read(&file).unwrap(), b"new");
+        assert_eq!(fs::read(target.join("b.txt")).unwrap(), b"old");
+    });
+}
+
+#[test]
+fn archive_rejects_excess_bytes_or_file_count_before_moving() {
+    isolated(|root| {
+        let source = root.join("src");
+        let target = root.join("dst");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(source.join("a.txt"), b"a").unwrap();
+        let file = source.join("b.txt");
+        fs::File::create(&file)
+            .unwrap()
+            .set_len(64 * 1024 * 1024)
+            .unwrap();
+        assert!(transfer("archive_files", &source, &target).is_err());
+        fs::remove_file(&file).unwrap();
+        for n in 0..100 {
+            fs::write(source.join(format!("{n}.txt")), b"b").unwrap();
+        }
+        assert!(transfer("archive_files", &source, &target).is_err());
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn archive_reports_partial_effect_when_a_later_file_cannot_be_renamed() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    isolated(|root| {
+        let source = root.join("src");
+        let target = root.join("dst");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&target).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(source.join(name), b"data").unwrap();
+        }
+        let _lock = fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+            .open(source.join("b.txt"))
+            .unwrap();
+        let error = transfer("archive_files", &source, &target).unwrap_err();
+        assert!(matches!(
+            error,
+            ToolError::WithEffect {
+                effect: Effect::Applied,
+                ..
+            }
+        ));
+        assert!(target.join("a.txt").is_file());
+        assert!(source.join("b.txt").is_file() && source.join("c.txt").is_file());
+    });
 }
 
 #[test]

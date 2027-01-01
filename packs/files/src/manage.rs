@@ -3,6 +3,7 @@
 use rmt_local_path::{
     ACCESS, BAD_PATH, check, identity, open_path, ordinary, validate_mutation, validate_path,
 };
+use rmt_mcp_server::{Effect, ToolError};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -303,6 +304,76 @@ pub(super) fn transfer(
         plan.copy(source, target, cancelled)?;
     }
     Ok(json!({"destination":target,"files":plan.files,"bytes":plan.bytes}))
+}
+
+// Keep both directories open through the final rename. Unlike transfer(), this
+// operation never scans a subtree or accepts a directory as a move candidate.
+pub(super) fn archive(
+    source: &Path,
+    target: &Path,
+    cancelled: &AtomicBool,
+) -> Result<Value, ToolError> {
+    const BATCH_LIMIT: &str = "归档最多扫描 1024 项、移动 100 个文件，合计不能超过 64 MiB。";
+    for directory in [source, target] {
+        // Only children are moved. A first-level directory is valid, while
+        // writing a file directly in a volume root is still forbidden.
+        validate_path(text(directory)?, true)?;
+        validate_mutation(text(&directory.join("archive.txt"))?)?;
+    }
+    let from = open_path(source, true, cancelled)?;
+    let to = open_path(target, true, cancelled)?;
+    let source_id = snapshot(from.last().ok_or(ACCESS)?)?.id;
+    let target_id = snapshot(to.last().ok_or(ACCESS)?)?.id;
+    if source_id == target_id || source_id.0 != target_id.0 {
+        return Err("请选择同一本机卷内两个不同的目录。".into());
+    }
+
+    let mut files = BTreeMap::new();
+    let mut bytes = 0;
+    for (index, entry) in fs::read_dir(source).map_err(|_| ACCESS)?.enumerate() {
+        check(cancelled)?;
+        if index >= 1024 {
+            return Err(BATCH_LIMIT.into());
+        }
+        let entry = entry.map_err(|_| ACCESS)?;
+        let meta = entry.metadata().map_err(|_| ACCESS)?;
+        if !ordinary(&meta) {
+            return Err(ACCESS.into());
+        }
+        let path = entry.path();
+        if meta.is_dir() || data_file(&path).is_err() {
+            continue;
+        }
+        let destination = target.join(entry.file_name());
+        validate_mutation(text(&path)?)?;
+        validate_mutation(text(&destination)?)?;
+        if !matches!(fs::symlink_metadata(&destination), Err(e) if e.kind() == ErrorKind::NotFound)
+        {
+            return Err(OCCUPIED.into());
+        }
+        let handles = open_path(&path, false, cancelled)?;
+        let expected = snapshot(handles.last().ok_or(ACCESS)?)?;
+        let size = expected.bytes.ok_or(ACCESS)?;
+        if files.len() >= 100 || size > LIMIT - bytes {
+            return Err(BATCH_LIMIT.into());
+        }
+        bytes += size;
+        files.insert(entry.file_name(), expected);
+    }
+    for (moved, (name, expected)) in files.iter().enumerate() {
+        if let Err(error) =
+            move_checked(&source.join(name), &target.join(name), *expected, cancelled)
+        {
+            if moved == 0 {
+                return Err(error.into());
+            }
+            return Err(
+                ToolError::from(format!("已移动 {moved} 个文件，归档中止。{error}"))
+                    .with_effect(Effect::Applied),
+            );
+        }
+    }
+    Ok(json!({"moved":files.len(),"bytes":bytes}))
 }
 
 #[cfg(windows)]

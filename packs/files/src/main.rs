@@ -33,6 +33,7 @@ fn catalog() -> Vec<Value> {
                 description: &str,
                 fields: &[(&str, usize, usize)]| {
         let label = match name {
+            "archive_files" => "来源目录",
             "copy_path" | "move_path" => "源路径",
             "list_directory" | "search_files" | "create_directory" => "目录路径",
             "recycle_path" | "file_info" => "文件或目录路径",
@@ -43,6 +44,7 @@ fn catalog() -> Vec<Value> {
         let mut required = vec!["path"];
         for &(key, min, max) in fields {
             let title = match key {
+                "destination" if name == "archive_files" => "归档目录",
                 "destination" => "完整目标路径（含新名称）",
                 "content" => "内容",
                 "old_text" => "原文",
@@ -84,6 +86,9 @@ fn catalog() -> Vec<Value> {
             "create_directory" => json!({"created":{"type":"boolean"}}),
             "copy_path" | "move_path" => {
                 json!({"destination":{"type":"string","title":"目标路径"},"files":{"type":"integer","title":"文件数"},"bytes":{"type":"integer","title":"总字节数"}})
+            }
+            "archive_files" => {
+                json!({"moved":{"type":"integer","title":"已归档文件数"},"bytes":{"type":"integer","title":"总字节数"}})
             }
             "recycle_path" => json!({"recycled":{"type":"boolean"}}),
             _ => return tool,
@@ -157,6 +162,13 @@ fn catalog() -> Vec<Value> {
             &[("destination", 1, MAX_PATH)],
         ),
         spec(
+            "archive_files",
+            "localWrite",
+            "归档目录中的文件",
+            "将来源目录本层的常见数据文件按原名移入同卷已有归档目录。跳过子目录和不支持的格式，拒绝链接、敏感路径和覆盖。最多扫描 1024 项、移动 100 个文件共 64 MiB。预检失败不移动，执行中失败即停，已移动的文件不回滚。",
+            &[("destination", 1, MAX_PATH)],
+        ),
+        spec(
             "recycle_path",
             "localWrite",
             "移入回收站",
@@ -217,6 +229,12 @@ struct Transfer {
 
 fn execute(name: &str, arguments: &str, cancelled: &Arc<AtomicBool>) -> Result<Value, ToolError> {
     match name {
+        "archive_files" => {
+            validate_request(arguments, 16 * 1024, cancelled)?;
+            let Transfer { path, destination } =
+                serde_json::from_str(arguments).map_err(|_| BAD_ARGS)?;
+            manage::archive(Path::new(&path), Path::new(&destination), cancelled)
+        }
         "write_file" | "edit_file" | "append_file" => {
             write_text(name, arguments, cancelled).map_err(write_error)
         }
