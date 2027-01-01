@@ -151,6 +151,7 @@ impl Target {
             .ok_or(UNSAFE)?;
         let old = self.area.receipt(name)?;
         let receipt = Receipt {
+            previous_receipt: Some(self.area.receipt_digest(name)?),
             data: publication.data.cloned(),
             previous_data: self.plugin.as_ref().map(|p| p.owner.lineage.clone()),
             source: publication.source.to_owned(),
