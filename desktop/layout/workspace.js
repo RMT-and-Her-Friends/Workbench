@@ -2,6 +2,7 @@
 window.workspaceStore = (() => {
   const invoke = window.__TAURI__.core.invoke
   const keys = new Map()
+  const copies = []
   const copySources = new Map()
   const indices = new Map()
   const real = new Set()
@@ -222,6 +223,7 @@ window.workspaceStore = (() => {
       bind(i,crypto.randomUUID(),true)
       copySources.set(i,copySources.get(source))
     }
+    copies.push(Object.fromEntries([...dict].map(([from,to])=>[keys.get(from),keys.get(to)])))
   }
   function entry(i) {
     const row = db[i]
@@ -257,7 +259,7 @@ window.workspaceStore = (() => {
         pinned:toKeys(pinned),positions,right,binPins}
     }
     if (keys.has(id)) workspace.right = !railState().hidden
-    return {items:items.map(entry),trash,workspace}
+    return {items:items.map(entry),trash,workspace,copies}
   }
   async function flush() {
     while (ready) {

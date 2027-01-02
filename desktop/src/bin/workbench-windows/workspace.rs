@@ -178,9 +178,66 @@ pub struct Bin {
 
 #[derive(Deserialize)]
 pub struct Changes {
+    #[serde(default)]
+    copies: Vec<HashMap<String, String>>,
     items: Vec<Entry>,
     trash: Vec<Bin>,
     workspace: Value,
+}
+
+fn redirect_copy(row: &mut Value, ids: &HashMap<String, String>, fresh: bool) {
+    fn redirect(value: Option<&mut Value>, ids: &HashMap<String, String>) {
+        if let Some(Value::String(id)) = value {
+            if let Some(target) = ids.get(id) {
+                id.clone_from(target);
+            }
+        }
+    }
+    fn steps(list: &mut Value, ids: &HashMap<String, String>) {
+        for step in list.as_array_mut().into_iter().flatten() {
+            redirect(step.get_mut("callee"), ids);
+            for key in ["children", "alternates"] {
+                if let Some(block) = step.get_mut(key) {
+                    steps(block, ids);
+                }
+            }
+        }
+    }
+    if let Some(list) = row.get_mut("steps") {
+        steps(list, ids);
+    }
+    if !fresh {
+        return;
+    }
+    for key in ["onStart", "onEnd", "onStop"] {
+        redirect(row.get_mut(key), ids);
+    }
+    for key in ["wheel", "panel"] {
+        for id in row
+            .get_mut(key)
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            redirect(Some(id), ids);
+        }
+    }
+    for rule in row
+        .get_mut("rules")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        rule["id"] = json!(uuid::Uuid::new_v4().to_string());
+        for action in rule
+            .get_mut("actions")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            redirect(action.get_mut("target"), ids);
+        }
+    }
 }
 
 fn merge(mut doc: Value, changes: Changes) -> Result<Value, String> {
@@ -198,6 +255,15 @@ fn merge(mut doc: Value, changes: Changes) -> Result<Value, String> {
             if old.insert(id.to_owned(), row.clone()).is_some() {
                 return Err("内容标识重复，未保存".into());
             }
+        }
+    }
+    // 同一会话的原始指令仍引用源标识，每次保存都按复制顺序重定向。
+    let mut paths = HashMap::<&str, Vec<_>>::new();
+    for group in &changes.copies {
+        for (source, target) in group {
+            let mut path = paths.get(source.as_str()).cloned().unwrap_or_default();
+            path.push(group);
+            paths.insert(target.as_str(), path);
         }
     }
     let mut seen = HashSet::new();
@@ -228,6 +294,11 @@ fn merge(mut doc: Value, changes: Changes) -> Result<Value, String> {
                 return Err("文件夹不能保存指令".into());
             }
             row["steps"] = assemble(instructions)?;
+        }
+        if let Some(path) = paths.get(entry.id.as_str()) {
+            for group in path {
+                redirect_copy(&mut row, group, !old.contains_key(&entry.id));
+            }
         }
         if let Some(enabled) = entry.enabled {
             row["enabled"] = json!(enabled);
@@ -322,9 +393,9 @@ mod tests {
 
     #[test]
     fn copy_keeps_source_configuration() {
-        let source = json!({"id":"src","kind":"macro","name":"原件","steps":[],"variables":{"基础延时":42},"window":{"opaque":9007199254740993_u64}});
+        let source = json!({"id":"src","kind":"macro","name":"原件","onStart":"src","onStop":"other","steps":[{"children":[{"callee":"src"}]}],"variables":{"基础延时":42},"window":{"opaque":9007199254740993_u64}});
         let copy = uuid::Uuid::new_v4().to_string();
-        let changes = json!({"items":[source,{"id":copy,"kind":"macro","name":"副本","copyFrom":"src","enabled":false}],"trash":[],"workspace":{}});
+        let changes = json!({"items":[source,{"id":copy,"kind":"macro","name":"副本","copyFrom":"src","enabled":false}],"copies":[{"src":copy}],"trash":[],"workspace":{}});
         let saved = merge(
             json!({"items":[source],"trash":[]}),
             serde_json::from_value(changes).unwrap(),
@@ -335,6 +406,9 @@ mod tests {
         assert_eq!(row["window"], source["window"]);
         assert_eq!(row["enabled"], false);
         assert_eq!(row["id"], copy);
+        assert_eq!(row["onStart"], copy);
+        assert_eq!(row["onStop"], "other");
+        assert_eq!(row["steps"][0]["children"][0]["callee"], copy);
     }
 
     #[test]
