@@ -192,7 +192,7 @@ fn nodes(
             }
             Some("pad" | "press" | "click" | "move" | "scroll" | "drag" | "text" | "chord") => {
                 *needs_window |= inherited;
-                input::resolve(s, vars).map_err(label)?;
+                input::validate(s, vars).map_err(label)?;
                 Action::Input(s.clone())
             }
             Some("wait") => {

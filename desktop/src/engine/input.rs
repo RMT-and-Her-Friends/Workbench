@@ -1,6 +1,14 @@
 use super::*;
 
+pub fn validate(step: &Value, vars: &Vars) -> Result<(), String> {
+    build(step, vars, true).map(drop)
+}
+
 pub fn resolve(step: &Value, vars: &Vars) -> Result<Value, String> {
+    build(step, vars, false)
+}
+
+fn build(step: &Value, vars: &Vars, planning: bool) -> Result<Value, String> {
     let kind = step["kind"].as_str().unwrap_or_default();
     let source = step["value"].as_str().unwrap_or_default();
     let foreground = step["foreground"] == true;
@@ -57,9 +65,10 @@ pub fn resolve(step: &Value, vars: &Vars) -> Result<Value, String> {
         "text" => {
             let text = vars.resolve("text", source)?;
             let value = text.as_str().ok_or("需要文本")?;
-            if value.is_empty()
-                || value.chars().count() > 512
-                || value.chars().any(char::is_control)
+            if !(planning && source.starts_with('$'))
+                && (value.is_empty()
+                    || value.chars().count() > 512
+                    || value.chars().any(char::is_control))
             {
                 return Err("请输入 1 至 512 个单行字符".into());
             }
@@ -108,6 +117,27 @@ pub fn resolve(step: &Value, vars: &Vars) -> Result<Value, String> {
     Ok(
         json!({"keyMode":mode,"target":step["target"],"operation":name,"args":args,"foreground":foreground,"space":step["space"],"offset":offset}),
     )
+}
+
+#[test]
+fn dynamic_text_checks_content_only_at_dispatch() {
+    let step = json!({"kind":"text","id":"send","value":"$内容"});
+    let item = json!({"id":"a","kind":"macro","variables":[
+        {"name":"内容","type":"text","value":""},{"name":"数字","value":"1"}
+    ],"steps":[{"id":"read","kind":"readClipboard","variable":"内容"},step]});
+    let plan = Plan::build(&json!({"items":[item]}), "a").unwrap();
+    let mut vars = plan.programs["a"].variables.clone();
+    for invalid in ["", "第一行\n第二行", &"字".repeat(513)] {
+        vars.set("内容", json!(invalid));
+        validate(&step, &vars).unwrap();
+        assert!(resolve(&step, &vars).is_err());
+        assert!(validate(&json!({"kind":"text","value":invalid}), &vars).is_err());
+    }
+    for reference in ["$不存在", "$数字"] {
+        assert!(validate(&json!({"kind":"text","value":reference}), &vars).is_err());
+    }
+    vars.set("内容", json!("已读取"));
+    assert_eq!(resolve(&step, &vars).unwrap()["args"]["text"], "已读取");
 }
 
 #[test]

@@ -29,11 +29,12 @@ export type Instance = {
   current:TraceEntry|null
   last:Record<string,TraceEntry>
 }
+type HookFailure={macro:string;hook:'onEnd'|'onStop';hookError:string}
 export type RecordRow={
   id:string
   started:number
   status:string
-  details:{hookError?:string;source?:string;error?:string;elapsed?:number;trace?:TraceEntry[];omitted?:number}
+  details:{hookError?:string;source?:string;error?:string;elapsed?:number;trace?:(TraceEntry|HookFailure)[];omitted?:number}
 }
 type Snapshot={snapshot:Item&{called?:Record<string,Item>};details:RecordRow['details']}
 const labels:Record<string,string>={unknown:'结果未知',ignored:'有忽略项',running:'运行中',failed:'执行失败',success:'执行完成',stopped:'已停止',interrupted:'中断'}
@@ -111,6 +112,11 @@ export function HistoryPanel({item,version,jump}:{item:Item;version:string;jump:
         {detail.details.error&&<em>{detail.details.error}</em>}
         {!!detail.details.omitted&&<p>已省略较早的 {detail.details.omitted} 条轨迹</p>}
         {trace.slice(0,limit).map((entry,i)=>{
+          if('hookError' in entry){
+            const name=detail.snapshot.called?.[entry.macro]?.name??entry.macro
+            return <p key={i}><em>「{name}」{entry.hook==='onEnd'?'结束':'停止'}后关联宏启动失败 · {entry.hookError}</em></p>
+          }
+          const previous=trace[i-1]
           const child=entry.macroId&&entry.macroId!==item.id?detail.snapshot.called?.[entry.macroId]:undefined
           const step=locate((child??detail.snapshot).steps,entry.id)?.step
           const live=!child&&locate(item.steps,entry.id)?.step
@@ -125,7 +131,7 @@ export function HistoryPanel({item,version,jump}:{item:Item;version:string;jump:
             {entry.unknown&&<em>结果未知，请核对目标状态，已停止后续步骤</em>}
             {entry.ignored&&<small>已忽略 · {entry.ignored}</small>}
             {entry.error&&<em>{entry.error}</em>}
-            <Values entry={entry} previous={trace[i-1]}/>
+            <Values entry={entry} previous={previous&&'variables' in previous?previous:undefined}/>
           </details>
         })}
         {trace.length>limit&&<button onClick={()=>expand(limit+100)}>显示更多步骤</button>}
