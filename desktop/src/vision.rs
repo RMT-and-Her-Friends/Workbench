@@ -10,6 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+const DEFAULT_SIMILARITY: u64 = 95;
+
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -193,7 +195,7 @@ pub fn resolve(s: &Value, vars: &Vars) -> Result<Value, String> {
     } else {
         vars.resolve("region", region)?
     };
-    let threshold = s["similarity"].as_u64().unwrap_or(95);
+    let threshold = s["similarity"].as_u64().unwrap_or(DEFAULT_SIMILARITY);
     if !(1..=100).contains(&threshold) {
         return Err("请输入 1 至 100 的相似度".into());
     }
@@ -259,7 +261,10 @@ pub fn process(
                 &frame,
                 &pattern,
                 args["tolerance"].as_u64().unwrap_or_default() as u8,
-                args["similarity"].as_f64().unwrap_or(100.) / 100.,
+                args["similarity"]
+                    .as_f64()
+                    .unwrap_or(DEFAULT_SIMILARITY as f64)
+                    / 100.,
                 stop,
             )?;
             if args["type"] == "boolean" {
@@ -271,6 +276,29 @@ pub fn process(
             Ok(json!({"x":hit["center_x"],"y":hit["center_y"]}))
         }
     }
+}
+#[test]
+fn image_match_defaults_to_ninety_five_percent() {
+    let db = Library::open(&std::env::temp_dir().join(uuid::Uuid::new_v4().to_string())).unwrap();
+    let stop = AtomicBool::new(false);
+    let mut frame = Frame {
+        width: 5,
+        height: 4,
+        x: 0,
+        y: 0,
+        rgba: [0, 0, 0, 255].repeat(20),
+    };
+    let id = db.store(&frame).unwrap();
+    frame.rgba[0] = 255;
+    let mut args =
+        json!({"kind":"findImage","source":id,"value":db.store(&frame).unwrap(),"type":"boolean"});
+    assert_eq!(process(&db, None, &args, &stop).unwrap(), true);
+    args["similarity"] = json!(100);
+    assert_eq!(process(&db, None, &args, &stop).unwrap(), false);
+    args["similarity"] = Value::Null;
+    frame.rgba[4] = 255;
+    args["value"] = json!(db.store(&frame).unwrap());
+    assert_eq!(process(&db, None, &args, &stop).unwrap(), false);
 }
 #[test]
 fn immutable_images_and_matching() {

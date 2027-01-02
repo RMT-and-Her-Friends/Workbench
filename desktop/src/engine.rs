@@ -204,7 +204,11 @@ fn nodes(
                 inner.current_round(Some(1));
                 let mode = match s["mode"].as_str().unwrap_or("times") {
                     "times" => {
-                        count(v, &vars.numbers).map_err(label)?;
+                        if v.contains('$') {
+                            crate::expression::validate_number(v, &vars.numbers).map_err(label)?;
+                        } else {
+                            count(v, &vars.numbers).map_err(label)?;
+                        }
                         Loop::Times(v.into())
                     }
                     "forever" => Loop::Forever,
@@ -971,6 +975,32 @@ mod flow_tests {
         )
         .unwrap();
         sent
+    }
+    #[test]
+    fn dynamic_loop_count_is_checked_when_reached() {
+        let mut step = json!({"id":"l","kind":"loop","value":"$次数","children":[
+            {"id":"p","kind":"press","value":"F"}
+        ]});
+        assert_eq!(
+            run(json!([
+                {"id":"s","kind":"set","variable":"次数","value":"3"}, step
+            ])),
+            "FFF"
+        );
+        let item = |step: &Value| json!({"variables":[{"name":"次数","value":"0"}],"steps":[step]});
+        let error = execute(
+            compile(&item(&step)).unwrap(),
+            &Control::default(),
+            false,
+            &mut Trace::default(),
+            |_| panic!("无效次数不应执行循环体"),
+        )
+        .unwrap_err();
+        assert!(error.contains("循环次数必须为正整数"));
+        for invalid in ["0", "-1", "$不存在", "=$次数 +"] {
+            step["value"] = json!(invalid);
+            assert!(compile(&item(&step)).is_err());
+        }
     }
     #[test]
     fn guards_are_shared_by_loops_branches_and_waits() {
