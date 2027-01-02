@@ -212,11 +212,17 @@ window.workspaceStore = (() => {
       if (row.k===3) row.storedSteps = true
     }
   }
+  function canCopy(all,p) {
+    return (p<0 || real.has(p)) && all.every(i=>real.has(i) && !svLimit(i))
+  }
+  function copied(dict) {
+    for (const i of dict.values()) bind(i,crypto.randomUUID(),true)
+  }
   function entry(i) {
     const row = db[i]
     if (row.p>=0 && !real.has(row.p)) throw Error('不能将库内容移入模拟示例')
     const instructions = row.storedSteps && !svLimit(i) ? row.s.map(saveInstruction) : undefined
-    return {instructions,id:keys.get(i),parent:keys.get(row.p)??null,name:row.n,kind:row.k===3?'macro':'folder'}
+    return {instructions,enabled:row.on,id:keys.get(i),parent:keys.get(row.p)??null,name:row.n,kind:row.k===3?'macro':'folder'}
   }
   function collect() {
     wsRemember()
@@ -296,5 +302,5 @@ window.workspaceStore = (() => {
       await deskWindow.destroy()
     }
   }
-  return {open,restore,created,save,extensionRow}
+  return {open,restore,created,canCopy,copied,save,extensionRow}
 })()
