@@ -139,6 +139,20 @@ impl Vars {
             .get(name)
             .ok_or_else(|| format!("缺少变量 {name}"))
     }
+    pub fn validate_source(&self, kind: &str, source: &str) -> Result<(), String> {
+        if source.trim_start().starts_with('=') {
+            match kind {
+                "number" if crate::expression::defer_number(source, &self.numbers)? => {
+                    return Ok(());
+                }
+                "boolean" if source.starts_with('=') => {
+                    return crate::expression::validate_condition(source, &self.numbers);
+                }
+                _ => {}
+            }
+        }
+        self.resolve(kind, source).map(drop)
+    }
     pub fn resolve(&self, kind: &str, source: &str) -> Result<Value, String> {
         if let Some(name) = source.strip_prefix('$') {
             if let Some(def) = self.defs.get(name) {

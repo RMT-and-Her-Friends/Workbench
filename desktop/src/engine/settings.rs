@@ -62,9 +62,7 @@ pub(super) fn expressions(item: &Value, vars: &Numbers) -> Result<Value, String>
     ] {
         if let Some(value) = item[key].as_str() {
             raw[key] = json!(value);
-            if value.contains('$') {
-                crate::expression::validate_number(value, vars)?;
-            } else {
+            if !crate::expression::defer_number(value, vars)? {
                 fixed[key] = json!(value);
             }
         }

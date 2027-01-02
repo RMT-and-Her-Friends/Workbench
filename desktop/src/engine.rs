@@ -2,7 +2,7 @@ mod calls;
 mod input;
 mod settings;
 mod system;
-use crate::expression::{Numbers, number};
+use crate::expression::{Numbers, defer_number, number};
 use crate::variables::Values;
 use crate::{storage::Library, variables::Vars};
 use calls::Call;
@@ -118,6 +118,12 @@ fn key(v: &str) -> Result<String, String> {
         .map(str::to_owned)
         .ok_or("按键无效".into())
 }
+fn validate_millis(v: &str, vars: &Numbers) -> Result<(), String> {
+    if !defer_number(v, vars)? {
+        millis(v, vars)?;
+    }
+    Ok(())
+}
 fn millis(v: &str, vars: &Numbers) -> Result<u64, String> {
     let n = number(v, vars)?;
     if !(0..=86400000).contains(&n) {
@@ -196,7 +202,7 @@ fn nodes(
                 Action::Input(s.clone())
             }
             Some("wait") => {
-                millis(v, &vars.numbers).map_err(label)?;
+                validate_millis(v, &vars.numbers).map_err(label)?;
                 Action::Wait(v.into())
             }
             Some("loop") => {
@@ -204,9 +210,7 @@ fn nodes(
                 inner.current_round(Some(1));
                 let mode = match s["mode"].as_str().unwrap_or("times") {
                     "times" => {
-                        if v.contains('$') {
-                            crate::expression::validate_number(v, &vars.numbers).map_err(label)?;
-                        } else {
+                        if !defer_number(v, &vars.numbers).map_err(label)? {
                             count(v, &vars.numbers).map_err(label)?;
                         }
                         Loop::Times(v.into())
@@ -227,7 +231,8 @@ fn nodes(
                 if !vars.defs.contains_key(name) || name == "当前轮次" {
                     return Err(label("请选择可写变量".into()));
                 }
-                vars.resolve(&vars.defs[name].kind, v).map_err(label)?;
+                vars.validate_source(&vars.defs[name].kind, v)
+                    .map_err(label)?;
                 Action::Assign(name.into(), v.into())
             }
             Some("break" | "continue") => {
@@ -312,7 +317,13 @@ pub fn inspect_macro(
     let globals = globals.unwrap_or_default();
     if let Ok(initial) = Vars::from_item(&item, &globals) {
         let mut vars = initial.numbers;
-        vars.retain(|name, _| !name.starts_with("全局."));
+        vars.retain(|name, _| {
+            !name.starts_with("全局.")
+                && !initial
+                    .defs
+                    .get(name.split('.').next().unwrap_or(name))
+                    .is_some_and(|d| d.parameter)
+        });
         mutable_names(&item["steps"], &mut vars);
         inspect(&item["steps"], &vars, &mut output)
     }
@@ -783,7 +794,7 @@ impl Execution<'_> {
                     Action::Return => Ok(Flow::Return),
                     Action::Call(call) => {
                         let program = &self.plan.programs[&call.id];
-                        let args = call.arguments(&self.vars, &program.variables)?;
+                        let args = call.arguments(&self.vars, &program.variables, false)?;
                         entry["arguments"] = json!(args);
                         if call.independent {
                             self.host.trigger(self.id, &call.id, args)?;
@@ -975,6 +986,56 @@ mod flow_tests {
         )
         .unwrap();
         sent
+    }
+    #[test]
+    fn dynamic_waits_assignments_and_conditions_use_updated_values() {
+        let item = json!({"variables":[{"name":"n","value":"0"},{"name":"result","value":"0"},
+            {"name":"ready","type":"boolean","value":"false"}],"steps":[
+            {"id":"init","kind":"set","variable":"n","value":"2"},
+            {"id":"wait","kind":"wait","value":"=6 / $n"},
+            {"id":"num","kind":"set","variable":"result","value":"=8 / $n"},
+            {"id":"bool","kind":"set","variable":"ready","value":"=8 / $n == 4"},
+            {"id":"test","kind":"waitCondition","value":"=8 / $n == $result","timeout":"=10 / $n"},
+            {"id":"branch","kind":"if","value":"=$ready == 1 && 4 / $n == 2",
+             "children":[{"id":"p","kind":"press","value":"F"}]}
+        ]});
+        let mut trace = Trace::default();
+        execute(
+            compile(&item).unwrap(),
+            &Control::default(),
+            false,
+            &mut trace,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(trace.entries[1]["value"], 3);
+        assert_eq!(trace.entries[2]["value"], 4);
+        assert_eq!(trace.entries[3]["value"], true);
+        assert_eq!(trace.entries.back().unwrap()["id"], "p");
+    }
+    #[test]
+    fn wait_rejects_bad_syntax_early_and_bad_values_at_execution() {
+        let wait = |value: &str| {
+            compile(&json!({"variables":[{"name":"n","value":"0"}],
+            "steps":[{"id":"w","kind":"wait","value":value}]}))
+        };
+        for bad in ["-1", "86400001", "=1/0", "$missing", "=$n +"] {
+            assert!(wait(bad).is_err(), "{bad}");
+        }
+        for bad in ["=1/$n", "=$n - 1", "=$n + 86400001"] {
+            let mut trace = Trace::default();
+            assert!(
+                execute(
+                    wait(bad).unwrap(),
+                    &Control::default(),
+                    false,
+                    &mut trace,
+                    |_| Ok(())
+                )
+                .is_err()
+            );
+            assert!(trace.entries[0]["error"].is_string());
+        }
     }
     #[test]
     fn dynamic_loop_count_is_checked_when_reached() {

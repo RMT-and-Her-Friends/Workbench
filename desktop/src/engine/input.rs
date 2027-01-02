@@ -20,17 +20,25 @@ fn build(step: &Value, vars: &Vars, planning: bool) -> Result<Value, String> {
     if !matches!(button, "left" | "right" | "middle") {
         return Err("鼠标键无效".into());
     }
-    let duration = step["duration"]
-        .as_str()
-        .unwrap_or(if kind == "drag" { "300" } else { "25" })
-        .parse::<u32>()
-        .map_err(|_| "持续时间无效")?;
-    if duration > 5000 || (kind == "drag" && duration == 0) {
+    let numeric = |source: &str| -> Result<Option<i64>, String> {
+        if planning && defer_number(source, &vars.numbers)? {
+            return Ok(None);
+        }
+        number(source, &vars.numbers).map(Some)
+    };
+    let duration =
+        numeric(
+            step["duration"]
+                .as_str()
+                .unwrap_or(if kind == "drag" { "300" } else { "25" }),
+        )?;
+    if duration.is_some_and(|v| !(0..=5000).contains(&v) || (kind == "drag" && v == 0)) {
         return Err("持续时间超出范围".into());
     }
     let point = |s: &str| -> Result<Value, String> {
         let p = vars.resolve("point", s)?;
-        if step["space"].as_str().unwrap_or("client") == "client"
+        if !(planning && s.starts_with('$'))
+            && step["space"].as_str().unwrap_or("client") == "client"
             && (p["x"].as_i64().unwrap_or(-1) < 0 || p["y"].as_i64().unwrap_or(-1) < 0)
         {
             return Err("客户区坐标不能为负".into());
@@ -84,8 +92,8 @@ fn build(step: &Value, vars: &Vars, planning: bool) -> Result<Value, String> {
                 }
                 "move" => ("move_mouse", p),
                 "scroll" => {
-                    let delta = number(step["delta"].as_str().unwrap_or("1"), &vars.numbers)?;
-                    if delta == 0 || !(-100..=100).contains(&delta) {
+                    let delta = numeric(step["delta"].as_str().unwrap_or("1"))?;
+                    if delta.is_some_and(|v| v == 0 || !(-100..=100).contains(&v)) {
                         return Err("滚轮格数需在 ±100 内且不为零".into());
                     }
                     p["steps"] = json!(delta);
@@ -159,5 +167,33 @@ fn input_checks_before_dispatch() {
             &vars
         )
         .is_ok()
+    );
+}
+
+#[test]
+fn dynamic_input_ranges_are_checked_before_dispatch() {
+    let mut vars = Vars::from_item(
+        &json!({"variables":[{"name":"n","value":"0"},
+        {"name":"pos","type":"point","value":"-1,0"}]}),
+        &Value::Null,
+    )
+    .unwrap();
+    let scroll = json!({"kind":"scroll","value":"0,0","delta":"$n"});
+    let drag = json!({"kind":"drag","value":"$pos","end":"3,4","duration":"=100 / $n"});
+    for step in [&scroll, &drag] {
+        validate(step, &vars).unwrap();
+        assert!(resolve(step, &vars).is_err());
+    }
+    vars.set("n", json!(2));
+    assert_eq!(resolve(&scroll, &vars).unwrap()["args"]["steps"], 2);
+    assert!(resolve(&drag, &vars).is_err());
+    vars.set("pos", json!({"x":1,"y":2}));
+    assert_eq!(resolve(&drag, &vars).unwrap()["args"]["duration_ms"], 50);
+    assert!(
+        validate(
+            &json!({"kind":"drag","value":"1,2","end":"3,4","duration":"5001"}),
+            &vars
+        )
+        .is_err()
     );
 }

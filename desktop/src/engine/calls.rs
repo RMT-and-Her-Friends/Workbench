@@ -30,7 +30,12 @@ impl Call {
             outputs: parse("outputs")?,
         })
     }
-    pub fn arguments(&self, caller: &Vars, callee: &Vars) -> Result<Values, String> {
+    pub fn arguments(
+        &self,
+        caller: &Vars,
+        callee: &Vars,
+        planning: bool,
+    ) -> Result<Values, String> {
         let mut args = Values::new();
         for (id, source) in &self.inputs {
             let (name, def) = callee
@@ -38,7 +43,11 @@ impl Call {
                 .iter()
                 .find(|(_, d)| d.id == *id && d.parameter)
                 .ok_or("目标参数已移除")?;
-            args.insert(name.clone(), caller.resolve(&def.kind, source)?);
+            if planning {
+                caller.validate_source(&def.kind, source)?;
+            } else {
+                args.insert(name.clone(), caller.resolve(&def.kind, source)?);
+            }
         }
         Ok(args)
     }
@@ -117,7 +126,7 @@ impl Plan {
                 Action::Call(call) => {
                     self.add(doc, &call.id, stack).map_err(error)?;
                     let target = &self.programs[&call.id].variables;
-                    call.arguments(vars, target).map_err(error)?;
+                    call.arguments(vars, target, true).map_err(error)?;
                     call.returns(vars, target).map_err(error)?;
                 }
                 Action::Stop(id) => {
@@ -270,6 +279,36 @@ mod synchronous {
             Values::new(),
             host,
         )
+    }
+
+    #[test]
+    fn bindings_use_updated_values_and_still_check_types() {
+        let mut doc = json!({"items":[
+            {"id":"a","kind":"macro","variables":[{"name":"n","value":"0"}],"steps":[
+                {"id":"init","kind":"set","variable":"n","value":"2"},
+                {"id":"call","kind":"call","callee":"b","bindings":{"i":"=6 / $n","ok":"=2 / $n == 1"}}]},
+            {"id":"b","kind":"macro","variables":[
+                {"name":"i","parameter":true,"value":"0"},
+                {"name":"ok","parameter":true,"type":"boolean","value":"false"}],
+             "steps":[{"id":"wait","kind":"wait","value":"=9 / $i"}]}
+        ]});
+        let mut trace = Trace::default();
+        perform(
+            &Plan::build(&doc, "a").unwrap(),
+            "a",
+            &Control::default(),
+            false,
+            &mut trace,
+            Values::new(),
+            &mut Probe::default(),
+        )
+        .unwrap();
+        assert_eq!(trace.entries[1]["arguments"], json!({"i":3,"ok":true}));
+        assert_eq!(trace.entries[2]["value"], 3);
+        for invalid in ["$n", "=1 / $missing == 0", "=$n >"] {
+            doc["items"][0]["steps"][1]["bindings"]["ok"] = json!(invalid);
+            assert!(Plan::build(&doc, "a").is_err(), "{invalid}");
+        }
     }
 
     #[test]

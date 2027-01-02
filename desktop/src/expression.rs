@@ -122,8 +122,12 @@ pub fn number(source: &str, vars: &Numbers) -> Result<i64, String> {
 }
 
 // Dynamic settings may refer to parameters whose defaults are zero, including divisors.
-pub fn validate_number(source: &str, vars: &Numbers) -> Result<(), String> {
-    parse_number(source, vars, true).map(|_| ())
+pub fn defer_number(source: &str, vars: &Numbers) -> Result<bool, String> {
+    if !source.contains('$') {
+        return Ok(false);
+    }
+    parse_number(source, vars, true)?;
+    Ok(true)
 }
 
 fn parse_number(source: &str, vars: &Numbers, syntax_only: bool) -> Result<i64, String> {
@@ -149,7 +153,15 @@ fn parse_number(source: &str, vars: &Numbers, syntax_only: bool) -> Result<i64, 
     Ok(n)
 }
 
+pub fn validate_condition(source: &str, vars: &Numbers) -> Result<(), String> {
+    parse_condition(source, vars, source.contains('$')).map(drop)
+}
+
 pub fn condition(source: &str, vars: &Numbers) -> Result<bool, String> {
+    parse_condition(source, vars, false)
+}
+
+fn parse_condition(source: &str, vars: &Numbers, syntax_only: bool) -> Result<bool, String> {
     let text = source.trim().strip_prefix('=').unwrap_or(source).trim();
     let mut any = false;
     for disjunct in text.split("||") {
@@ -158,7 +170,7 @@ pub fn condition(source: &str, vars: &Numbers) -> Result<bool, String> {
             let mut p = Parser {
                 rest: clause,
                 vars,
-                syntax_only: false,
+                syntax_only,
             };
             let left = p.sum(0)?;
             let op = ["==", "!=", ">=", "<=", ">", "<"]

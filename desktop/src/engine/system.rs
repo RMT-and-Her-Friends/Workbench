@@ -10,7 +10,7 @@ pub fn resolve(s: &Value, vars: &Vars) -> Result<Value, String> {
     let raw = s["value"].as_str().unwrap_or_default();
     let key = kind(s);
     if key.starts_with("wait") {
-        millis(s["timeout"].as_str().unwrap_or("5000"), &vars.numbers)?;
+        validate_millis(s["timeout"].as_str().unwrap_or("5000"), &vars.numbers)?;
     }
     let output = match key {
         "time" | "textLength" => Some("number"),

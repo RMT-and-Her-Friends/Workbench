@@ -254,7 +254,7 @@ pub fn validate(n: &Value, vars: Option<&Vars>, depth: usize) -> Result<(), Stri
         if kind == "expression"
             && let Some(v) = vars
         {
-            expression::condition(text(n)?, &v.numbers)?;
+            expression::validate_condition(text(n)?, &v.numbers)?;
         }
         if kind == "key" && button(text(n)?).is_none() {
             return Err("设备按键无效".into());
