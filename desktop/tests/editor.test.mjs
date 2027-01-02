@@ -300,3 +300,40 @@ test('变量改名撤销重做同步恢复默认值、文件夹、运行设置�
     assert.deepEqual(restored,renamed)
   }
 })
+
+test('文本只改写完整引用，保留转义、内嵌美元符和文本形态的表达式',()=>{
+  for(const owner of ['m',null]){
+    const v={name:'描述',type:'text',value:''}
+    const prefix=owner?'$':'$全局.'
+    const ref=prefix+'描述'
+    const literals=['\\'+ref,'前缀'+ref,'='+ref,ref+'后缀']
+    const steps=['text','notify','transform','writeClipboard','textLength'].flatMap(kind=>
+      literals.map(value=>({kind,value})))
+    const doc={globals:owner?[]:[v],items:[
+      {id:'m',name:'调用方',kind:'macro',variables:[{name:'目标',type:'text'},...(owner?[v]:[])],steps},
+      {id:'b',name:'被调用',kind:'macro',variables:[{id:'p',name:'参数',type:'text',parameter:true}],steps:[]}
+    ]}
+    steps.push({kind:'set',variable:'目标',value:'='+ref},{kind:'call',callee:'b',bindings:{p:'前缀'+ref}})
+    const before=structuredClone(steps)
+    assert.deepEqual(renameReferences(doc,owner,v,'内容'),[])
+    assert.deepEqual(steps,before)
+    steps.push({kind:'text',value:ref},{kind:'set',variable:'目标',value:ref},{kind:'trigger',callee:'b',bindings:{p:ref}})
+    assert.deepEqual(renameReferences(doc,owner,v,'内容'),['调用方'])
+    assert.deepEqual(steps.slice(0,-3),before)
+    assert.deepEqual(steps.slice(-3).map(s=>s.value??s.bindings.p),Array(3).fill(prefix+'内容'))
+  }
+})
+
+test('导出和跨宏粘贴按接收方类型区分文本与数字表达式',()=>{
+  const n={name:'次数',type:'number',value:'1'}
+  const dest={name:'目标',type:'text',value:''}
+  const doc={globals:[n,dest],items:[
+    {id:'m',name:'宏',kind:'macro',parent:null,steps:[{id:'s',kind:'set',variable:'全局.目标',value:'=$全局.次数'}]},
+    {id:'b',name:'子宏',kind:'macro',parent:null,variables:[{...dest,id:'p',parameter:true}],steps:[]}
+  ]}
+  assert.deepEqual(scheme(doc,['m']).document.globals,[dest])
+  const steps=[{id:'c',kind:'call',callee:'b',value:'',bindings:{p:'=$次数'}}]
+  assert.deepEqual(preparePaste(steps,[n],[],doc).added,[])
+  doc.items[1].variables[0].type='number'
+  assert.equal(preparePaste(steps,[n],[],doc).added[0].name,'次数')
+})

@@ -122,7 +122,7 @@ export function Editor({doc,edit,record,item,selected,update,instance,debug,side
   }
   function paste(){
     if(!clipboard)return
-    const {nodes,added,reused}=preparePaste(clipboard.steps,clipboard.owner===item.id?[]:clipboard.variables,item.variables??[])
+    const {nodes,added,reused}=preparePaste(clipboard.steps,clipboard.owner===item.id?[]:clipboard.variables,item.variables??[],doc)
     const tree=structuredClone(item.steps)
     put(tree,position,nodes)
     commit(tree,nodes.at(-1)!.id,undefined,added)

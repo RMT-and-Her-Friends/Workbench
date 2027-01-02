@@ -167,7 +167,7 @@ export function restoreVariables(doc:Library,snapshot:ReturnType<typeof variable
   }
 }
 
-export function renameReferences(doc:Library,owner:string|null,v:Variable,next?:string){
+export function renameReferences(doc:Library,owner:string|null,v:Variable,next?:string,definitions:Pick<Library,'items'|'globals'>=doc){
   const prefix=owner?'':'全局.'
   const old=prefix+v.name
   const replacement=prefix+(next??v.name)
@@ -189,6 +189,11 @@ export function renameReferences(doc:Library,owner:string|null,v:Variable,next?:
   for(const it of doc.items){
     const mark=()=>refs.add(it.name)
     const rewrite=(value:string)=>replaceToken(value,it.name)
+    function rewriteValue(value:string,type?:string){
+      if(value==='$'+old)return rewrite(value)
+      if(type==='text'||(!type&&v.type==='text'))return value
+      return value.trimStart().startsWith('=')||value.startsWith('$')?rewrite(value):value
+    }
     function updateGuard(n?:Guard){
       if(!n)return
       if(n.value&&['expression','findColor','findImage'].includes(n.kind))n.value=rewrite(n.value)
@@ -207,20 +212,34 @@ export function renameReferences(doc:Library,owner:string|null,v:Variable,next?:
       updateGuard(s.guard)
       Object.values(s.loopGuards??{}).forEach(updateGuard)
       for(const branch of s.alternates??[])updateGuard(branch.guard)
+      if(s.kind==='set'){
+        const target=s.variable?.startsWith('全局.')
+          ?definitions.globals?.find(row=>row.name===s.variable?.slice(3))
+          :it.variables?.find(row=>row.name===s.variable)
+        s.value=rewriteValue(s.value,target?.type)
+      }else if(['text','transform','textLength','notify','writeClipboard'].includes(s.kind)){
+        s.value=rewriteValue(s.value,'text')
+      }else if(['loop','if','wait','click','move','scroll','drag','findColor','findImage','waitCondition','moveWindow','resizeWindow'].includes(s.kind)){
+        s.value=rewrite(s.value)
+      }
       if(s.variable===old){mark();s.variable=replacement}
-      if(['set','loop','if','wait','click','move','scroll','drag','text'].includes(s.kind))s.value=rewrite(s.value)
       if(s.source)s.source=rewrite(s.source)
       if(s.duration)s.duration=rewrite(s.duration)
       if(s.timeout)s.timeout=rewrite(s.timeout)
       if(s.offset)s.offset=rewrite(s.offset)
       if(s.region)s.region=rewrite(s.region)
-      if(['findColor','findImage','waitCondition','notify','moveWindow','resizeWindow','writeClipboard','textLength','transform'].includes(s.kind))s.value=rewrite(s.value)
       if(s.end)s.end=rewrite(s.end)
       if(s.delta)s.delta=rewrite(s.delta)
       for(const b of s.alternates??[])b.value=rewrite(b.value)
-      for(const map of [s.bindings,s.loopValues] as (Record<string,string>|undefined)[]){
-        if(map)for(const key of Object.keys(map))map[key]=rewrite(map[key])
+      if(s.bindings){
+        const parameters=definitions.items.find(row=>row.id===s.callee)?.variables
+        for(const key of Object.keys(s.bindings)){
+          const parameter=parameters?.find(row=>(row.id??row.name)===key)
+          s.bindings[key]=rewriteValue(s.bindings[key],parameter?.type)
+        }
       }
+      const values=s.loopValues
+      if(values)for(const key of Object.keys(values) as LoopMode[])values[key]=rewrite(values[key]!)
       if(s.outputs)for(const key of Object.keys(s.outputs)){
         if(s.outputs[key]===old){mark();s.outputs[key]=replacement}
       }
@@ -229,15 +248,15 @@ export function renameReferences(doc:Library,owner:string|null,v:Variable,next?:
   }
   return [...refs]
 }
-export function preparePaste(steps:Step[],source:Variable[],destination:Variable[]){
+export function preparePaste(steps:Step[],source:Variable[],destination:Variable[],definitions?:Library){
   const nodes=duplicate(steps)
-  const owner:Item={id:'paste',parent:null,name:'粘贴',kind:'macro',steps:nodes}
+  const owner:Item={id:'paste',parent:null,name:'粘贴',kind:'macro',steps:nodes,variables:source}
   const doc:Library={version:1,items:[owner],workspace:{active:null,tabs:[]}}
   const names=new Set([...source,...destination].map(v=>v.name))
   const added:Variable[]=[]
   const reused:string[]=[]
   for(const v of source){
-    if(!renameReferences(doc,owner.id,v).length)continue
+    if(!renameReferences(doc,owner.id,v,undefined,definitions).length)continue
     const local=destination.find(existing=>existing.name===v.name)
     if(local&&(local.type??'number')===(v.type??'number')){
       reused.push(v.name)
@@ -247,7 +266,7 @@ export function preparePaste(steps:Step[],source:Variable[],destination:Variable
     if(local){
       let suffix=2
       while(names.has(name))name=v.name+'_'+suffix++
-      renameReferences(doc,owner.id,v,name)
+      renameReferences(doc,owner.id,v,name,definitions)
       names.add(name)
     }
     added.push({id:crypto.randomUUID(),name,type:v.type,value:v.value})

@@ -362,6 +362,49 @@ mod synchronous {
     }
 
     #[test]
+    fn stopping_at_child_breakpoint_does_not_dispatch_or_skip_stop_hook() {
+        let plan = Plan::build(
+            &json!({"items":[
+                {"id":"a","kind":"macro","steps":[{"id":"call","kind":"call","callee":"b"}]},
+                {"id":"b","kind":"macro","onStop":"stop","steps":[
+                    {"id":"key","kind":"press","value":"F","breakpoint":true}]},
+                {"id":"stop","kind":"macro","steps":[{"id":"s","kind":"return"}]}
+            ]}),
+            "a",
+        )
+        .unwrap();
+        let control = Control::default();
+        let mut trace = Trace::default();
+        let mut host = Probe::default();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let start = Instant::now();
+                while !control.debug.lock().unwrap().paused
+                    && start.elapsed() < Duration::from_secs(2)
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                control.stop.store(true, Ordering::Release);
+            });
+            let result = perform(
+                &plan,
+                "a",
+                &control,
+                true,
+                &mut trace,
+                Values::new(),
+                &mut host,
+            );
+            assert!(result.unwrap_err().contains("已停止"));
+        });
+        assert!(host.keys.is_empty());
+        assert!(!trace.unknown);
+        assert_eq!(trace.entries[1]["id"], "key");
+        assert!(trace.entries[1].get("unknown").is_none());
+        assert_eq!(host.hooks, ["stop"]);
+    }
+
+    #[test]
     fn unknown_input_skips_child_hooks() {
         let mut host = Probe {
             fail_input: true,

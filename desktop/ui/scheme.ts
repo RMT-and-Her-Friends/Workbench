@@ -31,7 +31,7 @@ export function scheme(doc:Library,selection:string[]){
     }
     items.push(it)
   }
-  const globals=structuredClone(doc.globals??[]).filter(v=>!selection.length||renameReferences({version:1,items,workspace:{tabs:[],active:null}},null,v).length)
+  const globals=structuredClone(doc.globals??[]).filter(v=>!selection.length||renameReferences({version:1,items,workspace:{tabs:[],active:null}},null,v,undefined,doc).length)
   return {document:{version:1,items,globals,workspace:{tabs:[],active:null}} as Library,missing:[...missing]}
 }
 

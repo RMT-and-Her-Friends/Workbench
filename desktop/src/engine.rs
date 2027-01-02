@@ -748,8 +748,10 @@ impl Execution<'_> {
             let mut entry = json!({"macroId":self.id,"id":node.id,"value":value,"variables":self.vars.values,"path":path});
             let sequence = self.trace.enter(entry.clone());
             let start = Instant::now();
+            let mut dispatched = false;
             let result = (|| {
                 self.control.before(&entry, self.debug && node.breakpoint)?;
+                dispatched = true;
                 match &node.action {
                     Action::Press(k) => self.host.press(self.id, k).map(|_| Flow::Next),
                     Action::Input(_) => self
@@ -861,7 +863,7 @@ impl Execution<'_> {
             if let Err(msg) = &result {
                 let external = matches!(&node.action, Action::Input(_) | Action::Press(_))
                     || matches!(&node.action,Action::System(s) if matches!(system::kind(s),"openFile"|"launchApp"|"writeClipboard"|"moveWindow"|"resizeWindow"|"focusWindow"));
-                if external {
+                if dispatched && external {
                     self.trace.unknown = true;
                     entry["unknown"] = json!(true);
                 }
